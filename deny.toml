@@ -1,0 +1,21 @@
+# What cargo-deny gates on, as `dev deny` runs it. `licenses` has yet to be triaged.
+
+[graph]
+all-features = true
+
+[advisories]
+yanked = "deny"
+
+[bans]
+wildcards = "deny"
+# A workspace member has a path and no version, which is not a wildcard. This holds only for a crate
+# with `publish = false`.
+allow-wildcard-paths = true
+# A crate this project has decided against gets a line here, with the reason.
+deny = []
+
+[sources]
+unknown-registry = "deny"
+# A git dependency needs a line in `allow-git`, so each one gets a review.
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
