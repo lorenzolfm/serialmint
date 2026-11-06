@@ -1,10 +1,10 @@
 { toolchain, ... }:
 {
   name = "clean";
-  usage = "";
+  usage = "[args...]";
   help = "cargo clean";
   tools = [ toolchain ];
   text = ''
-    cargo clean
+    cargo clean "$@"
   '';
 }

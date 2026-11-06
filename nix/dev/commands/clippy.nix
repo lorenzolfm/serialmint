@@ -10,6 +10,6 @@
   help = "cargo clippy over every target, warnings denied";
   tools = buildTools ++ [ pkgs.git ];
   text = ''
-    cargo clippy --locked ${clippyRun} "$@" -- -D warnings
+    cargo clippy --locked --release ${clippyRun} "$@" -- -D warnings
   '';
 }

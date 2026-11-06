@@ -48,11 +48,12 @@
             _: prev: { writeTOML = prev.writeTOMLViaRemarshal; }
           );
 
-          # The source is filtered to what cargo reads, so editing anything else is a cache hit.
+          # The source is filtered to what cargo reads, so editing anything else is a cache hit. By
+          # name and not by directory, as a directory left off this list drops out without a word:
+          # cargo finds no `tests/` in the sandbox, and the build passes without running them.
           cargoFiles = pkgs.lib.fileset.unions [
-            ./src
-            ./Cargo.toml
-            ./Cargo.lock
+            (craneLib.fileset.cargoTomlAndLock ./.)
+            (craneLib.fileset.rust ./.)
           ];
 
           src = pkgs.lib.fileset.toSource {
@@ -91,6 +92,10 @@
           # nextest fails a run with no tests. Remove the flag with the first test.
           nextestRun = "--no-tests=warn ${testRun}";
 
+          # nextest runs no doctests, and `cargo test` has no limit on one, so a limit on the whole
+          # run is what ends a hung doctest.
+          doctestLimit = "timeout 10m";
+
           # What the derivations share.
           common = {
             pname = "scaffold";
@@ -114,7 +119,7 @@
               checkPhaseCargoCommand = ''
                 cargo nextest run --cargo-profile "$CARGO_PROFILE" --profile ci \
                   --test-threads "$NIX_BUILD_CORES" --locked ${nextestRun}
-                cargoWithProfile test --doc --locked ${testRun}
+                ${doctestLimit} cargo test --profile "$CARGO_PROFILE" --doc --locked ${testRun}
               '';
 
               meta = {
@@ -127,7 +132,8 @@
           );
 
           # The run of clippy, which `dev clippy` makes in the tree you are editing and the check
-          # below makes in the sandbox.
+          # below makes in the sandbox. Both in release, crane's profile, so that they read the same
+          # `cfg(debug_assertions)`. Code behind that cfg is linted by neither.
           clippyRun = "--all-targets --workspace";
 
           # Against the dependencies the build compiled, so it compiles none of them again. `-D
@@ -150,9 +156,8 @@
             src = pkgs.lib.fileset.toSource {
               root = ./.;
               fileset = pkgs.lib.fileset.unions [
-                ./Cargo.toml
+                cargoFiles
                 ./rustfmt.toml
-                ./src
               ];
             };
             cargoExtraArgs = "--all";
@@ -186,6 +191,7 @@
               clippyRun
               testRun
               nextestRun
+              doctestLimit
               ;
             testTools = common.nativeCheckInputs;
           };
@@ -199,8 +205,17 @@
 
           formatter = pkgs.writeShellApplication {
             name = "scaffold-fmt";
+            # `nix fmt` can name paths, and an older nix always names one. `dev fmt` takes none, as
+            # it formats the whole tree, which covers them. `--check` is the one word that goes
+            # through.
             text = ''
-              exec ${pkgs.lib.getExe dev} fmt "$@"
+              args=()
+              for arg in "$@"; do
+                if [ "$arg" = --check ]; then
+                  args=(--check)
+                fi
+              done
+              exec ${pkgs.lib.getExe dev} fmt "''${args[@]}"
             '';
           };
 
@@ -211,7 +226,7 @@
             ];
 
             shellHook = ''
-              echo "scaffold: rust $(rustc --version | cut -d' ' -f2); run 'dev help' for the command set"
+              echo "scaffold: rust $(rustc --version | cut -d' ' -f2); run 'dev help' for the command set" >&2
             '';
           };
         };

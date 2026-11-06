@@ -12,7 +12,6 @@ in
   tools = [
     toolchain
     pkgs.diffutils
-    pkgs.findutils
     pkgs.git
     pkgs.nixfmt
   ];
@@ -33,6 +32,15 @@ in
     esac
 
     RUSTFMT=${rustfmt} cargo fmt --all "''${rust[@]}"
-    git ls-files -z --cached --others --exclude-standard '*.nix' | xargs -0 nixfmt "''${nix[@]}"
+
+    # A file that is deleted and not yet staged is still in the index, and nixfmt fails on it.
+    files=()
+    while IFS= read -r -d "" file; do
+      if [ -e "$file" ]; then
+        files+=("$file")
+      fi
+    done < <(git ls-files -z --cached --others --exclude-standard '*.nix')
+
+    nixfmt "''${nix[@]}" "''${files[@]}"
   '';
 }

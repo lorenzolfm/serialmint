@@ -5,6 +5,7 @@
   clippyRun,
   testRun,
   nextestRun,
+  doctestLimit,
   testTools,
 }:
 let
@@ -20,6 +21,7 @@ let
         clippyRun
         testRun
         nextestRun
+        doctestLimit
         testTools
         ;
     }
@@ -32,6 +34,11 @@ let
         name = "dev-${record.name}";
         runtimeInputs = record.tools;
         inheritPath = false;
+        # The `libc` crate links libiconv on Darwin. The SDK leaves it out, and only a stdenv's
+        # setup hooks add it back, which `nix run .#dev` doesn't have.
+        runtimeEnv = lib.optionalAttrs pkgs.stdenv.hostPlatform.isDarwin {
+          LIBRARY_PATH = "${lib.getLib pkgs.libiconv}/lib";
+        };
         inherit (record) text;
       }
     );
