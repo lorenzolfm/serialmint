@@ -1,0 +1,10 @@
+# The same runner as `dev test`.
+test_tool = "nextest"
+
+# Above nextest's limit on one test in `.config/nextest.toml`, so nextest ends a hung mutant first,
+# and it reads as caught.
+minimum_test_timeout = 200
+
+# The text of an error is for a person. A test of that text only repeats the literal, so this class
+# needs no test.
+exclude_re = ['<impl (std::fmt::|core::fmt::|fmt::)?Display for \w*Error>::fmt']
