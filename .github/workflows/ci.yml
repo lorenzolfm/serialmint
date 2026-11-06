@@ -1,0 +1,166 @@
+# CI builds through the flake and not through a toolchain action, so that the build is written down
+# once: the rust it builds with and how cargo is run are the flake's, as they are in the devshell.
+#
+# Actions are pinned by commit SHA, not by tag. A tag is a ref that the repo of the action can move
+# at any time. The comment after each SHA is a label for a person; the SHA is the pin.
+#
+# Each nix command takes `--no-update-lock-file`, as cargo takes `--locked`. Without it, a flake.nix
+# that flake.lock doesn't match passes here, on inputs that nothing has pinned.
+
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  # A new push to a pull request cancels the older run. A push to main does not, and has a group of
+  # its own, as in a shared group a third push would still replace a second that is pending.
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  clippy:
+    runs-on: ubuntu-latest
+    # A cold store compiles every dependency, and clippy has no limit of its own.
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # keep-outputs, for the cache below.
+      - uses: cachix/install-nix-action@75c75c31ebece974e48ebc36b4ad125bd97bd97b # v31.11.3
+        with:
+          extra_nix_config: keep-outputs = true
+
+      # The nix store, as the last run on main left it, so that a run builds only what main has not
+      # built. Only main saves, and a PR restores what main saved: the Actions cache holds 10 GB for
+      # the repo, and a PR's store would serve that PR alone while it pushed main's out. The key
+      # decides when main saves, never what nix builds, so a file it misses costs a rebuild, not a
+      # wrong build. Before main saves, the store is collected down to what this job built.
+      - uses: nix-community/cache-nix-action@7df957e333c1e5da7721f60227dbba6d06080569 # v7.0.2
+        with:
+          primary-key: nix-${{ github.job }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('flake.nix', 'flake.lock', 'nix/**', 'rust-toolchain.toml', 'Cargo.lock', '**/Cargo.toml', '**/*.rs', 'clippy.toml', 'rustfmt.toml', '.config/nextest.toml') }}
+          restore-prefixes-first-match: nix-${{ github.job }}-${{ runner.os }}-${{ runner.arch }}-
+          save: ${{ github.ref == 'refs/heads/main' }}
+          gc-max-store-size: 0
+
+      # `--out-link`, here and in the jobs below, so that the store keeps the dependencies for the
+      # cache.
+      - name: Clippy
+        run: nix build -L --no-update-lock-file --out-link clippy .#checks.x86_64-linux.clippy
+
+  fmt:
+    runs-on: ubuntu-latest
+    # Compiles no dependency, so a cold store only fetches.
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: cachix/install-nix-action@75c75c31ebece974e48ebc36b4ad125bd97bd97b # v31.11.3
+        with:
+          extra_nix_config: keep-outputs = true
+
+      # The nix store, as in `clippy`. The key takes only what the store holds: a change to the code
+      # rebuilds one empty derivation here, which isn't worth saving the same store again.
+      - uses: nix-community/cache-nix-action@7df957e333c1e5da7721f60227dbba6d06080569 # v7.0.2
+        with:
+          primary-key: nix-${{ github.job }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('flake.nix', 'flake.lock', 'nix/**', 'rust-toolchain.toml') }}
+          restore-prefixes-first-match: nix-${{ github.job }}-${{ runner.os }}-${{ runner.arch }}-
+          save: ${{ github.ref == 'refs/heads/main' }}
+          gc-max-store-size: 0
+
+      - name: Formatting
+        run: nix build -L --no-update-lock-file --keep-going --out-link fmt .#checks.x86_64-linux.fmtRust .#checks.x86_64-linux.fmtNix
+
+  lint:
+    runs-on: ubuntu-latest
+    # Compiles no dependency, so a cold store only fetches, and deny only fetches the advisories.
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: cachix/install-nix-action@75c75c31ebece974e48ebc36b4ad125bd97bd97b # v31.11.3
+        with:
+          extra_nix_config: keep-outputs = true
+
+      # The nix store, as in `clippy`. The key takes only what the store holds, as `dev` and the
+      # formatter read nothing of the crate.
+      - uses: nix-community/cache-nix-action@7df957e333c1e5da7721f60227dbba6d06080569 # v7.0.2
+        with:
+          primary-key: nix-${{ github.job }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('flake.nix', 'flake.lock', 'nix/**', 'rust-toolchain.toml') }}
+          restore-prefixes-first-match: nix-${{ github.job }}-${{ runner.os }}-${{ runner.arch }}-
+          save: ${{ github.ref == 'refs/heads/main' }}
+          gc-max-store-size: 0
+
+      # Shellcheck runs as these build. A step of its own, so that a recipe it rejects doesn't read
+      # as a failed Deny, and nothing else here builds the formatter.
+      - name: Build the dev CLI and the formatter
+        run: nix build -L --no-update-lock-file --out-link dev .#dev .#formatter.x86_64-linux
+
+      # A step and not a flake check: a derivation has no network, so it would check against the
+      # advisories of when it built, as old as the cache's hit of it.
+      - name: Deny
+        run: nix run --no-update-lock-file .#dev -- deny
+
+  # The package, whose derivation runs the tests in its sandbox.
+  package:
+    runs-on: ubuntu-latest
+    # A cold store's build, 10m for the doctests, and 180s for each test that hangs.
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: cachix/install-nix-action@75c75c31ebece974e48ebc36b4ad125bd97bd97b # v31.11.3
+        with:
+          extra_nix_config: keep-outputs = true
+
+      # The nix store, as in `clippy`.
+      - uses: nix-community/cache-nix-action@7df957e333c1e5da7721f60227dbba6d06080569 # v7.0.2
+        with:
+          primary-key: nix-${{ github.job }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('flake.nix', 'flake.lock', 'nix/**', 'rust-toolchain.toml', 'Cargo.lock', '**/Cargo.toml', '**/*.rs', 'clippy.toml', 'rustfmt.toml', '.config/nextest.toml') }}
+          restore-prefixes-first-match: nix-${{ github.job }}-${{ runner.os }}-${{ runner.arch }}-
+          save: ${{ github.ref == 'refs/heads/main' }}
+          gc-max-store-size: 0
+
+      # `.#default`, so that a rename of the crate leaves this line alone.
+      - name: Build and test
+        run: nix build -L --no-update-lock-file .#default
+
+  # Each mutant on the lines that a pull request changes. A missed mutant fails the job. A push has
+  # no such diff. No cache: cargo builds in a tree of its own here and not in the store, so a store
+  # would only spare the fetch of the toolchain.
+  mutants:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    # A limit on what one large PR can spend: each mutant is a build, and at least 200s if it hangs.
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          # A pull request checks out its merge commit. Depth 2 also gets the parents of that
+          # commit, so the diff is what the merge adds to `main`.
+          fetch-depth: 2
+
+      - uses: cachix/install-nix-action@75c75c31ebece974e48ebc36b4ad125bd97bd97b # v31.11.3
+
+      # No `--jobs`: a private repo's runner has 2 vCPUs, and each job compiles every dependency.
+      #
+      # `core.quotepath=off`, as git otherwise writes a path that isn't ASCII in octal, which
+      # cargo-mutants can't parse, and the job would fail whatever else the pull request changes.
+      - name: Mutants
+        run: |
+          git -c core.quotepath=off diff HEAD^1 HEAD > "$RUNNER_TEMP/pull-request.diff"
+          nix run --no-update-lock-file .#dev -- mutants --in-diff "$RUNNER_TEMP/pull-request.diff"
