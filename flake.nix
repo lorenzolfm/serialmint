@@ -73,11 +73,14 @@
             ];
           };
 
+          # The migrations, as the tests clone a template of them. So a new migration rebuilds the
+          # package, as its tests run on it.
           testSrc = pkgs.lib.fileset.toSource {
             root = ./.;
             fileset = pkgs.lib.fileset.unions [
               cargoFiles
               ./.config/nextest.toml
+              ./migrations
             ];
           };
 
@@ -97,6 +100,31 @@
           # nextest runs no doctests, and `cargo test` has no limit on one, so a limit on the whole
           # run is what ends a hung doctest.
           doctestLimit = "timeout 10m";
+
+          testPostgres = import ./nix/test-postgres.nix { inherit pkgs postgres; };
+
+          # The cluster that a build's tests commit on, gone with the build. Each derivation that
+          # names it gets one of its own. Not in `common`, as what `buildDepsOnly` takes is what
+          # rebuilds the dependencies, and this changes with nix/postgres.nix.
+          sandboxTestPostgres = testPostgres {
+            directory = ''"$NIX_BUILD_TOP/test-postgres"'';
+          };
+
+          # One command's tests on that cluster, here and in `dev`. Over what the shell holds, whose
+          # URL .envrc points at the checkout's own database, and whose PGREQUIREAUTH asks for what
+          # this cluster doesn't do. `ssi-check` runs after a failure too, as what it looks for is
+          # one cause of a failure. Trimmed, as a newline before the `||` wouldn't parse.
+          onTestPostgres = command: ''
+            DATABASE_URL="$(test-postgres up)"
+            export DATABASE_URL PGREQUIREAUTH=none
+
+            status=0
+            ${pkgs.lib.trim command} || status=$?
+            test-postgres ssi-check || status=$?
+            if [ "$status" -ne 0 ]; then
+              exit "$status"
+            fi
+          '';
 
           # What the derivations share. `--workspace`, as cargo otherwise takes only the root
           # package, and what only another member depends on would compile again on every change to
@@ -119,15 +147,24 @@
             // {
               src = testSrc;
               cargoArtifacts = deps;
+              nativeCheckInputs = common.nativeCheckInputs ++ [ sandboxTestPostgres ];
 
               # The tests talk over loopback, which Darwin's sandbox otherwise refuses.
               __darwinAllowLocalNetworking = true;
 
               NEXTEST_SHOW_PROGRESS = "counter";
+              # A subshell, as the phase's own EXIT trap belongs to stdenv.
               checkPhaseCargoCommand = ''
-                cargo nextest run --cargo-profile "$CARGO_PROFILE" --profile ci \
-                  --test-threads "$NIX_BUILD_CORES" --locked ${testRun}
-                ${doctestLimit} cargo test --profile "$CARGO_PROFILE" --doc --locked ${testRun}
+                (
+                  trap 'test-postgres remove' EXIT
+
+                  ${onTestPostgres ''
+                    cargo nextest run --cargo-profile "$CARGO_PROFILE" --profile ci \
+                      --test-threads "$NIX_BUILD_CORES" --locked ${testRun}
+                  ''}
+
+                  ${doctestLimit} cargo test --profile "$CARGO_PROFILE" --doc --locked ${testRun}
+                )
               '';
 
               meta = {
@@ -323,6 +360,10 @@
                 touch "$out"
               '';
 
+          testPostgresCheck = import ./nix/test-postgres-check.nix {
+            inherit pkgs postgres sandboxTestPostgres;
+          };
+
           # The project CLI, and the only place the recipes are written down. They live in
           # nix/dev/commands, one file for each command, as nix strings, and the Postgres ones call
           # nix/postgres.nix, as the sandbox starts the same cluster. A script on disk would be a
@@ -337,7 +378,9 @@
               clippyRun
               testRun
               doctestLimit
+              onTestPostgres
               postgres
+              testPostgres
               ;
             testTools = common.nativeCheckInputs;
           };
@@ -358,6 +401,7 @@
               fmtNix
               migrations
               ;
+            testPostgres = testPostgresCheck;
           };
 
           formatter = pkgs.writeShellApplication {
@@ -398,7 +442,7 @@
 
       packages = nixpkgs.lib.mapAttrs (_: built: built.packages) bySystem;
 
-      # clippy, the formatters and the migrations.
+      # clippy, the formatters, the migrations and the tests' cluster.
       checks = nixpkgs.lib.mapAttrs (_: built: built.checks) bySystem;
 
       formatter = nixpkgs.lib.mapAttrs (_: built: built.formatter) bySystem;

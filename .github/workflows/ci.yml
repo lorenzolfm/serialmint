@@ -112,7 +112,8 @@ jobs:
       - name: Deny
         run: nix run --no-update-lock-file .#dev -- deny
 
-  # The migrations, run and reverted on a Postgres started inside the derivation.
+  # The migrations, run and reverted on a Postgres started inside the derivation, and the cluster
+  # that the tests commit on.
   migrations:
     runs-on: ubuntu-latest
     # Compiles nothing, so a cold store only fetches.
@@ -168,6 +169,11 @@ jobs:
           nix build -L --no-update-lock-file --out-link migrations-check
           .#checks.x86_64-linux.migrations
 
+      - name: The tests' Postgres
+        run: >-
+          nix build -L --no-update-lock-file --out-link test-postgres-check
+          .#checks.x86_64-linux.testPostgres
+
   # The package, whose derivation runs the tests in its sandbox, and the image that holds it.
   package:
     runs-on: ubuntu-latest
@@ -183,10 +189,10 @@ jobs:
         with:
           extra_nix_config: keep-outputs = true
 
-      # The nix store, as in `clippy`.
+      # The nix store, as in `clippy`, and the migrations, as the tests run on them.
       - uses: nix-community/cache-nix-action@7df957e333c1e5da7721f60227dbba6d06080569 # v7.0.2
         with:
-          primary-key: nix-${{ github.job }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('flake.nix', 'flake.lock', 'nix/**', 'rust-toolchain.toml', 'Cargo.lock', '**/Cargo.toml', '**/*.rs', 'proto/**', 'clippy.toml', 'rustfmt.toml', '.config/nextest.toml') }}
+          primary-key: nix-${{ github.job }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('flake.nix', 'flake.lock', 'nix/**', 'rust-toolchain.toml', 'Cargo.lock', '**/Cargo.toml', '**/*.rs', 'proto/**', 'clippy.toml', 'rustfmt.toml', '.config/nextest.toml', 'migrations/**') }}
           restore-prefixes-first-match: nix-${{ github.job }}-${{ runner.os }}-${{ runner.arch }}-
           save: ${{ github.ref == 'refs/heads/main' }}
           gc-max-store-size: 0

@@ -4,8 +4,22 @@ version = "0.1.0"
 edition = "2024"
 publish = false
 
+[features]
+# `db::testing`, for the tests of this crate and of the crates above it. Off in what ships, which
+# then has neither the module nor what it depends on.
+testing = ["dep:tokio", "dep:tokio-postgres"]
+
 [dependencies]
 diesel = { workspace = true }
+tokio = { workspace = true, optional = true }
+tokio-postgres = { workspace = true, optional = true }
+
+[dev-dependencies]
+# So that the tests here reach `testing` the way another crate's do, and cover the feature. Off, the
+# module wouldn't build under them, and each mutant in it would read as missed.
+db = { path = ".", features = ["testing"] }
+tokio = { workspace = true }
+tokio-postgres = { workspace = true }
 
 [lints]
 workspace = true

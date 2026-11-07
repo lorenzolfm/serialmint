@@ -35,6 +35,9 @@ members = ["db"]
 diesel = { version = "2.3.14", features = ["postgres_backend"], default-features = false }
 prost = { version = "0.14.4", features = ["derive"], default-features = false }
 tokio = { version = "1.54.1", features = ["macros", "net", "rt-multi-thread", "signal"], default-features = false }
+# Only `db::testing` uses this, behind a feature, so nothing that ships builds it. The other client
+# is diesel's, over libpq, which links C.
+tokio-postgres = { version = "0.7.18", features = ["runtime"], default-features = false }
 tokio-stream = { version = "0.1.19", default-features = false }
 tonic = { version = "0.14.9", features = ["codegen", "router", "server"], default-features = false }
 tonic-health = { version = "0.14.9", default-features = false }

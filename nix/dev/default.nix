@@ -6,13 +6,24 @@
   testRun,
   doctestLimit,
   testTools,
+  onTestPostgres,
   postgres,
+  testPostgres,
 }:
 let
   inherit (pkgs) lib;
 
   # This checkout's cluster. `dev` runs each command from the root, and .gitignore holds the name.
   localPostgres = postgres.cluster { directory = ''"$PWD/.postgres"''; };
+
+  # The cluster this checkout's tests commit on. On tmpfs, so a run writes to no disk, and in a
+  # directory of this account's, as any account can write where it lives. A socket's path has to
+  # stay short, hence a hash of the checkout's path and not the path. macOS has no /dev/shm.
+  localTestPostgres = testPostgres {
+    directory = ''"${
+      if pkgs.stdenv.hostPlatform.isDarwin then "/tmp" else "/dev/shm"
+    }/scaffold-test-$(id -u)-$(printf '%s' "$PWD" | cksum | cut --delimiter=' ' --fields=1)"'';
+  };
 
   records = map (
     file:
@@ -25,8 +36,10 @@ let
         testRun
         doctestLimit
         testTools
+        onTestPostgres
         postgres
         localPostgres
+        localTestPostgres
         ;
     }
   ) (builtins.attrNames (builtins.readDir ./commands));

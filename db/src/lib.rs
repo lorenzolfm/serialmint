@@ -12,6 +12,9 @@ pub mod schema;
 
 mod allows;
 
+#[cfg(feature = "testing")]
+pub mod testing;
+
 // cargo warns of a dependency that nothing uses, and the schema uses diesel from its first table
 // on. There is no table yet.
 use diesel as _;
