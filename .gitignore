@@ -2,3 +2,6 @@
 /result
 /.direnv
 /mutants.out*
+/.envrc.local
+/.postgres
+/migrations/.diesel_lock

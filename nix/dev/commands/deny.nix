@@ -8,7 +8,9 @@
     pkgs.cargo-deny
     pkgs.git
   ];
+  # `--workspace`, as it otherwise reads only what the root package depends on, so what only
+  # another member depends on would go unchecked.
   text = ''
-    cargo deny --locked check advisories bans sources "$@"
+    cargo deny --locked --workspace check advisories bans sources "$@"
   '';
 }

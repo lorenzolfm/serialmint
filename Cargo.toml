@@ -26,12 +26,13 @@ tonic-prost-build = { workspace = true }
 workspace = true
 
 [workspace]
-members = []
+members = ["db"]
 
 # A dependency goes here and a crate names it with `workspace = true`, so that the workspace agrees
 # on one version. Each has `default-features = false` and names the features it uses, so that what
 # the build takes is written down and a new default of a crate can't add to it.
 [workspace.dependencies]
+diesel = { version = "2.3.14", features = ["postgres_backend"], default-features = false }
 prost = { version = "0.14.4", features = ["derive"], default-features = false }
 tokio = { version = "1.54.1", features = ["macros", "net", "rt-multi-thread", "signal"], default-features = false }
 tokio-stream = { version = "0.1.19", default-features = false }

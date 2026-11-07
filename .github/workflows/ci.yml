@@ -112,6 +112,62 @@ jobs:
       - name: Deny
         run: nix run --no-update-lock-file .#dev -- deny
 
+  # The migrations, run and reverted on a Postgres started inside the derivation.
+  migrations:
+    runs-on: ubuntu-latest
+    # Compiles nothing, so a cold store only fetches.
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          # Depth 2 also gets the parents of what this checks out, as in `mutants`, so the diff
+          # below is what this adds to `main`, on a pull request's merge commit and on a push alike.
+          fetch-depth: 2
+
+      # A database records only a migration's version. It never sees an edit to one that it ran, and
+      # it runs a new one whatever its name, so a name that sorts before what main holds runs last
+      # on an old database and earlier on a new one. The check below starts empty, so it sees
+      # neither. Before nix, as this needs only git. On a push too: a pull request's run can predate
+      # what merged ahead of it, and `publish` needs this job.
+      - name: Migrations only grow
+        run: |
+          changed="$(git diff --no-renames --name-only --diff-filter=a HEAD^1 HEAD -- migrations/)"
+          if [ -n "$changed" ]; then
+            printf '%s\n' "$changed" >&2
+            echo "a database that ran these never sees the change: add a new migration" >&2
+            exit 1
+          fi
+
+          newest="$(git ls-tree --name-only HEAD^1 migrations/ | sort | tail -n 1)"
+          git diff --name-only --diff-filter=A HEAD^1 HEAD -- migrations/ |
+            cut -d / -f 1,2 | sort -u |
+            while read -r added; do
+              if [[ ! "$added" > "$newest" ]]; then
+                echo "$added has to sort after $newest, which main holds: rename it" >&2
+                exit 1
+              fi
+            done
+
+      - uses: cachix/install-nix-action@75c75c31ebece974e48ebc36b4ad125bd97bd97b # v31.11.3
+        with:
+          extra_nix_config: keep-outputs = true
+
+      # The nix store, as in `clippy`. The key takes only what the store holds: a new migration
+      # rebuilds one empty derivation here, as a change to the code does in `fmt`.
+      - uses: nix-community/cache-nix-action@7df957e333c1e5da7721f60227dbba6d06080569 # v7.0.2
+        with:
+          primary-key: nix-${{ github.job }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('flake.nix', 'flake.lock', 'nix/**') }}
+          restore-prefixes-first-match: nix-${{ github.job }}-${{ runner.os }}-${{ runner.arch }}-
+          save: ${{ github.ref == 'refs/heads/main' }}
+          gc-max-store-size: 0
+
+      # Not `--out-link migrations`, which is the directory of the migrations.
+      - name: Migrations
+        run: >-
+          nix build -L --no-update-lock-file --out-link migrations-check
+          .#checks.x86_64-linux.migrations
+
   # The package, whose derivation runs the tests in its sandbox, and the image that holds it.
   package:
     runs-on: ubuntu-latest
@@ -188,7 +244,7 @@ jobs:
     # A pull request's ref is refs/pull/N/merge, so this job is skipped there.
     if: github.ref == 'refs/heads/main'
     # Not `mutants`: it is skipped on a push, and a job that needs a skipped job is skipped too.
-    needs: [clippy, fmt, lint, package]
+    needs: [clippy, fmt, lint, migrations, package]
     runs-on: ubuntu-latest
     # Pushes a small image twice.
     timeout-minutes: 10

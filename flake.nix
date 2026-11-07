@@ -89,6 +89,8 @@
             pkgs.stdenv.cc
           ];
 
+          postgres = import ./nix/postgres.nix { inherit pkgs; };
+
           # What the tests run over, here and in `dev test`.
           testRun = "--workspace";
 
@@ -96,12 +98,14 @@
           # run is what ends a hung doctest.
           doctestLimit = "timeout 10m";
 
-          # What the derivations share.
+          # What the derivations share. `--workspace`, as cargo otherwise takes only the root
+          # package, and what only another member depends on would compile again on every change to
+          # the code.
           common = {
             pname = "scaffold";
             inherit version src;
             strictDeps = true;
-            cargoExtraArgs = "--locked";
+            cargoExtraArgs = "--locked --workspace";
             nativeBuildInputs = [ pkgs.protobuf ];
             nativeCheckInputs = [ pkgs.cargo-nextest ];
           };
@@ -193,6 +197,8 @@
             // {
               src = lintSrc;
               cargoArtifacts = deps;
+              # `clippyRun` names `--workspace`, and cargo takes it only once.
+              cargoExtraArgs = "--locked";
               cargoClippyExtraArgs = "${clippyRun} -- -D warnings";
               # A check: nothing to test, and no `target/` that anything builds on.
               doCheck = false;
@@ -227,8 +233,99 @@
                 touch "$out"
               '';
 
+          # What rots with nothing to check it: a down.sql that doesn't revert, and a schema.rs that
+          # isn't what the migrations make. A down.sql can fail to revert without failing to run, so
+          # each revert is compared with the schema from before that migration ran. One at a time,
+          # as the migration that made a table would drop what a later down.sql left on it, and
+          # reverting them all would show nothing. Not diesel's own table, which a revert leaves
+          # behind. Not the data, as a good revert of seeded rows can leave a sequence further on.
+          # Not what a dump of the schema leaves out, so a down.sql that leaves behind a role, or a
+          # setting on the database, passes.
+          #
+          # Each path is named, as in `cargoFiles`, so one that is gone fails the evaluation. There
+          # is no migration yet, so migrations/.gitkeep holds the directory, as diesel fails without
+          # one. It stays: the job's step refuses a removal, and it sorts before any migration.
+          migrations =
+            pkgs.runCommand "scaffold-migrations"
+              {
+                nativeBuildInputs = [
+                  (postgres.cluster { directory = ''"$NIX_BUILD_TOP/postgres"''; })
+                  pkgs.diesel-cli
+                  postgres.postgresql
+                ];
+                src = pkgs.lib.fileset.toSource {
+                  root = ./.;
+                  fileset = pkgs.lib.fileset.unions [
+                    ./db/src/schema.rs
+                    ./diesel.toml
+                    ./migrations
+                  ];
+                };
+
+                # The cluster listens on loopback, which Darwin's sandbox otherwise refuses.
+                __darwinAllowLocalNetworking = true;
+              }
+              ''
+                cd "$src"
+
+                trap 'postgres-cluster stop' EXIT
+                postgres-cluster start
+                DATABASE_URL="$(postgres-cluster url)"
+                export DATABASE_URL
+
+                # A fixed key, as pg_dump writes a random one into each dump otherwise.
+                dump() {
+                  pg_dump --schema-only --restrict-key=check \
+                    --exclude-table=__diesel_schema_migrations "$DATABASE_URL"
+                }
+
+                # With no migrations the pattern below would otherwise stand for itself.
+                shopt -s nullglob
+
+                # Through a directory that grows, as `diesel migration run` runs all that it finds.
+                one_at_a_time="$NIX_BUILD_TOP/one-at-a-time"
+                mkdir "$one_at_a_time"
+                names=()
+                for migration in migrations/*; do
+                  name="$(basename "$migration")"
+                  names+=("$name")
+                  dump > "$NIX_BUILD_TOP/before-$name"
+                  ln -s "$src/$migration" "$one_at_a_time/"
+                  diesel migration run --migration-dir "$one_at_a_time"
+                done
+
+                # Last to first, the order that diesel reverts them in.
+                for ((index = ''${#names[@]} - 1; index >= 0; index--)); do
+                  name="''${names[index]}"
+                  diesel migration revert --number=1 --migration-dir "$one_at_a_time"
+                  dump > "$NIX_BUILD_TOP/reverted"
+                  if ! diff -u "$NIX_BUILD_TOP/before-$name" "$NIX_BUILD_TOP/reverted"; then
+                    echo "the down.sql of $name left behind what the diff above shows" >&2
+                    exit 1
+                  fi
+                done
+
+                diesel migration run
+
+                # `start` read its settings back before any migration ran, and a setting that a
+                # migration puts on the database or the role outranks the command line.
+                if ! postgres-cluster start; then
+                  echo "a migration changed a setting that postgres-cluster start reads back" >&2
+                  exit 1
+                fi
+
+                diesel print-schema > "$NIX_BUILD_TOP/schema.rs"
+                if ! diff -u db/src/schema.rs "$NIX_BUILD_TOP/schema.rs"; then
+                  echo "db/src/schema.rs isn't what the migrations make: run dev schema" >&2
+                  exit 1
+                fi
+
+                touch "$out"
+              '';
+
           # The project CLI, and the only place the recipes are written down. They live in
-          # nix/dev/commands, one file for each command, as nix strings. A script on disk would be a
+          # nix/dev/commands, one file for each command, as nix strings, and the Postgres ones call
+          # nix/postgres.nix, as the sandbox starts the same cluster. A script on disk would be a
           # second way to run them, one that bypasses the pinned toolchain, so `nix develop` and
           # `nix run .#dev` are the only ways in. writeShellApplication runs shellcheck over each
           # command at build time.
@@ -240,6 +337,7 @@
               clippyRun
               testRun
               doctestLimit
+              postgres
               ;
             testTools = common.nativeCheckInputs;
           };
@@ -254,7 +352,12 @@
           // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux { inherit image; };
 
           checks = {
-            inherit clippy fmtRust fmtNix;
+            inherit
+              clippy
+              fmtRust
+              fmtNix
+              migrations
+              ;
           };
 
           formatter = pkgs.writeShellApplication {
@@ -277,7 +380,9 @@
             packages = buildTools ++ [
               dev
               pkgs.cargo-nextest
+              pkgs.diesel-cli
               pkgs.grpcurl
+              postgres.postgresql
             ];
 
             shellHook = ''
@@ -293,7 +398,7 @@
 
       packages = nixpkgs.lib.mapAttrs (_: built: built.packages) bySystem;
 
-      # clippy and the formatters.
+      # clippy, the formatters and the migrations.
       checks = nixpkgs.lib.mapAttrs (_: built: built.checks) bySystem;
 
       formatter = nixpkgs.lib.mapAttrs (_: built: built.formatter) bySystem;

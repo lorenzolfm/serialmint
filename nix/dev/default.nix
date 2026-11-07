@@ -6,9 +6,13 @@
   testRun,
   doctestLimit,
   testTools,
+  postgres,
 }:
 let
   inherit (pkgs) lib;
+
+  # This checkout's cluster. `dev` runs each command from the root, and .gitignore holds the name.
+  localPostgres = postgres.cluster { directory = ''"$PWD/.postgres"''; };
 
   records = map (
     file:
@@ -21,6 +25,8 @@ let
         testRun
         doctestLimit
         testTools
+        postgres
+        localPostgres
         ;
     }
   ) (builtins.attrNames (builtins.readDir ./commands));
@@ -49,8 +55,15 @@ let
     "printf '  %s%-${toString width}s%s  %s\\n' \"$cyan\" ${lib.escapeShellArg (signature record)} \"$reset\" ${lib.escapeShellArg record.help}"
   ) records;
 
+  # A command with no usage takes no arguments, so that a mistyped flag can't pass for nothing.
   dispatch = lib.concatMapStringsSep "\n" (record: ''
     ${record.name})
+      ${lib.optionalString (record.usage == "") ''
+        if [ "$#" -ne 0 ]; then
+          error "dev ${record.name} takes no arguments"
+          exit 2
+        fi
+      ''}
       enter_checkout
       exec ${program record} "$@"
       ;;
