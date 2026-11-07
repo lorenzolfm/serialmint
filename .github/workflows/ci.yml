@@ -112,10 +112,11 @@ jobs:
       - name: Deny
         run: nix run --no-update-lock-file .#dev -- deny
 
-  # The package, whose derivation runs the tests in its sandbox.
+  # The package, whose derivation runs the tests in its sandbox, and the image that holds it.
   package:
     runs-on: ubuntu-latest
-    # A cold store's build, 10m for the doctests, and 180s for each test that hangs.
+    # A cold store's build, 10m for the doctests, 180s for each test that hangs, and a minute for
+    # the image.
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -137,6 +138,103 @@ jobs:
       # `.#default`, so that a rename of the crate leaves this line alone.
       - name: Build and test
         run: nix build -L --no-update-lock-file .#default
+
+      # `--out-link`, as `result` already holds the package for the cache.
+      - name: Build the image
+        run: nix build -L --no-update-lock-file --out-link image .#image
+
+      # What `publish` pushes. The build checks what the image holds, but only a daemon can start
+      # it, and a derivation has none. A pull request starts it too, so a broken image shows there.
+      #
+      # The label has to name the commit that `publish` tags, and a dirty tree's says `dirty`.
+      #
+      # An empty main exits and a server stays up, so still running after 10s counts as started.
+      # Once main is a server, an exit 0 should stop counting.
+      - name: Check and start the image
+        run: |
+          image=$(docker load --input image | sed -n 's/^Loaded image: //p')
+
+          revision=$(docker inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$image")
+          if [ "$revision" != "$GITHUB_SHA" ]; then
+            echo "the image's label says $revision and this run is of $GITHUB_SHA" >&2
+            exit 1
+          fi
+
+          container=$(docker run --detach --read-only --network none "$image")
+          timeout 10 docker wait "$container" || true
+          docker logs "$container"
+          code=$(docker inspect --format '{{if .State.Running}}0{{else}}{{.State.ExitCode}}{{end}}' "$container")
+          if [ "$code" != 0 ]; then
+            echo "the image exited with $code" >&2
+            exit 1
+          fi
+
+      # For `publish`, which pushes these bytes and builds nothing. Main only, as artifacts share
+      # the plan's storage with Packages, and a day is enough to re-run a failed push.
+      - if: github.ref == 'refs/heads/main'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: image
+          path: image
+          if-no-files-found: error
+          retention-days: 1
+          # It is gzipped already.
+          compression-level: 0
+
+  # Pushes the image that `package` built and started. This is the one token that can write, so it
+  # stays off any runner that builds or runs the code: no Nix, as install-nix-action writes the
+  # job's token to /etc/nix/nix.conf, and no checkout, as nothing here reads the code.
+  publish:
+    # A pull request's ref is refs/pull/N/merge, so this job is skipped there.
+    if: github.ref == 'refs/heads/main'
+    # Not `mutants`: it is skipped on a push, and a job that needs a skipped job is skipped too.
+    needs: [clippy, fmt, lint, package]
+    runs-on: ubuntu-latest
+    # Pushes a small image twice.
+    timeout-minutes: 10
+    permissions:
+      contents: read # To ask below which commit is the tip of main.
+      packages: write # To push the image.
+    # Runs on main overlap, so this takes them one at a time, in no promised order, which the check
+    # below allows for. `queue: max` keeps up to 100 waiting. By default a job that arrives cancels
+    # the one pending, so an older commit's could cancel the tip's, and `main` would stay behind
+    # with the tip green.
+    concurrency:
+      group: publish
+      queue: max
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: image
+
+      - name: Push
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          image=$(docker load --input image | sed -n 's/^Loaded image: //p')
+          # A registry takes a lower-case name, and a GitHub owner needn't have one.
+          target="ghcr.io/${GITHUB_REPOSITORY,,}"
+          echo "$GH_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+
+          push() {
+            docker tag "$image" "$target:$1"
+            docker push "$target:$1"
+          }
+
+          # `sha-` first, so that `main` never names an image without a commit tag.
+          push "sha-$GITHUB_SHA"
+
+          # A commit's run can get here after a newer commit's. Only the tip moves `main`, so `main`
+          # never goes back. A newer commit that fails leaves `main` behind and not wrong.
+          #
+          # Assigned on a line of its own: inside the test below, a `gh` that failed would read as
+          # "not the tip" and the step would pass.
+          tip=$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)
+          if [ "$tip" = "$GITHUB_SHA" ]; then
+            push main
+          else
+            echo "$GITHUB_SHA is no longer the tip of main, so main stays where it is"
+          fi
 
   # Each mutant on the lines that a pull request changes. A missed mutant fails the job. A push has
   # no such diff. No cache: cargo builds in a tree of its own here and not in the store, so a store

@@ -10,6 +10,7 @@
 
   outputs =
     {
+      self,
       nixpkgs,
       rust-overlay,
       crane,
@@ -131,6 +132,51 @@
             }
           );
 
+          binary = pkgs.lib.getExe scaffold;
+
+          # The package and what it links. The user is a number, as the image has no /etc/passwd to
+          # name one in. The commit is read here and nowhere else, so a new commit rebuilds only the
+          # image.
+          uncheckedImage = pkgs.dockerTools.buildLayeredImage {
+            name = common.pname;
+            tag = "local";
+            config = {
+              Entrypoint = [ binary ];
+              User = "65532:65532";
+              Labels = {
+                "org.opencontainers.image.revision" = self.rev or "dirty";
+                "org.opencontainers.image.source" = scaffold.meta.homepage;
+              };
+            };
+          };
+
+          # An image that would run as root, or with anything but the package's binary in a `bin`,
+          # doesn't build, as a package whose tests fail doesn't. That catches a shell or a compiler
+          # under any name, as long as it installs to a `bin`, as they do. A list of names wouldn't,
+          # and couldn't say "gcc": the binary links gcc's runtime libraries, and those stay.
+          image = pkgs.runCommand "scaffold-image.tar.gz" { nativeBuildInputs = [ pkgs.jq ]; } ''
+            tar -xzf ${uncheckedImage}
+
+            config=$(jq -r '.[0].Config' manifest.json)
+            user=$(jq -r '.config.User // ""' "$config")
+            case "''${user%%:*}" in
+              "" | 0 | root)
+                echo "the image would run as root" >&2
+                exit 1
+                ;;
+            esac
+
+            jq -r '.[0].Layers[]' manifest.json | while read -r layer; do
+              tar --list --absolute-names --file "$layer"
+            done > files
+            if grep -E '(^|/)s?bin/.' files | grep -vxF '${binary}'; then
+              echo "the image holds the programs above, and it should hold only ${binary}" >&2
+              exit 1
+            fi
+
+            ln -s ${uncheckedImage} "$out"
+          '';
+
           # The run of clippy, which `dev clippy` makes in the tree you are editing and the check
           # below makes in the sandbox. Both in release, crane's profile, so that they read the same
           # `cfg(debug_assertions)`. Code behind that cfg is linted by neither.
@@ -197,7 +243,13 @@
           };
         in
         {
-          inherit dev scaffold;
+          packages = {
+            # `dev` is exposed so that `nix run .#dev -- clippy` works without a devshell.
+            inherit dev scaffold;
+            default = scaffold;
+          }
+          # Darwin would put a Mach-O binary in a Linux image, so it has no image to build.
+          // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux { inherit image; };
 
           checks = {
             inherit clippy fmtRust fmtNix;
@@ -236,11 +288,7 @@
     {
       devShells = nixpkgs.lib.mapAttrs (_: built: { default = built.shell; }) bySystem;
 
-      # `dev` is exposed so that `nix run .#dev -- clippy` works without a devshell.
-      packages = nixpkgs.lib.mapAttrs (_: built: {
-        inherit (built) dev scaffold;
-        default = built.scaffold;
-      }) bySystem;
+      packages = nixpkgs.lib.mapAttrs (_: built: built.packages) bySystem;
 
       # clippy and the formatters.
       checks = nixpkgs.lib.mapAttrs (_: built: built.checks) bySystem;
