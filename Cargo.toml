@@ -6,6 +6,22 @@ description = "A Rust service to copy and build on"
 repository = "https://github.com/lorenzolfm/scaffold"
 publish = false
 
+[dependencies]
+prost = { workspace = true }
+tokio = { workspace = true }
+tonic = { workspace = true }
+tonic-health = { workspace = true }
+tonic-prost = { workspace = true }
+tonic-reflection = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["process", "time"] }
+tokio-stream = { workspace = true }
+tonic = { workspace = true, features = ["channel"] }
+
+[build-dependencies]
+tonic-prost-build = { workspace = true }
+
 [lints]
 workspace = true
 
@@ -16,6 +32,14 @@ members = []
 # on one version. Each has `default-features = false` and names the features it uses, so that what
 # the build takes is written down and a new default of a crate can't add to it.
 [workspace.dependencies]
+prost = { version = "0.14.4", features = ["derive"], default-features = false }
+tokio = { version = "1.54.1", features = ["macros", "net", "rt-multi-thread", "signal"], default-features = false }
+tokio-stream = { version = "0.1.19", default-features = false }
+tonic = { version = "0.14.9", features = ["codegen", "router", "server"], default-features = false }
+tonic-health = { version = "0.14.9", default-features = false }
+tonic-prost = { version = "0.14.9", default-features = false }
+tonic-prost-build = { version = "0.14.9", features = ["transport"], default-features = false }
+tonic-reflection = { version = "0.14.9", features = ["server"], default-features = false }
 
 # An overflow panics in production too, and the flake's tests run in this profile.
 [profile.release]

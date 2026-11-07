@@ -45,7 +45,7 @@ jobs:
       # wrong build. Before main saves, the store is collected down to what this job built.
       - uses: nix-community/cache-nix-action@7df957e333c1e5da7721f60227dbba6d06080569 # v7.0.2
         with:
-          primary-key: nix-${{ github.job }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('flake.nix', 'flake.lock', 'nix/**', 'rust-toolchain.toml', 'Cargo.lock', '**/Cargo.toml', '**/*.rs', 'clippy.toml', 'rustfmt.toml', '.config/nextest.toml') }}
+          primary-key: nix-${{ github.job }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('flake.nix', 'flake.lock', 'nix/**', 'rust-toolchain.toml', 'Cargo.lock', '**/Cargo.toml', '**/*.rs', 'proto/**', 'clippy.toml', 'rustfmt.toml', '.config/nextest.toml') }}
           restore-prefixes-first-match: nix-${{ github.job }}-${{ runner.os }}-${{ runner.arch }}-
           save: ${{ github.ref == 'refs/heads/main' }}
           gc-max-store-size: 0
@@ -130,7 +130,7 @@ jobs:
       # The nix store, as in `clippy`.
       - uses: nix-community/cache-nix-action@7df957e333c1e5da7721f60227dbba6d06080569 # v7.0.2
         with:
-          primary-key: nix-${{ github.job }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('flake.nix', 'flake.lock', 'nix/**', 'rust-toolchain.toml', 'Cargo.lock', '**/Cargo.toml', '**/*.rs', 'clippy.toml', 'rustfmt.toml', '.config/nextest.toml') }}
+          primary-key: nix-${{ github.job }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('flake.nix', 'flake.lock', 'nix/**', 'rust-toolchain.toml', 'Cargo.lock', '**/Cargo.toml', '**/*.rs', 'proto/**', 'clippy.toml', 'rustfmt.toml', '.config/nextest.toml') }}
           restore-prefixes-first-match: nix-${{ github.job }}-${{ runner.os }}-${{ runner.arch }}-
           save: ${{ github.ref == 'refs/heads/main' }}
           gc-max-store-size: 0
@@ -148,8 +148,8 @@ jobs:
       #
       # The label has to name the commit that `publish` tags, and a dirty tree's says `dirty`.
       #
-      # An empty main exits and a server stays up, so still running after 10s counts as started.
-      # Once main is a server, an exit 0 should stop counting.
+      # A server stays up, so still running after 10s counts as started, and any exit is a failure.
+      # `--network none` leaves the container its loopback, which is enough to bind.
       - name: Check and start the image
         run: |
           image=$(docker load --input image | sed -n 's/^Loaded image: //p')
@@ -160,12 +160,12 @@ jobs:
             exit 1
           fi
 
-          container=$(docker run --detach --read-only --network none "$image")
+          container=$(docker run --detach --read-only --network none --env GRPC_SOCKET=0.0.0.0:50051 "$image")
           timeout 10 docker wait "$container" || true
           docker logs "$container"
-          code=$(docker inspect --format '{{if .State.Running}}0{{else}}{{.State.ExitCode}}{{end}}' "$container")
-          if [ "$code" != 0 ]; then
-            echo "the image exited with $code" >&2
+          state=$(docker inspect --format '{{if .State.Running}}running{{else}}{{.State.ExitCode}}{{end}}' "$container")
+          if [ "$state" != running ]; then
+            echo "the image exited with $state" >&2
             exit 1
           fi
 

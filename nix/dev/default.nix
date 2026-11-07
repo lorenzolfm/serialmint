@@ -4,7 +4,6 @@
   buildTools,
   clippyRun,
   testRun,
-  nextestRun,
   doctestLimit,
   testTools,
 }:
@@ -20,7 +19,6 @@ let
         buildTools
         clippyRun
         testRun
-        nextestRun
         doctestLimit
         testTools
         ;

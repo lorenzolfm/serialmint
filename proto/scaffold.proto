@@ -1,0 +1,12 @@
+syntax = "proto3";
+package scaffold;
+
+import "google/protobuf/empty.proto";
+
+service Scaffold {
+  rpc Ping(google.protobuf.Empty) returns (PingResponse);
+}
+
+message PingResponse {
+  string message = 1;
+}

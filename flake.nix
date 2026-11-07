@@ -55,6 +55,7 @@
           cargoFiles = pkgs.lib.fileset.unions [
             (craneLib.fileset.cargoTomlAndLock ./.)
             (craneLib.fileset.rust ./.)
+            ./proto
           ];
 
           src = pkgs.lib.fileset.toSource {
@@ -84,14 +85,12 @@
           buildTools = [
             toolchain
             pkgs.coreutils
+            pkgs.protobuf
             pkgs.stdenv.cc
           ];
 
           # What the tests run over, here and in `dev test`.
           testRun = "--workspace";
-
-          # nextest fails a run with no tests. Remove the flag with the first test.
-          nextestRun = "--no-tests=warn ${testRun}";
 
           # nextest runs no doctests, and `cargo test` has no limit on one, so a limit on the whole
           # run is what ends a hung doctest.
@@ -103,6 +102,7 @@
             inherit version src;
             strictDeps = true;
             cargoExtraArgs = "--locked";
+            nativeBuildInputs = [ pkgs.protobuf ];
             nativeCheckInputs = [ pkgs.cargo-nextest ];
           };
 
@@ -116,10 +116,13 @@
               src = testSrc;
               cargoArtifacts = deps;
 
+              # The tests talk over loopback, which Darwin's sandbox otherwise refuses.
+              __darwinAllowLocalNetworking = true;
+
               NEXTEST_SHOW_PROGRESS = "counter";
               checkPhaseCargoCommand = ''
                 cargo nextest run --cargo-profile "$CARGO_PROFILE" --profile ci \
-                  --test-threads "$NIX_BUILD_CORES" --locked ${nextestRun}
+                  --test-threads "$NIX_BUILD_CORES" --locked ${testRun}
                 ${doctestLimit} cargo test --profile "$CARGO_PROFILE" --doc --locked ${testRun}
               '';
 
@@ -236,7 +239,6 @@
               buildTools
               clippyRun
               testRun
-              nextestRun
               doctestLimit
               ;
             testTools = common.nativeCheckInputs;
@@ -275,6 +277,7 @@
             packages = buildTools ++ [
               dev
               pkgs.cargo-nextest
+              pkgs.grpcurl
             ];
 
             shellHook = ''
