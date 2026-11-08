@@ -58,9 +58,16 @@ CREATE DOMAIN uuidv7 AS UUID CONSTRAINT uuidv7_version_7 CHECK (
 
 COMMENT ON DOMAIN uuidv7 IS 'A uuid of version 7, of the RFC 9562 variant: db::types::Uuidv7.';
 
--- Each column is named for its domain, as the table is there to hold one of each.
+-- A sample: the example of every domain and of one feature through every layer, which a copy
+-- follows and then deletes. One write makes a sample, two reads find one by its public id or a page
+-- of them, and one state change, archive, is refused when the sample is archived already. Each
+-- column after archived_at is named for its domain, as the table is there to hold one of each. Each
+-- time is the writing transaction's, as the code gives it, and no column has a DEFAULT.
 CREATE TABLE samples (
   id INT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  public_id uuidv7 NOT NULL CONSTRAINT samples_public_id_unique UNIQUE,
+  created_at TIMESTAMPTZ NOT NULL,
+  archived_at TIMESTAMPTZ,
   non_empty_text non_empty_text NOT NULL,
   non_empty_bytea non_empty_bytea NOT NULL,
   pos_smallint pos_smallint NOT NULL,
@@ -70,7 +77,40 @@ CREATE TABLE samples (
   non_neg_int non_neg_int NOT NULL,
   non_neg_bigint non_neg_bigint NOT NULL,
   tautology tautology NOT NULL,
-  uuidv7 uuidv7 NOT NULL
+  uuidv7 uuidv7 NOT NULL,
+  -- The public id starts with created_at's millisecond, as db::types::Uuidv7::new makes it, so a
+  -- list in the order of public ids is in the order the samples were made in. Both round down: the
+  -- uuid to its millisecond, and created_at, in microseconds, lies within it.
+  CONSTRAINT samples_public_id_of_created_at CHECK (
+    created_at >= uuid_extract_timestamp(public_id)
+    AND created_at < uuid_extract_timestamp(public_id) + INTERVAL '1 millisecond'
+  )
 );
 
-COMMENT ON TABLE samples IS 'A value of each domain, which a copy follows and then deletes.';
+COMMENT ON TABLE samples IS
+  'A value of each domain, the example of one feature, which a copy follows and then deletes.';
+
+COMMENT ON COLUMN samples.public_id IS
+  'What a client knows the sample by, made by the server. id never leaves the server.';
+
+COMMENT ON COLUMN samples.archived_at IS
+  'When the sample was archived, NULL until then. samples_archive_once lets it be set once.';
+
+-- A sample changes once: archiving it sets archived_at, and no column else, and after that nothing
+-- changes it. Every column but archived_at is compared, so a column added later is held too. It
+-- doesn't hold against a DELETE, a TRUNCATE, or the owner disabling it. archived_at isn't held to
+-- be after created_at: the two come from two transactions, and a clock that steps back between
+-- them would make a valid archive fail.
+CREATE FUNCTION samples_archive_once() RETURNS TRIGGER LANGUAGE plpgsql AS $$
+BEGIN
+  IF OLD.archived_at IS NULL AND NEW.archived_at IS NOT NULL
+     AND to_jsonb(NEW) - 'archived_at' = to_jsonb(OLD) - 'archived_at' THEN
+    RETURN NEW;
+  END IF;
+  RAISE EXCEPTION 'a sample changes only when it is archived, once'
+    USING ERRCODE = 'check_violation', CONSTRAINT = 'samples_archive_once';
+END
+$$;
+
+CREATE TRIGGER samples_archive_once BEFORE UPDATE ON samples
+  FOR EACH ROW EXECUTE FUNCTION samples_archive_once();

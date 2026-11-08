@@ -1,5 +1,5 @@
-//! The real binary, started and stopped as a deployment does. `grpc` and `proto` live in the bin, so
-//! this can't name the service, and it asks through the clients of health and reflection.
+//! The real binary, started and stopped as a deployment does. `grpc` and `proto` live in the bin,
+//! so this can't name the service, and it asks through the clients of health and reflection.
 
 use std::{net::TcpListener, time::Duration};
 

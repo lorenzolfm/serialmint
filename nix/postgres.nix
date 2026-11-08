@@ -139,7 +139,11 @@ let
       # with what `SHOW` prints, so a space or a quote would split it or end it.
       isPlain = text: builtins.match "[A-Za-z0-9._-]+" text != null;
       assertPlain =
-        what: text: lib.assertMsg (isPlain text) "postgres.cluster: ${what} '${text}' needs quoting";
+        what: text:
+        let
+          message = "postgres.cluster: ${what} '${text}' needs quoting";
+        in
+        lib.assertMsg (isPlain text) message;
     in
     assert assertPlain "the database" database;
     assert lib.all (assertPlain "the setting") (lib.attrNames settings);

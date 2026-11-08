@@ -1,0 +1,155 @@
+//! What `queries::samples` holds on its own: the id that an archive target gives is its row's, the
+//! bound and the order of `list_after_public_id`, which the feature's pages ask one more of, and
+//! the guard of `archive_by_id`, which the feature can't reach, as it archives only a sample that
+//! it read as not archived.
+
+use std::{
+    num::NonZeroUsize,
+    sync::{
+        Arc,
+        atomic::{AtomicI64, Ordering},
+    },
+    time::Duration,
+};
+
+use db::{
+    Db, Error, WaitTimeout,
+    prelude::*,
+    queries::samples::{self, NewSample, Sample},
+    schema,
+    types::{
+        NonEmptyBytea, NonEmptyText, NonNegBigint, NonNegInt, NonNegSmallint, PosBigint, PosInt,
+        PosSmallint, Tautology, Uuidv7,
+    },
+};
+use diesel::result::Error as DieselError;
+use time::OffsetDateTime;
+use tokio_postgres::NoTls;
+use uuid::Uuid;
+
+/// Far more than any test here waits for a connection.
+const CONNECTION_WAIT_MAX: WaitTimeout = WaitTimeout::new(Duration::from_secs(10)).unwrap();
+
+/// A second further on at each read, so that each transaction has a time of its own.
+fn stepping_clock() -> Arc<db::Clock> {
+    let reads = AtomicI64::new(0);
+    Arc::new(move || {
+        let read = reads.fetch_add(1, Ordering::SeqCst);
+        OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(1_762_600_000 + read)
+    })
+}
+
+async fn setup() -> Result<(db::testing::Database, Db), db::BuildError> {
+    let database = db::testing::database().await;
+    let clock = stepping_clock();
+    let db = Db::build_with_clock(database.url(), NonZeroUsize::MIN, CONNECTION_WAIT_MAX, clock)?;
+    Ok((database, db))
+}
+
+/// A sample whose text is `text`, and whose other values are each the least its rule takes.
+fn sample(text: &str) -> Result<NewSample, Box<dyn std::error::Error>> {
+    let v7 = Uuid::from_u128(0x0190_0000_0000_7000_8000_0000_0000_0000);
+    Ok(NewSample {
+        non_empty_text: NonEmptyText::try_from(text.to_owned())?,
+        non_empty_bytea: NonEmptyBytea::try_from(vec![0])?,
+        pos_smallint: PosSmallint::try_from(1)?,
+        pos_int: PosInt::try_from(1)?,
+        pos_bigint: PosBigint::try_from(1)?,
+        non_neg_smallint: NonNegSmallint::try_from(0)?,
+        non_neg_int: NonNegInt::try_from(0)?,
+        non_neg_bigint: NonNegBigint::try_from(0)?,
+        tautology: Tautology,
+        uuidv7: Uuidv7::try_from(v7)?,
+    })
+}
+
+async fn create(db: &Db, text: &str) -> Result<Sample, Box<dyn std::error::Error>> {
+    let sample = sample(text)?;
+    Ok(db.write(async |conn| samples::create(conn, &sample).await).await?)
+}
+
+/// Archives the sample of `public_id`, with no look at whether it is archived, as the feature's
+/// gate would, or `None` where no sample has it.
+async fn archive(db: &Db, public_id: Uuidv7) -> Result<Option<Sample>, Error> {
+    db.write(async |conn| {
+        let Some(target) = samples::find_archive_target_by_public_id(conn, public_id).await? else {
+            return Ok(None);
+        };
+        samples::archive_by_id(conn, target.id).await.map(Some)
+    })
+    .await
+}
+
+/// Each archive target holds the id that its sample's row holds, as a client outside `Db` reads
+/// it, and each id finds its own row and no other.
+#[tokio::test]
+async fn an_archive_target_holds_its_row_s_id_and_that_id_finds_it() {
+    let (database, db) = setup().await.unwrap();
+    let (client, connection) = tokio_postgres::connect(database.url(), NoTls).await.unwrap();
+    tokio::spawn(connection);
+    let mut created = Vec::new();
+    for text in ["first", "second"] {
+        created.push(create(&db, text).await.unwrap());
+    }
+
+    let mut ids = Vec::new();
+    for sample in &created {
+        let public_id = sample.public_id;
+        let target =
+            db.read(async |conn| samples::find_archive_target_by_public_id(conn, public_id).await);
+        ids.push(target.await.unwrap().unwrap().id);
+    }
+
+    let rows = client.query("SELECT id FROM samples ORDER BY id", &[]).await.unwrap();
+    let stored: Vec<i32> = rows.iter().map(|row| row.get(0)).collect();
+    assert_eq!(ids.iter().map(|id| **id).collect::<Vec<_>>(), stored);
+    for (id, sample) in ids.into_iter().zip(&created) {
+        let found = db.read(async |conn| {
+            let find = schema::samples::table.find(id).select(schema::samples::public_id);
+            find.load::<Uuidv7>(conn).await
+        });
+        assert_eq!(found.await.unwrap(), [sample.public_id]);
+    }
+}
+
+/// Archived ones too, in the order of their public ids, after `after` or from the first, and no
+/// more than `limit`.
+#[tokio::test]
+async fn lists_at_most_its_limit_in_the_order_of_public_ids_after_the_one_given() {
+    let (_database, db) = setup().await.unwrap();
+    let mut created = Vec::new();
+    for text in ["a", "b", "c", "d"] {
+        created.push(create(&db, text).await.unwrap());
+    }
+    created[1] = archive(&db, created[1].public_id).await.unwrap().unwrap();
+    // A second apart, so in the order they were made in, as their public ids start with it.
+    let mut by_public_id = created.clone();
+    by_public_id.sort_by_key(|sample| sample.public_id);
+    assert_eq!(by_public_id, created);
+    let list = async |after, limit| {
+        let list = db.read(async |conn| samples::list_after_public_id(conn, after, limit).await);
+        list.await.unwrap()
+    };
+
+    assert_eq!(list(None, 0).await, []);
+    assert_eq!(list(None, 3).await, created[..3]);
+    assert_eq!(list(None, 4).await, created);
+    assert_eq!(list(None, u16::MAX).await, created);
+    assert_eq!(list(Some(created[0].public_id), 2).await, created[1..3]);
+    assert_eq!(list(Some(created[1].public_id), 5).await, created[2..]);
+    assert_eq!(list(Some(created[3].public_id), 5).await, []);
+}
+
+/// The second archive, at a later time, touches no row, and the sample keeps the time of the first.
+#[tokio::test]
+async fn archive_by_id_leaves_an_archived_sample_s_time_as_it_was() {
+    let (_database, db) = setup().await.unwrap();
+    let sample = create(&db, "a").await.unwrap();
+
+    let archived = archive(&db, sample.public_id).await.unwrap().unwrap();
+    let again = archive(&db, sample.public_id).await;
+
+    assert!(matches!(again, Err(Error::Query(DieselError::NotFound))), "{again:?}");
+    let found = db.read(async |conn| samples::find_by_public_id(conn, sample.public_id).await);
+    assert_eq!(found.await.unwrap(), Some(archived));
+}

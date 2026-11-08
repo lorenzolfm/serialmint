@@ -1,5 +1,7 @@
 DROP TABLE samples;
 
+DROP FUNCTION samples_archive_once();
+
 DROP DOMAIN uuidv7;
 
 DROP DOMAIN tautology;

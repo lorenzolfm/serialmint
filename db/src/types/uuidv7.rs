@@ -9,9 +9,9 @@ use diesel::{
     serialize::{self, Output, ToSql},
     sql_types::Uuid as SqlUuid,
 };
-use uuid::{Uuid, Variant};
+use uuid::{Timestamp, Uuid, Variant};
 
-use crate::schema::sql_types;
+use crate::{TxnAt, schema::sql_types};
 
 /// A uuid of version 7, of the variant that RFC 9562 describes, the `uuidv7` domain. The version is
 /// four bits that any uuid has, and only that variant gives them a meaning, so the version alone
@@ -39,6 +39,29 @@ impl Deref for Uuidv7 {
 
     fn deref(&self) -> &Self::Target {
         &self.0
+    }
+}
+
+impl Uuidv7 {
+    /// A new one, for a row that a transaction writes at `at`: `at`'s milliseconds since 1970 in
+    /// the first 48 bits, as RFC 9562 lays a version 7 out, and the system's random bits in the 74
+    /// that the version and the variant leave. So a row written in a later millisecond sorts after,
+    /// and two in the same millisecond are in no order.
+    ///
+    /// The time is the transaction's, `conn.now()`, and not the clock's, which `clippy.toml` keeps
+    /// to `Db::build`. So a retry makes a new one, as it is a new attempt with a new time. A time
+    /// of `time`'s, which ends in the year 9999, fits the 48 bits, which end in 10889.
+    ///
+    /// Panics for a time before 1970, which a version 7 can't hold.
+    #[must_use]
+    pub fn new(at: TxnAt) -> Self {
+        let at = at.get();
+        #[expect(clippy::expect_used, reason = "the one time that a version 7 can't hold")]
+        let seconds = u64::try_from(at.unix_timestamp()).expect("a time before 1970");
+        // No counter, so that every bit after the time is random.
+        let uuid = Uuid::new_v7(Timestamp::from_unix_time(seconds, at.nanosecond(), 0, 0));
+        assert!(Self::try_from(uuid).is_ok(), "{uuid}");
+        Self(uuid)
     }
 }
 
@@ -86,6 +109,8 @@ impl FromSql<sql_types::Uuidv7, Pg> for Uuidv7 {
 
 #[cfg(test)]
 mod tests {
+    use time::OffsetDateTime;
+
     use super::*;
 
     /// The version is the high four bits of byte 6, and the variant the high bits of byte 8.
@@ -113,5 +138,39 @@ mod tests {
         }
         assert_eq!(Uuidv7::try_from(Uuid::nil()), Err(NotUuidv7));
         assert_eq!(Uuidv7::try_from(Uuid::max()), Err(NotUuidv7));
+    }
+
+    /// The first, a time with microseconds, and the last that `time` holds.
+    const NANOS_SINCE_1970: [i128; 3] = [0, 1_762_605_296_123_456_000, 253_402_300_799_999_999_000];
+
+    #[test]
+    fn new_makes_a_version_7_of_the_millisecond_of_its_time() {
+        for nanos in NANOS_SINCE_1970 {
+            let at = TxnAt::new(OffsetDateTime::from_unix_timestamp_nanos(nanos).unwrap());
+
+            let made = Uuidv7::new(at);
+
+            assert_eq!(Uuidv7::try_from(*made), Ok(made));
+            let (seconds, subsec) = made.get_timestamp().unwrap().to_unix();
+            let millis = i128::from(seconds) * 1_000 + i128::from(subsec / 1_000_000);
+            assert_eq!(millis, nanos / 1_000_000, "{}", *made);
+        }
+    }
+
+    /// Random past the time, so two at one time differ, but for one time in 2^74.
+    #[test]
+    fn new_makes_another_each_time_at_the_same_time() {
+        let at =
+            TxnAt::new(OffsetDateTime::from_unix_timestamp_nanos(NANOS_SINCE_1970[1]).unwrap());
+
+        assert_ne!(Uuidv7::new(at), Uuidv7::new(at));
+    }
+
+    #[test]
+    #[should_panic = "a time before 1970"]
+    fn new_refuses_a_time_before_1970() {
+        let at = TxnAt::new(OffsetDateTime::from_unix_timestamp_nanos(-1_000).unwrap());
+
+        let _ = Uuidv7::new(at);
     }
 }

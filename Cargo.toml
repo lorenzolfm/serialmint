@@ -14,12 +14,20 @@ tonic = { workspace = true }
 tonic-health = { workspace = true }
 tonic-prost = { workspace = true }
 tonic-reflection = { workspace = true }
+# The `Timestamp` that the wire sends a time as, which prost maps `google.protobuf.Timestamp` to.
+prost-types = { workspace = true }
+# The time that a row holds, which a handler puts on the wire as a `Timestamp`.
+time = { workspace = true }
 # To parse the wire's text into the uuid that `db::types::Uuidv7` takes.
 uuid = { workspace = true }
 
 [dev-dependencies]
+# `managed`, to make the pool's timeout, as a test of the status for each `db::Error` does.
+deadpool = { workspace = true, features = ["managed"] }
 # `testing`, for a database of each test's own.
 db = { workspace = true, features = ["testing"] }
+# To make the errors of a statement, as a test of the status for each `db::Error` does.
+diesel = { workspace = true }
 proptest = { workspace = true }
 tokio = { workspace = true, features = ["process", "time"] }
 # To look at a test's database from outside the service.
@@ -42,16 +50,28 @@ members = ["db"]
 [workspace.dependencies]
 db = { path = "db" }
 deadpool = { version = "0.13.1", features = ["rt_tokio_1"], default-features = false }
-diesel = { version = "2.3.14", features = ["postgres_backend", "time", "uuid"], default-features = false }
+diesel = { version = "2.3.14", features = [
+  "postgres_backend",
+  "time",
+  "uuid",
+], default-features = false }
 diesel-async = { version = "0.9.2", features = ["deadpool", "postgres"], default-features = false }
 # The `Stream` that diesel-async gives a statement's rows as, which `db` reads a row at a time
 # where it stops early. diesel-async and tokio-postgres already build it, and it is traits only.
 futures-core = { version = "0.3.34", default-features = false }
 prost = { version = "0.14.4", features = ["derive"], default-features = false }
+# No `std`, which adds the conversions to and from `SystemTime` and `std::error::Error` impls. A
+# handler makes a `Timestamp` from a row's time, field by field.
+prost-types = { version = "0.14.4", default-features = false }
 # For the tests that hold each type's rule to its domain's over generated values, edges first.
 proptest = { version = "1.12.0", features = ["std"], default-features = false }
 time = { version = "0.3.55", features = ["std"], default-features = false }
-tokio = { version = "1.54.1", features = ["macros", "net", "rt-multi-thread", "signal"], default-features = false }
+tokio = { version = "1.54.1", features = [
+  "macros",
+  "net",
+  "rt-multi-thread",
+  "signal",
+], default-features = false }
 # The client that diesel-async runs on. `db` reads its URL with it, and `db::testing` connects
 # with it. diesel's own client is libpq, which links C.
 tokio-postgres = { version = "0.7.18", features = ["runtime"], default-features = false }
@@ -61,7 +81,7 @@ tonic-health = { version = "0.14.9", default-features = false }
 tonic-prost = { version = "0.14.9", default-features = false }
 tonic-prost-build = { version = "0.14.9", features = ["transport"], default-features = false }
 tonic-reflection = { version = "0.14.9", features = ["server"], default-features = false }
-# `std` and no generator: a uuid is parsed, from the wire and from a row, and made by no code here.
+# `std`, as a uuid is parsed from the wire and from a row. `db` adds `v7`, to make one.
 uuid = { version = "1.29.0", features = ["std"], default-features = false }
 
 # An overflow panics in production too, and the flake's tests run in this profile.

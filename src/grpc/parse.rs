@@ -1,7 +1,7 @@
 //! The one way that a handler turns a wire's raw value into a type that holds its rule: `parse!`
-//! on the field, which is [`parse_field`] with the field's own name. The same call takes a field that is
-//! always there and a field that protobuf makes an `Option`, such as an `optional` scalar or a
-//! message, as [`FromWire`] has an impl for `Option<T>` over each `T`'s:
+//! on the field, which is [`parse_field`] with the field's own name. The same call takes a field
+//! that is always there and a field that protobuf makes an `Option`, such as an `optional` scalar
+//! or a message, as [`FromWire`] has an impl for `Option<T>` over each `T`'s:
 //!
 //! ```ignore
 //! let proto::CreateSampleRequest { pos_int, .. } = request;

@@ -44,6 +44,7 @@ pub mod sql_types {
 
 diesel::table! {
     use diesel::sql_types::*;
+    use super::sql_types::Uuidv7;
     use super::sql_types::NonEmptyText;
     use super::sql_types::NonEmptyBytea;
     use super::sql_types::PosSmallint;
@@ -53,10 +54,12 @@ diesel::table! {
     use super::sql_types::NonNegInt;
     use super::sql_types::NonNegBigint;
     use super::sql_types::Tautology;
-    use super::sql_types::Uuidv7;
 
     samples (id) {
         id -> Int4,
+        public_id -> Uuidv7,
+        created_at -> Timestamptz,
+        archived_at -> Nullable<Timestamptz>,
         non_empty_text -> NonEmptyText,
         non_empty_bytea -> NonEmptyBytea,
         pos_smallint -> PosSmallint,

@@ -1,8 +1,8 @@
 //! The only way to Postgres: [`Db::read`] and [`Db::write`]. Each runs its closure in a
 //! transaction of its own, `SERIALIZABLE` whatever the server's default, and runs it again from the
-//! start when the server couldn't serialize it, up to [`ATTEMPTS_MAX`] in all. So the closure holds no
-//! side effects, as it can run more than once: no HTTP, no files, no messages. What it returns is
-//! what its last attempt returned.
+//! start when the server couldn't serialize it, up to [`ATTEMPTS_MAX`] in all. So the closure holds
+//! no side effects, as it can run more than once: no HTTP, no files, no messages. What it returns
+//! is what its last attempt returned.
 //!
 //! The closure gets a [`ReadConn`] or a [`WriteConn`], each inside the transaction, and runs its
 //! statements through [`Run`]. A `ReadConn` takes select statements only, and a `WriteConn`

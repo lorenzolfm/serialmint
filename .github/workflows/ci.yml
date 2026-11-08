@@ -45,7 +45,10 @@ jobs:
       # wrong build. Before main saves, the store is collected down to what this job built.
       - uses: nix-community/cache-nix-action@7df957e333c1e5da7721f60227dbba6d06080569 # v7.0.2
         with:
-          primary-key: nix-${{ github.job }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('flake.nix', 'flake.lock', 'nix/**', 'rust-toolchain.toml', 'Cargo.lock', '**/Cargo.toml', '**/*.rs', 'proto/**', 'clippy.toml', 'rustfmt.toml', '.config/nextest.toml') }}
+          primary-key: >-
+            nix-${{ github.job }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('flake.nix',
+            'flake.lock', 'nix/**', 'rust-toolchain.toml', 'Cargo.lock', '**/Cargo.toml', '**/*.rs',
+            'proto/**', 'clippy.toml', 'rustfmt.toml', '.config/nextest.toml') }}
           restore-prefixes-first-match: nix-${{ github.job }}-${{ runner.os }}-${{ runner.arch }}-
           save: ${{ github.ref == 'refs/heads/main' }}
           gc-max-store-size: 0
@@ -69,16 +72,21 @@ jobs:
           extra_nix_config: keep-outputs = true
 
       # The nix store, as in `clippy`. The key takes only what the store holds: a change to the code
-      # rebuilds one empty derivation here, which isn't worth saving the same store again.
+      # rebuilds two empty derivations here, which isn't worth saving the same store again.
       - uses: nix-community/cache-nix-action@7df957e333c1e5da7721f60227dbba6d06080569 # v7.0.2
         with:
-          primary-key: nix-${{ github.job }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('flake.nix', 'flake.lock', 'nix/**', 'rust-toolchain.toml') }}
+          primary-key: >-
+            nix-${{ github.job }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('flake.nix',
+            'flake.lock', 'nix/**', 'rust-toolchain.toml') }}
           restore-prefixes-first-match: nix-${{ github.job }}-${{ runner.os }}-${{ runner.arch }}-
           save: ${{ github.ref == 'refs/heads/main' }}
           gc-max-store-size: 0
 
       - name: Formatting
-        run: nix build -L --no-update-lock-file --keep-going --out-link fmt .#checks.x86_64-linux.fmtRust .#checks.x86_64-linux.fmtNix
+        run: >-
+          nix build -L --no-update-lock-file --keep-going --out-link fmt
+          .#checks.x86_64-linux.fmtRust .#checks.x86_64-linux.fmtNix
+          .#checks.x86_64-linux.lineWidth
 
   lint:
     runs-on: ubuntu-latest
@@ -97,7 +105,9 @@ jobs:
       # formatter read nothing of the crate.
       - uses: nix-community/cache-nix-action@7df957e333c1e5da7721f60227dbba6d06080569 # v7.0.2
         with:
-          primary-key: nix-${{ github.job }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('flake.nix', 'flake.lock', 'nix/**', 'rust-toolchain.toml') }}
+          primary-key: >-
+            nix-${{ github.job }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('flake.nix',
+            'flake.lock', 'nix/**', 'rust-toolchain.toml') }}
           restore-prefixes-first-match: nix-${{ github.job }}-${{ runner.os }}-${{ runner.arch }}-
           save: ${{ github.ref == 'refs/heads/main' }}
           gc-max-store-size: 0
@@ -131,9 +141,14 @@ jobs:
       # on an old database and earlier on a new one. The check below starts empty, so it sees
       # neither. Before nix, as this needs only git. On a push too: a pull request's run can predate
       # what merged ahead of it, and `publish` needs this job.
+      #
+      # Except samples', which is edited in place while the scaffold grows, as no database that ran
+      # it holds data that matters. A deletion is a change here too, and a pull request runs its own
+      # copy of this file, so the exception goes in a pull request after the one that deletes it.
       - name: Migrations only grow
         run: |
-          changed="$(git diff --no-renames --name-only --diff-filter=a HEAD^1 HEAD -- migrations/)"
+          changed="$(git diff --no-renames --name-only --diff-filter=a HEAD^1 HEAD -- migrations/ \
+            ':(exclude)migrations/2026-11-08-130256-0000_samples/')"
           if [ -n "$changed" ]; then
             printf '%s\n' "$changed" >&2
             echo "a database that ran these never sees the change: add a new migration" >&2
@@ -158,7 +173,9 @@ jobs:
       # rebuilds one empty derivation here, as a change to the code does in `fmt`.
       - uses: nix-community/cache-nix-action@7df957e333c1e5da7721f60227dbba6d06080569 # v7.0.2
         with:
-          primary-key: nix-${{ github.job }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('flake.nix', 'flake.lock', 'nix/**') }}
+          primary-key: >-
+            nix-${{ github.job }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('flake.nix',
+            'flake.lock', 'nix/**') }}
           restore-prefixes-first-match: nix-${{ github.job }}-${{ runner.os }}-${{ runner.arch }}-
           save: ${{ github.ref == 'refs/heads/main' }}
           gc-max-store-size: 0
@@ -192,7 +209,10 @@ jobs:
       # The nix store, as in `clippy`, and the migrations, as the tests run on them.
       - uses: nix-community/cache-nix-action@7df957e333c1e5da7721f60227dbba6d06080569 # v7.0.2
         with:
-          primary-key: nix-${{ github.job }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('flake.nix', 'flake.lock', 'nix/**', 'rust-toolchain.toml', 'Cargo.lock', '**/Cargo.toml', '**/*.rs', 'proto/**', 'clippy.toml', 'rustfmt.toml', '.config/nextest.toml', 'migrations/**') }}
+          primary-key: >-
+            nix-${{ github.job }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('flake.nix',
+            'flake.lock', 'nix/**', 'rust-toolchain.toml', 'Cargo.lock', '**/Cargo.toml', '**/*.rs',
+            'proto/**', 'clippy.toml', 'rustfmt.toml', '.config/nextest.toml', 'migrations/**') }}
           restore-prefixes-first-match: nix-${{ github.job }}-${{ runner.os }}-${{ runner.arch }}-
           save: ${{ github.ref == 'refs/heads/main' }}
           gc-max-store-size: 0
@@ -211,14 +231,15 @@ jobs:
       # The label has to name the commit that `publish` tags, and a dirty tree's says `dirty`.
       #
       # A server stays up, so still running after 10s counts as started, and any exit is a failure.
-      # `--network none` leaves the container its loopback, which is enough to bind. The server needs
-      # a DATABASE_URL to start, and building its pool reaches no server, so one that names nothing
-      # running is enough too: a request would fail, and no request is sent.
+      # `--network none` leaves the container its loopback, which is enough to bind. The server
+      # needs a DATABASE_URL to start, and building its pool reaches no server, so one that names
+      # nothing running is enough too: a request would fail, and no request is sent.
       - name: Check and start the image
         run: |
           image=$(docker load --input image | sed -n 's/^Loaded image: //p')
 
-          revision=$(docker inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$image")
+          revision=$(docker inspect \
+            --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$image")
           if [ "$revision" != "$GITHUB_SHA" ]; then
             echo "the image's label says $revision and this run is of $GITHUB_SHA" >&2
             exit 1
@@ -230,7 +251,8 @@ jobs:
             "$image")
           timeout 10 docker wait "$container" || true
           docker logs "$container"
-          state=$(docker inspect --format '{{if .State.Running}}running{{else}}{{.State.ExitCode}}{{end}}' "$container")
+          state=$(docker inspect \
+            --format '{{if .State.Running}}running{{else}}{{.State.ExitCode}}{{end}}' "$container")
           if [ "$state" != running ]; then
             echo "the image exited with $state" >&2
             exit 1

@@ -140,8 +140,8 @@
 
           deps = craneLib.buildDepsOnly common;
 
-          # The tests run in the sandbox as part of the build, in the profile that ships, so a system
-          # whose package builds is one whose package passes them.
+          # The tests run in the sandbox as part of the build, in the profile that ships, so a
+          # system whose package builds is one whose package passes them.
           scaffold = craneLib.buildPackage (
             common
             // {
@@ -270,6 +270,37 @@
                 touch "$out"
               '';
 
+          # The width of a line: rustfmt's, which every file is held to. rustfmt wraps a comment to
+          # `comment_width`, so the two are one number.
+          rustfmtConfig = builtins.fromTOML (builtins.readFile ./rustfmt.toml);
+          width =
+            assert pkgs.lib.assertMsg (
+              rustfmtConfig.comment_width == rustfmtConfig.max_width
+            ) "rustfmt.toml: comment_width and max_width differ";
+            rustfmtConfig.max_width;
+
+          lineWidth = import ./nix/line-width.nix { inherit pkgs width; };
+
+          # Every file the flake holds, which is every file git tracks. So an edit to any file runs
+          # it again, which costs one read of each.
+          lineWidthCheck =
+            pkgs.runCommand "scaffold-line-width"
+              {
+                nativeBuildInputs = [
+                  lineWidth
+                  pkgs.findutils
+                ];
+                src = pkgs.lib.fileset.toSource {
+                  root = ./.;
+                  fileset = ./.;
+                };
+              }
+              ''
+                cd "$src"
+                find . -type f -print0 | xargs --null line-width
+                touch "$out"
+              '';
+
           # What rots with nothing to check it: a down.sql that doesn't revert, and a schema.rs that
           # isn't what the migrations make. A down.sql can fail to revert without failing to run, so
           # each revert is compared with the schema from before that migration ran. One at a time,
@@ -375,7 +406,8 @@
                    ORDER BY 1")"
                 if [ -n "$defaults" ]; then
                   echo "$defaults" >&2
-                  echo "each has a default, and the migrations give none: the code writes each value" >&2
+                  echo "each has a default, and the migrations give none:" \
+                    "the code writes each value" >&2
                   exit 1
                 fi
 
@@ -409,6 +441,7 @@
               onTestPostgres
               postgres
               testPostgres
+              lineWidth
               ;
             testTools = common.nativeCheckInputs;
           };
@@ -429,6 +462,7 @@
               fmtNix
               migrations
               ;
+            lineWidth = lineWidthCheck;
             testPostgres = testPostgresCheck;
           };
 
@@ -458,7 +492,8 @@
             ];
 
             shellHook = ''
-              echo "scaffold: rust $(rustc --version | cut -d' ' -f2); run 'dev help' for the command set" >&2
+              rust="$(rustc --version | cut -d' ' -f2)"
+              echo "scaffold: rust $rust; run 'dev help' for the command set" >&2
             '';
           };
         };

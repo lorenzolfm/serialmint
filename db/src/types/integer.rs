@@ -1,5 +1,5 @@
-//! Integers above zero, and integers of zero or above, at each of Postgres's three widths. Each width
-//! is a domain of its own, so a column of one takes that type and no other:
+//! Integers above zero, and integers of zero or above, at each of Postgres's three widths. Each
+//! width is a domain of its own, so a column of one takes that type and no other:
 //!
 //! ```compile_fail,E0277
 //! use db::{prelude::*, schema::samples, types::NonNegBigint};

@@ -57,7 +57,10 @@ macro_rules! diesel_ids {
             }
 
             impl ToSql<Integer, Pg> for $id {
-                fn to_sql<'bytes>(&'bytes self, out: &mut Output<'bytes, '_, Pg>) -> serialize::Result {
+                fn to_sql<'bytes>(
+                    &'bytes self,
+                    out: &mut Output<'bytes, '_, Pg>,
+                ) -> serialize::Result {
                     ToSql::<Integer, Pg>::to_sql(&self.0, &mut out.reborrow())
                 }
             }

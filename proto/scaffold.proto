@@ -2,6 +2,8 @@ syntax = "proto3";
 package scaffold;
 
 import "google/protobuf/empty.proto";
+// For samples, the one block that uses it.
+import "google/protobuf/timestamp.proto";
 
 service Scaffold {
   rpc Ping(google.protobuf.Empty) returns (PingResponse);
@@ -11,11 +13,22 @@ message PingResponse {
   string message = 1;
 }
 
-// A value of each domain, which a copy follows and then deletes, with this block. Each field is the
-// wire's raw value. The server parses each into its domain's type, and refuses one that doesn't
-// fit with INVALID_ARGUMENT, naming the field.
+// Samples: a value of each domain, and the worked example of one feature through every layer,
+// which a copy follows and then deletes, with this block. A sample is known by its public id, a
+// version 7 uuid that the server makes, as text. Each other field is the wire's raw value. The
+// server parses each into its domain's type, and refuses one that doesn't fit with
+// INVALID_ARGUMENT, naming the field.
 service Samples {
+  // Stores a sample of the values, and gives it back as stored.
   rpc CreateSample(CreateSampleRequest) returns (SampleResponse);
+  // The sample, archived or not, or NOT_FOUND.
+  rpc GetSample(GetSampleRequest) returns (SampleResponse);
+  // A page of samples, archived ones too, in the order of their public ids, which is the order they
+  // were made in, to the millisecond.
+  rpc ListSamples(ListSamplesRequest) returns (ListSamplesResponse);
+  // Archives the sample, and gives it back as stored, with archived_at set. NOT_FOUND, or
+  // FAILED_PRECONDITION when it is archived already, which leaves it as it was.
+  rpc ArchiveSample(ArchiveSampleRequest) returns (SampleResponse);
 }
 
 message CreateSampleRequest {
@@ -41,10 +54,11 @@ message CreateSampleRequest {
   string uuidv7 = 10;
 }
 
-// What was stored, the row's id and each field. The uuid comes back hyphenated, in lowercase.
+// A sample as stored: its public id, its times and each value. Each uuid comes back hyphenated, in
+// lowercase.
 message SampleResponse {
-  // The row's, which the database gave it.
-  int32 id = 1;
+  // A version 7 uuid that the server made for it. The row's own id never leaves the server.
+  string public_id = 1;
   string non_empty_text = 2;
   bytes non_empty_bytea = 3;
   int32 pos_smallint = 4;
@@ -55,4 +69,32 @@ message SampleResponse {
   int64 non_neg_bigint = 9;
   bool tautology = 10;
   string uuidv7 = 11;
+  // Always set. A message field has presence in proto3 whatever its use, so a client sees it as
+  // one that may be absent.
+  google.protobuf.Timestamp created_at = 12;
+  // Absent until the sample is archived.
+  google.protobuf.Timestamp archived_at = 13;
+}
+
+message GetSampleRequest {
+  // Hyphenated, plain or braced, in either case.
+  string public_id = 1;
+}
+
+message ListSamplesRequest {
+  // At most this many samples, up to 100. 0 is 100.
+  uint32 page_size = 1;
+  // The next_after of the page before, or absent for the first page.
+  optional string after = 2;
+}
+
+message ListSamplesResponse {
+  repeated SampleResponse samples = 1;
+  // The public id of the last sample here, where the next page starts. Absent on the last page.
+  optional string next_after = 2;
+}
+
+message ArchiveSampleRequest {
+  // As GetSampleRequest's.
+  string public_id = 1;
 }

@@ -17,7 +17,9 @@ futures-core = { workspace = true }
 time = { workspace = true }
 tokio = { workspace = true, optional = true }
 tokio-postgres = { workspace = true }
-uuid = { workspace = true }
+# `v7`, for `Uuidv7::new`, which makes a public id. It brings `rng`, and with it `getrandom`, for
+# the bits that follow the time.
+uuid = { workspace = true, features = ["v7"] }
 
 [dev-dependencies]
 # So that the tests here reach `testing` the way another crate's do, and cover the feature. Off, the

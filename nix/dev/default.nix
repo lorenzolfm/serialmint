@@ -9,6 +9,7 @@
   onTestPostgres,
   postgres,
   testPostgres,
+  lineWidth,
 }:
 let
   inherit (pkgs) lib;
@@ -40,6 +41,7 @@ let
         postgres
         localPostgres
         localTestPostgres
+        lineWidth
         ;
     }
   ) (builtins.attrNames (builtins.readDir ./commands));
@@ -65,7 +67,12 @@ let
 
   helpLines = lib.concatMapStringsSep "\n" (
     record:
-    "printf '  %s%-${toString width}s%s  %s\\n' \"$cyan\" ${lib.escapeShellArg (signature record)} \"$reset\" ${lib.escapeShellArg record.help}"
+    let
+      format = lib.escapeShellArg "  %s%-${toString width}s%s  %s\\n";
+      signatureArgument = lib.escapeShellArg (signature record);
+      helpArgument = lib.escapeShellArg record.help;
+    in
+    "printf ${format} \"$cyan\" ${signatureArgument} \"$reset\" ${helpArgument}"
   ) records;
 
   # A command with no usage takes no arguments, so that a mistyped flag can't pass for nothing.
@@ -114,7 +121,8 @@ pkgs.writeShellApplication {
     # A command can write tracked files, so it runs only in a checkout of this repository.
     enter_checkout() {
       root="$(${lib.getExe pkgs.git} rev-parse --show-toplevel 2>/dev/null)" || root=""
-      if ! ${lib.getExe pkgs.gnugrep} --quiet --line-regexp 'name = "scaffold"' "$root/Cargo.toml" 2>/dev/null; then
+      if ! ${lib.getExe pkgs.gnugrep} --quiet --line-regexp 'name = "scaffold"' \
+        "$root/Cargo.toml" 2>/dev/null; then
         error "run this inside the scaffold checkout"
         exit 2
       fi

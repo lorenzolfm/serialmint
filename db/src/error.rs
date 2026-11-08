@@ -53,8 +53,8 @@ pub enum Error {
     Query(DieselError),
 
     /// [`crate::Run::get_one`] found more than one row, or [`crate::Run::get_returned`] was given
-    /// more than one back, where each takes one. `get_one` reads no more than two, so this can't say
-    /// how many there were.
+    /// more than one back, where each takes one. `get_one` reads no more than two, so this can't
+    /// say how many there were.
     TooManyRows,
 
     /// [`crate::Run::execute_exact`] touched `affected` rows, where it expected `expected`.
@@ -79,8 +79,10 @@ pub enum Error {
 
 impl Error {
     /// The server couldn't put this transaction in a serial order with the others, SQLSTATE
-    /// 40001, which a retry from the start can get past.
-    pub(crate) const fn is_serialization_failure(&self) -> bool {
+    /// 40001, which a retry from the start can get past. Out of [`crate::Db::read`] or
+    /// [`crate::Db::write`], every attempt failed so.
+    #[must_use]
+    pub const fn is_serialization_failure(&self) -> bool {
         matches!(
             self,
             Self::Query(DieselError::DatabaseError(DatabaseErrorKind::SerializationFailure, _))

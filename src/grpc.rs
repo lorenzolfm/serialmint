@@ -28,11 +28,28 @@ impl Scaffold for ScaffoldService {
     }
 }
 
-/// What a client gets for a failure that is the server's own. The status says nothing more, as the
-/// error can name the schema and the values in a statement, so the error goes to stderr.
-fn internal(error: &db::Error) -> Status {
-    eprintln!("internal error: {error}");
-    Status::internal("internal error")
+/// What a client gets for a failure of the database: a code for what the client can do about it,
+/// and a message that says no more. The error can name the schema and the values in a statement, so
+/// it goes to stderr. Each variant by name, and no wildcard, so that one added to `db::Error` fails
+/// to compile here until it has a code.
+fn db_status(error: &db::Error) -> Status {
+    eprintln!("database error: {error}");
+    match error {
+        // No connection, so nothing ran, and the same request can come again.
+        db::Error::Pool(_) => Status::unavailable("the database is unavailable, try again"),
+        // Every attempt failed to serialize, so nothing committed, and the same request can get
+        // through once the others have.
+        db::Error::Query(_) | db::Error::Aborted(_) if error.is_serialization_failure() => {
+            Status::aborted("the request conflicted with others, try again")
+        },
+        // The change may have committed, so a request that makes one again may make it twice.
+        db::Error::CommitUnknown(_) => Status::unknown("the change may or may not have been made"),
+        // A statement that failed, or that touched other rows than it should: the server's own.
+        db::Error::Query(_)
+        | db::Error::Aborted(_)
+        | db::Error::TooManyRows
+        | db::Error::WrongRowCount { .. } => Status::internal("internal error"),
+    }
 }
 
 /// Serves until `shutdown` resolves, then finishes what is in flight.
@@ -62,6 +79,45 @@ pub async fn serve(
         .await?;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use deadpool::managed::TimeoutType;
+    use diesel::result::{DatabaseErrorKind, Error as DieselError};
+    use tonic::Code;
+
+    use super::db_status;
+
+    /// The SQLSTATE of each refusal that a statement can fail with, and its text, which names a
+    /// table, so that a status that carried it would show.
+    fn refused(kind: DatabaseErrorKind) -> DieselError {
+        DieselError::DatabaseError(kind, Box::new("refused on table samples".to_owned()))
+    }
+
+    #[test]
+    fn a_database_error_is_a_code_for_what_the_client_can_do_and_says_no_more() {
+        use DatabaseErrorKind::{SerializationFailure, UniqueViolation};
+        let cases = [
+            (db::Error::Pool(db::PoolError::Timeout(TimeoutType::Wait)), Code::Unavailable),
+            (db::Error::Query(refused(SerializationFailure)), Code::Aborted),
+            (db::Error::Aborted(SerializationFailure), Code::Aborted),
+            (db::Error::CommitUnknown(refused(UniqueViolation)), Code::Unknown),
+            (db::Error::Query(refused(UniqueViolation)), Code::Internal),
+            (db::Error::Query(DieselError::NotFound), Code::Internal),
+            (db::Error::Aborted(UniqueViolation), Code::Internal),
+            (db::Error::TooManyRows, Code::Internal),
+            (db::Error::WrongRowCount { expected: 1, affected: 2 }, Code::Internal),
+        ];
+
+        for (error, code) in cases {
+            let status = db_status(&error);
+
+            assert_eq!(status.code(), code, "{error}");
+            assert!(!status.message().contains("samples"), "{error}: {}", status.message());
+            assert!(status.details().is_empty(), "{error}");
+        }
+    }
 }
 
 #[cfg(test)]

@@ -14,8 +14,8 @@
 //! - [`NonEmptyBytea`], `non_empty_bytea`: at least one byte, of any value.
 //! - [`PosSmallint`], [`PosInt`] and [`PosBigint`], `pos_smallint`, `pos_int` and `pos_bigint`:
 //!   above zero.
-//! - [`NonNegSmallint`], [`NonNegInt`] and [`NonNegBigint`], `non_neg_smallint`, `non_neg_int`
-//!   and `non_neg_bigint`: zero or above.
+//! - [`NonNegSmallint`], [`NonNegInt`] and [`NonNegBigint`], `non_neg_smallint`, `non_neg_int` and
+//!   `non_neg_bigint`: zero or above.
 //! - [`Tautology`], `tautology`: `true`, and nothing else.
 //! - [`Uuidv7`], `uuidv7`: a uuid of version 7.
 //!
@@ -66,9 +66,10 @@
 //!    `compile_fail` doctest each for the raw value against the column and for the private field.
 //! 6. The transport parses the wire's value before anything else, and its `Err` is the client's
 //!    error, naming the field. For gRPC, that is an impl of `FromWire` in `src/grpc/parse.rs`, and
-//!    `parse!(field)?` in the handler, for the field and for an `Option` of it alike. Where the wire
-//!    has no type for the base, as protobuf has no 16-bit integer and no uuid, the impl first makes
-//!    the base type's value, and refuses what doesn't fit it, then `TryFrom` makes the domain's.
+//!    `parse!(field)?` in the handler, for the field and for an `Option` of it alike. Where the
+//!    wire has no type for the base, as protobuf has no 16-bit integer and no uuid, the impl first
+//!    makes the base type's value, and refuses what doesn't fit it, then `TryFrom` makes the
+//!    domain's.
 
 mod bytea;
 mod ids;

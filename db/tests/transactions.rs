@@ -837,7 +837,9 @@ async fn drop_a_slow_statement(
         let failed = |message: String| Error::Query(DieselError::QueryBuilderError(message.into()));
         tokio::select! {
             ran = slow => Err(failed(format!("ran to its end before it was dropped: {ran:?}"))),
-            running = running_slowly(client, pid) => running.map_err(|error| failed(error.to_string())),
+            running = running_slowly(client, pid) => {
+                running.map_err(|error| failed(error.to_string()))
+            },
         }
     })
     .await

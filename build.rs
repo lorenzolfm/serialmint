@@ -8,8 +8,8 @@ fn main() -> Result<(), Box<dyn Error>> {
     let out_dir = env::var("OUT_DIR")?;
 
     tonic_prost_build::configure()
-        // Only the tests call the service, so the client stays out of the binary, and `tonic` builds
-        // it without `channel`.
+        // Only the tests call the service, so the client stays out of the binary, and `tonic`
+        // builds it without `channel`.
         .client_mod_attribute(".", "#[cfg(test)]")
         // What reflection answers from.
         .file_descriptor_set_path(Path::new(&out_dir).join("scaffold.bin"))

@@ -1,11 +1,21 @@
-//! `Samples`, wire to domain and back.
+//! `Samples`, wire to domain and back, and each outcome to its status.
 
-use db::queries::samples::{NewSample, Sample};
-use scaffold::features;
+use db::{
+    queries::samples::{NewSample, Sample},
+    types::Uuidv7,
+};
+use scaffold::features::{
+    self,
+    samples::{ArchiveOutcome, Page, PageSize},
+};
+use time::OffsetDateTime;
 use tonic::{Request, Response, Status};
 
 use crate::{
-    grpc::{self, parse::parse},
+    grpc::{
+        self,
+        parse::{FromWire, parse},
+    },
     proto::{
         self,
         samples_server::{Samples, SamplesServer},
@@ -20,6 +30,11 @@ pub(super) fn server(db: db::Db) -> SamplesServer<SamplesService> {
     SamplesServer::new(SamplesService { db })
 }
 
+/// What a public id that names no sample is, from `GetSample` and `ArchiveSample` alike.
+fn not_found() -> Status {
+    Status::not_found("no sample has that public_id")
+}
+
 #[tonic::async_trait]
 impl Samples for SamplesService {
     async fn create_sample(
@@ -29,10 +44,55 @@ impl Samples for SamplesService {
         // First, as past this there is no way to hold a value that breaks a rule.
         let sample = parse_request(request.into_inner())?;
 
-        let sample = features::samples::create(&self.db, sample)
-            .await
-            .map_err(|error| grpc::internal(&error))?;
-        Ok(Response::new(sample_response(sample)))
+        match features::samples::create(&self.db, sample).await {
+            Ok(sample) => Ok(Response::new(sample_response(sample))),
+            Err(error) => Err(grpc::db_status(&error)),
+        }
+    }
+
+    async fn get_sample(
+        &self,
+        request: Request<proto::GetSampleRequest>,
+    ) -> Result<Response<proto::SampleResponse>, Status> {
+        let proto::GetSampleRequest { public_id } = request.into_inner();
+        let public_id = parse!(public_id)?;
+
+        match features::samples::get(&self.db, public_id).await {
+            Ok(Some(sample)) => Ok(Response::new(sample_response(sample))),
+            Ok(None) => Err(not_found()),
+            Err(error) => Err(grpc::db_status(&error)),
+        }
+    }
+
+    async fn list_samples(
+        &self,
+        request: Request<proto::ListSamplesRequest>,
+    ) -> Result<Response<proto::ListSamplesResponse>, Status> {
+        let proto::ListSamplesRequest { page_size, after } = request.into_inner();
+        let page_size = parse!(page_size)?;
+        let after = parse!(after)?;
+
+        match features::samples::list(&self.db, after, page_size).await {
+            Ok(page) => Ok(Response::new(page_response(page))),
+            Err(error) => Err(grpc::db_status(&error)),
+        }
+    }
+
+    async fn archive_sample(
+        &self,
+        request: Request<proto::ArchiveSampleRequest>,
+    ) -> Result<Response<proto::SampleResponse>, Status> {
+        let proto::ArchiveSampleRequest { public_id } = request.into_inner();
+        let public_id = parse!(public_id)?;
+
+        match features::samples::archive(&self.db, public_id).await {
+            Ok(ArchiveOutcome::Archived(sample)) => Ok(Response::new(sample_response(sample))),
+            Ok(ArchiveOutcome::NotFound) => Err(not_found()),
+            Ok(ArchiveOutcome::AlreadyArchived) => {
+                Err(Status::failed_precondition("the sample is archived already"))
+            },
+            Err(error) => Err(grpc::db_status(&error)),
+        }
     }
 }
 
@@ -66,9 +126,35 @@ fn parse_request(request: proto::CreateSampleRequest) -> Result<NewSample, Statu
     })
 }
 
+/// The wire's 0 is the most, as proto3 sends an unset field as 0, and a client that leaves it out
+/// wants a page and not none.
+impl FromWire<u32> for PageSize {
+    fn from_wire(wire: u32) -> Result<Self, String> {
+        if wire == 0 {
+            return Ok(Self::MAX);
+        }
+        Self::try_from(wire).map_err(|error| error.to_string())
+    }
+}
+
+/// As Postgres prints it, hyphenated and in lowercase, whatever form the client sent.
+fn uuid_text(uuid: Uuidv7) -> String {
+    uuid.hyphenated().to_string()
+}
+
+/// A row's time, in whole microseconds, as seconds and nanoseconds since 1970.
+fn timestamp(at: OffsetDateTime) -> prost_types::Timestamp {
+    #[expect(clippy::expect_used, reason = "a second has fewer nanoseconds than an i32 holds")]
+    let nanos = i32::try_from(at.nanosecond()).expect("below 10^9");
+    prost_types::Timestamp { seconds: at.unix_timestamp(), nanos }
+}
+
 fn sample_response(sample: Sample) -> proto::SampleResponse {
+    // Each field by name, so that one added to `Sample` fails to compile here until it's sent.
     let Sample {
-        id,
+        public_id,
+        created_at,
+        archived_at,
         values:
             NewSample {
                 non_empty_text,
@@ -85,7 +171,7 @@ fn sample_response(sample: Sample) -> proto::SampleResponse {
     } = sample;
 
     proto::SampleResponse {
-        id: *id,
+        public_id: uuid_text(public_id),
         non_empty_text: non_empty_text.into_string(),
         non_empty_bytea: non_empty_bytea.into_vec(),
         pos_smallint: (*pos_smallint).into(),
@@ -95,7 +181,17 @@ fn sample_response(sample: Sample) -> proto::SampleResponse {
         non_neg_int: *non_neg_int,
         non_neg_bigint: *non_neg_bigint,
         tautology: *tautology,
-        uuidv7: uuidv7.hyphenated().to_string(),
+        uuidv7: uuid_text(uuidv7),
+        created_at: Some(timestamp(created_at)),
+        archived_at: archived_at.map(timestamp),
+    }
+}
+
+fn page_response(page: Page) -> proto::ListSamplesResponse {
+    let Page { samples, next_after } = page;
+    proto::ListSamplesResponse {
+        samples: samples.into_iter().map(sample_response).collect(),
+        next_after: next_after.map(uuid_text),
     }
 }
 
@@ -114,11 +210,21 @@ mod tests {
 
     use crate::{
         grpc::testing::Served,
-        proto::{self, CreateSampleRequest, samples_client::SamplesClient},
+        proto::{
+            self, ArchiveSampleRequest, CreateSampleRequest, GetSampleRequest, ListSamplesRequest,
+            samples_client::SamplesClient,
+        },
     };
 
     /// A version 7 uuid of RFC 9562's variant, the one the rule takes.
     const V7: &str = "0190a1b2-c3d4-7e5f-8a6b-7c8d9e0f1a2b";
+
+    /// A version 7 uuid of RFC 9562's variant, in the one form that Postgres prints.
+    fn is_printed_v7(text: &str) -> bool {
+        uuid::Uuid::try_parse(text).is_ok_and(|uuid| {
+            db::types::Uuidv7::try_from(uuid).is_ok() && uuid.hyphenated().to_string() == text
+        })
+    }
 
     /// What the rules take, each at its edge where it has one: the least and the most of each
     /// integer, one byte that is a NUL, and one character.
@@ -137,14 +243,16 @@ mod tests {
         }
     }
 
-    /// The rows of `samples`, each as its id and the text of its columns' base types, through a
-    /// client that looks at the database from outside the server.
+    /// The rows of `samples`, in the order they were stored, each as its public id, the text of
+    /// its columns' base types and each time in microseconds since 1970, through a client that
+    /// looks at the database from outside the server.
     async fn stored(client: &Client) -> Result<Vec<proto::SampleResponse>, tokio_postgres::Error> {
-        let select =
-            "SELECT id, non_empty_text::text, non_empty_bytea::bytea, pos_smallint::smallint,
-                             pos_int::integer, pos_bigint::bigint, non_neg_smallint::smallint,
+        let select = "SELECT public_id::text, non_empty_text::text, non_empty_bytea::bytea,
+                             pos_smallint::smallint, pos_int::integer, pos_bigint::bigint,
+                             non_neg_smallint::smallint,
                              non_neg_int::integer, non_neg_bigint::bigint, tautology::boolean,
-                             uuidv7::text
+                             uuidv7::text, (extract(epoch FROM created_at) * 1000000)::bigint,
+                             (extract(epoch FROM archived_at) * 1000000)::bigint
                       FROM samples ORDER BY id";
         let rows = client.query(select, &[]).await?;
         rows.iter().map(sample).collect()
@@ -153,7 +261,7 @@ mod tests {
     /// A row of the columns that [`stored`] and [`STORE_TAKES`] select, as the message.
     fn sample(row: &Row) -> Result<proto::SampleResponse, tokio_postgres::Error> {
         Ok(proto::SampleResponse {
-            id: row.try_get(0)?,
+            public_id: row.try_get(0)?,
             non_empty_text: row.try_get(1)?,
             non_empty_bytea: row.try_get(2)?,
             pos_smallint: row.try_get::<_, i16>(3)?.into(),
@@ -164,7 +272,15 @@ mod tests {
             non_neg_bigint: row.try_get(8)?,
             tautology: row.try_get(9)?,
             uuidv7: row.try_get(10)?,
+            created_at: row.try_get::<_, Option<i64>>(11)?.map(timestamp),
+            archived_at: row.try_get::<_, Option<i64>>(12)?.map(timestamp),
         })
+    }
+
+    /// A time on the wire, of microseconds since 1970, what a `timestamptz` holds.
+    fn timestamp(micros: i64) -> prost_types::Timestamp {
+        let nanos = i32::try_from(micros.rem_euclid(1_000_000) * 1_000).unwrap();
+        prost_types::Timestamp { seconds: micros.div_euclid(1_000_000), nanos }
     }
 
     async fn client(served: &Served) -> Result<SamplesClient<Channel>, tonic::transport::Error> {
@@ -178,11 +294,14 @@ mod tests {
 
         let sample = client.create_sample(taken()).await.unwrap().into_inner();
 
-        // The id is the row's, whatever the database gave it.
+        // The public id is the row's, a version 7 that the server made, as Postgres prints it, and
+        // the time is the row's too.
         let stored = stored(&served.look().await.unwrap()).await.unwrap();
         let [row] = stored.as_slice() else { panic!("{stored:?}") };
+        assert!(is_printed_v7(&row.public_id), "{row:?}");
+        assert!(row.created_at.is_some(), "{row:?}");
         let expected = proto::SampleResponse {
-            id: row.id,
+            public_id: row.public_id.clone(),
             non_empty_text: "a".to_owned(),
             non_empty_bytea: vec![0],
             pos_smallint: 32767,
@@ -193,14 +312,16 @@ mod tests {
             non_neg_bigint: i64::MAX,
             tautology: true,
             uuidv7: V7.to_owned(),
+            created_at: row.created_at,
+            archived_at: None,
         };
         assert_eq!(sample, expected);
         assert_eq!(stored, [expected]);
     }
 
-    /// Each sample is a row of its own, and its response names that row's id and no other's.
+    /// Each sample is a row of its own, and its response names that row's public id and no other's.
     #[tokio::test]
-    async fn gives_each_sample_the_id_of_its_own_row() {
+    async fn gives_each_sample_the_public_id_of_its_own_row() {
         let served = Served::start().await.unwrap();
         let mut client = client(&served).await.unwrap();
 
@@ -208,12 +329,12 @@ mod tests {
         let request = CreateSampleRequest { non_empty_text: "b".to_owned(), ..taken() };
         let second = client.create_sample(request).await.unwrap().into_inner();
 
-        assert_ne!(first.id, second.id);
+        assert_ne!(first.public_id, second.public_id);
         assert_eq!(stored(&served.look().await.unwrap()).await.unwrap(), [first, second]);
     }
 
-    /// A uuid in capitals and braces, which both the uuid crate and Postgres read, comes back in the
-    /// one form that Postgres prints.
+    /// A uuid in capitals and braces, which both the uuid crate and Postgres read, comes back in
+    /// the one form that Postgres prints.
     #[tokio::test]
     async fn gives_a_uuid_back_hyphenated_in_lowercase() {
         let served = Served::start().await.unwrap();
@@ -304,9 +425,10 @@ mod tests {
     const CASES: u32 = 256;
 
     /// The values of a request, each cast from the type the wire sends it as, through the base type
-    /// to the domain, and back to the base type, as [`sample`] reads it. The id is the database's to
-    /// give, so it's 0 here, and a case compares it with the row's.
-    const STORE_TAKES: &str = "SELECT 0, $1::text::non_empty_text::text,
+    /// to the domain, and back to the base type, as [`sample`] reads it. The public id and the
+    /// times are the server's to make, so they're empty here, and a case compares them with the
+    /// row's.
+    const STORE_TAKES: &str = "SELECT ''::text, $1::text::non_empty_text::text,
                                       $2::bytea::non_empty_bytea::bytea,
                                       $3::integer::smallint::pos_smallint::smallint,
                                       $4::integer::pos_int::integer,
@@ -315,7 +437,8 @@ mod tests {
                                       $7::integer::non_neg_int::integer,
                                       $8::bigint::non_neg_bigint::bigint,
                                       $9::boolean::tautology::boolean,
-                                      $10::text::uuid::uuidv7::text";
+                                      $10::text::uuid::uuidv7::text,
+                                      NULL::bigint, NULL::bigint";
 
     /// What Postgres makes of `request`'s values with no Rust type in the way: the row it would
     /// store, or `None` for a refusal that a rule or a base type is about. Any other error says
@@ -394,21 +517,21 @@ mod tests {
         prop_oneof![9 => Just(true), 1 => Just(false)]
     }
 
+    /// Any version 7 uuid of RFC 9562's variant: random bytes, with the version's four bits and the
+    /// variant's two set.
+    fn v7() -> impl Strategy<Value = uuid::Uuid> {
+        any::<[u8; 16]>().prop_map(|mut bytes| {
+            bytes[6] = (bytes[6] & 0x0f) | 0x70;
+            bytes[8] = (bytes[8] & 0x3f) | 0x80;
+            uuid::Uuid::from_bytes(bytes)
+        })
+    }
+
     /// Mostly a version 7 uuid, in a form that both the uuid crate and Postgres read: hyphenated,
     /// plain, braced, or in capitals. The rest any uuid, which is mostly of another version or
     /// variant, and text that is no uuid.
     fn uuid() -> impl Strategy<Value = String> {
-        let v7 = any::<[u8; 16]>().prop_map(|mut bytes| {
-            bytes[6] = (bytes[6] & 0x0f) | 0x70;
-            bytes[8] = (bytes[8] & 0x3f) | 0x80;
-            uuid::Uuid::from_bytes(bytes)
-        });
-        let v7 = (v7, 0_u8..4).prop_map(|(uuid, form)| match form {
-            0 => uuid.hyphenated().to_string(),
-            1 => uuid.simple().to_string(),
-            2 => uuid.braced().to_string(),
-            _ => uuid.hyphenated().to_string().to_uppercase(),
-        });
+        let v7 = (v7(), form()).prop_map(|(uuid, form)| form.of(uuid));
         prop_oneof![
             8 => v7,
             1 => any::<u128>().prop_map(|bits| uuid::Uuid::from_u128(bits).to_string()),
@@ -448,7 +571,8 @@ mod tests {
         let isolation = "SET default_transaction_isolation = 'read committed'";
         runtime.block_on(look.batch_execute(isolation)).unwrap();
 
-        // No file of failures, as the source is read-only in the sandbox. A failure prints its case.
+        // No file of failures, as the source is read-only in the sandbox. A failure prints its
+        // case.
         let config = Config { cases: CASES, failure_persistence: None, ..Config::default() };
         let mut runner = TestRunner::new(config);
         let (created, refused) = (Cell::new(0_u32), Cell::new(0_u32));
@@ -459,7 +583,8 @@ mod tests {
                 let expected = expected.map_err(|error| fail(&error))?;
                 let before = runtime.block_on(stored(&look)).map_err(|error| fail(&error))?;
 
-                // A clone shares the channel, and the runner's closure can't hold the client mutably.
+                // A clone shares the channel, and the runner's closure can't hold the client
+                // mutably.
                 let response = runtime.block_on(client.clone().create_sample(request));
 
                 let after = runtime.block_on(stored(&look)).map_err(|error| fail(&error))?;
@@ -469,7 +594,13 @@ mod tests {
                         let response = response.into_inner();
                         prop_assert_eq!(after.len(), before.len() + 1);
                         prop_assert_eq!(after.last(), Some(&response));
-                        let values = proto::SampleResponse { id: 0, ..response };
+                        prop_assert!(is_printed_v7(&response.public_id), "{:?}", response);
+                        prop_assert!(response.created_at.is_some(), "{:?}", response);
+                        let values = proto::SampleResponse {
+                            public_id: String::new(),
+                            created_at: None,
+                            ..response
+                        };
                         prop_assert_eq!(&values, &expected);
                     },
                     (None, Err(status)) => {
@@ -492,6 +623,316 @@ mod tests {
 
         // So that a strategy that stopped making either can't pass for one that agrees on it.
         let (created, refused) = (created.get(), refused.get());
-        assert!(created > 0 && refused > 0, "{created} created, {refused} refused");
+        assert!(created > 0, "{created} created, {refused} refused");
+        assert!(refused > 0, "{created} created, {refused} refused");
+    }
+
+    fn get(public_id: &str) -> GetSampleRequest {
+        GetSampleRequest { public_id: public_id.to_owned() }
+    }
+
+    fn archive(public_id: &str) -> ArchiveSampleRequest {
+        ArchiveSampleRequest { public_id: public_id.to_owned() }
+    }
+
+    fn code_and_message<T: std::fmt::Debug>(result: Result<T, tonic::Status>) -> (Code, String) {
+        let status = result.unwrap_err();
+        (status.code(), status.message().to_owned())
+    }
+
+    /// Create, get, list and archive once each, over loopback, each as the database holds it after,
+    /// and then an archive again, which is refused and leaves the row as it was.
+    #[tokio::test]
+    async fn creates_gets_lists_and_archives_a_sample_once() {
+        let served = Served::start().await.unwrap();
+        let mut client = client(&served).await.unwrap();
+        let look = served.look().await.unwrap();
+
+        let created = client.create_sample(taken()).await.unwrap().into_inner();
+        assert_eq!(stored(&look).await.unwrap(), std::slice::from_ref(&created));
+        assert_eq!(created.archived_at, None);
+
+        let got = client.get_sample(get(&created.public_id)).await.unwrap().into_inner();
+        assert_eq!(got, created);
+        let listed = client.list_samples(ListSamplesRequest::default()).await.unwrap().into_inner();
+        let expected =
+            proto::ListSamplesResponse { samples: vec![created.clone()], next_after: None };
+        assert_eq!(listed, expected);
+
+        let archived =
+            client.archive_sample(archive(&created.public_id)).await.unwrap().into_inner();
+        assert_eq!(proto::SampleResponse { archived_at: None, ..archived.clone() }, created);
+        assert!(archived.archived_at.is_some(), "{archived:?}");
+        assert_eq!(stored(&look).await.unwrap(), std::slice::from_ref(&archived));
+
+        let again = client.archive_sample(archive(&created.public_id)).await;
+        let refusal = (Code::FailedPrecondition, "the sample is archived already".to_owned());
+        assert_eq!(code_and_message(again), refusal);
+        assert_eq!(stored(&look).await.unwrap(), std::slice::from_ref(&archived));
+        let got = client.get_sample(get(&created.public_id)).await.unwrap().into_inner();
+        assert_eq!(got, archived);
+    }
+
+    /// A public id of no sample is `NOT_FOUND`, to a read and to an archive, which writes nothing.
+    #[tokio::test]
+    async fn a_public_id_of_no_sample_is_not_found() {
+        let served = Served::start().await.unwrap();
+        let mut client = client(&served).await.unwrap();
+
+        let not_found = (Code::NotFound, "no sample has that public_id".to_owned());
+        assert_eq!(code_and_message(client.get_sample(get(V7)).await), not_found);
+        assert_eq!(code_and_message(client.archive_sample(archive(V7)).await), not_found);
+        assert_eq!(stored(&served.look().await.unwrap()).await.unwrap(), []);
+    }
+
+    /// A page that has more names where the next starts, and that one starts there. 100 is the most
+    /// a page takes, and 0 is that most.
+    #[tokio::test]
+    async fn lists_in_pages_that_each_start_where_the_last_left_off() {
+        let served = Served::start().await.unwrap();
+        let mut client = client(&served).await.unwrap();
+        let mut created = Vec::new();
+        for text in ["a", "b", "c"] {
+            let request = CreateSampleRequest { non_empty_text: text.to_owned(), ..taken() };
+            created.push(client.create_sample(request).await.unwrap().into_inner());
+        }
+        created.sort_by(|left, right| left.public_id.cmp(&right.public_id));
+
+        let first = ListSamplesRequest { page_size: 2, after: None };
+        let first = client.list_samples(first).await.unwrap().into_inner();
+        assert_eq!(first.samples, created[..2]);
+        assert_eq!(first.next_after.as_ref(), Some(&created[1].public_id));
+        let second = ListSamplesRequest { page_size: 2, after: first.next_after };
+        let second = client.list_samples(second).await.unwrap().into_inner();
+        let last = proto::ListSamplesResponse { samples: created[2..].to_vec(), next_after: None };
+        assert_eq!(second, last);
+
+        for page_size in [0, 100] {
+            let all = ListSamplesRequest { page_size, after: None };
+            let all = client.list_samples(all).await.unwrap().into_inner();
+            let expected =
+                proto::ListSamplesResponse { samples: created.clone(), next_after: None };
+            assert_eq!(all, expected, "{page_size}");
+        }
+    }
+
+    /// Each field of a read or an archive broken on its own, refused before the feature with a
+    /// message that names it, so nothing is written. Create's fields have a test of their own.
+    #[tokio::test]
+    async fn refuses_each_public_id_and_page_field_that_breaks_its_rule() {
+        let served = Served::start().await.unwrap();
+        let mut client = client(&served).await.unwrap();
+        let v4 = "0190a1b2-c3d4-4e5f-8a6b-7c8d9e0f1a2b";
+
+        let refusals = [
+            (code_and_message(client.get_sample(get("nope")).await), "public_id is not a uuid"),
+            (
+                code_and_message(client.get_sample(get(v4)).await),
+                "public_id is not a version 7 uuid",
+            ),
+            (
+                code_and_message(client.archive_sample(archive(v4)).await),
+                "public_id is not a version 7 uuid",
+            ),
+            (
+                code_and_message(
+                    client.list_samples(ListSamplesRequest { page_size: 101, after: None }).await,
+                ),
+                "page_size is more than 100",
+            ),
+            (
+                code_and_message(
+                    client
+                        .list_samples(ListSamplesRequest {
+                            page_size: 1,
+                            after: Some(v4.to_owned()),
+                        })
+                        .await,
+                ),
+                "after is not a version 7 uuid",
+            ),
+        ];
+
+        for (refused, expected) in refusals {
+            assert_eq!(refused, (Code::InvalidArgument, expected.to_owned()));
+        }
+        assert_eq!(stored(&served.look().await.unwrap()).await.unwrap(), []);
+    }
+
+    /// The samples that the round trip of a public id starts from.
+    const SAMPLES: usize = 3;
+
+    /// Why Postgres refuses text as a public id.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Refusal {
+        NoUuid,
+        NotV7,
+    }
+
+    impl Refusal {
+        /// What the server says for it.
+        const fn message(self) -> &'static str {
+            match self {
+                Self::NoUuid => "public_id is not a uuid",
+                Self::NotV7 => "public_id is not a version 7 uuid",
+            }
+        }
+    }
+
+    /// What Postgres makes of `text` as a public id, with no Rust type in the way: the text it
+    /// prints for it, or why it refuses it. Any other error fails the case.
+    async fn store_reads(
+        client: &Client,
+        text: &str,
+    ) -> Result<Result<String, Refusal>, tokio_postgres::Error> {
+        match client.query_one("SELECT $1::text::uuid::uuidv7::text", &[&text]).await {
+            Ok(row) => Ok(Ok(row.try_get(0)?)),
+            Err(error) => match error.code() {
+                Some(&SqlState::INVALID_TEXT_REPRESENTATION) => Ok(Err(Refusal::NoUuid)),
+                Some(&SqlState::CHECK_VIOLATION) => Ok(Err(Refusal::NotV7)),
+                _ => Err(error),
+            },
+        }
+    }
+
+    /// The forms of a uuid that both the uuid crate and Postgres read. Not `urn:uuid:`, which the
+    /// crate reads and Postgres doesn't.
+    #[derive(Debug, Clone, Copy)]
+    enum Form {
+        Hyphenated,
+        Simple,
+        Braced,
+        Capitals,
+    }
+
+    impl Form {
+        fn of(self, uuid: uuid::Uuid) -> String {
+            match self {
+                Self::Hyphenated => uuid.hyphenated().to_string(),
+                Self::Simple => uuid.simple().to_string(),
+                Self::Braced => uuid.braced().to_string(),
+                Self::Capitals => uuid.hyphenated().to_string().to_uppercase(),
+            }
+        }
+    }
+
+    fn form() -> impl Strategy<Value = Form> {
+        prop_oneof![
+            Just(Form::Hyphenated),
+            Just(Form::Simple),
+            Just(Form::Braced),
+            Just(Form::Capitals)
+        ]
+    }
+
+    /// What a case of the round trip sends.
+    #[derive(Debug, Clone)]
+    enum Sent {
+        /// The public id of a sample made before, as the index of the sample.
+        Created(usize, Form),
+        /// Any uuid, which is mostly of another version or variant, and a version 7 of none of
+        /// the samples some of the time.
+        Any(uuid::Uuid, Form),
+        /// Text that is no uuid.
+        NoUuid(&'static str),
+    }
+
+    fn sent() -> impl Strategy<Value = Sent> {
+        prop_oneof![
+            4 => (0..SAMPLES, form()).prop_map(|(sample, form)| Sent::Created(sample, form)),
+            2 => (v7(), form()).prop_map(|(uuid, form)| Sent::Any(uuid, form)),
+            2 => (any::<u128>(), form())
+                .prop_map(|(bits, form)| Sent::Any(uuid::Uuid::from_u128(bits), form)),
+            1 => prop_oneof![
+                Just(Sent::NoUuid("")),
+                Just(Sent::NoUuid("nope")),
+                Just(Sent::NoUuid("0190a1b2-c3d4-7e5f-8a6b-7c8d9e0f1a2")),
+            ],
+        ]
+    }
+
+    /// The round trip of a public id: what `CreateSample` gave, sent back in each [`Form`], finds
+    /// that sample, which comes back with the same public id. Postgres is what each case is held
+    /// to: the server refuses the text exactly when Postgres does, for the same reason, and
+    /// otherwise finds the sample whose public id Postgres prints for it, or none.
+    #[test]
+    fn get_sample_finds_a_public_id_in_each_form_exactly_where_postgres_does() {
+        let runtime = Runtime::new().unwrap();
+        let served = runtime.block_on(Served::start()).unwrap();
+        let client = runtime.block_on(client(&served)).unwrap();
+        let look = runtime.block_on(served.look()).unwrap();
+        // A cast reads no table, and the one read of `samples` is of rows that no case writes.
+        let isolation = "SET default_transaction_isolation = 'read committed'";
+        runtime.block_on(look.batch_execute(isolation)).unwrap();
+        let created: Vec<proto::SampleResponse> = (0..SAMPLES)
+            .map(|sample| {
+                let text = format!("sample {sample}");
+                let request = CreateSampleRequest { non_empty_text: text, ..taken() };
+                runtime.block_on(client.clone().create_sample(request)).unwrap().into_inner()
+            })
+            .collect();
+
+        // No file of failures, as the source is read-only in the sandbox. A failure prints its
+        // case.
+        let config = Config { cases: CASES, failure_persistence: None, ..Config::default() };
+        let mut runner = TestRunner::new(config);
+        // Each kind of outcome, which each has to come up.
+        let (matched, unmatched) = (Cell::new(0_u32), Cell::new(0_u32));
+        let (no_uuid, not_v7) = (Cell::new(0_u32), Cell::new(0_u32));
+        let count = |kind: &Cell<u32>| kind.set(kind.get() + 1);
+        runner
+            .run(&sent(), |sent| {
+                let text = match &sent {
+                    Sent::Created(sample, form) => {
+                        form.of(uuid::Uuid::try_parse(&created[*sample].public_id).unwrap())
+                    },
+                    Sent::Any(uuid, form) => form.of(*uuid),
+                    Sent::NoUuid(text) => (*text).to_owned(),
+                };
+                let read = runtime.block_on(store_reads(&look, &text));
+                let read = read.map_err(|error| TestCaseError::fail(error.to_string()))?;
+                let found = runtime.block_on(client.clone().get_sample(get(&text)));
+
+                match (read, found) {
+                    (Ok(printed), Ok(found)) => {
+                        let found = found.into_inner();
+                        let sample = created.iter().find(|sample| sample.public_id == printed);
+                        prop_assert_eq!(Some(&found), sample, "{:?}", sent);
+                        count(&matched);
+                    },
+                    (Ok(printed), Err(status)) => {
+                        prop_assert_eq!(status.code(), Code::NotFound, "{:?}", status);
+                        let sample = created.iter().find(|sample| sample.public_id == printed);
+                        prop_assert!(sample.is_none(), "{:?} found no {:?}", sent, sample);
+                        count(&unmatched);
+                    },
+                    (Err(refusal), Err(status)) => {
+                        prop_assert_eq!(status.code(), Code::InvalidArgument, "{:?}", status);
+                        prop_assert_eq!(status.message(), refusal.message());
+                        count(match refusal {
+                            Refusal::NoUuid => &no_uuid,
+                            Refusal::NotV7 => &not_v7,
+                        });
+                    },
+                    (Err(refusal), Ok(found)) => {
+                        prop_assert!(
+                            false,
+                            "Postgres refused {:?} ({:?}), the server found {:?}",
+                            text,
+                            refusal,
+                            found
+                        );
+                    },
+                }
+                Ok(())
+            })
+            .unwrap();
+
+        // So that a strategy that stopped making one can't pass for one that agrees on it.
+        let kinds = [matched, unmatched, no_uuid, not_v7].map(Cell::into_inner);
+        assert!(
+            kinds.iter().all(|count| *count > 0),
+            "matched, unmatched, no uuid, not v7: {kinds:?}"
+        );
     }
 }

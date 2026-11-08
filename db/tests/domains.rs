@@ -318,9 +318,12 @@ const BROKEN_ROW: &str = "
     ALTER DOMAIN tautology DROP CONSTRAINT tautology_true;
     ALTER DOMAIN uuidv7 DROP CONSTRAINT uuidv7_version_7;
     INSERT INTO samples (
-      non_empty_text, non_empty_bytea, pos_smallint, pos_int, pos_bigint,
+      public_id, created_at, non_empty_text, non_empty_bytea, pos_smallint, pos_int, pos_bigint,
       non_neg_smallint, non_neg_int, non_neg_bigint, tautology, uuidv7
-    ) VALUES ('', '', 0, 0, 0, -1, -1, -1, FALSE, '0190a1b2-c3d4-4e5f-8a6b-7c8d9e0f1a2b')";
+    ) VALUES (
+      '0190a1b2-c3d4-4e5f-8a6b-7c8d9e0f1a2b', '2026-11-08 12:00:00+00', '', '', 0, 0, 0, -1, -1,
+      -1, FALSE, '0190a1b2-c3d4-4e5f-8a6b-7c8d9e0f1a2b'
+    )";
 
 /// The field that diesel names, and the error that `FromSql` gave, out of a read that failed to
 /// decode a row.
@@ -381,16 +384,21 @@ async fn a_stored_row_that_breaks_each_rule_is_an_error_on_read() {
     assert_eq!(failures, expected);
 }
 
-/// Three rows, in this order, where the third breaks `pos_int`'s rule, with that rule dropped.
+/// Three rows, in this order, where the third breaks `pos_int`'s rule, with that rule dropped, and
+/// with the trigger that lets a sample change only by archiving off, as the test updates a value.
 const THIRD_ROW_BROKEN: &str = r"
     ALTER DOMAIN pos_int DROP CONSTRAINT pos_int_positive;
+    ALTER TABLE samples DISABLE TRIGGER samples_archive_once;
     INSERT INTO samples (
-      non_empty_text, non_empty_bytea, pos_smallint, pos_int, pos_bigint,
+      public_id, created_at, non_empty_text, non_empty_bytea, pos_smallint, pos_int, pos_bigint,
       non_neg_smallint, non_neg_int, non_neg_bigint, tautology, uuidv7
     ) VALUES
-      ('a', '\x00', 1, 1, 1, 0, 0, 0, TRUE, '0190a1b2-c3d4-7e5f-8a6b-7c8d9e0f1a2b'),
-      ('a', '\x00', 1, 2, 1, 0, 0, 0, TRUE, '0190a1b2-c3d4-7e5f-8a6b-7c8d9e0f1a2b'),
-      ('a', '\x00', 1, 0, 1, 0, 0, 0, TRUE, '0190a1b2-c3d4-7e5f-8a6b-7c8d9e0f1a2b')";
+      ('01a1bb07-9a00-7e5f-8a6b-000000000001', '2026-11-08 12:00:00+00', 'a', '\x00', 1, 1, 1, 0,
+       0, 0, TRUE, '0190a1b2-c3d4-7e5f-8a6b-7c8d9e0f1a2b'),
+      ('01a1bb07-9a00-7e5f-8a6b-000000000002', '2026-11-08 12:00:00+00', 'a', '\x00', 1, 2, 1, 0,
+       0, 0, TRUE, '0190a1b2-c3d4-7e5f-8a6b-7c8d9e0f1a2b'),
+      ('01a1bb07-9a00-7e5f-8a6b-000000000003', '2026-11-08 12:00:00+00', 'a', '\x00', 1, 0, 1, 0,
+       0, 0, TRUE, '0190a1b2-c3d4-7e5f-8a6b-7c8d9e0f1a2b')";
 
 /// `get_returned` reads two rows at most, so a write that returns many costs two of them. An update
 /// of a small table's rows returns them in the order they were stored, so the row that would fail

@@ -32,8 +32,8 @@ pub struct Database {
 
     /// The session that holds the lock that keeps the clone from being swept, and its socket. Its
     /// only use is staying open, and a session that ends for any reason gives the lock up. Not
-    /// polled once the clone is made: the server keeps a session while its socket is open, which is
-    /// as long as this, whichever runtime made it and whether or not that runtime still runs.
+    /// polled once the clone is made: the server keeps a session while its socket is open, which
+    /// is as long as this, whichever runtime made it and whether or not that runtime still runs.
     _owner: (Client, Connection<Socket, NoTlsStream>),
 }
 
