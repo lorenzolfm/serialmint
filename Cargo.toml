@@ -32,11 +32,14 @@ members = ["db"]
 # on one version. Each has `default-features = false` and names the features it uses, so that what
 # the build takes is written down and a new default of a crate can't add to it.
 [workspace.dependencies]
-diesel = { version = "2.3.14", features = ["postgres_backend"], default-features = false }
+deadpool = { version = "0.13.1", features = ["rt_tokio_1"], default-features = false }
+diesel = { version = "2.3.14", features = ["postgres_backend", "time"], default-features = false }
+diesel-async = { version = "0.9.2", features = ["deadpool", "postgres"], default-features = false }
 prost = { version = "0.14.4", features = ["derive"], default-features = false }
+time = { version = "0.3.55", features = ["std"], default-features = false }
 tokio = { version = "1.54.1", features = ["macros", "net", "rt-multi-thread", "signal"], default-features = false }
-# Only `db::testing` uses this, behind a feature, so nothing that ships builds it. The other client
-# is diesel's, over libpq, which links C.
+# The client that diesel-async runs on. `db` reads its URL with it, and `db::testing` connects
+# with it. diesel's own client is libpq, which links C.
 tokio-postgres = { version = "0.7.18", features = ["runtime"], default-features = false }
 tokio-stream = { version = "0.1.19", default-features = false }
 tonic = { version = "0.14.9", features = ["codegen", "router", "server"], default-features = false }

@@ -1,3 +1,15 @@
+//! The only way to Postgres: [`Db::read`] and [`Db::write`]. Each runs its closure in a
+//! transaction of its own, `SERIALIZABLE` whatever the server's default, and runs it again from the
+//! start when the server couldn't serialize it, up to [`ATTEMPTS_MAX`] in all. So the closure holds no
+//! side effects, as it can run more than once: no HTTP, no files, no messages. What it returns is
+//! what its last attempt returned.
+//!
+//! The closure gets a [`ReadConn`] or a [`WriteConn`], each inside the transaction, and runs its
+//! statements through [`Run`]. A `ReadConn` takes select statements only, and a `WriteConn`
+//! diesel's statements and no SQL written out. Both give the time of the attempt as `conn.now()`,
+//! and `clippy.toml` bans the other ways to the clock that Rust has here. SQL's own `now()`,
+//! written into a statement, it can't see.
+
 // diesel runs rustfmt only when it finds one, and neither `dev schema` nor the migrations check
 // has one on its PATH, so both write the same bytes. Those aren't what rustfmt would leave, as it
 // takes the last blank line off, so it stays out of this file.
@@ -10,11 +22,214 @@
 )]
 pub mod schema;
 
-mod allows;
+pub mod prelude;
 
 #[cfg(feature = "testing")]
 pub mod testing;
 
-// cargo warns of a dependency that nothing uses, and the schema uses diesel from its first table
-// on. There is no table yet.
-use diesel as _;
+mod allows;
+mod conn;
+mod error;
+mod tx;
+
+#[cfg(test)]
+mod tests;
+
+use std::{num::NonZeroUsize, sync::Arc, time::Duration};
+
+use diesel::ConnectionError;
+use diesel_async::{
+    AsyncConnection as _, AsyncPgConnection, SimpleAsyncConnection as _,
+    pooled_connection::{
+        AsyncDieselConnectionManager, ManagerConfig, RecyclingMethod, deadpool::Pool,
+    },
+};
+use time::OffsetDateTime;
+use tokio_postgres::config::{ChannelBinding, SslMode};
+
+use crate::error::BuildFailure;
+pub use crate::{
+    conn::{ReadConn, Run, TxnAt, WriteConn},
+    error::{BuildError, Error, Optional, PoolError},
+    tx::{ATTEMPTS_MAX, Clock},
+};
+
+type Conn = AsyncPgConnection;
+
+/// Set on each session once, as the pool makes its connection, as each defaults to no limit.
+/// `statement_timeout` cancels a statement that runs for more than 5 s, which aborts its
+/// transaction and keeps the connection. `lock_timeout` fails one that waits more than 2 s for a
+/// lock, where it would otherwise wait for as long as another holds the lock.
+/// `idle_in_transaction_session_timeout` ends a session that sits in a transaction for more than
+/// 1 s between statements, so a closure that awaits something else can't hold its locks for long.
+/// `transaction_timeout` ends a session whose transaction has run for more than 10 s, however its
+/// statements and the waits between them add up. So an attempt holds its connection for at most
+/// that, and a transaction for [`ATTEMPTS_MAX`] times it. These are the server's limits: a
+/// connection whose socket goes quiet waits for as long as TCP takes to give up on it.
+const SESSION: &str = "SET SESSION statement_timeout = '5s'; \
+                       SET SESSION lock_timeout = '2s'; \
+                       SET SESSION idle_in_transaction_session_timeout = '1s'; \
+                       SET SESSION transaction_timeout = '10s'";
+
+/// How long each step of taking a connection may wait, as [`Db::build`] says. Not zero, as no
+/// connection can be made in no time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WaitTimeout(Duration);
+
+impl WaitTimeout {
+    /// `None` for zero.
+    #[must_use]
+    pub const fn new(timeout: Duration) -> Option<Self> {
+        if timeout.is_zero() { None } else { Some(Self(timeout)) }
+    }
+
+    #[must_use]
+    pub const fn get(self) -> Duration {
+        self.0
+    }
+}
+
+/// A connection to `url`, with the [`SESSION`] settings on it.
+async fn connect(url: &str) -> Result<Conn, ConnectionError> {
+    let mut conn = Conn::establish(url).await?;
+    let set = conn.batch_execute(SESSION).await;
+    set.map_err(ConnectionError::CouldntSetupConfiguration)?;
+    Ok(conn)
+}
+
+/// A pool of connections to one database. Cheap to clone, as clones share the pool.
+#[derive(Clone)]
+pub struct Db {
+    pool: Pool<Conn>,
+    clock: Arc<Clock>,
+}
+
+impl Db {
+    /// At most `connections_max` connections, which it makes as they are needed, so this doesn't
+    /// reach the server. Not zero, as then none would ever be free. Fails with [`BuildError`] when
+    /// Postgres's client can't read `url`, or when `url` requires TLS, which this client has none
+    /// of.
+    ///
+    /// Taking a connection fails with [`Error::Pool`] when any one step of it takes longer than
+    /// `wait_timeout`: waiting for one to be free, making a new one, which includes the session's
+    /// settings, or checking an idle one with a `SELECT 1`.
+    pub fn build(
+        url: &str,
+        connections_max: NonZeroUsize,
+        wait_timeout: WaitTimeout,
+    ) -> Result<Self, BuildError> {
+        // The one place that reads the system's clock. The lint keeps it the only one.
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the production clock, which each transaction reads once"
+        )]
+        let clock = Arc::new(OffsetDateTime::now_utc);
+        Self::with_clock(url, connections_max, wait_timeout, clock)
+    }
+
+    /// As [`Db::build`], with the time of each attempt read from `clock`, for a test.
+    #[cfg(feature = "testing")]
+    pub fn build_with_clock(
+        url: &str,
+        connections_max: NonZeroUsize,
+        wait_timeout: WaitTimeout,
+        clock: Arc<Clock>,
+    ) -> Result<Self, BuildError> {
+        Self::with_clock(url, connections_max, wait_timeout, clock)
+    }
+
+    fn with_clock(
+        url: &str,
+        connections_max: NonZeroUsize,
+        wait_timeout: WaitTimeout,
+        clock: Arc<Clock>,
+    ) -> Result<Self, BuildError> {
+        // Read as each connection will read it, so that a URL the client can't read fails here,
+        // at startup, and not every transaction after it. The pool makes each one from `url`.
+        let config = url.parse::<tokio_postgres::Config>();
+        let config = config.map_err(|error| BuildError(BuildFailure::Unreadable(error)))?;
+
+        // diesel-async connects with no TLS, and tokio-postgres asks a socket for it too, so a
+        // URL that requires it would fail every connection. The modes that work are named, and
+        // not the ones that don't, as tokio-postgres can add more of either.
+        if !matches!(config.get_ssl_mode(), SslMode::Disable | SslMode::Prefer) {
+            return Err(BuildError(BuildFailure::RequiresTls("sslmode")));
+        }
+        if !matches!(config.get_channel_binding(), ChannelBinding::Disable | ChannelBinding::Prefer)
+        {
+            return Err(BuildError(BuildFailure::RequiresTls("channel_binding")));
+        }
+
+        let wait_timeout = wait_timeout.get();
+
+        // diesel-async's default too, written out as `build` promises it. The pool drops a
+        // connection whose socket it has seen close either way, and the `SELECT 1` also finds one
+        // that has gone quiet, such as across a partition, within `wait_timeout`.
+        let mut config = ManagerConfig::default();
+        config.recycling_method = RecyclingMethod::Verified;
+        // The settings as part of making the connection, and not in a `post_create` hook, which
+        // deadpool runs outside `create_timeout`.
+        config.custom_setup = Box::new(|url| Box::pin(connect(url)));
+        let manager = AsyncDieselConnectionManager::<Conn>::new_with_config(url, config);
+        let pool = Pool::builder(manager)
+            .runtime(deadpool::Runtime::Tokio1)
+            .max_size(connections_max.get())
+            .wait_timeout(Some(wait_timeout))
+            .create_timeout(Some(wait_timeout))
+            .recycle_timeout(Some(wait_timeout))
+            .build();
+        #[expect(clippy::expect_used, reason = "deadpool's build fails in no other way")]
+        let pool = pool.expect("deadpool refuses timeouts with no runtime, and this names one");
+
+        Ok(Self { pool, clock })
+    }
+
+    /// Runs `body` in a transaction that reads and doesn't write, and commits it whatever `body`
+    /// returns, as what it read holds only once it has. A closure that a handler or a spawned task
+    /// awaits is `move` and holds no borrows, as [`Db::write`] says.
+    pub async fn read<T>(
+        &self,
+        body: impl AsyncFn(&mut ReadConn<'_>) -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        let mut conn = self.pool.get().await.map_err(Error::Pool)?;
+        tx::run::<tx::Read, T>(&mut conn, &*self.clock, body).await
+    }
+
+    /// Runs `body` in a transaction that may write, and commits it if `body` returns `Ok`.
+    ///
+    /// A closure that holds a borrow, even of a `&'static str`, makes a future that the compiler
+    /// can't prove `Send`, so neither a spawned task nor a server's handler can await it. That is a
+    /// limit of async closures. So a closure that one of those awaits is `move`, and holds values
+    /// and no borrows, as here:
+    ///
+    /// ```no_run
+    /// use db::{Db, Error, prelude::*};
+    ///
+    /// diesel::table! {
+    ///     notes (id) {
+    ///         id -> Int4,
+    ///         body -> Text,
+    ///     }
+    /// }
+    ///
+    /// async fn rename(db: &Db, id: i32, body: &str) -> Result<(), Error> {
+    ///     let body = body.to_owned();
+    ///     db.write(async move |conn| {
+    ///         let rename = diesel::update(notes::table.find(id)).set(notes::body.eq(&body));
+    ///         rename.execute_exact(conn, 1).await
+    ///     })
+    ///     .await
+    /// }
+    ///
+    /// fn serve(db: Db) {
+    ///     tokio::spawn(async move { rename(&db, 1, "renamed").await });
+    /// }
+    /// ```
+    pub async fn write<T>(
+        &self,
+        body: impl AsyncFn(&mut WriteConn<'_>) -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        let mut conn = self.pool.get().await.map_err(Error::Pool)?;
+        tx::run::<tx::Write, T>(&mut conn, &*self.clock, body).await
+    }
+}

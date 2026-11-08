@@ -6,3 +6,26 @@ allow-expect-in-tests = true
 # A test helper that reaches an impossible arm has nothing better to do than panic, and the panic
 # is the failure report.
 allow-panic-in-tests = true
+
+# A transaction has one time, `conn.now()`, read from the clock once at the start of each attempt.
+# Any other read of the clock gives a statement a time of its own, which a test can't fix either.
+# `db::Db::build` reads it, and nothing else in Rust does. These are the ways to the wall clock
+# that the crates here have, and not `Instant`, which only measures how long something took. SQL's
+# own `now()`, written into a statement, is out of this lint's reach.
+disallowed-methods = [
+  { path = "time::OffsetDateTime::now_utc", reason = "use conn.now(), the transaction's one time" },
+  { path = "time::UtcDateTime::now", reason = "use conn.now(), the transaction's one time" },
+  { path = "time::Timestamp::now", reason = "use conn.now(), the transaction's one time" },
+  { path = "std::time::SystemTime::now", reason = "use conn.now(), the transaction's one time" },
+  { path = "std::time::SystemTime::elapsed", reason = "use conn.now(), the transaction's one time" },
+  # Behind `time`'s `local-offset`, which no crate turns on, so it has nothing to resolve to yet.
+  { path = "time::OffsetDateTime::now_local", reason = "use conn.now(), the transaction's one time", allow-invalid = true },
+]
+
+# The server's clock, as SQL: `CURRENT_TIMESTAMP` and `CURRENT_DATE`. Each is a unit struct, which
+# this lint catches where it is imported, and `wildcard_imports` catches `diesel::dsl::*`. Neither
+# catches `diesel::dsl::now` written out in an expression.
+disallowed-types = [
+  { path = "diesel::dsl::now", reason = "use conn.now(), the transaction's one time" },
+  { path = "diesel::dsl::today", reason = "use conn.now(), the transaction's one time" },
+]

@@ -6,20 +6,26 @@ publish = false
 
 [features]
 # `db::testing`, for the tests of this crate and of the crates above it. Off in what ships, which
-# then has neither the module nor what it depends on.
-testing = ["dep:tokio", "dep:tokio-postgres"]
+# then has neither the module nor its own use of `tokio`.
+testing = ["dep:tokio"]
 
 [dependencies]
+deadpool = { workspace = true }
 diesel = { workspace = true }
+diesel-async = { workspace = true }
+time = { workspace = true }
 tokio = { workspace = true, optional = true }
-tokio-postgres = { workspace = true, optional = true }
+tokio-postgres = { workspace = true }
 
 [dev-dependencies]
 # So that the tests here reach `testing` the way another crate's do, and cover the feature. Off, the
 # module wouldn't build under them, and each mutant in it would read as missed.
 db = { path = ".", features = ["testing"] }
-tokio = { workspace = true }
-tokio-postgres = { workspace = true }
+# `managed`, for the type of a pool's timeout, which a test matches on.
+deadpool = { workspace = true, features = ["managed"] }
+time = { workspace = true }
+# `time`, for the tests that wait for the server or race a statement.
+tokio = { workspace = true, features = ["sync", "time"] }
 
 [lints]
 workspace = true

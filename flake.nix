@@ -351,6 +351,34 @@
                   exit 1
                 fi
 
+                # No column or domain has a default. A default is the schema deciding for the code,
+                # so a writer that forgot the column still writes, and `DEFAULT now()` puts the
+                # server's clock in a row whose other times are `conn.now()`. An identity column has
+                # no default here, and a generated one is computed. Not diesel's own table, and not
+                # the system's schemas, as `information_schema.time_stamp` has one.
+                defaults="$(psql "$DATABASE_URL" --no-psqlrc --tuples-only --no-align --command "
+                  SELECT format('the column %s.%I', c.oid::regclass, a.attname)
+                    FROM pg_attrdef d
+                    JOIN pg_attribute a ON (a.attrelid, a.attnum) = (d.adrelid, d.adnum)
+                    JOIN pg_class c ON c.oid = d.adrelid
+                    JOIN pg_namespace n ON n.oid = c.relnamespace
+                   WHERE a.attgenerated = '''
+                     AND c.relname <> '__diesel_schema_migrations'
+                     AND n.nspname NOT IN ('pg_catalog', 'information_schema')
+                  UNION ALL
+                  SELECT format('the domain %s', t.oid::regtype)
+                    FROM pg_type t
+                    JOIN pg_namespace n ON n.oid = t.typnamespace
+                   WHERE t.typtype = 'd'
+                     AND t.typdefault IS NOT NULL
+                     AND n.nspname NOT IN ('pg_catalog', 'information_schema')
+                   ORDER BY 1")"
+                if [ -n "$defaults" ]; then
+                  echo "$defaults" >&2
+                  echo "each has a default, and the migrations give none: the code writes each value" >&2
+                  exit 1
+                fi
+
                 diesel print-schema > "$NIX_BUILD_TOP/schema.rs"
                 if ! diff -u db/src/schema.rs "$NIX_BUILD_TOP/schema.rs"; then
                   echo "db/src/schema.rs isn't what the migrations make: run dev schema" >&2
