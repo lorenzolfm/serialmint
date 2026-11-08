@@ -3,12 +3,17 @@
 //! transaction aborted when the server refuses one, and in doubt when this side didn't read all of
 //! the server's answer, so the closure can't report success over a refusal it never saw.
 
+use std::{
+    future::poll_fn,
+    pin::{Pin, pin},
+};
+
 use diesel::{
     dsl::Limit,
     pg::Pg,
     query_builder::{
-        AsQuery, BoxedSelectStatement, DeleteStatement, InsertStatement, SelectStatement,
-        UpdateStatement,
+        AsQuery, BoxedSelectStatement, DeleteStatement, InsertStatement, ReturningClause,
+        SelectStatement, UpdateStatement,
     },
     query_dsl::methods::LimitDsl,
     query_source::QuerySource,
@@ -17,6 +22,7 @@ use diesel::{
     sql_types::Timestamptz,
 };
 use diesel_async::methods::{ExecuteDsl, LoadQuery};
+use futures_core::Stream;
 use time::{Duration, OffsetDateTime, UtcOffset};
 
 use crate::{Conn, Error};
@@ -124,6 +130,10 @@ pub(crate) mod sealed {
 
     /// A statement that reads and writes nothing, so that a [`crate::ReadConn`] takes it.
     pub trait ReadOnly {}
+
+    /// An insert, update or delete with a `RETURNING` clause, so that [`crate::Run::get_returned`]
+    /// takes it.
+    pub trait Returning {}
 }
 
 impl<From, Select, Distinct, Where, Order, LimitOffset, GroupBy, Having> sealed::ReadOnly
@@ -133,6 +143,21 @@ impl<From, Select, Distinct, Where, Order, LimitOffset, GroupBy, Having> sealed:
 
 impl<SqlType, QuerySource, Backend, GroupBy> sealed::ReadOnly
     for BoxedSelectStatement<'_, SqlType, QuerySource, Backend, GroupBy>
+{
+}
+
+impl<Table: QuerySource, Values, Op, Expression> sealed::Returning
+    for InsertStatement<Table, Values, Op, ReturningClause<Expression>>
+{
+}
+
+impl<Table: QuerySource, Where, Values, Expression> sealed::Returning
+    for UpdateStatement<Table, Where, Values, ReturningClause<Expression>>
+{
+}
+
+impl<Table: QuerySource, Where, Expression> sealed::Returning
+    for DeleteStatement<Table, Where, ReturningClause<Expression>>
 {
 }
 
@@ -365,7 +390,8 @@ where
     ///
     /// It runs the statement with `LIMIT 2`, so a query that matches many rows costs two of them.
     /// So it takes select statements only, and its limit takes the place of one the statement had:
-    /// a statement that should stop at its first row loads it with [`Run::load`].
+    /// a statement that should stop at its first row loads it with [`Run::load`]. The row that a
+    /// write gives back is [`Run::get_returned`].
     fn get_one<'conn, 'query, Row>(
         self,
         conn: &'conn mut S,
@@ -383,6 +409,96 @@ where
                 return Err(Error::TooManyRows);
             }
             rows.pop().ok_or(Error::Query(DieselError::NotFound))
+        }
+    }
+
+    /// Exactly one row of what a write gave back through its `RETURNING`, such as the row that an
+    /// insert made. None is `NotFound`, which [`crate::Optional`] turns into `None`, and more than
+    /// one is [`Error::TooManyRows`].
+    ///
+    /// A write takes no `LIMIT`, so the server sends every row that the statement returns, and the
+    /// statement has written each of them. This reads two at most, as [`Run::get_one`] does, and
+    /// leaves the rest of the answer unread, so the statement stays in doubt, which the transaction
+    /// settles before it commits. A closure that passes the error up with `?` rolls them back.
+    ///
+    /// ```
+    /// use db::prelude::*;
+    ///
+    /// diesel::table! {
+    ///     notes (id) {
+    ///         id -> Int4,
+    ///         body -> Text,
+    ///     }
+    /// }
+    ///
+    /// async fn create(conn: &mut db::WriteConn<'_>, body: String) -> Result<i32, db::Error> {
+    ///     let insert = diesel::insert_into(notes::table).values(notes::body.eq(body));
+    ///     insert.returning(notes::id).get_returned(conn).await
+    /// }
+    /// ```
+    ///
+    /// It takes a write with a `RETURNING` and nothing else. A write without one returns no row:
+    ///
+    /// ```compile_fail,E0277
+    /// # use db::prelude::*;
+    /// #
+    /// # diesel::table! {
+    /// #     notes (id) {
+    /// #         id -> Int4,
+    /// #         body -> Text,
+    /// #     }
+    /// # }
+    /// #
+    /// async fn create(conn: &mut db::WriteConn<'_>, body: String) -> Result<i32, db::Error> {
+    ///     let insert = diesel::insert_into(notes::table).values(notes::body.eq(body));
+    ///     insert.get_returned(conn).await
+    /// }
+    /// ```
+    ///
+    /// and a select is [`Run::get_one`]'s, as it can take a `LIMIT`:
+    ///
+    /// ```compile_fail,E0277
+    /// # use db::prelude::*;
+    /// #
+    /// # diesel::table! {
+    /// #     notes (id) {
+    /// #         id -> Int4,
+    /// #         body -> Text,
+    /// #     }
+    /// # }
+    /// #
+    /// async fn first(conn: &mut db::WriteConn<'_>) -> Result<i32, db::Error> {
+    ///     notes::table.select(notes::id).get_returned(conn).await
+    /// }
+    /// ```
+    fn get_returned<'conn, 'query, Row>(
+        self,
+        conn: &'conn mut S,
+    ) -> impl Future<Output = Result<Row, Error>> + Send + use<'conn, 'query, Self, S, Row>
+    where
+        S: sealed::Writable,
+        Self: sealed::Returning + LoadQuery<'query, Conn, Row> + Send + 'query,
+        Row: Send,
+    {
+        async move {
+            conn.sent();
+            let returned = match diesel_async::RunQueryDsl::load_stream(self, conn.raw()).await {
+                Ok(stream) => get_returned_rows(pin!(stream)).await,
+                Err(error) => Err(error),
+            };
+            match returned {
+                Ok(Returned::None) => {
+                    conn.answered();
+                    Err(Error::Query(DieselError::NotFound))
+                },
+                Ok(Returned::One(row)) => {
+                    conn.answered();
+                    Ok(row)
+                },
+                // In doubt, as the rows after the second are unread.
+                Ok(Returned::More) => Err(Error::TooManyRows),
+                Err(error) => Err(conn.record_failure(error)),
+            }
         }
     }
 
@@ -424,6 +540,36 @@ where
                 Err(Error::WrongRowCount { expected, affected })
             }
         }
+    }
+}
+
+/// How many rows a write gave back, as far as [`Run::get_returned`] reads.
+enum Returned<Row> {
+    /// The answer ended with no row.
+    None,
+    /// The answer ended after this row.
+    One(Row),
+    /// A second row came, and the answer is unread from there.
+    More,
+}
+
+/// Reads `stream` up to its second row, and no further, so that a write that returned many costs
+/// two of them here. Two reads, and no loop: the bound is [`GET_ONE_ROWS_MAX`].
+async fn get_returned_rows<Row, Rows>(
+    mut stream: Pin<&mut Rows>,
+) -> Result<Returned<Row>, DieselError>
+where
+    Rows: Stream<Item = Result<Row, DieselError>>,
+{
+    const _: () = assert!(GET_ONE_ROWS_MAX == 2);
+
+    let Some(first) = poll_fn(|context| stream.as_mut().poll_next(context)).await else {
+        return Ok(Returned::None);
+    };
+    let first = first?;
+    match poll_fn(|context| stream.as_mut().poll_next(context)).await {
+        None => Ok(Returned::One(first)),
+        Some(second) => second.map(|_| Returned::More),
     }
 }
 

@@ -1,2 +1,71 @@
 // @generated automatically by Diesel CLI.
 
+pub mod sql_types {
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "non_empty_bytea"))]
+    pub struct NonEmptyBytea;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "non_empty_text"))]
+    pub struct NonEmptyText;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "non_neg_bigint"))]
+    pub struct NonNegBigint;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "non_neg_int"))]
+    pub struct NonNegInt;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "non_neg_smallint"))]
+    pub struct NonNegSmallint;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "pos_bigint"))]
+    pub struct PosBigint;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "pos_int"))]
+    pub struct PosInt;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "pos_smallint"))]
+    pub struct PosSmallint;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "tautology"))]
+    pub struct Tautology;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "uuidv7"))]
+    pub struct Uuidv7;
+}
+
+diesel::table! {
+    use diesel::sql_types::*;
+    use super::sql_types::NonEmptyText;
+    use super::sql_types::NonEmptyBytea;
+    use super::sql_types::PosSmallint;
+    use super::sql_types::PosInt;
+    use super::sql_types::PosBigint;
+    use super::sql_types::NonNegSmallint;
+    use super::sql_types::NonNegInt;
+    use super::sql_types::NonNegBigint;
+    use super::sql_types::Tautology;
+    use super::sql_types::Uuidv7;
+
+    samples (id) {
+        id -> Int4,
+        non_empty_text -> NonEmptyText,
+        non_empty_bytea -> NonEmptyBytea,
+        pos_smallint -> PosSmallint,
+        pos_int -> PosInt,
+        pos_bigint -> PosBigint,
+        non_neg_smallint -> NonNegSmallint,
+        non_neg_int -> NonNegInt,
+        non_neg_bigint -> NonNegBigint,
+        tautology -> Tautology,
+        uuidv7 -> Uuidv7,
+    }
+}

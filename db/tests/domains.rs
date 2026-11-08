@@ -1,0 +1,418 @@
+//! Each type in `db::types` against its domain, on the real cluster that `dev test` starts. Each
+//! rule is written twice, once in Rust and once in the migration, and these hold the two together.
+
+use std::{
+    cell::RefCell, collections::BTreeMap, error::Error as StdError, fmt::Debug, num::NonZeroUsize,
+    time::Duration,
+};
+
+use db::{
+    Db, Error, WaitTimeout,
+    prelude::*,
+    schema::samples,
+    testing::Database,
+    types::{
+        NonEmptyBytea, NonEmptyText, NonNegBigint, NonNegInt, NonNegSmallint, PosBigint, PosInt,
+        PosSmallint, Tautology, Uuidv7,
+    },
+};
+use diesel::result::{DeserializeFieldError, Error as DieselError};
+use proptest::{
+    prelude::*,
+    test_runner::{Config, TestRunner},
+};
+use tokio::runtime::Runtime;
+use tokio_postgres::{Client, NoTls, error::SqlState, types::ToSql};
+use uuid::Uuid;
+
+/// Far more than any test here waits for a connection.
+const CONNECTION_WAIT_MAX: WaitTimeout = WaitTimeout::new(Duration::from_secs(10)).unwrap();
+
+/// Each a query on one connection, so a few hundred cost well under a second.
+const CASES: u32 = 512;
+
+async fn setup() -> Result<(Database, Client), tokio_postgres::Error> {
+    let database = db::testing::database().await;
+    let (client, connection) = tokio_postgres::connect(database.url(), NoTls).await?;
+    tokio::spawn(connection);
+    Ok((database, client))
+}
+
+/// Whether `select`, which casts its one parameter to a domain, takes `value`: `Ok(true)`, or
+/// `Ok(false)` for a refusal that a rule is about, and an error for anything else, which says
+/// nothing of the rule.
+async fn domain_takes(
+    client: &Client,
+    select: &str,
+    value: &(dyn ToSql + Sync),
+) -> Result<bool, tokio_postgres::Error> {
+    match client.query_one(select, &[value]).await {
+        Ok(_) => Ok(true),
+        Err(error) => match error.code() {
+            // A domain's `CHECK`, and the encoding, which has no NUL for text.
+            Some(&SqlState::CHECK_VIOLATION | &SqlState::CHARACTER_NOT_IN_REPERTOIRE) => Ok(false),
+            _ => Err(error),
+        },
+    }
+}
+
+/// For each case of `strategy`, that `takes` it exactly when the domain does, through `select`,
+/// which casts `param` of it to the domain. The client sends a parameter as the type that `select`
+/// casts it from, as it can't send one as a type that it doesn't know.
+///
+/// `kind` names each case, and each of `kinds` has to come up, so that a strategy that stopped
+/// making one can't pass for one that agrees on it.
+fn agrees<T: Clone + Debug, P: ToSql + Sync>(
+    strategy: &impl Strategy<Value = T>,
+    select: &str,
+    param: impl Fn(&T) -> P,
+    takes: impl Fn(T) -> bool,
+    kind: impl Fn(&T) -> &'static str,
+    kinds: &[&'static str],
+) -> Result<(), Box<dyn StdError>> {
+    let runtime = Runtime::new()?;
+    let (_database, client) = runtime.block_on(setup())?;
+    // The cluster defaults to SERIALIZABLE, and SSI keeps each such transaction that commits while
+    // another runs, in bookkeeping that every test's database shares. A few thousand of these
+    // beside a test that holds one open would fill it. A cast reads no table, so its isolation
+    // says nothing of the rule.
+    let isolation = "SET default_transaction_isolation = 'read committed'";
+    runtime.block_on(client.batch_execute(isolation))?;
+
+    // No file of failures, as the source is read-only in the sandbox. A failure prints its case.
+    let config = Config { cases: CASES, failure_persistence: None, ..Config::default() };
+    let mut runner = TestRunner::new(config);
+    let seen = RefCell::new(BTreeMap::<&str, u32>::new());
+    runner
+        .run(strategy, |value| {
+            *seen.borrow_mut().entry(kind(&value)).or_default() += 1;
+
+            let stored = runtime.block_on(domain_takes(&client, select, &param(&value)));
+            let stored = stored.map_err(|error| TestCaseError::fail(error.to_string()))?;
+            prop_assert_eq!(takes(value), stored);
+            Ok(())
+        })
+        .map_err(|error| error.to_string())?;
+
+    let seen = seen.into_inner();
+    let missing: Vec<_> = kinds.iter().filter(|kind| !seen.contains_key(*kind)).collect();
+    if !missing.is_empty() {
+        return Err(format!("never made {missing:?}, only {seen:?}").into());
+    }
+    Ok(())
+}
+
+/// Any text of a few characters. Of any `char`, as `any::<String>()` makes `\PC*`, which leaves
+/// out the control characters, `\0` among them. Short, so that about one case in eight is empty,
+/// and `any::<char>()` leans toward the edges, so about one in sixteen holds a NUL.
+fn text() -> impl Strategy<Value = String> {
+    proptest::collection::vec(any::<char>(), 0..8).prop_map(String::from_iter)
+}
+
+#[test]
+fn non_empty_text_takes_a_text_exactly_when_the_domain_does() {
+    agrees(
+        &text(),
+        "SELECT $1::text::non_empty_text",
+        Clone::clone,
+        |text| NonEmptyText::try_from(text).is_ok(),
+        |text| match (text.is_empty(), text.contains('\0')) {
+            (true, _) => "empty",
+            (false, true) => "with a NUL",
+            (false, false) => "neither",
+        },
+        &["empty", "with a NUL", "neither"],
+    )
+    .unwrap();
+}
+
+/// Short, as for text, so that about one case in eight is empty. A byte is uniform, so one in a
+/// few holds a NUL.
+#[test]
+fn non_empty_bytea_takes_bytes_exactly_when_the_domain_does() {
+    agrees(
+        &proptest::collection::vec(any::<u8>(), 0..8),
+        "SELECT $1::bytea::non_empty_bytea",
+        Clone::clone,
+        |bytes| NonEmptyBytea::try_from(bytes).is_ok(),
+        |bytes| match (bytes.is_empty(), bytes.contains(&0)) {
+            (true, _) => "empty",
+            (false, true) => "with a NUL",
+            (false, false) => "neither",
+        },
+        &["empty", "with a NUL", "neither"],
+    )
+    .unwrap();
+}
+
+/// An integer type of one width, for the strategy and the kinds of its cases.
+trait Width: Arbitrary + Copy + Debug + Into<i64> + TryFrom<i64> + ToSql + Sync + 'static {
+    const MIN: Self;
+    const MAX: Self;
+}
+
+impl Width for i16 {
+    const MIN: Self = Self::MIN;
+    const MAX: Self = Self::MAX;
+}
+
+impl Width for i32 {
+    const MIN: Self = Self::MIN;
+    const MAX: Self = Self::MAX;
+}
+
+impl Width for i64 {
+    const MIN: Self = Self::MIN;
+    const MAX: Self = Self::MAX;
+}
+
+/// For a domain over `base` that takes `least` and above. Any value of the width, which is about
+/// never one of its edges, and as often each of the edges: both ends of the width, `least`, and
+/// either side of it.
+fn integer_agrees<T: Width>(
+    base: &str,
+    domain: &str,
+    least: i64,
+    takes: impl Fn(T) -> bool,
+) -> Result<(), Box<dyn StdError>> {
+    let edge = |value: i64| T::try_from(value).map_err(|_| format!("{value} isn't a {base}"));
+    let strategy = prop_oneof![
+        Just(T::MIN),
+        Just(T::MAX),
+        Just(edge(least - 1)?),
+        Just(edge(least)?),
+        Just(edge(least + 1)?),
+        any::<T>(),
+    ];
+    let kind = move |value: &T| {
+        let value: i64 = (*value).into();
+        match value {
+            _ if value == T::MIN.into() => "the width's least",
+            _ if value == T::MAX.into() => "the width's most",
+            _ if value < least - 1 => "below",
+            _ if value == least - 1 => "just below",
+            _ if value == least => "the least taken",
+            _ => "above",
+        }
+    };
+
+    agrees(
+        &strategy,
+        &format!("SELECT $1::{base}::{domain}"),
+        |value| *value,
+        takes,
+        kind,
+        &[
+            "the width's least",
+            "the width's most",
+            "below",
+            "just below",
+            "the least taken",
+            "above",
+        ],
+    )
+}
+
+#[test]
+fn pos_smallint_takes_a_smallint_exactly_when_the_domain_does() {
+    integer_agrees("smallint", "pos_smallint", 1, |value: i16| {
+        PosSmallint::try_from(value).is_ok()
+    })
+    .unwrap();
+}
+
+#[test]
+fn pos_int_takes_an_integer_exactly_when_the_domain_does() {
+    integer_agrees("integer", "pos_int", 1, |value: i32| PosInt::try_from(value).is_ok()).unwrap();
+}
+
+#[test]
+fn pos_bigint_takes_a_bigint_exactly_when_the_domain_does() {
+    integer_agrees("bigint", "pos_bigint", 1, |value: i64| PosBigint::try_from(value).is_ok())
+        .unwrap();
+}
+
+#[test]
+fn non_neg_smallint_takes_a_smallint_exactly_when_the_domain_does() {
+    integer_agrees("smallint", "non_neg_smallint", 0, |value: i16| {
+        NonNegSmallint::try_from(value).is_ok()
+    })
+    .unwrap();
+}
+
+#[test]
+fn non_neg_int_takes_an_integer_exactly_when_the_domain_does() {
+    integer_agrees("integer", "non_neg_int", 0, |value: i32| NonNegInt::try_from(value).is_ok())
+        .unwrap();
+}
+
+#[test]
+fn non_neg_bigint_takes_a_bigint_exactly_when_the_domain_does() {
+    integer_agrees("bigint", "non_neg_bigint", 0, |value: i64| {
+        NonNegBigint::try_from(value).is_ok()
+    })
+    .unwrap();
+}
+
+#[test]
+fn tautology_takes_a_bool_exactly_when_the_domain_does() {
+    agrees(
+        &any::<bool>(),
+        "SELECT $1::boolean::tautology",
+        |value| *value,
+        |value| Tautology::try_from(value).is_ok(),
+        |value| if *value { "true" } else { "false" },
+        &["true", "false"],
+    )
+    .unwrap();
+}
+
+/// Any 16 bytes, with the version and the variant set to what the rule is about more often than
+/// chance would: version 7 about three cases in four, and RFC 9562's variant as often. The bits
+/// that stay random tell Microsoft's variant from the one reserved for later.
+fn uuid() -> impl Strategy<Value = Uuid> {
+    let version = prop_oneof![3 => Just(7_u8), 1 => 0_u8..16];
+    let variant = prop_oneof![3 => Just(0b10_u8), 1 => 0_u8..4];
+    (any::<[u8; 16]>(), version, variant).prop_map(|(mut bytes, version, variant)| {
+        bytes[6] = (bytes[6] & 0x0f) | (version << 4);
+        bytes[8] = (bytes[8] & 0x3f) | (variant << 6);
+        Uuid::from_bytes(bytes)
+    })
+}
+
+/// Through `text`, as the client sends a uuid as text without a feature of its own.
+#[test]
+fn uuidv7_takes_a_uuid_exactly_when_the_domain_does() {
+    agrees(
+        &uuid(),
+        "SELECT $1::text::uuid::uuidv7",
+        Uuid::to_string,
+        |uuid| Uuidv7::try_from(uuid).is_ok(),
+        |uuid| match (uuid.get_version_num() == 7, uuid.get_variant() == uuid::Variant::RFC4122) {
+            (true, true) => "version 7 of RFC 9562's variant",
+            (false, true) => "another version",
+            (true, false) => "version 7 of another variant",
+            (false, false) => "neither",
+        },
+        &[
+            "version 7 of RFC 9562's variant",
+            "another version",
+            "version 7 of another variant",
+            "neither",
+        ],
+    )
+    .unwrap();
+}
+
+/// Each domain's rule, dropped in this test's own database, lets in a row that breaks every one,
+/// as Postgres can store it. Text with a NUL it can't.
+const BROKEN_ROW: &str = "
+    ALTER DOMAIN non_empty_text DROP CONSTRAINT non_empty_text_not_empty;
+    ALTER DOMAIN non_empty_bytea DROP CONSTRAINT non_empty_bytea_not_empty;
+    ALTER DOMAIN pos_smallint DROP CONSTRAINT pos_smallint_positive;
+    ALTER DOMAIN pos_int DROP CONSTRAINT pos_int_positive;
+    ALTER DOMAIN pos_bigint DROP CONSTRAINT pos_bigint_positive;
+    ALTER DOMAIN non_neg_smallint DROP CONSTRAINT non_neg_smallint_not_negative;
+    ALTER DOMAIN non_neg_int DROP CONSTRAINT non_neg_int_not_negative;
+    ALTER DOMAIN non_neg_bigint DROP CONSTRAINT non_neg_bigint_not_negative;
+    ALTER DOMAIN tautology DROP CONSTRAINT tautology_true;
+    ALTER DOMAIN uuidv7 DROP CONSTRAINT uuidv7_version_7;
+    INSERT INTO samples (
+      non_empty_text, non_empty_bytea, pos_smallint, pos_int, pos_bigint,
+      non_neg_smallint, non_neg_int, non_neg_bigint, tautology, uuidv7
+    ) VALUES ('', '', 0, 0, 0, -1, -1, -1, FALSE, '0190a1b2-c3d4-4e5f-8a6b-7c8d9e0f1a2b')";
+
+/// The field that diesel names, and the error that `FromSql` gave, out of a read that failed to
+/// decode a row.
+fn decode_failure<T: Debug>(read: Result<T, Error>) -> Result<(Option<String>, String), String> {
+    let Err(Error::Query(DieselError::DeserializationError(error))) = read else {
+        return Err(format!("{read:?}"));
+    };
+    let field = error.downcast_ref::<DeserializeFieldError>();
+    let field = field.ok_or_else(|| format!("no field named in {error}"))?;
+    Ok((field.field_name.clone(), field.error.to_string()))
+}
+
+/// Reading it back is an error, and never a value of the type that holds what breaks its rule.
+#[tokio::test]
+async fn a_stored_row_that_breaks_each_rule_is_an_error_on_read() {
+    let (database, client) = setup().await.unwrap();
+    client.batch_execute(BROKEN_ROW).await.unwrap();
+    let db = Db::build(database.url(), NonZeroUsize::MIN, CONNECTION_WAIT_MAX).unwrap();
+
+    // One read for each column, as diesel stops at the first field that fails.
+    macro_rules! read {
+        ($column:ident as $type:ty) => {
+            decode_failure(
+                db.read(async |conn| {
+                    samples::table.select(samples::$column).load::<$type>(conn).await
+                })
+                .await,
+            )
+            .unwrap()
+        };
+    }
+    let failures = [
+        read!(non_empty_text as NonEmptyText),
+        read!(non_empty_bytea as NonEmptyBytea),
+        read!(pos_smallint as PosSmallint),
+        read!(pos_int as PosInt),
+        read!(pos_bigint as PosBigint),
+        read!(non_neg_smallint as NonNegSmallint),
+        read!(non_neg_int as NonNegInt),
+        read!(non_neg_bigint as NonNegBigint),
+        read!(tautology as Tautology),
+        read!(uuidv7 as Uuidv7),
+    ];
+
+    let expected = [
+        ("non_empty_text", "a non_empty_text that is empty"),
+        ("non_empty_bytea", "a non_empty_bytea that is empty"),
+        ("pos_smallint", "a pos_smallint that is not positive"),
+        ("pos_int", "a pos_int that is not positive"),
+        ("pos_bigint", "a pos_bigint that is not positive"),
+        ("non_neg_smallint", "a non_neg_smallint that is negative"),
+        ("non_neg_int", "a non_neg_int that is negative"),
+        ("non_neg_bigint", "a non_neg_bigint that is negative"),
+        ("tautology", "a tautology that is not true"),
+        ("uuidv7", "a uuidv7 that is not a version 7 uuid"),
+    ];
+    let expected = expected.map(|(field, error)| (Some(field.to_owned()), error.to_owned()));
+    assert_eq!(failures, expected);
+}
+
+/// Three rows, in this order, where the third breaks `pos_int`'s rule, with that rule dropped.
+const THIRD_ROW_BROKEN: &str = r"
+    ALTER DOMAIN pos_int DROP CONSTRAINT pos_int_positive;
+    INSERT INTO samples (
+      non_empty_text, non_empty_bytea, pos_smallint, pos_int, pos_bigint,
+      non_neg_smallint, non_neg_int, non_neg_bigint, tautology, uuidv7
+    ) VALUES
+      ('a', '\x00', 1, 1, 1, 0, 0, 0, TRUE, '0190a1b2-c3d4-7e5f-8a6b-7c8d9e0f1a2b'),
+      ('a', '\x00', 1, 2, 1, 0, 0, 0, TRUE, '0190a1b2-c3d4-7e5f-8a6b-7c8d9e0f1a2b'),
+      ('a', '\x00', 1, 0, 1, 0, 0, 0, TRUE, '0190a1b2-c3d4-7e5f-8a6b-7c8d9e0f1a2b')";
+
+/// `get_returned` reads two rows at most, so a write that returns many costs two of them. An update
+/// of a small table's rows returns them in the order they were stored, so the row that would fail
+/// to decode as a `PosInt` comes third: `TooManyRows`, and no decode error, says it went unread.
+/// The closure returns `Ok`, so the transaction settles the answer it left unread, and commits.
+#[tokio::test]
+async fn get_returned_reads_no_row_past_the_second() {
+    let (database, client) = setup().await.unwrap();
+    client.batch_execute(THIRD_ROW_BROKEN).await.unwrap();
+    let db = Db::build(database.url(), NonZeroUsize::MIN, CONNECTION_WAIT_MAX).unwrap();
+    let seven = NonNegInt::try_from(7).unwrap();
+
+    let returned = db
+        .write(async |conn| {
+            let update = diesel::update(samples::table).set(samples::non_neg_int.eq(seven));
+            Ok(update.returning(samples::pos_int).get_returned::<PosInt>(conn).await)
+        })
+        .await
+        .unwrap();
+
+    assert!(matches!(returned, Err(Error::TooManyRows)), "{returned:?}");
+    let updated = "SELECT count(*) FROM samples WHERE non_neg_int = 7";
+    let updated: i64 = client.query_one(updated, &[]).await.unwrap().get(0);
+    assert_eq!(updated, 3);
+}

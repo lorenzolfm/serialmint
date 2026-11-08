@@ -705,6 +705,37 @@ async fn get_one_reads_two_rows_at_most() {
     assert!(matches!(read, Err(Error::TooManyRows)), "{read:?}");
 }
 
+/// None, one and two rows back, through `get_returned` and then `optional`, from each kind of
+/// write. The closure returns `Ok`, so what each wrote commits.
+#[tokio::test]
+async fn get_returned_takes_one_row_and_no_other_number() {
+    let (database, client) = setup().await.unwrap();
+    client.batch_execute("INSERT INTO items (id) VALUES (1)").await.unwrap();
+    let db = db_of(&database, ONE).unwrap();
+
+    let (none, one, two) = db
+        .write(async |conn| {
+            let gone = diesel::delete(items::table.filter(items::id.eq(3)));
+            let none = gone.returning(items::id).get_returned::<i32>(conn).await;
+            let made = diesel::insert_into(items::table).values(items::id.eq(2));
+            let one = made.returning(items::id).get_returned::<i32>(conn).await;
+            let now = conn.now();
+            let touched = diesel::update(items::table).set(items::at.eq(now));
+            let two = touched.returning(items::id).get_returned::<i32>(conn).await;
+            Ok((none, one, two))
+        })
+        .await
+        .unwrap();
+
+    assert!(matches!(none, Err(Error::Query(DieselError::NotFound))), "{none:?}");
+    assert!(matches!(none.optional(), Ok(None)));
+    assert!(matches!(one, Ok(2)), "{one:?}");
+    assert!(matches!(one.optional(), Ok(Some(2))));
+    assert!(matches!(two, Err(Error::TooManyRows)), "{two:?}");
+    assert!(matches!(two.optional(), Err(Error::TooManyRows)));
+    assert_eq!(item_ids(&client).await.unwrap(), [1, 2]);
+}
+
 /// The server ran the statement, so the transaction goes on, and the closure decides. Here it goes
 /// on to commit.
 #[tokio::test]

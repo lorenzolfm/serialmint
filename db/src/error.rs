@@ -49,11 +49,12 @@ pub enum Error {
     Pool(PoolError),
 
     /// What a statement, or the transaction around it, failed with. `NotFound` when
-    /// [`crate::Run::get_one`] found no row.
+    /// [`crate::Run::get_one`] found no row, or [`crate::Run::get_returned`] was given none back.
     Query(DieselError),
 
-    /// [`crate::Run::get_one`] found more than one row, where it takes one. It reads no more than
-    /// two, so it can't say how many there were.
+    /// [`crate::Run::get_one`] found more than one row, or [`crate::Run::get_returned`] was given
+    /// more than one back, where each takes one. `get_one` reads no more than two, so this can't say
+    /// how many there were.
     TooManyRows,
 
     /// [`crate::Run::execute_exact`] touched `affected` rows, where it expected `expected`.

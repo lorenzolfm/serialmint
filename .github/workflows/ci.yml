@@ -211,7 +211,9 @@ jobs:
       # The label has to name the commit that `publish` tags, and a dirty tree's says `dirty`.
       #
       # A server stays up, so still running after 10s counts as started, and any exit is a failure.
-      # `--network none` leaves the container its loopback, which is enough to bind.
+      # `--network none` leaves the container its loopback, which is enough to bind. The server needs
+      # a DATABASE_URL to start, and building its pool reaches no server, so one that names nothing
+      # running is enough too: a request would fail, and no request is sent.
       - name: Check and start the image
         run: |
           image=$(docker load --input image | sed -n 's/^Loaded image: //p')
@@ -222,7 +224,10 @@ jobs:
             exit 1
           fi
 
-          container=$(docker run --detach --read-only --network none --env GRPC_SOCKET=0.0.0.0:50051 "$image")
+          container=$(docker run --detach --read-only --network none \
+            --env GRPC_SOCKET=0.0.0.0:50051 \
+            --env DATABASE_URL=postgres://scaffold@127.0.0.1/scaffold \
+            "$image")
           timeout 10 docker wait "$container" || true
           docker logs "$container"
           state=$(docker inspect --format '{{if .State.Running}}running{{else}}{{.State.ExitCode}}{{end}}' "$container")

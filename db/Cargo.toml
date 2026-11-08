@@ -13,9 +13,11 @@ testing = ["dep:tokio"]
 deadpool = { workspace = true }
 diesel = { workspace = true }
 diesel-async = { workspace = true }
+futures-core = { workspace = true }
 time = { workspace = true }
 tokio = { workspace = true, optional = true }
 tokio-postgres = { workspace = true }
+uuid = { workspace = true }
 
 [dev-dependencies]
 # So that the tests here reach `testing` the way another crate's do, and cover the feature. Off, the
@@ -23,6 +25,7 @@ tokio-postgres = { workspace = true }
 db = { path = ".", features = ["testing"] }
 # `managed`, for the type of a pool's timeout, which a test matches on.
 deadpool = { workspace = true, features = ["managed"] }
+proptest = { workspace = true }
 time = { workspace = true }
 # `time`, for the tests that wait for the server or race a statement.
 tokio = { workspace = true, features = ["sync", "time"] }

@@ -10,3 +10,49 @@ service Scaffold {
 message PingResponse {
   string message = 1;
 }
+
+// A value of each domain, which a copy follows and then deletes, with this block. Each field is the
+// wire's raw value. The server parses each into its domain's type, and refuses one that doesn't
+// fit with INVALID_ARGUMENT, naming the field.
+service Samples {
+  rpc CreateSample(CreateSampleRequest) returns (SampleResponse);
+}
+
+message CreateSampleRequest {
+  // At least one character, and no NUL.
+  string non_empty_text = 1;
+  // At least one byte, of any value.
+  bytes non_empty_bytea = 2;
+  // From 1 to 32767, as protobuf has no 16-bit integer.
+  int32 pos_smallint = 3;
+  // Above zero.
+  int32 pos_int = 4;
+  // Above zero.
+  int64 pos_bigint = 5;
+  // From 0 to 32767, as protobuf has no 16-bit integer.
+  int32 non_neg_smallint = 6;
+  // Zero or above.
+  int32 non_neg_int = 7;
+  // Zero or above.
+  int64 non_neg_bigint = 8;
+  // True, and nothing else.
+  bool tautology = 9;
+  // A uuid of version 7, as text.
+  string uuidv7 = 10;
+}
+
+// What was stored, the row's id and each field. The uuid comes back hyphenated, in lowercase.
+message SampleResponse {
+  // The row's, which the database gave it.
+  int32 id = 1;
+  string non_empty_text = 2;
+  bytes non_empty_bytea = 3;
+  int32 pos_smallint = 4;
+  int32 pos_int = 5;
+  int64 pos_bigint = 6;
+  int32 non_neg_smallint = 7;
+  int32 non_neg_int = 8;
+  int64 non_neg_bigint = 9;
+  bool tautology = 10;
+  string uuidv7 = 11;
+}

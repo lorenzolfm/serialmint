@@ -23,6 +23,8 @@
 pub mod schema;
 
 pub mod prelude;
+pub mod queries;
+pub mod types;
 
 #[cfg(feature = "testing")]
 pub mod testing;

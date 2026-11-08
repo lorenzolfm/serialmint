@@ -22,9 +22,12 @@ const WAIT_MAX: Duration = Duration::from_secs(30);
 async fn serves_on_grpc_socket_until_sigterm() {
     // The binary binds what it is told and the test has to know it, so a free port and not port 0.
     let address = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+    // Its own, as the variable that `dev test` sets names the template, which takes no connection.
+    let database = db::testing::database().await;
 
     let mut server = Command::new(env!("CARGO_BIN_EXE_scaffold"))
         .env("GRPC_SOCKET", address.to_string())
+        .env("DATABASE_URL", database.url())
         .kill_on_drop(true)
         .spawn()
         .unwrap();
@@ -62,7 +65,12 @@ async fn serves_on_grpc_socket_until_sigterm() {
     services.sort_unstable();
     assert_eq!(
         services,
-        ["grpc.health.v1.Health", "grpc.reflection.v1.ServerReflection", "scaffold.Scaffold"],
+        [
+            "grpc.health.v1.Health",
+            "grpc.reflection.v1.ServerReflection",
+            "scaffold.Samples",
+            "scaffold.Scaffold",
+        ],
     );
 
     // That list comes from the descriptors, so it doesn't show that health is routed.
