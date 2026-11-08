@@ -134,6 +134,19 @@ pub(crate) mod sealed {
     /// An insert, update or delete with a `RETURNING` clause, so that [`crate::Run::get_returned`]
     /// takes it.
     pub trait Returning {}
+
+    /// The SQL type of a statement that [`crate::Run`] gives rows of: a struct's
+    /// `as_select()` or `as_returning()`, or one value, and no tuple of columns. `shape.rs` says
+    /// why, and lists each.
+    #[diagnostic::on_unimplemented(
+        message = "`{Self}` is no shape that `db::Run` gives rows of",
+        label = "a tuple of columns, the default select, or a value of a type that `shape.rs` \
+                 doesn't list",
+        note = "select a `#[derive(Queryable, Selectable)]` struct with `T::as_select()` or \
+                `T::as_returning()`, or one value, as `db::queries` says",
+        note = "a type of one value that `db::Run` should give rows of goes in `db/src/shape.rs`"
+    )]
+    pub trait Shape {}
 }
 
 impl<From, Select, Distinct, Where, Order, LimitOffset, GroupBy, Having> sealed::ReadOnly
@@ -366,6 +379,10 @@ const GET_ONE_ROWS_MAX: u8 = 2;
 
 /// How a statement runs, and the only way: the prelude has no `RunQueryDsl`, and nothing outside
 /// this crate can reach the connection under a [`ReadConn`] or a [`WriteConn`].
+///
+/// Each method that gives rows takes a struct selected with `as_select()` or `as_returning()`, or
+/// one value, and no tuple of columns, as [`crate::queries`] says. That is its SQL type's
+/// `Shape`, a sealed trait.
 pub trait Run<S>: sealed::Runnable<S> + Sized
 where
     S: sealed::Session,
@@ -375,7 +392,7 @@ where
         conn: &'conn mut S,
     ) -> impl Future<Output = Result<Vec<Row>, Error>> + Send + use<'conn, 'query, Self, S, Row>
     where
-        Self: LoadQuery<'query, Conn, Row> + Send + 'query,
+        Self: AsQuery<SqlType: sealed::Shape> + LoadQuery<'query, Conn, Row> + Send + 'query,
         Row: Send,
     {
         async move {
@@ -398,7 +415,8 @@ where
     ) -> impl Future<Output = Result<Row, Error>> + Send + use<'conn, 'query, Self, S, Row>
     where
         Self: LimitDsl,
-        Limit<Self>: Run<S> + LoadQuery<'query, Conn, Row> + Send + 'query,
+        Limit<Self>:
+            Run<S> + AsQuery<SqlType: sealed::Shape> + LoadQuery<'query, Conn, Row> + Send + 'query,
         Row: Send,
     {
         let limited = LimitDsl::limit(self, i64::from(GET_ONE_ROWS_MAX));
@@ -477,7 +495,11 @@ where
     ) -> impl Future<Output = Result<Row, Error>> + Send + use<'conn, 'query, Self, S, Row>
     where
         S: sealed::Writable,
-        Self: sealed::Returning + LoadQuery<'query, Conn, Row> + Send + 'query,
+        Self: sealed::Returning
+            + AsQuery<SqlType: sealed::Shape>
+            + LoadQuery<'query, Conn, Row>
+            + Send
+            + 'query,
         Row: Send,
     {
         async move {

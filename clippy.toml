@@ -15,16 +15,17 @@ disallowed-types = [
   { path = "diesel::dsl::today", reason = "use conn.now(), the transaction's one time" },
 ]
 
-# A query names each column that it writes and reads. These derive the columns from a struct's
-# fields, so a statement written with one names none of them: `.values(&new)`, `.set(&changes)`,
-# `.select(T::as_select())`. `Queryable` stays, as it names no column: it reads the ones the query
-# selects, in order. Each is caught however it is named, as `diesel::Insertable` or through
+# A write names each column that it sets. These derive the columns from a struct's fields, so a
+# statement written with one names none of them: `.values(&new)`, `.set(&changes)`. A read is
+# the other way round: `db::Run` gives rows of a `Selectable` struct, selected with
+# `T::as_select()`, so that the columns come from the fields that the caller reads, in their order.
+# `HasQuery` makes the whole query from the struct, its table too, where a query here writes its
+# own `FROM`. Each is caught however it is named, as `diesel::Insertable` or through
 # `diesel_derives`.
 disallowed-macros = [
   { path = "diesel::Insertable", reason = "name each column in .values((column.eq(value), ...))" },
   { path = "diesel::AsChangeset", reason = "name each column in .set((column.eq(value), ...))" },
-  { path = "diesel::Selectable", reason = "name each column in .select((...)), into a Queryable" },
-  { path = "diesel::HasQuery", reason = "name each column in .select((...)), into a Queryable" },
+  { path = "diesel::HasQuery", reason = "derive Selectable, and select T::as_select()" },
 ]
 
 # A transaction has one time, `conn.now()`, read from the clock once at the start of each attempt.
@@ -68,3 +69,11 @@ reason = "use Uuidv7::new(conn.now()), at the transaction's one time"
 path = "time::OffsetDateTime::now_local"
 reason = "use conn.now(), the transaction's one time"
 allow-invalid = true
+
+# A fragment of SQL whose type is what the caller says it is. The compiler can't see how many
+# columns it selects, and diesel reads a single value from the first column of the row and drops
+# the rest, so `sql::<Integer>("b, a")` gives `b`, and `db::Run`'s shape can't tell. A test that
+# needs SQL diesel can't write takes it with an `#[expect]` that says why.
+[[disallowed-methods]]
+path = "diesel::dsl::sql"
+reason = "declare it with declare_sql_function, whose one value the compiler checks"

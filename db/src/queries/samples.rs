@@ -16,8 +16,9 @@ use crate::{
 };
 
 /// A sample as a caller writes it: a value of each domain, and neither id nor time, as the database
-/// gives the one and [`create`] makes the rest.
-#[derive(Debug, Clone, PartialEq, Eq, Queryable)]
+/// gives the one and [`create`] makes the rest. `Selectable` so that [`Sample`] embeds it.
+#[derive(Debug, Clone, PartialEq, Eq, Queryable, Selectable)]
+#[diesel(table_name = samples, check_for_backend(diesel::pg::Pg))]
 pub struct NewSample {
     pub non_empty_text: NonEmptyText,
     pub non_empty_bytea: NonEmptyBytea,
@@ -32,55 +33,21 @@ pub struct NewSample {
 }
 
 /// A sample as a client sees it: each column but the row's id, so no sample that a query gives back
-/// can put the id on the wire. Read through [`SAMPLE_COLUMNS`], whose order is the fields' own.
-#[derive(Debug, Clone, PartialEq, Eq, Queryable)]
+/// can put the id on the wire. Each query that gives one back selects it with `as_select()` or
+/// `as_returning()`, which name the columns from its fields, so the two can't drift apart.
+///
+/// Every column but the id, as each caller shows a whole sample. Which fields a caller reads is
+/// what `as_select()` can't check, as `queries` says.
+#[derive(Debug, Clone, PartialEq, Eq, Queryable, Selectable)]
+#[diesel(table_name = samples, check_for_backend(diesel::pg::Pg))]
 pub struct Sample {
     pub public_id: Uuidv7,
     pub created_at: OffsetDateTime,
     /// `None` until the sample is archived.
     pub archived_at: Option<OffsetDateTime>,
+    #[diesel(embed)]
     pub values: NewSample,
 }
-
-type SampleColumns = (
-    samples::public_id,
-    samples::created_at,
-    samples::archived_at,
-    (
-        samples::non_empty_text,
-        samples::non_empty_bytea,
-        samples::pos_smallint,
-        samples::pos_int,
-        samples::pos_bigint,
-        samples::non_neg_smallint,
-        samples::non_neg_int,
-        samples::non_neg_bigint,
-        samples::tautology,
-        samples::uuidv7,
-    ),
-);
-
-/// The columns of a [`Sample`], which `Queryable` reads by position and not by name: in the order
-/// of its fields, and those of [`NewSample`] in a tuple of their own. A swap of two columns of one
-/// type would still compile, but no two here have one type: each domain is a type of its own, and
-/// `archived_at` is nullable where `created_at` isn't.
-const SAMPLE_COLUMNS: SampleColumns = (
-    samples::public_id,
-    samples::created_at,
-    samples::archived_at,
-    (
-        samples::non_empty_text,
-        samples::non_empty_bytea,
-        samples::pos_smallint,
-        samples::pos_int,
-        samples::pos_bigint,
-        samples::non_neg_smallint,
-        samples::non_neg_int,
-        samples::non_neg_bigint,
-        samples::tautology,
-        samples::uuidv7,
-    ),
-);
 
 /// Stores `sample` under a new public id, at the transaction's time, and gives it back as stored.
 pub async fn create(conn: &mut WriteConn<'_>, sample: &NewSample) -> Result<Sample, Error> {
@@ -102,7 +69,7 @@ pub async fn create(conn: &mut WriteConn<'_>, sample: &NewSample) -> Result<Samp
         samples::tautology.eq(sample.tautology),
         samples::uuidv7.eq(sample.uuidv7),
     ));
-    let stored: Sample = insert.returning(SAMPLE_COLUMNS).get_returned(conn).await?;
+    let stored: Sample = insert.returning(Sample::as_returning()).get_returned(conn).await?;
     // No domain changes the value it takes, and the table has no default or trigger, so the row
     // holds what was written. A difference is a bug here, in a domain or in a type's `ToSql`.
     let written =
@@ -116,7 +83,7 @@ pub async fn find_by_public_id(
     conn: &mut ReadConn<'_>,
     public_id: Uuidv7,
 ) -> Result<Option<Sample>, Error> {
-    let find = samples::table.filter(samples::public_id.eq(public_id)).select(SAMPLE_COLUMNS);
+    let find = samples::table.filter(samples::public_id.eq(public_id)).select(Sample::as_select());
     let found: Option<Sample> = find.get_one(conn).await.optional()?;
     if let Some(sample) = &found {
         assert_eq!(sample.public_id, public_id);
@@ -136,7 +103,7 @@ pub async fn list_after_public_id(
     limit: u16,
 ) -> Result<Vec<Sample>, Error> {
     let mut list = samples::table
-        .select(SAMPLE_COLUMNS)
+        .select(Sample::as_select())
         .order(samples::public_id)
         .limit(i64::from(limit))
         .into_boxed();
@@ -165,9 +132,13 @@ pub async fn list_after_public_id(
 
 /// What archiving a sample reads first: the row's id, to archive it by, and whether it is archived
 /// already. Only a row makes one, as only a row makes a [`SampleId`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Queryable)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Queryable, Selectable)]
+#[diesel(table_name = samples, check_for_backend(diesel::pg::Pg))]
 pub struct ArchiveTarget {
     pub id: SampleId,
+    /// Whether the sample has an `archived_at`, which is all that archiving it needs of the time.
+    #[diesel(select_expression = samples::archived_at.is_not_null())]
+    #[diesel(select_expression_type = diesel::dsl::IsNotNull<samples::archived_at>)]
     pub archived: bool,
 }
 
@@ -176,9 +147,8 @@ pub async fn find_archive_target_by_public_id(
     conn: &mut ReadConn<'_>,
     public_id: Uuidv7,
 ) -> Result<Option<ArchiveTarget>, Error> {
-    let find = samples::table
-        .filter(samples::public_id.eq(public_id))
-        .select((samples::id, samples::archived_at.is_not_null()));
+    let find =
+        samples::table.filter(samples::public_id.eq(public_id)).select(ArchiveTarget::as_select());
     find.get_one(conn).await.optional()
 }
 
@@ -194,7 +164,7 @@ pub async fn archive_by_id(conn: &mut WriteConn<'_>, id: SampleId) -> Result<Sam
     let unarchived =
         samples::table.filter(samples::id.eq(id)).filter(samples::archived_at.is_null());
     let update = diesel::update(unarchived).set(samples::archived_at.eq(now));
-    let sample: Sample = update.returning(SAMPLE_COLUMNS).get_returned(conn).await?;
+    let sample: Sample = update.returning(Sample::as_returning()).get_returned(conn).await?;
     assert_eq!(sample.archived_at, Some(now.get()));
     Ok(sample)
 }

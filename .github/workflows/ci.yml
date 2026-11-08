@@ -88,6 +88,12 @@ jobs:
           .#checks.x86_64-linux.fmtRust .#checks.x86_64-linux.fmtNix
           .#checks.x86_64-linux.lineWidth
 
+      # A grep of the code and not its formatting, so a step of its own, here as it builds nothing.
+      - name: Select expressions are one value
+        run: >-
+          nix build -L --no-update-lock-file --out-link select-expressions
+          .#checks.x86_64-linux.selectExpressionsAreOneValue
+
   lint:
     runs-on: ubuntu-latest
     # Compiles no dependency, so a cold store only fetches, and deny only fetches the advisories.

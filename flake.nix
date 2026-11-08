@@ -301,6 +301,36 @@
                 touch "$out"
               '';
 
+          # A field's `select_expression` is one value, as `db::queries` says: a tuple of columns
+          # there is read by position, which `db::Run`'s shape can't see inside a struct. This
+          # refuses one that opens with a parenthesis, across lines too, as rustfmt leaves an
+          # attribute's contents as they are. Not a tuple that a function or a constant gives.
+          selectExpressionsAreOneValue =
+            pkgs.runCommand "scaffold-select-expressions"
+              {
+                nativeBuildInputs = [ pkgs.gnugrep ];
+                src = pkgs.lib.fileset.toSource {
+                  root = ./.;
+                  fileset = pkgs.lib.fileset.fileFilter (file: file.hasExt "rs") ./.;
+                };
+              }
+              ''
+                cd "$src"
+                status=0
+                found="$(grep --recursive --files-with-matches --null-data --perl-regexp \
+                  'select_expression\s*=\s*\(' .)" || status=$?
+                case "$status" in
+                  0)
+                    printf '%s\n' "$found" >&2
+                    echo "a select_expression is one value: give each column a field of its own" >&2
+                    exit 1
+                    ;;
+                  1) ;;
+                  *) exit "$status" ;;
+                esac
+                touch "$out"
+              '';
+
           # What rots with nothing to check it: a down.sql that doesn't revert, and a schema.rs that
           # isn't what the migrations make. A down.sql can fail to revert without failing to run, so
           # each revert is compared with the schema from before that migration ran. One at a time,
@@ -463,6 +493,7 @@
               migrations
               ;
             lineWidth = lineWidthCheck;
+            inherit selectExpressionsAreOneValue;
             testPostgres = testPostgresCheck;
           };
 

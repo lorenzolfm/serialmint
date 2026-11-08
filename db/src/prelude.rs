@@ -5,9 +5,11 @@
 //! `QueryResult` and `OptionalExtension` are for diesel's errors, where a statement here gives a
 //! [`crate::Error`]. Less `table!` and the macros like it, which the schema names by their path,
 //! but with `declare_sql_function`, as a query declares a function of SQL with it. Less what writes
-//! or reads the columns of a struct's fields, as a query here names each column: `Insertable`,
-//! `AsChangeset`, `Selectable` and `HasQuery`, which `clippy.toml` refuses however they are named,
-//! and `SelectableHelper`, which only they make useful.
+//! the columns of a struct's fields, as a write here names each column it sets: `Insertable` and
+//! `AsChangeset`, which `clippy.toml` refuses however they are named. Less `HasQuery` too, which
+//! makes the whole query from a struct, table and all. With `Selectable` and `SelectableHelper`, as
+//! what a statement gives rows of is a struct selected with `as_select()` or `as_returning()`, or
+//! one value, as [`crate::queries`] says.
 
 pub use diesel::{
     expression::IntoSql as _,
@@ -15,8 +17,8 @@ pub use diesel::{
     prelude::{
         AppearsOnTable, Associations, BelongingToDsl, BoxableExpression, Column, CombineDsl,
         DecoratableTarget, Expression, GroupedBy, Identifiable, IntoSql, JoinOnDsl, JoinTo,
-        QueryDsl, QuerySource, Queryable, QueryableByName, SelectableExpression, Table,
-        declare_sql_function,
+        QueryDsl, QuerySource, Queryable, QueryableByName, Selectable, SelectableExpression,
+        SelectableHelper, Table, declare_sql_function,
     },
     query_source::SizeRestrictedColumn as _,
 };

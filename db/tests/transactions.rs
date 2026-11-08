@@ -697,6 +697,7 @@ async fn get_one_reads_two_rows_at_most() {
     let row = "CASE WHEN nextval('made') > 2 THEN fail_with('P0001') ELSE id END";
     let read = db
         .write(async |conn| {
+            #[expect(clippy::disallowed_methods, reason = "one column, a CASE diesel can't write")]
             let ids = items::table.select(diesel::dsl::sql::<Integer>(row));
             ids.get_one::<i32>(conn).await
         })
@@ -771,6 +772,7 @@ async fn a_row_that_does_not_decode_leaves_the_transaction_alive() {
     let undecodable = db
         .write(async |conn| {
             insert(conn, 1).await?;
+            #[expect(clippy::disallowed_methods, reason = "one column, a NULL of type int")]
             let null = diesel::dsl::sql::<Integer>("NULL::int");
             let undecodable = diesel::select(null).get_one::<i32>(conn).await;
             Ok(undecodable)
@@ -798,6 +800,7 @@ async fn a_refusal_after_a_row_that_does_not_decode_commits_nothing_and_fails() 
             insert(conn, 1).await?;
             // In the order they were inserted, as a scan of a table this small reads them.
             let row = "CASE WHEN id = 1 THEN NULL ELSE fail_with('P0001') END";
+            #[expect(clippy::disallowed_methods, reason = "one column, a CASE diesel can't write")]
             let rows = numbers::table.select(diesel::dsl::sql::<Integer>(row)).load::<i32>(conn);
             let rows = rows.await;
             let decode = matches!(rows, Err(Error::Query(DieselError::DeserializationError(_))));

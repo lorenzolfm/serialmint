@@ -32,6 +32,7 @@ pub mod testing;
 mod allows;
 mod conn;
 mod error;
+mod shape;
 mod tx;
 
 #[cfg(test)]
