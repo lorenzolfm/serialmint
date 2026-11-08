@@ -158,11 +158,10 @@
 //!
 //! # What the bound doesn't check
 //!
-//! That a struct is the caller's, and no wider. A struct can name every column of its table, as
-//! [`samples::Sample`] does, and rightly so where each caller shows all of it. The compiler can't
-//! tell whether a caller needed all of them, and `dead_code` doesn't fire on a `pub` field that
-//! nothing reads. That is for review: a struct that a second caller reads only part of is two
-//! structs, one for each.
+//! That a struct is the caller's, and no wider. A struct can name every column of its table, and
+//! rightly so where each caller shows all of it. The compiler can't tell whether a caller needed
+//! all of them, and `dead_code` doesn't fire on a `pub` field that nothing reads. That is for
+//! review: a struct that a second caller reads only part of is two structs, one for each.
 //!
 //! Neither does it see `WHERE` and `ORDER BY`, which can name any column, or what a single value
 //! is: `select(notes::body)` is one value, and a caller that only wanted the id still reads it.
