@@ -1,38 +1,46 @@
 //! `Samples`, wire to domain and back, and each outcome to its status.
 
 use db::{
+    Page,
     queries::samples::{NewSample, Sample},
     types::Uuidv7,
 };
 use scaffold::features::{
     self,
-    samples::{ArchiveOutcome, Page, PageSize},
+    samples::{ArchiveOutcome, PageSize},
 };
 use time::OffsetDateTime;
 use tonic::{Request, Response, Status};
 
 use crate::{
-    grpc::{
-        self,
-        parse::{FromWire, parse},
-    },
+    failure::SampleRefusal,
+    grpc,
+    parse::parse,
     proto::{
         self,
         samples_server::{Samples, SamplesServer},
     },
+    state::AppState,
 };
 
 pub(super) struct SamplesService {
-    db: db::Db,
+    state: AppState,
 }
 
-pub(super) fn server(db: db::Db) -> SamplesServer<SamplesService> {
-    SamplesServer::new(SamplesService { db })
+pub(super) fn server(state: AppState) -> SamplesServer<SamplesService> {
+    SamplesServer::new(SamplesService { state })
 }
 
-/// What a public id that names no sample is, from `GetSample` and `ArchiveSample` alike.
-fn not_found() -> Status {
-    Status::not_found("no sample has that public_id")
+/// `NOT_FOUND`, from `GetSample` and `ArchiveSample` alike, and `FAILED_PRECONDITION` for an
+/// archived sample, which no retry gets through.
+impl From<SampleRefusal> for Status {
+    fn from(refusal: SampleRefusal) -> Self {
+        let message = refusal.message();
+        match refusal {
+            SampleRefusal::NotFound => Self::not_found(message),
+            SampleRefusal::ArchivedAlready => Self::failed_precondition(message),
+        }
+    }
 }
 
 #[tonic::async_trait]
@@ -44,7 +52,7 @@ impl Samples for SamplesService {
         // First, as past this there is no way to hold a value that breaks a rule.
         let sample = parse_request(request.into_inner())?;
 
-        match features::samples::create(&self.db, sample).await {
+        match features::samples::create(&self.state.db, sample).await {
             Ok(sample) => Ok(Response::new(sample_response(sample))),
             Err(error) => Err(grpc::db_status(&error)),
         }
@@ -57,9 +65,9 @@ impl Samples for SamplesService {
         let proto::GetSampleRequest { public_id } = request.into_inner();
         let public_id = parse!(public_id)?;
 
-        match features::samples::get(&self.db, public_id).await {
+        match features::samples::get(&self.state.db, public_id).await {
             Ok(Some(sample)) => Ok(Response::new(sample_response(sample))),
-            Ok(None) => Err(not_found()),
+            Ok(None) => Err(SampleRefusal::NotFound.into()),
             Err(error) => Err(grpc::db_status(&error)),
         }
     }
@@ -69,10 +77,14 @@ impl Samples for SamplesService {
         request: Request<proto::ListSamplesRequest>,
     ) -> Result<Response<proto::ListSamplesResponse>, Status> {
         let proto::ListSamplesRequest { page_size, after } = request.into_inner();
-        let page_size = parse!(page_size)?;
+        // proto3 sends an unset field as 0, and a client that leaves it out wants a page and not
+        // none, so 0 is absent, and absent is the most.
+        let page_size = (page_size != 0).then_some(page_size);
+        let page_size: Option<PageSize> = parse!(page_size)?;
+        let page_size = page_size.unwrap_or(PageSize::MAX);
         let after = parse!(after)?;
 
-        match features::samples::list(&self.db, after, page_size).await {
+        match features::samples::list(&self.state.db, after, page_size).await {
             Ok(page) => Ok(Response::new(page_response(page))),
             Err(error) => Err(grpc::db_status(&error)),
         }
@@ -85,12 +97,10 @@ impl Samples for SamplesService {
         let proto::ArchiveSampleRequest { public_id } = request.into_inner();
         let public_id = parse!(public_id)?;
 
-        match features::samples::archive(&self.db, public_id).await {
+        match features::samples::archive(&self.state.db, public_id).await {
             Ok(ArchiveOutcome::Archived(sample)) => Ok(Response::new(sample_response(sample))),
-            Ok(ArchiveOutcome::NotFound) => Err(not_found()),
-            Ok(ArchiveOutcome::AlreadyArchived) => {
-                Err(Status::failed_precondition("the sample is archived already"))
-            },
+            Ok(ArchiveOutcome::NotFound) => Err(SampleRefusal::NotFound.into()),
+            Ok(ArchiveOutcome::AlreadyArchived) => Err(SampleRefusal::ArchivedAlready.into()),
             Err(error) => Err(grpc::db_status(&error)),
         }
     }
@@ -124,17 +134,6 @@ fn parse_request(request: proto::CreateSampleRequest) -> Result<NewSample, Statu
         tautology: parse!(tautology)?,
         uuidv7: parse!(uuidv7)?,
     })
-}
-
-/// The wire's 0 is the most, as proto3 sends an unset field as 0, and a client that leaves it out
-/// wants a page and not none.
-impl FromWire<u32> for PageSize {
-    fn from_wire(wire: u32) -> Result<Self, String> {
-        if wire == 0 {
-            return Ok(Self::MAX);
-        }
-        Self::try_from(wire).map_err(|error| error.to_string())
-    }
 }
 
 /// As Postgres prints it, hyphenated and in lowercase, whatever form the client sent.
@@ -187,11 +186,11 @@ fn sample_response(sample: Sample) -> proto::SampleResponse {
     }
 }
 
-fn page_response(page: Page) -> proto::ListSamplesResponse {
-    let Page { samples, next_after } = page;
+fn page_response(page: Page<Sample>) -> proto::ListSamplesResponse {
+    let next_after = page.more_after().map(|last| uuid_text(last.public_id));
     proto::ListSamplesResponse {
-        samples: samples.into_iter().map(sample_response).collect(),
-        next_after: next_after.map(uuid_text),
+        samples: page.into_rows().into_iter().map(sample_response).collect(),
+        next_after,
     }
 }
 
@@ -209,11 +208,11 @@ mod tests {
     use tonic::{Code, transport::Channel};
 
     use crate::{
-        grpc::testing::Served,
         proto::{
             self, ArchiveSampleRequest, CreateSampleRequest, GetSampleRequest, ListSamplesRequest,
             samples_client::SamplesClient,
         },
+        testing::Served,
     };
 
     /// A version 7 uuid of RFC 9562's variant, the one the rule takes.
@@ -284,7 +283,7 @@ mod tests {
     }
 
     async fn client(served: &Served) -> Result<SamplesClient<Channel>, tonic::transport::Error> {
-        SamplesClient::connect(served.url.clone()).await
+        SamplesClient::connect(served.grpc_url.clone()).await
     }
 
     #[tokio::test]

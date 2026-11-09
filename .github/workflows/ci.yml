@@ -253,6 +253,7 @@ jobs:
 
           container=$(docker run --detach --read-only --network none \
             --env GRPC_SOCKET=0.0.0.0:50051 \
+            --env REST_SOCKET=0.0.0.0:8080 \
             --env DATABASE_URL=postgres://scaffold@127.0.0.1/scaffold \
             "$image")
           timeout 10 docker wait "$container" || true

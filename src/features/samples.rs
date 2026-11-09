@@ -9,7 +9,7 @@
 use std::num::{NonZeroU8, NonZeroU16, NonZeroU32};
 
 use db::{
-    Db, Error,
+    Db, Error, Page,
     queries::samples::{self, NewSample, Sample},
     types::Uuidv7,
 };
@@ -68,24 +68,13 @@ impl TryFrom<u32> for PageSize {
     }
 }
 
-/// Samples in the order of their public ids, and where the next page starts, if one does.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Page {
-    pub samples: Vec<Sample>,
-    /// The public id of the last sample, where more come after it, and `None` where none do.
-    pub next_after: Option<Uuidv7>,
-}
-
 /// Up to `size` samples, archived ones too, in the order of their public ids, after `after` or
-/// from the first. A page whose `next_after` is set has a next one, which starts after it.
-pub async fn list(db: &Db, after: Option<Uuidv7>, size: PageSize) -> Result<Page, Error> {
+/// from the first. A page whose `more_after` is a sample has a next one, which starts after that
+/// sample's public id. `db`'s own page, so that where the next starts is its last sample and can't
+/// be another, nor be there with no samples.
+pub async fn list(db: &Db, after: Option<Uuidv7>, size: PageSize) -> Result<Page<Sample>, Error> {
     let size = NonZeroU16::from(size.0);
-    db.read(async move |conn| {
-        let page = samples::list_after_public_id(conn, after, size).await?;
-        let next_after = page.more_after().map(|last| last.public_id);
-        Ok(Page { samples: page.into_rows(), next_after })
-    })
-    .await
+    db.read(async move |conn| samples::list_after_public_id(conn, after, size).await).await
 }
 
 /// What archiving a sample came to: archived now, or one of the two refusals.
@@ -148,7 +137,7 @@ mod tests {
     use time::OffsetDateTime;
     use tokio_postgres::NoTls;
 
-    use super::{ArchiveOutcome, Page, PageSize, PageSizeError, archive, create, get, list};
+    use super::{ArchiveOutcome, PageSize, PageSizeError, archive, create, get, list};
 
     /// Far more than any test here waits for a connection.
     const CONNECTION_WAIT_MAX: WaitTimeout = WaitTimeout::new(Duration::from_secs(10)).unwrap();
@@ -297,17 +286,20 @@ mod tests {
         let mut by_public_id = created.clone();
         by_public_id.sort_by_key(|sample| sample.public_id);
         assert_eq!(by_public_id, created);
-        let page = |samples: &[Sample], next_after: Option<&Sample>| Page {
-            samples: samples.to_vec(),
-            next_after: next_after.map(|sample| sample.public_id),
+        // A page as a client sees it: its samples, and the public id that the next starts after.
+        let page = |samples: &[Sample], next_after: Option<&Sample>| {
+            (samples.to_vec(), next_after.map(|sample| sample.public_id))
         };
-        let list =
-            async |after, size| list(&db, after, PageSize::try_from(size).unwrap()).await.unwrap();
+        let list = async |after, size| {
+            let page = list(&db, after, PageSize::try_from(size).unwrap()).await.unwrap();
+            let next_after = page.more_after().map(|last| last.public_id);
+            (page.into_rows(), next_after)
+        };
 
         // Each page after the one before's next_after, as a client walks them.
         let first = list(None, 2).await;
-        let second = list(first.next_after, 2).await;
-        let third = list(second.next_after, 2).await;
+        let second = list(first.1, 2).await;
+        let third = list(second.1, 2).await;
         let expected = [
             page(&created[0..2], Some(&created[1])),
             page(&created[2..4], Some(&created[3])),

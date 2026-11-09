@@ -12,4 +12,11 @@ additional_cargo_test_args = ["--max-fail=1:immediate"]
 
 # The text of an error is for a person. A test of that text only repeats the literal, so this class
 # needs no test.
-exclude_re = ['<impl (std::fmt::|core::fmt::|fmt::)?Display for \w*Error(<.*>)?>::fmt']
+#
+# `Held` hands a flush and a shutdown to its `TcpStream`. A flush of one does nothing, and hyper
+# drops the connection as soon as it has shut it down, which closes the socket just as a shutdown
+# would, so no client can tell `Ok(())` from either. A test of them would test tokio's `TcpStream`.
+exclude_re = [
+    '<impl (std::fmt::|core::fmt::|fmt::)?Display for \w*Error(<.*>)?>::fmt',
+    '<impl AsyncWrite for Held>::poll_(flush|shutdown)',
+]

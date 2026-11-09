@@ -1,0 +1,60 @@
+//! Both servers over one database of a test's own, as the process serves them.
+
+use std::{error::Error, future, net::SocketAddr, num::NonZeroUsize, time::Duration};
+
+use axum::{Router, body::Body, http::Request, response::Response};
+use db::{Db, WaitTimeout, testing::Database};
+use tokio::net::TcpListener;
+use tokio_postgres::{Client, NoTls};
+use tower::ServiceExt;
+
+use crate::state::AppState;
+
+/// Far more than a test waits for a connection.
+const WAIT_MAX: Duration = Duration::from_secs(10);
+
+/// gRPC on loopback, as a client reaches it, and the REST router, over the same state.
+pub(crate) struct Served {
+    /// Holds the database for as long as the test does.
+    pub(crate) database: Database,
+    pub(crate) grpc_url: String,
+    router: Router,
+}
+
+impl Served {
+    pub(crate) async fn start() -> Result<Self, Box<dyn Error>> {
+        let database = db::testing::database().await;
+        let wait = WaitTimeout::new(WAIT_MAX).ok_or("a wait of zero")?;
+        let state = AppState { db: Db::build(database.url(), NonZeroUsize::MIN, wait)? };
+
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let address: SocketAddr = listener.local_addr()?;
+        // As text, as the error isn't `Send`. A server that fails leaves the test's client
+        // nothing to connect to.
+        let serve = crate::grpc::serve(listener, state.clone(), future::pending());
+        tokio::spawn(async move { serve.await.map_err(|error| error.to_string()) });
+
+        let router = crate::rest::router(state);
+        Ok(Self { database, grpc_url: format!("http://{address}"), router })
+    }
+
+    /// The REST server's response to `request`, through the router that it serves.
+    pub(crate) async fn rest(&self, request: Request<Body>) -> Response {
+        let response = self.router.clone().oneshot(request).await;
+        match response {
+            Ok(response) => response,
+            Err(infallible) => match infallible {},
+        }
+    }
+
+    /// A client to the database under the servers, which looks at it from outside, at what has
+    /// committed. In READ COMMITTED, as it takes no part in what the servers serialize, and the
+    /// cluster's SERIALIZABLE would keep each of its statements in the SSI bookkeeping that every
+    /// test's database shares, as long as any test holds a transaction open.
+    pub(crate) async fn look(&self) -> Result<Client, tokio_postgres::Error> {
+        let (client, connection) = tokio_postgres::connect(self.database.url(), NoTls).await?;
+        tokio::spawn(connection);
+        client.batch_execute("SET default_transaction_isolation = 'read committed'").await?;
+        Ok(client)
+    }
+}

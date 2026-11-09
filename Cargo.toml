@@ -7,17 +7,27 @@ repository = "https://github.com/lorenzolfm/scaffold"
 publish = false
 
 [dependencies]
+# The REST server, on a socket of its own beside gRPC's.
+axum = { workspace = true }
+# The bytes of a sample, which JSON has no type for, as base64 in REST.
+base64 = { workspace = true }
 db = { workspace = true }
 prost = { workspace = true }
-tokio = { workspace = true }
+# What a REST handler takes from JSON and gives back as it, and nowhere else: a feature has no
+# opinion on JSON.
+serde = { workspace = true }
+# `sync`, for the one stop that both servers wait on and the permits of REST's connections, and
+# `time`, for the deadline on finishing what they have in flight.
+tokio = { workspace = true, features = ["sync", "time"] }
 tonic = { workspace = true }
 tonic-health = { workspace = true }
 tonic-prost = { workspace = true }
 tonic-reflection = { workspace = true }
 # The `Timestamp` that the wire sends a time as, which prost maps `google.protobuf.Timestamp` to.
 prost-types = { workspace = true }
-# The time that a row holds, which a handler puts on the wire as a `Timestamp`.
-time = { workspace = true }
+# The time that a row holds, which a handler puts on the wire as a `Timestamp` in gRPC, and
+# `formatting`, as RFC 3339 text in REST.
+time = { workspace = true, features = ["formatting"] }
 # To parse the wire's text into the uuid that `db::types::Uuidv7` takes.
 uuid = { workspace = true }
 
@@ -29,11 +39,17 @@ db = { workspace = true, features = ["testing"] }
 # To make the errors of a statement, as a test of the status for each `db::Error` does.
 diesel = { workspace = true }
 proptest = { workspace = true }
-tokio = { workspace = true, features = ["process", "time"] }
+# To write a REST request's JSON and read its response's.
+serde_json = { workspace = true }
+# `io-util`, to ask the binary's REST socket by hand, and `test-util`, for a clock that a test of
+# the shutdown's deadline pauses.
+tokio = { workspace = true, features = ["io-util", "process", "test-util", "time"] }
 # To look at a test's database from outside the service.
 tokio-postgres = { workspace = true }
 tokio-stream = { workspace = true }
 tonic = { workspace = true, features = ["channel"] }
+# `util`, for `oneshot`, which sends a request through the REST router as the server would.
+tower = { workspace = true, features = ["util"] }
 
 [build-dependencies]
 tonic-prost-build = { workspace = true }
@@ -48,6 +64,16 @@ members = ["db"]
 # on one version. Each has `default-features = false` and names the features it uses, so that what
 # the build takes is written down and a new default of a crate can't add to it.
 [workspace.dependencies]
+# `http1` only: what a probe, a browser and a webhook speak. `json` and `query` for the bodies and
+# the query strings that a handler takes, and `tokio` for `axum::serve`.
+axum = { version = "0.8.9", features = [
+  "http1",
+  "json",
+  "query",
+  "tokio",
+], default-features = false }
+# `alloc`, to decode into a `Vec`.
+base64 = { version = "0.22.1", features = ["alloc"], default-features = false }
 db = { path = "db" }
 deadpool = { version = "0.13.1", features = ["rt_tokio_1"], default-features = false }
 diesel = { version = "2.3.14", features = [
@@ -65,6 +91,8 @@ prost = { version = "0.14.4", features = ["derive"], default-features = false }
 prost-types = { version = "0.14.4", default-features = false }
 # For the tests that hold each type's rule to its domain's over generated values, edges first.
 proptest = { version = "1.12.0", features = ["std"], default-features = false }
+serde = { version = "1.0.229", features = ["derive", "std"], default-features = false }
+serde_json = { version = "1.0.154", features = ["std"], default-features = false }
 time = { version = "0.3.55", features = ["std"], default-features = false }
 tokio = { version = "1.54.1", features = [
   "macros",
@@ -81,6 +109,7 @@ tonic-health = { version = "0.14.9", default-features = false }
 tonic-prost = { version = "0.14.9", default-features = false }
 tonic-prost-build = { version = "0.14.9", features = ["transport"], default-features = false }
 tonic-reflection = { version = "0.14.9", features = ["server"], default-features = false }
+tower = { version = "0.5.3", default-features = false }
 # `std`, as a uuid is parsed from the wire and from a row. `db` adds `v7`, to make one.
 uuid = { version = "1.29.0", features = ["std"], default-features = false }
 
