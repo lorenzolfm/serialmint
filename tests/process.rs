@@ -1,12 +1,27 @@
 //! The real binary, started and stopped as a deployment does. `grpc`, `rest` and `proto` live in
 //! the bin, so this can't name the services: it asks gRPC through the clients of health and
-//! reflection, and REST over a socket by hand. `telemetry` holds what it exports, to `collector`.
+//! reflection and the one that the build script generates for the tests, and REST over a socket by
+//! hand. `telemetry` holds what it exports, to `collector`.
 
 // Under `process/`, so that cargo doesn't take either for a test of its own.
 #[path = "process/collector.rs"]
 mod collector;
 #[path = "process/telemetry.rs"]
 mod telemetry;
+
+/// The messages of `proto/scaffold.proto`, and the client, which the build script generates under
+/// `cfg(test)`, as only the tests call the service, and so this crate has it too.
+#[expect(
+    clippy::pedantic,
+    clippy::allow_attributes,
+    clippy::allow_attributes_without_reason,
+    clippy::as_conversions,
+    dead_code,
+    reason = "it is generated, and this calls the one method of it that a test needs"
+)]
+mod proto {
+    tonic::include_proto!("scaffold");
+}
 
 use std::{
     fs, io,

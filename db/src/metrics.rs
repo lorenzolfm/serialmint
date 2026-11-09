@@ -1,7 +1,8 @@
-//! What the pool and the transactions record, through the OpenTelemetry API, which records nothing
-//! until the process installs a provider, so that neither a test nor a copy with no exporter needs
-//! any setup. The pool's are the semantic conventions' for a database client's pool, by the
-//! database's name. The transactions' have no convention to follow, and count a mode each.
+//! What the pool, the transactions and the statements record, through the OpenTelemetry API, which
+//! records nothing until the process installs a provider, so that neither a test nor a copy with no
+//! exporter needs any setup. The pool's are the semantic conventions' for a database client's pool,
+//! by the database's name, and the statements' their duration of an operation, by the line that
+//! called it. The transactions' have no convention to follow, and count a mode each.
 
 use std::sync::{Arc, OnceLock};
 
@@ -11,12 +12,18 @@ use opentelemetry::{
     metrics::{Counter, Histogram, ObservableUpDownCounter},
 };
 
-use crate::tx::Mode;
+use crate::{
+    call::{Call, ErrorType},
+    tx::Mode,
+};
 
 /// The buckets, in seconds, of the wait for a connection: the request layer's, as the conventions
 /// give none for this.
 const WAIT_BUCKETS: [f64; 14] =
     [0.005, 0.01, 0.025, 0.05, 0.075, 0.1, 0.25, 0.5, 0.75, 1.0, 2.5, 5.0, 7.5, 10.0];
+
+/// The buckets, in seconds, of a statement's duration: the conventions' for this histogram.
+const OPERATION_BUCKETS: [f64; 9] = [0.001, 0.005, 0.01, 0.05, 0.1, 0.5, 1.0, 5.0, 10.0];
 
 /// What the pool and the transactions record to: the [`Metrics`], made on first use, from the
 /// meter that the process has by then, as a pool is built before the process sets one up, and
@@ -42,13 +49,17 @@ impl Recorder {
     }
 }
 
-pub(crate) struct Metrics {
+// `pub` in a module that is the crate's own, as the sealed `Session` gives it, and so names it.
+pub struct Metrics {
     /// Attempts that the server couldn't serialize, the last of a transaction's included.
     serialization_failures: Counter<u64>,
     /// Transactions whose every attempt failed to serialize, so that they gave up.
     exhausted: Counter<u64>,
     /// How long taking a connection from the pool took, whether it got one or not.
     wait_time: Histogram<f64>,
+    /// How long each statement took, by its kind, the line that called it and how it failed. The
+    /// lines are a set compiled into the binary, so the series are bounded.
+    operation_duration: Histogram<f64>,
     /// The connections that the pool holds, used and idle, read as each export asks. Held, as the
     /// count is the pool's for as long as the process holds the meter.
     _connections: ObservableUpDownCounter<i64>,
@@ -76,6 +87,12 @@ impl Metrics {
             .with_unit("s")
             .with_boundaries(WAIT_BUCKETS.to_vec())
             .build();
+        let operation_duration = meter
+            .f64_histogram("db.client.operation.duration")
+            .with_description("How long each statement took, from its sending to its answer")
+            .with_unit("s")
+            .with_boundaries(OPERATION_BUCKETS.to_vec())
+            .build();
         let observed = pool.clone();
         let named = pool_name.clone();
         let connections = meter
@@ -102,6 +119,7 @@ impl Metrics {
             serialization_failures,
             exhausted,
             wait_time,
+            operation_duration,
             _connections: connections,
             pool_name: pool_name.clone(),
         }
@@ -120,6 +138,18 @@ impl Metrics {
     /// A wait for a connection that took `seconds`.
     pub(crate) fn waited(&self, seconds: f64) {
         self.wait_time.record(seconds, std::slice::from_ref(&self.pool_name));
+    }
+
+    /// The statement of `call` that took `seconds`, and how it failed, if it did, a count outside
+    /// what its method takes included. Its labels are its kind, its call site and the failure's
+    /// kind, and no other, so the series stay bounded.
+    pub(crate) fn operation(&self, call: Call, seconds: f64, failure: Option<ErrorType>) {
+        let mut labels = vec![
+            KeyValue::new("db.system.name", "postgresql"),
+            KeyValue::new("db.operation.name", call.operation().name()),
+        ];
+        labels.extend(call.attributes(failure));
+        self.operation_duration.record(seconds, &labels);
     }
 }
 

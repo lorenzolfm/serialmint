@@ -3,13 +3,14 @@
 //! transaction aborted when the server refuses one, in doubt when this side didn't read all of the
 //! server's answer, so the closure can't report success over a refusal it never saw, and miscounted
 //! when a write touched or gave back other rows than its method takes, so the closure can't commit
-//! one.
+//! one. Each statement records the line that called its method, as `call` says.
 
 use std::{
     future::poll_fn,
     num::NonZeroU16,
     ops::RangeInclusive,
     pin::{Pin, pin},
+    time::Instant,
 };
 
 use diesel::{
@@ -29,7 +30,12 @@ use diesel_async::methods::{ExecuteDsl, LoadQuery};
 use futures_core::Stream;
 use time::{Duration, OffsetDateTime, UtcOffset};
 
-use crate::{Conn, Error, Found};
+use crate::{
+    Conn, Error, Found,
+    call::{Answered, Call, Operation},
+    error::Refusal,
+    metrics::Metrics,
+};
 
 /// The time of one attempt at a transaction, read from the clock once when the attempt begins.
 /// Every statement of the attempt that asks for the time gets this one, and a retry gets a new
@@ -74,7 +80,7 @@ impl ToSql<Timestamptz, Pg> for TxnAt {
 }
 
 pub(crate) mod sealed {
-    use super::{Conn, DatabaseErrorKind, DieselError, Error, Found};
+    use super::{Conn, DatabaseErrorKind, DieselError, Found, Metrics, Operation, Refusal};
 
     /// A connection inside one of this crate's transactions. Only [`crate::ReadConn`] and
     /// [`crate::WriteConn`] are one, and only this crate makes them.
@@ -89,10 +95,13 @@ pub(crate) mod sealed {
         fn answered(&mut self);
 
         /// Notes that a statement failed, and gives what its error becomes.
-        fn record_failure(&mut self, error: DieselError) -> Error;
+        fn record_failure(&mut self, error: DieselError) -> Refusal;
 
         /// Where the transaction stands, as far as this side has seen.
         fn standing(&self) -> Standing;
+
+        /// What each statement's duration is recorded to.
+        fn metrics(&self) -> &Metrics;
     }
 
     /// Where a transaction stands, from what the server's answers have said.
@@ -110,9 +119,9 @@ pub(crate) mod sealed {
         /// A write touched or gave back a number of rows outside `least..=most`, the counts that
         /// its method takes, and none was refused before it. The first such: what the statement
         /// did is other than its query said, so the transaction rolls back, with
-        /// [`Error::RowCount`] of these where the closure went on and returned `Ok`. A refusal
-        /// after it takes its place, as the server has aborted the transaction for a reason of its
-        /// own, which may be one to retry.
+        /// [`crate::Error::RowCount`] of these where the closure went on and returned `Ok`. A
+        /// refusal after it takes its place, as the server has aborted the transaction for a reason
+        /// of its own, which may be one to retry.
         Miscounted { least: usize, most: usize, found: Found },
 
         /// The server refused a statement, with this kind, and so aborted the transaction. The
@@ -141,7 +150,10 @@ pub(crate) mod sealed {
     }
 
     /// A statement that a session of type `S` may run.
-    pub trait Runnable<S> {}
+    pub trait Runnable<S> {
+        /// What kind of statement it is, which its telemetry is named by.
+        const OPERATION: Operation;
+    }
 
     /// A statement that reads and writes nothing, so that a [`crate::ReadConn`] takes it.
     pub trait ReadOnly {}
@@ -233,11 +245,12 @@ pub struct ReadConn<'conn> {
     conn: &'conn mut Conn,
     now: TxnAt,
     standing: sealed::Standing,
+    metrics: &'conn Metrics,
 }
 
 impl<'conn> ReadConn<'conn> {
-    pub(crate) const fn new(conn: &'conn mut Conn, now: TxnAt) -> Self {
-        Self { conn, now, standing: sealed::Standing::Alive }
+    pub(crate) const fn new(conn: &'conn mut Conn, now: TxnAt, metrics: &'conn Metrics) -> Self {
+        Self { conn, now, standing: sealed::Standing::Alive, metrics }
     }
 
     /// The same for each call in an attempt.
@@ -268,8 +281,8 @@ pub struct WriteConn<'conn> {
 }
 
 impl<'conn> WriteConn<'conn> {
-    pub(crate) const fn new(conn: &'conn mut Conn, now: TxnAt) -> Self {
-        Self { read: ReadConn::new(conn, now) }
+    pub(crate) const fn new(conn: &'conn mut Conn, now: TxnAt, metrics: &'conn Metrics) -> Self {
+        Self { read: ReadConn::new(conn, now, metrics) }
     }
 }
 
@@ -311,20 +324,25 @@ impl sealed::Session for ReadConn<'_> {
     /// stopped before the server's answer did.
     ///
     /// After the first, the server refuses every statement with 25P02, "current transaction is
-    /// aborted", which names no cause. So each of those fails with the first's kind.
-    fn record_failure(&mut self, error: DieselError) -> Error {
+    /// aborted", which names no cause. So each of those fails with the first's kind, and keeps its
+    /// own for its telemetry.
+    fn record_failure(&mut self, error: DieselError) -> Refusal {
         let DieselError::DatabaseError(kind, _) = &error else {
-            return Error::Query(error);
+            return Refusal::Query(error);
         };
         if let sealed::Standing::Aborted(first) = self.standing {
-            return Error::Aborted(first);
+            return Refusal::Aborted { first, own: *kind };
         }
         self.standing = sealed::Standing::Aborted(*kind);
-        Error::Query(error)
+        Refusal::Query(error)
     }
 
     fn standing(&self) -> sealed::Standing {
         self.standing
+    }
+
+    fn metrics(&self) -> &Metrics {
+        self.metrics
     }
 }
 
@@ -341,12 +359,16 @@ impl sealed::Session for WriteConn<'_> {
         self.read.answered();
     }
 
-    fn record_failure(&mut self, error: DieselError) -> Error {
+    fn record_failure(&mut self, error: DieselError) -> Refusal {
         self.read.record_failure(error)
     }
 
     fn standing(&self) -> sealed::Standing {
         self.read.standing()
+    }
+
+    fn metrics(&self) -> &Metrics {
+        self.read.metrics()
     }
 }
 
@@ -363,11 +385,13 @@ impl sealed::Writable for WriteConn<'_> {
     }
 }
 
+// `ReadOnly` is a select's and no other's.
 impl<Statement> sealed::Runnable<ReadConn<'_>> for Statement
 where
     Statement: AsQuery,
     Statement::Query: sealed::ReadOnly,
 {
+    const OPERATION: Operation = Operation::Select;
 }
 
 // What a write takes, which is diesel's statements and nothing written out in SQL, as
@@ -377,26 +401,31 @@ impl<From, Select, Distinct, Where, Order, LimitOffset, GroupBy, Having, Locking
     sealed::Runnable<WriteConn<'_>>
     for SelectStatement<From, Select, Distinct, Where, Order, LimitOffset, GroupBy, Having, Locking>
 {
+    const OPERATION: Operation = Operation::Select;
 }
 
 impl<SqlType, QuerySource, Backend, GroupBy> sealed::Runnable<WriteConn<'_>>
     for BoxedSelectStatement<'_, SqlType, QuerySource, Backend, GroupBy>
 {
+    const OPERATION: Operation = Operation::Select;
 }
 
 impl<Table: QuerySource, Values, Op, Returning> sealed::Runnable<WriteConn<'_>>
     for InsertStatement<Table, Values, Op, Returning>
 {
+    const OPERATION: Operation = Operation::Insert;
 }
 
 impl<Table: QuerySource, Where, Values, Returning> sealed::Runnable<WriteConn<'_>>
     for UpdateStatement<Table, Where, Values, Returning>
 {
+    const OPERATION: Operation = Operation::Update;
 }
 
 impl<Table: QuerySource, Where, Returning> sealed::Runnable<WriteConn<'_>>
     for DeleteStatement<Table, Where, Returning>
 {
+    const OPERATION: Operation = Operation::Delete;
 }
 
 /// How a statement runs, and the only way: the prelude has no `RunQueryDsl`, and nothing outside
@@ -427,11 +456,15 @@ impl<Table: QuerySource, Where, Returning> sealed::Runnable<WriteConn<'_>>
 /// Each method that gives rows takes a struct selected with `as_select()` or `as_returning()`, or
 /// one value, and no tuple of columns, as [`crate::queries`] says. That is its SQL type's
 /// `Shape`, a sealed trait.
+///
+/// Each method is `#[track_caller]`, and returns its future from a plain `fn`, so that the
+/// statement records the line that called it, and not one here.
 pub trait Run<S>: sealed::Runnable<S> + Sized
 where
     S: sealed::Session,
 {
     /// Exactly one row.
+    #[track_caller]
     fn load_one<'conn, 'query, Row>(
         self,
         conn: &'conn mut S,
@@ -442,11 +475,13 @@ where
             Run<S> + AsQuery<SqlType: sealed::Shape> + LoadQuery<'query, Conn, Row> + Send + 'query,
         Row: Send,
     {
-        let loaded = load_counted(self, conn, 1..=1);
+        let loaded =
+            load_counted(self, conn, 1..=1, Call::here(<Self as sealed::Runnable<S>>::OPERATION));
         async move { Ok(one(loaded.await?)) }
     }
 
     /// The row, if there is one, and an error if there are more.
+    #[track_caller]
     fn load_at_most_one<'conn, 'query, Row>(
         self,
         conn: &'conn mut S,
@@ -457,11 +492,13 @@ where
             Run<S> + AsQuery<SqlType: sealed::Shape> + LoadQuery<'query, Conn, Row> + Send + 'query,
         Row: Send,
     {
-        let loaded = load_counted(self, conn, 0..=1);
+        let loaded =
+            load_counted(self, conn, 0..=1, Call::here(<Self as sealed::Runnable<S>>::OPERATION));
         async move { Ok(at_most_one(loaded.await?)) }
     }
 
     /// Exactly `n` rows.
+    #[track_caller]
     fn load_exact<'conn, 'query, Row>(
         self,
         conn: &'conn mut S,
@@ -473,10 +510,11 @@ where
             Run<S> + AsQuery<SqlType: sealed::Shape> + LoadQuery<'query, Conn, Row> + Send + 'query,
         Row: Send,
     {
-        load_counted(self, conn, n..=n)
+        load_counted(self, conn, n..=n, Call::here(<Self as sealed::Runnable<S>>::OPERATION))
     }
 
     /// `n` rows or fewer.
+    #[track_caller]
     fn load_at_most<'conn, 'query, Row>(
         self,
         conn: &'conn mut S,
@@ -488,13 +526,14 @@ where
             Run<S> + AsQuery<SqlType: sealed::Shape> + LoadQuery<'query, Conn, Row> + Send + 'query,
         Row: Send,
     {
-        load_counted(self, conn, 0..=n)
+        load_counted(self, conn, 0..=n, Call::here(<Self as sealed::Runnable<S>>::OPERATION))
     }
 
     /// The first `n` rows, or all of them if there are fewer, and whether the query matched more
     /// past those, which it reads one of and doesn't give back. For a page, whose query orders its
     /// rows: one that doesn't gets whichever `n` the server reads first. Not zero, so that a page
     /// with more after it holds a row to start the next one after.
+    #[track_caller]
     fn load_page<'conn, 'query, Row>(
         self,
         conn: &'conn mut S,
@@ -506,10 +545,13 @@ where
             Run<S> + AsQuery<SqlType: sealed::Shape> + LoadQuery<'query, Conn, Row> + Send + 'query,
         Row: Send,
     {
+        let call = Call::here(<Self as sealed::Runnable<S>>::OPERATION);
         let rows_max = usize::from(n.get());
         let limited = LimitDsl::limit(self, i64::from(n.get()) + 1);
         async move {
-            let mut rows = load_limited(limited, conn).await?;
+            let (answered, loaded) = load_limited(limited, conn, call).await;
+            answered.record(conn.metrics(), loaded.as_ref().err());
+            let mut rows = loaded?;
             assert!(rows.len() <= rows_max + 1, "{} rows", rows.len());
             let more = rows.len() > rows_max;
             rows.truncate(rows_max);
@@ -575,6 +617,7 @@ where
     ///     notes::table.select(notes::id).get_one(conn).await
     /// }
     /// ```
+    #[track_caller]
     fn get_one<'conn, 'query, Row>(
         self,
         conn: &'conn mut S,
@@ -588,12 +631,14 @@ where
             + 'query,
         Row: Send,
     {
-        let returned = get_counted(self, conn, 1..=1);
+        let returned =
+            get_counted(self, conn, 1..=1, Call::here(<Self as sealed::Runnable<S>>::OPERATION));
         async move { Ok(one(returned.await?)) }
     }
 
     /// The row a write gave back, if it gave one, and an error if it gave more. As
     /// [`Run::get_one`].
+    #[track_caller]
     fn get_at_most_one<'conn, 'query, Row>(
         self,
         conn: &'conn mut S,
@@ -607,11 +652,13 @@ where
             + 'query,
         Row: Send,
     {
-        let returned = get_counted(self, conn, 0..=1);
+        let returned =
+            get_counted(self, conn, 0..=1, Call::here(<Self as sealed::Runnable<S>>::OPERATION));
         async move { Ok(at_most_one(returned.await?)) }
     }
 
     /// Exactly `n` rows back. As [`Run::get_one`].
+    #[track_caller]
     fn get_exact<'conn, 'query, Row>(
         self,
         conn: &'conn mut S,
@@ -626,10 +673,11 @@ where
             + 'query,
         Row: Send,
     {
-        get_counted(self, conn, n..=n)
+        get_counted(self, conn, n..=n, Call::here(<Self as sealed::Runnable<S>>::OPERATION))
     }
 
     /// `n` rows back or fewer. As [`Run::get_one`].
+    #[track_caller]
     fn get_at_most<'conn, 'query, Row>(
         self,
         conn: &'conn mut S,
@@ -644,11 +692,12 @@ where
             + 'query,
         Row: Send,
     {
-        get_counted(self, conn, 0..=n)
+        get_counted(self, conn, 0..=n, Call::here(<Self as sealed::Runnable<S>>::OPERATION))
     }
 
     /// Touches a number of rows in `expected`, which it gives back. Not empty, as no count would
     /// be in it.
+    #[track_caller]
     fn execute_interval<'conn, 'query>(
         self,
         conn: &'conn mut S,
@@ -660,19 +709,26 @@ where
         Self: ExecuteDsl<Conn> + Send + 'query,
     {
         assert!(!expected.is_empty(), "{expected:?}");
+        let call = Call::here(<Self as sealed::Runnable<S>>::OPERATION);
         async move {
             conn.sent();
+            let sent = Instant::now();
             #[expect(
                 clippy::disallowed_methods,
                 reason = "`Run` is built on it, and counts its rows"
             )]
             let executed = diesel_async::RunQueryDsl::execute(self, conn.raw()).await;
-            let affected = settled(conn, executed)?;
-            write_counted(conn, expected, Found::Exactly(affected)).map(|()| affected)
+            let answered = call.answered(sent);
+            let outcome = settled(conn, executed).and_then(|affected| {
+                write_counted(conn, expected, Found::Exactly(affected)).map(|()| affected)
+            });
+            answered.record(conn.metrics(), outcome.as_ref().err());
+            outcome.map_err(Error::from)
         }
     }
 
     /// Touches exactly one row.
+    #[track_caller]
     fn execute_one<'conn, 'query>(
         self,
         conn: &'conn mut S,
@@ -687,6 +743,7 @@ where
     }
 
     /// Touches one row or none, and says whether it touched one.
+    #[track_caller]
     fn execute_at_most_one<'conn, 'query>(
         self,
         conn: &'conn mut S,
@@ -706,6 +763,7 @@ where
     }
 
     /// Touches exactly `n` rows.
+    #[track_caller]
     fn execute_exact<'conn, 'query>(
         self,
         conn: &'conn mut S,
@@ -721,6 +779,7 @@ where
     }
 
     /// Touches `n` rows or fewer, and gives back how many.
+    #[track_caller]
     fn execute_at_most<'conn, 'query>(
         self,
         conn: &'conn mut S,
@@ -736,6 +795,7 @@ where
 
     /// Touches no row: a write whose `WHERE` should match nothing, so that one that matches a row
     /// fails.
+    #[track_caller]
     fn execute_cmd<'conn, 'query>(
         self,
         conn: &'conn mut S,
@@ -751,6 +811,7 @@ where
 
     /// Touches any number of rows, and gives back how many: unchecked, for a sweep that has no
     /// bound. One that has a bound is [`Run::execute_at_most`].
+    #[track_caller]
     fn execute_any<'conn, 'query>(
         self,
         conn: &'conn mut S,
@@ -783,10 +844,10 @@ fn widened(expected: &RangeInclusive<u16>) -> RangeInclusive<usize> {
 }
 
 /// `Ok` where the statement came to a count in `expected`, and [`Error::RowCount`] where it didn't.
-fn counted(expected: RangeInclusive<usize>, found: Found) -> Result<(), Error> {
+fn counted(expected: RangeInclusive<usize>, found: Found) -> Result<(), Refusal> {
     match found {
         Found::Exactly(rows) if expected.contains(&rows) => Ok(()),
-        Found::Exactly(_) | Found::PastMax => Err(Error::RowCount { expected, found }),
+        Found::Exactly(_) | Found::PastMax => Err(Refusal::RowCount { expected, found }),
     }
 }
 
@@ -796,20 +857,22 @@ fn write_counted<S: sealed::Writable>(
     conn: &mut S,
     expected: RangeInclusive<usize>,
     found: Found,
-) -> Result<(), Error> {
+) -> Result<(), Refusal> {
     let checked = counted(expected, found);
-    if let Err(Error::RowCount { expected, found }) = &checked {
+    if let Err(Refusal::RowCount { expected, found }) = &checked {
         conn.miscounted(expected, *found);
     }
     checked
 }
 
-/// Runs `statement` with a `LIMIT` one past the end of `expected`, so that it can see one row too
-/// many and no more, and checks that the rows it read are a count in `expected`.
+/// Runs `statement`, the one of `call`, with a `LIMIT` one past the end of `expected`, so that it
+/// can see one row too many and no more, and checks that the rows it read are a count in
+/// `expected`.
 fn load_counted<'conn, 'query, S, Statement, Row>(
     statement: Statement,
     conn: &'conn mut S,
     expected: RangeInclusive<u16>,
+    call: Call,
 ) -> impl Future<Output = Result<Vec<Row>, Error>> + Send + use<'conn, 'query, S, Statement, Row>
 where
     S: sealed::Session,
@@ -821,28 +884,37 @@ where
     let limit = i64::from(*expected.end()) + 1;
     let limited = LimitDsl::limit(statement, limit);
     async move {
-        let rows = load_limited(limited, conn).await?;
-        let rows_max = usize::from(*expected.end());
-        assert!(rows.len() <= rows_max + 1, "{} rows", rows.len());
-        let found = if rows.len() > rows_max { Found::PastMax } else { Found::Exactly(rows.len()) };
-        counted(widened(&expected), found).map(|()| rows)
+        let (answered, loaded) = load_limited(limited, conn, call).await;
+        let outcome = loaded.and_then(|rows| {
+            let rows_max = usize::from(*expected.end());
+            assert!(rows.len() <= rows_max + 1, "{} rows", rows.len());
+            let found =
+                if rows.len() > rows_max { Found::PastMax } else { Found::Exactly(rows.len()) };
+            counted(widened(&expected), found).map(|()| rows)
+        });
+        answered.record(conn.metrics(), outcome.as_ref().err());
+        outcome.map_err(Error::from)
     }
 }
 
-/// Every row that `statement` gives, which its `LIMIT` bounds.
+/// Every row that `statement`, the one of `call`, gives, which its `LIMIT` bounds, and the
+/// statement as answered, for the caller to record once it has counted the rows.
 async fn load_limited<'query, S, Statement, Row>(
     statement: Statement,
     conn: &mut S,
-) -> Result<Vec<Row>, Error>
+    call: Call,
+) -> (Answered, Result<Vec<Row>, Refusal>)
 where
     S: sealed::Session,
     Statement: LoadQuery<'query, Conn, Row> + Send + 'query,
     Row: Send,
 {
     conn.sent();
+    let sent = Instant::now();
     #[expect(clippy::disallowed_methods, reason = "`Run` is built on it, and counts its rows")]
     let loaded = diesel_async::RunQueryDsl::load(statement, conn.raw()).await;
-    settled(conn, loaded)
+    let answered = call.answered(sent);
+    (answered, settled(conn, loaded))
 }
 
 /// Reads what a write gave back up to one row past the end of `expected`, and no further, and
@@ -855,10 +927,14 @@ where
 /// the closure makes of the error. The error the closure gets is the first row's that didn't
 /// decode, as that is what the rows it asked for came to, and where the count is in `expected` the
 /// transaction goes on, as after a select's row that doesn't decode.
+///
+/// The statement of `call` is answered where the reading stops, and recorded with the error the
+/// closure gets, the count's included.
 fn get_counted<'conn, 'query, S, Statement, Row>(
     statement: Statement,
     conn: &'conn mut S,
     expected: RangeInclusive<u16>,
+    call: Call,
 ) -> impl Future<Output = Result<Vec<Row>, Error>> + Send + use<'conn, 'query, S, Statement, Row>
 where
     S: sealed::Writable,
@@ -868,14 +944,20 @@ where
     assert!(!expected.is_empty(), "{expected:?}");
     async move {
         conn.sent();
+        let sent = Instant::now();
         #[expect(clippy::disallowed_methods, reason = "`Run` is built on it, and counts its rows")]
         let returned = match diesel_async::RunQueryDsl::load_stream(statement, conn.raw()).await {
             Ok(stream) => read_returned(pin!(stream), *expected.end()).await,
             Err(error) => Err(error),
         };
+        let answered = call.answered(sent);
         let Returned { rows, found, undecoded } = match returned {
             Ok(returned) => returned,
-            Err(error) => return Err(conn.record_failure(error)),
+            Err(error) => {
+                let refusal = conn.record_failure(error);
+                answered.record(conn.metrics(), Some(&refusal));
+                return Err(refusal.into());
+            },
         };
         // Past the most, the rest of the answer is unread, and stays so, as the transaction rolls
         // back. Otherwise the answer came to its end.
@@ -883,10 +965,12 @@ where
             conn.answered();
         }
         let counted = write_counted(conn, widened(&expected), found);
-        match undecoded {
-            Some(error) => Err(Error::Query(error)),
+        let outcome = match undecoded {
+            Some(error) => Err(Refusal::Query(error)),
             None => counted.map(|()| rows),
-        }
+        };
+        answered.record(conn.metrics(), outcome.as_ref().err());
+        outcome.map_err(Error::from)
     }
 }
 
@@ -968,7 +1052,7 @@ where
 pub(crate) fn settled<S: sealed::Session, T>(
     session: &mut S,
     result: Result<T, DieselError>,
-) -> Result<T, Error> {
+) -> Result<T, Refusal> {
     match result {
         Ok(value) => {
             session.answered();

@@ -1283,11 +1283,18 @@ async fn each_attempt_is_a_span_and_the_retries_and_the_pool_are_counted() {
                 let found = span.attributes.iter().find(|kv| kv.key.as_str() == key);
                 found.map(|kv| kv.value.to_string())
             };
-            (span.name.into_owned(), attribute("db.transaction.attempt"), attribute("error.type"))
+            let failure = (attribute("error.type"), attribute("db.response.status_code"));
+            (span.name.into_owned(), attribute("db.transaction.attempt"), failure)
         })
         .collect();
+    // By the name a statement's event gives it, and by its SQLSTATE.
     let attempt = |name: &str, number: &str, failed: bool| {
-        (name.to_owned(), Some(number.to_owned()), failed.then(|| "40001".to_owned()))
+        let failure = if failed {
+            (Some("serialization_failure".to_owned()), Some("40001".to_owned()))
+        } else {
+            (None, None)
+        };
+        (name.to_owned(), Some(number.to_owned()), failure)
     };
     assert_eq!(
         attempts,

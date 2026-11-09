@@ -22,6 +22,9 @@ tokio = { workspace = true, optional = true }
 tokio-postgres = { workspace = true }
 # A span for each attempt at a transaction, which does nothing until the process has a subscriber.
 tracing = { workspace = true }
+# Its span API, which puts each statement's event on its attempt's span directly, and does nothing
+# where the subscriber has no OpenTelemetry layer. The bridge, and no SDK.
+tracing-opentelemetry = { workspace = true }
 # `v7`, for `Uuidv7::new`, which makes a public id. It brings `rng`, and with it `getrandom`, for
 # the bits that follow the time.
 uuid = { workspace = true, features = ["v7"] }

@@ -32,6 +32,7 @@ use super::{
     LOG, NO_DATABASE, WAIT_MAX, binary,
     collector::{self, Collector},
     connect, directory,
+    proto::{CreateSampleRequest, GetSampleRequest, samples_client::SamplesClient},
 };
 
 /// From the signal to the exit, at most, as `src/main.rs` says.
@@ -43,6 +44,12 @@ const VERSION: &str = "1.2.3-test";
 /// The buckets that both request durations have, as the conventions advise.
 const DURATION_BUCKETS: [f64; 14] =
     [0.005, 0.01, 0.025, 0.05, 0.075, 0.1, 0.25, 0.5, 0.75, 1.0, 2.5, 5.0, 7.5, 10.0];
+
+/// The buckets of a statement's duration, as the conventions advise.
+const OPERATION_BUCKETS: [f64; 9] = [0.001, 0.005, 0.01, 0.05, 0.1, 0.5, 1.0, 5.0, 10.0];
+
+/// Where the samples' queries are, as each statement's call site names the file.
+const SAMPLES_QUERIES: &str = "db/src/queries/samples.rs";
 
 /// The binary, booted with its stdout and stderr read as they come, as a pipe that fills would
 /// stop it at its next line.
@@ -229,6 +236,16 @@ fn attribute(attributes: &[KeyValue], key: &str) -> Option<String> {
 /// The data points of the histogram `name`, as its last export holds them, each by its attributes,
 /// checked to be cumulative and to have the buckets that the conventions advise.
 fn histogram_points(metrics: &[(Resource, Metric)], name: &str) -> Vec<Vec<KeyValue>> {
+    histogram_counts(metrics, name, &DURATION_BUCKETS).into_iter().map(|(point, _)| point).collect()
+}
+
+/// The data points of the histogram `name`, as its last export holds them, each by its attributes
+/// and with its count, checked to be cumulative and to have `buckets`.
+fn histogram_counts(
+    metrics: &[(Resource, Metric)],
+    name: &str,
+    buckets: &[f64],
+) -> Vec<(Vec<KeyValue>, u64)> {
     let last = metrics.iter().rev().find(|(_, metric)| metric.name == name);
     let Some((_, metric)) = last else {
         panic!("{name}: {:?}", metrics.iter().map(|(_, metric)| &metric.name).collect::<Vec<_>>());
@@ -240,10 +257,80 @@ fn histogram_points(metrics: &[(Resource, Metric)], name: &str) -> Vec<Vec<KeyVa
     let points = histogram.data_points.iter();
     points
         .map(|point| {
-            assert_eq!(point.explicit_bounds, DURATION_BUCKETS, "{name}");
-            point.attributes.clone()
+            assert_eq!(point.explicit_bounds, buckets, "{name}");
+            (point.attributes.clone(), point.count)
         })
         .collect()
+}
+
+/// The number of the one line of the samples' queries that starts with `call`, past its indent,
+/// which is where a statement's method of `db::Run` is called.
+fn line_of_call(call: &str) -> String {
+    let source = include_str!("../../db/src/queries/samples.rs");
+    let lines: Vec<_> = source.lines().enumerate().collect();
+    let found: Vec<_> =
+        lines.iter().filter(|(_, line)| line.trim_start().starts_with(call)).collect();
+    assert_eq!(found.len(), 1, "{call}");
+    (found[0].0 + 1).to_string()
+}
+
+/// A statement, as its event on a span or its point gives it: its kind, the file and the line of
+/// its call, and how it failed.
+type Statement = (String, Option<String>, Option<String>, Option<String>);
+
+/// Each event of `span`, as the statement it is.
+fn statements(span: &Span) -> Vec<Statement> {
+    let events = span.events.iter();
+    let statements = events.map(|event| {
+        let attribute = |key| attribute(&event.attributes, key);
+        let site = (attribute("code.file.path"), attribute("code.line.number"));
+        (event.name.clone(), site.0, site.1, attribute("error.type"))
+    });
+    statements.collect()
+}
+
+/// A statement of the samples' queries, called at `line`, which failed with `failure` or didn't.
+fn statement(kind: &str, line: &str, failure: Option<&str>) -> Statement {
+    let site = (Some(SAMPLES_QUERIES.to_owned()), Some(line.to_owned()));
+    (kind.to_owned(), site.0, site.1, failure.map(str::to_owned))
+}
+
+/// The statements of each span named `name`, a list for each, in the order they were exported.
+fn statements_of(spans: &[(Resource, Span)], name: &str) -> Vec<Vec<Statement>> {
+    let named = spans.iter().filter(|(_, span)| span.name == name);
+    named.map(|(_, span)| statements(span)).collect()
+}
+
+/// Each series of `db.client.operation.duration`, as the statement it is by and its count, sorted.
+/// Each is checked to be of Postgres, and to carry what it is by and nothing else.
+fn operation_series(metrics: &[(Resource, Metric)]) -> Vec<(Statement, u64)> {
+    let points = histogram_counts(metrics, "db.client.operation.duration", &OPERATION_BUCKETS);
+    let mut series: Vec<_> = points
+        .into_iter()
+        .map(|(attributes, count)| {
+            let mut keys: Vec<_> = attributes.iter().map(|kv| kv.key.as_str()).collect();
+            keys.sort_unstable();
+            let failure = attribute(&attributes, "error.type");
+            let mut expected = vec![
+                "code.column.number",
+                "code.file.path",
+                "code.line.number",
+                "db.operation.name",
+                "db.system.name",
+            ];
+            expected.extend(failure.is_some().then_some("error.type"));
+            assert_eq!(keys, expected);
+            assert_eq!(attribute(&attributes, "db.system.name").as_deref(), Some("postgresql"));
+            let kind = attribute(&attributes, "db.operation.name").unwrap_or_default();
+            let site = (
+                attribute(&attributes, "code.file.path"),
+                attribute(&attributes, "code.line.number"),
+            );
+            ((kind, site.0, site.1, failure), count)
+        })
+        .collect();
+    series.sort();
+    series
 }
 
 /// The value of the counter `name` with the attribute `key=value`, as its last export holds it,
@@ -515,7 +602,8 @@ async fn each_signal_goes_to_its_own_endpoint_with_the_headers() {
 /// A real conflict: the test's own transaction holds the row that an archive is about to update,
 /// and commits once the server's attempt waits on it. The server can't serialize that attempt, so
 /// it counts the failure and tries again, and the second attempt, which sees the sample archived,
-/// commits that refusal. Its span says attempt 2, and the first's says why it failed.
+/// commits that refusal. Its span says attempt 2, and the first's says why it failed. Each
+/// attempt's statements are events on that attempt's span, the update that failed with how.
 #[tokio::test]
 async fn a_real_serialization_conflict_retries_and_is_counted() {
     let collector = Collector::start().await;
@@ -569,10 +657,131 @@ async fn a_real_serialization_conflict_retries_and_is_counted() {
         .filter(|span| span.name == "write transaction" && span.parent_span_id == request.span_id)
         .map(|span| {
             let attempt = attribute(&span.attributes, "db.transaction.attempt").unwrap();
-            (attempt, attribute(&span.attributes, "error.type"))
+            let status = attribute(&span.attributes, "db.response.status_code");
+            (attempt, attribute(&span.attributes, "error.type"), status)
         })
         .collect();
-    assert_eq!(attempts, [("1".to_owned(), Some("40001".to_owned())), ("2".to_owned(), None)]);
+    let failed =
+        ("1".to_owned(), Some("serialization_failure".to_owned()), Some("40001".to_owned()));
+    assert_eq!(attempts, [failed, ("2".to_owned(), None, None)]);
+
+    // Each attempt's statements on its own span: the first's read and its update, which the server
+    // couldn't serialize, and the second's read, which found the sample archived.
+    let attempts: Vec<_> = spans
+        .iter()
+        .map(|(_, span)| span)
+        .filter(|span| span.name == "write transaction" && span.parent_span_id == request.span_id)
+        .map(statements)
+        .collect();
+    let read = statement("SELECT", &line_of_call("find.load_at_most_one(conn)"), None);
+    let update = line_of_call("let sample: Sample = update.returning");
+    let refused = statement("UPDATE", &update, Some("serialization_failure"));
+    assert_eq!(attempts, [vec![read.clone(), refused], vec![read]]);
+}
+
+/// How many times [`each_statement_is_an_event_on_its_attempt_and_a_series_by_its_call_site`]
+/// reads its sample.
+const READS: u64 = 3;
+
+/// A sample made over gRPC, then read [`READS`] times. Its `INSERT` is an event on its attempt's
+/// span, and each `SELECT` on its own, each by the line of the samples' queries that called it. The
+/// histogram has one series for each of the two call sites, which counts each statement, and no
+/// other. At `trace`, the most that is written, no statement is a line on stdout or a log record.
+#[tokio::test]
+async fn each_statement_is_an_event_on_its_attempt_and_a_series_by_its_call_site() {
+    let collector = Collector::start().await;
+    let database = db::testing::database().await;
+    let endpoint = collector.endpoint();
+    let environment = [("OTEL_EXPORTER_OTLP_ENDPOINT", endpoint.as_str()), ("RUST_LOG", "trace")];
+    let booted = Booted::start("each_statement_is_an_event", database.url(), &environment).await;
+
+    let mut samples = SamplesClient::new(booted.channel().await);
+    let request = CreateSampleRequest {
+        non_empty_text: "a".to_owned(),
+        non_empty_bytea: vec![0],
+        pos_smallint: 1,
+        pos_int: 1,
+        pos_bigint: 1,
+        non_neg_smallint: 0,
+        non_neg_int: 0,
+        non_neg_bigint: 0,
+        tautology: true,
+        uuidv7: "0190a1b2-c3d4-7e5f-8a6b-7c8d9e0f1a2b".to_owned(),
+    };
+    let created = samples.create_sample(request).await.unwrap().into_inner();
+    for _ in 0..READS {
+        let request = GetSampleRequest { public_id: created.public_id.clone() };
+        samples.get_sample(request).await.unwrap();
+    }
+    let ended = booted.terminate().await;
+    ended.well();
+
+    let insert = statement("INSERT", &line_of_call("let stored: Sample = insert.returning"), None);
+    let select = line_of_call("let found: Option<Sample> = find.load_at_most_one");
+    let select = statement("SELECT", &select, None);
+    let spans = collector.spans();
+    assert_eq!(statements_of(&spans, "write transaction"), [vec![insert.clone()]]);
+    let reads = statements_of(&spans, "read transaction");
+    assert_eq!(reads, vec![vec![select.clone()]; usize::try_from(READS).unwrap()]);
+    let attempts =
+        spans.iter().map(|(_, span)| span).filter(|span| span.name.ends_with(" transaction"));
+    for event in attempts.flat_map(|span| &span.events) {
+        let keys: Vec<_> = event.attributes.iter().map(|kv| kv.key.as_str()).collect();
+        let expected = [
+            "code.file.path",
+            "code.line.number",
+            "code.column.number",
+            "db.client.operation.duration",
+        ];
+        assert_eq!(keys, expected, "{}", event.name);
+    }
+
+    assert_eq!(operation_series(&collector.metrics()), [(insert, 1), (select, READS)]);
+
+    assert_eq!(lines_with(&ended.stdout, &[SAMPLES_QUERIES]), [""; 0]);
+    for export in collector.exports().iter().filter(|export| export.path == "/v1/logs") {
+        let bytes = String::from_utf8_lossy(&export.bytes);
+        assert!(!bytes.contains(SAMPLES_QUERIES), "{bytes}");
+    }
+    assert!(
+        collector
+            .logs()
+            .iter()
+            .all(|(_, record)| !["INSERT", "SELECT"].contains(&collector::body(record).as_str()))
+    );
+}
+
+/// A key that is taken: a unique index of the test's own on the samples' text, which the server's
+/// second insert of that text breaks. That insert's event says `unique_violation`, and so does its
+/// point, a series of its own beside that of the first insert, from the same line.
+#[tokio::test]
+async fn a_statement_that_a_unique_key_refuses_says_so_on_its_event_and_its_point() {
+    let collector = Collector::start().await;
+    let database = db::testing::database().await;
+    let (client, connection) = tokio_postgres::connect(database.url(), NoTls).await.unwrap();
+    tokio::spawn(connection);
+    client
+        .batch_execute("CREATE UNIQUE INDEX samples_text ON samples (non_empty_text)")
+        .await
+        .unwrap();
+    let endpoint = collector.endpoint();
+    let environment = [("OTEL_EXPORTER_OTLP_ENDPOINT", endpoint.as_str())];
+    let booted =
+        Booted::start("a_statement_a_unique_key_refuses", database.url(), &environment).await;
+
+    let created = rest(booted.rest_address, "POST", "/samples", &[], &sample_json("a")).await;
+    assert!(created.starts_with("HTTP/1.1 201 Created\r\n"), "{created}");
+    let taken = rest(booted.rest_address, "POST", "/samples", &[], &sample_json("a")).await;
+    assert!(taken.starts_with("HTTP/1.1 500 Internal Server Error\r\n"), "{taken}");
+    booted.terminate().await.well();
+
+    let create = line_of_call("let stored: Sample = insert.returning");
+    let inserted = statement("INSERT", &create, None);
+    let refused = statement("INSERT", &create, Some("unique_violation"));
+    let mut writes = statements_of(&collector.spans(), "write transaction");
+    writes.sort();
+    assert_eq!(writes, [vec![inserted.clone()], vec![refused.clone()]]);
+    assert_eq!(operation_series(&collector.metrics()), [(inserted, 1), (refused, 1)]);
 }
 
 /// A sample's body as REST takes it, with `text` as its `non_empty_text`.
@@ -603,7 +812,7 @@ fn with_password(url: &str) -> String {
 /// At `trace`, the most that is written: a sample made and read over REST, a gRPC health check,
 /// then a boot whose database isn't there, with the password as a URL's user info, whose request
 /// fails with an error. None of the secrets is in anything exported, nor on any line of stdout or
-/// stderr.
+/// stderr, though the insert that wrote the text is.
 #[tokio::test]
 async fn no_secret_is_exported_or_written() {
     let collector = Collector::start().await;
@@ -639,6 +848,10 @@ async fn no_secret_is_exported_or_written() {
     }
     assert_eq!(lines_with(&unreached.stdout, &[" ERROR ", "database error"]).len(), 1);
 
+    // The statement that wrote the text is exported, and its text isn't.
+    let create = line_of_call("let stored: Sample = insert.returning");
+    let written = statements_of(&collector.spans(), "write transaction");
+    assert_eq!(written, [vec![statement("INSERT", &create, None)]]);
     let exports = collector.exports();
     assert!(exports.iter().any(|export| export.path == "/v1/logs"));
     for export in exports {

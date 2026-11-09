@@ -13,6 +13,7 @@ use tracing::{Instrument as _, field::Empty};
 
 use crate::{
     Conn, Error, ReadConn, TxnAt, WriteConn,
+    call::ErrorType,
     conn::{
         self,
         sealed::{Session, Standing},
@@ -58,7 +59,11 @@ pub(crate) trait Mode {
 
     type Session<'conn>: Session;
 
-    fn open(conn: &mut Conn, now: TxnAt) -> Self::Session<'_>;
+    fn open<'conn>(
+        conn: &'conn mut Conn,
+        now: TxnAt,
+        metrics: &'conn Metrics,
+    ) -> Self::Session<'conn>;
 }
 
 pub(crate) enum Read {}
@@ -71,8 +76,12 @@ impl Mode for Read {
 
     type Session<'conn> = ReadConn<'conn>;
 
-    fn open(conn: &mut Conn, now: TxnAt) -> Self::Session<'_> {
-        ReadConn::new(conn, now)
+    fn open<'conn>(
+        conn: &'conn mut Conn,
+        now: TxnAt,
+        metrics: &'conn Metrics,
+    ) -> Self::Session<'conn> {
+        ReadConn::new(conn, now, metrics)
     }
 }
 
@@ -86,8 +95,12 @@ impl Mode for Write {
 
     type Session<'conn> = WriteConn<'conn>;
 
-    fn open(conn: &mut Conn, now: TxnAt) -> Self::Session<'_> {
-        WriteConn::new(conn, now)
+    fn open<'conn>(
+        conn: &'conn mut Conn,
+        now: TxnAt,
+        metrics: &'conn Metrics,
+    ) -> Self::Session<'conn> {
+        WriteConn::new(conn, now, metrics)
     }
 }
 
@@ -129,7 +142,8 @@ impl<T> Attempt<T> {
 
 /// Runs `body` in a transaction of `M`, at most [`ATTEMPTS_MAX`] times. The clock is read once at
 /// the start of each. Each attempt is a span of its own, with its number, and one that fails to
-/// serialize marks its span and counts in `metrics`, as does a transaction that gives up.
+/// serialize marks its span and counts in `metrics`, as does a transaction that gives up. Each
+/// statement is an event on its attempt's span, and records its duration in `metrics`.
 pub(crate) async fn run<M: Mode, T>(
     conn: &mut Conn,
     clock: &Clock,
@@ -148,13 +162,16 @@ pub(crate) async fn run<M: Mode, T>(
             db.transaction.mode = M::NAME,
             db.transaction.attempt = i64::from(attempt),
             error.type = Empty,
+            db.response.status_code = Empty,
         );
         let now = TxnAt::new(clock());
-        match run_once::<M, T>(conn, now, &body).instrument(span.clone()).await {
+        match run_once::<M, T>(conn, now, metrics, &body).instrument(span.clone()).await {
             Attempt::Done(result) => return result,
             Attempt::Retry(failure) => {
-                // The SQLSTATE of a failure to serialize, as the conventions name a database's.
-                span.record("error.type", "40001");
+                // By the name its statement's event gives it, and by its SQLSTATE, which is where
+                // the conventions put a database's own code.
+                span.record("error.type", ErrorType::SerializationFailure.name());
+                span.record("db.response.status_code", "40001");
                 span.record("otel.status_code", "error");
                 metrics.serialization_failure::<M>();
                 if attempt == ATTEMPTS_MAX {
@@ -171,6 +188,7 @@ pub(crate) async fn run<M: Mode, T>(
 async fn run_once<M: Mode, T>(
     conn: &mut Conn,
     now: TxnAt,
+    metrics: &Metrics,
     body: &impl AsyncFn(&mut M::Session<'_>) -> Result<T, Error>,
 ) -> Attempt<T> {
     let depth = transaction_depth(conn);
@@ -185,7 +203,7 @@ async fn run_once<M: Mode, T>(
 
     // In a block of its own, so that the session gives `conn` back before the end.
     let (result, standing) = {
-        let mut session = M::open(conn, now);
+        let mut session = M::open(conn, now, metrics);
         let result = body(&mut session).await;
         settle(&mut session).await;
         (result, session.standing())

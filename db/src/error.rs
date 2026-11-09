@@ -169,3 +169,32 @@ impl fmt::Display for Error {
 }
 
 impl std::error::Error for Error {}
+
+// `pub` in a module that is the crate's own, as the sealed `Session` gives it, and so names it.
+/// What a statement through [`crate::Run`] failed with, as its telemetry reads it, before the
+/// closure gets it as an [`Error`]: those three of its kinds that a statement can come to, and,
+/// where the server refused it only as the transaction was aborted before it, its own kind beside
+/// the first refusal's.
+#[derive(Debug)]
+pub enum Refusal {
+    /// The statement's own error, the server's or diesel's, the first refusal included.
+    Query(DieselError),
+
+    /// The server had aborted the transaction at a statement of `first`, before this one, which
+    /// failed with `own`: "current transaction is aborted", which diesel names no kind of, or what
+    /// failed on the socket.
+    Aborted { first: DatabaseErrorKind, own: DatabaseErrorKind },
+
+    /// As [`Error::RowCount`].
+    RowCount { expected: RangeInclusive<usize>, found: Found },
+}
+
+impl From<Refusal> for Error {
+    fn from(refusal: Refusal) -> Self {
+        match refusal {
+            Refusal::Query(error) => Self::Query(error),
+            Refusal::Aborted { first, own: _ } => Self::Aborted(first),
+            Refusal::RowCount { expected, found } => Self::RowCount { expected, found },
+        }
+    }
+}

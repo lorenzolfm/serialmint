@@ -30,6 +30,7 @@ pub mod types;
 pub mod testing;
 
 mod allows;
+mod call;
 mod conn;
 mod error;
 mod metrics;
