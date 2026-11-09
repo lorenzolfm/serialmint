@@ -7,7 +7,7 @@ use std::{
 };
 
 use db::{
-    Db, Error, WaitTimeout,
+    Db, Error, Found, WaitTimeout,
     prelude::*,
     schema::samples,
     testing::Database,
@@ -348,7 +348,7 @@ async fn a_stored_row_that_breaks_each_rule_is_an_error_on_read() {
         ($column:ident as $type:ty) => {
             decode_failure(
                 db.read(async |conn| {
-                    samples::table.select(samples::$column).load::<$type>(conn).await
+                    samples::table.select(samples::$column).load_one::<$type>(conn).await
                 })
                 .await,
             )
@@ -400,27 +400,49 @@ const THIRD_ROW_BROKEN: &str = r"
       ('01a1bb07-9a00-7e5f-8a6b-000000000003', '2026-11-08 12:00:00+00', 'a', '\x00', 1, 0, 1, 0,
        0, 0, TRUE, '0190a1b2-c3d4-7e5f-8a6b-7c8d9e0f1a2b')";
 
-/// `get_returned` reads two rows at most, so a write that returns many costs two of them. An update
-/// of a small table's rows returns them in the order they were stored, so the row that would fail
-/// to decode as a `PosInt` comes third: `TooManyRows`, and no decode error, says it went unread.
-/// The closure returns `Ok`, so the transaction settles the answer it left unread, and commits.
+/// Each `get_*` that has a count reads one row past it at most, so a write that returns many
+/// costs that many of them. An update of a small table's rows returns them in the order they were
+/// stored, so the row that would fail to decode as a `PosInt` comes third. With a count of one,
+/// each reads two: [`Error::RowCount`], and no decode error, says that the third went unread. With
+/// a count of two, the third is the one past it, and the read meets it. Each read past its count is
+/// a write that miscounted, so the transaction rolls back, though the closure returns `Ok`.
 #[tokio::test]
-async fn get_returned_reads_no_row_past_the_second() {
+async fn each_get_with_a_count_reads_no_row_past_the_one_after_it() {
     let (database, client) = setup().await.unwrap();
     client.batch_execute(THIRD_ROW_BROKEN).await.unwrap();
     let db = Db::build(database.url(), NonZeroUsize::MIN, CONNECTION_WAIT_MAX).unwrap();
     let seven = NonNegInt::try_from(7).unwrap();
 
-    let returned = db
+    let reads = std::cell::Cell::new(None);
+    let written = db
         .write(async |conn| {
-            let update = diesel::update(samples::table).set(samples::non_neg_int.eq(seven));
-            Ok(update.returning(samples::pos_int).get_returned::<PosInt>(conn).await)
+            let update = || {
+                let update = diesel::update(samples::table).set(samples::non_neg_int.eq(seven));
+                update.returning(samples::pos_int)
+            };
+            let one = update().get_one::<PosInt>(conn).await.map(|_| ());
+            let at_most_one = update().get_at_most_one::<PosInt>(conn).await.map(|_| ());
+            let exact = update().get_exact::<PosInt>(conn, 1).await.map(|_| ());
+            let at_most = update().get_at_most::<PosInt>(conn, 1).await.map(|_| ());
+            let third = update().get_at_most::<PosInt>(conn, 2).await.map(|_| ());
+            reads.set(Some((one, at_most_one, exact, at_most, third)));
+            Ok(())
         })
-        .await
-        .unwrap();
+        .await;
+    let (one, at_most_one, exact, at_most, third) = reads.into_inner().unwrap();
 
-    assert!(matches!(returned, Err(Error::TooManyRows)), "{returned:?}");
+    for read in [one, at_most_one, exact, at_most] {
+        let past = matches!(read, Err(Error::RowCount { found: Found::PastMax, .. }));
+        assert!(past, "{read:?}");
+    }
+    let (field, error) = decode_failure(third).unwrap();
+    assert_eq!(
+        (field.as_deref(), error.as_str()),
+        (Some("pos_int"), "a pos_int that is not positive")
+    );
+    let first = matches!(written, Err(Error::RowCount { found: Found::PastMax, .. }));
+    assert!(first, "{written:?}");
     let updated = "SELECT count(*) FROM samples WHERE non_neg_int = 7";
     let updated: i64 = client.query_one(updated, &[]).await.unwrap().get(0);
-    assert_eq!(updated, 3);
+    assert_eq!(updated, 0);
 }

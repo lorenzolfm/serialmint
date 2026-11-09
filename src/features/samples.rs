@@ -6,6 +6,8 @@
 //! is an outcome, `Ok`, returned before the first write, so the transaction that commits it wrote
 //! nothing. An `Err` is a failure of the database, and never a way to roll back.
 
+use std::num::{NonZeroU8, NonZeroU16, NonZeroU32};
+
 use db::{
     Db, Error,
     queries::samples::{self, NewSample, Sample},
@@ -25,14 +27,14 @@ pub async fn get(db: &Db, public_id: Uuidv7) -> Result<Option<Sample>, Error> {
 /// How many samples a page holds at most: from 1 to [`PageSize::MAX`], so that a read of a page is
 /// bounded whatever the client asks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PageSize(u8);
+pub struct PageSize(NonZeroU8);
 
 impl PageSize {
-    pub const MAX: Self = Self(100);
+    pub const MAX: Self = Self(NonZeroU8::new(100).expect("100 isn't zero"));
 
     #[must_use]
     pub const fn get(self) -> u8 {
-        self.0
+        self.0.get()
     }
 }
 
@@ -47,7 +49,7 @@ impl std::fmt::Display for PageSizeError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Zero => formatter.write_str("is zero"),
-            Self::AboveMax => write!(formatter, "is more than {}", PageSize::MAX.0),
+            Self::AboveMax => write!(formatter, "is more than {}", PageSize::MAX.get()),
         }
     }
 }
@@ -58,10 +60,8 @@ impl TryFrom<u32> for PageSize {
     type Error = PageSizeError;
 
     fn try_from(size: u32) -> Result<Self, Self::Error> {
-        if size == 0 {
-            return Err(PageSizeError::Zero);
-        }
-        match u8::try_from(size) {
+        let size = NonZeroU32::new(size).ok_or(PageSizeError::Zero)?;
+        match NonZeroU8::try_from(size) {
             Ok(size) if size <= Self::MAX.0 => Ok(Self(size)),
             _ => Err(PageSizeError::AboveMax),
         }
@@ -78,25 +78,12 @@ pub struct Page {
 
 /// Up to `size` samples, archived ones too, in the order of their public ids, after `after` or
 /// from the first. A page whose `next_after` is set has a next one, which starts after it.
-///
-/// It reads one sample more than `size`, which it doesn't give back, to say whether more come.
 pub async fn list(db: &Db, after: Option<Uuidv7>, size: PageSize) -> Result<Page, Error> {
-    // One more than the page, a count of rows and not an index, which says whether more come.
-    let limit = u16::from(size.get()) + 1;
-    let size = usize::from(size.get());
+    let size = NonZeroU16::from(size.0);
     db.read(async move |conn| {
-        let mut samples = samples::list_after_public_id(conn, after, limit).await?;
-
-        let next_after = if samples.len() > size {
-            samples.truncate(size);
-            // A page that has more is full, and so holds a sample, as its size is at least 1.
-            assert_eq!(samples.len(), size);
-            samples.last().map(|last| last.public_id)
-        } else {
-            None
-        };
-        assert!(samples.len() <= size, "{} samples", samples.len());
-        Ok(Page { samples, next_after })
+        let page = samples::list_after_public_id(conn, after, size).await?;
+        let next_after = page.more_after().map(|last| last.public_id);
+        Ok(Page { samples: page.into_rows(), next_after })
     })
     .await
 }

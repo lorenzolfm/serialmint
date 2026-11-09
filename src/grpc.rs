@@ -45,10 +45,9 @@ fn db_status(error: &db::Error) -> Status {
         // The change may have committed, so a request that makes one again may make it twice.
         db::Error::CommitUnknown(_) => Status::unknown("the change may or may not have been made"),
         // A statement that failed, or that touched other rows than it should: the server's own.
-        db::Error::Query(_)
-        | db::Error::Aborted(_)
-        | db::Error::TooManyRows
-        | db::Error::WrongRowCount { .. } => Status::internal("internal error"),
+        db::Error::Query(_) | db::Error::Aborted(_) | db::Error::RowCount { .. } => {
+            Status::internal("internal error")
+        },
     }
 }
 
@@ -83,6 +82,7 @@ pub async fn serve(
 
 #[cfg(test)]
 mod tests {
+    use db::Found;
     use deadpool::managed::TimeoutType;
     use diesel::result::{DatabaseErrorKind, Error as DieselError};
     use tonic::Code;
@@ -104,10 +104,9 @@ mod tests {
             (db::Error::Aborted(SerializationFailure), Code::Aborted),
             (db::Error::CommitUnknown(refused(UniqueViolation)), Code::Unknown),
             (db::Error::Query(refused(UniqueViolation)), Code::Internal),
-            (db::Error::Query(DieselError::NotFound), Code::Internal),
             (db::Error::Aborted(UniqueViolation), Code::Internal),
-            (db::Error::TooManyRows, Code::Internal),
-            (db::Error::WrongRowCount { expected: 1, affected: 2 }, Code::Internal),
+            (db::Error::RowCount { expected: 1..=1, found: Found::Exactly(0) }, Code::Internal),
+            (db::Error::RowCount { expected: 0..=1, found: Found::PastMax }, Code::Internal),
         ];
 
         for (error, code) in cases {

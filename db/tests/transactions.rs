@@ -16,13 +16,13 @@ use std::{
 };
 
 use db::{
-    ATTEMPTS_MAX, Db, Error, PoolError, ReadConn, WaitTimeout, WriteConn, prelude::*,
+    ATTEMPTS_MAX, Db, Error, Found, PoolError, ReadConn, WaitTimeout, WriteConn, prelude::*,
     testing::Database,
 };
 use deadpool::managed::TimeoutType;
 use diesel::{
     result::{DatabaseErrorKind, Error as DieselError},
-    sql_types::{Integer, Nullable, Text},
+    sql_types::{Bool, Integer, Nullable, Text},
 };
 use time::{OffsetDateTime, UtcOffset};
 use tokio::sync::{Barrier, Notify};
@@ -57,6 +57,13 @@ extern "SQL" {
     fn slow_fail_with(sqlstate: Nullable<Text>) -> Integer;
 
     fn pg_backend_pid() -> Integer;
+
+    /// Sets `setting_name` for the session where `is_local` is false: a commit keeps it, and a
+    /// rollback takes it back.
+    fn set_config(setting_name: Text, new_value: Text, is_local: Bool) -> Text;
+
+    /// `setting_name`, or null where the session has never had it and `missing_ok` is true.
+    fn current_setting(setting_name: Text, missing_ok: Bool) -> Nullable<Text>;
 }
 
 /// SQLSTATE 40001, the one a retry can get past.
@@ -144,7 +151,7 @@ fn is_serialization_failure(error: &Error) -> bool {
 }
 
 async fn fail(conn: &mut ReadConn<'_>, sqlstate: &str) -> Result<i32, Error> {
-    diesel::select(fail_with(sqlstate)).get_one(conn).await
+    diesel::select(fail_with(sqlstate)).load_one(conn).await
 }
 
 async fn insert(conn: &mut WriteConn<'_>, id: i32) -> Result<(), Error> {
@@ -241,7 +248,7 @@ impl OffCall {
                 }
 
                 let on_call: i64 =
-                    doctors::table.filter(doctors::on_call).count().get_one(conn).await?;
+                    doctors::table.filter(doctors::on_call).count().load_one(conn).await?;
                 if first {
                     pass(&after_read).await;
                 }
@@ -399,13 +406,13 @@ async fn any_other_failure_is_not_retried() {
     let own_read: Result<(), _> = db
         .read(async |_conn| {
             next(&own_reads);
-            Err(Error::WrongRowCount { expected: 1, affected: 0 })
+            Err(Error::RowCount { expected: 1..=1, found: Found::Exactly(0) })
         })
         .await;
     let own_write: Result<(), _> = db
         .write(async |_conn| {
             next(&own_writes);
-            Err(Error::WrongRowCount { expected: 1, affected: 0 })
+            Err(Error::RowCount { expected: 1..=1, found: Found::Exactly(0) })
         })
         .await;
 
@@ -418,7 +425,8 @@ async fn any_other_failure_is_not_retried() {
         assert!(unknown, "{failed:?}");
     }
     for own in [own_read, own_write] {
-        assert!(matches!(own, Err(Error::WrongRowCount { expected: 1, affected: 0 })), "{own:?}");
+        let own_error = matches!(own, Err(Error::RowCount { found: Found::Exactly(0), .. }));
+        assert!(own_error, "{own:?}");
     }
     let attempts = [reads, writes, own_reads, own_writes].map(AtomicU8::into_inner);
     assert_eq!(attempts, [1, 1, 1, 1]);
@@ -433,12 +441,55 @@ async fn a_write_that_returns_an_error_leaves_nothing_behind() {
     let written: Result<(), _> = db
         .write(async |conn| {
             insert(conn, 1).await?;
-            Err(Error::TooManyRows)
+            Err(Error::RowCount { expected: 1..=1, found: Found::PastMax })
         })
         .await;
 
-    assert!(matches!(written, Err(Error::TooManyRows)), "{written:?}");
+    let own_error = matches!(written, Err(Error::RowCount { found: Found::PastMax, .. }));
+    assert!(own_error, "{written:?}");
     assert_eq!(item_ids(&client).await.unwrap(), [0_i32; 0]);
+}
+
+/// What a read read holds only once it has committed, so a read commits whatever its closure
+/// returns, an error too, and a write rolls back on one. A read writes nothing to tell the two
+/// apart by, but a setting of the session, which a commit keeps and a rollback takes back, does.
+/// One connection, so the read after each is on the session that set it.
+#[tokio::test]
+async fn a_read_that_returns_an_error_commits_and_a_write_rolls_back() {
+    let (database, _client) = setup().await.unwrap();
+    let db = db_of(&database, ONE).unwrap();
+    let own_error = || Error::RowCount { expected: 1..=1, found: Found::Exactly(0) };
+
+    let read: Result<(), _> = db
+        .read(async |conn| {
+            let set = set_config("scaffold.read", "set", false);
+            diesel::select(set).load_one::<String>(conn).await?;
+            Err(own_error())
+        })
+        .await;
+    let written: Result<(), _> = db
+        .write(async |conn| {
+            let set = set_config("scaffold.write", "set", false);
+            diesel::select(set).load_one::<String>(conn).await?;
+            Err(own_error())
+        })
+        .await;
+    let settings = db
+        .read(async |conn| {
+            let setting = |name| diesel::select(current_setting(name, true));
+            let read = setting("scaffold.read").load_one::<Option<String>>(conn).await?;
+            let written = setting("scaffold.write").load_one::<Option<String>>(conn).await?;
+            Ok((read, written))
+        })
+        .await
+        .unwrap();
+
+    for own in [read, written] {
+        assert!(matches!(own, Err(Error::RowCount { found: Found::Exactly(0), .. })), "{own:?}");
+    }
+    let (read, written) = settings;
+    assert_eq!(read.as_deref(), Some("set"));
+    assert_ne!(written.as_deref(), Some("set"), "{written:?}");
 }
 
 /// The statement failed, the closure went on, and returned `Ok`. The server had already given up
@@ -495,7 +546,7 @@ async fn a_statement_after_a_refused_one_fails_with_that_refusal() {
                 )))
             );
             assert!(taken, "{inserted:?}");
-            items::table.select(items::id).filter(items::id.eq(1)).get_one::<i32>(conn).await
+            items::table.select(items::id).filter(items::id.eq(1)).load_one::<i32>(conn).await
         })
         .await;
 
@@ -531,7 +582,7 @@ async fn a_swallowed_serialization_failure_is_retried_whatever_the_closure_retur
                 if returns_ok {
                     Ok(())
                 } else {
-                    Err(Error::WrongRowCount { expected: 1, affected: 0 })
+                    Err(Error::RowCount { expected: 1..=1, found: Found::Exactly(0) })
                 }
             })
             .await;
@@ -570,7 +621,7 @@ async fn a_swallowed_serialization_failure_that_keeps_coming_is_what_the_write_f
                 match after {
                     After::ReturnsOk => Ok(()),
                     After::ReturnsItsOwnError => {
-                        Err(Error::WrongRowCount { expected: 1, affected: 0 })
+                        Err(Error::RowCount { expected: 1..=1, found: Found::Exactly(0) })
                     },
                     After::RunsAnotherStatement => {
                         let refused = insert(conn, 1).await;
@@ -629,9 +680,9 @@ async fn now_is_one_time_for_each_attempt_and_a_new_one_for_the_next() {
     let (stored, found) = db
         .read(async |conn| {
             let stored: Vec<Option<OffsetDateTime>> =
-                items::table.select(items::at).order(items::id).load(conn).await?;
+                items::table.select(items::at).order(items::id).load_exact(conn, 2).await?;
             let found: i64 =
-                items::table.filter(items::at.eq(committed)).count().get_one(conn).await?;
+                items::table.filter(items::at.eq(committed)).count().load_one(conn).await?;
             Ok((stored, found))
         })
         .await
@@ -656,108 +707,90 @@ async fn now_is_one_time_for_each_attempt_and_a_new_one_for_the_next() {
     assert_eq!(found, 2);
 }
 
-/// None, one and two rows, through `get_one` and then `optional`.
+/// The server ran the statement, so the transaction goes on, and the statements after it run. But
+/// what the write did is other than its query said, so the transaction rolls back however the
+/// closure ends, and with the first miscount, where it returned `Ok`.
 #[tokio::test]
-async fn get_one_takes_one_row_and_no_other_number() {
+async fn a_write_that_miscounts_rolls_back_whatever_the_closure_returns() {
     let (database, client) = setup().await.unwrap();
-    client.batch_execute("INSERT INTO items (id) VALUES (1), (2)").await.unwrap();
     let db = db_of(&database, ONE).unwrap();
 
-    let (none, one, two) = db
-        .read(async |conn| {
-            let ids = || items::table.select(items::id);
-            let none = ids().filter(items::id.eq(3)).get_one::<i32>(conn).await;
-            let one = ids().filter(items::id.eq(1)).get_one::<i32>(conn).await;
-            let two = ids().get_one::<i32>(conn).await;
-            Ok((none, one, two))
-        })
-        .await
-        .unwrap();
-
-    assert!(matches!(none, Err(Error::Query(DieselError::NotFound))), "{none:?}");
-    assert!(matches!(none.optional(), Ok(None)));
-    assert!(matches!(one, Ok(1)), "{one:?}");
-    assert!(matches!(one.optional(), Ok(Some(1))));
-    assert!(matches!(two, Err(Error::TooManyRows)), "{two:?}");
-    assert!(matches!(two.optional(), Err(Error::TooManyRows)));
-}
-
-/// Three rows match, and the server makes two: the third would fail if it were made.
-#[tokio::test]
-async fn get_one_reads_two_rows_at_most() {
-    let (database, client) = setup().await.unwrap();
-    client
-        .batch_execute("CREATE SEQUENCE made; INSERT INTO items (id) VALUES (1), (2), (3)")
-        .await
-        .unwrap();
-    let db = db_of(&database, ONE).unwrap();
-
-    // `nextval` counts the rows that the server makes, in whatever order it scans them. In a
-    // write, as a transaction that only reads can't take one.
-    let row = "CASE WHEN nextval('made') > 2 THEN fail_with('P0001') ELSE id END";
-    let read = db
+    let written = db
         .write(async |conn| {
-            #[expect(clippy::disallowed_methods, reason = "one column, a CASE diesel can't write")]
-            let ids = items::table.select(diesel::dsl::sql::<Integer>(row));
-            ids.get_one::<i32>(conn).await
+            insert(conn, 1).await?;
+            let now = conn.now();
+            let clear = || diesel::update(items::table).set(items::at.eq(now));
+            let first = clear().execute_exact(conn, 2).await;
+            assert!(matches!(first, Err(Error::RowCount { .. })), "{first:?}");
+            clear().execute_exact(conn, 1).await?;
+            let second = clear().execute_cmd(conn).await;
+            assert!(matches!(second, Err(Error::RowCount { .. })), "{second:?}");
+            Ok(())
         })
         .await;
 
-    assert!(matches!(read, Err(Error::TooManyRows)), "{read:?}");
+    let first = matches!(
+        written,
+        Err(Error::RowCount { ref expected, found: Found::Exactly(1) }) if *expected == (2..=2)
+    );
+    assert!(first, "{written:?}");
+    assert_eq!(item_ids(&client).await.unwrap(), [0_i32; 0]);
 }
 
-/// None, one and two rows back, through `get_returned` and then `optional`, from each kind of
-/// write. The closure returns `Ok`, so what each wrote commits.
+/// A read has nothing to roll back, so one that miscounts, in a write too, leaves the closure to
+/// decide. Here it goes on to commit.
 #[tokio::test]
-async fn get_returned_takes_one_row_and_no_other_number() {
-    let (database, client) = setup().await.unwrap();
-    client.batch_execute("INSERT INTO items (id) VALUES (1)").await.unwrap();
-    let db = db_of(&database, ONE).unwrap();
-
-    let (none, one, two) = db
-        .write(async |conn| {
-            let gone = diesel::delete(items::table.filter(items::id.eq(3)));
-            let none = gone.returning(items::id).get_returned::<i32>(conn).await;
-            let made = diesel::insert_into(items::table).values(items::id.eq(2));
-            let one = made.returning(items::id).get_returned::<i32>(conn).await;
-            let now = conn.now();
-            let touched = diesel::update(items::table).set(items::at.eq(now));
-            let two = touched.returning(items::id).get_returned::<i32>(conn).await;
-            Ok((none, one, two))
-        })
-        .await
-        .unwrap();
-
-    assert!(matches!(none, Err(Error::Query(DieselError::NotFound))), "{none:?}");
-    assert!(matches!(none.optional(), Ok(None)));
-    assert!(matches!(one, Ok(2)), "{one:?}");
-    assert!(matches!(one.optional(), Ok(Some(2))));
-    assert!(matches!(two, Err(Error::TooManyRows)), "{two:?}");
-    assert!(matches!(two.optional(), Err(Error::TooManyRows)));
-    assert_eq!(item_ids(&client).await.unwrap(), [1, 2]);
-}
-
-/// The server ran the statement, so the transaction goes on, and the closure decides. Here it goes
-/// on to commit.
-#[tokio::test]
-async fn a_row_count_that_disagrees_is_an_error_that_leaves_the_transaction_alive() {
+async fn a_read_that_miscounts_in_a_write_leaves_the_transaction_alive() {
     let (database, client) = setup().await.unwrap();
     let db = db_of(&database, ONE).unwrap();
 
     let disagreed = db
         .write(async |conn| {
             insert(conn, 1).await?;
-            let now = conn.now();
-            let clear = || diesel::update(items::table).set(items::at.eq(now));
-            let disagreed = clear().execute_exact(conn, 2).await;
-            clear().execute_exact(conn, 1).await?;
+            let disagreed = items::table.select(items::id).load_exact::<i32>(conn, 2).await;
             Ok(disagreed)
         })
         .await
         .unwrap();
 
-    let expected = matches!(disagreed, Err(Error::WrongRowCount { expected: 2, affected: 1 }));
+    let expected = matches!(
+        disagreed,
+        Err(Error::RowCount { ref expected, found: Found::Exactly(1) }) if *expected == (2..=2)
+    );
     assert!(expected, "{disagreed:?}");
+    assert_eq!(item_ids(&client).await.unwrap(), [1]);
+}
+
+/// A refusal after a miscount is the server's own reason for aborting the transaction, and a
+/// failure to serialize is one that a retry gets past, so the write runs again.
+#[tokio::test]
+async fn a_serialization_failure_after_a_miscount_is_retried() {
+    let (database, client) = setup().await.unwrap();
+    let db = db_of(&database, ONE).unwrap();
+    let attempts = AtomicU8::new(0);
+
+    let written = db
+        .write(async |conn| {
+            let attempt = next(&attempts);
+            if attempt > ATTEMPTS_MAX {
+                return Err(past_the_last_attempt());
+            }
+            if attempt > 1 {
+                return insert(conn, 1).await;
+            }
+
+            let now = conn.now();
+            let none = diesel::update(items::table).set(items::at.eq(now));
+            let miscounted = none.execute_one(conn).await;
+            assert!(matches!(miscounted, Err(Error::RowCount { .. })), "{miscounted:?}");
+            let failed = fail(conn, SERIALIZATION_FAILURE).await;
+            assert!(failed.as_ref().is_err_and(is_serialization_failure), "{failed:?}");
+            Ok(())
+        })
+        .await;
+
+    assert!(written.is_ok(), "{written:?}");
+    assert_eq!(attempts.into_inner(), 2);
     assert_eq!(item_ids(&client).await.unwrap(), [1]);
 }
 
@@ -774,7 +807,7 @@ async fn a_row_that_does_not_decode_leaves_the_transaction_alive() {
             insert(conn, 1).await?;
             #[expect(clippy::disallowed_methods, reason = "one column, a NULL of type int")]
             let null = diesel::dsl::sql::<Integer>("NULL::int");
-            let undecodable = diesel::select(null).get_one::<i32>(conn).await;
+            let undecodable = diesel::select(null).load_one::<i32>(conn).await;
             Ok(undecodable)
         })
         .await
@@ -801,7 +834,8 @@ async fn a_refusal_after_a_row_that_does_not_decode_commits_nothing_and_fails() 
             // In the order they were inserted, as a scan of a table this small reads them.
             let row = "CASE WHEN id = 1 THEN NULL ELSE fail_with('P0001') END";
             #[expect(clippy::disallowed_methods, reason = "one column, a CASE diesel can't write")]
-            let rows = numbers::table.select(diesel::dsl::sql::<Integer>(row)).load::<i32>(conn);
+            let rows =
+                numbers::table.select(diesel::dsl::sql::<Integer>(row)).load_exact::<i32>(conn, 2);
             let rows = rows.await;
             let decode = matches!(rows, Err(Error::Query(DieselError::DeserializationError(_))));
             assert!(decode, "{rows:?}");
@@ -834,8 +868,8 @@ async fn drop_a_slow_statement(
 ) -> Result<(), Error> {
     db.write(async |conn| {
         insert(conn, 1).await?;
-        let pid: i32 = diesel::select(pg_backend_pid()).get_one(conn).await?;
-        let slow = diesel::select(slow_fail_with(sqlstate)).get_one::<i32>(conn);
+        let pid: i32 = diesel::select(pg_backend_pid()).load_one(conn).await?;
+        let slow = diesel::select(slow_fail_with(sqlstate)).load_one::<i32>(conn);
         // A failure of the test's own, as `past_the_last_attempt` is, which nothing retries.
         let failed = |message: String| Error::Query(DieselError::QueryBuilderError(message.into()));
         tokio::select! {
@@ -1038,7 +1072,7 @@ async fn a_connection_that_dies_in_a_transaction_is_not_retried_on() {
     let written = db
         .write(async |conn| {
             next(&attempts);
-            let pid: i32 = diesel::select(pg_backend_pid()).get_one(conn).await?;
+            let pid: i32 = diesel::select(pg_backend_pid()).load_one(conn).await?;
             killed.lock().unwrap().push(pid);
 
             let failed = fail(conn, SERIALIZATION_FAILURE).await;
@@ -1048,7 +1082,8 @@ async fn a_connection_that_dies_in_a_transaction_is_not_retried_on() {
             failed
         })
         .await;
-    let next_pid = db.read(async |conn| diesel::select(pg_backend_pid()).get_one(conn).await).await;
+    let next_pid =
+        db.read(async |conn| diesel::select(pg_backend_pid()).load_one(conn).await).await;
 
     assert!(written.as_ref().is_err_and(is_serialization_failure), "{written:?}");
     assert_eq!(attempts.into_inner(), 1);

@@ -2,6 +2,30 @@
 //! what it looks up. Each takes a [`crate::ReadConn`] or a [`crate::WriteConn`], so it runs inside
 //! the caller's transaction.
 //!
+//! # A query says how many rows it takes
+//!
+//! Each says how many rows it reads, returns or touches, by the method of [`crate::Run`] that runs
+//! it, so a `WHERE` that matches other rows fails where it runs, and a write that does can't
+//! commit:
+//!
+//! - A lookup by a unique key is [`crate::Run::load_at_most_one`], and one of a row that the caller
+//!   knows is there, such as one it read earlier in the transaction, [`crate::Run::load_one`].
+//! - A read of a known number of rows, such as one for each id a caller holds, is
+//!   [`crate::Run::load_exact`], and one with a bound but no known count
+//!   [`crate::Run::load_at_most`].
+//! - A page is [`crate::Run::load_page`], which orders its rows: its query matches more than the
+//!   page holds whenever there is a next one, so it gives back whether there is, and checks no
+//!   count.
+//! - A write that gives back what it wrote is the `get_*` of its count, such as
+//!   [`crate::Run::get_one`] for an insert of one row, and one that doesn't the `execute_*`.
+//! - [`crate::Run::execute_any`] checks nothing, for a sweep that has no bound, such as a delete of
+//!   what expired. A write that has a bound says so, with [`crate::Run::execute_at_most`]. No
+//!   `get_*` reads every row back, so a sweep that wants its rows takes them in batches, with
+//!   [`crate::Run::get_at_most`] over a `WHERE id IN (SELECT ... LIMIT n)`.
+//!
+//! Zero rows where one is taken is an error like any other count, so where none is an outcome, the
+//! query says so with an `_at_most_one` and gives an `Option`.
+//!
 //! # A query is shaped by its caller
 //!
 //! A query selects what its caller reads, and nothing more. Less crosses the wire and less is
@@ -32,11 +56,11 @@
 //! }
 //!
 //! async fn body(conn: &mut db::ReadConn<'_>, id: i32) -> Result<Body, db::Error> {
-//!     notes::table.find(id).select(Body::as_select()).get_one(conn).await
+//!     notes::table.find(id).select(Body::as_select()).load_one(conn).await
 //! }
 //!
 //! async fn count(conn: &mut db::ReadConn<'_>, author: String) -> Result<i64, db::Error> {
-//!     notes::table.filter(notes::author.eq(author)).count().get_one(conn).await
+//!     notes::table.filter(notes::author.eq(author)).count().load_one(conn).await
 //! }
 //! ```
 //!
@@ -66,7 +90,7 @@
 //! # }
 //! #
 //! async fn note(conn: &mut db::ReadConn<'_>, id: i32) -> Result<Note, db::Error> {
-//!     notes::table.find(id).get_one(conn).await
+//!     notes::table.find(id).load_one(conn).await
 //! }
 //! ```
 //!
@@ -90,7 +114,7 @@
 //! # }
 //! #
 //! async fn notes(conn: &mut db::ReadConn<'_>) -> Result<Vec<Note>, db::Error> {
-//!     notes::table.select((notes::id, notes::body)).load(conn).await
+//!     notes::table.select((notes::id, notes::body)).load_at_most(conn, 100).await
 //! }
 //! ```
 //!
@@ -115,7 +139,7 @@
 //! #
 //! async fn create(conn: &mut db::WriteConn<'_>, body: String) -> Result<Note, db::Error> {
 //!     let insert = diesel::insert_into(notes::table).values(notes::body.eq(body));
-//!     insert.returning((notes::id, notes::body)).get_returned(conn).await
+//!     insert.returning((notes::id, notes::body)).get_one(conn).await
 //! }
 //! ```
 //!
@@ -140,16 +164,16 @@
 //! # }
 //! #
 //! async fn note(conn: &mut db::ReadConn<'_>, id: i32) -> Result<Note, db::Error> {
-//!     notes::table.find(id).select(Note::as_select()).get_one(conn).await
+//!     notes::table.find(id).select(Note::as_select()).load_one(conn).await
 //! }
 //!
 //! async fn notes(conn: &mut db::ReadConn<'_>) -> Result<Vec<Note>, db::Error> {
-//!     notes::table.select(Note::as_select()).load(conn).await
+//!     notes::table.select(Note::as_select()).load_at_most(conn, 100).await
 //! }
 //!
 //! async fn create(conn: &mut db::WriteConn<'_>, body: String) -> Result<Note, db::Error> {
 //!     let insert = diesel::insert_into(notes::table).values(notes::body.eq(body));
-//!     insert.returning(Note::as_returning()).get_returned(conn).await
+//!     insert.returning(Note::as_returning()).get_one(conn).await
 //! }
 //! ```
 //!

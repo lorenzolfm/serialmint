@@ -1,10 +1,10 @@
 //! What `queries::samples` holds on its own: the id that an archive target gives is its row's, the
-//! bound and the order of `list_after_public_id`, which the feature's pages ask one more of, and
+//! bound, the order and the next page of `list_after_public_id`, and
 //! the guard of `archive_by_id`, which the feature can't reach, as it archives only a sample that
 //! it read as not archived.
 
 use std::{
-    num::NonZeroUsize,
+    num::{NonZeroU16, NonZeroUsize},
     sync::{
         Arc,
         atomic::{AtomicI64, Ordering},
@@ -13,7 +13,7 @@ use std::{
 };
 
 use db::{
-    Db, Error, WaitTimeout,
+    Db, Error, Found, WaitTimeout,
     prelude::*,
     queries::samples::{self, NewSample, Sample},
     schema,
@@ -22,7 +22,6 @@ use db::{
         PosSmallint, Tautology, Uuidv7,
     },
 };
-use diesel::result::Error as DieselError;
 use time::OffsetDateTime;
 use tokio_postgres::NoTls;
 use uuid::Uuid;
@@ -106,16 +105,16 @@ async fn an_archive_target_holds_its_row_s_id_and_that_id_finds_it() {
     for (id, sample) in ids.into_iter().zip(&created) {
         let found = db.read(async |conn| {
             let find = schema::samples::table.find(id).select(schema::samples::public_id);
-            find.load::<Uuidv7>(conn).await
+            find.load_one::<Uuidv7>(conn).await
         });
-        assert_eq!(found.await.unwrap(), [sample.public_id]);
+        assert_eq!(found.await.unwrap(), sample.public_id);
     }
 }
 
-/// Archived ones too, in the order of their public ids, after `after` or from the first, and no
-/// more than `limit`.
+/// Archived ones too, in the order of their public ids, after `after` or from the first, no more
+/// than `size`, and the last where more come after it.
 #[tokio::test]
-async fn lists_at_most_its_limit_in_the_order_of_public_ids_after_the_one_given() {
+async fn lists_at_most_its_size_in_the_order_of_public_ids_after_the_one_given() {
     let (_database, db) = setup().await.unwrap();
     let mut created = Vec::new();
     for text in ["a", "b", "c", "d"] {
@@ -126,18 +125,22 @@ async fn lists_at_most_its_limit_in_the_order_of_public_ids_after_the_one_given(
     let mut by_public_id = created.clone();
     by_public_id.sort_by_key(|sample| sample.public_id);
     assert_eq!(by_public_id, created);
-    let list = async |after, limit| {
-        let list = db.read(async |conn| samples::list_after_public_id(conn, after, limit).await);
-        list.await.unwrap()
+    let list = async |after, size| {
+        let size = NonZeroU16::new(size).unwrap();
+        let list = db.read(async |conn| samples::list_after_public_id(conn, after, size).await);
+        let page = list.await.unwrap();
+        let more_after = page.more_after().map(|last| last.public_id);
+        (page.into_rows(), more_after)
     };
+    let ids = |samples: &[Sample]| samples.to_vec();
 
-    assert_eq!(list(None, 0).await, []);
-    assert_eq!(list(None, 3).await, created[..3]);
-    assert_eq!(list(None, 4).await, created);
-    assert_eq!(list(None, u16::MAX).await, created);
-    assert_eq!(list(Some(created[0].public_id), 2).await, created[1..3]);
-    assert_eq!(list(Some(created[1].public_id), 5).await, created[2..]);
-    assert_eq!(list(Some(created[3].public_id), 5).await, []);
+    assert_eq!(list(None, 3).await, (ids(&created[..3]), Some(created[2].public_id)));
+    assert_eq!(list(None, 4).await, (ids(&created), None));
+    assert_eq!(list(None, u16::MAX).await, (ids(&created), None));
+    let after_first = list(Some(created[0].public_id), 2).await;
+    assert_eq!(after_first, (ids(&created[1..3]), Some(created[2].public_id)));
+    assert_eq!(list(Some(created[1].public_id), 5).await, (ids(&created[2..]), None));
+    assert_eq!(list(Some(created[3].public_id), 5).await, (vec![], None));
 }
 
 /// The second archive, at a later time, touches no row, and the sample keeps the time of the first.
@@ -149,7 +152,8 @@ async fn archive_by_id_leaves_an_archived_sample_s_time_as_it_was() {
     let archived = archive(&db, sample.public_id).await.unwrap().unwrap();
     let again = archive(&db, sample.public_id).await;
 
-    assert!(matches!(again, Err(Error::Query(DieselError::NotFound))), "{again:?}");
+    let none = matches!(again, Err(Error::RowCount { found: Found::Exactly(0), .. }));
+    assert!(none, "{again:?}");
     let found = db.read(async |conn| samples::find_by_public_id(conn, sample.public_id).await);
     assert_eq!(found.await.unwrap(), Some(archived));
 }

@@ -52,8 +52,8 @@ use tokio_postgres::config::{ChannelBinding, SslMode};
 
 use crate::error::BuildFailure;
 pub use crate::{
-    conn::{ReadConn, Run, TxnAt, WriteConn},
-    error::{BuildError, Error, Optional, PoolError},
+    conn::{Page, ReadConn, Run, TxnAt, WriteConn},
+    error::{BuildError, Error, Found, PoolError},
     tx::{ATTEMPTS_MAX, Clock},
 };
 
@@ -219,7 +219,7 @@ impl Db {
     ///     let body = body.to_owned();
     ///     db.write(async move |conn| {
     ///         let rename = diesel::update(notes::table.find(id)).set(notes::body.eq(&body));
-    ///         rename.execute_exact(conn, 1).await
+    ///         rename.execute_one(conn).await
     ///     })
     ///     .await
     /// }

@@ -8,7 +8,12 @@ use diesel::{QueryableByName, sql_types::Text};
 use diesel_async::RunQueryDsl as _;
 use tokio_postgres::NoTls;
 
-use crate::{Db, Error, ReadConn, WaitTimeout, WriteConn, conn::sealed::Session, testing};
+use crate::{
+    Db, Error, Found, ReadConn, WaitTimeout, WriteConn,
+    conn::sealed::{Session, Standing},
+    prelude::*,
+    testing,
+};
 
 /// A row of `SHOW ALL`, as `SHOW` of one setting names its column after the setting.
 #[derive(QueryableByName)]
@@ -105,4 +110,43 @@ async fn every_connection_limits_its_statements_lock_waits_idling_and_transactio
 
     assert_eq!(read.unwrap(), ["5s", "2s", "1s", "10s"]);
     assert_eq!(write.unwrap(), ["5s", "2s", "1s", "10s"]);
+}
+
+diesel::table! {
+    marks (id) {
+        id -> Int4,
+    }
+}
+
+/// A write's rows read to their end settle its statement, and a `get_*` that stops one row past its
+/// count leaves the rest unread, and the transaction miscounted, which rolls it back.
+#[tokio::test]
+async fn rows_back_read_to_their_end_settle_the_write_and_rows_left_unread_miscount_it() {
+    let (database, db) = read_committed_db().await;
+    let (client, connection) = tokio_postgres::connect(database.url(), NoTls).await.unwrap();
+    tokio::spawn(connection);
+    client.batch_execute("CREATE TABLE marks (id INT PRIMARY KEY)").await.unwrap();
+
+    let standings = std::cell::Cell::new(None);
+    let written = db
+        .write(async |conn: &mut WriteConn<'_>| {
+            let made = diesel::insert_into(marks::table)
+                .values(vec![marks::id.eq(1), marks::id.eq(2)])
+                .returning(marks::id);
+            made.get_exact::<i32>(conn, 2).await?;
+            let all = conn.standing();
+            let gone = diesel::delete(marks::table.filter(marks::id.eq(3))).returning(marks::id);
+            assert_eq!(gone.get_at_most_one::<i32>(conn).await?, None);
+            let none = conn.standing();
+            let touched = diesel::update(marks::table).set(marks::id.eq(marks::id + 10));
+            let past = touched.returning(marks::id).get_one::<i32>(conn).await;
+            assert!(matches!(past, Err(Error::RowCount { .. })), "{past:?}");
+            standings.set(Some([all, none, conn.standing()]));
+            Ok(())
+        })
+        .await;
+
+    let past = Standing::Miscounted { least: 1, most: 1, found: Found::PastMax };
+    assert_eq!(standings.into_inner(), Some([Standing::Alive, Standing::Alive, past]));
+    assert!(matches!(written, Err(Error::RowCount { found: Found::PastMax, .. })), "{written:?}");
 }

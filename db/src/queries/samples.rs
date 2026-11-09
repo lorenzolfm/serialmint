@@ -3,10 +3,12 @@
 //! stays in the server: only [`ArchiveTarget`] holds it, between the read and the write of one
 //! transaction.
 
+use std::num::NonZeroU16;
+
 use time::OffsetDateTime;
 
 use crate::{
-    Error, ReadConn, TxnAt, WriteConn,
+    Error, Page, ReadConn, TxnAt, WriteConn,
     prelude::*,
     schema::samples,
     types::{
@@ -69,7 +71,7 @@ pub async fn create(conn: &mut WriteConn<'_>, sample: &NewSample) -> Result<Samp
         samples::tautology.eq(sample.tautology),
         samples::uuidv7.eq(sample.uuidv7),
     ));
-    let stored: Sample = insert.returning(Sample::as_returning()).get_returned(conn).await?;
+    let stored: Sample = insert.returning(Sample::as_returning()).get_one(conn).await?;
     // No domain changes the value it takes, and the table has no default or trigger, so the row
     // holds what was written. A difference is a bug here, in a domain or in a type's `ToSql`.
     let written =
@@ -84,34 +86,29 @@ pub async fn find_by_public_id(
     public_id: Uuidv7,
 ) -> Result<Option<Sample>, Error> {
     let find = samples::table.filter(samples::public_id.eq(public_id)).select(Sample::as_select());
-    let found: Option<Sample> = find.get_one(conn).await.optional()?;
+    let found: Option<Sample> = find.load_at_most_one(conn).await?;
     if let Some(sample) = &found {
         assert_eq!(sample.public_id, public_id);
     }
     Ok(found)
 }
 
-/// Up to `limit` samples, archived or not, in the order of their public ids: those after `after`,
-/// or from the first. A version 7 starts with its time, so that is the order they were made in, to
-/// the millisecond. A `u16`, so that the read is bounded whatever the caller asks.
-///
-/// A `LIMIT` of its own, and not a check of the count: the query matches more than `limit`
-/// whenever a page has a next one. #39 adds the methods that check a count.
+/// A page of up to `size` samples, archived or not, in the order of their public ids: those after
+/// `after`, or from the first. A version 7 starts with its time, so that is the order they were
+/// made in, to the millisecond. A `NonZeroU16`, so that the read is bounded whatever the caller
+/// asks.
 pub async fn list_after_public_id(
     conn: &mut ReadConn<'_>,
     after: Option<Uuidv7>,
-    limit: u16,
-) -> Result<Vec<Sample>, Error> {
-    let mut list = samples::table
-        .select(Sample::as_select())
-        .order(samples::public_id)
-        .limit(i64::from(limit))
-        .into_boxed();
+    size: NonZeroU16,
+) -> Result<Page<Sample>, Error> {
+    let mut list =
+        samples::table.select(Sample::as_select()).order(samples::public_id).into_boxed();
     if let Some(after) = after {
         list = list.filter(samples::public_id.gt(after));
     }
-    let samples: Vec<Sample> = list.load(conn).await?;
-    assert!(samples.len() <= usize::from(limit), "{} rows", samples.len());
+    let page: Page<Sample> = list.load_page(conn, size).await?;
+    let samples = page.rows();
     // What keyset paging rests on: a page whose rows were out of order, or not all after `after`,
     // would make the next page skip or repeat samples.
     for pair in samples.windows(2) {
@@ -123,11 +120,11 @@ pub async fn list_after_public_id(
         );
     }
     if let Some(after) = after {
-        for sample in &samples {
+        for sample in samples {
             assert!(sample.public_id > after, "{} after {}", *sample.public_id, *after);
         }
     }
-    Ok(samples)
+    Ok(page)
 }
 
 /// What archiving a sample reads first: the row's id, to archive it by, and whether it is archived
@@ -149,22 +146,22 @@ pub async fn find_archive_target_by_public_id(
 ) -> Result<Option<ArchiveTarget>, Error> {
     let find =
         samples::table.filter(samples::public_id.eq(public_id)).select(ArchiveTarget::as_select());
-    find.get_one(conn).await.optional()
+    find.load_at_most_one(conn).await
 }
 
 /// Archives the sample of `id` at the transaction's time, and gives it back as stored.
 ///
 /// The update is guarded by `archived_at IS NULL`, so it never moves the time of a sample that is
-/// archived already: that sample is no row, and so `NotFound`. A caller reads the [`ArchiveTarget`]
-/// first, in the same transaction, and archives only a sample that isn't. Another transaction that
-/// archives it in between fails this one to serialize, which runs it again from that read. So the
-/// `NotFound` can't happen to such a caller, and is an error and not an outcome.
+/// archived already: that sample is no row, and so [`Error::RowCount`]. A caller reads the
+/// [`ArchiveTarget`] first, in the same transaction, and archives only a sample that isn't. Another
+/// transaction that archives it in between fails this one to serialize, which runs it again from
+/// that read. So the error can't happen to such a caller, and is an error and not an outcome.
 pub async fn archive_by_id(conn: &mut WriteConn<'_>, id: SampleId) -> Result<Sample, Error> {
     let now = conn.now();
     let unarchived =
         samples::table.filter(samples::id.eq(id)).filter(samples::archived_at.is_null());
     let update = diesel::update(unarchived).set(samples::archived_at.eq(now));
-    let sample: Sample = update.returning(Sample::as_returning()).get_returned(conn).await?;
+    let sample: Sample = update.returning(Sample::as_returning()).get_one(conn).await?;
     assert_eq!(sample.archived_at, Some(now.get()));
     Ok(sample)
 }

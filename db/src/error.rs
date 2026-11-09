@@ -1,4 +1,4 @@
-use std::fmt;
+use std::{fmt, ops::RangeInclusive};
 
 use diesel::result::{DatabaseErrorKind, Error as DieselError};
 
@@ -48,17 +48,18 @@ pub enum Error {
     /// No connection to run the transaction on.
     Pool(PoolError),
 
-    /// What a statement, or the transaction around it, failed with. `NotFound` when
-    /// [`crate::Run::get_one`] found no row, or [`crate::Run::get_returned`] was given none back.
+    /// What a statement, or the transaction around it, failed with.
     Query(DieselError),
 
-    /// [`crate::Run::get_one`] found more than one row, or [`crate::Run::get_returned`] was given
-    /// more than one back, where each takes one. `get_one` reads no more than two, so this can't
-    /// say how many there were.
-    TooManyRows,
-
-    /// [`crate::Run::execute_exact`] touched `affected` rows, where it expected `expected`.
-    WrongRowCount { expected: usize, affected: usize },
+    /// A statement read, returned or touched a number of rows outside `expected`, the counts that
+    /// the method of [`crate::Run`] it ran through takes.
+    ///
+    /// A write's, from an `execute_*` or a `get_*`, leaves the transaction unable to commit, as
+    /// what the statement did is other than its query said: it rolls back whatever the closure
+    /// returns, and with this error, the first such, where the closure went on and returned `Ok`.
+    /// A read's leaves the transaction as it is, as a read has nothing to roll back, and the
+    /// closure decides.
+    RowCount { expected: RangeInclusive<usize>, found: Found },
 
     /// A statement failed with this kind, and the closure went on as if it hadn't. The server had
     /// aborted the transaction at that statement, so nothing was left to commit. The closure ran
@@ -107,19 +108,15 @@ impl SerializationFailure {
     }
 }
 
-/// `None` in place of a missing row, so that a lookup can tell "not there" from a failure.
-pub trait Optional<T> {
-    fn optional(self) -> Result<Option<T>, Error>;
-}
-
-impl<T> Optional<T> for Result<T, Error> {
-    fn optional(self) -> Result<Option<T>, Error> {
-        match self {
-            Ok(value) => Ok(Some(value)),
-            Err(Error::Query(DieselError::NotFound)) => Ok(None),
-            Err(error) => Err(error),
-        }
-    }
+/// How many rows a statement came to, as far as [`crate::Run`] read them. A read stops one row past
+/// the most that its method takes, so it can tell only that there were more than that.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Found {
+    /// This many, all of them.
+    Exactly(usize),
+    /// More than the most that the method takes, the end of its `expected`, and no telling how
+    /// many more.
+    PastMax,
 }
 
 // The cause's text is part of each message, and so `source` stays at its default of none, as a
@@ -131,11 +128,26 @@ impl fmt::Display for Error {
                 write!(formatter, "could not take a connection from the pool: {error}")
             },
             Self::Query(error) => write!(formatter, "{error}"),
-            Self::TooManyRows => write!(formatter, "expected one row, and the query returned more"),
-            Self::WrongRowCount { expected, affected } => write!(
-                formatter,
-                "expected the statement to touch {expected} rows, and it touched {affected}"
-            ),
+            Self::RowCount { expected, found } => {
+                let (least, most) = (expected.start(), expected.end());
+                write!(formatter, "expected ")?;
+                if least == most {
+                    write!(formatter, "{most}")?;
+                } else if *least == 0 {
+                    write!(formatter, "at most {most}")?;
+                } else {
+                    write!(formatter, "{least} to {most}")?;
+                }
+                let noun = if *most == 1 { "row" } else { "rows" };
+                match found {
+                    Found::Exactly(rows) => {
+                        write!(formatter, " {noun}, and the statement had {rows}")
+                    },
+                    Found::PastMax => {
+                        write!(formatter, " {noun}, and the statement had more than {most}")
+                    },
+                }
+            },
             Self::Aborted(kind) => write!(
                 formatter,
                 "a statement failed ({kind:?}) and the closure went on as if it hadn't, but the \

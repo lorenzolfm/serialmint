@@ -41,10 +41,11 @@ pub type Clock = dyn Fn() -> OffsetDateTime + Send + Sync;
 pub(crate) trait Mode {
     const BEGIN: &'static str;
 
-    /// Whether a closure's `Err` commits, where the server hadn't aborted the transaction. A read
-    /// writes nothing, and Postgres holds that what a transaction read is valid only once it has
-    /// committed, a read that isn't deferrable included. So a read commits whatever its closure
-    /// returned, and a write only what its closure returned `Ok` for.
+    /// Whether a closure's `Err` commits, where the server hadn't aborted the transaction, nor a
+    /// write miscounted it, which a read can't. A read writes nothing, and Postgres holds that what
+    /// a transaction read is valid only once it has committed, a read that isn't deferrable
+    /// included. So a read commits whatever its closure returned, and a write only what its closure
+    /// returned `Ok` for.
     const COMMITS_AN_ERROR: bool;
 
     type Session<'conn>: Session;
@@ -155,24 +156,27 @@ async fn run_once<M: Mode, T>(
     assert!(one_deep, "the closure runs in one transaction, not nested: {depth:?}");
 
     // In a block of its own, so that the session gives `conn` back before the end.
-    let (result, aborted) = {
+    let (result, standing) = {
         let mut session = M::open(conn, now);
         let result = body(&mut session).await;
         settle(&mut session).await;
-        (result, session.standing().aborted())
+        (result, session.standing())
     };
-    // What the server aborted has nothing left to commit.
-    let error = match (result, aborted) {
-        (Ok(value), None) => return commit(conn, Ok(value)).await,
-        (Err(error), None) => {
-            if M::COMMITS_AN_ERROR {
-                return commit(conn, Err(error)).await;
-            }
-            error
+    // What the server aborted has nothing left to commit, and what a write miscounted is held back
+    // from it.
+    let error = match (result, standing) {
+        (Ok(value), Standing::Alive) => return commit(conn, Ok(value)).await,
+        (Err(error), Standing::Alive) if M::COMMITS_AN_ERROR => {
+            return commit(conn, Err(error)).await;
         },
-        (Ok(_), Some(kind)) => Error::Aborted(kind),
-        (Err(error), Some(_)) => error,
+        (Ok(_), Standing::Miscounted { least, most, found }) => {
+            Error::RowCount { expected: least..=most, found }
+        },
+        (Ok(_), Standing::InDoubt) => Error::Aborted(DatabaseErrorKind::Unknown),
+        (Ok(_), Standing::Aborted(kind)) => Error::Aborted(kind),
+        (Err(error), _) => error,
     };
+    let aborted = standing.aborted();
 
     // No retry when the rollback fails, which leaves the connection broken, so the next `BEGIN`
     // on it would fail with an error that says less than this one. The pool drops a broken
