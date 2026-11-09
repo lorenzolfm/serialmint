@@ -18,11 +18,14 @@ pkgs.writeShellApplication {
         synchronous_commit = "off";
         full_page_writes = "off";
 
-        # SSI's bookkeeping is server-wide and sized by this, so this is well above what a run
-        # opens: a session and a few clients for each test, on each core, for each `--jobs`.
-        # `ssi-check` below says when it wasn't enough. `sweep` in db/src/testing.rs lists at most
-        # twice this, as each live clone holds one.
-        max_connections = "500";
+        # Well above what a run opens: a session and a few clients for each test, on each core, for
+        # each `--jobs`. SSI's bookkeeping is server-wide and sized by this, at ten transactions
+        # for each, and it holds each one that commits while any test holds one open, as two in
+        # db/tests/transactions.rs do for half a second. A run commits about 7,000 in all, and at
+        # 500 the pool ran out in half the runs once the REST tests came. `ssi-check` below says
+        # when it isn't enough. `sweep` in db/src/testing.rs lists at most twice this, as each live
+        # clone holds one.
+        max_connections = "1000";
 
         # In the data directory and not in /dev/shm, where a killed server leaves its segments and
         # removing the directory wouldn't reach them.

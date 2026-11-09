@@ -98,7 +98,7 @@ async fn a_clone_runs_with_the_settings_that_tests_need() {
         ("fsync", "off"),
         ("synchronous_commit", "off"),
         ("full_page_writes", "off"),
-        ("max_connections", "500"),
+        ("max_connections", "1000"),
         ("dynamic_shared_memory_type", "mmap"),
     ] {
         let actual: String =
