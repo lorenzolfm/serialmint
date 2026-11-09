@@ -5,6 +5,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     // tonic-prost-build's `emit_rerun_if_changed` reads as if it did this, but nothing reads it.
     println!("cargo::rerun-if-changed=proto");
 
+    #[expect(clippy::disallowed_methods, reason = "where cargo tells a build script to write")]
     let out_dir = env::var("OUT_DIR")?;
 
     tonic_prost_build::configure()

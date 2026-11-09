@@ -1,5 +1,6 @@
 //! The process: config, servers, shutdown.
 
+mod env;
 mod failure;
 mod grpc;
 mod parse;
@@ -9,7 +10,7 @@ mod state;
 #[cfg(test)]
 mod testing;
 
-use std::{env, error::Error, num::NonZeroUsize, pin::pin, time::Duration};
+use std::{error::Error, net::SocketAddr, num::NonZeroUsize, pin::pin, time::Duration};
 
 use db::{Db, WaitTimeout};
 use tokio::{
@@ -19,7 +20,7 @@ use tokio::{
     time::timeout,
 };
 
-use crate::state::AppState;
+use crate::{env::Settings, state::AppState};
 
 /// The connections that the pool holds at most, out of the server's `max_connections`, which is 100
 /// by default.
@@ -41,19 +42,20 @@ const _: () = assert!(SHUTDOWN_MAX.as_secs() > 3 * CONNECTION_WAIT_MAX.get().as_
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
+    let settings = Settings::read()?;
+
     let mut terminate = signal(SignalKind::terminate())?;
     let mut interrupt = signal(SignalKind::interrupt())?;
 
-    // Not printed, as it can hold a password. `Db::build` reaches no server, so a database that is
-    // down fails each request and not the start.
-    let url = env::var("DATABASE_URL").map_err(|error| format!("DATABASE_URL: {error}"))?;
-    let db = Db::build(&url, CONNECTIONS_MAX, CONNECTION_WAIT_MAX)
+    // `Db::build` reaches no server, so a database that is down fails each request and not the
+    // start. Its error never holds the URL, which can hold a password.
+    let db = Db::build(settings.database_url.expose(), CONNECTIONS_MAX, CONNECTION_WAIT_MAX)
         .map_err(|error| format!("DATABASE_URL: {error}"))?;
     let state = AppState { db };
 
     // Both bound before either serves, so a socket that can't be bound stops the start.
-    let grpc = bind("gRPC", "GRPC_SOCKET").await?;
-    let rest = bind("REST", "REST_SOCKET").await?;
+    let grpc = bind("gRPC", "GRPC_SOCKET", settings.grpc_socket).await?;
+    let rest = bind("REST", "REST_SOCKET", settings.rest_socket).await?;
 
     // One stop for both servers: each finishes what it has in flight once a signal comes. Nothing
     // is ever sent, and the stop is the sender gone, which is when `changed` returns, as an error.
@@ -102,12 +104,15 @@ async fn serve_until(
     }
 }
 
-/// A socket bound to the address that the environment's `variable` holds, for the server `server`.
-async fn bind(server: &str, variable: &str) -> Result<TcpListener, Box<dyn Error>> {
-    let address = env::var(variable).map_err(|error| format!("{variable}: {error}"))?;
-    let listener = TcpListener::bind(&address)
+/// A socket bound to `address`, the setting `variable`, for the server `server`.
+async fn bind(
+    server: &str,
+    variable: &str,
+    address: SocketAddr,
+) -> Result<TcpListener, Box<dyn Error>> {
+    let listener = TcpListener::bind(address)
         .await
-        .map_err(|error| format!("{variable} {address}: {error}"))?;
+        .map_err(|error| format!("{variable}={address}: {error}"))?;
     println!("{server} on {address}");
     Ok(listener)
 }

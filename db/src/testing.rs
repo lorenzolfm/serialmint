@@ -54,7 +54,12 @@ impl Database {
 /// checkout's own database, so a plain `cargo test` gets here.
 #[expect(clippy::panic, reason = "a panic is how a test reports a failure")]
 pub async fn database() -> Database {
-    let result = match env::var("DATABASE_URL") {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the tests' template, which `dev test` sets, and not a setting of the process"
+    )]
+    let url = env::var("DATABASE_URL");
+    let result = match url {
         Ok(url) => clone_template(&url).await,
         Err(_) => Err(Error::Unset),
     };
@@ -526,6 +531,7 @@ mod tests {
         let database = runtime().block_on(database());
 
         runtime().block_on(async {
+            #[expect(clippy::disallowed_methods, reason = "the template that `database` clones")]
             let url = env::var("DATABASE_URL").unwrap();
             let (waiter, connection) =
                 Template::parse(&url).unwrap().server.connect(NoTls).await.unwrap();

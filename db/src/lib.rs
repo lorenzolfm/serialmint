@@ -110,8 +110,8 @@ pub struct Db {
 impl Db {
     /// At most `connections_max` connections, which it makes as they are needed, so this doesn't
     /// reach the server. Not zero, as then none would ever be free. Fails with [`BuildError`] when
-    /// Postgres's client can't read `url`, or when `url` requires TLS, which this client has none
-    /// of.
+    /// Postgres's client can't read `url`, when `url` names no host, or when it requires TLS,
+    /// which this client has none of.
     ///
     /// Taking a connection fails with [`Error::Pool`] when any one step of it takes longer than
     /// `wait_timeout`: waiting for one to be free, making a new one, which includes the session's
@@ -151,6 +151,12 @@ impl Db {
         // at startup, and not every transaction after it. The pool makes each one from `url`.
         let config = url.parse::<tokio_postgres::Config>();
         let config = config.map_err(|error| BuildError(BuildFailure::Unreadable(error)))?;
+
+        // The client reads an empty string, or `dbname=x`, as a URL with no host, and only
+        // connecting fails, every time.
+        if config.get_hosts().is_empty() && config.get_hostaddrs().is_empty() {
+            return Err(BuildError(BuildFailure::NoHost));
+        }
 
         // diesel-async connects with no TLS, and tokio-postgres asks a socket for it too, so a
         // URL that requires it would fail every connection. The modes that work are named, and

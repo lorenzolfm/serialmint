@@ -5,16 +5,20 @@ use diesel::result::{DatabaseErrorKind, Error as DieselError};
 /// What taking a connection from the pool can fail with, among them its `wait_timeout`.
 pub type PoolError = diesel_async::pooled_connection::deadpool::PoolError;
 
-/// What building a [`crate::Db`] fails with: a URL that Postgres's client can't read, or one that
-/// requires TLS, which this client has none of. It says what was wrong as the client gives it,
-/// which names an option, or at most one character of a `key=value` string, and not the URL,
-/// which can hold a password. One kind of error, as a caller can only stop and print it.
+/// What building a [`crate::Db`] fails with: a URL that Postgres's client can't read, one that
+/// names no host, or one that requires TLS, which this client has none of. It says what was wrong
+/// as the client gives it, which names an option, or at most one character of a `key=value` string,
+/// and not the URL, which can hold a password. One kind of error, as a caller can only stop and
+/// print it.
 #[derive(Debug)]
 pub struct BuildError(pub(crate) BuildFailure);
 
 #[derive(Debug)]
 pub(crate) enum BuildFailure {
     Unreadable(tokio_postgres::Error),
+
+    /// Neither a host nor a `hostaddr`, which the client refuses to connect to.
+    NoHost,
 
     /// The setting, such as `sslmode`, that the URL sets to `require`.
     RequiresTls(&'static str),
@@ -32,6 +36,8 @@ impl fmt::Display for BuildError {
                     None => Ok(()),
                 }
             },
+            BuildFailure::NoHost => formatter
+                .write_str("the database URL names no host, so every connection would fail"),
             BuildFailure::RequiresTls(setting) => write!(
                 formatter,
                 "the database URL sets {setting}=require, and this client has no TLS, so every \

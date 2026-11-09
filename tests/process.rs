@@ -3,14 +3,16 @@
 //! reflection, and REST what a liveness probe does.
 
 use std::{
+    fs, io,
     net::{SocketAddr, TcpListener},
+    path::{Path, PathBuf},
     time::Duration,
 };
 
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpStream,
-    process::Command,
+    process::{Child, Command},
     time::{sleep, timeout},
 };
 use tonic::transport::{Channel, Endpoint};
@@ -24,24 +26,31 @@ use tonic_reflection::pb::v1::{
 
 const WAIT_MAX: Duration = Duration::from_secs(30);
 
+/// A URL that names no server, which is enough to boot, as building the pool reaches none.
+const NO_DATABASE: &str = "postgres://scaffold@127.0.0.1:1/scaffold";
+
+/// The most that a settings file may hold, as `src/env.rs` says.
+const BYTES_MAX: usize = 65535;
+
+/// With no `.env` in its working directory, as in the image, every setting comes from the process
+/// environment.
 #[tokio::test]
 async fn serves_on_both_sockets_until_sigterm() {
-    // The binary binds what it is told and the test has to know it, so free ports and not port 0.
-    // Both held at once, so that the two differ, and let go before the binary binds them.
-    let free = || TcpListener::bind("127.0.0.1:0").unwrap();
-    let (grpc, rest) = (free(), free());
-    let (grpc_address, rest_address) = (grpc.local_addr().unwrap(), rest.local_addr().unwrap());
-    drop((grpc, rest));
+    let (grpc_address, rest_address) = free_addresses();
     // Its own, as the variable that `dev test` sets names the template, which takes no connection.
     let database = db::testing::database().await;
 
-    let mut server = Command::new(env!("CARGO_BIN_EXE_scaffold"))
-        .env("GRPC_SOCKET", grpc_address.to_string())
-        .env("REST_SOCKET", rest_address.to_string())
-        .env("DATABASE_URL", database.url())
-        .kill_on_drop(true)
-        .spawn()
-        .unwrap();
+    let directory = directory("serves_on_both_sockets_until_sigterm");
+    let mut server = binary(
+        &directory,
+        &[
+            ("GRPC_SOCKET", &grpc_address.to_string()),
+            ("REST_SOCKET", &rest_address.to_string()),
+            ("DATABASE_URL", database.url()),
+        ],
+    )
+    .spawn()
+    .unwrap();
 
     let channel = connect(grpc_address).await;
     let mut services = list_services(channel.clone()).await;
@@ -68,6 +77,205 @@ async fn serves_on_both_sockets_until_sigterm() {
     let response = get_healthz(rest_address).await;
     assert!(response.starts_with("HTTP/1.1 204 No Content\r\n"), "{response}");
 
+    terminate(&mut server).await;
+}
+
+/// `.env` in the working directory, an override laid over it, and the process environment for the
+/// one key that neither file has.
+#[tokio::test]
+async fn reads_the_settings_files_in_its_working_directory() {
+    let (grpc_address, rest_address) = free_addresses();
+    let directory = directory("reads_the_settings_files_in_its_working_directory");
+    let base = format!("GRPC_SOCKET={grpc_address}\nREST_SOCKET=127.0.0.1:1\n");
+    fs::write(directory.join(".env"), base).unwrap();
+    fs::write(directory.join(".env.override"), format!("REST_SOCKET={rest_address}\n")).unwrap();
+
+    let mut server = binary(&directory, &[("DATABASE_URL", NO_DATABASE)]).spawn().unwrap();
+
+    connect(grpc_address).await;
+    let response = get_healthz(rest_address).await;
+    assert!(response.starts_with("HTTP/1.1 204 No Content\r\n"), "{response}");
+
+    terminate(&mut server).await;
+}
+
+/// A boot that a wrong setting stops: the files in the working directory, the process
+/// environment, and the one line that the boot fails with, which names what is wrong.
+struct Refused {
+    name: &'static str,
+    base: Option<String>,
+    over: Option<&'static str>,
+    environment: &'static [(&'static str, &'static str)],
+    error: &'static str,
+}
+
+/// The process environment of a boot whose files have every other setting.
+const DATABASE: &[(&str, &str)] = &[("DATABASE_URL", NO_DATABASE)];
+
+#[tokio::test]
+async fn a_wrong_setting_stops_the_boot_and_is_named() {
+    for Refused { name, base, over, environment, error } in refusals() {
+        let directory = directory(&format!("a_wrong_setting_stops_the_boot_and_is_named_{name}"));
+        if let Some(base) = base {
+            fs::write(directory.join(".env"), base).unwrap();
+        }
+        if let Some(over) = over {
+            fs::write(directory.join(".env.override"), over).unwrap();
+        }
+
+        let stderr = refused(&directory, environment).await;
+        assert_eq!(stderr, format!("Error: \"{error}\"\n"), "{name}");
+    }
+}
+
+/// Each wrong setting, one at a time, with all else right.
+fn refusals() -> [Refused; 10] {
+    [
+        Refused {
+            name: "missing",
+            base: Some(sockets()),
+            over: None,
+            environment: &[],
+            error: "DATABASE_URL: not set",
+        },
+        Refused {
+            name: "empty",
+            base: Some(sockets()),
+            over: None,
+            environment: &[("DATABASE_URL", "")],
+            error: "DATABASE_URL: empty",
+        },
+        Refused {
+            name: "no_host",
+            base: Some(sockets()),
+            over: None,
+            environment: &[("DATABASE_URL", "dbname=scaffold")],
+            error: "DATABASE_URL: the database URL names no host, so every connection would fail",
+        },
+        Refused {
+            name: "bad",
+            base: Some("GRPC_SOCKET=localhost\n".to_owned()),
+            over: None,
+            environment: DATABASE,
+            error: "GRPC_SOCKET=localhost: invalid socket address syntax",
+        },
+        Refused {
+            name: "not_in_base",
+            base: Some(sockets()),
+            over: Some("GRPC_SOKCET=127.0.0.1:3\n"),
+            environment: DATABASE,
+            error: ".env.override: GRPC_SOKCET: not in .env",
+        },
+        Refused {
+            name: "read_by_nothing",
+            base: Some(format!("{}DB_POOL=10\n", sockets())),
+            over: None,
+            environment: DATABASE,
+            error: ".env: DB_POOL: read by nothing",
+        },
+        Refused {
+            name: "set_twice",
+            base: Some(sockets()),
+            over: None,
+            environment: &[("REST_SOCKET", "127.0.0.1:3"), ("DATABASE_URL", NO_DATABASE)],
+            error: "REST_SOCKET: set in .env and in the process environment",
+        },
+        Refused {
+            name: "unparsed",
+            base: Some("GRPC_SOCKET = 127.0.0.1:1\n".to_owned()),
+            over: None,
+            environment: DATABASE,
+            error: ".env:1: a key is A-Z, 0-9 and _, and doesn't start with a digit",
+        },
+        // At the most, the file is read, and here it lacks `DATABASE_URL`. One byte more, it
+        // isn't.
+        Refused {
+            name: "at_the_most",
+            base: Some(padded(BYTES_MAX)),
+            over: None,
+            environment: &[],
+            error: "DATABASE_URL: not set",
+        },
+        Refused {
+            name: "too_long",
+            base: Some(padded(BYTES_MAX + 1)),
+            over: None,
+            environment: DATABASE,
+            error: ".env: over 65535 bytes",
+        },
+    ]
+}
+
+/// Both sockets, at addresses that a refused boot never binds.
+fn sockets() -> String {
+    "GRPC_SOCKET=127.0.0.1:1\nREST_SOCKET=127.0.0.1:2\n".to_owned()
+}
+
+/// The sockets, then a comment that brings the file to `bytes`.
+fn padded(bytes: usize) -> String {
+    let sockets = sockets();
+    let comment = "x".repeat(bytes - sockets.len() - "#\n".len());
+    let text = format!("{sockets}#{comment}\n");
+    assert_eq!(text.len(), bytes);
+    text
+}
+
+/// An override that is there and can't be opened isn't taken for one that isn't there: here a link
+/// to itself. The error is the system's, whose number differs by system, so the test opens the link
+/// too and expects what it gets.
+#[tokio::test]
+async fn a_settings_file_that_cant_be_opened_stops_the_boot() {
+    let directory = directory("a_settings_file_that_cant_be_opened_stops_the_boot");
+    fs::write(directory.join(".env"), sockets()).unwrap();
+    let link = directory.join(".env.override");
+    std::os::unix::fs::symlink(".env.override", &link).unwrap();
+    let opened = fs::File::open(&link).unwrap_err();
+
+    let stderr = refused(&directory, &[("DATABASE_URL", NO_DATABASE)]).await;
+    assert_eq!(stderr, format!("Error: \".env.override: {opened}\"\n"));
+}
+
+/// What the binary, in `directory` with `environment`, writes to stderr as it fails to boot.
+async fn refused(directory: &Path, environment: &[(&str, &str)]) -> String {
+    let output = binary(directory, environment).output();
+    let output = timeout(WAIT_MAX, output).await.unwrap().unwrap();
+    assert!(!output.status.success(), "{}", output.status);
+    String::from_utf8(output.stderr).unwrap()
+}
+
+/// Two addresses on loopback that nothing holds. The binary binds what it is told and the test has
+/// to know it, so free ports and not port 0. Both held at once, so that the two differ, and let go
+/// before the binary binds them.
+fn free_addresses() -> (SocketAddr, SocketAddr) {
+    let free = || TcpListener::bind("127.0.0.1:0").unwrap();
+    let (grpc, rest) = (free(), free());
+    (grpc.local_addr().unwrap(), rest.local_addr().unwrap())
+}
+
+/// An empty directory of the test's own, `name`, for the binary to run in, so that it reads the
+/// settings files that the test writes there and not the checkout's. Emptied first, as a run before
+/// this one leaves it behind.
+fn directory(name: &str) -> PathBuf {
+    let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
+    match fs::remove_dir_all(&path) {
+        Ok(()) => {},
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {},
+        Err(error) => panic!("{}: {error}", path.display()),
+    }
+    fs::create_dir(&path).unwrap();
+    path
+}
+
+/// The binary, in `directory`, with `environment` as all of its process environment, so that a
+/// variable of the shell that runs the tests can't set a key twice.
+fn binary(directory: &Path, environment: &[(&str, &str)]) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_scaffold"));
+    command.current_dir(directory).env_clear().envs(environment.iter().copied()).kill_on_drop(true);
+    command
+}
+
+/// SIGTERM, as a deployment sends, and the exit that says that it ended well.
+async fn terminate(server: &mut Child) {
     let pid = server.id().unwrap().to_string();
     let kill_status = Command::new("kill").args(["-TERM", &pid]).status().await.unwrap();
     assert!(kill_status.success());

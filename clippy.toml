@@ -137,3 +137,22 @@ reason = "use db::Run's load_exact, get_exact and the rest, which check the row 
 [[disallowed-methods]]
 path = "diesel::RunQueryDsl::first"
 reason = "use db::Run's load_one or load_at_most_one, which check the row count"
+
+# The process environment, which `src/env.rs` alone reads, so that each setting has one reader and
+# one order of sources. `db::testing` reads the tests' database from it, and the build script what
+# cargo hands it, each under an `#[expect]` that says why.
+[[disallowed-methods]]
+path = "std::env::var"
+reason = "read a setting in src/env.rs"
+
+[[disallowed-methods]]
+path = "std::env::var_os"
+reason = "read a setting in src/env.rs"
+
+[[disallowed-methods]]
+path = "std::env::vars"
+reason = "read a setting in src/env.rs"
+
+[[disallowed-methods]]
+path = "std::env::vars_os"
+reason = "read a setting in src/env.rs"

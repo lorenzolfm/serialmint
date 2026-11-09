@@ -922,6 +922,18 @@ fn a_url_that_the_client_cannot_read_fails_the_build() {
     assert!(!message.contains("hunter2"), "{message}");
 }
 
+/// The client reads each of these as a URL with no host, and connecting to it fails every time.
+#[test]
+fn a_url_that_names_no_host_fails_the_build() {
+    for url in ["", "dbname=scaffold password=hunter2"] {
+        let built = Db::build(url, ONE, CONNECTION_WAIT_MAX);
+
+        let Err(error) = built else { panic!("{url:?} built") };
+        let message = error.to_string();
+        assert_eq!(message, "the database URL names no host, so every connection would fail");
+    }
+}
+
 /// The client has no TLS, so a URL that requires it would fail every connection, after the build
 /// and at every transaction. It fails the build, and the error names the setting.
 #[test]

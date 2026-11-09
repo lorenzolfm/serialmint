@@ -56,6 +56,8 @@
             (craneLib.fileset.cargoTomlAndLock ./.)
             (craneLib.fileset.rust ./.)
             ./proto
+            # A test reads it with `include_str!`, to show that the tracked settings boot.
+            ./.env
           ];
 
           src = pkgs.lib.fileset.toSource {

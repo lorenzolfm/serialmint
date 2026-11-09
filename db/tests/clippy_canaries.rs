@@ -197,3 +197,23 @@ where
 {
     diesel::RunQueryDsl::first(diesel::QueryDsl::select(canaries::table, canaries::id), conn)
 }
+
+#[expect(clippy::disallowed_methods, reason = "the canary of std::env::var")]
+fn env_var() -> Result<String, std::env::VarError> {
+    std::env::var("CANARY")
+}
+
+#[expect(clippy::disallowed_methods, reason = "the canary of std::env::var_os")]
+fn env_var_os() -> Option<std::ffi::OsString> {
+    std::env::var_os("CANARY")
+}
+
+#[expect(clippy::disallowed_methods, reason = "the canary of std::env::vars")]
+fn env_vars() -> std::env::Vars {
+    std::env::vars()
+}
+
+#[expect(clippy::disallowed_methods, reason = "the canary of std::env::vars_os")]
+fn env_vars_os() -> std::env::VarsOs {
+    std::env::vars_os()
+}
