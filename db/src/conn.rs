@@ -662,6 +662,10 @@ where
         assert!(!expected.is_empty(), "{expected:?}");
         async move {
             conn.sent();
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "`Run` is built on it, and counts its rows"
+            )]
             let executed = diesel_async::RunQueryDsl::execute(self, conn.raw()).await;
             let affected = settled(conn, executed)?;
             write_counted(conn, expected, Found::Exactly(affected)).map(|()| affected)
@@ -836,6 +840,7 @@ where
     Row: Send,
 {
     conn.sent();
+    #[expect(clippy::disallowed_methods, reason = "`Run` is built on it, and counts its rows")]
     let loaded = diesel_async::RunQueryDsl::load(statement, conn.raw()).await;
     settled(conn, loaded)
 }
@@ -863,6 +868,7 @@ where
     assert!(!expected.is_empty(), "{expected:?}");
     async move {
         conn.sent();
+        #[expect(clippy::disallowed_methods, reason = "`Run` is built on it, and counts its rows")]
         let returned = match diesel_async::RunQueryDsl::load_stream(statement, conn.raw()).await {
             Ok(stream) => read_returned(pin!(stream), *expected.end()).await,
             Err(error) => Err(error),

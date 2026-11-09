@@ -26,6 +26,10 @@ struct Shown {
 
 /// What `SHOW` says of each setting in `names`, in that order, inside the session's transaction.
 async fn show(session: &mut impl Session, names: &[&str]) -> Result<Vec<String>, Error> {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "`SHOW ALL` is no statement `Run` takes, and its every row is wanted"
+    )]
     let shown: Vec<Shown> = diesel::sql_query("SHOW ALL")
         .load(session.raw())
         .await

@@ -97,3 +97,103 @@ fn uuid_timestamp_now() -> uuid::Timestamp {
 fn sql() -> diesel::expression::SqlLiteral<diesel::sql_types::Integer> {
     diesel::dsl::sql("1")
 }
+
+// diesel-async's `RunQueryDsl`, on the connection that `db` runs on.
+
+#[expect(clippy::disallowed_methods, reason = "the canary of diesel_async::RunQueryDsl::execute")]
+async fn async_execute(conn: &mut diesel_async::AsyncPgConnection) -> diesel::QueryResult<usize> {
+    diesel_async::RunQueryDsl::execute(diesel::delete(canaries::table), conn).await
+}
+
+#[expect(clippy::disallowed_methods, reason = "the canary of diesel_async::RunQueryDsl::load")]
+async fn async_load(conn: &mut diesel_async::AsyncPgConnection) -> diesel::QueryResult<Vec<i32>> {
+    diesel_async::RunQueryDsl::load(diesel::QueryDsl::select(canaries::table, canaries::id), conn)
+        .await
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the canary of diesel_async::RunQueryDsl::load_stream"
+)]
+async fn async_load_stream(conn: &mut diesel_async::AsyncPgConnection) -> diesel::QueryResult<()> {
+    let query = diesel::QueryDsl::select(canaries::table, canaries::id);
+    diesel_async::RunQueryDsl::load_stream::<i32>(query, conn).await.map(drop)
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the canary of diesel_async::RunQueryDsl::get_result"
+)]
+async fn async_get_result(conn: &mut diesel_async::AsyncPgConnection) -> diesel::QueryResult<i32> {
+    let query = diesel::QueryDsl::select(canaries::table, canaries::id);
+    diesel_async::RunQueryDsl::get_result(query, conn).await
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the canary of diesel_async::RunQueryDsl::get_results"
+)]
+async fn async_get_results(
+    conn: &mut diesel_async::AsyncPgConnection,
+) -> diesel::QueryResult<Vec<i32>> {
+    let query = diesel::QueryDsl::select(canaries::table, canaries::id);
+    diesel_async::RunQueryDsl::get_results(query, conn).await
+}
+
+#[expect(clippy::disallowed_methods, reason = "the canary of diesel_async::RunQueryDsl::first")]
+async fn async_first(conn: &mut diesel_async::AsyncPgConnection) -> diesel::QueryResult<i32> {
+    let query = diesel::QueryDsl::select(canaries::table, canaries::id);
+    diesel_async::RunQueryDsl::first(query, conn).await
+}
+
+// diesel's own `RunQueryDsl`, over any connection to Postgres, as `db` builds none of diesel's.
+
+#[expect(clippy::disallowed_methods, reason = "the canary of diesel::RunQueryDsl::execute")]
+fn execute<C>(conn: &mut C) -> diesel::QueryResult<usize>
+where
+    C: diesel::Connection<Backend = diesel::pg::Pg>,
+{
+    diesel::RunQueryDsl::execute(diesel::delete(canaries::table), conn)
+}
+
+#[expect(clippy::disallowed_methods, reason = "the canary of diesel::RunQueryDsl::load")]
+fn load<C>(conn: &mut C) -> diesel::QueryResult<Vec<i32>>
+where
+    C: diesel::connection::LoadConnection<Backend = diesel::pg::Pg>,
+{
+    diesel::RunQueryDsl::load(diesel::QueryDsl::select(canaries::table, canaries::id), conn)
+}
+
+#[expect(clippy::disallowed_methods, reason = "the canary of diesel::RunQueryDsl::load_iter")]
+fn load_iter<C>(conn: &mut C) -> diesel::QueryResult<usize>
+where
+    C: diesel::connection::LoadConnection<Backend = diesel::pg::Pg>,
+{
+    let query = diesel::QueryDsl::select(canaries::table, canaries::id);
+    diesel::RunQueryDsl::load_iter::<i32, diesel::connection::DefaultLoadingMode>(query, conn)
+        .map(Iterator::count)
+}
+
+#[expect(clippy::disallowed_methods, reason = "the canary of diesel::RunQueryDsl::get_result")]
+fn get_result<C>(conn: &mut C) -> diesel::QueryResult<i32>
+where
+    C: diesel::connection::LoadConnection<Backend = diesel::pg::Pg>,
+{
+    diesel::RunQueryDsl::get_result(diesel::QueryDsl::select(canaries::table, canaries::id), conn)
+}
+
+#[expect(clippy::disallowed_methods, reason = "the canary of diesel::RunQueryDsl::get_results")]
+fn get_results<C>(conn: &mut C) -> diesel::QueryResult<Vec<i32>>
+where
+    C: diesel::connection::LoadConnection<Backend = diesel::pg::Pg>,
+{
+    diesel::RunQueryDsl::get_results(diesel::QueryDsl::select(canaries::table, canaries::id), conn)
+}
+
+#[expect(clippy::disallowed_methods, reason = "the canary of diesel::RunQueryDsl::first")]
+fn first<C>(conn: &mut C) -> diesel::QueryResult<i32>
+where
+    C: diesel::connection::LoadConnection<Backend = diesel::pg::Pg>,
+{
+    diesel::RunQueryDsl::first(diesel::QueryDsl::select(canaries::table, canaries::id), conn)
+}

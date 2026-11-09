@@ -84,3 +84,56 @@ allow-invalid = true
 [[disallowed-methods]]
 path = "diesel::dsl::sql"
 reason = "declare it with declare_sql_function, whose one value the compiler checks"
+
+# What runs a statement, other than `db::Run`: diesel-async's `RunQueryDsl`, and diesel's own,
+# which runs on a connection of its own and none here. Neither counts the rows a statement reads,
+# returns or touches, and a write that went wrong commits. The prelude leaves both out, and nothing
+# outside `db` reaches the connection under a session, so this is for `db`'s own code, where `Run`
+# is built on diesel-async's and each call takes an `#[expect]` that says why.
+[[disallowed-methods]]
+path = "diesel_async::RunQueryDsl::execute"
+reason = "use db::Run's execute_one, execute_exact and the rest, which check the row count"
+
+[[disallowed-methods]]
+path = "diesel_async::RunQueryDsl::load"
+reason = "use db::Run's load_one, load_at_most and the rest, which check the row count"
+
+[[disallowed-methods]]
+path = "diesel_async::RunQueryDsl::load_stream"
+reason = "use db::Run's load_one, load_at_most and the rest, which check the row count"
+
+[[disallowed-methods]]
+path = "diesel_async::RunQueryDsl::get_result"
+reason = "use db::Run's load_one or get_one, which check the row count"
+
+[[disallowed-methods]]
+path = "diesel_async::RunQueryDsl::get_results"
+reason = "use db::Run's load_exact, get_exact and the rest, which check the row count"
+
+[[disallowed-methods]]
+path = "diesel_async::RunQueryDsl::first"
+reason = "use db::Run's load_one or load_at_most_one, which check the row count"
+
+[[disallowed-methods]]
+path = "diesel::RunQueryDsl::execute"
+reason = "use db::Run's execute_one, execute_exact and the rest, which check the row count"
+
+[[disallowed-methods]]
+path = "diesel::RunQueryDsl::load"
+reason = "use db::Run's load_one, load_at_most and the rest, which check the row count"
+
+[[disallowed-methods]]
+path = "diesel::RunQueryDsl::load_iter"
+reason = "use db::Run's load_one, load_at_most and the rest, which check the row count"
+
+[[disallowed-methods]]
+path = "diesel::RunQueryDsl::get_result"
+reason = "use db::Run's load_one or get_one, which check the row count"
+
+[[disallowed-methods]]
+path = "diesel::RunQueryDsl::get_results"
+reason = "use db::Run's load_exact, get_exact and the rest, which check the row count"
+
+[[disallowed-methods]]
+path = "diesel::RunQueryDsl::first"
+reason = "use db::Run's load_one or load_at_most_one, which check the row count"
