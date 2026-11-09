@@ -14,15 +14,16 @@ use axum::{
     Json, Router,
     body::{Body, Bytes},
     extract::{
-        ConnectInfo, DefaultBodyLimit, FromRequest, Request,
+        ConnectInfo, DefaultBodyLimit, FromRequest, MatchedPath, Request,
         rejection::{BytesRejection, JsonRejection, PathRejection, QueryRejection},
     },
-    http::StatusCode,
+    http::{Extensions, StatusCode},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::get,
 };
 use serde::Serialize;
+use telemetry::Requests;
 use tokio::net::TcpListener;
 
 use crate::{
@@ -51,8 +52,8 @@ const CLIENT_CONNECTIONS_MAX: usize = 512;
 /// again. 64 KiB in it is 52 kbit/s. The time that a request spends in the service doesn't count.
 const CLIENT_WAIT_MAX: Duration = Duration::from_secs(10);
 
-// A client that keeps a connection waiting can't keep the process from ending in its time.
-const _: () = assert!(CLIENT_WAIT_MAX.as_secs() < crate::SHUTDOWN_MAX.as_secs());
+// A client that keeps a connection waiting can't keep the servers from ending in their time.
+const _: () = assert!(CLIENT_WAIT_MAX.as_secs() < crate::DRAIN_MAX.as_secs());
 
 /// Every route, over `state`, as the server serves them.
 pub(crate) fn router(state: AppState) -> Router {
@@ -62,13 +63,22 @@ pub(crate) fn router(state: AppState) -> Router {
 
 /// `routes` as the server serves any of them: a refusal for a path that no route has and for a
 /// method that its route doesn't take, each body read whole and at most [`BODY_MAX`] of it before
-/// its request is in the service, and each request in the service of its connection.
+/// its request is in the service, each request in the service of its connection, and each traced,
+/// from its first byte to its response's last, as gRPC's are, by the route that it matched.
 fn served<S: Clone + Send + Sync + 'static>(routes: Router<S>) -> Router<S> {
     routes
         .fallback(no_route)
         .method_not_allowed_fallback(no_method)
         .layer(middleware::from_fn(in_service))
         .layer(DefaultBodyLimit::max(BODY_MAX))
+        .layer(Requests::http(&telemetry::meter(), matched_route))
+}
+
+/// The template of the route that a request matched, such as `/samples/{public_id}`, which axum
+/// puts in its extensions before a layer of the router runs. A request that matched none, which the
+/// fallback answers, has none.
+fn matched_route(extensions: &Extensions) -> Option<&str> {
+    extensions.get::<MatchedPath>().map(MatchedPath::as_str)
 }
 
 /// Reads a request's whole body, then marks the request in the service of its connection until
@@ -174,9 +184,9 @@ impl From<PathRejection> for Refusal {
 }
 
 /// What a client gets for a failure of the database: the status for what the client can do about
-/// it, with [`DbFailure`]'s message. The error itself goes to stderr.
+/// it, with [`DbFailure`]'s message. The error itself goes to the log.
 fn db_refusal(error: &db::Error) -> Refusal {
-    eprintln!("database error: {error}");
+    tracing::error!(%error, "database error");
     let failure = DbFailure::of(error);
     let status = match failure {
         // A conflict too, as the same request can get through. Not 409, which says that the

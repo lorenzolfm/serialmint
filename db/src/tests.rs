@@ -154,3 +154,20 @@ async fn rows_back_read_to_their_end_settle_the_write_and_rows_left_unread_misco
     assert_eq!(standings.into_inner(), Some([Standing::Alive, Standing::Alive, past]));
     assert!(matches!(written, Err(Error::RowCount { found: Found::PastMax, .. })), "{written:?}");
 }
+
+/// The pool is named by the database, then by the user, whose name the server takes for the
+/// database, then by the first host or address, and by no part of the URL that is empty.
+#[test]
+fn a_pool_is_named_by_the_database_the_user_or_the_host() {
+    for (url, name) in [
+        ("postgres://scaffold@db.internal/samples", "samples"),
+        ("postgres://scaffold@db.internal", "scaffold"),
+        ("postgres://@db.internal", "db.internal"),
+        ("postgres://db.internal,replica.internal", "db.internal"),
+        ("host=/run/postgresql", "/run/postgresql"),
+        ("hostaddr=127.0.0.1", "127.0.0.1"),
+    ] {
+        let config = url.parse::<tokio_postgres::Config>().unwrap();
+        assert_eq!(crate::pool_name(&config).as_deref(), Some(name), "{url}");
+    }
+}

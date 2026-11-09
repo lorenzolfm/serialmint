@@ -36,8 +36,8 @@ impl DbFailure {
     }
 
     /// What the client reads, which says no more of the error than what it can do about it. The
-    /// error can name the schema and the values in a statement, so each transport sends it to
-    /// stderr and not to the client.
+    /// error can name the schema and the values in a statement, so each transport logs it and
+    /// doesn't send it to the client.
     pub(crate) const fn message(self) -> &'static str {
         match self {
             Self::Unavailable => "the database is unavailable, try again",

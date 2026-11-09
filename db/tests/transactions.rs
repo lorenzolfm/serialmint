@@ -24,9 +24,18 @@ use diesel::{
     result::{DatabaseErrorKind, Error as DieselError},
     sql_types::{Bool, Integer, Nullable, Text},
 };
+use opentelemetry::trace::TracerProvider as _;
+use opentelemetry_sdk::{
+    metrics::{
+        InMemoryMetricExporter, PeriodicReader, SdkMeterProvider,
+        data::{AggregatedMetrics, MetricData, ResourceMetrics, ScopeMetrics},
+    },
+    trace::{InMemorySpanExporter, SdkTracerProvider},
+};
 use time::{OffsetDateTime, UtcOffset};
 use tokio::sync::{Barrier, Notify};
 use tokio_postgres::{Client, NoTls, config::Host};
+use tracing_subscriber::layer::SubscriberExt as _;
 
 diesel::table! {
     items (id) {
@@ -922,10 +931,11 @@ fn a_url_that_the_client_cannot_read_fails_the_build() {
     assert!(!message.contains("hunter2"), "{message}");
 }
 
-/// The client reads each of these as a URL with no host, and connecting to it fails every time.
+/// The client reads each of these as a URL with no host, or with hosts that are all empty, and
+/// connecting to it fails every time.
 #[test]
 fn a_url_that_names_no_host_fails_the_build() {
-    for url in ["", "dbname=scaffold password=hunter2"] {
+    for url in ["", "dbname=scaffold password=hunter2", "postgres://,"] {
         let built = Db::build(url, ONE, CONNECTION_WAIT_MAX);
 
         let Err(error) = built else { panic!("{url:?} built") };
@@ -1167,4 +1177,127 @@ async fn a_commit_that_ends_with_no_refusal_is_unknown_and_not_retried() {
 
     assert!(matches!(written, Err(Error::CommitUnknown(_))), "{written:?}");
     assert_eq!(attempts.into_inner(), 1);
+}
+
+/// Each attempt is a span with its number, and one that failed to serialize says so. The metrics
+/// count each failure to serialize, each transaction that gave up after its last attempt, and the
+/// wait for each transaction's connection, and they read how many of the pool's are in use. Here
+/// a write that gets through at its third attempt, and a read that never does.
+#[tokio::test]
+async fn each_attempt_is_a_span_and_the_retries_and_the_pool_are_counted() {
+    let metrics = InMemoryMetricExporter::default();
+    let meters = SdkMeterProvider::builder()
+        .with_reader(PeriodicReader::builder(metrics.clone()).build())
+        .build();
+    opentelemetry::global::set_meter_provider(meters.clone());
+    let spans = InMemorySpanExporter::default();
+    let traces = SdkTracerProvider::builder().with_simple_exporter(spans.clone()).build();
+    let layer = tracing_opentelemetry::layer().with_tracer(traces.tracer("test"));
+    // The test's runtime has one thread, this one.
+    let _subscriber = tracing::subscriber::set_default(tracing_subscriber::registry().with(layer));
+
+    let (database, _client) = setup().await.unwrap();
+    let db = db_of(&database, ONE).unwrap();
+    let (reads, writes) = (AtomicU8::new(0), AtomicU8::new(0));
+    let written = db
+        .write(async |conn| {
+            if next(&writes) < ATTEMPTS_MAX {
+                fail(conn, SERIALIZATION_FAILURE).await?;
+            }
+            Ok(())
+        })
+        .await;
+    written.unwrap();
+    let read = db
+        .read(async |conn| {
+            if next(&reads) > ATTEMPTS_MAX {
+                return Err(past_the_last_attempt());
+            }
+            fail(conn, SERIALIZATION_FAILURE).await
+        })
+        .await;
+    assert!(read.as_ref().is_err_and(is_serialization_failure), "{read:?}");
+
+    meters.force_flush().unwrap();
+    let exported = metrics.get_finished_metrics().unwrap();
+    // The value of each data point of the counter `name`, by its `db.transaction.mode`.
+    let counted = |metrics: &[ResourceMetrics], name: &str| {
+        let mut counted = Vec::new();
+        let last = metrics.last().unwrap();
+        for metric in last.scope_metrics().flat_map(ScopeMetrics::metrics) {
+            if metric.name() != name {
+                continue;
+            }
+            let AggregatedMetrics::U64(MetricData::Sum(sum)) = metric.data() else {
+                panic!("{name}");
+            };
+            for point in sum.data_points() {
+                let mode = point.attributes().find(|kv| kv.key.as_str() == "db.transaction.mode");
+                counted.push((mode.unwrap().value.to_string(), point.value()));
+            }
+        }
+        counted.sort();
+        counted
+    };
+    let failures = counted(&exported, "db.transaction.serialization_failures");
+    assert_eq!(failures, [("read".to_owned(), 3), ("write".to_owned(), 2)]);
+    let exhausted = counted(&exported, "db.transaction.exhausted");
+    assert_eq!(exhausted, [("read".to_owned(), 1)]);
+
+    let last = exported.last().unwrap();
+    let all: Vec<_> = last.scope_metrics().flat_map(ScopeMetrics::metrics).collect();
+    let named = |name: &str| *all.iter().find(|metric| metric.name() == name).unwrap();
+    let AggregatedMetrics::F64(MetricData::Histogram(waits)) =
+        named("db.client.connection.wait_time").data()
+    else {
+        panic!("db.client.connection.wait_time");
+    };
+    let waits: Vec<_> = waits.data_points().collect();
+    assert_eq!(waits.len(), 1);
+    assert_eq!(waits[0].count(), 2);
+    let pool = waits[0].attributes().find(|kv| kv.key.as_str() == "db.client.connection.pool.name");
+    assert!(pool.is_some_and(|pool| !pool.value.as_str().is_empty()), "{pool:?}");
+    let AggregatedMetrics::I64(MetricData::Sum(connections)) =
+        named("db.client.connection.count").data()
+    else {
+        panic!("db.client.connection.count");
+    };
+    let mut by_state: Vec<_> = connections
+        .data_points()
+        .map(|point| {
+            let state =
+                point.attributes().find(|kv| kv.key.as_str() == "db.client.connection.state");
+            (state.unwrap().value.to_string(), point.value())
+        })
+        .collect();
+    by_state.sort();
+    // The one connection, idle between the two transactions and after them.
+    assert_eq!(by_state, [("idle".to_owned(), 1), ("used".to_owned(), 0)]);
+
+    let attempts: Vec<_> = spans
+        .get_finished_spans()
+        .unwrap()
+        .into_iter()
+        .map(|span| {
+            let attribute = |key: &str| {
+                let found = span.attributes.iter().find(|kv| kv.key.as_str() == key);
+                found.map(|kv| kv.value.to_string())
+            };
+            (span.name.into_owned(), attribute("db.transaction.attempt"), attribute("error.type"))
+        })
+        .collect();
+    let attempt = |name: &str, number: &str, failed: bool| {
+        (name.to_owned(), Some(number.to_owned()), failed.then(|| "40001".to_owned()))
+    };
+    assert_eq!(
+        attempts,
+        [
+            attempt("write transaction", "1", true),
+            attempt("write transaction", "2", true),
+            attempt("write transaction", "3", false),
+            attempt("read transaction", "1", true),
+            attempt("read transaction", "2", true),
+            attempt("read transaction", "3", true),
+        ],
+    );
 }

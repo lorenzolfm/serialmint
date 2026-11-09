@@ -11,7 +11,15 @@
 //! left alone, and the image, which ships no `.env`, has only that. A setting removed from the
 //! code is found there by comparing the deployment's variables with the keys of `.env`.
 //!
-//! A value is never empty, from either source, as empty would be a second way to say not set.
+//! A value is never empty, from either source, as empty would be a second way to say not set. The
+//! OpenTelemetry spec's variables that may be left unset are the one exception, as the spec reads
+//! an empty one as unset: so `.env` lists each with no value, and an override can still set it.
+//!
+//! The SDK reads some of the spec's variables from the process environment itself. Where one would
+//! change what `telemetry` sets, it is refused here: each signal's own headers, which the exporter
+//! would lay over `OTEL_EXPORTER_OTLP_HEADERS` unparsed. The rest are for what `telemetry` doesn't
+//! set, such as `OTEL_BSP_EXPORT_TIMEOUT` and the span limits, which the SDK takes from the process
+//! environment alone, and drops without a word where one doesn't parse.
 //!
 //! The files are read from the working directory, so a test that runs the binary in a directory of
 //! its own gives it the files that it wants.
@@ -27,6 +35,19 @@ use std::{
     str::FromStr,
 };
 
+use telemetry::{
+    Endpoint, Endpoints, Filter, Headers, Logs, LogsExporter, Protocol, ResourceAttributes,
+};
+
+/// Each signal's own headers, which the exporter reads from the process environment itself and
+/// lays over the headers that it is given, unparsed. So the one way to set headers is
+/// `OTEL_EXPORTER_OTLP_HEADERS`, for every signal, and any of these stops the boot.
+const SIGNAL_HEADERS: [&str; 3] = [
+    "OTEL_EXPORTER_OTLP_TRACES_HEADERS",
+    "OTEL_EXPORTER_OTLP_LOGS_HEADERS",
+    "OTEL_EXPORTER_OTLP_METRICS_HEADERS",
+];
+
 /// The most that either file may hold, in bytes. A file of settings is a few hundred, and this
 /// bounds what a mistake, such as the wrong file under the name, makes the boot read.
 const FILE_BYTES_MAX: u16 = u16::MAX;
@@ -39,6 +60,9 @@ pub(crate) struct Settings {
     pub(crate) rest_socket: SocketAddr,
     /// `DATABASE_URL`, which can hold a password.
     pub(crate) database_url: Secret<String>,
+    /// `RUST_LOG`, `SERVICE_VERSION` and the spec's `OTEL_*`, with the binary's crate name as
+    /// `service.name`, so that a copy under a new name reports under it.
+    pub(crate) telemetry: telemetry::Settings,
 }
 
 impl Settings {
@@ -60,7 +84,28 @@ impl Settings {
             grpc_socket: sources.parse("GRPC_SOCKET")?,
             rest_socket: sources.parse("REST_SOCKET")?,
             database_url: sources.secret("DATABASE_URL")?,
+            telemetry: telemetry::Settings {
+                service_name: env!("CARGO_PKG_NAME").to_owned(),
+                // Not stamped at compile time, as a stamp would rebuild the package on every
+                // commit. The image sets it.
+                service_version: sources.take("SERVICE_VERSION")?,
+                stdout: sources.parse("RUST_LOG")?,
+                protocol: sources.optional("OTEL_EXPORTER_OTLP_PROTOCOL")?.unwrap_or_default(),
+                endpoints: Endpoints::new(
+                    sources.optional_endpoint("OTEL_EXPORTER_OTLP_ENDPOINT")?.as_ref(),
+                    sources.optional_endpoint("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT")?,
+                    sources.logs()?,
+                    sources.optional_endpoint("OTEL_EXPORTER_OTLP_METRICS_ENDPOINT")?,
+                ),
+                headers: sources
+                    .optional_secret("OTEL_EXPORTER_OTLP_HEADERS")?
+                    .map_or_else(Headers::default, Secret::into_exposed),
+                resource: sources.optional("OTEL_RESOURCE_ATTRIBUTES")?.unwrap_or_default(),
+            },
         };
+        for key in SIGNAL_HEADERS {
+            sources.refuse(key, "every signal's headers are OTEL_EXPORTER_OTLP_HEADERS")?;
+        }
         sources.finish()?;
         Ok(settings)
     }
@@ -100,10 +145,15 @@ struct Entry {
 }
 
 /// A setting's type whose value an error may print. A type that can hold a password has no impl,
-/// so `Sources::parse` won't take it, and it goes through `Sources::secret`.
+/// so `Sources::parse` won't take it, and it goes through `Sources::secret`. So has `Endpoint`,
+/// which takes no credential, as the text that it refuses for one holds it.
 trait Public: FromStr<Err: Display> {}
 
 impl Public for SocketAddr {}
+impl Public for Filter {}
+impl Public for Protocol {}
+impl Public for ResourceAttributes {}
+impl Public for LogsExporter {}
 
 /// A setting that can hold a password, which nothing prints: it has no `Display`, and its `Debug`
 /// hides it.
@@ -113,6 +163,11 @@ impl<T> Secret<T> {
     /// The value, for what needs it, such as the database's client.
     pub(crate) const fn expose(&self) -> &T {
         &self.0
+    }
+
+    /// The value, for what takes it whole, and whose own `Debug` hides it.
+    pub(crate) fn into_exposed(self) -> T {
+        self.0
     }
 }
 
@@ -147,24 +202,89 @@ impl<P: Process> Sources<P> {
         value.parse().map(Secret).map_err(|error| format!("{key}: {error}"))
     }
 
+    /// `key`'s value as `T`, or `None` where it is unset, as [`Sources::optional_text`] says.
+    fn optional<T: Public>(&mut self, key: &str) -> Result<Option<T>, String> {
+        let Some(value) = self.optional_text(key)? else {
+            return Ok(None);
+        };
+        value.parse().map(Some).map_err(|error| format!("{key}={value}: {error}"))
+    }
+
+    /// As [`Sources::optional`], for a value that can hold a secret, as [`Sources::secret`] says.
+    fn optional_secret<T: FromStr<Err: Display>>(
+        &mut self,
+        key: &str,
+    ) -> Result<Option<Secret<T>>, String> {
+        let Some(value) = self.optional_text(key)? else {
+            return Ok(None);
+        };
+        value.parse().map(|value| Some(Secret(value))).map_err(|error| format!("{key}: {error}"))
+    }
+
+    /// `key`'s endpoint, or `None` where it is unset. Read as a secret, so that an error names the
+    /// key alone, as the text of one that it refuses can hold a credential. One that it takes holds
+    /// none, and is printed as it is.
+    fn optional_endpoint(&mut self, key: &str) -> Result<Option<Endpoint>, String> {
+        let endpoint = self.optional_secret::<Endpoint>(key)?;
+        Ok(endpoint.map(Secret::into_exposed))
+    }
+
+    /// `OTEL_LOGS_EXPORTER` and `OTEL_EXPORTER_OTLP_LOGS_ENDPOINT` together, as logs that are off
+    /// have no endpoint: one that is set for them would go unused, and say nothing.
+    fn logs(&mut self) -> Result<Logs, String> {
+        let exporter = self.optional("OTEL_LOGS_EXPORTER")?.unwrap_or_default();
+        let endpoint = self.optional_endpoint("OTEL_EXPORTER_OTLP_LOGS_ENDPOINT")?;
+        match (exporter, endpoint) {
+            (LogsExporter::Otlp, endpoint) => Ok(Logs::Otlp(endpoint)),
+            (LogsExporter::None, None) => Ok(Logs::Off),
+            (LogsExporter::None, Some(_)) => Err(
+                "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT: set, and OTEL_LOGS_EXPORTER=none sends no logs"
+                    .to_owned(),
+            ),
+        }
+    }
+
+    /// Stops the boot where a source sets `key`, a spec variable that something past this reader
+    /// would take unparsed, and says `why`. By the key alone, as the value can be a secret.
+    fn refuse(&mut self, key: &str, why: &str) -> Result<(), String> {
+        match self.optional_text(key)? {
+            None => Ok(()),
+            Some(_) => Err(format!("{key}: {why}")),
+        }
+    }
+
     /// `key`'s value from the one source that sets it, taken out of the files. Never empty.
     fn take(&mut self, key: &str) -> Result<String, String> {
+        match self.lookup(key)? {
+            None => Err(format!("{key}: not set")),
+            Some(value) if value.is_empty() => Err(format!("{key}: empty")),
+            Some(value) => Ok(value),
+        }
+    }
+
+    /// `key`'s value from the one source that sets it, taken out of the files, or `None` where
+    /// none does, or the one that does sets it empty: the OpenTelemetry spec's rule, and so for its
+    /// variables alone, each of which starts `OTEL_`. Any other setting is never empty, and is
+    /// read with [`Sources::take`].
+    fn optional_text(&mut self, key: &str) -> Result<Option<String>, String> {
+        assert!(key.starts_with("OTEL_"), "{key}: empty is unset for the spec's variables alone");
+        Ok(self.lookup(key)?.filter(|value| !value.is_empty()))
+    }
+
+    /// `key`'s value as the one source that sets it has it, maybe empty, taken out of the files.
+    fn lookup(&mut self, key: &str) -> Result<Option<String>, String> {
         let process = match (self.process)(key) {
             Ok(value) => Some(value),
             Err(VarError::NotPresent) => None,
             Err(VarError::NotUnicode(_)) => return Err(format!("{key}: not UTF-8")),
         };
-        let value = match (self.files.remove(key), process) {
-            (Some(Entry { value, .. }), None) | (None, Some(value)) => value,
+        match (self.files.remove(key), process) {
+            (Some(Entry { value, .. }), None) | (None, Some(value)) => Ok(Some(value)),
             (Some(Entry { file, .. }), Some(_)) => {
-                return Err(format!("{key}: set in {file} and in the process environment"));
+                Err(format!("{key}: set in {file} and in the process environment"))
             },
-            (None, None) => return Err(format!("{key}: not set")),
-        };
-        if value.is_empty() {
-            return Err(format!("{key}: empty"));
+            (None, None) => Ok(None),
         }
-        Ok(value)
     }
 
     /// Nothing is left in the files, as every key there is one that something reads.
@@ -290,8 +410,10 @@ fn layer(
 mod tests {
     use std::{collections::BTreeMap, env::VarError, net::SocketAddr};
 
+    use telemetry::{Endpoint, Endpoints, Headers, Logs, LogsExporter};
+
     use super::{
-        Entry, Process, Settings,
+        Entry, Process, SIGNAL_HEADERS, Settings,
         SettingsFile::{self, Base, Override},
         Sources, layer, parse,
     };
@@ -317,7 +439,8 @@ mod tests {
         sources.secret::<String>(key).map(|secret| secret.0)
     }
 
-    /// What `dev run` gives a fresh clone: the tracked file, and `DATABASE_URL` from `dev`.
+    /// What `dev run` gives a fresh clone: the tracked file, and `DATABASE_URL` from `dev`. It
+    /// exports nothing, as `.env` names no endpoint.
     #[test]
     fn the_tracked_file_and_a_database_url_are_every_setting() {
         let files = files(include_str!("../.env"));
@@ -325,6 +448,120 @@ mod tests {
 
         let settings = Settings::from_sources(Sources { files, process }).unwrap();
         assert_eq!(settings.database_url.expose(), "postgres://localhost/scaffold");
+        assert_eq!(settings.telemetry.service_name, "scaffold");
+        assert_eq!(settings.telemetry.endpoints, Endpoints::default());
+    }
+
+    /// The spec's settings that may be unset: from either source, and unset where neither has
+    /// one or the one that does has it empty, as the spec reads it. Still from one source alone.
+    #[test]
+    fn an_otel_setting_is_unset_where_it_is_missing_or_empty() {
+        let files = || files("OTEL_IN_FILE=otlp\nOTEL_EMPTY_IN_FILE=");
+        let mut sources = Sources {
+            files: files(),
+            process: process(&[("OTEL_IN_PROCESS", "none"), ("OTEL_EMPTY_IN_PROCESS", "")]),
+        };
+        assert_eq!(sources.optional("OTEL_IN_FILE"), Ok(Some(LogsExporter::Otlp)));
+        assert_eq!(sources.optional("OTEL_IN_PROCESS"), Ok(Some(LogsExporter::None)));
+        for unset in ["OTEL_EMPTY_IN_FILE", "OTEL_EMPTY_IN_PROCESS", "OTEL_IN_NEITHER"] {
+            assert_eq!(sources.optional::<LogsExporter>(unset), Ok(None), "{unset}");
+        }
+        sources.finish().unwrap();
+
+        let mut sources =
+            Sources { files: files(), process: process(&[("OTEL_EMPTY_IN_FILE", "")]) };
+        let error = sources.optional::<LogsExporter>("OTEL_EMPTY_IN_FILE").unwrap_err();
+        assert_eq!(
+            error,
+            format!("OTEL_EMPTY_IN_FILE: set in {Base} and in the process environment")
+        );
+
+        let mut sources = Sources { files: files(), process: process(&[("OTEL_BAD", "console")]) };
+        let error = sources.optional::<LogsExporter>("OTEL_BAD").unwrap_err();
+        assert_eq!(error, "OTEL_BAD=console: otlp or none");
+    }
+
+    /// The headers are read as a secret: an error names the key, and the value is in no `Debug`,
+    /// whether of the secret or of the settings that hold it once it is exposed.
+    #[test]
+    fn the_exporters_headers_are_a_secret() {
+        let mut sources = Sources {
+            files: files(
+                "OTEL_BAD=authorization=hunter2%\nOTEL_GOOD=authorization=Basic%20hunter2",
+            ),
+            process: process(&[]),
+        };
+        let error = sources.optional_secret::<Headers>("OTEL_BAD").unwrap_err();
+        assert_eq!(error, "OTEL_BAD: a % in a value is two hex digits of UTF-8");
+        let headers = sources.optional_secret::<Headers>("OTEL_GOOD").unwrap().unwrap();
+        assert_eq!(format!("{headers:?}"), "Secret(..)");
+        assert!(matches!(sources.optional_secret::<Headers>("OTEL_UNSET"), Ok(None)));
+
+        let text = include_str!("../.env").replace(
+            "OTEL_EXPORTER_OTLP_HEADERS=\n",
+            "OTEL_EXPORTER_OTLP_HEADERS=authorization=Basic%20hunter2\n",
+        );
+        let process =
+            process(&[("DATABASE_URL", "postgres://scaffold:hunter2@localhost/scaffold")]);
+        let settings = Settings::from_sources(Sources { files: files(&text), process }).unwrap();
+        let shown = format!("{:?} {:?}", settings.database_url, settings.telemetry);
+        assert!(shown.contains(r#"headers: Headers(["authorization"])"#), "{shown}");
+        assert!(!shown.contains("hunter2"), "{shown}");
+    }
+
+    /// A signal's own headers, which the exporter would lay over the ones read here unparsed, stop
+    /// the boot, named by the key alone. Empty is unset, as the spec reads it.
+    #[test]
+    fn a_signals_own_headers_are_refused() {
+        let database = ("DATABASE_URL", "postgres://localhost/scaffold");
+        for key in SIGNAL_HEADERS {
+            let pairs = [database, (key, "authorization=Basic%20hunter2")];
+            let environment = process(&pairs);
+            let sources = Sources { files: files(include_str!("../.env")), process: environment };
+            let Err(error) = Settings::from_sources(sources) else { panic!("{key}") };
+            assert_eq!(
+                error,
+                format!("{key}: every signal's headers are OTEL_EXPORTER_OTLP_HEADERS")
+            );
+
+            let pairs = [database, (key, "")];
+            let environment = process(&pairs);
+            let sources = Sources { files: files(include_str!("../.env")), process: environment };
+            assert!(Settings::from_sources(sources).is_ok(), "{key}");
+        }
+    }
+
+    /// Logs that are off have no endpoint, so one set for them stops the boot. Logs that are on
+    /// take their own, or none, so that they go under the endpoint of all signals.
+    #[test]
+    fn logs_that_are_off_have_no_endpoint_of_their_own() {
+        let logs = |exporter: &str, own: &str| {
+            let text = include_str!("../.env")
+                .replace("OTEL_LOGS_EXPORTER=otlp\n", &format!("OTEL_LOGS_EXPORTER={exporter}\n"))
+                .replace(
+                    "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT=\n",
+                    &format!("OTEL_EXPORTER_OTLP_LOGS_ENDPOINT={own}\n"),
+                );
+            let mut sources = Sources { files: files(&text), process: process(&[]) };
+            sources.logs()
+        };
+        let loki: Endpoint = "http://loki/otlp".parse().unwrap();
+        assert_eq!(logs("otlp", ""), Ok(Logs::Otlp(None)));
+        assert_eq!(logs("otlp", "http://loki/otlp"), Ok(Logs::Otlp(Some(loki))));
+        assert_eq!(logs("none", ""), Ok(Logs::Off));
+        assert_eq!(
+            logs("none", "http://loki/otlp").unwrap_err(),
+            "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT: set, and OTEL_LOGS_EXPORTER=none sends no logs",
+        );
+    }
+
+    /// Empty is unset for the spec's variables alone, so a setting of the project's own can't be
+    /// read as one that may be.
+    #[test]
+    #[should_panic = "GRPC_SOCKET: empty is unset for the spec's variables alone"]
+    fn only_a_spec_variable_may_be_unset() {
+        let mut sources = Sources { files: files("GRPC_SOCKET="), process: process(&[]) };
+        let _unread = sources.optional::<SocketAddr>("GRPC_SOCKET");
     }
 
     #[test]

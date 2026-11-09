@@ -69,7 +69,7 @@ impl Listener for Limited {
         // Each response is written whole, so no write waits on the one before it to be
         // acknowledged, as gRPC's socket doesn't either.
         if let Err(error) = stream.set_nodelay(true) {
-            eprintln!("REST: TCP_NODELAY: {error}");
+            tracing::warn!(%error, "REST: TCP_NODELAY");
         }
         let held = Held {
             stream,

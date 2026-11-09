@@ -11,8 +11,15 @@ wildcards = "deny"
 # A workspace member has a path and no version, which is not a wildcard. This holds only for a crate
 # with `publish = false`.
 allow-wildcard-paths = true
-# A crate this project has decided against gets a line here, with the reason.
-deny = []
+# A crate this project has decided against gets a line here, with the reason. `db` is the service's
+# own, and `wrappers` names every crate that may depend on it, so `telemetry`, which depends on no
+# crate of the workspace so that it can move to a repo of its own, can't.
+deny = [
+  { crate = "db", wrappers = [
+    "db",
+    "scaffold",
+  ], reason = "telemetry depends on no crate of the workspace" },
+]
 
 [sources]
 unknown-registry = "deny"

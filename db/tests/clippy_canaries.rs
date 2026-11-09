@@ -217,3 +217,16 @@ fn env_vars() -> std::env::Vars {
 fn env_vars_os() -> std::env::VarsOs {
     std::env::vars_os()
 }
+
+// Not entries of `clippy.toml` but lints of `Cargo.toml`'s, which a lower priority or an `allow`
+// beside them would turn off with no word. Every crate of the workspace takes them, this one too.
+
+#[expect(clippy::print_stdout, reason = "the canary of print_stdout")]
+fn print_stdout() {
+    println!("canary");
+}
+
+#[expect(clippy::print_stderr, reason = "the canary of print_stderr")]
+fn print_stderr() {
+    eprintln!("canary");
+}

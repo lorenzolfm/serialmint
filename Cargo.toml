@@ -23,11 +23,17 @@ tonic = { workspace = true }
 tonic-health = { workspace = true }
 tonic-prost = { workspace = true }
 tonic-reflection = { workspace = true }
-# The `Timestamp` that the wire sends a time as, which prost maps `google.protobuf.Timestamp` to.
+# The `Timestamp` that the wire sends a time as, which prost maps `google.protobuf.Timestamp` to,
+# and the descriptors that gRPC's methods are read from, for the request layer.
 prost-types = { workspace = true }
 # The time that a row holds, which a handler puts on the wire as a `Timestamp` in gRPC, and
 # `formatting`, as RFC 3339 text in REST.
 time = { workspace = true, features = ["formatting"] }
+# The process's logs, traces and metrics, and the request layer that both servers share, set up from
+# the settings. Only the bin depends on it, so only the bin knows the SDK and the exporter.
+telemetry = { workspace = true }
+# The events that the servers log, which `telemetry` writes and exports.
+tracing = { workspace = true }
 # To parse the wire's text into the uuid that `db::types::Uuidv7` takes.
 uuid = { workspace = true }
 
@@ -38,6 +44,10 @@ deadpool = { workspace = true, features = ["managed"] }
 db = { workspace = true, features = ["testing"] }
 # To make the errors of a statement, as a test of the status for each `db::Error` does.
 diesel = { workspace = true }
+# To gunzip what the binary exports, in the tests' OTLP receiver.
+flate2 = { workspace = true }
+# To decode what the binary exports, in the tests' OTLP receiver.
+opentelemetry-proto = { workspace = true }
 proptest = { workspace = true }
 # To write a REST request's JSON and read its response's.
 serde_json = { workspace = true }
@@ -58,17 +68,22 @@ tonic-prost-build = { workspace = true }
 workspace = true
 
 [workspace]
-members = ["db"]
+members = ["db", "telemetry"]
 
 # A dependency goes here and a crate names it with `workspace = true`, so that the workspace agrees
 # on one version. Each has `default-features = false` and names the features it uses, so that what
 # the build takes is written down and a new default of a crate can't add to it.
 [workspace.dependencies]
+# The `async_trait` that `opentelemetry-http`'s client trait is written with, which tonic and axum
+# build already.
+async-trait = { version = "0.1.92", default-features = false }
 # `http1` only: what a probe, a browser and a webhook speak. `json` and `query` for the bodies and
-# the query strings that a handler takes, and `tokio` for `axum::serve`.
+# the query strings that a handler takes, `matched-path` for the route that the request layer
+# records a request by, and `tokio` for `axum::serve`.
 axum = { version = "0.8.9", features = [
   "http1",
   "json",
+  "matched-path",
   "query",
   "tokio",
 ], default-features = false }
@@ -85,6 +100,49 @@ diesel-async = { version = "0.9.2", features = ["deadpool", "postgres"], default
 # The `Stream` that diesel-async gives a statement's rows as, which `db` reads a row at a time
 # where it stops early. diesel-async and tokio-postgres already build it, and it is traits only.
 futures-core = { version = "0.3.34", default-features = false }
+# `rust_backend`, which is miniz_oxide, and no C. opentelemetry-otlp builds it already, to gzip.
+flate2 = { version = "1.1.11", features = ["rust_backend"], default-features = false }
+# The request and the response that both servers share, which `telemetry`'s layer reads, and the
+# exporter's requests. `std`, as their types need it.
+http = { version = "1.5.0", features = ["std"], default-features = false }
+# The trait of a response's body, which `telemetry` wraps, as both servers' bodies are one.
+http-body = { version = "1.1.0", default-features = false }
+# The OpenTelemetry API, which does nothing until `telemetry` installs a provider: `db` counts its
+# retries through it, and `telemetry` reads a span's context. Each crate adds the signals it uses.
+opentelemetry = { version = "0.33.1", default-features = false }
+# The SDK, which batches what the process records and hands it to the exporter. `internal-logs`, so
+# that an export that fails says so on stdout, as a `tracing` event under an `opentelemetry` target,
+# which `telemetry` keeps out of what it exports.
+opentelemetry_sdk = { version = "0.33.1", features = [
+  "internal-logs",
+  "logs",
+  "metrics",
+  "trace",
+], default-features = false }
+# `opentelemetry-otlp`'s client trait and the hyper client under it. The client is `telemetry`'s, as
+# the SDK's batches run on threads of their own, and hyper's needs the runtime.
+opentelemetry-http = { version = "0.33.1", features = ["hyper"], default-features = false }
+# OTLP over HTTP with protobuf, gzipped: the spec's default for an SDK, and what Loki, Tempo and
+# Mimir all take. No client of its own, as `telemetry` gives it one, and no gRPC.
+opentelemetry-otlp = { version = "0.33.1", features = [
+  "gzip-http",
+  "http-proto",
+  "internal-logs",
+  "logs",
+  "metrics",
+  "trace",
+], default-features = false }
+# The protobuf types of OTLP, which the tests' collector decodes what the binary sends with.
+opentelemetry-proto = { version = "0.33.1", features = [
+  "gen-tonic-messages",
+  "logs",
+  "metrics",
+  "trace",
+], default-features = false }
+# What turns a `tracing` event into an OTLP log record.
+opentelemetry-appender-tracing = { version = "0.33.1", default-features = false }
+# For `telemetry`'s future and body, which wrap a pinned one each. tower and hyper build it already.
+pin-project-lite = { version = "0.2.17", default-features = false }
 prost = { version = "0.14.4", features = ["derive"], default-features = false }
 # No `std`, which adds the conversions to and from `SystemTime` and `std::error::Error` impls. A
 # handler makes a `Timestamp` from a row's time, field by field.
@@ -93,6 +151,7 @@ prost-types = { version = "0.14.4", default-features = false }
 proptest = { version = "1.12.0", features = ["std"], default-features = false }
 serde = { version = "1.0.229", features = ["derive", "std"], default-features = false }
 serde_json = { version = "1.0.154", features = ["std"], default-features = false }
+telemetry = { path = "telemetry" }
 time = { version = "0.3.55", features = ["std"], default-features = false }
 tokio = { version = "1.54.1", features = [
   "macros",
@@ -110,6 +169,19 @@ tonic-prost = { version = "0.14.9", default-features = false }
 tonic-prost-build = { version = "0.14.9", features = ["transport"], default-features = false }
 tonic-reflection = { version = "0.14.9", features = ["server"], default-features = false }
 tower = { version = "0.5.3", default-features = false }
+# `std`, for the macros' events to reach a subscriber that is set for the whole process.
+tracing = { version = "0.1.44", features = ["std"], default-features = false }
+# What turns a `tracing` span into an OTel span. Not `tracing-log` nor `metrics`.
+tracing-opentelemetry = { version = "0.34.0", default-features = false }
+# `fmt`, for readable lines on stdout, and `env-filter`, for RUST_LOG's directives. Not `ansi`, so a
+# line holds no escape codes wherever it is read, nor `tracing-log`, so a crate that logs through
+# `log`, as tokio-postgres does, reaches no line at all.
+tracing-subscriber = { version = "0.3.23", features = [
+  "env-filter",
+  "fmt",
+  "registry",
+  "std",
+], default-features = false }
 # `std`, as a uuid is parsed from the wire and from a row. `db` adds `v7`, to make one.
 uuid = { version = "1.29.0", features = ["std"], default-features = false }
 
@@ -137,6 +209,11 @@ as_conversions = { level = "warn", priority = 2 }
 expect_used = { level = "warn", priority = 2 }
 implicit_clone = { level = "warn", priority = 2 }
 panic = { level = "warn", priority = 2 }
+# A line of the process's goes through `tracing`, which `telemetry` writes, and so `RUST_LOG`
+# filters it. `main` has its last words before there is a subscriber, as the error that it returns,
+# which Rust prints and no macro does.
+print_stderr = { level = "warn", priority = 2 }
+print_stdout = { level = "warn", priority = 2 }
 str_to_string = { level = "warn", priority = 2 }
 todo = { level = "warn", priority = 2 }
 try_err = { level = "warn", priority = 2 }

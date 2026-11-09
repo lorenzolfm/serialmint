@@ -32,23 +32,29 @@ pub mod testing;
 mod allows;
 mod conn;
 mod error;
+mod metrics;
 mod shape;
 mod tx;
 
 #[cfg(test)]
 mod tests;
 
-use std::{num::NonZeroUsize, sync::Arc, time::Duration};
+use std::{
+    num::NonZeroUsize,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use diesel::ConnectionError;
 use diesel_async::{
     AsyncConnection as _, AsyncPgConnection, SimpleAsyncConnection as _,
     pooled_connection::{
-        AsyncDieselConnectionManager, ManagerConfig, RecyclingMethod, deadpool::Pool,
+        AsyncDieselConnectionManager, ManagerConfig, RecyclingMethod,
+        deadpool::{Object, Pool},
     },
 };
 use time::OffsetDateTime;
-use tokio_postgres::config::{ChannelBinding, SslMode};
+use tokio_postgres::config::{ChannelBinding, Host, SslMode};
 
 use crate::error::BuildFailure;
 pub use crate::{
@@ -92,6 +98,19 @@ impl WaitTimeout {
     }
 }
 
+/// What the pool's metrics name it by: the database, or where the URL names none, the user, whose
+/// name the server takes for it. Where the URL names neither, the user is the system's, which only
+/// connecting learns, so the first host that it names. `None` where every one of them is empty.
+fn pool_name(config: &tokio_postgres::Config) -> Option<String> {
+    let named = [config.get_dbname(), config.get_user()].into_iter().flatten().map(str::to_owned);
+    let hosts = config.get_hosts().iter().map(|host| match host {
+        Host::Tcp(name) => name.clone(),
+        Host::Unix(path) => path.display().to_string(),
+    });
+    let addresses = config.get_hostaddrs().iter().map(ToString::to_string);
+    named.chain(hosts).chain(addresses).find(|name| !name.is_empty())
+}
+
 /// A connection to `url`, with the [`SESSION`] settings on it.
 async fn connect(url: &str) -> Result<Conn, ConnectionError> {
     let mut conn = Conn::establish(url).await?;
@@ -105,6 +124,7 @@ async fn connect(url: &str) -> Result<Conn, ConnectionError> {
 pub struct Db {
     pool: Pool<Conn>,
     clock: Arc<Clock>,
+    metrics: metrics::Recorder,
 }
 
 impl Db {
@@ -157,6 +177,10 @@ impl Db {
         if config.get_hosts().is_empty() && config.get_hostaddrs().is_empty() {
             return Err(BuildError(BuildFailure::NoHost));
         }
+        // A URL whose every host is empty, such as `postgres://,`, names none either.
+        let Some(pool_name) = pool_name(&config) else {
+            return Err(BuildError(BuildFailure::NoHost));
+        };
 
         // diesel-async connects with no TLS, and tokio-postgres asks a socket for it too, so a
         // URL that requires it would fail every connection. The modes that work are named, and
@@ -190,7 +214,16 @@ impl Db {
         #[expect(clippy::expect_used, reason = "deadpool's build fails in no other way")]
         let pool = pool.expect("deadpool refuses timeouts with no runtime, and this names one");
 
-        Ok(Self { pool, clock })
+        let metrics = metrics::Recorder::new(pool.clone(), &pool_name);
+        Ok(Self { pool, clock, metrics })
+    }
+
+    /// A connection from the pool, and how long taking it took, for the metrics.
+    async fn connection(&self) -> Result<Object<Conn>, Error> {
+        let waited = Instant::now();
+        let conn = self.pool.get().await;
+        self.metrics.get().waited(waited.elapsed().as_secs_f64());
+        conn.map_err(Error::Pool)
     }
 
     /// Runs `body` in a transaction that reads and doesn't write, and commits it whatever `body`
@@ -200,8 +233,8 @@ impl Db {
         &self,
         body: impl AsyncFn(&mut ReadConn<'_>) -> Result<T, Error>,
     ) -> Result<T, Error> {
-        let mut conn = self.pool.get().await.map_err(Error::Pool)?;
-        tx::run::<tx::Read, T>(&mut conn, &*self.clock, body).await
+        let mut conn = self.connection().await?;
+        tx::run::<tx::Read, T>(&mut conn, &*self.clock, self.metrics.get(), body).await
     }
 
     /// Runs `body` in a transaction that may write, and commits it if `body` returns `Ok`.
@@ -238,7 +271,7 @@ impl Db {
         &self,
         body: impl AsyncFn(&mut WriteConn<'_>) -> Result<T, Error>,
     ) -> Result<T, Error> {
-        let mut conn = self.pool.get().await.map_err(Error::Pool)?;
-        tx::run::<tx::Write, T>(&mut conn, &*self.clock, body).await
+        let mut conn = self.connection().await?;
+        tx::run::<tx::Write, T>(&mut conn, &*self.clock, self.metrics.get(), body).await
     }
 }

@@ -9,6 +9,7 @@ use diesel::{
 };
 use diesel_async::{AnsiTransactionManager, SimpleAsyncConnection as _, TransactionManager as _};
 use time::OffsetDateTime;
+use tracing::{Instrument as _, field::Empty};
 
 use crate::{
     Conn, Error, ReadConn, TxnAt, WriteConn,
@@ -17,6 +18,7 @@ use crate::{
         sealed::{Session, Standing},
     },
     error::SerializationFailure,
+    metrics::Metrics,
 };
 
 /// The level is written out, as the server's default is only the second line of defense.
@@ -41,6 +43,12 @@ pub type Clock = dyn Fn() -> OffsetDateTime + Send + Sync;
 pub(crate) trait Mode {
     const BEGIN: &'static str;
 
+    /// `read` or `write`, which each attempt's span and the metrics carry.
+    const NAME: &'static str;
+
+    /// What each attempt's span is called.
+    const SPAN: &'static str;
+
     /// Whether a closure's `Err` commits, where the server hadn't aborted the transaction, nor a
     /// write miscounted it, which a read can't. A read writes nothing, and Postgres holds that what
     /// a transaction read is valid only once it has committed, a read that isn't deferrable
@@ -57,6 +65,8 @@ pub(crate) enum Read {}
 
 impl Mode for Read {
     const BEGIN: &'static str = READ;
+    const NAME: &'static str = "read";
+    const SPAN: &'static str = "read transaction";
     const COMMITS_AN_ERROR: bool = true;
 
     type Session<'conn> = ReadConn<'conn>;
@@ -70,6 +80,8 @@ pub(crate) enum Write {}
 
 impl Mode for Write {
     const BEGIN: &'static str = WRITE;
+    const NAME: &'static str = "write";
+    const SPAN: &'static str = "write transaction";
     const COMMITS_AN_ERROR: bool = false;
 
     type Session<'conn> = WriteConn<'conn>;
@@ -116,21 +128,37 @@ impl<T> Attempt<T> {
 }
 
 /// Runs `body` in a transaction of `M`, at most [`ATTEMPTS_MAX`] times. The clock is read once at
-/// the start of each.
+/// the start of each. Each attempt is a span of its own, with its number, and one that fails to
+/// serialize marks its span and counts in `metrics`, as does a transaction that gives up.
 pub(crate) async fn run<M: Mode, T>(
     conn: &mut Conn,
     clock: &Clock,
+    metrics: &Metrics,
     body: impl AsyncFn(&mut M::Session<'_>) -> Result<T, Error>,
 ) -> Result<T, Error> {
     let mut attempt: u8 = 1;
     loop {
         assert!((1..=ATTEMPTS_MAX).contains(&attempt), "attempt {attempt}");
 
+        let span = tracing::info_span!(
+            "transaction",
+            otel.name = M::SPAN,
+            otel.status_code = Empty,
+            db.system.name = "postgresql",
+            db.transaction.mode = M::NAME,
+            db.transaction.attempt = i64::from(attempt),
+            error.type = Empty,
+        );
         let now = TxnAt::new(clock());
-        match run_once::<M, T>(conn, now, &body).await {
+        match run_once::<M, T>(conn, now, &body).instrument(span.clone()).await {
             Attempt::Done(result) => return result,
             Attempt::Retry(failure) => {
+                // The SQLSTATE of a failure to serialize, as the conventions name a database's.
+                span.record("error.type", "40001");
+                span.record("otel.status_code", "error");
+                metrics.serialization_failure::<M>();
                 if attempt == ATTEMPTS_MAX {
+                    metrics.exhausted::<M>();
                     return Err(failure.into_error());
                 }
             },

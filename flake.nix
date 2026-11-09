@@ -182,15 +182,22 @@
 
           # The package and what it links. The user is a number, as the image has no /etc/passwd to
           # name one in. The commit is read here and nowhere else, so a new commit rebuilds only the
-          # image.
+          # image, and it is `service.version` on everything the image exports. `RUST_LOG` is the
+          # tracked `.env`'s, which the image doesn't ship, so a deployment that sets neither still
+          # boots, and one that sets either replaces the image's.
+          revision = self.rev or "dirty";
           uncheckedImage = pkgs.dockerTools.buildLayeredImage {
             name = common.pname;
             tag = "local";
             config = {
               Entrypoint = [ binary ];
+              Env = [
+                "SERVICE_VERSION=${revision}"
+                "RUST_LOG=info"
+              ];
               User = "65532:65532";
               Labels = {
-                "org.opencontainers.image.revision" = self.rev or "dirty";
+                "org.opencontainers.image.revision" = revision;
                 "org.opencontainers.image.source" = scaffold.meta.homepage;
               };
             };

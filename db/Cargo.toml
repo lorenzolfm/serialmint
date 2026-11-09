@@ -14,9 +14,14 @@ deadpool = { workspace = true }
 diesel = { workspace = true }
 diesel-async = { workspace = true }
 futures-core = { workspace = true }
+# `metrics`, for the pool's and the retries' counts, which record nothing until the process installs
+# a provider.
+opentelemetry = { workspace = true, features = ["metrics"] }
 time = { workspace = true }
 tokio = { workspace = true, optional = true }
 tokio-postgres = { workspace = true }
+# A span for each attempt at a transaction, which does nothing until the process has a subscriber.
+tracing = { workspace = true }
 # `v7`, for `Uuidv7::new`, which makes a public id. It brings `rng`, and with it `getrandom`, for
 # the bits that follow the time.
 uuid = { workspace = true, features = ["v7"] }
@@ -27,10 +32,19 @@ uuid = { workspace = true, features = ["v7"] }
 db = { path = ".", features = ["testing"] }
 # `managed`, for the type of a pool's timeout, which a test matches on.
 deadpool = { workspace = true, features = ["managed"] }
+# `trace`, for the tracer that a test's spans are recorded by.
+opentelemetry = { workspace = true, features = ["metrics", "trace"] }
+# `testing`, for the SDK's exporters that keep what they are given in memory, which a test reads
+# the spans and the metrics from.
+opentelemetry_sdk = { workspace = true, features = ["testing"] }
 proptest = { workspace = true }
 time = { workspace = true }
 # `time`, for the tests that wait for the server or race a statement.
 tokio = { workspace = true, features = ["sync", "time"] }
+# What turns the spans of a test into OTel spans, under a subscriber of the test's own.
+tracing = { workspace = true }
+tracing-opentelemetry = { workspace = true }
+tracing-subscriber = { workspace = true }
 
 [lints]
 workspace = true

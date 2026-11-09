@@ -5,6 +5,9 @@ mod samples;
 
 use std::error::Error;
 
+use prost::Message as _;
+use prost_types::FileDescriptorSet;
+use telemetry::Requests;
 use tokio::net::TcpListener;
 use tonic::{
     Request, Response, Status,
@@ -39,9 +42,9 @@ impl From<FieldError> for Status {
 }
 
 /// What a client gets for a failure of the database: the code for what the client can do about
-/// it, with [`DbFailure`]'s message. The error itself goes to stderr.
+/// it, with [`DbFailure`]'s message. The error itself goes to the log.
 fn db_status(error: &db::Error) -> Status {
-    eprintln!("database error: {error}");
+    tracing::error!(%error, "database error");
     let failure = DbFailure::of(error);
     let message = failure.message();
     match failure {
@@ -50,6 +53,28 @@ fn db_status(error: &db::Error) -> Status {
         DbFailure::CommitUnknown => Status::unknown(message),
         DbFailure::Internal => Status::internal(message),
     }
+}
+
+/// The descriptors that reflection answers from, besides its own, which it adds.
+const REFLECTED: [&[u8]; 2] = [proto::FILE_DESCRIPTOR_SET, tonic_health::pb::FILE_DESCRIPTOR_SET];
+
+/// Every method that the server serves, as `package.Service/Method`, from the descriptors of each
+/// service, reflection's too. So the request layer records a call to any other by a constant, and
+/// not by what the client sent.
+fn methods() -> Result<Vec<String>, prost::DecodeError> {
+    let mut methods = Vec::new();
+    let all = REFLECTED.into_iter().chain([tonic_reflection::pb::v1::FILE_DESCRIPTOR_SET]);
+    for descriptors in all {
+        for file in FileDescriptorSet::decode(descriptors)?.file {
+            for service in &file.service {
+                let service_name = format!("{}.{}", file.package(), service.name());
+                let named =
+                    service.method.iter().map(|method| format!("{service_name}/{}", method.name()));
+                methods.extend(named);
+            }
+        }
+    }
+    Ok(methods)
 }
 
 /// Serves until `shutdown` resolves, then finishes what is in flight.
@@ -62,15 +87,17 @@ pub async fn serve(
     health_reporter.set_serving::<ScaffoldServer<ScaffoldService>>().await;
     health_reporter.set_serving::<SamplesServer<samples::SamplesService>>().await;
 
-    let reflection = tonic_reflection::server::Builder::configure()
-        .register_encoded_file_descriptor_set(proto::FILE_DESCRIPTOR_SET)
-        .register_encoded_file_descriptor_set(tonic_health::pb::FILE_DESCRIPTOR_SET)
-        .build_v1()?;
+    let mut reflection = tonic_reflection::server::Builder::configure();
+    for descriptors in REFLECTED {
+        reflection = reflection.register_encoded_file_descriptor_set(descriptors);
+    }
+    let reflection = reflection.build_v1()?;
 
     // tonic's default, which it applies only to a socket that it binds itself.
     let incoming = TcpIncoming::from(listener).with_nodelay(Some(true));
 
     transport::Server::builder()
+        .layer(Requests::grpc(&telemetry::meter(), methods()?))
         .add_service(health_service)
         .add_service(reflection)
         .add_service(ScaffoldServer::new(ScaffoldService))

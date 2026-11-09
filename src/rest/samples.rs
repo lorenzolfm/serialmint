@@ -240,11 +240,11 @@ fn timestamp(at: OffsetDateTime) -> Result<String, Refusal> {
     match text {
         Some(Ok(text)) => Ok(text),
         Some(Err(error)) => {
-            eprintln!("a time that RFC 3339 can't write: {at}: {error}");
+            tracing::error!(%at, %error, "a time that RFC 3339 can't write");
             Err(Refusal::internal())
         },
         None => {
-            eprintln!("a time that UTC can't hold: {at}");
+            tracing::error!(%at, "a time that UTC can't hold");
             Err(Refusal::internal())
         },
     }

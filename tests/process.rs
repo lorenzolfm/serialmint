@@ -1,6 +1,12 @@
 //! The real binary, started and stopped as a deployment does. `grpc`, `rest` and `proto` live in
 //! the bin, so this can't name the services: it asks gRPC through the clients of health and
-//! reflection, and REST what a liveness probe does.
+//! reflection, and REST over a socket by hand. `telemetry` holds what it exports, to `collector`.
+
+// Under `process/`, so that cargo doesn't take either for a test of its own.
+#[path = "process/collector.rs"]
+mod collector;
+#[path = "process/telemetry.rs"]
+mod telemetry;
 
 use std::{
     fs, io,
@@ -32,6 +38,10 @@ const NO_DATABASE: &str = "postgres://scaffold@127.0.0.1:1/scaffold";
 /// The most that a settings file may hold, as `src/env.rs` says.
 const BYTES_MAX: usize = 65535;
 
+/// The settings with no working default that a boot needs, which no test of either is about.
+const LOG: (&str, &str) = ("RUST_LOG", "info");
+const VERSION: (&str, &str) = ("SERVICE_VERSION", "test");
+
 /// With no `.env` in its working directory, as in the image, every setting comes from the process
 /// environment.
 #[tokio::test]
@@ -47,6 +57,8 @@ async fn serves_on_both_sockets_until_sigterm() {
             ("GRPC_SOCKET", &grpc_address.to_string()),
             ("REST_SOCKET", &rest_address.to_string()),
             ("DATABASE_URL", database.url()),
+            LOG,
+            VERSION,
         ],
     )
     .spawn()
@@ -86,7 +98,7 @@ async fn serves_on_both_sockets_until_sigterm() {
 async fn reads_the_settings_files_in_its_working_directory() {
     let (grpc_address, rest_address) = free_addresses();
     let directory = directory("reads_the_settings_files_in_its_working_directory");
-    let base = format!("GRPC_SOCKET={grpc_address}\nREST_SOCKET=127.0.0.1:1\n");
+    let base = format!("GRPC_SOCKET={grpc_address}\nREST_SOCKET=127.0.0.1:1\n{}", others());
     fs::write(directory.join(".env"), base).unwrap();
     fs::write(directory.join(".env.override"), format!("REST_SOCKET={rest_address}\n")).unwrap();
 
@@ -129,25 +141,25 @@ async fn a_wrong_setting_stops_the_boot_and_is_named() {
 }
 
 /// Each wrong setting, one at a time, with all else right.
-fn refusals() -> [Refused; 10] {
+fn refusals() -> [Refused; 15] {
     [
         Refused {
             name: "missing",
-            base: Some(sockets()),
+            base: Some(settings()),
             over: None,
             environment: &[],
             error: "DATABASE_URL: not set",
         },
         Refused {
             name: "empty",
-            base: Some(sockets()),
+            base: Some(settings()),
             over: None,
             environment: &[("DATABASE_URL", "")],
             error: "DATABASE_URL: empty",
         },
         Refused {
             name: "no_host",
-            base: Some(sockets()),
+            base: Some(settings()),
             over: None,
             environment: &[("DATABASE_URL", "dbname=scaffold")],
             error: "DATABASE_URL: the database URL names no host, so every connection would fail",
@@ -161,21 +173,21 @@ fn refusals() -> [Refused; 10] {
         },
         Refused {
             name: "not_in_base",
-            base: Some(sockets()),
+            base: Some(settings()),
             over: Some("GRPC_SOKCET=127.0.0.1:3\n"),
             environment: DATABASE,
             error: ".env.override: GRPC_SOKCET: not in .env",
         },
         Refused {
             name: "read_by_nothing",
-            base: Some(format!("{}DB_POOL=10\n", sockets())),
+            base: Some(format!("{}DB_POOL=10\n", settings())),
             over: None,
             environment: DATABASE,
             error: ".env: DB_POOL: read by nothing",
         },
         Refused {
             name: "set_twice",
-            base: Some(sockets()),
+            base: Some(settings()),
             over: None,
             environment: &[("REST_SOCKET", "127.0.0.1:3"), ("DATABASE_URL", NO_DATABASE)],
             error: "REST_SOCKET: set in .env and in the process environment",
@@ -186,6 +198,57 @@ fn refusals() -> [Refused; 10] {
             over: None,
             environment: DATABASE,
             error: ".env:1: a key is A-Z, 0-9 and _, and doesn't start with a digit",
+        },
+        Refused {
+            name: "protocol",
+            base: Some(format!("{}OTEL_EXPORTER_OTLP_PROTOCOL=grpc\n", settings())),
+            over: None,
+            environment: DATABASE,
+            error: "OTEL_EXPORTER_OTLP_PROTOCOL=grpc: the exporter speaks only http/protobuf",
+        },
+        // The text that is refused holds the credential, so the error names the key alone.
+        Refused {
+            name: "endpoint_credential",
+            base: Some(format!(
+                "{}OTEL_EXPORTER_OTLP_ENDPOINT=http://user:hunter2@alloy:4318\n",
+                settings()
+            )),
+            over: None,
+            environment: DATABASE,
+            error: "OTEL_EXPORTER_OTLP_ENDPOINT: a credential goes in OTEL_EXPORTER_OTLP_HEADERS",
+        },
+        // The exporter would lay it over the headers that were read, unparsed, so it is refused,
+        // and by the key alone.
+        Refused {
+            name: "signal_headers",
+            base: Some(settings()),
+            over: None,
+            environment: &[
+                ("DATABASE_URL", NO_DATABASE),
+                ("OTEL_EXPORTER_OTLP_METRICS_HEADERS", "authorization=Basic%20hunter2"),
+            ],
+            error: "OTEL_EXPORTER_OTLP_METRICS_HEADERS: every signal's headers are \
+                    OTEL_EXPORTER_OTLP_HEADERS",
+        },
+        Refused {
+            name: "logs_endpoint_unused",
+            base: Some(format!(
+                "{}OTEL_LOGS_EXPORTER=none\nOTEL_EXPORTER_OTLP_LOGS_ENDPOINT=http://loki/otlp\n",
+                settings()
+            )),
+            over: None,
+            environment: DATABASE,
+            error: "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT: set, and OTEL_LOGS_EXPORTER=none sends no \
+                    logs",
+        },
+        Refused {
+            name: "log_filter",
+            base: Some(settings().replace("RUST_LOG=info", "RUST_LOG=info,scaffold=loud")),
+            over: None,
+            environment: DATABASE,
+            error: "RUST_LOG=info,scaffold=loud: error parsing level filter: expected one of \
+                    \\\"off\\\", \\\"error\\\", \\\"warn\\\", \\\"info\\\", \\\"debug\\\", \
+                    \\\"trace\\\", or a number 0-5",
         },
         // At the most, the file is read, and here it lacks `DATABASE_URL`. One byte more, it
         // isn't.
@@ -209,6 +272,16 @@ fn refusals() -> [Refused; 10] {
 /// Both sockets, at addresses that a refused boot never binds.
 fn sockets() -> String {
     "GRPC_SOCKET=127.0.0.1:1\nREST_SOCKET=127.0.0.1:2\n".to_owned()
+}
+
+/// The settings past the sockets and the database that a boot needs, as lines of a file.
+fn others() -> String {
+    format!("{}={}\n{}={}\n", LOG.0, LOG.1, VERSION.0, VERSION.1)
+}
+
+/// Every setting but the database's, which a refused boot never binds.
+fn settings() -> String {
+    format!("{}{}", sockets(), others())
 }
 
 /// The sockets, then a comment that brings the file to `bytes`.
@@ -272,6 +345,41 @@ fn binary(directory: &Path, environment: &[(&str, &str)]) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_scaffold"));
     command.current_dir(directory).env_clear().envs(environment.iter().copied()).kill_on_drop(true);
     command
+}
+
+/// Once the telemetry is set up, an error goes through it and not to stderr, as one that stops the
+/// boot before then does: here the gRPC socket that another holds. The process exits with 1.
+#[tokio::test]
+async fn an_error_after_the_boot_is_logged() {
+    let held = TcpListener::bind("127.0.0.1:0").unwrap();
+    let grpc_address = held.local_addr().unwrap();
+    let (_, rest_address) = free_addresses();
+    let directory = directory("an_error_after_the_boot_is_logged");
+    let grpc = grpc_address.to_string();
+    let rest = rest_address.to_string();
+    let environment = [
+        ("GRPC_SOCKET", grpc.as_str()),
+        ("REST_SOCKET", rest.as_str()),
+        ("DATABASE_URL", NO_DATABASE),
+        LOG,
+        VERSION,
+    ];
+
+    let output = binary(&directory, &environment).output();
+    let output = timeout(WAIT_MAX, output).await.unwrap().unwrap();
+    assert_eq!(output.status.code(), Some(1), "{}", output.status);
+    assert_eq!(String::from_utf8(output.stderr).unwrap(), "");
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let error = line_of(&stdout, &format!("stopped error=GRPC_SOCKET={grpc_address}: "));
+    assert!(error.contains(" ERROR "), "{error}");
+    drop(held);
+}
+
+/// The one line of `text` that holds `part`.
+fn line_of<'text>(text: &'text str, part: &str) -> &'text str {
+    let lines: Vec<_> = text.lines().filter(|line| line.contains(part)).collect();
+    assert_eq!(lines.len(), 1, "{part}: {text}");
+    lines[0]
 }
 
 /// SIGTERM, as a deployment sends, and the exit that says that it ended well.
