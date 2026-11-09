@@ -3,6 +3,7 @@
   toolchain,
   buildTools,
   clippyRun,
+  clippyGated,
   testRun,
   doctestLimit,
   testTools,
@@ -34,6 +35,7 @@ let
         toolchain
         buildTools
         clippyRun
+        clippyGated
         testRun
         doctestLimit
         testTools

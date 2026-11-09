@@ -226,6 +226,24 @@
           # `cfg(debug_assertions)`. Code behind that cfg is linted by neither.
           clippyRun = "--all-targets --workspace";
 
+          # clippy only warns of a `clippy.toml` path that it can't resolve, and `-D warnings`
+          # doesn't reach that warning, as it is no lint. So a mistyped path turns its lint off and
+          # the run passes. This runs `command`, its output where it would go, and fails on any
+          # warning that points into `clippy.toml`: by where it points and not by what it says,
+          # which differs with how the path is wrong ("does not refer to a reachable function",
+          # "expected a function, found a struct") and can differ with the nightly. A path whose
+          # crate clippy hasn't loaded gets no warning at all, which `db/tests/clippy_canaries.rs`
+          # catches. A function of shell, and not a script, as crane's `cargoWithProfile` is one. It
+          # leaves `$clippy_log` to its caller to remove: the sandbox goes, and `dev clippy` traps.
+          clippyGated = command: ''
+            clippy_log="$(mktemp)"
+            { ${command} 2>&1 1>&3 | tee "$clippy_log" >&2; } 3>&1
+            if grep --quiet --extended-regexp 'clippy\.toml:[0-9]+:[0-9]+' "$clippy_log"; then
+              echo "clippy.toml has a path above that clippy can't resolve, so its lint is off" >&2
+              exit 1
+            fi
+          '';
+
           # Against the dependencies the build compiled, so it compiles none of them again. `-D
           # warnings`, as every lint in Cargo.toml is set to `warn`, so without it the run always
           # passes and gates nothing.
@@ -234,9 +252,12 @@
             // {
               src = lintSrc;
               cargoArtifacts = deps;
-              # `clippyRun` names `--workspace`, and cargo takes it only once.
-              cargoExtraArgs = "--locked";
-              cargoClippyExtraArgs = "${clippyRun} -- -D warnings";
+              # In place of crane's, which runs clippy ungated.
+              buildPhase = ''
+                runHook preBuild
+                ${clippyGated "cargoWithProfile clippy --locked ${clippyRun} -- -D warnings"}
+                runHook postBuild
+              '';
               # A check: nothing to test, and no `target/` that anything builds on.
               doCheck = false;
               doInstallCargoArtifacts = false;
@@ -466,6 +487,7 @@
               toolchain
               buildTools
               clippyRun
+              clippyGated
               testRun
               doctestLimit
               onTestPostgres
