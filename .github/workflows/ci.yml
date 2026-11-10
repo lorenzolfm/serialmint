@@ -9,8 +9,11 @@
 
 name: ci
 
+# A draft runs nothing: each job below is skipped on one, so a draft costs no minutes. Marking it
+# ready for review starts the run, and each push after that starts another.
 on:
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
   push:
     branches: [main]
 
@@ -25,6 +28,7 @@ concurrency:
 
 jobs:
   clippy:
+    if: ${{ !github.event.pull_request.draft }}
     runs-on: ubuntu-latest
     # A cold store compiles every dependency, and clippy has no limit of its own.
     timeout-minutes: 30
@@ -58,105 +62,22 @@ jobs:
       - name: Clippy
         run: nix build -L --no-update-lock-file --out-link clippy .#checks.x86_64-linux.clippy
 
-  fmt:
+  # The checks that compile no dependency, in one job, so that the runner, nix and the store are
+  # paid for once: a job is billed by the minute, rounded up, and these take seconds each. Each step
+  # after the first runs after a failed one too, so that one doesn't hide what the others find.
+  checks:
+    if: ${{ !github.event.pull_request.draft }}
     runs-on: ubuntu-latest
-    # Compiles no dependency, so a cold store only fetches.
-    timeout-minutes: 10
+    # A cold store only fetches, and deny only fetches the advisories.
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-
-      - uses: cachix/install-nix-action@75c75c31ebece974e48ebc36b4ad125bd97bd97b # v31.11.3
-        with:
-          extra_nix_config: keep-outputs = true
-
-      # The nix store, as in `clippy`. The key takes only what the store holds: a change to the code
-      # rebuilds two empty derivations here, which isn't worth saving the same store again.
-      - uses: nix-community/cache-nix-action@7df957e333c1e5da7721f60227dbba6d06080569 # v7.0.2
-        with:
-          primary-key: >-
-            nix-${{ github.job }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('flake.nix',
-            'flake.lock', 'nix/**', 'rust-toolchain.toml') }}
-          restore-prefixes-first-match: nix-${{ github.job }}-${{ runner.os }}-${{ runner.arch }}-
-          save: ${{ github.ref == 'refs/heads/main' }}
-          gc-max-store-size: 0
-
-      - name: Formatting
-        run: >-
-          nix build -L --no-update-lock-file --keep-going --out-link fmt
-          .#checks.x86_64-linux.fmtRust .#checks.x86_64-linux.fmtNix
-          .#checks.x86_64-linux.fmtProto .#checks.x86_64-linux.lineWidth
-
-      # A grep of the code and not its formatting, so a step of its own, here as it builds nothing.
-      - name: Select expressions are one value
-        run: >-
-          nix build -L --no-update-lock-file --out-link select-expressions
-          .#checks.x86_64-linux.selectExpressionsAreOneValue
-
-      # What vulnix.toml lets through, as vulnix only warns on an entry the check refuses, and the
-      # weekly scan reads the file only once it's on main. Here, as it builds nothing.
-      - name: vulnix.toml entries
-        run: >-
-          nix build -L --no-update-lock-file --out-link vulnix-whitelist
-          .#checks.x86_64-linux.vulnixWhitelist
-
-  lint:
-    runs-on: ubuntu-latest
-    # Compiles no dependency, so a cold store only fetches, and deny only fetches the advisories.
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-          # Depth 2, as in `migrations`, so that `HEAD^1` is what `dev lint` compares the protocol
-          # with: `main` as it was before this, on a pull request's merge commit and on a push
-          # alike.
-          fetch-depth: 2
-
-      - uses: cachix/install-nix-action@75c75c31ebece974e48ebc36b4ad125bd97bd97b # v31.11.3
-        with:
-          extra_nix_config: keep-outputs = true
-
-      # The nix store, as in `clippy`. The key takes only what the store holds, as `dev` and the
-      # formatter read nothing of the crate.
-      - uses: nix-community/cache-nix-action@7df957e333c1e5da7721f60227dbba6d06080569 # v7.0.2
-        with:
-          primary-key: >-
-            nix-${{ github.job }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('flake.nix',
-            'flake.lock', 'nix/**', 'rust-toolchain.toml') }}
-          restore-prefixes-first-match: nix-${{ github.job }}-${{ runner.os }}-${{ runner.arch }}-
-          save: ${{ github.ref == 'refs/heads/main' }}
-          gc-max-store-size: 0
-
-      # Shellcheck runs as these build. A step of its own, so that a recipe it rejects doesn't read
-      # as a failed Deny, and nothing else here builds the formatter.
-      - name: Build the dev CLI and the formatter
-        run: nix build -L --no-update-lock-file --out-link dev .#dev .#formatter.x86_64-linux
-
-      # A step and not a flake check: a derivation has no network, so it would check against the
-      # advisories of when it built, as old as the cache's hit of it.
-      - name: Deny
-        run: nix run --no-update-lock-file .#dev -- deny
-
-      # After a failed Deny too, so that one doesn't hide what the other finds. A step and not a
-      # flake check, as `buf breaking` reads the history, which a derivation doesn't have.
-      - name: Lint
-        if: ${{ !cancelled() }}
-        run: nix run --no-update-lock-file .#dev -- lint --against HEAD^1
-
-  # The migrations, run and reverted on a Postgres started inside the derivation, and the cluster
-  # that the tests commit on.
-  migrations:
-    runs-on: ubuntu-latest
-    # Compiles nothing, so a cold store only fetches.
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-          # Depth 2 also gets the parents of what this checks out, as in `mutants`, so the diff
-          # below is what this adds to `main`, on a pull request's merge commit and on a push alike.
+          # Depth 2 also gets the parents of what this checks out, as in `mutants`, so that `HEAD^1`
+          # is `main` as it was before this, on a pull request's merge commit and on a push alike:
+          # what the migrations diff below compares with, and what `dev lint` compares the protocol
+          # with.
           fetch-depth: 2
 
       # A database records only a migration's version. It never sees an edit to one that it ran, and
@@ -188,34 +109,83 @@ jobs:
               fi
             done
 
-      - uses: cachix/install-nix-action@75c75c31ebece974e48ebc36b4ad125bd97bd97b # v31.11.3
+      - if: ${{ !cancelled() }}
+        uses: cachix/install-nix-action@75c75c31ebece974e48ebc36b4ad125bd97bd97b # v31.11.3
         with:
           extra_nix_config: keep-outputs = true
 
-      # The nix store, as in `clippy`. The key takes only what the store holds: a new migration
-      # rebuilds one empty derivation here, as a change to the code does in `fmt`.
-      - uses: nix-community/cache-nix-action@7df957e333c1e5da7721f60227dbba6d06080569 # v7.0.2
+      # The nix store, as in `clippy`. The key takes only what the store holds, as nothing here
+      # reads the crate: a change to the code rebuilds two empty derivations, and a new migration
+      # one, which isn't worth saving the same store again.
+      - if: ${{ !cancelled() }}
+        uses: nix-community/cache-nix-action@7df957e333c1e5da7721f60227dbba6d06080569 # v7.0.2
         with:
           primary-key: >-
             nix-${{ github.job }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('flake.nix',
-            'flake.lock', 'nix/**') }}
+            'flake.lock', 'nix/**', 'rust-toolchain.toml') }}
           restore-prefixes-first-match: nix-${{ github.job }}-${{ runner.os }}-${{ runner.arch }}-
           save: ${{ github.ref == 'refs/heads/main' }}
           gc-max-store-size: 0
 
+      - name: Formatting
+        if: ${{ !cancelled() }}
+        run: >-
+          nix build -L --no-update-lock-file --keep-going --out-link fmt
+          .#checks.x86_64-linux.fmtRust .#checks.x86_64-linux.fmtNix
+          .#checks.x86_64-linux.fmtProto .#checks.x86_64-linux.lineWidth
+
+      # A grep of the code and not its formatting, so a step of its own.
+      - name: Select expressions are one value
+        if: ${{ !cancelled() }}
+        run: >-
+          nix build -L --no-update-lock-file --out-link select-expressions
+          .#checks.x86_64-linux.selectExpressionsAreOneValue
+
+      # What vulnix.toml lets through, as vulnix only warns on an entry the check refuses, and the
+      # weekly scan reads the file only once it's on main.
+      - name: vulnix.toml entries
+        if: ${{ !cancelled() }}
+        run: >-
+          nix build -L --no-update-lock-file --out-link vulnix-whitelist
+          .#checks.x86_64-linux.vulnixWhitelist
+
+      # Shellcheck runs as these build. A step of its own, so that a recipe it rejects doesn't read
+      # as a failed Deny.
+      - name: Build the dev CLI and the formatter
+        id: dev
+        if: ${{ !cancelled() }}
+        run: nix build -L --no-update-lock-file --out-link dev .#dev .#formatter.x86_64-linux
+
+      # A step and not a flake check: a derivation has no network, so it would check against the
+      # advisories of when it built, as old as the cache's hit of it. Only on a dev CLI that built,
+      # as `nix run` would otherwise fail again on what the step above has reported.
+      - name: Deny
+        if: ${{ !cancelled() && steps.dev.outcome == 'success' }}
+        run: nix run --no-update-lock-file .#dev -- deny
+
+      # A step and not a flake check, as `buf breaking` reads the history, which a derivation
+      # doesn't have.
+      - name: Lint
+        if: ${{ !cancelled() && steps.dev.outcome == 'success' }}
+        run: nix run --no-update-lock-file .#dev -- lint --against HEAD^1
+
       # Not `--out-link migrations`, which is the directory of the migrations.
       - name: Migrations
+        if: ${{ !cancelled() }}
         run: >-
           nix build -L --no-update-lock-file --out-link migrations-check
           .#checks.x86_64-linux.migrations
 
+      # The cluster that the tests commit on, started inside the derivation.
       - name: The tests' Postgres
+        if: ${{ !cancelled() }}
         run: >-
           nix build -L --no-update-lock-file --out-link test-postgres-check
           .#checks.x86_64-linux.testPostgres
 
   # The package, whose derivation runs the tests in its sandbox, and the image that holds it.
   package:
+    if: ${{ !github.event.pull_request.draft }}
     runs-on: ubuntu-latest
     # A cold store's build, 10m for the doctests, nextest's limit in `.config/nextest.toml` for each
     # test that hangs, and a minute for the image.
@@ -310,7 +280,7 @@ jobs:
     # A pull request's ref is refs/pull/N/merge, so this job is skipped there.
     if: github.ref == 'refs/heads/main'
     # Not `mutants`: it is skipped on a push, and a job that needs a skipped job is skipped too.
-    needs: [clippy, fmt, lint, migrations, package]
+    needs: [clippy, checks, package]
     runs-on: ubuntu-latest
     # Pushes a small image twice.
     timeout-minutes: 10
@@ -362,7 +332,7 @@ jobs:
   # no such diff. No cache: cargo builds in a tree of its own here and not in the store, so a store
   # would only spare the fetch of the toolchain.
   mutants:
-    if: github.event_name == 'pull_request'
+    if: github.event_name == 'pull_request' && !github.event.pull_request.draft
     runs-on: ubuntu-latest
     # A limit on what one large PR can spend: each mutant is a build, and if it hangs, at least the
     # `minimum_test_timeout` in `.cargo/mutants.toml`.
