@@ -17,6 +17,7 @@ use std::{
     collections::HashMap,
     error::Error as StdError,
     fmt::{self, Display},
+    ops::Deref,
 };
 
 use tokio::{
@@ -88,6 +89,14 @@ impl Tasks {
     pub fn new() -> Self {
         let (stop, guard) = new();
         Self { guard, stop, set: Set { running: JoinSet::new(), names: HashMap::new() } }
+    }
+
+    /// A stop of its own and its one guard, which the set's stop brings too, at once: one that can
+    /// come before the set's, by its guard's drop, and never after it.
+    #[must_use = "dropping the guard brings the stop"]
+    pub fn child(&self) -> (Stop, Guard) {
+        let token = self.stop.0.child_token();
+        (Stop(token.clone()), Guard(token))
     }
 
     /// Spawns what `task` makes of a clone of the stop, as `name`, which a [`Failure`] names it by.
@@ -163,7 +172,7 @@ impl Stopping {
     /// the order that they came, then those still running at the deadline, which are left to the
     /// drop, which aborts them. Not what one of them spawned apart, as a server does each of its
     /// connections, which isn't in the set, and which runs on for as long as the runtime does.
-    pub async fn wait(self, deadline: Instant) -> Result<(), Vec<Failure>> {
+    pub async fn wait(self, deadline: Instant) -> Result<(), Failures> {
         let Self(mut set) = self;
         // A failure for each task at most, and one more for those still running at the deadline.
         let mut failures = Vec::with_capacity(TASKS_MAX + 1);
@@ -197,7 +206,7 @@ impl Stopping {
             unreachable!("a task joined past the {TASKS_MAX} that the set holds at most");
         }
         assert!(failures.len() <= TASKS_MAX + 1);
-        if failures.is_empty() { Ok(()) } else { Err(failures) }
+        if failures.is_empty() { Ok(()) } else { Err(Failures::new(failures)) }
     }
 }
 
@@ -234,6 +243,26 @@ enum End {
     Early,
     /// With an error, before the stop or after it.
     Failed(Error),
+}
+
+/// Each [`Failure`] of a [`Stopping::wait`], in the order that they came, and never none: a wait
+/// with none is `Ok`. A slice of them, as each is read in turn.
+#[derive(Debug)]
+pub struct Failures(Vec<Failure>);
+
+impl Failures {
+    fn new(failures: Vec<Failure>) -> Self {
+        assert!(!failures.is_empty(), "a wait that failed has a failure");
+        Self(failures)
+    }
+}
+
+impl Deref for Failures {
+    type Target = [Failure];
+
+    fn deref(&self) -> &[Failure] {
+        &self.0
+    }
 }
 
 /// How a task kept the process from stopping well, by the name of each that did.
@@ -323,6 +352,22 @@ mod tests {
         timeout(Duration::ZERO, clone.closed()).await.unwrap();
         // A clone made after it sees it too.
         assert!(stop.clone().is_closed());
+    }
+
+    /// A child's guard brings the child alone, and the set's stop brings each child that hasn't
+    /// come, so none comes after the set's.
+    #[tokio::test(start_paused = true)]
+    async fn a_child_comes_by_its_guard_or_with_the_set_and_never_after_it() {
+        let tasks = Tasks::new();
+        let (first, first_guard) = tasks.child();
+        let (second, _second_guard) = tasks.child();
+
+        drop(first_guard);
+        assert!(first.is_closed());
+        assert!(!second.is_closed());
+        let stopping = tasks.stop();
+        assert!(second.is_closed());
+        stopping.wait(Instant::now()).await.unwrap();
     }
 
     /// Each task runs until the set's stop, which `stop` brings.

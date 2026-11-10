@@ -7,7 +7,8 @@
 
 use std::{fmt, io, str::FromStr, time::Duration};
 
-use tokio::signal::unix::{Signal, SignalKind, signal};
+use stop::{Guard, Stop, Tasks};
+use tokio::signal::unix::{self, SignalKind, signal};
 
 /// From the signal to the exit, at most. Under the 30 seconds that Kubernetes waits by default
 /// before it kills a container, so that the process ends itself and says why. A client that never
@@ -19,18 +20,17 @@ pub(crate) const SHUTDOWN_MAX: Duration = Duration::from_secs(25);
 pub(crate) const FLUSH_MAX: Duration = Duration::from_secs(5);
 
 /// From the signal, when every task is to have finished: the drain window and the wait share it.
-pub(crate) const FINISHED_BY: Duration =
-    Duration::from_secs(SHUTDOWN_MAX.as_secs() - FLUSH_MAX.as_secs());
+/// Exact, to the nanosecond, and a build that fails if the flush would take more than the whole.
+pub(crate) const FINISHED_BY: Duration = SHUTDOWN_MAX.checked_sub(FLUSH_MAX).unwrap();
 
 /// The most that `DRAIN_SECONDS` may be, so that the tasks have at least [`WAIT_MIN`] after it.
 pub(crate) const DRAIN_MAX: Duration = Duration::from_secs(4);
 
 /// What the tasks have at the least to finish what they have in flight, from the end of the
-/// longest drain window to [`FINISHED_BY`].
-pub(crate) const WAIT_MIN: Duration =
-    Duration::from_secs(FINISHED_BY.as_secs() - DRAIN_MAX.as_secs());
+/// longest drain window to [`FINISHED_BY`]. Exact too, and never none.
+pub(crate) const WAIT_MIN: Duration = FINISHED_BY.checked_sub(DRAIN_MAX).unwrap();
 
-const _: () = assert!(DRAIN_MAX.as_secs() < FINISHED_BY.as_secs());
+const _: () = assert!(!WAIT_MIN.is_zero());
 
 /// `DRAIN_SECONDS`: how long the process keeps serving after the signal, saying it isn't ready, so
 /// that a load balancer sees it and stops sending it requests before the listeners close. Whole
@@ -78,12 +78,66 @@ impl fmt::Display for DrainError {
     }
 }
 
+/// Whether the drain has begun: from the signal on, for good, the process says that it isn't ready,
+/// and still serves. Clones share it. The drop of its [`Drain`] begins it, and so does the stop of
+/// the set that it is within, so no stop comes before it. A drain and not a stop, which comes after
+/// it, so a name of its own, though a [`Stop`] is under it.
+#[derive(Clone, Debug)]
+pub(crate) struct Draining(Stop);
+
+impl Draining {
+    /// A drain within `tasks` that hasn't begun, and the one [`Drain`] that begins it before the
+    /// set's stop.
+    #[must_use = "dropping the drain begins it"]
+    pub(crate) fn within(tasks: &Tasks) -> (Self, Drain) {
+        let (stop, guard) = tasks.child();
+        (Self(stop), Drain { _guard: guard })
+    }
+
+    /// Whether the drain has begun. Once it has, it has for good.
+    pub(crate) fn has_begun(&self) -> bool {
+        self.0.is_closed()
+    }
+
+    /// Resolves once the drain has begun, at once if it has. Holds a clone and no borrow, as
+    /// [`Stop::closed`] does.
+    pub(crate) fn begun(&self) -> impl Future<Output = ()> + Send + 'static + use<> {
+        self.0.closed()
+    }
+}
+
+/// The one way to begin the drain of its [`Draining`]: its drop, which every clone sees at once,
+/// as a [`Guard`]'s brings its stop.
+#[derive(Debug)]
+pub(crate) struct Drain {
+    _guard: Guard,
+}
+
+/// A signal that [`Signals`] takes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Signal {
+    /// SIGTERM, which a deployment sends.
+    Terminate,
+    /// SIGINT, which ctrl-c does.
+    Interrupt,
+}
+
+impl Signal {
+    /// Its name, as `kill -l` gives it with `SIG` before it.
+    pub(crate) const fn name(self) -> &'static str {
+        match self {
+            Self::Terminate => "SIGTERM",
+            Self::Interrupt => "SIGINT",
+        }
+    }
+}
+
 /// SIGTERM, which a deployment sends, and SIGINT, which ctrl-c does: the first of either starts the
 /// shutdown, and the next cuts it short. Handled from when this is made, so that neither ends the
 /// process as the system's default would.
 pub(crate) struct Signals {
-    terminate: Signal,
-    interrupt: Signal,
+    terminate: unix::Signal,
+    interrupt: unix::Signal,
 }
 
 impl Signals {
@@ -94,17 +148,18 @@ impl Signals {
         })
     }
 
-    /// The name of the next signal to come, or of one that came already and hasn't been taken.
-    /// Cancel-safe, so a `select!` can race it with what else ends a phase.
-    pub(crate) async fn next(&mut self) -> &'static str {
-        let (received, name) = tokio::select! {
-            received = self.terminate.recv() => (received, "SIGTERM"),
-            received = self.interrupt.recv() => (received, "SIGINT"),
+    /// The next signal to come, or one that came already and hasn't been taken. Cancel-safe, so a
+    /// `select!` can race it with what else ends a phase.
+    pub(crate) async fn next(&mut self) -> Signal {
+        let (received, signal) = tokio::select! {
+            received = self.terminate.recv() => (received, Signal::Terminate),
+            received = self.interrupt.recv() => (received, Signal::Interrupt),
         };
         // `None` is the runtime's signal driver gone, which it never is while this is awaited. Read
         // as a signal, it would come again at every call, a shutdown that no one sent.
+        let name = signal.name();
         assert!(received.is_some(), "{name}: the signal driver outlives every wait for a signal");
-        name
+        signal
     }
 }
 

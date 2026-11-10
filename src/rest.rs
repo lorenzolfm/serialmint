@@ -23,7 +23,6 @@ use axum::{
     routing::get,
 };
 use serde::Serialize;
-use stop::Stop;
 use telemetry::Requests;
 use tokio::net::TcpListener;
 
@@ -31,6 +30,7 @@ use crate::{
     failure::{self, DbFailure},
     parse::FieldError,
     rest::limit::{Limited, Serving},
+    shutdown::Draining,
     state::AppState,
 };
 
@@ -54,10 +54,10 @@ const CLIENT_CONNECTIONS_MAX: usize = 512;
 const CLIENT_WAIT_MAX: Duration = Duration::from_secs(10);
 
 // A client that keeps a connection waiting can't keep the server from ending in its time.
-const _: () = assert!(CLIENT_WAIT_MAX.as_secs() < crate::shutdown::WAIT_MIN.as_secs());
+const _: () = assert!(CLIENT_WAIT_MAX.as_nanos() < crate::shutdown::WAIT_MIN.as_nanos());
 
 /// Every route, over `state`, as the server serves them, with `/readyz` ready until `draining`.
-pub(crate) fn router(state: AppState, draining: Stop) -> Router {
+pub(crate) fn router(state: AppState, draining: Draining) -> Router {
     let readyz = move || future::ready(readyz(&draining));
     let routes = Router::new()
         .route("/healthz", get(healthz))
@@ -117,13 +117,13 @@ async fn healthz() -> StatusCode {
 }
 
 /// Readiness: whether the process takes new work, as gRPC's health says too. It does from the boot
-/// until `draining`, the signal, and then never again, so that a load balancer stops sending it
-/// requests while it still serves them. 200 and not `/healthz`'s 204, as a balancer such as AWS's
-/// takes only 200 by default. Not whether the database answers, as a database that is
+/// until `draining` has begun, at the signal, and then never again, so that a load balancer stops
+/// sending it requests while it still serves them. 200 and not `/healthz`'s 204, as a balancer such
+/// as AWS's takes only 200 by default. Not whether the database answers, as a database that is
 /// down would take every process out of the balancer at once, and a request fails fast without
 /// it, with a status that says to try again.
-fn readyz(draining: &Stop) -> Result<StatusCode, Refusal> {
-    if draining.is_closed() {
+fn readyz(draining: &Draining) -> Result<StatusCode, Refusal> {
+    if draining.has_begun() {
         return Err(Refusal::new(StatusCode::SERVICE_UNAVAILABLE, "the server is stopping"));
     }
     Ok(StatusCode::OK)
@@ -221,7 +221,7 @@ fn db_refusal(error: &db::Error) -> Refusal {
 pub(crate) async fn serve(
     listener: TcpListener,
     state: AppState,
-    draining: Stop,
+    draining: Draining,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> Result<(), stop::Error> {
     let listener = Limited::new(listener, CLIENT_CONNECTIONS_MAX, CLIENT_WAIT_MAX);
@@ -261,7 +261,9 @@ mod tests {
     use tower::ServiceExt as _;
 
     use super::{db_refusal, limit::Limited, router, serve_on, served};
-    use crate::{state::AppState, testing::Served};
+    use stop::Tasks;
+
+    use crate::{shutdown::Draining, state::AppState, testing::Served};
 
     /// Far more than a test here waits for a response.
     const WAIT_MAX: Duration = Duration::from_secs(10);
@@ -320,7 +322,8 @@ mod tests {
         let wait = WaitTimeout::new(WAIT_MAX).unwrap();
         // Building the pool reaches no server, and `/readyz` asks none.
         let db = Db::build("postgres://scaffold@127.0.0.1:1/scaffold", NonZeroUsize::MIN, wait);
-        let (draining, drain) = stop::new();
+        let tasks = Tasks::new();
+        let (draining, drain) = Draining::within(&tasks);
         let cipher = Arc::new(seal::testing::cipher());
         let router = router(AppState { db: db.unwrap(), cipher }, draining);
         let readyz = || Request::get("/readyz").body(Body::empty()).unwrap();

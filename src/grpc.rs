@@ -24,6 +24,7 @@ use crate::{
         self,
         scaffold_service_server::{ScaffoldService, ScaffoldServiceServer},
     },
+    shutdown::Draining,
     state::AppState,
 };
 
@@ -98,9 +99,11 @@ fn services(descriptors: &'static [u8]) -> Vec<(String, ServiceDescriptorProto)>
 }
 
 /// What gRPC's health says: `SERVING` for the server and for each of its services, until
-/// [`Health::not_serving`], which is for good, and nothing once [`serve`] stops, as
-/// [`HealthServed`] says.
-pub(crate) struct Health {
+/// [`Health::not_serving`], at the drain, which is for good, and nothing from [`Health::end`], at
+/// the stop. A watch is a stream that runs until its status goes, and the server finishes only once
+/// every stream on it has, so with a status left, one client's watch would keep it running to the
+/// deadline. One value, which [`serve`] owns, so that the changes come in their order.
+struct Health {
     reporter: HealthReporter,
     /// Each service whose health is reported, besides the server's own, `""`: each of this
     /// project's, from the descriptors that reflection answers from, so that a service added to
@@ -110,8 +113,8 @@ pub(crate) struct Health {
 }
 
 impl Health {
-    /// The health, serving, and the service that answers for it, which [`serve`] serves.
-    pub(crate) async fn serving() -> (Self, HealthServed) {
+    /// The health, serving, and the service that answers for it.
+    async fn serving() -> (Self, HealthServer<HealthService>) {
         let services: Vec<_> =
             services(proto::FILE_DESCRIPTOR_SET).into_iter().map(|(name, _)| name).collect();
         // With none, health would answer only for `""`, and a client that asks for a service by
@@ -123,16 +126,14 @@ impl Health {
             reporter.set_service_status(name, ServingStatus::Serving).await;
         }
         let service = HealthServer::new(HealthService::from_health_reporter(reporter.clone()));
-        let statuses = Self { reporter: reporter.clone(), services: services.clone() };
-        (Self { reporter, services }, HealthServed { service, statuses })
+        (Self { reporter, services }, service)
     }
 
     /// `NOT_SERVING` for the server and for each of its services, which a check made after this
     /// returns sees.
-    pub(crate) async fn not_serving(self) {
-        let Self { reporter, services } = self;
-        for name in names(&services) {
-            reporter.set_service_status(name, ServingStatus::NotServing).await;
+    async fn not_serving(&self) {
+        for name in names(&self.services) {
+            self.reporter.set_service_status(name, ServingStatus::NotServing).await;
         }
     }
 
@@ -151,28 +152,23 @@ fn names(services: &[String]) -> impl Iterator<Item = &str> {
     [""].into_iter().chain(services.iter().map(String::as_str))
 }
 
-/// gRPC's health service as [`serve`] serves it, with the statuses that it ends at the stop. A
-/// watch is a stream that runs until its status goes, and the server finishes only once every
-/// stream on it has, so with a status left, one client's watch would keep it running to the
-/// deadline.
-pub(crate) struct HealthServed {
-    service: HealthServer<HealthService>,
-    statuses: Health,
-}
-
-/// Serves, with `health` answering for it, until `shutdown` resolves, then ends every watch of
-/// the health and finishes what is in flight.
+/// Serves, its health `SERVING` until `draining` has begun, until `shutdown` resolves, then ends
+/// every watch of the health and finishes what is in flight.
 pub(crate) async fn serve(
     listener: TcpListener,
     state: AppState,
-    health: HealthServed,
+    draining: Draining,
     shutdown: impl Future<Output = ()>,
 ) -> Result<(), stop::Error> {
-    let HealthServed { service: health, statuses } = health;
-    // Before tonic sees the stop, and so before it waits on the streams that it has.
+    let (health, health_service) = Health::serving().await;
+    // `NOT_SERVING` once the drain has begun, then no status at the stop, before tonic sees it,
+    // and so before it waits on the streams that it has. The drain has begun by the stop, as the
+    // stop begins it too.
     let shutdown = async move {
+        draining.begun().await;
+        health.not_serving().await;
         shutdown.await;
-        statuses.end().await;
+        health.end().await;
     };
 
     let mut reflection = tonic_reflection::server::Builder::configure();
@@ -186,7 +182,7 @@ pub(crate) async fn serve(
 
     transport::Server::builder()
         .layer(Requests::grpc(&telemetry::meter(), methods()))
-        .add_service(health)
+        .add_service(health_service)
         .add_service(reflection)
         .add_service(ScaffoldServiceServer::new(Scaffold))
         .add_service(samples::server(state))

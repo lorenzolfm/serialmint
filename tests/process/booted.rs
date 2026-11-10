@@ -19,6 +19,10 @@ use tonic::transport::Channel;
 
 use super::{DRAIN, LOG, REGULAR, SENSITIVE, WAIT_MAX, binary, connect, directory};
 
+// The times of the shutdown, as `src/shutdown.rs` says, written again and not shared: they are
+// what a deployment counts on, and so what these tests check the binary against. A constant that
+// both read would let a wrong change to it pass here too.
+
 /// From the signal to the exit, at most, as `src/shutdown.rs` says.
 pub const SHUTDOWN_MAX: Duration = Duration::from_secs(25);
 
