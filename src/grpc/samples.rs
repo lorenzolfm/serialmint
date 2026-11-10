@@ -1,4 +1,4 @@
-//! `Samples`, wire to domain and back, and each outcome to its status.
+//! `SamplesService`, wire to domain and back, and each outcome to its status.
 
 use db::{
     Page,
@@ -18,17 +18,17 @@ use crate::{
     parse::parse,
     proto::{
         self,
-        samples_server::{Samples, SamplesServer},
+        samples_service_server::{SamplesService, SamplesServiceServer},
     },
     state::AppState,
 };
 
-pub(super) struct SamplesService {
+pub(super) struct Samples {
     state: AppState,
 }
 
-pub(super) fn server(state: AppState) -> SamplesServer<SamplesService> {
-    SamplesServer::new(SamplesService { state })
+pub(super) fn server(state: AppState) -> SamplesServiceServer<Samples> {
+    SamplesServiceServer::new(Samples { state })
 }
 
 /// `NOT_FOUND`, from `GetSample` and `ArchiveSample` alike, and `FAILED_PRECONDITION` for an
@@ -56,17 +56,20 @@ fn failure_status(error: &features::samples::Error) -> Status {
 }
 
 #[tonic::async_trait]
-impl Samples for SamplesService {
+impl SamplesService for Samples {
     async fn create_sample(
         &self,
         request: Request<proto::CreateSampleRequest>,
-    ) -> Result<Response<proto::SampleResponse>, Status> {
+    ) -> Result<Response<proto::CreateSampleResponse>, Status> {
         // First, as past this there is no way to hold a value that breaks a rule.
         let (sample, secret) = parse_request(request.into_inner())?;
 
         let cipher = self.state.cipher.as_ref();
         match features::samples::create(&self.state.db, cipher, sample, secret).await {
-            Ok(sample) => Ok(Response::new(sample_response(sample))),
+            Ok(sample) => {
+                let sample = Some(sample_message(sample));
+                Ok(Response::new(proto::CreateSampleResponse { sample }))
+            },
             Err(error) => Err(failure_status(&error)),
         }
     }
@@ -74,12 +77,15 @@ impl Samples for SamplesService {
     async fn get_sample(
         &self,
         request: Request<proto::GetSampleRequest>,
-    ) -> Result<Response<proto::SampleResponse>, Status> {
+    ) -> Result<Response<proto::GetSampleResponse>, Status> {
         let proto::GetSampleRequest { public_id } = request.into_inner();
         let public_id = parse!(public_id)?;
 
         match features::samples::get(&self.state.db, self.state.cipher.as_ref(), public_id).await {
-            Ok(Some(sample)) => Ok(Response::new(sample_response(sample))),
+            Ok(Some(sample)) => {
+                let sample = Some(sample_message(sample));
+                Ok(Response::new(proto::GetSampleResponse { sample }))
+            },
             Ok(None) => Err(SampleRefusal::NotFound.into()),
             Err(error) => Err(failure_status(&error)),
         }
@@ -107,13 +113,16 @@ impl Samples for SamplesService {
     async fn archive_sample(
         &self,
         request: Request<proto::ArchiveSampleRequest>,
-    ) -> Result<Response<proto::SampleResponse>, Status> {
+    ) -> Result<Response<proto::ArchiveSampleResponse>, Status> {
         let proto::ArchiveSampleRequest { public_id } = request.into_inner();
         let public_id = parse!(public_id)?;
 
         let cipher = self.state.cipher.as_ref();
         match features::samples::archive(&self.state.db, cipher, public_id).await {
-            Ok(ArchiveOutcome::Archived(sample)) => Ok(Response::new(sample_response(sample))),
+            Ok(ArchiveOutcome::Archived(sample)) => {
+                let sample = Some(sample_message(sample));
+                Ok(Response::new(proto::ArchiveSampleResponse { sample }))
+            },
             Ok(ArchiveOutcome::NotFound) => Err(SampleRefusal::NotFound.into()),
             Ok(ArchiveOutcome::AlreadyArchived) => Err(SampleRefusal::ArchivedAlready.into()),
             Err(error) => Err(failure_status(&error)),
@@ -165,7 +174,7 @@ fn timestamp(at: OffsetDateTime) -> prost_types::Timestamp {
     prost_types::Timestamp { seconds: at.unix_timestamp(), nanos }
 }
 
-fn sample_response(sample: Sample) -> proto::SampleResponse {
+fn sample_message(sample: Sample) -> proto::Sample {
     // Each field by name, so that one added to `Sample` fails to compile here until it's sent.
     let Sample {
         public_id,
@@ -187,7 +196,7 @@ fn sample_response(sample: Sample) -> proto::SampleResponse {
             },
     } = sample;
 
-    proto::SampleResponse {
+    proto::Sample {
         public_id: uuid_text(public_id),
         non_empty_text: non_empty_text.into_string(),
         non_empty_bytea: non_empty_bytea.into_vec(),
@@ -208,7 +217,7 @@ fn sample_response(sample: Sample) -> proto::SampleResponse {
 fn page_response(page: Page<Sample>) -> proto::ListSamplesResponse {
     let next_after = page.more_after().map(|last| uuid_text(last.public_id));
     proto::ListSamplesResponse {
-        samples: page.into_rows().into_iter().map(sample_response).collect(),
+        samples: page.into_rows().into_iter().map(sample_message).collect(),
         next_after,
     }
 }
@@ -225,12 +234,12 @@ mod tests {
     };
     use tokio::runtime::Runtime;
     use tokio_postgres::{Client, Row, error::SqlState};
-    use tonic::{Code, transport::Channel};
+    use tonic::{Code, Response, transport::Channel};
 
     use crate::{
         proto::{
             self, ArchiveSampleRequest, CreateSampleRequest, GetSampleRequest, ListSamplesRequest,
-            samples_client::SamplesClient,
+            samples_service_client::SamplesServiceClient,
         },
         testing::Served,
     };
@@ -270,7 +279,7 @@ mod tests {
     /// its columns' base types, each time in microseconds since 1970, and its secret opened under
     /// the testing keys, which the servers have, through a client that looks at the database from
     /// outside the server.
-    async fn stored(client: &Client) -> Result<Vec<proto::SampleResponse>, tokio_postgres::Error> {
+    async fn stored(client: &Client) -> Result<Vec<proto::Sample>, tokio_postgres::Error> {
         let select = "SELECT public_id::text, non_empty_text::text, non_empty_bytea::bytea,
                              pos_smallint::smallint, pos_int::integer, pos_bigint::bigint,
                              non_neg_smallint::smallint,
@@ -295,8 +304,8 @@ mod tests {
 
     /// A row of the columns that [`stored`] and [`STORE_TAKES`] select, as the message, with the
     /// secret that the one opened, or the other read as text.
-    fn sample(row: &Row, secret: String) -> Result<proto::SampleResponse, tokio_postgres::Error> {
-        Ok(proto::SampleResponse {
+    fn sample(row: &Row, secret: String) -> Result<proto::Sample, tokio_postgres::Error> {
+        Ok(proto::Sample {
             public_id: row.try_get(0)?,
             non_empty_text: row.try_get(1)?,
             non_empty_bytea: row.try_get(2)?,
@@ -320,8 +329,33 @@ mod tests {
         prost_types::Timestamp { seconds: micros.div_euclid(1_000_000), nanos }
     }
 
-    async fn client(served: &Served) -> Result<SamplesClient<Channel>, tonic::transport::Error> {
-        SamplesClient::connect(served.grpc_url.clone()).await
+    /// The sample of a response that holds one, which the server always sets.
+    trait IntoSample {
+        fn into_sample(self) -> proto::Sample;
+    }
+
+    impl IntoSample for Response<proto::CreateSampleResponse> {
+        fn into_sample(self) -> proto::Sample {
+            self.into_inner().sample.unwrap()
+        }
+    }
+
+    impl IntoSample for Response<proto::GetSampleResponse> {
+        fn into_sample(self) -> proto::Sample {
+            self.into_inner().sample.unwrap()
+        }
+    }
+
+    impl IntoSample for Response<proto::ArchiveSampleResponse> {
+        fn into_sample(self) -> proto::Sample {
+            self.into_inner().sample.unwrap()
+        }
+    }
+
+    async fn client(
+        served: &Served,
+    ) -> Result<SamplesServiceClient<Channel>, tonic::transport::Error> {
+        SamplesServiceClient::connect(served.grpc_url.clone()).await
     }
 
     #[tokio::test]
@@ -329,7 +363,7 @@ mod tests {
         let served = Served::start().await.unwrap();
         let mut client = client(&served).await.unwrap();
 
-        let sample = client.create_sample(taken()).await.unwrap().into_inner();
+        let sample = client.create_sample(taken()).await.unwrap().into_sample();
 
         // The public id is the row's, a version 7 that the server made, as Postgres prints it, and
         // the time is the row's too.
@@ -337,7 +371,7 @@ mod tests {
         let [row] = stored.as_slice() else { panic!("{stored:?}") };
         assert!(is_printed_v7(&row.public_id), "{row:?}");
         assert!(row.created_at.is_some(), "{row:?}");
-        let expected = proto::SampleResponse {
+        let expected = proto::Sample {
             public_id: row.public_id.clone(),
             non_empty_text: "a".to_owned(),
             non_empty_bytea: vec![0],
@@ -364,8 +398,8 @@ mod tests {
         let served = Served::start().await.unwrap();
         let mut client = client(&served).await.unwrap();
 
-        let created = client.create_sample(taken()).await.unwrap().into_inner();
-        let got = client.get_sample(get(&created.public_id)).await.unwrap().into_inner();
+        let created = client.create_sample(taken()).await.unwrap().into_sample();
+        let got = client.get_sample(get(&created.public_id)).await.unwrap().into_sample();
 
         assert_eq!((created.secret.as_str(), got.secret.as_str()), (SECRET, SECRET));
         let look = served.look().await.unwrap();
@@ -384,9 +418,9 @@ mod tests {
         let served = Served::start().await.unwrap();
         let mut client = client(&served).await.unwrap();
 
-        let first = client.create_sample(taken()).await.unwrap().into_inner();
+        let first = client.create_sample(taken()).await.unwrap().into_sample();
         let request = CreateSampleRequest { non_empty_text: "b".to_owned(), ..taken() };
-        let second = client.create_sample(request).await.unwrap().into_inner();
+        let second = client.create_sample(request).await.unwrap().into_sample();
 
         assert_ne!(first.public_id, second.public_id);
         assert_eq!(stored(&served.look().await.unwrap()).await.unwrap(), [first, second]);
@@ -401,7 +435,7 @@ mod tests {
         let braced = format!("{{{}}}", V7.to_uppercase());
 
         let request = CreateSampleRequest { uuidv7: braced, ..taken() };
-        let sample = client.create_sample(request).await.unwrap().into_inner();
+        let sample = client.create_sample(request).await.unwrap().into_sample();
 
         assert_eq!(sample.uuidv7, V7);
         let stored = stored(&served.look().await.unwrap()).await.unwrap();
@@ -509,7 +543,7 @@ mod tests {
     async fn store_takes(
         client: &Client,
         request: &CreateSampleRequest,
-    ) -> Result<Option<proto::SampleResponse>, tokio_postgres::Error> {
+    ) -> Result<Option<proto::Sample>, tokio_postgres::Error> {
         let row = client
             .query_one(
                 STORE_TAKES,
@@ -656,12 +690,12 @@ mod tests {
                 match (expected, response) {
                     (Some(expected), Ok(response)) => {
                         created.set(created.get() + 1);
-                        let response = response.into_inner();
+                        let response = response.into_sample();
                         prop_assert_eq!(after.len(), before.len() + 1);
                         prop_assert_eq!(after.last(), Some(&response));
                         prop_assert!(is_printed_v7(&response.public_id), "{:?}", response);
                         prop_assert!(response.created_at.is_some(), "{:?}", response);
-                        let values = proto::SampleResponse {
+                        let values = proto::Sample {
                             public_id: String::new(),
                             created_at: None,
                             ..response
@@ -713,11 +747,11 @@ mod tests {
         let mut client = client(&served).await.unwrap();
         let look = served.look().await.unwrap();
 
-        let created = client.create_sample(taken()).await.unwrap().into_inner();
+        let created = client.create_sample(taken()).await.unwrap().into_sample();
         assert_eq!(stored(&look).await.unwrap(), std::slice::from_ref(&created));
         assert_eq!(created.archived_at, None);
 
-        let got = client.get_sample(get(&created.public_id)).await.unwrap().into_inner();
+        let got = client.get_sample(get(&created.public_id)).await.unwrap().into_sample();
         assert_eq!(got, created);
         let listed = client.list_samples(ListSamplesRequest::default()).await.unwrap().into_inner();
         let expected =
@@ -725,8 +759,8 @@ mod tests {
         assert_eq!(listed, expected);
 
         let archived =
-            client.archive_sample(archive(&created.public_id)).await.unwrap().into_inner();
-        assert_eq!(proto::SampleResponse { archived_at: None, ..archived.clone() }, created);
+            client.archive_sample(archive(&created.public_id)).await.unwrap().into_sample();
+        assert_eq!(proto::Sample { archived_at: None, ..archived.clone() }, created);
         assert!(archived.archived_at.is_some(), "{archived:?}");
         assert_eq!(stored(&look).await.unwrap(), std::slice::from_ref(&archived));
 
@@ -734,7 +768,7 @@ mod tests {
         let refusal = (Code::FailedPrecondition, "the sample is archived already".to_owned());
         assert_eq!(code_and_message(again), refusal);
         assert_eq!(stored(&look).await.unwrap(), std::slice::from_ref(&archived));
-        let got = client.get_sample(get(&created.public_id)).await.unwrap().into_inner();
+        let got = client.get_sample(get(&created.public_id)).await.unwrap().into_sample();
         assert_eq!(got, archived);
     }
 
@@ -759,7 +793,7 @@ mod tests {
         let mut created = Vec::new();
         for text in ["a", "b", "c"] {
             let request = CreateSampleRequest { non_empty_text: text.to_owned(), ..taken() };
-            created.push(client.create_sample(request).await.unwrap().into_inner());
+            created.push(client.create_sample(request).await.unwrap().into_sample());
         }
         created.sort_by(|left, right| left.public_id.cmp(&right.public_id));
 
@@ -929,11 +963,11 @@ mod tests {
         // A cast reads no table, and the one read of `samples` is of rows that no case writes.
         let isolation = "SET default_transaction_isolation = 'read committed'";
         runtime.block_on(look.batch_execute(isolation)).unwrap();
-        let created: Vec<proto::SampleResponse> = (0..SAMPLES)
+        let created: Vec<proto::Sample> = (0..SAMPLES)
             .map(|sample| {
                 let text = format!("sample {sample}");
                 let request = CreateSampleRequest { non_empty_text: text, ..taken() };
-                runtime.block_on(client.clone().create_sample(request)).unwrap().into_inner()
+                runtime.block_on(client.clone().create_sample(request)).unwrap().into_sample()
             })
             .collect();
 
@@ -960,7 +994,7 @@ mod tests {
 
                 match (read, found) {
                     (Ok(printed), Ok(found)) => {
-                        let found = found.into_inner();
+                        let found = found.into_sample();
                         let sample = created.iter().find(|sample| sample.public_id == printed);
                         prop_assert_eq!(Some(&found), sample, "{:?}", sent);
                         count(&matched);

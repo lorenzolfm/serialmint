@@ -1,0 +1,12 @@
+# The protocol's rules, which `dev lint` holds proto/ to, and `dev fmt` formats it with.
+version: v2
+modules:
+  - path: proto
+lint:
+  # buf's default set, which names each enum's zero value `_UNSPECIFIED`, so that a field a client
+  # left unset reads as no value and not as the first.
+  use: [STANDARD]
+# What `dev lint` compares with the merge base. What a client sent keeps decoding, and no method
+# that it calls goes away. Names in the generated code may change, as only this repo compiles them.
+breaking:
+  use: [WIRE, RPC_NO_DELETE, PACKAGE_SERVICE_NO_DELETE]

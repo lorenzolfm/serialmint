@@ -794,26 +794,17 @@ mod tests {
     /// the span, and the client's don't. A method that the server doesn't know is `_OTHER`.
     #[test]
     fn a_grpc_request_is_recorded_by_its_method_and_the_status_that_ends_it() {
+        const METHOD: &str = "scaffold.v1.SamplesService/GetSample";
+        let known = format!("/{METHOD}");
+        let known = known.as_str();
         let cases = [
-            ("/scaffold.Samples/GetSample", HeaderMap::new(), Some(grpc_status("0")), "OK", None),
-            ("/scaffold.Samples/GetSample", grpc_status("5"), None, "NOT_FOUND", None),
+            (known, HeaderMap::new(), Some(grpc_status("0")), "OK", None),
+            (known, grpc_status("5"), None, "NOT_FOUND", None),
+            (known, HeaderMap::new(), Some(grpc_status("14")), "UNAVAILABLE", Some("UNAVAILABLE")),
+            (known, HeaderMap::new(), Some(grpc_status("42")), "UNKNOWN", Some("UNKNOWN")),
+            (known, grpc_status("ok"), None, "UNKNOWN", Some("UNKNOWN")),
             (
-                "/scaffold.Samples/GetSample",
-                HeaderMap::new(),
-                Some(grpc_status("14")),
-                "UNAVAILABLE",
-                Some("UNAVAILABLE"),
-            ),
-            (
-                "/scaffold.Samples/GetSample",
-                HeaderMap::new(),
-                Some(grpc_status("42")),
-                "UNKNOWN",
-                Some("UNKNOWN"),
-            ),
-            ("/scaffold.Samples/GetSample", grpc_status("ok"), None, "UNKNOWN", Some("UNKNOWN")),
-            (
-                "/scaffold.Samples/Nope",
+                "/scaffold.v1.SamplesService/Nope",
                 grpc_status("12"),
                 None,
                 "UNIMPLEMENTED",
@@ -827,7 +818,7 @@ mod tests {
                     response.headers_mut().clone_from(&headers);
                     future::ready(Ok::<_, Infallible>(response))
                 });
-                let methods = ["scaffold.Samples/GetSample".to_owned()];
+                let methods = [METHOD.to_owned()];
                 let traced = Requests::grpc(meter, methods).layer(answer);
                 let request = Request::post(path).body(()).unwrap();
                 drain(&mut traced.oneshot(request).await.unwrap().into_body()).await;
@@ -837,8 +828,7 @@ mod tests {
         let spans = recorded.spans();
         assert_eq!(spans.len(), cases.len());
         for ((path, _, _, status, error), span) in cases.iter().zip(&spans) {
-            let method =
-                if path.ends_with("Nope") { "_OTHER" } else { "scaffold.Samples/GetSample" };
+            let method = if path.ends_with("Nope") { "_OTHER" } else { METHOD };
             assert_eq!(span.name, method, "{path}");
             assert_eq!(span.span_kind, SpanKind::Server);
             assert_eq!(attribute(span, "rpc.system.name"), Some("grpc".into()));
@@ -870,11 +860,11 @@ mod tests {
             (point, 1)
         };
         let mut expected = vec![
-            named("scaffold.Samples/GetSample", "OK", None),
-            named("scaffold.Samples/GetSample", "NOT_FOUND", None),
-            named("scaffold.Samples/GetSample", "UNAVAILABLE", Some("UNAVAILABLE")),
+            named(METHOD, "OK", None),
+            named(METHOD, "NOT_FOUND", None),
+            named(METHOD, "UNAVAILABLE", Some("UNAVAILABLE")),
             // Both of the codes that gRPC doesn't name, in one series.
-            (named("scaffold.Samples/GetSample", "UNKNOWN", Some("UNKNOWN")).0, 2),
+            (named(METHOD, "UNKNOWN", Some("UNKNOWN")).0, 2),
             named("_OTHER", "UNIMPLEMENTED", Some("UNIMPLEMENTED")),
         ];
         expected.sort();
@@ -918,9 +908,9 @@ mod tests {
             let answer = async |_: Request<()>| {
                 Ok::<_, Infallible>(Response::new(Frames::new(Some(grpc_status("0")))))
             };
-            let methods = ["scaffold.Scaffold/Ping".to_owned()];
+            let methods = ["scaffold.v1.ScaffoldService/Ping".to_owned()];
             let traced = Requests::grpc(meter, methods).layer(service_fn(answer));
-            let request = Request::post("/scaffold.Scaffold/Ping").body(()).unwrap();
+            let request = Request::post("/scaffold.v1.ScaffoldService/Ping").body(()).unwrap();
             drop(traced.oneshot(request).await.unwrap());
         });
 
@@ -929,7 +919,7 @@ mod tests {
         assert!(lines[0].contains(": HTTP request method=\"GET\" trace_id="), "{lines:?}");
         assert!(!lines[0].contains("status="), "{lines:?}");
         assert!(
-            lines[1].contains("gRPC request method=scaffold.Scaffold/Ping trace_id"),
+            lines[1].contains("gRPC request method=scaffold.v1.ScaffoldService/Ping trace_id"),
             "{lines:?}"
         );
         assert!(!lines[1].contains("status="), "{lines:?}");
@@ -945,7 +935,7 @@ mod tests {
         points.sort();
         let mut expected = vec![
             (texts(&["http.request.method=GET", "url.scheme=http"]), 1),
-            (texts(&["rpc.method=scaffold.Scaffold/Ping", "rpc.system.name=grpc"]), 1),
+            (texts(&["rpc.method=scaffold.v1.ScaffoldService/Ping", "rpc.system.name=grpc"]), 1),
         ];
         expected.sort();
         assert_eq!(points, expected);

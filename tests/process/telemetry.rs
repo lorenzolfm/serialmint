@@ -32,7 +32,7 @@ use super::{
     LOG, NO_DATABASE, REGULAR, SENSITIVE, WAIT_MAX, binary,
     collector::{self, Collector},
     connect, directory,
-    proto::{CreateSampleRequest, GetSampleRequest, samples_client::SamplesClient},
+    proto::{CreateSampleRequest, GetSampleRequest, samples_service_client::SamplesServiceClient},
 };
 
 /// From the signal to the exit, at most, as `src/main.rs` says.
@@ -525,7 +525,7 @@ async fn an_unknown_path_or_method_is_a_constant() {
     let response =
         rest(booted.rest_address, "GET", "/probe-path-sent?q=probe-query", &[], "").await;
     assert!(response.starts_with("HTTP/1.1 404 Not Found\r\n"), "{response}");
-    call_unknown(booted.channel().await, "/scaffold.Scaffold/ProbeMethodSent").await;
+    call_unknown(booted.channel().await, "/scaffold.v1.ScaffoldService/ProbeMethodSent").await;
     booted.terminate().await.well();
 
     for export in collector.exports() {
@@ -697,7 +697,7 @@ async fn each_statement_is_an_event_on_its_attempt_and_a_series_by_its_call_site
     let environment = [("OTEL_EXPORTER_OTLP_ENDPOINT", endpoint.as_str()), ("RUST_LOG", "trace")];
     let booted = Booted::start("each_statement_is_an_event", database.url(), &environment).await;
 
-    let mut samples = SamplesClient::new(booted.channel().await);
+    let mut samples = SamplesServiceClient::new(booted.channel().await);
     let request = CreateSampleRequest {
         non_empty_text: "a".to_owned(),
         non_empty_bytea: vec![0],
@@ -711,7 +711,7 @@ async fn each_statement_is_an_event_on_its_attempt_and_a_series_by_its_call_site
         uuidv7: "0190a1b2-c3d4-7e5f-8a6b-7c8d9e0f1a2b".to_owned(),
         secret: "a".to_owned(),
     };
-    let created = samples.create_sample(request).await.unwrap().into_inner();
+    let created = samples.create_sample(request).await.unwrap().into_inner().sample.unwrap();
     for _ in 0..READS {
         let request = GetSampleRequest { public_id: created.public_id.clone() };
         samples.get_sample(request).await.unwrap();

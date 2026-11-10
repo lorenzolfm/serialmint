@@ -19,17 +19,20 @@ use crate::{
     parse::FieldError,
     proto::{
         self,
-        samples_server::SamplesServer,
-        scaffold_server::{Scaffold, ScaffoldServer},
+        samples_service_server::SamplesServiceServer,
+        scaffold_service_server::{ScaffoldService, ScaffoldServiceServer},
     },
     state::AppState,
 };
 
-struct ScaffoldService;
+struct Scaffold;
 
 #[tonic::async_trait]
-impl Scaffold for ScaffoldService {
-    async fn ping(&self, _: Request<()>) -> Result<Response<proto::PingResponse>, Status> {
+impl ScaffoldService for Scaffold {
+    async fn ping(
+        &self,
+        _: Request<proto::PingRequest>,
+    ) -> Result<Response<proto::PingResponse>, Status> {
         Ok(Response::new(ping::ping()))
     }
 }
@@ -84,8 +87,8 @@ pub async fn serve(
     shutdown: impl Future<Output = ()>,
 ) -> Result<(), Box<dyn Error>> {
     let (health_reporter, health_service) = tonic_health::server::health_reporter();
-    health_reporter.set_serving::<ScaffoldServer<ScaffoldService>>().await;
-    health_reporter.set_serving::<SamplesServer<samples::SamplesService>>().await;
+    health_reporter.set_serving::<ScaffoldServiceServer<Scaffold>>().await;
+    health_reporter.set_serving::<SamplesServiceServer<samples::Samples>>().await;
 
     let mut reflection = tonic_reflection::server::Builder::configure();
     for descriptors in REFLECTED {
@@ -100,7 +103,7 @@ pub async fn serve(
         .layer(Requests::grpc(&telemetry::meter(), methods()?))
         .add_service(health_service)
         .add_service(reflection)
-        .add_service(ScaffoldServer::new(ScaffoldService))
+        .add_service(ScaffoldServiceServer::new(Scaffold))
         .add_service(samples::server(state))
         .serve_with_incoming_shutdown(incoming, shutdown)
         .await?;

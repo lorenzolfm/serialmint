@@ -86,7 +86,7 @@ jobs:
         run: >-
           nix build -L --no-update-lock-file --keep-going --out-link fmt
           .#checks.x86_64-linux.fmtRust .#checks.x86_64-linux.fmtNix
-          .#checks.x86_64-linux.lineWidth
+          .#checks.x86_64-linux.fmtProto .#checks.x86_64-linux.lineWidth
 
       # A grep of the code and not its formatting, so a step of its own, here as it builds nothing.
       - name: Select expressions are one value
@@ -109,6 +109,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          # Depth 2, as in `migrations`, so that `HEAD^1` is what `dev lint` compares the protocol
+          # with: `main` as it was before this, on a pull request's merge commit and on a push
+          # alike.
+          fetch-depth: 2
 
       - uses: cachix/install-nix-action@75c75c31ebece974e48ebc36b4ad125bd97bd97b # v31.11.3
         with:
@@ -134,6 +138,12 @@ jobs:
       # advisories of when it built, as old as the cache's hit of it.
       - name: Deny
         run: nix run --no-update-lock-file .#dev -- deny
+
+      # After a failed Deny too, so that one doesn't hide what the other finds. A step and not a
+      # flake check, as `buf breaking` reads the history, which a derivation doesn't have.
+      - name: Lint
+        if: ${{ !cancelled() }}
+        run: nix run --no-update-lock-file .#dev -- lint --against HEAD^1
 
   # The migrations, run and reverted on a Postgres started inside the derivation, and the cluster
   # that the tests commit on.

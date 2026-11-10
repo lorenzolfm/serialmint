@@ -328,7 +328,7 @@ mod tests {
     use tonic::Code;
 
     use crate::{
-        proto::{self, samples_client::SamplesClient},
+        proto::{self, samples_service_client::SamplesServiceClient},
         testing::Served,
     };
 
@@ -755,7 +755,7 @@ mod tests {
     #[tokio::test]
     async fn a_secret_that_doesnt_open_is_the_servers_failure() {
         let served = Served::start().await.unwrap();
-        let mut grpc = SamplesClient::connect(served.grpc_url.clone()).await.unwrap();
+        let mut grpc = SamplesServiceClient::connect(served.grpc_url.clone()).await.unwrap();
         let created = create(&served, &taken()).await.body;
         let public_id = created["public_id"].as_str().unwrap();
         let flip = "ALTER TABLE samples DISABLE TRIGGER samples_archive_once;
@@ -779,13 +779,13 @@ mod tests {
     #[tokio::test]
     async fn a_sample_made_over_either_transport_reads_back_over_the_other() {
         let served = Served::start().await.unwrap();
-        let mut grpc = SamplesClient::connect(served.grpc_url.clone()).await.unwrap();
+        let mut grpc = SamplesServiceClient::connect(served.grpc_url.clone()).await.unwrap();
         let look = served.look().await.unwrap();
 
         let over_rest = create(&served, &taken()).await.body;
         let public_id = over_rest["public_id"].as_str().unwrap().to_owned();
         let request = proto::GetSampleRequest { public_id };
-        let read_over_grpc = grpc.get_sample(request).await.unwrap().into_inner();
+        let read_over_grpc = grpc.get_sample(request).await.unwrap().into_inner().sample.unwrap();
 
         let request = proto::CreateSampleRequest {
             non_empty_text: "b".to_owned(),
@@ -800,7 +800,7 @@ mod tests {
             uuidv7: V7.to_owned(),
             secret: "São Paulo".to_owned(),
         };
-        let over_grpc = grpc.create_sample(request).await.unwrap().into_inner();
+        let over_grpc = grpc.create_sample(request).await.unwrap().into_inner().sample.unwrap();
         let read_over_rest = get(&served, &format!("/samples/{}", over_grpc.public_id)).await;
 
         // Each as the database holds it, through the other transport's own clients.
@@ -826,7 +826,7 @@ mod tests {
 
     /// A gRPC sample as REST would send it, with its times in microseconds as Postgres writes them
     /// in [`stored`].
-    fn grpc_as_json(sample: &proto::SampleResponse) -> Value {
+    fn grpc_as_json(sample: &proto::Sample) -> Value {
         use base64::{Engine, engine::general_purpose::STANDARD};
         let time = |at: Option<prost_types::Timestamp>| {
             at.map(|at| {

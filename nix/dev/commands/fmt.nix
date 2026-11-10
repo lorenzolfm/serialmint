@@ -13,18 +13,25 @@ in
 {
   name = "fmt";
   usage = "[--check]";
-  help = "format the rust and nix files and check each line's width; --check changes nothing";
+  help = "format the rust, nix and proto, and check each line's width; --check changes nothing";
   tools = [
     toolchain
     pkgs.diffutils
+    pkgs.buf
     pkgs.git
     pkgs.nixfmt
     lineWidth
   ];
   text = ''
     case "$#:$*" in
-      0:) check=() ;;
-      1:--check) check=(--check) ;;
+      0:)
+        check=()
+        proto=(--write)
+        ;;
+      1:--check)
+        check=(--check)
+        proto=(--diff --exit-code)
+        ;;
       *)
         echo "usage: dev fmt [--check]" >&2
         exit 2
@@ -60,6 +67,9 @@ in
     declare -a nix_files
     existing_files nix_files '*.nix'
     nixfmt "''${check[@]}" "''${nix_files[@]}"
+
+    # Over the modules that buf.yaml names.
+    buf format "''${proto[@]}"
 
     # What neither formatter can break, with or without --check, over each file that git would
     # commit, as the flake's check reads what it tracks.

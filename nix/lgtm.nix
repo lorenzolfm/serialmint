@@ -7,8 +7,6 @@
 # them, fails to start and says which.
 { pkgs }:
 let
-  inherit (pkgs) lib;
-
   ports = {
     # Alloy's OTLP/HTTP receiver, the port that the spec gives it.
     otlp = 4318;

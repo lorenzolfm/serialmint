@@ -13,8 +13,8 @@ fn main() -> Result<(), Box<dyn Error>> {
         // builds it without `channel`.
         .client_mod_attribute(".", "#[cfg(test)]")
         // What reflection answers from.
-        .file_descriptor_set_path(Path::new(&out_dir).join("scaffold.bin"))
-        .compile_protos(&["proto/scaffold.proto"], &["proto"])?;
+        .file_descriptor_set_path(Path::new(&out_dir).join("scaffold.v1.bin"))
+        .compile_protos(&["proto/scaffold/v1/scaffold.proto"], &["proto"])?;
 
     Ok(())
 }

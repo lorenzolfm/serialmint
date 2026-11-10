@@ -1,13 +1,14 @@
 syntax = "proto3";
-package scaffold;
+package scaffold.v1;
 
-import "google/protobuf/empty.proto";
 // For samples, the one block that uses it.
 import "google/protobuf/timestamp.proto";
 
-service Scaffold {
-  rpc Ping(google.protobuf.Empty) returns (PingResponse);
+service ScaffoldService {
+  rpc Ping(PingRequest) returns (PingResponse);
 }
+
+message PingRequest {}
 
 message PingResponse {
   string message = 1;
@@ -18,17 +19,17 @@ message PingResponse {
 // id, a version 7 uuid that the server makes, as text. Each other field is the wire's raw value.
 // The server parses each into its domain's type, and refuses one that doesn't fit with
 // INVALID_ARGUMENT, naming the field.
-service Samples {
+service SamplesService {
   // Stores a sample of the values, and gives it back as stored.
-  rpc CreateSample(CreateSampleRequest) returns (SampleResponse);
+  rpc CreateSample(CreateSampleRequest) returns (CreateSampleResponse);
   // The sample, archived or not, or NOT_FOUND.
-  rpc GetSample(GetSampleRequest) returns (SampleResponse);
+  rpc GetSample(GetSampleRequest) returns (GetSampleResponse);
   // A page of samples, archived ones too, in the order of their public ids, which is the order they
   // were made in, to the millisecond.
   rpc ListSamples(ListSamplesRequest) returns (ListSamplesResponse);
   // Archives the sample, and gives it back as stored, with archived_at set. NOT_FOUND, or
   // FAILED_PRECONDITION when it is archived already, which leaves it as it was.
-  rpc ArchiveSample(ArchiveSampleRequest) returns (SampleResponse);
+  rpc ArchiveSample(ArchiveSampleRequest) returns (ArchiveSampleResponse);
 }
 
 message CreateSampleRequest {
@@ -57,9 +58,15 @@ message CreateSampleRequest {
   string secret = 11;
 }
 
+message CreateSampleResponse {
+  // Always set.
+  Sample sample = 1;
+}
+
 // A sample as stored: its public id, its times and each value. Each uuid comes back hyphenated, in
-// lowercase.
-message SampleResponse {
+// lowercase. An RPC that gives back one sample wraps it in a response of its own, so that each can
+// grow a field without the others.
+message Sample {
   // A version 7 uuid that the server made for it. The row's own id never leaves the server.
   string public_id = 1;
   string non_empty_text = 2;
@@ -86,6 +93,11 @@ message GetSampleRequest {
   string public_id = 1;
 }
 
+message GetSampleResponse {
+  // Always set.
+  Sample sample = 1;
+}
+
 message ListSamplesRequest {
   // At most this many samples, up to 100. 0 is 100.
   uint32 page_size = 1;
@@ -94,7 +106,7 @@ message ListSamplesRequest {
 }
 
 message ListSamplesResponse {
-  repeated SampleResponse samples = 1;
+  repeated Sample samples = 1;
   // The public id of the last sample here, where the next page starts. Absent on the last page.
   optional string next_after = 2;
 }
@@ -102,4 +114,9 @@ message ListSamplesResponse {
 message ArchiveSampleRequest {
   // As GetSampleRequest's.
   string public_id = 1;
+}
+
+message ArchiveSampleResponse {
+  // Always set.
+  Sample sample = 1;
 }

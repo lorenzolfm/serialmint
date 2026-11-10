@@ -9,8 +9,8 @@ mod collector;
 #[path = "process/telemetry.rs"]
 mod telemetry;
 
-/// The messages of `proto/scaffold.proto`, and the client, which the build script generates under
-/// `cfg(test)`, as only the tests call the service, and so this crate has it too.
+/// The messages of `proto/scaffold/v1/scaffold.proto`, and the client, which the build script
+/// generates under `cfg(test)`, as only the tests call the service, and so this crate has it too.
 #[expect(
     clippy::pedantic,
     clippy::allow_attributes,
@@ -20,7 +20,7 @@ mod telemetry;
     reason = "it is generated, and this calls the one method of it that a test needs"
 )]
 mod proto {
-    tonic::include_proto!("scaffold");
+    tonic::include_proto!("scaffold.v1");
 }
 
 use std::{
@@ -93,14 +93,14 @@ async fn serves_on_both_sockets_until_sigterm() {
         [
             "grpc.health.v1.Health",
             "grpc.reflection.v1.ServerReflection",
-            "scaffold.Samples",
-            "scaffold.Scaffold",
+            "scaffold.v1.SamplesService",
+            "scaffold.v1.ScaffoldService",
         ],
     );
 
     // That list comes from the descriptors, so it doesn't show that health is routed.
     let health = HealthClient::new(channel)
-        .check(HealthCheckRequest { service: "scaffold.Scaffold".to_owned() })
+        .check(HealthCheckRequest { service: "scaffold.v1.ScaffoldService".to_owned() })
         .await
         .unwrap()
         .into_inner();
