@@ -309,6 +309,136 @@
             ) "rustfmt.toml: comment_width and max_width differ";
             rustfmtConfig.max_width;
 
+          # nextest ends a test after `period` × `terminate-after`, and kills it `grace-period`
+          # later if it still runs. cargo-mutants' timeout, `minimum_test_timeout` at least, is on
+          # the whole run of the tests, and a test's clock starts only when the test does. nextest
+          # has to be the first to end a hung mutant, so that the test fails and the mutant reads
+          # as caught, not timed out, so the timeout has to outlast the latest start of a test and
+          # nextest's limit after it. The checks assert it, so that `nix flake check` fails when
+          # the two files disagree.
+          mutantsConfig = builtins.fromTOML (builtins.readFile ./.cargo/mutants.toml);
+          mutantTimeoutSeconds =
+            assert pkgs.lib.assertMsg (
+              mutantsConfig ? minimum_test_timeout
+            ) ".cargo/mutants.toml: minimum_test_timeout is not set";
+            mutantsConfig.minimum_test_timeout;
+          nextestConfig = builtins.fromTOML (builtins.readFile ./.config/nextest.toml);
+          nextestDefault = nextestConfig.profile.default;
+          # nextest reads a duration in any unit, and a sum of them. Only whole seconds are read
+          # here, and anything else is refused, so that a unit is never guessed at.
+          wholeSeconds =
+            file: name: duration:
+            let
+              seconds = builtins.match "([0-9]+)s" duration;
+            in
+            assert pkgs.lib.assertMsg (
+              seconds != null
+            ) "${file}: ${name}, ${duration}, is not in whole seconds";
+            pkgs.lib.toInt (builtins.head seconds);
+          longest = pkgs.lib.foldl' pkgs.lib.max 0;
+          # The limit that one slow-timeout gives the tests it applies to. Unset, or a bare period,
+          # it ends no test. 10s is nextest's grace period when none is set. `on-timeout = "pass"`
+          # passes the test that it ends, so a hung mutant would read as missed.
+          slowTimeoutLimitSeconds =
+            where: timeout:
+            let
+              file = ".config/nextest.toml: ${where}";
+            in
+            assert pkgs.lib.assertMsg (builtins.isAttrs timeout)
+              "${file}: slow-timeout is unset or a bare period, which ends no test";
+            assert pkgs.lib.assertMsg (
+              timeout ? terminate-after
+            ) "${file}: slow-timeout has no terminate-after, so it ends no test";
+            assert pkgs.lib.assertMsg (
+              (timeout.on-timeout or "fail") == "fail"
+            ) "${file}: slow-timeout's on-timeout, ${timeout.on-timeout}, passes a hung test";
+            wholeSeconds file "slow-timeout's period" timeout.period * timeout.terminate-after
+            + wholeSeconds file "slow-timeout's grace-period" (timeout.grace-period or "10s");
+          # nextest runs a test that fails, as one it ends does, again `retries` times, each time
+          # with the whole of its limit, and waits a delay before each. Only the last attempt's
+          # failure counts toward `--max-fail`. So a test can take its attempts times its limit,
+          # and the delays. An exponential delay doubles each time, up to `max-delay`. Jitter only
+          # shortens a delay, so it is left out.
+          retriedSeconds =
+            where: limit: retries:
+            let
+              file = ".config/nextest.toml: ${where}";
+              policy = if builtins.isInt retries then { count = retries; } else retries;
+              backoff = policy.backoff or "fixed";
+              seconds = name: wholeSeconds file "retries' ${name}";
+              delay = seconds "delay" (policy.delay or "0s");
+              maxDelay = pkgs.lib.mapNullable (seconds "max-delay") (policy.max-delay or null);
+              capped = next: if maxDelay == null then next else pkgs.lib.min next maxDelay;
+              # Each retry's delay is added to the sum, and the next one doubled.
+              exponential =
+                builtins.foldl'
+                  (delays: _: {
+                    next = capped (delays.next * 2);
+                    sum = delays.sum + delays.next;
+                  })
+                  {
+                    next = capped delay;
+                    sum = 0;
+                  }
+                  (builtins.genList (_: null) policy.count);
+              delaysSeconds = if backoff == "fixed" then policy.count * delay else exponential.sum;
+            in
+            assert pkgs.lib.assertMsg (builtins.elem backoff [
+              "fixed"
+              "exponential"
+            ]) "${file}: retries' backoff, ${backoff}, is neither fixed nor exponential";
+            (policy.count + 1) * limit + delaysSeconds;
+          # An override gives the tests its filter matches a slow-timeout and a retries of their
+          # own, each of which wins over the profile's. Which tests a filter matches isn't read
+          # here, so the limit is the longest slow-timeout under the most costly retries.
+          nextestLimitSeconds =
+            let
+              overrides = nextestDefault.overrides or [ ];
+              nameOf = override: "the override for ${override.filter or "a platform"}";
+              overridesWith = name: builtins.filter (override: override ? ${name}) overrides;
+              limitOf = override: slowTimeoutLimitSeconds (nameOf override) override.slow-timeout;
+              profileTimeout = nextestDefault.slow-timeout or null;
+              limit = longest (
+                [ (slowTimeoutLimitSeconds "profile.default" profileTimeout) ]
+                ++ map limitOf (overridesWith "slow-timeout")
+              );
+              retried = override: retriedSeconds (nameOf override) limit override.retries;
+            in
+            longest (
+              [ (retriedSeconds "profile.default" limit (nextestDefault.retries or 0)) ]
+              ++ map retried (overridesWith "retries")
+            );
+          # The check reads the default profile, so cargo-mutants has to run it. On the command
+          # line, the profile outranks NEXTEST_PROFILE.
+          mutantsRunDefaultProfile = pkgs.lib.assertMsg (builtins.elem "--profile=default" (
+            mutantsConfig.additional_cargo_test_args or [ ]
+          )) ".cargo/mutants.toml: additional_cargo_test_args doesn't pin --profile=default";
+          # What would set nextest's retries, or have it read another config than the one checked.
+          # `dev mutants` refuses the same on its command line.
+          mutantsPassNoNextestConfig =
+            let
+              cargoArgs = mutantsConfig.additional_cargo_args or [ ];
+              testArgs = mutantsConfig.additional_cargo_test_args or [ ];
+              passed = cargoArgs ++ testArgs;
+              options = "--(retries|config-file|tool-config-file)(=.*)?";
+              found = builtins.filter (arg: builtins.match options arg != null) passed;
+            in
+            pkgs.lib.assertMsg (
+              found == [ ]
+            ) ".cargo/mutants.toml: ${builtins.head found} changes the config the check reads";
+          # The latest that a test starts in a run of the tests. The 201 tests ran in 13s on CI's
+          # runner on 2026-11-09. 60 leaves room for a slower machine, and for a mutant that slows
+          # the tests before the one it hangs. Nothing measures it again: a mutants job that exits
+          # 3, as a mutant timed out, can mean that this is too low.
+          testStartSecondsMax = 60;
+          mutantTimeoutOutlastsNextest =
+            pkgs.lib.assertMsg (mutantTimeoutSeconds > testStartSecondsMax + nextestLimitSeconds)
+              (
+                ".cargo/mutants.toml: minimum_test_timeout, ${toString mutantTimeoutSeconds}s, "
+                + "is not above the ${toString testStartSecondsMax}s a test may wait to start "
+                + "and the ${toString nextestLimitSeconds}s that .config/nextest.toml gives it"
+              );
+
           lineWidth = import ./nix/line-width.nix { inherit pkgs width; };
 
           # Every file the flake holds, which is every file git tracks. So an edit to any file runs
@@ -516,29 +646,42 @@
           # Darwin would put a Mach-O binary in a Linux image, so it has no image to build.
           // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux { inherit image; };
 
-          checks = {
-            inherit
-              clippy
-              fmtRust
-              fmtNix
-              migrations
-              ;
-            lineWidth = lineWidthCheck;
-            inherit selectExpressionsAreOneValue;
-            testPostgres = testPostgresCheck;
-          };
+          checks =
+            assert mutantTimeoutOutlastsNextest;
+            assert mutantsRunDefaultProfile;
+            assert mutantsPassNoNextestConfig;
+            {
+              inherit
+                clippy
+                fmtRust
+                fmtNix
+                migrations
+                ;
+              lineWidth = lineWidthCheck;
+              inherit selectExpressionsAreOneValue;
+              testPostgres = testPostgresCheck;
+            };
 
           formatter = pkgs.writeShellApplication {
             name = "scaffold-fmt";
-            # `nix fmt` can name paths, and an older nix always names one. `dev fmt` takes none, as
+            # `nix fmt` can name paths, and an older nix always names `.`. `dev fmt` takes none, as
             # it formats the whole tree, which covers them. `--check` is the one word that goes
-            # through.
+            # through. What is dropped is said, so that `nix fmt src/main.rs` doesn't format the
+            # tree without a word, but not `.`, which an older nix names on its own. A path is
+            # covered, so it still exits 0. nix names no option of its own, so any other than
+            # `--check` is a typo, and is refused rather than read as a path.
             text = ''
               args=()
               for arg in "$@"; do
-                if [ "$arg" = --check ]; then
-                  args=(--check)
-                fi
+                case "$arg" in
+                  --check) args=(--check) ;;
+                  .) ;;
+                  -*)
+                    echo "nix fmt: unknown option '$arg'" >&2
+                    exit 2
+                    ;;
+                  *) echo "nix fmt: ignored '$arg', as dev fmt formats the whole tree" >&2 ;;
+                esac
               done
               exec ${pkgs.lib.getExe dev} fmt "''${args[@]}"
             '';

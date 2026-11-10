@@ -200,8 +200,8 @@ jobs:
   # The package, whose derivation runs the tests in its sandbox, and the image that holds it.
   package:
     runs-on: ubuntu-latest
-    # A cold store's build, 10m for the doctests, 180s for each test that hangs, and a minute for
-    # the image.
+    # A cold store's build, 10m for the doctests, nextest's limit in `.config/nextest.toml` for each
+    # test that hangs, and a minute for the image.
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -347,7 +347,8 @@ jobs:
   mutants:
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
-    # A limit on what one large PR can spend: each mutant is a build, and at least 200s if it hangs.
+    # A limit on what one large PR can spend: each mutant is a build, and if it hangs, at least the
+    # `minimum_test_timeout` in `.cargo/mutants.toml`.
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
