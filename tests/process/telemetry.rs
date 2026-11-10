@@ -1,12 +1,7 @@
 //! What the binary exports over OTLP, to a [`Collector`] of each test's own, and what it writes to
 //! stdout, from its boot to its exit at SIGTERM.
 
-use std::{
-    collections::BTreeSet,
-    net::SocketAddr,
-    process::{ExitStatus, Stdio},
-    time::Duration,
-};
+use std::{collections::BTreeSet, time::Duration};
 
 use opentelemetry_proto::tonic::{
     common::v1::KeyValue,
@@ -15,12 +10,8 @@ use opentelemetry_proto::tonic::{
     trace::v1::{Span, span::SpanKind},
 };
 use tokio::{
-    io::{AsyncBufReadExt as _, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader},
-    net::{TcpListener, TcpStream},
-    process::{Child, Command},
-    sync::oneshot,
-    task::JoinHandle,
-    time::{Instant, sleep, timeout},
+    net::TcpListener,
+    time::{sleep, timeout},
 };
 use tokio_postgres::NoTls;
 use tonic::{Code, metadata::MetadataValue, transport::Channel};
@@ -29,17 +20,11 @@ use tonic_health::pb::{
 };
 
 use super::{
-    LOG, NO_DATABASE, REGULAR, SENSITIVE, WAIT_MAX, binary,
+    NO_DATABASE, REGULAR, SENSITIVE, WAIT_MAX,
+    booted::{Booted, SAMPLE_SECRET, VERSION, rest, sample_json},
     collector::{self, Collector},
-    connect, directory,
     proto::{CreateSampleRequest, GetSampleRequest, samples_service_client::SamplesServiceClient},
 };
-
-/// From the signal to the exit, at most, as `src/main.rs` says.
-const SHUTDOWN_MAX: Duration = Duration::from_secs(25);
-
-/// What `SERVICE_VERSION` is in these tests, so that the resource shows that it is read.
-const VERSION: &str = "1.2.3-test";
 
 /// The buckets that both request durations have, as the conventions advise.
 const DURATION_BUCKETS: [f64; 14] =
@@ -50,150 +35,6 @@ const OPERATION_BUCKETS: [f64; 9] = [0.001, 0.005, 0.01, 0.05, 0.1, 0.5, 1.0, 5.
 
 /// Where the samples' queries are, as each statement's call site names the file.
 const SAMPLES_QUERIES: &str = "db/src/queries/samples.rs";
-
-/// The binary, booted with its stdout and stderr read as they come, as a pipe that fills would
-/// stop it at its next line.
-struct Booted {
-    child: Child,
-    grpc_address: SocketAddr,
-    rest_address: SocketAddr,
-    stdout: JoinHandle<String>,
-    stderr: JoinHandle<String>,
-}
-
-/// How a booted binary ended.
-struct Ended {
-    status: ExitStatus,
-    /// From the SIGTERM to the exit.
-    took: Duration,
-    stdout: String,
-    stderr: String,
-}
-
-impl Booted {
-    /// The binary in a directory of `name`'s, with no settings file, with `environment` and the
-    /// settings that no test here is about, once both of its servers serve. On port 0, and at the
-    /// ports that it says it bound, so that no test can take another's between a port's choice and
-    /// its bind.
-    async fn start(name: &str, database_url: &str, environment: &[(&str, &str)]) -> Self {
-        let mut all = vec![
-            ("GRPC_SOCKET", "127.0.0.1:0"),
-            ("REST_SOCKET", "127.0.0.1:0"),
-            ("DATABASE_URL", database_url),
-            SENSITIVE,
-            REGULAR,
-            ("SERVICE_VERSION", VERSION),
-        ];
-        if !environment.iter().any(|(key, _)| *key == LOG.0) {
-            all.push(LOG);
-        }
-        all.extend_from_slice(environment);
-
-        let directory = directory(name);
-        let mut command = binary(&directory, &all);
-        let mut child = command.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
-        let (bound, addresses) = oneshot::channel();
-        let stdout = read_bound(child.stdout.take().unwrap(), bound);
-        let stderr = read_all(child.stderr.take().unwrap());
-        let (grpc_address, rest_address) = timeout(WAIT_MAX, addresses).await.unwrap().unwrap();
-        connect(grpc_address).await;
-        Self { child, grpc_address, rest_address, stdout, stderr }
-    }
-
-    async fn channel(&self) -> Channel {
-        connect(self.grpc_address).await
-    }
-
-    /// SIGTERM, as a deployment sends, and how the binary ended.
-    async fn terminate(mut self) -> Ended {
-        let pid = self.child.id().unwrap().to_string();
-        let signalled = Instant::now();
-        let kill_status = Command::new("kill").args(["-TERM", &pid]).status().await.unwrap();
-        assert!(kill_status.success());
-
-        let status = timeout(WAIT_MAX, self.child.wait()).await.unwrap().unwrap();
-        let took = signalled.elapsed();
-        let stdout = self.stdout.await.unwrap();
-        let stderr = self.stderr.await.unwrap();
-        Ended { status, took, stdout, stderr }
-    }
-}
-
-impl Ended {
-    /// It exited 0 within its time, with nothing on stderr.
-    fn well(&self) {
-        assert!(self.status.success(), "{}: {}{}", self.status, self.stdout, self.stderr);
-        assert!(self.took < SHUTDOWN_MAX, "{:?}", self.took);
-        assert_eq!(self.stderr, "");
-    }
-}
-
-/// Everything that `pipe`, the binary's stdout, gives, to its end, and on `bound`, once both lines
-/// that say where its servers listen have come, the two addresses.
-fn read_bound(
-    pipe: impl AsyncRead + Unpin + Send + 'static,
-    bound: oneshot::Sender<(SocketAddr, SocketAddr)>,
-) -> JoinHandle<String> {
-    tokio::spawn(async move {
-        let mut lines = BufReader::new(pipe).lines();
-        let (mut grpc, mut rest, mut bound) = (None, None, Some(bound));
-        let mut text = String::new();
-        while let Some(line) = lines.next_line().await.unwrap() {
-            let address = |server: &str| {
-                let (_, after) = line.split_once(&format!(" {server} listening address="))?;
-                after.split_whitespace().next()?.parse::<SocketAddr>().ok()
-            };
-            grpc = grpc.or_else(|| address("gRPC"));
-            rest = rest.or_else(|| address("REST"));
-            if let (Some(grpc), Some(rest)) = (grpc, rest)
-                && let Some(bound) = bound.take()
-            {
-                // The test may have given up waiting.
-                let _gone = bound.send((grpc, rest));
-            }
-            text.push_str(&line);
-            text.push('\n');
-        }
-        text
-    })
-}
-
-/// Everything that `pipe` gives, to its end.
-fn read_all(mut pipe: impl AsyncRead + Unpin + Send + 'static) -> JoinHandle<String> {
-    tokio::spawn(async move {
-        let mut text = String::new();
-        pipe.read_to_string(&mut text).await.unwrap();
-        text
-    })
-}
-
-/// The whole response of the binary's REST socket to `method path`, with `headers` and `body`.
-/// By hand, as the test has no HTTP client, and HTTP/1.1's `Connection: close` ends the response
-/// with the connection.
-async fn rest(
-    address: SocketAddr,
-    method: &str,
-    path: &str,
-    headers: &[(&str, &str)],
-    body: &str,
-) -> String {
-    let mut request =
-        format!("{method} {path} HTTP/1.1\r\nHost: scaffold\r\nConnection: close\r\n");
-    for (name, value) in headers {
-        request.extend([name, ": ", value, "\r\n"]);
-    }
-    if !body.is_empty() {
-        request.push_str("Content-Type: application/json\r\n");
-    }
-    let length = body.len().to_string();
-    request.extend(["Content-Length: ", &length, "\r\n\r\n", body]);
-
-    let mut stream = TcpStream::connect(address).await.unwrap();
-    stream.write_all(request.as_bytes()).await.unwrap();
-    let mut response = String::new();
-    timeout(WAIT_MAX, stream.read_to_string(&mut response)).await.unwrap().unwrap();
-    response
-}
 
 /// A gRPC health check, with `traceparent` if there is one.
 async fn health_check(channel: Channel, traceparent: Option<&str>) {
@@ -366,7 +207,7 @@ fn lines_with<'text>(text: &'text str, parts: &[&str]) -> Vec<&'text str> {
 /// waits on an export.
 #[tokio::test]
 async fn with_no_endpoint_the_server_runs_and_exports_nothing() {
-    let booted = Booted::start("with_no_endpoint", NO_DATABASE, &[]).await;
+    let mut booted = Booted::start("with_no_endpoint", NO_DATABASE, &[]).await;
     health_check(booted.channel().await, None).await;
     let response = rest(booted.rest_address, "GET", "/healthz", &[], "").await;
     assert!(response.starts_with("HTTP/1.1 204 No Content\r\n"), "{response}");
@@ -394,7 +235,7 @@ async fn each_request_arrives_as_a_span_a_log_record_and_metrics() {
         ("OTEL_EXPORTER_OTLP_ENDPOINT", endpoint.as_str()),
         ("OTEL_RESOURCE_ATTRIBUTES", "service.namespace=tests,deployment.environment.name=test"),
     ];
-    let booted = Booted::start("each_request_arrives", database.url(), &environment).await;
+    let mut booted = Booted::start("each_request_arrives", database.url(), &environment).await;
 
     let grpc_trace = "4bf92f3577b34da6a3ce929d0e0e4736";
     let rest_trace = "0af7651916cd43dd8448eb211c80319c";
@@ -520,7 +361,7 @@ async fn an_unknown_path_or_method_is_a_constant() {
     let collector = Collector::start().await;
     let endpoint = collector.endpoint();
     let environment = [("OTEL_EXPORTER_OTLP_ENDPOINT", endpoint.as_str())];
-    let booted = Booted::start("an_unknown_path_or_method", NO_DATABASE, &environment).await;
+    let mut booted = Booted::start("an_unknown_path_or_method", NO_DATABASE, &environment).await;
 
     let response =
         rest(booted.rest_address, "GET", "/probe-path-sent?q=probe-query", &[], "").await;
@@ -695,7 +536,8 @@ async fn each_statement_is_an_event_on_its_attempt_and_a_series_by_its_call_site
     let database = db::testing::database().await;
     let endpoint = collector.endpoint();
     let environment = [("OTEL_EXPORTER_OTLP_ENDPOINT", endpoint.as_str()), ("RUST_LOG", "trace")];
-    let booted = Booted::start("each_statement_is_an_event", database.url(), &environment).await;
+    let mut booted =
+        Booted::start("each_statement_is_an_event", database.url(), &environment).await;
 
     let mut samples = SamplesServiceClient::new(booted.channel().await);
     let request = CreateSampleRequest {
@@ -787,22 +629,10 @@ async fn a_statement_that_a_unique_key_refuses_says_so_on_its_event_and_its_poin
     assert_eq!(operation_series(&collector.metrics()), [(inserted, 1), (refused, 1)]);
 }
 
-/// A sample's body as REST takes it, with `text` as its `non_empty_text`.
-fn sample_json(text: &str) -> String {
-    let values = [
-        r#""non_empty_bytea":"AA==""#,
-        r#""pos_smallint":1,"pos_int":1,"pos_bigint":1"#,
-        r#""non_neg_smallint":0,"non_neg_int":0,"non_neg_bigint":0"#,
-        r#""tautology":true,"uuidv7":"0190a1b2-c3d4-7e5f-8a6b-7c8d9e0f1a2b""#,
-        &format!(r#""secret":"{SAMPLE_SECRET}""#),
-    ];
-    format!(r#"{{"non_empty_text":"{text}",{}}}"#, values.join(","))
-}
-
-/// What a test may not find anywhere: a sample's text and its secret, the database's password, the
-/// value of the exporter's headers, and each key of the cipher's, which are in `super`.
+/// What a test may not find anywhere: a sample's text, the database's password, and the value of
+/// the exporter's headers, with a sample's secret, which is in `booted`, and each key of the
+/// cipher's, which are in `super`.
 const TEXT: &str = "the-text-of-a-sample";
-const SAMPLE_SECRET: &str = "the-secret-of-a-sample";
 const PASSWORD: &str = "the-password-of-the-database-url";
 const HEADER: &str = "the-value-of-the-exporters-header";
 
@@ -830,7 +660,7 @@ async fn no_secret_is_exported_or_written() {
     ];
     let database = db::testing::database().await;
     let reached = with_password(database.url());
-    let booted = Booted::start("no_secret_reached", &reached, &environment).await;
+    let mut booted = Booted::start("no_secret_reached", &reached, &environment).await;
     let created = rest(booted.rest_address, "POST", "/samples", &[], &sample_json(TEXT)).await;
     assert!(created.starts_with("HTTP/1.1 201 Created\r\n"), "{created}");
     let location = created.lines().find_map(|line| line.strip_prefix("location: ")).unwrap();
@@ -915,7 +745,7 @@ async fn with_the_collector_hung_the_server_serves_and_exits() {
 
 async fn serves_and_exits_well(name: &str, endpoint: &str) {
     let environment = [("OTEL_EXPORTER_OTLP_ENDPOINT", endpoint)];
-    let booted = Booted::start(name, NO_DATABASE, &environment).await;
+    let mut booted = Booted::start(name, NO_DATABASE, &environment).await;
     health_check(booted.channel().await, None).await;
     let response = rest(booted.rest_address, "GET", "/healthz", &[], "").await;
     assert!(response.starts_with("HTTP/1.1 204 No Content\r\n"), "{response}");
@@ -937,7 +767,8 @@ async fn an_idle_server_exports_no_spans_or_logs() {
     assert_eq!(names(&collector.spans()), [""; 0]);
     let logs: BTreeSet<_> =
         collector.logs().iter().map(|(_, record)| collector::body(record)).collect();
-    assert_eq!(logs, BTreeSet::from(["gRPC listening", "REST listening"].map(str::to_owned)));
+    let boot_and_stop = ["gRPC listening", "REST listening", "draining"];
+    assert_eq!(logs, BTreeSet::from(boot_and_stop.map(str::to_owned)));
 }
 
 /// `OTEL_LOGS_EXPORTER=none` stops the log records, and leaves the spans, the metrics and stdout as

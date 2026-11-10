@@ -6,25 +6,29 @@ mod grpc;
 mod parse;
 mod proto;
 mod rest;
+mod shutdown;
 mod state;
 #[cfg(test)]
 mod testing;
 
 use std::{
-    error::Error, net::SocketAddr, num::NonZeroUsize, pin::pin, process::ExitCode, sync::Arc,
+    error::Error, fmt::Display, net::SocketAddr, num::NonZeroUsize, process::ExitCode, sync::Arc,
     time::Duration,
 };
 
 use db::{Db, WaitTimeout};
+use stop::{Failure, Guard, Tasks};
 use telemetry::Telemetry;
 use tokio::{
     net::TcpListener,
-    signal::unix::{SignalKind, signal},
-    sync::watch,
-    time::{Instant, timeout},
+    time::{Instant, sleep},
 };
 
-use crate::{env::Settings, state::AppState};
+use crate::{
+    env::Settings,
+    shutdown::{DRAIN_MAX, DrainWindow, FINISHED_BY, FLUSH_MAX, SHUTDOWN_MAX, Signals, WAIT_MIN},
+    state::AppState,
+};
 
 /// The connections that the pool holds at most, out of the server's `max_connections`, which is 100
 /// by default.
@@ -34,36 +38,47 @@ const CONNECTIONS_MAX: NonZeroUsize = NonZeroUsize::new(10).unwrap();
 /// fails.
 const CONNECTION_WAIT_MAX: WaitTimeout = WaitTimeout::new(Duration::from_secs(5)).unwrap();
 
-/// How long the process has, once a signal comes, to end: the servers finish what they have in
-/// flight, then what is left of the telemetry is exported. Under the 30 seconds that Kubernetes
-/// waits by default before it kills a container, so that the process ends itself and says why. A
-/// client that never finishes its request would otherwise keep it from ending at all.
-const SHUTDOWN_MAX: Duration = Duration::from_secs(25);
-
-/// What [`SHUTDOWN_MAX`] keeps for the telemetry, whatever the servers take: the servers have the
-/// rest, [`DRAIN_MAX`], and the export has this and whatever they leave of theirs.
-const FLUSH_MAX: Duration = Duration::from_secs(5);
-
-/// How long the servers have, once a signal comes, to finish what they have in flight.
-const DRAIN_MAX: Duration = Duration::from_secs(SHUTDOWN_MAX.as_secs() - FLUSH_MAX.as_secs());
-
-// Each of the three steps of taking a connection can wait its most, and a request that waits on
-// every one still has time to run.
-const _: () = assert!(DRAIN_MAX.as_secs() > 3 * CONNECTION_WAIT_MAX.get().as_secs());
-
-// The servers' drain and the flush that follows it end within the shutdown's time.
-const _: () = assert!(DRAIN_MAX.as_secs() + FLUSH_MAX.as_secs() <= SHUTDOWN_MAX.as_secs());
+// A request in flight at the stop can wait its most on each of the three steps of taking a
+// connection, whatever the drain window. Not also run its transaction to the end in every case:
+// `db` lets each of its `ATTEMPTS_MAX` attempts run to `transaction_timeout`, 10s, which this
+// doesn't count. One that takes that long is still running at the deadline, which names its
+// server, and the process ends with 1. It runs on until the exit, as phase 5 says, and can commit
+// in that time, or Postgres rolls it back as the exit ends its session. #67 is for making the
+// whole of it fit.
+const _: () = assert!(WAIT_MIN.as_secs() > 3 * CONNECTION_WAIT_MAX.get().as_secs());
 
 // An export that waits its most still ends within what the flush is given.
 const _: () = assert!(telemetry::EXPORT_TIMEOUT.as_secs() < FLUSH_MAX.as_secs());
 
-/// The settings and the pool, then the telemetry, then the servers, then a flush of what is left
-/// to export. An error before the telemetry, which is a setting's, is what `main` returns, which
-/// Rust prints to stderr as its last words. Once the telemetry is set up, an error goes through it,
-/// at `error`, and the process exits with 1.
+/// The phases of the process, in order:
+///
+/// 1. **Boot:** the settings, the pool, the telemetry, the signals, and both sockets bound. An
+///    error, or a signal, ends the process here, with 1.
+/// 2. **Ready:** gRPC's health says `SERVING` and `/readyz` 200, and both servers serve, each a
+///    task that runs until the stop.
+/// 3. **Signal:** at the first SIGTERM or SIGINT, gRPC's health says `NOT_SERVING` and `/readyz`
+///    503, and both serve on for the drain window, so that a load balancer sees it.
+/// 4. **Stop:** the guard is dropped. Each server stops accepting and finishes what it has in
+///    flight. gRPC's health first ends each watch of it, a stream that would otherwise run on.
+/// 5. **Wait:** every task, by [`FINISHED_BY`] after the signal, one that fails leaving the rest
+///    their time. Each failure, and each task that still runs then, is named in the log, and the
+///    process ends with 1. One that fails in the drain window cuts the window short, and the rest
+///    still have their time here. A server still running then is aborted, and its requests in
+///    flight aren't: tonic and axum each spawn a connection as a task of its own, outside the set.
+///    So such a request runs on through the Done phase, and can still answer and commit, until the
+///    process exits. #67 is for bounding a request, so that none is left by then.
+/// 6. **Done:** the pool closes and what is left of the telemetry is exported, within what is left
+///    of [`SHUTDOWN_MAX`], and the process ends with 0.
+///
+/// A task that ends before the stop, or fails at any point, ends the process with 1, so that it
+/// can't sit half alive. Before the signal, that is at once, as nothing was asked to finish. A
+/// second signal ends it with 1 too, at once. An error before the telemetry, which is a setting's,
+/// is what `main` returns, which Rust prints to stderr as its last words. Once the telemetry is
+/// set up, an error goes through it, at `error`.
 #[tokio::main]
 async fn main() -> Result<ExitCode, Box<dyn Error>> {
-    let Settings { grpc_socket, rest_socket, database_url, cipher, telemetry } = Settings::read()?;
+    let Settings { grpc_socket, rest_socket, database_url, cipher, drain_window, telemetry } =
+        Settings::read()?;
     let cipher = Arc::new(cipher);
 
     // `Db::build` reaches no server, so a database that is down fails each request and not the
@@ -73,15 +88,179 @@ async fn main() -> Result<ExitCode, Box<dyn Error>> {
         .map_err(|error| format!("DATABASE_URL: {error}"))?;
 
     let telemetry = telemetry::init(telemetry)?;
-    let (code, flush) = match serve(AppState { db, cipher }, grpc_socket, rest_socket).await {
-        Ok(signalled) => (ExitCode::SUCCESS, SHUTDOWN_MAX.saturating_sub(signalled.elapsed())),
-        Err(error) => {
-            tracing::error!(%error, "stopped");
-            (ExitCode::FAILURE, FLUSH_MAX)
+    let state = AppState { db: db.clone(), cipher };
+    let (code, flush_by) = match run(state, grpc_socket, rest_socket, drain_window).await {
+        Ran::Stopped { flush_by } => (ExitCode::SUCCESS, flush_by),
+        Ran::Failed { flush_by } => (ExitCode::FAILURE, flush_by),
+        Ran::Interrupted(signal) => {
+            tracing::error!(signal, "a second signal, so the process exits now");
+            // 1, as every way that the process ends badly is, so that a supervisor reads one
+            // code for all of them, and the line above says which. Not 128 and the signal's
+            // number, which says that the signal killed it, where the process chose to end.
+            // Nothing more runs: no drop, which would flush the telemetry, and no wait for a
+            // task.
+            std::process::exit(1);
         },
     };
-    flush_within(telemetry, flush).await;
+
+    // 6. Done.
+    db.close();
+    flush_within(telemetry, flush_by.saturating_duration_since(Instant::now())).await;
     Ok(code)
+}
+
+/// How the phases up to the wait ended, and when the flush is to be done by: what is left of
+/// [`SHUTDOWN_MAX`] after a signal, and [`FLUSH_MAX`] from a failure that came before one.
+enum Ran {
+    /// Every task finished in its time.
+    Stopped { flush_by: Instant },
+    /// The boot failed, or a task did, before the signal or after it, each error logged as it
+    /// came.
+    Failed { flush_by: Instant },
+    /// The signal named, after the first.
+    Interrupted(&'static str),
+}
+
+/// The phases from the boot's signals and sockets to the wait, as [`main`] says, with both servers
+/// over `state`, on their sockets, and `drain_window`.
+async fn run(
+    state: AppState,
+    grpc_socket: SocketAddr,
+    rest_socket: SocketAddr,
+    drain_window: DrainWindow,
+) -> Ran {
+    let failed = |error: &dyn Display| {
+        stopped(error);
+        Ran::Failed { flush_by: Instant::now() + FLUSH_MAX }
+    };
+
+    // 1. Boot, the rest of it. The signals first, so that one that comes while the sockets are
+    // bound is taken, and ends the boot with 1. One that came before them ended the process as
+    // the system's default does.
+    let mut signals = match Signals::new() {
+        Ok(signals) => signals,
+        Err(error) => return failed(&format!("signals: {error}")),
+    };
+    let bound = tokio::select! {
+        biased;
+        signal = signals.next() => return failed(&format!("{signal} during the boot")),
+        bound = bind_both(grpc_socket, rest_socket) => bound,
+    };
+    let listeners = match bound {
+        Ok(listeners) => listeners,
+        Err(error) => return failed(&error),
+    };
+
+    // 2. Ready.
+    let (readiness, mut tasks) = ready(state, listeners).await;
+
+    // 3. Signal.
+    let signal = tokio::select! {
+        signal = signals.next() => signal,
+        failure = tasks.failure() => return failed(&failure),
+    };
+    let signalled = Instant::now();
+    let flush_by = signalled + SHUTDOWN_MAX;
+    tracing::info!(signal, drain_seconds = drain_window.get().as_secs(), "draining");
+    readiness.drain().await;
+    // As `DrainWindow` parses it, so that the wait after it has at least `WAIT_MIN`.
+    assert!(drain_window.get() <= DRAIN_MAX, "{:?}", drain_window.get());
+    // Whether the window ran its course. A task that fails cuts it short, and not the others,
+    // which still finish in the wait.
+    let drained = tokio::select! {
+        () = sleep(drain_window.get()) => true,
+        signal = signals.next() => return Ran::Interrupted(signal),
+        failure = tasks.failure() => {
+            stopped(&failure);
+            false
+        },
+    };
+
+    // 4. Stop.
+    let stopping = tasks.stop();
+
+    // 5. Wait.
+    let waited = tokio::select! {
+        waited = stopping.wait(signalled + FINISHED_BY) => waited,
+        signal = signals.next() => return Ran::Interrupted(signal),
+    };
+    ended(drained, waited, flush_by)
+}
+
+/// How the run ended, from the wait's `waited`, with `drained` saying whether the drain window ran
+/// its course: well only if both did. Each failure that the wait names is logged here, and one that
+/// cut the window short was logged as it came.
+fn ended(drained: bool, waited: Result<(), Vec<Failure>>, flush_by: Instant) -> Ran {
+    match waited {
+        Ok(()) if drained => Ran::Stopped { flush_by },
+        Ok(()) => Ran::Failed { flush_by },
+        Err(failures) => {
+            for failure in &failures {
+                stopped(failure);
+            }
+            Ran::Failed { flush_by }
+        },
+    }
+}
+
+/// The second phase: both servers over `state`, on `listeners` as [`bind_both`] gives them, each a
+/// task that runs until the stop, and ready, as each says until the signal.
+async fn ready(state: AppState, listeners: (TcpListener, TcpListener)) -> (Readiness, Tasks) {
+    let (grpc, rest) = listeners;
+    let (health, health_service) = grpc::Health::serving().await;
+    let (draining, drain_guard) = stop::new();
+    let mut tasks = Tasks::new();
+    let grpc_state = state.clone();
+    tasks.spawn("gRPC", |stop| grpc::serve(grpc, grpc_state, health_service, stop.closed()));
+    tasks.spawn("REST", |stop| rest::serve(rest, state, draining, stop.closed()));
+    (Readiness { health, drain_guard }, tasks)
+}
+
+/// Logs `error` as what stops the process, which ends with 1.
+fn stopped(error: &dyn Display) {
+    tracing::error!(%error, "stopped");
+}
+
+/// Whether the process takes new work, as gRPC's health and REST's `/readyz` both say: from the
+/// boot until the signal, and never again.
+struct Readiness {
+    health: grpc::Health,
+    /// Its drop starts the drain, which REST sees.
+    drain_guard: Guard,
+}
+
+impl Readiness {
+    /// Not ready, for good, which a check that starts after this returns sees, on either server.
+    async fn drain(self) {
+        let Self { health, drain_guard } = self;
+        drop(drain_guard);
+        health.not_serving().await;
+    }
+}
+
+/// Both sockets, bound before either serves, so that one that can't be bound stops the boot.
+async fn bind_both(
+    grpc_socket: SocketAddr,
+    rest_socket: SocketAddr,
+) -> Result<(TcpListener, TcpListener), Box<dyn Error>> {
+    let grpc = bind("gRPC", "GRPC_SOCKET", grpc_socket).await?;
+    let rest = bind("REST", "REST_SOCKET", rest_socket).await?;
+    Ok((grpc, rest))
+}
+
+/// A socket bound to `address`, the setting `variable`, for the server `server`, which says where.
+async fn bind(
+    server: &str,
+    variable: &str,
+    address: SocketAddr,
+) -> Result<TcpListener, Box<dyn Error>> {
+    let listener = TcpListener::bind(address)
+        .await
+        .map_err(|error| format!("{variable}={address}: {error}"))?;
+    // What it bound, which for port 0 is the port that the system chose.
+    let bound = listener.local_addr().map_err(|error| format!("{variable}={address}: {error}"))?;
+    tracing::info!(address = %bound, "{server} listening");
+    Ok(listener)
 }
 
 /// Exports what is left, for at most `within`. Off the async workers, as the SDK's shutdown blocks,
@@ -100,147 +279,28 @@ async fn flush_within(telemetry: Telemetry, within: Duration) {
     }
 }
 
-/// Both servers, over `state`, on their sockets, until a signal and then until what they have in
-/// flight is done. What it gives is when the signal came.
-async fn serve(
-    state: AppState,
-    grpc_socket: SocketAddr,
-    rest_socket: SocketAddr,
-) -> Result<Instant, Box<dyn Error>> {
-    let mut terminate = signal(SignalKind::terminate())?;
-    let mut interrupt = signal(SignalKind::interrupt())?;
-
-    // Both bound before either serves, so a socket that can't be bound stops the start.
-    let grpc = bind("gRPC", "GRPC_SOCKET", grpc_socket).await?;
-    let rest = bind("REST", "REST_SOCKET", rest_socket).await?;
-
-    // One stop for both servers: each finishes what it has in flight once a signal comes. Nothing
-    // is ever sent, and the stop is the sender gone, which is when `changed` returns, as an error.
-    let (stop, stopping) = watch::channel(());
-    let stopped = |mut stopping: watch::Receiver<()>| async move {
-        let changed = stopping.changed().await;
-        assert!(changed.is_err(), "nothing is sent on the stop, which is only dropped");
-    };
-    let grpc = grpc::serve(grpc, state.clone(), stopped(stopping.clone()));
-    let rest = rest::serve(rest, state, stopped(stopping));
-    let signalled = async move {
-        tokio::select! {
-            _ = terminate.recv() => {}
-            _ = interrupt.recv() => {}
-        }
-    };
-
-    // A server that fails ends the process, and the other with it. On the heap, as the two with
-    // their layers are kilobytes, which every future that awaits them would hold.
-    let servers = Box::pin(async { tokio::try_join!(grpc, rest).map(|((), ())| ()) });
-    serve_until(servers, signalled, stop, DRAIN_MAX).await
-}
-
-/// Runs `servers` until `signal`, then drops `stop`, and gives them `deadline` to finish what they
-/// have in flight. Each way that they end before the signal is an error: they serve until stopped.
-/// What it gives is when the signal came.
-async fn serve_until(
-    servers: impl Future<Output = Result<(), Box<dyn Error>>>,
-    signal: impl Future<Output = ()>,
-    stop: watch::Sender<()>,
-    deadline: Duration,
-) -> Result<Instant, Box<dyn Error>> {
-    let mut servers = pin!(servers);
-    tokio::select! {
-        served = &mut servers => {
-            served?;
-            return Err("a server stopped with no signal".into());
-        },
-        () = signal => {},
-    }
-
-    let signalled = Instant::now();
-    drop(stop);
-    match timeout(deadline, servers).await {
-        Ok(served) => served.map(|()| signalled),
-        Err(_elapsed) => {
-            Err(format!("still serving {}s after the signal", deadline.as_secs()).into())
-        },
-    }
-}
-
-/// A socket bound to `address`, the setting `variable`, for the server `server`, which says where.
-async fn bind(
-    server: &str,
-    variable: &str,
-    address: SocketAddr,
-) -> Result<TcpListener, Box<dyn Error>> {
-    let listener = TcpListener::bind(address)
-        .await
-        .map_err(|error| format!("{variable}={address}: {error}"))?;
-    // What it bound, which for port 0 is the port that the system chose.
-    let bound = listener.local_addr().map_err(|error| format!("{variable}={address}: {error}"))?;
-    tracing::info!(address = %bound, "{server} listening");
-    Ok(listener)
-}
-
 #[cfg(test)]
 mod tests {
-    use std::{error::Error, future, time::Duration};
+    use stop::Failure;
+    use tokio::time::Instant;
 
-    use tokio::sync::watch;
+    use super::{Ran, ended};
 
-    use super::serve_until;
+    #[test]
+    fn the_run_stops_well_only_if_the_window_ran_its_course_and_every_task_finished() {
+        let flush_by = Instant::now();
 
-    /// A deadline that the tests' paused clock reaches at once, where nothing else is left to run.
-    const DEADLINE: Duration = Duration::from_secs(20);
-
-    /// Servers that serve until the stop, then take `rest` more to finish.
-    async fn finishing(
-        mut stopping: watch::Receiver<()>,
-        rest: Duration,
-    ) -> Result<(), Box<dyn Error>> {
-        assert!(stopping.changed().await.is_err());
-        tokio::time::sleep(rest).await;
-        Ok(())
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn servers_that_finish_by_the_deadline_end_well() {
-        let (stop, stopping) = watch::channel(());
-        let servers = finishing(stopping, DEADLINE.checked_sub(Duration::from_millis(1)).unwrap());
-
-        serve_until(servers, future::ready(()), stop, DEADLINE).await.unwrap();
-    }
-
-    /// As a client that never finishes its request keeps a server from finishing.
-    #[tokio::test(start_paused = true)]
-    async fn servers_still_serving_at_the_deadline_are_an_error() {
-        let (stop, stopping) = watch::channel(());
-        let servers = finishing(stopping, DEADLINE + Duration::from_millis(1));
-
-        let error = serve_until(servers, future::ready(()), stop, DEADLINE).await.unwrap_err();
-        assert_eq!(error.to_string(), "still serving 20s after the signal");
-    }
-
-    /// The stop comes only with the signal, so servers that wait for it wait for the signal too.
-    #[tokio::test(start_paused = true)]
-    async fn the_stop_waits_for_the_signal() {
-        let (stop, stopping) = watch::channel(());
-        let servers = finishing(stopping, Duration::ZERO);
-        let signal = tokio::time::sleep(DEADLINE * 2);
-
-        let started = tokio::time::Instant::now();
-        let signalled = serve_until(servers, signal, stop, DEADLINE).await.unwrap();
-        assert_eq!(signalled - started, DEADLINE * 2);
-        assert_eq!(started.elapsed(), DEADLINE * 2);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn servers_that_end_before_the_signal_are_an_error() {
-        let failed = async { Err::<(), Box<dyn Error>>("bind".into()) };
-        let (stop, _stopping) = watch::channel(());
-        let error = serve_until(failed, future::pending(), stop, DEADLINE).await.unwrap_err();
-        assert_eq!(error.to_string(), "bind");
-
-        let ended = async { Ok::<(), Box<dyn Error>>(()) };
-        let (stop, _stopping) = watch::channel(());
-        let error = serve_until(ended, future::pending(), stop, DEADLINE).await.unwrap_err();
-        assert_eq!(error.to_string(), "a server stopped with no signal");
+        assert!(
+            matches!(ended(true, Ok(()), flush_by), Ran::Stopped { flush_by: by } if by == flush_by)
+        );
+        // A task failed in the window, and the rest finished in the wait.
+        assert!(
+            matches!(ended(false, Ok(()), flush_by), Ran::Failed { flush_by: by } if by == flush_by)
+        );
+        for drained in [true, false] {
+            let failures = vec![Failure::Ended("REST")];
+            let ran = ended(drained, Err(failures), flush_by);
+            assert!(matches!(ran, Ran::Failed { flush_by: by } if by == flush_by), "{drained}");
+        }
     }
 }

@@ -1308,3 +1308,26 @@ async fn each_attempt_is_a_span_and_the_retries_and_the_pool_are_counted() {
         ],
     );
 }
+
+/// Once the pool closes, the server sees its idle connection end, and a transaction after it fails
+/// with no connection taken.
+#[tokio::test]
+async fn a_closed_pool_ends_its_connections_and_takes_no_more() {
+    let (database, client) = setup().await.unwrap();
+    let db = db_of(&database, ONE).unwrap();
+    let pid = db.read(async |conn| diesel::select(pg_backend_pid()).load_one(conn).await).await;
+    let pid: i32 = pid.unwrap();
+    let alive = "SELECT EXISTS (SELECT FROM pg_stat_activity WHERE pid = $1)";
+    assert!(client.query_one(alive, &[&pid]).await.unwrap().get::<_, bool>(0));
+
+    db.clone().close();
+    let ended = tokio::time::timeout(Duration::from_secs(10), async {
+        while client.query_one(alive, &[&pid]).await.unwrap().get::<_, bool>(0) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    });
+    ended.await.unwrap();
+
+    let read = db.read(async |conn| diesel::select(pg_backend_pid()).load_one(conn).await).await;
+    assert!(matches!(read, Err::<i32, _>(Error::Pool(PoolError::Closed))), "{read:?}");
+}

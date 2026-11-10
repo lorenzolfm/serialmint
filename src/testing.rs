@@ -5,6 +5,7 @@ use std::{error::Error, future, net::SocketAddr, num::NonZeroUsize, sync::Arc, t
 
 use axum::{Router, body::Body, http::Request, response::Response};
 use db::{Db, WaitTimeout, testing::Database};
+use stop::Guard;
 use tokio::net::TcpListener;
 use tokio_postgres::{Client, NoTls};
 use tower::ServiceExt;
@@ -20,6 +21,8 @@ pub(crate) struct Served {
     pub(crate) database: Database,
     pub(crate) grpc_url: String,
     router: Router,
+    /// Not draining for as long as the test runs.
+    _drain: Guard,
 }
 
 impl Served {
@@ -31,13 +34,13 @@ impl Served {
 
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let address: SocketAddr = listener.local_addr()?;
-        // As text, as the error isn't `Send`. A server that fails leaves the test's client
-        // nothing to connect to.
-        let serve = crate::grpc::serve(listener, state.clone(), future::pending());
-        tokio::spawn(async move { serve.await.map_err(|error| error.to_string()) });
+        // A server that fails leaves the test's client nothing to connect to.
+        let (_health, health) = crate::grpc::Health::serving().await;
+        tokio::spawn(crate::grpc::serve(listener, state.clone(), health, future::pending()));
 
-        let router = crate::rest::router(state);
-        Ok(Self { database, grpc_url: format!("http://{address}"), router })
+        let (draining, drain) = stop::new();
+        let router = crate::rest::router(state, draining);
+        Ok(Self { database, grpc_url: format!("http://{address}"), router, _drain: drain })
     }
 
     /// The REST server's response to `request`, through the router that it serves.

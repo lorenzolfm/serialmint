@@ -19,8 +19,10 @@ seal = { workspace = true }
 # What a REST handler takes from JSON and gives back as it, and nowhere else: a feature has no
 # opinion on JSON.
 serde = { workspace = true }
-# `sync`, for the one stop that both servers wait on and the permits of REST's connections, and
-# `time`, for the deadline on finishing what they have in flight.
+# The one stop that every long-running task runs until, and the set that they are awaited in.
+stop = { workspace = true }
+# `sync`, for the permits of REST's connections, and `time`, for the drain window and the
+# deadline on finishing what is in flight.
 tokio = { workspace = true, features = ["sync", "time"] }
 tonic = { workspace = true }
 tonic-health = { workspace = true }
@@ -73,7 +75,7 @@ tonic-prost-build = { workspace = true }
 workspace = true
 
 [workspace]
-members = ["db", "seal", "telemetry"]
+members = ["db", "seal", "stop", "telemetry"]
 
 # A dependency goes here and a crate names it with `workspace = true`, so that the workspace agrees
 # on one version. Each has `default-features = false` and names the features it uses, so that what
@@ -160,6 +162,7 @@ proptest = { version = "1.12.0", features = ["std"], default-features = false }
 seal = { path = "seal" }
 serde = { version = "1.0.229", features = ["derive", "std"], default-features = false }
 serde_json = { version = "1.0.154", features = ["std"], default-features = false }
+stop = { path = "stop" }
 telemetry = { path = "telemetry" }
 time = { version = "0.3.55", features = ["std"], default-features = false }
 tokio = { version = "1.54.1", features = [
@@ -172,6 +175,9 @@ tokio = { version = "1.54.1", features = [
 # with it. diesel's own client is libpq, which links C.
 tokio-postgres = { version = "0.7.18", features = ["runtime"], default-features = false }
 tokio-stream = { version = "0.1.19", default-features = false }
+# The `CancellationToken` under `stop`'s, which is in no feature. tower, hyper and h2 build it
+# already.
+tokio-util = { version = "0.7.20", default-features = false }
 tonic = { version = "0.14.9", features = ["codegen", "router", "server"], default-features = false }
 tonic-health = { version = "0.14.9", default-features = false }
 tonic-prost = { version = "0.14.9", default-features = false }

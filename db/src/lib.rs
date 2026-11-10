@@ -227,6 +227,14 @@ impl Db {
         conn.map_err(Error::Pool)
     }
 
+    /// Closes the pool, for every clone: each idle connection now, each in use once it is given
+    /// back, and each transaction that waits for one, or asks for one after, fails with
+    /// [`PoolError::Closed`]. For the end of the process, so that the server sees each session
+    /// end and doesn't wait on a socket that the exit leaves.
+    pub fn close(&self) {
+        self.pool.close();
+    }
+
     /// Runs `body` in a transaction that reads and doesn't write, and commits it whatever `body`
     /// returns, as what it read holds only once it has. A closure that a handler or a spawned task
     /// awaits is `move` and holds no borrows, as [`Db::write`] says.

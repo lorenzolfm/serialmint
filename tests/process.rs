@@ -1,11 +1,16 @@
 //! The real binary, started and stopped as a deployment does. `grpc`, `rest` and `proto` live in
 //! the bin, so this can't name the services: it asks gRPC through the clients of health and
 //! reflection and the one that the build script generates for the tests, and REST over a socket by
-//! hand. `telemetry` holds what it exports, to `collector`.
+//! hand. `telemetry` holds what it exports, to `collector`, and `shutdown` how it stops, each on a
+//! binary that `booted` starts.
 
-// Under `process/`, so that cargo doesn't take either for a test of its own.
+// Under `process/`, so that cargo doesn't take any of them for a test of its own.
+#[path = "process/booted.rs"]
+mod booted;
 #[path = "process/collector.rs"]
 mod collector;
+#[path = "process/shutdown.rs"]
+mod shutdown;
 #[path = "process/telemetry.rs"]
 mod telemetry;
 
@@ -60,6 +65,7 @@ const SENSITIVE: (&str, &str) =
     ("CIPHER_KEY_SENSITIVE", "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=");
 const REGULAR: (&str, &str) =
     ("CIPHER_KEY_REGULAR", "HxwdHB0bGhkYFxYVFBMSERAPDg0MCwoJCAcGBQQDAgE=");
+const DRAIN: (&str, &str) = ("DRAIN_SECONDS", "0");
 
 /// With no `.env` in its working directory, as in the image, every setting comes from the process
 /// environment.
@@ -80,12 +86,13 @@ async fn serves_on_both_sockets_until_sigterm() {
             REGULAR,
             LOG,
             VERSION,
+            DRAIN,
         ],
     )
     .spawn()
     .unwrap();
 
-    let channel = connect(grpc_address).await;
+    let channel = connect(&mut server, grpc_address).await;
     let mut services = list_services(channel.clone()).await;
     services.sort_unstable();
     assert_eq!(
@@ -125,7 +132,7 @@ async fn reads_the_settings_files_in_its_working_directory() {
 
     let mut server = binary(&directory, &[("DATABASE_URL", NO_DATABASE)]).spawn().unwrap();
 
-    connect(grpc_address).await;
+    connect(&mut server, grpc_address).await;
     let response = get_healthz(rest_address).await;
     assert!(response.starts_with("HTTP/1.1 204 No Content\r\n"), "{response}");
 
@@ -162,7 +169,7 @@ async fn a_wrong_setting_stops_the_boot_and_is_named() {
 }
 
 /// Each wrong setting, one at a time, with all else right.
-fn refusals() -> [Refused; 18] {
+fn refusals() -> [Refused; 20] {
     [
         Refused {
             name: "missing",
@@ -246,6 +253,21 @@ fn refusals() -> [Refused; 18] {
             error: ".env:1: a key is A-Z, 0-9 and _, and doesn't start with a digit",
         },
         Refused {
+            name: "drain_past_max",
+            base: Some(settings().replace("DRAIN_SECONDS=0", "DRAIN_SECONDS=5")),
+            over: None,
+            environment: DATABASE,
+            error: "DRAIN_SECONDS=5: at most 4, so that what is in flight has 16s to finish within \
+                    the shutdown's 25s",
+        },
+        Refused {
+            name: "drain_not_seconds",
+            base: Some(settings().replace("DRAIN_SECONDS=0", "DRAIN_SECONDS=2s")),
+            over: None,
+            environment: DATABASE,
+            error: "DRAIN_SECONDS=2s: a whole number of seconds",
+        },
+        Refused {
             name: "protocol",
             base: Some(format!("{}OTEL_EXPORTER_OTLP_PROTOCOL=grpc\n", settings())),
             over: None,
@@ -322,7 +344,9 @@ fn sockets() -> String {
 
 /// The settings past the sockets and the database that a boot needs, as lines of a file.
 fn others() -> String {
-    [SENSITIVE, REGULAR, LOG, VERSION].map(|(key, value)| format!("{key}={value}\n")).concat()
+    [SENSITIVE, REGULAR, LOG, VERSION, DRAIN]
+        .map(|(key, value)| format!("{key}={value}\n"))
+        .concat()
 }
 
 /// Every setting but the database's, which a refused boot never binds.
@@ -394,33 +418,45 @@ fn binary(directory: &Path, environment: &[(&str, &str)]) -> Command {
 }
 
 /// Once the telemetry is set up, an error goes through it and not to stderr, as one that stops the
-/// boot before then does: here the gRPC socket that another holds. The process exits with 1.
+/// boot before then does: here a socket that another holds, gRPC's and then REST's. The process
+/// exits with 1, and the error reaches the collector first.
 #[tokio::test]
-async fn an_error_after_the_boot_is_logged() {
-    let held = TcpListener::bind("127.0.0.1:0").unwrap();
-    let grpc_address = held.local_addr().unwrap();
-    let (_, rest_address) = free_addresses();
-    let directory = directory("an_error_after_the_boot_is_logged");
-    let grpc = grpc_address.to_string();
-    let rest = rest_address.to_string();
-    let environment = [
-        ("GRPC_SOCKET", grpc.as_str()),
-        ("REST_SOCKET", rest.as_str()),
-        ("DATABASE_URL", NO_DATABASE),
-        SENSITIVE,
-        REGULAR,
-        LOG,
-        VERSION,
-    ];
+async fn a_socket_that_cant_be_bound_stops_the_boot_and_is_logged() {
+    for variable in ["GRPC_SOCKET", "REST_SOCKET"] {
+        let collector = collector::Collector::start().await;
+        let endpoint = collector.endpoint();
+        let held = TcpListener::bind("127.0.0.1:0").unwrap();
+        let held_address = held.local_addr().unwrap();
+        let (free, _) = free_addresses();
+        let (grpc_address, rest_address) =
+            if variable == "GRPC_SOCKET" { (held_address, free) } else { (free, held_address) };
+        let directory = directory(&format!("a_socket_that_cant_be_bound_{variable}"));
+        let grpc = grpc_address.to_string();
+        let rest = rest_address.to_string();
+        let environment = [
+            ("GRPC_SOCKET", grpc.as_str()),
+            ("REST_SOCKET", rest.as_str()),
+            ("DATABASE_URL", NO_DATABASE),
+            SENSITIVE,
+            REGULAR,
+            LOG,
+            VERSION,
+            DRAIN,
+            ("OTEL_EXPORTER_OTLP_ENDPOINT", endpoint.as_str()),
+        ];
 
-    let output = binary(&directory, &environment).output();
-    let output = timeout(WAIT_MAX, output).await.unwrap().unwrap();
-    assert_eq!(output.status.code(), Some(1), "{}", output.status);
-    assert_eq!(String::from_utf8(output.stderr).unwrap(), "");
-    let stdout = String::from_utf8(output.stdout).unwrap();
-    let error = line_of(&stdout, &format!("stopped error=GRPC_SOCKET={grpc_address}: "));
-    assert!(error.contains(" ERROR "), "{error}");
-    drop(held);
+        let output = binary(&directory, &environment).output();
+        let output = timeout(WAIT_MAX, output).await.unwrap().unwrap();
+        assert_eq!(output.status.code(), Some(1), "{variable}: {}", output.status);
+        assert_eq!(String::from_utf8(output.stderr).unwrap(), "", "{variable}");
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let error = line_of(&stdout, &format!("stopped error={variable}={held_address}: "));
+        assert!(error.contains(" ERROR "), "{error}");
+        let logs = collector.logs();
+        let stopped = logs.iter().filter(|(_, record)| collector::body(record) == "stopped");
+        assert_eq!(stopped.count(), 1, "{variable}: {logs:?}");
+        drop(held);
+    }
 }
 
 /// The one line of `text` that holds `part`.
@@ -440,15 +476,19 @@ async fn terminate(server: &mut Child) {
     assert!(exit_status.success(), "{exit_status}");
 }
 
-/// A channel to the binary's gRPC socket, once it serves, which is some time after it starts.
-async fn connect(grpc_address: SocketAddr) -> Channel {
+/// A channel to the binary's gRPC socket, once it serves, which is some time after it starts. A
+/// server that exits first fails the test at once with its exit status, and not with a timeout.
+async fn connect(server: &mut Child, grpc_address: SocketAddr) -> Channel {
     let endpoint = Endpoint::from_shared(format!("http://{grpc_address}")).unwrap();
     let connected = timeout(WAIT_MAX, async {
         loop {
-            match endpoint.connect().await {
-                Ok(channel) => return channel,
-                Err(_) => sleep(Duration::from_millis(10)).await,
+            if let Ok(channel) = endpoint.connect().await {
+                return channel;
             }
+            if let Some(status) = server.try_wait().unwrap() {
+                panic!("the server exited before it served, {status}");
+            }
+            sleep(Duration::from_millis(10)).await;
         }
     });
     connected.await.unwrap()

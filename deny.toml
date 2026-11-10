@@ -12,11 +12,24 @@ wildcards = "deny"
 # with `publish = false`.
 allow-wildcard-paths = true
 # A crate this project has decided against gets a line here, with the reason. `db` is the service's
-# own, and `wrappers` names every crate that may depend on it, so `telemetry`, which depends on no
-# crate of the workspace so that it can move to a repo of its own, can't.
+# own, and `wrappers` names every crate that may depend on it, so `telemetry` and `stop`, which
+# depend on no crate of the workspace so that each can move to a repo of its own, can't. Nor can
+# either depend on the other, as only the service may, nor on `seal`, which only `db`, the service
+# and its own tests may.
 deny = [
+  { crate = "seal", wrappers = [
+    "db",
+    "scaffold",
+    "seal",
+  ], reason = "telemetry and stop depend on no crate of the workspace" },
   { crate = "db", wrappers = [
     "db",
+    "scaffold",
+  ], reason = "telemetry and stop depend on no crate of the workspace" },
+  { crate = "telemetry", wrappers = [
+    "scaffold",
+  ], reason = "stop depends on no crate of the workspace" },
+  { crate = "stop", wrappers = [
     "scaffold",
   ], reason = "telemetry depends on no crate of the workspace" },
 ]

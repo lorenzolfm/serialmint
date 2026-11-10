@@ -8,7 +8,7 @@
 mod limit;
 mod samples;
 
-use std::{error::Error, time::Duration};
+use std::{future, time::Duration};
 
 use axum::{
     Json, Router,
@@ -23,6 +23,7 @@ use axum::{
     routing::get,
 };
 use serde::Serialize;
+use stop::Stop;
 use telemetry::Requests;
 use tokio::net::TcpListener;
 
@@ -52,12 +53,16 @@ const CLIENT_CONNECTIONS_MAX: usize = 512;
 /// again. 64 KiB in it is 52 kbit/s. The time that a request spends in the service doesn't count.
 const CLIENT_WAIT_MAX: Duration = Duration::from_secs(10);
 
-// A client that keeps a connection waiting can't keep the servers from ending in their time.
-const _: () = assert!(CLIENT_WAIT_MAX.as_secs() < crate::DRAIN_MAX.as_secs());
+// A client that keeps a connection waiting can't keep the server from ending in its time.
+const _: () = assert!(CLIENT_WAIT_MAX.as_secs() < crate::shutdown::WAIT_MIN.as_secs());
 
-/// Every route, over `state`, as the server serves them.
-pub(crate) fn router(state: AppState) -> Router {
-    let routes = Router::new().route("/healthz", get(healthz)).merge(samples::routes());
+/// Every route, over `state`, as the server serves them, with `/readyz` ready until `draining`.
+pub(crate) fn router(state: AppState, draining: Stop) -> Router {
+    let readyz = move || future::ready(readyz(&draining));
+    let routes = Router::new()
+        .route("/healthz", get(healthz))
+        .route("/readyz", get(readyz))
+        .merge(samples::routes());
     served(routes).with_state(state)
 }
 
@@ -106,9 +111,22 @@ async fn no_method() -> Refusal {
     Refusal::new(StatusCode::METHOD_NOT_ALLOWED, "the route doesn't take that method")
 }
 
-/// Liveness: the process answers. Whether it can serve, the database included, is readiness's.
+/// Liveness: the process answers.
 async fn healthz() -> StatusCode {
     StatusCode::NO_CONTENT
+}
+
+/// Readiness: whether the process takes new work, as gRPC's health says too. It does from the boot
+/// until `draining`, the signal, and then never again, so that a load balancer stops sending it
+/// requests while it still serves them. 200 and not `/healthz`'s 204, as a balancer such as AWS's
+/// takes only 200 by default. Not whether the database answers, as a database that is
+/// down would take every process out of the balancer at once, and a request fails fast without
+/// it, with a status that says to try again.
+fn readyz(draining: &Stop) -> Result<StatusCode, Refusal> {
+    if draining.is_closed() {
+        return Err(Refusal::new(StatusCode::SERVICE_UNAVAILABLE, "the server is stopping"));
+    }
+    Ok(StatusCode::OK)
 }
 
 /// A response other than the one asked for: its status, and a message for the client.
@@ -197,16 +215,17 @@ fn db_refusal(error: &db::Error) -> Refusal {
     Refusal::new(status, failure.message())
 }
 
-/// Serves until `shutdown` resolves, then finishes what is in flight. At most
-/// [`CLIENT_CONNECTIONS_MAX`] connections at once, each of which waits on its client for at most
-/// [`CLIENT_WAIT_MAX`] at a stretch.
-pub async fn serve(
+/// Serves, ready until `draining`, until `shutdown` resolves, then finishes what is in flight. At
+/// most [`CLIENT_CONNECTIONS_MAX`] connections at once, each of which waits on its client for at
+/// most [`CLIENT_WAIT_MAX`] at a stretch.
+pub(crate) async fn serve(
     listener: TcpListener,
     state: AppState,
+    draining: Stop,
     shutdown: impl Future<Output = ()> + Send + 'static,
-) -> Result<(), Box<dyn Error>> {
+) -> Result<(), stop::Error> {
     let listener = Limited::new(listener, CLIENT_CONNECTIONS_MAX, CLIENT_WAIT_MAX);
-    serve_on(listener, router(state), shutdown).await
+    serve_on(listener, router(state, draining), shutdown).await
 }
 
 /// `router` on `listener`, each request with its connection's [`Serving`].
@@ -214,7 +233,7 @@ async fn serve_on(
     listener: Limited,
     router: Router,
     shutdown: impl Future<Output = ()> + Send + 'static,
-) -> Result<(), Box<dyn Error>> {
+) -> Result<(), stop::Error> {
     let service = router.into_make_service_with_connect_info::<Serving>();
     axum::serve(listener, service).with_graceful_shutdown(shutdown).await?;
     Ok(())
@@ -222,7 +241,7 @@ async fn serve_on(
 
 #[cfg(test)]
 mod tests {
-    use std::{future, time::Duration};
+    use std::{future, num::NonZeroUsize, sync::Arc, time::Duration};
 
     use axum::{
         Router,
@@ -231,7 +250,7 @@ mod tests {
         response::IntoResponse,
         routing::any,
     };
-    use db::Found;
+    use db::{Db, Found, WaitTimeout};
     use deadpool::managed::TimeoutType;
     use diesel::result::{DatabaseErrorKind, Error as DieselError};
     use tokio::{
@@ -239,9 +258,10 @@ mod tests {
         net::{TcpListener, TcpStream},
         time::{Instant, sleep, timeout},
     };
+    use tower::ServiceExt as _;
 
-    use super::{db_refusal, limit::Limited, serve_on, served};
-    use crate::testing::Served;
+    use super::{db_refusal, limit::Limited, router, serve_on, served};
+    use crate::{state::AppState, testing::Served};
 
     /// Far more than a test here waits for a response.
     const WAIT_MAX: Duration = Duration::from_secs(10);
@@ -292,6 +312,29 @@ mod tests {
 
         assert_eq!(response.status(), StatusCode::NO_CONTENT);
         assert!(to_bytes(response.into_body(), usize::MAX).await.unwrap().is_empty());
+    }
+
+    /// Ready, with an empty body, until the signal, and from then a refusal that says why.
+    #[tokio::test]
+    async fn readyz_is_200_until_the_signal_and_503_from_then() {
+        let wait = WaitTimeout::new(WAIT_MAX).unwrap();
+        // Building the pool reaches no server, and `/readyz` asks none.
+        let db = Db::build("postgres://scaffold@127.0.0.1:1/scaffold", NonZeroUsize::MIN, wait);
+        let (draining, drain) = stop::new();
+        let cipher = Arc::new(seal::testing::cipher());
+        let router = router(AppState { db: db.unwrap(), cipher }, draining);
+        let readyz = || Request::get("/readyz").body(Body::empty()).unwrap();
+
+        let response = router.clone().oneshot(readyz()).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(to_bytes(response.into_body(), usize::MAX).await.unwrap().is_empty());
+
+        drop(drain);
+        let response = router.oneshot(readyz()).await.unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body, serde_json::json!({ "message": "the server is stopping" }));
     }
 
     /// A path that no route has, and a method that its route doesn't take, are refusals as every
@@ -346,9 +389,7 @@ mod tests {
         };
         let router = served(Router::new().route("/slow", any(slow)));
         let listener = Limited::new(listener, 2, CLIENT_WAIT);
-        // As text, as the error isn't `Send`.
-        let serve = serve_on(listener, router, future::pending());
-        tokio::spawn(async move { serve.await.map_err(|error| error.to_string()) });
+        tokio::spawn(serve_on(listener, router, future::pending()));
 
         let started = Instant::now();
         let mut slow = TcpStream::connect(address).await.unwrap();
