@@ -1,0 +1,23 @@
+# What `dev vulnix` lets through in the package's runtime closure, which is what the image holds.
+# Each entry names its CVEs, so a new one on the same package still fails, and has an `until`, after
+# which vulnix reports it again. So the reasoning gets read again as the closure grows: a dependency
+# that links what an entry says nothing links, as libpq would, makes it wrong. The flake's
+# `vulnixWhitelist` check refuses an entry without `cve`, `until` or `comment`, or with any other
+# key, as vulnix only warns on one, and an `until` more than 6 months from the day it runs.
+
+["glibc"]
+cve = ["CVE-2026-5435", "CVE-2026-6238"]
+until = "2027-02-09"
+comment = [
+  "Both are in the deprecated ns_printrrf, ns_printrr and fp_nquery, of libresolv.",
+  "The binary links no libresolv and imports none of them. A fix in 2.44-57 is unconfirmed.",
+  "CVE-2026-6238's record lists versions only up to 2.43.",
+]
+
+["gcc"]
+cve = ["CVE-2023-4039"]
+until = "2027-02-09"
+comment = [
+  "Disputed, and AArch64 only: -fstack-protector leaves dynamically sized locals unguarded there.",
+  "The published image is x86_64. gcc is in the closure for its runtime libraries.",
+]

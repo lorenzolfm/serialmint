@@ -94,6 +94,13 @@ jobs:
           nix build -L --no-update-lock-file --out-link select-expressions
           .#checks.x86_64-linux.selectExpressionsAreOneValue
 
+      # What vulnix.toml lets through, as vulnix only warns on an entry the check refuses, and the
+      # weekly scan reads the file only once it's on main. Here, as it builds nothing.
+      - name: vulnix.toml entries
+        run: >-
+          nix build -L --no-update-lock-file --out-link vulnix-whitelist
+          .#checks.x86_64-linux.vulnixWhitelist
+
   lint:
     runs-on: ubuntu-latest
     # Compiles no dependency, so a cold store only fetches, and deny only fetches the advisories.

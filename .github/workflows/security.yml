@@ -1,0 +1,287 @@
+# Each week: a scan of what main ships, and a pull request that moves `nixpkgs`, where the image's
+# libraries come from. flake.lock otherwise moves only by hand, so a fix in glibc would never reach
+# the image, and nothing would report a new advisory between pushes.
+#
+# A file of its own and not a `schedule:` in ci.yml: a scheduled run's ref is the default branch, so
+# `publish` there would push an image on every run. Merging the pull request publishes, through the
+# push run that ci.yml starts.
+#
+# Actions are pinned by commit SHA, as in ci.yml.
+
+name: security
+
+on:
+  schedule:
+    # Mondays, off the hour, when fewer runs are queued.
+    - cron: "17 6 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: security
+  cancel-in-progress: false
+
+jobs:
+  # A red scan fails the run, and GitHub tells whoever last edited the `cron` above. `update`
+  # doesn't need it, as the update may be what clears it.
+  scan:
+    runs-on: ubuntu-latest
+    # The package, if the cache below misses it, as `package` builds it in ci.yml.
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: cachix/install-nix-action@75c75c31ebece974e48ebc36b4ad125bd97bd97b # v31.11.3
+
+      # The store that `package` in ci.yml saved last on main, which holds the package that `dev
+      # vulnix` scans, so that this builds it only if main hasn't. Restored and never saved: a key
+      # that no job saves, and the prefix of `package`'s.
+      - uses: nix-community/cache-nix-action@7df957e333c1e5da7721f60227dbba6d06080569 # v7.0.2
+        with:
+          primary-key: nix-${{ github.job }}-${{ runner.os }}-${{ runner.arch }}
+          restore-prefixes-first-match: nix-package-${{ runner.os }}-${{ runner.arch }}-
+          save: false
+
+      - name: Deny
+        id: deny
+        run: nix run --no-update-lock-file .#dev -- deny
+
+      # After a red Deny too, so that one run reports both. Each covers what the other misses: deny
+      # the crates, vulnix the libraries the binary links. Not after a failed setup, though, when
+      # Deny didn't run, as vulnix would fail on that too.
+      #
+      # The package is built in a step of its own, so that one that fails to build fails once, and
+      # the retry below has only vulnix's errors to try again. `dev vulnix` then finds it built.
+      - name: Build
+        id: build
+        if: >-
+          ${{ !cancelled()
+          && (steps.deny.outcome == 'success' || steps.deny.outcome == 'failure') }}
+        run: nix build --no-update-lock-file --no-link .#default
+
+      # vulnix fetches every year of NVD's feeds on each run, and NVD times out often enough that a
+      # run failed on it here. So an error is tried again, and only a finding, 2, ends this at once.
+      # An error is anything but 0 and 2: vulnix exits 1 on a traceback, and 1 is what it means by
+      # "all whitelisted" only with `--show-whitelisted`, which this doesn't pass.
+      #
+      # 2 isn't only a finding: vulnix exits 2 on its own errors too, as a whitelist it can't read
+      # or a path whose derivation it can't find, and click exits 2 on an argument it doesn't
+      # know. None of those passes on a second try, so they end this at once too, and the log
+      # tells them from a finding.
+      - name: Vulnix
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          attempts=3
+          for attempt in $(seq "$attempts"); do
+            status=0
+            nix run --no-update-lock-file .#dev -- vulnix || status=$?
+            case "$status" in
+              0 | 2) exit "$status" ;;
+            esac
+            echo "vulnix failed with $status, on attempt $attempt of $attempts" >&2
+            if [ "$attempt" -lt "$attempts" ]; then
+              sleep 60
+            fi
+          done
+          exit "$status"
+
+  # Moves `nixpkgs` alone: rust-overlay follows it, and crane brings no package into the image. A
+  # read-only token, as install-nix-action writes the job's token to /etc/nix/nix.conf, so the push
+  # is `open-pr`'s, as `publish` is in ci.yml.
+  update:
+    runs-on: ubuntu-latest
+    # Fetches nixpkgs, and builds nothing.
+    timeout-minutes: 10
+    outputs:
+      changed: ${{ steps.update.outputs.changed }}
+      base: ${{ steps.update.outputs.base }}
+      from: ${{ steps.update.outputs.from }}
+      to: ${{ steps.update.outputs.to }}
+      date: ${{ steps.update.outputs.date }}
+      default-branch: ${{ steps.default-branch.outputs.branch }}
+    steps:
+      # From the API, as a scheduled run has no event payload, so `github.event.repository` is
+      # empty there.
+      - name: Default branch
+        id: default-branch
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          branch=$(gh api "repos/$GITHUB_REPOSITORY" --jq .default_branch)
+          if [ -z "$branch" ]; then
+            echo "GitHub names no default branch for $GITHUB_REPOSITORY" >&2
+            exit 1
+          fi
+          echo "branch=$branch" >> "$GITHUB_OUTPUT"
+
+      # The default branch, whatever ref the run is on, as the pull request goes into it. `open-pr`
+      # commits onto the same commit, by its SHA, as the branch can move between the two jobs.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ steps.default-branch.outputs.branch }}
+          persist-credentials: false
+
+      - uses: cachix/install-nix-action@75c75c31ebece974e48ebc36b4ad125bd97bd97b # v31.11.3
+
+      - name: Update nixpkgs
+        id: update
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # `--exit-status`, so that a lock without the node fails here, and doesn't read as
+          # "null".
+          nixpkgs_rev() {
+            jq --exit-status --raw-output .nodes.nixpkgs.locked.rev flake.lock || {
+              echo "flake.lock holds no nixpkgs rev" >&2
+              return 1
+            }
+          }
+
+          from=$(nixpkgs_rev)
+          nix flake update nixpkgs
+          if git diff --quiet -- flake.lock; then
+            echo "main already holds the newest nixpkgs, $from"
+            echo changed=false >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          # Forward only. Main may hold a nixpkgs past nixos-unstable's, pinned by hand to take a
+          # fix before the channel has it, and a pull request back to the channel would undo the
+          # fix. A lock that changed with nixpkgs where it was, as a newer Nix writing the lock in
+          # a new format would, is `identical`, and would open a pull request that moves nothing.
+          to=$(nixpkgs_rev)
+          status=$(gh api "repos/NixOS/nixpkgs/compare/$from...$to" --jq .status)
+          case "$status" in
+            ahead) ;;
+            behind)
+              echo "main's nixpkgs, $from, is past nixos-unstable's, $to"
+              echo changed=false >> "$GITHUB_OUTPUT"
+              exit 0
+              ;;
+            *)
+              echo "flake.lock changed, but GitHub calls $to and main's $from $status" >&2
+              exit 1
+              ;;
+          esac
+
+          date=$(date --utc --date "@$(jq .nodes.nixpkgs.locked.lastModified flake.lock)" +%F)
+          {
+            echo changed=true
+            echo "base=$(git rev-parse HEAD)"
+            echo "from=$from"
+            echo "to=$to"
+            echo "date=$date"
+          } >> "$GITHUB_OUTPUT"
+
+      - if: steps.update.outputs.changed == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: flake-lock
+          path: flake.lock
+          if-no-files-found: error
+          retention-days: 1
+
+  # Commits the new flake.lock to a branch that only this job writes, and opens the one pull request
+  # from it, or updates it. A write token, so no Nix, and nothing here runs the code.
+  #
+  # CI on a pull request that GITHUB_TOKEN opens or pushes to waits for someone with write access to
+  # approve it, and a merge stays by hand, as a merge with GITHUB_TOKEN would start no push run, so
+  # nothing would publish. Opening a pull request at all needs "Allow GitHub Actions to create and
+  # approve pull requests", in the repo's Actions settings, which a new repo has off.
+  open-pr:
+    needs: update
+    if: needs.update.outputs.changed == 'true'
+    runs-on: ubuntu-latest
+    # A push and two calls to the API.
+    timeout-minutes: 5
+    permissions:
+      contents: write # To push the branch.
+      pull-requests: write # To open or edit the pull request.
+    env:
+      BRANCH: nixpkgs-update
+      BASE: ${{ needs.update.outputs.base }}
+      FROM: ${{ needs.update.outputs.from }}
+      TO: ${{ needs.update.outputs.to }}
+      DATE: ${{ needs.update.outputs.date }}
+      DEFAULT_BRANCH: ${{ needs.update.outputs.default-branch }}
+      GH_TOKEN: ${{ github.token }}
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+    steps:
+      # Credentials kept, for the push.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.update.outputs.base }}
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: flake-lock
+          path: ${{ runner.temp }}/update
+
+      # The pull request is the one this job opens: from this repo's branch, by this job's token.
+      # `--head` takes a branch's name and no owner, so it lists a fork's branch of the same name
+      # too, and a person's pull request from this one, which `gh pr edit` would give this title
+      # and body. GitHub holds one open pull request for each head and base, so one is left at
+      # most.
+      #
+      # A branch that holds anything but the one commit this job writes, as a fix someone pushed
+      # there would, is left as it is, and this fails, as the push would lose it. The push leases
+      # on the commit read here, so one that lands between the two fails the push.
+      #
+      # A pull request that already holds this flake.lock is left alone, so that a week with nothing
+      # newer than it asks for no second approval. Otherwise the branch is replaced with main and
+      # the new flake.lock, so the pull request is always one commit that changes only that file.
+      #
+      # Assigned on lines of their own: inside a test, a `gh` that failed would read as "no pull
+      # request", and this would open a second one.
+      - name: Open or update the pull request
+        run: |
+          lock="$RUNNER_TEMP/update/flake.lock"
+          bot='41898282+github-actions[bot]@users.noreply.github.com'
+
+          pr=$(gh pr list --head "$BRANCH" --base "$DEFAULT_BRANCH" --state open \
+            --json number,isCrossRepository,author \
+            --jq '[.[] | select(.isCrossRepository | not)
+              | select(.author.login == "app/github-actions")] | .[0].number // empty')
+
+          # Empty if there's no branch, which the lease then holds to: the push fails if one
+          # appears.
+          seen=$(git ls-remote origin "refs/heads/$BRANCH")
+          seen=${seen%%[[:space:]]*}
+          if [ -n "$seen" ]; then
+            git fetch --depth 2 origin "$seen"
+            wrote=$(git log -1 --format='%ae %ce' "$seen")
+            files=$(git diff-tree --no-commit-id --name-only -r "$seen")
+            if [ "$wrote" != "$bot $bot" ] || [ "$files" != flake.lock ]; then
+              echo "$BRANCH is at $seen, which this job didn't write, so it's left as it is" >&2
+              exit 1
+            fi
+            if [ -n "$pr" ] && git show "$seen:flake.lock" | cmp --silent - "$lock"; then
+              echo "#$pr already moves nixpkgs to $TO"
+              exit 0
+            fi
+          fi
+
+          title="chore: nixpkgs to $DATE (${TO:0:7})"
+          nixpkgs=https://github.com/NixOS/nixpkgs
+          body="Moves \`nixpkgs\` from [\`${FROM:0:7}\`]($nixpkgs/commit/$FROM) to \
+          [\`${TO:0:7}\`]($nixpkgs/commit/$TO), of $DATE: \
+          [what changed]($nixpkgs/compare/$FROM...$TO).
+
+          Opened by [the \`security\` workflow]($RUN_URL), on $BASE. CI waits for an approval, \
+          as \`GITHUB_TOKEN\` opened this. Merging publishes the image."
+
+          cp "$lock" flake.lock
+          git -c user.name='github-actions[bot]' -c user.email="$bot" \
+            commit --quiet --message "$title" -- flake.lock
+          git push --force-with-lease="refs/heads/$BRANCH:$seen" origin "HEAD:refs/heads/$BRANCH"
+
+          if [ -z "$pr" ]; then
+            gh pr create --base "$DEFAULT_BRANCH" --head "$BRANCH" --title "$title" --body "$body"
+          else
+            gh pr edit "$pr" --title "$title" --body "$body"
+            echo "updated #$pr"
+          fi

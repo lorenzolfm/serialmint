@@ -461,6 +461,67 @@
                 touch "$out"
               '';
 
+          # Each entry of vulnix.toml names its CVEs and has an `until` and a comment, and nothing
+          # else, as its header says. vulnix only warns on a key it doesn't know, so `cves` or
+          # `untill` would pass it, and an entry without `cve` lets through every CVE of its
+          # package, one without `until` for good, as `vulnix --write-whitelist` writes them. `cve`
+          # is a list of CVE ids and `comment` a list of lines, none of them blank.
+          #
+          # The build checks each `until`, as only it knows the day. It has to be a day of the
+          # calendar, as vulnix fails with a traceback on 2027-02-30, which the scan would retry as
+          # NVD's error. And it has to be at most 6 months from the day this builds, so that a far
+          # date doesn't let an entry through for good. A change to the file builds this again, and
+          # a day that passes only moves the bound later, so a file that passed never fails. A day
+          # in the past passes, as vulnix then reports the entry, and the scan fails on it.
+          vulnixWhitelist =
+            let
+              inherit (pkgs) lib;
+              entries = builtins.fromTOML (builtins.readFile ./vulnix.toml);
+              listOf =
+                matches: values:
+                builtins.isList values
+                && values != [ ]
+                && lib.all (value: builtins.isString value && matches value) values;
+              right =
+                entry:
+                builtins.isAttrs entry
+                &&
+                  builtins.attrNames entry == [
+                    "comment"
+                    "cve"
+                    "until"
+                  ]
+                && listOf (cve: builtins.match "CVE-[0-9]{4}-[0-9]{4,}" cve != null) entry.cve
+                && listOf (line: builtins.match "[[:space:]]*" line == null) entry.comment
+                && builtins.isString entry.until
+                && builtins.match "[0-9]{4}-[0-9]{2}-[0-9]{2}" entry.until != null;
+              wrong = lib.filterAttrs (_: entry: !right entry) entries;
+            in
+            assert lib.assertMsg (wrong == { }) (
+              "vulnix.toml: these need CVE ids in cve, a YYYY-MM-DD in until and lines in comment, "
+              + "and nothing else: "
+              + toString (builtins.attrNames wrong)
+            );
+            pkgs.runCommand "scaffold-vulnix-whitelist" { } ''
+              latest=$(date --utc --date 'today + 6 months' +%F)
+              check_until() {
+                if [ "$(date --utc --date "$2" +%F 2>/dev/null)" != "$2" ]; then
+                  echo "vulnix.toml: $1's until, $2, is no day of the calendar" >&2
+                  exit 1
+                fi
+                if [[ "$2" > "$latest" ]]; then
+                  echo "vulnix.toml: $1's until, $2, is past $latest, 6 months from today" >&2
+                  exit 1
+                fi
+              }
+              ${lib.concatStrings (
+                lib.mapAttrsToList (name: entry: ''
+                  check_until ${lib.escapeShellArg name} ${lib.escapeShellArg entry.until}
+                '') entries
+              )}
+              touch "$out"
+            '';
+
           # A field's `select_expression` is one value, as `db::queries` says: a tuple of columns
           # there is read by position, which `db::Run`'s shape can't see inside a struct. This
           # refuses one that opens with a parenthesis, across lines too, as rustfmt leaves an
@@ -658,7 +719,7 @@
                 migrations
                 ;
               lineWidth = lineWidthCheck;
-              inherit selectExpressionsAreOneValue;
+              inherit selectExpressionsAreOneValue vulnixWhitelist;
               testPostgres = testPostgresCheck;
             };
 
