@@ -34,6 +34,10 @@ pub mod sql_types {
     pub struct PosSmallint;
 
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "sealed_bytea"))]
+    pub struct SealedBytea;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
     #[diesel(postgres_type(name = "tautology"))]
     pub struct Tautology;
 
@@ -45,6 +49,7 @@ pub mod sql_types {
 diesel::table! {
     use diesel::sql_types::*;
     use super::sql_types::Uuidv7;
+    use super::sql_types::SealedBytea;
     use super::sql_types::NonEmptyText;
     use super::sql_types::NonEmptyBytea;
     use super::sql_types::PosSmallint;
@@ -60,6 +65,7 @@ diesel::table! {
         public_id -> Uuidv7,
         created_at -> Timestamptz,
         archived_at -> Nullable<Timestamptz>,
+        secret -> SealedBytea,
         non_empty_text -> NonEmptyText,
         non_empty_bytea -> NonEmptyBytea,
         pos_smallint -> PosSmallint,

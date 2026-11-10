@@ -22,6 +22,7 @@ use db::{
         PosSmallint, Tautology, Uuidv7,
     },
 };
+use seal::Seal;
 use time::OffsetDateTime;
 use tokio_postgres::NoTls;
 use uuid::Uuid;
@@ -62,9 +63,11 @@ fn sample(text: &str) -> Result<NewSample, Box<dyn std::error::Error>> {
     })
 }
 
+/// A sample of [`sample`]'s, with a secret sealed under the testing keys, as the column's class.
 async fn create(db: &Db, text: &str) -> Result<Sample, Box<dyn std::error::Error>> {
     let sample = sample(text)?;
-    Ok(db.write(async |conn| samples::create(conn, &sample).await).await?)
+    let secret = seal::testing::cipher().seal::<samples::SecretClass>(b"a secret")?;
+    Ok(db.write(async |conn| samples::create(conn, &sample, &secret).await).await?)
 }
 
 /// Archives the sample of `public_id`, with no look at whether it is archived, as the feature's

@@ -1,27 +1,110 @@
 //! The worked example of every domain and of one feature through every layer, which a copy follows
-//! and then deletes: a sample, which holds a value of each domain, and which a client makes, finds
-//! by its public id, lists in pages and archives once.
+//! and then deletes: a sample, which holds a value of each domain and a secret, and which a client
+//! makes, finds by its public id, lists in pages and archives once.
 //!
 //! Each function is one transaction, in the order: reads, refusal gates, writes, success. A refusal
 //! is an outcome, `Ok`, returned before the first write, so the transaction that commits it wrote
-//! nothing. An `Err` is a failure of the database, and never a way to roll back.
+//! nothing. An `Err` is a failure of the server's, and never a way to roll back.
+//!
+//! The secret is sealed before the transaction, under the class that its column holds,
+//! [`samples::SecretClass`], and opened after it as that class, so the database holds a
+//! `seal::Ciphertext` and never the text. A function takes [`Seal`] or [`Open`], and never
+//! sees a key.
 
-use std::num::{NonZeroU8, NonZeroU16, NonZeroU32};
-
-use db::{
-    Db, Error, Page,
-    queries::samples::{self, NewSample, Sample},
-    types::Uuidv7,
+use std::{
+    fmt,
+    num::{NonZeroU8, NonZeroU16, NonZeroU32},
 };
 
-/// Stores `sample`, and gives it back as stored, under the public id that it was given.
-pub async fn create(db: &Db, sample: NewSample) -> Result<Sample, Error> {
-    db.write(async move |conn| samples::create(conn, &sample).await).await
+use db::{
+    Db, Page,
+    queries::samples::{self, NewSample, SecretClass},
+    types::{NonEmptyText, NonEmptyTextError, Uuidv7},
+};
+use seal::{Open, OpenError, Seal, SealError};
+use time::OffsetDateTime;
+
+/// A sample as a client sees it: as stored, with its secret opened.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Sample {
+    pub public_id: Uuidv7,
+    pub created_at: OffsetDateTime,
+    /// `None` until the sample is archived.
+    pub archived_at: Option<OffsetDateTime>,
+    /// What [`create`] was given.
+    pub secret: NonEmptyText,
+    pub values: NewSample,
+}
+
+impl Sample {
+    /// `stored`, with `secret` for the one that it holds sealed.
+    fn of(stored: samples::Sample, secret: NonEmptyText) -> Self {
+        let samples::Sample { public_id, created_at, archived_at, secret: _, values } = stored;
+        Self { public_id, created_at, archived_at, secret, values }
+    }
+
+    /// `stored`, with its secret opened by `cipher`.
+    fn opened(cipher: &impl Open, stored: samples::Sample) -> Result<Self, Error> {
+        let text = cipher.open_text::<SecretClass>(&stored.secret).map_err(Error::Open)?;
+        let secret = NonEmptyText::try_from(text).map_err(Error::NotText)?;
+        Ok(Self::of(stored, secret))
+    }
+}
+
+/// Why a function here failed: the database, as its error says, or the secret, which is the
+/// server's failure and nothing the client can change.
+#[derive(Debug)]
+pub enum Error {
+    Db(db::Error),
+    /// The secret wasn't sealed, as the OS gave no nonce.
+    Seal(SealError),
+    /// A stored secret didn't open: its row was changed, a key that isn't this one sealed it, or it
+    /// is of a class that isn't its column's.
+    Open(OpenError),
+    /// A stored secret opened to text that [`create`] doesn't seal, one with a NUL.
+    NotText(NonEmptyTextError),
+}
+
+impl From<db::Error> for Error {
+    fn from(error: db::Error) -> Self {
+        Self::Db(error)
+    }
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Db(error) => error.fmt(formatter),
+            Self::Seal(error) => write!(formatter, "a sample's secret didn't seal: {error}"),
+            Self::Open(error) => write!(formatter, "a sample's secret didn't open: {error}"),
+            Self::NotText(error) => {
+                write!(formatter, "a sample's secret opened to text that {error}")
+            },
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
+/// Seals `secret`, then stores it and `sample`, and gives the sample back as stored, under the
+/// public id that it was given.
+pub async fn create(
+    db: &Db,
+    cipher: &impl Seal,
+    sample: NewSample,
+    secret: NonEmptyText,
+) -> Result<Sample, Error> {
+    let sealed = cipher.seal::<SecretClass>(secret.as_bytes()).map_err(Error::Seal)?;
+    let stored = db.write(async move |conn| samples::create(conn, &sample, &sealed).await).await?;
+    // What was stored is what was sealed, as `samples::create` holds it, so it opens to `secret`.
+    Ok(Sample::of(stored, secret))
 }
 
 /// The sample that `public_id` names, archived or not, or `None` where there is none.
-pub async fn get(db: &Db, public_id: Uuidv7) -> Result<Option<Sample>, Error> {
-    db.read(async move |conn| samples::find_by_public_id(conn, public_id).await).await
+pub async fn get(db: &Db, cipher: &impl Open, public_id: Uuidv7) -> Result<Option<Sample>, Error> {
+    let stored =
+        db.read(async move |conn| samples::find_by_public_id(conn, public_id).await).await?;
+    stored.map(|stored| Sample::opened(cipher, stored)).transpose()
 }
 
 /// How many samples a page holds at most: from 1 to [`PageSize::MAX`], so that a read of a page is
@@ -72,16 +155,24 @@ impl TryFrom<u32> for PageSize {
 /// from the first. A page whose `more_after` is a sample has a next one, which starts after that
 /// sample's public id. `db`'s own page, so that where the next starts is its last sample and can't
 /// be another, nor be there with no samples.
-pub async fn list(db: &Db, after: Option<Uuidv7>, size: PageSize) -> Result<Page<Sample>, Error> {
+pub async fn list(
+    db: &Db,
+    cipher: &impl Open,
+    after: Option<Uuidv7>,
+    size: PageSize,
+) -> Result<Page<Sample>, Error> {
     let size = NonZeroU16::from(size.0);
-    db.read(async move |conn| samples::list_after_public_id(conn, after, size).await).await
+    let page = db.read(async move |conn| samples::list_after_public_id(conn, after, size).await);
+    page.await?.try_map(|stored| Sample::opened(cipher, stored))
 }
 
-/// What archiving a sample came to: archived now, or one of the two refusals.
+/// What archiving a sample came to: archived now, or one of the two refusals. Of a stored sample
+/// in the transaction, whose secret is opened after it, and of a [`Sample`] in what [`archive`]
+/// gives.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ArchiveOutcome {
+pub enum ArchiveOutcome<S = Sample> {
     /// As stored, with the time of its archiving.
-    Archived(Sample),
+    Archived(S),
     /// No sample has that public id.
     NotFound,
     /// The sample was archived already, and keeps the time it was archived at.
@@ -90,8 +181,16 @@ pub enum ArchiveOutcome {
 
 /// Archives the sample that `public_id` names, at the transaction's time, unless it is archived
 /// already.
-pub async fn archive(db: &Db, public_id: Uuidv7) -> Result<ArchiveOutcome, Error> {
-    db.write(async move |conn| {
+///
+/// The secret is opened once the archive has committed, as a closure that `Db::write` runs holds no
+/// borrow, and so no cipher. A secret that doesn't open fails the call, and leaves the sample
+/// archived.
+pub async fn archive(
+    db: &Db,
+    cipher: &impl Open,
+    public_id: Uuidv7,
+) -> Result<ArchiveOutcome, Error> {
+    let outcome = db.write(async move |conn| {
         // Reads.
         let target = samples::find_archive_target_by_public_id(conn, public_id).await?;
 
@@ -110,8 +209,14 @@ pub async fn archive(db: &Db, public_id: Uuidv7) -> Result<ArchiveOutcome, Error
 
         // Success.
         Ok(ArchiveOutcome::Archived(sample))
-    })
-    .await
+    });
+    match outcome.await? {
+        ArchiveOutcome::Archived(stored) => {
+            Sample::opened(cipher, stored).map(ArchiveOutcome::Archived)
+        },
+        ArchiveOutcome::NotFound => Ok(ArchiveOutcome::NotFound),
+        ArchiveOutcome::AlreadyArchived => Ok(ArchiveOutcome::AlreadyArchived),
+    }
 }
 
 #[cfg(test)]
@@ -127,7 +232,7 @@ mod tests {
 
     use db::{
         Db, WaitTimeout,
-        queries::samples::{NewSample, Sample},
+        queries::samples::NewSample,
         testing::Database,
         types::{
             NonEmptyBytea, NonEmptyText, NonNegBigint, NonNegInt, NonNegSmallint, PosBigint,
@@ -137,7 +242,36 @@ mod tests {
     use time::OffsetDateTime;
     use tokio_postgres::NoTls;
 
-    use super::{ArchiveOutcome, PageSize, PageSizeError, archive, create, get, list};
+    use super::{ArchiveOutcome, Error, PageSize, PageSizeError, Sample};
+
+    /// What each sample's secret is, unless a test says otherwise.
+    const SECRET: &str = "123.456.789-09";
+
+    fn secret(text: &str) -> NonEmptyText {
+        NonEmptyText::try_from(text.to_owned()).unwrap()
+    }
+
+    // The feature's functions, each on the testing keys, and each sample with [`SECRET`].
+
+    async fn create(db: &Db, sample: NewSample) -> Result<Sample, Error> {
+        super::create(db, &seal::testing::cipher(), sample, secret(SECRET)).await
+    }
+
+    async fn get(db: &Db, public_id: Uuidv7) -> Result<Option<Sample>, Error> {
+        super::get(db, &seal::testing::cipher(), public_id).await
+    }
+
+    async fn list(
+        db: &Db,
+        after: Option<Uuidv7>,
+        size: PageSize,
+    ) -> Result<db::Page<Sample>, Error> {
+        super::list(db, &seal::testing::cipher(), after, size).await
+    }
+
+    async fn archive(db: &Db, public_id: Uuidv7) -> Result<ArchiveOutcome, Error> {
+        super::archive(db, &seal::testing::cipher(), public_id).await
+    }
 
     /// Far more than any test here waits for a connection.
     const CONNECTION_WAIT_MAX: WaitTimeout = WaitTimeout::new(Duration::from_secs(10)).unwrap();
@@ -185,7 +319,10 @@ mod tests {
 
         let created = create(&db, sample("a sample")).await.unwrap();
 
-        assert_eq!(created.values, sample("a sample"));
+        assert_eq!(
+            (created.values.clone(), created.secret.clone()),
+            (sample("a sample"), secret(SECRET))
+        );
         assert_eq!((created.created_at, created.archived_at), (at(0), None));
         // The public id starts with the same time, to the millisecond.
         let (seconds, nanos) = created.public_id.get_timestamp().unwrap().to_unix();
@@ -310,5 +447,102 @@ mod tests {
         assert_eq!(list(None, 5).await, page(&created, None));
         assert_eq!(list(None, 4).await, page(&created[..4], Some(&created[3])));
         assert_eq!(list(Some(created[4].public_id), 2).await, page(&[], None));
+    }
+
+    /// The secret comes back as it went in, through each read, while the row holds it sealed under
+    /// the `Sensitive` key, as a client of the database sees it from outside the service: neither
+    /// the column nor the row as text holds the plaintext, and the column opens to it.
+    #[tokio::test]
+    async fn a_secret_reads_back_as_written_and_is_stored_sealed() {
+        use seal::Open;
+
+        let (database, db) = setup(1).await;
+        let created =
+            super::create(&db, &seal::testing::cipher(), sample("a"), secret("São Paulo, 1"))
+                .await
+                .unwrap();
+        assert_eq!(&*created.secret, "São Paulo, 1");
+        let got = get(&db, created.public_id).await.unwrap().unwrap();
+        let listed = list(&db, None, PageSize::MAX).await.unwrap().into_rows();
+        assert_eq!((&got, listed.as_slice()), (&created, std::slice::from_ref(&created)));
+
+        let (client, connection) = tokio_postgres::connect(database.url(), NoTls).await.unwrap();
+        tokio::spawn(connection);
+        let select = "SELECT secret::bytea, to_jsonb(samples)::text FROM samples";
+        let row = client.query_one(select, &[]).await.unwrap();
+        let (sealed, row): (Vec<u8>, String) = (row.get(0), row.get(1));
+        let plaintext = "São Paulo, 1".as_bytes();
+        assert!(!sealed.windows(plaintext.len()).any(|window| window == plaintext), "{sealed:?}");
+        assert!(!row.contains("São Paulo"), "{row}");
+        assert_eq!(sealed[..2], [0x00, 0x01]);
+        let opened =
+            seal::testing::cipher().open_text::<db::queries::samples::SecretClass>(&sealed);
+        let opened = opened.unwrap();
+        assert_eq!(opened, "São Paulo, 1");
+
+        let ArchiveOutcome::Archived(archived) = archive(&db, created.public_id).await.unwrap()
+        else {
+            panic!("not archived");
+        };
+        assert_eq!(archived.secret, created.secret);
+    }
+
+    /// Why a secret didn't open, where `result` is that failure.
+    fn opened<T: std::fmt::Debug>(result: Result<T, Error>) -> seal::OpenError {
+        match result {
+            Err(Error::Open(error)) => error,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// A stored secret that doesn't open is the server's failure, and says why, to each read: here
+    /// one whose bit was flipped from outside, one sealed under keys that aren't the server's, and
+    /// one whose id was changed to another class's, with the check on the column's class dropped,
+    /// as a store without it would hold. An archive commits before it opens the secret, so the
+    /// sample is archived all the same.
+    #[tokio::test]
+    async fn a_secret_that_doesnt_open_fails_each_read() {
+        use seal::{Cipher, Key, KeyId, Keys, OpenError};
+
+        let (database, db) = setup(1).await;
+        let flipped = create(&db, sample("flipped")).await.unwrap();
+        let key = |text: &str| text.parse::<Key>().unwrap();
+        let theirs = Cipher::new(Keys {
+            sensitive: key("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="),
+            regular: key("AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE="),
+        })
+        .unwrap();
+        let other = super::create(&db, &theirs, sample("other"), secret(SECRET)).await.unwrap();
+        assert_eq!(&*other.secret, SECRET);
+        let relabelled = create(&db, sample("relabelled")).await.unwrap();
+        let (client, connection) = tokio_postgres::connect(database.url(), NoTls).await.unwrap();
+        tokio::spawn(connection);
+        let flip = "ALTER TABLE samples DISABLE TRIGGER samples_archive_once;
+                    UPDATE samples
+                      SET secret = set_byte(secret::bytea, 20, get_byte(secret::bytea, 20) # 1)
+                      WHERE non_empty_text = 'flipped';
+                    ALTER TABLE samples DROP CONSTRAINT samples_secret_sensitive;
+                    UPDATE samples
+                      SET secret = '\\x0002'::bytea || substring(secret::bytea FROM 3)
+                      WHERE non_empty_text = 'relabelled';
+                    ALTER TABLE samples ENABLE TRIGGER samples_archive_once;";
+        client.batch_execute(flip).await.unwrap();
+
+        let other_class =
+            OpenError::OtherClass { found: KeyId::Regular, expected: KeyId::Sensitive };
+        let cases = [
+            (&flipped, OpenError::TagMismatch),
+            (&other, OpenError::TagMismatch),
+            (&relabelled, other_class),
+        ];
+        for (sample, error) in cases {
+            assert_eq!(opened(get(&db, sample.public_id).await), error);
+            assert_eq!(opened(archive(&db, sample.public_id).await), error);
+            assert_eq!(
+                archive(&db, sample.public_id).await.unwrap(),
+                ArchiveOutcome::AlreadyArchived
+            );
+        }
+        assert_eq!(opened(list(&db, None, PageSize::MAX).await), OpenError::TagMismatch);
     }
 }

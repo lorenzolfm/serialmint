@@ -9,6 +9,8 @@
 //! - `POST /samples/{public_id}/archive`: archives it, 200 with it as stored, 404, or 409 where it
 //!   is archived already, which leaves it as it was.
 //!
+//! A sample's `secret` is text, which comes back as it was given and is stored sealed.
+//!
 //! A sample comes back with each uuid hyphenated in lowercase, its bytes in base64, and each time
 //! in RFC 3339, in UTC. Each integer is a JSON number, the 64-bit ones too, which a client that
 //! reads a number as a double, as JavaScript does, reads exactly only up to 2^53.
@@ -25,18 +27,18 @@ use axum::{
 use base64::{Engine, engine::general_purpose::STANDARD};
 use db::{
     Page,
-    queries::samples::{NewSample, Sample},
-    types::{NonEmptyBytea, Uuidv7},
+    queries::samples::NewSample,
+    types::{NonEmptyBytea, NonEmptyText, Uuidv7},
 };
 use scaffold::features::{
     self,
-    samples::{ArchiveOutcome, PageSize},
+    samples::{ArchiveOutcome, PageSize, Sample},
 };
 use serde::{Deserialize, Serialize};
 use time::{OffsetDateTime, UtcOffset, format_description::well_known::Rfc3339};
 
 use crate::{
-    failure::SampleRefusal,
+    failure::{SampleFailure, SampleRefusal},
     parse::{FromWire, parse},
     rest::{self, Refusal},
     state::AppState,
@@ -61,6 +63,18 @@ impl From<SampleRefusal> for Refusal {
     }
 }
 
+/// The database's failure as [`rest::db_refusal`] says, and the server's own, a secret that didn't
+/// seal or open, as a 500 that says no more.
+fn failure_refusal(error: &features::samples::Error) -> Refusal {
+    match SampleFailure::of(error) {
+        SampleFailure::Db(error) => rest::db_refusal(error),
+        SampleFailure::Internal => {
+            tracing::error!(%error, "a sample failed");
+            Refusal::internal()
+        },
+    }
+}
+
 /// The values of a sample, each the wire's raw value, and each one there: JSON has no default for
 /// a value that a client leaves out, and a key that this doesn't name is refused, so a typo can't
 /// pass for a value left out.
@@ -79,6 +93,7 @@ struct CreateBody {
     non_neg_bigint: i64,
     tautology: bool,
     uuidv7: String,
+    secret: String,
 }
 
 /// Bytes as JSON sends them: base64 text, of the standard alphabet, padded.
@@ -99,15 +114,15 @@ async fn create(
 ) -> Result<(StatusCode, [(header::HeaderName, String); 1], Json<SampleBody>), Refusal> {
     // First, as past this there is no way to hold a value that breaks a rule.
     let Json(body) = body?;
-    let sample = parse_body(body)?;
+    let (sample, secret) = parse_body(body)?;
 
-    match features::samples::create(&state.db, sample).await {
+    match features::samples::create(&state.db, state.cipher.as_ref(), sample, secret).await {
         Ok(sample) => {
             assert!(sample.archived_at.is_none());
             let location = format!("/samples/{}", uuid_text(sample.public_id));
             Ok((StatusCode::CREATED, [(header::LOCATION, location)], Json(sample_body(sample)?)))
         },
-        Err(error) => Err(rest::db_refusal(&error)),
+        Err(error) => Err(failure_refusal(&error)),
     }
 }
 
@@ -118,13 +133,13 @@ async fn get_sample(
     let Path(public_id) = path?;
     let public_id = parse!(public_id)?;
 
-    match features::samples::get(&state.db, public_id).await {
+    match features::samples::get(&state.db, state.cipher.as_ref(), public_id).await {
         Ok(Some(sample)) => {
             assert_eq!(sample.public_id, public_id);
             Ok(Json(sample_body(sample)?))
         },
         Ok(None) => Err(SampleRefusal::NotFound.into()),
-        Err(error) => Err(rest::db_refusal(&error)),
+        Err(error) => Err(failure_refusal(&error)),
     }
 }
 
@@ -146,9 +161,9 @@ async fn list(
     let page_size = page_size.unwrap_or(PageSize::MAX);
     let after = parse!(after)?;
 
-    match features::samples::list(&state.db, after, page_size).await {
+    match features::samples::list(&state.db, state.cipher.as_ref(), after, page_size).await {
         Ok(page) => Ok(Json(page_body(page)?)),
-        Err(error) => Err(rest::db_refusal(&error)),
+        Err(error) => Err(failure_refusal(&error)),
     }
 }
 
@@ -159,7 +174,7 @@ async fn archive(
     let Path(public_id) = path?;
     let public_id = parse!(public_id)?;
 
-    match features::samples::archive(&state.db, public_id).await {
+    match features::samples::archive(&state.db, state.cipher.as_ref(), public_id).await {
         Ok(ArchiveOutcome::Archived(sample)) => {
             // The feature holds the public id to the one asked for.
             assert!(sample.archived_at.is_some());
@@ -167,12 +182,12 @@ async fn archive(
         },
         Ok(ArchiveOutcome::NotFound) => Err(SampleRefusal::NotFound.into()),
         Ok(ArchiveOutcome::AlreadyArchived) => Err(SampleRefusal::ArchivedAlready.into()),
-        Err(error) => Err(rest::db_refusal(&error)),
+        Err(error) => Err(failure_refusal(&error)),
     }
 }
 
 /// Each field in the order of the body's type, so a body with more than one wrong names the first.
-fn parse_body(body: CreateBody) -> Result<NewSample, Refusal> {
+fn parse_body(body: CreateBody) -> Result<(NewSample, NonEmptyText), Refusal> {
     // Each field by name, so that one added to the body fails to compile here until it's parsed.
     let CreateBody {
         non_empty_text,
@@ -185,9 +200,10 @@ fn parse_body(body: CreateBody) -> Result<NewSample, Refusal> {
         non_neg_bigint,
         tautology,
         uuidv7,
+        secret,
     } = body;
 
-    Ok(NewSample {
+    let sample = NewSample {
         non_empty_text: parse!(non_empty_text)?,
         non_empty_bytea: parse!(non_empty_bytea)?,
         pos_smallint: parse!(pos_smallint)?,
@@ -198,7 +214,8 @@ fn parse_body(body: CreateBody) -> Result<NewSample, Refusal> {
         non_neg_bigint: parse!(non_neg_bigint)?,
         tautology: parse!(tautology)?,
         uuidv7: parse!(uuidv7)?,
-    })
+    };
+    Ok((sample, parse!(secret)?))
 }
 
 /// A sample as stored, as JSON.
@@ -218,6 +235,7 @@ struct SampleBody {
     created_at: String,
     /// `null` until the sample is archived.
     archived_at: Option<String>,
+    secret: String,
 }
 
 #[derive(Serialize)]
@@ -256,6 +274,7 @@ fn sample_body(sample: Sample) -> Result<SampleBody, Refusal> {
         public_id,
         created_at,
         archived_at,
+        secret,
         values:
             NewSample {
                 non_empty_text,
@@ -285,6 +304,7 @@ fn sample_body(sample: Sample) -> Result<SampleBody, Refusal> {
         uuidv7: uuid_text(uuidv7),
         created_at: timestamp(created_at)?,
         archived_at: archived_at.map(timestamp).transpose()?,
+        secret: secret.into_string(),
     })
 }
 
@@ -302,6 +322,7 @@ mod tests {
         body::{Body, Bytes, to_bytes},
         http::{Request, StatusCode, header},
     };
+    use seal::Open;
     use serde_json::{Value, json};
     use tokio_postgres::Client;
     use tonic::Code;
@@ -317,6 +338,9 @@ mod tests {
     /// A version 4 uuid, which a public id isn't.
     const V4: &str = "0190a1b2-c3d4-4e5f-8a6b-7c8d9e0f1a2b";
 
+    /// What each sample's secret is, unless a test says otherwise.
+    const SECRET: &str = "123.456.789-09";
+
     /// What the rules take, each at its edge where it has one: the least and the most of each
     /// integer, one byte that is a NUL, and one character.
     fn taken() -> Value {
@@ -331,6 +355,7 @@ mod tests {
             "non_neg_bigint": i64::MAX,
             "tautology": true,
             "uuidv7": V7,
+            "secret": SECRET,
         })
     }
 
@@ -384,7 +409,8 @@ mod tests {
 
     /// The rows of `samples`, in the order they were stored, each as the JSON that Postgres makes
     /// of its columns with no Rust type in the way: each uuid as Postgres prints it, the bytes in
-    /// base64, and each time in UTC to the microsecond, without the zeros that end a fraction.
+    /// base64, and each time in UTC to the microsecond, without the zeros that end a fraction. The
+    /// secret is what its column opens to under the testing keys, which the servers have.
     async fn stored(client: &Client) -> Result<Vec<Value>, tokio_postgres::Error> {
         let select = r#"
             SELECT jsonb_build_object(
@@ -405,11 +431,20 @@ mod tests {
                 'archived_at', regexp_replace(
                     to_char(archived_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"'),
                     '\.?0+Z$', 'Z')
-            )::text
+            )::text, secret::bytea
             FROM samples ORDER BY id"#;
         let rows = client.query(select, &[]).await?;
         rows.iter()
-            .map(|row| Ok(serde_json::from_str(row.try_get::<_, &str>(0)?).unwrap()))
+            .map(|row| {
+                let mut sample: Value = serde_json::from_str(row.try_get::<_, &str>(0)?).unwrap();
+                let sealed: Vec<u8> = row.try_get(1)?;
+                sample["secret"] = json!(
+                    seal::testing::cipher()
+                        .open_text::<db::queries::samples::SecretClass>(&sealed)
+                        .unwrap()
+                );
+                Ok(sample)
+            })
             .collect()
     }
 
@@ -491,6 +526,8 @@ mod tests {
             (with("non_neg_int", json!(-1)), "non_neg_int is negative"),
             (with("non_neg_bigint", json!(-1)), "non_neg_bigint is negative"),
             (with("tautology", json!(false)), "tautology is not true"),
+            (with("secret", json!("")), "secret is empty"),
+            (with("secret", json!("a\0b")), "secret holds a NUL character"),
             (with("uuidv7", json!("")), "uuidv7 is not a uuid"),
             (with("uuidv7", json!("0190a1b2-c3d4-7e5f-8a6b")), "uuidv7 is not a uuid"),
             (with("uuidv7", json!(V4)), "uuidv7 is not a version 7 uuid"),
@@ -713,6 +750,30 @@ mod tests {
         }
     }
 
+    /// A stored secret that doesn't open, here one whose bit was flipped from outside, is the
+    /// server's failure over both transports, and says no more.
+    #[tokio::test]
+    async fn a_secret_that_doesnt_open_is_the_servers_failure() {
+        let served = Served::start().await.unwrap();
+        let mut grpc = SamplesClient::connect(served.grpc_url.clone()).await.unwrap();
+        let created = create(&served, &taken()).await.body;
+        let public_id = created["public_id"].as_str().unwrap();
+        let flip = "ALTER TABLE samples DISABLE TRIGGER samples_archive_once;
+                    UPDATE samples
+                      SET secret = set_byte(secret::bytea, 20, get_byte(secret::bytea, 20) # 1);
+                    ALTER TABLE samples ENABLE TRIGGER samples_archive_once;";
+        served.look().await.unwrap().batch_execute(flip).await.unwrap();
+
+        let got = get(&served, &format!("/samples/{public_id}")).await;
+        assert_eq!(
+            (got.status, got.body),
+            (StatusCode::INTERNAL_SERVER_ERROR, message("internal error"))
+        );
+        let request = proto::GetSampleRequest { public_id: public_id.to_owned() };
+        let status = grpc.get_sample(request).await.unwrap_err();
+        assert_eq!((status.code(), status.message()), (Code::Internal, "internal error"));
+    }
+
     /// One sample, two transports: what REST makes, gRPC reads back the same, and what gRPC makes,
     /// REST does.
     #[tokio::test]
@@ -737,6 +798,7 @@ mod tests {
             non_neg_bigint: 6,
             tautology: true,
             uuidv7: V7.to_owned(),
+            secret: "São Paulo".to_owned(),
         };
         let over_grpc = grpc.create_sample(request).await.unwrap().into_inner();
         let read_over_rest = get(&served, &format!("/samples/{}", over_grpc.public_id)).await;
@@ -748,6 +810,7 @@ mod tests {
         assert_eq!(grpc_as_json(&read_over_grpc), first);
         assert_eq!(grpc_as_json(&over_grpc), second);
         assert_eq!(second["non_empty_bytea"], "AP8=");
+        assert_eq!((&first["secret"], &second["secret"]), (&json!(SECRET), &json!("São Paulo")));
 
         // A refusal is the same over both, in each one's own code.
         let request = || proto::ArchiveSampleRequest { public_id: over_grpc.public_id.clone() };
@@ -786,6 +849,7 @@ mod tests {
             "uuidv7": sample.uuidv7,
             "created_at": time(sample.created_at),
             "archived_at": time(sample.archived_at),
+            "secret": sample.secret,
         })
     }
 }

@@ -1,6 +1,9 @@
 //! What either transport tells a client when a request fails other than by a field: a failure of
-//! the database, as what the client can do about it, and a feature's refusal. Each is written once,
-//! and each transport gives it only its own code, so that the two can't drift apart.
+//! the database, as what the client can do about it, a failure of a sample's feature, and a
+//! feature's refusal. Each is written once, and each transport gives it only its own code, so that
+//! the two can't drift apart.
+
+use scaffold::features::samples;
 
 /// What a failure of the server's own is, which the client can do nothing about.
 pub(crate) const INTERNAL: &str = "internal error";
@@ -44,6 +47,27 @@ impl DbFailure {
             Self::Conflicted => "the request conflicted with others, try again",
             Self::CommitUnknown => "the change may or may not have been made",
             Self::Internal => INTERNAL,
+        }
+    }
+}
+
+/// A failure of a sample's feature, as what the client can do about it: the database's, or the
+/// server's own, as a secret that didn't seal or open is.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum SampleFailure<'error> {
+    Db(&'error db::Error),
+    Internal,
+}
+
+impl SampleFailure<'_> {
+    /// Each variant by name, and no wildcard, so that one added to the feature's error fails to
+    /// compile here until it has a failure.
+    pub(crate) const fn of(error: &samples::Error) -> SampleFailure<'_> {
+        match error {
+            samples::Error::Db(error) => SampleFailure::Db(error),
+            samples::Error::Seal(_) | samples::Error::Open(_) | samples::Error::NotText(_) => {
+                SampleFailure::Internal
+            },
         }
     }
 }

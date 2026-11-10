@@ -13,10 +13,10 @@ message PingResponse {
   string message = 1;
 }
 
-// Samples: a value of each domain, and the worked example of one feature through every layer,
-// which a copy follows and then deletes, with this block. A sample is known by its public id, a
-// version 7 uuid that the server makes, as text. Each other field is the wire's raw value. The
-// server parses each into its domain's type, and refuses one that doesn't fit with
+// Samples: a value of each domain and a secret, and the worked example of one feature through every
+// layer, which a copy follows and then deletes, with this block. A sample is known by its public
+// id, a version 7 uuid that the server makes, as text. Each other field is the wire's raw value.
+// The server parses each into its domain's type, and refuses one that doesn't fit with
 // INVALID_ARGUMENT, naming the field.
 service Samples {
   // Stores a sample of the values, and gives it back as stored.
@@ -52,6 +52,9 @@ message CreateSampleRequest {
   bool tautology = 9;
   // A uuid of version 7, as text.
   string uuidv7 = 10;
+  // At least one character, and no NUL. Stored sealed, under the key of sensitive data, and never
+  // as text.
+  string secret = 11;
 }
 
 // A sample as stored: its public id, its times and each value. Each uuid comes back hyphenated, in
@@ -74,6 +77,8 @@ message SampleResponse {
   google.protobuf.Timestamp created_at = 12;
   // Absent until the sample is archived.
   google.protobuf.Timestamp archived_at = 13;
+  // As it was given, opened from what is stored.
+  string secret = 14;
 }
 
 message GetSampleRequest {

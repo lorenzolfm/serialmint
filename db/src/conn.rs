@@ -975,8 +975,8 @@ where
 }
 
 /// The rows of one page, from [`Run::load_page`]: at most the `n` it asked for, and whether the
-/// query matched more past them. Only `load_page` makes one, so a page with more after it always
-/// holds its `n` rows, and at least one.
+/// query matched more past them. Only `load_page` makes one, and [`Page::try_map`] one of as many
+/// rows from it, so a page with more after it always holds its `n` rows, and at least one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Page<Row> {
     rows: Vec<Row>,
@@ -999,6 +999,20 @@ impl<Row> Page<Row> {
     #[must_use]
     pub fn into_rows(self) -> Vec<Row> {
         self.rows
+    }
+
+    /// Each row through `map`, in order, as a page of what it gives, which has more after it where
+    /// this one does: so its last row is still where the next page starts. The first error, if
+    /// `map` gives one, and no page.
+    pub fn try_map<Mapped, E>(
+        self,
+        map: impl FnMut(Row) -> Result<Mapped, E>,
+    ) -> Result<Page<Mapped>, E> {
+        let count = self.rows.len();
+        let rows = self.rows.into_iter().map(map).collect::<Result<Vec<_>, _>>()?;
+        // The rows that `load_page` counted, each mapped, so the page holds what it said it did.
+        assert_eq!(rows.len(), count);
+        Ok(Page { rows, more: self.more })
     }
 }
 

@@ -56,6 +56,10 @@ const BYTES_MAX: usize = 65535;
 /// The settings with no working default that a boot needs, which no test of either is about.
 const LOG: (&str, &str) = ("RUST_LOG", "info");
 const VERSION: (&str, &str) = ("SERVICE_VERSION", "test");
+const SENSITIVE: (&str, &str) =
+    ("CIPHER_KEY_SENSITIVE", "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=");
+const REGULAR: (&str, &str) =
+    ("CIPHER_KEY_REGULAR", "HxwdHB0bGhkYFxYVFBMSERAPDg0MCwoJCAcGBQQDAgE=");
 
 /// With no `.env` in its working directory, as in the image, every setting comes from the process
 /// environment.
@@ -72,6 +76,8 @@ async fn serves_on_both_sockets_until_sigterm() {
             ("GRPC_SOCKET", &grpc_address.to_string()),
             ("REST_SOCKET", &rest_address.to_string()),
             ("DATABASE_URL", database.url()),
+            SENSITIVE,
+            REGULAR,
             LOG,
             VERSION,
         ],
@@ -156,7 +162,7 @@ async fn a_wrong_setting_stops_the_boot_and_is_named() {
 }
 
 /// Each wrong setting, one at a time, with all else right.
-fn refusals() -> [Refused; 15] {
+fn refusals() -> [Refused; 18] {
     [
         Refused {
             name: "missing",
@@ -178,6 +184,31 @@ fn refusals() -> [Refused; 15] {
             over: None,
             environment: &[("DATABASE_URL", "dbname=scaffold")],
             error: "DATABASE_URL: the database URL names no host, so every connection would fail",
+        },
+        // A key is a secret, so the error names its variable and says what is wrong with it, and
+        // never prints it: what the boot writes is this line and nothing else.
+        Refused {
+            name: "key_not_base64",
+            base: Some(settings().replace(SENSITIVE.1, "hunter2")),
+            over: None,
+            environment: DATABASE,
+            error: "CIPHER_KEY_SENSITIVE: not base64 of the standard alphabet, padded",
+        },
+        Refused {
+            name: "key_length",
+            base: Some(settings().replace(REGULAR.1, &format!("{}hunter2AA==", "A".repeat(33)))),
+            over: None,
+            environment: DATABASE,
+            error: "CIPHER_KEY_REGULAR: 31 bytes, where a key is 32",
+        },
+        // Each key is right on its own, and the two are one.
+        Refused {
+            name: "same_keys",
+            base: Some(settings().replace(REGULAR.1, SENSITIVE.1)),
+            over: None,
+            environment: DATABASE,
+            error: "CIPHER_KEY_SENSITIVE, CIPHER_KEY_REGULAR: one key for Sensitive and Regular, \
+                    where each class has its own",
         },
         Refused {
             name: "bad",
@@ -291,7 +322,7 @@ fn sockets() -> String {
 
 /// The settings past the sockets and the database that a boot needs, as lines of a file.
 fn others() -> String {
-    format!("{}={}\n{}={}\n", LOG.0, LOG.1, VERSION.0, VERSION.1)
+    [SENSITIVE, REGULAR, LOG, VERSION].map(|(key, value)| format!("{key}={value}\n")).concat()
 }
 
 /// Every setting but the database's, which a refused boot never binds.
@@ -376,6 +407,8 @@ async fn an_error_after_the_boot_is_logged() {
         ("GRPC_SOCKET", grpc.as_str()),
         ("REST_SOCKET", rest.as_str()),
         ("DATABASE_URL", NO_DATABASE),
+        SENSITIVE,
+        REGULAR,
         LOG,
         VERSION,
     ];

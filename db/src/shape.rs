@@ -20,7 +20,7 @@ use crate::{
     conn::sealed::Shape,
     schema::sql_types::{
         NonEmptyBytea, NonEmptyText, NonNegBigint, NonNegInt, NonNegSmallint, PosBigint, PosInt,
-        PosSmallint, Tautology, Uuidv7,
+        PosSmallint, SealedBytea, Tautology, Uuidv7,
     },
 };
 
@@ -52,6 +52,7 @@ shapes_of_one_value!(
     PosBigint,
     PosInt,
     PosSmallint,
+    SealedBytea,
     Tautology,
     Uuidv7,
 );

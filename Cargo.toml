@@ -13,6 +13,9 @@ axum = { workspace = true }
 base64 = { workspace = true }
 db = { workspace = true }
 prost = { workspace = true }
+# What seals a sample's secret, which a feature takes as `Seal` and `Open`, and the keys that the
+# settings hold.
+seal = { workspace = true }
 # What a REST handler takes from JSON and gives back as it, and nowhere else: a feature has no
 # opinion on JSON.
 serde = { workspace = true }
@@ -49,6 +52,8 @@ flate2 = { workspace = true }
 # To decode what the binary exports, in the tests' OTLP receiver.
 opentelemetry-proto = { workspace = true }
 proptest = { workspace = true }
+# `testing`, for the servers' cipher, on keys that the tests share.
+seal = { workspace = true, features = ["testing"] }
 # To write a REST request's JSON and read its response's.
 serde_json = { workspace = true }
 # `io-util`, to ask the binary's REST socket by hand, and `test-util`, for a clock that a test of
@@ -68,12 +73,15 @@ tonic-prost-build = { workspace = true }
 workspace = true
 
 [workspace]
-members = ["db", "telemetry"]
+members = ["db", "seal", "telemetry"]
 
 # A dependency goes here and a crate names it with `workspace = true`, so that the workspace agrees
 # on one version. Each has `default-features = false` and names the features it uses, so that what
 # the build takes is written down and a new default of a crate can't add to it.
 [workspace.dependencies]
+# `aes` for the block cipher and `getrandom` for each nonce, from the OS. Not `alloc`, as each seals
+# and opens in place.
+aes-gcm = { version = "0.11.1", features = ["aes", "getrandom"], default-features = false }
 # The `async_trait` that `opentelemetry-http`'s client trait is written with, which tonic and axum
 # build already.
 async-trait = { version = "0.1.92", default-features = false }
@@ -149,6 +157,7 @@ prost = { version = "0.14.4", features = ["derive"], default-features = false }
 prost-types = { version = "0.14.4", default-features = false }
 # For the tests that hold each type's rule to its domain's over generated values, edges first.
 proptest = { version = "1.12.0", features = ["std"], default-features = false }
+seal = { path = "seal" }
 serde = { version = "1.0.229", features = ["derive", "std"], default-features = false }
 serde_json = { version = "1.0.154", features = ["std"], default-features = false }
 telemetry = { path = "telemetry" }

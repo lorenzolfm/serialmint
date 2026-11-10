@@ -222,6 +222,39 @@ async fn load_page_takes_up_to_its_count_and_says_whether_more_come() {
     assert_eq!(pages, expected);
 }
 
+/// A page mapped row by row keeps its order and whether more come, so the next starts after its
+/// mapped last row. The first row that fails is the error, and there is no page.
+#[tokio::test]
+async fn a_mapped_page_keeps_its_order_and_whether_more_come() {
+    let (_database, _client, db) = setup().await.unwrap();
+    let pages = db
+        .read(async |conn| {
+            let mut pages = Vec::new();
+            for k in [2, 3] {
+                pages.push(first(k).order(items::id).load_page::<i32>(conn, TWO).await?);
+            }
+            Ok(pages)
+        })
+        .await
+        .unwrap();
+
+    let mapped: Vec<_> = pages
+        .iter()
+        .map(|page| {
+            let page = page.clone().try_map(|row| Ok::<_, i32>(row * 10)).unwrap();
+            (page.rows().to_vec(), page.more_after().copied())
+        })
+        .collect();
+    assert_eq!(mapped, [(vec![10, 20], None), (vec![10, 20], Some(20))]);
+
+    let mut seen = Vec::new();
+    let failed = pages[1].clone().try_map(|row| {
+        seen.push(row);
+        if row == 1 { Err(row) } else { Ok(row) }
+    });
+    assert_eq!((failed, seen), (Err(1), vec![1]));
+}
+
 /// How a read went, where the server fails a statement at the row after `rows_max`.
 async fn read_counting<T: Debug>(
     conn: &mut WriteConn<'_>,

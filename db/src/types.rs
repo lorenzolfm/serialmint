@@ -12,6 +12,8 @@
 //!
 //! - [`NonEmptyText`], `non_empty_text`: at least one character, and no NUL.
 //! - [`NonEmptyBytea`], `non_empty_bytea`: at least one byte, of any value.
+//! - [`SealedBytea`], `sealed_bytea`: what `seal::Ciphertext` holds, more than 30 bytes, and a NUL
+//!   first.
 //! - [`PosSmallint`], [`PosInt`] and [`PosBigint`], `pos_smallint`, `pos_int` and `pos_bigint`:
 //!   above zero.
 //! - [`NonNegSmallint`], [`NonNegInt`] and [`NonNegBigint`], `non_neg_smallint`, `non_neg_int` and
@@ -31,6 +33,7 @@
 //! let _ = (
 //!     samples::non_empty_text.eq(NonEmptyText::try_from("a".to_owned()).unwrap()),
 //!     samples::non_empty_bytea.eq(NonEmptyBytea::try_from(vec![0]).unwrap()),
+//!     samples::secret.eq(SealedBytea::try_from(vec![0; 31]).unwrap()),
 //!     samples::pos_smallint.eq(PosSmallint::try_from(1).unwrap()),
 //!     samples::pos_int.eq(PosInt::try_from(1).unwrap()),
 //!     samples::pos_bigint.eq(PosBigint::try_from(1).unwrap()),
@@ -79,7 +82,7 @@ mod text;
 mod uuidv7;
 
 pub use self::{
-    bytea::{NonEmptyBytea, NonEmptyByteaError},
+    bytea::{NonEmptyBytea, NonEmptyByteaError, SealedBytea, SealedByteaError},
     ids::SampleId,
     integer::{
         Negative, NonNegBigint, NonNegInt, NonNegSmallint, NotPositive, PosBigint, PosInt,

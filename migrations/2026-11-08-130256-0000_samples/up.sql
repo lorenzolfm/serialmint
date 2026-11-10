@@ -16,6 +16,18 @@ CREATE DOMAIN non_empty_bytea AS BYTEA
 
 COMMENT ON DOMAIN non_empty_bytea IS 'Bytes, at least one: db::types::NonEmptyBytea.';
 
+-- What seal::Ciphertext holds: db::types::SealedBytea. A key's id, two bytes, a nonce of 12, at
+-- least one sealed byte and a tag of 16, so more than 30 bytes. Every id is under 256, so its first
+-- byte is a NUL, and no text that Postgres converts to bytes starts with one, as text can't hold a
+-- NUL: so a value written in the clear is refused. Sealed bytes and others of that shape look the
+-- same here, as only a key tells them apart. SUBSTRING and not get_byte, which fails on no bytes,
+-- as Postgres doesn't promise to check the length first.
+CREATE DOMAIN sealed_bytea AS BYTEA CONSTRAINT sealed_bytea_sealed CHECK (
+  LENGTH(VALUE) > 30 AND SUBSTRING(VALUE FROM 1 FOR 1) = '\x00'::bytea
+);
+
+COMMENT ON DOMAIN sealed_bytea IS 'What seal::Ciphertext holds: db::types::SealedBytea.';
+
 -- Above zero, at each width: db::types::PosSmallint, PosInt and PosBigint.
 CREATE DOMAIN pos_smallint AS SMALLINT CONSTRAINT pos_smallint_positive CHECK (VALUE > 0);
 
@@ -61,13 +73,19 @@ COMMENT ON DOMAIN uuidv7 IS 'A uuid of version 7, of the RFC 9562 variant: db::t
 -- A sample: the example of every domain and of one feature through every layer, which a copy
 -- follows and then deletes. One write makes a sample, two reads find one by its public id or a page
 -- of them, and one state change, archive, is refused when the sample is archived already. Each
--- column after archived_at is named for its domain, as the table is there to hold one of each. Each
--- time is the writing transaction's, as the code gives it, and no column has a DEFAULT.
+-- column after secret is named for its domain, as the table is there to hold one of each. Each time
+-- is the writing transaction's, as the code gives it, and no column has a DEFAULT.
 CREATE TABLE samples (
   id INT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
   public_id uuidv7 NOT NULL CONSTRAINT samples_public_id_unique UNIQUE,
   created_at TIMESTAMPTZ NOT NULL,
   archived_at TIMESTAMPTZ,
+  -- Under the key of sensitive data, seal::KeyId::Sensitive, whose id is 1, as
+  -- db::queries::samples::SecretClass says. A value of another class would be under a key that
+  -- isn't its own, and open all the same.
+  secret sealed_bytea NOT NULL CONSTRAINT samples_secret_sensitive CHECK (
+    SUBSTRING(secret FROM 1 FOR 2) = '\x0001'::bytea
+  ),
   non_empty_text non_empty_text NOT NULL,
   non_empty_bytea non_empty_bytea NOT NULL,
   pos_smallint pos_smallint NOT NULL,
@@ -95,6 +113,9 @@ COMMENT ON COLUMN samples.public_id IS
 
 COMMENT ON COLUMN samples.archived_at IS
   'When the sample was archived, NULL until then. samples_archive_once lets it be set once.';
+
+COMMENT ON COLUMN samples.secret IS
+  'Sealed by the seal crate, of class Sensitive, and never the value: seal::Ciphertext.';
 
 -- A sample changes once: archiving it sets archived_at, and no column else, and after that nothing
 -- changes it. Every column but archived_at is compared, so a column added later is held too. It

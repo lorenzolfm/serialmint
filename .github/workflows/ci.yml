@@ -240,6 +240,10 @@ jobs:
       # `--network none` leaves the container its loopback, which is enough to bind. The server
       # needs a DATABASE_URL to start, and building its pool reaches no server, so one that names
       # nothing running is enough too: a request would fail, and no request is sent.
+      #
+      # It needs a key for each class of data too, which the image never holds: one without them
+      # refuses to start. Each is drawn here, for this container alone, so no key is written in the
+      # repository, and two draws differ, as the boot asks. With no database, they seal nothing.
       - name: Check and start the image
         run: |
           image=$(docker load --input image | sed -n 's/^Loaded image: //p')
@@ -251,10 +255,15 @@ jobs:
             exit 1
           fi
 
+          # Assigned first, so that a draw that fails stops the step.
+          sensitive=$(openssl rand -base64 32)
+          regular=$(openssl rand -base64 32)
           container=$(docker run --detach --read-only --network none \
             --env GRPC_SOCKET=0.0.0.0:50051 \
             --env REST_SOCKET=0.0.0.0:8080 \
             --env DATABASE_URL=postgres://scaffold@127.0.0.1/scaffold \
+            --env CIPHER_KEY_SENSITIVE="$sensitive" \
+            --env CIPHER_KEY_REGULAR="$regular" \
             "$image")
           timeout 10 docker wait "$container" || true
           docker logs "$container"

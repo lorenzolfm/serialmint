@@ -13,7 +13,7 @@ use db::{
     testing::Database,
     types::{
         NonEmptyBytea, NonEmptyText, NonNegBigint, NonNegInt, NonNegSmallint, PosBigint, PosInt,
-        PosSmallint, Tautology, Uuidv7,
+        PosSmallint, SealedBytea, Tautology, Uuidv7,
     },
 };
 use diesel::result::{DeserializeFieldError, Error as DieselError};
@@ -141,6 +141,38 @@ fn non_empty_bytea_takes_bytes_exactly_when_the_domain_does() {
             (false, false) => "neither",
         },
         &["empty", "with a NUL", "neither"],
+    )
+    .unwrap();
+}
+
+/// Bytes about as long as a ciphertext's fewest, the edges either side of it as often as any other
+/// length, and a NUL first about three cases in four, as a key's id has and text never does.
+#[test]
+fn sealed_bytea_takes_bytes_exactly_when_the_domain_does() {
+    let least = seal::OVERHEAD_BYTES + 1;
+    let length = prop_oneof![Just(0), Just(least - 1), Just(least), 0..least + 8];
+    let first = prop_oneof![3 => Just(0_u8), 1 => any::<u8>()];
+    let strategy = (length, first).prop_flat_map(|(length, first)| {
+        proptest::collection::vec(any::<u8>(), length).prop_map(move |mut bytes| {
+            if let Some(byte) = bytes.first_mut() {
+                *byte = first;
+            }
+            bytes
+        })
+    });
+
+    agrees(
+        &strategy,
+        "SELECT $1::bytea::sealed_bytea",
+        Clone::clone,
+        |bytes| SealedBytea::try_from(bytes).is_ok(),
+        |bytes| match (bytes.len(), bytes.first()) {
+            (0, _) => "empty",
+            (length, _) if length < least => "short",
+            (_, Some(0)) => "long enough, a NUL first",
+            _ => "long enough, another byte first",
+        },
+        &["empty", "short", "long enough, a NUL first", "long enough, another byte first"],
     )
     .unwrap();
 }
@@ -304,8 +336,9 @@ fn uuidv7_takes_a_uuid_exactly_when_the_domain_does() {
     .unwrap();
 }
 
-/// Each domain's rule, dropped in this test's own database, lets in a row that breaks every one,
-/// as Postgres can store it. Text with a NUL it can't.
+/// Each domain's rule, and the class that the secret's column holds it to, dropped in this test's
+/// own database, lets in a row that breaks every one, as Postgres can store it. Text with a NUL it
+/// can't.
 const BROKEN_ROW: &str = "
     ALTER DOMAIN non_empty_text DROP CONSTRAINT non_empty_text_not_empty;
     ALTER DOMAIN non_empty_bytea DROP CONSTRAINT non_empty_bytea_not_empty;
@@ -317,12 +350,14 @@ const BROKEN_ROW: &str = "
     ALTER DOMAIN non_neg_bigint DROP CONSTRAINT non_neg_bigint_not_negative;
     ALTER DOMAIN tautology DROP CONSTRAINT tautology_true;
     ALTER DOMAIN uuidv7 DROP CONSTRAINT uuidv7_version_7;
+    ALTER DOMAIN sealed_bytea DROP CONSTRAINT sealed_bytea_sealed;
+    ALTER TABLE samples DROP CONSTRAINT samples_secret_sensitive;
     INSERT INTO samples (
       public_id, created_at, non_empty_text, non_empty_bytea, pos_smallint, pos_int, pos_bigint,
-      non_neg_smallint, non_neg_int, non_neg_bigint, tautology, uuidv7
+      non_neg_smallint, non_neg_int, non_neg_bigint, tautology, uuidv7, secret
     ) VALUES (
       '0190a1b2-c3d4-4e5f-8a6b-7c8d9e0f1a2b', '2026-11-08 12:00:00+00', '', '', 0, 0, 0, -1, -1,
-      -1, FALSE, '0190a1b2-c3d4-4e5f-8a6b-7c8d9e0f1a2b'
+      -1, FALSE, '0190a1b2-c3d4-4e5f-8a6b-7c8d9e0f1a2b', '\\x01'
     )";
 
 /// The field that diesel names, and the error that `FromSql` gave, out of a read that failed to
@@ -366,6 +401,7 @@ async fn a_stored_row_that_breaks_each_rule_is_an_error_on_read() {
         read!(non_neg_bigint as NonNegBigint),
         read!(tautology as Tautology),
         read!(uuidv7 as Uuidv7),
+        read!(secret as SealedBytea),
     ];
 
     let expected = [
@@ -379,6 +415,7 @@ async fn a_stored_row_that_breaks_each_rule_is_an_error_on_read() {
         ("non_neg_bigint", "a non_neg_bigint that is negative"),
         ("tautology", "a tautology that is not true"),
         ("uuidv7", "a uuidv7 that is not a version 7 uuid"),
+        ("secret", "a sealed_bytea that is 1 bytes, where a ciphertext is more than 30"),
     ];
     let expected = expected.map(|(field, error)| (Some(field.to_owned()), error.to_owned()));
     assert_eq!(failures, expected);
@@ -391,14 +428,14 @@ const THIRD_ROW_BROKEN: &str = r"
     ALTER TABLE samples DISABLE TRIGGER samples_archive_once;
     INSERT INTO samples (
       public_id, created_at, non_empty_text, non_empty_bytea, pos_smallint, pos_int, pos_bigint,
-      non_neg_smallint, non_neg_int, non_neg_bigint, tautology, uuidv7
+      non_neg_smallint, non_neg_int, non_neg_bigint, tautology, uuidv7, secret
     ) VALUES
       ('01a1bb07-9a00-7e5f-8a6b-000000000001', '2026-11-08 12:00:00+00', 'a', '\x00', 1, 1, 1, 0,
-       0, 0, TRUE, '0190a1b2-c3d4-7e5f-8a6b-7c8d9e0f1a2b'),
+       0, 0, TRUE, '0190a1b2-c3d4-7e5f-8a6b-7c8d9e0f1a2b', decode(rpad('0001', 62, '0'), 'hex')),
       ('01a1bb07-9a00-7e5f-8a6b-000000000002', '2026-11-08 12:00:00+00', 'a', '\x00', 1, 2, 1, 0,
-       0, 0, TRUE, '0190a1b2-c3d4-7e5f-8a6b-7c8d9e0f1a2b'),
+       0, 0, TRUE, '0190a1b2-c3d4-7e5f-8a6b-7c8d9e0f1a2b', decode(rpad('0001', 62, '0'), 'hex')),
       ('01a1bb07-9a00-7e5f-8a6b-000000000003', '2026-11-08 12:00:00+00', 'a', '\x00', 1, 0, 1, 0,
-       0, 0, TRUE, '0190a1b2-c3d4-7e5f-8a6b-7c8d9e0f1a2b')";
+       0, 0, TRUE, '0190a1b2-c3d4-7e5f-8a6b-7c8d9e0f1a2b', decode(rpad('0001', 62, '0'), 'hex'))";
 
 /// Each `get_*` that has a count reads one row past it at most, so a write that returns many
 /// costs that many of them. An update of a small table's rows returns them in the order they were

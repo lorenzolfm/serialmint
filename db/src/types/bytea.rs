@@ -84,6 +84,117 @@ impl FromSql<sql_types::NonEmptyBytea, Pg> for NonEmptyBytea {
     }
 }
 
+/// Bytes in the shape of a ciphertext, the `sealed_bytea` domain: more than the
+/// [`seal::OVERHEAD_BYTES`] of an id, a nonce and a tag, and a NUL first, as every key's id
+/// starts with one and no text does. So a value written in the clear is refused, though bytes of
+/// that shape that no key sealed aren't: only a `seal::Open` tells, and it says which key, if
+/// any, sealed them.
+///
+/// A column of sealed values is written from a [`seal::Ciphertext`], with [`From`], and so holds
+/// what a cipher sealed. [`TryFrom`] is for what a row gives back, which can be anything that the
+/// domain lets through.
+///
+/// The column takes this and no raw bytes:
+///
+/// ```compile_fail,E0277
+/// use db::{prelude::*, schema::samples};
+///
+/// let _ = samples::secret.eq(vec![0_u8; 31]);
+/// ```
+///
+/// and the field is private:
+///
+/// ```compile_fail,E0423
+/// let _ = db::types::SealedBytea(Vec::new());
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, Hash, AsExpression, FromSqlRow)]
+#[diesel(sql_type = sql_types::SealedBytea)]
+pub struct SealedBytea(Vec<u8>);
+
+impl Deref for SealedBytea {
+    type Target = [u8];
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl SealedBytea {
+    #[must_use]
+    pub fn into_vec(self) -> Vec<u8> {
+        self.0
+    }
+
+    /// The domain's rule: the length first, so that bytes of none have no first byte to read.
+    fn rule(bytes: &[u8]) -> Result<(), SealedByteaError> {
+        if bytes.len() <= seal::OVERHEAD_BYTES {
+            return Err(SealedByteaError::TooShort(bytes.len()));
+        }
+        if bytes[0] != 0 {
+            return Err(SealedByteaError::NoKeyId);
+        }
+        Ok(())
+    }
+}
+
+/// Why bytes aren't a [`SealedBytea`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SealedByteaError {
+    /// This many bytes, no more than an id, a nonce and a tag, so with nothing sealed.
+    TooShort(usize),
+    /// A first byte that no key's id starts with, as text in the clear has.
+    NoKeyId,
+}
+
+impl fmt::Display for SealedByteaError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::TooShort(bytes) => write!(
+                formatter,
+                "is {bytes} bytes, where a ciphertext is more than {}",
+                seal::OVERHEAD_BYTES
+            ),
+            Self::NoKeyId => formatter.write_str("doesn't start with a key's id"),
+        }
+    }
+}
+
+impl std::error::Error for SealedByteaError {}
+
+impl TryFrom<Vec<u8>> for SealedBytea {
+    type Error = SealedByteaError;
+
+    fn try_from(bytes: Vec<u8>) -> Result<Self, Self::Error> {
+        Self::rule(&bytes)?;
+        Ok(Self(bytes))
+    }
+}
+
+/// What a column of sealed values is written with, of any class: the column's own query says
+/// which it takes.
+impl<C: seal::Class> From<&seal::Ciphertext<C>> for SealedBytea {
+    fn from(ciphertext: &seal::Ciphertext<C>) -> Self {
+        let bytes = ciphertext.as_bytes();
+        // What `seal` makes holds the rule, which is what this relies on.
+        assert_eq!(Self::rule(bytes), Ok(()), "{} bytes", bytes.len());
+        Self(bytes.to_vec())
+    }
+}
+
+impl ToSql<sql_types::SealedBytea, Pg> for SealedBytea {
+    fn to_sql<'bytes>(&'bytes self, out: &mut Output<'bytes, '_, Pg>) -> serialize::Result {
+        ToSql::<Binary, Pg>::to_sql(self.0.as_slice(), &mut out.reborrow())
+    }
+}
+
+/// A row that breaks the rule fails to decode, and is never a `SealedBytea` that holds it.
+impl FromSql<sql_types::SealedBytea, Pg> for SealedBytea {
+    fn from_sql(bytes: PgValue<'_>) -> deserialize::Result<Self> {
+        let bytes: Vec<u8> = FromSql::<Binary, Pg>::from_sql(bytes)?;
+        Self::try_from(bytes).map_err(|error| format!("a sealed_bytea that {error}").into())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -97,5 +208,33 @@ mod tests {
             assert_eq!(taken.into_vec(), bytes);
         }
         assert_eq!(NonEmptyBytea::try_from(Vec::new()), Err(NonEmptyByteaError));
+    }
+
+    /// The fewest bytes that hold something sealed, a NUL first, and the edges either side.
+    #[test]
+    fn takes_more_than_an_id_a_nonce_and_a_tag_with_a_nul_first() {
+        let least = seal::OVERHEAD_BYTES + 1;
+        for bytes in [vec![0; least], [vec![0, 1], vec![0xff; least]].concat()] {
+            let taken = SealedBytea::try_from(bytes.clone()).unwrap();
+
+            assert_eq!(&*taken, bytes.as_slice());
+            assert_eq!(taken.into_vec(), bytes);
+        }
+        let short = SealedBytea::try_from(vec![0; least - 1]);
+        assert_eq!(short, Err(SealedByteaError::TooShort(least - 1)));
+        assert_eq!(SealedBytea::try_from(Vec::new()), Err(SealedByteaError::TooShort(0)));
+        let text = SealedBytea::try_from(vec![b'1'; least]);
+        assert_eq!(text, Err(SealedByteaError::NoKeyId));
+    }
+
+    #[test]
+    fn takes_a_ciphertext_of_each_class_as_it_is() {
+        use seal::{Regular, Seal, Sensitive};
+
+        let cipher = seal::testing::cipher();
+        let sensitive = cipher.seal::<Sensitive>(b"a").unwrap();
+        assert_eq!(&*SealedBytea::from(&sensitive), sensitive.as_bytes());
+        let regular = cipher.seal::<Regular>(b"a").unwrap();
+        assert_eq!(&*SealedBytea::from(&regular), regular.as_bytes());
     }
 }

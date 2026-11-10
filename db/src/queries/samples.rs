@@ -2,8 +2,41 @@
 //! which a copy follows and then deletes. A sample is found by its public id, and the row's id
 //! stays in the server: only [`ArchiveTarget`] holds it, between the read and the write of one
 //! transaction.
+//!
+//! Its `secret` is sealed: [`create`] takes a [`Ciphertext`] of [`SecretClass`] for it, which only
+//! `seal` makes, so the column holds what a cipher sealed under that class's key and nothing
+//! else, and a read gives the sealed bytes back. A ciphertext of another class doesn't compile
+//! there:
+//!
+//! ```compile_fail,E0308
+//! use db::{WriteConn, queries::samples::{self, NewSample}};
+//!
+//! async fn store(
+//!     conn: &mut WriteConn<'_>,
+//!     sample: &NewSample,
+//!     secret: &seal::Ciphertext<seal::Regular>,
+//! ) {
+//!     let _ = samples::create(conn, sample, secret).await;
+//! }
+//! ```
+//!
+//! where one of its class does, so the error above is about the class:
+//!
+//! ```
+//! use db::{WriteConn, queries::samples::{self, NewSample}};
+//!
+//! async fn store(
+//!     conn: &mut WriteConn<'_>,
+//!     sample: &NewSample,
+//!     secret: &seal::Ciphertext<seal::Sensitive>,
+//! ) {
+//!     let _ = samples::create(conn, sample, secret).await;
+//! }
+//! ```
 
 use std::num::NonZeroU16;
+
+use seal::Ciphertext;
 
 use time::OffsetDateTime;
 
@@ -13,9 +46,13 @@ use crate::{
     schema::samples,
     types::{
         NonEmptyBytea, NonEmptyText, NonNegBigint, NonNegInt, NonNegSmallint, PosBigint, PosInt,
-        PosSmallint, SampleId, Tautology, Uuidv7,
+        PosSmallint, SampleId, SealedBytea, Tautology, Uuidv7,
     },
 };
+
+/// The class that `secret` is sealed under, which [`create`] takes and a reader opens it as. The
+/// column's `samples_secret_sensitive` holds each row to its id, whoever writes it.
+pub type SecretClass = seal::Sensitive;
 
 /// A sample as a caller writes it: a value of each domain, and neither id nor time, as the database
 /// gives the one and [`create`] makes the rest. `Selectable` so that [`Sample`] embeds it.
@@ -34,8 +71,8 @@ pub struct NewSample {
     pub uuidv7: Uuidv7,
 }
 
-/// A sample as a client sees it: each column but the row's id, so no sample that a query gives back
-/// can put the id on the wire. Each query that gives one back selects it with `as_select()` or
+/// A sample as stored: each column but the row's id, so no sample that a query gives back can put
+/// the id on the wire. Each query that gives one back selects it with `as_select()` or
 /// `as_returning()`, which name the columns from its fields, so the two can't drift apart.
 ///
 /// Every column but the id, as each caller shows a whole sample. Which fields a caller reads is
@@ -47,19 +84,28 @@ pub struct Sample {
     pub created_at: OffsetDateTime,
     /// `None` until the sample is archived.
     pub archived_at: Option<OffsetDateTime>,
+    /// What [`create`] was given, sealed, for a `seal::Open` to open as [`SecretClass`].
+    pub secret: SealedBytea,
     #[diesel(embed)]
     pub values: NewSample,
 }
 
-/// Stores `sample` under a new public id, at the transaction's time, and gives it back as stored.
-pub async fn create(conn: &mut WriteConn<'_>, sample: &NewSample) -> Result<Sample, Error> {
+/// Stores `sample` and its sealed `secret` under a new public id, at the transaction's time, and
+/// gives it back as stored.
+pub async fn create(
+    conn: &mut WriteConn<'_>,
+    sample: &NewSample,
+    secret: &Ciphertext<SecretClass>,
+) -> Result<Sample, Error> {
     let now = conn.now();
     let public_id = Uuidv7::new(now);
+    let secret = SealedBytea::from(secret);
     let insert = diesel::insert_into(samples::table).values((
         samples::public_id.eq(public_id),
         samples::created_at.eq(now),
         // Written out, as each column is, though NULL is what a column left out would hold.
         samples::archived_at.eq(None::<TxnAt>),
+        samples::secret.eq(&secret),
         samples::non_empty_text.eq(&sample.non_empty_text),
         samples::non_empty_bytea.eq(&sample.non_empty_bytea),
         samples::pos_smallint.eq(sample.pos_smallint),
@@ -74,8 +120,13 @@ pub async fn create(conn: &mut WriteConn<'_>, sample: &NewSample) -> Result<Samp
     let stored: Sample = insert.returning(Sample::as_returning()).get_one(conn).await?;
     // No domain changes the value it takes, and the table has no default or trigger, so the row
     // holds what was written. A difference is a bug here, in a domain or in a type's `ToSql`.
-    let written =
-        Sample { public_id, created_at: now.get(), archived_at: None, values: sample.clone() };
+    let written = Sample {
+        public_id,
+        created_at: now.get(),
+        archived_at: None,
+        secret,
+        values: sample.clone(),
+    };
     assert_eq!(stored, written);
     Ok(stored)
 }

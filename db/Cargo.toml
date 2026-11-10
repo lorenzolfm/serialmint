@@ -17,6 +17,8 @@ futures-core = { workspace = true }
 # `metrics`, for the pool's and the retries' counts, which record nothing until the process installs
 # a provider.
 opentelemetry = { workspace = true, features = ["metrics"] }
+# The `Ciphertext` that a column of sealed values takes, and no other bytes.
+seal = { workspace = true }
 time = { workspace = true }
 tokio = { workspace = true, optional = true }
 tokio-postgres = { workspace = true }
@@ -41,6 +43,8 @@ opentelemetry = { workspace = true, features = ["metrics", "trace"] }
 # the spans and the metrics from.
 opentelemetry_sdk = { workspace = true, features = ["testing"] }
 proptest = { workspace = true }
+# `testing`, to seal a sample's secret.
+seal = { workspace = true, features = ["testing"] }
 time = { workspace = true }
 # `time`, for the tests that wait for the server or race a statement.
 tokio = { workspace = true, features = ["sync", "time"] }

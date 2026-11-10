@@ -29,7 +29,7 @@ use tonic_health::pb::{
 };
 
 use super::{
-    LOG, NO_DATABASE, WAIT_MAX, binary,
+    LOG, NO_DATABASE, REGULAR, SENSITIVE, WAIT_MAX, binary,
     collector::{self, Collector},
     connect, directory,
     proto::{CreateSampleRequest, GetSampleRequest, samples_client::SamplesClient},
@@ -80,6 +80,8 @@ impl Booted {
             ("GRPC_SOCKET", "127.0.0.1:0"),
             ("REST_SOCKET", "127.0.0.1:0"),
             ("DATABASE_URL", database_url),
+            SENSITIVE,
+            REGULAR,
             ("SERVICE_VERSION", VERSION),
         ];
         if !environment.iter().any(|(key, _)| *key == LOG.0) {
@@ -707,6 +709,7 @@ async fn each_statement_is_an_event_on_its_attempt_and_a_series_by_its_call_site
         non_neg_bigint: 0,
         tautology: true,
         uuidv7: "0190a1b2-c3d4-7e5f-8a6b-7c8d9e0f1a2b".to_owned(),
+        secret: "a".to_owned(),
     };
     let created = samples.create_sample(request).await.unwrap().into_inner();
     for _ in 0..READS {
@@ -791,13 +794,15 @@ fn sample_json(text: &str) -> String {
         r#""pos_smallint":1,"pos_int":1,"pos_bigint":1"#,
         r#""non_neg_smallint":0,"non_neg_int":0,"non_neg_bigint":0"#,
         r#""tautology":true,"uuidv7":"0190a1b2-c3d4-7e5f-8a6b-7c8d9e0f1a2b""#,
+        &format!(r#""secret":"{SAMPLE_SECRET}""#),
     ];
     format!(r#"{{"non_empty_text":"{text}",{}}}"#, values.join(","))
 }
 
-/// What a test may not find anywhere: a sample's text, the database's password, and the value of
-/// the exporter's headers.
+/// What a test may not find anywhere: a sample's text and its secret, the database's password, the
+/// value of the exporter's headers, and each key of the cipher's, which are in `super`.
 const TEXT: &str = "the-text-of-a-sample";
+const SAMPLE_SECRET: &str = "the-secret-of-a-sample";
 const PASSWORD: &str = "the-password-of-the-database-url";
 const HEADER: &str = "the-value-of-the-exporters-header";
 
@@ -809,10 +814,10 @@ fn with_password(url: &str) -> String {
     format!("{url}{separator}password={PASSWORD}")
 }
 
-/// At `trace`, the most that is written: a sample made and read over REST, a gRPC health check,
-/// then a boot whose database isn't there, with the password as a URL's user info, whose request
-/// fails with an error. None of the secrets is in anything exported, nor on any line of stdout or
-/// stderr, though the insert that wrote the text is.
+/// At `trace`, the most that is written: a sample made and read over REST, its secret too, a gRPC
+/// health check, then a boot whose database isn't there, with the password as a URL's user info,
+/// whose request fails with an error. None of the secrets is in anything exported, nor on any line
+/// of stdout or stderr, though the insert that wrote the text is.
 #[tokio::test]
 async fn no_secret_is_exported_or_written() {
     let collector = Collector::start().await;
@@ -831,6 +836,7 @@ async fn no_secret_is_exported_or_written() {
     let location = created.lines().find_map(|line| line.strip_prefix("location: ")).unwrap();
     let read = rest(booted.rest_address, "GET", location, &[], "").await;
     assert!(read.starts_with("HTTP/1.1 200 OK\r\n") && read.contains(TEXT), "{read}");
+    assert!(read.contains(SAMPLE_SECRET), "{read}");
     health_check(booted.channel().await, None).await;
     let reached = booted.terminate().await;
 
@@ -842,7 +848,7 @@ async fn no_secret_is_exported_or_written() {
 
     for ended in [&reached, &unreached] {
         ended.well();
-        for secret in [TEXT, PASSWORD, HEADER] {
+        for secret in [TEXT, SAMPLE_SECRET, PASSWORD, HEADER, SENSITIVE.1, REGULAR.1] {
             assert!(!ended.stdout.contains(secret), "{secret} on stdout");
         }
     }
@@ -857,7 +863,7 @@ async fn no_secret_is_exported_or_written() {
     for export in exports {
         assert_eq!(export.headers["authorization"], format!("Bearer {HEADER}").as_str());
         let bytes = String::from_utf8_lossy(&export.bytes);
-        for secret in [TEXT, PASSWORD, HEADER] {
+        for secret in [TEXT, SAMPLE_SECRET, PASSWORD, HEADER, SENSITIVE.1, REGULAR.1] {
             assert!(!bytes.contains(secret), "{secret} in {}", export.path);
         }
     }

@@ -1,0 +1,338 @@
+//! A value sealed before it reaches the database, and opened on the way out: AES-256-GCM, under a
+//! key for each class of data, [`KeyId`]. A dump of the database, or a row that ends up in a log,
+//! holds ciphertext and not the value.
+//!
+//! A ciphertext is the key's id, two bytes, big-endian, then the nonce, 12 bytes, then the sealed
+//! value and its tag, 16 bytes. So a stored value names the key that sealed it: opening one needs
+//! no map from columns to keys, and a new key can sit beside the old one later. Nothing rotates a
+//! key yet, which would re-seal the old rows.
+//!
+//! Each nonce is 96 bits from the OS's RNG. NIST holds random nonces under one key to 2^32 values,
+//! where a repeat is still unlikely enough, which is far more than one service seals.
+//!
+//! No associated data is passed, so a ciphertext copied to another row or column under the same key
+//! still opens there. What it holds stays secret and unchanged, but not tied to where it was put.
+//!
+//! A feature takes [`Seal`] and [`Open`], and never sees a key. [`Cipher`] is what implements
+//! both, and `testing`, behind the feature of that name, makes one on keys that are fixed. Tests
+//! use it, and no fake.
+//!
+//! A [`Ciphertext`] comes only from [`Seal::seal`], so a column that takes one holds what was
+//! sealed and nothing else. Its fields are private:
+//!
+//! ```compile_fail,E0603
+//! let _ = seal::Ciphertext::<seal::Sensitive>(Vec::new(), std::marker::PhantomData);
+//! ```
+//!
+//! Its class is a type, [`Class`], so a column says which class it holds, and a ciphertext of
+//! another doesn't compile there. A value sealed under a class that isn't its column's would sit
+//! under a key that isn't its own, and open all the same, so [`Open::open`] takes the class
+//! too, and refuses another's.
+
+mod key;
+#[cfg(feature = "testing")]
+pub mod testing;
+
+use std::{fmt, marker::PhantomData};
+
+use aes_gcm::{
+    AeadInOut, Aes256Gcm, KeyInit,
+    aead::{Generate, Nonce, Tag, common::getrandom},
+};
+
+use self::key::ID_BYTES;
+pub use self::key::{Class, Key, KeyError, KeyId, Keys, Regular, Sensitive};
+
+/// The bytes of a nonce, after the id: GCM's 96 bits.
+const NONCE_BYTES: usize = 12;
+/// The bytes of the tag, at the end.
+const TAG_BYTES: usize = 16;
+/// What a ciphertext holds besides the sealed value, and so the fewest bytes of one.
+pub const OVERHEAD_BYTES: usize = ID_BYTES + NONCE_BYTES + TAG_BYTES;
+
+/// Seals a value under the key of its class.
+pub trait Seal {
+    /// `plaintext`, sealed under the key of class `C` and a nonce of its own, so that two of one
+    /// value differ. An empty one is refused, as opening refuses what opens to nothing.
+    fn seal<C: Class>(&self, plaintext: &[u8]) -> Result<Ciphertext<C>, SealError>;
+}
+
+/// Opens a value that [`Seal`] sealed, under the key that its id names.
+pub trait Open {
+    /// The bytes that `ciphertext` sealed, where it is of class `C`. A ciphertext too short to be
+    /// one, an unknown id, an id of another class, a tag that doesn't match and an empty value are
+    /// each an error of its own.
+    fn open<C: Class>(&self, ciphertext: &[u8]) -> Result<Vec<u8>, OpenError>;
+
+    /// As [`Open::open`], for a value that is text, which is refused where it isn't UTF-8.
+    fn open_text<C: Class>(&self, ciphertext: &[u8]) -> Result<String, OpenError> {
+        String::from_utf8(self.open::<C>(ciphertext)?).map_err(|_| OpenError::NotUtf8)
+    }
+}
+
+/// What [`Seal::seal`] gives: the bytes that a crate's doc lays out, of class `C`, which
+/// only it makes. Its `Debug`, `Clone` and `PartialEq` are written out, as a derive would ask the
+/// same of `C`, which is a type and not a value.
+pub struct Ciphertext<C: Class>(Vec<u8>, PhantomData<fn() -> C>);
+
+impl<C: Class> fmt::Debug for Ciphertext<C> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.debug_tuple("Ciphertext").field(&C::ID).field(&self.0).finish()
+    }
+}
+
+impl<C: Class> Clone for Ciphertext<C> {
+    fn clone(&self) -> Self {
+        Self(self.0.clone(), PhantomData)
+    }
+}
+
+impl<C: Class> PartialEq for Ciphertext<C> {
+    fn eq(&self, other: &Self) -> bool {
+        self.0 == other.0
+    }
+}
+
+impl<C: Class> Eq for Ciphertext<C> {}
+
+impl<C: Class> Ciphertext<C> {
+    /// The bytes, at least [`OVERHEAD_BYTES`] and one more.
+    #[must_use]
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
+
+    #[must_use]
+    pub fn into_bytes(self) -> Vec<u8> {
+        self.0
+    }
+}
+
+/// Why a value wasn't sealed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SealError {
+    /// There was nothing to seal.
+    Empty,
+    /// The OS's RNG gave no nonce, for the reason that it says.
+    NoRandomness(getrandom::Error),
+    /// Over the 64 GiB that GCM seals as one value.
+    TooLong,
+}
+
+impl fmt::Display for SealError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Empty => formatter.write_str("the value to seal is empty"),
+            Self::NoRandomness(error) => write!(formatter, "the OS's RNG gave no nonce: {error}"),
+            Self::TooLong => formatter.write_str("the value to seal is over what GCM seals"),
+        }
+    }
+}
+
+impl std::error::Error for SealError {}
+
+/// Why a ciphertext didn't open. None holds what it sealed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OpenError {
+    /// Fewer bytes than an id, a nonce and a tag, so no ciphertext at all.
+    TooShort(usize),
+    /// An id that names no class.
+    UnknownKey(u16),
+    /// An id of a class, but not of the one asked for: a value under a key that isn't its own.
+    OtherClass { found: KeyId, expected: KeyId },
+    /// The tag doesn't match: the bytes changed, or another key sealed them.
+    TagMismatch,
+    /// It opened to nothing, which [`Seal::seal`] never seals.
+    Empty,
+    /// It opened to bytes that aren't UTF-8, where text was asked for.
+    NotUtf8,
+}
+
+impl fmt::Display for OpenError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::TooShort(bytes) => write!(
+                formatter,
+                "a ciphertext of {bytes} bytes, under the {OVERHEAD_BYTES} of an id, a nonce and \
+                 a tag"
+            ),
+            Self::UnknownKey(id) => write!(formatter, "a ciphertext of key id {id}, of no class"),
+            Self::OtherClass { found, expected } => {
+                write!(formatter, "a ciphertext of {found:?}, where {expected:?} was asked for")
+            },
+            Self::TagMismatch => formatter.write_str("a ciphertext whose tag doesn't match"),
+            Self::Empty => formatter.write_str("a ciphertext that opens to nothing"),
+            Self::NotUtf8 => formatter.write_str("a ciphertext that opens to bytes, not UTF-8"),
+        }
+    }
+}
+
+impl std::error::Error for OpenError {}
+
+/// Why [`Cipher::new`] refused its keys: two classes with one key, which would let a ciphertext
+/// whose id was changed to the other class open as it, as the tag doesn't cover the id.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SameKeys(pub KeyId, pub KeyId);
+
+impl fmt::Display for SameKeys {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self(first, second) = self;
+        write!(formatter, "one key for {first:?} and {second:?}, where each class has its own")
+    }
+}
+
+impl std::error::Error for SameKeys {}
+
+/// The key of each class, ready to seal and open. No `Debug`, as it holds the keys.
+pub struct Cipher {
+    sensitive: Aes256Gcm,
+    regular: Aes256Gcm,
+}
+
+impl Cipher {
+    /// A cipher on `keys`, unless two classes share a key. Each key against each after it, once:
+    /// a fixed count of comparisons, from the count of classes. Not in constant time, as the keys
+    /// are compared once, at the start, and nothing outside sees how long that takes.
+    pub fn new(keys: Keys) -> Result<Self, SameKeys> {
+        let Keys { sensitive, regular } = keys;
+        // As many as `KeyId::ALL`, or this fails to compile.
+        let each: [(KeyId, &Key); KeyId::ALL.len()] =
+            [(KeyId::Sensitive, &sensitive), (KeyId::Regular, &regular)];
+        for (index, &(first, key)) in each.iter().enumerate() {
+            for &(second, other) in &each[index + 1..] {
+                if key.0 == other.0 {
+                    return Err(SameKeys(first, second));
+                }
+            }
+        }
+
+        let aead = |key: &Key| Aes256Gcm::new(&key.0.into());
+        Ok(Self { sensitive: aead(&sensitive), regular: aead(&regular) })
+    }
+
+    /// Each class by name, and no wildcard, so that a class added fails to compile here until it
+    /// has a key.
+    const fn aead(&self, id: KeyId) -> &Aes256Gcm {
+        match id {
+            KeyId::Sensitive => &self.sensitive,
+            KeyId::Regular => &self.regular,
+        }
+    }
+
+    /// `plaintext`, empty or not, sealed under `id`'s key and `nonce`, as the crate lays it out.
+    /// `seal` draws the nonce and refuses an empty value, and a test seals what it wouldn't.
+    fn seal_with_nonce(
+        &self,
+        id: KeyId,
+        nonce: &Nonce<Aes256Gcm>,
+        plaintext: &[u8],
+    ) -> Result<Vec<u8>, SealError> {
+        // A slice is at most `isize::MAX` bytes, so this doesn't overflow.
+        let length = plaintext.len() + OVERHEAD_BYTES;
+        let mut bytes = Vec::with_capacity(length);
+        bytes.extend_from_slice(&id.to_bytes());
+        bytes.extend_from_slice(nonce);
+        bytes.extend_from_slice(plaintext);
+        let sealed = &mut bytes[ID_BYTES + NONCE_BYTES..];
+        let tag = self.aead(id).encrypt_inout_detached(nonce, &[], sealed.into());
+        bytes.extend_from_slice(&tag.map_err(|_| SealError::TooLong)?);
+        assert_eq!(bytes.len(), length);
+        Ok(bytes)
+    }
+
+    /// What `ciphertext` sealed, where it is of class `expected`, as [`Open::open`] says. A
+    /// class as a value, so that a test opens each of [`KeyId::ALL`] in a loop.
+    fn open_of(&self, expected: KeyId, ciphertext: &[u8]) -> Result<Vec<u8>, OpenError> {
+        let too_short = OpenError::TooShort(ciphertext.len());
+        let (&id, rest) = ciphertext.split_first_chunk::<ID_BYTES>().ok_or(too_short)?;
+        let (&nonce, rest) = rest.split_first_chunk::<NONCE_BYTES>().ok_or(too_short)?;
+        let (sealed, &tag) = rest.split_last_chunk::<TAG_BYTES>().ok_or(too_short)?;
+        let id = KeyId::from_bytes(id).map_err(OpenError::UnknownKey)?;
+        if id != expected {
+            return Err(OpenError::OtherClass { found: id, expected });
+        }
+
+        let mut plaintext = sealed.to_vec();
+        let (nonce, tag) = (Nonce::<Aes256Gcm>::from(nonce), Tag::<Aes256Gcm>::from(tag));
+        let opened = self.aead(id).decrypt_inout_detached(
+            &nonce,
+            &[],
+            plaintext.as_mut_slice().into(),
+            &tag,
+        );
+        opened.map_err(|_| OpenError::TagMismatch)?;
+        if plaintext.is_empty() {
+            return Err(OpenError::Empty);
+        }
+        Ok(plaintext)
+    }
+}
+
+impl Seal for Cipher {
+    fn seal<C: Class>(&self, plaintext: &[u8]) -> Result<Ciphertext<C>, SealError> {
+        // An id that opening doesn't read back, a class missing from `KeyId::ALL`, would seal
+        // a value that nothing opens.
+        assert_eq!(KeyId::from_bytes(C::ID.to_bytes()), Ok(C::ID));
+        if plaintext.is_empty() {
+            return Err(SealError::Empty);
+        }
+        let nonce = Nonce::<Aes256Gcm>::try_generate().map_err(SealError::NoRandomness)?;
+        let sealed = self.seal_with_nonce(C::ID, &nonce, plaintext)?;
+        Ok(Ciphertext(sealed, PhantomData))
+    }
+}
+
+impl Open for Cipher {
+    fn open<C: Class>(&self, ciphertext: &[u8]) -> Result<Vec<u8>, OpenError> {
+        self.open_of(C::ID, ciphertext)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use aes_gcm::{Aes256Gcm, aead::Nonce};
+
+    use crate::{KeyId, NONCE_BYTES, OVERHEAD_BYTES, Open, OpenError, Sensitive, testing};
+
+    /// A nonce of the test's own, as `seal` draws one that no test can know.
+    fn nonce(byte: u8) -> Nonce<Aes256Gcm> {
+        Nonce::<Aes256Gcm>::from([byte; NONCE_BYTES])
+    }
+
+    /// The bytes of a known value under a known nonce, written out, so that a change to how a value
+    /// is sealed, or to where its parts go, fails here, as rows sealed before it would no longer
+    /// open: `CPF!` under the testing keys' `Sensitive` key and a nonce of twelve `0x07`. The bytes
+    /// after the id and the nonce are what OpenSSL's AES-256-GCM makes of the same, and not only
+    /// what this code made.
+    const KNOWN: [u8; 34] = [
+        0x00, 0x01, 0x07, 0x07, 0x07, 0x07, 0x07, 0x07, 0x07, 0x07, 0x07, 0x07, 0x07, 0x07, 0x66,
+        0xb9, 0x71, 0x82, 0x96, 0x1d, 0x01, 0x18, 0x52, 0xec, 0x4d, 0x9b, 0x1c, 0x5d, 0x6d, 0xb0,
+        0x5a, 0x16, 0x2f, 0xec,
+    ];
+
+    #[test]
+    fn a_known_value_seals_to_known_bytes_and_opens_from_them() {
+        let cipher = testing::cipher();
+
+        let sealed = cipher.seal_with_nonce(KeyId::Sensitive, &nonce(7), b"CPF!").unwrap();
+
+        assert_eq!(sealed, KNOWN);
+        assert_eq!(cipher.open::<Sensitive>(&KNOWN).unwrap(), b"CPF!");
+    }
+
+    /// What `seal` refuses to seal, sealed by hand, is refused on the way out, at the fewest
+    /// bytes that a ciphertext can have. A byte fewer is no ciphertext at all.
+    #[test]
+    fn a_ciphertext_that_opens_to_nothing_is_refused() {
+        let cipher = testing::cipher();
+        for id in KeyId::ALL {
+            let sealed = cipher.seal_with_nonce(id, &nonce(1), &[]).unwrap();
+            assert_eq!(sealed.len(), OVERHEAD_BYTES);
+
+            assert_eq!(cipher.open_of(id, &sealed), Err(OpenError::Empty), "{id:?}");
+            let short = &sealed[..OVERHEAD_BYTES - 1];
+            let refused = cipher.open_of(id, short);
+            assert_eq!(refused, Err(OpenError::TooShort(OVERHEAD_BYTES - 1)));
+        }
+    }
+}

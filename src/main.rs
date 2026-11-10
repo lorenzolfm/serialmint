@@ -11,7 +11,8 @@ mod state;
 mod testing;
 
 use std::{
-    error::Error, net::SocketAddr, num::NonZeroUsize, pin::pin, process::ExitCode, time::Duration,
+    error::Error, net::SocketAddr, num::NonZeroUsize, pin::pin, process::ExitCode, sync::Arc,
+    time::Duration,
 };
 
 use db::{Db, WaitTimeout};
@@ -62,7 +63,8 @@ const _: () = assert!(telemetry::EXPORT_TIMEOUT.as_secs() < FLUSH_MAX.as_secs())
 /// at `error`, and the process exits with 1.
 #[tokio::main]
 async fn main() -> Result<ExitCode, Box<dyn Error>> {
-    let Settings { grpc_socket, rest_socket, database_url, telemetry } = Settings::read()?;
+    let Settings { grpc_socket, rest_socket, database_url, cipher, telemetry } = Settings::read()?;
+    let cipher = Arc::new(cipher);
 
     // `Db::build` reaches no server, so a database that is down fails each request and not the
     // start, and what it refuses is the setting. Its error never holds the URL, which can hold a
@@ -71,7 +73,7 @@ async fn main() -> Result<ExitCode, Box<dyn Error>> {
         .map_err(|error| format!("DATABASE_URL: {error}"))?;
 
     let telemetry = telemetry::init(telemetry)?;
-    let (code, flush) = match serve(AppState { db }, grpc_socket, rest_socket).await {
+    let (code, flush) = match serve(AppState { db, cipher }, grpc_socket, rest_socket).await {
         Ok(signalled) => (ExitCode::SUCCESS, SHUTDOWN_MAX.saturating_sub(signalled.elapsed())),
         Err(error) => {
             tracing::error!(%error, "stopped");

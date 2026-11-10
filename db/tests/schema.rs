@@ -5,14 +5,15 @@
 use db::testing::Database;
 use tokio_postgres::{Client, NoTls, error::SqlState};
 
-/// What each statement starts from: one row of each table.
+/// What each statement starts from: one row of each table. Its secret is in the shape of a
+/// ciphertext of class Sensitive, id 1, with nothing that a key sealed.
 const FIXTURES: &str = "
     INSERT INTO samples (
       public_id, created_at, non_empty_text, non_empty_bytea, pos_smallint, pos_int, pos_bigint,
-      non_neg_smallint, non_neg_int, non_neg_bigint, tautology, uuidv7
+      non_neg_smallint, non_neg_int, non_neg_bigint, tautology, uuidv7, secret
     ) VALUES (
       '01a1bb07-9a00-7e5f-8a6b-000000000001', '2026-11-08 12:00:00+00', 'a', '\\x00', 1, 1, 1, 0,
-      0, 0, TRUE, '0190a1b2-c3d4-7e5f-8a6b-7c8d9e0f1a2b'
+      0, 0, TRUE, '0190a1b2-c3d4-7e5f-8a6b-7c8d9e0f1a2b', decode(rpad('0001', 62, '0'), 'hex')
     )";
 
 /// Each with what it breaks, and the SQLSTATE of that rule.
@@ -25,6 +26,23 @@ const REFUSALS: &[(&str, &str, SqlState)] = &[
     (
         "a sample with no bytes",
         "UPDATE samples SET non_empty_bytea = ''",
+        SqlState::CHECK_VIOLATION,
+    ),
+    ("a sample with no secret", "UPDATE samples SET secret = ''", SqlState::CHECK_VIOLATION),
+    (
+        "a sample's secret no longer than an id, a nonce and a tag",
+        "UPDATE samples SET secret = decode(rpad('0001', 60, '0'), 'hex')",
+        SqlState::CHECK_VIOLATION,
+    ),
+    // Long enough to be a ciphertext, so that only the first byte refuses it.
+    (
+        "a sample's secret in the clear",
+        "UPDATE samples SET secret = convert_to('123.456.789-09, of someone in São Paulo', 'UTF8')",
+        SqlState::CHECK_VIOLATION,
+    ),
+    (
+        "a sample's secret of a class other than Sensitive",
+        "UPDATE samples SET secret = decode(rpad('0002', 62, '0'), 'hex')",
         SqlState::CHECK_VIOLATION,
     ),
     (
@@ -73,10 +91,11 @@ const REFUSALS: &[(&str, &str, SqlState)] = &[
         "a sample whose id is written by hand",
         "INSERT INTO samples (
            id, public_id, created_at, non_empty_text, non_empty_bytea, pos_smallint, pos_int,
-           pos_bigint, non_neg_smallint, non_neg_int, non_neg_bigint, tautology, uuidv7
+           pos_bigint, non_neg_smallint, non_neg_int, non_neg_bigint, tautology, uuidv7, secret
          ) VALUES (
            2, '01a1bb07-9a00-7e5f-8a6b-000000000002', '2026-11-08 12:00:00+00', 'a', '\\x00', 1, 1,
-           1, 0, 0, 0, TRUE, '0190a1b2-c3d4-7e5f-8a6b-7c8d9e0f1a2b'
+           1, 0, 0, 0, TRUE, '0190a1b2-c3d4-7e5f-8a6b-7c8d9e0f1a2b',
+           decode(rpad('0001', 62, '0'), 'hex')
          )",
         SqlState::GENERATED_ALWAYS,
     ),
@@ -89,10 +108,11 @@ const REFUSALS: &[(&str, &str, SqlState)] = &[
         "a second sample with the first's public_id",
         "INSERT INTO samples (
            public_id, created_at, non_empty_text, non_empty_bytea, pos_smallint, pos_int,
-           pos_bigint, non_neg_smallint, non_neg_int, non_neg_bigint, tautology, uuidv7
+           pos_bigint, non_neg_smallint, non_neg_int, non_neg_bigint, tautology, uuidv7, secret
          ) VALUES (
            '01a1bb07-9a00-7e5f-8a6b-000000000001', '2026-11-08 12:00:00+00', 'a', '\\x00', 1, 1,
-           1, 0, 0, 0, TRUE, '0190a1b2-c3d4-7e5f-8a6b-7c8d9e0f1a2b'
+           1, 0, 0, 0, TRUE, '0190a1b2-c3d4-7e5f-8a6b-7c8d9e0f1a2b',
+           decode(rpad('0001', 62, '0'), 'hex')
          )",
         SqlState::UNIQUE_VIOLATION,
     ),
@@ -108,6 +128,7 @@ const REFUSALS: &[(&str, &str, SqlState)] = &[
 const NOT_NULL_COLUMNS: &[&str] = &[
     "public_id",
     "created_at",
+    "secret",
     "non_empty_text",
     "non_empty_bytea",
     "pos_smallint",

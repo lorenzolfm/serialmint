@@ -2,18 +2,18 @@
 
 use db::{
     Page,
-    queries::samples::{NewSample, Sample},
-    types::Uuidv7,
+    queries::samples::NewSample,
+    types::{NonEmptyText, Uuidv7},
 };
 use scaffold::features::{
     self,
-    samples::{ArchiveOutcome, PageSize},
+    samples::{ArchiveOutcome, PageSize, Sample},
 };
 use time::OffsetDateTime;
 use tonic::{Request, Response, Status};
 
 use crate::{
-    failure::SampleRefusal,
+    failure::{self, SampleFailure, SampleRefusal},
     grpc,
     parse::parse,
     proto::{
@@ -43,6 +43,18 @@ impl From<SampleRefusal> for Status {
     }
 }
 
+/// The database's failure as its status says, and the server's own, a secret that didn't seal or
+/// open, as `INTERNAL`, which says no more.
+fn failure_status(error: &features::samples::Error) -> Status {
+    match SampleFailure::of(error) {
+        SampleFailure::Db(error) => grpc::db_status(error),
+        SampleFailure::Internal => {
+            tracing::error!(%error, "a sample failed");
+            Status::internal(failure::INTERNAL)
+        },
+    }
+}
+
 #[tonic::async_trait]
 impl Samples for SamplesService {
     async fn create_sample(
@@ -50,11 +62,12 @@ impl Samples for SamplesService {
         request: Request<proto::CreateSampleRequest>,
     ) -> Result<Response<proto::SampleResponse>, Status> {
         // First, as past this there is no way to hold a value that breaks a rule.
-        let sample = parse_request(request.into_inner())?;
+        let (sample, secret) = parse_request(request.into_inner())?;
 
-        match features::samples::create(&self.state.db, sample).await {
+        let cipher = self.state.cipher.as_ref();
+        match features::samples::create(&self.state.db, cipher, sample, secret).await {
             Ok(sample) => Ok(Response::new(sample_response(sample))),
-            Err(error) => Err(grpc::db_status(&error)),
+            Err(error) => Err(failure_status(&error)),
         }
     }
 
@@ -65,10 +78,10 @@ impl Samples for SamplesService {
         let proto::GetSampleRequest { public_id } = request.into_inner();
         let public_id = parse!(public_id)?;
 
-        match features::samples::get(&self.state.db, public_id).await {
+        match features::samples::get(&self.state.db, self.state.cipher.as_ref(), public_id).await {
             Ok(Some(sample)) => Ok(Response::new(sample_response(sample))),
             Ok(None) => Err(SampleRefusal::NotFound.into()),
-            Err(error) => Err(grpc::db_status(&error)),
+            Err(error) => Err(failure_status(&error)),
         }
     }
 
@@ -84,9 +97,10 @@ impl Samples for SamplesService {
         let page_size = page_size.unwrap_or(PageSize::MAX);
         let after = parse!(after)?;
 
-        match features::samples::list(&self.state.db, after, page_size).await {
+        let cipher = self.state.cipher.as_ref();
+        match features::samples::list(&self.state.db, cipher, after, page_size).await {
             Ok(page) => Ok(Response::new(page_response(page))),
-            Err(error) => Err(grpc::db_status(&error)),
+            Err(error) => Err(failure_status(&error)),
         }
     }
 
@@ -97,17 +111,18 @@ impl Samples for SamplesService {
         let proto::ArchiveSampleRequest { public_id } = request.into_inner();
         let public_id = parse!(public_id)?;
 
-        match features::samples::archive(&self.state.db, public_id).await {
+        let cipher = self.state.cipher.as_ref();
+        match features::samples::archive(&self.state.db, cipher, public_id).await {
             Ok(ArchiveOutcome::Archived(sample)) => Ok(Response::new(sample_response(sample))),
             Ok(ArchiveOutcome::NotFound) => Err(SampleRefusal::NotFound.into()),
             Ok(ArchiveOutcome::AlreadyArchived) => Err(SampleRefusal::ArchivedAlready.into()),
-            Err(error) => Err(grpc::db_status(&error)),
+            Err(error) => Err(failure_status(&error)),
         }
     }
 }
 
 /// Each field in the order of the message, so a request with more than one wrong names the first.
-fn parse_request(request: proto::CreateSampleRequest) -> Result<NewSample, Status> {
+fn parse_request(request: proto::CreateSampleRequest) -> Result<(NewSample, NonEmptyText), Status> {
     // Each field by name, so that one added to the message fails to compile here until it's parsed.
     let proto::CreateSampleRequest {
         non_empty_text,
@@ -120,9 +135,10 @@ fn parse_request(request: proto::CreateSampleRequest) -> Result<NewSample, Statu
         non_neg_bigint,
         tautology,
         uuidv7,
+        secret,
     } = request;
 
-    Ok(NewSample {
+    let sample = NewSample {
         non_empty_text: parse!(non_empty_text)?,
         non_empty_bytea: parse!(non_empty_bytea)?,
         pos_smallint: parse!(pos_smallint)?,
@@ -133,7 +149,8 @@ fn parse_request(request: proto::CreateSampleRequest) -> Result<NewSample, Statu
         non_neg_bigint: parse!(non_neg_bigint)?,
         tautology: parse!(tautology)?,
         uuidv7: parse!(uuidv7)?,
-    })
+    };
+    Ok((sample, parse!(secret)?))
 }
 
 /// As Postgres prints it, hyphenated and in lowercase, whatever form the client sent.
@@ -154,6 +171,7 @@ fn sample_response(sample: Sample) -> proto::SampleResponse {
         public_id,
         created_at,
         archived_at,
+        secret,
         values:
             NewSample {
                 non_empty_text,
@@ -183,6 +201,7 @@ fn sample_response(sample: Sample) -> proto::SampleResponse {
         uuidv7: uuid_text(uuidv7),
         created_at: Some(timestamp(created_at)),
         archived_at: archived_at.map(timestamp),
+        secret: secret.into_string(),
     }
 }
 
@@ -196,6 +215,7 @@ fn page_response(page: Page<Sample>) -> proto::ListSamplesResponse {
 
 #[cfg(test)]
 mod tests {
+    use seal::Open;
     use std::cell::Cell;
 
     use proptest::{
@@ -218,6 +238,9 @@ mod tests {
     /// A version 7 uuid of RFC 9562's variant, the one the rule takes.
     const V7: &str = "0190a1b2-c3d4-7e5f-8a6b-7c8d9e0f1a2b";
 
+    /// What each sample's secret is, unless a test says otherwise.
+    const SECRET: &str = "123.456.789-09";
+
     /// A version 7 uuid of RFC 9562's variant, in the one form that Postgres prints.
     fn is_printed_v7(text: &str) -> bool {
         uuid::Uuid::try_parse(text).is_ok_and(|uuid| {
@@ -239,26 +262,40 @@ mod tests {
             non_neg_bigint: i64::MAX,
             tautology: true,
             uuidv7: V7.to_owned(),
+            secret: SECRET.to_owned(),
         }
     }
 
     /// The rows of `samples`, in the order they were stored, each as its public id, the text of
-    /// its columns' base types and each time in microseconds since 1970, through a client that
-    /// looks at the database from outside the server.
+    /// its columns' base types, each time in microseconds since 1970, and its secret opened under
+    /// the testing keys, which the servers have, through a client that looks at the database from
+    /// outside the server.
     async fn stored(client: &Client) -> Result<Vec<proto::SampleResponse>, tokio_postgres::Error> {
         let select = "SELECT public_id::text, non_empty_text::text, non_empty_bytea::bytea,
                              pos_smallint::smallint, pos_int::integer, pos_bigint::bigint,
                              non_neg_smallint::smallint,
                              non_neg_int::integer, non_neg_bigint::bigint, tautology::boolean,
                              uuidv7::text, (extract(epoch FROM created_at) * 1000000)::bigint,
-                             (extract(epoch FROM archived_at) * 1000000)::bigint
+                             (extract(epoch FROM archived_at) * 1000000)::bigint,
+                             secret::bytea
                       FROM samples ORDER BY id";
         let rows = client.query(select, &[]).await?;
-        rows.iter().map(sample).collect()
+        rows.iter()
+            .map(|row| {
+                let sealed: Vec<u8> = row.try_get(13)?;
+                sample(
+                    row,
+                    seal::testing::cipher()
+                        .open_text::<db::queries::samples::SecretClass>(&sealed)
+                        .unwrap(),
+                )
+            })
+            .collect()
     }
 
-    /// A row of the columns that [`stored`] and [`STORE_TAKES`] select, as the message.
-    fn sample(row: &Row) -> Result<proto::SampleResponse, tokio_postgres::Error> {
+    /// A row of the columns that [`stored`] and [`STORE_TAKES`] select, as the message, with the
+    /// secret that the one opened, or the other read as text.
+    fn sample(row: &Row, secret: String) -> Result<proto::SampleResponse, tokio_postgres::Error> {
         Ok(proto::SampleResponse {
             public_id: row.try_get(0)?,
             non_empty_text: row.try_get(1)?,
@@ -273,6 +310,7 @@ mod tests {
             uuidv7: row.try_get(10)?,
             created_at: row.try_get::<_, Option<i64>>(11)?.map(timestamp),
             archived_at: row.try_get::<_, Option<i64>>(12)?.map(timestamp),
+            secret,
         })
     }
 
@@ -313,9 +351,31 @@ mod tests {
             uuidv7: V7.to_owned(),
             created_at: row.created_at,
             archived_at: None,
+            secret: SECRET.to_owned(),
         };
         assert_eq!(sample, expected);
         assert_eq!(stored, [expected]);
+    }
+
+    /// The secret reads back as it was written, and the row, as a client of the database reads it
+    /// from outside the service, holds it sealed and never as text.
+    #[tokio::test]
+    async fn stores_the_secret_sealed_and_gives_it_back_opened() {
+        let served = Served::start().await.unwrap();
+        let mut client = client(&served).await.unwrap();
+
+        let created = client.create_sample(taken()).await.unwrap().into_inner();
+        let got = client.get_sample(get(&created.public_id)).await.unwrap().into_inner();
+
+        assert_eq!((created.secret.as_str(), got.secret.as_str()), (SECRET, SECRET));
+        let look = served.look().await.unwrap();
+        let select = "SELECT secret::bytea, to_jsonb(samples)::text FROM samples";
+        let row = look.query_one(select, &[]).await.unwrap();
+        let (sealed, row): (Vec<u8>, String) = (row.get(0), row.get(1));
+        let plaintext = SECRET.as_bytes();
+        assert!(!sealed.windows(plaintext.len()).any(|window| window == plaintext), "{sealed:?}");
+        assert!(!row.contains(SECRET), "{row}");
+        assert_eq!(sealed.len(), seal::OVERHEAD_BYTES + plaintext.len());
     }
 
     /// Each sample is a row of its own, and its response names that row's public id and no other's.
@@ -375,6 +435,8 @@ mod tests {
             (|r| r.non_neg_int = -1, "non_neg_int is negative"),
             (|r| r.non_neg_bigint = -1, "non_neg_bigint is negative"),
             (|r| r.tautology = false, "tautology is not true"),
+            (|r| r.secret = String::new(), "secret is empty"),
+            (|r| r.secret = "a\0b".to_owned(), "secret holds a NUL character"),
             (|r| r.uuidv7 = String::new(), "uuidv7 is not a uuid"),
             (|r| r.uuidv7 = "0190a1b2-c3d4-7e5f-8a6b".to_owned(), "uuidv7 is not a uuid"),
             (
@@ -424,9 +486,10 @@ mod tests {
     const CASES: u32 = 256;
 
     /// The values of a request, each cast from the type the wire sends it as, through the base type
-    /// to the domain, and back to the base type, as [`sample`] reads it. The public id and the
-    /// times are the server's to make, so they're empty here, and a case compares them with the
-    /// row's.
+    /// to the domain, and back to the base type, as [`sample`] reads it. The secret is stored
+    /// sealed and not in its domain, so its cast is of the rule that it is parsed by,
+    /// `non_empty_text`'s. The public id and the times are the server's to make, so they're empty
+    /// here, and a case compares them with the row's.
     const STORE_TAKES: &str = "SELECT ''::text, $1::text::non_empty_text::text,
                                       $2::bytea::non_empty_bytea::bytea,
                                       $3::integer::smallint::pos_smallint::smallint,
@@ -437,7 +500,8 @@ mod tests {
                                       $8::bigint::non_neg_bigint::bigint,
                                       $9::boolean::tautology::boolean,
                                       $10::text::uuid::uuidv7::text,
-                                      NULL::bigint, NULL::bigint";
+                                      NULL::bigint, NULL::bigint,
+                                      $11::text::non_empty_text::text";
 
     /// What Postgres makes of `request`'s values with no Rust type in the way: the row it would
     /// store, or `None` for a refusal that a rule or a base type is about. Any other error says
@@ -460,11 +524,12 @@ mod tests {
                     &request.non_neg_bigint,
                     &request.tautology,
                     &request.uuidv7,
+                    &request.secret,
                 ],
             )
             .await;
         match row {
-            Ok(row) => sample(&row).map(Some),
+            Ok(row) => sample(&row, row.try_get(13)?).map(Some),
             Err(error) => match error.code() {
                 // A domain's `CHECK`; a NUL, which text can't hold; an int32 that a smallint
                 // can't; and text that isn't a uuid.
@@ -479,7 +544,7 @@ mod tests {
         }
     }
 
-    /// Mostly what a rule takes, so that about one request in five has every field taken, and the
+    /// Mostly what a rule takes, so that about one request in nine has every field taken, and the
     /// rest one or more fields that a rule refuses, at its edges.
     fn text() -> impl Strategy<Value = String> {
         let character = any::<char>().prop_filter("a NUL is a case of its own", |c| *c != '\0');
@@ -540,7 +605,7 @@ mod tests {
 
     fn request() -> impl Strategy<Value = CreateSampleRequest> {
         let first = (text(), bytes(), smallint(1), int(1), bigint(1));
-        let second = (smallint(0), int(0), bigint(0), tautology(), uuid());
+        let second = (smallint(0), int(0), bigint(0), tautology(), uuid(), text());
         (first, second).prop_map(|(first, second)| CreateSampleRequest {
             non_empty_text: first.0,
             non_empty_bytea: first.1,
@@ -552,6 +617,7 @@ mod tests {
             non_neg_bigint: second.2,
             tautology: second.3,
             uuidv7: second.4,
+            secret: second.5,
         })
     }
 

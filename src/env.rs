@@ -35,6 +35,7 @@ use std::{
     str::FromStr,
 };
 
+use seal::{Cipher, KeyId, Keys, SameKeys};
 use telemetry::{
     Endpoint, Endpoints, Filter, Headers, Logs, LogsExporter, Protocol, ResourceAttributes,
 };
@@ -60,6 +61,10 @@ pub(crate) struct Settings {
     pub(crate) rest_socket: SocketAddr,
     /// `DATABASE_URL`, which can hold a password.
     pub(crate) database_url: Secret<String>,
+    /// `CIPHER_KEY_SENSITIVE` and `CIPHER_KEY_REGULAR`, a key for each class of data, each its
+    /// own, ready to seal and open. Nothing prints one, as neither a key nor the cipher has
+    /// `Debug` or `Display`.
+    pub(crate) cipher: Cipher,
     /// `RUST_LOG`, `SERVICE_VERSION` and the spec's `OTEL_*`, with the binary's crate name as
     /// `service.name`, so that a copy under a new name reports under it.
     pub(crate) telemetry: telemetry::Settings,
@@ -84,6 +89,13 @@ impl Settings {
             grpc_socket: sources.parse("GRPC_SOCKET")?,
             rest_socket: sources.parse("REST_SOCKET")?,
             database_url: sources.secret("DATABASE_URL")?,
+            cipher: Cipher::new(Keys {
+                sensitive: sources.secret(key_setting(KeyId::Sensitive))?.into_exposed(),
+                regular: sources.secret(key_setting(KeyId::Regular))?.into_exposed(),
+            })
+            .map_err(|error @ SameKeys(first, second)| {
+                format!("{}, {}: {error}", key_setting(first), key_setting(second))
+            })?,
             telemetry: telemetry::Settings {
                 service_name: env!("CARGO_PKG_NAME").to_owned(),
                 // Not stamped at compile time, as a stamp would rebuild the package on every
@@ -108,6 +120,15 @@ impl Settings {
         }
         sources.finish()?;
         Ok(settings)
+    }
+}
+
+/// The setting that holds `id`'s key. Each class by name, and no wildcard, so that a class added
+/// fails to compile here until it has a setting.
+const fn key_setting(id: KeyId) -> &'static str {
+    match id {
+        KeyId::Sensitive => "CIPHER_KEY_SENSITIVE",
+        KeyId::Regular => "CIPHER_KEY_REGULAR",
     }
 }
 
