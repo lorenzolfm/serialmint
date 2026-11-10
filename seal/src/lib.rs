@@ -109,7 +109,7 @@ impl<C: Class> Ciphertext<C> {
 }
 
 /// Why a value wasn't sealed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, PartialEq)]
 pub enum SealError {
     /// There was nothing to seal.
     Empty,
@@ -132,7 +132,7 @@ impl fmt::Display for SealError {
 impl std::error::Error for SealError {}
 
 /// Why a ciphertext didn't open. None holds what it sealed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum OpenError {
     /// Fewer bytes than an id, a nonce and a tag, so no ciphertext at all.
     TooShort(usize),
@@ -171,7 +171,7 @@ impl std::error::Error for OpenError {}
 
 /// Why [`Cipher::new`] refused its keys: two classes with one key, which would let a ciphertext
 /// whose id was changed to the other class open as it, as the tag doesn't cover the id.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, PartialEq)]
 pub struct SameKeys(pub KeyId, pub KeyId);
 
 impl fmt::Display for SameKeys {

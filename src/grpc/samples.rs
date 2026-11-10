@@ -828,7 +828,7 @@ mod tests {
     const SAMPLES: usize = 3;
 
     /// Why Postgres refuses text as a public id.
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    #[derive(Debug, Clone, Copy)]
     enum Refusal {
         NoUuid,
         NotV7,

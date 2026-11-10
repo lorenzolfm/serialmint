@@ -25,7 +25,7 @@ use crate::schema::sql_types;
 ///
 /// let _ = samples::tautology.eq(true);
 /// ```
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, AsExpression, FromSqlRow)]
+#[derive(Debug, Clone, Copy, PartialEq, AsExpression, FromSqlRow)]
 #[diesel(sql_type = sql_types::Tautology)]
 pub struct Tautology;
 
@@ -39,7 +39,7 @@ impl Deref for Tautology {
 }
 
 /// Why a `bool` isn't a [`Tautology`]: it is `false`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, PartialEq)]
 pub struct NotTrue;
 
 impl fmt::Display for NotTrue {

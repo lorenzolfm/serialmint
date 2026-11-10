@@ -13,7 +13,7 @@ use http::{HeaderMap, HeaderName, HeaderValue, Uri, uri::Scheme};
 /// `OTEL_EXPORTER_OTLP_PROTOCOL`: the one protocol that the exporter speaks, OTLP over HTTP with
 /// protobuf, the spec's default for an SDK, and the one transport that Loki, Tempo and Mimir all
 /// take.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Debug, Default, PartialEq)]
 pub enum Protocol {
     #[default]
     HttpProtobuf,
@@ -32,7 +32,7 @@ impl FromStr for Protocol {
 
 /// `OTEL_LOGS_EXPORTER`: whether logs go over OTLP, or stay on stdout alone, as for a deployment
 /// that collects stdout and would otherwise store each line twice.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Debug, Default, PartialEq)]
 pub enum LogsExporter {
     #[default]
     Otlp,
@@ -53,7 +53,7 @@ impl FromStr for LogsExporter {
 
 /// Why a setting's text isn't its type. Its text never holds the value, as a header's can be a
 /// secret, so a caller names the value where it may.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, PartialEq)]
 pub struct SettingError(&'static str);
 
 impl Display for SettingError {
@@ -67,7 +67,7 @@ impl std::error::Error for SettingError {}
 /// Where an OTLP receiver listens: an `http` URL, with a host and maybe a path. Not `https`, as
 /// the exporter has no TLS, so it would fail every export. Nothing in front of the host, as a
 /// credential there would be printed where an endpoint is: it goes in the headers.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(PartialEq)]
 pub struct Endpoint(Uri);
 
 impl Endpoint {
@@ -123,7 +123,7 @@ impl Debug for Endpoint {
 /// Whether logs go over OTLP, and to which endpoint of their own if any, as `OTEL_LOGS_EXPORTER`
 /// and `OTEL_EXPORTER_OTLP_LOGS_ENDPOINT` say together. Off has no endpoint, as one that is set
 /// while logs are off would go unused and say nothing.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq)]
 pub enum Logs {
     /// Over OTLP, to their own endpoint, or under the endpoint of all signals where it is `None`.
     Otlp(Option<Endpoint>),
@@ -135,7 +135,7 @@ pub enum Logs {
 /// of all signals, and one with neither isn't exported, where the spec would send it to
 /// `localhost:4318`: so the process runs with no receiver until one is named. Logs that are off go
 /// nowhere, whatever the endpoint of all signals.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Debug, Default, PartialEq)]
 pub struct Endpoints {
     pub(crate) traces: Option<Endpoint>,
     pub(crate) logs: Option<Endpoint>,
@@ -167,7 +167,7 @@ impl Endpoints {
 /// `OTEL_EXPORTER_OTLP_HEADERS`: what each export request carries, such as a token. Its values are
 /// secret, so each is marked sensitive, its `Debug` names the headers and not what they hold, and
 /// an error names the entry by its place.
-#[derive(Clone, Default, PartialEq, Eq)]
+#[derive(Default)]
 pub struct Headers(HeaderMap);
 
 impl Headers {
@@ -210,7 +210,7 @@ const OWN_ATTRIBUTES: [&str; 3] = ["service.name", "service.version", "service.i
 
 /// `OTEL_RESOURCE_ATTRIBUTES`: what the resource of every signal carries besides what the process
 /// names itself, such as `service.namespace` and `deployment.environment.name`.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Debug, Default)]
 pub struct ResourceAttributes(BTreeMap<String, String>);
 
 impl ResourceAttributes {

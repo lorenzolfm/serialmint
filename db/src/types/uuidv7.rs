@@ -30,7 +30,7 @@ use crate::{TxnAt, schema::sql_types};
 /// ```compile_fail,E0423
 /// let _ = db::types::Uuidv7(uuid::Uuid::nil());
 /// ```
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, AsExpression, FromSqlRow)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, AsExpression, FromSqlRow)]
 #[diesel(sql_type = sql_types::Uuidv7)]
 pub struct Uuidv7(Uuid);
 
@@ -67,7 +67,7 @@ impl Uuidv7 {
 
 /// Why a uuid isn't a [`Uuidv7`]: its version isn't 7, or its variant isn't RFC 9562's, which is
 /// the one that gives the version a meaning.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, PartialEq)]
 pub struct NotUuidv7;
 
 impl fmt::Display for NotUuidv7 {

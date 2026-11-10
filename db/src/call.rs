@@ -31,7 +31,7 @@ use crate::{error::Refusal, metrics::Metrics};
 // `pub` in a module that is the crate's own, as the sealed `Runnable` gives it, and so names it.
 /// The kind of a statement, which its telemetry is named by. A session runs no other, so the
 /// series of `db.operation.name` are these four.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy)]
 pub enum Operation {
     Select,
     Insert,
@@ -54,7 +54,7 @@ impl Operation {
 /// How a statement failed, as its `error.type` names it, so that the label has these values and no
 /// others: Postgres's name of each refusal that diesel tells apart, diesel's own failures in
 /// writing the statement or in reading its rows, and a count outside what the method takes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy)]
 pub(crate) enum ErrorType {
     UniqueViolation,
     ForeignKeyViolation,
@@ -145,7 +145,7 @@ impl ErrorType {
 }
 
 /// A statement, as a method of [`crate::Run`] was called for it.
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy)]
 pub(crate) struct Call {
     operation: Operation,
     site: &'static Location<'static>,

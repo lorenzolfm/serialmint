@@ -31,7 +31,7 @@ use opentelemetry_proto::tonic::{
 use tokio::net::TcpListener;
 
 /// One request that the receiver took.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Export {
     pub path: String,
     pub headers: HeaderMap,

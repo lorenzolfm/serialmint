@@ -28,7 +28,7 @@ use crate::schema::sql_types;
 /// ```compile_fail,E0423
 /// let _ = db::types::NonEmptyBytea(Vec::new());
 /// ```
-#[derive(Debug, Clone, PartialEq, Eq, Hash, AsExpression, FromSqlRow)]
+#[derive(Debug, Clone, PartialEq, AsExpression, FromSqlRow)]
 #[diesel(sql_type = sql_types::NonEmptyBytea)]
 pub struct NonEmptyBytea(Vec<u8>);
 
@@ -48,7 +48,7 @@ impl NonEmptyBytea {
 }
 
 /// Why bytes aren't a [`NonEmptyBytea`]: there are none.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, PartialEq)]
 pub struct NonEmptyByteaError;
 
 impl fmt::Display for NonEmptyByteaError {
@@ -107,7 +107,7 @@ impl FromSql<sql_types::NonEmptyBytea, Pg> for NonEmptyBytea {
 /// ```compile_fail,E0423
 /// let _ = db::types::SealedBytea(Vec::new());
 /// ```
-#[derive(Debug, Clone, PartialEq, Eq, Hash, AsExpression, FromSqlRow)]
+#[derive(Debug, Clone, PartialEq, AsExpression, FromSqlRow)]
 #[diesel(sql_type = sql_types::SealedBytea)]
 pub struct SealedBytea(Vec<u8>);
 
@@ -138,7 +138,7 @@ impl SealedBytea {
 }
 
 /// Why bytes aren't a [`SealedBytea`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, PartialEq)]
 pub enum SealedByteaError {
     /// This many bytes, no more than an id, a nonce and a tag, so with nothing sealed.
     TooShort(usize),

@@ -36,9 +36,7 @@ macro_rules! diesel_ids {
     ($($id:ident),+ $(,)?) => {
         $(
             #[doc = concat!("The id of a row that the database gave, as `", stringify!($id), "`.")]
-            #[derive(
-                Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, AsExpression, FromSqlRow,
-            )]
+            #[derive(Debug, Clone, Copy, AsExpression, FromSqlRow)]
             #[diesel(sql_type = Integer)]
             pub struct $id(i32);
 

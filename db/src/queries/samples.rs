@@ -56,7 +56,7 @@ pub type SecretClass = seal::Sensitive;
 
 /// A sample as a caller writes it: a value of each domain, and neither id nor time, as the database
 /// gives the one and [`create`] makes the rest. `Selectable` so that [`Sample`] embeds it.
-#[derive(Debug, Clone, PartialEq, Eq, Queryable, Selectable)]
+#[derive(Debug, Clone, PartialEq, Queryable, Selectable)]
 #[diesel(table_name = samples, check_for_backend(diesel::pg::Pg))]
 pub struct NewSample {
     pub non_empty_text: NonEmptyText,
@@ -77,7 +77,7 @@ pub struct NewSample {
 ///
 /// Every column but the id, as each caller shows a whole sample. Which fields a caller reads is
 /// what `as_select()` can't check, as `queries` says.
-#[derive(Debug, Clone, PartialEq, Eq, Queryable, Selectable)]
+#[derive(Debug, Clone, PartialEq, Queryable, Selectable)]
 #[diesel(table_name = samples, check_for_backend(diesel::pg::Pg))]
 pub struct Sample {
     pub public_id: Uuidv7,
@@ -180,7 +180,7 @@ pub async fn list_after_public_id(
 
 /// What archiving a sample reads first: the row's id, to archive it by, and whether it is archived
 /// already. Only a row makes one, as only a row makes a [`SampleId`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Queryable, Selectable)]
+#[derive(Queryable, Selectable)]
 #[diesel(table_name = samples, check_for_backend(diesel::pg::Pg))]
 pub struct ArchiveTarget {
     pub id: SampleId,

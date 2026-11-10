@@ -21,7 +21,7 @@ pub(crate) const ID_BYTES: usize = 2;
 /// class is 0, so that bytes of zeros name no key. Each is under 256, so a ciphertext starts with a
 /// NUL, which no text does: `db`'s `sealed_bytea` domain refuses a value that doesn't, as one
 /// written in the clear.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 #[repr(u16)]
 pub enum KeyId {
     /// Data that identifies a person, such as a CPF.
@@ -58,11 +58,9 @@ pub trait Class: sealed::Sealed {
 }
 
 /// [`KeyId::Sensitive`] as a type. No value has it, as it is only ever a type's parameter.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Sensitive {}
 
 /// [`KeyId::Regular`] as a type. No value has it, as it is only ever a type's parameter.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Regular {}
 
 impl Class for Sensitive {
@@ -104,7 +102,7 @@ mod sealed {
 pub struct Key(pub(crate) [u8; KEY_BYTES]);
 
 /// Why text isn't a [`Key`]. Neither case holds the text, which may be most of a key.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, PartialEq)]
 pub enum KeyError {
     /// Not base64 of the standard alphabet, padded.
     NotBase64,

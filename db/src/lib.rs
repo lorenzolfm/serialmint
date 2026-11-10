@@ -83,7 +83,7 @@ const SESSION: &str = "SET SESSION statement_timeout = '5s'; \
 
 /// How long each step of taking a connection may wait, as [`Db::build`] says. Not zero, as no
 /// connection can be made in no time.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, PartialEq)]
 pub struct WaitTimeout(Duration);
 
 impl WaitTimeout {

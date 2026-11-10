@@ -123,7 +123,7 @@ impl Recorded {
 }
 
 /// An event as its name and its attributes.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 struct Event {
     name: String,
     attributes: Vec<KeyValue>,

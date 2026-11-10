@@ -133,7 +133,7 @@ const fn key_setting(id: KeyId) -> &'static str {
 }
 
 /// One of the two files, which an error names by its path in the working directory.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum SettingsFile {
     /// `.env`, which git tracks.
     Base,
@@ -159,7 +159,7 @@ impl Display for SettingsFile {
 /// A key's value in the files, and the file it came from, which an error names. Not `Debug` but in
 /// tests, as the value can be a password, and no error prints one. Made only by `layer`, which
 /// knows which file each map came from.
-#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
+#[cfg_attr(test, derive(Debug, PartialEq))]
 struct Entry {
     value: String,
     file: SettingsFile,

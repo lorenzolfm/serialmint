@@ -105,7 +105,6 @@ impl Error {
 
 /// A failure to serialize, SQLSTATE 40001, and no other error. The field is this module's, so
 /// [`Error::serialization_failure`] is the only way to one.
-#[derive(Debug)]
 pub(crate) struct SerializationFailure(Error);
 
 impl SerializationFailure {
@@ -116,7 +115,7 @@ impl SerializationFailure {
 
 /// How many rows a statement came to, as far as [`crate::Run`] read them. A read stops one row past
 /// the most that its method takes, so it can tell only that there were more than that.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Found {
     /// This many, all of them.
     Exactly(usize),

@@ -112,7 +112,6 @@ async fn healthz() -> StatusCode {
 }
 
 /// A response other than the one asked for: its status, and a message for the client.
-#[derive(Debug)]
 pub(crate) struct Refusal {
     status: StatusCode,
     message: String,

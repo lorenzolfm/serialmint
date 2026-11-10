@@ -43,9 +43,7 @@ use crate::{
 ///
 /// In UTC and in whole microseconds, as that is what a `timestamptz` holds. So a row written with
 /// it reads back as equal to it, and a filter on it finds that row.
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, diesel::expression::AsExpression,
-)]
+#[derive(Debug, Clone, Copy, PartialEq, diesel::expression::AsExpression)]
 #[diesel(sql_type = Timestamptz)]
 pub struct TxnAt(OffsetDateTime);
 
@@ -977,7 +975,7 @@ where
 /// The rows of one page, from [`Run::load_page`]: at most the `n` it asked for, and whether the
 /// query matched more past them. Only `load_page` makes one, and [`Page::try_map`] one of as many
 /// rows from it, so a page with more after it always holds its `n` rows, and at least one.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Page<Row> {
     rows: Vec<Row>,
     more: bool,

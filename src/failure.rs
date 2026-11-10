@@ -9,7 +9,7 @@ use scaffold::features::samples;
 pub(crate) const INTERNAL: &str = "internal error";
 
 /// A failure of the database, as what the client can do about it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy)]
 pub(crate) enum DbFailure {
     /// No connection, so nothing ran, and the same request can come again.
     Unavailable,
@@ -53,7 +53,6 @@ impl DbFailure {
 
 /// A failure of a sample's feature, as what the client can do about it: the database's, or the
 /// server's own, as a secret that didn't seal or open is.
-#[derive(Debug, Clone, Copy)]
 pub(crate) enum SampleFailure<'error> {
     Db(&'error db::Error),
     Internal,
@@ -74,7 +73,7 @@ impl SampleFailure<'_> {
 
 /// A refusal of a sample's feature, which each transport gives its own code, through an exhaustive
 /// match, so that a refusal and its message can't be paired with another's code.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy)]
 pub(crate) enum SampleRefusal {
     /// No sample has the public id, to a read and to an archive alike.
     NotFound,

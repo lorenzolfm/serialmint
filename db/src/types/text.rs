@@ -38,7 +38,7 @@ use crate::schema::sql_types;
 /// ```compile_fail,E0423
 /// let _ = db::types::NonEmptyText(String::new());
 /// ```
-#[derive(Debug, Clone, PartialEq, Eq, Hash, AsExpression, FromSqlRow)]
+#[derive(Debug, Clone, PartialEq, AsExpression, FromSqlRow)]
 #[diesel(sql_type = sql_types::NonEmptyText)]
 pub struct NonEmptyText(String);
 
@@ -58,7 +58,7 @@ impl NonEmptyText {
 }
 
 /// Why a text isn't a [`NonEmptyText`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, PartialEq)]
 pub enum NonEmptyTextError {
     Empty,
     HasNul,

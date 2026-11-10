@@ -25,7 +25,7 @@ use seal::{Open, OpenError, Seal, SealError};
 use time::OffsetDateTime;
 
 /// A sample as a client sees it: as stored, with its secret opened.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Sample {
     pub public_id: Uuidv7,
     pub created_at: OffsetDateTime,
@@ -109,7 +109,7 @@ pub async fn get(db: &Db, cipher: &impl Open, public_id: Uuidv7) -> Result<Optio
 
 /// How many samples a page holds at most: from 1 to [`PageSize::MAX`], so that a read of a page is
 /// bounded whatever the client asks.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, PartialEq)]
 pub struct PageSize(NonZeroU8);
 
 impl PageSize {
@@ -122,7 +122,7 @@ impl PageSize {
 }
 
 /// Why a number isn't a [`PageSize`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, PartialEq)]
 pub enum PageSizeError {
     Zero,
     AboveMax,
@@ -169,7 +169,7 @@ pub async fn list(
 /// What archiving a sample came to: archived now, or one of the two refusals. Of a stored sample
 /// in the transaction, whose secret is opened after it, and of a [`Sample`] in what [`archive`]
 /// gives.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, PartialEq)]
 pub enum ArchiveOutcome<S = Sample> {
     /// As stored, with the time of its archiving.
     Archived(S),

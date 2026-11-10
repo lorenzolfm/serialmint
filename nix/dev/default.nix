@@ -60,7 +60,13 @@ let
         runtimeEnv = lib.optionalAttrs pkgs.stdenv.hostPlatform.isDarwin {
           LIBRARY_PATH = "${lib.getLib pkgs.libiconv}/lib";
         };
-        inherit (record) text;
+        # cargo looks for a subcommand such as `cargo clippy` in `$CARGO_HOME/bin` before PATH,
+        # unless PATH holds that directory. rustup's proxies live there, and run rustup's toolchain,
+        # which on a GitHub runner has no clippy. So PATH holds it, last, behind the tools.
+        text = ''
+          export PATH="$PATH:''${CARGO_HOME:-''${HOME:-}/.cargo}/bin"
+          ${record.text}
+        '';
       }
     );
 

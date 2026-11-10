@@ -58,7 +58,7 @@ const GRPC_CODES: [&str; 17] = [
 ];
 
 /// A status code that gRPC names, one of [`GRPC_CODES`] by its number, as `grpc-status` sends it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 struct GrpcCode(u8);
 
 impl GrpcCode {

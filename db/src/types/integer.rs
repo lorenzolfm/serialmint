@@ -24,7 +24,7 @@ use diesel::{
 use crate::schema::sql_types;
 
 /// Why an integer isn't one of the types above zero: it is zero, or below.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, PartialEq)]
 pub struct NotPositive;
 
 impl fmt::Display for NotPositive {
@@ -36,7 +36,7 @@ impl fmt::Display for NotPositive {
 impl std::error::Error for NotPositive {}
 
 /// Why an integer isn't one of the types of zero or above: it is below zero.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, PartialEq)]
 pub struct Negative;
 
 impl fmt::Display for Negative {
@@ -56,9 +56,7 @@ macro_rules! integer {
         $name:ident($int:ty) as $domain:literal over $base:ty, at least $min:literal or $error:ident
     ) => {
         $(#[$doc])*
-        #[derive(
-            Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, AsExpression, FromSqlRow,
-        )]
+        #[derive(Debug, Clone, Copy, PartialEq, AsExpression, FromSqlRow)]
         #[diesel(sql_type = sql_types::$name)]
         pub struct $name($int);
 

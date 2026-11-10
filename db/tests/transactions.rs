@@ -603,7 +603,7 @@ async fn a_swallowed_serialization_failure_is_retried_whatever_the_closure_retur
 }
 
 /// What a closure does after the failure it swallowed.
-#[derive(Clone, Copy, Debug)]
+#[derive(Debug)]
 enum After {
     ReturnsOk,
     ReturnsItsOwnError,
