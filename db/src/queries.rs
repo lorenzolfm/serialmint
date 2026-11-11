@@ -200,5 +200,16 @@
 //! and diesel reads the first column of the row and drops the rest, so it gives `b` and says
 //! nothing of `a`. `clippy.toml` refuses `sql` for that, and outside a test a function of SQL is
 //! declared with `declare_sql_function`, which gives one value.
+//!
+//! # A query that only tests use
+//!
+//! Such a query is behind `#[cfg(feature = "testing")]`, as `db::testing` is, so that the build
+//! which ships holds none of it. Not `#[cfg(test)]`, which is set only where this crate's own
+//! source is under test: its tests in `tests/` are crates of their own, which build it as another
+//! crate's tests do, without `cfg(test)` and with the feature.
+//!
+//! `dead_code` can't tell, as an item here is `pub`, and its callers are in other crates. The
+//! flake's `testOnlyQueries` check can: it fails on a `pub` item here that no library or binary of
+//! the workspace uses, and isn't behind the feature, and on one that only such an item uses.
 
 pub mod samples;

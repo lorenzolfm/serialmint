@@ -282,6 +282,24 @@
             }
           );
 
+          # That the code which ships uses each item of `db::queries` outside the feature, as
+          # nix/test-only-queries.nix says. Against the dependencies the build compiled, though the
+          # ones whose features a test's dependency adds to compile again, as this builds no test.
+          testOnlyQueries = craneLib.mkCargoDerivation (
+            common
+            // {
+              pnameSuffix = "-test-only-queries";
+              cargoArtifacts = deps;
+              nativeBuildInputs = common.nativeBuildInputs ++ [
+                (import ./nix/test-only-queries.nix { inherit pkgs; })
+              ];
+              buildPhaseCargoCommand = "test-only-queries";
+              # A check: nothing to test, and no `target/` that anything builds on.
+              doCheck = false;
+              doInstallCargoArtifacts = false;
+            }
+          );
+
           fmtRust = craneLib.cargoFmt {
             inherit (common) pname version;
             src = pkgs.lib.fileset.toSource {
@@ -780,7 +798,7 @@
                 migrations
                 ;
               lineWidth = lineWidthCheck;
-              inherit selectExpressionsAreOneValue vulnixWhitelist;
+              inherit selectExpressionsAreOneValue testOnlyQueries vulnixWhitelist;
               testPostgres = testPostgresCheck;
             };
 

@@ -62,6 +62,14 @@ jobs:
       - name: Clippy
         run: nix build -L --no-update-lock-file --out-link clippy .#checks.x86_64-linux.clippy
 
+      # Here, as it checks the workspace on the same dependencies, and a step of its own, as what it
+      # finds is no lint of clippy's. After a failed Clippy too, so that one doesn't hide the other.
+      - name: Test-only queries
+        if: ${{ !cancelled() }}
+        run: >-
+          nix build -L --no-update-lock-file --out-link test-only-queries
+          .#checks.x86_64-linux.testOnlyQueries
+
   # The checks that compile no dependency, in one job, so that the runner, nix and the store are
   # paid for once: a job is billed by the minute, rounded up, and these take seconds each. Each step
   # after the first runs after a failed one too, so that one doesn't hide what the others find.

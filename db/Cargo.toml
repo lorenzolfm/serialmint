@@ -5,8 +5,8 @@ edition = "2024"
 publish = false
 
 [features]
-# `db::testing`, for the tests of this crate and of the crates above it. Off in what ships, which
-# then has no such module.
+# `db::testing`, and the queries that only tests use, for the tests of this crate and of the crates
+# above it. Off in what ships, which then has neither.
 testing = []
 
 [dependencies]
