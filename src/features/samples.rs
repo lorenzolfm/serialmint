@@ -1,8 +1,10 @@
 //! The worked example of every domain and of one feature through every layer, which a copy follows
 //! and then deletes: a sample, which holds a value of each domain and a secret, and which a client
-//! makes, finds by its public id, lists in pages and archives once.
+//! makes, finds by its public id, lists in pages and archives once, and a gauge of how many there
+//! are, which the leader alone reports.
 //!
-//! Each function is one transaction, in the order: reads, refusal gates, writes, success. A refusal
+//! Each function but the gauge is one transaction, in the order: reads, refusal gates, writes,
+//! success. A refusal
 //! is an outcome, `Ok`, returned before the first write, so the transaction that commits it wrote
 //! nothing. An `Err` is a failure of the server's, and never a way to roll back.
 //!
@@ -18,11 +20,15 @@ use std::{
 
 use db::{
     Db, Page,
-    queries::samples::{self, NewSample, SecretClass},
+    queries::samples::{self, Counts, NewSample, SecretClass},
     types::{NonEmptyText, NonEmptyTextError, Uuidv7},
 };
+use opentelemetry::{KeyValue, global};
 use seal::{Open, OpenError, Seal, SealError};
+use stop::Stop;
+use telemetry::METRICS_INTERVAL;
 use time::OffsetDateTime;
+use tokio::time::sleep;
 
 /// A sample as a client sees it: as stored, with its secret opened.
 #[derive(Debug, Clone, PartialEq)]
@@ -216,6 +222,37 @@ pub async fn archive(
         },
         ArchiveOutcome::NotFound => Ok(ArchiveOutcome::NotFound),
         ArchiveOutcome::AlreadyArchived => Ok(ArchiveOutcome::AlreadyArchived),
+    }
+}
+
+/// Records how many samples there are in each state, as the gauge `scaffold.samples` by
+/// `sample.state`, at once and then every [`METRICS_INTERVAL`], until `stop`: as often as the
+/// metrics are exported, so that each export carries a count of its own. For the leader alone:
+/// each process that recorded it would export a series of its own, and a sum over them would count
+/// each sample once for each. A count that fails is logged, and the gauge keeps the last one until
+/// the next, and one in flight at the stop is dropped, as it only reads.
+pub async fn gauge(db: Db, stop: Stop) {
+    let gauge = global::meter(env!("CARGO_PKG_NAME"))
+        .u64_gauge("scaffold.samples")
+        .with_unit("{sample}")
+        .with_description("The samples that the database holds, by state, from the leader alone")
+        .build();
+    loop {
+        let counted = tokio::select! {
+            () = stop.closed() => return,
+            counted = db.read(async |conn| samples::count_by_state(conn).await) => counted,
+        };
+        match counted {
+            Ok(Counts { active, archived }) => {
+                gauge.record(active, &[KeyValue::new("sample.state", "active")]);
+                gauge.record(archived, &[KeyValue::new("sample.state", "archived")]);
+            },
+            Err(error) => tracing::warn!(%error, "the samples weren't counted"),
+        }
+        tokio::select! {
+            () = stop.closed() => return,
+            () = sleep(METRICS_INTERVAL) => {},
+        }
     }
 }
 

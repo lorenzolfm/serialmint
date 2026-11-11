@@ -22,6 +22,7 @@
 )]
 pub mod schema;
 
+pub mod lock;
 pub mod prelude;
 pub mod queries;
 pub mod types;
@@ -120,10 +121,15 @@ async fn connect(url: &str) -> Result<Conn, ConnectionError> {
     Ok(conn)
 }
 
-/// A pool of connections to one database. Cheap to clone, as clones share the pool.
+/// A pool of connections to one database, and the way to its locks. Cheap to clone, as clones
+/// share the pool.
 #[derive(Clone)]
 pub struct Db {
     pool: Pool<Conn>,
+    /// The URL that the pool connects to, as the client read it, with [`lock::keepalives`], for
+    /// the connection that each lock takes of its own. It can hold a password, so it stays here,
+    /// where nothing prints it: `Db` has no `Debug`.
+    locks: Arc<tokio_postgres::Config>,
     clock: Arc<Clock>,
     metrics: metrics::Recorder,
 }
@@ -199,12 +205,12 @@ impl Db {
         // diesel-async's default too, written out as `build` promises it. The pool drops a
         // connection whose socket it has seen close either way, and the `SELECT 1` also finds one
         // that has gone quiet, such as across a partition, within `wait_timeout`.
-        let mut config = ManagerConfig::default();
-        config.recycling_method = RecyclingMethod::Verified;
+        let mut manager_config = ManagerConfig::default();
+        manager_config.recycling_method = RecyclingMethod::Verified;
         // The settings as part of making the connection, and not in a `post_create` hook, which
         // deadpool runs outside `create_timeout`.
-        config.custom_setup = Box::new(|url| Box::pin(connect(url)));
-        let manager = AsyncDieselConnectionManager::<Conn>::new_with_config(url, config);
+        manager_config.custom_setup = Box::new(|url| Box::pin(connect(url)));
+        let manager = AsyncDieselConnectionManager::<Conn>::new_with_config(url, manager_config);
         let pool = Pool::builder(manager)
             .runtime(deadpool::Runtime::Tokio1)
             .max_size(connections_max.get())
@@ -216,7 +222,14 @@ impl Db {
         let pool = pool.expect("deadpool refuses timeouts with no runtime, and this names one");
 
         let metrics = metrics::Recorder::new(pool.clone(), &pool_name);
-        Ok(Self { pool, clock, metrics })
+        let locks = Arc::new(lock::keepalives(config));
+        Ok(Self { pool, locks, clock, metrics })
+    }
+
+    /// `lock`, on a connection of its own to this database, outside the pool, once no other
+    /// session holds it, as [`lock::acquire`] says. Pending until then, however long.
+    pub async fn acquire(&self, lock: lock::Lock) -> Result<lock::Held, lock::Error> {
+        lock::acquire(&self.locks, lock).await
     }
 
     /// A connection from the pool, and how long taking it took, for the metrics.

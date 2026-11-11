@@ -3,6 +3,7 @@
 
 use std::{collections::BTreeSet, time::Duration};
 
+use db::lock::{self, Lock};
 use opentelemetry_proto::tonic::{
     common::v1::KeyValue,
     metrics::v1::{AggregationTemporality, Metric, metric::Data},
@@ -20,9 +21,10 @@ use tonic_health::pb::{
 };
 
 use super::{
-    NO_DATABASE, REGULAR, SENSITIVE, WAIT_MAX,
+    REGULAR, SENSITIVE, WAIT_MAX,
     booted::{Booted, SAMPLE_SECRET, VERSION, rest, sample_json},
     collector::{self, Collector},
+    hold,
     proto::{CreateSampleRequest, GetSampleRequest, samples_service_client::SamplesServiceClient},
 };
 
@@ -35,6 +37,12 @@ const OPERATION_BUCKETS: [f64; 9] = [0.001, 0.005, 0.01, 0.05, 0.1, 0.5, 1.0, 5.
 
 /// Where the samples' queries are, as each statement's call site names the file.
 const SAMPLES_QUERIES: &str = "db/src/queries/samples.rs";
+
+/// The leader's lock, held by the test, so that the binary stands by, and the gauge's counts, which
+/// only the leader makes, stay out of what a test counts.
+async fn leader_elsewhere(database_url: &str) -> lock::Held {
+    hold(database_url, Lock::Leader).await
+}
 
 /// A gRPC health check, with `traceparent` if there is one.
 async fn health_check(channel: Channel, traceparent: Option<&str>) {
@@ -207,7 +215,7 @@ fn lines_with<'text>(text: &'text str, parts: &[&str]) -> Vec<&'text str> {
 /// waits on an export.
 #[tokio::test]
 async fn with_no_endpoint_the_server_runs_and_exports_nothing() {
-    let mut booted = Booted::start("with_no_endpoint", NO_DATABASE, &[]).await;
+    let mut booted = Booted::start_on_its_own("with_no_endpoint", &[]).await;
     health_check(booted.channel().await, None).await;
     let response = rest(booted.rest_address, "GET", "/healthz", &[], "").await;
     assert!(response.starts_with("HTTP/1.1 204 No Content\r\n"), "{response}");
@@ -235,6 +243,7 @@ async fn each_request_arrives_as_a_span_a_log_record_and_metrics() {
         ("OTEL_EXPORTER_OTLP_ENDPOINT", endpoint.as_str()),
         ("OTEL_RESOURCE_ATTRIBUTES", "service.namespace=tests,deployment.environment.name=test"),
     ];
+    let _leader = leader_elsewhere(database.url()).await;
     let mut booted = Booted::start("each_request_arrives", database.url(), &environment).await;
 
     let grpc_trace = "4bf92f3577b34da6a3ce929d0e0e4736";
@@ -361,7 +370,7 @@ async fn an_unknown_path_or_method_is_a_constant() {
     let collector = Collector::start().await;
     let endpoint = collector.endpoint();
     let environment = [("OTEL_EXPORTER_OTLP_ENDPOINT", endpoint.as_str())];
-    let mut booted = Booted::start("an_unknown_path_or_method", NO_DATABASE, &environment).await;
+    let mut booted = Booted::start_on_its_own("an_unknown_path_or_method", &environment).await;
 
     let response =
         rest(booted.rest_address, "GET", "/probe-path-sent?q=probe-query", &[], "").await;
@@ -422,7 +431,7 @@ async fn each_signal_goes_to_its_own_endpoint_with_the_headers() {
         ("OTEL_EXPORTER_OTLP_METRICS_ENDPOINT", metrics_endpoint.as_str()),
         ("OTEL_EXPORTER_OTLP_HEADERS", "authorization=Bearer%20a-token,x-scope-orgid=tenant"),
     ];
-    let booted = Booted::start("each_signal_goes_to_its_own", NO_DATABASE, &environment).await;
+    let booted = Booted::start_on_its_own("each_signal_goes_to_its_own", &environment).await;
     let response = rest(booted.rest_address, "GET", "/healthz", &[], "").await;
     assert!(response.starts_with("HTTP/1.1 204 No Content\r\n"), "{response}");
     booted.terminate().await.well();
@@ -536,6 +545,7 @@ async fn each_statement_is_an_event_on_its_attempt_and_a_series_by_its_call_site
     let database = db::testing::database().await;
     let endpoint = collector.endpoint();
     let environment = [("OTEL_EXPORTER_OTLP_ENDPOINT", endpoint.as_str()), ("RUST_LOG", "trace")];
+    let _leader = leader_elsewhere(database.url()).await;
     let mut booted =
         Booted::start("each_statement_is_an_event", database.url(), &environment).await;
 
@@ -611,6 +621,7 @@ async fn a_statement_that_a_unique_key_refuses_says_so_on_its_event_and_its_poin
         .unwrap();
     let endpoint = collector.endpoint();
     let environment = [("OTEL_EXPORTER_OTLP_ENDPOINT", endpoint.as_str())];
+    let _leader = leader_elsewhere(database.url()).await;
     let booted =
         Booted::start("a_statement_a_unique_key_refuses", database.url(), &environment).await;
 
@@ -646,8 +657,8 @@ fn with_password(url: &str) -> String {
 
 /// At `trace`, the most that is written: a sample made and read over REST, its secret too, a gRPC
 /// health check, then a boot whose database isn't there, with the password as a URL's user info,
-/// whose request fails with an error. None of the secrets is in anything exported, nor on any line
-/// of stdout or stderr, though the insert that wrote the text is.
+/// which fails with an error as it connects to migrate. None of the secrets is in anything
+/// exported, nor on any line of stdout or stderr, though the insert that wrote the text is.
 #[tokio::test]
 async fn no_secret_is_exported_or_written() {
     let collector = Collector::start().await;
@@ -671,18 +682,17 @@ async fn no_secret_is_exported_or_written() {
     let reached = booted.terminate().await;
 
     let unreached = format!("postgres://scaffold:{PASSWORD}@127.0.0.1:1/scaffold");
-    let booted = Booted::start("no_secret_unreached", &unreached, &environment).await;
-    let failed = rest(booted.rest_address, "GET", "/samples", &[], "").await;
-    assert!(failed.starts_with("HTTP/1.1 503 Service Unavailable\r\n"), "{failed}");
-    let unreached = booted.terminate().await;
+    let unreached = Booted::refused("no_secret_unreached", &unreached, &environment).await;
 
+    reached.well();
+    assert_eq!(unreached.stderr, "");
     for ended in [&reached, &unreached] {
-        ended.well();
         for secret in [TEXT, SAMPLE_SECRET, PASSWORD, HEADER, SENSITIVE.1, REGULAR.1] {
             assert!(!ended.stdout.contains(secret), "{secret} on stdout");
         }
     }
-    assert_eq!(lines_with(&unreached.stdout, &[" ERROR ", "database error"]).len(), 1);
+    let failed = [" ERROR ", "the migrations' lock: connecting: error connecting to server"];
+    assert_eq!(lines_with(&unreached.stdout, &failed).len(), 1);
 
     // The statement that wrote the text is exported, and its text isn't.
     let create = line_of_call("let stored: Sample = insert.returning");
@@ -706,7 +716,7 @@ async fn a_log_just_before_sigterm_reaches_the_collector() {
     let collector = Collector::start().await;
     let endpoint = collector.endpoint();
     let environment = [("OTEL_EXPORTER_OTLP_ENDPOINT", endpoint.as_str())];
-    let booted = Booted::start("a_log_just_before_sigterm", NO_DATABASE, &environment).await;
+    let booted = Booted::start_on_its_own("a_log_just_before_sigterm", &environment).await;
     let response = rest(booted.rest_address, "GET", "/healthz", &[], "").await;
     assert!(response.starts_with("HTTP/1.1 204 No Content\r\n"), "{response}");
     booted.terminate().await.well();
@@ -745,7 +755,7 @@ async fn with_the_collector_hung_the_server_serves_and_exits() {
 
 async fn serves_and_exits_well(name: &str, endpoint: &str) {
     let environment = [("OTEL_EXPORTER_OTLP_ENDPOINT", endpoint)];
-    let mut booted = Booted::start(name, NO_DATABASE, &environment).await;
+    let mut booted = Booted::start_on_its_own(name, &environment).await;
     health_check(booted.channel().await, None).await;
     let response = rest(booted.rest_address, "GET", "/healthz", &[], "").await;
     assert!(response.starts_with("HTTP/1.1 204 No Content\r\n"), "{response}");
@@ -753,21 +763,29 @@ async fn serves_and_exits_well(name: &str, endpoint: &str) {
 }
 
 /// Left alone past the time that its logs from the boot take to be exported, and past that of the
-/// exports they cause, the server exports no span and no log record but those of its boot. So
-/// what an export does doesn't make telemetry of its own.
+/// exports they cause, the server exports no span and no log record but those of its boot, its
+/// stop, and its leading: the gauge's count, which it makes at once. So what an export does
+/// doesn't make telemetry of its own.
 #[tokio::test]
 async fn an_idle_server_exports_no_spans_or_logs() {
     let collector = Collector::start().await;
     let endpoint = collector.endpoint();
     let environment = [("OTEL_EXPORTER_OTLP_ENDPOINT", endpoint.as_str()), ("RUST_LOG", "trace")];
-    let booted = Booted::start("an_idle_server", NO_DATABASE, &environment).await;
+    let booted = Booted::start_on_its_own("an_idle_server", &environment).await;
     sleep(Duration::from_secs(3)).await;
     booted.terminate().await.well();
 
-    assert_eq!(names(&collector.spans()), [""; 0]);
+    assert_eq!(names(&collector.spans()), ["read transaction"]);
     let logs: BTreeSet<_> =
         collector.logs().iter().map(|(_, record)| collector::body(record)).collect();
-    let boot_and_stop = ["gRPC listening", "REST listening", "draining"];
+    let boot_and_stop = [
+        "migrated",
+        "gRPC listening",
+        "REST listening",
+        "leading",
+        "draining",
+        "the leader's tasks stopped, so its lock goes",
+    ];
     assert_eq!(logs, BTreeSet::from(boot_and_stop.map(str::to_owned)));
 }
 
@@ -779,7 +797,7 @@ async fn otlp_logs_off_leaves_the_rest() {
     let endpoint = collector.endpoint();
     let environment =
         [("OTEL_EXPORTER_OTLP_ENDPOINT", endpoint.as_str()), ("OTEL_LOGS_EXPORTER", "none")];
-    let booted = Booted::start("otlp_logs_off", NO_DATABASE, &environment).await;
+    let booted = Booted::start_on_its_own("otlp_logs_off", &environment).await;
     let response = rest(booted.rest_address, "GET", "/healthz", &[], "").await;
     assert!(response.starts_with("HTTP/1.1 204 No Content\r\n"), "{response}");
     let ended = booted.terminate().await;

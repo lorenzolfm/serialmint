@@ -1,5 +1,5 @@
 //! What `queries::samples` holds on its own: the id that an archive target gives is its row's, the
-//! bound, the order and the next page of `list_after_public_id`, and
+//! bound, the order and the next page of `list_after_public_id`, the counts of each state, and
 //! the guard of `archive_by_id`, which the feature can't reach, as it archives only a sample that
 //! it read as not archived.
 
@@ -15,7 +15,7 @@ use std::{
 use db::{
     Db, Error, Found, WaitTimeout,
     prelude::*,
-    queries::samples::{self, NewSample, Sample},
+    queries::samples::{self, Counts, NewSample, Sample},
     schema,
     types::{
         NonEmptyBytea, NonEmptyText, NonNegBigint, NonNegInt, NonNegSmallint, PosBigint, PosInt,
@@ -159,4 +159,20 @@ async fn archive_by_id_leaves_an_archived_sample_s_time_as_it_was() {
     assert!(none, "{again:?}");
     let found = db.read(async |conn| samples::find_by_public_id(conn, sample.public_id).await);
     assert_eq!(found.await.unwrap(), Some(archived));
+}
+
+/// Each sample in the state it is in, and none twice.
+#[tokio::test]
+async fn counts_each_sample_in_its_state() {
+    let (_database, db) = setup().await.unwrap();
+    let count = async || db.read(async |conn| samples::count_by_state(conn).await).await.unwrap();
+    assert_eq!(count().await, Counts { active: 0, archived: 0 });
+
+    let mut created = Vec::new();
+    for text in ["a", "b", "c"] {
+        created.push(create(&db, text).await.unwrap());
+    }
+    assert_eq!(count().await, Counts { active: 3, archived: 0 });
+    archive(&db, created[1].public_id).await.unwrap().unwrap();
+    assert_eq!(count().await, Counts { active: 2, archived: 1 });
 }

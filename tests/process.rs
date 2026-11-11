@@ -1,14 +1,16 @@
 //! The real binary, started and stopped as a deployment does. `grpc`, `rest` and `proto` live in
 //! the bin, so this can't name the services: it asks gRPC through the clients of health and
 //! reflection and the one that the build script generates for the tests, and REST over a socket by
-//! hand. `telemetry` holds what it exports, to `collector`, and `shutdown` how it stops, each on a
-//! binary that `booted` starts.
+//! hand. `telemetry` holds what it exports, to `collector`, `shutdown` how it stops, and `leader`
+//! how two of it share a database, each on a binary that `booted` starts.
 
 // Under `process/`, so that cargo doesn't take any of them for a test of its own.
 #[path = "process/booted.rs"]
 mod booted;
 #[path = "process/collector.rs"]
 mod collector;
+#[path = "process/leader.rs"]
+mod leader;
 #[path = "process/shutdown.rs"]
 mod shutdown;
 #[path = "process/telemetry.rs"]
@@ -31,8 +33,14 @@ mod proto {
 use std::{
     fs, io,
     net::{SocketAddr, TcpListener},
+    num::NonZeroUsize,
     path::{Path, PathBuf},
     time::Duration,
+};
+
+use db::{
+    Db, WaitTimeout,
+    lock::{Held, Lock},
 };
 
 use tokio::{
@@ -52,7 +60,10 @@ use tonic_reflection::pb::v1::{
 
 const WAIT_MAX: Duration = Duration::from_secs(30);
 
-/// A URL that names no server, which is enough to boot, as building the pool reaches none.
+/// What the `Db` that [`hold`] takes a lock through waits for a connection. Its pool is never used.
+const CONNECTION_WAIT_MAX: WaitTimeout = WaitTimeout::new(WAIT_MAX).unwrap();
+
+/// A URL that names no server, which is enough for a boot that a setting stops, before it connects.
 const NO_DATABASE: &str = "postgres://scaffold@127.0.0.1:1/scaffold";
 
 /// The most that a settings file may hold, as `src/env.rs` says.
@@ -66,6 +77,14 @@ const SENSITIVE: (&str, &str) =
 const REGULAR: (&str, &str) =
     ("CIPHER_KEY_REGULAR", "HxwdHB0bGhkYFxYVFBMSERAPDg0MCwoJCAcGBQQDAgE=");
 const DRAIN: (&str, &str) = ("DRAIN_SECONDS", "0");
+/// `.env`'s, so that a test that holds the migrations' lock past it sets its own.
+const MIGRATE_WAIT: (&str, &str) = ("MIGRATE_WAIT_SECONDS", "60");
+
+/// `lock` on the database at `database_url`, held by the test, as another process would hold it.
+async fn hold(database_url: &str, lock: Lock) -> Held {
+    let db = Db::build(database_url, NonZeroUsize::MIN, CONNECTION_WAIT_MAX).unwrap();
+    db.acquire(lock).await.unwrap()
+}
 
 /// With no `.env` in its working directory, as in the image, every setting comes from the process
 /// environment.
@@ -87,6 +106,7 @@ async fn serves_on_both_sockets_until_sigterm() {
             LOG,
             VERSION,
             DRAIN,
+            MIGRATE_WAIT,
         ],
     )
     .spawn()
@@ -130,7 +150,8 @@ async fn reads_the_settings_files_in_its_working_directory() {
     fs::write(directory.join(".env"), base).unwrap();
     fs::write(directory.join(".env.override"), format!("REST_SOCKET={rest_address}\n")).unwrap();
 
-    let mut server = binary(&directory, &[("DATABASE_URL", NO_DATABASE)]).spawn().unwrap();
+    let database = db::testing::database().await;
+    let mut server = binary(&directory, &[("DATABASE_URL", database.url())]).spawn().unwrap();
 
     connect(&mut server, grpc_address).await;
     let response = get_healthz(rest_address).await;
@@ -169,7 +190,7 @@ async fn a_wrong_setting_stops_the_boot_and_is_named() {
 }
 
 /// Each wrong setting, one at a time, with all else right.
-fn refusals() -> [Refused; 20] {
+fn refusals() -> [Refused; 21] {
     [
         Refused {
             name: "missing",
@@ -268,6 +289,13 @@ fn refusals() -> [Refused; 20] {
             error: "DRAIN_SECONDS=2s: a whole number of seconds",
         },
         Refused {
+            name: "migrate_wait_zero",
+            base: Some(settings().replace("MIGRATE_WAIT_SECONDS=60", "MIGRATE_WAIT_SECONDS=0")),
+            over: None,
+            environment: DATABASE,
+            error: "MIGRATE_WAIT_SECONDS=0: at least 1, so that the lock can be waited for",
+        },
+        Refused {
             name: "protocol",
             base: Some(format!("{}OTEL_EXPORTER_OTLP_PROTOCOL=grpc\n", settings())),
             over: None,
@@ -344,7 +372,7 @@ fn sockets() -> String {
 
 /// The settings past the sockets and the database that a boot needs, as lines of a file.
 fn others() -> String {
-    [SENSITIVE, REGULAR, LOG, VERSION, DRAIN]
+    [SENSITIVE, REGULAR, LOG, VERSION, DRAIN, MIGRATE_WAIT]
         .map(|(key, value)| format!("{key}={value}\n"))
         .concat()
 }
@@ -431,17 +459,19 @@ async fn a_socket_that_cant_be_bound_stops_the_boot_and_is_logged() {
         let (grpc_address, rest_address) =
             if variable == "GRPC_SOCKET" { (held_address, free) } else { (free, held_address) };
         let directory = directory(&format!("a_socket_that_cant_be_bound_{variable}"));
+        let database = db::testing::database().await;
         let grpc = grpc_address.to_string();
         let rest = rest_address.to_string();
         let environment = [
             ("GRPC_SOCKET", grpc.as_str()),
             ("REST_SOCKET", rest.as_str()),
-            ("DATABASE_URL", NO_DATABASE),
+            ("DATABASE_URL", database.url()),
             SENSITIVE,
             REGULAR,
             LOG,
             VERSION,
             DRAIN,
+            MIGRATE_WAIT,
             ("OTEL_EXPORTER_OTLP_ENDPOINT", endpoint.as_str()),
         ];
 

@@ -4,6 +4,7 @@
 use std::{
     net::SocketAddr,
     process::{ExitStatus, Stdio},
+    sync::{Arc, Mutex, PoisonError},
     time::Duration,
 };
 
@@ -13,11 +14,11 @@ use tokio::{
     process::{Child, Command},
     sync::oneshot,
     task::JoinHandle,
-    time::{Instant, timeout},
+    time::{Instant, sleep, timeout},
 };
 use tonic::transport::Channel;
 
-use super::{DRAIN, LOG, REGULAR, SENSITIVE, WAIT_MAX, binary, connect, directory};
+use super::{DRAIN, LOG, MIGRATE_WAIT, REGULAR, SENSITIVE, WAIT_MAX, binary, connect, directory};
 
 // The times of the shutdown, as `src/shutdown.rs` says, written again and not shared: they are
 // what a deployment counts on, and so what these tests check the binary against. A constant that
@@ -40,8 +41,12 @@ pub const SAMPLE_SECRET: &str = "the-secret-of-a-sample";
 /// stop it at its next line.
 pub struct Booted {
     child: Child,
+    /// The database that [`Booted::start_on_its_own`] made, which lasts as long as the binary.
+    _database: Option<db::testing::Database>,
     pub grpc_address: SocketAddr,
     pub rest_address: SocketAddr,
+    /// Each line of stdout as it comes, for a test that waits for one while the binary runs.
+    lines: Arc<Mutex<Vec<String>>>,
     stdout: JoinHandle<String>,
     stderr: JoinHandle<String>,
 }
@@ -62,26 +67,11 @@ impl Booted {
     /// its bind. A binary that exits first fails the test at once, with its exit status and what
     /// it wrote.
     pub async fn start(name: &str, database_url: &str, environment: &[(&str, &str)]) -> Self {
-        let mut all = vec![
-            ("GRPC_SOCKET", "127.0.0.1:0"),
-            ("REST_SOCKET", "127.0.0.1:0"),
-            ("DATABASE_URL", database_url),
-            SENSITIVE,
-            REGULAR,
-            ("SERVICE_VERSION", VERSION),
-        ];
-        for default in [LOG, DRAIN] {
-            if !environment.iter().any(|(key, _)| *key == default.0) {
-                all.push(default);
-            }
-        }
-        all.extend_from_slice(environment);
-
-        let directory = directory(name);
-        let mut command = binary(&directory, &all);
+        let mut command = command(name, database_url, environment);
         let mut child = command.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
         let (bound, addresses) = oneshot::channel();
-        let stdout = read_bound(child.stdout.take().unwrap(), bound);
+        let lines = Arc::default();
+        let stdout = read_bound(child.stdout.take().unwrap(), bound, Arc::clone(&lines));
         let stderr = read_all(child.stderr.take().unwrap());
         // The sender goes with stdout, which closes when the binary exits.
         let Ok((grpc_address, rest_address)) = timeout(WAIT_MAX, addresses).await.unwrap() else {
@@ -90,7 +80,49 @@ impl Booted {
             panic!("exited before both servers listened, {status}: {stdout}{stderr}");
         };
         connect(&mut child, grpc_address).await;
-        Self { child, grpc_address, rest_address, stdout, stderr }
+        Self { child, _database: None, grpc_address, rest_address, lines, stdout, stderr }
+    }
+
+    /// The binary, as [`Booted::start`] runs it, where its boot fails: how it ended, once it has,
+    /// with 1, and before either server listened.
+    pub async fn refused(name: &str, database_url: &str, environment: &[(&str, &str)]) -> Ended {
+        let started = Instant::now();
+        let output = timeout(WAIT_MAX, command(name, database_url, environment).output()).await;
+        let output = output.unwrap().unwrap();
+        let took = started.elapsed();
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert_eq!(output.status.code(), Some(1), "{}: {stdout}{stderr}", output.status);
+        assert!(!stdout.contains(" listening "), "{stdout}");
+        Ended { status: output.status, took, stdout, stderr }
+    }
+
+    /// As [`Booted::start`], on a database of its own, as each boot migrates, and leads. For a test
+    /// that doesn't look at the database.
+    pub async fn start_on_its_own(name: &str, environment: &[(&str, &str)]) -> Self {
+        let database = db::testing::database().await;
+        let booted = Self::start(name, database.url(), environment).await;
+        Self { _database: Some(database), ..booted }
+    }
+
+    /// The next line of stdout, from when it started, that holds `text`, once one does, as the
+    /// lines come.
+    pub async fn line(&self, text: &str) -> String {
+        let waited = timeout(WAIT_MAX, async {
+            loop {
+                if let Some(line) = self.lines().into_iter().find(|line| line.contains(text)) {
+                    return line;
+                }
+                sleep(Duration::from_millis(20)).await;
+            }
+        });
+        let lines = self.lines().join("\n");
+        waited.await.unwrap_or_else(|_| panic!("no line with {text:?} in:\n{lines}"))
+    }
+
+    /// The lines of stdout so far.
+    pub fn lines(&self) -> Vec<String> {
+        self.lines.lock().unwrap_or_else(PoisonError::into_inner).clone()
     }
 
     pub async fn channel(&mut self) -> Channel {
@@ -136,11 +168,33 @@ impl Ended {
     }
 }
 
-/// Everything that `pipe`, the binary's stdout, gives, to its end, and on `bound`, once both lines
-/// that say where its servers listen have come, the two addresses.
+/// The binary in a directory of `name`'s, as [`Booted::start`] says, with `environment` laid over
+/// the settings that no test here is about.
+fn command(name: &str, database_url: &str, environment: &[(&str, &str)]) -> Command {
+    let mut all = vec![
+        ("GRPC_SOCKET", "127.0.0.1:0"),
+        ("REST_SOCKET", "127.0.0.1:0"),
+        ("DATABASE_URL", database_url),
+        SENSITIVE,
+        REGULAR,
+        ("SERVICE_VERSION", VERSION),
+    ];
+    for default in [LOG, DRAIN, MIGRATE_WAIT] {
+        if !environment.iter().any(|(key, _)| *key == default.0) {
+            all.push(default);
+        }
+    }
+    all.extend_from_slice(environment);
+    binary(&directory(name), &all)
+}
+
+/// Everything that `pipe`, the binary's stdout, gives, to its end, each line into `lines` as it
+/// comes, and on `bound`, once both lines that say where its servers listen have come, the two
+/// addresses.
 fn read_bound(
     pipe: impl AsyncRead + Unpin + Send + 'static,
     bound: oneshot::Sender<(SocketAddr, SocketAddr)>,
+    lines_so_far: Arc<Mutex<Vec<String>>>,
 ) -> JoinHandle<String> {
     tokio::spawn(async move {
         let mut lines = BufReader::new(pipe).lines();
@@ -161,6 +215,7 @@ fn read_bound(
             }
             text.push_str(&line);
             text.push('\n');
+            lines_so_far.lock().unwrap_or_else(PoisonError::into_inner).push(line);
         }
         text
     })

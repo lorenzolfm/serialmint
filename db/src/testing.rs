@@ -1,5 +1,6 @@
 //! A database of its own for each test, cloned from a template that holds the migrations, so that a
-//! test can commit, and two tests can run at once.
+//! test can commit, and two tests can run at once. [`empty_database`] clones one that holds none,
+//! for a test of what runs them.
 //!
 //! `dev test`, `dev mutants` and the package's build start the cluster and build the template, and
 //! name it in `DATABASE_URL`. See `test_cluster` in `nix/postgres.nix`. This refuses any other URL,
@@ -24,6 +25,9 @@ const CLONE_PREFIX: &str = "test_clone_";
 /// A template takes no connections, so a clone's owner sits in the one database that every cluster
 /// has.
 const SERVER_DATABASE: &str = "postgres";
+
+/// The template that every cluster has, which holds nothing that `initdb` didn't put there.
+const EMPTY_TEMPLATE: &str = "template0";
 
 /// A new clone of the template. Owns it: another test can remove it once this has dropped, so hold
 /// this for as long as anything uses the URL.
@@ -52,15 +56,34 @@ impl Database {
 /// Panics and doesn't return an error, as all a test could do with one is panic, and `unwrap` would
 /// print the debug form, where this prints what to do. A shell's `DATABASE_URL` usually names the
 /// checkout's own database, so a plain `cargo test` gets here.
-#[expect(clippy::panic, reason = "a panic is how a test reports a failure")]
 pub async fn database() -> Database {
+    clone(Source::Migrated).await
+}
+
+/// As [`database`], with none of the migrations run, for a test of what runs them. Still only on
+/// the tests' cluster, which `DATABASE_URL` names through its template.
+pub async fn empty_database() -> Database {
+    clone(Source::Empty).await
+}
+
+/// What a clone is made from.
+#[derive(Clone, Copy)]
+enum Source {
+    /// The template in `DATABASE_URL`, which holds the migrations.
+    Migrated,
+    /// [`EMPTY_TEMPLATE`].
+    Empty,
+}
+
+#[expect(clippy::panic, reason = "a panic is how a test reports a failure")]
+async fn clone(source: Source) -> Database {
     #[expect(
         clippy::disallowed_methods,
         reason = "the tests' template, which `dev test` sets, and not a setting of the process"
     )]
     let url = env::var("DATABASE_URL");
     let result = match url {
-        Ok(url) => clone_template(&url).await,
+        Ok(url) => clone_template(&url, source).await,
         Err(_) => Err(Error::Unset),
     };
     result.unwrap_or_else(|error| panic!("{error}"))
@@ -122,7 +145,7 @@ impl From<tokio_postgres::Error> for Error {
     }
 }
 
-async fn clone_template(url: &str) -> Result<Database, Error> {
+async fn clone_template(url: &str, source: Source) -> Result<Database, Error> {
     let template = Template::parse(url)?;
 
     // Polled only beside the queries that make the clone, and kept unpolled after, so that the
@@ -130,7 +153,7 @@ async fn clone_template(url: &str) -> Result<Database, Error> {
     // cleanly only once its client has dropped, which it hasn't here.
     let (owner, mut connection) = template.server.connect(NoTls).await?;
     let url = tokio::select! {
-        made = make_clone(&owner, &template) => made?,
+        made = make_clone(&owner, &template, source) => made?,
         ended = &mut connection => {
             return Err(ended.map_or_else(Error::Postgres, |()| Error::OwnerEnded));
         },
@@ -139,8 +162,12 @@ async fn clone_template(url: &str) -> Result<Database, Error> {
     Ok(Database { url, _owner: (owner, connection) })
 }
 
-/// The clone's URL, once the lock that `owner` takes for it, and then the clone, exist.
-async fn make_clone(owner: &Client, template: &Template<'_>) -> Result<String, Error> {
+/// The clone's URL, once the lock that `owner` takes for it, and then the clone of `source`, exist.
+async fn make_clone(
+    owner: &Client,
+    template: &Template<'_>,
+    source: Source,
+) -> Result<String, Error> {
     // Unique among live sessions, and a dead one's clone of the same name is swept below. The lock
     // comes before the clone exists, as a clone with no lock on it reads as a dead one's.
     let id: i32 = owner.query_one("SELECT pg_backend_pid()", &[]).await?.try_get(0)?;
@@ -154,11 +181,16 @@ async fn make_clone(owner: &Client, template: &Template<'_>) -> Result<String, E
     // FILE_COPY, as the default WAL_LOG takes twice as long, and writes the whole template into the
     // WAL, which is RAM here.
     let clone = clone_name(id);
-    let template_name = &template.name;
-    // Both checks hold here, where the names are written. `sweep` finds this clone's lock by
-    // reading the id back out of its name.
+    // The checks hold here, where the names are written. `sweep` finds this clone's lock by
+    // reading the id back out of its name. The empty template is a constant, which needs none.
     assert_eq!(clone_id(&clone), Some(id), "{clone}");
-    assert!(is_template_name(template_name), "{template_name}");
+    let template_name = match source {
+        Source::Migrated => {
+            assert!(is_template_name(&template.name), "{}", template.name);
+            &template.name
+        },
+        Source::Empty => EMPTY_TEMPLATE,
+    };
     owner
         .batch_execute(&format!(
             "CREATE DATABASE {clone} TEMPLATE {template_name} STRATEGY FILE_COPY"
@@ -495,9 +527,12 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
         let server = format!("postgres://postgres@127.0.0.1:{port}");
 
-        let dev = clone_template(&format!("{server}/scaffold?connect_timeout=1")).await;
-        // A template's name, so that only how the URL reaches its server refuses it.
-        let tcp = clone_template(&format!("{server}/{}?connect_timeout=1", template_name())).await;
+        let dev = format!("{server}/scaffold?connect_timeout=1");
+        let dev = clone_template(&dev, Source::Migrated).await;
+        // A template's name, so that only how the URL reaches its server refuses it. An empty
+        // clone, so that each source is shown refused before connecting.
+        let tcp = format!("{server}/{}?connect_timeout=1", template_name());
+        let tcp = clone_template(&tcp, Source::Empty).await;
 
         assert!(matches!(dev, Err(Error::NotATestDatabase { .. })));
         assert!(matches!(tcp, Err(Error::NotASocket)));

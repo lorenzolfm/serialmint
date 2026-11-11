@@ -1,0 +1,239 @@
+//! `db::lock` on the tests' cluster: who holds a lock, and who waits for it, as the server says,
+//! read from a session of the test's own, outside any transaction, as `pg_locks` is a snapshot per
+//! transaction.
+
+use std::{num::NonZeroUsize, time::Duration};
+
+use db::{
+    BuildError, Db, WaitTimeout,
+    lock::{self, Lock},
+    testing::{database, empty_database},
+};
+use tokio::time::{sleep, timeout};
+use tokio_postgres::{Client, NoTls};
+
+/// Far more than taking a free lock takes, and than a backend takes to see its client gone, which
+/// `client_connection_check_interval` sets to a second on a lock's session.
+const WAIT_MAX: Duration = Duration::from_secs(10);
+
+/// What a wait for a lock that another holds is given, to show that it waits.
+const PENDING_FOR: Duration = Duration::from_millis(500);
+
+/// What the pool of [`locks`] waits for a connection, which no test here takes.
+const CONNECTION_WAIT_MAX: WaitTimeout = WaitTimeout::new(WAIT_MAX).unwrap();
+
+/// A `Db` on `url`, for its locks, which each take a connection of their own outside the pool.
+fn locks(url: &str) -> Result<Db, BuildError> {
+    Db::build(url, NonZeroUsize::MIN, CONNECTION_WAIT_MAX)
+}
+
+async fn connect(url: &str) -> Result<Client, tokio_postgres::Error> {
+    let (client, connection) = tokio_postgres::connect(url, NoTls).await?;
+    tokio::spawn(connection);
+    Ok(client)
+}
+
+/// How many sessions of this database hold an advisory lock, and how many wait for one.
+async fn advisory(client: &Client) -> Result<(i64, i64), tokio_postgres::Error> {
+    let row = client
+        .query_one(
+            "SELECT count(*) FILTER (WHERE granted), count(*) FILTER (WHERE NOT granted)
+             FROM pg_locks
+             WHERE locktype = 'advisory' AND database = (
+               SELECT oid FROM pg_database WHERE datname = current_database()
+             )",
+            &[],
+        )
+        .await?;
+    Ok((row.try_get(0)?, row.try_get(1)?))
+}
+
+/// Until the server's locks are `expected`, or [`WAIT_MAX`].
+async fn until_advisory(
+    client: &Client,
+    expected: (i64, i64),
+) -> Result<(), tokio_postgres::Error> {
+    let waited = timeout(WAIT_MAX, async {
+        while advisory(client).await? != expected {
+            sleep(Duration::from_millis(20)).await;
+        }
+        Ok(())
+    });
+    match waited.await {
+        Ok(waited) => waited,
+        Err(_elapsed) => {
+            let found = advisory(client).await?;
+            assert_eq!(found, expected, "after {WAIT_MAX:?}");
+            Ok(())
+        },
+    }
+}
+
+/// A session lock, as `pg_advisory_lock` takes it: one holder, and a queue behind it.
+#[tokio::test]
+async fn a_lock_waits_while_another_session_holds_it_and_is_taken_once_that_goes() {
+    let database = database().await;
+    let db = locks(database.url()).unwrap();
+    let observer = connect(database.url()).await.unwrap();
+    let held = db.acquire(Lock::Leader).await.unwrap();
+    assert_eq!(advisory(&observer).await.unwrap(), (1, 0));
+
+    let waiter = db.clone();
+    let mut waiting = tokio::spawn(async move { waiter.acquire(Lock::Leader).await });
+    assert!(timeout(PENDING_FOR, &mut waiting).await.is_err());
+    assert_eq!(advisory(&observer).await.unwrap(), (1, 1));
+
+    drop(held);
+    let _next = timeout(WAIT_MAX, waiting).await.unwrap().unwrap().unwrap();
+    assert_eq!(advisory(&observer).await.unwrap(), (1, 0));
+}
+
+/// So no lock's key is another's: each is taken while the other is held.
+#[tokio::test]
+async fn each_lock_is_its_own() {
+    let database = database().await;
+    let db = locks(database.url()).unwrap();
+    let observer = connect(database.url()).await.unwrap();
+
+    let migrate = db.acquire(Lock::Migrations).await.unwrap();
+    let leader = timeout(WAIT_MAX, db.acquire(Lock::Leader)).await;
+    let leader = leader.unwrap().unwrap();
+    assert_eq!(advisory(&observer).await.unwrap(), (2, 0));
+
+    drop((migrate, leader));
+    until_advisory(&observer, (0, 0)).await.unwrap();
+}
+
+/// A wait that the caller gave up on, as a standby that is asked to stop does, ends on the server
+/// too, and the next session takes the lock as soon as it is free.
+#[tokio::test]
+async fn a_dropped_wait_leaves_no_session_waiting() {
+    let database = database().await;
+    let db = locks(database.url()).unwrap();
+    let observer = connect(database.url()).await.unwrap();
+    let held = db.acquire(Lock::Leader).await.unwrap();
+
+    let given_up = timeout(PENDING_FOR, db.acquire(Lock::Leader)).await;
+    assert!(given_up.is_err());
+    until_advisory(&observer, (1, 0)).await.unwrap();
+
+    drop(held);
+    until_advisory(&observer, (0, 0)).await.unwrap();
+    let _next = timeout(WAIT_MAX, db.acquire(Lock::Leader)).await.unwrap().unwrap();
+    assert_eq!(advisory(&observer).await.unwrap(), (1, 0));
+}
+
+/// A database that limits its sessions, as a role can too, limits none of a lock's: a wait lasts
+/// for as long as the lock is held, and so does a `Held` that sits idle.
+#[tokio::test]
+async fn no_limit_that_the_database_sets_ends_a_wait_or_a_held_lock() {
+    let database = database().await;
+    let admin = connect(database.url()).await.unwrap();
+    admin
+        .batch_execute(
+            "DO $$
+             DECLARE setting text;
+             BEGIN
+               FOREACH setting IN ARRAY ARRAY[
+                 'statement_timeout', 'lock_timeout', 'transaction_timeout', 'idle_session_timeout'
+               ] LOOP
+                 EXECUTE format(
+                   'ALTER DATABASE %I SET %I = %L', current_database(), setting, '100ms'
+                 );
+               END LOOP;
+             END $$",
+        )
+        .await
+        .unwrap();
+    let db = locks(database.url()).unwrap();
+    let mut held = db.acquire(Lock::Leader).await.unwrap();
+
+    let waiter = db.clone();
+    let mut waiting = tokio::spawn(async move { waiter.acquire(Lock::Leader).await });
+    assert!(timeout(PENDING_FOR, held.lost()).await.is_err());
+    assert!(timeout(PENDING_FOR, &mut waiting).await.is_err());
+
+    drop(held);
+    let _next = timeout(WAIT_MAX, waiting).await.unwrap().unwrap().unwrap();
+}
+
+/// The session ended under it, as a restart of the server does, and another session may now hold
+/// the lock.
+#[tokio::test]
+async fn a_held_lock_sees_its_session_end() {
+    let database = database().await;
+    let db = locks(database.url()).unwrap();
+    let observer = connect(database.url()).await.unwrap();
+    let mut held = db.acquire(Lock::Leader).await.unwrap();
+    assert!(timeout(PENDING_FOR, held.lost()).await.is_err());
+
+    let ended = observer
+        .query_one(
+            "SELECT pg_terminate_backend(pid) FROM pg_locks
+             WHERE locktype = 'advisory' AND granted AND database = (
+               SELECT oid FROM pg_database WHERE datname = current_database()
+             )",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert!(ended.get::<_, bool>(0));
+
+    let lost = timeout(WAIT_MAX, held.lost()).await.unwrap();
+    assert!(lost.to_string().starts_with("the session that held the lock ended"), "{lost}");
+    let _next = timeout(WAIT_MAX, db.acquire(Lock::Leader)).await.unwrap().unwrap();
+}
+
+/// Each migration once, on a database that has none, and then nothing, as on the database of a
+/// pod that waited while another ran them.
+#[tokio::test]
+async fn the_migrations_run_once_under_their_lock_which_goes_with_them() {
+    let database = empty_database().await;
+    let db = locks(database.url()).unwrap();
+    let observer = connect(database.url()).await.unwrap();
+
+    let migrate = db.acquire(Lock::Migrations).await.unwrap();
+    let ran = migrate.migrate().await.unwrap();
+    assert_ne!(ran.len(), 0);
+    let recorded: Vec<String> = observer
+        .query("SELECT version FROM __diesel_schema_migrations ORDER BY version", &[])
+        .await
+        .unwrap()
+        .iter()
+        .map(|row| row.get(0))
+        .collect();
+    assert_eq!(recorded, ran);
+    until_advisory(&observer, (0, 0)).await.unwrap();
+
+    let again = db.acquire(Lock::Migrations).await.unwrap();
+    assert_eq!(again.migrate().await.unwrap(), Vec::<String>::new());
+}
+
+/// A database cloned from the template holds every migration already.
+#[tokio::test]
+async fn the_template_leaves_no_migration_to_run() {
+    let database = database().await;
+    let db = locks(database.url()).unwrap();
+    let migrate = db.acquire(Lock::Migrations).await.unwrap();
+    assert_eq!(migrate.migrate().await.unwrap(), Vec::<String>::new());
+}
+
+/// The leader's lock is no order for the migrations, so running them under it is a bug.
+#[tokio::test]
+#[should_panic = "the migrations run under their own lock"]
+async fn the_migrations_run_only_under_their_lock() {
+    let database = database().await;
+    let db = locks(database.url()).unwrap();
+    let leader = db.acquire(Lock::Leader).await.unwrap();
+    let _unreached = leader.migrate().await;
+}
+
+/// A server that isn't there fails the wait, and doesn't leave it pending, so a caller can say so
+/// and try again.
+#[tokio::test]
+async fn a_lock_on_no_server_fails_to_connect() {
+    let db = locks("postgres://scaffold@127.0.0.1:1/scaffold").unwrap();
+    let failed = db.acquire(Lock::Leader).await;
+    let Err(error) = failed else { panic!("a lock on no server") };
+    assert!(matches!(error, lock::Error::Connect(_)), "{error:?}");
+}

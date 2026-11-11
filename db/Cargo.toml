@@ -6,13 +6,14 @@ publish = false
 
 [features]
 # `db::testing`, for the tests of this crate and of the crates above it. Off in what ships, which
-# then has neither the module nor its own use of `tokio`.
-testing = ["dep:tokio"]
+# then has no such module.
+testing = []
 
 [dependencies]
 deadpool = { workspace = true }
 diesel = { workspace = true }
 diesel-async = { workspace = true }
+diesel_migrations = { workspace = true }
 futures-core = { workspace = true }
 # `metrics`, for the pool's and the retries' counts, which record nothing until the process installs
 # a provider.
@@ -20,7 +21,8 @@ opentelemetry = { workspace = true, features = ["metrics"] }
 # The `Ciphertext` that a column of sealed values takes, and no other bytes.
 seal = { workspace = true }
 time = { workspace = true }
-tokio = { workspace = true, optional = true }
+# `rt`, for the blocking thread that the migrations run on, as diesel_migrations is sync.
+tokio = { workspace = true, features = ["rt"] }
 tokio-postgres = { workspace = true }
 # A span for each attempt at a transaction, which does nothing until the process has a subscriber.
 tracing = { workspace = true }

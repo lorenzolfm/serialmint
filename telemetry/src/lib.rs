@@ -72,8 +72,9 @@ const SPAN_DELAY: Duration = Duration::from_secs(5);
 const LOG_DELAY: Duration = Duration::from_secs(1);
 
 /// How often the metrics are exported. Under the minute that is the spec's default, so a graph
-/// over the last minutes has points to draw.
-const METRICS_INTERVAL: Duration = Duration::from_secs(10);
+/// over the last minutes has points to draw. Public for a gauge that is recorded as often, so that
+/// each export carries a value of its own.
+pub const METRICS_INTERVAL: Duration = Duration::from_secs(10);
 
 /// What each signal's queue holds at most, and what one export sends at most: the spec's
 /// defaults. Past the queue's bound a span or a record is dropped, and never waited on.

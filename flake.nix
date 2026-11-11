@@ -58,6 +58,8 @@
             ./proto
             # A test reads it with `include_str!`, to show that the tracked settings boot.
             ./.env
+            # `db` embeds them, and the binary runs them as it boots.
+            ./migrations
           ];
 
           src = pkgs.lib.fileset.toSource {
@@ -75,14 +77,13 @@
             ];
           };
 
-          # The migrations, as the tests clone a template of them. So a new migration rebuilds the
-          # package, as its tests run on it.
+          # nextest's settings, which only the tests read. The migrations are in `cargoFiles`, so a
+          # new one rebuilds the package, and the template that its tests clone.
           testSrc = pkgs.lib.fileset.toSource {
             root = ./.;
             fileset = pkgs.lib.fileset.unions [
               cargoFiles
               ./.config/nextest.toml
-              ./migrations
             ];
           };
 
@@ -182,14 +183,15 @@
 
           # The package and what it links. The user is a number, as the image has no /etc/passwd to
           # name one in. The commit is read here and nowhere else, so a new commit rebuilds only the
-          # image, and it is `service.version` on everything the image exports. `RUST_LOG` is the
-          # tracked `.env`'s, which the image doesn't ship, so a deployment that sets none of these
-          # still boots, and one that sets any replaces the image's. `DRAIN_SECONDS` is its most,
-          # and not `.env`'s 0: a pod is taken out of a Service as it is sent SIGTERM, and every
-          # proxy in front of it takes a while to see that, so a deployment that forgets it still
-          # serves through a rollout instead of refusing what comes meanwhile. One that is reached
-          # by nothing else sets it lower, and one behind a balancer slower than that keeps it and
-          # adds a `preStop` sleep, with a grace period that holds the sleep and `SHUTDOWN_MAX`.
+          # image, and it is `service.version` on everything the image exports. `RUST_LOG` and
+          # `MIGRATE_WAIT_SECONDS` are the tracked `.env`'s, which the image doesn't ship, so a
+          # deployment that sets none of these still boots, and one that sets any replaces the
+          # image's. `DRAIN_SECONDS` is its most, and not `.env`'s 0: a pod is taken out of a
+          # Service as it is sent SIGTERM, and every proxy in front of it takes a while to see that,
+          # so a deployment that forgets it still serves through a rollout instead of refusing what
+          # comes meanwhile. One that is reached by nothing else sets it lower, and one behind a
+          # balancer slower than that keeps it and adds a `preStop` sleep, with a grace period that
+          # holds the sleep and `SHUTDOWN_MAX`.
           revision = self.rev or "dirty";
           uncheckedImage = pkgs.dockerTools.buildLayeredImage {
             name = common.pname;
@@ -200,6 +202,7 @@
                 "SERVICE_VERSION=${revision}"
                 "RUST_LOG=info"
                 "DRAIN_SECONDS=4"
+                "MIGRATE_WAIT_SECONDS=60"
               ];
               User = "65532:65532";
               Labels = {

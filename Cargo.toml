@@ -12,6 +12,9 @@ axum = { workspace = true }
 # The bytes of a sample, which JSON has no type for, as base64 in REST.
 base64 = { workspace = true }
 db = { workspace = true }
+# `metrics`, for the gauge of the samples that the leader reports, which records nothing until the
+# process installs a provider.
+opentelemetry = { workspace = true, features = ["metrics"] }
 prost = { workspace = true }
 # What seals a sample's secret, which a feature takes as `Seal` and `Open`, and the keys that the
 # settings hold.
@@ -106,7 +109,16 @@ diesel = { version = "2.3.14", features = [
   "time",
   "uuid",
 ], default-features = false }
-diesel-async = { version = "0.9.2", features = ["deadpool", "postgres"], default-features = false }
+# `async-connection-wrapper`, so that diesel_migrations, which is sync, runs on a connection of
+# diesel-async's.
+diesel-async = { version = "0.9.2", features = [
+  "async-connection-wrapper",
+  "deadpool",
+  "postgres",
+], default-features = false }
+# The migrations, embedded in the binary, which runs them as it boots. diesel-async builds it
+# already for its own `migrations`, which this doesn't turn on, as that harness blocks a worker.
+diesel_migrations = { version = "2.3.2", default-features = false }
 # The `Stream` that diesel-async gives a statement's rows as, which `db` reads a row at a time
 # where it stops early. diesel-async and tokio-postgres already build it, and it is traits only.
 futures-core = { version = "0.3.34", default-features = false }

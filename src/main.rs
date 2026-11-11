@@ -3,6 +3,8 @@
 mod env;
 mod failure;
 mod grpc;
+mod leader;
+mod migrate;
 mod parse;
 mod proto;
 mod rest;
@@ -26,6 +28,7 @@ use tokio::{
 
 use crate::{
     env::Settings,
+    migrate::MigrateWait,
     shutdown::{
         DRAIN_MAX, Drain, DrainWindow, Draining, FINISHED_BY, FLUSH_MAX, SHUTDOWN_MAX, Signal,
         Signals, WAIT_MIN,
@@ -34,7 +37,8 @@ use crate::{
 };
 
 /// The connections that the pool holds at most, out of the server's `max_connections`, which is 100
-/// by default.
+/// by default. Each process has one more of its own, for the leader's lock, and one for the
+/// migrations' while it boots.
 const CONNECTIONS_MAX: NonZeroUsize = NonZeroUsize::new(10).unwrap();
 
 /// How long each step of taking a connection may wait, as `Db::build` says, before the request
@@ -57,15 +61,20 @@ const _: () = assert!(telemetry::EXPORT_TIMEOUT.as_nanos() < FLUSH_MAX.as_nanos(
 
 /// The phases of the process, in order:
 ///
-/// 1. **Boot:** the settings, the pool, the telemetry, the signals, and both sockets bound. An
-///    error, or a signal, ends the process here, with 1.
+/// 1. **Boot:** the settings, the pool, the telemetry, the signals, the migrations, and both
+///    sockets bound. The migrations run under their lock, which the boot waits for for at most
+///    `MIGRATE_WAIT_SECONDS`, as `migrate` says. An error, or a signal, ends the process here, with
+///    1.
 /// 2. **Ready:** gRPC's health says `SERVING` and `/readyz` 200, and both servers serve, each a
-///    task that runs until the stop.
+///    task that runs until the stop. So does the leader's, which waits for the leader's lock, and
+///    runs the leader's tasks once it holds it, as `leader` says. Readiness doesn't wait for it.
 /// 3. **Signal:** at the first SIGTERM or SIGINT, the drain begins: gRPC's health says
 ///    `NOT_SERVING` and `/readyz` 503, and both serve on for the drain window, so that a load
-///    balancer sees it.
+///    balancer sees it. A standby gives up its wait for the leader's lock here, so that it never
+///    takes the lock in its drain.
 /// 4. **Stop:** the set's stop comes. Each server stops accepting and finishes what it has in
-///    flight. gRPC's health first ends each watch of it, a stream that would otherwise run on.
+///    flight. gRPC's health first ends each watch of it, a stream that would otherwise run on. The
+///    leader's tasks finish too, and then the leader lets its lock go, for the next to take.
 /// 5. **Wait:** every task, by [`FINISHED_BY`] after the signal, one that fails leaving the rest
 ///    their time. Each failure, and each task that still runs then, is named in the log, and the
 ///    process ends with 1. One that fails in the drain window cuts the window short, and the rest
@@ -83,19 +92,27 @@ const _: () = assert!(telemetry::EXPORT_TIMEOUT.as_nanos() < FLUSH_MAX.as_nanos(
 /// set up, an error goes through it, at `error`.
 #[tokio::main]
 async fn main() -> Result<ExitCode, Box<dyn Error>> {
-    let Settings { grpc_socket, rest_socket, database_url, cipher, drain_window, telemetry } =
-        Settings::read()?;
+    let Settings {
+        grpc_socket,
+        rest_socket,
+        database_url,
+        cipher,
+        drain_window,
+        migrate_wait,
+        telemetry,
+    } = Settings::read()?;
     let cipher = Arc::new(cipher);
 
-    // `Db::build` reaches no server, so a database that is down fails each request and not the
-    // start, and what it refuses is the setting. Its error never holds the URL, which can hold a
-    // password.
+    // `Db::build` reaches no server, so what it refuses is the setting, before any connection.
+    // The first is the migrations', once the signals are taken, and a database that is down then
+    // fails the boot. Its error never holds the URL, which can hold a password.
     let db = Db::build(database_url.expose(), CONNECTIONS_MAX, CONNECTION_WAIT_MAX)
         .map_err(|error| format!("DATABASE_URL: {error}"))?;
 
     let telemetry = telemetry::init(telemetry)?;
     let state = AppState { db: db.clone(), cipher };
-    let (code, flush_by) = match run(state, grpc_socket, rest_socket, drain_window).await {
+    let boot = Boot { grpc_socket, rest_socket, migrate_wait };
+    let (code, flush_by) = match run(state, boot, drain_window).await {
         Ran::Stopped { flush_by } => (ExitCode::SUCCESS, flush_by),
         Ran::Failed { flush_by } => (ExitCode::FAILURE, flush_by),
         Ran::Interrupted(signal) => {
@@ -134,26 +151,35 @@ enum Ran {
     Interrupted(Signal),
 }
 
-/// The phases from the boot's signals and sockets to the wait, as [`main`] says, with both servers
-/// over `state`, on their sockets, and `drain_window`.
-async fn run(
-    state: AppState,
+/// What the rest of the boot takes besides the state: the sockets, and how long the migrations'
+/// lock is waited for.
+struct Boot {
     grpc_socket: SocketAddr,
     rest_socket: SocketAddr,
-    drain_window: DrainWindow,
-) -> Ran {
+    migrate_wait: MigrateWait,
+}
+
+/// The phases from the boot's signals, migrations and sockets to the wait, as [`main`] says, with
+/// the migrations and both servers over `state`, and `drain_window`.
+async fn run(state: AppState, boot: Boot, drain_window: DrainWindow) -> Ran {
+    let Boot { grpc_socket, rest_socket, migrate_wait } = boot;
     let failed = |error: &dyn Display| {
         stopped(error);
         Ran::Failed { flush_by: Instant::now() + FLUSH_MAX }
     };
 
-    // 1. Boot, the rest of it. The signals first, so that one that comes while the sockets are
-    // bound is taken, and ends the boot with 1. One that came before them ended the process as
-    // the system's default does.
+    // 1. Boot, the rest of it. The signals first, so that one that comes while the migrations' lock
+    // is waited for, or the sockets are bound, is taken, and ends the boot with 1. One that came
+    // before them ended the process as the system's default does. That matters most for the wait:
+    // as PID 1 in a container, the process with no handler would never see a SIGTERM, and would
+    // wait on until the kill.
     let mut signals = match Signals::new() {
         Ok(signals) => signals,
         Err(error) => return failed(&format!("signals: {error}")),
     };
+    if let Err(error) = migrate::migrate(&state.db, migrate_wait, &mut signals).await {
+        return failed(&error);
+    }
     let bound = tokio::select! {
         biased;
         signal = signals.next() => return failed(&format!("{} during the boot", signal.name())),
@@ -176,7 +202,7 @@ async fn run(
     let flush_by = signalled + SHUTDOWN_MAX;
     let drain_seconds = drain_window.get().as_secs();
     tracing::info!(signal = signal.name(), drain_seconds, "draining");
-    // Begins the drain, which both servers see.
+    // Begins the drain, which both servers and the leader see.
     drop(drain);
     // As `DrainWindow` parses it, so that the wait after it has at least `WAIT_MIN`.
     assert!(drain_window.get() <= DRAIN_MAX, "{:?}", drain_window.get());
@@ -229,15 +255,18 @@ fn ended(window: Window, waited: Result<(), Failures>, flush_by: Instant) -> Ran
     }
 }
 
-/// The second phase: both servers over `state`, on `listeners` as [`bind_both`] gives them, each a
-/// task that runs until the stop, and ready, as each says until the [`Drain`] begins.
+/// The second phase: both servers and the leader's task over `state`, the servers on `listeners`
+/// as [`bind_both`] gives them, each a task that runs until the stop, and ready, as each server
+/// says until the [`Drain`] begins.
 fn ready(state: AppState, listeners: (TcpListener, TcpListener)) -> (Drain, Tasks) {
     let (grpc, rest) = listeners;
     let mut tasks = Tasks::new();
     let (draining, drain) = Draining::within(&tasks);
     let (grpc_state, grpc_draining) = (state.clone(), draining.clone());
     tasks.spawn("gRPC", |stop| grpc::serve(grpc, grpc_state, grpc_draining, stop.closed()));
+    let (db, leader_draining) = (state.db.clone(), draining.clone());
     tasks.spawn("REST", |stop| rest::serve(rest, state, draining, stop.closed()));
+    tasks.spawn("leader", |stop| leader::lead(db, leader_draining, stop));
     (drain, tasks)
 }
 

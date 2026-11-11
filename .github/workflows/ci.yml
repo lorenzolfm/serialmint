@@ -224,13 +224,14 @@ jobs:
       # The label has to name the commit that `publish` tags, and a dirty tree's says `dirty`.
       #
       # A server stays up, so still running after 10s counts as started, and any exit is a failure.
-      # `--network none` leaves the container its loopback, which is enough to bind. The server
-      # needs a DATABASE_URL to start, and building its pool reaches no server, so one that names
-      # nothing running is enough too: a request would fail, and no request is sent.
+      # The server migrates as it boots, so it needs a Postgres: this checkout's, which `dev up`
+      # starts on loopback with a password drawn for it, and which the container reaches on the
+      # host's network. So the boot runs every migration on an empty database, and then leads.
       #
       # It needs a key for each class of data too, which the image never holds: one without them
       # refuses to start. Each is drawn here, for this container alone, so no key is written in the
-      # repository, and two draws differ, as the boot asks. With no database, they seal nothing.
+      # repository, and two draws differ, as the boot asks. No request is sent, so they seal
+      # nothing.
       - name: Check and start the image
         run: |
           image=$(docker load --input image | sed -n 's/^Loaded image: //p')
@@ -242,24 +243,33 @@ jobs:
             exit 1
           fi
 
-          # Assigned first, so that a draw that fails stops the step.
+          nix run --no-update-lock-file .#dev -- up
+          # Assigned first, so that a draw or a URL that fails stops the step.
+          database_url=$(nix run --no-update-lock-file .#dev -- database-url)
           sensitive=$(openssl rand -base64 32)
           regular=$(openssl rand -base64 32)
-          container=$(docker run --detach --read-only --network none \
-            --env GRPC_SOCKET=0.0.0.0:50051 \
-            --env REST_SOCKET=0.0.0.0:8080 \
-            --env DATABASE_URL=postgres://scaffold@127.0.0.1/scaffold \
+          container=$(docker run --detach --read-only --network host \
+            --env GRPC_SOCKET=127.0.0.1:50051 \
+            --env REST_SOCKET=127.0.0.1:8080 \
+            --env DATABASE_URL="$database_url" \
             --env CIPHER_KEY_SENSITIVE="$sensitive" \
             --env CIPHER_KEY_REGULAR="$regular" \
             "$image")
           timeout 10 docker wait "$container" || true
-          docker logs "$container"
+          logs=$(docker logs "$container" 2>&1)
+          echo "$logs"
           state=$(docker inspect \
             --format '{{if .State.Running}}running{{else}}{{.State.ExitCode}}{{end}}' "$container")
           if [ "$state" != running ]; then
             echo "the image exited with $state" >&2
             exit 1
           fi
+          for line in ' migration run version=' ' migrated count=' ' leading'; do
+            if ! grep --quiet --fixed-strings -- "$line" <<< "$logs"; then
+              echo "the image's logs have no line with '$line'" >&2
+              exit 1
+            fi
+          done
 
       # For `publish`, which pushes these bytes and builds nothing. Main only, as artifacts share
       # the plan's storage with Packages, and a day is enough to re-run a failed push.

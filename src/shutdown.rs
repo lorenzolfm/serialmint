@@ -32,6 +32,14 @@ pub(crate) const WAIT_MIN: Duration = FINISHED_BY.checked_sub(DRAIN_MAX).unwrap(
 
 const _: () = assert!(!WAIT_MIN.is_zero());
 
+/// What the leader's tasks have to finish once the stop has come, after which the leader lets its
+/// lock go whatever they do. Under [`WAIT_MIN`], so that the leader's own task, which lets the lock
+/// go, still ends in the wait after the longest drain window, and the next leader isn't kept
+/// waiting for the deadline of every task.
+pub(crate) const LEADER_WAIT: Duration = Duration::from_secs(10);
+
+const _: () = assert!(LEADER_WAIT.as_secs() < WAIT_MIN.as_secs());
+
 /// `DRAIN_SECONDS`: how long the process keeps serving after the signal, saying it isn't ready, so
 /// that a load balancer sees it and stops sending it requests before the listeners close. Whole
 /// seconds, from 0, where nothing in front of the process needs telling, to [`DRAIN_MAX`].

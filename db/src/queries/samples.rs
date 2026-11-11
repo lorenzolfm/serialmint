@@ -216,3 +216,24 @@ pub async fn archive_by_id(conn: &mut WriteConn<'_>, id: SampleId) -> Result<Sam
     assert_eq!(sample.archived_at, Some(now.get()));
     Ok(sample)
 }
+
+/// How many samples there are in each state, as one transaction saw them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Counts {
+    /// Not archived yet.
+    pub active: u64,
+    pub archived: u64,
+}
+
+/// How many samples are in each state. Two counts in one transaction, which is `SERIALIZABLE`, so
+/// both are of one snapshot, and no sample is counted twice or missed. Each reads the whole table,
+/// as `samples` has no index on `archived_at`.
+pub async fn count_by_state(conn: &mut ReadConn<'_>) -> Result<Counts, Error> {
+    let active = samples::table.filter(samples::archived_at.is_null()).count();
+    let active: i64 = active.load_one(conn).await?;
+    let archived = samples::table.filter(samples::archived_at.is_not_null()).count();
+    let archived: i64 = archived.load_one(conn).await?;
+    // `count` is never below zero, and its bigint is an i64.
+    let count = |counted: i64| u64::try_from(counted).unwrap_or_else(|_| unreachable!("{counted}"));
+    Ok(Counts { active: count(active), archived: count(archived) })
+}

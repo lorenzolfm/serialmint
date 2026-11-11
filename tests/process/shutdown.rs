@@ -16,7 +16,7 @@ use tonic_health::pb::{
 };
 
 use super::{
-    NO_DATABASE, WAIT_MAX,
+    WAIT_MAX,
     booted::{Booted, FINISHED_BY, SHUTDOWN_MAX, rest, sample_json},
     collector::{self, Collector},
     line_of, list_services,
@@ -97,7 +97,7 @@ async fn refuses(address: SocketAddr) -> bool {
 #[tokio::test]
 async fn sigterm_on_an_idle_server_exits_0_within_the_drain_window() {
     let environment = [("DRAIN_SECONDS", "1")];
-    let booted = Booted::start("sigterm_on_an_idle_server", NO_DATABASE, &environment).await;
+    let booted = Booted::start_on_its_own("sigterm_on_an_idle_server", &environment).await;
 
     let ended = booted.terminate().await;
     ended.well();
@@ -114,7 +114,7 @@ async fn sigterm_on_an_idle_server_exits_0_within_the_drain_window() {
 async fn after_the_signal_health_and_readyz_say_not_ready_before_the_listeners_close() {
     let drain = DRAIN.as_secs().to_string();
     let environment = [("DRAIN_SECONDS", drain.as_str())];
-    let mut booted = Booted::start("after_the_signal_not_ready", NO_DATABASE, &environment).await;
+    let mut booted = Booted::start_on_its_own("after_the_signal_not_ready", &environment).await;
     let (grpc_address, rest_address) = (booted.grpc_address, booted.rest_address);
     let channel = booted.channel().await;
     assert_eq!(health(channel.clone()).await, [ServingStatus::Serving; 3]);
@@ -144,7 +144,7 @@ async fn after_the_signal_health_and_readyz_say_not_ready_before_the_listeners_c
 async fn each_watch_of_the_health_ends_at_the_stop_and_the_exit_is_0() {
     let window = Duration::from_secs(1);
     let environment = [("DRAIN_SECONDS", "1")];
-    let mut booted = Booted::start("each_watch_of_the_health", NO_DATABASE, &environment).await;
+    let mut booted = Booted::start_on_its_own("each_watch_of_the_health", &environment).await;
     let channel = booted.channel().await;
     let mut services = list_services(channel.clone()).await;
     services.retain(|service| !UNREPORTED.contains(&service.as_str()));
@@ -184,7 +184,7 @@ async fn a_second_signal_during_the_drain_exits_non_zero_at_once() {
     let endpoint = hung_collector().await;
     let environment =
         [("DRAIN_SECONDS", drain.as_str()), ("OTEL_EXPORTER_OTLP_ENDPOINT", endpoint.as_str())];
-    let booted = Booted::start("a_second_signal_during_the_drain", NO_DATABASE, &environment).await;
+    let booted = Booted::start_on_its_own("a_second_signal_during_the_drain", &environment).await;
     let rest_address = booted.rest_address;
 
     let signalled = booted.signal("TERM").await;
@@ -206,7 +206,7 @@ async fn a_second_signal_during_the_drain_exits_non_zero_at_once() {
 /// deadline.
 #[tokio::test]
 async fn a_second_signal_during_the_wait_exits_non_zero_at_once() {
-    let booted = Booted::start("a_second_signal_during_the_wait", NO_DATABASE, &[]).await;
+    let booted = Booted::start_on_its_own("a_second_signal_during_the_wait", &[]).await;
     let (grpc_address, rest_address) = (booted.grpc_address, booted.rest_address);
     let mut silent = TcpStream::connect(grpc_address).await.unwrap();
 
@@ -307,7 +307,7 @@ async fn a_task_stuck_past_the_deadline_is_named_and_the_exit_is_non_zero() {
     let collector = Collector::start().await;
     let endpoint = collector.endpoint();
     let environment = [("OTEL_EXPORTER_OTLP_ENDPOINT", endpoint.as_str())];
-    let booted = Booted::start("a_task_stuck_past_the_deadline", NO_DATABASE, &environment).await;
+    let booted = Booted::start_on_its_own("a_task_stuck_past_the_deadline", &environment).await;
     let mut silent = TcpStream::connect(booted.grpc_address).await.unwrap();
 
     let ended = booted.terminate().await;
@@ -324,10 +324,12 @@ async fn a_task_stuck_past_the_deadline_is_named_and_the_exit_is_non_zero() {
     silent.shutdown().await.unwrap();
 }
 
-/// How many sessions other than the test's own are open on its database: the server's pool's.
+/// How many sessions other than the test's own are open on its database, but for the one that
+/// holds the leader's lock: the server's pool's.
 async fn sessions(client: &Client) -> i64 {
     let others = "SELECT count(*) FROM pg_stat_activity \
-                  WHERE datname = current_database() AND pid <> pg_backend_pid()";
+                  WHERE datname = current_database() AND pid <> pg_backend_pid() \
+                  AND pid NOT IN (SELECT pid FROM pg_locks WHERE locktype = 'advisory')";
     client.query_one(others, &[]).await.unwrap().get(0)
 }
 
@@ -342,7 +344,8 @@ async fn the_pool_closes_before_the_telemetry_is_flushed() {
     let mut booted = Booted::start("the_pool_closes_before", database.url(), &environment).await;
     create(booted.rest_address, "a").await;
     let client = look(database.url()).await;
-    assert_eq!(sessions(&client).await, 1);
+    // One, or two where the leader's gauge counted the samples as the sample was made.
+    assert_ne!(sessions(&client).await, 0);
 
     let signalled = booted.signal("TERM").await;
     until("the pool's sessions ended", async || sessions(&client).await == 0).await;

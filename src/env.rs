@@ -40,7 +40,7 @@ use telemetry::{
     Endpoint, Endpoints, Filter, Headers, Logs, LogsExporter, Protocol, ResourceAttributes,
 };
 
-use crate::shutdown::DrainWindow;
+use crate::{migrate::MigrateWait, shutdown::DrainWindow};
 
 /// Each signal's own headers, which the exporter reads from the process environment itself and
 /// lays over the headers that it is given, unparsed. So the one way to set headers is
@@ -69,6 +69,8 @@ pub(crate) struct Settings {
     pub(crate) cipher: Cipher,
     /// `DRAIN_SECONDS`, how long the process serves after the signal, saying it isn't ready.
     pub(crate) drain_window: DrainWindow,
+    /// `MIGRATE_WAIT_SECONDS`, how long the boot waits for the migrations' lock.
+    pub(crate) migrate_wait: MigrateWait,
     /// `RUST_LOG`, `SERVICE_VERSION` and the spec's `OTEL_*`, with the binary's crate name as
     /// `service.name`, so that a copy under a new name reports under it.
     pub(crate) telemetry: telemetry::Settings,
@@ -101,6 +103,7 @@ impl Settings {
                 format!("{}, {}: {error}", key_setting(first), key_setting(second))
             })?,
             drain_window: sources.parse("DRAIN_SECONDS")?,
+            migrate_wait: sources.parse("MIGRATE_WAIT_SECONDS")?,
             telemetry: telemetry::Settings {
                 service_name: env!("CARGO_PKG_NAME").to_owned(),
                 // Not stamped at compile time, as a stamp would rebuild the package on every
@@ -181,6 +184,7 @@ impl Public for Protocol {}
 impl Public for ResourceAttributes {}
 impl Public for LogsExporter {}
 impl Public for DrainWindow {}
+impl Public for MigrateWait {}
 
 /// A setting that can hold a password, which nothing prints: it has no `Display`, and its `Debug`
 /// hides it.
