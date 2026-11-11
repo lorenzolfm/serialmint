@@ -76,6 +76,10 @@ const SENSITIVE: (&str, &str) =
     ("CIPHER_KEY_SENSITIVE", "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=");
 const REGULAR: (&str, &str) =
     ("CIPHER_KEY_REGULAR", "HxwdHB0bGhkYFxYVFBMSERAPDg0MCwoJCAcGBQQDAgE=");
+const BIDX: (&str, &str) = (
+    "BIDX_KEY",
+    "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8gISIjJCUmJygpKissLS4vMDEyMzQ1Njc4OTo7PD0+Pw==",
+);
 const DRAIN: (&str, &str) = ("DRAIN_SECONDS", "0");
 /// `.env`'s, so that a test that holds the migrations' lock past it sets its own.
 const MIGRATE_WAIT: (&str, &str) = ("MIGRATE_WAIT_SECONDS", "60");
@@ -103,6 +107,7 @@ async fn serves_on_both_sockets_until_sigterm() {
             ("DATABASE_URL", database.url()),
             SENSITIVE,
             REGULAR,
+            BIDX,
             LOG,
             VERSION,
             DRAIN,
@@ -190,7 +195,7 @@ async fn a_wrong_setting_stops_the_boot_and_is_named() {
 }
 
 /// Each wrong setting, one at a time, with all else right.
-fn refusals() -> [Refused; 21] {
+fn refusals() -> [Refused; 23] {
     [
         Refused {
             name: "missing",
@@ -237,6 +242,21 @@ fn refusals() -> [Refused; 21] {
             environment: DATABASE,
             error: "CIPHER_KEY_SENSITIVE, CIPHER_KEY_REGULAR: one key for Sensitive and Regular, \
                     where each class has its own",
+        },
+        // So is the indexes' key, here from the process environment, as a deployment sets it.
+        Refused {
+            name: "bidx_key_not_base64",
+            base: Some(settings().replace(&format!("{}={}\n", BIDX.0, BIDX.1), "")),
+            over: None,
+            environment: &[("DATABASE_URL", NO_DATABASE), ("BIDX_KEY", "hunter2")],
+            error: "BIDX_KEY: not base64 of the standard alphabet, padded",
+        },
+        Refused {
+            name: "bidx_key_length",
+            base: Some(settings().replace(BIDX.1, &format!("{}hunter2", "A".repeat(77)))),
+            over: None,
+            environment: DATABASE,
+            error: "BIDX_KEY: 63 bytes, where a key is 64",
         },
         Refused {
             name: "bad",
@@ -372,7 +392,7 @@ fn sockets() -> String {
 
 /// The settings past the sockets and the database that a boot needs, as lines of a file.
 fn others() -> String {
-    [SENSITIVE, REGULAR, LOG, VERSION, DRAIN, MIGRATE_WAIT]
+    [SENSITIVE, REGULAR, BIDX, LOG, VERSION, DRAIN, MIGRATE_WAIT]
         .map(|(key, value)| format!("{key}={value}\n"))
         .concat()
 }
@@ -468,6 +488,7 @@ async fn a_socket_that_cant_be_bound_stops_the_boot_and_is_logged() {
             ("DATABASE_URL", database.url()),
             SENSITIVE,
             REGULAR,
+            BIDX,
             LOG,
             VERSION,
             DRAIN,

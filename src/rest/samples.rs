@@ -1,7 +1,8 @@
 //! `/samples`, JSON to domain and back, and each outcome to its status.
 //!
 //! - `POST /samples`: makes a sample of the body's values, 201 with it as stored, and its path in
-//!   `Location`. The body is JSON of each value, at most 64 KiB of it.
+//!   `Location`, or 409 where another sample has its secret, in any case, which stores nothing. The
+//!   body is JSON of each value, at most 64 KiB of it.
 //! - `GET /samples/{public_id}`: the sample, archived or not, or 404.
 //! - `GET /samples?page_size=&after=`: a page of samples, archived ones too, in the order of their
 //!   public ids. `page_size` is from 1 to 100, and the most where it's absent. A page with more
@@ -32,7 +33,7 @@ use db::{
 };
 use scaffold::features::{
     self,
-    samples::{ArchiveOutcome, PageSize, Sample},
+    samples::{ArchiveOutcome, CreateOutcome, PageSize, Sample},
 };
 use serde::{Deserialize, Serialize};
 use time::{OffsetDateTime, UtcOffset, format_description::well_known::Rfc3339};
@@ -51,13 +52,14 @@ pub(super) fn routes() -> Router<AppState> {
         .route("/samples/{public_id}/archive", post(archive))
 }
 
-/// 404, to a read and to an archive alike, and 409 for an archived sample, which says that its
-/// state refuses the request, and which no retry gets through.
+/// 404, to a read and to an archive alike, and 409 for an archived sample and for a secret that
+/// another sample has, each of which says that what is stored refuses the request, and which no
+/// retry gets through.
 impl From<SampleRefusal> for Refusal {
     fn from(refusal: SampleRefusal) -> Self {
         let status = match refusal {
             SampleRefusal::NotFound => StatusCode::NOT_FOUND,
-            SampleRefusal::ArchivedAlready => StatusCode::CONFLICT,
+            SampleRefusal::ArchivedAlready | SampleRefusal::SecretTaken => StatusCode::CONFLICT,
         };
         Self::new(status, refusal.message())
     }
@@ -116,12 +118,14 @@ async fn create(
     let Json(body) = body?;
     let (sample, secret) = parse_body(body)?;
 
-    match features::samples::create(&state.db, state.cipher.as_ref(), sample, secret).await {
-        Ok(sample) => {
+    let (cipher, indexes) = (state.cipher.as_ref(), state.indexes.as_ref());
+    match features::samples::create(&state.db, cipher, indexes, sample, secret).await {
+        Ok(CreateOutcome::Created(sample)) => {
             assert!(sample.archived_at.is_none());
             let location = format!("/samples/{}", uuid_text(sample.public_id));
             Ok((StatusCode::CREATED, [(header::LOCATION, location)], Json(sample_body(sample)?)))
         },
+        Ok(CreateOutcome::SecretTaken) => Err(SampleRefusal::SecretTaken.into()),
         Err(error) => Err(failure_refusal(&error)),
     }
 }
@@ -133,7 +137,8 @@ async fn get_sample(
     let Path(public_id) = path?;
     let public_id = parse!(public_id)?;
 
-    match features::samples::get(&state.db, state.cipher.as_ref(), public_id).await {
+    let (cipher, indexes) = (state.cipher.as_ref(), state.indexes.as_ref());
+    match features::samples::get(&state.db, cipher, indexes, public_id).await {
         Ok(Some(sample)) => {
             assert_eq!(sample.public_id, public_id);
             Ok(Json(sample_body(sample)?))
@@ -161,7 +166,8 @@ async fn list(
     let page_size = page_size.unwrap_or(PageSize::MAX);
     let after = parse!(after)?;
 
-    match features::samples::list(&state.db, state.cipher.as_ref(), after, page_size).await {
+    let (cipher, indexes) = (state.cipher.as_ref(), state.indexes.as_ref());
+    match features::samples::list(&state.db, cipher, indexes, after, page_size).await {
         Ok(page) => Ok(Json(page_body(page)?)),
         Err(error) => Err(failure_refusal(&error)),
     }
@@ -174,7 +180,8 @@ async fn archive(
     let Path(public_id) = path?;
     let public_id = parse!(public_id)?;
 
-    match features::samples::archive(&state.db, state.cipher.as_ref(), public_id).await {
+    let (cipher, indexes) = (state.cipher.as_ref(), state.indexes.as_ref());
+    match features::samples::archive(&state.db, cipher, indexes, public_id).await {
         Ok(ArchiveOutcome::Archived(sample)) => {
             // The feature holds the public id to the one asked for.
             assert!(sample.archived_at.is_some());
@@ -338,7 +345,8 @@ mod tests {
     /// A version 4 uuid, which a public id isn't.
     const V4: &str = "0190a1b2-c3d4-4e5f-8a6b-7c8d9e0f1a2b";
 
-    /// What each sample's secret is, unless a test says otherwise.
+    /// What the secret of [`taken`]'s sample is. A test that makes more than one sample gives each
+    /// its own, as the column's unique index refuses a second sample with the first's.
     const SECRET: &str = "123.456.789-09";
 
     /// What the rules take, each at its edge where it has one: the least and the most of each
@@ -363,6 +371,13 @@ mod tests {
     fn with(key: &str, value: Value) -> Value {
         let mut body = taken();
         body[key] = value;
+        body
+    }
+
+    /// [`taken`], with `text` for its text, and a secret of that text's own.
+    fn with_text(text: &str) -> Value {
+        let mut body = with("non_empty_text", json!(text));
+        body["secret"] = json!(format!("the secret of {text}"));
         body
     }
 
@@ -649,6 +664,22 @@ mod tests {
         assert_eq!(stored(&served.look().await.unwrap()).await.unwrap(), Vec::<Value>::new());
     }
 
+    /// A secret that another sample has, in another case, is 409, which writes nothing.
+    #[tokio::test]
+    async fn a_secret_that_another_sample_has_is_a_conflict() {
+        let served = Served::start().await.unwrap();
+        let look = served.look().await.unwrap();
+        let first = create(&served, &with("secret", json!("São Paulo"))).await;
+        assert_eq!(first.status, StatusCode::CREATED);
+
+        let mut second = with("non_empty_text", json!("b"));
+        second["secret"] = json!("SÃO PAULO");
+        let refused = create(&served, &second).await;
+        let refusal = (StatusCode::CONFLICT, message("another sample has that secret"));
+        assert_eq!((refused.status, refused.body), refusal);
+        assert_eq!(stored(&look).await.unwrap(), [first.body]);
+    }
+
     /// A page that has more names where the next starts, and that one starts there. 100 is the most
     /// a page takes, and a page size left out is that most.
     #[tokio::test]
@@ -656,7 +687,7 @@ mod tests {
         let served = Served::start().await.unwrap();
         let mut created = Vec::new();
         for text in ["a", "b", "c"] {
-            created.push(create(&served, &with("non_empty_text", json!(text))).await.body);
+            created.push(create(&served, &with_text(text)).await.body);
         }
         created.sort_by(|left, right| left["public_id"].as_str().cmp(&right["public_id"].as_str()));
 
@@ -732,8 +763,7 @@ mod tests {
         ];
 
         for (index, (archived_at, expected)) in cases.into_iter().enumerate() {
-            let body = with("non_empty_text", json!(format!("sample {index}")));
-            let created = create(&served, &body).await.body;
+            let created = create(&served, &with_text(&format!("sample {index}"))).await.body;
             let public_id = created["public_id"].as_str().unwrap();
             // Once, as `samples_archive_once` lets it.
             let update = "UPDATE samples SET archived_at = $1::text::timestamptz \

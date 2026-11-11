@@ -15,8 +15,9 @@
 //!     conn: &mut WriteConn<'_>,
 //!     sample: &NewSample,
 //!     secret: &seal::Ciphertext<seal::Regular>,
+//!     secret_bidx: &bidx::SampleSecretLowerBidx,
 //! ) {
-//!     let _ = samples::create(conn, sample, secret).await;
+//!     let _ = samples::create(conn, sample, secret, secret_bidx).await;
 //! }
 //! ```
 //!
@@ -29,10 +30,16 @@
 //!     conn: &mut WriteConn<'_>,
 //!     sample: &NewSample,
 //!     secret: &seal::Ciphertext<seal::Sensitive>,
+//!     secret_bidx: &bidx::SampleSecretLowerBidx,
 //! ) {
-//!     let _ = samples::create(conn, sample, secret).await;
+//!     let _ = samples::create(conn, sample, secret, secret_bidx).await;
 //! }
 //! ```
+//!
+//! Beside it, `secret_bidx` holds the secret's blind index, [`SecretBidx`], which only `bidx`
+//! makes, and which is the same each time for one secret, where its ciphertext isn't. So a sample
+//! is found by its secret with [`find_by_secret_bidx`], and the column's unique index refuses a
+//! second sample with the first's secret.
 
 use std::num::NonZeroU16;
 
@@ -45,14 +52,18 @@ use crate::{
     prelude::*,
     schema::samples,
     types::{
-        NonEmptyBytea, NonEmptyText, NonNegBigint, NonNegInt, NonNegSmallint, PosBigint, PosInt,
-        PosSmallint, SampleId, SealedBytea, Tautology, Uuidv7,
+        Bidx, NonEmptyBytea, NonEmptyText, NonNegBigint, NonNegInt, NonNegSmallint, PosBigint,
+        PosInt, PosSmallint, SampleId, SealedBytea, Tautology, Uuidv7,
     },
 };
 
 /// The class that `secret` is sealed under, which [`create`] takes and a reader opens it as. The
 /// column's `samples_secret_sensitive` holds each row to its id, whoever writes it.
 pub type SecretClass = seal::Sensitive;
+
+/// The index that `secret_bidx` holds of the secret, which [`create`] and
+/// [`find_by_secret_bidx`] take.
+pub type SecretBidx = bidx::SampleSecretLowerBidx;
 
 /// A sample as a caller writes it: a value of each domain, and neither id nor time, as the database
 /// gives the one and [`create`] makes the rest. `Selectable` so that [`Sample`] embeds it.
@@ -86,26 +97,40 @@ pub struct Sample {
     pub archived_at: Option<OffsetDateTime>,
     /// What [`create`] was given, sealed, for a `seal::Open` to open as [`SecretClass`].
     pub secret: SealedBytea,
+    /// The tag that [`create`] was given beside `secret`, of the same secret, as [`SecretBidx`]
+    /// makes it. Nothing here can tell that it is: Postgres has no key to make a tag with, so a
+    /// row that another writer stored can hold a tag of another secret, or of another key. A
+    /// reader that opens `secret` makes its tag again and holds the two to each other.
+    pub secret_bidx: Bidx,
     #[diesel(embed)]
     pub values: NewSample,
 }
 
-/// Stores `sample` and its sealed `secret` under a new public id, at the transaction's time, and
-/// gives it back as stored.
+/// Stores `sample`, its sealed `secret` and that secret's `secret_bidx` under a new public id, at
+/// the transaction's time, and gives it back as stored.
+///
+/// A `secret_bidx` that another sample holds is refused by `samples_secret_bidx_unique`, as a
+/// `UniqueViolation`. A caller reads [`exists_by_secret_bidx`] first, in the same transaction, and
+/// creates only where it finds none. Another transaction that stores the same tag in between fails
+/// this one to serialize, which runs it again from that read. So the error can't happen to such a
+/// caller, and is an error and not an outcome.
 pub async fn create(
     conn: &mut WriteConn<'_>,
     sample: &NewSample,
     secret: &Ciphertext<SecretClass>,
+    secret_bidx: &SecretBidx,
 ) -> Result<Sample, Error> {
     let now = conn.now();
     let public_id = Uuidv7::new(now);
     let secret = SealedBytea::from(secret);
+    let secret_bidx = Bidx::from(secret_bidx);
     let insert = diesel::insert_into(samples::table).values((
         samples::public_id.eq(public_id),
         samples::created_at.eq(now),
         // Written out, as each column is, though NULL is what a column left out would hold.
         samples::archived_at.eq(None::<TxnAt>),
         samples::secret.eq(&secret),
+        samples::secret_bidx.eq(&secret_bidx),
         samples::non_empty_text.eq(&sample.non_empty_text),
         samples::non_empty_bytea.eq(&sample.non_empty_bytea),
         samples::pos_smallint.eq(sample.pos_smallint),
@@ -125,6 +150,7 @@ pub async fn create(
         created_at: now.get(),
         archived_at: None,
         secret,
+        secret_bidx,
         values: sample.clone(),
     };
     assert_eq!(stored, written);
@@ -142,6 +168,29 @@ pub async fn find_by_public_id(
         assert_eq!(sample.public_id, public_id);
     }
     Ok(found)
+}
+
+/// The sample whose secret has `secret_bidx` for its tag, archived or not. One at most, as the
+/// column is unique.
+pub async fn find_by_secret_bidx(
+    conn: &mut ReadConn<'_>,
+    secret_bidx: &SecretBidx,
+) -> Result<Option<Sample>, Error> {
+    let secret_bidx = Bidx::from(secret_bidx);
+    let find = samples::table.filter(samples::secret_bidx.eq(secret_bidx));
+    find.select(Sample::as_select()).load_at_most_one(conn).await
+}
+
+/// Whether a sample, archived or not, has `secret_bidx` for its secret's tag: what [`create`]'s
+/// caller reads first, which needs to know no more of the sample than that, and so reads none of
+/// its columns.
+pub async fn exists_by_secret_bidx(
+    conn: &mut ReadConn<'_>,
+    secret_bidx: &SecretBidx,
+) -> Result<bool, Error> {
+    let secret_bidx = Bidx::from(secret_bidx);
+    let find = samples::table.filter(samples::secret_bidx.eq(secret_bidx));
+    diesel::select(diesel::dsl::exists(find)).load_one(conn).await
 }
 
 /// A page of up to `size` samples, archived or not, in the order of their public ids: those after

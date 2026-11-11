@@ -18,6 +18,8 @@ futures-core = { workspace = true }
 # `metrics`, for the pool's and the retries' counts, which record nothing until the process installs
 # a provider.
 opentelemetry = { workspace = true, features = ["metrics"] }
+# The `Tag` that a column of blind indexes takes, and no other bytes.
+bidx = { workspace = true }
 # The `Ciphertext` that a column of sealed values takes, and no other bytes.
 seal = { workspace = true }
 time = { workspace = true }
@@ -34,6 +36,8 @@ tracing-opentelemetry = { workspace = true }
 uuid = { workspace = true, features = ["v7"] }
 
 [dev-dependencies]
+# `testing`, to make a sample's tag.
+bidx = { workspace = true, features = ["testing"] }
 # So that the tests here reach `testing` the way another crate's do, and cover the feature. Off, the
 # module wouldn't build under them, and each mutant in it would read as missed.
 db = { path = ".", features = ["testing"] }

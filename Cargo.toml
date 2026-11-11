@@ -11,6 +11,9 @@ publish = false
 axum = { workspace = true }
 # The bytes of a sample, which JSON has no type for, as base64 in REST.
 base64 = { workspace = true }
+# The blind index of a sample's secret, which a feature takes as `Indexes`, and the key that the
+# settings hold.
+bidx = { workspace = true }
 db = { workspace = true }
 # `metrics`, for the gauge of the samples that the leader reports, which records nothing until the
 # process installs a provider.
@@ -46,6 +49,8 @@ tracing = { workspace = true }
 uuid = { workspace = true }
 
 [dev-dependencies]
+# `testing`, for the servers' indexes, on a key that the tests share.
+bidx = { workspace = true, features = ["testing"] }
 # `managed`, to make the pool's timeout, as a test of the status for each `db::Error` does.
 deadpool = { workspace = true, features = ["managed"] }
 # `testing`, for a database of each test's own.
@@ -78,7 +83,7 @@ tonic-prost-build = { workspace = true }
 workspace = true
 
 [workspace]
-members = ["db", "seal", "stop", "telemetry"]
+members = ["bidx", "db", "seal", "stop", "telemetry"]
 
 # A dependency goes here and a crate names it with `workspace = true`, so that the workspace agrees
 # on one version. Each has `default-features = false` and names the features it uses, so that what
@@ -102,6 +107,7 @@ axum = { version = "0.8.9", features = [
 ], default-features = false }
 # `alloc`, to decode into a `Vec`.
 base64 = { version = "0.22.1", features = ["alloc"], default-features = false }
+bidx = { path = "bidx" }
 db = { path = "db" }
 deadpool = { version = "0.13.1", features = ["rt_tokio_1"], default-features = false }
 diesel = { version = "2.3.14", features = [
@@ -124,6 +130,9 @@ diesel_migrations = { version = "2.3.2", default-features = false }
 futures-core = { version = "0.3.34", default-features = false }
 # `rust_backend`, which is miniz_oxide, and no C. opentelemetry-otlp builds it already, to gzip.
 flate2 = { version = "1.1.11", features = ["rust_backend"], default-features = false }
+# HMAC over SHA-256, for a blind index. No `zeroize`, as `seal`'s keys have none either.
+# postgres-protocol builds both already, for SCRAM.
+hmac = { version = "0.13.0", default-features = false }
 # The request and the response that both servers share, which `telemetry`'s layer reads, and the
 # exporter's requests. `std`, as their types need it.
 http = { version = "1.5.0", features = ["std"], default-features = false }
@@ -174,6 +183,8 @@ proptest = { version = "1.12.0", features = ["std"], default-features = false }
 seal = { path = "seal" }
 serde = { version = "1.0.229", features = ["derive", "std"], default-features = false }
 serde_json = { version = "1.0.154", features = ["std"], default-features = false }
+# The tag's hash. No `alloc` and no `oid`, as a tag is a fixed 32 bytes and names no algorithm.
+sha2 = { version = "0.11.1", default-features = false }
 stop = { path = "stop" }
 telemetry = { path = "telemetry" }
 time = { version = "0.3.55", features = ["std"], default-features = false }

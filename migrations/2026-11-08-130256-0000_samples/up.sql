@@ -28,6 +28,13 @@ CREATE DOMAIN sealed_bytea AS BYTEA CONSTRAINT sealed_bytea_sealed CHECK (
 
 COMMENT ON DOMAIN sealed_bytea IS 'What seal::Ciphertext holds: db::types::SealedBytea.';
 
+-- What a bidx tag holds, an HMAC-SHA256 of 32 bytes: db::types::Bidx. Exactly 32, so a column of
+-- tags holds no short tag and no stray ciphertext, which is always longer. Tags and other bytes of
+-- that length look the same here, as only the key tells them apart.
+CREATE DOMAIN bidx AS BYTEA CONSTRAINT bidx_32_bytes CHECK (LENGTH(VALUE) = 32);
+
+COMMENT ON DOMAIN bidx IS 'A blind index, an HMAC-SHA256 tag: db::types::Bidx.';
+
 -- Above zero, at each width: db::types::PosSmallint, PosInt and PosBigint.
 CREATE DOMAIN pos_smallint AS SMALLINT CONSTRAINT pos_smallint_positive CHECK (VALUE > 0);
 
@@ -71,10 +78,11 @@ CREATE DOMAIN uuidv7 AS UUID CONSTRAINT uuidv7_version_7 CHECK (
 COMMENT ON DOMAIN uuidv7 IS 'A uuid of version 7, of the RFC 9562 variant: db::types::Uuidv7.';
 
 -- A sample: the example of every domain and of one feature through every layer, which a copy
--- follows and then deletes. One write makes a sample, two reads find one by its public id or a page
--- of them, and one state change, archive, is refused when the sample is archived already. Each
--- column after secret is named for its domain, as the table is there to hold one of each. Each time
--- is the writing transaction's, as the code gives it, and no column has a DEFAULT.
+-- follows and then deletes. One write makes a sample, three reads find one by its public id or by
+-- its secret, or a page of them, and one state change, archive, is refused when the sample is
+-- archived already. Each column after secret_bidx is named for its domain, as the table is there to
+-- hold one of each. Each time is the writing transaction's, as the code gives it, and no column has
+-- a DEFAULT.
 CREATE TABLE samples (
   id INT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
   public_id uuidv7 NOT NULL CONSTRAINT samples_public_id_unique UNIQUE,
@@ -86,6 +94,11 @@ CREATE TABLE samples (
   secret sealed_bytea NOT NULL CONSTRAINT samples_secret_sensitive CHECK (
     SUBSTRING(secret FROM 1 FOR 2) = '\x0001'::bytea
   ),
+  -- The tag of the secret, lowercased, bidx::SampleSecretLowerBidx, as
+  -- db::queries::samples::SecretBidx says: what a sample is found by its secret through, as the
+  -- secret's own bytes differ each time it is sealed. Unique, so two samples never hold one secret,
+  -- in any case.
+  secret_bidx bidx NOT NULL CONSTRAINT samples_secret_bidx_unique UNIQUE,
   non_empty_text non_empty_text NOT NULL,
   non_empty_bytea non_empty_bytea NOT NULL,
   pos_smallint pos_smallint NOT NULL,
@@ -116,6 +129,9 @@ COMMENT ON COLUMN samples.archived_at IS
 
 COMMENT ON COLUMN samples.secret IS
   'Sealed by the seal crate, of class Sensitive, and never the value: seal::Ciphertext.';
+
+COMMENT ON COLUMN samples.secret_bidx IS
+  'The secret''s blind index, lowercased, for finding a sample by it: bidx::SampleSecretLowerBidx.';
 
 -- A sample changes once: archiving it sets archived_at, and no column else, and after that nothing
 -- changes it. Every column but archived_at is compared, so a column added later is held too. It

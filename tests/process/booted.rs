@@ -18,7 +18,9 @@ use tokio::{
 };
 use tonic::transport::Channel;
 
-use super::{DRAIN, LOG, MIGRATE_WAIT, REGULAR, SENSITIVE, WAIT_MAX, binary, connect, directory};
+use super::{
+    BIDX, DRAIN, LOG, MIGRATE_WAIT, REGULAR, SENSITIVE, WAIT_MAX, binary, connect, directory,
+};
 
 // The times of the shutdown, as `src/shutdown.rs` says, written again and not shared: they are
 // what a deployment counts on, and so what these tests check the binary against. A constant that
@@ -33,8 +35,8 @@ pub const FINISHED_BY: Duration = Duration::from_secs(20);
 /// What `SERVICE_VERSION` is in these tests, so that the resource shows that it is read.
 pub const VERSION: &str = "1.2.3-test";
 
-/// A sample's secret, as [`sample_json`] gives it, which a test may not find in what is exported
-/// or written.
+/// What a sample's secret starts with, as [`sample_json`] gives it, which a test may not find in
+/// what is exported or written.
 pub const SAMPLE_SECRET: &str = "the-secret-of-a-sample";
 
 /// The binary, booted with its stdout and stderr read as they come, as a pipe that fills would
@@ -177,6 +179,7 @@ fn command(name: &str, database_url: &str, environment: &[(&str, &str)]) -> Comm
         ("DATABASE_URL", database_url),
         SENSITIVE,
         REGULAR,
+        BIDX,
         ("SERVICE_VERSION", VERSION),
     ];
     for default in [LOG, DRAIN, MIGRATE_WAIT] {
@@ -258,14 +261,15 @@ pub async fn rest(
     response
 }
 
-/// A sample's body as REST takes it, with `text` as its `non_empty_text`.
+/// A sample's body as REST takes it, with `text` as its `non_empty_text`, and a secret of that
+/// text's own, as the column's unique index refuses a second sample with the first's.
 pub fn sample_json(text: &str) -> String {
     let values = [
         r#""non_empty_bytea":"AA==""#,
         r#""pos_smallint":1,"pos_int":1,"pos_bigint":1"#,
         r#""non_neg_smallint":0,"non_neg_int":0,"non_neg_bigint":0"#,
         r#""tautology":true,"uuidv7":"0190a1b2-c3d4-7e5f-8a6b-7c8d9e0f1a2b""#,
-        &format!(r#""secret":"{SAMPLE_SECRET}""#),
+        &format!(r#""secret":"{SAMPLE_SECRET} of {text}""#),
     ];
     format!(r#"{{"non_empty_text":"{text}",{}}}"#, values.join(","))
 }

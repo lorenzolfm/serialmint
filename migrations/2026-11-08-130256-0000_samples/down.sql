@@ -18,6 +18,8 @@ DROP DOMAIN pos_int;
 
 DROP DOMAIN pos_smallint;
 
+DROP DOMAIN bidx;
+
 DROP DOMAIN sealed_bytea;
 
 DROP DOMAIN non_empty_bytea;

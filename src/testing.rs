@@ -1,5 +1,5 @@
 //! Both servers over one database of a test's own, as the process serves them, with the cipher on
-//! the testing keys.
+//! the testing keys and the indexes on the testing key.
 
 use std::{error::Error, future, net::SocketAddr, num::NonZeroUsize, sync::Arc, time::Duration};
 
@@ -36,7 +36,8 @@ impl Served {
         let database = db::testing::database().await;
         let wait = WaitTimeout::new(WAIT_MAX).ok_or("a wait of zero")?;
         let db = Db::build(database.url(), NonZeroUsize::MIN, wait)?;
-        let state = AppState { db, cipher: Arc::new(seal::testing::cipher()) };
+        let cipher = Arc::new(seal::testing::cipher());
+        let state = AppState { db, cipher, indexes: Arc::new(bidx::testing::indexes()) };
 
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let address: SocketAddr = listener.local_addr()?;

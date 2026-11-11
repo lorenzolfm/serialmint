@@ -21,7 +21,7 @@ use tonic_health::pb::{
 };
 
 use super::{
-    REGULAR, SENSITIVE, WAIT_MAX,
+    BIDX, REGULAR, SENSITIVE, WAIT_MAX,
     booted::{Booted, SAMPLE_SECRET, VERSION, rest, sample_json},
     collector::{self, Collector},
     hold,
@@ -144,6 +144,12 @@ fn statements(span: &Span) -> Vec<Statement> {
 fn statement(kind: &str, line: &str, failure: Option<&str>) -> Statement {
     let site = (Some(SAMPLES_QUERIES.to_owned()), Some(line.to_owned()));
     (kind.to_owned(), site.0, site.1, failure.map(str::to_owned))
+}
+
+/// The read that `create` refuses a taken secret by, before its `INSERT`, in the same attempt.
+fn secret_gate() -> Statement {
+    let line = line_of_call("diesel::select(diesel::dsl::exists(find)).load_one");
+    statement("SELECT", &line, None)
 }
 
 /// The statements of each span named `name`, a list for each, in the order they were exported.
@@ -535,10 +541,11 @@ async fn a_real_serialization_conflict_retries_and_is_counted() {
 /// reads its sample.
 const READS: u64 = 3;
 
-/// A sample made over gRPC, then read [`READS`] times. Its `INSERT` is an event on its attempt's
-/// span, and each `SELECT` on its own, each by the line of the samples' queries that called it. The
-/// histogram has one series for each of the two call sites, which counts each statement, and no
-/// other. At `trace`, the most that is written, no statement is a line on stdout or a log record.
+/// A sample made over gRPC, then read [`READS`] times. Its [`secret_gate`] and its `INSERT` are
+/// events on its attempt's span, and each `SELECT` of a read on its own, each by the line of the
+/// samples' queries that called it. The histogram has one series for each of the three call sites,
+/// which counts each statement, and no other. At `trace`, the most that is written, no statement is
+/// a line on stdout or a log record.
 #[tokio::test]
 async fn each_statement_is_an_event_on_its_attempt_and_a_series_by_its_call_site() {
     let collector = Collector::start().await;
@@ -575,7 +582,8 @@ async fn each_statement_is_an_event_on_its_attempt_and_a_series_by_its_call_site
     let select = line_of_call("let found: Option<Sample> = find.load_at_most_one");
     let select = statement("SELECT", &select, None);
     let spans = collector.spans();
-    assert_eq!(statements_of(&spans, "write transaction"), [vec![insert.clone()]]);
+    let written = statements_of(&spans, "write transaction");
+    assert_eq!(written, [vec![secret_gate(), insert.clone()]]);
     let reads = statements_of(&spans, "read transaction");
     assert_eq!(reads, vec![vec![select.clone()]; usize::try_from(READS).unwrap()]);
     let attempts =
@@ -591,7 +599,8 @@ async fn each_statement_is_an_event_on_its_attempt_and_a_series_by_its_call_site
         assert_eq!(keys, expected, "{}", event.name);
     }
 
-    assert_eq!(operation_series(&collector.metrics()), [(insert, 1), (select, READS)]);
+    let series = operation_series(&collector.metrics());
+    assert_eq!(series, [(insert, 1), (select, READS), (secret_gate(), 1)]);
 
     assert_eq!(lines_with(&ended.stdout, &[SAMPLES_QUERIES]), [""; 0]);
     for export in collector.exports().iter().filter(|export| export.path == "/v1/logs") {
@@ -606,9 +615,11 @@ async fn each_statement_is_an_event_on_its_attempt_and_a_series_by_its_call_site
     );
 }
 
-/// A key that is taken: a unique index of the test's own on the samples' text, which the server's
-/// second insert of that text breaks. That insert's event says `unique_violation`, and so does its
-/// point, a series of its own beside that of the first insert, from the same line.
+/// A key that is taken: a unique index of the test's own on the samples' bytes, which every
+/// [`sample_json`] shares, and which the server's second insert breaks. Not the secret's own index,
+/// as `create` refuses a taken secret before it inserts, at its [`secret_gate`]. That insert's
+/// event says `unique_violation`, and so does its point, a series of its own beside that of the
+/// first insert, from the same line.
 #[tokio::test]
 async fn a_statement_that_a_unique_key_refuses_says_so_on_its_event_and_its_point() {
     let collector = Collector::start().await;
@@ -616,7 +627,7 @@ async fn a_statement_that_a_unique_key_refuses_says_so_on_its_event_and_its_poin
     let (client, connection) = tokio_postgres::connect(database.url(), NoTls).await.unwrap();
     tokio::spawn(connection);
     client
-        .batch_execute("CREATE UNIQUE INDEX samples_text ON samples (non_empty_text)")
+        .batch_execute("CREATE UNIQUE INDEX samples_bytea ON samples (non_empty_bytea)")
         .await
         .unwrap();
     let endpoint = collector.endpoint();
@@ -627,7 +638,7 @@ async fn a_statement_that_a_unique_key_refuses_says_so_on_its_event_and_its_poin
 
     let created = rest(booted.rest_address, "POST", "/samples", &[], &sample_json("a")).await;
     assert!(created.starts_with("HTTP/1.1 201 Created\r\n"), "{created}");
-    let taken = rest(booted.rest_address, "POST", "/samples", &[], &sample_json("a")).await;
+    let taken = rest(booted.rest_address, "POST", "/samples", &[], &sample_json("b")).await;
     assert!(taken.starts_with("HTTP/1.1 500 Internal Server Error\r\n"), "{taken}");
     booted.terminate().await.well();
 
@@ -636,13 +647,17 @@ async fn a_statement_that_a_unique_key_refuses_says_so_on_its_event_and_its_poin
     let refused = statement("INSERT", &create, Some("unique_violation"));
     let mut writes = statements_of(&collector.spans(), "write transaction");
     writes.sort();
-    assert_eq!(writes, [vec![inserted.clone()], vec![refused.clone()]]);
-    assert_eq!(operation_series(&collector.metrics()), [(inserted, 1), (refused, 1)]);
+    assert_eq!(
+        writes,
+        [vec![secret_gate(), inserted.clone()], vec![secret_gate(), refused.clone()]]
+    );
+    let series = operation_series(&collector.metrics());
+    assert_eq!(series, [(inserted, 1), (refused, 1), (secret_gate(), 2)]);
 }
 
 /// What a test may not find anywhere: a sample's text, the database's password, and the value of
 /// the exporter's headers, with a sample's secret, which is in `booted`, and each key of the
-/// cipher's, which are in `super`.
+/// cipher's and the indexes' key, which are in `super`.
 const TEXT: &str = "the-text-of-a-sample";
 const PASSWORD: &str = "the-password-of-the-database-url";
 const HEADER: &str = "the-value-of-the-exporters-header";
@@ -687,7 +702,7 @@ async fn no_secret_is_exported_or_written() {
     reached.well();
     assert_eq!(unreached.stderr, "");
     for ended in [&reached, &unreached] {
-        for secret in [TEXT, SAMPLE_SECRET, PASSWORD, HEADER, SENSITIVE.1, REGULAR.1] {
+        for secret in [TEXT, SAMPLE_SECRET, PASSWORD, HEADER, SENSITIVE.1, REGULAR.1, BIDX.1] {
             assert!(!ended.stdout.contains(secret), "{secret} on stdout");
         }
     }
@@ -697,13 +712,13 @@ async fn no_secret_is_exported_or_written() {
     // The statement that wrote the text is exported, and its text isn't.
     let create = line_of_call("let stored: Sample = insert.returning");
     let written = statements_of(&collector.spans(), "write transaction");
-    assert_eq!(written, [vec![statement("INSERT", &create, None)]]);
+    assert_eq!(written, [vec![secret_gate(), statement("INSERT", &create, None)]]);
     let exports = collector.exports();
     assert!(exports.iter().any(|export| export.path == "/v1/logs"));
     for export in exports {
         assert_eq!(export.headers["authorization"], format!("Bearer {HEADER}").as_str());
         let bytes = String::from_utf8_lossy(&export.bytes);
-        for secret in [TEXT, SAMPLE_SECRET, PASSWORD, HEADER, SENSITIVE.1, REGULAR.1] {
+        for secret in [TEXT, SAMPLE_SECRET, PASSWORD, HEADER, SENSITIVE.1, REGULAR.1, BIDX.1] {
             assert!(!bytes.contains(secret), "{secret} in {}", export.path);
         }
     }

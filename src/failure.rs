@@ -64,9 +64,10 @@ impl SampleFailure<'_> {
     pub(crate) const fn of(error: &samples::Error) -> SampleFailure<'_> {
         match error {
             samples::Error::Db(error) => SampleFailure::Db(error),
-            samples::Error::Seal(_) | samples::Error::Open(_) | samples::Error::NotText(_) => {
-                SampleFailure::Internal
-            },
+            samples::Error::Seal(_)
+            | samples::Error::Open(_)
+            | samples::Error::NotText(_)
+            | samples::Error::TagNotSecret => SampleFailure::Internal,
         }
     }
 }
@@ -79,6 +80,8 @@ pub(crate) enum SampleRefusal {
     NotFound,
     /// An archive of an archived sample, which leaves it as it was.
     ArchivedAlready,
+    /// A create with a secret that another sample has, in some case, which writes nothing.
+    SecretTaken,
 }
 
 impl SampleRefusal {
@@ -87,6 +90,7 @@ impl SampleRefusal {
         match self {
             Self::NotFound => "no sample has that public_id",
             Self::ArchivedAlready => "the sample is archived already",
+            Self::SecretTaken => "another sample has that secret",
         }
     }
 }

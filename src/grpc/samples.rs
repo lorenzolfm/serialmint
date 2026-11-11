@@ -7,7 +7,7 @@ use db::{
 };
 use scaffold::features::{
     self,
-    samples::{ArchiveOutcome, PageSize, Sample},
+    samples::{ArchiveOutcome, CreateOutcome, PageSize, Sample},
 };
 use time::OffsetDateTime;
 use tonic::{Request, Response, Status};
@@ -31,14 +31,15 @@ pub(super) fn server(state: AppState) -> SamplesServiceServer<Samples> {
     SamplesServiceServer::new(Samples { state })
 }
 
-/// `NOT_FOUND`, from `GetSample` and `ArchiveSample` alike, and `FAILED_PRECONDITION` for an
-/// archived sample, which no retry gets through.
+/// `NOT_FOUND`, from `GetSample` and `ArchiveSample` alike, `FAILED_PRECONDITION` for an archived
+/// sample, which no retry gets through, and `ALREADY_EXISTS` for a secret that another sample has.
 impl From<SampleRefusal> for Status {
     fn from(refusal: SampleRefusal) -> Self {
         let message = refusal.message();
         match refusal {
             SampleRefusal::NotFound => Self::not_found(message),
             SampleRefusal::ArchivedAlready => Self::failed_precondition(message),
+            SampleRefusal::SecretTaken => Self::already_exists(message),
         }
     }
 }
@@ -64,12 +65,13 @@ impl SamplesService for Samples {
         // First, as past this there is no way to hold a value that breaks a rule.
         let (sample, secret) = parse_request(request.into_inner())?;
 
-        let cipher = self.state.cipher.as_ref();
-        match features::samples::create(&self.state.db, cipher, sample, secret).await {
-            Ok(sample) => {
+        let (cipher, indexes) = (self.state.cipher.as_ref(), self.state.indexes.as_ref());
+        match features::samples::create(&self.state.db, cipher, indexes, sample, secret).await {
+            Ok(CreateOutcome::Created(sample)) => {
                 let sample = Some(sample_message(sample));
                 Ok(Response::new(proto::CreateSampleResponse { sample }))
             },
+            Ok(CreateOutcome::SecretTaken) => Err(SampleRefusal::SecretTaken.into()),
             Err(error) => Err(failure_status(&error)),
         }
     }
@@ -81,7 +83,8 @@ impl SamplesService for Samples {
         let proto::GetSampleRequest { public_id } = request.into_inner();
         let public_id = parse!(public_id)?;
 
-        match features::samples::get(&self.state.db, self.state.cipher.as_ref(), public_id).await {
+        let (cipher, indexes) = (self.state.cipher.as_ref(), self.state.indexes.as_ref());
+        match features::samples::get(&self.state.db, cipher, indexes, public_id).await {
             Ok(Some(sample)) => {
                 let sample = Some(sample_message(sample));
                 Ok(Response::new(proto::GetSampleResponse { sample }))
@@ -103,8 +106,8 @@ impl SamplesService for Samples {
         let page_size = page_size.unwrap_or(PageSize::MAX);
         let after = parse!(after)?;
 
-        let cipher = self.state.cipher.as_ref();
-        match features::samples::list(&self.state.db, cipher, after, page_size).await {
+        let (cipher, indexes) = (self.state.cipher.as_ref(), self.state.indexes.as_ref());
+        match features::samples::list(&self.state.db, cipher, indexes, after, page_size).await {
             Ok(page) => Ok(Response::new(page_response(page))),
             Err(error) => Err(failure_status(&error)),
         }
@@ -117,8 +120,8 @@ impl SamplesService for Samples {
         let proto::ArchiveSampleRequest { public_id } = request.into_inner();
         let public_id = parse!(public_id)?;
 
-        let cipher = self.state.cipher.as_ref();
-        match features::samples::archive(&self.state.db, cipher, public_id).await {
+        let (cipher, indexes) = (self.state.cipher.as_ref(), self.state.indexes.as_ref());
+        match features::samples::archive(&self.state.db, cipher, indexes, public_id).await {
             Ok(ArchiveOutcome::Archived(sample)) => {
                 let sample = Some(sample_message(sample));
                 Ok(Response::new(proto::ArchiveSampleResponse { sample }))
@@ -247,7 +250,8 @@ mod tests {
     /// A version 7 uuid of RFC 9562's variant, the one the rule takes.
     const V7: &str = "0190a1b2-c3d4-7e5f-8a6b-7c8d9e0f1a2b";
 
-    /// What each sample's secret is, unless a test says otherwise.
+    /// What the secret of [`taken`]'s sample is. A test that makes more than one sample gives each
+    /// its own, as the column's unique index refuses a second sample with the first's.
     const SECRET: &str = "123.456.789-09";
 
     /// A version 7 uuid of RFC 9562's variant, in the one form that Postgres prints.
@@ -272,6 +276,15 @@ mod tests {
             tautology: true,
             uuidv7: V7.to_owned(),
             secret: SECRET.to_owned(),
+        }
+    }
+
+    /// [`taken`], with `text` for its text, and a secret of that text's own.
+    fn with_text(text: &str) -> CreateSampleRequest {
+        CreateSampleRequest {
+            non_empty_text: text.to_owned(),
+            secret: format!("the secret of {text}"),
+            ..taken()
         }
     }
 
@@ -419,8 +432,7 @@ mod tests {
         let mut client = client(&served).await.unwrap();
 
         let first = client.create_sample(taken()).await.unwrap().into_sample();
-        let request = CreateSampleRequest { non_empty_text: "b".to_owned(), ..taken() };
-        let second = client.create_sample(request).await.unwrap().into_sample();
+        let second = client.create_sample(with_text("b")).await.unwrap().into_sample();
 
         assert_ne!(first.public_id, second.public_id);
         assert_eq!(stored(&served.look().await.unwrap()).await.unwrap(), [first, second]);
@@ -675,8 +687,17 @@ mod tests {
         let config = Config { cases: CASES, failure_persistence: None, ..Config::default() };
         let mut runner = TestRunner::new(config);
         let (created, refused) = (Cell::new(0_u32), Cell::new(0_u32));
+        let cases = Cell::new(0_u32);
         runner
-            .run(&request(), |request| {
+            .run(&request(), |mut request| {
+                // A case's own, where the secret has text, as the column's unique index would
+                // refuse one that an earlier case stored. Last, so that what follows a `#` is the
+                // case's number, which no other case has. One with none, which the rule refuses,
+                // stays as it was.
+                cases.set(cases.get() + 1);
+                if !request.secret.is_empty() {
+                    request.secret = format!("{} #{}", request.secret, cases.get());
+                }
                 let fail = |error: &dyn std::error::Error| TestCaseError::fail(error.to_string());
                 let expected = runtime.block_on(store_takes(&look, &request));
                 let expected = expected.map_err(|error| fail(&error))?;
@@ -784,6 +805,22 @@ mod tests {
         assert_eq!(stored(&served.look().await.unwrap()).await.unwrap(), []);
     }
 
+    /// A secret that another sample has, in another case, is `ALREADY_EXISTS`, which writes
+    /// nothing.
+    #[tokio::test]
+    async fn a_secret_that_another_sample_has_already_exists() {
+        let served = Served::start().await.unwrap();
+        let mut client = client(&served).await.unwrap();
+        let look = served.look().await.unwrap();
+        let request = CreateSampleRequest { secret: "São Paulo".to_owned(), ..taken() };
+        let first = client.create_sample(request).await.unwrap().into_sample();
+
+        let request = CreateSampleRequest { secret: "SÃO PAULO".to_owned(), ..with_text("b") };
+        let refusal = (Code::AlreadyExists, "another sample has that secret".to_owned());
+        assert_eq!(code_and_message(client.create_sample(request).await), refusal);
+        assert_eq!(stored(&look).await.unwrap(), [first]);
+    }
+
     /// A page that has more names where the next starts, and that one starts there. 100 is the most
     /// a page takes, and 0 is that most.
     #[tokio::test]
@@ -792,8 +829,7 @@ mod tests {
         let mut client = client(&served).await.unwrap();
         let mut created = Vec::new();
         for text in ["a", "b", "c"] {
-            let request = CreateSampleRequest { non_empty_text: text.to_owned(), ..taken() };
-            created.push(client.create_sample(request).await.unwrap().into_sample());
+            created.push(client.create_sample(with_text(text)).await.unwrap().into_sample());
         }
         created.sort_by(|left, right| left.public_id.cmp(&right.public_id));
 
@@ -965,8 +1001,7 @@ mod tests {
         runtime.block_on(look.batch_execute(isolation)).unwrap();
         let created: Vec<proto::Sample> = (0..SAMPLES)
             .map(|sample| {
-                let text = format!("sample {sample}");
-                let request = CreateSampleRequest { non_empty_text: text, ..taken() };
+                let request = with_text(&format!("sample {sample}"));
                 runtime.block_on(client.clone().create_sample(request)).unwrap().into_sample()
             })
             .collect();

@@ -20,7 +20,8 @@ message PingResponse {
 // The server parses each into its domain's type, and refuses one that doesn't fit with
 // INVALID_ARGUMENT, naming the field.
 service SamplesService {
-  // Stores a sample of the values, and gives it back as stored.
+  // Stores a sample of the values, and gives it back as stored. ALREADY_EXISTS when another sample
+  // has the secret, in any case, which stores nothing.
   rpc CreateSample(CreateSampleRequest) returns (CreateSampleResponse);
   // The sample, archived or not, or NOT_FOUND.
   rpc GetSample(GetSampleRequest) returns (GetSampleResponse);

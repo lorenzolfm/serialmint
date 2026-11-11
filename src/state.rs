@@ -3,6 +3,7 @@
 
 use std::sync::Arc;
 
+use bidx::Indexes;
 use db::Db;
 use seal::Cipher;
 
@@ -12,4 +13,6 @@ pub(crate) struct AppState {
     pub(crate) db: Db,
     /// One for the process, as it holds every key.
     pub(crate) cipher: Arc<Cipher>,
+    /// One for the process, as it holds the key of every index.
+    pub(crate) indexes: Arc<Indexes>,
 }

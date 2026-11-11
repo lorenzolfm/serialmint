@@ -324,8 +324,9 @@ mod tests {
         let db = Db::build("postgres://scaffold@127.0.0.1:1/scaffold", NonZeroUsize::MIN, wait);
         let tasks = Tasks::new();
         let (draining, drain) = Draining::within(&tasks);
-        let cipher = Arc::new(seal::testing::cipher());
-        let router = router(AppState { db: db.unwrap(), cipher }, draining);
+        let (cipher, indexes) =
+            (Arc::new(seal::testing::cipher()), Arc::new(bidx::testing::indexes()));
+        let router = router(AppState { db: db.unwrap(), cipher, indexes }, draining);
         let readyz = || Request::get("/readyz").body(Body::empty()).unwrap();
 
         let response = router.clone().oneshot(readyz()).await.unwrap();

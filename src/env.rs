@@ -35,6 +35,7 @@ use std::{
     str::FromStr,
 };
 
+use bidx::Indexes;
 use seal::{Cipher, KeyId, Keys, SameKeys};
 use telemetry::{
     Endpoint, Endpoints, Filter, Headers, Logs, LogsExporter, Protocol, ResourceAttributes,
@@ -67,6 +68,9 @@ pub(crate) struct Settings {
     /// own, ready to seal and open. Nothing prints one, as neither a key nor the cipher has
     /// `Debug` or `Display`.
     pub(crate) cipher: Cipher,
+    /// `BIDX_KEY`, the key of every blind index, ready to make a tag. Nothing prints it, as
+    /// neither the secret nor the indexes have `Debug` or `Display`.
+    pub(crate) indexes: Indexes,
     /// `DRAIN_SECONDS`, how long the process serves after the signal, saying it isn't ready.
     pub(crate) drain_window: DrainWindow,
     /// `MIGRATE_WAIT_SECONDS`, how long the boot waits for the migrations' lock.
@@ -102,6 +106,7 @@ impl Settings {
             .map_err(|error @ SameKeys(first, second)| {
                 format!("{}, {}: {error}", key_setting(first), key_setting(second))
             })?,
+            indexes: Indexes::new(sources.secret("BIDX_KEY")?.expose()),
             drain_window: sources.parse("DRAIN_SECONDS")?,
             migrate_wait: sources.parse("MIGRATE_WAIT_SECONDS")?,
             telemetry: telemetry::Settings {

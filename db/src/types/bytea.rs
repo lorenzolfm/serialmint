@@ -195,6 +195,84 @@ impl FromSql<sql_types::SealedBytea, Pg> for SealedBytea {
     }
 }
 
+/// A blind index's tag, the `bidx` domain: exactly the [`bidx::TAG_BYTES`] of an HMAC-SHA256, so a
+/// short one is refused, and so is a ciphertext, which is always longer. Bytes of that length that
+/// no key made aren't, as only the key tells.
+///
+/// A column of tags is written from a [`bidx::Tag`], with [`From`], and so holds what an index
+/// made. [`TryFrom`] is for what a row gives back, which can be anything that the domain lets
+/// through. Each column's own query takes the tag type of its index, so a tag of another index
+/// doesn't compile there.
+///
+/// The column takes this and no raw bytes:
+///
+/// ```compile_fail,E0277
+/// use db::{prelude::*, schema::samples};
+///
+/// let _ = samples::secret_bidx.eq([0_u8; 32]);
+/// ```
+///
+/// and the field is private:
+///
+/// ```compile_fail,E0423
+/// let _ = db::types::Bidx([0; 32]);
+/// ```
+#[derive(Debug, Clone, PartialEq, AsExpression, FromSqlRow)]
+#[diesel(sql_type = sql_types::Bidx)]
+pub struct Bidx([u8; bidx::TAG_BYTES]);
+
+impl Deref for Bidx {
+    type Target = [u8];
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+/// Why bytes aren't a [`Bidx`]: there are this many, which isn't 32.
+#[derive(Debug, PartialEq)]
+pub struct BidxError(pub usize);
+
+impl fmt::Display for BidxError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self(bytes) = self;
+        write!(formatter, "is {bytes} bytes, where a tag is {}", bidx::TAG_BYTES)
+    }
+}
+
+impl std::error::Error for BidxError {}
+
+impl TryFrom<Vec<u8>> for Bidx {
+    type Error = BidxError;
+
+    fn try_from(bytes: Vec<u8>) -> Result<Self, Self::Error> {
+        let tag = <[u8; bidx::TAG_BYTES]>::try_from(bytes.as_slice());
+        tag.map(Self).map_err(|_| BidxError(bytes.len()))
+    }
+}
+
+/// What a column of tags is written with, of any index: the column's own query says which it
+/// takes.
+impl<T: bidx::Tag> From<&T> for Bidx {
+    fn from(tag: &T) -> Self {
+        Self(*tag.as_bytes())
+    }
+}
+
+impl ToSql<sql_types::Bidx, Pg> for Bidx {
+    fn to_sql<'bytes>(&'bytes self, out: &mut Output<'bytes, '_, Pg>) -> serialize::Result {
+        ToSql::<Binary, Pg>::to_sql(self.0.as_slice(), &mut out.reborrow())
+    }
+}
+
+/// A row that breaks the rule fails to decode, and is never a `Bidx` that holds it.
+impl FromSql<sql_types::Bidx, Pg> for Bidx {
+    fn from_sql(bytes: PgValue<'_>) -> deserialize::Result<Self> {
+        let bytes: Vec<u8> = FromSql::<Binary, Pg>::from_sql(bytes)?;
+        Self::try_from(bytes).map_err(|error| format!("a bidx that {error}").into())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -236,5 +314,24 @@ mod tests {
         assert_eq!(&*SealedBytea::from(&sensitive), sensitive.as_bytes());
         let regular = cipher.seal::<Regular>(b"a").unwrap();
         assert_eq!(&*SealedBytea::from(&regular), regular.as_bytes());
+    }
+
+    /// Exactly 32 bytes, of any value, and the edges either side.
+    #[test]
+    fn takes_32_bytes_and_no_other_count() {
+        for bytes in [vec![0; 32], (0..32).collect()] {
+            assert_eq!(&*Bidx::try_from(bytes.clone()).unwrap(), bytes.as_slice());
+        }
+        for count in [0, 1, 31, 33, 64] {
+            assert_eq!(Bidx::try_from(vec![0; count]), Err(BidxError(count)), "{count}");
+        }
+    }
+
+    #[test]
+    fn takes_a_tag_as_it_is() {
+        use bidx::{SampleSecretLowerBidx, Tag};
+
+        let tag = SampleSecretLowerBidx::generate(&bidx::testing::indexes(), "a");
+        assert_eq!(&*Bidx::from(&tag), tag.as_bytes());
     }
 }

@@ -19,8 +19,8 @@ use diesel::{
 use crate::{
     conn::sealed::Shape,
     schema::sql_types::{
-        NonEmptyBytea, NonEmptyText, NonNegBigint, NonNegInt, NonNegSmallint, PosBigint, PosInt,
-        PosSmallint, SealedBytea, Tautology, Uuidv7,
+        Bidx, NonEmptyBytea, NonEmptyText, NonNegBigint, NonNegInt, NonNegSmallint, PosBigint,
+        PosInt, PosSmallint, SealedBytea, Tautology, Uuidv7,
     },
 };
 
@@ -44,6 +44,7 @@ shapes_of_one_value!(Bool, SmallInt, Integer, BigInt, Text, Bytea, Timestamptz, 
 
 // Each domain, in the order of `schema::sql_types`.
 shapes_of_one_value!(
+    Bidx,
     NonEmptyBytea,
     NonEmptyText,
     NonNegBigint,

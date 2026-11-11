@@ -97,11 +97,12 @@ async fn main() -> Result<ExitCode, Box<dyn Error>> {
         rest_socket,
         database_url,
         cipher,
+        indexes,
         drain_window,
         migrate_wait,
         telemetry,
     } = Settings::read()?;
-    let cipher = Arc::new(cipher);
+    let (cipher, indexes) = (Arc::new(cipher), Arc::new(indexes));
 
     // `Db::build` reaches no server, so what it refuses is the setting, before any connection.
     // The first is the migrations', once the signals are taken, and a database that is down then
@@ -110,7 +111,7 @@ async fn main() -> Result<ExitCode, Box<dyn Error>> {
         .map_err(|error| format!("DATABASE_URL: {error}"))?;
 
     let telemetry = telemetry::init(telemetry)?;
-    let state = AppState { db: db.clone(), cipher };
+    let state = AppState { db: db.clone(), cipher, indexes };
     let boot = Boot { grpc_socket, rest_socket, migrate_wait };
     let (code, flush_by) = match run(state, boot, drain_window).await {
         Ran::Stopped { flush_by } => (ExitCode::SUCCESS, flush_by),

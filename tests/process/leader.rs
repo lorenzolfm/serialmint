@@ -14,7 +14,7 @@ use tokio::time::{Instant, sleep, timeout};
 use tokio_postgres::{Client, NoTls};
 
 use super::{
-    LOG, REGULAR, SENSITIVE, VERSION, WAIT_MAX, binary,
+    BIDX, LOG, REGULAR, SENSITIVE, VERSION, WAIT_MAX, binary,
     booted::{Booted, rest, sample_json},
     collector::{self, Collector},
     directory, hold,
@@ -178,6 +178,7 @@ async fn one_that_cant_take_the_migrations_lock_before_its_deadline_exits_1() {
         ("DATABASE_URL", database.url()),
         SENSITIVE,
         REGULAR,
+        BIDX,
         LOG,
         VERSION,
         ("DRAIN_SECONDS", "0"),

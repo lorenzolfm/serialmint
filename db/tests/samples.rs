@@ -1,7 +1,8 @@
 //! What `queries::samples` holds on its own: the id that an archive target gives is its row's, the
-//! bound, the order and the next page of `list_after_public_id`, the counts of each state, and
-//! the guard of `archive_by_id`, which the feature can't reach, as it archives only a sample that
-//! it read as not archived.
+//! bound, the order and the next page of `list_after_public_id`, the counts of each state, a
+//! sample found by its secret's tag, whether one has it, and a second one with that tag refused,
+//! and the guard of `archive_by_id`, which the feature can't reach, as it archives only a sample
+//! that it read as not archived.
 
 use std::{
     num::{NonZeroU16, NonZeroUsize},
@@ -22,6 +23,7 @@ use db::{
         PosSmallint, Tautology, Uuidv7,
     },
 };
+use diesel::result::{DatabaseErrorKind, Error as DieselError};
 use seal::Seal;
 use time::OffsetDateTime;
 use tokio_postgres::NoTls;
@@ -63,11 +65,18 @@ fn sample(text: &str) -> Result<NewSample, Box<dyn std::error::Error>> {
     })
 }
 
-/// A sample of [`sample`]'s, with a secret sealed under the testing keys, as the column's class.
+/// The tag of `secret` under the testing key.
+fn tag(secret: &str) -> samples::SecretBidx {
+    samples::SecretBidx::generate(&bidx::testing::indexes(), secret)
+}
+
+/// A sample of [`sample`]'s, with `text` for its secret too, sealed under the testing keys, as the
+/// column's class, beside its tag. So samples of two texts hold two secrets.
 async fn create(db: &Db, text: &str) -> Result<Sample, Box<dyn std::error::Error>> {
     let sample = sample(text)?;
-    let secret = seal::testing::cipher().seal::<samples::SecretClass>(b"a secret")?;
-    Ok(db.write(async |conn| samples::create(conn, &sample, &secret).await).await?)
+    let secret = seal::testing::cipher().seal::<samples::SecretClass>(text.as_bytes())?;
+    let secret_bidx = tag(text);
+    Ok(db.write(async |conn| samples::create(conn, &sample, &secret, &secret_bidx).await).await?)
 }
 
 /// Archives the sample of `public_id`, with no look at whether it is archived, as the feature's
@@ -175,4 +184,65 @@ async fn counts_each_sample_in_its_state() {
     assert_eq!(count().await, Counts { active: 3, archived: 0 });
     archive(&db, created[1].public_id).await.unwrap().unwrap();
     assert_eq!(count().await, Counts { active: 2, archived: 1 });
+}
+
+/// The sample of a secret is found by the secret's tag, in any case, archived too, and a tag that
+/// no sample holds finds none.
+#[tokio::test]
+async fn finds_a_sample_by_its_secret_s_tag() {
+    let (_database, db) = setup().await.unwrap();
+    let first = create(&db, "São Paulo").await.unwrap();
+    let second = create(&db, "Rio").await.unwrap();
+    let second = archive(&db, second.public_id).await.unwrap().unwrap();
+    let find = async |secret: &str| {
+        let secret_bidx = tag(secret);
+        db.read(async |conn| samples::find_by_secret_bidx(conn, &secret_bidx).await).await.unwrap()
+    };
+
+    assert_eq!(find("São Paulo").await, Some(first.clone()));
+    assert_eq!(find("SÃO PAULO").await, Some(first));
+    assert_eq!(find("rio").await, Some(second));
+    assert_eq!(find("Recife").await, None);
+}
+
+/// Whether a sample has a secret's tag, in any case, archived too, as the find above would find
+/// it: a tag that no sample holds has none.
+#[tokio::test]
+async fn a_secret_s_tag_exists_where_a_sample_holds_it() {
+    let (_database, db) = setup().await.unwrap();
+    create(&db, "São Paulo").await.unwrap();
+    let archived = create(&db, "Rio").await.unwrap();
+    archive(&db, archived.public_id).await.unwrap().unwrap();
+    let exists = async |secret: &str| {
+        let secret_bidx = tag(secret);
+        let exists = db.read(async |conn| samples::exists_by_secret_bidx(conn, &secret_bidx).await);
+        exists.await.unwrap()
+    };
+
+    for secret in ["São Paulo", "SÃO PAULO", "rio"] {
+        assert!(exists(secret).await, "{secret}");
+    }
+    assert!(!exists("Recife").await);
+}
+
+/// A second sample with the first's secret, in another case, is refused by the column's unique
+/// index, and leaves the first the one sample.
+#[tokio::test]
+async fn a_second_sample_with_the_first_s_secret_is_refused_by_the_unique_index() {
+    let (_database, db) = setup().await.unwrap();
+    let first = create(&db, "São Paulo").await.unwrap();
+
+    let refused = create(&db, "SÃO PAULO").await.unwrap_err();
+
+    let refused = refused.downcast::<Error>().unwrap();
+    let Error::Query(DieselError::DatabaseError(DatabaseErrorKind::UniqueViolation, info)) =
+        *refused
+    else {
+        panic!("{refused:?}");
+    };
+    assert_eq!(info.constraint_name(), Some("samples_secret_bidx_unique"));
+    let count = db.read(async |conn| samples::count_by_state(conn).await).await.unwrap();
+    assert_eq!(count, Counts { active: 1, archived: 0 });
+    let found = db.read(async |conn| samples::find_by_secret_bidx(conn, &tag("são paulo")).await);
+    assert_eq!(found.await.unwrap(), Some(first));
 }
