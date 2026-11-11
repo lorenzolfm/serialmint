@@ -36,7 +36,7 @@ CREATE TRIGGER cron_runs_truncate_finished BEFORE TRUNCATE ON cron_runs
 
 COMMENT ON TRIGGER cron_runs_delete_finished ON cron_runs IS
   'An open run is not deleted. To unblock a cron whose pod is gone, end its run: UPDATE cron_runs '
-  'SET finished_at = now(), outcome = ''interrupted'' WHERE key = ... AND finished_at IS NULL. '
+  'SET finished_at = now(), outcome = ''abandoned'' WHERE key = ... AND finished_at IS NULL. '
   'Only once its pod is known gone: a live pod runs its job on, beside the next slot''s.';
 
 COMMENT ON TRIGGER cron_runs_truncate_finished ON cron_runs IS

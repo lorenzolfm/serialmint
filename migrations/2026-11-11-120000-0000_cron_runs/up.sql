@@ -1,7 +1,9 @@
 -- How a run of a cron ended: db::queries::cron_runs::Outcome. `failure` is an error that the job
--- returned, a panic, or its timeout, and `interrupted` a job that the stop cut short, or a run
--- whose pod died, which the next claim of its key, or the prune, closed.
-CREATE TYPE cron_outcome AS ENUM ('success', 'failure', 'interrupted');
+-- returned, a panic, or its timeout. `interrupted` is a run that its own pod ended with work left:
+-- a job that the stop cut short, or a slot claimed as the drain began. `abandoned` is a run that
+-- another pod, or the prune, closed as overdue, as its own pod died or lost the answer to its
+-- claim's COMMIT, or that a person closed, once its pod was known gone.
+CREATE TYPE cron_outcome AS ENUM ('success', 'failure', 'interrupted', 'abandoned');
 
 COMMENT ON TYPE cron_outcome IS 'How a run of a cron ended: db::queries::cron_runs::Outcome.';
 
@@ -55,12 +57,19 @@ CREATE TABLE cron_runs (
   -- Open, with neither an outcome nor an error, or finished, with an outcome, and an error exactly
   -- when the outcome is a failure. Each case is named, and ELSE refuses an outcome that a later
   -- migration adds with no case of its own here. Each case's test is of IS NULL, which is never
-  -- NULL, so a NULL can't pass the CHECK.
+  -- NULL, so a NULL can't pass the CHECK. `interrupted` is a pod's own end, so finished within
+  -- OVERDUE_AFTER, 60 s, of its deadline: a run past its deadline ends as its timeout's failure,
+  -- and its end is written in less than the margin. A late one is refused, as a person who closes
+  -- a stuck run past that as `interrupted`, or a pod that thawed from a freeze past it, would write
+  -- it: such a run is `abandoned`. db/tests/schema.rs holds the 60 s to OVERDUE_AFTER.
   CONSTRAINT cron_runs_state CHECK (
     CASE
       WHEN outcome IS NULL THEN finished_at IS NULL AND error IS NULL
       WHEN outcome = 'failure' THEN finished_at IS NOT NULL AND error IS NOT NULL
-      WHEN outcome IN ('success', 'interrupted') THEN finished_at IS NOT NULL AND error IS NULL
+      WHEN outcome = 'interrupted'
+        THEN finished_at IS NOT NULL AND error IS NULL
+          AND finished_at <= deadline + INTERVAL '60 seconds'
+      WHEN outcome IN ('success', 'abandoned') THEN finished_at IS NOT NULL AND error IS NULL
       ELSE FALSE
     END
   )

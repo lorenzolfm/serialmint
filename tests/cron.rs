@@ -694,7 +694,7 @@ async fn child_whose_job_hangs() {
 
 /// A pod is killed with SIGKILL while its job runs, so its run is left open, and stays so for a
 /// pod whose clock is at the deadline and the margin. Once one's is past them, it closes that run
-/// as interrupted, and runs a slot of its own, which the killed one's late end can't touch.
+/// as abandoned, and runs a slot of its own, which the killed one's late end can't touch.
 #[tokio::test]
 async fn a_pod_killed_mid_run_leaves_its_run_open_until_another_closes_it_once_overdue() {
     let (database, client) = setup().await;
@@ -739,7 +739,7 @@ async fn a_pod_killed_mid_run_leaves_its_run_open_until_another_closes_it_once_o
 
     let closed = &runs[0];
     assert_eq!((closed.slot, closed.started_at), (open.slot, open.started_at));
-    assert_eq!((closed.outcome.as_deref(), closed.error.as_deref()), (Some("interrupted"), None));
+    assert_eq!((closed.outcome.as_deref(), closed.error.as_deref()), (Some("abandoned"), None));
     let next = runs.last().unwrap();
     assert!(next.slot > closed.slot && success(next), "{runs:?}");
     assert!(AFTER_KILL_CALLS.load(Ordering::SeqCst) >= 1);
@@ -781,7 +781,7 @@ async fn a_claim_that_fails_is_tried_again_after_a_pause() {
     let runs = runs.await;
     scheduler.stop().await;
 
-    assert_eq!(runs[0].outcome.as_deref(), Some("interrupted"), "{runs:?}");
+    assert_eq!(runs[0].outcome.as_deref(), Some("abandoned"), "{runs:?}");
     assert!(success(&runs[1]), "{runs:?}");
     let started =
         i64::try_from((started - OffsetDateTime::UNIX_EPOCH).whole_microseconds()).unwrap();
@@ -831,7 +831,7 @@ async fn prune_cron_runs_deletes_the_runs_that_finished_30_days_ago_and_no_later
 }
 
 /// A key that no cron claims any more, as a deploy removed it, whose pod died with its run open:
-/// the scheduler's prune closes that run as interrupted, as it is overdue, where no claim of its
+/// the scheduler's prune abandons that run, as it is overdue, where no claim of its
 /// key ever comes to. It leaves the open run of another such key, whose deadline is still to come.
 #[tokio::test]
 async fn prune_cron_runs_closes_the_overdue_run_of_a_key_that_no_cron_claims() {
@@ -854,7 +854,7 @@ async fn prune_cron_runs_closes_the_overdue_run_of_a_key_that_no_cron_claims() {
 
     let removed = runs(&client, "removed").await;
     assert_eq!(removed.len(), 1, "{removed:?}");
-    assert_eq!((removed[0].outcome.as_deref(), &removed[0].error), (Some("interrupted"), &None));
+    assert_eq!((removed[0].outcome.as_deref(), &removed[0].error), (Some("abandoned"), &None));
     let removed_too = runs(&client, "removed-too").await;
     assert_eq!(removed_too.len(), 1, "{removed_too:?}");
     assert_eq!(removed_too[0].finished_at, None, "{removed_too:?}");

@@ -9,7 +9,7 @@
 //!
 //! Each write is guarded, so that it touches one row or none, and says which: [`claim`] works out
 //! the slot itself, from the transaction's time, and inserts nothing where the slot is taken or a
-//! run is open, an overdue run is closed only once its deadline is [`OVERDUE_AFTER`] past, and
+//! run is open, an overdue run is abandoned only once its deadline is [`OVERDUE_AFTER`] past, and
 //! [`finish`] ends only a run that [`claim`] gave a [`Claimed`] for, and only while it is open,
 //! so the late end of one that was taken over changes nothing.
 
@@ -51,10 +51,11 @@ pub const TIMEOUT_MIN: Duration = Duration::from_millis(1);
 /// the latest, as `cron_runs_deadline_max` holds.
 pub const TIMEOUT_MAX: Duration = Duration::from_hours(24);
 
-/// How long a run stays open past its deadline before it is closed as a dead pod's: what the
+/// How long a run stays open past its deadline before it is abandoned as a dead pod's: what the
 /// clocks of two pods may differ by, and what the write of a run's end may take, which has
 /// [`ATTEMPTS_MAX`] attempts of [`TRANSACTION_TIMEOUT`] each at most, beside its waits for a
-/// connection.
+/// connection. `cron_runs_state` holds an `interrupted` run, a pod's own end, to within it of its
+/// deadline, in SQL of its own, which a test holds to this.
 pub const OVERDUE_AFTER: Duration = Duration::from_secs(60);
 
 // The write of a run's end, each of its attempts taking its whole time, ends within the margin.
@@ -267,9 +268,17 @@ pub enum Outcome {
     Success,
     /// An error that the job returned, a panic, or its timeout, with what it said.
     Failure,
-    /// A job that the stop cut short, or a run whose pod died, which the next claim of its key, or
-    /// the prune, closed.
+    /// Ended by its own pod with work left: a job that the stop cut short, or that saw the stop
+    /// and returned, or a slot claimed as the drain began, which started no job. So within
+    /// [`OVERDUE_AFTER`] of its deadline, as `cron_runs_state` holds: a later one is refused, and
+    /// the run is left open for the next claim to abandon.
     Interrupted,
+    /// Closed by another pod, or the prune, as still open [`OVERDUE_AFTER`] past its deadline: its
+    /// pod died, or lost the answer to its claim's `COMMIT`, so whether its job ran, or how far, is
+    /// unknown. Or closed by a person, at any time, once its pod is known gone, as the comment on
+    /// `cron_runs_delete_finished` says to. No [`Ended`] is one, so a pod never abandons its own
+    /// run.
+    Abandoned,
 }
 
 impl Outcome {
@@ -280,6 +289,7 @@ impl Outcome {
             Self::Success => "success",
             Self::Failure => "failure",
             Self::Interrupted => "interrupted",
+            Self::Abandoned => "abandoned",
         }
     }
 }
@@ -293,7 +303,8 @@ impl ToSql<sql_types::CronOutcome, Pg> for Outcome {
 }
 
 /// How a run that its pod finishes ended: an [`Outcome`], with the error that a failure holds and
-/// nothing else does, as `cron_runs_state` holds the table to.
+/// nothing else does, as `cron_runs_state` holds the table to. Never [`Outcome::Abandoned`], which
+/// is another pod's end of it, or a person's.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Ended {
     Success,
@@ -343,14 +354,14 @@ pub struct Claim {
     pub slot: OffsetDateTime,
     /// The run, where this took the slot.
     pub run: Option<Claimed>,
-    /// Whether an overdue run of the key was closed first.
-    pub interrupted: bool,
+    /// Whether an overdue run of the key was abandoned first.
+    pub abandoned: bool,
 }
 
 /// Claims the slot of `key` that the transaction's time is in, every `interval`, a run that starts
-/// then and has until `timeout` after it, and says whether this claimed it. First it closes the
-/// key's open run as interrupted, if its deadline is [`OVERDUE_AFTER`] past: a live pod never holds
-/// a run past its deadline, so one still open past it, by more than that margin, is a dead pod's.
+/// then and has until `timeout` after it, and says whether this claimed it. First it abandons the
+/// key's open run, if its deadline is [`OVERDUE_AFTER`] past: a live pod never holds a run past its
+/// deadline, so one still open past it, by more than that margin, is a dead pod's.
 ///
 /// Nothing is inserted where the slot is taken, or where `key` has a run open still, as
 /// `cron_runs_one_open` holds: the run that outlasts its interval makes the next slot skip.
@@ -362,7 +373,7 @@ pub async fn claim(
 ) -> Result<Claim, Error> {
     let now = conn.now();
     let slot = interval.slot_of(now.get());
-    let interrupted = interrupt_overdue(conn, key).await?;
+    let abandoned = abandon_overdue(conn, key).await?;
     let insert = diesel::insert_into(cron_runs::table)
         .values((
             cron_runs::key.eq(key),
@@ -377,35 +388,35 @@ pub async fn claim(
         .on_conflict_do_nothing();
     let claimed = insert.execute_at_most_one(conn).await?;
     let run = claimed.then_some(Claimed { key, slot });
-    Ok(Claim { now: now.get(), slot, run, interrupted })
+    Ok(Claim { now: now.get(), slot, run, abandoned })
 }
 
-/// Closes the open run of `key` as interrupted, at the transaction's time, if its deadline is
+/// Closes the open run of `key` as abandoned, at the transaction's time, if its deadline is
 /// [`OVERDUE_AFTER`] before it, and says whether there was one. A key has one open run at most,
 /// which `cron_runs_one_open` holds.
-async fn interrupt_overdue(conn: &mut WriteConn<'_>, key: Key) -> Result<bool, Error> {
+async fn abandon_overdue(conn: &mut WriteConn<'_>, key: Key) -> Result<bool, Error> {
     let now = conn.now();
     let overdue = cron_runs::table
         .filter(cron_runs::key.eq(key))
         .filter(cron_runs::finished_at.is_null())
         .filter(cron_runs::deadline.lt(now.get() - OVERDUE_AFTER));
-    let interrupt = diesel::update(overdue).set((
+    let abandon = diesel::update(overdue).set((
         cron_runs::finished_at.eq(now),
-        cron_runs::outcome.eq(Outcome::Interrupted),
-        // Written out, as each column is, though NULL is what an interrupted run holds already.
+        cron_runs::outcome.eq(Outcome::Abandoned),
+        // Written out, as each column is, though NULL is what an open run holds already.
         cron_runs::error.eq(None::<CronError>),
     ));
-    interrupt.execute_at_most_one(conn).await
+    abandon.execute_at_most_one(conn).await
 }
 
-/// Closes as interrupted the open runs of any key whose deadline is [`OVERDUE_AFTER`] before the
+/// Closes as abandoned the open runs of any key whose deadline is [`OVERDUE_AFTER`] before the
 /// transaction's time, those due longest ago first, `batch` at most, and gives back how many. A
 /// claim closes its own key's, but a key that no cron claims any more, as a deploy removed it, has
 /// no claim to: the prune does it here, so that its dead pod's run is closed and, in time, pruned.
 /// `cron_runs_one_open` holds the open runs, one for each key, so the read is of those alone. A
 /// run that another transaction has locked, as a claim of its key closing it, is skipped, for the
 /// next prune: this never waits on a claim, nor makes one wait.
-pub async fn interrupt_all_overdue(
+pub async fn abandon_all_overdue(
     conn: &mut WriteConn<'_>,
     batch: NonZeroU16,
 ) -> Result<usize, Error> {
@@ -422,17 +433,17 @@ pub async fn interrupt_all_overdue(
         .limit(i64::from(batch.get()))
         .for_update()
         .skip_locked();
-    let interrupt = diesel::update(cron_runs::table.filter(cron_runs::id.eq_any(overdue))).set((
+    let abandon = diesel::update(cron_runs::table.filter(cron_runs::id.eq_any(overdue))).set((
         cron_runs::finished_at.eq(now),
-        cron_runs::outcome.eq(Outcome::Interrupted),
+        cron_runs::outcome.eq(Outcome::Abandoned),
         cron_runs::error.eq(None::<CronError>),
     ));
-    interrupt.execute_at_most(conn, usize::from(batch.get())).await
+    abandon.execute_at_most(conn, usize::from(batch.get())).await
 }
 
 /// Finishes `run` as `ended`, at the transaction's time, if it is still open, and says whether it
-/// was. Guarded by `finished_at IS NULL`, so a run that the next claim closed as interrupted, as
-/// its pod looked dead, keeps that end, and the late finish changes nothing.
+/// was. Guarded by `finished_at IS NULL`, so a run that the next claim abandoned, as its pod looked
+/// dead, keeps that end, and the late finish changes nothing.
 pub async fn finish(conn: &mut WriteConn<'_>, run: &Claimed, ended: &Ended) -> Result<bool, Error> {
     let now = conn.now();
     let open = cron_runs::table.find((run.key, run.slot)).filter(cron_runs::finished_at.is_null());
@@ -446,7 +457,7 @@ pub async fn finish(conn: &mut WriteConn<'_>, run: &Claimed, ended: &Ended) -> R
 
 /// Deletes the oldest runs that finished before `before`, of any key, `batch` at most, and gives
 /// back how many: fewer than `batch` where it left none. A run that is open stays, however old,
-/// until [`interrupt_all_overdue`] closes it. A batch, and not each run past the age, as a delete
+/// until [`abandon_all_overdue`] closes it. A batch, and not each run past the age, as a delete
 /// of them all has no bound: after prunes that failed for a while, it would run past
 /// `statement_timeout`, and fail each time after. The caller deletes a batch in each transaction,
 /// until one comes back short. `cron_runs_finished` gives the oldest without a read of the table.

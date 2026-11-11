@@ -94,13 +94,16 @@ jobs:
       # neither. Before nix, as this needs only git. On a push too: a pull request's run can predate
       # what merged ahead of it, and `publish` needs this job.
       #
-      # Except samples', which is edited in place while the scaffold grows, as no database that ran
-      # it holds data that matters. A deletion is a change here too, and a pull request runs its own
-      # copy of this file, so the exception goes in a pull request after the one that deletes it.
+      # Except samples' and cron_runs', which are edited in place while the scaffold grows, as no
+      # database that ran them holds data that matters. A deletion is a change here too, and a pull
+      # request runs its own copy of this file, so the exception goes in a pull request after the
+      # one that deletes it.
       - name: Migrations only grow
         run: |
           changed="$(git diff --no-renames --name-only --diff-filter=a HEAD^1 HEAD -- migrations/ \
-            ':(exclude)migrations/2026-11-08-130256-0000_samples/')"
+            ':(exclude)migrations/2026-11-08-130256-0000_samples/' \
+            ':(exclude)migrations/2026-11-11-120000-0000_cron_runs/' \
+            ':(exclude)migrations/2026-11-11-190000-0000_cron_runs_deadline_and_delete/')"
           if [ -n "$changed" ]; then
             printf '%s\n' "$changed" >&2
             echo "a database that ran these never sees the change: add a new migration" >&2

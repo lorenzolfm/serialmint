@@ -36,7 +36,9 @@
 //! write of its own too, guarded by the run being open, so a run that another pod closed (below)
 //! keeps that end. A job that returns an error or panics is a `failure`, with what it said. One
 //! that sees its [`Stop`] and returns [`JobEnd::Interrupted`], with work left, is `interrupted`.
-//! Nothing runs it again within its slot, and the next slot runs as usual.
+//! Nothing runs it again within its slot, and the next slot runs as usual. A run is deleted only
+//! once it has finished, as the table holds, so a run that looks stuck is closed with an `UPDATE`,
+//! as `abandoned`, and keeps its slot taken.
 //!
 //! # Timeouts, and the pods that die
 //!
@@ -45,9 +47,10 @@
 //! the server. So a live pod never runs a job past its run's deadline, which is the claim's time
 //! plus the timeout. A run still open [`OVERDUE_AFTER`] past its deadline is then a dead pod's, as
 //! that also covers the skew of two clocks and the write of the end, and the next claim of its key
-//! closes it as `interrupted`, and then claims as any does: the slot that it is in, unless the run
+//! closes it as `abandoned`, and then claims as any does: the slot that it is in, unless the run
 //! that it closed is of that slot, which then runs no more. A key that no cron claims any more, as
-//! a deploy removed it, has its overdue run closed by the prune instead.
+//! a deploy removed it, has its overdue run abandoned by the prune instead. `abandoned` is never a
+//! pod's end of its own run, so it says that a pod died, where `interrupted` is a pod's own stop.
 //!
 //! What that misses is a pod that freezes past the deadline, such as a VM that is paused: a future
 //! that was polled last before the freeze is dropped only once the pod thaws, so its job can run on
@@ -55,8 +58,8 @@
 //! one whose writes would conflict with the next run's, holds a lock of its own.
 //!
 //! A pod that loses the answer to its claim's `COMMIT` doesn't know whether it claimed the slot,
-//! and skips it. Where the claim did commit, the run stays open until it is overdue, and is closed
-//! as `interrupted` with no job having run.
+//! and skips it. Where the claim did commit, the run stays open until it is overdue, and is
+//! `abandoned` with no job having run.
 //!
 //! # The drain, and the stop
 //!
@@ -81,11 +84,11 @@
 //!
 //! # The prune
 //!
-//! `prune-cron-runs` closes, each hour, the overdue runs of any key, and then deletes the runs that
-//! finished more than [`PRUNE_AFTER`] ago, a batch in each transaction, as [`delete_in_batches`]
-//! does, so that no statement has to delete a backlog whole within `statement_timeout`.
-//! [`Schedule::new`] holds the runs that a schedule's crons finish in an hour to half of what one
-//! prune deletes, so the next catches up on one that failed.
+//! `prune-cron-runs` abandons, each hour, the overdue runs of any key, and then deletes the runs
+//! that finished more than [`PRUNE_AFTER`] ago, a batch in each transaction, as
+//! [`delete_in_batches`] does, so that no statement has to delete a backlog whole within
+//! `statement_timeout`. [`Schedule::new`] holds the runs that a schedule's crons finish in an hour
+//! to half of what one prune deletes, so the next catches up on one that failed.
 
 use std::{
     any::Any,
@@ -184,7 +187,7 @@ impl Cron {
     }
 }
 
-/// The scheduler's own cron: it closes the overdue runs of any key, and deletes the runs that
+/// The scheduler's own cron: it abandons the overdue runs of any key, and deletes the runs that
 /// finished more than [`PRUNE_AFTER`] ago, so that a cron of a minute doesn't add half a million
 /// rows a year.
 static PRUNE: Cron =
@@ -215,10 +218,10 @@ pub const RUNS_PER_PRUNE_MAX: u64 =
 async fn prune(context: Context, stop: Stop) -> Result<JobEnd, Error> {
     // One batch: each key has one open run at most, so a batch is as many keys that a deploy
     // removed while a dead pod's run of each was open, and the next prune closes any past it.
-    let interrupt = async |conn: &mut db::WriteConn<'_>| {
-        cron_runs::interrupt_all_overdue(conn, PRUNE_BATCH_ROWS_MAX).await
+    let abandon = async |conn: &mut db::WriteConn<'_>| {
+        cron_runs::abandon_all_overdue(conn, PRUNE_BATCH_ROWS_MAX).await
     };
-    let interrupted = context.db.write(interrupt).await?;
+    let abandoned = context.db.write(abandon).await?;
     let batch = || {
         context.db.write(async |conn| {
             let before = conn.now().get() - PRUNE_AFTER;
@@ -227,9 +230,9 @@ async fn prune(context: Context, stop: Stop) -> Result<JobEnd, Error> {
     };
     let deleted = delete_in_batches(&stop, PRUNE_BATCH_ROWS_MAX, PRUNE_BATCHES_MAX, batch).await?;
     tracing::info!(
-        interrupted,
+        abandoned,
         pruned = deleted.rows,
-        "closed the overdue runs that no claim did, and pruned those that finished long ago"
+        "abandoned the overdue runs that no claim did, and pruned those that finished long ago"
     );
     Ok(deleted.end)
 }
@@ -324,7 +327,7 @@ impl Schedule {
                 return Err(ScheduleError::SameKey(cron.key));
             }
         }
-        let runs: u64 = crons.iter().map(|cron| runs_per_prune(cron.interval.get())).sum();
+        let runs: u64 = crons.iter().map(|cron| runs_per_prune(cron.interval)).sum();
         if runs > RUNS_PER_PRUNE_MAX {
             return Err(ScheduleError::TooFrequent(runs));
         }
@@ -336,9 +339,8 @@ impl Schedule {
 /// never overlap, so each after the first to finish in it started after that one finished, in a
 /// slot from the one before the window's start to its end: one for each slot that starts in the
 /// window, and two more. Each pod's clock is its own, so the count is good to within their skew.
-fn runs_per_prune(interval: Duration) -> u64 {
-    assert!(!interval.is_zero());
-    let slots = PRUNE_INTERVAL.as_millis().div_ceil(interval.as_millis());
+fn runs_per_prune(interval: Interval) -> u64 {
+    let slots = PRUNE_INTERVAL.as_millis().div_ceil(interval.get().as_millis());
     let runs = u64::try_from(slots).unwrap_or_else(|_| unreachable!("{slots}")) + 2;
     assert!(runs >= 3);
     runs
@@ -465,14 +467,14 @@ async fn slot(
     let span = tracing::Span::current();
     span.record("cron.slot", tracing::field::display(claim.slot));
     span.record("cron.claimed", claim.run.is_some());
-    if claim.interrupted {
-        tracing::warn!("a run that was overdue, of a pod that looks dead, is interrupted");
+    if claim.abandoned {
+        tracing::warn!("a run that was overdue, of a pod that looks dead, is abandoned");
     }
     if let Some(run) = &claim.run {
         let claimed = ClaimedSlot { cron, run: run.clone(), deadline: woke + cron.timeout.get() };
         claimed.run(context.clone(), writes, draining, stop.clone()).await;
     }
-    next_slot_at(answered, &claim, cron.interval.get(), Instant::now())
+    next_slot_at(answered, &claim, cron.interval, Instant::now())
 }
 
 /// The scheduler's own writes, a claim or a run's end, which this pod makes one at a time. Two at
@@ -556,7 +558,8 @@ impl fmt::Display for WriteError {
 /// next slot starts a little late here, never early, so its claim is never of the slot before. One
 /// that `at` is past already, as after a run that outlasted its interval, is skipped, for the first
 /// that starts after `at`.
-fn next_slot_at(answered: Instant, claim: &Claim, interval: Duration, at: Instant) -> Instant {
+fn next_slot_at(answered: Instant, claim: &Claim, interval: Interval, at: Instant) -> Instant {
+    let interval = interval.get();
     let until = claim.slot + interval - claim.now;
     assert!(until.is_positive(), "{until} from {} to {}", claim.now, claim.slot);
     let until = Duration::try_from(until).unwrap_or_else(|_| unreachable!("{until}"));
@@ -630,8 +633,8 @@ impl ClaimedSlot {
         }
     }
 
-    /// Writes `ended`, unless the run is closed already, as one that another pod took for a dead
-    /// pod's. A write that fails leaves the run open, until the next claim finds it overdue.
+    /// Writes `ended`, unless the run is closed already, as one that another pod abandoned as a
+    /// dead pod's. A write that fails leaves the run open, until the next claim finds it overdue.
     async fn finish(&self, writes: &Writes, ended: Ended) {
         match writes.finish(&self.run, ended).await {
             Ok(true) => {},
@@ -716,8 +719,9 @@ mod tests {
     use tokio::time::Instant;
 
     use super::{
-        Claim, Cron, Deleted, JobEnd, JobFuture, RUNS_PER_PRUNE_MAX, Schedule, ScheduleError,
-        WriteError, caught, delete_in_batches, next_slot_at, panic_text, runs_per_prune,
+        Claim, Cron, Deleted, Interval, JobEnd, JobFuture, RUNS_PER_PRUNE_MAX, Schedule,
+        ScheduleError, WriteError, caught, delete_in_batches, next_slot_at, panic_text,
+        runs_per_prune,
     };
 
     fn at(seconds: i64) -> OffsetDateTime {
@@ -725,7 +729,7 @@ mod tests {
     }
 
     fn claim(now: OffsetDateTime, slot: OffsetDateTime) -> Claim {
-        Claim { now, slot, run: None, interrupted: false }
+        Claim { now, slot, run: None, abandoned: false }
     }
 
     /// The next slot is the time left in this one after the claim was answered, and one that has
@@ -733,20 +737,21 @@ mod tests {
     #[test]
     fn the_next_slot_is_the_first_that_starts_after_now() {
         let interval = Duration::from_millis(300);
+        let every = Interval::new(interval);
         let answered = Instant::now();
         let claimed = claim(at(10) + time::Duration::milliseconds(50), at(10));
         let next = answered + Duration::from_millis(250);
 
-        assert_eq!(next_slot_at(answered, &claimed, interval, answered), next);
+        assert_eq!(next_slot_at(answered, &claimed, every, answered), next);
         let almost = next - Duration::from_millis(1);
-        assert_eq!(next_slot_at(answered, &claimed, interval, almost), next);
-        assert_eq!(next_slot_at(answered, &claimed, interval, next), next + interval);
+        assert_eq!(next_slot_at(answered, &claimed, every, almost), next);
+        assert_eq!(next_slot_at(answered, &claimed, every, next), next + interval);
         let late = next + Duration::from_millis(299);
-        assert_eq!(next_slot_at(answered, &claimed, interval, late), next + interval);
+        assert_eq!(next_slot_at(answered, &claimed, every, late), next + interval);
         let later = next + Duration::from_millis(300);
-        assert_eq!(next_slot_at(answered, &claimed, interval, later), next + interval * 2);
+        assert_eq!(next_slot_at(answered, &claimed, every, later), next + interval * 2);
         let much_later = next + Duration::from_millis(1_000);
-        assert_eq!(next_slot_at(answered, &claimed, interval, much_later), next + interval * 4);
+        assert_eq!(next_slot_at(answered, &claimed, every, much_later), next + interval * 4);
     }
 
     static UNIQUE: [Cron; 2] = [
@@ -862,10 +867,10 @@ mod tests {
     /// prune deletes keeps up with twice over: 100,000, as a literal, so that it is held.
     #[test]
     fn the_runs_in_a_prune_s_interval_are_its_slots_and_two() {
-        assert_eq!(runs_per_prune(Duration::from_hours(1)), 3);
-        assert_eq!(runs_per_prune(Duration::from_hours(7 * 24)), 3);
-        assert_eq!(runs_per_prune(Duration::from_secs(1)), 3_602);
-        assert_eq!(runs_per_prune(Duration::from_millis(7)), 514_288);
+        assert_eq!(runs_per_prune(Interval::new(Duration::from_hours(1))), 3);
+        assert_eq!(runs_per_prune(Interval::new(Duration::from_hours(7 * 24))), 3);
+        assert_eq!(runs_per_prune(Interval::new(Duration::from_secs(1))), 3_602);
+        assert_eq!(runs_per_prune(Interval::new(Duration::from_millis(7))), 514_288);
         assert_eq!(RUNS_PER_PRUNE_MAX, 100_000);
     }
 

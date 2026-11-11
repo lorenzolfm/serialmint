@@ -1,10 +1,10 @@
 //! What `queries::cron_runs` holds on its own, on a clock that each test sets: a claim takes the
-//! slot that the clock is in, once, and none while its key has a run open, an overdue run is closed
-//! only once its deadline is `OVERDUE_AFTER` past, by its key's claim or by the prune's for any
-//! key, a finish ends an open run once and a closed one never, and a prune deletes only what
-//! finished before its time, the oldest first, a batch at most. Each run is read back from outside
-//! `Db`. Last, the rules that are written twice, held to the table's: a key's, an error's, and a
-//! slot's.
+//! slot that the clock is in, once, and none while its key has a run open, an overdue run is
+//! abandoned only once its deadline is `OVERDUE_AFTER` past, by its key's claim or by the prune's
+//! for any key, a finish ends an open run once and a closed one never, and a prune deletes only
+//! what finished before its time, the oldest first, a batch at most. Each run is read back from
+//! outside `Db`. Last, the rules that are written twice, held to the table's: a key's, an error's,
+//! a slot's, and a timeout's.
 
 use std::{
     num::{NonZeroU16, NonZeroUsize},
@@ -97,10 +97,9 @@ impl Setup {
         finish.await
     }
 
-    async fn interrupt_all_overdue(&self, batch: NonZeroU16) -> Result<usize, Error> {
-        let interrupt =
-            self.db.write(async |conn| cron_runs::interrupt_all_overdue(conn, batch).await);
-        interrupt.await
+    async fn abandon_all_overdue(&self, batch: NonZeroU16) -> Result<usize, Error> {
+        let abandon = self.db.write(async |conn| cron_runs::abandon_all_overdue(conn, batch).await);
+        abandon.await
     }
 
     /// Each run, as the table holds it, in the order of its key and its slot.
@@ -176,7 +175,7 @@ async fn a_slot_is_claimed_once_and_none_while_its_key_has_a_run_open() {
 
     setup.at(5);
     let claim = setup.claim(KEY).await.unwrap();
-    assert_eq!((claim.now, claim.slot, claim.interrupted), (at(5), at(0), false));
+    assert_eq!((claim.now, claim.slot, claim.abandoned), (at(5), at(0), false));
     let first = claim.run.unwrap();
     assert_eq!(setup.claim(KEY).await.unwrap().run, None);
     setup.at(65);
@@ -248,7 +247,7 @@ fn a_run_is_overdue_a_minute_past_its_deadline() {
 }
 
 /// A claim first closes its key's open run whose deadline is a minute before the claim's time: not
-/// one at it, nor another key's. It is closed at the transaction's time, as interrupted, and the
+/// one at it, nor another key's. It is closed at the transaction's time, as abandoned, and the
 /// claim takes the slot that it is in. The late finish of the run that was closed changes nothing.
 #[tokio::test]
 async fn a_claim_closes_its_key_s_run_once_it_is_a_minute_past_its_deadline() {
@@ -261,15 +260,15 @@ async fn a_claim_closes_its_key_s_run_once_it_is_a_minute_past_its_deadline() {
 
     setup.at(overdue_at);
     let claim = setup.claim(KEY).await.unwrap();
-    assert_eq!((claim.interrupted, claim.run), (false, None));
+    assert_eq!((claim.abandoned, claim.run), (false, None));
     assert_eq!(setup.runs().await.unwrap(), [open(KEY, 0, 5), open(OTHER, 0, 5)]);
 
     setup.at(overdue_at + 1);
     let claim = setup.claim(KEY).await.unwrap();
-    assert_eq!((claim.interrupted, claim.slot), (true, at(120)));
+    assert_eq!((claim.abandoned, claim.slot), (true, at(120)));
     assert!(claim.run.is_some());
-    let interrupted = finished(open(KEY, 0, 5), overdue_at + 1, Outcome::Interrupted, None);
-    let runs = [interrupted, open(KEY, 120, overdue_at + 1), open(OTHER, 0, 5)];
+    let abandoned = finished(open(KEY, 0, 5), overdue_at + 1, Outcome::Abandoned, None);
+    let runs = [abandoned, open(KEY, 120, overdue_at + 1), open(OTHER, 0, 5)];
     assert_eq!(setup.runs().await.unwrap(), runs);
 
     setup.at(overdue_at + 5);
@@ -297,16 +296,16 @@ async fn the_overdue_runs_of_any_key_are_closed_due_longest_ago_first_a_batch_at
 
     // Past the deadlines at 60 and 90 by more than the minute, and not past 160's.
     setup.at(151);
-    assert_eq!(setup.interrupt_all_overdue(NonZeroU16::MIN).await.unwrap(), 1);
-    let first = finished(open(KEY, 0, 0), 151, Outcome::Interrupted, None);
+    assert_eq!(setup.abandon_all_overdue(NonZeroU16::MIN).await.unwrap(), 1);
+    let first = finished(open(KEY, 0, 0), 151, Outcome::Abandoned, None);
     let runs = [first.clone(), open(OTHER, 0, 30), done.clone(), open(third, 60, 100)];
     assert_eq!(setup.runs().await.unwrap(), runs);
 
     setup.at(152);
     let ten = NonZeroU16::new(10).unwrap();
-    assert_eq!(setup.interrupt_all_overdue(ten).await.unwrap(), 1);
-    assert_eq!(setup.interrupt_all_overdue(ten).await.unwrap(), 0);
-    let second = finished(open(OTHER, 0, 30), 152, Outcome::Interrupted, None);
+    assert_eq!(setup.abandon_all_overdue(ten).await.unwrap(), 1);
+    assert_eq!(setup.abandon_all_overdue(ten).await.unwrap(), 0);
+    let second = finished(open(OTHER, 0, 30), 152, Outcome::Abandoned, None);
     assert_eq!(setup.runs().await.unwrap(), [first, second, done, open(third, 60, 100)]);
 }
 

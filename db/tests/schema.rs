@@ -2,7 +2,7 @@
 //! service or a later migration would send it. Each is refused for its own reason, the SQLSTATE
 //! that the rule gives, so that one refused for some other reason, such as a typo, fails.
 
-use db::testing::Database;
+use db::{queries::cron_runs::OVERDUE_AFTER, testing::Database};
 use tokio_postgres::{Client, NoTls, error::SqlState};
 
 /// What each statement starts from: one row of each table. The sample's secret is in the shape of a
@@ -177,6 +177,11 @@ const REFUSALS: &[(&str, &str, SqlState)] = &[
         SqlState::CHECK_VIOLATION,
     ),
     (
+        "a cron run's error on an abandonment",
+        "UPDATE cron_runs SET finished_at = started_at, outcome = 'abandoned', error = 'refused'",
+        SqlState::CHECK_VIOLATION,
+    ),
+    (
         "a cron run's error while it is open",
         "UPDATE cron_runs SET error = 'refused'",
         SqlState::CHECK_VIOLATION,
@@ -256,6 +261,7 @@ const REFUSALS: &[(&str, &str, SqlState)] = &[
         "UPDATE cron_runs SET deadline = started_at",
         SqlState::CHECK_VIOLATION,
     ),
+    // A microsecond past the most: a day of the session's time zone can be 25 hours.
     (
         "a cron run whose deadline is past a day after its start",
         "UPDATE cron_runs SET deadline = started_at + INTERVAL '24 hours 1 microsecond'",
@@ -483,19 +489,33 @@ async fn a_cron_run_changes_only_when_it_finishes_once() {
     assert_eq!(read, (true, "failure".to_owned(), "refused".to_owned()));
 }
 
-/// In turn, on the one run: its delete and the table's truncate, which the trigger refuses while
-/// it is open, its finish, and its delete once it has finished, which it lets through. `None`
-/// where the statement is let through.
+/// In turn, on the one run: what the trigger refuses while it is open, a `DELETE` and a `TRUNCATE`,
+/// its finish, and the `DELETE` that it lets through after, and the `TRUNCATE` too, of a table of
+/// finished runs. `None` where the statement is let through.
 const RUN_DELETES: &[(&str, &str, Option<SqlState>)] = &[
-    ("an open run's delete", "DELETE FROM cron_runs", Some(SqlState::CHECK_VIOLATION)),
-    ("a truncate with a run open", "TRUNCATE cron_runs", Some(SqlState::CHECK_VIOLATION)),
-    ("the finish", "UPDATE cron_runs SET finished_at = started_at, outcome = 'success'", None),
-    ("a finished run's delete", "DELETE FROM cron_runs", None),
+    ("an open run deleted", "DELETE FROM cron_runs", Some(SqlState::CHECK_VIOLATION)),
+    ("a table with an open run truncated", "TRUNCATE cron_runs", Some(SqlState::CHECK_VIOLATION)),
+    (
+        "the finish, as abandoned, as a person would close one that looks stuck",
+        "UPDATE cron_runs SET finished_at = started_at, outcome = 'abandoned'",
+        None,
+    ),
+    ("a finished run deleted", "DELETE FROM cron_runs", None),
+    (
+        "a finished run",
+        "INSERT INTO cron_runs (key, interval_ms, slot, started_at, deadline, finished_at, outcome)
+         VALUES (
+           'a-cron', 60000, '2026-11-08 12:00:00+00', '2026-11-08 12:00:01+00',
+           '2026-11-08 12:01:01+00', '2026-11-08 12:00:02+00', 'success'
+         )",
+        None,
+    ),
+    ("a table of finished runs truncated", "TRUNCATE cron_runs", None),
 ];
 
-/// An open run is deleted by no one, as its row holds its key to one run while its job runs, and
-/// the table isn't truncated while one is open. A finished run is deleted, as the prune does. Each
-/// refusal is the trigger's own, named, so that one refused for another reason fails.
+/// A run is deleted only once it has finished, whoever deletes it, so that no slot and no key is
+/// freed while a job may still run. Each refusal is the trigger's own, named, so that one refused
+/// for another reason fails.
 #[tokio::test]
 async fn a_cron_run_is_deleted_only_once_it_has_finished() {
     let (_database, client) = setup().await.unwrap();
@@ -514,8 +534,6 @@ async fn a_cron_run_is_deleted_only_once_it_has_finished() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     let count = client.query_one("SELECT count(*) FROM cron_runs", &[]).await.unwrap();
     assert_eq!(count.get::<_, i64>(0), 0);
-    // With none open, a truncate is let through.
-    client.batch_execute("TRUNCATE cron_runs").await.unwrap();
 }
 
 /// An outcome that a later migration adds, with no case of its own in `cron_runs_state`, is
@@ -529,4 +547,25 @@ async fn a_cron_run_s_outcome_that_its_state_has_no_case_for_is_refused() {
     let refused = client.batch_execute(finish).await.unwrap_err();
     let refused = refused.as_db_error().map(|error| (error.code(), error.constraint()));
     assert_eq!(refused, Some((&SqlState::CHECK_VIOLATION, Some("cron_runs_state"))));
+}
+
+/// An `interrupted` run is a pod's own end, so finished within `OVERDUE_AFTER` of its deadline:
+/// one at the margin is let through, and one a microsecond past it is refused, as a person or a
+/// pod that thawed from a freeze would close it, by `cron_runs_state`. Of the constant, so that
+/// the SQL's own 60 s is held to it.
+#[tokio::test]
+async fn an_interrupted_run_finishes_within_overdue_after_of_its_deadline() {
+    let (_database, client) = setup().await.unwrap();
+    let margin = OVERDUE_AFTER.as_micros();
+    let interrupt = |micros: u128| {
+        format!(
+            "UPDATE cron_runs SET outcome = 'interrupted',
+               finished_at = deadline + INTERVAL '{micros} microseconds'"
+        )
+    };
+
+    let refused = client.batch_execute(&interrupt(margin + 1)).await.unwrap_err();
+    let refused = refused.as_db_error().map(|error| (error.code(), error.constraint()));
+    assert_eq!(refused, Some((&SqlState::CHECK_VIOLATION, Some("cron_runs_state"))));
+    client.batch_execute(&interrupt(margin)).await.unwrap();
 }
