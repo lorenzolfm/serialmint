@@ -23,7 +23,7 @@ use scaffold::{
     cron::{self, Context, Schedule},
     crons::CRONS,
 };
-use stop::{Failures, Tasks};
+use stop::{Drain, Draining, Failures, Tasks};
 use telemetry::Telemetry;
 use tokio::{
     net::TcpListener,
@@ -34,8 +34,7 @@ use crate::{
     env::Settings,
     migrate::MigrateWait,
     shutdown::{
-        DRAIN_MAX, Drain, DrainWindow, Draining, FINISHED_BY, FLUSH_MAX, SHUTDOWN_MAX, Signal,
-        Signals, WAIT_MIN,
+        DRAIN_MAX, DrainWindow, FINISHED_BY, FLUSH_MAX, SHUTDOWN_MAX, Signal, Signals, WAIT_MIN,
     },
     state::AppState,
 };
@@ -80,11 +79,11 @@ const _: () = assert!(telemetry::EXPORT_TIMEOUT.as_nanos() < FLUSH_MAX.as_nanos(
 /// 3. **Signal:** at the first SIGTERM or SIGINT, the drain begins: gRPC's health says
 ///    `NOT_SERVING` and `/readyz` 503, and both serve on for the drain window, so that a load
 ///    balancer sees it. A standby gives up its wait for the leader's lock here, so that it never
-///    takes the lock in its drain.
+///    takes the lock in its drain. No cron claims again either, and a job that runs runs on.
 /// 4. **Stop:** the set's stop comes. Each server stops accepting and finishes what it has in
 ///    flight. gRPC's health first ends each watch of it, a stream that would otherwise run on. The
-///    leader's tasks finish too, and then the leader lets its lock go, for the next to take. No
-///    cron claims again, and a job that runs sees the stop, and its run's end is written.
+///    leader's tasks finish too, and then the leader lets its lock go, for the next to take. A
+///    cron's job that runs sees the stop, and its run's end is written.
 /// 5. **Wait:** every task, by [`FINISHED_BY`] after the signal, one that fails leaving the rest
 ///    their time. Each failure, and each task that still runs then, is named in the log, and the
 ///    process ends with 1. One that fails in the drain window cuts the window short, and the rest
@@ -216,7 +215,7 @@ async fn run(state: AppState, boot: Boot, drain_window: DrainWindow) -> Ran {
     let flush_by = signalled + SHUTDOWN_MAX;
     let drain_seconds = drain_window.get().as_secs();
     tracing::info!(signal = signal.name(), drain_seconds, "draining");
-    // Begins the drain, which both servers and the leader see.
+    // Begins the drain, which both servers, the leader and the crons see.
     drop(drain);
     // As `DrainWindow` parses it, so that the wait after it has at least `WAIT_MIN`.
     assert!(drain_window.get() <= DRAIN_MAX, "{:?}", drain_window.get());
@@ -283,8 +282,8 @@ fn ready(
     let (grpc_state, grpc_draining) = (state.clone(), draining.clone());
     tasks.spawn("gRPC", |stop| grpc::serve(grpc, grpc_state, grpc_draining, stop.closed()));
     let (db, leader_draining) = (state.db.clone(), draining.clone());
-    let context = Context { db: state.db.clone() };
-    tasks.spawn("crons", |stop| cron::run(schedule, context, stop));
+    let (context, crons_draining) = (Context { db: state.db.clone() }, draining.clone());
+    tasks.spawn("crons", |stop| cron::run(schedule, context, crons_draining, stop));
     tasks.spawn("REST", |stop| rest::serve(rest, state, draining, stop.closed()));
     tasks.spawn("leader", |stop| leader::lead(db, leader_draining, stop));
     (drain, tasks)

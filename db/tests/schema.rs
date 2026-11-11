@@ -257,6 +257,16 @@ const REFUSALS: &[(&str, &str, SqlState)] = &[
         SqlState::CHECK_VIOLATION,
     ),
     (
+        "a cron run whose deadline is past a day after its start",
+        "UPDATE cron_runs SET deadline = started_at + INTERVAL '24 hours 1 microsecond'",
+        SqlState::CHECK_VIOLATION,
+    ),
+    (
+        "a cron run whose deadline never comes",
+        "UPDATE cron_runs SET deadline = 'infinity'",
+        SqlState::CHECK_VIOLATION,
+    ),
+    (
         "a second open run of one cron",
         "INSERT INTO cron_runs (key, interval_ms, slot, started_at, deadline) VALUES (
            'a-cron', 60000, '2026-11-08 12:01:00+00', '2026-11-08 12:01:01+00',
@@ -471,6 +481,41 @@ async fn a_cron_run_changes_only_when_it_finishes_once() {
     let row = client.query_one(select, &[]).await.unwrap();
     let read = (row.get::<_, bool>(0), row.get::<_, String>(1), row.get::<_, String>(2));
     assert_eq!(read, (true, "failure".to_owned(), "refused".to_owned()));
+}
+
+/// In turn, on the one run: its delete and the table's truncate, which the trigger refuses while
+/// it is open, its finish, and its delete once it has finished, which it lets through. `None`
+/// where the statement is let through.
+const RUN_DELETES: &[(&str, &str, Option<SqlState>)] = &[
+    ("an open run's delete", "DELETE FROM cron_runs", Some(SqlState::CHECK_VIOLATION)),
+    ("a truncate with a run open", "TRUNCATE cron_runs", Some(SqlState::CHECK_VIOLATION)),
+    ("the finish", "UPDATE cron_runs SET finished_at = started_at, outcome = 'success'", None),
+    ("a finished run's delete", "DELETE FROM cron_runs", None),
+];
+
+/// An open run is deleted by no one, as its row holds its key to one run while its job runs, and
+/// the table isn't truncated while one is open. A finished run is deleted, as the prune does. Each
+/// refusal is the trigger's own, named, so that one refused for another reason fails.
+#[tokio::test]
+async fn a_cron_run_is_deleted_only_once_it_has_finished() {
+    let (_database, client) = setup().await.unwrap();
+
+    let mut wrong = Vec::new();
+    for (label, statement, expected) in RUN_DELETES {
+        let ran = client.batch_execute(statement).await;
+        let refused_by = ran.as_ref().err().and_then(|error| error.as_db_error());
+        let refused_by = refused_by.map(|error| (error.code(), error.constraint()));
+        let expected = expected.as_ref().map(|code| (code, Some("cron_runs_delete_finished")));
+        if refused_by != expected {
+            wrong.push(format!("{label}: {ran:?}"));
+        }
+    }
+
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    let count = client.query_one("SELECT count(*) FROM cron_runs", &[]).await.unwrap();
+    assert_eq!(count.get::<_, i64>(0), 0);
+    // With none open, a truncate is let through.
+    client.batch_execute("TRUNCATE cron_runs").await.unwrap();
 }
 
 /// An outcome that a later migration adds, with no case of its own in `cron_runs_state`, is

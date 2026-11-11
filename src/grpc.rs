@@ -5,6 +5,7 @@ mod samples;
 
 use prost::Message as _;
 use prost_types::{FileDescriptorSet, ServiceDescriptorProto};
+use stop::Draining;
 use telemetry::Requests;
 use tokio::net::TcpListener;
 use tonic::{
@@ -24,7 +25,6 @@ use crate::{
         self,
         scaffold_service_server::{ScaffoldService, ScaffoldServiceServer},
     },
-    shutdown::Draining,
     state::AppState,
 };
 

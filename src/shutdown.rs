@@ -7,7 +7,6 @@
 
 use std::{fmt, io, str::FromStr, time::Duration};
 
-use stop::{Guard, Stop, Tasks};
 use tokio::signal::unix::{self, SignalKind, signal};
 
 /// From the signal to the exit, at most. Under the 30 seconds that Kubernetes waits by default
@@ -84,41 +83,6 @@ impl fmt::Display for DrainError {
             ),
         }
     }
-}
-
-/// Whether the drain has begun: from the signal on, for good, the process says that it isn't ready,
-/// and still serves. Clones share it. The drop of its [`Drain`] begins it, and so does the stop of
-/// the set that it is within, so no stop comes before it. A drain and not a stop, which comes after
-/// it, so a name of its own, though a [`Stop`] is under it.
-#[derive(Clone, Debug)]
-pub(crate) struct Draining(Stop);
-
-impl Draining {
-    /// A drain within `tasks` that hasn't begun, and the one [`Drain`] that begins it before the
-    /// set's stop.
-    #[must_use = "dropping the drain begins it"]
-    pub(crate) fn within(tasks: &Tasks) -> (Self, Drain) {
-        let (stop, guard) = tasks.child();
-        (Self(stop), Drain { _guard: guard })
-    }
-
-    /// Whether the drain has begun. Once it has, it has for good.
-    pub(crate) fn has_begun(&self) -> bool {
-        self.0.is_closed()
-    }
-
-    /// Resolves once the drain has begun, at once if it has. Holds a clone and no borrow, as
-    /// [`Stop::closed`] does.
-    pub(crate) fn begun(&self) -> impl Future<Output = ()> + Send + 'static + use<> {
-        self.0.closed()
-    }
-}
-
-/// The one way to begin the drain of its [`Draining`]: its drop, which every clone sees at once,
-/// as a [`Guard`]'s brings its stop.
-#[derive(Debug)]
-pub(crate) struct Drain {
-    _guard: Guard,
 }
 
 /// A signal that [`Signals`] takes.

@@ -19,7 +19,7 @@ use db::{
     Db, Error, WaitTimeout,
     queries::cron_runs::{
         self, Claim, Claimed, CronError, ERROR_SIZE_MAX, Ended, INTERVAL_MAX, Interval,
-        KEY_SIZE_MAX, Key, OVERDUE_AFTER, Outcome,
+        KEY_SIZE_MAX, Key, OVERDUE_AFTER, Outcome, TIMEOUT_MAX, Timeout,
     },
     testing::Database,
 };
@@ -41,7 +41,7 @@ const OTHER: Key = Key::new("another-cron");
 const EVERY: Interval = Interval::new(Duration::from_secs(60));
 
 /// A minute, as the timeout of each run here.
-const TIMEOUT: Duration = Duration::from_secs(60);
+const TIMEOUT: Timeout = Timeout::new(Duration::from_secs(60));
 
 /// The second `seconds` after the start of a minute in 2026, which each test's clock reads, so
 /// that the slot of a cron of a minute starts at each 60th.
@@ -78,7 +78,12 @@ impl Setup {
 
     /// A claim of the slot of `key` that the clock is in, every [`EVERY`].
     async fn claim(&self, key: Key) -> Result<Claim, Error> {
-        let claim = self.db.write(async |conn| cron_runs::claim(conn, key, EVERY, TIMEOUT).await);
+        self.claim_for(key, TIMEOUT).await
+    }
+
+    /// A claim of the slot of `key` that the clock is in, every [`EVERY`], of a run of `timeout`.
+    async fn claim_for(&self, key: Key, timeout: Timeout) -> Result<Claim, Error> {
+        let claim = self.db.write(async |conn| cron_runs::claim(conn, key, EVERY, timeout).await);
         claim.await
     }
 
@@ -149,7 +154,7 @@ fn open(key: Key, slot: i64, started: i64) -> Row {
         key: key.get().to_owned(),
         slot: micros_at(slot),
         started_at,
-        deadline: started_at + i64::try_from(TIMEOUT.as_micros()).unwrap_or(i64::MAX),
+        deadline: started_at + i64::try_from(TIMEOUT.get().as_micros()).unwrap_or(i64::MAX),
         finished_at: None,
         outcome: None,
         error: None,
@@ -220,6 +225,20 @@ async fn a_finish_ends_an_open_run_once_as_it_ended() {
         assert!(!setup.finish(run, Ended::Failure(CronError::cut("late"))).await.unwrap());
     }
     assert_eq!(setup.runs().await.unwrap(), expected);
+}
+
+/// The longest timeout gives a deadline that `cron_runs_deadline_max` takes, a day after the start,
+/// to the microsecond, and `schema.rs` has the table refuse one a microsecond past it.
+#[tokio::test]
+async fn the_longest_timeout_s_deadline_is_one_that_the_table_takes() {
+    let setup = Setup::new().await.unwrap();
+
+    setup.at(5);
+    let claim = setup.claim_for(KEY, Timeout::new(TIMEOUT_MAX)).await.unwrap();
+    assert!(claim.run.is_some());
+    let day = i64::try_from(TIMEOUT_MAX.as_micros()).unwrap();
+    let run = Row { deadline: micros_at(5) + day, ..open(KEY, 0, 5) };
+    assert_eq!(setup.runs().await.unwrap(), [run]);
 }
 
 /// A minute, written out, so that the margin is held and not only read.

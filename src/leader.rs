@@ -21,10 +21,10 @@ use db::{
     lock::{Held, Lock},
 };
 use scaffold::features::samples;
-use stop::{Stop, Tasks};
+use stop::{Draining, Stop, Tasks};
 use tokio::time::{Instant, sleep};
 
-use crate::shutdown::{Draining, LEADER_WAIT};
+use crate::shutdown::LEADER_WAIT;
 
 /// The pause after a wait for the lock that failed, as one does while the server is down, before
 /// the next wait.

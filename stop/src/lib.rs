@@ -12,6 +12,9 @@
 //! stop, or fails at any time, is a [`Failure`] that names it, and so is one that still runs at the
 //! deadline that the rest finish by. Nothing here names the project, and it depends on no crate of
 //! the workspace.
+//!
+//! A [`Draining`] within a set is the phase before its stop: the drop of its [`Drain`] begins it,
+//! and the set's stop does at the latest.
 
 use std::{
     collections::HashMap,
@@ -68,6 +71,43 @@ impl Drop for Guard {
     fn drop(&mut self) {
         self.0.cancel();
     }
+}
+
+/// Whether the drain has begun: a phase before the stop, from which, for good, a task winds down,
+/// as a server says that it isn't ready and still serves, and a worker takes no new work. Clones
+/// share it. The drop of its [`Drain`] begins it, and so does the stop of the set that it is
+/// within, so no stop of that set comes before it. A drain and not a stop, so a type of its own,
+/// though a [`Stop`] is under it, so that what takes both can't be handed one for the other.
+#[derive(Clone, Debug)]
+pub struct Draining(Stop);
+
+impl Draining {
+    /// A drain within `tasks` that hasn't begun, and the one [`Drain`] that begins it before the
+    /// set's stop.
+    #[must_use = "dropping the drain begins it"]
+    pub fn within(tasks: &Tasks) -> (Self, Drain) {
+        let (stop, guard) = tasks.child();
+        (Self(stop), Drain { _guard: guard })
+    }
+
+    /// Whether the drain has begun. Once it has, it has for good.
+    #[must_use]
+    pub fn has_begun(&self) -> bool {
+        self.0.is_closed()
+    }
+
+    /// Resolves once the drain has begun, at once if it has. Holds a clone and no borrow, as
+    /// [`Stop::closed`] does.
+    pub fn begun(&self) -> impl Future<Output = ()> + Send + 'static + use<> {
+        self.0.closed()
+    }
+}
+
+/// The one way to begin the drain of its [`Draining`]: its drop, which every clone sees at once,
+/// as a [`Guard`]'s brings its stop.
+#[derive(Debug)]
+pub struct Drain {
+    _guard: Guard,
 }
 
 /// The tasks that run until the set's own stop, each by its name, at most [`TASKS_MAX`]. The stop
@@ -325,7 +365,7 @@ mod tests {
 
     use tokio::time::{Instant, sleep, timeout};
 
-    use super::{Failure, Stop, TASKS_MAX, Tasks};
+    use super::{Draining, Failure, Stop, TASKS_MAX, Tasks};
 
     /// A deadline that the tests' paused clock reaches at once, where nothing else is left to run.
     const DEADLINE: Duration = Duration::from_secs(20);
@@ -367,6 +407,26 @@ mod tests {
         assert!(!second.is_closed());
         let stopping = tasks.stop();
         assert!(second.is_closed());
+        stopping.wait(Instant::now()).await.unwrap();
+    }
+
+    /// A drain begins at its drain's drop, before the stop, or at the set's stop, and never after
+    /// it, as a child does. Once begun, it is for good, and every clone sees it.
+    #[tokio::test(start_paused = true)]
+    async fn a_drain_begins_by_its_drop_or_with_the_set_and_never_after_it() {
+        let tasks = Tasks::new();
+        let (early, early_drain) = Draining::within(&tasks);
+        let (late, _late_drain) = Draining::within(&tasks);
+        let clone = early.clone();
+        assert!(timeout(DEADLINE, early.begun()).await.is_err());
+
+        drop(early_drain);
+        assert!(early.has_begun());
+        assert!(clone.has_begun());
+        timeout(Duration::ZERO, clone.begun()).await.unwrap();
+        assert!(!late.has_begun());
+        let stopping = tasks.stop();
+        assert!(late.has_begun());
         stopping.wait(Instant::now()).await.unwrap();
     }
 

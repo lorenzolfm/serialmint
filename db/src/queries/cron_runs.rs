@@ -3,7 +3,9 @@
 //! each occurrence to one run, by its primary key, each slot to the start of an interval of its
 //! cron's, by `cron_runs_started_in_slot`, and each key to one run that hasn't finished, by
 //! `cron_runs_one_open`, so that a claim that either refuses inserts nothing, and the pod skips the
-//! slot. `cron_runs_finish_once` lets a run change once, as it finishes.
+//! slot. `cron_runs_finish_once` lets a run change once, as it finishes, `cron_runs_deadline_max`
+//! holds its deadline to a day after its start, as [`Timeout`] holds a cron's timeout, and
+//! `cron_runs_delete_finished` lets no open run be deleted, nor the table truncated while one is.
 //!
 //! Each write is guarded, so that it touches one row or none, and says which: [`claim`] works out
 //! the slot itself, from the transaction's time, and inserts nothing where the slot is taken or a
@@ -41,6 +43,13 @@ pub const INTERVAL_MIN: Duration = Duration::from_millis(1);
 /// The most that a cron's interval may be, so that its slot is the start of a week at the latest,
 /// as `cron_runs_interval_max` holds.
 pub const INTERVAL_MAX: Duration = Duration::from_hours(7 * 24);
+
+/// The least that a cron's job may run for.
+pub const TIMEOUT_MIN: Duration = Duration::from_millis(1);
+
+/// The most that a cron's job may run for, so that a run's deadline is a day after its start at
+/// the latest, as `cron_runs_deadline_max` holds.
+pub const TIMEOUT_MAX: Duration = Duration::from_hours(24);
 
 /// How long a run stays open past its deadline before it is closed as a dead pod's: what the
 /// clocks of two pods may differ by, and what the write of a run's end may take, which has
@@ -171,6 +180,30 @@ impl Interval {
     fn millis(self) -> PosInt {
         let millis = i32::try_from(self.0.as_millis()).unwrap_or_else(|_| unreachable!());
         PosInt::try_from(millis).unwrap_or_else(|_| unreachable!("{millis}"))
+    }
+}
+
+/// How long a cron's job may run for: whole milliseconds, from [`TIMEOUT_MIN`] to [`TIMEOUT_MAX`].
+/// A run's deadline is its start plus this, which `cron_runs_deadline_max` holds to a day, so that
+/// a dead pod's run holds its key closed for that and [`OVERDUE_AFTER`] at most. [`Timeout::new`]
+/// is `const`, so a cron declared with one that breaks the rule fails the build.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Timeout(Duration);
+
+impl Timeout {
+    /// Panics where `timeout` is less than [`TIMEOUT_MIN`], past [`TIMEOUT_MAX`], or not a whole
+    /// number of milliseconds.
+    #[must_use]
+    pub const fn new(timeout: Duration) -> Self {
+        assert!(timeout.as_millis() >= TIMEOUT_MIN.as_millis(), "a timeout of 1ms at least");
+        assert!(timeout.as_millis() <= TIMEOUT_MAX.as_millis(), "a timeout of a day at most");
+        assert!(timeout.subsec_nanos() % 1_000_000 == 0, "a timeout of whole milliseconds");
+        Self(timeout)
+    }
+
+    #[must_use]
+    pub const fn get(self) -> Duration {
+        self.0
     }
 }
 
@@ -325,9 +358,8 @@ pub async fn claim(
     conn: &mut WriteConn<'_>,
     key: Key,
     interval: Interval,
-    timeout: Duration,
+    timeout: Timeout,
 ) -> Result<Claim, Error> {
-    assert!(!timeout.is_zero());
     let now = conn.now();
     let slot = interval.slot_of(now.get());
     let interrupted = interrupt_overdue(conn, key).await?;
@@ -337,7 +369,7 @@ pub async fn claim(
             cron_runs::interval_ms.eq(interval.millis()),
             cron_runs::slot.eq(slot),
             cron_runs::started_at.eq(now),
-            cron_runs::deadline.eq(now.get() + timeout),
+            cron_runs::deadline.eq(now.get() + timeout.get()),
             cron_runs::finished_at.eq(None::<TxnAt>),
             cron_runs::outcome.eq(None::<Outcome>),
             cron_runs::error.eq(None::<CronError>),
@@ -442,7 +474,7 @@ mod tests {
 
     use time::OffsetDateTime;
 
-    use super::{CronError, ERROR_SIZE_MAX, Interval};
+    use super::{CronError, ERROR_SIZE_MAX, Interval, Timeout};
 
     fn at(seconds: i64, millis: i64) -> OffsetDateTime {
         OffsetDateTime::UNIX_EPOCH
@@ -477,6 +509,32 @@ mod tests {
     #[should_panic = "an interval of 1ms at least"]
     fn no_interval_is_refused() {
         let _ = Interval::new(Duration::ZERO);
+    }
+
+    /// Each bound, as a literal, so that the constant is held and not only read: 1ms at least, and
+    /// a day at most, as `cron_runs_deadline_max` holds the deadline to.
+    #[test]
+    fn a_timeout_is_of_1ms_to_a_day_in_milliseconds() {
+        assert_eq!(Timeout::new(Duration::from_millis(1)).get(), Duration::from_millis(1));
+        assert_eq!(Timeout::new(Duration::from_hours(24)).get(), Duration::from_hours(24));
+    }
+
+    #[test]
+    #[should_panic = "a timeout of 1ms at least"]
+    fn no_timeout_is_refused() {
+        let _ = Timeout::new(Duration::from_micros(999));
+    }
+
+    #[test]
+    #[should_panic = "a timeout of a day at most"]
+    fn a_timeout_past_a_day_is_refused() {
+        let _ = Timeout::new(Duration::from_hours(24) + Duration::from_millis(1));
+    }
+
+    #[test]
+    #[should_panic = "a timeout of whole milliseconds"]
+    fn a_timeout_of_part_of_a_millisecond_is_refused() {
+        let _ = Timeout::new(Duration::from_micros(1_500));
     }
 
     /// No NUL, cut at a character to the most, and never empty.

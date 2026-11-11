@@ -8,6 +8,7 @@
 //! ignored, [`child_whose_job_hangs`], until the test kills it.
 
 use std::{
+    fmt,
     num::NonZeroUsize,
     process::Stdio,
     sync::{
@@ -19,15 +20,15 @@ use std::{
 
 use db::{Db, WaitTimeout, testing::Database};
 use scaffold::{
-    cron::{self, Context, Cron, JobEnd, OVERDUE_AFTER, STOP_WAIT, Schedule},
+    cron::{self, Context, Cron, JobEnd, OVERDUE_AFTER, STOP_WAIT, Schedule, WRITE_AFTER_STOP},
     crons::CRONS,
     features::samples::{self, ArchiveOutcome, CreateOutcome},
 };
-use stop::Guard;
+use stop::{Drain, Draining, Failure, Tasks};
 use time::OffsetDateTime;
 use tokio::{
+    net::TcpListener,
     process::Command,
-    task::JoinHandle,
     time::{Instant, sleep, timeout},
 };
 use tokio_postgres::{Client, NoTls};
@@ -70,29 +71,43 @@ fn db_ahead(url: &str, offset: time::Duration) -> Db {
     Db::build_with_clock(url, connections, CONNECTION_WAIT_MAX, clock).unwrap()
 }
 
-/// A scheduler of `crons`, as a pod runs it, on `db`, until [`Scheduler::stop`].
+/// A scheduler of `crons`, as a pod runs it, on `db`: the one task of a set, as the process's
+/// crons are one of its, with a drain within the set, which [`Scheduler::drain`] begins, and the
+/// set's stop, which [`Scheduler::stop`] brings, does at the latest. Its drop aborts it.
 struct Scheduler {
-    guard: Guard,
-    running: JoinHandle<Result<(), stop::Error>>,
+    drain: Option<Drain>,
+    tasks: Tasks,
 }
 
 impl Scheduler {
     fn start(crons: &'static [Cron], db: Db) -> Self {
         let schedule = Schedule::new(crons).unwrap();
-        let (stop, guard) = stop::new();
-        let running = tokio::spawn(cron::run(schedule, Context { db }, stop));
-        Self { guard, running }
+        let mut tasks = Tasks::new();
+        let (draining, drain) = Draining::within(&tasks);
+        tasks.spawn("crons", |stop| cron::run(schedule, Context { db }, draining, stop));
+        Self { drain: Some(drain), tasks }
     }
 
     fn on(crons: &'static [Cron], url: &str) -> Self {
         Self::start(crons, db_ahead(url, time::Duration::ZERO))
     }
 
-    /// Brings the stop, and waits for the scheduler to end, which it does well.
+    /// Begins the drain, as the signal does.
+    fn drain(&mut self) {
+        self.drain = None;
+    }
+
+    /// How the scheduler failed, before the stop, as the process sees it.
+    async fn failure(&mut self) -> Failure {
+        timeout(WAIT_MAX, self.tasks.failure()).await.unwrap()
+    }
+
+    /// Begins the drain, if it hasn't begun, and brings the stop, as the process does after the
+    /// drain window, and waits for the scheduler to end, which it does well.
     async fn stop(self) {
-        let Self { guard, running } = self;
-        drop(guard);
-        running.await.unwrap().unwrap();
+        let Self { drain, tasks } = self;
+        drop(drain);
+        tasks.stop().wait(Instant::now() + WAIT_MAX).await.unwrap();
     }
 }
 
@@ -165,6 +180,18 @@ fn success(run: &Row) -> bool {
     run.outcome.as_deref() == Some("success") && run.error.is_none()
 }
 
+/// How many of `runs` are a success, where each other run is of a claim that was in flight as the
+/// drain of one of `pods` began: it ran no job and is interrupted, so there is one for each pod, at
+/// the most.
+fn successes(runs: &[Row], pods: usize) -> usize {
+    let other: Vec<_> = runs.iter().filter(|run| !success(run)).collect();
+    assert!(other.len() <= pods, "{runs:?}");
+    let interrupted =
+        |run: &&Row| run.outcome.as_deref() == Some("interrupted") && run.error.is_none();
+    assert!(other.iter().all(interrupted), "{runs:?}");
+    runs.len() - other.len()
+}
+
 static ONCE_CALLS: AtomicUsize = AtomicUsize::new(0);
 static ONCE: [Cron; 1] = [Cron::new("once-a-slot", EVERY, Duration::from_secs(5), |_, _| {
     Box::pin(async {
@@ -173,8 +200,8 @@ static ONCE: [Cron; 1] = [Cron::new("once-a-slot", EVERY, Duration::from_secs(5)
     })
 })];
 
-/// A slot after another, each run once, a row each, every one a success. The scheduler's own cron
-/// ran too, once, as the pod booted.
+/// A slot after another, each run once, a row each, every one a success but for a claim in flight
+/// as the drain began, if there was one. The scheduler's own cron ran too, once, as the pod booted.
 #[tokio::test]
 async fn a_cron_runs_once_a_slot_with_a_row_for_each() {
     let (database, client) = setup().await;
@@ -183,8 +210,7 @@ async fn a_cron_runs_once_a_slot_with_a_row_for_each() {
     scheduler.stop().await;
 
     let runs = runs(&client, "once-a-slot").await;
-    assert!(runs.iter().all(success), "{runs:?}");
-    assert_eq!(ONCE_CALLS.load(Ordering::SeqCst), runs.len());
+    assert_eq!(ONCE_CALLS.load(Ordering::SeqCst), successes(&runs, 1));
     assert!(steps(&runs).iter().all(|step| *step == micros(EVERY)), "{runs:?}");
     let pruned = self::runs(&client, "prune-cron-runs").await;
     assert_eq!(pruned.len(), 1, "{pruned:?}");
@@ -212,8 +238,7 @@ async fn two_schedulers_on_one_database_run_each_slot_once() {
 
     let runs = runs(&client, "two-pods").await;
     assert!(runs.len() >= 15, "{runs:?}");
-    assert!(runs.iter().all(success), "{runs:?}");
-    assert_eq!(TWO_CALLS.load(Ordering::SeqCst), runs.len());
+    assert_eq!(TWO_CALLS.load(Ordering::SeqCst), successes(&runs, 2));
     assert!(steps(&runs).iter().all(|step| *step == micros(EVERY)), "{runs:?}");
     assert_eq!(self::runs(&client, "prune-cron-runs").await.len(), 1);
 }
@@ -250,8 +275,7 @@ async fn a_run_that_outlasts_its_interval_skips_the_next_slots_and_never_overlap
     second.stop().await;
 
     let runs = runs(&client, "outlasts-its-interval").await;
-    assert!(runs.iter().all(success), "{runs:?}");
-    assert_eq!(LONG_CALLS.load(Ordering::SeqCst), runs.len());
+    assert_eq!(LONG_CALLS.load(Ordering::SeqCst), successes(&runs, 2));
     assert_eq!(LONG_MOST.load(Ordering::SeqCst), 1);
     // Each run skips the two slots that start while it runs, at the least.
     assert!(steps(&runs).iter().all(|step| *step >= 3 * micros(EVERY)), "{runs:?}");
@@ -295,6 +319,69 @@ async fn a_job_that_returns_an_error_or_panics_is_a_failure_and_the_next_slot_ru
     assert_eq!(steps(&runs[..3]), [micros(EVERY); 2]);
 }
 
+/// An error whose words are a panic, as a bug in its `Display` would make them.
+#[derive(Debug)]
+struct PanicsInWords;
+
+impl fmt::Display for PanicsInWords {
+    fn fmt(&self, _: &mut fmt::Formatter<'_>) -> fmt::Result {
+        panic!("a bug in the error's words")
+    }
+}
+
+impl std::error::Error for PanicsInWords {}
+
+/// Panics as it is dropped, as a bug in a `Drop` would.
+struct PanicsAsDropped;
+
+impl Drop for PanicsAsDropped {
+    fn drop(&mut self) {
+        panic!("a bug in the job's drop");
+    }
+}
+
+const BESIDE_TIMEOUT: Duration = Duration::from_millis(300);
+
+static BESIDE_CALLS: AtomicUsize = AtomicUsize::new(0);
+static BESIDE: [Cron; 1] = [Cron::new("panics-beside-its-poll", EVERY, BESIDE_TIMEOUT, |_, _| {
+    let job: cron::JobFuture = match BESIDE_CALLS.fetch_add(1, Ordering::SeqCst) {
+        0 => panic!("a bug in the job's call"),
+        1 => Box::pin(async { Err(Box::new(PanicsInWords).into()) }),
+        2 => Box::pin(async {
+            let _dropped = PanicsAsDropped;
+            std::future::pending::<()>().await;
+            Ok(JobEnd::Finished)
+        }),
+        _ => Box::pin(async { Ok(JobEnd::Finished) }),
+    };
+    job
+})];
+
+/// A job that panics outside its future's poll: as it is called, as its error is put into words,
+/// and as its future is dropped at its timeout. The first two are failures that say so, the third
+/// a failure of its timeout, and the slot after each runs, as the fourth is a success, and the
+/// scheduler ends well, as none took it down.
+#[tokio::test]
+async fn a_job_that_panics_beside_its_poll_is_a_failure_and_the_scheduler_runs_on() {
+    let (database, client) = setup().await;
+    let scheduler = Scheduler::on(&BESIDE, database.url());
+    until_finished(&client, "panics-beside-its-poll", 4).await;
+    scheduler.stop().await;
+
+    let runs = runs(&client, "panics-beside-its-poll").await;
+    let ends: Vec<_> =
+        runs.iter().map(|run| (run.outcome.as_deref(), run.error.as_deref())).collect();
+    assert_eq!(
+        ends[..4],
+        [
+            (Some("failure"), Some("panicked: a bug in the job's call")),
+            (Some("failure"), Some("panicked: a bug in the error's words")),
+            (Some("failure"), Some("timed out after 300ms")),
+            (Some("success"), None),
+        ],
+    );
+}
+
 /// Each of [`HUNG`]'s jobs that was dropped.
 static HUNG_DROPPED: AtomicUsize = AtomicUsize::new(0);
 
@@ -317,6 +404,74 @@ static HUNG: [Cron; 1] =
             Ok(JobEnd::Finished)
         })
     })];
+
+/// What a job panics with, whose drop panics too, once the panic is caught: past the catch, which
+/// fails the cron's task, as a bug of the scheduler's does, and which no job does another way.
+struct PanicsPastTheCatch;
+
+impl Drop for PanicsPastTheCatch {
+    fn drop(&mut self) {
+        panic!("a bug past the catch");
+    }
+}
+
+static PAST_THE_CATCH: [Cron; 1] =
+    [Cron::new("panics-past-the-catch", EVERY, Duration::from_secs(5), |_, _| {
+        let job: cron::JobFuture = Box::pin(async {
+            std::panic::panic_any(PanicsPastTheCatch);
+            #[expect(unreachable_code, reason = "the job's type, after the panic")]
+            Ok(JobEnd::Finished)
+        });
+        job
+    })];
+
+/// A cron's task that fails, before the drain, fails the scheduler with that task alone: the rest,
+/// here the scheduler's own prune, which sleeps until its next slot an hour on, claim no more and
+/// end at once, as at the stop, and none is still running at the deadline.
+#[tokio::test]
+async fn a_cron_s_task_that_fails_ends_the_others_and_fails_the_scheduler() {
+    let (database, client) = setup().await;
+    let mut scheduler = Scheduler::on(&PAST_THE_CATCH, database.url());
+    let failure = scheduler.failure().await;
+    scheduler.stop().await;
+
+    assert_eq!(failure.to_string(), "crons: panics-past-the-catch panicked");
+    assert_eq!(runs(&client, "prune-cron-runs").await.len(), 1);
+}
+
+/// Each call of [`LATE`]'s job, which its claim, answered past the timeout, holds at none.
+static LATE_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+/// A timeout well within the wait for the table below, and an interval that gives the test one
+/// slot.
+static LATE: [Cron; 1] = [Cron::new(
+    "claimed-past-its-timeout",
+    Duration::from_hours(1),
+    Duration::from_millis(100),
+    |_, _| {
+        LATE_CALLS.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async { Ok(JobEnd::Finished) })
+    },
+)];
+
+/// A claim answered past the job's timeout calls no job, as the job would start past its run's
+/// deadline, and the run is a failure of its timeout. Here the claim waits for the table, which
+/// the test locks against writes for 500ms, within the session's 2s `lock_timeout`.
+#[tokio::test]
+async fn a_claim_answered_past_the_timeout_calls_no_job() {
+    let (database, client) = setup().await;
+    client.batch_execute("BEGIN; LOCK TABLE cron_runs IN EXCLUSIVE MODE").await.unwrap();
+    let scheduler = Scheduler::on(&LATE, database.url());
+    sleep(Duration::from_millis(500)).await;
+    client.batch_execute("COMMIT").await.unwrap();
+    let runs = until_finished(&client, "claimed-past-its-timeout", 1).await;
+    scheduler.stop().await;
+
+    assert_eq!(runs.len(), 1, "{runs:?}");
+    let ended = (runs[0].outcome.as_deref(), runs[0].error.as_deref());
+    assert_eq!(ended, (Some("failure"), Some("timed out after 100ms")));
+    assert_eq!(LATE_CALLS.load(Ordering::SeqCst), 0);
+}
 
 /// A job that never ends: at its timeout its future is dropped, and its run is a failure that says
 /// so, by its deadline, and the next slot runs it again.
@@ -411,6 +566,94 @@ async fn at_the_stop_no_run_starts_and_a_job_cut_short_is_interrupted() {
     assert_eq!(runs.iter().filter(|run| success(run)).count(), calls, "{runs:?}");
     let other = runs.iter().filter(|run| !success(run));
     assert!(other.into_iter().all(|run| run.outcome.as_deref() == Some("interrupted")), "{runs:?}");
+}
+
+static DRAINING_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+static DRAINING: [Cron; 2] = [
+    // It runs from the boot until it sees the stop, which the drain isn't.
+    Cron::new(
+        "runs-through-the-drain",
+        Duration::from_hours(1),
+        Duration::from_secs(60),
+        |_, stop| {
+            Box::pin(async move {
+                stop.closed().await;
+                Ok(JobEnd::Interrupted)
+            })
+        },
+    ),
+    // A slot every 100ms, five of which start in the drain.
+    Cron::new("would-claim", Duration::from_millis(100), Duration::from_secs(5), |_, _| {
+        Box::pin(async {
+            DRAINING_CALLS.fetch_add(1, Ordering::SeqCst);
+            Ok(JobEnd::Finished)
+        })
+    }),
+];
+
+/// Once the drain begins, no job starts, over the five slots in it, and a claim that was in flight
+/// as it began ran no job and is interrupted. A job that runs runs on through the drain, and is
+/// interrupted only once it sees the stop.
+#[tokio::test]
+async fn in_the_drain_no_run_starts_and_a_job_that_runs_runs_on() {
+    let (database, client) = setup().await;
+    let mut scheduler = Scheduler::on(&DRAINING, database.url());
+    until_finished(&client, "would-claim", 3).await;
+    until(
+        &client,
+        "runs-through-the-drain",
+        |runs| matches!(runs, [run] if run.finished_at.is_none()),
+    )
+    .await;
+    scheduler.drain();
+    let calls = DRAINING_CALLS.load(Ordering::SeqCst);
+    sleep(Duration::from_millis(500)).await;
+
+    assert_eq!(DRAINING_CALLS.load(Ordering::SeqCst), calls);
+    let open = runs(&client, "runs-through-the-drain").await;
+    assert!(matches!(&open[..], [run] if run.finished_at.is_none()), "{open:?}");
+    scheduler.stop().await;
+
+    let through = runs(&client, "runs-through-the-drain").await;
+    assert_eq!(through.len(), 1, "{through:?}");
+    assert_eq!((through[0].outcome.as_deref(), &through[0].error), (Some("interrupted"), &None));
+    let claimed = runs(&client, "would-claim").await;
+    assert_eq!(claimed.iter().filter(|run| success(run)).count(), calls, "{claimed:?}");
+    let other: Vec<_> = claimed.iter().filter(|run| !success(run)).collect();
+    assert!(other.len() <= 1, "{claimed:?}");
+    assert!(other.iter().all(|run| run.outcome.as_deref() == Some("interrupted")), "{claimed:?}");
+}
+
+/// A server that never answers, as one whose host has gone quiet: it accepts nothing, so the
+/// system takes each connection into its backlog, and a connection to it waits for as long as the
+/// pool lets it. It stays so for as long as the listener is held.
+async fn silent() -> TcpListener {
+    TcpListener::bind("127.0.0.1:0").await.unwrap()
+}
+
+static QUEUED: [Cron; 1] =
+    [Cron::new("queued-behind-the-prune", EVERY, Duration::from_secs(5), |_, _| {
+        Box::pin(async { Ok(JobEnd::Finished) })
+    })];
+
+/// Both crons claim as the pod boots, on a server that never answers: one waits for a connection,
+/// for the pool's 10s, and the other for its turn behind it, which, one after the other, is past
+/// what the crons have after the stop. Each write is dropped 4s after the stop instead, and the
+/// scheduler ends well, in that time.
+#[tokio::test]
+async fn at_the_stop_a_write_that_still_waits_is_dropped_in_time() {
+    let silent = silent().await;
+    let url = format!("postgres://cron@{}/cron", silent.local_addr().unwrap());
+    let db = Db::build(&url, NonZeroUsize::new(4).unwrap(), CONNECTION_WAIT_MAX).unwrap();
+    let scheduler = Scheduler::start(&QUEUED, db);
+    sleep(Duration::from_millis(500)).await;
+    let stopped = Instant::now();
+    scheduler.stop().await;
+    let took = stopped.elapsed();
+
+    assert!(took >= WRITE_AFTER_STOP, "{took:?}");
+    assert!(took < WRITE_AFTER_STOP + Duration::from_secs(1), "{took:?}");
 }
 
 /// The timeout of the run that [`child_whose_job_hangs`] holds open, which no clock here reaches.

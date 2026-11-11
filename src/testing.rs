@@ -5,15 +5,12 @@ use std::{error::Error, future, net::SocketAddr, num::NonZeroUsize, sync::Arc, t
 
 use axum::{Router, body::Body, http::Request, response::Response};
 use db::{Db, WaitTimeout, testing::Database};
-use stop::Tasks;
+use stop::{Drain, Draining, Tasks};
 use tokio::net::TcpListener;
 use tokio_postgres::{Client, NoTls};
 use tower::ServiceExt;
 
-use crate::{
-    shutdown::{Drain, Draining},
-    state::AppState,
-};
+use crate::state::AppState;
 
 /// Far more than a test waits for a connection.
 const WAIT_MAX: Duration = Duration::from_secs(10);

@@ -23,6 +23,7 @@ use axum::{
     routing::get,
 };
 use serde::Serialize;
+use stop::Draining;
 use telemetry::Requests;
 use tokio::net::TcpListener;
 
@@ -30,7 +31,6 @@ use crate::{
     failure::{self, DbFailure},
     parse::FieldError,
     rest::limit::{Limited, Serving},
-    shutdown::Draining,
     state::AppState,
 };
 
@@ -261,9 +261,9 @@ mod tests {
     use tower::ServiceExt as _;
 
     use super::{db_refusal, limit::Limited, router, serve_on, served};
-    use stop::Tasks;
+    use stop::{Draining, Tasks};
 
-    use crate::{shutdown::Draining, state::AppState, testing::Served};
+    use crate::{state::AppState, testing::Served};
 
     /// Far more than a test here waits for a response.
     const WAIT_MAX: Duration = Duration::from_secs(10);
