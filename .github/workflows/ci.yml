@@ -77,7 +77,7 @@ jobs:
           # Depth 2 also gets the parents of what this checks out, as in `mutants`, so that `HEAD^1`
           # is `main` as it was before this, on a pull request's merge commit and on a push alike:
           # what the migrations diff below compares with, and what `dev lint` compares the protocol
-          # with.
+          # and the new migrations with.
           fetch-depth: 2
 
       # A database records only a migration's version. It never sees an edit to one that it ran, and

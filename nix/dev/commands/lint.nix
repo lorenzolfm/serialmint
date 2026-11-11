@@ -1,11 +1,11 @@
 { pkgs, ... }:
 # The rules that clippy can't check and a script can, on Nix, the protocol, the modules, the layers
-# and the migrations. Each reads files and compiles nothing. Every rule runs, and the command fails
-# after the last if any failed, so one run shows every break.
+# and the migrations, and how many migrations a change adds. Each reads files and compiles nothing.
+# Every rule runs, and the command fails after the last if any failed, so one run shows every break.
 {
   name = "lint";
   usage = "[--against <commit>]";
-  help = "the rules clippy can't check; --against is what buf breaking compares with";
+  help = "the rules clippy can't check; --against is the commit they compare with";
   tools = [
     pkgs.buf
     pkgs.coreutils
@@ -160,12 +160,45 @@
       gawk --file ${../migrations.awk} "''${sql[@]}"
     }
 
+    # At most one migration that the commit doesn't hold: two in one change can't be told from one
+    # split by mistake, and a revert has to undo both. A directory, as git and diesel see one, so a
+    # file of one not yet committed counts too, as `files` lists it. Not diesel's setup migration,
+    # which a new repo's first change adds beside its first own.
+    one_migration() {
+      local now=() before=() added=() file rest migration
+      local -A held=() seen=()
+      files now 'migrations/*/*' ':(exclude)migrations/00000000000000_diesel_initial_setup/'
+      # Each path the commit holds under migrations/, as migrations/<name>. With -z, as `files`
+      # lists them: git quotes a name with a byte past ASCII, a quote or a backslash otherwise, and
+      # it would then never match the tree's.
+      mapfile -d "" before < <(git ls-tree -z --name-only "$against" -- migrations/)
+      wait "$!"
+      for migration in "''${before[@]}"; do
+        held["$migration"]=1
+      done
+      for file in "''${now[@]}"; do
+        rest="''${file#migrations/}"
+        migration="migrations/''${rest%%/*}"
+        if [ -z "''${held["$migration"]:-}" ] && [ -z "''${seen["$migration"]:-}" ]; then
+          seen["$migration"]=1
+          added+=("$migration")
+        fi
+      done
+      if [ "''${#added[@]}" -le 1 ]; then
+        return 0
+      fi
+      printf '%s\n' "''${added[@]}" >&2
+      echo "these are ''${#added[@]} new migrations against $against: a change adds one at most" >&2
+      return 1
+    }
+
     rule nix nix_files
     rule proto proto
     rule breaking breaking
     rule modules modules
     rule layers layers
     rule migrations migrations
+    rule one-migration one_migration
 
     if [ "''${#failed[@]}" -ne 0 ]; then
       echo "dev lint: these rules failed: ''${failed[*]}" >&2
