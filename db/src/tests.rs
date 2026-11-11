@@ -9,7 +9,7 @@ use diesel_async::RunQueryDsl as _;
 use tokio_postgres::NoTls;
 
 use crate::{
-    Db, Error, Found, ReadConn, WaitTimeout, WriteConn,
+    Db, Error, Found, ReadConn, TRANSACTION_TIMEOUT, WaitTimeout, WriteConn,
     conn::sealed::{Session, Standing},
     prelude::*,
     testing,
@@ -114,6 +114,7 @@ async fn every_connection_limits_its_statements_lock_waits_idling_and_transactio
 
     assert_eq!(read.unwrap(), ["5s", "2s", "1s", "10s"]);
     assert_eq!(write.unwrap(), ["5s", "2s", "1s", "10s"]);
+    assert_eq!(format!("{}s", TRANSACTION_TIMEOUT.as_secs()), "10s");
 }
 
 diesel::table! {

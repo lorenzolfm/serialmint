@@ -6,6 +6,18 @@ pub mod sql_types {
     pub struct Bidx;
 
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "cron_error"))]
+    pub struct CronError;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "cron_key"))]
+    pub struct CronKey;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "cron_outcome"))]
+    pub struct CronOutcome;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
     #[diesel(postgres_type(name = "non_empty_bytea"))]
     pub struct NonEmptyBytea;
 
@@ -48,6 +60,26 @@ pub mod sql_types {
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
     #[diesel(postgres_type(name = "uuidv7"))]
     pub struct Uuidv7;
+}
+
+diesel::table! {
+    use diesel::sql_types::*;
+    use super::sql_types::CronKey;
+    use super::sql_types::PosInt;
+    use super::sql_types::CronOutcome;
+    use super::sql_types::CronError;
+
+    cron_runs (key, slot) {
+        id -> Int8,
+        key -> CronKey,
+        interval_ms -> PosInt,
+        slot -> Timestamptz,
+        started_at -> Timestamptz,
+        deadline -> Timestamptz,
+        finished_at -> Nullable<Timestamptz>,
+        outcome -> Nullable<CronOutcome>,
+        error -> Nullable<CronError>,
+    }
 }
 
 diesel::table! {

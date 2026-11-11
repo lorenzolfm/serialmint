@@ -212,4 +212,5 @@
 //! flake's `testOnlyQueries` check can: it fails on a `pub` item here that no library or binary of
 //! the workspace uses, and isn't behind the feature, and on one that only such an item uses.
 
+pub mod cron_runs;
 pub mod samples;

@@ -307,8 +307,14 @@ async fn a_task_stuck_past_the_deadline_is_named_and_the_exit_is_non_zero() {
     let collector = Collector::start().await;
     let endpoint = collector.endpoint();
     let environment = [("OTEL_EXPORTER_OTLP_ENDPOINT", endpoint.as_str())];
-    let booted = Booted::start_on_its_own("a_task_stuck_past_the_deadline", &environment).await;
+    let mut booted = Booted::start_on_its_own("a_task_stuck_past_the_deadline", &environment).await;
     let mut silent = TcpStream::connect(booted.grpc_address).await.unwrap();
+    // Until the server has accepted it, as one that is still in the listener's queue at the stop
+    // is never accepted, and holds nothing up. The listener accepts in order, so a connection made
+    // after it that is served shows that it was. The process's other tasks share the runtime with
+    // the accept, the crons' claims at the boot among them, so the stop can come first.
+    let statuses = health(booted.channel().await).await;
+    assert!(statuses.iter().all(|status| *status == ServingStatus::Serving), "{statuses:?}");
 
     let ended = booted.terminate().await;
     assert_eq!(ended.status.code(), Some(1), "{}: {}", ended.status, ended.stdout);

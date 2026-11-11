@@ -22,6 +22,11 @@
 //! - [`Tautology`], `tautology`: `true`, and nothing else.
 //! - [`Uuidv7`], `uuidv7`: a uuid of version 7.
 //!
+//! Two domains are one table's, and their types are beside its queries, where the scheduler that
+//! makes them takes them from: `cron_key`, `queries::cron_runs::Key`, and `cron_error`,
+//! `queries::cron_runs::CronError`. Each is written only, so has no `FromSql`, and the tests of
+//! each against its domain are in `tests/cron_runs.rs`.
+//!
 //! An id is no domain, and no rule takes it from a value: [`SampleId`] is only ever read from a
 //! row, so holding one says that a sample was stored with it. `ids.rs` says how.
 //!

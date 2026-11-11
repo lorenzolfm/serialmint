@@ -82,6 +82,10 @@ const SESSION: &str = "SET SESSION statement_timeout = '5s'; \
                        SET SESSION idle_in_transaction_session_timeout = '1s'; \
                        SET SESSION transaction_timeout = '10s'";
 
+/// The `transaction_timeout` in [`SESSION`], as a `Duration`, for what an attempt takes at most: a
+/// test holds the two together, as a `const` can't build the text.
+pub const TRANSACTION_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// How long each step of taking a connection may wait, as [`Db::build`] says. Not zero, as no
 /// connection can be made in no time.
 #[derive(Debug, PartialEq)]

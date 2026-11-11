@@ -1,7 +1,7 @@
 //! The worked example of every domain and of one feature through every layer, which a copy follows
 //! and then deletes: a sample, which holds a value of each domain and a secret, and which a client
-//! makes, finds by its public id, lists in pages and archives once, and a gauge of how many there
-//! are, which the leader alone reports.
+//! makes, finds by its public id, lists in pages and archives once, a gauge of how many there are,
+//! which the leader alone reports, and a cron that purges the samples archived long ago.
 //!
 //! Each function but the gauge is one transaction, in the order: reads, refusal gates, writes,
 //! success. A refusal
@@ -26,6 +26,7 @@
 use std::{
     fmt,
     num::{NonZeroU8, NonZeroU16, NonZeroU32},
+    time::Duration,
 };
 
 use bidx::Indexes;
@@ -40,6 +41,8 @@ use stop::Stop;
 use telemetry::METRICS_INTERVAL;
 use time::OffsetDateTime;
 use tokio::time::sleep;
+
+use crate::cron::{self, Cron};
 
 /// A sample as a client sees it: as stored, with its secret opened.
 #[derive(Debug, Clone, PartialEq)]
@@ -318,6 +321,45 @@ pub async fn archive(
         ArchiveOutcome::NotFound => Ok(ArchiveOutcome::NotFound),
         ArchiveOutcome::AlreadyArchived => Ok(ArchiveOutcome::AlreadyArchived),
     }
+}
+
+/// How long an archived sample is kept before [`PURGE_ARCHIVED`] deletes it.
+pub const ARCHIVED_FOR: Duration = Duration::from_hours(30 * 24);
+
+/// The most samples that one transaction of the purge deletes, which an index read of the oldest
+/// finds, well within `statement_timeout`.
+pub const PURGE_BATCH_ROWS_MAX: NonZeroU16 = NonZeroU16::new(1000).unwrap();
+
+/// The most batches that one purge deletes: 50,000 samples an hour, so a backlog past that, of
+/// samples archived faster, drains over the hours after, and each run that leaves some says so.
+pub const PURGE_BATCHES_MAX: NonZeroU16 = NonZeroU16::new(50).unwrap();
+
+/// The cron that deletes each sample archived more than [`ARCHIVED_FOR`] ago, every hour, a batch
+/// at a time, as [`purge_archived`] deletes one, until the stop.
+pub const PURGE_ARCHIVED: Cron = Cron::new(
+    "purge-archived-samples",
+    Duration::from_hours(1),
+    Duration::from_secs(60),
+    |context, stop| {
+        Box::pin(async move {
+            let batch = || purge_archived(&context.db);
+            let (rows_max, batches_max) = (PURGE_BATCH_ROWS_MAX, PURGE_BATCHES_MAX);
+            let deleted = cron::delete_in_batches(&stop, rows_max, batches_max, batch).await?;
+            tracing::info!(purged = deleted.rows, "purged the samples archived long ago");
+            Ok(deleted.end)
+        })
+    },
+);
+
+/// Deletes the samples archived longest ago, more than [`ARCHIVED_FOR`] before the transaction's
+/// time, [`PURGE_BATCH_ROWS_MAX`] at most, and gives back how many. A sample that isn't archived
+/// stays, however old.
+pub async fn purge_archived(db: &Db) -> Result<usize, db::Error> {
+    db.write(async |conn| {
+        let before = conn.now().get() - ARCHIVED_FOR;
+        samples::delete_archived_before(conn, before, PURGE_BATCH_ROWS_MAX).await
+    })
+    .await
 }
 
 /// Records how many samples there are in each state, as the gauge `scaffold.samples` by

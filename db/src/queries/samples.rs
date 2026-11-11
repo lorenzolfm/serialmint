@@ -266,6 +266,30 @@ pub async fn archive_by_id(conn: &mut WriteConn<'_>, id: SampleId) -> Result<Sam
     Ok(sample)
 }
 
+/// Deletes the samples archived longest ago, before `before`, `batch` at most, and gives back how
+/// many: fewer than `batch` where it left none. The purge that the cron `purge-archived-samples`
+/// runs, a batch in each transaction. A sample that isn't archived stays, however old. A batch, as
+/// a delete of each sample past the age has no bound: one that a backlog made run past
+/// `statement_timeout` would fail each time after. `samples_archived_at` gives the oldest without
+/// a read of the table.
+pub async fn delete_archived_before(
+    conn: &mut WriteConn<'_>,
+    before: OffsetDateTime,
+    batch: NonZeroU16,
+) -> Result<usize, Error> {
+    // By another name, as diesel takes a subquery of the table that it deletes from for one that
+    // reads the outer row.
+    let archived_samples = diesel::alias!(samples as archived_samples);
+    let archived_at = archived_samples.field(samples::archived_at);
+    let oldest = archived_samples
+        .select(archived_samples.field(samples::id))
+        .filter(archived_at.lt(before))
+        .order(archived_at)
+        .limit(i64::from(batch.get()));
+    let archived = samples::table.filter(samples::id.eq_any(oldest));
+    diesel::delete(archived).execute_at_most(conn, usize::from(batch.get())).await
+}
+
 /// How many samples there are in each state, as one transaction saw them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Counts {

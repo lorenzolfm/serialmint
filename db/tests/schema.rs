@@ -5,9 +5,9 @@
 use db::testing::Database;
 use tokio_postgres::{Client, NoTls, error::SqlState};
 
-/// What each statement starts from: one row of each table. Its secret is in the shape of a
+/// What each statement starts from: one row of each table. The sample's secret is in the shape of a
 /// ciphertext of class Sensitive, id 1, with nothing that a key sealed, and its tag 32 bytes that
-/// no key made.
+/// no key made. The cron's run is open, of a cron of a minute.
 const FIXTURES: &str = "
     INSERT INTO samples (
       public_id, created_at, non_empty_text, non_empty_bytea, pos_smallint, pos_int, pos_bigint,
@@ -16,6 +16,9 @@ const FIXTURES: &str = "
       '01a1bb07-9a00-7e5f-8a6b-000000000001', '2026-11-08 12:00:00+00', 'a', '\\x00', 1, 1, 1, 0,
       0, 0, TRUE, '0190a1b2-c3d4-7e5f-8a6b-7c8d9e0f1a2b', decode(rpad('0001', 62, '0'), 'hex'),
       decode(repeat('01', 32), 'hex')
+    );
+    INSERT INTO cron_runs (key, interval_ms, slot, started_at, deadline) VALUES (
+      'a-cron', 60000, '2026-11-08 12:00:00+00', '2026-11-08 12:00:01+00', '2026-11-08 12:01:01+00'
     )";
 
 /// Each with what it breaks, and the SQLSTATE of that rule.
@@ -148,25 +151,153 @@ const REFUSALS: &[(&str, &str, SqlState)] = &[
         "UPDATE samples SET created_at = created_at + INTERVAL '1 millisecond'",
         SqlState::CHECK_VIOLATION,
     ),
+    (
+        "a cron run's outcome without finished_at",
+        "UPDATE cron_runs SET outcome = 'success'",
+        SqlState::CHECK_VIOLATION,
+    ),
+    (
+        "a cron run's finished_at without an outcome",
+        "UPDATE cron_runs SET finished_at = started_at",
+        SqlState::CHECK_VIOLATION,
+    ),
+    (
+        "a cron run's failure without an error",
+        "UPDATE cron_runs SET finished_at = started_at, outcome = 'failure'",
+        SqlState::CHECK_VIOLATION,
+    ),
+    (
+        "a cron run's error on a success",
+        "UPDATE cron_runs SET finished_at = started_at, outcome = 'success', error = 'refused'",
+        SqlState::CHECK_VIOLATION,
+    ),
+    (
+        "a cron run's error on an interruption",
+        "UPDATE cron_runs SET finished_at = started_at, outcome = 'interrupted', error = 'refused'",
+        SqlState::CHECK_VIOLATION,
+    ),
+    (
+        "a cron run's error while it is open",
+        "UPDATE cron_runs SET error = 'refused'",
+        SqlState::CHECK_VIOLATION,
+    ),
+    (
+        "a cron run's failure with an empty error",
+        "UPDATE cron_runs SET finished_at = started_at, outcome = 'failure', error = ''",
+        SqlState::CHECK_VIOLATION,
+    ),
+    // 513 characters, which a limit of characters would take, and 1026 bytes.
+    (
+        "a cron run's error longer than 1024 bytes",
+        "UPDATE cron_runs SET finished_at = started_at, outcome = 'failure',
+           error = repeat('é', 513)",
+        SqlState::CHECK_VIOLATION,
+    ),
+    (
+        "a second cron run of one id",
+        "INSERT INTO cron_runs (id, key, interval_ms, slot, started_at, deadline)
+         OVERRIDING SYSTEM VALUE
+         SELECT id, 'another-cron', interval_ms, slot, started_at, deadline FROM cron_runs",
+        SqlState::UNIQUE_VIOLATION,
+    ),
+    ("a cron's key in capitals", "UPDATE cron_runs SET key = 'A-Cron'", SqlState::CHECK_VIOLATION),
+    ("a cron's empty key", "UPDATE cron_runs SET key = ''", SqlState::CHECK_VIOLATION),
+    (
+        "a cron's key of words joined by another character",
+        "UPDATE cron_runs SET key = 'a_cron'",
+        SqlState::CHECK_VIOLATION,
+    ),
+    (
+        "a cron's key that ends in a dash",
+        "UPDATE cron_runs SET key = 'a-'",
+        SqlState::CHECK_VIOLATION,
+    ),
+    ("a cron's key of two dashes", "UPDATE cron_runs SET key = 'a--b'", SqlState::CHECK_VIOLATION),
+    // The pattern alone, with no limit on the length, would take it.
+    (
+        "a cron's key longer than 64 bytes",
+        "UPDATE cron_runs SET key = repeat('a', 65)",
+        SqlState::CHECK_VIOLATION,
+    ),
+    (
+        "a cron run that starts before its slot",
+        "UPDATE cron_runs SET slot = started_at + INTERVAL '1 microsecond'",
+        SqlState::CHECK_VIOLATION,
+    ),
+    (
+        "a cron run's interval of none",
+        "UPDATE cron_runs SET interval_ms = 0",
+        SqlState::CHECK_VIOLATION,
+    ),
+    // A week and a millisecond, of a slot at the epoch, which every interval starts, so that the
+    // most alone refuses it.
+    (
+        "a cron run's interval past a week",
+        "INSERT INTO cron_runs (key, interval_ms, slot, started_at, deadline) VALUES (
+           'another-cron', 604800001, TIMESTAMPTZ 'epoch', TIMESTAMPTZ 'epoch',
+           TIMESTAMPTZ 'epoch' + INTERVAL '1 second'
+         )",
+        SqlState::CHECK_VIOLATION,
+    ),
+    // Before the start, so that the slot alone is what is wrong.
+    (
+        "a cron run's slot that no interval of it starts",
+        "UPDATE cron_runs SET slot = slot - INTERVAL '1 millisecond'",
+        SqlState::CHECK_VIOLATION,
+    ),
+    (
+        "a cron run that starts past its slot's interval",
+        "UPDATE cron_runs SET started_at = slot + INTERVAL '1 minute',
+           deadline = slot + INTERVAL '2 minutes'",
+        SqlState::CHECK_VIOLATION,
+    ),
+    (
+        "a cron run whose deadline is its start",
+        "UPDATE cron_runs SET deadline = started_at",
+        SqlState::CHECK_VIOLATION,
+    ),
+    (
+        "a second open run of one cron",
+        "INSERT INTO cron_runs (key, interval_ms, slot, started_at, deadline) VALUES (
+           'a-cron', 60000, '2026-11-08 12:01:00+00', '2026-11-08 12:01:01+00',
+           '2026-11-08 12:02:01+00'
+         )",
+        SqlState::UNIQUE_VIOLATION,
+    ),
+    (
+        "a second run of one cron's slot",
+        "INSERT INTO cron_runs (key, interval_ms, slot, started_at, deadline, finished_at, outcome)
+         VALUES (
+           'a-cron', 60000, '2026-11-08 12:00:00+00', '2026-11-08 12:00:02+00',
+           '2026-11-08 12:01:02+00', '2026-11-08 12:00:03+00', 'success'
+         )",
+        SqlState::UNIQUE_VIOLATION,
+    ),
 ];
 
-/// Each column of `samples` that can't be NULL, which a domain's column says itself, as a domain
-/// lets NULL through. `archived_at` is NULL until the sample is archived.
-const NOT_NULL_COLUMNS: &[&str] = &[
-    "public_id",
-    "created_at",
-    "secret",
-    "secret_bidx",
-    "non_empty_text",
-    "non_empty_bytea",
-    "pos_smallint",
-    "pos_int",
-    "pos_bigint",
-    "non_neg_smallint",
-    "non_neg_int",
-    "non_neg_bigint",
-    "tautology",
-    "uuidv7",
+/// Each column that can't be NULL, by its table, which a domain's column says itself, as a domain
+/// lets NULL through. A sample's `archived_at` is NULL until it is archived, and a cron run's
+/// `finished_at`, `outcome` and `error` until it finishes, `cron_runs_state` says.
+const NOT_NULL_COLUMNS: &[(&str, &str)] = &[
+    ("samples", "public_id"),
+    ("samples", "created_at"),
+    ("samples", "secret"),
+    ("samples", "secret_bidx"),
+    ("samples", "non_empty_text"),
+    ("samples", "non_empty_bytea"),
+    ("samples", "pos_smallint"),
+    ("samples", "pos_int"),
+    ("samples", "pos_bigint"),
+    ("samples", "non_neg_smallint"),
+    ("samples", "non_neg_int"),
+    ("samples", "non_neg_bigint"),
+    ("samples", "tautology"),
+    ("samples", "uuidv7"),
+    ("cron_runs", "key"),
+    ("cron_runs", "interval_ms"),
+    ("cron_runs", "slot"),
+    ("cron_runs", "started_at"),
+    ("cron_runs", "deadline"),
 ];
 
 async fn setup() -> Result<(Database, Client), tokio_postgres::Error> {
@@ -181,13 +312,15 @@ async fn setup() -> Result<(Database, Client), tokio_postgres::Error> {
 #[tokio::test]
 async fn refuses_each_statement_that_breaks_a_rule() {
     let (_database, client) = setup().await.unwrap();
-    // Off, as it refuses each of these updates itself, and before NOT NULL is checked, so a NULL
+    // Off, as each refuses each of these updates itself, and before NOT NULL is checked, so a NULL
     // would be refused for its reason and not the rule's.
-    client.batch_execute("ALTER TABLE samples DISABLE TRIGGER samples_archive_once").await.unwrap();
+    let triggers = "ALTER TABLE samples DISABLE TRIGGER samples_archive_once;
+                    ALTER TABLE cron_runs DISABLE TRIGGER cron_runs_finish_once";
+    client.batch_execute(triggers).await.unwrap();
 
-    let nulls = NOT_NULL_COLUMNS.iter().map(|column| {
-        let label = format!("a sample with no {column}");
-        (label, format!("UPDATE samples SET {column} = NULL"), SqlState::NOT_NULL_VIOLATION)
+    let nulls = NOT_NULL_COLUMNS.iter().map(|(table, column)| {
+        let label = format!("a row of {table} with no {column}");
+        (label, format!("UPDATE {table} SET {column} = NULL"), SqlState::NOT_NULL_VIOLATION)
     });
     let listed = REFUSALS.iter().map(|(label, statement, expected)| {
         ((*label).to_owned(), (*statement).to_owned(), expected.clone())
@@ -268,4 +401,87 @@ async fn a_sample_changes_only_when_it_is_archived_once() {
     let select = "SELECT archived_at = created_at, non_empty_text FROM samples";
     let row = client.query_one(select, &[]).await.unwrap();
     assert_eq!((row.get::<_, bool>(0), row.get::<_, String>(1)), (true, "a".to_owned()));
+}
+
+/// In turn, on the one run: what the trigger refuses while it is open, its finish, which it lets
+/// through, and what it refuses after. `None` where the statement is let through.
+const RUN_CHANGES: &[(&str, &str, Option<SqlState>)] = &[
+    (
+        "a value of an open run",
+        "UPDATE cron_runs SET deadline = deadline + INTERVAL '1 second'",
+        Some(SqlState::CHECK_VIOLATION),
+    ),
+    (
+        "an update that leaves an open run as it was",
+        "UPDATE cron_runs SET deadline = deadline",
+        Some(SqlState::CHECK_VIOLATION),
+    ),
+    (
+        "a finish that changes a value too",
+        "UPDATE cron_runs SET finished_at = started_at, outcome = 'success',
+           deadline = deadline + INTERVAL '1 second'",
+        Some(SqlState::CHECK_VIOLATION),
+    ),
+    (
+        "the finish",
+        "UPDATE cron_runs SET finished_at = started_at, outcome = 'failure', error = 'refused'",
+        None,
+    ),
+    (
+        "a finished run reopened",
+        "UPDATE cron_runs SET finished_at = NULL, outcome = NULL, error = NULL",
+        Some(SqlState::CHECK_VIOLATION),
+    ),
+    (
+        "a finished run finished again",
+        "UPDATE cron_runs SET outcome = 'success', error = NULL",
+        Some(SqlState::CHECK_VIOLATION),
+    ),
+    (
+        "a finished run's time moved",
+        "UPDATE cron_runs SET finished_at = finished_at + INTERVAL '1 second'",
+        Some(SqlState::CHECK_VIOLATION),
+    ),
+    (
+        "a finished run's key",
+        "UPDATE cron_runs SET key = 'another-cron'",
+        Some(SqlState::CHECK_VIOLATION),
+    ),
+];
+
+/// A run changes once, when it finishes, and in no other way, whoever writes it. Each refusal is
+/// the trigger's own, named, so that one refused by a domain or a CHECK fails.
+#[tokio::test]
+async fn a_cron_run_changes_only_when_it_finishes_once() {
+    let (_database, client) = setup().await.unwrap();
+
+    let mut wrong = Vec::new();
+    for (label, statement, expected) in RUN_CHANGES {
+        let ran = client.batch_execute(statement).await;
+        let refused_by = ran.as_ref().err().and_then(|error| error.as_db_error());
+        let refused_by = refused_by.map(|error| (error.code(), error.constraint()));
+        let expected = expected.as_ref().map(|code| (code, Some("cron_runs_finish_once")));
+        if refused_by != expected {
+            wrong.push(format!("{label}: {ran:?}"));
+        }
+    }
+
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    let select = "SELECT finished_at = started_at, outcome::text, error::text FROM cron_runs";
+    let row = client.query_one(select, &[]).await.unwrap();
+    let read = (row.get::<_, bool>(0), row.get::<_, String>(1), row.get::<_, String>(2));
+    assert_eq!(read, (true, "failure".to_owned(), "refused".to_owned()));
+}
+
+/// An outcome that a later migration adds, with no case of its own in `cron_runs_state`, is
+/// refused, so that the migration has to say what a run of it holds.
+#[tokio::test]
+async fn a_cron_run_s_outcome_that_its_state_has_no_case_for_is_refused() {
+    let (_database, client) = setup().await.unwrap();
+    client.batch_execute("ALTER TYPE cron_outcome ADD VALUE 'skipped'").await.unwrap();
+
+    let finish = "UPDATE cron_runs SET finished_at = started_at, outcome = 'skipped'";
+    let refused = client.batch_execute(finish).await.unwrap_err();
+    let refused = refused.as_db_error().map(|error| (error.code(), error.constraint()));
+    assert_eq!(refused, Some((&SqlState::CHECK_VIOLATION, Some("cron_runs_state"))));
 }

@@ -1,8 +1,9 @@
 //! What `queries::samples` holds on its own: the id that an archive target gives is its row's, the
 //! bound, the order and the next page of `list_after_public_id`, the counts of each state, a
 //! sample found by its secret's tag, whether one has it, and a second one with that tag refused,
-//! and the guard of `archive_by_id`, which the feature can't reach, as it archives only a sample
-//! that it read as not archived.
+//! the guard of `archive_by_id`, which the feature can't reach, as it archives only a sample that
+//! it read as not archived, and what `delete_archived_before` deletes, the oldest first, a batch at
+//! most.
 
 use std::{
     num::{NonZeroU16, NonZeroUsize},
@@ -245,4 +246,67 @@ async fn a_second_sample_with_the_first_s_secret_is_refused_by_the_unique_index(
     assert_eq!(count, Counts { active: 1, archived: 0 });
     let found = db.read(async |conn| samples::find_by_secret_bidx(conn, &tag("são paulo")).await);
     assert_eq!(found.await.unwrap(), Some(first));
+}
+
+/// Each sample archived before the time, and no other: not one archived at it, nor one that isn't
+/// archived.
+#[tokio::test]
+async fn deletes_only_the_samples_archived_before_the_time() {
+    let (_database, db) = setup().await.unwrap();
+    let mut created = Vec::new();
+    for text in ["a", "b", "c", "d"] {
+        created.push(create(&db, text).await.unwrap());
+    }
+    let first = archive(&db, created[1].public_id).await.unwrap().unwrap();
+    let second = archive(&db, created[2].public_id).await.unwrap().unwrap();
+    let batch = NonZeroU16::new(10).unwrap();
+    let delete = async |before| {
+        let deleted =
+            db.write(async |conn| samples::delete_archived_before(conn, before, batch).await);
+        deleted.await.unwrap()
+    };
+    let left = async || {
+        let size = NonZeroU16::new(10).unwrap();
+        let list = db.read(async |conn| samples::list_after_public_id(conn, None, size).await);
+        list.await.unwrap().into_rows()
+    };
+
+    assert_eq!(delete(first.archived_at.unwrap()).await, 0);
+    assert_eq!(delete(second.archived_at.unwrap()).await, 1);
+    assert_eq!(left().await, [created[0].clone(), second, created[3].clone()]);
+    assert_eq!(delete(OffsetDateTime::UNIX_EPOCH + time::Duration::days(100_000)).await, 1);
+    assert_eq!(left().await, [created[0].clone(), created[3].clone()]);
+}
+
+/// A batch of the samples archived longest ago, and no more: of three, archived in an order that
+/// isn't that of their ids, a batch of two leaves the last archived.
+#[tokio::test]
+async fn deletes_a_batch_of_the_samples_archived_longest_ago_at_most() {
+    let (_database, db) = setup().await.unwrap();
+    let mut created = Vec::new();
+    for text in ["a", "b", "c"] {
+        created.push(create(&db, text).await.unwrap());
+    }
+    for index in [2, 0, 1] {
+        archive(&db, created[index].public_id).await.unwrap().unwrap();
+    }
+    let batch = NonZeroU16::new(2).unwrap();
+    let delete = async || {
+        let before = OffsetDateTime::UNIX_EPOCH + time::Duration::days(100_000);
+        let deleted =
+            db.write(async |conn| samples::delete_archived_before(conn, before, batch).await);
+        deleted.await.unwrap()
+    };
+    let left = async || {
+        let size = NonZeroU16::new(10).unwrap();
+        let list = db.read(async |conn| samples::list_after_public_id(conn, None, size).await);
+        list.await.unwrap().into_rows()
+    };
+
+    assert_eq!(delete().await, 2);
+    let ids: Vec<_> = left().await.iter().map(|sample| sample.public_id).collect();
+    assert_eq!(ids, [created[1].public_id]);
+    assert_eq!(delete().await, 1);
+    assert_eq!(delete().await, 0);
+    assert_eq!(left().await, []);
 }

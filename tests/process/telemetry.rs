@@ -38,6 +38,39 @@ const OPERATION_BUCKETS: [f64; 9] = [0.001, 0.005, 0.01, 0.05, 0.1, 0.5, 1.0, 5.
 /// Where the samples' queries are, as each statement's call site names the file.
 const SAMPLES_QUERIES: &str = "db/src/queries/samples.rs";
 
+/// Where the queries of the crons' runs are.
+const CRON_RUNS_QUERIES: &str = "db/src/queries/cron_runs.rs";
+
+/// The span of each slot that a cron claims, or tries to, a trace of its own, which holds the
+/// claim, and the run's job and end. Each cron claims a slot as the process boots, and the next as
+/// its interval comes, beside what a test does.
+const CRON_SLOT: &str = "cron slot";
+
+/// The trace of each of the crons' slots in `spans`.
+fn cron_traces(spans: &[(Resource, Span)]) -> BTreeSet<Vec<u8>> {
+    let slots = spans.iter().filter(|(_, span)| span.name == CRON_SLOT);
+    slots.map(|(_, span)| span.trace_id.clone()).collect()
+}
+
+/// `spans`, less those of the crons' traces.
+fn without_crons(spans: &[(Resource, Span)]) -> Vec<(Resource, Span)> {
+    let crons = cron_traces(spans);
+    let others = spans.iter().filter(|(_, span)| !crons.contains(&span.trace_id));
+    others.cloned().collect()
+}
+
+/// Whether `statement` is called where a cron's statements are: any query of the runs', and the
+/// samples' purge. A statement's series carries its call site and no trace.
+fn of_a_cron(statement: &Statement) -> bool {
+    let (_, file, line, _) = statement;
+    let purge = line_of_call("diesel::delete(archived).execute_at_most");
+    match file.as_deref() {
+        Some(CRON_RUNS_QUERIES) => true,
+        Some(SAMPLES_QUERIES) => line.as_deref() == Some(purge.as_str()),
+        _ => false,
+    }
+}
+
 /// The leader's lock, held by the test, so that the binary stands by, and the gauge's counts, which
 /// only the leader makes, stay out of what a test counts.
 async fn leader_elsewhere(database_url: &str) -> lock::Held {
@@ -152,14 +185,16 @@ fn secret_gate() -> Statement {
     statement("SELECT", &line, None)
 }
 
-/// The statements of each span named `name`, a list for each, in the order they were exported.
+/// The statements of each span named `name`, a list for each, in the order they were exported,
+/// outside the crons' traces.
 fn statements_of(spans: &[(Resource, Span)], name: &str) -> Vec<Vec<Statement>> {
+    let spans = without_crons(spans);
     let named = spans.iter().filter(|(_, span)| span.name == name);
     named.map(|(_, span)| statements(span)).collect()
 }
 
-/// Each series of `db.client.operation.duration`, as the statement it is by and its count, sorted.
-/// Each is checked to be of Postgres, and to carry what it is by and nothing else.
+/// Each series of `db.client.operation.duration`, as the statement it is by and its count, sorted,
+/// but the crons'. Each is checked to be of Postgres, and to carry what it is by and nothing else.
 fn operation_series(metrics: &[(Resource, Metric)]) -> Vec<(Statement, u64)> {
     let points = histogram_counts(metrics, "db.client.operation.duration", &OPERATION_BUCKETS);
     let mut series: Vec<_> = points
@@ -185,6 +220,7 @@ fn operation_series(metrics: &[(Resource, Metric)]) -> Vec<(Statement, u64)> {
             );
             ((kind, site.0, site.1, failure), count)
         })
+        .filter(|(statement, _)| !of_a_cron(statement))
         .collect();
     series.sort();
     series
@@ -502,12 +538,23 @@ async fn a_real_serialization_conflict_retries_and_is_counted() {
     assert!(archived.starts_with("HTTP/1.1 409 Conflict\r\n"), "{archived}");
     booted.terminate().await.well();
 
+    // Each attempt that failed is counted: the request's one, and any of the crons', as what they
+    // write as the process boots can fail to serialize too, a job's beside a claim.
+    let spans = collector.spans();
+    let failed = spans.iter().filter(|(_, span)| {
+        span.name == "write transaction"
+            && attribute(&span.attributes, "error.type").as_deref() == Some("serialization_failure")
+    });
+    let crons = cron_traces(&spans);
+    let (of_crons, of_requests): (Vec<_>, Vec<_>) =
+        failed.partition(|(_, span)| crons.contains(&span.trace_id));
+    assert_eq!(of_requests.len(), 1);
     let metrics = collector.metrics();
     let failures = "db.transaction.serialization_failures";
-    assert_eq!(counter(&metrics, failures, "db.transaction.mode", "write"), Some(1));
+    let counted = counter(&metrics, failures, "db.transaction.mode", "write");
+    assert_eq!(counted, Some(u64::try_from(1 + of_crons.len()).unwrap()));
     assert_eq!(counter(&metrics, "db.transaction.exhausted", "db.transaction.mode", "write"), None);
 
-    let spans = collector.spans();
     let request = span_named(&spans, "POST /samples/{public_id}/archive");
     let attempts: Vec<_> = spans
         .iter()
@@ -586,8 +633,11 @@ async fn each_statement_is_an_event_on_its_attempt_and_a_series_by_its_call_site
     assert_eq!(written, [vec![secret_gate(), insert.clone()]]);
     let reads = statements_of(&spans, "read transaction");
     assert_eq!(reads, vec![vec![select.clone()]; usize::try_from(READS).unwrap()]);
-    let attempts =
-        spans.iter().map(|(_, span)| span).filter(|span| span.name.ends_with(" transaction"));
+    let outside_crons = without_crons(&spans);
+    let attempts = outside_crons
+        .iter()
+        .map(|(_, span)| span)
+        .filter(|span| span.name.ends_with(" transaction"));
     for event in attempts.flat_map(|span| &span.events) {
         let keys: Vec<_> = event.attributes.iter().map(|kv| kv.key.as_str()).collect();
         let expected = [
@@ -779,8 +829,8 @@ async fn serves_and_exits_well(name: &str, endpoint: &str) {
 
 /// Left alone past the time that its logs from the boot take to be exported, and past that of the
 /// exports they cause, the server exports no span and no log record but those of its boot, its
-/// stop, and its leading: the gauge's count, which it makes at once. So what an export does
-/// doesn't make telemetry of its own.
+/// stop, its leading, the gauge's count, which it makes at once, and its crons, each of which runs
+/// as it boots, in a trace of each slot. So what an export does doesn't make telemetry of its own.
 #[tokio::test]
 async fn an_idle_server_exports_no_spans_or_logs() {
     let collector = Collector::start().await;
@@ -790,9 +840,25 @@ async fn an_idle_server_exports_no_spans_or_logs() {
     sleep(Duration::from_secs(3)).await;
     booted.terminate().await.well();
 
-    assert_eq!(names(&collector.spans()), ["read transaction"]);
-    let logs: BTreeSet<_> =
-        collector.logs().iter().map(|(_, record)| collector::body(record)).collect();
+    let spans = collector.spans();
+    assert_eq!(names(&without_crons(&spans)), ["read transaction"]);
+    let slots = spans.iter().filter(|(_, span)| span.name == CRON_SLOT);
+    let claimed: BTreeSet<_> = slots
+        .filter(|(_, span)| attribute(&span.attributes, "cron.claimed").as_deref() == Some("true"))
+        .filter_map(|(_, span)| attribute(&span.attributes, "cron.key"))
+        .collect();
+    let keys = ["prune-cron-runs", "purge-archived-samples"].map(str::to_owned);
+    assert_eq!(claimed, BTreeSet::from(keys));
+
+    let crons = cron_traces(&spans);
+    let (of_crons, others): (Vec<_>, Vec<_>) =
+        collector.logs().into_iter().partition(|(_, record)| crons.contains(&record.trace_id));
+    let of_crons: BTreeSet<_> =
+        of_crons.iter().map(|(_, record)| collector::body(record)).collect();
+    for ran in ["cron run started", "cron run ended"] {
+        assert!(of_crons.contains(ran), "{ran}: {of_crons:?}");
+    }
+    let logs: BTreeSet<_> = others.iter().map(|(_, record)| collector::body(record)).collect();
     let boot_and_stop = [
         "migrated",
         "gRPC listening",
