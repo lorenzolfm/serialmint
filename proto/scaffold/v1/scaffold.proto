@@ -57,6 +57,9 @@ message CreateSampleRequest {
   // At least one character, and no NUL. Stored sealed, under the key of sensitive data, and never
   // as text.
   string secret = 11;
+  // Absent for none, or at least one character, and no NUL. Stored sealed, under the key of
+  // regular data, and never as text, and as NULL where it is absent.
+  optional string note = 12;
 }
 
 message CreateSampleResponse {
@@ -87,6 +90,8 @@ message Sample {
   google.protobuf.Timestamp archived_at = 13;
   // As it was given, opened from what is stored.
   string secret = 14;
+  // As it was given, opened from what is stored, and absent where it was.
+  optional string note = 15;
 }
 
 message GetSampleRequest {

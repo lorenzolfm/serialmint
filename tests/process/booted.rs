@@ -39,6 +39,10 @@ pub const VERSION: &str = "1.2.3-test";
 /// what is exported or written.
 pub const SAMPLE_SECRET: &str = "the-secret-of-a-sample";
 
+/// What a sample's note is, as [`sample_json`] gives it, which a test may not find in what is
+/// exported or written either.
+pub const SAMPLE_NOTE: &str = "the-note-of-a-sample";
+
 /// The binary, booted with its stdout and stderr read as they come, as a pipe that fills would
 /// stop it at its next line.
 pub struct Booted {
@@ -261,8 +265,8 @@ pub async fn rest(
     response
 }
 
-/// A sample's body as REST takes it, with `text` as its `non_empty_text`, and a secret of that
-/// text's own, as the column's unique index refuses a second sample with the first's.
+/// A sample's body as REST takes it, with `text` as its `non_empty_text`, a secret of that text's
+/// own, as the column's unique index refuses a second sample with the first's, and a note.
 pub fn sample_json(text: &str) -> String {
     let values = [
         r#""non_empty_bytea":"AA==""#,
@@ -270,6 +274,7 @@ pub fn sample_json(text: &str) -> String {
         r#""non_neg_smallint":0,"non_neg_int":0,"non_neg_bigint":0"#,
         r#""tautology":true,"uuidv7":"0190a1b2-c3d4-7e5f-8a6b-7c8d9e0f1a2b""#,
         &format!(r#""secret":"{SAMPLE_SECRET} of {text}""#),
+        &format!(r#""note":"{SAMPLE_NOTE}""#),
     ];
     format!(r#"{{"non_empty_text":"{text}",{}}}"#, values.join(","))
 }

@@ -22,7 +22,7 @@ use db::{
     queries::key_checks,
     types::{Bidx, SealedBytea},
 };
-use seal::{Class, KeyId, Open, OpenError, Regular, Seal, SealError, Sensitive};
+use seal::{Ciphertext, Class, KeyId, Open, OpenError, Regular, Seal, SealError, Sensitive};
 use tracing::Instrument;
 
 use crate::env::key_setting;
@@ -97,8 +97,8 @@ async fn checked(
     cipher: &(impl Seal + Open),
     indexes: &Indexes,
 ) -> Result<Checked, KeyCheckError> {
-    let sensitive = cipher.seal::<Sensitive>(VALUE).map_err(KeyCheckError::Seal)?;
-    let regular = cipher.seal::<Regular>(VALUE).map_err(KeyCheckError::Seal)?;
+    let (sensitive, regular): (Ciphertext<Sensitive>, Ciphertext<Regular>) =
+        cipher.seal(&(VALUE, VALUE)).map_err(KeyCheckError::Seal)?;
     let tag = KeyCheckBidx::generate(indexes);
     let ours = Bidx::from(&tag);
     let recorded = db.write(async move |conn| {
@@ -119,17 +119,17 @@ async fn checked(
     let Some(recorded) = recorded.await.map_err(KeyCheckError::Db)? else {
         return Ok(Checked::Recorded);
     };
-    opens::<Sensitive>(cipher, &recorded.sensitive)?;
-    opens::<Regular>(cipher, &recorded.regular)?;
+    opens(cipher, &recorded.sensitive)?;
+    opens(cipher, &recorded.regular)?;
     if recorded.bidx != ours {
         return Err(KeyCheckError::OtherBidxKey);
     }
     Ok(Checked::Matched)
 }
 
-/// `sealed` opens, as class `C`, to [`VALUE`].
-fn opens<C: Class>(cipher: &impl Open, sealed: &SealedBytea) -> Result<(), KeyCheckError> {
-    match cipher.open::<C>(sealed) {
+/// `sealed` opens, as its class, `C`, to [`VALUE`].
+fn opens<C: Class>(cipher: &impl Open, sealed: &SealedBytea<C>) -> Result<(), KeyCheckError> {
+    match cipher.open::<_, Vec<u8>, _>(sealed) {
         Ok(value) if value == VALUE => Ok(()),
         Ok(_) => Err(KeyCheckError::NotTheValue(C::ID)),
         Err(error) => Err(KeyCheckError::OtherKey(C::ID, error)),
@@ -141,7 +141,7 @@ mod tests {
     use std::{num::NonZeroUsize, time::Duration};
 
     use db::{Db, WaitTimeout, testing::Database};
-    use seal::{Cipher, Key, KeyId, Keys, OpenError, Seal, Sensitive};
+    use seal::{Cipher, Ciphertext, Key, KeyId, Keys, OpenError, Seal, Sensitive};
     use tokio_postgres::{NoTls, error::SqlState};
 
     use super::{Checked, KeyCheckError, VALUE, check};
@@ -228,7 +228,7 @@ mod tests {
         let (database, db) = setup().await;
         let (cipher, indexes) = (seal::testing::cipher(), bidx::testing::indexes());
         check(&db, &cipher, &indexes).await.unwrap();
-        let other = cipher.seal::<Sensitive>(b"another value").unwrap();
+        let other: Ciphertext<Sensitive> = cipher.seal(b"another value").unwrap();
         assert_ne!(VALUE, b"another value");
         let (client, connection) = tokio_postgres::connect(database.url(), NoTls).await.unwrap();
         tokio::spawn(connection);

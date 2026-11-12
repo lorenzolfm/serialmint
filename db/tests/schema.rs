@@ -62,6 +62,19 @@ const REFUSALS: &[(&str, &str, SqlState)] = &[
         "UPDATE samples SET secret = decode(rpad('0002', 62, '0'), 'hex')",
         SqlState::CHECK_VIOLATION,
     ),
+    // A note is optional, and the fixture's has none, which its class passes, as a CHECK passes on
+    // NULL. One that is there is held as a secret is, to its own class.
+    ("a sample's note of no bytes", "UPDATE samples SET note = ''", SqlState::CHECK_VIOLATION),
+    (
+        "a sample's note in the clear",
+        "UPDATE samples SET note = convert_to('a note in the clear, on someone in Recife', 'UTF8')",
+        SqlState::CHECK_VIOLATION,
+    ),
+    (
+        "a sample's note of a class other than Regular",
+        "UPDATE samples SET note = decode(rpad('0001', 62, '0'), 'hex')",
+        SqlState::CHECK_VIOLATION,
+    ),
     (
         "a sample's secret_bidx of 31 bytes",
         "UPDATE samples SET secret_bidx = decode(repeat('01', 31), 'hex')",
@@ -429,7 +442,8 @@ fn past_the_last_try() -> impl Iterator<Item = (String, String, SqlState)> {
 }
 
 /// Each column that can't be NULL, by its table, which a domain's column says itself, as a domain
-/// lets NULL through. A sample's `archived_at` is NULL until it is archived, a cron run's
+/// lets NULL through. A sample's `archived_at` is NULL until it is archived, and its `note` where
+/// it has none, a cron run's
 /// `finished_at`, `outcome` and `error` until it finishes, `cron_runs_state` says, and a message's
 /// `claim`, `last_error` and `dead_at` in the states that `outbox_state` names.
 const NOT_NULL_COLUMNS: &[(&str, &str)] = &[

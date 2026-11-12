@@ -146,16 +146,27 @@ fn non_empty_bytea_takes_bytes_exactly_when_the_domain_does() {
 }
 
 /// Bytes about as long as a ciphertext's fewest, the edges either side of it as often as any other
-/// length, and a NUL first about three cases in four, as a key's id has and text never does.
-#[test]
-fn sealed_bytea_takes_bytes_exactly_when_the_domain_does() {
+/// length, and first an id of `C` about half the time, of the other class or of none a quarter,
+/// and any two bytes the rest, against the domain of `C`'s column: each class's domain holds its
+/// own id, as a literal in the migration, and `C::ID` is the other half.
+fn sealed_takes_bytes_exactly_when_its_domain_does<C: seal::Class>(
+    domain: &str,
+) -> Result<(), Box<dyn StdError>>
+where
+    SealedBytea<C>: TryFrom<Vec<u8>>,
+{
     let least = seal::OVERHEAD_BYTES + 1;
+    let ours = C::ID.to_bytes();
     let length = prop_oneof![Just(0), Just(least - 1), Just(least), 0..least + 8];
-    let first = prop_oneof![3 => Just(0_u8), 1 => any::<u8>()];
-    let strategy = (length, first).prop_flat_map(|(length, first)| {
+    let id = prop_oneof![
+        2 => Just(ours),
+        1 => (1..=3_u8).prop_map(|id| [0, id]).prop_filter("another id", move |id| *id != ours),
+        1 => any::<[u8; 2]>(),
+    ];
+    let strategy = (length, id).prop_flat_map(|(length, id)| {
         proptest::collection::vec(any::<u8>(), length).prop_map(move |mut bytes| {
-            if let Some(byte) = bytes.first_mut() {
-                *byte = first;
+            for (byte, id) in bytes.iter_mut().zip(id) {
+                *byte = id;
             }
             bytes
         })
@@ -163,18 +174,30 @@ fn sealed_bytea_takes_bytes_exactly_when_the_domain_does() {
 
     agrees(
         &strategy,
-        "SELECT $1::bytea::sealed_bytea",
+        &format!("SELECT $1::bytea::{domain}"),
         Clone::clone,
-        |bytes| SealedBytea::try_from(bytes).is_ok(),
+        |bytes| SealedBytea::<C>::try_from(bytes).is_ok(),
         |bytes| match (bytes.len(), bytes.first()) {
             (0, _) => "empty",
             (length, _) if length < least => "short",
-            (_, Some(0)) => "long enough, a NUL first",
+            _ if bytes[..2] == ours => "long enough, its class's id first",
+            (_, Some(0)) => "long enough, another id first",
             _ => "long enough, another byte first",
         },
-        &["empty", "short", "long enough, a NUL first", "long enough, another byte first"],
+        &[
+            "empty",
+            "short",
+            "long enough, its class's id first",
+            "long enough, another id first",
+            "long enough, another byte first",
+        ],
     )
-    .unwrap();
+}
+
+#[test]
+fn sealed_bytea_takes_bytes_exactly_when_the_domain_of_each_class_does() {
+    sealed_takes_bytes_exactly_when_its_domain_does::<seal::Sensitive>("sealed_sensitive").unwrap();
+    sealed_takes_bytes_exactly_when_its_domain_does::<seal::Regular>("sealed_regular").unwrap();
 }
 
 /// Bytes of about a tag's length, and the edges either side of it as often as any other length.
@@ -358,9 +381,9 @@ fn uuidv7_takes_a_uuid_exactly_when_the_domain_does() {
     .unwrap();
 }
 
-/// Each domain's rule, and the class that the secret's column holds it to, dropped in this test's
-/// own database, lets in a row that breaks every one, as Postgres can store it. Text with a NUL it
-/// can't.
+/// Each domain's rule, and each class's, dropped in this test's own database, lets in a row that
+/// breaks every one, as Postgres can store it: a secret too short, and a note of the secret's
+/// class. Text with a NUL it can't.
 const BROKEN_ROW: &str = "
     ALTER DOMAIN non_empty_text DROP CONSTRAINT non_empty_text_not_empty;
     ALTER DOMAIN non_empty_bytea DROP CONSTRAINT non_empty_bytea_not_empty;
@@ -373,14 +396,16 @@ const BROKEN_ROW: &str = "
     ALTER DOMAIN tautology DROP CONSTRAINT tautology_true;
     ALTER DOMAIN uuidv7 DROP CONSTRAINT uuidv7_version_7;
     ALTER DOMAIN sealed_bytea DROP CONSTRAINT sealed_bytea_sealed;
+    ALTER DOMAIN sealed_sensitive DROP CONSTRAINT sealed_sensitive_class;
+    ALTER DOMAIN sealed_regular DROP CONSTRAINT sealed_regular_class;
     ALTER DOMAIN bidx DROP CONSTRAINT bidx_32_bytes;
-    ALTER TABLE samples DROP CONSTRAINT samples_secret_sensitive;
     INSERT INTO samples (
       public_id, created_at, non_empty_text, non_empty_bytea, pos_smallint, pos_int, pos_bigint,
-      non_neg_smallint, non_neg_int, non_neg_bigint, tautology, uuidv7, secret, secret_bidx
+      non_neg_smallint, non_neg_int, non_neg_bigint, tautology, uuidv7, secret, secret_bidx, note
     ) VALUES (
       '0190a1b2-c3d4-4e5f-8a6b-7c8d9e0f1a2b', '2026-11-08 12:00:00+00', '', '', 0, 0, 0, -1, -1,
-      -1, FALSE, '0190a1b2-c3d4-4e5f-8a6b-7c8d9e0f1a2b', '\\x01', '\\x01'
+      -1, FALSE, '0190a1b2-c3d4-4e5f-8a6b-7c8d9e0f1a2b', '\\x01', '\\x01',
+      decode(rpad('0001', 62, '0'), 'hex')
     )";
 
 /// The field that diesel names, and the error that `FromSql` gave, out of a read that failed to
@@ -424,8 +449,9 @@ async fn a_stored_row_that_breaks_each_rule_is_an_error_on_read() {
         read!(non_neg_bigint as NonNegBigint),
         read!(tautology as Tautology),
         read!(uuidv7 as Uuidv7),
-        read!(secret as SealedBytea),
+        read!(secret as SealedBytea<db::queries::samples::SecretClass>),
         read!(secret_bidx as Bidx),
+        read!(note as Option<SealedBytea<db::queries::samples::NoteClass>>),
     ];
 
     let expected = [
@@ -439,8 +465,9 @@ async fn a_stored_row_that_breaks_each_rule_is_an_error_on_read() {
         ("non_neg_bigint", "a non_neg_bigint that is negative"),
         ("tautology", "a tautology that is not true"),
         ("uuidv7", "a uuidv7 that is not a version 7 uuid"),
-        ("secret", "a sealed_bytea that is 1 bytes, where a ciphertext is more than 30"),
+        ("secret", "a sealed_sensitive that is 1 bytes, where a ciphertext is more than 30"),
         ("secret_bidx", "a bidx that is 1 bytes, where a tag is 32"),
+        ("note", "a sealed_regular that is of key id 1, where its class is Regular"),
     ];
     let expected = expected.map(|(field, error)| (Some(field.to_owned()), error.to_owned()));
     assert_eq!(failures, expected);

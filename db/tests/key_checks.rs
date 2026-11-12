@@ -9,7 +9,7 @@ use db::{
     types::{Bidx, SealedBytea},
 };
 use diesel::result::{DatabaseErrorKind, Error as DieselError};
-use seal::{Regular, Seal, Sensitive};
+use seal::{Ciphertext, Regular, Seal, Sensitive};
 
 /// Far more than any test here waits for a connection.
 const CONNECTION_WAIT_MAX: WaitTimeout = WaitTimeout::new(Duration::from_secs(10)).unwrap();
@@ -23,8 +23,8 @@ async fn setup() -> Result<(db::testing::Database, Db), db::BuildError> {
 /// What each class seals, and the tag, under the testing keys, written to the row.
 async fn create(db: &Db, value: &[u8]) -> Result<KeyChecks, Box<dyn std::error::Error>> {
     let cipher = seal::testing::cipher();
-    let sensitive = cipher.seal::<Sensitive>(value)?;
-    let regular = cipher.seal::<Regular>(value)?;
+    let (sensitive, regular): (Ciphertext<Sensitive>, Ciphertext<Regular>) =
+        cipher.seal(&(value, value))?;
     let tag = bidx::KeyCheckBidx::generate(&bidx::testing::indexes());
     let written = KeyChecks {
         sensitive: SealedBytea::from(&sensitive),

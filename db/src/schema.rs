@@ -58,8 +58,12 @@ pub mod sql_types {
     pub struct PosSmallint;
 
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
-    #[diesel(postgres_type(name = "sealed_bytea"))]
-    pub struct SealedBytea;
+    #[diesel(postgres_type(name = "sealed_regular"))]
+    pub struct SealedRegular;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "sealed_sensitive"))]
+    pub struct SealedSensitive;
 
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
     #[diesel(postgres_type(name = "tautology"))]
@@ -93,14 +97,15 @@ diesel::table! {
 diesel::table! {
     use diesel::sql_types::*;
     use super::sql_types::Tautology;
-    use super::sql_types::SealedBytea;
+    use super::sql_types::SealedSensitive;
+    use super::sql_types::SealedRegular;
     use super::sql_types::Bidx;
 
     key_checks (id) {
         id -> Tautology,
         created_at -> Timestamptz,
-        sensitive -> SealedBytea,
-        regular -> SealedBytea,
+        sensitive -> SealedSensitive,
+        regular -> SealedRegular,
         bidx -> Bidx,
     }
 }
@@ -128,8 +133,9 @@ diesel::table! {
 diesel::table! {
     use diesel::sql_types::*;
     use super::sql_types::Uuidv7;
-    use super::sql_types::SealedBytea;
+    use super::sql_types::SealedSensitive;
     use super::sql_types::Bidx;
+    use super::sql_types::SealedRegular;
     use super::sql_types::NonEmptyText;
     use super::sql_types::NonEmptyBytea;
     use super::sql_types::PosSmallint;
@@ -145,8 +151,9 @@ diesel::table! {
         public_id -> Uuidv7,
         created_at -> Timestamptz,
         archived_at -> Nullable<Timestamptz>,
-        secret -> SealedBytea,
+        secret -> SealedSensitive,
         secret_bidx -> Bidx,
+        note -> Nullable<SealedRegular>,
         non_empty_text -> NonEmptyText,
         non_empty_bytea -> NonEmptyBytea,
         pos_smallint -> PosSmallint,

@@ -22,7 +22,7 @@ use tonic_health::pb::{
 
 use super::{
     BIDX, REGULAR, SENSITIVE, WAIT_MAX,
-    booted::{Booted, SAMPLE_SECRET, VERSION, rest, sample_json},
+    booted::{Booted, SAMPLE_NOTE, SAMPLE_SECRET, VERSION, rest, sample_json},
     collector::{self, Collector},
     hold,
     proto::{CreateSampleRequest, GetSampleRequest, samples_service_client::SamplesServiceClient},
@@ -657,6 +657,7 @@ async fn each_statement_is_an_event_on_its_attempt_and_a_series_by_its_call_site
         tautology: true,
         uuidv7: "0190a1b2-c3d4-7e5f-8a6b-7c8d9e0f1a2b".to_owned(),
         secret: "a".to_owned(),
+        note: Some("a".to_owned()),
     };
     let created = samples.create_sample(request).await.unwrap().into_inner().sample.unwrap();
     for _ in 0..READS {
@@ -837,10 +838,16 @@ fn with_password(url: &str) -> String {
     format!("{url}{separator}password={PASSWORD}")
 }
 
-/// At `trace`, the most that is written: a sample made and read over REST, its secret too, a gRPC
-/// health check, then a boot whose database isn't there, with the password as a URL's user info,
-/// which fails with an error as it connects to migrate. None of the secrets is in anything
-/// exported, nor on any line of stdout or stderr, though the insert that wrote the text is.
+/// What no test may find in what is exported or written: a sample's text, its secret and its note,
+/// the database's password, the exporter's header, and each key.
+const SECRETS: [&str; 8] =
+    [TEXT, SAMPLE_SECRET, SAMPLE_NOTE, PASSWORD, HEADER, SENSITIVE.1, REGULAR.1, BIDX.1];
+
+/// At `trace`, the most that is written: a sample made and read over REST, its secret and its note
+/// too, a gRPC health check, then a boot whose database isn't there, with the password as a URL's
+/// user info, which fails with an error as it connects to migrate. None of the secrets is in
+/// anything exported, nor on any line of stdout or stderr, though the insert that wrote the text
+/// is.
 #[tokio::test]
 async fn no_secret_is_exported_or_written() {
     let collector = Collector::start().await;
@@ -859,7 +866,7 @@ async fn no_secret_is_exported_or_written() {
     let location = created.lines().find_map(|line| line.strip_prefix("location: ")).unwrap();
     let read = rest(booted.rest_address, "GET", location, &[], "").await;
     assert!(read.starts_with("HTTP/1.1 200 OK\r\n") && read.contains(TEXT), "{read}");
-    assert!(read.contains(SAMPLE_SECRET), "{read}");
+    assert!(read.contains(SAMPLE_SECRET) && read.contains(SAMPLE_NOTE), "{read}");
     health_check(booted.channel().await, None).await;
     let reached = booted.terminate().await;
 
@@ -869,7 +876,7 @@ async fn no_secret_is_exported_or_written() {
     reached.well();
     assert_eq!(unreached.stderr, "");
     for ended in [&reached, &unreached] {
-        for secret in [TEXT, SAMPLE_SECRET, PASSWORD, HEADER, SENSITIVE.1, REGULAR.1, BIDX.1] {
+        for secret in SECRETS {
             assert!(!ended.stdout.contains(secret), "{secret} on stdout");
         }
     }
@@ -885,7 +892,7 @@ async fn no_secret_is_exported_or_written() {
     for export in exports {
         assert_eq!(export.headers["authorization"], format!("Bearer {HEADER}").as_str());
         let bytes = String::from_utf8_lossy(&export.bytes);
-        for secret in [TEXT, SAMPLE_SECRET, PASSWORD, HEADER, SENSITIVE.1, REGULAR.1, BIDX.1] {
+        for secret in SECRETS {
             assert!(!bytes.contains(secret), "{secret} in {}", export.path);
         }
     }

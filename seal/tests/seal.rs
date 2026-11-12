@@ -1,8 +1,8 @@
 //! The cipher as a feature sees it, through `Seal` and `Open`, on the testing keys.
 
 use seal::{
-    Cipher, Class, Key, KeyError, KeyId, Keys, OVERHEAD_BYTES, Open, OpenError, Regular, SameKeys,
-    Seal, SealError, Sensitive, testing,
+    Cipher, Ciphertext, Class, Key, KeyError, KeyId, Keys, OVERHEAD_BYTES, Open, OpenError,
+    Regular, SameKeys, Seal, SealError, Sensitive, testing,
 };
 
 /// `$test::<C>()` for each class, as a class is a type and no loop runs over types. Each that
@@ -13,6 +13,12 @@ macro_rules! for_each_class {
         $test::<Sensitive>();
         $test::<Regular>();
     };
+}
+
+/// `plaintext` sealed as `Sensitive`, as bytes that a test changes.
+fn sensitive(cipher: &impl Seal, plaintext: &[u8]) -> Result<Vec<u8>, SealError> {
+    let sealed: Ciphertext<Sensitive> = cipher.seal(plaintext)?;
+    Ok(sealed.into_bytes())
 }
 
 /// The classes that [`for_each_class`] runs, as their ids.
@@ -38,7 +44,7 @@ fn pinned(id: KeyId) -> [u8; 2] {
 #[test]
 fn each_key_id_is_two_pinned_bytes_at_the_start_of_its_ciphertexts() {
     fn pinned_at_the_start<C: Class>() {
-        let sealed = testing::cipher().seal::<C>(b"a value").unwrap();
+        let sealed: Ciphertext<C> = testing::cipher().seal(b"a value").unwrap();
         assert_eq!(sealed.as_bytes()[..2], pinned(C::ID), "{:?}", C::ID);
         assert_eq!(sealed.as_bytes().len(), OVERHEAD_BYTES + b"a value".len());
     }
@@ -57,14 +63,16 @@ fn each_key_id_is_two_pinned_bytes_at_the_start_of_its_ciphertexts() {
 fn two_seals_of_one_value_differ_and_both_open_to_it() {
     fn differ_and_open<C: Class>() {
         let cipher = testing::cipher();
-        let first = cipher.seal::<C>(b"123.456.789-09").unwrap();
-        let second = cipher.seal::<C>(b"123.456.789-09").unwrap();
+        let first: Ciphertext<C> = cipher.seal(b"123.456.789-09").unwrap();
+        let second: Ciphertext<C> = cipher.seal(b"123.456.789-09").unwrap();
 
         assert_ne!(first, second, "{:?}", C::ID);
         assert_ne!(first.as_bytes()[2..14], second.as_bytes()[2..14], "{:?}: the nonce", C::ID);
         for sealed in [first, second] {
-            assert_eq!(cipher.open::<C>(sealed.as_bytes()).unwrap(), b"123.456.789-09");
-            assert_eq!(cipher.open_text::<C>(sealed.as_bytes()).unwrap(), "123.456.789-09");
+            let (bytes, text): (Vec<u8>, String) = cipher.open(&(&sealed, &sealed)).unwrap();
+            assert_eq!((&*bytes, &*text), (&b"123.456.789-09"[..], "123.456.789-09"));
+            let raw: Vec<u8> = cipher.open::<C, _, _>(sealed.as_bytes()).unwrap();
+            assert_eq!(raw, bytes);
         }
     }
 
@@ -75,7 +83,7 @@ fn two_seals_of_one_value_differ_and_both_open_to_it() {
 /// its class beside its bytes, which are sealed and so print nothing of the value.
 #[test]
 fn a_ciphertext_is_equal_to_its_clone_and_debugs_as_its_class_and_bytes() {
-    let sealed = testing::cipher().seal::<Sensitive>(b"a value").unwrap();
+    let sealed: Ciphertext<Sensitive> = testing::cipher().seal(b"a value").unwrap();
 
     assert_eq!(sealed.clone(), sealed);
     let debugged = format!("Ciphertext(Sensitive, {:?})", sealed.as_bytes());
@@ -86,7 +94,8 @@ fn a_ciphertext_is_equal_to_its_clone_and_debugs_as_its_class_and_bytes() {
 fn the_ciphertext_holds_no_plaintext() {
     let cipher = testing::cipher();
     let plaintext = b"123.456.789-09";
-    let sealed = cipher.seal::<Sensitive>(plaintext).unwrap().into_bytes();
+    let sealed: Ciphertext<Sensitive> = cipher.seal(plaintext).unwrap();
+    let sealed = sealed.into_bytes();
 
     assert!(!sealed.windows(plaintext.len()).any(|window| window == plaintext));
 }
@@ -94,7 +103,7 @@ fn the_ciphertext_holds_no_plaintext() {
 #[test]
 fn an_empty_plaintext_is_refused() {
     fn refused<C: Class>() {
-        let refused = testing::cipher().seal::<C>(&[]);
+        let refused = testing::cipher().seal::<_, Ciphertext<C>>(&[0_u8; 0]);
         assert_eq!(refused, Err(SealError::Empty), "{:?}", C::ID);
     }
 
@@ -106,10 +115,10 @@ fn an_empty_plaintext_is_refused() {
 #[test]
 fn a_ciphertext_shorter_than_an_id_a_nonce_and_a_tag_is_refused() {
     let cipher = testing::cipher();
-    let sealed = cipher.seal::<Sensitive>(b"a").unwrap().into_bytes();
+    let sealed = sensitive(&cipher, b"a").unwrap();
     for length in 0..OVERHEAD_BYTES {
         for bytes in [&sealed[..length], &vec![0xff; length][..]] {
-            let refused = cipher.open::<Sensitive>(bytes);
+            let refused = cipher.open::<Sensitive, Vec<u8>, _>(bytes);
             assert_eq!(refused, Err(OpenError::TooShort(length)), "{length}");
         }
     }
@@ -119,12 +128,12 @@ fn a_ciphertext_shorter_than_an_id_a_nonce_and_a_tag_is_refused() {
 #[test]
 fn an_unknown_key_id_is_refused_and_named() {
     let cipher = testing::cipher();
-    let sealed = cipher.seal::<Sensitive>(b"a value").unwrap().into_bytes();
+    let sealed = sensitive(&cipher, b"a value").unwrap();
     for (bytes, id) in [([0x00, 0x00], 0), ([0x00, 0x03], 3), ([0xff, 0xff], u16::MAX)] {
         let mut changed = sealed.clone();
         changed[..2].copy_from_slice(&bytes);
 
-        let refused = cipher.open::<Sensitive>(&changed);
+        let refused = cipher.open::<Sensitive, Vec<u8>, _>(changed.as_slice());
         assert_eq!(refused, Err(OpenError::UnknownKey(id)), "{bytes:?}");
     }
 }
@@ -134,13 +143,13 @@ fn an_unknown_key_id_is_refused_and_named() {
 #[test]
 fn a_ciphertext_of_another_class_is_refused_and_named() {
     let cipher = testing::cipher();
-    let sensitive = cipher.seal::<Sensitive>(b"a value").unwrap();
-    let regular = cipher.seal::<Regular>(b"a value").unwrap();
+    let (sensitive, regular): (Ciphertext<Sensitive>, Ciphertext<Regular>) =
+        cipher.seal(&(b"a value", b"a value")).unwrap();
 
-    let refused = cipher.open::<Regular>(sensitive.as_bytes());
+    let refused = cipher.open::<Regular, Vec<u8>, _>(sensitive.as_bytes());
     let expected = OpenError::OtherClass { found: KeyId::Sensitive, expected: KeyId::Regular };
     assert_eq!(refused, Err(expected));
-    let refused = cipher.open_text::<Sensitive>(regular.as_bytes());
+    let refused = cipher.open::<Sensitive, String, _>(regular.as_bytes());
     let expected = OpenError::OtherClass { found: KeyId::Regular, expected: KeyId::Sensitive };
     assert_eq!(refused, Err(expected));
     assert_eq!(expected.to_string(), "a ciphertext of Regular, where Sensitive was asked for");
@@ -154,12 +163,13 @@ fn a_flipped_bit_anywhere_is_refused() {
     fn refused<C: Class>() {
         let cipher = testing::cipher();
         let id = C::ID;
-        let sealed = cipher.seal::<C>(b"a value").unwrap().into_bytes();
+        let sealed: Ciphertext<C> = cipher.seal(b"a value").unwrap();
+        let sealed = sealed.into_bytes();
         for bit in 0..sealed.len() * 8 {
             let mut flipped = sealed.clone();
             flipped[bit / 8] ^= 1 << (bit % 8);
 
-            let error = cipher.open::<C>(&flipped).unwrap_err();
+            let error = cipher.open::<C, Vec<u8>, _>(flipped.as_slice()).unwrap_err();
             if bit < 16 {
                 assert!(matches!(error, OpenError::UnknownKey(_)), "{id:?} {bit}: {error:?}");
             } else {
@@ -176,11 +186,12 @@ fn a_flipped_bit_anywhere_is_refused() {
 #[test]
 fn only_the_key_that_sealed_a_ciphertext_opens_it() {
     let cipher = testing::cipher();
-    let sealed = cipher.seal::<Sensitive>(b"a value").unwrap().into_bytes();
+    let sealed = sensitive(&cipher, b"a value").unwrap();
 
     let mut relabelled = sealed.clone();
     relabelled[..2].copy_from_slice(&pinned(KeyId::Regular));
-    assert_eq!(cipher.open::<Regular>(&relabelled), Err(OpenError::TagMismatch));
+    let refused = cipher.open::<Regular, Vec<u8>, _>(relabelled.as_slice());
+    assert_eq!(refused, Err(OpenError::TagMismatch));
 
     let key = |text: &str| text.parse::<Key>().unwrap();
     let other = Cipher::new(Keys {
@@ -188,9 +199,10 @@ fn only_the_key_that_sealed_a_ciphertext_opens_it() {
         regular: key("AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE="),
     })
     .unwrap();
-    assert_eq!(other.open::<Sensitive>(&sealed), Err(OpenError::TagMismatch));
-    let theirs = other.seal::<Regular>(b"a value").unwrap();
-    assert_eq!(cipher.open::<Regular>(theirs.as_bytes()), Err(OpenError::TagMismatch));
+    let refused = other.open::<Sensitive, Vec<u8>, _>(sealed.as_slice());
+    assert_eq!(refused, Err(OpenError::TagMismatch));
+    let theirs: Ciphertext<Regular> = other.seal(b"a value").unwrap();
+    assert_eq!(cipher.open::<_, Vec<u8>, _>(&theirs), Err(OpenError::TagMismatch));
 }
 
 /// Bytes come back as they went in, a NUL and every other byte too, and as text only where they
@@ -199,14 +211,14 @@ fn only_the_key_that_sealed_a_ciphertext_opens_it() {
 fn text_is_refused_where_the_bytes_arent_utf_8() {
     let cipher = testing::cipher();
     let bytes: Vec<u8> = (0..=u8::MAX).collect();
-    let sealed = cipher.seal::<Regular>(&bytes).unwrap();
+    let sealed: Ciphertext<Regular> = cipher.seal(&bytes).unwrap();
 
-    assert_eq!(cipher.open::<Regular>(sealed.as_bytes()).unwrap(), bytes);
-    assert_eq!(cipher.open_text::<Regular>(sealed.as_bytes()), Err(OpenError::NotUtf8));
+    assert_eq!(cipher.open::<_, Vec<u8>, _>(&sealed).unwrap(), bytes);
+    assert_eq!(cipher.open::<_, String, _>(&sealed), Err(OpenError::NotUtf8));
 
-    let text = cipher.seal::<Regular>("São Paulo".as_bytes()).unwrap();
-    assert_eq!(cipher.open_text::<Regular>(text.as_bytes()).unwrap(), "São Paulo");
-    let refused = cipher.open_text::<Regular>(&[0; OVERHEAD_BYTES - 1]);
+    let text: Ciphertext<Regular> = cipher.seal("São Paulo").unwrap();
+    assert_eq!(cipher.open::<_, String, _>(&text).unwrap(), "São Paulo");
+    let refused = cipher.open::<Regular, String, _>(&[0; OVERHEAD_BYTES - 1][..]);
     assert_eq!(refused, Err(OpenError::TooShort(OVERHEAD_BYTES - 1)));
 }
 
@@ -238,8 +250,8 @@ fn a_key_is_base64_of_32_bytes() {
         })
         .unwrap()
     };
-    let sealed = cipher().seal::<Sensitive>(b"a value").unwrap();
-    assert_eq!(cipher().open::<Sensitive>(sealed.as_bytes()).unwrap(), b"a value");
+    let sealed: Ciphertext<Sensitive> = cipher().seal(b"a value").unwrap();
+    assert_eq!(cipher().open::<_, Vec<u8>, _>(&sealed).unwrap(), b"a value");
 }
 
 /// Two classes under one key are refused, naming both, as a ciphertext relabelled to the other

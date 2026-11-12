@@ -15,9 +15,10 @@
 //!     conn: &mut WriteConn<'_>,
 //!     sample: &NewSample,
 //!     secret: &seal::Ciphertext<seal::Regular>,
+//!     note: Option<&seal::Ciphertext<seal::Regular>>,
 //!     secret_bidx: &bidx::SampleSecretLowerBidx,
 //! ) {
-//!     let _ = samples::create(conn, sample, secret, secret_bidx).await;
+//!     let _ = samples::create(conn, sample, secret, note, secret_bidx).await;
 //! }
 //! ```
 //!
@@ -30,9 +31,30 @@
 //!     conn: &mut WriteConn<'_>,
 //!     sample: &NewSample,
 //!     secret: &seal::Ciphertext<seal::Sensitive>,
+//!     note: Option<&seal::Ciphertext<seal::Regular>>,
 //!     secret_bidx: &bidx::SampleSecretLowerBidx,
 //! ) {
-//!     let _ = samples::create(conn, sample, secret, secret_bidx).await;
+//!     let _ = samples::create(conn, sample, secret, note, secret_bidx).await;
+//! }
+//! ```
+//!
+//! Its `note` is sealed too, under [`NoteClass`], and optional: `None` stores `NULL`, and no
+//! ciphertext, and a read gives `None` back. A caller seals the two in one call, each a ciphertext
+//! of its own class, and opens them in one, as the class of each column, as `seal::Seal::seal`
+//! and `seal::Open::open` say. A note of the
+//! secret's class doesn't compile either:
+//!
+//! ```compile_fail,E0308
+//! use db::{WriteConn, queries::samples::{self, NewSample}};
+//!
+//! async fn store(
+//!     conn: &mut WriteConn<'_>,
+//!     sample: &NewSample,
+//!     secret: &seal::Ciphertext<seal::Sensitive>,
+//!     note: Option<&seal::Ciphertext<seal::Sensitive>>,
+//!     secret_bidx: &bidx::SampleSecretLowerBidx,
+//! ) {
+//!     let _ = samples::create(conn, sample, secret, note, secret_bidx).await;
 //! }
 //! ```
 //!
@@ -58,8 +80,14 @@ use crate::{
 };
 
 /// The class that `secret` is sealed under, which [`create`] takes and a reader opens it as. The
-/// column's `samples_secret_sensitive` holds each row to its id, whoever writes it.
+/// column is of its domain, `sealed_sensitive`, which holds each row to its id, whoever writes it,
+/// and which only a `SealedBytea` of this class reads and writes.
 pub type SecretClass = seal::Sensitive;
+
+/// The class that `note` is sealed under, which [`create`] takes and a reader opens it as: of
+/// another class than the secret's, so that one call seals both, each under its own key. The
+/// column is of its domain, `sealed_regular`, as the secret's is of its own.
+pub type NoteClass = seal::Regular;
 
 /// The index that `secret_bidx` holds of the secret, which [`create`] and
 /// [`find_by_secret_bidx`] take.
@@ -95,19 +123,22 @@ pub struct Sample {
     pub created_at: OffsetDateTime,
     /// `None` until the sample is archived.
     pub archived_at: Option<OffsetDateTime>,
-    /// What [`create`] was given, sealed, for a `seal::Open` to open as [`SecretClass`].
-    pub secret: SealedBytea,
+    /// What [`create`] was given, sealed, for a `seal::Open` to open, as [`SecretClass`].
+    pub secret: SealedBytea<SecretClass>,
     /// The tag that [`create`] was given beside `secret`, of the same secret, as [`SecretBidx`]
     /// makes it. Nothing here can tell that it is: Postgres has no key to make a tag with, so a
     /// row that another writer stored can hold a tag of another secret, or of another key. A
     /// reader that opens `secret` makes its tag again and holds the two to each other.
     pub secret_bidx: Bidx,
+    /// What [`create`] was given, sealed, for a `seal::Open` to open, as [`NoteClass`], or `None`,
+    /// as `NULL`, where it was given none.
+    pub note: Option<SealedBytea<NoteClass>>,
     #[diesel(embed)]
     pub values: NewSample,
 }
 
-/// Stores `sample`, its sealed `secret` and that secret's `secret_bidx` under a new public id, at
-/// the transaction's time, and gives it back as stored.
+/// Stores `sample`, its sealed `secret`, that secret's `secret_bidx` and its sealed `note`, or
+/// `NULL` for none, under a new public id, at the transaction's time, and gives it back as stored.
 ///
 /// A `secret_bidx` that another sample holds is refused by `samples_secret_bidx_unique`, as a
 /// `UniqueViolation`. A caller reads [`exists_by_secret_bidx`] first, in the same transaction, and
@@ -118,11 +149,13 @@ pub async fn create(
     conn: &mut WriteConn<'_>,
     sample: &NewSample,
     secret: &Ciphertext<SecretClass>,
+    note: Option<&Ciphertext<NoteClass>>,
     secret_bidx: &SecretBidx,
 ) -> Result<Sample, Error> {
     let now = conn.now();
     let public_id = Uuidv7::new(now);
     let secret = SealedBytea::from(secret);
+    let note = note.map(SealedBytea::from);
     let secret_bidx = Bidx::from(secret_bidx);
     let insert = diesel::insert_into(samples::table).values((
         samples::public_id.eq(public_id),
@@ -131,6 +164,7 @@ pub async fn create(
         samples::archived_at.eq(None::<TxnAt>),
         samples::secret.eq(&secret),
         samples::secret_bidx.eq(&secret_bidx),
+        samples::note.eq(&note),
         samples::non_empty_text.eq(&sample.non_empty_text),
         samples::non_empty_bytea.eq(&sample.non_empty_bytea),
         samples::pos_smallint.eq(sample.pos_smallint),
@@ -151,6 +185,7 @@ pub async fn create(
         archived_at: None,
         secret,
         secret_bidx,
+        note,
         values: sample.clone(),
     };
     assert_eq!(stored, written);

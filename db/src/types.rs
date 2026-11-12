@@ -12,8 +12,10 @@
 //!
 //! - [`NonEmptyText`], `non_empty_text`: at least one character, and no NUL.
 //! - [`NonEmptyBytea`], `non_empty_bytea`: at least one byte, of any value.
-//! - [`SealedBytea`], `sealed_bytea`: what `seal::Ciphertext` holds, more than 30 bytes, and a NUL
-//!   first.
+//! - [`SealedBytea`], `sealed_sensitive` and `sealed_regular`, each a `sealed_bytea` of one class:
+//!   what a `seal::Ciphertext` of that class holds, more than 30 bytes, and its class's id first.
+//!   One type for each class's domain, named for the `sealed_bytea` under both, with the class as
+//!   its parameter.
 //! - [`Bidx`], `bidx`: what a `bidx::Tag` holds, exactly 32 bytes.
 //! - [`PosSmallint`], [`PosInt`] and [`PosBigint`], `pos_smallint`, `pos_int` and `pos_bigint`:
 //!   above zero.
@@ -38,10 +40,13 @@
 //! use db::{prelude::*, schema::samples, types::*};
 //!
 //! let v7 = uuid::Uuid::from_u128(0x0190_0000_0000_7000_8000_0000_0000_0000);
+//! // A class's id, then as many bytes as the fewest that hold a value sealed.
+//! let sealed = |id: u8| [vec![0, id], vec![0; 29]].concat();
 //! let _ = (
 //!     samples::non_empty_text.eq(NonEmptyText::try_from("a".to_owned()).unwrap()),
 //!     samples::non_empty_bytea.eq(NonEmptyBytea::try_from(vec![0]).unwrap()),
-//!     samples::secret.eq(SealedBytea::try_from(vec![0; 31]).unwrap()),
+//!     samples::secret.eq(SealedBytea::<seal::Sensitive>::try_from(sealed(1)).unwrap()),
+//!     samples::note.eq(SealedBytea::<seal::Regular>::try_from(sealed(2)).unwrap()),
 //!     samples::secret_bidx.eq(Bidx::try_from(vec![0; 32]).unwrap()),
 //!     samples::pos_smallint.eq(PosSmallint::try_from(1).unwrap()),
 //!     samples::pos_int.eq(PosInt::try_from(1).unwrap()),

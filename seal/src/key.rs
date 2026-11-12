@@ -22,7 +22,7 @@ pub(crate) const ID_BYTES: usize = 2;
 /// it sealed under an id that names another key, or none. A test pins each as two literal bytes. No
 /// class is 0, so that bytes of zeros name no key. Each is under 256, so a ciphertext starts with a
 /// NUL, which no text does: `db`'s `sealed_bytea` domain refuses a value that doesn't, as one
-/// written in the clear.
+/// written in the clear, and the domain of each class, which a column is of, refuses another id.
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[repr(u16)]
 pub enum KeyId {

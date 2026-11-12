@@ -20,6 +20,10 @@ DROP DOMAIN pos_smallint;
 
 DROP DOMAIN bidx;
 
+DROP DOMAIN sealed_regular;
+
+DROP DOMAIN sealed_sensitive;
+
 DROP DOMAIN sealed_bytea;
 
 DROP DOMAIN non_empty_bytea;

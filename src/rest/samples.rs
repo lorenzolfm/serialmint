@@ -10,7 +10,8 @@
 //! - `POST /samples/{public_id}/archive`: archives it, 200 with it as stored, 404, or 409 where it
 //!   is archived already, which leaves it as it was.
 //!
-//! A sample's `secret` is text, which comes back as it was given and is stored sealed.
+//! A sample's `secret` is text, which comes back as it was given and is stored sealed. So is its
+//! `note`, which is optional: `null`, or left out, for none, which comes back as `null`.
 //!
 //! A sample comes back with each uuid hyphenated in lowercase, its bytes in base64, and each time
 //! in RFC 3339, in UTC. Each integer is a JSON number, the 64-bit ones too, which a client that
@@ -65,8 +66,8 @@ impl From<SampleRefusal> for Refusal {
     }
 }
 
-/// The database's failure as [`rest::db_refusal`] says, and the server's own, a secret that didn't
-/// seal or open, as a 500 that says no more.
+/// The database's failure as [`rest::db_refusal`] says, and the server's own, a secret or a note
+/// that didn't seal or open, as a 500 that says no more.
 fn failure_refusal(error: &features::samples::Error) -> Refusal {
     match SampleFailure::of(error) {
         SampleFailure::Db(error) => rest::db_refusal(error),
@@ -77,9 +78,10 @@ fn failure_refusal(error: &features::samples::Error) -> Refusal {
     }
 }
 
-/// The values of a sample, each the wire's raw value, and each one there: JSON has no default for
-/// a value that a client leaves out, and a key that this doesn't name is refused, so a typo can't
-/// pass for a value left out.
+/// The values of a sample, each the wire's raw value, and each one there but the note: JSON has no
+/// default for a value that a client leaves out, and a key that this doesn't name is refused, so a
+/// typo can't pass for a value left out. The note is optional, so `null` and a key left out are
+/// each none, and a typo of its key is refused all the same.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CreateBody {
@@ -96,6 +98,7 @@ struct CreateBody {
     tautology: bool,
     uuidv7: String,
     secret: String,
+    note: Option<String>,
 }
 
 /// Bytes as JSON sends them: base64 text, of the standard alphabet, padded.
@@ -116,10 +119,10 @@ async fn create(
 ) -> Result<(StatusCode, [(header::HeaderName, String); 1], Json<SampleBody>), Refusal> {
     // First, as past this there is no way to hold a value that breaks a rule.
     let Json(body) = body?;
-    let (sample, secret) = parse_body(body)?;
+    let (sample, secret, note) = parse_body(body)?;
 
     let (cipher, indexes) = (state.cipher.as_ref(), state.indexes.as_ref());
-    match features::samples::create(&state.db, cipher, indexes, sample, secret).await {
+    match features::samples::create(&state.db, cipher, indexes, sample, secret, note).await {
         Ok(CreateOutcome::Created(sample)) => {
             assert!(sample.archived_at.is_none());
             let location = format!("/samples/{}", uuid_text(sample.public_id));
@@ -193,8 +196,11 @@ async fn archive(
     }
 }
 
+/// What a create body holds once parsed: the sample's values, its secret and its note, if any.
+type Parsed = (NewSample, NonEmptyText, Option<NonEmptyText>);
+
 /// Each field in the order of the body's type, so a body with more than one wrong names the first.
-fn parse_body(body: CreateBody) -> Result<(NewSample, NonEmptyText), Refusal> {
+fn parse_body(body: CreateBody) -> Result<Parsed, Refusal> {
     // Each field by name, so that one added to the body fails to compile here until it's parsed.
     let CreateBody {
         non_empty_text,
@@ -208,6 +214,7 @@ fn parse_body(body: CreateBody) -> Result<(NewSample, NonEmptyText), Refusal> {
         tautology,
         uuidv7,
         secret,
+        note,
     } = body;
 
     let sample = NewSample {
@@ -222,7 +229,7 @@ fn parse_body(body: CreateBody) -> Result<(NewSample, NonEmptyText), Refusal> {
         tautology: parse!(tautology)?,
         uuidv7: parse!(uuidv7)?,
     };
-    Ok((sample, parse!(secret)?))
+    Ok((sample, parse!(secret)?, parse!(note)?))
 }
 
 /// A sample as stored, as JSON.
@@ -243,6 +250,8 @@ struct SampleBody {
     /// `null` until the sample is archived.
     archived_at: Option<String>,
     secret: String,
+    /// `null` where the sample has none.
+    note: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -282,6 +291,7 @@ fn sample_body(sample: Sample) -> Result<SampleBody, Refusal> {
         created_at,
         archived_at,
         secret,
+        note,
         values:
             NewSample {
                 non_empty_text,
@@ -312,6 +322,7 @@ fn sample_body(sample: Sample) -> Result<SampleBody, Refusal> {
         created_at: timestamp(created_at)?,
         archived_at: archived_at.map(timestamp).transpose()?,
         secret: secret.into_string(),
+        note: note.map(NonEmptyText::into_string),
     })
 }
 
@@ -349,8 +360,11 @@ mod tests {
     /// its own, as the column's unique index refuses a second sample with the first's.
     const SECRET: &str = "123.456.789-09";
 
+    /// What the note of [`taken`]'s sample is.
+    const NOTE: &str = "a note on the sample";
+
     /// What the rules take, each at its edge where it has one: the least and the most of each
-    /// integer, one byte that is a NUL, and one character.
+    /// integer, one byte that is a NUL, and one character, and a note.
     fn taken() -> Value {
         json!({
             "non_empty_text": "a",
@@ -364,6 +378,7 @@ mod tests {
             "tautology": true,
             "uuidv7": V7,
             "secret": SECRET,
+            "note": NOTE,
         })
     }
 
@@ -425,7 +440,8 @@ mod tests {
     /// The rows of `samples`, in the order they were stored, each as the JSON that Postgres makes
     /// of its columns with no Rust type in the way: each uuid as Postgres prints it, the bytes in
     /// base64, and each time in UTC to the microsecond, without the zeros that end a fraction. The
-    /// secret is what its column opens to under the testing keys, which the servers have.
+    /// secret and the note are what their columns open to under the testing keys, which the servers
+    /// have, and the note `null` where its column is.
     async fn stored(client: &Client) -> Result<Vec<Value>, tokio_postgres::Error> {
         let select = r#"
             SELECT jsonb_build_object(
@@ -446,18 +462,21 @@ mod tests {
                 'archived_at', regexp_replace(
                     to_char(archived_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"'),
                     '\.?0+Z$', 'Z')
-            )::text, secret::bytea
+            )::text, secret::bytea, note::bytea
             FROM samples ORDER BY id"#;
         let rows = client.query(select, &[]).await?;
         rows.iter()
             .map(|row| {
+                use db::queries::samples::{NoteClass, SecretClass};
+
                 let mut sample: Value = serde_json::from_str(row.try_get::<_, &str>(0)?).unwrap();
-                let sealed: Vec<u8> = row.try_get(1)?;
-                sample["secret"] = json!(
-                    seal::testing::cipher()
-                        .open_text::<db::queries::samples::SecretClass>(&sealed)
-                        .unwrap()
-                );
+                let (secret, note): (Vec<u8>, Option<Vec<u8>>) = (row.try_get(1)?, row.try_get(2)?);
+                let sealed = (secret.as_slice(), note.as_deref());
+                let cipher = seal::testing::cipher();
+                let opened = cipher.open::<(SecretClass, NoteClass), _, _>(&sealed);
+                let (secret, note): (String, Option<String>) = opened.unwrap();
+                sample["secret"] = json!(secret);
+                sample["note"] = json!(note);
                 Ok(sample)
             })
             .collect()
@@ -543,6 +562,8 @@ mod tests {
             (with("tautology", json!(false)), "tautology is not true"),
             (with("secret", json!("")), "secret is empty"),
             (with("secret", json!("a\0b")), "secret holds a NUL character"),
+            (with("note", json!("")), "note is empty"),
+            (with("note", json!("a\0b")), "note holds a NUL character"),
             (with("uuidv7", json!("")), "uuidv7 is not a uuid"),
             (with("uuidv7", json!("0190a1b2-c3d4-7e5f-8a6b")), "uuidv7 is not a uuid"),
             (with("uuidv7", json!(V4)), "uuidv7 is not a version 7 uuid"),
@@ -595,6 +616,8 @@ mod tests {
             (with("pos_int", json!(1.5)), "pos_int: invalid type: floating point"),
             (with("non_empty_bytea", json!([0])), "non_empty_bytea: invalid type: sequence"),
             (with("tautology", Value::Null), "tautology: invalid type: null"),
+            (with("note", json!(1)), "note: invalid type: integer"),
+            (with("notes", json!("a")), "unknown field `notes`"),
         ];
         for (body, expected) in shapes {
             let answer = create(&served, &body).await;
@@ -649,6 +672,27 @@ mod tests {
         let taken = send(&served, post_json("/samples", at_limit)).await;
         assert_eq!(taken.status, StatusCode::CREATED);
         assert_eq!(stored(&look).await.unwrap(), [taken.body]);
+    }
+
+    /// A note left out and a note of `null` are each none: `null` back, and `NULL` in the row, and
+    /// no ciphertext.
+    #[tokio::test]
+    async fn a_note_left_out_or_null_is_none() {
+        let served = Served::start().await.unwrap();
+        let look = served.look().await.unwrap();
+        let mut left_out = with_text("left out");
+        left_out.as_object_mut().unwrap().remove("note");
+        let null = with_key(&with_text("null"), "note", Value::Null);
+
+        let mut created = Vec::new();
+        for body in [left_out, null] {
+            let answer = create(&served, &body).await;
+            assert_eq!((answer.status, &answer.body["note"]), (StatusCode::CREATED, &Value::Null));
+            created.push(answer.body);
+        }
+        assert_eq!(stored(&look).await.unwrap(), created);
+        let nulls = "SELECT count(*) FROM samples WHERE note IS NULL";
+        assert_eq!(look.query_one(nulls, &[]).await.unwrap().get::<_, i64>(0), 2);
     }
 
     /// A public id of no sample is 404, to a read and to an archive, which writes nothing.
@@ -829,6 +873,7 @@ mod tests {
             tautology: true,
             uuidv7: V7.to_owned(),
             secret: "São Paulo".to_owned(),
+            note: None,
         };
         let over_grpc = grpc.create_sample(request).await.unwrap().into_inner().sample.unwrap();
         let read_over_rest = get(&served, &format!("/samples/{}", over_grpc.public_id)).await;
@@ -841,6 +886,7 @@ mod tests {
         assert_eq!(grpc_as_json(&over_grpc), second);
         assert_eq!(second["non_empty_bytea"], "AP8=");
         assert_eq!((&first["secret"], &second["secret"]), (&json!(SECRET), &json!("São Paulo")));
+        assert_eq!((&first["note"], &second["note"]), (&json!(NOTE), &Value::Null));
 
         // A refusal is the same over both, in each one's own code.
         let request = || proto::ArchiveSampleRequest { public_id: over_grpc.public_id.clone() };
@@ -880,6 +926,7 @@ mod tests {
             "created_at": time(sample.created_at),
             "archived_at": time(sample.archived_at),
             "secret": sample.secret,
+            "note": sample.note,
         })
     }
 }

@@ -119,8 +119,11 @@ base64 = { version = "0.22.1", features = ["alloc"], default-features = false }
 bidx = { path = "bidx" }
 db = { path = "db" }
 deadpool = { version = "0.13.1", features = ["rt_tokio_1"], default-features = false }
-# `serde_json`, for a message's payload, which the outbox holds as `jsonb`.
+# `serde_json`, for a message's payload, which the outbox holds as `jsonb`. `32-column-tables`, as
+# `samples` has 17 columns, past the 16 that diesel takes by default, and a copy's tables grow past
+# it too: it adds some 4s to a clean debug build of diesel and `db`.
 diesel = { version = "2.3.14", features = [
+  "32-column-tables",
   "postgres_backend",
   "serde_json",
   "time",

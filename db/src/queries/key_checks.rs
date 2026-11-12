@@ -15,10 +15,10 @@ use crate::{
 #[derive(Debug, Clone, PartialEq, Queryable, Selectable)]
 #[diesel(table_name = key_checks, check_for_backend(diesel::pg::Pg))]
 pub struct KeyChecks {
-    /// For a `seal::Open` to open as `seal::Sensitive`.
-    pub sensitive: SealedBytea,
-    /// For a `seal::Open` to open as `seal::Regular`.
-    pub regular: SealedBytea,
+    /// For a `seal::Open` to open, as `seal::Sensitive`.
+    pub sensitive: SealedBytea<Sensitive>,
+    /// For a `seal::Open` to open, as `seal::Regular`.
+    pub regular: SealedBytea<Regular>,
     /// A `bidx::KeyCheckBidx`, under the key that the first boot had.
     pub bidx: Bidx,
 }

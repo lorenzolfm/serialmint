@@ -52,7 +52,7 @@ impl DbFailure {
 }
 
 /// A failure of a sample's feature, as what the client can do about it: the database's, or the
-/// server's own, as a secret that didn't seal or open is.
+/// server's own, as a secret or a note that didn't seal or open is.
 pub(crate) enum SampleFailure<'error> {
     Db(&'error db::Error),
     Internal,

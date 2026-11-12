@@ -26,7 +26,25 @@ CREATE DOMAIN sealed_bytea AS BYTEA CONSTRAINT sealed_bytea_sealed CHECK (
   LENGTH(VALUE) > 30 AND SUBSTRING(VALUE FROM 1 FOR 1) = '\x00'::bytea
 );
 
-COMMENT ON DOMAIN sealed_bytea IS 'What seal::Ciphertext holds: db::types::SealedBytea.';
+COMMENT ON DOMAIN sealed_bytea IS 'What seal::Ciphertext holds, of any class.';
+
+-- A sealed_bytea of one class, which a column of that class is of, so that its class is its type:
+-- no column can leave the class out, and diesel prints each as a SQL type of its own, which
+-- db::types::SealedBytea of that class and no other reads and writes. A value of another class
+-- would be under a key that isn't its own, and open all the same. Each id as seal::KeyId says.
+CREATE DOMAIN sealed_sensitive AS sealed_bytea CONSTRAINT sealed_sensitive_class CHECK (
+  SUBSTRING(VALUE FROM 1 FOR 2) = '\x0001'::bytea
+);
+
+COMMENT ON DOMAIN sealed_sensitive IS
+  'What seal::Ciphertext<Sensitive> holds, id 1: db::types::SealedBytea<seal::Sensitive>.';
+
+CREATE DOMAIN sealed_regular AS sealed_bytea CONSTRAINT sealed_regular_class CHECK (
+  SUBSTRING(VALUE FROM 1 FOR 2) = '\x0002'::bytea
+);
+
+COMMENT ON DOMAIN sealed_regular IS
+  'What seal::Ciphertext<Regular> holds, id 2: db::types::SealedBytea<seal::Regular>.';
 
 -- What a bidx tag holds, an HMAC-SHA256 of 32 bytes: db::types::Bidx. Exactly 32, so a column of
 -- tags holds no short tag and no stray ciphertext, which is always longer. Tags and other bytes of
@@ -80,25 +98,25 @@ COMMENT ON DOMAIN uuidv7 IS 'A uuid of version 7, of the RFC 9562 variant: db::t
 -- A sample: the example of every domain and of one feature through every layer, which a copy
 -- follows and then deletes. One write makes a sample, three reads find one by its public id or by
 -- its secret, or a page of them, and one state change, archive, is refused when the sample is
--- archived already. Each column after secret_bidx is named for its domain, as the table is there to
--- hold one of each. Each time is the writing transaction's, as the code gives it, and no column has
+-- archived already. Each column after note is named for its domain, as the table is there to hold
+-- one of each. Each time is the writing transaction's, as the code gives it, and no column has
 -- a DEFAULT.
 CREATE TABLE samples (
   id INT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
   public_id uuidv7 NOT NULL CONSTRAINT samples_public_id_unique UNIQUE,
   created_at TIMESTAMPTZ NOT NULL,
   archived_at TIMESTAMPTZ,
-  -- Under the key of sensitive data, seal::KeyId::Sensitive, whose id is 1, as
-  -- db::queries::samples::SecretClass says. A value of another class would be under a key that
-  -- isn't its own, and open all the same.
-  secret sealed_bytea NOT NULL CONSTRAINT samples_secret_sensitive CHECK (
-    SUBSTRING(secret FROM 1 FOR 2) = '\x0001'::bytea
-  ),
+  -- Under the key of sensitive data, as db::queries::samples::SecretClass says.
+  secret sealed_sensitive NOT NULL,
   -- The tag of the secret, lowercased, bidx::SampleSecretLowerBidx, as
   -- db::queries::samples::SecretBidx says: what a sample is found by its secret through, as the
   -- secret's own bytes differ each time it is sealed. Unique, so two samples never hold one secret,
   -- in any case.
   secret_bidx bidx NOT NULL CONSTRAINT samples_secret_bidx_unique UNIQUE,
+  -- Optional, and NULL where the client gave none, never a ciphertext of nothing. Under the key of
+  -- regular data, as db::queries::samples::NoteClass says, and sealed beside the secret in one
+  -- call, each with a nonce of its own.
+  note sealed_regular,
   non_empty_text non_empty_text NOT NULL,
   non_empty_bytea non_empty_bytea NOT NULL,
   pos_smallint pos_smallint NOT NULL,
@@ -129,6 +147,9 @@ COMMENT ON COLUMN samples.archived_at IS
 
 COMMENT ON COLUMN samples.secret IS
   'Sealed by the seal crate, of class Sensitive, and never the value: seal::Ciphertext.';
+
+COMMENT ON COLUMN samples.note IS
+  'Sealed by the seal crate, of class Regular, or NULL where there is none: seal::Ciphertext.';
 
 COMMENT ON COLUMN samples.secret_bidx IS
   'The secret''s blind index, lowercased, for finding a sample by it: bidx::SampleSecretLowerBidx.';

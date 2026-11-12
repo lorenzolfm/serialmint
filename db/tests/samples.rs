@@ -25,7 +25,7 @@ use db::{
     },
 };
 use diesel::result::{DatabaseErrorKind, Error as DieselError};
-use seal::Seal;
+use seal::{Ciphertext, Seal};
 use time::OffsetDateTime;
 use tokio_postgres::NoTls;
 use uuid::Uuid;
@@ -72,12 +72,14 @@ fn tag(secret: &str) -> samples::SecretBidx {
 }
 
 /// A sample of [`sample`]'s, with `text` for its secret too, sealed under the testing keys, as the
-/// column's class, beside its tag. So samples of two texts hold two secrets.
+/// column's class, beside its tag, and no note. So samples of two texts hold two secrets.
 async fn create(db: &Db, text: &str) -> Result<Sample, Box<dyn std::error::Error>> {
     let sample = sample(text)?;
-    let secret = seal::testing::cipher().seal::<samples::SecretClass>(text.as_bytes())?;
+    let secret: Ciphertext<samples::SecretClass> = seal::testing::cipher().seal(text)?;
     let secret_bidx = tag(text);
-    Ok(db.write(async |conn| samples::create(conn, &sample, &secret, &secret_bidx).await).await?)
+    let created =
+        db.write(async |conn| samples::create(conn, &sample, &secret, None, &secret_bidx).await);
+    Ok(created.await?)
 }
 
 /// Archives the sample of `public_id`, with no look at whether it is archived, as the feature's

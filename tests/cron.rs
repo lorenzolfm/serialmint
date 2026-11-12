@@ -888,7 +888,8 @@ async fn purge_archived_samples_deletes_the_samples_archived_past_the_age_and_no
     let mut created = Vec::new();
     for secret in ["a secret", "another secret", "a third secret"] {
         let secret = db::types::NonEmptyText::try_from(secret.to_owned()).unwrap();
-        let outcome = samples::create(&at(0), &cipher, &indexes, sample(), secret).await.unwrap();
+        let outcome = samples::create(&at(0), &cipher, &indexes, sample(), secret, None).await;
+        let outcome = outcome.unwrap();
         let CreateOutcome::Created(stored) = outcome else { panic!("{outcome:?}") };
         created.push(stored);
     }
