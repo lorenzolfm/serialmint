@@ -25,7 +25,9 @@
 //! Two domains are one table's, and their types are beside its queries, where the scheduler that
 //! makes them takes them from: `cron_key`, `queries::cron_runs::Key`, and `cron_error`,
 //! `queries::cron_runs::CronError`. Each is written only, so has no `FromSql`, and the tests of
-//! each against its domain are in `tests/cron_runs.rs`.
+//! each against its domain are in `tests/cron_runs.rs`. So are two of the outbox's, as the worker
+//! takes them: `outbox_address`, `queries::outbox::Address`, and `outbox_error`,
+//! `queries::outbox::OutboxError`, whose tests are in `tests/outbox.rs`.
 //!
 //! An id is no domain, and no rule takes it from a value: [`SampleId`] is only ever read from a
 //! row, so holding one says that a sample was stored with it. `ids.rs` says how.

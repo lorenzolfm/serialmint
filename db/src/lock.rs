@@ -105,6 +105,10 @@ pub enum Lock {
     Migrations,
     /// Held by the one process that runs the work that only one may run at a time.
     Leader,
+    /// Held for each claim of the outbox's, through [`Turns`], so that no two workers' claims
+    /// overlap: under SERIALIZABLE, two that do fail each other, as the rows of a small table share
+    /// the pages that its predicate locks take.
+    OutboxClaim,
 }
 
 impl Lock {
@@ -114,6 +118,7 @@ impl Lock {
         match self {
             Self::Migrations => 0x5343_4146_0000_0001,
             Self::Leader => 0x5343_4146_0000_0002,
+            Self::OutboxClaim => 0x5343_4146_0000_0003,
         }
     }
 }
@@ -135,6 +140,9 @@ mod sql {
     extern "SQL" {
         /// Waits for the session lock at `key`, for as long as another session holds it.
         fn pg_advisory_lock(key: BigInt) -> Void;
+
+        /// Lets go of the session lock at `key`, and says whether this session held it.
+        fn pg_advisory_unlock(key: BigInt) -> diesel::sql_types::Bool;
     }
 }
 
@@ -144,6 +152,15 @@ mod sql {
 /// [`Db::acquire`](crate::Db::acquire), so that the URL, which can hold a password, never leaves
 /// `db`.
 pub(crate) async fn acquire(config: &tokio_postgres::Config, lock: Lock) -> Result<Held, Error> {
+    let mut conn = connect(config).await?;
+    wait_for(&mut conn, lock).await?;
+    Ok(Held { conn, lock })
+}
+
+/// A connection of its own to `config`, with the [`SESSION`] settings on it: a lock's, and a
+/// listener's, which [`crate::listen`] takes for its keepalives, and whose limits of none are of
+/// no matter to a session that only listens.
+pub(crate) async fn connect(config: &tokio_postgres::Config) -> Result<Conn, Error> {
     // As `Conn::establish` connects, with no TLS, but from the config, which holds the keepalives,
     // where `establish` takes only a URL.
     let connected = config.connect(tokio_postgres::NoTls).await;
@@ -152,18 +169,87 @@ pub(crate) async fn acquire(config: &tokio_postgres::Config, lock: Lock) -> Resu
     let conn = Conn::try_from_client_and_connection(client, connection).await;
     let mut conn = conn.map_err(Error::Connect)?;
     conn.batch_execute(SESSION).await.map_err(Error::Query)?;
+    Ok(conn)
+}
+
+/// `lock`, on `conn`'s session, once no other session holds it. Pending until then, however long.
+async fn wait_for(conn: &mut Conn, lock: Lock) -> Result<(), Error> {
     #[expect(
         clippy::disallowed_methods,
         reason = "a lock's one row is `void`, which isn't read, and no transaction counts it"
     )]
-    let selected = diesel::select(sql::pg_advisory_lock(lock.key())).execute(&mut conn).await;
+    let selected = diesel::select(sql::pg_advisory_lock(lock.key())).execute(conn).await;
     let rows = selected.map_err(Error::Query)?;
     assert_eq!(rows, 1, "{lock:?}: a function of no table selects one row");
-    Ok(Held { conn, lock })
+    Ok(())
 }
 
-/// What [`Db::acquire`](crate::Db::acquire) fails with: the connection, which wasn't made, or a
-/// statement on it.
+/// A lock that a session takes, lets go of, and takes again, each a [`Turn`], on a connection of
+/// its own that it keeps between turns, and makes again where one ended badly. So a turn costs a
+/// round trip to take and one to let go, and not a new session, as a [`Held`] would.
+///
+/// A turn that is dropped without [`Turn::release`], as when what holds it is cancelled, closes
+/// its connection, which lets the lock go as the server sees the session end, and the next turn
+/// makes another. So is a wait for one that is dropped, as the server ends the wait within
+/// `client_connection_check_interval`, as [`SESSION`] says.
+pub struct Turns {
+    config: std::sync::Arc<tokio_postgres::Config>,
+    lock: Lock,
+    /// The session, between turns, where the last ended well. `None` before the first, and while
+    /// a turn holds it.
+    idle: Option<Conn>,
+}
+
+impl Turns {
+    pub(crate) const fn new(config: std::sync::Arc<tokio_postgres::Config>, lock: Lock) -> Self {
+        Self { config, lock, idle: None }
+    }
+
+    /// The lock, once no other session holds it, on the session that the last turn left, or a new
+    /// one. Pending until then, however long: the caller races it with what else ends the wait.
+    pub async fn take(&mut self) -> Result<Turn<'_>, Error> {
+        // Out of `idle` for the wait, so that a wait that is dropped drops its connection with it,
+        // and the next turn doesn't take a session whose lock may come later.
+        let mut conn = match self.idle.take() {
+            Some(conn) => conn,
+            None => connect(&self.config).await?,
+        };
+        wait_for(&mut conn, self.lock).await?;
+        Ok(Turn { turns: self, conn: Some(conn) })
+    }
+}
+
+/// The lock of a [`Turns`], held for as long as this lasts, and until [`Turn::release`]. Dropped
+/// without it, its connection closes, and the server lets the lock go.
+pub struct Turn<'turns> {
+    turns: &'turns mut Turns,
+    /// Always `Some` until `release` takes it.
+    conn: Option<Conn>,
+}
+
+impl Turn<'_> {
+    /// Lets the lock go, and keeps the session for the next turn. One that fails closes it, which
+    /// lets the lock go as well.
+    pub async fn release(mut self) -> Result<(), Error> {
+        let Some(mut conn) = self.conn.take() else {
+            unreachable!("a turn holds its session until it is released");
+        };
+        let lock = self.turns.lock;
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "a lock's statement, in no transaction, which reads whether it held the lock"
+        )]
+        let unlocked =
+            diesel::select(sql::pg_advisory_unlock(lock.key())).get_result::<bool>(&mut conn).await;
+        let unlocked = unlocked.map_err(Error::Query)?;
+        assert!(unlocked, "{lock:?}: a turn's session holds its lock");
+        self.turns.idle = Some(conn);
+        Ok(())
+    }
+}
+
+/// What [`Db::acquire`](crate::Db::acquire) and [`Db::listen`](crate::Db::listen) fail with: the
+/// connection, which wasn't made, or a statement on it.
 #[derive(Debug)]
 pub enum Error {
     Connect(ConnectionError),

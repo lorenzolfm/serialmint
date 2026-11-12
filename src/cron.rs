@@ -114,6 +114,8 @@ use tokio::{
 };
 use tracing::{Instrument as _, field::Empty};
 
+use crate::panics::panic_text;
+
 /// What a job gets: what the process holds that a job may need. Cheap to clone, as each run gets
 /// one.
 #[derive(Clone)]
@@ -700,17 +702,6 @@ fn panicked(payload: &(dyn Any + Send)) -> Ended {
     Ended::Failure(CronError::cut(&format!("panicked: {}", panic_text(payload))))
 }
 
-/// What `panic!` was given, which is text, unless it was `panic_any` of something else.
-fn panic_text(payload: &(dyn Any + Send)) -> String {
-    if let Some(text) = payload.downcast_ref::<&str>() {
-        return (*text).to_owned();
-    }
-    if let Some(text) = payload.downcast_ref::<String>() {
-        return text.clone();
-    }
-    "a value that isn't text".to_owned()
-}
-
 #[cfg(test)]
 mod tests {
     use std::{cell::Cell, future::ready, num::NonZeroU16, time::Duration};
@@ -720,8 +711,7 @@ mod tests {
 
     use super::{
         Claim, Cron, Deleted, Interval, JobEnd, JobFuture, RUNS_PER_PRUNE_MAX, Schedule,
-        ScheduleError, WriteError, caught, delete_in_batches, next_slot_at, panic_text,
-        runs_per_prune,
+        ScheduleError, WriteError, caught, delete_in_batches, next_slot_at, runs_per_prune,
     };
 
     fn at(seconds: i64) -> OffsetDateTime {
@@ -908,13 +898,6 @@ mod tests {
     #[test]
     fn a_write_cut_short_says_how_long_after_the_stop() {
         assert_eq!(WriteError::CutShort.to_string(), "dropped 4s after the stop, still waiting");
-    }
-
-    #[test]
-    fn a_panic_s_text_is_what_it_was_given() {
-        assert_eq!(panic_text(&"a literal"), "a literal");
-        assert_eq!(panic_text(&"formatted".to_owned()), "formatted");
-        assert_eq!(panic_text(&7_u8), "a value that isn't text");
     }
 
     /// Panics as it is dropped, as a bug in a job's `Drop` would.

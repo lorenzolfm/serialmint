@@ -98,10 +98,71 @@ async fn each_lock_is_its_own() {
     let migrate = db.acquire(Lock::Migrations).await.unwrap();
     let leader = timeout(WAIT_MAX, db.acquire(Lock::Leader)).await;
     let leader = leader.unwrap().unwrap();
-    assert_eq!(advisory(&observer).await.unwrap(), (2, 0));
+    let claims = timeout(WAIT_MAX, db.acquire(Lock::OutboxClaim)).await;
+    let claims = claims.unwrap().unwrap();
+    assert_eq!(advisory(&observer).await.unwrap(), (3, 0));
 
-    drop((migrate, leader));
+    drop((migrate, leader, claims));
     until_advisory(&observer, (0, 0)).await.unwrap();
+}
+
+/// The backend that holds this database's one granted advisory lock.
+async fn holder(client: &Client) -> Result<i32, tokio_postgres::Error> {
+    let row = client
+        .query_one(
+            "SELECT pid FROM pg_locks
+             WHERE locktype = 'advisory' AND granted AND database = (
+               SELECT oid FROM pg_database WHERE datname = current_database()
+             )",
+            &[],
+        )
+        .await?;
+    row.try_get(0)
+}
+
+/// A turn is the lock: another waits for it while it is held, and takes it once it is released.
+/// The session stays between turns, so the next turn is taken on it, and no new one is made.
+#[tokio::test]
+async fn a_turn_holds_the_lock_until_its_release_and_its_session_takes_the_next() {
+    let database = database().await;
+    let db = locks(database.url()).unwrap();
+    let observer = connect(database.url()).await.unwrap();
+    let (mut first, mut second) = (db.turns(Lock::OutboxClaim), db.turns(Lock::OutboxClaim));
+
+    let turn = first.take().await.unwrap();
+    let session = holder(&observer).await.unwrap();
+    let waiting = timeout(PENDING_FOR, second.take()).await;
+    assert!(waiting.is_err(), "a turn is taken while another holds the lock");
+    turn.release().await.unwrap();
+    until_advisory(&observer, (0, 0)).await.unwrap();
+
+    let turn = timeout(WAIT_MAX, second.take()).await.unwrap().unwrap();
+    assert_ne!(holder(&observer).await.unwrap(), session);
+    turn.release().await.unwrap();
+    let again = first.take().await.unwrap();
+    assert_eq!(holder(&observer).await.unwrap(), session);
+    again.release().await.unwrap();
+}
+
+/// A turn dropped unreleased, as one whose holder is cancelled is, closes its session, which lets
+/// the lock go, and the next turn is taken on a new one.
+#[tokio::test]
+async fn a_turn_dropped_unreleased_lets_the_lock_go_with_its_session() {
+    let database = database().await;
+    let db = locks(database.url()).unwrap();
+    let observer = connect(database.url()).await.unwrap();
+    let mut turns = db.turns(Lock::OutboxClaim);
+
+    let turn = turns.take().await.unwrap();
+    let session = holder(&observer).await.unwrap();
+    drop(turn);
+    until_advisory(&observer, (0, 0)).await.unwrap();
+    let mut other = db.turns(Lock::OutboxClaim);
+    timeout(WAIT_MAX, other.take()).await.unwrap().unwrap().release().await.unwrap();
+
+    let next = timeout(WAIT_MAX, turns.take()).await.unwrap().unwrap();
+    assert_ne!(holder(&observer).await.unwrap(), session);
+    next.release().await.unwrap();
 }
 
 /// A wait that the caller gave up on, as a standby that is asked to stop does, ends on the server

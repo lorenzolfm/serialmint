@@ -22,9 +22,11 @@ prost = { workspace = true }
 # What seals a sample's secret, which a feature takes as `Seal` and `Open`, and the keys that the
 # settings hold.
 seal = { workspace = true }
-# What a REST handler takes from JSON and gives back as it, and nowhere else: a feature has no
-# opinion on JSON.
+# What a REST handler takes from JSON and gives back as it, and a message's payload, which the
+# outbox holds as JSON. A feature has no other opinion on JSON.
 serde = { workspace = true }
+# A message's payload, to JSON and back.
+serde_json = { workspace = true }
 # The one stop that every long-running task runs until, and the set that they are awaited in.
 stop = { workspace = true }
 # `sync`, for the permits of REST's connections, and `time`, for the drain window and the
@@ -45,8 +47,9 @@ time = { workspace = true, features = ["formatting"] }
 telemetry = { workspace = true }
 # The events that the servers log, which `telemetry` writes and exports.
 tracing = { workspace = true }
-# To parse the wire's text into the uuid that `db::types::Uuidv7` takes.
-uuid = { workspace = true }
+# To parse the wire's text into the uuid that `db::types::Uuidv7` takes, and `serde`, for the one
+# that a message's payload holds.
+uuid = { workspace = true, features = ["serde"] }
 # What wipes the text of a secret setting, and the bytes of the settings files, once the boot has
 # parsed them.
 zeroize = { workspace = true }
@@ -67,8 +70,6 @@ opentelemetry-proto = { workspace = true }
 proptest = { workspace = true }
 # `testing`, for the servers' cipher, on keys that the tests share.
 seal = { workspace = true, features = ["testing"] }
-# To write a REST request's JSON and read its response's.
-serde_json = { workspace = true }
 # `io-util`, to ask the binary's REST socket by hand, and `test-util`, for a clock that a test of
 # the shutdown's deadline pauses.
 tokio = { workspace = true, features = ["io-util", "process", "test-util", "time"] }
@@ -118,8 +119,10 @@ base64 = { version = "0.22.1", features = ["alloc"], default-features = false }
 bidx = { path = "bidx" }
 db = { path = "db" }
 deadpool = { version = "0.13.1", features = ["rt_tokio_1"], default-features = false }
+# `serde_json`, for a message's payload, which the outbox holds as `jsonb`.
 diesel = { version = "2.3.14", features = [
   "postgres_backend",
+  "serde_json",
   "time",
   "uuid",
 ], default-features = false }

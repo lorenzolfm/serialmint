@@ -331,7 +331,8 @@ async fn a_task_stuck_past_the_deadline_is_named_and_the_exit_is_non_zero() {
 }
 
 /// How many sessions other than the test's own are open on its database, but for the one that
-/// holds the leader's lock: the server's pool's.
+/// holds the leader's lock: the server's pool's, and the outbox's listener and turns, which end
+/// with the outbox's task, before the pool closes.
 async fn sessions(client: &Client) -> i64 {
     let others = "SELECT count(*) FROM pg_stat_activity \
                   WHERE datname = current_database() AND pid <> pg_backend_pid() \

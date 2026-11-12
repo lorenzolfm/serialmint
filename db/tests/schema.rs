@@ -2,13 +2,16 @@
 //! service or a later migration would send it. Each is refused for its own reason, the SQLSTATE
 //! that the rule gives, so that one refused for some other reason, such as a typo, fails.
 
-use db::{queries::cron_runs::OVERDUE_AFTER, testing::Database};
+use db::{
+    queries::{cron_runs::OVERDUE_AFTER, outbox::TRIES_MAX},
+    testing::Database,
+};
 use tokio_postgres::{Client, NoTls, error::SqlState};
 
 /// What each statement starts from: one row of each table. The sample's secret is in the shape of a
 /// ciphertext of class Sensitive, id 1, with nothing that a key sealed, and its tag 32 bytes that
 /// no key made. The cron's run is open, of a cron of a minute. The key checks are a ciphertext of
-/// each class in the same shape, and a tag that no key made.
+/// each class in the same shape, and a tag that no key made. The message is sent, and never tried.
 const FIXTURES: &str = "
     INSERT INTO samples (
       public_id, created_at, non_empty_text, non_empty_bytea, pos_smallint, pos_int, pos_bigint,
@@ -24,6 +27,10 @@ const FIXTURES: &str = "
     INSERT INTO key_checks (id, created_at, sensitive, regular, bidx) VALUES (
       TRUE, '2026-11-08 12:00:00+00', decode(rpad('0001', 62, '0'), 'hex'),
       decode(rpad('0002', 62, '0'), 'hex'), decode(repeat('01', 32), 'hex')
+    );
+    INSERT INTO outbox (id, address, payload, created_at, attempts, available_at) VALUES (
+      '01a1bb07-9a00-7e5f-8a6b-0000000000a1', 'a-message', '{\"n\": 1}', '2026-11-08 12:00:00+00',
+      0, '2026-11-08 12:00:00+00'
     )";
 
 /// Each with what it breaks, and the SQLSTATE of that rule.
@@ -321,11 +328,110 @@ const REFUSALS: &[(&str, &str, SqlState)] = &[
         "UPDATE key_checks SET bidx = decode(repeat('01', 31), 'hex')",
         SqlState::CHECK_VIOLATION,
     ),
+    (
+        "a message's address in capitals",
+        "UPDATE outbox SET address = 'A-Message'",
+        SqlState::CHECK_VIOLATION,
+    ),
+    ("a message's empty address", "UPDATE outbox SET address = ''", SqlState::CHECK_VIOLATION),
+    (
+        "a message's address of words joined by another character",
+        "UPDATE outbox SET address = 'a.message'",
+        SqlState::CHECK_VIOLATION,
+    ),
+    (
+        "a message's address longer than 64 bytes",
+        "UPDATE outbox SET address = repeat('a', 65)",
+        SqlState::CHECK_VIOLATION,
+    ),
+    (
+        "a message's id of version 4",
+        "UPDATE outbox SET id = '0190a1b2-c3d4-4e5f-8a6b-7c8d9e0f1a2b'",
+        SqlState::CHECK_VIOLATION,
+    ),
+    (
+        "a second message of one id",
+        "INSERT INTO outbox (id, address, payload, created_at, attempts, available_at)
+         SELECT id, address, payload, created_at, attempts, available_at FROM outbox",
+        SqlState::UNIQUE_VIOLATION,
+    ),
+    (
+        "a message's attempts below zero",
+        "UPDATE outbox SET attempts = -1",
+        SqlState::CHECK_VIOLATION,
+    ),
+    (
+        "a message's claim of version 4",
+        "UPDATE outbox SET attempts = 1, claim = '0190a1b2-c3d4-4e5f-8a6b-7c8d9e0f1a2b'",
+        SqlState::CHECK_VIOLATION,
+    ),
+    (
+        "a message's empty error",
+        "UPDATE outbox SET attempts = 1, last_error = ''",
+        SqlState::CHECK_VIOLATION,
+    ),
+    (
+        "a message's error longer than 1024 bytes",
+        "UPDATE outbox SET attempts = 1, last_error = repeat('x', 1025)",
+        SqlState::CHECK_VIOLATION,
+    ),
+    (
+        "a message claimed and never tried",
+        "UPDATE outbox SET claim = '0190a1b2-c3d4-7e5f-8a6b-7c8d9e0f1a2b'",
+        SqlState::CHECK_VIOLATION,
+    ),
+    (
+        "a message never tried with an error",
+        "UPDATE outbox SET last_error = 'refused'",
+        SqlState::CHECK_VIOLATION,
+    ),
+    (
+        "a message tried and put back with no error",
+        "UPDATE outbox SET attempts = 1",
+        SqlState::CHECK_VIOLATION,
+    ),
+    (
+        "a dead message never tried",
+        "UPDATE outbox SET dead_at = created_at, last_error = 'refused'",
+        SqlState::CHECK_VIOLATION,
+    ),
+    (
+        "a dead message with no error",
+        "UPDATE outbox SET attempts = 1, dead_at = created_at",
+        SqlState::CHECK_VIOLATION,
+    ),
+    (
+        "a dead message that a claim holds",
+        "UPDATE outbox SET attempts = 1, dead_at = created_at, last_error = 'refused',
+           claim = '0190a1b2-c3d4-7e5f-8a6b-7c8d9e0f1a2b'",
+        SqlState::CHECK_VIOLATION,
+    ),
 ];
 
+/// What a message holds past its last try, of `TRIES_MAX`, so that the bounds of the table and of
+/// the code are one: a lower `TRIES_MAX` fails these until a migration lowers the table's too.
+/// Attempts past it, and a put back after it, which no claim would take and no claim's expiry
+/// would bury.
+fn past_the_last_try() -> impl Iterator<Item = (String, String, SqlState)> {
+    let past = TRIES_MAX + 1;
+    [
+        (
+            "a message's attempts past its tries",
+            format!("UPDATE outbox SET attempts = {past}, last_error = 'refused'"),
+        ),
+        (
+            "a message put back after its last try",
+            format!("UPDATE outbox SET attempts = {TRIES_MAX}, last_error = 'refused'"),
+        ),
+    ]
+    .into_iter()
+    .map(|(label, statement)| (label.to_owned(), statement, SqlState::CHECK_VIOLATION))
+}
+
 /// Each column that can't be NULL, by its table, which a domain's column says itself, as a domain
-/// lets NULL through. A sample's `archived_at` is NULL until it is archived, and a cron run's
-/// `finished_at`, `outcome` and `error` until it finishes, `cron_runs_state` says.
+/// lets NULL through. A sample's `archived_at` is NULL until it is archived, a cron run's
+/// `finished_at`, `outcome` and `error` until it finishes, `cron_runs_state` says, and a message's
+/// `claim`, `last_error` and `dead_at` in the states that `outbox_state` names.
 const NOT_NULL_COLUMNS: &[(&str, &str)] = &[
     ("samples", "public_id"),
     ("samples", "created_at"),
@@ -350,6 +456,12 @@ const NOT_NULL_COLUMNS: &[(&str, &str)] = &[
     ("key_checks", "sensitive"),
     ("key_checks", "regular"),
     ("key_checks", "bidx"),
+    ("outbox", "id"),
+    ("outbox", "address"),
+    ("outbox", "payload"),
+    ("outbox", "created_at"),
+    ("outbox", "attempts"),
+    ("outbox", "available_at"),
 ];
 
 async fn setup() -> Result<(Database, Client), tokio_postgres::Error> {
@@ -368,7 +480,8 @@ async fn refuses_each_statement_that_breaks_a_rule() {
     // would be refused for its reason and not the rule's.
     let triggers = "ALTER TABLE samples DISABLE TRIGGER samples_archive_once;
                     ALTER TABLE cron_runs DISABLE TRIGGER cron_runs_finish_once;
-                    ALTER TABLE key_checks DISABLE TRIGGER key_checks_fixed";
+                    ALTER TABLE key_checks DISABLE TRIGGER key_checks_fixed;
+                    ALTER TABLE outbox DISABLE TRIGGER outbox_message_kept";
     client.batch_execute(triggers).await.unwrap();
 
     let nulls = NOT_NULL_COLUMNS.iter().map(|(table, column)| {
@@ -380,7 +493,7 @@ async fn refuses_each_statement_that_breaks_a_rule() {
     });
 
     let mut wrong = Vec::new();
-    for (label, statement, expected) in listed.chain(nulls) {
+    for (label, statement, expected) in listed.chain(past_the_last_try()).chain(nulls) {
         match client.batch_execute(&statement).await {
             Ok(()) => wrong.push(format!("{label}: let through")),
             Err(error) if error.code() == Some(&expected) => {},
@@ -571,6 +684,102 @@ async fn a_cron_run_is_deleted_only_once_it_has_finished() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     let count = client.query_one("SELECT count(*) FROM cron_runs", &[]).await.unwrap();
     assert_eq!(count.get::<_, i64>(0), 0);
+}
+
+/// In turn, on the one message: what the trigger refuses before it is tried, a claim, which it lets
+/// through, a put back and a death, and what it refuses after. `None` where the statement is let
+/// through.
+const MESSAGE_CHANGES: &[(&str, &str, Option<SqlState>)] = &[
+    (
+        "a message's payload",
+        "UPDATE outbox SET payload = '{\"n\": 2}'",
+        Some(SqlState::CHECK_VIOLATION),
+    ),
+    (
+        "a message's address",
+        "UPDATE outbox SET address = 'another-message'",
+        Some(SqlState::CHECK_VIOLATION),
+    ),
+    (
+        "a message's time",
+        "UPDATE outbox SET created_at = created_at + INTERVAL '1 second'",
+        Some(SqlState::CHECK_VIOLATION),
+    ),
+    (
+        "a message's id",
+        "UPDATE outbox SET id = '01a1bb07-9a00-7e5f-8a6b-0000000000a2'",
+        Some(SqlState::CHECK_VIOLATION),
+    ),
+    (
+        "a try that no claim counts",
+        "UPDATE outbox SET attempts = 1, last_error = 'refused'",
+        Some(SqlState::CHECK_VIOLATION),
+    ),
+    (
+        "a claim that counts two tries",
+        "UPDATE outbox SET attempts = 2, claim = '0190a1b2-c3d4-7e5f-8a6b-7c8d9e0f1a2b'",
+        Some(SqlState::CHECK_VIOLATION),
+    ),
+    (
+        "a claim",
+        "UPDATE outbox SET attempts = 1, claim = '0190a1b2-c3d4-7e5f-8a6b-7c8d9e0f1a2b',
+           available_at = available_at + INTERVAL '70 seconds'",
+        None,
+    ),
+    (
+        "a new claim that counts no try",
+        "UPDATE outbox SET claim = '0190a1b2-c3d4-7e5f-8a6b-7c8d9e0f1a2c'",
+        Some(SqlState::CHECK_VIOLATION),
+    ),
+    (
+        "a claim that takes a try back",
+        "UPDATE outbox SET attempts = 0, claim = NULL",
+        Some(SqlState::CHECK_VIOLATION),
+    ),
+    ("a put back", "UPDATE outbox SET claim = NULL, last_error = 'refused'", None),
+    ("a death", "UPDATE outbox SET dead_at = created_at", None),
+    (
+        "a dead message put back",
+        "UPDATE outbox SET dead_at = NULL",
+        Some(SqlState::CHECK_VIOLATION),
+    ),
+    (
+        "a dead message's error",
+        "UPDATE outbox SET last_error = 'another'",
+        Some(SqlState::CHECK_VIOLATION),
+    ),
+    (
+        "a dead message claimed",
+        "UPDATE outbox SET attempts = 2, dead_at = NULL,
+           claim = '0190a1b2-c3d4-7e5f-8a6b-7c8d9e0f1a2c'",
+        Some(SqlState::CHECK_VIOLATION),
+    ),
+];
+
+/// A message keeps what was sent, its tries count its claims, and a dead one changes no more,
+/// whoever writes it. Each refusal is the trigger's own, named, so that one refused by a domain or
+/// a CHECK fails.
+#[tokio::test]
+async fn a_message_keeps_what_was_sent_and_a_dead_one_changes_no_more() {
+    let (_database, client) = setup().await.unwrap();
+
+    let mut wrong = Vec::new();
+    for (label, statement, expected) in MESSAGE_CHANGES {
+        let ran = client.batch_execute(statement).await;
+        let refused_by = ran.as_ref().err().and_then(|error| error.as_db_error());
+        let refused_by = refused_by.map(|error| (error.code(), error.constraint()));
+        let expected = expected.as_ref().map(|code| (code, Some("outbox_message_kept")));
+        if refused_by != expected {
+            wrong.push(format!("{label}: {ran:?}"));
+        }
+    }
+
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    let select = "SELECT payload::text, attempts::smallint, last_error::text, dead_at = created_at
+                  FROM outbox";
+    let row = client.query_one(select, &[]).await.unwrap();
+    let read = (row.get::<_, String>(0), row.get::<_, i16>(1), row.get::<_, String>(2), row.get(3));
+    assert_eq!(read, ("{\"n\": 1}".to_owned(), 1, "refused".to_owned(), true));
 }
 
 /// An outcome that a later migration adds, with no case of its own in `cron_runs_state`, is

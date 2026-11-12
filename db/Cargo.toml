@@ -22,6 +22,8 @@ opentelemetry = { workspace = true, features = ["metrics"] }
 bidx = { workspace = true }
 # The `Ciphertext` that a column of sealed values takes, and no other bytes.
 seal = { workspace = true }
+# The JSON of a message's payload, which diesel's `serde_json` reads and writes as `jsonb`.
+serde_json = { workspace = true }
 time = { workspace = true }
 # `rt`, for the blocking thread that the migrations run on, as diesel_migrations is sync.
 tokio = { workspace = true, features = ["rt"] }

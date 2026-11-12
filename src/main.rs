@@ -23,6 +23,8 @@ use db::{Db, WaitTimeout};
 use scaffold::{
     cron::{self, Context, Schedule},
     crons::CRONS,
+    messages::HANDLERS,
+    outbox::{self, Outbox},
 };
 use stop::{Drain, Draining, Failures, Tasks};
 use telemetry::Telemetry;
@@ -41,8 +43,8 @@ use crate::{
 };
 
 /// The connections that the pool holds at most, out of the server's `max_connections`, which is 100
-/// by default. Each process has one more of its own, for the leader's lock, and one for the
-/// migrations' while it boots.
+/// by default. Each process has three more of its own, for the leader's lock, the outbox's listener
+/// and the outbox's turns to claim, and one for the migrations' while it boots.
 const CONNECTIONS_MAX: NonZeroUsize = NonZeroUsize::new(10).unwrap();
 
 /// How long each step of taking a connection may wait, as `Db::build` says, before the request
@@ -63,21 +65,34 @@ const _: () =
 // The crons' task ends, each run's end written, in the wait after the longest drain window.
 const _: () = assert!(cron::FINISHED_WITHIN.as_secs() < WAIT_MIN.as_secs());
 
+// So does the outbox's, each message it holds handled or put back.
+const _: () = assert!(outbox::FINISHED_WITHIN.as_nanos() < WAIT_MIN.as_nanos());
+
+// The outbox's handlers of a batch hold a connection each at most, and leave the pool most of its
+// connections for the requests.
+#[expect(clippy::as_conversions, reason = "a u16 to a usize, which widens, as `From` isn't const")]
+const _: () = assert!(
+    (outbox::BATCH.get() as usize + outbox::BATCH_IN_DB.get() as usize) * 2
+        <= CONNECTIONS_MAX.get()
+);
+
 // An export that waits its most still ends within what the flush is given.
 const _: () = assert!(telemetry::EXPORT_TIMEOUT.as_nanos() < FLUSH_MAX.as_nanos());
 
 /// The phases of the process, in order:
 ///
-/// 1. **Boot:** the settings, the crons, the pool, the telemetry, the signals, the migrations, the
-///    keys held to the database's, as `keys` says, and both sockets bound. Two crons of one key
-///    fail the boot here, as `cron::Schedule` says. The migrations run under their lock, which the
-///    boot waits for for at most `MIGRATE_WAIT_SECONDS`, as `migrate` says. An error, or a signal,
-///    ends the process here, with 1.
+/// 1. **Boot:** the settings, the crons, the outbox's handlers, the pool, the telemetry, the
+///    signals, the migrations, the keys held to the database's, as `keys` says, and both sockets
+///    bound. Two crons of one key fail the boot here, as `cron::Schedule` says, and so do two
+///    handlers of one address, as `outbox::Outbox` says. The migrations run under their lock, which
+///    the boot waits for for at most `MIGRATE_WAIT_SECONDS`, as `migrate` says. An error, or a
+///    signal, ends the process here, with 1.
 /// 2. **Ready:** gRPC's health says `SERVING` and `/readyz` 200, and both servers serve, each a
 ///    task that runs until the stop. So does the leader's, which waits for the leader's lock, and
 ///    runs the leader's tasks once it holds it, as `leader` says. Readiness doesn't wait for it. So
 ///    do the crons, each of which claims the slot it is in at once, and each after it as it starts,
-///    as `cron` says.
+///    as `cron` says. So does the outbox's worker, which listens, claims what is there already, and
+///    hands each message to its handler, as `outbox` says.
 /// 3. **Signal:** at the first SIGTERM or SIGINT, the drain begins: gRPC's health says
 ///    `NOT_SERVING` and `/readyz` 503, and both serve on for the drain window, so that a load
 ///    balancer sees it. A standby gives up its wait for the leader's lock here, so that it never
@@ -85,7 +100,8 @@ const _: () = assert!(telemetry::EXPORT_TIMEOUT.as_nanos() < FLUSH_MAX.as_nanos(
 /// 4. **Stop:** the set's stop comes. Each server stops accepting and finishes what it has in
 ///    flight. gRPC's health first ends each watch of it, a stream that would otherwise run on. The
 ///    leader's tasks finish too, and then the leader lets its lock go, for the next to take. A
-///    cron's job that runs sees the stop, and its run's end is written.
+///    cron's job that runs sees the stop, and its run's end is written. The outbox claims nothing
+///    more, and finishes the messages that it holds.
 /// 5. **Wait:** every task, by [`FINISHED_BY`] after the signal, one that fails leaving the rest
 ///    their time. Each failure, and each task that still runs then, is named in the log, and the
 ///    process ends with 1. One that fails in the drain window cuts the window short, and the rest
@@ -114,8 +130,10 @@ async fn main() -> Result<ExitCode, Box<dyn Error>> {
         telemetry,
     } = Settings::read()?;
     let (cipher, indexes) = (Arc::new(cipher), Arc::new(indexes));
-    // A bug of the code's, and no setting's, but the process can't run both crons of a key.
+    // A bug of the code's, and no setting's, but the process can't run both crons of a key, nor
+    // hand a message to two handlers.
     let schedule = Schedule::new(CRONS).map_err(|error| format!("crons: {error}"))?;
+    let outbox = Outbox::new(HANDLERS).map_err(|error| format!("outbox: {error}"))?;
 
     // `Db::build` reaches no server, so what it refuses is the setting, before any connection.
     // The first is the migrations', once the signals are taken, and a database that is down then
@@ -125,7 +143,7 @@ async fn main() -> Result<ExitCode, Box<dyn Error>> {
 
     let telemetry = telemetry::init(telemetry)?;
     let state = AppState { db: db.clone(), cipher, indexes };
-    let boot = Boot { grpc_socket, rest_socket, migrate_wait, schedule };
+    let boot = Boot { grpc_socket, rest_socket, migrate_wait, schedule, outbox };
     let (code, flush_by) = match run(state, boot, drain_window).await {
         Ran::Stopped { flush_by } => (ExitCode::SUCCESS, flush_by),
         Ran::Failed { flush_by } => (ExitCode::FAILURE, flush_by),
@@ -166,18 +184,19 @@ enum Ran {
 }
 
 /// What the rest of the boot takes besides the state: the sockets, how long the migrations' lock
-/// is waited for, and the crons.
+/// is waited for, the crons and the outbox's handlers.
 struct Boot {
     grpc_socket: SocketAddr,
     rest_socket: SocketAddr,
     migrate_wait: MigrateWait,
     schedule: Schedule,
+    outbox: Outbox,
 }
 
 /// The phases from the boot's signals, migrations and sockets to the wait, as [`main`] says, with
 /// the migrations and both servers over `state`, and `drain_window`.
 async fn run(state: AppState, boot: Boot, drain_window: DrainWindow) -> Ran {
-    let Boot { grpc_socket, rest_socket, migrate_wait, schedule } = boot;
+    let Boot { grpc_socket, rest_socket, migrate_wait, schedule, outbox } = boot;
     let failed = |error: &dyn Display| {
         stopped(error);
         Ran::Failed { flush_by: Instant::now() + FLUSH_MAX }
@@ -217,7 +236,7 @@ async fn run(state: AppState, boot: Boot, drain_window: DrainWindow) -> Ran {
     };
 
     // 2. Ready.
-    let (drain, mut tasks) = ready(state, listeners, schedule);
+    let (drain, mut tasks) = ready(state, listeners, schedule, outbox);
 
     // 3. Signal.
     let signal = tokio::select! {
@@ -281,13 +300,14 @@ fn ended(window: Window, waited: Result<(), Failures>, flush_by: Instant) -> Ran
     }
 }
 
-/// The second phase: both servers, the leader's task and the crons of `schedule` over `state`, the
-/// servers on `listeners` as [`bind_both`] gives them, each a task that runs until the stop, and
-/// ready, as each server says until the [`Drain`] begins.
+/// The second phase: both servers, the leader's task, the crons of `schedule` and the worker of
+/// `outbox` over `state`, the servers on `listeners` as [`bind_both`] gives them, each a task that
+/// runs until the stop, and ready, as each server says until the [`Drain`] begins.
 fn ready(
     state: AppState,
     listeners: (TcpListener, TcpListener),
     schedule: Schedule,
+    outbox: Outbox,
 ) -> (Drain, Tasks) {
     let (grpc, rest) = listeners;
     let mut tasks = Tasks::new();
@@ -297,8 +317,11 @@ fn ready(
     let (db, leader_draining) = (state.db.clone(), draining.clone());
     let (context, crons_draining) = (Context { db: state.db.clone() }, draining.clone());
     tasks.spawn("crons", |stop| cron::run(schedule, context, crons_draining, stop));
+    let context = outbox::Context { db: state.db.clone() };
+    let outbox_addresses = outbox.addresses();
+    tasks.spawn("outbox", |stop| outbox::run(outbox, context, stop));
     tasks.spawn("REST", |stop| rest::serve(rest, state, draining, stop.closed()));
-    tasks.spawn("leader", |stop| leader::lead(db, leader_draining, stop));
+    tasks.spawn("leader", |stop| leader::lead(db, outbox_addresses, leader_draining, stop));
     (drain, tasks)
 }
 

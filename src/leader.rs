@@ -20,7 +20,10 @@ use db::{
     Db,
     lock::{Held, Lock},
 };
-use scaffold::features::samples;
+use scaffold::{
+    features::samples,
+    outbox::{self, Address},
+};
 use stop::{Draining, Stop, Tasks};
 use tokio::time::{Instant, sleep};
 
@@ -31,7 +34,8 @@ use crate::shutdown::LEADER_WAIT;
 const RETRY_AFTER: Duration = Duration::from_secs(5);
 
 /// From the ready phase to the stop, as a task of the process's: the leader's tasks while this
-/// process holds the lock on the database of `db`, over it, and nothing while it stands by.
+/// process holds the lock on the database of `db`, over it, and nothing while it stands by. The
+/// outbox's gauge counts by the addresses of this release's handlers, `outbox_addresses`.
 /// `draining` is the process's drain, which begins by `stop`, the task's own, at the latest. Fails
 /// where a task of the leader's does, or where the lock's session ends under it, as another process
 /// may lead by then: the process then ends with 1, and comes back as a standby.
@@ -40,7 +44,12 @@ const RETRY_AFTER: Duration = Duration::from_secs(5);
 /// keeps its last value, and each export after would carry it beside the next leader's. And not
 /// a leader that stops at once: its tasks have [`LEADER_WAIT`] to finish, which the next leader
 /// may already be leading in, as nothing fences the work of a lock that is gone.
-pub(crate) async fn lead(db: Db, draining: Draining, stop: Stop) -> Result<(), stop::Error> {
+pub(crate) async fn lead(
+    db: Db,
+    outbox_addresses: Vec<Address>,
+    draining: Draining,
+    stop: Stop,
+) -> Result<(), stop::Error> {
     let Some(mut held) = wait(&db, &draining).await else {
         // A standby to the end, which runs until the stop, as each task does.
         stop.closed().await;
@@ -49,8 +58,13 @@ pub(crate) async fn lead(db: Db, draining: Draining, stop: Stop) -> Result<(), s
     tracing::info!("leading");
 
     let mut tasks = Tasks::new();
+    let samples_db = db.clone();
     tasks.spawn("samples gauge", |stop| async move {
-        samples::gauge(db, stop).await;
+        samples::gauge(samples_db, stop).await;
+        Ok(())
+    });
+    tasks.spawn("outbox gauge", |stop| async move {
+        outbox::gauge(db, outbox_addresses, stop).await;
         Ok(())
     });
     let cut_short = tokio::select! {

@@ -1105,7 +1105,7 @@ async fn a_connection_that_dies_in_a_transaction_is_not_retried_on() {
         })
         .await;
     let next_pid =
-        db.read(async |conn| diesel::select(pg_backend_pid()).load_one(conn).await).await;
+        db.read(async |conn| diesel::select(pg_backend_pid()).load_one::<i32>(conn).await).await;
 
     assert!(written.as_ref().is_err_and(is_serialization_failure), "{written:?}");
     assert_eq!(attempts.into_inner(), 1);

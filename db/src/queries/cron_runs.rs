@@ -105,26 +105,7 @@ impl Key {
     /// between each two, and no more than [`KEY_SIZE_MAX`] bytes in all.
     #[must_use]
     pub const fn is_valid(key: &str) -> bool {
-        let bytes = key.as_bytes();
-        if bytes.is_empty() {
-            return false;
-        }
-        if bytes.len() > KEY_SIZE_MAX {
-            return false;
-        }
-        // Whether the byte before is a `-`, or there is none, so a word starts here.
-        let mut word_starts = true;
-        let mut index = 0;
-        while index < bytes.len() {
-            match bytes[index] {
-                b'a'..=b'z' | b'0'..=b'9' => word_starts = false,
-                b'-' if !word_starts => word_starts = true,
-                _ => return false,
-            }
-            index += 1;
-        }
-        // Not after a `-`, which would end the key with no word.
-        !word_starts
+        super::is_words(key, KEY_SIZE_MAX)
     }
 
     #[must_use]
@@ -230,18 +211,7 @@ impl CronError {
     /// character to [`ERROR_SIZE_MAX`] bytes at most, and something where it is empty.
     #[must_use]
     pub fn cut(text: &str) -> Self {
-        let text = text.replace('\0', "\u{FFFD}");
-        let cut = text.len().min(ERROR_SIZE_MAX);
-        let mut end = cut;
-        // Back to the start of the character that the cut is in, of 4 bytes at most.
-        while !text.is_char_boundary(end) {
-            end -= 1;
-        }
-        assert!(cut - end < 4);
-        let text = if end == 0 { "an error with no message" } else { &text[..end] };
-        assert!(text.len() <= ERROR_SIZE_MAX);
-        assert!(!text.contains('\0'));
-        Self(text.to_owned())
+        Self(super::cut(text, ERROR_SIZE_MAX))
     }
 }
 

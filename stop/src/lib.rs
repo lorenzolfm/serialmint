@@ -33,7 +33,7 @@ use tokio_util::sync::CancellationToken;
 pub type Error = Box<dyn StdError + Send + Sync>;
 
 /// The most tasks that one [`Tasks`] holds. A process has a handful that run until its stop: its
-/// servers, and the workers to come, such as an outbox's and the crons'. More would be a task for
+/// servers, and its workers, such as the outbox's and the crons'. More would be a task for
 /// each piece of work, which belongs in a queue that one task drains, and not here. It bounds the
 /// set, the names and the failures, and keeps the check of a name against the others trivial.
 pub const TASKS_MAX: usize = 16;

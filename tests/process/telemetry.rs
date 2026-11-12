@@ -41,6 +41,9 @@ const SAMPLES_QUERIES: &str = "db/src/queries/samples.rs";
 /// Where the queries of the crons' runs are.
 const CRON_RUNS_QUERIES: &str = "db/src/queries/cron_runs.rs";
 
+/// Where the outbox's queries are.
+const OUTBOX_QUERIES: &str = "db/src/queries/outbox.rs";
+
 /// Where the queries of the key checks are, which the boot alone runs.
 const KEY_CHECKS_QUERIES: &str = "db/src/queries/key_checks.rs";
 
@@ -53,10 +56,10 @@ const KEY_CHECK: &str = "key check";
 /// its interval comes, beside what a test does.
 const CRON_SLOT: &str = "cron slot";
 
-/// The trace of each of the crons' slots in `spans`.
-fn cron_traces(spans: &[(Resource, Span)]) -> BTreeSet<Vec<u8>> {
-    traces_of(spans, CRON_SLOT)
-}
+/// The span of each claim of the outbox's worker, a trace of its own, which holds the claim, and
+/// each message's handler and end. The worker claims as the process boots, at each message that a
+/// test's request sends, and at each poll.
+const OUTBOX_PASS: &str = "outbox pass";
 
 /// The trace of each span named `name`.
 fn traces_of(spans: &[(Resource, Span)], name: &str) -> BTreeSet<Vec<u8>> {
@@ -64,29 +67,39 @@ fn traces_of(spans: &[(Resource, Span)], name: &str) -> BTreeSet<Vec<u8>> {
     named.map(|(_, span)| span.trace_id.clone()).collect()
 }
 
-/// `spans`, less those of the crons' traces and of the boot's key check, each of which runs
+/// The trace of each of the crons' slots and the outbox's claims in `spans`: what the process does
+/// in the background, beside what a test asks of it.
+fn background_traces(spans: &[(Resource, Span)]) -> BTreeSet<Vec<u8>> {
+    let mut background = traces_of(spans, CRON_SLOT);
+    background.extend(traces_of(spans, OUTBOX_PASS));
+    background
+}
+
+/// `spans`, less those of the background's traces and of the boot's key check, each of which runs
 /// beside what a test does.
-fn without_crons(spans: &[(Resource, Span)]) -> Vec<(Resource, Span)> {
-    let mut theirs = cron_traces(spans);
+fn without_background(spans: &[(Resource, Span)]) -> Vec<(Resource, Span)> {
+    let mut theirs = background_traces(spans);
     theirs.extend(traces_of(spans, KEY_CHECK));
     let others = spans.iter().filter(|(_, span)| !theirs.contains(&span.trace_id));
     others.cloned().collect()
 }
 
-/// Whether `statement` is called where a cron's statements are, or the boot's key check's: any
-/// query of the runs' or of the key checks', and the samples' purge. A statement's series carries
-/// its call site and no trace.
-fn of_a_cron(statement: &Statement) -> bool {
+/// Whether `statement` is called where the background's statements are, or the boot's key
+/// check's: any query of the runs' or of the key checks', the samples' purge, and the outbox's
+/// queries but the send, which a request's write runs. A statement's series carries its call site
+/// and no trace.
+fn of_the_background(statement: &Statement) -> bool {
     let (_, file, line, _) = statement;
     let purge = line_of_call("diesel::delete(archived).execute_at_most");
     match file.as_deref() {
         Some(CRON_RUNS_QUERIES | KEY_CHECKS_QUERIES) => true,
         Some(SAMPLES_QUERIES) => line.as_deref() == Some(purge.as_str()),
+        Some(OUTBOX_QUERIES) => *statement != sent(),
         _ => false,
     }
 }
 
-/// The leader's lock, held by the test, so that the binary stands by, and the gauge's counts, which
+/// The leader's lock, held by the test, so that the binary stands by, and the gauges' counts, which
 /// only the leader makes, stay out of what a test counts.
 async fn leader_elsewhere(database_url: &str) -> lock::Held {
     hold(database_url, Lock::Leader).await
@@ -165,7 +178,11 @@ fn histogram_counts(
 /// The number of the one line of the samples' queries that starts with `call`, past its indent,
 /// which is where a statement's method of `db::Run` is called.
 fn line_of_call(call: &str) -> String {
-    let source = include_str!("../../db/src/queries/samples.rs");
+    line_in(include_str!("../../db/src/queries/samples.rs"), call)
+}
+
+/// The line of `source` that starts with `call`, which is the one that does, as a string.
+fn line_in(source: &str, call: &str) -> String {
     let lines: Vec<_> = source.lines().enumerate().collect();
     let found: Vec<_> =
         lines.iter().filter(|(_, line)| line.trim_start().starts_with(call)).collect();
@@ -194,6 +211,14 @@ fn statement(kind: &str, line: &str, failure: Option<&str>) -> Statement {
     (kind.to_owned(), site.0, site.1, failure.map(str::to_owned))
 }
 
+/// The insert of the message that `create` sends, [`scaffold::features::samples::Created`], in the
+/// same attempt as the sample's.
+fn sent() -> Statement {
+    let source = include_str!("../../db/src/queries/outbox.rs");
+    let line = line_in(source, "insert.returning(outbox::id).get_one");
+    ("INSERT".to_owned(), Some(OUTBOX_QUERIES.to_owned()), Some(line), None)
+}
+
 /// The read that `create` refuses a taken secret by, before its `INSERT`, in the same attempt.
 fn secret_gate() -> Statement {
     let line = line_of_call("diesel::select(diesel::dsl::exists(find)).load_one");
@@ -201,15 +226,16 @@ fn secret_gate() -> Statement {
 }
 
 /// The statements of each span named `name`, a list for each, in the order they were exported,
-/// outside the crons' traces.
+/// outside the background's traces.
 fn statements_of(spans: &[(Resource, Span)], name: &str) -> Vec<Vec<Statement>> {
-    let spans = without_crons(spans);
+    let spans = without_background(spans);
     let named = spans.iter().filter(|(_, span)| span.name == name);
     named.map(|(_, span)| statements(span)).collect()
 }
 
 /// Each series of `db.client.operation.duration`, as the statement it is by and its count, sorted,
-/// but the crons'. Each is checked to be of Postgres, and to carry what it is by and nothing else.
+/// but the background's. Each is checked to be of Postgres, and to carry what it is by and nothing
+/// else.
 fn operation_series(metrics: &[(Resource, Metric)]) -> Vec<(Statement, u64)> {
     let points = histogram_counts(metrics, "db.client.operation.duration", &OPERATION_BUCKETS);
     let mut series: Vec<_> = points
@@ -235,7 +261,7 @@ fn operation_series(metrics: &[(Resource, Metric)]) -> Vec<(Statement, u64)> {
             );
             ((kind, site.0, site.1, failure), count)
         })
-        .filter(|(statement, _)| !of_a_cron(statement))
+        .filter(|(statement, _)| !of_the_background(statement))
         .collect();
     series.sort();
     series
@@ -553,21 +579,21 @@ async fn a_real_serialization_conflict_retries_and_is_counted() {
     assert!(archived.starts_with("HTTP/1.1 409 Conflict\r\n"), "{archived}");
     booted.terminate().await.well();
 
-    // Each attempt that failed is counted: the request's one, and any of the crons', as what they
-    // write as the process boots can fail to serialize too, a job's beside a claim.
+    // Each attempt that failed is counted: the request's one, and any of the background's, as what
+    // the crons and the outbox write as the process boots can fail to serialize too.
     let spans = collector.spans();
     let failed = spans.iter().filter(|(_, span)| {
         span.name == "write transaction"
             && attribute(&span.attributes, "error.type").as_deref() == Some("serialization_failure")
     });
-    let crons = cron_traces(&spans);
-    let (of_crons, of_requests): (Vec<_>, Vec<_>) =
-        failed.partition(|(_, span)| crons.contains(&span.trace_id));
+    let background = background_traces(&spans);
+    let (of_background, of_requests): (Vec<_>, Vec<_>) =
+        failed.partition(|(_, span)| background.contains(&span.trace_id));
     assert_eq!(of_requests.len(), 1);
     let metrics = collector.metrics();
     let failures = "db.transaction.serialization_failures";
     let counted = counter(&metrics, failures, "db.transaction.mode", "write");
-    assert_eq!(counted, Some(u64::try_from(1 + of_crons.len()).unwrap()));
+    assert_eq!(counted, Some(u64::try_from(1 + of_background.len()).unwrap()));
     assert_eq!(counter(&metrics, "db.transaction.exhausted", "db.transaction.mode", "write"), None);
 
     let request = span_named(&spans, "POST /samples/{public_id}/archive");
@@ -645,11 +671,11 @@ async fn each_statement_is_an_event_on_its_attempt_and_a_series_by_its_call_site
     let select = statement("SELECT", &select, None);
     let spans = collector.spans();
     let written = statements_of(&spans, "write transaction");
-    assert_eq!(written, [vec![secret_gate(), insert.clone()]]);
+    assert_eq!(written, [vec![secret_gate(), insert.clone(), sent()]]);
     let reads = statements_of(&spans, "read transaction");
     assert_eq!(reads, vec![vec![select.clone()]; usize::try_from(READS).unwrap()]);
-    let outside_crons = without_crons(&spans);
-    let attempts = outside_crons
+    let outside_background = without_background(&spans);
+    let attempts = outside_background
         .iter()
         .map(|(_, span)| span)
         .filter(|span| span.name.ends_with(" transaction"));
@@ -665,7 +691,7 @@ async fn each_statement_is_an_event_on_its_attempt_and_a_series_by_its_call_site
     }
 
     let series = operation_series(&collector.metrics());
-    assert_eq!(series, [(insert, 1), (select, READS), (secret_gate(), 1)]);
+    assert_eq!(series, [(sent(), 1), (insert, 1), (select, READS), (secret_gate(), 1)]);
 
     assert_eq!(lines_with(&ended.stdout, &[SAMPLES_QUERIES]), [""; 0]);
     for export in collector.exports().iter().filter(|export| export.path == "/v1/logs") {
@@ -678,6 +704,81 @@ async fn each_statement_is_an_event_on_its_attempt_and_a_series_by_its_call_site
             .iter()
             .all(|(_, record)| !["INSERT", "SELECT"].contains(&collector::body(record).as_str()))
     );
+}
+
+/// The worked example of the outbox: a sample made over REST sends its message in the write that
+/// stores it, and the server's worker hands it to its handler once that has committed, which says
+/// so on stdout, by the sample's public id, in an `outbox message` span of the claim's own trace,
+/// and then deletes it.
+#[tokio::test]
+async fn a_sample_s_message_is_handled_after_its_write_in_a_trace_of_its_own() {
+    let collector = Collector::start().await;
+    let database = db::testing::database().await;
+    let (client, connection) = tokio_postgres::connect(database.url(), NoTls).await.unwrap();
+    tokio::spawn(connection);
+    let endpoint = collector.endpoint();
+    let environment = [("OTEL_EXPORTER_OTLP_ENDPOINT", endpoint.as_str())];
+    let booted = Booted::start("a_sample_s_message", database.url(), &environment).await;
+
+    let created = rest(booted.rest_address, "POST", "/samples", &[], &sample_json("a")).await;
+    assert!(created.starts_with("HTTP/1.1 201 Created\r\n"), "{created}");
+    let location = created.lines().find_map(|line| line.strip_prefix("location: ")).unwrap();
+    let public_id = location.strip_prefix("/samples/").unwrap().to_owned();
+    timeout(WAIT_MAX, async {
+        let count = "SELECT count(*) FROM outbox";
+        while client.query_one(count, &[]).await.unwrap().get::<_, i64>(0) > 0 {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let ended = booted.terminate().await;
+    ended.well();
+
+    let said = lines_with(&ended.stdout, &["a sample was created", &public_id]);
+    assert_eq!(said.len(), 1, "{}", ended.stdout);
+    let spans = collector.spans();
+    let message = spans.iter().find(|(_, span)| span.name == "outbox message");
+    let (_, message) = message.unwrap();
+    let address = attribute(&message.attributes, "message.address");
+    assert_eq!(address.as_deref(), Some("sample-created"));
+    assert_eq!(attribute(&message.attributes, "message.kind").as_deref(), Some("outside"));
+    assert!(background_traces(&spans).contains(&message.trace_id));
+    let logged = collector.logs().into_iter().find(|(_, record)| {
+        collector::body(record) == "a sample was created" && record.trace_id == message.trace_id
+    });
+    assert!(logged.is_some());
+}
+
+/// A message whose last try's claim expired, as a pod that died on it leaves one, is left dead by
+/// the claim as the server boots, which says so at `error`, as what it held is lost.
+#[tokio::test]
+async fn a_last_try_whose_claim_expired_is_buried_and_said_at_error() {
+    let database = db::testing::database().await;
+    let (client, connection) = tokio_postgres::connect(database.url(), NoTls).await.unwrap();
+    tokio::spawn(connection);
+    client
+        .batch_execute(
+            "INSERT INTO outbox (id, address, payload, created_at, attempts, available_at, claim)
+             VALUES (uuidv7(), 'sample-created', '{}', now(), 12, now() - INTERVAL '1 second',
+                     uuidv7())",
+        )
+        .await
+        .unwrap();
+    let booted = Booted::start("a_last_try_whose_claim_expired", database.url(), &[]).await;
+    timeout(WAIT_MAX, async {
+        let dead = "SELECT count(*) FROM outbox WHERE dead_at IS NOT NULL";
+        while client.query_one(dead, &[]).await.unwrap().get::<_, i64>(0) == 0 {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let ended = booted.terminate().await;
+    ended.well();
+
+    let said = lines_with(&ended.stdout, &[" ERROR ", "outbox messages are dead", "buried=1"]);
+    assert_eq!(said.len(), 1, "{}", ended.stdout);
 }
 
 /// A key that is taken: a unique index of the test's own on the samples' bytes, which every
@@ -712,12 +813,13 @@ async fn a_statement_that_a_unique_key_refuses_says_so_on_its_event_and_its_poin
     let refused = statement("INSERT", &create, Some("unique_violation"));
     let mut writes = statements_of(&collector.spans(), "write transaction");
     writes.sort();
+    // The second refused, its message isn't sent.
     assert_eq!(
         writes,
-        [vec![secret_gate(), inserted.clone()], vec![secret_gate(), refused.clone()]]
+        [vec![secret_gate(), inserted.clone(), sent()], vec![secret_gate(), refused.clone()]]
     );
     let series = operation_series(&collector.metrics());
-    assert_eq!(series, [(inserted, 1), (refused, 1), (secret_gate(), 2)]);
+    assert_eq!(series, [(sent(), 1), (inserted, 1), (refused, 1), (secret_gate(), 2)]);
 }
 
 /// What a test may not find anywhere: a sample's text, the database's password, and the value of
@@ -777,7 +879,7 @@ async fn no_secret_is_exported_or_written() {
     // The statement that wrote the text is exported, and its text isn't.
     let create = line_of_call("let stored: Sample = insert.returning");
     let written = statements_of(&collector.spans(), "write transaction");
-    assert_eq!(written, [vec![secret_gate(), statement("INSERT", &create, None)]]);
+    assert_eq!(written, [vec![secret_gate(), statement("INSERT", &create, None), sent()]]);
     let exports = collector.exports();
     assert!(exports.iter().any(|export| export.path == "/v1/logs"));
     for export in exports {
@@ -844,9 +946,10 @@ async fn serves_and_exits_well(name: &str, endpoint: &str) {
 
 /// Left alone past the time that its logs from the boot take to be exported, and past that of the
 /// exports they cause, the server exports no span and no log record but those of its boot, its
-/// stop, its leading, the gauge's count, which it makes at once, its key check, in a trace of its
-/// own, and its crons, each of which runs as it boots, in a trace of each slot. So what an export
-/// does doesn't make telemetry of its own.
+/// stop, its leading, the counts of its two gauges, the samples' and the outbox's, which each makes
+/// at once, its key check, in a trace of its own, its crons, each of which runs as it boots, in a
+/// trace of each slot, and the outbox's claim as it boots, in a trace of its own, which claims
+/// nothing and logs nothing. So what an export does doesn't make telemetry of its own.
 #[tokio::test]
 async fn an_idle_server_exports_no_spans_or_logs() {
     let collector = Collector::start().await;
@@ -857,8 +960,12 @@ async fn an_idle_server_exports_no_spans_or_logs() {
     booted.terminate().await.well();
 
     let spans = collector.spans();
-    assert_eq!(names(&without_crons(&spans)), ["read transaction"]);
+    assert_eq!(names(&without_background(&spans)), ["read transaction", "read transaction"]);
     assert_eq!(traces_of(&spans, KEY_CHECK).len(), 1);
+    let passes = spans.iter().filter(|(_, span)| span.name == OUTBOX_PASS);
+    let claimed: Vec<_> =
+        passes.map(|(_, span)| attribute(&span.attributes, "outbox.claimed")).collect();
+    assert_eq!(claimed, [Some("0".to_owned())]);
     let slots = spans.iter().filter(|(_, span)| span.name == CRON_SLOT);
     let claimed: BTreeSet<_> = slots
         .filter(|(_, span)| attribute(&span.attributes, "cron.claimed").as_deref() == Some("true"))
@@ -867,9 +974,18 @@ async fn an_idle_server_exports_no_spans_or_logs() {
     let keys = ["prune-cron-runs", "purge-archived-samples"].map(str::to_owned);
     assert_eq!(claimed, BTreeSet::from(keys));
 
-    let crons = cron_traces(&spans);
-    let (of_crons, others): (Vec<_>, Vec<_>) =
-        collector.logs().into_iter().partition(|(_, record)| crons.contains(&record.trace_id));
+    let background = background_traces(&spans);
+    let (of_background, others): (Vec<_>, Vec<_>) =
+        collector.logs().into_iter().partition(|(_, record)| background.contains(&record.trace_id));
+    // The outbox's claim, which found nothing, logged nothing.
+    let passes: BTreeSet<_> = spans
+        .iter()
+        .filter(|(_, span)| span.name == OUTBOX_PASS)
+        .map(|(_, span)| span.trace_id.clone())
+        .collect();
+    let (of_passes, of_crons): (Vec<_>, Vec<_>) =
+        of_background.into_iter().partition(|(_, record)| passes.contains(&record.trace_id));
+    assert_eq!(of_passes.len(), 0, "{of_passes:?}");
     let of_crons: BTreeSet<_> =
         of_crons.iter().map(|(_, record)| collector::body(record)).collect();
     for ran in ["cron run started", "cron run ended"] {

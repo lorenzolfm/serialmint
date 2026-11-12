@@ -214,4 +214,51 @@
 
 pub mod cron_runs;
 pub mod key_checks;
+pub mod outbox;
 pub mod samples;
+
+/// Whether `text` is lowercase words joined by `-`, of `size_max` bytes at most: one word or more,
+/// each of `a` to `z` and `0` to `9`, and a `-` between each two. The rule of a name that code
+/// declares, a cron's key and a message's address, each of which its domain holds the table to.
+const fn is_words(text: &str, size_max: usize) -> bool {
+    let bytes = text.as_bytes();
+    if bytes.is_empty() {
+        return false;
+    }
+    if bytes.len() > size_max {
+        return false;
+    }
+    // Whether the byte before is a `-`, or there is none, so a word starts here.
+    let mut word_starts = true;
+    let mut index = 0;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'a'..=b'z' | b'0'..=b'9' => word_starts = false,
+            b'-' if !word_starts => word_starts = true,
+            _ => return false,
+        }
+        index += 1;
+    }
+    // Not after a `-`, which would end the text with no word.
+    !word_starts
+}
+
+/// `text` as a column of errors takes it, one whose domain is `non_empty_text` of `size_max` bytes
+/// at most: each NUL, which Postgres can't store, as U+FFFD, cut at a character to `size_max` bytes
+/// at most, and something where it is empty. So a failure's record is never refused for its error.
+fn cut(text: &str, size_max: usize) -> String {
+    const NO_MESSAGE: &str = "an error with no message";
+    assert!(size_max >= NO_MESSAGE.len(), "{size_max}: no room for what an empty error says");
+    let text = text.replace('\0', "\u{FFFD}");
+    let cut = text.len().min(size_max);
+    let mut end = cut;
+    // Back to the start of the character that the cut is in, of 4 bytes at most.
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    assert!(cut - end < 4);
+    let text = if end == 0 { NO_MESSAGE } else { &text[..end] };
+    assert!(text.len() <= size_max);
+    assert!(!text.contains('\0'));
+    text.to_owned()
+}

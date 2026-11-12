@@ -34,15 +34,25 @@ async fn look(database_url: &str) -> Client {
     client
 }
 
-/// How many sessions of the test's database hold an advisory lock, and how many wait for one.
+/// The migrations' lock and the leader's, `0x5343_4146_0000_0001` and `0x5343_4146_0000_0002`, as
+/// `pg_locks` names an advisory lock of one `bigint`: its high 32 bits as `classid`, its low 32 as
+/// `objid`, and `objsubid` 1. Not the outbox's, which its worker takes for each claim, and which
+/// comes and goes.
+const LOCKS: &str = "locktype = 'advisory' AND classid = 1396916550 AND objid IN (1, 2) \
+                     AND objsubid = 1";
+
+/// How many sessions of the test's database hold the migrations' lock or the leader's, and how many
+/// wait for one.
 async fn advisory(client: &Client) -> (i64, i64) {
     let row = client
         .query_one(
-            "SELECT count(*) FILTER (WHERE granted), count(*) FILTER (WHERE NOT granted)
-             FROM pg_locks
-             WHERE locktype = 'advisory' AND database = (
-               SELECT oid FROM pg_database WHERE datname = current_database()
-             )",
+            &format!(
+                "SELECT count(*) FILTER (WHERE granted), count(*) FILTER (WHERE NOT granted)
+                 FROM pg_locks
+                 WHERE {LOCKS} AND database = (
+                   SELECT oid FROM pg_database WHERE datname = current_database()
+                 )"
+            ),
             &[],
         )
         .await
@@ -107,10 +117,12 @@ async fn leader_and_standby_apart(
 async fn end_the_session(look: &Client, granted: bool) {
     let ended = look
         .query_one(
-            "SELECT pg_terminate_backend(pid) FROM pg_locks
-             WHERE locktype = 'advisory' AND granted = $1 AND database = (
-               SELECT oid FROM pg_database WHERE datname = current_database()
-             )",
+            &format!(
+                "SELECT pg_terminate_backend(pid) FROM pg_locks
+                 WHERE {LOCKS} AND granted = $1 AND database = (
+                   SELECT oid FROM pg_database WHERE datname = current_database()
+                 )"
+            ),
             &[&granted],
         )
         .await
@@ -317,11 +329,13 @@ async fn at_sigkill_to_the_leader_the_standby_takes_the_lock_once_the_server_see
     standby.terminate().await.well();
 }
 
-/// Both export, and only the leader's resource has the gauge, at what the database holds. The
+/// Both export, and only the leader's resource has the gauges, at what the database holds. The
 /// sample is made first, by a process that exports nothing, as the leader counts at once and then
-/// only every ten seconds.
+/// only every ten seconds. So is a message of each state, in place of the sample's own, which a
+/// worker may have handled by then: one that a handler takes, due later, so that none claims it, a
+/// dead one, and one that no handler takes, which no worker would end.
 #[tokio::test]
-async fn the_gauge_of_the_samples_comes_from_the_leader_alone() {
+async fn the_gauges_come_from_the_leader_alone() {
     let database = db::testing::database().await;
     let maker = Booted::start("gauge_maker", database.url(), &[]).await;
     let created = rest(maker.rest_address, "POST", "/samples", &[], &sample_json("a")).await;
@@ -332,6 +346,15 @@ async fn the_gauge_of_the_samples_comes_from_the_leader_alone() {
     let endpoint = collector.endpoint();
     let environment = [("OTEL_EXPORTER_OTLP_ENDPOINT", endpoint.as_str())];
     let look = look(database.url()).await;
+    let messages = "DELETE FROM outbox;
+                    INSERT INTO outbox (
+                      id, address, payload, created_at, attempts, available_at, last_error, dead_at
+                    ) VALUES
+                      (uuidv7(), 'sample-created', '{}', now(), 0, now() + INTERVAL '1 day', NULL,
+                       NULL),
+                      (uuidv7(), 'sample-created', '{}', now(), 12, now(), 'refused', now()),
+                      (uuidv7(), 'a-removed-message', '{}', now(), 0, now(), NULL, NULL)";
+    look.batch_execute(messages).await.unwrap();
     let (leader, standby) = leader_and_standby("gauge", database.url(), &environment, &look).await;
     // So that the standby has metrics of its own to export: the pool's.
     let listed = rest(standby.rest_address, "GET", "/samples", &[], "").await;
@@ -349,23 +372,31 @@ async fn the_gauge_of_the_samples_comes_from_the_leader_alone() {
     let instances: Vec<_> = metrics.iter().filter_map(|(resource, _)| instance(resource)).collect();
     assert!(instances.iter().any(|exported| *exported != leader_instance), "{instances:?}");
 
-    let gauges: Vec<_> =
-        metrics.iter().filter(|(_, metric)| metric.name == "scaffold.samples").collect();
-    assert_ne!(gauges.len(), 0, "{metrics:?}");
-    for (resource, _) in &gauges {
-        assert_eq!(instance(resource).as_deref(), Some(leader_instance.as_str()));
-    }
-    let (_, last) = gauges.last().unwrap();
-    let Some(Data::Gauge(gauge)) = &last.data else { panic!("{last:?}") };
-    let mut points: Vec<(String, i64)> = gauge
-        .data_points
-        .iter()
-        .map(|point| {
-            let state = collector::attribute(&point.attributes, "sample.state").unwrap();
-            let Some(Value::AsInt(count)) = point.value else { panic!("{point:?}") };
-            (state, count)
-        })
-        .collect();
-    points.sort();
-    assert_eq!(points, [("active".to_owned(), 1), ("archived".to_owned(), 0)]);
+    // The last export of the gauge `name`, each point by its attribute `state`, of the leader's
+    // alone.
+    let last_points = |name: &str, state: &str| {
+        let gauges: Vec<_> = metrics.iter().filter(|(_, metric)| metric.name == name).collect();
+        assert_ne!(gauges.len(), 0, "{name}: {metrics:?}");
+        for (resource, _) in &gauges {
+            assert_eq!(instance(resource).as_deref(), Some(leader_instance.as_str()), "{name}");
+        }
+        let (_, last) = gauges.last().unwrap();
+        let Some(Data::Gauge(gauge)) = &last.data else { panic!("{last:?}") };
+        let mut points: Vec<(String, i64)> = gauge
+            .data_points
+            .iter()
+            .map(|point| {
+                let state = collector::attribute(&point.attributes, state).unwrap();
+                let Some(Value::AsInt(count)) = point.value else { panic!("{point:?}") };
+                (state, count)
+            })
+            .collect();
+        points.sort();
+        points
+    };
+    let samples = last_points("scaffold.samples", "sample.state");
+    assert_eq!(samples, [("active".to_owned(), 1), ("archived".to_owned(), 0)]);
+    let outbox = last_points("scaffold.outbox", "message.state");
+    let each = [("dead", 1), ("unhandled", 1), ("waiting", 1)];
+    assert_eq!(outbox, each.map(|(state, count)| (state.to_owned(), count)));
 }

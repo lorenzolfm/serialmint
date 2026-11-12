@@ -22,6 +22,7 @@
 )]
 pub mod schema;
 
+pub mod listen;
 pub mod lock;
 pub mod prelude;
 pub mod queries;
@@ -131,8 +132,8 @@ async fn connect(url: &str) -> Result<Conn, ConnectionError> {
 pub struct Db {
     pool: Pool<Conn>,
     /// The URL that the pool connects to, as the client read it, with [`lock::keepalives`], for
-    /// the connection that each lock takes of its own. It can hold a password, so it stays here,
-    /// where nothing prints it: `Db` has no `Debug`.
+    /// the connection that each lock, and each listener, takes of its own. It can hold a password,
+    /// so it stays here, where nothing prints it: `Db` has no `Debug`.
     locks: Arc<tokio_postgres::Config>,
     clock: Arc<Clock>,
     metrics: metrics::Recorder,
@@ -234,6 +235,22 @@ impl Db {
     /// session holds it, as [`lock::acquire`] says. Pending until then, however long.
     pub async fn acquire(&self, lock: lock::Lock) -> Result<lock::Held, lock::Error> {
         lock::acquire(&self.locks, lock).await
+    }
+
+    /// Turns of `lock`, each taken and let go of on one session of its own, outside the pool, as
+    /// [`lock::Turns`] says. Reaches no server until the first turn.
+    #[must_use]
+    pub fn turns(&self, lock: lock::Lock) -> lock::Turns {
+        lock::Turns::new(Arc::clone(&self.locks), lock)
+    }
+
+    /// A session that listens on `channel`, on a connection of its own to this database, outside
+    /// the pool, as [`listen`] says. Each notification that commits after this returns reaches it.
+    pub async fn listen(
+        &self,
+        channel: listen::Channel,
+    ) -> Result<listen::Listener, listen::Error> {
+        listen::listen(&self.locks, channel).await
     }
 
     /// A connection from the pool, and how long taking it took, for the metrics.

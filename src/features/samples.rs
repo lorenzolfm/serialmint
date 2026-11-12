@@ -1,7 +1,8 @@
 //! The worked example of every domain and of one feature through every layer, which a copy follows
 //! and then deletes: a sample, which holds a value of each domain and a secret, and which a client
 //! makes, finds by its public id, lists in pages and archives once, a gauge of how many there are,
-//! which the leader alone reports, and a cron that purges the samples archived long ago.
+//! which the leader alone reports, a cron that purges the samples archived long ago, and a message
+//! that each sample's creation sends, [`Created`], whose handler stands in for a partner's call.
 //!
 //! Each function but the gauge is one transaction, in the order: reads, refusal gates, writes,
 //! success. A refusal
@@ -42,7 +43,10 @@ use telemetry::METRICS_INTERVAL;
 use time::OffsetDateTime;
 use tokio::time::sleep;
 
-use crate::cron::{self, Cron};
+use crate::{
+    cron::{self, Cron},
+    outbox::{self, Address, Context, Message, MessageId, Outgoing, Outside},
+};
 
 /// A sample as a client sees it: as stored, with its secret opened.
 #[derive(Debug, Clone, PartialEq)]
@@ -142,7 +146,8 @@ pub enum CreateOutcome<S = Sample> {
 
 /// Seals `secret` and makes its tag, then stores both and `sample`, and gives the sample back as
 /// stored, under the public id that it was given, unless another sample has the secret, in any
-/// case.
+/// case. The same write sends [`Created`], so its handler runs once the sample has committed, and
+/// never for one that didn't.
 ///
 /// The refusal is the transaction's read of the tag, and not the column's unique index, so that a
 /// client that sends a taken secret is refused, and no statement fails. Two at once that both read
@@ -167,6 +172,10 @@ pub async fn create(
 
         // Writes.
         let stored = samples::create(conn, &sample, &sealed, &tag).await?;
+        // Its public id is made in the transaction, so the message is too.
+        let created = Outgoing::new(&Created { public_id: *stored.public_id });
+        let created = created.unwrap_or_else(|error| unreachable!("a uuid is JSON: {error}"));
+        outbox::send(conn, &created).await?;
 
         // Success.
         Ok(CreateOutcome::Created(stored))
@@ -323,6 +332,35 @@ pub async fn archive(
     }
 }
 
+/// What [`create`] sends, in the write that stores the sample: the worked example of a message,
+/// which a copy keeps or deletes. Its handler stands in for a call outside, such as an email or a
+/// partner's webhook: it says that the sample was created, by its public id.
+///
+/// It is [`Outside`], so it runs after the commit and outside any transaction, at least once: a pod
+/// that dies between the call and the message's delete leaves it to run again. A partner's call
+/// would send the message's id as its idempotency key, which repairs that window on the partner's
+/// side. Here a second line in the log is all that a second run makes.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Created {
+    pub public_id: uuid::Uuid,
+}
+
+impl Message for Created {
+    const ADDRESS: Address = Address::new("sample-created");
+}
+
+impl Outside for Created {
+    #[expect(
+        clippy::unused_async_trait_impl,
+        reason = "a stand-in for a call outside, which a copy's handler awaits"
+    )]
+    async fn handle(_context: Context, id: MessageId, created: Self) -> Result<(), outbox::Error> {
+        let public_id = created.public_id;
+        tracing::info!(message.id = %*id, sample.public_id = %public_id, "a sample was created");
+        Ok(())
+    }
+}
+
 /// How long an archived sample is kept before [`PURGE_ARCHIVED`] deletes it.
 pub const ARCHIVED_FOR: Duration = Duration::from_hours(30 * 24);
 
@@ -416,7 +454,7 @@ mod tests {
     use time::OffsetDateTime;
     use tokio_postgres::NoTls;
 
-    use super::{ArchiveOutcome, CreateOutcome, Error, PageSize, PageSizeError, Sample};
+    use super::{ArchiveOutcome, CreateOutcome, Created, Error, PageSize, PageSizeError, Sample};
 
     /// A secret in a CPF's shape, for a sample whose secret isn't its text.
     const SECRET: &str = "123.456.789-09";
@@ -880,5 +918,18 @@ mod tests {
             );
         }
         assert_eq!(opened(list(&db, None, PageSize::MAX).await), OpenError::TagMismatch);
+    }
+
+    /// Each payload of `sample-created` that a release has sent, as it is in the table, which this
+    /// release decodes: one that a change to `Created` no longer decodes makes the change a new
+    /// address, as `Message` says. A release that changes the shape adds its own here.
+    #[test]
+    fn a_created_decodes_each_payload_that_a_release_sent() {
+        let public_id = uuid::Uuid::parse_str("01a1bb07-9a00-7e5f-8a6b-000000000001").unwrap();
+        let sent = [r#"{"public_id": "01a1bb07-9a00-7e5f-8a6b-000000000001"}"#];
+        for payload in sent {
+            let created: Created = serde_json::from_str(payload).unwrap();
+            assert_eq!(created, Created { public_id }, "{payload}");
+        }
     }
 }

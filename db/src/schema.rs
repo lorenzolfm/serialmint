@@ -38,6 +38,14 @@ pub mod sql_types {
     pub struct NonNegSmallint;
 
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "outbox_address"))]
+    pub struct OutboxAddress;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "outbox_error"))]
+    pub struct OutboxError;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
     #[diesel(postgres_type(name = "pos_bigint"))]
     pub struct PosBigint;
 
@@ -94,6 +102,26 @@ diesel::table! {
         sensitive -> SealedBytea,
         regular -> SealedBytea,
         bidx -> Bidx,
+    }
+}
+
+diesel::table! {
+    use diesel::sql_types::*;
+    use super::sql_types::Uuidv7;
+    use super::sql_types::OutboxAddress;
+    use super::sql_types::NonNegSmallint;
+    use super::sql_types::OutboxError;
+
+    outbox (id) {
+        id -> Uuidv7,
+        address -> OutboxAddress,
+        payload -> Jsonb,
+        created_at -> Timestamptz,
+        attempts -> NonNegSmallint,
+        available_at -> Timestamptz,
+        claim -> Nullable<Uuidv7>,
+        last_error -> Nullable<OutboxError>,
+        dead_at -> Nullable<Timestamptz>,
     }
 }
 
