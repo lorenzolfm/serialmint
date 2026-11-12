@@ -247,6 +247,7 @@ async fn settle(session: &mut impl Session) {
     }
     let checked = session.raw().batch_execute("SELECT 1").await;
     // Its error, if any, is recorded as the transaction's, and the closure has returned already.
+    // ast-grep-ignore: no-discarded-results
     let _ = conn::settled(session, checked);
 }
 

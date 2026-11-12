@@ -271,6 +271,7 @@ allow_attributes = { level = "warn", priority = 2 }
 allow_attributes_without_reason = { level = "warn", priority = 2 }
 as_conversions = { level = "warn", priority = 2 }
 expect_used = { level = "warn", priority = 2 }
+format_push_string = { level = "warn", priority = 2 }
 implicit_clone = { level = "warn", priority = 2 }
 panic = { level = "warn", priority = 2 }
 # A line of the process's goes through `tracing`, which `telemetry` writes, and so `RUST_LOG`

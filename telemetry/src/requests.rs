@@ -350,6 +350,7 @@ impl Record {
         let parent = TraceContextPropagator::new().extract(&HeaderExtractor(request.headers()));
         // An error is a subscriber with no OpenTelemetry layer, which has no trace to put the span
         // in.
+        // ast-grep-ignore: no-discarded-results
         let _no_trace = span.set_parent(parent);
         let context = span.context();
         let span_context = context.span().span_context().clone();

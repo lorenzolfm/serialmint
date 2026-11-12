@@ -1,12 +1,14 @@
 { pkgs, ... }:
-# The rules that clippy can't check and a script can, on Nix, the protocol, the modules, the layers
-# and the migrations, and how many migrations a change adds. Each reads files and compiles nothing.
-# Every rule runs, and the command fails after the last if any failed, so one run shows every break.
+# The rules that clippy can't check and a script can, on Nix, the protocol, the modules, the layers,
+# the code's ast-grep rules and the migrations, and how many migrations a change adds. Each reads
+# files and compiles nothing. Every rule runs, and the command fails after the last if any failed,
+# so one run shows every break.
 {
   name = "lint";
   usage = "[--against <commit>]";
   help = "the rules clippy can't check; --against is the commit they compare with";
   tools = [
+    pkgs.ast-grep
     pkgs.buf
     pkgs.coreutils
     pkgs.deadnix
@@ -149,6 +151,13 @@
       esac
     }
 
+    # What sgconfig.yml names. Each rule's own cases first, so that a rule that has come to match
+    # nothing doesn't pass the tree for it.
+    ast_grep() {
+      ast-grep test --config sgconfig.yml
+      ast-grep scan --config sgconfig.yml
+    }
+
     # What migrations.awk holds them to. Not diesel's setup migration, which `diesel setup` writes
     # with its own IF EXISTS, and which no one edits.
     migrations() {
@@ -197,6 +206,7 @@
     rule breaking breaking
     rule modules modules
     rule layers layers
+    rule ast-grep ast_grep
     rule migrations migrations
     rule one-migration one_migration
 

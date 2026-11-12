@@ -547,6 +547,8 @@ impl Writes {
         &self,
         body: impl AsyncFn(&mut WriteConn<'_>) -> Result<T, db::Error> + Clone,
     ) -> Result<T, db::Error> {
+        // The turn, held until the last round returns.
+        // ast-grep-ignore: no-discarded-results
         let _turn = self.turn.lock().await;
         let mut round = 1;
         loop {

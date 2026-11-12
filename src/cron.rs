@@ -519,6 +519,8 @@ impl Writes {
         write: impl Future<Output = Result<T, db::Error>>,
     ) -> Result<T, WriteError> {
         let written = async {
+            // The turn, held until the write is done.
+            // ast-grep-ignore: no-discarded-results
             let _turn = self.turn.lock().await;
             write.await
         };

@@ -383,6 +383,7 @@ impl Telemetry {
                     .name(format!("telemetry-shutdown-{signal}"))
                     .spawn(move || {
                         // The receiver may have given up already.
+                        // ast-grep-ignore: no-discarded-results
                         let _late = done.send((signal, shutdown()));
                     });
                 match spawned {
