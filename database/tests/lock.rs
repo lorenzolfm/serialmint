@@ -19,6 +19,10 @@ const WAIT_MAX: Duration = Duration::from_secs(10);
 /// What a wait for a lock that another holds is given, to show that it waits.
 const PENDING_FOR: Duration = Duration::from_millis(500);
 
+/// What a deferrable read is given to start. It waits for each serializable transaction that may
+/// write and is open on the server, whatever its database, so other tests' hold it up too.
+const DEFERRABLE_WAIT_MAX: Duration = Duration::from_secs(30);
+
 /// What the pool of [`locks`] waits for a connection, which no test here takes.
 const CONNECTION_WAIT_MAX: WaitTimeout = WaitTimeout::new(WAIT_MAX).unwrap();
 
@@ -87,6 +91,26 @@ async fn a_lock_waits_while_another_session_holds_it_and_is_taken_once_that_goes
     drop(held);
     let _next = timeout(WAIT_MAX, waiting).await.unwrap().unwrap().unwrap();
     assert_eq!(advisory(&observer).await.unwrap(), (1, 0));
+}
+
+/// A wait for a lock is no serializable transaction, as one that the server kept open for as long
+/// as a standby waits would have SSI keep every commit on the server behind it. A deferrable read
+/// waits for each that is open, so it starts while the wait goes on only if the wait isn't one.
+#[tokio::test]
+async fn a_wait_for_a_lock_holds_no_serializable_transaction_open() {
+    let test_database = test_database().await;
+    let database = locks(test_database.url()).unwrap();
+    let observer = connect(test_database.url()).await.unwrap();
+    let _held = database.acquire(Lock::Leader).await.unwrap();
+    let waiter = database.clone();
+    let _waiting = tokio::spawn(async move { waiter.acquire(Lock::Leader).await });
+    until_advisory(&observer, (1, 1)).await.unwrap();
+
+    let deferrable = observer
+        .batch_execute("BEGIN ISOLATION LEVEL SERIALIZABLE READ ONLY DEFERRABLE; SELECT 1; COMMIT");
+    let started = timeout(DEFERRABLE_WAIT_MAX, deferrable).await;
+    started.expect("a serializable transaction stayed open, as a wait's would").unwrap();
+    assert_eq!(advisory(&observer).await.unwrap(), (1, 1), "the wait went on");
 }
 
 /// So no lock's key is another's: each is taken while the other is held.
@@ -270,6 +294,39 @@ async fn the_migrations_run_once_under_their_lock_which_goes_with_them() {
 
     let again = database.acquire(Lock::Migrations).await.unwrap();
     assert_eq!(again.migrate().await.unwrap(), Vec::<String>::new());
+}
+
+/// Each migration runs SERIALIZABLE, though the session that waited for their lock is READ
+/// COMMITTED. An event trigger runs in the transaction of each statement that changes the schema,
+/// and keeps the isolation of each, the statements outside a migration's transaction too.
+#[tokio::test]
+async fn each_migration_runs_serializable_on_the_session_that_waited_read_committed() {
+    let test_database = empty_test_database().await;
+    let database = locks(test_database.url()).unwrap();
+    let observer = connect(test_database.url()).await.unwrap();
+    observer
+        .batch_execute(
+            "CREATE TABLE isolations (isolation text NOT NULL);
+             CREATE FUNCTION keep_isolation() RETURNS event_trigger LANGUAGE plpgsql AS $$
+               BEGIN
+                 INSERT INTO isolations VALUES (current_setting('transaction_isolation'));
+               END $$;
+             CREATE EVENT TRIGGER keep_isolation ON ddl_command_end
+               EXECUTE FUNCTION keep_isolation();",
+        )
+        .await
+        .unwrap();
+
+    let migrate = database.acquire(Lock::Migrations).await.unwrap();
+    assert_ne!(migrate.migrate().await.unwrap().len(), 0);
+    let isolations: Vec<String> = observer
+        .query("SELECT DISTINCT isolation FROM isolations", &[])
+        .await
+        .unwrap()
+        .iter()
+        .map(|row| row.get(0))
+        .collect();
+    assert_eq!(isolations, ["serializable"]);
 }
 
 /// A database cloned from the template holds every migration already.

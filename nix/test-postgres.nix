@@ -21,12 +21,14 @@ pkgs.writeShellApplication {
         # Well above what a run opens: a session and a few clients for each test, on each core, for
         # each `--jobs`. SSI's bookkeeping is server-wide and sized by this, at ten transactions
         # for each, and it holds each one that commits while any test holds one open, as two in
-        # database/tests/transactions.rs do for half a second. A run commits about 7,000 in all,
+        # database/tests/transactions.rs do for half a second. A run commits about 37,000 in all,
         # most of them in its first second, as every test starts. At 500 the pool ran out in half
         # the runs once the REST tests came, and at 1000 in most runs once a sample's create read
-        # its secret's blind index first (#34), and once the crons' tests came (#36). `ssi-check`
-        # below says when it isn't enough. `sweep` in database/src/testing.rs lists at most twice
-        # this, as each live clone holds one.
+        # its secret's blind index first (#34), and once the crons' tests came (#36). Each wait for
+        # a lock held one open too, for seconds, as it ran at this server's SERIALIZABLE, until
+        # database/src/lock.rs ran its sessions at READ COMMITTED. `ssi-check` below says when it
+        # isn't enough. `sweep` in database/src/testing.rs lists at most twice this, as each live
+        # clone holds one.
         max_connections = "2000";
 
         # In the data directory and not in /dev/shm, where a killed server leaves its segments and

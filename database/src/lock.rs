@@ -47,7 +47,18 @@ const MIGRATIONS: EmbeddedMigrations = embed_migrations!("../migrations");
 /// So across a partition, the client, which [`keepalives`] has give up within 8 s, sees the lock
 /// lost first: the server lets it go 15 s after at the soonest, as the client's own probes reach it
 /// at least every [`KEEPALIVE_IDLE`] until then.
-const SESSION: &str = "SET SESSION statement_timeout = 0; \
+///
+/// `default_transaction_isolation` is READ COMMITTED, whatever the server's is. A lock's sessions
+/// and a listener's run only `pg_advisory_lock`, `pg_advisory_unlock` and `LISTEN`, which read no
+/// table, so no level keeps anything correct there. At SERIALIZABLE, which the server's is, a wait
+/// for a lock would be a serializable transaction for as long as it waits, and SSI keeps each
+/// serializable transaction that commits anywhere on the server for as long as one that overlaps it
+/// is open. A standby waits for as long as the leader lives, for hours, so that bookkeeping would
+/// outgrow its memory, and once it spills, serializable transactions elsewhere can fail that
+/// conflict with none. The migrations, which run on a lock's session, set it back, as
+/// [`MIGRATION_SETTINGS`] says.
+const SESSION: &str = "SET SESSION default_transaction_isolation = 'read committed'; \
+                       SET SESSION statement_timeout = 0; \
                        SET SESSION lock_timeout = 0; \
                        SET SESSION transaction_timeout = 0; \
                        SET SESSION idle_session_timeout = 0; \
@@ -83,6 +94,11 @@ pub(crate) fn keepalives(mut config: tokio_postgres::Config) -> tokio_postgres::
 /// The limits of the migrations, which run on the lock's session once it holds
 /// [`Lock::Migrations`], in place of [`SESSION`]'s none.
 ///
+/// `default_transaction_isolation`, back to SERIALIZABLE from [`SESSION`]'s READ COMMITTED, as each
+/// migration is a transaction that names no level. A migration, a backfill above all, reads and
+/// writes beside the pods of the last release, and SSI keeps serializable transactions apart only
+/// from each other.
+///
 /// `lock_timeout`, as a migration that alters a table queues for its lock behind every
 /// transaction that uses the table, and every statement on the table then queues behind the
 /// migration, so a long wait stops the service that the pods of the last release still run.
@@ -93,7 +109,8 @@ pub(crate) fn keepalives(mut config: tokio_postgres::Config) -> tokio_postgres::
 /// outside one, and either counts. The server ends the session of one that runs longer, which
 /// fails the boot, and lets the lock go. So the migrations take at most this for each that is
 /// pending, and a longer one is a job of its own, and not one for the boot.
-const MIGRATION_SETTINGS: &str = "SET SESSION lock_timeout = '2s'; \
+const MIGRATION_SETTINGS: &str = "SET SESSION default_transaction_isolation = 'serializable'; \
+                                  SET SESSION lock_timeout = '2s'; \
                                   SET SESSION transaction_timeout = '10s'";
 
 /// Each lock there is, each at a key of its own, so that two locks can't share one, and nothing
