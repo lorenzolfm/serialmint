@@ -348,12 +348,11 @@ async fn the_gauges_come_from_the_leader_alone() {
     let look = look(database.url()).await;
     let messages = "DELETE FROM outbox;
                     INSERT INTO outbox (
-                      id, address, payload, created_at, attempts, available_at, last_error, dead_at
+                      address, payload, created_at, attempts, available_at, last_error, dead_at
                     ) VALUES
-                      (uuidv7(), 'sample-created', '{}', now(), 0, now() + INTERVAL '1 day', NULL,
-                       NULL),
-                      (uuidv7(), 'sample-created', '{}', now(), 12, now(), 'refused', now()),
-                      (uuidv7(), 'a-removed-message', '{}', now(), 0, now(), NULL, NULL)";
+                      ('sample-created', '{}', now(), 0, now() + INTERVAL '1 day', NULL, NULL),
+                      ('sample-created', '{}', now(), 12, now(), 'refused', now()),
+                      ('a-removed-message', '{}', now(), 0, now(), NULL, NULL)";
     look.batch_execute(messages).await.unwrap();
     let (leader, standby) = leader_and_standby("gauge", database.url(), &environment, &look).await;
     // So that the standby has metrics of its own to export: the pool's.

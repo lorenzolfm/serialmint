@@ -307,7 +307,7 @@ async fn a_rolled_back_send_is_never_handled_and_a_retried_one_once() {
 diesel::table! {
     /// Each message that [`Applied`]'s handler applied, a row for each time.
     applied (message) {
-        message -> Uuid,
+        message -> BigInt,
     }
 }
 
@@ -376,7 +376,7 @@ static BOTH: [Handler; 2] = [Handler::in_db::<Applied>(), Handler::outside::<Tou
 async fn two_workers_apply_each_message_once_and_never_claim_one_both() {
     const MESSAGES: u32 = 200;
     let (database, client) = setup().await;
-    client.batch_execute("CREATE TABLE applied (message UUID NOT NULL)").await.unwrap();
+    client.batch_execute("CREATE TABLE applied (message BIGINT NOT NULL)").await.unwrap();
     let db = db_on(database.url());
     let workers: Vec<_> =
         (0..2).map(|_| Worker::start(&BOTH, db_on(database.url()), HOUR)).collect();
@@ -726,8 +726,8 @@ async fn a_payload_that_is_not_its_type_puts_its_message_back() {
     let (database, client) = setup().await;
     client
         .batch_execute(
-            "INSERT INTO outbox (id, address, payload, created_at, attempts, available_at)
-             VALUES (uuidv7(), 'faulty', '{\"fault\": \"Unknown\"}', now(), 0, now())",
+            "INSERT INTO outbox (address, payload, created_at, attempts, available_at)
+             VALUES ('faulty', '{\"fault\": \"Unknown\"}', now(), 0, now())",
         )
         .await
         .unwrap();

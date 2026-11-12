@@ -112,13 +112,13 @@ diesel::table! {
 
 diesel::table! {
     use diesel::sql_types::*;
-    use super::sql_types::Uuidv7;
     use super::sql_types::OutboxAddress;
     use super::sql_types::NonNegSmallint;
+    use super::sql_types::Uuidv7;
     use super::sql_types::OutboxError;
 
     outbox (id) {
-        id -> Uuidv7,
+        id -> Int8,
         address -> OutboxAddress,
         payload -> Jsonb,
         created_at -> Timestamptz,

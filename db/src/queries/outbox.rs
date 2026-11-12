@@ -28,7 +28,7 @@ use diesel::{
     expression::AsExpression,
     pg::{Pg, PgValue},
     serialize::{self, Output, ToSql},
-    sql_types::{Jsonb, Text},
+    sql_types::{BigInt, Jsonb, Text},
 };
 use time::OffsetDateTime;
 
@@ -268,33 +268,36 @@ impl FromSql<Jsonb, Pg> for Payload {
 }
 
 /// The id of a message that the database holds, which only a row read from it makes: so a handler
-/// that is given one is given a message that was sent. Its handler's idempotency key, as it is the
-/// same each time the message is tried, and no two messages share one.
+/// that is given one is given a message that was sent. The table's sequence gives it as the send's
+/// row is written, so each is greater than every one that a send gave before it, and the same each
+/// time the message is tried. It only grows, with gaps: a send that rolled back took its number.
+/// It is the order of the sends, and not of their commits: two writes at once may commit in the
+/// other order, so a reader may see 6 before 5, and no id is a cursor that the next row is past.
 ///
 /// ```compile_fail,E0603
-/// let _ = db::queries::outbox::MessageId(db::types::Uuidv7::try_from(uuid::Uuid::nil()).unwrap());
+/// let _ = db::queries::outbox::MessageId(1);
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, AsExpression, FromSqlRow)]
-#[diesel(sql_type = sql_types::Uuidv7)]
-pub struct MessageId(Uuidv7);
+#[diesel(sql_type = BigInt)]
+pub struct MessageId(i64);
 
 impl Deref for MessageId {
-    type Target = uuid::Uuid;
+    type Target = i64;
 
     fn deref(&self) -> &Self::Target {
         &self.0
     }
 }
 
-impl FromSql<sql_types::Uuidv7, Pg> for MessageId {
+impl FromSql<BigInt, Pg> for MessageId {
     fn from_sql(bytes: PgValue<'_>) -> deserialize::Result<Self> {
-        FromSql::<sql_types::Uuidv7, Pg>::from_sql(bytes).map(Self)
+        FromSql::<BigInt, Pg>::from_sql(bytes).map(Self)
     }
 }
 
-impl ToSql<sql_types::Uuidv7, Pg> for MessageId {
+impl ToSql<BigInt, Pg> for MessageId {
     fn to_sql<'bytes>(&'bytes self, out: &mut Output<'bytes, '_, Pg>) -> serialize::Result {
-        ToSql::<sql_types::Uuidv7, Pg>::to_sql(&self.0, &mut out.reborrow())
+        ToSql::<BigInt, Pg>::to_sql(&self.0, &mut out.reborrow())
     }
 }
 
@@ -349,7 +352,8 @@ fn tries_max() -> NonNegSmallint {
 }
 
 /// Sends a message to `address`, holding `payload`, as part of the transaction that `conn` is in,
-/// and gives back its id. Due at once, and the statement wakes the workers as its transaction
+/// and gives back its id, which the table's sequence gives: greater than that of every message
+/// sent before it. Due at once, and the statement wakes the workers as its transaction
 /// commits, through the trigger. A transaction that rolls back, or an attempt that a retry
 /// replaces, leaves no row, and wakes nobody.
 ///
@@ -361,8 +365,8 @@ pub async fn send(
 ) -> Result<MessageId, Error> {
     let now = conn.now();
     let none_yet = NonNegSmallint::try_from(0).unwrap_or_else(|_| unreachable!());
+    // Each column but the id, which the table's sequence gives, and refuses from the code.
     let insert = diesel::insert_into(outbox::table).values((
-        outbox::id.eq(Uuidv7::new(now)),
         outbox::address.eq(address),
         outbox::payload.eq(payload),
         outbox::created_at.eq(now),

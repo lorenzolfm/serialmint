@@ -760,9 +760,8 @@ async fn a_last_try_whose_claim_expired_is_buried_and_said_at_error() {
     tokio::spawn(connection);
     client
         .batch_execute(
-            "INSERT INTO outbox (id, address, payload, created_at, attempts, available_at, claim)
-             VALUES (uuidv7(), 'sample-created', '{}', now(), 12, now() - INTERVAL '1 second',
-                     uuidv7())",
+            "INSERT INTO outbox (address, payload, created_at, attempts, available_at, claim)
+             VALUES ('sample-created', '{}', now(), 12, now() - INTERVAL '1 second', uuidv7())",
         )
         .await
         .unwrap();

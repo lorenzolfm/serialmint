@@ -28,9 +28,8 @@ const FIXTURES: &str = "
       TRUE, '2026-11-08 12:00:00+00', decode(rpad('0001', 62, '0'), 'hex'),
       decode(rpad('0002', 62, '0'), 'hex'), decode(repeat('01', 32), 'hex')
     );
-    INSERT INTO outbox (id, address, payload, created_at, attempts, available_at) VALUES (
-      '01a1bb07-9a00-7e5f-8a6b-0000000000a1', 'a-message', '{\"n\": 1}', '2026-11-08 12:00:00+00',
-      0, '2026-11-08 12:00:00+00'
+    INSERT INTO outbox (address, payload, created_at, attempts, available_at) VALUES (
+      'a-message', '{\"n\": 1}', '2026-11-08 12:00:00+00', 0, '2026-11-08 12:00:00+00'
     )";
 
 /// Each with what it breaks, and the SQLSTATE of that rule.
@@ -358,13 +357,28 @@ const REFUSALS: &[(&str, &str, SqlState)] = &[
         SqlState::CHECK_VIOLATION,
     ),
     (
-        "a message's id of version 4",
-        "UPDATE outbox SET id = '0190a1b2-c3d4-4e5f-8a6b-7c8d9e0f1a2b'",
-        SqlState::CHECK_VIOLATION,
+        "a message's id that the code gives",
+        "INSERT INTO outbox (id, address, payload, created_at, attempts, available_at)
+         SELECT id + 1, address, payload, created_at, attempts, available_at FROM outbox",
+        SqlState::GENERATED_ALWAYS,
+    ),
+    (
+        "a message's id that an update gives",
+        "UPDATE outbox SET id = id + 1",
+        SqlState::GENERATED_ALWAYS,
+    ),
+    // Not of NOT_NULL_COLUMNS, as an update may give the id only its DEFAULT.
+    (
+        "a row of outbox with no id",
+        "INSERT INTO outbox (id, address, payload, created_at, attempts, available_at)
+         OVERRIDING SYSTEM VALUE
+         SELECT NULL, address, payload, created_at, attempts, available_at FROM outbox",
+        SqlState::NOT_NULL_VIOLATION,
     ),
     (
         "a second message of one id",
         "INSERT INTO outbox (id, address, payload, created_at, attempts, available_at)
+         OVERRIDING SYSTEM VALUE
          SELECT id, address, payload, created_at, attempts, available_at FROM outbox",
         SqlState::UNIQUE_VIOLATION,
     ),
@@ -470,7 +484,6 @@ const NOT_NULL_COLUMNS: &[(&str, &str)] = &[
     ("key_checks", "sensitive"),
     ("key_checks", "regular"),
     ("key_checks", "bidx"),
-    ("outbox", "id"),
     ("outbox", "address"),
     ("outbox", "payload"),
     ("outbox", "created_at"),
@@ -719,11 +732,8 @@ const MESSAGE_CHANGES: &[(&str, &str, Option<SqlState>)] = &[
         "UPDATE outbox SET created_at = created_at + INTERVAL '1 second'",
         Some(SqlState::CHECK_VIOLATION),
     ),
-    (
-        "a message's id",
-        "UPDATE outbox SET id = '01a1bb07-9a00-7e5f-8a6b-0000000000a2'",
-        Some(SqlState::CHECK_VIOLATION),
-    ),
+    // The sequence's next, the only id that an update may give it.
+    ("a message's id", "UPDATE outbox SET id = DEFAULT", Some(SqlState::CHECK_VIOLATION)),
     (
         "a try that no claim counts",
         "UPDATE outbox SET attempts = 1, last_error = 'refused'",

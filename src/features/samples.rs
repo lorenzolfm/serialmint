@@ -353,12 +353,13 @@ pub async fn archive(
 
 /// What [`create`] sends, in the write that stores the sample: the worked example of a message,
 /// which a copy keeps or deletes. Its handler stands in for a call outside, such as an email or a
-/// partner's webhook: it says that the sample was created, by its public id.
+/// webhook: it says that the sample was created, by its public id.
 ///
 /// It is [`Outside`], so it runs after the commit and outside any transaction, at least once: a pod
-/// that dies between the call and the message's delete leaves it to run again. A partner's call
-/// would send the message's id as its idempotency key, which repairs that window on the partner's
-/// side. Here a second line in the log is all that a second run makes.
+/// that dies between the call and the message's delete leaves it to run again. A real call would
+/// first find the sample by its public id, and return `Ok` where the sample says that it was made
+/// already, which repairs that window. Here a second line in the log is all that a second run
+/// makes.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Created {
     pub public_id: uuid::Uuid,

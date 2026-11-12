@@ -3,7 +3,8 @@
 //! and wakes nobody, a claim takes what is due under a token of its own that alone ends it, one
 //! whose claim expired passes to the next, a failure puts it back for its pause and the last try
 //! leaves it dead, and claims at once take disjoint messages. Each row is read back from outside
-//! `Db`. Last, the rules that are written twice, held to the table's: an address's, and an error's.
+//! `Db`. Then the rules that are written twice, held to the table's: an address's, and an error's.
+//! Last, the migration that numbered the messages already sent, and its down.sql.
 
 use std::{
     collections::BTreeSet,
@@ -127,7 +128,7 @@ impl Setup {
         let rows = self
             .client
             .query(
-                "SELECT id::text, address::text, payload::text, attempts::smallint,
+                "SELECT id, address::text, payload::text, attempts::smallint,
                    (EXTRACT(EPOCH FROM available_at) * 1000000)::bigint - $1, claim::text,
                    last_error::text, (EXTRACT(EPOCH FROM dead_at) * 1000000)::bigint - $1
                  FROM outbox ORDER BY id",
@@ -136,7 +137,7 @@ impl Setup {
             .await?;
         let row = |row: &tokio_postgres::Row| -> Result<Row, Failed> {
             Ok(Row {
-                id: uuid::Uuid::parse_str(row.get(0))?,
+                id: row.get(0),
                 address: row.get(1),
                 payload: serde_json::from_str(row.get(2))?,
                 attempts: row.get(3),
@@ -170,7 +171,7 @@ fn db_at(
 /// A message, as the table holds it: each time in microseconds after [`at`] 0.
 #[derive(Debug, Clone, PartialEq)]
 struct Row {
-    id: uuid::Uuid,
+    id: i64,
     address: String,
     payload: serde_json::Value,
     attempts: i16,
@@ -246,6 +247,37 @@ async fn a_message_sent_in_a_write_that_rolls_back_leaves_no_row_and_wakes_nobod
     assert_eq!(rows, expected);
 }
 
+/// Each send's id is greater than that of every send before it: of the same write, of a write that
+/// committed, and of one that rolled back, whose id is a gap that no row holds. So the rows read in
+/// the order that they were sent.
+#[tokio::test]
+async fn each_send_gives_an_id_greater_than_every_one_before_it() {
+    let setup = Setup::new().await.unwrap();
+    let payload = Payload::new(json!({"n": 1})).unwrap();
+
+    let first = setup.send(ADDRESS, json!(1)).await.unwrap();
+    let gap = AtomicI64::new(0);
+    let rolled_back = setup.db.write(async |conn| {
+        gap.store(*outbox::send(conn, ADDRESS, &payload).await?, Ordering::SeqCst);
+        Err::<(), _>(Error::RowCount { expected: 1..=1, found: db::Found::Exactly(0) })
+    });
+    assert!(rolled_back.await.is_err());
+    let gap = gap.into_inner();
+    let together = setup.db.write(async |conn| {
+        let second = outbox::send(conn, ADDRESS, &payload).await?;
+        let third = outbox::send(conn, OTHER, &payload).await?;
+        Ok((second, third))
+    });
+    let (second, third) = together.await.unwrap();
+    let fourth = setup.send(ADDRESS, json!(4)).await.unwrap();
+
+    assert!(*first < gap && gap < *second, "{first:?} {gap} {second:?}");
+    assert!(second < third && third < fourth, "{second:?} {third:?} {fourth:?}");
+    let rows = setup.rows().await.unwrap();
+    let ids: Vec<_> = rows.iter().map(|row| row.id).collect();
+    assert_eq!(ids, [*first, *second, *third, *fourth]);
+}
+
 /// Three commits wake a listener three times, unless it drains them: one wake-up, and the other
 /// two drained, and none after.
 #[tokio::test]
@@ -294,10 +326,12 @@ async fn a_message_sent_in_an_attempt_that_fails_to_serialize_is_one_row() {
     let mut listener = listening(&setup).await.unwrap();
     let payload = Payload::new(json!({"n": 1})).unwrap();
     let attempts = AtomicUsize::new(0);
+    let replaced = std::sync::Mutex::new(None);
 
     let sent = setup.db.write(async |conn| {
         let id = outbox::send(conn, ADDRESS, &payload).await?;
         if attempts.fetch_add(1, Ordering::SeqCst) == 0 {
+            *replaced.lock().unwrap() = Some(id);
             diesel::select(fail_with("40001")).load_one::<i32>(conn).await?;
         }
         Ok(id)
@@ -307,6 +341,8 @@ async fn a_message_sent_in_an_attempt_that_fails_to_serialize_is_one_row() {
     assert_eq!(attempts.into_inner(), 2);
     let rows = setup.rows().await.unwrap();
     assert_eq!(rows.iter().map(|row| row.id).collect::<Vec<_>>(), [*id]);
+    // The replaced attempt's id is a gap, before the retry's.
+    assert!(replaced.into_inner().unwrap().unwrap() < id);
     timeout(WAIT_MAX, listener.notified()).await.unwrap().unwrap();
     assert!(!notified_soon(&mut listener).await.unwrap());
 }
@@ -481,8 +517,8 @@ async fn a_last_try_past_what_a_claim_buries_is_never_claimed() {
     let setup = Setup::new().await.unwrap();
     // Due at the clock's 0, `at(0)`, so expired at 1.
     let expired = "INSERT INTO outbox (
-                     id, address, payload, created_at, attempts, available_at, claim
-                   ) SELECT uuidv7(), 'a-message', '{}', due, 12, due, uuidv7()
+                     address, payload, created_at, attempts, available_at, claim
+                   ) SELECT 'a-message', '{}', due, 12, due, uuidv7()
                    FROM generate_series(1, 5),
                      (SELECT TIMESTAMPTZ '2025-11-08 11:06:00+00') AS at(due)";
     setup.client.batch_execute(expired).await.unwrap();
@@ -512,8 +548,8 @@ async fn each_message_is_counted_in_its_state_by_the_addresses_handled() {
     let hold = claim.messages.iter().find(|message| message.id() == put_back).unwrap().hold();
     assert!(matches!(setup.fail(hold, "refused").await.unwrap(), PutBack::Retry { .. }));
     let dead = "INSERT INTO outbox (
-                  id, address, payload, created_at, attempts, available_at, last_error, dead_at
-                ) VALUES (uuidv7(), 'a-message', '{}', now(), 12, now(), 'refused', now())";
+                  address, payload, created_at, attempts, available_at, last_error, dead_at
+                ) VALUES ('a-message', '{}', now(), 12, now(), 'refused', now())";
     setup.client.batch_execute(dead).await.unwrap();
 
     let handled = setup.count(&[ADDRESS]).await.unwrap();
@@ -737,4 +773,66 @@ fn a_cut_error_is_one_that_the_domain_takes_and_is_the_text_where_it_takes_that(
         .unwrap();
 
     assert!(kept.get() > 0 && changed.get() > 0, "{} {}", kept.get(), changed.get());
+}
+
+/// The migration that gave each message a sequence's id, and its down.sql, on the database's own
+/// table, as `include_str!` takes them from where diesel does.
+const SERIAL_UP: &str =
+    include_str!("../../migrations/2026-11-12-150000-0000_outbox_incremental_id/up.sql");
+const SERIAL_DOWN: &str =
+    include_str!("../../migrations/2026-11-12-150000-0000_outbox_incremental_id/down.sql");
+
+/// Each message, as the table holds it, but for its id, in the order of its id.
+const ROWS_BUT_THE_ID: &str = "SELECT (to_jsonb(outbox) - 'id')::text FROM outbox ORDER BY id";
+
+/// On a table of uuids that holds messages already, sent in another order than their rows, two of
+/// them at one time, and of each state: the migration numbers them from 1, in the order that they
+/// were sent, by their time and then their uuid, each as it was, and the next send's id is past
+/// them. Its down.sql gives each a uuidv7 of its time again, each as it was.
+#[tokio::test]
+async fn the_migration_numbers_the_messages_already_sent_in_the_order_that_they_were_sent() {
+    let setup = Setup::new().await.unwrap();
+    setup.client.batch_execute(SERIAL_DOWN).await.unwrap();
+    let sent = "INSERT INTO outbox (
+                  id, address, payload, created_at, attempts, available_at, claim, last_error,
+                  dead_at
+                ) VALUES
+                  ('01a1bb07-9a00-7000-8000-000000000002', 'a-message', '{\"n\": 3}',
+                   '2026-11-08 12:00:01+00', 1, '2026-11-08 12:01:11+00',
+                   '01a1bb07-9a00-7000-8000-0000000000c1', NULL, NULL),
+                  ('01a1bb07-9a00-7000-8000-000000000001', 'a-message', '{\"n\": 2}',
+                   '2026-11-08 12:00:01+00', 0, '2026-11-08 12:00:01+00', NULL, NULL, NULL),
+                  ('01a1bb07-9a00-7000-8000-000000000003', 'another-message', '{\"n\": 4}',
+                   '2026-11-08 12:00:02+00', 2, '2026-11-08 12:00:06+00', NULL, 'refused', NULL),
+                  ('01a1bb07-9a00-7000-8000-000000000000', 'a-message', '{\"n\": 1}',
+                   '2026-11-08 12:00:00+00', 12, '2026-11-08 12:00:00+00', NULL, 'refused',
+                   '2026-11-08 12:30:00+00')";
+    setup.client.batch_execute(sent).await.unwrap();
+    let in_order = "SELECT (to_jsonb(outbox) - 'id')::text FROM outbox ORDER BY created_at, id";
+    let rows = |rows: Vec<tokio_postgres::Row>| -> Vec<serde_json::Value> {
+        rows.iter().map(|row| serde_json::from_str(row.get(0)).unwrap()).collect()
+    };
+    let before = rows(setup.client.query(in_order, &[]).await.unwrap());
+    let payloads: Vec<_> = before.iter().map(|row| row["payload"]["n"].clone()).collect();
+    assert_eq!(payloads, [json!(1), json!(2), json!(3), json!(4)]);
+
+    setup.client.batch_execute(SERIAL_UP).await.unwrap();
+    let ids = setup.client.query("SELECT id FROM outbox ORDER BY id", &[]).await.unwrap();
+    let ids: Vec<i64> = ids.iter().map(|row| row.get(0)).collect();
+    assert_eq!(ids, [1, 2, 3, 4]);
+    assert_eq!(rows(setup.client.query(ROWS_BUT_THE_ID, &[]).await.unwrap()), before);
+    let next = setup.send(ADDRESS, json!({"n": 5})).await.unwrap();
+    assert_eq!(*next, 5);
+
+    setup.client.batch_execute("DELETE FROM outbox WHERE id = 5").await.unwrap();
+    setup.client.batch_execute(SERIAL_DOWN).await.unwrap();
+    // By what each holds, as the two of one time have new uuids, in either order.
+    let by_payload = "SELECT (to_jsonb(outbox) - 'id')::text FROM outbox ORDER BY payload";
+    assert_eq!(rows(setup.client.query(by_payload, &[]).await.unwrap()), before);
+    // Within a second, as the clock that uuidv7 reads has moved on since the one that its shift
+    // was taken from.
+    let times = "SELECT count(*) FROM outbox
+                  WHERE uuid_extract_timestamp(id) - created_at
+                    BETWEEN INTERVAL '0' AND INTERVAL '1 second'";
+    assert_eq!(setup.client.query_one(times, &[]).await.unwrap().get::<_, i64>(0), 4);
 }

@@ -20,11 +20,13 @@
 //!   runs both again.
 //! - [`Outside`], which reaches outside, such as HTTP or email. It runs outside any transaction,
 //!   and a `db.write` then deletes the message. That is at least once: a pod that dies between the
-//!   call and the delete leaves the message to be claimed and run again. The handler gets the
-//!   message's [`MessageId`], the same each time, as the idempotency key that a partner repairs
-//!   that window with, and its doc says what repairs it.
+//!   call and the delete leaves the message to be claimed and run again. What repairs that window
+//!   is the feature's own row, which the message names: the handler reads it first, and returns
+//!   `Ok` where it says that the call was made already, as [`Outside`] says.
 //!
-//! No order is promised, between messages or within an address.
+//! Each handler gets the message's [`MessageId`], the same each time. [`send`] gives it back, and
+//! each is greater than that of every message sent before it, with gaps where a send rolled back.
+//! No order of handling is promised, between messages or within an address.
 //!
 //! # The worker
 //!
@@ -151,7 +153,9 @@ pub trait InDb: Message {
 
 /// A handler that reaches outside: it runs outside any transaction, and its message is deleted
 /// after. A pod that dies between the two leaves the message to run again, so it is handled at
-/// least once, and `id`, the same each time, is the key that makes the call idempotent.
+/// least once. So the feature's row that the message names says whether the call was made, which
+/// the handler reads before it, and returns `Ok` where it was: `id` is the same each time, and
+/// says which message it is, not whether its call was made.
 pub trait Outside: Message {
     fn handle(
         context: Context,
@@ -346,9 +350,9 @@ impl Outgoing {
     }
 }
 
-/// Sends `outgoing` as part of the transaction that `conn` is in, and gives back its id: it is due
-/// as the transaction commits, which wakes the workers, and gone if it rolls back. A write's, as a
-/// read has nothing to commit it with:
+/// Sends `outgoing` as part of the transaction that `conn` is in, and gives back its id, greater
+/// than that of every message sent before it. It is due as the transaction commits, which wakes the
+/// workers, and gone if it rolls back. A write's, as a read has nothing to commit it with:
 ///
 /// ```compile_fail,E0308
 /// use scaffold::outbox::{self, Outgoing};
