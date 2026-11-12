@@ -2,7 +2,7 @@
 {
   name = "schema";
   usage = "";
-  help = "regenerate db/src/schema.rs from the migrations alone, rewriting it only if it changed";
+  help = "regenerate database/src/schema.rs from the migrations, rewriting it only if it changed";
   tools = [
     (postgres.cluster { directory = ''"$THROWAWAY_POSTGRES"''; })
     pkgs.coreutils
@@ -27,7 +27,7 @@
 
     THROWAWAY_POSTGRES="$(mktemp -d)"
     export THROWAWAY_POSTGRES
-    candidate="$(mktemp db/src/.schema.rs.XXXXXX)"
+    candidate="$(mktemp database/src/.schema.rs.XXXXXX)"
 
     # Ignores signals, as one here would end this between stopping the cluster and removing it, and
     # leave its directory behind. `stop` has a limit, so this ends.
@@ -50,12 +50,12 @@
     diesel migration run > /dev/null
 
     diesel print-schema > "$candidate"
-    if cmp --silent "$candidate" db/src/schema.rs; then
-      echo "db/src/schema.rs is up to date"
+    if cmp --silent "$candidate" database/src/schema.rs; then
+      echo "database/src/schema.rs is up to date"
     else
       chmod 644 "$candidate"
-      mv "$candidate" db/src/schema.rs
-      echo "db/src/schema.rs changed"
+      mv "$candidate" database/src/schema.rs
+      echo "database/src/schema.rs changed"
     fi
   '';
 }

@@ -17,8 +17,8 @@
 //! caller destructures. A sample with no note stores `NULL`, and no ciphertext. A function takes
 //! [`Seal`] or [`Open`], and never sees a key.
 //!
-//! Beside it, [`create`] stores the secret's blind index, [`samples::SecretBidx`], which is the
-//! same each time for one secret in any case, where its ciphertext isn't. So [`find_by_secret`]
+//! Beside it, [`create`] stores the secret's blind index, [`samples::SecretBlindIndex`], which is
+//! the same each time for one secret in any case, where its ciphertext isn't. So [`find_by_secret`]
 //! finds a sample by its secret, and [`create`] refuses a second sample with the first's secret,
 //! as [`CreateOutcome::SecretTaken`]. A function takes [`Indexes`], and never sees the key that
 //! they hold.
@@ -33,11 +33,11 @@ use std::{
     time::Duration,
 };
 
-use bidx::Indexes;
-use db::{
-    Db, Page,
-    queries::samples::{self, Counts, NewSample, SecretBidx},
-    types::{Bidx, NonEmptyText, NonEmptyTextError, Uuidv7},
+use blind_index::Indexes;
+use database::{
+    Database, Page,
+    queries::samples::{self, Counts, NewSample, SecretBlindIndex},
+    types::{BlindIndex, NonEmptyText, NonEmptyTextError, Uuidv7},
 };
 use opentelemetry::{KeyValue, global};
 use seal::{Open, OpenError, Seal, SealError};
@@ -73,7 +73,7 @@ impl Sample {
             created_at,
             archived_at,
             secret: _,
-            secret_bidx: _,
+            secret_blind_index: _,
             note: _,
             values,
         } = stored;
@@ -91,7 +91,9 @@ impl Sample {
             cipher.open(&(&stored.secret, &stored.note)).map_err(Error::Open)?;
         let secret = NonEmptyText::try_from(secret).map_err(Error::NotText)?;
         let note = note.map(NonEmptyText::try_from).transpose().map_err(Error::NotText)?;
-        if Bidx::from(&SecretBidx::generate(indexes, &secret)) != stored.secret_bidx {
+        if BlindIndex::from(&SecretBlindIndex::generate(indexes, &secret))
+            != stored.secret_blind_index
+        {
             return Err(Error::TagNotSecret);
         }
         Ok(Self::of(stored, secret, note))
@@ -102,33 +104,33 @@ impl Sample {
 /// the server's failure and nothing the client can change.
 #[derive(Debug)]
 pub enum Error {
-    Db(db::Error),
+    Database(database::Error),
     /// The secret or the note wasn't sealed, as the OS gave no nonce.
     Seal(SealError),
     /// A stored secret or note didn't open: its row was changed, or a key that isn't this one
     /// sealed it. One that fails fails the read, whichever. One of a class that isn't its column's
-    /// fails to decode, as [`Error::Db`].
+    /// fails to decode, as [`Error::Database`].
     Open(OpenError),
     /// A stored secret or note opened to text that [`create`] doesn't seal, one with a NUL.
     NotText(NonEmptyTextError),
     /// A stored secret opened, and the tag beside it isn't its tag: the row was written by
-    /// something other than [`create`], such as a hand's `INSERT`, or under another `BIDX_KEY`, or
-    /// before the index's normalization changed, as a toolchain of another Unicode version changes
-    /// it. Such a row is found by no secret, and doesn't refuse a second sample with its own. It
-    /// holds neither the secret nor the tag, as it is logged.
+    /// something other than [`create`], such as a hand's `INSERT`, or under another
+    /// `BLIND_INDEX_KEY`, or before the index's normalization changed, as a toolchain of another
+    /// Unicode version changes it. Such a row is found by no secret, and doesn't refuse a second
+    /// sample with its own. It holds neither the secret nor the tag, as it is logged.
     TagNotSecret,
 }
 
-impl From<db::Error> for Error {
-    fn from(error: db::Error) -> Self {
-        Self::Db(error)
+impl From<database::Error> for Error {
+    fn from(error: database::Error) -> Self {
+        Self::Database(error)
     }
 }
 
 impl fmt::Display for Error {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Db(error) => error.fmt(formatter),
+            Self::Database(error) => error.fmt(formatter),
             Self::Seal(error) => {
                 write!(formatter, "a sample's secret or note didn't seal: {error}")
             },
@@ -139,7 +141,7 @@ impl fmt::Display for Error {
                 write!(formatter, "a sample's secret or note opened to text that {error}")
             },
             Self::TagNotSecret => {
-                formatter.write_str("a sample's secret_bidx isn't the tag of its secret")
+                formatter.write_str("a sample's secret_blind_index isn't the tag of its secret")
             },
         }
     }
@@ -168,7 +170,7 @@ pub enum CreateOutcome<S = Sample> {
 /// client that sends a taken secret is refused, and no statement fails. Two at once that both read
 /// no sample can't both write one: the second fails to serialize, and runs again from its read.
 pub async fn create(
-    db: &Db,
+    database: &Database,
     cipher: &impl Seal,
     indexes: &Indexes,
     sample: NewSample,
@@ -177,10 +179,10 @@ pub async fn create(
 ) -> Result<CreateOutcome, Error> {
     // Each of the class that `samples::create` takes for its column, which the types say.
     let (sealed, sealed_note) = cipher.seal(&(&*secret, note.as_deref())).map_err(Error::Seal)?;
-    let tag = SecretBidx::generate(indexes, &secret);
-    let outcome = db.write(async move |conn| {
+    let tag = SecretBlindIndex::generate(indexes, &secret);
+    let outcome = database.write(async move |connection| {
         // Reads.
-        let taken = samples::exists_by_secret_bidx(conn, &tag).await?;
+        let taken = samples::exists_by_secret_blind_index(connection, &tag).await?;
 
         // Refusal gates, before the first write.
         if taken {
@@ -188,11 +190,12 @@ pub async fn create(
         }
 
         // Writes.
-        let stored = samples::create(conn, &sample, &sealed, sealed_note.as_ref(), &tag).await?;
+        let stored =
+            samples::create(connection, &sample, &sealed, sealed_note.as_ref(), &tag).await?;
         // Its public id is made in the transaction, so the message is too.
         let created = Outgoing::new(&Created { public_id: *stored.public_id });
         let created = created.unwrap_or_else(|error| unreachable!("a uuid is JSON: {error}"));
-        outbox::send(conn, &created).await?;
+        outbox::send(connection, &created).await?;
 
         // Success.
         Ok(CreateOutcome::Created(stored))
@@ -209,13 +212,14 @@ pub async fn create(
 
 /// The sample that `public_id` names, archived or not, or `None` where there is none.
 pub async fn get(
-    db: &Db,
+    database: &Database,
     cipher: &impl Open,
     indexes: &Indexes,
     public_id: Uuidv7,
 ) -> Result<Option<Sample>, Error> {
-    let stored =
-        db.read(async move |conn| samples::find_by_public_id(conn, public_id).await).await?;
+    let stored = database
+        .read(async move |connection| samples::find_by_public_id(connection, public_id).await)
+        .await?;
     stored.map(|stored| Sample::opened(cipher, indexes, stored)).transpose()
 }
 
@@ -227,13 +231,15 @@ pub async fn get(
 /// the row opens to, or the read fails with [`Error::TagNotSecret`]. So the secret given back is
 /// `secret` in some case, and a row whose secret is another's is never given back as `secret`'s.
 pub async fn find_by_secret(
-    db: &Db,
+    database: &Database,
     cipher: &impl Open,
     indexes: &Indexes,
     secret: &NonEmptyText,
 ) -> Result<Option<Sample>, Error> {
-    let tag = SecretBidx::generate(indexes, secret);
-    let stored = db.read(async move |conn| samples::find_by_secret_bidx(conn, &tag).await).await?;
+    let tag = SecretBlindIndex::generate(indexes, secret);
+    let stored = database
+        .read(async move |connection| samples::find_by_secret_blind_index(connection, &tag).await)
+        .await?;
     stored.map(|stored| Sample::opened(cipher, indexes, stored)).transpose()
 }
 
@@ -283,17 +289,18 @@ impl TryFrom<u32> for PageSize {
 
 /// Up to `size` samples, archived ones too, in the order of their public ids, after `after` or
 /// from the first. A page whose `more_after` is a sample has a next one, which starts after that
-/// sample's public id. `db`'s own page, so that where the next starts is its last sample and can't
-/// be another, nor be there with no samples.
+/// sample's public id. `database`'s own page, so that where the next starts is its last sample and
+/// can't be another, nor be there with no samples.
 pub async fn list(
-    db: &Db,
+    database: &Database,
     cipher: &impl Open,
     indexes: &Indexes,
     after: Option<Uuidv7>,
     size: PageSize,
 ) -> Result<Page<Sample>, Error> {
     let size = NonZeroU16::from(size.0);
-    let page = db.read(async move |conn| samples::list_after_public_id(conn, after, size).await);
+    let page = database
+        .read(async move |connection| samples::list_after_public_id(connection, after, size).await);
     page.await?.try_map(|stored| Sample::opened(cipher, indexes, stored))
 }
 
@@ -313,18 +320,18 @@ pub enum ArchiveOutcome<S = Sample> {
 /// Archives the sample that `public_id` names, at the transaction's time, unless it is archived
 /// already.
 ///
-/// The secret is opened once the archive has committed, as a closure that `Db::write` runs holds no
-/// borrow, and so no cipher. A secret that doesn't open, or whose tag isn't the row's, fails the
-/// call, and leaves the sample archived.
+/// The secret is opened once the archive has committed, as a closure that `Database::write` runs
+/// holds no borrow, and so no cipher. A secret that doesn't open, or whose tag isn't the row's,
+/// fails the call, and leaves the sample archived.
 pub async fn archive(
-    db: &Db,
+    database: &Database,
     cipher: &impl Open,
     indexes: &Indexes,
     public_id: Uuidv7,
 ) -> Result<ArchiveOutcome, Error> {
-    let outcome = db.write(async move |conn| {
+    let outcome = database.write(async move |connection| {
         // Reads.
-        let target = samples::find_archive_target_by_public_id(conn, public_id).await?;
+        let target = samples::find_archive_target_by_public_id(connection, public_id).await?;
 
         // Refusal gates, before the first write.
         let Some(target) = target else {
@@ -335,7 +342,7 @@ pub async fn archive(
         }
 
         // Writes.
-        let sample = samples::archive_by_id(conn, target.id).await?;
+        let sample = samples::archive_by_id(connection, target.id).await?;
         // The id that the target held is the row that `public_id` names.
         assert_eq!(sample.public_id, public_id);
 
@@ -400,7 +407,7 @@ pub const PURGE_ARCHIVED: Cron = Cron::new(
     Duration::from_secs(60),
     |context, stop| {
         Box::pin(async move {
-            let batch = || purge_archived(&context.db);
+            let batch = || purge_archived(&context.database);
             let (rows_max, batches_max) = (PURGE_BATCH_ROWS_MAX, PURGE_BATCHES_MAX);
             let deleted = cron::delete_in_batches(&stop, rows_max, batches_max, batch).await?;
             tracing::info!(purged = deleted.rows, "purged the samples archived long ago");
@@ -412,12 +419,13 @@ pub const PURGE_ARCHIVED: Cron = Cron::new(
 /// Deletes the samples archived longest ago, more than [`ARCHIVED_FOR`] before the transaction's
 /// time, [`PURGE_BATCH_ROWS_MAX`] at most, and gives back how many. A sample that isn't archived
 /// stays, however old.
-pub async fn purge_archived(db: &Db) -> Result<usize, db::Error> {
-    db.write(async |conn| {
-        let before = conn.now().get() - ARCHIVED_FOR;
-        samples::delete_archived_before(conn, before, PURGE_BATCH_ROWS_MAX).await
-    })
-    .await
+pub async fn purge_archived(database: &Database) -> Result<usize, database::Error> {
+    database
+        .write(async |connection| {
+            let before = connection.now().get() - ARCHIVED_FOR;
+            samples::delete_archived_before(connection, before, PURGE_BATCH_ROWS_MAX).await
+        })
+        .await
 }
 
 /// Records how many samples there are in each state, as the gauge `scaffold.samples` by
@@ -426,16 +434,17 @@ pub async fn purge_archived(db: &Db) -> Result<usize, db::Error> {
 /// each process that recorded it would export a series of its own, and a sum over them would count
 /// each sample once for each. A count that fails is logged, and the gauge keeps the last one until
 /// the next, and one in flight at the stop is dropped, as it only reads.
-pub async fn gauge(db: Db, stop: Stop) {
+pub async fn gauge(database: Database, stop: Stop) {
     let gauge = global::meter(env!("CARGO_PKG_NAME"))
         .u64_gauge("scaffold.samples")
         .with_unit("{sample}")
         .with_description("The samples that the database holds, by state, from the leader alone")
         .build();
     loop {
+        let read = database.read(async |connection| samples::count_by_state(connection).await);
         let counted = tokio::select! {
             () = stop.closed() => return,
-            counted = db.read(async |conn| samples::count_by_state(conn).await) => counted,
+            counted = read => counted,
         };
         match counted {
             Ok(Counts { active, archived }) => {
@@ -462,13 +471,14 @@ mod tests {
         time::Duration,
     };
 
-    use db::{
-        Db, WaitTimeout,
+    use database::{
+        Database, WaitTimeout,
         queries::samples::NewSample,
-        testing::Database,
+        testing::TestDatabase,
         types::{
-            NonEmptyBytea, NonEmptyText, NonNegBigint, NonNegInt, NonNegSmallint, PosBigint,
-            PosInt, PosSmallint, Tautology, Uuidv7,
+            NonEmptyBytea, NonEmptyText, NonNegativeBigint, NonNegativeInteger,
+            NonNegativeSmallint, PositiveBigint, PositiveInteger, PositiveSmallint, Tautology,
+            Uuidv7,
         },
     };
     use time::OffsetDateTime;
@@ -487,28 +497,28 @@ mod tests {
     // for its secret, so that samples of two texts hold two secrets, and with no note, but where a
     // test gives one.
 
-    async fn create(db: &Db, sample: NewSample) -> Result<Sample, Error> {
+    async fn create(database: &Database, sample: NewSample) -> Result<Sample, Error> {
         let secret = sample.non_empty_text.clone();
-        create_with_secret(db, sample, &secret).await.map(created)
+        create_with_secret(database, sample, &secret).await.map(created)
     }
 
     async fn create_with_secret(
-        db: &Db,
+        database: &Database,
         sample: NewSample,
         secret: &str,
     ) -> Result<CreateOutcome, Error> {
-        create_with_note(db, sample, secret, None).await
+        create_with_note(database, sample, secret, None).await
     }
 
     async fn create_with_note(
-        db: &Db,
+        database: &Database,
         sample: NewSample,
         secret: &str,
         note: Option<&str>,
     ) -> Result<CreateOutcome, Error> {
-        let (cipher, indexes) = (seal::testing::cipher(), bidx::testing::indexes());
+        let (cipher, indexes) = (seal::testing::cipher(), blind_index::testing::indexes());
         let note = note.map(self::secret);
-        super::create(db, &cipher, &indexes, sample, self::secret(secret), note).await
+        super::create(database, &cipher, &indexes, sample, self::secret(secret), note).await
     }
 
     /// The sample that `outcome` stored, in a test that expects one.
@@ -519,51 +529,56 @@ mod tests {
         sample
     }
 
-    async fn find_by_secret(db: &Db, secret: &str) -> Result<Option<Sample>, Error> {
-        let (cipher, indexes) = (seal::testing::cipher(), bidx::testing::indexes());
-        super::find_by_secret(db, &cipher, &indexes, &self::secret(secret)).await
+    async fn find_by_secret(database: &Database, secret: &str) -> Result<Option<Sample>, Error> {
+        let (cipher, indexes) = (seal::testing::cipher(), blind_index::testing::indexes());
+        super::find_by_secret(database, &cipher, &indexes, &self::secret(secret)).await
     }
 
-    async fn get(db: &Db, public_id: Uuidv7) -> Result<Option<Sample>, Error> {
-        let (cipher, indexes) = (seal::testing::cipher(), bidx::testing::indexes());
-        super::get(db, &cipher, &indexes, public_id).await
+    async fn get(database: &Database, public_id: Uuidv7) -> Result<Option<Sample>, Error> {
+        let (cipher, indexes) = (seal::testing::cipher(), blind_index::testing::indexes());
+        super::get(database, &cipher, &indexes, public_id).await
     }
 
     async fn list(
-        db: &Db,
+        database: &Database,
         after: Option<Uuidv7>,
         size: PageSize,
-    ) -> Result<db::Page<Sample>, Error> {
-        let (cipher, indexes) = (seal::testing::cipher(), bidx::testing::indexes());
-        super::list(db, &cipher, &indexes, after, size).await
+    ) -> Result<database::Page<Sample>, Error> {
+        let (cipher, indexes) = (seal::testing::cipher(), blind_index::testing::indexes());
+        super::list(database, &cipher, &indexes, after, size).await
     }
 
-    async fn archive(db: &Db, public_id: Uuidv7) -> Result<ArchiveOutcome, Error> {
-        let (cipher, indexes) = (seal::testing::cipher(), bidx::testing::indexes());
-        super::archive(db, &cipher, &indexes, public_id).await
+    async fn archive(database: &Database, public_id: Uuidv7) -> Result<ArchiveOutcome, Error> {
+        let (cipher, indexes) = (seal::testing::cipher(), blind_index::testing::indexes());
+        super::archive(database, &cipher, &indexes, public_id).await
     }
 
     /// Far more than any test here waits for a connection.
     const CONNECTION_WAIT_MAX: WaitTimeout = WaitTimeout::new(Duration::from_secs(10)).unwrap();
 
     /// The first time of the clock, in 2026, with microseconds, which a `timestamptz` keeps.
-    const START_MICROS: i64 = 1_762_600_000_123_456;
+    const START_MICROSECONDS: i64 = 1_762_600_000_123_456;
 
     /// The time of the clock's `read`th read: a second further on at each.
     fn at(read: i64) -> OffsetDateTime {
-        let micros = i128::from(START_MICROS + read * 1_000_000);
-        OffsetDateTime::from_unix_timestamp_nanos(micros * 1_000).unwrap()
+        let microseconds = i128::from(START_MICROSECONDS + read * 1_000_000);
+        OffsetDateTime::from_unix_timestamp_nanos(microseconds * 1_000).unwrap()
     }
 
     /// A database of the test's own, on `connections` connections, whose clock reads [`at`] of
     /// each read in turn, one for each attempt at a transaction.
-    async fn setup(connections: usize) -> (Database, Db) {
-        let database = db::testing::database().await;
+    async fn setup(connections: usize) -> (TestDatabase, Database) {
+        let test_database = database::testing::test_database().await;
         let reads = AtomicI64::new(0);
         let clock = Arc::new(move || at(reads.fetch_add(1, Ordering::SeqCst)));
         let connections = NonZeroUsize::new(connections).unwrap();
-        let db = Db::build_with_clock(database.url(), connections, CONNECTION_WAIT_MAX, clock);
-        (database, db.unwrap())
+        let database = Database::build_with_clock(
+            test_database.url(),
+            connections,
+            CONNECTION_WAIT_MAX,
+            clock,
+        );
+        (test_database, database.unwrap())
     }
 
     /// A sample whose text is `text`, and whose other values are each the least its rule takes.
@@ -572,12 +587,12 @@ mod tests {
         NewSample {
             non_empty_text: NonEmptyText::try_from(text.to_owned()).unwrap(),
             non_empty_bytea: NonEmptyBytea::try_from(vec![0]).unwrap(),
-            pos_smallint: PosSmallint::try_from(1).unwrap(),
-            pos_int: PosInt::try_from(1).unwrap(),
-            pos_bigint: PosBigint::try_from(1).unwrap(),
-            non_neg_smallint: NonNegSmallint::try_from(0).unwrap(),
-            non_neg_int: NonNegInt::try_from(0).unwrap(),
-            non_neg_bigint: NonNegBigint::try_from(0).unwrap(),
+            positive_smallint: PositiveSmallint::try_from(1).unwrap(),
+            positive_integer: PositiveInteger::try_from(1).unwrap(),
+            positive_bigint: PositiveBigint::try_from(1).unwrap(),
+            non_negative_smallint: NonNegativeSmallint::try_from(0).unwrap(),
+            non_negative_integer: NonNegativeInteger::try_from(0).unwrap(),
+            non_negative_bigint: NonNegativeBigint::try_from(0).unwrap(),
             tautology: Tautology,
             uuidv7: Uuidv7::try_from(v7).unwrap(),
         }
@@ -585,9 +600,9 @@ mod tests {
 
     #[tokio::test]
     async fn creates_a_sample_at_the_transaction_s_time_and_gets_it_by_its_public_id() {
-        let (_database, db) = setup(1).await;
+        let (_test_database, database) = setup(1).await;
 
-        let created = create(&db, sample("a sample")).await.unwrap();
+        let created = create(&database, sample("a sample")).await.unwrap();
 
         assert_eq!(
             (created.values.clone(), created.secret.clone(), created.note.clone()),
@@ -595,24 +610,26 @@ mod tests {
         );
         assert_eq!((created.created_at, created.archived_at), (at(0), None));
         // The public id starts with the same time, to the millisecond.
-        let (seconds, nanos) = created.public_id.get_timestamp().unwrap().to_unix();
-        let millis = i64::try_from(seconds).unwrap() * 1_000 + i64::from(nanos / 1_000_000);
-        assert_eq!(millis, START_MICROS / 1_000);
-        assert_eq!(get(&db, created.public_id).await.unwrap(), Some(created));
+        let (seconds, nanoseconds) = created.public_id.get_timestamp().unwrap().to_unix();
+        let milliseconds =
+            i64::try_from(seconds).unwrap() * 1_000 + i64::from(nanoseconds / 1_000_000);
+        assert_eq!(milliseconds, START_MICROSECONDS / 1_000);
+        assert_eq!(get(&database, created.public_id).await.unwrap(), Some(created));
     }
 
     /// Neither a read nor an archive finds a sample that isn't there, and the archive writes none.
     #[tokio::test]
     async fn a_public_id_of_no_sample_is_found_by_neither_get_nor_archive() {
-        let (database, db) = setup(1).await;
-        let other = create(&db, sample("another")).await.unwrap();
+        let (test_database, database) = setup(1).await;
+        let other = create(&database, sample("another")).await.unwrap();
         let none = uuid::Uuid::from_u128(0x0190_0000_0000_7000_8000_0000_0000_0001);
         let none = Uuidv7::try_from(none).unwrap();
 
-        assert_eq!(get(&db, none).await.unwrap(), None);
-        assert_eq!(archive(&db, none).await.unwrap(), ArchiveOutcome::NotFound);
-        assert_eq!(get(&db, other.public_id).await.unwrap(), Some(other));
-        let (client, connection) = tokio_postgres::connect(database.url(), NoTls).await.unwrap();
+        assert_eq!(get(&database, none).await.unwrap(), None);
+        assert_eq!(archive(&database, none).await.unwrap(), ArchiveOutcome::NotFound);
+        assert_eq!(get(&database, other.public_id).await.unwrap(), Some(other));
+        let (client, connection) =
+            tokio_postgres::connect(test_database.url(), NoTls).await.unwrap();
         tokio::spawn(connection);
         let rows: i64 = client.query_one("SELECT count(*) FROM samples", &[]).await.unwrap().get(0);
         assert_eq!(rows, 1);
@@ -623,34 +640,40 @@ mod tests {
     /// that set the same time would also change.
     #[tokio::test]
     async fn archives_a_sample_once_and_refuses_the_second_writing_nothing() {
-        let (database, db) = setup(1).await;
-        let (client, connection) = tokio_postgres::connect(database.url(), NoTls).await.unwrap();
+        let (test_database, database) = setup(1).await;
+        let (client, connection) =
+            tokio_postgres::connect(test_database.url(), NoTls).await.unwrap();
         tokio::spawn(connection);
         let written = async || {
             let select = "SELECT xmin::text FROM samples";
             client.query_one(select, &[]).await.unwrap().get::<_, String>(0)
         };
-        let created = create(&db, sample("a sample")).await.unwrap();
+        let created = create(&database, sample("a sample")).await.unwrap();
 
-        let archived = archive(&db, created.public_id).await.unwrap();
+        let archived = archive(&database, created.public_id).await.unwrap();
         let expected = Sample { archived_at: Some(at(1)), ..created.clone() };
         assert_eq!(archived, ArchiveOutcome::Archived(expected.clone()));
         let written_by_archive = written().await;
 
-        assert_eq!(archive(&db, created.public_id).await.unwrap(), ArchiveOutcome::AlreadyArchived);
+        assert_eq!(
+            archive(&database, created.public_id).await.unwrap(),
+            ArchiveOutcome::AlreadyArchived
+        );
         assert_eq!(written().await, written_by_archive);
-        assert_eq!(get(&db, created.public_id).await.unwrap(), Some(expected));
+        assert_eq!(get(&database, created.public_id).await.unwrap(), Some(expected));
     }
 
     /// Two at once, each on a connection of its own, archive it once, whichever way they
     /// interleave. The one that loses fails to serialize, runs again from its read, and is refused.
     #[tokio::test]
     async fn two_archives_at_once_archive_the_sample_once() {
-        let (_database, db) = setup(2).await;
-        let created = create(&db, sample("a sample")).await.unwrap();
+        let (_test_database, database) = setup(2).await;
+        let created = create(&database, sample("a sample")).await.unwrap();
 
-        let (first, second) =
-            tokio::join!(archive(&db, created.public_id), archive(&db, created.public_id));
+        let (first, second) = tokio::join!(
+            archive(&database, created.public_id),
+            archive(&database, created.public_id)
+        );
 
         let mut outcomes = [first.unwrap(), second.unwrap()];
         outcomes.sort_by_key(|outcome| matches!(outcome, ArchiveOutcome::AlreadyArchived));
@@ -658,7 +681,7 @@ mod tests {
         else {
             panic!("{outcomes:?}");
         };
-        assert_eq!(get(&db, created.public_id).await.unwrap().as_ref(), Some(archived));
+        assert_eq!(get(&database, created.public_id).await.unwrap().as_ref(), Some(archived));
     }
 
     /// From 1 to 100, and nothing that a `u8` would wrap into that, as 257 would to 1.
@@ -679,12 +702,13 @@ mod tests {
     /// ends with exactly the samples left says so, and has no next one.
     #[tokio::test]
     async fn lists_every_sample_once_in_pages_in_the_order_of_their_public_ids() {
-        let (_database, db) = setup(1).await;
+        let (_test_database, database) = setup(1).await;
         let mut created = Vec::new();
         for text in ["a", "b", "c", "d", "e"] {
-            created.push(create(&db, sample(text)).await.unwrap());
+            created.push(create(&database, sample(text)).await.unwrap());
         }
-        let ArchiveOutcome::Archived(archived) = archive(&db, created[2].public_id).await.unwrap()
+        let ArchiveOutcome::Archived(archived) =
+            archive(&database, created[2].public_id).await.unwrap()
         else {
             panic!("not archived");
         };
@@ -698,7 +722,7 @@ mod tests {
             (samples.to_vec(), next_after.map(|sample| sample.public_id))
         };
         let list = async |after, size| {
-            let page = list(&db, after, PageSize::try_from(size).unwrap()).await.unwrap();
+            let page = list(&database, after, PageSize::try_from(size).unwrap()).await.unwrap();
             let next_after = page.more_after().map(|last| last.public_id);
             (page.into_rows(), next_after)
         };
@@ -726,14 +750,16 @@ mod tests {
     async fn a_secret_reads_back_as_written_and_is_stored_sealed() {
         use seal::Open;
 
-        let (database, db) = setup(1).await;
-        let created = created(create_with_secret(&db, sample("a"), "São Paulo, 1").await.unwrap());
+        let (test_database, database) = setup(1).await;
+        let created =
+            created(create_with_secret(&database, sample("a"), "São Paulo, 1").await.unwrap());
         assert_eq!(&*created.secret, "São Paulo, 1");
-        let got = get(&db, created.public_id).await.unwrap().unwrap();
-        let listed = list(&db, None, PageSize::MAX).await.unwrap().into_rows();
+        let got = get(&database, created.public_id).await.unwrap().unwrap();
+        let listed = list(&database, None, PageSize::MAX).await.unwrap().into_rows();
         assert_eq!((&got, listed.as_slice()), (&created, std::slice::from_ref(&created)));
 
-        let (client, connection) = tokio_postgres::connect(database.url(), NoTls).await.unwrap();
+        let (client, connection) =
+            tokio_postgres::connect(test_database.url(), NoTls).await.unwrap();
         tokio::spawn(connection);
         let select = "SELECT secret::bytea, to_jsonb(samples)::text FROM samples";
         let row = client.query_one(select, &[]).await.unwrap();
@@ -743,11 +769,12 @@ mod tests {
         assert!(!row.contains("São Paulo"), "{row}");
         assert_eq!(sealed[..2], [0x00, 0x01]);
         let opened = seal::testing::cipher()
-            .open::<db::queries::samples::SecretClass, String, _>(sealed.as_slice());
+            .open::<database::queries::samples::SecretClass, String, _>(sealed.as_slice());
         let opened = opened.unwrap();
         assert_eq!(opened, "São Paulo, 1");
 
-        let ArchiveOutcome::Archived(archived) = archive(&db, created.public_id).await.unwrap()
+        let ArchiveOutcome::Archived(archived) =
+            archive(&database, created.public_id).await.unwrap()
         else {
             panic!("not archived");
         };
@@ -758,23 +785,25 @@ mod tests {
     /// it was stored. A secret that differs by more than case finds none, as does one of no sample.
     #[tokio::test]
     async fn finds_a_sample_by_its_secret_in_any_case() {
-        let (_database, db) = setup(1).await;
-        let created = created(create_with_secret(&db, sample("a"), "São Paulo, 1").await.unwrap());
-        let other = create(&db, sample("Recife")).await.unwrap();
+        let (_test_database, database) = setup(1).await;
+        let created =
+            created(create_with_secret(&database, sample("a"), "São Paulo, 1").await.unwrap());
+        let other = create(&database, sample("Recife")).await.unwrap();
 
         for spelling in ["São Paulo, 1", "SÃO PAULO, 1", "são paulo, 1"] {
-            let found = find_by_secret(&db, spelling).await.unwrap();
+            let found = find_by_secret(&database, spelling).await.unwrap();
             assert_eq!(found.as_ref(), Some(&created), "{spelling}");
         }
-        assert_eq!(find_by_secret(&db, "RECIFE").await.unwrap(), Some(other));
+        assert_eq!(find_by_secret(&database, "RECIFE").await.unwrap(), Some(other));
         for none in ["São Paulo", "Sao Paulo, 1", "Rio"] {
-            assert_eq!(find_by_secret(&db, none).await.unwrap(), None, "{none}");
+            assert_eq!(find_by_secret(&database, none).await.unwrap(), None, "{none}");
         }
-        let ArchiveOutcome::Archived(archived) = archive(&db, created.public_id).await.unwrap()
+        let ArchiveOutcome::Archived(archived) =
+            archive(&database, created.public_id).await.unwrap()
         else {
             panic!("not archived");
         };
-        assert_eq!(find_by_secret(&db, "são paulo, 1").await.unwrap(), Some(archived));
+        assert_eq!(find_by_secret(&database, "são paulo, 1").await.unwrap(), Some(archived));
     }
 
     /// A second sample with the first's secret, in any case, is refused, and writes nothing: the
@@ -782,26 +811,27 @@ mod tests {
     /// archived sample keeps its secret, so it refuses a second too.
     #[tokio::test]
     async fn refuses_a_second_sample_with_the_first_s_secret_writing_nothing() {
-        let (database, db) = setup(1).await;
+        let (test_database, database) = setup(1).await;
         let first =
-            created(create_with_secret(&db, sample("first"), "São Paulo, 1").await.unwrap());
+            created(create_with_secret(&database, sample("first"), "São Paulo, 1").await.unwrap());
 
         for spelling in ["São Paulo, 1", "SÃO PAULO, 1"] {
-            let outcome = create_with_secret(&db, sample("second"), spelling).await.unwrap();
+            let outcome = create_with_secret(&database, sample("second"), spelling).await.unwrap();
             assert_eq!(outcome, CreateOutcome::SecretTaken, "{spelling}");
         }
-        let (client, connection) = tokio_postgres::connect(database.url(), NoTls).await.unwrap();
+        let (client, connection) =
+            tokio_postgres::connect(test_database.url(), NoTls).await.unwrap();
         tokio::spawn(connection);
         let count = "SELECT count(*) FROM samples";
         assert_eq!(client.query_one(count, &[]).await.unwrap().get::<_, i64>(0), 1);
-        let listed = list(&db, None, PageSize::MAX).await.unwrap().into_rows();
+        let listed = list(&database, None, PageSize::MAX).await.unwrap().into_rows();
         assert_eq!(listed, std::slice::from_ref(&first));
 
-        let other = create_with_secret(&db, sample("other"), "São Paulo, 2").await.unwrap();
+        let other = create_with_secret(&database, sample("other"), "São Paulo, 2").await.unwrap();
         let other = created(other);
         assert_eq!(&*other.secret, "São Paulo, 2");
-        archive(&db, first.public_id).await.unwrap();
-        let outcome = create_with_secret(&db, sample("third"), "são paulo, 1").await.unwrap();
+        archive(&database, first.public_id).await.unwrap();
+        let outcome = create_with_secret(&database, sample("third"), "são paulo, 1").await.unwrap();
         assert_eq!(outcome, CreateOutcome::SecretTaken);
     }
 
@@ -810,11 +840,11 @@ mod tests {
     /// to serialize, and not on the unique index: it runs again from its read, and is refused.
     #[tokio::test]
     async fn two_creates_of_one_secret_at_once_store_one_sample() {
-        let (_database, db) = setup(2).await;
+        let (_test_database, database) = setup(2).await;
 
         let (first, second) = tokio::join!(
-            create_with_secret(&db, sample("first"), "São Paulo, 1"),
-            create_with_secret(&db, sample("second"), "SÃO PAULO, 1"),
+            create_with_secret(&database, sample("first"), "São Paulo, 1"),
+            create_with_secret(&database, sample("second"), "SÃO PAULO, 1"),
         );
 
         let mut outcomes = [first.unwrap(), second.unwrap()];
@@ -822,7 +852,7 @@ mod tests {
         let [CreateOutcome::Created(stored), CreateOutcome::SecretTaken] = &outcomes else {
             panic!("{outcomes:?}");
         };
-        let listed = list(&db, None, PageSize::MAX).await.unwrap().into_rows();
+        let listed = list(&database, None, PageSize::MAX).await.unwrap().into_rows();
         assert_eq!(listed, std::slice::from_ref(stored));
     }
 
@@ -836,12 +866,12 @@ mod tests {
 
     /// Each read that opens a sample's secret fails it, where the tag beside it isn't its tag, and
     /// no archive leaves it unarchived. So the error is the server's, to each read.
-    async fn assert_tag_not_secret(db: &Db, public_id: Uuidv7, secret: &str) {
-        tag_not_secret("get", get(db, public_id).await);
-        tag_not_secret("find", find_by_secret(db, secret).await);
-        tag_not_secret("list", list(db, None, PageSize::MAX).await);
-        tag_not_secret("archive", archive(db, public_id).await);
-        assert_eq!(archive(db, public_id).await.unwrap(), ArchiveOutcome::AlreadyArchived);
+    async fn assert_tag_not_secret(database: &Database, public_id: Uuidv7, secret: &str) {
+        tag_not_secret("get", get(database, public_id).await);
+        tag_not_secret("find", find_by_secret(database, secret).await);
+        tag_not_secret("list", list(database, None, PageSize::MAX).await);
+        tag_not_secret("archive", archive(database, public_id).await);
+        assert_eq!(archive(database, public_id).await.unwrap(), ArchiveOutcome::AlreadyArchived);
     }
 
     /// A row whose tag isn't its secret's is a sample of someone else's, which no read gives back:
@@ -850,10 +880,11 @@ mod tests {
     /// its row, so only the tag tells, and the error says so and holds neither secret.
     #[tokio::test]
     async fn a_row_whose_tag_isnt_its_secret_s_fails_each_read_naming_neither() {
-        let (database, db) = setup(1).await;
-        let first = create_with_secret(&db, sample("first"), "São Paulo, 1").await.unwrap();
-        let second = create_with_secret(&db, sample("second"), "Recife, 2").await.unwrap();
-        let (client, connection) = tokio_postgres::connect(database.url(), NoTls).await.unwrap();
+        let (test_database, database) = setup(1).await;
+        let first = create_with_secret(&database, sample("first"), "São Paulo, 1").await.unwrap();
+        let second = create_with_secret(&database, sample("second"), "Recife, 2").await.unwrap();
+        let (client, connection) =
+            tokio_postgres::connect(test_database.url(), NoTls).await.unwrap();
         tokio::spawn(connection);
         let swap = "ALTER TABLE samples DISABLE TRIGGER samples_archive_once;
                     UPDATE samples SET secret = (
@@ -862,32 +893,34 @@ mod tests {
                     ALTER TABLE samples ENABLE TRIGGER samples_archive_once;";
         client.batch_execute(swap).await.unwrap();
 
-        assert_tag_not_secret(&db, created(first).public_id, "São Paulo, 1").await;
-        assert_tag_not_secret(&db, created(second).public_id, "Recife, 2").await;
+        assert_tag_not_secret(&database, created(first).public_id, "São Paulo, 1").await;
+        assert_tag_not_secret(&database, created(second).public_id, "Recife, 2").await;
         let message = Error::TagNotSecret.to_string();
-        assert_eq!(message, "a sample's secret_bidx isn't the tag of its secret");
+        assert_eq!(message, "a sample's secret_blind_index isn't the tag of its secret");
     }
 
-    /// A sample stored with a tag under another key, as a dump restored where `BIDX_KEY` differs
-    /// holds, is found by no secret, and doesn't refuse a second sample with its secret: what the
-    /// store can't tell, as it has no key. Each read that opens it fails it, which is what tells.
+    /// A sample stored with a tag under another key, as a dump restored where `BLIND_INDEX_KEY`
+    /// differs holds, is found by no secret, and doesn't refuse a second sample with its secret:
+    /// what the store can't tell, as it has no key. Each read that opens it fails it, which is what
+    /// tells.
     #[tokio::test]
     async fn a_sample_tagged_under_another_key_fails_each_read_that_opens_it() {
-        let (_database, db) = setup(1).await;
-        let theirs = format!("{}==", "A".repeat(86)).parse::<bidx::Key>().unwrap();
-        let theirs = bidx::Indexes::new(&theirs);
+        let (_test_database, database) = setup(1).await;
+        let theirs = format!("{}==", "A".repeat(86)).parse::<blind_index::Key>().unwrap();
+        let theirs = blind_index::Indexes::new(&theirs);
         let cipher = seal::testing::cipher();
         let stored =
-            super::create(&db, &cipher, &theirs, sample("theirs"), secret(SECRET), None).await;
+            super::create(&database, &cipher, &theirs, sample("theirs"), secret(SECRET), None)
+                .await;
         let stored = created(stored.unwrap());
 
-        assert_eq!(find_by_secret(&db, SECRET).await.unwrap(), None);
-        let ours = create_with_secret(&db, sample("ours"), SECRET).await.unwrap();
+        assert_eq!(find_by_secret(&database, SECRET).await.unwrap(), None);
+        let ours = create_with_secret(&database, sample("ours"), SECRET).await.unwrap();
         let ours = created(ours);
-        assert_eq!(find_by_secret(&db, SECRET).await.unwrap(), Some(ours));
-        tag_not_secret("get", get(&db, stored.public_id).await);
-        tag_not_secret("list", list(&db, None, PageSize::MAX).await);
-        tag_not_secret("archive", archive(&db, stored.public_id).await);
+        assert_eq!(find_by_secret(&database, SECRET).await.unwrap(), Some(ours));
+        tag_not_secret("get", get(&database, stored.public_id).await);
+        tag_not_secret("list", list(&database, None, PageSize::MAX).await);
+        tag_not_secret("archive", archive(&database, stored.public_id).await);
     }
 
     /// Why a secret didn't open, where `result` is that failure.
@@ -901,26 +934,28 @@ mod tests {
     /// A stored secret that doesn't open is the server's failure, and says why, to each read: here
     /// one whose bit was flipped from outside, and one sealed under keys that aren't the server's.
     /// One of another class's id never gets as far as opening, as the row fails to decode, which
-    /// `db`'s domain tests hold. An archive commits before it opens the secret, so the sample is
-    /// archived all the same.
+    /// `database`'s domain tests hold. An archive commits before it opens the secret, so the sample
+    /// is archived all the same.
     #[tokio::test]
     async fn a_secret_that_doesnt_open_fails_each_read() {
         use seal::{Cipher, Key, Keys, OpenError};
 
-        let (database, db) = setup(1).await;
-        let flipped = create(&db, sample("flipped")).await.unwrap();
+        let (test_database, database) = setup(1).await;
+        let flipped = create(&database, sample("flipped")).await.unwrap();
         let key = |text: &str| text.parse::<Key>().unwrap();
         let theirs = Cipher::new(Keys {
             sensitive: key("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="),
             regular: key("AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE="),
         })
         .unwrap();
-        let indexes = bidx::testing::indexes();
+        let indexes = blind_index::testing::indexes();
         let other =
-            super::create(&db, &theirs, &indexes, sample("other"), secret(SECRET), None).await;
+            super::create(&database, &theirs, &indexes, sample("other"), secret(SECRET), None)
+                .await;
         let other = created(other.unwrap());
         assert_eq!(&*other.secret, SECRET);
-        let (client, connection) = tokio_postgres::connect(database.url(), NoTls).await.unwrap();
+        let (client, connection) =
+            tokio_postgres::connect(test_database.url(), NoTls).await.unwrap();
         tokio::spawn(connection);
         let flip = "ALTER TABLE samples DISABLE TRIGGER samples_archive_once;
                     UPDATE samples
@@ -931,15 +966,15 @@ mod tests {
 
         for sample in [&flipped, &other] {
             let error = OpenError::TagMismatch;
-            assert_eq!(opened(get(&db, sample.public_id).await), error);
-            assert_eq!(opened(find_by_secret(&db, &sample.secret).await), error);
-            assert_eq!(opened(archive(&db, sample.public_id).await), error);
+            assert_eq!(opened(get(&database, sample.public_id).await), error);
+            assert_eq!(opened(find_by_secret(&database, &sample.secret).await), error);
+            assert_eq!(opened(archive(&database, sample.public_id).await), error);
             assert_eq!(
-                archive(&db, sample.public_id).await.unwrap(),
+                archive(&database, sample.public_id).await.unwrap(),
                 ArchiveOutcome::AlreadyArchived
             );
         }
-        assert_eq!(opened(list(&db, None, PageSize::MAX).await), OpenError::TagMismatch);
+        assert_eq!(opened(list(&database, None, PageSize::MAX).await), OpenError::TagMismatch);
     }
 
     /// The note comes back as it went in, through each read, beside the secret, while the row holds
@@ -950,19 +985,24 @@ mod tests {
     async fn a_note_reads_back_as_written_is_stored_sealed_and_none_is_null() {
         use seal::Open;
 
-        let (database, db) = setup(1).await;
-        let noted = create_with_note(&db, sample("a"), "São Paulo, 1", Some("São Paulo, 1")).await;
+        let (test_database, database) = setup(1).await;
+        let noted =
+            create_with_note(&database, sample("a"), "São Paulo, 1", Some("São Paulo, 1")).await;
         let noted = created(noted.unwrap());
-        let unnoted = create(&db, sample("b")).await.unwrap();
+        let unnoted = create(&database, sample("b")).await.unwrap();
         assert_eq!((noted.note.as_deref(), unnoted.note.as_deref()), (Some("São Paulo, 1"), None));
         for sample in [&noted, &unnoted] {
-            assert_eq!(get(&db, sample.public_id).await.unwrap().as_ref(), Some(sample));
-            assert_eq!(find_by_secret(&db, &sample.secret).await.unwrap().as_ref(), Some(sample));
+            assert_eq!(get(&database, sample.public_id).await.unwrap().as_ref(), Some(sample));
+            assert_eq!(
+                find_by_secret(&database, &sample.secret).await.unwrap().as_ref(),
+                Some(sample)
+            );
         }
-        let listed = list(&db, None, PageSize::MAX).await.unwrap().into_rows();
+        let listed = list(&database, None, PageSize::MAX).await.unwrap().into_rows();
         assert_eq!(listed, [noted.clone(), unnoted.clone()]);
 
-        let (client, connection) = tokio_postgres::connect(database.url(), NoTls).await.unwrap();
+        let (client, connection) =
+            tokio_postgres::connect(test_database.url(), NoTls).await.unwrap();
         tokio::spawn(connection);
         let select = "SELECT secret::bytea, note::bytea, to_jsonb(samples)::text FROM samples
                       ORDER BY id";
@@ -978,13 +1018,14 @@ mod tests {
         // The same text as the secret, sealed to other bytes under another key and nonce.
         assert_ne!(secret[2..14], note[2..14]);
         let opened = seal::testing::cipher()
-            .open::<db::queries::samples::NoteClass, String, _>(note.as_slice());
+            .open::<database::queries::samples::NoteClass, String, _>(note.as_slice());
         assert_eq!(opened.unwrap(), "São Paulo, 1");
         let unnoted_stored: Option<Vec<u8>> = rows[1].get(1);
         assert_eq!(unnoted_stored, None);
 
         for sample in [noted, unnoted] {
-            let ArchiveOutcome::Archived(archived) = archive(&db, sample.public_id).await.unwrap()
+            let ArchiveOutcome::Archived(archived) =
+                archive(&database, sample.public_id).await.unwrap()
             else {
                 panic!("not archived");
             };
@@ -996,10 +1037,12 @@ mod tests {
     /// why: here one whose bit was flipped from outside. An archive commits before it opens.
     #[tokio::test]
     async fn a_note_that_doesnt_open_fails_each_read() {
-        let (database, db) = setup(1).await;
-        let flipped = create_with_note(&db, sample("flipped"), "flipped", Some("a note")).await;
+        let (test_database, database) = setup(1).await;
+        let flipped =
+            create_with_note(&database, sample("flipped"), "flipped", Some("a note")).await;
         let flipped = created(flipped.unwrap());
-        let (client, connection) = tokio_postgres::connect(database.url(), NoTls).await.unwrap();
+        let (client, connection) =
+            tokio_postgres::connect(test_database.url(), NoTls).await.unwrap();
         tokio::spawn(connection);
         let flip = "ALTER TABLE samples DISABLE TRIGGER samples_archive_once;
                     UPDATE samples
@@ -1009,11 +1052,14 @@ mod tests {
         client.batch_execute(flip).await.unwrap();
 
         let error = seal::OpenError::TagMismatch;
-        assert_eq!(opened(get(&db, flipped.public_id).await), error);
-        assert_eq!(opened(find_by_secret(&db, &flipped.secret).await), error);
-        assert_eq!(opened(archive(&db, flipped.public_id).await), error);
-        assert_eq!(archive(&db, flipped.public_id).await.unwrap(), ArchiveOutcome::AlreadyArchived);
-        assert_eq!(opened(list(&db, None, PageSize::MAX).await), error);
+        assert_eq!(opened(get(&database, flipped.public_id).await), error);
+        assert_eq!(opened(find_by_secret(&database, &flipped.secret).await), error);
+        assert_eq!(opened(archive(&database, flipped.public_id).await), error);
+        assert_eq!(
+            archive(&database, flipped.public_id).await.unwrap(),
+            ArchiveOutcome::AlreadyArchived
+        );
+        assert_eq!(opened(list(&database, None, PageSize::MAX).await), error);
     }
 
     /// Each payload of `sample-created` that a release has sent, as it is in the table, which this

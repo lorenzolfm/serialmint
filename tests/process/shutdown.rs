@@ -267,13 +267,13 @@ async fn create(rest_address: SocketAddr, text: &str) -> String {
 /// timeout is 2s, which all of this is well within.
 #[tokio::test]
 async fn requests_in_flight_at_sigterm_finish_and_the_exit_is_0() {
-    let database = db::testing::database().await;
-    let mut booted = Booted::start("requests_in_flight_at_sigterm", database.url(), &[]).await;
+    let test_database = database::testing::test_database().await;
+    let mut booted = Booted::start("requests_in_flight_at_sigterm", test_database.url(), &[]).await;
     let (grpc_address, rest_address) = (booted.grpc_address, booted.rest_address);
     let by_rest = create(rest_address, "by-rest").await;
     let by_grpc = create(rest_address, "by-grpc").await;
-    let held = hold(database.url(), &[&by_rest, &by_grpc]).await;
-    let look = look(database.url()).await;
+    let held = hold(test_database.url(), &[&by_rest, &by_grpc]).await;
+    let look = look(test_database.url()).await;
 
     let path = format!("/samples/{by_rest}/archive");
     let archived_by_rest =
@@ -346,11 +346,12 @@ async fn sessions(client: &Client) -> i64 {
 #[tokio::test]
 async fn the_pool_closes_before_the_telemetry_is_flushed() {
     let endpoint = hung_collector().await;
-    let database = db::testing::database().await;
+    let test_database = database::testing::test_database().await;
     let environment = [("OTEL_EXPORTER_OTLP_ENDPOINT", endpoint.as_str())];
-    let mut booted = Booted::start("the_pool_closes_before", database.url(), &environment).await;
+    let mut booted =
+        Booted::start("the_pool_closes_before", test_database.url(), &environment).await;
     create(booted.rest_address, "a").await;
-    let client = look(database.url()).await;
+    let client = look(test_database.url()).await;
     // One, or two where the leader's gauge counted the samples as the sample was made.
     assert_ne!(sessions(&client).await, 0);
 

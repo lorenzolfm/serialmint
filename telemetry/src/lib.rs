@@ -487,7 +487,7 @@ mod tests {
     fn what_is_exported_is_info_and_up_and_nothing_of_the_exporters() {
         let exported = exported();
         assert!(exported.would_enable("scaffold::rest", &Level::INFO));
-        assert!(exported.would_enable("db", &Level::ERROR));
+        assert!(exported.would_enable("database", &Level::ERROR));
         assert!(!exported.would_enable("scaffold", &Level::DEBUG));
         for target in [
             "opentelemetry",

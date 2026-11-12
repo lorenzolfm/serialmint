@@ -1,8 +1,8 @@
 //! The worker of `scaffold::outbox`, on a database of each test's own, in real time: each test
-//! runs a worker or two, as pods would, and sends messages through `outbox::send` in a `db.write`.
-//! A handler is a fn that captures nothing, so each reports what it did through statics of its
-//! test, and each test runs in a process of its own. What the table holds is read from outside, by
-//! a client of the test's own.
+//! runs a worker or two, as pods would, and sends messages through `outbox::send` in a
+//! `database.write`. A handler is a fn that captures nothing, so each reports what it did through
+//! statics of its test, and each test runs in a process of its own. What the table holds is read
+//! from outside, by a client of the test's own.
 //!
 //! A worker killed mid-handler is a child process, this binary again, that runs the one test that
 //! is ignored, [`child_whose_handler_hangs`], until the test kills it.
@@ -18,14 +18,14 @@ use std::{
     time::Duration,
 };
 
-use db::{
-    Db, WaitTimeout, WriteConn,
+use database::{
+    Database, WaitTimeout, WriteConnection,
     prelude::*,
     queries::outbox::{CLAIM_FOR, TRIES_MAX, Try},
-    testing::Database,
+    testing::TestDatabase,
 };
 use scaffold::outbox::{
-    self, Address, Context, Handler, InDb, Message, MessageId, Outbox, Outgoing, Outside,
+    self, Address, Context, Handler, InDatabase, Message, MessageId, Outbox, Outgoing, Outside,
 };
 use stop::Guard;
 use time::OffsetDateTime;
@@ -54,45 +54,45 @@ const CHILD_DATABASE_URL: &str = "OUTBOX_TEST_CHILD_DATABASE_URL";
 
 /// A database of the test's own, and a client that reads what committed, in READ COMMITTED, as it
 /// takes no part in what the workers serialize.
-async fn setup() -> (Database, Client) {
-    let database = db::testing::database().await;
-    let (client, connection) = tokio_postgres::connect(database.url(), NoTls).await.unwrap();
+async fn setup() -> (TestDatabase, Client) {
+    let test_database = database::testing::test_database().await;
+    let (client, connection) = tokio_postgres::connect(test_database.url(), NoTls).await.unwrap();
     tokio::spawn(connection);
     client.batch_execute("SET default_transaction_isolation = 'read committed'").await.unwrap();
-    (database, client)
+    (test_database, client)
 }
 
-/// A `Db` on `url` whose clock is `clock`, as a pod's.
-fn db_with(url: &str, clock: Arc<db::Clock>) -> Db {
+/// A `Database` on `url` whose clock is `clock`, as a pod's.
+fn database_with(url: &str, clock: Arc<database::Clock>) -> Database {
     let connections = NonZeroUsize::new(8).unwrap();
-    Db::build_with_clock(url, connections, CONNECTION_WAIT_MAX, clock).unwrap()
+    Database::build_with_clock(url, connections, CONNECTION_WAIT_MAX, clock).unwrap()
 }
 
-/// A `Db` on `url` whose clock is the system's, `offset` on, as a pod whose clock is ahead.
-fn db_ahead(url: &str, offset: time::Duration) -> Db {
+/// A `Database` on `url` whose clock is the system's, `offset` on, as a pod whose clock is ahead.
+fn database_ahead(url: &str, offset: time::Duration) -> Database {
     let clock = Arc::new(move || {
         #[expect(clippy::disallowed_methods, reason = "a pod's clock, which this moves on")]
         let now = OffsetDateTime::now_utc();
         now + offset
     });
-    db_with(url, clock)
+    database_with(url, clock)
 }
 
-fn db_on(url: &str) -> Db {
-    db_ahead(url, time::Duration::ZERO)
+fn database_on(url: &str) -> Database {
+    database_ahead(url, time::Duration::ZERO)
 }
 
-/// A worker of `handlers`, as a pod runs it, on `db`, until [`Worker::stop`].
+/// A worker of `handlers`, as a pod runs it, on `database`, until [`Worker::stop`].
 struct Worker {
     guard: Guard,
     running: JoinHandle<Result<(), stop::Error>>,
 }
 
 impl Worker {
-    fn start(handlers: &'static [Handler], db: Db, poll_every: Duration) -> Self {
+    fn start(handlers: &'static [Handler], database: Database, poll_every: Duration) -> Self {
         let outbox = Outbox::new(handlers).unwrap().polling_every(poll_every);
         let (stop, guard) = stop::new();
-        let running = tokio::spawn(outbox::run(outbox, Context { db }, stop));
+        let running = tokio::spawn(outbox::run(outbox, Context { database }, stop));
         Self { guard, running }
     }
 
@@ -104,10 +104,10 @@ impl Worker {
     }
 }
 
-/// Sends `message` on `db`, in a write of its own, and gives back its id.
-async fn send<M: Message>(db: &Db, message: &M) -> MessageId {
+/// Sends `message` on `database`, in a write of its own, and gives back its id.
+async fn send<M: Message>(database: &Database, message: &M) -> MessageId {
     let outgoing = Outgoing::new(message).unwrap();
-    db.write(async |conn| outbox::send(conn, &outgoing).await).await.unwrap()
+    database.write(async |connection| outbox::send(connection, &outgoing).await).await.unwrap()
 }
 
 /// A message, as the table holds it: its id, tries, whether a claim holds it, its error, and
@@ -214,13 +214,13 @@ static PINGS: [Handler; 1] = [Handler::outside::<Ping>()];
 /// woke the worker, and it's gone from the table.
 #[tokio::test]
 async fn a_committed_message_is_handled_within_a_second_of_its_notification() {
-    let (database, client) = setup().await;
-    let db = db_on(database.url());
-    let worker = Worker::start(&PINGS, db.clone(), HOUR);
+    let (test_database, client) = setup().await;
+    let database = database_on(test_database.url());
+    let worker = Worker::start(&PINGS, database.clone(), HOUR);
     until_listening(&client, 1).await;
 
     let sent_at = Instant::now();
-    let id = send(&db, &Ping).await;
+    let id = send(&database, &Ping).await;
     until("the ping", async || (pinged() == [id]).then_some(())).await;
     let took = sent_at.elapsed();
     until_empty(&client).await;
@@ -234,9 +234,9 @@ async fn a_committed_message_is_handled_within_a_second_of_its_notification() {
 /// claim that follows each `LISTEN` reads it, with a poll of an hour.
 #[tokio::test]
 async fn a_message_that_commits_while_the_listener_reconnects_is_handled_without_the_poll() {
-    let (database, client) = setup().await;
-    let db = db_on(database.url());
-    let worker = Worker::start(&PINGS, db.clone(), HOUR);
+    let (test_database, client) = setup().await;
+    let database = database_on(test_database.url());
+    let worker = Worker::start(&PINGS, database.clone(), HOUR);
     until_listening(&client, 1).await;
 
     let ended = client
@@ -248,7 +248,7 @@ async fn a_message_that_commits_while_the_listener_reconnects_is_handled_without
         .await
         .unwrap();
     assert_eq!(ended.get::<_, i64>(0), 1);
-    let id = send(&db, &Ping).await;
+    let id = send(&database, &Ping).await;
     until("the ping", async || (pinged() == [id]).then_some(())).await;
     until_listening(&client, 1).await;
     worker.stop().await;
@@ -264,7 +264,7 @@ async fn a_rolled_back_send_is_never_handled_and_a_retried_one_once() {
         fn fail_with(sqlstate: diesel::sql_types::Text) -> diesel::sql_types::Integer;
     }
 
-    let (database, client) = setup().await;
+    let (test_database, client) = setup().await;
     client
         .batch_execute(
             "CREATE FUNCTION fail_with(sqlstate TEXT) RETURNS INT LANGUAGE plpgsql AS $$
@@ -274,24 +274,27 @@ async fn a_rolled_back_send_is_never_handled_and_a_retried_one_once() {
         )
         .await
         .unwrap();
-    let db = db_on(database.url());
-    let worker = Worker::start(&PINGS, db.clone(), HOUR);
+    let database = database_on(test_database.url());
+    let worker = Worker::start(&PINGS, database.clone(), HOUR);
     until_listening(&client, 1).await;
     let outgoing = Outgoing::new(&Ping).unwrap();
 
-    let rolled_back = db.write(async |conn| {
-        outbox::send(conn, &outgoing).await?;
-        Err::<(), _>(db::Error::RowCount { expected: 1..=1, found: db::Found::Exactly(0) })
+    let rolled_back = database.write(async |connection| {
+        outbox::send(connection, &outgoing).await?;
+        Err::<(), _>(database::Error::RowCount {
+            expected: 1..=1,
+            found: database::Found::Exactly(0),
+        })
     });
     assert!(rolled_back.await.is_err());
     sleep(QUIET).await;
     assert_eq!(pinged(), []);
 
     let attempts = AtomicUsize::new(0);
-    let retried = db.write(async |conn| {
-        let id = outbox::send(conn, &outgoing).await?;
+    let retried = database.write(async |connection| {
+        let id = outbox::send(connection, &outgoing).await?;
         if attempts.fetch_add(1, Ordering::SeqCst) == 0 {
-            diesel::select(fail_with("40001")).load_one::<i32>(conn).await?;
+            diesel::select(fail_with("40001")).load_one::<i32>(connection).await?;
         }
         Ok(id)
     });
@@ -314,17 +317,21 @@ diesel::table! {
 /// A message whose handler's effect is a row in this database.
 #[derive(serde::Serialize, serde::Deserialize)]
 struct Applied {
-    n: u32,
+    index: u32,
 }
 
 impl Message for Applied {
     const ADDRESS: Address = Address::new("applied");
 }
 
-impl InDb for Applied {
-    async fn handle(conn: &mut WriteConn<'_>, id: MessageId, _: &Self) -> Result<(), db::Error> {
+impl InDatabase for Applied {
+    async fn handle(
+        connection: &mut WriteConnection<'_>,
+        id: MessageId,
+        _: &Self,
+    ) -> Result<(), database::Error> {
         let insert = diesel::insert_into(applied::table).values(applied::message.eq(*id));
-        insert.execute_one(conn).await
+        insert.execute_one(connection).await
     }
 }
 
@@ -338,7 +345,7 @@ static TOUCHED: Mutex<Vec<MessageId>> = Mutex::new(Vec::new());
 /// run on both workers at once if both had claimed it.
 #[derive(serde::Serialize, serde::Deserialize)]
 struct Touched {
-    n: u32,
+    index: u32,
 }
 
 impl Message for Touched {
@@ -367,7 +374,7 @@ impl Outside for Touched {
     }
 }
 
-static BOTH: [Handler; 2] = [Handler::in_db::<Applied>(), Handler::outside::<Touched>()];
+static BOTH: [Handler; 2] = [Handler::in_database::<Applied>(), Handler::outside::<Touched>()];
 
 /// Two workers over one table, as two pods, and many messages: the database-only handler applies
 /// each of its own once, as its row and the message's delete commit together, and no message is
@@ -375,20 +382,22 @@ static BOTH: [Handler; 2] = [Handler::in_db::<Applied>(), Handler::outside::<Tou
 #[tokio::test]
 async fn two_workers_apply_each_message_once_and_never_claim_one_both() {
     const MESSAGES: u32 = 200;
-    let (database, client) = setup().await;
+    let (test_database, client) = setup().await;
     client.batch_execute("CREATE TABLE applied (message BIGINT NOT NULL)").await.unwrap();
-    let db = db_on(database.url());
+    let database = database_on(test_database.url());
     let workers: Vec<_> =
-        (0..2).map(|_| Worker::start(&BOTH, db_on(database.url()), HOUR)).collect();
+        (0..2).map(|_| Worker::start(&BOTH, database_on(test_database.url()), HOUR)).collect();
     until_listening(&client, 2).await;
 
-    let applied: Vec<_> = (0..MESSAGES).map(|n| Outgoing::new(&Applied { n }).unwrap()).collect();
-    let touched: Vec<_> = (0..MESSAGES).map(|n| Outgoing::new(&Touched { n }).unwrap()).collect();
-    let sent = db.write(async |conn| {
+    let applied: Vec<_> =
+        (0..MESSAGES).map(|index| Outgoing::new(&Applied { index }).unwrap()).collect();
+    let touched: Vec<_> =
+        (0..MESSAGES).map(|index| Outgoing::new(&Touched { index }).unwrap()).collect();
+    let sent = database.write(async |connection| {
         let (mut applied_ids, mut touched_ids) = (Vec::new(), Vec::new());
         for (applied, touched) in applied.iter().zip(&touched) {
-            applied_ids.push(outbox::send(conn, applied).await?);
-            touched_ids.push(outbox::send(conn, touched).await?);
+            applied_ids.push(outbox::send(connection, applied).await?);
+            touched_ids.push(outbox::send(connection, touched).await?);
         }
         Ok((applied_ids, touched_ids))
     });
@@ -445,18 +454,18 @@ async fn available_at(client: &Client) -> i64 {
 /// that polls every 10ms.
 #[tokio::test]
 async fn a_failing_handler_is_tried_after_each_pause_and_after_the_last_its_message_is_dead() {
-    let (database, client) = setup().await;
+    let (test_database, client) = setup().await;
     let start = 1_762_599_960_000_000_i64;
-    let micros = Arc::new(AtomicI64::new(start));
-    let read = Arc::clone(&micros);
+    let microseconds = Arc::new(AtomicI64::new(start));
+    let read = Arc::clone(&microseconds);
     let clock = Arc::new(move || {
         let at = read.load(Ordering::SeqCst);
         OffsetDateTime::UNIX_EPOCH + time::Duration::microseconds(at)
     });
-    let db = db_with(database.url(), clock);
-    let worker = Worker::start(&REFUSING, db.clone(), Duration::from_millis(10));
+    let database = database_with(test_database.url(), clock);
+    let worker = Worker::start(&REFUSING, database.clone(), Duration::from_millis(10));
     until_listening(&client, 1).await;
-    send(&db, &Refused).await;
+    send(&database, &Refused).await;
 
     for tries in 1..TRIES_MAX {
         let tried = usize::try_from(tries).unwrap();
@@ -470,13 +479,13 @@ async fn a_failing_handler_is_tried_after_each_pause_and_after_the_last_its_mess
         assert_eq!(REFUSALS.load(Ordering::SeqCst), tried);
         let pause = Try::new(tries).and_then(Try::pause).unwrap();
         let pause = i64::try_from(pause.as_micros()).unwrap();
-        let now = micros.load(Ordering::SeqCst);
+        let now = microseconds.load(Ordering::SeqCst);
         assert_eq!(available_at(&client).await, now + pause);
 
-        micros.store(now + pause - 1, Ordering::SeqCst);
+        microseconds.store(now + pause - 1, Ordering::SeqCst);
         sleep(Duration::from_millis(100)).await;
         assert_eq!(REFUSALS.load(Ordering::SeqCst), tried, "tried before its pause ended");
-        micros.store(now + pause, Ordering::SeqCst);
+        microseconds.store(now + pause, Ordering::SeqCst);
     }
 
     let dead = async || {
@@ -490,7 +499,7 @@ async fn a_failing_handler_is_tried_after_each_pause_and_after_the_last_its_mess
     assert_eq!(state, (TRIES_MAX, false, Some(format!("refused, call {tries_max}"))));
 
     let year = i64::try_from(Duration::from_hours(24 * 365).as_micros()).unwrap();
-    micros.fetch_add(year, Ordering::SeqCst);
+    microseconds.fetch_add(year, Ordering::SeqCst);
     sleep(QUIET).await;
     worker.stop().await;
     assert_eq!(REFUSALS.load(Ordering::SeqCst), tries_max);
@@ -531,7 +540,7 @@ async fn child_whose_handler_hangs() {
     let Ok(url) = std::env::var(CHILD_DATABASE_URL) else {
         return;
     };
-    let _worker = Worker::start(&HANGING, db_on(&url), HOUR);
+    let _worker = Worker::start(&HANGING, database_on(&url), HOUR);
     std::future::pending::<()>().await;
 }
 
@@ -540,12 +549,12 @@ async fn child_whose_handler_hangs() {
 /// One whose clock is past it takes it, as its second try, and handles it.
 #[tokio::test]
 async fn a_worker_killed_mid_handler_leaves_its_message_until_its_claim_expires() {
-    let (database, client) = setup().await;
-    let db = db_on(database.url());
-    send(&db, &Hangs).await;
+    let (test_database, client) = setup().await;
+    let database = database_on(test_database.url());
+    send(&database, &Hangs).await;
     let mut child = Command::new(std::env::current_exe().unwrap())
         .args(["--exact", "child_whose_handler_hangs", "--ignored", "--nocapture"])
-        .env(CHILD_DATABASE_URL, database.url())
+        .env(CHILD_DATABASE_URL, test_database.url())
         .stdout(Stdio::null())
         .kill_on_drop(true)
         .spawn()
@@ -564,7 +573,7 @@ async fn a_worker_killed_mid_handler_leaves_its_message_until_its_claim_expires(
     assert_eq!(held.attempts, 1);
 
     let claim_for = time::Duration::try_from(CLAIM_FOR).unwrap();
-    let almost = db_ahead(database.url(), claim_for - time::Duration::seconds(10));
+    let almost = database_ahead(test_database.url(), claim_for - time::Duration::seconds(10));
     let early = Worker::start(&HANGING, almost, Duration::from_millis(10));
     until_listening(&client, 1).await;
     sleep(QUIET).await;
@@ -572,7 +581,7 @@ async fn a_worker_killed_mid_handler_leaves_its_message_until_its_claim_expires(
     assert_eq!(rows(&client).await, [held]);
     assert_eq!(HANG_CALLS.load(Ordering::SeqCst), 0);
 
-    let past = db_ahead(database.url(), claim_for + time::Duration::seconds(1));
+    let past = database_ahead(test_database.url(), claim_for + time::Duration::seconds(1));
     let late = Worker::start(&HANGING, past, Duration::from_millis(10));
     until_empty(&client).await;
     late.stop().await;
@@ -605,15 +614,16 @@ static HOLDING: [Handler; 1] = [Handler::outside::<Held>()];
 /// that handler has, and the message sent after the stop is still there, never tried.
 #[tokio::test]
 async fn at_the_stop_the_worker_takes_no_new_message_and_finishes_the_one_it_holds() {
-    let (database, client) = setup().await;
-    let db = db_on(database.url());
-    let Worker { guard, running } = Worker::start(&HOLDING, db.clone(), Duration::from_millis(10));
+    let (test_database, client) = setup().await;
+    let database = database_on(test_database.url());
+    let Worker { guard, running } =
+        Worker::start(&HOLDING, database.clone(), Duration::from_millis(10));
     until_listening(&client, 1).await;
-    let held = send(&db, &Held).await;
+    let held = send(&database, &Held).await;
     until("the handler", async || (HELD_CALLS.load(Ordering::SeqCst) == 1).then_some(())).await;
 
     drop(guard);
-    let after = send(&db, &Held).await;
+    let after = send(&database, &Held).await;
     sleep(QUIET).await;
     assert!(!running.is_finished(), "the worker ended before the message that it holds");
     GATE.add_permits(1);
@@ -658,11 +668,11 @@ static LARGES: [Handler; 1] = [Handler::outside::<Large>()];
 /// notification.
 #[tokio::test]
 async fn a_payload_past_what_a_notification_holds_is_handled() {
-    let (database, client) = setup().await;
-    let db = db_on(database.url());
-    let worker = Worker::start(&LARGES, db.clone(), HOUR);
+    let (test_database, client) = setup().await;
+    let database = database_on(test_database.url());
+    let worker = Worker::start(&LARGES, database.clone(), HOUR);
     until_listening(&client, 1).await;
-    send(&db, &Large { text: "x".repeat(20_000) }).await;
+    send(&database, &Large { text: "x".repeat(20_000) }).await;
     until_empty(&client).await;
     worker.stop().await;
     assert_eq!(LARGE_SIZE.load(Ordering::SeqCst), 20_000);
@@ -710,11 +720,11 @@ async fn first_failure(client: &Client) -> String {
 /// task goes on, and ends well at the stop.
 #[tokio::test]
 async fn a_handler_that_panics_puts_its_message_back_and_the_worker_goes_on() {
-    let (database, client) = setup().await;
-    let db = db_on(database.url());
-    let worker = Worker::start(&FAULTY, db.clone(), HOUR);
+    let (test_database, client) = setup().await;
+    let database = database_on(test_database.url());
+    let worker = Worker::start(&FAULTY, database.clone(), HOUR);
     until_listening(&client, 1).await;
-    send(&db, &Faulty { fault: Fault::Panics }).await;
+    send(&database, &Faulty { fault: Fault::Panics }).await;
     assert_eq!(first_failure(&client).await, "panicked: a handler's bug");
     worker.stop().await;
 }
@@ -723,7 +733,7 @@ async fn a_handler_that_panics_puts_its_message_back_and_the_worker_goes_on() {
 /// with what `serde` said, and goes back like any failure.
 #[tokio::test]
 async fn a_payload_that_is_not_its_type_puts_its_message_back() {
-    let (database, client) = setup().await;
+    let (test_database, client) = setup().await;
     client
         .batch_execute(
             "INSERT INTO outbox (address, payload, created_at, attempts, available_at)
@@ -731,7 +741,7 @@ async fn a_payload_that_is_not_its_type_puts_its_message_back() {
         )
         .await
         .unwrap();
-    let worker = Worker::start(&FAULTY, db_on(database.url()), HOUR);
+    let worker = Worker::start(&FAULTY, database_on(test_database.url()), HOUR);
     let error = first_failure(&client).await;
     worker.stop().await;
     assert!(error.starts_with("the payload isn't a outbox::Faulty: unknown variant"), "{error}");
@@ -741,12 +751,12 @@ async fn a_payload_that_is_not_its_type_puts_its_message_back() {
 /// transaction, and its message goes back, the second try still to come.
 #[tokio::test]
 async fn a_handler_past_its_deadline_is_dropped_and_its_message_goes_back() {
-    let (database, client) = setup().await;
-    let db = db_on(database.url());
-    let worker = Worker::start(&FAULTY, db.clone(), HOUR);
+    let (test_database, client) = setup().await;
+    let database = database_on(test_database.url());
+    let worker = Worker::start(&FAULTY, database.clone(), HOUR);
     until_listening(&client, 1).await;
     let sent = Instant::now();
-    send(&db, &Faulty { fault: Fault::Hangs }).await;
+    send(&database, &Faulty { fault: Fault::Hangs }).await;
     assert_eq!(first_failure(&client).await, "timed out after 10s");
     let took = sent.elapsed();
     worker.stop().await;
@@ -757,12 +767,12 @@ async fn a_handler_past_its_deadline_is_dropped_and_its_message_goes_back() {
 /// does, a message waits, polled for or not, and once the turn is free it is handled.
 #[tokio::test]
 async fn a_worker_claims_only_in_its_turn() {
-    let (database, client) = setup().await;
-    let db = db_on(database.url());
-    let held = db.acquire(db::lock::Lock::OutboxClaim).await.unwrap();
-    let worker = Worker::start(&PINGS, db.clone(), Duration::from_millis(10));
+    let (test_database, client) = setup().await;
+    let database = database_on(test_database.url());
+    let held = database.acquire(database::lock::Lock::OutboxClaim).await.unwrap();
+    let worker = Worker::start(&PINGS, database.clone(), Duration::from_millis(10));
     until_listening(&client, 1).await;
-    let id = send(&db, &Ping).await;
+    let id = send(&database, &Ping).await;
     sleep(QUIET).await;
     assert_eq!(pinged(), []);
 
@@ -797,14 +807,17 @@ static PATIENTS: [Handler; 1] = [Handler::outside::<Patient>()];
 /// before the wait would have dropped it at 10s, 6s in.
 #[tokio::test]
 async fn the_wait_for_the_turn_takes_nothing_from_a_handler_s_deadline() {
-    let (database, client) = setup().await;
-    let db = db_on(database.url());
-    let worker = Worker::start(&PATIENTS, db.clone(), HOUR);
+    let (test_database, client) = setup().await;
+    let database = database_on(test_database.url());
+    let worker = Worker::start(&PATIENTS, database.clone(), HOUR);
     until_listening(&client, 1).await;
     // Once the worker's first claim, at its boot, has let the turn go.
-    let held = timeout(WAIT_MAX, db.acquire(db::lock::Lock::OutboxClaim)).await.unwrap().unwrap();
+    let held = timeout(WAIT_MAX, database.acquire(database::lock::Lock::OutboxClaim))
+        .await
+        .unwrap()
+        .unwrap();
     let sent = Instant::now();
-    send(&db, &Patient).await;
+    send(&database, &Patient).await;
     sleep(Duration::from_secs(4)).await;
     drop(held);
 
@@ -819,12 +832,15 @@ async fn the_wait_for_the_turn_takes_nothing_from_a_handler_s_deadline() {
 /// the message that it was woken for is never tried, though the turn is free just after.
 #[tokio::test]
 async fn at_the_stop_a_worker_that_waits_for_its_turn_ends_and_claims_nothing() {
-    let (database, client) = setup().await;
-    let db = db_on(database.url());
-    let Worker { guard, running } = Worker::start(&PINGS, db.clone(), HOUR);
+    let (test_database, client) = setup().await;
+    let database = database_on(test_database.url());
+    let Worker { guard, running } = Worker::start(&PINGS, database.clone(), HOUR);
     until_listening(&client, 1).await;
-    let held = timeout(WAIT_MAX, db.acquire(db::lock::Lock::OutboxClaim)).await.unwrap().unwrap();
-    send(&db, &Ping).await;
+    let held = timeout(WAIT_MAX, database.acquire(database::lock::Lock::OutboxClaim))
+        .await
+        .unwrap()
+        .unwrap();
+    send(&database, &Ping).await;
     // The worker's wait for the turn, which it takes on a session of its own.
     until("the worker waiting for its turn", async || {
         let waiting = "SELECT count(*) FROM pg_locks
@@ -879,34 +895,39 @@ impl Message for Slow {
     const ADDRESS: Address = Address::new("slow");
 }
 
-impl InDb for Slow {
-    async fn handle(conn: &mut WriteConn<'_>, _: MessageId, _: &Self) -> Result<(), db::Error> {
+impl InDatabase for Slow {
+    async fn handle(
+        connection: &mut WriteConnection<'_>,
+        _: MessageId,
+        _: &Self,
+    ) -> Result<(), database::Error> {
         SLOW_STARTS.fetch_add(1, Ordering::SeqCst);
-        diesel::select(slept(4.0)).load_one::<i32>(conn).await.map(drop)
+        diesel::select(slept(4.0)).load_one::<i32>(connection).await.map(drop)
     }
 }
 
-static SLOWS: [Handler; 1] = [Handler::in_db::<Slow>()];
+static SLOWS: [Handler; 1] = [Handler::in_database::<Slow>()];
 
-/// Three in-DB messages sent at once are each handled at the first try, as a claim takes one: in
-/// one claim, they would run one after the other in the pod's turn, under the one deadline, and
+/// Three in-database messages sent at once are each handled at the first try, as a claim takes one:
+/// in one claim, they would run one after the other in the pod's turn, under the one deadline, and
 /// the third would start 8s in, and be dropped at 10s.
 #[tokio::test]
-async fn in_db_messages_are_claimed_one_at_a_time_so_none_runs_out_another_s_deadline() {
-    let (database, client) = setup().await;
+async fn in_database_messages_are_claimed_one_at_a_time_so_none_runs_out_another_s_deadline() {
+    let (test_database, client) = setup().await;
     create_slept(&client).await;
-    let db = db_on(database.url());
-    let worker = Worker::start(&SLOWS, db.clone(), HOUR);
+    let database = database_on(test_database.url());
+    let worker = Worker::start(&SLOWS, database.clone(), HOUR);
     until_listening(&client, 1).await;
     let slows: Vec<_> = (0..3).map(|_| Outgoing::new(&Slow).unwrap()).collect();
-    db.write(async |conn| {
-        for slow in &slows {
-            outbox::send(conn, slow).await?;
-        }
-        Ok(())
-    })
-    .await
-    .unwrap();
+    database
+        .write(async |connection| {
+            for slow in &slows {
+                outbox::send(connection, slow).await?;
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
 
     until_empty(&client).await;
     sleep(QUIET).await;
@@ -933,8 +954,8 @@ impl Outside for Quick {
     }
 }
 
-/// A message whose in-DB handler takes 12s of its write, past its deadline, holding the pod's turn
-/// until then.
+/// A message whose in-database handler takes 12s of its write, past its deadline, holding the pod's
+/// turn until then.
 #[derive(serde::Serialize, serde::Deserialize)]
 struct Stuck;
 
@@ -942,33 +963,38 @@ impl Message for Stuck {
     const ADDRESS: Address = Address::new("stuck");
 }
 
-impl InDb for Stuck {
-    async fn handle(conn: &mut WriteConn<'_>, _: MessageId, _: &Self) -> Result<(), db::Error> {
+impl InDatabase for Stuck {
+    async fn handle(
+        connection: &mut WriteConnection<'_>,
+        _: MessageId,
+        _: &Self,
+    ) -> Result<(), database::Error> {
         for _ in 0..3 {
-            diesel::select(slept(4.0)).load_one::<i32>(conn).await?;
+            diesel::select(slept(4.0)).load_one::<i32>(connection).await?;
         }
         Ok(())
     }
 }
 
-static QUICK_AND_STUCK: [Handler; 2] = [Handler::outside::<Quick>(), Handler::in_db::<Stuck>()];
+static QUICK_AND_STUCK: [Handler; 2] =
+    [Handler::outside::<Quick>(), Handler::in_database::<Stuck>()];
 
-/// An outside handler that is done, whose delete waits for the pod's turn while an in-DB handler
-/// holds it to its deadline, is deleted once the turn is free, and not put back as timed out to
-/// run again: its deadline is its handler's, and not its delete's.
+/// An outside handler that is done, whose delete waits for the pod's turn while an in-database
+/// handler holds it to its deadline, is deleted once the turn is free, and not put back as timed
+/// out to run again: its deadline is its handler's, and not its delete's.
 #[tokio::test]
 async fn an_outside_message_s_delete_waits_past_its_deadline_and_it_is_not_put_back() {
-    let (database, client) = setup().await;
+    let (test_database, client) = setup().await;
     create_slept(&client).await;
-    let db = db_on(database.url());
-    let worker = Worker::start(&QUICK_AND_STUCK, db.clone(), HOUR);
+    let database = database_on(test_database.url());
+    let worker = Worker::start(&QUICK_AND_STUCK, database.clone(), HOUR);
     until_listening(&client, 1).await;
     let (quick, stuck) = (Outgoing::new(&Quick).unwrap(), Outgoing::new(&Stuck).unwrap());
     let sent = Instant::now();
-    let quick = db
-        .write(async |conn| {
-            let stuck = outbox::send(conn, &stuck).await?;
-            let quick = outbox::send(conn, &quick).await?;
+    let quick = database
+        .write(async |connection| {
+            let stuck = outbox::send(connection, &stuck).await?;
+            let quick = outbox::send(connection, &quick).await?;
             Ok((quick, stuck))
         })
         .await

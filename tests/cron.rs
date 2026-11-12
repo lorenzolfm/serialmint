@@ -18,7 +18,7 @@ use std::{
     time::Duration,
 };
 
-use db::{Db, WaitTimeout, testing::Database};
+use database::{Database, WaitTimeout, testing::TestDatabase};
 use scaffold::{
     cron::{self, Context, Cron, JobEnd, OVERDUE_AFTER, STOP_WAIT, Schedule, WRITE_AFTER_STOP},
     crons::CRONS,
@@ -47,10 +47,10 @@ const CHILD_DATABASE_URL: &str = "CRON_TEST_CHILD_DATABASE_URL";
 
 /// A database of the test's own, and a client that reads what committed, in READ COMMITTED, as it
 /// takes no part in what the schedulers serialize.
-async fn setup() -> (Database, Client) {
-    let database = db::testing::database().await;
-    let client = look(database.url()).await;
-    (database, client)
+async fn setup() -> (TestDatabase, Client) {
+    let test_database = database::testing::test_database().await;
+    let client = look(test_database.url()).await;
+    (test_database, client)
 }
 
 async fn look(url: &str) -> Client {
@@ -60,18 +60,18 @@ async fn look(url: &str) -> Client {
     client
 }
 
-/// A `Db` on `url` whose clock is the system's, `offset` on, as a pod whose clock is ahead.
-fn db_ahead(url: &str, offset: time::Duration) -> Db {
+/// A `Database` on `url` whose clock is the system's, `offset` on, as a pod whose clock is ahead.
+fn database_ahead(url: &str, offset: time::Duration) -> Database {
     let clock = Arc::new(move || {
         #[expect(clippy::disallowed_methods, reason = "a pod's clock, which this moves on")]
         let now = OffsetDateTime::now_utc();
         now + offset
     });
     let connections = NonZeroUsize::new(4).unwrap();
-    Db::build_with_clock(url, connections, CONNECTION_WAIT_MAX, clock).unwrap()
+    Database::build_with_clock(url, connections, CONNECTION_WAIT_MAX, clock).unwrap()
 }
 
-/// A scheduler of `crons`, as a pod runs it, on `db`: the one task of a set, as the process's
+/// A scheduler of `crons`, as a pod runs it, on `database`: the one task of a set, as the process's
 /// crons are one of its, with a drain within the set, which [`Scheduler::drain`] begins, and the
 /// set's stop, which [`Scheduler::stop`] brings, does at the latest. Its drop aborts it.
 struct Scheduler {
@@ -80,16 +80,16 @@ struct Scheduler {
 }
 
 impl Scheduler {
-    fn start(crons: &'static [Cron], db: Db) -> Self {
+    fn start(crons: &'static [Cron], database: Database) -> Self {
         let schedule = Schedule::new(crons).unwrap();
         let mut tasks = Tasks::new();
         let (draining, drain) = Draining::within(&tasks);
-        tasks.spawn("crons", |stop| cron::run(schedule, Context { db }, draining, stop));
+        tasks.spawn("crons", |stop| cron::run(schedule, Context { database }, draining, stop));
         Self { drain: Some(drain), tasks }
     }
 
     fn on(crons: &'static [Cron], url: &str) -> Self {
-        Self::start(crons, db_ahead(url, time::Duration::ZERO))
+        Self::start(crons, database_ahead(url, time::Duration::ZERO))
     }
 
     /// Begins the drain, as the signal does.
@@ -172,7 +172,7 @@ fn steps(runs: &[Row]) -> Vec<i64> {
     runs.windows(2).map(|pair| pair[1].slot - pair[0].slot).collect()
 }
 
-fn micros(duration: Duration) -> i64 {
+fn microseconds(duration: Duration) -> i64 {
     i64::try_from(duration.as_micros()).unwrap()
 }
 
@@ -204,14 +204,14 @@ static ONCE: [Cron; 1] = [Cron::new("once-a-slot", EVERY, Duration::from_secs(5)
 /// as the drain began, if there was one. The scheduler's own cron ran too, once, as the pod booted.
 #[tokio::test]
 async fn a_cron_runs_once_a_slot_with_a_row_for_each() {
-    let (database, client) = setup().await;
-    let scheduler = Scheduler::on(&ONCE, database.url());
+    let (test_database, client) = setup().await;
+    let scheduler = Scheduler::on(&ONCE, test_database.url());
     until_finished(&client, "once-a-slot", 5).await;
     scheduler.stop().await;
 
     let runs = runs(&client, "once-a-slot").await;
     assert_eq!(ONCE_CALLS.load(Ordering::SeqCst), successes(&runs, 1));
-    assert!(steps(&runs).iter().all(|step| *step == micros(EVERY)), "{runs:?}");
+    assert!(steps(&runs).iter().all(|step| *step == microseconds(EVERY)), "{runs:?}");
     let pruned = self::runs(&client, "prune-cron-runs").await;
     assert_eq!(pruned.len(), 1, "{pruned:?}");
     assert!(success(&pruned[0]), "{pruned:?}");
@@ -229,9 +229,9 @@ static TWO: [Cron; 1] = [Cron::new("two-pods", EVERY, Duration::from_secs(5), |_
 /// one of them, with none skipped, and as many calls of the job as there are runs.
 #[tokio::test]
 async fn two_schedulers_on_one_database_run_each_slot_once() {
-    let (database, client) = setup().await;
-    let first = Scheduler::on(&TWO, database.url());
-    let second = Scheduler::on(&TWO, database.url());
+    let (test_database, client) = setup().await;
+    let first = Scheduler::on(&TWO, test_database.url());
+    let second = Scheduler::on(&TWO, test_database.url());
     until_finished(&client, "two-pods", 15).await;
     first.stop().await;
     second.stop().await;
@@ -239,7 +239,7 @@ async fn two_schedulers_on_one_database_run_each_slot_once() {
     let runs = runs(&client, "two-pods").await;
     assert!(runs.len() >= 15, "{runs:?}");
     assert_eq!(TWO_CALLS.load(Ordering::SeqCst), successes(&runs, 2));
-    assert!(steps(&runs).iter().all(|step| *step == micros(EVERY)), "{runs:?}");
+    assert!(steps(&runs).iter().all(|step| *step == microseconds(EVERY)), "{runs:?}");
     assert_eq!(self::runs(&client, "prune-cron-runs").await.len(), 1);
 }
 
@@ -267,9 +267,9 @@ static LONG: [Cron; 1] =
 /// by both, and no two runs overlap, as the job's own count and the table's times each say.
 #[tokio::test]
 async fn a_run_that_outlasts_its_interval_skips_the_next_slots_and_never_overlaps() {
-    let (database, client) = setup().await;
-    let first = Scheduler::on(&LONG, database.url());
-    let second = Scheduler::on(&LONG, database.url());
+    let (test_database, client) = setup().await;
+    let first = Scheduler::on(&LONG, test_database.url());
+    let second = Scheduler::on(&LONG, test_database.url());
     until_finished(&client, "outlasts-its-interval", 4).await;
     first.stop().await;
     second.stop().await;
@@ -278,7 +278,7 @@ async fn a_run_that_outlasts_its_interval_skips_the_next_slots_and_never_overlap
     assert_eq!(LONG_CALLS.load(Ordering::SeqCst), successes(&runs, 2));
     assert_eq!(LONG_MOST.load(Ordering::SeqCst), 1);
     // Each run skips the two slots that start while it runs, at the least.
-    assert!(steps(&runs).iter().all(|step| *step >= 3 * micros(EVERY)), "{runs:?}");
+    assert!(steps(&runs).iter().all(|step| *step >= 3 * microseconds(EVERY)), "{runs:?}");
     for pair in runs.windows(2) {
         assert!(pair[1].started_at >= pair[0].finished_at.unwrap(), "{pair:?}");
     }
@@ -300,8 +300,8 @@ static FAILING: [Cron; 1] =
 /// said, and the slot after each runs, as the third is a success.
 #[tokio::test]
 async fn a_job_that_returns_an_error_or_panics_is_a_failure_and_the_next_slot_runs() {
-    let (database, client) = setup().await;
-    let scheduler = Scheduler::on(&FAILING, database.url());
+    let (test_database, client) = setup().await;
+    let scheduler = Scheduler::on(&FAILING, test_database.url());
     until_finished(&client, "fails-then-panics", 3).await;
     scheduler.stop().await;
 
@@ -316,7 +316,7 @@ async fn a_job_that_returns_an_error_or_panics_is_a_failure_and_the_next_slot_ru
             (Some("success"), None),
         ],
     );
-    assert_eq!(steps(&runs[..3]), [micros(EVERY); 2]);
+    assert_eq!(steps(&runs[..3]), [microseconds(EVERY); 2]);
 }
 
 /// An error whose words are a panic, as a bug in its `Display` would make them.
@@ -363,8 +363,8 @@ static BESIDE: [Cron; 1] = [Cron::new("panics-beside-its-poll", EVERY, BESIDE_TI
 /// scheduler ends well, as none took it down.
 #[tokio::test]
 async fn a_job_that_panics_beside_its_poll_is_a_failure_and_the_scheduler_runs_on() {
-    let (database, client) = setup().await;
-    let scheduler = Scheduler::on(&BESIDE, database.url());
+    let (test_database, client) = setup().await;
+    let scheduler = Scheduler::on(&BESIDE, test_database.url());
     until_finished(&client, "panics-beside-its-poll", 4).await;
     scheduler.stop().await;
 
@@ -430,8 +430,8 @@ static PAST_THE_CATCH: [Cron; 1] =
 /// end at once, as at the stop, and none is still running at the deadline.
 #[tokio::test]
 async fn a_cron_s_task_that_fails_ends_the_others_and_fails_the_scheduler() {
-    let (database, client) = setup().await;
-    let mut scheduler = Scheduler::on(&PAST_THE_CATCH, database.url());
+    let (test_database, client) = setup().await;
+    let mut scheduler = Scheduler::on(&PAST_THE_CATCH, test_database.url());
     let failure = scheduler.failure().await;
     scheduler.stop().await;
 
@@ -459,9 +459,9 @@ static LATE: [Cron; 1] = [Cron::new(
 /// the test locks against writes for 500ms, within the session's 2s `lock_timeout`.
 #[tokio::test]
 async fn a_claim_answered_past_the_timeout_calls_no_job() {
-    let (database, client) = setup().await;
+    let (test_database, client) = setup().await;
     client.batch_execute("BEGIN; LOCK TABLE cron_runs IN EXCLUSIVE MODE").await.unwrap();
-    let scheduler = Scheduler::on(&LATE, database.url());
+    let scheduler = Scheduler::on(&LATE, test_database.url());
     sleep(Duration::from_millis(500)).await;
     client.batch_execute("COMMIT").await.unwrap();
     let runs = until_finished(&client, "claimed-past-its-timeout", 1).await;
@@ -477,8 +477,8 @@ async fn a_claim_answered_past_the_timeout_calls_no_job() {
 /// so, by its deadline, and the next slot runs it again.
 #[tokio::test]
 async fn a_job_past_its_timeout_is_dropped_and_its_run_is_a_failure() {
-    let (database, client) = setup().await;
-    let scheduler = Scheduler::on(&HUNG, database.url());
+    let (test_database, client) = setup().await;
+    let scheduler = Scheduler::on(&HUNG, test_database.url());
     until_finished(&client, "hangs-past-its-timeout", 2).await;
     scheduler.stop().await;
 
@@ -494,7 +494,7 @@ async fn a_job_past_its_timeout_is_dropped_and_its_run_is_a_failure() {
         let took = run.finished_at.unwrap() - run.started_at;
         // The future is dropped at the timeout from before the claim, so before the deadline, and
         // the end is written just after.
-        assert!(took < micros(HUNG_TIMEOUT + Duration::from_millis(200)), "{run:?}");
+        assert!(took < microseconds(HUNG_TIMEOUT + Duration::from_millis(200)), "{run:?}");
     }
     assert_eq!(HUNG_DROPPED.load(Ordering::SeqCst), failed.len());
 }
@@ -533,8 +533,8 @@ static STOPPING: [Cron; 3] = [
 /// The scheduler ends well within its time.
 #[tokio::test]
 async fn at_the_stop_no_run_starts_and_a_job_cut_short_is_interrupted() {
-    let (database, client) = setup().await;
-    let scheduler = Scheduler::on(&STOPPING, database.url());
+    let (test_database, client) = setup().await;
+    let scheduler = Scheduler::on(&STOPPING, test_database.url());
     until_finished(&client, "would-start", 3).await;
     for key in ["sees-the-stop", "ignores-the-stop"] {
         until(&client, key, |runs| matches!(runs, [run] if run.finished_at.is_none())).await;
@@ -597,8 +597,8 @@ static DRAINING: [Cron; 2] = [
 /// interrupted only once it sees the stop.
 #[tokio::test]
 async fn in_the_drain_no_run_starts_and_a_job_that_runs_runs_on() {
-    let (database, client) = setup().await;
-    let mut scheduler = Scheduler::on(&DRAINING, database.url());
+    let (test_database, client) = setup().await;
+    let mut scheduler = Scheduler::on(&DRAINING, test_database.url());
     until_finished(&client, "would-claim", 3).await;
     until(
         &client,
@@ -645,8 +645,9 @@ static QUEUED: [Cron; 1] =
 async fn at_the_stop_a_write_that_still_waits_is_dropped_in_time() {
     let silent = silent().await;
     let url = format!("postgres://cron@{}/cron", silent.local_addr().unwrap());
-    let db = Db::build(&url, NonZeroUsize::new(4).unwrap(), CONNECTION_WAIT_MAX).unwrap();
-    let scheduler = Scheduler::start(&QUEUED, db);
+    let database =
+        Database::build(&url, NonZeroUsize::new(4).unwrap(), CONNECTION_WAIT_MAX).unwrap();
+    let scheduler = Scheduler::start(&QUEUED, database);
     sleep(Duration::from_millis(500)).await;
     let stopped = Instant::now();
     scheduler.stop().await;
@@ -697,10 +698,10 @@ async fn child_whose_job_hangs() {
 /// as abandoned, and runs a slot of its own, which the killed one's late end can't touch.
 #[tokio::test]
 async fn a_pod_killed_mid_run_leaves_its_run_open_until_another_closes_it_once_overdue() {
-    let (database, client) = setup().await;
+    let (test_database, client) = setup().await;
     let mut child = Command::new(std::env::current_exe().unwrap())
         .args(["--exact", "child_whose_job_hangs", "--ignored", "--nocapture"])
-        .env(CHILD_DATABASE_URL, database.url())
+        .env(CHILD_DATABASE_URL, test_database.url())
         .stdout(Stdio::null())
         .kill_on_drop(true)
         .spawn()
@@ -726,14 +727,14 @@ async fn a_pod_killed_mid_run_leaves_its_run_open_until_another_closes_it_once_o
     let started = OffsetDateTime::from_unix_timestamp_nanos(i128::from(open.started_at) * 1_000);
     let to_overdue = started.unwrap() + HANGS_TIMEOUT + OVERDUE_AFTER - now;
     let almost = to_overdue - time::Duration::seconds(1);
-    let almost_overdue = Scheduler::start(&AFTER_KILL, db_ahead(database.url(), almost));
+    let almost_overdue = Scheduler::start(&AFTER_KILL, database_ahead(test_database.url(), almost));
     sleep(Duration::from_millis(300)).await;
     almost_overdue.stop().await;
     assert_eq!(runs(&client, "killed-mid-run").await, std::slice::from_ref(&open));
     assert_eq!(AFTER_KILL_CALLS.load(Ordering::SeqCst), 0);
 
     let past = to_overdue + HANGS_EVERY;
-    let after = Scheduler::start(&AFTER_KILL, db_ahead(database.url(), past));
+    let after = Scheduler::start(&AFTER_KILL, database_ahead(test_database.url(), past));
     let runs = until_finished(&client, "killed-mid-run", 2).await;
     after.stop().await;
 
@@ -756,7 +757,7 @@ static RETRIES: [Cron; 1] =
 /// within 3s, and the run that the claim makes starts 5s on all the same.
 #[tokio::test]
 async fn a_claim_that_fails_is_tried_again_after_a_pause() {
-    let (database, client) = setup().await;
+    let (test_database, client) = setup().await;
     // An overdue run, which the claim closes first, of a slot of an hour ago, as the cron's 30s
     // start one at each minute.
     client
@@ -774,7 +775,7 @@ async fn a_claim_that_fails_is_tried_again_after_a_pause() {
 
     #[expect(clippy::disallowed_methods, reason = "when the scheduler started, by the wall")]
     let started = OffsetDateTime::now_utc();
-    let scheduler = Scheduler::on(&RETRIES, database.url());
+    let scheduler = Scheduler::on(&RETRIES, test_database.url());
     sleep(Duration::from_millis(2_500)).await;
     client.batch_execute("ROLLBACK").await.unwrap();
     let runs = until(&client, "retries", |runs| runs.len() == 2 && runs[1].finished_at.is_some());
@@ -786,7 +787,10 @@ async fn a_claim_that_fails_is_tried_again_after_a_pause() {
     let started =
         i64::try_from((started - OffsetDateTime::UNIX_EPOCH).whole_microseconds()).unwrap();
     let after = runs[1].started_at - started;
-    assert!((micros(Duration::from_millis(4_900))..micros(WAIT_MAX)).contains(&after), "{after}us");
+    assert!(
+        (microseconds(Duration::from_millis(4_900))..microseconds(WAIT_MAX)).contains(&after),
+        "{after}us"
+    );
 }
 
 static OLD: [Cron; 1] = [Cron::new("long-ago", EVERY, Duration::from_secs(5), |_, _| {
@@ -802,8 +806,8 @@ static RECENT: [Cron; 1] = [Cron::new("not-so-long-ago", EVERY, Duration::from_s
 /// first day, and keeps those that one finished on the 25th, and its own.
 #[tokio::test]
 async fn prune_cron_runs_deletes_the_runs_that_finished_30_days_ago_and_no_later_one() {
-    let (database, client) = setup().await;
-    let on_day = |day| db_ahead(database.url(), time::Duration::days(day));
+    let (test_database, client) = setup().await;
+    let on_day = |day| database_ahead(test_database.url(), time::Duration::days(day));
     let first = Scheduler::start(&OLD, on_day(0));
     until_finished(&client, "long-ago", 2).await;
     first.stop().await;
@@ -815,7 +819,7 @@ async fn prune_cron_runs_deletes_the_runs_that_finished_30_days_ago_and_no_later
     let last = Scheduler::start(&[], on_day(31));
     // Its own prune, once it has finished, which it does after it has deleted: one that started
     // days after the 25th's runs.
-    let day_after = recent.last().unwrap().started_at + micros(Duration::from_hours(24));
+    let day_after = recent.last().unwrap().started_at + microseconds(Duration::from_hours(24));
     let pruned = until(&client, "prune-cron-runs", |runs| {
         runs.iter().any(|run| run.started_at > day_after && run.finished_at.is_some())
     });
@@ -835,7 +839,7 @@ async fn prune_cron_runs_deletes_the_runs_that_finished_30_days_ago_and_no_later
 /// key ever comes to. It leaves the open run of another such key, whose deadline is still to come.
 #[tokio::test]
 async fn prune_cron_runs_closes_the_overdue_run_of_a_key_that_no_cron_claims() {
-    let (database, client) = setup().await;
+    let (test_database, client) = setup().await;
     client
         .batch_execute(
             "INSERT INTO cron_runs (key, interval_ms, slot, started_at, deadline)
@@ -848,7 +852,7 @@ async fn prune_cron_runs_closes_the_overdue_run_of_a_key_that_no_cron_claims() {
         .await
         .unwrap();
 
-    let scheduler = Scheduler::on(&[], database.url());
+    let scheduler = Scheduler::on(&[], test_database.url());
     until_finished(&client, "prune-cron-runs", 1).await;
     scheduler.stop().await;
 
@@ -865,21 +869,21 @@ async fn prune_cron_runs_closes_the_overdue_run_of_a_key_that_no_cron_claims() {
 /// 10th, and leaves the one that isn't archived.
 #[tokio::test]
 async fn purge_archived_samples_deletes_the_samples_archived_past_the_age_and_no_other() {
-    let (database, client) = setup().await;
+    let (test_database, client) = setup().await;
     let cipher = seal::testing::cipher();
-    let indexes = bidx::testing::indexes();
-    let at = |days| db_ahead(database.url(), time::Duration::days(days));
-    let sample = || db::queries::samples::NewSample {
-        non_empty_text: db::types::NonEmptyText::try_from("a".to_owned()).unwrap(),
-        non_empty_bytea: db::types::NonEmptyBytea::try_from(vec![0]).unwrap(),
-        pos_smallint: db::types::PosSmallint::try_from(1).unwrap(),
-        pos_int: db::types::PosInt::try_from(1).unwrap(),
-        pos_bigint: db::types::PosBigint::try_from(1).unwrap(),
-        non_neg_smallint: db::types::NonNegSmallint::try_from(0).unwrap(),
-        non_neg_int: db::types::NonNegInt::try_from(0).unwrap(),
-        non_neg_bigint: db::types::NonNegBigint::try_from(0).unwrap(),
-        tautology: db::types::Tautology,
-        uuidv7: db::types::Uuidv7::try_from(uuid::Uuid::from_u128(
+    let indexes = blind_index::testing::indexes();
+    let at = |days| database_ahead(test_database.url(), time::Duration::days(days));
+    let sample = || database::queries::samples::NewSample {
+        non_empty_text: database::types::NonEmptyText::try_from("a".to_owned()).unwrap(),
+        non_empty_bytea: database::types::NonEmptyBytea::try_from(vec![0]).unwrap(),
+        positive_smallint: database::types::PositiveSmallint::try_from(1).unwrap(),
+        positive_integer: database::types::PositiveInteger::try_from(1).unwrap(),
+        positive_bigint: database::types::PositiveBigint::try_from(1).unwrap(),
+        non_negative_smallint: database::types::NonNegativeSmallint::try_from(0).unwrap(),
+        non_negative_integer: database::types::NonNegativeInteger::try_from(0).unwrap(),
+        non_negative_bigint: database::types::NonNegativeBigint::try_from(0).unwrap(),
+        tautology: database::types::Tautology,
+        uuidv7: database::types::Uuidv7::try_from(uuid::Uuid::from_u128(
             0x0190_0000_0000_7000_8000_0000_0000_0000,
         ))
         .unwrap(),
@@ -887,7 +891,7 @@ async fn purge_archived_samples_deletes_the_samples_archived_past_the_age_and_no
     // A secret of each sample's own, as a second sample with one is refused.
     let mut created = Vec::new();
     for secret in ["a secret", "another secret", "a third secret"] {
-        let secret = db::types::NonEmptyText::try_from(secret.to_owned()).unwrap();
+        let secret = database::types::NonEmptyText::try_from(secret.to_owned()).unwrap();
         let outcome = samples::create(&at(0), &cipher, &indexes, sample(), secret, None).await;
         let outcome = outcome.unwrap();
         let CreateOutcome::Created(stored) = outcome else { panic!("{outcome:?}") };

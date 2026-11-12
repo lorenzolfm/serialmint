@@ -28,7 +28,7 @@ use telemetry::Requests;
 use tokio::net::TcpListener;
 
 use crate::{
-    failure::{self, DbFailure},
+    failure::{self, DatabaseFailure},
     parse::FieldError,
     rest::limit::{Limited, Serving},
     state::AppState,
@@ -201,16 +201,20 @@ impl From<PathRejection> for Refusal {
 }
 
 /// What a client gets for a failure of the database: the status for what the client can do about
-/// it, with [`DbFailure`]'s message. The error itself goes to the log.
-fn db_refusal(error: &db::Error) -> Refusal {
+/// it, with [`DatabaseFailure`]'s message. The error itself goes to the log.
+fn database_refusal(error: &database::Error) -> Refusal {
     tracing::error!(%error, "database error");
-    let failure = DbFailure::of(error);
+    let failure = DatabaseFailure::of(error);
     let status = match failure {
         // A conflict too, as the same request can get through. Not 409, which says that the
         // target's state refuses the request, as an archive of an archived sample does, and which
         // no retry gets through.
-        DbFailure::Unavailable | DbFailure::Conflicted => StatusCode::SERVICE_UNAVAILABLE,
-        DbFailure::CommitUnknown | DbFailure::Internal => StatusCode::INTERNAL_SERVER_ERROR,
+        DatabaseFailure::Unavailable | DatabaseFailure::Conflicted => {
+            StatusCode::SERVICE_UNAVAILABLE
+        },
+        DatabaseFailure::CommitUnknown | DatabaseFailure::Internal => {
+            StatusCode::INTERNAL_SERVER_ERROR
+        },
     };
     Refusal::new(status, failure.message())
 }
@@ -250,7 +254,7 @@ mod tests {
         response::IntoResponse,
         routing::any,
     };
-    use db::{Db, Found, WaitTimeout};
+    use database::{Database, Found, WaitTimeout};
     use deadpool::managed::TimeoutType;
     use diesel::result::{DatabaseErrorKind, Error as DieselError};
     use tokio::{
@@ -260,7 +264,7 @@ mod tests {
     };
     use tower::ServiceExt as _;
 
-    use super::{db_refusal, limit::Limited, router, serve_on, served};
+    use super::{database_refusal, limit::Limited, router, serve_on, served};
     use stop::{Draining, Tasks};
 
     use crate::{state::AppState, testing::Served};
@@ -285,18 +289,18 @@ mod tests {
             (StatusCode::INTERNAL_SERVER_ERROR, "the change may or may not have been made");
         let internal = (StatusCode::INTERNAL_SERVER_ERROR, "internal error");
         let cases = [
-            (db::Error::Pool(db::PoolError::Timeout(TimeoutType::Wait)), unavailable),
-            (db::Error::Query(refused(SerializationFailure)), conflicted),
-            (db::Error::Aborted(SerializationFailure), conflicted),
-            (db::Error::CommitUnknown(refused(UniqueViolation)), unknown),
-            (db::Error::Query(refused(UniqueViolation)), internal),
-            (db::Error::Aborted(UniqueViolation), internal),
-            (db::Error::RowCount { expected: 1..=1, found: Found::Exactly(0) }, internal),
-            (db::Error::RowCount { expected: 0..=1, found: Found::PastMax }, internal),
+            (database::Error::Pool(database::PoolError::Timeout(TimeoutType::Wait)), unavailable),
+            (database::Error::Query(refused(SerializationFailure)), conflicted),
+            (database::Error::Aborted(SerializationFailure), conflicted),
+            (database::Error::CommitUnknown(refused(UniqueViolation)), unknown),
+            (database::Error::Query(refused(UniqueViolation)), internal),
+            (database::Error::Aborted(UniqueViolation), internal),
+            (database::Error::RowCount { expected: 1..=1, found: Found::Exactly(0) }, internal),
+            (database::Error::RowCount { expected: 0..=1, found: Found::PastMax }, internal),
         ];
 
         for (error, (status, message)) in cases {
-            let response = db_refusal(&error).into_response();
+            let response = database_refusal(&error).into_response();
 
             assert_eq!(response.status(), status, "{error}");
             let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
@@ -321,12 +325,13 @@ mod tests {
     async fn readyz_is_200_until_the_signal_and_503_from_then() {
         let wait = WaitTimeout::new(WAIT_MAX).unwrap();
         // Building the pool reaches no server, and `/readyz` asks none.
-        let db = Db::build("postgres://scaffold@127.0.0.1:1/scaffold", NonZeroUsize::MIN, wait);
+        let database =
+            Database::build("postgres://scaffold@127.0.0.1:1/scaffold", NonZeroUsize::MIN, wait);
         let tasks = Tasks::new();
         let (draining, drain) = Draining::within(&tasks);
         let (cipher, indexes) =
-            (Arc::new(seal::testing::cipher()), Arc::new(bidx::testing::indexes()));
-        let router = router(AppState { db: db.unwrap(), cipher, indexes }, draining);
+            (Arc::new(seal::testing::cipher()), Arc::new(blind_index::testing::indexes()));
+        let router = router(AppState { database: database.unwrap(), cipher, indexes }, draining);
         let readyz = || Request::get("/readyz").body(Body::empty()).unwrap();
 
         let response = router.clone().oneshot(readyz()).await.unwrap();

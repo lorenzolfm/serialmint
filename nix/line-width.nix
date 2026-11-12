@@ -7,6 +7,10 @@
 # Characters and not bytes, as a line of `—` is a third as wide as its bytes. Counted as the bytes
 # that start a UTF-8 character, which are all but 0x80 to 0xBF, so that the count needs no locale,
 # which a Darwin sandbox may not have. A tab is one character.
+#
+# Not a `KEY=value` line of a `.env`, whose value is one word that nothing can break, as its parser
+# reads a line as one setting: a key's base64 is 88 characters of a 64-byte key, past what is left
+# beside a key of its full name. A comment there is held to the width as anywhere else.
 pkgs.writeShellApplication {
   name = "line-width";
   runtimeInputs = [
@@ -32,6 +36,7 @@ pkgs.writeShellApplication {
     fi
 
     if ! LC_ALL=C awk -v width=${toString width} '
+      FILENAME ~ /(^|\/)\.env$/ && /^[A-Z_][A-Z0-9_]*=/ { next }
       {
         line = $0
         gsub(/[\200-\277]/, "", line)

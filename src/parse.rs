@@ -6,8 +6,8 @@
 //! [`FromWire`] has an impl for `Option<T>` over each `T`'s:
 //!
 //! ```ignore
-//! let proto::CreateSampleRequest { pos_int, .. } = request;
-//! let pos_int: PosInt = parse!(pos_int)?; // an `int32`
+//! let proto::CreateSampleRequest { positive_integer, .. } = request;
+//! let positive_integer: PositiveInteger = parse!(positive_integer)?; // an `int32`
 //! let nickname: Option<NonEmptyText> = parse!(nickname)?; // an `optional string`
 //! ```
 //!
@@ -17,15 +17,15 @@
 
 use std::fmt;
 
-use db::types::{
-    NonEmptyBytea, NonEmptyText, NonNegBigint, NonNegInt, NonNegSmallint, PosBigint, PosInt,
-    PosSmallint, Tautology, Uuidv7,
+use database::types::{
+    NonEmptyBytea, NonEmptyText, NonNegativeBigint, NonNegativeInteger, NonNegativeSmallint,
+    PositiveBigint, PositiveInteger, PositiveSmallint, Tautology, Uuidv7,
 };
 use scaffold::features::samples::PageSize;
 use uuid::Uuid;
 
 /// A type from the value that the wire sends it as, `W`. The error says what is wrong with the
-/// value, and follows the field's name in the client's error: `pos_int` `is not positive`.
+/// value, and follows the field's name in the client's error: `positive_integer` `is not positive`.
 pub(crate) trait FromWire<W>: Sized {
     fn from_wire(wire: W) -> Result<Self, String>;
 }
@@ -37,7 +37,8 @@ pub(crate) struct FieldError {
     error: String,
 }
 
-/// What a client reads: the field's name, then what is wrong, as in `pos_int is not positive`.
+/// What a client reads: the field's name, then what is wrong, as in `positive_integer is not
+/// positive`.
 impl fmt::Display for FieldError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(formatter, "{} {}", self.field, self.error)
@@ -84,10 +85,10 @@ macro_rules! from_wire {
 from_wire! {
     NonEmptyText: String,
     NonEmptyBytea: Vec<u8>,
-    PosInt: i32,
-    PosBigint: i64,
-    NonNegInt: i32,
-    NonNegBigint: i64,
+    PositiveInteger: i32,
+    PositiveBigint: i64,
+    NonNegativeInteger: i32,
+    NonNegativeBigint: i64,
     Tautology: bool,
     PageSize: u32,
 }
@@ -109,7 +110,7 @@ macro_rules! from_wire_smallint {
     };
 }
 
-from_wire_smallint!(PosSmallint, NonNegSmallint);
+from_wire_smallint!(PositiveSmallint, NonNegativeSmallint);
 
 /// From the text that the wire sends a uuid as, as neither protobuf nor JSON has a uuid. Any form
 /// that both the uuid crate and Postgres read: hyphenated, plain or braced, in either case.
@@ -122,7 +123,7 @@ impl FromWire<String> for Uuidv7 {
 
 #[cfg(test)]
 mod tests {
-    use db::types::{NonEmptyText, PosInt, PosSmallint};
+    use database::types::{NonEmptyText, PositiveInteger, PositiveSmallint};
 
     fn refusal<T: std::fmt::Debug>(parsed: Result<T, super::FieldError>) -> String {
         parsed.unwrap_err().to_string()
@@ -130,12 +131,15 @@ mod tests {
 
     #[test]
     fn a_field_is_its_type_or_an_error_naming_it() {
-        let pos_int = 1;
-        let parsed: PosInt = parse!(pos_int).unwrap();
+        let positive_integer = 1;
+        let parsed: PositiveInteger = parse!(positive_integer).unwrap();
         assert_eq!(*parsed, 1);
 
-        let pos_int = 0;
-        assert_eq!(refusal::<PosInt>(parse!(pos_int)), "pos_int is not positive");
+        let positive_integer = 0;
+        assert_eq!(
+            refusal::<PositiveInteger>(parse!(positive_integer)),
+            "positive_integer is not positive"
+        );
     }
 
     /// The same call, on the `Option` that the wire makes of a field that may be absent.
@@ -154,7 +158,7 @@ mod tests {
 
         // Through the narrowing too: present and out of a smallint's range is refused.
         let rank = Some(32768);
-        let refused = refusal::<Option<PosSmallint>>(parse!(rank));
+        let refused = refusal::<Option<PositiveSmallint>>(parse!(rank));
         assert_eq!(refused, "rank is out of a smallint's range");
     }
 }

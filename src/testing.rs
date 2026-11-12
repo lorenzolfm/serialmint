@@ -4,7 +4,7 @@
 use std::{error::Error, future, net::SocketAddr, num::NonZeroUsize, sync::Arc, time::Duration};
 
 use axum::{Router, body::Body, http::Request, response::Response};
-use db::{Db, WaitTimeout, testing::Database};
+use database::{Database, WaitTimeout, testing::TestDatabase};
 use stop::{Drain, Draining, Tasks};
 use tokio::net::TcpListener;
 use tokio_postgres::{Client, NoTls};
@@ -18,7 +18,7 @@ const WAIT_MAX: Duration = Duration::from_secs(10);
 /// gRPC on loopback, as a client reaches it, and the REST router, over the same state.
 pub(crate) struct Served {
     /// Holds the database for as long as the test does.
-    pub(crate) database: Database,
+    pub(crate) test_database: TestDatabase,
     pub(crate) grpc_url: String,
     router: Router,
     /// Not draining for as long as the test runs.
@@ -30,11 +30,12 @@ pub(crate) struct Served {
 
 impl Served {
     pub(crate) async fn start() -> Result<Self, Box<dyn Error>> {
-        let database = db::testing::database().await;
+        let test_database = database::testing::test_database().await;
         let wait = WaitTimeout::new(WAIT_MAX).ok_or("a wait of zero")?;
-        let db = Db::build(database.url(), NonZeroUsize::MIN, wait)?;
+        let database = Database::build(test_database.url(), NonZeroUsize::MIN, wait)?;
         let cipher = Arc::new(seal::testing::cipher());
-        let state = AppState { db, cipher, indexes: Arc::new(bidx::testing::indexes()) };
+        let state =
+            AppState { database, cipher, indexes: Arc::new(blind_index::testing::indexes()) };
 
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let address: SocketAddr = listener.local_addr()?;
@@ -47,7 +48,7 @@ impl Served {
 
         let router = crate::rest::router(state, draining);
         let grpc_url = format!("http://{address}");
-        Ok(Self { database, grpc_url, router, _drain: drain, _tasks: tasks })
+        Ok(Self { test_database, grpc_url, router, _drain: drain, _tasks: tasks })
     }
 
     /// The REST server's response to `request`, through the router that it serves.
@@ -64,7 +65,7 @@ impl Served {
     /// cluster's SERIALIZABLE would keep each of its statements in the SSI bookkeeping that every
     /// test's database shares, as long as any test holds a transaction open.
     pub(crate) async fn look(&self) -> Result<Client, tokio_postgres::Error> {
-        let (client, connection) = tokio_postgres::connect(self.database.url(), NoTls).await?;
+        let (client, connection) = tokio_postgres::connect(self.test_database.url(), NoTls).await?;
         tokio::spawn(connection);
         client.batch_execute("SET default_transaction_isolation = 'read committed'").await?;
         Ok(client)

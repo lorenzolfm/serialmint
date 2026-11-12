@@ -1,7 +1,7 @@
 //! The keys held to the data under them. The first boot after the `key_checks` migration seals a
-//! fixed value under each class's key and makes a fixed tag under `BIDX_KEY`, and records the
-//! three. Every boot after opens each value and makes the tag again, and one whose keys don't give
-//! them back stops before it seals or tags anything, naming the setting that differs.
+//! fixed value under each class's key and makes a fixed tag under `BLIND_INDEX_KEY`, and records
+//! the three. Every boot after opens each value and makes the tag again, and one whose keys don't
+//! give them back stops before it seals or tags anything, naming the setting that differs.
 //!
 //! So a key that changes is a boot that fails, where it would otherwise serve: its cipher would
 //! seal new rows under the same id as the old ones, which nothing could tell apart, and every old
@@ -16,16 +16,16 @@
 
 use std::fmt;
 
-use bidx::{Indexes, KeyCheckBidx};
-use db::{
-    Db,
+use blind_index::{Indexes, KeyCheckBlindIndex};
+use database::{
+    Database,
     queries::key_checks,
-    types::{Bidx, SealedBytea},
+    types::{BlindIndex, SealedBytea},
 };
 use seal::{Ciphertext, Class, KeyId, Open, OpenError, Regular, Seal, SealError, Sensitive};
 use tracing::Instrument;
 
-use crate::env::key_setting;
+use crate::environment::key_setting;
 
 /// What the first boot seals under each class's key, and every boot after opens. Not a secret: what
 /// it tells is whether a key opens it.
@@ -41,7 +41,7 @@ pub(crate) enum Checked {
 /// Why the check failed: the database, or a key that isn't the one that the data is under.
 #[derive(Debug)]
 pub(crate) enum KeyCheckError {
-    Db(db::Error),
+    Database(database::Error),
     /// The fixed value wasn't sealed, as the OS gave no nonce.
     Seal(SealError),
     /// The class's key doesn't open what the first boot sealed under its own.
@@ -49,14 +49,14 @@ pub(crate) enum KeyCheckError {
     /// The class's key opens what is recorded, to a value that isn't the fixed one: a row that
     /// the boot didn't write.
     NotTheValue(KeyId),
-    /// `BIDX_KEY` makes another tag of the fixed value than the first boot's.
-    OtherBidxKey,
+    /// `BLIND_INDEX_KEY` makes another tag of the fixed value than the first boot's.
+    OtherBlindIndexKey,
 }
 
 impl fmt::Display for KeyCheckError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Db(error) => write!(formatter, "the key checks: {error}"),
+            Self::Database(error) => write!(formatter, "the key checks: {error}"),
             Self::Seal(error) => write!(formatter, "the key checks: {error}"),
             Self::OtherKey(id, error) => write!(
                 formatter,
@@ -69,9 +69,9 @@ impl fmt::Display for KeyCheckError {
                 "{}: opens the database's key check to another value, which no boot wrote",
                 key_setting(*id)
             ),
-            Self::OtherBidxKey => formatter.write_str(
-                "BIDX_KEY: not the key that the database's tags are under, as it makes another tag \
-                 of the key check than the first boot did",
+            Self::OtherBlindIndexKey => formatter.write_str(
+                "BLIND_INDEX_KEY: not the key that the database's tags are under, as it makes \
+                 another tag of the key check than the first boot did",
             ),
         }
     }
@@ -84,26 +84,26 @@ impl std::error::Error for KeyCheckError {}
 /// two boots at once record one: the second fails to serialize, and reads the first's. A trace of
 /// its own, a `key check` span, which its transaction is under.
 pub(crate) async fn check(
-    db: &Db,
+    database: &Database,
     cipher: &(impl Seal + Open),
     indexes: &Indexes,
 ) -> Result<Checked, KeyCheckError> {
-    checked(db, cipher, indexes).instrument(tracing::info_span!("key check")).await
+    checked(database, cipher, indexes).instrument(tracing::info_span!("key check")).await
 }
 
 /// What [`check`] does, under its span.
 async fn checked(
-    db: &Db,
+    database: &Database,
     cipher: &(impl Seal + Open),
     indexes: &Indexes,
 ) -> Result<Checked, KeyCheckError> {
     let (sensitive, regular): (Ciphertext<Sensitive>, Ciphertext<Regular>) =
         cipher.seal(&(VALUE, VALUE)).map_err(KeyCheckError::Seal)?;
-    let tag = KeyCheckBidx::generate(indexes);
-    let ours = Bidx::from(&tag);
-    let recorded = db.write(async move |conn| {
+    let tag = KeyCheckBlindIndex::generate(indexes);
+    let ours = BlindIndex::from(&tag);
+    let recorded = database.write(async move |connection| {
         // Reads.
-        let recorded = key_checks::find(conn).await?;
+        let recorded = key_checks::find(connection).await?;
 
         // Refusal gates, before the first write: the row there is what the keys are held to.
         if recorded.is_some() {
@@ -111,18 +111,18 @@ async fn checked(
         }
 
         // Writes.
-        key_checks::create(conn, &sensitive, &regular, &tag).await?;
+        key_checks::create(connection, &sensitive, &regular, &tag).await?;
 
         // Success.
         Ok(None)
     });
-    let Some(recorded) = recorded.await.map_err(KeyCheckError::Db)? else {
+    let Some(recorded) = recorded.await.map_err(KeyCheckError::Database)? else {
         return Ok(Checked::Recorded);
     };
     opens(cipher, &recorded.sensitive)?;
     opens(cipher, &recorded.regular)?;
-    if recorded.bidx != ours {
-        return Err(KeyCheckError::OtherBidxKey);
+    if recorded.blind_index != ours {
+        return Err(KeyCheckError::OtherBlindIndexKey);
     }
     Ok(Checked::Matched)
 }
@@ -140,7 +140,7 @@ fn opens<C: Class>(cipher: &impl Open, sealed: &SealedBytea<C>) -> Result<(), Ke
 mod tests {
     use std::{num::NonZeroUsize, time::Duration};
 
-    use db::{Db, WaitTimeout, testing::Database};
+    use database::{Database, WaitTimeout, testing::TestDatabase};
     use seal::{Cipher, Ciphertext, Key, KeyId, Keys, OpenError, Seal, Sensitive};
     use tokio_postgres::{NoTls, error::SqlState};
 
@@ -149,10 +149,11 @@ mod tests {
     /// Far more than any test here waits for a connection.
     const CONNECTION_WAIT_MAX: WaitTimeout = WaitTimeout::new(Duration::from_secs(10)).unwrap();
 
-    async fn setup() -> (Database, Db) {
-        let database = db::testing::database().await;
-        let db = Db::build(database.url(), NonZeroUsize::MIN, CONNECTION_WAIT_MAX).unwrap();
-        (database, db)
+    async fn setup() -> (TestDatabase, Database) {
+        let test_database = database::testing::test_database().await;
+        let database =
+            Database::build(test_database.url(), NonZeroUsize::MIN, CONNECTION_WAIT_MAX).unwrap();
+        (test_database, database)
     }
 
     fn key(text: &str) -> Key {
@@ -175,26 +176,26 @@ mod tests {
     /// The first boot records the keys, and each boot after on the same keys matches them.
     #[tokio::test]
     async fn the_first_boot_records_the_keys_and_each_after_matches_them() {
-        let (_database, db) = setup().await;
-        let (cipher, indexes) = (seal::testing::cipher(), bidx::testing::indexes());
+        let (_test_database, database) = setup().await;
+        let (cipher, indexes) = (seal::testing::cipher(), blind_index::testing::indexes());
 
-        assert_eq!(check(&db, &cipher, &indexes).await.unwrap(), Checked::Recorded);
-        assert_eq!(check(&db, &cipher, &indexes).await.unwrap(), Checked::Matched);
-        assert_eq!(check(&db, &cipher, &indexes).await.unwrap(), Checked::Matched);
+        assert_eq!(check(&database, &cipher, &indexes).await.unwrap(), Checked::Recorded);
+        assert_eq!(check(&database, &cipher, &indexes).await.unwrap(), Checked::Matched);
+        assert_eq!(check(&database, &cipher, &indexes).await.unwrap(), Checked::Matched);
     }
 
-    /// A boot whose key of either class, or whose `BIDX_KEY`, isn't the first boot's fails, and
-    /// names the setting, and never the key. The keys recorded stay as they were.
+    /// A boot whose key of either class, or whose `BLIND_INDEX_KEY`, isn't the first boot's fails,
+    /// and names the setting, and never the key. The keys recorded stay as they were.
     #[tokio::test]
     async fn a_boot_under_another_key_fails_naming_its_setting() {
-        let (_database, db) = setup().await;
-        let indexes = bidx::testing::indexes();
-        check(&db, &seal::testing::cipher(), &indexes).await.unwrap();
+        let (_test_database, database) = setup().await;
+        let indexes = blind_index::testing::indexes();
+        check(&database, &seal::testing::cipher(), &indexes).await.unwrap();
 
         for (id, setting) in
             [(KeyId::Sensitive, "CIPHER_KEY_SENSITIVE"), (KeyId::Regular, "CIPHER_KEY_REGULAR")]
         {
-            let error = check(&db, &cipher_with_another(id), &indexes).await.unwrap_err();
+            let error = check(&database, &cipher_with_another(id), &indexes).await.unwrap_err();
             let KeyCheckError::OtherKey(found, OpenError::TagMismatch) = error else {
                 panic!("{error:?}");
             };
@@ -208,16 +209,16 @@ mod tests {
             );
         }
 
-        let theirs = bidx::Indexes::new(&format!("{}==", "A".repeat(86)).parse().unwrap());
-        let error = check(&db, &seal::testing::cipher(), &theirs).await.unwrap_err();
-        assert!(matches!(error, KeyCheckError::OtherBidxKey), "{error:?}");
+        let theirs = blind_index::Indexes::new(&format!("{}==", "A".repeat(86)).parse().unwrap());
+        let error = check(&database, &seal::testing::cipher(), &theirs).await.unwrap_err();
+        assert!(matches!(error, KeyCheckError::OtherBlindIndexKey), "{error:?}");
         assert_eq!(
             error.to_string(),
-            "BIDX_KEY: not the key that the database's tags are under, as it makes another tag of \
-             the key check than the first boot did",
+            "BLIND_INDEX_KEY: not the key that the database's tags are under, as it makes another \
+             tag of the key check than the first boot did",
         );
 
-        let checked = check(&db, &seal::testing::cipher(), &indexes).await.unwrap();
+        let checked = check(&database, &seal::testing::cipher(), &indexes).await.unwrap();
         assert_eq!(checked, Checked::Matched);
     }
 
@@ -225,12 +226,13 @@ mod tests {
     /// under the key, to another value, which the check refuses as the row's and not the key's.
     #[tokio::test]
     async fn a_key_check_of_another_value_is_refused() {
-        let (database, db) = setup().await;
-        let (cipher, indexes) = (seal::testing::cipher(), bidx::testing::indexes());
-        check(&db, &cipher, &indexes).await.unwrap();
+        let (test_database, database) = setup().await;
+        let (cipher, indexes) = (seal::testing::cipher(), blind_index::testing::indexes());
+        check(&database, &cipher, &indexes).await.unwrap();
         let other: Ciphertext<Sensitive> = cipher.seal(b"another value").unwrap();
         assert_ne!(VALUE, b"another value");
-        let (client, connection) = tokio_postgres::connect(database.url(), NoTls).await.unwrap();
+        let (client, connection) =
+            tokio_postgres::connect(test_database.url(), NoTls).await.unwrap();
         tokio::spawn(connection);
         client
             .batch_execute("ALTER TABLE key_checks DISABLE TRIGGER key_checks_fixed")
@@ -239,7 +241,7 @@ mod tests {
         let update = "UPDATE key_checks SET sensitive = $1::bytea";
         client.execute(update, &[&other.as_bytes()]).await.unwrap();
 
-        let error = check(&db, &cipher, &indexes).await.unwrap_err();
+        let error = check(&database, &cipher, &indexes).await.unwrap_err();
         assert!(matches!(error, KeyCheckError::NotTheValue(KeyId::Sensitive)), "{error:?}");
         assert_eq!(
             error.to_string(),

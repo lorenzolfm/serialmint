@@ -27,7 +27,7 @@ use axum::{
     routing::{get, post},
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
-use db::{
+use database::{
     Page,
     queries::samples::NewSample,
     types::{NonEmptyBytea, NonEmptyText, Uuidv7},
@@ -66,11 +66,11 @@ impl From<SampleRefusal> for Refusal {
     }
 }
 
-/// The database's failure as [`rest::db_refusal`] says, and the server's own, a secret or a note
-/// that didn't seal or open, as a 500 that says no more.
+/// The database's failure as [`rest::database_refusal`] says, and the server's own, a secret or a
+/// note that didn't seal or open, as a 500 that says no more.
 fn failure_refusal(error: &features::samples::Error) -> Refusal {
     match SampleFailure::of(error) {
-        SampleFailure::Db(error) => rest::db_refusal(error),
+        SampleFailure::Database(error) => rest::database_refusal(error),
         SampleFailure::Internal => {
             tracing::error!(%error, "a sample failed");
             Refusal::internal()
@@ -89,12 +89,12 @@ struct CreateBody {
     non_empty_bytea: Base64,
     // A 32-bit integer, as JSON has no 16-bit one either, so that one out of a smallint's range is
     // refused as it is in gRPC.
-    pos_smallint: i32,
-    pos_int: i32,
-    pos_bigint: i64,
-    non_neg_smallint: i32,
-    non_neg_int: i32,
-    non_neg_bigint: i64,
+    positive_smallint: i32,
+    positive_integer: i32,
+    positive_bigint: i64,
+    non_negative_smallint: i32,
+    non_negative_integer: i32,
+    non_negative_bigint: i64,
     tautology: bool,
     uuidv7: String,
     secret: String,
@@ -122,7 +122,7 @@ async fn create(
     let (sample, secret, note) = parse_body(body)?;
 
     let (cipher, indexes) = (state.cipher.as_ref(), state.indexes.as_ref());
-    match features::samples::create(&state.db, cipher, indexes, sample, secret, note).await {
+    match features::samples::create(&state.database, cipher, indexes, sample, secret, note).await {
         Ok(CreateOutcome::Created(sample)) => {
             assert!(sample.archived_at.is_none());
             let location = format!("/samples/{}", uuid_text(sample.public_id));
@@ -141,7 +141,7 @@ async fn get_sample(
     let public_id = parse!(public_id)?;
 
     let (cipher, indexes) = (state.cipher.as_ref(), state.indexes.as_ref());
-    match features::samples::get(&state.db, cipher, indexes, public_id).await {
+    match features::samples::get(&state.database, cipher, indexes, public_id).await {
         Ok(Some(sample)) => {
             assert_eq!(sample.public_id, public_id);
             Ok(Json(sample_body(sample)?))
@@ -170,7 +170,7 @@ async fn list(
     let after = parse!(after)?;
 
     let (cipher, indexes) = (state.cipher.as_ref(), state.indexes.as_ref());
-    match features::samples::list(&state.db, cipher, indexes, after, page_size).await {
+    match features::samples::list(&state.database, cipher, indexes, after, page_size).await {
         Ok(page) => Ok(Json(page_body(page)?)),
         Err(error) => Err(failure_refusal(&error)),
     }
@@ -184,7 +184,7 @@ async fn archive(
     let public_id = parse!(public_id)?;
 
     let (cipher, indexes) = (state.cipher.as_ref(), state.indexes.as_ref());
-    match features::samples::archive(&state.db, cipher, indexes, public_id).await {
+    match features::samples::archive(&state.database, cipher, indexes, public_id).await {
         Ok(ArchiveOutcome::Archived(sample)) => {
             // The feature holds the public id to the one asked for.
             assert!(sample.archived_at.is_some());
@@ -205,12 +205,12 @@ fn parse_body(body: CreateBody) -> Result<Parsed, Refusal> {
     let CreateBody {
         non_empty_text,
         non_empty_bytea,
-        pos_smallint,
-        pos_int,
-        pos_bigint,
-        non_neg_smallint,
-        non_neg_int,
-        non_neg_bigint,
+        positive_smallint,
+        positive_integer,
+        positive_bigint,
+        non_negative_smallint,
+        non_negative_integer,
+        non_negative_bigint,
         tautology,
         uuidv7,
         secret,
@@ -220,12 +220,12 @@ fn parse_body(body: CreateBody) -> Result<Parsed, Refusal> {
     let sample = NewSample {
         non_empty_text: parse!(non_empty_text)?,
         non_empty_bytea: parse!(non_empty_bytea)?,
-        pos_smallint: parse!(pos_smallint)?,
-        pos_int: parse!(pos_int)?,
-        pos_bigint: parse!(pos_bigint)?,
-        non_neg_smallint: parse!(non_neg_smallint)?,
-        non_neg_int: parse!(non_neg_int)?,
-        non_neg_bigint: parse!(non_neg_bigint)?,
+        positive_smallint: parse!(positive_smallint)?,
+        positive_integer: parse!(positive_integer)?,
+        positive_bigint: parse!(positive_bigint)?,
+        non_negative_smallint: parse!(non_negative_smallint)?,
+        non_negative_integer: parse!(non_negative_integer)?,
+        non_negative_bigint: parse!(non_negative_bigint)?,
         tautology: parse!(tautology)?,
         uuidv7: parse!(uuidv7)?,
     };
@@ -238,12 +238,12 @@ struct SampleBody {
     public_id: String,
     non_empty_text: String,
     non_empty_bytea: String,
-    pos_smallint: i16,
-    pos_int: i32,
-    pos_bigint: i64,
-    non_neg_smallint: i16,
-    non_neg_int: i32,
-    non_neg_bigint: i64,
+    positive_smallint: i16,
+    positive_integer: i32,
+    positive_bigint: i64,
+    non_negative_smallint: i16,
+    non_negative_integer: i32,
+    non_negative_bigint: i64,
     tautology: bool,
     uuidv7: String,
     created_at: String,
@@ -296,12 +296,12 @@ fn sample_body(sample: Sample) -> Result<SampleBody, Refusal> {
             NewSample {
                 non_empty_text,
                 non_empty_bytea,
-                pos_smallint,
-                pos_int,
-                pos_bigint,
-                non_neg_smallint,
-                non_neg_int,
-                non_neg_bigint,
+                positive_smallint,
+                positive_integer,
+                positive_bigint,
+                non_negative_smallint,
+                non_negative_integer,
+                non_negative_bigint,
                 tautology,
                 uuidv7,
             },
@@ -311,12 +311,12 @@ fn sample_body(sample: Sample) -> Result<SampleBody, Refusal> {
         public_id: uuid_text(public_id),
         non_empty_text: non_empty_text.into_string(),
         non_empty_bytea: STANDARD.encode(non_empty_bytea.into_vec()),
-        pos_smallint: *pos_smallint,
-        pos_int: *pos_int,
-        pos_bigint: *pos_bigint,
-        non_neg_smallint: *non_neg_smallint,
-        non_neg_int: *non_neg_int,
-        non_neg_bigint: *non_neg_bigint,
+        positive_smallint: *positive_smallint,
+        positive_integer: *positive_integer,
+        positive_bigint: *positive_bigint,
+        non_negative_smallint: *non_negative_smallint,
+        non_negative_integer: *non_negative_integer,
+        non_negative_bigint: *non_negative_bigint,
         tautology: *tautology,
         uuidv7: uuid_text(uuidv7),
         created_at: timestamp(created_at)?,
@@ -369,12 +369,12 @@ mod tests {
         json!({
             "non_empty_text": "a",
             "non_empty_bytea": "AA==",
-            "pos_smallint": 32767,
-            "pos_int": i32::MAX,
-            "pos_bigint": 1,
-            "non_neg_smallint": 0,
-            "non_neg_int": 0,
-            "non_neg_bigint": i64::MAX,
+            "positive_smallint": 32767,
+            "positive_integer": i32::MAX,
+            "positive_bigint": 1,
+            "non_negative_smallint": 0,
+            "non_negative_integer": 0,
+            "non_negative_bigint": i64::MAX,
             "tautology": true,
             "uuidv7": V7,
             "secret": SECRET,
@@ -448,12 +448,12 @@ mod tests {
                 'public_id', public_id::text,
                 'non_empty_text', non_empty_text::text,
                 'non_empty_bytea', encode(non_empty_bytea::bytea, 'base64'),
-                'pos_smallint', pos_smallint::smallint,
-                'pos_int', pos_int::integer,
-                'pos_bigint', pos_bigint::bigint,
-                'non_neg_smallint', non_neg_smallint::smallint,
-                'non_neg_int', non_neg_int::integer,
-                'non_neg_bigint', non_neg_bigint::bigint,
+                'positive_smallint', positive_smallint::smallint,
+                'positive_integer', positive_integer::integer,
+                'positive_bigint', positive_bigint::bigint,
+                'non_negative_smallint', non_negative_smallint::smallint,
+                'non_negative_integer', non_negative_integer::integer,
+                'non_negative_bigint', non_negative_bigint::bigint,
                 'tautology', tautology::boolean,
                 'uuidv7', uuidv7::text,
                 'created_at', regexp_replace(
@@ -467,7 +467,7 @@ mod tests {
         let rows = client.query(select, &[]).await?;
         rows.iter()
             .map(|row| {
-                use db::queries::samples::{NoteClass, SecretClass};
+                use database::queries::samples::{NoteClass, SecretClass};
 
                 let mut sample: Value = serde_json::from_str(row.try_get::<_, &str>(0)?).unwrap();
                 let (secret, note): (Vec<u8>, Option<Vec<u8>>) = (row.try_get(1)?, row.try_get(2)?);
@@ -544,21 +544,27 @@ mod tests {
             (with("non_empty_bytea", json!("AA=")), "non_empty_bytea is not base64"),
             (with("non_empty_bytea", json!("AA-_")), "non_empty_bytea is not base64"),
             (with("non_empty_bytea", json!("not base64")), "non_empty_bytea is not base64"),
-            (with("pos_smallint", json!(0)), "pos_smallint is not positive"),
-            (with("pos_smallint", json!(-1)), "pos_smallint is not positive"),
-            (with("pos_smallint", json!(32768)), "pos_smallint is out of a smallint's range"),
-            (with("pos_smallint", json!(-32769)), "pos_smallint is out of a smallint's range"),
-            (with("pos_int", json!(0)), "pos_int is not positive"),
-            (with("pos_int", json!(i32::MIN)), "pos_int is not positive"),
-            (with("pos_bigint", json!(0)), "pos_bigint is not positive"),
-            (with("pos_bigint", json!(i64::MIN)), "pos_bigint is not positive"),
-            (with("non_neg_smallint", json!(-1)), "non_neg_smallint is negative"),
+            (with("positive_smallint", json!(0)), "positive_smallint is not positive"),
+            (with("positive_smallint", json!(-1)), "positive_smallint is not positive"),
             (
-                with("non_neg_smallint", json!(32768)),
-                "non_neg_smallint is out of a smallint's range",
+                with("positive_smallint", json!(32768)),
+                "positive_smallint is out of a smallint's range",
             ),
-            (with("non_neg_int", json!(-1)), "non_neg_int is negative"),
-            (with("non_neg_bigint", json!(-1)), "non_neg_bigint is negative"),
+            (
+                with("positive_smallint", json!(-32769)),
+                "positive_smallint is out of a smallint's range",
+            ),
+            (with("positive_integer", json!(0)), "positive_integer is not positive"),
+            (with("positive_integer", json!(i32::MIN)), "positive_integer is not positive"),
+            (with("positive_bigint", json!(0)), "positive_bigint is not positive"),
+            (with("positive_bigint", json!(i64::MIN)), "positive_bigint is not positive"),
+            (with("non_negative_smallint", json!(-1)), "non_negative_smallint is negative"),
+            (
+                with("non_negative_smallint", json!(32768)),
+                "non_negative_smallint is out of a smallint's range",
+            ),
+            (with("non_negative_integer", json!(-1)), "non_negative_integer is negative"),
+            (with("non_negative_bigint", json!(-1)), "non_negative_bigint is negative"),
             (with("tautology", json!(false)), "tautology is not true"),
             (with("secret", json!("")), "secret is empty"),
             (with("secret", json!("a\0b")), "secret holds a NUL character"),
@@ -591,10 +597,11 @@ mod tests {
     async fn names_the_first_field_that_breaks_its_rule() {
         let served = Served::start().await.unwrap();
 
-        let body = with_key(&with("pos_int", json!(0)), "tautology", json!(false));
+        let body = with_key(&with("positive_integer", json!(0)), "tautology", json!(false));
         let answer = create(&served, &body).await;
 
-        let refusal = (StatusCode::UNPROCESSABLE_ENTITY, message("pos_int is not positive"));
+        let refusal =
+            (StatusCode::UNPROCESSABLE_ENTITY, message("positive_integer is not positive"));
         assert_eq!((answer.status, answer.body), refusal);
     }
 
@@ -606,14 +613,20 @@ mod tests {
     async fn refuses_a_body_of_the_wrong_shape_naming_the_key_and_writes_nothing() {
         let served = Served::start().await.unwrap();
         let mut left_out = taken();
-        left_out.as_object_mut().unwrap().remove("pos_int");
+        left_out.as_object_mut().unwrap().remove("positive_integer");
 
         let shapes = [
-            (left_out, "missing field `pos_int`"),
-            (with("pos_int2", json!(1)), "unknown field `pos_int2`"),
-            (with("pos_int", json!("1")), "pos_int: invalid type: string"),
-            (with("pos_int", json!(2_147_483_648_i64)), "pos_int: invalid value: integer"),
-            (with("pos_int", json!(1.5)), "pos_int: invalid type: floating point"),
+            (left_out, "missing field `positive_integer`"),
+            (with("positive_integer2", json!(1)), "unknown field `positive_integer2`"),
+            (with("positive_integer", json!("1")), "positive_integer: invalid type: string"),
+            (
+                with("positive_integer", json!(2_147_483_648_i64)),
+                "positive_integer: invalid value: integer",
+            ),
+            (
+                with("positive_integer", json!(1.5)),
+                "positive_integer: invalid type: floating point",
+            ),
             (with("non_empty_bytea", json!([0])), "non_empty_bytea: invalid type: sequence"),
             (with("tautology", Value::Null), "tautology: invalid type: null"),
             (with("note", json!(1)), "note: invalid type: integer"),
@@ -626,7 +639,7 @@ mod tests {
             assert!(text.contains(expected), "{text:?} says nothing of {expected:?}");
         }
 
-        for text in ["{", "", "nope", "{\"pos_int\": 1"] {
+        for text in ["{", "", "nope", "{\"positive_integer\": 1"] {
             let answer = send(&served, post_json("/samples", text)).await;
             assert_eq!(answer.status, StatusCode::BAD_REQUEST, "{text:?}");
             assert!(answer.body["message"].is_string(), "{text:?}: {}", answer.body);
@@ -864,12 +877,12 @@ mod tests {
         let request = proto::CreateSampleRequest {
             non_empty_text: "b".to_owned(),
             non_empty_bytea: vec![0, 255],
-            pos_smallint: 1,
-            pos_int: 2,
-            pos_bigint: 3,
-            non_neg_smallint: 4,
-            non_neg_int: 5,
-            non_neg_bigint: 6,
+            positive_smallint: 1,
+            positive_integer: 2,
+            positive_bigint: 3,
+            non_negative_smallint: 4,
+            non_negative_integer: 5,
+            non_negative_bigint: 6,
             tautology: true,
             uuidv7: V7.to_owned(),
             secret: "São Paulo".to_owned(),
@@ -906,8 +919,10 @@ mod tests {
         use base64::{Engine, engine::general_purpose::STANDARD};
         let time = |at: Option<prost_types::Timestamp>| {
             at.map(|at| {
-                let micros = i128::from(at.seconds) * 1_000_000 + i128::from(at.nanos / 1_000);
-                let at = time::OffsetDateTime::from_unix_timestamp_nanos(micros * 1_000).unwrap();
+                let microseconds =
+                    i128::from(at.seconds) * 1_000_000 + i128::from(at.nanos / 1_000);
+                let at =
+                    time::OffsetDateTime::from_unix_timestamp_nanos(microseconds * 1_000).unwrap();
                 at.format(&time::format_description::well_known::Rfc3339).unwrap()
             })
         };
@@ -915,12 +930,12 @@ mod tests {
             "public_id": sample.public_id,
             "non_empty_text": sample.non_empty_text,
             "non_empty_bytea": STANDARD.encode(&sample.non_empty_bytea),
-            "pos_smallint": sample.pos_smallint,
-            "pos_int": sample.pos_int,
-            "pos_bigint": sample.pos_bigint,
-            "non_neg_smallint": sample.non_neg_smallint,
-            "non_neg_int": sample.non_neg_int,
-            "non_neg_bigint": sample.non_neg_bigint,
+            "positive_smallint": sample.positive_smallint,
+            "positive_integer": sample.positive_integer,
+            "positive_bigint": sample.positive_bigint,
+            "non_negative_smallint": sample.non_negative_smallint,
+            "non_negative_integer": sample.non_negative_integer,
+            "non_negative_bigint": sample.non_negative_bigint,
             "tautology": sample.tautology,
             "uuidv7": sample.uuidv7,
             "created_at": time(sample.created_at),

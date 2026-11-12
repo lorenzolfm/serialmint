@@ -39,17 +39,17 @@ message CreateSampleRequest {
   // At least one byte, of any value.
   bytes non_empty_bytea = 2;
   // From 1 to 32767, as protobuf has no 16-bit integer.
-  int32 pos_smallint = 3;
+  int32 positive_smallint = 3;
   // Above zero.
-  int32 pos_int = 4;
+  int32 positive_integer = 4;
   // Above zero.
-  int64 pos_bigint = 5;
+  int64 positive_bigint = 5;
   // From 0 to 32767, as protobuf has no 16-bit integer.
-  int32 non_neg_smallint = 6;
+  int32 non_negative_smallint = 6;
   // Zero or above.
-  int32 non_neg_int = 7;
+  int32 non_negative_integer = 7;
   // Zero or above.
-  int64 non_neg_bigint = 8;
+  int64 non_negative_bigint = 8;
   // True, and nothing else.
   bool tautology = 9;
   // A uuid of version 7, as text.
@@ -75,12 +75,12 @@ message Sample {
   string public_id = 1;
   string non_empty_text = 2;
   bytes non_empty_bytea = 3;
-  int32 pos_smallint = 4;
-  int32 pos_int = 5;
-  int64 pos_bigint = 6;
-  int32 non_neg_smallint = 7;
-  int32 non_neg_int = 8;
-  int64 non_neg_bigint = 9;
+  int32 positive_smallint = 4;
+  int32 positive_integer = 5;
+  int64 positive_bigint = 6;
+  int32 non_negative_smallint = 7;
+  int32 non_negative_integer = 8;
+  int64 non_negative_bigint = 9;
   bool tautology = 10;
   string uuidv7 = 11;
   // Always set. A message field has presence in proto3 whatever its use, so a client sees it as

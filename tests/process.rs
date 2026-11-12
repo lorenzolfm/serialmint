@@ -38,8 +38,8 @@ use std::{
     time::Duration,
 };
 
-use db::{
-    Db, WaitTimeout,
+use database::{
+    Database, WaitTimeout,
     lock::{Held, Lock},
 };
 
@@ -60,13 +60,14 @@ use tonic_reflection::pb::v1::{
 
 const WAIT_MAX: Duration = Duration::from_secs(30);
 
-/// What the `Db` that [`hold`] takes a lock through waits for a connection. Its pool is never used.
+/// What the `Database` that [`hold`] takes a lock through waits for a connection. Its pool is never
+/// used.
 const CONNECTION_WAIT_MAX: WaitTimeout = WaitTimeout::new(WAIT_MAX).unwrap();
 
 /// A URL that names no server, which is enough for a boot that a setting stops, before it connects.
 const NO_DATABASE: &str = "postgres://scaffold@127.0.0.1:1/scaffold";
 
-/// The most that a settings file may hold, as `src/env.rs` says.
+/// The most that a settings file may hold, as `src/environment.rs` says.
 const BYTES_MAX: usize = 65535;
 
 /// The settings with no working default that a boot needs, which no test of either is about.
@@ -76,8 +77,8 @@ const SENSITIVE: (&str, &str) =
     ("CIPHER_KEY_SENSITIVE", "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=");
 const REGULAR: (&str, &str) =
     ("CIPHER_KEY_REGULAR", "HxwdHB0bGhkYFxYVFBMSERAPDg0MCwoJCAcGBQQDAgE=");
-const BIDX: (&str, &str) = (
-    "BIDX_KEY",
+const BLIND_INDEX: (&str, &str) = (
+    "BLIND_INDEX_KEY",
     "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8gISIjJCUmJygpKissLS4vMDEyMzQ1Njc4OTo7PD0+Pw==",
 );
 const DRAIN: (&str, &str) = ("DRAIN_SECONDS", "0");
@@ -86,8 +87,8 @@ const MIGRATE_WAIT: (&str, &str) = ("MIGRATE_WAIT_SECONDS", "60");
 
 /// `lock` on the database at `database_url`, held by the test, as another process would hold it.
 async fn hold(database_url: &str, lock: Lock) -> Held {
-    let db = Db::build(database_url, NonZeroUsize::MIN, CONNECTION_WAIT_MAX).unwrap();
-    db.acquire(lock).await.unwrap()
+    let database = Database::build(database_url, NonZeroUsize::MIN, CONNECTION_WAIT_MAX).unwrap();
+    database.acquire(lock).await.unwrap()
 }
 
 /// With no `.env` in its working directory, as in the image, every setting comes from the process
@@ -96,7 +97,7 @@ async fn hold(database_url: &str, lock: Lock) -> Held {
 async fn serves_on_both_sockets_until_sigterm() {
     let (grpc_address, rest_address) = free_addresses();
     // Its own, as the variable that `dev test` sets names the template, which takes no connection.
-    let database = db::testing::database().await;
+    let test_database = database::testing::test_database().await;
 
     let directory = directory("serves_on_both_sockets_until_sigterm");
     let mut server = binary(
@@ -104,10 +105,10 @@ async fn serves_on_both_sockets_until_sigterm() {
         &[
             ("GRPC_SOCKET", &grpc_address.to_string()),
             ("REST_SOCKET", &rest_address.to_string()),
-            ("DATABASE_URL", database.url()),
+            ("DATABASE_URL", test_database.url()),
             SENSITIVE,
             REGULAR,
-            BIDX,
+            BLIND_INDEX,
             LOG,
             VERSION,
             DRAIN,
@@ -155,8 +156,8 @@ async fn reads_the_settings_files_in_its_working_directory() {
     fs::write(directory.join(".env"), base).unwrap();
     fs::write(directory.join(".env.override"), format!("REST_SOCKET={rest_address}\n")).unwrap();
 
-    let database = db::testing::database().await;
-    let mut server = binary(&directory, &[("DATABASE_URL", database.url())]).spawn().unwrap();
+    let test_database = database::testing::test_database().await;
+    let mut server = binary(&directory, &[("DATABASE_URL", test_database.url())]).spawn().unwrap();
 
     connect(&mut server, grpc_address).await;
     let response = get_healthz(rest_address).await;
@@ -245,18 +246,18 @@ fn refusals() -> [Refused; 24] {
         },
         // So is the indexes' key, here from the process environment, as a deployment sets it.
         Refused {
-            name: "bidx_key_not_base64",
-            base: Some(settings().replace(&format!("{}={}\n", BIDX.0, BIDX.1), "")),
+            name: "blind_index_key_not_base64",
+            base: Some(settings().replace(&format!("{}={}\n", BLIND_INDEX.0, BLIND_INDEX.1), "")),
             over: None,
-            environment: &[("DATABASE_URL", NO_DATABASE), ("BIDX_KEY", "hunter2")],
-            error: "BIDX_KEY: not base64 of the standard alphabet, padded",
+            environment: &[("DATABASE_URL", NO_DATABASE), ("BLIND_INDEX_KEY", "hunter2")],
+            error: "BLIND_INDEX_KEY: not base64 of the standard alphabet, padded",
         },
         Refused {
-            name: "bidx_key_length",
-            base: Some(settings().replace(BIDX.1, &format!("{}hunter2", "A".repeat(77)))),
+            name: "blind_index_key_length",
+            base: Some(settings().replace(BLIND_INDEX.1, &format!("{}hunter2", "A".repeat(77)))),
             over: None,
             environment: DATABASE,
-            error: "BIDX_KEY: 63 bytes, where a key is 64",
+            error: "BLIND_INDEX_KEY: 63 bytes, where a key is 64",
         },
         // A key from the process environment, as a deployment sets one, that is the one that git
         // tracks in `.env`, so public.
@@ -405,7 +406,7 @@ fn sockets() -> String {
 
 /// The settings past the sockets and the database that a boot needs, as lines of a file.
 fn others() -> String {
-    [SENSITIVE, REGULAR, BIDX, LOG, VERSION, DRAIN, MIGRATE_WAIT]
+    [SENSITIVE, REGULAR, BLIND_INDEX, LOG, VERSION, DRAIN, MIGRATE_WAIT]
         .map(|(key, value)| format!("{key}={value}\n"))
         .concat()
 }
@@ -483,13 +484,14 @@ fn binary(directory: &Path, environment: &[(&str, &str)]) -> Command {
 /// the sensitive class's key, changed after a boot that recorded the first. Not the key itself.
 #[tokio::test]
 async fn a_key_other_than_the_databases_stops_the_boot() {
-    let database = db::testing::database().await;
-    let first = booted::Booted::start("a_key_other_than_the_databases_first", database.url(), &[]);
+    let test_database = database::testing::test_database().await;
+    let first =
+        booted::Booted::start("a_key_other_than_the_databases_first", test_database.url(), &[]);
     first.await.terminate().await.well();
 
     let other = [("CIPHER_KEY_SENSITIVE", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=")];
     let name = "a_key_other_than_the_databases";
-    let ended = booted::Booted::refused(name, database.url(), &other).await;
+    let ended = booted::Booted::refused(name, test_database.url(), &other).await;
 
     assert_eq!(ended.stderr, "");
     let said = "CIPHER_KEY_SENSITIVE: not the key that the database's values are sealed under";
@@ -511,16 +513,16 @@ async fn a_socket_that_cant_be_bound_stops_the_boot_and_is_logged() {
         let (grpc_address, rest_address) =
             if variable == "GRPC_SOCKET" { (held_address, free) } else { (free, held_address) };
         let directory = directory(&format!("a_socket_that_cant_be_bound_{variable}"));
-        let database = db::testing::database().await;
+        let test_database = database::testing::test_database().await;
         let grpc = grpc_address.to_string();
         let rest = rest_address.to_string();
         let environment = [
             ("GRPC_SOCKET", grpc.as_str()),
             ("REST_SOCKET", rest.as_str()),
-            ("DATABASE_URL", database.url()),
+            ("DATABASE_URL", test_database.url()),
             SENSITIVE,
             REGULAR,
-            BIDX,
+            BLIND_INDEX,
             LOG,
             VERSION,
             DRAIN,

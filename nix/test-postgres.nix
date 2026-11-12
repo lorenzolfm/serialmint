@@ -1,5 +1,5 @@
 # A program that keeps the Postgres that tests commit on, with a template of `migrations/` to clone.
-# `db::testing` does the cloning, from what `up` prints, and it refuses any other URL.
+# `database::testing` does the cloning, from what `up` prints, and it refuses any other URL.
 #
 # One `up` comes before a run, so the tests themselves never race to start it. Two runs at one
 # moment meet at the lock below.
@@ -21,12 +21,12 @@ pkgs.writeShellApplication {
         # Well above what a run opens: a session and a few clients for each test, on each core, for
         # each `--jobs`. SSI's bookkeeping is server-wide and sized by this, at ten transactions
         # for each, and it holds each one that commits while any test holds one open, as two in
-        # db/tests/transactions.rs do for half a second. A run commits about 7,000 in all, most of
-        # them in its first second, as every test starts. At 500 the pool ran out in half the runs
-        # once the REST tests came, and at 1000 in most runs once a sample's create read its
-        # secret's blind index first (#34), and once the crons' tests came (#36). `ssi-check` below
-        # says when it isn't enough. `sweep` in db/src/testing.rs lists at most twice this, as each
-        # live clone holds one.
+        # database/tests/transactions.rs do for half a second. A run commits about 7,000 in all,
+        # most of them in its first second, as every test starts. At 500 the pool ran out in half
+        # the runs once the REST tests came, and at 1000 in most runs once a sample's create read
+        # its secret's blind index first (#34), and once the crons' tests came (#36). `ssi-check`
+        # below says when it isn't enough. `sweep` in database/src/testing.rs lists at most twice
+        # this, as each live clone holds one.
         max_connections = "2000";
 
         # In the data directory and not in /dev/shm, where a killed server leaves its segments and
@@ -136,11 +136,11 @@ pkgs.writeShellApplication {
 
       migrations_copy "$directory"
 
-      # The one shape that `db::testing` takes as a template's name, so another would read there
-      # as a URL that came from somewhere else.
+      # The one shape that `database::testing` takes as a template's name, so another would read
+      # there as a URL that came from somewhere else.
       hash="$(cd "$copy" && migrations_hash)"
       if [[ ! "$hash" =~ ^[0-9a-f]{32}$ ]]; then
-        echo "the hash of migrations/ is '$hash', where db::testing takes 32 hex digits" >&2
+        echo "the hash of migrations/ is '$hash', where database::testing takes 32 hex digits" >&2
         exit 1
       fi
       exists="$(sql "SELECT 1 FROM pg_database WHERE datname = 'test_template_$hash'")"

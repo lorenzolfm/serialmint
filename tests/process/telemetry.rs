@@ -3,7 +3,7 @@
 
 use std::{collections::BTreeSet, time::Duration};
 
-use db::lock::{self, Lock};
+use database::lock::{self, Lock};
 use opentelemetry_proto::tonic::{
     common::v1::KeyValue,
     metrics::v1::{AggregationTemporality, Metric, metric::Data},
@@ -21,7 +21,7 @@ use tonic_health::pb::{
 };
 
 use super::{
-    BIDX, REGULAR, SENSITIVE, WAIT_MAX,
+    BLIND_INDEX, REGULAR, SENSITIVE, WAIT_MAX,
     booted::{Booted, SAMPLE_NOTE, SAMPLE_SECRET, VERSION, rest, sample_json},
     collector::{self, Collector},
     hold,
@@ -36,16 +36,16 @@ const DURATION_BUCKETS: [f64; 14] =
 const OPERATION_BUCKETS: [f64; 9] = [0.001, 0.005, 0.01, 0.05, 0.1, 0.5, 1.0, 5.0, 10.0];
 
 /// Where the samples' queries are, as each statement's call site names the file.
-const SAMPLES_QUERIES: &str = "db/src/queries/samples.rs";
+const SAMPLES_QUERIES: &str = "database/src/queries/samples.rs";
 
 /// Where the queries of the crons' runs are.
-const CRON_RUNS_QUERIES: &str = "db/src/queries/cron_runs.rs";
+const CRON_RUNS_QUERIES: &str = "database/src/queries/cron_runs.rs";
 
 /// Where the outbox's queries are.
-const OUTBOX_QUERIES: &str = "db/src/queries/outbox.rs";
+const OUTBOX_QUERIES: &str = "database/src/queries/outbox.rs";
 
 /// Where the queries of the key checks are, which the boot alone runs.
-const KEY_CHECKS_QUERIES: &str = "db/src/queries/key_checks.rs";
+const KEY_CHECKS_QUERIES: &str = "database/src/queries/key_checks.rs";
 
 /// The span of the boot's check of its keys against the database's, a trace of its own, which
 /// holds its transaction.
@@ -176,9 +176,9 @@ fn histogram_counts(
 }
 
 /// The number of the one line of the samples' queries that starts with `call`, past its indent,
-/// which is where a statement's method of `db::Run` is called.
+/// which is where a statement's method of `database::Run` is called.
 fn line_of_call(call: &str) -> String {
-    line_in(include_str!("../../db/src/queries/samples.rs"), call)
+    line_in(include_str!("../../database/src/queries/samples.rs"), call)
 }
 
 /// The line of `source` that starts with `call`, which is the one that does, as a string.
@@ -214,7 +214,7 @@ fn statement(kind: &str, line: &str, failure: Option<&str>) -> Statement {
 /// The insert of the message that `create` sends, [`scaffold::features::samples::Created`], in the
 /// same attempt as the sample's.
 fn sent() -> Statement {
-    let source = include_str!("../../db/src/queries/outbox.rs");
+    let source = include_str!("../../database/src/queries/outbox.rs");
     let line = line_in(source, "insert.returning(outbox::id).get_one");
     ("INSERT".to_owned(), Some(OUTBOX_QUERIES.to_owned()), Some(line), None)
 }
@@ -241,7 +241,8 @@ fn operation_series(metrics: &[(Resource, Metric)]) -> Vec<(Statement, u64)> {
     let mut series: Vec<_> = points
         .into_iter()
         .map(|(attributes, count)| {
-            let mut keys: Vec<_> = attributes.iter().map(|kv| kv.key.as_str()).collect();
+            let mut keys: Vec<_> =
+                attributes.iter().map(|key_value| key_value.key.as_str()).collect();
             keys.sort_unstable();
             let failure = attribute(&attributes, "error.type");
             let mut expected = vec![
@@ -320,14 +321,14 @@ async fn with_no_endpoint_the_server_runs_and_exports_nothing() {
 #[tokio::test]
 async fn each_request_arrives_as_a_span_a_log_record_and_metrics() {
     let collector = Collector::start().await;
-    let database = db::testing::database().await;
+    let test_database = database::testing::test_database().await;
     let endpoint = collector.endpoint();
     let environment = [
         ("OTEL_EXPORTER_OTLP_ENDPOINT", endpoint.as_str()),
         ("OTEL_RESOURCE_ATTRIBUTES", "service.namespace=tests,deployment.environment.name=test"),
     ];
-    let _leader = leader_elsewhere(database.url()).await;
-    let mut booted = Booted::start("each_request_arrives", database.url(), &environment).await;
+    let _leader = leader_elsewhere(test_database.url()).await;
+    let mut booted = Booted::start("each_request_arrives", test_database.url(), &environment).await;
 
     let grpc_trace = "4bf92f3577b34da6a3ce929d0e0e4736";
     let rest_trace = "0af7651916cd43dd8448eb211c80319c";
@@ -542,10 +543,11 @@ async fn each_signal_goes_to_its_own_endpoint_with_the_headers() {
 #[tokio::test]
 async fn a_real_serialization_conflict_retries_and_is_counted() {
     let collector = Collector::start().await;
-    let database = db::testing::database().await;
+    let test_database = database::testing::test_database().await;
     let endpoint = collector.endpoint();
     let environment = [("OTEL_EXPORTER_OTLP_ENDPOINT", endpoint.as_str())];
-    let booted = Booted::start("a_real_serialization_conflict", database.url(), &environment).await;
+    let booted =
+        Booted::start("a_real_serialization_conflict", test_database.url(), &environment).await;
 
     let created = rest(booted.rest_address, "POST", "/samples", &[], &sample_json("a")).await;
     assert!(created.starts_with("HTTP/1.1 201 Created\r\n"), "{created}");
@@ -553,7 +555,7 @@ async fn a_real_serialization_conflict_retries_and_is_counted() {
     let public_id = location.strip_prefix("/samples/").unwrap().to_owned();
 
     // READ COMMITTED, as it takes no part in what the server serializes.
-    let (client, connection) = tokio_postgres::connect(database.url(), NoTls).await.unwrap();
+    let (client, connection) = tokio_postgres::connect(test_database.url(), NoTls).await.unwrap();
     tokio::spawn(connection);
     client.batch_execute("BEGIN ISOLATION LEVEL READ COMMITTED").await.unwrap();
     let archive =
@@ -619,7 +621,7 @@ async fn a_real_serialization_conflict_retries_and_is_counted() {
         .filter(|span| span.name == "write transaction" && span.parent_span_id == request.span_id)
         .map(statements)
         .collect();
-    let read = statement("SELECT", &line_of_call("find.load_at_most_one(conn)"), None);
+    let read = statement("SELECT", &line_of_call("find.load_at_most_one(connection)"), None);
     let update = line_of_call("let sample: Sample = update.returning");
     let refused = statement("UPDATE", &update, Some("serialization_failure"));
     assert_eq!(attempts, [vec![read.clone(), refused], vec![read]]);
@@ -637,23 +639,23 @@ const READS: u64 = 3;
 #[tokio::test]
 async fn each_statement_is_an_event_on_its_attempt_and_a_series_by_its_call_site() {
     let collector = Collector::start().await;
-    let database = db::testing::database().await;
+    let test_database = database::testing::test_database().await;
     let endpoint = collector.endpoint();
     let environment = [("OTEL_EXPORTER_OTLP_ENDPOINT", endpoint.as_str()), ("RUST_LOG", "trace")];
-    let _leader = leader_elsewhere(database.url()).await;
+    let _leader = leader_elsewhere(test_database.url()).await;
     let mut booted =
-        Booted::start("each_statement_is_an_event", database.url(), &environment).await;
+        Booted::start("each_statement_is_an_event", test_database.url(), &environment).await;
 
     let mut samples = SamplesServiceClient::new(booted.channel().await);
     let request = CreateSampleRequest {
         non_empty_text: "a".to_owned(),
         non_empty_bytea: vec![0],
-        pos_smallint: 1,
-        pos_int: 1,
-        pos_bigint: 1,
-        non_neg_smallint: 0,
-        non_neg_int: 0,
-        non_neg_bigint: 0,
+        positive_smallint: 1,
+        positive_integer: 1,
+        positive_bigint: 1,
+        non_negative_smallint: 0,
+        non_negative_integer: 0,
+        non_negative_bigint: 0,
         tautology: true,
         uuidv7: "0190a1b2-c3d4-7e5f-8a6b-7c8d9e0f1a2b".to_owned(),
         secret: "a".to_owned(),
@@ -681,7 +683,8 @@ async fn each_statement_is_an_event_on_its_attempt_and_a_series_by_its_call_site
         .map(|(_, span)| span)
         .filter(|span| span.name.ends_with(" transaction"));
     for event in attempts.flat_map(|span| &span.events) {
-        let keys: Vec<_> = event.attributes.iter().map(|kv| kv.key.as_str()).collect();
+        let keys: Vec<_> =
+            event.attributes.iter().map(|key_value| key_value.key.as_str()).collect();
         let expected = [
             "code.file.path",
             "code.line.number",
@@ -714,12 +717,12 @@ async fn each_statement_is_an_event_on_its_attempt_and_a_series_by_its_call_site
 #[tokio::test]
 async fn a_sample_s_message_is_handled_after_its_write_in_a_trace_of_its_own() {
     let collector = Collector::start().await;
-    let database = db::testing::database().await;
-    let (client, connection) = tokio_postgres::connect(database.url(), NoTls).await.unwrap();
+    let test_database = database::testing::test_database().await;
+    let (client, connection) = tokio_postgres::connect(test_database.url(), NoTls).await.unwrap();
     tokio::spawn(connection);
     let endpoint = collector.endpoint();
     let environment = [("OTEL_EXPORTER_OTLP_ENDPOINT", endpoint.as_str())];
-    let booted = Booted::start("a_sample_s_message", database.url(), &environment).await;
+    let booted = Booted::start("a_sample_s_message", test_database.url(), &environment).await;
 
     let created = rest(booted.rest_address, "POST", "/samples", &[], &sample_json("a")).await;
     assert!(created.starts_with("HTTP/1.1 201 Created\r\n"), "{created}");
@@ -755,8 +758,8 @@ async fn a_sample_s_message_is_handled_after_its_write_in_a_trace_of_its_own() {
 /// the claim as the server boots, which says so at `error`, as what it held is lost.
 #[tokio::test]
 async fn a_last_try_whose_claim_expired_is_buried_and_said_at_error() {
-    let database = db::testing::database().await;
-    let (client, connection) = tokio_postgres::connect(database.url(), NoTls).await.unwrap();
+    let test_database = database::testing::test_database().await;
+    let (client, connection) = tokio_postgres::connect(test_database.url(), NoTls).await.unwrap();
     tokio::spawn(connection);
     client
         .batch_execute(
@@ -765,7 +768,7 @@ async fn a_last_try_whose_claim_expired_is_buried_and_said_at_error() {
         )
         .await
         .unwrap();
-    let booted = Booted::start("a_last_try_whose_claim_expired", database.url(), &[]).await;
+    let booted = Booted::start("a_last_try_whose_claim_expired", test_database.url(), &[]).await;
     timeout(WAIT_MAX, async {
         let dead = "SELECT count(*) FROM outbox WHERE dead_at IS NOT NULL";
         while client.query_one(dead, &[]).await.unwrap().get::<_, i64>(0) == 0 {
@@ -789,8 +792,8 @@ async fn a_last_try_whose_claim_expired_is_buried_and_said_at_error() {
 #[tokio::test]
 async fn a_statement_that_a_unique_key_refuses_says_so_on_its_event_and_its_point() {
     let collector = Collector::start().await;
-    let database = db::testing::database().await;
-    let (client, connection) = tokio_postgres::connect(database.url(), NoTls).await.unwrap();
+    let test_database = database::testing::test_database().await;
+    let (client, connection) = tokio_postgres::connect(test_database.url(), NoTls).await.unwrap();
     tokio::spawn(connection);
     client
         .batch_execute("CREATE UNIQUE INDEX samples_bytea ON samples (non_empty_bytea)")
@@ -798,9 +801,9 @@ async fn a_statement_that_a_unique_key_refuses_says_so_on_its_event_and_its_poin
         .unwrap();
     let endpoint = collector.endpoint();
     let environment = [("OTEL_EXPORTER_OTLP_ENDPOINT", endpoint.as_str())];
-    let _leader = leader_elsewhere(database.url()).await;
+    let _leader = leader_elsewhere(test_database.url()).await;
     let booted =
-        Booted::start("a_statement_a_unique_key_refuses", database.url(), &environment).await;
+        Booted::start("a_statement_a_unique_key_refuses", test_database.url(), &environment).await;
 
     let created = rest(booted.rest_address, "POST", "/samples", &[], &sample_json("a")).await;
     assert!(created.starts_with("HTTP/1.1 201 Created\r\n"), "{created}");
@@ -840,7 +843,7 @@ fn with_password(url: &str) -> String {
 /// What no test may find in what is exported or written: a sample's text, its secret and its note,
 /// the database's password, the exporter's header, and each key.
 const SECRETS: [&str; 8] =
-    [TEXT, SAMPLE_SECRET, SAMPLE_NOTE, PASSWORD, HEADER, SENSITIVE.1, REGULAR.1, BIDX.1];
+    [TEXT, SAMPLE_SECRET, SAMPLE_NOTE, PASSWORD, HEADER, SENSITIVE.1, REGULAR.1, BLIND_INDEX.1];
 
 /// At `trace`, the most that is written: a sample made and read over REST, its secret and its note
 /// too, a gRPC health check, then a boot whose database isn't there, with the password as a URL's
@@ -857,8 +860,8 @@ async fn no_secret_is_exported_or_written() {
         ("OTEL_EXPORTER_OTLP_HEADERS", headers.as_str()),
         ("RUST_LOG", "trace"),
     ];
-    let database = db::testing::database().await;
-    let reached = with_password(database.url());
+    let test_database = database::testing::test_database().await;
+    let reached = with_password(test_database.url());
     let mut booted = Booted::start("no_secret_reached", &reached, &environment).await;
     let created = rest(booted.rest_address, "POST", "/samples", &[], &sample_json(TEXT)).await;
     assert!(created.starts_with("HTTP/1.1 201 Created\r\n"), "{created}");

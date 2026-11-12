@@ -1,7 +1,7 @@
 { pkgs }:
-# Fails on an item of `db::queries` that only the tests use and that isn't behind
-# `cfg(feature = "testing")`, as `db::queries` says, so that the build which ships holds none. Run
-# from the root of a copy of the workspace, which it edits, as the flake's sandbox is.
+# Fails on an item of `database::queries` that only the tests use and that isn't behind
+# `cfg(feature = "testing")`, as `database::queries` says, so that the build which ships holds none.
+# Run from the root of a copy of the workspace, which it edits, as the flake's sandbox is.
 #
 # `dead_code` sees none of it, as each item is `pub`, and its callers are in other crates. So each
 # is probed, as test-only-queries.awk says, and the workspace is checked as it ships: its libraries
@@ -34,7 +34,7 @@ pkgs.writeShellApplication {
       echo "usage: test-only-queries, from the root of a copy of the workspace" >&2
       exit 2
     fi
-    for file in db/src/queries.rs src/lib.rs; do
+    for file in database/src/queries.rs src/lib.rs; do
       if [ ! -f "$file" ]; then
         echo "test-only-queries: there is no $file here: run it from the root of the workspace" >&2
         exit 2
@@ -44,7 +44,7 @@ pkgs.writeShellApplication {
     work="$(mktemp --directory)"
     trap 'rm -rf -- "$work"' EXIT
 
-    cat >> db/src/queries.rs <<'EOF'
+    cat >> database/src/queries.rs <<'EOF'
 
     #[derive(Debug)]
     pub struct TestOnlyQueriesCanaryRow;
@@ -66,11 +66,12 @@ pkgs.writeShellApplication {
     EOF
     cat >> src/lib.rs <<'EOF'
 
-    const _: fn() = db::queries::test_only_queries_used_canary;
+    const _: fn() = database::queries::test_only_queries_used_canary;
     EOF
 
     mapfile -t files < <(
-      find db/src \( -path db/src/queries.rs -o -path 'db/src/queries/*.rs' \) -type f |
+      find database/src \
+        \( -path database/src/queries.rs -o -path 'database/src/queries/*.rs' \) -type f |
         LC_ALL=C sort
     )
     wait "$!"

@@ -170,7 +170,7 @@ pub fn attribute(attributes: &[KeyValue], key: &str) -> Option<String> {
 pub fn text(value: &AnyValue) -> String {
     match &value.value {
         Some(Value::StringValue(text)) => text.clone(),
-        Some(Value::IntValue(int)) => int.to_string(),
+        Some(Value::IntValue(integer)) => integer.to_string(),
         Some(Value::BoolValue(bool)) => bool.to_string(),
         Some(Value::DoubleValue(double)) => double.to_string(),
         other => format!("{other:?}"),

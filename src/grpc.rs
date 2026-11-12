@@ -19,7 +19,7 @@ use tonic_health::{
 };
 
 use crate::{
-    failure::DbFailure,
+    failure::DatabaseFailure,
     parse::FieldError,
     proto::{
         self,
@@ -48,16 +48,16 @@ impl From<FieldError> for Status {
 }
 
 /// What a client gets for a failure of the database: the code for what the client can do about
-/// it, with [`DbFailure`]'s message. The error itself goes to the log.
-fn db_status(error: &db::Error) -> Status {
+/// it, with [`DatabaseFailure`]'s message. The error itself goes to the log.
+fn database_status(error: &database::Error) -> Status {
     tracing::error!(%error, "database error");
-    let failure = DbFailure::of(error);
+    let failure = DatabaseFailure::of(error);
     let message = failure.message();
     match failure {
-        DbFailure::Unavailable => Status::unavailable(message),
-        DbFailure::Conflicted => Status::aborted(message),
-        DbFailure::CommitUnknown => Status::unknown(message),
-        DbFailure::Internal => Status::internal(message),
+        DatabaseFailure::Unavailable => Status::unavailable(message),
+        DatabaseFailure::Conflicted => Status::aborted(message),
+        DatabaseFailure::CommitUnknown => Status::unknown(message),
+        DatabaseFailure::Internal => Status::internal(message),
     }
 }
 
@@ -194,12 +194,12 @@ pub(crate) async fn serve(
 
 #[cfg(test)]
 mod tests {
-    use db::Found;
+    use database::Found;
     use deadpool::managed::TimeoutType;
     use diesel::result::{DatabaseErrorKind, Error as DieselError};
     use tonic::Code;
 
-    use super::db_status;
+    use super::database_status;
 
     /// The SQLSTATE of each refusal that a statement can fail with, and its text, which names a
     /// table, so that a status that carried it would show.
@@ -211,18 +211,24 @@ mod tests {
     fn a_database_error_is_a_code_for_what_the_client_can_do_and_says_no_more() {
         use DatabaseErrorKind::{SerializationFailure, UniqueViolation};
         let cases = [
-            (db::Error::Pool(db::PoolError::Timeout(TimeoutType::Wait)), Code::Unavailable),
-            (db::Error::Query(refused(SerializationFailure)), Code::Aborted),
-            (db::Error::Aborted(SerializationFailure), Code::Aborted),
-            (db::Error::CommitUnknown(refused(UniqueViolation)), Code::Unknown),
-            (db::Error::Query(refused(UniqueViolation)), Code::Internal),
-            (db::Error::Aborted(UniqueViolation), Code::Internal),
-            (db::Error::RowCount { expected: 1..=1, found: Found::Exactly(0) }, Code::Internal),
-            (db::Error::RowCount { expected: 0..=1, found: Found::PastMax }, Code::Internal),
+            (
+                database::Error::Pool(database::PoolError::Timeout(TimeoutType::Wait)),
+                Code::Unavailable,
+            ),
+            (database::Error::Query(refused(SerializationFailure)), Code::Aborted),
+            (database::Error::Aborted(SerializationFailure), Code::Aborted),
+            (database::Error::CommitUnknown(refused(UniqueViolation)), Code::Unknown),
+            (database::Error::Query(refused(UniqueViolation)), Code::Internal),
+            (database::Error::Aborted(UniqueViolation), Code::Internal),
+            (
+                database::Error::RowCount { expected: 1..=1, found: Found::Exactly(0) },
+                Code::Internal,
+            ),
+            (database::Error::RowCount { expected: 0..=1, found: Found::PastMax }, Code::Internal),
         ];
 
         for (error, code) in cases {
-            let status = db_status(&error);
+            let status = database_status(&error);
 
             assert_eq!(status.code(), code, "{error}");
             assert!(!status.message().contains("samples"), "{error}: {}", status.message());

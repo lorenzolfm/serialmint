@@ -14,14 +14,14 @@ pub(crate) const ID_BYTES: usize = 2;
 /// A class of data, each under a key of its own, and the id that every ciphertext of it starts
 /// with, as two bytes, big-endian. A copy renames these to its own classes, and adds one as a
 /// variant here, in [`KeyId::ALL`], as a type that implements [`Class`], as a key in [`Keys`] and
-/// in [`crate::Cipher::new`], and as a setting in `src/env.rs`. The compiler holds all but `ALL`
-/// and the type to the variant. A class missing from `ALL` is one whose ciphertexts don't open, so
-/// [`crate::Seal::seal`] fails to build for a class that `ALL` lacks.
+/// in [`crate::Cipher::new`], and as a setting in `src/environment.rs`. The compiler holds all but
+/// `ALL` and the type to the variant. A class missing from `ALL` is one whose ciphertexts don't
+/// open, so [`crate::Seal::seal`] fails to build for a class that `ALL` lacks.
 ///
 /// The discriminant is what is stored, so it never moves: one that did would leave every row that
 /// it sealed under an id that names another key, or none. A test pins each as two literal bytes. No
 /// class is 0, so that bytes of zeros name no key. Each is under 256, so a ciphertext starts with a
-/// NUL, which no text does: `db`'s `sealed_bytea` domain refuses a value that doesn't, as one
+/// NUL, which no text does: `database`'s `sealed_bytea` domain refuses a value that doesn't, as one
 /// written in the clear, and the domain of each class, which a column is of, refuses another id.
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[repr(u16)]

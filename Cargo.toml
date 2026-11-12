@@ -13,8 +13,8 @@ axum = { workspace = true }
 base64 = { workspace = true }
 # The blind index of a sample's secret, which a feature takes as `Indexes`, and the key that the
 # settings hold.
-bidx = { workspace = true }
-db = { workspace = true }
+blind_index = { workspace = true }
+database = { workspace = true }
 # `metrics`, for the gauge of the samples that the leader reports, which records nothing until the
 # process installs a provider.
 opentelemetry = { workspace = true, features = ["metrics"] }
@@ -47,8 +47,8 @@ time = { workspace = true, features = ["formatting"] }
 telemetry = { workspace = true }
 # The events that the servers log, which `telemetry` writes and exports.
 tracing = { workspace = true }
-# To parse the wire's text into the uuid that `db::types::Uuidv7` takes, and `serde`, for the one
-# that a message's payload holds.
+# To parse the wire's text into the uuid that `database::types::Uuidv7` takes, and `serde`, for the
+# one that a message's payload holds.
 uuid = { workspace = true, features = ["serde"] }
 # What wipes the text of a secret setting, and the bytes of the settings files, once the boot has
 # parsed them.
@@ -56,12 +56,12 @@ zeroize = { workspace = true }
 
 [dev-dependencies]
 # `testing`, for the servers' indexes, on a key that the tests share.
-bidx = { workspace = true, features = ["testing"] }
-# `managed`, to make the pool's timeout, as a test of the status for each `db::Error` does.
+blind_index = { workspace = true, features = ["testing"] }
+# `managed`, to make the pool's timeout, as a test of the status for each `database::Error` does.
 deadpool = { workspace = true, features = ["managed"] }
 # `testing`, for a database of each test's own.
-db = { workspace = true, features = ["testing"] }
-# To make the errors of a statement, as a test of the status for each `db::Error` does.
+database = { workspace = true, features = ["testing"] }
+# To make the errors of a statement, as a test of the status for each `database::Error` does.
 diesel = { workspace = true }
 # To gunzip what the binary exports, in the tests' OTLP receiver.
 flate2 = { workspace = true }
@@ -87,7 +87,7 @@ tonic-prost-build = { workspace = true }
 workspace = true
 
 [workspace]
-members = ["bidx", "db", "keytext", "seal", "stop", "telemetry"]
+members = ["blind_index", "database", "keytext", "seal", "stop", "telemetry"]
 
 # A dependency goes here and a crate names it with `workspace = true`, so that the workspace agrees
 # on one version. Each has `default-features = false` and names the features it uses, so that what
@@ -116,12 +116,12 @@ axum = { version = "0.8.9", features = [
 ], default-features = false }
 # `alloc`, to decode into a `Vec`.
 base64 = { version = "0.22.1", features = ["alloc"], default-features = false }
-bidx = { path = "bidx" }
-db = { path = "db" }
+blind_index = { path = "blind_index" }
+database = { path = "database" }
 deadpool = { version = "0.13.1", features = ["rt_tokio_1"], default-features = false }
 # `serde_json`, for a message's payload, which the outbox holds as `jsonb`. `32-column-tables`, as
 # `samples` has 17 columns, past the 16 that diesel takes by default, and a copy's tables grow past
-# it too: it adds some 4s to a clean debug build of diesel and `db`.
+# it too: it adds some 4s to a clean debug build of diesel and `database`.
 diesel = { version = "2.3.14", features = [
   "32-column-tables",
   "postgres_backend",
@@ -139,7 +139,7 @@ diesel-async = { version = "0.9.2", features = [
 # The migrations, embedded in the binary, which runs them as it boots. diesel-async builds it
 # already for its own `migrations`, which this doesn't turn on, as that harness blocks a worker.
 diesel_migrations = { version = "2.3.2", default-features = false }
-# The `Stream` that diesel-async gives a statement's rows as, which `db` reads a row at a time
+# The `Stream` that diesel-async gives a statement's rows as, which `database` reads a row at a time
 # where it stops early. diesel-async and tokio-postgres already build it, and it is traits only.
 futures-core = { version = "0.3.34", default-features = false }
 # `rust_backend`, which is miniz_oxide, and no C. opentelemetry-otlp builds it already, to gzip.
@@ -154,10 +154,11 @@ hmac = { version = "0.13.0", features = ["zeroize"], default-features = false }
 http = { version = "1.5.0", features = ["std"], default-features = false }
 # The trait of a response's body, which `telemetry` wraps, as both servers' bodies are one.
 http-body = { version = "1.1.0", default-features = false }
-# How `seal` and `bidx` each read a key from its base64, so that the two read it alike.
+# How `seal` and `blind_index` each read a key from its base64, so that the two read it alike.
 keytext = { path = "keytext" }
-# The OpenTelemetry API, which does nothing until `telemetry` installs a provider: `db` counts its
-# retries through it, and `telemetry` reads a span's context. Each crate adds the signals it uses.
+# The OpenTelemetry API, which does nothing until `telemetry` installs a provider: `database` counts
+# its retries through it, and `telemetry` reads a span's context. Each crate adds the signals it
+# uses.
 opentelemetry = { version = "0.33.1", default-features = false }
 # The SDK, which batches what the process records and hands it to the exporter. `internal-logs`, so
 # that an export that fails says so on stdout, as a `tracing` event under an `opentelemetry` target,
@@ -213,8 +214,8 @@ tokio = { version = "1.54.1", features = [
   "rt-multi-thread",
   "signal",
 ], default-features = false }
-# The client that diesel-async runs on. `db` reads its URL with it, and `db::testing` connects
-# with it. diesel's own client is libpq, which links C.
+# The client that diesel-async runs on. `database` reads its URL with it, and `database::testing`
+# connects with it. diesel's own client is libpq, which links C.
 tokio-postgres = { version = "0.7.18", features = ["runtime"], default-features = false }
 tokio-stream = { version = "0.1.19", default-features = false }
 # The `CancellationToken` under `stop`'s, which is in no feature. tower, hyper and h2 build it
@@ -239,7 +240,7 @@ tracing-subscriber = { version = "0.3.23", features = [
   "registry",
   "std",
 ], default-features = false }
-# `std`, as a uuid is parsed from the wire and from a row. `db` adds `v7`, to make one.
+# `std`, as a uuid is parsed from the wire and from a row. `database` adds `v7`, to make one.
 uuid = { version = "1.29.0", features = ["std"], default-features = false }
 # What wipes a key, and the text of a secret setting, from memory once the process is done with
 # it, so that a core dump, a read past a buffer, or a page swapped to disk doesn't find it there.

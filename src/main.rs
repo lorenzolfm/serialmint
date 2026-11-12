@@ -1,6 +1,6 @@
 //! The process: config, servers, shutdown.
 
-mod env;
+mod environment;
 mod failure;
 mod grpc;
 mod keys;
@@ -19,7 +19,7 @@ use std::{
     time::Duration,
 };
 
-use db::{Db, WaitTimeout};
+use database::{Database, WaitTimeout};
 use scaffold::{
     cron::{self, Context, Schedule},
     crons::CRONS,
@@ -34,7 +34,7 @@ use tokio::{
 };
 
 use crate::{
-    env::Settings,
+    environment::Settings,
     migrate::MigrateWait,
     shutdown::{
         DRAIN_MAX, DrainWindow, FINISHED_BY, FLUSH_MAX, SHUTDOWN_MAX, Signal, Signals, WAIT_MIN,
@@ -47,13 +47,13 @@ use crate::{
 /// and the outbox's turns to claim, and one for the migrations' while it boots.
 const CONNECTIONS_MAX: NonZeroUsize = NonZeroUsize::new(10).unwrap();
 
-/// How long each step of taking a connection may wait, as `Db::build` says, before the request
-/// fails.
+/// How long each step of taking a connection may wait, as `Database::build` says, before the
+/// request fails.
 const CONNECTION_WAIT_MAX: WaitTimeout = WaitTimeout::new(Duration::from_secs(5)).unwrap();
 
 // A request in flight at the stop can wait its most on each of the three steps of taking a
 // connection, whatever the drain window. Not also run its transaction to the end in every case:
-// `db` lets each of its `ATTEMPTS_MAX` attempts run to `transaction_timeout`, 10s, which this
+// `database` lets each of its `ATTEMPTS_MAX` attempts run to `transaction_timeout`, 10s, which this
 // doesn't count. One that takes that long is still running at the deadline, which names its
 // server, and the process ends with 1. It runs on until the exit, as phase 5 says, and can commit
 // in that time, or Postgres rolls it back as the exit ends its session. #67 is for making the
@@ -72,7 +72,7 @@ const _: () = assert!(outbox::FINISHED_WITHIN.as_nanos() < WAIT_MIN.as_nanos());
 // connections for the requests.
 #[expect(clippy::as_conversions, reason = "a u16 to a usize, which widens, as `From` isn't const")]
 const _: () = assert!(
-    (outbox::BATCH.get() as usize + outbox::BATCH_IN_DB.get() as usize) * 2
+    (outbox::BATCH.get() as usize + outbox::BATCH_IN_DATABASE.get() as usize) * 2
         <= CONNECTIONS_MAX.get()
 );
 
@@ -135,14 +135,14 @@ async fn main() -> Result<ExitCode, Box<dyn Error>> {
     let schedule = Schedule::new(CRONS).map_err(|error| format!("crons: {error}"))?;
     let outbox = Outbox::new(HANDLERS).map_err(|error| format!("outbox: {error}"))?;
 
-    // `Db::build` reaches no server, so what it refuses is the setting, before any connection.
-    // The first is the migrations', once the signals are taken, and a database that is down then
-    // fails the boot. Its error never holds the URL, which can hold a password.
-    let db = Db::build(database_url.expose(), CONNECTIONS_MAX, CONNECTION_WAIT_MAX)
+    // `Database::build` reaches no server, so what it refuses is the setting, before any
+    // connection. The first is the migrations', once the signals are taken, and a database that is
+    // down then fails the boot. Its error never holds the URL, which can hold a password.
+    let database = Database::build(database_url.expose(), CONNECTIONS_MAX, CONNECTION_WAIT_MAX)
         .map_err(|error| format!("DATABASE_URL: {error}"))?;
 
     let telemetry = telemetry::init(telemetry)?;
-    let state = AppState { db: db.clone(), cipher, indexes };
+    let state = AppState { database: database.clone(), cipher, indexes };
     let boot = Boot { grpc_socket, rest_socket, migrate_wait, schedule, outbox };
     let (code, flush_by) = match run(state, boot, drain_window).await {
         Ran::Stopped { flush_by } => (ExitCode::SUCCESS, flush_by),
@@ -159,7 +159,7 @@ async fn main() -> Result<ExitCode, Box<dyn Error>> {
     };
 
     // 6. Done.
-    db.close();
+    database.close();
     let within = flush_by.saturating_duration_since(Instant::now());
     // The wait ends by `FINISHED_BY`, which leaves `FLUSH_MAX`, so none left is a runtime that
     // stalled past it. Said, and not an assertion, as the code is decided, and a stall is no bug
@@ -211,7 +211,7 @@ async fn run(state: AppState, boot: Boot, drain_window: DrainWindow) -> Ran {
         Ok(signals) => signals,
         Err(error) => return failed(&format!("signals: {error}")),
     };
-    if let Err(error) = migrate::migrate(&state.db, migrate_wait, &mut signals).await {
+    if let Err(error) = migrate::migrate(&state.database, migrate_wait, &mut signals).await {
         return failed(&error);
     }
     // After the migrations, which make the table, and before either server, so that no request
@@ -219,7 +219,7 @@ async fn run(state: AppState, boot: Boot, drain_window: DrainWindow) -> Ran {
     let checked = tokio::select! {
         biased;
         signal = signals.next() => return failed(&format!("{} during the boot", signal.name())),
-        checked = keys::check(&state.db, &*state.cipher, &state.indexes) => checked,
+        checked = keys::check(&state.database, &*state.cipher, &state.indexes) => checked,
     };
     match checked {
         Ok(checked) => tracing::info!(?checked, "the keys are the database's"),
@@ -314,14 +314,15 @@ fn ready(
     let (draining, drain) = Draining::within(&tasks);
     let (grpc_state, grpc_draining) = (state.clone(), draining.clone());
     tasks.spawn("gRPC", |stop| grpc::serve(grpc, grpc_state, grpc_draining, stop.closed()));
-    let (db, leader_draining) = (state.db.clone(), draining.clone());
-    let (context, crons_draining) = (Context { db: state.db.clone() }, draining.clone());
+    let (database, leader_draining) = (state.database.clone(), draining.clone());
+    let (context, crons_draining) =
+        (Context { database: state.database.clone() }, draining.clone());
     tasks.spawn("crons", |stop| cron::run(schedule, context, crons_draining, stop));
-    let context = outbox::Context { db: state.db.clone() };
+    let context = outbox::Context { database: state.database.clone() };
     let outbox_addresses = outbox.addresses();
     tasks.spawn("outbox", |stop| outbox::run(outbox, context, stop));
     tasks.spawn("REST", |stop| rest::serve(rest, state, draining, stop.closed()));
-    tasks.spawn("leader", |stop| leader::lead(db, outbox_addresses, leader_draining, stop));
+    tasks.spawn("leader", |stop| leader::lead(database, outbox_addresses, leader_draining, stop));
     (drain, tasks)
 }
 

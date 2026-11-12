@@ -1,6 +1,6 @@
 //! A key's text: the base64, of the standard alphabet and padded, that a setting holds a key as,
-//! decoded into bytes that are wiped. `seal::Key` and `bidx::Key` each decode with [`decode`], at
-//! their own count of bytes, so that the two can't come to read a key differently.
+//! decoded into bytes that are wiped. `seal::Key` and `blind_index::Key` each decode with
+//! [`decode`], at their own count of bytes, so that the two can't come to read a key differently.
 //!
 //! It gives the bytes, as each key holds them, and no key: a key with a way back to its bytes
 //! would let a feature reach them, so each crate keeps its key's field to itself, and this has no

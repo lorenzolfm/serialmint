@@ -1,6 +1,6 @@
 //! `SamplesService`, wire to domain and back, and each outcome to its status.
 
-use db::{
+use database::{
     Page,
     queries::samples::NewSample,
     types::{NonEmptyText, Uuidv7},
@@ -48,7 +48,7 @@ impl From<SampleRefusal> for Status {
 /// seal or open, as `INTERNAL`, which says no more.
 fn failure_status(error: &features::samples::Error) -> Status {
     match SampleFailure::of(error) {
-        SampleFailure::Db(error) => grpc::db_status(error),
+        SampleFailure::Database(error) => grpc::database_status(error),
         SampleFailure::Internal => {
             tracing::error!(%error, "a sample failed");
             Status::internal(failure::INTERNAL)
@@ -67,7 +67,7 @@ impl SamplesService for Samples {
 
         let (cipher, indexes) = (self.state.cipher.as_ref(), self.state.indexes.as_ref());
         let created =
-            features::samples::create(&self.state.db, cipher, indexes, sample, secret, note);
+            features::samples::create(&self.state.database, cipher, indexes, sample, secret, note);
         match created.await {
             Ok(CreateOutcome::Created(sample)) => {
                 let sample = Some(sample_message(sample));
@@ -86,7 +86,7 @@ impl SamplesService for Samples {
         let public_id = parse!(public_id)?;
 
         let (cipher, indexes) = (self.state.cipher.as_ref(), self.state.indexes.as_ref());
-        match features::samples::get(&self.state.db, cipher, indexes, public_id).await {
+        match features::samples::get(&self.state.database, cipher, indexes, public_id).await {
             Ok(Some(sample)) => {
                 let sample = Some(sample_message(sample));
                 Ok(Response::new(proto::GetSampleResponse { sample }))
@@ -109,7 +109,8 @@ impl SamplesService for Samples {
         let after = parse!(after)?;
 
         let (cipher, indexes) = (self.state.cipher.as_ref(), self.state.indexes.as_ref());
-        match features::samples::list(&self.state.db, cipher, indexes, after, page_size).await {
+        match features::samples::list(&self.state.database, cipher, indexes, after, page_size).await
+        {
             Ok(page) => Ok(Response::new(page_response(page))),
             Err(error) => Err(failure_status(&error)),
         }
@@ -123,7 +124,7 @@ impl SamplesService for Samples {
         let public_id = parse!(public_id)?;
 
         let (cipher, indexes) = (self.state.cipher.as_ref(), self.state.indexes.as_ref());
-        match features::samples::archive(&self.state.db, cipher, indexes, public_id).await {
+        match features::samples::archive(&self.state.database, cipher, indexes, public_id).await {
             Ok(ArchiveOutcome::Archived(sample)) => {
                 let sample = Some(sample_message(sample));
                 Ok(Response::new(proto::ArchiveSampleResponse { sample }))
@@ -144,12 +145,12 @@ fn parse_request(request: proto::CreateSampleRequest) -> Result<Parsed, Status> 
     let proto::CreateSampleRequest {
         non_empty_text,
         non_empty_bytea,
-        pos_smallint,
-        pos_int,
-        pos_bigint,
-        non_neg_smallint,
-        non_neg_int,
-        non_neg_bigint,
+        positive_smallint,
+        positive_integer,
+        positive_bigint,
+        non_negative_smallint,
+        non_negative_integer,
+        non_negative_bigint,
         tautology,
         uuidv7,
         secret,
@@ -159,12 +160,12 @@ fn parse_request(request: proto::CreateSampleRequest) -> Result<Parsed, Status> 
     let sample = NewSample {
         non_empty_text: parse!(non_empty_text)?,
         non_empty_bytea: parse!(non_empty_bytea)?,
-        pos_smallint: parse!(pos_smallint)?,
-        pos_int: parse!(pos_int)?,
-        pos_bigint: parse!(pos_bigint)?,
-        non_neg_smallint: parse!(non_neg_smallint)?,
-        non_neg_int: parse!(non_neg_int)?,
-        non_neg_bigint: parse!(non_neg_bigint)?,
+        positive_smallint: parse!(positive_smallint)?,
+        positive_integer: parse!(positive_integer)?,
+        positive_bigint: parse!(positive_bigint)?,
+        non_negative_smallint: parse!(non_negative_smallint)?,
+        non_negative_integer: parse!(non_negative_integer)?,
+        non_negative_bigint: parse!(non_negative_bigint)?,
         tautology: parse!(tautology)?,
         uuidv7: parse!(uuidv7)?,
     };
@@ -179,8 +180,8 @@ fn uuid_text(uuid: Uuidv7) -> String {
 /// A row's time, in whole microseconds, as seconds and nanoseconds since 1970.
 fn timestamp(at: OffsetDateTime) -> prost_types::Timestamp {
     #[expect(clippy::expect_used, reason = "a second has fewer nanoseconds than an i32 holds")]
-    let nanos = i32::try_from(at.nanosecond()).expect("below 10^9");
-    prost_types::Timestamp { seconds: at.unix_timestamp(), nanos }
+    let nanoseconds = i32::try_from(at.nanosecond()).expect("below 10^9");
+    prost_types::Timestamp { seconds: at.unix_timestamp(), nanos: nanoseconds }
 }
 
 fn sample_message(sample: Sample) -> proto::Sample {
@@ -195,12 +196,12 @@ fn sample_message(sample: Sample) -> proto::Sample {
             NewSample {
                 non_empty_text,
                 non_empty_bytea,
-                pos_smallint,
-                pos_int,
-                pos_bigint,
-                non_neg_smallint,
-                non_neg_int,
-                non_neg_bigint,
+                positive_smallint,
+                positive_integer,
+                positive_bigint,
+                non_negative_smallint,
+                non_negative_integer,
+                non_negative_bigint,
                 tautology,
                 uuidv7,
             },
@@ -210,12 +211,12 @@ fn sample_message(sample: Sample) -> proto::Sample {
         public_id: uuid_text(public_id),
         non_empty_text: non_empty_text.into_string(),
         non_empty_bytea: non_empty_bytea.into_vec(),
-        pos_smallint: (*pos_smallint).into(),
-        pos_int: *pos_int,
-        pos_bigint: *pos_bigint,
-        non_neg_smallint: (*non_neg_smallint).into(),
-        non_neg_int: *non_neg_int,
-        non_neg_bigint: *non_neg_bigint,
+        positive_smallint: (*positive_smallint).into(),
+        positive_integer: *positive_integer,
+        positive_bigint: *positive_bigint,
+        non_negative_smallint: (*non_negative_smallint).into(),
+        non_negative_integer: *non_negative_integer,
+        non_negative_bigint: *non_negative_bigint,
         tautology: *tautology,
         uuidv7: uuid_text(uuidv7),
         created_at: Some(timestamp(created_at)),
@@ -268,7 +269,7 @@ mod tests {
     /// A version 7 uuid of RFC 9562's variant, in the one form that Postgres prints.
     fn is_printed_v7(text: &str) -> bool {
         uuid::Uuid::try_parse(text).is_ok_and(|uuid| {
-            db::types::Uuidv7::try_from(uuid).is_ok() && uuid.hyphenated().to_string() == text
+            database::types::Uuidv7::try_from(uuid).is_ok() && uuid.hyphenated().to_string() == text
         })
     }
 
@@ -278,12 +279,12 @@ mod tests {
         CreateSampleRequest {
             non_empty_text: "a".to_owned(),
             non_empty_bytea: vec![0],
-            pos_smallint: 32767,
-            pos_int: i32::MAX,
-            pos_bigint: 1,
-            non_neg_smallint: 0,
-            non_neg_int: 0,
-            non_neg_bigint: i64::MAX,
+            positive_smallint: 32767,
+            positive_integer: i32::MAX,
+            positive_bigint: 1,
+            non_negative_smallint: 0,
+            non_negative_integer: 0,
+            non_negative_bigint: i64::MAX,
             tautology: true,
             uuidv7: V7.to_owned(),
             secret: SECRET.to_owned(),
@@ -306,9 +307,10 @@ mod tests {
     /// that looks at the database from outside the server.
     async fn stored(client: &Client) -> Result<Vec<proto::Sample>, tokio_postgres::Error> {
         let select = "SELECT public_id::text, non_empty_text::text, non_empty_bytea::bytea,
-                             pos_smallint::smallint, pos_int::integer, pos_bigint::bigint,
-                             non_neg_smallint::smallint,
-                             non_neg_int::integer, non_neg_bigint::bigint, tautology::boolean,
+                             positive_smallint::smallint, positive_integer::integer,
+                             positive_bigint::bigint, non_negative_smallint::smallint,
+                             non_negative_integer::integer, non_negative_bigint::bigint,
+                             tautology::boolean,
                              uuidv7::text, (extract(epoch FROM created_at) * 1000000)::bigint,
                              (extract(epoch FROM archived_at) * 1000000)::bigint,
                              secret::bytea, note::bytea
@@ -316,7 +318,7 @@ mod tests {
         let rows = client.query(select, &[]).await?;
         rows.iter()
             .map(|row| {
-                use db::queries::samples::{NoteClass, SecretClass};
+                use database::queries::samples::{NoteClass, SecretClass};
 
                 let (secret, note): (Vec<u8>, Option<Vec<u8>>) =
                     (row.try_get(13)?, row.try_get(14)?);
@@ -340,12 +342,12 @@ mod tests {
             public_id: row.try_get(0)?,
             non_empty_text: row.try_get(1)?,
             non_empty_bytea: row.try_get(2)?,
-            pos_smallint: row.try_get::<_, i16>(3)?.into(),
-            pos_int: row.try_get(4)?,
-            pos_bigint: row.try_get(5)?,
-            non_neg_smallint: row.try_get::<_, i16>(6)?.into(),
-            non_neg_int: row.try_get(7)?,
-            non_neg_bigint: row.try_get(8)?,
+            positive_smallint: row.try_get::<_, i16>(3)?.into(),
+            positive_integer: row.try_get(4)?,
+            positive_bigint: row.try_get(5)?,
+            non_negative_smallint: row.try_get::<_, i16>(6)?.into(),
+            non_negative_integer: row.try_get(7)?,
+            non_negative_bigint: row.try_get(8)?,
             tautology: row.try_get(9)?,
             uuidv7: row.try_get(10)?,
             created_at: row.try_get::<_, Option<i64>>(11)?.map(timestamp),
@@ -356,9 +358,9 @@ mod tests {
     }
 
     /// A time on the wire, of microseconds since 1970, what a `timestamptz` holds.
-    fn timestamp(micros: i64) -> prost_types::Timestamp {
-        let nanos = i32::try_from(micros.rem_euclid(1_000_000) * 1_000).unwrap();
-        prost_types::Timestamp { seconds: micros.div_euclid(1_000_000), nanos }
+    fn timestamp(microseconds: i64) -> prost_types::Timestamp {
+        let nanoseconds = i32::try_from(microseconds.rem_euclid(1_000_000) * 1_000).unwrap();
+        prost_types::Timestamp { seconds: microseconds.div_euclid(1_000_000), nanos: nanoseconds }
     }
 
     /// The sample of a response that holds one, which the server always sets.
@@ -407,12 +409,12 @@ mod tests {
             public_id: row.public_id.clone(),
             non_empty_text: "a".to_owned(),
             non_empty_bytea: vec![0],
-            pos_smallint: 32767,
-            pos_int: i32::MAX,
-            pos_bigint: 1,
-            non_neg_smallint: 0,
-            non_neg_int: 0,
-            non_neg_bigint: i64::MAX,
+            positive_smallint: 32767,
+            positive_integer: i32::MAX,
+            positive_bigint: 1,
+            non_negative_smallint: 0,
+            non_negative_integer: 0,
+            non_negative_bigint: i64::MAX,
             tautology: true,
             uuidv7: V7.to_owned(),
             created_at: row.created_at,
@@ -506,35 +508,50 @@ mod tests {
         let mut client = client(&served).await.unwrap();
 
         let refusals: &[(Breaks, &str)] = &[
-            (|r| r.non_empty_text = String::new(), "non_empty_text is empty"),
-            (|r| r.non_empty_text = "a\0b".to_owned(), "non_empty_text holds a NUL character"),
-            (|r| r.non_empty_bytea = Vec::new(), "non_empty_bytea is empty"),
-            (|r| r.pos_smallint = 0, "pos_smallint is not positive"),
-            (|r| r.pos_smallint = -1, "pos_smallint is not positive"),
-            (|r| r.pos_smallint = 32768, "pos_smallint is out of a smallint's range"),
-            (|r| r.pos_smallint = -32769, "pos_smallint is out of a smallint's range"),
-            (|r| r.pos_int = 0, "pos_int is not positive"),
-            (|r| r.pos_int = i32::MIN, "pos_int is not positive"),
-            (|r| r.pos_bigint = 0, "pos_bigint is not positive"),
-            (|r| r.pos_bigint = i64::MIN, "pos_bigint is not positive"),
-            (|r| r.non_neg_smallint = -1, "non_neg_smallint is negative"),
-            (|r| r.non_neg_smallint = 32768, "non_neg_smallint is out of a smallint's range"),
-            (|r| r.non_neg_int = -1, "non_neg_int is negative"),
-            (|r| r.non_neg_bigint = -1, "non_neg_bigint is negative"),
-            (|r| r.tautology = false, "tautology is not true"),
-            (|r| r.secret = String::new(), "secret is empty"),
-            (|r| r.secret = "a\0b".to_owned(), "secret holds a NUL character"),
-            (|r| r.note = Some(String::new()), "note is empty"),
-            (|r| r.note = Some("a\0b".to_owned()), "note holds a NUL character"),
-            (|r| r.uuidv7 = String::new(), "uuidv7 is not a uuid"),
-            (|r| r.uuidv7 = "0190a1b2-c3d4-7e5f-8a6b".to_owned(), "uuidv7 is not a uuid"),
+            (|request| request.non_empty_text = String::new(), "non_empty_text is empty"),
             (
-                |r| r.uuidv7 = "0190a1b2-c3d4-4e5f-8a6b-7c8d9e0f1a2b".to_owned(),
+                |request| request.non_empty_text = "a\0b".to_owned(),
+                "non_empty_text holds a NUL character",
+            ),
+            (|request| request.non_empty_bytea = Vec::new(), "non_empty_bytea is empty"),
+            (|request| request.positive_smallint = 0, "positive_smallint is not positive"),
+            (|request| request.positive_smallint = -1, "positive_smallint is not positive"),
+            (
+                |request| request.positive_smallint = 32768,
+                "positive_smallint is out of a smallint's range",
+            ),
+            (
+                |request| request.positive_smallint = -32769,
+                "positive_smallint is out of a smallint's range",
+            ),
+            (|request| request.positive_integer = 0, "positive_integer is not positive"),
+            (|request| request.positive_integer = i32::MIN, "positive_integer is not positive"),
+            (|request| request.positive_bigint = 0, "positive_bigint is not positive"),
+            (|request| request.positive_bigint = i64::MIN, "positive_bigint is not positive"),
+            (|request| request.non_negative_smallint = -1, "non_negative_smallint is negative"),
+            (
+                |request| request.non_negative_smallint = 32768,
+                "non_negative_smallint is out of a smallint's range",
+            ),
+            (|request| request.non_negative_integer = -1, "non_negative_integer is negative"),
+            (|request| request.non_negative_bigint = -1, "non_negative_bigint is negative"),
+            (|request| request.tautology = false, "tautology is not true"),
+            (|request| request.secret = String::new(), "secret is empty"),
+            (|request| request.secret = "a\0b".to_owned(), "secret holds a NUL character"),
+            (|request| request.note = Some(String::new()), "note is empty"),
+            (|request| request.note = Some("a\0b".to_owned()), "note holds a NUL character"),
+            (|request| request.uuidv7 = String::new(), "uuidv7 is not a uuid"),
+            (
+                |request| request.uuidv7 = "0190a1b2-c3d4-7e5f-8a6b".to_owned(),
+                "uuidv7 is not a uuid",
+            ),
+            (
+                |request| request.uuidv7 = "0190a1b2-c3d4-4e5f-8a6b-7c8d9e0f1a2b".to_owned(),
                 "uuidv7 is not a version 7 uuid",
             ),
             // Version 7's bits, of Microsoft's variant, where Postgres has no version at all.
             (
-                |r| r.uuidv7 = "0190a1b2-c3d4-7e5f-ca6b-7c8d9e0f1a2b".to_owned(),
+                |request| request.uuidv7 = "0190a1b2-c3d4-7e5f-ca6b-7c8d9e0f1a2b".to_owned(),
                 "uuidv7 is not a version 7 uuid",
             ),
         ];
@@ -562,12 +579,12 @@ mod tests {
         let served = Served::start().await.unwrap();
         let mut client = client(&served).await.unwrap();
 
-        let request = CreateSampleRequest { pos_int: 0, tautology: false, ..taken() };
+        let request = CreateSampleRequest { positive_integer: 0, tautology: false, ..taken() };
         let status = client.create_sample(request).await.unwrap_err();
 
         assert_eq!(
             (status.code(), status.message()),
-            (Code::InvalidArgument, "pos_int is not positive")
+            (Code::InvalidArgument, "positive_integer is not positive")
         );
     }
 
@@ -582,12 +599,12 @@ mod tests {
     /// the row's.
     const STORE_TAKES: &str = "SELECT ''::text, $1::text::non_empty_text::text,
                                       $2::bytea::non_empty_bytea::bytea,
-                                      $3::integer::smallint::pos_smallint::smallint,
-                                      $4::integer::pos_int::integer,
-                                      $5::bigint::pos_bigint::bigint,
-                                      $6::integer::smallint::non_neg_smallint::smallint,
-                                      $7::integer::non_neg_int::integer,
-                                      $8::bigint::non_neg_bigint::bigint,
+                                      $3::integer::smallint::positive_smallint::smallint,
+                                      $4::integer::positive_integer::integer,
+                                      $5::bigint::positive_bigint::bigint,
+                                      $6::integer::smallint::non_negative_smallint::smallint,
+                                      $7::integer::non_negative_integer::integer,
+                                      $8::bigint::non_negative_bigint::bigint,
                                       $9::boolean::tautology::boolean,
                                       $10::text::uuid::uuidv7::text,
                                       NULL::bigint, NULL::bigint,
@@ -607,12 +624,12 @@ mod tests {
                 &[
                     &request.non_empty_text,
                     &request.non_empty_bytea,
-                    &request.pos_smallint,
-                    &request.pos_int,
-                    &request.pos_bigint,
-                    &request.non_neg_smallint,
-                    &request.non_neg_int,
-                    &request.non_neg_bigint,
+                    &request.positive_smallint,
+                    &request.positive_integer,
+                    &request.positive_bigint,
+                    &request.non_negative_smallint,
+                    &request.non_negative_integer,
+                    &request.non_negative_bigint,
                     &request.tautology,
                     &request.uuidv7,
                     &request.secret,
@@ -639,7 +656,8 @@ mod tests {
     /// Mostly what a rule takes, so that about one request in eleven has every field taken, and the
     /// rest one or more fields that a rule refuses, at its edges.
     fn text() -> impl Strategy<Value = String> {
-        let character = any::<char>().prop_filter("a NUL is a case of its own", |c| *c != '\0');
+        let character =
+            any::<char>().prop_filter("a NUL is a case of its own", |character| *character != '\0');
         prop_oneof![
             8 => vec(character, 1..4).prop_map(String::from_iter),
             1 => Just(String::new()),
@@ -653,15 +671,20 @@ mod tests {
 
     /// For a smallint's domain that takes `least` and above, on the int32 that the wire sends.
     fn smallint(least: i32) -> impl Strategy<Value = i32> {
-        let (min, max) = (i32::from(i16::MIN), i32::from(i16::MAX));
+        let (smallint_min, smallint_max) = (i32::from(i16::MIN), i32::from(i16::MAX));
         prop_oneof![
-            8 => least..=max,
-            1 => prop_oneof![Just(least - 1), Just(max + 1), Just(min - 1), Just(min)],
+            8 => least..=smallint_max,
+            1 => prop_oneof![
+                Just(least - 1),
+                Just(smallint_max + 1),
+                Just(smallint_min - 1),
+                Just(smallint_min),
+            ],
             1 => any::<i32>(),
         ]
     }
 
-    fn int(least: i32) -> impl Strategy<Value = i32> {
+    fn integer(least: i32) -> impl Strategy<Value = i32> {
         prop_oneof![8 => least..=i32::MAX, 1 => Just(least - 1), 1 => i32::MIN..least]
     }
 
@@ -701,17 +724,17 @@ mod tests {
     }
 
     fn request() -> impl Strategy<Value = CreateSampleRequest> {
-        let first = (text(), bytes(), smallint(1), int(1), bigint(1));
-        let second = (smallint(0), int(0), bigint(0), tautology(), uuid(), text(), note());
+        let first = (text(), bytes(), smallint(1), integer(1), bigint(1));
+        let second = (smallint(0), integer(0), bigint(0), tautology(), uuid(), text(), note());
         (first, second).prop_map(|(first, second)| CreateSampleRequest {
             non_empty_text: first.0,
             non_empty_bytea: first.1,
-            pos_smallint: first.2,
-            pos_int: first.3,
-            pos_bigint: first.4,
-            non_neg_smallint: second.0,
-            non_neg_int: second.1,
-            non_neg_bigint: second.2,
+            positive_smallint: first.2,
+            positive_integer: first.3,
+            positive_bigint: first.4,
+            non_negative_smallint: second.0,
+            non_negative_integer: second.1,
+            non_negative_bigint: second.2,
             tautology: second.3,
             uuidv7: second.4,
             secret: second.5,

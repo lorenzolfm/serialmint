@@ -562,7 +562,7 @@ mod tests {
                         assert_eq!(point.bounds().collect::<Vec<_>>(), DURATION_BUCKETS);
                         let mut attributes: Vec<_> = point
                             .attributes()
-                            .map(|kv| format!("{}={}", kv.key, kv.value))
+                            .map(|key_value| format!("{}={}", key_value.key, key_value.value))
                             .collect();
                         attributes.sort();
                         points.push((attributes, point.count()));
@@ -574,10 +574,10 @@ mod tests {
     }
 
     /// `test` with a subscriber of its thread that writes lines to `Lines`, as `init` writes them
-    /// but for the time, and with spans that `with_otel` says whether to record, and the metrics of
-    /// the `Meter` that it is given.
+    /// but for the time, and with spans that `with_opentelemetry` says whether to record, and the
+    /// metrics of the `Meter` that it is given.
     fn recording(
-        with_otel: bool,
+        with_opentelemetry: bool,
         test: impl AsyncFnOnce(&opentelemetry::metrics::Meter),
     ) -> Recorded {
         let lines = Lines::default();
@@ -590,15 +590,16 @@ mod tests {
         let meter = meters.meter("test");
 
         // This crate's events, and not the SDK's own.
-        let fmt = tracing_subscriber::fmt::layer()
+        let events_layer = tracing_subscriber::fmt::layer()
             .with_ansi(false)
             .without_time()
             .with_target(false)
             .with_writer(lines.clone())
             .with_filter(Targets::new().with_target("telemetry", LevelFilter::INFO));
-        let otel =
-            with_otel.then(|| tracing_opentelemetry::layer().with_tracer(traces.tracer("test")));
-        let subscriber = tracing_subscriber::registry().with(fmt).with(otel);
+        let opentelemetry_layer = with_opentelemetry
+            .then(|| tracing_opentelemetry::layer().with_tracer(traces.tracer("test")));
+        let subscriber =
+            tracing_subscriber::registry().with(events_layer).with(opentelemetry_layer);
         let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
         tracing::subscriber::with_default(subscriber, || runtime.block_on(test(&meter)));
         Recorded { lines, _traces: traces, spans, metrics, meters }
@@ -663,7 +664,10 @@ mod tests {
     const ROUTE_OF: RouteOf = matched;
 
     fn attribute(span: &SpanData, key: &str) -> Option<Value> {
-        span.attributes.iter().find(|kv| kv.key.as_str() == key).map(|kv| kv.value.clone())
+        span.attributes
+            .iter()
+            .find(|key_value| key_value.key.as_str() == key)
+            .map(|key_value| key_value.value.clone())
     }
 
     fn texts(pairs: &[&str]) -> Vec<String> {

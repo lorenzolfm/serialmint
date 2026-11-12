@@ -7,7 +7,7 @@
 
 use std::{fmt, str::FromStr, time::Duration};
 
-use db::{Db, lock::Lock};
+use database::{Database, lock::Lock};
 use tokio::time::sleep;
 
 use crate::shutdown::Signals;
@@ -65,13 +65,13 @@ impl fmt::Display for MigrateWaitError {
     }
 }
 
-/// Each pending migration on the database of `db`, once its lock is free, waited for for at most
-/// `wait`. A signal ends the wait, and the boot with it. A signal that comes while the migrations
-/// run is left to the boot's next step, as a migration is left to finish: dropping it would leave
-/// its transaction for the server to roll back once it saw the session end. The error is the line
-/// that the boot ends with.
+/// Each pending migration on the database of `database`, once its lock is free, waited for for at
+/// most `wait`. A signal ends the wait, and the boot with it. A signal that comes while the
+/// migrations run is left to the boot's next step, as a migration is left to finish: dropping it
+/// would leave its transaction for the server to roll back once it saw the session end. The error
+/// is the line that the boot ends with.
 pub(crate) async fn migrate(
-    db: &Db,
+    database: &Database,
     wait: MigrateWait,
     signals: &mut Signals,
 ) -> Result<(), String> {
@@ -84,7 +84,7 @@ pub(crate) async fn migrate(
                 wait.get().as_secs(),
             ));
         },
-        acquired = db.acquire(Lock::Migrations) => acquired,
+        acquired = database.acquire(Lock::Migrations) => acquired,
     };
     let held = acquired.map_err(|error| format!("the migrations' lock: {error}"))?;
     let ran = held.migrate().await.map_err(|error| error.to_string())?;

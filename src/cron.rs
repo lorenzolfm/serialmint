@@ -1,6 +1,6 @@
 //! Crons: jobs declared in code, each run on a fixed interval, in the same process as the servers,
 //! and each occurrence of one run once across every pod. No pod leads: the table `cron_runs`
-//! decides, by its keys, as `db::queries::cron_runs` says.
+//! decides, by its keys, as `database::queries::cron_runs` says.
 //!
 //! A cron is a [`Cron`] in one `static` list, `crate::crons::CRONS`: a key, an interval, a timeout
 //! and the job, an async fn that takes the [`Context`] and a [`Stop`]. [`Schedule::new`] takes the
@@ -22,13 +22,13 @@
 //!
 //! A pod makes its claims and its runs' ends one at a time, as two at once, of two crons, fail each
 //! other to serialize on so small a table. So a write that is slow, within the limits of
-//! `Db::write`, holds up the others of its pod, and a claim behind it claims the slot that its pod
-//! is in by then. Pods still race each other for a slot, which a claim's attempts get past: the one
-//! that loses sees the winner's run when it runs again.
+//! `Database::write`, holds up the others of its pod, and a claim behind it claims the slot that
+//! its pod is in by then. Pods still race each other for a slot, which a claim's attempts get past:
+//! the one that loses sees the winner's run when it runs again.
 //!
-//! The slot is of the pod's clock, `conn.now()`, as every time here is. A pod whose clock is `s`
-//! off the others' can claim a slot `s` early or late, so the worst that skew does is two slots run
-//! `s` apart, and never both at once.
+//! The slot is of the pod's clock, `connection.now()`, as every time here is. A pod whose clock is
+//! `s` off the others' can claim a slot `s` early or late, so the worst that skew does is two slots
+//! run `s` apart, and never both at once.
 //!
 //! # A run's end
 //!
@@ -102,9 +102,9 @@ use std::{
     time::Duration,
 };
 
-pub use db::queries::cron_runs::{OVERDUE_AFTER, TIMEOUT_MAX, TIMEOUT_MIN};
-use db::{
-    Db,
+pub use database::queries::cron_runs::{OVERDUE_AFTER, TIMEOUT_MAX, TIMEOUT_MIN};
+use database::{
+    Database,
     queries::cron_runs::{self, Claim, Claimed, CronError, Ended, Interval, Key, Timeout},
 };
 use stop::{Drain, Draining, Failure, Stop, Tasks};
@@ -120,7 +120,7 @@ use crate::panics::panic_text;
 /// one.
 #[derive(Clone)]
 pub struct Context {
-    pub db: Db,
+    pub database: Database,
 }
 
 /// What a job fails with, as its run's `error`.
@@ -220,14 +220,14 @@ pub const RUNS_PER_PRUNE_MAX: u64 =
 async fn prune(context: Context, stop: Stop) -> Result<JobEnd, Error> {
     // One batch: each key has one open run at most, so a batch is as many keys that a deploy
     // removed while a dead pod's run of each was open, and the next prune closes any past it.
-    let abandon = async |conn: &mut db::WriteConn<'_>| {
-        cron_runs::abandon_all_overdue(conn, PRUNE_BATCH_ROWS_MAX).await
+    let abandon = async |connection: &mut database::WriteConnection<'_>| {
+        cron_runs::abandon_all_overdue(connection, PRUNE_BATCH_ROWS_MAX).await
     };
-    let abandoned = context.db.write(abandon).await?;
+    let abandoned = context.database.write(abandon).await?;
     let batch = || {
-        context.db.write(async |conn| {
-            let before = conn.now().get() - PRUNE_AFTER;
-            cron_runs::prune_finished_before(conn, before, PRUNE_BATCH_ROWS_MAX).await
+        context.database.write(async |connection| {
+            let before = connection.now().get() - PRUNE_AFTER;
+            cron_runs::prune_finished_before(connection, before, PRUNE_BATCH_ROWS_MAX).await
         })
     };
     let deleted = delete_in_batches(&stop, PRUNE_BATCH_ROWS_MAX, PRUNE_BATCHES_MAX, batch).await?;
@@ -257,10 +257,10 @@ pub async fn delete_in_batches<B, F>(
     batch_rows_max: NonZeroU16,
     batches_max: NonZeroU16,
     mut batch: B,
-) -> Result<Deleted, db::Error>
+) -> Result<Deleted, database::Error>
 where
     B: FnMut() -> F,
-    F: Future<Output = Result<usize, db::Error>>,
+    F: Future<Output = Result<usize, database::Error>>,
 {
     let rows_max = u64::from(batch_rows_max.get());
     let mut rows: u64 = 0;
@@ -368,7 +368,7 @@ pub async fn run(
     for cron in schedule.crons {
         let (context, turn, draining) = (context.clone(), turn.clone(), crons_draining.clone());
         tasks.spawn(cron.key.get(), |stop| async move {
-            let writes = Writes { db: context.db.clone(), turn, stop: stop.clone() };
+            let writes = Writes { database: context.database.clone(), turn, stop: stop.clone() };
             keep(cron, &context, &writes, &draining, &stop).await;
             // From the drain on, it claims no more, and runs until the stop, as each task does.
             stop.closed().await;
@@ -490,7 +490,7 @@ async fn slot(
 /// committed, as a claim whose answer was lost does. One for each cron's task, as `stop` is the
 /// task's, and all of a pod's share the turn.
 struct Writes {
-    db: Db,
+    database: Database,
     turn: Arc<Mutex<()>>,
     stop: Stop,
 }
@@ -500,15 +500,18 @@ impl Writes {
     /// overdue, if there is one, as `cron_runs::claim` does.
     async fn claim(&self, cron: &'static Cron) -> Result<Claim, WriteError> {
         let (key, interval, timeout) = (cron.key, cron.interval, cron.timeout);
-        let claim =
-            self.db.write(async move |conn| cron_runs::claim(conn, key, interval, timeout).await);
+        let claim = self.database.write(async move |connection| {
+            cron_runs::claim(connection, key, interval, timeout).await
+        });
         self.in_turn(claim).await
     }
 
     /// Finishes `run` as `ended`, and says whether it was still open.
     async fn finish(&self, run: &Claimed, ended: Ended) -> Result<bool, WriteError> {
         let run = run.clone();
-        let finish = self.db.write(async move |conn| cron_runs::finish(conn, &run, &ended).await);
+        let finish = self
+            .database
+            .write(async move |connection| cron_runs::finish(connection, &run, &ended).await);
         self.in_turn(finish).await
     }
 
@@ -516,7 +519,7 @@ impl Writes {
     /// passes after the stop first. `write` is lazy, so nothing of it runs before its turn.
     async fn in_turn<T>(
         &self,
-        write: impl Future<Output = Result<T, db::Error>>,
+        write: impl Future<Output = Result<T, database::Error>>,
     ) -> Result<T, WriteError> {
         let written = async {
             // The turn, held until the write is done.
@@ -529,7 +532,7 @@ impl Writes {
             sleep(WRITE_AFTER_STOP).await;
         };
         tokio::select! {
-            written = written => written.map_err(WriteError::Db),
+            written = written => written.map_err(WriteError::Database),
             () = cut => Err(WriteError::CutShort),
         }
     }
@@ -539,7 +542,7 @@ impl Writes {
 #[derive(Debug)]
 enum WriteError {
     /// It failed.
-    Db(db::Error),
+    Database(database::Error),
     /// It was dropped [`WRITE_AFTER_STOP`] after the stop, still waiting.
     CutShort,
 }
@@ -547,7 +550,7 @@ enum WriteError {
 impl fmt::Display for WriteError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Db(error) => error.fmt(formatter),
+            Self::Database(error) => error.fmt(formatter),
             Self::CutShort => write!(
                 formatter,
                 "dropped {}s after the stop, still waiting",

@@ -5,7 +5,7 @@
 
 use std::time::Duration;
 
-use db::lock::Lock;
+use database::lock::Lock;
 use opentelemetry_proto::tonic::{
     metrics::v1::{metric::Data, number_data_point::Value},
     resource::v1::Resource,
@@ -14,7 +14,7 @@ use tokio::time::{Instant, sleep, timeout};
 use tokio_postgres::{Client, NoTls};
 
 use super::{
-    BIDX, LOG, REGULAR, SENSITIVE, VERSION, WAIT_MAX, binary,
+    BLIND_INDEX, LOG, REGULAR, SENSITIVE, VERSION, WAIT_MAX, binary,
     booted::{Booted, rest, sample_json},
     collector::{self, Collector},
     directory, hold,
@@ -133,17 +133,17 @@ async fn end_the_session(look: &Client, granted: bool) {
 /// The two boot at once, one waits for the other to migrate, and finds nothing left to run.
 #[tokio::test]
 async fn two_that_boot_together_on_an_empty_database_both_get_ready_and_each_migration_ran_once() {
-    let database = db::testing::empty_database().await;
+    let test_database = database::testing::empty_test_database().await;
     let (first, second) = tokio::join!(
-        Booted::start("boot_together_first", database.url(), &[]),
-        Booted::start("boot_together_second", database.url(), &[]),
+        Booted::start("boot_together_first", test_database.url(), &[]),
+        Booted::start("boot_together_second", test_database.url(), &[]),
     );
 
     let (first, second) = tokio::join!(first.terminate(), second.terminate());
     first.well();
     second.well();
     let (first, second) = (migrations_run(&first.stdout), migrations_run(&second.stdout));
-    let recorded: Vec<String> = look(database.url())
+    let recorded: Vec<String> = look(test_database.url())
         .await
         .query("SELECT version FROM __diesel_schema_migrations ORDER BY version", &[])
         .await
@@ -160,11 +160,11 @@ async fn two_that_boot_together_on_an_empty_database_both_get_ready_and_each_mig
 
 #[tokio::test]
 async fn one_that_boots_while_another_holds_the_migrations_lock_waits_then_runs_none() {
-    let database = db::testing::database().await;
-    let look = look(database.url()).await;
-    let held = hold(database.url(), Lock::Migrations).await;
+    let test_database = database::testing::test_database().await;
+    let look = look(test_database.url()).await;
+    let held = hold(test_database.url(), Lock::Migrations).await;
 
-    let url = database.url().to_owned();
+    let url = test_database.url().to_owned();
     let mut booting =
         tokio::spawn(async move { Booted::start("waits_to_migrate", &url, &[]).await });
     until_advisory(&look, (1, 1)).await;
@@ -181,16 +181,16 @@ async fn one_that_boots_while_another_holds_the_migrations_lock_waits_then_runs_
 /// Through the telemetry, as each error after its setup is, and with 1.
 #[tokio::test]
 async fn one_that_cant_take_the_migrations_lock_before_its_deadline_exits_1() {
-    let database = db::testing::database().await;
-    let _held = hold(database.url(), Lock::Migrations).await;
+    let test_database = database::testing::test_database().await;
+    let _held = hold(test_database.url(), Lock::Migrations).await;
     let directory = directory("cant_take_the_migrations_lock");
     let environment = [
         ("GRPC_SOCKET", "127.0.0.1:0"),
         ("REST_SOCKET", "127.0.0.1:0"),
-        ("DATABASE_URL", database.url()),
+        ("DATABASE_URL", test_database.url()),
         SENSITIVE,
         REGULAR,
-        BIDX,
+        BLIND_INDEX,
         LOG,
         VERSION,
         ("DRAIN_SECONDS", "0"),
@@ -213,9 +213,9 @@ async fn one_that_cant_take_the_migrations_lock_before_its_deadline_exits_1() {
 /// Readiness doesn't wait for the lock, so the standby serves the whole time.
 #[tokio::test]
 async fn of_two_that_run_one_holds_the_leaders_lock_and_both_are_ready() {
-    let database = db::testing::database().await;
-    let look = look(database.url()).await;
-    let (leader, standby) = leader_and_standby("two_run", database.url(), &[], &look).await;
+    let test_database = database::testing::test_database().await;
+    let look = look(test_database.url()).await;
+    let (leader, standby) = leader_and_standby("two_run", test_database.url(), &[], &look).await;
 
     for booted in [&leader, &standby] {
         let ready = rest(booted.rest_address, "GET", "/readyz", &[], "").await;
@@ -231,9 +231,9 @@ async fn of_two_that_run_one_holds_the_leaders_lock_and_both_are_ready() {
 
 #[tokio::test]
 async fn at_sigterm_to_the_leader_the_standby_takes_the_lock_once_the_leaders_tasks_stopped() {
-    let database = db::testing::database().await;
-    let look = look(database.url()).await;
-    let (leader, standby) = leader_and_standby("handover", database.url(), &[], &look).await;
+    let test_database = database::testing::test_database().await;
+    let look = look(test_database.url()).await;
+    let (leader, standby) = leader_and_standby("handover", test_database.url(), &[], &look).await;
 
     let ended = leader.terminate().await;
     ended.well();
@@ -251,11 +251,12 @@ async fn at_sigterm_to_the_leader_the_standby_takes_the_lock_once_the_leaders_ta
 #[tokio::test]
 async fn at_sigterm_to_a_standby_it_exits_within_the_drain_window_and_never_takes_the_lock() {
     let drain = Duration::from_secs(2);
-    let database = db::testing::database().await;
-    let look = look(database.url()).await;
+    let test_database = database::testing::test_database().await;
+    let look = look(test_database.url()).await;
     let standby_environment = [("DRAIN_SECONDS", "2")];
     let (leader, mut standby) =
-        leader_and_standby_apart("standby", database.url(), &[], &standby_environment, &look).await;
+        leader_and_standby_apart("standby", test_database.url(), &[], &standby_environment, &look)
+            .await;
 
     let signalled = standby.signal("TERM").await;
     standby.line(" draining").await;
@@ -274,9 +275,10 @@ async fn at_sigterm_to_a_standby_it_exits_within_the_drain_window_and_never_take
 /// tasks, and ends with 1, to come back as a standby. The standby takes the lock meanwhile.
 #[tokio::test]
 async fn a_leader_whose_session_ends_stops_its_tasks_and_exits_1() {
-    let database = db::testing::database().await;
-    let look = look(database.url()).await;
-    let (leader, standby) = leader_and_standby("session_ends", database.url(), &[], &look).await;
+    let test_database = database::testing::test_database().await;
+    let look = look(test_database.url()).await;
+    let (leader, standby) =
+        leader_and_standby("session_ends", test_database.url(), &[], &look).await;
 
     end_the_session(&look, true).await;
     standby.line(LEADING).await;
@@ -294,9 +296,9 @@ async fn a_leader_whose_session_ends_stops_its_tasks_and_exits_1() {
 /// and serves meanwhile.
 #[tokio::test]
 async fn a_standby_whose_wait_fails_waits_again() {
-    let database = db::testing::database().await;
-    let look = look(database.url()).await;
-    let (leader, standby) = leader_and_standby("wait_fails", database.url(), &[], &look).await;
+    let test_database = database::testing::test_database().await;
+    let look = look(test_database.url()).await;
+    let (leader, standby) = leader_and_standby("wait_fails", test_database.url(), &[], &look).await;
 
     end_the_session(&look, false).await;
     let failed = standby.line("no wait for the leader's lock").await;
@@ -315,9 +317,9 @@ async fn a_standby_whose_wait_fails_waits_again() {
 /// Nothing the leader does lets the lock go: the server does, as it sees the session end.
 #[tokio::test]
 async fn at_sigkill_to_the_leader_the_standby_takes_the_lock_once_the_server_sees_it_gone() {
-    let database = db::testing::database().await;
-    let look = look(database.url()).await;
-    let (leader, standby) = leader_and_standby("killed", database.url(), &[], &look).await;
+    let test_database = database::testing::test_database().await;
+    let look = look(test_database.url()).await;
+    let (leader, standby) = leader_and_standby("killed", test_database.url(), &[], &look).await;
 
     let killed = leader.signal("KILL").await;
     let ended = leader.ended(killed).await;
@@ -336,8 +338,8 @@ async fn at_sigkill_to_the_leader_the_standby_takes_the_lock_once_the_server_see
 /// dead one, and one that no handler takes, which no worker would end.
 #[tokio::test]
 async fn the_gauges_come_from_the_leader_alone() {
-    let database = db::testing::database().await;
-    let maker = Booted::start("gauge_maker", database.url(), &[]).await;
+    let test_database = database::testing::test_database().await;
+    let maker = Booted::start("gauge_maker", test_database.url(), &[]).await;
     let created = rest(maker.rest_address, "POST", "/samples", &[], &sample_json("a")).await;
     assert!(created.starts_with("HTTP/1.1 201 Created\r\n"), "{created}");
     maker.terminate().await.well();
@@ -345,7 +347,7 @@ async fn the_gauges_come_from_the_leader_alone() {
     let collector = Collector::start().await;
     let endpoint = collector.endpoint();
     let environment = [("OTEL_EXPORTER_OTLP_ENDPOINT", endpoint.as_str())];
-    let look = look(database.url()).await;
+    let look = look(test_database.url()).await;
     let messages = "DELETE FROM outbox;
                     INSERT INTO outbox (
                       address, payload, created_at, attempts, available_at, last_error, dead_at
@@ -354,7 +356,8 @@ async fn the_gauges_come_from_the_leader_alone() {
                       ('sample-created', '{}', now(), 12, now(), 'refused', now()),
                       ('a-removed-message', '{}', now(), 0, now(), NULL, NULL)";
     look.batch_execute(messages).await.unwrap();
-    let (leader, standby) = leader_and_standby("gauge", database.url(), &environment, &look).await;
+    let (leader, standby) =
+        leader_and_standby("gauge", test_database.url(), &environment, &look).await;
     // So that the standby has metrics of its own to export: the pool's.
     let listed = rest(standby.rest_address, "GET", "/samples", &[], "").await;
     assert!(listed.starts_with("HTTP/1.1 200 OK\r\n"), "{listed}");

@@ -11,28 +11,29 @@ wildcards = "deny"
 # A workspace member has a path and no version, which is not a wildcard. This holds only for a crate
 # with `publish = false`.
 allow-wildcard-paths = true
-# A crate this project has decided against gets a line here, with the reason. `db` is the service's
-# own, and `wrappers` names every crate that may depend on it, so `telemetry` and `stop`, which
-# depend on no crate of the workspace so that each can move to a repo of its own, can't. Nor can
-# either depend on the other, as only the service may, nor on `seal` or `bidx`, which only `db`, the
-# service and each one's own tests may, nor on `keytext`, which only `seal` and `bidx` may.
+# A crate this project has decided against gets a line here, with the reason. `database` is the
+# service's own, and `wrappers` names every crate that may depend on it, so `telemetry` and `stop`,
+# which depend on no crate of the workspace so that each can move to a repo of its own, can't. Nor
+# can either depend on the other, as only the service may, nor on `seal` or `blind_index`, which
+# only `database`, the service and each one's own tests may, nor on `keytext`, which only `seal` and
+# `blind_index` may.
 deny = [
-  { crate = "bidx", wrappers = [
-    "bidx",
-    "db",
+  { crate = "blind_index", wrappers = [
+    "blind_index",
+    "database",
     "scaffold",
   ], reason = "telemetry and stop depend on no crate of the workspace" },
   { crate = "keytext", wrappers = [
-    "bidx",
+    "blind_index",
     "seal",
   ], reason = "telemetry and stop depend on no crate of the workspace" },
   { crate = "seal", wrappers = [
-    "db",
+    "database",
     "scaffold",
     "seal",
   ], reason = "telemetry and stop depend on no crate of the workspace" },
-  { crate = "db", wrappers = [
-    "db",
+  { crate = "database", wrappers = [
+    "database",
     "scaffold",
   ], reason = "telemetry and stop depend on no crate of the workspace" },
   { crate = "telemetry", wrappers = [

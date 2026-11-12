@@ -19,7 +19,7 @@ use tokio::{
 use tonic::transport::Channel;
 
 use super::{
-    BIDX, DRAIN, LOG, MIGRATE_WAIT, REGULAR, SENSITIVE, WAIT_MAX, binary, connect, directory,
+    BLIND_INDEX, DRAIN, LOG, MIGRATE_WAIT, REGULAR, SENSITIVE, WAIT_MAX, binary, connect, directory,
 };
 
 // The times of the shutdown, as `src/shutdown.rs` says, written again and not shared: they are
@@ -48,7 +48,7 @@ pub const SAMPLE_NOTE: &str = "the-note-of-a-sample";
 pub struct Booted {
     child: Child,
     /// The database that [`Booted::start_on_its_own`] made, which lasts as long as the binary.
-    _database: Option<db::testing::Database>,
+    _test_database: Option<database::testing::TestDatabase>,
     pub grpc_address: SocketAddr,
     pub rest_address: SocketAddr,
     /// Each line of stdout as it comes, for a test that waits for one while the binary runs.
@@ -86,7 +86,7 @@ impl Booted {
             panic!("exited before both servers listened, {status}: {stdout}{stderr}");
         };
         connect(&mut child, grpc_address).await;
-        Self { child, _database: None, grpc_address, rest_address, lines, stdout, stderr }
+        Self { child, _test_database: None, grpc_address, rest_address, lines, stdout, stderr }
     }
 
     /// The binary, as [`Booted::start`] runs it, where its boot fails: how it ended, once it has,
@@ -106,9 +106,9 @@ impl Booted {
     /// As [`Booted::start`], on a database of its own, as each boot migrates, and leads. For a test
     /// that doesn't look at the database.
     pub async fn start_on_its_own(name: &str, environment: &[(&str, &str)]) -> Self {
-        let database = db::testing::database().await;
-        let booted = Self::start(name, database.url(), environment).await;
-        Self { _database: Some(database), ..booted }
+        let test_database = database::testing::test_database().await;
+        let booted = Self::start(name, test_database.url(), environment).await;
+        Self { _test_database: Some(test_database), ..booted }
     }
 
     /// The next line of stdout, from when it started, that holds `text`, once one does, as the
@@ -183,7 +183,7 @@ fn command(name: &str, database_url: &str, environment: &[(&str, &str)]) -> Comm
         ("DATABASE_URL", database_url),
         SENSITIVE,
         REGULAR,
-        BIDX,
+        BLIND_INDEX,
         ("SERVICE_VERSION", VERSION),
     ];
     for default in [LOG, DRAIN, MIGRATE_WAIT] {
@@ -270,8 +270,8 @@ pub async fn rest(
 pub fn sample_json(text: &str) -> String {
     let values = [
         r#""non_empty_bytea":"AA==""#,
-        r#""pos_smallint":1,"pos_int":1,"pos_bigint":1"#,
-        r#""non_neg_smallint":0,"non_neg_int":0,"non_neg_bigint":0"#,
+        r#""positive_smallint":1,"positive_integer":1,"positive_bigint":1"#,
+        r#""non_negative_smallint":0,"non_negative_integer":0,"non_negative_bigint":0"#,
         r#""tautology":true,"uuidv7":"0190a1b2-c3d4-7e5f-8a6b-7c8d9e0f1a2b""#,
         &format!(r#""secret":"{SAMPLE_SECRET} of {text}""#),
         &format!(r#""note":"{SAMPLE_NOTE}""#),

@@ -1,8 +1,9 @@
-# What `test-only-queries` runs over a file of `db::queries`, which it writes back with a probe
-# above each item that another crate can name: one at the top level, as rustfmt leaves it, `pub`
-# and on a line of its own. Each probe is two attributes, which go with the item wherever a `cfg`
-# takes it: a `deprecated` whose note the compiler gives with each use of the item, and an `expect`
-# that nothing fulfils, so that the compiler says the item is there. Both carry the item's id.
+# What `test-only-queries` runs over a file of `database::queries`, which it writes back with a
+# probe above each item that another crate can name: one at the top level, as rustfmt leaves it,
+# `pub` and on a line of its own. Each probe is two attributes, which go with the item wherever a
+# `cfg` takes it: a `deprecated` whose note the compiler gives with each use of the item, and an
+# `expect` that nothing fulfils, so that the compiler says the item is there. Both carry the item's
+# id.
 #
 # Each item is a line of `items`: its id, its file, its first and last lines in the probed file,
 # its line in the file as it was, and its kind and name. Each impl is a line of `impls`: its file,

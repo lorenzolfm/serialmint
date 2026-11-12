@@ -104,7 +104,7 @@ fn a_tuple_of_each_arity_opens_each_value_in_its_place() {
     let opened: NestedOpened = cipher.open(&sealed).unwrap();
     let expected = (
         nested.0.to_owned(),
-        nested.1.map(|(b, cd)| (b.to_owned(), cd.map(str::to_owned))),
+        nested.1.map(|(second, pair)| (second.to_owned(), pair.map(str::to_owned))),
         None,
         nested.3.into_iter().map(str::to_owned).collect(),
     );

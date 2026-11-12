@@ -16,8 +16,8 @@
 
 use std::time::Duration;
 
-use db::{
-    Db,
+use database::{
+    Database,
     lock::{Held, Lock},
 };
 use scaffold::{
@@ -34,8 +34,8 @@ use crate::shutdown::LEADER_WAIT;
 const RETRY_AFTER: Duration = Duration::from_secs(5);
 
 /// From the ready phase to the stop, as a task of the process's: the leader's tasks while this
-/// process holds the lock on the database of `db`, over it, and nothing while it stands by. The
-/// outbox's gauge counts by the addresses of this release's handlers, `outbox_addresses`.
+/// process holds the lock on the database of `database`, over it, and nothing while it stands by.
+/// The outbox's gauge counts by the addresses of this release's handlers, `outbox_addresses`.
 /// `draining` is the process's drain, which begins by `stop`, the task's own, at the latest. Fails
 /// where a task of the leader's does, or where the lock's session ends under it, as another process
 /// may lead by then: the process then ends with 1, and comes back as a standby.
@@ -45,12 +45,12 @@ const RETRY_AFTER: Duration = Duration::from_secs(5);
 /// a leader that stops at once: its tasks have [`LEADER_WAIT`] to finish, which the next leader
 /// may already be leading in, as nothing fences the work of a lock that is gone.
 pub(crate) async fn lead(
-    db: Db,
+    database: Database,
     outbox_addresses: Vec<Address>,
     draining: Draining,
     stop: Stop,
 ) -> Result<(), stop::Error> {
-    let Some(mut held) = wait(&db, &draining).await else {
+    let Some(mut held) = wait(&database, &draining).await else {
         // A standby to the end, which runs until the stop, as each task does.
         stop.closed().await;
         return Ok(());
@@ -58,13 +58,13 @@ pub(crate) async fn lead(
     tracing::info!("leading");
 
     let mut tasks = Tasks::new();
-    let samples_db = db.clone();
+    let samples_database = database.clone();
     tasks.spawn("samples gauge", |stop| async move {
-        samples::gauge(samples_db, stop).await;
+        samples::gauge(samples_database, stop).await;
         Ok(())
     });
     tasks.spawn("outbox gauge", |stop| async move {
-        outbox::gauge(db, outbox_addresses, stop).await;
+        outbox::gauge(database, outbox_addresses, stop).await;
         Ok(())
     });
     let cut_short = tokio::select! {
@@ -96,12 +96,12 @@ pub(crate) async fn lead(
 /// The lock, once this process takes it, or `None` where the drain begins first, even in the same
 /// instant. The stop needs no race of its own, as it begins the drain too. A wait that fails, as on
 /// a server that is down, is logged, and the next starts [`RETRY_AFTER`] it.
-async fn wait(db: &Db, draining: &Draining) -> Option<Held> {
+async fn wait(database: &Database, draining: &Draining) -> Option<Held> {
     loop {
         let acquired = tokio::select! {
             biased;
             () = draining.begun() => return None,
-            acquired = db.acquire(Lock::Leader) => acquired,
+            acquired = database.acquire(Lock::Leader) => acquired,
         };
         match acquired {
             Ok(held) => return Some(held),

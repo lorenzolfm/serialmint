@@ -13,7 +13,7 @@ note: |
   ast-grep does not look inside macro calls, so `assert!(x.ok())` is not caught.
 files:
   - seal/**
-  - bidx/**
+  - blind_index/**
   - keytext/**
   - src/keys.rs
 rule:

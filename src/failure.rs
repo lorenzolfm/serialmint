@@ -10,7 +10,7 @@ pub(crate) const INTERNAL: &str = "internal error";
 
 /// A failure of the database, as what the client can do about it.
 #[derive(Clone, Copy)]
-pub(crate) enum DbFailure {
+pub(crate) enum DatabaseFailure {
     /// No connection, so nothing ran, and the same request can come again.
     Unavailable,
     /// Every attempt failed to serialize, so nothing committed, and the same request can get
@@ -22,19 +22,21 @@ pub(crate) enum DbFailure {
     Internal,
 }
 
-impl DbFailure {
-    /// Each variant by name, and no wildcard, so that one added to `db::Error` fails to compile
-    /// here until it has a failure.
-    pub(crate) fn of(error: &db::Error) -> Self {
+impl DatabaseFailure {
+    /// Each variant by name, and no wildcard, so that one added to `database::Error` fails to
+    /// compile here until it has a failure.
+    pub(crate) fn of(error: &database::Error) -> Self {
         match error {
-            db::Error::Pool(_) => Self::Unavailable,
-            db::Error::Query(_) | db::Error::Aborted(_) if error.is_serialization_failure() => {
+            database::Error::Pool(_) => Self::Unavailable,
+            database::Error::Query(_) | database::Error::Aborted(_)
+                if error.is_serialization_failure() =>
+            {
                 Self::Conflicted
             },
-            db::Error::CommitUnknown(_) => Self::CommitUnknown,
-            db::Error::Query(_) | db::Error::Aborted(_) | db::Error::RowCount { .. } => {
-                Self::Internal
-            },
+            database::Error::CommitUnknown(_) => Self::CommitUnknown,
+            database::Error::Query(_)
+            | database::Error::Aborted(_)
+            | database::Error::RowCount { .. } => Self::Internal,
         }
     }
 
@@ -54,7 +56,7 @@ impl DbFailure {
 /// A failure of a sample's feature, as what the client can do about it: the database's, or the
 /// server's own, as a secret or a note that didn't seal or open is.
 pub(crate) enum SampleFailure<'error> {
-    Db(&'error db::Error),
+    Database(&'error database::Error),
     Internal,
 }
 
@@ -63,7 +65,7 @@ impl SampleFailure<'_> {
     /// compile here until it has a failure.
     pub(crate) const fn of(error: &samples::Error) -> SampleFailure<'_> {
         match error {
-            samples::Error::Db(error) => SampleFailure::Db(error),
+            samples::Error::Database(error) => SampleFailure::Database(error),
             samples::Error::Seal(_)
             | samples::Error::Open(_)
             | samples::Error::NotText(_)

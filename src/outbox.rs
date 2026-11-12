@@ -1,28 +1,28 @@
 //! The outbox: what a feature does after its write commits, such as an email or a partner's call,
 //! sent as a message in that write's own transaction, and handed to the message's handler by a
 //! worker in the same process once it has committed. Postgres is the only moving part: the table
-//! holds the truth, as `db::queries::outbox` says, and `LISTEN/NOTIFY` only wakes the worker.
+//! holds the truth, as `database::queries::outbox` says, and `LISTEN/NOTIFY` only wakes the worker.
 //!
 //! # A message, and its handler
 //!
 //! A message is a type of the feature's own, a [`Message`]: its [`Address`], a constant, and a
 //! payload that `serde` turns into JSON and back. [`Outgoing::new`] makes its payload, before the
-//! transaction where it can, and [`send`] writes it, which takes a [`WriteConn`], so a message is
-//! only ever sent inside a `db.write`, and goes with it: a write that rolls back, or an attempt
-//! that a retry replaces, sends nothing, and wakes nobody.
+//! transaction where it can, and [`send`] writes it, which takes a [`WriteConnection`], so a
+//! message is only ever sent inside a `database.write`, and goes with it: a write that rolls back,
+//! or an attempt that a retry replaces, sends nothing, and wakes nobody.
 //!
 //! Each address has one handler, a [`Handler`] in the one `static` list
 //! `crate::messages::HANDLERS`, which [`Outbox::new`] holds to an address each, as the boot does. A
 //! handler is one of two kinds:
 //!
-//! - [`InDb`], whose effect is only rows in this database. It runs inside the `db.write` that also
-//!   deletes the message, so its effect and the delete commit together, exactly once, and a retry
-//!   runs both again.
+//! - [`InDatabase`], whose effect is only rows in this database. It runs inside the
+//!   `database.write` that also deletes the message, so its effect and the delete commit together,
+//!   exactly once, and a retry runs both again.
 //! - [`Outside`], which reaches outside, such as HTTP or email. It runs outside any transaction,
-//!   and a `db.write` then deletes the message. That is at least once: a pod that dies between the
-//!   call and the delete leaves the message to be claimed and run again. What repairs that window
-//!   is the feature's own row, which the message names: the handler reads it first, and returns
-//!   `Ok` where it says that the call was made already, as [`Outside`] says.
+//!   and a `database.write` then deletes the message. That is at least once: a pod that dies
+//!   between the call and the delete leaves the message to be claimed and run again. What repairs
+//!   that window is the feature's own row, which the message names: the handler reads it first, and
+//!   returns `Ok` where it says that the call was made already, as [`Outside`] says.
 //!
 //! Each handler gets the message's [`MessageId`], the same each time. [`send`] gives it back, and
 //! each is greater than that of every message sent before it, with gaps where a send rolled back.
@@ -38,17 +38,17 @@
 //! up for.
 //!
 //! A claim takes up to [`BATCH`] messages that are due of [`Outside`] handlers, and
-//! [`BATCH_IN_DB`] of [`InDb`] ones, in a transaction that commits before any handler runs, under
-//! a token of its own, until `CLAIM_FOR` on. Two pods share the table: each claim takes a turn
-//! first, `Lock::OutboxClaim`, so that no two claims of any pods overlap, as two that do fail each
-//! other to serialize on so small a table, `SKIP LOCKED` or not. A pod makes its claims, its
-//! finishes and its put backs one at a time too, for the same reason, and one that a write of
+//! [`BATCH_IN_DATABASE`] of [`InDatabase`] ones, in a transaction that commits before any handler
+//! runs, under a token of its own, until `CLAIM_FOR` on. Two pods share the table: each claim takes
+//! a turn first, `Lock::OutboxClaim`, so that no two claims of any pods overlap, as two that do
+//! fail each other to serialize on so small a table, `SKIP LOCKED` or not. A pod makes its claims,
+//! its finishes and its put backs one at a time too, for the same reason, and one that a write of
 //! another pod's still fails is made again, after a short pause.
 //!
 //! The handlers of a batch run at once, each until `HANDLING_MAX` after the claim's transaction
 //! began, after which its future is dropped and the message is put back. So the wait for the turn,
 //! for a connection, or for a retry of the claim takes nothing from a handler, and only the claim's
-//! own statements do. An in-DB handler runs in the write that deletes its message, so in this
+//! own statements do. An in-database handler runs in the write that deletes its message, so in this
 //! pod's turn, and its deadline covers that write: so a claim takes one, as a second would wait for
 //! the first, and run out the deadline that the two share. An outside handler's delete comes after
 //! it, past its deadline, as the handler is done by then, and a delete that waited for the turn
@@ -87,9 +87,9 @@ use std::{
     time::Duration,
 };
 
-pub use db::queries::outbox::{Address, MessageId};
-use db::{
-    Db, WriteConn,
+pub use database::queries::outbox::{Address, MessageId};
+use database::{
+    Database, WriteConnection,
     listen::{Channel, Ended, Listener},
     lock::{Lock, Turns},
     queries::outbox::{
@@ -115,7 +115,7 @@ use crate::panics::panic_text;
 /// clone, as each message gets one.
 #[derive(Clone)]
 pub struct Context {
-    pub db: Db,
+    pub database: Database,
 }
 
 /// What an [`Outside`] handler fails with, as its message's `last_error`.
@@ -142,13 +142,13 @@ pub trait Message: Serialize + DeserializeOwned + Send + Sync + 'static {
 
 /// A handler whose effect is only rows in this database: it runs inside the write that deletes its
 /// message, so the two commit together, once. It runs again with each attempt of that write, so it
-/// holds no other side effect, as any `db.write` holds none.
-pub trait InDb: Message {
+/// holds no other side effect, as any `database.write` holds none.
+pub trait InDatabase: Message {
     fn handle(
-        conn: &mut WriteConn<'_>,
+        connection: &mut WriteConnection<'_>,
         id: MessageId,
         message: &Self,
-    ) -> impl Future<Output = Result<(), db::Error>> + Send;
+    ) -> impl Future<Output = Result<(), database::Error>> + Send;
 }
 
 /// A handler that reaches outside: it runs outside any transaction, and its message is deleted
@@ -167,14 +167,14 @@ pub trait Outside: Message {
 /// Which of the two a handler is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
-    InDb,
+    InDatabase,
     Outside,
 }
 
 impl Kind {
     const fn name(self) -> &'static str {
         match self {
-            Self::InDb => "in_db",
+            Self::InDatabase => "in_database",
             Self::Outside => "outside",
         }
     }
@@ -209,8 +209,9 @@ fn timed_out() -> Delivered {
     Delivered::Failed(format!("timed out after {HANDLING_MAX:?}"))
 }
 
-/// The handler of a message's address: one of a [`Message`] type's, made by [`Handler::in_db`] or
-/// [`Handler::outside`], which are `const`, so the list of them is a `static`.
+/// The handler of a message's address: one of a [`Message`] type's, made by
+/// [`Handler::in_database`] or [`Handler::outside`], which are `const`, so the list of them is a
+/// `static`.
 pub struct Handler {
     address: Address,
     kind: Kind,
@@ -221,8 +222,8 @@ pub struct Handler {
 impl Handler {
     /// The handler of `M`, whose effect is only rows in this database.
     #[must_use]
-    pub const fn in_db<M: InDb>() -> Self {
-        Self { address: M::ADDRESS, kind: Kind::InDb, deliver: deliver_in_db::<M> }
+    pub const fn in_database<M: InDatabase>() -> Self {
+        Self { address: M::ADDRESS, kind: Kind::InDatabase, deliver: deliver_in_database::<M> }
     }
 
     /// The handler of `M`, which reaches outside.
@@ -254,7 +255,7 @@ fn decoded<M: Message>(claimed: &Claimed) -> Result<M, Delivered> {
 /// `claimed`, to `M`'s handler, in the write that deletes it, in this pod's turn, until `deadline`,
 /// which covers the write, its wait for the turn too, as the delete commits with what the handler
 /// did.
-fn deliver_in_db<M: InDb>(
+fn deliver_in_database<M: InDatabase>(
     _context: Context,
     writes: Writes,
     claimed: Claimed,
@@ -266,11 +267,11 @@ fn deliver_in_db<M: InDb>(
             Err(failed) => return failed,
         };
         let (id, hold, message) = (claimed.id(), claimed.hold(), Arc::new(message));
-        let handled = writes.write(async move |conn| {
-            if !queries::finish(conn, hold).await? {
+        let handled = writes.write(async move |connection| {
+            if !queries::finish(connection, hold).await? {
                 return Ok(false);
             }
-            M::handle(conn, id, &message).await?;
+            M::handle(connection, id, &message).await?;
             Ok(true)
         });
         match timeout_at(deadline, handled).await {
@@ -350,29 +351,39 @@ impl Outgoing {
     }
 }
 
-/// Sends `outgoing` as part of the transaction that `conn` is in, and gives back its id, greater
-/// than that of every message sent before it. It is due as the transaction commits, which wakes the
-/// workers, and gone if it rolls back. A write's, as a read has nothing to commit it with:
+/// Sends `outgoing` as part of the transaction that `connection` is in, and gives back its id,
+/// greater than that of every message sent before it. It is due as the transaction commits, which
+/// wakes the workers, and gone if it rolls back. A write's, as a read has nothing to commit it
+/// with:
 ///
 /// ```compile_fail,E0308
 /// use scaffold::outbox::{self, Outgoing};
 ///
-/// async fn send(conn: &mut db::ReadConn<'_>, outgoing: &Outgoing) -> Result<(), db::Error> {
-///     outbox::send(conn, outgoing).await.map(drop)
+/// async fn send(
+///     connection: &mut database::ReadConnection<'_>,
+///     outgoing: &Outgoing,
+/// ) -> Result<(), database::Error> {
+///     outbox::send(connection, outgoing).await.map(drop)
 /// }
 /// ```
 ///
-/// where a [`WriteConn`] compiles, so the error above is about the connection:
+/// where a [`WriteConnection`] compiles, so the error above is about the connection:
 ///
 /// ```
 /// use scaffold::outbox::{self, Outgoing};
 ///
-/// async fn send(conn: &mut db::WriteConn<'_>, outgoing: &Outgoing) -> Result<(), db::Error> {
-///     outbox::send(conn, outgoing).await.map(drop)
+/// async fn send(
+///     connection: &mut database::WriteConnection<'_>,
+///     outgoing: &Outgoing,
+/// ) -> Result<(), database::Error> {
+///     outbox::send(connection, outgoing).await.map(drop)
 /// }
 /// ```
-pub async fn send(conn: &mut WriteConn<'_>, outgoing: &Outgoing) -> Result<MessageId, db::Error> {
-    queries::send(conn, outgoing.address, &outgoing.payload).await
+pub async fn send(
+    connection: &mut WriteConnection<'_>,
+    outgoing: &Outgoing,
+) -> Result<MessageId, database::Error> {
+    queries::send(connection, outgoing.address, &outgoing.payload).await
 }
 
 /// The most messages of [`Outside`] handlers that one claim takes, whose handlers then run at once:
@@ -383,12 +394,12 @@ pub const BATCH: NonZeroU16 = NonZeroU16::new(4).unwrap();
 /// The most messages that one claim buries, as each of its two statements buries a batch of its
 /// kind at most.
 #[expect(clippy::as_conversions, reason = "a u16 to a usize, which widens, as `From` isn't const")]
-const BURIED_MAX: usize = BATCH.get() as usize + BATCH_IN_DB.get() as usize;
+const BURIED_MAX: usize = BATCH.get() as usize + BATCH_IN_DATABASE.get() as usize;
 
-/// The most messages of [`InDb`] handlers that one claim takes, beside [`BATCH`]: one, as each runs
-/// in the write that deletes it, in this pod's turn, so a second would wait for the first, and run
-/// out the deadline that the two share.
-pub const BATCH_IN_DB: NonZeroU16 = NonZeroU16::MIN;
+/// The most messages of [`InDatabase`] handlers that one claim takes, beside [`BATCH`]: one, as
+/// each runs in the write that deletes it, in this pod's turn, so a second would wait for the
+/// first, and run out the deadline that the two share.
+pub const BATCH_IN_DATABASE: NonZeroU16 = NonZeroU16::MIN;
 
 /// How often the worker claims when nothing wakes it: the poll, which makes up for a notification
 /// that a listener missed, and nothing else needs. Each claim reads when the next is due.
@@ -405,7 +416,7 @@ pub const POLL_EVERY_MAX: Duration = Duration::from_hours(24);
 /// a retry carries past the stop leaves those ends less.
 ///
 /// Five is what those ends take on a server that answers, and not the most that they can take:
-/// each is a write of `WRITE_ROUNDS` rounds of `db::ATTEMPTS_MAX` attempts, which would be
+/// each is a write of `WRITE_ROUNDS` rounds of `database::ATTEMPTS_MAX` attempts, which would be
 /// minutes at worst, longer than the process's wait after the signal. What the worker still holds
 /// then is dropped, and goes back as its claim expires, as after a pod that died: an [`Outside`]
 /// message that was handled, and not deleted, runs again.
@@ -488,17 +499,20 @@ impl Outbox {
     /// Whether the messages to `addresses`, which a claim took, came as a full batch of either
     /// kind, so that another claim follows at once.
     fn came_full(&self, addresses: impl IntoIterator<Item = Address>) -> bool {
-        let (mut outside, mut in_db) = (0_usize, 0_usize);
+        let (mut outside, mut in_database) = (0_usize, 0_usize);
         for address in addresses {
             match self.handler(address).kind {
                 Kind::Outside => outside += 1,
-                Kind::InDb => in_db += 1,
+                Kind::InDatabase => in_database += 1,
             }
         }
         // As the claim's statements took them: a batch of each kind at most.
         assert!(outside <= usize::from(BATCH.get()), "{outside} outside messages");
-        assert!(in_db <= usize::from(BATCH_IN_DB.get()), "{in_db} in-DB messages");
-        outside == usize::from(BATCH.get()) || in_db == usize::from(BATCH_IN_DB.get())
+        assert!(
+            in_database <= usize::from(BATCH_IN_DATABASE.get()),
+            "{in_database} in-database messages"
+        );
+        outside == usize::from(BATCH.get()) || in_database == usize::from(BATCH_IN_DATABASE.get())
     }
 
     /// The handler of `address`, which a claim of these addresses gave.
@@ -515,15 +529,16 @@ impl Outbox {
 /// serialize on so small a table. Cheap to clone, as clones share the turn.
 #[derive(Clone)]
 struct Writes {
-    db: Db,
+    database: Database,
     turn: Arc<Mutex<()>>,
 }
 
-/// The `db.write`s that a write of the outbox's makes at most, each of `db::ATTEMPTS_MAX` attempts,
-/// while each fails to serialize. Another pod's writes still fail this one's, as each pod's are one
-/// at a time, and not one at a time across pods, and a busy server makes each slower, so more of
-/// them meet. Where an outside handler's delete runs out, its message runs again once its claim
-/// expires, so a few more, after a pause of their own, keep that rare.
+/// The `database.write`s that a write of the outbox's makes at most, each of
+/// `database::ATTEMPTS_MAX` attempts, while each fails to serialize. Another pod's writes still
+/// fail this one's, as each pod's are one at a time, and not one at a time across pods, and a busy
+/// server makes each slower, so more of them meet. Where an outside handler's delete runs out, its
+/// message runs again once its claim expires, so a few more, after a pause of their own, keep that
+/// rare.
 const WRITE_ROUNDS: u32 = 3;
 
 /// The pause after round `round` of a write failed to serialize, before the next: 10ms for each
@@ -540,20 +555,20 @@ fn pause_after(round: u32) -> Duration {
 }
 
 impl Writes {
-    /// `body`, as a `db.write`, in this pod's turn, again after a pause where it fails to
-    /// serialize, [`WRITE_ROUNDS`] in all. A clone of it each time, as a closure that `db.write`
-    /// takes holds no borrow, as its doc says.
+    /// `body`, as a `database.write`, in this pod's turn, again after a pause where it fails to
+    /// serialize, [`WRITE_ROUNDS`] in all. A clone of it each time, as a closure that
+    /// `database.write` takes holds no borrow, as its doc says.
     async fn write<T>(
         &self,
-        body: impl AsyncFn(&mut WriteConn<'_>) -> Result<T, db::Error> + Clone,
-    ) -> Result<T, db::Error> {
+        body: impl AsyncFn(&mut WriteConnection<'_>) -> Result<T, database::Error> + Clone,
+    ) -> Result<T, database::Error> {
         // The turn, held until the last round returns.
         // ast-grep-ignore: no-discarded-results
         let _turn = self.turn.lock().await;
         let mut round = 1;
         loop {
             assert!((1..=WRITE_ROUNDS).contains(&round), "{round}");
-            match self.db.write(body.clone()).await {
+            match self.database.write(body.clone()).await {
                 Err(error) if error.is_serialization_failure() && round < WRITE_ROUNDS => {
                     sleep(pause_after(round)).await;
                 },
@@ -563,9 +578,9 @@ impl Writes {
         }
     }
 
-    /// Up to [`BATCH`] messages to `outside`, and [`BATCH_IN_DB`] to `in_db`, in one write, as a
-    /// claim of each, of the two that have an address, and when the attempt that made it began,
-    /// which its handlers' deadline counts from.
+    /// Up to [`BATCH`] messages to `outside`, and [`BATCH_IN_DATABASE`] to `in_database`, in one
+    /// write, as a claim of each, of the two that have an address, and when the attempt that made
+    /// it began, which its handlers' deadline counts from.
     ///
     /// Read as the closure starts, after the attempt's `BEGIN`, which reads the transaction's time
     /// just before: so later than the claim's time by that round trip, which `CLAIM_FOR` has room
@@ -574,49 +589,49 @@ impl Writes {
     async fn claim(
         &self,
         outside: Vec<Address>,
-        in_db: Vec<Address>,
-    ) -> Result<(Claim, Instant), db::Error> {
-        self.write(async move |conn| {
+        in_database: Vec<Address>,
+    ) -> Result<(Claim, Instant), database::Error> {
+        self.write(async move |connection| {
             let began = Instant::now();
-            let outside = claim_of(conn, &outside, BATCH).await?;
-            let in_db = claim_of(conn, &in_db, BATCH_IN_DB).await?;
-            Ok((merged(outside, in_db), began))
+            let outside = claim_of(connection, &outside, BATCH).await?;
+            let in_database = claim_of(connection, &in_database, BATCH_IN_DATABASE).await?;
+            Ok((merged(outside, in_database), began))
         })
         .await
     }
 
-    async fn finish(&self, hold: Hold) -> Result<bool, db::Error> {
-        self.write(async move |conn| queries::finish(conn, hold).await).await
+    async fn finish(&self, hold: Hold) -> Result<bool, database::Error> {
+        self.write(async move |connection| queries::finish(connection, hold).await).await
     }
 
-    async fn fail(&self, hold: Hold, error: OutboxError) -> Result<PutBack, db::Error> {
-        self.write(async move |conn| queries::fail(conn, hold, &error).await).await
+    async fn fail(&self, hold: Hold, error: OutboxError) -> Result<PutBack, database::Error> {
+        self.write(async move |connection| queries::fail(connection, hold, &error).await).await
     }
 }
 
 /// Up to `batch` of the messages to `addresses`, where there is one.
 async fn claim_of(
-    conn: &mut WriteConn<'_>,
+    connection: &mut WriteConnection<'_>,
     addresses: &[Address],
     batch: NonZeroU16,
-) -> Result<Option<Claim>, db::Error> {
+) -> Result<Option<Claim>, database::Error> {
     if addresses.is_empty() {
         return Ok(None);
     }
-    queries::claim(conn, addresses, batch).await.map(Some)
+    queries::claim(connection, addresses, batch).await.map(Some)
 }
 
 /// The two claims of one write as one: what each took, and the first that is due of either.
-fn merged(outside: Option<Claim>, in_db: Option<Claim>) -> Claim {
-    match (outside, in_db) {
+fn merged(outside: Option<Claim>, in_database: Option<Claim>) -> Claim {
+    match (outside, in_database) {
         (Some(claim), None) | (None, Some(claim)) => claim,
-        (Some(outside), Some(in_db)) => {
+        (Some(outside), Some(in_database)) => {
             // Of one transaction, so of its one time.
-            assert_eq!(outside.now, in_db.now);
+            assert_eq!(outside.now, in_database.now);
             let mut messages = outside.messages;
-            messages.extend(in_db.messages);
-            let next_due = outside.next_due.into_iter().chain(in_db.next_due).min();
-            let buried = outside.buried + in_db.buried;
+            messages.extend(in_database.messages);
+            let next_due = outside.next_due.into_iter().chain(in_database.next_due).min();
+            let buried = outside.buried + in_database.buried;
             Claim { now: outside.now, messages, buried, next_due }
         },
         (None, None) => unreachable!("a worker with no handler claims nothing"),
@@ -631,11 +646,11 @@ pub async fn run(outbox: Outbox, context: Context, stop: Stop) -> Result<(), sto
         stop.closed().await;
         return Ok(());
     }
-    let writes = Writes { db: context.db.clone(), turn: Arc::new(Mutex::new(())) };
+    let writes = Writes { database: context.database.clone(), turn: Arc::new(Mutex::new(())) };
     let mut worker = Worker {
-        turns: context.db.turns(Lock::OutboxClaim),
+        turns: context.database.turns(Lock::OutboxClaim),
         outside_addresses: outbox.addresses_of(Kind::Outside),
-        in_db_addresses: outbox.addresses_of(Kind::InDb),
+        in_database_addresses: outbox.addresses_of(Kind::InDatabase),
         outbox,
         context,
         writes,
@@ -650,7 +665,7 @@ pub async fn run(outbox: Outbox, context: Context, stop: Stop) -> Result<(), sto
 struct Worker {
     outbox: Outbox,
     outside_addresses: Vec<Address>,
-    in_db_addresses: Vec<Address>,
+    in_database_addresses: Vec<Address>,
     context: Context,
     writes: Writes,
     turns: Turns,
@@ -704,7 +719,7 @@ impl Worker {
         let made = tokio::select! {
             biased;
             () = stop.closed() => return,
-            made = timeout(WAIT_MAX, self.context.db.listen(Channel::Outbox)) => made,
+            made = timeout(WAIT_MAX, self.context.database.listen(Channel::Outbox)) => made,
         };
         match made {
             Ok(Ok(listener)) => self.listener = Some(listener),
@@ -859,8 +874,9 @@ impl Worker {
             turn = timeout(WAIT_MAX, self.turns.take()) => turn,
         };
         let turn = turn.map_err(|_| "no turn to claim came in time")??;
-        let (outside, in_db) = (self.outside_addresses.clone(), self.in_db_addresses.clone());
-        let claim = self.writes.claim(outside, in_db).await;
+        let (outside, in_database) =
+            (self.outside_addresses.clone(), self.in_database_addresses.clone());
+        let claim = self.writes.claim(outside, in_database).await;
         // A release that fails has closed its session, which lets the lock go as well. What the
         // claim took is claimed all the same, each message a try, so it is delivered, and not left
         // to its claim's expiry, which on a last try would leave it dead and never handled.
@@ -982,7 +998,7 @@ impl Drop for Caught {
 /// whose payload changed, after which its old handler can go, as `Message` says. A count that fails
 /// is logged, and the gauge keeps the last one until the next, and one in flight at the stop is
 /// dropped, as it only reads.
-pub async fn gauge(db: Db, addresses: Vec<Address>, stop: Stop) {
+pub async fn gauge(database: Database, addresses: Vec<Address>, stop: Stop) {
     let gauge = global::meter(env!("CARGO_PKG_NAME"))
         .u64_gauge("scaffold.outbox")
         .with_unit("{message}")
@@ -990,7 +1006,8 @@ pub async fn gauge(db: Db, addresses: Vec<Address>, stop: Stop) {
         .build();
     loop {
         let addresses = addresses.clone();
-        let count = db.read(async move |conn| queries::count_by_state(conn, &addresses).await);
+        let count = database
+            .read(async move |connection| queries::count_by_state(connection, &addresses).await);
         let counted = tokio::select! {
             () = stop.closed() => return,
             counted = count => counted,
@@ -1048,11 +1065,11 @@ mod tests {
     use time::OffsetDateTime;
     use tokio::time::Instant;
 
-    use db::queries::outbox::Claim;
+    use database::queries::outbox::Claim;
 
     use super::{
-        Address, Caught, Context, Delivered, Delivery, Error, Handler, HandlersError, InDb, Kind,
-        Message, MessageId, Outbox, Outside, WRITE_ROUNDS, at_instant, listens_now, merged,
+        Address, Caught, Context, Delivered, Delivery, Error, Handler, HandlersError, InDatabase,
+        Kind, Message, MessageId, Outbox, Outside, WRITE_ROUNDS, at_instant, listens_now, merged,
         pause_after, retry_after, undecoded,
     };
 
@@ -1104,18 +1121,19 @@ mod tests {
         const ADDRESS: Address = Address::new("third");
     }
 
-    impl InDb for Third {
+    impl InDatabase for Third {
         fn handle(
-            _: &mut db::WriteConn<'_>,
+            _: &mut database::WriteConnection<'_>,
             _: MessageId,
             _: &Self,
-        ) -> impl Future<Output = Result<(), db::Error>> {
+        ) -> impl Future<Output = Result<(), database::Error>> {
             std::future::ready(Ok(()))
         }
     }
 
     static UNIQUE: [Handler; 2] = [Handler::outside::<First>(), Handler::outside::<Second>()];
-    static BOTH_KINDS: [Handler; 2] = [Handler::outside::<First>(), Handler::in_db::<Third>()];
+    static BOTH_KINDS: [Handler; 2] =
+        [Handler::outside::<First>(), Handler::in_database::<Third>()];
     static SAME: [Handler; 3] = [
         Handler::outside::<First>(),
         Handler::outside::<Second>(),
@@ -1127,11 +1145,11 @@ mod tests {
     fn an_outbox_is_of_handlers_each_of_an_address_of_its_own() {
         let outbox = Outbox::new(&UNIQUE).unwrap();
         assert_eq!(outbox.addresses_of(Kind::Outside), [First::ADDRESS, Second::ADDRESS]);
-        assert_eq!(outbox.addresses_of(Kind::InDb), []);
+        assert_eq!(outbox.addresses_of(Kind::InDatabase), []);
         assert_eq!(outbox.handler(Second::ADDRESS).address(), Second::ADDRESS);
         let both = Outbox::new(&BOTH_KINDS).unwrap();
         assert_eq!(both.addresses_of(Kind::Outside), [First::ADDRESS]);
-        assert_eq!(both.addresses_of(Kind::InDb), [Third::ADDRESS]);
+        assert_eq!(both.addresses_of(Kind::InDatabase), [Third::ADDRESS]);
         assert_eq!(both.addresses(), [First::ADDRESS, Third::ADDRESS]);
 
         let same = Outbox::new(&SAME).err().unwrap();
@@ -1139,17 +1157,17 @@ mod tests {
         assert_eq!(same.to_string(), "two handlers have the address first");
     }
 
-    /// Full where either kind came as a whole batch, four outside or one in-DB, as literals, so
-    /// that the constants are held.
+    /// Full where either kind came as a whole batch, four outside or one in-database, as literals,
+    /// so that the constants are held.
     #[test]
     fn a_claim_came_full_where_either_kind_filled_its_batch() {
         let outbox = Outbox::new(&BOTH_KINDS).unwrap();
-        let (outside, in_db) = (First::ADDRESS, Third::ADDRESS);
+        let (outside, in_database) = (First::ADDRESS, Third::ADDRESS);
         assert!(!outbox.came_full([]));
         assert!(!outbox.came_full([outside; 3]));
         assert!(outbox.came_full([outside; 4]));
-        assert!(outbox.came_full([in_db]));
-        assert!(outbox.came_full([outside, in_db]));
+        assert!(outbox.came_full([in_database]));
+        assert!(outbox.came_full([outside, in_database]));
     }
 
     /// A batch of each kind, as a literal, so that the sum is held.
@@ -1159,8 +1177,8 @@ mod tests {
     }
 
     #[test]
-    #[should_panic = "2 in-DB messages"]
-    fn a_claim_of_two_in_db_messages_is_a_bug() {
+    #[should_panic = "2 in-database messages"]
+    fn a_claim_of_two_in_database_messages_is_a_bug() {
         let _ = Outbox::new(&BOTH_KINDS).unwrap().came_full([Third::ADDRESS; 2]);
     }
 
@@ -1316,15 +1334,15 @@ mod tests {
 
         use diesel::result::DatabaseErrorKind;
 
-        let database = db::testing::database().await;
+        let test_database = database::testing::test_database().await;
         let connections = std::num::NonZeroUsize::MIN;
-        let wait = db::WaitTimeout::new(Duration::from_secs(10)).unwrap();
-        let db = db::Db::build(database.url(), connections, wait).unwrap();
-        let writes = super::Writes { db, turn: std::sync::Arc::default() };
-        let failing = |fails: usize, error: fn() -> db::Error| {
+        let wait = database::WaitTimeout::new(Duration::from_secs(10)).unwrap();
+        let database = database::Database::build(test_database.url(), connections, wait).unwrap();
+        let writes = super::Writes { database, turn: std::sync::Arc::default() };
+        let failing = |fails: usize, error: fn() -> database::Error| {
             let attempts = Arc::new(AtomicUsize::new(0));
             let counted = Arc::clone(&attempts);
-            let body = async move |_: &mut db::WriteConn<'_>| {
+            let body = async move |_: &mut database::WriteConnection<'_>| {
                 if counted.fetch_add(1, Ordering::SeqCst) < fails {
                     return Err(error());
                 }
@@ -1332,9 +1350,9 @@ mod tests {
             };
             (body, attempts)
         };
-        let unserialized = || db::Error::Aborted(DatabaseErrorKind::SerializationFailure);
-        let refused = || db::Error::Aborted(DatabaseErrorKind::UniqueViolation);
-        let rounds = usize::try_from(WRITE_ROUNDS).unwrap() * usize::from(db::ATTEMPTS_MAX);
+        let unserialized = || database::Error::Aborted(DatabaseErrorKind::SerializationFailure);
+        let refused = || database::Error::Aborted(DatabaseErrorKind::UniqueViolation);
+        let rounds = usize::try_from(WRITE_ROUNDS).unwrap() * usize::from(database::ATTEMPTS_MAX);
 
         let (body, attempts) = failing(3, unserialized);
         assert!(writes.write(body).await.is_ok());
@@ -1366,13 +1384,18 @@ mod tests {
     /// that send are three notifications, and a drain finds none of them left.
     #[tokio::test]
     async fn hearing_takes_each_notification_as_it_comes() {
-        let database = db::testing::database().await;
-        let wait = db::WaitTimeout::new(Duration::from_secs(10)).unwrap();
-        let db = db::Db::build(database.url(), std::num::NonZeroUsize::MIN, wait).unwrap();
-        let mut listener = db.listen(db::listen::Channel::Outbox).await.unwrap();
+        let test_database = database::testing::test_database().await;
+        let wait = database::WaitTimeout::new(Duration::from_secs(10)).unwrap();
+        let database =
+            database::Database::build(test_database.url(), std::num::NonZeroUsize::MIN, wait)
+                .unwrap();
+        let mut listener = database.listen(database::listen::Channel::Outbox).await.unwrap();
         let outgoing = super::Outgoing::new(&First).unwrap();
         for _ in 0..3 {
-            db.write(async |conn| super::send(conn, &outgoing).await).await.unwrap();
+            database
+                .write(async |connection| super::send(connection, &outgoing).await)
+                .await
+                .unwrap();
         }
 
         let mut woken = false;
