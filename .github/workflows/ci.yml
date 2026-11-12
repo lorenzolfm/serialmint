@@ -239,6 +239,12 @@ jobs:
       # starts on loopback with a password drawn for it, and which the container reaches on the
       # host's network. So the boot runs every migration on an empty database, and then leads.
       #
+      # The database is `image`, made again at each run, and not the `scaffold` that `dev run`
+      # boots on. The first boot on a database records its keys, and every boot after stops on
+      # others, as `src/keys.rs` says, and these are drawn anew at each run. So on a database kept
+      # from one run to the next, as a checkout's is where this runs on a machine of one's own, the
+      # second run would stop, and so would `dev run` after the first.
+      #
       # It needs a key for each class of data too, and the indexes' key, which the image never
       # holds: one without them refuses to start. Each is drawn here, for this container alone, so
       # no key is written in the repository, and two draws differ, as the boot asks. No request is
@@ -258,7 +264,13 @@ jobs:
 
           nix run --no-update-lock-file .#dev -- up
           # Assigned first, so that a draw or a URL that fails stops the step.
-          database_url=$(nix run --no-update-lock-file .#dev -- database-url)
+          maintenance_url=$(nix run --no-update-lock-file .#dev -- database-url)
+          # The devshell's psql, which is the cluster's Postgres. FORCE ends what a run before this
+          # one left connected.
+          nix develop --no-update-lock-file --command psql "$maintenance_url" --no-psqlrc --quiet \
+            --set=ON_ERROR_STOP=1 \
+            --command='DROP DATABASE IF EXISTS image WITH (FORCE)' --command='CREATE DATABASE image'
+          database_url=$(nix run --no-update-lock-file .#dev -- database-url image)
           sensitive=$(openssl rand -base64 32)
           regular=$(openssl rand -base64 32)
           bidx_key=$(openssl rand -base64 64)

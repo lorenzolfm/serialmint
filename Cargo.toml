@@ -47,6 +47,9 @@ telemetry = { workspace = true }
 tracing = { workspace = true }
 # To parse the wire's text into the uuid that `db::types::Uuidv7` takes.
 uuid = { workspace = true }
+# What wipes the text of a secret setting, and the bytes of the settings files, once the boot has
+# parsed them.
+zeroize = { workspace = true }
 
 [dev-dependencies]
 # `testing`, for the servers' indexes, on a key that the tests share.
@@ -83,15 +86,20 @@ tonic-prost-build = { workspace = true }
 workspace = true
 
 [workspace]
-members = ["bidx", "db", "seal", "stop", "telemetry"]
+members = ["bidx", "db", "keytext", "seal", "stop", "telemetry"]
 
 # A dependency goes here and a crate names it with `workspace = true`, so that the workspace agrees
 # on one version. Each has `default-features = false` and names the features it uses, so that what
 # the build takes is written down and a new default of a crate can't add to it.
 [workspace.dependencies]
-# `aes` for the block cipher and `getrandom` for each nonce, from the OS. Not `alloc`, as each seals
+# `aes` for the block cipher and `getrandom` for each nonce, from the OS, and `zeroize`, so that a
+# cipher wipes its key schedules and its GHASH key when it is dropped. Not `alloc`, as each seals
 # and opens in place.
-aes-gcm = { version = "0.11.1", features = ["aes", "getrandom"], default-features = false }
+aes-gcm = { version = "0.11.1", features = [
+  "aes",
+  "getrandom",
+  "zeroize",
+], default-features = false }
 # The `async_trait` that `opentelemetry-http`'s client trait is written with, which tonic and axum
 # build already.
 async-trait = { version = "0.1.92", default-features = false }
@@ -130,14 +138,18 @@ diesel_migrations = { version = "2.3.2", default-features = false }
 futures-core = { version = "0.3.34", default-features = false }
 # `rust_backend`, which is miniz_oxide, and no C. opentelemetry-otlp builds it already, to gzip.
 flate2 = { version = "1.1.11", features = ["rust_backend"], default-features = false }
-# HMAC over SHA-256, for a blind index. No `zeroize`, as `seal`'s keys have none either.
-# postgres-protocol builds both already, for SCRAM.
-hmac = { version = "0.13.0", default-features = false }
+# HMAC over SHA-256, for a blind index. postgres-protocol builds both already, for SCRAM.
+# `zeroize`, which is `digest`'s, so that the HMAC's buffer is wiped when it is dropped. `sha2`'s
+# turns on the same, and wipes the state under the key too, so this one is what keeps the buffer
+# wiped were the hash another's.
+hmac = { version = "0.13.0", features = ["zeroize"], default-features = false }
 # The request and the response that both servers share, which `telemetry`'s layer reads, and the
 # exporter's requests. `std`, as their types need it.
 http = { version = "1.5.0", features = ["std"], default-features = false }
 # The trait of a response's body, which `telemetry` wraps, as both servers' bodies are one.
 http-body = { version = "1.1.0", default-features = false }
+# How `seal` and `bidx` each read a key from its base64, so that the two read it alike.
+keytext = { path = "keytext" }
 # The OpenTelemetry API, which does nothing until `telemetry` installs a provider: `db` counts its
 # retries through it, and `telemetry` reads a span's context. Each crate adds the signals it uses.
 opentelemetry = { version = "0.33.1", default-features = false }
@@ -184,7 +196,8 @@ seal = { path = "seal" }
 serde = { version = "1.0.229", features = ["derive", "std"], default-features = false }
 serde_json = { version = "1.0.154", features = ["std"], default-features = false }
 # The tag's hash. No `alloc` and no `oid`, as a tag is a fixed 32 bytes and names no algorithm.
-sha2 = { version = "0.11.1", default-features = false }
+# `zeroize`, as `hmac` says.
+sha2 = { version = "0.11.1", features = ["zeroize"], default-features = false }
 stop = { path = "stop" }
 telemetry = { path = "telemetry" }
 time = { version = "0.3.55", features = ["std"], default-features = false }
@@ -222,6 +235,13 @@ tracing-subscriber = { version = "0.3.23", features = [
 ], default-features = false }
 # `std`, as a uuid is parsed from the wire and from a row. `db` adds `v7`, to make one.
 uuid = { version = "1.29.0", features = ["std"], default-features = false }
+# What wipes a key, and the text of a secret setting, from memory once the process is done with
+# it, so that a core dump, a read past a buffer, or a page swapped to disk doesn't find it there.
+# `alloc`, for a `Vec`, a `String` and a `Box`. No `derive`, so no proc-macro and no `syn`, and no
+# `Drop` by hand either: each type holds its secret in a `Zeroizing`, or in a type that wipes
+# itself, and marks itself `ZeroizeOnDrop`. aes-gcm, hmac and sha2 build it already, under
+# `zeroize`.
+zeroize = { version = "1.9.1", features = ["alloc"], default-features = false }
 
 # An overflow panics in production too, and the flake's tests run in this profile.
 [profile.release]

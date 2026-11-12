@@ -56,7 +56,8 @@
             (craneLib.fileset.cargoTomlAndLock ./.)
             (craneLib.fileset.rust ./.)
             ./proto
-            # A test reads it with `include_str!`, to show that the tracked settings boot.
+            # The binary reads it with `include_str!`, to refuse its public keys from the process
+            # environment, and a test, to show that the tracked settings boot.
             ./.env
             # `db` embeds them, and the binary runs them as it boots.
             ./migrations

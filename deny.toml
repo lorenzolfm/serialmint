@@ -15,12 +15,16 @@ allow-wildcard-paths = true
 # own, and `wrappers` names every crate that may depend on it, so `telemetry` and `stop`, which
 # depend on no crate of the workspace so that each can move to a repo of its own, can't. Nor can
 # either depend on the other, as only the service may, nor on `seal` or `bidx`, which only `db`, the
-# service and each one's own tests may.
+# service and each one's own tests may, nor on `keytext`, which only `seal` and `bidx` may.
 deny = [
   { crate = "bidx", wrappers = [
     "bidx",
     "db",
     "scaffold",
+  ], reason = "telemetry and stop depend on no crate of the workspace" },
+  { crate = "keytext", wrappers = [
+    "bidx",
+    "seal",
   ], reason = "telemetry and stop depend on no crate of the workspace" },
   { crate = "seal", wrappers = [
     "db",

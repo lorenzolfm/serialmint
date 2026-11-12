@@ -7,7 +7,8 @@ use tokio_postgres::{Client, NoTls, error::SqlState};
 
 /// What each statement starts from: one row of each table. The sample's secret is in the shape of a
 /// ciphertext of class Sensitive, id 1, with nothing that a key sealed, and its tag 32 bytes that
-/// no key made. The cron's run is open, of a cron of a minute.
+/// no key made. The cron's run is open, of a cron of a minute. The key checks are a ciphertext of
+/// each class in the same shape, and a tag that no key made.
 const FIXTURES: &str = "
     INSERT INTO samples (
       public_id, created_at, non_empty_text, non_empty_bytea, pos_smallint, pos_int, pos_bigint,
@@ -19,6 +20,10 @@ const FIXTURES: &str = "
     );
     INSERT INTO cron_runs (key, interval_ms, slot, started_at, deadline) VALUES (
       'a-cron', 60000, '2026-11-08 12:00:00+00', '2026-11-08 12:00:01+00', '2026-11-08 12:01:01+00'
+    );
+    INSERT INTO key_checks (id, created_at, sensitive, regular, bidx) VALUES (
+      TRUE, '2026-11-08 12:00:00+00', decode(rpad('0001', 62, '0'), 'hex'),
+      decode(rpad('0002', 62, '0'), 'hex'), decode(repeat('01', 32), 'hex')
     )";
 
 /// Each with what it breaks, and the SQLSTATE of that rule.
@@ -289,6 +294,33 @@ const REFUSALS: &[(&str, &str, SqlState)] = &[
          )",
         SqlState::UNIQUE_VIOLATION,
     ),
+    (
+        "a second row of key checks",
+        "INSERT INTO key_checks (id, created_at, sensitive, regular, bidx)
+         SELECT TRUE, created_at, sensitive, regular, bidx FROM key_checks",
+        SqlState::UNIQUE_VIOLATION,
+    ),
+    ("a key checks' id false", "UPDATE key_checks SET id = FALSE", SqlState::CHECK_VIOLATION),
+    (
+        "a key check of Sensitive of another class",
+        "UPDATE key_checks SET sensitive = regular",
+        SqlState::CHECK_VIOLATION,
+    ),
+    (
+        "a key check of Regular of another class",
+        "UPDATE key_checks SET regular = sensitive",
+        SqlState::CHECK_VIOLATION,
+    ),
+    (
+        "a key check in the clear",
+        "UPDATE key_checks SET sensitive = convert_to('a key check, written by hand', 'UTF8')",
+        SqlState::CHECK_VIOLATION,
+    ),
+    (
+        "a key check's tag of 31 bytes",
+        "UPDATE key_checks SET bidx = decode(repeat('01', 31), 'hex')",
+        SqlState::CHECK_VIOLATION,
+    ),
 ];
 
 /// Each column that can't be NULL, by its table, which a domain's column says itself, as a domain
@@ -314,6 +346,10 @@ const NOT_NULL_COLUMNS: &[(&str, &str)] = &[
     ("cron_runs", "slot"),
     ("cron_runs", "started_at"),
     ("cron_runs", "deadline"),
+    ("key_checks", "created_at"),
+    ("key_checks", "sensitive"),
+    ("key_checks", "regular"),
+    ("key_checks", "bidx"),
 ];
 
 async fn setup() -> Result<(Database, Client), tokio_postgres::Error> {
@@ -331,7 +367,8 @@ async fn refuses_each_statement_that_breaks_a_rule() {
     // Off, as each refuses each of these updates itself, and before NOT NULL is checked, so a NULL
     // would be refused for its reason and not the rule's.
     let triggers = "ALTER TABLE samples DISABLE TRIGGER samples_archive_once;
-                    ALTER TABLE cron_runs DISABLE TRIGGER cron_runs_finish_once";
+                    ALTER TABLE cron_runs DISABLE TRIGGER cron_runs_finish_once;
+                    ALTER TABLE key_checks DISABLE TRIGGER key_checks_fixed";
     client.batch_execute(triggers).await.unwrap();
 
     let nulls = NOT_NULL_COLUMNS.iter().map(|(table, column)| {
@@ -568,4 +605,33 @@ async fn an_interrupted_run_finishes_within_overdue_after_of_its_deadline() {
     let refused = refused.as_db_error().map(|error| (error.code(), error.constraint()));
     assert_eq!(refused, Some((&SqlState::CHECK_VIOLATION, Some("cron_runs_state"))));
     client.batch_execute(&interrupt(margin)).await.unwrap();
+}
+
+/// Every way to change the key checks once they are written, which the trigger refuses, so that no
+/// boot can record other keys over the first one's.
+const KEY_CHECK_CHANGES: &[(&str, &str)] = &[
+    ("a key check changed", "UPDATE key_checks SET sensitive = sensitive"),
+    ("the key checks deleted", "DELETE FROM key_checks"),
+    ("the key checks truncated", "TRUNCATE key_checks"),
+];
+
+/// The key checks are written once, whoever writes them. Each refusal is the trigger's own, named,
+/// so that one refused for another reason fails.
+#[tokio::test]
+async fn the_key_checks_are_written_once() {
+    let (_database, client) = setup().await.unwrap();
+
+    let mut wrong = Vec::new();
+    for (label, statement) in KEY_CHECK_CHANGES {
+        let ran = client.batch_execute(statement).await;
+        let refused_by = ran.as_ref().err().and_then(|error| error.as_db_error());
+        let refused_by = refused_by.map(|error| (error.code(), error.constraint()));
+        if refused_by != Some((&SqlState::CHECK_VIOLATION, Some("key_checks_fixed"))) {
+            wrong.push(format!("{label}: {ran:?}"));
+        }
+    }
+
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    let count = client.query_one("SELECT count(*) FROM key_checks", &[]).await.unwrap();
+    assert_eq!(count.get::<_, i64>(0), 1);
 }

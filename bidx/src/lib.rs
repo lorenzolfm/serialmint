@@ -68,16 +68,34 @@
 //!   a person's to say.
 //! - A process that makes the old tags writes rows that one making the new ones reads as not
 //!   theirs, so the old writers stop before the program runs, and the new ones serve after it.
+//! - It writes the key check's tag too, `key_checks.bidx`, of [`KeyCheckBidx`], where the key
+//!   changed, in the same transaction, with `key_checks_fixed` off as `samples_archive_once` is:
+//!   else every boot under the new key stops, as `src/keys.rs` says.
 //! - Then `KNOWN` and the Unicode version in `tests/bidx.rs` move on to what the new code gives.
+//!
+//! # Wiping the key
+//!
+//! A [`Key`] and [`Indexes`] wipe what they hold when they are dropped, and each holds it on the
+//! heap, so that a move of one leaves no copy behind. So does the text of a key once it is parsed.
+//! What `sha2` puts on the stack as it hashes is its own, and so is the copy of the HMAC that each
+//! tag starts from, which `hmac` and `sha2` wipe when it is dropped, but which a move can leave on
+//! the stack: the state it holds is the key's, after its first block. So is the HMAC that
+//! [`Indexes::new`] boxes: `Hmac::new` gives it by value, which Rust doesn't promise to build in
+//! the box, so a copy of that state can stay where it was built, and `hmac` has no way to build one
+//! in place.
 
 #[cfg(feature = "testing")]
 pub mod testing;
 
-use std::{fmt, str::FromStr};
+use std::str::FromStr;
 
-use base64::{Engine, engine::general_purpose::STANDARD};
-use hmac::{Hmac, KeyInit, Mac};
+use hmac::{
+    EagerHash, Hmac, KeyInit, Mac,
+    block_api::HmacCore,
+    digest::block_api::{Buffer, CoreProxy},
+};
 use sha2::Sha256;
+use zeroize::{ZeroizeOnDrop, Zeroizing};
 
 /// The bytes of a key: SHA-256's block, which HMAC takes as it is, where it would hash a longer
 /// key first.
@@ -106,54 +124,75 @@ pub const TAG_BYTES: usize = 32;
 /// let key: bidx::Key = format!("{}==", "A".repeat(86)).parse().unwrap();
 /// let _ = std::hint::black_box(key);
 /// ```
-pub struct Key(pub(crate) [u8; KEY_BYTES]);
+///
+/// It is wiped when it is dropped, by the `Zeroizing` that holds the bytes, and no `Drop` of its
+/// own. The bytes are on the heap, written there once, so that a move of a key, or of what holds
+/// one, moves a pointer and leaves no copy of them behind. The checks below hold both.
+pub struct Key(pub(crate) Box<Zeroizing<[u8; KEY_BYTES]>>);
 
-/// Why text isn't a [`Key`]. Neither case holds the text, which may be most of a key.
-#[derive(Debug, PartialEq)]
-pub enum KeyError {
-    /// Not base64 of the standard alphabet, padded.
-    NotBase64,
-    /// Base64 of this many bytes, which isn't 64.
-    Length(usize),
-}
+impl ZeroizeOnDrop for Key {}
 
-impl fmt::Display for KeyError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::NotBase64 => formatter.write_str("not base64 of the standard alphabet, padded"),
-            Self::Length(bytes) => write!(formatter, "{bytes} bytes, where a key is {KEY_BYTES}"),
-        }
-    }
-}
+// What the box holds wipes itself, so a field that stops doing so fails to build here, and a key
+// is the box's pointer and no more.
+const _: fn(&Key) = |key| wipes(&*key.0);
+const _: () = assert!(size_of::<Key>() == size_of::<usize>());
 
-impl std::error::Error for KeyError {}
+/// Why text isn't a [`Key`]: not base64, or base64 of other than 64 bytes. Neither case holds the
+/// text, which may be most of a key.
+pub type KeyError = keytext::KeyError<KEY_BYTES>;
 
 impl FromStr for Key {
     type Err = KeyError;
 
+    /// Decoded as `keytext` decodes every key, into bytes that are wiped whether they are a key or
+    /// not, and that stay where they are put.
     fn from_str(text: &str) -> Result<Self, Self::Err> {
-        let bytes = STANDARD.decode(text).map_err(|_| KeyError::NotBase64)?;
-        let key = <[u8; KEY_BYTES]>::try_from(bytes.as_slice());
-        key.map(Self).map_err(|_| KeyError::Length(bytes.len()))
+        keytext::decode(text).map(Self)
     }
 }
 
 /// Every index, on the key that [`Key`] holds, ready to make a tag. No `Debug`, as it holds the
 /// key.
 pub struct Indexes {
-    /// The HMAC under the key, which each tag starts from a copy of.
-    mac: Hmac<Sha256>,
+    /// The HMAC under the key, which each tag starts from a copy of. On the heap, so that a move
+    /// of the indexes moves a pointer and leaves no copy of it behind.
+    mac: Box<Hmac<Sha256>>,
 }
+
+/// No `Drop` of its own, as the HMAC's parts wipe themselves, which the checks below hold.
+impl ZeroizeOnDrop for Indexes {}
+
+// `hmac` marks no HMAC `ZeroizeOnDrop`, though each of its parts is, so the checks name the parts:
+// its buffer, and its core, which is two of SHA-256's, one keyed with each pad. So an HMAC built
+// without `sha2`'s `zeroize` fails to build here, as does one without `digest`'s, which `hmac`'s
+// and `sha2`'s each turn on, and which wipes the buffer.
+// The core named is the one that the indexes' HMAC holds, or the next two checks fail to build.
+// And the indexes are the box's pointer and no more.
+const _: fn(&<Sha256 as EagerHash>::Core, &Buffer<HmacCore<Sha256>>) = |core, buffer| {
+    wipes(core);
+    wipes(buffer);
+};
+const _: fn(&Indexes) -> &Hmac<Sha256> = |indexes| &indexes.mac;
+const _: fn(<Hmac<Sha256> as CoreProxy>::Core) -> HmacCore<Sha256> = |core| core;
+const _: () = assert!(size_of::<Indexes>() == size_of::<usize>());
+
+/// Builds where what it is given wipes itself when it is dropped: a check at compile time, of the
+/// closures above, which never run.
+const fn wipes<T: ZeroizeOnDrop>(_: &T) {}
 
 impl Indexes {
     #[must_use]
     pub fn new(key: &Key) -> Self {
-        Self { mac: Hmac::new(&key.0.into()) }
+        // From a reference to the key's bytes, so that no copy of them is made on the stack.
+        Self { mac: Box::new(Hmac::new((&**key.0).into())) }
     }
 
     /// The HMAC of `normalized`, which an index's function has normalized.
     fn tag(&self, normalized: &str) -> [u8; TAG_BYTES] {
-        let mut mac = self.mac.clone();
+        // The HMAC and not its box, on the stack, where `finalize` drops it, and so wipes it. A
+        // clone of the box would put a copy on the heap that `finalize` moves out of, and the box
+        // would then free it without a wipe. The type is written, so that one fails to build.
+        let mut mac: Hmac<Sha256> = Hmac::clone(&self.mac);
         mac.update(normalized.as_bytes());
         mac.finalize().into_bytes().into()
     }
@@ -171,6 +210,7 @@ mod sealed {
     pub trait Sealed {}
 
     impl Sealed for super::SampleSecretLowerBidx {}
+    impl Sealed for super::KeyCheckBidx {}
 }
 
 /// The tag of a sample's secret, lowercased: the index that `samples.secret_bidx` holds.
@@ -196,6 +236,30 @@ impl SampleSecretLowerBidx {
 }
 
 impl Tag for SampleSecretLowerBidx {
+    fn as_bytes(&self) -> &[u8; TAG_BYTES] {
+        &self.0
+    }
+}
+
+/// The tag that `key_checks.bidx` holds, of a value that no secret is: what the first boot records
+/// under its `BIDX_KEY`, so that a boot under another is told by the tag that it makes of the same
+/// value, and stops before it tags a secret.
+#[derive(Debug, PartialEq)]
+pub struct KeyCheckBidx([u8; TAG_BYTES]);
+
+impl KeyCheckBidx {
+    /// What it is the tag of. A NUL first, which no secret holds, as `db::types::NonEmptyText`
+    /// refuses one, nor its lowercase, so it is never a sample's tag. A change to it orphans the
+    /// tag that every database holds, as `tests/bidx.rs` pins.
+    const VALUE: &str = "\0key check";
+
+    #[must_use]
+    pub fn generate(indexes: &Indexes) -> Self {
+        Self(indexes.tag(Self::VALUE))
+    }
+}
+
+impl Tag for KeyCheckBidx {
     fn as_bytes(&self) -> &[u8; TAG_BYTES] {
         &self.0
     }

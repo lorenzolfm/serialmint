@@ -1,8 +1,10 @@
 //! The classes of data, and a key for each.
 
-use std::{fmt, str::FromStr};
+use std::str::FromStr;
 
-use base64::{Engine, engine::general_purpose::STANDARD};
+use zeroize::{ZeroizeOnDrop, Zeroizing};
+
+use crate::wipes;
 
 /// The bytes of a key: AES-256's.
 pub(crate) const KEY_BYTES: usize = 32;
@@ -14,7 +16,7 @@ pub(crate) const ID_BYTES: usize = 2;
 /// variant here, in [`KeyId::ALL`], as a type that implements [`Class`], as a key in [`Keys`] and
 /// in [`crate::Cipher::new`], and as a setting in `src/env.rs`. The compiler holds all but `ALL`
 /// and the type to the variant. A class missing from `ALL` is one whose ciphertexts don't open, so
-/// [`crate::Seal::seal`] asserts that the id it writes is one that opening reads back.
+/// [`crate::Seal::seal`] fails to build for a class that `ALL` lacks.
 ///
 /// The discriminant is what is stored, so it never moves: one that did would leave every row that
 /// it sealed under an id that names another key, or none. A test pins each as two literal bytes. No
@@ -37,10 +39,29 @@ impl KeyId {
 
     /// The two bytes that a ciphertext of this class starts with.
     #[must_use]
-    pub fn to_bytes(self) -> [u8; ID_BYTES] {
+    pub const fn to_bytes(self) -> [u8; ID_BYTES] {
+        self.discriminant().to_be_bytes()
+    }
+
+    /// Whether `ids` holds this class: a `const fn`, so that [`crate::Seal::seal`] checks its class
+    /// against [`KeyId::ALL`] at compile time. Of any list, so that a test gives it one without the
+    /// class, which `ALL` never is where it is called.
+    pub(crate) const fn listed_in(self, ids: &[Self]) -> bool {
+        let mut index = 0;
+        while index < ids.len() {
+            if ids[index].discriminant() == self.discriminant() {
+                return true;
+            }
+            index += 1;
+        }
+        false
+    }
+
+    /// The id as a number: the discriminant, which is what is stored.
+    const fn discriminant(self) -> u16 {
         #[expect(clippy::as_conversions, reason = "the discriminant of a fieldless repr(u16) enum")]
         let id = self as u16;
-        id.to_be_bytes()
+        id
     }
 
     /// The class whose id is `bytes`, or the id as a number where it is none.
@@ -99,35 +120,30 @@ mod sealed {
 /// let key: seal::Key = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".parse().unwrap();
 /// let _ = std::hint::black_box(key);
 /// ```
-pub struct Key(pub(crate) [u8; KEY_BYTES]);
+///
+/// It is wiped when it is dropped, by the `Zeroizing` that holds the bytes, and no `Drop` of its
+/// own. The bytes are on the heap, written there once, so that a move of a key, or of what holds
+/// one, moves a pointer and leaves no copy of them behind. The checks below hold both.
+pub struct Key(pub(crate) Box<Zeroizing<[u8; KEY_BYTES]>>);
 
-/// Why text isn't a [`Key`]. Neither case holds the text, which may be most of a key.
-#[derive(Debug, PartialEq)]
-pub enum KeyError {
-    /// Not base64 of the standard alphabet, padded.
-    NotBase64,
-    /// Base64 of this many bytes, which isn't 32.
-    Length(usize),
-}
+impl ZeroizeOnDrop for Key {}
 
-impl fmt::Display for KeyError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::NotBase64 => formatter.write_str("not base64 of the standard alphabet, padded"),
-            Self::Length(bytes) => write!(formatter, "{bytes} bytes, where a key is {KEY_BYTES}"),
-        }
-    }
-}
+// What the box holds wipes itself, so a field that stops doing so fails to build here, and a key
+// is the box's pointer and no more.
+const _: fn(&Key) = |key| wipes(&*key.0);
+const _: () = assert!(size_of::<Key>() == size_of::<usize>());
 
-impl std::error::Error for KeyError {}
+/// Why text isn't a [`Key`]: not base64, or base64 of other than 32 bytes. Neither case holds the
+/// text, which may be most of a key.
+pub type KeyError = keytext::KeyError<KEY_BYTES>;
 
 impl FromStr for Key {
     type Err = KeyError;
 
+    /// Decoded as `keytext` decodes every key, into bytes that are wiped whether they are a key or
+    /// not, and that stay where they are put.
     fn from_str(text: &str) -> Result<Self, Self::Err> {
-        let bytes = STANDARD.decode(text).map_err(|_| KeyError::NotBase64)?;
-        let key = <[u8; KEY_BYTES]>::try_from(bytes.as_slice());
-        key.map(Self).map_err(|_| KeyError::Length(bytes.len()))
+        keytext::decode(text).map(Self)
     }
 }
 
@@ -136,4 +152,29 @@ impl FromStr for Key {
 pub struct Keys {
     pub sensitive: Key,
     pub regular: Key,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::KeyId::{self, Regular, Sensitive};
+
+    /// A class is listed where the list holds it, in any place, and not where it doesn't, empty
+    /// or not.
+    #[test]
+    fn a_class_is_listed_where_the_list_holds_it() {
+        let held: [(KeyId, &[KeyId]); 3] = [
+            (Sensitive, &[Sensitive, Regular]),
+            (Regular, &[Sensitive, Regular]),
+            (Regular, &[Regular]),
+        ];
+        for (id, ids) in held {
+            assert!(id.listed_in(ids), "{id:?} in {ids:?}");
+        }
+        let missing: [(KeyId, &[KeyId]); 3] =
+            [(Sensitive, &[]), (Sensitive, &[Regular]), (Regular, &[Sensitive])];
+        for (id, ids) in missing {
+            assert!(!id.listed_in(ids), "{id:?} in {ids:?}");
+        }
+        assert!(KeyId::ALL.into_iter().all(|id| id.listed_in(&KeyId::ALL)));
+    }
 }

@@ -5,7 +5,8 @@
 //! A ciphertext is the key's id, two bytes, big-endian, then the nonce, 12 bytes, then the sealed
 //! value and its tag, 16 bytes. So a stored value names the key that sealed it: opening one needs
 //! no map from columns to keys, and a new key can sit beside the old one later. Nothing rotates a
-//! key yet, which would re-seal the old rows.
+//! key yet, which would re-seal the old rows, and the value that `key_checks` holds of each class
+//! with them, or the boot refuses the new key, as `src/keys.rs` says.
 //!
 //! Each nonce is 96 bits from the OS's RNG. NIST holds random nonces under one key to 2^32 values,
 //! where a repeat is still unlikely enough, which is far more than one service seals.
@@ -28,6 +29,14 @@
 //! another doesn't compile there. A value sealed under a class that isn't its column's would sit
 //! under a key that isn't its own, and open all the same, so [`Open::open`] takes the class
 //! too, and refuses another's.
+//!
+//! A [`Key`] and a [`Cipher`] wipe what they hold when they are dropped, and each holds it on the
+//! heap, so that a move of one leaves no copy behind. So does the text of a key once it is parsed,
+//! and the bytes that [`Open::open_text`] refuses as not UTF-8. What `aes` and `polyval` put on the
+//! stack as they expand a key is theirs, and a plaintext that [`Open::open`] gives is the caller's.
+//! So is the AES-GCM that [`Cipher::new`] boxes: `Aes256Gcm::new` gives it by value, which Rust
+//! doesn't promise to build in the box, so a copy of the key schedule can stay where it was built,
+//! and aes-gcm has no way to build one in place.
 
 mod key;
 #[cfg(feature = "testing")]
@@ -39,6 +48,7 @@ use aes_gcm::{
     AeadInOut, Aes256Gcm, KeyInit,
     aead::{Generate, Nonce, Tag, common::getrandom},
 };
+use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use self::key::ID_BYTES;
 pub use self::key::{Class, Key, KeyError, KeyId, Keys, Regular, Sensitive};
@@ -65,8 +75,12 @@ pub trait Open {
     fn open<C: Class>(&self, ciphertext: &[u8]) -> Result<Vec<u8>, OpenError>;
 
     /// As [`Open::open`], for a value that is text, which is refused where it isn't UTF-8.
+    /// The bytes that it refuses are wiped, as they are what was sealed.
     fn open_text<C: Class>(&self, ciphertext: &[u8]) -> Result<String, OpenError> {
-        String::from_utf8(self.open::<C>(ciphertext)?).map_err(|_| OpenError::NotUtf8)
+        String::from_utf8(self.open::<C>(ciphertext)?).map_err(|error| {
+            error.into_bytes().zeroize();
+            OpenError::NotUtf8
+        })
     }
 }
 
@@ -184,10 +198,30 @@ impl fmt::Display for SameKeys {
 impl std::error::Error for SameKeys {}
 
 /// The key of each class, ready to seal and open. No `Debug`, as it holds the keys.
+///
+/// Each class's AES-GCM wipes its key schedule and its GHASH key when it is dropped, through
+/// aes-gcm's `zeroize`, and is on the heap, so that a move of the cipher moves pointers and leaves
+/// no copy of either behind.
 pub struct Cipher {
-    sensitive: Aes256Gcm,
-    regular: Aes256Gcm,
+    sensitive: Box<Aes256Gcm>,
+    regular: Box<Aes256Gcm>,
 }
+
+/// No `Drop` of its own, as each field wipes itself, which the checks below hold.
+impl ZeroizeOnDrop for Cipher {}
+
+// Each class's AES-GCM wipes itself, so an aes-gcm built without `zeroize` fails to build here, and
+// the cipher is two pointers and no more, as are the keys that it is made from.
+const _: fn(&Cipher) = |cipher| {
+    wipes(&*cipher.sensitive);
+    wipes(&*cipher.regular);
+};
+const _: () = assert!(size_of::<Cipher>() == 2 * size_of::<usize>());
+const _: () = assert!(size_of::<Keys>() == 2 * size_of::<usize>());
+
+/// Builds where what it is given wipes itself when it is dropped: a check at compile time, of the
+/// closures above and in `key.rs`, which never run.
+const fn wipes<T: ZeroizeOnDrop>(_: &T) {}
 
 impl Cipher {
     /// A cipher on `keys`, unless two classes share a key. Each key against each after it, once:
@@ -206,7 +240,8 @@ impl Cipher {
             }
         }
 
-        let aead = |key: &Key| Aes256Gcm::new(&key.0.into());
+        // From a reference to the key's bytes, so that no copy of them is made on the stack.
+        let aead = |key: &Key| Box::new(Aes256Gcm::new((&**key.0).into()));
         Ok(Self { sensitive: aead(&sensitive), regular: aead(&regular) })
     }
 
@@ -270,9 +305,9 @@ impl Cipher {
 
 impl Seal for Cipher {
     fn seal<C: Class>(&self, plaintext: &[u8]) -> Result<Ciphertext<C>, SealError> {
-        // An id that opening doesn't read back, a class missing from `KeyId::ALL`, would seal
-        // a value that nothing opens.
-        assert_eq!(KeyId::from_bytes(C::ID.to_bytes()), Ok(C::ID));
+        // A class missing from `KeyId::ALL` would seal a value that nothing opens, so a build that
+        // seals under one fails here, as it makes this function for that class.
+        const { assert!(C::ID.listed_in(&KeyId::ALL), "a class missing from KeyId::ALL") };
         if plaintext.is_empty() {
             return Err(SealError::Empty);
         }

@@ -1,6 +1,6 @@
 //! The indexes as a feature sees them, on the testing key and on keys read from base64.
 
-use bidx::{Indexes, Key, KeyError, SampleSecretLowerBidx, Tag, testing};
+use bidx::{Indexes, Key, KeyCheckBidx, KeyError, SampleSecretLowerBidx, Tag, testing};
 
 /// The testing key, 64 bytes of `0x42`, in base64, as `BIDX_KEY` would hold it.
 const TESTING_KEY: &str =
@@ -30,6 +30,22 @@ fn a_known_value_gives_a_known_tag_in_any_case() {
     for spelling in ["são paulo", "São Paulo", "SÃO PAULO", "sÃo pAULO"] {
         assert_eq!(tag(&indexes, spelling), KNOWN, "{spelling}");
     }
+}
+
+/// The tag that `key_checks` holds, under the testing key, written out, as what Python's `hmac`
+/// makes of the same: a change to how it is made would fail every boot on a database that holds
+/// one, as if `BIDX_KEY` had changed. Under another key, it is another tag, which is what tells.
+#[test]
+fn the_key_check_is_a_known_tag_under_its_key_alone() {
+    const CHECK: [u8; 32] = [
+        0xd3, 0x49, 0x98, 0x97, 0x69, 0x02, 0xe1, 0x0c, 0x79, 0x4f, 0xee, 0x34, 0x6f, 0xbc, 0x5c,
+        0xa5, 0xfd, 0xdb, 0x82, 0x78, 0x00, 0x59, 0xd6, 0x50, 0x3a, 0x4a, 0xdf, 0xe6, 0xbd, 0xb2,
+        0xd3, 0x09,
+    ];
+    assert_eq!(*KeyCheckBidx::generate(&testing::indexes()).as_bytes(), CHECK);
+
+    let other: Key = TESTING_KEY.replace('Q', "R").parse().unwrap();
+    assert_ne!(*KeyCheckBidx::generate(&Indexes::new(&other)).as_bytes(), CHECK);
 }
 
 /// The Unicode version of the lowercase that every stored tag was made with, which is the

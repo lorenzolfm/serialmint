@@ -195,7 +195,7 @@ async fn a_wrong_setting_stops_the_boot_and_is_named() {
 }
 
 /// Each wrong setting, one at a time, with all else right.
-fn refusals() -> [Refused; 23] {
+fn refusals() -> [Refused; 24] {
     [
         Refused {
             name: "missing",
@@ -257,6 +257,19 @@ fn refusals() -> [Refused; 23] {
             over: None,
             environment: DATABASE,
             error: "BIDX_KEY: 63 bytes, where a key is 64",
+        },
+        // A key from the process environment, as a deployment sets one, that is the one that git
+        // tracks in `.env`, so public.
+        Refused {
+            name: "tracked_key",
+            base: Some(settings().replace(&format!("{}={}\n", SENSITIVE.0, SENSITIVE.1), "")),
+            over: None,
+            environment: &[
+                ("DATABASE_URL", NO_DATABASE),
+                ("CIPHER_KEY_SENSITIVE", "XnmfzTlR+QK/vA9cgEemHIUmRaWLYeb8P7EJqUqv0Ps="),
+            ],
+            error: "CIPHER_KEY_SENSITIVE: the public key that .env tracks, where a deployment sets \
+                    its own",
         },
         Refused {
             name: "bad",
@@ -463,6 +476,25 @@ fn binary(directory: &Path, environment: &[(&str, &str)]) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_scaffold"));
     command.current_dir(directory).env_clear().envs(environment.iter().copied()).kill_on_drop(true);
     command
+}
+
+/// A boot under a key other than the one that the database's values are sealed under stops before
+/// either server listens, and names the setting, through the telemetry, as it comes after it: here
+/// the sensitive class's key, changed after a boot that recorded the first. Not the key itself.
+#[tokio::test]
+async fn a_key_other_than_the_databases_stops_the_boot() {
+    let database = db::testing::database().await;
+    let first = booted::Booted::start("a_key_other_than_the_databases_first", database.url(), &[]);
+    first.await.terminate().await.well();
+
+    let other = [("CIPHER_KEY_SENSITIVE", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=")];
+    let name = "a_key_other_than_the_databases";
+    let ended = booted::Booted::refused(name, database.url(), &other).await;
+
+    assert_eq!(ended.stderr, "");
+    let said = "CIPHER_KEY_SENSITIVE: not the key that the database's values are sealed under";
+    assert!(ended.stdout.contains(said), "{}", ended.stdout);
+    assert!(!ended.stdout.contains(other[0].1), "{}", ended.stdout);
 }
 
 /// Once the telemetry is set up, an error goes through it and not to stderr, as one that stops the

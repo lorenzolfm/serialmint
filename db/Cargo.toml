@@ -36,7 +36,7 @@ tracing-opentelemetry = { workspace = true }
 uuid = { workspace = true, features = ["v7"] }
 
 [dev-dependencies]
-# `testing`, to make a sample's tag.
+# `testing`, to make a sample's tag, and the key check's.
 bidx = { workspace = true, features = ["testing"] }
 # So that the tests here reach `testing` the way another crate's do, and cover the feature. Off, the
 # module wouldn't build under them, and each mutant in it would read as missed.

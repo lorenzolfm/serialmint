@@ -13,5 +13,5 @@ const KEY: [u8; KEY_BYTES] = [0x42; KEY_BYTES];
 /// The same indexes at every call.
 #[must_use]
 pub fn indexes() -> Indexes {
-    Indexes::new(&Key(KEY))
+    Indexes::new(&Key(Box::new(KEY.into())))
 }

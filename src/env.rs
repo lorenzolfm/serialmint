@@ -11,6 +11,12 @@
 //! left alone, and the image, which ships no `.env`, has only that. A setting removed from the
 //! code is found there by comparing the deployment's variables with the keys of `.env`.
 //!
+//! A key's setting is never the one that `.env` tracks, where the process environment gives it.
+//! `.env`'s keys are public, as git publishes them, and a deployment gives its own through the
+//! process environment, as the image ships no `.env`. So one that gives `.env`'s is a deployment
+//! sealing under a key that anyone with the repository holds. From a file, it is the local run that
+//! `.env` is there for. A `.env` put beside the binary in a deployment is past what this tells.
+//!
 //! A value is never empty, from either source, as empty would be a second way to say not set. The
 //! OpenTelemetry spec's variables that may be left unset are the one exception, as the spec reads
 //! an empty one as unset: so `.env` lists each with no value, and an override can still set it.
@@ -23,6 +29,12 @@
 //!
 //! The files are read from the working directory, so a test that runs the binary in a directory of
 //! its own gives it the files that it wants.
+//!
+//! What the files hold, and every value taken from the process environment, can be a password or a
+//! key, so each is wiped once the boot is done with it: the bytes that a file is read into, each
+//! value in the maps of the files, wherever it is dropped, and the text that a secret is parsed
+//! from. A value that becomes a setting is the setting's to wipe, as [`Secret`] says. The process
+//! environment itself, and the copies that a client of a setting makes, are past what this reaches.
 
 use std::{
     collections::BTreeMap,
@@ -40,6 +52,7 @@ use seal::{Cipher, KeyId, Keys, SameKeys};
 use telemetry::{
     Endpoint, Endpoints, Filter, Headers, Logs, LogsExporter, Protocol, ResourceAttributes,
 };
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::{migrate::MigrateWait, shutdown::DrainWindow};
 
@@ -52,6 +65,10 @@ const SIGNAL_HEADERS: [&str; 3] = [
     "OTEL_EXPORTER_OTLP_METRICS_HEADERS",
 ];
 
+/// `.env` as git tracks it, built in, so that a key that the process environment gives is held to
+/// not being one of its keys, which are public.
+const TRACKED: &str = include_str!("../.env");
+
 /// The most that either file may hold, in bytes. A file of settings is a few hundred, and this
 /// bounds what a mistake, such as the wrong file under the name, makes the boot read.
 const FILE_BYTES_MAX: u16 = u16::MAX;
@@ -62,8 +79,8 @@ pub(crate) struct Settings {
     pub(crate) grpc_socket: SocketAddr,
     /// `REST_SOCKET`, the address that REST listens on.
     pub(crate) rest_socket: SocketAddr,
-    /// `DATABASE_URL`, which can hold a password.
-    pub(crate) database_url: Secret<String>,
+    /// `DATABASE_URL`, which can hold a password, and is wiped when it is dropped.
+    pub(crate) database_url: Secret<Zeroizing<String>>,
     /// `CIPHER_KEY_SENSITIVE` and `CIPHER_KEY_REGULAR`, a key for each class of data, each its
     /// own, ready to seal and open. Nothing prints one, as neither a key nor the cipher has
     /// `Debug` or `Display`.
@@ -98,22 +115,22 @@ impl Settings {
         let settings = Self {
             grpc_socket: sources.parse("GRPC_SOCKET")?,
             rest_socket: sources.parse("REST_SOCKET")?,
-            database_url: sources.secret("DATABASE_URL")?,
+            database_url: sources.secret_text("DATABASE_URL")?,
             cipher: Cipher::new(Keys {
-                sensitive: sources.secret(key_setting(KeyId::Sensitive))?.into_exposed(),
-                regular: sources.secret(key_setting(KeyId::Regular))?.into_exposed(),
+                sensitive: sources.key(key_setting(KeyId::Sensitive))?.into_exposed(),
+                regular: sources.key(key_setting(KeyId::Regular))?.into_exposed(),
             })
             .map_err(|error @ SameKeys(first, second)| {
                 format!("{}, {}: {error}", key_setting(first), key_setting(second))
             })?,
-            indexes: Indexes::new(sources.secret("BIDX_KEY")?.expose()),
+            indexes: Indexes::new(sources.key("BIDX_KEY")?.expose()),
             drain_window: sources.parse("DRAIN_SECONDS")?,
             migrate_wait: sources.parse("MIGRATE_WAIT_SECONDS")?,
             telemetry: telemetry::Settings {
                 service_name: env!("CARGO_PKG_NAME").to_owned(),
                 // Not stamped at compile time, as a stamp would rebuild the package on every
                 // commit. The image sets it.
-                service_version: sources.take("SERVICE_VERSION")?,
+                service_version: sources.take("SERVICE_VERSION")?.as_str().to_owned(),
                 stdout: sources.parse("RUST_LOG")?,
                 protocol: sources.optional("OTEL_EXPORTER_OTLP_PROTOCOL")?.unwrap_or_default(),
                 endpoints: Endpoints::new(
@@ -138,7 +155,7 @@ impl Settings {
 
 /// The setting that holds `id`'s key. Each class by name, and no wildcard, so that a class added
 /// fails to compile here until it has a setting.
-const fn key_setting(id: KeyId) -> &'static str {
+pub(crate) const fn key_setting(id: KeyId) -> &'static str {
     match id {
         KeyId::Sensitive => "CIPHER_KEY_SENSITIVE",
         KeyId::Regular => "CIPHER_KEY_REGULAR",
@@ -169,17 +186,26 @@ impl Display for SettingsFile {
     }
 }
 
+/// Where a value came from: one of the files, or the process environment.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Source {
+    File(SettingsFile),
+    Process,
+}
+
 /// A key's value in the files, and the file it came from, which an error names. Not `Debug` but in
 /// tests, as the value can be a password, and no error prints one. Made only by `layer`, which
-/// knows which file each map came from.
+/// knows which file each map came from. The value is wiped wherever it is dropped: where `layer`
+/// replaces it, where a read refuses it, and where [`Sources::finish`] drops what is left.
 #[cfg_attr(test, derive(Debug, PartialEq))]
 struct Entry {
-    value: String,
+    value: Zeroizing<String>,
     file: SettingsFile,
 }
 
 /// A setting's type whose value an error may print. A type that can hold a password has no impl,
-/// so `Sources::parse` won't take it, and it goes through `Sources::secret`. So has `Endpoint`,
+/// so `Sources::parse` won't take it, and it goes through `Sources::key`, `Sources::secret_text`
+/// or `Sources::optional_secret`. So has `Endpoint`,
 /// which takes no credential, as the text that it refuses for one holds it.
 trait Public: FromStr<Err: Display> {}
 
@@ -193,7 +219,51 @@ impl Public for MigrateWait {}
 
 /// A setting that can hold a password, which nothing prints: it has no `Display`, and its `Debug`
 /// hides it.
+///
+/// It is wiped when it is dropped where what it holds is, as a key is and a `Zeroizing` is. No
+/// `Drop` of its own, which would be one for every `T`, and a `T` such as `Headers` has nothing to
+/// wipe it with. So it is `ZeroizeOnDrop` where `T` is.
 pub(crate) struct Secret<T>(T);
+
+impl<T: ZeroizeOnDrop> ZeroizeOnDrop for Secret<T> {}
+
+// Each secret that the settings hold wipes itself, and so does each value of the files, so a field
+// that stops doing so fails to build here. Every field is named, with no `..`, and so is each of
+// the telemetry's, so a new one fails to build here too, until it is checked or said to hold no
+// secret.
+const _: fn(&Settings, &Entry) = |settings, entry| {
+    let Settings {
+        grpc_socket: _,
+        rest_socket: _,
+        database_url,
+        cipher,
+        indexes,
+        drain_window: _,
+        migrate_wait: _,
+        telemetry:
+            telemetry::Settings {
+                service_name: _,
+                service_version: _,
+                stdout: _,
+                protocol: _,
+                // Each takes no credential, as `Endpoint` refuses one.
+                endpoints: _,
+                // Can hold a token, but `HeaderValue` is `Bytes`, shared and not written to, so
+                // nothing can wipe it.
+                headers: _,
+                resource: _,
+            },
+    } = settings;
+    let Entry { value, file: _ } = entry;
+    wipes(database_url);
+    wipes(cipher);
+    wipes(indexes);
+    wipes(value);
+};
+
+/// Builds where what it is given wipes itself when it is dropped: a check at compile time, of the
+/// closure above, which never runs.
+const fn wipes<T: ZeroizeOnDrop>(_: &T) {}
 
 impl<T> Secret<T> {
     /// The value, for what needs it, such as the database's client.
@@ -228,14 +298,32 @@ impl<P: Process> Sources<P> {
     /// `key`'s value as `T`. The error names the key and the value.
     fn parse<T: Public>(&mut self, key: &str) -> Result<T, String> {
         let value = self.take(key)?;
-        value.parse().map_err(|error| format!("{key}={value}: {error}"))
+        value.parse().map_err(|error| format!("{key}={}: {error}", value.as_str()))
     }
 
-    /// `key`'s value as `T`, which can hold a password, so the error names the key and not the
-    /// value, and nothing after prints it.
-    fn secret<T: FromStr<Err: Display>>(&mut self, key: &str) -> Result<Secret<T>, String> {
-        let value = self.take(key)?;
+    /// `key`'s value as a key, `T`, which is a secret, so the error names the setting and not the
+    /// value, and nothing after prints it. The text is wiped once it is parsed, or refused. Refused
+    /// too where the process environment gives the one that `.env` tracks, which is public, as the
+    /// module says.
+    fn key<T: FromStr<Err: Display>>(&mut self, key: &str) -> Result<Secret<T>, String> {
+        let (value, source) = self.take_from(key)?;
+        // The text and not the key, as no key has `PartialEq`. One text for each key, as the
+        // standard alphabet refuses trailing bits that aren't zero. Not in constant time, as the
+        // text that it is held to is public.
+        if source == Source::Process && parse(SettingsFile::Base, TRACKED)?.get(key) == Some(&value)
+        {
+            return Err(format!(
+                "{key}: the public key that {} tracks, where a deployment sets its own",
+                SettingsFile::Base
+            ));
+        }
         value.parse().map(Secret).map_err(|error| format!("{key}: {error}"))
+    }
+
+    /// `key`'s value as text that can hold a password, as [`Sources::key`] says, and that is
+    /// wiped when it is dropped. The text itself, and no copy of it.
+    fn secret_text(&mut self, key: &str) -> Result<Secret<Zeroizing<String>>, String> {
+        self.take(key).map(Secret)
     }
 
     /// `key`'s value as `T`, or `None` where it is unset, as [`Sources::optional_text`] says.
@@ -243,10 +331,10 @@ impl<P: Process> Sources<P> {
         let Some(value) = self.optional_text(key)? else {
             return Ok(None);
         };
-        value.parse().map(Some).map_err(|error| format!("{key}={value}: {error}"))
+        value.parse().map(Some).map_err(|error| format!("{key}={}: {error}", value.as_str()))
     }
 
-    /// As [`Sources::optional`], for a value that can hold a secret, as [`Sources::secret`] says.
+    /// As [`Sources::optional`], for a value that can hold a secret, as [`Sources::key`] says.
     fn optional_secret<T: FromStr<Err: Display>>(
         &mut self,
         key: &str,
@@ -290,11 +378,16 @@ impl<P: Process> Sources<P> {
     }
 
     /// `key`'s value from the one source that sets it, taken out of the files. Never empty.
-    fn take(&mut self, key: &str) -> Result<String, String> {
+    fn take(&mut self, key: &str) -> Result<Zeroizing<String>, String> {
+        self.take_from(key).map(|(value, _)| value)
+    }
+
+    /// As [`Sources::take`], and the source that it came from.
+    fn take_from(&mut self, key: &str) -> Result<(Zeroizing<String>, Source), String> {
         match self.lookup(key)? {
             None => Err(format!("{key}: not set")),
-            Some(value) if value.is_empty() => Err(format!("{key}: empty")),
-            Some(value) => Ok(value),
+            Some((value, _)) if value.is_empty() => Err(format!("{key}: empty")),
+            Some(found) => Ok(found),
         }
     }
 
@@ -302,20 +395,26 @@ impl<P: Process> Sources<P> {
     /// none does, or the one that does sets it empty: the OpenTelemetry spec's rule, and so for its
     /// variables alone, each of which starts `OTEL_`. Any other setting is never empty, and is
     /// read with [`Sources::take`].
-    fn optional_text(&mut self, key: &str) -> Result<Option<String>, String> {
+    fn optional_text(&mut self, key: &str) -> Result<Option<Zeroizing<String>>, String> {
         assert!(key.starts_with("OTEL_"), "{key}: empty is unset for the spec's variables alone");
-        Ok(self.lookup(key)?.filter(|value| !value.is_empty()))
+        Ok(self.lookup(key)?.map(|(value, _)| value).filter(|value| !value.is_empty()))
     }
 
-    /// `key`'s value as the one source that sets it has it, maybe empty, taken out of the files.
-    fn lookup(&mut self, key: &str) -> Result<Option<String>, String> {
+    /// `key`'s value as the one source that sets it has it, maybe empty, taken out of the files,
+    /// and that source. What the process environment gives is wiped as a file's value is, and so
+    /// is what it gives that isn't UTF-8.
+    fn lookup(&mut self, key: &str) -> Result<Option<(Zeroizing<String>, Source)>, String> {
         let process = match (self.process)(key) {
-            Ok(value) => Some(value),
+            Ok(value) => Some(Zeroizing::new(value)),
             Err(VarError::NotPresent) => None,
-            Err(VarError::NotUnicode(_)) => return Err(format!("{key}: not UTF-8")),
+            Err(VarError::NotUnicode(value)) => {
+                value.into_encoded_bytes().zeroize();
+                return Err(format!("{key}: not UTF-8"));
+            },
         };
         match (self.files.remove(key), process) {
-            (Some(Entry { value, .. }), None) | (None, Some(value)) => Ok(Some(value)),
+            (Some(Entry { value, file }), None) => Ok(Some((value, Source::File(file)))),
+            (None, Some(value)) => Ok(Some((value, Source::Process))),
             (Some(Entry { file, .. }), Some(_)) => {
                 Err(format!("{key}: set in {file} and in the process environment"))
             },
@@ -334,7 +433,7 @@ impl<P: Process> Sources<P> {
 
 /// The keys and values of `file`, or none if there is no such file, which leaves every key to
 /// the process environment.
-fn read_entries(file: SettingsFile) -> Result<BTreeMap<String, String>, String> {
+fn read_entries(file: SettingsFile) -> Result<BTreeMap<String, Zeroizing<String>>, String> {
     let handle = match fs::File::open(Path::new(file.path())) {
         Ok(handle) => handle,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
@@ -342,17 +441,27 @@ fn read_entries(file: SettingsFile) -> Result<BTreeMap<String, String>, String> 
     };
 
     // One byte past the most, so that a file over it is seen to be, and as bytes, so that one cut
-    // in the middle of a character reads as too long and not as not UTF-8.
-    let mut bytes = Vec::new();
+    // in the middle of a character reads as too long and not as not UTF-8. With room for all of it
+    // up front, so that reading never grows the buffer, which would leave the bytes read so far
+    // where it was. Wiped once it is parsed, or refused. The room is checked against the most read
+    // before a byte is, so a buffer short of it fails every boot, and not only at a file that long.
+    let read_bytes_max = u64::from(FILE_BYTES_MAX) + 1;
+    let mut bytes = Zeroizing::new(Vec::with_capacity(usize::from(FILE_BYTES_MAX) + 1));
+    let capacity = bytes.capacity();
+    assert!(
+        u64::try_from(capacity).is_ok_and(|capacity| capacity >= read_bytes_max),
+        "{file}: {capacity} bytes of room, under the {read_bytes_max} read",
+    );
     handle
-        .take(u64::from(FILE_BYTES_MAX) + 1)
+        .take(read_bytes_max)
         .read_to_end(&mut bytes)
         .map_err(|error| format!("{file}: {error}"))?;
+    assert_eq!(bytes.capacity(), capacity, "{file}: the buffer grew as it was read");
     if bytes.len() > usize::from(FILE_BYTES_MAX) {
         return Err(format!("{file}: over {FILE_BYTES_MAX} bytes"));
     }
-    let text = String::from_utf8(bytes).map_err(|_| format!("{file}: not UTF-8"))?;
-    parse(file, &text)
+    let text = str::from_utf8(&bytes).map_err(|_| format!("{file}: not UTF-8"))?;
+    parse(file, text)
 }
 
 /// The keys and values of `text`, the contents of `file`, which is at most `FILE_BYTES_MAX` bytes,
@@ -367,7 +476,7 @@ fn read_entries(file: SettingsFile) -> Result<BTreeMap<String, String>, String> 
 ///
 /// An error names the file, the line and the key if it has one, and never the value, as an
 /// override can hold a password.
-fn parse(file: SettingsFile, text: &str) -> Result<BTreeMap<String, String>, String> {
+fn parse(file: SettingsFile, text: &str) -> Result<BTreeMap<String, Zeroizing<String>>, String> {
     assert!(text.len() <= usize::from(FILE_BYTES_MAX), "{file}: {} bytes", text.len());
 
     let mut entries = BTreeMap::new();
@@ -389,7 +498,7 @@ fn parse(file: SettingsFile, text: &str) -> Result<BTreeMap<String, String>, Str
             return Err(format!("{file}:{number}: {key}: {VALUE_RULE}"));
         };
 
-        if entries.insert(key.to_owned(), value.to_owned()).is_some() {
+        if entries.insert(key.to_owned(), Zeroizing::new(value.to_owned())).is_some() {
             return Err(format!("{file}:{number}: {key}: set twice"));
         }
     }
@@ -420,8 +529,8 @@ fn unquote(value: &str) -> Option<&str> {
 /// with the file it came from. A key in `over` that `base` lacks is an error, as it's a typo or a
 /// setting that was renamed, so the keys are `base`'s and no more.
 fn layer(
-    base: BTreeMap<String, String>,
-    over: BTreeMap<String, String>,
+    base: BTreeMap<String, Zeroizing<String>>,
+    over: BTreeMap<String, Zeroizing<String>>,
 ) -> Result<BTreeMap<String, Entry>, String> {
     let count = base.len();
     let mut layered: BTreeMap<_, _> = base
@@ -447,6 +556,7 @@ mod tests {
     use std::{collections::BTreeMap, env::VarError, net::SocketAddr};
 
     use telemetry::{Endpoint, Endpoints, Headers, Logs, LogsExporter};
+    use zeroize::Zeroizing;
 
     use super::{
         Entry, Process, SIGNAL_HEADERS, Settings,
@@ -462,7 +572,7 @@ mod tests {
     }
 
     fn entry(value: &str, file: SettingsFile) -> Entry {
-        Entry { value: value.to_owned(), file }
+        Entry { value: Zeroizing::new(value.to_owned()), file }
     }
 
     /// `text` as `.env`, with no override.
@@ -472,7 +582,7 @@ mod tests {
 
     /// `key`'s value as a secret, taken out of the wrapper that keeps it from being printed.
     fn secret<P: Process>(sources: &mut Sources<P>, key: &str) -> Result<String, String> {
-        sources.secret::<String>(key).map(|secret| secret.0)
+        sources.secret_text(key).map(|secret| secret.0.as_str().to_owned())
     }
 
     /// What `dev run` gives a fresh clone: the tracked file, and `DATABASE_URL` from `dev`. It
@@ -483,7 +593,7 @@ mod tests {
         let process = process(&[("DATABASE_URL", "postgres://localhost/scaffold")]);
 
         let settings = Settings::from_sources(Sources { files, process }).unwrap();
-        assert_eq!(settings.database_url.expose(), "postgres://localhost/scaffold");
+        assert_eq!(settings.database_url.expose().as_str(), "postgres://localhost/scaffold");
         assert_eq!(settings.telemetry.service_name, "scaffold");
         assert_eq!(settings.telemetry.endpoints, Endpoints::default());
     }
@@ -731,10 +841,39 @@ D=postgres://host/db?options=-c%20x=y
         let mut sources =
             Sources { files: files("PORT=hunter2\nURL=hunter2"), process: process(&[]) };
 
-        let error = sources.secret::<u16>("PORT").unwrap_err();
+        let error = sources.key::<u16>("PORT").unwrap_err();
         assert_eq!(error, "PORT: invalid digit found in string");
-        let read = sources.secret::<String>("URL").unwrap();
+        let read = sources.secret_text("URL").unwrap();
         assert_eq!(format!("{read:?}"), "Secret(..)");
+    }
+
+    /// A key that the process environment gives, as a deployment does, is never the one that
+    /// `.env` tracks, which git publishes, and the error names the setting alone. The same text
+    /// from a file is the local run's, and is taken, as is another key from the process
+    /// environment.
+    #[test]
+    fn a_key_from_the_process_environment_is_never_the_tracked_one() {
+        let tracked = parse(Base, include_str!("../.env")).unwrap();
+        for key in ["CIPHER_KEY_SENSITIVE", "CIPHER_KEY_REGULAR", "BIDX_KEY"] {
+            let value = tracked[key].as_str();
+
+            let pairs = [(key, value)];
+            let mut sources = Sources { files: BTreeMap::new(), process: process(&pairs) };
+            let error = sources.key::<String>(key).unwrap_err();
+            let expected = format!(
+                "{key}: the public key that {Base} tracks, where a deployment sets its own"
+            );
+            assert_eq!(error, expected);
+
+            let text = format!("{key}={value}");
+            let mut sources = Sources { files: files(&text), process: process(&[]) };
+            assert_eq!(sources.key::<String>(key).unwrap().0, value, "{key}");
+
+            let own = format!("{value}x");
+            let pairs = [(key, own.as_str())];
+            let mut sources = Sources { files: BTreeMap::new(), process: process(&pairs) };
+            assert_eq!(sources.key::<String>(key).unwrap().0, own, "{key}");
+        }
     }
 
     /// Each read takes its key out, so what is left is what nothing reads.

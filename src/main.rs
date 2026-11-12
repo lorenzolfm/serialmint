@@ -3,6 +3,7 @@
 mod env;
 mod failure;
 mod grpc;
+mod keys;
 mod leader;
 mod migrate;
 mod parse;
@@ -67,10 +68,11 @@ const _: () = assert!(telemetry::EXPORT_TIMEOUT.as_nanos() < FLUSH_MAX.as_nanos(
 
 /// The phases of the process, in order:
 ///
-/// 1. **Boot:** the settings, the crons, the pool, the telemetry, the signals, the migrations, and
-///    both sockets bound. Two crons of one key fail the boot here, as `cron::Schedule` says. The
-///    migrations run under their lock, which the boot waits for for at most `MIGRATE_WAIT_SECONDS`,
-///    as `migrate` says. An error, or a signal, ends the process here, with 1.
+/// 1. **Boot:** the settings, the crons, the pool, the telemetry, the signals, the migrations, the
+///    keys held to the database's, as `keys` says, and both sockets bound. Two crons of one key
+///    fail the boot here, as `cron::Schedule` says. The migrations run under their lock, which the
+///    boot waits for for at most `MIGRATE_WAIT_SECONDS`, as `migrate` says. An error, or a signal,
+///    ends the process here, with 1.
 /// 2. **Ready:** gRPC's health says `SERVING` and `/readyz` 200, and both servers serve, each a
 ///    task that runs until the stop. So does the leader's, which waits for the leader's lock, and
 ///    runs the leader's tasks once it holds it, as `leader` says. Readiness doesn't wait for it. So
@@ -192,6 +194,17 @@ async fn run(state: AppState, boot: Boot, drain_window: DrainWindow) -> Ran {
     };
     if let Err(error) = migrate::migrate(&state.db, migrate_wait, &mut signals).await {
         return failed(&error);
+    }
+    // After the migrations, which make the table, and before either server, so that no request
+    // seals or tags under keys that aren't the data's.
+    let checked = tokio::select! {
+        biased;
+        signal = signals.next() => return failed(&format!("{} during the boot", signal.name())),
+        checked = keys::check(&state.db, &*state.cipher, &state.indexes) => checked,
+    };
+    match checked {
+        Ok(checked) => tracing::info!(?checked, "the keys are the database's"),
+        Err(error) => return failed(&error),
     }
     let bound = tokio::select! {
         biased;

@@ -84,6 +84,21 @@ diesel::table! {
 
 diesel::table! {
     use diesel::sql_types::*;
+    use super::sql_types::Tautology;
+    use super::sql_types::SealedBytea;
+    use super::sql_types::Bidx;
+
+    key_checks (id) {
+        id -> Tautology,
+        created_at -> Timestamptz,
+        sensitive -> SealedBytea,
+        regular -> SealedBytea,
+        bidx -> Bidx,
+    }
+}
+
+diesel::table! {
+    use diesel::sql_types::*;
     use super::sql_types::Uuidv7;
     use super::sql_types::SealedBytea;
     use super::sql_types::Bidx;

@@ -213,4 +213,5 @@
 //! the workspace uses, and isn't behind the feature, and on one that only such an item uses.
 
 pub mod cron_runs;
+pub mod key_checks;
 pub mod samples;

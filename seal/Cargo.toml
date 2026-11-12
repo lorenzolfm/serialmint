@@ -11,8 +11,11 @@ testing = []
 
 [dependencies]
 aes-gcm = { workspace = true }
-# A key in the environment is base64, of the standard alphabet, padded.
-base64 = { workspace = true }
+# What reads a key from the base64 that the environment holds it as, as each key of the workspace
+# is read.
+keytext = { workspace = true }
+# What wipes a key when it is dropped. `keytext` wipes the text that it was read from.
+zeroize = { workspace = true }
 
 [dev-dependencies]
 # So that the tests here reach `testing` the way another crate's do, and cover the feature. Off, the

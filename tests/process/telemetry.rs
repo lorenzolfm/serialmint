@@ -41,6 +41,13 @@ const SAMPLES_QUERIES: &str = "db/src/queries/samples.rs";
 /// Where the queries of the crons' runs are.
 const CRON_RUNS_QUERIES: &str = "db/src/queries/cron_runs.rs";
 
+/// Where the queries of the key checks are, which the boot alone runs.
+const KEY_CHECKS_QUERIES: &str = "db/src/queries/key_checks.rs";
+
+/// The span of the boot's check of its keys against the database's, a trace of its own, which
+/// holds its transaction.
+const KEY_CHECK: &str = "key check";
+
 /// The span of each slot that a cron claims, or tries to, a trace of its own, which holds the
 /// claim, and the run's job and end. Each cron claims a slot as the process boots, and the next as
 /// its interval comes, beside what a test does.
@@ -48,24 +55,32 @@ const CRON_SLOT: &str = "cron slot";
 
 /// The trace of each of the crons' slots in `spans`.
 fn cron_traces(spans: &[(Resource, Span)]) -> BTreeSet<Vec<u8>> {
-    let slots = spans.iter().filter(|(_, span)| span.name == CRON_SLOT);
-    slots.map(|(_, span)| span.trace_id.clone()).collect()
+    traces_of(spans, CRON_SLOT)
 }
 
-/// `spans`, less those of the crons' traces.
+/// The trace of each span named `name`.
+fn traces_of(spans: &[(Resource, Span)], name: &str) -> BTreeSet<Vec<u8>> {
+    let named = spans.iter().filter(|(_, span)| span.name == name);
+    named.map(|(_, span)| span.trace_id.clone()).collect()
+}
+
+/// `spans`, less those of the crons' traces and of the boot's key check, each of which runs
+/// beside what a test does.
 fn without_crons(spans: &[(Resource, Span)]) -> Vec<(Resource, Span)> {
-    let crons = cron_traces(spans);
-    let others = spans.iter().filter(|(_, span)| !crons.contains(&span.trace_id));
+    let mut theirs = cron_traces(spans);
+    theirs.extend(traces_of(spans, KEY_CHECK));
+    let others = spans.iter().filter(|(_, span)| !theirs.contains(&span.trace_id));
     others.cloned().collect()
 }
 
-/// Whether `statement` is called where a cron's statements are: any query of the runs', and the
-/// samples' purge. A statement's series carries its call site and no trace.
+/// Whether `statement` is called where a cron's statements are, or the boot's key check's: any
+/// query of the runs' or of the key checks', and the samples' purge. A statement's series carries
+/// its call site and no trace.
 fn of_a_cron(statement: &Statement) -> bool {
     let (_, file, line, _) = statement;
     let purge = line_of_call("diesel::delete(archived).execute_at_most");
     match file.as_deref() {
-        Some(CRON_RUNS_QUERIES) => true,
+        Some(CRON_RUNS_QUERIES | KEY_CHECKS_QUERIES) => true,
         Some(SAMPLES_QUERIES) => line.as_deref() == Some(purge.as_str()),
         _ => false,
     }
@@ -829,8 +844,9 @@ async fn serves_and_exits_well(name: &str, endpoint: &str) {
 
 /// Left alone past the time that its logs from the boot take to be exported, and past that of the
 /// exports they cause, the server exports no span and no log record but those of its boot, its
-/// stop, its leading, the gauge's count, which it makes at once, and its crons, each of which runs
-/// as it boots, in a trace of each slot. So what an export does doesn't make telemetry of its own.
+/// stop, its leading, the gauge's count, which it makes at once, its key check, in a trace of its
+/// own, and its crons, each of which runs as it boots, in a trace of each slot. So what an export
+/// does doesn't make telemetry of its own.
 #[tokio::test]
 async fn an_idle_server_exports_no_spans_or_logs() {
     let collector = Collector::start().await;
@@ -842,6 +858,7 @@ async fn an_idle_server_exports_no_spans_or_logs() {
 
     let spans = collector.spans();
     assert_eq!(names(&without_crons(&spans)), ["read transaction"]);
+    assert_eq!(traces_of(&spans, KEY_CHECK).len(), 1);
     let slots = spans.iter().filter(|(_, span)| span.name == CRON_SLOT);
     let claimed: BTreeSet<_> = slots
         .filter(|(_, span)| attribute(&span.attributes, "cron.claimed").as_deref() == Some("true"))
@@ -861,6 +878,7 @@ async fn an_idle_server_exports_no_spans_or_logs() {
     let logs: BTreeSet<_> = others.iter().map(|(_, record)| collector::body(record)).collect();
     let boot_and_stop = [
         "migrated",
+        "the keys are the database's",
         "gRPC listening",
         "REST listening",
         "leading",
