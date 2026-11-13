@@ -1,96 +1,94 @@
-use std::{
-    num::{NonZeroU16, NonZeroUsize},
-    sync::{
-        Arc,
-        atomic::{AtomicI64, Ordering},
-    },
-    time::Duration,
-};
+use proptest::strategy::Strategy as _;
+const CONNECTION_WAIT_MAX: database::WaitTimeout =
+    database::WaitTimeout::new(std::time::Duration::from_secs(10)).unwrap();
 
-use database::{
-    Database, Error, WaitTimeout,
-    queries::cron_runs::{
-        self, Claim, Claimed, CronError, ERROR_SIZE_MAX, Ended, INTERVAL_MAX, Interval,
-        KEY_SIZE_MAX, Key, OVERDUE_AFTER, Outcome, TIMEOUT_MAX, Timeout,
-    },
-    testing::TestDatabase,
-};
-use proptest::{
-    prelude::*,
-    test_runner::{Config, TestRunner},
-};
-use time::OffsetDateTime;
-use tokio::runtime::Runtime;
-use tokio_postgres::{Client, NoTls, error::SqlState};
+const KEY: database::queries::cron_runs::Key = database::queries::cron_runs::Key::new("a-cron");
+const OTHER: database::queries::cron_runs::Key =
+    database::queries::cron_runs::Key::new("another-cron");
 
-const CONNECTION_WAIT_MAX: WaitTimeout = WaitTimeout::new(Duration::from_secs(10)).unwrap();
+const EVERY: database::queries::cron_runs::Interval =
+    database::queries::cron_runs::Interval::new(std::time::Duration::from_secs(60));
 
-const KEY: Key = Key::new("a-cron");
-const OTHER: Key = Key::new("another-cron");
+const TIMEOUT: database::queries::cron_runs::Timeout =
+    database::queries::cron_runs::Timeout::new(std::time::Duration::from_secs(60));
 
-const EVERY: Interval = Interval::new(Duration::from_secs(60));
-
-const TIMEOUT: Timeout = Timeout::new(Duration::from_secs(60));
-
-fn at(seconds: i64) -> OffsetDateTime {
-    OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(1_762_599_960 + seconds)
+fn at(seconds: i64) -> time::OffsetDateTime {
+    time::OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(1_762_599_960 + seconds)
 }
 
 struct Setup {
-    _test_database: TestDatabase,
-    database: Database,
-    seconds: Arc<AtomicI64>,
-    client: Client,
+    _test_database: database::testing::TestDatabase,
+    database: database::Database,
+    seconds: std::sync::Arc<std::sync::atomic::AtomicI64>,
+    client: tokio_postgres::Client,
 }
 
 impl Setup {
     async fn new() -> Result<Self, Box<dyn std::error::Error>> {
         let test_database = database::testing::test_database().await;
-        let seconds = Arc::new(AtomicI64::new(0));
-        let read = Arc::clone(&seconds);
-        let clock = Arc::new(move || at(read.load(Ordering::SeqCst)));
-        let connections = NonZeroUsize::MIN;
-        let database = Database::build_with_clock(
+        let seconds = std::sync::Arc::new(std::sync::atomic::AtomicI64::new(0));
+        let read = std::sync::Arc::clone(&seconds);
+        let clock = std::sync::Arc::new(move || at(read.load(std::sync::atomic::Ordering::SeqCst)));
+        let connections = std::num::NonZeroUsize::MIN;
+        let database = database::Database::build_with_clock(
             test_database.url(),
             connections,
             CONNECTION_WAIT_MAX,
             clock,
         );
-        let (client, connection) = tokio_postgres::connect(test_database.url(), NoTls).await?;
+        let (client, connection) =
+            tokio_postgres::connect(test_database.url(), tokio_postgres::NoTls).await?;
         tokio::spawn(connection);
         Ok(Self { _test_database: test_database, database: database?, seconds, client })
     }
 
     fn at(&self, seconds: i64) {
-        self.seconds.store(seconds, Ordering::SeqCst);
+        self.seconds.store(seconds, std::sync::atomic::Ordering::SeqCst);
     }
 
-    async fn claim(&self, key: Key) -> Result<Claim, Error> {
+    async fn claim(
+        &self,
+        key: database::queries::cron_runs::Key,
+    ) -> Result<database::queries::cron_runs::Claim, database::Error> {
         self.claim_for(key, TIMEOUT).await
     }
 
-    async fn claim_for(&self, key: Key, timeout: Timeout) -> Result<Claim, Error> {
-        let claim = self
-            .database
-            .write(async |connection| cron_runs::claim(connection, key, EVERY, timeout).await);
+    async fn claim_for(
+        &self,
+        key: database::queries::cron_runs::Key,
+        timeout: database::queries::cron_runs::Timeout,
+    ) -> Result<database::queries::cron_runs::Claim, database::Error> {
+        let claim = self.database.write(async |connection| {
+            database::queries::cron_runs::claim(connection, key, EVERY, timeout).await
+        });
         claim.await
     }
 
-    async fn claimed(&self, key: Key) -> Result<Option<Claimed>, Error> {
+    async fn claimed(
+        &self,
+        key: database::queries::cron_runs::Key,
+    ) -> Result<Option<database::queries::cron_runs::Claimed>, database::Error> {
         Ok(self.claim(key).await?.run)
     }
 
-    async fn finish(&self, run: &Claimed, ended: Ended) -> Result<bool, Error> {
-        let finish = self
-            .database
-            .write(async |connection| cron_runs::finish(connection, run, &ended).await);
+    async fn finish(
+        &self,
+        run: &database::queries::cron_runs::Claimed,
+        ended: database::queries::cron_runs::Ended,
+    ) -> Result<bool, database::Error> {
+        let finish = self.database.write(async |connection| {
+            database::queries::cron_runs::finish(connection, run, &ended).await
+        });
         finish.await
     }
 
-    async fn abandon_all_overdue(&self, batch: NonZeroU16) -> Result<usize, Error> {
-        let abandon = self
-            .database
-            .write(async |connection| cron_runs::abandon_all_overdue(connection, batch).await);
+    async fn abandon_all_overdue(
+        &self,
+        batch: std::num::NonZeroU16,
+    ) -> Result<usize, database::Error> {
+        let abandon = self.database.write(async |connection| {
+            database::queries::cron_runs::abandon_all_overdue(connection, batch).await
+        });
         abandon.await
     }
 
@@ -134,7 +132,7 @@ fn micros_at(seconds: i64) -> i64 {
     (1_762_599_960 + seconds) * 1_000_000
 }
 
-fn open(key: Key, slot: i64, started: i64) -> Row {
+fn open(key: database::queries::cron_runs::Key, slot: i64, started: i64) -> Row {
     let started_at = micros_at(started);
     Row {
         key: key.get().to_owned(),
@@ -147,7 +145,12 @@ fn open(key: Key, slot: i64, started: i64) -> Row {
     }
 }
 
-fn finished(run: Row, finished: i64, outcome: Outcome, error: Option<&str>) -> Row {
+fn finished(
+    run: Row,
+    finished: i64,
+    outcome: database::queries::cron_runs::Outcome,
+    error: Option<&str>,
+) -> Row {
     let (outcome, error) = (Some(outcome.label().to_owned()), error.map(str::to_owned));
     Row { finished_at: Some(micros_at(finished)), outcome, error, ..run }
 }
@@ -168,14 +171,14 @@ async fn a_slot_is_claimed_once_and_none_while_its_key_has_a_run_open() {
     assert_eq!(setup.runs().await.unwrap(), [open(KEY, 0, 5), open(OTHER, 60, 65)]);
 
     setup.at(70);
-    assert!(setup.finish(&first, Ended::Success).await.unwrap());
+    assert!(setup.finish(&first, database::queries::cron_runs::Ended::Success).await.unwrap());
     setup.at(6);
     assert_eq!(setup.claim(KEY).await.unwrap().run, None);
     setup.at(70);
     let next = setup.claim(KEY).await.unwrap();
     assert_eq!(next.slot, at(60));
     assert!(next.run.is_some());
-    let first = finished(open(KEY, 0, 5), 70, Outcome::Success, None);
+    let first = finished(open(KEY, 0, 5), 70, database::queries::cron_runs::Outcome::Success, None);
     assert_eq!(setup.runs().await.unwrap(), [first, open(KEY, 60, 70), open(OTHER, 60, 65)]);
 }
 
@@ -183,9 +186,23 @@ async fn a_slot_is_claimed_once_and_none_while_its_key_has_a_run_open() {
 async fn a_finish_ends_an_open_run_once_as_it_ended() {
     let setup = Setup::new().await.unwrap();
     let ends = [
-        (Ended::Success, Outcome::Success, None),
-        (Ended::Failure(CronError::cut("refused")), Outcome::Failure, Some("refused")),
-        (Ended::Interrupted, Outcome::Interrupted, None),
+        (
+            database::queries::cron_runs::Ended::Success,
+            database::queries::cron_runs::Outcome::Success,
+            None,
+        ),
+        (
+            database::queries::cron_runs::Ended::Failure(
+                database::queries::cron_runs::CronError::cut("refused"),
+            ),
+            database::queries::cron_runs::Outcome::Failure,
+            Some("refused"),
+        ),
+        (
+            database::queries::cron_runs::Ended::Interrupted,
+            database::queries::cron_runs::Outcome::Interrupted,
+            None,
+        ),
     ];
 
     let (mut runs, mut expected) = (Vec::new(), Vec::new());
@@ -201,7 +218,17 @@ async fn a_finish_ends_an_open_run_once_as_it_ended() {
 
     setup.at(200);
     for run in &runs {
-        assert!(!setup.finish(run, Ended::Failure(CronError::cut("late"))).await.unwrap());
+        assert!(
+            !setup
+                .finish(
+                    run,
+                    database::queries::cron_runs::Ended::Failure(
+                        database::queries::cron_runs::CronError::cut("late")
+                    )
+                )
+                .await
+                .unwrap()
+        );
     }
     assert_eq!(setup.runs().await.unwrap(), expected);
 }
@@ -211,16 +238,22 @@ async fn the_longest_timeout_s_deadline_is_one_that_the_table_takes() {
     let setup = Setup::new().await.unwrap();
 
     setup.at(5);
-    let claim = setup.claim_for(KEY, Timeout::new(TIMEOUT_MAX)).await.unwrap();
+    let claim = setup
+        .claim_for(
+            KEY,
+            database::queries::cron_runs::Timeout::new(database::queries::cron_runs::TIMEOUT_MAX),
+        )
+        .await
+        .unwrap();
     assert!(claim.run.is_some());
-    let day = i64::try_from(TIMEOUT_MAX.as_micros()).unwrap();
+    let day = i64::try_from(database::queries::cron_runs::TIMEOUT_MAX.as_micros()).unwrap();
     let run = Row { deadline: micros_at(5) + day, ..open(KEY, 0, 5) };
     assert_eq!(setup.runs().await.unwrap(), [run]);
 }
 
 #[test]
 fn a_run_is_overdue_a_minute_past_its_deadline() {
-    assert_eq!(OVERDUE_AFTER, Duration::from_secs(60));
+    assert_eq!(database::queries::cron_runs::OVERDUE_AFTER, std::time::Duration::from_secs(60));
 }
 
 #[tokio::test]
@@ -240,42 +273,53 @@ async fn a_claim_closes_its_key_s_run_once_it_is_a_minute_past_its_deadline() {
     let claim = setup.claim(KEY).await.unwrap();
     assert_eq!((claim.abandoned, claim.slot), (true, at(120)));
     assert!(claim.run.is_some());
-    let abandoned = finished(open(KEY, 0, 5), overdue_at + 1, Outcome::Abandoned, None);
+    let abandoned = finished(
+        open(KEY, 0, 5),
+        overdue_at + 1,
+        database::queries::cron_runs::Outcome::Abandoned,
+        None,
+    );
     let runs = [abandoned, open(KEY, 120, overdue_at + 1), open(OTHER, 0, 5)];
     assert_eq!(setup.runs().await.unwrap(), runs);
 
     setup.at(overdue_at + 5);
-    assert!(!setup.finish(&run, Ended::Success).await.unwrap());
+    assert!(!setup.finish(&run, database::queries::cron_runs::Ended::Success).await.unwrap());
     assert_eq!(setup.runs().await.unwrap(), runs);
 }
 
 #[tokio::test]
 async fn the_overdue_runs_of_any_key_are_closed_due_longest_ago_first_a_batch_at_most() {
     let setup = Setup::new().await.unwrap();
-    let (third, finished_key) = (Key::new("third"), Key::new("finished"));
+    let (third, finished_key) = (
+        database::queries::cron_runs::Key::new("third"),
+        database::queries::cron_runs::Key::new("finished"),
+    );
     setup.at(0);
     let done = setup.claimed(finished_key).await.unwrap().unwrap();
     setup.at(1);
-    assert!(setup.finish(&done, Ended::Success).await.unwrap());
+    assert!(setup.finish(&done, database::queries::cron_runs::Ended::Success).await.unwrap());
     setup.at(0);
     let _first = setup.claimed(KEY).await.unwrap().unwrap();
     setup.at(30);
     let _second = setup.claimed(OTHER).await.unwrap().unwrap();
     setup.at(100);
     let _third = setup.claimed(third).await.unwrap().unwrap();
-    let done = finished(open(finished_key, 0, 0), 1, Outcome::Success, None);
+    let done =
+        finished(open(finished_key, 0, 0), 1, database::queries::cron_runs::Outcome::Success, None);
 
     setup.at(151);
-    assert_eq!(setup.abandon_all_overdue(NonZeroU16::MIN).await.unwrap(), 1);
-    let first = finished(open(KEY, 0, 0), 151, Outcome::Abandoned, None);
+    assert_eq!(setup.abandon_all_overdue(std::num::NonZeroU16::MIN).await.unwrap(), 1);
+    let first =
+        finished(open(KEY, 0, 0), 151, database::queries::cron_runs::Outcome::Abandoned, None);
     let runs = [first.clone(), open(OTHER, 0, 30), done.clone(), open(third, 60, 100)];
     assert_eq!(setup.runs().await.unwrap(), runs);
 
     setup.at(152);
-    let ten = NonZeroU16::new(10).unwrap();
+    let ten = std::num::NonZeroU16::new(10).unwrap();
     assert_eq!(setup.abandon_all_overdue(ten).await.unwrap(), 1);
     assert_eq!(setup.abandon_all_overdue(ten).await.unwrap(), 0);
-    let second = finished(open(OTHER, 0, 30), 152, Outcome::Abandoned, None);
+    let second =
+        finished(open(OTHER, 0, 30), 152, database::queries::cron_runs::Outcome::Abandoned, None);
     assert_eq!(setup.runs().await.unwrap(), [first, second, done, open(third, 60, 100)]);
 }
 
@@ -286,17 +330,18 @@ async fn a_prune_deletes_only_the_runs_that_finished_before_its_time() {
         setup.at(slot);
         let run = setup.claimed(key).await.unwrap().unwrap();
         setup.at(end);
-        assert!(setup.finish(&run, Ended::Success).await.unwrap());
+        assert!(setup.finish(&run, database::queries::cron_runs::Ended::Success).await.unwrap());
     }
     setup.at(0);
-    let _open = setup.claimed(Key::new("open")).await.unwrap().unwrap();
+    let _open =
+        setup.claimed(database::queries::cron_runs::Key::new("open")).await.unwrap().unwrap();
     let runs = setup.runs().await.unwrap();
 
     setup.at(1_000);
     let prune = async |before, batch| {
-        let (before, batch) = (at(before), NonZeroU16::new(batch).unwrap());
+        let (before, batch) = (at(before), std::num::NonZeroU16::new(batch).unwrap());
         let pruned = setup.database.write(async |connection| {
-            cron_runs::prune_finished_before(connection, before, batch).await
+            database::queries::cron_runs::prune_finished_before(connection, before, batch).await
         });
         pruned.await.unwrap()
     };
@@ -315,16 +360,16 @@ async fn a_prune_deletes_a_batch_of_the_oldest_at_most() {
         setup.at(slot);
         let run = setup.claimed(key).await.unwrap().unwrap();
         setup.at(end);
-        assert!(setup.finish(&run, Ended::Success).await.unwrap());
+        assert!(setup.finish(&run, database::queries::cron_runs::Ended::Success).await.unwrap());
     }
     let runs = setup.runs().await.unwrap();
 
     setup.at(1_000);
     let before = at(1_000);
-    let batch = NonZeroU16::new(2).unwrap();
+    let batch = std::num::NonZeroU16::new(2).unwrap();
     let prune = async || {
         let pruned = setup.database.write(async |connection| {
-            cron_runs::prune_finished_before(connection, before, batch).await
+            database::queries::cron_runs::prune_finished_before(connection, before, batch).await
         });
         pruned.await.unwrap()
     };
@@ -336,20 +381,23 @@ async fn a_prune_deletes_a_batch_of_the_oldest_at_most() {
     assert_eq!(setup.runs().await.unwrap(), []);
 }
 
-fn key() -> impl Strategy<Value = String> {
-    let bytes = prop_oneof![
+fn key() -> impl proptest::strategy::Strategy<Value = String> {
+    let bytes = proptest::prop_oneof![
         4 => proptest::sample::select(b"az09-".to_vec()),
         1 => proptest::sample::select(b"AZ_ .`{/:".to_vec()),
     ];
     let short = proptest::collection::vec(bytes.clone(), 0..8);
-    let long = proptest::collection::vec(prop_oneof![9 => Just(b'a'), 1 => bytes], 60..70);
-    prop_oneof![short, long].prop_map(|bytes| bytes.into_iter().map(char::from).collect())
+    let long = proptest::collection::vec(
+        proptest::prop_oneof![9 => proptest::strategy::Just(b'a'), 1 => bytes],
+        60..70,
+    );
+    proptest::prop_oneof![short, long].prop_map(|bytes| bytes.into_iter().map(char::from).collect())
 }
 
 fn kind(key: &str) -> &'static str {
     if key.is_empty() {
         "empty"
-    } else if key.len() > KEY_SIZE_MAX {
+    } else if key.len() > database::queries::cron_runs::KEY_SIZE_MAX {
         "long"
     } else if key.starts_with('-') || key.ends_with('-') || key.contains("--") {
         "a dash out of place"
@@ -365,7 +413,7 @@ fn kind(key: &str) -> &'static str {
 
 #[test]
 fn a_key_is_valid_exactly_when_the_table_takes_it() {
-    let runtime = Runtime::new().unwrap();
+    let runtime = tokio::runtime::Runtime::new().unwrap();
     let setup = runtime.block_on(Setup::new()).unwrap();
     let isolation = "SET default_transaction_isolation = 'read committed'";
     runtime.block_on(setup.client.batch_execute(isolation)).unwrap();
@@ -374,8 +422,12 @@ fn a_key_is_valid_exactly_when_the_table_takes_it() {
                   ) VALUES ($1::text, 1000, to_timestamp($2), to_timestamp($2),
                             to_timestamp($2 + 1), to_timestamp($2), 'success')";
 
-    let config = Config { cases: 512, failure_persistence: None, ..Config::default() };
-    let mut runner = TestRunner::new(config);
+    let config = proptest::test_runner::Config {
+        cases: 512,
+        failure_persistence: None,
+        ..proptest::test_runner::Config::default()
+    };
+    let mut runner = proptest::test_runner::TestRunner::new(config);
     let seen = std::cell::RefCell::new(std::collections::BTreeSet::new());
     let slot = std::cell::Cell::new(0.0_f64);
     runner
@@ -385,10 +437,21 @@ fn a_key_is_valid_exactly_when_the_table_takes_it() {
             let inserted = runtime.block_on(setup.client.execute(insert, &[&key, &slot.get()]));
             let taken = match inserted {
                 Ok(_) => true,
-                Err(error) if error.code() == Some(&SqlState::CHECK_VIOLATION) => false,
-                Err(error) => return Err(TestCaseError::fail(error.to_string())),
+                Err(error)
+                    if error.code() == Some(&tokio_postgres::error::SqlState::CHECK_VIOLATION) =>
+                {
+                    false
+                },
+                Err(error) => {
+                    return Err(proptest::test_runner::TestCaseError::fail(error.to_string()));
+                },
             };
-            prop_assert_eq!(Key::is_valid(&key), taken, "{:?}", key);
+            proptest::prop_assert_eq!(
+                database::queries::cron_runs::Key::is_valid(&key),
+                taken,
+                "{:?}",
+                key
+            );
             Ok(())
         })
         .unwrap();
@@ -397,42 +460,52 @@ fn a_key_is_valid_exactly_when_the_table_takes_it() {
     assert_eq!(seen.into_inner(), kinds.into_iter().collect());
 }
 
-fn error() -> impl Strategy<Value = String> {
+fn error() -> impl proptest::strategy::Strategy<Value = String> {
     let chars = proptest::sample::select(vec!['x', ' ', '\0', '\u{e9}', '\u{20ac}']);
     let short = proptest::collection::vec(chars.clone(), 0..8);
-    let long = proptest::collection::vec(prop_oneof![9 => Just('x'), 1 => chars], 1000..1100);
-    prop_oneof![short, long].prop_map(|chars| chars.into_iter().collect())
+    let long = proptest::collection::vec(
+        proptest::prop_oneof![9 => proptest::strategy::Just('x'), 1 => chars],
+        1000..1100,
+    );
+    proptest::prop_oneof![short, long].prop_map(|chars| chars.into_iter().collect())
 }
 
 #[test]
 fn a_cut_error_is_one_that_the_domain_takes_and_is_the_text_where_it_takes_that() {
-    let runtime = Runtime::new().unwrap();
+    let runtime = tokio::runtime::Runtime::new().unwrap();
     let setup = runtime.block_on(Setup::new()).unwrap();
     let select = "SELECT $1::text::cron_error";
     let domain_takes = async |text: &str| match setup.client.query_one(select, &[&text]).await {
         Ok(_) => Ok(true),
         Err(error) => match error.code() {
-            Some(&SqlState::CHECK_VIOLATION | &SqlState::CHARACTER_NOT_IN_REPERTOIRE) => Ok(false),
+            Some(
+                &tokio_postgres::error::SqlState::CHECK_VIOLATION
+                | &tokio_postgres::error::SqlState::CHARACTER_NOT_IN_REPERTOIRE,
+            ) => Ok(false),
             _ => Err(error),
         },
     };
 
-    let config = Config { cases: 512, failure_persistence: None, ..Config::default() };
-    let mut runner = TestRunner::new(config);
+    let config = proptest::test_runner::Config {
+        cases: 512,
+        failure_persistence: None,
+        ..proptest::test_runner::Config::default()
+    };
+    let mut runner = proptest::test_runner::TestRunner::new(config);
     let (kept, changed) = (std::cell::Cell::new(0), std::cell::Cell::new(0));
     runner
         .run(&error(), |text| {
-            let cut = CronError::cut(&text);
+            let cut = database::queries::cron_runs::CronError::cut(&text);
             let as_is = runtime
                 .block_on(domain_takes(&text))
-                .map_err(|error| TestCaseError::fail(error.to_string()))?;
-            prop_assert!(runtime.block_on(domain_takes(&cut)).unwrap(), "{:?}", text);
+                .map_err(|error| proptest::test_runner::TestCaseError::fail(error.to_string()))?;
+            proptest::prop_assert!(runtime.block_on(domain_takes(&cut)).unwrap(), "{:?}", text);
             if as_is {
                 kept.set(kept.get() + 1);
-                prop_assert_eq!(&*cut, text.as_str());
+                proptest::prop_assert_eq!(&*cut, text.as_str());
             } else {
                 changed.set(changed.get() + 1);
-                prop_assert!(cut.len() <= ERROR_SIZE_MAX);
+                proptest::prop_assert!(cut.len() <= database::queries::cron_runs::ERROR_SIZE_MAX);
             }
             Ok(())
         })
@@ -443,7 +516,7 @@ fn a_cut_error_is_one_that_the_domain_takes_and_is_the_text_where_it_takes_that(
 
 #[test]
 fn the_slot_of_a_time_is_the_one_that_the_table_takes() {
-    let runtime = Runtime::new().unwrap();
+    let runtime = tokio::runtime::Runtime::new().unwrap();
     let setup = runtime.block_on(Setup::new()).unwrap();
     let isolation = "SET default_transaction_isolation = 'read committed'";
     runtime.block_on(setup.client.batch_execute(isolation)).unwrap();
@@ -459,27 +532,41 @@ fn the_slot_of_a_time_is_the_one_that_the_table_takes() {
         let inserted = setup.client.execute(insert, &[&interval_ms, &slot, &started_at]).await;
         match inserted {
             Ok(_) => Ok(true),
-            Err(error) if error.code() == Some(&SqlState::CHECK_VIOLATION) => Ok(false),
-            Err(error) => Err(TestCaseError::fail(error.to_string())),
+            Err(error)
+                if error.code() == Some(&tokio_postgres::error::SqlState::CHECK_VIOLATION) =>
+            {
+                Ok(false)
+            },
+            Err(error) => Err(proptest::test_runner::TestCaseError::fail(error.to_string())),
         }
     };
-    let week_ms = i32::try_from(INTERVAL_MAX.as_millis()).unwrap();
-    let intervals = prop_oneof![1..=1_000_i32, 1..=week_ms];
+    let week_ms = i32::try_from(database::queries::cron_runs::INTERVAL_MAX.as_millis()).unwrap();
+    let intervals = proptest::prop_oneof![1..=1_000_i32, 1..=week_ms];
     let times = 0..4_000_000_000_000_000_i64;
 
-    let config = Config { cases: 256, failure_persistence: None, ..Config::default() };
-    let mut runner = TestRunner::new(config);
+    let config = proptest::test_runner::Config {
+        cases: 256,
+        failure_persistence: None,
+        ..proptest::test_runner::Config::default()
+    };
+    let mut runner = proptest::test_runner::TestRunner::new(config);
     runner
         .run(&(intervals, times), |(interval_ms, now)| {
             let milliseconds = u64::try_from(interval_ms).unwrap();
-            let interval = Interval::new(Duration::from_millis(milliseconds));
-            let at = OffsetDateTime::UNIX_EPOCH + time::Duration::microseconds(now);
-            let slot = interval.slot_of(at) - OffsetDateTime::UNIX_EPOCH;
+            let interval = database::queries::cron_runs::Interval::new(
+                std::time::Duration::from_millis(milliseconds),
+            );
+            let at = time::OffsetDateTime::UNIX_EPOCH + time::Duration::microseconds(now);
+            let slot = interval.slot_of(at) - time::OffsetDateTime::UNIX_EPOCH;
             let slot = i64::try_from(slot.whole_microseconds()).unwrap();
             let interval_micros = i64::from(interval_ms) * 1_000;
-            prop_assert!(!runtime.block_on(takes(interval_ms, slot - interval_micros, now))?);
-            prop_assert!(!runtime.block_on(takes(interval_ms, slot + 1, now))?);
-            prop_assert!(
+            proptest::prop_assert!(!runtime.block_on(takes(
+                interval_ms,
+                slot - interval_micros,
+                now
+            ))?);
+            proptest::prop_assert!(!runtime.block_on(takes(interval_ms, slot + 1, now))?);
+            proptest::prop_assert!(
                 runtime.block_on(takes(interval_ms, slot, now))?,
                 "{} {}",
                 interval_ms,

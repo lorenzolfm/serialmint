@@ -1,7 +1,3 @@
-use std::{fmt, ops::RangeInclusive};
-
-use diesel::result::{DatabaseErrorKind, Error as DieselError};
-
 pub type PoolError = diesel_async::pooled_connection::deadpool::PoolError;
 
 #[derive(Debug)]
@@ -16,8 +12,8 @@ pub(crate) enum BuildFailure {
     RequiresTls(&'static str),
 }
 
-impl fmt::Display for BuildError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl std::fmt::Display for BuildError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match &self.0 {
             BuildFailure::Unreadable(error) => {
                 write!(formatter, "the database URL can't be read: {error}")?;
@@ -43,13 +39,13 @@ impl std::error::Error for BuildError {}
 pub enum Error {
     Pool(PoolError),
 
-    Query(DieselError),
+    Query(diesel::result::Error),
 
-    RowCount { expected: RangeInclusive<usize>, found: Found },
+    RowCount { expected: std::ops::RangeInclusive<usize>, found: Found },
 
-    Aborted(DatabaseErrorKind),
+    Aborted(diesel::result::DatabaseErrorKind),
 
-    CommitUnknown(DieselError),
+    CommitUnknown(diesel::result::Error),
 }
 
 impl Error {
@@ -57,8 +53,10 @@ impl Error {
     pub const fn is_serialization_failure(&self) -> bool {
         matches!(
             self,
-            Self::Query(DieselError::DatabaseError(DatabaseErrorKind::SerializationFailure, _))
-                | Self::Aborted(DatabaseErrorKind::SerializationFailure)
+            Self::Query(diesel::result::Error::DatabaseError(
+                diesel::result::DatabaseErrorKind::SerializationFailure,
+                _
+            )) | Self::Aborted(diesel::result::DatabaseErrorKind::SerializationFailure)
         )
     }
 
@@ -81,8 +79,8 @@ pub enum Found {
     PastMax,
 }
 
-impl fmt::Display for Error {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl std::fmt::Display for Error {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Pool(error) => {
                 write!(formatter, "could not take a connection from the pool: {error}")
@@ -126,11 +124,11 @@ impl std::error::Error for Error {}
 
 #[derive(Debug)]
 pub enum Refusal {
-    Query(DieselError),
+    Query(diesel::result::Error),
 
-    Aborted { first: DatabaseErrorKind, own: DatabaseErrorKind },
+    Aborted { first: diesel::result::DatabaseErrorKind, own: diesel::result::DatabaseErrorKind },
 
-    RowCount { expected: RangeInclusive<usize>, found: Found },
+    RowCount { expected: std::ops::RangeInclusive<usize>, found: Found },
 }
 
 impl From<Refusal> for Error {

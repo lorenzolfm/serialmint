@@ -1,3 +1,3 @@
-use database::{prelude::*, schema::samples};
+use diesel::expression_methods::ExpressionMethods as _;
 
-let _ = samples::uuidv7.eq(uuid::Uuid::nil());
+let _ = database::schema::samples::uuidv7.eq(uuid::Uuid::nil());

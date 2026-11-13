@@ -1,22 +1,20 @@
-use std::{fmt, ops::Deref};
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Hash,
+    PartialOrd,
+    Ord,
+    diesel::expression::AsExpression,
+    diesel::deserialize::FromSqlRow,
+)]
+#[diesel(sql_type = crate::schema::sql_types::Uuidv7)]
+pub struct Uuidv7(uuid::Uuid);
 
-use diesel::{
-    deserialize::{self, FromSql, FromSqlRow},
-    expression::AsExpression,
-    pg::{Pg, PgValue},
-    serialize::{self, Output, ToSql},
-    sql_types::Uuid as SqlUuid,
-};
-use uuid::{Timestamp, Uuid, Variant};
-
-use crate::{TransactionAt, schema::sql_types};
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, AsExpression, FromSqlRow)]
-#[diesel(sql_type = sql_types::Uuidv7)]
-pub struct Uuidv7(Uuid);
-
-impl Deref for Uuidv7 {
-    type Target = Uuid;
+impl std::ops::Deref for Uuidv7 {
+    type Target = uuid::Uuid;
 
     fn deref(&self) -> &Self::Target {
         &self.0
@@ -25,11 +23,12 @@ impl Deref for Uuidv7 {
 
 impl Uuidv7 {
     #[must_use]
-    pub fn new(at: TransactionAt) -> Self {
+    pub fn new(at: crate::TransactionAt) -> Self {
         let at = at.get();
         #[expect(clippy::expect_used, reason = "the one time that a version 7 can't hold")]
         let seconds = u64::try_from(at.unix_timestamp()).expect("a time before 1970");
-        let uuid = Uuid::new_v7(Timestamp::from_unix_time(seconds, at.nanosecond(), 0, 0));
+        let uuid =
+            uuid::Uuid::new_v7(uuid::Timestamp::from_unix_time(seconds, at.nanosecond(), 0, 0));
         assert!(Self::try_from(uuid).is_ok(), "{uuid}");
         Self(uuid)
     }
@@ -38,19 +37,19 @@ impl Uuidv7 {
 #[derive(Debug, PartialEq)]
 pub struct NotUuidv7;
 
-impl fmt::Display for NotUuidv7 {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl std::fmt::Display for NotUuidv7 {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str("is not a version 7 uuid")
     }
 }
 
 impl std::error::Error for NotUuidv7 {}
 
-impl TryFrom<Uuid> for Uuidv7 {
+impl TryFrom<uuid::Uuid> for Uuidv7 {
     type Error = NotUuidv7;
 
-    fn try_from(uuid: Uuid) -> Result<Self, Self::Error> {
-        if uuid.get_variant() != Variant::RFC4122 {
+    fn try_from(uuid: uuid::Uuid) -> Result<Self, Self::Error> {
+        if uuid.get_variant() != uuid::Variant::RFC4122 {
             return Err(NotUuidv7);
         }
         if uuid.get_version_num() != 7 {
@@ -60,48 +59,67 @@ impl TryFrom<Uuid> for Uuidv7 {
     }
 }
 
-impl ToSql<sql_types::Uuidv7, Pg> for Uuidv7 {
-    fn to_sql<'bytes>(&'bytes self, out: &mut Output<'bytes, '_, Pg>) -> serialize::Result {
-        ToSql::<SqlUuid, Pg>::to_sql(&self.0, &mut out.reborrow())
+impl diesel::serialize::ToSql<crate::schema::sql_types::Uuidv7, diesel::pg::Pg> for Uuidv7 {
+    fn to_sql<'bytes>(
+        &'bytes self,
+        out: &mut diesel::serialize::Output<'bytes, '_, diesel::pg::Pg>,
+    ) -> diesel::serialize::Result {
+        diesel::serialize::ToSql::<diesel::sql_types::Uuid, diesel::pg::Pg>::to_sql(
+            &self.0,
+            &mut out.reborrow(),
+        )
     }
 }
 
-impl FromSql<sql_types::Uuidv7, Pg> for Uuidv7 {
-    fn from_sql(bytes: PgValue<'_>) -> deserialize::Result<Self> {
-        let uuid: Uuid = FromSql::<SqlUuid, Pg>::from_sql(bytes)?;
+impl diesel::deserialize::FromSql<crate::schema::sql_types::Uuidv7, diesel::pg::Pg> for Uuidv7 {
+    fn from_sql(bytes: diesel::pg::PgValue<'_>) -> diesel::deserialize::Result<Self> {
+        let uuid: uuid::Uuid = diesel::deserialize::FromSql::<
+            diesel::sql_types::Uuid,
+            diesel::pg::Pg,
+        >::from_sql(bytes)?;
         Self::try_from(uuid).map_err(|error| format!("a uuidv7 that {error}").into())
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use time::OffsetDateTime;
-
-    use super::*;
-
-    fn uuid(version: u8, variant: u8) -> Uuid {
+    fn uuid(version: u8, variant: u8) -> uuid::Uuid {
         let mut bytes = [0x5a; 16];
         bytes[6] = (version << 4) | 0x0a;
         bytes[8] = variant | 0x05;
-        Uuid::from_bytes(bytes)
+        uuid::Uuid::from_bytes(bytes)
     }
 
     #[test]
     fn takes_version_7_of_rfc_9562_s_variant() {
         let v7 = uuid(7, 0b1000_0000);
-        assert_eq!(Uuidv7::try_from(v7).map(|value| *value), Ok(v7));
+        assert_eq!(crate::types::uuidv7::Uuidv7::try_from(v7).map(|value| *value), Ok(v7));
     }
 
     #[test]
     fn refuses_another_version_and_version_7_of_another_variant() {
         for version in (0..16).filter(|version| *version != 7) {
-            assert_eq!(Uuidv7::try_from(uuid(version, 0b1000_0000)), Err(NotUuidv7), "{version}");
+            assert_eq!(
+                crate::types::uuidv7::Uuidv7::try_from(uuid(version, 0b1000_0000)),
+                Err(crate::types::uuidv7::NotUuidv7),
+                "{version}"
+            );
         }
         for variant in [0b0000_0000, 0b1100_0000, 0b1110_0000] {
-            assert_eq!(Uuidv7::try_from(uuid(7, variant)), Err(NotUuidv7), "{variant:#010b}");
+            assert_eq!(
+                crate::types::uuidv7::Uuidv7::try_from(uuid(7, variant)),
+                Err(crate::types::uuidv7::NotUuidv7),
+                "{variant:#010b}"
+            );
         }
-        assert_eq!(Uuidv7::try_from(Uuid::nil()), Err(NotUuidv7));
-        assert_eq!(Uuidv7::try_from(Uuid::max()), Err(NotUuidv7));
+        assert_eq!(
+            crate::types::uuidv7::Uuidv7::try_from(uuid::Uuid::nil()),
+            Err(crate::types::uuidv7::NotUuidv7)
+        );
+        assert_eq!(
+            crate::types::uuidv7::Uuidv7::try_from(uuid::Uuid::max()),
+            Err(crate::types::uuidv7::NotUuidv7)
+        );
     }
 
     const NANOSECONDS_SINCE_1970: [i128; 3] =
@@ -110,12 +128,13 @@ mod tests {
     #[test]
     fn new_makes_a_version_7_of_the_millisecond_of_its_time() {
         for nanoseconds in NANOSECONDS_SINCE_1970 {
-            let at =
-                TransactionAt::new(OffsetDateTime::from_unix_timestamp_nanos(nanoseconds).unwrap());
+            let at = crate::TransactionAt::new(
+                time::OffsetDateTime::from_unix_timestamp_nanos(nanoseconds).unwrap(),
+            );
 
-            let made = Uuidv7::new(at);
+            let made = crate::types::uuidv7::Uuidv7::new(at);
 
-            assert_eq!(Uuidv7::try_from(*made), Ok(made));
+            assert_eq!(crate::types::uuidv7::Uuidv7::try_from(*made), Ok(made));
             let (seconds, subsec) = made.get_timestamp().unwrap().to_unix();
             let milliseconds = i128::from(seconds) * 1_000 + i128::from(subsec / 1_000_000);
             assert_eq!(milliseconds, nanoseconds / 1_000_000, "{}", *made);
@@ -124,18 +143,20 @@ mod tests {
 
     #[test]
     fn new_makes_another_each_time_at_the_same_time() {
-        let at = TransactionAt::new(
-            OffsetDateTime::from_unix_timestamp_nanos(NANOSECONDS_SINCE_1970[1]).unwrap(),
+        let at = crate::TransactionAt::new(
+            time::OffsetDateTime::from_unix_timestamp_nanos(NANOSECONDS_SINCE_1970[1]).unwrap(),
         );
 
-        assert_ne!(Uuidv7::new(at), Uuidv7::new(at));
+        assert_ne!(crate::types::uuidv7::Uuidv7::new(at), crate::types::uuidv7::Uuidv7::new(at));
     }
 
     #[test]
     #[should_panic = "a time before 1970"]
     fn new_refuses_a_time_before_1970() {
-        let at = TransactionAt::new(OffsetDateTime::from_unix_timestamp_nanos(-1_000).unwrap());
+        let at = crate::TransactionAt::new(
+            time::OffsetDateTime::from_unix_timestamp_nanos(-1_000).unwrap(),
+        );
 
-        let _ = Uuidv7::new(at);
+        let _ = crate::types::uuidv7::Uuidv7::new(at);
     }
 }

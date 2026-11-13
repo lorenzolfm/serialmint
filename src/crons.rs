@@ -1,3 +1,1 @@
-use crate::{cron::Cron, features::samples};
-
-pub static CRONS: &[Cron] = &[samples::PURGE_ARCHIVED];
+pub static CRONS: &[crate::cron::Cron] = &[crate::features::samples::PURGE_ARCHIVED];

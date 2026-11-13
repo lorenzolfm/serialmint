@@ -1,6 +1,8 @@
-use database::{ReadConnection, prelude::*, schema::samples, types::SealedBytea};
+use database::Run as _;
+use diesel::query_dsl::QueryDsl as _;
 
-async fn note(connection: &mut ReadConnection<'_>) {
-    let note = samples::table.select(samples::note);
-    let _ = note.load_one::<Option<SealedBytea<seal::Sensitive>>>(connection).await;
+async fn note(connection: &mut database::ReadConnection<'_>) {
+    let note = database::schema::samples::table.select(database::schema::samples::note);
+    let _ =
+        note.load_one::<Option<database::types::SealedBytea<seal::Sensitive>>>(connection).await;
 }

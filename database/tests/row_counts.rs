@@ -1,20 +1,6 @@
-use std::{
-    cell::Cell,
-    fmt::Debug,
-    num::{NonZeroU16, NonZeroUsize},
-    ops::RangeInclusive,
-    time::Duration,
-};
-
-use database::{
-    Database, Error, Found, WaitTimeout, WriteConnection, prelude::*, testing::TestDatabase,
-};
-use diesel::{
-    expression::SqlLiteral,
-    result::Error as DieselError,
-    sql_types::{BigInt, Bool, Integer, Text},
-};
-use tokio_postgres::{Client, NoTls};
+use database::Run as _;
+use diesel::expression_methods::ExpressionMethods as _;
+use diesel::query_dsl::QueryDsl as _;
 
 diesel::table! {
     items (id) {
@@ -23,18 +9,27 @@ diesel::table! {
     }
 }
 
-#[declare_sql_function]
+#[diesel::expression::functions::declare_sql_function]
 extern "SQL" {
-    fn setval(sequence: Text, value: BigInt, is_called: Bool) -> BigInt;
+    fn setval(
+        sequence: diesel::sql_types::Text,
+        value: diesel::sql_types::BigInt,
+        is_called: diesel::sql_types::Bool,
+    ) -> BigInt;
 }
 
-const CONNECTION_WAIT_MAX: WaitTimeout = WaitTimeout::new(Duration::from_secs(10)).unwrap();
+const CONNECTION_WAIT_MAX: database::WaitTimeout =
+    database::WaitTimeout::new(std::time::Duration::from_secs(10)).unwrap();
 
 const ITEMS: i32 = 4;
 
-async fn setup() -> Result<(TestDatabase, Client, Database), Box<dyn std::error::Error>> {
+async fn setup() -> Result<
+    (database::testing::TestDatabase, tokio_postgres::Client, database::Database),
+    Box<dyn std::error::Error>,
+> {
     let test_database = database::testing::test_database().await;
-    let (client, connection) = tokio_postgres::connect(test_database.url(), NoTls).await?;
+    let (client, connection) =
+        tokio_postgres::connect(test_database.url(), tokio_postgres::NoTls).await?;
     tokio::spawn(connection);
     client
         .batch_execute(&format!(
@@ -47,29 +42,33 @@ async fn setup() -> Result<(TestDatabase, Client, Database), Box<dyn std::error:
              END $body$;"
         ))
         .await?;
-    let database = Database::build(test_database.url(), NonZeroUsize::MIN, CONNECTION_WAIT_MAX)?;
+    let database = database::Database::build(
+        test_database.url(),
+        std::num::NonZeroUsize::MIN,
+        CONNECTION_WAIT_MAX,
+    )?;
     Ok((test_database, client, database))
 }
 
 #[track_caller]
-fn assert_row_count<T: Debug>(
-    result: &Result<T, Error>,
-    expected: RangeInclusive<usize>,
-    found: Found,
+fn assert_row_count<T: std::fmt::Debug>(
+    result: &Result<T, database::Error>,
+    expected: std::ops::RangeInclusive<usize>,
+    found: database::Found,
 ) {
     let matched = matches!(
         result,
-        Err(Error::RowCount { expected: was_expected, found: was_found })
+        Err(database::Error::RowCount { expected: was_expected, found: was_found })
             if *was_expected == expected && *was_found == found
     );
     assert!(matched, "expected {expected:?} and {found:?}: {result:?}");
 }
 
 async fn miscounted<T>(
-    database: &Database,
-    body: impl AsyncFn(&mut WriteConnection<'_>) -> Result<T, Error>,
-) -> Option<(T, Result<(), Error>)> {
-    let returned = Cell::new(None);
+    database: &database::Database,
+    body: impl AsyncFn(&mut database::WriteConnection<'_>) -> Result<T, database::Error>,
+) -> Option<(T, Result<(), database::Error>)> {
+    let returned = std::cell::Cell::new(None);
     let written = database
         .write(async |connection| {
             returned.set(Some(body(connection).await?));
@@ -79,7 +78,7 @@ async fn miscounted<T>(
     returned.into_inner().map(|value| (value, written))
 }
 
-async fn stamped(client: &Client) -> Result<i64, tokio_postgres::Error> {
+async fn stamped(client: &tokio_postgres::Client) -> Result<i64, tokio_postgres::Error> {
     let stamped = client.query_one("SELECT count(at) FROM items", &[]).await?;
     stamped.try_get(0)
 }
@@ -111,9 +110,9 @@ async fn load_one_takes_one_row_and_no_other_number() {
         .await
         .unwrap();
 
-    assert_row_count(&none, 1..=1, Found::Exactly(0));
+    assert_row_count(&none, 1..=1, database::Found::Exactly(0));
     assert!(matches!(one, Ok(1)), "{one:?}");
-    assert_row_count(&two, 1..=1, Found::PastMax);
+    assert_row_count(&two, 1..=1, database::Found::PastMax);
 }
 
 #[tokio::test]
@@ -132,7 +131,7 @@ async fn load_at_most_one_takes_none_or_one_row() {
 
     assert!(matches!(none, Ok(None)), "{none:?}");
     assert!(matches!(one, Ok(Some(1))), "{one:?}");
-    assert_row_count(&two, 0..=1, Found::PastMax);
+    assert_row_count(&two, 0..=1, database::Found::PastMax);
 }
 
 #[tokio::test]
@@ -151,11 +150,11 @@ async fn load_exact_takes_its_count_and_no_other() {
         .await
         .unwrap();
 
-    assert_row_count(&under, 2..=2, Found::Exactly(1));
+    assert_row_count(&under, 2..=2, database::Found::Exactly(1));
     assert_eq!(exact.unwrap(), [1, 2]);
-    assert_row_count(&over, 2..=2, Found::PastMax);
+    assert_row_count(&over, 2..=2, database::Found::PastMax);
     assert_eq!(none.unwrap(), [0; 0]);
-    assert_row_count(&past_none, 0..=0, Found::PastMax);
+    assert_row_count(&past_none, 0..=0, database::Found::PastMax);
 }
 
 #[tokio::test]
@@ -176,10 +175,10 @@ async fn load_at_most_takes_up_to_its_count() {
     assert_eq!(none.unwrap(), [0; 0]);
     assert_eq!(under.unwrap(), [1]);
     assert_eq!(most.unwrap(), [1, 2]);
-    assert_row_count(&over, 0..=2, Found::PastMax);
+    assert_row_count(&over, 0..=2, database::Found::PastMax);
 }
 
-const TWO: NonZeroU16 = NonZeroU16::MIN.saturating_add(1);
+const TWO: std::num::NonZeroU16 = std::num::NonZeroU16::MIN.saturating_add(1);
 
 #[tokio::test]
 async fn load_page_takes_up_to_its_count_and_says_whether_more_come() {
@@ -235,16 +234,19 @@ async fn a_mapped_page_keeps_its_order_and_whether_more_come() {
     assert_eq!((failed, seen), (Err(1), vec![1]));
 }
 
-async fn read_counting<T: Debug>(
-    connection: &mut WriteConnection<'_>,
+async fn read_counting<T: std::fmt::Debug>(
+    connection: &mut database::WriteConnection<'_>,
     rows_max: u16,
-    read: impl AsyncFnOnce(&mut WriteConnection<'_>, SqlLiteral<Integer>) -> Result<T, Error>,
-) -> Result<Result<T, Error>, Error> {
+    read: impl AsyncFnOnce(
+        &mut database::WriteConnection<'_>,
+        diesel::expression::SqlLiteral<diesel::sql_types::Integer>,
+    ) -> Result<T, database::Error>,
+) -> Result<Result<T, database::Error>, database::Error> {
     let restart = diesel::select(setval("made", 1, false)).load_one::<i64>(connection).await?;
     assert_eq!(restart, 1);
     let row = format!("CASE WHEN nextval('made') > {rows_max} THEN fail_with('P0001') ELSE id END");
     #[expect(clippy::disallowed_methods, reason = "one column, a CASE diesel can't write")]
-    let row = diesel::dsl::sql::<Integer>(&row);
+    let row = diesel::dsl::sql::<diesel::sql_types::Integer>(&row);
     Ok(read(connection, row).await)
 }
 
@@ -279,15 +281,18 @@ async fn each_load_reads_no_row_past_the_one_after_its_count() {
         .await
         .unwrap();
 
-    assert_row_count(&one, 1..=1, Found::PastMax);
-    assert_row_count(&at_most_one, 0..=1, Found::PastMax);
-    assert_row_count(&exact, 2..=2, Found::PastMax);
-    assert_row_count(&at_most, 0..=2, Found::PastMax);
+    assert_row_count(&one, 1..=1, database::Found::PastMax);
+    assert_row_count(&at_most_one, 0..=1, database::Found::PastMax);
+    assert_row_count(&exact, 2..=2, database::Found::PastMax);
+    assert_row_count(&at_most, 0..=2, database::Found::PastMax);
     let page = page.unwrap();
     assert_eq!((page.rows().len(), page.more_after().is_some()), (2, true));
 }
 
-fn stamp(connection: &WriteConnection<'_>, count: i32) -> diesel::dsl::Returning<Touch, items::id> {
+fn stamp(
+    connection: &database::WriteConnection<'_>,
+    count: i32,
+) -> diesel::dsl::Returning<Touch, items::id> {
     let now = connection.now();
     diesel::update(items::table.filter(items::id.le(count)))
         .set(items::at.eq(now))
@@ -309,10 +314,10 @@ async fn get_one_takes_one_row_back_and_no_other_number() {
     .await
     .unwrap();
 
-    assert_row_count(&none, 1..=1, Found::Exactly(0));
+    assert_row_count(&none, 1..=1, database::Found::Exactly(0));
     assert_eq!(one.unwrap(), ITEMS + 1);
-    assert_row_count(&two, 1..=1, Found::PastMax);
-    assert_row_count(&written, 1..=1, Found::Exactly(0));
+    assert_row_count(&two, 1..=1, database::Found::PastMax);
+    assert_row_count(&written, 1..=1, database::Found::Exactly(0));
     let count = client.query_one("SELECT count(*) FROM items", &[]).await.unwrap();
     assert_eq!((count.get::<_, i64>(0), stamped(&client).await.unwrap()), (i64::from(ITEMS), 0));
 }
@@ -327,8 +332,8 @@ async fn a_get_past_its_count_rolls_the_write_back() {
     .await
     .unwrap();
 
-    assert_row_count(&two, 1..=1, Found::PastMax);
-    assert_row_count(&written, 1..=1, Found::PastMax);
+    assert_row_count(&two, 1..=1, database::Found::PastMax);
+    assert_row_count(&written, 1..=1, database::Found::PastMax);
     assert_eq!(stamped(&client).await.unwrap(), 0);
 }
 
@@ -347,8 +352,8 @@ async fn get_at_most_one_takes_none_or_one_row_back() {
 
     assert!(matches!(none, Ok(None)), "{none:?}");
     assert!(matches!(one, Ok(Some(1))), "{one:?}");
-    assert_row_count(&two, 0..=1, Found::PastMax);
-    assert_row_count(&written, 0..=1, Found::PastMax);
+    assert_row_count(&two, 0..=1, database::Found::PastMax);
+    assert_row_count(&written, 0..=1, database::Found::PastMax);
 }
 
 #[tokio::test]
@@ -364,12 +369,12 @@ async fn get_exact_takes_its_count_back_and_no_other() {
     .await
     .unwrap();
 
-    assert_row_count(&written, 2..=2, Found::Exactly(1));
-    assert_row_count(&under, 2..=2, Found::Exactly(1));
+    assert_row_count(&written, 2..=2, database::Found::Exactly(1));
+    assert_row_count(&under, 2..=2, database::Found::Exactly(1));
     let mut exact = exact.unwrap();
     exact.sort_unstable();
     assert_eq!(exact, [1, 2]);
-    assert_row_count(&over, 2..=2, Found::PastMax);
+    assert_row_count(&over, 2..=2, database::Found::PastMax);
 }
 
 #[tokio::test]
@@ -385,26 +390,30 @@ async fn get_at_most_takes_up_to_its_count_back() {
     .await
     .unwrap();
 
-    assert_row_count(&written, 0..=2, Found::PastMax);
+    assert_row_count(&written, 0..=2, database::Found::PastMax);
     assert_eq!(none.unwrap(), [0; 0]);
     let mut most = most.unwrap();
     most.sort_unstable();
     assert_eq!(most, [1, 2]);
-    assert_row_count(&over, 0..=2, Found::PastMax);
+    assert_row_count(&over, 0..=2, database::Found::PastMax);
 }
 
 fn stamp_with_a_null(
-    connection: &WriteConnection<'_>,
+    connection: &database::WriteConnection<'_>,
     count: i32,
-) -> diesel::dsl::Returning<Touch, SqlLiteral<Integer>> {
+) -> diesel::dsl::Returning<Touch, diesel::expression::SqlLiteral<diesel::sql_types::Integer>> {
     #[expect(clippy::disallowed_methods, reason = "one column, a CASE diesel can't write")]
-    let id = diesel::dsl::sql::<Integer>("CASE WHEN id = 1 THEN NULL ELSE id END");
+    let id =
+        diesel::dsl::sql::<diesel::sql_types::Integer>("CASE WHEN id = 1 THEN NULL ELSE id END");
     touch(connection, count).returning(id)
 }
 
 #[track_caller]
-fn assert_undecoded<T: Debug>(result: &Result<T, Error>) {
-    let undecoded = matches!(result, Err(Error::Query(DieselError::DeserializationError(_))));
+fn assert_undecoded<T: std::fmt::Debug>(result: &Result<T, database::Error>) {
+    let undecoded = matches!(
+        result,
+        Err(database::Error::Query(diesel::result::Error::DeserializationError(_)))
+    );
     assert!(undecoded, "{result:?}");
 }
 
@@ -424,9 +433,9 @@ async fn a_row_back_that_does_not_decode_counts_and_a_miscount_rolls_back() {
     .unwrap();
 
     assert_undecoded(&past);
-    assert_row_count(&past_written, 0..=2, Found::PastMax);
+    assert_row_count(&past_written, 0..=2, database::Found::PastMax);
     assert_undecoded(&under);
-    assert_row_count(&under_written, 3..=3, Found::Exactly(2));
+    assert_row_count(&under_written, 3..=3, database::Found::Exactly(2));
     assert_eq!(stamped(&client).await.unwrap(), 0);
 }
 
@@ -445,7 +454,7 @@ async fn a_row_back_that_does_not_decode_in_the_count_leaves_the_write_to_its_cl
     assert_eq!(stamped(&client).await.unwrap(), 2);
 }
 
-fn touch(connection: &WriteConnection<'_>, count: i32) -> Touch {
+fn touch(connection: &database::WriteConnection<'_>, count: i32) -> Touch {
     let now = connection.now();
     diesel::update(items::table.filter(items::id.le(count))).set(items::at.eq(now))
 }
@@ -458,49 +467,49 @@ async fn each_execute_takes_its_count_of_touched_rows() {
         assert_row_count(
             &touch(connection, 0).execute_one(connection).await,
             1..=1,
-            Found::Exactly(0),
+            database::Found::Exactly(0),
         );
         touch(connection, 1).execute_one(connection).await?;
         assert_row_count(
             &touch(connection, 2).execute_one(connection).await,
             1..=1,
-            Found::Exactly(2),
+            database::Found::Exactly(2),
         );
 
         assert!(!touch(connection, 0).execute_at_most_one(connection).await?);
         assert!(touch(connection, 1).execute_at_most_one(connection).await?);
         let two = touch(connection, 2).execute_at_most_one(connection).await;
-        assert_row_count(&two, 0..=1, Found::Exactly(2));
+        assert_row_count(&two, 0..=1, database::Found::Exactly(2));
 
         assert_row_count(
             &touch(connection, 1).execute_exact(connection, 2).await,
             2..=2,
-            Found::Exactly(1),
+            database::Found::Exactly(1),
         );
         touch(connection, 2).execute_exact(connection, 2).await?;
         assert_row_count(
             &touch(connection, 3).execute_exact(connection, 2).await,
             2..=2,
-            Found::Exactly(3),
+            database::Found::Exactly(3),
         );
 
         assert_eq!(touch(connection, 0).execute_at_most(connection, 2).await?, 0);
         assert_eq!(touch(connection, 2).execute_at_most(connection, 2).await?, 2);
         let over = touch(connection, 3).execute_at_most(connection, 2).await;
-        assert_row_count(&over, 0..=2, Found::Exactly(3));
+        assert_row_count(&over, 0..=2, database::Found::Exactly(3));
 
         let under = touch(connection, 0).execute_interval(connection, 1..=2).await;
-        assert_row_count(&under, 1..=2, Found::Exactly(0));
+        assert_row_count(&under, 1..=2, database::Found::Exactly(0));
         assert_eq!(touch(connection, 1).execute_interval(connection, 1..=2).await?, 1);
         assert_eq!(touch(connection, 2).execute_interval(connection, 1..=2).await?, 2);
         let over = touch(connection, 3).execute_interval(connection, 1..=2).await;
-        assert_row_count(&over, 1..=2, Found::Exactly(3));
+        assert_row_count(&over, 1..=2, database::Found::Exactly(3));
 
         touch(connection, 0).execute_command(connection).await?;
         assert_row_count(
             &touch(connection, 1).execute_command(connection).await,
             0..=0,
-            Found::Exactly(1),
+            database::Found::Exactly(1),
         );
 
         assert_eq!(touch(connection, 0).execute_any(connection).await?, 0);
@@ -510,6 +519,6 @@ async fn each_execute_takes_its_count_of_touched_rows() {
     .await
     .unwrap();
 
-    assert_row_count(&written, 1..=1, Found::Exactly(0));
+    assert_row_count(&written, 1..=1, database::Found::Exactly(0));
     assert_eq!(stamped(&client).await.unwrap(), 0);
 }

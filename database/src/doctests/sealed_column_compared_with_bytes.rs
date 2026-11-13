@@ -1,3 +1,3 @@
-use database::{prelude::*, schema::samples};
+use diesel::expression_methods::ExpressionMethods as _;
 
-let _ = samples::secret.eq(vec![0_u8; 31]);
+let _ = database::schema::samples::secret.eq(vec![0_u8; 31]);

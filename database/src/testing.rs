@@ -1,6 +1,4 @@
-use std::{env, error::Error as _, fmt};
-
-use tokio_postgres::{Client, Config, Connection, NoTls, Socket, config::Host, tls::NoTlsStream};
+use std::error::Error as _;
 
 const TEMPLATE_PREFIX: &str = "test_template_";
 const TEMPLATE_HASH_LENGTH: usize = 32;
@@ -14,7 +12,10 @@ const EMPTY_TEMPLATE: &str = "template0";
 pub struct TestDatabase {
     url: String,
 
-    _owner: (Client, Connection<Socket, NoTlsStream>),
+    _owner: (
+        tokio_postgres::Client,
+        tokio_postgres::Connection<tokio_postgres::Socket, tokio_postgres::tls::NoTlsStream>,
+    ),
 }
 
 impl TestDatabase {
@@ -44,7 +45,7 @@ async fn clone(source: Source) -> TestDatabase {
         clippy::disallowed_methods,
         reason = "the tests' template, which `dev test` sets, and not a setting of the process"
     )]
-    let url = env::var("DATABASE_URL");
+    let url = std::env::var("DATABASE_URL");
     let result = match url {
         Ok(url) => clone_template(&url, source).await,
         Err(_) => Err(Error::Unset),
@@ -62,8 +63,8 @@ enum Error {
     Postgres(tokio_postgres::Error),
 }
 
-impl fmt::Display for Error {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl std::fmt::Display for Error {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Unset => {
                 write!(formatter, "DATABASE_URL isn't set to a URL: run the tests with dev test")
@@ -109,7 +110,7 @@ impl From<tokio_postgres::Error> for Error {
 async fn clone_template(url: &str, source: Source) -> Result<TestDatabase, Error> {
     let template = Template::parse(url)?;
 
-    let (owner, mut connection) = template.server.connect(NoTls).await?;
+    let (owner, mut connection) = template.server.connect(tokio_postgres::NoTls).await?;
     let url = tokio::select! {
         made = make_clone(&owner, &template, source) => made?,
         ended = &mut connection => {
@@ -121,7 +122,7 @@ async fn clone_template(url: &str, source: Source) -> Result<TestDatabase, Error
 }
 
 async fn make_clone(
-    owner: &Client,
+    owner: &tokio_postgres::Client,
     template: &Template<'_>,
     source: Source,
 ) -> Result<String, Error> {
@@ -146,13 +147,17 @@ async fn make_clone(
         .await?;
 
     let url = template.url_of(&clone);
-    let reached = url.parse::<Config>().ok();
-    assert_eq!(reached.as_ref().and_then(Config::get_dbname), Some(clone.as_str()), "{clone}");
+    let reached = url.parse::<tokio_postgres::Config>().ok();
+    assert_eq!(
+        reached.as_ref().and_then(tokio_postgres::Config::get_dbname),
+        Some(clone.as_str()),
+        "{clone}"
+    );
 
     Ok(url)
 }
 
-async fn sweep(owner: &Client) -> Result<(), Error> {
+async fn sweep(owner: &tokio_postgres::Client) -> Result<(), Error> {
     let clones = owner
         .query(
             "SELECT datname::text FROM pg_database WHERE starts_with(datname::text, $1)
@@ -199,12 +204,13 @@ struct Template<'url> {
     name: String,
     url_before_name: &'url str,
     url_after_name: &'url str,
-    server: Config,
+    server: tokio_postgres::Config,
 }
 
 impl<'url> Template<'url> {
     fn parse(url: &'url str) -> Result<Self, Error> {
-        let mut server: Config = url.parse().map_err(|_| Error::NotATestDatabase { name: None })?;
+        let mut server: tokio_postgres::Config =
+            url.parse().map_err(|_| Error::NotATestDatabase { name: None })?;
         let Some(name) = server.get_dbname().map(str::to_owned) else {
             return Err(Error::NotATestDatabase { name: None });
         };
@@ -240,14 +246,15 @@ fn split_around_name<'url>(url: &'url str, name: &str) -> Option<(&'url str, &'u
     let (before, after) = url.split_once(&format!("/{name}"))?;
 
     let probe = clone_name(0);
-    let config: Config = format!("{before}/{probe}{after}").parse().ok()?;
+    let config: tokio_postgres::Config = format!("{before}/{probe}{after}").parse().ok()?;
     (config.get_dbname() == Some(probe.as_str())).then_some((before, after))
 }
 
-fn reaches_only_a_socket(server: &Config) -> bool {
+fn reaches_only_a_socket(server: &tokio_postgres::Config) -> bool {
     if server.get_hostaddrs().is_empty() {
         let hosts = server.get_hosts();
-        !hosts.is_empty() && hosts.iter().all(|host| matches!(host, Host::Unix(_)))
+        !hosts.is_empty()
+            && hosts.iter().all(|host| matches!(host, tokio_postgres::config::Host::Unix(_)))
     } else {
         false
     }
@@ -255,20 +262,14 @@ fn reaches_only_a_socket(server: &Config) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use std::{io, net::TcpListener};
-
-    use tokio_postgres::error::SqlState;
-
-    use super::*;
-
     const HASH: &str = "0123456789abcdef0123456789abcdef";
 
     fn template_name() -> String {
         format!("test_template_{HASH}")
     }
 
-    fn refusal(url: &str) -> Error {
-        match Template::parse(url) {
+    fn refusal(url: &str) -> crate::testing::Error {
+        match crate::testing::Template::parse(url) {
             Err(error) => error,
             Ok(_) => panic!("{url} wasn't refused"),
         }
@@ -276,14 +277,14 @@ mod tests {
 
     fn name_refused(url: &str) -> Option<String> {
         match refusal(url) {
-            Error::NotATestDatabase { name } => name,
+            crate::testing::Error::NotATestDatabase { name } => name,
             other => panic!("{url} was refused some other way: {other}"),
         }
     }
 
     fn clone_url_refused(url: &str) -> String {
         match refusal(url) {
-            Error::NoCloneUrl { name } => name,
+            crate::testing::Error::NoCloneUrl { name } => name,
             other => panic!("{url} was refused some other way: {other}"),
         }
     }
@@ -293,10 +294,10 @@ mod tests {
         let name = template_name();
         let url = format!("postgres://postgres@%2Fdev%2Fshm%2Fx:5432/{name}?connect_timeout=10");
 
-        let template = Template::parse(&url).unwrap();
+        let template = crate::testing::Template::parse(&url).unwrap();
 
         assert_eq!(template.name, name);
-        assert_eq!(template.server.get_dbname(), Some(SERVER_DATABASE));
+        assert_eq!(template.server.get_dbname(), Some(crate::testing::SERVER_DATABASE));
         assert_eq!(
             template.url_of("test_clone_7"),
             "postgres://postgres@%2Fdev%2Fshm%2Fx:5432/test_clone_7?connect_timeout=10",
@@ -366,17 +367,17 @@ mod tests {
             format!("postgres://postgres@%2Ftmp/{name}?host=127.0.0.1"),
             format!("postgres:///{name}"),
         ] {
-            assert!(matches!(refusal(&url), Error::NotASocket), "{url}");
+            assert!(matches!(refusal(&url), crate::testing::Error::NotASocket), "{url}");
         }
 
         let url = format!("postgres://postgres@/{name}?host=%2Ftmp");
-        assert_eq!(Template::parse(&url).unwrap().name, name);
+        assert_eq!(crate::testing::Template::parse(&url).unwrap().name, name);
     }
 
     #[test]
     fn a_clone_id_is_read_only_from_what_clone_name_writes() {
-        assert_eq!(clone_id(&clone_name(7)), Some(7));
-        assert_eq!(clone_id(&clone_name(i32::MAX)), Some(i32::MAX));
+        assert_eq!(crate::testing::clone_id(&crate::testing::clone_name(7)), Some(7));
+        assert_eq!(crate::testing::clone_id(&crate::testing::clone_name(i32::MAX)), Some(i32::MAX));
         for name in [
             "test_clone_007",
             "test_clone_+7",
@@ -387,7 +388,7 @@ mod tests {
             "test_clone_2147483648",
             "xtest_clone_7",
         ] {
-            assert_eq!(clone_id(name), None, "{name}");
+            assert_eq!(crate::testing::clone_id(name), None, "{name}");
         }
     }
 
@@ -409,7 +410,7 @@ mod tests {
             format!("postgres://postgres:secret@127.0.0.1:17527/{name}"),
         ];
         for url in urls {
-            let Err(error) = Template::parse(&url) else {
+            let Err(error) = crate::testing::Template::parse(&url) else {
                 panic!("{url} wasn't refused");
             };
 
@@ -420,52 +421,60 @@ mod tests {
 
     #[tokio::test]
     async fn refuses_before_connecting() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let port = listener.local_addr().unwrap().port();
         let server = format!("postgres://postgres@127.0.0.1:{port}");
 
         let dev = format!("{server}/scaffold?connect_timeout=1");
-        let dev = clone_template(&dev, Source::Migrated).await;
+        let dev = crate::testing::clone_template(&dev, crate::testing::Source::Migrated).await;
         let tcp = format!("{server}/{}?connect_timeout=1", template_name());
-        let tcp = clone_template(&tcp, Source::Empty).await;
+        let tcp = crate::testing::clone_template(&tcp, crate::testing::Source::Empty).await;
 
-        assert!(matches!(dev, Err(Error::NotATestDatabase { .. })));
-        assert!(matches!(tcp, Err(Error::NotASocket)));
+        assert!(matches!(dev, Err(crate::testing::Error::NotATestDatabase { .. })));
+        assert!(matches!(tcp, Err(crate::testing::Error::NotASocket)));
         let accepted = listener.accept().map(|_| ()).map_err(|error| error.kind());
-        assert_eq!(accepted, Err(io::ErrorKind::WouldBlock));
+        assert_eq!(accepted, Err(std::io::ErrorKind::WouldBlock));
     }
 
     #[tokio::test]
     async fn a_sweep_removes_a_clone_that_it_can_lock() {
-        let TestDatabase { url, _owner: (owner, connection) } = test_database().await;
+        let crate::testing::TestDatabase { url, _owner: (owner, connection) } =
+            crate::testing::test_database().await;
         tokio::spawn(connection);
 
-        sweep(&owner).await.unwrap();
+        crate::testing::sweep(&owner).await.unwrap();
 
-        let error = tokio_postgres::connect(&url, NoTls).await.err().unwrap();
-        assert_eq!(error.code(), Some(&SqlState::INVALID_CATALOG_NAME));
+        let error = tokio_postgres::connect(&url, tokio_postgres::NoTls).await.err().unwrap();
+        assert_eq!(error.code(), Some(&tokio_postgres::error::SqlState::INVALID_CATALOG_NAME));
     }
 
     const LOCK_WAIT: &str = "1s";
 
     #[test]
     fn a_database_outlives_the_runtime_that_made_it() {
-        let test_database = runtime().block_on(test_database());
+        let test_database = runtime().block_on(crate::testing::test_database());
 
         runtime().block_on(async {
             #[expect(clippy::disallowed_methods, reason = "the template that `database` clones")]
-            let url = env::var("DATABASE_URL").unwrap();
-            let (waiter, connection) =
-                Template::parse(&url).unwrap().server.connect(NoTls).await.unwrap();
+            let url = std::env::var("DATABASE_URL").unwrap();
+            let (waiter, connection) = crate::testing::Template::parse(&url)
+                .unwrap()
+                .server
+                .connect(tokio_postgres::NoTls)
+                .await
+                .unwrap();
             tokio::spawn(connection);
 
-            let clone: Config = test_database.url().parse().unwrap();
-            let id = clone_id(clone.get_dbname().unwrap()).unwrap();
+            let clone: tokio_postgres::Config = test_database.url().parse().unwrap();
+            let id = crate::testing::clone_id(clone.get_dbname().unwrap()).unwrap();
             waiter.batch_execute(&format!("SET lock_timeout = '{LOCK_WAIT}'")).await.unwrap();
             let locked = waiter.execute("SELECT pg_advisory_lock($1)", &[&i64::from(id)]).await;
 
-            assert_eq!(locked.unwrap_err().code(), Some(&SqlState::LOCK_NOT_AVAILABLE));
+            assert_eq!(
+                locked.unwrap_err().code(),
+                Some(&tokio_postgres::error::SqlState::LOCK_NOT_AVAILABLE)
+            );
         });
     }
 

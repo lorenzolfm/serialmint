@@ -1,23 +1,22 @@
-use std::time::Duration;
+const SWEEP_WAIT_MAX: std::time::Duration = std::time::Duration::from_secs(30);
 
-use database::testing::test_database;
-use tokio::time::{sleep, timeout};
-use tokio_postgres::{Client, NoTls, error::SqlState};
-
-const SWEEP_WAIT_MAX: Duration = Duration::from_secs(30);
-
-async fn connect(url: &str) -> Result<Client, tokio_postgres::Error> {
-    let (client, connection) = tokio_postgres::connect(url, NoTls).await?;
+async fn connect(url: &str) -> Result<tokio_postgres::Client, tokio_postgres::Error> {
+    let (client, connection) = tokio_postgres::connect(url, tokio_postgres::NoTls).await?;
     tokio::spawn(connection);
     Ok(client)
 }
 
 async fn is_gone(url: &str) -> bool {
     let connected = connect(url).await;
-    connected.is_err_and(|error| error.code() == Some(&SqlState::INVALID_CATALOG_NAME))
+    connected.is_err_and(|error| {
+        error.code() == Some(&tokio_postgres::error::SqlState::INVALID_CATALOG_NAME)
+    })
 }
 
-async fn table_exists(client: &Client, name: &str) -> Result<bool, tokio_postgres::Error> {
+async fn table_exists(
+    client: &tokio_postgres::Client,
+    name: &str,
+) -> Result<bool, tokio_postgres::Error> {
     let rows = client
         .query("SELECT 1 FROM information_schema.tables WHERE table_name = $1", &[&name])
         .await?;
@@ -25,7 +24,7 @@ async fn table_exists(client: &Client, name: &str) -> Result<bool, tokio_postgre
 }
 
 async fn commit_a_value_that_has_to_be_unique() -> Result<(), tokio_postgres::Error> {
-    let test_database = test_database().await;
+    let test_database = database::testing::test_database().await;
     let writer = connect(test_database.url()).await?;
     let reader = connect(test_database.url()).await?;
 
@@ -49,8 +48,8 @@ async fn another_test_commits_the_same_unique_value() {
 
 #[tokio::test]
 async fn each_call_gets_a_database_of_its_own() {
-    let first = test_database().await;
-    let second = test_database().await;
+    let first = database::testing::test_database().await;
+    let second = database::testing::test_database().await;
     assert_ne!(first.url(), second.url());
 
     let first_client = connect(first.url()).await.unwrap();
@@ -64,7 +63,7 @@ async fn each_call_gets_a_database_of_its_own() {
 
 #[tokio::test]
 async fn a_clone_holds_what_the_template_holds() {
-    let test_database = test_database().await;
+    let test_database = database::testing::test_database().await;
     let client = connect(test_database.url()).await.unwrap();
 
     assert!(table_exists(&client, "__diesel_schema_migrations").await.unwrap());
@@ -72,7 +71,7 @@ async fn a_clone_holds_what_the_template_holds() {
 
 #[tokio::test]
 async fn a_clone_runs_with_the_settings_that_tests_need() {
-    let test_database = test_database().await;
+    let test_database = database::testing::test_database().await;
     let client = connect(test_database.url()).await.unwrap();
 
     for (name, expected) in [
@@ -91,19 +90,19 @@ async fn a_clone_runs_with_the_settings_that_tests_need() {
 
 #[tokio::test]
 async fn a_new_clone_removes_only_the_clones_whose_handle_has_gone() {
-    let held = test_database().await;
-    let gone = test_database().await;
+    let held = database::testing::test_database().await;
+    let gone = database::testing::test_database().await;
     let gone_url = gone.url().to_owned();
     let gone_client = connect(&gone_url).await.unwrap();
     drop(gone);
 
-    timeout(SWEEP_WAIT_MAX, async {
+    tokio::time::timeout(SWEEP_WAIT_MAX, async {
         loop {
-            let _sweeps = test_database().await;
+            let _sweeps = database::testing::test_database().await;
             if is_gone(&gone_url).await {
                 return;
             }
-            sleep(Duration::from_millis(10)).await;
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
     })
     .await

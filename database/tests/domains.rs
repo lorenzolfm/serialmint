@@ -1,76 +1,68 @@
-use std::{
-    cell::RefCell, collections::BTreeMap, error::Error as StdError, fmt::Debug, num::NonZeroUsize,
-    time::Duration,
-};
+use proptest::strategy::Strategy as _;
 
-use database::{
-    Database, Error, Found, WaitTimeout,
-    prelude::*,
-    schema::samples,
-    testing::TestDatabase,
-    types::{
-        BlindIndex, NonEmptyBytea, NonEmptyText, NonNegativeBigint, NonNegativeInteger,
-        NonNegativeSmallint, PositiveBigint, PositiveInteger, PositiveSmallint, SealedBytea,
-        Tautology, Uuidv7,
-    },
-};
-use diesel::result::{DeserializeFieldError, Error as DieselError};
-use proptest::{
-    prelude::*,
-    test_runner::{Config, TestRunner},
-};
-use tokio::runtime::Runtime;
-use tokio_postgres::{Client, NoTls, error::SqlState, types::ToSql};
-use uuid::Uuid;
+use database::Run as _;
+use diesel::expression_methods::ExpressionMethods as _;
+use diesel::query_dsl::QueryDsl as _;
 
-const CONNECTION_WAIT_MAX: WaitTimeout = WaitTimeout::new(Duration::from_secs(10)).unwrap();
+const CONNECTION_WAIT_MAX: database::WaitTimeout =
+    database::WaitTimeout::new(std::time::Duration::from_secs(10)).unwrap();
 
 const CASES: u32 = 512;
 
-async fn setup() -> Result<(TestDatabase, Client), tokio_postgres::Error> {
+async fn setup()
+-> Result<(database::testing::TestDatabase, tokio_postgres::Client), tokio_postgres::Error> {
     let test_database = database::testing::test_database().await;
-    let (client, connection) = tokio_postgres::connect(test_database.url(), NoTls).await?;
+    let (client, connection) =
+        tokio_postgres::connect(test_database.url(), tokio_postgres::NoTls).await?;
     tokio::spawn(connection);
     Ok((test_database, client))
 }
 
 async fn domain_takes(
-    client: &Client,
+    client: &tokio_postgres::Client,
     select: &str,
-    value: &(dyn ToSql + Sync),
+    value: &(dyn tokio_postgres::types::ToSql + Sync),
 ) -> Result<bool, tokio_postgres::Error> {
     match client.query_one(select, &[value]).await {
         Ok(_) => Ok(true),
         Err(error) => match error.code() {
-            Some(&SqlState::CHECK_VIOLATION | &SqlState::CHARACTER_NOT_IN_REPERTOIRE) => Ok(false),
+            Some(
+                &tokio_postgres::error::SqlState::CHECK_VIOLATION
+                | &tokio_postgres::error::SqlState::CHARACTER_NOT_IN_REPERTOIRE,
+            ) => Ok(false),
             _ => Err(error),
         },
     }
 }
 
-fn agrees<T: Clone + Debug, P: ToSql + Sync>(
-    strategy: &impl Strategy<Value = T>,
+fn agrees<T: Clone + std::fmt::Debug, P: tokio_postgres::types::ToSql + Sync>(
+    strategy: &impl proptest::strategy::Strategy<Value = T>,
     select: &str,
     param: impl Fn(&T) -> P,
     takes: impl Fn(T) -> bool,
     kind: impl Fn(&T) -> &'static str,
     kinds: &[&'static str],
-) -> Result<(), Box<dyn StdError>> {
-    let runtime = Runtime::new()?;
+) -> Result<(), Box<dyn std::error::Error>> {
+    let runtime = tokio::runtime::Runtime::new()?;
     let (_test_database, client) = runtime.block_on(setup())?;
     let isolation = "SET default_transaction_isolation = 'read committed'";
     runtime.block_on(client.batch_execute(isolation))?;
 
-    let config = Config { cases: CASES, failure_persistence: None, ..Config::default() };
-    let mut runner = TestRunner::new(config);
-    let seen = RefCell::new(BTreeMap::<&str, u32>::new());
+    let config = proptest::test_runner::Config {
+        cases: CASES,
+        failure_persistence: None,
+        ..proptest::test_runner::Config::default()
+    };
+    let mut runner = proptest::test_runner::TestRunner::new(config);
+    let seen = std::cell::RefCell::new(std::collections::BTreeMap::<&str, u32>::new());
     runner
         .run(strategy, |value| {
             *seen.borrow_mut().entry(kind(&value)).or_default() += 1;
 
             let stored = runtime.block_on(domain_takes(&client, select, &param(&value)));
-            let stored = stored.map_err(|error| TestCaseError::fail(error.to_string()))?;
-            prop_assert_eq!(takes(value), stored);
+            let stored = stored
+                .map_err(|error| proptest::test_runner::TestCaseError::fail(error.to_string()))?;
+            proptest::prop_assert_eq!(takes(value), stored);
             Ok(())
         })
         .map_err(|error| error.to_string())?;
@@ -83,8 +75,8 @@ fn agrees<T: Clone + Debug, P: ToSql + Sync>(
     Ok(())
 }
 
-fn text() -> impl Strategy<Value = String> {
-    proptest::collection::vec(any::<char>(), 0..8).prop_map(String::from_iter)
+fn text() -> impl proptest::strategy::Strategy<Value = String> {
+    proptest::collection::vec(proptest::arbitrary::any::<char>(), 0..8).prop_map(String::from_iter)
 }
 
 #[test]
@@ -93,7 +85,7 @@ fn non_empty_text_takes_a_text_exactly_when_the_domain_does() {
         &text(),
         "SELECT $1::text::non_empty_text",
         Clone::clone,
-        |text| NonEmptyText::try_from(text).is_ok(),
+        |text| database::types::NonEmptyText::try_from(text).is_ok(),
         |text| match (text.is_empty(), text.contains('\0')) {
             (true, _) => "empty",
             (false, true) => "with a NUL",
@@ -107,10 +99,10 @@ fn non_empty_text_takes_a_text_exactly_when_the_domain_does() {
 #[test]
 fn non_empty_bytea_takes_bytes_exactly_when_the_domain_does() {
     agrees(
-        &proptest::collection::vec(any::<u8>(), 0..8),
+        &proptest::collection::vec(proptest::arbitrary::any::<u8>(), 0..8),
         "SELECT $1::bytea::non_empty_bytea",
         Clone::clone,
-        |bytes| NonEmptyBytea::try_from(bytes).is_ok(),
+        |bytes| database::types::NonEmptyBytea::try_from(bytes).is_ok(),
         |bytes| match (bytes.is_empty(), bytes.contains(&0)) {
             (true, _) => "empty",
             (false, true) => "with a NUL",
@@ -123,32 +115,39 @@ fn non_empty_bytea_takes_bytes_exactly_when_the_domain_does() {
 
 fn sealed_takes_bytes_exactly_when_its_domain_does<C: seal::Class>(
     domain: &str,
-) -> Result<(), Box<dyn StdError>>
+) -> Result<(), Box<dyn std::error::Error>>
 where
-    SealedBytea<C>: TryFrom<Vec<u8>>,
+    database::types::SealedBytea<C>: TryFrom<Vec<u8>>,
 {
     let least = seal::OVERHEAD_BYTES + 1;
     let ours = C::ID.to_bytes();
-    let length = prop_oneof![Just(0), Just(least - 1), Just(least), 0..least + 8];
-    let id = prop_oneof![
-        2 => Just(ours),
+    let length = proptest::prop_oneof![
+        proptest::strategy::Just(0),
+        proptest::strategy::Just(least - 1),
+        proptest::strategy::Just(least),
+        0..least + 8
+    ];
+    let id = proptest::prop_oneof![
+        2 => proptest::strategy::Just(ours),
         1 => (1..=3_u8).prop_map(|id| [0, id]).prop_filter("another id", move |id| *id != ours),
-        1 => any::<[u8; 2]>(),
+        1 => proptest::arbitrary::any::<[u8; 2]>(),
     ];
     let strategy = (length, id).prop_flat_map(|(length, id)| {
-        proptest::collection::vec(any::<u8>(), length).prop_map(move |mut bytes| {
-            for (byte, id) in bytes.iter_mut().zip(id) {
-                *byte = id;
-            }
-            bytes
-        })
+        proptest::collection::vec(proptest::arbitrary::any::<u8>(), length).prop_map(
+            move |mut bytes| {
+                for (byte, id) in bytes.iter_mut().zip(id) {
+                    *byte = id;
+                }
+                bytes
+            },
+        )
     });
 
     agrees(
         &strategy,
         &format!("SELECT $1::bytea::{domain}"),
         Clone::clone,
-        |bytes| SealedBytea::<C>::try_from(bytes).is_ok(),
+        |bytes| database::types::SealedBytea::<C>::try_from(bytes).is_ok(),
         |bytes| match (bytes.len(), bytes.first()) {
             (0, _) => "empty",
             (length, _) if length < least => "short",
@@ -175,13 +174,21 @@ fn sealed_bytea_takes_bytes_exactly_when_the_domain_of_each_class_does() {
 #[test]
 fn blind_index_takes_bytes_exactly_when_the_domain_does() {
     let tag = blind_index::TAG_BYTES;
-    let length = prop_oneof![Just(0), Just(tag - 1), Just(tag), Just(tag + 1), 0..tag + 8];
+    let length = proptest::prop_oneof![
+        proptest::strategy::Just(0),
+        proptest::strategy::Just(tag - 1),
+        proptest::strategy::Just(tag),
+        proptest::strategy::Just(tag + 1),
+        0..tag + 8
+    ];
 
     agrees(
-        &length.prop_flat_map(|length| proptest::collection::vec(any::<u8>(), length)),
+        &length.prop_flat_map(|length| {
+            proptest::collection::vec(proptest::arbitrary::any::<u8>(), length)
+        }),
         "SELECT $1::bytea::blind_index",
         Clone::clone,
-        |bytes| BlindIndex::try_from(bytes).is_ok(),
+        |bytes| database::types::BlindIndex::try_from(bytes).is_ok(),
         |bytes| match bytes.len() {
             0 => "empty",
             length if length < tag => "short",
@@ -193,7 +200,16 @@ fn blind_index_takes_bytes_exactly_when_the_domain_does() {
     .unwrap();
 }
 
-trait Width: Arbitrary + Copy + Debug + Into<i64> + TryFrom<i64> + ToSql + Sync + 'static {
+trait Width:
+    proptest::arbitrary::Arbitrary
+    + Copy
+    + std::fmt::Debug
+    + Into<i64>
+    + TryFrom<i64>
+    + tokio_postgres::types::ToSql
+    + Sync
+    + 'static
+{
     const MIN: Self;
     const MAX: Self;
 }
@@ -218,15 +234,15 @@ fn integer_agrees<T: Width>(
     domain: &str,
     least: i64,
     takes: impl Fn(T) -> bool,
-) -> Result<(), Box<dyn StdError>> {
+) -> Result<(), Box<dyn std::error::Error>> {
     let edge = |value: i64| T::try_from(value).map_err(|_| format!("{value} isn't a {base}"));
-    let strategy = prop_oneof![
-        Just(T::MIN),
-        Just(T::MAX),
-        Just(edge(least - 1)?),
-        Just(edge(least)?),
-        Just(edge(least + 1)?),
-        any::<T>(),
+    let strategy = proptest::prop_oneof![
+        proptest::strategy::Just(T::MIN),
+        proptest::strategy::Just(T::MAX),
+        proptest::strategy::Just(edge(least - 1)?),
+        proptest::strategy::Just(edge(least)?),
+        proptest::strategy::Just(edge(least + 1)?),
+        proptest::arbitrary::any::<T>(),
     ];
     let kind = move |value: &T| {
         let value: i64 = (*value).into();
@@ -260,7 +276,7 @@ fn integer_agrees<T: Width>(
 #[test]
 fn positive_smallint_takes_a_smallint_exactly_when_the_domain_does() {
     integer_agrees("smallint", "positive_smallint", 1, |value: i16| {
-        PositiveSmallint::try_from(value).is_ok()
+        database::types::PositiveSmallint::try_from(value).is_ok()
     })
     .unwrap();
 }
@@ -268,7 +284,7 @@ fn positive_smallint_takes_a_smallint_exactly_when_the_domain_does() {
 #[test]
 fn positive_integer_takes_an_integer_exactly_when_the_domain_does() {
     integer_agrees("integer", "positive_integer", 1, |value: i32| {
-        PositiveInteger::try_from(value).is_ok()
+        database::types::PositiveInteger::try_from(value).is_ok()
     })
     .unwrap();
 }
@@ -276,7 +292,7 @@ fn positive_integer_takes_an_integer_exactly_when_the_domain_does() {
 #[test]
 fn positive_bigint_takes_a_bigint_exactly_when_the_domain_does() {
     integer_agrees("bigint", "positive_bigint", 1, |value: i64| {
-        PositiveBigint::try_from(value).is_ok()
+        database::types::PositiveBigint::try_from(value).is_ok()
     })
     .unwrap();
 }
@@ -284,7 +300,7 @@ fn positive_bigint_takes_a_bigint_exactly_when_the_domain_does() {
 #[test]
 fn non_negative_smallint_takes_a_smallint_exactly_when_the_domain_does() {
     integer_agrees("smallint", "non_negative_smallint", 0, |value: i16| {
-        NonNegativeSmallint::try_from(value).is_ok()
+        database::types::NonNegativeSmallint::try_from(value).is_ok()
     })
     .unwrap();
 }
@@ -292,7 +308,7 @@ fn non_negative_smallint_takes_a_smallint_exactly_when_the_domain_does() {
 #[test]
 fn non_negative_integer_takes_an_integer_exactly_when_the_domain_does() {
     integer_agrees("integer", "non_negative_integer", 0, |value: i32| {
-        NonNegativeInteger::try_from(value).is_ok()
+        database::types::NonNegativeInteger::try_from(value).is_ok()
     })
     .unwrap();
 }
@@ -300,7 +316,7 @@ fn non_negative_integer_takes_an_integer_exactly_when_the_domain_does() {
 #[test]
 fn non_negative_bigint_takes_a_bigint_exactly_when_the_domain_does() {
     integer_agrees("bigint", "non_negative_bigint", 0, |value: i64| {
-        NonNegativeBigint::try_from(value).is_ok()
+        database::types::NonNegativeBigint::try_from(value).is_ok()
     })
     .unwrap();
 }
@@ -308,24 +324,26 @@ fn non_negative_bigint_takes_a_bigint_exactly_when_the_domain_does() {
 #[test]
 fn tautology_takes_a_bool_exactly_when_the_domain_does() {
     agrees(
-        &any::<bool>(),
+        &proptest::arbitrary::any::<bool>(),
         "SELECT $1::boolean::tautology",
         |value| *value,
-        |value| Tautology::try_from(value).is_ok(),
+        |value| database::types::Tautology::try_from(value).is_ok(),
         |value| if *value { "true" } else { "false" },
         &["true", "false"],
     )
     .unwrap();
 }
 
-fn uuid() -> impl Strategy<Value = Uuid> {
-    let version = prop_oneof![3 => Just(7_u8), 1 => 0_u8..16];
-    let variant = prop_oneof![3 => Just(0b10_u8), 1 => 0_u8..4];
-    (any::<[u8; 16]>(), version, variant).prop_map(|(mut bytes, version, variant)| {
-        bytes[6] = (bytes[6] & 0x0f) | (version << 4);
-        bytes[8] = (bytes[8] & 0x3f) | (variant << 6);
-        Uuid::from_bytes(bytes)
-    })
+fn uuid() -> impl proptest::strategy::Strategy<Value = uuid::Uuid> {
+    let version = proptest::prop_oneof![3 => proptest::strategy::Just(7_u8), 1 => 0_u8..16];
+    let variant = proptest::prop_oneof![3 => proptest::strategy::Just(0b10_u8), 1 => 0_u8..4];
+    (proptest::arbitrary::any::<[u8; 16]>(), version, variant).prop_map(
+        |(mut bytes, version, variant)| {
+            bytes[6] = (bytes[6] & 0x0f) | (version << 4);
+            bytes[8] = (bytes[8] & 0x3f) | (variant << 6);
+            uuid::Uuid::from_bytes(bytes)
+        },
+    )
 }
 
 #[test]
@@ -333,8 +351,8 @@ fn uuidv7_takes_a_uuid_exactly_when_the_domain_does() {
     agrees(
         &uuid(),
         "SELECT $1::text::uuid::uuidv7",
-        Uuid::to_string,
-        |uuid| Uuidv7::try_from(uuid).is_ok(),
+        uuid::Uuid::to_string,
+        |uuid| database::types::Uuidv7::try_from(uuid).is_ok(),
         |uuid| match (uuid.get_version_num() == 7, uuid.get_variant() == uuid::Variant::RFC4122) {
             (true, true) => "version 7 of RFC 9562's variant",
             (false, true) => "another version",
@@ -376,11 +394,14 @@ const BROKEN_ROW: &str = "
       decode(rpad('0001', 62, '0'), 'hex')
     )";
 
-fn decode_failure<T: Debug>(read: Result<T, Error>) -> Result<(Option<String>, String), String> {
-    let Err(Error::Query(DieselError::DeserializationError(error))) = read else {
+fn decode_failure<T: std::fmt::Debug>(
+    read: Result<T, database::Error>,
+) -> Result<(Option<String>, String), String> {
+    let Err(database::Error::Query(diesel::result::Error::DeserializationError(error))) = read
+    else {
         return Err(format!("{read:?}"));
     };
-    let field = error.downcast_ref::<DeserializeFieldError>();
+    let field = error.downcast_ref::<diesel::result::DeserializeFieldError>();
     let field = field.ok_or_else(|| format!("no field named in {error}"))?;
     Ok((field.field_name.clone(), field.error.to_string()))
 }
@@ -389,15 +410,22 @@ fn decode_failure<T: Debug>(read: Result<T, Error>) -> Result<(Option<String>, S
 async fn a_stored_row_that_breaks_each_rule_is_an_error_on_read() {
     let (test_database, client) = setup().await.unwrap();
     client.batch_execute(BROKEN_ROW).await.unwrap();
-    let database =
-        Database::build(test_database.url(), NonZeroUsize::MIN, CONNECTION_WAIT_MAX).unwrap();
+    let database = database::Database::build(
+        test_database.url(),
+        std::num::NonZeroUsize::MIN,
+        CONNECTION_WAIT_MAX,
+    )
+    .unwrap();
 
     macro_rules! read {
         ($column:ident as $type:ty) => {
             decode_failure(
                 database
                     .read(async |connection| {
-                        samples::table.select(samples::$column).load_one::<$type>(connection).await
+                        database::schema::samples::table
+                            .select(database::schema::samples::$column)
+                            .load_one::<$type>(connection)
+                            .await
                     })
                     .await,
             )
@@ -405,19 +433,19 @@ async fn a_stored_row_that_breaks_each_rule_is_an_error_on_read() {
         };
     }
     let failures = [
-        read!(non_empty_text as NonEmptyText),
-        read!(non_empty_bytea as NonEmptyBytea),
-        read!(positive_smallint as PositiveSmallint),
-        read!(positive_integer as PositiveInteger),
-        read!(positive_bigint as PositiveBigint),
-        read!(non_negative_smallint as NonNegativeSmallint),
-        read!(non_negative_integer as NonNegativeInteger),
-        read!(non_negative_bigint as NonNegativeBigint),
-        read!(tautology as Tautology),
-        read!(uuidv7 as Uuidv7),
-        read!(secret as SealedBytea<database::queries::samples::SecretClass>),
-        read!(secret_blind_index as BlindIndex),
-        read!(note as Option<SealedBytea<database::queries::samples::NoteClass>>),
+        read!(non_empty_text as database::types::NonEmptyText),
+        read!(non_empty_bytea as database::types::NonEmptyBytea),
+        read!(positive_smallint as database::types::PositiveSmallint),
+        read!(positive_integer as database::types::PositiveInteger),
+        read!(positive_bigint as database::types::PositiveBigint),
+        read!(non_negative_smallint as database::types::NonNegativeSmallint),
+        read!(non_negative_integer as database::types::NonNegativeInteger),
+        read!(non_negative_bigint as database::types::NonNegativeBigint),
+        read!(tautology as database::types::Tautology),
+        read!(uuidv7 as database::types::Uuidv7),
+        read!(secret as database::types::SealedBytea<database::queries::samples::SecretClass>),
+        read!(secret_blind_index as database::types::BlindIndex),
+        read!(note as Option<database::types::SealedBytea<database::queries::samples::NoteClass>>),
     ];
 
     let expected = [
@@ -461,24 +489,40 @@ const THIRD_ROW_BROKEN: &str = r"
 async fn each_get_with_a_count_reads_no_row_past_the_one_after_it() {
     let (test_database, client) = setup().await.unwrap();
     client.batch_execute(THIRD_ROW_BROKEN).await.unwrap();
-    let database =
-        Database::build(test_database.url(), NonZeroUsize::MIN, CONNECTION_WAIT_MAX).unwrap();
-    let seven = NonNegativeInteger::try_from(7).unwrap();
+    let database = database::Database::build(
+        test_database.url(),
+        std::num::NonZeroUsize::MIN,
+        CONNECTION_WAIT_MAX,
+    )
+    .unwrap();
+    let seven = database::types::NonNegativeInteger::try_from(7).unwrap();
 
     let reads = std::cell::Cell::new(None);
     let written = database
         .write(async |connection| {
             let update = || {
-                let update =
-                    diesel::update(samples::table).set(samples::non_negative_integer.eq(seven));
-                update.returning(samples::positive_integer)
+                let update = diesel::update(database::schema::samples::table)
+                    .set(database::schema::samples::non_negative_integer.eq(seven));
+                update.returning(database::schema::samples::positive_integer)
             };
-            let one = update().get_one::<PositiveInteger>(connection).await.map(|_| ());
-            let at_most_one =
-                update().get_at_most_one::<PositiveInteger>(connection).await.map(|_| ());
-            let exact = update().get_exact::<PositiveInteger>(connection, 1).await.map(|_| ());
-            let at_most = update().get_at_most::<PositiveInteger>(connection, 1).await.map(|_| ());
-            let third = update().get_at_most::<PositiveInteger>(connection, 2).await.map(|_| ());
+            let one =
+                update().get_one::<database::types::PositiveInteger>(connection).await.map(|_| ());
+            let at_most_one = update()
+                .get_at_most_one::<database::types::PositiveInteger>(connection)
+                .await
+                .map(|_| ());
+            let exact = update()
+                .get_exact::<database::types::PositiveInteger>(connection, 1)
+                .await
+                .map(|_| ());
+            let at_most = update()
+                .get_at_most::<database::types::PositiveInteger>(connection, 1)
+                .await
+                .map(|_| ());
+            let third = update()
+                .get_at_most::<database::types::PositiveInteger>(connection, 2)
+                .await
+                .map(|_| ());
             reads.set(Some((one, at_most_one, exact, at_most, third)));
             Ok(())
         })
@@ -486,7 +530,8 @@ async fn each_get_with_a_count_reads_no_row_past_the_one_after_it() {
     let (one, at_most_one, exact, at_most, third) = reads.into_inner().unwrap();
 
     for read in [one, at_most_one, exact, at_most] {
-        let past = matches!(read, Err(Error::RowCount { found: Found::PastMax, .. }));
+        let past =
+            matches!(read, Err(database::Error::RowCount { found: database::Found::PastMax, .. }));
         assert!(past, "{read:?}");
     }
     let (field, error) = decode_failure(third).unwrap();
@@ -494,7 +539,8 @@ async fn each_get_with_a_count_reads_no_row_past_the_one_after_it() {
         (field.as_deref(), error.as_str()),
         (Some("positive_integer"), "a positive_integer that is not positive")
     );
-    let first = matches!(written, Err(Error::RowCount { found: Found::PastMax, .. }));
+    let first =
+        matches!(written, Err(database::Error::RowCount { found: database::Found::PastMax, .. }));
     assert!(first, "{written:?}");
     let updated = "SELECT count(*) FROM samples WHERE non_negative_integer = 7";
     let updated: i64 = client.query_one(updated, &[]).await.unwrap().get(0);

@@ -1,20 +1,10 @@
-use std::{fmt, ops::Deref};
-
-use diesel::{
-    deserialize::{self, FromSql, FromSqlRow},
-    expression::AsExpression,
-    pg::{Pg, PgValue},
-    serialize::{self, Output, ToSql},
-    sql_types::Text,
-};
-
-use crate::schema::sql_types;
-
-#[derive(Debug, Clone, PartialEq, AsExpression, FromSqlRow)]
-#[diesel(sql_type = sql_types::NonEmptyText)]
+#[derive(
+    Debug, Clone, PartialEq, diesel::expression::AsExpression, diesel::deserialize::FromSqlRow,
+)]
+#[diesel(sql_type = crate::schema::sql_types::NonEmptyText)]
 pub struct NonEmptyText(String);
 
-impl Deref for NonEmptyText {
+impl std::ops::Deref for NonEmptyText {
     type Target = str;
 
     fn deref(&self) -> &Self::Target {
@@ -35,8 +25,8 @@ pub enum NonEmptyTextError {
     HasNul,
 }
 
-impl fmt::Display for NonEmptyTextError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl std::fmt::Display for NonEmptyTextError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str(match self {
             Self::Empty => "is empty",
             Self::HasNul => "holds a NUL character",
@@ -60,27 +50,38 @@ impl TryFrom<String> for NonEmptyText {
     }
 }
 
-impl ToSql<sql_types::NonEmptyText, Pg> for NonEmptyText {
-    fn to_sql<'bytes>(&'bytes self, out: &mut Output<'bytes, '_, Pg>) -> serialize::Result {
-        ToSql::<Text, Pg>::to_sql(self.0.as_str(), &mut out.reborrow())
+impl diesel::serialize::ToSql<crate::schema::sql_types::NonEmptyText, diesel::pg::Pg>
+    for NonEmptyText
+{
+    fn to_sql<'bytes>(
+        &'bytes self,
+        out: &mut diesel::serialize::Output<'bytes, '_, diesel::pg::Pg>,
+    ) -> diesel::serialize::Result {
+        diesel::serialize::ToSql::<diesel::sql_types::Text, diesel::pg::Pg>::to_sql(
+            self.0.as_str(),
+            &mut out.reborrow(),
+        )
     }
 }
 
-impl FromSql<sql_types::NonEmptyText, Pg> for NonEmptyText {
-    fn from_sql(bytes: PgValue<'_>) -> deserialize::Result<Self> {
-        let text: String = FromSql::<Text, Pg>::from_sql(bytes)?;
+impl diesel::deserialize::FromSql<crate::schema::sql_types::NonEmptyText, diesel::pg::Pg>
+    for NonEmptyText
+{
+    fn from_sql(bytes: diesel::pg::PgValue<'_>) -> diesel::deserialize::Result<Self> {
+        let text: String =
+            diesel::deserialize::FromSql::<diesel::sql_types::Text, diesel::pg::Pg>::from_sql(
+                bytes,
+            )?;
         Self::try_from(text).map_err(|error| format!("a non_empty_text that {error}").into())
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-
     #[test]
     fn takes_text_with_a_character_and_no_nul() {
         for text in ["a", " ", "\u{1}", "a note"] {
-            let taken = NonEmptyText::try_from(text.to_owned()).unwrap();
+            let taken = crate::types::text::NonEmptyText::try_from(text.to_owned()).unwrap();
 
             assert_eq!(&*taken, text);
             assert_eq!(taken.into_string(), text);
@@ -89,11 +90,12 @@ mod tests {
 
     #[test]
     fn refuses_empty_text_and_a_nul_anywhere() {
-        let refused = |text: &str| NonEmptyText::try_from(text.to_owned()).unwrap_err();
+        let refused =
+            |text: &str| crate::types::text::NonEmptyText::try_from(text.to_owned()).unwrap_err();
 
-        assert_eq!(refused(""), NonEmptyTextError::Empty);
+        assert_eq!(refused(""), crate::types::text::NonEmptyTextError::Empty);
         for text in ["\0", "\0a", "a\0", "a\0b"] {
-            assert_eq!(refused(text), NonEmptyTextError::HasNul, "{text:?}");
+            assert_eq!(refused(text), crate::types::text::NonEmptyTextError::HasNul, "{text:?}");
         }
     }
 }

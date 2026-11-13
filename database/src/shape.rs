@@ -1,43 +1,42 @@
-use diesel::{
-    Selectable,
-    dsl::AsSelect,
-    pg::Pg,
-    sql_types::{BigInt, Bool, Bytea, Integer, Nullable, SmallInt, Text, Timestamptz, Uuid},
-};
+impl<T: diesel::Selectable<diesel::pg::Pg>> crate::connection::sealed::Shape
+    for diesel::dsl::AsSelect<T, diesel::pg::Pg>
+{
+}
 
-use crate::{
-    connection::sealed::Shape,
-    schema::sql_types::{
-        BlindIndex, NonEmptyBytea, NonEmptyText, NonNegativeBigint, NonNegativeInteger,
-        NonNegativeSmallint, PositiveBigint, PositiveInteger, PositiveSmallint, SealedRegular,
-        SealedSensitive, Tautology, Uuidv7,
-    },
-};
-
-impl<T: Selectable<Pg>> Shape for AsSelect<T, Pg> {}
-
-impl<T: Shape> Shape for Nullable<T> {}
+impl<T: crate::connection::sealed::Shape> crate::connection::sealed::Shape
+    for diesel::sql_types::Nullable<T>
+{
+}
 
 macro_rules! shapes_of_one_value {
     ($($type:ty),+ $(,)?) => {
-        $(impl Shape for $type {})+
+        $(impl crate::connection::sealed::Shape for $type {})+
     };
 }
 
-shapes_of_one_value!(Bool, SmallInt, Integer, BigInt, Text, Bytea, Timestamptz, Uuid);
+shapes_of_one_value!(
+    diesel::sql_types::Bool,
+    diesel::sql_types::SmallInt,
+    diesel::sql_types::Integer,
+    diesel::sql_types::BigInt,
+    diesel::sql_types::Text,
+    diesel::sql_types::Bytea,
+    diesel::sql_types::Timestamptz,
+    diesel::sql_types::Uuid
+);
 
 shapes_of_one_value!(
-    BlindIndex,
-    NonEmptyBytea,
-    NonEmptyText,
-    NonNegativeBigint,
-    NonNegativeInteger,
-    NonNegativeSmallint,
-    PositiveBigint,
-    PositiveInteger,
-    PositiveSmallint,
-    SealedRegular,
-    SealedSensitive,
-    Tautology,
-    Uuidv7,
+    crate::schema::sql_types::BlindIndex,
+    crate::schema::sql_types::NonEmptyBytea,
+    crate::schema::sql_types::NonEmptyText,
+    crate::schema::sql_types::NonNegativeBigint,
+    crate::schema::sql_types::NonNegativeInteger,
+    crate::schema::sql_types::NonNegativeSmallint,
+    crate::schema::sql_types::PositiveBigint,
+    crate::schema::sql_types::PositiveInteger,
+    crate::schema::sql_types::PositiveSmallint,
+    crate::schema::sql_types::SealedRegular,
+    crate::schema::sql_types::SealedSensitive,
+    crate::schema::sql_types::Tautology,
+    crate::schema::sql_types::Uuidv7,
 );

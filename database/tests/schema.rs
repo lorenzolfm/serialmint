@@ -1,9 +1,3 @@
-use database::{
-    queries::{cron_runs::OVERDUE_AFTER, outbox::TRIES_MAX},
-    testing::TestDatabase,
-};
-use tokio_postgres::{Client, NoTls, error::SqlState};
-
 const FIXTURES: &str = "
     INSERT INTO samples (
       public_id, created_at, non_empty_text, non_empty_bytea, positive_smallint, positive_integer,
@@ -25,98 +19,106 @@ const FIXTURES: &str = "
       'a-message', '{\"n\": 1}', '2026-11-08 12:00:00+00', 0, '2026-11-08 12:00:00+00'
     )";
 
-const REFUSALS: &[(&str, &str, SqlState)] = &[
+const REFUSALS: &[(&str, &str, tokio_postgres::error::SqlState)] = &[
     (
         "a sample with empty text",
         "UPDATE samples SET non_empty_text = ''",
-        SqlState::CHECK_VIOLATION,
+        tokio_postgres::error::SqlState::CHECK_VIOLATION,
     ),
     (
         "a sample with no bytes",
         "UPDATE samples SET non_empty_bytea = ''",
-        SqlState::CHECK_VIOLATION,
+        tokio_postgres::error::SqlState::CHECK_VIOLATION,
     ),
-    ("a sample with no secret", "UPDATE samples SET secret = ''", SqlState::CHECK_VIOLATION),
+    (
+        "a sample with no secret",
+        "UPDATE samples SET secret = ''",
+        tokio_postgres::error::SqlState::CHECK_VIOLATION,
+    ),
     (
         "a sample's secret no longer than an id, a nonce and a tag",
         "UPDATE samples SET secret = decode(rpad('0001', 60, '0'), 'hex')",
-        SqlState::CHECK_VIOLATION,
+        tokio_postgres::error::SqlState::CHECK_VIOLATION,
     ),
     (
         "a sample's secret in the clear",
         "UPDATE samples SET secret = convert_to('123.456.789-09, of someone in São Paulo', 'UTF8')",
-        SqlState::CHECK_VIOLATION,
+        tokio_postgres::error::SqlState::CHECK_VIOLATION,
     ),
     (
         "a sample's secret of a class other than Sensitive",
         "UPDATE samples SET secret = decode(rpad('0002', 62, '0'), 'hex')",
-        SqlState::CHECK_VIOLATION,
+        tokio_postgres::error::SqlState::CHECK_VIOLATION,
     ),
-    ("a sample's note of no bytes", "UPDATE samples SET note = ''", SqlState::CHECK_VIOLATION),
+    (
+        "a sample's note of no bytes",
+        "UPDATE samples SET note = ''",
+        tokio_postgres::error::SqlState::CHECK_VIOLATION,
+    ),
     (
         "a sample's note in the clear",
         "UPDATE samples SET note = convert_to('a note in the clear, on someone in Recife', 'UTF8')",
-        SqlState::CHECK_VIOLATION,
+        tokio_postgres::error::SqlState::CHECK_VIOLATION,
     ),
     (
         "a sample's note of a class other than Regular",
         "UPDATE samples SET note = decode(rpad('0001', 62, '0'), 'hex')",
-        SqlState::CHECK_VIOLATION,
+        tokio_postgres::error::SqlState::CHECK_VIOLATION,
     ),
     (
         "a sample's secret_blind_index of 31 bytes",
         "UPDATE samples SET secret_blind_index = decode(repeat('01', 31), 'hex')",
-        SqlState::CHECK_VIOLATION,
+        tokio_postgres::error::SqlState::CHECK_VIOLATION,
     ),
     (
         "a sample's secret_blind_index of 33 bytes",
         "UPDATE samples SET secret_blind_index = decode(repeat('01', 33), 'hex')",
-        SqlState::CHECK_VIOLATION,
+        tokio_postgres::error::SqlState::CHECK_VIOLATION,
     ),
     (
         "a sample's positive_smallint at zero",
         "UPDATE samples SET positive_smallint = 0",
-        SqlState::CHECK_VIOLATION,
+        tokio_postgres::error::SqlState::CHECK_VIOLATION,
     ),
     (
         "a sample's positive_integer at zero",
         "UPDATE samples SET positive_integer = 0",
-        SqlState::CHECK_VIOLATION,
+        tokio_postgres::error::SqlState::CHECK_VIOLATION,
     ),
     (
         "a sample's positive_bigint at zero",
         "UPDATE samples SET positive_bigint = 0",
-        SqlState::CHECK_VIOLATION,
+        tokio_postgres::error::SqlState::CHECK_VIOLATION,
     ),
     (
         "a sample's non_negative_smallint below zero",
         "UPDATE samples SET non_negative_smallint = -1",
-        SqlState::CHECK_VIOLATION,
+        tokio_postgres::error::SqlState::CHECK_VIOLATION,
     ),
     (
         "a sample's non_negative_integer below zero",
         "UPDATE samples SET non_negative_integer = -1",
-        SqlState::CHECK_VIOLATION,
+        tokio_postgres::error::SqlState::CHECK_VIOLATION,
     ),
     (
         "a sample's non_negative_bigint below zero",
         "UPDATE samples SET non_negative_bigint = -1",
-        SqlState::CHECK_VIOLATION,
+        tokio_postgres::error::SqlState::CHECK_VIOLATION,
     ),
     (
         "a sample's tautology false",
         "UPDATE samples SET tautology = FALSE",
-        SqlState::CHECK_VIOLATION,
+        tokio_postgres::error::SqlState::CHECK_VIOLATION,
     ),
     (
         "a sample's uuidv7 of version 4",
         "UPDATE samples SET uuidv7 = '0190a1b2-c3d4-4e5f-8a6b-7c8d9e0f1a2b'",
-        SqlState::CHECK_VIOLATION,
+        tokio_postgres::error::SqlState::CHECK_VIOLATION,
     ),
     (
         "a sample's uuidv7 of version 7 and Microsoft's variant",
         "UPDATE samples SET uuidv7 = '0190a1b2-c3d4-7e5f-ca6b-7c8d9e0f1a2b'",
-        SqlState::CHECK_VIOLATION,
+        tokio_postgres::error::SqlState::CHECK_VIOLATION,
     ),
     (
         "a sample whose id is written by hand",
@@ -129,12 +131,12 @@ const REFUSALS: &[(&str, &str, SqlState)] = &[
            1, 0, 0, 0, TRUE, '0190a1b2-c3d4-7e5f-8a6b-7c8d9e0f1a2b',
            decode(rpad('0001', 62, '0'), 'hex'), decode(repeat('02', 32), 'hex')
          )",
-        SqlState::GENERATED_ALWAYS,
+        tokio_postgres::error::SqlState::GENERATED_ALWAYS,
     ),
     (
         "a sample's public_id of version 4",
         "UPDATE samples SET public_id = '0190a1b2-c3d4-4e5f-8a6b-000000000001'",
-        SqlState::CHECK_VIOLATION,
+        tokio_postgres::error::SqlState::CHECK_VIOLATION,
     ),
     (
         "a second sample with the first's public_id",
@@ -147,7 +149,7 @@ const REFUSALS: &[(&str, &str, SqlState)] = &[
            1, 0, 0, 0, TRUE, '0190a1b2-c3d4-7e5f-8a6b-7c8d9e0f1a2b',
            decode(rpad('0001', 62, '0'), 'hex'), decode(repeat('02', 32), 'hex')
          )",
-        SqlState::UNIQUE_VIOLATION,
+        tokio_postgres::error::SqlState::UNIQUE_VIOLATION,
     ),
     (
         "a second sample with the first's secret_blind_index",
@@ -160,93 +162,105 @@ const REFUSALS: &[(&str, &str, SqlState)] = &[
            1, 0, 0, 0, TRUE, '0190a1b2-c3d4-7e5f-8a6b-7c8d9e0f1a2b',
            decode(rpad('0001', 62, '0'), 'hex'), decode(repeat('01', 32), 'hex')
          )",
-        SqlState::UNIQUE_VIOLATION,
+        tokio_postgres::error::SqlState::UNIQUE_VIOLATION,
     ),
     (
         "a sample whose public_id is of another millisecond than its created_at",
         "UPDATE samples SET created_at = created_at + INTERVAL '1 millisecond'",
-        SqlState::CHECK_VIOLATION,
+        tokio_postgres::error::SqlState::CHECK_VIOLATION,
     ),
     (
         "a cron run's outcome without finished_at",
         "UPDATE cron_runs SET outcome = 'success'",
-        SqlState::CHECK_VIOLATION,
+        tokio_postgres::error::SqlState::CHECK_VIOLATION,
     ),
     (
         "a cron run's finished_at without an outcome",
         "UPDATE cron_runs SET finished_at = started_at",
-        SqlState::CHECK_VIOLATION,
+        tokio_postgres::error::SqlState::CHECK_VIOLATION,
     ),
     (
         "a cron run's failure without an error",
         "UPDATE cron_runs SET finished_at = started_at, outcome = 'failure'",
-        SqlState::CHECK_VIOLATION,
+        tokio_postgres::error::SqlState::CHECK_VIOLATION,
     ),
     (
         "a cron run's error on a success",
         "UPDATE cron_runs SET finished_at = started_at, outcome = 'success', error = 'refused'",
-        SqlState::CHECK_VIOLATION,
+        tokio_postgres::error::SqlState::CHECK_VIOLATION,
     ),
     (
         "a cron run's error on an interruption",
         "UPDATE cron_runs SET finished_at = started_at, outcome = 'interrupted', error = 'refused'",
-        SqlState::CHECK_VIOLATION,
+        tokio_postgres::error::SqlState::CHECK_VIOLATION,
     ),
     (
         "a cron run's error on an abandonment",
         "UPDATE cron_runs SET finished_at = started_at, outcome = 'abandoned', error = 'refused'",
-        SqlState::CHECK_VIOLATION,
+        tokio_postgres::error::SqlState::CHECK_VIOLATION,
     ),
     (
         "a cron run's error while it is open",
         "UPDATE cron_runs SET error = 'refused'",
-        SqlState::CHECK_VIOLATION,
+        tokio_postgres::error::SqlState::CHECK_VIOLATION,
     ),
     (
         "a cron run's failure with an empty error",
         "UPDATE cron_runs SET finished_at = started_at, outcome = 'failure', error = ''",
-        SqlState::CHECK_VIOLATION,
+        tokio_postgres::error::SqlState::CHECK_VIOLATION,
     ),
     (
         "a cron run's error longer than 1024 bytes",
         "UPDATE cron_runs SET finished_at = started_at, outcome = 'failure',
            error = repeat('é', 513)",
-        SqlState::CHECK_VIOLATION,
+        tokio_postgres::error::SqlState::CHECK_VIOLATION,
     ),
     (
         "a second cron run of one id",
         "INSERT INTO cron_runs (id, key, interval_ms, slot, started_at, deadline)
          OVERRIDING SYSTEM VALUE
          SELECT id, 'another-cron', interval_ms, slot, started_at, deadline FROM cron_runs",
-        SqlState::UNIQUE_VIOLATION,
+        tokio_postgres::error::SqlState::UNIQUE_VIOLATION,
     ),
-    ("a cron's key in capitals", "UPDATE cron_runs SET key = 'A-Cron'", SqlState::CHECK_VIOLATION),
-    ("a cron's empty key", "UPDATE cron_runs SET key = ''", SqlState::CHECK_VIOLATION),
+    (
+        "a cron's key in capitals",
+        "UPDATE cron_runs SET key = 'A-Cron'",
+        tokio_postgres::error::SqlState::CHECK_VIOLATION,
+    ),
+    (
+        "a cron's empty key",
+        "UPDATE cron_runs SET key = ''",
+        tokio_postgres::error::SqlState::CHECK_VIOLATION,
+    ),
     (
         "a cron's key of words joined by another character",
         "UPDATE cron_runs SET key = 'a_cron'",
-        SqlState::CHECK_VIOLATION,
+        tokio_postgres::error::SqlState::CHECK_VIOLATION,
     ),
     (
         "a cron's key that ends in a dash",
         "UPDATE cron_runs SET key = 'a-'",
-        SqlState::CHECK_VIOLATION,
+        tokio_postgres::error::SqlState::CHECK_VIOLATION,
     ),
-    ("a cron's key of two dashes", "UPDATE cron_runs SET key = 'a--b'", SqlState::CHECK_VIOLATION),
+    (
+        "a cron's key of two dashes",
+        "UPDATE cron_runs SET key = 'a--b'",
+        tokio_postgres::error::SqlState::CHECK_VIOLATION,
+    ),
     (
         "a cron's key longer than 64 bytes",
         "UPDATE cron_runs SET key = repeat('a', 65)",
-        SqlState::CHECK_VIOLATION,
+        tokio_postgres::error::SqlState::CHECK_VIOLATION,
     ),
     (
         "a cron run that starts before its slot",
         "UPDATE cron_runs SET slot = started_at + INTERVAL '1 microsecond'",
-        SqlState::CHECK_VIOLATION,
+        tokio_postgres::error::SqlState::CHECK_VIOLATION,
     ),
     (
         "a cron run's interval of none",
         "UPDATE cron_runs SET interval_ms = 0",
-        SqlState::CHECK_VIOLATION,
+        tokio_postgres::error::SqlState::CHECK_VIOLATION,
     ),
     (
         "a cron run's interval past a week",
@@ -254,33 +268,33 @@ const REFUSALS: &[(&str, &str, SqlState)] = &[
            'another-cron', 604800001, TIMESTAMPTZ 'epoch', TIMESTAMPTZ 'epoch',
            TIMESTAMPTZ 'epoch' + INTERVAL '1 second'
          )",
-        SqlState::CHECK_VIOLATION,
+        tokio_postgres::error::SqlState::CHECK_VIOLATION,
     ),
     (
         "a cron run's slot that no interval of it starts",
         "UPDATE cron_runs SET slot = slot - INTERVAL '1 millisecond'",
-        SqlState::CHECK_VIOLATION,
+        tokio_postgres::error::SqlState::CHECK_VIOLATION,
     ),
     (
         "a cron run that starts past its slot's interval",
         "UPDATE cron_runs SET started_at = slot + INTERVAL '1 minute',
            deadline = slot + INTERVAL '2 minutes'",
-        SqlState::CHECK_VIOLATION,
+        tokio_postgres::error::SqlState::CHECK_VIOLATION,
     ),
     (
         "a cron run whose deadline is its start",
         "UPDATE cron_runs SET deadline = started_at",
-        SqlState::CHECK_VIOLATION,
+        tokio_postgres::error::SqlState::CHECK_VIOLATION,
     ),
     (
         "a cron run whose deadline is past a day after its start",
         "UPDATE cron_runs SET deadline = started_at + INTERVAL '24 hours 1 microsecond'",
-        SqlState::CHECK_VIOLATION,
+        tokio_postgres::error::SqlState::CHECK_VIOLATION,
     ),
     (
         "a cron run whose deadline never comes",
         "UPDATE cron_runs SET deadline = 'infinity'",
-        SqlState::CHECK_VIOLATION,
+        tokio_postgres::error::SqlState::CHECK_VIOLATION,
     ),
     (
         "a second open run of one cron",
@@ -288,7 +302,7 @@ const REFUSALS: &[(&str, &str, SqlState)] = &[
            'a-cron', 60000, '2026-11-08 12:01:00+00', '2026-11-08 12:01:01+00',
            '2026-11-08 12:02:01+00'
          )",
-        SqlState::UNIQUE_VIOLATION,
+        tokio_postgres::error::SqlState::UNIQUE_VIOLATION,
     ),
     (
         "a second run of one cron's slot",
@@ -297,131 +311,139 @@ const REFUSALS: &[(&str, &str, SqlState)] = &[
            'a-cron', 60000, '2026-11-08 12:00:00+00', '2026-11-08 12:00:02+00',
            '2026-11-08 12:01:02+00', '2026-11-08 12:00:03+00', 'success'
          )",
-        SqlState::UNIQUE_VIOLATION,
+        tokio_postgres::error::SqlState::UNIQUE_VIOLATION,
     ),
     (
         "a second row of key checks",
         "INSERT INTO key_checks (id, created_at, sensitive, regular, blind_index)
          SELECT TRUE, created_at, sensitive, regular, blind_index FROM key_checks",
-        SqlState::UNIQUE_VIOLATION,
+        tokio_postgres::error::SqlState::UNIQUE_VIOLATION,
     ),
-    ("a key checks' id false", "UPDATE key_checks SET id = FALSE", SqlState::CHECK_VIOLATION),
+    (
+        "a key checks' id false",
+        "UPDATE key_checks SET id = FALSE",
+        tokio_postgres::error::SqlState::CHECK_VIOLATION,
+    ),
     (
         "a key check of Sensitive of another class",
         "UPDATE key_checks SET sensitive = regular",
-        SqlState::CHECK_VIOLATION,
+        tokio_postgres::error::SqlState::CHECK_VIOLATION,
     ),
     (
         "a key check of Regular of another class",
         "UPDATE key_checks SET regular = sensitive",
-        SqlState::CHECK_VIOLATION,
+        tokio_postgres::error::SqlState::CHECK_VIOLATION,
     ),
     (
         "a key check in the clear",
         "UPDATE key_checks SET sensitive = convert_to('a key check, written by hand', 'UTF8')",
-        SqlState::CHECK_VIOLATION,
+        tokio_postgres::error::SqlState::CHECK_VIOLATION,
     ),
     (
         "a key check's tag of 31 bytes",
         "UPDATE key_checks SET blind_index = decode(repeat('01', 31), 'hex')",
-        SqlState::CHECK_VIOLATION,
+        tokio_postgres::error::SqlState::CHECK_VIOLATION,
     ),
     (
         "a message's address in capitals",
         "UPDATE outbox SET address = 'A-Message'",
-        SqlState::CHECK_VIOLATION,
+        tokio_postgres::error::SqlState::CHECK_VIOLATION,
     ),
-    ("a message's empty address", "UPDATE outbox SET address = ''", SqlState::CHECK_VIOLATION),
+    (
+        "a message's empty address",
+        "UPDATE outbox SET address = ''",
+        tokio_postgres::error::SqlState::CHECK_VIOLATION,
+    ),
     (
         "a message's address of words joined by another character",
         "UPDATE outbox SET address = 'a.message'",
-        SqlState::CHECK_VIOLATION,
+        tokio_postgres::error::SqlState::CHECK_VIOLATION,
     ),
     (
         "a message's address longer than 64 bytes",
         "UPDATE outbox SET address = repeat('a', 65)",
-        SqlState::CHECK_VIOLATION,
+        tokio_postgres::error::SqlState::CHECK_VIOLATION,
     ),
     (
         "a message's id that the code gives",
         "INSERT INTO outbox (id, address, payload, created_at, attempts, available_at)
          SELECT id + 1, address, payload, created_at, attempts, available_at FROM outbox",
-        SqlState::GENERATED_ALWAYS,
+        tokio_postgres::error::SqlState::GENERATED_ALWAYS,
     ),
     (
         "a message's id that an update gives",
         "UPDATE outbox SET id = id + 1",
-        SqlState::GENERATED_ALWAYS,
+        tokio_postgres::error::SqlState::GENERATED_ALWAYS,
     ),
     (
         "a row of outbox with no id",
         "INSERT INTO outbox (id, address, payload, created_at, attempts, available_at)
          OVERRIDING SYSTEM VALUE
          SELECT NULL, address, payload, created_at, attempts, available_at FROM outbox",
-        SqlState::NOT_NULL_VIOLATION,
+        tokio_postgres::error::SqlState::NOT_NULL_VIOLATION,
     ),
     (
         "a second message of one id",
         "INSERT INTO outbox (id, address, payload, created_at, attempts, available_at)
          OVERRIDING SYSTEM VALUE
          SELECT id, address, payload, created_at, attempts, available_at FROM outbox",
-        SqlState::UNIQUE_VIOLATION,
+        tokio_postgres::error::SqlState::UNIQUE_VIOLATION,
     ),
     (
         "a message's attempts below zero",
         "UPDATE outbox SET attempts = -1",
-        SqlState::CHECK_VIOLATION,
+        tokio_postgres::error::SqlState::CHECK_VIOLATION,
     ),
     (
         "a message's claim of version 4",
         "UPDATE outbox SET attempts = 1, claim = '0190a1b2-c3d4-4e5f-8a6b-7c8d9e0f1a2b'",
-        SqlState::CHECK_VIOLATION,
+        tokio_postgres::error::SqlState::CHECK_VIOLATION,
     ),
     (
         "a message's empty error",
         "UPDATE outbox SET attempts = 1, last_error = ''",
-        SqlState::CHECK_VIOLATION,
+        tokio_postgres::error::SqlState::CHECK_VIOLATION,
     ),
     (
         "a message's error longer than 1024 bytes",
         "UPDATE outbox SET attempts = 1, last_error = repeat('x', 1025)",
-        SqlState::CHECK_VIOLATION,
+        tokio_postgres::error::SqlState::CHECK_VIOLATION,
     ),
     (
         "a message claimed and never tried",
         "UPDATE outbox SET claim = '0190a1b2-c3d4-7e5f-8a6b-7c8d9e0f1a2b'",
-        SqlState::CHECK_VIOLATION,
+        tokio_postgres::error::SqlState::CHECK_VIOLATION,
     ),
     (
         "a message never tried with an error",
         "UPDATE outbox SET last_error = 'refused'",
-        SqlState::CHECK_VIOLATION,
+        tokio_postgres::error::SqlState::CHECK_VIOLATION,
     ),
     (
         "a message tried and put back with no error",
         "UPDATE outbox SET attempts = 1",
-        SqlState::CHECK_VIOLATION,
+        tokio_postgres::error::SqlState::CHECK_VIOLATION,
     ),
     (
         "a dead message never tried",
         "UPDATE outbox SET dead_at = created_at, last_error = 'refused'",
-        SqlState::CHECK_VIOLATION,
+        tokio_postgres::error::SqlState::CHECK_VIOLATION,
     ),
     (
         "a dead message with no error",
         "UPDATE outbox SET attempts = 1, dead_at = created_at",
-        SqlState::CHECK_VIOLATION,
+        tokio_postgres::error::SqlState::CHECK_VIOLATION,
     ),
     (
         "a dead message that a claim holds",
         "UPDATE outbox SET attempts = 1, dead_at = created_at, last_error = 'refused',
            claim = '0190a1b2-c3d4-7e5f-8a6b-7c8d9e0f1a2b'",
-        SqlState::CHECK_VIOLATION,
+        tokio_postgres::error::SqlState::CHECK_VIOLATION,
     ),
 ];
 
-fn past_the_last_try() -> impl Iterator<Item = (String, String, SqlState)> {
-    let past = TRIES_MAX + 1;
+fn past_the_last_try() -> impl Iterator<Item = (String, String, tokio_postgres::error::SqlState)> {
+    let past = database::queries::outbox::TRIES_MAX + 1;
     [
         (
             "a message's attempts past its tries",
@@ -429,11 +451,16 @@ fn past_the_last_try() -> impl Iterator<Item = (String, String, SqlState)> {
         ),
         (
             "a message put back after its last try",
-            format!("UPDATE outbox SET attempts = {TRIES_MAX}, last_error = 'refused'"),
+            format!(
+                "UPDATE outbox SET attempts = {}, last_error = 'refused'",
+                database::queries::outbox::TRIES_MAX,
+            ),
         ),
     ]
     .into_iter()
-    .map(|(label, statement)| (label.to_owned(), statement, SqlState::CHECK_VIOLATION))
+    .map(|(label, statement)| {
+        (label.to_owned(), statement, tokio_postgres::error::SqlState::CHECK_VIOLATION)
+    })
 }
 
 const NOT_NULL_COLUMNS: &[(&str, &str)] = &[
@@ -467,9 +494,11 @@ const NOT_NULL_COLUMNS: &[(&str, &str)] = &[
     ("outbox", "available_at"),
 ];
 
-async fn setup() -> Result<(TestDatabase, Client), tokio_postgres::Error> {
+async fn setup()
+-> Result<(database::testing::TestDatabase, tokio_postgres::Client), tokio_postgres::Error> {
     let test_database = database::testing::test_database().await;
-    let (client, connection) = tokio_postgres::connect(test_database.url(), NoTls).await?;
+    let (client, connection) =
+        tokio_postgres::connect(test_database.url(), tokio_postgres::NoTls).await?;
     tokio::spawn(connection);
     client.batch_execute(FIXTURES).await?;
     Ok((test_database, client))
@@ -486,7 +515,11 @@ async fn refuses_each_statement_that_breaks_a_rule() {
 
     let nulls = NOT_NULL_COLUMNS.iter().map(|(table, column)| {
         let label = format!("a row of {table} with no {column}");
-        (label, format!("UPDATE {table} SET {column} = NULL"), SqlState::NOT_NULL_VIOLATION)
+        (
+            label,
+            format!("UPDATE {table} SET {column} = NULL"),
+            tokio_postgres::error::SqlState::NOT_NULL_VIOLATION,
+        )
     });
     let listed = REFUSALS.iter().map(|(label, statement, expected)| {
         ((*label).to_owned(), (*statement).to_owned(), expected.clone())
@@ -504,42 +537,42 @@ async fn refuses_each_statement_that_breaks_a_rule() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
-const CHANGES: &[(&str, &str, Option<SqlState>)] = &[
+const CHANGES: &[(&str, &str, Option<tokio_postgres::error::SqlState>)] = &[
     (
         "a value of a sample that isn't archived",
         "UPDATE samples SET non_empty_text = 'b'",
-        Some(SqlState::CHECK_VIOLATION),
+        Some(tokio_postgres::error::SqlState::CHECK_VIOLATION),
     ),
     (
         "a sample's public_id",
         "UPDATE samples SET public_id = '01a1bb07-9a00-7e5f-8a6b-000000000009'",
-        Some(SqlState::CHECK_VIOLATION),
+        Some(tokio_postgres::error::SqlState::CHECK_VIOLATION),
     ),
     (
         "an update that leaves a sample as it was",
         "UPDATE samples SET created_at = created_at",
-        Some(SqlState::CHECK_VIOLATION),
+        Some(tokio_postgres::error::SqlState::CHECK_VIOLATION),
     ),
     (
         "an archive that changes a value too",
         "UPDATE samples SET archived_at = created_at, non_empty_text = 'b'",
-        Some(SqlState::CHECK_VIOLATION),
+        Some(tokio_postgres::error::SqlState::CHECK_VIOLATION),
     ),
     ("the archive", "UPDATE samples SET archived_at = created_at", None),
     (
         "an archived sample unarchived",
         "UPDATE samples SET archived_at = NULL",
-        Some(SqlState::CHECK_VIOLATION),
+        Some(tokio_postgres::error::SqlState::CHECK_VIOLATION),
     ),
     (
         "an archived sample's time moved",
         "UPDATE samples SET archived_at = archived_at + INTERVAL '1 second'",
-        Some(SqlState::CHECK_VIOLATION),
+        Some(tokio_postgres::error::SqlState::CHECK_VIOLATION),
     ),
     (
         "a value of an archived sample",
         "UPDATE samples SET non_empty_text = 'b'",
-        Some(SqlState::CHECK_VIOLATION),
+        Some(tokio_postgres::error::SqlState::CHECK_VIOLATION),
     ),
 ];
 
@@ -564,22 +597,22 @@ async fn a_sample_changes_only_when_it_is_archived_once() {
     assert_eq!((row.get::<_, bool>(0), row.get::<_, String>(1)), (true, "a".to_owned()));
 }
 
-const RUN_CHANGES: &[(&str, &str, Option<SqlState>)] = &[
+const RUN_CHANGES: &[(&str, &str, Option<tokio_postgres::error::SqlState>)] = &[
     (
         "a value of an open run",
         "UPDATE cron_runs SET deadline = deadline + INTERVAL '1 second'",
-        Some(SqlState::CHECK_VIOLATION),
+        Some(tokio_postgres::error::SqlState::CHECK_VIOLATION),
     ),
     (
         "an update that leaves an open run as it was",
         "UPDATE cron_runs SET deadline = deadline",
-        Some(SqlState::CHECK_VIOLATION),
+        Some(tokio_postgres::error::SqlState::CHECK_VIOLATION),
     ),
     (
         "a finish that changes a value too",
         "UPDATE cron_runs SET finished_at = started_at, outcome = 'success',
            deadline = deadline + INTERVAL '1 second'",
-        Some(SqlState::CHECK_VIOLATION),
+        Some(tokio_postgres::error::SqlState::CHECK_VIOLATION),
     ),
     (
         "the finish",
@@ -589,22 +622,22 @@ const RUN_CHANGES: &[(&str, &str, Option<SqlState>)] = &[
     (
         "a finished run reopened",
         "UPDATE cron_runs SET finished_at = NULL, outcome = NULL, error = NULL",
-        Some(SqlState::CHECK_VIOLATION),
+        Some(tokio_postgres::error::SqlState::CHECK_VIOLATION),
     ),
     (
         "a finished run finished again",
         "UPDATE cron_runs SET outcome = 'success', error = NULL",
-        Some(SqlState::CHECK_VIOLATION),
+        Some(tokio_postgres::error::SqlState::CHECK_VIOLATION),
     ),
     (
         "a finished run's time moved",
         "UPDATE cron_runs SET finished_at = finished_at + INTERVAL '1 second'",
-        Some(SqlState::CHECK_VIOLATION),
+        Some(tokio_postgres::error::SqlState::CHECK_VIOLATION),
     ),
     (
         "a finished run's key",
         "UPDATE cron_runs SET key = 'another-cron'",
-        Some(SqlState::CHECK_VIOLATION),
+        Some(tokio_postgres::error::SqlState::CHECK_VIOLATION),
     ),
 ];
 
@@ -630,9 +663,17 @@ async fn a_cron_run_changes_only_when_it_finishes_once() {
     assert_eq!(read, (true, "failure".to_owned(), "refused".to_owned()));
 }
 
-const RUN_DELETES: &[(&str, &str, Option<SqlState>)] = &[
-    ("an open run deleted", "DELETE FROM cron_runs", Some(SqlState::CHECK_VIOLATION)),
-    ("a table with an open run truncated", "TRUNCATE cron_runs", Some(SqlState::CHECK_VIOLATION)),
+const RUN_DELETES: &[(&str, &str, Option<tokio_postgres::error::SqlState>)] = &[
+    (
+        "an open run deleted",
+        "DELETE FROM cron_runs",
+        Some(tokio_postgres::error::SqlState::CHECK_VIOLATION),
+    ),
+    (
+        "a table with an open run truncated",
+        "TRUNCATE cron_runs",
+        Some(tokio_postgres::error::SqlState::CHECK_VIOLATION),
+    ),
     (
         "the finish, as abandoned, as a person would close one that looks stuck",
         "UPDATE cron_runs SET finished_at = started_at, outcome = 'abandoned'",
@@ -671,32 +712,36 @@ async fn a_cron_run_is_deleted_only_once_it_has_finished() {
     assert_eq!(count.get::<_, i64>(0), 0);
 }
 
-const MESSAGE_CHANGES: &[(&str, &str, Option<SqlState>)] = &[
+const MESSAGE_CHANGES: &[(&str, &str, Option<tokio_postgres::error::SqlState>)] = &[
     (
         "a message's payload",
         "UPDATE outbox SET payload = '{\"n\": 2}'",
-        Some(SqlState::CHECK_VIOLATION),
+        Some(tokio_postgres::error::SqlState::CHECK_VIOLATION),
     ),
     (
         "a message's address",
         "UPDATE outbox SET address = 'another-message'",
-        Some(SqlState::CHECK_VIOLATION),
+        Some(tokio_postgres::error::SqlState::CHECK_VIOLATION),
     ),
     (
         "a message's time",
         "UPDATE outbox SET created_at = created_at + INTERVAL '1 second'",
-        Some(SqlState::CHECK_VIOLATION),
+        Some(tokio_postgres::error::SqlState::CHECK_VIOLATION),
     ),
-    ("a message's id", "UPDATE outbox SET id = DEFAULT", Some(SqlState::CHECK_VIOLATION)),
+    (
+        "a message's id",
+        "UPDATE outbox SET id = DEFAULT",
+        Some(tokio_postgres::error::SqlState::CHECK_VIOLATION),
+    ),
     (
         "a try that no claim counts",
         "UPDATE outbox SET attempts = 1, last_error = 'refused'",
-        Some(SqlState::CHECK_VIOLATION),
+        Some(tokio_postgres::error::SqlState::CHECK_VIOLATION),
     ),
     (
         "a claim that counts two tries",
         "UPDATE outbox SET attempts = 2, claim = '0190a1b2-c3d4-7e5f-8a6b-7c8d9e0f1a2b'",
-        Some(SqlState::CHECK_VIOLATION),
+        Some(tokio_postgres::error::SqlState::CHECK_VIOLATION),
     ),
     (
         "a claim",
@@ -707,30 +752,30 @@ const MESSAGE_CHANGES: &[(&str, &str, Option<SqlState>)] = &[
     (
         "a new claim that counts no try",
         "UPDATE outbox SET claim = '0190a1b2-c3d4-7e5f-8a6b-7c8d9e0f1a2c'",
-        Some(SqlState::CHECK_VIOLATION),
+        Some(tokio_postgres::error::SqlState::CHECK_VIOLATION),
     ),
     (
         "a claim that takes a try back",
         "UPDATE outbox SET attempts = 0, claim = NULL",
-        Some(SqlState::CHECK_VIOLATION),
+        Some(tokio_postgres::error::SqlState::CHECK_VIOLATION),
     ),
     ("a put back", "UPDATE outbox SET claim = NULL, last_error = 'refused'", None),
     ("a death", "UPDATE outbox SET dead_at = created_at", None),
     (
         "a dead message put back",
         "UPDATE outbox SET dead_at = NULL",
-        Some(SqlState::CHECK_VIOLATION),
+        Some(tokio_postgres::error::SqlState::CHECK_VIOLATION),
     ),
     (
         "a dead message's error",
         "UPDATE outbox SET last_error = 'another'",
-        Some(SqlState::CHECK_VIOLATION),
+        Some(tokio_postgres::error::SqlState::CHECK_VIOLATION),
     ),
     (
         "a dead message claimed",
         "UPDATE outbox SET attempts = 2, dead_at = NULL,
            claim = '0190a1b2-c3d4-7e5f-8a6b-7c8d9e0f1a2c'",
-        Some(SqlState::CHECK_VIOLATION),
+        Some(tokio_postgres::error::SqlState::CHECK_VIOLATION),
     ),
 ];
 
@@ -765,13 +810,16 @@ async fn a_cron_run_s_outcome_that_its_state_has_no_case_for_is_refused() {
     let finish = "UPDATE cron_runs SET finished_at = started_at, outcome = 'skipped'";
     let refused = client.batch_execute(finish).await.unwrap_err();
     let refused = refused.as_db_error().map(|error| (error.code(), error.constraint()));
-    assert_eq!(refused, Some((&SqlState::CHECK_VIOLATION, Some("cron_runs_state"))));
+    assert_eq!(
+        refused,
+        Some((&tokio_postgres::error::SqlState::CHECK_VIOLATION, Some("cron_runs_state")))
+    );
 }
 
 #[tokio::test]
 async fn an_interrupted_run_finishes_within_overdue_after_of_its_deadline() {
     let (_test_database, client) = setup().await.unwrap();
-    let margin = OVERDUE_AFTER.as_micros();
+    let margin = database::queries::cron_runs::OVERDUE_AFTER.as_micros();
     let interrupt = |microseconds: u128| {
         format!(
             "UPDATE cron_runs SET outcome = 'interrupted',
@@ -781,7 +829,10 @@ async fn an_interrupted_run_finishes_within_overdue_after_of_its_deadline() {
 
     let refused = client.batch_execute(&interrupt(margin + 1)).await.unwrap_err();
     let refused = refused.as_db_error().map(|error| (error.code(), error.constraint()));
-    assert_eq!(refused, Some((&SqlState::CHECK_VIOLATION, Some("cron_runs_state"))));
+    assert_eq!(
+        refused,
+        Some((&tokio_postgres::error::SqlState::CHECK_VIOLATION, Some("cron_runs_state")))
+    );
     client.batch_execute(&interrupt(margin)).await.unwrap();
 }
 
@@ -800,7 +851,9 @@ async fn the_key_checks_are_written_once() {
         let ran = client.batch_execute(statement).await;
         let refused_by = ran.as_ref().err().and_then(|error| error.as_db_error());
         let refused_by = refused_by.map(|error| (error.code(), error.constraint()));
-        if refused_by != Some((&SqlState::CHECK_VIOLATION, Some("key_checks_fixed"))) {
+        if refused_by
+            != Some((&tokio_postgres::error::SqlState::CHECK_VIOLATION, Some("key_checks_fixed")))
+        {
             wrong.push(format!("{label}: {ran:?}"));
         }
     }

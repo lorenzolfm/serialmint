@@ -1,24 +1,3 @@
-use std::{
-    collections::{HashMap, VecDeque, hash_map::Entry},
-    convert::Infallible,
-    fmt,
-    hash::Hash,
-    num::NonZeroUsize,
-    pin::Pin,
-    sync::{Arc, Mutex, MutexGuard, PoisonError},
-    time::Duration,
-};
-
-use database::{
-    Database, ReadConnection,
-    listen::{Channel, Ended, Listener},
-};
-use stop::{Guard, Stop};
-use tokio::{
-    sync::{OwnedSemaphorePermit, Semaphore, watch},
-    time::{Instant, sleep_until, timeout},
-};
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Topic(&'static str);
 
@@ -83,41 +62,41 @@ enum Slot<V> {
 pub trait Watch: Send + Sync + 'static {
     const TOPIC: Topic;
 
-    type Key: Clone + Eq + Hash + fmt::Debug + Send + Sync + 'static;
+    type Key: Clone + Eq + std::hash::Hash + std::fmt::Debug + Send + Sync + 'static;
 
     type Value: Clone + Send + Sync + 'static;
 
     fn key(text: &str) -> Option<Self::Key>;
 
     fn read(
-        connection: &mut ReadConnection<'_>,
+        connection: &mut database::ReadConnection<'_>,
         keys: &[Self::Key],
     ) -> impl Future<Output = Result<Values<Self>, database::Error>> + Send;
 
     fn is_last(value: &Self::Value) -> bool;
 }
 
-pub const STREAMS_MAX: NonZeroUsize = NonZeroUsize::new(1024).unwrap();
+pub const STREAMS_MAX: std::num::NonZeroUsize = std::num::NonZeroUsize::new(1024).unwrap();
 
-pub const IDLE_MAX: Duration = Duration::from_mins(10);
+pub const IDLE_MAX: std::time::Duration = std::time::Duration::from_mins(10);
 
 pub const READ_KEYS_MAX: usize = 100;
 
-const RETRY_AFTER: Duration = Duration::from_secs(5);
+const RETRY_AFTER: std::time::Duration = std::time::Duration::from_secs(5);
 
-const LISTEN_WAIT_MAX: Duration = Duration::from_secs(5);
+const LISTEN_WAIT_MAX: std::time::Duration = std::time::Duration::from_secs(5);
 
 struct Bounds {
-    stop: Stop,
-    streams: Arc<Semaphore>,
-    streams_max: NonZeroUsize,
-    idle_max: Duration,
+    stop: stop::Stop,
+    streams: std::sync::Arc<tokio::sync::Semaphore>,
+    streams_max: std::num::NonZeroUsize,
+    idle_max: std::time::Duration,
 }
 
 pub struct Watches {
-    hubs: Vec<Arc<dyn Fanout>>,
-    bounds: Arc<Bounds>,
-    _guard: Guard,
+    hubs: Vec<std::sync::Arc<dyn Fanout>>,
+    bounds: std::sync::Arc<Bounds>,
+    _guard: stop::Guard,
 }
 
 impl Watches {
@@ -131,20 +110,26 @@ impl Watches {
     }
 
     #[must_use]
-    pub fn bounded(streams_max: NonZeroUsize, idle_max: Duration) -> Self {
+    pub fn bounded(streams_max: std::num::NonZeroUsize, idle_max: std::time::Duration) -> Self {
         assert!(!idle_max.is_zero(), "a watch idle for no time would end at once");
         let (stop, guard) = stop::new();
-        let streams = Arc::new(Semaphore::new(streams_max.get()));
-        let bounds = Arc::new(Bounds { stop, streams, streams_max, idle_max });
+        let streams = std::sync::Arc::new(tokio::sync::Semaphore::new(streams_max.get()));
+        let bounds = std::sync::Arc::new(Bounds { stop, streams, streams_max, idle_max });
         Self { hubs: Vec::new(), bounds, _guard: guard }
     }
 
     pub fn hub<W: Watch>(&mut self) -> Hub<W> {
         let topic = W::TOPIC;
         assert!(self.hubs.iter().all(|hub| hub.topic() != topic), "{topic:?}: a hub already");
-        let held = Mutex::new(Held { keys: HashMap::new(), changed: VecDeque::new() });
-        let hub = Arc::new(HubState::<W> { held, bounds: Arc::clone(&self.bounds) });
-        let fanout: Arc<dyn Fanout> = hub.clone();
+        let held = std::sync::Mutex::new(Held {
+            keys: std::collections::HashMap::new(),
+            changed: std::collections::VecDeque::new(),
+        });
+        let hub = std::sync::Arc::new(HubState::<W> {
+            held,
+            bounds: std::sync::Arc::clone(&self.bounds),
+        });
+        let fanout: std::sync::Arc<dyn Fanout> = hub.clone();
         self.hubs.push(fanout);
         Hub(hub)
     }
@@ -164,11 +149,11 @@ impl Watches {
     }
 }
 
-pub struct Hub<W: Watch>(Arc<HubState<W>>);
+pub struct Hub<W: Watch>(std::sync::Arc<HubState<W>>);
 
 impl<W: Watch> Clone for Hub<W> {
     fn clone(&self) -> Self {
-        Self(Arc::clone(&self.0))
+        Self(std::sync::Arc::clone(&self.0))
     }
 }
 
@@ -187,14 +172,14 @@ pub enum Opened<W: Watch> {
 impl<W: Watch> Hub<W> {
     pub async fn open(
         &self,
-        database: &Database,
+        database: &database::Database,
         key: W::Key,
     ) -> Result<Opened<W>, database::Error> {
         let bounds = &self.0.bounds;
         if bounds.stop.is_closed() {
             return Ok(Opened::Refused(Refused::Stopping));
         }
-        let Ok(permit) = Arc::clone(&bounds.streams).try_acquire_owned() else {
+        let Ok(permit) = std::sync::Arc::clone(&bounds.streams).try_acquire_owned() else {
             return Ok(Opened::Refused(Refused::Full));
         };
         let mut subscription = self.subscribe(key.clone(), permit);
@@ -223,12 +208,14 @@ impl<W: Watch> Hub<W> {
         Ok(Opened::Watching { first: first.value, watcher: Watcher { subscription, sent } })
     }
 
-    fn subscribe(&self, key: W::Key, permit: OwnedSemaphorePermit) -> Subscription<W> {
+    fn subscribe(&self, key: W::Key, permit: tokio::sync::OwnedSemaphorePermit) -> Subscription<W> {
         let mut held = self.0.lock();
         let receiver = match held.keys.entry(key.clone()) {
-            Entry::Occupied(occupied) => occupied.get().sender.subscribe(),
-            Entry::Vacant(vacant) => {
-                let (sender, receiver) = watch::channel(Slot::Unread);
+            std::collections::hash_map::Entry::Occupied(occupied) => {
+                occupied.get().sender.subscribe()
+            },
+            std::collections::hash_map::Entry::Vacant(vacant) => {
+                let (sender, receiver) = tokio::sync::watch::channel(Slot::Unread);
                 vacant.insert(KeyState { sender, changed: false });
                 receiver
             },
@@ -237,11 +224,16 @@ impl<W: Watch> Hub<W> {
         let streams_max = self.0.bounds.streams_max.get();
         assert!(keys <= streams_max, "{keys} keys, past the {streams_max} watchers that hold them");
         drop(held);
-        Subscription { hub: Arc::clone(&self.0), key, receiver: Some(receiver), _permit: permit }
+        Subscription {
+            hub: std::sync::Arc::clone(&self.0),
+            key,
+            receiver: Some(receiver),
+            _permit: permit,
+        }
     }
 }
 
-fn offer<V>(sender: &watch::Sender<Slot<V>>, found: Option<Versioned<V>>) {
+fn offer<V>(sender: &tokio::sync::watch::Sender<Slot<V>>, found: Option<Versioned<V>>) {
     let version = found.as_ref().map(|found| found.version);
     sender.send_if_modified(|held| {
         let newer = match (&*held, &found) {
@@ -263,18 +255,18 @@ fn offer<V>(sender: &watch::Sender<Slot<V>>, found: Option<Versioned<V>>) {
 }
 
 struct KeyState<V> {
-    sender: watch::Sender<Slot<V>>,
+    sender: tokio::sync::watch::Sender<Slot<V>>,
     changed: bool,
 }
 
 struct HubState<W: Watch> {
-    held: Mutex<Held<W>>,
-    bounds: Arc<Bounds>,
+    held: std::sync::Mutex<Held<W>>,
+    bounds: std::sync::Arc<Bounds>,
 }
 
 struct Held<W: Watch> {
-    keys: HashMap<W::Key, KeyState<W::Value>>,
-    changed: VecDeque<W::Key>,
+    keys: std::collections::HashMap<W::Key, KeyState<W::Value>>,
+    changed: std::collections::VecDeque<W::Key>,
 }
 
 impl<W: Watch> Held<W> {
@@ -329,11 +321,11 @@ impl<W: Watch> Held<W> {
 }
 
 impl<W: Watch> HubState<W> {
-    fn lock(&self) -> MutexGuard<'_, Held<W>> {
-        self.held.lock().unwrap_or_else(PoisonError::into_inner)
+    fn lock(&self) -> std::sync::MutexGuard<'_, Held<W>> {
+        self.held.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    async fn read_batch(&self, database: &Database) -> Result<(), database::Error> {
+    async fn read_batch(&self, database: &database::Database) -> Result<(), database::Error> {
         let changed = self.lock().take();
         if changed.is_empty() {
             return Ok(());
@@ -377,8 +369,8 @@ trait Fanout: Send + Sync {
 
     fn read_changed<'hub>(
         &'hub self,
-        database: &'hub Database,
-    ) -> Pin<Box<dyn Future<Output = Result<(), database::Error>> + Send + 'hub>>;
+        database: &'hub database::Database,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Result<(), database::Error>> + Send + 'hub>>;
 }
 
 impl<W: Watch> Fanout for HubState<W> {
@@ -407,21 +399,21 @@ impl<W: Watch> Fanout for HubState<W> {
 
     fn read_changed<'hub>(
         &'hub self,
-        database: &'hub Database,
-    ) -> Pin<Box<dyn Future<Output = Result<(), database::Error>> + Send + 'hub>> {
+        database: &'hub database::Database,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Result<(), database::Error>> + Send + 'hub>> {
         Box::pin(self.read_batch(database))
     }
 }
 
 struct Subscription<W: Watch> {
-    hub: Arc<HubState<W>>,
+    hub: std::sync::Arc<HubState<W>>,
     key: W::Key,
-    receiver: Option<watch::Receiver<Slot<W::Value>>>,
-    _permit: OwnedSemaphorePermit,
+    receiver: Option<tokio::sync::watch::Receiver<Slot<W::Value>>>,
+    _permit: tokio::sync::OwnedSemaphorePermit,
 }
 
 impl<W: Watch> Subscription<W> {
-    fn receiver(&mut self) -> &mut watch::Receiver<Slot<W::Value>> {
+    fn receiver(&mut self) -> &mut tokio::sync::watch::Receiver<Slot<W::Value>> {
         self.receiver.as_mut().unwrap_or_else(|| unreachable!("held to drop"))
     }
 }
@@ -441,16 +433,19 @@ impl<W: Watch> Drop for Subscription<W> {
 
 #[derive(Clone, Copy, Debug)]
 enum Sent {
-    Upto { version: Version, idle_until: Instant },
+    Upto { version: Version, idle_until: tokio::time::Instant },
     Last,
 }
 
 impl Sent {
-    fn of<W: Watch>(versioned: &Versioned<W::Value>, idle_max: Duration) -> Self {
+    fn of<W: Watch>(versioned: &Versioned<W::Value>, idle_max: std::time::Duration) -> Self {
         if W::is_last(&versioned.value) {
             return Self::Last;
         }
-        Self::Upto { version: versioned.version, idle_until: Instant::now() + idle_max }
+        Self::Upto {
+            version: versioned.version,
+            idle_until: tokio::time::Instant::now() + idle_max,
+        }
     }
 }
 
@@ -494,7 +489,7 @@ impl<W: Watch> Watcher<W> {
             tokio::select! {
                 biased;
                 () = stop.closed() => return Err(End::Stopped),
-                () = sleep_until(idle_until) => return Err(End::Idle),
+                () = tokio::time::sleep_until(idle_until) => return Err(End::Idle),
                 changed = receiver.changed() => {
                     changed.unwrap_or_else(|_| unreachable!("a sender outlives its watchers"));
                     woken = true;
@@ -504,8 +499,12 @@ impl<W: Watch> Watcher<W> {
     }
 }
 
-pub async fn run(watches: Watches, database: Database, stop: Stop) -> Result<(), stop::Error> {
-    let session = Session::Paused { until: Instant::now() };
+pub async fn run(
+    watches: Watches,
+    database: database::Database,
+    stop: stop::Stop,
+) -> Result<(), stop::Error> {
+    let session = Session::Paused { until: tokio::time::Instant::now() };
     let mut listening = Listening { watches, database, session };
     listening.keep(&stop).await;
     Ok(())
@@ -513,7 +512,7 @@ pub async fn run(watches: Watches, database: Database, stop: Stop) -> Result<(),
 
 struct Listening {
     watches: Watches,
-    database: Database,
+    database: database::Database,
     session: Session,
 }
 
@@ -522,8 +521,8 @@ struct Listening {
     reason = "one for the process, so what a paused one leaves unused is held once, and not boxed"
 )]
 enum Session {
-    Listening(Listener),
-    Paused { until: Instant },
+    Listening(database::listen::Listener),
+    Paused { until: tokio::time::Instant },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -534,8 +533,8 @@ enum Read {
 }
 
 impl Listening {
-    async fn keep(&mut self, stop: &Stop) {
-        let mut read_at = Instant::now();
+    async fn keep(&mut self, stop: &stop::Stop) {
+        let mut read_at = tokio::time::Instant::now();
         loop {
             if stop.is_closed() {
                 return;
@@ -546,10 +545,10 @@ impl Listening {
             }
             let mut wake = None;
             if self.watches.hubs.iter().any(|hub| hub.has_changed()) {
-                if read_at <= Instant::now() {
+                if read_at <= tokio::time::Instant::now() {
                     match self.read(stop).await {
                         Read::Succeeded => {},
-                        Read::Failed => read_at = Instant::now() + RETRY_AFTER,
+                        Read::Failed => read_at = tokio::time::Instant::now() + RETRY_AFTER,
                         Read::Stopped => return,
                     }
                     continue;
@@ -557,23 +556,26 @@ impl Listening {
                 wake = Some(read_at);
             }
             if let Session::Paused { until } = self.session {
-                wake = Some(wake.map_or(until, |wake: Instant| wake.min(until)));
+                wake = Some(wake.map_or(until, |wake: tokio::time::Instant| wake.min(until)));
             }
             self.wait(stop, wake).await;
         }
     }
 
-    async fn listen(&mut self, stop: &Stop) {
+    async fn listen(&mut self, stop: &stop::Stop) {
         let Session::Paused { until } = self.session else {
             return;
         };
-        if !pause_ended(until, Instant::now()) {
+        if !pause_ended(until, tokio::time::Instant::now()) {
             return;
         }
         let made = tokio::select! {
             biased;
             () = stop.closed() => return,
-            made = timeout(LISTEN_WAIT_MAX, self.database.listen(Channel::Watch)) => made,
+            made = tokio::time::timeout(
+                LISTEN_WAIT_MAX,
+                self.database.listen(database::listen::Channel::Watch),
+            ) => made,
         };
         let error = match made {
             Ok(Ok(listener)) => {
@@ -587,10 +589,10 @@ impl Listening {
             Err(_elapsed) => format!("no session within {LISTEN_WAIT_MAX:?}"),
         };
         tracing::warn!(error, "the watches' listener isn't listening, and tries again");
-        self.session = Session::Paused { until: Instant::now() + RETRY_AFTER };
+        self.session = Session::Paused { until: tokio::time::Instant::now() + RETRY_AFTER };
     }
 
-    async fn read(&mut self, stop: &Stop) -> Read {
+    async fn read(&mut self, stop: &stop::Stop) -> Read {
         let mut ended = None;
         let Self { watches, database, session } = self;
         let read = {
@@ -608,7 +610,7 @@ impl Listening {
                 if let Session::Listening(listener) = session {
                     ended = Some(hear(listener, watches).await);
                 }
-                std::future::pending::<Infallible>().await
+                std::future::pending::<std::convert::Infallible>().await
             };
             tokio::select! {
                 biased;
@@ -623,7 +625,7 @@ impl Listening {
         read
     }
 
-    async fn wait(&mut self, stop: &Stop, wake: Option<Instant>) {
+    async fn wait(&mut self, stop: &stop::Stop, wake: Option<tokio::time::Instant>) {
         let next = async {
             match &mut self.session {
                 Session::Listening(listener) => listener.next().await,
@@ -632,7 +634,7 @@ impl Listening {
         };
         let woken = async {
             match wake {
-                Some(wake) => sleep_until(wake).await,
+                Some(wake) => tokio::time::sleep_until(wake).await,
                 None => std::future::pending().await,
             }
         };
@@ -657,17 +659,20 @@ impl Listening {
         }
     }
 
-    fn listen_again(&mut self, ended: &Ended) {
-        self.session = Session::Paused { until: Instant::now() };
+    fn listen_again(&mut self, ended: &database::listen::Ended) {
+        self.session = Session::Paused { until: tokio::time::Instant::now() };
         tracing::warn!(error = %ended, "the watches' listener listens again");
     }
 }
 
-fn pause_ended(until: Instant, now: Instant) -> bool {
+fn pause_ended(until: tokio::time::Instant, now: tokio::time::Instant) -> bool {
     until <= now
 }
 
-fn drain(listener: &mut Listener, watches: &Watches) -> Result<(), Ended> {
+fn drain(
+    listener: &mut database::listen::Listener,
+    watches: &Watches,
+) -> Result<(), database::listen::Ended> {
     for _ in 0..database::listen::DRAIN_MAX {
         let Some(next) = listener.try_next() else {
             return Ok(());
@@ -677,7 +682,10 @@ fn drain(listener: &mut Listener, watches: &Watches) -> Result<(), Ended> {
     Ok(())
 }
 
-async fn hear(listener: &mut Listener, watches: &Watches) -> Ended {
+async fn hear(
+    listener: &mut database::listen::Listener,
+    watches: &Watches,
+) -> database::listen::Ended {
     loop {
         match listener.next().await {
             Ok(payload) => watches.heard(&payload),

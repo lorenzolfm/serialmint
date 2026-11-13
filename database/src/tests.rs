@@ -1,25 +1,22 @@
-use std::{num::NonZeroUsize, time::Duration};
-
-use diesel::{QueryableByName, sql_types::Text};
+use crate::connection::sealed::Session as _;
 use diesel_async::RunQueryDsl as _;
-use tokio_postgres::NoTls;
 
-use crate::{
-    Database, Error, Found, ReadConnection, TRANSACTION_TIMEOUT, WaitTimeout, WriteConnection,
-    connection::sealed::{Session, Standing},
-    prelude::*,
-    testing,
-};
+use crate::Run as _;
+use diesel::expression_methods::ExpressionMethods as _;
+use diesel::query_dsl::QueryDsl as _;
 
-#[derive(QueryableByName)]
+#[derive(diesel::deserialize::QueryableByName)]
 struct Shown {
-    #[diesel(sql_type = Text)]
+    #[diesel(sql_type = diesel::sql_types::Text)]
     name: String,
-    #[diesel(sql_type = Text)]
+    #[diesel(sql_type = diesel::sql_types::Text)]
     setting: String,
 }
 
-async fn show(session: &mut impl Session, names: &[&str]) -> Result<Vec<String>, Error> {
+async fn show(
+    session: &mut impl crate::connection::sealed::Session,
+    names: &[&str],
+) -> Result<Vec<String>, crate::Error> {
     #[expect(
         clippy::disallowed_methods,
         reason = "`SHOW ALL` is no statement `Run` takes, and its every row is wanted"
@@ -38,10 +35,11 @@ async fn show(session: &mut impl Session, names: &[&str]) -> Result<Vec<String>,
 
 const SESSION_DEFAULT: &str = "read committed";
 
-async fn read_committed_database() -> (testing::TestDatabase, Database) {
-    let test_database = testing::test_database().await;
+async fn read_committed_database() -> (crate::testing::TestDatabase, crate::Database) {
+    let test_database = crate::testing::test_database().await;
 
-    let (client, connection) = tokio_postgres::connect(test_database.url(), NoTls).await.unwrap();
+    let (client, connection) =
+        tokio_postgres::connect(test_database.url(), tokio_postgres::NoTls).await.unwrap();
     tokio::spawn(connection);
     client
         .batch_execute(&format!(
@@ -53,8 +51,9 @@ async fn read_committed_database() -> (testing::TestDatabase, Database) {
         .await
         .unwrap();
 
-    let wait = WaitTimeout::new(Duration::from_secs(10)).unwrap();
-    let database = Database::build(test_database.url(), NonZeroUsize::MIN, wait).unwrap();
+    let wait = crate::WaitTimeout::new(std::time::Duration::from_secs(10)).unwrap();
+    let database =
+        crate::Database::build(test_database.url(), std::num::NonZeroUsize::MIN, wait).unwrap();
     (test_database, database)
 }
 
@@ -70,7 +69,9 @@ async fn a_read_is_serializable_and_read_only_whatever_the_default() {
     let (_test_database, database) = read_committed_database().await;
 
     let shown = database
-        .read(async |connection: &mut ReadConnection<'_>| show(connection, &TRANSACTION).await)
+        .read(async |connection: &mut crate::ReadConnection<'_>| {
+            show(connection, &TRANSACTION).await
+        })
         .await;
 
     assert_eq!(shown.unwrap(), ["serializable", "on", "off", SESSION_DEFAULT]);
@@ -81,7 +82,9 @@ async fn a_write_is_serializable_and_may_write_whatever_the_default() {
     let (_test_database, database) = read_committed_database().await;
 
     let shown = database
-        .write(async |connection: &mut WriteConnection<'_>| show(connection, &TRANSACTION).await)
+        .write(async |connection: &mut crate::WriteConnection<'_>| {
+            show(connection, &TRANSACTION).await
+        })
         .await;
 
     assert_eq!(shown.unwrap(), ["serializable", "off", "off", SESSION_DEFAULT]);
@@ -98,15 +101,15 @@ async fn every_connection_limits_its_statements_lock_waits_idling_and_transactio
     ];
 
     let read = database
-        .read(async |connection: &mut ReadConnection<'_>| show(connection, &names).await)
+        .read(async |connection: &mut crate::ReadConnection<'_>| show(connection, &names).await)
         .await;
     let write = database
-        .write(async |connection: &mut WriteConnection<'_>| show(connection, &names).await)
+        .write(async |connection: &mut crate::WriteConnection<'_>| show(connection, &names).await)
         .await;
 
     assert_eq!(read.unwrap(), ["5s", "2s", "1s", "10s"]);
     assert_eq!(write.unwrap(), ["5s", "2s", "1s", "10s"]);
-    assert_eq!(format!("{}s", TRANSACTION_TIMEOUT.as_secs()), "10s");
+    assert_eq!(format!("{}s", crate::TRANSACTION_TIMEOUT.as_secs()), "10s");
 }
 
 diesel::table! {
@@ -118,13 +121,14 @@ diesel::table! {
 #[tokio::test]
 async fn rows_back_read_to_their_end_settle_the_write_and_rows_left_unread_miscount_it() {
     let (test_database, database) = read_committed_database().await;
-    let (client, connection) = tokio_postgres::connect(test_database.url(), NoTls).await.unwrap();
+    let (client, connection) =
+        tokio_postgres::connect(test_database.url(), tokio_postgres::NoTls).await.unwrap();
     tokio::spawn(connection);
     client.batch_execute("CREATE TABLE marks (id INT PRIMARY KEY)").await.unwrap();
 
     let standings = std::cell::Cell::new(None);
     let written = database
-        .write(async |connection: &mut WriteConnection<'_>| {
+        .write(async |connection: &mut crate::WriteConnection<'_>| {
             let made = diesel::insert_into(marks::table)
                 .values(vec![marks::id.eq(1), marks::id.eq(2)])
                 .returning(marks::id);
@@ -135,15 +139,29 @@ async fn rows_back_read_to_their_end_settle_the_write_and_rows_left_unread_misco
             let none = connection.standing();
             let touched = diesel::update(marks::table).set(marks::id.eq(marks::id + 10));
             let past = touched.returning(marks::id).get_one::<i32>(connection).await;
-            assert!(matches!(past, Err(Error::RowCount { .. })), "{past:?}");
+            assert!(matches!(past, Err(crate::Error::RowCount { .. })), "{past:?}");
             standings.set(Some([all, none, connection.standing()]));
             Ok(())
         })
         .await;
 
-    let past = Standing::Miscounted { least: 1, most: 1, found: Found::PastMax };
-    assert_eq!(standings.into_inner(), Some([Standing::Alive, Standing::Alive, past]));
-    assert!(matches!(written, Err(Error::RowCount { found: Found::PastMax, .. })), "{written:?}");
+    let past = crate::connection::sealed::Standing::Miscounted {
+        least: 1,
+        most: 1,
+        found: crate::Found::PastMax,
+    };
+    assert_eq!(
+        standings.into_inner(),
+        Some([
+            crate::connection::sealed::Standing::Alive,
+            crate::connection::sealed::Standing::Alive,
+            past
+        ])
+    );
+    assert!(
+        matches!(written, Err(crate::Error::RowCount { found: crate::Found::PastMax, .. })),
+        "{written:?}"
+    );
 }
 
 #[test]

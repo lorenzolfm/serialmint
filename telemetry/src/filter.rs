@@ -1,39 +1,32 @@
-use std::{
-    fmt::{self, Debug, Display},
-    str::FromStr,
-};
-
-use tracing_subscriber::{EnvFilter, filter::ParseError};
-
-pub struct Filter(EnvFilter);
+pub struct Filter(tracing_subscriber::EnvFilter);
 
 impl Filter {
-    pub(crate) fn into_inner(self) -> EnvFilter {
+    pub(crate) fn into_inner(self) -> tracing_subscriber::EnvFilter {
         self.0
     }
 }
 
-impl FromStr for Filter {
+impl std::str::FromStr for Filter {
     type Err = FilterError;
 
     fn from_str(directives: &str) -> Result<Self, Self::Err> {
-        let filter = EnvFilter::builder().with_regex(false).parse(directives);
+        let filter = tracing_subscriber::EnvFilter::builder().with_regex(false).parse(directives);
         filter.map(Self).map_err(FilterError)
     }
 }
 
-impl Debug for Filter {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl std::fmt::Debug for Filter {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(formatter, "Filter({})", self.0)
     }
 }
 
 #[derive(Debug)]
-pub struct FilterError(ParseError);
+pub struct FilterError(tracing_subscriber::filter::ParseError);
 
-impl Display for FilterError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        Display::fmt(&self.0, formatter)
+impl std::fmt::Display for FilterError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&self.0, formatter)
     }
 }
 
@@ -41,18 +34,16 @@ impl std::error::Error for FilterError {}
 
 #[cfg(test)]
 mod tests {
-    use super::Filter;
-
     #[test]
     fn a_filter_is_its_directives_and_each_must_parse() {
-        let filter: Filter = "info,h2=warn".parse().unwrap();
+        let filter: crate::filter::Filter = "info,h2=warn".parse().unwrap();
         assert_eq!(format!("{filter:?}"), "Filter(h2=warn,info)");
         assert_eq!(filter.into_inner().to_string(), "h2=warn,info");
 
         let level = "error parsing level filter: expected one of \"off\", \"error\", \"warn\", \
                      \"info\", \"debug\", \"trace\", or a number 0-5";
         for (refused, error) in [("info,h2=loud", level), ("info,[", "invalid filter directive")] {
-            let refusal = refused.parse::<Filter>().unwrap_err();
+            let refusal = refused.parse::<crate::filter::Filter>().unwrap_err();
             assert_eq!(refusal.to_string(), error, "{refused}");
         }
     }

@@ -24,7 +24,7 @@ macro_rules! doctests {
 }
 
 doctests! {
-    grpc_from_the_library: fails E0432,
+    grpc_from_the_library: fails E0433,
     send_on_a_read_connection: fails E0308,
     send_on_a_write_connection: runs,
 }

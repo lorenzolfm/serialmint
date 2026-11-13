@@ -6,5 +6,5 @@ additional_cargo_test_args = ["--max-fail=1:immediate", "--profile=default"]
 
 exclude_re = [
     '<impl (std::fmt::|core::fmt::|fmt::)?Display for \w*Error(<.*>)?>::fmt',
-    '<impl AsyncWrite for Held>::poll_(flush|shutdown)',
+    '<impl tokio::io::AsyncWrite for Held>::poll_(flush|shutdown)',
 ]

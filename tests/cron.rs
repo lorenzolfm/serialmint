@@ -1,75 +1,52 @@
-use std::{
-    fmt,
-    num::NonZeroUsize,
-    process::Stdio,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
-    },
-    time::Duration,
-};
+const CONNECTION_WAIT_MAX: database::WaitTimeout =
+    database::WaitTimeout::new(std::time::Duration::from_secs(10)).unwrap();
 
-use database::{Database, WaitTimeout, testing::TestDatabase};
-use scaffold::{
-    cron::{self, Context, Cron, JobEnd, OVERDUE_AFTER, STOP_WAIT, Schedule, WRITE_AFTER_STOP},
-    crons::CRONS,
-    features::samples::{self, ArchiveOutcome, CreateOutcome},
-};
-use stop::{Drain, Draining, Failure, Tasks};
-use time::OffsetDateTime;
-use tokio::{
-    net::TcpListener,
-    process::Command,
-    time::{Instant, sleep, timeout},
-};
-use tokio_postgres::{Client, NoTls};
+const WAIT_MAX: std::time::Duration = std::time::Duration::from_secs(30);
 
-const CONNECTION_WAIT_MAX: WaitTimeout = WaitTimeout::new(Duration::from_secs(10)).unwrap();
-
-const WAIT_MAX: Duration = Duration::from_secs(30);
-
-const EVERY: Duration = Duration::from_millis(200);
+const EVERY: std::time::Duration = std::time::Duration::from_millis(200);
 
 const CHILD_DATABASE_URL: &str = "CRON_TEST_CHILD_DATABASE_URL";
 
-async fn setup() -> (TestDatabase, Client) {
+async fn setup() -> (database::testing::TestDatabase, tokio_postgres::Client) {
     let test_database = database::testing::test_database().await;
     let client = look(test_database.url()).await;
     (test_database, client)
 }
 
-async fn look(url: &str) -> Client {
-    let (client, connection) = tokio_postgres::connect(url, NoTls).await.unwrap();
+async fn look(url: &str) -> tokio_postgres::Client {
+    let (client, connection) = tokio_postgres::connect(url, tokio_postgres::NoTls).await.unwrap();
     tokio::spawn(connection);
     client.batch_execute("SET default_transaction_isolation = 'read committed'").await.unwrap();
     client
 }
 
-fn database_ahead(url: &str, offset: time::Duration) -> Database {
-    let clock = Arc::new(move || {
+fn database_ahead(url: &str, offset: time::Duration) -> database::Database {
+    let clock = std::sync::Arc::new(move || {
         #[expect(clippy::disallowed_methods, reason = "a pod's clock, which this moves on")]
-        let now = OffsetDateTime::now_utc();
+        let now = time::OffsetDateTime::now_utc();
         now + offset
     });
-    let connections = NonZeroUsize::new(4).unwrap();
-    Database::build_with_clock(url, connections, CONNECTION_WAIT_MAX, clock).unwrap()
+    let connections = std::num::NonZeroUsize::new(4).unwrap();
+    database::Database::build_with_clock(url, connections, CONNECTION_WAIT_MAX, clock).unwrap()
 }
 
 struct Scheduler {
-    drain: Option<Drain>,
-    tasks: Tasks,
+    drain: Option<stop::Drain>,
+    tasks: stop::Tasks,
 }
 
 impl Scheduler {
-    fn start(crons: &'static [Cron], database: Database) -> Self {
-        let schedule = Schedule::new(crons).unwrap();
-        let mut tasks = Tasks::new();
-        let (draining, drain) = Draining::within(&tasks);
-        tasks.spawn("crons", |stop| cron::run(schedule, Context { database }, draining, stop));
+    fn start(crons: &'static [scaffold::cron::Cron], database: database::Database) -> Self {
+        let schedule = scaffold::cron::Schedule::new(crons).unwrap();
+        let mut tasks = stop::Tasks::new();
+        let (draining, drain) = stop::Draining::within(&tasks);
+        tasks.spawn("crons", |stop| {
+            scaffold::cron::run(schedule, scaffold::cron::Context { database }, draining, stop)
+        });
         Self { drain: Some(drain), tasks }
     }
 
-    fn on(crons: &'static [Cron], url: &str) -> Self {
+    fn on(crons: &'static [scaffold::cron::Cron], url: &str) -> Self {
         Self::start(crons, database_ahead(url, time::Duration::ZERO))
     }
 
@@ -77,14 +54,14 @@ impl Scheduler {
         self.drain = None;
     }
 
-    async fn failure(&mut self) -> Failure {
-        timeout(WAIT_MAX, self.tasks.failure()).await.unwrap()
+    async fn failure(&mut self) -> stop::Failure {
+        tokio::time::timeout(WAIT_MAX, self.tasks.failure()).await.unwrap()
     }
 
     async fn stop(self) {
         let Self { drain, tasks } = self;
         drop(drain);
-        tasks.stop().wait(Instant::now() + WAIT_MAX).await.unwrap();
+        tasks.stop().wait(tokio::time::Instant::now() + WAIT_MAX).await.unwrap();
     }
 }
 
@@ -97,7 +74,7 @@ struct Row {
     error: Option<String>,
 }
 
-async fn runs(client: &Client, key: &str) -> Vec<Row> {
+async fn runs(client: &tokio_postgres::Client, key: &str) -> Vec<Row> {
     let rows = client
         .query(
             "SELECT (EXTRACT(EPOCH FROM slot) * 1000000)::bigint,
@@ -118,14 +95,18 @@ async fn runs(client: &Client, key: &str) -> Vec<Row> {
     rows.iter().map(row).collect()
 }
 
-async fn until(client: &Client, key: &str, done: impl Fn(&[Row]) -> bool) -> Vec<Row> {
-    let waited = timeout(WAIT_MAX, async {
+async fn until(
+    client: &tokio_postgres::Client,
+    key: &str,
+    done: impl Fn(&[Row]) -> bool,
+) -> Vec<Row> {
+    let waited = tokio::time::timeout(WAIT_MAX, async {
         loop {
             let runs = runs(client, key).await;
             if done(&runs) {
                 return runs;
             }
-            sleep(Duration::from_millis(20)).await;
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
     });
     match waited.await {
@@ -134,7 +115,7 @@ async fn until(client: &Client, key: &str, done: impl Fn(&[Row]) -> bool) -> Vec
     }
 }
 
-async fn until_finished(client: &Client, key: &str, count: usize) -> Vec<Row> {
+async fn until_finished(client: &tokio_postgres::Client, key: &str, count: usize) -> Vec<Row> {
     let finished = |runs: &[Row]| runs.iter().filter(|run| run.finished_at.is_some()).count();
     until(client, key, |runs| finished(runs) >= count).await
 }
@@ -143,7 +124,7 @@ fn steps(runs: &[Row]) -> Vec<i64> {
     runs.windows(2).map(|pair| pair[1].slot - pair[0].slot).collect()
 }
 
-fn microseconds(duration: Duration) -> i64 {
+fn microseconds(duration: std::time::Duration) -> i64 {
     i64::try_from(duration.as_micros()).unwrap()
 }
 
@@ -160,13 +141,14 @@ fn successes(runs: &[Row], pods: usize) -> usize {
     runs.len() - other.len()
 }
 
-static ONCE_CALLS: AtomicUsize = AtomicUsize::new(0);
-static ONCE: [Cron; 1] = [Cron::new("once-a-slot", EVERY, Duration::from_secs(5), |_, _| {
-    Box::pin(async {
-        ONCE_CALLS.fetch_add(1, Ordering::SeqCst);
-        Ok(JobEnd::Finished)
-    })
-})];
+static ONCE_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static ONCE: [scaffold::cron::Cron; 1] =
+    [scaffold::cron::Cron::new("once-a-slot", EVERY, std::time::Duration::from_secs(5), |_, _| {
+        Box::pin(async {
+            ONCE_CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(scaffold::cron::JobEnd::Finished)
+        })
+    })];
 
 #[tokio::test]
 async fn a_cron_runs_once_a_slot_with_a_row_for_each() {
@@ -176,20 +158,21 @@ async fn a_cron_runs_once_a_slot_with_a_row_for_each() {
     scheduler.stop().await;
 
     let runs = runs(&client, "once-a-slot").await;
-    assert_eq!(ONCE_CALLS.load(Ordering::SeqCst), successes(&runs, 1));
+    assert_eq!(ONCE_CALLS.load(std::sync::atomic::Ordering::SeqCst), successes(&runs, 1));
     assert!(steps(&runs).iter().all(|step| *step == microseconds(EVERY)), "{runs:?}");
-    let pruned = self::runs(&client, "prune-cron-runs").await;
+    let pruned = crate::runs(&client, "prune-cron-runs").await;
     assert_eq!(pruned.len(), 1, "{pruned:?}");
     assert!(success(&pruned[0]), "{pruned:?}");
 }
 
-static TWO_CALLS: AtomicUsize = AtomicUsize::new(0);
-static TWO: [Cron; 1] = [Cron::new("two-pods", EVERY, Duration::from_secs(5), |_, _| {
-    Box::pin(async {
-        TWO_CALLS.fetch_add(1, Ordering::SeqCst);
-        Ok(JobEnd::Finished)
-    })
-})];
+static TWO_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static TWO: [scaffold::cron::Cron; 1] =
+    [scaffold::cron::Cron::new("two-pods", EVERY, std::time::Duration::from_secs(5), |_, _| {
+        Box::pin(async {
+            TWO_CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(scaffold::cron::JobEnd::Finished)
+        })
+    })];
 
 #[tokio::test]
 async fn two_schedulers_on_one_database_run_each_slot_once() {
@@ -202,28 +185,32 @@ async fn two_schedulers_on_one_database_run_each_slot_once() {
 
     let runs = runs(&client, "two-pods").await;
     assert!(runs.len() >= 15, "{runs:?}");
-    assert_eq!(TWO_CALLS.load(Ordering::SeqCst), successes(&runs, 2));
+    assert_eq!(TWO_CALLS.load(std::sync::atomic::Ordering::SeqCst), successes(&runs, 2));
     assert!(steps(&runs).iter().all(|step| *step == microseconds(EVERY)), "{runs:?}");
-    assert_eq!(self::runs(&client, "prune-cron-runs").await.len(), 1);
+    assert_eq!(crate::runs(&client, "prune-cron-runs").await.len(), 1);
 }
 
-static LONG_RUNNING: AtomicUsize = AtomicUsize::new(0);
-static LONG_MOST: AtomicUsize = AtomicUsize::new(0);
-static LONG_CALLS: AtomicUsize = AtomicUsize::new(0);
+static LONG_RUNNING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static LONG_MOST: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static LONG_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-const LONG_TAKES: Duration = Duration::from_millis(500);
+const LONG_TAKES: std::time::Duration = std::time::Duration::from_millis(500);
 
-static LONG: [Cron; 1] =
-    [Cron::new("outlasts-its-interval", EVERY, Duration::from_secs(5), |_, _| {
+static LONG: [scaffold::cron::Cron; 1] = [scaffold::cron::Cron::new(
+    "outlasts-its-interval",
+    EVERY,
+    std::time::Duration::from_secs(5),
+    |_, _| {
         Box::pin(async {
-            LONG_CALLS.fetch_add(1, Ordering::SeqCst);
-            let running = LONG_RUNNING.fetch_add(1, Ordering::SeqCst) + 1;
-            LONG_MOST.fetch_max(running, Ordering::SeqCst);
-            sleep(LONG_TAKES).await;
-            LONG_RUNNING.fetch_sub(1, Ordering::SeqCst);
-            Ok(JobEnd::Finished)
+            LONG_CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let running = LONG_RUNNING.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+            LONG_MOST.fetch_max(running, std::sync::atomic::Ordering::SeqCst);
+            tokio::time::sleep(LONG_TAKES).await;
+            LONG_RUNNING.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(scaffold::cron::JobEnd::Finished)
         })
-    })];
+    },
+)];
 
 #[tokio::test]
 async fn a_run_that_outlasts_its_interval_skips_the_next_slots_and_never_overlaps() {
@@ -235,25 +222,29 @@ async fn a_run_that_outlasts_its_interval_skips_the_next_slots_and_never_overlap
     second.stop().await;
 
     let runs = runs(&client, "outlasts-its-interval").await;
-    assert_eq!(LONG_CALLS.load(Ordering::SeqCst), successes(&runs, 2));
-    assert_eq!(LONG_MOST.load(Ordering::SeqCst), 1);
+    assert_eq!(LONG_CALLS.load(std::sync::atomic::Ordering::SeqCst), successes(&runs, 2));
+    assert_eq!(LONG_MOST.load(std::sync::atomic::Ordering::SeqCst), 1);
     assert!(steps(&runs).iter().all(|step| *step >= 3 * microseconds(EVERY)), "{runs:?}");
     for pair in runs.windows(2) {
         assert!(pair[1].started_at >= pair[0].finished_at.unwrap(), "{pair:?}");
     }
 }
 
-static FAILING_CALLS: AtomicUsize = AtomicUsize::new(0);
-static FAILING: [Cron; 1] =
-    [Cron::new("fails-then-panics", EVERY, Duration::from_secs(5), |_, _| {
+static FAILING_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static FAILING: [scaffold::cron::Cron; 1] = [scaffold::cron::Cron::new(
+    "fails-then-panics",
+    EVERY,
+    std::time::Duration::from_secs(5),
+    |_, _| {
         Box::pin(async {
-            match FAILING_CALLS.fetch_add(1, Ordering::SeqCst) {
+            match FAILING_CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
                 0 => Err("the partner refused".into()),
                 1 => panic!("a bug in the job"),
-                _ => Ok(JobEnd::Finished),
+                _ => Ok(scaffold::cron::JobEnd::Finished),
             }
         })
-    })];
+    },
+)];
 
 #[tokio::test]
 async fn a_job_that_returns_an_error_or_panics_is_a_failure_and_the_next_slot_runs() {
@@ -279,8 +270,8 @@ async fn a_job_that_returns_an_error_or_panics_is_a_failure_and_the_next_slot_ru
 #[derive(Debug)]
 struct PanicsInWords;
 
-impl fmt::Display for PanicsInWords {
-    fn fmt(&self, _: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl std::fmt::Display for PanicsInWords {
+    fn fmt(&self, _: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         panic!("a bug in the error's words")
     }
 }
@@ -295,22 +286,24 @@ impl Drop for PanicsAsDropped {
     }
 }
 
-const BESIDE_TIMEOUT: Duration = Duration::from_millis(300);
+const BESIDE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(300);
 
-static BESIDE_CALLS: AtomicUsize = AtomicUsize::new(0);
-static BESIDE: [Cron; 1] = [Cron::new("panics-beside-its-poll", EVERY, BESIDE_TIMEOUT, |_, _| {
-    let job: cron::JobFuture = match BESIDE_CALLS.fetch_add(1, Ordering::SeqCst) {
-        0 => panic!("a bug in the job's call"),
-        1 => Box::pin(async { Err(Box::new(PanicsInWords).into()) }),
-        2 => Box::pin(async {
-            let _dropped = PanicsAsDropped;
-            std::future::pending::<()>().await;
-            Ok(JobEnd::Finished)
-        }),
-        _ => Box::pin(async { Ok(JobEnd::Finished) }),
-    };
-    job
-})];
+static BESIDE_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static BESIDE: [scaffold::cron::Cron; 1] =
+    [scaffold::cron::Cron::new("panics-beside-its-poll", EVERY, BESIDE_TIMEOUT, |_, _| {
+        let job: scaffold::cron::JobFuture =
+            match BESIDE_CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
+                0 => panic!("a bug in the job's call"),
+                1 => Box::pin(async { Err(Box::new(PanicsInWords).into()) }),
+                2 => Box::pin(async {
+                    let _dropped = PanicsAsDropped;
+                    std::future::pending::<()>().await;
+                    Ok(scaffold::cron::JobEnd::Finished)
+                }),
+                _ => Box::pin(async { Ok(scaffold::cron::JobEnd::Finished) }),
+            };
+        job
+    })];
 
 #[tokio::test]
 async fn a_job_that_panics_beside_its_poll_is_a_failure_and_the_scheduler_runs_on() {
@@ -333,26 +326,30 @@ async fn a_job_that_panics_beside_its_poll_is_a_failure_and_the_scheduler_runs_o
     );
 }
 
-static HUNG_DROPPED: AtomicUsize = AtomicUsize::new(0);
+static HUNG_DROPPED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 struct Dropped;
 
 impl Drop for Dropped {
     fn drop(&mut self) {
-        HUNG_DROPPED.fetch_add(1, Ordering::SeqCst);
+        HUNG_DROPPED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
 }
 
-const HUNG_TIMEOUT: Duration = Duration::from_millis(300);
+const HUNG_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(300);
 
-static HUNG: [Cron; 1] =
-    [Cron::new("hangs-past-its-timeout", Duration::from_millis(500), HUNG_TIMEOUT, |_, _| {
+static HUNG: [scaffold::cron::Cron; 1] = [scaffold::cron::Cron::new(
+    "hangs-past-its-timeout",
+    std::time::Duration::from_millis(500),
+    HUNG_TIMEOUT,
+    |_, _| {
         Box::pin(async {
             let _dropped = Dropped;
             std::future::pending::<()>().await;
-            Ok(JobEnd::Finished)
+            Ok(scaffold::cron::JobEnd::Finished)
         })
-    })];
+    },
+)];
 
 struct PanicsPastTheCatch;
 
@@ -362,15 +359,19 @@ impl Drop for PanicsPastTheCatch {
     }
 }
 
-static PAST_THE_CATCH: [Cron; 1] =
-    [Cron::new("panics-past-the-catch", EVERY, Duration::from_secs(5), |_, _| {
-        let job: cron::JobFuture = Box::pin(async {
+static PAST_THE_CATCH: [scaffold::cron::Cron; 1] = [scaffold::cron::Cron::new(
+    "panics-past-the-catch",
+    EVERY,
+    std::time::Duration::from_secs(5),
+    |_, _| {
+        let job: scaffold::cron::JobFuture = Box::pin(async {
             std::panic::panic_any(PanicsPastTheCatch);
             #[expect(unreachable_code, reason = "the job's type, after the panic")]
-            Ok(JobEnd::Finished)
+            Ok(scaffold::cron::JobEnd::Finished)
         });
         job
-    })];
+    },
+)];
 
 #[tokio::test]
 async fn a_cron_s_task_that_fails_ends_the_others_and_fails_the_scheduler() {
@@ -383,15 +384,15 @@ async fn a_cron_s_task_that_fails_ends_the_others_and_fails_the_scheduler() {
     assert_eq!(runs(&client, "prune-cron-runs").await.len(), 1);
 }
 
-static LATE_CALLS: AtomicUsize = AtomicUsize::new(0);
+static LATE_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-static LATE: [Cron; 1] = [Cron::new(
+static LATE: [scaffold::cron::Cron; 1] = [scaffold::cron::Cron::new(
     "claimed-past-its-timeout",
-    Duration::from_hours(1),
-    Duration::from_millis(100),
+    std::time::Duration::from_hours(1),
+    std::time::Duration::from_millis(100),
     |_, _| {
-        LATE_CALLS.fetch_add(1, Ordering::SeqCst);
-        Box::pin(async { Ok(JobEnd::Finished) })
+        LATE_CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Box::pin(async { Ok(scaffold::cron::JobEnd::Finished) })
     },
 )];
 
@@ -400,7 +401,7 @@ async fn a_claim_answered_past_the_timeout_calls_no_job() {
     let (test_database, client) = setup().await;
     client.batch_execute("BEGIN; LOCK TABLE cron_runs IN EXCLUSIVE MODE").await.unwrap();
     let scheduler = Scheduler::on(&LATE, test_database.url());
-    sleep(Duration::from_millis(500)).await;
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
     client.batch_execute("COMMIT").await.unwrap();
     let runs = until_finished(&client, "claimed-past-its-timeout", 1).await;
     scheduler.stop().await;
@@ -408,7 +409,7 @@ async fn a_claim_answered_past_the_timeout_calls_no_job() {
     assert_eq!(runs.len(), 1, "{runs:?}");
     let ended = (runs[0].outcome.as_deref(), runs[0].error.as_deref());
     assert_eq!(ended, (Some("failure"), Some("timed out after 100ms")));
-    assert_eq!(LATE_CALLS.load(Ordering::SeqCst), 0);
+    assert_eq!(LATE_CALLS.load(std::sync::atomic::Ordering::SeqCst), 0);
 }
 
 #[tokio::test]
@@ -427,35 +428,53 @@ async fn a_job_past_its_timeout_is_dropped_and_its_run_is_a_failure() {
         assert_eq!(run.outcome.as_deref(), Some("failure"), "{run:?}");
         assert_eq!(run.error.as_deref(), Some("timed out after 300ms"), "{run:?}");
         let took = run.finished_at.unwrap() - run.started_at;
-        assert!(took < microseconds(HUNG_TIMEOUT + Duration::from_millis(200)), "{run:?}");
+        assert!(
+            took < microseconds(HUNG_TIMEOUT + std::time::Duration::from_millis(200)),
+            "{run:?}"
+        );
     }
-    assert_eq!(HUNG_DROPPED.load(Ordering::SeqCst), failed.len());
+    assert_eq!(HUNG_DROPPED.load(std::sync::atomic::Ordering::SeqCst), failed.len());
 }
 
-static STOPPING_CALLS: AtomicUsize = AtomicUsize::new(0);
-static STOPPING_IGNORED: AtomicBool = AtomicBool::new(false);
+static STOPPING_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static STOPPING_IGNORED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-static STOPPING: [Cron; 3] = [
-    Cron::new("sees-the-stop", Duration::from_hours(1), Duration::from_secs(60), |_, stop| {
-        Box::pin(async move {
-            stop.closed().await;
-            sleep(Duration::from_millis(500)).await;
-            Ok(JobEnd::Interrupted)
-        })
-    }),
-    Cron::new("ignores-the-stop", Duration::from_hours(1), Duration::from_secs(60), |_, _| {
-        Box::pin(async {
-            STOPPING_IGNORED.store(true, Ordering::SeqCst);
-            std::future::pending::<()>().await;
-            Ok(JobEnd::Finished)
-        })
-    }),
-    Cron::new("would-start", Duration::from_millis(100), Duration::from_secs(5), |_, _| {
-        Box::pin(async {
-            STOPPING_CALLS.fetch_add(1, Ordering::SeqCst);
-            Ok(JobEnd::Finished)
-        })
-    }),
+static STOPPING: [scaffold::cron::Cron; 3] = [
+    scaffold::cron::Cron::new(
+        "sees-the-stop",
+        std::time::Duration::from_hours(1),
+        std::time::Duration::from_secs(60),
+        |_, stop| {
+            Box::pin(async move {
+                stop.closed().await;
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                Ok(scaffold::cron::JobEnd::Interrupted)
+            })
+        },
+    ),
+    scaffold::cron::Cron::new(
+        "ignores-the-stop",
+        std::time::Duration::from_hours(1),
+        std::time::Duration::from_secs(60),
+        |_, _| {
+            Box::pin(async {
+                STOPPING_IGNORED.store(true, std::sync::atomic::Ordering::SeqCst);
+                std::future::pending::<()>().await;
+                Ok(scaffold::cron::JobEnd::Finished)
+            })
+        },
+    ),
+    scaffold::cron::Cron::new(
+        "would-start",
+        std::time::Duration::from_millis(100),
+        std::time::Duration::from_secs(5),
+        |_, _| {
+            Box::pin(async {
+                STOPPING_CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(scaffold::cron::JobEnd::Finished)
+            })
+        },
+    ),
 ];
 
 #[tokio::test]
@@ -466,21 +485,21 @@ async fn at_the_stop_no_run_starts_and_a_job_cut_short_is_interrupted() {
     for key in ["sees-the-stop", "ignores-the-stop"] {
         until(&client, key, |runs| matches!(runs, [run] if run.finished_at.is_none())).await;
     }
-    timeout(WAIT_MAX, async {
-        while !STOPPING_IGNORED.load(Ordering::SeqCst) {
-            sleep(Duration::from_millis(10)).await;
+    tokio::time::timeout(WAIT_MAX, async {
+        while !STOPPING_IGNORED.load(std::sync::atomic::Ordering::SeqCst) {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
     })
     .await
     .unwrap();
-    let calls = STOPPING_CALLS.load(Ordering::SeqCst);
-    let stopped = Instant::now();
+    let calls = STOPPING_CALLS.load(std::sync::atomic::Ordering::SeqCst);
+    let stopped = tokio::time::Instant::now();
     scheduler.stop().await;
     let took = stopped.elapsed();
 
-    assert!(took >= STOP_WAIT, "{took:?}");
-    assert!(took < cron::FINISHED_WITHIN, "{took:?}");
-    assert_eq!(STOPPING_CALLS.load(Ordering::SeqCst), calls);
+    assert!(took >= scaffold::cron::STOP_WAIT, "{took:?}");
+    assert!(took < scaffold::cron::FINISHED_WITHIN, "{took:?}");
+    assert_eq!(STOPPING_CALLS.load(std::sync::atomic::Ordering::SeqCst), calls);
     for key in ["sees-the-stop", "ignores-the-stop"] {
         let runs = runs(&client, key).await;
         let ends: Vec<_> =
@@ -493,26 +512,31 @@ async fn at_the_stop_no_run_starts_and_a_job_cut_short_is_interrupted() {
     assert!(other.into_iter().all(|run| run.outcome.as_deref() == Some("interrupted")), "{runs:?}");
 }
 
-static DRAINING_CALLS: AtomicUsize = AtomicUsize::new(0);
+static DRAINING_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-static DRAINING: [Cron; 2] = [
-    Cron::new(
+static DRAINING: [scaffold::cron::Cron; 2] = [
+    scaffold::cron::Cron::new(
         "runs-through-the-drain",
-        Duration::from_hours(1),
-        Duration::from_secs(60),
+        std::time::Duration::from_hours(1),
+        std::time::Duration::from_secs(60),
         |_, stop| {
             Box::pin(async move {
                 stop.closed().await;
-                Ok(JobEnd::Interrupted)
+                Ok(scaffold::cron::JobEnd::Interrupted)
             })
         },
     ),
-    Cron::new("would-claim", Duration::from_millis(100), Duration::from_secs(5), |_, _| {
-        Box::pin(async {
-            DRAINING_CALLS.fetch_add(1, Ordering::SeqCst);
-            Ok(JobEnd::Finished)
-        })
-    }),
+    scaffold::cron::Cron::new(
+        "would-claim",
+        std::time::Duration::from_millis(100),
+        std::time::Duration::from_secs(5),
+        |_, _| {
+            Box::pin(async {
+                DRAINING_CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(scaffold::cron::JobEnd::Finished)
+            })
+        },
+    ),
 ];
 
 #[tokio::test]
@@ -527,10 +551,10 @@ async fn in_the_drain_no_run_starts_and_a_job_that_runs_runs_on() {
     )
     .await;
     scheduler.drain();
-    let calls = DRAINING_CALLS.load(Ordering::SeqCst);
-    sleep(Duration::from_millis(500)).await;
+    let calls = DRAINING_CALLS.load(std::sync::atomic::Ordering::SeqCst);
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
 
-    assert_eq!(DRAINING_CALLS.load(Ordering::SeqCst), calls);
+    assert_eq!(DRAINING_CALLS.load(std::sync::atomic::Ordering::SeqCst), calls);
     let open = runs(&client, "runs-through-the-drain").await;
     assert!(matches!(&open[..], [run] if run.finished_at.is_none()), "{open:?}");
     scheduler.stop().await;
@@ -545,49 +569,60 @@ async fn in_the_drain_no_run_starts_and_a_job_that_runs_runs_on() {
     assert!(other.iter().all(|run| run.outcome.as_deref() == Some("interrupted")), "{claimed:?}");
 }
 
-async fn silent() -> TcpListener {
-    TcpListener::bind("127.0.0.1:0").await.unwrap()
+async fn silent() -> tokio::net::TcpListener {
+    tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap()
 }
 
-static QUEUED: [Cron; 1] =
-    [Cron::new("queued-behind-the-prune", EVERY, Duration::from_secs(5), |_, _| {
-        Box::pin(async { Ok(JobEnd::Finished) })
-    })];
+static QUEUED: [scaffold::cron::Cron; 1] = [scaffold::cron::Cron::new(
+    "queued-behind-the-prune",
+    EVERY,
+    std::time::Duration::from_secs(5),
+    |_, _| Box::pin(async { Ok(scaffold::cron::JobEnd::Finished) }),
+)];
 
 #[tokio::test]
 async fn at_the_stop_a_write_that_still_waits_is_dropped_in_time() {
     let silent = silent().await;
     let url = format!("postgres://cron@{}/cron", silent.local_addr().unwrap());
-    let database =
-        Database::build(&url, NonZeroUsize::new(4).unwrap(), CONNECTION_WAIT_MAX).unwrap();
+    let database = database::Database::build(
+        &url,
+        std::num::NonZeroUsize::new(4).unwrap(),
+        CONNECTION_WAIT_MAX,
+    )
+    .unwrap();
     let scheduler = Scheduler::start(&QUEUED, database);
-    sleep(Duration::from_millis(500)).await;
-    let stopped = Instant::now();
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    let stopped = tokio::time::Instant::now();
     scheduler.stop().await;
     let took = stopped.elapsed();
 
-    assert!(took >= WRITE_AFTER_STOP, "{took:?}");
-    assert!(took < WRITE_AFTER_STOP + Duration::from_secs(1), "{took:?}");
+    assert!(took >= scaffold::cron::WRITE_AFTER_STOP, "{took:?}");
+    assert!(
+        took < scaffold::cron::WRITE_AFTER_STOP + std::time::Duration::from_secs(1),
+        "{took:?}"
+    );
 }
 
-const HANGS_TIMEOUT: Duration = Duration::from_secs(30);
+const HANGS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
-const HANGS_EVERY: Duration = Duration::from_secs(10);
+const HANGS_EVERY: std::time::Duration = std::time::Duration::from_secs(10);
 
-static HANGS: [Cron; 1] = [Cron::new("killed-mid-run", HANGS_EVERY, HANGS_TIMEOUT, |_, _| {
-    Box::pin(async {
-        std::future::pending::<()>().await;
-        Ok(JobEnd::Finished)
-    })
-})];
+static HANGS: [scaffold::cron::Cron; 1] =
+    [scaffold::cron::Cron::new("killed-mid-run", HANGS_EVERY, HANGS_TIMEOUT, |_, _| {
+        Box::pin(async {
+            std::future::pending::<()>().await;
+            Ok(scaffold::cron::JobEnd::Finished)
+        })
+    })];
 
-static AFTER_KILL_CALLS: AtomicUsize = AtomicUsize::new(0);
-static AFTER_KILL: [Cron; 1] = [Cron::new("killed-mid-run", HANGS_EVERY, HANGS_TIMEOUT, |_, _| {
-    Box::pin(async {
-        AFTER_KILL_CALLS.fetch_add(1, Ordering::SeqCst);
-        Ok(JobEnd::Finished)
-    })
-})];
+static AFTER_KILL_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static AFTER_KILL: [scaffold::cron::Cron; 1] =
+    [scaffold::cron::Cron::new("killed-mid-run", HANGS_EVERY, HANGS_TIMEOUT, |_, _| {
+        Box::pin(async {
+            AFTER_KILL_CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(scaffold::cron::JobEnd::Finished)
+        })
+    })];
 
 #[tokio::test]
 #[ignore = "the child process of a test, which runs it with its database"]
@@ -603,19 +638,19 @@ async fn child_whose_job_hangs() {
 #[tokio::test]
 async fn a_pod_killed_mid_run_leaves_its_run_open_until_another_closes_it_once_overdue() {
     let (test_database, client) = setup().await;
-    let mut child = Command::new(std::env::current_exe().unwrap())
+    let mut child = tokio::process::Command::new(std::env::current_exe().unwrap())
         .args(["--exact", "child_whose_job_hangs", "--ignored", "--nocapture"])
         .env(CHILD_DATABASE_URL, test_database.url())
-        .stdout(Stdio::null())
+        .stdout(std::process::Stdio::null())
         .kill_on_drop(true)
         .spawn()
         .unwrap();
-    let open = timeout(WAIT_MAX, async {
+    let open = tokio::time::timeout(WAIT_MAX, async {
         loop {
             if let [run] = &runs(&client, "killed-mid-run").await[..] {
                 return run.clone();
             }
-            sleep(Duration::from_millis(20)).await;
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
     });
     let open = open.await.unwrap();
@@ -625,15 +660,16 @@ async fn a_pod_killed_mid_run_leaves_its_run_open_until_another_closes_it_once_o
     assert_eq!(open.finished_at, None);
 
     #[expect(clippy::disallowed_methods, reason = "how far on a clock is, from the run's start")]
-    let now = OffsetDateTime::now_utc();
-    let started = OffsetDateTime::from_unix_timestamp_nanos(i128::from(open.started_at) * 1_000);
-    let to_overdue = started.unwrap() + HANGS_TIMEOUT + OVERDUE_AFTER - now;
+    let now = time::OffsetDateTime::now_utc();
+    let started =
+        time::OffsetDateTime::from_unix_timestamp_nanos(i128::from(open.started_at) * 1_000);
+    let to_overdue = started.unwrap() + HANGS_TIMEOUT + scaffold::cron::OVERDUE_AFTER - now;
     let almost = to_overdue - time::Duration::seconds(1);
     let almost_overdue = Scheduler::start(&AFTER_KILL, database_ahead(test_database.url(), almost));
-    sleep(Duration::from_millis(300)).await;
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
     almost_overdue.stop().await;
     assert_eq!(runs(&client, "killed-mid-run").await, std::slice::from_ref(&open));
-    assert_eq!(AFTER_KILL_CALLS.load(Ordering::SeqCst), 0);
+    assert_eq!(AFTER_KILL_CALLS.load(std::sync::atomic::Ordering::SeqCst), 0);
 
     let past = to_overdue + HANGS_EVERY;
     let after = Scheduler::start(&AFTER_KILL, database_ahead(test_database.url(), past));
@@ -645,13 +681,15 @@ async fn a_pod_killed_mid_run_leaves_its_run_open_until_another_closes_it_once_o
     assert_eq!((closed.outcome.as_deref(), closed.error.as_deref()), (Some("abandoned"), None));
     let next = runs.last().unwrap();
     assert!(next.slot > closed.slot && success(next), "{runs:?}");
-    assert!(AFTER_KILL_CALLS.load(Ordering::SeqCst) >= 1);
+    assert!(AFTER_KILL_CALLS.load(std::sync::atomic::Ordering::SeqCst) >= 1);
 }
 
-static RETRIES: [Cron; 1] =
-    [Cron::new("retries", Duration::from_secs(30), Duration::from_secs(5), |_, _| {
-        Box::pin(async { Ok(JobEnd::Finished) })
-    })];
+static RETRIES: [scaffold::cron::Cron; 1] = [scaffold::cron::Cron::new(
+    "retries",
+    std::time::Duration::from_secs(30),
+    std::time::Duration::from_secs(5),
+    |_, _| Box::pin(async { Ok(scaffold::cron::JobEnd::Finished) }),
+)];
 
 #[tokio::test]
 async fn a_claim_that_fails_is_tried_again_after_a_pause() {
@@ -670,9 +708,9 @@ async fn a_claim_that_fails_is_tried_again_after_a_pause() {
         .unwrap();
 
     #[expect(clippy::disallowed_methods, reason = "when the scheduler started, by the wall")]
-    let started = OffsetDateTime::now_utc();
+    let started = time::OffsetDateTime::now_utc();
     let scheduler = Scheduler::on(&RETRIES, test_database.url());
-    sleep(Duration::from_millis(2_500)).await;
+    tokio::time::sleep(std::time::Duration::from_millis(2_500)).await;
     client.batch_execute("ROLLBACK").await.unwrap();
     let runs = until(&client, "retries", |runs| runs.len() == 2 && runs[1].finished_at.is_some());
     let runs = runs.await;
@@ -681,21 +719,26 @@ async fn a_claim_that_fails_is_tried_again_after_a_pause() {
     assert_eq!(runs[0].outcome.as_deref(), Some("abandoned"), "{runs:?}");
     assert!(success(&runs[1]), "{runs:?}");
     let started =
-        i64::try_from((started - OffsetDateTime::UNIX_EPOCH).whole_microseconds()).unwrap();
+        i64::try_from((started - time::OffsetDateTime::UNIX_EPOCH).whole_microseconds()).unwrap();
     let after = runs[1].started_at - started;
     assert!(
-        (microseconds(Duration::from_millis(4_900))..microseconds(WAIT_MAX)).contains(&after),
+        (microseconds(std::time::Duration::from_millis(4_900))..microseconds(WAIT_MAX))
+            .contains(&after),
         "{after}us"
     );
 }
 
-static OLD: [Cron; 1] = [Cron::new("long-ago", EVERY, Duration::from_secs(5), |_, _| {
-    Box::pin(async { Ok(JobEnd::Finished) })
-})];
+static OLD: [scaffold::cron::Cron; 1] =
+    [scaffold::cron::Cron::new("long-ago", EVERY, std::time::Duration::from_secs(5), |_, _| {
+        Box::pin(async { Ok(scaffold::cron::JobEnd::Finished) })
+    })];
 
-static RECENT: [Cron; 1] = [Cron::new("not-so-long-ago", EVERY, Duration::from_secs(5), |_, _| {
-    Box::pin(async { Ok(JobEnd::Finished) })
-})];
+static RECENT: [scaffold::cron::Cron; 1] = [scaffold::cron::Cron::new(
+    "not-so-long-ago",
+    EVERY,
+    std::time::Duration::from_secs(5),
+    |_, _| Box::pin(async { Ok(scaffold::cron::JobEnd::Finished) }),
+)];
 
 #[tokio::test]
 async fn prune_cron_runs_deletes_the_runs_that_finished_30_days_ago_and_no_later_one() {
@@ -710,7 +753,8 @@ async fn prune_cron_runs_deletes_the_runs_that_finished_30_days_ago_and_no_later
     let recent = runs(&client, "not-so-long-ago").await;
 
     let last = Scheduler::start(&[], on_day(31));
-    let day_after = recent.last().unwrap().started_at + microseconds(Duration::from_hours(24));
+    let day_after =
+        recent.last().unwrap().started_at + microseconds(std::time::Duration::from_hours(24));
     let pruned = until(&client, "prune-cron-runs", |runs| {
         runs.iter().any(|run| run.started_at > day_after && run.finished_at.is_some())
     });
@@ -775,18 +819,33 @@ async fn purge_archived_samples_deletes_the_samples_archived_past_the_age_and_no
     let mut created = Vec::new();
     for secret in ["a secret", "another secret", "a third secret"] {
         let secret = database::types::NonEmptyText::try_from(secret.to_owned()).unwrap();
-        let outcome = samples::create(&at(0), &cipher, &indexes, sample(), secret, None).await;
+        let outcome =
+            scaffold::features::samples::create(&at(0), &cipher, &indexes, sample(), secret, None)
+                .await;
         let outcome = outcome.unwrap();
-        let CreateOutcome::Created(stored) = outcome else { panic!("{outcome:?}") };
+        let scaffold::features::samples::CreateOutcome::Created(stored) = outcome else {
+            panic!("{outcome:?}")
+        };
         created.push(stored);
     }
-    let archived = samples::archive(&at(0), &cipher, &indexes, created[0].public_id).await.unwrap();
-    assert!(matches!(archived, ArchiveOutcome::Archived(_)), "{archived:?}");
     let archived =
-        samples::archive(&at(10), &cipher, &indexes, created[1].public_id).await.unwrap();
-    assert!(matches!(archived, ArchiveOutcome::Archived(_)), "{archived:?}");
+        scaffold::features::samples::archive(&at(0), &cipher, &indexes, created[0].public_id)
+            .await
+            .unwrap();
+    assert!(
+        matches!(archived, scaffold::features::samples::ArchiveOutcome::Archived(_)),
+        "{archived:?}"
+    );
+    let archived =
+        scaffold::features::samples::archive(&at(10), &cipher, &indexes, created[1].public_id)
+            .await
+            .unwrap();
+    assert!(
+        matches!(archived, scaffold::features::samples::ArchiveOutcome::Archived(_)),
+        "{archived:?}"
+    );
 
-    let scheduler = Scheduler::start(CRONS, at(31));
+    let scheduler = Scheduler::start(scaffold::crons::CRONS, at(31));
     until_finished(&client, "purge-archived-samples", 1).await;
     scheduler.stop().await;
 

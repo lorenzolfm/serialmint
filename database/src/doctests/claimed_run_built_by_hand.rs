@@ -1,3 +1,4 @@
-use database::queries::cron_runs::{Claimed, Key};
-
-let _ = Claimed { key: Key::new("a-cron"), slot: time::OffsetDateTime::UNIX_EPOCH };
+let _ = database::queries::cron_runs::Claimed {
+    key: database::queries::cron_runs::Key::new("a-cron"),
+    slot: time::OffsetDateTime::UNIX_EPOCH,
+};

@@ -1,3 +1,3 @@
-use database::{prelude::*, schema::samples};
+use diesel::expression_methods::ExpressionMethods as _;
 
-let _ = samples::positive_integer.eq(1_i32);
+let _ = database::schema::samples::positive_integer.eq(1_i32);

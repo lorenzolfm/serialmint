@@ -1,13 +1,10 @@
-use std::{fmt, future, panic, pin::pin, time::Duration};
-
-use diesel::{ConnectionError, result::Error as DieselError};
-use diesel_async::{RunQueryDsl as _, SimpleAsyncConnection as _};
-use diesel_migrations::{EmbeddedMigrations, MigrationHarness as _, embed_migrations};
+use diesel_async::RunQueryDsl as _;
+use diesel_async::SimpleAsyncConnection as _;
+use diesel_migrations::MigrationHarness as _;
 use futures_core::Stream as _;
 
-use crate::Connection;
-
-const MIGRATIONS: EmbeddedMigrations = embed_migrations!("../migrations");
+const MIGRATIONS: diesel_migrations::EmbeddedMigrations =
+    diesel_migrations::embed_migrations!("../migrations");
 
 const SESSION: &str = "SET SESSION default_transaction_isolation = 'read committed'; \
                        SET SESSION statement_timeout = 0; \
@@ -20,15 +17,15 @@ const SESSION: &str = "SET SESSION default_transaction_isolation = 'read committ
                        SET SESSION tcp_keepalives_count = 10; \
                        SET SESSION tcp_user_timeout = '20s'";
 
-const KEEPALIVE_IDLE: Duration = Duration::from_secs(5);
+const KEEPALIVE_IDLE: std::time::Duration = std::time::Duration::from_secs(5);
 
 pub(crate) fn keepalives(mut config: tokio_postgres::Config) -> tokio_postgres::Config {
     config
         .keepalives(true)
         .keepalives_idle(KEEPALIVE_IDLE)
-        .keepalives_interval(Duration::from_secs(1))
+        .keepalives_interval(std::time::Duration::from_secs(1))
         .keepalives_retries(3)
-        .tcp_user_timeout(Duration::from_secs(8));
+        .tcp_user_timeout(std::time::Duration::from_secs(8));
     config
 }
 
@@ -54,19 +51,15 @@ impl Lock {
 }
 
 mod sql {
-    use diesel::sql_types::BigInt;
-
-    use crate::prelude::declare_sql_function;
-
     #[derive(diesel::sql_types::SqlType, diesel::query_builder::QueryId)]
     #[diesel(postgres_type(oid = 2278, array_oid = 0))]
     pub struct Void;
 
-    #[declare_sql_function]
+    #[diesel::expression::functions::declare_sql_function]
     extern "SQL" {
-        fn pg_advisory_lock(key: BigInt) -> Void;
+        fn pg_advisory_lock(key: diesel::sql_types::BigInt) -> Void;
 
-        fn pg_advisory_unlock(key: BigInt) -> diesel::sql_types::Bool;
+        fn pg_advisory_unlock(key: diesel::sql_types::BigInt) -> diesel::sql_types::Bool;
     }
 }
 
@@ -76,17 +69,18 @@ pub(crate) async fn acquire(config: &tokio_postgres::Config, lock: Lock) -> Resu
     Ok(Held { connection, lock })
 }
 
-pub(crate) async fn connect(config: &tokio_postgres::Config) -> Result<Connection, Error> {
+pub(crate) async fn connect(config: &tokio_postgres::Config) -> Result<crate::Connection, Error> {
     let connected = config.connect(tokio_postgres::NoTls).await;
-    let (client, connection) = connected
-        .map_err(|error| Error::Connect(ConnectionError::BadConnection(error.to_string())))?;
-    let connection = Connection::try_from_client_and_connection(client, connection).await;
+    let (client, connection) = connected.map_err(|error| {
+        Error::Connect(diesel::ConnectionError::BadConnection(error.to_string()))
+    })?;
+    let connection = crate::Connection::try_from_client_and_connection(client, connection).await;
     let mut connection = connection.map_err(Error::Connect)?;
     connection.batch_execute(SESSION).await.map_err(Error::Query)?;
     Ok(connection)
 }
 
-async fn wait_for(connection: &mut Connection, lock: Lock) -> Result<(), Error> {
+async fn wait_for(connection: &mut crate::Connection, lock: Lock) -> Result<(), Error> {
     #[expect(
         clippy::disallowed_methods,
         reason = "a lock's one row is `void`, which isn't read, and no transaction counts it"
@@ -100,7 +94,7 @@ async fn wait_for(connection: &mut Connection, lock: Lock) -> Result<(), Error> 
 pub struct Turns {
     config: std::sync::Arc<tokio_postgres::Config>,
     lock: Lock,
-    idle: Option<Connection>,
+    idle: Option<crate::Connection>,
 }
 
 impl Turns {
@@ -120,7 +114,7 @@ impl Turns {
 
 pub struct Turn<'turns> {
     turns: &'turns mut Turns,
-    connection: Option<Connection>,
+    connection: Option<crate::Connection>,
 }
 
 impl Turn<'_> {
@@ -145,12 +139,12 @@ impl Turn<'_> {
 
 #[derive(Debug)]
 pub enum Error {
-    Connect(ConnectionError),
-    Query(DieselError),
+    Connect(diesel::ConnectionError),
+    Query(diesel::result::Error),
 }
 
-impl fmt::Display for Error {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl std::fmt::Display for Error {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Connect(error) => write!(formatter, "connecting: {error}"),
             Self::Query(error) => write!(formatter, "{error}"),
@@ -161,14 +155,14 @@ impl fmt::Display for Error {
 impl std::error::Error for Error {}
 
 pub struct Held {
-    connection: Connection,
+    connection: crate::Connection,
     lock: Lock,
 }
 
 impl Held {
     pub async fn lost(&mut self) -> Lost {
-        let mut notifications = pin!(self.connection.notifications_stream());
-        let next = future::poll_fn(|context| notifications.as_mut().poll_next(context)).await;
+        let mut notifications = std::pin::pin!(self.connection.notifications_stream());
+        let next = std::future::poll_fn(|context| notifications.as_mut().poll_next(context)).await;
         match next {
             None => Lost(None),
             Some(Err(error)) => Lost(Some(error)),
@@ -188,7 +182,7 @@ impl Held {
             .map_err(|error| MigrateError(error.into()))?;
         let ran = tokio::task::spawn_blocking(move || {
             let mut connection = diesel_async::async_connection_wrapper::AsyncConnectionWrapper::<
-                Connection,
+                crate::Connection,
             >::from(connection);
             let versions = connection.run_pending_migrations(MIGRATIONS)?;
             Ok(versions.iter().map(ToString::to_string).collect())
@@ -196,7 +190,7 @@ impl Held {
         match ran.await {
             Ok(ran) => ran.map_err(MigrateError),
             Err(error) => match error.try_into_panic() {
-                Ok(panicked) => panic::resume_unwind(panicked),
+                Ok(panicked) => std::panic::resume_unwind(panicked),
                 Err(cancelled) => Err(MigrateError(cancelled.into())),
             },
         }
@@ -204,10 +198,10 @@ impl Held {
 }
 
 #[derive(Debug)]
-pub struct Lost(Option<DieselError>);
+pub struct Lost(Option<diesel::result::Error>);
 
-impl fmt::Display for Lost {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl std::fmt::Display for Lost {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str("the session that held the lock ended")?;
         match &self.0 {
             Some(error) => write!(formatter, ": {error}"),
@@ -221,8 +215,8 @@ impl std::error::Error for Lost {}
 #[derive(Debug)]
 pub struct MigrateError(Box<dyn std::error::Error + Send + Sync>);
 
-impl fmt::Display for MigrateError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl std::fmt::Display for MigrateError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(formatter, "migrating: {}", self.0)
     }
 }

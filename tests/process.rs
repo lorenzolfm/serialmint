@@ -1,3 +1,5 @@
+use tokio::io::AsyncReadExt as _;
+use tokio::io::AsyncWriteExt as _;
 #[path = "process/booted.rs"]
 mod booted;
 #[path = "process/collector.rs"]
@@ -23,37 +25,9 @@ mod proto {
     tonic::include_proto!("scaffold.v1");
 }
 
-use std::{
-    fs, io,
-    net::{SocketAddr, TcpListener},
-    num::NonZeroUsize,
-    path::{Path, PathBuf},
-    time::Duration,
-};
+const WAIT_MAX: std::time::Duration = std::time::Duration::from_secs(30);
 
-use database::{
-    Database, WaitTimeout,
-    lock::{Held, Lock},
-};
-
-use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    net::TcpStream,
-    process::{Child, Command},
-    time::{sleep, timeout},
-};
-use tonic::transport::{Channel, Endpoint};
-use tonic_health::pb::{
-    HealthCheckRequest, health_check_response::ServingStatus, health_client::HealthClient,
-};
-use tonic_reflection::pb::v1::{
-    ServerReflectionRequest, server_reflection_client::ServerReflectionClient,
-    server_reflection_request::MessageRequest, server_reflection_response::MessageResponse,
-};
-
-const WAIT_MAX: Duration = Duration::from_secs(30);
-
-const CONNECTION_WAIT_MAX: WaitTimeout = WaitTimeout::new(WAIT_MAX).unwrap();
+const CONNECTION_WAIT_MAX: database::WaitTimeout = database::WaitTimeout::new(WAIT_MAX).unwrap();
 
 const NO_DATABASE: &str = "postgres://scaffold@127.0.0.1:1/scaffold";
 
@@ -72,8 +46,10 @@ const BLIND_INDEX: (&str, &str) = (
 const DRAIN: (&str, &str) = ("DRAIN_SECONDS", "0");
 const MIGRATE_WAIT: (&str, &str) = ("MIGRATE_WAIT_SECONDS", "60");
 
-async fn hold(database_url: &str, lock: Lock) -> Held {
-    let database = Database::build(database_url, NonZeroUsize::MIN, CONNECTION_WAIT_MAX).unwrap();
+async fn hold(database_url: &str, lock: database::lock::Lock) -> database::lock::Held {
+    let database =
+        database::Database::build(database_url, std::num::NonZeroUsize::MIN, CONNECTION_WAIT_MAX)
+            .unwrap();
     database.acquire(lock).await.unwrap()
 }
 
@@ -114,12 +90,14 @@ async fn serves_on_both_sockets_until_sigterm() {
         ],
     );
 
-    let health = HealthClient::new(channel)
-        .check(HealthCheckRequest { service: "scaffold.v1.ScaffoldService".to_owned() })
+    let health = tonic_health::pb::health_client::HealthClient::new(channel)
+        .check(tonic_health::pb::HealthCheckRequest {
+            service: "scaffold.v1.ScaffoldService".to_owned(),
+        })
         .await
         .unwrap()
         .into_inner();
-    assert_eq!(health.status(), ServingStatus::Serving);
+    assert_eq!(health.status(), tonic_health::pb::health_check_response::ServingStatus::Serving);
 
     let response = get_healthz(rest_address).await;
     assert!(response.starts_with("HTTP/1.1 204 No Content\r\n"), "{response}");
@@ -132,8 +110,9 @@ async fn reads_the_settings_files_in_its_working_directory() {
     let (grpc_address, rest_address) = free_addresses();
     let directory = directory("reads_the_settings_files_in_its_working_directory");
     let base = format!("GRPC_SOCKET={grpc_address}\nREST_SOCKET=127.0.0.1:1\n{}", others());
-    fs::write(directory.join(".env"), base).unwrap();
-    fs::write(directory.join(".env.override"), format!("REST_SOCKET={rest_address}\n")).unwrap();
+    std::fs::write(directory.join(".env"), base).unwrap();
+    std::fs::write(directory.join(".env.override"), format!("REST_SOCKET={rest_address}\n"))
+        .unwrap();
 
     let test_database = database::testing::test_database().await;
     let mut server = binary(&directory, &[("DATABASE_URL", test_database.url())]).spawn().unwrap();
@@ -160,10 +139,10 @@ async fn a_wrong_setting_stops_the_boot_and_is_named() {
     for Refused { name, base, over, environment, error } in refusals() {
         let directory = directory(&format!("a_wrong_setting_stops_the_boot_and_is_named_{name}"));
         if let Some(base) = base {
-            fs::write(directory.join(".env"), base).unwrap();
+            std::fs::write(directory.join(".env"), base).unwrap();
         }
         if let Some(over) = over {
-            fs::write(directory.join(".env.override"), over).unwrap();
+            std::fs::write(directory.join(".env.override"), over).unwrap();
         }
 
         let stderr = refused(&directory, environment).await;
@@ -388,41 +367,41 @@ fn padded(bytes: usize) -> String {
 #[tokio::test]
 async fn a_settings_file_that_cant_be_opened_stops_the_boot() {
     let directory = directory("a_settings_file_that_cant_be_opened_stops_the_boot");
-    fs::write(directory.join(".env"), sockets()).unwrap();
+    std::fs::write(directory.join(".env"), sockets()).unwrap();
     let link = directory.join(".env.override");
     std::os::unix::fs::symlink(".env.override", &link).unwrap();
-    let opened = fs::File::open(&link).unwrap_err();
+    let opened = std::fs::File::open(&link).unwrap_err();
 
     let stderr = refused(&directory, &[("DATABASE_URL", NO_DATABASE)]).await;
     assert_eq!(stderr, format!("Error: \".env.override: {opened}\"\n"));
 }
 
-async fn refused(directory: &Path, environment: &[(&str, &str)]) -> String {
+async fn refused(directory: &std::path::Path, environment: &[(&str, &str)]) -> String {
     let output = binary(directory, environment).output();
-    let output = timeout(WAIT_MAX, output).await.unwrap().unwrap();
+    let output = tokio::time::timeout(WAIT_MAX, output).await.unwrap().unwrap();
     assert!(!output.status.success(), "{}", output.status);
     String::from_utf8(output.stderr).unwrap()
 }
 
-fn free_addresses() -> (SocketAddr, SocketAddr) {
-    let free = || TcpListener::bind("127.0.0.1:0").unwrap();
+fn free_addresses() -> (std::net::SocketAddr, std::net::SocketAddr) {
+    let free = || std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let (grpc, rest) = (free(), free());
     (grpc.local_addr().unwrap(), rest.local_addr().unwrap())
 }
 
-fn directory(name: &str) -> PathBuf {
-    let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
-    match fs::remove_dir_all(&path) {
+fn directory(name: &str) -> std::path::PathBuf {
+    let path = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
+    match std::fs::remove_dir_all(&path) {
         Ok(()) => {},
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {},
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {},
         Err(error) => panic!("{}: {error}", path.display()),
     }
-    fs::create_dir(&path).unwrap();
+    std::fs::create_dir(&path).unwrap();
     path
 }
 
-fn binary(directory: &Path, environment: &[(&str, &str)]) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_scaffold"));
+fn binary(directory: &std::path::Path, environment: &[(&str, &str)]) -> tokio::process::Command {
+    let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_scaffold"));
     command.current_dir(directory).env_clear().envs(environment.iter().copied()).kill_on_drop(true);
     command
 }
@@ -449,7 +428,7 @@ async fn a_socket_that_cant_be_bound_stops_the_boot_and_is_logged() {
     for variable in ["GRPC_SOCKET", "REST_SOCKET"] {
         let collector = collector::Collector::start().await;
         let endpoint = collector.endpoint();
-        let held = TcpListener::bind("127.0.0.1:0").unwrap();
+        let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let held_address = held.local_addr().unwrap();
         let (free, _) = free_addresses();
         let (grpc_address, rest_address) =
@@ -473,7 +452,7 @@ async fn a_socket_that_cant_be_bound_stops_the_boot_and_is_logged() {
         ];
 
         let output = binary(&directory, &environment).output();
-        let output = timeout(WAIT_MAX, output).await.unwrap().unwrap();
+        let output = tokio::time::timeout(WAIT_MAX, output).await.unwrap().unwrap();
         assert_eq!(output.status.code(), Some(1), "{variable}: {}", output.status);
         assert_eq!(String::from_utf8(output.stderr).unwrap(), "", "{variable}");
         let stdout = String::from_utf8(output.stdout).unwrap();
@@ -492,18 +471,23 @@ fn line_of<'text>(text: &'text str, part: &str) -> &'text str {
     lines[0]
 }
 
-async fn terminate(server: &mut Child) {
+async fn terminate(server: &mut tokio::process::Child) {
     let pid = server.id().unwrap().to_string();
-    let kill_status = Command::new("kill").args(["-TERM", &pid]).status().await.unwrap();
+    let kill_status =
+        tokio::process::Command::new("kill").args(["-TERM", &pid]).status().await.unwrap();
     assert!(kill_status.success());
 
-    let exit_status = timeout(WAIT_MAX, server.wait()).await.unwrap().unwrap();
+    let exit_status = tokio::time::timeout(WAIT_MAX, server.wait()).await.unwrap().unwrap();
     assert!(exit_status.success(), "{exit_status}");
 }
 
-async fn connect(server: &mut Child, grpc_address: SocketAddr) -> Channel {
-    let endpoint = Endpoint::from_shared(format!("http://{grpc_address}")).unwrap();
-    let connected = timeout(WAIT_MAX, async {
+async fn connect(
+    server: &mut tokio::process::Child,
+    grpc_address: std::net::SocketAddr,
+) -> tonic::transport::Channel {
+    let endpoint =
+        tonic::transport::Endpoint::from_shared(format!("http://{grpc_address}")).unwrap();
+    let connected = tokio::time::timeout(WAIT_MAX, async {
         loop {
             if let Ok(channel) = endpoint.connect().await {
                 return channel;
@@ -511,37 +495,47 @@ async fn connect(server: &mut Child, grpc_address: SocketAddr) -> Channel {
             if let Some(status) = server.try_wait().unwrap() {
                 panic!("the server exited before it served, {status}");
             }
-            sleep(Duration::from_millis(10)).await;
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
     });
     connected.await.unwrap()
 }
 
-async fn list_services(channel: Channel) -> Vec<String> {
-    let request = ServerReflectionRequest {
+async fn list_services(channel: tonic::transport::Channel) -> Vec<String> {
+    let request = tonic_reflection::pb::v1::ServerReflectionRequest {
         host: String::new(),
-        message_request: Some(MessageRequest::ListServices(String::new())),
+        message_request: Some(
+            tonic_reflection::pb::v1::server_reflection_request::MessageRequest::ListServices(
+                String::new(),
+            ),
+        ),
     };
-    let response = ServerReflectionClient::new(channel)
-        .server_reflection_info(tokio_stream::once(request))
-        .await
-        .unwrap()
-        .into_inner()
-        .message()
-        .await
-        .unwrap()
-        .unwrap();
-    let Some(MessageResponse::ListServicesResponse(list)) = response.message_response else {
+    let response =
+        tonic_reflection::pb::v1::server_reflection_client::ServerReflectionClient::new(channel)
+            .server_reflection_info(tokio_stream::once(request))
+            .await
+            .unwrap()
+            .into_inner()
+            .message()
+            .await
+            .unwrap()
+            .unwrap();
+    let Some(
+        tonic_reflection::pb::v1::server_reflection_response::MessageResponse::ListServicesResponse(
+            list,
+        ),
+    ) = response.message_response
+    else {
         panic!("{:?}", response.message_response);
     };
     list.service.into_iter().map(|service| service.name).collect()
 }
 
-async fn get_healthz(rest_address: SocketAddr) -> String {
-    let mut stream = TcpStream::connect(rest_address).await.unwrap();
+async fn get_healthz(rest_address: std::net::SocketAddr) -> String {
+    let mut stream = tokio::net::TcpStream::connect(rest_address).await.unwrap();
     let request = b"GET /healthz HTTP/1.1\r\nHost: scaffold\r\nConnection: close\r\n\r\n";
     stream.write_all(request).await.unwrap();
     let mut response = String::new();
-    timeout(WAIT_MAX, stream.read_to_string(&mut response)).await.unwrap().unwrap();
+    tokio::time::timeout(WAIT_MAX, stream.read_to_string(&mut response)).await.unwrap().unwrap();
     response
 }

@@ -1,37 +1,40 @@
-use seal::{Ciphertext, Regular, Sensitive};
+use crate::Run as _;
+use diesel::expression::SelectableHelper as _;
+use diesel::expression_methods::ExpressionMethods as _;
+use diesel::query_dsl::QueryDsl as _;
 
-use crate::{
-    Error, ReadConnection, WriteConnection,
-    prelude::*,
-    schema::key_checks,
-    types::{BlindIndex, SealedBytea, Tautology},
-};
-
-#[derive(Debug, Clone, PartialEq, Queryable, Selectable)]
-#[diesel(table_name = key_checks, check_for_backend(diesel::pg::Pg))]
+#[derive(
+    Debug, Clone, PartialEq, diesel::deserialize::Queryable, diesel::expression::Selectable,
+)]
+#[diesel(table_name = crate::schema::key_checks, check_for_backend(diesel::pg::Pg))]
 pub struct KeyChecks {
-    pub sensitive: SealedBytea<Sensitive>,
-    pub regular: SealedBytea<Regular>,
-    pub blind_index: BlindIndex,
+    pub sensitive: crate::types::SealedBytea<seal::Sensitive>,
+    pub regular: crate::types::SealedBytea<seal::Regular>,
+    pub blind_index: crate::types::BlindIndex,
 }
 
-pub async fn find(connection: &mut ReadConnection<'_>) -> Result<Option<KeyChecks>, Error> {
-    key_checks::table.select(KeyChecks::as_select()).load_at_most_one(connection).await
+pub async fn find(
+    connection: &mut crate::ReadConnection<'_>,
+) -> Result<Option<KeyChecks>, crate::Error> {
+    crate::schema::key_checks::table
+        .select(KeyChecks::as_select())
+        .load_at_most_one(connection)
+        .await
 }
 
 pub async fn create(
-    connection: &mut WriteConnection<'_>,
-    sensitive: &Ciphertext<Sensitive>,
-    regular: &Ciphertext<Regular>,
+    connection: &mut crate::WriteConnection<'_>,
+    sensitive: &seal::Ciphertext<seal::Sensitive>,
+    regular: &seal::Ciphertext<seal::Regular>,
     blind_index: &blind_index::KeyCheckBlindIndex,
-) -> Result<(), Error> {
+) -> Result<(), crate::Error> {
     let now = connection.now();
-    let insert = diesel::insert_into(key_checks::table).values((
-        key_checks::id.eq(Tautology),
-        key_checks::created_at.eq(now),
-        key_checks::sensitive.eq(SealedBytea::from(sensitive)),
-        key_checks::regular.eq(SealedBytea::from(regular)),
-        key_checks::blind_index.eq(BlindIndex::from(blind_index)),
+    let insert = diesel::insert_into(crate::schema::key_checks::table).values((
+        crate::schema::key_checks::id.eq(crate::types::Tautology),
+        crate::schema::key_checks::created_at.eq(now),
+        crate::schema::key_checks::sensitive.eq(crate::types::SealedBytea::from(sensitive)),
+        crate::schema::key_checks::regular.eq(crate::types::SealedBytea::from(regular)),
+        crate::schema::key_checks::blind_index.eq(crate::types::BlindIndex::from(blind_index)),
     ));
     insert.execute_one(connection).await
 }

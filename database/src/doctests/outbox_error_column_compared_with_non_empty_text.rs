@@ -1,4 +1,4 @@
-use database::{prelude::*, schema::outbox, types::NonEmptyText};
+use diesel::expression_methods::ExpressionMethods as _;
 
-let text = NonEmptyText::try_from("refused".to_owned()).unwrap();
-let _ = outbox::last_error.eq(text);
+let text = database::types::NonEmptyText::try_from("refused".to_owned()).unwrap();
+let _ = database::schema::outbox::last_error.eq(text);

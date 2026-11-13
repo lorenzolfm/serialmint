@@ -3,6 +3,8 @@ allow-expect-in-tests = true
 
 allow-panic-in-tests = true
 
+warn-on-all-wildcard-imports = true
+
 disallowed-types = [
   { path = "diesel::dsl::now", reason = "use connection.now(), the transaction's one time" },
   { path = "diesel::dsl::today", reason = "use connection.now(), the transaction's one time" },

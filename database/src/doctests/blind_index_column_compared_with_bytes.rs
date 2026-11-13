@@ -1,3 +1,3 @@
-use database::{prelude::*, schema::samples};
+use diesel::expression_methods::ExpressionMethods as _;
 
-let _ = samples::secret_blind_index.eq([0_u8; 32]);
+let _ = database::schema::samples::secret_blind_index.eq([0_u8; 32]);

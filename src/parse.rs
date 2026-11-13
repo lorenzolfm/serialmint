@@ -1,12 +1,3 @@
-use std::fmt;
-
-use database::types::{
-    NonEmptyBytea, NonEmptyText, NonNegativeBigint, NonNegativeInteger, NonNegativeSmallint,
-    PositiveBigint, PositiveInteger, PositiveSmallint, Tautology, Uuidv7,
-};
-use scaffold::features::samples::PageSize;
-use uuid::Uuid;
-
 pub(crate) trait FromWire<W>: Sized {
     fn from_wire(wire: W) -> Result<Self, String>;
 }
@@ -17,8 +8,8 @@ pub(crate) struct FieldError {
     error: String,
 }
 
-impl fmt::Display for FieldError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl std::fmt::Display for FieldError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(formatter, "{} {}", self.field, self.error)
     }
 }
@@ -56,14 +47,14 @@ macro_rules! from_wire {
 }
 
 from_wire! {
-    NonEmptyText: String,
-    NonEmptyBytea: Vec<u8>,
-    PositiveInteger: i32,
-    PositiveBigint: i64,
-    NonNegativeInteger: i32,
-    NonNegativeBigint: i64,
-    Tautology: bool,
-    PageSize: u32,
+    database::types::NonEmptyText: String,
+    database::types::NonEmptyBytea: Vec<u8>,
+    database::types::PositiveInteger: i32,
+    database::types::PositiveBigint: i64,
+    database::types::NonNegativeInteger: i32,
+    database::types::NonNegativeBigint: i64,
+    database::types::Tautology: bool,
+    scaffold::features::samples::PageSize: u32,
 }
 
 macro_rules! from_wire_smallint {
@@ -80,32 +71,30 @@ macro_rules! from_wire_smallint {
     };
 }
 
-from_wire_smallint!(PositiveSmallint, NonNegativeSmallint);
+from_wire_smallint!(database::types::PositiveSmallint, database::types::NonNegativeSmallint);
 
-impl FromWire<String> for Uuidv7 {
+impl FromWire<String> for database::types::Uuidv7 {
     fn from_wire(wire: String) -> Result<Self, String> {
-        let uuid = Uuid::try_parse(&wire).map_err(|_| "is not a uuid".to_owned())?;
+        let uuid = uuid::Uuid::try_parse(&wire).map_err(|_| "is not a uuid".to_owned())?;
         Self::try_from(uuid).map_err(|error| error.to_string())
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use database::types::{NonEmptyText, PositiveInteger, PositiveSmallint};
-
-    fn refusal<T: std::fmt::Debug>(parsed: Result<T, super::FieldError>) -> String {
+    fn refusal<T: std::fmt::Debug>(parsed: Result<T, crate::parse::FieldError>) -> String {
         parsed.unwrap_err().to_string()
     }
 
     #[test]
     fn a_field_is_its_type_or_an_error_naming_it() {
         let positive_integer = 1;
-        let parsed: PositiveInteger = parse!(positive_integer).unwrap();
+        let parsed: database::types::PositiveInteger = parse!(positive_integer).unwrap();
         assert_eq!(*parsed, 1);
 
         let positive_integer = 0;
         assert_eq!(
-            refusal::<PositiveInteger>(parse!(positive_integer)),
+            refusal::<database::types::PositiveInteger>(parse!(positive_integer)),
             "positive_integer is not positive"
         );
     }
@@ -113,18 +102,21 @@ mod tests {
     #[test]
     fn an_optional_field_is_none_absent_and_parsed_as_the_field_present() {
         let nickname: Option<String> = None;
-        let parsed: Option<NonEmptyText> = parse!(nickname).unwrap();
+        let parsed: Option<database::types::NonEmptyText> = parse!(nickname).unwrap();
         assert_eq!(parsed, None);
 
         let nickname = Some("a".to_owned());
-        let parsed: Option<NonEmptyText> = parse!(nickname).unwrap();
+        let parsed: Option<database::types::NonEmptyText> = parse!(nickname).unwrap();
         assert_eq!(parsed.as_deref(), Some("a"));
 
         let nickname = Some(String::new());
-        assert_eq!(refusal::<Option<NonEmptyText>>(parse!(nickname)), "nickname is empty");
+        assert_eq!(
+            refusal::<Option<database::types::NonEmptyText>>(parse!(nickname)),
+            "nickname is empty"
+        );
 
         let rank = Some(32768);
-        let refused = refusal::<Option<PositiveSmallint>>(parse!(rank));
+        let refused = refusal::<Option<database::types::PositiveSmallint>>(parse!(rank));
         assert_eq!(refused, "rank is out of a smallint's range");
     }
 }

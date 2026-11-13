@@ -1,27 +1,11 @@
-use std::time::Duration;
-
-use database::lock::Lock;
-use opentelemetry_proto::tonic::{
-    metrics::v1::{metric::Data, number_data_point::Value},
-    resource::v1::Resource,
-};
-use tokio::time::{Instant, sleep, timeout};
-use tokio_postgres::{Client, NoTls};
-
-use super::{
-    BLIND_INDEX, LOG, REGULAR, SENSITIVE, VERSION, WAIT_MAX, binary,
-    booted::{Booted, rest, sample_json},
-    collector::{self, Collector},
-    directory, hold,
-};
-
 const LEADING: &str = " leading";
 const STOPPED: &str = "the leader's tasks stopped, so its lock goes";
 
-const PENDING_FOR: Duration = Duration::from_secs(1);
+const PENDING_FOR: std::time::Duration = std::time::Duration::from_secs(1);
 
-async fn look(database_url: &str) -> Client {
-    let (client, connection) = tokio_postgres::connect(database_url, NoTls).await.unwrap();
+async fn look(database_url: &str) -> tokio_postgres::Client {
+    let (client, connection) =
+        tokio_postgres::connect(database_url, tokio_postgres::NoTls).await.unwrap();
     tokio::spawn(connection);
     client
 }
@@ -29,7 +13,7 @@ async fn look(database_url: &str) -> Client {
 const LOCKS: &str = "locktype = 'advisory' AND classid = 1396916550 AND objid IN (1, 2) \
                      AND objsubid = 1";
 
-async fn advisory(client: &Client) -> (i64, i64) {
+async fn advisory(client: &tokio_postgres::Client) -> (i64, i64) {
     let row = client
         .query_one(
             &format!(
@@ -46,10 +30,10 @@ async fn advisory(client: &Client) -> (i64, i64) {
     (row.get(0), row.get(1))
 }
 
-async fn until_advisory(client: &Client, expected: (i64, i64)) {
-    let waited = timeout(WAIT_MAX, async {
+async fn until_advisory(client: &tokio_postgres::Client, expected: (i64, i64)) {
+    let waited = tokio::time::timeout(crate::WAIT_MAX, async {
         while advisory(client).await != expected {
-            sleep(Duration::from_millis(20)).await;
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
     });
     let found = || async { advisory(client).await };
@@ -72,8 +56,8 @@ async fn leader_and_standby(
     name: &str,
     database_url: &str,
     environment: &[(&str, &str)],
-    look: &Client,
-) -> (Booted, Booted) {
+    look: &tokio_postgres::Client,
+) -> (crate::booted::Booted, crate::booted::Booted) {
     leader_and_standby_apart(name, database_url, environment, environment, look).await
 }
 
@@ -82,17 +66,20 @@ async fn leader_and_standby_apart(
     database_url: &str,
     leader_environment: &[(&str, &str)],
     standby_environment: &[(&str, &str)],
-    look: &Client,
-) -> (Booted, Booted) {
-    let leader = Booted::start(&format!("{name}_leader"), database_url, leader_environment).await;
+    look: &tokio_postgres::Client,
+) -> (crate::booted::Booted, crate::booted::Booted) {
+    let leader =
+        crate::booted::Booted::start(&format!("{name}_leader"), database_url, leader_environment)
+            .await;
     leader.line(LEADING).await;
     let standby =
-        Booted::start(&format!("{name}_standby"), database_url, standby_environment).await;
+        crate::booted::Booted::start(&format!("{name}_standby"), database_url, standby_environment)
+            .await;
     until_advisory(look, (1, 1)).await;
     (leader, standby)
 }
 
-async fn end_the_session(look: &Client, granted: bool) {
+async fn end_the_session(look: &tokio_postgres::Client, granted: bool) {
     let ended = look
         .query_one(
             &format!(
@@ -112,8 +99,8 @@ async fn end_the_session(look: &Client, granted: bool) {
 async fn two_that_boot_together_on_an_empty_database_both_get_ready_and_each_migration_ran_once() {
     let test_database = database::testing::empty_test_database().await;
     let (first, second) = tokio::join!(
-        Booted::start("boot_together_first", test_database.url(), &[]),
-        Booted::start("boot_together_second", test_database.url(), &[]),
+        crate::booted::Booted::start("boot_together_first", test_database.url(), &[]),
+        crate::booted::Booted::start("boot_together_second", test_database.url(), &[]),
     );
 
     let (first, second) = tokio::join!(first.terminate(), second.terminate());
@@ -139,13 +126,18 @@ async fn two_that_boot_together_on_an_empty_database_both_get_ready_and_each_mig
 async fn one_that_boots_while_another_holds_the_migrations_lock_waits_then_runs_none() {
     let test_database = database::testing::test_database().await;
     let look = look(test_database.url()).await;
-    let held = hold(test_database.url(), Lock::Migrations).await;
+    let held = crate::hold(test_database.url(), database::lock::Lock::Migrations).await;
 
     let url = test_database.url().to_owned();
     let mut booting =
-        tokio::spawn(async move { Booted::start("waits_to_migrate", &url, &[]).await });
+        tokio::spawn(
+            async move { crate::booted::Booted::start("waits_to_migrate", &url, &[]).await },
+        );
     until_advisory(&look, (1, 1)).await;
-    assert!(timeout(PENDING_FOR, &mut booting).await.is_err(), "ready while the lock was held");
+    assert!(
+        tokio::time::timeout(PENDING_FOR, &mut booting).await.is_err(),
+        "ready while the lock was held"
+    );
 
     drop(held);
     let booted = booting.await.unwrap();
@@ -158,28 +150,31 @@ async fn one_that_boots_while_another_holds_the_migrations_lock_waits_then_runs_
 #[tokio::test]
 async fn one_that_cant_take_the_migrations_lock_before_its_deadline_exits_1() {
     let test_database = database::testing::test_database().await;
-    let _held = hold(test_database.url(), Lock::Migrations).await;
-    let directory = directory("cant_take_the_migrations_lock");
+    let _held = crate::hold(test_database.url(), database::lock::Lock::Migrations).await;
+    let directory = crate::directory("cant_take_the_migrations_lock");
     let environment = [
         ("GRPC_SOCKET", "127.0.0.1:0"),
         ("REST_SOCKET", "127.0.0.1:0"),
         ("DATABASE_URL", test_database.url()),
-        SENSITIVE,
-        REGULAR,
-        BLIND_INDEX,
-        LOG,
-        VERSION,
+        crate::SENSITIVE,
+        crate::REGULAR,
+        crate::BLIND_INDEX,
+        crate::LOG,
+        crate::VERSION,
         ("DRAIN_SECONDS", "0"),
         ("MIGRATE_WAIT_SECONDS", "1"),
     ];
 
-    let started = Instant::now();
-    let output = timeout(WAIT_MAX, binary(&directory, &environment).output()).await.unwrap();
+    let started = tokio::time::Instant::now();
+    let output =
+        tokio::time::timeout(crate::WAIT_MAX, crate::binary(&directory, &environment).output())
+            .await
+            .unwrap();
     let output = output.unwrap();
     let took = started.elapsed();
     let stdout = String::from_utf8(output.stdout).unwrap();
     assert_eq!(output.status.code(), Some(1), "{}: {stdout}", output.status);
-    assert!(took >= Duration::from_secs(1), "{took:?}");
+    assert!(took >= std::time::Duration::from_secs(1), "{took:?}");
     let line = "stopped error=MIGRATE_WAIT_SECONDS=1: the migrations' lock was held for all of it";
     assert!(stdout.contains(line), "{stdout}");
     assert!(!stdout.contains("listening"), "{stdout}");
@@ -193,7 +188,7 @@ async fn of_two_that_run_one_holds_the_leaders_lock_and_both_are_ready() {
     let (leader, standby) = leader_and_standby("two_run", test_database.url(), &[], &look).await;
 
     for booted in [&leader, &standby] {
-        let ready = rest(booted.rest_address, "GET", "/readyz", &[], "").await;
+        let ready = crate::booted::rest(booted.rest_address, "GET", "/readyz", &[], "").await;
         assert!(ready.starts_with("HTTP/1.1 200 OK\r\n"), "{ready}");
     }
     assert_eq!(advisory(&look).await, (1, 1));
@@ -213,7 +208,7 @@ async fn at_sigterm_to_the_leader_the_standby_takes_the_lock_once_the_leaders_ta
     let ended = leader.terminate().await;
     ended.well();
     let took_over = standby.line(LEADING).await;
-    let stopped = super::line_of(&ended.stdout, STOPPED);
+    let stopped = crate::line_of(&ended.stdout, STOPPED);
     assert!(written_at(stopped) < written_at(&took_over), "{stopped}\n{took_over}");
     until_advisory(&look, (1, 0)).await;
 
@@ -222,7 +217,7 @@ async fn at_sigterm_to_the_leader_the_standby_takes_the_lock_once_the_leaders_ta
 
 #[tokio::test]
 async fn at_sigterm_to_a_standby_it_exits_within_the_drain_window_and_never_takes_the_lock() {
-    let drain = Duration::from_secs(2);
+    let drain = std::time::Duration::from_secs(2);
     let test_database = database::testing::test_database().await;
     let look = look(test_database.url()).await;
     let standby_environment = [("DRAIN_SECONDS", "2")];
@@ -239,7 +234,7 @@ async fn at_sigterm_to_a_standby_it_exits_within_the_drain_window_and_never_take
     let ended = standby.ended(signalled).await;
     ended.well();
     assert!(ended.took >= drain, "{:?}", ended.took);
-    assert!(ended.took < drain + Duration::from_secs(2), "{:?}", ended.took);
+    assert!(ended.took < drain + std::time::Duration::from_secs(2), "{:?}", ended.took);
     assert!(!ended.stdout.contains(LEADING), "{}", ended.stdout);
 }
 
@@ -252,10 +247,10 @@ async fn a_leader_whose_session_ends_stops_its_tasks_and_exits_1() {
 
     end_the_session(&look, true).await;
     standby.line(LEADING).await;
-    let ended = leader.ended(Instant::now()).await;
+    let ended = leader.ended(tokio::time::Instant::now()).await;
     assert_eq!(ended.status.code(), Some(1), "{}: {}", ended.status, ended.stdout);
-    super::line_of(&ended.stdout, STOPPED);
-    let stopped = super::line_of(&ended.stdout, "stopped error=leader: the session that held");
+    crate::line_of(&ended.stdout, STOPPED);
+    let stopped = crate::line_of(&ended.stdout, "stopped error=leader: the session that held");
     assert!(stopped.contains(" ERROR "), "{stopped}");
     until_advisory(&look, (1, 0)).await;
 
@@ -273,7 +268,7 @@ async fn a_standby_whose_wait_fails_waits_again() {
     assert!(failed.contains(" WARN ") && failed.contains(" retry_seconds=5"), "{failed}");
     until_advisory(&look, (1, 0)).await;
     until_advisory(&look, (1, 1)).await;
-    let ready = rest(standby.rest_address, "GET", "/readyz", &[], "").await;
+    let ready = crate::booted::rest(standby.rest_address, "GET", "/readyz", &[], "").await;
     assert!(ready.starts_with("HTTP/1.1 200 OK\r\n"), "{ready}");
 
     let (leader, standby) = tokio::join!(leader.terminate(), standby.terminate());
@@ -301,12 +296,19 @@ async fn at_sigkill_to_the_leader_the_standby_takes_the_lock_once_the_server_see
 #[tokio::test]
 async fn the_gauges_come_from_the_leader_alone() {
     let test_database = database::testing::test_database().await;
-    let maker = Booted::start("gauge_maker", test_database.url(), &[]).await;
-    let created = rest(maker.rest_address, "POST", "/samples", &[], &sample_json("a")).await;
+    let maker = crate::booted::Booted::start("gauge_maker", test_database.url(), &[]).await;
+    let created = crate::booted::rest(
+        maker.rest_address,
+        "POST",
+        "/samples",
+        &[],
+        &crate::booted::sample_json("a"),
+    )
+    .await;
     assert!(created.starts_with("HTTP/1.1 201 Created\r\n"), "{created}");
     maker.terminate().await.well();
 
-    let collector = Collector::start().await;
+    let collector = crate::collector::Collector::start().await;
     let endpoint = collector.endpoint();
     let environment = [("OTEL_EXPORTER_OTLP_ENDPOINT", endpoint.as_str())];
     let look = look(test_database.url()).await;
@@ -320,15 +322,16 @@ async fn the_gauges_come_from_the_leader_alone() {
     look.batch_execute(messages).await.unwrap();
     let (leader, standby) =
         leader_and_standby("gauge", test_database.url(), &environment, &look).await;
-    let listed = rest(standby.rest_address, "GET", "/samples", &[], "").await;
+    let listed = crate::booted::rest(standby.rest_address, "GET", "/samples", &[], "").await;
     assert!(listed.starts_with("HTTP/1.1 200 OK\r\n"), "{listed}");
     standby.terminate().await.well();
     leader.terminate().await.well();
 
-    let instance =
-        |resource: &Resource| collector::attribute(&resource.attributes, "service.instance.id");
+    let instance = |resource: &opentelemetry_proto::tonic::resource::v1::Resource| {
+        crate::collector::attribute(&resource.attributes, "service.instance.id")
+    };
     let logs = collector.logs();
-    let leading = logs.iter().find(|(_, record)| collector::body(record) == "leading");
+    let leading = logs.iter().find(|(_, record)| crate::collector::body(record) == "leading");
     let leader_instance = instance(&leading.unwrap().0).unwrap();
     let metrics = collector.metrics();
     let instances: Vec<_> = metrics.iter().filter_map(|(resource, _)| instance(resource)).collect();
@@ -341,13 +344,21 @@ async fn the_gauges_come_from_the_leader_alone() {
             assert_eq!(instance(resource).as_deref(), Some(leader_instance.as_str()), "{name}");
         }
         let (_, last) = gauges.last().unwrap();
-        let Some(Data::Gauge(gauge)) = &last.data else { panic!("{last:?}") };
+        let Some(opentelemetry_proto::tonic::metrics::v1::metric::Data::Gauge(gauge)) = &last.data
+        else {
+            panic!("{last:?}")
+        };
         let mut points: Vec<(String, i64)> = gauge
             .data_points
             .iter()
             .map(|point| {
-                let state = collector::attribute(&point.attributes, state).unwrap();
-                let Some(Value::AsInt(count)) = point.value else { panic!("{point:?}") };
+                let state = crate::collector::attribute(&point.attributes, state).unwrap();
+                let Some(opentelemetry_proto::tonic::metrics::v1::number_data_point::Value::AsInt(
+                    count,
+                )) = point.value
+                else {
+                    panic!("{point:?}")
+                };
                 (state, count)
             })
             .collect();

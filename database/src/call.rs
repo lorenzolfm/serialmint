@@ -1,10 +1,4 @@
-use std::{panic::Location, time::Instant};
-
-use diesel::result::{DatabaseErrorKind, Error as DieselError};
-use opentelemetry::KeyValue;
 use tracing_opentelemetry::OpenTelemetrySpanExt as _;
-
-use crate::{error::Refusal, metrics::Metrics};
 
 #[derive(Clone, Copy)]
 pub enum Operation {
@@ -47,34 +41,42 @@ pub(crate) enum ErrorType {
 }
 
 impl ErrorType {
-    pub(crate) fn of(refusal: &Refusal) -> Self {
+    pub(crate) fn of(refusal: &crate::error::Refusal) -> Self {
         match refusal {
-            Refusal::Query(DieselError::DatabaseError(kind, _)) => Self::refused(*kind),
-            Refusal::Query(DieselError::QueryBuilderError(_)) => Self::QueryBuilder,
-            Refusal::Query(DieselError::SerializationError(_)) => Self::Serialization,
-            Refusal::Query(DieselError::DeserializationError(_)) => Self::Deserialization,
-            Refusal::Query(_) => Self::Other,
-            Refusal::Aborted { first: _, own: DatabaseErrorKind::Unknown } => {
-                Self::InFailedSqlTransaction
+            crate::error::Refusal::Query(diesel::result::Error::DatabaseError(kind, _)) => {
+                Self::refused(*kind)
             },
-            Refusal::Aborted { first: _, own } => Self::refused(*own),
-            Refusal::RowCount { .. } => Self::RowCount,
+            crate::error::Refusal::Query(diesel::result::Error::QueryBuilderError(_)) => {
+                Self::QueryBuilder
+            },
+            crate::error::Refusal::Query(diesel::result::Error::SerializationError(_)) => {
+                Self::Serialization
+            },
+            crate::error::Refusal::Query(diesel::result::Error::DeserializationError(_)) => {
+                Self::Deserialization
+            },
+            crate::error::Refusal::Query(_) => Self::Other,
+            crate::error::Refusal::Aborted {
+                first: _,
+                own: diesel::result::DatabaseErrorKind::Unknown,
+            } => Self::InFailedSqlTransaction,
+            crate::error::Refusal::Aborted { first: _, own } => Self::refused(*own),
+            crate::error::Refusal::RowCount { .. } => Self::RowCount,
         }
     }
 
-    fn refused(kind: DatabaseErrorKind) -> Self {
-        use DatabaseErrorKind as Kind;
+    fn refused(kind: diesel::result::DatabaseErrorKind) -> Self {
         match kind {
-            Kind::UniqueViolation => Self::UniqueViolation,
-            Kind::ForeignKeyViolation => Self::ForeignKeyViolation,
-            Kind::UnableToSendCommand => Self::UnableToSendCommand,
-            Kind::SerializationFailure => Self::SerializationFailure,
-            Kind::ReadOnlyTransaction => Self::ReadOnlyTransaction,
-            Kind::RestrictViolation => Self::RestrictViolation,
-            Kind::NotNullViolation => Self::NotNullViolation,
-            Kind::CheckViolation => Self::CheckViolation,
-            Kind::ExclusionViolation => Self::ExclusionViolation,
-            Kind::ClosedConnection => Self::ClosedConnection,
+            diesel::result::DatabaseErrorKind::UniqueViolation => Self::UniqueViolation,
+            diesel::result::DatabaseErrorKind::ForeignKeyViolation => Self::ForeignKeyViolation,
+            diesel::result::DatabaseErrorKind::UnableToSendCommand => Self::UnableToSendCommand,
+            diesel::result::DatabaseErrorKind::SerializationFailure => Self::SerializationFailure,
+            diesel::result::DatabaseErrorKind::ReadOnlyTransaction => Self::ReadOnlyTransaction,
+            diesel::result::DatabaseErrorKind::RestrictViolation => Self::RestrictViolation,
+            diesel::result::DatabaseErrorKind::NotNullViolation => Self::NotNullViolation,
+            diesel::result::DatabaseErrorKind::CheckViolation => Self::CheckViolation,
+            diesel::result::DatabaseErrorKind::ExclusionViolation => Self::ExclusionViolation,
+            diesel::result::DatabaseErrorKind::ClosedConnection => Self::ClosedConnection,
             _ => Self::Unknown,
         }
     }
@@ -105,32 +107,32 @@ impl ErrorType {
 #[derive(Clone, Copy)]
 pub(crate) struct Call {
     operation: Operation,
-    site: &'static Location<'static>,
+    site: &'static std::panic::Location<'static>,
 }
 
 impl Call {
     #[track_caller]
     pub(crate) fn here(operation: Operation) -> Self {
-        Self { operation, site: Location::caller() }
+        Self { operation, site: std::panic::Location::caller() }
     }
 
     pub(crate) const fn operation(self) -> Operation {
         self.operation
     }
 
-    pub(crate) fn answered(self, sent: Instant) -> Answered {
+    pub(crate) fn answered(self, sent: std::time::Instant) -> Answered {
         Answered { call: self, seconds: sent.elapsed().as_secs_f64() }
     }
 
-    pub(crate) fn attributes(self, failure: Option<ErrorType>) -> Vec<KeyValue> {
+    pub(crate) fn attributes(self, failure: Option<ErrorType>) -> Vec<opentelemetry::KeyValue> {
         let mut attributes = Vec::with_capacity(5);
         attributes.extend([
-            KeyValue::new("code.file.path", self.site.file()),
-            KeyValue::new("code.line.number", i64::from(self.site.line())),
-            KeyValue::new("code.column.number", i64::from(self.site.column())),
+            opentelemetry::KeyValue::new("code.file.path", self.site.file()),
+            opentelemetry::KeyValue::new("code.line.number", i64::from(self.site.line())),
+            opentelemetry::KeyValue::new("code.column.number", i64::from(self.site.column())),
         ]);
         if let Some(failure) = failure {
-            attributes.push(KeyValue::new("error.type", failure.name()));
+            attributes.push(opentelemetry::KeyValue::new("error.type", failure.name()));
         }
         attributes
     }
@@ -143,49 +145,85 @@ pub(crate) struct Answered {
 }
 
 impl Answered {
-    pub(crate) fn record(self, metrics: &Metrics, refusal: Option<&Refusal>) {
+    pub(crate) fn record(
+        self,
+        metrics: &crate::metrics::Metrics,
+        refusal: Option<&crate::error::Refusal>,
+    ) {
         let failure = refusal.map(ErrorType::of);
         metrics.operation(self.call, self.seconds, failure);
         let mut attributes = self.call.attributes(failure);
-        attributes.push(KeyValue::new("db.client.operation.duration", self.seconds));
+        attributes.push(opentelemetry::KeyValue::new("db.client.operation.duration", self.seconds));
         tracing::Span::current().add_event(self.call.operation.name(), attributes);
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use diesel::result::{DatabaseErrorKind as Kind, Error as DieselError};
-
-    use super::ErrorType;
-    use crate::{Found, error::Refusal};
-
     #[test]
     fn an_error_is_typed_by_its_kind() {
-        let refused =
-            |kind| Refusal::Query(DieselError::DatabaseError(kind, Box::new(String::new())));
+        let refused = |kind| {
+            crate::error::Refusal::Query(diesel::result::Error::DatabaseError(
+                kind,
+                Box::new(String::new()),
+            ))
+        };
         let own = || Box::<dyn std::error::Error + Send + Sync>::from("diesel's own");
-        let aborted = |own| Refusal::Aborted { first: Kind::UniqueViolation, own };
+        let aborted = |own| crate::error::Refusal::Aborted {
+            first: diesel::result::DatabaseErrorKind::UniqueViolation,
+            own,
+        };
         for (refusal, kind) in [
-            (refused(Kind::UniqueViolation), "unique_violation"),
-            (refused(Kind::ForeignKeyViolation), "foreign_key_violation"),
-            (refused(Kind::UnableToSendCommand), "unable_to_send_command"),
-            (refused(Kind::SerializationFailure), "serialization_failure"),
-            (refused(Kind::ReadOnlyTransaction), "read_only_transaction"),
-            (refused(Kind::RestrictViolation), "restrict_violation"),
-            (refused(Kind::NotNullViolation), "not_null_violation"),
-            (refused(Kind::CheckViolation), "check_violation"),
-            (refused(Kind::ExclusionViolation), "exclusion_violation"),
-            (refused(Kind::ClosedConnection), "closed_connection"),
-            (refused(Kind::Unknown), "unknown"),
-            (Refusal::Query(DieselError::QueryBuilderError(own())), "query_builder"),
-            (Refusal::Query(DieselError::SerializationError(own())), "serialization"),
-            (Refusal::Query(DieselError::DeserializationError(own())), "deserialization"),
-            (Refusal::Query(DieselError::NotFound), "_OTHER"),
-            (aborted(Kind::Unknown), "in_failed_sql_transaction"),
-            (aborted(Kind::UnableToSendCommand), "unable_to_send_command"),
-            (Refusal::RowCount { expected: 1..=1, found: Found::Exactly(0) }, "row_count"),
+            (refused(diesel::result::DatabaseErrorKind::UniqueViolation), "unique_violation"),
+            (
+                refused(diesel::result::DatabaseErrorKind::ForeignKeyViolation),
+                "foreign_key_violation",
+            ),
+            (
+                refused(diesel::result::DatabaseErrorKind::UnableToSendCommand),
+                "unable_to_send_command",
+            ),
+            (
+                refused(diesel::result::DatabaseErrorKind::SerializationFailure),
+                "serialization_failure",
+            ),
+            (
+                refused(diesel::result::DatabaseErrorKind::ReadOnlyTransaction),
+                "read_only_transaction",
+            ),
+            (refused(diesel::result::DatabaseErrorKind::RestrictViolation), "restrict_violation"),
+            (refused(diesel::result::DatabaseErrorKind::NotNullViolation), "not_null_violation"),
+            (refused(diesel::result::DatabaseErrorKind::CheckViolation), "check_violation"),
+            (refused(diesel::result::DatabaseErrorKind::ExclusionViolation), "exclusion_violation"),
+            (refused(diesel::result::DatabaseErrorKind::ClosedConnection), "closed_connection"),
+            (refused(diesel::result::DatabaseErrorKind::Unknown), "unknown"),
+            (
+                crate::error::Refusal::Query(diesel::result::Error::QueryBuilderError(own())),
+                "query_builder",
+            ),
+            (
+                crate::error::Refusal::Query(diesel::result::Error::SerializationError(own())),
+                "serialization",
+            ),
+            (
+                crate::error::Refusal::Query(diesel::result::Error::DeserializationError(own())),
+                "deserialization",
+            ),
+            (crate::error::Refusal::Query(diesel::result::Error::NotFound), "_OTHER"),
+            (aborted(diesel::result::DatabaseErrorKind::Unknown), "in_failed_sql_transaction"),
+            (
+                aborted(diesel::result::DatabaseErrorKind::UnableToSendCommand),
+                "unable_to_send_command",
+            ),
+            (
+                crate::error::Refusal::RowCount {
+                    expected: 1..=1,
+                    found: crate::Found::Exactly(0),
+                },
+                "row_count",
+            ),
         ] {
-            assert_eq!(ErrorType::of(&refusal).name(), kind, "{refusal:?}");
+            assert_eq!(crate::call::ErrorType::of(&refusal).name(), kind, "{refusal:?}");
         }
     }
 }

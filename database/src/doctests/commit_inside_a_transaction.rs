@@ -1,4 +1,4 @@
-use database::prelude::*;
+use database::Run as _;
 
 async fn commit_early(
     connection: &mut database::WriteConnection<'_>,

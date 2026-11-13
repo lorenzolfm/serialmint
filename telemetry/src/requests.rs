@@ -1,25 +1,5 @@
-use std::{
-    borrow::Cow,
-    collections::BTreeSet,
-    pin::Pin,
-    sync::Arc,
-    task::{Context, Poll, ready},
-    time::{Duration, Instant},
-};
-
-use http::{Extensions, HeaderMap, HeaderValue, Method, Request, Response, StatusCode};
-use http_body::{Body, Frame, SizeHint};
-use opentelemetry::{
-    KeyValue,
-    metrics::{Histogram, Meter},
-    propagation::TextMapPropagator as _,
-    trace::{TraceContextExt as _, TraceId},
-};
-use opentelemetry_http::HeaderExtractor;
-use opentelemetry_sdk::propagation::TraceContextPropagator;
-use pin_project_lite::pin_project;
-use tower::{Layer, Service};
-use tracing::{Span, field::Empty};
+use opentelemetry::propagation::TextMapPropagator as _;
+use opentelemetry::trace::TraceContextExt as _;
 use tracing_opentelemetry::OpenTelemetrySpanExt as _;
 
 const GRPC_STATUS: &str = "grpc-status";
@@ -50,7 +30,7 @@ struct GrpcCode(u8);
 impl GrpcCode {
     const UNKNOWN: Self = Self(2);
 
-    fn of(value: &HeaderValue) -> Self {
+    fn of(value: &http::HeaderValue) -> Self {
         let digits = value.as_bytes();
         let canonical = digits.iter().all(u8::is_ascii_digit)
             && (digits.len() == 1 || digits.first() != Some(&b'0'));
@@ -69,16 +49,16 @@ impl GrpcCode {
     }
 }
 
-const HTTP_METHODS: [Method; 9] = [
-    Method::CONNECT,
-    Method::DELETE,
-    Method::GET,
-    Method::HEAD,
-    Method::OPTIONS,
-    Method::PATCH,
-    Method::POST,
-    Method::PUT,
-    Method::TRACE,
+const HTTP_METHODS: [http::Method; 9] = [
+    http::Method::CONNECT,
+    http::Method::DELETE,
+    http::Method::GET,
+    http::Method::HEAD,
+    http::Method::OPTIONS,
+    http::Method::PATCH,
+    http::Method::POST,
+    http::Method::PUT,
+    http::Method::TRACE,
 ];
 
 const OTHER: &str = "_OTHER";
@@ -86,27 +66,30 @@ const OTHER: &str = "_OTHER";
 const DURATION_BUCKETS: [f64; 14] =
     [0.005, 0.01, 0.025, 0.05, 0.075, 0.1, 0.25, 0.5, 0.75, 1.0, 2.5, 5.0, 7.5, 10.0];
 
-pub type RouteOf = for<'a> fn(&'a Extensions) -> Option<&'a str>;
+pub type RouteOf = for<'a> fn(&'a http::Extensions) -> Option<&'a str>;
 
 #[derive(Clone)]
 pub struct Requests {
     protocol: Protocol,
-    duration: Histogram<f64>,
+    duration: opentelemetry::metrics::Histogram<f64>,
 }
 
 impl Requests {
-    pub fn grpc(meter: &Meter, methods: impl IntoIterator<Item = String>) -> Self {
+    pub fn grpc(
+        meter: &opentelemetry::metrics::Meter,
+        methods: impl IntoIterator<Item = String>,
+    ) -> Self {
         let duration = meter
             .f64_histogram("rpc.server.call.duration")
             .with_description("How long each call to the server took")
             .with_unit("s")
             .with_boundaries(DURATION_BUCKETS.to_vec())
             .build();
-        let methods = Arc::new(methods.into_iter().collect());
+        let methods = std::sync::Arc::new(methods.into_iter().collect());
         Self { protocol: Protocol::Grpc { methods }, duration }
     }
 
-    pub fn http(meter: &Meter, route_of: RouteOf) -> Self {
+    pub fn http(meter: &opentelemetry::metrics::Meter, route_of: RouteOf) -> Self {
         let duration = meter
             .f64_histogram("http.server.request.duration")
             .with_description("How long each request to the server took")
@@ -119,11 +102,11 @@ impl Requests {
 
 #[derive(Clone)]
 enum Protocol {
-    Grpc { methods: Arc<BTreeSet<String>> },
+    Grpc { methods: std::sync::Arc<std::collections::BTreeSet<String>> },
     Http { route_of: RouteOf },
 }
 
-impl<S> Layer<S> for Requests {
+impl<S> tower::Layer<S> for Requests {
     type Service = Traced<S>;
 
     fn layer(&self, inner: S) -> Traced<S> {
@@ -137,19 +120,22 @@ pub struct Traced<S> {
     requests: Requests,
 }
 
-impl<S, RequestBody, ResponseBody> Service<Request<RequestBody>> for Traced<S>
+impl<S, RequestBody, ResponseBody> tower::Service<http::Request<RequestBody>> for Traced<S>
 where
-    S: Service<Request<RequestBody>, Response = Response<ResponseBody>>,
+    S: tower::Service<http::Request<RequestBody>, Response = http::Response<ResponseBody>>,
 {
-    type Response = Response<TracedBody<ResponseBody>>;
+    type Response = http::Response<TracedBody<ResponseBody>>;
     type Error = S::Error;
     type Future = TracedFuture<S::Future>;
 
-    fn poll_ready(&mut self, context: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+    fn poll_ready(
+        &mut self,
+        context: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<(), Self::Error>> {
         self.inner.poll_ready(context)
     }
 
-    fn call(&mut self, request: Request<RequestBody>) -> Self::Future {
+    fn call(&mut self, request: http::Request<RequestBody>) -> Self::Future {
         let record = Record::new(&self.requests, &request);
         let span = record.span.clone();
         let inner = span.in_scope(|| self.inner.call(request));
@@ -157,63 +143,70 @@ where
     }
 }
 
-pin_project! {
+pin_project_lite::pin_project! {
     pub struct TracedFuture<F> {
         #[pin]
         inner: F,
-        span: Span,
+        span: tracing::Span,
         record: Option<Record>,
     }
 }
 
 impl<F, B, E> Future for TracedFuture<F>
 where
-    F: Future<Output = Result<Response<B>, E>>,
+    F: Future<Output = Result<http::Response<B>, E>>,
 {
-    type Output = Result<Response<TracedBody<B>>, E>;
+    type Output = Result<http::Response<TracedBody<B>>, E>;
 
-    fn poll(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
+    fn poll(
+        self: std::pin::Pin<&mut Self>,
+        context: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
         let this = self.project();
         let entered = this.span.enter();
-        let response = ready!(this.inner.poll(context));
+        let response = std::task::ready!(this.inner.poll(context));
         drop(entered);
         #[expect(clippy::expect_used, reason = "a future is polled no more once it is ready")]
         let mut record = this.record.take().expect("a request's response is made once");
         let response = response?;
         record.head(response.status(), response.headers());
         let span = this.span.clone();
-        Poll::Ready(Ok(response.map(|inner| TracedBody { inner, span, record: Some(record) })))
+        std::task::Poll::Ready(Ok(response.map(|inner| TracedBody {
+            inner,
+            span,
+            record: Some(record),
+        })))
     }
 }
 
-pin_project! {
+pin_project_lite::pin_project! {
     pub struct TracedBody<B> {
         #[pin]
         inner: B,
-        span: Span,
+        span: tracing::Span,
         record: Option<Record>,
     }
 }
 
-impl<B: Body> Body for TracedBody<B> {
+impl<B: http_body::Body> http_body::Body for TracedBody<B> {
     type Data = B::Data;
     type Error = B::Error;
 
     fn poll_frame(
-        self: Pin<&mut Self>,
-        context: &mut Context<'_>,
-    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        self: std::pin::Pin<&mut Self>,
+        context: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
         let this = self.project();
         let polled = this.span.in_scope(|| this.inner.poll_frame(context));
         match &polled {
-            Poll::Ready(Some(Ok(frame))) => {
+            std::task::Poll::Ready(Some(Ok(frame))) => {
                 if let (Some(record), Some(trailers)) = (this.record.as_mut(), frame.trailers_ref())
                 {
                     record.trailers(trailers);
                 }
             },
-            Poll::Ready(None | Some(Err(_))) => drop(this.record.take()),
-            Poll::Pending => {},
+            std::task::Poll::Ready(None | Some(Err(_))) => drop(this.record.take()),
+            std::task::Poll::Pending => {},
         }
         polled
     }
@@ -222,42 +215,42 @@ impl<B: Body> Body for TracedBody<B> {
         self.inner.is_end_stream()
     }
 
-    fn size_hint(&self) -> SizeHint {
+    fn size_hint(&self) -> http_body::SizeHint {
         self.inner.size_hint()
     }
 }
 
 struct Record {
-    span: Span,
-    started: Instant,
-    trace_id: Option<TraceId>,
-    duration: Histogram<f64>,
+    span: tracing::Span,
+    started: std::time::Instant,
+    trace_id: Option<opentelemetry::trace::TraceId>,
+    duration: opentelemetry::metrics::Histogram<f64>,
     seen: Seen,
 }
 
 enum Seen {
-    Grpc { method: Cow<'static, str>, status: Option<GrpcCode> },
-    Http { method: &'static str, route: Option<String>, status: Option<StatusCode> },
+    Grpc { method: std::borrow::Cow<'static, str>, status: Option<GrpcCode> },
+    Http { method: &'static str, route: Option<String>, status: Option<http::StatusCode> },
 }
 
 impl Record {
-    fn new<B>(requests: &Requests, request: &Request<B>) -> Self {
+    fn new<B>(requests: &Requests, request: &http::Request<B>) -> Self {
         let (span, seen) = match &requests.protocol {
             Protocol::Grpc { methods } => {
                 let path = request.uri().path().strip_prefix('/');
                 let method = match path.and_then(|path| methods.get(path)) {
-                    Some(method) => Cow::Owned(method.clone()),
-                    None => Cow::Borrowed(OTHER),
+                    Some(method) => std::borrow::Cow::Owned(method.clone()),
+                    None => std::borrow::Cow::Borrowed(OTHER),
                 };
                 let span = tracing::info_span!(
                     "gRPC request",
                     otel.name = %method,
                     otel.kind = "server",
-                    otel.status_code = Empty,
+                    otel.status_code = tracing::field::Empty,
                     rpc.system.name = "grpc",
                     rpc.method = %method,
-                    rpc.response.status_code = Empty,
-                    error.type = Empty,
+                    rpc.response.status_code = tracing::field::Empty,
+                    error.type = tracing::field::Empty,
                 );
                 (span, Seen::Grpc { method, status: None })
             },
@@ -265,37 +258,44 @@ impl Record {
                 let method = HTTP_METHODS
                     .iter()
                     .find(|known| *known == request.method())
-                    .map_or(OTHER, Method::as_str);
+                    .map_or(OTHER, http::Method::as_str);
                 let route = route_of(request.extensions()).map(str::to_owned);
                 let named = if method == OTHER { "HTTP" } else { method };
-                let name = route
-                    .as_ref()
-                    .map_or(Cow::Borrowed(named), |route| Cow::Owned(format!("{named} {route}")));
+                let name = route.as_ref().map_or(std::borrow::Cow::Borrowed(named), |route| {
+                    std::borrow::Cow::Owned(format!("{named} {route}"))
+                });
                 let span = tracing::info_span!(
                     "HTTP request",
                     otel.name = %name,
                     otel.kind = "server",
-                    otel.status_code = Empty,
+                    otel.status_code = tracing::field::Empty,
                     http.request.method = method,
                     http.route = route.as_deref(),
-                    http.response.status_code = Empty,
+                    http.response.status_code = tracing::field::Empty,
                     url.scheme = "http",
-                    error.type = Empty,
+                    error.type = tracing::field::Empty,
                 );
                 (span, Seen::Http { method, route, status: None })
             },
         };
 
-        let parent = TraceContextPropagator::new().extract(&HeaderExtractor(request.headers()));
+        let parent = opentelemetry_sdk::propagation::TraceContextPropagator::new()
+            .extract(&opentelemetry_http::HeaderExtractor(request.headers()));
         drop(span.set_parent(parent));
         let context = span.context();
         let span_context = context.span().span_context().clone();
         let trace_id = span_context.is_valid().then(|| span_context.trace_id());
 
-        Self { span, started: Instant::now(), trace_id, duration: requests.duration.clone(), seen }
+        Self {
+            span,
+            started: std::time::Instant::now(),
+            trace_id,
+            duration: requests.duration.clone(),
+            seen,
+        }
     }
 
-    fn head(&mut self, code: StatusCode, headers: &HeaderMap) {
+    fn head(&mut self, code: http::StatusCode, headers: &http::HeaderMap) {
         match &mut self.seen {
             Seen::Grpc { status, .. } => {
                 assert!(status.is_none(), "a response's head is seen once, and first");
@@ -310,7 +310,7 @@ impl Record {
         }
     }
 
-    fn trailers(&mut self, trailers: &HeaderMap) {
+    fn trailers(&mut self, trailers: &http::HeaderMap) {
         if let (Seen::Grpc { status, .. }, Some(trailer)) =
             (&mut self.seen, trailers.get(GRPC_STATUS))
         {
@@ -319,7 +319,7 @@ impl Record {
         }
     }
 
-    fn finish(&self, took: Duration) {
+    fn finish(&self, took: std::time::Duration) {
         let span = &self.span;
         let trace_id = self.trace_id.map(tracing::field::display);
         match &self.seen {
@@ -335,11 +335,14 @@ impl Record {
                 }
 
                 let mut attributes = vec![
-                    KeyValue::new("rpc.system.name", "grpc"),
-                    KeyValue::new("rpc.method", method.clone()),
+                    opentelemetry::KeyValue::new("rpc.system.name", "grpc"),
+                    opentelemetry::KeyValue::new("rpc.method", method.clone()),
                 ];
-                attributes.extend(code.map(|code| KeyValue::new("rpc.response.status_code", code)));
-                attributes.extend(error.map(|error| KeyValue::new("error.type", error)));
+                attributes.extend(
+                    code.map(|code| opentelemetry::KeyValue::new("rpc.response.status_code", code)),
+                );
+                attributes
+                    .extend(error.map(|error| opentelemetry::KeyValue::new("error.type", error)));
                 self.duration.record(took.as_secs_f64(), &attributes);
 
                 tracing::info!(%method, status = code, ?took, trace_id, "gRPC request");
@@ -347,7 +350,7 @@ impl Record {
             Seen::Http { method, route, status } => {
                 let code = status.map(|status| status.as_u16());
                 let error =
-                    status.filter(StatusCode::is_server_error).map(|status| status.as_u16());
+                    status.filter(http::StatusCode::is_server_error).map(|status| status.as_u16());
                 if let Some(code) = code {
                     span.record("http.response.status_code", i64::from(code));
                 }
@@ -357,16 +360,21 @@ impl Record {
                 }
 
                 let mut attributes = vec![
-                    KeyValue::new("http.request.method", *method),
-                    KeyValue::new("url.scheme", "http"),
+                    opentelemetry::KeyValue::new("http.request.method", *method),
+                    opentelemetry::KeyValue::new("url.scheme", "http"),
                 ];
-                attributes
-                    .extend(route.iter().map(|route| KeyValue::new("http.route", route.clone())));
                 attributes.extend(
-                    code.map(|code| KeyValue::new("http.response.status_code", i64::from(code))),
+                    route
+                        .iter()
+                        .map(|route| opentelemetry::KeyValue::new("http.route", route.clone())),
                 );
+                attributes.extend(code.map(|code| {
+                    opentelemetry::KeyValue::new("http.response.status_code", i64::from(code))
+                }));
                 attributes
-                    .extend(error.map(|error| KeyValue::new("error.type", error.to_string())));
+                    .extend(error.map(|error| {
+                        opentelemetry::KeyValue::new("error.type", error.to_string())
+                    }));
                 self.duration.record(took.as_secs_f64(), &attributes);
 
                 let route = route.as_deref();
@@ -385,41 +393,17 @@ impl Drop for Record {
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        collections::VecDeque,
-        convert::Infallible,
-        future, io,
-        pin::Pin,
-        sync::{Arc, Mutex},
-        task::{Context, Poll},
-    };
-
-    use http::{Extensions, HeaderMap, HeaderValue, Request, Response, StatusCode};
-    use http_body::{Body, Frame, SizeHint};
-    use opentelemetry::{
-        Value,
-        metrics::MeterProvider as _,
-        trace::{SpanKind, Status, TracerProvider as _},
-    };
-    use opentelemetry_sdk::{
-        metrics::{
-            InMemoryMetricExporter, PeriodicReader, SdkMeterProvider,
-            data::{AggregatedMetrics, MetricData},
-        },
-        trace::{InMemorySpanExporter, SdkTracerProvider, SpanData},
-    };
-    use tower::{Layer as _, Service as _, ServiceExt as _, service_fn};
-    use tracing_subscriber::{
-        Layer as _,
-        filter::{LevelFilter, Targets},
-        fmt::MakeWriter,
-        layer::SubscriberExt as _,
-    };
-
-    use super::{DURATION_BUCKETS, GRPC_CODES, GRPC_STATUS, GrpcCode, Requests, RouteOf};
+    use http_body::Body as _;
+    use opentelemetry::metrics::MeterProvider as _;
+    use opentelemetry::trace::TracerProvider as _;
+    use tower::Layer as _;
+    use tower::Service as _;
+    use tower::ServiceExt as _;
+    use tracing_subscriber::Layer as _;
+    use tracing_subscriber::layer::SubscriberExt as _;
 
     #[derive(Clone, Default)]
-    struct Lines(Arc<Mutex<Vec<u8>>>);
+    struct Lines(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
 
     impl Lines {
         fn read(&self) -> Vec<String> {
@@ -435,18 +419,18 @@ mod tests {
         }
     }
 
-    impl io::Write for Lines {
-        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+    impl std::io::Write for Lines {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
             self.0.lock().unwrap().extend_from_slice(bytes);
             Ok(bytes.len())
         }
 
-        fn flush(&mut self) -> io::Result<()> {
+        fn flush(&mut self) -> std::io::Result<()> {
             Ok(())
         }
     }
 
-    impl MakeWriter<'_> for Lines {
+    impl tracing_subscriber::fmt::MakeWriter<'_> for Lines {
         type Writer = Self;
 
         fn make_writer(&self) -> Self {
@@ -456,14 +440,14 @@ mod tests {
 
     struct Recorded {
         lines: Lines,
-        _traces: SdkTracerProvider,
-        spans: InMemorySpanExporter,
-        metrics: InMemoryMetricExporter,
-        meters: SdkMeterProvider,
+        _traces: opentelemetry_sdk::trace::SdkTracerProvider,
+        spans: opentelemetry_sdk::trace::InMemorySpanExporter,
+        metrics: opentelemetry_sdk::metrics::InMemoryMetricExporter,
+        meters: opentelemetry_sdk::metrics::SdkMeterProvider,
     }
 
     impl Recorded {
-        fn spans(&self) -> Vec<SpanData> {
+        fn spans(&self) -> Vec<opentelemetry_sdk::trace::SpanData> {
             self.spans.get_finished_spans().unwrap()
         }
 
@@ -474,12 +458,17 @@ mod tests {
             let mut points = Vec::new();
             for scope in last.scope_metrics() {
                 for metric in scope.metrics() {
-                    let AggregatedMetrics::F64(MetricData::Histogram(histogram)) = metric.data()
+                    let opentelemetry_sdk::metrics::data::AggregatedMetrics::F64(
+                        opentelemetry_sdk::metrics::data::MetricData::Histogram(histogram),
+                    ) = metric.data()
                     else {
                         panic!("{}", metric.name());
                     };
                     for point in histogram.data_points() {
-                        assert_eq!(point.bounds().collect::<Vec<_>>(), DURATION_BUCKETS);
+                        assert_eq!(
+                            point.bounds().collect::<Vec<_>>(),
+                            crate::requests::DURATION_BUCKETS
+                        );
                         let mut attributes: Vec<_> = point
                             .attributes()
                             .map(|key_value| format!("{}={}", key_value.key, key_value.value))
@@ -498,11 +487,15 @@ mod tests {
         test: impl AsyncFnOnce(&opentelemetry::metrics::Meter),
     ) -> Recorded {
         let lines = Lines::default();
-        let spans = InMemorySpanExporter::default();
-        let traces = SdkTracerProvider::builder().with_simple_exporter(spans.clone()).build();
-        let metrics = InMemoryMetricExporter::default();
-        let meters = SdkMeterProvider::builder()
-            .with_reader(PeriodicReader::builder(metrics.clone()).build())
+        let spans = opentelemetry_sdk::trace::InMemorySpanExporter::default();
+        let traces = opentelemetry_sdk::trace::SdkTracerProvider::builder()
+            .with_simple_exporter(spans.clone())
+            .build();
+        let metrics = opentelemetry_sdk::metrics::InMemoryMetricExporter::default();
+        let meters = opentelemetry_sdk::metrics::SdkMeterProvider::builder()
+            .with_reader(
+                opentelemetry_sdk::metrics::PeriodicReader::builder(metrics.clone()).build(),
+            )
             .build();
         let meter = meters.meter("test");
 
@@ -511,7 +504,10 @@ mod tests {
             .without_time()
             .with_target(false)
             .with_writer(lines.clone())
-            .with_filter(Targets::new().with_target("telemetry", LevelFilter::INFO));
+            .with_filter(
+                tracing_subscriber::filter::Targets::new()
+                    .with_target("telemetry", tracing_subscriber::filter::LevelFilter::INFO),
+            );
         let opentelemetry_layer = with_opentelemetry
             .then(|| tracing_opentelemetry::layer().with_tracer(traces.tracer("test")));
         let subscriber =
@@ -521,59 +517,66 @@ mod tests {
         Recorded { lines, _traces: traces, spans, metrics, meters }
     }
 
-    struct Frames(VecDeque<Frame<&'static [u8]>>);
+    struct Frames(std::collections::VecDeque<http_body::Frame<&'static [u8]>>);
 
     impl Frames {
-        fn new(trailers: Option<HeaderMap>) -> Self {
-            let data = Frame::data(&b"body"[..]);
-            Self(VecDeque::from_iter(
-                [Some(data), trailers.map(Frame::trailers)].into_iter().flatten(),
+        fn new(trailers: Option<http::HeaderMap>) -> Self {
+            let data = http_body::Frame::data(&b"body"[..]);
+            Self(std::collections::VecDeque::from_iter(
+                [Some(data), trailers.map(http_body::Frame::trailers)].into_iter().flatten(),
             ))
         }
     }
 
-    impl Body for Frames {
+    impl http_body::Body for Frames {
         type Data = &'static [u8];
-        type Error = Infallible;
+        type Error = std::convert::Infallible;
 
         fn poll_frame(
-            self: Pin<&mut Self>,
-            _: &mut Context<'_>,
-        ) -> Poll<Option<Result<Frame<Self::Data>, Infallible>>> {
-            Poll::Ready(self.get_mut().0.pop_front().map(Ok))
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Option<Result<http_body::Frame<Self::Data>, std::convert::Infallible>>>
+        {
+            std::task::Poll::Ready(self.get_mut().0.pop_front().map(Ok))
         }
 
         fn is_end_stream(&self) -> bool {
             self.0.is_empty()
         }
 
-        fn size_hint(&self) -> SizeHint {
-            SizeHint::with_exact(u64::try_from(self.0.len()).unwrap())
+        fn size_hint(&self) -> http_body::SizeHint {
+            http_body::SizeHint::with_exact(u64::try_from(self.0.len()).unwrap())
         }
     }
 
-    async fn drain(body: &mut (impl Body<Error = Infallible> + Unpin)) {
+    async fn drain(body: &mut (impl http_body::Body<Error = std::convert::Infallible> + Unpin)) {
         while let Some(frame) =
-            future::poll_fn(|context| Pin::new(&mut *body).poll_frame(context)).await
+            std::future::poll_fn(|context| std::pin::Pin::new(&mut *body).poll_frame(context)).await
         {
             let Ok(_) = frame;
         }
     }
 
-    fn grpc_status(code: &'static str) -> HeaderMap {
-        HeaderMap::from_iter([(GRPC_STATUS.parse().unwrap(), HeaderValue::from_static(code))])
+    fn grpc_status(code: &'static str) -> http::HeaderMap {
+        http::HeaderMap::from_iter([(
+            crate::requests::GRPC_STATUS.parse().unwrap(),
+            http::HeaderValue::from_static(code),
+        )])
     }
 
     #[derive(Clone)]
     struct Matched(&'static str);
 
-    fn matched(extensions: &Extensions) -> Option<&str> {
+    fn matched(extensions: &http::Extensions) -> Option<&str> {
         extensions.get::<Matched>().map(|matched| matched.0)
     }
 
-    const ROUTE_OF: RouteOf = matched;
+    const ROUTE_OF: crate::requests::RouteOf = matched;
 
-    fn attribute(span: &SpanData, key: &str) -> Option<Value> {
+    fn attribute(
+        span: &opentelemetry_sdk::trace::SpanData,
+        key: &str,
+    ) -> Option<opentelemetry::Value> {
         span.attributes
             .iter()
             .find(|key_value| key_value.key.as_str() == key)
@@ -592,14 +595,15 @@ mod tests {
     #[test]
     fn an_http_request_is_a_span_a_line_and_a_point_once_its_body_ends() {
         let recorded = recording(true, async |meter| {
-            let answer = async |_: Request<()>| {
-                let response = Response::builder().status(StatusCode::CREATED);
-                Ok::<_, Infallible>(
+            let answer = async |_: http::Request<()>| {
+                let response = http::Response::builder().status(http::StatusCode::CREATED);
+                Ok::<_, std::convert::Infallible>(
                     response.header("secret", "hunter2").body(Frames::new(None)).unwrap(),
                 )
             };
-            let traced = Requests::http(meter, ROUTE_OF).layer(service_fn(answer));
-            let mut request = Request::post("/samples/hunter2?after=hunter2")
+            let traced =
+                crate::requests::Requests::http(meter, ROUTE_OF).layer(tower::service_fn(answer));
+            let mut request = http::Request::post("/samples/hunter2?after=hunter2")
                 .header("secret", "hunter2")
                 .header("traceparent", format!("00-{TRACE}-{PARENT}-01"))
                 .body(())
@@ -625,10 +629,10 @@ mod tests {
         assert_eq!(spans.len(), 1);
         let span = &spans[0];
         assert_eq!(span.name, "POST /samples/{id}");
-        assert_eq!(span.span_kind, SpanKind::Server);
+        assert_eq!(span.span_kind, opentelemetry::trace::SpanKind::Server);
         assert_eq!(span.span_context.trace_id().to_string(), TRACE);
         assert_eq!(span.parent_span_id.to_string(), PARENT);
-        assert_eq!(span.status, Status::Unset);
+        assert_eq!(span.status, opentelemetry::trace::Status::Unset);
         assert_eq!(attribute(span, "http.route"), Some("/samples/{id}".into()));
         assert_eq!(attribute(span, "http.response.status_code"), Some(201_i64.into()));
         assert_eq!(attribute(span, "error.type"), None);
@@ -647,12 +651,16 @@ mod tests {
     fn an_http_error_an_unknown_method_and_no_route_are_their_constants() {
         let recorded = recording(true, async |meter| {
             for (method, status) in [("GET", 500), ("BREW", 404), ("PATCH", 499)] {
-                let answer = move |_: Request<()>| {
-                    let response = Response::builder().status(status);
-                    future::ready(Ok::<_, Infallible>(response.body(Frames::new(None)).unwrap()))
+                let answer = move |_: http::Request<()>| {
+                    let response = http::Response::builder().status(status);
+                    std::future::ready(Ok::<_, std::convert::Infallible>(
+                        response.body(Frames::new(None)).unwrap(),
+                    ))
                 };
-                let traced = Requests::http(meter, ROUTE_OF).layer(service_fn(answer));
-                let request = Request::builder().method(method).uri("/probe").body(()).unwrap();
+                let traced = crate::requests::Requests::http(meter, ROUTE_OF)
+                    .layer(tower::service_fn(answer));
+                let request =
+                    http::Request::builder().method(method).uri("/probe").body(()).unwrap();
                 drain(&mut traced.oneshot(request).await.unwrap().into_body()).await;
             }
         });
@@ -661,11 +669,15 @@ mod tests {
         let named: Vec<_> = spans.iter().map(|span| span.name.as_ref()).collect();
         assert_eq!(named, ["GET", "HTTP", "PATCH"]);
         assert_eq!(attribute(&spans[0], "error.type"), Some("500".into()));
-        assert!(matches!(spans[0].status, Status::Error { .. }), "{:?}", spans[0].status);
+        assert!(
+            matches!(spans[0].status, opentelemetry::trace::Status::Error { .. }),
+            "{:?}",
+            spans[0].status
+        );
         assert_eq!(attribute(&spans[1], "http.request.method"), Some("_OTHER".into()));
         for span in &spans[1..] {
             assert_eq!(attribute(span, "error.type"), None, "{}", span.name);
-            assert_eq!(span.status, Status::Unset, "{}", span.name);
+            assert_eq!(span.status, opentelemetry::trace::Status::Unset, "{}", span.name);
         }
         for span in &spans {
             assert_eq!(attribute(span, "http.route"), None, "{}", span.name);
@@ -702,10 +714,16 @@ mod tests {
         let known = format!("/{METHOD}");
         let known = known.as_str();
         let cases = [
-            (known, HeaderMap::new(), Some(grpc_status("0")), "OK", None),
+            (known, http::HeaderMap::new(), Some(grpc_status("0")), "OK", None),
             (known, grpc_status("5"), None, "NOT_FOUND", None),
-            (known, HeaderMap::new(), Some(grpc_status("14")), "UNAVAILABLE", Some("UNAVAILABLE")),
-            (known, HeaderMap::new(), Some(grpc_status("42")), "UNKNOWN", Some("UNKNOWN")),
+            (
+                known,
+                http::HeaderMap::new(),
+                Some(grpc_status("14")),
+                "UNAVAILABLE",
+                Some("UNAVAILABLE"),
+            ),
+            (known, http::HeaderMap::new(), Some(grpc_status("42")), "UNKNOWN", Some("UNKNOWN")),
             (known, grpc_status("ok"), None, "UNKNOWN", Some("UNKNOWN")),
             (
                 "/scaffold.v1.SamplesService/Nope",
@@ -717,14 +735,14 @@ mod tests {
         ];
         let recorded = recording(true, async |meter| {
             for (path, headers, trailers, _, _) in cases.clone() {
-                let answer = service_fn(move |_: Request<()>| {
-                    let mut response = Response::new(Frames::new(trailers.clone()));
+                let answer = tower::service_fn(move |_: http::Request<()>| {
+                    let mut response = http::Response::new(Frames::new(trailers.clone()));
                     response.headers_mut().clone_from(&headers);
-                    future::ready(Ok::<_, Infallible>(response))
+                    std::future::ready(Ok::<_, std::convert::Infallible>(response))
                 });
                 let methods = [METHOD.to_owned()];
-                let traced = Requests::grpc(meter, methods).layer(answer);
-                let request = Request::post(path).body(()).unwrap();
+                let traced = crate::requests::Requests::grpc(meter, methods).layer(answer);
+                let request = http::Request::post(path).body(()).unwrap();
                 drain(&mut traced.oneshot(request).await.unwrap().into_body()).await;
             }
         });
@@ -734,12 +752,20 @@ mod tests {
         for ((path, _, _, status, error), span) in cases.iter().zip(&spans) {
             let method = if path.ends_with("Nope") { "_OTHER" } else { METHOD };
             assert_eq!(span.name, method, "{path}");
-            assert_eq!(span.span_kind, SpanKind::Server);
+            assert_eq!(span.span_kind, opentelemetry::trace::SpanKind::Server);
             assert_eq!(attribute(span, "rpc.system.name"), Some("grpc".into()));
             assert_eq!(attribute(span, "rpc.method"), Some((*method).into()));
             assert_eq!(attribute(span, "rpc.response.status_code"), Some((*status).into()));
-            assert_eq!(attribute(span, "error.type"), error.map(Value::from), "{status}");
-            assert_eq!(matches!(span.status, Status::Error { .. }), error.is_some(), "{status}");
+            assert_eq!(
+                attribute(span, "error.type"),
+                error.map(opentelemetry::Value::from),
+                "{status}"
+            );
+            assert_eq!(
+                matches!(span.status, opentelemetry::trace::Status::Error { .. }),
+                error.is_some(),
+                "{status}"
+            );
         }
         assert!(!format!("{spans:?}").contains("Nope"));
 
@@ -784,32 +810,45 @@ mod tests {
             "UNAVAILABLE",
             "DATA_LOSS",
         ];
-        for (number, name) in GRPC_CODES.iter().enumerate() {
-            let code = GrpcCode::of(&HeaderValue::from_str(&number.to_string()).unwrap());
+        for (number, name) in crate::requests::GRPC_CODES.iter().enumerate() {
+            let code = crate::requests::GrpcCode::of(
+                &http::HeaderValue::from_str(&number.to_string()).unwrap(),
+            );
             assert_eq!(code.name(), *name);
             assert_eq!(code.is_server_error(), server_errors.contains(name), "{name}");
         }
         for unnamed in ["17", "255", "256", "-1", "", "OK", "5 ", "+5", "05", "00"] {
-            let code = GrpcCode::of(&HeaderValue::from_str(unnamed).unwrap());
-            assert_eq!(code, GrpcCode::UNKNOWN, "{unnamed:?}");
+            let code =
+                crate::requests::GrpcCode::of(&http::HeaderValue::from_str(unnamed).unwrap());
+            assert_eq!(code, crate::requests::GrpcCode::UNKNOWN, "{unnamed:?}");
         }
     }
 
     #[test]
     fn a_request_that_ends_before_its_answer_has_no_status() {
         let recorded = recording(true, async |meter| {
-            let never = |_: Request<()>| future::pending::<Result<Response<Frames>, Infallible>>();
-            let mut traced = Requests::http(meter, ROUTE_OF).layer(service_fn(never));
-            let pending =
-                traced.ready().await.unwrap().call(Request::get("/healthz").body(()).unwrap());
+            let never = |_: http::Request<()>| {
+                std::future::pending::<Result<http::Response<Frames>, std::convert::Infallible>>()
+            };
+            let mut traced =
+                crate::requests::Requests::http(meter, ROUTE_OF).layer(tower::service_fn(never));
+            let pending = traced
+                .ready()
+                .await
+                .unwrap()
+                .call(http::Request::get("/healthz").body(()).unwrap());
             drop(pending);
 
-            let answer = async |_: Request<()>| {
-                Ok::<_, Infallible>(Response::new(Frames::new(Some(grpc_status("0")))))
+            let answer = async |_: http::Request<()>| {
+                Ok::<_, std::convert::Infallible>(http::Response::new(Frames::new(Some(
+                    grpc_status("0"),
+                ))))
             };
             let methods = ["scaffold.v1.ScaffoldService/Ping".to_owned()];
-            let traced = Requests::grpc(meter, methods).layer(service_fn(answer));
-            let request = Request::post("/scaffold.v1.ScaffoldService/Ping").body(()).unwrap();
+            let traced =
+                crate::requests::Requests::grpc(meter, methods).layer(tower::service_fn(answer));
+            let request =
+                http::Request::post("/scaffold.v1.ScaffoldService/Ping").body(()).unwrap();
             drop(traced.oneshot(request).await.unwrap());
         });
 
@@ -843,10 +882,12 @@ mod tests {
     #[test]
     fn with_no_opentelemetry_layer_a_line_has_no_trace_id() {
         let recorded = recording(false, async |meter| {
-            let answer =
-                async |_: Request<()>| Ok::<_, Infallible>(Response::new(Frames::new(None)));
-            let traced = Requests::http(meter, ROUTE_OF).layer(service_fn(answer));
-            let request = Request::get("/healthz").body(()).unwrap();
+            let answer = async |_: http::Request<()>| {
+                Ok::<_, std::convert::Infallible>(http::Response::new(Frames::new(None)))
+            };
+            let traced =
+                crate::requests::Requests::http(meter, ROUTE_OF).layer(tower::service_fn(answer));
+            let request = http::Request::get("/healthz").body(()).unwrap();
             drain(&mut traced.oneshot(request).await.unwrap().into_body()).await;
         });
         let lines = recorded.lines.read();
@@ -857,25 +898,31 @@ mod tests {
 
     struct Busy;
 
-    impl tower::Service<Request<()>> for Busy {
-        type Response = Response<Frames>;
-        type Error = Infallible;
-        type Future = future::Pending<Result<Response<Frames>, Infallible>>;
+    impl tower::Service<http::Request<()>> for Busy {
+        type Response = http::Response<Frames>;
+        type Error = std::convert::Infallible;
+        type Future =
+            std::future::Pending<Result<http::Response<Frames>, std::convert::Infallible>>;
 
-        fn poll_ready(&mut self, _: &mut Context<'_>) -> Poll<Result<(), Infallible>> {
-            Poll::Pending
+        fn poll_ready(
+            &mut self,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), std::convert::Infallible>> {
+            std::task::Poll::Pending
         }
 
-        fn call(&mut self, _: Request<()>) -> Self::Future {
-            future::pending()
+        fn call(&mut self, _: http::Request<()>) -> Self::Future {
+            std::future::pending()
         }
     }
 
     #[test]
     fn the_layer_is_ready_when_the_service_is() {
         recording(true, async |meter| {
-            let mut busy = Requests::http(meter, ROUTE_OF).layer(Busy);
-            let polled = future::poll_fn(|context| Poll::Ready(busy.poll_ready(context))).await;
+            let mut busy = crate::requests::Requests::http(meter, ROUTE_OF).layer(Busy);
+            let polled =
+                std::future::poll_fn(|context| std::task::Poll::Ready(busy.poll_ready(context)))
+                    .await;
             assert!(polled.is_pending());
         });
     }
@@ -883,10 +930,12 @@ mod tests {
     #[test]
     fn the_body_is_the_servers_as_to_its_end_and_size() {
         recording(true, async |meter| {
-            let answer =
-                async |_: Request<()>| Ok::<_, Infallible>(Response::new(Frames::new(None)));
-            let traced = Requests::http(meter, ROUTE_OF).layer(service_fn(answer));
-            let request = Request::get("/healthz").body(()).unwrap();
+            let answer = async |_: http::Request<()>| {
+                Ok::<_, std::convert::Infallible>(http::Response::new(Frames::new(None)))
+            };
+            let traced =
+                crate::requests::Requests::http(meter, ROUTE_OF).layer(tower::service_fn(answer));
+            let request = http::Request::get("/healthz").body(()).unwrap();
             let mut body = traced.oneshot(request).await.unwrap().into_body();
 
             assert!(!body.is_end_stream());

@@ -1,3 +1,3 @@
-use database::{prelude::*, schema::samples};
+use diesel::expression_methods::ExpressionMethods as _;
 
-let _ = samples::non_empty_text.eq("raw");
+let _ = database::schema::samples::non_empty_text.eq("raw");

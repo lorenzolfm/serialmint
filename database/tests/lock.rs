@@ -1,32 +1,22 @@
-use std::{num::NonZeroUsize, time::Duration};
+const WAIT_MAX: std::time::Duration = std::time::Duration::from_secs(10);
 
-use database::{
-    BuildError, Database, WaitTimeout,
-    lock::{self, Lock},
-    testing::{empty_test_database, test_database},
-};
-use tokio::time::{sleep, timeout};
-use tokio_postgres::{Client, NoTls};
+const PENDING_FOR: std::time::Duration = std::time::Duration::from_millis(500);
 
-const WAIT_MAX: Duration = Duration::from_secs(10);
+const DEFERRABLE_WAIT_MAX: std::time::Duration = std::time::Duration::from_secs(30);
 
-const PENDING_FOR: Duration = Duration::from_millis(500);
+const CONNECTION_WAIT_MAX: database::WaitTimeout = database::WaitTimeout::new(WAIT_MAX).unwrap();
 
-const DEFERRABLE_WAIT_MAX: Duration = Duration::from_secs(30);
-
-const CONNECTION_WAIT_MAX: WaitTimeout = WaitTimeout::new(WAIT_MAX).unwrap();
-
-fn locks(url: &str) -> Result<Database, BuildError> {
-    Database::build(url, NonZeroUsize::MIN, CONNECTION_WAIT_MAX)
+fn locks(url: &str) -> Result<database::Database, database::BuildError> {
+    database::Database::build(url, std::num::NonZeroUsize::MIN, CONNECTION_WAIT_MAX)
 }
 
-async fn connect(url: &str) -> Result<Client, tokio_postgres::Error> {
-    let (client, connection) = tokio_postgres::connect(url, NoTls).await?;
+async fn connect(url: &str) -> Result<tokio_postgres::Client, tokio_postgres::Error> {
+    let (client, connection) = tokio_postgres::connect(url, tokio_postgres::NoTls).await?;
     tokio::spawn(connection);
     Ok(client)
 }
 
-async fn advisory(client: &Client) -> Result<(i64, i64), tokio_postgres::Error> {
+async fn advisory(client: &tokio_postgres::Client) -> Result<(i64, i64), tokio_postgres::Error> {
     let row = client
         .query_one(
             "SELECT count(*) FILTER (WHERE granted), count(*) FILTER (WHERE NOT granted)
@@ -41,12 +31,12 @@ async fn advisory(client: &Client) -> Result<(i64, i64), tokio_postgres::Error> 
 }
 
 async fn until_advisory(
-    client: &Client,
+    client: &tokio_postgres::Client,
     expected: (i64, i64),
 ) -> Result<(), tokio_postgres::Error> {
-    let waited = timeout(WAIT_MAX, async {
+    let waited = tokio::time::timeout(WAIT_MAX, async {
         while advisory(client).await? != expected {
-            sleep(Duration::from_millis(20)).await;
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
         Ok(())
     });
@@ -62,49 +52,52 @@ async fn until_advisory(
 
 #[tokio::test]
 async fn a_lock_waits_while_another_session_holds_it_and_is_taken_once_that_goes() {
-    let test_database = test_database().await;
+    let test_database = database::testing::test_database().await;
     let database = locks(test_database.url()).unwrap();
     let observer = connect(test_database.url()).await.unwrap();
-    let held = database.acquire(Lock::Leader).await.unwrap();
+    let held = database.acquire(database::lock::Lock::Leader).await.unwrap();
     assert_eq!(advisory(&observer).await.unwrap(), (1, 0));
 
     let waiter = database.clone();
-    let mut waiting = tokio::spawn(async move { waiter.acquire(Lock::Leader).await });
-    assert!(timeout(PENDING_FOR, &mut waiting).await.is_err());
+    let mut waiting =
+        tokio::spawn(async move { waiter.acquire(database::lock::Lock::Leader).await });
+    assert!(tokio::time::timeout(PENDING_FOR, &mut waiting).await.is_err());
     assert_eq!(advisory(&observer).await.unwrap(), (1, 1));
 
     drop(held);
-    let _next = timeout(WAIT_MAX, waiting).await.unwrap().unwrap().unwrap();
+    let _next = tokio::time::timeout(WAIT_MAX, waiting).await.unwrap().unwrap().unwrap();
     assert_eq!(advisory(&observer).await.unwrap(), (1, 0));
 }
 
 #[tokio::test]
 async fn a_wait_for_a_lock_holds_no_serializable_transaction_open() {
-    let test_database = test_database().await;
+    let test_database = database::testing::test_database().await;
     let database = locks(test_database.url()).unwrap();
     let observer = connect(test_database.url()).await.unwrap();
-    let _held = database.acquire(Lock::Leader).await.unwrap();
+    let _held = database.acquire(database::lock::Lock::Leader).await.unwrap();
     let waiter = database.clone();
-    let _waiting = tokio::spawn(async move { waiter.acquire(Lock::Leader).await });
+    let _waiting = tokio::spawn(async move { waiter.acquire(database::lock::Lock::Leader).await });
     until_advisory(&observer, (1, 1)).await.unwrap();
 
     let deferrable = observer
         .batch_execute("BEGIN ISOLATION LEVEL SERIALIZABLE READ ONLY DEFERRABLE; SELECT 1; COMMIT");
-    let started = timeout(DEFERRABLE_WAIT_MAX, deferrable).await;
+    let started = tokio::time::timeout(DEFERRABLE_WAIT_MAX, deferrable).await;
     started.expect("a serializable transaction stayed open, as a wait's would").unwrap();
     assert_eq!(advisory(&observer).await.unwrap(), (1, 1), "the wait went on");
 }
 
 #[tokio::test]
 async fn each_lock_is_its_own() {
-    let test_database = test_database().await;
+    let test_database = database::testing::test_database().await;
     let database = locks(test_database.url()).unwrap();
     let observer = connect(test_database.url()).await.unwrap();
 
-    let migrate = database.acquire(Lock::Migrations).await.unwrap();
-    let leader = timeout(WAIT_MAX, database.acquire(Lock::Leader)).await;
+    let migrate = database.acquire(database::lock::Lock::Migrations).await.unwrap();
+    let leader =
+        tokio::time::timeout(WAIT_MAX, database.acquire(database::lock::Lock::Leader)).await;
     let leader = leader.unwrap().unwrap();
-    let claims = timeout(WAIT_MAX, database.acquire(Lock::OutboxClaim)).await;
+    let claims =
+        tokio::time::timeout(WAIT_MAX, database.acquire(database::lock::Lock::OutboxClaim)).await;
     let claims = claims.unwrap().unwrap();
     assert_eq!(advisory(&observer).await.unwrap(), (3, 0));
 
@@ -112,7 +105,7 @@ async fn each_lock_is_its_own() {
     until_advisory(&observer, (0, 0)).await.unwrap();
 }
 
-async fn holder(client: &Client) -> Result<i32, tokio_postgres::Error> {
+async fn holder(client: &tokio_postgres::Client) -> Result<i32, tokio_postgres::Error> {
     let row = client
         .query_one(
             "SELECT pid FROM pg_locks
@@ -127,20 +120,22 @@ async fn holder(client: &Client) -> Result<i32, tokio_postgres::Error> {
 
 #[tokio::test]
 async fn a_turn_holds_the_lock_until_its_release_and_its_session_takes_the_next() {
-    let test_database = test_database().await;
+    let test_database = database::testing::test_database().await;
     let database = locks(test_database.url()).unwrap();
     let observer = connect(test_database.url()).await.unwrap();
-    let (mut first, mut second) =
-        (database.turns(Lock::OutboxClaim), database.turns(Lock::OutboxClaim));
+    let (mut first, mut second) = (
+        database.turns(database::lock::Lock::OutboxClaim),
+        database.turns(database::lock::Lock::OutboxClaim),
+    );
 
     let turn = first.take().await.unwrap();
     let session = holder(&observer).await.unwrap();
-    let waiting = timeout(PENDING_FOR, second.take()).await;
+    let waiting = tokio::time::timeout(PENDING_FOR, second.take()).await;
     assert!(waiting.is_err(), "a turn is taken while another holds the lock");
     turn.release().await.unwrap();
     until_advisory(&observer, (0, 0)).await.unwrap();
 
-    let turn = timeout(WAIT_MAX, second.take()).await.unwrap().unwrap();
+    let turn = tokio::time::timeout(WAIT_MAX, second.take()).await.unwrap().unwrap();
     assert_ne!(holder(&observer).await.unwrap(), session);
     turn.release().await.unwrap();
     let again = first.take().await.unwrap();
@@ -150,43 +145,47 @@ async fn a_turn_holds_the_lock_until_its_release_and_its_session_takes_the_next(
 
 #[tokio::test]
 async fn a_turn_dropped_unreleased_lets_the_lock_go_with_its_session() {
-    let test_database = test_database().await;
+    let test_database = database::testing::test_database().await;
     let database = locks(test_database.url()).unwrap();
     let observer = connect(test_database.url()).await.unwrap();
-    let mut turns = database.turns(Lock::OutboxClaim);
+    let mut turns = database.turns(database::lock::Lock::OutboxClaim);
 
     let turn = turns.take().await.unwrap();
     let session = holder(&observer).await.unwrap();
     drop(turn);
     until_advisory(&observer, (0, 0)).await.unwrap();
-    let mut other = database.turns(Lock::OutboxClaim);
-    timeout(WAIT_MAX, other.take()).await.unwrap().unwrap().release().await.unwrap();
+    let mut other = database.turns(database::lock::Lock::OutboxClaim);
+    tokio::time::timeout(WAIT_MAX, other.take()).await.unwrap().unwrap().release().await.unwrap();
 
-    let next = timeout(WAIT_MAX, turns.take()).await.unwrap().unwrap();
+    let next = tokio::time::timeout(WAIT_MAX, turns.take()).await.unwrap().unwrap();
     assert_ne!(holder(&observer).await.unwrap(), session);
     next.release().await.unwrap();
 }
 
 #[tokio::test]
 async fn a_dropped_wait_leaves_no_session_waiting() {
-    let test_database = test_database().await;
+    let test_database = database::testing::test_database().await;
     let database = locks(test_database.url()).unwrap();
     let observer = connect(test_database.url()).await.unwrap();
-    let held = database.acquire(Lock::Leader).await.unwrap();
+    let held = database.acquire(database::lock::Lock::Leader).await.unwrap();
 
-    let given_up = timeout(PENDING_FOR, database.acquire(Lock::Leader)).await;
+    let given_up =
+        tokio::time::timeout(PENDING_FOR, database.acquire(database::lock::Lock::Leader)).await;
     assert!(given_up.is_err());
     until_advisory(&observer, (1, 0)).await.unwrap();
 
     drop(held);
     until_advisory(&observer, (0, 0)).await.unwrap();
-    let _next = timeout(WAIT_MAX, database.acquire(Lock::Leader)).await.unwrap().unwrap();
+    let _next = tokio::time::timeout(WAIT_MAX, database.acquire(database::lock::Lock::Leader))
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(advisory(&observer).await.unwrap(), (1, 0));
 }
 
 #[tokio::test]
 async fn no_limit_that_the_database_sets_ends_a_wait_or_a_held_lock() {
-    let test_database = test_database().await;
+    let test_database = database::testing::test_database().await;
     let admin = connect(test_database.url()).await.unwrap();
     admin
         .batch_execute(
@@ -205,24 +204,25 @@ async fn no_limit_that_the_database_sets_ends_a_wait_or_a_held_lock() {
         .await
         .unwrap();
     let database = locks(test_database.url()).unwrap();
-    let mut held = database.acquire(Lock::Leader).await.unwrap();
+    let mut held = database.acquire(database::lock::Lock::Leader).await.unwrap();
 
     let waiter = database.clone();
-    let mut waiting = tokio::spawn(async move { waiter.acquire(Lock::Leader).await });
-    assert!(timeout(PENDING_FOR, held.lost()).await.is_err());
-    assert!(timeout(PENDING_FOR, &mut waiting).await.is_err());
+    let mut waiting =
+        tokio::spawn(async move { waiter.acquire(database::lock::Lock::Leader).await });
+    assert!(tokio::time::timeout(PENDING_FOR, held.lost()).await.is_err());
+    assert!(tokio::time::timeout(PENDING_FOR, &mut waiting).await.is_err());
 
     drop(held);
-    let _next = timeout(WAIT_MAX, waiting).await.unwrap().unwrap().unwrap();
+    let _next = tokio::time::timeout(WAIT_MAX, waiting).await.unwrap().unwrap().unwrap();
 }
 
 #[tokio::test]
 async fn a_held_lock_sees_its_session_end() {
-    let test_database = test_database().await;
+    let test_database = database::testing::test_database().await;
     let database = locks(test_database.url()).unwrap();
     let observer = connect(test_database.url()).await.unwrap();
-    let mut held = database.acquire(Lock::Leader).await.unwrap();
-    assert!(timeout(PENDING_FOR, held.lost()).await.is_err());
+    let mut held = database.acquire(database::lock::Lock::Leader).await.unwrap();
+    assert!(tokio::time::timeout(PENDING_FOR, held.lost()).await.is_err());
 
     let ended = observer
         .query_one(
@@ -236,18 +236,21 @@ async fn a_held_lock_sees_its_session_end() {
         .unwrap();
     assert!(ended.get::<_, bool>(0));
 
-    let lost = timeout(WAIT_MAX, held.lost()).await.unwrap();
+    let lost = tokio::time::timeout(WAIT_MAX, held.lost()).await.unwrap();
     assert!(lost.to_string().starts_with("the session that held the lock ended"), "{lost}");
-    let _next = timeout(WAIT_MAX, database.acquire(Lock::Leader)).await.unwrap().unwrap();
+    let _next = tokio::time::timeout(WAIT_MAX, database.acquire(database::lock::Lock::Leader))
+        .await
+        .unwrap()
+        .unwrap();
 }
 
 #[tokio::test]
 async fn the_migrations_run_once_under_their_lock_which_goes_with_them() {
-    let test_database = empty_test_database().await;
+    let test_database = database::testing::empty_test_database().await;
     let database = locks(test_database.url()).unwrap();
     let observer = connect(test_database.url()).await.unwrap();
 
-    let migrate = database.acquire(Lock::Migrations).await.unwrap();
+    let migrate = database.acquire(database::lock::Lock::Migrations).await.unwrap();
     let ran = migrate.migrate().await.unwrap();
     assert_ne!(ran.len(), 0);
     let recorded: Vec<String> = observer
@@ -260,13 +263,13 @@ async fn the_migrations_run_once_under_their_lock_which_goes_with_them() {
     assert_eq!(recorded, ran);
     until_advisory(&observer, (0, 0)).await.unwrap();
 
-    let again = database.acquire(Lock::Migrations).await.unwrap();
+    let again = database.acquire(database::lock::Lock::Migrations).await.unwrap();
     assert_eq!(again.migrate().await.unwrap(), Vec::<String>::new());
 }
 
 #[tokio::test]
 async fn each_migration_runs_serializable_on_the_session_that_waited_read_committed() {
-    let test_database = empty_test_database().await;
+    let test_database = database::testing::empty_test_database().await;
     let database = locks(test_database.url()).unwrap();
     let observer = connect(test_database.url()).await.unwrap();
     observer
@@ -282,7 +285,7 @@ async fn each_migration_runs_serializable_on_the_session_that_waited_read_commit
         .await
         .unwrap();
 
-    let migrate = database.acquire(Lock::Migrations).await.unwrap();
+    let migrate = database.acquire(database::lock::Lock::Migrations).await.unwrap();
     assert_ne!(migrate.migrate().await.unwrap().len(), 0);
     let isolations: Vec<String> = observer
         .query("SELECT DISTINCT isolation FROM isolations", &[])
@@ -296,25 +299,25 @@ async fn each_migration_runs_serializable_on_the_session_that_waited_read_commit
 
 #[tokio::test]
 async fn the_template_leaves_no_migration_to_run() {
-    let test_database = test_database().await;
+    let test_database = database::testing::test_database().await;
     let database = locks(test_database.url()).unwrap();
-    let migrate = database.acquire(Lock::Migrations).await.unwrap();
+    let migrate = database.acquire(database::lock::Lock::Migrations).await.unwrap();
     assert_eq!(migrate.migrate().await.unwrap(), Vec::<String>::new());
 }
 
 #[tokio::test]
 #[should_panic = "the migrations run under their own lock"]
 async fn the_migrations_run_only_under_their_lock() {
-    let test_database = test_database().await;
+    let test_database = database::testing::test_database().await;
     let database = locks(test_database.url()).unwrap();
-    let leader = database.acquire(Lock::Leader).await.unwrap();
+    let leader = database.acquire(database::lock::Lock::Leader).await.unwrap();
     let _unreached = leader.migrate().await;
 }
 
 #[tokio::test]
 async fn a_lock_on_no_server_fails_to_connect() {
     let database = locks("postgres://scaffold@127.0.0.1:1/scaffold").unwrap();
-    let failed = database.acquire(Lock::Leader).await;
+    let failed = database.acquire(database::lock::Lock::Leader).await;
     let Err(error) = failed else { panic!("a lock on no server") };
-    assert!(matches!(error, lock::Error::Connect(_)), "{error:?}");
+    assert!(matches!(error, database::lock::Error::Connect(_)), "{error:?}");
 }

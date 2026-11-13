@@ -1,3 +1,3 @@
-use database::{prelude::*, schema::cron_runs};
+use diesel::expression_methods::ExpressionMethods as _;
 
-let _ = cron_runs::key.eq("prune-runs");
+let _ = database::schema::cron_runs::key.eq("prune-runs");

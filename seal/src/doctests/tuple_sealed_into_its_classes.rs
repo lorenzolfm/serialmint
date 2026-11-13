@@ -1,7 +1,8 @@
-use seal::{Ciphertext, Regular, Seal, SealError, Sensitive};
-
-fn seal(cipher: &impl Seal) -> Result<(Ciphertext<Sensitive>, Ciphertext<Regular>), SealError> {
-    let (secret, note): (Ciphertext<Sensitive>, Ciphertext<Regular>) =
+fn seal(
+    cipher: &impl seal::Seal,
+) -> Result<(seal::Ciphertext<seal::Sensitive>, seal::Ciphertext<seal::Regular>), seal::SealError>
+{
+    let (secret, note): (seal::Ciphertext<seal::Sensitive>, seal::Ciphertext<seal::Regular>) =
         cipher.seal(&("a secret", "a note"))?;
     Ok((secret, note))
 }

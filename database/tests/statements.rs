@@ -1,26 +1,9 @@
-use std::{
-    io,
-    num::{NonZeroU16, NonZeroUsize},
-    sync::{
-        Arc, Mutex, PoisonError,
-        atomic::{AtomicU8, Ordering},
-    },
-    time::Duration,
-};
+use opentelemetry::trace::TracerProvider as _;
+use tracing_subscriber::layer::SubscriberExt as _;
 
-use database::{Database, Error, WaitTimeout, prelude::*, testing::TestDatabase};
-use diesel::result::{DatabaseErrorKind, Error as DieselError};
-use opentelemetry::{KeyValue, Value, trace::TracerProvider as _};
-use opentelemetry_sdk::{
-    error::OTelSdkError,
-    metrics::{
-        InMemoryMetricExporter, PeriodicReader, SdkMeterProvider,
-        data::{AggregatedMetrics, HistogramDataPoint, MetricData, ScopeMetrics},
-    },
-    trace::{InMemorySpanExporter, SdkTracerProvider, SpanData},
-};
-use tokio_postgres::NoTls;
-use tracing_subscriber::{fmt::MakeWriter, layer::SubscriberExt as _};
+use database::Run as _;
+use diesel::expression_methods::ExpressionMethods as _;
+use diesel::query_dsl::QueryDsl as _;
 
 diesel::table! {
     items (id) {
@@ -28,7 +11,7 @@ diesel::table! {
     }
 }
 
-#[declare_sql_function]
+#[diesel::expression::functions::declare_sql_function]
 extern "SQL" {
     fn fail_with(sqlstate: diesel::sql_types::Text) -> diesel::sql_types::Integer;
 
@@ -40,11 +23,14 @@ const THIS_FILE: &str = file!();
 const EVENT_KEYS: [&str; 4] =
     ["code.file.path", "code.line.number", "code.column.number", "db.client.operation.duration"];
 
-const CONNECTION_WAIT_MAX: WaitTimeout = WaitTimeout::new(Duration::from_secs(10)).unwrap();
+const CONNECTION_WAIT_MAX: database::WaitTimeout =
+    database::WaitTimeout::new(std::time::Duration::from_secs(10)).unwrap();
 
-async fn setup() -> Result<(TestDatabase, Database), Box<dyn std::error::Error>> {
+async fn setup()
+-> Result<(database::testing::TestDatabase, database::Database), Box<dyn std::error::Error>> {
     let test_database = database::testing::test_database().await;
-    let (client, connection) = tokio_postgres::connect(test_database.url(), NoTls).await?;
+    let (client, connection) =
+        tokio_postgres::connect(test_database.url(), tokio_postgres::NoTls).await?;
     tokio::spawn(connection);
     client
         .batch_execute(
@@ -59,47 +45,69 @@ async fn setup() -> Result<(TestDatabase, Database), Box<dyn std::error::Error>>
                AS 'SELECT 1 FROM pg_sleep(seconds)';",
         )
         .await?;
-    let database = Database::build(test_database.url(), NonZeroUsize::MIN, CONNECTION_WAIT_MAX)?;
+    let database = database::Database::build(
+        test_database.url(),
+        std::num::NonZeroUsize::MIN,
+        CONNECTION_WAIT_MAX,
+    )?;
     Ok((test_database, database))
 }
 
 struct Recorded {
-    spans: InMemorySpanExporter,
-    metrics: InMemoryMetricExporter,
-    meters: SdkMeterProvider,
+    spans: opentelemetry_sdk::trace::InMemorySpanExporter,
+    metrics: opentelemetry_sdk::metrics::InMemoryMetricExporter,
+    meters: opentelemetry_sdk::metrics::SdkMeterProvider,
     _subscriber: tracing::subscriber::DefaultGuard,
 }
 
 impl Recorded {
     fn start() -> Self {
-        let metrics = InMemoryMetricExporter::default();
-        let meters = SdkMeterProvider::builder()
-            .with_reader(PeriodicReader::builder(metrics.clone()).build())
+        let metrics = opentelemetry_sdk::metrics::InMemoryMetricExporter::default();
+        let meters = opentelemetry_sdk::metrics::SdkMeterProvider::builder()
+            .with_reader(
+                opentelemetry_sdk::metrics::PeriodicReader::builder(metrics.clone()).build(),
+            )
             .build();
         opentelemetry::global::set_meter_provider(meters.clone());
-        let spans = InMemorySpanExporter::default();
-        let traces = SdkTracerProvider::builder().with_simple_exporter(spans.clone()).build();
+        let spans = opentelemetry_sdk::trace::InMemorySpanExporter::default();
+        let traces = opentelemetry_sdk::trace::SdkTracerProvider::builder()
+            .with_simple_exporter(spans.clone())
+            .build();
         let layer = tracing_opentelemetry::layer().with_tracer(traces.tracer("test"));
         let subscriber = tracing_subscriber::registry().with(layer);
         Self { spans, metrics, meters, _subscriber: tracing::subscriber::set_default(subscriber) }
     }
 
-    fn attempts(&self) -> Result<Vec<(String, Vec<Event>)>, OTelSdkError> {
+    fn attempts(
+        &self,
+    ) -> Result<Vec<(String, Vec<Event>)>, opentelemetry_sdk::error::OTelSdkError> {
         let spans = self.spans.get_finished_spans()?;
-        Ok(spans.iter().map(|span: &SpanData| (span.name.to_string(), events(span))).collect())
+        Ok(spans
+            .iter()
+            .map(|span: &opentelemetry_sdk::trace::SpanData| (span.name.to_string(), events(span)))
+            .collect())
     }
 
-    fn durations(&self) -> Result<Vec<HistogramDataPoint<f64>>, Box<dyn std::error::Error>> {
+    fn durations(
+        &self,
+    ) -> Result<
+        Vec<opentelemetry_sdk::metrics::data::HistogramDataPoint<f64>>,
+        Box<dyn std::error::Error>,
+    > {
         self.meters.force_flush()?;
         let exported = self.metrics.get_finished_metrics()?;
         let last = exported.last().ok_or("no export")?;
-        let mut metrics = last.scope_metrics().flat_map(ScopeMetrics::metrics);
+        let mut metrics =
+            last.scope_metrics().flat_map(opentelemetry_sdk::metrics::data::ScopeMetrics::metrics);
         let metric = metrics.find(|metric| metric.name() == "db.client.operation.duration");
         let metric = metric.ok_or("no db.client.operation.duration")?;
         if metric.unit() != "s" {
             return Err(format!("in {}", metric.unit()).into());
         }
-        let AggregatedMetrics::F64(MetricData::Histogram(histogram)) = metric.data() else {
+        let opentelemetry_sdk::metrics::data::AggregatedMetrics::F64(
+            opentelemetry_sdk::metrics::data::MetricData::Histogram(histogram),
+        ) = metric.data()
+        else {
             return Err(format!("{:?}", metric.data()).into());
         };
         Ok(histogram.data_points().cloned().collect())
@@ -109,22 +117,22 @@ impl Recorded {
 #[derive(Debug)]
 struct Event {
     name: String,
-    attributes: Vec<KeyValue>,
+    attributes: Vec<opentelemetry::KeyValue>,
 }
 
 impl Event {
-    fn get(&self, key: &str) -> Option<&Value> {
+    fn get(&self, key: &str) -> Option<&opentelemetry::Value> {
         let found = self.attributes.iter().find(|key_value| key_value.key.as_str() == key);
         found.map(|key_value| &key_value.value)
     }
 
     fn text(&self, key: &str) -> Option<String> {
-        self.get(key).map(Value::to_string)
+        self.get(key).map(opentelemetry::Value::to_string)
     }
 
     fn integer(&self, key: &str) -> Option<i64> {
         match self.get(key)? {
-            Value::I64(integer) => Some(*integer),
+            opentelemetry::Value::I64(integer) => Some(*integer),
             _ => None,
         }
     }
@@ -135,7 +143,7 @@ impl Event {
 
     fn seconds(&self) -> Option<f64> {
         match self.get("db.client.operation.duration")? {
-            Value::F64(seconds) => Some(*seconds),
+            opentelemetry::Value::F64(seconds) => Some(*seconds),
             _ => None,
         }
     }
@@ -145,7 +153,7 @@ impl Event {
     }
 }
 
-fn events(span: &SpanData) -> Vec<Event> {
+fn events(span: &opentelemetry_sdk::trace::SpanData) -> Vec<Event> {
     let events = span.events.iter();
     let events = events.map(|event| Event {
         name: event.name.clone().into_owned(),
@@ -154,7 +162,10 @@ fn events(span: &SpanData) -> Vec<Event> {
     events.collect()
 }
 
-fn point_attribute(point: &HistogramDataPoint<f64>, key: &str) -> Option<String> {
+fn point_attribute(
+    point: &opentelemetry_sdk::metrics::data::HistogramDataPoint<f64>,
+    key: &str,
+) -> Option<String> {
     point
         .attributes()
         .find(|key_value| key_value.key.as_str() == key)
@@ -166,8 +177,8 @@ async fn each_statement_is_an_event_on_its_attempt_by_its_kind_and_the_line_that
     let recorded = Recorded::start();
     let (_test_database, database) = setup().await.unwrap();
 
-    let lines = Arc::new(Mutex::new(Vec::new()));
-    let written = Arc::clone(&lines);
+    let lines = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let written = std::sync::Arc::clone(&lines);
     database
         .write(async move |connection| {
             let insert = diesel::insert_into(items::table).values(items::id.eq(1));
@@ -192,11 +203,12 @@ async fn each_statement_is_an_event_on_its_attempt_by_its_kind_and_the_line_that
         })
         .await
         .unwrap();
-    let read = Arc::clone(&lines);
+    let read = std::sync::Arc::clone(&lines);
     database
         .read(async move |connection| {
             let page = items::table.select(items::id).order(items::id).into_boxed();
-            let (paged, page_line) = (page.load_page::<i32>(connection, NonZeroU16::MIN), line!());
+            let (paged, page_line) =
+                (page.load_page::<i32>(connection, std::num::NonZeroU16::MIN), line!());
             paged.await?;
             read.lock().unwrap().push(("SELECT", page_line));
             Ok(())
@@ -232,7 +244,7 @@ async fn a_statement_lasts_from_its_sending_to_its_answer() {
     database
         .read(async |connection| {
             diesel::select(slow_one(ASLEEP)).load_one::<i32>(connection).await?;
-            tokio::time::sleep(Duration::from_secs_f64(ASLEEP)).await;
+            tokio::time::sleep(std::time::Duration::from_secs_f64(ASLEEP)).await;
             diesel::select(slow_one(0.0)).load_one::<i32>(connection).await
         })
         .await
@@ -246,14 +258,18 @@ async fn a_statement_lasts_from_its_sending_to_its_answer() {
     assert!(*fast < ASLEEP, "{seconds:?}");
 
     let points = recorded.durations().unwrap();
-    let mut sums: Vec<_> = points.iter().map(HistogramDataPoint::sum).collect();
+    let mut sums: Vec<_> =
+        points.iter().map(opentelemetry_sdk::metrics::data::HistogramDataPoint::sum).collect();
     sums.sort_by(f64::total_cmp);
     let mut expected = seconds.clone();
     expected.sort_by(f64::total_cmp);
     assert_eq!(sums, expected);
 }
 
-async fn insert(connection: &mut database::WriteConnection<'_>, id: i32) -> Result<(), Error> {
+async fn insert(
+    connection: &mut database::WriteConnection<'_>,
+    id: i32,
+) -> Result<(), database::Error> {
     diesel::insert_into(items::table).values(items::id.eq(id)).execute_one(connection).await
 }
 
@@ -264,22 +280,22 @@ async fn a_refused_statement_says_how_on_its_event_and_its_point() {
 
     database.write(async |connection| insert(connection, 1).await).await.unwrap();
     let taken = database.write(async |connection| insert(connection, 1).await).await;
-    assert!(matches!(taken, Err(Error::Query(_))), "{taken:?}");
+    assert!(matches!(taken, Err(database::Error::Query(_))), "{taken:?}");
     let returned = database
         .write(async |connection| {
             let insert = diesel::insert_into(items::table).values(items::id.eq(1));
             insert.returning(items::id).get_one::<i32>(connection).await
         })
         .await;
-    assert!(matches!(returned, Err(Error::Query(_))), "{returned:?}");
-    let attempts = AtomicU8::new(0);
+    assert!(matches!(returned, Err(database::Error::Query(_))), "{returned:?}");
+    let attempts = std::sync::atomic::AtomicU8::new(0);
     let read = database
         .read(async |connection| {
-            attempts.fetch_add(1, Ordering::SeqCst);
+            attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             diesel::select(fail_with("40001")).load_one::<i32>(connection).await
         })
         .await;
-    assert!(read.as_ref().is_err_and(Error::is_serialization_failure), "{read:?}");
+    assert!(read.as_ref().is_err_and(database::Error::is_serialization_failure), "{read:?}");
     assert_eq!(attempts.into_inner(), database::ATTEMPTS_MAX);
 
     let failure = |(name, events): &(String, Vec<Event>)| {
@@ -353,14 +369,20 @@ async fn a_statement_after_a_refusal_says_the_transaction_was_aborted() {
     let written = database
         .write(async |connection| {
             let taken = insert(connection, 1).await;
-            assert!(matches!(taken, Err(Error::Query(_))), "{taken:?}");
+            assert!(matches!(taken, Err(database::Error::Query(_))), "{taken:?}");
             let read = items::table.select(items::id).load_one::<i32>(connection).await;
-            let aborted = matches!(read, Err(Error::Aborted(DatabaseErrorKind::UniqueViolation)));
+            let aborted = matches!(
+                read,
+                Err(database::Error::Aborted(diesel::result::DatabaseErrorKind::UniqueViolation))
+            );
             assert!(aborted, "{read:?}");
             Ok(())
         })
         .await;
-    let aborted = matches!(written, Err(Error::Aborted(DatabaseErrorKind::UniqueViolation)));
+    let aborted = matches!(
+        written,
+        Err(database::Error::Aborted(diesel::result::DatabaseErrorKind::UniqueViolation))
+    );
     assert!(aborted, "{written:?}");
 
     let attempts = recorded.attempts().unwrap();
@@ -408,14 +430,20 @@ async fn a_row_that_does_not_decode_fails_its_statement() {
     let read = database
         .read(async |connection| diesel::select(null()).load_one::<i32>(connection).await)
         .await;
-    assert!(matches!(read, Err(Error::Query(DieselError::DeserializationError(_)))), "{read:?}");
+    assert!(
+        matches!(read, Err(database::Error::Query(diesel::result::Error::DeserializationError(_)))),
+        "{read:?}"
+    );
     let written = database
         .write(async |connection| {
             let insert = diesel::insert_into(items::table).values(items::id.eq(1));
             insert.returning(null()).get_one::<i32>(connection).await
         })
         .await;
-    let undecoded = matches!(written, Err(Error::Query(DieselError::DeserializationError(_))));
+    let undecoded = matches!(
+        written,
+        Err(database::Error::Query(diesel::result::Error::DeserializationError(_)))
+    );
     assert!(undecoded, "{written:?}");
 
     let attempts = recorded.attempts().unwrap();
@@ -447,26 +475,26 @@ async fn a_statement_outside_its_count_says_row_count_on_its_event_and_its_point
             find.load_one::<i32>(connection).await
         })
         .await;
-    assert!(matches!(none, Err(Error::RowCount { .. })), "{none:?}");
+    assert!(matches!(none, Err(database::Error::RowCount { .. })), "{none:?}");
     let two = database
         .read(async |connection| {
             items::table.select(items::id).load_at_most_one::<i32>(connection).await
         })
         .await;
-    assert!(matches!(two, Err(Error::RowCount { .. })), "{two:?}");
+    assert!(matches!(two, Err(database::Error::RowCount { .. })), "{two:?}");
     let deleted = database
         .write(async |connection| {
             diesel::delete(items::table.filter(items::id.eq(3))).execute_one(connection).await
         })
         .await;
-    assert!(matches!(deleted, Err(Error::RowCount { .. })), "{deleted:?}");
+    assert!(matches!(deleted, Err(database::Error::RowCount { .. })), "{deleted:?}");
     let updated = database
         .write(async |connection| {
             let update = diesel::update(items::table).set(items::id.eq(items::id + 10));
             update.returning(items::id).get_one::<i32>(connection).await
         })
         .await;
-    assert!(matches!(updated, Err(Error::RowCount { .. })), "{updated:?}");
+    assert!(matches!(updated, Err(database::Error::RowCount { .. })), "{updated:?}");
 
     let attempts = recorded.attempts().unwrap();
     let spans: Vec<_> = attempts
@@ -511,20 +539,20 @@ async fn a_statement_outside_its_count_says_row_count_on_its_event_and_its_point
 }
 
 #[derive(Clone, Default)]
-struct Lines(Arc<Mutex<Vec<u8>>>);
+struct Lines(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
 
-impl io::Write for Lines {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner).extend_from_slice(bytes);
+impl std::io::Write for Lines {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).extend_from_slice(bytes);
         Ok(bytes.len())
     }
 
-    fn flush(&mut self) -> io::Result<()> {
+    fn flush(&mut self) -> std::io::Result<()> {
         Ok(())
     }
 }
 
-impl MakeWriter<'_> for Lines {
+impl tracing_subscriber::fmt::MakeWriter<'_> for Lines {
     type Writer = Self;
 
     fn make_writer(&self) -> Self {
@@ -542,7 +570,7 @@ async fn with_no_provider_a_statement_records_nothing() {
 
     database.write(async |connection| insert(connection, 1).await).await.unwrap();
     let taken = database.write(async |connection| insert(connection, 1).await).await;
-    assert!(matches!(taken, Err(Error::Query(_))), "{taken:?}");
+    assert!(matches!(taken, Err(database::Error::Query(_))), "{taken:?}");
     let found = database
         .read(async |connection| items::table.select(items::id).load_one::<i32>(connection).await);
     assert_eq!(found.await.unwrap(), 1);

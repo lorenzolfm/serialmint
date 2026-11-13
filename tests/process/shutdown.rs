@@ -1,51 +1,37 @@
-use std::{future, net::SocketAddr, time::Duration};
+use tokio::io::AsyncWriteExt as _;
 
-use tokio::{
-    io::AsyncWriteExt as _,
-    net::{TcpListener, TcpStream},
-    time::{sleep, timeout},
-};
-use tokio_postgres::{Client, NoTls};
-use tonic::transport::Channel;
-use tonic_health::pb::{
-    HealthCheckRequest, health_check_response::ServingStatus, health_client::HealthClient,
-};
+const DRAIN: std::time::Duration = std::time::Duration::from_secs(3);
 
-use super::{
-    WAIT_MAX,
-    booted::{Booted, FINISHED_BY, SHUTDOWN_MAX, rest, sample_json},
-    collector::{self, Collector},
-    line_of, list_services,
-    proto::{ArchiveSampleRequest, samples_service_client::SamplesServiceClient},
-};
-
-const DRAIN: Duration = Duration::from_secs(3);
-
-const MARGIN: Duration = Duration::from_secs(2);
+const MARGIN: std::time::Duration = std::time::Duration::from_secs(2);
 
 const UNREPORTED: [&str; 2] = ["grpc.health.v1.Health", "grpc.reflection.v1.ServerReflection"];
 
 async fn until(what: &str, mut condition: impl AsyncFnMut() -> bool) {
-    let held = timeout(WAIT_MAX, async {
+    let held = tokio::time::timeout(crate::WAIT_MAX, async {
         while !condition().await {
-            sleep(Duration::from_millis(10)).await;
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
     });
-    held.await.unwrap_or_else(|_| panic!("{what}, still not after {WAIT_MAX:?}"));
+    held.await.unwrap_or_else(|_| panic!("{what}, still not after {:?}", crate::WAIT_MAX));
 }
 
-async fn readyz(rest_address: SocketAddr) -> String {
-    let response = rest(rest_address, "GET", "/readyz", &[], "").await;
+async fn readyz(rest_address: std::net::SocketAddr) -> String {
+    let response = crate::booted::rest(rest_address, "GET", "/readyz", &[], "").await;
     response.lines().next().unwrap().to_owned()
 }
 
-async fn health(channel: Channel) -> Vec<ServingStatus> {
-    let mut services = list_services(channel.clone()).await;
+async fn health(
+    channel: tonic::transport::Channel,
+) -> Vec<tonic_health::pb::health_check_response::ServingStatus> {
+    let mut services = crate::list_services(channel.clone()).await;
     services.retain(|service| !UNREPORTED.contains(&service.as_str()));
     let mut statuses = Vec::new();
     for service in [String::new()].into_iter().chain(services) {
-        let request = HealthCheckRequest { service };
-        let response = HealthClient::new(channel.clone()).check(request).await.unwrap();
+        let request = tonic_health::pb::HealthCheckRequest { service };
+        let response = tonic_health::pb::health_client::HealthClient::new(channel.clone())
+            .check(request)
+            .await
+            .unwrap();
         statuses.push(response.into_inner().status());
     }
     statuses
@@ -54,7 +40,7 @@ async fn health(channel: Channel) -> Vec<ServingStatus> {
 const HELD_MAX: usize = 64;
 
 async fn hung_collector() -> String {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
     tokio::spawn(async move {
         let mut held = Vec::with_capacity(HELD_MAX);
@@ -62,26 +48,27 @@ async fn hung_collector() -> String {
             let (stream, _) = listener.accept().await.unwrap();
             held.push(stream);
         }
-        future::pending::<()>().await;
+        std::future::pending::<()>().await;
     });
     endpoint
 }
 
-async fn refuses(address: SocketAddr) -> bool {
-    TcpStream::connect(address).await.is_err()
+async fn refuses(address: std::net::SocketAddr) -> bool {
+    tokio::net::TcpStream::connect(address).await.is_err()
 }
 
 #[tokio::test]
 async fn sigterm_on_an_idle_server_exits_0_within_the_drain_window() {
     let environment = [("DRAIN_SECONDS", "1")];
-    let booted = Booted::start_on_its_own("sigterm_on_an_idle_server", &environment).await;
+    let booted =
+        crate::booted::Booted::start_on_its_own("sigterm_on_an_idle_server", &environment).await;
 
     let ended = booted.terminate().await;
     ended.well();
-    let window = Duration::from_secs(1);
+    let window = std::time::Duration::from_secs(1);
     assert!(ended.took >= window, "{:?}", ended.took);
     assert!(ended.took < window + MARGIN, "{:?}", ended.took);
-    let draining = line_of(&ended.stdout, " draining ");
+    let draining = crate::line_of(&ended.stdout, " draining ");
     assert!(draining.contains("signal=\"SIGTERM\" drain_seconds=1"), "{draining}");
 }
 
@@ -89,14 +76,21 @@ async fn sigterm_on_an_idle_server_exits_0_within_the_drain_window() {
 async fn after_the_signal_health_and_readyz_say_not_ready_before_the_listeners_close() {
     let drain = DRAIN.as_secs().to_string();
     let environment = [("DRAIN_SECONDS", drain.as_str())];
-    let mut booted = Booted::start_on_its_own("after_the_signal_not_ready", &environment).await;
+    let mut booted =
+        crate::booted::Booted::start_on_its_own("after_the_signal_not_ready", &environment).await;
     let (grpc_address, rest_address) = (booted.grpc_address, booted.rest_address);
     let channel = booted.channel().await;
-    assert_eq!(health(channel.clone()).await, [ServingStatus::Serving; 3]);
+    assert_eq!(
+        health(channel.clone()).await,
+        [tonic_health::pb::health_check_response::ServingStatus::Serving; 3]
+    );
     assert_eq!(readyz(rest_address).await, "HTTP/1.1 200 OK");
 
     let signalled = booted.signal("TERM").await;
-    let not_serving = async || health(channel.clone()).await == [ServingStatus::NotServing; 3];
+    let not_serving = async || {
+        health(channel.clone()).await
+            == [tonic_health::pb::health_check_response::ServingStatus::NotServing; 3]
+    };
     until("gRPC's health not serving", not_serving).await;
     let not_ready = async || readyz(rest_address).await == "HTTP/1.1 503 Service Unavailable";
     until("/readyz not ready", not_ready).await;
@@ -111,30 +105,42 @@ async fn after_the_signal_health_and_readyz_say_not_ready_before_the_listeners_c
 
 #[tokio::test]
 async fn each_watch_of_the_health_ends_at_the_stop_and_the_exit_is_0() {
-    let window = Duration::from_secs(1);
+    let window = std::time::Duration::from_secs(1);
     let environment = [("DRAIN_SECONDS", "1")];
-    let mut booted = Booted::start_on_its_own("each_watch_of_the_health", &environment).await;
+    let mut booted =
+        crate::booted::Booted::start_on_its_own("each_watch_of_the_health", &environment).await;
     let channel = booted.channel().await;
-    let mut services = list_services(channel.clone()).await;
+    let mut services = crate::list_services(channel.clone()).await;
     services.retain(|service| !UNREPORTED.contains(&service.as_str()));
     let mut watches = Vec::new();
     for service in [String::new()].into_iter().chain(services) {
-        let request = HealthCheckRequest { service: service.clone() };
-        let watch = HealthClient::new(channel.clone()).watch(request).await.unwrap();
+        let request = tonic_health::pb::HealthCheckRequest { service: service.clone() };
+        let watch = tonic_health::pb::health_client::HealthClient::new(channel.clone())
+            .watch(request)
+            .await
+            .unwrap();
         let mut watch = watch.into_inner();
         let first = watch.message().await.unwrap().unwrap();
-        assert_eq!(first.status(), ServingStatus::Serving, "{service:?}");
+        assert_eq!(
+            first.status(),
+            tonic_health::pb::health_check_response::ServingStatus::Serving,
+            "{service:?}"
+        );
         watches.push((service, watch));
     }
     assert_eq!(watches.len(), 3);
 
     let signalled = booted.signal("TERM").await;
     for (service, watch) in &mut watches {
-        let next = timeout(WAIT_MAX, watch.message()).await.unwrap().unwrap();
-        assert_eq!(next.unwrap().status(), ServingStatus::NotServing, "{service:?}");
+        let next = tokio::time::timeout(crate::WAIT_MAX, watch.message()).await.unwrap().unwrap();
+        assert_eq!(
+            next.unwrap().status(),
+            tonic_health::pb::health_check_response::ServingStatus::NotServing,
+            "{service:?}"
+        );
     }
     for (service, watch) in &mut watches {
-        let last = timeout(WAIT_MAX, watch.message()).await.unwrap();
+        let last = tokio::time::timeout(crate::WAIT_MAX, watch.message()).await.unwrap();
         assert!(matches!(last, Ok(None)), "{service:?}: {last:?}");
     }
     assert!(signalled.elapsed() >= window, "{:?}", signalled.elapsed());
@@ -150,7 +156,9 @@ async fn a_second_signal_during_the_drain_exits_non_zero_at_once() {
     let endpoint = hung_collector().await;
     let environment =
         [("DRAIN_SECONDS", drain.as_str()), ("OTEL_EXPORTER_OTLP_ENDPOINT", endpoint.as_str())];
-    let booted = Booted::start_on_its_own("a_second_signal_during_the_drain", &environment).await;
+    let booted =
+        crate::booted::Booted::start_on_its_own("a_second_signal_during_the_drain", &environment)
+            .await;
     let rest_address = booted.rest_address;
 
     let signalled = booted.signal("TERM").await;
@@ -162,16 +170,17 @@ async fn a_second_signal_during_the_drain_exits_non_zero_at_once() {
     assert_eq!(ended.status.code(), Some(1), "{}: {}", ended.status, ended.stdout);
     assert!(ended.took < MARGIN, "{:?}", ended.took);
     assert!(signalled.elapsed() < DRAIN, "{:?}", signalled.elapsed());
-    let line = line_of(&ended.stdout, "a second signal, so the process exits now");
+    let line = crate::line_of(&ended.stdout, "a second signal, so the process exits now");
     assert!(line.contains(" ERROR "), "{line}");
     assert!(line.contains("signal=\"SIGINT\""), "{line}");
 }
 
 #[tokio::test]
 async fn a_second_signal_during_the_wait_exits_non_zero_at_once() {
-    let booted = Booted::start_on_its_own("a_second_signal_during_the_wait", &[]).await;
+    let booted =
+        crate::booted::Booted::start_on_its_own("a_second_signal_during_the_wait", &[]).await;
     let (grpc_address, rest_address) = (booted.grpc_address, booted.rest_address);
-    let mut silent = TcpStream::connect(grpc_address).await.unwrap();
+    let mut silent = tokio::net::TcpStream::connect(grpc_address).await.unwrap();
 
     let signalled = booted.signal("TERM").await;
     until("gRPC's listener closed", async || refuses(grpc_address).await).await;
@@ -181,14 +190,15 @@ async fn a_second_signal_during_the_wait_exits_non_zero_at_once() {
     let ended = booted.ended(interrupted).await;
     assert_eq!(ended.status.code(), Some(1), "{}: {}", ended.status, ended.stdout);
     assert!(ended.took < MARGIN, "{:?}", ended.took);
-    assert!(signalled.elapsed() < FINISHED_BY, "{:?}", signalled.elapsed());
-    let line = line_of(&ended.stdout, "a second signal, so the process exits now");
+    assert!(signalled.elapsed() < crate::booted::FINISHED_BY, "{:?}", signalled.elapsed());
+    let line = crate::line_of(&ended.stdout, "a second signal, so the process exits now");
     assert!(line.contains("signal=\"SIGINT\""), "{line}");
     silent.shutdown().await.unwrap();
 }
 
-async fn hold(database_url: &str, public_ids: &[&str]) -> Client {
-    let (client, connection) = tokio_postgres::connect(database_url, NoTls).await.unwrap();
+async fn hold(database_url: &str, public_ids: &[&str]) -> tokio_postgres::Client {
+    let (client, connection) =
+        tokio_postgres::connect(database_url, tokio_postgres::NoTls).await.unwrap();
     tokio::spawn(connection);
     client.batch_execute("BEGIN ISOLATION LEVEL READ COMMITTED").await.unwrap();
     for public_id in public_ids {
@@ -198,20 +208,28 @@ async fn hold(database_url: &str, public_ids: &[&str]) -> Client {
     client
 }
 
-async fn look(database_url: &str) -> Client {
-    let (client, connection) = tokio_postgres::connect(database_url, NoTls).await.unwrap();
+async fn look(database_url: &str) -> tokio_postgres::Client {
+    let (client, connection) =
+        tokio_postgres::connect(database_url, tokio_postgres::NoTls).await.unwrap();
     tokio::spawn(connection);
     client
 }
 
-async fn waiting(client: &Client) -> i64 {
+async fn waiting(client: &tokio_postgres::Client) -> i64 {
     let waiting = "SELECT count(*) FROM pg_stat_activity \
                    WHERE wait_event_type = 'Lock' AND datname = current_database()";
     client.query_one(waiting, &[]).await.unwrap().get(0)
 }
 
-async fn create(rest_address: SocketAddr, text: &str) -> String {
-    let created = rest(rest_address, "POST", "/samples", &[], &sample_json(text)).await;
+async fn create(rest_address: std::net::SocketAddr, text: &str) -> String {
+    let created = crate::booted::rest(
+        rest_address,
+        "POST",
+        "/samples",
+        &[],
+        &crate::booted::sample_json(text),
+    )
+    .await;
     assert!(created.starts_with("HTTP/1.1 201 Created\r\n"), "{created}");
     let location = created.lines().find_map(|line| line.strip_prefix("location: ")).unwrap();
     location.strip_prefix("/samples/").unwrap().to_owned()
@@ -220,7 +238,9 @@ async fn create(rest_address: SocketAddr, text: &str) -> String {
 #[tokio::test]
 async fn requests_in_flight_at_sigterm_finish_and_the_exit_is_0() {
     let test_database = database::testing::test_database().await;
-    let mut booted = Booted::start("requests_in_flight_at_sigterm", test_database.url(), &[]).await;
+    let mut booted =
+        crate::booted::Booted::start("requests_in_flight_at_sigterm", test_database.url(), &[])
+            .await;
     let (grpc_address, rest_address) = (booted.grpc_address, booted.rest_address);
     let by_rest = create(rest_address, "by-rest").await;
     let by_grpc = create(rest_address, "by-grpc").await;
@@ -229,9 +249,12 @@ async fn requests_in_flight_at_sigterm_finish_and_the_exit_is_0() {
 
     let path = format!("/samples/{by_rest}/archive");
     let archived_by_rest =
-        tokio::spawn(async move { rest(rest_address, "POST", &path, &[], "").await });
-    let mut samples = SamplesServiceClient::new(booted.channel().await);
-    let request = ArchiveSampleRequest { public_id: by_grpc.clone() };
+        tokio::spawn(
+            async move { crate::booted::rest(rest_address, "POST", &path, &[], "").await },
+        );
+    let mut samples =
+        crate::proto::samples_service_client::SamplesServiceClient::new(booted.channel().await);
+    let request = crate::proto::ArchiveSampleRequest { public_id: by_grpc.clone() };
     let archived_by_grpc = tokio::spawn(async move { samples.archive_sample(request).await });
     until("both in flight", async || waiting(&look).await == 2).await;
 
@@ -252,29 +275,36 @@ async fn requests_in_flight_at_sigterm_finish_and_the_exit_is_0() {
 
 #[tokio::test]
 async fn a_task_stuck_past_the_deadline_is_named_and_the_exit_is_non_zero() {
-    let collector = Collector::start().await;
+    let collector = crate::collector::Collector::start().await;
     let endpoint = collector.endpoint();
     let environment = [("OTEL_EXPORTER_OTLP_ENDPOINT", endpoint.as_str())];
-    let mut booted = Booted::start_on_its_own("a_task_stuck_past_the_deadline", &environment).await;
-    let mut silent = TcpStream::connect(booted.grpc_address).await.unwrap();
+    let mut booted =
+        crate::booted::Booted::start_on_its_own("a_task_stuck_past_the_deadline", &environment)
+            .await;
+    let mut silent = tokio::net::TcpStream::connect(booted.grpc_address).await.unwrap();
     let statuses = health(booted.channel().await).await;
-    assert!(statuses.iter().all(|status| *status == ServingStatus::Serving), "{statuses:?}");
+    assert!(
+        statuses.iter().all(
+            |status| *status == tonic_health::pb::health_check_response::ServingStatus::Serving
+        ),
+        "{statuses:?}"
+    );
 
     let ended = booted.terminate().await;
     assert_eq!(ended.status.code(), Some(1), "{}: {}", ended.status, ended.stdout);
-    assert!(ended.took >= FINISHED_BY, "{:?}", ended.took);
-    assert!(ended.took < SHUTDOWN_MAX, "{:?}", ended.took);
-    let line = line_of(&ended.stdout, "stopped error=still running at the deadline: gRPC");
+    assert!(ended.took >= crate::booted::FINISHED_BY, "{:?}", ended.took);
+    assert!(ended.took < crate::booted::SHUTDOWN_MAX, "{:?}", ended.took);
+    let line = crate::line_of(&ended.stdout, "stopped error=still running at the deadline: gRPC");
     assert!(line.contains(" ERROR "), "{line}");
     assert!(line.ends_with(": gRPC"), "{line}");
     assert_eq!(ended.stderr, "");
     let logs = collector.logs();
-    let stopped = logs.iter().filter(|(_, record)| collector::body(record) == "stopped");
+    let stopped = logs.iter().filter(|(_, record)| crate::collector::body(record) == "stopped");
     assert_eq!(stopped.count(), 1, "{logs:?}");
     silent.shutdown().await.unwrap();
 }
 
-async fn sessions(client: &Client) -> i64 {
+async fn sessions(client: &tokio_postgres::Client) -> i64 {
     let others = "SELECT count(*) FROM pg_stat_activity \
                   WHERE datname = current_database() AND pid <> pg_backend_pid() \
                   AND pid NOT IN (SELECT pid FROM pg_locks WHERE locktype = 'advisory')";
@@ -287,7 +317,8 @@ async fn the_pool_closes_before_the_telemetry_is_flushed() {
     let test_database = database::testing::test_database().await;
     let environment = [("OTEL_EXPORTER_OTLP_ENDPOINT", endpoint.as_str())];
     let mut booted =
-        Booted::start("the_pool_closes_before", test_database.url(), &environment).await;
+        crate::booted::Booted::start("the_pool_closes_before", test_database.url(), &environment)
+            .await;
     create(booted.rest_address, "a").await;
     let client = look(test_database.url()).await;
     assert_ne!(sessions(&client).await, 0);

@@ -1,3 +1,3 @@
-use database::{prelude::*, schema::samples};
+use diesel::expression_methods::ExpressionMethods as _;
 
-let _ = samples::tautology.eq(true);
+let _ = database::schema::samples::tautology.eq(true);

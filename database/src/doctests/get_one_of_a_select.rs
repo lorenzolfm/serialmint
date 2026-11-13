@@ -1,4 +1,5 @@
-use database::prelude::*;
+use diesel::query_dsl::QueryDsl as _;
+use database::Run as _;
 
 diesel::table! {
     notes (id) {

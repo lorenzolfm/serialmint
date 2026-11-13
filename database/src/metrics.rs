@@ -1,16 +1,3 @@
-use std::sync::{Arc, OnceLock};
-
-use diesel_async::{AsyncPgConnection, pooled_connection::deadpool::Pool};
-use opentelemetry::{
-    KeyValue, global,
-    metrics::{Counter, Histogram, ObservableUpDownCounter},
-};
-
-use crate::{
-    call::{Call, ErrorType},
-    transaction::Mode,
-};
-
 const WAIT_BUCKETS: [f64; 14] =
     [0.005, 0.01, 0.025, 0.05, 0.075, 0.1, 0.25, 0.5, 0.75, 1.0, 2.5, 5.0, 7.5, 10.0];
 
@@ -18,16 +5,20 @@ const OPERATION_BUCKETS: [f64; 9] = [0.001, 0.005, 0.01, 0.05, 0.1, 0.5, 1.0, 5.
 
 #[derive(Clone)]
 pub(crate) struct Recorder {
-    made: Arc<OnceLock<Metrics>>,
-    pool: Pool<AsyncPgConnection>,
-    pool_name: KeyValue,
+    made: std::sync::Arc<std::sync::OnceLock<Metrics>>,
+    pool: diesel_async::pooled_connection::deadpool::Pool<diesel_async::AsyncPgConnection>,
+    pool_name: opentelemetry::KeyValue,
 }
 
 impl Recorder {
-    pub(crate) fn new(pool: Pool<AsyncPgConnection>, pool_name: &str) -> Self {
+    pub(crate) fn new(
+        pool: diesel_async::pooled_connection::deadpool::Pool<diesel_async::AsyncPgConnection>,
+        pool_name: &str,
+    ) -> Self {
         assert!(!pool_name.is_empty(), "a pool with no name");
-        let pool_name = KeyValue::new("db.client.connection.pool.name", pool_name.to_owned());
-        Self { made: Arc::new(OnceLock::new()), pool, pool_name }
+        let pool_name =
+            opentelemetry::KeyValue::new("db.client.connection.pool.name", pool_name.to_owned());
+        Self { made: std::sync::Arc::new(std::sync::OnceLock::new()), pool, pool_name }
     }
 
     pub(crate) fn get(&self) -> &Metrics {
@@ -36,17 +27,20 @@ impl Recorder {
 }
 
 pub struct Metrics {
-    serialization_failures: Counter<u64>,
-    exhausted: Counter<u64>,
-    wait_time: Histogram<f64>,
-    operation_duration: Histogram<f64>,
-    _connections: ObservableUpDownCounter<i64>,
-    pool_name: KeyValue,
+    serialization_failures: opentelemetry::metrics::Counter<u64>,
+    exhausted: opentelemetry::metrics::Counter<u64>,
+    wait_time: opentelemetry::metrics::Histogram<f64>,
+    operation_duration: opentelemetry::metrics::Histogram<f64>,
+    _connections: opentelemetry::metrics::ObservableUpDownCounter<i64>,
+    pool_name: opentelemetry::KeyValue,
 }
 
 impl Metrics {
-    fn new(pool: &Pool<AsyncPgConnection>, pool_name: &KeyValue) -> Self {
-        let meter = global::meter("database");
+    fn new(
+        pool: &diesel_async::pooled_connection::deadpool::Pool<diesel_async::AsyncPgConnection>,
+        pool_name: &opentelemetry::KeyValue,
+    ) -> Self {
+        let meter = opentelemetry::global::meter("database");
         let serialization_failures = meter
             .u64_counter("db.transaction.serialization_failures")
             .with_description("Attempts at a transaction that the server couldn't serialize")
@@ -86,7 +80,7 @@ impl Metrics {
                 for (state, count) in [("used", used), ("idle", idle)] {
                     #[expect(clippy::expect_used, reason = "at most the pool's size, a few dozen")]
                     let count = i64::try_from(count).expect("a pool's connections fit an i64");
-                    let state = KeyValue::new("db.client.connection.state", state);
+                    let state = opentelemetry::KeyValue::new("db.client.connection.state", state);
                     observer.observe(count, &[state, named.clone()]);
                 }
             })
@@ -101,11 +95,11 @@ impl Metrics {
         }
     }
 
-    pub(crate) fn serialization_failure<M: Mode>(&self) {
+    pub(crate) fn serialization_failure<M: crate::transaction::Mode>(&self) {
         self.serialization_failures.add(1, &[mode_attribute::<M>()]);
     }
 
-    pub(crate) fn exhausted<M: Mode>(&self) {
+    pub(crate) fn exhausted<M: crate::transaction::Mode>(&self) {
         self.exhausted.add(1, &[mode_attribute::<M>()]);
     }
 
@@ -113,16 +107,21 @@ impl Metrics {
         self.wait_time.record(seconds, std::slice::from_ref(&self.pool_name));
     }
 
-    pub(crate) fn operation(&self, call: Call, seconds: f64, failure: Option<ErrorType>) {
+    pub(crate) fn operation(
+        &self,
+        call: crate::call::Call,
+        seconds: f64,
+        failure: Option<crate::call::ErrorType>,
+    ) {
         let mut labels = vec![
-            KeyValue::new("db.system.name", "postgresql"),
-            KeyValue::new("db.operation.name", call.operation().name()),
+            opentelemetry::KeyValue::new("db.system.name", "postgresql"),
+            opentelemetry::KeyValue::new("db.operation.name", call.operation().name()),
         ];
         labels.extend(call.attributes(failure));
         self.operation_duration.record(seconds, &labels);
     }
 }
 
-fn mode_attribute<M: Mode>() -> KeyValue {
-    KeyValue::new("db.transaction.mode", M::NAME)
+fn mode_attribute<M: crate::transaction::Mode>() -> opentelemetry::KeyValue {
+    opentelemetry::KeyValue::new("db.transaction.mode", M::NAME)
 }

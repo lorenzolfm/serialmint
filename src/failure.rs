@@ -1,5 +1,3 @@
-use scaffold::features::samples;
-
 pub(crate) const INTERNAL: &str = "internal error";
 
 #[derive(Clone, Copy)]
@@ -42,13 +40,13 @@ pub(crate) enum SampleFailure<'error> {
 }
 
 impl SampleFailure<'_> {
-    pub(crate) const fn of(error: &samples::Error) -> SampleFailure<'_> {
+    pub(crate) const fn of(error: &scaffold::features::samples::Error) -> SampleFailure<'_> {
         match error {
-            samples::Error::Database(error) => SampleFailure::Database(error),
-            samples::Error::Seal(_)
-            | samples::Error::Open(_)
-            | samples::Error::NotText(_)
-            | samples::Error::TagNotSecret => SampleFailure::Internal,
+            scaffold::features::samples::Error::Database(error) => SampleFailure::Database(error),
+            scaffold::features::samples::Error::Seal(_)
+            | scaffold::features::samples::Error::Open(_)
+            | scaffold::features::samples::Error::NotText(_)
+            | scaffold::features::samples::Error::TagNotSecret => SampleFailure::Internal,
         }
     }
 }

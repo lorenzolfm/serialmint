@@ -1,55 +1,36 @@
-use std::{
-    io,
-    net::SocketAddr,
-    pin::Pin,
-    sync::{
-        Arc,
-        atomic::{AtomicU64, AtomicUsize, Ordering},
-    },
-    task::{Context, Poll},
-    time::Duration,
-};
-
-use axum::{
-    extract::connect_info::Connected,
-    serve::{IncomingStream, Listener},
-};
-use tokio::{
-    io::{AsyncRead, AsyncWrite, ReadBuf},
-    net::{TcpListener, TcpStream},
-    sync::{OwnedSemaphorePermit, Semaphore},
-    time::{Instant, Sleep, sleep},
-};
-
 pub(super) struct Limited {
-    listener: TcpListener,
-    permits: Arc<Semaphore>,
-    client_wait_max: Duration,
+    listener: tokio::net::TcpListener,
+    permits: std::sync::Arc<tokio::sync::Semaphore>,
+    client_wait_max: std::time::Duration,
 }
 
 impl Limited {
     pub(super) fn new(
-        listener: TcpListener,
+        listener: tokio::net::TcpListener,
         connections_max: usize,
-        client_wait_max: Duration,
+        client_wait_max: std::time::Duration,
     ) -> Self {
         assert!(connections_max > 0);
-        assert!(connections_max <= Semaphore::MAX_PERMITS);
+        assert!(connections_max <= tokio::sync::Semaphore::MAX_PERMITS);
         assert!(!client_wait_max.is_zero());
-        Self { listener, permits: Arc::new(Semaphore::new(connections_max)), client_wait_max }
+        Self {
+            listener,
+            permits: std::sync::Arc::new(tokio::sync::Semaphore::new(connections_max)),
+            client_wait_max,
+        }
     }
 }
 
-impl Listener for Limited {
+impl axum::serve::Listener for Limited {
     type Io = Held;
-    type Addr = SocketAddr;
+    type Addr = std::net::SocketAddr;
 
     async fn accept(&mut self) -> (Self::Io, Self::Addr) {
-        let permit = match Arc::clone(&self.permits).acquire_owned().await {
+        let permit = match std::sync::Arc::clone(&self.permits).acquire_owned().await {
             Ok(permit) => permit,
             Err(_closed) => unreachable!("nothing closes the permits"),
         };
-        let (stream, address) = Listener::accept(&mut self.listener).await;
+        let (stream, address) = axum::serve::Listener::accept(&mut self.listener).await;
         if let Err(error) = stream.set_nodelay(true) {
             tracing::warn!(%error, "REST: TCP_NODELAY");
         }
@@ -58,35 +39,35 @@ impl Listener for Limited {
             serving: Serving::default(),
             left: 0,
             client_wait_max: self.client_wait_max,
-            deadline: Box::pin(sleep(self.client_wait_max)),
+            deadline: Box::pin(tokio::time::sleep(self.client_wait_max)),
             _permit: permit,
         };
         (held, address)
     }
 
-    fn local_addr(&self) -> io::Result<Self::Addr> {
+    fn local_addr(&self) -> std::io::Result<Self::Addr> {
         self.listener.local_addr()
     }
 }
 
 #[derive(Clone, Default)]
-pub(super) struct Serving(Arc<Counts>);
+pub(super) struct Serving(std::sync::Arc<Counts>);
 
 #[derive(Default)]
 struct Counts {
-    in_service: AtomicUsize,
-    left: AtomicU64,
+    in_service: std::sync::atomic::AtomicUsize,
+    left: std::sync::atomic::AtomicU64,
 }
 
 impl Serving {
     pub(super) fn enter(&self) -> InService {
-        self.0.in_service.fetch_add(1, Ordering::SeqCst);
+        self.0.in_service.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         InService(self.clone())
     }
 }
 
-impl Connected<IncomingStream<'_, Limited>> for Serving {
-    fn connect_info(stream: IncomingStream<'_, Limited>) -> Self {
+impl axum::extract::connect_info::Connected<axum::serve::IncomingStream<'_, Limited>> for Serving {
+    fn connect_info(stream: axum::serve::IncomingStream<'_, Limited>) -> Self {
         stream.io().serving.clone()
     }
 }
@@ -96,27 +77,27 @@ pub(super) struct InService(Serving);
 impl Drop for InService {
     fn drop(&mut self) {
         let counts = &(self.0).0;
-        counts.left.fetch_add(1, Ordering::SeqCst);
-        let in_service = counts.in_service.fetch_sub(1, Ordering::SeqCst);
+        counts.left.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let in_service = counts.in_service.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
         assert!(in_service > 0);
     }
 }
 
 pub(super) struct Held {
-    stream: TcpStream,
+    stream: tokio::net::TcpStream,
     serving: Serving,
     left: u64,
-    client_wait_max: Duration,
-    deadline: Pin<Box<Sleep>>,
-    _permit: OwnedSemaphorePermit,
+    client_wait_max: std::time::Duration,
+    deadline: std::pin::Pin<Box<tokio::time::Sleep>>,
+    _permit: tokio::sync::OwnedSemaphorePermit,
 }
 
 impl Held {
-    fn poll_waited_out(&mut self, context: &mut Context<'_>) -> Poll<()> {
-        if self.serving.0.in_service.load(Ordering::SeqCst) > 0 {
-            return Poll::Pending;
+    fn poll_waited_out(&mut self, context: &mut std::task::Context<'_>) -> std::task::Poll<()> {
+        if self.serving.0.in_service.load(std::sync::atomic::Ordering::SeqCst) > 0 {
+            return std::task::Poll::Pending;
         }
-        let left = self.serving.0.left.load(Ordering::SeqCst);
+        let left = self.serving.0.left.load(std::sync::atomic::Ordering::SeqCst);
         if left != self.left {
             self.left = left;
             self.wait_again();
@@ -125,88 +106,89 @@ impl Held {
     }
 
     fn wait_again(&mut self) {
-        self.deadline.as_mut().reset(Instant::now() + self.client_wait_max);
+        self.deadline.as_mut().reset(tokio::time::Instant::now() + self.client_wait_max);
     }
 }
 
-fn waited_out() -> io::Error {
-    io::Error::new(io::ErrorKind::TimedOut, "the client kept the connection waiting past its most")
+fn waited_out() -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::TimedOut,
+        "the client kept the connection waiting past its most",
+    )
 }
 
-impl AsyncRead for Held {
+impl tokio::io::AsyncRead for Held {
     fn poll_read(
-        self: Pin<&mut Self>,
-        context: &mut Context<'_>,
-        buffer: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
+        self: std::pin::Pin<&mut Self>,
+        context: &mut std::task::Context<'_>,
+        buffer: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
         let this = self.get_mut();
         if this.poll_waited_out(context).is_ready() {
-            return Poll::Ready(Err(waited_out()));
+            return std::task::Poll::Ready(Err(waited_out()));
         }
-        Pin::new(&mut this.stream).poll_read(context, buffer)
+        std::pin::Pin::new(&mut this.stream).poll_read(context, buffer)
     }
 }
 
-impl AsyncWrite for Held {
+impl tokio::io::AsyncWrite for Held {
     fn poll_write(
-        self: Pin<&mut Self>,
-        context: &mut Context<'_>,
+        self: std::pin::Pin<&mut Self>,
+        context: &mut std::task::Context<'_>,
         buffer: &[u8],
-    ) -> Poll<io::Result<usize>> {
+    ) -> std::task::Poll<std::io::Result<usize>> {
         let this = self.get_mut();
         if this.poll_waited_out(context).is_ready() {
-            return Poll::Ready(Err(waited_out()));
+            return std::task::Poll::Ready(Err(waited_out()));
         }
-        let written = Pin::new(&mut this.stream).poll_write(context, buffer);
-        if let Poll::Ready(Ok(1..)) = written {
+        let written = std::pin::Pin::new(&mut this.stream).poll_write(context, buffer);
+        if let std::task::Poll::Ready(Ok(1..)) = written {
             this.wait_again();
         }
         written
     }
 
-    fn poll_flush(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().stream).poll_flush(context)
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        context: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.get_mut().stream).poll_flush(context)
     }
 
-    fn poll_shutdown(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().stream).poll_shutdown(context)
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        context: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.get_mut().stream).poll_shutdown(context)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::{io::ErrorKind, time::Duration};
+    use axum::serve::Listener as _;
+    use tokio::io::AsyncReadExt as _;
+    use tokio::io::AsyncWriteExt as _;
+    const WAIT_MAX: std::time::Duration = std::time::Duration::from_secs(10);
 
-    use axum::serve::Listener;
-    use tokio::{
-        io::{AsyncReadExt, AsyncWriteExt},
-        net::{TcpListener, TcpStream},
-        time::{Instant, sleep, timeout},
-    };
+    const WAIT_REFUSED: std::time::Duration = std::time::Duration::from_millis(200);
 
-    use super::{Held, Limited};
+    const CLIENT_WAIT: std::time::Duration = std::time::Duration::from_millis(500);
 
-    const WAIT_MAX: Duration = Duration::from_secs(10);
-
-    const WAIT_REFUSED: Duration = Duration::from_millis(200);
-
-    const CLIENT_WAIT: Duration = Duration::from_millis(500);
-
-    async fn limited(permits: usize) -> (Limited, std::net::SocketAddr) {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    async fn limited(permits: usize) -> (crate::rest::limit::Limited, std::net::SocketAddr) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
-        (Limited::new(listener, permits, CLIENT_WAIT), address)
+        (crate::rest::limit::Limited::new(listener, permits, CLIENT_WAIT), address)
     }
 
-    async fn connected() -> (TcpStream, Held) {
+    async fn connected() -> (tokio::net::TcpStream, crate::rest::limit::Held) {
         let (mut limited, address) = limited(1).await;
-        let client = TcpStream::connect(address).await.unwrap();
-        let (held, _) = timeout(WAIT_MAX, limited.accept()).await.unwrap();
+        let client = tokio::net::TcpStream::connect(address).await.unwrap();
+        let (held, _) = tokio::time::timeout(WAIT_MAX, limited.accept()).await.unwrap();
         (client, held)
     }
 
-    async fn read_error(held: &mut Held) -> ErrorKind {
-        let read = timeout(WAIT_MAX, held.read(&mut [0; 1])).await.unwrap();
+    async fn read_error(held: &mut crate::rest::limit::Held) -> std::io::ErrorKind {
+        let read = tokio::time::timeout(WAIT_MAX, held.read(&mut [0; 1])).await.unwrap();
         read.unwrap_err().kind()
     }
 
@@ -214,37 +196,37 @@ mod tests {
     async fn accepts_no_more_than_its_permits_until_a_connection_closes() {
         let (mut limited, address) = limited(1).await;
 
-        let _first = TcpStream::connect(address).await.unwrap();
-        let (held, _) = timeout(WAIT_MAX, limited.accept()).await.unwrap();
+        let _first = tokio::net::TcpStream::connect(address).await.unwrap();
+        let (held, _) = tokio::time::timeout(WAIT_MAX, limited.accept()).await.unwrap();
 
-        let _second = TcpStream::connect(address).await.unwrap();
-        assert!(timeout(WAIT_REFUSED, limited.accept()).await.is_err());
+        let _second = tokio::net::TcpStream::connect(address).await.unwrap();
+        assert!(tokio::time::timeout(WAIT_REFUSED, limited.accept()).await.is_err());
 
         drop(held);
-        timeout(WAIT_MAX, limited.accept()).await.unwrap();
+        tokio::time::timeout(WAIT_MAX, limited.accept()).await.unwrap();
     }
 
     #[tokio::test]
     async fn a_client_that_sends_nothing_is_cut_off_past_the_wait() {
-        let started = Instant::now();
+        let started = tokio::time::Instant::now();
         let (_client, mut held) = connected().await;
 
-        assert_eq!(read_error(&mut held).await, ErrorKind::TimedOut);
+        assert_eq!(read_error(&mut held).await, std::io::ErrorKind::TimedOut);
         assert!(started.elapsed() >= CLIENT_WAIT, "{:?}", started.elapsed());
     }
 
     #[tokio::test]
     async fn a_client_that_sends_a_byte_at_a_time_is_cut_off_all_the_same() {
-        let started = Instant::now();
+        let started = tokio::time::Instant::now();
         let (mut client, mut held) = connected().await;
         tokio::spawn(async move {
             while client.write_all(b"a").await.is_ok() {
-                sleep(CLIENT_WAIT / 10).await;
+                tokio::time::sleep(CLIENT_WAIT / 10).await;
             }
         });
 
         let mut buffer = [0; 1];
-        let failed = timeout(WAIT_MAX, async {
+        let failed = tokio::time::timeout(WAIT_MAX, async {
             loop {
                 match held.read(&mut buffer).await {
                     Ok(0) => panic!("the client closed the connection"),
@@ -253,7 +235,7 @@ mod tests {
                 }
             }
         });
-        assert_eq!(failed.await.unwrap(), ErrorKind::TimedOut);
+        assert_eq!(failed.await.unwrap(), std::io::ErrorKind::TimedOut);
         assert!(started.elapsed() < CLIENT_WAIT * 2, "{:?}", started.elapsed());
     }
 
@@ -262,11 +244,11 @@ mod tests {
         let (_client, mut held) = connected().await;
 
         let in_service = held.serving.enter();
-        assert!(timeout(CLIENT_WAIT * 3, held.read(&mut [0; 1])).await.is_err());
+        assert!(tokio::time::timeout(CLIENT_WAIT * 3, held.read(&mut [0; 1])).await.is_err());
 
         drop(in_service);
-        let left = Instant::now();
-        assert_eq!(read_error(&mut held).await, ErrorKind::TimedOut);
+        let left = tokio::time::Instant::now();
+        assert_eq!(read_error(&mut held).await, std::io::ErrorKind::TimedOut);
         assert!(left.elapsed() >= CLIENT_WAIT, "{:?}", left.elapsed());
     }
 
@@ -277,11 +259,11 @@ mod tests {
         let (mut client, mut held) = connected().await;
 
         let write = tokio::spawn(async move { held.write_all(&vec![0; LENGTH]).await });
-        let started = Instant::now();
+        let started = tokio::time::Instant::now();
         let mut buffer = vec![0; 64 << 10];
         let mut read = 0;
         while read < LENGTH {
-            sleep(CLIENT_WAIT * 2 / 5).await;
+            tokio::time::sleep(CLIENT_WAIT * 2 / 5).await;
             let burst_end = (read + BURST).min(LENGTH);
             while read < burst_end {
                 let length = (burst_end - read).min(buffer.len());
@@ -290,7 +272,7 @@ mod tests {
             }
         }
 
-        timeout(WAIT_MAX, write).await.unwrap().unwrap().unwrap();
+        tokio::time::timeout(WAIT_MAX, write).await.unwrap().unwrap().unwrap();
         assert!(started.elapsed() > CLIENT_WAIT * 2, "{:?}", started.elapsed());
     }
 }

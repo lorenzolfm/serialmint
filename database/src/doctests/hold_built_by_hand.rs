@@ -1,3 +1,1 @@
-use database::queries::outbox::Hold;
-
-let _ = Hold { id: todo!(), token: todo!(), tries: todo!() };
+let _ = database::queries::outbox::Hold { id: todo!(), token: todo!(), tries: todo!() };

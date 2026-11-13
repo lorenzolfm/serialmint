@@ -1,16 +1,4 @@
-use std::fmt;
-
-use blind_index::{Indexes, KeyCheckBlindIndex};
-use database::{
-    Database,
-    queries::key_checks,
-    types::{BlindIndex, SealedBytea},
-};
-use seal::{Ciphertext, Class, KeyId, Open, OpenError, Regular, Seal, SealError, Sensitive};
-use tracing::Instrument;
-
-use crate::environment::key_setting;
-
+use tracing::Instrument as _;
 const VALUE: &[u8] = b"key check";
 
 #[derive(Debug, PartialEq)]
@@ -22,14 +10,14 @@ pub(crate) enum Checked {
 #[derive(Debug)]
 pub(crate) enum KeyCheckError {
     Database(database::Error),
-    Seal(SealError),
-    OtherKey(KeyId, OpenError),
-    NotTheValue(KeyId),
+    Seal(seal::SealError),
+    OtherKey(seal::KeyId, seal::OpenError),
+    NotTheValue(seal::KeyId),
     OtherBlindIndexKey,
 }
 
-impl fmt::Display for KeyCheckError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl std::fmt::Display for KeyCheckError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Database(error) => write!(formatter, "the key checks: {error}"),
             Self::Seal(error) => write!(formatter, "the key checks: {error}"),
@@ -37,12 +25,12 @@ impl fmt::Display for KeyCheckError {
                 formatter,
                 "{}: not the key that the database's values are sealed under, as it didn't open \
                  what the first boot sealed: {error}",
-                key_setting(*id)
+                crate::environment::key_setting(*id)
             ),
             Self::NotTheValue(id) => write!(
                 formatter,
                 "{}: opens the database's key check to another value, which no boot wrote",
-                key_setting(*id)
+                crate::environment::key_setting(*id)
             ),
             Self::OtherBlindIndexKey => formatter.write_str(
                 "BLIND_INDEX_KEY: not the key that the database's tags are under, as it makes \
@@ -55,30 +43,30 @@ impl fmt::Display for KeyCheckError {
 impl std::error::Error for KeyCheckError {}
 
 pub(crate) async fn check(
-    database: &Database,
-    cipher: &(impl Seal + Open),
-    indexes: &Indexes,
+    database: &database::Database,
+    cipher: &(impl seal::Seal + seal::Open),
+    indexes: &blind_index::Indexes,
 ) -> Result<Checked, KeyCheckError> {
     checked(database, cipher, indexes).instrument(tracing::info_span!("key check")).await
 }
 
 async fn checked(
-    database: &Database,
-    cipher: &(impl Seal + Open),
-    indexes: &Indexes,
+    database: &database::Database,
+    cipher: &(impl seal::Seal + seal::Open),
+    indexes: &blind_index::Indexes,
 ) -> Result<Checked, KeyCheckError> {
-    let (sensitive, regular): (Ciphertext<Sensitive>, Ciphertext<Regular>) =
+    let (sensitive, regular): (seal::Ciphertext<seal::Sensitive>, seal::Ciphertext<seal::Regular>) =
         cipher.seal(&(VALUE, VALUE)).map_err(KeyCheckError::Seal)?;
-    let tag = KeyCheckBlindIndex::generate(indexes);
-    let ours = BlindIndex::from(&tag);
+    let tag = blind_index::KeyCheckBlindIndex::generate(indexes);
+    let ours = database::types::BlindIndex::from(&tag);
     let recorded = database.write(async move |connection| {
-        let recorded = key_checks::find(connection).await?;
+        let recorded = database::queries::key_checks::find(connection).await?;
 
         if recorded.is_some() {
             return Ok(recorded);
         }
 
-        key_checks::create(connection, &sensitive, &regular, &tag).await?;
+        database::queries::key_checks::create(connection, &sensitive, &regular, &tag).await?;
 
         Ok(None)
     });
@@ -93,7 +81,10 @@ async fn checked(
     Ok(Checked::Matched)
 }
 
-fn opens<C: Class>(cipher: &impl Open, sealed: &SealedBytea<C>) -> Result<(), KeyCheckError> {
+fn opens<C: seal::Class>(
+    cipher: &impl seal::Open,
+    sealed: &database::types::SealedBytea<C>,
+) -> Result<(), KeyCheckError> {
     match cipher.open::<_, Vec<u8>, _>(sealed) {
         Ok(value) if value == VALUE => Ok(()),
         Ok(_) => Err(KeyCheckError::NotTheValue(C::ID)),
@@ -103,36 +94,34 @@ fn opens<C: Class>(cipher: &impl Open, sealed: &SealedBytea<C>) -> Result<(), Ke
 
 #[cfg(test)]
 mod tests {
-    use std::{num::NonZeroUsize, time::Duration};
+    use seal::Seal as _;
+    const CONNECTION_WAIT_MAX: database::WaitTimeout =
+        database::WaitTimeout::new(std::time::Duration::from_secs(10)).unwrap();
 
-    use database::{Database, WaitTimeout, testing::TestDatabase};
-    use seal::{Cipher, Ciphertext, Key, KeyId, Keys, OpenError, Seal, Sensitive};
-    use tokio_postgres::{NoTls, error::SqlState};
-
-    use super::{Checked, KeyCheckError, VALUE, check};
-
-    const CONNECTION_WAIT_MAX: WaitTimeout = WaitTimeout::new(Duration::from_secs(10)).unwrap();
-
-    async fn setup() -> (TestDatabase, Database) {
+    async fn setup() -> (database::testing::TestDatabase, database::Database) {
         let test_database = database::testing::test_database().await;
-        let database =
-            Database::build(test_database.url(), NonZeroUsize::MIN, CONNECTION_WAIT_MAX).unwrap();
+        let database = database::Database::build(
+            test_database.url(),
+            std::num::NonZeroUsize::MIN,
+            CONNECTION_WAIT_MAX,
+        )
+        .unwrap();
         (test_database, database)
     }
 
-    fn key(text: &str) -> Key {
+    fn key(text: &str) -> seal::Key {
         text.parse().unwrap()
     }
 
-    fn cipher_with_another(id: KeyId) -> Cipher {
+    fn cipher_with_another(id: seal::KeyId) -> seal::Cipher {
         let zeros = || key("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=");
         let sensitive = "U1NTU1NTU1NTU1NTU1NTU1NTU1NTU1NTU1NTU1NTU1M=";
         let regular = "UlJSUlJSUlJSUlJSUlJSUlJSUlJSUlJSUlJSUlJSUlI=";
         let keys = match id {
-            KeyId::Sensitive => Keys { sensitive: zeros(), regular: key(regular) },
-            KeyId::Regular => Keys { sensitive: key(sensitive), regular: zeros() },
+            seal::KeyId::Sensitive => seal::Keys { sensitive: zeros(), regular: key(regular) },
+            seal::KeyId::Regular => seal::Keys { sensitive: key(sensitive), regular: zeros() },
         };
-        Cipher::new(keys).unwrap()
+        seal::Cipher::new(keys).unwrap()
     }
 
     #[tokio::test]
@@ -140,22 +129,35 @@ mod tests {
         let (_test_database, database) = setup().await;
         let (cipher, indexes) = (seal::testing::cipher(), blind_index::testing::indexes());
 
-        assert_eq!(check(&database, &cipher, &indexes).await.unwrap(), Checked::Recorded);
-        assert_eq!(check(&database, &cipher, &indexes).await.unwrap(), Checked::Matched);
-        assert_eq!(check(&database, &cipher, &indexes).await.unwrap(), Checked::Matched);
+        assert_eq!(
+            crate::keys::check(&database, &cipher, &indexes).await.unwrap(),
+            crate::keys::Checked::Recorded
+        );
+        assert_eq!(
+            crate::keys::check(&database, &cipher, &indexes).await.unwrap(),
+            crate::keys::Checked::Matched
+        );
+        assert_eq!(
+            crate::keys::check(&database, &cipher, &indexes).await.unwrap(),
+            crate::keys::Checked::Matched
+        );
     }
 
     #[tokio::test]
     async fn a_boot_under_another_key_fails_naming_its_setting() {
         let (_test_database, database) = setup().await;
         let indexes = blind_index::testing::indexes();
-        check(&database, &seal::testing::cipher(), &indexes).await.unwrap();
+        crate::keys::check(&database, &seal::testing::cipher(), &indexes).await.unwrap();
 
-        for (id, setting) in
-            [(KeyId::Sensitive, "CIPHER_KEY_SENSITIVE"), (KeyId::Regular, "CIPHER_KEY_REGULAR")]
-        {
-            let error = check(&database, &cipher_with_another(id), &indexes).await.unwrap_err();
-            let KeyCheckError::OtherKey(found, OpenError::TagMismatch) = error else {
+        for (id, setting) in [
+            (seal::KeyId::Sensitive, "CIPHER_KEY_SENSITIVE"),
+            (seal::KeyId::Regular, "CIPHER_KEY_REGULAR"),
+        ] {
+            let error = crate::keys::check(&database, &cipher_with_another(id), &indexes)
+                .await
+                .unwrap_err();
+            let crate::keys::KeyCheckError::OtherKey(found, seal::OpenError::TagMismatch) = error
+            else {
                 panic!("{error:?}");
             };
             assert_eq!(found, id);
@@ -169,27 +171,29 @@ mod tests {
         }
 
         let theirs = blind_index::Indexes::new(&format!("{}==", "A".repeat(86)).parse().unwrap());
-        let error = check(&database, &seal::testing::cipher(), &theirs).await.unwrap_err();
-        assert!(matches!(error, KeyCheckError::OtherBlindIndexKey), "{error:?}");
+        let error =
+            crate::keys::check(&database, &seal::testing::cipher(), &theirs).await.unwrap_err();
+        assert!(matches!(error, crate::keys::KeyCheckError::OtherBlindIndexKey), "{error:?}");
         assert_eq!(
             error.to_string(),
             "BLIND_INDEX_KEY: not the key that the database's tags are under, as it makes another \
              tag of the key check than the first boot did",
         );
 
-        let checked = check(&database, &seal::testing::cipher(), &indexes).await.unwrap();
-        assert_eq!(checked, Checked::Matched);
+        let checked =
+            crate::keys::check(&database, &seal::testing::cipher(), &indexes).await.unwrap();
+        assert_eq!(checked, crate::keys::Checked::Matched);
     }
 
     #[tokio::test]
     async fn a_key_check_of_another_value_is_refused() {
         let (test_database, database) = setup().await;
         let (cipher, indexes) = (seal::testing::cipher(), blind_index::testing::indexes());
-        check(&database, &cipher, &indexes).await.unwrap();
-        let other: Ciphertext<Sensitive> = cipher.seal(b"another value").unwrap();
-        assert_ne!(VALUE, b"another value");
+        crate::keys::check(&database, &cipher, &indexes).await.unwrap();
+        let other: seal::Ciphertext<seal::Sensitive> = cipher.seal(b"another value").unwrap();
+        assert_ne!(crate::keys::VALUE, b"another value");
         let (client, connection) =
-            tokio_postgres::connect(test_database.url(), NoTls).await.unwrap();
+            tokio_postgres::connect(test_database.url(), tokio_postgres::NoTls).await.unwrap();
         tokio::spawn(connection);
         client
             .batch_execute("ALTER TABLE key_checks DISABLE TRIGGER key_checks_fixed")
@@ -198,8 +202,11 @@ mod tests {
         let update = "UPDATE key_checks SET sensitive = $1::bytea";
         client.execute(update, &[&other.as_bytes()]).await.unwrap();
 
-        let error = check(&database, &cipher, &indexes).await.unwrap_err();
-        assert!(matches!(error, KeyCheckError::NotTheValue(KeyId::Sensitive)), "{error:?}");
+        let error = crate::keys::check(&database, &cipher, &indexes).await.unwrap_err();
+        assert!(
+            matches!(error, crate::keys::KeyCheckError::NotTheValue(seal::KeyId::Sensitive)),
+            "{error:?}"
+        );
         assert_eq!(
             error.to_string(),
             "CIPHER_KEY_SENSITIVE: opens the database's key check to another value, which no boot \
@@ -211,6 +218,6 @@ mod tests {
             .await
             .unwrap();
         let deleted = client.batch_execute("DELETE FROM key_checks").await.unwrap_err();
-        assert_eq!(deleted.code(), Some(&SqlState::CHECK_VIOLATION));
+        assert_eq!(deleted.code(), Some(&tokio_postgres::error::SqlState::CHECK_VIOLATION));
     }
 }

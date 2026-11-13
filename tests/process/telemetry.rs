@@ -1,30 +1,3 @@
-use std::{collections::BTreeSet, time::Duration};
-
-use database::lock::{self, Lock};
-use opentelemetry_proto::tonic::{
-    common::v1::KeyValue,
-    metrics::v1::{AggregationTemporality, Metric, metric::Data},
-    resource::v1::Resource,
-    trace::v1::{Span, span::SpanKind},
-};
-use tokio::{
-    net::TcpListener,
-    time::{sleep, timeout},
-};
-use tokio_postgres::NoTls;
-use tonic::{Code, metadata::MetadataValue, transport::Channel};
-use tonic_health::pb::{
-    HealthCheckRequest, health_check_response::ServingStatus, health_client::HealthClient,
-};
-
-use super::{
-    BLIND_INDEX, REGULAR, SENSITIVE, WAIT_MAX,
-    booted::{Booted, SAMPLE_NOTE, SAMPLE_SECRET, VERSION, rest, sample_json},
-    collector::{self, Collector},
-    hold,
-    proto::{CreateSampleRequest, GetSampleRequest, samples_service_client::SamplesServiceClient},
-};
-
 const DURATION_BUCKETS: [f64; 14] =
     [0.005, 0.01, 0.025, 0.05, 0.075, 0.1, 0.25, 0.5, 0.75, 1.0, 2.5, 5.0, 7.5, 10.0];
 
@@ -44,18 +17,37 @@ const CRON_SLOT: &str = "cron slot";
 
 const OUTBOX_PASS: &str = "outbox pass";
 
-fn traces_of(spans: &[(Resource, Span)], name: &str) -> BTreeSet<Vec<u8>> {
+fn traces_of(
+    spans: &[(
+        opentelemetry_proto::tonic::resource::v1::Resource,
+        opentelemetry_proto::tonic::trace::v1::Span,
+    )],
+    name: &str,
+) -> std::collections::BTreeSet<Vec<u8>> {
     let named = spans.iter().filter(|(_, span)| span.name == name);
     named.map(|(_, span)| span.trace_id.clone()).collect()
 }
 
-fn background_traces(spans: &[(Resource, Span)]) -> BTreeSet<Vec<u8>> {
+fn background_traces(
+    spans: &[(
+        opentelemetry_proto::tonic::resource::v1::Resource,
+        opentelemetry_proto::tonic::trace::v1::Span,
+    )],
+) -> std::collections::BTreeSet<Vec<u8>> {
     let mut background = traces_of(spans, CRON_SLOT);
     background.extend(traces_of(spans, OUTBOX_PASS));
     background
 }
 
-fn without_background(spans: &[(Resource, Span)]) -> Vec<(Resource, Span)> {
+fn without_background(
+    spans: &[(
+        opentelemetry_proto::tonic::resource::v1::Resource,
+        opentelemetry_proto::tonic::trace::v1::Span,
+    )],
+) -> Vec<(
+    opentelemetry_proto::tonic::resource::v1::Resource,
+    opentelemetry_proto::tonic::trace::v1::Span,
+)> {
     let mut theirs = background_traces(spans);
     theirs.extend(traces_of(spans, KEY_CHECK));
     let others = spans.iter().filter(|(_, span)| !theirs.contains(&span.trace_id));
@@ -73,63 +65,99 @@ fn of_the_background(statement: &Statement) -> bool {
     }
 }
 
-async fn leader_elsewhere(database_url: &str) -> lock::Held {
-    hold(database_url, Lock::Leader).await
+async fn leader_elsewhere(database_url: &str) -> database::lock::Held {
+    crate::hold(database_url, database::lock::Lock::Leader).await
 }
 
-async fn health_check(channel: Channel, traceparent: Option<&str>) {
-    let mut request = tonic::Request::new(HealthCheckRequest { service: String::new() });
+async fn health_check(channel: tonic::transport::Channel, traceparent: Option<&str>) {
+    let mut request =
+        tonic::Request::new(tonic_health::pb::HealthCheckRequest { service: String::new() });
     if let Some(traceparent) = traceparent {
-        request.metadata_mut().insert("traceparent", MetadataValue::try_from(traceparent).unwrap());
+        request
+            .metadata_mut()
+            .insert("traceparent", tonic::metadata::MetadataValue::try_from(traceparent).unwrap());
     }
-    let health = HealthClient::new(channel).check(request).await.unwrap().into_inner();
-    assert_eq!(health.status(), ServingStatus::Serving);
+    let health = tonic_health::pb::health_client::HealthClient::new(channel)
+        .check(request)
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(health.status(), tonic_health::pb::health_check_response::ServingStatus::Serving);
 }
 
-async fn call_unknown(channel: Channel, path: &'static str) {
+async fn call_unknown(channel: tonic::transport::Channel, path: &'static str) {
     let mut client = tonic::client::Grpc::new(channel);
     client.ready().await.unwrap();
     let codec = tonic_prost::ProstCodec::<(), ()>::default();
     let path = tonic::codegen::http::uri::PathAndQuery::from_static(path);
     let status = client.unary(tonic::Request::new(()), path, codec).await.unwrap_err();
-    assert_eq!(status.code(), Code::Unimplemented, "{status:?}");
+    assert_eq!(status.code(), tonic::Code::Unimplemented, "{status:?}");
 }
 
 fn traceparent(trace: &str, parent: &str) -> String {
     format!("00-{trace}-{parent}-01")
 }
 
-fn span_named<'spans>(spans: &'spans [(Resource, Span)], name: &str) -> &'spans Span {
+fn span_named<'spans>(
+    spans: &'spans [(
+        opentelemetry_proto::tonic::resource::v1::Resource,
+        opentelemetry_proto::tonic::trace::v1::Span,
+    )],
+    name: &str,
+) -> &'spans opentelemetry_proto::tonic::trace::v1::Span {
     let named: Vec<_> = spans.iter().filter(|(_, span)| span.name == name).collect();
     assert_eq!(named.len(), 1, "{name}: {:?}", names(spans));
     &named[0].1
 }
 
-fn names(spans: &[(Resource, Span)]) -> Vec<&str> {
+fn names(
+    spans: &[(
+        opentelemetry_proto::tonic::resource::v1::Resource,
+        opentelemetry_proto::tonic::trace::v1::Span,
+    )],
+) -> Vec<&str> {
     spans.iter().map(|(_, span)| span.name.as_str()).collect()
 }
 
-fn attribute(attributes: &[KeyValue], key: &str) -> Option<String> {
-    collector::attribute(attributes, key)
+fn attribute(
+    attributes: &[opentelemetry_proto::tonic::common::v1::KeyValue],
+    key: &str,
+) -> Option<String> {
+    crate::collector::attribute(attributes, key)
 }
 
-fn histogram_points(metrics: &[(Resource, Metric)], name: &str) -> Vec<Vec<KeyValue>> {
+fn histogram_points(
+    metrics: &[(
+        opentelemetry_proto::tonic::resource::v1::Resource,
+        opentelemetry_proto::tonic::metrics::v1::Metric,
+    )],
+    name: &str,
+) -> Vec<Vec<opentelemetry_proto::tonic::common::v1::KeyValue>> {
     histogram_counts(metrics, name, &DURATION_BUCKETS).into_iter().map(|(point, _)| point).collect()
 }
 
 fn histogram_counts(
-    metrics: &[(Resource, Metric)],
+    metrics: &[(
+        opentelemetry_proto::tonic::resource::v1::Resource,
+        opentelemetry_proto::tonic::metrics::v1::Metric,
+    )],
     name: &str,
     buckets: &[f64],
-) -> Vec<(Vec<KeyValue>, u64)> {
+) -> Vec<(Vec<opentelemetry_proto::tonic::common::v1::KeyValue>, u64)> {
     let last = metrics.iter().rev().find(|(_, metric)| metric.name == name);
     let Some((_, metric)) = last else {
         panic!("{name}: {:?}", metrics.iter().map(|(_, metric)| &metric.name).collect::<Vec<_>>());
     };
-    let Some(Data::Histogram(histogram)) = &metric.data else {
+    let Some(opentelemetry_proto::tonic::metrics::v1::metric::Data::Histogram(histogram)) =
+        &metric.data
+    else {
         panic!("{name}: {:?}", metric.data);
     };
-    assert_eq!(histogram.aggregation_temporality(), AggregationTemporality::Cumulative, "{name}");
+    assert_eq!(
+        histogram.aggregation_temporality(),
+        opentelemetry_proto::tonic::metrics::v1::AggregationTemporality::Cumulative,
+        "{name}"
+    );
     let points = histogram.data_points.iter();
     points
         .map(|point| {
@@ -153,7 +181,7 @@ fn line_in(source: &str, call: &str) -> String {
 
 type Statement = (String, Option<String>, Option<String>, Option<String>);
 
-fn statements(span: &Span) -> Vec<Statement> {
+fn statements(span: &opentelemetry_proto::tonic::trace::v1::Span) -> Vec<Statement> {
     let events = span.events.iter();
     let statements = events.map(|event| {
         let attribute = |key| attribute(&event.attributes, key);
@@ -170,7 +198,7 @@ fn statement(kind: &str, line: &str, failure: Option<&str>) -> Statement {
 
 fn sent() -> Statement {
     let source = include_str!("../../database/src/queries/outbox.rs");
-    let line = line_in(source, "insert.returning(outbox::id).get_one");
+    let line = line_in(source, "insert.returning(crate::schema::outbox::id).get_one");
     ("INSERT".to_owned(), Some(OUTBOX_QUERIES.to_owned()), Some(line), None)
 }
 
@@ -179,13 +207,24 @@ fn secret_gate() -> Statement {
     statement("SELECT", &line, None)
 }
 
-fn statements_of(spans: &[(Resource, Span)], name: &str) -> Vec<Vec<Statement>> {
+fn statements_of(
+    spans: &[(
+        opentelemetry_proto::tonic::resource::v1::Resource,
+        opentelemetry_proto::tonic::trace::v1::Span,
+    )],
+    name: &str,
+) -> Vec<Vec<Statement>> {
     let spans = without_background(spans);
     let named = spans.iter().filter(|(_, span)| span.name == name);
     named.map(|(_, span)| statements(span)).collect()
 }
 
-fn operation_series(metrics: &[(Resource, Metric)]) -> Vec<(Statement, u64)> {
+fn operation_series(
+    metrics: &[(
+        opentelemetry_proto::tonic::resource::v1::Resource,
+        opentelemetry_proto::tonic::metrics::v1::Metric,
+    )],
+) -> Vec<(Statement, u64)> {
     let points = histogram_counts(metrics, "db.client.operation.duration", &OPERATION_BUCKETS);
     let mut series: Vec<_> = points
         .into_iter()
@@ -217,12 +256,24 @@ fn operation_series(metrics: &[(Resource, Metric)]) -> Vec<(Statement, u64)> {
     series
 }
 
-fn counter(metrics: &[(Resource, Metric)], name: &str, key: &str, value: &str) -> Option<u64> {
+fn counter(
+    metrics: &[(
+        opentelemetry_proto::tonic::resource::v1::Resource,
+        opentelemetry_proto::tonic::metrics::v1::Metric,
+    )],
+    name: &str,
+    key: &str,
+    value: &str,
+) -> Option<u64> {
     let (_, metric) = metrics.iter().rev().find(|(_, metric)| metric.name == name)?;
-    let Some(Data::Sum(sum)) = &metric.data else {
+    let Some(opentelemetry_proto::tonic::metrics::v1::metric::Data::Sum(sum)) = &metric.data else {
         panic!("{name}: {:?}", metric.data);
     };
-    assert_eq!(sum.aggregation_temporality(), AggregationTemporality::Cumulative, "{name}");
+    assert_eq!(
+        sum.aggregation_temporality(),
+        opentelemetry_proto::tonic::metrics::v1::AggregationTemporality::Cumulative,
+        "{name}"
+    );
     assert!(sum.is_monotonic, "{name}");
     let point = sum
         .data_points
@@ -242,9 +293,9 @@ fn lines_with<'text>(text: &'text str, parts: &[&str]) -> Vec<&'text str> {
 
 #[tokio::test]
 async fn with_no_endpoint_the_server_runs_and_exports_nothing() {
-    let mut booted = Booted::start_on_its_own("with_no_endpoint", &[]).await;
+    let mut booted = crate::booted::Booted::start_on_its_own("with_no_endpoint", &[]).await;
     health_check(booted.channel().await, None).await;
-    let response = rest(booted.rest_address, "GET", "/healthz", &[], "").await;
+    let response = crate::booted::rest(booted.rest_address, "GET", "/healthz", &[], "").await;
     assert!(response.starts_with("HTTP/1.1 204 No Content\r\n"), "{response}");
 
     let ended = booted.terminate().await;
@@ -258,7 +309,7 @@ async fn with_no_endpoint_the_server_runs_and_exports_nothing() {
 
 #[tokio::test]
 async fn each_request_arrives_as_a_span_a_log_record_and_metrics() {
-    let collector = Collector::start().await;
+    let collector = crate::collector::Collector::start().await;
     let test_database = database::testing::test_database().await;
     let endpoint = collector.endpoint();
     let environment = [
@@ -266,21 +317,34 @@ async fn each_request_arrives_as_a_span_a_log_record_and_metrics() {
         ("OTEL_RESOURCE_ATTRIBUTES", "service.namespace=tests,deployment.environment.name=test"),
     ];
     let _leader = leader_elsewhere(test_database.url()).await;
-    let mut booted = Booted::start("each_request_arrives", test_database.url(), &environment).await;
+    let mut booted =
+        crate::booted::Booted::start("each_request_arrives", test_database.url(), &environment)
+            .await;
 
     let grpc_trace = "4bf92f3577b34da6a3ce929d0e0e4736";
     let rest_trace = "0af7651916cd43dd8448eb211c80319c";
     let (grpc_parent, rest_parent) = ("00f067aa0ba902b7", "b7ad6b7169203331");
     health_check(booted.channel().await, Some(&traceparent(grpc_trace, grpc_parent))).await;
     let traceparent = traceparent(rest_trace, rest_parent);
-    let response =
-        rest(booted.rest_address, "GET", "/samples", &[("traceparent", &traceparent)], "").await;
+    let response = crate::booted::rest(
+        booted.rest_address,
+        "GET",
+        "/samples",
+        &[("traceparent", &traceparent)],
+        "",
+    )
+    .await;
     assert!(response.starts_with("HTTP/1.1 200 OK\r\n"), "{response}");
     let ended = booted.terminate().await;
     ended.well();
 
-    let paths: BTreeSet<_> = collector.paths().into_iter().collect();
-    assert_eq!(paths, BTreeSet::from(["/v1/logs", "/v1/metrics", "/v1/traces"].map(str::to_owned)));
+    let paths: std::collections::BTreeSet<_> = collector.paths().into_iter().collect();
+    assert_eq!(
+        paths,
+        std::collections::BTreeSet::from(
+            ["/v1/logs", "/v1/metrics", "/v1/traces"].map(str::to_owned)
+        )
+    );
     for export in collector.exports() {
         assert_eq!(export.headers["content-type"], "application/x-protobuf", "{}", export.path);
         assert_eq!(export.headers["content-encoding"], "gzip", "{}", export.path);
@@ -288,9 +352,9 @@ async fn each_request_arrives_as_a_span_a_log_record_and_metrics() {
 
     let spans = collector.spans();
     let grpc = span_named(&spans, "grpc.health.v1.Health/Check");
-    assert_eq!(grpc.kind(), SpanKind::Server);
+    assert_eq!(grpc.kind(), opentelemetry_proto::tonic::trace::v1::span::SpanKind::Server);
     assert_eq!(
-        (collector::hex(&grpc.trace_id), collector::hex(&grpc.parent_span_id)),
+        (crate::collector::hex(&grpc.trace_id), crate::collector::hex(&grpc.parent_span_id)),
         (grpc_trace.to_owned(), grpc_parent.to_owned())
     );
     assert_eq!(attribute(&grpc.attributes, "rpc.system.name").as_deref(), Some("grpc"));
@@ -301,9 +365,9 @@ async fn each_request_arrives_as_a_span_a_log_record_and_metrics() {
     assert_eq!(attribute(&grpc.attributes, "rpc.response.status_code").as_deref(), Some("OK"));
 
     let http = span_named(&spans, "GET /samples");
-    assert_eq!(http.kind(), SpanKind::Server);
+    assert_eq!(http.kind(), opentelemetry_proto::tonic::trace::v1::span::SpanKind::Server);
     assert_eq!(
-        (collector::hex(&http.trace_id), collector::hex(&http.parent_span_id)),
+        (crate::collector::hex(&http.trace_id), crate::collector::hex(&http.parent_span_id)),
         (rest_trace.to_owned(), rest_parent.to_owned())
     );
     for (key, value) in [
@@ -325,10 +389,10 @@ async fn each_request_arrives_as_a_span_a_log_record_and_metrics() {
         [("gRPC request", grpc_trace, grpc), ("HTTP request", rest_trace, http)]
     {
         let records: Vec<_> =
-            logs.iter().filter(|(_, record)| collector::body(record) == message).collect();
+            logs.iter().filter(|(_, record)| crate::collector::body(record) == message).collect();
         assert_eq!(records.len(), 1, "{message}");
         let (_, record) = records[0];
-        assert_eq!(collector::hex(&record.trace_id), trace, "{message}");
+        assert_eq!(crate::collector::hex(&record.trace_id), trace, "{message}");
         assert_eq!(record.span_id, span.span_id, "{message}");
         assert_eq!(record.severity_text, "INFO", "{message}");
         let line = lines_with(&ended.stdout, &[message, &format!("trace_id={trace}")]);
@@ -353,7 +417,7 @@ async fn each_request_arrives_as_a_span_a_log_record_and_metrics() {
         }),
         "{grpc_points:?}"
     );
-    let metric_names: BTreeSet<_> =
+    let metric_names: std::collections::BTreeSet<_> =
         metrics.iter().map(|(_, metric)| metric.name.as_str()).collect();
     for name in ["db.client.connection.wait_time", "db.client.connection.count"] {
         assert!(metric_names.contains(name), "{name}: {metric_names:?}");
@@ -371,12 +435,12 @@ async fn each_request_arrives_as_a_span_a_log_record_and_metrics() {
         .map(|(resource, _)| resource)
         .chain(logs.iter().map(|(resource, _)| resource))
         .chain(metrics.iter().map(|(resource, _)| resource));
-    let seen: BTreeSet<_> =
-        resources.map(|resource| collector::resource_attributes(resource, &keys)).collect();
+    let seen: std::collections::BTreeSet<_> =
+        resources.map(|resource| crate::collector::resource_attributes(resource, &keys)).collect();
     assert_eq!(seen.len(), 1, "{seen:?}");
     let resource = seen.into_iter().next().unwrap();
     assert_eq!(resource[0].as_deref(), Some("scaffold"));
-    assert_eq!(resource[1].as_deref(), Some(VERSION));
+    assert_eq!(resource[1].as_deref(), Some(crate::booted::VERSION));
     assert!(resource[2].as_ref().is_some_and(|id| id.len() == 36), "{resource:?}");
     assert_eq!(resource[3].as_deref(), Some("tests"));
     assert_eq!(resource[4].as_deref(), Some("test"));
@@ -384,13 +448,15 @@ async fn each_request_arrives_as_a_span_a_log_record_and_metrics() {
 
 #[tokio::test]
 async fn an_unknown_path_or_method_is_a_constant() {
-    let collector = Collector::start().await;
+    let collector = crate::collector::Collector::start().await;
     let endpoint = collector.endpoint();
     let environment = [("OTEL_EXPORTER_OTLP_ENDPOINT", endpoint.as_str())];
-    let mut booted = Booted::start_on_its_own("an_unknown_path_or_method", &environment).await;
+    let mut booted =
+        crate::booted::Booted::start_on_its_own("an_unknown_path_or_method", &environment).await;
 
     let response =
-        rest(booted.rest_address, "GET", "/probe-path-sent?q=probe-query", &[], "").await;
+        crate::booted::rest(booted.rest_address, "GET", "/probe-path-sent?q=probe-query", &[], "")
+            .await;
     assert!(response.starts_with("HTTP/1.1 404 Not Found\r\n"), "{response}");
     call_unknown(booted.channel().await, "/scaffold.v1.ScaffoldService/ProbeMethodSent").await;
     booted.terminate().await.well();
@@ -430,10 +496,10 @@ async fn an_unknown_path_or_method_is_a_constant() {
 #[tokio::test]
 async fn each_signal_goes_to_its_own_endpoint_with_the_headers() {
     let (all, traces, logs, metrics) = (
-        Collector::start().await,
-        Collector::start().await,
-        Collector::start().await,
-        Collector::start().await,
+        crate::collector::Collector::start().await,
+        crate::collector::Collector::start().await,
+        crate::collector::Collector::start().await,
+        crate::collector::Collector::start().await,
     );
     let all_endpoint = all.endpoint();
     let traces_endpoint = format!("{}/v1/traces", traces.endpoint());
@@ -446,8 +512,9 @@ async fn each_signal_goes_to_its_own_endpoint_with_the_headers() {
         ("OTEL_EXPORTER_OTLP_METRICS_ENDPOINT", metrics_endpoint.as_str()),
         ("OTEL_EXPORTER_OTLP_HEADERS", "authorization=Bearer%20a-token,x-scope-orgid=tenant"),
     ];
-    let booted = Booted::start_on_its_own("each_signal_goes_to_its_own", &environment).await;
-    let response = rest(booted.rest_address, "GET", "/healthz", &[], "").await;
+    let booted =
+        crate::booted::Booted::start_on_its_own("each_signal_goes_to_its_own", &environment).await;
+    let response = crate::booted::rest(booted.rest_address, "GET", "/healthz", &[], "").await;
     assert!(response.starts_with("HTTP/1.1 204 No Content\r\n"), "{response}");
     booted.terminate().await.well();
 
@@ -468,19 +535,31 @@ async fn each_signal_goes_to_its_own_endpoint_with_the_headers() {
 
 #[tokio::test]
 async fn a_real_serialization_conflict_retries_and_is_counted() {
-    let collector = Collector::start().await;
+    let collector = crate::collector::Collector::start().await;
     let test_database = database::testing::test_database().await;
     let endpoint = collector.endpoint();
     let environment = [("OTEL_EXPORTER_OTLP_ENDPOINT", endpoint.as_str())];
-    let booted =
-        Booted::start("a_real_serialization_conflict", test_database.url(), &environment).await;
+    let booted = crate::booted::Booted::start(
+        "a_real_serialization_conflict",
+        test_database.url(),
+        &environment,
+    )
+    .await;
 
-    let created = rest(booted.rest_address, "POST", "/samples", &[], &sample_json("a")).await;
+    let created = crate::booted::rest(
+        booted.rest_address,
+        "POST",
+        "/samples",
+        &[],
+        &crate::booted::sample_json("a"),
+    )
+    .await;
     assert!(created.starts_with("HTTP/1.1 201 Created\r\n"), "{created}");
     let location = created.lines().find_map(|line| line.strip_prefix("location: ")).unwrap();
     let public_id = location.strip_prefix("/samples/").unwrap().to_owned();
 
-    let (client, connection) = tokio_postgres::connect(test_database.url(), NoTls).await.unwrap();
+    let (client, connection) =
+        tokio_postgres::connect(test_database.url(), tokio_postgres::NoTls).await.unwrap();
     tokio::spawn(connection);
     client.batch_execute("BEGIN ISOLATION LEVEL READ COMMITTED").await.unwrap();
     let archive =
@@ -489,12 +568,15 @@ async fn a_real_serialization_conflict_retries_and_is_counted() {
 
     let rest_address = booted.rest_address;
     let path = format!("{location}/archive");
-    let archived = tokio::spawn(async move { rest(rest_address, "POST", &path, &[], "").await });
+    let archived =
+        tokio::spawn(
+            async move { crate::booted::rest(rest_address, "POST", &path, &[], "").await },
+        );
     let waiting = "SELECT count(*) FROM pg_stat_activity \
                    WHERE wait_event_type = 'Lock' AND datname = current_database()";
-    timeout(WAIT_MAX, async {
+    tokio::time::timeout(crate::WAIT_MAX, async {
         while client.query_one(waiting, &[]).await.unwrap().get::<_, i64>(0) == 0 {
-            sleep(Duration::from_millis(10)).await;
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
     })
     .await
@@ -551,16 +633,21 @@ const READS: u64 = 3;
 
 #[tokio::test]
 async fn each_statement_is_an_event_on_its_attempt_and_a_series_by_its_call_site() {
-    let collector = Collector::start().await;
+    let collector = crate::collector::Collector::start().await;
     let test_database = database::testing::test_database().await;
     let endpoint = collector.endpoint();
     let environment = [("OTEL_EXPORTER_OTLP_ENDPOINT", endpoint.as_str()), ("RUST_LOG", "trace")];
     let _leader = leader_elsewhere(test_database.url()).await;
-    let mut booted =
-        Booted::start("each_statement_is_an_event", test_database.url(), &environment).await;
+    let mut booted = crate::booted::Booted::start(
+        "each_statement_is_an_event",
+        test_database.url(),
+        &environment,
+    )
+    .await;
 
-    let mut samples = SamplesServiceClient::new(booted.channel().await);
-    let request = CreateSampleRequest {
+    let mut samples =
+        crate::proto::samples_service_client::SamplesServiceClient::new(booted.channel().await);
+    let request = crate::proto::CreateSampleRequest {
         non_empty_text: "a".to_owned(),
         non_empty_bytea: vec![0],
         positive_smallint: 1,
@@ -576,7 +663,7 @@ async fn each_statement_is_an_event_on_its_attempt_and_a_series_by_its_call_site
     };
     let created = samples.create_sample(request).await.unwrap().into_inner().sample.unwrap();
     for _ in 0..READS {
-        let request = GetSampleRequest { public_id: created.public_id.clone() };
+        let request = crate::proto::GetSampleRequest { public_id: created.public_id.clone() };
         samples.get_sample(request).await.unwrap();
     }
     let ended = booted.terminate().await;
@@ -608,39 +695,47 @@ async fn each_statement_is_an_event_on_its_attempt_and_a_series_by_its_call_site
     }
 
     let series = operation_series(&collector.metrics());
-    assert_eq!(series, [(sent(), 1), (insert, 1), (select, READS), (secret_gate(), 1)]);
+    let mut expected = [(sent(), 1), (insert, 1), (select, READS), (secret_gate(), 1)];
+    expected.sort();
+    assert_eq!(series, expected);
 
     assert_eq!(lines_with(&ended.stdout, &[SAMPLES_QUERIES]), [""; 0]);
     for export in collector.exports().iter().filter(|export| export.path == "/v1/logs") {
         let bytes = String::from_utf8_lossy(&export.bytes);
         assert!(!bytes.contains(SAMPLES_QUERIES), "{bytes}");
     }
-    assert!(
-        collector
-            .logs()
-            .iter()
-            .all(|(_, record)| !["INSERT", "SELECT"].contains(&collector::body(record).as_str()))
-    );
+    assert!(collector.logs().iter().all(|(_, record)| {
+        !["INSERT", "SELECT"].contains(&crate::collector::body(record).as_str())
+    }));
 }
 
 #[tokio::test]
 async fn a_sample_s_message_is_handled_after_its_write_in_a_trace_of_its_own() {
-    let collector = Collector::start().await;
+    let collector = crate::collector::Collector::start().await;
     let test_database = database::testing::test_database().await;
-    let (client, connection) = tokio_postgres::connect(test_database.url(), NoTls).await.unwrap();
+    let (client, connection) =
+        tokio_postgres::connect(test_database.url(), tokio_postgres::NoTls).await.unwrap();
     tokio::spawn(connection);
     let endpoint = collector.endpoint();
     let environment = [("OTEL_EXPORTER_OTLP_ENDPOINT", endpoint.as_str())];
-    let booted = Booted::start("a_sample_s_message", test_database.url(), &environment).await;
+    let booted =
+        crate::booted::Booted::start("a_sample_s_message", test_database.url(), &environment).await;
 
-    let created = rest(booted.rest_address, "POST", "/samples", &[], &sample_json("a")).await;
+    let created = crate::booted::rest(
+        booted.rest_address,
+        "POST",
+        "/samples",
+        &[],
+        &crate::booted::sample_json("a"),
+    )
+    .await;
     assert!(created.starts_with("HTTP/1.1 201 Created\r\n"), "{created}");
     let location = created.lines().find_map(|line| line.strip_prefix("location: ")).unwrap();
     let public_id = location.strip_prefix("/samples/").unwrap().to_owned();
-    timeout(WAIT_MAX, async {
+    tokio::time::timeout(crate::WAIT_MAX, async {
         let count = "SELECT count(*) FROM outbox";
         while client.query_one(count, &[]).await.unwrap().get::<_, i64>(0) > 0 {
-            sleep(Duration::from_millis(10)).await;
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
     })
     .await
@@ -658,7 +753,8 @@ async fn a_sample_s_message_is_handled_after_its_write_in_a_trace_of_its_own() {
     assert_eq!(attribute(&message.attributes, "message.kind").as_deref(), Some("outside"));
     assert!(background_traces(&spans).contains(&message.trace_id));
     let logged = collector.logs().into_iter().find(|(_, record)| {
-        collector::body(record) == "a sample was created" && record.trace_id == message.trace_id
+        crate::collector::body(record) == "a sample was created"
+            && record.trace_id == message.trace_id
     });
     assert!(logged.is_some());
 }
@@ -666,7 +762,8 @@ async fn a_sample_s_message_is_handled_after_its_write_in_a_trace_of_its_own() {
 #[tokio::test]
 async fn a_last_try_whose_claim_expired_is_buried_and_said_at_error() {
     let test_database = database::testing::test_database().await;
-    let (client, connection) = tokio_postgres::connect(test_database.url(), NoTls).await.unwrap();
+    let (client, connection) =
+        tokio_postgres::connect(test_database.url(), tokio_postgres::NoTls).await.unwrap();
     tokio::spawn(connection);
     client
         .batch_execute(
@@ -675,11 +772,13 @@ async fn a_last_try_whose_claim_expired_is_buried_and_said_at_error() {
         )
         .await
         .unwrap();
-    let booted = Booted::start("a_last_try_whose_claim_expired", test_database.url(), &[]).await;
-    timeout(WAIT_MAX, async {
+    let booted =
+        crate::booted::Booted::start("a_last_try_whose_claim_expired", test_database.url(), &[])
+            .await;
+    tokio::time::timeout(crate::WAIT_MAX, async {
         let dead = "SELECT count(*) FROM outbox WHERE dead_at IS NOT NULL";
         while client.query_one(dead, &[]).await.unwrap().get::<_, i64>(0) == 0 {
-            sleep(Duration::from_millis(10)).await;
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
     })
     .await
@@ -693,9 +792,10 @@ async fn a_last_try_whose_claim_expired_is_buried_and_said_at_error() {
 
 #[tokio::test]
 async fn a_statement_that_a_unique_key_refuses_says_so_on_its_event_and_its_point() {
-    let collector = Collector::start().await;
+    let collector = crate::collector::Collector::start().await;
     let test_database = database::testing::test_database().await;
-    let (client, connection) = tokio_postgres::connect(test_database.url(), NoTls).await.unwrap();
+    let (client, connection) =
+        tokio_postgres::connect(test_database.url(), tokio_postgres::NoTls).await.unwrap();
     tokio::spawn(connection);
     client
         .batch_execute("CREATE UNIQUE INDEX samples_bytea ON samples (non_empty_bytea)")
@@ -704,12 +804,30 @@ async fn a_statement_that_a_unique_key_refuses_says_so_on_its_event_and_its_poin
     let endpoint = collector.endpoint();
     let environment = [("OTEL_EXPORTER_OTLP_ENDPOINT", endpoint.as_str())];
     let _leader = leader_elsewhere(test_database.url()).await;
-    let booted =
-        Booted::start("a_statement_a_unique_key_refuses", test_database.url(), &environment).await;
+    let booted = crate::booted::Booted::start(
+        "a_statement_a_unique_key_refuses",
+        test_database.url(),
+        &environment,
+    )
+    .await;
 
-    let created = rest(booted.rest_address, "POST", "/samples", &[], &sample_json("a")).await;
+    let created = crate::booted::rest(
+        booted.rest_address,
+        "POST",
+        "/samples",
+        &[],
+        &crate::booted::sample_json("a"),
+    )
+    .await;
     assert!(created.starts_with("HTTP/1.1 201 Created\r\n"), "{created}");
-    let taken = rest(booted.rest_address, "POST", "/samples", &[], &sample_json("b")).await;
+    let taken = crate::booted::rest(
+        booted.rest_address,
+        "POST",
+        "/samples",
+        &[],
+        &crate::booted::sample_json("b"),
+    )
+    .await;
     assert!(taken.starts_with("HTTP/1.1 500 Internal Server Error\r\n"), "{taken}");
     booted.terminate().await.well();
 
@@ -723,7 +841,9 @@ async fn a_statement_that_a_unique_key_refuses_says_so_on_its_event_and_its_poin
         [vec![secret_gate(), inserted.clone(), sent()], vec![secret_gate(), refused.clone()]]
     );
     let series = operation_series(&collector.metrics());
-    assert_eq!(series, [(sent(), 1), (inserted, 1), (refused, 1), (secret_gate(), 2)]);
+    let mut expected = [(sent(), 1), (inserted, 1), (refused, 1), (secret_gate(), 2)];
+    expected.sort();
+    assert_eq!(series, expected);
 }
 
 const TEXT: &str = "the-text-of-a-sample";
@@ -735,12 +855,20 @@ fn with_password(url: &str) -> String {
     format!("{url}{separator}password={PASSWORD}")
 }
 
-const SECRETS: [&str; 8] =
-    [TEXT, SAMPLE_SECRET, SAMPLE_NOTE, PASSWORD, HEADER, SENSITIVE.1, REGULAR.1, BLIND_INDEX.1];
+const SECRETS: [&str; 8] = [
+    TEXT,
+    crate::booted::SAMPLE_SECRET,
+    crate::booted::SAMPLE_NOTE,
+    PASSWORD,
+    HEADER,
+    crate::SENSITIVE.1,
+    crate::REGULAR.1,
+    crate::BLIND_INDEX.1,
+];
 
 #[tokio::test]
 async fn no_secret_is_exported_or_written() {
-    let collector = Collector::start().await;
+    let collector = crate::collector::Collector::start().await;
     let endpoint = collector.endpoint();
     let headers = format!("authorization=Bearer%20{HEADER}");
     let environment = [
@@ -750,18 +878,30 @@ async fn no_secret_is_exported_or_written() {
     ];
     let test_database = database::testing::test_database().await;
     let reached = with_password(test_database.url());
-    let mut booted = Booted::start("no_secret_reached", &reached, &environment).await;
-    let created = rest(booted.rest_address, "POST", "/samples", &[], &sample_json(TEXT)).await;
+    let mut booted =
+        crate::booted::Booted::start("no_secret_reached", &reached, &environment).await;
+    let created = crate::booted::rest(
+        booted.rest_address,
+        "POST",
+        "/samples",
+        &[],
+        &crate::booted::sample_json(TEXT),
+    )
+    .await;
     assert!(created.starts_with("HTTP/1.1 201 Created\r\n"), "{created}");
     let location = created.lines().find_map(|line| line.strip_prefix("location: ")).unwrap();
-    let read = rest(booted.rest_address, "GET", location, &[], "").await;
+    let read = crate::booted::rest(booted.rest_address, "GET", location, &[], "").await;
     assert!(read.starts_with("HTTP/1.1 200 OK\r\n") && read.contains(TEXT), "{read}");
-    assert!(read.contains(SAMPLE_SECRET) && read.contains(SAMPLE_NOTE), "{read}");
+    assert!(
+        read.contains(crate::booted::SAMPLE_SECRET) && read.contains(crate::booted::SAMPLE_NOTE),
+        "{read}"
+    );
     health_check(booted.channel().await, None).await;
     let reached = booted.terminate().await;
 
     let unreached = format!("postgres://scaffold:{PASSWORD}@127.0.0.1:1/scaffold");
-    let unreached = Booted::refused("no_secret_unreached", &unreached, &environment).await;
+    let unreached =
+        crate::booted::Booted::refused("no_secret_unreached", &unreached, &environment).await;
 
     reached.well();
     assert_eq!(unreached.stderr, "");
@@ -789,17 +929,20 @@ async fn no_secret_is_exported_or_written() {
 
 #[tokio::test]
 async fn a_log_just_before_sigterm_reaches_the_collector() {
-    let collector = Collector::start().await;
+    let collector = crate::collector::Collector::start().await;
     let endpoint = collector.endpoint();
     let environment = [("OTEL_EXPORTER_OTLP_ENDPOINT", endpoint.as_str())];
-    let booted = Booted::start_on_its_own("a_log_just_before_sigterm", &environment).await;
-    let response = rest(booted.rest_address, "GET", "/healthz", &[], "").await;
+    let booted =
+        crate::booted::Booted::start_on_its_own("a_log_just_before_sigterm", &environment).await;
+    let response = crate::booted::rest(booted.rest_address, "GET", "/healthz", &[], "").await;
     assert!(response.starts_with("HTTP/1.1 204 No Content\r\n"), "{response}");
     booted.terminate().await.well();
 
     let logs = collector.logs();
-    let requests: Vec<_> =
-        logs.iter().filter(|(_, record)| collector::body(record) == "HTTP request").collect();
+    let requests: Vec<_> = logs
+        .iter()
+        .filter(|(_, record)| crate::collector::body(record) == "HTTP request")
+        .collect();
     assert_eq!(requests.len(), 1, "{logs:?}");
 }
 
@@ -813,7 +956,7 @@ async fn with_the_collector_down_the_server_serves_and_exits() {
 
 #[tokio::test]
 async fn with_the_collector_hung_the_server_serves_and_exits() {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
     tokio::spawn(async move {
         let mut held = Vec::new();
@@ -827,20 +970,20 @@ async fn with_the_collector_hung_the_server_serves_and_exits() {
 
 async fn serves_and_exits_well(name: &str, endpoint: &str) {
     let environment = [("OTEL_EXPORTER_OTLP_ENDPOINT", endpoint)];
-    let mut booted = Booted::start_on_its_own(name, &environment).await;
+    let mut booted = crate::booted::Booted::start_on_its_own(name, &environment).await;
     health_check(booted.channel().await, None).await;
-    let response = rest(booted.rest_address, "GET", "/healthz", &[], "").await;
+    let response = crate::booted::rest(booted.rest_address, "GET", "/healthz", &[], "").await;
     assert!(response.starts_with("HTTP/1.1 204 No Content\r\n"), "{response}");
     booted.terminate().await.well();
 }
 
 #[tokio::test]
 async fn an_idle_server_exports_no_spans_or_logs() {
-    let collector = Collector::start().await;
+    let collector = crate::collector::Collector::start().await;
     let endpoint = collector.endpoint();
     let environment = [("OTEL_EXPORTER_OTLP_ENDPOINT", endpoint.as_str()), ("RUST_LOG", "trace")];
-    let booted = Booted::start_on_its_own("an_idle_server", &environment).await;
-    sleep(Duration::from_secs(3)).await;
+    let booted = crate::booted::Booted::start_on_its_own("an_idle_server", &environment).await;
+    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
     booted.terminate().await.well();
 
     let spans = collector.spans();
@@ -851,17 +994,17 @@ async fn an_idle_server_exports_no_spans_or_logs() {
         passes.map(|(_, span)| attribute(&span.attributes, "outbox.claimed")).collect();
     assert_eq!(claimed, [Some("0".to_owned())]);
     let slots = spans.iter().filter(|(_, span)| span.name == CRON_SLOT);
-    let claimed: BTreeSet<_> = slots
+    let claimed: std::collections::BTreeSet<_> = slots
         .filter(|(_, span)| attribute(&span.attributes, "cron.claimed").as_deref() == Some("true"))
         .filter_map(|(_, span)| attribute(&span.attributes, "cron.key"))
         .collect();
     let keys = ["prune-cron-runs", "purge-archived-samples"].map(str::to_owned);
-    assert_eq!(claimed, BTreeSet::from(keys));
+    assert_eq!(claimed, std::collections::BTreeSet::from(keys));
 
     let background = background_traces(&spans);
     let (of_background, others): (Vec<_>, Vec<_>) =
         collector.logs().into_iter().partition(|(_, record)| background.contains(&record.trace_id));
-    let passes: BTreeSet<_> = spans
+    let passes: std::collections::BTreeSet<_> = spans
         .iter()
         .filter(|(_, span)| span.name == OUTBOX_PASS)
         .map(|(_, span)| span.trace_id.clone())
@@ -869,12 +1012,13 @@ async fn an_idle_server_exports_no_spans_or_logs() {
     let (of_passes, of_crons): (Vec<_>, Vec<_>) =
         of_background.into_iter().partition(|(_, record)| passes.contains(&record.trace_id));
     assert_eq!(of_passes.len(), 0, "{of_passes:?}");
-    let of_crons: BTreeSet<_> =
-        of_crons.iter().map(|(_, record)| collector::body(record)).collect();
+    let of_crons: std::collections::BTreeSet<_> =
+        of_crons.iter().map(|(_, record)| crate::collector::body(record)).collect();
     for ran in ["cron run started", "cron run ended"] {
         assert!(of_crons.contains(ran), "{ran}: {of_crons:?}");
     }
-    let logs: BTreeSet<_> = others.iter().map(|(_, record)| collector::body(record)).collect();
+    let logs: std::collections::BTreeSet<_> =
+        others.iter().map(|(_, record)| crate::collector::body(record)).collect();
     let boot_and_stop = [
         "migrated",
         "the keys are the database's",
@@ -884,23 +1028,26 @@ async fn an_idle_server_exports_no_spans_or_logs() {
         "draining",
         "the leader's tasks stopped, so its lock goes",
     ];
-    assert_eq!(logs, BTreeSet::from(boot_and_stop.map(str::to_owned)));
+    assert_eq!(logs, std::collections::BTreeSet::from(boot_and_stop.map(str::to_owned)));
 }
 
 #[tokio::test]
 async fn otlp_logs_off_leaves_the_rest() {
-    let collector = Collector::start().await;
+    let collector = crate::collector::Collector::start().await;
     let endpoint = collector.endpoint();
     let environment =
         [("OTEL_EXPORTER_OTLP_ENDPOINT", endpoint.as_str()), ("OTEL_LOGS_EXPORTER", "none")];
-    let booted = Booted::start_on_its_own("otlp_logs_off", &environment).await;
-    let response = rest(booted.rest_address, "GET", "/healthz", &[], "").await;
+    let booted = crate::booted::Booted::start_on_its_own("otlp_logs_off", &environment).await;
+    let response = crate::booted::rest(booted.rest_address, "GET", "/healthz", &[], "").await;
     assert!(response.starts_with("HTTP/1.1 204 No Content\r\n"), "{response}");
     let ended = booted.terminate().await;
     ended.well();
 
-    let paths: BTreeSet<_> = collector.paths().into_iter().collect();
-    assert_eq!(paths, BTreeSet::from(["/v1/metrics", "/v1/traces"].map(str::to_owned)));
+    let paths: std::collections::BTreeSet<_> = collector.paths().into_iter().collect();
+    assert_eq!(
+        paths,
+        std::collections::BTreeSet::from(["/v1/metrics", "/v1/traces"].map(str::to_owned))
+    );
     span_named(&collector.spans(), "GET /healthz");
     assert_eq!(lines_with(&ended.stdout, &["HTTP request", "route=\"/healthz\""]).len(), 1);
 }

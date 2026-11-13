@@ -1,3 +1,3 @@
-use database::{prelude::*, schema::samples};
+use diesel::expression_methods::ExpressionMethods as _;
 
-let _ = samples::positive_bigint.eq(1_i64);
+let _ = database::schema::samples::positive_bigint.eq(1_i64);

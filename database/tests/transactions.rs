@@ -1,37 +1,11 @@
-use std::{
-    io::{self, Read as _, Write as _},
-    net::TcpListener,
-    num::NonZeroUsize,
-    os::unix::net::UnixStream,
-    path::Path,
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, AtomicI64, AtomicU8, Ordering},
-    },
-    time::Duration,
-};
-
-use database::{
-    ATTEMPTS_MAX, Database, Error, Found, PoolError, ReadConnection, WaitTimeout, WriteConnection,
-    prelude::*, testing::TestDatabase,
-};
-use deadpool::managed::TimeoutType;
-use diesel::{
-    result::{DatabaseErrorKind, Error as DieselError},
-    sql_types::{Bool, Integer, Nullable, Text},
-};
 use opentelemetry::trace::TracerProvider as _;
-use opentelemetry_sdk::{
-    metrics::{
-        InMemoryMetricExporter, PeriodicReader, SdkMeterProvider,
-        data::{AggregatedMetrics, MetricData, ResourceMetrics, ScopeMetrics},
-    },
-    trace::{InMemorySpanExporter, SdkTracerProvider},
-};
-use time::{OffsetDateTime, UtcOffset};
-use tokio::sync::{Barrier, Notify};
-use tokio_postgres::{Client, NoTls, config::Host};
+use std::io::Read as _;
+use std::io::Write as _;
 use tracing_subscriber::layer::SubscriberExt as _;
+
+use database::Run as _;
+use diesel::expression_methods::ExpressionMethods as _;
+use diesel::query_dsl::QueryDsl as _;
 
 diesel::table! {
     items (id) {
@@ -53,30 +27,41 @@ diesel::table! {
     }
 }
 
-#[declare_sql_function]
+#[diesel::expression::functions::declare_sql_function]
 extern "SQL" {
-    fn fail_with(sqlstate: Text) -> Integer;
+    fn fail_with(sqlstate: diesel::sql_types::Text) -> Integer;
 
-    fn slow_fail_with(sqlstate: Nullable<Text>) -> Integer;
+    fn slow_fail_with(sqlstate: diesel::sql_types::Nullable<diesel::sql_types::Text>) -> Integer;
 
     fn pg_backend_pid() -> Integer;
 
-    fn set_config(setting_name: Text, new_value: Text, is_local: Bool) -> Text;
+    fn set_config(
+        setting_name: diesel::sql_types::Text,
+        new_value: diesel::sql_types::Text,
+        is_local: diesel::sql_types::Bool,
+    ) -> Text;
 
-    fn current_setting(setting_name: Text, missing_ok: Bool) -> Nullable<Text>;
+    fn current_setting(
+        setting_name: diesel::sql_types::Text,
+        missing_ok: diesel::sql_types::Bool,
+    ) -> Nullable<Text>;
 }
 
 const SERIALIZATION_FAILURE: &str = "40001";
 
 const OTHER_FAILURE: &str = "P0001";
 
-const CONNECTION_WAIT_MAX: WaitTimeout = WaitTimeout::new(Duration::from_secs(10)).unwrap();
+const CONNECTION_WAIT_MAX: database::WaitTimeout =
+    database::WaitTimeout::new(std::time::Duration::from_secs(10)).unwrap();
 
-const WAIT_SHORT: WaitTimeout = WaitTimeout::new(Duration::from_millis(100)).unwrap();
+const WAIT_SHORT: database::WaitTimeout =
+    database::WaitTimeout::new(std::time::Duration::from_millis(100)).unwrap();
 
-async fn setup() -> Result<(TestDatabase, Client), tokio_postgres::Error> {
+async fn setup()
+-> Result<(database::testing::TestDatabase, tokio_postgres::Client), tokio_postgres::Error> {
     let test_database = database::testing::test_database().await;
-    let (client, connection) = tokio_postgres::connect(test_database.url(), NoTls).await?;
+    let (client, connection) =
+        tokio_postgres::connect(test_database.url(), tokio_postgres::NoTls).await?;
     tokio::spawn(connection);
 
     client
@@ -113,37 +98,46 @@ async fn setup() -> Result<(TestDatabase, Client), tokio_postgres::Error> {
     Ok((test_database, client))
 }
 
-const ONE: NonZeroUsize = NonZeroUsize::MIN;
-const TWO: NonZeroUsize = ONE.saturating_add(1);
+const ONE: std::num::NonZeroUsize = std::num::NonZeroUsize::MIN;
+const TWO: std::num::NonZeroUsize = ONE.saturating_add(1);
 
 fn database_of(
-    test_database: &TestDatabase,
-    connections_max: NonZeroUsize,
-) -> Result<Database, database::BuildError> {
-    Database::build(test_database.url(), connections_max, CONNECTION_WAIT_MAX)
+    test_database: &database::testing::TestDatabase,
+    connections_max: std::num::NonZeroUsize,
+) -> Result<database::Database, database::BuildError> {
+    database::Database::build(test_database.url(), connections_max, CONNECTION_WAIT_MAX)
 }
 
-fn next(attempts: &AtomicU8) -> u8 {
-    attempts.fetch_add(1, Ordering::SeqCst) + 1
+fn next(attempts: &std::sync::atomic::AtomicU8) -> u8 {
+    attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1
 }
 
-fn past_the_last_attempt() -> Error {
-    let message = format!("ran past the last of {ATTEMPTS_MAX} attempts");
-    Error::Query(DieselError::QueryBuilderError(message.into()))
+fn past_the_last_attempt() -> database::Error {
+    let message = format!("ran past the last of {} attempts", database::ATTEMPTS_MAX);
+    database::Error::Query(diesel::result::Error::QueryBuilderError(message.into()))
 }
 
-fn is_serialization_failure(error: &Error) -> bool {
+fn is_serialization_failure(error: &database::Error) -> bool {
     matches!(
         error,
-        Error::Query(DieselError::DatabaseError(DatabaseErrorKind::SerializationFailure, _))
+        database::Error::Query(diesel::result::Error::DatabaseError(
+            diesel::result::DatabaseErrorKind::SerializationFailure,
+            _
+        ))
     )
 }
 
-async fn fail(connection: &mut ReadConnection<'_>, sqlstate: &str) -> Result<i32, Error> {
+async fn fail(
+    connection: &mut database::ReadConnection<'_>,
+    sqlstate: &str,
+) -> Result<i32, database::Error> {
     diesel::select(fail_with(sqlstate)).load_one(connection).await
 }
 
-async fn insert(connection: &mut WriteConnection<'_>, id: i32) -> Result<(), Error> {
+async fn insert(
+    connection: &mut database::WriteConnection<'_>,
+    id: i32,
+) -> Result<(), database::Error> {
     let at = connection.now();
     diesel::insert_into(items::table)
         .values((items::id.eq(id), items::at.eq(at)))
@@ -151,15 +145,15 @@ async fn insert(connection: &mut WriteConnection<'_>, id: i32) -> Result<(), Err
         .await
 }
 
-async fn item_ids(client: &Client) -> Result<Vec<i32>, tokio_postgres::Error> {
+async fn item_ids(client: &tokio_postgres::Client) -> Result<Vec<i32>, tokio_postgres::Error> {
     let rows = client.query("SELECT id FROM items ORDER BY id", &[]).await?;
     rows.iter().map(|row| row.try_get(0)).collect()
 }
 
 #[derive(Clone)]
 enum Gate {
-    Meet(Arc<Barrier>),
-    Committed(Arc<Notify>),
+    Meet(std::sync::Arc<tokio::sync::Barrier>),
+    Committed(std::sync::Arc<tokio::sync::Notify>),
 }
 
 impl Gate {
@@ -180,7 +174,7 @@ async fn pass(gates: &[Gate]) {
 }
 
 struct OffCall {
-    database: Database,
+    database: database::Database,
     name: String,
     after_read: Vec<Gate>,
     after_write: Vec<Gate>,
@@ -196,7 +190,12 @@ struct Ran {
 }
 
 impl OffCall {
-    fn new(database: &Database, name: &str, after_read: Vec<Gate>, after_write: Vec<Gate>) -> Self {
+    fn new(
+        database: &database::Database,
+        name: &str,
+        after_read: Vec<Gate>,
+        after_write: Vec<Gate>,
+    ) -> Self {
         Self {
             database: database.clone(),
             name: name.to_owned(),
@@ -206,16 +205,17 @@ impl OffCall {
         }
     }
 
-    async fn run(self) -> Result<Ran, Error> {
+    async fn run(self) -> Result<Ran, database::Error> {
         let Self { database, name, after_read, after_write, before_retry } = self;
-        let [attempts, updated, refused] = [(); 3].map(|()| Arc::new(AtomicU8::new(0)));
-        let counts = [&attempts, &updated, &refused].map(Arc::clone);
+        let [attempts, updated, refused] =
+            [(); 3].map(|()| std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0)));
+        let counts = [&attempts, &updated, &refused].map(std::sync::Arc::clone);
 
         let went_off_call = database
             .write(async move |connection| {
                 let [attempts, updated, refused] = &counts;
                 let attempt = next(attempts);
-                if attempt > ATTEMPTS_MAX {
+                if attempt > database::ATTEMPTS_MAX {
                     return Err(past_the_last_attempt());
                 }
                 let first = attempt == 1;
@@ -249,13 +249,13 @@ impl OffCall {
             })
             .await?;
 
-        let [attempts, updated, refused_at_update] =
-            [attempts, updated, refused].map(|count| count.load(Ordering::SeqCst));
+        let [attempts, updated, refused_at_update] = [attempts, updated, refused]
+            .map(|count| count.load(std::sync::atomic::Ordering::SeqCst));
         Ok(Ran { went_off_call, attempts, updated, refused_at_update })
     }
 }
 
-async fn on_call(client: &Client) -> Result<Vec<String>, tokio_postgres::Error> {
+async fn on_call(client: &tokio_postgres::Client) -> Result<Vec<String>, tokio_postgres::Error> {
     let rows = client.query("SELECT name FROM doctors WHERE on_call ORDER BY name", &[]).await?;
     rows.iter().map(|row| row.try_get(0)).collect()
 }
@@ -264,15 +264,15 @@ async fn on_call(client: &Client) -> Result<Vec<String>, tokio_postgres::Error> 
 async fn a_write_skew_caught_at_commit_is_retried_and_the_invariant_holds() {
     let (test_database, client) = setup().await.unwrap();
     let database = database_of(&test_database, TWO).unwrap();
-    let both_read = Gate::Meet(Arc::new(Barrier::new(2)));
-    let both_wrote = Gate::Meet(Arc::new(Barrier::new(2)));
-    let done = [(); 2].map(|()| Arc::new(Notify::new()));
+    let both_read = Gate::Meet(std::sync::Arc::new(tokio::sync::Barrier::new(2)));
+    let both_wrote = Gate::Meet(std::sync::Arc::new(tokio::sync::Barrier::new(2)));
+    let done = [(); 2].map(|()| std::sync::Arc::new(tokio::sync::Notify::new()));
 
     let doctors = [("alice", 0), ("bob", 1)].map(|(name, me)| {
         let mut off_call =
             OffCall::new(&database, name, vec![both_read.clone()], vec![both_wrote.clone()]);
-        off_call.before_retry = vec![Gate::Committed(Arc::clone(&done[1 - me]))];
-        let done = Arc::clone(&done[me]);
+        off_call.before_retry = vec![Gate::Committed(std::sync::Arc::clone(&done[1 - me]))];
+        let done = std::sync::Arc::clone(&done[me]);
         tokio::spawn(async move {
             let ran = off_call.run().await;
             done.notify_one();
@@ -296,12 +296,12 @@ async fn a_write_skew_caught_at_commit_is_retried_and_the_invariant_holds() {
 async fn a_write_skew_caught_at_the_write_is_retried_and_the_invariant_holds() {
     let (test_database, client) = setup().await.unwrap();
     let database = database_of(&test_database, TWO).unwrap();
-    let both_read = Gate::Meet(Arc::new(Barrier::new(2)));
-    let alice_committed = Arc::new(Notify::new());
+    let both_read = Gate::Meet(std::sync::Arc::new(tokio::sync::Barrier::new(2)));
+    let alice_committed = std::sync::Arc::new(tokio::sync::Notify::new());
 
     let alice = OffCall::new(&database, "alice", vec![both_read.clone()], Vec::new());
     let alice = tokio::spawn({
-        let alice_committed = Arc::clone(&alice_committed);
+        let alice_committed = std::sync::Arc::clone(&alice_committed);
         async move {
             let ran = alice.run().await;
             alice_committed.notify_one();
@@ -328,11 +328,12 @@ async fn a_write_skew_caught_at_the_write_is_retried_and_the_invariant_holds() {
 async fn a_serialization_failure_that_keeps_coming_stops_after_three_attempts() {
     let (test_database, _client) = setup().await.unwrap();
     let database = database_of(&test_database, ONE).unwrap();
-    let (reads, writes) = (AtomicU8::new(0), AtomicU8::new(0));
+    let (reads, writes) =
+        (std::sync::atomic::AtomicU8::new(0), std::sync::atomic::AtomicU8::new(0));
 
     let read = database
         .read(async |connection| {
-            if next(&reads) > ATTEMPTS_MAX {
+            if next(&reads) > database::ATTEMPTS_MAX {
                 return Err(past_the_last_attempt());
             }
             fail(connection, SERIALIZATION_FAILURE).await
@@ -340,7 +341,7 @@ async fn a_serialization_failure_that_keeps_coming_stops_after_three_attempts() 
         .await;
     let write = database
         .write(async |connection| {
-            if next(&writes) > ATTEMPTS_MAX {
+            if next(&writes) > database::ATTEMPTS_MAX {
                 return Err(past_the_last_attempt());
             }
             fail(connection, SERIALIZATION_FAILURE).await
@@ -349,14 +350,18 @@ async fn a_serialization_failure_that_keeps_coming_stops_after_three_attempts() 
 
     assert!(read.as_ref().is_err_and(is_serialization_failure), "{read:?}");
     assert!(write.as_ref().is_err_and(is_serialization_failure), "{write:?}");
-    assert_eq!([reads.into_inner(), writes.into_inner()], [ATTEMPTS_MAX, ATTEMPTS_MAX]);
+    assert_eq!(
+        [reads.into_inner(), writes.into_inner()],
+        [database::ATTEMPTS_MAX, database::ATTEMPTS_MAX]
+    );
 }
 
 #[tokio::test]
 async fn any_other_failure_is_not_retried() {
     let (test_database, _client) = setup().await.unwrap();
     let database = database_of(&test_database, ONE).unwrap();
-    let [reads, writes, own_reads, own_writes] = [(); 4].map(|()| AtomicU8::new(0));
+    let [reads, writes, own_reads, own_writes] =
+        [(); 4].map(|()| std::sync::atomic::AtomicU8::new(0));
 
     let read = database
         .read(async |connection| {
@@ -373,13 +378,13 @@ async fn any_other_failure_is_not_retried() {
     let own_read: Result<(), _> = database
         .read(async |_connection| {
             next(&own_reads);
-            Err(Error::RowCount { expected: 1..=1, found: Found::Exactly(0) })
+            Err(database::Error::RowCount { expected: 1..=1, found: database::Found::Exactly(0) })
         })
         .await;
     let own_write: Result<(), _> = database
         .write(async |_connection| {
             next(&own_writes);
-            Err(Error::RowCount { expected: 1..=1, found: Found::Exactly(0) })
+            Err(database::Error::RowCount { expected: 1..=1, found: database::Found::Exactly(0) })
         })
         .await;
 
@@ -387,15 +392,22 @@ async fn any_other_failure_is_not_retried() {
         let failed = failed.map(|_| ());
         let unknown = matches!(
             failed,
-            Err(Error::Query(DieselError::DatabaseError(DatabaseErrorKind::Unknown, _)))
+            Err(database::Error::Query(diesel::result::Error::DatabaseError(
+                diesel::result::DatabaseErrorKind::Unknown,
+                _
+            )))
         );
         assert!(unknown, "{failed:?}");
     }
     for own in [own_read, own_write] {
-        let own_error = matches!(own, Err(Error::RowCount { found: Found::Exactly(0), .. }));
+        let own_error = matches!(
+            own,
+            Err(database::Error::RowCount { found: database::Found::Exactly(0), .. })
+        );
         assert!(own_error, "{own:?}");
     }
-    let attempts = [reads, writes, own_reads, own_writes].map(AtomicU8::into_inner);
+    let attempts =
+        [reads, writes, own_reads, own_writes].map(std::sync::atomic::AtomicU8::into_inner);
     assert_eq!(attempts, [1, 1, 1, 1]);
 }
 
@@ -407,11 +419,12 @@ async fn a_write_that_returns_an_error_leaves_nothing_behind() {
     let written: Result<(), _> = database
         .write(async |connection| {
             insert(connection, 1).await?;
-            Err(Error::RowCount { expected: 1..=1, found: Found::PastMax })
+            Err(database::Error::RowCount { expected: 1..=1, found: database::Found::PastMax })
         })
         .await;
 
-    let own_error = matches!(written, Err(Error::RowCount { found: Found::PastMax, .. }));
+    let own_error =
+        matches!(written, Err(database::Error::RowCount { found: database::Found::PastMax, .. }));
     assert!(own_error, "{written:?}");
     assert_eq!(item_ids(&client).await.unwrap(), [0_i32; 0]);
 }
@@ -420,7 +433,8 @@ async fn a_write_that_returns_an_error_leaves_nothing_behind() {
 async fn a_read_that_returns_an_error_commits_and_a_write_rolls_back() {
     let (test_database, _client) = setup().await.unwrap();
     let database = database_of(&test_database, ONE).unwrap();
-    let own_error = || Error::RowCount { expected: 1..=1, found: Found::Exactly(0) };
+    let own_error =
+        || database::Error::RowCount { expected: 1..=1, found: database::Found::Exactly(0) };
 
     let read: Result<(), _> = database
         .read(async |connection| {
@@ -447,7 +461,13 @@ async fn a_read_that_returns_an_error_commits_and_a_write_rolls_back() {
         .unwrap();
 
     for own in [read, written] {
-        assert!(matches!(own, Err(Error::RowCount { found: Found::Exactly(0), .. })), "{own:?}");
+        assert!(
+            matches!(
+                own,
+                Err(database::Error::RowCount { found: database::Found::Exactly(0), .. })
+            ),
+            "{own:?}"
+        );
     }
     let (read, written) = settings;
     assert_eq!(read.as_deref(), Some("set"));
@@ -458,7 +478,7 @@ async fn a_read_that_returns_an_error_commits_and_a_write_rolls_back() {
 async fn a_closure_that_swallows_a_failed_statement_commits_nothing_and_fails() {
     let (test_database, client) = setup().await.unwrap();
     let database = database_of(&test_database, ONE).unwrap();
-    let attempts = AtomicU8::new(0);
+    let attempts = std::sync::atomic::AtomicU8::new(0);
 
     let written = database
         .write(async |connection| {
@@ -478,11 +498,17 @@ async fn a_closure_that_swallows_a_failed_statement_commits_nothing_and_fails() 
         })
         .await;
 
-    let aborted = matches!(written, Err(Error::Aborted(DatabaseErrorKind::UniqueViolation)));
+    let aborted = matches!(
+        written,
+        Err(database::Error::Aborted(diesel::result::DatabaseErrorKind::UniqueViolation))
+    );
     assert!(aborted, "{written:?}");
     assert_eq!(attempts.into_inner(), 1);
     assert_eq!(item_ids(&client).await.unwrap(), [0_i32; 0]);
-    assert!(matches!(read, Err(Error::Aborted(DatabaseErrorKind::Unknown))), "{read:?}");
+    assert!(
+        matches!(read, Err(database::Error::Aborted(diesel::result::DatabaseErrorKind::Unknown))),
+        "{read:?}"
+    );
 }
 
 #[tokio::test]
@@ -496,8 +522,8 @@ async fn a_statement_after_a_refused_one_fails_with_that_refusal() {
             let inserted = insert(connection, 1).await;
             let taken = matches!(
                 inserted,
-                Err(Error::Query(DieselError::DatabaseError(
-                    DatabaseErrorKind::UniqueViolation,
+                Err(database::Error::Query(diesel::result::Error::DatabaseError(
+                    diesel::result::DatabaseErrorKind::UniqueViolation,
                     _
                 )))
             );
@@ -506,7 +532,10 @@ async fn a_statement_after_a_refused_one_fails_with_that_refusal() {
         })
         .await;
 
-    let aborted = matches!(got, Err(Error::Aborted(DatabaseErrorKind::UniqueViolation)));
+    let aborted = matches!(
+        got,
+        Err(database::Error::Aborted(diesel::result::DatabaseErrorKind::UniqueViolation))
+    );
     assert!(aborted, "{got:?}");
     assert_eq!(item_ids(&client).await.unwrap(), [1]);
 }
@@ -517,11 +546,11 @@ async fn a_swallowed_serialization_failure_is_retried_whatever_the_closure_retur
     let database = database_of(&test_database, ONE).unwrap();
 
     for (id, returns_ok) in [(1, true), (2, false)] {
-        let attempts = AtomicU8::new(0);
+        let attempts = std::sync::atomic::AtomicU8::new(0);
         let written = database
             .write(async |connection| {
                 let attempt = next(&attempts);
-                if attempt > ATTEMPTS_MAX {
+                if attempt > database::ATTEMPTS_MAX {
                     return Err(past_the_last_attempt());
                 }
                 if attempt > 1 {
@@ -535,7 +564,10 @@ async fn a_swallowed_serialization_failure_is_retried_whatever_the_closure_retur
                 if returns_ok {
                     Ok(())
                 } else {
-                    Err(Error::RowCount { expected: 1..=1, found: Found::Exactly(0) })
+                    Err(database::Error::RowCount {
+                        expected: 1..=1,
+                        found: database::Found::Exactly(0),
+                    })
                 }
             })
             .await;
@@ -559,19 +591,20 @@ async fn a_swallowed_serialization_failure_that_keeps_coming_is_what_the_write_f
     let database = database_of(&test_database, ONE).unwrap();
 
     for after in [After::ReturnsOk, After::ReturnsItsOwnError, After::RunsAnotherStatement] {
-        let attempts = AtomicU8::new(0);
+        let attempts = std::sync::atomic::AtomicU8::new(0);
         let written = database
             .write(async |connection| {
-                if next(&attempts) > ATTEMPTS_MAX {
+                if next(&attempts) > database::ATTEMPTS_MAX {
                     return Err(past_the_last_attempt());
                 }
                 let failed = fail(connection, SERIALIZATION_FAILURE).await;
                 assert!(failed.as_ref().is_err_and(is_serialization_failure), "{failed:?}");
                 match after {
                     After::ReturnsOk => Ok(()),
-                    After::ReturnsItsOwnError => {
-                        Err(Error::RowCount { expected: 1..=1, found: Found::Exactly(0) })
-                    },
+                    After::ReturnsItsOwnError => Err(database::Error::RowCount {
+                        expected: 1..=1,
+                        found: database::Found::Exactly(0),
+                    }),
                     After::RunsAnotherStatement => {
                         let refused = insert(connection, 1).await;
                         assert!(refused.is_err(), "the server takes nothing after a failure");
@@ -581,17 +614,22 @@ async fn a_swallowed_serialization_failure_that_keeps_coming_is_what_the_write_f
             })
             .await;
 
-        let failed =
-            matches!(written, Err(Error::Aborted(DatabaseErrorKind::SerializationFailure)));
+        let failed = matches!(
+            written,
+            Err(database::Error::Aborted(diesel::result::DatabaseErrorKind::SerializationFailure))
+        );
         assert!(failed, "{after:?}: {written:?}");
-        assert_eq!(attempts.into_inner(), ATTEMPTS_MAX, "{after:?}");
+        assert_eq!(attempts.into_inner(), database::ATTEMPTS_MAX, "{after:?}");
     }
 }
 
-fn stepping_clock(reads: Arc<AtomicI64>, offset: UtcOffset) -> Arc<database::Clock> {
-    Arc::new(move || {
-        let read = reads.fetch_add(1, Ordering::SeqCst);
-        let at = OffsetDateTime::UNIX_EPOCH
+fn stepping_clock(
+    reads: std::sync::Arc<std::sync::atomic::AtomicI64>,
+    offset: time::UtcOffset,
+) -> std::sync::Arc<database::Clock> {
+    std::sync::Arc::new(move || {
+        let read = reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let at = time::OffsetDateTime::UNIX_EPOCH
             + time::Duration::seconds(read)
             + time::Duration::nanoseconds(123_456_789);
         at.to_offset(offset)
@@ -601,12 +639,14 @@ fn stepping_clock(reads: Arc<AtomicI64>, offset: UtcOffset) -> Arc<database::Clo
 #[tokio::test]
 async fn now_is_one_time_for_each_attempt_and_a_new_one_for_the_next() {
     let (test_database, _client) = setup().await.unwrap();
-    let reads = Arc::new(AtomicI64::new(0));
-    let clock = stepping_clock(Arc::clone(&reads), UtcOffset::from_hms(3, 0, 0).unwrap());
+    let reads = std::sync::Arc::new(std::sync::atomic::AtomicI64::new(0));
+    let clock =
+        stepping_clock(std::sync::Arc::clone(&reads), time::UtcOffset::from_hms(3, 0, 0).unwrap());
     let database =
-        Database::build_with_clock(test_database.url(), ONE, CONNECTION_WAIT_MAX, clock).unwrap();
-    let attempts = AtomicU8::new(0);
-    let seen = Mutex::new(Vec::new());
+        database::Database::build_with_clock(test_database.url(), ONE, CONNECTION_WAIT_MAX, clock)
+            .unwrap();
+    let attempts = std::sync::atomic::AtomicU8::new(0);
+    let seen = std::sync::Mutex::new(Vec::new());
 
     let committed = database
         .write(async |connection| {
@@ -624,7 +664,7 @@ async fn now_is_one_time_for_each_attempt_and_a_new_one_for_the_next() {
         .unwrap();
     let (stored, found) = database
         .read(async |connection| {
-            let stored: Vec<Option<OffsetDateTime>> =
+            let stored: Vec<Option<time::OffsetDateTime>> =
                 items::table.select(items::at).order(items::id).load_exact(connection, 2).await?;
             let found: i64 =
                 items::table.filter(items::at.eq(committed)).count().load_one(connection).await?;
@@ -640,13 +680,13 @@ async fn now_is_one_time_for_each_attempt_and_a_new_one_for_the_next() {
     assert_eq!(second, second_again);
     assert_ne!(first, second);
     assert_eq!(committed, second);
-    assert_eq!(reads.load(Ordering::SeqCst), 3);
+    assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 3);
 
-    let expected = OffsetDateTime::UNIX_EPOCH
+    let expected = time::OffsetDateTime::UNIX_EPOCH
         + time::Duration::seconds(1)
         + time::Duration::microseconds(123_456);
     assert_eq!(committed.get(), expected);
-    assert_eq!(committed.get().offset(), UtcOffset::UTC);
+    assert_eq!(committed.get().offset(), time::UtcOffset::UTC);
     assert_eq!(stored, [Some(expected), Some(expected)]);
     assert_eq!(found, 2);
 }
@@ -662,17 +702,20 @@ async fn a_write_that_miscounts_rolls_back_whatever_the_closure_returns() {
             let now = connection.now();
             let clear = || diesel::update(items::table).set(items::at.eq(now));
             let first = clear().execute_exact(connection, 2).await;
-            assert!(matches!(first, Err(Error::RowCount { .. })), "{first:?}");
+            assert!(matches!(first, Err(database::Error::RowCount { .. })), "{first:?}");
             clear().execute_exact(connection, 1).await?;
             let second = clear().execute_command(connection).await;
-            assert!(matches!(second, Err(Error::RowCount { .. })), "{second:?}");
+            assert!(matches!(second, Err(database::Error::RowCount { .. })), "{second:?}");
             Ok(())
         })
         .await;
 
     let first = matches!(
         written,
-        Err(Error::RowCount { ref expected, found: Found::Exactly(1) }) if *expected == (2..=2)
+        Err(database::Error::RowCount {
+            ref expected,
+            found: database::Found::Exactly(1),
+        }) if *expected == (2..=2)
     );
     assert!(first, "{written:?}");
     assert_eq!(item_ids(&client).await.unwrap(), [0_i32; 0]);
@@ -694,7 +737,10 @@ async fn a_read_that_miscounts_in_a_write_leaves_the_transaction_alive() {
 
     let expected = matches!(
         disagreed,
-        Err(Error::RowCount { ref expected, found: Found::Exactly(1) }) if *expected == (2..=2)
+        Err(database::Error::RowCount {
+            ref expected,
+            found: database::Found::Exactly(1),
+        }) if *expected == (2..=2)
     );
     assert!(expected, "{disagreed:?}");
     assert_eq!(item_ids(&client).await.unwrap(), [1]);
@@ -704,12 +750,12 @@ async fn a_read_that_miscounts_in_a_write_leaves_the_transaction_alive() {
 async fn a_serialization_failure_after_a_miscount_is_retried() {
     let (test_database, client) = setup().await.unwrap();
     let database = database_of(&test_database, ONE).unwrap();
-    let attempts = AtomicU8::new(0);
+    let attempts = std::sync::atomic::AtomicU8::new(0);
 
     let written = database
         .write(async |connection| {
             let attempt = next(&attempts);
-            if attempt > ATTEMPTS_MAX {
+            if attempt > database::ATTEMPTS_MAX {
                 return Err(past_the_last_attempt());
             }
             if attempt > 1 {
@@ -719,7 +765,7 @@ async fn a_serialization_failure_after_a_miscount_is_retried() {
             let now = connection.now();
             let none = diesel::update(items::table).set(items::at.eq(now));
             let miscounted = none.execute_one(connection).await;
-            assert!(matches!(miscounted, Err(Error::RowCount { .. })), "{miscounted:?}");
+            assert!(matches!(miscounted, Err(database::Error::RowCount { .. })), "{miscounted:?}");
             let failed = fail(connection, SERIALIZATION_FAILURE).await;
             assert!(failed.as_ref().is_err_and(is_serialization_failure), "{failed:?}");
             Ok(())
@@ -740,14 +786,17 @@ async fn a_row_that_does_not_decode_leaves_the_transaction_alive() {
         .write(async |connection| {
             insert(connection, 1).await?;
             #[expect(clippy::disallowed_methods, reason = "one column, a NULL of type int")]
-            let null = diesel::dsl::sql::<Integer>("NULL::int");
+            let null = diesel::dsl::sql::<diesel::sql_types::Integer>("NULL::int");
             let undecodable = diesel::select(null).load_one::<i32>(connection).await;
             Ok(undecodable)
         })
         .await
         .unwrap();
 
-    let decode = matches!(undecodable, Err(Error::Query(DieselError::DeserializationError(_))));
+    let decode = matches!(
+        undecodable,
+        Err(database::Error::Query(diesel::result::Error::DeserializationError(_)))
+    );
     assert!(decode, "{undecodable:?}");
     assert_eq!(item_ids(&client).await.unwrap(), [1]);
 }
@@ -756,7 +805,7 @@ async fn a_row_that_does_not_decode_leaves_the_transaction_alive() {
 async fn a_refusal_after_a_row_that_does_not_decode_commits_nothing_and_fails() {
     let (test_database, client) = setup().await.unwrap();
     let database = database_of(&test_database, ONE).unwrap();
-    let attempts = AtomicU8::new(0);
+    let attempts = std::sync::atomic::AtomicU8::new(0);
 
     let written = database
         .write(async |connection| {
@@ -765,42 +814,52 @@ async fn a_refusal_after_a_row_that_does_not_decode_commits_nothing_and_fails() 
             let row = "CASE WHEN id = 1 THEN NULL ELSE fail_with('P0001') END";
             #[expect(clippy::disallowed_methods, reason = "one column, a CASE diesel can't write")]
             let rows = numbers::table
-                .select(diesel::dsl::sql::<Integer>(row))
+                .select(diesel::dsl::sql::<diesel::sql_types::Integer>(row))
                 .load_exact::<i32>(connection, 2);
             let rows = rows.await;
-            let decode = matches!(rows, Err(Error::Query(DieselError::DeserializationError(_))));
+            let decode = matches!(
+                rows,
+                Err(database::Error::Query(diesel::result::Error::DeserializationError(_)))
+            );
             assert!(decode, "{rows:?}");
             Ok(())
         })
         .await;
 
-    let aborted = matches!(written, Err(Error::Aborted(DatabaseErrorKind::Unknown)));
+    let aborted = matches!(
+        written,
+        Err(database::Error::Aborted(diesel::result::DatabaseErrorKind::Unknown))
+    );
     assert!(aborted, "{written:?}");
     assert_eq!(attempts.into_inner(), 1);
     assert_eq!(item_ids(&client).await.unwrap(), [0_i32; 0]);
 }
 
-async fn running_slowly(client: &Client, pid: i32) -> Result<(), tokio_postgres::Error> {
+async fn running_slowly(
+    client: &tokio_postgres::Client,
+    pid: i32,
+) -> Result<(), tokio_postgres::Error> {
     let running = "SELECT EXISTS (SELECT FROM pg_stat_activity
                      WHERE pid = $1 AND state = 'active' AND query LIKE '%slow_fail_with%')";
     while !client.query_one(running, &[&pid]).await?.get::<_, bool>(0) {
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
     Ok(())
 }
 
 async fn drop_a_slow_statement(
-    database: &Database,
-    client: &Client,
+    database: &database::Database,
+    client: &tokio_postgres::Client,
     sqlstate: Option<&'static str>,
-) -> Result<(), Error> {
+) -> Result<(), database::Error> {
     database
         .write(async |connection| {
             insert(connection, 1).await?;
             let pid: i32 = diesel::select(pg_backend_pid()).load_one(connection).await?;
             let slow = diesel::select(slow_fail_with(sqlstate)).load_one::<i32>(connection);
-            let failed =
-                |message: String| Error::Query(DieselError::QueryBuilderError(message.into()));
+            let failed = |message: String| {
+                database::Error::Query(diesel::result::Error::QueryBuilderError(message.into()))
+            };
             tokio::select! {
                 ran = slow => Err(failed(format!("ran to its end before it was dropped: {ran:?}"))),
                 running = running_slowly(client, pid) => {
@@ -818,7 +877,10 @@ async fn a_dropped_statement_that_the_server_refuses_commits_nothing_and_fails()
 
     let written = drop_a_slow_statement(&database, &client, Some(OTHER_FAILURE)).await;
 
-    let aborted = matches!(written, Err(Error::Aborted(DatabaseErrorKind::Unknown)));
+    let aborted = matches!(
+        written,
+        Err(database::Error::Aborted(diesel::result::DatabaseErrorKind::Unknown))
+    );
     assert!(aborted, "{written:?}");
     assert_eq!(item_ids(&client).await.unwrap(), [0_i32; 0]);
 }
@@ -836,7 +898,7 @@ async fn a_dropped_statement_that_the_server_takes_commits() {
 
 #[test]
 fn a_url_that_the_client_cannot_read_fails_the_build() {
-    let built = Database::build(
+    let built = database::Database::build(
         "postgres://postgres:hunter2@127.0.0.1:x/scaffold",
         ONE,
         CONNECTION_WAIT_MAX,
@@ -851,7 +913,7 @@ fn a_url_that_the_client_cannot_read_fails_the_build() {
 #[test]
 fn a_url_that_names_no_host_fails_the_build() {
     for url in ["", "dbname=scaffold password=hunter2", "postgres://,"] {
-        let built = Database::build(url, ONE, CONNECTION_WAIT_MAX);
+        let built = database::Database::build(url, ONE, CONNECTION_WAIT_MAX);
 
         let Err(error) = built else { panic!("{url:?} built") };
         let message = error.to_string();
@@ -863,7 +925,7 @@ fn a_url_that_names_no_host_fails_the_build() {
 fn a_url_that_requires_tls_fails_the_build() {
     for setting in ["sslmode", "channel_binding"] {
         let url = format!("postgres://postgres:hunter2@127.0.0.1:5432/scaffold?{setting}=require");
-        let built = Database::build(&url, ONE, CONNECTION_WAIT_MAX);
+        let built = database::Database::build(&url, ONE, CONNECTION_WAIT_MAX);
 
         let Err(error) = built else { panic!("{setting}=require built") };
         let message = error.to_string();
@@ -874,16 +936,17 @@ fn a_url_that_requires_tls_fails_the_build() {
 
 #[test]
 fn a_wait_timeout_of_zero_is_none() {
-    assert_eq!(WaitTimeout::new(Duration::ZERO), None);
-    let shortest = WaitTimeout::new(Duration::from_nanos(1)).map(WaitTimeout::get);
-    assert_eq!(shortest, Some(Duration::from_nanos(1)));
+    assert_eq!(database::WaitTimeout::new(std::time::Duration::ZERO), None);
+    let shortest = database::WaitTimeout::new(std::time::Duration::from_nanos(1))
+        .map(database::WaitTimeout::get);
+    assert_eq!(shortest, Some(std::time::Duration::from_nanos(1)));
 }
 
 #[tokio::test]
 async fn a_transaction_waits_for_a_connection_no_longer_than_the_timeout() {
     let (test_database, _client) = setup().await.unwrap();
-    let database = Database::build(test_database.url(), ONE, WAIT_SHORT).unwrap();
-    let (held, released) = (Notify::new(), Notify::new());
+    let database = database::Database::build(test_database.url(), ONE, WAIT_SHORT).unwrap();
+    let (held, released) = (tokio::sync::Notify::new(), tokio::sync::Notify::new());
 
     let first = database.read(async |_connection| {
         held.notify_one();
@@ -899,7 +962,12 @@ async fn a_transaction_waits_for_a_connection_no_longer_than_the_timeout() {
     let (first, second) = tokio::join!(first, second);
 
     first.unwrap();
-    let timed_out = matches!(second, Err(Error::Pool(PoolError::Timeout(TimeoutType::Wait))));
+    let timed_out = matches!(
+        second,
+        Err(database::Error::Pool(database::PoolError::Timeout(
+            deadpool::managed::TimeoutType::Wait
+        )))
+    );
     assert!(timed_out, "{second:?}");
 }
 
@@ -908,55 +976,74 @@ async fn a_server_that_never_answers_is_given_up_on_at_the_timeout() {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let url = format!("postgres://postgres@127.0.0.1:{port}/scaffold");
-    let database = Database::build(&url, ONE, WAIT_SHORT).unwrap();
+    let database = database::Database::build(&url, ONE, WAIT_SHORT).unwrap();
 
     let read = database.read(async |_connection| Ok(())).await;
 
-    let timed_out = matches!(read, Err(Error::Pool(PoolError::Timeout(TimeoutType::Create))));
+    let timed_out = matches!(
+        read,
+        Err(database::Error::Pool(database::PoolError::Timeout(
+            deadpool::managed::TimeoutType::Create
+        )))
+    );
     assert!(timed_out, "{read:?}");
     drop(listener);
 }
 
-const WAIT_PROXIED: WaitTimeout = WaitTimeout::new(Duration::from_secs(1)).unwrap();
+const WAIT_PROXIED: database::WaitTimeout =
+    database::WaitTimeout::new(std::time::Duration::from_secs(1)).unwrap();
 
 #[tokio::test]
 async fn a_server_that_never_answers_the_session_settings_is_given_up_on_at_the_timeout() {
     let (test_database, _client) = setup().await.unwrap();
-    let held = Arc::new(AtomicBool::new(false));
-    let url = holding_proxy(test_database.url(), "statement_timeout", Arc::clone(&held)).unwrap();
-    let database = Database::build(&url, ONE, WAIT_PROXIED).unwrap();
+    let held = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let url = holding_proxy(test_database.url(), "statement_timeout", std::sync::Arc::clone(&held))
+        .unwrap();
+    let database = database::Database::build(&url, ONE, WAIT_PROXIED).unwrap();
 
     let read = database.read(async |_connection| Ok(())).await;
 
-    let timed_out = matches!(read, Err(Error::Pool(PoolError::Timeout(TimeoutType::Create))));
+    let timed_out = matches!(
+        read,
+        Err(database::Error::Pool(database::PoolError::Timeout(
+            deadpool::managed::TimeoutType::Create
+        )))
+    );
     assert!(timed_out, "{read:?}");
-    assert!(held.load(Ordering::SeqCst), "the timeout came before the settings were sent");
+    assert!(
+        held.load(std::sync::atomic::Ordering::SeqCst),
+        "the timeout came before the settings were sent"
+    );
 }
 
-fn holding_proxy(url: &str, marker: &'static str, held: Arc<AtomicBool>) -> io::Result<String> {
-    let config: tokio_postgres::Config = url.parse().map_err(io::Error::other)?;
-    let (Some(user), Some(dbname), [Host::Unix(directory)], [port]) =
+fn holding_proxy(
+    url: &str,
+    marker: &'static str,
+    held: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> std::io::Result<String> {
+    let config: tokio_postgres::Config = url.parse().map_err(std::io::Error::other)?;
+    let (Some(user), Some(dbname), [tokio_postgres::config::Host::Unix(directory)], [port]) =
         (config.get_user(), config.get_dbname(), config.get_hosts(), config.get_ports())
     else {
-        return Err(io::Error::other(format!("not one socket: {url}")));
+        return Err(std::io::Error::other(format!("not one socket: {url}")));
     };
     let socket = directory.join(format!(".s.PGSQL.{port}"));
-    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
     let proxied = format!("postgres://{user}@127.0.0.1:{}/{dbname}", listener.local_addr()?.port());
     std::thread::spawn(move || pass_through(&listener, &socket, marker.as_bytes(), &held));
     Ok(proxied)
 }
 
 fn pass_through(
-    listener: &TcpListener,
-    socket: &Path,
+    listener: &std::net::TcpListener,
+    socket: &std::path::Path,
     marker: &[u8],
-    held: &AtomicBool,
-) -> io::Result<()> {
+    held: &std::sync::atomic::AtomicBool,
+) -> std::io::Result<()> {
     let (client, _) = listener.accept()?;
-    let server = UnixStream::connect(socket)?;
+    let server = std::os::unix::net::UnixStream::connect(socket)?;
     let (mut from_server, mut to_client) = (server.try_clone()?, client.try_clone()?);
-    std::thread::spawn(move || io::copy(&mut from_server, &mut to_client));
+    std::thread::spawn(move || std::io::copy(&mut from_server, &mut to_client));
 
     let (mut from_client, mut to_server) = (client, server);
     let mut sent = Vec::new();
@@ -968,9 +1055,9 @@ fn pass_through(
         }
         sent.extend_from_slice(&buffer[..read]);
         if sent.windows(marker.len()).any(|window| window == marker) {
-            held.store(true, Ordering::SeqCst);
+            held.store(true, std::sync::atomic::Ordering::SeqCst);
         }
-        if !held.load(Ordering::SeqCst) {
+        if !held.load(std::sync::atomic::Ordering::SeqCst) {
             to_server.write_all(&buffer[..read])?;
         }
     }
@@ -980,8 +1067,8 @@ fn pass_through(
 async fn a_connection_that_dies_in_a_transaction_is_not_retried_on() {
     let (test_database, client) = setup().await.unwrap();
     let database = database_of(&test_database, ONE).unwrap();
-    let attempts = AtomicU8::new(0);
-    let killed = Mutex::new(Vec::new());
+    let attempts = std::sync::atomic::AtomicU8::new(0);
+    let killed = std::sync::Mutex::new(Vec::new());
 
     let written = database
         .write(async |connection| {
@@ -1017,7 +1104,7 @@ async fn a_commit_that_the_server_refuses_fails_with_the_refusal() {
         .await
         .unwrap();
     let database = database_of(&test_database, ONE).unwrap();
-    let attempts = AtomicU8::new(0);
+    let attempts = std::sync::atomic::AtomicU8::new(0);
 
     let written = database
         .write(async |connection| {
@@ -1029,7 +1116,10 @@ async fn a_commit_that_the_server_refuses_fails_with_the_refusal() {
 
     let refused = matches!(
         written,
-        Err(Error::Query(DieselError::DatabaseError(DatabaseErrorKind::UniqueViolation, _)))
+        Err(database::Error::Query(diesel::result::Error::DatabaseError(
+            diesel::result::DatabaseErrorKind::UniqueViolation,
+            _
+        )))
     );
     assert!(refused, "{written:?}");
     assert_eq!(attempts.into_inner(), 1);
@@ -1053,7 +1143,7 @@ async fn a_commit_that_ends_with_no_refusal_is_unknown_and_not_retried() {
         .await
         .unwrap();
     let database = database_of(&test_database, ONE).unwrap();
-    let attempts = AtomicU8::new(0);
+    let attempts = std::sync::atomic::AtomicU8::new(0);
 
     let written = database
         .write(async |connection| {
@@ -1062,28 +1152,31 @@ async fn a_commit_that_ends_with_no_refusal_is_unknown_and_not_retried() {
         })
         .await;
 
-    assert!(matches!(written, Err(Error::CommitUnknown(_))), "{written:?}");
+    assert!(matches!(written, Err(database::Error::CommitUnknown(_))), "{written:?}");
     assert_eq!(attempts.into_inner(), 1);
 }
 
 #[tokio::test]
 async fn each_attempt_is_a_span_and_the_retries_and_the_pool_are_counted() {
-    let metrics = InMemoryMetricExporter::default();
-    let meters = SdkMeterProvider::builder()
-        .with_reader(PeriodicReader::builder(metrics.clone()).build())
+    let metrics = opentelemetry_sdk::metrics::InMemoryMetricExporter::default();
+    let meters = opentelemetry_sdk::metrics::SdkMeterProvider::builder()
+        .with_reader(opentelemetry_sdk::metrics::PeriodicReader::builder(metrics.clone()).build())
         .build();
     opentelemetry::global::set_meter_provider(meters.clone());
-    let spans = InMemorySpanExporter::default();
-    let traces = SdkTracerProvider::builder().with_simple_exporter(spans.clone()).build();
+    let spans = opentelemetry_sdk::trace::InMemorySpanExporter::default();
+    let traces = opentelemetry_sdk::trace::SdkTracerProvider::builder()
+        .with_simple_exporter(spans.clone())
+        .build();
     let layer = tracing_opentelemetry::layer().with_tracer(traces.tracer("test"));
     let _subscriber = tracing::subscriber::set_default(tracing_subscriber::registry().with(layer));
 
     let (test_database, _client) = setup().await.unwrap();
     let database = database_of(&test_database, ONE).unwrap();
-    let (reads, writes) = (AtomicU8::new(0), AtomicU8::new(0));
+    let (reads, writes) =
+        (std::sync::atomic::AtomicU8::new(0), std::sync::atomic::AtomicU8::new(0));
     let written = database
         .write(async |connection| {
-            if next(&writes) < ATTEMPTS_MAX {
+            if next(&writes) < database::ATTEMPTS_MAX {
                 fail(connection, SERIALIZATION_FAILURE).await?;
             }
             Ok(())
@@ -1092,7 +1185,7 @@ async fn each_attempt_is_a_span_and_the_retries_and_the_pool_are_counted() {
     written.unwrap();
     let read = database
         .read(async |connection| {
-            if next(&reads) > ATTEMPTS_MAX {
+            if next(&reads) > database::ATTEMPTS_MAX {
                 return Err(past_the_last_attempt());
             }
             fail(connection, SERIALIZATION_FAILURE).await
@@ -1102,14 +1195,19 @@ async fn each_attempt_is_a_span_and_the_retries_and_the_pool_are_counted() {
 
     meters.force_flush().unwrap();
     let exported = metrics.get_finished_metrics().unwrap();
-    let counted = |metrics: &[ResourceMetrics], name: &str| {
+    let counted = |metrics: &[opentelemetry_sdk::metrics::data::ResourceMetrics], name: &str| {
         let mut counted = Vec::new();
         let last = metrics.last().unwrap();
-        for metric in last.scope_metrics().flat_map(ScopeMetrics::metrics) {
+        for metric in
+            last.scope_metrics().flat_map(opentelemetry_sdk::metrics::data::ScopeMetrics::metrics)
+        {
             if metric.name() != name {
                 continue;
             }
-            let AggregatedMetrics::U64(MetricData::Sum(sum)) = metric.data() else {
+            let opentelemetry_sdk::metrics::data::AggregatedMetrics::U64(
+                opentelemetry_sdk::metrics::data::MetricData::Sum(sum),
+            ) = metric.data()
+            else {
                 panic!("{name}");
             };
             for point in sum.data_points() {
@@ -1128,10 +1226,14 @@ async fn each_attempt_is_a_span_and_the_retries_and_the_pool_are_counted() {
     assert_eq!(exhausted, [("read".to_owned(), 1)]);
 
     let last = exported.last().unwrap();
-    let all: Vec<_> = last.scope_metrics().flat_map(ScopeMetrics::metrics).collect();
+    let all: Vec<_> = last
+        .scope_metrics()
+        .flat_map(opentelemetry_sdk::metrics::data::ScopeMetrics::metrics)
+        .collect();
     let named = |name: &str| *all.iter().find(|metric| metric.name() == name).unwrap();
-    let AggregatedMetrics::F64(MetricData::Histogram(waits)) =
-        named("db.client.connection.wait_time").data()
+    let opentelemetry_sdk::metrics::data::AggregatedMetrics::F64(
+        opentelemetry_sdk::metrics::data::MetricData::Histogram(waits),
+    ) = named("db.client.connection.wait_time").data()
     else {
         panic!("db.client.connection.wait_time");
     };
@@ -1142,8 +1244,9 @@ async fn each_attempt_is_a_span_and_the_retries_and_the_pool_are_counted() {
         .attributes()
         .find(|key_value| key_value.key.as_str() == "db.client.connection.pool.name");
     assert!(pool.is_some_and(|pool| !pool.value.as_str().is_empty()), "{pool:?}");
-    let AggregatedMetrics::I64(MetricData::Sum(connections)) =
-        named("db.client.connection.count").data()
+    let opentelemetry_sdk::metrics::data::AggregatedMetrics::I64(
+        opentelemetry_sdk::metrics::data::MetricData::Sum(connections),
+    ) = named("db.client.connection.count").data()
     else {
         panic!("db.client.connection.count");
     };
@@ -1205,9 +1308,9 @@ async fn a_closed_pool_ends_its_connections_and_takes_no_more() {
     assert!(client.query_one(alive, &[&pid]).await.unwrap().get::<_, bool>(0));
 
     database.clone().close();
-    let ended = tokio::time::timeout(Duration::from_secs(10), async {
+    let ended = tokio::time::timeout(std::time::Duration::from_secs(10), async {
         while client.query_one(alive, &[&pid]).await.unwrap().get::<_, bool>(0) {
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
     });
     ended.await.unwrap();
@@ -1215,5 +1318,8 @@ async fn a_closed_pool_ends_its_connections_and_takes_no_more() {
     let read = database
         .read(async |connection| diesel::select(pg_backend_pid()).load_one(connection).await)
         .await;
-    assert!(matches!(read, Err::<i32, _>(Error::Pool(PoolError::Closed))), "{read:?}");
+    assert!(
+        matches!(read, Err::<i32, _>(database::Error::Pool(database::PoolError::Closed))),
+        "{read:?}"
+    );
 }

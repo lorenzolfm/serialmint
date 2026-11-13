@@ -1,20 +1,10 @@
-use std::{fmt, marker::PhantomData, ops::Deref};
-
-use diesel::{
-    deserialize::{self, FromSql, FromSqlRow},
-    expression::AsExpression,
-    pg::{Pg, PgValue},
-    serialize::{self, Output, ToSql},
-    sql_types::Binary,
-};
-
-use crate::schema::sql_types;
-
-#[derive(Debug, Clone, PartialEq, AsExpression, FromSqlRow)]
-#[diesel(sql_type = sql_types::NonEmptyBytea)]
+#[derive(
+    Debug, Clone, PartialEq, diesel::expression::AsExpression, diesel::deserialize::FromSqlRow,
+)]
+#[diesel(sql_type = crate::schema::sql_types::NonEmptyBytea)]
 pub struct NonEmptyBytea(Vec<u8>);
 
-impl Deref for NonEmptyBytea {
+impl std::ops::Deref for NonEmptyBytea {
     type Target = [u8];
 
     fn deref(&self) -> &Self::Target {
@@ -32,8 +22,8 @@ impl NonEmptyBytea {
 #[derive(Debug, PartialEq)]
 pub struct NonEmptyByteaError;
 
-impl fmt::Display for NonEmptyByteaError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl std::fmt::Display for NonEmptyByteaError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str("is empty")
     }
 }
@@ -51,33 +41,46 @@ impl TryFrom<Vec<u8>> for NonEmptyBytea {
     }
 }
 
-impl ToSql<sql_types::NonEmptyBytea, Pg> for NonEmptyBytea {
-    fn to_sql<'bytes>(&'bytes self, out: &mut Output<'bytes, '_, Pg>) -> serialize::Result {
-        ToSql::<Binary, Pg>::to_sql(self.0.as_slice(), &mut out.reborrow())
+impl diesel::serialize::ToSql<crate::schema::sql_types::NonEmptyBytea, diesel::pg::Pg>
+    for NonEmptyBytea
+{
+    fn to_sql<'bytes>(
+        &'bytes self,
+        out: &mut diesel::serialize::Output<'bytes, '_, diesel::pg::Pg>,
+    ) -> diesel::serialize::Result {
+        diesel::serialize::ToSql::<diesel::sql_types::Binary, diesel::pg::Pg>::to_sql(
+            self.0.as_slice(),
+            &mut out.reborrow(),
+        )
     }
 }
 
-impl FromSql<sql_types::NonEmptyBytea, Pg> for NonEmptyBytea {
-    fn from_sql(bytes: PgValue<'_>) -> deserialize::Result<Self> {
-        let bytes: Vec<u8> = FromSql::<Binary, Pg>::from_sql(bytes)?;
+impl diesel::deserialize::FromSql<crate::schema::sql_types::NonEmptyBytea, diesel::pg::Pg>
+    for NonEmptyBytea
+{
+    fn from_sql(bytes: diesel::pg::PgValue<'_>) -> diesel::deserialize::Result<Self> {
+        let bytes: Vec<u8> = diesel::deserialize::FromSql::<
+            diesel::sql_types::Binary,
+            diesel::pg::Pg,
+        >::from_sql(bytes)?;
         Self::try_from(bytes).map_err(|error| format!("a non_empty_bytea that {error}").into())
     }
 }
 
-#[derive(AsExpression, FromSqlRow)]
-#[diesel(sql_type = sql_types::SealedSensitive)]
-#[diesel(sql_type = sql_types::SealedRegular)]
-pub struct SealedBytea<C: seal::Class>(Vec<u8>, PhantomData<fn() -> C>);
+#[derive(diesel::expression::AsExpression, diesel::deserialize::FromSqlRow)]
+#[diesel(sql_type = crate::schema::sql_types::SealedSensitive)]
+#[diesel(sql_type = crate::schema::sql_types::SealedRegular)]
+pub struct SealedBytea<C: seal::Class>(Vec<u8>, std::marker::PhantomData<fn() -> C>);
 
-impl<C: seal::Class> fmt::Debug for SealedBytea<C> {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl<C: seal::Class> std::fmt::Debug for SealedBytea<C> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.debug_tuple("SealedBytea").field(&C::ID).field(&self.0).finish()
     }
 }
 
 impl<C: seal::Class> Clone for SealedBytea<C> {
     fn clone(&self) -> Self {
-        Self(self.0.clone(), PhantomData)
+        Self(self.0.clone(), std::marker::PhantomData)
     }
 }
 
@@ -87,7 +90,7 @@ impl<C: seal::Class> PartialEq for SealedBytea<C> {
     }
 }
 
-impl<C: seal::Class> Deref for SealedBytea<C> {
+impl<C: seal::Class> std::ops::Deref for SealedBytea<C> {
     type Target = [u8];
 
     fn deref(&self) -> &Self::Target {
@@ -124,8 +127,8 @@ pub enum SealedByteaError {
     OtherClass { found: u16, expected: seal::KeyId },
 }
 
-impl fmt::Display for SealedByteaError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl std::fmt::Display for SealedByteaError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::TooShort(bytes) => write!(
                 formatter,
@@ -147,7 +150,7 @@ impl<C: seal::Class> TryFrom<Vec<u8>> for SealedBytea<C> {
 
     fn try_from(bytes: Vec<u8>) -> Result<Self, Self::Error> {
         Self::rule(&bytes)?;
-        Ok(Self(bytes, PhantomData))
+        Ok(Self(bytes, std::marker::PhantomData))
     }
 }
 
@@ -155,7 +158,7 @@ impl<C: seal::Class> From<&seal::Ciphertext<C>> for SealedBytea<C> {
     fn from(ciphertext: &seal::Ciphertext<C>) -> Self {
         let bytes = ciphertext.as_bytes();
         assert_eq!(Self::rule(bytes), Ok(()), "{} bytes", bytes.len());
-        Self(bytes.to_vec(), PhantomData)
+        Self(bytes.to_vec(), std::marker::PhantomData)
     }
 }
 
@@ -171,18 +174,24 @@ where
 macro_rules! sealed_columns {
     ($($class:ty: $sql:ty, $domain:literal;)+) => {
         $(
-            impl ToSql<$sql, Pg> for SealedBytea<$class> {
+            impl diesel::serialize::ToSql<$sql, diesel::pg::Pg> for SealedBytea<$class> {
                 fn to_sql<'bytes>(
                     &'bytes self,
-                    out: &mut Output<'bytes, '_, Pg>,
-                ) -> serialize::Result {
-                    ToSql::<Binary, Pg>::to_sql(self.0.as_slice(), &mut out.reborrow())
+                    out: &mut diesel::serialize::Output<'bytes, '_, diesel::pg::Pg>,
+                ) -> diesel::serialize::Result {
+                    diesel::serialize::ToSql::<diesel::sql_types::Binary, diesel::pg::Pg>::to_sql(
+                        self.0.as_slice(),
+                        &mut out.reborrow(),
+                    )
                 }
             }
 
-            impl FromSql<$sql, Pg> for SealedBytea<$class> {
-                fn from_sql(bytes: PgValue<'_>) -> deserialize::Result<Self> {
-                    let bytes: Vec<u8> = FromSql::<Binary, Pg>::from_sql(bytes)?;
+            impl diesel::deserialize::FromSql<$sql, diesel::pg::Pg> for SealedBytea<$class> {
+                fn from_sql(bytes: diesel::pg::PgValue<'_>) -> diesel::deserialize::Result<Self> {
+                    let bytes: Vec<u8> = diesel::deserialize::FromSql::<
+                        diesel::sql_types::Binary,
+                        diesel::pg::Pg,
+                    >::from_sql(bytes)?;
                     Self::try_from(bytes)
                         .map_err(|error| format!(concat!("a ", $domain, " that {}"), error).into())
                 }
@@ -192,15 +201,17 @@ macro_rules! sealed_columns {
 }
 
 sealed_columns! {
-    seal::Sensitive: sql_types::SealedSensitive, "sealed_sensitive";
-    seal::Regular: sql_types::SealedRegular, "sealed_regular";
+    seal::Sensitive: crate::schema::sql_types::SealedSensitive, "sealed_sensitive";
+    seal::Regular: crate::schema::sql_types::SealedRegular, "sealed_regular";
 }
 
-#[derive(Debug, Clone, PartialEq, AsExpression, FromSqlRow)]
-#[diesel(sql_type = sql_types::BlindIndex)]
+#[derive(
+    Debug, Clone, PartialEq, diesel::expression::AsExpression, diesel::deserialize::FromSqlRow,
+)]
+#[diesel(sql_type = crate::schema::sql_types::BlindIndex)]
 pub struct BlindIndex([u8; blind_index::TAG_BYTES]);
 
-impl Deref for BlindIndex {
+impl std::ops::Deref for BlindIndex {
     type Target = [u8];
 
     fn deref(&self) -> &Self::Target {
@@ -211,8 +222,8 @@ impl Deref for BlindIndex {
 #[derive(Debug, PartialEq)]
 pub struct BlindIndexError(pub usize);
 
-impl fmt::Display for BlindIndexError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl std::fmt::Display for BlindIndexError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let Self(bytes) = self;
         write!(formatter, "is {bytes} bytes, where a tag is {}", blind_index::TAG_BYTES)
     }
@@ -235,37 +246,52 @@ impl<T: blind_index::Tag> From<&T> for BlindIndex {
     }
 }
 
-impl ToSql<sql_types::BlindIndex, Pg> for BlindIndex {
-    fn to_sql<'bytes>(&'bytes self, out: &mut Output<'bytes, '_, Pg>) -> serialize::Result {
-        ToSql::<Binary, Pg>::to_sql(self.0.as_slice(), &mut out.reborrow())
+impl diesel::serialize::ToSql<crate::schema::sql_types::BlindIndex, diesel::pg::Pg> for BlindIndex {
+    fn to_sql<'bytes>(
+        &'bytes self,
+        out: &mut diesel::serialize::Output<'bytes, '_, diesel::pg::Pg>,
+    ) -> diesel::serialize::Result {
+        diesel::serialize::ToSql::<diesel::sql_types::Binary, diesel::pg::Pg>::to_sql(
+            self.0.as_slice(),
+            &mut out.reborrow(),
+        )
     }
 }
 
-impl FromSql<sql_types::BlindIndex, Pg> for BlindIndex {
-    fn from_sql(bytes: PgValue<'_>) -> deserialize::Result<Self> {
-        let bytes: Vec<u8> = FromSql::<Binary, Pg>::from_sql(bytes)?;
+impl diesel::deserialize::FromSql<crate::schema::sql_types::BlindIndex, diesel::pg::Pg>
+    for BlindIndex
+{
+    fn from_sql(bytes: diesel::pg::PgValue<'_>) -> diesel::deserialize::Result<Self> {
+        let bytes: Vec<u8> = diesel::deserialize::FromSql::<
+            diesel::sql_types::Binary,
+            diesel::pg::Pg,
+        >::from_sql(bytes)?;
         Self::try_from(bytes).map_err(|error| format!("a blind_index that {error}").into())
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-
+    use blind_index::Tag as _;
+    use seal::Open as _;
+    use seal::Seal as _;
     #[test]
     fn takes_any_bytes_but_none() {
         for bytes in [&[0][..], &[1], &[0, 0], &[0xff, 0, 0x7f]] {
-            let taken = NonEmptyBytea::try_from(bytes.to_vec()).unwrap();
+            let taken = crate::types::bytea::NonEmptyBytea::try_from(bytes.to_vec()).unwrap();
 
             assert_eq!(&*taken, bytes);
             assert_eq!(taken.into_vec(), bytes);
         }
-        assert_eq!(NonEmptyBytea::try_from(Vec::new()), Err(NonEmptyByteaError));
+        assert_eq!(
+            crate::types::bytea::NonEmptyBytea::try_from(Vec::new()),
+            Err(crate::types::bytea::NonEmptyByteaError)
+        );
     }
 
     #[test]
     fn takes_more_than_an_id_a_nonce_and_a_tag_with_its_class_id_first() {
-        type Sealed = SealedBytea<seal::Sensitive>;
+        type Sealed = crate::types::bytea::SealedBytea<seal::Sensitive>;
 
         let least = seal::OVERHEAD_BYTES + 1;
         let of = |id: [u8; 2], length: usize| [&id[..], &vec![0xff; length - 2]].concat();
@@ -276,35 +302,49 @@ mod tests {
             assert_eq!(taken.into_vec(), bytes);
         }
         let short = Sealed::try_from(of([0, 1], least - 1));
-        assert_eq!(short, Err(SealedByteaError::TooShort(least - 1)));
-        assert_eq!(Sealed::try_from(Vec::new()), Err(SealedByteaError::TooShort(0)));
+        assert_eq!(short, Err(crate::types::bytea::SealedByteaError::TooShort(least - 1)));
+        assert_eq!(
+            Sealed::try_from(Vec::new()),
+            Err(crate::types::bytea::SealedByteaError::TooShort(0))
+        );
         let text = Sealed::try_from(vec![b'1'; least]);
-        assert_eq!(text, Err(SealedByteaError::NoKeyId));
+        assert_eq!(text, Err(crate::types::bytea::SealedByteaError::NoKeyId));
         for (id, found) in [([0, 2], 2), ([0, 0], 0), ([0, 0xff], 0xff)] {
             let refused = Sealed::try_from(of(id, least));
-            let other = SealedByteaError::OtherClass { found, expected: seal::KeyId::Sensitive };
+            let other = crate::types::bytea::SealedByteaError::OtherClass {
+                found,
+                expected: seal::KeyId::Sensitive,
+            };
             assert_eq!(refused, Err(other), "{id:?}");
         }
-        let regular = SealedBytea::<seal::Regular>::try_from(of([0, 1], least)).unwrap_err();
+        let regular =
+            crate::types::bytea::SealedBytea::<seal::Regular>::try_from(of([0, 1], least))
+                .unwrap_err();
         assert_eq!(
             regular,
-            SealedByteaError::OtherClass { found: 1, expected: seal::KeyId::Regular }
+            crate::types::bytea::SealedByteaError::OtherClass {
+                found: 1,
+                expected: seal::KeyId::Regular
+            }
         );
         assert_eq!(regular.to_string(), "is of key id 1, where its class is Regular");
     }
 
     #[test]
     fn takes_a_ciphertext_of_each_class_as_it_is_and_opens_as_it() {
-        use seal::{Ciphertext, Open, Regular, Seal, Sensitive};
-
         let cipher = seal::testing::cipher();
-        let (sensitive, regular): (Ciphertext<Sensitive>, Ciphertext<Regular>) =
-            cipher.seal(&("a", "b")).unwrap();
-        let stored = (SealedBytea::from(&sensitive), SealedBytea::from(&regular));
+        let (sensitive, regular): (
+            seal::Ciphertext<seal::Sensitive>,
+            seal::Ciphertext<seal::Regular>,
+        ) = cipher.seal(&("a", "b")).unwrap();
+        let stored = (
+            crate::types::bytea::SealedBytea::from(&sensitive),
+            crate::types::bytea::SealedBytea::from(&regular),
+        );
         assert_eq!((&*stored.0, &*stored.1), (sensitive.as_bytes(), regular.as_bytes()));
         assert_eq!(stored.clone(), stored);
-        let again: Ciphertext<Sensitive> = cipher.seal("a").unwrap();
-        assert_ne!(SealedBytea::from(&again), stored.0);
+        let again: seal::Ciphertext<seal::Sensitive> = cipher.seal("a").unwrap();
+        assert_ne!(crate::types::bytea::SealedBytea::from(&again), stored.0);
         let debugged = format!("SealedBytea(Sensitive, {:?})", sensitive.as_bytes());
         assert_eq!(format!("{:?}", stored.0), debugged);
         let opened: (String, String) = cipher.open(&stored).unwrap();
@@ -314,12 +354,15 @@ mod tests {
     #[test]
     fn takes_32_bytes_and_no_other_count() {
         for bytes in [vec![0; 32], (0..32).collect()] {
-            assert_eq!(&*BlindIndex::try_from(bytes.clone()).unwrap(), bytes.as_slice());
+            assert_eq!(
+                &*crate::types::bytea::BlindIndex::try_from(bytes.clone()).unwrap(),
+                bytes.as_slice()
+            );
         }
         for count in [0, 1, 31, 33, 64] {
             assert_eq!(
-                BlindIndex::try_from(vec![0; count]),
-                Err(BlindIndexError(count)),
+                crate::types::bytea::BlindIndex::try_from(vec![0; count]),
+                Err(crate::types::bytea::BlindIndexError(count)),
                 "{count}"
             );
         }
@@ -327,9 +370,10 @@ mod tests {
 
     #[test]
     fn takes_a_tag_as_it_is() {
-        use blind_index::{SampleSecretLowerBlindIndex, Tag};
-
-        let tag = SampleSecretLowerBlindIndex::generate(&blind_index::testing::indexes(), "a");
-        assert_eq!(&*BlindIndex::from(&tag), tag.as_bytes());
+        let tag = blind_index::SampleSecretLowerBlindIndex::generate(
+            &blind_index::testing::indexes(),
+            "a",
+        );
+        assert_eq!(&*crate::types::bytea::BlindIndex::from(&tag), tag.as_bytes());
     }
 }

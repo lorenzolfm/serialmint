@@ -1,9 +1,3 @@
-use std::str::FromStr;
-
-use zeroize::{ZeroizeOnDrop, Zeroizing};
-
-use crate::wipes;
-
 pub(crate) const KEY_BYTES: usize = 32;
 pub(crate) const ID_BYTES: usize = 2;
 
@@ -63,20 +57,20 @@ impl Class for Regular {
 mod sealed {
     pub trait Sealed {}
 
-    impl Sealed for super::Sensitive {}
-    impl Sealed for super::Regular {}
+    impl Sealed for crate::key::Sensitive {}
+    impl Sealed for crate::key::Regular {}
 }
 
-pub struct Key(pub(crate) Box<Zeroizing<[u8; KEY_BYTES]>>);
+pub struct Key(pub(crate) Box<zeroize::Zeroizing<[u8; KEY_BYTES]>>);
 
-impl ZeroizeOnDrop for Key {}
+impl zeroize::ZeroizeOnDrop for Key {}
 
-const _: fn(&Key) = |key| wipes(&*key.0);
+const _: fn(&Key) = |key| crate::wipes(&*key.0);
 const _: () = assert!(size_of::<Key>() == size_of::<usize>());
 
 pub type KeyError = keytext::KeyError<KEY_BYTES>;
 
-impl FromStr for Key {
+impl std::str::FromStr for Key {
     type Err = KeyError;
 
     fn from_str(text: &str) -> Result<Self, Self::Err> {
@@ -91,23 +85,30 @@ pub struct Keys {
 
 #[cfg(test)]
 mod tests {
-    use super::KeyId::{self, Regular, Sensitive};
-
     #[test]
     fn a_class_is_listed_where_the_list_holds_it() {
-        let held: [(KeyId, &[KeyId]); 3] = [
-            (Sensitive, &[Sensitive, Regular]),
-            (Regular, &[Sensitive, Regular]),
-            (Regular, &[Regular]),
+        let held: [(crate::key::KeyId, &[crate::key::KeyId]); 3] = [
+            (
+                crate::key::KeyId::Sensitive,
+                &[crate::key::KeyId::Sensitive, crate::key::KeyId::Regular],
+            ),
+            (
+                crate::key::KeyId::Regular,
+                &[crate::key::KeyId::Sensitive, crate::key::KeyId::Regular],
+            ),
+            (crate::key::KeyId::Regular, &[crate::key::KeyId::Regular]),
         ];
         for (id, ids) in held {
             assert!(id.listed_in(ids), "{id:?} in {ids:?}");
         }
-        let missing: [(KeyId, &[KeyId]); 3] =
-            [(Sensitive, &[]), (Sensitive, &[Regular]), (Regular, &[Sensitive])];
+        let missing: [(crate::key::KeyId, &[crate::key::KeyId]); 3] = [
+            (crate::key::KeyId::Sensitive, &[]),
+            (crate::key::KeyId::Sensitive, &[crate::key::KeyId::Regular]),
+            (crate::key::KeyId::Regular, &[crate::key::KeyId::Sensitive]),
+        ];
         for (id, ids) in missing {
             assert!(!id.listed_in(ids), "{id:?} in {ids:?}");
         }
-        assert!(KeyId::ALL.into_iter().all(|id| id.listed_in(&KeyId::ALL)));
+        assert!(crate::key::KeyId::ALL.into_iter().all(|id| id.listed_in(&crate::key::KeyId::ALL)));
     }
 }

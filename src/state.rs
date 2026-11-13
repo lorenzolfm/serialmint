@@ -1,14 +1,7 @@
-use std::sync::Arc;
-
-use blind_index::Indexes;
-use database::Database;
-use scaffold::{features::samples::Archival, watch::Hub};
-use seal::Cipher;
-
 #[derive(Clone)]
 pub(crate) struct AppState {
-    pub(crate) database: Database,
-    pub(crate) cipher: Arc<Cipher>,
-    pub(crate) indexes: Arc<Indexes>,
-    pub(crate) sample_watch: Hub<Archival>,
+    pub(crate) database: database::Database,
+    pub(crate) cipher: std::sync::Arc<seal::Cipher>,
+    pub(crate) indexes: std::sync::Arc<blind_index::Indexes>,
+    pub(crate) sample_watch: scaffold::watch::Hub<scaffold::features::samples::Archival>,
 }

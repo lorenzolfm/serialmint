@@ -1,25 +1,10 @@
-use std::time::Duration;
-
-use database::{
-    Database,
-    lock::{Held, Lock},
-};
-use scaffold::{
-    features::samples,
-    outbox::{self, Address},
-};
-use stop::{Draining, Stop, Tasks};
-use tokio::time::{Instant, sleep};
-
-use crate::shutdown::LEADER_WAIT;
-
-const RETRY_AFTER: Duration = Duration::from_secs(5);
+const RETRY_AFTER: std::time::Duration = std::time::Duration::from_secs(5);
 
 pub(crate) async fn lead(
-    database: Database,
-    outbox_addresses: Vec<Address>,
-    draining: Draining,
-    stop: Stop,
+    database: database::Database,
+    outbox_addresses: Vec<scaffold::outbox::Address>,
+    draining: stop::Draining,
+    stop: stop::Stop,
 ) -> Result<(), stop::Error> {
     let Some(mut held) = wait(&database, &draining).await else {
         stop.closed().await;
@@ -27,14 +12,14 @@ pub(crate) async fn lead(
     };
     tracing::info!("leading");
 
-    let mut tasks = Tasks::new();
+    let mut tasks = stop::Tasks::new();
     let samples_database = database.clone();
     tasks.spawn("samples gauge", |stop| async move {
-        samples::gauge(samples_database, stop).await;
+        scaffold::features::samples::gauge(samples_database, stop).await;
         Ok(())
     });
     tasks.spawn("outbox gauge", |stop| async move {
-        outbox::gauge(database, outbox_addresses, stop).await;
+        scaffold::outbox::gauge(database, outbox_addresses, stop).await;
         Ok(())
     });
     let cut_short = tokio::select! {
@@ -42,7 +27,8 @@ pub(crate) async fn lead(
         failure = tasks.failure() => Some(failure.to_string()),
         lost = held.lost() => Some(lost.to_string()),
     };
-    let waited = tasks.stop().wait(Instant::now() + LEADER_WAIT).await;
+    let waited =
+        tasks.stop().wait(tokio::time::Instant::now() + crate::shutdown::LEADER_WAIT).await;
     let failures: Vec<String> = match waited {
         Ok(()) => {
             tracing::info!("the leader's tasks stopped, so its lock goes");
@@ -59,12 +45,15 @@ pub(crate) async fn lead(
     if errors.is_empty() { Ok(()) } else { Err(errors.join("; ").into()) }
 }
 
-async fn wait(database: &Database, draining: &Draining) -> Option<Held> {
+async fn wait(
+    database: &database::Database,
+    draining: &stop::Draining,
+) -> Option<database::lock::Held> {
     loop {
         let acquired = tokio::select! {
             biased;
             () = draining.begun() => return None,
-            acquired = database.acquire(Lock::Leader) => acquired,
+            acquired = database.acquire(database::lock::Lock::Leader) => acquired,
         };
         match acquired {
             Ok(held) => return Some(held),
@@ -76,7 +65,7 @@ async fn wait(database: &Database, draining: &Draining) -> Option<Held> {
         tokio::select! {
             biased;
             () = draining.begun() => return None,
-            () = sleep(RETRY_AFTER) => {},
+            () = tokio::time::sleep(RETRY_AFTER) => {},
         }
     }
 }

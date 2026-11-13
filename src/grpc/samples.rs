@@ -1,162 +1,170 @@
-use database::{
-    Page,
-    queries::samples::NewSample,
-    types::{NonEmptyText, Uuidv7},
-};
-use scaffold::{
-    features::{
-        self,
-        samples::{ArchiveOutcome, CreateOutcome, PageSize, Sample},
-    },
-    watch::Opened,
-};
-use time::OffsetDateTime;
-use tonic::{Request, Response, Status, codegen::BoxStream};
-
-use crate::{
-    failure::{self, SampleFailure, SampleRefusal},
-    grpc,
-    parse::parse,
-    proto::{
-        self,
-        samples_service_server::{SamplesService, SamplesServiceServer},
-    },
-    state::AppState,
-};
-
 pub(super) struct Samples {
-    state: AppState,
+    state: crate::state::AppState,
 }
 
-pub(super) fn server(state: AppState) -> SamplesServiceServer<Samples> {
-    SamplesServiceServer::new(Samples { state })
+pub(super) fn server(
+    state: crate::state::AppState,
+) -> crate::proto::samples_service_server::SamplesServiceServer<Samples> {
+    crate::proto::samples_service_server::SamplesServiceServer::new(Samples { state })
 }
 
-impl From<SampleRefusal> for Status {
-    fn from(refusal: SampleRefusal) -> Self {
+impl From<crate::failure::SampleRefusal> for tonic::Status {
+    fn from(refusal: crate::failure::SampleRefusal) -> Self {
         let message = refusal.message();
         match refusal {
-            SampleRefusal::NotFound => Self::not_found(message),
-            SampleRefusal::ArchivedAlready => Self::failed_precondition(message),
-            SampleRefusal::SecretTaken => Self::already_exists(message),
+            crate::failure::SampleRefusal::NotFound => Self::not_found(message),
+            crate::failure::SampleRefusal::ArchivedAlready => Self::failed_precondition(message),
+            crate::failure::SampleRefusal::SecretTaken => Self::already_exists(message),
         }
     }
 }
 
-fn failure_status(error: &features::samples::Error) -> Status {
-    match SampleFailure::of(error) {
-        SampleFailure::Database(error) => grpc::database_status(error),
-        SampleFailure::Internal => {
+fn failure_status(error: &scaffold::features::samples::Error) -> tonic::Status {
+    match crate::failure::SampleFailure::of(error) {
+        crate::failure::SampleFailure::Database(error) => crate::grpc::database_status(error),
+        crate::failure::SampleFailure::Internal => {
             tracing::error!(%error, "a sample failed");
-            Status::internal(failure::INTERNAL)
+            tonic::Status::internal(crate::failure::INTERNAL)
         },
     }
 }
 
 #[tonic::async_trait]
-impl SamplesService for Samples {
+impl crate::proto::samples_service_server::SamplesService for Samples {
     async fn create_sample(
         &self,
-        request: Request<proto::CreateSampleRequest>,
-    ) -> Result<Response<proto::CreateSampleResponse>, Status> {
+        request: tonic::Request<crate::proto::CreateSampleRequest>,
+    ) -> Result<tonic::Response<crate::proto::CreateSampleResponse>, tonic::Status> {
         let (sample, secret, note) = parse_request(request.into_inner())?;
 
         let (cipher, indexes) = (self.state.cipher.as_ref(), self.state.indexes.as_ref());
-        let created =
-            features::samples::create(&self.state.database, cipher, indexes, sample, secret, note);
+        let created = scaffold::features::samples::create(
+            &self.state.database,
+            cipher,
+            indexes,
+            sample,
+            secret,
+            note,
+        );
         match created.await {
-            Ok(CreateOutcome::Created(sample)) => {
+            Ok(scaffold::features::samples::CreateOutcome::Created(sample)) => {
                 let sample = Some(sample_message(sample));
-                Ok(Response::new(proto::CreateSampleResponse { sample }))
+                Ok(tonic::Response::new(crate::proto::CreateSampleResponse { sample }))
             },
-            Ok(CreateOutcome::SecretTaken) => Err(SampleRefusal::SecretTaken.into()),
+            Ok(scaffold::features::samples::CreateOutcome::SecretTaken) => {
+                Err(crate::failure::SampleRefusal::SecretTaken.into())
+            },
             Err(error) => Err(failure_status(&error)),
         }
     }
 
     async fn get_sample(
         &self,
-        request: Request<proto::GetSampleRequest>,
-    ) -> Result<Response<proto::GetSampleResponse>, Status> {
-        let proto::GetSampleRequest { public_id } = request.into_inner();
-        let public_id = parse!(public_id)?;
+        request: tonic::Request<crate::proto::GetSampleRequest>,
+    ) -> Result<tonic::Response<crate::proto::GetSampleResponse>, tonic::Status> {
+        let crate::proto::GetSampleRequest { public_id } = request.into_inner();
+        let public_id = crate::parse::parse!(public_id)?;
 
         let (cipher, indexes) = (self.state.cipher.as_ref(), self.state.indexes.as_ref());
-        match features::samples::get(&self.state.database, cipher, indexes, public_id).await {
+        match scaffold::features::samples::get(&self.state.database, cipher, indexes, public_id)
+            .await
+        {
             Ok(Some(sample)) => {
                 let sample = Some(sample_message(sample));
-                Ok(Response::new(proto::GetSampleResponse { sample }))
+                Ok(tonic::Response::new(crate::proto::GetSampleResponse { sample }))
             },
-            Ok(None) => Err(SampleRefusal::NotFound.into()),
+            Ok(None) => Err(crate::failure::SampleRefusal::NotFound.into()),
             Err(error) => Err(failure_status(&error)),
         }
     }
 
     async fn list_samples(
         &self,
-        request: Request<proto::ListSamplesRequest>,
-    ) -> Result<Response<proto::ListSamplesResponse>, Status> {
-        let proto::ListSamplesRequest { page_size, after } = request.into_inner();
+        request: tonic::Request<crate::proto::ListSamplesRequest>,
+    ) -> Result<tonic::Response<crate::proto::ListSamplesResponse>, tonic::Status> {
+        let crate::proto::ListSamplesRequest { page_size, after } = request.into_inner();
         let page_size = (page_size != 0).then_some(page_size);
-        let page_size: Option<PageSize> = parse!(page_size)?;
-        let page_size = page_size.unwrap_or(PageSize::MAX);
-        let after = parse!(after)?;
+        let page_size: Option<scaffold::features::samples::PageSize> =
+            crate::parse::parse!(page_size)?;
+        let page_size = page_size.unwrap_or(scaffold::features::samples::PageSize::MAX);
+        let after = crate::parse::parse!(after)?;
 
         let (cipher, indexes) = (self.state.cipher.as_ref(), self.state.indexes.as_ref());
-        match features::samples::list(&self.state.database, cipher, indexes, after, page_size).await
+        match scaffold::features::samples::list(
+            &self.state.database,
+            cipher,
+            indexes,
+            after,
+            page_size,
+        )
+        .await
         {
-            Ok(page) => Ok(Response::new(page_response(page))),
+            Ok(page) => Ok(tonic::Response::new(page_response(page))),
             Err(error) => Err(failure_status(&error)),
         }
     }
 
     async fn archive_sample(
         &self,
-        request: Request<proto::ArchiveSampleRequest>,
-    ) -> Result<Response<proto::ArchiveSampleResponse>, Status> {
-        let proto::ArchiveSampleRequest { public_id } = request.into_inner();
-        let public_id = parse!(public_id)?;
+        request: tonic::Request<crate::proto::ArchiveSampleRequest>,
+    ) -> Result<tonic::Response<crate::proto::ArchiveSampleResponse>, tonic::Status> {
+        let crate::proto::ArchiveSampleRequest { public_id } = request.into_inner();
+        let public_id = crate::parse::parse!(public_id)?;
 
         let (cipher, indexes) = (self.state.cipher.as_ref(), self.state.indexes.as_ref());
-        match features::samples::archive(&self.state.database, cipher, indexes, public_id).await {
-            Ok(ArchiveOutcome::Archived(sample)) => {
+        match scaffold::features::samples::archive(&self.state.database, cipher, indexes, public_id)
+            .await
+        {
+            Ok(scaffold::features::samples::ArchiveOutcome::Archived(sample)) => {
                 let sample = Some(sample_message(sample));
-                Ok(Response::new(proto::ArchiveSampleResponse { sample }))
+                Ok(tonic::Response::new(crate::proto::ArchiveSampleResponse { sample }))
             },
-            Ok(ArchiveOutcome::NotFound) => Err(SampleRefusal::NotFound.into()),
-            Ok(ArchiveOutcome::AlreadyArchived) => Err(SampleRefusal::ArchivedAlready.into()),
+            Ok(scaffold::features::samples::ArchiveOutcome::NotFound) => {
+                Err(crate::failure::SampleRefusal::NotFound.into())
+            },
+            Ok(scaffold::features::samples::ArchiveOutcome::AlreadyArchived) => {
+                Err(crate::failure::SampleRefusal::ArchivedAlready.into())
+            },
             Err(error) => Err(failure_status(&error)),
         }
     }
 
-    type WatchSampleStream = BoxStream<proto::WatchSampleResponse>;
+    type WatchSampleStream = tonic::codegen::BoxStream<crate::proto::WatchSampleResponse>;
 
     async fn watch_sample(
         &self,
-        request: Request<proto::WatchSampleRequest>,
-    ) -> Result<Response<Self::WatchSampleStream>, Status> {
-        let proto::WatchSampleRequest { public_id } = request.into_inner();
-        let public_id = parse!(public_id)?;
+        request: tonic::Request<crate::proto::WatchSampleRequest>,
+    ) -> Result<tonic::Response<Self::WatchSampleStream>, tonic::Status> {
+        let crate::proto::WatchSampleRequest { public_id } = request.into_inner();
+        let public_id = crate::parse::parse!(public_id)?;
 
         let (database, hub) = (&self.state.database, &self.state.sample_watch);
-        match features::samples::watch(database, hub, public_id).await {
-            Ok(Opened::Watching { first, watcher }) => {
-                let message = |archived_at: Option<OffsetDateTime>| proto::WatchSampleResponse {
-                    archived_at: archived_at.map(timestamp),
+        match scaffold::features::samples::watch(database, hub, public_id).await {
+            Ok(scaffold::watch::Opened::Watching { first, watcher }) => {
+                let message = |archived_at: Option<time::OffsetDateTime>| {
+                    crate::proto::WatchSampleResponse { archived_at: archived_at.map(timestamp) }
                 };
-                Ok(Response::new(grpc::watched(first, watcher, message)))
+                Ok(tonic::Response::new(crate::grpc::watched(first, watcher, message)))
             },
-            Ok(Opened::NotFound) => Err(SampleRefusal::NotFound.into()),
-            Ok(Opened::Refused(refused)) => Err(grpc::refused_status(refused)),
-            Err(error) => Err(grpc::database_status(&error)),
+            Ok(scaffold::watch::Opened::NotFound) => {
+                Err(crate::failure::SampleRefusal::NotFound.into())
+            },
+            Ok(scaffold::watch::Opened::Refused(refused)) => {
+                Err(crate::grpc::refused_status(refused))
+            },
+            Err(error) => Err(crate::grpc::database_status(&error)),
         }
     }
 }
 
-type Parsed = (NewSample, NonEmptyText, Option<NonEmptyText>);
+type Parsed = (
+    database::queries::samples::NewSample,
+    database::types::NonEmptyText,
+    Option<database::types::NonEmptyText>,
+);
 
-fn parse_request(request: proto::CreateSampleRequest) -> Result<Parsed, Status> {
-    let proto::CreateSampleRequest {
+fn parse_request(request: crate::proto::CreateSampleRequest) -> Result<Parsed, tonic::Status> {
+    let crate::proto::CreateSampleRequest {
         non_empty_text,
         non_empty_bytea,
         positive_smallint,
@@ -171,40 +179,40 @@ fn parse_request(request: proto::CreateSampleRequest) -> Result<Parsed, Status> 
         note,
     } = request;
 
-    let sample = NewSample {
-        non_empty_text: parse!(non_empty_text)?,
-        non_empty_bytea: parse!(non_empty_bytea)?,
-        positive_smallint: parse!(positive_smallint)?,
-        positive_integer: parse!(positive_integer)?,
-        positive_bigint: parse!(positive_bigint)?,
-        non_negative_smallint: parse!(non_negative_smallint)?,
-        non_negative_integer: parse!(non_negative_integer)?,
-        non_negative_bigint: parse!(non_negative_bigint)?,
-        tautology: parse!(tautology)?,
-        uuidv7: parse!(uuidv7)?,
+    let sample = database::queries::samples::NewSample {
+        non_empty_text: crate::parse::parse!(non_empty_text)?,
+        non_empty_bytea: crate::parse::parse!(non_empty_bytea)?,
+        positive_smallint: crate::parse::parse!(positive_smallint)?,
+        positive_integer: crate::parse::parse!(positive_integer)?,
+        positive_bigint: crate::parse::parse!(positive_bigint)?,
+        non_negative_smallint: crate::parse::parse!(non_negative_smallint)?,
+        non_negative_integer: crate::parse::parse!(non_negative_integer)?,
+        non_negative_bigint: crate::parse::parse!(non_negative_bigint)?,
+        tautology: crate::parse::parse!(tautology)?,
+        uuidv7: crate::parse::parse!(uuidv7)?,
     };
-    Ok((sample, parse!(secret)?, parse!(note)?))
+    Ok((sample, crate::parse::parse!(secret)?, crate::parse::parse!(note)?))
 }
 
-fn uuid_text(uuid: Uuidv7) -> String {
+fn uuid_text(uuid: database::types::Uuidv7) -> String {
     uuid.hyphenated().to_string()
 }
 
-fn timestamp(at: OffsetDateTime) -> prost_types::Timestamp {
+fn timestamp(at: time::OffsetDateTime) -> prost_types::Timestamp {
     #[expect(clippy::expect_used, reason = "a second has fewer nanoseconds than an i32 holds")]
     let nanoseconds = i32::try_from(at.nanosecond()).expect("below 10^9");
     prost_types::Timestamp { seconds: at.unix_timestamp(), nanos: nanoseconds }
 }
 
-fn sample_message(sample: Sample) -> proto::Sample {
-    let Sample {
+fn sample_message(sample: scaffold::features::samples::Sample) -> crate::proto::Sample {
+    let scaffold::features::samples::Sample {
         public_id,
         created_at,
         archived_at,
         secret,
         note,
         values:
-            NewSample {
+            database::queries::samples::NewSample {
                 non_empty_text,
                 non_empty_bytea,
                 positive_smallint,
@@ -218,7 +226,7 @@ fn sample_message(sample: Sample) -> proto::Sample {
             },
     } = sample;
 
-    proto::Sample {
+    crate::proto::Sample {
         public_id: uuid_text(public_id),
         non_empty_text: non_empty_text.into_string(),
         non_empty_bytea: non_empty_bytea.into_vec(),
@@ -233,13 +241,15 @@ fn sample_message(sample: Sample) -> proto::Sample {
         created_at: Some(timestamp(created_at)),
         archived_at: archived_at.map(timestamp),
         secret: secret.into_string(),
-        note: note.map(NonEmptyText::into_string),
+        note: note.map(database::types::NonEmptyText::into_string),
     }
 }
 
-fn page_response(page: Page<Sample>) -> proto::ListSamplesResponse {
+fn page_response(
+    page: database::Page<scaffold::features::samples::Sample>,
+) -> crate::proto::ListSamplesResponse {
     let next_after = page.more_after().map(|last| uuid_text(last.public_id));
-    proto::ListSamplesResponse {
+    crate::proto::ListSamplesResponse {
         samples: page.into_rows().into_iter().map(sample_message).collect(),
         next_after,
     }
@@ -247,26 +257,8 @@ fn page_response(page: Page<Sample>) -> proto::ListSamplesResponse {
 
 #[cfg(test)]
 mod tests {
-    use seal::Open;
-    use std::cell::Cell;
-
-    use proptest::{
-        collection::vec,
-        prelude::*,
-        test_runner::{Config, TestRunner},
-    };
-    use tokio::runtime::Runtime;
-    use tokio_postgres::{Client, Row, error::SqlState};
-    use tonic::{Code, Response, transport::Channel};
-
-    use crate::{
-        proto::{
-            self, ArchiveSampleRequest, CreateSampleRequest, GetSampleRequest, ListSamplesRequest,
-            WatchSampleRequest, WatchSampleResponse, samples_service_client::SamplesServiceClient,
-        },
-        testing::{IDLE_MAX, STREAMS_MAX, Served},
-    };
-
+    use proptest::strategy::Strategy as _;
+    use seal::Open as _;
     const V7: &str = "0190a1b2-c3d4-7e5f-8a6b-7c8d9e0f1a2b";
 
     const SECRET: &str = "123.456.789-09";
@@ -279,8 +271,8 @@ mod tests {
         })
     }
 
-    fn taken() -> CreateSampleRequest {
-        CreateSampleRequest {
+    fn taken() -> crate::proto::CreateSampleRequest {
+        crate::proto::CreateSampleRequest {
             non_empty_text: "a".to_owned(),
             non_empty_bytea: vec![0],
             positive_smallint: 32767,
@@ -296,15 +288,17 @@ mod tests {
         }
     }
 
-    fn with_text(text: &str) -> CreateSampleRequest {
-        CreateSampleRequest {
+    fn with_text(text: &str) -> crate::proto::CreateSampleRequest {
+        crate::proto::CreateSampleRequest {
             non_empty_text: text.to_owned(),
             secret: format!("the secret of {text}"),
             ..taken()
         }
     }
 
-    async fn stored(client: &Client) -> Result<Vec<proto::Sample>, tokio_postgres::Error> {
+    async fn stored(
+        client: &tokio_postgres::Client,
+    ) -> Result<Vec<crate::proto::Sample>, tokio_postgres::Error> {
         let select = "SELECT public_id::text, non_empty_text::text, non_empty_bytea::bytea,
                              positive_smallint::smallint, positive_integer::integer,
                              positive_bigint::bigint, non_negative_smallint::smallint,
@@ -317,13 +311,14 @@ mod tests {
         let rows = client.query(select, &[]).await?;
         rows.iter()
             .map(|row| {
-                use database::queries::samples::{NoteClass, SecretClass};
-
                 let (secret, note): (Vec<u8>, Option<Vec<u8>>) =
                     (row.try_get(13)?, row.try_get(14)?);
                 let sealed = (secret.as_slice(), note.as_deref());
                 let cipher = seal::testing::cipher();
-                let opened = cipher.open::<(SecretClass, NoteClass), _, _>(&sealed);
+                let opened = cipher.open::<(
+                    database::queries::samples::SecretClass,
+                    database::queries::samples::NoteClass,
+                ), _, _>(&sealed);
                 let (secret, note) = opened.unwrap();
                 sample(row, secret, note)
             })
@@ -331,11 +326,11 @@ mod tests {
     }
 
     fn sample(
-        row: &Row,
+        row: &tokio_postgres::Row,
         secret: String,
         note: Option<String>,
-    ) -> Result<proto::Sample, tokio_postgres::Error> {
-        Ok(proto::Sample {
+    ) -> Result<crate::proto::Sample, tokio_postgres::Error> {
+        Ok(crate::proto::Sample {
             public_id: row.try_get(0)?,
             non_empty_text: row.try_get(1)?,
             non_empty_bytea: row.try_get(2)?,
@@ -360,36 +355,40 @@ mod tests {
     }
 
     trait IntoSample {
-        fn into_sample(self) -> proto::Sample;
+        fn into_sample(self) -> crate::proto::Sample;
     }
 
-    impl IntoSample for Response<proto::CreateSampleResponse> {
-        fn into_sample(self) -> proto::Sample {
+    impl IntoSample for tonic::Response<crate::proto::CreateSampleResponse> {
+        fn into_sample(self) -> crate::proto::Sample {
             self.into_inner().sample.unwrap()
         }
     }
 
-    impl IntoSample for Response<proto::GetSampleResponse> {
-        fn into_sample(self) -> proto::Sample {
+    impl IntoSample for tonic::Response<crate::proto::GetSampleResponse> {
+        fn into_sample(self) -> crate::proto::Sample {
             self.into_inner().sample.unwrap()
         }
     }
 
-    impl IntoSample for Response<proto::ArchiveSampleResponse> {
-        fn into_sample(self) -> proto::Sample {
+    impl IntoSample for tonic::Response<crate::proto::ArchiveSampleResponse> {
+        fn into_sample(self) -> crate::proto::Sample {
             self.into_inner().sample.unwrap()
         }
     }
 
     async fn client(
-        served: &Served,
-    ) -> Result<SamplesServiceClient<Channel>, tonic::transport::Error> {
-        SamplesServiceClient::connect(served.grpc_url.clone()).await
+        served: &crate::testing::Served,
+    ) -> Result<
+        crate::proto::samples_service_client::SamplesServiceClient<tonic::transport::Channel>,
+        tonic::transport::Error,
+    > {
+        crate::proto::samples_service_client::SamplesServiceClient::connect(served.grpc_url.clone())
+            .await
     }
 
     #[tokio::test]
     async fn creates_a_sample_and_gives_it_back_as_stored() {
-        let served = Served::start().await.unwrap();
+        let served = crate::testing::Served::start().await.unwrap();
         let mut client = client(&served).await.unwrap();
 
         let sample = client.create_sample(taken()).await.unwrap().into_sample();
@@ -398,7 +397,7 @@ mod tests {
         let [row] = stored.as_slice() else { panic!("{stored:?}") };
         assert!(is_printed_v7(&row.public_id), "{row:?}");
         assert!(row.created_at.is_some(), "{row:?}");
-        let expected = proto::Sample {
+        let expected = crate::proto::Sample {
             public_id: row.public_id.clone(),
             non_empty_text: "a".to_owned(),
             non_empty_bytea: vec![0],
@@ -421,10 +420,10 @@ mod tests {
 
     #[tokio::test]
     async fn a_sample_with_no_note_gives_none_back_and_stores_null() {
-        let served = Served::start().await.unwrap();
+        let served = crate::testing::Served::start().await.unwrap();
         let mut client = client(&served).await.unwrap();
 
-        let request = CreateSampleRequest { note: None, ..taken() };
+        let request = crate::proto::CreateSampleRequest { note: None, ..taken() };
         let created = client.create_sample(request).await.unwrap().into_sample();
         let got = client.get_sample(get(&created.public_id)).await.unwrap().into_sample();
 
@@ -437,7 +436,7 @@ mod tests {
 
     #[tokio::test]
     async fn stores_the_secret_sealed_and_gives_it_back_opened() {
-        let served = Served::start().await.unwrap();
+        let served = crate::testing::Served::start().await.unwrap();
         let mut client = client(&served).await.unwrap();
 
         let created = client.create_sample(taken()).await.unwrap().into_sample();
@@ -459,7 +458,7 @@ mod tests {
 
     #[tokio::test]
     async fn gives_each_sample_the_public_id_of_its_own_row() {
-        let served = Served::start().await.unwrap();
+        let served = crate::testing::Served::start().await.unwrap();
         let mut client = client(&served).await.unwrap();
 
         let first = client.create_sample(taken()).await.unwrap().into_sample();
@@ -471,11 +470,11 @@ mod tests {
 
     #[tokio::test]
     async fn gives_a_uuid_back_hyphenated_in_lowercase() {
-        let served = Served::start().await.unwrap();
+        let served = crate::testing::Served::start().await.unwrap();
         let mut client = client(&served).await.unwrap();
         let braced = format!("{{{}}}", V7.to_uppercase());
 
-        let request = CreateSampleRequest { uuidv7: braced, ..taken() };
+        let request = crate::proto::CreateSampleRequest { uuidv7: braced, ..taken() };
         let sample = client.create_sample(request).await.unwrap().into_sample();
 
         assert_eq!(sample.uuidv7, V7);
@@ -483,11 +482,11 @@ mod tests {
         assert_eq!(stored.iter().map(|sample| sample.uuidv7.as_str()).collect::<Vec<_>>(), [V7]);
     }
 
-    type Breaks = fn(&mut CreateSampleRequest);
+    type Breaks = fn(&mut crate::proto::CreateSampleRequest);
 
     #[tokio::test]
     async fn refuses_each_field_that_breaks_its_rule_and_writes_nothing() {
-        let served = Served::start().await.unwrap();
+        let served = crate::testing::Served::start().await.unwrap();
         let mut client = client(&served).await.unwrap();
 
         let refusals: &[(Breaks, &str)] = &[
@@ -543,7 +542,7 @@ mod tests {
             let mut request = taken();
             breaks(&mut request);
             match client.create_sample(request).await {
-                Err(status) if status.code() == Code::InvalidArgument => {
+                Err(status) if status.code() == tonic::Code::InvalidArgument => {
                     if status.message() != *expected {
                         wrong.push(format!("{index}: {:?}, not {expected:?}", status.message()));
                     }
@@ -557,15 +556,16 @@ mod tests {
 
     #[tokio::test]
     async fn names_the_first_field_that_breaks_its_rule() {
-        let served = Served::start().await.unwrap();
+        let served = crate::testing::Served::start().await.unwrap();
         let mut client = client(&served).await.unwrap();
 
-        let request = CreateSampleRequest { positive_integer: 0, tautology: false, ..taken() };
+        let request =
+            crate::proto::CreateSampleRequest { positive_integer: 0, tautology: false, ..taken() };
         let status = client.create_sample(request).await.unwrap_err();
 
         assert_eq!(
             (status.code(), status.message()),
-            (Code::InvalidArgument, "positive_integer is not positive")
+            (tonic::Code::InvalidArgument, "positive_integer is not positive")
         );
     }
 
@@ -586,9 +586,9 @@ mod tests {
                                       $12::text::non_empty_text::text";
 
     async fn store_takes(
-        client: &Client,
-        request: &CreateSampleRequest,
-    ) -> Result<Option<proto::Sample>, tokio_postgres::Error> {
+        client: &tokio_postgres::Client,
+        request: &crate::proto::CreateSampleRequest,
+    ) -> Result<Option<crate::proto::Sample>, tokio_postgres::Error> {
         let row = client
             .query_one(
                 STORE_TAKES,
@@ -612,81 +612,99 @@ mod tests {
             Ok(row) => sample(&row, row.try_get(13)?, row.try_get(14)?).map(Some),
             Err(error) => match error.code() {
                 Some(
-                    &SqlState::CHECK_VIOLATION
-                    | &SqlState::CHARACTER_NOT_IN_REPERTOIRE
-                    | &SqlState::NUMERIC_VALUE_OUT_OF_RANGE
-                    | &SqlState::INVALID_TEXT_REPRESENTATION,
+                    &tokio_postgres::error::SqlState::CHECK_VIOLATION
+                    | &tokio_postgres::error::SqlState::CHARACTER_NOT_IN_REPERTOIRE
+                    | &tokio_postgres::error::SqlState::NUMERIC_VALUE_OUT_OF_RANGE
+                    | &tokio_postgres::error::SqlState::INVALID_TEXT_REPRESENTATION,
                 ) => Ok(None),
                 _ => Err(error),
             },
         }
     }
 
-    fn text() -> impl Strategy<Value = String> {
-        let character =
-            any::<char>().prop_filter("a NUL is a case of its own", |character| *character != '\0');
-        prop_oneof![
-            8 => vec(character, 1..4).prop_map(String::from_iter),
-            1 => Just(String::new()),
-            1 => Just("a\0b".to_owned()),
+    fn text() -> impl proptest::strategy::Strategy<Value = String> {
+        let character = proptest::arbitrary::any::<char>()
+            .prop_filter("a NUL is a case of its own", |character| *character != '\0');
+        proptest::prop_oneof![
+            8 => proptest::collection::vec(character, 1..4).prop_map(String::from_iter),
+            1 => proptest::strategy::Just(String::new()),
+            1 => proptest::strategy::Just("a\0b".to_owned()),
         ]
     }
 
-    fn bytes() -> impl Strategy<Value = Vec<u8>> {
-        prop_oneof![9 => vec(any::<u8>(), 1..4), 1 => Just(Vec::new())]
+    fn bytes() -> impl proptest::strategy::Strategy<Value = Vec<u8>> {
+        proptest::prop_oneof![
+            9 => proptest::collection::vec(proptest::arbitrary::any::<u8>(), 1..4),
+            1 => proptest::strategy::Just(Vec::new()),
+        ]
     }
 
-    fn smallint(least: i32) -> impl Strategy<Value = i32> {
+    fn smallint(least: i32) -> impl proptest::strategy::Strategy<Value = i32> {
         let (smallint_min, smallint_max) = (i32::from(i16::MIN), i32::from(i16::MAX));
-        prop_oneof![
+        proptest::prop_oneof![
             8 => least..=smallint_max,
-            1 => prop_oneof![
-                Just(least - 1),
-                Just(smallint_max + 1),
-                Just(smallint_min - 1),
-                Just(smallint_min),
+            1 => proptest::prop_oneof![
+                proptest::strategy::Just(least - 1),
+                proptest::strategy::Just(smallint_max + 1),
+                proptest::strategy::Just(smallint_min - 1),
+                proptest::strategy::Just(smallint_min),
             ],
-            1 => any::<i32>(),
+            1 => proptest::arbitrary::any::<i32>(),
         ]
     }
 
-    fn integer(least: i32) -> impl Strategy<Value = i32> {
-        prop_oneof![8 => least..=i32::MAX, 1 => Just(least - 1), 1 => i32::MIN..least]
+    fn integer(least: i32) -> impl proptest::strategy::Strategy<Value = i32> {
+        proptest::prop_oneof![
+            8 => least..=i32::MAX,
+            1 => proptest::strategy::Just(least - 1),
+            1 => i32::MIN..least,
+        ]
     }
 
-    fn bigint(least: i64) -> impl Strategy<Value = i64> {
-        prop_oneof![8 => least..=i64::MAX, 1 => Just(least - 1), 1 => i64::MIN..least]
+    fn bigint(least: i64) -> impl proptest::strategy::Strategy<Value = i64> {
+        proptest::prop_oneof![
+            8 => least..=i64::MAX,
+            1 => proptest::strategy::Just(least - 1),
+            1 => i64::MIN..least,
+        ]
     }
 
-    fn tautology() -> impl Strategy<Value = bool> {
-        prop_oneof![9 => Just(true), 1 => Just(false)]
+    fn tautology() -> impl proptest::strategy::Strategy<Value = bool> {
+        proptest::prop_oneof![
+            9 => proptest::strategy::Just(true),
+            1 => proptest::strategy::Just(false),
+        ]
     }
 
-    fn v7() -> impl Strategy<Value = uuid::Uuid> {
-        any::<[u8; 16]>().prop_map(|mut bytes| {
+    fn v7() -> impl proptest::strategy::Strategy<Value = uuid::Uuid> {
+        proptest::arbitrary::any::<[u8; 16]>().prop_map(|mut bytes| {
             bytes[6] = (bytes[6] & 0x0f) | 0x70;
             bytes[8] = (bytes[8] & 0x3f) | 0x80;
             uuid::Uuid::from_bytes(bytes)
         })
     }
 
-    fn uuid() -> impl Strategy<Value = String> {
+    fn uuid() -> impl proptest::strategy::Strategy<Value = String> {
         let v7 = (v7(), form()).prop_map(|(uuid, form)| form.of(uuid));
-        prop_oneof![
+        proptest::prop_oneof![
             8 => v7,
-            1 => any::<u128>().prop_map(|bits| uuid::Uuid::from_u128(bits).to_string()),
-            1 => prop_oneof![Just(String::new()), Just("not a uuid".to_owned())],
+            1 => proptest::arbitrary::any::<u128>()
+                .prop_map(|bits| uuid::Uuid::from_u128(bits).to_string()),
+            1 => proptest::prop_oneof![
+                proptest::strategy::Just(String::new()),
+                proptest::strategy::Just("not a uuid".to_owned()),
+            ],
         ]
     }
 
-    fn note() -> impl Strategy<Value = Option<String>> {
-        prop_oneof![1 => Just(None), 3 => text().prop_map(Some)]
+    fn note() -> impl proptest::strategy::Strategy<Value = Option<String>> {
+        proptest::prop_oneof![1 => proptest::strategy::Just(None), 3 => text().prop_map(Some)]
     }
 
-    fn request() -> impl Strategy<Value = CreateSampleRequest> {
+    fn request() -> impl proptest::strategy::Strategy<Value = crate::proto::CreateSampleRequest> {
         let first = (text(), bytes(), smallint(1), integer(1), bigint(1));
         let second = (smallint(0), integer(0), bigint(0), tautology(), uuid(), text(), note());
-        (first, second).prop_map(|(first, second)| CreateSampleRequest {
+        (first, second).prop_map(|(first, second)| crate::proto::CreateSampleRequest {
             non_empty_text: first.0,
             non_empty_bytea: first.1,
             positive_smallint: first.2,
@@ -704,24 +722,30 @@ mod tests {
 
     #[test]
     fn takes_a_request_exactly_when_postgres_takes_its_values() {
-        let runtime = Runtime::new().unwrap();
-        let served = runtime.block_on(Served::start()).unwrap();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let served = runtime.block_on(crate::testing::Served::start()).unwrap();
         let client = runtime.block_on(client(&served)).unwrap();
         let look = runtime.block_on(served.look()).unwrap();
         let isolation = "SET default_transaction_isolation = 'read committed'";
         runtime.block_on(look.batch_execute(isolation)).unwrap();
 
-        let config = Config { cases: CASES, failure_persistence: None, ..Config::default() };
-        let mut runner = TestRunner::new(config);
-        let (created, refused) = (Cell::new(0_u32), Cell::new(0_u32));
-        let cases = Cell::new(0_u32);
+        let config = proptest::test_runner::Config {
+            cases: CASES,
+            failure_persistence: None,
+            ..proptest::test_runner::Config::default()
+        };
+        let mut runner = proptest::test_runner::TestRunner::new(config);
+        let (created, refused) = (std::cell::Cell::new(0_u32), std::cell::Cell::new(0_u32));
+        let cases = std::cell::Cell::new(0_u32);
         runner
             .run(&request(), |mut request| {
                 cases.set(cases.get() + 1);
                 if !request.secret.is_empty() {
                     request.secret = format!("{} #{}", request.secret, cases.get());
                 }
-                let fail = |error: &dyn std::error::Error| TestCaseError::fail(error.to_string());
+                let fail = |error: &dyn std::error::Error| {
+                    proptest::test_runner::TestCaseError::fail(error.to_string())
+                };
                 let expected = runtime.block_on(store_takes(&look, &request));
                 let expected = expected.map_err(|error| fail(&error))?;
                 let before = runtime.block_on(stored(&look)).map_err(|error| fail(&error))?;
@@ -733,24 +757,33 @@ mod tests {
                     (Some(expected), Ok(response)) => {
                         created.set(created.get() + 1);
                         let response = response.into_sample();
-                        prop_assert_eq!(after.len(), before.len() + 1);
-                        prop_assert_eq!(after.last(), Some(&response));
-                        prop_assert!(is_printed_v7(&response.public_id), "{:?}", response);
-                        prop_assert!(response.created_at.is_some(), "{:?}", response);
-                        let values = proto::Sample {
+                        proptest::prop_assert_eq!(after.len(), before.len() + 1);
+                        proptest::prop_assert_eq!(after.last(), Some(&response));
+                        proptest::prop_assert!(
+                            is_printed_v7(&response.public_id),
+                            "{:?}",
+                            response
+                        );
+                        proptest::prop_assert!(response.created_at.is_some(), "{:?}", response);
+                        let values = crate::proto::Sample {
                             public_id: String::new(),
                             created_at: None,
                             ..response
                         };
-                        prop_assert_eq!(&values, &expected);
+                        proptest::prop_assert_eq!(&values, &expected);
                     },
                     (None, Err(status)) => {
                         refused.set(refused.get() + 1);
-                        prop_assert_eq!(status.code(), Code::InvalidArgument, "{:?}", status);
-                        prop_assert_eq!(after.len(), before.len());
+                        proptest::prop_assert_eq!(
+                            status.code(),
+                            tonic::Code::InvalidArgument,
+                            "{:?}",
+                            status
+                        );
+                        proptest::prop_assert_eq!(after.len(), before.len());
                     },
                     (expected, response) => {
-                        prop_assert!(
+                        proptest::prop_assert!(
                             false,
                             "Postgres made {:?}, the server {:?}",
                             expected,
@@ -767,22 +800,24 @@ mod tests {
         assert!(refused > 0, "{created} created, {refused} refused");
     }
 
-    fn get(public_id: &str) -> GetSampleRequest {
-        GetSampleRequest { public_id: public_id.to_owned() }
+    fn get(public_id: &str) -> crate::proto::GetSampleRequest {
+        crate::proto::GetSampleRequest { public_id: public_id.to_owned() }
     }
 
-    fn archive(public_id: &str) -> ArchiveSampleRequest {
-        ArchiveSampleRequest { public_id: public_id.to_owned() }
+    fn archive(public_id: &str) -> crate::proto::ArchiveSampleRequest {
+        crate::proto::ArchiveSampleRequest { public_id: public_id.to_owned() }
     }
 
-    fn code_and_message<T: std::fmt::Debug>(result: Result<T, tonic::Status>) -> (Code, String) {
+    fn code_and_message<T: std::fmt::Debug>(
+        result: Result<T, tonic::Status>,
+    ) -> (tonic::Code, String) {
         let status = result.unwrap_err();
         (status.code(), status.message().to_owned())
     }
 
     #[tokio::test]
     async fn creates_gets_lists_and_archives_a_sample_once() {
-        let served = Served::start().await.unwrap();
+        let served = crate::testing::Served::start().await.unwrap();
         let mut client = client(&served).await.unwrap();
         let look = served.look().await.unwrap();
 
@@ -792,19 +827,24 @@ mod tests {
 
         let got = client.get_sample(get(&created.public_id)).await.unwrap().into_sample();
         assert_eq!(got, created);
-        let listed = client.list_samples(ListSamplesRequest::default()).await.unwrap().into_inner();
+        let listed = client
+            .list_samples(crate::proto::ListSamplesRequest::default())
+            .await
+            .unwrap()
+            .into_inner();
         let expected =
-            proto::ListSamplesResponse { samples: vec![created.clone()], next_after: None };
+            crate::proto::ListSamplesResponse { samples: vec![created.clone()], next_after: None };
         assert_eq!(listed, expected);
 
         let archived =
             client.archive_sample(archive(&created.public_id)).await.unwrap().into_sample();
-        assert_eq!(proto::Sample { archived_at: None, ..archived.clone() }, created);
+        assert_eq!(crate::proto::Sample { archived_at: None, ..archived.clone() }, created);
         assert!(archived.archived_at.is_some(), "{archived:?}");
         assert_eq!(stored(&look).await.unwrap(), std::slice::from_ref(&archived));
 
         let again = client.archive_sample(archive(&created.public_id)).await;
-        let refusal = (Code::FailedPrecondition, "the sample is archived already".to_owned());
+        let refusal =
+            (tonic::Code::FailedPrecondition, "the sample is archived already".to_owned());
         assert_eq!(code_and_message(again), refusal);
         assert_eq!(stored(&look).await.unwrap(), std::slice::from_ref(&archived));
         let got = client.get_sample(get(&created.public_id)).await.unwrap().into_sample();
@@ -813,94 +853,103 @@ mod tests {
 
     #[tokio::test]
     async fn a_public_id_of_no_sample_is_not_found() {
-        let served = Served::start().await.unwrap();
+        let served = crate::testing::Served::start().await.unwrap();
         let mut client = client(&served).await.unwrap();
 
-        let not_found = (Code::NotFound, "no sample has that public_id".to_owned());
+        let not_found = (tonic::Code::NotFound, "no sample has that public_id".to_owned());
         assert_eq!(code_and_message(client.get_sample(get(V7)).await), not_found);
         assert_eq!(code_and_message(client.archive_sample(archive(V7)).await), not_found);
         assert_eq!(stored(&served.look().await.unwrap()).await.unwrap(), []);
     }
 
-    fn watch(public_id: &str) -> WatchSampleRequest {
-        WatchSampleRequest { public_id: public_id.to_owned() }
+    fn watch(public_id: &str) -> crate::proto::WatchSampleRequest {
+        crate::proto::WatchSampleRequest { public_id: public_id.to_owned() }
     }
 
     async fn next_message(
-        watch: &mut tonic::Streaming<WatchSampleResponse>,
-    ) -> Result<Option<WatchSampleResponse>, tonic::Status> {
+        watch: &mut tonic::Streaming<crate::proto::WatchSampleResponse>,
+    ) -> Result<Option<crate::proto::WatchSampleResponse>, tonic::Status> {
         tokio::time::timeout(std::time::Duration::from_secs(10), watch.message()).await.unwrap()
     }
 
     #[tokio::test]
     async fn a_watch_of_a_sample_sends_it_then_its_archive_and_ends() {
-        let served = Served::start().await.unwrap();
+        let served = crate::testing::Served::start().await.unwrap();
         let mut client = client(&served).await.unwrap();
         let created = client.create_sample(taken()).await.unwrap().into_sample();
 
         let mut watching = client.watch_sample(watch(&created.public_id)).await.unwrap();
         let watching = watching.get_mut();
         let first = next_message(watching).await.unwrap();
-        assert_eq!(first, Some(WatchSampleResponse { archived_at: None }));
+        assert_eq!(first, Some(crate::proto::WatchSampleResponse { archived_at: None }));
         let archived =
             client.archive_sample(archive(&created.public_id)).await.unwrap().into_sample();
         assert!(archived.archived_at.is_some(), "{archived:?}");
         let last = next_message(watching).await.unwrap();
-        assert_eq!(last, Some(WatchSampleResponse { archived_at: archived.archived_at }));
+        assert_eq!(
+            last,
+            Some(crate::proto::WatchSampleResponse { archived_at: archived.archived_at })
+        );
         assert_eq!(next_message(watching).await.unwrap(), None);
 
         let mut again = client.watch_sample(watch(&created.public_id)).await.unwrap();
         let again = again.get_mut();
         let only = next_message(again).await.unwrap();
-        assert_eq!(only, Some(WatchSampleResponse { archived_at: archived.archived_at }));
+        assert_eq!(
+            only,
+            Some(crate::proto::WatchSampleResponse { archived_at: archived.archived_at })
+        );
         assert_eq!(next_message(again).await.unwrap(), None);
     }
 
     #[tokio::test]
     async fn a_watch_of_a_sample_deleted_before_its_archive_ends_not_found() {
-        let served = Served::start().await.unwrap();
+        let served = crate::testing::Served::start().await.unwrap();
         let mut client = client(&served).await.unwrap();
         let created = client.create_sample(taken()).await.unwrap().into_sample();
         let mut watching = client.watch_sample(watch(&created.public_id)).await.unwrap();
         let watching = watching.get_mut();
         let first = next_message(watching).await.unwrap();
-        assert_eq!(first, Some(WatchSampleResponse { archived_at: None }));
+        assert_eq!(first, Some(crate::proto::WatchSampleResponse { archived_at: None }));
 
         let delete = "DELETE FROM samples WHERE public_id = $1::text::uuid";
         let look = served.look().await.unwrap();
         let deleted = tokio::time::Instant::now();
         assert_eq!(look.execute(delete, &[&created.public_id]).await.unwrap(), 1);
-        let gone = (Code::NotFound, "what the watch watched is gone".to_owned());
+        let gone = (tonic::Code::NotFound, "what the watch watched is gone".to_owned());
         assert_eq!(code_and_message(next_message(watching).await), gone);
-        assert!(deleted.elapsed() < IDLE_MAX / 2, "{:?}", deleted.elapsed());
+        assert!(deleted.elapsed() < crate::testing::IDLE_MAX / 2, "{:?}", deleted.elapsed());
     }
 
     #[tokio::test]
     async fn a_watch_of_no_sample_is_not_found_and_of_no_public_id_refused() {
-        let served = Served::start().await.unwrap();
+        let served = crate::testing::Served::start().await.unwrap();
         let mut client = client(&served).await.unwrap();
 
-        let not_found = (Code::NotFound, "no sample has that public_id".to_owned());
+        let not_found = (tonic::Code::NotFound, "no sample has that public_id".to_owned());
         assert_eq!(code_and_message(client.watch_sample(watch(V7)).await), not_found);
         let v4 = "0190a1b2-c3d4-4e5f-8a6b-7c8d9e0f1a2b";
-        let refused = (Code::InvalidArgument, "public_id is not a version 7 uuid".to_owned());
+        let refused =
+            (tonic::Code::InvalidArgument, "public_id is not a version 7 uuid".to_owned());
         assert_eq!(code_and_message(client.watch_sample(watch(v4)).await), refused);
     }
 
     #[tokio::test]
     async fn a_watch_past_the_most_is_refused_as_resource_exhausted_until_one_ends() {
-        let served = Served::start().await.unwrap();
+        let served = crate::testing::Served::start().await.unwrap();
         let mut client = client(&served).await.unwrap();
         let created = client.create_sample(taken()).await.unwrap().into_sample();
         let mut open = Vec::new();
-        for _ in 0..STREAMS_MAX.get() {
+        for _ in 0..crate::testing::STREAMS_MAX.get() {
             let mut watching = client.watch_sample(watch(&created.public_id)).await.unwrap();
             assert!(next_message(watching.get_mut()).await.unwrap().is_some());
             open.push(watching);
         }
 
-        let full =
-            (Code::ResourceExhausted, "the server holds as many watches as it can".to_owned());
+        let full = (
+            tonic::Code::ResourceExhausted,
+            "the server holds as many watches as it can".to_owned(),
+        );
         assert_eq!(code_and_message(client.watch_sample(watch(&created.public_id)).await), full);
         drop(open.pop());
         let reopened = tokio::time::timeout(std::time::Duration::from_secs(10), async {
@@ -917,7 +966,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_watch_that_goes_idle_ends_unavailable() {
-        let served = Served::start().await.unwrap();
+        let served = crate::testing::Served::start().await.unwrap();
         let mut client = client(&served).await.unwrap();
         let created = client.create_sample(taken()).await.unwrap().into_sample();
 
@@ -926,30 +975,32 @@ mod tests {
         assert!(next_message(watching).await.unwrap().is_some());
         let opened = tokio::time::Instant::now();
         let idle = (
-            Code::Unavailable,
+            tonic::Code::Unavailable,
             "the watch went too long without a change: open it again".to_owned(),
         );
         assert_eq!(code_and_message(next_message(watching).await), idle);
-        assert!(opened.elapsed() >= IDLE_MAX * 9 / 10, "{:?}", opened.elapsed());
+        assert!(opened.elapsed() >= crate::testing::IDLE_MAX * 9 / 10, "{:?}", opened.elapsed());
     }
 
     #[tokio::test]
     async fn a_secret_that_another_sample_has_already_exists() {
-        let served = Served::start().await.unwrap();
+        let served = crate::testing::Served::start().await.unwrap();
         let mut client = client(&served).await.unwrap();
         let look = served.look().await.unwrap();
-        let request = CreateSampleRequest { secret: "São Paulo".to_owned(), ..taken() };
+        let request =
+            crate::proto::CreateSampleRequest { secret: "São Paulo".to_owned(), ..taken() };
         let first = client.create_sample(request).await.unwrap().into_sample();
 
-        let request = CreateSampleRequest { secret: "SÃO PAULO".to_owned(), ..with_text("b") };
-        let refusal = (Code::AlreadyExists, "another sample has that secret".to_owned());
+        let request =
+            crate::proto::CreateSampleRequest { secret: "SÃO PAULO".to_owned(), ..with_text("b") };
+        let refusal = (tonic::Code::AlreadyExists, "another sample has that secret".to_owned());
         assert_eq!(code_and_message(client.create_sample(request).await), refusal);
         assert_eq!(stored(&look).await.unwrap(), [first]);
     }
 
     #[tokio::test]
     async fn lists_in_pages_that_each_start_where_the_last_left_off() {
-        let served = Served::start().await.unwrap();
+        let served = crate::testing::Served::start().await.unwrap();
         let mut client = client(&served).await.unwrap();
         let mut created = Vec::new();
         for text in ["a", "b", "c"] {
@@ -957,27 +1008,28 @@ mod tests {
         }
         created.sort_by(|left, right| left.public_id.cmp(&right.public_id));
 
-        let first = ListSamplesRequest { page_size: 2, after: None };
+        let first = crate::proto::ListSamplesRequest { page_size: 2, after: None };
         let first = client.list_samples(first).await.unwrap().into_inner();
         assert_eq!(first.samples, created[..2]);
         assert_eq!(first.next_after.as_ref(), Some(&created[1].public_id));
-        let second = ListSamplesRequest { page_size: 2, after: first.next_after };
+        let second = crate::proto::ListSamplesRequest { page_size: 2, after: first.next_after };
         let second = client.list_samples(second).await.unwrap().into_inner();
-        let last = proto::ListSamplesResponse { samples: created[2..].to_vec(), next_after: None };
+        let last =
+            crate::proto::ListSamplesResponse { samples: created[2..].to_vec(), next_after: None };
         assert_eq!(second, last);
 
         for page_size in [0, 100] {
-            let all = ListSamplesRequest { page_size, after: None };
+            let all = crate::proto::ListSamplesRequest { page_size, after: None };
             let all = client.list_samples(all).await.unwrap().into_inner();
             let expected =
-                proto::ListSamplesResponse { samples: created.clone(), next_after: None };
+                crate::proto::ListSamplesResponse { samples: created.clone(), next_after: None };
             assert_eq!(all, expected, "{page_size}");
         }
     }
 
     #[tokio::test]
     async fn refuses_each_public_id_and_page_field_that_breaks_its_rule() {
-        let served = Served::start().await.unwrap();
+        let served = crate::testing::Served::start().await.unwrap();
         let mut client = client(&served).await.unwrap();
         let v4 = "0190a1b2-c3d4-4e5f-8a6b-7c8d9e0f1a2b";
 
@@ -993,14 +1045,19 @@ mod tests {
             ),
             (
                 code_and_message(
-                    client.list_samples(ListSamplesRequest { page_size: 101, after: None }).await,
+                    client
+                        .list_samples(crate::proto::ListSamplesRequest {
+                            page_size: 101,
+                            after: None,
+                        })
+                        .await,
                 ),
                 "page_size is more than 100",
             ),
             (
                 code_and_message(
                     client
-                        .list_samples(ListSamplesRequest {
+                        .list_samples(crate::proto::ListSamplesRequest {
                             page_size: 1,
                             after: Some(v4.to_owned()),
                         })
@@ -1011,7 +1068,7 @@ mod tests {
         ];
 
         for (refused, expected) in refusals {
-            assert_eq!(refused, (Code::InvalidArgument, expected.to_owned()));
+            assert_eq!(refused, (tonic::Code::InvalidArgument, expected.to_owned()));
         }
         assert_eq!(stored(&served.look().await.unwrap()).await.unwrap(), []);
     }
@@ -1034,14 +1091,16 @@ mod tests {
     }
 
     async fn store_reads(
-        client: &Client,
+        client: &tokio_postgres::Client,
         text: &str,
     ) -> Result<Result<String, Refusal>, tokio_postgres::Error> {
         match client.query_one("SELECT $1::text::uuid::uuidv7::text", &[&text]).await {
             Ok(row) => Ok(Ok(row.try_get(0)?)),
             Err(error) => match error.code() {
-                Some(&SqlState::INVALID_TEXT_REPRESENTATION) => Ok(Err(Refusal::NoUuid)),
-                Some(&SqlState::CHECK_VIOLATION) => Ok(Err(Refusal::NotV7)),
+                Some(&tokio_postgres::error::SqlState::INVALID_TEXT_REPRESENTATION) => {
+                    Ok(Err(Refusal::NoUuid))
+                },
+                Some(&tokio_postgres::error::SqlState::CHECK_VIOLATION) => Ok(Err(Refusal::NotV7)),
                 _ => Err(error),
             },
         }
@@ -1066,12 +1125,12 @@ mod tests {
         }
     }
 
-    fn form() -> impl Strategy<Value = Form> {
-        prop_oneof![
-            Just(Form::Hyphenated),
-            Just(Form::Simple),
-            Just(Form::Braced),
-            Just(Form::Capitals)
+    fn form() -> impl proptest::strategy::Strategy<Value = Form> {
+        proptest::prop_oneof![
+            proptest::strategy::Just(Form::Hyphenated),
+            proptest::strategy::Just(Form::Simple),
+            proptest::strategy::Just(Form::Braced),
+            proptest::strategy::Just(Form::Capitals)
         ]
     }
 
@@ -1082,40 +1141,44 @@ mod tests {
         NoUuid(&'static str),
     }
 
-    fn sent() -> impl Strategy<Value = Sent> {
-        prop_oneof![
+    fn sent() -> impl proptest::strategy::Strategy<Value = Sent> {
+        proptest::prop_oneof![
             4 => (0..SAMPLES, form()).prop_map(|(sample, form)| Sent::Created(sample, form)),
             2 => (v7(), form()).prop_map(|(uuid, form)| Sent::Any(uuid, form)),
-            2 => (any::<u128>(), form())
+            2 => (proptest::arbitrary::any::<u128>(), form())
                 .prop_map(|(bits, form)| Sent::Any(uuid::Uuid::from_u128(bits), form)),
-            1 => prop_oneof![
-                Just(Sent::NoUuid("")),
-                Just(Sent::NoUuid("nope")),
-                Just(Sent::NoUuid("0190a1b2-c3d4-7e5f-8a6b-7c8d9e0f1a2")),
+            1 => proptest::prop_oneof![
+                proptest::strategy::Just(Sent::NoUuid("")),
+                proptest::strategy::Just(Sent::NoUuid("nope")),
+                proptest::strategy::Just(Sent::NoUuid("0190a1b2-c3d4-7e5f-8a6b-7c8d9e0f1a2")),
             ],
         ]
     }
 
     #[test]
     fn get_sample_finds_a_public_id_in_each_form_exactly_where_postgres_does() {
-        let runtime = Runtime::new().unwrap();
-        let served = runtime.block_on(Served::start()).unwrap();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let served = runtime.block_on(crate::testing::Served::start()).unwrap();
         let client = runtime.block_on(client(&served)).unwrap();
         let look = runtime.block_on(served.look()).unwrap();
         let isolation = "SET default_transaction_isolation = 'read committed'";
         runtime.block_on(look.batch_execute(isolation)).unwrap();
-        let created: Vec<proto::Sample> = (0..SAMPLES)
+        let created: Vec<crate::proto::Sample> = (0..SAMPLES)
             .map(|sample| {
                 let request = with_text(&format!("sample {sample}"));
                 runtime.block_on(client.clone().create_sample(request)).unwrap().into_sample()
             })
             .collect();
 
-        let config = Config { cases: CASES, failure_persistence: None, ..Config::default() };
-        let mut runner = TestRunner::new(config);
-        let (matched, unmatched) = (Cell::new(0_u32), Cell::new(0_u32));
-        let (no_uuid, not_v7) = (Cell::new(0_u32), Cell::new(0_u32));
-        let count = |kind: &Cell<u32>| kind.set(kind.get() + 1);
+        let config = proptest::test_runner::Config {
+            cases: CASES,
+            failure_persistence: None,
+            ..proptest::test_runner::Config::default()
+        };
+        let mut runner = proptest::test_runner::TestRunner::new(config);
+        let (matched, unmatched) = (std::cell::Cell::new(0_u32), std::cell::Cell::new(0_u32));
+        let (no_uuid, not_v7) = (std::cell::Cell::new(0_u32), std::cell::Cell::new(0_u32));
+        let count = |kind: &std::cell::Cell<u32>| kind.set(kind.get() + 1);
         runner
             .run(&sent(), |sent| {
                 let text = match &sent {
@@ -1126,32 +1189,49 @@ mod tests {
                     Sent::NoUuid(text) => (*text).to_owned(),
                 };
                 let read = runtime.block_on(store_reads(&look, &text));
-                let read = read.map_err(|error| TestCaseError::fail(error.to_string()))?;
+                let read = read.map_err(|error| {
+                    proptest::test_runner::TestCaseError::fail(error.to_string())
+                })?;
                 let found = runtime.block_on(client.clone().get_sample(get(&text)));
 
                 match (read, found) {
                     (Ok(printed), Ok(found)) => {
                         let found = found.into_sample();
                         let sample = created.iter().find(|sample| sample.public_id == printed);
-                        prop_assert_eq!(Some(&found), sample, "{:?}", sent);
+                        proptest::prop_assert_eq!(Some(&found), sample, "{:?}", sent);
                         count(&matched);
                     },
                     (Ok(printed), Err(status)) => {
-                        prop_assert_eq!(status.code(), Code::NotFound, "{:?}", status);
+                        proptest::prop_assert_eq!(
+                            status.code(),
+                            tonic::Code::NotFound,
+                            "{:?}",
+                            status
+                        );
                         let sample = created.iter().find(|sample| sample.public_id == printed);
-                        prop_assert!(sample.is_none(), "{:?} found no {:?}", sent, sample);
+                        proptest::prop_assert!(
+                            sample.is_none(),
+                            "{:?} found no {:?}",
+                            sent,
+                            sample
+                        );
                         count(&unmatched);
                     },
                     (Err(refusal), Err(status)) => {
-                        prop_assert_eq!(status.code(), Code::InvalidArgument, "{:?}", status);
-                        prop_assert_eq!(status.message(), refusal.message());
+                        proptest::prop_assert_eq!(
+                            status.code(),
+                            tonic::Code::InvalidArgument,
+                            "{:?}",
+                            status
+                        );
+                        proptest::prop_assert_eq!(status.message(), refusal.message());
                         count(match refusal {
                             Refusal::NoUuid => &no_uuid,
                             Refusal::NotV7 => &not_v7,
                         });
                     },
                     (Err(refusal), Ok(found)) => {
-                        prop_assert!(
+                        proptest::prop_assert!(
                             false,
                             "Postgres refused {:?} ({:?}), the server found {:?}",
                             text,
@@ -1164,7 +1244,7 @@ mod tests {
             })
             .unwrap();
 
-        let kinds = [matched, unmatched, no_uuid, not_v7].map(Cell::into_inner);
+        let kinds = [matched, unmatched, no_uuid, not_v7].map(std::cell::Cell::into_inner);
         assert!(
             kinds.iter().all(|count| *count > 0),
             "matched, unmatched, no uuid, not v7: {kinds:?}"

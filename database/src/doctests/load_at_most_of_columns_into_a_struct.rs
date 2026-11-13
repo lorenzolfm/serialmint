@@ -1,4 +1,5 @@
-use database::prelude::*;
+use diesel::query_dsl::QueryDsl as _;
+use database::Run as _;
 
 diesel::table! {
     notes (id) {
@@ -7,7 +8,7 @@ diesel::table! {
     }
 }
 
-#[derive(Queryable, Selectable)]
+#[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
 #[diesel(table_name = notes, check_for_backend(diesel::pg::Pg))]
 pub struct Note {
     pub id: i32,

@@ -1,3 +1,3 @@
-use database::{prelude::*, schema::outbox};
+use diesel::expression_methods::ExpressionMethods as _;
 
-let _ = outbox::address.eq("sample-made");
+let _ = database::schema::outbox::address.eq("sample-made");

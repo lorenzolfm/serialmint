@@ -1,4 +1,5 @@
-use database::prelude::*;
+use diesel::expression_methods::ExpressionMethods as _;
+use database::Run as _;
 
 diesel::table! {
     notes (id) {

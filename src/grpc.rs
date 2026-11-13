@@ -1,138 +1,128 @@
 mod ping;
 mod samples;
 
-use std::{
-    pin::Pin,
-    task::{self, Poll},
-};
-
 use prost::Message as _;
-use prost_types::{FileDescriptorSet, ServiceDescriptorProto};
-use scaffold::watch::{End, Refused, Watch, Watcher};
-use stop::Draining;
-use telemetry::Requests;
-use tokio::net::TcpListener;
-use tonic::{
-    Request, Response, Status,
-    codegen::{
-        BoxStream,
-        tokio_stream::{self, Stream, StreamExt as _},
-    },
-    transport::{self, server::TcpIncoming},
-};
-use tonic_health::{
-    ServingStatus,
-    pb::health_server::HealthServer,
-    server::{HealthReporter, HealthService},
-};
-
-use crate::{
-    failure::DatabaseFailure,
-    parse::FieldError,
-    proto::{
-        self,
-        scaffold_service_server::{ScaffoldService, ScaffoldServiceServer},
-    },
-    state::AppState,
-};
+use tonic::codegen::tokio_stream::StreamExt as _;
 
 struct Scaffold;
 
 #[tonic::async_trait]
-impl ScaffoldService for Scaffold {
+impl crate::proto::scaffold_service_server::ScaffoldService for Scaffold {
     async fn ping(
         &self,
-        _: Request<proto::PingRequest>,
-    ) -> Result<Response<proto::PingResponse>, Status> {
-        Ok(Response::new(ping::ping()))
+        _: tonic::Request<crate::proto::PingRequest>,
+    ) -> Result<tonic::Response<crate::proto::PingResponse>, tonic::Status> {
+        Ok(tonic::Response::new(ping::ping()))
     }
 }
 
-impl From<FieldError> for Status {
-    fn from(error: FieldError) -> Self {
+impl From<crate::parse::FieldError> for tonic::Status {
+    fn from(error: crate::parse::FieldError) -> Self {
         Self::invalid_argument(error.to_string())
     }
 }
 
-fn database_status(error: &database::Error) -> Status {
+fn database_status(error: &database::Error) -> tonic::Status {
     tracing::error!(%error, "database error");
-    let failure = DatabaseFailure::of(error);
+    let failure = crate::failure::DatabaseFailure::of(error);
     let message = failure.message();
     match failure {
-        DatabaseFailure::Unavailable => Status::unavailable(message),
-        DatabaseFailure::Conflicted => Status::aborted(message),
-        DatabaseFailure::CommitUnknown => Status::unknown(message),
-        DatabaseFailure::Internal => Status::internal(message),
+        crate::failure::DatabaseFailure::Unavailable => tonic::Status::unavailable(message),
+        crate::failure::DatabaseFailure::Conflicted => tonic::Status::aborted(message),
+        crate::failure::DatabaseFailure::CommitUnknown => tonic::Status::unknown(message),
+        crate::failure::DatabaseFailure::Internal => tonic::Status::internal(message),
     }
 }
 
-fn refused_status(refused: Refused) -> Status {
+fn refused_status(refused: scaffold::watch::Refused) -> tonic::Status {
     match refused {
-        Refused::Full => Status::resource_exhausted("the server holds as many watches as it can"),
-        Refused::Stopping => Status::unavailable("the server is stopping: open the watch again"),
-    }
-}
-
-fn end_status(end: End) -> Option<Status> {
-    match end {
-        End::Last => None,
-        End::Idle => {
-            Some(Status::unavailable("the watch went too long without a change: open it again"))
+        scaffold::watch::Refused::Full => {
+            tonic::Status::resource_exhausted("the server holds as many watches as it can")
         },
-        End::Stopped => Some(Status::unavailable("the server is stopping: open the watch again")),
-        End::Gone => Some(Status::not_found("what the watch watched is gone")),
+        scaffold::watch::Refused::Stopping => {
+            tonic::Status::unavailable("the server is stopping: open the watch again")
+        },
     }
 }
 
-fn watched<W: Watch, M: Send + 'static>(
-    first: W::Value,
-    watcher: Watcher<W>,
-    message: fn(W::Value) -> M,
-) -> BoxStream<M> {
-    let after = WatchStream { next: Some(Box::pin(watched_next(watcher))), message };
-    Box::pin(tokio_stream::once(Ok(message(first))).chain(after))
+fn end_status(end: scaffold::watch::End) -> Option<tonic::Status> {
+    match end {
+        scaffold::watch::End::Last => None,
+        scaffold::watch::End::Idle => Some(tonic::Status::unavailable(
+            "the watch went too long without a change: open it again",
+        )),
+        scaffold::watch::End::Stopped => {
+            Some(tonic::Status::unavailable("the server is stopping: open the watch again"))
+        },
+        scaffold::watch::End::Gone => {
+            Some(tonic::Status::not_found("what the watch watched is gone"))
+        },
+    }
 }
 
-type Next<W> = Pin<Box<dyn Future<Output = (Watcher<W>, Result<<W as Watch>::Value, End>)> + Send>>;
+fn watched<W: scaffold::watch::Watch, M: Send + 'static>(
+    first: W::Value,
+    watcher: scaffold::watch::Watcher<W>,
+    message: fn(W::Value) -> M,
+) -> tonic::codegen::BoxStream<M> {
+    let after = WatchStream { next: Some(Box::pin(watched_next(watcher))), message };
+    Box::pin(tonic::codegen::tokio_stream::once(Ok(message(first))).chain(after))
+}
 
-async fn watched_next<W: Watch>(mut watcher: Watcher<W>) -> (Watcher<W>, Result<W::Value, End>) {
+type Next<W> = std::pin::Pin<
+    Box<
+        dyn Future<
+                Output = (
+                    scaffold::watch::Watcher<W>,
+                    Result<<W as scaffold::watch::Watch>::Value, scaffold::watch::End>,
+                ),
+            > + Send,
+    >,
+>;
+
+async fn watched_next<W: scaffold::watch::Watch>(
+    mut watcher: scaffold::watch::Watcher<W>,
+) -> (scaffold::watch::Watcher<W>, Result<W::Value, scaffold::watch::End>) {
     let next = watcher.next().await;
     (watcher, next)
 }
 
-struct WatchStream<W: Watch, M> {
+struct WatchStream<W: scaffold::watch::Watch, M> {
     next: Option<Next<W>>,
     message: fn(W::Value) -> M,
 }
 
-impl<W: Watch, M: Send + 'static> Stream for WatchStream<W, M> {
-    type Item = Result<M, Status>;
+impl<W: scaffold::watch::Watch, M: Send + 'static> tonic::codegen::tokio_stream::Stream
+    for WatchStream<W, M>
+{
+    type Item = Result<M, tonic::Status>;
 
     fn poll_next(
-        self: Pin<&mut Self>,
-        context: &mut task::Context<'_>,
-    ) -> Poll<Option<Self::Item>> {
+        self: std::pin::Pin<&mut Self>,
+        context: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
         let this = self.get_mut();
         let Some(pending) = this.next.as_mut() else {
-            return Poll::Ready(None);
+            return std::task::Poll::Ready(None);
         };
-        let Poll::Ready((watcher, next)) = pending.as_mut().poll(context) else {
-            return Poll::Pending;
+        let std::task::Poll::Ready((watcher, next)) = pending.as_mut().poll(context) else {
+            return std::task::Poll::Pending;
         };
         match next {
             Ok(value) => {
                 this.next = Some(Box::pin(watched_next(watcher)));
-                Poll::Ready(Some(Ok((this.message)(value))))
+                std::task::Poll::Ready(Some(Ok((this.message)(value))))
             },
             Err(end) => {
                 this.next = None;
-                Poll::Ready(end_status(end).map(Err))
+                std::task::Poll::Ready(end_status(end).map(Err))
             },
         }
     }
 }
 
-const REFLECTED: [&[u8]; 2] = [proto::FILE_DESCRIPTOR_SET, tonic_health::pb::FILE_DESCRIPTOR_SET];
+const REFLECTED: [&[u8]; 2] =
+    [crate::proto::FILE_DESCRIPTOR_SET, tonic_health::pb::FILE_DESCRIPTOR_SET];
 
 fn methods() -> Vec<String> {
     let mut methods = Vec::new();
@@ -147,9 +137,9 @@ fn methods() -> Vec<String> {
     methods
 }
 
-fn services(descriptors: &'static [u8]) -> Vec<(String, ServiceDescriptorProto)> {
+fn services(descriptors: &'static [u8]) -> Vec<(String, prost_types::ServiceDescriptorProto)> {
     #[expect(clippy::expect_used, reason = "the descriptors that the build embeds decode")]
-    let set = FileDescriptorSet::decode(descriptors)
+    let set = prost_types::FileDescriptorSet::decode(descriptors)
         .expect("the descriptors that the build embeds decode");
     let mut services = Vec::new();
     for file in set.file {
@@ -163,26 +153,30 @@ fn services(descriptors: &'static [u8]) -> Vec<(String, ServiceDescriptorProto)>
 }
 
 struct Health {
-    reporter: HealthReporter,
+    reporter: tonic_health::server::HealthReporter,
     services: Vec<String>,
 }
 
 impl Health {
-    async fn serving() -> (Self, HealthServer<HealthService>) {
+    async fn serving()
+    -> (Self, tonic_health::pb::health_server::HealthServer<tonic_health::server::HealthService>)
+    {
         let services: Vec<_> =
-            services(proto::FILE_DESCRIPTOR_SET).into_iter().map(|(name, _)| name).collect();
+            services(crate::proto::FILE_DESCRIPTOR_SET).into_iter().map(|(name, _)| name).collect();
         assert!(!services.is_empty(), "the protos define this project's services");
-        let reporter = HealthReporter::new();
+        let reporter = tonic_health::server::HealthReporter::new();
         for name in &services {
-            reporter.set_service_status(name, ServingStatus::Serving).await;
+            reporter.set_service_status(name, tonic_health::ServingStatus::Serving).await;
         }
-        let service = HealthServer::new(HealthService::from_health_reporter(reporter.clone()));
+        let service = tonic_health::pb::health_server::HealthServer::new(
+            tonic_health::server::HealthService::from_health_reporter(reporter.clone()),
+        );
         (Self { reporter, services }, service)
     }
 
     async fn not_serving(&self) {
         for name in names(&self.services) {
-            self.reporter.set_service_status(name, ServingStatus::NotServing).await;
+            self.reporter.set_service_status(name, tonic_health::ServingStatus::NotServing).await;
         }
     }
 
@@ -199,9 +193,9 @@ fn names(services: &[String]) -> impl Iterator<Item = &str> {
 }
 
 pub(crate) async fn serve(
-    listener: TcpListener,
-    state: AppState,
-    draining: Draining,
+    listener: tokio::net::TcpListener,
+    state: crate::state::AppState,
+    draining: stop::Draining,
     shutdown: impl Future<Output = ()>,
 ) -> Result<(), stop::Error> {
     let (health, health_service) = Health::serving().await;
@@ -218,13 +212,13 @@ pub(crate) async fn serve(
     }
     let reflection = reflection.build_v1()?;
 
-    let incoming = TcpIncoming::from(listener).with_nodelay(Some(true));
+    let incoming = tonic::transport::server::TcpIncoming::from(listener).with_nodelay(Some(true));
 
-    transport::Server::builder()
-        .layer(Requests::grpc(&telemetry::meter(), methods()))
+    tonic::transport::Server::builder()
+        .layer(telemetry::Requests::grpc(&telemetry::meter(), methods()))
         .add_service(health_service)
         .add_service(reflection)
-        .add_service(ScaffoldServiceServer::new(Scaffold))
+        .add_service(crate::proto::scaffold_service_server::ScaffoldServiceServer::new(Scaffold))
         .add_service(samples::server(state))
         .serve_with_incoming_shutdown(incoming, shutdown)
         .await?;
@@ -234,39 +228,55 @@ pub(crate) async fn serve(
 
 #[cfg(test)]
 mod tests {
-    use database::Found;
-    use deadpool::managed::TimeoutType;
-    use diesel::result::{DatabaseErrorKind, Error as DieselError};
-    use tonic::Code;
-
-    use super::database_status;
-
-    fn refused(kind: DatabaseErrorKind) -> DieselError {
-        DieselError::DatabaseError(kind, Box::new("refused on table samples".to_owned()))
+    fn refused(kind: diesel::result::DatabaseErrorKind) -> diesel::result::Error {
+        diesel::result::Error::DatabaseError(kind, Box::new("refused on table samples".to_owned()))
     }
 
     #[test]
     fn a_database_error_is_a_code_for_what_the_client_can_do_and_says_no_more() {
-        use DatabaseErrorKind::{SerializationFailure, UniqueViolation};
         let cases = [
             (
-                database::Error::Pool(database::PoolError::Timeout(TimeoutType::Wait)),
-                Code::Unavailable,
+                database::Error::Pool(database::PoolError::Timeout(
+                    deadpool::managed::TimeoutType::Wait,
+                )),
+                tonic::Code::Unavailable,
             ),
-            (database::Error::Query(refused(SerializationFailure)), Code::Aborted),
-            (database::Error::Aborted(SerializationFailure), Code::Aborted),
-            (database::Error::CommitUnknown(refused(UniqueViolation)), Code::Unknown),
-            (database::Error::Query(refused(UniqueViolation)), Code::Internal),
-            (database::Error::Aborted(UniqueViolation), Code::Internal),
             (
-                database::Error::RowCount { expected: 1..=1, found: Found::Exactly(0) },
-                Code::Internal,
+                database::Error::Query(refused(
+                    diesel::result::DatabaseErrorKind::SerializationFailure,
+                )),
+                tonic::Code::Aborted,
             ),
-            (database::Error::RowCount { expected: 0..=1, found: Found::PastMax }, Code::Internal),
+            (
+                database::Error::Aborted(diesel::result::DatabaseErrorKind::SerializationFailure),
+                tonic::Code::Aborted,
+            ),
+            (
+                database::Error::CommitUnknown(refused(
+                    diesel::result::DatabaseErrorKind::UniqueViolation,
+                )),
+                tonic::Code::Unknown,
+            ),
+            (
+                database::Error::Query(refused(diesel::result::DatabaseErrorKind::UniqueViolation)),
+                tonic::Code::Internal,
+            ),
+            (
+                database::Error::Aborted(diesel::result::DatabaseErrorKind::UniqueViolation),
+                tonic::Code::Internal,
+            ),
+            (
+                database::Error::RowCount { expected: 1..=1, found: database::Found::Exactly(0) },
+                tonic::Code::Internal,
+            ),
+            (
+                database::Error::RowCount { expected: 0..=1, found: database::Found::PastMax },
+                tonic::Code::Internal,
+            ),
         ];
 
         for (error, code) in cases {
-            let status = database_status(&error);
+            let status = crate::grpc::database_status(&error);
 
             assert_eq!(status.code(), code, "{error}");
             assert!(!status.message().contains("samples"), "{error}: {}", status.message());

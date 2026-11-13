@@ -1,20 +1,8 @@
-use std::{num::NonZeroU16, ops::Deref, time::Duration};
-
-use diesel::{
-    deserialize::{self, FromSql, FromSqlRow},
-    expression::AsExpression,
-    pg::{Pg, PgValue},
-    serialize::{self, Output, ToSql},
-    sql_types::{BigInt, Jsonb, Text},
-};
-use time::OffsetDateTime;
-
-use crate::{
-    ATTEMPTS_MAX, Error, ReadConnection, TRANSACTION_TIMEOUT, TransactionAt, WriteConnection,
-    prelude::*,
-    schema::{outbox, sql_types},
-    types::{NonNegativeSmallint, Uuidv7},
-};
+use crate::Run as _;
+use diesel::expression::IntoSql as _;
+use diesel::expression::SelectableHelper as _;
+use diesel::expression_methods::ExpressionMethods as _;
+use diesel::query_dsl::QueryDsl as _;
 
 pub const ADDRESS_SIZE_MAX: usize = 64;
 
@@ -24,19 +12,21 @@ pub const PAYLOAD_SIZE_MAX: usize = 64 * 1024;
 
 pub const TRIES_MAX: i16 = 12;
 
-pub const HANDLING_MAX: Duration = Duration::from_secs(10);
+pub const HANDLING_MAX: std::time::Duration = std::time::Duration::from_secs(10);
 
-pub const CLAIM_FOR: Duration = Duration::from_secs(HANDLING_MAX.as_secs() + 60);
+pub const CLAIM_FOR: std::time::Duration =
+    std::time::Duration::from_secs(HANDLING_MAX.as_secs() + 60);
 
 #[expect(clippy::as_conversions, reason = "a u8 to a u64, which widens, as `From` isn't const")]
 const _: () = assert!(
     CLAIM_FOR.as_secs()
-        > HANDLING_MAX.as_secs() + TRANSACTION_TIMEOUT.as_secs() * (ATTEMPTS_MAX as u64)
+        > HANDLING_MAX.as_secs()
+            + crate::TRANSACTION_TIMEOUT.as_secs() * (crate::ATTEMPTS_MAX as u64)
 );
 
-pub const BACKOFF_FIRST: Duration = Duration::from_secs(1);
+pub const BACKOFF_FIRST: std::time::Duration = std::time::Duration::from_secs(1);
 
-pub const BACKOFF_MAX: Duration = Duration::from_mins(10);
+pub const BACKOFF_MAX: std::time::Duration = std::time::Duration::from_mins(10);
 
 pub const ADDRESSES_MAX: usize = 64;
 
@@ -55,7 +45,7 @@ impl Try {
     }
 
     #[must_use]
-    pub fn pause(self) -> Option<Duration> {
+    pub fn pause(self) -> Option<std::time::Duration> {
         if self.0 == TRIES_MAX {
             return None;
         }
@@ -67,8 +57,10 @@ impl Try {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, AsExpression)]
-#[diesel(sql_type = sql_types::OutboxAddress)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, diesel::expression::AsExpression,
+)]
+#[diesel(sql_type = crate::schema::sql_types::OutboxAddress)]
 pub struct Address(&'static str);
 
 impl Address {
@@ -80,7 +72,7 @@ impl Address {
 
     #[must_use]
     pub const fn is_valid(address: &str) -> bool {
-        super::is_words(address, ADDRESS_SIZE_MAX)
+        crate::queries::is_words(address, ADDRESS_SIZE_MAX)
     }
 
     #[must_use]
@@ -89,23 +81,34 @@ impl Address {
     }
 }
 
-impl ToSql<sql_types::OutboxAddress, Pg> for Address {
-    fn to_sql<'bytes>(&'bytes self, out: &mut Output<'bytes, '_, Pg>) -> serialize::Result {
-        ToSql::<Text, Pg>::to_sql(self.0, &mut out.reborrow())
+impl diesel::serialize::ToSql<crate::schema::sql_types::OutboxAddress, diesel::pg::Pg> for Address {
+    fn to_sql<'bytes>(
+        &'bytes self,
+        out: &mut diesel::serialize::Output<'bytes, '_, diesel::pg::Pg>,
+    ) -> diesel::serialize::Result {
+        diesel::serialize::ToSql::<diesel::sql_types::Text, diesel::pg::Pg>::to_sql(
+            self.0,
+            &mut out.reborrow(),
+        )
     }
 }
 
-#[derive(Debug, FromSqlRow)]
+#[derive(Debug, diesel::deserialize::FromSqlRow)]
 struct AddressText(String);
 
-impl FromSql<sql_types::OutboxAddress, Pg> for AddressText {
-    fn from_sql(bytes: PgValue<'_>) -> deserialize::Result<Self> {
-        FromSql::<Text, Pg>::from_sql(bytes).map(Self)
+impl diesel::deserialize::FromSql<crate::schema::sql_types::OutboxAddress, diesel::pg::Pg>
+    for AddressText
+{
+    fn from_sql(bytes: diesel::pg::PgValue<'_>) -> diesel::deserialize::Result<Self> {
+        diesel::deserialize::FromSql::<diesel::sql_types::Text, diesel::pg::Pg>::from_sql(bytes)
+            .map(Self)
     }
 }
 
-#[derive(Debug, Clone, PartialEq, AsExpression, FromSqlRow)]
-#[diesel(sql_type = Jsonb)]
+#[derive(
+    Debug, Clone, PartialEq, diesel::expression::AsExpression, diesel::deserialize::FromSqlRow,
+)]
+#[diesel(sql_type = diesel::sql_types::Jsonb)]
 pub struct Payload(serde_json::Value);
 
 #[derive(Debug, PartialEq, Eq)]
@@ -153,7 +156,7 @@ impl std::io::Write for Counted {
     }
 }
 
-impl Deref for Payload {
+impl std::ops::Deref for Payload {
     type Target = serde_json::Value;
 
     fn deref(&self) -> &Self::Target {
@@ -161,23 +164,40 @@ impl Deref for Payload {
     }
 }
 
-impl ToSql<Jsonb, Pg> for Payload {
-    fn to_sql<'bytes>(&'bytes self, out: &mut Output<'bytes, '_, Pg>) -> serialize::Result {
-        ToSql::<Jsonb, Pg>::to_sql(&self.0, &mut out.reborrow())
+impl diesel::serialize::ToSql<diesel::sql_types::Jsonb, diesel::pg::Pg> for Payload {
+    fn to_sql<'bytes>(
+        &'bytes self,
+        out: &mut diesel::serialize::Output<'bytes, '_, diesel::pg::Pg>,
+    ) -> diesel::serialize::Result {
+        diesel::serialize::ToSql::<diesel::sql_types::Jsonb, diesel::pg::Pg>::to_sql(
+            &self.0,
+            &mut out.reborrow(),
+        )
     }
 }
 
-impl FromSql<Jsonb, Pg> for Payload {
-    fn from_sql(bytes: PgValue<'_>) -> deserialize::Result<Self> {
-        FromSql::<Jsonb, Pg>::from_sql(bytes).map(Self)
+impl diesel::deserialize::FromSql<diesel::sql_types::Jsonb, diesel::pg::Pg> for Payload {
+    fn from_sql(bytes: diesel::pg::PgValue<'_>) -> diesel::deserialize::Result<Self> {
+        diesel::deserialize::FromSql::<diesel::sql_types::Jsonb, diesel::pg::Pg>::from_sql(bytes)
+            .map(Self)
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, AsExpression, FromSqlRow)]
-#[diesel(sql_type = BigInt)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    diesel::expression::AsExpression,
+    diesel::deserialize::FromSqlRow,
+)]
+#[diesel(sql_type = diesel::sql_types::BigInt)]
 pub struct MessageId(i64);
 
-impl Deref for MessageId {
+impl std::ops::Deref for MessageId {
     type Target = i64;
 
     fn deref(&self) -> &Self::Target {
@@ -185,30 +205,37 @@ impl Deref for MessageId {
     }
 }
 
-impl FromSql<BigInt, Pg> for MessageId {
-    fn from_sql(bytes: PgValue<'_>) -> deserialize::Result<Self> {
-        FromSql::<BigInt, Pg>::from_sql(bytes).map(Self)
+impl diesel::deserialize::FromSql<diesel::sql_types::BigInt, diesel::pg::Pg> for MessageId {
+    fn from_sql(bytes: diesel::pg::PgValue<'_>) -> diesel::deserialize::Result<Self> {
+        diesel::deserialize::FromSql::<diesel::sql_types::BigInt, diesel::pg::Pg>::from_sql(bytes)
+            .map(Self)
     }
 }
 
-impl ToSql<BigInt, Pg> for MessageId {
-    fn to_sql<'bytes>(&'bytes self, out: &mut Output<'bytes, '_, Pg>) -> serialize::Result {
-        ToSql::<BigInt, Pg>::to_sql(&self.0, &mut out.reborrow())
+impl diesel::serialize::ToSql<diesel::sql_types::BigInt, diesel::pg::Pg> for MessageId {
+    fn to_sql<'bytes>(
+        &'bytes self,
+        out: &mut diesel::serialize::Output<'bytes, '_, diesel::pg::Pg>,
+    ) -> diesel::serialize::Result {
+        diesel::serialize::ToSql::<diesel::sql_types::BigInt, diesel::pg::Pg>::to_sql(
+            &self.0,
+            &mut out.reborrow(),
+        )
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, AsExpression)]
-#[diesel(sql_type = sql_types::OutboxError)]
+#[derive(Debug, Clone, PartialEq, Eq, diesel::expression::AsExpression)]
+#[diesel(sql_type = crate::schema::sql_types::OutboxError)]
 pub struct OutboxError(String);
 
 impl OutboxError {
     #[must_use]
     pub fn cut(text: &str) -> Self {
-        Self(super::cut(text, ERROR_SIZE_MAX))
+        Self(crate::queries::cut(text, ERROR_SIZE_MAX))
     }
 }
 
-impl Deref for OutboxError {
+impl std::ops::Deref for OutboxError {
     type Target = str;
 
     fn deref(&self) -> &Self::Target {
@@ -216,36 +243,51 @@ impl Deref for OutboxError {
     }
 }
 
-impl ToSql<sql_types::OutboxError, Pg> for OutboxError {
-    fn to_sql<'bytes>(&'bytes self, out: &mut Output<'bytes, '_, Pg>) -> serialize::Result {
-        ToSql::<Text, Pg>::to_sql(self.0.as_str(), &mut out.reborrow())
+impl diesel::serialize::ToSql<crate::schema::sql_types::OutboxError, diesel::pg::Pg>
+    for OutboxError
+{
+    fn to_sql<'bytes>(
+        &'bytes self,
+        out: &mut diesel::serialize::Output<'bytes, '_, diesel::pg::Pg>,
+    ) -> diesel::serialize::Result {
+        diesel::serialize::ToSql::<diesel::sql_types::Text, diesel::pg::Pg>::to_sql(
+            self.0.as_str(),
+            &mut out.reborrow(),
+        )
     }
 }
 
-diesel::infix_operator!(Plus, " + ", sql_types::NonNegativeSmallint, backend: Pg);
+diesel::infix_operator!(
+    Plus,
+    " + ",
+    crate::schema::sql_types::NonNegativeSmallint,
+    backend: diesel::pg::Pg
+);
 
-fn tries_max() -> NonNegativeSmallint {
-    NonNegativeSmallint::try_from(TRIES_MAX).unwrap_or_else(|_| unreachable!("{TRIES_MAX}"))
+fn tries_max() -> crate::types::NonNegativeSmallint {
+    crate::types::NonNegativeSmallint::try_from(TRIES_MAX)
+        .unwrap_or_else(|_| unreachable!("{TRIES_MAX}"))
 }
 
 pub async fn send(
-    connection: &mut WriteConnection<'_>,
+    connection: &mut crate::WriteConnection<'_>,
     address: Address,
     payload: &Payload,
-) -> Result<MessageId, Error> {
+) -> Result<MessageId, crate::Error> {
     let now = connection.now();
-    let none_yet = NonNegativeSmallint::try_from(0).unwrap_or_else(|_| unreachable!());
-    let insert = diesel::insert_into(outbox::table).values((
-        outbox::address.eq(address),
-        outbox::payload.eq(payload),
-        outbox::created_at.eq(now),
-        outbox::attempts.eq(none_yet),
-        outbox::available_at.eq(now),
-        outbox::claim.eq(None::<Uuidv7>),
-        outbox::last_error.eq(None::<OutboxError>),
-        outbox::dead_at.eq(None::<TransactionAt>),
+    let none_yet =
+        crate::types::NonNegativeSmallint::try_from(0).unwrap_or_else(|_| unreachable!());
+    let insert = diesel::insert_into(crate::schema::outbox::table).values((
+        crate::schema::outbox::address.eq(address),
+        crate::schema::outbox::payload.eq(payload),
+        crate::schema::outbox::created_at.eq(now),
+        crate::schema::outbox::attempts.eq(none_yet),
+        crate::schema::outbox::available_at.eq(now),
+        crate::schema::outbox::claim.eq(None::<crate::types::Uuidv7>),
+        crate::schema::outbox::last_error.eq(None::<OutboxError>),
+        crate::schema::outbox::dead_at.eq(None::<crate::TransactionAt>),
     ));
-    insert.returning(outbox::id).get_one(connection).await
+    insert.returning(crate::schema::outbox::id).get_one(connection).await
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -286,7 +328,7 @@ impl Claimed {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Hold {
     id: MessageId,
-    token: Uuidv7,
+    token: crate::types::Uuidv7,
     tries: Try,
 }
 
@@ -297,53 +339,57 @@ impl Hold {
     }
 }
 
-#[derive(Queryable, Selectable)]
-#[diesel(table_name = outbox, check_for_backend(diesel::pg::Pg))]
+#[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
+#[diesel(table_name = crate::schema::outbox, check_for_backend(diesel::pg::Pg))]
 struct ClaimedRow {
     id: MessageId,
     address: AddressText,
     payload: Payload,
-    attempts: NonNegativeSmallint,
+    attempts: crate::types::NonNegativeSmallint,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Claim {
-    pub now: OffsetDateTime,
+    pub now: time::OffsetDateTime,
     pub messages: Vec<Claimed>,
     pub buried: usize,
-    pub next_due: Option<OffsetDateTime>,
+    pub next_due: Option<time::OffsetDateTime>,
 }
 
 pub async fn claim(
-    connection: &mut WriteConnection<'_>,
+    connection: &mut crate::WriteConnection<'_>,
     addresses: &[Address],
-    batch: NonZeroU16,
-) -> Result<Claim, Error> {
+    batch: std::num::NonZeroU16,
+) -> Result<Claim, crate::Error> {
     assert!(!addresses.is_empty(), "a claim of no address claims nothing");
     assert!(addresses.len() <= ADDRESSES_MAX, "{} addresses", addresses.len());
     let now = connection.now();
     let buried = bury_expired(connection, addresses, batch).await?;
 
-    let token = Uuidv7::new(now);
-    let due = diesel::alias!(outbox as due);
-    let available_at = due.field(outbox::available_at);
+    let token = crate::types::Uuidv7::new(now);
+    let due = diesel::alias!(crate::schema::outbox as due);
+    let available_at = due.field(crate::schema::outbox::available_at);
     let ids = due
-        .select(due.field(outbox::id))
-        .filter(due.field(outbox::dead_at).is_null())
+        .select(due.field(crate::schema::outbox::id))
+        .filter(due.field(crate::schema::outbox::dead_at).is_null())
         .filter(available_at.le(now))
-        .filter(due.field(outbox::attempts).lt(tries_max()))
-        .filter(due.field(outbox::address).eq_any(addresses))
+        .filter(due.field(crate::schema::outbox::attempts).lt(tries_max()))
+        .filter(due.field(crate::schema::outbox::address).eq_any(addresses))
         .order(available_at)
         .limit(i64::from(batch.get()))
         .for_update()
         .skip_locked();
-    let one = NonNegativeSmallint::try_from(1).unwrap_or_else(|_| unreachable!());
-    let take = diesel::update(outbox::table.filter(outbox::id.eq_any(ids))).set((
-        outbox::attempts
-            .eq(Plus::new(outbox::attempts, one.into_sql::<sql_types::NonNegativeSmallint>())),
-        outbox::available_at.eq(now.get() + CLAIM_FOR),
-        outbox::claim.eq(Some(token)),
-    ));
+    let one = crate::types::NonNegativeSmallint::try_from(1).unwrap_or_else(|_| unreachable!());
+    let take =
+        diesel::update(crate::schema::outbox::table.filter(crate::schema::outbox::id.eq_any(ids)))
+            .set((
+                crate::schema::outbox::attempts.eq(Plus::new(
+                    crate::schema::outbox::attempts,
+                    one.into_sql::<crate::schema::sql_types::NonNegativeSmallint>(),
+                )),
+                crate::schema::outbox::available_at.eq(now.get() + CLAIM_FOR),
+                crate::schema::outbox::claim.eq(Some(token)),
+            ));
     let rows: Vec<ClaimedRow> =
         take.returning(ClaimedRow::as_returning()).get_at_most(connection, batch.get()).await?;
     let messages = rows.into_iter().map(|row| claimed(row, addresses, token)).collect();
@@ -352,7 +398,7 @@ pub async fn claim(
     Ok(Claim { now: now.get(), messages, buried, next_due })
 }
 
-fn claimed(row: ClaimedRow, addresses: &[Address], token: Uuidv7) -> Claimed {
+fn claimed(row: ClaimedRow, addresses: &[Address], token: crate::types::Uuidv7) -> Claimed {
     let ClaimedRow { id, address, payload, attempts } = row;
     let Some(address) = addresses.iter().copied().find(|named| named.get() == address.0) else {
         unreachable!("{id:?}: a claim of {addresses:?} took a message to {:?}", address.0);
@@ -364,78 +410,87 @@ fn claimed(row: ClaimedRow, addresses: &[Address], token: Uuidv7) -> Claimed {
 }
 
 async fn bury_expired(
-    connection: &mut WriteConnection<'_>,
+    connection: &mut crate::WriteConnection<'_>,
     addresses: &[Address],
-    batch: NonZeroU16,
-) -> Result<usize, Error> {
+    batch: std::num::NonZeroU16,
+) -> Result<usize, crate::Error> {
     let now = connection.now();
-    let expired = diesel::alias!(outbox as expired);
+    let expired = diesel::alias!(crate::schema::outbox as expired);
     let ids = expired
-        .select(expired.field(outbox::id))
-        .filter(expired.field(outbox::dead_at).is_null())
-        .filter(expired.field(outbox::available_at).le(now))
-        .filter(expired.field(outbox::attempts).ge(tries_max()))
-        .filter(expired.field(outbox::address).eq_any(addresses))
+        .select(expired.field(crate::schema::outbox::id))
+        .filter(expired.field(crate::schema::outbox::dead_at).is_null())
+        .filter(expired.field(crate::schema::outbox::available_at).le(now))
+        .filter(expired.field(crate::schema::outbox::attempts).ge(tries_max()))
+        .filter(expired.field(crate::schema::outbox::address).eq_any(addresses))
         .limit(i64::from(batch.get()))
         .for_update()
         .skip_locked();
     let error =
         OutboxError::cut("the claim of its last try expired, as its worker died or ran past it");
-    let bury = diesel::update(outbox::table.filter(outbox::id.eq_any(ids))).set((
-        outbox::dead_at.eq(Some(now)),
-        outbox::claim.eq(None::<Uuidv7>),
-        outbox::last_error.eq(Some(error)),
-    ));
+    let bury =
+        diesel::update(crate::schema::outbox::table.filter(crate::schema::outbox::id.eq_any(ids)))
+            .set((
+                crate::schema::outbox::dead_at.eq(Some(now)),
+                crate::schema::outbox::claim.eq(None::<crate::types::Uuidv7>),
+                crate::schema::outbox::last_error.eq(Some(error)),
+            ));
     bury.execute_at_most(connection, usize::from(batch.get())).await
 }
 
 async fn first_due(
-    connection: &mut WriteConnection<'_>,
+    connection: &mut crate::WriteConnection<'_>,
     addresses: &[Address],
-) -> Result<Option<OffsetDateTime>, Error> {
-    let first = outbox::table
-        .select(outbox::available_at)
-        .filter(outbox::dead_at.is_null())
-        .filter(outbox::address.eq_any(addresses))
-        .order(outbox::available_at)
-        .load_page(connection, NonZeroU16::MIN)
+) -> Result<Option<time::OffsetDateTime>, crate::Error> {
+    let first = crate::schema::outbox::table
+        .select(crate::schema::outbox::available_at)
+        .filter(crate::schema::outbox::dead_at.is_null())
+        .filter(crate::schema::outbox::address.eq_any(addresses))
+        .order(crate::schema::outbox::available_at)
+        .load_page(connection, std::num::NonZeroU16::MIN)
         .await?;
     Ok(first.into_rows().into_iter().next())
 }
 
-pub async fn finish(connection: &mut WriteConnection<'_>, hold: Hold) -> Result<bool, Error> {
-    let ours = outbox::table.find(hold.id).filter(outbox::claim.eq(hold.token));
+pub async fn finish(
+    connection: &mut crate::WriteConnection<'_>,
+    hold: Hold,
+) -> Result<bool, crate::Error> {
+    let ours = crate::schema::outbox::table
+        .find(hold.id)
+        .filter(crate::schema::outbox::claim.eq(hold.token));
     diesel::delete(ours).execute_at_most_one(connection).await
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PutBack {
-    Retry { at: OffsetDateTime },
+    Retry { at: time::OffsetDateTime },
     Dead,
     Lost,
 }
 
 pub async fn fail(
-    connection: &mut WriteConnection<'_>,
+    connection: &mut crate::WriteConnection<'_>,
     hold: Hold,
     error: &OutboxError,
-) -> Result<PutBack, Error> {
+) -> Result<PutBack, crate::Error> {
     let now = connection.now();
-    let ours = outbox::table.find(hold.id).filter(outbox::claim.eq(hold.token));
+    let ours = crate::schema::outbox::table
+        .find(hold.id)
+        .filter(crate::schema::outbox::claim.eq(hold.token));
     if let Some(pause) = hold.tries.pause() {
         let at = now.get() + pause;
         let back = diesel::update(ours).set((
-            outbox::available_at.eq(at),
-            outbox::claim.eq(None::<Uuidv7>),
-            outbox::last_error.eq(Some(error)),
+            crate::schema::outbox::available_at.eq(at),
+            crate::schema::outbox::claim.eq(None::<crate::types::Uuidv7>),
+            crate::schema::outbox::last_error.eq(Some(error)),
         ));
         let put = back.execute_at_most_one(connection).await?;
         Ok(if put { PutBack::Retry { at } } else { PutBack::Lost })
     } else {
         let bury = diesel::update(ours).set((
-            outbox::dead_at.eq(Some(now)),
-            outbox::claim.eq(None::<Uuidv7>),
-            outbox::last_error.eq(Some(error)),
+            crate::schema::outbox::dead_at.eq(Some(now)),
+            crate::schema::outbox::claim.eq(None::<crate::types::Uuidv7>),
+            crate::schema::outbox::last_error.eq(Some(error)),
         ));
         let buried = bury.execute_at_most_one(connection).await?;
         Ok(if buried { PutBack::Dead } else { PutBack::Lost })
@@ -450,16 +505,17 @@ pub struct Counts {
 }
 
 pub async fn count_by_state(
-    connection: &mut ReadConnection<'_>,
+    connection: &mut crate::ReadConnection<'_>,
     addresses: &[Address],
-) -> Result<Counts, Error> {
+) -> Result<Counts, crate::Error> {
     assert!(addresses.len() <= ADDRESSES_MAX, "{} addresses", addresses.len());
-    let live = || outbox::table.filter(outbox::dead_at.is_null());
-    let waiting = live().filter(outbox::address.eq_any(addresses)).count();
+    let live = || crate::schema::outbox::table.filter(crate::schema::outbox::dead_at.is_null());
+    let waiting = live().filter(crate::schema::outbox::address.eq_any(addresses)).count();
     let waiting: i64 = waiting.load_one(connection).await?;
-    let unhandled = live().filter(outbox::address.ne_all(addresses)).count();
+    let unhandled = live().filter(crate::schema::outbox::address.ne_all(addresses)).count();
     let unhandled: i64 = unhandled.load_one(connection).await?;
-    let dead = outbox::table.filter(outbox::dead_at.is_not_null()).count();
+    let dead =
+        crate::schema::outbox::table.filter(crate::schema::outbox::dead_at.is_not_null()).count();
     let dead: i64 = dead.load_one(connection).await?;
     let count = |counted: i64| u64::try_from(counted).unwrap_or_else(|_| unreachable!("{counted}"));
     Ok(Counts { waiting: count(waiting), unhandled: count(unhandled), dead: count(dead) })
@@ -467,55 +523,72 @@ pub async fn count_by_state(
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
-
-    use super::{
-        BACKOFF_MAX, CLAIM_FOR, ERROR_SIZE_MAX, OutboxError, PAYLOAD_SIZE_MAX, Payload,
-        PayloadTooLarge, TRIES_MAX, Try,
-    };
-
     #[test]
     fn the_pause_doubles_from_a_second_to_ten_minutes_and_none_follows_the_last() {
-        let pauses: Vec<_> = (1..=TRIES_MAX)
-            .map(|tries| Try::new(tries).unwrap().pause().map(|pause| pause.as_secs()))
+        let pauses: Vec<_> = (1..=crate::queries::outbox::TRIES_MAX)
+            .map(|tries| {
+                crate::queries::outbox::Try::new(tries)
+                    .unwrap()
+                    .pause()
+                    .map(|pause| pause.as_secs())
+            })
             .collect();
         let doubling = [1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 600].map(Some);
         assert_eq!(pauses, [&doubling[..], &[None]].concat());
-        assert_eq!(BACKOFF_MAX, Duration::from_secs(600));
-        assert_eq!(TRIES_MAX, 12);
+        assert_eq!(crate::queries::outbox::BACKOFF_MAX, std::time::Duration::from_secs(600));
+        assert_eq!(crate::queries::outbox::TRIES_MAX, 12);
     }
 
     #[test]
     fn a_try_is_one_to_the_last() {
-        let tries = [i16::MIN, -1, 0, 1, TRIES_MAX, TRIES_MAX + 1, i16::MAX];
-        let made = tries.map(|tries| Try::new(tries).map(Try::get));
-        assert_eq!(made, [None, None, None, Some(1), Some(TRIES_MAX), None, None]);
+        let tries = [
+            i16::MIN,
+            -1,
+            0,
+            1,
+            crate::queries::outbox::TRIES_MAX,
+            crate::queries::outbox::TRIES_MAX + 1,
+            i16::MAX,
+        ];
+        let made = tries.map(|tries| {
+            crate::queries::outbox::Try::new(tries).map(crate::queries::outbox::Try::get)
+        });
+        assert_eq!(
+            made,
+            [None, None, None, Some(1), Some(crate::queries::outbox::TRIES_MAX), None, None]
+        );
     }
 
     #[test]
     fn a_claim_holds_for_seventy_seconds() {
-        assert_eq!(CLAIM_FOR, Duration::from_secs(70));
+        assert_eq!(crate::queries::outbox::CLAIM_FOR, std::time::Duration::from_secs(70));
     }
 
     #[test]
     fn a_payload_is_64_kib_of_json_at_most() {
-        assert_eq!(PAYLOAD_SIZE_MAX, 65_536);
+        assert_eq!(crate::queries::outbox::PAYLOAD_SIZE_MAX, 65_536);
         let most = serde_json::Value::String("x".repeat(65_534));
-        assert_eq!(Payload::new(most.clone()).unwrap().into_value(), most);
+        assert_eq!(crate::queries::outbox::Payload::new(most.clone()).unwrap().into_value(), most);
         let past = serde_json::Value::String("x".repeat(65_535));
-        let past = Payload::new(past).unwrap_err();
-        assert_eq!(past, PayloadTooLarge(65_537));
+        let past = crate::queries::outbox::Payload::new(past).unwrap_err();
+        assert_eq!(past, crate::queries::outbox::PayloadTooLarge(65_537));
         assert_eq!(past.to_string(), "a payload of 65537 bytes, past the 65536 at most");
     }
 
     #[test]
     fn a_cut_is_text_that_the_column_takes() {
-        assert_eq!(&*OutboxError::cut("refused"), "refused");
-        assert_eq!(&*OutboxError::cut("a\0b"), "a\u{FFFD}b");
-        assert_eq!(&*OutboxError::cut(""), "an error with no message");
-        let long = "x".repeat(ERROR_SIZE_MAX + 1);
-        assert_eq!(&*OutboxError::cut(&long), &long[..ERROR_SIZE_MAX]);
-        let across = format!("{}é", "x".repeat(ERROR_SIZE_MAX - 1));
-        assert_eq!(&*OutboxError::cut(&across), &across[..ERROR_SIZE_MAX - 1]);
+        assert_eq!(&*crate::queries::outbox::OutboxError::cut("refused"), "refused");
+        assert_eq!(&*crate::queries::outbox::OutboxError::cut("a\0b"), "a\u{FFFD}b");
+        assert_eq!(&*crate::queries::outbox::OutboxError::cut(""), "an error with no message");
+        let long = "x".repeat(crate::queries::outbox::ERROR_SIZE_MAX + 1);
+        assert_eq!(
+            &*crate::queries::outbox::OutboxError::cut(&long),
+            &long[..crate::queries::outbox::ERROR_SIZE_MAX]
+        );
+        let across = format!("{}é", "x".repeat(crate::queries::outbox::ERROR_SIZE_MAX - 1));
+        assert_eq!(
+            &*crate::queries::outbox::OutboxError::cut(&across),
+            &across[..crate::queries::outbox::ERROR_SIZE_MAX - 1]
+        );
     }
 }
