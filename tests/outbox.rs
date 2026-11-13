@@ -10,6 +10,8 @@ const QUIET: std::time::Duration = std::time::Duration::from_millis(500);
 
 const HOUR: std::time::Duration = std::time::Duration::from_hours(1);
 
+const LAST: i16 = database::queries::outbox::Policy::DEFAULT.tries_max().cast_signed();
+
 const CHILD_DATABASE_URL: &str = "OUTBOX_TEST_CHILD_DATABASE_URL";
 
 async fn setup() -> (database::testing::TestDatabase, tokio_postgres::Client) {
@@ -421,7 +423,7 @@ async fn a_failing_handler_is_tried_after_each_pause_and_after_the_last_its_mess
     until_listening(&client, 1).await;
     send(&database, &Refused).await;
 
-    for tries in 1..database::queries::outbox::TRIES_MAX {
+    for tries in 1..LAST {
         let tried = usize::try_from(tries).unwrap();
         let put_back = async || {
             let rows = rows(&client).await;
@@ -431,9 +433,10 @@ async fn a_failing_handler_is_tried_after_each_pause_and_after_the_last_its_mess
         let row = until("the try put back", put_back).await;
         assert_eq!(row.last_error, Some(format!("refused, call {tried}")));
         assert_eq!(REFUSALS.load(std::sync::atomic::Ordering::SeqCst), tried);
-        let pause = database::queries::outbox::Try::new(tries)
-            .and_then(database::queries::outbox::Try::pause)
-            .unwrap();
+        let pause =
+            database::queries::outbox::Try::new(tries, database::queries::outbox::Policy::DEFAULT)
+                .and_then(database::queries::outbox::Try::pause)
+                .unwrap();
         let pause = i64::try_from(pause.as_micros()).unwrap();
         let now = microseconds.load(std::sync::atomic::Ordering::SeqCst);
         assert_eq!(available_at(&client).await, now + pause);
@@ -454,12 +457,9 @@ async fn a_failing_handler_is_tried_after_each_pause_and_after_the_last_its_mess
         row.dead.then(|| row.clone())
     };
     let row = until("the message dead", dead).await;
-    let tries_max = usize::try_from(database::queries::outbox::TRIES_MAX).unwrap();
+    let tries_max = usize::try_from(LAST).unwrap();
     let state = (row.attempts, row.claimed, row.last_error.clone());
-    assert_eq!(
-        state,
-        (database::queries::outbox::TRIES_MAX, false, Some(format!("refused, call {tries_max}")))
-    );
+    assert_eq!(state, (LAST, false, Some(format!("refused, call {tries_max}"))));
 
     let year = i64::try_from(std::time::Duration::from_hours(24 * 365).as_micros()).unwrap();
     microseconds.fetch_add(year, std::sync::atomic::Ordering::SeqCst);
@@ -467,6 +467,72 @@ async fn a_failing_handler_is_tried_after_each_pause_and_after_the_last_its_mess
     worker.stop().await;
     assert_eq!(REFUSALS.load(std::sync::atomic::Ordering::SeqCst), tries_max);
     assert_eq!(rows(&client).await, [row]);
+}
+
+static ONCE_CALLS: std::sync::Mutex<Vec<scaffold::outbox::MessageId>> =
+    std::sync::Mutex::new(Vec::new());
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Once;
+
+impl scaffold::outbox::Message for Once {
+    const ADDRESS: scaffold::outbox::Address = scaffold::outbox::Address::new("once");
+    const TIME_TO_LIVE: Option<scaffold::outbox::TimeToLive> = None;
+    const RETRY: scaffold::outbox::Policy = scaffold::outbox::Policy::of(
+        1,
+        scaffold::outbox::Policy::DEFAULT.pause_first(),
+        scaffold::outbox::Policy::DEFAULT.pause_max(),
+    );
+}
+
+impl scaffold::outbox::Outside for Once {
+    fn handle(
+        _: scaffold::outbox::Context,
+        id: scaffold::outbox::MessageId,
+        _: Self,
+    ) -> impl Future<Output = Result<(), scaffold::outbox::Error>> {
+        let mut calls = ONCE_CALLS.lock().unwrap();
+        calls.push(id);
+        let handled = if calls.len() == 1 { Err("refused, the first call".into()) } else { Ok(()) };
+        std::future::ready(handled)
+    }
+}
+
+static ONCES: [scaffold::outbox::Handler; 1] = [scaffold::outbox::Handler::outside::<Once>()];
+
+#[tokio::test]
+async fn a_message_of_one_try_dies_at_its_first_failure_and_revived_is_handled_under_its_id() {
+    let (test_database, client) = setup().await;
+    let database = database_on(test_database.url());
+    let worker = Worker::start(&ONCES, database.clone(), HOUR);
+    until_listening(&client, 1).await;
+    let id = send(&database, &Once).await;
+
+    let dead = async || {
+        let rows = rows(&client).await;
+        let [row] = &rows[..] else { return None };
+        row.dead.then(|| row.clone())
+    };
+    let row = until("the message dead", dead).await;
+    let state = (row.attempts, row.claimed, row.last_error.as_deref());
+    assert_eq!(state, (1, false, Some("refused, the first call")));
+    assert_eq!(*ONCE_CALLS.lock().unwrap(), [id]);
+
+    let revived = database
+        .write(async |connection| {
+            database::queries::outbox::revive(
+                connection,
+                id,
+                &[<Once as scaffold::outbox::Message>::ADDRESS],
+            )
+            .await
+        })
+        .await
+        .unwrap();
+    assert_eq!(revived, database::queries::outbox::Revival::Revived);
+    until_empty(&client).await;
+    worker.stop().await;
+    assert_eq!(*ONCE_CALLS.lock().unwrap(), [id, id]);
 }
 
 static STALE_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -812,8 +878,9 @@ async fn a_payload_that_is_not_its_type_puts_its_message_back() {
     let (test_database, client) = setup().await;
     client
         .batch_execute(
-            "INSERT INTO outbox (address, payload, created_at, attempts, available_at)
-             VALUES ('faulty', '{\"fault\": \"Unknown\"}', now(), 0, now())",
+            "INSERT INTO outbox (address, payload, created_at, attempts, available_at, tries_max,
+               pause_first_ms, pause_max_ms, revivals)
+             VALUES ('faulty', '{\"fault\": \"Unknown\"}', now(), 0, now(), 12, 1000, 600000, 0)",
         )
         .await
         .unwrap();

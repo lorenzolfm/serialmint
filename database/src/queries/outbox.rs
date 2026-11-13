@@ -12,7 +12,11 @@ pub const ERROR_SIZE_MAX: usize = 1024;
 
 pub const PAYLOAD_SIZE_MAX: usize = 64 * 1024;
 
-pub const TRIES_MAX: i16 = 12;
+pub const POLICY_TRIES_MAX: u16 = 100;
+
+pub const PAUSE_MIN: std::time::Duration = std::time::Duration::from_millis(1);
+
+pub const PAUSE_MAX: std::time::Duration = std::time::Duration::from_hours(24);
 
 pub const HANDLING_MAX: std::time::Duration = std::time::Duration::from_secs(10);
 
@@ -26,13 +30,12 @@ const _: () = assert!(
             + crate::TRANSACTION_TIMEOUT.as_secs() * (crate::ATTEMPTS_MAX as u64)
 );
 
-pub const BACKOFF_FIRST: std::time::Duration = std::time::Duration::from_secs(1);
-
-pub const BACKOFF_MAX: std::time::Duration = std::time::Duration::from_mins(10);
-
 pub const ADDRESSES_MAX: usize = 64;
 
 pub const EXPIRED_MAX: std::num::NonZeroU16 = std::num::NonZeroU16::new(64).unwrap();
+
+#[cfg(feature = "testing")]
+pub const REVIVED_MAX: std::num::NonZeroU16 = std::num::NonZeroU16::new(1000).unwrap();
 
 const TIME_TO_LIVE_MIN: std::time::Duration = std::time::Duration::from_secs(1);
 
@@ -62,29 +65,175 @@ impl TimeToLive {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub struct Try(i16);
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Policy {
+    tries_max: i16,
+    pause_first: std::time::Duration,
+    pause_max: std::time::Duration,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PolicyError {
+    TriesMax(u16),
+    PartOfAMillisecond(std::time::Duration),
+    PauseFirstTooShort(std::time::Duration),
+    PauseMaxTooLong(std::time::Duration),
+    PauseFirstPastMax { first: std::time::Duration, max: std::time::Duration },
+}
+
+impl std::fmt::Display for PolicyError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::TriesMax(tries_max) => {
+                write!(formatter, "{tries_max} tries, where a policy takes 1 to {POLICY_TRIES_MAX}")
+            },
+            Self::PartOfAMillisecond(pause) => {
+                write!(formatter, "a pause of {pause:?}, which isn't whole milliseconds")
+            },
+            Self::PauseFirstTooShort(pause) => {
+                write!(formatter, "a first pause of {pause:?}, short of the {PAUSE_MIN:?} at least")
+            },
+            Self::PauseMaxTooLong(pause) => {
+                write!(formatter, "a longest pause of {pause:?}, past the {PAUSE_MAX:?} at most")
+            },
+            Self::PauseFirstPastMax { first, max } => {
+                write!(formatter, "a first pause of {first:?}, past the longest of {max:?}")
+            },
+        }
+    }
+}
+
+impl std::error::Error for PolicyError {}
+
+impl Policy {
+    pub const DEFAULT: Self =
+        Self::of(12, std::time::Duration::from_secs(1), std::time::Duration::from_mins(10));
+
+    #[must_use]
+    pub const fn of(
+        tries_max: u16,
+        pause_first: std::time::Duration,
+        pause_max: std::time::Duration,
+    ) -> Self {
+        let made = Self::new(tries_max, pause_first, pause_max);
+        assert!(made.is_ok(), "a retry policy within the outbox's bounds");
+        match made {
+            Ok(policy) => policy,
+            Err(_) => unreachable!(),
+        }
+    }
+
+    pub const fn new(
+        tries_max: u16,
+        pause_first: std::time::Duration,
+        pause_max: std::time::Duration,
+    ) -> Result<Self, PolicyError> {
+        if tries_max == 0 || tries_max > POLICY_TRIES_MAX {
+            return Err(PolicyError::TriesMax(tries_max));
+        }
+        if !whole_milliseconds(pause_first) {
+            return Err(PolicyError::PartOfAMillisecond(pause_first));
+        }
+        if !whole_milliseconds(pause_max) {
+            return Err(PolicyError::PartOfAMillisecond(pause_max));
+        }
+        if pause_first.as_nanos() < PAUSE_MIN.as_nanos() {
+            return Err(PolicyError::PauseFirstTooShort(pause_first));
+        }
+        if pause_max.as_nanos() > PAUSE_MAX.as_nanos() {
+            return Err(PolicyError::PauseMaxTooLong(pause_max));
+        }
+        if pause_first.as_nanos() > pause_max.as_nanos() {
+            return Err(PolicyError::PauseFirstPastMax { first: pause_first, max: pause_max });
+        }
+        Ok(Self { tries_max: tries_max.cast_signed(), pause_first, pause_max })
+    }
+
+    #[must_use]
+    pub const fn tries_max(self) -> u16 {
+        self.tries_max.unsigned_abs()
+    }
+
+    #[must_use]
+    pub const fn pause_first(self) -> std::time::Duration {
+        self.pause_first
+    }
+
+    #[must_use]
+    pub const fn pause_max(self) -> std::time::Duration {
+        self.pause_max
+    }
+
+    fn columns(
+        self,
+    ) -> (
+        crate::types::PositiveSmallint,
+        crate::types::PositiveInteger,
+        crate::types::PositiveInteger,
+    ) {
+        let tries_max = crate::types::PositiveSmallint::try_from(self.tries_max)
+            .unwrap_or_else(|_| unreachable!("{self:?}"));
+        let milliseconds = |pause: std::time::Duration| {
+            let milliseconds =
+                i32::try_from(pause.as_millis()).unwrap_or_else(|_| unreachable!("{self:?}"));
+            crate::types::PositiveInteger::try_from(milliseconds)
+                .unwrap_or_else(|_| unreachable!("{self:?}"))
+        };
+        (tries_max, milliseconds(self.pause_first), milliseconds(self.pause_max))
+    }
+
+    fn of_columns(
+        id: MessageId,
+        tries_max: crate::types::PositiveSmallint,
+        pause_first: crate::types::PositiveInteger,
+        pause_max: crate::types::PositiveInteger,
+    ) -> Self {
+        let duration = |milliseconds: crate::types::PositiveInteger| {
+            std::time::Duration::from_millis(u64::from((*milliseconds).unsigned_abs()))
+        };
+        let tries_max = (*tries_max).unsigned_abs();
+        let policy = Self::new(tries_max, duration(pause_first), duration(pause_max));
+        policy
+            .unwrap_or_else(|error| unreachable!("{id:?}: a row's policy that is refused: {error}"))
+    }
+}
+
+const fn whole_milliseconds(pause: std::time::Duration) -> bool {
+    pause.subsec_nanos() % 1_000_000 == 0
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Try {
+    tries: i16,
+    policy: Policy,
+}
 
 impl Try {
     #[must_use]
-    pub fn new(tries: i16) -> Option<Self> {
-        (1..=TRIES_MAX).contains(&tries).then_some(Self(tries))
+    pub fn new(tries: i16, policy: Policy) -> Option<Self> {
+        (1..=policy.tries_max).contains(&tries).then_some(Self { tries, policy })
     }
 
     #[must_use]
     pub const fn get(self) -> i16 {
-        self.0
+        self.tries
+    }
+
+    #[must_use]
+    pub const fn policy(self) -> Policy {
+        self.policy
     }
 
     #[must_use]
     pub fn pause(self) -> Option<std::time::Duration> {
-        if self.0 == TRIES_MAX {
+        let Policy { tries_max, pause_first, pause_max } = self.policy;
+        if self.tries == tries_max {
             return None;
         }
-        let doublings = u32::from(self.0.unsigned_abs() - 1);
-        let pause = 2_u32.checked_pow(doublings).and_then(|times| BACKOFF_FIRST.checked_mul(times));
-        let pause = pause.map_or(BACKOFF_MAX, |pause| pause.min(BACKOFF_MAX));
-        assert!(pause >= BACKOFF_FIRST && pause <= BACKOFF_MAX, "{pause:?}");
+        let doublings = u32::from(self.tries.unsigned_abs() - 1);
+        let pause = 2_u32.checked_pow(doublings).and_then(|times| pause_first.checked_mul(times));
+        let pause = pause.map_or(pause_max, |pause| pause.min(pause_max));
+        assert!(pause >= pause_first && pause <= pause_max, "{pause:?}");
         Some(pause)
     }
 }
@@ -229,6 +378,16 @@ impl diesel::deserialize::FromSql<diesel::sql_types::Jsonb, diesel::pg::Pg> for 
 #[diesel(sql_type = diesel::sql_types::BigInt)]
 pub struct MessageId(i64);
 
+#[cfg(feature = "testing")]
+impl MessageId {
+    #[must_use]
+    pub fn parse(text: &str) -> Option<Self> {
+        let digits = !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit());
+        let id: i64 = text.parse().ok().filter(|_| digits)?;
+        (id > 0).then_some(Self(id))
+    }
+}
+
 impl std::ops::Deref for MessageId {
     type Target = i64;
 
@@ -256,7 +415,9 @@ impl diesel::serialize::ToSql<diesel::sql_types::BigInt, diesel::pg::Pg> for Mes
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, diesel::expression::AsExpression)]
+#[derive(
+    Debug, Clone, PartialEq, Eq, diesel::expression::AsExpression, diesel::deserialize::FromSqlRow,
+)]
 #[diesel(sql_type = crate::schema::sql_types::OutboxError)]
 pub struct OutboxError(String);
 
@@ -289,28 +450,48 @@ impl diesel::serialize::ToSql<crate::schema::sql_types::OutboxError, diesel::pg:
     }
 }
 
+impl diesel::deserialize::FromSql<crate::schema::sql_types::OutboxError, diesel::pg::Pg>
+    for OutboxError
+{
+    fn from_sql(bytes: diesel::pg::PgValue<'_>) -> diesel::deserialize::Result<Self> {
+        diesel::deserialize::FromSql::<diesel::sql_types::Text, diesel::pg::Pg>::from_sql(bytes)
+            .map(Self)
+    }
+}
+
 diesel::infix_operator!(
-    Plus,
+    PlusSmallint,
     " + ",
     crate::schema::sql_types::NonNegativeSmallint,
     backend: diesel::pg::Pg
 );
 
-fn tries_max() -> crate::types::NonNegativeSmallint {
-    crate::types::NonNegativeSmallint::try_from(TRIES_MAX)
-        .unwrap_or_else(|_| unreachable!("{TRIES_MAX}"))
-}
+diesel::infix_operator!(ShortOf, " < ", backend: diesel::pg::Pg);
+
+diesel::infix_operator!(NotShortOf, " >= ", backend: diesel::pg::Pg);
+
+#[cfg(feature = "testing")]
+diesel::infix_operator!(
+    PlusInteger,
+    " + ",
+    crate::schema::sql_types::NonNegativeInteger,
+    backend: diesel::pg::Pg
+);
 
 pub async fn send(
     connection: &mut crate::WriteConnection<'_>,
     address: Address,
     payload: &Payload,
     time_to_live: Option<TimeToLive>,
+    policy: Policy,
 ) -> Result<MessageId, crate::Error> {
     let now = connection.now();
     let none_yet =
         crate::types::NonNegativeSmallint::try_from(0).unwrap_or_else(|_| unreachable!());
+    let never_revived =
+        crate::types::NonNegativeInteger::try_from(0).unwrap_or_else(|_| unreachable!());
     let expires_at = time_to_live.map(|time_to_live| now.get() + time_to_live.get());
+    let (tries_max, pause_first, pause_max) = policy.columns();
     let insert = diesel::insert_into(crate::schema::outbox::table).values((
         crate::schema::outbox::address.eq(address),
         crate::schema::outbox::payload.eq(payload),
@@ -322,6 +503,10 @@ pub async fn send(
         crate::schema::outbox::dead_at.eq(None::<crate::TransactionAt>),
         crate::schema::outbox::expires_at.eq(expires_at),
         crate::schema::outbox::expired_at.eq(None::<crate::TransactionAt>),
+        crate::schema::outbox::tries_max.eq(tries_max),
+        crate::schema::outbox::pause_first_ms.eq(pause_first),
+        crate::schema::outbox::pause_max_ms.eq(pause_max),
+        crate::schema::outbox::revivals.eq(never_revived),
     ));
     insert.returning(crate::schema::outbox::id).get_one(connection).await
 }
@@ -384,6 +569,9 @@ struct ClaimedRow {
     payload: Payload,
     attempts: crate::types::NonNegativeSmallint,
     expires_at: Option<time::OffsetDateTime>,
+    tries_max: crate::types::PositiveSmallint,
+    pause_first_ms: crate::types::PositiveInteger,
+    pause_max_ms: crate::types::PositiveInteger,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -425,7 +613,10 @@ pub async fn claim(
                 .is_null()
                 .or(due.field(crate::schema::outbox::expires_at).gt(now)),
         )
-        .filter(due.field(crate::schema::outbox::attempts).lt(tries_max()))
+        .filter(ShortOf::new(
+            due.field(crate::schema::outbox::attempts),
+            due.field(crate::schema::outbox::tries_max),
+        ))
         .filter(due.field(crate::schema::outbox::address).eq_any(addresses))
         .order(available_at)
         .limit(i64::from(batch.get()))
@@ -435,7 +626,7 @@ pub async fn claim(
     let take =
         diesel::update(crate::schema::outbox::table.filter(crate::schema::outbox::id.eq_any(ids)))
             .set((
-                crate::schema::outbox::attempts.eq(Plus::new(
+                crate::schema::outbox::attempts.eq(PlusSmallint::new(
                     crate::schema::outbox::attempts,
                     one.into_sql::<crate::schema::sql_types::NonNegativeSmallint>(),
                 )),
@@ -451,9 +642,19 @@ pub async fn claim(
 }
 
 fn claimed(row: ClaimedRow, addresses: &[Address], token: crate::types::Uuidv7) -> Claimed {
-    let ClaimedRow { id, address, payload, attempts, expires_at } = row;
+    let ClaimedRow {
+        id,
+        address,
+        payload,
+        attempts,
+        expires_at,
+        tries_max,
+        pause_first_ms,
+        pause_max_ms,
+    } = row;
     let address = named(id, &address, addresses);
-    let Some(tries) = Try::new(*attempts) else {
+    let policy = Policy::of_columns(id, tries_max, pause_first_ms, pause_max_ms);
+    let Some(tries) = Try::new(*attempts, policy) else {
         unreachable!("{id:?}: try {}", *attempts);
     };
     Claimed { id, address, payload, hold: Hold { id, token, tries, expires_at } }
@@ -530,7 +731,10 @@ async fn bury_lapsed(
                 .is_null()
                 .or(lapsed.field(crate::schema::outbox::expires_at).gt(now)),
         )
-        .filter(lapsed.field(crate::schema::outbox::attempts).ge(tries_max()))
+        .filter(NotShortOf::new(
+            lapsed.field(crate::schema::outbox::attempts),
+            lapsed.field(crate::schema::outbox::tries_max),
+        ))
         .filter(lapsed.field(crate::schema::outbox::address).eq_any(addresses))
         .limit(i64::from(batch.get()))
         .for_update()
@@ -653,6 +857,200 @@ pub async fn fail(
     Ok(if put { ended } else { PutBack::Lost })
 }
 
+#[cfg(feature = "testing")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Revival {
+    Revived,
+    PastItsExpiry { expires_at: time::OffsetDateTime },
+    NoneDead,
+}
+
+#[cfg(feature = "testing")]
+pub async fn revive(
+    connection: &mut crate::WriteConnection<'_>,
+    id: MessageId,
+    addresses: &[Address],
+) -> Result<Revival, crate::Error> {
+    assert!(addresses.len() <= ADDRESSES_MAX, "{} addresses", addresses.len());
+    let now = connection.now();
+    let dead = || {
+        crate::schema::outbox::table
+            .find(id)
+            .filter(crate::schema::outbox::dead_at.is_not_null())
+            .filter(crate::schema::outbox::address.eq_any(addresses))
+    };
+    let living = dead().filter(
+        crate::schema::outbox::expires_at.is_null().or(crate::schema::outbox::expires_at.gt(now)),
+    );
+    if diesel::update(living).set(revived(now)).execute_at_most_one(connection).await? {
+        return Ok(Revival::Revived);
+    }
+    let past = dead()
+        .select(crate::schema::outbox::expires_at.assume_not_null())
+        .filter(crate::schema::outbox::expires_at.le(now));
+    let past = past.load_at_most_one(connection).await?;
+    Ok(past.map_or(Revival::NoneDead, |expires_at| Revival::PastItsExpiry { expires_at }))
+}
+
+#[cfg(feature = "testing")]
+pub async fn revive_all(
+    connection: &mut crate::WriteConnection<'_>,
+    address: Address,
+    addresses: &[Address],
+) -> Result<Vec<MessageId>, crate::Error> {
+    assert!(addresses.len() <= ADDRESSES_MAX, "{} addresses", addresses.len());
+    assert!(addresses.contains(&address), "{} is not handled", address.get());
+    let now = connection.now();
+    let dead = diesel::alias!(crate::schema::outbox as dead);
+    let ids = dead
+        .select(dead.field(crate::schema::outbox::id))
+        .filter(dead.field(crate::schema::outbox::dead_at).is_not_null())
+        .filter(dead.field(crate::schema::outbox::address).eq(address))
+        .filter(
+            dead.field(crate::schema::outbox::expires_at)
+                .is_null()
+                .or(dead.field(crate::schema::outbox::expires_at).gt(now)),
+        )
+        .order(dead.field(crate::schema::outbox::id))
+        .limit(i64::from(REVIVED_MAX.get()));
+    let revive =
+        diesel::update(crate::schema::outbox::table.filter(crate::schema::outbox::id.eq_any(ids)))
+            .set(revived(now));
+    let mut ids = revive
+        .returning(crate::schema::outbox::id)
+        .get_at_most(connection, REVIVED_MAX.get())
+        .await?;
+    ids.sort_unstable();
+    Ok(ids)
+}
+
+#[cfg(feature = "testing")]
+type Revived = (
+    diesel::dsl::Eq<crate::schema::outbox::dead_at, Option<crate::TransactionAt>>,
+    diesel::dsl::Eq<crate::schema::outbox::attempts, crate::types::NonNegativeSmallint>,
+    diesel::dsl::Eq<crate::schema::outbox::available_at, crate::TransactionAt>,
+    diesel::dsl::Eq<
+        crate::schema::outbox::revivals,
+        PlusInteger<
+            crate::schema::outbox::revivals,
+            diesel::dsl::AsExprOf<
+                crate::types::NonNegativeInteger,
+                crate::schema::sql_types::NonNegativeInteger,
+            >,
+        >,
+    >,
+);
+
+#[cfg(feature = "testing")]
+fn revived(now: crate::TransactionAt) -> Revived {
+    let none_yet =
+        crate::types::NonNegativeSmallint::try_from(0).unwrap_or_else(|_| unreachable!());
+    let one = crate::types::NonNegativeInteger::try_from(1).unwrap_or_else(|_| unreachable!());
+    (
+        crate::schema::outbox::dead_at.eq(None::<crate::TransactionAt>),
+        crate::schema::outbox::attempts.eq(none_yet),
+        crate::schema::outbox::available_at.eq(now),
+        crate::schema::outbox::revivals.eq(PlusInteger::new(
+            crate::schema::outbox::revivals,
+            one.into_sql::<crate::schema::sql_types::NonNegativeInteger>(),
+        )),
+    )
+}
+
+#[cfg(feature = "testing")]
+pub const DEAD_LISTED_MAX: std::num::NonZeroU16 = std::num::NonZeroU16::new(100).unwrap();
+
+#[cfg(feature = "testing")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Dead {
+    pub id: MessageId,
+    pub address: String,
+    pub created_at: time::OffsetDateTime,
+    pub dead_at: time::OffsetDateTime,
+    pub attempts: u16,
+    pub revivals: u32,
+    pub last_error: OutboxError,
+    pub expires_at: Option<time::OffsetDateTime>,
+}
+
+#[cfg(feature = "testing")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeadPage {
+    pub now: time::OffsetDateTime,
+    pub messages: Vec<Dead>,
+    pub more: bool,
+}
+
+#[cfg(feature = "testing")]
+#[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
+#[diesel(table_name = crate::schema::outbox, check_for_backend(diesel::pg::Pg))]
+struct DeadRow {
+    id: MessageId,
+    address: AddressText,
+    created_at: time::OffsetDateTime,
+    dead_at: Option<time::OffsetDateTime>,
+    attempts: crate::types::NonNegativeSmallint,
+    tries_max: crate::types::PositiveSmallint,
+    revivals: crate::types::NonNegativeInteger,
+    last_error: Option<OutboxError>,
+    expires_at: Option<time::OffsetDateTime>,
+}
+
+#[cfg(feature = "testing")]
+pub async fn dead(
+    connection: &mut crate::ReadConnection<'_>,
+    address: Option<Address>,
+    after: Option<MessageId>,
+) -> Result<DeadPage, crate::Error> {
+    let after = after.map_or(0, |after| after.0);
+    let dead = || {
+        crate::schema::outbox::table
+            .select(DeadRow::as_select())
+            .filter(crate::schema::outbox::dead_at.is_not_null())
+            .filter(crate::schema::outbox::id.gt(after))
+            .order(crate::schema::outbox::id)
+    };
+    let page = match address {
+        Some(address) => {
+            let of_address = dead().filter(crate::schema::outbox::address.eq(address));
+            of_address.load_page(connection, DEAD_LISTED_MAX).await?
+        },
+        None => dead().load_page(connection, DEAD_LISTED_MAX).await?,
+    };
+    let more = page.more_after().is_some();
+    let messages = page.into_rows().into_iter().map(dead_of).collect();
+    Ok(DeadPage { now: connection.now().get(), messages, more })
+}
+
+#[cfg(feature = "testing")]
+fn dead_of(row: DeadRow) -> Dead {
+    let DeadRow {
+        id,
+        address,
+        created_at,
+        dead_at,
+        attempts,
+        tries_max,
+        revivals,
+        last_error,
+        expires_at,
+    } = row;
+    let (Some(dead_at), Some(last_error)) = (dead_at, last_error) else {
+        unreachable!("{id:?}: a dead message with no time of death or no error");
+    };
+    assert_eq!(*attempts, *tries_max, "{id:?}: a dead message short of its last try");
+    Dead {
+        id,
+        address: address.0,
+        created_at,
+        dead_at,
+        attempts: (*attempts).unsigned_abs(),
+        revivals: (*revivals).unsigned_abs(),
+        last_error,
+        expires_at,
+    }
+}
+
 pub const COUNTED_ADDRESSES_MAX: std::num::NonZeroU16 = std::num::NonZeroU16::new(64).unwrap();
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -733,45 +1131,133 @@ fn address_count(row: AddressCountRow) -> AddressCount {
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn the_pause_doubles_from_a_second_to_ten_minutes_and_none_follows_the_last() {
-        let pauses: Vec<_> = (1..=crate::queries::outbox::TRIES_MAX)
+    fn policy(tries_max: u16, first_ms: u64, max_ms: u64) -> crate::queries::outbox::Policy {
+        crate::queries::outbox::Policy::new(
+            tries_max,
+            std::time::Duration::from_millis(first_ms),
+            std::time::Duration::from_millis(max_ms),
+        )
+        .unwrap()
+    }
+
+    fn pauses(policy: crate::queries::outbox::Policy) -> Vec<Option<u128>> {
+        let last = i16::try_from(policy.tries_max()).unwrap();
+        (1..=last)
             .map(|tries| {
-                crate::queries::outbox::Try::new(tries)
+                crate::queries::outbox::Try::new(tries, policy)
                     .unwrap()
                     .pause()
-                    .map(|pause| pause.as_secs())
+                    .map(|pause| pause.as_millis())
             })
-            .collect();
-        let doubling = [1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 600].map(Some);
-        assert_eq!(pauses, [&doubling[..], &[None]].concat());
-        assert_eq!(crate::queries::outbox::BACKOFF_MAX, std::time::Duration::from_secs(600));
-        assert_eq!(crate::queries::outbox::TRIES_MAX, 12);
+            .collect()
     }
 
     #[test]
-    fn a_try_is_one_to_the_last() {
-        let tries = [
-            i16::MIN,
-            -1,
-            0,
-            1,
-            crate::queries::outbox::TRIES_MAX,
-            crate::queries::outbox::TRIES_MAX + 1,
-            i16::MAX,
+    fn the_default_pause_doubles_from_a_second_to_ten_minutes_and_none_follows_the_twelfth() {
+        let default = crate::queries::outbox::Policy::DEFAULT;
+        assert_eq!(default, policy(12, 1_000, 600_000));
+        let doubling = [1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 600].map(|secs| Some(secs * 1_000));
+        assert_eq!(pauses(default), [&doubling[..], &[None]].concat());
+    }
+
+    #[test]
+    fn a_policy_s_pause_doubles_from_its_first_to_its_longest_and_none_follows_its_last() {
+        assert_eq!(pauses(policy(1, 1, 1)), [None]);
+        assert_eq!(pauses(policy(4, 3, 10)), [Some(3), Some(6), Some(10), None]);
+        assert_eq!(pauses(policy(3, 7, 7)), [Some(7), Some(7), None]);
+        let most = pauses(policy(100, 1, 86_400_000));
+        assert_eq!(most.len(), 100);
+        assert_eq!(most[..3], [Some(1), Some(2), Some(4)]);
+        assert_eq!(most[98..], [Some(86_400_000), None]);
+    }
+
+    #[test]
+    fn a_policy_is_of_one_to_a_hundred_tries_and_pauses_of_whole_milliseconds_up_to_a_day() {
+        let millisecond = std::time::Duration::from_millis(1);
+        let day = std::time::Duration::from_hours(24);
+        let made =
+            |tries_max, first, max| crate::queries::outbox::Policy::new(tries_max, first, max);
+        assert_eq!(made(1, millisecond, day).map(crate::queries::outbox::Policy::tries_max), Ok(1));
+        assert_eq!(made(100, day, day).map(crate::queries::outbox::Policy::tries_max), Ok(100));
+        let refused = [
+            (made(0, millisecond, day), "0 tries, where a policy takes 1 to 100"),
+            (made(101, millisecond, day), "101 tries, where a policy takes 1 to 100"),
+            (
+                made(2, std::time::Duration::ZERO, day),
+                "a first pause of 0ns, short of the 1ms at least",
+            ),
+            (
+                made(2, millisecond, day + millisecond),
+                "a longest pause of 86400.001s, past the 86400s at most",
+            ),
+            (
+                made(2, millisecond * 3, millisecond * 2),
+                "a first pause of 3ms, past the longest of 2ms",
+            ),
+            (
+                made(2, std::time::Duration::from_micros(1_500), day),
+                "a pause of 1.5ms, which isn't whole milliseconds",
+            ),
+            (
+                made(2, millisecond, day.checked_sub(std::time::Duration::from_nanos(1)).unwrap()),
+                "a pause of 86399.999999999s, which isn't whole milliseconds",
+            ),
         ];
+        for (made, said) in refused {
+            assert_eq!(made.map_err(|error| error.to_string()), Err(said.to_owned()));
+        }
+    }
+
+    #[test]
+    fn a_policy_is_the_columns_it_is_written_as() {
+        let id = crate::queries::outbox::MessageId(1);
+        for policy in
+            [crate::queries::outbox::Policy::DEFAULT, policy(1, 1, 1), policy(100, 1, 86_400_000)]
+        {
+            let (tries, first, max) = policy.columns();
+            assert_eq!(
+                (*tries, *first, *max),
+                (
+                    i16::try_from(policy.tries_max()).unwrap(),
+                    i32::try_from(policy.pause_first().as_millis()).unwrap(),
+                    i32::try_from(policy.pause_max().as_millis()).unwrap()
+                )
+            );
+            assert_eq!(crate::queries::outbox::Policy::of_columns(id, tries, first, max), policy);
+        }
+    }
+
+    #[test]
+    fn a_try_is_one_to_its_policy_s_last() {
+        let three = policy(3, 1, 1);
+        let tries = [i16::MIN, -1, 0, 1, 3, 4, i16::MAX];
         let made = tries.map(|tries| {
-            crate::queries::outbox::Try::new(tries).map(crate::queries::outbox::Try::get)
+            crate::queries::outbox::Try::new(tries, three).map(crate::queries::outbox::Try::get)
         });
-        assert_eq!(
-            made,
-            [None, None, None, Some(1), Some(crate::queries::outbox::TRIES_MAX), None, None]
-        );
+        assert_eq!(made, [None, None, None, Some(1), Some(3), None, None]);
+        assert_eq!(crate::queries::outbox::Try::new(1, three).unwrap().policy(), three);
+    }
+
+    #[test]
+    fn a_message_id_is_a_positive_integer_in_digits() {
+        let parsed =
+            ["1", "42", "9223372036854775807"].map(crate::queries::outbox::MessageId::parse);
+        assert_eq!(parsed.map(|id| id.map(|id| *id)), [Some(1), Some(42), Some(i64::MAX)]);
+        let refused = ["", "0", "-1", "+1", " 1", "1 ", "1.0", "9223372036854775808", "a"];
+        for text in refused {
+            assert_eq!(crate::queries::outbox::MessageId::parse(text), None, "{text:?}");
+        }
     }
 
     #[test]
     fn a_claim_expires_sixty_four_at_most() {
         assert_eq!(crate::queries::outbox::EXPIRED_MAX.get(), 64);
+    }
+
+    #[test]
+    fn a_revive_of_an_address_takes_a_thousand_at_most_and_a_list_a_hundred() {
+        assert_eq!(crate::queries::outbox::REVIVED_MAX.get(), 1000);
+        assert_eq!(crate::queries::outbox::DEAD_LISTED_MAX.get(), 100);
     }
 
     #[test]
@@ -817,8 +1303,8 @@ mod tests {
     fn a_failure_puts_back_until_the_expiry_or_the_last_try_whichever_comes_first() {
         let now = time::OffsetDateTime::UNIX_EPOCH + time::Duration::hours(1);
         let (first, last) = (
-            crate::queries::outbox::Try::new(1).unwrap(),
-            crate::queries::outbox::Try::new(crate::queries::outbox::TRIES_MAX).unwrap(),
+            crate::queries::outbox::Try::new(1, crate::queries::outbox::Policy::DEFAULT).unwrap(),
+            crate::queries::outbox::Try::new(12, crate::queries::outbox::Policy::DEFAULT).unwrap(),
         );
         let next = now + time::Duration::SECOND;
         let micro = time::Duration::MICROSECOND;

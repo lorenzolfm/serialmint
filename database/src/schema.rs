@@ -143,6 +143,9 @@ diesel::table! {
     use super::sql_types::NonNegativeSmallint;
     use super::sql_types::Uuidv7;
     use super::sql_types::OutboxError;
+    use super::sql_types::PositiveSmallint;
+    use super::sql_types::PositiveInteger;
+    use super::sql_types::NonNegativeInteger;
 
     outbox (id) {
         id -> Int8,
@@ -156,6 +159,10 @@ diesel::table! {
         dead_at -> Nullable<Timestamptz>,
         expires_at -> Nullable<Timestamptz>,
         expired_at -> Nullable<Timestamptz>,
+        tries_max -> PositiveSmallint,
+        pause_first_ms -> PositiveInteger,
+        pause_max_ms -> PositiveInteger,
+        revivals -> NonNegativeInteger,
     }
 }
 

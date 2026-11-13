@@ -1,3 +1,5 @@
+const LAST: i16 = database::queries::outbox::Policy::DEFAULT.tries_max().cast_signed();
+
 const FIXTURES: &str = "
     INSERT INTO samples (
       public_id, created_at, non_empty_text, non_empty_bytea, positive_smallint, positive_integer,
@@ -15,8 +17,12 @@ const FIXTURES: &str = "
       TRUE, '2026-11-08 12:00:00+00', decode(rpad('0001', 62, '0'), 'hex'),
       decode(rpad('0002', 62, '0'), 'hex'), decode(repeat('01', 32), 'hex')
     );
-    INSERT INTO outbox (address, payload, created_at, attempts, available_at) VALUES (
-      'a-message', '{\"n\": 1}', '2026-11-08 12:00:00+00', 0, '2026-11-08 12:00:00+00'
+    INSERT INTO outbox (
+      address, payload, created_at, attempts, available_at, tries_max, pause_first_ms,
+      pause_max_ms, revivals
+    ) VALUES (
+      'a-message', '{\"n\": 1}', '2026-11-08 12:00:00+00', 0, '2026-11-08 12:00:00+00', 12, 1000,
+      600000, 0
     );
     INSERT INTO admin_users (
       public_id, created_at, email, email_blind_index, password_hash, created_on_host
@@ -375,8 +381,10 @@ const REFUSALS: &[(&str, &str, tokio_postgres::error::SqlState)] = &[
     ),
     (
         "a message's id that the code gives",
-        "INSERT INTO outbox (id, address, payload, created_at, attempts, available_at)
-         SELECT id + 1, address, payload, created_at, attempts, available_at FROM outbox",
+        "INSERT INTO outbox (id, address, payload, created_at, attempts, available_at, tries_max,
+           pause_first_ms, pause_max_ms, revivals)
+         SELECT id + 1, address, payload, created_at, attempts, available_at, tries_max,
+         pause_first_ms, pause_max_ms, revivals FROM outbox",
         tokio_postgres::error::SqlState::GENERATED_ALWAYS,
     ),
     (
@@ -386,16 +394,20 @@ const REFUSALS: &[(&str, &str, tokio_postgres::error::SqlState)] = &[
     ),
     (
         "a row of outbox with no id",
-        "INSERT INTO outbox (id, address, payload, created_at, attempts, available_at)
+        "INSERT INTO outbox (id, address, payload, created_at, attempts, available_at, tries_max,
+           pause_first_ms, pause_max_ms, revivals)
          OVERRIDING SYSTEM VALUE
-         SELECT NULL, address, payload, created_at, attempts, available_at FROM outbox",
+         SELECT NULL, address, payload, created_at, attempts, available_at, tries_max,
+         pause_first_ms, pause_max_ms, revivals FROM outbox",
         tokio_postgres::error::SqlState::NOT_NULL_VIOLATION,
     ),
     (
         "a second message of one id",
-        "INSERT INTO outbox (id, address, payload, created_at, attempts, available_at)
+        "INSERT INTO outbox (id, address, payload, created_at, attempts, available_at, tries_max,
+           pause_first_ms, pause_max_ms, revivals)
          OVERRIDING SYSTEM VALUE
-         SELECT id, address, payload, created_at, attempts, available_at FROM outbox",
+         SELECT id, address, payload, created_at, attempts, available_at, tries_max,
+         pause_first_ms, pause_max_ms, revivals FROM outbox",
         tokio_postgres::error::SqlState::UNIQUE_VIOLATION,
     ),
     (
@@ -514,6 +526,48 @@ const REFUSALS: &[(&str, &str, tokio_postgres::error::SqlState)] = &[
         tokio_postgres::error::SqlState::CHECK_VIOLATION,
     ),
     (
+        "a message of no tries",
+        "UPDATE outbox SET tries_max = 0",
+        tokio_postgres::error::SqlState::CHECK_VIOLATION,
+    ),
+    (
+        "a message's first pause past its longest",
+        "UPDATE outbox SET pause_first_ms = pause_max_ms + 1",
+        tokio_postgres::error::SqlState::CHECK_VIOLATION,
+    ),
+    (
+        "a message's revivals below zero",
+        "UPDATE outbox SET revivals = -1",
+        tokio_postgres::error::SqlState::CHECK_VIOLATION,
+    ),
+    (
+        "a dead message before its last try",
+        "UPDATE outbox SET attempts = 1, dead_at = created_at, last_error = 'refused'",
+        tokio_postgres::error::SqlState::CHECK_VIOLATION,
+    ),
+    (
+        "a revived message with no error",
+        "UPDATE outbox SET revivals = 1",
+        tokio_postgres::error::SqlState::CHECK_VIOLATION,
+    ),
+    (
+        "a revived message, expired with no error",
+        "UPDATE outbox SET revivals = 1, expires_at = created_at + INTERVAL '1 second',
+           expired_at = created_at + INTERVAL '1 second'",
+        tokio_postgres::error::SqlState::CHECK_VIOLATION,
+    ),
+    (
+        "a message's attempts past the tries of its own",
+        "UPDATE outbox SET tries_max = 2, attempts = 3,
+           claim = '0190a1b2-c3d4-7e5f-8a6b-7c8d9e0f1a2b'",
+        tokio_postgres::error::SqlState::CHECK_VIOLATION,
+    ),
+    (
+        "a message put back after the last try of its own",
+        "UPDATE outbox SET tries_max = 2, attempts = 2, last_error = 'refused'",
+        tokio_postgres::error::SqlState::CHECK_VIOLATION,
+    ),
+    (
         "an admin's email in the clear",
         "UPDATE admin_users SET email = convert_to('someone@example.com, of Recife', 'UTF8')",
         tokio_postgres::error::SqlState::CHECK_VIOLATION,
@@ -590,6 +644,93 @@ async fn lets_through_each_statement_at_the_edge_of_an_expiry_s_rule() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+#[tokio::test]
+async fn a_refused_pause_names_the_rule_it_breaks() {
+    let (_test_database, client) = setup().await.unwrap();
+    client.batch_execute("ALTER TABLE outbox DISABLE TRIGGER outbox_message_kept").await.unwrap();
+    let statement = "UPDATE outbox SET pause_first_ms = pause_max_ms + 1";
+    let refused = client.batch_execute(statement).await.unwrap_err();
+    let refused = refused.as_db_error().map(|error| (error.code(), error.constraint()));
+    assert_eq!(
+        refused,
+        Some((&tokio_postgres::error::SqlState::CHECK_VIOLATION, Some("outbox_pauses_ordered")))
+    );
+}
+
+#[tokio::test]
+async fn the_store_s_retry_bounds_are_the_outbox_s() {
+    let (_test_database, client) = setup().await.unwrap();
+    client.batch_execute("ALTER TABLE outbox DISABLE TRIGGER outbox_message_kept").await.unwrap();
+    let tries = database::queries::outbox::POLICY_TRIES_MAX;
+    let shortest = database::queries::outbox::PAUSE_MIN.as_millis();
+    let longest = database::queries::outbox::PAUSE_MAX.as_millis();
+    let kept = [
+        format!("UPDATE outbox SET tries_max = {tries}"),
+        format!("UPDATE outbox SET pause_first_ms = {shortest}, pause_max_ms = {shortest}"),
+        format!("UPDATE outbox SET pause_first_ms = {longest}, pause_max_ms = {longest}"),
+    ];
+    let refused = [
+        (format!("UPDATE outbox SET tries_max = {}", tries + 1), "outbox_tries_max_bounds"),
+        (
+            format!("UPDATE outbox SET pause_first_ms = {}", shortest - 1),
+            "positive_integer_positive",
+        ),
+        (format!("UPDATE outbox SET pause_max_ms = {}", longest + 1), "outbox_pause_max_bounds"),
+    ];
+
+    let mut wrong = Vec::new();
+    for statement in kept {
+        let undone = format!("BEGIN; {statement}; ROLLBACK");
+        if let Err(error) = client.batch_execute(&undone).await {
+            wrong.push(format!("{statement}: refused: {error:?}"));
+            client.batch_execute("ROLLBACK").await.unwrap();
+        }
+    }
+    for (statement, constraint) in refused {
+        let ran = client.batch_execute(&statement).await;
+        let refused_by = ran.as_ref().err().and_then(|error| error.as_db_error());
+        let refused_by = refused_by.map(|error| (error.code(), error.constraint()));
+        let expected = (&tokio_postgres::error::SqlState::CHECK_VIOLATION, Some(constraint));
+        if refused_by != Some(expected) {
+            wrong.push(format!("{statement}: {ran:?}"));
+        }
+    }
+
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[tokio::test]
+async fn lets_through_each_statement_at_the_edge_of_a_retry_policy_s_rule() {
+    let (_test_database, client) = setup().await.unwrap();
+    client.batch_execute("ALTER TABLE outbox DISABLE TRIGGER outbox_message_kept").await.unwrap();
+    let edges = [
+        ("a message of one try", "UPDATE outbox SET tries_max = 1"),
+        (
+            "a message dead at the last try of its own",
+            "UPDATE outbox SET tries_max = 1, attempts = 1, dead_at = created_at,
+               last_error = 'refused'",
+        ),
+        ("a revived message that waits", "UPDATE outbox SET revivals = 1, last_error = 'refused'"),
+        (
+            "a revived message, expired with its error",
+            "UPDATE outbox SET revivals = 1, last_error = 'refused',
+               expires_at = created_at + INTERVAL '1 second',
+               expired_at = created_at + INTERVAL '1 second'",
+        ),
+    ];
+
+    let mut wrong = Vec::new();
+    for (label, statement) in edges {
+        let undone = format!("BEGIN; {statement}; ROLLBACK");
+        if let Err(error) = client.batch_execute(&undone).await {
+            wrong.push(format!("{label}: refused: {error:?}"));
+            client.batch_execute("ROLLBACK").await.unwrap();
+        }
+    }
+
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 const SALT: &str = "BwcHBwcHBwcHBwcHBwcHBw";
 const OUTPUT: &str = "IxQ8XQNLJVfIQnKB3y93POS66vFs3QMdfISZvazHzuo";
 
@@ -628,7 +769,7 @@ fn not_argon2id() -> impl Iterator<Item = (String, String, tokio_postgres::error
 }
 
 fn past_the_last_try() -> impl Iterator<Item = (String, String, tokio_postgres::error::SqlState)> {
-    let past = database::queries::outbox::TRIES_MAX + 1;
+    let past = LAST + 1;
     [
         (
             "a message's attempts past its tries",
@@ -636,10 +777,7 @@ fn past_the_last_try() -> impl Iterator<Item = (String, String, tokio_postgres::
         ),
         (
             "a message put back after its last try",
-            format!(
-                "UPDATE outbox SET attempts = {}, last_error = 'refused'",
-                database::queries::outbox::TRIES_MAX,
-            ),
+            format!("UPDATE outbox SET attempts = {LAST}, last_error = 'refused'"),
         ),
     ]
     .into_iter()
@@ -677,6 +815,10 @@ const NOT_NULL_COLUMNS: &[(&str, &str)] = &[
     ("outbox", "created_at"),
     ("outbox", "attempts"),
     ("outbox", "available_at"),
+    ("outbox", "tries_max"),
+    ("outbox", "pause_first_ms"),
+    ("outbox", "pause_max_ms"),
+    ("outbox", "revivals"),
     ("admin_users", "public_id"),
     ("admin_users", "created_at"),
     ("admin_users", "email"),
@@ -933,6 +1075,26 @@ const MESSAGE_CHANGES: &[(&str, &str, Option<tokio_postgres::error::SqlState>)] 
         Some(tokio_postgres::error::SqlState::CHECK_VIOLATION),
     ),
     (
+        "a message's tries",
+        "UPDATE outbox SET tries_max = 3",
+        Some(tokio_postgres::error::SqlState::CHECK_VIOLATION),
+    ),
+    (
+        "a message's first pause",
+        "UPDATE outbox SET pause_first_ms = 2000",
+        Some(tokio_postgres::error::SqlState::CHECK_VIOLATION),
+    ),
+    (
+        "a message's longest pause",
+        "UPDATE outbox SET pause_max_ms = 2000",
+        Some(tokio_postgres::error::SqlState::CHECK_VIOLATION),
+    ),
+    (
+        "a revival of a message that isn't dead",
+        "UPDATE outbox SET revivals = 1",
+        Some(tokio_postgres::error::SqlState::CHECK_VIOLATION),
+    ),
+    (
         "a try that no claim counts",
         "UPDATE outbox SET attempts = 1, last_error = 'refused'",
         Some(tokio_postgres::error::SqlState::CHECK_VIOLATION),
@@ -959,7 +1121,12 @@ const MESSAGE_CHANGES: &[(&str, &str, Option<tokio_postgres::error::SqlState>)] 
         Some(tokio_postgres::error::SqlState::CHECK_VIOLATION),
     ),
     ("a put back", "UPDATE outbox SET claim = NULL, last_error = 'refused'", None),
-    ("a death", "UPDATE outbox SET dead_at = created_at", None),
+    (
+        "its last claim",
+        "UPDATE outbox SET attempts = 2, claim = '0190a1b2-c3d4-7e5f-8a6b-7c8d9e0f1a2d'",
+        None,
+    ),
+    ("a death", "UPDATE outbox SET dead_at = created_at, claim = NULL", None),
     (
         "a dead message put back",
         "UPDATE outbox SET dead_at = NULL",
@@ -972,15 +1139,83 @@ const MESSAGE_CHANGES: &[(&str, &str, Option<tokio_postgres::error::SqlState>)] 
     ),
     (
         "a dead message claimed",
-        "UPDATE outbox SET attempts = 2, dead_at = NULL,
-           claim = '0190a1b2-c3d4-7e5f-8a6b-7c8d9e0f1a2c'",
+        "UPDATE outbox SET attempts = 3, dead_at = NULL,
+           claim = '0190a1b2-c3d4-7e5f-8a6b-7c8d9e0f1a2e'",
         Some(tokio_postgres::error::SqlState::CHECK_VIOLATION),
+    ),
+    (
+        "a dead message's revival that isn't counted",
+        "UPDATE outbox SET dead_at = NULL, attempts = 0",
+        Some(tokio_postgres::error::SqlState::CHECK_VIOLATION),
+    ),
+    (
+        "a dead message's revival with its tries",
+        "UPDATE outbox SET dead_at = NULL, revivals = 1",
+        Some(tokio_postgres::error::SqlState::CHECK_VIOLATION),
+    ),
+    (
+        "a dead message's revival counted twice",
+        "UPDATE outbox SET dead_at = NULL, attempts = 0, revivals = 2",
+        Some(tokio_postgres::error::SqlState::CHECK_VIOLATION),
+    ),
+    (
+        "a dead message's revival that keeps it dead",
+        "UPDATE outbox SET attempts = 0, revivals = 1",
+        Some(tokio_postgres::error::SqlState::CHECK_VIOLATION),
+    ),
+    (
+        "a dead message's revival with another error",
+        "UPDATE outbox SET dead_at = NULL, attempts = 0, revivals = 1,
+           last_error = 'another'",
+        Some(tokio_postgres::error::SqlState::CHECK_VIOLATION),
+    ),
+    (
+        "a dead message's revival with more tries",
+        "UPDATE outbox SET dead_at = NULL, attempts = 0, revivals = 1, tries_max = 3",
+        Some(tokio_postgres::error::SqlState::CHECK_VIOLATION),
+    ),
+    (
+        "a dead message's revival with another payload",
+        "UPDATE outbox SET dead_at = NULL, attempts = 0, revivals = 1,
+           payload = '{\"n\": 2}'",
+        Some(tokio_postgres::error::SqlState::CHECK_VIOLATION),
+    ),
+    (
+        "a dead message's revival as a claim",
+        "UPDATE outbox SET dead_at = NULL, attempts = 0, revivals = 1,
+           claim = '0190a1b2-c3d4-7e5f-8a6b-7c8d9e0f1a2e'",
+        Some(tokio_postgres::error::SqlState::CHECK_VIOLATION),
+    ),
+    (
+        "a revival",
+        "UPDATE outbox SET dead_at = NULL, attempts = 0, revivals = 1,
+           available_at = available_at + INTERVAL '1 hour'",
+        None,
+    ),
+    (
+        "a revival taken back",
+        "UPDATE outbox SET revivals = 0",
+        Some(tokio_postgres::error::SqlState::CHECK_VIOLATION),
+    ),
+    (
+        "a revived message claimed",
+        "UPDATE outbox SET attempts = 1, claim = '0190a1b2-c3d4-7e5f-8a6b-7c8d9e0f1a2f'",
+        None,
     ),
 ];
 
 #[tokio::test]
-async fn a_message_keeps_what_was_sent_and_a_dead_one_changes_no_more() {
+async fn a_message_keeps_what_was_sent_and_a_dead_one_changes_only_to_wait_again() {
     let (_test_database, client) = setup().await.unwrap();
+    let two_tries = "DELETE FROM outbox;
+                     INSERT INTO outbox (
+                       address, payload, created_at, attempts, available_at, tries_max,
+                       pause_first_ms, pause_max_ms, revivals
+                     ) VALUES (
+                       'a-message', '{\"n\": 1}', '2026-11-08 12:00:00+00', 0,
+                       '2026-11-08 12:00:00+00', 2
+                     , 1000, 600000, 0)";
+    client.batch_execute(two_tries).await.unwrap();
 
     let mut wrong = Vec::new();
     for (label, statement, expected) in MESSAGE_CHANGES {
@@ -994,11 +1229,21 @@ async fn a_message_keeps_what_was_sent_and_a_dead_one_changes_no_more() {
     }
 
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
-    let select = "SELECT payload::text, attempts::smallint, last_error::text, dead_at = created_at
+    let select = "SELECT payload::text, attempts::smallint, last_error::text, dead_at IS NULL,
+                    revivals::integer, tries_max::smallint,
+                    available_at - created_at = INTERVAL '1 hour 70 seconds'
                   FROM outbox";
     let row = client.query_one(select, &[]).await.unwrap();
-    let read = (row.get::<_, String>(0), row.get::<_, i16>(1), row.get::<_, String>(2), row.get(3));
-    assert_eq!(read, ("{\"n\": 1}".to_owned(), 1, "refused".to_owned(), true));
+    let read = (
+        row.get::<_, String>(0),
+        row.get::<_, i16>(1),
+        row.get::<_, String>(2),
+        row.get::<_, bool>(3),
+        row.get::<_, i32>(4),
+        row.get::<_, i16>(5),
+        row.get::<_, bool>(6),
+    );
+    assert_eq!(read, ("{\"n\": 1}".to_owned(), 1, "refused".to_owned(), true, 1, 2, true));
 }
 
 const EXPIRING_MESSAGE_CHANGES: &[(&str, &str, Option<tokio_postgres::error::SqlState>)] = &[
@@ -1047,11 +1292,12 @@ async fn a_message_s_expiry_is_kept_and_an_expired_one_changes_no_more() {
     let (_test_database, client) = setup().await.unwrap();
     let expiring = "DELETE FROM outbox;
                     INSERT INTO outbox (
-                      address, payload, created_at, attempts, available_at, expires_at
+                      address, payload, created_at, attempts, available_at, expires_at, tries_max,
+                      pause_first_ms, pause_max_ms, revivals
                     ) VALUES (
                       'a-message', '{\"n\": 2}', '2026-11-08 12:00:00+00', 0,
                       '2026-11-08 12:00:00+00', '2026-11-08 12:01:00+00'
-                    )";
+                    , 12, 1000, 600000, 0)";
     client.batch_execute(expiring).await.unwrap();
 
     let mut wrong = Vec::new();

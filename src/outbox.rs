@@ -1,4 +1,5 @@
-pub use database::queries::outbox::{Address, MessageId, TimeToLive};
+pub use database::queries::outbox::{Address, MessageId, Policy, TimeToLive};
+
 use tracing::Instrument as _;
 
 #[derive(Clone)]
@@ -14,6 +15,8 @@ pub trait Message: serde::Serialize + serde::de::DeserializeOwned + Send + Sync 
     const ADDRESS: database::queries::outbox::Address;
 
     const TIME_TO_LIVE: Option<database::queries::outbox::TimeToLive>;
+
+    const RETRY: database::queries::outbox::Policy = database::queries::outbox::Policy::DEFAULT;
 }
 
 pub trait InDatabase: Message {
@@ -163,6 +166,7 @@ pub struct Outgoing {
     address: database::queries::outbox::Address,
     payload: database::queries::outbox::Payload,
     time_to_live: Option<database::queries::outbox::TimeToLive>,
+    policy: database::queries::outbox::Policy,
 }
 
 #[derive(Debug)]
@@ -187,7 +191,7 @@ impl Outgoing {
         let value = serde_json::to_value(message).map_err(OutgoingError::Json)?;
         let payload =
             database::queries::outbox::Payload::new(value).map_err(OutgoingError::TooLarge)?;
-        Ok(Self { address: M::ADDRESS, payload, time_to_live: M::TIME_TO_LIVE })
+        Ok(Self { address: M::ADDRESS, payload, time_to_live: M::TIME_TO_LIVE, policy: M::RETRY })
     }
 }
 
@@ -200,6 +204,7 @@ pub async fn send(
         outgoing.address,
         &outgoing.payload,
         outgoing.time_to_live,
+        outgoing.policy,
     )
     .await
 }
@@ -963,6 +968,28 @@ mod tests {
         ) -> impl Future<Output = Result<(), database::Error>> {
             std::future::ready(Ok(()))
         }
+    }
+
+    #[derive(serde::Serialize, serde::Deserialize)]
+    struct Once;
+
+    impl crate::outbox::Message for Once {
+        const ADDRESS: crate::outbox::Address = crate::outbox::Address::new("once");
+        const TIME_TO_LIVE: Option<crate::outbox::TimeToLive> = None;
+        const RETRY: crate::outbox::Policy = crate::outbox::Policy::of(
+            1,
+            std::time::Duration::from_millis(1),
+            std::time::Duration::from_millis(1),
+        );
+    }
+
+    #[test]
+    fn a_message_retries_as_the_outbox_did_unless_it_says_otherwise() {
+        let outgoing = crate::outbox::Outgoing::new(&First).unwrap();
+        assert_eq!(outgoing.policy, crate::outbox::Policy::DEFAULT);
+        let outgoing = crate::outbox::Outgoing::new(&Once).unwrap();
+        assert_eq!(outgoing.policy, Once::RETRY);
+        assert_ne!(Once::RETRY, crate::outbox::Policy::DEFAULT);
     }
 
     static UNIQUE: [crate::outbox::Handler; 2] =

@@ -767,8 +767,10 @@ async fn a_last_try_whose_claim_lapsed_is_buried_and_said_at_error() {
     tokio::spawn(connection);
     client
         .batch_execute(
-            "INSERT INTO outbox (address, payload, created_at, attempts, available_at, claim)
-             VALUES ('sample-created', '{}', now(), 12, now() - INTERVAL '1 second', uuidv7())",
+            "INSERT INTO outbox (address, payload, created_at, attempts, available_at, claim,
+               tries_max, pause_first_ms, pause_max_ms, revivals)
+             VALUES ('sample-created', '{}', now(), 12, now() - INTERVAL '1 second', uuidv7(), 12,
+               1000, 600000, 0)",
         )
         .await
         .unwrap();
@@ -797,9 +799,10 @@ async fn a_message_past_its_expiry_is_left_expired_and_said_at_warn() {
         tokio_postgres::connect(test_database.url(), tokio_postgres::NoTls).await.unwrap();
     tokio::spawn(connection);
     let sent =
-        "INSERT INTO outbox (address, payload, created_at, attempts, available_at, expires_at)
+        "INSERT INTO outbox (address, payload, created_at, attempts, available_at, expires_at,
+           tries_max, pause_first_ms, pause_max_ms, revivals)
                 VALUES ('sample-created', '{}', now() - INTERVAL '1 minute', 0,
-                  now() - INTERVAL '1 minute', now() - INTERVAL '1 second')
+                  now() - INTERVAL '1 minute', now() - INTERVAL '1 second', 12, 1000, 600000, 0)
                 RETURNING id";
     let id: i64 = client.query_one(sent, &[]).await.unwrap().get(0);
     let booted =

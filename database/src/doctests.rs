@@ -58,6 +58,8 @@ doctests! {
     non_negative_smallint_built_by_hand: fails E0423,
     non_negative_smallint_column_compared_with_an_integer: fails E0277,
     outbox_error_column_compared_with_non_empty_text: fails E0277,
+    policy_of_more_tries_than_the_outbox_takes: fails E0080,
+    policy_of_the_most_tries_the_outbox_takes: runs,
     positive_bigint_built_by_hand: fails E0423,
     positive_bigint_column_compared_with_an_integer: fails E0277,
     positive_bigint_column_compared_with_non_negative_bigint: fails E0277,

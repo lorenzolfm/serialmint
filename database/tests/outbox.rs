@@ -14,6 +14,8 @@ const ADDRESS: database::queries::outbox::Address =
 const OTHER: database::queries::outbox::Address =
     database::queries::outbox::Address::new("another-message");
 
+const LAST: i16 = database::queries::outbox::Policy::DEFAULT.tries_max().cast_signed();
+
 const BATCH: std::num::NonZeroU16 = std::num::NonZeroU16::new(4).unwrap();
 
 fn at(microseconds: i64) -> time::OffsetDateTime {
@@ -71,9 +73,21 @@ impl Setup {
         payload: serde_json::Value,
         time_to_live: Option<database::queries::outbox::TimeToLive>,
     ) -> Result<database::queries::outbox::MessageId, Failed> {
+        self.send_under(address, payload, time_to_live, database::queries::outbox::Policy::DEFAULT)
+            .await
+    }
+
+    async fn send_under(
+        &self,
+        address: database::queries::outbox::Address,
+        payload: serde_json::Value,
+        time_to_live: Option<database::queries::outbox::TimeToLive>,
+        policy: database::queries::outbox::Policy,
+    ) -> Result<database::queries::outbox::MessageId, Failed> {
         let payload = database::queries::outbox::Payload::new(payload)?;
         let sent = self.database.write(async |connection| {
-            database::queries::outbox::send(connection, address, &payload, time_to_live).await
+            database::queries::outbox::send(connection, address, &payload, time_to_live, policy)
+                .await
         });
         Ok(sent.await?)
     }
@@ -119,6 +133,57 @@ impl Setup {
             .await
     }
 
+    async fn revive(
+        &self,
+        id: database::queries::outbox::MessageId,
+        addresses: &[database::queries::outbox::Address],
+    ) -> Result<database::queries::outbox::Revival, database::Error> {
+        self.database
+            .write(async |connection| {
+                database::queries::outbox::revive(connection, id, addresses).await
+            })
+            .await
+    }
+
+    async fn revive_all(
+        &self,
+        address: database::queries::outbox::Address,
+    ) -> Result<Vec<database::queries::outbox::MessageId>, database::Error> {
+        self.database
+            .write(async |connection| {
+                database::queries::outbox::revive_all(connection, address, &[ADDRESS, OTHER]).await
+            })
+            .await
+    }
+
+    async fn dead(
+        &self,
+        address: Option<database::queries::outbox::Address>,
+        after: Option<database::queries::outbox::MessageId>,
+    ) -> Result<database::queries::outbox::DeadPage, database::Error> {
+        self.database
+            .read(async |connection| {
+                database::queries::outbox::dead(connection, address, after).await
+            })
+            .await
+    }
+
+    async fn dead_after_one_try(
+        &self,
+        address: database::queries::outbox::Address,
+        error: &str,
+    ) -> Result<database::queries::outbox::MessageId, Failed> {
+        let id = self.send_under(address, serde_json::json!({}), None, policy(1, 1, 1)).await?;
+        let claim = self.claim(&[address]).await?;
+        let claimed = claim.messages.into_iter().find(|claimed| claimed.id() == id);
+        let claimed = claimed.ok_or_else(|| format!("{id:?} not claimed"))?;
+        let put = self.fail(claimed.hold(), error).await?;
+        if put != database::queries::outbox::PutBack::Dead {
+            return Err(format!("{id:?}: {put:?}").into());
+        }
+        Ok(id)
+    }
+
     async fn rows(&self) -> Result<Vec<Row>, Failed> {
         let rows = self
             .client
@@ -127,7 +192,7 @@ impl Setup {
                    (EXTRACT(EPOCH FROM available_at) * 1000000)::bigint - $1, claim::text,
                    last_error::text, (EXTRACT(EPOCH FROM dead_at) * 1000000)::bigint - $1,
                    (EXTRACT(EPOCH FROM expires_at) * 1000000)::bigint - $1,
-                   (EXTRACT(EPOCH FROM expired_at) * 1000000)::bigint - $1
+                   (EXTRACT(EPOCH FROM expired_at) * 1000000)::bigint - $1, revivals::integer
                  FROM outbox ORDER BY id",
                 &[&micros_of(at(0))],
             )
@@ -144,6 +209,7 @@ impl Setup {
                 dead_at: row.get(7),
                 expires_at: row.get(8),
                 expired_at: row.get(9),
+                revivals: row.get(10),
             })
         };
         rows.iter().map(row).collect()
@@ -153,6 +219,15 @@ impl Setup {
         let rows = self.rows().await?;
         rows.into_iter().find(|row| row.id == *id).ok_or_else(|| format!("no {id:?}").into())
     }
+}
+
+fn policy(tries_max: u16, first_ms: u64, max_ms: u64) -> database::queries::outbox::Policy {
+    database::queries::outbox::Policy::new(
+        tries_max,
+        std::time::Duration::from_millis(first_ms),
+        std::time::Duration::from_millis(max_ms),
+    )
+    .unwrap_or_else(|error| unreachable!("{error}"))
 }
 
 fn database_at(
@@ -182,6 +257,7 @@ struct Row {
     dead_at: Option<i64>,
     expires_at: Option<i64>,
     expired_at: Option<i64>,
+    revivals: i32,
 }
 
 fn one(
@@ -211,7 +287,14 @@ async fn a_message_sent_in_a_write_that_rolls_back_leaves_no_row_and_wakes_nobod
     let payload = database::queries::outbox::Payload::new(serde_json::json!({"n": 1})).unwrap();
 
     let rolled_back = setup.database.write(async |connection| {
-        database::queries::outbox::send(connection, ADDRESS, &payload, None).await?;
+        database::queries::outbox::send(
+            connection,
+            ADDRESS,
+            &payload,
+            None,
+            database::queries::outbox::Policy::DEFAULT,
+        )
+        .await?;
         Err::<(), _>(database::Error::RowCount {
             expected: 1..=1,
             found: database::Found::Exactly(0),
@@ -225,7 +308,16 @@ async fn a_message_sent_in_a_write_that_rolls_back_leaves_no_row_and_wakes_nobod
     let sent = setup.database.write(async |connection| {
         let mut ids = Vec::new();
         for _ in 0..3 {
-            ids.push(database::queries::outbox::send(connection, ADDRESS, &payload, None).await?);
+            ids.push(
+                database::queries::outbox::send(
+                    connection,
+                    ADDRESS,
+                    &payload,
+                    None,
+                    database::queries::outbox::Policy::DEFAULT,
+                )
+                .await?,
+            );
         }
         Ok(ids)
     });
@@ -248,6 +340,7 @@ async fn a_message_sent_in_a_write_that_rolls_back_leaves_no_row_and_wakes_nobod
             dead_at: None,
             expires_at: None,
             expired_at: None,
+            revivals: 0,
         })
         .collect();
     expected.sort_by_key(|row| row.id);
@@ -263,7 +356,14 @@ async fn each_send_gives_an_id_greater_than_every_one_before_it() {
     let gap = std::sync::atomic::AtomicI64::new(0);
     let rolled_back = setup.database.write(async |connection| {
         gap.store(
-            *database::queries::outbox::send(connection, ADDRESS, &payload, None).await?,
+            *database::queries::outbox::send(
+                connection,
+                ADDRESS,
+                &payload,
+                None,
+                database::queries::outbox::Policy::DEFAULT,
+            )
+            .await?,
             std::sync::atomic::Ordering::SeqCst,
         );
         Err::<(), _>(database::Error::RowCount {
@@ -274,8 +374,22 @@ async fn each_send_gives_an_id_greater_than_every_one_before_it() {
     assert!(rolled_back.await.is_err());
     let gap = gap.into_inner();
     let together = setup.database.write(async |connection| {
-        let second = database::queries::outbox::send(connection, ADDRESS, &payload, None).await?;
-        let third = database::queries::outbox::send(connection, OTHER, &payload, None).await?;
+        let second = database::queries::outbox::send(
+            connection,
+            ADDRESS,
+            &payload,
+            None,
+            database::queries::outbox::Policy::DEFAULT,
+        )
+        .await?;
+        let third = database::queries::outbox::send(
+            connection,
+            OTHER,
+            &payload,
+            None,
+            database::queries::outbox::Policy::DEFAULT,
+        )
+        .await?;
         Ok((second, third))
     });
     let (second, third) = together.await.unwrap();
@@ -334,7 +448,14 @@ async fn a_message_sent_in_an_attempt_that_fails_to_serialize_is_one_row() {
     let replaced = std::sync::Mutex::new(None);
 
     let sent = setup.database.write(async |connection| {
-        let id = database::queries::outbox::send(connection, ADDRESS, &payload, None).await?;
+        let id = database::queries::outbox::send(
+            connection,
+            ADDRESS,
+            &payload,
+            None,
+            database::queries::outbox::Policy::DEFAULT,
+        )
+        .await?;
         if attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
             *replaced.lock().unwrap() = Some(id);
             diesel::select(fail_with("40001")).load_one::<i32>(connection).await?;
@@ -451,7 +572,7 @@ async fn a_failed_try_is_put_back_for_its_pause_and_the_last_leaves_it_dead() {
     let setup = Setup::new().await.unwrap();
     let id = setup.send(ADDRESS, serde_json::json!({})).await.unwrap();
     let mut now = 0;
-    for tries in 1..database::queries::outbox::TRIES_MAX {
+    for tries in 1..LAST {
         let claimed = one(setup.claim(&[ADDRESS]).await.unwrap()).unwrap();
         assert_eq!(claimed.tries().get(), tries);
         now += 1;
@@ -475,7 +596,8 @@ async fn a_failed_try_is_put_back_for_its_pause_and_the_last_leaves_it_dead() {
     let last = one(setup.claim(&[ADDRESS]).await.unwrap()).unwrap();
     assert_eq!(
         last.tries(),
-        database::queries::outbox::Try::new(database::queries::outbox::TRIES_MAX).unwrap()
+        database::queries::outbox::Try::new(LAST, database::queries::outbox::Policy::DEFAULT)
+            .unwrap()
     );
     setup.at(now + 1);
     assert_eq!(
@@ -484,10 +606,7 @@ async fn a_failed_try_is_put_back_for_its_pause_and_the_last_leaves_it_dead() {
     );
     let row = setup.row(id).await.unwrap();
     let state = (row.attempts, row.claim, row.last_error.as_deref(), row.dead_at);
-    assert_eq!(
-        state,
-        (database::queries::outbox::TRIES_MAX, None, Some("the last"), Some(now + 1))
-    );
+    assert_eq!(state, (LAST, None, Some("the last"), Some(now + 1)));
 
     setup.at(now + microseconds(std::time::Duration::from_hours(24 * 365)));
     let claim = setup.claim(&[ADDRESS]).await.unwrap();
@@ -499,7 +618,7 @@ async fn a_last_try_whose_claim_lapses_is_buried_by_the_next_claim() {
     let setup = Setup::new().await.unwrap();
     let id = setup.send(ADDRESS, serde_json::json!({})).await.unwrap();
     let mut now = 0;
-    for _ in 1..database::queries::outbox::TRIES_MAX {
+    for _ in 1..LAST {
         let claimed = one(setup.claim(&[ADDRESS]).await.unwrap()).unwrap();
         now += microseconds(claimed.tries().pause().unwrap());
         setup.fail(claimed.hold(), "failed").await.unwrap();
@@ -508,7 +627,8 @@ async fn a_last_try_whose_claim_lapses_is_buried_by_the_next_claim() {
     let last = one(setup.claim(&[ADDRESS]).await.unwrap()).unwrap();
     assert_eq!(
         last.tries(),
-        database::queries::outbox::Try::new(database::queries::outbox::TRIES_MAX).unwrap()
+        database::queries::outbox::Try::new(LAST, database::queries::outbox::Policy::DEFAULT)
+            .unwrap()
     );
 
     setup.at(now + microseconds(database::queries::outbox::CLAIM_FOR) - 1);
@@ -522,12 +642,7 @@ async fn a_last_try_whose_claim_lapses_is_buried_by_the_next_claim() {
     let state = (row.attempts, row.claim, row.last_error.as_deref(), row.dead_at);
     assert_eq!(
         state,
-        (
-            database::queries::outbox::TRIES_MAX,
-            None,
-            Some(error),
-            Some(now + microseconds(database::queries::outbox::CLAIM_FOR))
-        )
+        (LAST, None, Some(error), Some(now + microseconds(database::queries::outbox::CLAIM_FOR)))
     );
     assert!(!setup.finish(last.hold()).await.unwrap());
 }
@@ -536,8 +651,9 @@ async fn a_last_try_whose_claim_lapses_is_buried_by_the_next_claim() {
 async fn a_last_try_past_what_a_claim_buries_is_never_claimed() {
     let setup = Setup::new().await.unwrap();
     let lapsed = "INSERT INTO outbox (
-                     address, payload, created_at, attempts, available_at, claim
-                   ) SELECT 'a-message', '{}', due, 12, due, uuidv7()
+                     address, payload, created_at, attempts, available_at, claim, tries_max,
+                     pause_first_ms, pause_max_ms, revivals
+                   ) SELECT 'a-message', '{}', due, 12, due, uuidv7(), 12, 1000, 600000, 0
                    FROM generate_series(1, 5),
                      (SELECT TIMESTAMPTZ '2025-11-08 11:06:00+00') AS at(due)";
     setup.client.batch_execute(lapsed).await.unwrap();
@@ -549,12 +665,7 @@ async fn a_last_try_past_what_a_claim_buries_is_never_claimed() {
     let second = setup.claim(&[ADDRESS]).await.unwrap();
     assert_eq!((second.messages, second.buried, second.next_due), (vec![], 1, None));
     let rows = setup.rows().await.unwrap();
-    assert!(
-        rows.iter().all(
-            |row| row.dead_at.is_some() && row.attempts == database::queries::outbox::TRIES_MAX
-        ),
-        "{rows:?}"
-    );
+    assert!(rows.iter().all(|row| row.dead_at.is_some() && row.attempts == LAST), "{rows:?}");
 }
 
 const SECOND: database::queries::outbox::TimeToLive =
@@ -706,16 +817,18 @@ async fn a_last_try_failed_past_its_expiry_leaves_it_expired_and_before_it_dead(
     let setup = Setup::new().await.unwrap();
     let last_tries = "INSERT INTO outbox (
                         address, payload, created_at, attempts, available_at, last_error,
-                        expires_at
+                        expires_at, tries_max, pause_first_ms, pause_max_ms, revivals
                       ) SELECT 'a-message', '{}', due - INTERVAL '1 hour', 11, due, 'refused',
-                          due + INTERVAL '1 second'
+                          due + INTERVAL '1 second', 12, 1000, 600000, 0
                       FROM generate_series(1, 2),
                         (SELECT TIMESTAMPTZ '2025-11-08 11:06:00+00') AS at(due)";
     setup.client.batch_execute(last_tries).await.unwrap();
     let claim = setup.claim(&[ADDRESS]).await.unwrap();
     let [early, late] =
         <[database::queries::outbox::Claimed; 2]>::try_from(claim.messages).unwrap();
-    let last = database::queries::outbox::Try::new(database::queries::outbox::TRIES_MAX).unwrap();
+    let last =
+        database::queries::outbox::Try::new(LAST, database::queries::outbox::Policy::DEFAULT)
+            .unwrap();
     assert_eq!((early.tries(), late.tries()), (last, last));
 
     let expires_at = microseconds(SECOND.get());
@@ -740,9 +853,10 @@ async fn a_last_try_past_what_a_claim_expires_is_neither_buried_nor_claimed() {
     let setup = Setup::new().await.unwrap();
     let expired = format!(
         "INSERT INTO outbox (
-           address, payload, created_at, attempts, available_at, claim, expires_at
+           address, payload, created_at, attempts, available_at, claim, expires_at, tries_max,
+           pause_first_ms, pause_max_ms, revivals
          ) SELECT 'a-message', '{{}}', due - INTERVAL '1 hour', 12, due,
-             uuidv7(due - INTERVAL '70 seconds' - clock_timestamp()), due
+             uuidv7(due - INTERVAL '70 seconds' - clock_timestamp()), due, 12, 1000, 600000, 0
          FROM generate_series(1, {}),
            (SELECT TIMESTAMPTZ '2025-11-08 11:06:00+00') AS at(due)",
         database::queries::outbox::EXPIRED_MAX.get() + 1,
@@ -756,8 +870,10 @@ async fn a_last_try_past_what_a_claim_expires_is_neither_buried_nor_claimed() {
 async fn a_message_past_what_a_claim_expires_is_never_claimed() {
     let setup = Setup::new().await.unwrap();
     let expired = format!(
-        "INSERT INTO outbox (address, payload, created_at, attempts, available_at, expires_at)
-         SELECT 'a-message', '{{}}', due, 0, due, due + INTERVAL '1 microsecond'
+        "INSERT INTO outbox (address, payload, created_at, attempts, available_at, expires_at,
+           tries_max, pause_first_ms, pause_max_ms, revivals)
+         SELECT 'a-message', '{{}}', due, 0, due, due + INTERVAL '1 microsecond',
+           12, 1000, 600000, 0
          FROM generate_series(1, {}),
            (SELECT TIMESTAMPTZ '2025-11-08 11:06:00+00') AS at(due)",
         database::queries::outbox::EXPIRED_MAX.get() + 1,
@@ -795,15 +911,19 @@ async fn each_message_is_counted_in_its_state_by_the_addresses_handled() {
         database::queries::outbox::PutBack::Retry { .. }
     ));
     let dead = "INSERT INTO outbox (
-                  address, payload, created_at, attempts, available_at, last_error, dead_at
-                ) VALUES ('a-message', '{}', now(), 12, now(), 'refused', now())";
+                  address, payload, created_at, attempts, available_at, last_error, dead_at,
+                  tries_max, pause_first_ms, pause_max_ms, revivals
+                ) VALUES (
+                  'a-message', '{}', now(), 12, now(), 'refused', now(), 12, 1000, 600000, 0
+                )";
     setup.client.batch_execute(dead).await.unwrap();
     let expired = "INSERT INTO outbox (
-                     address, payload, created_at, attempts, available_at, expires_at, expired_at
+                     address, payload, created_at, attempts, available_at, expires_at, expired_at,
+                     tries_max, pause_first_ms, pause_max_ms, revivals
                    ) VALUES ('another-message', '{}', now(), 0, now(), now() + INTERVAL '1 second',
-                     now() + INTERVAL '1 second'),
+                     now() + INTERVAL '1 second', 12, 1000, 600000, 0),
                      ('another-message', '{}', now(), 0, now(), now() + INTERVAL '1 second',
-                     now() + INTERVAL '1 second')";
+                     now() + INTERVAL '1 second', 12, 1000, 600000, 0)";
     setup.client.batch_execute(expired).await.unwrap();
 
     let (dead, expired) = (vec![counted(ADDRESS, 1)], vec![counted(OTHER, 2)]);
@@ -836,8 +956,9 @@ async fn a_state_of_more_addresses_than_a_count_gives_says_so_and_gives_the_most
     let addresses = usize::from(database::queries::outbox::COUNTED_ADDRESSES_MAX.get()) + 1;
     let dead = format!(
         "INSERT INTO outbox (
-           address, payload, created_at, attempts, available_at, last_error, dead_at
-         ) SELECT 'dead-' || n, '{{}}', now(), 12, now(), 'refused', now()
+           address, payload, created_at, attempts, available_at, last_error, dead_at, tries_max,
+           pause_first_ms, pause_max_ms, revivals
+         ) SELECT 'dead-' || n, '{{}}', now(), 12, now(), 'refused', now(), 12, 1000, 600000, 0
          FROM generate_series(1, {addresses}) AS n,
            generate_series(1, CASE n WHEN 1 THEN 2 ELSE 1 END)"
     );
@@ -857,6 +978,285 @@ async fn a_state_of_more_addresses_than_a_count_gives_says_so_and_gives_the_most
     let last = counts.dead.last().unwrap();
     assert_eq!((last.address.as_str(), last.messages), ("dead-8", 1));
     assert_eq!((counts.waiting, counts.unhandled, counts.expired), (vec![], vec![], vec![]));
+}
+
+#[tokio::test]
+async fn one_try_is_dead_after_its_first_failure_and_twenty_still_wait_after_their_twelfth() {
+    let setup = Setup::new().await.unwrap();
+    let once =
+        setup.send_under(ADDRESS, serde_json::json!("once"), None, policy(1, 1, 1)).await.unwrap();
+    let twenty =
+        setup.send_under(OTHER, serde_json::json!("twenty"), None, policy(20, 1, 1)).await.unwrap();
+
+    let claimed = one(setup.claim(&[ADDRESS]).await.unwrap()).unwrap();
+    assert_eq!((claimed.id(), claimed.tries().get(), claimed.tries().pause()), (once, 1, None));
+    assert_eq!(
+        setup.fail(claimed.hold(), "the only").await.unwrap(),
+        database::queries::outbox::PutBack::Dead
+    );
+    let row = setup.row(once).await.unwrap();
+    assert_eq!(
+        (row.attempts, row.dead_at, row.last_error.as_deref()),
+        (1, Some(0), Some("the only"))
+    );
+
+    let mut now = 0;
+    for tries in 1..20 {
+        let claimed = one(setup.claim(&[OTHER]).await.unwrap()).unwrap();
+        assert_eq!((claimed.id(), claimed.tries().get()), (twenty, tries));
+        assert_eq!(
+            setup.fail(claimed.hold(), "refused").await.unwrap(),
+            database::queries::outbox::PutBack::Retry { at: at(now + 1_000) }
+        );
+        now += 1_000;
+        setup.at(now);
+        if tries == 12 {
+            let row = setup.row(twenty).await.unwrap();
+            assert_eq!(
+                (row.attempts, row.available_at, row.claim, row.dead_at),
+                (12, now, None, None)
+            );
+        }
+    }
+    let last = one(setup.claim(&[OTHER]).await.unwrap()).unwrap();
+    assert_eq!((last.tries().get(), last.tries().pause()), (20, None));
+    assert_eq!(
+        setup.fail(last.hold(), "refused").await.unwrap(),
+        database::queries::outbox::PutBack::Dead
+    );
+    assert_eq!(setup.row(twenty).await.unwrap().attempts, 20);
+}
+
+#[tokio::test]
+async fn each_message_keeps_the_policy_it_was_sent_under_whatever_its_address_has_since() {
+    let setup = Setup::new().await.unwrap();
+    let (first, second) = (policy(2, 5, 5), policy(3, 7, 7));
+    let before = setup.send_under(ADDRESS, serde_json::json!("before"), None, first).await.unwrap();
+    let after = setup.send_under(ADDRESS, serde_json::json!("after"), None, second).await.unwrap();
+
+    let fail_each = async |expected: [(
+        database::queries::outbox::MessageId,
+        database::queries::outbox::PutBack,
+    ); 2]| {
+        let claim = setup.claim(&[ADDRESS]).await.unwrap();
+        let mut put = Vec::new();
+        for claimed in claim.messages {
+            let policy = if claimed.id() == before { first } else { second };
+            assert_eq!(claimed.tries().policy(), policy);
+            put.push((claimed.id(), setup.fail(claimed.hold(), "refused").await.unwrap()));
+        }
+        put.sort_by_key(|(id, _)| *id);
+        assert_eq!(put, expected);
+    };
+    fail_each([
+        (before, database::queries::outbox::PutBack::Retry { at: at(5_000) }),
+        (after, database::queries::outbox::PutBack::Retry { at: at(7_000) }),
+    ])
+    .await;
+    setup.at(7_000);
+    fail_each([
+        (before, database::queries::outbox::PutBack::Dead),
+        (after, database::queries::outbox::PutBack::Retry { at: at(14_000) }),
+    ])
+    .await;
+}
+
+#[tokio::test]
+async fn a_revived_message_waits_under_its_id_with_its_error_and_a_fresh_round_of_tries() {
+    let setup = Setup::new().await.unwrap();
+    let mut listener = listening(&setup).await.unwrap();
+    let two = policy(2, 1, 1);
+    let id = setup.send_under(ADDRESS, serde_json::json!({"n": 1}), None, two).await.unwrap();
+    assert!(notified_soon(&mut listener).await.unwrap());
+    let die = async |from: i64| {
+        let first = one(setup.claim(&[ADDRESS]).await.unwrap()).unwrap();
+        assert_eq!((first.id(), first.tries().get(), first.tries().policy()), (id, 1, two));
+        setup.fail(first.hold(), "refused").await.unwrap();
+        setup.at(from + 1_000);
+        let last = one(setup.claim(&[ADDRESS]).await.unwrap()).unwrap();
+        assert_eq!((last.id(), last.tries().get()), (id, 2));
+        let put = setup.fail(last.hold(), "the last").await.unwrap();
+        assert_eq!(put, database::queries::outbox::PutBack::Dead);
+    };
+    die(0).await;
+    let dead = database::queries::outbox::Counts {
+        waiting: vec![],
+        unhandled: vec![],
+        dead: vec![counted(ADDRESS, 1)],
+        expired: vec![],
+        more: false,
+    };
+    assert_eq!(setup.count(&[ADDRESS]).await.unwrap(), dead);
+    assert!(!notified_soon(&mut listener).await.unwrap());
+
+    setup.at(5_000);
+    assert_eq!(
+        setup.revive(id, &[OTHER, ADDRESS]).await.unwrap(),
+        database::queries::outbox::Revival::Revived
+    );
+    assert!(notified_soon(&mut listener).await.unwrap());
+    let row = setup.row(id).await.unwrap();
+    let state = (row.attempts, row.available_at, row.claim, row.last_error.as_deref(), row.dead_at);
+    assert_eq!((state, row.revivals), ((0, 5_000, None, Some("the last"), None), 1));
+    let waiting = database::queries::outbox::Counts {
+        waiting: vec![counted(ADDRESS, 1)],
+        dead: vec![],
+        ..dead.clone()
+    };
+    assert_eq!(setup.count(&[ADDRESS]).await.unwrap(), waiting);
+    assert_eq!(setup.dead(None, None).await.unwrap().messages, []);
+
+    die(5_000).await;
+    let row = setup.row(id).await.unwrap();
+    assert_eq!((row.attempts, row.dead_at, row.revivals), (2, Some(6_000), 1));
+    assert_eq!(
+        setup.revive(id, &[ADDRESS]).await.unwrap(),
+        database::queries::outbox::Revival::Revived
+    );
+    assert_eq!(setup.row(id).await.unwrap().revivals, 2);
+    let claimed = one(setup.claim(&[ADDRESS]).await.unwrap()).unwrap();
+    assert_eq!((claimed.id(), claimed.tries().get()), (id, 1));
+    assert!(setup.finish(claimed.hold()).await.unwrap());
+    assert_eq!(setup.rows().await.unwrap(), []);
+}
+
+#[tokio::test]
+async fn a_revive_of_a_message_not_dead_past_its_expiry_or_of_another_address_changes_nothing() {
+    let setup = Setup::new().await.unwrap();
+    let one_try = policy(1, 1, 1);
+    let dead_expiring =
+        setup.send_under(ADDRESS, serde_json::json!({}), Some(SECOND), one_try).await.unwrap();
+    let claimed = one(setup.claim(&[ADDRESS]).await.unwrap()).unwrap();
+    let put = setup.fail(claimed.hold(), "refused").await.unwrap();
+    assert_eq!(put, database::queries::outbox::PutBack::Dead);
+    let claimed = setup.send(ADDRESS, serde_json::json!({})).await.unwrap();
+    assert_eq!(one(setup.claim(&[ADDRESS]).await.unwrap()).unwrap().id(), claimed);
+    let dead_of_other = setup.dead_after_one_try(OTHER, "refused").await.unwrap();
+    let expired = setup.send_living(OTHER, serde_json::json!({}), Some(SECOND)).await.unwrap();
+    setup.at(microseconds(SECOND.get()));
+    let claim = setup.claim(&[OTHER]).await.unwrap();
+    assert_eq!(claim.expired, [database::queries::outbox::Expired { id: expired, address: OTHER }]);
+    let waiting = setup.send(ADDRESS, serde_json::json!({})).await.unwrap();
+    let before = setup.rows().await.unwrap();
+
+    let none_dead = database::queries::outbox::Revival::NoneDead;
+    for id in [waiting, claimed, expired] {
+        assert_eq!(setup.revive(id, &[ADDRESS, OTHER]).await.unwrap(), none_dead, "{id:?}");
+    }
+    let past = database::queries::outbox::Revival::PastItsExpiry {
+        expires_at: at(microseconds(SECOND.get())),
+    };
+    assert_eq!(setup.revive(dead_expiring, &[ADDRESS, OTHER]).await.unwrap(), past);
+    assert_eq!(setup.revive(dead_expiring, &[OTHER]).await.unwrap(), none_dead);
+    assert_eq!(setup.revive(dead_of_other, &[ADDRESS]).await.unwrap(), none_dead);
+    let unsent = database::queries::outbox::MessageId::parse("999").unwrap();
+    assert_eq!(setup.revive(unsent, &[ADDRESS, OTHER]).await.unwrap(), none_dead);
+    let listed = setup.dead(Some(ADDRESS), None).await.unwrap();
+    let expiries: Vec<_> = listed.messages.iter().map(|dead| (dead.id, dead.expires_at)).collect();
+    assert_eq!(expiries, [(dead_expiring, Some(at(microseconds(SECOND.get()))))]);
+    assert_eq!(listed.now, at(microseconds(SECOND.get())));
+    assert_eq!(setup.revive_all(ADDRESS).await.unwrap(), []);
+    assert_eq!(setup.rows().await.unwrap(), before);
+
+    assert_eq!(setup.revive_all(OTHER).await.unwrap(), [dead_of_other]);
+}
+
+#[tokio::test]
+async fn a_revive_of_an_address_takes_its_dead_alone_in_order_a_thousand_at_most() {
+    let setup = Setup::new().await.unwrap();
+    let dead = "INSERT INTO outbox (
+                  address, payload, created_at, attempts, available_at, last_error, dead_at,
+                  tries_max, pause_first_ms, pause_max_ms, revivals
+                ) SELECT CASE n WHEN 2 THEN 'another-message' ELSE 'a-message' END, '{}', now(),
+                    12, now(), 'refused', now(), 12, 1000, 600000, 0
+                FROM generate_series(1, 1002) AS n";
+    setup.client.batch_execute(dead).await.unwrap();
+    let ids = setup.client.query("SELECT id FROM outbox ORDER BY id", &[]).await.unwrap();
+    let ids: Vec<i64> = ids.iter().map(|row| row.get(0)).collect();
+    let of_address: Vec<i64> = [&ids[..1], &ids[2..]].concat();
+
+    let revived = setup.revive_all(ADDRESS).await.unwrap();
+    assert_eq!(revived.iter().map(|id| **id).collect::<Vec<_>>(), of_address[..1000]);
+    let revived = setup.revive_all(ADDRESS).await.unwrap();
+    assert_eq!(revived.iter().map(|id| **id).collect::<Vec<_>>(), of_address[1000..]);
+    assert_eq!(setup.revive_all(ADDRESS).await.unwrap(), []);
+
+    let counts = setup.count(&[ADDRESS, OTHER]).await.unwrap();
+    let state = (counts.waiting, counts.dead, counts.unhandled, counts.expired);
+    assert_eq!(
+        state,
+        (
+            vec![counted(ADDRESS, 1001), counted(OTHER, 0)]
+                .into_iter()
+                .filter(|count| count.messages > 0)
+                .collect(),
+            vec![counted(OTHER, 1)],
+            vec![],
+            vec![]
+        )
+    );
+    let rows = setup.rows().await.unwrap();
+    assert!(
+        rows.iter().all(|row| (row.address == "a-message")
+            == (row.dead_at.is_none() && row.attempts == 0 && row.revivals == 1)),
+        "{rows:?}"
+    );
+}
+
+#[tokio::test]
+async fn the_dead_are_listed_in_order_a_hundred_at_a_time_with_their_last_error() {
+    let setup = Setup::new().await.unwrap();
+    let first = setup.dead_after_one_try(ADDRESS, "first refused").await.unwrap();
+    setup.at(5);
+    let other = setup.dead_after_one_try(OTHER, "other refused").await.unwrap();
+    setup.send(ADDRESS, serde_json::json!({})).await.unwrap();
+
+    let page = setup.dead(None, None).await.unwrap();
+    let first_dead = database::queries::outbox::Dead {
+        id: first,
+        address: "a-message".to_owned(),
+        created_at: at(0),
+        dead_at: at(0),
+        attempts: 1,
+        revivals: 0,
+        last_error: database::queries::outbox::OutboxError::cut("first refused"),
+        expires_at: None,
+    };
+    let other_dead = database::queries::outbox::Dead {
+        id: other,
+        address: "another-message".to_owned(),
+        created_at: at(5),
+        dead_at: at(5),
+        last_error: database::queries::outbox::OutboxError::cut("other refused"),
+        ..first_dead.clone()
+    };
+    let listed = database::queries::outbox::DeadPage {
+        now: at(5),
+        messages: vec![first_dead.clone(), other_dead.clone()],
+        more: false,
+    };
+    assert_eq!(page, listed);
+    let of_other = setup.dead(Some(OTHER), None).await.unwrap();
+    assert_eq!((of_other.messages, of_other.more), (vec![other_dead.clone()], false));
+    let after_first = setup.dead(None, Some(first)).await.unwrap();
+    assert_eq!(after_first.messages, std::slice::from_ref(&other_dead));
+    assert_eq!(setup.dead(Some(ADDRESS), Some(first)).await.unwrap().messages, []);
+
+    let more = "INSERT INTO outbox (
+                  address, payload, created_at, attempts, available_at, last_error, dead_at,
+                  tries_max, pause_first_ms, pause_max_ms, revivals
+                ) SELECT 'a-message', '{}', now(), 12, now(), 'refused', now(), 12, 1000, 600000, 0
+                FROM generate_series(1, 99)";
+    setup.client.batch_execute(more).await.unwrap();
+    let page = setup.dead(None, None).await.unwrap();
+    assert_eq!((page.messages.len(), page.more), (100, true));
+    assert_eq!(page.messages[..2], [first_dead, other_dead]);
+    let last = page.messages.last().unwrap().id;
+    let rest = setup.dead(None, Some(last)).await.unwrap();
+    assert_eq!((rest.messages.len(), rest.more), (1, false));
+    assert!(*rest.messages[0].id > *last);
+    let of_address = setup.dead(Some(ADDRESS), None).await.unwrap();
+    assert_eq!((of_address.messages.len(), of_address.more), (100, false));
 }
 
 const MESSAGES: usize = 200;
@@ -893,7 +1293,16 @@ async fn claims_in_turns_take_disjoint_messages_and_never_fail_each_other() {
     let sent = setup.database.write(async |connection| {
         let mut ids = Vec::with_capacity(MESSAGES);
         for _ in 0..MESSAGES {
-            ids.push(database::queries::outbox::send(connection, ADDRESS, &payload, None).await?);
+            ids.push(
+                database::queries::outbox::send(
+                    connection,
+                    ADDRESS,
+                    &payload,
+                    None,
+                    database::queries::outbox::Policy::DEFAULT,
+                )
+                .await?,
+            );
         }
         Ok(ids)
     });
@@ -1097,11 +1506,17 @@ const EXPIRY_UP: &str =
 const EXPIRY_DOWN: &str =
     include_str!("../../migrations/2026-11-13-180000-0000_outbox_expiry/down.sql");
 
+const POLICY_UP: &str =
+    include_str!("../../migrations/2026-11-13-200000-0000_outbox_retry_policy/up.sql");
+const POLICY_DOWN: &str =
+    include_str!("../../migrations/2026-11-13-200000-0000_outbox_retry_policy/down.sql");
+
 const ROWS_BUT_THE_ID: &str = "SELECT (to_jsonb(outbox) - 'id')::text FROM outbox ORDER BY id";
 
 #[tokio::test]
 async fn the_migration_numbers_the_messages_already_sent_in_the_order_that_they_were_sent() {
     let setup = Setup::new().await.unwrap();
+    setup.client.batch_execute(POLICY_DOWN).await.unwrap();
     setup.client.batch_execute(EXPIRY_DOWN).await.unwrap();
     setup.client.batch_execute(NAMES_DOWN).await.unwrap();
     setup.client.batch_execute(SERIAL_DOWN).await.unwrap();
@@ -1138,10 +1553,12 @@ async fn the_migration_numbers_the_messages_already_sent_in_the_order_that_they_
     assert_eq!(ids, [1, 2, 3, 4]);
     assert_eq!(rows(setup.client.query(ROWS_BUT_THE_ID, &[]).await.unwrap()), before);
     setup.client.batch_execute(EXPIRY_UP).await.unwrap();
+    setup.client.batch_execute(POLICY_UP).await.unwrap();
     let next = setup.send(ADDRESS, serde_json::json!({"n": 5})).await.unwrap();
     assert_eq!(*next, 5);
 
     setup.client.batch_execute("DELETE FROM outbox WHERE id = 5").await.unwrap();
+    setup.client.batch_execute(POLICY_DOWN).await.unwrap();
     setup.client.batch_execute(EXPIRY_DOWN).await.unwrap();
     setup.client.batch_execute(NAMES_DOWN).await.unwrap();
     setup.client.batch_execute(SERIAL_DOWN).await.unwrap();
@@ -1168,6 +1585,7 @@ async fn the_expiry_s_down_deletes_the_expired_and_keeps_the_rest_and_its_up_exp
     let rows = |rows: Vec<tokio_postgres::Row>| -> Vec<serde_json::Value> {
         rows.iter().map(|row| serde_json::from_str(row.get(0)).unwrap()).collect()
     };
+    setup.client.batch_execute(POLICY_DOWN).await.unwrap();
     let before = rows(setup.client.query(all_but_the_expiry, &[&*stale]).await.unwrap());
 
     setup.client.batch_execute(EXPIRY_DOWN).await.unwrap();
@@ -1178,6 +1596,7 @@ async fn the_expiry_s_down_deletes_the_expired_and_keeps_the_rest_and_its_up_exp
     assert_eq!(ids, [*lasting, *expiring]);
 
     setup.client.batch_execute(EXPIRY_UP).await.unwrap();
+    setup.client.batch_execute(POLICY_UP).await.unwrap();
     let rows = setup.rows().await.unwrap();
     assert!(rows.iter().all(|row| row.expires_at.is_none() && row.expired_at.is_none()));
     let claim = setup.claim(&[ADDRESS]).await.unwrap();
@@ -1185,4 +1604,65 @@ async fn the_expiry_s_down_deletes_the_expired_and_keeps_the_rest_and_its_up_exp
         claim.messages.iter().map(database::queries::outbox::Claimed::id).collect();
     claimed.sort();
     assert_eq!((claimed, claim.expired), (vec![lasting, expiring], vec![]));
+}
+
+#[tokio::test]
+async fn the_policy_s_down_deletes_what_the_release_before_cannot_hold_and_its_up_keeps_the_rest() {
+    let setup = Setup::new().await.unwrap();
+    let dead_of_one_try = setup.dead_after_one_try(OTHER, "refused").await.unwrap();
+    let revived = setup.dead_after_one_try(ADDRESS, "refused").await.unwrap();
+    assert_eq!(
+        setup.revive(revived, &[ADDRESS]).await.unwrap(),
+        database::queries::outbox::Revival::Revived
+    );
+    let waiting = setup.send(ADDRESS, serde_json::json!("waiting")).await.unwrap();
+    let past = "INSERT INTO outbox (
+                  address, payload, created_at, attempts, available_at, last_error, dead_at,
+                  tries_max, pause_first_ms, pause_max_ms, revivals
+                ) VALUES
+                  ('a-message', '\"twelfth\"', now(), 12, now(), 'refused', NULL,
+                   20, 1000, 600000, 0),
+                  ('a-message', '\"thirteenth\"', now(), 13, now(), 'refused', now(),
+                   13, 1000, 600000, 0),
+                  ('a-message', '\"dead\"', now(), 12, now(), 'refused', now(),
+                   12, 1000, 600000, 0)";
+    setup.client.batch_execute(past).await.unwrap();
+    let all_but_the_policy = "SELECT (to_jsonb(outbox) - 'tries_max' - 'pause_first_ms'
+                                - 'pause_max_ms' - 'revivals')::text
+                              FROM outbox WHERE payload <> '\"twelfth\"'
+                                AND payload <> '\"thirteenth\"' AND id <> $1
+                              ORDER BY id";
+    let rows = |rows: Vec<tokio_postgres::Row>| -> Vec<serde_json::Value> {
+        rows.iter().map(|row| serde_json::from_str(row.get(0)).unwrap()).collect()
+    };
+    let before = rows(setup.client.query(all_but_the_policy, &[&*revived]).await.unwrap());
+    assert_eq!(before.len(), 3);
+
+    setup.client.batch_execute(POLICY_DOWN).await.unwrap();
+    let kept = "SELECT to_jsonb(outbox)::text FROM outbox ORDER BY id";
+    assert_eq!(rows(setup.client.query(kept, &[]).await.unwrap()), before);
+    let ids = setup.client.query("SELECT id FROM outbox ORDER BY id LIMIT 2", &[]).await.unwrap();
+    let ids: Vec<i64> = ids.iter().map(|row| row.get(0)).collect();
+    assert_eq!(ids, [*dead_of_one_try, *waiting]);
+
+    setup.client.batch_execute(POLICY_UP).await.unwrap();
+    let policies = "SELECT DISTINCT tries_max::smallint, pause_first_ms::integer,
+                      pause_max_ms::integer, revivals::integer
+                    FROM outbox";
+    let policies = setup.client.query(policies, &[]).await.unwrap();
+    let policies: Vec<(i16, i32, i32, i32)> =
+        policies.iter().map(|row| (row.get(0), row.get(1), row.get(2), row.get(3))).collect();
+    assert_eq!(policies.len(), 2, "{policies:?}");
+    assert!(policies.contains(&(12, 1_000, 600_000, 0)), "{policies:?}");
+    assert!(policies.contains(&(1, 1_000, 600_000, 0)), "{policies:?}");
+    let dead = setup.dead(Some(OTHER), None).await.unwrap();
+    let tries = dead.messages.iter().map(|dead| (dead.id, dead.attempts)).collect::<Vec<_>>();
+    assert_eq!(tries, [(dead_of_one_try, 1)]);
+    assert_eq!(
+        setup.revive(dead_of_one_try, &[OTHER]).await.unwrap(),
+        database::queries::outbox::Revival::Revived
+    );
+    let claimed = one(setup.claim(&[ADDRESS]).await.unwrap()).unwrap();
+    let default = database::queries::outbox::Policy::DEFAULT;
+    assert_eq!((claimed.id(), claimed.tries().policy()), (waiting, default));
 }
