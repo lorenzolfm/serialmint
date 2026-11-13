@@ -1,0 +1,165 @@
+use tokio::io::AsyncWriteExt as _;
+
+async fn run(
+    name: &str,
+    database_url: &str,
+    keys: [(&str, &str); 3],
+    stdin: &str,
+) -> std::process::Output {
+    let directory = crate::directory(name);
+    let [sensitive, regular, blind_index] = keys;
+    let mut command = crate::binary(
+        &directory,
+        &[
+            ("GRPC_SOCKET", "127.0.0.1:0"),
+            ("REST_SOCKET", "127.0.0.1:0"),
+            ("DATABASE_URL", database_url),
+            sensitive,
+            regular,
+            blind_index,
+            crate::LOG,
+            crate::VERSION,
+            crate::DRAIN,
+            crate::MIGRATE_WAIT,
+        ],
+    );
+    command.args(["admin", "create"]);
+    command
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut child = command.spawn().unwrap();
+    let mut input = child.stdin.take().unwrap();
+    input.write_all(stdin.as_bytes()).await.unwrap();
+    drop(input);
+    child.wait_with_output().await.unwrap()
+}
+
+const KEYS: [(&str, &str); 3] = [crate::SENSITIVE, crate::REGULAR, crate::BLIND_INDEX];
+
+async fn client(database_url: &str) -> tokio_postgres::Client {
+    let (client, connection) =
+        tokio_postgres::connect(database_url, tokio_postgres::NoTls).await.unwrap();
+    tokio::spawn(connection);
+    client
+}
+
+async fn admins(client: &tokio_postgres::Client) -> Vec<(String, String, String)> {
+    let select = "SELECT public_id::text, password_hash::text, created_on_host::text \
+                  FROM admin_users ORDER BY id";
+    let rows = client.query(select, &[]).await.unwrap();
+    rows.iter().map(|row| (row.get(0), row.get(1), row.get(2))).collect()
+}
+
+fn shown<'text>(stdout: &'text str, label: &str) -> &'text str {
+    let prefix = format!("{label}: ");
+    let mut lines = stdout.lines().filter_map(|line| line.strip_prefix(&prefix));
+    let value = lines.next().unwrap_or_else(|| panic!("no {label} in {stdout:?}"));
+    assert_eq!(lines.next(), None, "{label} twice in {stdout:?}");
+    value
+}
+
+#[tokio::test]
+async fn admin_create_makes_an_admin_and_shows_its_password_once() {
+    let test_database = database::testing::test_database().await;
+    let name = "admin_create_makes_an_admin";
+
+    let made = run(name, test_database.url(), KEYS, "admin@example.com\n").await;
+
+    let stdout = String::from_utf8(made.stdout).unwrap();
+    assert_eq!(String::from_utf8(made.stderr).unwrap(), "");
+    assert!(made.status.success(), "{:?}", made.status);
+    assert_eq!(stdout.lines().count(), 4, "{stdout}");
+    let (public_id, password) = (shown(&stdout, "public id"), shown(&stdout, "password"));
+    let _: &str = shown(&stdout, "created at");
+    let host = shown(&stdout, "created on");
+    let client = client(test_database.url()).await;
+    let [(stored_id, hash, stored_host)] = <[_; 1]>::try_from(admins(&client).await).unwrap();
+    assert_eq!(stored_id, public_id);
+    assert_eq!(stored_host, host);
+    let kernel = std::fs::read_to_string("/proc/sys/kernel/hostname").unwrap();
+    assert_eq!(format!("{host}\n"), kernel);
+    assert_eq!(password.len(), password::GENERATED_CHARACTERS);
+    assert!(!hash.contains(password));
+
+    let refused = run(name, test_database.url(), KEYS, "Admin@Example.com\n").await;
+
+    assert_eq!(refused.status.code(), Some(1));
+    assert_eq!(String::from_utf8(refused.stdout).unwrap(), "");
+    let stderr = String::from_utf8(refused.stderr).unwrap();
+    assert!(stderr.contains("an admin has that email already"), "{stderr}");
+    assert!(!stderr.to_lowercase().contains("admin@example.com"), "{stderr}");
+    assert_eq!(admins(&client).await.len(), 1);
+    let shown = password::Password::try_from(password.to_owned()).unwrap();
+    let hasher = password::Hasher::new(std::num::NonZeroU8::MIN);
+    let verified = hasher.slot().unwrap().verify(&shown, &hash);
+    assert_eq!(verified, Ok(password::Verified::Matches { rehash: false }));
+}
+
+#[tokio::test]
+async fn admin_create_refuses_a_database_with_migrations_to_run() {
+    let test_database = database::testing::test_database().await;
+    let client = client(test_database.url()).await;
+    let latest = "DELETE FROM __diesel_schema_migrations
+                  WHERE version = (SELECT max(version) FROM __diesel_schema_migrations)
+                  RETURNING version";
+    let version: String = client.query_one(latest, &[]).await.unwrap().get(0);
+
+    let name = "admin_create_refuses_migrations_to_run";
+    let refused = run(name, test_database.url(), KEYS, "a@b\n").await;
+
+    assert_eq!(refused.status.code(), Some(1));
+    let stderr = String::from_utf8(refused.stderr).unwrap();
+    assert!(stderr.contains("the database has migrations to run"), "{stderr}");
+    assert!(stderr.contains(&version), "{stderr}");
+    let checks: i64 =
+        client.query_one("SELECT count(*) FROM key_checks", &[]).await.unwrap().get(0);
+    assert_eq!(checks, 0);
+    assert_eq!(admins(&client).await.len(), 0);
+}
+
+#[tokio::test]
+async fn admin_create_refuses_keys_other_than_the_databases() {
+    let test_database = database::testing::test_database().await;
+    let name = "admin_create_refuses_other_keys";
+    let first = run(name, test_database.url(), KEYS, "a@b\n").await;
+    assert!(first.status.success(), "{first:?}");
+
+    let other = ("CIPHER_KEY_SENSITIVE", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=");
+    let keys = [other, crate::REGULAR, crate::BLIND_INDEX];
+    let refused = run(name, test_database.url(), keys, "c@d\n").await;
+
+    assert_eq!(refused.status.code(), Some(1));
+    let stderr = String::from_utf8(refused.stderr).unwrap();
+    let said = "CIPHER_KEY_SENSITIVE: not the key that the database's values are sealed under";
+    assert!(stderr.contains(said), "{stderr}");
+    assert!(!stderr.contains(other.1), "{stderr}");
+    assert_eq!(admins(&client(test_database.url()).await).await.len(), 1);
+}
+
+#[tokio::test]
+async fn arguments_that_name_no_command_are_refused_with_the_usage() {
+    let directory = crate::directory("arguments_that_name_no_command");
+    let arguments = [&["admin"][..], &["admin", "create", "admin@example.com"], &["serve"]];
+    for arguments in arguments {
+        let refused = crate::binary(&directory, &[]).args(arguments).output().await.unwrap();
+
+        assert_eq!(refused.status.code(), Some(1), "{arguments:?}");
+        let stderr = String::from_utf8(refused.stderr).unwrap();
+        assert!(stderr.contains("usage: scaffold"), "{arguments:?}: {stderr}");
+    }
+}
+
+#[tokio::test]
+async fn admin_create_with_nothing_on_stdin_makes_no_admin() {
+    let test_database = database::testing::test_database().await;
+    let name = "admin_create_with_nothing_on_stdin";
+
+    let refused = run(name, test_database.url(), KEYS, "").await;
+
+    assert_eq!(refused.status.code(), Some(1));
+    assert_eq!(String::from_utf8(refused.stdout).unwrap(), "");
+    let stderr = String::from_utf8(refused.stderr).unwrap();
+    assert!(stderr.contains("admin create: read no email from stdin"), "{stderr}");
+    assert_eq!(admins(&client(test_database.url()).await).await.len(), 0);
+}

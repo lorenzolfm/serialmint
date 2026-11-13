@@ -298,6 +298,24 @@ async fn each_migration_runs_serializable_on_the_session_that_waited_read_commit
 }
 
 #[tokio::test]
+async fn the_pending_migrations_are_those_that_the_migrations_run() {
+    let test_database = database::testing::empty_test_database().await;
+    let database = locks(test_database.url()).unwrap();
+
+    let pending = database.pending_migrations().await.unwrap();
+
+    let client = connect(test_database.url()).await.unwrap();
+    let table = "SELECT to_regclass('__diesel_schema_migrations')::text";
+    let table: Option<String> = client.query_one(table, &[]).await.unwrap().get(0);
+    assert_eq!(table, None);
+    let migrate = database.acquire(database::lock::Lock::Migrations).await.unwrap();
+    let ran = migrate.migrate().await.unwrap();
+    assert_ne!(ran.len(), 0);
+    assert_eq!(pending, ran);
+    assert_eq!(database.pending_migrations().await.unwrap(), Vec::<String>::new());
+}
+
+#[tokio::test]
 async fn the_template_leaves_no_migration_to_run() {
     let test_database = database::testing::test_database().await;
     let database = locks(test_database.url()).unwrap();

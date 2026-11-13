@@ -1,3 +1,4 @@
+use diesel::expression_methods::ExpressionMethods as _;
 use diesel_async::RunQueryDsl as _;
 use diesel_async::SimpleAsyncConnection as _;
 use diesel_migrations::MigrationHarness as _;
@@ -55,8 +56,14 @@ mod sql {
     #[diesel(postgres_type(oid = 2278, array_oid = 0))]
     pub struct Void;
 
+    #[derive(diesel::sql_types::SqlType, diesel::query_builder::QueryId)]
+    #[diesel(postgres_type(oid = 2205, array_oid = 2210))]
+    pub struct Regclass;
+
     #[diesel::expression::functions::declare_sql_function]
     extern "SQL" {
+        fn to_regclass(name: diesel::sql_types::Text) -> diesel::sql_types::Nullable<Regclass>;
+
         fn pg_advisory_lock(key: diesel::sql_types::BigInt) -> Void;
 
         fn pg_advisory_unlock(key: diesel::sql_types::BigInt) -> diesel::sql_types::Bool;
@@ -180,20 +187,55 @@ impl Held {
             .batch_execute(MIGRATION_SETTINGS)
             .await
             .map_err(|error| MigrateError(error.into()))?;
-        let ran = tokio::task::spawn_blocking(move || {
-            let mut connection = diesel_async::async_connection_wrapper::AsyncConnectionWrapper::<
-                crate::Connection,
-            >::from(connection);
+        off_the_workers(connection, |connection| {
             let versions = connection.run_pending_migrations(MIGRATIONS)?;
             Ok(versions.iter().map(ToString::to_string).collect())
-        });
-        match ran.await {
-            Ok(ran) => ran.map_err(MigrateError),
-            Err(error) => match error.try_into_panic() {
-                Ok(panicked) => std::panic::resume_unwind(panicked),
-                Err(cancelled) => Err(MigrateError(cancelled.into())),
-            },
-        }
+        })
+        .await
+    }
+}
+
+const MIGRATIONS_TABLE: &str = "__diesel_schema_migrations";
+
+pub(crate) async fn pending(config: &tokio_postgres::Config) -> Result<Vec<String>, MigrateError> {
+    let mut connection = connect(config).await.map_err(|error| MigrateError(error.into()))?;
+    let recorded = diesel::select(sql::to_regclass(MIGRATIONS_TABLE).is_not_null());
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "a select of one value is one row, and get_result fails on none"
+    )]
+    let recorded = recorded.get_result::<bool>(&mut connection).await;
+    if !recorded.map_err(|error| MigrateError(error.into()))? {
+        let every = diesel::migration::MigrationSource::<diesel::pg::Pg>::migrations(&MIGRATIONS)
+            .map_err(MigrateError)?;
+        let mut every: Vec<String> =
+            every.iter().map(|migration| migration.name().version().to_string()).collect();
+        every.sort_unstable();
+        return Ok(every);
+    }
+    off_the_workers(connection, |connection| {
+        let pending = connection.pending_migrations(MIGRATIONS)?;
+        Ok(pending.iter().map(|migration| migration.name().version().to_string()).collect())
+    })
+    .await
+}
+
+type SyncConnection =
+    diesel_async::async_connection_wrapper::AsyncConnectionWrapper<crate::Connection>;
+
+async fn off_the_workers<T: Send + 'static>(
+    connection: crate::Connection,
+    work: impl FnOnce(&mut SyncConnection) -> Result<T, Box<dyn std::error::Error + Send + Sync>>
+    + Send
+    + 'static,
+) -> Result<T, MigrateError> {
+    let ran = tokio::task::spawn_blocking(move || work(&mut SyncConnection::from(connection)));
+    match ran.await {
+        Ok(ran) => ran.map_err(MigrateError),
+        Err(error) => match error.try_into_panic() {
+            Ok(panicked) => std::panic::resume_unwind(panicked),
+            Err(cancelled) => Err(MigrateError(cancelled.into())),
+        },
     }
 }
 

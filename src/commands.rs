@@ -1,0 +1,336 @@
+use std::io::BufRead as _;
+
+const USAGE: &str = "usage: scaffold, to serve, or scaffold admin create, with the email on stdin";
+
+#[derive(Debug, PartialEq)]
+pub(crate) enum Command {
+    Serve,
+    AdminCreate,
+}
+
+impl Command {
+    pub(crate) fn parse(
+        arguments: impl IntoIterator<Item = std::ffi::OsString>,
+    ) -> Result<Self, String> {
+        let arguments: Vec<std::ffi::OsString> = arguments.into_iter().collect();
+        let mut words = Vec::with_capacity(arguments.len());
+        for argument in arguments {
+            let word = argument.into_string().map_err(|_| format!("not UTF-8: {USAGE}"))?;
+            words.push(word);
+        }
+        match words.as_slice() {
+            [] => Ok(Self::Serve),
+            [admin, create] if admin == "admin" && create == "create" => Ok(Self::AdminCreate),
+            _ => Err(USAGE.to_owned()),
+        }
+    }
+}
+
+pub(crate) async fn admin_create(settings: crate::environment::Settings) -> Result<(), String> {
+    let email = read_email(std::io::stdin().lock())?;
+    let crate::environment::Settings { database_url, cipher, indexes, .. } = settings;
+    let host = kernel_host()?;
+    let hasher = password::Hasher::new(std::num::NonZeroU8::MIN);
+    let database = database::Database::build(
+        database_url.expose(),
+        std::num::NonZeroUsize::MIN,
+        crate::CONNECTION_WAIT_MAX,
+    )
+    .map_err(|error| format!("DATABASE_URL: {error}"))?;
+    let mut out = std::io::stdout().lock();
+    let made = create(&database, &hasher, &cipher, &indexes, &email, &host, &mut out).await;
+    database.close();
+    made
+}
+
+const NO_EMAIL: &str = "admin create: read no email from stdin";
+
+fn read_email(input: impl std::io::BufRead) -> Result<scaffold::features::admins::Email, String> {
+    let line_bytes_max = scaffold::features::admins::EMAIL_BYTES_MAX + 1;
+    let limit = u64::try_from(line_bytes_max)
+        .unwrap_or_else(|error| unreachable!("an email's line is a few bytes: {error}"));
+    let mut line = Vec::with_capacity(line_bytes_max);
+    input
+        .take(limit)
+        .read_until(b'\n', &mut line)
+        .map_err(|error| format!("admin create: stdin: {error}"))?;
+    if line.last() == Some(&b'\n') {
+        line.pop();
+    }
+    if line.is_empty() {
+        return Err(NO_EMAIL.to_owned());
+    }
+    let refused = |error: scaffold::features::admins::EmailError| {
+        format!("admin create: the email on stdin: {error}")
+    };
+    let text = String::from_utf8(line)
+        .map_err(|_| refused(scaffold::features::admins::EmailError::NotPrintableAscii))?;
+    scaffold::features::admins::Email::try_from(text).map_err(refused)
+}
+
+const KERNEL_HOSTNAME: &str = "/proc/sys/kernel/hostname";
+
+fn kernel_host() -> Result<database::queries::admin_users::Host, String> {
+    let refused =
+        |error: &dyn std::fmt::Display| format!("admin create: {KERNEL_HOSTNAME}: {error}");
+    let read = std::fs::read_to_string(KERNEL_HOSTNAME).map_err(|error| refused(&error))?;
+    let name = read.strip_suffix('\n').unwrap_or(&read);
+    database::queries::admin_users::Host::try_from(name.to_owned()).map_err(|error| refused(&error))
+}
+
+async fn create(
+    database: &database::Database,
+    hasher: &password::Hasher,
+    cipher: &seal::Cipher,
+    indexes: &blind_index::Indexes,
+    email: &scaffold::features::admins::Email,
+    host: &database::queries::admin_users::Host,
+    out: &mut impl std::io::Write,
+) -> Result<(), String> {
+    let pending = database.pending_migrations().await.map_err(|error| error.to_string())?;
+    if !pending.is_empty() {
+        return Err(format!(
+            "the database has migrations to run, which the service's boot runs: {}",
+            pending.join(", ")
+        ));
+    }
+    crate::keys::check(database, cipher, indexes).await.map_err(|error| error.to_string())?;
+    let outcome =
+        scaffold::features::admins::prepare(database, hasher, cipher, indexes, email).await;
+    let prepared = match outcome.map_err(|error| format!("admin create: {error}"))? {
+        scaffold::features::admins::PrepareOutcome::Prepared(prepared) => prepared,
+        scaffold::features::admins::PrepareOutcome::EmailTaken => {
+            return Err(EMAIL_TAKEN.to_owned());
+        },
+    };
+    write_password(out, &prepared).map_err(|error| {
+        format!("admin create: no admin was made, as its password wasn't shown: {error}")
+    })?;
+    let outcome = scaffold::features::admins::create(database, prepared, host).await;
+    let shown = "and the password shown is of no admin, unless a run again says the email is taken";
+    match outcome.map_err(|error| format!("admin create: {error}, {shown}"))? {
+        scaffold::features::admins::CreateOutcome::Created(created) => {
+            write_created(out, &created, host).map_err(|error| {
+                format!("the admin was made, and its public id not shown: {error}")
+            })
+        },
+        scaffold::features::admins::CreateOutcome::EmailTaken => {
+            Err(format!("{EMAIL_TAKEN}, and the password shown is of no admin"))
+        },
+    }
+}
+
+const EMAIL_TAKEN: &str = "admin create: an admin has that email already";
+
+const PASSWORD_LABEL: &str = "password: ";
+
+fn write_password(
+    out: &mut impl std::io::Write,
+    prepared: &scaffold::features::admins::Prepared,
+) -> std::io::Result<()> {
+    let password = prepared.password().expose();
+    let length = PASSWORD_LABEL.len() + password.len() + 1;
+    let mut line = zeroize::Zeroizing::new(String::with_capacity(length));
+    line.push_str(PASSWORD_LABEL);
+    line.push_str(password);
+    line.push('\n');
+    assert_eq!(line.len(), length);
+    assert_eq!(line.capacity(), length);
+    out.flush()?;
+    out.write_all(line.as_bytes())?;
+    out.flush()
+}
+
+fn write_created(
+    out: &mut impl std::io::Write,
+    created: &scaffold::features::admins::Created,
+    host: &database::queries::admin_users::Host,
+) -> std::io::Result<()> {
+    let scaffold::features::admins::Created { public_id, created_at } = created;
+    writeln!(out, "public id: {}", **public_id)?;
+    writeln!(out, "created at: {created_at}")?;
+    writeln!(out, "created on: {host}")?;
+    out.flush()
+}
+
+#[cfg(test)]
+mod tests {
+
+    struct Closed;
+
+    impl std::io::Write for Closed {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::ErrorKind::BrokenPipe.into())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    struct Writes(Vec<Vec<u8>>);
+
+    impl std::io::Write for Writes {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.push(bytes.to_vec());
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    type Setup = (database::testing::TestDatabase, database::Database, tokio_postgres::Client);
+
+    async fn setup() -> Setup {
+        let test_database = database::testing::test_database().await;
+        let database = database::Database::build(
+            test_database.url(),
+            std::num::NonZeroUsize::MIN,
+            crate::CONNECTION_WAIT_MAX,
+        )
+        .unwrap();
+        let (client, connection) =
+            tokio_postgres::connect(test_database.url(), tokio_postgres::NoTls).await.unwrap();
+        tokio::spawn(connection);
+        (test_database, database, client)
+    }
+
+    async fn create(
+        database: &database::Database,
+        out: &mut impl std::io::Write,
+    ) -> Result<(), String> {
+        let (cipher, indexes) = (seal::testing::cipher(), blind_index::testing::indexes());
+        let email =
+            scaffold::features::admins::Email::try_from("admin@example.com".to_owned()).unwrap();
+        let hasher = password::Hasher::new(std::num::NonZeroU8::MIN);
+        let host =
+            database::queries::admin_users::Host::try_from("scaffold-7d9f8b6c4-x2k8q".to_owned())
+                .unwrap();
+        crate::commands::create(database, &hasher, &cipher, &indexes, &email, &host, out).await
+    }
+
+    async fn admins(client: &tokio_postgres::Client) -> i64 {
+        client.query_one("SELECT count(*) FROM admin_users", &[]).await.unwrap().get(0)
+    }
+
+    #[tokio::test]
+    async fn admin_create_makes_no_admin_where_its_password_isnt_shown() {
+        let (_test_database, database, client) = setup().await;
+
+        let refused = create(&database, &mut Closed).await.unwrap_err();
+
+        assert!(refused.contains("no admin was made, as its password wasn't shown"), "{refused}");
+        assert_eq!(admins(&client).await, 0);
+        let mut out = Writes(Vec::new());
+        create(&database, &mut out).await.unwrap();
+        let first = String::from_utf8(out.0[0].clone()).unwrap();
+        assert!(first.starts_with("password: ") && first.ends_with('\n'), "{first:?}");
+        assert_eq!(first.lines().count(), 1, "{first:?}");
+        let out = String::from_utf8(out.0.concat()).unwrap();
+        let labels: Vec<_> = out.lines().filter_map(|line| line.split_once(": ")).collect();
+        let labels: Vec<_> = labels.iter().map(|(label, _)| *label).collect();
+        assert_eq!(labels, ["password", "public id", "created at", "created on"], "{out}");
+        assert!(out.ends_with("created on: scaffold-7d9f8b6c4-x2k8q\n"), "{out}");
+        assert_eq!(admins(&client).await, 1);
+    }
+
+    #[test]
+    fn the_kernel_s_hostname_is_read_without_its_line_ending() {
+        let read = std::fs::read_to_string(crate::commands::KERNEL_HOSTNAME).unwrap();
+
+        let host = crate::commands::kernel_host().unwrap();
+
+        assert_eq!(format!("{host}\n"), read);
+    }
+
+    fn parse(arguments: &[&str]) -> Result<crate::commands::Command, String> {
+        crate::commands::Command::parse(arguments.iter().map(std::ffi::OsString::from))
+    }
+
+    #[test]
+    fn no_arguments_serve_and_admin_create_takes_none() {
+        assert_eq!(parse(&[]), Ok(crate::commands::Command::Serve));
+        assert_eq!(parse(&["admin", "create"]), Ok(crate::commands::Command::AdminCreate));
+    }
+
+    #[test]
+    fn any_other_arguments_are_refused_with_the_usage() {
+        let refused = [
+            &["serve"][..],
+            &["admin"],
+            &["admin", "create", "admin@example.com"],
+            &["admin", "create", "a@b", "c@d"],
+            &["admin", "delete"],
+            &["Admin", "create"],
+            &["--help"],
+        ];
+        for arguments in refused {
+            assert_eq!(parse(arguments), Err(crate::commands::USAGE.to_owned()), "{arguments:?}");
+        }
+    }
+
+    fn read_email(input: &[u8]) -> Result<String, String> {
+        crate::commands::read_email(input).map(|email| email.as_str().to_owned())
+    }
+
+    #[test]
+    fn the_email_is_the_first_line_of_stdin_without_its_line_ending() {
+        let longest =
+            format!("{}@b", "a".repeat(scaffold::features::admins::EMAIL_BYTES_MAX - "@b".len()));
+        for input in ["admin@example.com\n", "admin@example.com", "admin@example.com\nc@d\n"] {
+            assert_eq!(read_email(input.as_bytes()), Ok("admin@example.com".to_owned()));
+        }
+        assert_eq!(read_email(format!("{longest}\n").as_bytes()), Ok(longest));
+    }
+
+    #[test]
+    fn stdin_with_no_email_or_one_that_isnt_one_is_refused_without_it() {
+        let longer = format!(
+            "{}@b",
+            "a".repeat(scaffold::features::admins::EMAIL_BYTES_MAX + 1 - "@b".len())
+        );
+        let refused = [
+            (&b""[..], crate::commands::NO_EMAIL.to_owned()),
+            (b"\n", crate::commands::NO_EMAIL.to_owned()),
+            (
+                b"someone at example.com\n",
+                "an email is of printable ASCII, with no space".to_owned(),
+            ),
+            (b"admin@example.com\r\n", "an email is of printable ASCII, with no space".to_owned()),
+            (
+                b"admin\xff@example.com\n",
+                "an email is of printable ASCII, with no space".to_owned(),
+            ),
+            (
+                longer.as_bytes(),
+                format!(
+                    "an email is at most {} bytes",
+                    scaffold::features::admins::EMAIL_BYTES_MAX
+                ),
+            ),
+        ];
+        for (input, said) in refused {
+            let refused = read_email(input).unwrap_err();
+            assert!(refused.ends_with(&said), "{input:?}: {refused}");
+            assert!(!refused.contains("example.com"), "{input:?}: {refused}");
+        }
+        let endless = "a".repeat(10 * scaffold::features::admins::EMAIL_BYTES_MAX);
+        let refused = read_email(endless.as_bytes()).unwrap_err();
+        assert!(refused.ends_with("bytes"), "{refused}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_argument_that_isnt_utf_8_is_refused() {
+        use std::os::unix::ffi::OsStringExt as _;
+
+        let arguments =
+            [std::ffi::OsString::from("admin"), std::ffi::OsString::from_vec(vec![0xff])];
+        assert_eq!(
+            crate::commands::Command::parse(arguments),
+            Err(format!("not UTF-8: {}", crate::commands::USAGE))
+        );
+    }
+}

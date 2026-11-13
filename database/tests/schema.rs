@@ -17,6 +17,15 @@ const FIXTURES: &str = "
     );
     INSERT INTO outbox (address, payload, created_at, attempts, available_at) VALUES (
       'a-message', '{\"n\": 1}', '2026-11-08 12:00:00+00', 0, '2026-11-08 12:00:00+00'
+    );
+    INSERT INTO admin_users (
+      public_id, created_at, email, email_blind_index, password_hash, created_on_host
+    ) VALUES (
+      '01a1bb07-9a00-7e5f-8a6b-000000000001', '2026-11-08 12:00:00+00',
+      decode(rpad('0001', 62, '0'), 'hex'), decode(repeat('01', 32), 'hex'),
+      '$argon2id$v=19$m=65536,t=3,p=4$BwcHBwcHBwcHBwcHBwcHBw$'
+        || 'IxQ8XQNLJVfIQnKB3y93POS66vFs3QMdfISZvazHzuo',
+      'scaffold-7d9f8b6c4-x2k8q'
     )";
 
 const REFUSALS: &[(&str, &str, tokio_postgres::error::SqlState)] = &[
@@ -440,7 +449,84 @@ const REFUSALS: &[(&str, &str, tokio_postgres::error::SqlState)] = &[
            claim = '0190a1b2-c3d4-7e5f-8a6b-7c8d9e0f1a2b'",
         tokio_postgres::error::SqlState::CHECK_VIOLATION,
     ),
+    (
+        "an admin's email in the clear",
+        "UPDATE admin_users SET email = convert_to('someone@example.com, of Recife', 'UTF8')",
+        tokio_postgres::error::SqlState::CHECK_VIOLATION,
+    ),
+    (
+        "an admin's email of a class other than Sensitive",
+        "UPDATE admin_users SET email = decode(rpad('0002', 62, '0'), 'hex')",
+        tokio_postgres::error::SqlState::CHECK_VIOLATION,
+    ),
+    (
+        "an admin's email_blind_index of 31 bytes",
+        "UPDATE admin_users SET email_blind_index = decode(repeat('01', 31), 'hex')",
+        tokio_postgres::error::SqlState::CHECK_VIOLATION,
+    ),
+    (
+        "a second admin of one email",
+        "INSERT INTO admin_users (
+           public_id, created_at, email, email_blind_index, password_hash, created_on_host
+         )
+         SELECT '01a1bb07-9a00-7e5f-8a6b-000000000002', created_at, email, email_blind_index,
+           password_hash, created_on_host
+         FROM admin_users",
+        tokio_postgres::error::SqlState::UNIQUE_VIOLATION,
+    ),
+    (
+        "an admin whose public id isn't of its created_at",
+        "UPDATE admin_users SET created_at = created_at + INTERVAL '1 millisecond'",
+        tokio_postgres::error::SqlState::CHECK_VIOLATION,
+    ),
+    (
+        "an admin's password in the clear",
+        "UPDATE admin_users SET password_hash = 'hunter2'",
+        tokio_postgres::error::SqlState::CHECK_VIOLATION,
+    ),
+    (
+        "an admin's host of a name no kernel gives",
+        "UPDATE admin_users SET created_on_host = 'pod; DROP TABLE admin_users'",
+        tokio_postgres::error::SqlState::CHECK_VIOLATION,
+    ),
 ];
+
+const SALT: &str = "BwcHBwcHBwcHBwcHBwcHBw";
+const OUTPUT: &str = "IxQ8XQNLJVfIQnKB3y93POS66vFs3QMdfISZvazHzuo";
+
+fn not_argon2id() -> impl Iterator<Item = (String, String, tokio_postgres::error::SqlState)> {
+    let short_salt = &SALT[..20];
+    let short_output = &OUTPUT[..40];
+    let off_salt = format!("{}x", &SALT[..SALT.len() - 1]);
+    let off_output = format!("{}p", &OUTPUT[..OUTPUT.len() - 1]);
+    [
+        ("empty", String::new()),
+        ("bcrypt", "$2b$12$R9h/cIPz0gi.URNNX3kh2OPST9/PgBkqquzi.Ss7KIUgO2t0jWMUW".to_owned()),
+        ("argon2i", format!("$argon2i$v=19$m=65536,t=3,p=4${SALT}${OUTPUT}")),
+        ("argon2id v16", format!("$argon2id$v=16$m=65536,t=3,p=4${SALT}${OUTPUT}")),
+        ("of no version", format!("$argon2id$m=65536,t=3,p=4${SALT}${OUTPUT}")),
+        ("of a zero cost", format!("$argon2id$v=19$m=0,t=3,p=4${SALT}${OUTPUT}")),
+        ("of weaker parameters", format!("$argon2id$v=19$m=19456,t=2,p=1${SALT}${OUTPUT}")),
+        ("of stronger parameters", format!("$argon2id$v=19$m=65536,t=4,p=4${SALT}${OUTPUT}")),
+        ("of a cost Argon2 refuses", format!("$argon2id$v=19$m=1,t=1,p=1${SALT}${OUTPUT}")),
+        ("of a non-canonical salt", format!("$argon2id$v=19$m=65536,t=3,p=4${off_salt}${OUTPUT}")),
+        ("of a non-canonical hash", format!("$argon2id$v=19$m=65536,t=3,p=4${SALT}${off_output}")),
+        ("of a short salt", format!("$argon2id$v=19$m=65536,t=3,p=4${short_salt}${OUTPUT}")),
+        ("of a short hash", format!("$argon2id$v=19$m=65536,t=3,p=4${SALT}${short_output}")),
+        ("padded", format!("$argon2id$v=19$m=65536,t=3,p=4${SALT}==${OUTPUT}=")),
+        ("of a key id", format!("$argon2id$v=19$m=65536,t=3,p=4,keyid=AAAA${SALT}${OUTPUT}")),
+        (
+            "with a line after it",
+            format!("$argon2id$v=19$m=65536,t=3,p=4${SALT}${OUTPUT}\nhunter2"),
+        ),
+    ]
+    .into_iter()
+    .map(|(label, text)| {
+        let label = format!("an admin's password hash {label}");
+        let statement = format!("UPDATE admin_users SET password_hash = E'{text}'");
+        (label, statement, tokio_postgres::error::SqlState::CHECK_VIOLATION)
+    })
+}
 
 fn past_the_last_try() -> impl Iterator<Item = (String, String, tokio_postgres::error::SqlState)> {
     let past = database::queries::outbox::TRIES_MAX + 1;
@@ -492,6 +578,12 @@ const NOT_NULL_COLUMNS: &[(&str, &str)] = &[
     ("outbox", "created_at"),
     ("outbox", "attempts"),
     ("outbox", "available_at"),
+    ("admin_users", "public_id"),
+    ("admin_users", "created_at"),
+    ("admin_users", "email"),
+    ("admin_users", "email_blind_index"),
+    ("admin_users", "password_hash"),
+    ("admin_users", "created_on_host"),
 ];
 
 async fn setup()
@@ -510,7 +602,8 @@ async fn refuses_each_statement_that_breaks_a_rule() {
     let triggers = "ALTER TABLE samples DISABLE TRIGGER samples_archive_once;
                     ALTER TABLE cron_runs DISABLE TRIGGER cron_runs_finish_once;
                     ALTER TABLE key_checks DISABLE TRIGGER key_checks_fixed;
-                    ALTER TABLE outbox DISABLE TRIGGER outbox_message_kept";
+                    ALTER TABLE outbox DISABLE TRIGGER outbox_message_kept;
+                    ALTER TABLE admin_users DISABLE TRIGGER admin_users_password_only";
     client.batch_execute(triggers).await.unwrap();
 
     let nulls = NOT_NULL_COLUMNS.iter().map(|(table, column)| {
@@ -526,7 +619,9 @@ async fn refuses_each_statement_that_breaks_a_rule() {
     });
 
     let mut wrong = Vec::new();
-    for (label, statement, expected) in listed.chain(past_the_last_try()).chain(nulls) {
+    for (label, statement, expected) in
+        listed.chain(past_the_last_try()).chain(not_argon2id()).chain(nulls)
+    {
         match client.batch_execute(&statement).await {
             Ok(()) => wrong.push(format!("{label}: let through")),
             Err(error) if error.code() == Some(&expected) => {},
@@ -861,4 +956,68 @@ async fn the_key_checks_are_written_once() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     let count = client.query_one("SELECT count(*) FROM key_checks", &[]).await.unwrap();
     assert_eq!(count.get::<_, i64>(0), 1);
+}
+
+const ADMIN_CHANGES: &[(&str, &str)] = &[
+    (
+        "an admin's email changed",
+        "UPDATE admin_users SET email = decode(rpad('0001', 64, '0'), 'hex')",
+    ),
+    (
+        "an admin's email_blind_index changed",
+        "UPDATE admin_users SET email_blind_index = decode(repeat('02', 32), 'hex')",
+    ),
+    (
+        "an admin's public id changed",
+        "UPDATE admin_users SET public_id = '01a1bb07-9a00-7e5f-8a6b-000000000009'",
+    ),
+    (
+        "an admin's created_at changed",
+        "UPDATE admin_users SET created_at = created_at - INTERVAL '1 microsecond'",
+    ),
+    ("an admin's host changed", "UPDATE admin_users SET created_on_host = 'another-pod'"),
+    (
+        "an admin's password and email changed together",
+        "UPDATE admin_users SET password_hash = password_hash,
+           email = decode(rpad('0001', 64, '0'), 'hex')",
+    ),
+];
+
+#[tokio::test]
+async fn an_admin_changes_only_its_password() {
+    let (_test_database, client) = setup().await.unwrap();
+
+    let mut wrong = Vec::new();
+    for (label, statement) in ADMIN_CHANGES {
+        let ran = client.batch_execute(statement).await;
+        let refused_by = ran.as_ref().err().and_then(|error| error.as_db_error());
+        let refused_by = refused_by.map(|error| (error.code(), error.constraint()));
+        if refused_by
+            != Some((
+                &tokio_postgres::error::SqlState::CHECK_VIOLATION,
+                Some("admin_users_password_only"),
+            ))
+        {
+            wrong.push(format!("{label}: {ran:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+
+    let other = "$argon2id$v=19$m=65536,t=3,p=4$CAgICAgICAgICAgICAgICA$\
+                 IxQ8XQNLJVfIQnKB3y93POS66vFs3QMdfISZvazHzuo";
+    for hash in [other, other] {
+        let changed = "UPDATE admin_users SET password_hash = $1::text::argon2id_hash";
+        assert_eq!(client.execute(changed, &[&hash]).await.unwrap(), 1);
+    }
+    let row = client.query_one("SELECT count(*), max(password_hash) FROM admin_users", &[]).await;
+    let row = row.unwrap();
+    assert_eq!((row.get::<_, i64>(0), row.get::<_, String>(1)), (1, other.to_owned()));
+}
+
+#[tokio::test]
+async fn an_admin_is_deleted_and_the_admins_truncated() {
+    let (_test_database, client) = setup().await.unwrap();
+
+    assert_eq!(client.execute("DELETE FROM admin_users", &[]).await.unwrap(), 1);
+    client.batch_execute("TRUNCATE admin_users").await.unwrap();
 }

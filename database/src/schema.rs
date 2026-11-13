@@ -2,6 +2,10 @@
 
 pub mod sql_types {
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "argon2id_hash"))]
+    pub struct Argon2idHash;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
     #[diesel(postgres_type(name = "blind_index"))]
     pub struct BlindIndex;
 
@@ -16,6 +20,10 @@ pub mod sql_types {
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
     #[diesel(postgres_type(name = "cron_outcome"))]
     pub struct CronOutcome;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "hostname"))]
+    pub struct Hostname;
 
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
     #[diesel(postgres_type(name = "non_empty_bytea"))]
@@ -72,6 +80,25 @@ pub mod sql_types {
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
     #[diesel(postgres_type(name = "uuidv7"))]
     pub struct Uuidv7;
+}
+
+diesel::table! {
+    use diesel::sql_types::*;
+    use super::sql_types::Uuidv7;
+    use super::sql_types::SealedSensitive;
+    use super::sql_types::BlindIndex;
+    use super::sql_types::Argon2idHash;
+    use super::sql_types::Hostname;
+
+    admin_users (id) {
+        id -> Int4,
+        public_id -> Uuidv7,
+        created_at -> Timestamptz,
+        email -> SealedSensitive,
+        email_blind_index -> BlindIndex,
+        password_hash -> Argon2idHash,
+        created_on_host -> Hostname,
+    }
 }
 
 diesel::table! {

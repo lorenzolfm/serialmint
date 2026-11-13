@@ -1,5 +1,7 @@
 use tokio::io::AsyncReadExt as _;
 use tokio::io::AsyncWriteExt as _;
+#[path = "process/admin.rs"]
+mod admin;
 #[path = "process/booted.rs"]
 mod booted;
 #[path = "process/collector.rs"]

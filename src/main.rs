@@ -1,3 +1,4 @@
+mod commands;
 mod environment;
 mod failure;
 mod grpc;
@@ -39,6 +40,20 @@ const _: () = assert!(telemetry::EXPORT_TIMEOUT.as_nanos() < crate::shutdown::FL
 
 #[tokio::main]
 async fn main() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
+    let command = crate::commands::Command::parse(std::env::args_os().skip(1))?;
+    let settings = crate::environment::Settings::read()?;
+    match command {
+        crate::commands::Command::Serve => serve(settings).await,
+        crate::commands::Command::AdminCreate => {
+            crate::commands::admin_create(settings).await?;
+            Ok(std::process::ExitCode::SUCCESS)
+        },
+    }
+}
+
+async fn serve(
+    settings: crate::environment::Settings,
+) -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
     let crate::environment::Settings {
         grpc_socket,
         rest_socket,
@@ -48,7 +63,7 @@ async fn main() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
         drain_window,
         migrate_wait,
         telemetry,
-    } = crate::environment::Settings::read()?;
+    } = settings;
     let (cipher, indexes) = (std::sync::Arc::new(cipher), std::sync::Arc::new(indexes));
     let schedule = scaffold::cron::Schedule::new(scaffold::crons::CRONS)
         .map_err(|error| format!("crons: {error}"))?;

@@ -1,3 +1,4 @@
+pub mod admin_users;
 pub mod cron_runs;
 pub mod key_checks;
 pub mod outbox;

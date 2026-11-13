@@ -24,6 +24,8 @@ macro_rules! doctests {
 }
 
 doctests! {
+    admin_created_with_a_password_hash: runs,
+    admin_created_with_a_str_for_its_password_hash: fails E0308,
     address_column_compared_with_text: fails E0277,
     address_in_kebab_case: runs,
     address_not_in_kebab_case: fails E0080,

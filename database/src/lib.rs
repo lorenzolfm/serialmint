@@ -175,6 +175,10 @@ impl Database {
         lock::acquire(&self.locks, lock).await
     }
 
+    pub async fn pending_migrations(&self) -> Result<Vec<String>, lock::MigrateError> {
+        lock::pending(&self.locks).await
+    }
+
     #[must_use]
     pub fn turns(&self, lock: lock::Lock) -> lock::Turns {
         lock::Turns::new(std::sync::Arc::clone(&self.locks), lock)

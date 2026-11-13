@@ -1,4 +1,5 @@
 use blind_index::Tag as _;
+
 const TESTING_KEY: &str =
     "QkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQg==";
 
@@ -37,6 +38,26 @@ fn the_key_check_is_a_known_tag_under_its_key_alone() {
         *blind_index::KeyCheckBlindIndex::generate(&blind_index::Indexes::new(&other)).as_bytes(),
         CHECK
     );
+}
+
+#[test]
+fn an_admin_s_email_is_a_known_tag_in_any_case_and_not_a_secret_s() {
+    const EMAIL: [u8; 32] = [
+        0x7f, 0xe7, 0xb0, 0x83, 0xd7, 0x6b, 0x87, 0x42, 0x4b, 0x15, 0xf4, 0x8d, 0xa1, 0x15, 0x61,
+        0x63, 0x6f, 0x34, 0xf8, 0x4a, 0xdd, 0xc2, 0x2b, 0x35, 0x17, 0xdd, 0x69, 0xee, 0xf1, 0xc3,
+        0x68, 0x9a,
+    ];
+    let indexes = blind_index::testing::indexes();
+    let email =
+        |email: &str| *blind_index::AdminEmailLowerBlindIndex::generate(&indexes, email).as_bytes();
+
+    for spelling in ["admin@example.com", "Admin@Example.com", "ADMIN@EXAMPLE.COM"] {
+        assert_eq!(email(spelling), EMAIL, "{spelling}");
+    }
+    for other in ["admin@example.com ", "admin+1@example.com", "admin@example.org"] {
+        assert_ne!(email(other), EMAIL, "{other:?}");
+    }
+    assert_ne!(email("admin@example.com"), tag(&indexes, "admin@example.com"));
 }
 
 #[test]

@@ -68,6 +68,7 @@ mod sealed {
 
     impl Sealed for crate::SampleSecretLowerBlindIndex {}
     impl Sealed for crate::KeyCheckBlindIndex {}
+    impl Sealed for crate::AdminEmailLowerBlindIndex {}
 }
 
 #[derive(Debug, PartialEq)]
@@ -99,6 +100,24 @@ impl KeyCheckBlindIndex {
 }
 
 impl Tag for KeyCheckBlindIndex {
+    fn as_bytes(&self) -> &[u8; TAG_BYTES] {
+        &self.0
+    }
+}
+
+#[derive(Debug, PartialEq)]
+pub struct AdminEmailLowerBlindIndex([u8; TAG_BYTES]);
+
+impl AdminEmailLowerBlindIndex {
+    const LABEL: &str = "\0admin email\0";
+
+    #[must_use]
+    pub fn generate(indexes: &Indexes, email: &str) -> Self {
+        Self(indexes.tag(&format!("{}{}", Self::LABEL, email.to_lowercase())))
+    }
+}
+
+impl Tag for AdminEmailLowerBlindIndex {
     fn as_bytes(&self) -> &[u8; TAG_BYTES] {
         &self.0
     }
