@@ -5,5 +5,6 @@ pub mod crons;
 pub mod features;
 pub mod messages;
 pub mod outbox;
+pub mod watch;
 
 mod panics;

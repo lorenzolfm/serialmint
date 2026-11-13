@@ -331,7 +331,9 @@ mod tests {
         let (draining, drain) = Draining::within(&tasks);
         let (cipher, indexes) =
             (Arc::new(seal::testing::cipher()), Arc::new(blind_index::testing::indexes()));
-        let router = router(AppState { database: database.unwrap(), cipher, indexes }, draining);
+        let sample_watch = scaffold::watch::Watches::new().hub();
+        let state = AppState { database: database.unwrap(), cipher, indexes, sample_watch };
+        let router = router(state, draining);
         let readyz = || Request::get("/readyz").body(Body::empty()).unwrap();
 
         let response = router.clone().oneshot(readyz()).await.unwrap();

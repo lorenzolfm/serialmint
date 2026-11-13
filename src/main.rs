@@ -23,8 +23,10 @@ use database::{Database, WaitTimeout};
 use scaffold::{
     cron::{self, Context, Schedule},
     crons::CRONS,
+    features::samples::Archival,
     messages::HANDLERS,
     outbox::{self, Outbox},
+    watch::{self, Watches},
 };
 use stop::{Drain, Draining, Failures, Tasks};
 use telemetry::Telemetry;
@@ -43,8 +45,9 @@ use crate::{
 };
 
 /// The connections that the pool holds at most, out of the server's `max_connections`, which is 100
-/// by default. Each process has three more of its own, for the leader's lock, the outbox's listener
-/// and the outbox's turns to claim, and one for the migrations' while it boots.
+/// by default. Each process has four more of its own, for the leader's lock, the outbox's listener,
+/// the outbox's turns to claim and the watches' listener, and one for the migrations' while it
+/// boots.
 const CONNECTIONS_MAX: NonZeroUsize = NonZeroUsize::new(10).unwrap();
 
 /// How long each step of taking a connection may wait, as `Database::build` says, before the
@@ -92,16 +95,19 @@ const _: () = assert!(telemetry::EXPORT_TIMEOUT.as_nanos() < FLUSH_MAX.as_nanos(
 ///    runs the leader's tasks once it holds it, as `leader` says. Readiness doesn't wait for it. So
 ///    do the crons, each of which claims the slot it is in at once, and each after it as it starts,
 ///    as `cron` says. So does the outbox's worker, which listens, claims what is there already, and
-///    hands each message to its handler, as `outbox` says.
+///    hands each message to its handler, as `outbox` says. So does the watches' one listener, which
+///    wakes each watch of a row that changed, as `watch` says.
 /// 3. **Signal:** at the first SIGTERM or SIGINT, the drain begins: gRPC's health says
 ///    `NOT_SERVING` and `/readyz` 503, and both serve on for the drain window, so that a load
 ///    balancer sees it. A standby gives up its wait for the leader's lock here, so that it never
 ///    takes the lock in its drain. No cron claims again either, and a job that runs runs on.
 /// 4. **Stop:** the set's stop comes. Each server stops accepting and finishes what it has in
-///    flight. gRPC's health first ends each watch of it, a stream that would otherwise run on. The
-///    leader's tasks finish too, and then the leader lets its lock go, for the next to take. A
-///    cron's job that runs sees the stop, and its run's end is written. The outbox claims nothing
-///    more, and finishes the messages that it holds.
+///    flight. gRPC's health first ends each watch of it, a stream that would otherwise run on, and
+///    the watches' listener ends, which ends each watch of a row, `UNAVAILABLE`, and refuses a new
+///    one, so that its client opens it again on another pod. The leader's tasks finish too, and
+///    then the leader lets its lock go, for the next to take. A cron's job that runs sees the stop,
+///    and its run's end is written. The outbox claims nothing more, and finishes the messages that
+///    it holds.
 /// 5. **Wait:** every task, by [`FINISHED_BY`] after the signal, one that fails leaving the rest
 ///    their time. Each failure, and each task that still runs then, is named in the log, and the
 ///    process ends with 1. One that fails in the drain window cuts the window short, and the rest
@@ -142,8 +148,11 @@ async fn main() -> Result<ExitCode, Box<dyn Error>> {
         .map_err(|error| format!("DATABASE_URL: {error}"))?;
 
     let telemetry = telemetry::init(telemetry)?;
-    let state = AppState { database: database.clone(), cipher, indexes };
-    let boot = Boot { grpc_socket, rest_socket, migrate_wait, schedule, outbox };
+    // One hub for each watch, each of a topic of its own, which the one listener wakes.
+    let mut watches = Watches::new();
+    let sample_watch = watches.hub::<Archival>();
+    let state = AppState { database: database.clone(), cipher, indexes, sample_watch };
+    let boot = Boot { grpc_socket, rest_socket, migrate_wait, schedule, outbox, watches };
     let (code, flush_by) = match run(state, boot, drain_window).await {
         Ran::Stopped { flush_by } => (ExitCode::SUCCESS, flush_by),
         Ran::Failed { flush_by } => (ExitCode::FAILURE, flush_by),
@@ -184,19 +193,20 @@ enum Ran {
 }
 
 /// What the rest of the boot takes besides the state: the sockets, how long the migrations' lock
-/// is waited for, the crons and the outbox's handlers.
+/// is waited for, the crons, the outbox's handlers and the watches.
 struct Boot {
     grpc_socket: SocketAddr,
     rest_socket: SocketAddr,
     migrate_wait: MigrateWait,
     schedule: Schedule,
     outbox: Outbox,
+    watches: Watches,
 }
 
 /// The phases from the boot's signals, migrations and sockets to the wait, as [`main`] says, with
 /// the migrations and both servers over `state`, and `drain_window`.
 async fn run(state: AppState, boot: Boot, drain_window: DrainWindow) -> Ran {
-    let Boot { grpc_socket, rest_socket, migrate_wait, schedule, outbox } = boot;
+    let Boot { grpc_socket, rest_socket, migrate_wait, schedule, outbox, watches } = boot;
     let failed = |error: &dyn Display| {
         stopped(error);
         Ran::Failed { flush_by: Instant::now() + FLUSH_MAX }
@@ -236,7 +246,7 @@ async fn run(state: AppState, boot: Boot, drain_window: DrainWindow) -> Ran {
     };
 
     // 2. Ready.
-    let (drain, mut tasks) = ready(state, listeners, schedule, outbox);
+    let (drain, mut tasks) = ready(state, listeners, schedule, outbox, watches);
 
     // 3. Signal.
     let signal = tokio::select! {
@@ -300,14 +310,16 @@ fn ended(window: Window, waited: Result<(), Failures>, flush_by: Instant) -> Ran
     }
 }
 
-/// The second phase: both servers, the leader's task, the crons of `schedule` and the worker of
-/// `outbox` over `state`, the servers on `listeners` as [`bind_both`] gives them, each a task that
-/// runs until the stop, and ready, as each server says until the [`Drain`] begins.
+/// The second phase: both servers, the leader's task, the crons of `schedule`, the worker of
+/// `outbox` and the listener of `watches` over `state`, the servers on `listeners` as [`bind_both`]
+/// gives them, each a task that runs until the stop, and ready, as each server says until the
+/// [`Drain`] begins.
 fn ready(
     state: AppState,
     listeners: (TcpListener, TcpListener),
     schedule: Schedule,
     outbox: Outbox,
+    watches: Watches,
 ) -> (Drain, Tasks) {
     let (grpc, rest) = listeners;
     let mut tasks = Tasks::new();
@@ -321,6 +333,8 @@ fn ready(
     let context = outbox::Context { database: state.database.clone() };
     let outbox_addresses = outbox.addresses();
     tasks.spawn("outbox", |stop| outbox::run(outbox, context, stop));
+    let watch_database = state.database.clone();
+    tasks.spawn("watch", |stop| watch::run(watches, watch_database, stop));
     tasks.spawn("REST", |stop| rest::serve(rest, state, draining, stop.closed()));
     tasks.spawn("leader", |stop| leader::lead(database, outbox_addresses, leader_draining, stop));
     (drain, tasks)

@@ -1,8 +1,9 @@
 //! The real binary, started and stopped as a deployment does. `grpc`, `rest` and `proto` live in
 //! the bin, so this can't name the services: it asks gRPC through the clients of health and
 //! reflection and the one that the build script generates for the tests, and REST over a socket by
-//! hand. `telemetry` holds what it exports, to `collector`, `shutdown` how it stops, and `leader`
-//! how two of it share a database, each on a binary that `booted` starts.
+//! hand. `telemetry` holds what it exports, to `collector`, `shutdown` how it stops, `leader` how
+//! two of it share a database, and `watch` how a watch reaches both and ends at the stop, each on
+//! a binary that `booted` starts.
 
 // Under `process/`, so that cargo doesn't take any of them for a test of its own.
 #[path = "process/booted.rs"]
@@ -15,6 +16,8 @@ mod leader;
 mod shutdown;
 #[path = "process/telemetry.rs"]
 mod telemetry;
+#[path = "process/watch.rs"]
+mod watch;
 
 /// The messages of `proto/scaffold/v1/scaffold.proto`, and the client, which the build script
 /// generates under `cfg(test)`, as only the tests call the service, and so this crate has it too.

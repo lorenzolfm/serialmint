@@ -38,6 +38,9 @@ pub const DRAIN_MAX: usize = 1024;
 pub enum Channel {
     /// The trigger `outbox_notify` notifies it as each statement that sends a message commits.
     Outbox,
+    /// The trigger `watch_notify` notifies it as each change of a watched row commits, with the
+    /// watch's topic and the row's key as the payload.
+    Watch,
 }
 
 impl Channel {
@@ -46,6 +49,7 @@ impl Channel {
     pub const fn name(self) -> &'static str {
         match self {
             Self::Outbox => "outbox",
+            Self::Watch => "watch",
         }
     }
 
@@ -54,6 +58,7 @@ impl Channel {
     const fn application_name(self) -> &'static str {
         match self {
             Self::Outbox => "outbox listener",
+            Self::Watch => "watch listener",
         }
     }
 }
@@ -93,6 +98,12 @@ impl Listener {
     /// hears nothing and the caller listens again. Cancel-safe, as the notifications wait in a
     /// queue that this only reads, so a `select!` can race it with what else wakes the caller.
     pub async fn notified(&mut self) -> Result<(), Ended> {
+        self.next().await.map(drop)
+    }
+
+    /// As [`Listener::notified`], and gives the notification's payload, for a channel whose
+    /// trigger says in it what changed, as [`Channel::Watch`]'s does. Cancel-safe, as that is.
+    pub async fn next(&mut self) -> Result<String, Ended> {
         let mut notifications = pin!(self.connection.notifications_stream());
         let next = poll_fn(|context| notifications.as_mut().poll_next(context)).await;
         heard(self.channel, next)
@@ -102,31 +113,40 @@ impl Listener {
     /// how many: one wake-up is enough for them all. Any left past the most wake the caller again.
     /// The session's end, if it came among them.
     pub fn drain(&mut self) -> Result<usize, Ended> {
-        let mut notifications = pin!(self.connection.notifications_stream());
-        let mut context = Context::from_waker(Waker::noop());
         for drained in 0..DRAIN_MAX {
-            let Poll::Ready(next) = notifications.as_mut().poll_next(&mut context) else {
+            let Some(next) = self.try_next() else {
                 return Ok(drained);
             };
-            heard(self.channel, next)?;
+            next?;
         }
         Ok(DRAIN_MAX)
     }
+
+    /// The payload of a notification that came already, without waiting, or `None` where none
+    /// has, or the session's end, where it came.
+    pub fn try_next(&mut self) -> Option<Result<String, Ended>> {
+        let mut notifications = pin!(self.connection.notifications_stream());
+        let mut context = Context::from_waker(Waker::noop());
+        match notifications.as_mut().poll_next(&mut context) {
+            Poll::Pending => None,
+            Poll::Ready(next) => Some(heard(self.channel, next)),
+        }
+    }
 }
 
-/// What the stream gave: a notification on `channel`, or the session's end. diesel-async ends the
-/// stream, or gives it an error, when the connection ends, and the session listens on `channel`
-/// alone.
+/// What the stream gave: a notification on `channel`, with its payload, or the session's end.
+/// diesel-async ends the stream, or gives it an error, when the connection ends, and the session
+/// listens on `channel` alone.
 fn heard(
     channel: Channel,
     next: Option<Result<diesel::pg::PgNotification, DieselError>>,
-) -> Result<(), Ended> {
+) -> Result<String, Ended> {
     match next {
         None => Err(Ended(None)),
         Some(Err(error)) => Err(Ended(Some(error))),
         Some(Ok(notification)) => {
             assert_eq!(notification.channel, channel.name(), "a session that listens on one");
-            Ok(())
+            Ok(notification.payload)
         },
     }
 }

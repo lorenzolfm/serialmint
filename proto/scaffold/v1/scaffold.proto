@@ -31,6 +31,13 @@ service SamplesService {
   // Archives the sample, and gives it back as stored, with archived_at set. NOT_FOUND, or
   // FAILED_PRECONDITION when it is archived already, which leaves it as it was.
   rpc ArchiveSample(ArchiveSampleRequest) returns (ArchiveSampleResponse);
+  // Watches the sample: when it was archived, absent until it is, as the stream opens, and then the
+  // time of its archive, as that commits, after which the stream ends, as a sample changes no more.
+  // NOT_FOUND where no sample has the public id, as it opens, or once the sample is deleted before
+  // it was archived. RESOURCE_EXHAUSTED where the server holds as many watches as it can.
+  // UNAVAILABLE where the server stops, or where the watch went 10 minutes without a change: open
+  // it again, and its first message is the sample as it is then.
+  rpc WatchSample(WatchSampleRequest) returns (stream WatchSampleResponse);
 }
 
 message CreateSampleRequest {
@@ -125,4 +132,14 @@ message ArchiveSampleRequest {
 message ArchiveSampleResponse {
   // Always set.
   Sample sample = 1;
+}
+
+message WatchSampleRequest {
+  // As GetSampleRequest's.
+  string public_id = 1;
+}
+
+message WatchSampleResponse {
+  // Absent until the sample is archived, and in its last message, the time that it was.
+  google.protobuf.Timestamp archived_at = 1;
 }

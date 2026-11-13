@@ -2,8 +2,8 @@
 //! bound, the order and the next page of `list_after_public_id`, the counts of each state, a
 //! sample found by its secret's tag, whether one has it, and a second one with that tag refused,
 //! the guard of `archive_by_id`, which the feature can't reach, as it archives only a sample that
-//! it read as not archived, and what `delete_archived_before` deletes, the oldest first, a batch at
-//! most.
+//! it read as not archived, what `delete_archived_before` deletes, the oldest first, a batch at
+//! most, and what `find_archived_by_public_ids` finds of the samples that it names.
 
 use std::{
     num::{NonZeroU16, NonZeroUsize},
@@ -183,6 +183,37 @@ async fn archive_by_id_leaves_an_archived_sample_s_time_as_it_was() {
     let found = database
         .read(async |connection| samples::find_by_public_id(connection, sample.public_id).await);
     assert_eq!(found.await.unwrap(), Some(archived));
+}
+
+/// Each sample named that there is, archived or not, with the time of its archive, and none for a
+/// public id of no sample, nor for no public id.
+#[tokio::test]
+async fn finds_whether_each_sample_named_is_archived() {
+    let (_test_database, database) = setup().await.unwrap();
+    let active = create(&database, "a").await.unwrap();
+    let archived = create(&database, "b").await.unwrap();
+    create(&database, "c").await.unwrap();
+    let archived = archive(&database, archived.public_id).await.unwrap().unwrap();
+    let missing = Uuidv7::try_from(Uuid::from_u128(0x0190_0000_0000_7000_8000_0000_0000_0001));
+    let missing = missing.unwrap();
+    let find = async |public_ids: Vec<Uuidv7>| {
+        let find = database.read(async |connection| {
+            samples::find_archived_by_public_ids(connection, &public_ids).await
+        });
+        let mut found = find.await.unwrap();
+        found.sort_by_key(|sample| sample.public_id);
+        found
+    };
+
+    let named = vec![missing, archived.public_id, active.public_id];
+    let expected = [
+        samples::Archived { public_id: active.public_id, archived_at: None },
+        samples::Archived { public_id: archived.public_id, archived_at: archived.archived_at },
+    ];
+    assert!(archived.archived_at.is_some(), "{archived:?}");
+    assert_eq!(find(named).await, expected);
+    assert_eq!(find(vec![missing]).await, []);
+    assert_eq!(find(vec![]).await, []);
 }
 
 /// Each sample in the state it is in, and none twice.

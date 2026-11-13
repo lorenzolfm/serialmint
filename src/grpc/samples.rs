@@ -5,12 +5,15 @@ use database::{
     queries::samples::NewSample,
     types::{NonEmptyText, Uuidv7},
 };
-use scaffold::features::{
-    self,
-    samples::{ArchiveOutcome, CreateOutcome, PageSize, Sample},
+use scaffold::{
+    features::{
+        self,
+        samples::{ArchiveOutcome, CreateOutcome, PageSize, Sample},
+    },
+    watch::Opened,
 };
 use time::OffsetDateTime;
-use tonic::{Request, Response, Status};
+use tonic::{Request, Response, Status, codegen::BoxStream};
 
 use crate::{
     failure::{self, SampleFailure, SampleRefusal},
@@ -134,6 +137,29 @@ impl SamplesService for Samples {
             Err(error) => Err(failure_status(&error)),
         }
     }
+
+    type WatchSampleStream = BoxStream<proto::WatchSampleResponse>;
+
+    async fn watch_sample(
+        &self,
+        request: Request<proto::WatchSampleRequest>,
+    ) -> Result<Response<Self::WatchSampleStream>, Status> {
+        let proto::WatchSampleRequest { public_id } = request.into_inner();
+        let public_id = parse!(public_id)?;
+
+        let (database, hub) = (&self.state.database, &self.state.sample_watch);
+        match features::samples::watch(database, hub, public_id).await {
+            Ok(Opened::Watching { first, watcher }) => {
+                let message = |archived_at: Option<OffsetDateTime>| proto::WatchSampleResponse {
+                    archived_at: archived_at.map(timestamp),
+                };
+                Ok(Response::new(grpc::watched(first, watcher, message)))
+            },
+            Ok(Opened::NotFound) => Err(SampleRefusal::NotFound.into()),
+            Ok(Opened::Refused(refused)) => Err(grpc::refused_status(refused)),
+            Err(error) => Err(grpc::database_status(&error)),
+        }
+    }
 }
 
 /// What a create request holds once parsed: the sample's values, its secret and its note, if any.
@@ -251,9 +277,9 @@ mod tests {
     use crate::{
         proto::{
             self, ArchiveSampleRequest, CreateSampleRequest, GetSampleRequest, ListSamplesRequest,
-            samples_service_client::SamplesServiceClient,
+            WatchSampleRequest, WatchSampleResponse, samples_service_client::SamplesServiceClient,
         },
-        testing::Served,
+        testing::{IDLE_MAX, STREAMS_MAX, Served},
     };
 
     /// A version 7 uuid of RFC 9562's variant, the one the rule takes.
@@ -878,6 +904,130 @@ mod tests {
         assert_eq!(code_and_message(client.get_sample(get(V7)).await), not_found);
         assert_eq!(code_and_message(client.archive_sample(archive(V7)).await), not_found);
         assert_eq!(stored(&served.look().await.unwrap()).await.unwrap(), []);
+    }
+
+    fn watch(public_id: &str) -> WatchSampleRequest {
+        WatchSampleRequest { public_id: public_id.to_owned() }
+    }
+
+    /// A watch's next message, which comes well within a test's wait.
+    async fn next_message(
+        watch: &mut tonic::Streaming<WatchSampleResponse>,
+    ) -> Result<Option<WatchSampleResponse>, tonic::Status> {
+        tokio::time::timeout(std::time::Duration::from_secs(10), watch.message()).await.unwrap()
+    }
+
+    /// A watch of a sample sends it as it opens, not archived, then its archive as it commits, at
+    /// the time that the archive gave back, and ends there, with `OK`. A watch of the archived
+    /// sample sends the time at once, and ends.
+    #[tokio::test]
+    async fn a_watch_of_a_sample_sends_it_then_its_archive_and_ends() {
+        let served = Served::start().await.unwrap();
+        let mut client = client(&served).await.unwrap();
+        let created = client.create_sample(taken()).await.unwrap().into_sample();
+
+        let mut watching = client.watch_sample(watch(&created.public_id)).await.unwrap();
+        let watching = watching.get_mut();
+        let first = next_message(watching).await.unwrap();
+        assert_eq!(first, Some(WatchSampleResponse { archived_at: None }));
+        let archived =
+            client.archive_sample(archive(&created.public_id)).await.unwrap().into_sample();
+        assert!(archived.archived_at.is_some(), "{archived:?}");
+        let last = next_message(watching).await.unwrap();
+        assert_eq!(last, Some(WatchSampleResponse { archived_at: archived.archived_at }));
+        assert_eq!(next_message(watching).await.unwrap(), None);
+
+        let mut again = client.watch_sample(watch(&created.public_id)).await.unwrap();
+        let again = again.get_mut();
+        let only = next_message(again).await.unwrap();
+        assert_eq!(only, Some(WatchSampleResponse { archived_at: archived.archived_at }));
+        assert_eq!(next_message(again).await.unwrap(), None);
+    }
+
+    /// A watch of a sample that is deleted before its archive, as an operator deletes it, ends
+    /// `NOT_FOUND`, as it notifies, and not at the idle limit.
+    #[tokio::test]
+    async fn a_watch_of_a_sample_deleted_before_its_archive_ends_not_found() {
+        let served = Served::start().await.unwrap();
+        let mut client = client(&served).await.unwrap();
+        let created = client.create_sample(taken()).await.unwrap().into_sample();
+        let mut watching = client.watch_sample(watch(&created.public_id)).await.unwrap();
+        let watching = watching.get_mut();
+        let first = next_message(watching).await.unwrap();
+        assert_eq!(first, Some(WatchSampleResponse { archived_at: None }));
+
+        let delete = "DELETE FROM samples WHERE public_id = $1::text::uuid";
+        let look = served.look().await.unwrap();
+        let deleted = tokio::time::Instant::now();
+        assert_eq!(look.execute(delete, &[&created.public_id]).await.unwrap(), 1);
+        let gone = (Code::NotFound, "what the watch watched is gone".to_owned());
+        assert_eq!(code_and_message(next_message(watching).await), gone);
+        assert!(deleted.elapsed() < IDLE_MAX / 2, "{:?}", deleted.elapsed());
+    }
+
+    /// A watch of a public id of no sample is `NOT_FOUND`, and one of a public id that breaks its
+    /// rule is refused before the feature, naming it.
+    #[tokio::test]
+    async fn a_watch_of_no_sample_is_not_found_and_of_no_public_id_refused() {
+        let served = Served::start().await.unwrap();
+        let mut client = client(&served).await.unwrap();
+
+        let not_found = (Code::NotFound, "no sample has that public_id".to_owned());
+        assert_eq!(code_and_message(client.watch_sample(watch(V7)).await), not_found);
+        let v4 = "0190a1b2-c3d4-4e5f-8a6b-7c8d9e0f1a2b";
+        let refused = (Code::InvalidArgument, "public_id is not a version 7 uuid".to_owned());
+        assert_eq!(code_and_message(client.watch_sample(watch(v4)).await), refused);
+    }
+
+    /// Past the most watches that the server holds open, another is `RESOURCE_EXHAUSTED`, which
+    /// says so, until one ends, as its client goes.
+    #[tokio::test]
+    async fn a_watch_past_the_most_is_refused_as_resource_exhausted_until_one_ends() {
+        let served = Served::start().await.unwrap();
+        let mut client = client(&served).await.unwrap();
+        let created = client.create_sample(taken()).await.unwrap().into_sample();
+        let mut open = Vec::new();
+        for _ in 0..STREAMS_MAX.get() {
+            let mut watching = client.watch_sample(watch(&created.public_id)).await.unwrap();
+            assert!(next_message(watching.get_mut()).await.unwrap().is_some());
+            open.push(watching);
+        }
+
+        let full =
+            (Code::ResourceExhausted, "the server holds as many watches as it can".to_owned());
+        assert_eq!(code_and_message(client.watch_sample(watch(&created.public_id)).await), full);
+        drop(open.pop());
+        // The server sees the stream reset a little after the client drops it.
+        let reopened = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                if let Ok(watching) = client.watch_sample(watch(&created.public_id)).await {
+                    return watching;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        });
+        let mut reopened = reopened.await.unwrap();
+        assert!(next_message(reopened.get_mut()).await.unwrap().is_some());
+    }
+
+    /// A watch that goes its idle limit without a change ends `UNAVAILABLE`, which tells the client
+    /// to open it again, and not before the limit.
+    #[tokio::test]
+    async fn a_watch_that_goes_idle_ends_unavailable() {
+        let served = Served::start().await.unwrap();
+        let mut client = client(&served).await.unwrap();
+        let created = client.create_sample(taken()).await.unwrap().into_sample();
+
+        let mut watching = client.watch_sample(watch(&created.public_id)).await.unwrap();
+        let watching = watching.get_mut();
+        assert!(next_message(watching).await.unwrap().is_some());
+        let opened = tokio::time::Instant::now();
+        let idle = (
+            Code::Unavailable,
+            "the watch went too long without a change: open it again".to_owned(),
+        );
+        assert_eq!(code_and_message(next_message(watching).await), idle);
+        assert!(opened.elapsed() >= IDLE_MAX * 9 / 10, "{:?}", opened.elapsed());
     }
 
     /// A secret that another sample has, in another case, is `ALREADY_EXISTS`, which writes

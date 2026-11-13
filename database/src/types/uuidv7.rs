@@ -30,7 +30,7 @@ use crate::{TransactionAt, schema::sql_types};
 /// ```compile_fail,E0423
 /// let _ = database::types::Uuidv7(uuid::Uuid::nil());
 /// ```
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, AsExpression, FromSqlRow)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, AsExpression, FromSqlRow)]
 #[diesel(sql_type = sql_types::Uuidv7)]
 pub struct Uuidv7(Uuid);
 

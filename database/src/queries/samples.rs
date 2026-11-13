@@ -232,6 +232,34 @@ pub async fn exists_by_secret_blind_index(
     diesel::select(diesel::dsl::exists(find)).load_one(connection).await
 }
 
+/// What a watch of a sample reads of it: its public id, and when it was archived, if it was.
+#[derive(Debug, Clone, PartialEq, Queryable, Selectable)]
+#[diesel(table_name = samples, check_for_backend(diesel::pg::Pg))]
+pub struct Archived {
+    pub public_id: Uuidv7,
+    /// `None` until the sample is archived.
+    pub archived_at: Option<OffsetDateTime>,
+}
+
+/// Whether each sample that `public_ids` names is archived, and when, in no order: one row for each
+/// that there is, and none for one that there isn't. A `u16` of them at most, so that the read is
+/// bounded, which `samples_public_id_unique` answers.
+pub async fn find_archived_by_public_ids(
+    connection: &mut ReadConnection<'_>,
+    public_ids: &[Uuidv7],
+) -> Result<Vec<Archived>, Error> {
+    let ids = public_ids.len();
+    let count = u16::try_from(ids);
+    let count = count.unwrap_or_else(|_| unreachable!("{ids} public ids, past what a read takes"));
+    let find = samples::table.filter(samples::public_id.eq_any(public_ids));
+    let found: Vec<Archived> =
+        find.select(Archived::as_select()).load_at_most(connection, count).await?;
+    for sample in &found {
+        assert!(public_ids.contains(&sample.public_id), "{}", *sample.public_id);
+    }
+    Ok(found)
+}
+
 /// A page of up to `size` samples, archived or not, in the order of their public ids: those after
 /// `after`, or from the first. A version 7 starts with its time, so that is the order they were
 /// made in, to the millisecond. A `NonZeroU16`, so that the read is bounded whatever the caller

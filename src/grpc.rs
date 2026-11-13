@@ -3,13 +3,23 @@
 mod ping;
 mod samples;
 
+use std::{
+    pin::Pin,
+    task::{self, Poll},
+};
+
 use prost::Message as _;
 use prost_types::{FileDescriptorSet, ServiceDescriptorProto};
+use scaffold::watch::{End, Refused, Watch, Watcher};
 use stop::Draining;
 use telemetry::Requests;
 use tokio::net::TcpListener;
 use tonic::{
     Request, Response, Status,
+    codegen::{
+        BoxStream,
+        tokio_stream::{self, Stream, StreamExt as _},
+    },
     transport::{self, server::TcpIncoming},
 };
 use tonic_health::{
@@ -58,6 +68,87 @@ fn database_status(error: &database::Error) -> Status {
         DatabaseFailure::Conflicted => Status::aborted(message),
         DatabaseFailure::CommitUnknown => Status::unknown(message),
         DatabaseFailure::Internal => Status::internal(message),
+    }
+}
+
+/// What a client gets for a watch that wasn't opened: `RESOURCE_EXHAUSTED` for a pod that holds as
+/// many as it can, and `UNAVAILABLE` for one that stops, as another pod takes it.
+fn refused_status(refused: Refused) -> Status {
+    match refused {
+        Refused::Full => Status::resource_exhausted("the server holds as many watches as it can"),
+        Refused::Stopping => Status::unavailable("the server is stopping: open the watch again"),
+    }
+}
+
+/// What ends a watch short of its last value, as its stream's status: `UNAVAILABLE` for the idle
+/// limit and the stop, as the client opens it again, which sends it the value as it is then, and
+/// `NOT_FOUND` for a row that is gone, as opening it again would be. `None` for the last, after
+/// which the stream ends with `OK`.
+fn end_status(end: End) -> Option<Status> {
+    match end {
+        End::Last => None,
+        End::Idle => {
+            Some(Status::unavailable("the watch went too long without a change: open it again"))
+        },
+        End::Stopped => Some(Status::unavailable("the server is stopping: open the watch again")),
+        End::Gone => Some(Status::not_found("what the watch watched is gone")),
+    }
+}
+
+/// The stream of `first`, and then of `watcher`'s values, each as `message` makes it, until its
+/// last, after which it ends with `OK`, or until it ends short of it, with the status that says
+/// why. Its drop, as the client goes, drops the watcher.
+fn watched<W: Watch, M: Send + 'static>(
+    first: W::Value,
+    watcher: Watcher<W>,
+    message: fn(W::Value) -> M,
+) -> BoxStream<M> {
+    let after = WatchStream { next: Some(Box::pin(watched_next(watcher))), message };
+    Box::pin(tokio_stream::once(Ok(message(first))).chain(after))
+}
+
+/// A watcher's next call, which owns the watcher, and gives it back with what the call gave.
+type Next<W> = Pin<Box<dyn Future<Output = (Watcher<W>, Result<<W as Watch>::Value, End>)> + Send>>;
+
+/// `watcher`'s next value, or its end, and the watcher, for the call after.
+async fn watched_next<W: Watch>(mut watcher: Watcher<W>) -> (Watcher<W>, Result<W::Value, End>) {
+    let next = watcher.next().await;
+    (watcher, next)
+}
+
+/// A watch's stream, which awaits one call of its watcher's at a time, and none after it ends.
+struct WatchStream<W: Watch, M> {
+    /// The watcher's call, until the watch ends: a box of its own for each, as the call borrows
+    /// the watcher, which the stream can't hold beside it without `unsafe`. Each message that is
+    /// sent allocates its encoding anyway.
+    next: Option<Next<W>>,
+    message: fn(W::Value) -> M,
+}
+
+impl<W: Watch, M: Send + 'static> Stream for WatchStream<W, M> {
+    type Item = Result<M, Status>;
+
+    fn poll_next(
+        self: Pin<&mut Self>,
+        context: &mut task::Context<'_>,
+    ) -> Poll<Option<Self::Item>> {
+        let this = self.get_mut();
+        let Some(pending) = this.next.as_mut() else {
+            return Poll::Ready(None);
+        };
+        let Poll::Ready((watcher, next)) = pending.as_mut().poll(context) else {
+            return Poll::Pending;
+        };
+        match next {
+            Ok(value) => {
+                this.next = Some(Box::pin(watched_next(watcher)));
+                Poll::Ready(Some(Ok((this.message)(value))))
+            },
+            Err(end) => {
+                this.next = None;
+                Poll::Ready(end_status(end).map(Err))
+            },
+        }
     }
 }
 

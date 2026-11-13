@@ -1,11 +1,12 @@
 //! The worked example of every domain and of one feature through every layer, which a copy follows
 //! and then deletes: a sample, which holds a value of each domain and a secret, and which a client
 //! makes, finds by its public id, lists in pages and archives once, a gauge of how many there are,
-//! which the leader alone reports, a cron that purges the samples archived long ago, and a message
-//! that each sample's creation sends, [`Created`], whose handler stands in for a partner's call.
+//! which the leader alone reports, a cron that purges the samples archived long ago, a message
+//! that each sample's creation sends, [`Created`], whose handler stands in for a partner's call,
+//! and a watch of a sample, [`Archival`], which pushes its archive to a client that waits for it.
 //!
-//! Each function but the gauge is one transaction, in the order: reads, refusal gates, writes,
-//! success. A refusal
+//! Each function but the gauge and the watch is one transaction, in the order: reads, refusal
+//! gates, writes, success. A refusal
 //! is an outcome, `Ok`, returned before the first write, so the transaction that commits it wrote
 //! nothing. An `Err` is a failure of the server's, and never a way to roll back.
 //!
@@ -36,7 +37,7 @@ use std::{
 use blind_index::Indexes;
 use database::{
     Database, Page,
-    queries::samples::{self, Counts, NewSample, SecretBlindIndex},
+    queries::samples::{self, Archived, Counts, NewSample, SecretBlindIndex},
     types::{BlindIndex, NonEmptyText, NonEmptyTextError, Uuidv7},
 };
 use opentelemetry::{KeyValue, global};
@@ -49,6 +50,7 @@ use tokio::time::sleep;
 use crate::{
     cron::{self, Cron},
     outbox::{self, Address, Context, Message, MessageId, Outgoing, Outside},
+    watch::{Hub, Opened, READ_KEYS_MAX, Topic, Values, Version, Versioned, Watch},
 };
 
 /// A sample as a client sees it: as stored, with its secret opened.
@@ -356,6 +358,61 @@ pub async fn archive(
         ArchiveOutcome::NotFound => Ok(ArchiveOutcome::NotFound),
         ArchiveOutcome::AlreadyArchived => Ok(ArchiveOutcome::AlreadyArchived),
     }
+}
+
+/// The watch of a sample, by its public id: the worked example of a watch, which a copy keeps or
+/// deletes. Its value is when the sample was archived, `None` until it is, and the archive is its
+/// last, as no sample changes after it, so its watch ends once it has sent it. So a client that
+/// waits for a sample's archive opens a watch, is sent `None`, and then the time, as the archive
+/// commits, and the stream ends, as a client that tracks a payment is sent its status until it has
+/// settled. The trigger `samples_watch_notify` notifies it, at each change of a sample, which is
+/// its archive.
+///
+/// A sample changes once, so its version is whether it is archived: 1 until it is, then 2. A row
+/// that changes more holds a column of its version, which each write grows.
+pub struct Archival;
+
+impl Watch for Archival {
+    const TOPIC: Topic = Topic::new("sample");
+
+    type Key = Uuidv7;
+
+    type Value = Option<OffsetDateTime>;
+
+    /// The public id, as `watch_notify` writes the column, which Postgres prints hyphenated.
+    fn key(text: &str) -> Option<Uuidv7> {
+        let uuid = uuid::Uuid::try_parse(text).ok()?;
+        Uuidv7::try_from(uuid).ok()
+    }
+
+    async fn read(
+        connection: &mut database::ReadConnection<'_>,
+        public_ids: &[Uuidv7],
+    ) -> Result<Values<Self>, database::Error> {
+        // As the listener's batches and a watch's open hold them, which bounds the read's `WHERE`.
+        assert!(public_ids.len() <= READ_KEYS_MAX, "{} public ids", public_ids.len());
+        let found = samples::find_archived_by_public_ids(connection, public_ids).await?;
+        let versioned = |Archived { public_id, archived_at }| {
+            let version = Version::new(if archived_at.is_some() { 2 } else { 1 });
+            (public_id, Versioned { version, value: archived_at })
+        };
+        Ok(found.into_iter().map(versioned).collect())
+    }
+
+    fn is_last(archived_at: &Self::Value) -> bool {
+        archived_at.is_some()
+    }
+}
+
+/// A watch of the sample that `public_id` names, through `hub`, whose first value is when it was
+/// archived as it opens, and `None` until it is, unless no sample has the public id, or the pod
+/// refuses another watch, as [`Hub::open`] says.
+pub async fn watch(
+    database: &Database,
+    hub: &Hub<Archival>,
+    public_id: Uuidv7,
+) -> Result<Opened<Archival>, database::Error> {
+    hub.open(database, public_id).await
 }
 
 /// What [`create`] sends, in the write that stores the sample: the worked example of a message,
