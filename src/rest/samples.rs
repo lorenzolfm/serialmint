@@ -1,22 +1,3 @@
-//! `/samples`, JSON to domain and back, and each outcome to its status.
-//!
-//! - `POST /samples`: makes a sample of the body's values, 201 with it as stored, and its path in
-//!   `Location`, or 409 where another sample has its secret, in any case, which stores nothing. The
-//!   body is JSON of each value, at most 64 KiB of it.
-//! - `GET /samples/{public_id}`: the sample, archived or not, or 404.
-//! - `GET /samples?page_size=&after=`: a page of samples, archived ones too, in the order of their
-//!   public ids. `page_size` is from 1 to 100, and the most where it's absent. A page with more
-//!   after it names, in `next_after`, the `after` of the next.
-//! - `POST /samples/{public_id}/archive`: archives it, 200 with it as stored, 404, or 409 where it
-//!   is archived already, which leaves it as it was.
-//!
-//! A sample's `secret` is text, which comes back as it was given and is stored sealed. So is its
-//! `note`, which is optional: `null`, or left out, for none, which comes back as `null`.
-//!
-//! A sample comes back with each uuid hyphenated in lowercase, its bytes in base64, and each time
-//! in RFC 3339, in UTC. Each integer is a JSON number, the 64-bit ones too, which a client that
-//! reads a number as a double, as JavaScript does, reads exactly only up to 2^53.
-
 use axum::{
     Json, Router,
     extract::{
@@ -53,9 +34,6 @@ pub(super) fn routes() -> Router<AppState> {
         .route("/samples/{public_id}/archive", post(archive))
 }
 
-/// 404, to a read and to an archive alike, and 409 for an archived sample and for a secret that
-/// another sample has, each of which says that what is stored refuses the request, and which no
-/// retry gets through.
 impl From<SampleRefusal> for Refusal {
     fn from(refusal: SampleRefusal) -> Self {
         let status = match refusal {
@@ -66,8 +44,6 @@ impl From<SampleRefusal> for Refusal {
     }
 }
 
-/// The database's failure as [`rest::database_refusal`] says, and the server's own, a secret or a
-/// note that didn't seal or open, as a 500 that says no more.
 fn failure_refusal(error: &features::samples::Error) -> Refusal {
     match SampleFailure::of(error) {
         SampleFailure::Database(error) => rest::database_refusal(error),
@@ -78,17 +54,11 @@ fn failure_refusal(error: &features::samples::Error) -> Refusal {
     }
 }
 
-/// The values of a sample, each the wire's raw value, and each one there but the note: JSON has no
-/// default for a value that a client leaves out, and a key that this doesn't name is refused, so a
-/// typo can't pass for a value left out. The note is optional, so `null` and a key left out are
-/// each none, and a typo of its key is refused all the same.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CreateBody {
     non_empty_text: String,
     non_empty_bytea: Base64,
-    // A 32-bit integer, as JSON has no 16-bit one either, so that one out of a smallint's range is
-    // refused as it is in gRPC.
     positive_smallint: i32,
     positive_integer: i32,
     positive_bigint: i64,
@@ -101,7 +71,6 @@ struct CreateBody {
     note: Option<String>,
 }
 
-/// Bytes as JSON sends them: base64 text, of the standard alphabet, padded.
 #[derive(Deserialize)]
 #[serde(transparent)]
 struct Base64(String);
@@ -117,7 +86,6 @@ async fn create(
     State(state): State<AppState>,
     body: Result<Json<CreateBody>, JsonRejection>,
 ) -> Result<(StatusCode, [(header::HeaderName, String); 1], Json<SampleBody>), Refusal> {
-    // First, as past this there is no way to hold a value that breaks a rule.
     let Json(body) = body?;
     let (sample, secret, note) = parse_body(body)?;
 
@@ -151,7 +119,6 @@ async fn get_sample(
     }
 }
 
-/// A key that this doesn't name is refused, so that `pagesize=1` can't pass for a page of the most.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ListQuery {
@@ -164,7 +131,6 @@ async fn list(
     query: Result<Query<ListQuery>, QueryRejection>,
 ) -> Result<Json<PageBody>, Refusal> {
     let Query(ListQuery { page_size, after }) = query?;
-    // Absent is the most, as a client that leaves it out wants a page and not none.
     let page_size: Option<PageSize> = parse!(page_size)?;
     let page_size = page_size.unwrap_or(PageSize::MAX);
     let after = parse!(after)?;
@@ -186,7 +152,6 @@ async fn archive(
     let (cipher, indexes) = (state.cipher.as_ref(), state.indexes.as_ref());
     match features::samples::archive(&state.database, cipher, indexes, public_id).await {
         Ok(ArchiveOutcome::Archived(sample)) => {
-            // The feature holds the public id to the one asked for.
             assert!(sample.archived_at.is_some());
             Ok(Json(sample_body(sample)?))
         },
@@ -196,12 +161,9 @@ async fn archive(
     }
 }
 
-/// What a create body holds once parsed: the sample's values, its secret and its note, if any.
 type Parsed = (NewSample, NonEmptyText, Option<NonEmptyText>);
 
-/// Each field in the order of the body's type, so a body with more than one wrong names the first.
 fn parse_body(body: CreateBody) -> Result<Parsed, Refusal> {
-    // Each field by name, so that one added to the body fails to compile here until it's parsed.
     let CreateBody {
         non_empty_text,
         non_empty_bytea,
@@ -232,7 +194,6 @@ fn parse_body(body: CreateBody) -> Result<Parsed, Refusal> {
     Ok((sample, parse!(secret)?, parse!(note)?))
 }
 
-/// A sample as stored, as JSON.
 #[derive(Serialize)]
 struct SampleBody {
     public_id: String,
@@ -247,28 +208,21 @@ struct SampleBody {
     tautology: bool,
     uuidv7: String,
     created_at: String,
-    /// `null` until the sample is archived.
     archived_at: Option<String>,
     secret: String,
-    /// `null` where the sample has none.
     note: Option<String>,
 }
 
 #[derive(Serialize)]
 struct PageBody {
     samples: Vec<SampleBody>,
-    /// `null` where no more come after the page.
     next_after: Option<String>,
 }
 
-/// As Postgres prints it, hyphenated and in lowercase, whatever form the client sent.
 fn uuid_text(uuid: Uuidv7) -> String {
     uuid.hyphenated().to_string()
 }
 
-/// A row's time, in UTC, as RFC 3339, with as many digits of a second as it needs. RFC 3339 has
-/// years 0 to 9999, and a `timestamptz` has more, so a time out of its range is a failure of the
-/// server's, which the client can do nothing about.
 fn timestamp(at: OffsetDateTime) -> Result<String, Refusal> {
     let text = at.checked_to_offset(UtcOffset::UTC).map(|utc| utc.format(&Rfc3339));
     match text {
@@ -285,7 +239,6 @@ fn timestamp(at: OffsetDateTime) -> Result<String, Refusal> {
 }
 
 fn sample_body(sample: Sample) -> Result<SampleBody, Refusal> {
-    // Each field by name, so that one added to `Sample` fails to compile here until it's sent.
     let Sample {
         public_id,
         created_at,
@@ -350,21 +303,14 @@ mod tests {
         testing::Served,
     };
 
-    /// A version 7 uuid of RFC 9562's variant, the one the rule takes.
     const V7: &str = "0190a1b2-c3d4-7e5f-8a6b-7c8d9e0f1a2b";
 
-    /// A version 4 uuid, which a public id isn't.
     const V4: &str = "0190a1b2-c3d4-4e5f-8a6b-7c8d9e0f1a2b";
 
-    /// What the secret of [`taken`]'s sample is. A test that makes more than one sample gives each
-    /// its own, as the column's unique index refuses a second sample with the first's.
     const SECRET: &str = "123.456.789-09";
 
-    /// What the note of [`taken`]'s sample is.
     const NOTE: &str = "a note on the sample";
 
-    /// What the rules take, each at its edge where it has one: the least and the most of each
-    /// integer, one byte that is a NUL, and one character, and a note.
     fn taken() -> Value {
         json!({
             "non_empty_text": "a",
@@ -382,22 +328,18 @@ mod tests {
         })
     }
 
-    /// [`taken`] with `key` set to `value`.
     fn with(key: &str, value: Value) -> Value {
         let mut body = taken();
         body[key] = value;
         body
     }
 
-    /// [`taken`], with `text` for its text, and a secret of that text's own.
     fn with_text(text: &str) -> Value {
         let mut body = with("non_empty_text", json!(text));
         body["secret"] = json!(format!("the secret of {text}"));
         body
     }
 
-    /// What a response says: its status, its `Location`, and its body as JSON, `null` where it has
-    /// none.
     struct Answer {
         status: StatusCode,
         location: Option<String>,
@@ -437,11 +379,6 @@ mod tests {
         json!({ "message": text })
     }
 
-    /// The rows of `samples`, in the order they were stored, each as the JSON that Postgres makes
-    /// of its columns with no Rust type in the way: each uuid as Postgres prints it, the bytes in
-    /// base64, and each time in UTC to the microsecond, without the zeros that end a fraction. The
-    /// secret and the note are what their columns open to under the testing keys, which the servers
-    /// have, and the note `null` where its column is.
     async fn stored(client: &Client) -> Result<Vec<Value>, tokio_postgres::Error> {
         let select = r#"
             SELECT jsonb_build_object(
@@ -482,8 +419,6 @@ mod tests {
             .collect()
     }
 
-    /// Create, get, list and archive once each, each as the database holds it after, and then an
-    /// archive again, which is refused and leaves the row as it was.
     #[tokio::test]
     async fn creates_gets_lists_and_archives_a_sample_once() {
         let served = Served::start().await.unwrap();
@@ -529,9 +464,6 @@ mod tests {
         body
     }
 
-    /// Each field broken on its own, at each edge of its rule, and each refused before the
-    /// feature, so it writes nothing, with a message that names the field: each that gRPC refuses,
-    /// and the bytes' base64, which gRPC has no text for.
     #[tokio::test]
     async fn refuses_each_field_that_breaks_its_rule_and_writes_nothing() {
         let served = Served::start().await.unwrap();
@@ -573,7 +505,6 @@ mod tests {
             (with("uuidv7", json!("")), "uuidv7 is not a uuid"),
             (with("uuidv7", json!("0190a1b2-c3d4-7e5f-8a6b")), "uuidv7 is not a uuid"),
             (with("uuidv7", json!(V4)), "uuidv7 is not a version 7 uuid"),
-            // Version 7's bits, of Microsoft's variant, where Postgres has no version at all.
             (
                 with("uuidv7", json!("0190a1b2-c3d4-7e5f-ca6b-7c8d9e0f1a2b")),
                 "uuidv7 is not a version 7 uuid",
@@ -592,7 +523,6 @@ mod tests {
         assert_eq!(stored(&served.look().await.unwrap()).await.unwrap(), Vec::<Value>::new());
     }
 
-    /// The first field that breaks its rule is the one that the message names.
     #[tokio::test]
     async fn names_the_first_field_that_breaks_its_rule() {
         let served = Served::start().await.unwrap();
@@ -605,10 +535,6 @@ mod tests {
         assert_eq!((answer.status, answer.body), refusal);
     }
 
-    /// JSON that doesn't fit the body's shape is refused before any field is parsed, with 422, and
-    /// a message that names the key: one left out, one that the body doesn't have, a value of the
-    /// wrong type, and a number that its type can't hold. So is a body that isn't JSON, with 400,
-    /// and one that doesn't say it is, with 415. None of them writes.
     #[tokio::test]
     async fn refuses_a_body_of_the_wrong_shape_naming_the_key_and_writes_nothing() {
         let served = Served::start().await.unwrap();
@@ -654,16 +580,12 @@ mod tests {
         assert_eq!(stored(&served.look().await.unwrap()).await.unwrap(), Vec::<Value>::new());
     }
 
-    /// The most that a body holds, as the server documents it: 64 KiB.
     const BODY_MAX: usize = 64 * 1024;
 
-    /// A body of 64 KiB is taken, and one a byte over it is refused with 413, whether it says its
-    /// length or streams it, and writes nothing.
     #[tokio::test]
     async fn takes_a_body_up_to_the_limit_and_refuses_one_past_it() {
         let served = Served::start().await.unwrap();
         let length = serde_json::to_vec(&taken()).unwrap().len();
-        // Each character added to the text is a byte more of the body.
         let text = "a".repeat(BODY_MAX - length + 1);
         let at_limit = serde_json::to_vec(&with("non_empty_text", json!(text))).unwrap();
         assert_eq!(at_limit.len(), BODY_MAX);
@@ -687,8 +609,6 @@ mod tests {
         assert_eq!(stored(&look).await.unwrap(), [taken.body]);
     }
 
-    /// A note left out and a note of `null` are each none: `null` back, and `NULL` in the row, and
-    /// no ciphertext.
     #[tokio::test]
     async fn a_note_left_out_or_null_is_none() {
         let served = Served::start().await.unwrap();
@@ -708,7 +628,6 @@ mod tests {
         assert_eq!(look.query_one(nulls, &[]).await.unwrap().get::<_, i64>(0), 2);
     }
 
-    /// A public id of no sample is 404, to a read and to an archive, which writes nothing.
     #[tokio::test]
     async fn a_public_id_of_no_sample_is_not_found() {
         let served = Served::start().await.unwrap();
@@ -721,7 +640,6 @@ mod tests {
         assert_eq!(stored(&served.look().await.unwrap()).await.unwrap(), Vec::<Value>::new());
     }
 
-    /// A secret that another sample has, in another case, is 409, which writes nothing.
     #[tokio::test]
     async fn a_secret_that_another_sample_has_is_a_conflict() {
         let served = Served::start().await.unwrap();
@@ -737,8 +655,6 @@ mod tests {
         assert_eq!(stored(&look).await.unwrap(), [first.body]);
     }
 
-    /// A page that has more names where the next starts, and that one starts there. 100 is the most
-    /// a page takes, and a page size left out is that most.
     #[tokio::test]
     async fn lists_in_pages_that_each_start_where_the_last_left_off() {
         let served = Served::start().await.unwrap();
@@ -763,10 +679,6 @@ mod tests {
         }
     }
 
-    /// Each public id and query parameter broken on its own, refused before the feature with a
-    /// message that names it, so nothing is written: 422, as in a body, for a value that breaks its
-    /// rule and for a query string that isn't the parameters'. Unlike gRPC, where an unset field is
-    /// 0, a page size of 0 is refused.
     #[tokio::test]
     async fn refuses_each_public_id_and_query_parameter_that_breaks_its_rule() {
         let served = Served::start().await.unwrap();
@@ -801,10 +713,6 @@ mod tests {
         assert_eq!(stored(&served.look().await.unwrap()).await.unwrap(), Vec::<Value>::new());
     }
 
-    /// Each time in UTC, whatever offset it was written with, with the digits of a second that it
-    /// needs and none past them. A time before year 0, which a `timestamptz` holds and RFC 3339
-    /// can't write, as 2 BC, is the server's failure, and says no more. The times are set from
-    /// outside, as the server's clock makes none of them.
     #[tokio::test]
     async fn gives_each_time_in_utc_as_rfc_3339() {
         let served = Served::start().await.unwrap();
@@ -814,7 +722,6 @@ mod tests {
             ("2026-11-08 13:02:56.1+00", Some("2026-11-08T13:02:56.1Z")),
             ("2026-11-08 13:02:56.000010+00", Some("2026-11-08T13:02:56.00001Z")),
             ("2026-11-08 13:02:56+00", Some("2026-11-08T13:02:56Z")),
-            // 1 BC is year 0, the first that RFC 3339 writes, and 2 BC is the year before it.
             ("0001-12-31 23:59:59+00 BC", Some("0000-12-31T23:59:59Z")),
             ("0002-12-31 23:59:59+00 BC", None),
         ];
@@ -822,7 +729,6 @@ mod tests {
         for (index, (archived_at, expected)) in cases.into_iter().enumerate() {
             let created = create(&served, &with_text(&format!("sample {index}"))).await.body;
             let public_id = created["public_id"].as_str().unwrap();
-            // Once, as `samples_archive_once` lets it.
             let update = "UPDATE samples SET archived_at = $1::text::timestamptz \
                           WHERE public_id = $2::text::uuidv7";
             let updated = look.execute(update, &[&archived_at, &public_id]).await.unwrap();
@@ -837,8 +743,6 @@ mod tests {
         }
     }
 
-    /// A stored secret that doesn't open, here one whose bit was flipped from outside, is the
-    /// server's failure over both transports, and says no more.
     #[tokio::test]
     async fn a_secret_that_doesnt_open_is_the_servers_failure() {
         let served = Served::start().await.unwrap();
@@ -861,8 +765,6 @@ mod tests {
         assert_eq!((status.code(), status.message()), (Code::Internal, "internal error"));
     }
 
-    /// One sample, two transports: what REST makes, gRPC reads back the same, and what gRPC makes,
-    /// REST does.
     #[tokio::test]
     async fn a_sample_made_over_either_transport_reads_back_over_the_other() {
         let served = Served::start().await.unwrap();
@@ -891,7 +793,6 @@ mod tests {
         let over_grpc = grpc.create_sample(request).await.unwrap().into_inner().sample.unwrap();
         let read_over_rest = get(&served, &format!("/samples/{}", over_grpc.public_id)).await;
 
-        // Each as the database holds it, through the other transport's own clients.
         let [first, second] = stored(&look).await.unwrap().try_into().unwrap();
         assert_eq!(over_rest, first);
         assert_eq!((read_over_rest.status, read_over_rest.body), (StatusCode::OK, second.clone()));
@@ -901,7 +802,6 @@ mod tests {
         assert_eq!((&first["secret"], &second["secret"]), (&json!(SECRET), &json!("São Paulo")));
         assert_eq!((&first["note"], &second["note"]), (&json!(NOTE), &Value::Null));
 
-        // A refusal is the same over both, in each one's own code.
         let request = || proto::ArchiveSampleRequest { public_id: over_grpc.public_id.clone() };
         grpc.archive_sample(request()).await.unwrap();
         let refused = grpc.archive_sample(request()).await.unwrap_err();
@@ -913,8 +813,6 @@ mod tests {
         );
     }
 
-    /// A gRPC sample as REST would send it, with its times in microseconds as Postgres writes them
-    /// in [`stored`].
     fn grpc_as_json(sample: &proto::Sample) -> Value {
         use base64::{Engine, engine::general_purpose::STANDARD};
         let time = |at: Option<prost_types::Timestamp>| {

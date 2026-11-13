@@ -13,13 +13,6 @@
     pkgs.git
     pkgs.gnugrep
   ];
-  # `clippyGated` saves clippy's output to `$clippy_log` and leaves the file to its caller, as an
-  # EXIT trap in the flake check would be stdenv's. This one runs on Ctrl-C too.
-  #
-  # cargo's stderr goes through a pipe, so cargo sees no terminal: it colours nothing, draws no
-  # progress bar and gives rustc no width to fit diagnostics to, unless told. The width goes to
-  # clippy and not to cargo, which has no setting for it, so a terminal of a new width lints the
-  # workspace's crates again.
   text = ''
     trap 'rm -f "''${clippy_log:-}"' EXIT
 

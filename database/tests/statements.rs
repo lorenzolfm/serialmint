@@ -1,8 +1,3 @@
-//! What each statement records, on the real cluster that `dev test` starts: an event on its
-//! attempt's span, named by its kind, and a point of `db.client.operation.duration`, each by the
-//! line that called its method of `Run`, which here is a line of this file. The failures are the
-//! server's own, as in `transactions.rs`.
-
 use std::{
     io,
     num::{NonZeroU16, NonZeroUsize},
@@ -35,23 +30,18 @@ diesel::table! {
 
 #[declare_sql_function]
 extern "SQL" {
-    /// Fails with `sqlstate`, which the server gives as it would any other error of that kind.
     fn fail_with(sqlstate: diesel::sql_types::Text) -> diesel::sql_types::Integer;
 
-    /// 1, after `seconds` asleep.
     fn slow_one(seconds: diesel::sql_types::Double) -> diesel::sql_types::Integer;
 }
 
-/// Where each statement's call site is, as `file!()` gives it, which is what the event carries.
 const THIS_FILE: &str = file!();
 
-/// What every statement's event carries, and no more: where it was called and how long it took.
 const EVENT_KEYS: [&str; 4] =
     ["code.file.path", "code.line.number", "code.column.number", "db.client.operation.duration"];
 
 const CONNECTION_WAIT_MAX: WaitTimeout = WaitTimeout::new(Duration::from_secs(10)).unwrap();
 
-/// A database of this test's own, with `items` and the two functions, and a pool of one connection.
 async fn setup() -> Result<(TestDatabase, Database), Box<dyn std::error::Error>> {
     let test_database = database::testing::test_database().await;
     let (client, connection) = tokio_postgres::connect(test_database.url(), NoTls).await?;
@@ -73,8 +63,6 @@ async fn setup() -> Result<(TestDatabase, Database), Box<dyn std::error::Error>>
     Ok((test_database, database))
 }
 
-/// What the test's spans and metrics are exported to, in memory: the spans of this thread, which
-/// is the test's runtime's one, and the metrics of the process, which runs this test alone.
 struct Recorded {
     spans: InMemorySpanExporter,
     metrics: InMemoryMetricExporter,
@@ -96,15 +84,11 @@ impl Recorded {
         Self { spans, metrics, meters, _subscriber: tracing::subscriber::set_default(subscriber) }
     }
 
-    /// Each attempt's span, in the order they ended, as its name and its events, each as its name
-    /// and its attributes.
     fn attempts(&self) -> Result<Vec<(String, Vec<Event>)>, OTelSdkError> {
         let spans = self.spans.get_finished_spans()?;
         Ok(spans.iter().map(|span: &SpanData| (span.name.to_string(), events(span))).collect())
     }
 
-    /// The data points of `db.client.operation.duration`, in seconds, as its last export holds
-    /// them, or why there are none.
     fn durations(&self) -> Result<Vec<HistogramDataPoint<f64>>, Box<dyn std::error::Error>> {
         self.meters.force_flush()?;
         let exported = self.metrics.get_finished_metrics()?;
@@ -122,7 +106,6 @@ impl Recorded {
     }
 }
 
-/// An event as its name and its attributes.
 #[derive(Debug)]
 struct Event {
     name: String,
@@ -157,7 +140,6 @@ impl Event {
         }
     }
 
-    /// Its kind, and the file and the line it was called from.
     fn site(&self) -> (&str, Option<String>, Option<i64>) {
         (self.name.as_str(), self.text("code.file.path"), self.integer("code.line.number"))
     }
@@ -172,7 +154,6 @@ fn events(span: &SpanData) -> Vec<Event> {
     events.collect()
 }
 
-/// The value of `key` of a data point, as text.
 fn point_attribute(point: &HistogramDataPoint<f64>, key: &str) -> Option<String> {
     point
         .attributes()
@@ -180,11 +161,6 @@ fn point_attribute(point: &HistogramDataPoint<f64>, key: &str) -> Option<String>
         .map(|key_value| key_value.value.to_string())
 }
 
-/// Each method of each family, each on a line of its own, which `line!()` on the same line names:
-/// an insert through `execute_*`, a select through `load_*`, plain and boxed, an update through
-/// `get_*`, a delete, and a read's page of a boxed select. Each is an event on its own attempt's
-/// span, and nothing else is, with its kind, its call site and its duration, and no other
-/// attribute.
 #[tokio::test]
 async fn each_statement_is_an_event_on_its_attempt_by_its_kind_and_the_line_that_called_it() {
     let recorded = Recorded::start();
@@ -247,9 +223,6 @@ async fn each_statement_is_an_event_on_its_attempt_by_its_kind_and_the_line_that
     }
 }
 
-/// From the sending to the answer: a statement that the server holds for a while reads as long as
-/// that, and one sent after the closure waited a while reads as only itself. Each point of the
-/// histogram is the same time.
 #[tokio::test]
 async fn a_statement_lasts_from_its_sending_to_its_answer() {
     const ASLEEP: f64 = 0.3;
@@ -269,7 +242,6 @@ async fn a_statement_lasts_from_its_sending_to_its_answer() {
     let [(_, events)] = attempts.as_slice() else { panic!("{attempts:?}") };
     let seconds: Vec<_> = events.iter().map(|event| event.seconds().unwrap()).collect();
     let [slow, fast] = seconds.as_slice() else { panic!("{events:?}") };
-    // Under the statement timeout of 5 s, which would have failed it.
     assert!((ASLEEP..5.0).contains(slow), "{seconds:?}");
     assert!(*fast < ASLEEP, "{seconds:?}");
 
@@ -281,14 +253,10 @@ async fn a_statement_lasts_from_its_sending_to_its_answer() {
     assert_eq!(sums, expected);
 }
 
-/// One insert's call site, to make a point for it from more than one transaction.
 async fn insert(connection: &mut database::WriteConnection<'_>, id: i32) -> Result<(), Error> {
     diesel::insert_into(items::table).values(items::id.eq(id)).execute_one(connection).await
 }
 
-/// A statement that the server refuses says so by its kind, on its event and on its point: a key
-/// that is taken, through `execute_*` and through `get_*`, and a read that the server can't
-/// serialize, whose every attempt's statement is on that attempt's span.
 #[tokio::test]
 async fn a_refused_statement_says_how_on_its_event_and_its_point() {
     let recorded = Recorded::start();
@@ -332,8 +300,6 @@ async fn a_refused_statement_says_how_on_its_event_and_its_point() {
     expected.extend(std::iter::repeat_n(refused_read, usize::from(database::ATTEMPTS_MAX)));
     assert_eq!(spans, expected);
 
-    // By kind, call site and outcome: the helper's insert, which succeeded once and was refused
-    // once, the insert that returns, which is below it, and the read, three times.
     let mut points: Vec<_> = recorded
         .durations()
         .unwrap()
@@ -378,10 +344,6 @@ async fn a_refused_statement_says_how_on_its_event_and_its_point() {
     assert!(lines[1] < lines[2], "{points:?}");
 }
 
-/// A statement that the server refused only as the transaction was aborted before it says so, and
-/// not `unknown`, as diesel names its 25P02, on its event and its point, where the closure gets the
-/// first refusal's kind: here a select after an insert whose key was taken, which the closure went
-/// on from.
 #[tokio::test]
 async fn a_statement_after_a_refusal_says_the_transaction_was_aborted() {
     let recorded = Recorded::start();
@@ -436,8 +398,6 @@ async fn a_statement_after_a_refusal_says_the_transaction_was_aborted() {
     assert_eq!(points, expected);
 }
 
-/// A row that doesn't decode fails its statement, which says so, through `load_*` and through
-/// `get_*`, whose rows the server sent in full. Here a NULL, which an `i32` can't hold.
 #[tokio::test]
 async fn a_row_that_does_not_decode_fails_its_statement() {
     let recorded = Recorded::start();
@@ -469,11 +429,6 @@ async fn a_row_that_does_not_decode_fails_its_statement() {
     assert_eq!(failures, [[("SELECT", deserialization.clone())], [("INSERT", deserialization)]]);
 }
 
-/// A statement that came to a number of rows outside what its method takes says `row_count`, on
-/// its event and on its point, as the closure gets `Error::RowCount` for it: a select that finds
-/// none through `load_one`, one that finds two through `load_at_most_one`, a delete that touches
-/// none through `execute_one`, and an update that gives back two through `get_one`. Each was
-/// answered, so each is timed as any other.
 #[tokio::test]
 async fn a_statement_outside_its_count_says_row_count_on_its_event_and_its_point() {
     let recorded = Recorded::start();
@@ -535,7 +490,6 @@ async fn a_statement_outside_its_count_says_row_count_on_its_event_and_its_point
         assert!(event.seconds().is_some_and(|seconds| seconds >= 0.0), "{event:?}");
     }
 
-    // A series for each call site, the two selects' apart.
     let mut points: Vec<_> = recorded
         .durations()
         .unwrap()
@@ -556,7 +510,6 @@ async fn a_statement_outside_its_count_says_row_count_on_its_event_and_its_point
     assert_eq!(points, expected);
 }
 
-/// Lines that a subscriber wrote, to read them back.
 #[derive(Clone, Default)]
 struct Lines(Arc<Mutex<Vec<u8>>>);
 
@@ -579,9 +532,6 @@ impl MakeWriter<'_> for Lines {
     }
 }
 
-/// With no OpenTelemetry layer and no meter provider, as with no endpoint, a statement records
-/// nothing, and a subscriber that writes every event, at `trace`, writes none for it, a refused one
-/// included.
 #[tokio::test]
 async fn with_no_provider_a_statement_records_nothing() {
     let lines = Lines::default();
@@ -597,7 +547,6 @@ async fn with_no_provider_a_statement_records_nothing() {
         .read(async |connection| items::table.select(items::id).load_one::<i32>(connection).await);
     assert_eq!(found.await.unwrap(), 1);
 
-    // The one line is the API's own, that it has no provider, which the pool's meter is made from.
     let text = String::from_utf8(lines.0.lock().unwrap().clone()).unwrap();
     let lines: Vec<_> = text.lines().collect();
     let [noop] = lines.as_slice() else { panic!("{text}") };

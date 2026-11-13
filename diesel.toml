@@ -1,11 +1,7 @@
 [print_schema]
-# No `file`. With one, every `diesel migration run` writes the schema again, changed or not, and the
-# new mtime rebuilds the crate. `dev schema` is the one writer.
 custom_type_derives = ["diesel::query_builder::QueryId"]
 allow_tables_to_appear_in_same_query_config = "none"
 
-# Every domain, and no list of their names. A domain left off a list prints as its base type, so a
-# column that the store limits takes any value of that type in Rust, and the gates still pass.
 pg_domains_as_custom_types = [".*"]
 
 [migrations_directory]

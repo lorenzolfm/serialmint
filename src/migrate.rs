@@ -1,10 +1,3 @@
-//! The migrations, which the boot runs under their lock, and how long it waits for that lock.
-//!
-//! The pods of a rollout start side by side, and each runs the migrations as it boots. The lock
-//! has them do it in turn, so the first runs what is pending, and each after it finds nothing left
-//! to run. One that can't take the lock within [`MigrateWait`] ends its boot with 1, so that the
-//! rollout stalls where it can be seen, and not with a pod that waits for good.
-
 use std::{fmt, str::FromStr, time::Duration};
 
 use database::{Database, lock::Lock};
@@ -12,13 +5,8 @@ use tokio::time::sleep;
 
 use crate::shutdown::Signals;
 
-/// The most that `MIGRATE_WAIT_SECONDS` may be: Kubernetes's default `progressDeadlineSeconds`,
-/// past which a rollout is said to have failed whatever its pods do.
 pub(crate) const MIGRATE_WAIT_MAX: Duration = Duration::from_secs(600);
 
-/// `MIGRATE_WAIT_SECONDS`: how long the boot waits for the migrations' lock, while another process
-/// runs them. Whole seconds, from 1 to [`MIGRATE_WAIT_MAX`], as with none the lock is taken only if
-/// it is free at once.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct MigrateWait(Duration);
 
@@ -43,7 +31,6 @@ impl FromStr for MigrateWait {
     }
 }
 
-/// Why a `MIGRATE_WAIT_SECONDS` was refused.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum MigrateWaitError {
     NotSeconds,
@@ -65,11 +52,6 @@ impl fmt::Display for MigrateWaitError {
     }
 }
 
-/// Each pending migration on the database of `database`, once its lock is free, waited for for at
-/// most `wait`. A signal ends the wait, and the boot with it. A signal that comes while the
-/// migrations run is left to the boot's next step, as a migration is left to finish: dropping it
-/// would leave its transaction for the server to roll back once it saw the session end. The error
-/// is the line that the boot ends with.
 pub(crate) async fn migrate(
     database: &Database,
     wait: MigrateWait,

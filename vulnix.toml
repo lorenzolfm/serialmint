@@ -1,10 +1,3 @@
-# What `dev vulnix` lets through in the package's runtime closure, which is what the image holds.
-# Each entry names its CVEs, so a new one on the same package still fails, and has an `until`, after
-# which vulnix reports it again. So the reasoning gets read again as the closure grows: a dependency
-# that links what an entry says nothing links, as libpq would, makes it wrong. The flake's
-# `vulnixWhitelist` check refuses an entry without `cve`, `until` or `comment`, or with any other
-# key, as vulnix only warns on one, and an `until` more than 6 months from the day it runs.
-
 ["glibc"]
 cve = ["CVE-2026-5435", "CVE-2026-6238"]
 until = "2027-02-09"

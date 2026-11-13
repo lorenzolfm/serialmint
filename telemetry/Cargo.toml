@@ -4,39 +4,26 @@ version = "0.1.0"
 edition = "2024"
 publish = false
 
-# No crate of the workspace, and nothing of this project's in its code, so that it can move to a
-# repo of its own the day that a second project wants it. `deny.toml` holds the first.
 [dependencies]
-# The `async_trait` that `opentelemetry-http`'s client trait is written with.
 async-trait = { workspace = true }
-# The request and the response that `Requests` reads, and the exporter's requests.
 http = { workspace = true }
-# The response's body, which `Requests` wraps to see its trailers and its end.
 http-body = { workspace = true }
-# `trace`, for a span's context, and `metrics`, for the request layer's histogram.
 opentelemetry = { workspace = true, features = ["metrics", "trace"] }
 opentelemetry-appender-tracing = { workspace = true }
 opentelemetry-http = { workspace = true }
 opentelemetry-otlp = { workspace = true }
 opentelemetry_sdk = { workspace = true }
-# For the future and the body of `Requests`, which wrap a pinned one each.
 pin-project-lite = { workspace = true }
-# `rt`, for the handle to the runtime that the exporter's requests run on.
 tokio = { workspace = true, features = ["rt"] }
-# Only `Layer` and `Service`, which it has with no features.
 tower = { workspace = true }
 tracing = { workspace = true }
 tracing-opentelemetry = { workspace = true }
 tracing-subscriber = { workspace = true }
-# `v4`, for `service.instance.id`, a random id for each run of the process.
 uuid = { workspace = true, features = ["v4"] }
 
 [dev-dependencies]
-# `testing`, for the SDK's exporters that keep what they are given in memory.
 opentelemetry_sdk = { workspace = true, features = ["testing"] }
-# `rt`, to run a service and read its body to the end, on the thread whose subscriber a test holds.
 tokio = { workspace = true, features = ["rt"] }
-# `util`, for `service_fn`, a service to log, and `oneshot`, to ask it.
 tower = { workspace = true, features = ["util"] }
 
 [lints]

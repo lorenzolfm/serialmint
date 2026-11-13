@@ -1,7 +1,6 @@
 syntax = "proto3";
 package scaffold.v1;
 
-// For samples, the one block that uses it.
 import "google/protobuf/timestamp.proto";
 
 service ScaffoldService {
@@ -14,71 +13,34 @@ message PingResponse {
   string message = 1;
 }
 
-// Samples: a value of each domain and a secret, and the worked example of one feature through every
-// layer, which a copy follows and then deletes, with this block. A sample is known by its public
-// id, a version 7 uuid that the server makes, as text. Each other field is the wire's raw value.
-// The server parses each into its domain's type, and refuses one that doesn't fit with
-// INVALID_ARGUMENT, naming the field.
 service SamplesService {
-  // Stores a sample of the values, and gives it back as stored. ALREADY_EXISTS when another sample
-  // has the secret, in any case, which stores nothing.
   rpc CreateSample(CreateSampleRequest) returns (CreateSampleResponse);
-  // The sample, archived or not, or NOT_FOUND.
   rpc GetSample(GetSampleRequest) returns (GetSampleResponse);
-  // A page of samples, archived ones too, in the order of their public ids, which is the order they
-  // were made in, to the millisecond.
   rpc ListSamples(ListSamplesRequest) returns (ListSamplesResponse);
-  // Archives the sample, and gives it back as stored, with archived_at set. NOT_FOUND, or
-  // FAILED_PRECONDITION when it is archived already, which leaves it as it was.
   rpc ArchiveSample(ArchiveSampleRequest) returns (ArchiveSampleResponse);
-  // Watches the sample: when it was archived, absent until it is, as the stream opens, and then the
-  // time of its archive, as that commits, after which the stream ends, as a sample changes no more.
-  // NOT_FOUND where no sample has the public id, as it opens, or once the sample is deleted before
-  // it was archived. RESOURCE_EXHAUSTED where the server holds as many watches as it can.
-  // UNAVAILABLE where the server stops, or where the watch went 10 minutes without a change: open
-  // it again, and its first message is the sample as it is then.
   rpc WatchSample(WatchSampleRequest) returns (stream WatchSampleResponse);
 }
 
 message CreateSampleRequest {
-  // At least one character, and no NUL.
   string non_empty_text = 1;
-  // At least one byte, of any value.
   bytes non_empty_bytea = 2;
-  // From 1 to 32767, as protobuf has no 16-bit integer.
   int32 positive_smallint = 3;
-  // Above zero.
   int32 positive_integer = 4;
-  // Above zero.
   int64 positive_bigint = 5;
-  // From 0 to 32767, as protobuf has no 16-bit integer.
   int32 non_negative_smallint = 6;
-  // Zero or above.
   int32 non_negative_integer = 7;
-  // Zero or above.
   int64 non_negative_bigint = 8;
-  // True, and nothing else.
   bool tautology = 9;
-  // A uuid of version 7, as text.
   string uuidv7 = 10;
-  // At least one character, and no NUL. Stored sealed, under the key of sensitive data, and never
-  // as text.
   string secret = 11;
-  // Absent for none, or at least one character, and no NUL. Stored sealed, under the key of
-  // regular data, and never as text, and as NULL where it is absent.
   optional string note = 12;
 }
 
 message CreateSampleResponse {
-  // Always set.
   Sample sample = 1;
 }
 
-// A sample as stored: its public id, its times and each value. Each uuid comes back hyphenated, in
-// lowercase. An RPC that gives back one sample wraps it in a response of its own, so that each can
-// grow a field without the others.
 message Sample {
-  // A version 7 uuid that the server made for it. The row's own id never leaves the server.
   string public_id = 1;
   string non_empty_text = 2;
   bytes non_empty_bytea = 3;
@@ -90,56 +52,42 @@ message Sample {
   int64 non_negative_bigint = 9;
   bool tautology = 10;
   string uuidv7 = 11;
-  // Always set. A message field has presence in proto3 whatever its use, so a client sees it as
-  // one that may be absent.
   google.protobuf.Timestamp created_at = 12;
-  // Absent until the sample is archived.
   google.protobuf.Timestamp archived_at = 13;
-  // As it was given, opened from what is stored.
   string secret = 14;
-  // As it was given, opened from what is stored, and absent where it was.
   optional string note = 15;
 }
 
 message GetSampleRequest {
-  // Hyphenated, plain or braced, in either case.
   string public_id = 1;
 }
 
 message GetSampleResponse {
-  // Always set.
   Sample sample = 1;
 }
 
 message ListSamplesRequest {
-  // At most this many samples, up to 100. 0 is 100.
   uint32 page_size = 1;
-  // The next_after of the page before, or absent for the first page.
   optional string after = 2;
 }
 
 message ListSamplesResponse {
   repeated Sample samples = 1;
-  // The public id of the last sample here, where the next page starts. Absent on the last page.
   optional string next_after = 2;
 }
 
 message ArchiveSampleRequest {
-  // As GetSampleRequest's.
   string public_id = 1;
 }
 
 message ArchiveSampleResponse {
-  // Always set.
   Sample sample = 1;
 }
 
 message WatchSampleRequest {
-  // As GetSampleRequest's.
   string public_id = 1;
 }
 
 message WatchSampleResponse {
-  // Absent until the sample is archived, and in its last message, the time that it was.
   google.protobuf.Timestamp archived_at = 1;
 }

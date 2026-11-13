@@ -1,8 +1,3 @@
-//! The watches, on a database of each test's own, in real time, over a table of the tests' own,
-//! `counters`, whose trigger is `watch_notify`, as a feature's table's is. Each change is written
-//! from outside, by a client of the test's own, as a write of any pod's would be. A test runs in a
-//! process of its own, so the statics that the counters' reads go by are its own.
-
 use std::{
     num::NonZeroUsize,
     sync::Arc,
@@ -24,16 +19,12 @@ use super::{
     drain, is_topic, offer, pause_ended,
 };
 
-/// Far more than any test here waits for a connection.
 const CONNECTION_WAIT_MAX: WaitTimeout = WaitTimeout::new(Duration::from_secs(10)).unwrap();
 
-/// Far more than any test here waits for a value.
 const WAIT_MAX: Duration = Duration::from_secs(30);
 
-/// What a test waits to see that something doesn't happen: many times what it takes when it does.
 const QUIET: Duration = Duration::from_millis(500);
 
-/// The most watches open at once that a test holds where it doesn't say.
 const STREAMS: NonZeroUsize = NonZeroUsize::new(64).unwrap();
 
 diesel::table! {
@@ -52,13 +43,10 @@ struct Counter {
     version: i64,
 }
 
-/// Whether each read of the counters fails, as a database that is down fails it.
 static FAILING: AtomicBool = AtomicBool::new(false);
 
-/// How many reads of the counters began.
 static READS: AtomicUsize = AtomicUsize::new(0);
 
-/// A counter, by its id: its value, which a test sets, and whose last is any below zero.
 struct Counted;
 
 impl Watch for Counted {
@@ -95,7 +83,6 @@ impl Watch for Counted {
     }
 }
 
-/// Another watch of the same topic, which no second hub may take.
 struct AlsoCounted;
 
 impl Watch for AlsoCounted {
@@ -121,9 +108,6 @@ impl Watch for AlsoCounted {
     }
 }
 
-/// A database of the test's own, with counters 1 to `count`, each of value 0 at version 1, and a
-/// client that writes them from outside, in READ COMMITTED, as it takes no part in what the
-/// watches serialize.
 async fn setup(count: i32) -> (TestDatabase, Client) {
     let test_database = database::testing::test_database().await;
     let (client, connection) = tokio_postgres::connect(test_database.url(), NoTls).await.unwrap();
@@ -148,13 +132,11 @@ fn database_on(url: &str) -> Database {
     Database::build(url, NonZeroUsize::new(4).unwrap(), CONNECTION_WAIT_MAX).unwrap()
 }
 
-/// Sets counter `id` to `value`, a change of its own, which grows its version.
 async fn set(client: &Client, id: i32, value: i32) {
     let update = "UPDATE counters SET value = $2, version = version + 1 WHERE id = $1";
     assert_eq!(client.execute(update, &[&id, &value]).await.unwrap(), 1);
 }
 
-/// A pod's listener of its watches, until [`Running::stop`], and its hub of the counters.
 struct Running {
     hub: Hub<Counted>,
     guard: stop::Guard,
@@ -162,7 +144,6 @@ struct Running {
 }
 
 impl Running {
-    /// `watches`'s listener on `database`, once it listens, as `client` sees.
     async fn start(mut watches: Watches, database: Database, client: &Client) -> Self {
         let hub = watches.hub::<Counted>();
         let before = listeners(client).await;
@@ -172,14 +153,12 @@ impl Running {
         Self { hub, guard, task }
     }
 
-    /// Brings the stop, and waits for the listener to end, which it does well.
     async fn stop(self) {
         drop(self.guard);
         timeout(WAIT_MAX, self.task).await.unwrap().unwrap().unwrap();
     }
 }
 
-/// A watch of `id`, which opens, and its first value.
 async fn open(hub: &Hub<Counted>, database: &Database, id: i32) -> (i32, Watcher<Counted>) {
     match hub.open(database, id).await.unwrap() {
         Opened::Watching { first, watcher } => (first, watcher),
@@ -188,18 +167,15 @@ async fn open(hub: &Hub<Counted>, database: &Database, id: i32) -> (i32, Watcher
     }
 }
 
-/// `watcher`'s next value or end, within [`WAIT_MAX`].
 async fn next(watcher: &mut Watcher<Counted>) -> Result<i32, End> {
     timeout(WAIT_MAX, watcher.next()).await.unwrap()
 }
 
-/// That `watcher` gives nothing for [`QUIET`].
 async fn quiet(watcher: &mut Watcher<Counted>) {
     let next = timeout(QUIET, watcher.next()).await;
     assert!(next.is_err(), "{next:?}");
 }
 
-/// How many sessions listen as the watches' listener does.
 async fn listeners(client: &Client) -> i64 {
     let row = client
         .query_one(
@@ -221,7 +197,6 @@ async fn until_listening(client: &Client, count: i64) {
     listening.await.unwrap_or_else(|_| panic!("{count} listeners, still not after {WAIT_MAX:?}"));
 }
 
-/// The value as the watch opens, then each change that commits, within a second of it.
 #[tokio::test]
 async fn a_watcher_gets_the_current_value_as_it_opens_and_each_committed_change_within_a_second() {
     let (test_database, client) = setup(1).await;
@@ -243,7 +218,6 @@ async fn a_watcher_gets_the_current_value_as_it_opens_and_each_committed_change_
     running.stop().await;
 }
 
-/// A change in a transaction that rolls back reaches no watcher, and the one after it does.
 #[tokio::test]
 async fn a_change_that_rolls_back_never_reaches_a_watcher() {
     let (test_database, client) = setup(1).await;
@@ -265,8 +239,6 @@ async fn a_change_that_rolls_back_never_reaches_a_watcher() {
     running.stop().await;
 }
 
-/// The listener's session is ended, and a change commits while it listens again: the read after
-/// each `LISTEN` reads it, as no notification may come.
 #[tokio::test]
 async fn a_change_that_commits_while_the_listener_reconnects_still_reaches_its_watchers() {
     let (test_database, client) = setup(1).await;
@@ -291,8 +263,6 @@ async fn a_change_that_commits_while_the_listener_reconnects_still_reaches_its_w
     running.stop().await;
 }
 
-/// Each `LISTEN` marks every key that a watcher watches as changed, so that the read after it
-/// finds what changed while nothing listened.
 #[tokio::test]
 async fn a_listen_marks_each_watched_key_as_changed() {
     let (test_database, client) = setup(2).await;
@@ -312,8 +282,6 @@ async fn a_listen_marks_each_watched_key_as_changed() {
     drop((open_one, guard));
 }
 
-/// A `LISTEN` that fails, as on a server that is down, leaves the listener to try again once its
-/// pause is past, and not before.
 #[tokio::test]
 async fn a_listen_that_fails_is_tried_again_after_a_pause() {
     let wait = WaitTimeout::new(Duration::from_secs(1)).unwrap();
@@ -335,7 +303,6 @@ async fn a_listen_that_fails_is_tried_again_after_a_pause() {
     drop(guard);
 }
 
-/// Not before its end, and from the instant of it.
 #[test]
 fn a_pause_ends_at_its_instant() {
     let now = Instant::now();
@@ -345,8 +312,6 @@ fn a_pause_ends_at_its_instant() {
     assert!(!pause_ended(later, now));
 }
 
-/// The notifications that came already are taken without a wait, and each marks its key, so that
-/// none is left in the session's queue.
 #[tokio::test]
 async fn a_drain_marks_the_key_of_each_notification_that_came_already() {
     let (test_database, client) = setup(3).await;
@@ -358,7 +323,6 @@ async fn a_drain_marks_the_key_of_each_notification_that_came_already() {
     for id in 1..=3 {
         set(&client, id, 1).await;
     }
-    // Until each has reached the session, as nothing here waits for them.
     sleep(QUIET).await;
 
     drain(&mut listener, &watches).unwrap();
@@ -368,8 +332,6 @@ async fn a_drain_marks_the_key_of_each_notification_that_came_already() {
     drop((first, third));
 }
 
-/// A watcher that reads slowly misses the values between, and gets the latest: one value is held
-/// for it, the newest, and it is sent once.
 #[tokio::test]
 async fn a_watcher_that_reads_slowly_gets_the_latest_value_and_holds_one() {
     let (test_database, client) = setup(1).await;
@@ -383,16 +345,12 @@ async fn a_watcher_that_reads_slowly_gets_the_latest_value_and_holds_one() {
     for value in 1..=20 {
         set(&client, 1, value).await;
     }
-    // Once the last has reached the fast one, the slow one is sent it, and nothing between.
     while next(&mut fast).await != Ok(20) {}
     assert_eq!(next(&mut slow).await, Ok(20));
     quiet(&mut slow).await;
     running.stop().await;
 }
 
-/// A value replaces the one held only where its version is greater, or none is held, whichever
-/// read answers first, a read that finds no row replaces any value, and nothing replaces that:
-/// each wakes the watchers only where it replaces what was held.
 #[test]
 fn a_value_replaces_the_one_held_only_where_it_is_newer_and_nothing_once_the_row_is_gone() {
     let versioned = |version, value| Versioned { version: Version::new(version), value };
@@ -417,9 +375,6 @@ fn a_value_replaces_the_one_held_only_where_it_is_newer_and_nothing_once_the_row
     assert_eq!(*receiver.borrow_and_update(), Slot::Gone);
 }
 
-/// A key is marked once however many notifications name it, the first marked is read first, and
-/// a key whose last watcher ends while it is marked takes its mark with it, so that no read asks
-/// for it.
 #[tokio::test]
 async fn a_key_is_marked_once_in_order_and_its_mark_goes_with_it() {
     let mut watches = Watches::bounded(STREAMS, IDLE_MAX);
@@ -441,7 +396,6 @@ async fn a_key_is_marked_once_in_order_and_its_mark_goes_with_it() {
     assert_eq!(keys(&hub), 0);
 }
 
-/// Two pods, each with a listener of its own: a change reaches the watchers of both.
 #[tokio::test]
 async fn a_change_reaches_the_watchers_of_each_pod() {
     let (test_database, client) = setup(1).await;
@@ -462,8 +416,6 @@ async fn a_change_reaches_the_watchers_of_each_pod() {
     second.stop().await;
 }
 
-/// Past the most, a watch is refused, whatever its key, until one ends, and a key that no row has
-/// is no watch, and holds no permit.
 #[tokio::test]
 async fn a_watch_past_the_most_is_refused_until_one_ends() {
     let (test_database, client) = setup(2).await;
@@ -482,12 +434,10 @@ async fn a_watch_past_the_most_is_refused_until_one_ends() {
     running.stop().await;
 }
 
-/// How many keys a watcher of `hub`'s watches.
 fn keys(hub: &Hub<Counted>) -> usize {
     hub.0.lock().keys.len()
 }
 
-/// A key is held while a watcher watches it, once however many do, and goes with the last.
 #[tokio::test]
 async fn a_key_is_held_until_its_last_watcher_ends() {
     let (test_database, client) = setup(2).await;
@@ -511,8 +461,6 @@ async fn a_key_is_held_until_its_last_watcher_ends() {
     running.stop().await;
 }
 
-/// Watchers of one key that end at once, on threads of their own, each round: the last of them lets
-/// the key go, and none finds it gone before it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn watchers_of_a_key_that_end_at_once_let_it_go_once() {
     let (test_database, _client) = setup(1).await;
@@ -540,8 +488,6 @@ async fn watchers_of_a_key_that_end_at_once_let_it_go_once() {
     drop(watches);
 }
 
-/// At the stop, each watch ends, a value waiting or not, the stop first, a watch that opens after
-/// it is refused, and the listener's session closes.
 #[tokio::test]
 async fn at_the_stop_every_watch_ends_and_the_listener_closes() {
     let (test_database, client) = setup(2).await;
@@ -552,7 +498,6 @@ async fn at_the_stop_every_watch_ends_and_the_listener_closes() {
     let (_, mut read) = open(&hub, &database, 1).await;
     let (_, mut waiting) = open(&hub, &database, 2).await;
     set(&client, 2, 1).await;
-    // Until the value waits for `waiting`, which the stop goes before.
     let held = || {
         let held = hub.0.lock();
         let held = held.keys.get(&2).unwrap().sender.borrow();
@@ -573,8 +518,6 @@ async fn at_the_stop_every_watch_ends_and_the_listener_closes() {
     until_listening(&client, 0).await;
 }
 
-/// A watch ends once it has sent its key's last value, and one that opens on it ends after its
-/// first.
 #[tokio::test]
 async fn a_watch_ends_once_it_has_sent_the_last_value() {
     let (test_database, client) = setup(1).await;
@@ -595,8 +538,6 @@ async fn a_watch_ends_once_it_has_sent_the_last_value() {
     running.stop().await;
 }
 
-/// A watch ends once its row is deleted, as gone, and so does one whose row is deleted while the
-/// listener listens again, as the read after its `LISTEN` finds no row.
 #[tokio::test]
 async fn a_watch_ends_once_its_row_is_gone() {
     let (test_database, client) = setup(2).await;
@@ -626,7 +567,6 @@ async fn a_watch_ends_once_its_row_is_gone() {
     running.stop().await;
 }
 
-/// A watch ends once it has gone its idle limit without a value, which each value starts again.
 #[tokio::test]
 async fn a_watch_ends_once_it_has_gone_its_idle_limit_without_a_value() {
     let (test_database, client) = setup(1).await;
@@ -647,7 +587,6 @@ async fn a_watch_ends_once_it_has_gone_its_idle_limit_without_a_value() {
     running.stop().await;
 }
 
-/// A read that fails leaves its keys marked, and the read after the pause finds them.
 #[tokio::test]
 async fn a_read_that_fails_is_made_again_after_a_pause() {
     let (test_database, client) = setup(1).await;
@@ -674,7 +613,6 @@ async fn a_read_that_fails_is_made_again_after_a_pause() {
     running.stop().await;
 }
 
-/// More keys changed than one read takes: the listener reads them in batches, until none is left.
 #[tokio::test]
 async fn the_keys_that_changed_are_read_in_batches_until_none_is_left() {
     let count = i32::try_from(READ_KEYS_MAX * 2 + 1).unwrap();
@@ -700,8 +638,6 @@ async fn the_keys_that_changed_are_read_in_batches_until_none_is_left() {
     running.stop().await;
 }
 
-/// A notification of a key that no watcher watches, of no key, of a key that isn't one, or of a
-/// topic that no hub has, marks nothing.
 #[tokio::test]
 async fn a_notification_marks_only_a_key_that_a_watcher_watches() {
     let (test_database, _client) = setup(2).await;
@@ -726,8 +662,6 @@ fn a_second_hub_of_a_topic_is_a_bug() {
     drop(watches.hub::<AlsoCounted>());
 }
 
-/// Lowercase words of letters and digits, joined by `-`, of 64 bytes at most, as `watch_notify`
-/// holds the trigger's topic to.
 #[test]
 fn a_topic_is_lowercase_words_joined_by_a_dash() {
     for topic in ["sample", "a", "sample-2", "a-b-c", &"a".repeat(64)] {
@@ -747,8 +681,6 @@ fn a_topic_that_breaks_the_rule_is_refused() {
     unreachable!("{topic:?} was taken");
 }
 
-/// 1024 watches at once, ten minutes idle, and a hundred keys a read, as literals, so that the
-/// constants are held.
 #[test]
 fn the_bounds_are_a_thousand_and_twenty_four_watches_ten_minutes_and_a_hundred_keys() {
     assert_eq!(STREAMS_MAX.get(), 1024);

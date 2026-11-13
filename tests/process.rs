@@ -1,11 +1,3 @@
-//! The real binary, started and stopped as a deployment does. `grpc`, `rest` and `proto` live in
-//! the bin, so this can't name the services: it asks gRPC through the clients of health and
-//! reflection and the one that the build script generates for the tests, and REST over a socket by
-//! hand. `telemetry` holds what it exports, to `collector`, `shutdown` how it stops, `leader` how
-//! two of it share a database, and `watch` how a watch reaches both and ends at the stop, each on
-//! a binary that `booted` starts.
-
-// Under `process/`, so that cargo doesn't take any of them for a test of its own.
 #[path = "process/booted.rs"]
 mod booted;
 #[path = "process/collector.rs"]
@@ -19,8 +11,6 @@ mod telemetry;
 #[path = "process/watch.rs"]
 mod watch;
 
-/// The messages of `proto/scaffold/v1/scaffold.proto`, and the client, which the build script
-/// generates under `cfg(test)`, as only the tests call the service, and so this crate has it too.
 #[expect(
     clippy::pedantic,
     clippy::allow_attributes,
@@ -63,17 +53,12 @@ use tonic_reflection::pb::v1::{
 
 const WAIT_MAX: Duration = Duration::from_secs(30);
 
-/// What the `Database` that [`hold`] takes a lock through waits for a connection. Its pool is never
-/// used.
 const CONNECTION_WAIT_MAX: WaitTimeout = WaitTimeout::new(WAIT_MAX).unwrap();
 
-/// A URL that names no server, which is enough for a boot that a setting stops, before it connects.
 const NO_DATABASE: &str = "postgres://scaffold@127.0.0.1:1/scaffold";
 
-/// The most that a settings file may hold, as `src/environment.rs` says.
 const BYTES_MAX: usize = 65535;
 
-/// The settings with no working default that a boot needs, which no test of either is about.
 const LOG: (&str, &str) = ("RUST_LOG", "info");
 const VERSION: (&str, &str) = ("SERVICE_VERSION", "test");
 const SENSITIVE: (&str, &str) =
@@ -85,21 +70,16 @@ const BLIND_INDEX: (&str, &str) = (
     "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8gISIjJCUmJygpKissLS4vMDEyMzQ1Njc4OTo7PD0+Pw==",
 );
 const DRAIN: (&str, &str) = ("DRAIN_SECONDS", "0");
-/// `.env`'s, so that a test that holds the migrations' lock past it sets its own.
 const MIGRATE_WAIT: (&str, &str) = ("MIGRATE_WAIT_SECONDS", "60");
 
-/// `lock` on the database at `database_url`, held by the test, as another process would hold it.
 async fn hold(database_url: &str, lock: Lock) -> Held {
     let database = Database::build(database_url, NonZeroUsize::MIN, CONNECTION_WAIT_MAX).unwrap();
     database.acquire(lock).await.unwrap()
 }
 
-/// With no `.env` in its working directory, as in the image, every setting comes from the process
-/// environment.
 #[tokio::test]
 async fn serves_on_both_sockets_until_sigterm() {
     let (grpc_address, rest_address) = free_addresses();
-    // Its own, as the variable that `dev test` sets names the template, which takes no connection.
     let test_database = database::testing::test_database().await;
 
     let directory = directory("serves_on_both_sockets_until_sigterm");
@@ -134,7 +114,6 @@ async fn serves_on_both_sockets_until_sigterm() {
         ],
     );
 
-    // That list comes from the descriptors, so it doesn't show that health is routed.
     let health = HealthClient::new(channel)
         .check(HealthCheckRequest { service: "scaffold.v1.ScaffoldService".to_owned() })
         .await
@@ -142,15 +121,12 @@ async fn serves_on_both_sockets_until_sigterm() {
         .into_inner();
     assert_eq!(health.status(), ServingStatus::Serving);
 
-    // Bound before gRPC served, so it takes the connection.
     let response = get_healthz(rest_address).await;
     assert!(response.starts_with("HTTP/1.1 204 No Content\r\n"), "{response}");
 
     terminate(&mut server).await;
 }
 
-/// `.env` in the working directory, an override laid over it, and the process environment for the
-/// one key that neither file has.
 #[tokio::test]
 async fn reads_the_settings_files_in_its_working_directory() {
     let (grpc_address, rest_address) = free_addresses();
@@ -169,8 +145,6 @@ async fn reads_the_settings_files_in_its_working_directory() {
     terminate(&mut server).await;
 }
 
-/// A boot that a wrong setting stops: the files in the working directory, the process
-/// environment, and the one line that the boot fails with, which names what is wrong.
 struct Refused {
     name: &'static str,
     base: Option<String>,
@@ -179,7 +153,6 @@ struct Refused {
     error: &'static str,
 }
 
-/// The process environment of a boot whose files have every other setting.
 const DATABASE: &[(&str, &str)] = &[("DATABASE_URL", NO_DATABASE)];
 
 #[tokio::test]
@@ -198,7 +171,6 @@ async fn a_wrong_setting_stops_the_boot_and_is_named() {
     }
 }
 
-/// Each wrong setting, one at a time, with all else right.
 fn refusals() -> [Refused; 24] {
     [
         Refused {
@@ -222,8 +194,6 @@ fn refusals() -> [Refused; 24] {
             environment: &[("DATABASE_URL", "dbname=scaffold")],
             error: "DATABASE_URL: the database URL names no host, so every connection would fail",
         },
-        // A key is a secret, so the error names its variable and says what is wrong with it, and
-        // never prints it: what the boot writes is this line and nothing else.
         Refused {
             name: "key_not_base64",
             base: Some(settings().replace(SENSITIVE.1, "hunter2")),
@@ -238,7 +208,6 @@ fn refusals() -> [Refused; 24] {
             environment: DATABASE,
             error: "CIPHER_KEY_REGULAR: 31 bytes, where a key is 32",
         },
-        // Each key is right on its own, and the two are one.
         Refused {
             name: "same_keys",
             base: Some(settings().replace(REGULAR.1, SENSITIVE.1)),
@@ -247,7 +216,6 @@ fn refusals() -> [Refused; 24] {
             error: "CIPHER_KEY_SENSITIVE, CIPHER_KEY_REGULAR: one key for Sensitive and Regular, \
                     where each class has its own",
         },
-        // So is the indexes' key, here from the process environment, as a deployment sets it.
         Refused {
             name: "blind_index_key_not_base64",
             base: Some(settings().replace(&format!("{}={}\n", BLIND_INDEX.0, BLIND_INDEX.1), "")),
@@ -262,8 +230,6 @@ fn refusals() -> [Refused; 24] {
             environment: DATABASE,
             error: "BLIND_INDEX_KEY: 63 bytes, where a key is 64",
         },
-        // A key from the process environment, as a deployment sets one, that is the one that git
-        // tracks in `.env`, so public.
         Refused {
             name: "tracked_key",
             base: Some(settings().replace(&format!("{}={}\n", SENSITIVE.0, SENSITIVE.1), "")),
@@ -339,7 +305,6 @@ fn refusals() -> [Refused; 24] {
             environment: DATABASE,
             error: "OTEL_EXPORTER_OTLP_PROTOCOL=grpc: the exporter speaks only http/protobuf",
         },
-        // The text that is refused holds the credential, so the error names the key alone.
         Refused {
             name: "endpoint_credential",
             base: Some(format!(
@@ -350,8 +315,6 @@ fn refusals() -> [Refused; 24] {
             environment: DATABASE,
             error: "OTEL_EXPORTER_OTLP_ENDPOINT: a credential goes in OTEL_EXPORTER_OTLP_HEADERS",
         },
-        // The exporter would lay it over the headers that were read, unparsed, so it is refused,
-        // and by the key alone.
         Refused {
             name: "signal_headers",
             base: Some(settings()),
@@ -383,8 +346,6 @@ fn refusals() -> [Refused; 24] {
                     \\\"off\\\", \\\"error\\\", \\\"warn\\\", \\\"info\\\", \\\"debug\\\", \
                     \\\"trace\\\", or a number 0-5",
         },
-        // At the most, the file is read, and here it lacks `DATABASE_URL`. One byte more, it
-        // isn't.
         Refused {
             name: "at_the_most",
             base: Some(padded(BYTES_MAX)),
@@ -402,24 +363,20 @@ fn refusals() -> [Refused; 24] {
     ]
 }
 
-/// Both sockets, at addresses that a refused boot never binds.
 fn sockets() -> String {
     "GRPC_SOCKET=127.0.0.1:1\nREST_SOCKET=127.0.0.1:2\n".to_owned()
 }
 
-/// The settings past the sockets and the database that a boot needs, as lines of a file.
 fn others() -> String {
     [SENSITIVE, REGULAR, BLIND_INDEX, LOG, VERSION, DRAIN, MIGRATE_WAIT]
         .map(|(key, value)| format!("{key}={value}\n"))
         .concat()
 }
 
-/// Every setting but the database's, which a refused boot never binds.
 fn settings() -> String {
     format!("{}{}", sockets(), others())
 }
 
-/// The sockets, then a comment that brings the file to `bytes`.
 fn padded(bytes: usize) -> String {
     let sockets = sockets();
     let comment = "x".repeat(bytes - sockets.len() - "#\n".len());
@@ -428,9 +385,6 @@ fn padded(bytes: usize) -> String {
     text
 }
 
-/// An override that is there and can't be opened isn't taken for one that isn't there: here a link
-/// to itself. The error is the system's, whose number differs by system, so the test opens the link
-/// too and expects what it gets.
 #[tokio::test]
 async fn a_settings_file_that_cant_be_opened_stops_the_boot() {
     let directory = directory("a_settings_file_that_cant_be_opened_stops_the_boot");
@@ -443,7 +397,6 @@ async fn a_settings_file_that_cant_be_opened_stops_the_boot() {
     assert_eq!(stderr, format!("Error: \".env.override: {opened}\"\n"));
 }
 
-/// What the binary, in `directory` with `environment`, writes to stderr as it fails to boot.
 async fn refused(directory: &Path, environment: &[(&str, &str)]) -> String {
     let output = binary(directory, environment).output();
     let output = timeout(WAIT_MAX, output).await.unwrap().unwrap();
@@ -451,18 +404,12 @@ async fn refused(directory: &Path, environment: &[(&str, &str)]) -> String {
     String::from_utf8(output.stderr).unwrap()
 }
 
-/// Two addresses on loopback that nothing holds. The binary binds what it is told and the test has
-/// to know it, so free ports and not port 0. Both held at once, so that the two differ, and let go
-/// before the binary binds them.
 fn free_addresses() -> (SocketAddr, SocketAddr) {
     let free = || TcpListener::bind("127.0.0.1:0").unwrap();
     let (grpc, rest) = (free(), free());
     (grpc.local_addr().unwrap(), rest.local_addr().unwrap())
 }
 
-/// An empty directory of the test's own, `name`, for the binary to run in, so that it reads the
-/// settings files that the test writes there and not the checkout's. Emptied first, as a run before
-/// this one leaves it behind.
 fn directory(name: &str) -> PathBuf {
     let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
     match fs::remove_dir_all(&path) {
@@ -474,17 +421,12 @@ fn directory(name: &str) -> PathBuf {
     path
 }
 
-/// The binary, in `directory`, with `environment` as all of its process environment, so that a
-/// variable of the shell that runs the tests can't set a key twice.
 fn binary(directory: &Path, environment: &[(&str, &str)]) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_scaffold"));
     command.current_dir(directory).env_clear().envs(environment.iter().copied()).kill_on_drop(true);
     command
 }
 
-/// A boot under a key other than the one that the database's values are sealed under stops before
-/// either server listens, and names the setting, through the telemetry, as it comes after it: here
-/// the sensitive class's key, changed after a boot that recorded the first. Not the key itself.
 #[tokio::test]
 async fn a_key_other_than_the_databases_stops_the_boot() {
     let test_database = database::testing::test_database().await;
@@ -502,9 +444,6 @@ async fn a_key_other_than_the_databases_stops_the_boot() {
     assert!(!ended.stdout.contains(other[0].1), "{}", ended.stdout);
 }
 
-/// Once the telemetry is set up, an error goes through it and not to stderr, as one that stops the
-/// boot before then does: here a socket that another holds, gRPC's and then REST's. The process
-/// exits with 1, and the error reaches the collector first.
 #[tokio::test]
 async fn a_socket_that_cant_be_bound_stops_the_boot_and_is_logged() {
     for variable in ["GRPC_SOCKET", "REST_SOCKET"] {
@@ -547,14 +486,12 @@ async fn a_socket_that_cant_be_bound_stops_the_boot_and_is_logged() {
     }
 }
 
-/// The one line of `text` that holds `part`.
 fn line_of<'text>(text: &'text str, part: &str) -> &'text str {
     let lines: Vec<_> = text.lines().filter(|line| line.contains(part)).collect();
     assert_eq!(lines.len(), 1, "{part}: {text}");
     lines[0]
 }
 
-/// SIGTERM, as a deployment sends, and the exit that says that it ended well.
 async fn terminate(server: &mut Child) {
     let pid = server.id().unwrap().to_string();
     let kill_status = Command::new("kill").args(["-TERM", &pid]).status().await.unwrap();
@@ -564,8 +501,6 @@ async fn terminate(server: &mut Child) {
     assert!(exit_status.success(), "{exit_status}");
 }
 
-/// A channel to the binary's gRPC socket, once it serves, which is some time after it starts. A
-/// server that exits first fails the test at once with its exit status, and not with a timeout.
 async fn connect(server: &mut Child, grpc_address: SocketAddr) -> Channel {
     let endpoint = Endpoint::from_shared(format!("http://{grpc_address}")).unwrap();
     let connected = timeout(WAIT_MAX, async {
@@ -582,7 +517,6 @@ async fn connect(server: &mut Child, grpc_address: SocketAddr) -> Channel {
     connected.await.unwrap()
 }
 
-/// The names of the services that gRPC serves, as reflection gives them: what `grpcurl list` asks.
 async fn list_services(channel: Channel) -> Vec<String> {
     let request = ServerReflectionRequest {
         host: String::new(),
@@ -603,8 +537,6 @@ async fn list_services(channel: Channel) -> Vec<String> {
     list.service.into_iter().map(|service| service.name).collect()
 }
 
-/// The whole response of the binary's REST socket to `GET /healthz`. By hand, as the test has no
-/// HTTP client, and HTTP/1.1's `Connection: close` ends the response with the connection.
 async fn get_healthz(rest_address: SocketAddr) -> String {
     let mut stream = TcpStream::connect(rest_address).await.unwrap();
     let request = b"GET /healthz HTTP/1.1\r\nHost: scaffold\r\nConnection: close\r\n\r\n";

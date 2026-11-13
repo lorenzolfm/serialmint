@@ -1,5 +1,3 @@
-//! `Ping`, wire to domain and back.
-
 use scaffold::features;
 
 use crate::proto;

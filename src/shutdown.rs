@@ -1,47 +1,23 @@
-//! The times of the shutdown, the drain window that a deployment sets, and the signals that start
-//! the shutdown and cut it short.
-//!
-//! From the signal, the process has [`SHUTDOWN_MAX`] to exit. The drain window comes first, then
-//! the tasks finish what they have in flight, by [`FINISHED_BY`] after the signal, and the last
-//! [`FLUSH_MAX`] is kept for closing the pool and flushing the telemetry, whatever the rest took.
-
 use std::{fmt, io, str::FromStr, time::Duration};
 
 use tokio::signal::unix::{self, SignalKind, signal};
 
-/// From the signal to the exit, at most. Under the 30 seconds that Kubernetes waits by default
-/// before it kills a container, so that the process ends itself and says why. A client that never
-/// lets its connection finish would otherwise keep it from ending at all.
 pub(crate) const SHUTDOWN_MAX: Duration = Duration::from_secs(25);
 
-/// What [`SHUTDOWN_MAX`] keeps at its end, whatever the rest takes: to close the pool and export
-/// what is left of the telemetry.
 pub(crate) const FLUSH_MAX: Duration = Duration::from_secs(5);
 
-/// From the signal, when every task is to have finished: the drain window and the wait share it.
-/// Exact, to the nanosecond, and a build that fails if the flush would take more than the whole.
 pub(crate) const FINISHED_BY: Duration = SHUTDOWN_MAX.checked_sub(FLUSH_MAX).unwrap();
 
-/// The most that `DRAIN_SECONDS` may be, so that the tasks have at least [`WAIT_MIN`] after it.
 pub(crate) const DRAIN_MAX: Duration = Duration::from_secs(4);
 
-/// What the tasks have at the least to finish what they have in flight, from the end of the
-/// longest drain window to [`FINISHED_BY`]. Exact too, and never none.
 pub(crate) const WAIT_MIN: Duration = FINISHED_BY.checked_sub(DRAIN_MAX).unwrap();
 
 const _: () = assert!(!WAIT_MIN.is_zero());
 
-/// What the leader's tasks have to finish once the stop has come, after which the leader lets its
-/// lock go whatever they do. Under [`WAIT_MIN`], so that the leader's own task, which lets the lock
-/// go, still ends in the wait after the longest drain window, and the next leader isn't kept
-/// waiting for the deadline of every task.
 pub(crate) const LEADER_WAIT: Duration = Duration::from_secs(10);
 
 const _: () = assert!(LEADER_WAIT.as_secs() < WAIT_MIN.as_secs());
 
-/// `DRAIN_SECONDS`: how long the process keeps serving after the signal, saying it isn't ready, so
-/// that a load balancer sees it and stops sending it requests before the listeners close. Whole
-/// seconds, from 0, where nothing in front of the process needs telling, to [`DRAIN_MAX`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct DrainWindow(Duration);
 
@@ -63,7 +39,6 @@ impl FromStr for DrainWindow {
     }
 }
 
-/// Why a `DRAIN_SECONDS` was refused.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum DrainError {
     NotSeconds,
@@ -85,17 +60,13 @@ impl fmt::Display for DrainError {
     }
 }
 
-/// A signal that [`Signals`] takes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Signal {
-    /// SIGTERM, which a deployment sends.
     Terminate,
-    /// SIGINT, which ctrl-c does.
     Interrupt,
 }
 
 impl Signal {
-    /// Its name, as `kill -l` gives it with `SIG` before it.
     pub(crate) const fn name(self) -> &'static str {
         match self {
             Self::Terminate => "SIGTERM",
@@ -104,9 +75,6 @@ impl Signal {
     }
 }
 
-/// SIGTERM, which a deployment sends, and SIGINT, which ctrl-c does: the first of either starts the
-/// shutdown, and the next cuts it short. Handled from when this is made, so that neither ends the
-/// process as the system's default would.
 pub(crate) struct Signals {
     terminate: unix::Signal,
     interrupt: unix::Signal,
@@ -120,15 +88,11 @@ impl Signals {
         })
     }
 
-    /// The next signal to come, or one that came already and hasn't been taken. Cancel-safe, so a
-    /// `select!` can race it with what else ends a phase.
     pub(crate) async fn next(&mut self) -> Signal {
         let (received, signal) = tokio::select! {
             received = self.terminate.recv() => (received, Signal::Terminate),
             received = self.interrupt.recv() => (received, Signal::Interrupt),
         };
-        // `None` is the runtime's signal driver gone, which it never is while this is awaited. Read
-        // as a signal, it would come again at every call, a shutdown that no one sent.
         let name = signal.name();
         assert!(received.is_some(), "{name}: the signal driver outlives every wait for a signal");
         signal

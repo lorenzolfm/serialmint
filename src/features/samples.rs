@@ -1,33 +1,3 @@
-//! The worked example of every domain and of one feature through every layer, which a copy follows
-//! and then deletes: a sample, which holds a value of each domain and a secret, and which a client
-//! makes, finds by its public id, lists in pages and archives once, a gauge of how many there are,
-//! which the leader alone reports, a cron that purges the samples archived long ago, a message
-//! that each sample's creation sends, [`Created`], whose handler stands in for a partner's call,
-//! and a watch of a sample, [`Archival`], which pushes its archive to a client that waits for it.
-//!
-//! Each function but the gauge and the watch is one transaction, in the order: reads, refusal
-//! gates, writes, success. A refusal
-//! is an outcome, `Ok`, returned before the first write, so the transaction that commits it wrote
-//! nothing. An `Err` is a failure of the server's, and never a way to roll back.
-//!
-//! The secret is sealed before the transaction, under the class that its column holds,
-//! [`samples::SecretClass`], and opened after it as that class, so the database holds a
-//! `seal::Ciphertext` and never the text. So is the note, which is optional, under
-//! [`samples::NoteClass`]: the two seal in one call, [`Seal::seal`], each to a ciphertext of its
-//! own class, and open in one, [`Open::open`], each as the class of its column, as a tuple that the
-//! caller destructures. A sample with no note stores `NULL`, and no ciphertext. A function takes
-//! [`Seal`] or [`Open`], and never sees a key.
-//!
-//! Beside it, [`create`] stores the secret's blind index, [`samples::SecretBlindIndex`], which is
-//! the same each time for one secret in any case, where its ciphertext isn't. So [`find_by_secret`]
-//! finds a sample by its secret, and [`create`] refuses a second sample with the first's secret,
-//! as [`CreateOutcome::SecretTaken`]. A function takes [`Indexes`], and never sees the key that
-//! they hold.
-//!
-//! Each read makes the tag of the secret that it opens, and holds the row's to it, as
-//! [`Error::TagNotSecret`] says: Postgres has no key, so a row that something other than [`create`]
-//! wrote can hold a tag that isn't its secret's, and only a reader with the key tells.
-
 use std::{
     fmt,
     num::{NonZeroU8, NonZeroU16, NonZeroU32},
@@ -53,22 +23,17 @@ use crate::{
     watch::{Hub, Opened, READ_KEYS_MAX, Topic, Values, Version, Versioned, Watch},
 };
 
-/// A sample as a client sees it: as stored, with its secret opened.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Sample {
     pub public_id: Uuidv7,
     pub created_at: OffsetDateTime,
-    /// `None` until the sample is archived.
     pub archived_at: Option<OffsetDateTime>,
-    /// What [`create`] was given.
     pub secret: NonEmptyText,
-    /// What [`create`] was given, `None` where it was given none.
     pub note: Option<NonEmptyText>,
     pub values: NewSample,
 }
 
 impl Sample {
-    /// `stored`, with `secret` and `note` for the ones that it holds sealed.
     fn of(stored: samples::Sample, secret: NonEmptyText, note: Option<NonEmptyText>) -> Self {
         let samples::Sample {
             public_id,
@@ -82,8 +47,6 @@ impl Sample {
         Self { public_id, created_at, archived_at, secret, note, values }
     }
 
-    /// `stored`, with its secret and its note opened by `cipher` in one call, each as its own
-    /// class, and the secret held to the tag beside it by `indexes`.
     fn opened(
         cipher: &impl Open,
         indexes: &Indexes,
@@ -102,24 +65,12 @@ impl Sample {
     }
 }
 
-/// Why a function here failed: the database, as its error says, or the secret or the note, which is
-/// the server's failure and nothing the client can change.
 #[derive(Debug)]
 pub enum Error {
     Database(database::Error),
-    /// The secret or the note wasn't sealed, as the OS gave no nonce.
     Seal(SealError),
-    /// A stored secret or note didn't open: its row was changed, or a key that isn't this one
-    /// sealed it. One that fails fails the read, whichever. One of a class that isn't its column's
-    /// fails to decode, as [`Error::Database`].
     Open(OpenError),
-    /// A stored secret or note opened to text that [`create`] doesn't seal, one with a NUL.
     NotText(NonEmptyTextError),
-    /// A stored secret opened, and the tag beside it isn't its tag: the row was written by
-    /// something other than [`create`], such as a hand's `INSERT`, or under another
-    /// `BLIND_INDEX_KEY`, or before the index's normalization changed, as a toolchain of another
-    /// Unicode version changes it. Such a row is found by no secret, and doesn't refuse a second
-    /// sample with its own. It holds neither the secret nor the tag, as it is logged.
     TagNotSecret,
 }
 
@@ -151,26 +102,12 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
-/// What creating a sample came to: created now, or the refusal. Of a stored sample in the
-/// transaction, whose secret is the one that [`create`] was given, and of a [`Sample`] in what it
-/// gives.
 #[derive(Debug, PartialEq)]
 pub enum CreateOutcome<S = Sample> {
-    /// As stored, under the public id that it was given.
     Created(S),
-    /// Another sample, archived or not, has the secret, in some case. Nothing was written.
     SecretTaken,
 }
 
-/// Seals `secret` and `note`, in one call, and makes the secret's tag, then stores them and
-/// `sample`, and gives the sample back as stored, under the public id that it was given, unless
-/// another sample has the secret, in any case. No note stores `NULL`, and no ciphertext. The same
-/// write sends [`Created`], so its handler runs once the sample has committed, and never for one
-/// that didn't.
-///
-/// The refusal is the transaction's read of the tag, and not the column's unique index, so that a
-/// client that sends a taken secret is refused, and no statement fails. Two at once that both read
-/// no sample can't both write one: the second fails to serialize, and runs again from its read.
 pub async fn create(
     database: &Database,
     cipher: &impl Seal,
@@ -179,32 +116,24 @@ pub async fn create(
     secret: NonEmptyText,
     note: Option<NonEmptyText>,
 ) -> Result<CreateOutcome, Error> {
-    // Each of the class that `samples::create` takes for its column, which the types say.
     let (sealed, sealed_note) = cipher.seal(&(&*secret, note.as_deref())).map_err(Error::Seal)?;
     let tag = SecretBlindIndex::generate(indexes, &secret);
     let outcome = database.write(async move |connection| {
-        // Reads.
         let taken = samples::exists_by_secret_blind_index(connection, &tag).await?;
 
-        // Refusal gates, before the first write.
         if taken {
             return Ok(CreateOutcome::SecretTaken);
         }
 
-        // Writes.
         let stored =
             samples::create(connection, &sample, &sealed, sealed_note.as_ref(), &tag).await?;
-        // Its public id is made in the transaction, so the message is too.
         let created = Outgoing::new(&Created { public_id: *stored.public_id });
         let created = created.unwrap_or_else(|error| unreachable!("a uuid is JSON: {error}"));
         outbox::send(connection, &created).await?;
 
-        // Success.
         Ok(CreateOutcome::Created(stored))
     });
     match outcome.await? {
-        // What was stored is what was sealed, as `samples::create` holds it, so it opens to
-        // `secret` and `note`.
         CreateOutcome::Created(stored) => {
             Ok(CreateOutcome::Created(Sample::of(stored, secret, note)))
         },
@@ -212,7 +141,6 @@ pub async fn create(
     }
 }
 
-/// The sample that `public_id` names, archived or not, or `None` where there is none.
 pub async fn get(
     database: &Database,
     cipher: &impl Open,
@@ -225,13 +153,6 @@ pub async fn get(
     stored.map(|stored| Sample::opened(cipher, indexes, stored)).transpose()
 }
 
-/// The sample whose secret is `secret`, in any case, archived or not, or `None` where there is
-/// none. Found by the secret's tag, as each sealing of one secret differs, and given back with the
-/// secret as it was stored, which may be in another case.
-///
-/// The row's tag is the one asked for, as the read is by it, and it is the tag of the secret that
-/// the row opens to, or the read fails with [`Error::TagNotSecret`]. So the secret given back is
-/// `secret` in some case, and a row whose secret is another's is never given back as `secret`'s.
 pub async fn find_by_secret(
     database: &Database,
     cipher: &impl Open,
@@ -245,8 +166,6 @@ pub async fn find_by_secret(
     stored.map(|stored| Sample::opened(cipher, indexes, stored)).transpose()
 }
 
-/// How many samples a page holds at most: from 1 to [`PageSize::MAX`], so that a read of a page is
-/// bounded whatever the client asks.
 #[derive(Debug, PartialEq)]
 pub struct PageSize(NonZeroU8);
 
@@ -259,7 +178,6 @@ impl PageSize {
     }
 }
 
-/// Why a number isn't a [`PageSize`].
 #[derive(Debug, PartialEq)]
 pub enum PageSizeError {
     Zero,
@@ -289,10 +207,6 @@ impl TryFrom<u32> for PageSize {
     }
 }
 
-/// Up to `size` samples, archived ones too, in the order of their public ids, after `after` or
-/// from the first. A page whose `more_after` is a sample has a next one, which starts after that
-/// sample's public id. `database`'s own page, so that where the next starts is its last sample and
-/// can't be another, nor be there with no samples.
 pub async fn list(
     database: &Database,
     cipher: &impl Open,
@@ -306,25 +220,13 @@ pub async fn list(
     page.await?.try_map(|stored| Sample::opened(cipher, indexes, stored))
 }
 
-/// What archiving a sample came to: archived now, or one of the two refusals. Of a stored sample
-/// in the transaction, whose secret is opened after it, and of a [`Sample`] in what [`archive`]
-/// gives.
 #[derive(Debug, PartialEq)]
 pub enum ArchiveOutcome<S = Sample> {
-    /// As stored, with the time of its archiving.
     Archived(S),
-    /// No sample has that public id.
     NotFound,
-    /// The sample was archived already, and keeps the time it was archived at.
     AlreadyArchived,
 }
 
-/// Archives the sample that `public_id` names, at the transaction's time, unless it is archived
-/// already.
-///
-/// The secret is opened once the archive has committed, as a closure that `Database::write` runs
-/// holds no borrow, and so no cipher. A secret that doesn't open, or whose tag isn't the row's,
-/// fails the call, and leaves the sample archived.
 pub async fn archive(
     database: &Database,
     cipher: &impl Open,
@@ -332,10 +234,8 @@ pub async fn archive(
     public_id: Uuidv7,
 ) -> Result<ArchiveOutcome, Error> {
     let outcome = database.write(async move |connection| {
-        // Reads.
         let target = samples::find_archive_target_by_public_id(connection, public_id).await?;
 
-        // Refusal gates, before the first write.
         let Some(target) = target else {
             return Ok(ArchiveOutcome::NotFound);
         };
@@ -343,12 +243,9 @@ pub async fn archive(
             return Ok(ArchiveOutcome::AlreadyArchived);
         }
 
-        // Writes.
         let sample = samples::archive_by_id(connection, target.id).await?;
-        // The id that the target held is the row that `public_id` names.
         assert_eq!(sample.public_id, public_id);
 
-        // Success.
         Ok(ArchiveOutcome::Archived(sample))
     });
     match outcome.await? {
@@ -360,16 +257,6 @@ pub async fn archive(
     }
 }
 
-/// The watch of a sample, by its public id: the worked example of a watch, which a copy keeps or
-/// deletes. Its value is when the sample was archived, `None` until it is, and the archive is its
-/// last, as no sample changes after it, so its watch ends once it has sent it. So a client that
-/// waits for a sample's archive opens a watch, is sent `None`, and then the time, as the archive
-/// commits, and the stream ends, as a client that tracks a payment is sent its status until it has
-/// settled. The trigger `samples_watch_notify` notifies it, at each change of a sample, which is
-/// its archive.
-///
-/// A sample changes once, so its version is whether it is archived: 1 until it is, then 2. A row
-/// that changes more holds a column of its version, which each write grows.
 pub struct Archival;
 
 impl Watch for Archival {
@@ -379,7 +266,6 @@ impl Watch for Archival {
 
     type Value = Option<OffsetDateTime>;
 
-    /// The public id, as `watch_notify` writes the column, which Postgres prints hyphenated.
     fn key(text: &str) -> Option<Uuidv7> {
         let uuid = uuid::Uuid::try_parse(text).ok()?;
         Uuidv7::try_from(uuid).ok()
@@ -389,7 +275,6 @@ impl Watch for Archival {
         connection: &mut database::ReadConnection<'_>,
         public_ids: &[Uuidv7],
     ) -> Result<Values<Self>, database::Error> {
-        // As the listener's batches and a watch's open hold them, which bounds the read's `WHERE`.
         assert!(public_ids.len() <= READ_KEYS_MAX, "{} public ids", public_ids.len());
         let found = samples::find_archived_by_public_ids(connection, public_ids).await?;
         let versioned = |Archived { public_id, archived_at }| {
@@ -404,9 +289,6 @@ impl Watch for Archival {
     }
 }
 
-/// A watch of the sample that `public_id` names, through `hub`, whose first value is when it was
-/// archived as it opens, and `None` until it is, unless no sample has the public id, or the pod
-/// refuses another watch, as [`Hub::open`] says.
 pub async fn watch(
     database: &Database,
     hub: &Hub<Archival>,
@@ -415,15 +297,6 @@ pub async fn watch(
     hub.open(database, public_id).await
 }
 
-/// What [`create`] sends, in the write that stores the sample: the worked example of a message,
-/// which a copy keeps or deletes. Its handler stands in for a call outside, such as an email or a
-/// webhook: it says that the sample was created, by its public id.
-///
-/// It is [`Outside`], so it runs after the commit and outside any transaction, at least once: a pod
-/// that dies between the call and the message's delete leaves it to run again. A real call would
-/// first find the sample by its public id, and return `Ok` where the sample says that it was made
-/// already, which repairs that window. Here a second line in the log is all that a second run
-/// makes.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Created {
     pub public_id: uuid::Uuid,
@@ -445,19 +318,12 @@ impl Outside for Created {
     }
 }
 
-/// How long an archived sample is kept before [`PURGE_ARCHIVED`] deletes it.
 pub const ARCHIVED_FOR: Duration = Duration::from_hours(30 * 24);
 
-/// The most samples that one transaction of the purge deletes, which an index read of the oldest
-/// finds, well within `statement_timeout`.
 pub const PURGE_BATCH_ROWS_MAX: NonZeroU16 = NonZeroU16::new(1000).unwrap();
 
-/// The most batches that one purge deletes: 50,000 samples an hour, so a backlog past that, of
-/// samples archived faster, drains over the hours after, and each run that leaves some says so.
 pub const PURGE_BATCHES_MAX: NonZeroU16 = NonZeroU16::new(50).unwrap();
 
-/// The cron that deletes each sample archived more than [`ARCHIVED_FOR`] ago, every hour, a batch
-/// at a time, as [`purge_archived`] deletes one, until the stop.
 pub const PURGE_ARCHIVED: Cron = Cron::new(
     "purge-archived-samples",
     Duration::from_hours(1),
@@ -473,9 +339,6 @@ pub const PURGE_ARCHIVED: Cron = Cron::new(
     },
 );
 
-/// Deletes the samples archived longest ago, more than [`ARCHIVED_FOR`] before the transaction's
-/// time, [`PURGE_BATCH_ROWS_MAX`] at most, and gives back how many. A sample that isn't archived
-/// stays, however old.
 pub async fn purge_archived(database: &Database) -> Result<usize, database::Error> {
     database
         .write(async |connection| {
@@ -485,12 +348,6 @@ pub async fn purge_archived(database: &Database) -> Result<usize, database::Erro
         .await
 }
 
-/// Records how many samples there are in each state, as the gauge `scaffold.samples` by
-/// `sample.state`, at once and then every [`METRICS_INTERVAL`], until `stop`: as often as the
-/// metrics are exported, so that each export carries a count of its own. For the leader alone:
-/// each process that recorded it would export a series of its own, and a sum over them would count
-/// each sample once for each. A count that fails is logged, and the gauge keeps the last one until
-/// the next, and one in flight at the stop is dropped, as it only reads.
 pub async fn gauge(database: Database, stop: Stop) {
     let gauge = global::meter(env!("CARGO_PKG_NAME"))
         .u64_gauge("scaffold.samples")
@@ -543,16 +400,11 @@ mod tests {
 
     use super::{ArchiveOutcome, CreateOutcome, Created, Error, PageSize, PageSizeError, Sample};
 
-    /// A secret in a CPF's shape, for a sample whose secret isn't its text.
     const SECRET: &str = "123.456.789-09";
 
     fn secret(text: &str) -> NonEmptyText {
         NonEmptyText::try_from(text.to_owned()).unwrap()
     }
-
-    // The feature's functions, each on the testing keys and indexes, and each sample with its text
-    // for its secret, so that samples of two texts hold two secrets, and with no note, but where a
-    // test gives one.
 
     async fn create(database: &Database, sample: NewSample) -> Result<Sample, Error> {
         let secret = sample.non_empty_text.clone();
@@ -578,7 +430,6 @@ mod tests {
         super::create(database, &cipher, &indexes, sample, self::secret(secret), note).await
     }
 
-    /// The sample that `outcome` stored, in a test that expects one.
     fn created(outcome: CreateOutcome) -> Sample {
         let CreateOutcome::Created(sample) = outcome else {
             panic!("{outcome:?}");
@@ -610,20 +461,15 @@ mod tests {
         super::archive(database, &cipher, &indexes, public_id).await
     }
 
-    /// Far more than any test here waits for a connection.
     const CONNECTION_WAIT_MAX: WaitTimeout = WaitTimeout::new(Duration::from_secs(10)).unwrap();
 
-    /// The first time of the clock, in 2026, with microseconds, which a `timestamptz` keeps.
     const START_MICROSECONDS: i64 = 1_762_600_000_123_456;
 
-    /// The time of the clock's `read`th read: a second further on at each.
     fn at(read: i64) -> OffsetDateTime {
         let microseconds = i128::from(START_MICROSECONDS + read * 1_000_000);
         OffsetDateTime::from_unix_timestamp_nanos(microseconds * 1_000).unwrap()
     }
 
-    /// A database of the test's own, on `connections` connections, whose clock reads [`at`] of
-    /// each read in turn, one for each attempt at a transaction.
     async fn setup(connections: usize) -> (TestDatabase, Database) {
         let test_database = database::testing::test_database().await;
         let reads = AtomicI64::new(0);
@@ -638,7 +484,6 @@ mod tests {
         (test_database, database.unwrap())
     }
 
-    /// A sample whose text is `text`, and whose other values are each the least its rule takes.
     fn sample(text: &str) -> NewSample {
         let v7 = uuid::Uuid::from_u128(0x0190_0000_0000_7000_8000_0000_0000_0000);
         NewSample {
@@ -666,7 +511,6 @@ mod tests {
             (sample("a sample"), secret("a sample"), None)
         );
         assert_eq!((created.created_at, created.archived_at), (at(0), None));
-        // The public id starts with the same time, to the millisecond.
         let (seconds, nanoseconds) = created.public_id.get_timestamp().unwrap().to_unix();
         let milliseconds =
             i64::try_from(seconds).unwrap() * 1_000 + i64::from(nanoseconds / 1_000_000);
@@ -674,7 +518,6 @@ mod tests {
         assert_eq!(get(&database, created.public_id).await.unwrap(), Some(created));
     }
 
-    /// Neither a read nor an archive finds a sample that isn't there, and the archive writes none.
     #[tokio::test]
     async fn a_public_id_of_no_sample_is_found_by_neither_get_nor_archive() {
         let (test_database, database) = setup(1).await;
@@ -692,9 +535,6 @@ mod tests {
         assert_eq!(rows, 1);
     }
 
-    /// The second archive is refused before it writes, so the row isn't touched at all: its time
-    /// stays the first one, and so does `xmin`, the transaction that last wrote it, which an update
-    /// that set the same time would also change.
     #[tokio::test]
     async fn archives_a_sample_once_and_refuses_the_second_writing_nothing() {
         let (test_database, database) = setup(1).await;
@@ -720,8 +560,6 @@ mod tests {
         assert_eq!(get(&database, created.public_id).await.unwrap(), Some(expected));
     }
 
-    /// Two at once, each on a connection of its own, archive it once, whichever way they
-    /// interleave. The one that loses fails to serialize, runs again from its read, and is refused.
     #[tokio::test]
     async fn two_archives_at_once_archive_the_sample_once() {
         let (_test_database, database) = setup(2).await;
@@ -741,7 +579,6 @@ mod tests {
         assert_eq!(get(&database, created.public_id).await.unwrap().as_ref(), Some(archived));
     }
 
-    /// From 1 to 100, and nothing that a `u8` would wrap into that, as 257 would to 1.
     #[test]
     fn a_page_size_is_from_1_to_100() {
         for size in [1, 2, 99, 100] {
@@ -755,8 +592,6 @@ mod tests {
         assert_eq!(PageSize::MAX.get(), 100);
     }
 
-    /// Every sample, archived too, in the order of their public ids, a page at a time. A page that
-    /// ends with exactly the samples left says so, and has no next one.
     #[tokio::test]
     async fn lists_every_sample_once_in_pages_in_the_order_of_their_public_ids() {
         let (_test_database, database) = setup(1).await;
@@ -770,11 +605,9 @@ mod tests {
             panic!("not archived");
         };
         created[2] = archived;
-        // A second apart, so in the order they were made in, as their public ids start with it.
         let mut by_public_id = created.clone();
         by_public_id.sort_by_key(|sample| sample.public_id);
         assert_eq!(by_public_id, created);
-        // A page as a client sees it: its samples, and the public id that the next starts after.
         let page = |samples: &[Sample], next_after: Option<&Sample>| {
             (samples.to_vec(), next_after.map(|sample| sample.public_id))
         };
@@ -784,7 +617,6 @@ mod tests {
             (page.into_rows(), next_after)
         };
 
-        // Each page after the one before's next_after, as a client walks them.
         let first = list(None, 2).await;
         let second = list(first.1, 2).await;
         let third = list(second.1, 2).await;
@@ -800,9 +632,6 @@ mod tests {
         assert_eq!(list(Some(created[4].public_id), 2).await, page(&[], None));
     }
 
-    /// The secret comes back as it went in, through each read, while the row holds it sealed under
-    /// the `Sensitive` key, as a client of the database sees it from outside the service: neither
-    /// the column nor the row as text holds the plaintext, and the column opens to it.
     #[tokio::test]
     async fn a_secret_reads_back_as_written_and_is_stored_sealed() {
         use seal::Open;
@@ -838,8 +667,6 @@ mod tests {
         assert_eq!(archived.secret, created.secret);
     }
 
-    /// A sample is found by its secret in any case, archived too, and given back with the secret as
-    /// it was stored. A secret that differs by more than case finds none, as does one of no sample.
     #[tokio::test]
     async fn finds_a_sample_by_its_secret_in_any_case() {
         let (_test_database, database) = setup(1).await;
@@ -863,9 +690,6 @@ mod tests {
         assert_eq!(find_by_secret(&database, "são paulo, 1").await.unwrap(), Some(archived));
     }
 
-    /// A second sample with the first's secret, in any case, is refused, and writes nothing: the
-    /// first stays the only sample, and one whose secret differs by more than case is stored. An
-    /// archived sample keeps its secret, so it refuses a second too.
     #[tokio::test]
     async fn refuses_a_second_sample_with_the_first_s_secret_writing_nothing() {
         let (test_database, database) = setup(1).await;
@@ -892,9 +716,6 @@ mod tests {
         assert_eq!(outcome, CreateOutcome::SecretTaken);
     }
 
-    /// Two at once, each on a connection of its own, with one secret in two cases, store one
-    /// sample, whichever way they interleave. Where both read no sample, the one that loses fails
-    /// to serialize, and not on the unique index: it runs again from its read, and is refused.
     #[tokio::test]
     async fn two_creates_of_one_secret_at_once_store_one_sample() {
         let (_test_database, database) = setup(2).await;
@@ -913,7 +734,6 @@ mod tests {
         assert_eq!(listed, std::slice::from_ref(stored));
     }
 
-    /// That `result` is the failure of a row whose tag isn't its secret's, of the read `read`.
     fn tag_not_secret<T: std::fmt::Debug>(read: &str, result: Result<T, Error>) {
         match result {
             Err(Error::TagNotSecret) => {},
@@ -921,8 +741,6 @@ mod tests {
         }
     }
 
-    /// Each read that opens a sample's secret fails it, where the tag beside it isn't its tag, and
-    /// no archive leaves it unarchived. So the error is the server's, to each read.
     async fn assert_tag_not_secret(database: &Database, public_id: Uuidv7, secret: &str) {
         tag_not_secret("get", get(database, public_id).await);
         tag_not_secret("find", find_by_secret(database, secret).await);
@@ -931,10 +749,6 @@ mod tests {
         assert_eq!(archive(database, public_id).await.unwrap(), ArchiveOutcome::AlreadyArchived);
     }
 
-    /// A row whose tag isn't its secret's is a sample of someone else's, which no read gives back:
-    /// here two rows' sealed secrets are swapped from outside, so the tag of the first's secret
-    /// finds a row whose secret opens to the second's. Each opens, as a ciphertext isn't held to
-    /// its row, so only the tag tells, and the error says so and holds neither secret.
     #[tokio::test]
     async fn a_row_whose_tag_isnt_its_secret_s_fails_each_read_naming_neither() {
         let (test_database, database) = setup(1).await;
@@ -956,10 +770,6 @@ mod tests {
         assert_eq!(message, "a sample's secret_blind_index isn't the tag of its secret");
     }
 
-    /// A sample stored with a tag under another key, as a dump restored where `BLIND_INDEX_KEY`
-    /// differs holds, is found by no secret, and doesn't refuse a second sample with its secret:
-    /// what the store can't tell, as it has no key. Each read that opens it fails it, which is what
-    /// tells.
     #[tokio::test]
     async fn a_sample_tagged_under_another_key_fails_each_read_that_opens_it() {
         let (_test_database, database) = setup(1).await;
@@ -980,7 +790,6 @@ mod tests {
         tag_not_secret("archive", archive(&database, stored.public_id).await);
     }
 
-    /// Why a secret didn't open, where `result` is that failure.
     fn opened<T: std::fmt::Debug>(result: Result<T, Error>) -> seal::OpenError {
         match result {
             Err(Error::Open(error)) => error,
@@ -988,11 +797,6 @@ mod tests {
         }
     }
 
-    /// A stored secret that doesn't open is the server's failure, and says why, to each read: here
-    /// one whose bit was flipped from outside, and one sealed under keys that aren't the server's.
-    /// One of another class's id never gets as far as opening, as the row fails to decode, which
-    /// `database`'s domain tests hold. An archive commits before it opens the secret, so the sample
-    /// is archived all the same.
     #[tokio::test]
     async fn a_secret_that_doesnt_open_fails_each_read() {
         use seal::{Cipher, Key, Keys, OpenError};
@@ -1034,10 +838,6 @@ mod tests {
         assert_eq!(opened(list(&database, None, PageSize::MAX).await), OpenError::TagMismatch);
     }
 
-    /// The note comes back as it went in, through each read, beside the secret, while the row holds
-    /// it sealed under the `Regular` key, with a nonce of its own: neither the column nor the row
-    /// as text holds the plaintext, and the column opens to it. A sample with no note holds `NULL`,
-    /// and reads back with none.
     #[tokio::test]
     async fn a_note_reads_back_as_written_is_stored_sealed_and_none_is_null() {
         use seal::Open;
@@ -1072,7 +872,6 @@ mod tests {
         assert!(!row.contains("São Paulo"), "{row}");
         assert_eq!(note[..2], [0x00, 0x02]);
         assert_eq!(note.len(), seal::OVERHEAD_BYTES + plaintext.len());
-        // The same text as the secret, sealed to other bytes under another key and nonce.
         assert_ne!(secret[2..14], note[2..14]);
         let opened = seal::testing::cipher()
             .open::<database::queries::samples::NoteClass, String, _>(note.as_slice());
@@ -1090,8 +889,6 @@ mod tests {
         }
     }
 
-    /// A stored note that doesn't open fails each read of its sample, as its secret would, and says
-    /// why: here one whose bit was flipped from outside. An archive commits before it opens.
     #[tokio::test]
     async fn a_note_that_doesnt_open_fails_each_read() {
         let (test_database, database) = setup(1).await;
@@ -1119,9 +916,6 @@ mod tests {
         assert_eq!(opened(list(&database, None, PageSize::MAX).await), error);
     }
 
-    /// Each payload of `sample-created` that a release has sent, as it is in the table, which this
-    /// release decodes: one that a change to `Created` no longer decodes makes the change a new
-    /// address, as `Message` says. A release that changes the shape adds its own here.
     #[test]
     fn a_created_decodes_each_payload_that_a_release_sent() {
         let public_id = uuid::Uuid::parse_str("01a1bb07-9a00-7e5f-8a6b-000000000001").unwrap();

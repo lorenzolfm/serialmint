@@ -1,14 +1,6 @@
-# Loki for logs, Tempo for traces and Mimir for metrics, each in its single binary, with Alloy in
-# front as the one OTLP endpoint and Grafana over the three: the LGTM stack that a deployment sends
-# to, on this machine, for as long as the command runs. All from nixpkgs, as Postgres is, so no
-# container. Their data goes in a temporary directory, which goes with them.
-#
-# Each listens on loopback alone, at a fixed port, so a second run, or anything else on one of
-# them, fails to start and says which.
 { pkgs }:
 let
   ports = {
-    # Alloy's OTLP/HTTP receiver, the port that the spec gives it.
     otlp = 4318;
     alloy = 12345;
     grafana = 3000;
@@ -16,7 +8,6 @@ let
     lokiGrpc = 9096;
     tempo = 3200;
     tempoGrpc = 9097;
-    # Tempo's own OTLP/HTTP receiver, which Alloy sends to.
     tempoOtlp = 4418;
     mimir = 9009;
     mimirGrpc = 9098;
@@ -26,9 +17,6 @@ let
   at = port: "${host}:${toString port}";
   url = port: "http://${at port}";
 
-  # A record's `trace_id`, which Loki keeps as structured metadata, links to its trace, and a span
-  # links to the logs of its trace. Mimir names a service's metrics by `job`, which is
-  # `service.namespace/service.name`, so a span has no tag to find them by.
   datasources = pkgs.writeText "datasources.yaml" (
     builtins.toJSON {
       apiVersion = 1;
@@ -51,7 +39,6 @@ let
               matcherType = "label";
               matcherRegex = "trace_id";
               datasourceUid = "tempo";
-              # `$$`, as provisioning reads `$name` as a variable of the environment.
               url = "$\${__value.raw}";
               urlDisplayLabel = "Trace";
             }
@@ -82,7 +69,6 @@ let
     }
   );
 
-  # Alloy takes every signal on one endpoint and sends each to its backend, over OTLP/HTTP.
   alloyConfig = pkgs.writeText "config.alloy" ''
     otelcol.receiver.otlp "default" {
       http {
@@ -126,12 +112,9 @@ pkgs.writeShellApplication {
     pkgs.mimir
     pkgs.tempo
   ];
-  # Each config is written here, as each names the temporary directory. The `kill` in `stop` takes
-  # every process down, and `wait` lets each finish before its directory goes.
   text = ''
     dir="$(mktemp -d "''${TMPDIR:-/tmp}/scaffold-lgtm.XXXXXX")"
     pids=()
-    # shellcheck disable=SC2329 # The trap below calls it.
     stop() {
       if [ "''${#pids[@]}" -gt 0 ]; then
         kill "''${pids[@]}" 2> /dev/null || true
@@ -269,7 +252,6 @@ pkgs.writeShellApplication {
     EOF
     cp ${datasources} "$dir/grafana/provisioning/datasources/lgtm.yaml"
 
-    # `name`, from `command`, with what it writes in a log of its own.
     start() {
       local name="$1"
       shift
@@ -277,7 +259,6 @@ pkgs.writeShellApplication {
       pids+=("$!")
     }
 
-    # Until `url` answers 200, or `name` has stopped or taken two minutes, which ends this.
     ready() {
       local name="$1" url="$2" pid="$3"
       for _ in $(seq 1 1200); do
@@ -298,15 +279,12 @@ pkgs.writeShellApplication {
 
     start loki loki -config.file="$dir/loki.yaml"
     loki_pid="$!"
-    # Tempo's single binary names these paths with flags alone, and defaults them to /var/tempo.
     start tempo tempo -config.file="$dir/tempo.yaml" \
       -live-store.wal.path="$dir/tempo/live-store/traces" \
       -live-store.shutdown_marker_dir="$dir/tempo/live-store/shutdown-marker" \
       -block-builder.wal.path="$dir/tempo/block-builder" \
       -backend-schedulerbackend-scheduler.local-work-path="$dir/tempo/scheduler"
     tempo_pid="$!"
-    # Each part of Mimir tells the others where it is, which is the machine's address unless it is
-    # told otherwise, and each listens on loopback alone, so a query that went there would hang.
     mimir_addresses=()
     for part in alertmanager.sharding-ring compactor.ring distributor.ring ingester.ring \
       overrides-exporter.ring querier.ring query-frontend query-scheduler.ring ruler.ring \
@@ -339,10 +317,9 @@ pkgs.writeShellApplication {
     The logs of each are in $dir/logs.
     EOF
 
-    # Until ctrl-c, or until one of them stops, which ends the rest.
     status=0
     wait -n "''${pids[@]}" || status=$?
     echo "dev lgtm: one of them stopped; the logs are in $dir/logs, which goes now" >&2
-    exit "$((status == 0 ? 1 : status))"
+    (exit "$((status == 0 ? 1 : status))")
   '';
 }

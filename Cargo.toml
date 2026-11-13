@@ -7,77 +7,41 @@ repository = "https://github.com/lorenzolfm/scaffold"
 publish = false
 
 [dependencies]
-# The REST server, on a socket of its own beside gRPC's.
 axum = { workspace = true }
-# The bytes of a sample, which JSON has no type for, as base64 in REST.
 base64 = { workspace = true }
-# The blind index of a sample's secret, which a feature takes as `Indexes`, and the key that the
-# settings hold.
 blind_index = { workspace = true }
 database = { workspace = true }
-# `metrics`, for the gauge of the samples that the leader reports, which records nothing until the
-# process installs a provider.
 opentelemetry = { workspace = true, features = ["metrics"] }
 prost = { workspace = true }
-# What seals a sample's secret, which a feature takes as `Seal` and `Open`, and the keys that the
-# settings hold.
 seal = { workspace = true }
-# What a REST handler takes from JSON and gives back as it, and a message's payload, which the
-# outbox holds as JSON. A feature has no other opinion on JSON.
 serde = { workspace = true }
-# A message's payload, to JSON and back.
 serde_json = { workspace = true }
-# The one stop that every long-running task runs until, and the set that they are awaited in.
 stop = { workspace = true }
-# `sync`, for the permits of REST's connections, and `time`, for the drain window and the
-# deadline on finishing what is in flight.
 tokio = { workspace = true, features = ["sync", "time"] }
 tonic = { workspace = true }
 tonic-health = { workspace = true }
 tonic-prost = { workspace = true }
 tonic-reflection = { workspace = true }
-# The `Timestamp` that the wire sends a time as, which prost maps `google.protobuf.Timestamp` to,
-# and the descriptors that gRPC's methods are read from, for the request layer.
 prost-types = { workspace = true }
-# The time that a row holds, which a handler puts on the wire as a `Timestamp` in gRPC, and
-# `formatting`, as RFC 3339 text in REST.
 time = { workspace = true, features = ["formatting"] }
-# The process's logs, traces and metrics, and the request layer that both servers share, set up from
-# the settings. Only the bin depends on it, so only the bin knows the SDK and the exporter.
 telemetry = { workspace = true }
-# The events that the servers log, which `telemetry` writes and exports.
 tracing = { workspace = true }
-# To parse the wire's text into the uuid that `database::types::Uuidv7` takes, and `serde`, for the
-# one that a message's payload holds.
 uuid = { workspace = true, features = ["serde"] }
-# What wipes the text of a secret setting, and the bytes of the settings files, once the boot has
-# parsed them.
 zeroize = { workspace = true }
 
 [dev-dependencies]
-# `testing`, for the servers' indexes, on a key that the tests share.
 blind_index = { workspace = true, features = ["testing"] }
-# `managed`, to make the pool's timeout, as a test of the status for each `database::Error` does.
 deadpool = { workspace = true, features = ["managed"] }
-# `testing`, for a database of each test's own.
 database = { workspace = true, features = ["testing"] }
-# To make the errors of a statement, as a test of the status for each `database::Error` does.
 diesel = { workspace = true }
-# To gunzip what the binary exports, in the tests' OTLP receiver.
 flate2 = { workspace = true }
-# To decode what the binary exports, in the tests' OTLP receiver.
 opentelemetry-proto = { workspace = true }
 proptest = { workspace = true }
-# `testing`, for the servers' cipher, on keys that the tests share.
 seal = { workspace = true, features = ["testing"] }
-# `io-util`, to ask the binary's REST socket by hand, and `test-util`, for a clock that a test of
-# the shutdown's deadline pauses.
 tokio = { workspace = true, features = ["io-util", "process", "test-util", "time"] }
-# To look at a test's database from outside the service.
 tokio-postgres = { workspace = true }
 tokio-stream = { workspace = true }
 tonic = { workspace = true, features = ["channel"] }
-# `util`, for `oneshot`, which sends a request through the REST router as the server would.
 tower = { workspace = true, features = ["util"] }
 
 [build-dependencies]
@@ -89,24 +53,13 @@ workspace = true
 [workspace]
 members = ["blind_index", "database", "keytext", "seal", "stop", "telemetry"]
 
-# A dependency goes here and a crate names it with `workspace = true`, so that the workspace agrees
-# on one version. Each has `default-features = false` and names the features it uses, so that what
-# the build takes is written down and a new default of a crate can't add to it.
 [workspace.dependencies]
-# `aes` for the block cipher and `getrandom` for each nonce, from the OS, and `zeroize`, so that a
-# cipher wipes its key schedules and its GHASH key when it is dropped. Not `alloc`, as each seals
-# and opens in place.
 aes-gcm = { version = "0.11.1", features = [
   "aes",
   "getrandom",
   "zeroize",
 ], default-features = false }
-# The `async_trait` that `opentelemetry-http`'s client trait is written with, which tonic and axum
-# build already.
 async-trait = { version = "0.1.92", default-features = false }
-# `http1` only: what a probe, a browser and a webhook speak. `json` and `query` for the bodies and
-# the query strings that a handler takes, `matched-path` for the route that the request layer
-# records a request by, and `tokio` for `axum::serve`.
 axum = { version = "0.8.9", features = [
   "http1",
   "json",
@@ -114,14 +67,10 @@ axum = { version = "0.8.9", features = [
   "query",
   "tokio",
 ], default-features = false }
-# `alloc`, to decode into a `Vec`.
 base64 = { version = "0.22.1", features = ["alloc"], default-features = false }
 blind_index = { path = "blind_index" }
 database = { path = "database" }
 deadpool = { version = "0.13.1", features = ["rt_tokio_1"], default-features = false }
-# `serde_json`, for a message's payload, which the outbox holds as `jsonb`. `32-column-tables`, as
-# `samples` has 17 columns, past the 16 that diesel takes by default, and a copy's tables grow past
-# it too: it adds some 4s to a clean debug build of diesel and `database`.
 diesel = { version = "2.3.14", features = [
   "32-column-tables",
   "postgres_backend",
@@ -129,51 +78,26 @@ diesel = { version = "2.3.14", features = [
   "time",
   "uuid",
 ], default-features = false }
-# `async-connection-wrapper`, so that diesel_migrations, which is sync, runs on a connection of
-# diesel-async's.
 diesel-async = { version = "0.9.2", features = [
   "async-connection-wrapper",
   "deadpool",
   "postgres",
 ], default-features = false }
-# The migrations, embedded in the binary, which runs them as it boots. diesel-async builds it
-# already for its own `migrations`, which this doesn't turn on, as that harness blocks a worker.
 diesel_migrations = { version = "2.3.2", default-features = false }
-# The `Stream` that diesel-async gives a statement's rows as, which `database` reads a row at a time
-# where it stops early. diesel-async and tokio-postgres already build it, and it is traits only.
 futures-core = { version = "0.3.34", default-features = false }
-# `rust_backend`, which is miniz_oxide, and no C. opentelemetry-otlp builds it already, to gzip.
 flate2 = { version = "1.1.11", features = ["rust_backend"], default-features = false }
-# HMAC over SHA-256, for a blind index. postgres-protocol builds both already, for SCRAM.
-# `zeroize`, which is `digest`'s, so that the HMAC's buffer is wiped when it is dropped. `sha2`'s
-# turns on the same, and wipes the state under the key too, so this one is what keeps the buffer
-# wiped were the hash another's.
 hmac = { version = "0.13.0", features = ["zeroize"], default-features = false }
-# The request and the response that both servers share, which `telemetry`'s layer reads, and the
-# exporter's requests. `std`, as their types need it.
 http = { version = "1.5.0", features = ["std"], default-features = false }
-# The trait of a response's body, which `telemetry` wraps, as both servers' bodies are one.
 http-body = { version = "1.1.0", default-features = false }
-# How `seal` and `blind_index` each read a key from its base64, so that the two read it alike.
 keytext = { path = "keytext" }
-# The OpenTelemetry API, which does nothing until `telemetry` installs a provider: `database` counts
-# its retries through it, and `telemetry` reads a span's context. Each crate adds the signals it
-# uses.
 opentelemetry = { version = "0.33.1", default-features = false }
-# The SDK, which batches what the process records and hands it to the exporter. `internal-logs`, so
-# that an export that fails says so on stdout, as a `tracing` event under an `opentelemetry` target,
-# which `telemetry` keeps out of what it exports.
 opentelemetry_sdk = { version = "0.33.1", features = [
   "internal-logs",
   "logs",
   "metrics",
   "trace",
 ], default-features = false }
-# `opentelemetry-otlp`'s client trait and the hyper client under it. The client is `telemetry`'s, as
-# the SDK's batches run on threads of their own, and hyper's needs the runtime.
 opentelemetry-http = { version = "0.33.1", features = ["hyper"], default-features = false }
-# OTLP over HTTP with protobuf, gzipped: the spec's default for an SDK, and what Loki, Tempo and
-# Mimir all take. No client of its own, as `telemetry` gives it one, and no gRPC.
 opentelemetry-otlp = { version = "0.33.1", features = [
   "gzip-http",
   "http-proto",
@@ -182,28 +106,20 @@ opentelemetry-otlp = { version = "0.33.1", features = [
   "metrics",
   "trace",
 ], default-features = false }
-# The protobuf types of OTLP, which the tests' collector decodes what the binary sends with.
 opentelemetry-proto = { version = "0.33.1", features = [
   "gen-tonic-messages",
   "logs",
   "metrics",
   "trace",
 ], default-features = false }
-# What turns a `tracing` event into an OTLP log record.
 opentelemetry-appender-tracing = { version = "0.33.1", default-features = false }
-# For `telemetry`'s future and body, which wrap a pinned one each. tower and hyper build it already.
 pin-project-lite = { version = "0.2.17", default-features = false }
 prost = { version = "0.14.4", features = ["derive"], default-features = false }
-# No `std`, which adds the conversions to and from `SystemTime` and `std::error::Error` impls. A
-# handler makes a `Timestamp` from a row's time, field by field.
 prost-types = { version = "0.14.4", default-features = false }
-# For the tests that hold each type's rule to its domain's over generated values, edges first.
 proptest = { version = "1.12.0", features = ["std"], default-features = false }
 seal = { path = "seal" }
 serde = { version = "1.0.229", features = ["derive", "std"], default-features = false }
 serde_json = { version = "1.0.154", features = ["std"], default-features = false }
-# The tag's hash. No `alloc` and no `oid`, as a tag is a fixed 32 bytes and names no algorithm.
-# `zeroize`, as `hmac` says.
 sha2 = { version = "0.11.1", features = ["zeroize"], default-features = false }
 stop = { path = "stop" }
 telemetry = { path = "telemetry" }
@@ -214,12 +130,8 @@ tokio = { version = "1.54.1", features = [
   "rt-multi-thread",
   "signal",
 ], default-features = false }
-# The client that diesel-async runs on. `database` reads its URL with it, and `database::testing`
-# connects with it. diesel's own client is libpq, which links C.
 tokio-postgres = { version = "0.7.18", features = ["runtime"], default-features = false }
 tokio-stream = { version = "0.1.19", default-features = false }
-# The `CancellationToken` under `stop`'s, which is in no feature. tower, hyper and h2 build it
-# already.
 tokio-util = { version = "0.7.20", default-features = false }
 tonic = { version = "0.14.9", features = ["codegen", "router", "server"], default-features = false }
 tonic-health = { version = "0.14.9", default-features = false }
@@ -227,43 +139,24 @@ tonic-prost = { version = "0.14.9", default-features = false }
 tonic-prost-build = { version = "0.14.9", features = ["transport"], default-features = false }
 tonic-reflection = { version = "0.14.9", features = ["server"], default-features = false }
 tower = { version = "0.5.3", default-features = false }
-# `std`, for the macros' events to reach a subscriber that is set for the whole process.
 tracing = { version = "0.1.44", features = ["std"], default-features = false }
-# What turns a `tracing` span into an OTel span. Not `tracing-log` nor `metrics`.
 tracing-opentelemetry = { version = "0.34.0", default-features = false }
-# `fmt`, for readable lines on stdout, and `env-filter`, for RUST_LOG's directives. Not `ansi`, so a
-# line holds no escape codes wherever it is read, nor `tracing-log`, so a crate that logs through
-# `log`, as tokio-postgres does, reaches no line at all.
 tracing-subscriber = { version = "0.3.23", features = [
   "env-filter",
   "fmt",
   "registry",
   "std",
 ], default-features = false }
-# `std`, as a uuid is parsed from the wire and from a row. `database` adds `v7`, to make one.
 uuid = { version = "1.29.0", features = ["std"], default-features = false }
-# What wipes a key, and the text of a secret setting, from memory once the process is done with
-# it, so that a core dump, a read past a buffer, or a page swapped to disk doesn't find it there.
-# `alloc`, for a `Vec`, a `String` and a `Box`. No `derive`, so no proc-macro and no `syn`, and no
-# `Drop` by hand either: each type holds its secret in a `Zeroizing`, or in a type that wipes
-# itself, and marks itself `ZeroizeOnDrop`. aes-gcm, hmac and sha2 build it already, under
-# `zeroize`.
 zeroize = { version = "1.9.1", features = ["alloc"], default-features = false }
 
-# An overflow panics in production too, and the flake's tests run in this profile.
 [profile.release]
 overflow-checks = true
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
-# A nightly builds this, for the newest of what is stable. `#![feature]` would tie the code to one,
-# where without it a stable rust can build it again.
 unstable_features = "deny"
 
-# `all` and `pedantic` at the bottom, then the `restriction` lints that are worth warning on top of
-# them, then the lints that cost more than they catch. A later priority wins.
-#
-# `dev clippy` denies warnings, so every `warn` here is an error on a branch.
 [workspace.lints.clippy]
 all = { level = "warn", priority = 0 }
 pedantic = { level = "warn", priority = 1 }
@@ -275,9 +168,6 @@ expect_used = { level = "warn", priority = 2 }
 format_push_string = { level = "warn", priority = 2 }
 implicit_clone = { level = "warn", priority = 2 }
 panic = { level = "warn", priority = 2 }
-# A line of the process's goes through `tracing`, which `telemetry` writes, and so `RUST_LOG`
-# filters it. `main` has its last words before there is a subscriber, as the error that it returns,
-# which Rust prints and no macro does.
 print_stderr = { level = "warn", priority = 2 }
 print_stdout = { level = "warn", priority = 2 }
 str_to_string = { level = "warn", priority = 2 }

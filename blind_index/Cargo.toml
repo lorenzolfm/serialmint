@@ -5,22 +5,15 @@ edition = "2024"
 publish = false
 
 [features]
-# `blind_index::testing`, for the tests of this crate and of the crates above it. Off in what ships,
-# so no key that this source makes public is in the binary.
 testing = []
 
 [dependencies]
 hmac = { workspace = true }
-# What reads a key from the base64 that the environment holds it as, as each key of the workspace
-# is read.
 keytext = { workspace = true }
 sha2 = { workspace = true }
-# What wipes a key when it is dropped. `keytext` wipes the text that it was read from.
 zeroize = { workspace = true }
 
 [dev-dependencies]
-# So that the tests here reach `testing` the way another crate's do, and cover the feature. Off, the
-# module wouldn't build under them, and each mutant in it would read as missed.
 blind_index = { path = ".", features = ["testing"] }
 
 [lints]

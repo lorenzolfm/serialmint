@@ -1,7 +1,3 @@
-//! `seal` and `open` of more than one value: an `Option`, an array, a list and a tuple, sealed in
-//! one call to a ciphertext for each value, and opened back, of the same shape, on the testing
-//! keys.
-
 use std::cell::Cell;
 
 use seal::{
@@ -10,12 +6,10 @@ use seal::{
 };
 use zeroize::Zeroize;
 
-/// Two ciphertexts of `Sensitive`, three of mixed classes, and four of one type.
 type Pair = (Ciphertext<Sensitive>, Ciphertext<Sensitive>);
 type Three = (Ciphertext<Regular>, Ciphertext<Sensitive>, Ciphertext<Regular>);
 type Four<T> = (T, T, T, T);
 
-/// A tuple of four that holds a tuple, an option, an array and a list, as it seals and as it opens.
 type Nested = (
     Ciphertext<Sensitive>,
     Option<(Ciphertext<Regular>, [Ciphertext<Sensitive>; 2])>,
@@ -24,14 +18,10 @@ type Nested = (
 );
 type NestedOpened = (String, Option<(String, [String; 2])>, Option<String>, Vec<String>);
 
-/// The bytes that the nonce of a ciphertext is, after the id.
 fn nonce<C: Class>(sealed: &Ciphertext<C>) -> &[u8] {
     &sealed.as_bytes()[2..14]
 }
 
-/// Each value seals to a ciphertext of its own class, the size of one value's, and opens back to
-/// what it was, one at a time and in one call, from the ciphertext and from its bytes, as text and
-/// as bytes.
 #[test]
 fn one_value_an_option_an_array_a_list_and_a_tuple_each_seal_in_one_call_and_open_back() {
     let cipher = testing::cipher();
@@ -71,8 +61,6 @@ fn one_value_an_option_an_array_a_list_and_a_tuple_each_seal_in_one_call_and_ope
     assert_eq!(opened.unwrap(), ("123.456.789-09".to_owned(), vec![0, 255]));
 }
 
-/// Each arity of tuple, each value in its place, a tuple of two lists, and one tuple nested in
-/// another's, with an option, an array and a list of them.
 #[test]
 fn a_tuple_of_each_arity_opens_each_value_in_its_place() {
     let cipher = testing::cipher();
@@ -111,8 +99,6 @@ fn a_tuple_of_each_arity_opens_each_value_in_its_place() {
     assert_eq!((&opened, &from_bytes), (&expected, &expected));
 }
 
-/// `None` seals to `None`, with nothing for a column to hold but `NULL`, and opens from it, beside
-/// a value that is there. An empty list seals to an empty one.
 #[test]
 fn none_seals_to_none_and_opens_from_none() {
     let cipher = testing::cipher();
@@ -130,9 +116,6 @@ fn none_seals_to_none_and_opens_from_none() {
     assert_eq!(cipher.open::<_, Vec<String>, _>(&empty), Ok(Vec::new()));
 }
 
-/// A `Vec` of values and a `Vec` of optional ones, a nullable column's rows, seal to a `Vec` of
-/// ciphertexts and of optional ones, each `None` where it was, and open back, from the ciphertexts
-/// and from their bytes.
 #[test]
 fn a_vec_and_a_vec_of_options_seal_and_open_back_each_in_its_place() {
     let cipher = testing::cipher();
@@ -164,8 +147,6 @@ fn a_vec_and_a_vec_of_options_seal_and_open_back_each_in_its_place() {
     assert_eq!(other, Err(expected));
 }
 
-/// Two equal values, in an array, a list and a tuple, seal to two ciphertexts, each with a nonce
-/// of its own, which open to the same value.
 #[test]
 fn each_value_gets_a_nonce_of_its_own() {
     let cipher = testing::cipher();
@@ -182,8 +163,6 @@ fn each_value_gets_a_nonce_of_its_own() {
     assert_eq!(opened, ["same"; 6]);
 }
 
-/// Bytes opened as a class that isn't theirs are refused with `OtherClass`, naming both, wherever
-/// they are: in a tuple, in an option, in an array, in a list.
 #[test]
 fn a_value_of_one_class_is_refused_as_another() {
     let cipher = testing::cipher();
@@ -207,9 +186,6 @@ fn a_value_of_one_class_is_refused_as_another() {
     assert_eq!(list, Err(regular_as_sensitive));
 }
 
-/// The first value that fails fails the call, with its own error, whether it is first or last:
-/// an empty value doesn't seal, and bytes too short, a flipped tag, or bytes that aren't UTF-8
-/// where text was asked for don't open.
 #[test]
 fn a_failure_in_one_value_fails_the_whole_call_and_says_which_kind() {
     let cipher = testing::cipher();
@@ -247,7 +223,6 @@ fn a_failure_in_one_value_fails_the_whole_call_and_says_which_kind() {
     }
 }
 
-/// What opened, as a test sees it: a probe that counts each time it is wiped.
 #[derive(Debug)]
 struct Wiped<'count>(&'count Cell<u32>);
 
@@ -257,8 +232,6 @@ impl Zeroize for Wiped<'_> {
     }
 }
 
-/// A ciphertext as a test sees it: one that opens to a [`Wiped`], or one that fails, as its value
-/// says, and never touches the cipher.
 struct Probe<'count>(Option<&'count Cell<u32>>);
 
 impl<'count> Opens<Sensitive, Wiped<'count>> for Probe<'count> {
@@ -267,8 +240,6 @@ impl<'count> Opens<Sensitive, Wiped<'count>> for Probe<'count> {
     }
 }
 
-/// What the values before one that fails opened to is wiped, each once, as the caller never gets
-/// it, and what is given back is not.
 #[test]
 fn what_opened_before_a_failure_is_wiped() {
     let cipher = testing::cipher();

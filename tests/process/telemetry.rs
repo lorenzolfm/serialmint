@@ -1,6 +1,3 @@
-//! What the binary exports over OTLP, to a [`Collector`] of each test's own, and what it writes to
-//! stdout, from its boot to its exit at SIGTERM.
-
 use std::{collections::BTreeSet, time::Duration};
 
 use database::lock::{self, Lock};
@@ -28,55 +25,36 @@ use super::{
     proto::{CreateSampleRequest, GetSampleRequest, samples_service_client::SamplesServiceClient},
 };
 
-/// The buckets that both request durations have, as the conventions advise.
 const DURATION_BUCKETS: [f64; 14] =
     [0.005, 0.01, 0.025, 0.05, 0.075, 0.1, 0.25, 0.5, 0.75, 1.0, 2.5, 5.0, 7.5, 10.0];
 
-/// The buckets of a statement's duration, as the conventions advise.
 const OPERATION_BUCKETS: [f64; 9] = [0.001, 0.005, 0.01, 0.05, 0.1, 0.5, 1.0, 5.0, 10.0];
 
-/// Where the samples' queries are, as each statement's call site names the file.
 const SAMPLES_QUERIES: &str = "database/src/queries/samples.rs";
 
-/// Where the queries of the crons' runs are.
 const CRON_RUNS_QUERIES: &str = "database/src/queries/cron_runs.rs";
 
-/// Where the outbox's queries are.
 const OUTBOX_QUERIES: &str = "database/src/queries/outbox.rs";
 
-/// Where the queries of the key checks are, which the boot alone runs.
 const KEY_CHECKS_QUERIES: &str = "database/src/queries/key_checks.rs";
 
-/// The span of the boot's check of its keys against the database's, a trace of its own, which
-/// holds its transaction.
 const KEY_CHECK: &str = "key check";
 
-/// The span of each slot that a cron claims, or tries to, a trace of its own, which holds the
-/// claim, and the run's job and end. Each cron claims a slot as the process boots, and the next as
-/// its interval comes, beside what a test does.
 const CRON_SLOT: &str = "cron slot";
 
-/// The span of each claim of the outbox's worker, a trace of its own, which holds the claim, and
-/// each message's handler and end. The worker claims as the process boots, at each message that a
-/// test's request sends, and at each poll.
 const OUTBOX_PASS: &str = "outbox pass";
 
-/// The trace of each span named `name`.
 fn traces_of(spans: &[(Resource, Span)], name: &str) -> BTreeSet<Vec<u8>> {
     let named = spans.iter().filter(|(_, span)| span.name == name);
     named.map(|(_, span)| span.trace_id.clone()).collect()
 }
 
-/// The trace of each of the crons' slots and the outbox's claims in `spans`: what the process does
-/// in the background, beside what a test asks of it.
 fn background_traces(spans: &[(Resource, Span)]) -> BTreeSet<Vec<u8>> {
     let mut background = traces_of(spans, CRON_SLOT);
     background.extend(traces_of(spans, OUTBOX_PASS));
     background
 }
 
-/// `spans`, less those of the background's traces and of the boot's key check, each of which runs
-/// beside what a test does.
 fn without_background(spans: &[(Resource, Span)]) -> Vec<(Resource, Span)> {
     let mut theirs = background_traces(spans);
     theirs.extend(traces_of(spans, KEY_CHECK));
@@ -84,10 +62,6 @@ fn without_background(spans: &[(Resource, Span)]) -> Vec<(Resource, Span)> {
     others.cloned().collect()
 }
 
-/// Whether `statement` is called where the background's statements are, or the boot's key
-/// check's: any query of the runs' or of the key checks', the samples' purge, and the outbox's
-/// queries but the send, which a request's write runs. A statement's series carries its call site
-/// and no trace.
 fn of_the_background(statement: &Statement) -> bool {
     let (_, file, line, _) = statement;
     let purge = line_of_call("diesel::delete(archived).execute_at_most");
@@ -99,13 +73,10 @@ fn of_the_background(statement: &Statement) -> bool {
     }
 }
 
-/// The leader's lock, held by the test, so that the binary stands by, and the gauges' counts, which
-/// only the leader makes, stay out of what a test counts.
 async fn leader_elsewhere(database_url: &str) -> lock::Held {
     hold(database_url, Lock::Leader).await
 }
 
-/// A gRPC health check, with `traceparent` if there is one.
 async fn health_check(channel: Channel, traceparent: Option<&str>) {
     let mut request = tonic::Request::new(HealthCheckRequest { service: String::new() });
     if let Some(traceparent) = traceparent {
@@ -115,7 +86,6 @@ async fn health_check(channel: Channel, traceparent: Option<&str>) {
     assert_eq!(health.status(), ServingStatus::Serving);
 }
 
-/// A call to `path`, a method that no service has, which the server answers as unimplemented.
 async fn call_unknown(channel: Channel, path: &'static str) {
     let mut client = tonic::client::Grpc::new(channel);
     client.ready().await.unwrap();
@@ -125,12 +95,10 @@ async fn call_unknown(channel: Channel, path: &'static str) {
     assert_eq!(status.code(), Code::Unimplemented, "{status:?}");
 }
 
-/// A `traceparent` of the W3C's, with `trace` and `parent` as hex, sampled.
 fn traceparent(trace: &str, parent: &str) -> String {
     format!("00-{trace}-{parent}-01")
 }
 
-/// The one span named `name`.
 fn span_named<'spans>(spans: &'spans [(Resource, Span)], name: &str) -> &'spans Span {
     let named: Vec<_> = spans.iter().filter(|(_, span)| span.name == name).collect();
     assert_eq!(named.len(), 1, "{name}: {:?}", names(spans));
@@ -145,14 +113,10 @@ fn attribute(attributes: &[KeyValue], key: &str) -> Option<String> {
     collector::attribute(attributes, key)
 }
 
-/// The data points of the histogram `name`, as its last export holds them, each by its attributes,
-/// checked to be cumulative and to have the buckets that the conventions advise.
 fn histogram_points(metrics: &[(Resource, Metric)], name: &str) -> Vec<Vec<KeyValue>> {
     histogram_counts(metrics, name, &DURATION_BUCKETS).into_iter().map(|(point, _)| point).collect()
 }
 
-/// The data points of the histogram `name`, as its last export holds them, each by its attributes
-/// and with its count, checked to be cumulative and to have `buckets`.
 fn histogram_counts(
     metrics: &[(Resource, Metric)],
     name: &str,
@@ -175,13 +139,10 @@ fn histogram_counts(
         .collect()
 }
 
-/// The number of the one line of the samples' queries that starts with `call`, past its indent,
-/// which is where a statement's method of `database::Run` is called.
 fn line_of_call(call: &str) -> String {
     line_in(include_str!("../../database/src/queries/samples.rs"), call)
 }
 
-/// The line of `source` that starts with `call`, which is the one that does, as a string.
 fn line_in(source: &str, call: &str) -> String {
     let lines: Vec<_> = source.lines().enumerate().collect();
     let found: Vec<_> =
@@ -190,11 +151,8 @@ fn line_in(source: &str, call: &str) -> String {
     (found[0].0 + 1).to_string()
 }
 
-/// A statement, as its event on a span or its point gives it: its kind, the file and the line of
-/// its call, and how it failed.
 type Statement = (String, Option<String>, Option<String>, Option<String>);
 
-/// Each event of `span`, as the statement it is.
 fn statements(span: &Span) -> Vec<Statement> {
     let events = span.events.iter();
     let statements = events.map(|event| {
@@ -205,37 +163,28 @@ fn statements(span: &Span) -> Vec<Statement> {
     statements.collect()
 }
 
-/// A statement of the samples' queries, called at `line`, which failed with `failure` or didn't.
 fn statement(kind: &str, line: &str, failure: Option<&str>) -> Statement {
     let site = (Some(SAMPLES_QUERIES.to_owned()), Some(line.to_owned()));
     (kind.to_owned(), site.0, site.1, failure.map(str::to_owned))
 }
 
-/// The insert of the message that `create` sends, [`scaffold::features::samples::Created`], in the
-/// same attempt as the sample's.
 fn sent() -> Statement {
     let source = include_str!("../../database/src/queries/outbox.rs");
     let line = line_in(source, "insert.returning(outbox::id).get_one");
     ("INSERT".to_owned(), Some(OUTBOX_QUERIES.to_owned()), Some(line), None)
 }
 
-/// The read that `create` refuses a taken secret by, before its `INSERT`, in the same attempt.
 fn secret_gate() -> Statement {
     let line = line_of_call("diesel::select(diesel::dsl::exists(find)).load_one");
     statement("SELECT", &line, None)
 }
 
-/// The statements of each span named `name`, a list for each, in the order they were exported,
-/// outside the background's traces.
 fn statements_of(spans: &[(Resource, Span)], name: &str) -> Vec<Vec<Statement>> {
     let spans = without_background(spans);
     let named = spans.iter().filter(|(_, span)| span.name == name);
     named.map(|(_, span)| statements(span)).collect()
 }
 
-/// Each series of `db.client.operation.duration`, as the statement it is by and its count, sorted,
-/// but the background's. Each is checked to be of Postgres, and to carry what it is by and nothing
-/// else.
 fn operation_series(metrics: &[(Resource, Metric)]) -> Vec<(Statement, u64)> {
     let points = histogram_counts(metrics, "db.client.operation.duration", &OPERATION_BUCKETS);
     let mut series: Vec<_> = points
@@ -268,8 +217,6 @@ fn operation_series(metrics: &[(Resource, Metric)]) -> Vec<(Statement, u64)> {
     series
 }
 
-/// The value of the counter `name` with the attribute `key=value`, as its last export holds it,
-/// checked to be cumulative.
 fn counter(metrics: &[(Resource, Metric)], name: &str, key: &str, value: &str) -> Option<u64> {
     let (_, metric) = metrics.iter().rev().find(|(_, metric)| metric.name == name)?;
     let Some(Data::Sum(sum)) = &metric.data else {
@@ -289,14 +236,10 @@ fn counter(metrics: &[(Resource, Metric)], name: &str, key: &str, value: &str) -
     Some(u64::try_from(count).unwrap())
 }
 
-/// Each line of `text` that holds every one of `parts`.
 fn lines_with<'text>(text: &'text str, parts: &[&str]) -> Vec<&'text str> {
     text.lines().filter(|line| parts.iter().all(|part| line.contains(part))).collect()
 }
 
-/// With no endpoint, as `dev run`, the tests and the sandbox have, the server serves, writes each
-/// request to stdout with its trace, and exits well: there is nothing to export to, and nothing
-/// waits on an export.
 #[tokio::test]
 async fn with_no_endpoint_the_server_runs_and_exports_nothing() {
     let mut booted = Booted::start_on_its_own("with_no_endpoint", &[]).await;
@@ -313,11 +256,6 @@ async fn with_no_endpoint_the_server_runs_and_exports_nothing() {
     assert_eq!(http.len(), 1, "{}", ended.stdout);
 }
 
-/// A gRPC and a REST request, each in a trace that its `traceparent` names, the REST one to the
-/// database. Each arrives as a server span in that trace, a log record in it, and a data point of
-/// its duration, over each signal's path, as protobuf and gzipped. Every signal carries the one
-/// resource, and the metrics are cumulative, with explicit buckets. The SIGTERM comes as the last
-/// response is read, so what is exported came by the flush at shutdown, the log records too.
 #[tokio::test]
 async fn each_request_arrives_as_a_span_a_log_record_and_metrics() {
     let collector = Collector::start().await;
@@ -376,14 +314,12 @@ async fn each_request_arrives_as_a_span_a_log_record_and_metrics() {
     ] {
         assert_eq!(attribute(&http.attributes, key).as_deref(), Some(value), "{key}");
     }
-    // The read under it, a span of the same trace.
     let read = span_named(&spans, "read transaction");
     assert_eq!(read.trace_id, http.trace_id);
     assert_eq!(read.parent_span_id, http.span_id);
     assert_eq!(attribute(&read.attributes, "db.transaction.attempt").as_deref(), Some("1"));
     assert_eq!(attribute(&read.attributes, "db.transaction.mode").as_deref(), Some("read"));
 
-    // Each request's line, in its span, so in its trace, with its trace id on stdout too.
     let logs = collector.logs();
     for (message, trace, span) in
         [("gRPC request", grpc_trace, grpc), ("HTTP request", rest_trace, http)]
@@ -423,7 +359,6 @@ async fn each_request_arrives_as_a_span_a_log_record_and_metrics() {
         assert!(metric_names.contains(name), "{name}: {metric_names:?}");
     }
 
-    // One resource for every signal, and so one instance.
     let keys = [
         "service.name",
         "service.version",
@@ -447,8 +382,6 @@ async fn each_request_arrives_as_a_span_a_log_record_and_metrics() {
     assert_eq!(resource[4].as_deref(), Some("test"));
 }
 
-/// A REST path that no route has, and a gRPC method that no service has, are recorded by a
-/// constant, and what the client sent is in nothing exported.
 #[tokio::test]
 async fn an_unknown_path_or_method_is_a_constant() {
     let collector = Collector::start().await;
@@ -494,8 +427,6 @@ async fn an_unknown_path_or_method_is_a_constant() {
     assert_eq!(attribute(&grpc.attributes, "error.type").as_deref(), Some("UNIMPLEMENTED"));
 }
 
-/// A signal's own endpoint takes it there, past the endpoint of all signals, and each request to
-/// each carries the headers.
 #[tokio::test]
 async fn each_signal_goes_to_its_own_endpoint_with_the_headers() {
     let (all, traces, logs, metrics) = (
@@ -535,11 +466,6 @@ async fn each_signal_goes_to_its_own_endpoint_with_the_headers() {
     assert_ne!(metrics.metrics().len(), 0);
 }
 
-/// A real conflict: the test's own transaction holds the row that an archive is about to update,
-/// and commits once the server's attempt waits on it. The server can't serialize that attempt, so
-/// it counts the failure and tries again, and the second attempt, which sees the sample archived,
-/// commits that refusal. Its span says attempt 2, and the first's says why it failed. Each
-/// attempt's statements are events on that attempt's span, the update that failed with how.
 #[tokio::test]
 async fn a_real_serialization_conflict_retries_and_is_counted() {
     let collector = Collector::start().await;
@@ -554,7 +480,6 @@ async fn a_real_serialization_conflict_retries_and_is_counted() {
     let location = created.lines().find_map(|line| line.strip_prefix("location: ")).unwrap();
     let public_id = location.strip_prefix("/samples/").unwrap().to_owned();
 
-    // READ COMMITTED, as it takes no part in what the server serializes.
     let (client, connection) = tokio_postgres::connect(test_database.url(), NoTls).await.unwrap();
     tokio::spawn(connection);
     client.batch_execute("BEGIN ISOLATION LEVEL READ COMMITTED").await.unwrap();
@@ -565,7 +490,6 @@ async fn a_real_serialization_conflict_retries_and_is_counted() {
     let rest_address = booted.rest_address;
     let path = format!("{location}/archive");
     let archived = tokio::spawn(async move { rest(rest_address, "POST", &path, &[], "").await });
-    // Until the server's attempt waits on the row that the test holds.
     let waiting = "SELECT count(*) FROM pg_stat_activity \
                    WHERE wait_event_type = 'Lock' AND datname = current_database()";
     timeout(WAIT_MAX, async {
@@ -581,8 +505,6 @@ async fn a_real_serialization_conflict_retries_and_is_counted() {
     assert!(archived.starts_with("HTTP/1.1 409 Conflict\r\n"), "{archived}");
     booted.terminate().await.well();
 
-    // Each attempt that failed is counted: the request's one, and any of the background's, as what
-    // the crons and the outbox write as the process boots can fail to serialize too.
     let spans = collector.spans();
     let failed = spans.iter().filter(|(_, span)| {
         span.name == "write transaction"
@@ -613,8 +535,6 @@ async fn a_real_serialization_conflict_retries_and_is_counted() {
         ("1".to_owned(), Some("serialization_failure".to_owned()), Some("40001".to_owned()));
     assert_eq!(attempts, [failed, ("2".to_owned(), None, None)]);
 
-    // Each attempt's statements on its own span: the first's read and its update, which the server
-    // couldn't serialize, and the second's read, which found the sample archived.
     let attempts: Vec<_> = spans
         .iter()
         .map(|(_, span)| span)
@@ -627,15 +547,8 @@ async fn a_real_serialization_conflict_retries_and_is_counted() {
     assert_eq!(attempts, [vec![read.clone(), refused], vec![read]]);
 }
 
-/// How many times [`each_statement_is_an_event_on_its_attempt_and_a_series_by_its_call_site`]
-/// reads its sample.
 const READS: u64 = 3;
 
-/// A sample made over gRPC, then read [`READS`] times. Its [`secret_gate`] and its `INSERT` are
-/// events on its attempt's span, and each `SELECT` of a read on its own, each by the line of the
-/// samples' queries that called it. The histogram has one series for each of the three call sites,
-/// which counts each statement, and no other. At `trace`, the most that is written, no statement is
-/// a line on stdout or a log record.
 #[tokio::test]
 async fn each_statement_is_an_event_on_its_attempt_and_a_series_by_its_call_site() {
     let collector = Collector::start().await;
@@ -710,10 +623,6 @@ async fn each_statement_is_an_event_on_its_attempt_and_a_series_by_its_call_site
     );
 }
 
-/// The worked example of the outbox: a sample made over REST sends its message in the write that
-/// stores it, and the server's worker hands it to its handler once that has committed, which says
-/// so on stdout, by the sample's public id, in an `outbox message` span of the claim's own trace,
-/// and then deletes it.
 #[tokio::test]
 async fn a_sample_s_message_is_handled_after_its_write_in_a_trace_of_its_own() {
     let collector = Collector::start().await;
@@ -754,8 +663,6 @@ async fn a_sample_s_message_is_handled_after_its_write_in_a_trace_of_its_own() {
     assert!(logged.is_some());
 }
 
-/// A message whose last try's claim expired, as a pod that died on it leaves one, is left dead by
-/// the claim as the server boots, which says so at `error`, as what it held is lost.
 #[tokio::test]
 async fn a_last_try_whose_claim_expired_is_buried_and_said_at_error() {
     let test_database = database::testing::test_database().await;
@@ -784,11 +691,6 @@ async fn a_last_try_whose_claim_expired_is_buried_and_said_at_error() {
     assert_eq!(said.len(), 1, "{}", ended.stdout);
 }
 
-/// A key that is taken: a unique index of the test's own on the samples' bytes, which every
-/// [`sample_json`] shares, and which the server's second insert breaks. Not the secret's own index,
-/// as `create` refuses a taken secret before it inserts, at its [`secret_gate`]. That insert's
-/// event says `unique_violation`, and so does its point, a series of its own beside that of the
-/// first insert, from the same line.
 #[tokio::test]
 async fn a_statement_that_a_unique_key_refuses_says_so_on_its_event_and_its_point() {
     let collector = Collector::start().await;
@@ -816,7 +718,6 @@ async fn a_statement_that_a_unique_key_refuses_says_so_on_its_event_and_its_poin
     let refused = statement("INSERT", &create, Some("unique_violation"));
     let mut writes = statements_of(&collector.spans(), "write transaction");
     writes.sort();
-    // The second refused, its message isn't sent.
     assert_eq!(
         writes,
         [vec![secret_gate(), inserted.clone(), sent()], vec![secret_gate(), refused.clone()]]
@@ -825,31 +726,18 @@ async fn a_statement_that_a_unique_key_refuses_says_so_on_its_event_and_its_poin
     assert_eq!(series, [(sent(), 1), (inserted, 1), (refused, 1), (secret_gate(), 2)]);
 }
 
-/// What a test may not find anywhere: a sample's text, the database's password, and the value of
-/// the exporter's headers, with a sample's secret, which is in `booted`, and each key of the
-/// cipher's and the indexes' key, which are in `super`.
 const TEXT: &str = "the-text-of-a-sample";
 const PASSWORD: &str = "the-password-of-the-database-url";
 const HEADER: &str = "the-value-of-the-exporters-header";
 
-/// `url` with [`PASSWORD`] in it, as a parameter, which tokio-postgres takes as the password. The
-/// tests' URL names its server in whichever form `dev test` gives, so a parameter is the one place
-/// that is sure to be free. The tests' cluster asks for none, so it never reads it.
 fn with_password(url: &str) -> String {
     let separator = if url.contains('?') { '&' } else { '?' };
     format!("{url}{separator}password={PASSWORD}")
 }
 
-/// What no test may find in what is exported or written: a sample's text, its secret and its note,
-/// the database's password, the exporter's header, and each key.
 const SECRETS: [&str; 8] =
     [TEXT, SAMPLE_SECRET, SAMPLE_NOTE, PASSWORD, HEADER, SENSITIVE.1, REGULAR.1, BLIND_INDEX.1];
 
-/// At `trace`, the most that is written: a sample made and read over REST, its secret and its note
-/// too, a gRPC health check, then a boot whose database isn't there, with the password as a URL's
-/// user info, which fails with an error as it connects to migrate. None of the secrets is in
-/// anything exported, nor on any line of stdout or stderr, though the insert that wrote the text
-/// is.
 #[tokio::test]
 async fn no_secret_is_exported_or_written() {
     let collector = Collector::start().await;
@@ -885,7 +773,6 @@ async fn no_secret_is_exported_or_written() {
     let failed = [" ERROR ", "the migrations' lock: connecting: error connecting to server"];
     assert_eq!(lines_with(&unreached.stdout, &failed).len(), 1);
 
-    // The statement that wrote the text is exported, and its text isn't.
     let create = line_of_call("let stored: Sample = insert.returning");
     let written = statements_of(&collector.spans(), "write transaction");
     assert_eq!(written, [vec![secret_gate(), statement("INSERT", &create, None), sent()]]);
@@ -900,8 +787,6 @@ async fn no_secret_is_exported_or_written() {
     }
 }
 
-/// The log record of a request answered just before the SIGTERM, which the batch would have sent a
-/// second later, reaches the collector before the process exits.
 #[tokio::test]
 async fn a_log_just_before_sigterm_reaches_the_collector() {
     let collector = Collector::start().await;
@@ -918,8 +803,6 @@ async fn a_log_just_before_sigterm_reaches_the_collector() {
     assert_eq!(requests.len(), 1, "{logs:?}");
 }
 
-/// A collector that refuses every connection: the server boots, serves, and exits well within its
-/// time.
 #[tokio::test]
 async fn with_the_collector_down_the_server_serves_and_exits() {
     let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -928,8 +811,6 @@ async fn with_the_collector_down_the_server_serves_and_exits() {
     serves_and_exits_well("with_the_collector_down", &endpoint).await;
 }
 
-/// A collector that takes each connection and never answers: each export gives up at its
-/// timeout, and the flush with it, so the exit isn't held.
 #[tokio::test]
 async fn with_the_collector_hung_the_server_serves_and_exits() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -953,12 +834,6 @@ async fn serves_and_exits_well(name: &str, endpoint: &str) {
     booted.terminate().await.well();
 }
 
-/// Left alone past the time that its logs from the boot take to be exported, and past that of the
-/// exports they cause, the server exports no span and no log record but those of its boot, its
-/// stop, its leading, the counts of its two gauges, the samples' and the outbox's, which each makes
-/// at once, its key check, in a trace of its own, its crons, each of which runs as it boots, in a
-/// trace of each slot, and the outbox's claim as it boots, in a trace of its own, which claims
-/// nothing and logs nothing. So what an export does doesn't make telemetry of its own.
 #[tokio::test]
 async fn an_idle_server_exports_no_spans_or_logs() {
     let collector = Collector::start().await;
@@ -986,7 +861,6 @@ async fn an_idle_server_exports_no_spans_or_logs() {
     let background = background_traces(&spans);
     let (of_background, others): (Vec<_>, Vec<_>) =
         collector.logs().into_iter().partition(|(_, record)| background.contains(&record.trace_id));
-    // The outbox's claim, which found nothing, logged nothing.
     let passes: BTreeSet<_> = spans
         .iter()
         .filter(|(_, span)| span.name == OUTBOX_PASS)
@@ -1013,8 +887,6 @@ async fn an_idle_server_exports_no_spans_or_logs() {
     assert_eq!(logs, BTreeSet::from(boot_and_stop.map(str::to_owned)));
 }
 
-/// `OTEL_LOGS_EXPORTER=none` stops the log records, and leaves the spans, the metrics and stdout as
-/// they were.
 #[tokio::test]
 async fn otlp_logs_off_leaves_the_rest() {
     let collector = Collector::start().await;

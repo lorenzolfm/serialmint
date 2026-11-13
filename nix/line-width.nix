@@ -1,16 +1,4 @@
 { pkgs, width }:
-# Every line of every text file is `width` characters at most, as rustfmt's `max_width` is for the
-# code it formats. rustfmt can't break a string, nor a line inside a macro, and nothing else breaks
-# TOML, YAML, SQL or the strings in Nix, so this is what holds the limit for every file. It takes
-# the paths to check, and passes over a binary file.
-#
-# Characters and not bytes, as a line of `—` is a third as wide as its bytes. Counted as the bytes
-# that start a UTF-8 character, which are all but 0x80 to 0xBF, so that the count needs no locale,
-# which a Darwin sandbox may not have. A tab is one character.
-#
-# Not a `KEY=value` line of a `.env`, whose value is one word that nothing can break, as its parser
-# reads a line as one setting: a key's base64 is 88 characters of a 64-byte key, past what is left
-# beside a key of its full name. A comment there is held to the width as anywhere else.
 pkgs.writeShellApplication {
   name = "line-width";
   runtimeInputs = [
@@ -18,8 +6,6 @@ pkgs.writeShellApplication {
     pkgs.gnugrep
   ];
   text = ''
-    # The files that grep reads as text. Not an empty file, which has no line, and which grep finds
-    # nothing in. A file it can't read fails the check.
     text=()
     for file in "$@"; do
       status=0

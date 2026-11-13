@@ -1,5 +1,3 @@
-# The project safety net's, but not over tests, which hold a guard by name everywhere: a lock, a
-# claimed row, a connection kept open. Tests may unwrap and panic too, as clippy.toml lets them.
 id: no-discarded-results
 language: rust
 severity: error
@@ -7,12 +5,14 @@ message: >-
   Do not throw a value away with `let _`. Handle the error, return it, or log it, saying why it
   is safe to carry on.
 note: |
-  A guard that must live until the end of its scope (a lock, a permit) can
-  keep `let _guard = ...` by adding `// ast-grep-ignore: no-discarded-results`
-  on the line above, with a comment saying what it guards.
+  A guard that must live until a point (a lock, a permit) is bound to a name
+  and passed to `drop` there. A value that is safe to throw away is passed to
+  `drop` where it is made.
 ignores:
   - tests/**
   - "*/tests/**"
+  - src/doctests/**
+  - "*/src/doctests/**"
 rule:
   kind: let_declaration
   any:

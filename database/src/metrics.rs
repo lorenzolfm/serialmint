@@ -1,9 +1,3 @@
-//! What the pool, the transactions and the statements record, through the OpenTelemetry API, which
-//! records nothing until the process installs a provider, so that neither a test nor a copy with no
-//! exporter needs any setup. The pool's are the semantic conventions' for a database client's pool,
-//! by the database's name, and the statements' their duration of an operation, by the line that
-//! called it. The transactions' have no convention to follow, and count a mode each.
-
 use std::sync::{Arc, OnceLock};
 
 use diesel_async::{AsyncPgConnection, pooled_connection::deadpool::Pool};
@@ -17,17 +11,11 @@ use crate::{
     transaction::Mode,
 };
 
-/// The buckets, in seconds, of the wait for a connection: the request layer's, as the conventions
-/// give none for this.
 const WAIT_BUCKETS: [f64; 14] =
     [0.005, 0.01, 0.025, 0.05, 0.075, 0.1, 0.25, 0.5, 0.75, 1.0, 2.5, 5.0, 7.5, 10.0];
 
-/// The buckets, in seconds, of a statement's duration: the conventions' for this histogram.
 const OPERATION_BUCKETS: [f64; 9] = [0.001, 0.005, 0.01, 0.05, 0.1, 0.5, 1.0, 5.0, 10.0];
 
-/// What the pool and the transactions record to: the [`Metrics`], made on first use, from the
-/// meter that the process has by then, as a pool is built before the process sets one up, and
-/// instruments made before would record nothing for good.
 #[derive(Clone)]
 pub(crate) struct Recorder {
     made: Arc<OnceLock<Metrics>>,
@@ -36,8 +24,6 @@ pub(crate) struct Recorder {
 }
 
 impl Recorder {
-    /// For `pool`, named `pool_name`, which is never empty, as a series with no name can't be
-    /// told from one that lost its name.
     pub(crate) fn new(pool: Pool<AsyncPgConnection>, pool_name: &str) -> Self {
         assert!(!pool_name.is_empty(), "a pool with no name");
         let pool_name = KeyValue::new("db.client.connection.pool.name", pool_name.to_owned());
@@ -49,19 +35,11 @@ impl Recorder {
     }
 }
 
-// `pub` in a module that is the crate's own, as the sealed `Session` gives it, and so names it.
 pub struct Metrics {
-    /// Attempts that the server couldn't serialize, the last of a transaction's included.
     serialization_failures: Counter<u64>,
-    /// Transactions whose every attempt failed to serialize, so that they gave up.
     exhausted: Counter<u64>,
-    /// How long taking a connection from the pool took, whether it got one or not.
     wait_time: Histogram<f64>,
-    /// How long each statement took, by its kind, the line that called it and how it failed. The
-    /// lines are a set compiled into the binary, so the series are bounded.
     operation_duration: Histogram<f64>,
-    /// The connections that the pool holds, used and idle, read as each export asks. Held, as the
-    /// count is the pool's for as long as the process holds the meter.
     _connections: ObservableUpDownCounter<i64>,
     pool_name: KeyValue,
 }
@@ -100,8 +78,6 @@ impl Metrics {
             .with_description("The connections that the pool holds, by whether each is in use")
             .with_unit("{connection}")
             .with_callback(move |observer| {
-                // deadpool reads both counts under one lock, and takes the idle ones out of the
-                // size, and nothing resizes the pool.
                 let status = observed.status();
                 assert!(status.size <= status.max_size, "{status:?}");
                 assert!(status.available <= status.size, "{status:?}");
@@ -125,24 +101,18 @@ impl Metrics {
         }
     }
 
-    /// An attempt of a transaction of `M` that failed to serialize.
     pub(crate) fn serialization_failure<M: Mode>(&self) {
         self.serialization_failures.add(1, &[mode_attribute::<M>()]);
     }
 
-    /// A transaction of `M` that gave up.
     pub(crate) fn exhausted<M: Mode>(&self) {
         self.exhausted.add(1, &[mode_attribute::<M>()]);
     }
 
-    /// A wait for a connection that took `seconds`.
     pub(crate) fn waited(&self, seconds: f64) {
         self.wait_time.record(seconds, std::slice::from_ref(&self.pool_name));
     }
 
-    /// The statement of `call` that took `seconds`, and how it failed, if it did, a count outside
-    /// what its method takes included. Its labels are its kind, its call site and the failure's
-    /// kind, and no other, so the series stay bounded.
     pub(crate) fn operation(&self, call: Call, seconds: f64, failure: Option<ErrorType>) {
         let mut labels = vec![
             KeyValue::new("db.system.name", "postgresql"),
@@ -153,7 +123,6 @@ impl Metrics {
     }
 }
 
-/// `M` by its name, so that the mode is one of the two that there are.
 fn mode_attribute<M: Mode>() -> KeyValue {
     KeyValue::new("db.transaction.mode", M::NAME)
 }

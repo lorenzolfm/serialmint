@@ -1,25 +1,15 @@
-//! What a watch rests on in `database`: the channel `watch`, which `watch_notify` notifies with a
-//! topic and a key, as each change of a watched row commits, and the listener that gives each
-//! payload, as it comes or as it came already. The changes are a sample's archive, the one that its
-//! trigger names, and its delete before it, written from outside by a client of the test's own.
-
 use std::{num::NonZeroUsize, time::Duration};
 
 use database::{Database, WaitTimeout, listen::Channel, testing::TestDatabase};
 use tokio::time::{sleep, timeout};
 use tokio_postgres::{Client, NoTls, error::SqlState};
 
-/// Far more than any test here waits for a connection.
 const CONNECTION_WAIT_MAX: WaitTimeout = WaitTimeout::new(Duration::from_secs(10)).unwrap();
 
-/// Far more than any test here waits for a notification.
 const WAIT_MAX: Duration = Duration::from_secs(30);
 
-/// What a test waits to see that something doesn't come: many times what it takes when it does.
 const QUIET: Duration = Duration::from_millis(500);
 
-/// A database of the test's own, a client that writes it from outside, in READ COMMITTED, as it
-/// takes no part in what the pool serializes, and a pool.
 async fn setup() -> Result<(TestDatabase, Client, Database), Box<dyn std::error::Error>> {
     let test_database = database::testing::test_database().await;
     let (client, connection) = tokio_postgres::connect(test_database.url(), NoTls).await?;
@@ -29,8 +19,6 @@ async fn setup() -> Result<(TestDatabase, Client, Database), Box<dyn std::error:
     Ok((test_database, client, database))
 }
 
-/// The public id of a sample that `client` stores, as Postgres prints it, its secret in the shape
-/// of a ciphertext of class Sensitive, and its tag 32 bytes of `tag`, so that each is its own.
 async fn sample(client: &Client, tag: u8) -> Result<String, tokio_postgres::Error> {
     let insert = "INSERT INTO samples (
                     public_id, created_at, non_empty_text, non_empty_bytea, positive_smallint,
@@ -46,12 +34,8 @@ async fn sample(client: &Client, tag: u8) -> Result<String, tokio_postgres::Erro
     row.try_get(0)
 }
 
-/// The archive of `public_id`, as a write of the feature's makes it.
 const ARCHIVE: &str = "UPDATE samples SET archived_at = now() WHERE public_id = $1::text::uuid";
 
-/// An archive that commits notifies `watch` with the topic and the public id, which the listener
-/// gives, and one that rolls back notifies nothing. Two archives in one transaction are two keys,
-/// and both come.
 #[tokio::test]
 async fn a_change_that_commits_notifies_its_topic_and_key_and_one_rolled_back_nothing() {
     let (_database, client, database) = setup().await.unwrap();
@@ -89,8 +73,6 @@ async fn a_change_that_commits_notifies_its_topic_and_key_and_one_rolled_back_no
     assert_eq!(heard, expected);
 }
 
-/// The delete of a sample that isn't archived, as an operator's, notifies its topic and public id,
-/// and that of an archived one, as the purge's, notifies nothing.
 #[tokio::test]
 async fn a_delete_notifies_only_of_a_sample_that_is_not_archived() {
     let (_database, client, database) = setup().await.unwrap();
@@ -106,8 +88,6 @@ async fn a_delete_notifies_only_of_a_sample_that_is_not_archived() {
     assert_eq!(heard, format!("sample {active}"));
 }
 
-/// What came already is given without a wait, each payload once, and then nothing, and a drain
-/// counts what it takes.
 #[tokio::test]
 async fn a_notification_that_came_already_is_given_without_a_wait() {
     let (_database, client, database) = setup().await.unwrap();
@@ -117,7 +97,6 @@ async fn a_notification_that_came_already_is_given_without_a_wait() {
 
     client.execute(ARCHIVE, &[&first]).await.unwrap();
     client.execute(ARCHIVE, &[&second]).await.unwrap();
-    // Until both have reached the session, as nothing here waits for them.
     timeout(WAIT_MAX, listener.notified()).await.unwrap().unwrap();
     sleep(QUIET).await;
     let given = listener.try_next().unwrap().unwrap();
@@ -132,8 +111,6 @@ async fn a_notification_that_came_already_is_given_without_a_wait() {
     assert_eq!(listener.drain().unwrap(), 0);
 }
 
-/// A session of the watch's channel is named as its own in `pg_stat_activity`, and its end is
-/// given as the end it is.
 #[tokio::test]
 async fn a_watch_listener_is_named_and_its_end_is_given() {
     let (_database, client, database) = setup().await.unwrap();
@@ -153,9 +130,6 @@ async fn a_watch_listener_is_named_and_its_end_is_given() {
     assert_eq!(Channel::Watch.name(), "watch");
 }
 
-/// A trigger that names no topic, a topic that breaks the rule or is past 64 bytes, or a column
-/// that isn't there, fails the write that it would notify nobody of. A topic of 64 bytes is taken,
-/// as `Topic` takes it.
 #[tokio::test]
 async fn a_trigger_of_no_topic_or_no_key_fails_the_write() {
     let (_database, client, _db) = setup().await.unwrap();

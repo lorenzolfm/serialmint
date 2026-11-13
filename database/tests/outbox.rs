@@ -1,11 +1,3 @@
-//! What `queries::outbox` and `Database::listen` hold on their own, on a clock that each test sets:
-//! a message sent in a write that rolls back, or in an attempt that a retry replaces, leaves no row
-//! and wakes nobody, a claim takes what is due under a token of its own that alone ends it, one
-//! whose claim expired passes to the next, a failure puts it back for its pause and the last try
-//! leaves it dead, and claims at once take disjoint messages. Each row is read back from outside
-//! `Database`. Then the rules that are written twice, held to the table's: an address's, and an
-//! error's. Last, the migration that numbered the messages already sent, and its down.sql.
-
 use std::{
     collections::BTreeSet,
     num::{NonZeroU16, NonZeroUsize},
@@ -36,13 +28,10 @@ use time::OffsetDateTime;
 use tokio::{runtime::Runtime, time::timeout};
 use tokio_postgres::{Client, NoTls, error::SqlState};
 
-/// Far more than any test here waits for a connection.
 const CONNECTION_WAIT_MAX: WaitTimeout = WaitTimeout::new(Duration::from_secs(10)).unwrap();
 
-/// Far more than a notification takes to come.
 const WAIT_MAX: Duration = Duration::from_secs(10);
 
-/// What a test waits for a notification that doesn't come: far more than one that does takes.
 const QUIET: Duration = Duration::from_millis(500);
 
 const ADDRESS: Address = Address::new("a-message");
@@ -50,14 +39,12 @@ const OTHER: Address = Address::new("another-message");
 
 const BATCH: NonZeroU16 = NonZeroU16::new(4).unwrap();
 
-/// The microsecond `microseconds` after a time in 2026, which each test's clock reads.
 fn at(microseconds: i64) -> OffsetDateTime {
     OffsetDateTime::UNIX_EPOCH
         + time::Duration::seconds(1_762_599_960)
         + time::Duration::microseconds(microseconds)
 }
 
-/// `time` in microseconds of the epoch.
 fn micros_of(time: OffsetDateTime) -> i64 {
     let microseconds = (time - OffsetDateTime::UNIX_EPOCH).whole_microseconds();
     i64::try_from(microseconds).unwrap_or_else(|_| unreachable!("{time}"))
@@ -67,12 +54,8 @@ fn microseconds(duration: Duration) -> i64 {
     i64::try_from(duration.as_micros()).unwrap_or_else(|_| unreachable!("{duration:?}"))
 }
 
-/// What a helper here fails with, which its test unwraps.
 type Failed = Box<dyn std::error::Error + Send + Sync>;
 
-/// A database of the test's own, a `Database` whose clock reads what the test last set, and a
-/// client that reads what committed, in READ COMMITTED, as it takes no part in what `Database`
-/// serializes.
 struct Setup {
     test_database: TestDatabase,
     database: Database,
@@ -92,7 +75,6 @@ impl Setup {
         Ok(Self { test_database, database, microseconds, client })
     }
 
-    /// Sets the clock to [`at`] `microseconds`.
     fn at(&self, microseconds: i64) {
         self.microseconds.store(microseconds, Ordering::SeqCst);
     }
@@ -130,7 +112,6 @@ impl Setup {
         self.database.write(async |connection| outbox::fail(connection, hold, &error).await).await
     }
 
-    /// Each message, as the table holds it, in the order of its id.
     async fn rows(&self) -> Result<Vec<Row>, Failed> {
         let rows = self
             .client
@@ -157,15 +138,12 @@ impl Setup {
         rows.iter().map(row).collect()
     }
 
-    /// The message `id`, which the table holds.
     async fn row(&self, id: MessageId) -> Result<Row, Failed> {
         let rows = self.rows().await?;
         rows.into_iter().find(|row| row.id == *id).ok_or_else(|| format!("no {id:?}").into())
     }
 }
 
-/// A `Database` on `test_database` of at most `connections`, whose clock reads [`at`] what
-/// `microseconds` holds.
 fn database_at(
     test_database: &TestDatabase,
     microseconds: &Arc<AtomicI64>,
@@ -176,7 +154,6 @@ fn database_at(
     Database::build_with_clock(test_database.url(), connections, CONNECTION_WAIT_MAX, clock)
 }
 
-/// A message, as the table holds it: each time in microseconds after [`at`] 0.
 #[derive(Debug, Clone, PartialEq)]
 struct Row {
     id: i64,
@@ -189,7 +166,6 @@ struct Row {
     dead_at: Option<i64>,
 }
 
-/// The one message that `claim` took, or what it took instead.
 fn one(claim: Claim) -> Result<Claimed, Vec<Claimed>> {
     let [claimed] = <[Claimed; 1]>::try_from(claim.messages)?;
     Ok(claimed)
@@ -199,7 +175,6 @@ async fn listening(setup: &Setup) -> Result<Listener, database::listen::Error> {
     setup.database.listen(Channel::Outbox).await
 }
 
-/// Whether a notification comes within [`QUIET`].
 async fn notified_soon(listener: &mut Listener) -> Result<bool, database::listen::Ended> {
     match timeout(QUIET, listener.notified()).await {
         Ok(notified) => notified.map(|()| true),
@@ -207,9 +182,6 @@ async fn notified_soon(listener: &mut Listener) -> Result<bool, database::listen
     }
 }
 
-/// A send whose write then rolls back leaves no row, and wakes no listener. One that commits wakes
-/// it once, its three sends folded into one notification, as they are identical, and the row holds
-/// what was sent, due at once and never tried.
 #[tokio::test]
 async fn a_message_sent_in_a_write_that_rolls_back_leaves_no_row_and_wakes_nobody() {
     let setup = Setup::new().await.unwrap();
@@ -255,9 +227,6 @@ async fn a_message_sent_in_a_write_that_rolls_back_leaves_no_row_and_wakes_nobod
     assert_eq!(rows, expected);
 }
 
-/// Each send's id is greater than that of every send before it: of the same write, of a write that
-/// committed, and of one that rolled back, whose id is a gap that no row holds. So the rows read in
-/// the order that they were sent.
 #[tokio::test]
 async fn each_send_gives_an_id_greater_than_every_one_before_it() {
     let setup = Setup::new().await.unwrap();
@@ -286,8 +255,6 @@ async fn each_send_gives_an_id_greater_than_every_one_before_it() {
     assert_eq!(ids, [*first, *second, *third, *fourth]);
 }
 
-/// Three commits wake a listener three times, unless it drains them: one wake-up, and the other
-/// two drained, and none after.
 #[tokio::test]
 async fn a_drain_takes_the_notifications_that_came_already() {
     let setup = Setup::new().await.unwrap();
@@ -296,7 +263,6 @@ async fn a_drain_takes_the_notifications_that_came_already() {
         setup.send(ADDRESS, json!(index)).await.unwrap();
     }
     timeout(WAIT_MAX, listener.notified()).await.unwrap().unwrap();
-    // Each came at its commit, before the next send began.
     let mut drained = 0;
     timeout(WAIT_MAX, async {
         while drained < 2 {
@@ -311,8 +277,6 @@ async fn a_drain_takes_the_notifications_that_came_already() {
     assert!(!notified_soon(&mut listener).await.unwrap());
 }
 
-/// A send in an attempt that then fails to serialize is replaced by the retry's: one row, and one
-/// notification, of the attempt that committed.
 #[tokio::test]
 async fn a_message_sent_in_an_attempt_that_fails_to_serialize_is_one_row() {
     #[declare_sql_function]
@@ -349,15 +313,11 @@ async fn a_message_sent_in_an_attempt_that_fails_to_serialize_is_one_row() {
     assert_eq!(attempts.into_inner(), 2);
     let rows = setup.rows().await.unwrap();
     assert_eq!(rows.iter().map(|row| row.id).collect::<Vec<_>>(), [*id]);
-    // The replaced attempt's id is a gap, before the retry's.
     assert!(replaced.into_inner().unwrap().unwrap() < id);
     timeout(WAIT_MAX, listener.notified()).await.unwrap().unwrap();
     assert!(!notified_soon(&mut listener).await.unwrap());
 }
 
-/// A claim takes up to its batch of what is due, the first due first, as a first try under a token
-/// of its own, until `CLAIM_FOR` on, and says when the next is due: one past the batch that is due
-/// already, and once each is claimed, the first claim's expiry. A finish deletes the message once.
 #[tokio::test]
 async fn a_claim_takes_its_batch_of_what_is_due_and_a_finish_deletes_it_once() {
     let setup = Setup::new().await.unwrap();
@@ -377,7 +337,6 @@ async fn a_claim_takes_its_batch_of_what_is_due_and_a_finish_deletes_it_once() {
     assert_eq!(claimed, first);
     assert!(claim.messages.iter().all(|message| message.tries().get() == 1));
     assert!(claim.messages.iter().all(|message| message.address() == ADDRESS));
-    // The batch is full, and the message sent at 4 is due already, beside the one at 5.
     assert_eq!(claim.next_due, Some(at(4)));
     assert_eq!((claim.now, claim.buried), (at(4), 0));
     let rows = setup.rows().await.unwrap();
@@ -398,7 +357,6 @@ async fn a_claim_takes_its_batch_of_what_is_due_and_a_finish_deletes_it_once() {
     let mut last = sent[4..].to_vec();
     last.sort();
     assert_eq!(rest_ids, last);
-    // Each is claimed, so the next due is the first claim's expiry.
     assert_eq!(rest.next_due, Some(at(4) + CLAIM_FOR));
     assert_eq!(setup.claim(&[ADDRESS]).await.unwrap().messages, []);
 
@@ -408,7 +366,6 @@ async fn a_claim_takes_its_batch_of_what_is_due_and_a_finish_deletes_it_once() {
     assert_eq!(setup.rows().await.unwrap().len(), 5);
 }
 
-/// A claim takes only the addresses that it names, and the next due that it gives is of those.
 #[tokio::test]
 async fn a_claim_takes_only_the_addresses_that_it_names() {
     let setup = Setup::new().await.unwrap();
@@ -424,9 +381,6 @@ async fn a_claim_takes_only_the_addresses_that_it_names() {
     assert_eq!((claimed.id(), claimed.address()), (other, OTHER));
 }
 
-/// A message is claimed by one claim at a time: not again while its claim holds, and once it
-/// expires, by the next, as a second try under a new token. The first claim's finish and failure
-/// then change nothing, and the second's finish deletes it.
 #[tokio::test]
 async fn an_expired_claim_passes_to_the_next_and_the_first_changes_nothing() {
     let setup = Setup::new().await.unwrap();
@@ -448,8 +402,6 @@ async fn an_expired_claim_passes_to_the_next_and_the_first_changes_nothing() {
     assert_eq!(setup.rows().await.unwrap(), []);
 }
 
-/// Each failure puts the message back with its error, due again its pause on, before which no
-/// claim takes it, and the last try leaves it dead, after which none does, however late.
 #[tokio::test]
 async fn a_failed_try_is_put_back_for_its_pause_and_the_last_leaves_it_dead() {
     let setup = Setup::new().await.unwrap();
@@ -489,8 +441,6 @@ async fn a_failed_try_is_put_back_for_its_pause_and_the_last_leaves_it_dead() {
     assert_eq!((claim.messages, claim.buried, claim.next_due), (vec![], 0, None));
 }
 
-/// A last try whose claim expires is left dead by the next claim, with an error that says so, as
-/// no try is left for it, and no worker would end it.
 #[tokio::test]
 async fn a_last_try_whose_claim_expires_is_buried_by_the_next_claim() {
     let setup = Setup::new().await.unwrap();
@@ -518,12 +468,9 @@ async fn a_last_try_whose_claim_expires_is_buried_by_the_next_claim() {
     assert!(!setup.finish(last.hold()).await.unwrap());
 }
 
-/// More last tries whose claim expired than one claim buries: it buries a batch, and claims none
-/// of the rest, as no try is left them, and the next claim buries those.
 #[tokio::test]
 async fn a_last_try_past_what_a_claim_buries_is_never_claimed() {
     let setup = Setup::new().await.unwrap();
-    // Due at the clock's 0, `at(0)`, so expired at 1.
     let expired = "INSERT INTO outbox (
                      address, payload, created_at, attempts, available_at, claim
                    ) SELECT 'a-message', '{}', due, 12, due, uuidv7()
@@ -541,9 +488,6 @@ async fn a_last_try_past_what_a_claim_buries_is_never_claimed() {
     assert!(rows.iter().all(|row| row.dead_at.is_some() && row.attempts == TRIES_MAX), "{rows:?}");
 }
 
-/// Each message is counted in its one state, by the addresses that a release's handlers take:
-/// waiting where one takes it, sent, claimed or put back alike, unhandled where none does, and dead
-/// once out of tries, whatever its address.
 #[tokio::test]
 async fn each_message_is_counted_in_its_state_by_the_addresses_handled() {
     let setup = Setup::new().await.unwrap();
@@ -568,21 +512,15 @@ async fn each_message_is_counted_in_its_state_by_the_addresses_handled() {
     assert_eq!(none, Counts { waiting: 0, unhandled: 3, dead: 1 });
 }
 
-/// How many messages [`claims_in_turns_take_disjoint_messages_and_never_fail_each_other`] sends,
-/// and how many workers share them.
 const MESSAGES: usize = 200;
 const WORKERS: usize = 2;
 
-/// A worker of that test: on a pool of its own, as a pod is, it claims a batch in its turn, again
-/// and again, until a claim takes none, while the others do. The messages that it claimed, each
-/// held, and how many claims it made. Each attempt of a claim is counted as it begins.
 async fn claim_in_turns(
     database: Database,
     attempts: Arc<AtomicUsize>,
 ) -> Result<(Vec<Hold>, usize), Failed> {
     let mut turns = database.turns(Lock::OutboxClaim);
     let mut held = Vec::new();
-    // A claim for each batch, and one that takes none.
     for claims in 1..=MESSAGES + 1 {
         let turn = turns.take().await?;
         let counted = Arc::clone(&attempts);
@@ -601,11 +539,6 @@ async fn claim_in_turns(
     Err("more claims than messages".into())
 }
 
-/// Workers on pools of their own, as pods are, each claiming in its turn while the others do, take
-/// disjoint messages that are every one sent, and no claim fails to serialize, so none runs again:
-/// the turn keeps them apart. Two claims at once, under SERIALIZABLE, on a table this small, fail
-/// each other whatever `SKIP LOCKED` skips, as the module of the queries says. Then each message
-/// is finished by the claim that holds it.
 #[tokio::test]
 async fn claims_in_turns_take_disjoint_messages_and_never_fail_each_other() {
     let setup = Setup::new().await.unwrap();
@@ -647,8 +580,6 @@ async fn claims_in_turns_take_disjoint_messages_and_never_fail_each_other() {
     assert_eq!(setup.rows().await.unwrap(), []);
 }
 
-/// More than a notification holds, as the payload travels in the row: 20,000 bytes of JSON, sent
-/// and claimed back whole.
 #[tokio::test]
 async fn a_payload_past_what_a_notification_holds_is_claimed_whole() {
     let setup = Setup::new().await.unwrap();
@@ -660,8 +591,6 @@ async fn a_payload_past_what_a_notification_holds_is_claimed_whole() {
     assert_eq!(**claimed.payload(), large);
 }
 
-/// The session ends, as an administrator ends it, and the listener says so, rather than wait for
-/// what will never come.
 #[tokio::test]
 async fn a_listener_whose_session_ends_says_so() {
     let setup = Setup::new().await.unwrap();
@@ -681,8 +610,6 @@ async fn a_listener_whose_session_ends_says_so() {
     assert!(ended.starts_with("the session that listened ended"), "{ended}");
 }
 
-/// A few bytes of the address's alphabet and of what is next to it, as the rule is of each byte.
-/// Short, so that it makes each kind often, and longer, past the most.
 fn address() -> impl Strategy<Value = String> {
     let bytes = prop_oneof![
         4 => proptest::sample::select(b"az09-".to_vec()),
@@ -693,7 +620,6 @@ fn address() -> impl Strategy<Value = String> {
     prop_oneof![short, long].prop_map(|bytes| bytes.into_iter().map(char::from).collect())
 }
 
-/// What an address is, as the test reads it, to check that the strategy makes each kind.
 fn kind(address: &str) -> &'static str {
     if address.is_empty() {
         "empty"
@@ -711,8 +637,6 @@ fn kind(address: &str) -> &'static str {
     }
 }
 
-/// `Address::is_valid` takes an address exactly when the domain does, over generated addresses,
-/// each of whose kinds comes up.
 #[test]
 fn an_address_is_valid_exactly_when_the_domain_takes_it() {
     let runtime = Runtime::new().unwrap();
@@ -739,8 +663,6 @@ fn an_address_is_valid_exactly_when_the_domain_takes_it() {
     assert_eq!(seen.into_inner(), kinds.into_iter().collect());
 }
 
-/// Text of what is next to each rule: NUL, characters of two and three bytes, and none, short so
-/// that it makes each kind often, and longer, past the most in bytes.
 fn error() -> impl Strategy<Value = String> {
     let chars = proptest::sample::select(vec!['x', ' ', '\0', '\u{e9}', '\u{20ac}']);
     let short = proptest::collection::vec(chars.clone(), 0..8);
@@ -748,8 +670,6 @@ fn error() -> impl Strategy<Value = String> {
     prop_oneof![short, long].prop_map(|chars| chars.into_iter().collect())
 }
 
-/// `OutboxError::cut` makes a value that the `outbox_error` domain takes of any text, and the text
-/// as it was where the domain takes that already.
 #[test]
 fn a_cut_error_is_one_that_the_domain_takes_and_is_the_text_where_it_takes_that() {
     let runtime = Runtime::new().unwrap();
@@ -787,26 +707,17 @@ fn a_cut_error_is_one_that_the_domain_takes_and_is_the_text_where_it_takes_that(
     assert!(kept.get() > 0 && changed.get() > 0, "{} {}", kept.get(), changed.get());
 }
 
-/// The migration that gave each message a sequence's id, and its down.sql, on the database's own
-/// table, as `include_str!` takes them from where diesel does.
 const SERIAL_UP: &str =
     include_str!("../../migrations/2026-11-12-150000-0000_outbox_incremental_id/up.sql");
 const SERIAL_DOWN: &str =
     include_str!("../../migrations/2026-11-12-150000-0000_outbox_incremental_id/down.sql");
 
-/// The migration after it, which renamed the domains that its down.sql names, so that one runs
-/// after this one's down.sql, and the code, which reads the new names, after its up.sql.
 const NAMES_UP: &str = include_str!("../../migrations/2026-11-12-160000-0000_names_in_full/up.sql");
 const NAMES_DOWN: &str =
     include_str!("../../migrations/2026-11-12-160000-0000_names_in_full/down.sql");
 
-/// Each message, as the table holds it, but for its id, in the order of its id.
 const ROWS_BUT_THE_ID: &str = "SELECT (to_jsonb(outbox) - 'id')::text FROM outbox ORDER BY id";
 
-/// On a table of uuids that holds messages already, sent in another order than their rows, two of
-/// them at one time, and of each state: the migration numbers them from 1, in the order that they
-/// were sent, by their time and then their uuid, each as it was, and the next send's id is past
-/// them. Its down.sql gives each a uuidv7 of its time again, each as it was.
 #[tokio::test]
 async fn the_migration_numbers_the_messages_already_sent_in_the_order_that_they_were_sent() {
     let setup = Setup::new().await.unwrap();
@@ -847,11 +758,8 @@ async fn the_migration_numbers_the_messages_already_sent_in_the_order_that_they_
     setup.client.batch_execute("DELETE FROM outbox WHERE id = 5").await.unwrap();
     setup.client.batch_execute(NAMES_DOWN).await.unwrap();
     setup.client.batch_execute(SERIAL_DOWN).await.unwrap();
-    // By what each holds, as the two of one time have new uuids, in either order.
     let by_payload = "SELECT (to_jsonb(outbox) - 'id')::text FROM outbox ORDER BY payload";
     assert_eq!(rows(setup.client.query(by_payload, &[]).await.unwrap()), before);
-    // Within a second, as the clock that uuidv7 reads has moved on since the one that its shift
-    // was taken from.
     let times = "SELECT count(*) FROM outbox
                   WHERE uuid_extract_timestamp(id) - created_at
                     BETWEEN INTERVAL '0' AND INTERVAL '1 second'";

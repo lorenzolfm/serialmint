@@ -1,5 +1,3 @@
-//! Which events reach stdout, as `RUST_LOG`'s directives say.
-
 use std::{
     fmt::{self, Debug, Display},
     str::FromStr,
@@ -7,9 +5,6 @@ use std::{
 
 use tracing_subscriber::{EnvFilter, filter::ParseError};
 
-/// The directives, such as `info` or `info,h2=warn`, of `tracing-subscriber`'s `EnvFilter`. Each
-/// must parse, where `EnvFilter::new` drops one that doesn't and says nothing. A field's value in
-/// a directive is matched as plain text, and not as a regex.
 pub struct Filter(EnvFilter);
 
 impl Filter {
@@ -27,14 +22,12 @@ impl FromStr for Filter {
     }
 }
 
-/// The directives as they were read, as `EnvFilter`'s own `Debug` is its matching machinery.
 impl Debug for Filter {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(formatter, "Filter({})", self.0)
     }
 }
 
-/// A directive that doesn't parse, as `tracing-subscriber` says why, which doesn't name it.
 #[derive(Debug)]
 pub struct FilterError(ParseError);
 
@@ -50,7 +43,6 @@ impl std::error::Error for FilterError {}
 mod tests {
     use super::Filter;
 
-    /// A filter reads back as the directives it holds, the most specific first.
     #[test]
     fn a_filter_is_its_directives_and_each_must_parse() {
         let filter: Filter = "info,h2=warn".parse().unwrap();

@@ -1,9 +1,5 @@
-//! What a panic says, for the crons' jobs and the outbox's handlers, each of which catches its own,
-//! and records it as its run's or its message's error.
-
 use std::any::Any;
 
-/// What `panic!` was given, which is text, unless it was `panic_any` of something else.
 pub(crate) fn panic_text(payload: &(dyn Any + Send)) -> String {
     if let Some(text) = payload.downcast_ref::<&str>() {
         return (*text).to_owned();

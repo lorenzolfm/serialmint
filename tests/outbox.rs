@@ -1,12 +1,3 @@
-//! The worker of `scaffold::outbox`, on a database of each test's own, in real time: each test
-//! runs a worker or two, as pods would, and sends messages through `outbox::send` in a
-//! `database.write`. A handler is a fn that captures nothing, so each reports what it did through
-//! statics of its test, and each test runs in a process of its own. What the table holds is read
-//! from outside, by a client of the test's own.
-//!
-//! A worker killed mid-handler is a child process, this binary again, that runs the one test that
-//! is ignored, [`child_whose_handler_hangs`], until the test kills it.
-
 use std::{
     collections::BTreeSet,
     num::NonZeroUsize,
@@ -37,23 +28,16 @@ use tokio::{
 };
 use tokio_postgres::{Client, NoTls};
 
-/// Far more than any test here waits for a connection.
 const CONNECTION_WAIT_MAX: WaitTimeout = WaitTimeout::new(Duration::from_secs(10)).unwrap();
 
-/// Far more than any test here waits for what the table holds.
 const WAIT_MAX: Duration = Duration::from_secs(30);
 
-/// What a test waits to see that something doesn't happen: many times what it takes when it does.
 const QUIET: Duration = Duration::from_millis(500);
 
-/// A poll that no test here waits for, so that what is handled was woken by its notification.
 const HOUR: Duration = Duration::from_hours(1);
 
-/// What the child that [`child_whose_handler_hangs`] runs reads its database's URL from.
 const CHILD_DATABASE_URL: &str = "OUTBOX_TEST_CHILD_DATABASE_URL";
 
-/// A database of the test's own, and a client that reads what committed, in READ COMMITTED, as it
-/// takes no part in what the workers serialize.
 async fn setup() -> (TestDatabase, Client) {
     let test_database = database::testing::test_database().await;
     let (client, connection) = tokio_postgres::connect(test_database.url(), NoTls).await.unwrap();
@@ -62,13 +46,11 @@ async fn setup() -> (TestDatabase, Client) {
     (test_database, client)
 }
 
-/// A `Database` on `url` whose clock is `clock`, as a pod's.
 fn database_with(url: &str, clock: Arc<database::Clock>) -> Database {
     let connections = NonZeroUsize::new(8).unwrap();
     Database::build_with_clock(url, connections, CONNECTION_WAIT_MAX, clock).unwrap()
 }
 
-/// A `Database` on `url` whose clock is the system's, `offset` on, as a pod whose clock is ahead.
 fn database_ahead(url: &str, offset: time::Duration) -> Database {
     let clock = Arc::new(move || {
         #[expect(clippy::disallowed_methods, reason = "a pod's clock, which this moves on")]
@@ -82,7 +64,6 @@ fn database_on(url: &str) -> Database {
     database_ahead(url, time::Duration::ZERO)
 }
 
-/// A worker of `handlers`, as a pod runs it, on `database`, until [`Worker::stop`].
 struct Worker {
     guard: Guard,
     running: JoinHandle<Result<(), stop::Error>>,
@@ -96,7 +77,6 @@ impl Worker {
         Self { guard, running }
     }
 
-    /// Brings the stop, and waits for the worker to end, which it does well.
     async fn stop(self) {
         let Self { guard, running } = self;
         drop(guard);
@@ -104,14 +84,11 @@ impl Worker {
     }
 }
 
-/// Sends `message` on `database`, in a write of its own, and gives back its id.
 async fn send<M: Message>(database: &Database, message: &M) -> MessageId {
     let outgoing = Outgoing::new(message).unwrap();
     database.write(async |connection| outbox::send(connection, &outgoing).await).await.unwrap()
 }
 
-/// A message, as the table holds it: its id, tries, whether a claim holds it, its error, and
-/// whether it is dead.
 #[derive(Debug, Clone, PartialEq)]
 struct Row {
     id: String,
@@ -121,7 +98,6 @@ struct Row {
     dead: bool,
 }
 
-/// Each message, in the order of its id.
 async fn rows(client: &Client) -> Vec<Row> {
     let rows = client
         .query(
@@ -142,7 +118,6 @@ async fn rows(client: &Client) -> Vec<Row> {
     rows.iter().map(row).collect()
 }
 
-/// Until `done` holds, which is polled, or [`WAIT_MAX`].
 async fn until<T>(what: &str, mut done: impl AsyncFnMut() -> Option<T>) -> T {
     let waited = timeout(WAIT_MAX, async {
         loop {
@@ -158,12 +133,10 @@ async fn until<T>(what: &str, mut done: impl AsyncFnMut() -> Option<T>) -> T {
     }
 }
 
-/// Until the outbox holds no message.
 async fn until_empty(client: &Client) {
     until("an empty outbox", async || rows(client).await.is_empty().then_some(())).await;
 }
 
-/// How many sessions listen as the outbox's worker does.
 async fn listeners(client: &Client) -> i64 {
     let row = client
         .query_one(
@@ -176,20 +149,17 @@ async fn listeners(client: &Client) -> i64 {
     row.get(0)
 }
 
-/// Until `count` sessions listen.
 async fn until_listening(client: &Client, count: i64) {
     let listening = async || (listeners(client).await == count).then_some(());
     until("the workers listening", listening).await;
 }
 
-/// The calls of an outside handler, each by its message's id, in the order that they came.
 static PINGED: Mutex<Vec<MessageId>> = Mutex::new(Vec::new());
 
 fn pinged() -> Vec<MessageId> {
     PINGED.lock().unwrap().clone()
 }
 
-/// A message whose handler records that it ran.
 #[derive(serde::Serialize, serde::Deserialize)]
 struct Ping;
 
@@ -210,8 +180,6 @@ impl Outside for Ping {
 
 static PINGS: [Handler; 1] = [Handler::outside::<Ping>()];
 
-/// With a poll of an hour, a message that commits is handled within a second, so the notification
-/// woke the worker, and it's gone from the table.
 #[tokio::test]
 async fn a_committed_message_is_handled_within_a_second_of_its_notification() {
     let (test_database, client) = setup().await;
@@ -230,8 +198,6 @@ async fn a_committed_message_is_handled_within_a_second_of_its_notification() {
     assert_eq!(pinged(), [id]);
 }
 
-/// The worker's session that listens is ended, and a message commits while it listens again: the
-/// claim that follows each `LISTEN` reads it, with a poll of an hour.
 #[tokio::test]
 async fn a_message_that_commits_while_the_listener_reconnects_is_handled_without_the_poll() {
     let (test_database, client) = setup().await;
@@ -255,8 +221,6 @@ async fn a_message_that_commits_while_the_listener_reconnects_is_handled_without
     assert_eq!(pinged(), [id]);
 }
 
-/// A send in a write that rolls back is never handled, and one in an attempt that fails to
-/// serialize and runs again is one message, handled once.
 #[tokio::test]
 async fn a_rolled_back_send_is_never_handled_and_a_retried_one_once() {
     #[declare_sql_function]
@@ -308,13 +272,11 @@ async fn a_rolled_back_send_is_never_handled_and_a_retried_one_once() {
 }
 
 diesel::table! {
-    /// Each message that [`Applied`]'s handler applied, a row for each time.
     applied (message) {
         message -> BigInt,
     }
 }
 
-/// A message whose handler's effect is a row in this database.
 #[derive(serde::Serialize, serde::Deserialize)]
 struct Applied {
     index: u32,
@@ -335,14 +297,10 @@ impl InDatabase for Applied {
     }
 }
 
-/// The messages that [`Touched`]'s handler is in, which no other worker's should be in at once,
-/// and how many times one was.
 static TOUCHING: Mutex<BTreeSet<MessageId>> = Mutex::new(BTreeSet::new());
 static OVERLAPS: AtomicUsize = AtomicUsize::new(0);
 static TOUCHED: Mutex<Vec<MessageId>> = Mutex::new(Vec::new());
 
-/// A message whose handler reaches outside, so it runs before its message is deleted, and would
-/// run on both workers at once if both had claimed it.
 #[derive(serde::Serialize, serde::Deserialize)]
 struct Touched {
     index: u32,
@@ -352,7 +310,6 @@ impl Message for Touched {
     const ADDRESS: Address = Address::new("touched");
 }
 
-/// Takes the message out of [`TOUCHING`] however the handler ends, its future dropped too.
 struct Touching(MessageId);
 
 impl Drop for Touching {
@@ -367,7 +324,6 @@ impl Outside for Touched {
             OVERLAPS.fetch_add(1, Ordering::SeqCst);
         }
         let _touching = Touching(id);
-        // Long enough for the other worker's claims to come while this one runs.
         sleep(Duration::from_millis(2)).await;
         TOUCHED.lock().unwrap().push(id);
         Ok(())
@@ -376,9 +332,6 @@ impl Outside for Touched {
 
 static BOTH: [Handler; 2] = [Handler::in_database::<Applied>(), Handler::outside::<Touched>()];
 
-/// Two workers over one table, as two pods, and many messages: the database-only handler applies
-/// each of its own once, as its row and the message's delete commit together, and no message is
-/// claimed by both at once, which the outside handler, which runs before the delete, would see.
 #[tokio::test]
 async fn two_workers_apply_each_message_once_and_never_claim_one_both() {
     const MESSAGES: u32 = 200;
@@ -419,7 +372,6 @@ async fn two_workers_apply_each_message_once_and_never_claim_one_both() {
     assert_eq!(OVERLAPS.load(Ordering::SeqCst), 0);
 }
 
-/// The calls of [`Refused`]'s handler, which fails each time.
 static REFUSALS: AtomicUsize = AtomicUsize::new(0);
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -442,16 +394,11 @@ impl Outside for Refused {
 
 static REFUSING: [Handler; 1] = [Handler::outside::<Refused>()];
 
-/// When the message is due again, in microseconds of the epoch, by the table.
 async fn available_at(client: &Client) -> i64 {
     let select = "SELECT (EXTRACT(EPOCH FROM available_at) * 1000000)::bigint FROM outbox";
     client.query_one(select, &[]).await.unwrap().get(0)
 }
 
-/// A handler that fails each time is tried again after each pause, which doubles, and not before,
-/// and after its last try the message is dead and nothing runs it again, however late. On a clock
-/// that the test sets, which it moves to each pause's end, and to just before it, with a worker
-/// that polls every 10ms.
 #[tokio::test]
 async fn a_failing_handler_is_tried_after_each_pause_and_after_the_last_its_message_is_dead() {
     let (test_database, client) = setup().await;
@@ -506,10 +453,8 @@ async fn a_failing_handler_is_tried_after_each_pause_and_after_the_last_its_mess
     assert_eq!(rows(&client).await, [row]);
 }
 
-/// The calls of [`Hangs`]' handler, in this process.
 static HANG_CALLS: AtomicUsize = AtomicUsize::new(0);
 
-/// A message whose handler never returns in the child, and returns at once here.
 #[derive(serde::Serialize, serde::Deserialize)]
 struct Hangs;
 
@@ -530,9 +475,6 @@ impl Outside for Hangs {
 
 static HANGING: [Handler; 1] = [Handler::outside::<Hangs>()];
 
-/// The worker that [`a_worker_killed_mid_handler_leaves_its_message_until_its_claim_expires`]
-/// kills: a worker of [`HANGING`], whose handler never ends, on the database that the variable
-/// names. Ignored, so that only that test runs it, and with no variable it does nothing.
 #[tokio::test]
 #[ignore = "the child process of a test, which runs it with its database"]
 async fn child_whose_handler_hangs() {
@@ -544,9 +486,6 @@ async fn child_whose_handler_hangs() {
     std::future::pending::<()>().await;
 }
 
-/// A worker is killed with SIGKILL while its handler runs, so its message stays claimed, and no
-/// worker takes it while the claim holds, here one whose clock is ten seconds short of its expiry.
-/// One whose clock is past it takes it, as its second try, and handles it.
 #[tokio::test]
 async fn a_worker_killed_mid_handler_leaves_its_message_until_its_claim_expires() {
     let (test_database, client) = setup().await;
@@ -565,7 +504,6 @@ async fn a_worker_killed_mid_handler_leaves_its_message_until_its_claim_expires(
         row.claimed.then(|| row.clone())
     };
     let held = until("the child's claim", claimed).await;
-    // Past the child's claim, once its handler runs.
     sleep(Duration::from_millis(100)).await;
     child.start_kill().unwrap();
     child.wait().await.unwrap();
@@ -588,11 +526,9 @@ async fn a_worker_killed_mid_handler_leaves_its_message_until_its_claim_expires(
     assert_eq!(HANG_CALLS.load(Ordering::SeqCst), 1);
 }
 
-/// What [`Held`]'s handler waits on, which the test lets go of, and the calls that began.
 static GATE: Semaphore = Semaphore::const_new(0);
 static HELD_CALLS: AtomicUsize = AtomicUsize::new(0);
 
-/// A message whose handler runs until the test lets it end.
 #[derive(serde::Serialize, serde::Deserialize)]
 struct Held;
 
@@ -610,8 +546,6 @@ impl Outside for Held {
 
 static HOLDING: [Handler; 1] = [Handler::outside::<Held>()];
 
-/// At the stop, the worker takes no new message, and finishes the one it holds: its run ends once
-/// that handler has, and the message sent after the stop is still there, never tried.
 #[tokio::test]
 async fn at_the_stop_the_worker_takes_no_new_message_and_finishes_the_one_it_holds() {
     let (test_database, client) = setup().await;
@@ -638,10 +572,8 @@ async fn at_the_stop_the_worker_takes_no_new_message_and_finishes_the_one_it_hol
     assert_eq!(listeners(&client).await, 0);
 }
 
-/// The size of the payload that [`Large`]'s handler took.
 static LARGE_SIZE: AtomicUsize = AtomicUsize::new(0);
 
-/// A message past the 8000 bytes that a notification can carry.
 #[derive(serde::Serialize, serde::Deserialize)]
 struct Large {
     text: String,
@@ -664,8 +596,6 @@ impl Outside for Large {
 
 static LARGES: [Handler; 1] = [Handler::outside::<Large>()];
 
-/// A payload of 20,000 bytes is handled whole, as it travels in the row, and not in the
-/// notification.
 #[tokio::test]
 async fn a_payload_past_what_a_notification_holds_is_handled() {
     let (test_database, client) = setup().await;
@@ -678,8 +608,6 @@ async fn a_payload_past_what_a_notification_holds_is_handled() {
     assert_eq!(LARGE_SIZE.load(Ordering::SeqCst), 20_000);
 }
 
-/// A message whose handler panics, or never ends, or whose payload isn't its type, as a row
-/// written by hand can hold.
 #[derive(serde::Serialize, serde::Deserialize)]
 struct Faulty {
     fault: Fault,
@@ -706,7 +634,6 @@ impl Outside for Faulty {
 
 static FAULTY: [Handler; 1] = [Handler::outside::<Faulty>()];
 
-/// Until the one message is put back after its first try, and then how it failed.
 async fn first_failure(client: &Client) -> String {
     let put_back = async || {
         let rows = rows(client).await;
@@ -716,8 +643,6 @@ async fn first_failure(client: &Client) -> String {
     until("the first try put back", put_back).await
 }
 
-/// A handler that panics fails its message, which goes back with what it said, and the worker's
-/// task goes on, and ends well at the stop.
 #[tokio::test]
 async fn a_handler_that_panics_puts_its_message_back_and_the_worker_goes_on() {
     let (test_database, client) = setup().await;
@@ -729,8 +654,6 @@ async fn a_handler_that_panics_puts_its_message_back_and_the_worker_goes_on() {
     worker.stop().await;
 }
 
-/// A payload that isn't its address's type, as a row that a hand wrote holds, fails its message
-/// with what `serde` said, and goes back like any failure.
 #[tokio::test]
 async fn a_payload_that_is_not_its_type_puts_its_message_back() {
     let (test_database, client) = setup().await;
@@ -747,8 +670,6 @@ async fn a_payload_that_is_not_its_type_puts_its_message_back() {
     assert!(error.starts_with("the payload isn't a outbox::Faulty: unknown variant"), "{error}");
 }
 
-/// A handler that never ends is dropped at its deadline, `HANDLING_MAX` from its claim's
-/// transaction, and its message goes back, the second try still to come.
 #[tokio::test]
 async fn a_handler_past_its_deadline_is_dropped_and_its_message_goes_back() {
     let (test_database, client) = setup().await;
@@ -763,8 +684,6 @@ async fn a_handler_past_its_deadline_is_dropped_and_its_message_goes_back() {
     assert!(took >= Duration::from_secs(10) && took < Duration::from_secs(12), "{took:?}");
 }
 
-/// A worker claims only in its turn: while another session holds the turn, as another pod's claim
-/// does, a message waits, polled for or not, and once the turn is free it is handled.
 #[tokio::test]
 async fn a_worker_claims_only_in_its_turn() {
     let (test_database, client) = setup().await;
@@ -781,10 +700,8 @@ async fn a_worker_claims_only_in_its_turn() {
     worker.stop().await;
 }
 
-/// The handlers of [`Patient`] that began, a timed out try's again among them.
 static PATIENT_STARTS: AtomicUsize = AtomicUsize::new(0);
 
-/// A message whose handler takes 7s, most of its deadline.
 #[derive(serde::Serialize, serde::Deserialize)]
 struct Patient;
 
@@ -802,16 +719,12 @@ impl Outside for Patient {
 
 static PATIENTS: [Handler; 1] = [Handler::outside::<Patient>()];
 
-/// The wait for the turn takes nothing from a handler: a message whose handler takes 7s, claimed
-/// after 4s of waiting for the turn, is handled at its first try, where a deadline counted from
-/// before the wait would have dropped it at 10s, 6s in.
 #[tokio::test]
 async fn the_wait_for_the_turn_takes_nothing_from_a_handler_s_deadline() {
     let (test_database, client) = setup().await;
     let database = database_on(test_database.url());
     let worker = Worker::start(&PATIENTS, database.clone(), HOUR);
     until_listening(&client, 1).await;
-    // Once the worker's first claim, at its boot, has let the turn go.
     let held = timeout(WAIT_MAX, database.acquire(database::lock::Lock::OutboxClaim))
         .await
         .unwrap()
@@ -828,8 +741,6 @@ async fn the_wait_for_the_turn_takes_nothing_from_a_handler_s_deadline() {
     assert!(took >= Duration::from_secs(11), "the turn wasn't waited for: {took:?}");
 }
 
-/// At the stop, a worker that waits for its turn gives the wait up and ends, and claims nothing:
-/// the message that it was woken for is never tried, though the turn is free just after.
 #[tokio::test]
 async fn at_the_stop_a_worker_that_waits_for_its_turn_ends_and_claims_nothing() {
     let (test_database, client) = setup().await;
@@ -841,7 +752,6 @@ async fn at_the_stop_a_worker_that_waits_for_its_turn_ends_and_claims_nothing() 
         .unwrap()
         .unwrap();
     send(&database, &Ping).await;
-    // The worker's wait for the turn, which it takes on a session of its own.
     until("the worker waiting for its turn", async || {
         let waiting = "SELECT count(*) FROM pg_locks
                        WHERE locktype = 'advisory' AND NOT granted AND database = (
@@ -852,7 +762,6 @@ async fn at_the_stop_a_worker_that_waits_for_its_turn_ends_and_claims_nothing() 
     .await;
 
     drop(guard);
-    // Well within the 5s that the wait has, after which it ends anyway.
     timeout(Duration::from_secs(2), running).await.unwrap().unwrap().unwrap();
     drop(held);
     sleep(QUIET).await;
@@ -864,12 +773,9 @@ async fn at_the_stop_a_worker_that_waits_for_its_turn_ends_and_claims_nothing() 
 
 #[declare_sql_function]
 extern "SQL" {
-    /// Sleeps for `seconds`, as a statement that runs, and not a session that sits idle in its
-    /// transaction, which `idle_in_transaction_session_timeout` would end.
     fn slept(seconds: diesel::sql_types::Double) -> diesel::sql_types::Integer;
 }
 
-/// [`slept`], on the test's database, beside the outbox.
 async fn create_slept(client: &Client) {
     client
         .batch_execute(
@@ -883,11 +789,8 @@ async fn create_slept(client: &Client) {
         .unwrap();
 }
 
-/// The handlers of [`Slow`] that began, a failed try's again among them.
 static SLOW_STARTS: AtomicUsize = AtomicUsize::new(0);
 
-/// A message whose handler takes 4s of its write, under the 5s that a statement has: so two run
-/// one after the other would take most of a deadline, and a third would run it out.
 #[derive(serde::Serialize, serde::Deserialize)]
 struct Slow;
 
@@ -908,9 +811,6 @@ impl InDatabase for Slow {
 
 static SLOWS: [Handler; 1] = [Handler::in_database::<Slow>()];
 
-/// Three in-database messages sent at once are each handled at the first try, as a claim takes one:
-/// in one claim, they would run one after the other in the pod's turn, under the one deadline, and
-/// the third would start 8s in, and be dropped at 10s.
 #[tokio::test]
 async fn in_database_messages_are_claimed_one_at_a_time_so_none_runs_out_another_s_deadline() {
     let (test_database, client) = setup().await;
@@ -935,10 +835,8 @@ async fn in_database_messages_are_claimed_one_at_a_time_so_none_runs_out_another
     assert_eq!(SLOW_STARTS.load(Ordering::SeqCst), 3);
 }
 
-/// How many times [`Quick`]'s handler ran.
 static QUICK_CALLS: AtomicUsize = AtomicUsize::new(0);
 
-/// A message whose handler reaches outside, briefly.
 #[derive(serde::Serialize, serde::Deserialize)]
 struct Quick;
 
@@ -954,8 +852,6 @@ impl Outside for Quick {
     }
 }
 
-/// A message whose in-database handler takes 12s of its write, past its deadline, holding the pod's
-/// turn until then.
 #[derive(serde::Serialize, serde::Deserialize)]
 struct Stuck;
 
@@ -979,9 +875,6 @@ impl InDatabase for Stuck {
 static QUICK_AND_STUCK: [Handler; 2] =
     [Handler::outside::<Quick>(), Handler::in_database::<Stuck>()];
 
-/// An outside handler that is done, whose delete waits for the pod's turn while an in-database
-/// handler holds it to its deadline, is deleted once the turn is free, and not put back as timed
-/// out to run again: its deadline is its handler's, and not its delete's.
 #[tokio::test]
 async fn an_outside_message_s_delete_waits_past_its_deadline_and_it_is_not_put_back() {
     let (test_database, client) = setup().await;

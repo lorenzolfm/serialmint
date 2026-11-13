@@ -18,18 +18,6 @@
       pkgs.cargo-mutants
       pkgs.git
     ];
-  # `dev` runs this from the root. Back to where it was called, so that a relative `--in-diff` path
-  # means what it says, and `--dir` keeps the root as what gets mutated. `--workspace`, as from the
-  # root cargo-mutants takes the root package alone, and a member would pass with no mutant tried.
-  #
-  # Each run of the tests clones the one template, however many `--jobs` run at once. The `cd` in a
-  # subshell, as the cluster's directory comes from the root, for `ssi-check` too.
-  #
-  # The flake checks the timeout in `.cargo/mutants.toml` against nextest's limit in
-  # `.config/nextest.toml`, so what would set another of either is refused. `--baseline=skip`, as
-  # cargo-mutants then takes 300s, whatever `minimum_test_timeout` says. nextest takes what is past
-  # `--` and in each `-C` or `--cargo-test-arg`, as its own word or after the option's `=`, so its
-  # options that set retries or another config are refused there too.
   text = ''
     refuse() {
       echo "dev mutants: $1 is refused, as the flake checks .cargo/mutants.toml's timeout" >&2

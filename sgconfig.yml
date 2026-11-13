@@ -1,13 +1,3 @@
-# ast-grep's rules, which `dev lint` tests and then runs over the tree. They are those of the
-# project safety net that fit here, as each rule's file says, and these two of its rules that
-# don't:
-#
-# - no-inline-modules: most modules it would move are a `#[cfg(test)] mod tests`, which stays in the
-#   file that it tests. The rest are a sealed trait of a few lines, and protobuf's and diesel's
-#   code, which a tool writes.
-# - push-str-format: clippy's `format_push_string` finds the same in a loop and out of one, and is
-#   on in Cargo.toml. Its message also says to write `let _ = write!`, which no-discarded-results
-#   refuses.
 ruleDirs:
   - .config/ast-grep/rules
 

@@ -1,8 +1,3 @@
-//! An OTLP/HTTP receiver of the test's own, which the binary exports to: it takes what each
-//! signal's path is sent, as the spec has a receiver take it, gunzips it, decodes it with the
-//! protobuf types of `opentelemetry-proto`, and keeps it, with the request's headers, for the test
-//! to read. So no collector need run where the tests do.
-
 use std::{
     io::Read as _,
     net::SocketAddr,
@@ -30,16 +25,13 @@ use opentelemetry_proto::tonic::{
 };
 use tokio::net::TcpListener;
 
-/// One request that the receiver took.
 #[derive(Clone)]
 pub struct Export {
     pub path: String,
     pub headers: HeaderMap,
-    /// The body, gunzipped, which a secret would be in as it is, as protobuf writes text as UTF-8.
     pub bytes: Vec<u8>,
 }
 
-/// What the receiver has taken, in order.
 #[derive(Clone, Default)]
 struct Taken(Arc<Mutex<Vec<Export>>>);
 
@@ -49,7 +41,6 @@ impl Taken {
     }
 }
 
-/// A receiver on loopback, which serves until the test ends.
 pub struct Collector {
     pub address: SocketAddr,
     taken: Taken,
@@ -69,17 +60,14 @@ impl Collector {
         Self { address, taken }
     }
 
-    /// The endpoint of every signal, under which each has its path.
     pub fn endpoint(&self) -> String {
         format!("http://{}", self.address)
     }
 
-    /// Every request taken so far.
     pub fn exports(&self) -> Vec<Export> {
         self.taken.lock().clone()
     }
 
-    /// The paths of the requests taken so far, each once, in order.
     pub fn paths(&self) -> Vec<String> {
         let mut paths: Vec<String> = Vec::new();
         for export in self.exports() {
@@ -95,7 +83,6 @@ impl Collector {
         exports.map(|export| T::decode(export.bytes.as_slice()).unwrap()).collect()
     }
 
-    /// Each span, with the resource that it came under.
     pub fn spans(&self) -> Vec<(Resource, Span)> {
         let requests = self.decoded::<ExportTraceServiceRequest>("/v1/traces");
         let mut spans = Vec::new();
@@ -108,7 +95,6 @@ impl Collector {
         spans
     }
 
-    /// Each log record, with the resource that it came under.
     pub fn logs(&self) -> Vec<(Resource, LogRecord)> {
         let requests = self.decoded::<ExportLogsServiceRequest>("/v1/logs");
         let mut records = Vec::new();
@@ -122,8 +108,6 @@ impl Collector {
         records
     }
 
-    /// Each metric of each export, with the resource that it came under. Cumulative, so the last
-    /// export of a metric holds all that it counted.
     pub fn metrics(&self) -> Vec<(Resource, Metric)> {
         let requests = self.decoded::<ExportMetricsServiceRequest>("/v1/metrics");
         let mut metrics = Vec::new();
@@ -138,7 +122,6 @@ impl Collector {
     }
 }
 
-/// Takes one export, as a receiver does: protobuf, gzipped, or it is refused.
 async fn take(
     State(taken): State<Taken>,
     uri: axum::http::Uri,
@@ -156,17 +139,14 @@ async fn take(
         return (StatusCode::BAD_REQUEST, protobuf);
     }
     taken.lock().push(Export { path: uri.path().to_owned(), headers, bytes });
-    // Each response message is empty when the whole export was taken, as here.
     (StatusCode::OK, protobuf)
 }
 
-/// The value of `key` among `attributes`, as text, whatever its type.
 pub fn attribute(attributes: &[KeyValue], key: &str) -> Option<String> {
     let found = attributes.iter().find(|attribute| attribute.key == key)?;
     found.value.as_ref().map(text)
 }
 
-/// A value as text: a string as it is, and anything else as Rust writes it.
 pub fn text(value: &AnyValue) -> String {
     match &value.value {
         Some(Value::StringValue(text)) => text.clone(),
@@ -177,19 +157,16 @@ pub fn text(value: &AnyValue) -> String {
     }
 }
 
-/// The text of each of `keys` in `resource`, which every signal's resource must agree on.
 pub fn resource_attributes(resource: &Resource, keys: &[&str]) -> Vec<Option<String>> {
     keys.iter().map(|key| attribute(&resource.attributes, key)).collect()
 }
 
-/// The id as the W3C's `traceparent` writes it, lower case hex.
 pub fn hex(id: &[u8]) -> String {
     const DIGITS: &[u8; 16] = b"0123456789abcdef";
     let digits = id.iter().flat_map(|byte| [byte >> 4, byte & 0xf]);
     digits.map(|digit| char::from(DIGITS[usize::from(digit)])).collect()
 }
 
-/// A log record's body, as text.
 pub fn body(record: &LogRecord) -> String {
     record.body.as_ref().map_or_else(String::new, text)
 }

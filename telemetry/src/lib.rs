@@ -1,16 +1,3 @@
-//! What the process records and where it goes: every `tracing` event as a readable line on stdout,
-//! those that `RUST_LOG` lets through, and, once an OTLP endpoint is named, its spans, its events
-//! as log records and its metrics, over OTLP/HTTP with protobuf, gzipped. And [`Requests`], the one
-//! layer over a server's requests, gRPC's and REST's alike.
-//!
-//! [`init`] takes every setting as an argument and reads no environment, so the process's settings
-//! stay the one reader of it, and returns the [`Telemetry`] to flush at shutdown. Nothing here
-//! names the project, and it depends on no crate of the workspace.
-//!
-//! What a collector that is down, slow or refusing can do to the process is bounded: each signal is
-//! batched in a queue of its own, which drops what doesn't fit, and is exported from a thread of
-//! the SDK's, so no request waits on an export. Each export gives up after [`EXPORT_TIMEOUT`].
-
 mod client;
 mod filter;
 mod requests;
@@ -63,56 +50,33 @@ pub use crate::{
     },
 };
 
-/// How long one export may take, its retries included, before it gives up and its batch is
-/// dropped. Under what a shutdown leaves to flush, so that a slow collector can't hold the exit.
 pub const EXPORT_TIMEOUT: Duration = Duration::from_secs(4);
 
-/// How long spans and log records wait to be exported with others: the spec's defaults.
 const SPAN_DELAY: Duration = Duration::from_secs(5);
 const LOG_DELAY: Duration = Duration::from_secs(1);
 
-/// How often the metrics are exported. Under the minute that is the spec's default, so a graph
-/// over the last minutes has points to draw. Public for a gauge that is recorded as often, so that
-/// each export carries a value of its own.
 pub const METRICS_INTERVAL: Duration = Duration::from_secs(10);
 
-/// What each signal's queue holds at most, and what one export sends at most: the spec's
-/// defaults. Past the queue's bound a span or a record is dropped, and never waited on.
 const QUEUE_MAX: usize = 2048;
 const BATCH_MAX: usize = 512;
 
-/// The target of an event that goes to stdout alone, such as one that says that the export has
-/// failed, which comes after the exporter has shut down and so has nowhere to go.
 pub const STDOUT_ALONE: &str = "telemetry::stdout";
 
-/// The target of a panic's event, which [`log_panic`] asks the subscriber about. The traces layer
-/// leaves it out: it takes every event whether or not its spans go anywhere, so it would say that
-/// a panic is heard when no line is written and nothing is exported.
 const PANIC: &str = "telemetry::panic";
 
-/// The targets of the SDK's own events, and of the crates that its exports run on, which are
-/// never exported, so that an export can't make telemetry to export, and [`STDOUT_ALONE`]. Each is
-/// a prefix, so `opentelemetry` holds `opentelemetry_sdk` and `opentelemetry-otlp`.
 const EXPORTER_TARGETS: [&str; 4] = ["opentelemetry", "hyper", "hyper_util", STDOUT_ALONE];
 
-/// Everything that [`init`] takes.
 #[derive(Debug)]
 pub struct Settings {
-    /// `service.name`, which Loki indexes by and Mimir makes a part of `job`.
     pub service_name: String,
-    /// `service.version`.
     pub service_version: String,
-    /// What reaches stdout. It doesn't gate what is exported.
     pub stdout: Filter,
     pub protocol: Protocol,
-    /// Logs that are off have none.
     pub endpoints: Endpoints,
     pub headers: Headers,
     pub resource: ResourceAttributes,
 }
 
-/// The providers of what is exported, which [`Telemetry::shutdown`] flushes. Spans always have a
-/// provider, so that a request has a trace id on stdout whether its spans are exported or not.
 #[must_use = "dropping it drops what has yet to be exported"]
 pub struct Telemetry {
     traces: SdkTracerProvider,
@@ -120,11 +84,6 @@ pub struct Telemetry {
     metrics: Option<SdkMeterProvider>,
 }
 
-/// Sets the process's subscriber and, for each signal that has an endpoint, its exporter, then the
-/// meter that [`meter`] gives and a panic hook that logs a panic as an error, as [`log_panic`]
-/// says, those two only once nothing is left that can fail. Inside a tokio runtime, which the
-/// exports run on. Fails if there is no runtime, if the process has a subscriber already, or if an
-/// exporter can't be built.
 pub fn init(settings: Settings) -> Result<Telemetry, InitError> {
     let Settings { service_name, service_version, stdout, protocol, endpoints, headers, resource } =
         settings;
@@ -192,8 +151,6 @@ pub fn init(settings: Settings) -> Result<Telemetry, InitError> {
 
     subscriber(stdout, io::stdout, &traces, service_name, logs.as_ref()).try_init()?;
 
-    // What is the process's, once nothing is left that can fail, so that an `init` that fails
-    // leaves none of it behind, such as a meter that exports for good and that nothing shuts down.
     if let Some(provider) = &metrics {
         global::set_meter_provider(provider.clone());
     }
@@ -202,16 +159,11 @@ pub fn init(settings: Settings) -> Result<Telemetry, InitError> {
     Ok(Telemetry { traces, logs, metrics })
 }
 
-/// The meter that a layer such as [`Requests`] records to: the process's, once [`init`] has set
-/// one up for an endpoint, and one that records nothing before then or without one.
 #[must_use]
 pub fn meter() -> Meter {
     global::meter("telemetry")
 }
 
-/// The process's subscriber: lines that `stdout` lets through, written to `writer`, spans in a
-/// trace of `traces`, which exports them where it has an exporter, and log records where `logs`
-/// is some.
 fn subscriber<W>(
     stdout: Filter,
     writer: W,
@@ -229,29 +181,16 @@ where
     let spans = tracing_opentelemetry::layer()
         .with_tracer(traces.tracer(service_name))
         .with_filter(exported().with_target(PANIC, LevelFilter::OFF));
-    // A layer that is `None` says that it takes every event, so where there are no logs, the
-    // layer takes none through its filter, and a panic isn't heard by a layer that isn't there.
     let records = logs.map(OpenTelemetryTracingBridge::new);
     let kept = if records.is_some() { exported() } else { Targets::new() };
     tracing_subscriber::registry().with(stdout).with(spans).with(records.with_filter(kept))
 }
 
-/// What is exported, whatever `RUST_LOG` says, so that an error whose target it leaves out still
-/// is: `info` and above, and nothing of the exporter's own.
 fn exported() -> Targets {
     let off = EXPORTER_TARGETS.map(|target| (target, LevelFilter::OFF));
     Targets::new().with_default(LevelFilter::INFO).with_targets(off)
 }
 
-/// A panic as an error, with where it was, and the backtrace that `backtrace` takes where
-/// `RUST_BACKTRACE` asks for one, through the subscriber, so it reaches stdout and the log, where
-/// Rust's own hook would write it to stderr.
-///
-/// Where no line is written and no record exported, `unheard`, such as Rust's own hook, has it,
-/// so that no panic goes unsaid: in the subscriber itself, whose events `tracing` gives to none
-/// while one is in it, or where `RUST_LOG` leaves it out of stdout and logs aren't exported. Not
-/// as a span's event, which the traces layer leaves out, as [`PANIC`] says. `unheard` takes its
-/// own backtrace.
 fn log_panic(
     info: &PanicHookInfo<'_>,
     backtrace: fn() -> Backtrace,
@@ -276,8 +215,6 @@ fn log_panic(
     }
 }
 
-/// The text of a panic: that of `panic!` with no arguments, the `String` of one with some, or a
-/// stand-in for a payload that isn't text.
 fn panic_message<'info>(info: &'info PanicHookInfo<'_>) -> &'info str {
     let payload = info.payload();
     payload
@@ -287,8 +224,6 @@ fn panic_message<'info>(info: &'info PanicHookInfo<'_>) -> &'info str {
         .unwrap_or("a panic with no message")
 }
 
-/// What each signal's exporter is built with: the one client, which puts the headers on each
-/// request.
 struct Exporter {
     client: Arc<dyn HttpClient>,
 }
@@ -306,7 +241,6 @@ impl Exporter {
         built.map_err(|error| InitError::Exporter("logs", error))
     }
 
-    /// Cumulative, as Mimir takes it.
     fn metrics(&self, endpoint: &Endpoint) -> Result<MetricExporter, InitError> {
         let builder =
             MetricExporter::builder().with_http().with_temporality(Temporality::Cumulative);
@@ -314,10 +248,6 @@ impl Exporter {
         built.map_err(|error| InitError::Exporter("metrics", error))
     }
 
-    /// Every part of the exporter's config written out, as the builder reads the process
-    /// environment for each that isn't: the protocol, the URL as it is, the timeout, gzip, and the
-    /// client. Not the headers: the builder lays those of the process environment over any that it
-    /// is given, so the client puts them on each request, after anything that the builder added.
     fn configure<B: WithExportConfig + WithHttpConfig>(
         &self,
         builder: B,
@@ -332,14 +262,10 @@ impl Exporter {
     }
 }
 
-/// Why [`init`] failed.
 #[derive(Debug)]
 pub enum InitError {
-    /// It was called outside a tokio runtime, which the exports need.
     NoRuntime,
-    /// The process has a subscriber already.
     Subscriber(TryInitError),
-    /// The exporter of a signal couldn't be built.
     Exporter(&'static str, ExporterBuildError),
 }
 
@@ -362,10 +288,6 @@ impl From<TryInitError> for InitError {
 }
 
 impl Telemetry {
-    /// Exports what is left of each signal and shuts its exporter down, all at once, and gives up
-    /// on those that haven't finished `within` of the call. Blocks, as the SDK's shutdown does, so
-    /// a caller on a runtime runs it off the async workers, which the exports run on. Spans and log
-    /// records made after it are dropped.
     pub fn shutdown(self, within: Duration) -> Result<(), ShutdownError> {
         let deadline = Instant::now() + within;
         let (done, finished) = mpsc::channel();
@@ -374,7 +296,6 @@ impl Telemetry {
         let mut started = 0_usize;
 
         let Self { traces, logs, metrics } = self;
-        // A signal whose thread can't start is a failure of its own, and the others still go.
         let mut start =
             |signal: &'static str, shutdown: Box<dyn FnOnce() -> OTelSdkResult + Send>| {
                 started += 1;
@@ -382,9 +303,7 @@ impl Telemetry {
                 let spawned = thread::Builder::new()
                     .name(format!("telemetry-shutdown-{signal}"))
                     .spawn(move || {
-                        // The receiver may have given up already.
-                        // ast-grep-ignore: no-discarded-results
-                        let _late = done.send((signal, shutdown()));
+                        drop(done.send((signal, shutdown())));
                     });
                 match spawned {
                     Ok(_detached) => pending.push(signal),
@@ -399,10 +318,8 @@ impl Telemetry {
             start("metrics", Box::new(move || metrics.shutdown_with_timeout(within)));
         }
         drop(done);
-        // The traces always, then the logs and the metrics where each has a provider.
         assert!((1..=3).contains(&started), "{started} signals");
 
-        // Each turn takes one signal off, or every one that is left, so it turns 3 times at most.
         while !pending.is_empty() {
             let left = deadline.saturating_duration_since(Instant::now());
             match finished.recv_timeout(left) {
@@ -414,7 +331,6 @@ impl Telemetry {
                         failures.push((signal, error.to_string()));
                     }
                 },
-                // Every thread that is left has ended and sent nothing, as one that panics does.
                 Err(RecvTimeoutError::Disconnected) => {
                     let ended = pending.drain(..).map(|signal| (signal, "ended with no result"));
                     failures.extend(ended.map(|(signal, why)| (signal, why.to_owned())));
@@ -432,7 +348,6 @@ impl Telemetry {
 
 type OTelSdkResult = Result<(), OTelSdkError>;
 
-/// The signals whose shutdown failed, and why.
 #[derive(Debug)]
 pub struct ShutdownError(Vec<(&'static str, String)>);
 
@@ -502,7 +417,6 @@ mod tests {
         }
     }
 
-    /// What the events of a test come to, as the lines that the process would write.
     #[derive(Clone, Default)]
     struct Lines(Arc<Mutex<Vec<u8>>>);
 
@@ -525,10 +439,6 @@ mod tests {
         }
     }
 
-    /// Runs `body` with [`log_panic`] as the hook, which takes each backtrace from `backtrace`,
-    /// and gives the message of each panic of this thread that reached Rust's own hook instead.
-    /// The hook is the process's, so one test at a time sets it, and a panic of another thread,
-    /// such as another test's, is left out.
     fn with_hook(backtrace: fn() -> Backtrace, body: impl FnOnce()) -> Vec<String> {
         static HOOK: Mutex<()> = Mutex::new(());
         let _one_at_a_time = HOOK.lock().unwrap_or_else(PoisonError::into_inner);
@@ -550,7 +460,6 @@ mod tests {
         unheard.lock().unwrap().clone()
     }
 
-    /// A subscriber that writes what it is given to `lines`, at `info` and up.
     fn writing_to(lines: &Lines) -> impl tracing::Subscriber + Send + Sync {
         tracing_subscriber::fmt()
             .with_ansi(false)
@@ -559,9 +468,6 @@ mod tests {
             .finish()
     }
 
-    /// Each kind of payload: the text of `panic!` with no arguments, the `String` of one with
-    /// some, and a value that isn't text, which has no message to give. Then the backtrace, where
-    /// one is captured.
     #[test]
     fn a_panic_is_an_error_with_its_location() {
         let lines = Lines::default();
@@ -603,7 +509,6 @@ mod tests {
         assert!(text.contains(" exception.stacktrace="), "{text}");
     }
 
-    /// A writer that panics, as a subscriber's own code can.
     struct Panicking;
 
     impl io::Write for Panicking {
@@ -616,9 +521,6 @@ mod tests {
         }
     }
 
-    /// A panic that no layer would take goes to Rust's own hook, so that it is said somewhere:
-    /// with no subscriber, with one that leaves the panic's target out, and in the subscriber
-    /// itself, here in its writer, while `tracing` gives what the hook logs to none.
     #[test]
     fn a_panic_that_no_layer_takes_goes_to_rusts_own_hook() {
         let lines = Lines::default();
@@ -647,10 +549,6 @@ mod tests {
         assert!(lines.0.lock().unwrap().is_empty());
     }
 
-    /// The process's subscriber, whose traces layer takes every event whatever becomes of its
-    /// spans, and whose logs' layer is there with no logs: a panic that `RUST_LOG` leaves out of
-    /// stdout, with no logs exported, goes to Rust's own hook, inside a span or not. One that
-    /// stdout lets through is a line there.
     #[test]
     fn a_panic_that_the_process_neither_writes_nor_exports_goes_to_rusts_own_hook() {
         let traces = SdkTracerProvider::builder().build();
@@ -696,8 +594,6 @@ mod tests {
         }
     }
 
-    /// Inside a runtime, which the exports run on, and once, as the process has one subscriber. Its
-    /// exporters are built whether a receiver is there or not, as none is reached before an export.
     #[test]
     fn init_takes_a_runtime_and_happens_once() {
         let nowhere: Endpoint = "http://127.0.0.1:1".parse().unwrap();
@@ -717,12 +613,9 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(3), "{:?}", started.elapsed());
     }
 
-    /// An exporter of spans that does what it is told with each batch.
     #[derive(Debug)]
     enum Exporter {
-        /// Takes longer than any test waits, as a collector that never answers would.
         Stuck,
-        /// Fails, as a collector that refuses the export would.
         Refusing,
     }
 
@@ -739,7 +632,6 @@ mod tests {
         }
     }
 
-    /// Spans exported by `exporter`, in batches, with one waiting.
     fn traces_with_one_span(exporter: Exporter) -> SdkTracerProvider {
         let provider = SdkTracerProvider::builder()
             .with_span_processor(BatchSpanProcessor::builder(exporter).build())
@@ -748,7 +640,6 @@ mod tests {
         provider
     }
 
-    /// Each signal shuts down well, at once, as do the spans alone, which every process has.
     #[test]
     fn a_shutdown_that_goes_well_is_ok() {
         let traces = SdkTracerProvider::builder()
@@ -772,8 +663,6 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(2), "{:?}", started.elapsed());
     }
 
-    /// A signal whose export hangs is given up on at the deadline, and one that can't shut down
-    /// says why, each by its signal.
     #[test]
     fn a_shutdown_gives_up_at_its_deadline_and_names_what_failed() {
         let telemetry =
@@ -783,8 +672,6 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(2), "{:?}", started.elapsed());
         assert!(error.to_string().starts_with("traces: "), "{error}");
 
-        // The SDK's shutdown is `Ok` where the export failed, which it logs, and an error where
-        // it can't shut down, as a provider that has shut down already can't.
         let logs = SdkLoggerProvider::builder()
             .with_simple_exporter(InMemoryLogExporter::default())
             .build();

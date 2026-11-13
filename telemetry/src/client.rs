@@ -1,13 +1,3 @@
-//! The exporter's HTTP client: hyper's, run on the process's runtime.
-//!
-//! The SDK exports each batch from a thread of its own, which runs no runtime, and hyper's client
-//! needs one, to drive its connections and its timeout. So each request is spawned onto the
-//! process's, and the thread waits for it.
-//!
-//! It puts the headers on each request itself, last, as the exporter's builder lays those of the
-//! process environment over any that it is given, and would turn each back into text that is no
-//! longer marked sensitive. So what goes is what the settings parsed.
-
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -17,8 +7,6 @@ use tokio::runtime::Handle;
 
 use crate::Headers;
 
-/// Sends each export request on `runtime`, with `headers`, and gives up on one after `timeout`, its
-/// response's body included.
 #[derive(Debug)]
 pub(crate) struct OnRuntime {
     runtime: Handle,
@@ -34,8 +22,6 @@ impl OnRuntime {
 
 #[async_trait]
 impl HttpClient for OnRuntime {
-    /// With telemetry suppressed, as the SDK's thread has it, so that nothing that the request does
-    /// records a span or a log, which would be exported in turn.
     async fn send_bytes(&self, mut request: Request<Bytes>) -> Result<Response<Bytes>, HttpError> {
         for (name, value) in self.headers.iter() {
             request.headers_mut().insert(name.clone(), value.clone());
@@ -60,9 +46,6 @@ mod tests {
 
     use super::OnRuntime;
 
-    /// From a thread of its own, on a runtime with no drivers, where hyper's client couldn't run,
-    /// as the SDK's threads have none: the request runs on the process's runtime, and its response
-    /// is the server's. The headers of the settings go on it, in place of any of the same name.
     #[test]
     fn a_request_runs_on_the_runtime_and_gives_the_servers_response() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();

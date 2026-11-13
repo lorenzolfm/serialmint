@@ -1,6 +1,3 @@
-//! What `queries::key_checks` holds on its own: no row until one is created, the row as it was
-//! written, and a second one refused by the primary key.
-
 use std::{num::NonZeroUsize, time::Duration};
 
 use database::{
@@ -11,7 +8,6 @@ use database::{
 use diesel::result::{DatabaseErrorKind, Error as DieselError};
 use seal::{Ciphertext, Regular, Seal, Sensitive};
 
-/// Far more than any test here waits for a connection.
 const CONNECTION_WAIT_MAX: WaitTimeout = WaitTimeout::new(Duration::from_secs(10)).unwrap();
 
 async fn setup() -> Result<(database::testing::TestDatabase, Database), database::BuildError> {
@@ -20,7 +16,6 @@ async fn setup() -> Result<(database::testing::TestDatabase, Database), database
     Ok((test_database, database))
 }
 
-/// What each class seals, and the tag, under the testing keys, written to the row.
 async fn create(
     database: &Database,
     value: &[u8],

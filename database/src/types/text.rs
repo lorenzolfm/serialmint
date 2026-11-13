@@ -1,5 +1,3 @@
-//! Text that the store limits.
-
 use std::{fmt, ops::Deref};
 
 use diesel::{
@@ -12,32 +10,6 @@ use diesel::{
 
 use crate::schema::sql_types;
 
-/// Text with at least one character and no NUL, the `non_empty_text` domain. Postgres can't store a
-/// NUL in text, and a protobuf string can hold one.
-///
-/// The column takes this and no raw text:
-///
-/// ```compile_fail,E0277
-/// use database::{prelude::*, schema::samples};
-///
-/// let _ = samples::non_empty_text.eq("raw");
-/// ```
-///
-/// where this compiles, so the error above is about the value and not something else in the
-/// example:
-///
-/// ```
-/// use database::{prelude::*, schema::samples, types::NonEmptyText};
-///
-/// let text = NonEmptyText::try_from("typed".to_owned()).unwrap();
-/// let _ = samples::non_empty_text.eq(text);
-/// ```
-///
-/// [`TryFrom`] is the only way to one, as the field is private:
-///
-/// ```compile_fail,E0423
-/// let _ = database::types::NonEmptyText(String::new());
-/// ```
 #[derive(Debug, Clone, PartialEq, AsExpression, FromSqlRow)]
 #[diesel(sql_type = sql_types::NonEmptyText)]
 pub struct NonEmptyText(String);
@@ -57,7 +29,6 @@ impl NonEmptyText {
     }
 }
 
-/// Why a text isn't a [`NonEmptyText`].
 #[derive(Debug, PartialEq)]
 pub enum NonEmptyTextError {
     Empty,
@@ -95,7 +66,6 @@ impl ToSql<sql_types::NonEmptyText, Pg> for NonEmptyText {
     }
 }
 
-/// A row that breaks the rule fails to decode, and is never a `NonEmptyText` that holds it.
 impl FromSql<sql_types::NonEmptyText, Pg> for NonEmptyText {
     fn from_sql(bytes: PgValue<'_>) -> deserialize::Result<Self> {
         let text: String = FromSql::<Text, Pg>::from_sql(bytes)?;

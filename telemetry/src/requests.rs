@@ -1,14 +1,3 @@
-//! [`Requests`], the one layer over both servers: a server span for each request, in the trace that
-//! its `traceparent` names, a line on stdout and a log record once it is done, and its duration.
-//!
-//! Each is named and given attributes by the OpenTelemetry semantic conventions, HTTP's for REST
-//! and RPC's for gRPC, with two exceptions. No raw path or query is recorded anywhere, not even the
-//! `url.path` that a span should carry, nor the `rpc.method_original` of a method that the server
-//! doesn't know: a path can hold an id, a query personal data, and an unknown one is whatever a
-//! probe sent. A route that matched is recorded by its template, as `/samples/{public_id}`, and
-//! a request that matched none, or a method that the server doesn't know, by the constant that the
-//! conventions give, so a client can't make a series of its own. Never a header's value or a body.
-
 use std::{
     borrow::Cow,
     collections::BTreeSet,
@@ -33,10 +22,8 @@ use tower::{Layer, Service};
 use tracing::{Span, field::Empty};
 use tracing_opentelemetry::OpenTelemetrySpanExt as _;
 
-/// The header, or the trailer, that gRPC sends a response's status in.
 const GRPC_STATUS: &str = "grpc-status";
 
-/// gRPC's status codes by name, each at its number, as the protocol names them.
 const GRPC_CODES: [&str; 17] = [
     "OK",
     "CANCELLED",
@@ -57,17 +44,12 @@ const GRPC_CODES: [&str; 17] = [
     "UNAUTHENTICATED",
 ];
 
-/// A status code that gRPC names, one of [`GRPC_CODES`] by its number, as `grpc-status` sends it.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct GrpcCode(u8);
 
 impl GrpcCode {
-    /// `UNKNOWN`, which a client reads a code that gRPC doesn't name as, as tonic's does.
     const UNKNOWN: Self = Self(2);
 
-    /// The code that `value` gives, which is [`GrpcCode::UNKNOWN`] for one that gRPC doesn't name,
-    /// as that is what the client gets. So the status is one of 17, whatever the server sent. A
-    /// code is its number in digits alone, with no sign and no leading zero, as tonic reads it.
     fn of(value: &HeaderValue) -> Self {
         let digits = value.as_bytes();
         let canonical = digits.iter().all(u8::is_ascii_digit)
@@ -82,15 +64,11 @@ impl GrpcCode {
         name
     }
 
-    /// Whether the conventions call it a server's error: `UNKNOWN`, `DEADLINE_EXCEEDED`,
-    /// `UNIMPLEMENTED`, `INTERNAL`, `UNAVAILABLE` and `DATA_LOSS`. The rest are the client's to
-    /// fix, or no error at all.
     const fn is_server_error(self) -> bool {
         matches!(self.0, 2 | 4 | 12 | 13 | 14 | 15)
     }
 }
 
-/// The methods that the HTTP conventions name. Any other is [`OTHER`].
 const HTTP_METHODS: [Method; 9] = [
     Method::CONNECT,
     Method::DELETE,
@@ -103,22 +81,13 @@ const HTTP_METHODS: [Method; 9] = [
     Method::TRACE,
 ];
 
-/// The conventions' constant for a method that the server doesn't know.
 const OTHER: &str = "_OTHER";
 
-/// The buckets, in seconds, that the conventions advise for both durations. Explicit, as Mimir
-/// refuses an exponential histogram unless native histograms are on.
 const DURATION_BUCKETS: [f64; 14] =
     [0.005, 0.01, 0.025, 0.05, 0.075, 0.1, 0.25, 0.5, 0.75, 1.0, 2.5, 5.0, 7.5, 10.0];
 
-/// The template of the route that a request matched, from what the router put in its extensions,
-/// or `None` where it matched none.
 pub type RouteOf = for<'a> fn(&'a Extensions) -> Option<&'a str>;
 
-/// The layer: one span, line, log record and data point for each request of the service under it,
-/// once the request is done with. That is when the last frame of its response's body is read, or
-/// when what is left of it is dropped, as when the client goes before it is answered. So each
-/// request is recorded once, whatever becomes of it, and its duration runs to then.
 #[derive(Clone)]
 pub struct Requests {
     protocol: Protocol,
@@ -126,8 +95,6 @@ pub struct Requests {
 }
 
 impl Requests {
-    /// For a gRPC server whose methods are `methods`, each as `package.Service/Method`. A request
-    /// for any other is [`OTHER`]. `rpc.server.call.duration` goes to `meter`.
     pub fn grpc(meter: &Meter, methods: impl IntoIterator<Item = String>) -> Self {
         let duration = meter
             .f64_histogram("rpc.server.call.duration")
@@ -139,8 +106,6 @@ impl Requests {
         Self { protocol: Protocol::Grpc { methods }, duration }
     }
 
-    /// For an HTTP server whose router `route_of` reads the matched route from.
-    /// `http.server.request.duration` goes to `meter`.
     pub fn http(meter: &Meter, route_of: RouteOf) -> Self {
         let duration = meter
             .f64_histogram("http.server.request.duration")
@@ -152,7 +117,6 @@ impl Requests {
     }
 }
 
-/// Which server a [`Requests`] is over, which says what its requests record.
 #[derive(Clone)]
 enum Protocol {
     Grpc { methods: Arc<BTreeSet<String>> },
@@ -167,7 +131,6 @@ impl<S> Layer<S> for Requests {
     }
 }
 
-/// The service under [`Requests`], which records each request that it passes on.
 #[derive(Clone)]
 pub struct Traced<S> {
     inner: S,
@@ -195,8 +158,6 @@ where
 }
 
 pin_project! {
-    /// The response of a [`Traced`] service, polled in the request's span, which holds the
-    /// request's record until the response is made.
     pub struct TracedFuture<F> {
         #[pin]
         inner: F,
@@ -216,8 +177,6 @@ where
         let entered = this.span.enter();
         let response = ready!(this.inner.poll(context));
         drop(entered);
-        // Taken, so that the body holds it and records it at its end, and an error, which is no
-        // answer, drops it here, which records it with no status.
         #[expect(clippy::expect_used, reason = "a future is polled no more once it is ready")]
         let mut record = this.record.take().expect("a request's response is made once");
         let response = response?;
@@ -228,8 +187,6 @@ where
 }
 
 pin_project! {
-    /// A response's body under [`Requests`], polled in the request's span, which reads gRPC's
-    /// status from its trailers, and records the request at its end.
     pub struct TracedBody<B> {
         #[pin]
         inner: B,
@@ -255,8 +212,6 @@ impl<B: Body> Body for TracedBody<B> {
                     record.trailers(trailers);
                 }
             },
-            // The end, or a failure that ends it, so the request is done with, and is recorded now
-            // and not when the server gets round to dropping the body.
             Poll::Ready(None | Some(Err(_))) => drop(this.record.take()),
             Poll::Pending => {},
         }
@@ -272,32 +227,17 @@ impl<B: Body> Body for TracedBody<B> {
     }
 }
 
-/// What a request records, gathered as it goes, and recorded as it is dropped.
 struct Record {
     span: Span,
-    /// When the service was asked, which the duration runs from.
     started: Instant,
-    /// The trace that the span is in, or `None` where there is no OpenTelemetry layer to give
-    /// it one.
     trace_id: Option<TraceId>,
     duration: Histogram<f64>,
     seen: Seen,
 }
 
-/// What each protocol records, each only its own.
 enum Seen {
-    Grpc {
-        /// `package.Service/Method`, or [`OTHER`].
-        method: Cow<'static, str>,
-        /// The code that `grpc-status` gives, once there is one.
-        status: Option<GrpcCode>,
-    },
-    Http {
-        /// One of [`HTTP_METHODS`], or [`OTHER`].
-        method: &'static str,
-        route: Option<String>,
-        status: Option<StatusCode>,
-    },
+    Grpc { method: Cow<'static, str>, status: Option<GrpcCode> },
+    Http { method: &'static str, route: Option<String>, status: Option<StatusCode> },
 }
 
 impl Record {
@@ -327,7 +267,6 @@ impl Record {
                     .find(|known| *known == request.method())
                     .map_or(OTHER, Method::as_str);
                 let route = route_of(request.extensions()).map(str::to_owned);
-                // `{method} {route}`, and the conventions' `HTTP` for a method they don't name.
                 let named = if method == OTHER { "HTTP" } else { method };
                 let name = route
                     .as_ref()
@@ -348,10 +287,7 @@ impl Record {
         };
 
         let parent = TraceContextPropagator::new().extract(&HeaderExtractor(request.headers()));
-        // An error is a subscriber with no OpenTelemetry layer, which has no trace to put the span
-        // in.
-        // ast-grep-ignore: no-discarded-results
-        let _no_trace = span.set_parent(parent);
+        drop(span.set_parent(parent));
         let context = span.context();
         let span_context = context.span().span_context().clone();
         let trace_id = span_context.is_valid().then(|| span_context.trace_id());
@@ -359,8 +295,6 @@ impl Record {
         Self { span, started: Instant::now(), trace_id, duration: requests.duration.clone(), seen }
     }
 
-    /// The response's status and headers, once it is made, which is before anything else is
-    /// seen of it.
     fn head(&mut self, code: StatusCode, headers: &HeaderMap) {
         match &mut self.seen {
             Seen::Grpc { status, .. } => {
@@ -376,8 +310,6 @@ impl Record {
         }
     }
 
-    /// The trailers, which end a gRPC response that has a body. gRPC sends its status once: in
-    /// the trailers, or in the head of a response that has no body, which is all that it sends.
     fn trailers(&mut self, trailers: &HeaderMap) {
         if let (Seen::Grpc { status, .. }, Some(trailer)) =
             (&mut self.seen, trailers.get(GRPC_STATUS))
@@ -387,8 +319,6 @@ impl Record {
         }
     }
 
-    /// The span's status and the histogram's data point, as the conventions name them, and the
-    /// line, which goes to stdout and to the log.
     fn finish(&self, took: Duration) {
         let span = &self.span;
         let trace_id = self.trace_id.map(tracing::field::display);
@@ -418,8 +348,6 @@ impl Record {
                 let code = status.map(|status| status.as_u16());
                 let error =
                     status.filter(StatusCode::is_server_error).map(|status| status.as_u16());
-                // As an `i64`, which the conventions' attribute is, and which
-                // `tracing-opentelemetry` writes a `u64` as text.
                 if let Some(code) = code {
                     span.record("http.response.status_code", i64::from(code));
                 }
@@ -451,7 +379,6 @@ impl Record {
 impl Drop for Record {
     fn drop(&mut self) {
         let took = self.started.elapsed();
-        // In the span, so that the line and the log record carry its trace.
         self.span.in_scope(|| self.finish(took));
     }
 }
@@ -491,13 +418,10 @@ mod tests {
 
     use super::{DURATION_BUCKETS, GRPC_CODES, GRPC_STATUS, GrpcCode, Requests, RouteOf};
 
-    /// What the events of a test come to, as the lines that the process would write.
     #[derive(Clone, Default)]
     struct Lines(Arc<Mutex<Vec<u8>>>);
 
     impl Lines {
-        /// Each line so far, cut at its duration, which differs from run to run, once it is seen
-        /// to be there, and with the trace id after it, if any.
         fn read(&self) -> Vec<String> {
             let bytes = self.0.lock().unwrap().clone();
             let text = String::from_utf8(bytes).unwrap();
@@ -530,10 +454,8 @@ mod tests {
         }
     }
 
-    /// What a test's requests recorded.
     struct Recorded {
         lines: Lines,
-        /// Held, as its shutdown, when it is dropped, would empty the exporter.
         _traces: SdkTracerProvider,
         spans: InMemorySpanExporter,
         metrics: InMemoryMetricExporter,
@@ -545,8 +467,6 @@ mod tests {
             self.spans.get_finished_spans().unwrap()
         }
 
-        /// Each data point of the duration histogram, by its attributes as `key=value` text, with
-        /// its count, checked to have the conventions' buckets.
         fn points(&self) -> Vec<(Vec<String>, u64)> {
             self.meters.force_flush().unwrap();
             let exported = self.metrics.get_finished_metrics().unwrap();
@@ -573,9 +493,6 @@ mod tests {
         }
     }
 
-    /// `test` with a subscriber of its thread that writes lines to `Lines`, as `init` writes them
-    /// but for the time, and with spans that `with_opentelemetry` says whether to record, and the
-    /// metrics of the `Meter` that it is given.
     fn recording(
         with_opentelemetry: bool,
         test: impl AsyncFnOnce(&opentelemetry::metrics::Meter),
@@ -589,7 +506,6 @@ mod tests {
             .build();
         let meter = meters.meter("test");
 
-        // This crate's events, and not the SDK's own.
         let events_layer = tracing_subscriber::fmt::layer()
             .with_ansi(false)
             .without_time()
@@ -605,11 +521,9 @@ mod tests {
         Recorded { lines, _traces: traces, spans, metrics, meters }
     }
 
-    /// A body of these frames, one at a time.
     struct Frames(VecDeque<Frame<&'static [u8]>>);
 
     impl Frames {
-        /// Data, then `trailers` if there are any.
         fn new(trailers: Option<HeaderMap>) -> Self {
             let data = Frame::data(&b"body"[..]);
             Self(VecDeque::from_iter(
@@ -629,7 +543,6 @@ mod tests {
             Poll::Ready(self.get_mut().0.pop_front().map(Ok))
         }
 
-        /// Whether a test's body says that it ended, which the layer's body passes on.
         fn is_end_stream(&self) -> bool {
             self.0.is_empty()
         }
@@ -639,7 +552,6 @@ mod tests {
         }
     }
 
-    /// Reads `body` to its end, without dropping it.
     async fn drain(body: &mut (impl Body<Error = Infallible> + Unpin)) {
         while let Some(frame) =
             future::poll_fn(|context| Pin::new(&mut *body).poll_frame(context)).await
@@ -648,12 +560,10 @@ mod tests {
         }
     }
 
-    /// `grpc-status: code`, as headers or trailers.
     fn grpc_status(code: &'static str) -> HeaderMap {
         HeaderMap::from_iter([(GRPC_STATUS.parse().unwrap(), HeaderValue::from_static(code))])
     }
 
-    /// The route that a test's router matched, which it puts in the extensions as axum does.
     #[derive(Clone)]
     struct Matched(&'static str);
 
@@ -679,10 +589,6 @@ mod tests {
     const TRACE: &str = "4bf92f3577b34da6a3ce929d0e0e4736";
     const PARENT: &str = "00f067aa0ba902b7";
 
-    /// A request in the trace that its `traceparent` names, which matched a route: a server span
-    /// named by its route, a child of the parent, a line once its body ends, and not again when the
-    /// body is dropped, with its trace id, and a data point by its route. Neither the path nor the
-    /// query nor a header's value is in any of them.
     #[test]
     fn an_http_request_is_a_span_a_line_and_a_point_once_its_body_ends() {
         let recorded = recording(true, async |meter| {
@@ -737,9 +643,6 @@ mod tests {
         assert_eq!(recorded.points(), [(point, 1)]);
     }
 
-    /// A 5xx is the server's error, and a 4xx isn't. A method that the conventions don't name is
-    /// `_OTHER`, and a request that matched no route has none: in its name, its attributes or its
-    /// point, so a probe's path can't make a series of its own.
     #[test]
     fn an_http_error_an_unknown_method_and_no_route_are_their_constants() {
         let recorded = recording(true, async |meter| {
@@ -793,10 +696,6 @@ mod tests {
         assert_eq!(points, expected);
     }
 
-    /// The status from the trailers, as a response with a body sends it, or from the headers, as
-    /// one with none does. A code that gRPC doesn't name is `UNKNOWN`, as a client reads it, so
-    /// what a server sends can't make a series of its own. The conventions' server errors mark
-    /// the span, and the client's don't. A method that the server doesn't know is `_OTHER`.
     #[test]
     fn a_grpc_request_is_recorded_by_its_method_and_the_status_that_ends_it() {
         const METHOD: &str = "scaffold.v1.SamplesService/GetSample";
@@ -868,7 +767,6 @@ mod tests {
             named(METHOD, "OK", None),
             named(METHOD, "NOT_FOUND", None),
             named(METHOD, "UNAVAILABLE", Some("UNAVAILABLE")),
-            // Both of the codes that gRPC doesn't name, in one series.
             (named(METHOD, "UNKNOWN", Some("UNKNOWN")).0, 2),
             named("_OTHER", "UNIMPLEMENTED", Some("UNIMPLEMENTED")),
         ];
@@ -876,7 +774,6 @@ mod tests {
         assert_eq!(points, expected);
     }
 
-    /// Each code by its number, the server's errors by name, and anything else `UNKNOWN`.
     #[test]
     fn a_grpc_code_is_one_that_grpc_names() {
         let server_errors = [
@@ -898,9 +795,6 @@ mod tests {
         }
     }
 
-    /// A request dropped before its answer, as when the client goes, is recorded as it is dropped,
-    /// with no status. One whose body is dropped before its trailers has its status as far as it
-    /// got, which for gRPC is none.
     #[test]
     fn a_request_that_ends_before_its_answer_has_no_status() {
         let recorded = recording(true, async |meter| {
@@ -946,8 +840,6 @@ mod tests {
         assert_eq!(points, expected);
     }
 
-    /// With no OpenTelemetry layer, as in a process with none, there is no trace, and the line says
-    /// none.
     #[test]
     fn with_no_opentelemetry_layer_a_line_has_no_trace_id() {
         let recorded = recording(false, async |meter| {
@@ -963,7 +855,6 @@ mod tests {
         assert_eq!(recorded.spans().len(), 0);
     }
 
-    /// A service that is never ready, as one at its limit isn't.
     struct Busy;
 
     impl tower::Service<Request<()>> for Busy {
@@ -980,8 +871,6 @@ mod tests {
         }
     }
 
-    /// The layer is ready when the service under it is, so that a server's back-pressure passes
-    /// through it.
     #[test]
     fn the_layer_is_ready_when_the_service_is() {
         recording(true, async |meter| {
@@ -991,8 +880,6 @@ mod tests {
         });
     }
 
-    /// The body says what the server's says of its end and its size, so that hyper writes it as it
-    /// would the server's.
     #[test]
     fn the_body_is_the_servers_as_to_its_end_and_size() {
         recording(true, async |meter| {

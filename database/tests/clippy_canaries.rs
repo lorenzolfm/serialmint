@@ -1,15 +1,3 @@
-//! Each entry in `clippy.toml`, broken once under an `#[expect]` of its own. An entry that clippy
-//! can't resolve turns its lint off: it only warns of one that names nothing or an item of another
-//! kind, and says nothing of one whose crate it hasn't loaded. Here that entry's `#[expect]` goes
-//! unfulfilled, which `-D warnings` makes an error, whatever clippy said or didn't. One `#[expect]`
-//! for each entry, as one over two would be fulfilled by either.
-//!
-//! A crate of its own, as clippy reports `diesel::AsChangeset` of the `#[allow]` that the derive
-//! writes into its impl, and at the root of the crate, which is the only place an `#[expect]` of
-//! that reaches. Here the root holds the canaries alone, so that `#[expect]` hides no real use.
-//!
-//! `cfg(clippy)` is on under clippy alone, so this is linted, and built as a test with none in it.
-
 #![cfg(clippy)]
 #![expect(dead_code, reason = "linted, never called")]
 #![expect(clippy::disallowed_macros, reason = "the canary of diesel::AsChangeset")]
@@ -38,7 +26,6 @@ struct New {
     body: String,
 }
 
-// Its `#[expect]` is at the root, as the crate's doc says.
 #[derive(diesel::AsChangeset)]
 #[diesel(table_name = canaries)]
 struct Changes {
@@ -90,15 +77,10 @@ fn uuid_timestamp_now() -> uuid::Timestamp {
     uuid::Timestamp::now(uuid::NoContext)
 }
 
-// `time::OffsetDateTime::now_local` has none: it is behind `time`'s `local-offset`, which no crate
-// turns on, so there is nothing here to call. `clippy.toml` says how to check its entry by hand.
-
 #[expect(clippy::disallowed_methods, reason = "the canary of diesel::dsl::sql")]
 fn sql() -> diesel::expression::SqlLiteral<diesel::sql_types::Integer> {
     diesel::dsl::sql("1")
 }
-
-// diesel-async's `RunQueryDsl`, on the connection that `database` runs on.
 
 #[expect(clippy::disallowed_methods, reason = "the canary of diesel_async::RunQueryDsl::execute")]
 async fn async_execute(
@@ -156,9 +138,6 @@ async fn async_first(connection: &mut diesel_async::AsyncPgConnection) -> diesel
     let query = diesel::QueryDsl::select(canaries::table, canaries::id);
     diesel_async::RunQueryDsl::first(query, connection).await
 }
-
-// diesel's own `RunQueryDsl`, over any connection to Postgres, as `database` builds none of
-// diesel's.
 
 #[expect(clippy::disallowed_methods, reason = "the canary of diesel::RunQueryDsl::execute")]
 fn execute<C>(connection: &mut C) -> diesel::QueryResult<usize>
@@ -235,9 +214,6 @@ fn env_vars() -> std::env::Vars {
 fn env_vars_os() -> std::env::VarsOs {
     std::env::vars_os()
 }
-
-// Not entries of `clippy.toml` but lints of `Cargo.toml`'s, which a lower priority or an `allow`
-// beside them would turn off with no word. Every crate of the workspace takes them, this one too.
 
 #[expect(clippy::print_stdout, reason = "the canary of print_stdout")]
 fn print_stdout() {

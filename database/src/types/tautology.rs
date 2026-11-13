@@ -1,5 +1,3 @@
-//! The boolean that is only ever true.
-
 use std::{fmt, ops::Deref};
 
 use diesel::{
@@ -12,24 +10,10 @@ use diesel::{
 
 use crate::schema::sql_types;
 
-/// `true`, the `tautology` domain, and nothing else. A table whose primary key is one holds one row
-/// at most, such as a table of settings.
-///
-/// It has one value, so it holds nothing, and anyone can name it: there is no `false` to keep out.
-/// [`TryFrom`] is for a value that comes as a `bool`, such as from the wire.
-///
-/// The column takes this and no raw `bool`:
-///
-/// ```compile_fail,E0277
-/// use database::{prelude::*, schema::samples};
-///
-/// let _ = samples::tautology.eq(true);
-/// ```
 #[derive(Debug, Clone, Copy, PartialEq, AsExpression, FromSqlRow)]
 #[diesel(sql_type = sql_types::Tautology)]
 pub struct Tautology;
 
-/// `true`, as the domain's base type has it.
 impl Deref for Tautology {
     type Target = bool;
 
@@ -38,7 +22,6 @@ impl Deref for Tautology {
     }
 }
 
-/// Why a `bool` isn't a [`Tautology`]: it is `false`.
 #[derive(Debug, PartialEq)]
 pub struct NotTrue;
 
@@ -64,7 +47,6 @@ impl ToSql<sql_types::Tautology, Pg> for Tautology {
     }
 }
 
-/// A row that breaks the rule fails to decode, and is never a `Tautology`.
 impl FromSql<sql_types::Tautology, Pg> for Tautology {
     fn from_sql(bytes: PgValue<'_>) -> deserialize::Result<Self> {
         let value: bool = FromSql::<Bool, Pg>::from_sql(bytes)?;

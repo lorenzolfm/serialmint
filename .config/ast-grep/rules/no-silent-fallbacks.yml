@@ -1,7 +1,3 @@
-# The project safety net's, over the code that seals, indexes and reads keys. Elsewhere a default is
-# often the point, as a page size that a request leaves out. A closure that is `unreachable!` gives
-# no value in place of the error, so it is no fallback: it is how this code says that the error
-# can't be, as clippy refuses `expect`.
 id: no-silent-fallbacks
 language: rust
 severity: error

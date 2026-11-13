@@ -1,7 +1,3 @@
-//! What only this crate can reach: the session under a [`ReadConnection`] or a [`WriteConnection`],
-//! where `SHOW` runs, as neither of them takes it. The rest is in `tests/transactions.rs`, from
-//! where another crate stands.
-
 use std::{num::NonZeroUsize, time::Duration};
 
 use diesel::{QueryableByName, sql_types::Text};
@@ -15,7 +11,6 @@ use crate::{
     testing,
 };
 
-/// A row of `SHOW ALL`, as `SHOW` of one setting names its column after the setting.
 #[derive(QueryableByName)]
 struct Shown {
     #[diesel(sql_type = Text)]
@@ -24,7 +19,6 @@ struct Shown {
     setting: String,
 }
 
-/// What `SHOW` says of each setting in `names`, in that order, inside the session's transaction.
 async fn show(session: &mut impl Session, names: &[&str]) -> Result<Vec<String>, Error> {
     #[expect(
         clippy::disallowed_methods,
@@ -42,19 +36,13 @@ async fn show(session: &mut impl Session, names: &[&str]) -> Result<Vec<String>,
     Ok(settings.collect())
 }
 
-/// What the isolation of a new session is, where `Database` makes none of its own.
 const SESSION_DEFAULT: &str = "read committed";
 
-/// A database of this test's own, whose sessions default to [`SESSION_DEFAULT`]. The tests'
-/// cluster defaults to `serializable` as a dev or production server does, which would hide a
-/// `BEGIN` that names no level.
 async fn read_committed_database() -> (testing::TestDatabase, Database) {
     let test_database = testing::test_database().await;
 
     let (client, connection) = tokio_postgres::connect(test_database.url(), NoTls).await.unwrap();
     tokio::spawn(connection);
-    // A database's setting outranks the server's command line, for each session that starts after
-    // it. `ALTER DATABASE` takes a name and not an expression, hence the `EXECUTE`.
     client
         .batch_execute(&format!(
             "DO $$ BEGIN
@@ -70,8 +58,6 @@ async fn read_committed_database() -> (testing::TestDatabase, Database) {
     (test_database, database)
 }
 
-/// The names of what a transaction is, as `SHOW` gives them, which `transaction::READ` and
-/// `transaction::WRITE` set. Then the session's default, so that the first can't pass for it.
 const TRANSACTION: [&str; 4] = [
     "transaction_isolation",
     "transaction_read_only",
@@ -101,8 +87,6 @@ async fn a_write_is_serializable_and_may_write_whatever_the_default() {
     assert_eq!(shown.unwrap(), ["serializable", "off", "off", SESSION_DEFAULT]);
 }
 
-/// Set once, when the pool makes the connection, so a transaction on it starts with them. The
-/// defaults are all `0`, which is no limit.
 #[tokio::test]
 async fn every_connection_limits_its_statements_lock_waits_idling_and_transactions() {
     let (_test_database, database) = read_committed_database().await;
@@ -131,8 +115,6 @@ diesel::table! {
     }
 }
 
-/// A write's rows read to their end settle its statement, and a `get_*` that stops one row past its
-/// count leaves the rest unread, and the transaction miscounted, which rolls it back.
 #[tokio::test]
 async fn rows_back_read_to_their_end_settle_the_write_and_rows_left_unread_miscount_it() {
     let (test_database, database) = read_committed_database().await;
@@ -164,8 +146,6 @@ async fn rows_back_read_to_their_end_settle_the_write_and_rows_left_unread_misco
     assert!(matches!(written, Err(Error::RowCount { found: Found::PastMax, .. })), "{written:?}");
 }
 
-/// The pool is named by the database, then by the user, whose name the server takes for the
-/// database, then by the first host or address, and by no part of the URL that is empty.
 #[test]
 fn a_pool_is_named_by_the_database_the_user_or_the_host() {
     for (url, name) in [

@@ -15,12 +15,8 @@
 let
   inherit (pkgs) lib;
 
-  # This checkout's cluster. `dev` runs each command from the root, and .gitignore holds the name.
   localPostgres = postgres.cluster { directory = ''"$PWD/.postgres"''; };
 
-  # The cluster this checkout's tests commit on. On tmpfs, so a run writes to no disk, and in a
-  # directory of this account's, as any account can write where it lives. A socket's path has to
-  # stay short, hence a hash of the checkout's path and not the path. macOS has no /dev/shm.
   localTestPostgres = testPostgres {
     directory = ''"${
       if pkgs.stdenv.hostPlatform.isDarwin then "/tmp" else "/dev/shm"
@@ -55,14 +51,9 @@ let
         name = "dev-${record.name}";
         runtimeInputs = record.tools;
         inheritPath = false;
-        # The `libc` crate links libiconv on Darwin. The SDK leaves it out, and only a stdenv's
-        # setup hooks add it back, which `nix run .#dev` doesn't have.
         runtimeEnv = lib.optionalAttrs pkgs.stdenv.hostPlatform.isDarwin {
           LIBRARY_PATH = "${lib.getLib pkgs.libiconv}/lib";
         };
-        # cargo looks for a subcommand such as `cargo clippy` in `$CARGO_HOME/bin` before PATH,
-        # unless PATH holds that directory. rustup's proxies live there, and run rustup's toolchain,
-        # which on a GitHub runner has no clippy. So PATH holds it, last, behind the tools.
         text = ''
           export PATH="$PATH:''${CARGO_HOME:-''${HOME:-}/.cargo}/bin"
           ${record.text}
@@ -83,7 +74,6 @@ let
     "printf ${format} \"$cyan\" ${signatureArgument} \"$reset\" ${helpArgument}"
   ) records;
 
-  # A command with no usage takes no arguments, so that a mistyped flag can't pass for nothing.
   dispatch = lib.concatMapStringsSep "\n" (record: ''
     ${record.name})
       ${lib.optionalString (record.usage == "") ''
@@ -126,7 +116,6 @@ pkgs.writeShellApplication {
       printf '%sdev:%s %s\n' "$red" "$reset" "$1" >&2
     }
 
-    # A command can write tracked files, so it runs only in a checkout of this repository.
     enter_checkout() {
       root="$(${lib.getExe pkgs.git} rev-parse --show-toplevel 2>/dev/null)" || root=""
       if ! ${lib.getExe pkgs.gnugrep} --quiet --line-regexp 'name = "scaffold"' \

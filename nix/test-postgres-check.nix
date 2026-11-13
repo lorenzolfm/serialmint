@@ -1,6 +1,3 @@
-# What the tests' cluster promises and the tests can't see, as they start after `up` has returned,
-# and what it takes to fail `ssi-check` would fail them too. On migrations of its own, as this has
-# to change them, and a merged migration can never be taken back.
 {
   pkgs,
   postgres,
@@ -13,7 +10,6 @@ pkgs.runCommand "scaffold-test-postgres"
       sandboxTestPostgres
     ];
 
-    # Darwin's sandbox otherwise refuses what talks to a server, as in `migrations`.
     __darwinAllowLocalNetworking = true;
   }
   ''
@@ -22,7 +18,6 @@ pkgs.runCommand "scaffold-test-postgres"
       exit 1
     }
 
-    # A failure has to be for the reason that the case is about, so each case names it.
     expect_failure() {
       reason="$1"
       shift
@@ -55,7 +50,6 @@ pkgs.runCommand "scaffold-test-postgres"
       sql "SELECT count(*) FROM pg_database WHERE starts_with(datname::text, '$1')"
     }
 
-    # The same database, and not one built again under the same name.
     same_migrations_keep_the_template() {
       first_oid="$(oid_of "$first")"
       [ -n "$first_oid" ] || fail "the first up named a database that doesn't exist"
@@ -63,7 +57,6 @@ pkgs.runCommand "scaffold-test-postgres"
       [ "$(oid_of "$first")" = "$first_oid" ] || fail "a second up built the template again"
     }
 
-    # As one connected would stop every clone.
     a_template_takes_no_connections() {
       expect_failure "is not currently accepting connections" \
         psql --no-psqlrc --dbname="$first" --command='SELECT 1'
@@ -81,16 +74,11 @@ pkgs.runCommand "scaffold-test-postgres"
       [ "$tables" = 2 ] || fail "the new template doesn't hold the changed migration"
       sql "DROP DATABASE clone_of_changed"
 
-      # A rename too, as that changes the order.
       mv "$migration" migrations/2000-01-02-000000_first
       migration=migrations/2000-01-02-000000_first
       [ "$(test-postgres up)" != "$changed" ] || fail "renaming a migration kept the template"
     }
 
-    # A migration that edits a later one as it runs stands for a branch switched during a build,
-    # with no race to time: the server runs as this build's account, and diesel reads each up.sql
-    # only as it runs it. The template holds what the migrations were when their hash was taken, and
-    # the edit is a change like any other, which the next `up` builds.
     a_template_holds_what_its_name_says() {
       editor=migrations/2000-01-03-000000_editor
       edited=migrations/2000-01-04-000000_edited
@@ -109,7 +97,6 @@ pkgs.runCommand "scaffold-test-postgres"
       [ "$tables" = 0 ] || fail "a template holds what a migration became during its build"
       [ "$(test-postgres up)" != "$template" ] || fail "an edit during a build kept the template"
 
-      # Each later build would make the table again.
       rm -r "$editor" "$edited"
     }
 
@@ -117,7 +104,6 @@ pkgs.runCommand "scaffold-test-postgres"
       find "$directory" -mindepth 1 -maxdepth 1 -name 'migrations.*' | wc --lines
     }
 
-    # And what it leaves goes with the next `up`, as a killed build's does.
     a_failed_build_names_no_template() {
       echo 'NOT SQL;' > "$migration/up.sql"
       expect_failure "syntax error" test-postgres up
@@ -141,8 +127,6 @@ pkgs.runCommand "scaffold-test-postgres"
       [ -n "$(oid_of "$newest")" ] || fail "the limit on templates took the newest"
     }
 
-    # One transaction left open keeps the bookkeeping of each one that commits while it runs, in any
-    # database, and the pool holds ten for each of max_connections.
     exhaust_ssi() {
       sql "CREATE DATABASE ssi"
       sql_on ssi 'CREATE TABLE t (id INT)'
@@ -152,7 +136,6 @@ pkgs.runCommand "scaffold-test-postgres"
       exec 8> "$NIX_BUILD_TOP/holder"
       echo 'BEGIN; INSERT INTO t VALUES (0); SELECT count(*) FROM t;' >&8
 
-      # Until it holds a snapshot, as it counts for nothing before that.
       for ((tenth = 0; tenth < 100; tenth++)); do
         open="$(sql "SELECT count(*) FROM pg_stat_activity
                      WHERE datname = 'ssi' AND state = 'idle in transaction'")"
@@ -172,8 +155,6 @@ pkgs.runCommand "scaffold-test-postgres"
       sql "DROP DATABASE ssi"
     }
 
-    # And an `up` in between loses nothing, as a run that starts beside another would otherwise take
-    # away what that run has to report. Once reported, it is gone.
     ssi_running_out_fails_the_check() {
       test-postgres ssi-check || fail "ssi-check failed with nothing run out"
       exhaust_ssi
@@ -182,7 +163,6 @@ pkgs.runCommand "scaffold-test-postgres"
       test-postgres ssi-check || fail "ssi-check reported the same thing twice"
     }
 
-    # As it is on tmpfs, and each clone adds to it.
     the_log_holds_one_run() {
       echo 'from an earlier run' >> "$directory/log"
       test-postgres up > /dev/null
@@ -191,7 +171,6 @@ pkgs.runCommand "scaffold-test-postgres"
       fi
     }
 
-    # By the server's PID, as the socket it would listen on has gone with the directory.
     remove_leaves_only_the_lock() {
       postmaster="$(head -n 1 "$directory/data/postmaster.pid")"
       test-postgres remove
@@ -215,8 +194,6 @@ pkgs.runCommand "scaffold-test-postgres"
         fail "up beside others named more than one template"
     }
 
-    # Each round has a stopped server to start and a template to build, as a bare `start` can fail
-    # on the first, and two builds would meet on one name.
     many_at_once_all_pass() {
       up_at_once
       for round in 1 2 3 4 5; do
@@ -226,9 +203,6 @@ pkgs.runCommand "scaffold-test-postgres"
       done
     }
 
-    # The socket keeps out every other account only through this. Another account can make this path
-    # first, under /dev/shm or /tmp, which can't be shown here, as this has only one account. A mode
-    # and a link are what the same comparison reads.
     a_directory_others_can_reach_is_refused() {
       test-postgres remove
       chmod 755 "$directory"

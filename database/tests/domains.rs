@@ -1,7 +1,3 @@
-//! Each type in `database::types` against its domain, on the real cluster that `dev test` starts.
-//! Each rule is written twice, once in Rust and once in the migration, and these hold the two
-//! together.
-
 use std::{
     cell::RefCell, collections::BTreeMap, error::Error as StdError, fmt::Debug, num::NonZeroUsize,
     time::Duration,
@@ -27,10 +23,8 @@ use tokio::runtime::Runtime;
 use tokio_postgres::{Client, NoTls, error::SqlState, types::ToSql};
 use uuid::Uuid;
 
-/// Far more than any test here waits for a connection.
 const CONNECTION_WAIT_MAX: WaitTimeout = WaitTimeout::new(Duration::from_secs(10)).unwrap();
 
-/// Each a query on one connection, so a few hundred cost well under a second.
 const CASES: u32 = 512;
 
 async fn setup() -> Result<(TestDatabase, Client), tokio_postgres::Error> {
@@ -40,9 +34,6 @@ async fn setup() -> Result<(TestDatabase, Client), tokio_postgres::Error> {
     Ok((test_database, client))
 }
 
-/// Whether `select`, which casts its one parameter to a domain, takes `value`: `Ok(true)`, or
-/// `Ok(false)` for a refusal that a rule is about, and an error for anything else, which says
-/// nothing of the rule.
 async fn domain_takes(
     client: &Client,
     select: &str,
@@ -51,19 +42,12 @@ async fn domain_takes(
     match client.query_one(select, &[value]).await {
         Ok(_) => Ok(true),
         Err(error) => match error.code() {
-            // A domain's `CHECK`, and the encoding, which has no NUL for text.
             Some(&SqlState::CHECK_VIOLATION | &SqlState::CHARACTER_NOT_IN_REPERTOIRE) => Ok(false),
             _ => Err(error),
         },
     }
 }
 
-/// For each case of `strategy`, that `takes` it exactly when the domain does, through `select`,
-/// which casts `param` of it to the domain. The client sends a parameter as the type that `select`
-/// casts it from, as it can't send one as a type that it doesn't know.
-///
-/// `kind` names each case, and each of `kinds` has to come up, so that a strategy that stopped
-/// making one can't pass for one that agrees on it.
 fn agrees<T: Clone + Debug, P: ToSql + Sync>(
     strategy: &impl Strategy<Value = T>,
     select: &str,
@@ -74,14 +58,9 @@ fn agrees<T: Clone + Debug, P: ToSql + Sync>(
 ) -> Result<(), Box<dyn StdError>> {
     let runtime = Runtime::new()?;
     let (_test_database, client) = runtime.block_on(setup())?;
-    // The cluster defaults to SERIALIZABLE, and SSI keeps each such transaction that commits while
-    // another runs, in bookkeeping that every test's database shares. A few thousand of these
-    // beside a test that holds one open would fill it. A cast reads no table, so its isolation
-    // says nothing of the rule.
     let isolation = "SET default_transaction_isolation = 'read committed'";
     runtime.block_on(client.batch_execute(isolation))?;
 
-    // No file of failures, as the source is read-only in the sandbox. A failure prints its case.
     let config = Config { cases: CASES, failure_persistence: None, ..Config::default() };
     let mut runner = TestRunner::new(config);
     let seen = RefCell::new(BTreeMap::<&str, u32>::new());
@@ -104,9 +83,6 @@ fn agrees<T: Clone + Debug, P: ToSql + Sync>(
     Ok(())
 }
 
-/// Any text of a few characters. Of any `char`, as `any::<String>()` makes `\PC*`, which leaves
-/// out the control characters, `\0` among them. Short, so that about one case in eight is empty,
-/// and `any::<char>()` leans toward the edges, so about one in sixteen holds a NUL.
 fn text() -> impl Strategy<Value = String> {
     proptest::collection::vec(any::<char>(), 0..8).prop_map(String::from_iter)
 }
@@ -128,8 +104,6 @@ fn non_empty_text_takes_a_text_exactly_when_the_domain_does() {
     .unwrap();
 }
 
-/// Short, as for text, so that about one case in eight is empty. A byte is uniform, so one in a
-/// few holds a NUL.
 #[test]
 fn non_empty_bytea_takes_bytes_exactly_when_the_domain_does() {
     agrees(
@@ -147,10 +121,6 @@ fn non_empty_bytea_takes_bytes_exactly_when_the_domain_does() {
     .unwrap();
 }
 
-/// Bytes about as long as a ciphertext's fewest, the edges either side of it as often as any other
-/// length, and first an id of `C` about half the time, of the other class or of none a quarter,
-/// and any two bytes the rest, against the domain of `C`'s column: each class's domain holds its
-/// own id, as a literal in the migration, and `C::ID` is the other half.
 fn sealed_takes_bytes_exactly_when_its_domain_does<C: seal::Class>(
     domain: &str,
 ) -> Result<(), Box<dyn StdError>>
@@ -202,7 +172,6 @@ fn sealed_bytea_takes_bytes_exactly_when_the_domain_of_each_class_does() {
     sealed_takes_bytes_exactly_when_its_domain_does::<seal::Regular>("sealed_regular").unwrap();
 }
 
-/// Bytes of about a tag's length, and the edges either side of it as often as any other length.
 #[test]
 fn blind_index_takes_bytes_exactly_when_the_domain_does() {
     let tag = blind_index::TAG_BYTES;
@@ -224,7 +193,6 @@ fn blind_index_takes_bytes_exactly_when_the_domain_does() {
     .unwrap();
 }
 
-/// An integer type of one width, for the strategy and the kinds of its cases.
 trait Width: Arbitrary + Copy + Debug + Into<i64> + TryFrom<i64> + ToSql + Sync + 'static {
     const MIN: Self;
     const MAX: Self;
@@ -245,9 +213,6 @@ impl Width for i64 {
     const MAX: Self = Self::MAX;
 }
 
-/// For a domain over `base` that takes `least` and above. Any value of the width, which is about
-/// never one of its edges, and as often each of the edges: both ends of the width, `least`, and
-/// either side of it.
 fn integer_agrees<T: Width>(
     base: &str,
     domain: &str,
@@ -353,9 +318,6 @@ fn tautology_takes_a_bool_exactly_when_the_domain_does() {
     .unwrap();
 }
 
-/// Any 16 bytes, with the version and the variant set to what the rule is about more often than
-/// chance would: version 7 about three cases in four, and RFC 9562's variant as often. The bits
-/// that stay random tell Microsoft's variant from the one reserved for later.
 fn uuid() -> impl Strategy<Value = Uuid> {
     let version = prop_oneof![3 => Just(7_u8), 1 => 0_u8..16];
     let variant = prop_oneof![3 => Just(0b10_u8), 1 => 0_u8..4];
@@ -366,7 +328,6 @@ fn uuid() -> impl Strategy<Value = Uuid> {
     })
 }
 
-/// Through `text`, as the client sends a uuid as text without a feature of its own.
 #[test]
 fn uuidv7_takes_a_uuid_exactly_when_the_domain_does() {
     agrees(
@@ -390,9 +351,6 @@ fn uuidv7_takes_a_uuid_exactly_when_the_domain_does() {
     .unwrap();
 }
 
-/// Each domain's rule, and each class's, dropped in this test's own database, lets in a row that
-/// breaks every one, as Postgres can store it: a secret too short, and a note of the secret's
-/// class. Text with a NUL it can't.
 const BROKEN_ROW: &str = "
     ALTER DOMAIN non_empty_text DROP CONSTRAINT non_empty_text_not_empty;
     ALTER DOMAIN non_empty_bytea DROP CONSTRAINT non_empty_bytea_not_empty;
@@ -418,8 +376,6 @@ const BROKEN_ROW: &str = "
       decode(rpad('0001', 62, '0'), 'hex')
     )";
 
-/// The field that diesel names, and the error that `FromSql` gave, out of a read that failed to
-/// decode a row.
 fn decode_failure<T: Debug>(read: Result<T, Error>) -> Result<(Option<String>, String), String> {
     let Err(Error::Query(DieselError::DeserializationError(error))) = read else {
         return Err(format!("{read:?}"));
@@ -429,7 +385,6 @@ fn decode_failure<T: Debug>(read: Result<T, Error>) -> Result<(Option<String>, S
     Ok((field.field_name.clone(), field.error.to_string()))
 }
 
-/// Reading it back is an error, and never a value of the type that holds what breaks its rule.
 #[tokio::test]
 async fn a_stored_row_that_breaks_each_rule_is_an_error_on_read() {
     let (test_database, client) = setup().await.unwrap();
@@ -437,7 +392,6 @@ async fn a_stored_row_that_breaks_each_rule_is_an_error_on_read() {
     let database =
         Database::build(test_database.url(), NonZeroUsize::MIN, CONNECTION_WAIT_MAX).unwrap();
 
-    // One read for each column, as diesel stops at the first field that fails.
     macro_rules! read {
         ($column:ident as $type:ty) => {
             decode_failure(
@@ -485,9 +439,6 @@ async fn a_stored_row_that_breaks_each_rule_is_an_error_on_read() {
     assert_eq!(failures, expected);
 }
 
-/// Three rows, in this order, where the third breaks `positive_integer`'s rule, with that rule
-/// dropped, and with the trigger that lets a sample change only by archiving off, as the test
-/// updates a value.
 const THIRD_ROW_BROKEN: &str = r"
     ALTER DOMAIN positive_integer DROP CONSTRAINT positive_integer_positive;
     ALTER TABLE samples DISABLE TRIGGER samples_archive_once;
@@ -506,13 +457,6 @@ const THIRD_ROW_BROKEN: &str = r"
        0, 0, TRUE, '0190a1b2-c3d4-7e5f-8a6b-7c8d9e0f1a2b', decode(rpad('0001', 62, '0'), 'hex'),
        decode(repeat('03', 32), 'hex'))";
 
-/// Each `get_*` that has a count reads one row past it at most, so a write that returns many
-/// costs that many of them. An update of a small table's rows returns them in the order they were
-/// stored, so the row that would fail to decode as a `PositiveInteger` comes third. With a count of
-/// one, each reads two: [`Error::RowCount`], and no decode error, says that the third went unread.
-/// With a count of two, the third is the one past it, and the read meets it. Each read past its
-/// count is a write that miscounted, so the transaction rolls back, though the closure returns
-/// `Ok`.
 #[tokio::test]
 async fn each_get_with_a_count_reads_no_row_past_the_one_after_it() {
     let (test_database, client) = setup().await.unwrap();

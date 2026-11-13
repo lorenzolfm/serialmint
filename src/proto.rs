@@ -1,5 +1,3 @@
-//! The generated code.
-
 #[expect(
     clippy::pedantic,
     clippy::allow_attributes,

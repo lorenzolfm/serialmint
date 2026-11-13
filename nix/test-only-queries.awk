@@ -1,24 +1,3 @@
-# What `test-only-queries` runs over a file of `database::queries`, which it writes back with a
-# probe above each item that another crate can name: one at the top level, as rustfmt leaves it,
-# `pub` and on a line of its own. Each probe is two attributes, which go with the item wherever a
-# `cfg` takes it: a `deprecated` whose note the compiler gives with each use of the item, and an
-# `expect` that nothing fulfils, so that the compiler says the item is there. Both carry the item's
-# id.
-#
-# Each item is a line of `items`: its id, its file, its first and last lines in the probed file,
-# its line in the file as it was, and its kind and name. Each impl is a line of `impls`: its file,
-# and its first line, the last of its header, and its last line in the probed file. What the
-# compiler says of the probed file is by those lines. Above each impl goes a `cfg(all())`, which
-# keeps it, for `test-only-queries` to turn into a `cfg(any())` when it takes out the impl's type.
-#
-# An item or an impl runs until the next line at the top level that starts something else: a name,
-# an attribute or a comment, which a doc comment is. Not `where`, nor the `)`, `{` or `}` that
-# rustfmt puts at the top level within one, nor a blank line, which it leaves inside a body.
-#
-# A `pub` line of a kind this doesn't know fails the file, so that an item can't go unprobed. Not
-# `pub(crate)`, which no other crate names, and which `dead_code` holds.
-#
-# Takes `file`, `items`, `impls` and `last`, the id of the item before this file's first.
 BEGIN {
     id = last
     probed = 0

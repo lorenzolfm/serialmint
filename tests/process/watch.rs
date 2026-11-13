@@ -1,6 +1,3 @@
-//! A sample's watch on the real binary, as `scaffold::watch` carries it: across two of it on one
-//! database, as two pods, and at the stop.
-
 use std::time::Duration;
 
 use tokio::time::{Instant, timeout};
@@ -15,7 +12,6 @@ use super::{
     },
 };
 
-/// The public id of a sample made through REST at `booted`.
 async fn create(booted: &Booted, text: &str) -> String {
     let created = rest(booted.rest_address, "POST", "/samples", &[], &sample_json(text)).await;
     assert!(created.starts_with("HTTP/1.1 201 Created\r\n"), "{created}");
@@ -23,7 +19,6 @@ async fn create(booted: &Booted, text: &str) -> String {
     location.strip_prefix("/samples/").unwrap().to_owned()
 }
 
-/// A watch of `public_id` on `channel`, once its first message, of a sample not archived, came.
 async fn watch(channel: Channel, public_id: &str) -> Streaming<WatchSampleResponse> {
     let request = WatchSampleRequest { public_id: public_id.to_owned() };
     let watch = SamplesServiceClient::new(channel).watch_sample(request).await.unwrap();
@@ -33,14 +28,12 @@ async fn watch(channel: Channel, public_id: &str) -> Streaming<WatchSampleRespon
     watch
 }
 
-/// Archives `public_id` through `channel`, and gives back when.
 async fn archive(channel: Channel, public_id: &str) -> prost_types::Timestamp {
     let request = ArchiveSampleRequest { public_id: public_id.to_owned() };
     let archived = SamplesServiceClient::new(channel).archive_sample(request).await.unwrap();
     archived.into_inner().sample.unwrap().archived_at.unwrap()
 }
 
-/// `watch`'s message of the archive at `at`, and then its end, with `OK`.
 async fn archived_then_ended(
     watch: &mut Streaming<WatchSampleResponse>,
     at: prost_types::Timestamp,
@@ -50,8 +43,6 @@ async fn archived_then_ended(
     assert_eq!(timeout(WAIT_MAX, watch.message()).await.unwrap().unwrap(), None);
 }
 
-/// Two of the binary on one database, as two pods, each with a watch of each of two samples: the
-/// archive of either, through either pod, reaches the watches on both, each within a second.
 #[tokio::test]
 async fn a_change_through_either_pod_reaches_the_watches_on_both() {
     let test_database = database::testing::test_database().await;
@@ -75,9 +66,6 @@ async fn a_change_through_either_pod_reaches_the_watches_on_both() {
     second.terminate().await.well();
 }
 
-/// At the stop, after the drain window, each watch ends `UNAVAILABLE`, which tells its client to
-/// open it again, on another pod, so the server finishes, and the exit is 0 at once, not at the
-/// deadline.
 #[tokio::test]
 async fn each_watch_ends_unavailable_at_the_stop_and_the_exit_is_0() {
     let window = Duration::from_secs(1);

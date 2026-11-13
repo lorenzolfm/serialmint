@@ -1,13 +1,8 @@
-//! The cipher as a feature sees it, through `Seal` and `Open`, on the testing keys.
-
 use seal::{
     Cipher, Ciphertext, Class, Key, KeyError, KeyId, Keys, OVERHEAD_BYTES, Open, OpenError,
     Regular, SameKeys, Seal, SealError, Sensitive, testing,
 };
 
-/// `$test::<C>()` for each class, as a class is a type and no loop runs over types. Each that
-/// [`each_class_is_a_type_of_its_id`] holds to [`KeyId::ALL`], so that a class added fails there
-/// until it is here.
 macro_rules! for_each_class {
     ($test:ident) => {
         $test::<Sensitive>();
@@ -15,13 +10,11 @@ macro_rules! for_each_class {
     };
 }
 
-/// `plaintext` sealed as `Sensitive`, as bytes that a test changes.
 fn sensitive(cipher: &impl Seal, plaintext: &[u8]) -> Result<Vec<u8>, SealError> {
     let sealed: Ciphertext<Sensitive> = cipher.seal(plaintext)?;
     Ok(sealed.into_bytes())
 }
 
-/// The classes that [`for_each_class`] runs, as their ids.
 const CLASSES: [KeyId; 2] = [Sensitive::ID, Regular::ID];
 
 #[test]
@@ -30,10 +23,6 @@ fn each_class_is_a_type_of_its_id() {
     assert_eq!((Sensitive::ID, Regular::ID), (KeyId::Sensitive, KeyId::Regular));
 }
 
-/// Each class's id, written as two bytes. Each class by name, and no wildcard, so that a class
-/// added fails to compile here until its bytes are pinned. The bytes are never worked out from
-/// the code, as a test that read them back through it would pass on a discriminant that moved,
-/// and a moved one orphans every row sealed under it.
 fn pinned(id: KeyId) -> [u8; 2] {
     match id {
         KeyId::Sensitive => [0x00, 0x01],
@@ -57,8 +46,6 @@ fn each_key_id_is_two_pinned_bytes_at_the_start_of_its_ciphertexts() {
     assert_eq!(OVERHEAD_BYTES, 30);
 }
 
-/// Each seal draws a nonce of its own, so one value never seals to the same bytes twice, and each
-/// opens to it.
 #[test]
 fn two_seals_of_one_value_differ_and_both_open_to_it() {
     fn differ_and_open<C: Class>() {
@@ -79,8 +66,6 @@ fn two_seals_of_one_value_differ_and_both_open_to_it() {
     for_each_class!(differ_and_open);
 }
 
-/// What the written-out impls of a ciphertext say: a clone is equal to it, and its `Debug` names
-/// its class beside its bytes, which are sealed and so print nothing of the value.
 #[test]
 fn a_ciphertext_is_equal_to_its_clone_and_debugs_as_its_class_and_bytes() {
     let sealed: Ciphertext<Sensitive> = testing::cipher().seal(b"a value").unwrap();
@@ -110,8 +95,6 @@ fn an_empty_plaintext_is_refused() {
     for_each_class!(refused);
 }
 
-/// Fewer bytes than an id, a nonce and a tag is no ciphertext, whatever the bytes are, and it says
-/// so before it reads the id.
 #[test]
 fn a_ciphertext_shorter_than_an_id_a_nonce_and_a_tag_is_refused() {
     let cipher = testing::cipher();
@@ -124,7 +107,6 @@ fn a_ciphertext_shorter_than_an_id_a_nonce_and_a_tag_is_refused() {
     }
 }
 
-/// An id of no class says which id it is: 0, which no class is, and the one after the last.
 #[test]
 fn an_unknown_key_id_is_refused_and_named() {
     let cipher = testing::cipher();
@@ -138,8 +120,6 @@ fn an_unknown_key_id_is_refused_and_named() {
     }
 }
 
-/// A ciphertext of one class, opened as the other's, is refused for that and names both, before
-/// any key is tried, whichever key sealed it.
 #[test]
 fn a_ciphertext_of_another_class_is_refused_and_named() {
     let cipher = testing::cipher();
@@ -155,9 +135,6 @@ fn a_ciphertext_of_another_class_is_refused_and_named() {
     assert_eq!(expected.to_string(), "a ciphertext of Regular, where Sensitive was asked for");
 }
 
-/// Every bit of a ciphertext, flipped on its own, keeps it from opening, and none panics: in the id
-/// it names a class that isn't, as no class's id is one bit from another's, and past it the tag
-/// fails.
 #[test]
 fn a_flipped_bit_anywhere_is_refused() {
     fn refused<C: Class>() {
@@ -181,8 +158,6 @@ fn a_flipped_bit_anywhere_is_refused() {
     for_each_class!(refused);
 }
 
-/// The id says which key opens a ciphertext, and only that key does: under the other class's, or
-/// under another key of the same class, the tag fails.
 #[test]
 fn only_the_key_that_sealed_a_ciphertext_opens_it() {
     let cipher = testing::cipher();
@@ -205,8 +180,6 @@ fn only_the_key_that_sealed_a_ciphertext_opens_it() {
     assert_eq!(cipher.open::<_, Vec<u8>, _>(&theirs), Err(OpenError::TagMismatch));
 }
 
-/// Bytes come back as they went in, a NUL and every other byte too, and as text only where they
-/// are UTF-8.
 #[test]
 fn text_is_refused_where_the_bytes_arent_utf_8() {
     let cipher = testing::cipher();
@@ -222,8 +195,6 @@ fn text_is_refused_where_the_bytes_arent_utf_8() {
     assert_eq!(refused, Err(OpenError::TooShort(OVERHEAD_BYTES - 1)));
 }
 
-/// A key is base64 of 32 bytes, standard and padded, and nothing else. A key that parses is one
-/// that seals: the same text makes a key that opens what the other sealed.
 #[test]
 fn a_key_is_base64_of_32_bytes() {
     let parse = |text: &str| text.parse::<Key>().map(|_| ());
@@ -231,10 +202,8 @@ fn a_key_is_base64_of_32_bytes() {
     for refused in ["not base64!", "AAAA AAAA", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"] {
         assert_eq!(parse(refused), Err(KeyError::NotBase64), "{refused:?}");
     }
-    // URL-safe base64 of bytes whose standard form has a `+` and a `/`.
     assert_eq!(parse("-_-_-_-_-_-_-_-_-_-_-_-_-_-_-_-_-_-_-_-_-_8="), Err(KeyError::NotBase64));
     assert_eq!(parse("+/+/+/+/+/+/+/+/+/+/+/+/+/+/+/+/+/+/+/+/+/8="), Ok(()));
-    // None, 31 and 33 bytes.
     assert_eq!(parse(""), Err(KeyError::Length(0)));
     assert_eq!(parse(&format!("{}AA==", "A".repeat(40))), Err(KeyError::Length(31)));
     assert_eq!(parse(&"A".repeat(44)), Err(KeyError::Length(33)));
@@ -254,8 +223,6 @@ fn a_key_is_base64_of_32_bytes() {
     assert_eq!(cipher().open::<_, Vec<u8>, _>(&sealed).unwrap(), b"a value");
 }
 
-/// Two classes under one key are refused, naming both, as a ciphertext relabelled to the other
-/// class would open as it. The same key bytes, from two texts, so the comparison is of the bytes.
 #[test]
 fn two_classes_with_one_key_are_refused() {
     let key = |text: &str| text.parse::<Key>().unwrap();

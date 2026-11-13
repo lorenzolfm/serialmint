@@ -1,16 +1,5 @@
-# CI builds through the flake and not through a toolchain action, so that the build is written down
-# once: the rust it builds with and how cargo is run are the flake's, as they are in the devshell.
-#
-# Actions are pinned by commit SHA, not by tag. A tag is a ref that the repo of the action can move
-# at any time. The comment after each SHA is a label for a person; the SHA is the pin.
-#
-# Each nix command takes `--no-update-lock-file`, as cargo takes `--locked`. Without it, a flake.nix
-# that flake.lock doesn't match passes here, on inputs that nothing has pinned.
-
 name: ci
 
-# A draft runs nothing: each job below is skipped on one, so a draft costs no minutes. Marking it
-# ready for review starts the run, and each push after that starts another.
 on:
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
@@ -21,8 +10,6 @@ permissions:
   contents: read
 
 concurrency:
-  # A new push to a pull request cancels the older run. A push to main does not, and has a group of
-  # its own, as in a shared group a third push would still replace a second that is pending.
   group: ci-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
@@ -30,24 +17,17 @@ jobs:
   clippy:
     if: ${{ !github.event.pull_request.draft }}
     runs-on: ubuntu-latest
-    # A cold store compiles every dependency, and clippy has no limit of its own.
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
 
-      # keep-outputs, for the cache below.
-      - uses: cachix/install-nix-action@75c75c31ebece974e48ebc36b4ad125bd97bd97b # v31.11.3
+      - uses: cachix/install-nix-action@75c75c31ebece974e48ebc36b4ad125bd97bd97b
         with:
           extra_nix_config: keep-outputs = true
 
-      # The nix store, as the last run on main left it, so that a run builds only what main has not
-      # built. Only main saves, and a PR restores what main saved: the Actions cache holds 10 GB for
-      # the repo, and a PR's store would serve that PR alone while it pushed main's out. The key
-      # decides when main saves, never what nix builds, so a file it misses costs a rebuild, not a
-      # wrong build. Before main saves, the store is collected down to what this job built.
-      - uses: nix-community/cache-nix-action@7df957e333c1e5da7721f60227dbba6d06080569 # v7.0.2
+      - uses: nix-community/cache-nix-action@7df957e333c1e5da7721f60227dbba6d06080569
         with:
           primary-key: >-
             nix-${{ github.job }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('flake.nix',
@@ -57,47 +37,25 @@ jobs:
           save: ${{ github.ref == 'refs/heads/main' }}
           gc-max-store-size: 0
 
-      # `--out-link`, here and in the jobs below, so that the store keeps the dependencies for the
-      # cache.
       - name: Clippy
         run: nix build -L --no-update-lock-file --out-link clippy .#checks.x86_64-linux.clippy
 
-      # Here, as it checks the workspace on the same dependencies, and a step of its own, as what it
-      # finds is no lint of clippy's. After a failed Clippy too, so that one doesn't hide the other.
       - name: Test-only queries
         if: ${{ !cancelled() }}
         run: >-
           nix build -L --no-update-lock-file --out-link test-only-queries
           .#checks.x86_64-linux.testOnlyQueries
 
-  # The checks that compile no dependency, in one job, so that the runner, nix and the store are
-  # paid for once: a job is billed by the minute, rounded up, and these take seconds each. Each step
-  # after the first runs after a failed one too, so that one doesn't hide what the others find.
   checks:
     if: ${{ !github.event.pull_request.draft }}
     runs-on: ubuntu-latest
-    # A cold store only fetches, and deny only fetches the advisories.
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-          # Depth 2 also gets the parents of what this checks out, as in `mutants`, so that `HEAD^1`
-          # is `main` as it was before this, on a pull request's merge commit and on a push alike:
-          # what the migrations diff below compares with, and what `dev lint` compares the protocol
-          # and the new migrations with.
           fetch-depth: 2
 
-      # A database records only a migration's version. It never sees an edit to one that it ran, and
-      # it runs a new one whatever its name, so a name that sorts before what main holds runs last
-      # on an old database and earlier on a new one. The check below starts empty, so it sees
-      # neither. Before nix, as this needs only git. On a push too: a pull request's run can predate
-      # what merged ahead of it, and `publish` needs this job.
-      #
-      # Except samples' and cron_runs', which are edited in place while the scaffold grows, as no
-      # database that ran them holds data that matters. A deletion is a change here too, and a pull
-      # request runs its own copy of this file, so the exception goes in a pull request after the
-      # one that deletes it.
       - name: Migrations only grow
         run: |
           changed="$(git diff --no-renames --name-only --diff-filter=a HEAD^1 HEAD -- migrations/ \
@@ -121,15 +79,12 @@ jobs:
             done
 
       - if: ${{ !cancelled() }}
-        uses: cachix/install-nix-action@75c75c31ebece974e48ebc36b4ad125bd97bd97b # v31.11.3
+        uses: cachix/install-nix-action@75c75c31ebece974e48ebc36b4ad125bd97bd97b
         with:
           extra_nix_config: keep-outputs = true
 
-      # The nix store, as in `clippy`. The key takes only what the store holds, as nothing here
-      # reads the crate: a change to the code rebuilds two empty derivations, and a new migration
-      # one, which isn't worth saving the same store again.
       - if: ${{ !cancelled() }}
-        uses: nix-community/cache-nix-action@7df957e333c1e5da7721f60227dbba6d06080569 # v7.0.2
+        uses: nix-community/cache-nix-action@7df957e333c1e5da7721f60227dbba6d06080569
         with:
           primary-key: >-
             nix-${{ github.job }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('flake.nix',
@@ -145,73 +100,57 @@ jobs:
           .#checks.x86_64-linux.fmtRust .#checks.x86_64-linux.fmtNix
           .#checks.x86_64-linux.fmtProto .#checks.x86_64-linux.lineWidth
 
-      # A grep of the code and not its formatting, so a step of its own.
       - name: Select expressions are one value
         if: ${{ !cancelled() }}
         run: >-
           nix build -L --no-update-lock-file --out-link select-expressions
           .#checks.x86_64-linux.selectExpressionsAreOneValue
 
-      # What vulnix.toml lets through, as vulnix only warns on an entry the check refuses, and the
-      # weekly scan reads the file only once it's on main.
       - name: vulnix.toml entries
         if: ${{ !cancelled() }}
         run: >-
           nix build -L --no-update-lock-file --out-link vulnix-whitelist
           .#checks.x86_64-linux.vulnixWhitelist
 
-      # Shellcheck runs as these build. A step of its own, so that a recipe it rejects doesn't read
-      # as a failed Deny.
       - name: Build the dev CLI and the formatter
         id: dev
         if: ${{ !cancelled() }}
         run: nix build -L --no-update-lock-file --out-link dev .#dev .#formatter.x86_64-linux
 
-      # A step and not a flake check: a derivation has no network, so it would check against the
-      # advisories of when it built, as old as the cache's hit of it. Only on a dev CLI that built,
-      # as `nix run` would otherwise fail again on what the step above has reported.
       - name: Deny
         if: ${{ !cancelled() && steps.dev.outcome == 'success' }}
         run: nix run --no-update-lock-file .#dev -- deny
 
-      # A step and not a flake check, as `buf breaking` reads the history, which a derivation
-      # doesn't have.
       - name: Lint
         if: ${{ !cancelled() && steps.dev.outcome == 'success' }}
         run: nix run --no-update-lock-file .#dev -- lint --against HEAD^1
 
-      # Not `--out-link migrations`, which is the directory of the migrations.
       - name: Migrations
         if: ${{ !cancelled() }}
         run: >-
           nix build -L --no-update-lock-file --out-link migrations-check
           .#checks.x86_64-linux.migrations
 
-      # The cluster that the tests commit on, started inside the derivation.
       - name: The tests' Postgres
         if: ${{ !cancelled() }}
         run: >-
           nix build -L --no-update-lock-file --out-link test-postgres-check
           .#checks.x86_64-linux.testPostgres
 
-  # The package, whose derivation runs the tests in its sandbox, and the image that holds it.
   package:
     if: ${{ !github.event.pull_request.draft }}
     runs-on: ubuntu-latest
-    # A cold store's build, 10m for the doctests, nextest's limit in `.config/nextest.toml` for each
-    # test that hangs, and a minute for the image.
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
 
-      - uses: cachix/install-nix-action@75c75c31ebece974e48ebc36b4ad125bd97bd97b # v31.11.3
+      - uses: cachix/install-nix-action@75c75c31ebece974e48ebc36b4ad125bd97bd97b
         with:
           extra_nix_config: keep-outputs = true
 
-      # The nix store, as in `clippy`, and the migrations, as the tests run on them.
-      - uses: nix-community/cache-nix-action@7df957e333c1e5da7721f60227dbba6d06080569 # v7.0.2
+      - uses: nix-community/cache-nix-action@7df957e333c1e5da7721f60227dbba6d06080569
         with:
           primary-key: >-
             nix-${{ github.job }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('flake.nix',
@@ -221,36 +160,12 @@ jobs:
           save: ${{ github.ref == 'refs/heads/main' }}
           gc-max-store-size: 0
 
-      # `.#default`, so that a rename of the crate leaves this line alone.
       - name: Build and test
         run: nix build -L --no-update-lock-file .#default
 
-      # `--out-link`, as `result` already holds the package for the cache.
       - name: Build the image
         run: nix build -L --no-update-lock-file --out-link image .#image
 
-      # What `publish` pushes. The build checks what the image holds, but only a daemon can start
-      # it, and a derivation has none. A pull request starts it too, so a broken image shows there.
-      #
-      # The label has to name the commit that `publish` tags, and a dirty tree's says `dirty`.
-      #
-      # A server stays up, so still running after 10s counts as started, and any exit is a failure.
-      # The server migrates as it boots, so it needs a Postgres: this checkout's, which `dev up`
-      # starts on loopback with a password drawn for it, and which the container reaches on the
-      # host's network. So the boot runs every migration on an empty database, and then leads.
-      #
-      # The database is `image`, made again at each run, and not the `scaffold` that `dev run`
-      # boots on. The first boot on a database records its keys, and every boot after stops on
-      # others, as `src/keys.rs` says, and these are drawn anew at each run. So on a database kept
-      # from one run to the next, as a checkout's is where this runs on a machine of one's own, the
-      # second run would stop, and so would `dev run` after the first.
-      #
-      # It needs a key for each class of data too, and the indexes' key, which the image never
-      # holds: one without them refuses to start. Each is drawn here, for this container alone, so
-      # no key is written in the repository, and two draws differ, as the boot asks. No request is
-      # sent, so they seal and index nothing. openssl wraps base64 at 64 characters, and the
-      # indexes' key is 88, so its newline is taken out, in the shell, where a pipe would hide a
-      # draw that failed.
       - name: Check and start the image
         run: |
           image=$(docker load --input image | sed -n 's/^Loaded image: //p')
@@ -263,10 +178,7 @@ jobs:
           fi
 
           nix run --no-update-lock-file .#dev -- up
-          # Assigned first, so that a draw or a URL that fails stops the step.
           maintenance_url=$(nix run --no-update-lock-file .#dev -- database-url)
-          # The devshell's psql, which is the cluster's Postgres. FORCE ends what a run before this
-          # one left connected.
           nix develop --no-update-lock-file --command psql "$maintenance_url" --no-psqlrc --quiet \
             --set=ON_ERROR_STOP=1 \
             --command='DROP DATABASE IF EXISTS image WITH (FORCE)' --command='CREATE DATABASE image'
@@ -299,41 +211,28 @@ jobs:
             fi
           done
 
-      # For `publish`, which pushes these bytes and builds nothing. Main only, as artifacts share
-      # the plan's storage with Packages, and a day is enough to re-run a failed push.
       - if: github.ref == 'refs/heads/main'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: image
           path: image
           if-no-files-found: error
           retention-days: 1
-          # It is gzipped already.
           compression-level: 0
 
-  # Pushes the image that `package` built and started. This is the one token that can write, so it
-  # stays off any runner that builds or runs the code: no Nix, as install-nix-action writes the
-  # job's token to /etc/nix/nix.conf, and no checkout, as nothing here reads the code.
   publish:
-    # A pull request's ref is refs/pull/N/merge, so this job is skipped there.
     if: github.ref == 'refs/heads/main'
-    # Not `mutants`: it is skipped on a push, and a job that needs a skipped job is skipped too.
     needs: [clippy, checks, package]
     runs-on: ubuntu-latest
-    # Pushes a small image twice.
     timeout-minutes: 10
     permissions:
-      contents: read # To ask below which commit is the tip of main.
-      packages: write # To push the image.
-    # Runs on main overlap, so this takes them one at a time, in no promised order, which the check
-    # below allows for. `queue: max` keeps up to 100 waiting. By default a job that arrives cancels
-    # the one pending, so an older commit's could cancel the tip's, and `main` would stay behind
-    # with the tip green.
+      contents: read
+      packages: write
     concurrency:
       group: publish
       queue: max
     steps:
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
           name: image
 
@@ -342,7 +241,6 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           image=$(docker load --input image | sed -n 's/^Loaded image: //p')
-          # A registry takes a lower-case name, and a GitHub owner needn't have one.
           target="ghcr.io/${GITHUB_REPOSITORY,,}"
           echo "$GH_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
 
@@ -351,14 +249,8 @@ jobs:
             docker push "$target:$1"
           }
 
-          # `sha-` first, so that `main` never names an image without a commit tag.
           push "sha-$GITHUB_SHA"
 
-          # A commit's run can get here after a newer commit's. Only the tip moves `main`, so `main`
-          # never goes back. A newer commit that fails leaves `main` behind and not wrong.
-          #
-          # Assigned on a line of its own: inside the test below, a `gh` that failed would read as
-          # "not the tip" and the step would pass.
           tip=$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)
           if [ "$tip" = "$GITHUB_SHA" ]; then
             push main
@@ -366,29 +258,18 @@ jobs:
             echo "$GITHUB_SHA is no longer the tip of main, so main stays where it is"
           fi
 
-  # Each mutant on the lines that a pull request changes. A missed mutant fails the job. A push has
-  # no such diff. No cache: cargo builds in a tree of its own here and not in the store, so a store
-  # would only spare the fetch of the toolchain.
   mutants:
     if: github.event_name == 'pull_request' && !github.event.pull_request.draft
     runs-on: ubuntu-latest
-    # A limit on what one large PR can spend: each mutant is a build, and if it hangs, at least the
-    # `minimum_test_timeout` in `.cargo/mutants.toml`.
     timeout-minutes: 90
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-          # A pull request checks out its merge commit. Depth 2 also gets the parents of that
-          # commit, so the diff is what the merge adds to `main`.
           fetch-depth: 2
 
-      - uses: cachix/install-nix-action@75c75c31ebece974e48ebc36b4ad125bd97bd97b # v31.11.3
+      - uses: cachix/install-nix-action@75c75c31ebece974e48ebc36b4ad125bd97bd97b
 
-      # No `--jobs`: a private repo's runner has 2 vCPUs, and each job compiles every dependency.
-      #
-      # `core.quotepath=off`, as git otherwise writes a path that isn't ASCII in octal, which
-      # cargo-mutants can't parse, and the job would fail whatever else the pull request changes.
       - name: Mutants
         run: |
           git -c core.quotepath=off diff HEAD^1 HEAD > "$RUNNER_TEMP/pull-request.diff"

@@ -1,10 +1,3 @@
-//! What `queries::samples` holds on its own: the id that an archive target gives is its row's, the
-//! bound, the order and the next page of `list_after_public_id`, the counts of each state, a
-//! sample found by its secret's tag, whether one has it, and a second one with that tag refused,
-//! the guard of `archive_by_id`, which the feature can't reach, as it archives only a sample that
-//! it read as not archived, what `delete_archived_before` deletes, the oldest first, a batch at
-//! most, and what `find_archived_by_public_ids` finds of the samples that it names.
-
 use std::{
     num::{NonZeroU16, NonZeroUsize},
     sync::{
@@ -30,10 +23,8 @@ use time::OffsetDateTime;
 use tokio_postgres::NoTls;
 use uuid::Uuid;
 
-/// Far more than any test here waits for a connection.
 const CONNECTION_WAIT_MAX: WaitTimeout = WaitTimeout::new(Duration::from_secs(10)).unwrap();
 
-/// A second further on at each read, so that each transaction has a time of its own.
 fn stepping_clock() -> Arc<database::Clock> {
     let reads = AtomicI64::new(0);
     Arc::new(move || {
@@ -54,7 +45,6 @@ async fn setup() -> Result<(database::testing::TestDatabase, Database), database
     Ok((test_database, database))
 }
 
-/// A sample whose text is `text`, and whose other values are each the least its rule takes.
 fn sample(text: &str) -> Result<NewSample, Box<dyn std::error::Error>> {
     let v7 = Uuid::from_u128(0x0190_0000_0000_7000_8000_0000_0000_0000);
     Ok(NewSample {
@@ -71,13 +61,10 @@ fn sample(text: &str) -> Result<NewSample, Box<dyn std::error::Error>> {
     })
 }
 
-/// The tag of `secret` under the testing key.
 fn tag(secret: &str) -> samples::SecretBlindIndex {
     samples::SecretBlindIndex::generate(&blind_index::testing::indexes(), secret)
 }
 
-/// A sample of [`sample`]'s, with `text` for its secret too, sealed under the testing keys, as the
-/// column's class, beside its tag, and no note. So samples of two texts hold two secrets.
 async fn create(database: &Database, text: &str) -> Result<Sample, Box<dyn std::error::Error>> {
     let sample = sample(text)?;
     let secret: Ciphertext<samples::SecretClass> = seal::testing::cipher().seal(text)?;
@@ -88,8 +75,6 @@ async fn create(database: &Database, text: &str) -> Result<Sample, Box<dyn std::
     Ok(created.await?)
 }
 
-/// Archives the sample of `public_id`, with no look at whether it is archived, as the feature's
-/// gate would, or `None` where no sample has it.
 async fn archive(database: &Database, public_id: Uuidv7) -> Result<Option<Sample>, Error> {
     database
         .write(async |connection| {
@@ -103,8 +88,6 @@ async fn archive(database: &Database, public_id: Uuidv7) -> Result<Option<Sample
         .await
 }
 
-/// Each archive target holds the id that its sample's row holds, as a client outside `Database`
-/// reads it, and each id finds its own row and no other.
 #[tokio::test]
 async fn an_archive_target_holds_its_row_s_id_and_that_id_finds_it() {
     let (test_database, database) = setup().await.unwrap();
@@ -136,8 +119,6 @@ async fn an_archive_target_holds_its_row_s_id_and_that_id_finds_it() {
     }
 }
 
-/// Archived ones too, in the order of their public ids, after `after` or from the first, no more
-/// than `size`, and the last where more come after it.
 #[tokio::test]
 async fn lists_at_most_its_size_in_the_order_of_public_ids_after_the_one_given() {
     let (_test_database, database) = setup().await.unwrap();
@@ -146,7 +127,6 @@ async fn lists_at_most_its_size_in_the_order_of_public_ids_after_the_one_given()
         created.push(create(&database, text).await.unwrap());
     }
     created[1] = archive(&database, created[1].public_id).await.unwrap().unwrap();
-    // A second apart, so in the order they were made in, as their public ids start with it.
     let mut by_public_id = created.clone();
     by_public_id.sort_by_key(|sample| sample.public_id);
     assert_eq!(by_public_id, created);
@@ -169,7 +149,6 @@ async fn lists_at_most_its_size_in_the_order_of_public_ids_after_the_one_given()
     assert_eq!(list(Some(created[3].public_id), 5).await, (vec![], None));
 }
 
-/// The second archive, at a later time, touches no row, and the sample keeps the time of the first.
 #[tokio::test]
 async fn archive_by_id_leaves_an_archived_sample_s_time_as_it_was() {
     let (_test_database, database) = setup().await.unwrap();
@@ -185,8 +164,6 @@ async fn archive_by_id_leaves_an_archived_sample_s_time_as_it_was() {
     assert_eq!(found.await.unwrap(), Some(archived));
 }
 
-/// Each sample named that there is, archived or not, with the time of its archive, and none for a
-/// public id of no sample, nor for no public id.
 #[tokio::test]
 async fn finds_whether_each_sample_named_is_archived() {
     let (_test_database, database) = setup().await.unwrap();
@@ -216,7 +193,6 @@ async fn finds_whether_each_sample_named_is_archived() {
     assert_eq!(find(vec![]).await, []);
 }
 
-/// Each sample in the state it is in, and none twice.
 #[tokio::test]
 async fn counts_each_sample_in_its_state() {
     let (_test_database, database) = setup().await.unwrap();
@@ -234,8 +210,6 @@ async fn counts_each_sample_in_its_state() {
     assert_eq!(count().await, Counts { active: 2, archived: 1 });
 }
 
-/// The sample of a secret is found by the secret's tag, in any case, archived too, and a tag that
-/// no sample holds finds none.
 #[tokio::test]
 async fn finds_a_sample_by_its_secret_s_tag() {
     let (_test_database, database) = setup().await.unwrap();
@@ -258,8 +232,6 @@ async fn finds_a_sample_by_its_secret_s_tag() {
     assert_eq!(find("Recife").await, None);
 }
 
-/// Whether a sample has a secret's tag, in any case, archived too, as the find above would find
-/// it: a tag that no sample holds has none.
 #[tokio::test]
 async fn a_secret_s_tag_exists_where_a_sample_holds_it() {
     let (_test_database, database) = setup().await.unwrap();
@@ -280,8 +252,6 @@ async fn a_secret_s_tag_exists_where_a_sample_holds_it() {
     assert!(!exists("Recife").await);
 }
 
-/// A second sample with the first's secret, in another case, is refused by the column's unique
-/// index, and leaves the first the one sample.
 #[tokio::test]
 async fn a_second_sample_with_the_first_s_secret_is_refused_by_the_unique_index() {
     let (_test_database, database) = setup().await.unwrap();
@@ -305,8 +275,6 @@ async fn a_second_sample_with_the_first_s_secret_is_refused_by_the_unique_index(
     assert_eq!(found.await.unwrap(), Some(first));
 }
 
-/// Each sample archived before the time, and no other: not one archived at it, nor one that isn't
-/// archived.
 #[tokio::test]
 async fn deletes_only_the_samples_archived_before_the_time() {
     let (_test_database, database) = setup().await.unwrap();
@@ -337,8 +305,6 @@ async fn deletes_only_the_samples_archived_before_the_time() {
     assert_eq!(left().await, [created[0].clone(), created[3].clone()]);
 }
 
-/// A batch of the samples archived longest ago, and no more: of three, archived in an order that
-/// isn't that of their ids, a batch of two leaves the last archived.
 #[tokio::test]
 async fn deletes_a_batch_of_the_samples_archived_longest_ago_at_most() {
     let (_test_database, database) = setup().await.unwrap();

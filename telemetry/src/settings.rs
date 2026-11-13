@@ -1,7 +1,3 @@
-//! The types of the OTLP exporter's settings, each read from the text of its variable as the
-//! OpenTelemetry specification writes it. Each is parsed whole before the process starts, so a
-//! value that doesn't parse stops the boot, where the SDK would drop it and say nothing.
-
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt::{self, Debug, Display},
@@ -10,9 +6,6 @@ use std::{
 
 use http::{HeaderMap, HeaderName, HeaderValue, Uri, uri::Scheme};
 
-/// `OTEL_EXPORTER_OTLP_PROTOCOL`: the one protocol that the exporter speaks, OTLP over HTTP with
-/// protobuf, the spec's default for an SDK, and the one transport that Loki, Tempo and Mimir all
-/// take.
 #[derive(Debug, Default, PartialEq)]
 pub enum Protocol {
     #[default]
@@ -30,8 +23,6 @@ impl FromStr for Protocol {
     }
 }
 
-/// `OTEL_LOGS_EXPORTER`: whether logs go over OTLP, or stay on stdout alone, as for a deployment
-/// that collects stdout and would otherwise store each line twice.
 #[derive(Debug, Default, PartialEq)]
 pub enum LogsExporter {
     #[default]
@@ -51,8 +42,6 @@ impl FromStr for LogsExporter {
     }
 }
 
-/// Why a setting's text isn't its type. Its text never holds the value, as a header's can be a
-/// secret, so a caller names the value where it may.
 #[derive(Debug, PartialEq)]
 pub struct SettingError(&'static str);
 
@@ -64,15 +53,10 @@ impl Display for SettingError {
 
 impl std::error::Error for SettingError {}
 
-/// Where an OTLP receiver listens: an `http` URL, with a host and maybe a path. Not `https`, as
-/// the exporter has no TLS, so it would fail every export. Nothing in front of the host, as a
-/// credential there would be printed where an endpoint is: it goes in the headers.
 #[derive(PartialEq)]
 pub struct Endpoint(Uri);
 
 impl Endpoint {
-    /// The URL that a signal is sent to when its endpoint comes from the endpoint of all signals,
-    /// as the spec says: the signal's path, `v1/traces` and the others, after the endpoint's own.
     fn join(&self, signal: &str) -> Self {
         let base = self.0.to_string();
         let separator = if base.ends_with('/') { "" } else { "/" };
@@ -120,21 +104,12 @@ impl Debug for Endpoint {
     }
 }
 
-/// Whether logs go over OTLP, and to which endpoint of their own if any, as `OTEL_LOGS_EXPORTER`
-/// and `OTEL_EXPORTER_OTLP_LOGS_ENDPOINT` say together. Off has no endpoint, as one that is set
-/// while logs are off would go unused and say nothing.
 #[derive(Debug, PartialEq)]
 pub enum Logs {
-    /// Over OTLP, to their own endpoint, or under the endpoint of all signals where it is `None`.
     Otlp(Option<Endpoint>),
-    /// On stdout alone.
     Off,
 }
 
-/// Where each signal goes, if anywhere. One that has no endpoint of its own goes under the endpoint
-/// of all signals, and one with neither isn't exported, where the spec would send it to
-/// `localhost:4318`: so the process runs with no receiver until one is named. Logs that are off go
-/// nowhere, whatever the endpoint of all signals.
 #[derive(Debug, Default, PartialEq)]
 pub struct Endpoints {
     pub(crate) traces: Option<Endpoint>,
@@ -143,7 +118,6 @@ pub struct Endpoints {
 }
 
 impl Endpoints {
-    /// From `OTEL_EXPORTER_OTLP_ENDPOINT`, `all`, and each signal's own, which is taken as it is.
     #[must_use]
     pub fn new(
         all: Option<&Endpoint>,
@@ -164,14 +138,10 @@ impl Endpoints {
     }
 }
 
-/// `OTEL_EXPORTER_OTLP_HEADERS`: what each export request carries, such as a token. Its values are
-/// secret, so each is marked sensitive, its `Debug` names the headers and not what they hold, and
-/// an error names the entry by its place.
 #[derive(Default)]
 pub struct Headers(HeaderMap);
 
 impl Headers {
-    /// Each header, as the exporter's client puts it on a request, its value still sensitive.
     pub(crate) fn iter(&self) -> impl Iterator<Item = (&HeaderName, &HeaderValue)> {
         self.0.iter()
     }
@@ -195,7 +165,6 @@ impl FromStr for Headers {
     }
 }
 
-/// The names in order, as a `HeaderMap` holds them in no order of its own.
 impl Debug for Headers {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut names: Vec<_> = self.0.keys().map(HeaderName::as_str).collect();
@@ -204,12 +173,8 @@ impl Debug for Headers {
     }
 }
 
-/// The resource's attributes that the process names itself, which `OTEL_RESOURCE_ATTRIBUTES` may
-/// not set, as one or the other would win and say nothing.
 const OWN_ATTRIBUTES: [&str; 3] = ["service.name", "service.version", "service.instance.id"];
 
-/// `OTEL_RESOURCE_ATTRIBUTES`: what the resource of every signal carries besides what the process
-/// names itself, such as `service.namespace` and `deployment.environment.name`.
 #[derive(Debug, Default)]
 pub struct ResourceAttributes(BTreeMap<String, String>);
 
@@ -240,9 +205,6 @@ impl FromStr for ResourceAttributes {
     }
 }
 
-/// The entries of a list as the spec writes `OTEL_EXPORTER_OTLP_HEADERS` and
-/// `OTEL_RESOURCE_ATTRIBUTES`: `key=value` pairs between commas, each trimmed, and each value
-/// percent-decoded. Every entry must parse, where the SDK drops one that doesn't.
 fn entries(text: &str) -> Result<Vec<(String, String)>, SettingError> {
     let mut entries = Vec::new();
     for entry in text.split(',') {
@@ -260,15 +222,12 @@ fn entries(text: &str) -> Result<Vec<(String, String)>, SettingError> {
     Ok(entries)
 }
 
-/// `text` with each `%` and the two hex digits after it as the byte they stand for, or `None` if a
-/// `%` isn't followed by two, or the bytes aren't UTF-8.
 fn percent_decode(text: &str) -> Option<String> {
     let mut bytes = Vec::with_capacity(text.len());
     let mut rest = text.as_bytes();
     while let Some((&byte, after)) = rest.split_first() {
         if byte == b'%' {
             let (&high, &low) = (after.first()?, after.get(1)?);
-            // `from_str_radix` would take a sign too.
             let digit = |digit: u8| char::from(digit).to_digit(16);
             let value = digit(high)? * 16 + digit(low)?;
             bytes.push(u8::try_from(value).ok()?);
@@ -331,8 +290,6 @@ mod tests {
         }
     }
 
-    /// The spec's rule: a signal's own endpoint is taken as it is, and the endpoint of all
-    /// signals gets the signal's path after its own.
     #[test]
     fn each_signal_goes_to_its_own_endpoint_or_under_that_of_all() {
         let all =
@@ -366,7 +323,6 @@ mod tests {
         );
         assert_eq!(Endpoints::new(None, None, Logs::Otlp(None), None), Endpoints::default());
 
-        // Logs that are off go nowhere, though every other signal goes under the endpoint of all.
         let logs_off = Endpoints::new(Some(&endpoint("http://alloy")), None, Logs::Off, None);
         assert_eq!(logs_off.logs, None);
         assert_eq!(logs_off.traces, Some(endpoint("http://alloy/v1/traces")));

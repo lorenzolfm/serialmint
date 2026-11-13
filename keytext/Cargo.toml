@@ -5,9 +5,7 @@ edition = "2024"
 publish = false
 
 [dependencies]
-# A key in the environment is base64, of the standard alphabet, padded.
 base64 = { workspace = true }
-# What wipes the bytes that a key's text decodes to, the key's and those of text that isn't one.
 zeroize = { workspace = true }
 
 [lints]

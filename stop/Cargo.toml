@@ -4,15 +4,11 @@ version = "0.1.0"
 edition = "2024"
 publish = false
 
-# No crate of the workspace, and nothing of this project's in its code, as `telemetry` has none.
 [dependencies]
-# `rt`, for the set that the tasks run in, and `time`, for the deadline that they finish by.
 tokio = { workspace = true, features = ["rt", "time"] }
-# The token under `Stop` and `Guard`, which neither hands out, so that no observer can cancel it.
 tokio-util = { workspace = true }
 
 [dev-dependencies]
-# `test-util`, for a clock that a test of the deadline pauses.
 tokio = { workspace = true, features = ["rt", "test-util", "time"] }
 
 [lints]
