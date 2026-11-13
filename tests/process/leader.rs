@@ -314,11 +314,15 @@ async fn the_gauges_come_from_the_leader_alone() {
     let look = look(test_database.url()).await;
     let messages = "DELETE FROM outbox;
                     INSERT INTO outbox (
-                      address, payload, created_at, attempts, available_at, last_error, dead_at
+                      address, payload, created_at, attempts, available_at, last_error, dead_at,
+                      expires_at, expired_at
                     ) VALUES
-                      ('sample-created', '{}', now(), 0, now() + INTERVAL '1 day', NULL, NULL),
-                      ('sample-created', '{}', now(), 12, now(), 'refused', now()),
-                      ('a-removed-message', '{}', now(), 0, now(), NULL, NULL)";
+                      ('sample-created', '{}', now(), 0, now() + INTERVAL '1 day', NULL, NULL, NULL,
+                       NULL),
+                      ('sample-created', '{}', now(), 12, now(), 'refused', now(), NULL, NULL),
+                      ('sample-created', '{}', now(), 0, now(), NULL, NULL,
+                       now() + INTERVAL '1 second', now() + INTERVAL '1 second'),
+                      ('a-removed-message', '{}', now(), 0, now(), NULL, NULL, NULL, NULL)";
     look.batch_execute(messages).await.unwrap();
     let (leader, standby) =
         leader_and_standby("gauge", test_database.url(), &environment, &look).await;
@@ -337,7 +341,7 @@ async fn the_gauges_come_from_the_leader_alone() {
     let instances: Vec<_> = metrics.iter().filter_map(|(resource, _)| instance(resource)).collect();
     assert!(instances.iter().any(|exported| *exported != leader_instance), "{instances:?}");
 
-    let last_points = |name: &str, state: &str| {
+    let last_points = |name: &str, keys: &[&str]| {
         let gauges: Vec<_> = metrics.iter().filter(|(_, metric)| metric.name == name).collect();
         assert_ne!(gauges.len(), 0, "{name}: {metrics:?}");
         for (resource, _) in &gauges {
@@ -348,26 +352,33 @@ async fn the_gauges_come_from_the_leader_alone() {
         else {
             panic!("{last:?}")
         };
-        let mut points: Vec<(String, i64)> = gauge
+        let mut points: Vec<(Vec<String>, i64)> = gauge
             .data_points
             .iter()
             .map(|point| {
-                let state = crate::collector::attribute(&point.attributes, state).unwrap();
+                let attribute = |key| crate::collector::attribute(&point.attributes, key).unwrap();
                 let Some(opentelemetry_proto::tonic::metrics::v1::number_data_point::Value::AsInt(
                     count,
                 )) = point.value
                 else {
                     panic!("{point:?}")
                 };
-                (state, count)
+                (keys.iter().copied().map(attribute).collect(), count)
             })
             .collect();
         points.sort();
         points
     };
-    let samples = last_points("scaffold.samples", "sample.state");
-    assert_eq!(samples, [("active".to_owned(), 1), ("archived".to_owned(), 0)]);
-    let outbox = last_points("scaffold.outbox", "message.state");
-    let each = [("dead", 1), ("unhandled", 1), ("waiting", 1)];
-    assert_eq!(outbox, each.map(|(state, count)| (state.to_owned(), count)));
+    let samples = last_points("scaffold.samples", &["sample.state"]);
+    assert_eq!(samples, [(vec!["active".to_owned()], 1), (vec!["archived".to_owned()], 0)]);
+    let outbox = last_points("scaffold.outbox", &["message.state", "message.address"]);
+    let each = [
+        ("dead", "sample-created", 1),
+        ("expired", "sample-created", 1),
+        ("unhandled", "a-removed-message", 1),
+        ("waiting", "sample-created", 1),
+    ];
+    let each =
+        each.map(|(state, address, count)| (vec![state.to_owned(), address.to_owned()], count));
+    assert_eq!(outbox, each);
 }

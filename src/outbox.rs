@@ -1,4 +1,4 @@
-pub use database::queries::outbox::{Address, MessageId};
+pub use database::queries::outbox::{Address, MessageId, TimeToLive};
 use tracing::Instrument as _;
 
 #[derive(Clone)]
@@ -12,6 +12,8 @@ type ClaimError = Box<dyn std::error::Error + Send + Sync>;
 
 pub trait Message: serde::Serialize + serde::de::DeserializeOwned + Send + Sync + 'static {
     const ADDRESS: database::queries::outbox::Address;
+
+    const TIME_TO_LIVE: Option<database::queries::outbox::TimeToLive>;
 }
 
 pub trait InDatabase: Message {
@@ -160,6 +162,7 @@ fn deliver_outside<M: Outside>(
 pub struct Outgoing {
     address: database::queries::outbox::Address,
     payload: database::queries::outbox::Payload,
+    time_to_live: Option<database::queries::outbox::TimeToLive>,
 }
 
 #[derive(Debug)]
@@ -184,7 +187,7 @@ impl Outgoing {
         let value = serde_json::to_value(message).map_err(OutgoingError::Json)?;
         let payload =
             database::queries::outbox::Payload::new(value).map_err(OutgoingError::TooLarge)?;
-        Ok(Self { address: M::ADDRESS, payload })
+        Ok(Self { address: M::ADDRESS, payload, time_to_live: M::TIME_TO_LIVE })
     }
 }
 
@@ -192,13 +195,22 @@ pub async fn send(
     connection: &mut database::WriteConnection<'_>,
     outgoing: &Outgoing,
 ) -> Result<database::queries::outbox::MessageId, database::Error> {
-    database::queries::outbox::send(connection, outgoing.address, &outgoing.payload).await
+    database::queries::outbox::send(
+        connection,
+        outgoing.address,
+        &outgoing.payload,
+        outgoing.time_to_live,
+    )
+    .await
 }
 
 pub const BATCH: std::num::NonZeroU16 = std::num::NonZeroU16::new(4).unwrap();
 
 #[expect(clippy::as_conversions, reason = "a u16 to a usize, which widens, as `From` isn't const")]
 const BURIED_MAX: usize = BATCH.get() as usize + BATCH_IN_DATABASE.get() as usize;
+
+#[expect(clippy::as_conversions, reason = "a u16 to a usize, which widens, as `From` isn't const")]
+const CLAIM_EXPIRED_MAX: usize = 2 * database::queries::outbox::EXPIRED_MAX.get() as usize;
 
 pub const BATCH_IN_DATABASE: std::num::NonZeroU16 = std::num::NonZeroU16::MIN;
 
@@ -278,6 +290,27 @@ impl Outbox {
         &self,
         addresses: impl IntoIterator<Item = database::queries::outbox::Address>,
     ) -> bool {
+        let (outside, in_database) = self.by_kind(addresses);
+        assert!(outside <= usize::from(BATCH.get()), "{outside} outside messages");
+        assert!(
+            in_database <= usize::from(BATCH_IN_DATABASE.get()),
+            "{in_database} in-database messages"
+        );
+        outside == usize::from(BATCH.get()) || in_database == usize::from(BATCH_IN_DATABASE.get())
+    }
+
+    fn expired_full(&self, expired: &[database::queries::outbox::Expired]) -> bool {
+        let (outside, in_database) = self.by_kind(expired.iter().map(|expired| expired.address));
+        let most = usize::from(database::queries::outbox::EXPIRED_MAX.get());
+        assert!(outside <= most, "{outside} outside messages expired");
+        assert!(in_database <= most, "{in_database} in-database messages expired");
+        outside == most || in_database == most
+    }
+
+    fn by_kind(
+        &self,
+        addresses: impl IntoIterator<Item = database::queries::outbox::Address>,
+    ) -> (usize, usize) {
         let (mut outside, mut in_database) = (0_usize, 0_usize);
         for address in addresses {
             match self.handler(address).kind {
@@ -285,12 +318,7 @@ impl Outbox {
                 Kind::InDatabase => in_database += 1,
             }
         }
-        assert!(outside <= usize::from(BATCH.get()), "{outside} outside messages");
-        assert!(
-            in_database <= usize::from(BATCH_IN_DATABASE.get()),
-            "{in_database} in-database messages"
-        );
-        outside == usize::from(BATCH.get()) || in_database == usize::from(BATCH_IN_DATABASE.get())
+        (outside, in_database)
     }
 
     fn handler(&self, address: database::queries::outbox::Address) -> &'static Handler {
@@ -397,7 +425,15 @@ fn merged(
             messages.extend(in_database.messages);
             let next_due = outside.next_due.into_iter().chain(in_database.next_due).min();
             let buried = outside.buried + in_database.buried;
-            database::queries::outbox::Claim { now: outside.now, messages, buried, next_due }
+            let mut expired = outside.expired;
+            expired.extend(in_database.expired);
+            database::queries::outbox::Claim {
+                now: outside.now,
+                messages,
+                expired,
+                buried,
+                next_due,
+            }
         },
         (None, None) => unreachable!("a worker with no handler claims nothing"),
     }
@@ -575,9 +611,11 @@ impl Worker {
         if claim.buried > 0 {
             tracing::error!(buried = claim.buried, "outbox messages are dead, their last try lost");
         }
+        log_expired(&claim.expired);
         let again = self
             .outbox
-            .came_full(claim.messages.iter().map(database::queries::outbox::Claimed::address));
+            .came_full(claim.messages.iter().map(database::queries::outbox::Claimed::address))
+            || self.outbox.expired_full(&claim.expired);
         let due = |at: time::OffsetDateTime| at_instant(answered, claim.now, at);
         let mut first_due = claim.next_due.map(due);
 
@@ -631,6 +669,14 @@ impl Worker {
             tracing::warn!(%error, "the outbox's turn to claim ended with its session");
         }
         Ok(Some(claim?))
+    }
+}
+
+fn log_expired(expired: &[database::queries::outbox::Expired]) {
+    assert!(expired.len() <= CLAIM_EXPIRED_MAX, "{} expired", expired.len());
+    for database::queries::outbox::Expired { id, address } in expired {
+        let (id, address) = (**id, address.get());
+        tracing::warn!(message.id = id, message.address = address, "an outbox message expired");
     }
 }
 
@@ -742,25 +788,34 @@ pub async fn gauge(
     let gauge = opentelemetry::global::meter(env!("CARGO_PKG_NAME"))
         .u64_gauge("scaffold.outbox")
         .with_unit("{message}")
-        .with_description("The messages that the outbox holds, by state, from the leader alone")
+        .with_description(
+            "The messages that the outbox holds, by state and address, from the leader alone",
+        )
         .build();
+    let mut shown = std::collections::BTreeSet::new();
     loop {
-        let addresses = addresses.clone();
+        let named = addresses.clone();
         let count = database.read(async move |connection| {
-            database::queries::outbox::count_by_state(connection, &addresses).await
+            database::queries::outbox::count_by_state(connection, &named).await
         });
         let counted = tokio::select! {
             () = stop.closed() => return,
             counted = count => counted,
         };
         match counted {
-            Ok(database::queries::outbox::Counts { waiting, unhandled, dead }) => {
-                gauge.record(waiting, &[opentelemetry::KeyValue::new("message.state", "waiting")]);
-                gauge.record(
-                    unhandled,
-                    &[opentelemetry::KeyValue::new("message.state", "unhandled")],
-                );
-                gauge.record(dead, &[opentelemetry::KeyValue::new("message.state", "dead")]);
+            Ok(counts) => {
+                if counts.more {
+                    tracing::warn!("the outbox holds messages of more addresses than it counts");
+                }
+                let points = points(&addresses, counts, &shown);
+                for ((state, address), count) in &points {
+                    let attributes = [
+                        opentelemetry::KeyValue::new("message.state", *state),
+                        opentelemetry::KeyValue::new("message.address", address.clone()),
+                    ];
+                    gauge.record(*count, &attributes);
+                }
+                shown = held(points, &shown);
             },
             Err(error) => tracing::warn!(%error, "the outbox's messages weren't counted"),
         }
@@ -769,6 +824,39 @@ pub async fn gauge(
             () = tokio::time::sleep(telemetry::METRICS_INTERVAL) => {},
         }
     }
+}
+
+type Point = (&'static str, String);
+
+fn points(
+    handled: &[database::queries::outbox::Address],
+    counts: database::queries::outbox::Counts,
+    shown: &std::collections::BTreeSet<Point>,
+) -> std::collections::BTreeMap<Point, u64> {
+    let database::queries::outbox::Counts { waiting, unhandled, dead, expired, more } = counts;
+    let mut points: std::collections::BTreeMap<Point, u64> = if more {
+        std::collections::BTreeMap::new()
+    } else {
+        shown.iter().map(|point| (point.clone(), 0)).collect()
+    };
+    points.extend(handled.iter().map(|address| (("waiting", address.get().to_owned()), 0)));
+    let states = [("waiting", waiting), ("unhandled", unhandled), ("dead", dead)];
+    for (state, counted) in states.into_iter().chain([("expired", expired)]) {
+        for database::queries::outbox::AddressCount { address, messages } in counted {
+            points.insert((state, address), messages);
+        }
+    }
+    points
+}
+
+fn held(
+    points: std::collections::BTreeMap<Point, u64>,
+    shown: &std::collections::BTreeSet<Point>,
+) -> std::collections::BTreeSet<Point> {
+    let unrecorded: Vec<Point> =
+        shown.iter().filter(|point| !points.contains_key(*point)).cloned().collect();
+    let recorded = points.into_iter().filter(|(_, count)| *count > 0).map(|(point, _)| point);
+    recorded.chain(unrecorded).collect()
 }
 
 async fn put_back(
@@ -785,6 +873,10 @@ async fn put_back(
         },
         Ok(database::queries::outbox::PutBack::Dead) => {
             tracing::error!(error, "an outbox message failed its last try, and is dead");
+            None
+        },
+        Ok(database::queries::outbox::PutBack::Expired) => {
+            tracing::warn!(error, "an outbox message failed, and expired");
             None
         },
         Ok(database::queries::outbox::PutBack::Lost) => {
@@ -806,6 +898,7 @@ mod tests {
 
     impl crate::outbox::Message for First {
         const ADDRESS: crate::outbox::Address = crate::outbox::Address::new("first");
+        const TIME_TO_LIVE: Option<crate::outbox::TimeToLive> = None;
     }
 
     impl crate::outbox::Outside for First {
@@ -823,6 +916,7 @@ mod tests {
 
     impl crate::outbox::Message for Second {
         const ADDRESS: crate::outbox::Address = crate::outbox::Address::new("second");
+        const TIME_TO_LIVE: Option<crate::outbox::TimeToLive> = None;
     }
 
     impl crate::outbox::Outside for Second {
@@ -840,6 +934,7 @@ mod tests {
 
     impl crate::outbox::Message for AlsoFirst {
         const ADDRESS: crate::outbox::Address = crate::outbox::Address::new("first");
+        const TIME_TO_LIVE: Option<crate::outbox::TimeToLive> = None;
     }
 
     impl crate::outbox::Outside for AlsoFirst {
@@ -857,6 +952,7 @@ mod tests {
 
     impl crate::outbox::Message for Third {
         const ADDRESS: crate::outbox::Address = crate::outbox::Address::new("third");
+        const TIME_TO_LIVE: Option<crate::outbox::TimeToLive> = None;
     }
 
     impl crate::outbox::InDatabase for Third {
@@ -912,8 +1008,77 @@ mod tests {
     }
 
     #[test]
+    fn the_gauge_has_each_address_in_each_state_and_a_point_that_ended_at_zero() {
+        let count = |address: &str, messages| database::queries::outbox::AddressCount {
+            address: address.to_owned(),
+            messages,
+        };
+        let counts = database::queries::outbox::Counts {
+            waiting: vec![count("first", 2)],
+            unhandled: vec![count("removed", 1)],
+            dead: vec![count("first", 3)],
+            expired: vec![count("second", 4)],
+            more: false,
+        };
+        let before = std::collections::BTreeSet::from([
+            ("dead", "first".to_owned()),
+            ("dead", "second".to_owned()),
+        ]);
+
+        let recorded = crate::outbox::points(&[First::ADDRESS, Second::ADDRESS], counts, &before);
+        let expected = [
+            ("dead", "first", 3),
+            ("dead", "second", 0),
+            ("expired", "second", 4),
+            ("unhandled", "removed", 1),
+            ("waiting", "first", 2),
+            ("waiting", "second", 0),
+        ];
+        let expected = expected.map(|(state, address, count)| ((state, address.to_owned()), count));
+        assert_eq!(recorded, std::collections::BTreeMap::from(expected));
+        let shown = [
+            ("dead", "first"),
+            ("expired", "second"),
+            ("unhandled", "removed"),
+            ("waiting", "first"),
+        ];
+        let shown = shown.map(|(state, address)| (state, address.to_owned()));
+        assert_eq!(crate::outbox::held(recorded, &before), std::collections::BTreeSet::from(shown));
+    }
+
+    #[test]
+    fn a_point_that_a_count_of_more_addresses_left_out_keeps_its_last_count() {
+        let count = |address: &str, messages| database::queries::outbox::AddressCount {
+            address: address.to_owned(),
+            messages,
+        };
+        let counts = database::queries::outbox::Counts {
+            waiting: vec![],
+            unhandled: vec![],
+            dead: vec![count("first", 3)],
+            expired: vec![],
+            more: true,
+        };
+        let before = std::collections::BTreeSet::from([
+            ("dead", "first".to_owned()),
+            ("dead", "second".to_owned()),
+        ]);
+
+        let recorded = crate::outbox::points(&[First::ADDRESS], counts, &before);
+        let expected = [("dead", "first", 3), ("waiting", "first", 0)];
+        let expected = expected.map(|(state, address, count)| ((state, address.to_owned()), count));
+        assert_eq!(recorded, std::collections::BTreeMap::from(expected));
+        assert_eq!(crate::outbox::held(recorded, &before), before);
+    }
+
+    #[test]
     fn a_claim_buries_five_at_most() {
         assert_eq!(crate::outbox::BURIED_MAX, 5);
+    }
+
+    #[test]
+    fn a_claim_of_both_kinds_expires_a_hundred_and_twenty_eight_at_most() {
+        assert_eq!(crate::outbox::CLAIM_EXPIRED_MAX, 128);
     }
 
     #[test]
@@ -928,6 +1093,7 @@ mod tests {
         let claim = |buried, next_due| database::queries::outbox::Claim {
             now,
             messages: vec![],
+            expired: vec![],
             buried,
             next_due,
         };

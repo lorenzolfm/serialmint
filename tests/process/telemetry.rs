@@ -760,7 +760,7 @@ async fn a_sample_s_message_is_handled_after_its_write_in_a_trace_of_its_own() {
 }
 
 #[tokio::test]
-async fn a_last_try_whose_claim_expired_is_buried_and_said_at_error() {
+async fn a_last_try_whose_claim_lapsed_is_buried_and_said_at_error() {
     let test_database = database::testing::test_database().await;
     let (client, connection) =
         tokio_postgres::connect(test_database.url(), tokio_postgres::NoTls).await.unwrap();
@@ -773,7 +773,7 @@ async fn a_last_try_whose_claim_expired_is_buried_and_said_at_error() {
         .await
         .unwrap();
     let booted =
-        crate::booted::Booted::start("a_last_try_whose_claim_expired", test_database.url(), &[])
+        crate::booted::Booted::start("a_last_try_whose_claim_lapsed", test_database.url(), &[])
             .await;
     tokio::time::timeout(crate::WAIT_MAX, async {
         let dead = "SELECT count(*) FROM outbox WHERE dead_at IS NOT NULL";
@@ -788,6 +788,37 @@ async fn a_last_try_whose_claim_expired_is_buried_and_said_at_error() {
 
     let said = lines_with(&ended.stdout, &[" ERROR ", "outbox messages are dead", "buried=1"]);
     assert_eq!(said.len(), 1, "{}", ended.stdout);
+}
+
+#[tokio::test]
+async fn a_message_past_its_expiry_is_left_expired_and_said_at_warn() {
+    let test_database = database::testing::test_database().await;
+    let (client, connection) =
+        tokio_postgres::connect(test_database.url(), tokio_postgres::NoTls).await.unwrap();
+    tokio::spawn(connection);
+    let sent =
+        "INSERT INTO outbox (address, payload, created_at, attempts, available_at, expires_at)
+                VALUES ('sample-created', '{}', now() - INTERVAL '1 minute', 0,
+                  now() - INTERVAL '1 minute', now() - INTERVAL '1 second')
+                RETURNING id";
+    let id: i64 = client.query_one(sent, &[]).await.unwrap().get(0);
+    let booted =
+        crate::booted::Booted::start("a_message_past_its_expiry", test_database.url(), &[]).await;
+    tokio::time::timeout(crate::WAIT_MAX, async {
+        let expired = "SELECT count(*) FROM outbox WHERE expired_at IS NOT NULL";
+        while client.query_one(expired, &[]).await.unwrap().get::<_, i64>(0) == 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let ended = booted.terminate().await;
+    ended.well();
+
+    let id = format!("message.id={id}");
+    let said = lines_with(&ended.stdout, &[" WARN ", "an outbox message expired", &id]);
+    assert_eq!(said.len(), 1, "{}", ended.stdout);
+    assert!(said[0].contains("sample-created"), "{}", said[0]);
 }
 
 #[tokio::test]

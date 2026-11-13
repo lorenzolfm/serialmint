@@ -302,6 +302,7 @@ pub struct Created {
 
 impl crate::outbox::Message for Created {
     const ADDRESS: crate::outbox::Address = crate::outbox::Address::new("sample-created");
+    const TIME_TO_LIVE: Option<crate::outbox::TimeToLive> = None;
 }
 
 impl crate::outbox::Outside for Created {

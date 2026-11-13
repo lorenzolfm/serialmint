@@ -85,13 +85,14 @@ struct Row {
     claimed: bool,
     last_error: Option<String>,
     dead: bool,
+    expired: bool,
 }
 
 async fn rows(client: &tokio_postgres::Client) -> Vec<Row> {
     let rows = client
         .query(
             "SELECT id::text, attempts::smallint, claim IS NOT NULL, last_error::text,
-               dead_at IS NOT NULL
+               dead_at IS NOT NULL, expired_at IS NOT NULL
              FROM outbox ORDER BY id",
             &[],
         )
@@ -103,6 +104,7 @@ async fn rows(client: &tokio_postgres::Client) -> Vec<Row> {
         claimed: row.get(2),
         last_error: row.get(3),
         dead: row.get(4),
+        expired: row.get(5),
     };
     rows.iter().map(row).collect()
 }
@@ -155,6 +157,7 @@ struct Ping;
 
 impl scaffold::outbox::Message for Ping {
     const ADDRESS: scaffold::outbox::Address = scaffold::outbox::Address::new("ping");
+    const TIME_TO_LIVE: Option<scaffold::outbox::TimeToLive> = None;
 }
 
 impl scaffold::outbox::Outside for Ping {
@@ -274,6 +277,7 @@ struct Applied {
 
 impl scaffold::outbox::Message for Applied {
     const ADDRESS: scaffold::outbox::Address = scaffold::outbox::Address::new("applied");
+    const TIME_TO_LIVE: Option<scaffold::outbox::TimeToLive> = None;
 }
 
 impl scaffold::outbox::InDatabase for Applied {
@@ -300,6 +304,7 @@ struct Touched {
 
 impl scaffold::outbox::Message for Touched {
     const ADDRESS: scaffold::outbox::Address = scaffold::outbox::Address::new("touched");
+    const TIME_TO_LIVE: Option<scaffold::outbox::TimeToLive> = None;
 }
 
 struct Touching(scaffold::outbox::MessageId);
@@ -380,6 +385,7 @@ struct Refused;
 
 impl scaffold::outbox::Message for Refused {
     const ADDRESS: scaffold::outbox::Address = scaffold::outbox::Address::new("refused");
+    const TIME_TO_LIVE: Option<scaffold::outbox::TimeToLive> = None;
 }
 
 impl scaffold::outbox::Outside for Refused {
@@ -463,6 +469,124 @@ async fn a_failing_handler_is_tried_after_each_pause_and_after_the_last_its_mess
     assert_eq!(rows(&client).await, [row]);
 }
 
+static STALE_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Stale;
+
+impl scaffold::outbox::Message for Stale {
+    const ADDRESS: scaffold::outbox::Address = scaffold::outbox::Address::new("stale");
+    const TIME_TO_LIVE: Option<scaffold::outbox::TimeToLive> =
+        Some(scaffold::outbox::TimeToLive::new(std::time::Duration::from_secs(4)));
+}
+
+impl scaffold::outbox::Outside for Stale {
+    fn handle(
+        _: scaffold::outbox::Context,
+        _: scaffold::outbox::MessageId,
+        _: Self,
+    ) -> impl Future<Output = Result<(), scaffold::outbox::Error>> {
+        let call = STALE_CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        std::future::ready(Err(format!("refused, call {call}").into()))
+    }
+}
+
+static STALES: [scaffold::outbox::Handler; 1] = [scaffold::outbox::Handler::outside::<Stale>()];
+
+fn set_clock() -> (std::sync::Arc<std::sync::atomic::AtomicI64>, std::sync::Arc<database::Clock>) {
+    let microseconds =
+        std::sync::Arc::new(std::sync::atomic::AtomicI64::new(1_762_599_960_000_000_i64));
+    let read = std::sync::Arc::clone(&microseconds);
+    let clock = std::sync::Arc::new(move || {
+        let at = read.load(std::sync::atomic::Ordering::SeqCst);
+        time::OffsetDateTime::UNIX_EPOCH + time::Duration::microseconds(at)
+    });
+    (microseconds, clock)
+}
+
+async fn until_expired(client: &tokio_postgres::Client) -> Row {
+    let expired = async || {
+        let rows = rows(client).await;
+        let [row] = &rows[..] else { return None };
+        row.expired.then(|| row.clone())
+    };
+    until("the message expired", expired).await
+}
+
+#[tokio::test]
+async fn a_failing_handler_s_message_expires_before_its_last_try_and_is_never_tried_again() {
+    let (test_database, client) = setup().await;
+    let (microseconds, clock) = set_clock();
+    let start = microseconds.load(std::sync::atomic::Ordering::SeqCst);
+    let database = database_with(test_database.url(), clock);
+    let worker = Worker::start(&STALES, database.clone(), std::time::Duration::from_millis(10));
+    until_listening(&client, 1).await;
+    send(&database, &Stale).await;
+
+    let second = i64::try_from(std::time::Duration::from_secs(1).as_micros()).unwrap();
+    for (tries, due) in [(1, start + second), (2, start + 3 * second)] {
+        let put_back = async || {
+            let rows = rows(&client).await;
+            let [row] = &rows[..] else { return None };
+            (row.attempts == tries && !row.claimed).then(|| row.clone())
+        };
+        until("the try put back", put_back).await;
+        assert_eq!(available_at(&client).await, due);
+        microseconds.store(due, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    let row = until_expired(&client).await;
+    let state = (row.attempts, row.claimed, row.last_error.clone(), row.dead);
+    assert_eq!(state, (3, false, Some("refused, call 3".to_owned()), false));
+    let year = i64::try_from(std::time::Duration::from_hours(24 * 365).as_micros()).unwrap();
+    microseconds.fetch_add(year, std::sync::atomic::Ordering::SeqCst);
+    tokio::time::sleep(QUIET).await;
+    worker.stop().await;
+    assert_eq!(STALE_CALLS.load(std::sync::atomic::Ordering::SeqCst), 3);
+    assert_eq!(rows(&client).await, [row]);
+}
+
+#[tokio::test]
+async fn a_message_whose_expiry_passes_with_no_worker_up_is_never_handled() {
+    let (test_database, client) = setup().await;
+    let (microseconds, clock) = set_clock();
+    let database = database_with(test_database.url(), clock);
+    send(&database, &Stale).await;
+    let four = i64::try_from(std::time::Duration::from_secs(4).as_micros()).unwrap();
+    microseconds.fetch_add(four, std::sync::atomic::Ordering::SeqCst);
+
+    let worker = Worker::start(&STALES, database.clone(), HOUR);
+    let row = until_expired(&client).await;
+    worker.stop().await;
+    let state = (row.attempts, row.claimed, row.last_error, row.dead);
+    assert_eq!(state, (0, false, None, false));
+    assert_eq!(STALE_CALLS.load(std::sync::atomic::Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn a_backlog_past_its_expiry_is_expired_whole_before_the_next_poll() {
+    let (test_database, client) = setup().await;
+    let (microseconds, clock) = set_clock();
+    let database = database_with(test_database.url(), clock);
+    let backlog = 2 * usize::from(database::queries::outbox::EXPIRED_MAX.get()) + 1;
+    for _ in 0..backlog {
+        send(&database, &Stale).await;
+    }
+    let four = i64::try_from(std::time::Duration::from_secs(4).as_micros()).unwrap();
+    microseconds.fetch_add(four, std::sync::atomic::Ordering::SeqCst);
+
+    let worker = Worker::start(&STALES, database.clone(), HOUR);
+    let expired = async || {
+        let rows = rows(&client).await;
+        rows.iter().all(|row| row.expired).then_some(rows)
+    };
+    let rows = until("the backlog expired", expired).await;
+    worker.stop().await;
+    assert_eq!(rows.len(), backlog);
+    assert!(rows.iter().all(|row| row.attempts == 0 && !row.dead), "{rows:?}");
+    assert_eq!(STALE_CALLS.load(std::sync::atomic::Ordering::SeqCst), 0);
+}
+
 static HANG_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -470,6 +594,7 @@ struct Hangs;
 
 impl scaffold::outbox::Message for Hangs {
     const ADDRESS: scaffold::outbox::Address = scaffold::outbox::Address::new("hangs");
+    const TIME_TO_LIVE: Option<scaffold::outbox::TimeToLive> = None;
 }
 
 impl scaffold::outbox::Outside for Hangs {
@@ -501,7 +626,7 @@ async fn child_whose_handler_hangs() {
 }
 
 #[tokio::test]
-async fn a_worker_killed_mid_handler_leaves_its_message_until_its_claim_expires() {
+async fn a_worker_killed_mid_handler_leaves_its_message_until_its_claim_lapses() {
     let (test_database, client) = setup().await;
     let database = database_on(test_database.url());
     send(&database, &Hangs).await;
@@ -548,6 +673,7 @@ struct Held;
 
 impl scaffold::outbox::Message for Held {
     const ADDRESS: scaffold::outbox::Address = scaffold::outbox::Address::new("held");
+    const TIME_TO_LIVE: Option<scaffold::outbox::TimeToLive> = None;
 }
 
 impl scaffold::outbox::Outside for Held {
@@ -602,6 +728,7 @@ struct Large {
 
 impl scaffold::outbox::Message for Large {
     const ADDRESS: scaffold::outbox::Address = scaffold::outbox::Address::new("large");
+    const TIME_TO_LIVE: Option<scaffold::outbox::TimeToLive> = None;
 }
 
 impl scaffold::outbox::Outside for Large {
@@ -642,6 +769,7 @@ enum Fault {
 
 impl scaffold::outbox::Message for Faulty {
     const ADDRESS: scaffold::outbox::Address = scaffold::outbox::Address::new("faulty");
+    const TIME_TO_LIVE: Option<scaffold::outbox::TimeToLive> = None;
 }
 
 impl scaffold::outbox::Outside for Faulty {
@@ -735,6 +863,7 @@ struct Patient;
 
 impl scaffold::outbox::Message for Patient {
     const ADDRESS: scaffold::outbox::Address = scaffold::outbox::Address::new("patient");
+    const TIME_TO_LIVE: Option<scaffold::outbox::TimeToLive> = None;
 }
 
 impl scaffold::outbox::Outside for Patient {
@@ -832,6 +961,7 @@ struct Slow;
 
 impl scaffold::outbox::Message for Slow {
     const ADDRESS: scaffold::outbox::Address = scaffold::outbox::Address::new("slow");
+    const TIME_TO_LIVE: Option<scaffold::outbox::TimeToLive> = None;
 }
 
 impl scaffold::outbox::InDatabase for Slow {
@@ -878,6 +1008,7 @@ struct Quick;
 
 impl scaffold::outbox::Message for Quick {
     const ADDRESS: scaffold::outbox::Address = scaffold::outbox::Address::new("quick");
+    const TIME_TO_LIVE: Option<scaffold::outbox::TimeToLive> = None;
 }
 
 impl scaffold::outbox::Outside for Quick {
@@ -897,6 +1028,7 @@ struct Stuck;
 
 impl scaffold::outbox::Message for Stuck {
     const ADDRESS: scaffold::outbox::Address = scaffold::outbox::Address::new("stuck");
+    const TIME_TO_LIVE: Option<scaffold::outbox::TimeToLive> = None;
 }
 
 impl scaffold::outbox::InDatabase for Stuck {

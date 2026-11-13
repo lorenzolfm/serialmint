@@ -78,6 +78,8 @@ doctests! {
     sealed_column_compared_with_bytes: fails E0277,
     select_and_return_a_struct_as_selectable: runs,
     tautology_column_compared_with_a_bool: fails E0277,
+    time_to_live_of_part_of_a_second: fails E0080,
+    time_to_live_of_whole_seconds: runs,
     update_on_a_read_connection: fails E0308,
     update_on_a_write_connection: runs,
     uuidv7_built_by_hand: fails E0423,

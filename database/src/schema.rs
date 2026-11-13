@@ -154,6 +154,8 @@ diesel::table! {
         claim -> Nullable<Uuidv7>,
         last_error -> Nullable<OutboxError>,
         dead_at -> Nullable<Timestamptz>,
+        expires_at -> Nullable<Timestamptz>,
+        expired_at -> Nullable<Timestamptz>,
     }
 }
 
