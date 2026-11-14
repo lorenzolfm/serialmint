@@ -2,6 +2,14 @@
 
 pub mod sql_types {
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "admin_password_source"))]
+    pub struct AdminPasswordSource;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "admin_session_end"))]
+    pub struct AdminSessionEnd;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
     #[diesel(postgres_type(name = "argon2id_hash"))]
     pub struct Argon2idHash;
 
@@ -74,6 +82,10 @@ pub mod sql_types {
     pub struct SealedSensitive;
 
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "sha256"))]
+    pub struct Sha256;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
     #[diesel(postgres_type(name = "tautology"))]
     pub struct Tautology;
 
@@ -84,11 +96,40 @@ pub mod sql_types {
 
 diesel::table! {
     use diesel::sql_types::*;
+    use super::sql_types::Sha256;
+    use super::sql_types::AdminSessionEnd;
+
+    admin_sessions (id) {
+        id -> Int8,
+        admin_user_id -> Int4,
+        token_sha256 -> Nullable<Sha256>,
+        created_at -> Timestamptz,
+        last_seen_at -> Timestamptz,
+        ended_at -> Nullable<Timestamptz>,
+        ended_by -> Nullable<AdminSessionEnd>,
+    }
+}
+
+diesel::table! {
+    use diesel::sql_types::*;
+    use super::sql_types::AdminPasswordSource;
+    use super::sql_types::Argon2idHash;
+
+    admin_user_passwords (admin_user_id) {
+        admin_user_id -> Int4,
+        source -> AdminPasswordSource,
+        password_hash -> Argon2idHash,
+        set_at -> Timestamptz,
+    }
+}
+
+diesel::table! {
+    use diesel::sql_types::*;
     use super::sql_types::Uuidv7;
     use super::sql_types::SealedSensitive;
     use super::sql_types::BlindIndex;
-    use super::sql_types::Argon2idHash;
     use super::sql_types::Hostname;
+    use super::sql_types::NonNegativeInteger;
 
     admin_users (id) {
         id -> Int4,
@@ -96,8 +137,11 @@ diesel::table! {
         created_at -> Timestamptz,
         email -> SealedSensitive,
         email_blind_index -> BlindIndex,
-        password_hash -> Argon2idHash,
         created_on_host -> Hostname,
+        failed_sign_ins -> NonNegativeInteger,
+        last_failed_at -> Nullable<Timestamptz>,
+        locked_until -> Nullable<Timestamptz>,
+        deactivated_at -> Nullable<Timestamptz>,
     }
 }
 
@@ -202,3 +246,6 @@ diesel::table! {
         uuidv7 -> Uuidv7,
     }
 }
+
+diesel::joinable!(admin_sessions -> admin_users (admin_user_id));
+diesel::joinable!(admin_user_passwords -> admin_users (admin_user_id));

@@ -17,6 +17,7 @@ pub struct Booted {
     _test_database: Option<database::testing::TestDatabase>,
     pub grpc_address: std::net::SocketAddr,
     pub rest_address: std::net::SocketAddr,
+    pub admin_address: std::net::SocketAddr,
     lines: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
     stdout: tokio::task::JoinHandle<String>,
     stderr: tokio::task::JoinHandle<String>,
@@ -41,15 +42,24 @@ impl Booted {
         let lines = std::sync::Arc::default();
         let stdout = read_bound(child.stdout.take().unwrap(), bound, std::sync::Arc::clone(&lines));
         let stderr = read_all(child.stderr.take().unwrap());
-        let Ok((grpc_address, rest_address)) =
+        let Ok(Addresses { grpc: grpc_address, rest: rest_address, admin: admin_address }) =
             tokio::time::timeout(crate::WAIT_MAX, addresses).await.unwrap()
         else {
             let status = child.wait().await.unwrap();
             let (stdout, stderr) = (stdout.await.unwrap(), stderr.await.unwrap());
-            panic!("exited before both servers listened, {status}: {stdout}{stderr}");
+            panic!("exited before every server listened, {status}: {stdout}{stderr}");
         };
         crate::connect(&mut child, grpc_address).await;
-        Self { child, _test_database: None, grpc_address, rest_address, lines, stdout, stderr }
+        Self {
+            child,
+            _test_database: None,
+            grpc_address,
+            rest_address,
+            admin_address,
+            lines,
+            stdout,
+            stderr,
+        }
     }
 
     pub async fn refused(name: &str, database_url: &str, environment: &[(&str, &str)]) -> Ended {
@@ -139,6 +149,8 @@ fn command(
     let mut all = vec![
         ("GRPC_SOCKET", "127.0.0.1:0"),
         ("REST_SOCKET", "127.0.0.1:0"),
+        crate::ADMIN_SOCKET,
+        crate::ADMIN_SLOTS,
         ("DATABASE_URL", database_url),
         crate::SENSITIVE,
         crate::REGULAR,
@@ -156,24 +168,27 @@ fn command(
 
 fn read_bound(
     pipe: impl tokio::io::AsyncRead + Unpin + Send + 'static,
-    bound: tokio::sync::oneshot::Sender<(std::net::SocketAddr, std::net::SocketAddr)>,
+    bound: tokio::sync::oneshot::Sender<Addresses>,
     lines_so_far: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
 ) -> tokio::task::JoinHandle<String> {
     tokio::spawn(async move {
         let mut lines = tokio::io::BufReader::new(pipe).lines();
-        let (mut grpc, mut rest, mut bound) = (None, None, Some(bound));
+        let (mut grpc, mut rest, mut admin, mut bound) = (None, None, None, Some(bound));
         let mut text = String::new();
         while let Some(line) = lines.next_line().await.unwrap() {
             let address = |server: &str| {
-                let (_, after) = line.split_once(&format!(" {server} listening address="))?;
+                let (before, after) = line.split_once(" listening address=")?;
+                let named = before.strip_suffix(server)?;
+                (named.ends_with(' ') && !named.ends_with(" admin ")).then_some(())?;
                 after.split_whitespace().next()?.parse::<std::net::SocketAddr>().ok()
             };
             grpc = grpc.or_else(|| address("gRPC"));
             rest = rest.or_else(|| address("REST"));
-            if let (Some(grpc), Some(rest)) = (grpc, rest)
+            admin = admin.or_else(|| address("admin gRPC"));
+            if let (Some(grpc), Some(rest), Some(admin)) = (grpc, rest, admin)
                 && let Some(bound) = bound.take()
             {
-                let _gone = bound.send((grpc, rest));
+                let _gone = bound.send(Addresses { grpc, rest, admin });
             }
             text.push_str(&line);
             text.push('\n');
@@ -181,6 +196,12 @@ fn read_bound(
         }
         text
     })
+}
+
+pub struct Addresses {
+    grpc: std::net::SocketAddr,
+    rest: std::net::SocketAddr,
+    admin: std::net::SocketAddr,
 }
 
 fn read_all(

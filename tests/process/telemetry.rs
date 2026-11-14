@@ -1058,6 +1058,7 @@ async fn an_idle_server_exports_no_spans_or_logs() {
         "the keys are the database's",
         "gRPC listening",
         "REST listening",
+        "admin gRPC listening",
         "leading",
         "draining",
         "the leader's tasks stopped, so its lock goes",
@@ -1084,4 +1085,87 @@ async fn otlp_logs_off_leaves_the_rest() {
     );
     span_named(&collector.spans(), "GET /healthz");
     assert_eq!(lines_with(&ended.stdout, &["HTTP request", "route=\"/healthz\""]).len(), 1);
+}
+
+const ADMIN_EMAIL: &str = "the-admin@example.com";
+const WRONG_PASSWORD: &str = "the-wrong-password-of-the-admin";
+const NEW_PASSWORD: &str = "the-new-password-of-the-admin";
+
+type AdminClient =
+    crate::admin_proto::admin_service_client::AdminServiceClient<tonic::transport::Channel>;
+
+fn with_token<T>(message: T, token: &str) -> tonic::Request<T> {
+    let mut request = tonic::Request::new(message);
+    request.metadata_mut().insert("authorization", format!("Bearer {token}").parse().unwrap());
+    request
+}
+
+async fn sign_in(
+    client: &mut AdminClient,
+    email: &str,
+    password: &str,
+) -> Result<crate::admin_proto::SignInResponse, tonic::Status> {
+    let request = crate::admin_proto::SignInRequest {
+        email: email.to_owned(),
+        password: password.to_owned(),
+    };
+    client.sign_in(request).await.map(tonic::Response::into_inner)
+}
+
+#[tokio::test]
+async fn no_admin_password_token_or_email_is_exported_or_written() {
+    let collector = crate::collector::Collector::start().await;
+    let endpoint = collector.endpoint();
+    let environment = [("OTEL_EXPORTER_OTLP_ENDPOINT", endpoint.as_str()), ("RUST_LOG", "trace")];
+    let test_database = database::testing::test_database().await;
+    let name = "no_admin_secret";
+    let made = crate::admin::run(
+        name,
+        test_database.url(),
+        crate::admin::KEYS,
+        &format!("{ADMIN_EMAIL}\n"),
+    )
+    .await;
+    assert!(made.status.success(), "{made:?}");
+    let stdout = String::from_utf8(made.stdout).unwrap();
+    let password = stdout.lines().find_map(|line| line.strip_prefix("password: ")).unwrap();
+    let booted = crate::booted::Booted::start(name, test_database.url(), &environment).await;
+    let mut client =
+        AdminClient::connect(format!("http://{}", booted.admin_address)).await.unwrap();
+
+    for (email, password) in [(ADMIN_EMAIL, WRONG_PASSWORD), ("someone-else@example.com", password)]
+    {
+        let refused = sign_in(&mut client, email, password).await.err().unwrap();
+        assert_eq!(refused.code(), tonic::Code::Unauthenticated);
+    }
+    let token = sign_in(&mut client, ADMIN_EMAIL, password).await.unwrap().session_token;
+    let refused = client.who_am_i(with_token(crate::admin_proto::WhoAmIRequest {}, &token)).await;
+    assert_eq!(refused.err().unwrap().code(), tonic::Code::PermissionDenied);
+    let change = crate::admin_proto::ChangePasswordRequest {
+        current_password: password.to_owned(),
+        new_password: NEW_PASSWORD.to_owned(),
+    };
+    client.change_password(with_token(change, &token)).await.unwrap();
+    client.who_am_i(with_token(crate::admin_proto::WhoAmIRequest {}, &token)).await.unwrap();
+    client.sign_out(with_token(crate::admin_proto::SignOutRequest {}, &token)).await.unwrap();
+    let ended = booted.terminate().await;
+
+    ended.well();
+    let secrets = [ADMIN_EMAIL, "someone-else", password, WRONG_PASSWORD, NEW_PASSWORD, &token];
+    for secret in secrets {
+        assert!(!ended.stdout.contains(secret), "{secret} on stdout");
+    }
+    let requests = collector.spans();
+    let methods: std::collections::BTreeSet<_> = requests
+        .iter()
+        .filter(|(_, span)| span.name.starts_with("scaffold.admin.v1.AdminService/"))
+        .map(|(_, span)| span.name.clone())
+        .collect();
+    assert_eq!(methods.len(), 4, "{methods:?}");
+    for export in collector.exports() {
+        let bytes = String::from_utf8_lossy(&export.bytes);
+        for secret in secrets {
+            assert!(!bytes.contains(secret), "{secret} in {}", export.path);
+        }
+    }
 }

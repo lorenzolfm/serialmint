@@ -13,6 +13,8 @@ const FILE_BYTES_MAX: u16 = u16::MAX;
 pub(crate) struct Settings {
     pub(crate) grpc_socket: std::net::SocketAddr,
     pub(crate) rest_socket: std::net::SocketAddr,
+    pub(crate) admin_grpc_socket: std::net::SocketAddr,
+    pub(crate) admin_hasher_slots: std::num::NonZeroU8,
     pub(crate) database_url: Secret<zeroize::Zeroizing<String>>,
     pub(crate) cipher: seal::Cipher,
     pub(crate) indexes: blind_index::Indexes,
@@ -36,6 +38,8 @@ impl Settings {
         let settings = Self {
             grpc_socket: sources.parse("GRPC_SOCKET")?,
             rest_socket: sources.parse("REST_SOCKET")?,
+            admin_grpc_socket: sources.parse("ADMIN_GRPC_SOCKET")?,
+            admin_hasher_slots: sources.parse("ADMIN_HASHER_SLOTS")?,
             database_url: sources.secret_text("DATABASE_URL")?,
             cipher: seal::Cipher::new(seal::Keys {
                 sensitive: sources.key(key_setting(seal::KeyId::Sensitive))?.into_exposed(),
@@ -115,6 +119,7 @@ struct Entry {
 trait Public: std::str::FromStr<Err: std::fmt::Display> {}
 
 impl Public for std::net::SocketAddr {}
+impl Public for std::num::NonZeroU8 {}
 impl Public for telemetry::Filter {}
 impl Public for telemetry::Protocol {}
 impl Public for telemetry::ResourceAttributes {}
@@ -130,6 +135,8 @@ const _: fn(&Settings, &Entry) = |settings, entry| {
     let Settings {
         grpc_socket: _,
         rest_socket: _,
+        admin_grpc_socket: _,
+        admin_hasher_slots: _,
         database_url,
         cipher,
         indexes,

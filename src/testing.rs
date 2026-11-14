@@ -8,6 +8,7 @@ pub(crate) const IDLE_MAX: std::time::Duration = std::time::Duration::from_secs(
 pub(crate) struct Served {
     pub(crate) test_database: database::testing::TestDatabase,
     pub(crate) grpc_url: String,
+    pub(crate) admin_url: String,
     router: axum::Router,
     _drain: stop::Drain,
     _tasks: stop::Tasks,
@@ -23,6 +24,11 @@ impl Served {
         let mut watches = scaffold::watch::Watches::bounded(STREAMS_MAX, IDLE_MAX);
         let sample_watch = watches.hub();
         let indexes = std::sync::Arc::new(blind_index::testing::indexes());
+        let admin = crate::grpc::admin::AdminState {
+            database: database.clone(),
+            indexes: std::sync::Arc::clone(&indexes),
+            hasher: std::sync::Arc::new(password::Hasher::new(std::num::NonZeroU8::MIN)),
+        };
         let state =
             crate::state::AppState { database: database.clone(), cipher, indexes, sample_watch };
 
@@ -34,10 +40,20 @@ impl Served {
         let serve =
             crate::grpc::serve(listener, state.clone(), draining.clone(), std::future::pending());
         tokio::spawn(serve);
+        let admin_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let admin_address: std::net::SocketAddr = admin_listener.local_addr()?;
+        let serve_admin = crate::grpc::admin::serve(
+            admin_listener,
+            admin,
+            draining.clone(),
+            std::future::pending(),
+        );
+        tokio::spawn(serve_admin);
 
         let router = crate::rest::router(state, draining);
         let grpc_url = format!("http://{address}");
-        Ok(Self { test_database, grpc_url, router, _drain: drain, _tasks: tasks })
+        let admin_url = format!("http://{admin_address}");
+        Ok(Self { test_database, grpc_url, admin_url, router, _drain: drain, _tasks: tasks })
     }
 
     pub(crate) async fn rest(

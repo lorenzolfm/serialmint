@@ -1,35 +1,35 @@
 macro_rules! diesel_ids {
-    ($($id:ident),+ $(,)?) => {
+    ($($id:ident($integer:ty) as $sql:ident),+ $(,)?) => {
         $(
-            #[derive(Debug, Clone, Copy)]
+            #[derive(Debug, Clone, Copy, PartialEq, Eq)]
             #[derive(diesel::expression::AsExpression, diesel::deserialize::FromSqlRow)]
-            #[diesel(sql_type = diesel::sql_types::Integer)]
-            pub struct $id(i32);
+            #[diesel(sql_type = diesel::sql_types::$sql)]
+            pub struct $id($integer);
 
             impl std::ops::Deref for $id {
-                type Target = i32;
+                type Target = $integer;
 
                 fn deref(&self) -> &Self::Target {
                     &self.0
                 }
             }
 
-            impl diesel::deserialize::FromSql<diesel::sql_types::Integer, diesel::pg::Pg> for $id {
+            impl diesel::deserialize::FromSql<diesel::sql_types::$sql, diesel::pg::Pg> for $id {
                 fn from_sql(bytes: diesel::pg::PgValue<'_>) -> diesel::deserialize::Result<Self> {
                     diesel::deserialize::FromSql::<
-                        diesel::sql_types::Integer,
+                        diesel::sql_types::$sql,
                         diesel::pg::Pg,
                     >::from_sql(bytes)
                     .map(Self)
                 }
             }
 
-            impl diesel::serialize::ToSql<diesel::sql_types::Integer, diesel::pg::Pg> for $id {
+            impl diesel::serialize::ToSql<diesel::sql_types::$sql, diesel::pg::Pg> for $id {
                 fn to_sql<'bytes>(
                     &'bytes self,
                     out: &mut diesel::serialize::Output<'bytes, '_, diesel::pg::Pg>,
                 ) -> diesel::serialize::Result {
-                    diesel::serialize::ToSql::<diesel::sql_types::Integer, diesel::pg::Pg>::to_sql(
+                    diesel::serialize::ToSql::<diesel::sql_types::$sql, diesel::pg::Pg>::to_sql(
                         &self.0,
                         &mut out.reborrow(),
                     )
@@ -39,4 +39,4 @@ macro_rules! diesel_ids {
     };
 }
 
-diesel_ids!(SampleId);
+diesel_ids!(SampleId(i32) as Integer, AdminUserId(i32) as Integer, AdminSessionId(i64) as BigInt,);

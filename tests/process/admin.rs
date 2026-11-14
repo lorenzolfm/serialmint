@@ -1,7 +1,17 @@
 use tokio::io::AsyncWriteExt as _;
 
-async fn run(
+pub(crate) async fn run(
     name: &str,
+    database_url: &str,
+    keys: [(&str, &str); 3],
+    stdin: &str,
+) -> std::process::Output {
+    run_command(name, "create", database_url, keys, stdin).await
+}
+
+async fn run_command(
+    name: &str,
+    command_name: &str,
     database_url: &str,
     keys: [(&str, &str); 3],
     stdin: &str,
@@ -13,6 +23,8 @@ async fn run(
         &[
             ("GRPC_SOCKET", "127.0.0.1:0"),
             ("REST_SOCKET", "127.0.0.1:0"),
+            crate::ADMIN_SOCKET,
+            crate::ADMIN_SLOTS,
             ("DATABASE_URL", database_url),
             sensitive,
             regular,
@@ -23,7 +35,7 @@ async fn run(
             crate::MIGRATE_WAIT,
         ],
     );
-    command.args(["admin", "create"]);
+    command.args(["admin", command_name]);
     command
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
@@ -35,7 +47,7 @@ async fn run(
     child.wait_with_output().await.unwrap()
 }
 
-const KEYS: [(&str, &str); 3] = [crate::SENSITIVE, crate::REGULAR, crate::BLIND_INDEX];
+pub(crate) const KEYS: [(&str, &str); 3] = [crate::SENSITIVE, crate::REGULAR, crate::BLIND_INDEX];
 
 async fn client(database_url: &str) -> tokio_postgres::Client {
     let (client, connection) =
@@ -46,7 +58,7 @@ async fn client(database_url: &str) -> tokio_postgres::Client {
 
 async fn admins(client: &tokio_postgres::Client) -> Vec<(String, String, String)> {
     let select = "SELECT public_id::text, password_hash::text, created_on_host::text \
-                  FROM admin_users ORDER BY id";
+                  FROM admin_users JOIN admin_user_passwords ON admin_user_id = id ORDER BY id";
     let rows = client.query(select, &[]).await.unwrap();
     rows.iter().map(|row| (row.get(0), row.get(1), row.get(2))).collect()
 }
@@ -162,4 +174,37 @@ async fn admin_create_with_nothing_on_stdin_makes_no_admin() {
     let stderr = String::from_utf8(refused.stderr).unwrap();
     assert!(stderr.contains("admin create: read no email from stdin"), "{stderr}");
     assert_eq!(admins(&client(test_database.url()).await).await.len(), 0);
+}
+
+#[tokio::test]
+async fn admin_deactivate_deactivates_the_admin_of_the_email_on_stdin() {
+    let test_database = database::testing::test_database().await;
+    let name = "admin_deactivate_deactivates";
+    let made = run(name, test_database.url(), KEYS, "admin@example.com\n").await;
+    assert!(made.status.success(), "{made:?}");
+
+    let deactivated =
+        run_command(name, "deactivate", test_database.url(), KEYS, "Admin@Example.com\n").await;
+
+    assert_eq!(String::from_utf8(deactivated.stderr).unwrap(), "");
+    assert!(deactivated.status.success(), "{:?}", deactivated.status);
+    let stdout = String::from_utf8(deactivated.stdout).unwrap();
+    assert_eq!(stdout, "deactivated, and every session of the admin ended\n");
+    let client = client(test_database.url()).await;
+    let select = "SELECT deactivated_at IS NOT NULL FROM admin_users";
+    assert!(client.query_one(select, &[]).await.unwrap().get::<_, bool>(0));
+
+    for (stdin, said) in [
+        ("admin@example.com\n", "the admin of that email is deactivated already"),
+        ("other@example.com\n", "no admin has that email"),
+        ("", "admin deactivate: read no email from stdin"),
+    ] {
+        let refused = run_command(name, "deactivate", test_database.url(), KEYS, stdin).await;
+
+        assert_eq!(refused.status.code(), Some(1), "{stdin:?}");
+        assert_eq!(String::from_utf8(refused.stdout).unwrap(), "", "{stdin:?}");
+        let stderr = String::from_utf8(refused.stderr).unwrap();
+        assert!(stderr.contains(said), "{stdin:?}: {stderr}");
+        assert!(!stderr.contains("example.com"), "{stdin:?}: {stderr}");
+    }
 }

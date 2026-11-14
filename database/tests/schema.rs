@@ -25,14 +25,22 @@ const FIXTURES: &str = "
       600000, 0
     );
     INSERT INTO admin_users (
-      public_id, created_at, email, email_blind_index, password_hash, created_on_host
+      public_id, created_at, email, email_blind_index, created_on_host, failed_sign_ins
     ) VALUES (
       '01a1bb07-9a00-7e5f-8a6b-000000000001', '2026-11-08 12:00:00+00',
       decode(rpad('0001', 62, '0'), 'hex'), decode(repeat('01', 32), 'hex'),
+      'scaffold-7d9f8b6c4-x2k8q', 0
+    );
+    INSERT INTO admin_user_passwords (admin_user_id, source, password_hash, set_at)
+    SELECT id, 'issued',
       '$argon2id$v=19$m=65536,t=3,p=4$BwcHBwcHBwcHBwcHBwcHBw$'
         || 'IxQ8XQNLJVfIQnKB3y93POS66vFs3QMdfISZvazHzuo',
-      'scaffold-7d9f8b6c4-x2k8q'
-    )";
+      created_at
+    FROM admin_users;
+    INSERT INTO admin_sessions (admin_user_id, token_sha256, created_at, last_seen_at)
+    SELECT id, decode(repeat('03', 32), 'hex'), '2026-11-08 12:00:00+00',
+      '2026-11-08 12:00:00+00'
+    FROM admin_users";
 
 const REFUSALS: &[(&str, &str, tokio_postgres::error::SqlState)] = &[
     (
@@ -585,12 +593,201 @@ const REFUSALS: &[(&str, &str, tokio_postgres::error::SqlState)] = &[
     (
         "a second admin of one email",
         "INSERT INTO admin_users (
-           public_id, created_at, email, email_blind_index, password_hash, created_on_host
+           public_id, created_at, email, email_blind_index, created_on_host, failed_sign_ins
          )
          SELECT '01a1bb07-9a00-7e5f-8a6b-000000000002', created_at, email, email_blind_index,
-           password_hash, created_on_host
+           created_on_host, failed_sign_ins
          FROM admin_users",
         tokio_postgres::error::SqlState::UNIQUE_VIOLATION,
+    ),
+    (
+        "a password of no admin",
+        "INSERT INTO admin_user_passwords (admin_user_id, source, password_hash, set_at)
+         SELECT admin_user_id + 1, source, password_hash, set_at FROM admin_user_passwords",
+        tokio_postgres::error::SqlState::FOREIGN_KEY_VIOLATION,
+    ),
+    (
+        "a second password of one admin",
+        "INSERT INTO admin_user_passwords (admin_user_id, source, password_hash, set_at)
+         SELECT admin_user_id, source, password_hash, set_at FROM admin_user_passwords",
+        tokio_postgres::error::SqlState::UNIQUE_VIOLATION,
+    ),
+    (
+        "a password of a source no admin has",
+        "UPDATE admin_user_passwords SET source = 'guessed'",
+        tokio_postgres::error::SqlState::INVALID_TEXT_REPRESENTATION,
+    ),
+    (
+        "an admin with a negative count of failed sign-ins",
+        "UPDATE admin_users SET failed_sign_ins = -1",
+        tokio_postgres::error::SqlState::CHECK_VIOLATION,
+    ),
+    (
+        "an admin locked out before its fifth failed sign-in",
+        "UPDATE admin_users SET failed_sign_ins = 4, last_failed_at = created_at,
+           locked_until = created_at + INTERVAL '1 minute'",
+        tokio_postgres::error::SqlState::CHECK_VIOLATION,
+    ),
+    (
+        "an admin of five failed sign-ins that isn't locked out",
+        "UPDATE admin_users SET failed_sign_ins = 5, last_failed_at = created_at",
+        tokio_postgres::error::SqlState::CHECK_VIOLATION,
+    ),
+    (
+        "an admin's failed sign-in with no time",
+        "UPDATE admin_users SET failed_sign_ins = 1",
+        tokio_postgres::error::SqlState::CHECK_VIOLATION,
+    ),
+    (
+        "an admin's time of a failed sign-in with none counted",
+        "UPDATE admin_users SET last_failed_at = created_at",
+        tokio_postgres::error::SqlState::CHECK_VIOLATION,
+    ),
+    (
+        "an admin's failed sign-in before it was made",
+        "UPDATE admin_users SET failed_sign_ins = 1,
+           last_failed_at = created_at - INTERVAL '1 microsecond'",
+        tokio_postgres::error::SqlState::CHECK_VIOLATION,
+    ),
+    (
+        "an admin locked out for less than a minute",
+        "UPDATE admin_users SET failed_sign_ins = 5, last_failed_at = created_at,
+           locked_until = created_at + INTERVAL '1 minute' - INTERVAL '1 microsecond'",
+        tokio_postgres::error::SqlState::CHECK_VIOLATION,
+    ),
+    (
+        "an admin locked out for more than an hour",
+        "UPDATE admin_users SET failed_sign_ins = 5, last_failed_at = created_at,
+           locked_until = created_at + INTERVAL '1 hour 1 microsecond'",
+        tokio_postgres::error::SqlState::CHECK_VIOLATION,
+    ),
+    (
+        "an admin locked out for good",
+        "UPDATE admin_users SET failed_sign_ins = 5, last_failed_at = created_at,
+           locked_until = 'infinity'",
+        tokio_postgres::error::SqlState::CHECK_VIOLATION,
+    ),
+    (
+        "an admin deactivated before it was made",
+        "UPDATE admin_users SET deactivated_at = created_at - INTERVAL '1 microsecond'",
+        tokio_postgres::error::SqlState::CHECK_VIOLATION,
+    ),
+    (
+        "a session's token digest of 31 bytes",
+        "UPDATE admin_sessions SET token_sha256 = decode(repeat('03', 31), 'hex')",
+        tokio_postgres::error::SqlState::CHECK_VIOLATION,
+    ),
+    (
+        "a second session of one token",
+        "INSERT INTO admin_users (
+           public_id, created_at, email, email_blind_index, created_on_host, failed_sign_ins
+         )
+         SELECT '01a1bb07-9a00-7e5f-8a6b-000000000002', created_at, email,
+           decode(repeat('02', 32), 'hex'), created_on_host, failed_sign_ins
+         FROM admin_users;
+         INSERT INTO admin_sessions (admin_user_id, token_sha256, created_at, last_seen_at)
+         SELECT (SELECT max(id) FROM admin_users), token_sha256, created_at, last_seen_at
+         FROM admin_sessions",
+        tokio_postgres::error::SqlState::UNIQUE_VIOLATION,
+    ),
+    (
+        "a second session of one admin",
+        "INSERT INTO admin_sessions (admin_user_id, token_sha256, created_at, last_seen_at)
+         SELECT admin_user_id, decode(repeat('04', 32), 'hex'), created_at, last_seen_at
+         FROM admin_sessions",
+        tokio_postgres::error::SqlState::UNIQUE_VIOLATION,
+    ),
+    (
+        "a session of no admin",
+        "INSERT INTO admin_sessions (admin_user_id, token_sha256, created_at, last_seen_at)
+         SELECT admin_user_id + 1, decode(repeat('04', 32), 'hex'), created_at, last_seen_at
+         FROM admin_sessions",
+        tokio_postgres::error::SqlState::FOREIGN_KEY_VIOLATION,
+    ),
+    (
+        "a session's token cleared while it is open",
+        "UPDATE admin_sessions SET token_sha256 = NULL",
+        tokio_postgres::error::SqlState::CHECK_VIOLATION,
+    ),
+    (
+        "a session ended with its token",
+        "UPDATE admin_sessions SET ended_at = last_seen_at, ended_by = 'signed_out'",
+        tokio_postgres::error::SqlState::CHECK_VIOLATION,
+    ),
+    (
+        "a session ended for no reason",
+        "UPDATE admin_sessions SET token_sha256 = NULL, ended_at = last_seen_at",
+        tokio_postgres::error::SqlState::CHECK_VIOLATION,
+    ),
+    (
+        "an open session with a reason it ended",
+        "UPDATE admin_sessions SET ended_by = 'signed_out'",
+        tokio_postgres::error::SqlState::CHECK_VIOLATION,
+    ),
+    (
+        "a session ended before it was last seen",
+        "UPDATE admin_sessions SET token_sha256 = NULL, ended_by = 'signed_out',
+           ended_at = last_seen_at - INTERVAL '1 microsecond'",
+        tokio_postgres::error::SqlState::CHECK_VIOLATION,
+    ),
+    (
+        "a session idle before its 30 minutes",
+        "UPDATE admin_sessions SET token_sha256 = NULL, ended_by = 'idle',
+           ended_at = last_seen_at + INTERVAL '30 minutes' - INTERVAL '1 microsecond'",
+        tokio_postgres::error::SqlState::CHECK_VIOLATION,
+    ),
+    (
+        "a session expired before its 8 hours",
+        "UPDATE admin_sessions SET token_sha256 = NULL, ended_by = 'expired',
+           ended_at = created_at + INTERVAL '8 hours' - INTERVAL '1 microsecond'",
+        tokio_postgres::error::SqlState::CHECK_VIOLATION,
+    ),
+    (
+        "a session replaced once its 8 hours had passed",
+        "UPDATE admin_sessions SET token_sha256 = NULL, ended_by = 'replaced',
+           last_seen_at = created_at + INTERVAL '7 hours 50 minutes',
+           ended_at = created_at + INTERVAL '8 hours'",
+        tokio_postgres::error::SqlState::CHECK_VIOLATION,
+    ),
+    (
+        "a session deactivated once its 8 hours had passed",
+        "UPDATE admin_sessions SET token_sha256 = NULL, ended_by = 'deactivated',
+           last_seen_at = created_at + INTERVAL '7 hours 50 minutes',
+           ended_at = created_at + INTERVAL '8 hours'",
+        tokio_postgres::error::SqlState::CHECK_VIOLATION,
+    ),
+    (
+        "a session replaced 30 minutes idle",
+        "UPDATE admin_sessions SET token_sha256 = NULL, ended_by = 'replaced',
+           ended_at = last_seen_at + INTERVAL '30 minutes'",
+        tokio_postgres::error::SqlState::CHECK_VIOLATION,
+    ),
+    (
+        "a session signed out 30 minutes idle",
+        "UPDATE admin_sessions SET token_sha256 = NULL, ended_by = 'signed_out',
+           ended_at = last_seen_at + INTERVAL '30 minutes'",
+        tokio_postgres::error::SqlState::CHECK_VIOLATION,
+    ),
+    (
+        "a session deactivated 30 minutes idle",
+        "UPDATE admin_sessions SET token_sha256 = NULL, ended_by = 'deactivated',
+           ended_at = last_seen_at + INTERVAL '30 minutes'",
+        tokio_postgres::error::SqlState::CHECK_VIOLATION,
+    ),
+    (
+        "a session ended for a reason no session has",
+        "UPDATE admin_sessions SET ended_by = 'forgotten'",
+        tokio_postgres::error::SqlState::INVALID_TEXT_REPRESENTATION,
+    ),
+    (
+        "a session seen before it was made",
+        "UPDATE admin_sessions SET last_seen_at = created_at - INTERVAL '1 microsecond'",
+        tokio_postgres::error::SqlState::CHECK_VIOLATION,
+    ),
+    (
+        "a session seen 8 hours after it was made",
+        "UPDATE admin_sessions SET last_seen_at = created_at + INTERVAL '8 hours'",
+        tokio_postgres::error::SqlState::CHECK_VIOLATION,
     ),
     (
         "an admin whose public id isn't of its created_at",
@@ -599,7 +796,7 @@ const REFUSALS: &[(&str, &str, tokio_postgres::error::SqlState)] = &[
     ),
     (
         "an admin's password in the clear",
-        "UPDATE admin_users SET password_hash = 'hunter2'",
+        "UPDATE admin_user_passwords SET password_hash = 'hunter2'",
         tokio_postgres::error::SqlState::CHECK_VIOLATION,
     ),
     (
@@ -612,8 +809,36 @@ const REFUSALS: &[(&str, &str, tokio_postgres::error::SqlState)] = &[
 #[tokio::test]
 async fn lets_through_each_statement_at_the_edge_of_an_expiry_s_rule() {
     let (_test_database, client) = setup().await.unwrap();
-    client.batch_execute("ALTER TABLE outbox DISABLE TRIGGER outbox_message_kept").await.unwrap();
+    let triggers = "ALTER TABLE outbox DISABLE TRIGGER outbox_message_kept;
+                    ALTER TABLE admin_users DISABLE TRIGGER admin_users_changes";
+    client.batch_execute(triggers).await.unwrap();
     let edges = [
+        (
+            "an admin locked out for a minute",
+            "UPDATE admin_users SET failed_sign_ins = 5, last_failed_at = created_at,
+               locked_until = created_at + INTERVAL '1 minute'",
+        ),
+        (
+            "an admin locked out for an hour",
+            "UPDATE admin_users SET failed_sign_ins = 5, last_failed_at = created_at,
+               locked_until = created_at + INTERVAL '1 hour'",
+        ),
+        (
+            "a session replaced the microsecond before its 8 hours pass",
+            "UPDATE admin_sessions SET token_sha256 = NULL, ended_by = 'replaced',
+               last_seen_at = created_at + INTERVAL '7 hours 50 minutes',
+               ended_at = created_at + INTERVAL '8 hours' - INTERVAL '1 microsecond'",
+        ),
+        (
+            "a session signed out the microsecond before it is 30 minutes idle",
+            "UPDATE admin_sessions SET token_sha256 = NULL, ended_by = 'signed_out',
+               ended_at = last_seen_at + INTERVAL '30 minutes' - INTERVAL '1 microsecond'",
+        ),
+        (
+            "a session idle once its 8 hours have passed",
+            "UPDATE admin_sessions SET token_sha256 = NULL, ended_by = 'idle',
+               ended_at = created_at + INTERVAL '9 hours'",
+        ),
         (
             "a message claimed the millisecond before its expiry",
             "UPDATE outbox SET expires_at = created_at + INTERVAL '1 second', attempts = 1,
@@ -763,7 +988,7 @@ fn not_argon2id() -> impl Iterator<Item = (String, String, tokio_postgres::error
     .into_iter()
     .map(|(label, text)| {
         let label = format!("an admin's password hash {label}");
-        let statement = format!("UPDATE admin_users SET password_hash = E'{text}'");
+        let statement = format!("UPDATE admin_user_passwords SET password_hash = E'{text}'");
         (label, statement, tokio_postgres::error::SqlState::CHECK_VIOLATION)
     })
 }
@@ -823,8 +1048,14 @@ const NOT_NULL_COLUMNS: &[(&str, &str)] = &[
     ("admin_users", "created_at"),
     ("admin_users", "email"),
     ("admin_users", "email_blind_index"),
-    ("admin_users", "password_hash"),
     ("admin_users", "created_on_host"),
+    ("admin_users", "failed_sign_ins"),
+    ("admin_user_passwords", "source"),
+    ("admin_user_passwords", "password_hash"),
+    ("admin_user_passwords", "set_at"),
+    ("admin_sessions", "admin_user_id"),
+    ("admin_sessions", "created_at"),
+    ("admin_sessions", "last_seen_at"),
 ];
 
 async fn setup()
@@ -844,7 +1075,11 @@ async fn refuses_each_statement_that_breaks_a_rule() {
                     ALTER TABLE cron_runs DISABLE TRIGGER cron_runs_finish_once;
                     ALTER TABLE key_checks DISABLE TRIGGER key_checks_fixed;
                     ALTER TABLE outbox DISABLE TRIGGER outbox_message_kept;
-                    ALTER TABLE admin_users DISABLE TRIGGER admin_users_password_only";
+                    ALTER TABLE admin_users DISABLE TRIGGER admin_users_changes;
+                    ALTER TABLE admin_user_passwords
+                      DISABLE TRIGGER admin_user_passwords_issued_at_creation;
+                    ALTER TABLE admin_user_passwords DISABLE TRIGGER admin_user_passwords_changes;
+                    ALTER TABLE admin_sessions DISABLE TRIGGER admin_sessions_changes";
     client.batch_execute(triggers).await.unwrap();
 
     let nulls = NOT_NULL_COLUMNS.iter().map(|(table, column)| {
@@ -1400,47 +1635,381 @@ const ADMIN_CHANGES: &[(&str, &str)] = &[
     ),
     ("an admin's host changed", "UPDATE admin_users SET created_on_host = 'another-pod'"),
     (
-        "an admin's password and email changed together",
-        "UPDATE admin_users SET password_hash = password_hash,
-           email = decode(rpad('0001', 64, '0'), 'hex')",
+        "an admin's sign-ins and email changed together",
+        "UPDATE admin_users SET failed_sign_ins = 1, email = decode(rpad('0001', 64, '0'), 'hex')",
     ),
 ];
 
-#[tokio::test]
-async fn an_admin_changes_only_its_password() {
-    let (_test_database, client) = setup().await.unwrap();
-
+async fn refused_by(
+    client: &tokio_postgres::Client,
+    changes: &[(&str, &str)],
+    constraint: &str,
+) -> Vec<String> {
     let mut wrong = Vec::new();
-    for (label, statement) in ADMIN_CHANGES {
+    for (label, statement) in changes {
         let ran = client.batch_execute(statement).await;
         let refused_by = ran.as_ref().err().and_then(|error| error.as_db_error());
         let refused_by = refused_by.map(|error| (error.code(), error.constraint()));
-        if refused_by
-            != Some((
-                &tokio_postgres::error::SqlState::CHECK_VIOLATION,
-                Some("admin_users_password_only"),
-            ))
+        if refused_by != Some((&tokio_postgres::error::SqlState::CHECK_VIOLATION, Some(constraint)))
         {
             wrong.push(format!("{label}: {ran:?}"));
         }
     }
+    wrong
+}
+
+const OTHER_HASH: &str = "$argon2id$v=19$m=65536,t=3,p=4$CAgICAgICAgICAgICAgICA$\
+                          IxQ8XQNLJVfIQnKB3y93POS66vFs3QMdfISZvazHzuo";
+
+#[tokio::test]
+async fn an_admin_changes_only_its_sign_ins_and_its_deactivation() {
+    let (_test_database, client) = setup().await.unwrap();
+
+    let wrong = refused_by(&client, ADMIN_CHANGES, "admin_users_fixed").await;
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 
-    let other = "$argon2id$v=19$m=65536,t=3,p=4$CAgICAgICAgICAgICAgICA$\
-                 IxQ8XQNLJVfIQnKB3y93POS66vFs3QMdfISZvazHzuo";
-    for hash in [other, other] {
-        let changed = "UPDATE admin_users SET password_hash = $1::text::argon2id_hash";
-        assert_eq!(client.execute(changed, &[&hash]).await.unwrap(), 1);
+    let counted = "UPDATE admin_users SET failed_sign_ins = 1, last_failed_at = created_at";
+    assert_eq!(client.execute(counted, &[]).await.unwrap(), 1);
+    let reset = "UPDATE admin_users SET failed_sign_ins = 0, last_failed_at = NULL";
+    assert_eq!(client.execute(reset, &[]).await.unwrap(), 1);
+    client.batch_execute(END_SESSION).await.unwrap();
+    let deactivated = "UPDATE admin_users SET deactivated_at = created_at";
+    assert_eq!(client.execute(deactivated, &[]).await.unwrap(), 1);
+}
+
+const END_SESSION: &str = "UPDATE admin_sessions SET token_sha256 = NULL, ended_at = last_seen_at,
+                             ended_by = 'signed_out'";
+
+#[tokio::test]
+async fn an_admin_s_failed_sign_ins_are_counted_one_at_a_time_and_not_during_a_lockout() {
+    let (_test_database, client) = setup().await.unwrap();
+    let to_five = "UPDATE admin_users SET failed_sign_ins = 1, last_failed_at = created_at;
+                   UPDATE admin_users SET failed_sign_ins = 2,
+                     last_failed_at = last_failed_at + INTERVAL '1 second';
+                   UPDATE admin_users SET failed_sign_ins = 3,
+                     last_failed_at = last_failed_at + INTERVAL '1 second';
+                   UPDATE admin_users SET failed_sign_ins = 4,
+                     last_failed_at = last_failed_at + INTERVAL '1 second';
+                   UPDATE admin_users SET failed_sign_ins = 5,
+                     last_failed_at = last_failed_at + INTERVAL '1 second',
+                     locked_until = last_failed_at + INTERVAL '1 second 1 minute'";
+    client.batch_execute(to_five).await.unwrap();
+
+    let changes = [
+        (
+            "two failures counted at once",
+            "UPDATE admin_users SET failed_sign_ins = 7,
+               last_failed_at = locked_until, locked_until = locked_until + INTERVAL '4 minutes'",
+        ),
+        (
+            "a lockout moved with no failure",
+            "UPDATE admin_users SET locked_until = locked_until + INTERVAL '1 second'",
+        ),
+        (
+            "a failure's time moved with no failure",
+            "UPDATE admin_users SET last_failed_at = last_failed_at + INTERVAL '1 second',
+               locked_until = locked_until + INTERVAL '1 second'",
+        ),
+        (
+            "a count lowered but not reset",
+            "UPDATE admin_users SET failed_sign_ins = 4, locked_until = NULL",
+        ),
+    ];
+    let wrong = refused_by(&client, &changes, "admin_users_counted_one_at_a_time").await;
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    let during = [(
+        "a failure counted during the lockout",
+        "UPDATE admin_users SET failed_sign_ins = 6,
+           last_failed_at = locked_until - INTERVAL '1 microsecond',
+           locked_until = locked_until - INTERVAL '1 microsecond' + INTERVAL '2 minutes'",
+    )];
+    let wrong = refused_by(&client, &during, "admin_users_not_counted_while_locked_out").await;
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+
+    let after = "UPDATE admin_users SET failed_sign_ins = 6, last_failed_at = locked_until,
+                   locked_until = locked_until + INTERVAL '2 minutes'";
+    assert_eq!(client.execute(after, &[]).await.unwrap(), 1);
+    let reset =
+        "UPDATE admin_users SET failed_sign_ins = 0, last_failed_at = NULL, locked_until = NULL";
+    assert_eq!(client.execute(reset, &[]).await.unwrap(), 1);
+}
+
+const DEACTIVATE: &str = "UPDATE admin_users SET deactivated_at = created_at";
+
+const OPEN_SESSION: &str =
+    "INSERT INTO admin_sessions (admin_user_id, token_sha256, created_at, last_seen_at)
+     SELECT id, decode(repeat('05', 32), 'hex'), created_at, created_at FROM admin_users";
+
+async fn connect(
+    test_database: &database::testing::TestDatabase,
+) -> Result<tokio_postgres::Client, tokio_postgres::Error> {
+    let (client, connection) =
+        tokio_postgres::connect(test_database.url(), tokio_postgres::NoTls).await?;
+    tokio::spawn(connection);
+    Ok(client)
+}
+
+async fn waits_on_a_lock<T>(
+    client: &tokio_postgres::Client,
+    waiting: &tokio::task::JoinHandle<T>,
+) -> Result<bool, tokio_postgres::Error> {
+    let waits = "SELECT count(*) FROM pg_stat_activity
+                 WHERE datname = current_database() AND wait_event_type = 'Lock'";
+    for _ in 0..1000 {
+        if waiting.is_finished() {
+            return Ok(false);
+        }
+        if client.query_one(waits, &[]).await?.get::<_, i64>(0) == 1 {
+            return Ok(true);
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
-    let row = client.query_one("SELECT count(*), max(password_hash) FROM admin_users", &[]).await;
-    let row = row.unwrap();
-    assert_eq!((row.get::<_, i64>(0), row.get::<_, String>(1)), (1, other.to_owned()));
+    Ok(false)
+}
+
+fn refused_as(ran: &Result<(), tokio_postgres::Error>, constraint: &str) -> bool {
+    let refused = ran.as_ref().err().and_then(|error| error.as_db_error());
+    refused.map(|error| (error.code(), error.constraint()))
+        == Some((&tokio_postgres::error::SqlState::CHECK_VIOLATION, Some(constraint)))
 }
 
 #[tokio::test]
-async fn an_admin_is_deleted_and_the_admins_truncated() {
+async fn an_admin_is_deactivated_only_once_its_session_has_ended() {
+    let (_test_database, client) = setup().await.unwrap();
+
+    let changes = [("an admin deactivated with its session open", DEACTIVATE)];
+    let wrong = refused_by(&client, &changes, "admin_users_deactivated_without_a_session").await;
+
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    client.batch_execute(END_SESSION).await.unwrap();
+    assert_eq!(client.execute(DEACTIVATE, &[]).await.unwrap(), 1);
+}
+
+#[tokio::test]
+async fn a_deactivation_waits_for_a_sign_in_in_flight_and_is_refused_once_it_commits() {
+    let (test_database, client) = setup().await.unwrap();
+    let signing_in = connect(&test_database).await.unwrap();
+    let deactivating = connect(&test_database).await.unwrap();
+    let sign_in = format!("BEGIN ISOLATION LEVEL READ COMMITTED; {END_SESSION}; {OPEN_SESSION}");
+    signing_in.batch_execute(&sign_in).await.unwrap();
+
+    let deactivate = format!("BEGIN ISOLATION LEVEL READ COMMITTED; {DEACTIVATE}; COMMIT");
+    let deactivated =
+        tokio::spawn(async move { deactivating.batch_execute(&deactivate).await.map(drop) });
+    assert!(waits_on_a_lock(&client, &deactivated).await.unwrap());
+    signing_in.batch_execute("COMMIT").await.unwrap();
+
+    let ran = deactivated.await.unwrap();
+    assert!(refused_as(&ran, "admin_users_deactivated_without_a_session"), "{ran:?}");
+}
+
+#[tokio::test]
+async fn a_sign_in_waits_for_a_deactivation_in_flight_and_is_refused_once_it_commits() {
+    let (test_database, client) = setup().await.unwrap();
+    let deactivating = connect(&test_database).await.unwrap();
+    let signing_in = connect(&test_database).await.unwrap();
+    let deactivate = format!("BEGIN ISOLATION LEVEL READ COMMITTED; {END_SESSION}; {DEACTIVATE}");
+    deactivating.batch_execute(&deactivate).await.unwrap();
+
+    let sign_in = format!("BEGIN ISOLATION LEVEL READ COMMITTED; {OPEN_SESSION}; COMMIT");
+    let signed_in = tokio::spawn(async move { signing_in.batch_execute(&sign_in).await.map(drop) });
+    assert!(waits_on_a_lock(&client, &signed_in).await.unwrap());
+    deactivating.batch_execute("COMMIT").await.unwrap();
+
+    let ran = signed_in.await.unwrap();
+    assert!(refused_as(&ran, "admin_sessions_of_an_active_admin"), "{ran:?}");
+}
+
+const OTHER_ADMIN: &str = "INSERT INTO admin_users (
+      public_id, created_at, email, email_blind_index, created_on_host, failed_sign_ins
+    )
+    SELECT '01a1bb07-9a00-7e5f-8a6b-000000000002', created_at, email,
+      decode(repeat('02', 32), 'hex'), created_on_host, 0
+    FROM admin_users";
+
+#[tokio::test]
+async fn an_admin_is_made_with_an_issued_password_and_keeps_it() {
+    let (_test_database, client) = setup().await.unwrap();
+    let first = |source: &str, set_at: &str| {
+        format!(
+            "{OTHER_ADMIN};
+             INSERT INTO admin_user_passwords (admin_user_id, source, password_hash, set_at)
+             SELECT id, '{source}', '{OTHER_HASH}', {set_at} FROM admin_users
+             WHERE id NOT IN (SELECT admin_user_id FROM admin_user_passwords)"
+        )
+    };
+    let chosen = first("chosen", "created_at");
+    let later = first("issued", "created_at + INTERVAL '1 microsecond'");
+    let changes = [("a first password chosen", &*chosen), ("a first password set later", &*later)];
+
+    let wrong = refused_by(&client, &changes, "admin_user_passwords_issued_at_creation").await;
+
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    let changes = [("an admin made without a password", OTHER_ADMIN)];
+    let wrong = refused_by(&client, &changes, "admin_users_with_a_password").await;
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    let changes = [("an admin's password deleted", "DELETE FROM admin_user_passwords")];
+    let wrong = refused_by(&client, &changes, "admin_user_passwords_kept").await;
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    let made = first("issued", "created_at");
+    client.batch_execute(&made).await.unwrap();
+    let count = client.query_one("SELECT count(*) FROM admin_user_passwords", &[]).await.unwrap();
+    assert_eq!(count.get::<_, i64>(0), 2);
+}
+
+const PASSWORD_CHANGES: &[(&str, &str)] = &[
+    (
+        "a new hash at the same time",
+        "UPDATE admin_user_passwords SET password_hash = '$argon2id$v=19$m=65536,t=3,p=4$\
+           CQkJCQkJCQkJCQkJCQkJCQ$IxQ8XQNLJVfIQnKB3y93POS66vFs3QMdfISZvazHzuo'",
+    ),
+    (
+        "a later time with the same hash",
+        "UPDATE admin_user_passwords SET set_at = set_at + INTERVAL '1 second'",
+    ),
+    (
+        "an earlier time with a new hash",
+        "UPDATE admin_user_passwords SET set_at = set_at - INTERVAL '1 second',
+           password_hash = '$argon2id$v=19$m=65536,t=3,p=4$\
+           CQkJCQkJCQkJCQkJCQkJCQ$IxQ8XQNLJVfIQnKB3y93POS66vFs3QMdfISZvazHzuo'",
+    ),
+    ("a new source at the same time", "UPDATE admin_user_passwords SET source = 'issued'"),
+];
+
+#[tokio::test]
+async fn a_password_changes_to_a_new_hash_at_a_later_time() {
+    let (_test_database, client) = setup().await.unwrap();
+    let chosen = "UPDATE admin_user_passwords SET set_at = set_at + INTERVAL '1 hour',
+                    password_hash = $1::text::argon2id_hash, source = 'chosen'";
+    assert_eq!(client.execute(chosen, &[&OTHER_HASH]).await.unwrap(), 1);
+
+    let wrong = refused_by(&client, PASSWORD_CHANGES, "admin_user_passwords_set_later").await;
+
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    let same = "UPDATE admin_user_passwords SET password_hash = password_hash";
+    assert_eq!(client.execute(same, &[]).await.unwrap(), 1);
+    let issued = format!(
+        "UPDATE admin_user_passwords SET set_at = set_at + INTERVAL '1 hour',
+           password_hash = '$argon2id$v=19$m=65536,t=3,p=4${SALT}${OUTPUT}', source = 'issued'"
+    );
+    assert_eq!(client.execute(&issued, &[]).await.unwrap(), 1);
+    let moved = [(
+        "a password moved to another admin",
+        "UPDATE admin_user_passwords SET admin_user_id = admin_user_id + 1",
+    )];
+    let wrong = refused_by(&client, &moved, "admin_user_passwords_fixed").await;
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[tokio::test]
+async fn a_new_hash_at_the_same_time_is_a_rehash_under_other_parameters() {
+    let (_test_database, client) = setup().await.unwrap();
+    client
+        .batch_execute(
+            "ALTER DOMAIN argon2id_hash DROP CONSTRAINT argon2id_hash_phc;
+             UPDATE admin_user_passwords SET password_hash = '$argon2id$v=19$m=19456,t=2,p=1$\
+               BwcHBwcHBwcHBwcHBwcHBw$IxQ8XQNLJVfIQnKB3y93POS66vFs3QMdfISZvazHzuo',
+               set_at = set_at + INTERVAL '1 second'",
+        )
+        .await
+        .unwrap();
+
+    let rehashed = "UPDATE admin_user_passwords SET password_hash = $1::text::argon2id_hash";
+    assert_eq!(client.execute(rehashed, &[&OTHER_HASH]).await.unwrap(), 1);
+    let wrong = refused_by(&client, &PASSWORD_CHANGES[..1], "admin_user_passwords_set_later").await;
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[tokio::test]
+async fn a_deactivated_admin_changes_no_more() {
+    let (_test_database, client) = setup().await.unwrap();
+    client.batch_execute(END_SESSION).await.unwrap();
+    assert_eq!(client.execute(DEACTIVATE, &[]).await.unwrap(), 1);
+
+    let changes = [
+        ("deactivated again", "UPDATE admin_users SET deactivated_at = NULL"),
+        ("a failed sign-in counted", "UPDATE admin_users SET failed_sign_ins = 1"),
+        (
+            "a new password",
+            "UPDATE admin_user_passwords SET set_at = set_at + INTERVAL '1 hour',
+               password_hash = '$argon2id$v=19$m=65536,t=3,p=4$\
+               CAgICAgICAgICAgICAgICA$IxQ8XQNLJVfIQnKB3y93POS66vFs3QMdfISZvazHzuo'",
+        ),
+    ];
+    let wrong = refused_by(&client, &changes, "admin_users_deactivated_fixed").await;
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+
+    let changes = [("a session", OPEN_SESSION)];
+    let wrong = refused_by(&client, &changes, "admin_sessions_of_an_active_admin").await;
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[tokio::test]
+async fn a_session_starts_open_after_its_admin_s_password_and_ends_once_keeping_its_row() {
+    let (_test_database, client) = setup().await.unwrap();
+
+    let before =
+        "INSERT INTO admin_sessions (admin_user_id, token_sha256, created_at, last_seen_at)
+                  SELECT admin_user_id, decode(repeat('05', 32), 'hex'),
+                    set_at - INTERVAL '1 microsecond', set_at
+                  FROM admin_user_passwords";
+    let ended = "UPDATE admin_sessions SET token_sha256 = NULL, ended_at = last_seen_at,
+                   ended_by = 'signed_out';
+                 INSERT INTO admin_sessions (
+                   admin_user_id, token_sha256, created_at, last_seen_at, ended_at, ended_by
+                 )
+                 SELECT admin_user_id, NULL, created_at, last_seen_at, ended_at, ended_by
+                 FROM admin_sessions";
+    let changes = [("before the password", before), ("already ended", ended)];
+    let wrong = refused_by(&client, &changes, "admin_sessions_of_an_active_admin").await;
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    let changes = [
+        (
+            "a token changed",
+            "UPDATE admin_sessions SET token_sha256 = decode(repeat('06', 32), 'hex')",
+        ),
+        (
+            "seen earlier",
+            "UPDATE admin_sessions SET last_seen_at = last_seen_at - INTERVAL '1 microsecond'",
+        ),
+        ("made later", "UPDATE admin_sessions SET created_at = created_at + INTERVAL '1 second'"),
+    ];
+    let wrong = refused_by(&client, &changes, "admin_sessions_fixed").await;
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+
+    let seen = "UPDATE admin_sessions SET last_seen_at = last_seen_at + INTERVAL '1 minute'";
+    assert_eq!(client.execute(seen, &[]).await.unwrap(), 1);
+    let idle = "UPDATE admin_sessions SET token_sha256 = NULL, ended_by = 'idle',
+                  ended_at = last_seen_at + INTERVAL '30 minutes'";
+    assert_eq!(client.execute(idle, &[]).await.unwrap(), 1);
+    let changes = [
+        ("seen once ended", seen),
+        (
+            "opened again",
+            "UPDATE admin_sessions SET token_sha256 = decode(repeat('06', 32), 'hex'),
+               ended_at = NULL, ended_by = NULL",
+        ),
+        ("ended again", "UPDATE admin_sessions SET ended_by = 'signed_out'"),
+    ];
+    let wrong = refused_by(&client, &changes, "admin_sessions_ended_fixed").await;
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    let changes = [("an ended session deleted", "DELETE FROM admin_sessions")];
+    let wrong = refused_by(&client, &changes, "admin_sessions_kept").await;
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    let next = "INSERT INTO admin_sessions (admin_user_id, token_sha256, created_at, last_seen_at)
+                SELECT admin_user_id, decode(repeat('03', 32), 'hex'), ended_at, ended_at
+                FROM admin_sessions";
+    assert_eq!(client.execute(next, &[]).await.unwrap(), 1);
+}
+
+#[tokio::test]
+async fn an_admin_is_deleted_with_its_password_and_sessions_and_the_admins_truncated() {
     let (_test_database, client) = setup().await.unwrap();
 
     assert_eq!(client.execute("DELETE FROM admin_users", &[]).await.unwrap(), 1);
-    client.batch_execute("TRUNCATE admin_users").await.unwrap();
+    let left = "SELECT (SELECT count(*) FROM admin_sessions)
+                  + (SELECT count(*) FROM admin_user_passwords)";
+    let left = client.query_one(left, &[]).await.unwrap();
+    assert_eq!(left.get::<_, i64>(0), 0);
+    client.batch_execute("TRUNCATE admin_users CASCADE").await.unwrap();
 }

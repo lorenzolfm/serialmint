@@ -27,6 +27,18 @@ mod proto {
     tonic::include_proto!("scaffold.v1");
 }
 
+#[expect(
+    clippy::pedantic,
+    clippy::allow_attributes,
+    clippy::allow_attributes_without_reason,
+    clippy::as_conversions,
+    dead_code,
+    reason = "it is generated, and this calls the methods of it that a test needs"
+)]
+mod admin_proto {
+    tonic::include_proto!("scaffold.admin.v1");
+}
+
 const WAIT_MAX: std::time::Duration = std::time::Duration::from_secs(30);
 
 const CONNECTION_WAIT_MAX: database::WaitTimeout = database::WaitTimeout::new(WAIT_MAX).unwrap();
@@ -45,6 +57,8 @@ const BLIND_INDEX: (&str, &str) = (
     "BLIND_INDEX_KEY",
     "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8gISIjJCUmJygpKissLS4vMDEyMzQ1Njc4OTo7PD0+Pw==",
 );
+const ADMIN_SOCKET: (&str, &str) = ("ADMIN_GRPC_SOCKET", "127.0.0.1:0");
+const ADMIN_SLOTS: (&str, &str) = ("ADMIN_HASHER_SLOTS", "1");
 const DRAIN: (&str, &str) = ("DRAIN_SECONDS", "0");
 const MIGRATE_WAIT: (&str, &str) = ("MIGRATE_WAIT_SECONDS", "60");
 
@@ -56,16 +70,19 @@ async fn hold(database_url: &str, lock: database::lock::Lock) -> database::lock:
 }
 
 #[tokio::test]
-async fn serves_on_both_sockets_until_sigterm() {
+async fn serves_on_each_socket_until_sigterm() {
     let (grpc_address, rest_address) = free_addresses();
+    let (admin_address, _) = free_addresses();
     let test_database = database::testing::test_database().await;
 
-    let directory = directory("serves_on_both_sockets_until_sigterm");
+    let directory = directory("serves_on_each_socket_until_sigterm");
     let mut server = binary(
         &directory,
         &[
             ("GRPC_SOCKET", &grpc_address.to_string()),
             ("REST_SOCKET", &rest_address.to_string()),
+            ("ADMIN_GRPC_SOCKET", &admin_address.to_string()),
+            ADMIN_SLOTS,
             ("DATABASE_URL", test_database.url()),
             SENSITIVE,
             REGULAR,
@@ -104,6 +121,26 @@ async fn serves_on_both_sockets_until_sigterm() {
     let response = get_healthz(rest_address).await;
     assert!(response.starts_with("HTTP/1.1 204 No Content\r\n"), "{response}");
 
+    let admin = connect(&mut server, admin_address).await;
+    let mut services = list_services(admin.clone()).await;
+    services.sort_unstable();
+    assert_eq!(
+        services,
+        [
+            "grpc.health.v1.Health",
+            "grpc.reflection.v1.ServerReflection",
+            "scaffold.admin.v1.AdminService",
+        ],
+    );
+    let health = tonic_health::pb::health_client::HealthClient::new(admin)
+        .check(tonic_health::pb::HealthCheckRequest {
+            service: "scaffold.admin.v1.AdminService".to_owned(),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(health.status(), tonic_health::pb::health_check_response::ServingStatus::Serving);
+
     terminate(&mut server).await;
 }
 
@@ -111,7 +148,11 @@ async fn serves_on_both_sockets_until_sigterm() {
 async fn reads_the_settings_files_in_its_working_directory() {
     let (grpc_address, rest_address) = free_addresses();
     let directory = directory("reads_the_settings_files_in_its_working_directory");
-    let base = format!("GRPC_SOCKET={grpc_address}\nREST_SOCKET=127.0.0.1:1\n{}", others());
+    let base = format!(
+        "GRPC_SOCKET={grpc_address}\nREST_SOCKET=127.0.0.1:1\nADMIN_GRPC_SOCKET=127.0.0.1:0\n\
+         ADMIN_HASHER_SLOTS=1\n{}",
+        others()
+    );
     std::fs::write(directory.join(".env"), base).unwrap();
     std::fs::write(directory.join(".env.override"), format!("REST_SOCKET={rest_address}\n"))
         .unwrap();
@@ -345,7 +386,9 @@ fn refusals() -> [Refused; 24] {
 }
 
 fn sockets() -> String {
-    "GRPC_SOCKET=127.0.0.1:1\nREST_SOCKET=127.0.0.1:2\n".to_owned()
+    "GRPC_SOCKET=127.0.0.1:1\nREST_SOCKET=127.0.0.1:2\nADMIN_GRPC_SOCKET=127.0.0.1:3\n\
+     ADMIN_HASHER_SLOTS=1\n"
+        .to_owned()
 }
 
 fn others() -> String {
@@ -427,21 +470,22 @@ async fn a_key_other_than_the_databases_stops_the_boot() {
 
 #[tokio::test]
 async fn a_socket_that_cant_be_bound_stops_the_boot_and_is_logged() {
-    for variable in ["GRPC_SOCKET", "REST_SOCKET"] {
+    for variable in ["GRPC_SOCKET", "REST_SOCKET", "ADMIN_GRPC_SOCKET"] {
         let collector = collector::Collector::start().await;
         let endpoint = collector.endpoint();
         let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let held_address = held.local_addr().unwrap();
-        let (free, _) = free_addresses();
-        let (grpc_address, rest_address) =
-            if variable == "GRPC_SOCKET" { (held_address, free) } else { (free, held_address) };
+        let held_address = held.local_addr().unwrap().to_string();
+        let free = || free_addresses().0.to_string();
+        let address = |of: &str| if of == variable { held_address.clone() } else { free() };
         let directory = directory(&format!("a_socket_that_cant_be_bound_{variable}"));
         let test_database = database::testing::test_database().await;
-        let grpc = grpc_address.to_string();
-        let rest = rest_address.to_string();
+        let (grpc, rest, admin) =
+            (address("GRPC_SOCKET"), address("REST_SOCKET"), address("ADMIN_GRPC_SOCKET"));
         let environment = [
             ("GRPC_SOCKET", grpc.as_str()),
             ("REST_SOCKET", rest.as_str()),
+            ("ADMIN_GRPC_SOCKET", admin.as_str()),
+            ADMIN_SLOTS,
             ("DATABASE_URL", test_database.url()),
             SENSITIVE,
             REGULAR,

@@ -146,7 +146,8 @@ pub async fn prepare(
         let hash = slot.hash(&password);
         (password, hash)
     })
-    .await?;
+    .await
+    .map_err(|Cancelled(error)| Error::HashCancelled(error))?;
     let hash = hash.map_err(Error::Hash)?;
     let sealed = cipher.seal(email.as_str()).map_err(Error::Seal)?;
     Ok(PrepareOutcome::Prepared(Prepared { password, hash, sealed, tag }))
@@ -178,14 +179,16 @@ pub async fn create(
     Ok(CreateOutcome::Created(Created { public_id, created_at }))
 }
 
-async fn off_the_workers<T: Send + 'static>(
+pub(crate) struct Cancelled(pub(crate) tokio::task::JoinError);
+
+pub(crate) async fn off_the_workers<T: Send + 'static>(
     work: impl FnOnce() -> T + Send + 'static,
-) -> Result<T, Error> {
+) -> Result<T, Cancelled> {
     match tokio::task::spawn_blocking(work).await {
         Ok(done) => Ok(done),
         Err(error) => match error.try_into_panic() {
             Ok(panicked) => std::panic::resume_unwind(panicked),
-            Err(cancelled) => Err(Error::HashCancelled(cancelled)),
+            Err(cancelled) => Err(Cancelled(cancelled)),
         },
     }
 }
@@ -282,7 +285,8 @@ mod tests {
         client: &tokio_postgres::Client,
     ) -> Vec<(String, Vec<u8>, Vec<u8>, String, String)> {
         let select = "SELECT public_id::text, email::bytea, email_blind_index::bytea, \
-                      password_hash::text, created_on_host::text FROM admin_users ORDER BY id";
+                      password_hash::text, created_on_host::text \
+                      FROM admin_users JOIN admin_user_passwords ON admin_user_id = id ORDER BY id";
         let rows = client.query(select, &[]).await.unwrap();
         rows.iter()
             .map(|row| (row.get(0), row.get(1), row.get(2), row.get(3), row.get(4)))

@@ -363,6 +363,7 @@ dependencies = [
  "proptest",
  "seal",
  "serde_json",
+ "sha2",
  "time",
  "tokio",
  "tokio-postgres",
@@ -1541,6 +1542,7 @@ checksum = "9774ba4a74de5f7b1c1451ed6cd5285a32eddb5cccb8cc655a4e50009e06477f"
 name = "scaffold"
 version = "0.1.0"
 dependencies = [
+ "argon2",
  "axum",
  "base64",
  "blind_index",
@@ -1548,6 +1550,7 @@ dependencies = [
  "deadpool",
  "diesel",
  "flate2",
+ "getrandom 0.4.3",
  "opentelemetry",
  "opentelemetry-proto",
  "password",
@@ -1557,6 +1560,7 @@ dependencies = [
  "seal",
  "serde",
  "serde_json",
+ "sha2",
  "stop",
  "telemetry",
  "time",

@@ -156,6 +156,7 @@
                 "RUST_LOG=info"
                 "DRAIN_SECONDS=4"
                 "MIGRATE_WAIT_SECONDS=60"
+                "ADMIN_HASHER_SLOTS=2"
               ];
               User = "65532:65532";
               Labels = {

@@ -190,6 +190,7 @@ jobs:
           container=$(docker run --detach --read-only --network host \
             --env GRPC_SOCKET=127.0.0.1:50051 \
             --env REST_SOCKET=127.0.0.1:8080 \
+            --env ADMIN_GRPC_SOCKET=127.0.0.1:50052 \
             --env DATABASE_URL="$database_url" \
             --env CIPHER_KEY_SENSITIVE="$sensitive" \
             --env CIPHER_KEY_REGULAR="$regular" \

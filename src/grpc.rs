@@ -1,3 +1,4 @@
+pub(crate) mod admin;
 mod ping;
 mod samples;
 
@@ -121,12 +122,9 @@ impl<W: scaffold::watch::Watch, M: Send + 'static> tonic::codegen::tokio_stream:
     }
 }
 
-const REFLECTED: [&[u8]; 2] =
-    [crate::proto::FILE_DESCRIPTOR_SET, tonic_health::pb::FILE_DESCRIPTOR_SET];
-
-fn methods() -> Vec<String> {
+fn methods(reflected: &[&'static [u8]]) -> Vec<String> {
     let mut methods = Vec::new();
-    let all = REFLECTED.into_iter().chain([tonic_reflection::pb::v1::FILE_DESCRIPTOR_SET]);
+    let all = reflected.iter().copied().chain([tonic_reflection::pb::v1::FILE_DESCRIPTOR_SET]);
     for descriptors in all {
         for (service_name, service) in services(descriptors) {
             let named =
@@ -158,11 +156,11 @@ struct Health {
 }
 
 impl Health {
-    async fn serving()
-    -> (Self, tonic_health::pb::health_server::HealthServer<tonic_health::server::HealthService>)
+    async fn serving(
+        descriptors: &'static [u8],
+    ) -> (Self, tonic_health::pb::health_server::HealthServer<tonic_health::server::HealthService>)
     {
-        let services: Vec<_> =
-            services(crate::proto::FILE_DESCRIPTOR_SET).into_iter().map(|(name, _)| name).collect();
+        let services: Vec<_> = services(descriptors).into_iter().map(|(name, _)| name).collect();
         assert!(!services.is_empty(), "the protos define this project's services");
         let reporter = tonic_health::server::HealthReporter::new();
         for name in &services {
@@ -198,7 +196,22 @@ pub(crate) async fn serve(
     draining: stop::Draining,
     shutdown: impl Future<Output = ()>,
 ) -> Result<(), stop::Error> {
-    let (health, health_service) = Health::serving().await;
+    let routes = tonic::service::Routes::new(
+        crate::proto::scaffold_service_server::ScaffoldServiceServer::new(Scaffold),
+    )
+    .add_service(samples::server(state));
+    serve_routes(listener, crate::proto::FILE_DESCRIPTOR_SET, routes, draining, shutdown).await
+}
+
+pub(crate) async fn serve_routes(
+    listener: tokio::net::TcpListener,
+    descriptors: &'static [u8],
+    routes: tonic::service::Routes,
+    draining: stop::Draining,
+    shutdown: impl Future<Output = ()>,
+) -> Result<(), stop::Error> {
+    let reflected = [descriptors, tonic_health::pb::FILE_DESCRIPTOR_SET];
+    let (health, health_service) = Health::serving(descriptors).await;
     let shutdown = async move {
         draining.begun().await;
         health.not_serving().await;
@@ -207,19 +220,17 @@ pub(crate) async fn serve(
     };
 
     let mut reflection = tonic_reflection::server::Builder::configure();
-    for descriptors in REFLECTED {
+    for descriptors in reflected {
         reflection = reflection.register_encoded_file_descriptor_set(descriptors);
     }
     let reflection = reflection.build_v1()?;
+    let routes = routes.add_service(health_service).add_service(reflection);
 
     let incoming = tonic::transport::server::TcpIncoming::from(listener).with_nodelay(Some(true));
 
     tonic::transport::Server::builder()
-        .layer(telemetry::Requests::grpc(&telemetry::meter(), methods()))
-        .add_service(health_service)
-        .add_service(reflection)
-        .add_service(crate::proto::scaffold_service_server::ScaffoldServiceServer::new(Scaffold))
-        .add_service(samples::server(state))
+        .layer(telemetry::Requests::grpc(&telemetry::meter(), methods(&reflected)))
+        .add_routes(routes)
         .serve_with_incoming_shutdown(incoming, shutdown)
         .await?;
 

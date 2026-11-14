@@ -107,6 +107,62 @@ impl TryFrom<String> for Password {
     }
 }
 
+const REFUSED: &str = "$argon2id$v=19$m=65536,t=3,p=4$c2NhZmZvbGQtcmVmdXNlIQ$\
+                       S535wVe+mm3nuEgC88Q9TZQTr1FrylLXNHoKR4wHUVU";
+
+pub const CHOSEN_CHARACTERS_MIN: usize = 15;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChosenError {
+    TooShort,
+    TooLong,
+}
+
+impl std::fmt::Display for ChosenError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::TooShort => {
+                write!(formatter, "a new password is at least {CHOSEN_CHARACTERS_MIN} characters")
+            },
+            Self::TooLong => write!(formatter, "a new password is at most {BYTES_MAX} bytes"),
+        }
+    }
+}
+
+impl std::error::Error for ChosenError {}
+
+pub struct Chosen(Password);
+
+impl zeroize::ZeroizeOnDrop for Chosen {}
+
+const _: fn(&Chosen) = |chosen| wipes(&chosen.0);
+
+impl std::ops::Deref for Chosen {
+    type Target = Password;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl Password {
+    pub fn chosen(text: String) -> Result<Chosen, ChosenError> {
+        let text = Box::new(zeroize::Zeroizing::new(text));
+        if text.len() > BYTES_MAX {
+            return Err(ChosenError::TooLong);
+        }
+        if text.chars().count() < CHOSEN_CHARACTERS_MIN {
+            return Err(ChosenError::TooShort);
+        }
+        Ok(Chosen(Self(text)))
+    }
+
+    #[must_use]
+    pub fn is(&self, other: &Self) -> bool {
+        bool::from(self.expose().as_bytes().ct_eq(other.expose().as_bytes()))
+    }
+}
+
 #[derive(Clone, PartialEq, Eq)]
 pub struct Hash(String);
 
@@ -204,6 +260,12 @@ impl Slot {
 
     pub fn verify(self, password: &Password, stored: &str) -> Result<Verified, VerifyError> {
         self.verify_bytes(password.expose().as_bytes(), stored)
+    }
+
+    #[must_use]
+    pub fn refuse(self, password: &Password) -> Verified {
+        self.verify_bytes(password.expose().as_bytes(), REFUSED)
+            .unwrap_or_else(|error| unreachable!("the code's own hash is checked: {error}"))
     }
 
     fn hash_with_salt(mut self, password: &[u8], salt: &[u8; SALT_BYTES]) -> Hash {
@@ -427,6 +489,54 @@ mod tests {
             refused("é".repeat(crate::BYTES_MAX / 2 + 1)),
             Some(crate::PasswordError::TooLong)
         );
+    }
+
+    #[test]
+    fn a_chosen_password_is_of_fifteen_characters_to_its_most_bytes() {
+        let shortest = "a".repeat(crate::CHOSEN_CHARACTERS_MIN);
+        let longest = "a".repeat(crate::BYTES_MAX);
+        let accented = "é".repeat(crate::CHOSEN_CHARACTERS_MIN);
+        for text in [&shortest, &longest, &accented, "correct horse battery"] {
+            assert_eq!(crate::Password::chosen(text.to_owned()).unwrap().expose(), text);
+        }
+        let refused = |text: String| crate::Password::chosen(text).err();
+        let short = "é".repeat(crate::CHOSEN_CHARACTERS_MIN - 1);
+        assert!(short.len() >= crate::CHOSEN_CHARACTERS_MIN);
+        assert_eq!(refused(short), Some(crate::ChosenError::TooShort));
+        assert_eq!(refused(String::new()), Some(crate::ChosenError::TooShort));
+        assert_eq!(refused("a".repeat(crate::BYTES_MAX + 1)), Some(crate::ChosenError::TooLong));
+        assert_eq!(
+            refused("é".repeat(crate::BYTES_MAX / 2 + 1)),
+            Some(crate::ChosenError::TooLong)
+        );
+    }
+
+    #[test]
+    fn a_password_is_another_only_where_their_bytes_are() {
+        let password = |text: &str| crate::Password::try_from(text.to_owned()).unwrap();
+
+        assert!(password("hunter2").is(&password("hunter2")));
+        for other in ["hunter3", "hunter", "hunter22", "Hunter2"] {
+            assert!(!password("hunter2").is(&password(other)), "{other}");
+        }
+    }
+
+    #[test]
+    fn a_refusal_takes_a_slot_and_gives_it_back_wiped() {
+        let hasher = hasher();
+        let held = hasher.slot().unwrap();
+        assert_eq!(hasher.slot().err(), Some(crate::Busy));
+
+        let refused = held.refuse(&crate::Password::generate().unwrap());
+
+        assert_eq!(refused, crate::Verified::Wrong);
+        assert!(wiped(&hasher));
+        let checked = hasher
+            .slot()
+            .unwrap()
+            .refuse(&crate::Password::try_from("refused".to_owned()).unwrap());
+        assert_eq!(checked, crate::Verified::Matches { rehash: false });
+        assert!(wiped(&hasher));
     }
 
     #[test]

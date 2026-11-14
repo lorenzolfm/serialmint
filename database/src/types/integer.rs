@@ -101,6 +101,18 @@ integer! {
     at least 0 or Negative
 }
 
+impl NonNegativeInteger {
+    pub const ZERO: Self = Self(0);
+
+    #[must_use]
+    pub const fn checked_increment(self) -> Option<Self> {
+        match self.0.checked_add(1) {
+            Some(incremented) => Some(Self(incremented)),
+            None => None,
+        }
+    }
+}
+
 integer! {
     NonNegativeBigint(i64) as "non_negative_bigint" over diesel::sql_types::BigInt,
     at least 0 or Negative

@@ -1,0 +1,36 @@
+syntax = "proto3";
+package scaffold.admin.v1;
+
+service AdminService {
+  rpc SignIn(SignInRequest) returns (SignInResponse);
+  rpc SignOut(SignOutRequest) returns (SignOutResponse);
+  rpc ChangePassword(ChangePasswordRequest) returns (ChangePasswordResponse);
+  rpc WhoAmI(WhoAmIRequest) returns (WhoAmIResponse);
+}
+
+message SignInRequest {
+  string email = 1;
+  string password = 2;
+}
+
+message SignInResponse {
+  string session_token = 1;
+  bool password_must_change = 2;
+}
+
+message SignOutRequest {}
+
+message SignOutResponse {}
+
+message ChangePasswordRequest {
+  string current_password = 1;
+  string new_password = 2;
+}
+
+message ChangePasswordResponse {}
+
+message WhoAmIRequest {}
+
+message WhoAmIResponse {
+  string public_id = 1;
+}

@@ -1,11 +1,13 @@
 use std::io::BufRead as _;
 
-const USAGE: &str = "usage: scaffold, to serve, or scaffold admin create, with the email on stdin";
+const USAGE: &str = "usage: scaffold, to serve, or scaffold admin create or scaffold admin \
+                     deactivate, with the email on stdin";
 
 #[derive(Debug, PartialEq)]
 pub(crate) enum Command {
     Serve,
     AdminCreate,
+    AdminDeactivate,
 }
 
 impl Command {
@@ -21,13 +23,17 @@ impl Command {
         match words.as_slice() {
             [] => Ok(Self::Serve),
             [admin, create] if admin == "admin" && create == "create" => Ok(Self::AdminCreate),
+            [admin, deactivate] if admin == "admin" && deactivate == "deactivate" => {
+                Ok(Self::AdminDeactivate)
+            },
             _ => Err(USAGE.to_owned()),
         }
     }
 }
 
 pub(crate) async fn admin_create(settings: crate::environment::Settings) -> Result<(), String> {
-    let email = read_email(std::io::stdin().lock())?;
+    let email =
+        read_email(std::io::stdin().lock()).map_err(|error| format!("admin create: {error}"))?;
     let crate::environment::Settings { database_url, cipher, indexes, .. } = settings;
     let host = kernel_host()?;
     let hasher = password::Hasher::new(std::num::NonZeroU8::MIN);
@@ -43,26 +49,67 @@ pub(crate) async fn admin_create(settings: crate::environment::Settings) -> Resu
     made
 }
 
-const NO_EMAIL: &str = "admin create: read no email from stdin";
+pub(crate) async fn admin_deactivate(settings: crate::environment::Settings) -> Result<(), String> {
+    let email = read_email(std::io::stdin().lock())
+        .map_err(|error| format!("admin deactivate: {error}"))?;
+    let crate::environment::Settings { database_url, indexes, .. } = settings;
+    let database = database::Database::build(
+        database_url.expose(),
+        std::num::NonZeroUsize::MIN,
+        crate::CONNECTION_WAIT_MAX,
+    )
+    .map_err(|error| format!("DATABASE_URL: {error}"))?;
+    let mut out = std::io::stdout().lock();
+    let deactivated = deactivate(&database, &indexes, &email, &mut out).await;
+    database.close();
+    deactivated
+}
+
+async fn deactivate(
+    database: &database::Database,
+    indexes: &blind_index::Indexes,
+    email: &scaffold::features::admins::Email,
+    out: &mut impl std::io::Write,
+) -> Result<(), String> {
+    let pending = database.pending_migrations().await.map_err(|error| error.to_string())?;
+    if !pending.is_empty() {
+        return Err(format!(
+            "the database has migrations to run, which the service's boot runs: {}",
+            pending.join(", ")
+        ));
+    }
+    let outcome = scaffold::features::admin_sessions::deactivate(database, indexes, email).await;
+    match outcome.map_err(|error| format!("admin deactivate: {error}"))? {
+        scaffold::features::admin_sessions::DeactivateOutcome::Deactivated => {
+            writeln!(out, "deactivated, and every session of the admin ended")
+                .and_then(|()| out.flush())
+                .map_err(|error| format!("the admin was deactivated, and it wasn't shown: {error}"))
+        },
+        scaffold::features::admin_sessions::DeactivateOutcome::NotFound => {
+            Err("admin deactivate: no admin has that email".to_owned())
+        },
+        scaffold::features::admin_sessions::DeactivateOutcome::AlreadyDeactivated => {
+            Err("admin deactivate: the admin of that email is deactivated already".to_owned())
+        },
+    }
+}
+
+const NO_EMAIL: &str = "read no email from stdin";
 
 fn read_email(input: impl std::io::BufRead) -> Result<scaffold::features::admins::Email, String> {
     let line_bytes_max = scaffold::features::admins::EMAIL_BYTES_MAX + 1;
     let limit = u64::try_from(line_bytes_max)
         .unwrap_or_else(|error| unreachable!("an email's line is a few bytes: {error}"));
     let mut line = Vec::with_capacity(line_bytes_max);
-    input
-        .take(limit)
-        .read_until(b'\n', &mut line)
-        .map_err(|error| format!("admin create: stdin: {error}"))?;
+    input.take(limit).read_until(b'\n', &mut line).map_err(|error| format!("stdin: {error}"))?;
     if line.last() == Some(&b'\n') {
         line.pop();
     }
     if line.is_empty() {
         return Err(NO_EMAIL.to_owned());
     }
-    let refused = |error: scaffold::features::admins::EmailError| {
-        format!("admin create: the email on stdin: {error}")
-    };
+    let refused =
+        |error: scaffold::features::admins::EmailError| format!("the email on stdin: {error}");
     let text = String::from_utf8(line)
         .map_err(|_| refused(scaffold::features::admins::EmailError::NotPrintableAscii))?;
     scaffold::features::admins::Email::try_from(text).map_err(refused)
@@ -236,6 +283,37 @@ mod tests {
         assert_eq!(admins(&client).await, 1);
     }
 
+    async fn deactivated(client: &tokio_postgres::Client) -> bool {
+        let select = "SELECT deactivated_at IS NOT NULL FROM admin_users";
+        client.query_one(select, &[]).await.unwrap().get(0)
+    }
+
+    #[tokio::test]
+    async fn admin_deactivate_refuses_migrations_to_run_and_says_where_it_wasnt_shown() {
+        let (_test_database, database, client) = setup().await;
+        create(&database, &mut Writes(Vec::new())).await.unwrap();
+        let indexes = blind_index::testing::indexes();
+        let email =
+            scaffold::features::admins::Email::try_from("admin@example.com".to_owned()).unwrap();
+        let latest = "DELETE FROM __diesel_schema_migrations
+                      WHERE version = (SELECT max(version) FROM __diesel_schema_migrations)
+                      RETURNING version";
+        let version: String = client.query_one(latest, &[]).await.unwrap().get(0);
+
+        let refused = crate::commands::deactivate(&database, &indexes, &email, &mut Closed).await;
+
+        let refused = refused.unwrap_err();
+        assert!(refused.contains("the database has migrations to run"), "{refused}");
+        assert!(refused.contains(&version), "{refused}");
+        assert!(!deactivated(&client).await);
+        let restore = "INSERT INTO __diesel_schema_migrations (version) VALUES ($1)";
+        client.execute(restore, &[&version]).await.unwrap();
+        let unshown = crate::commands::deactivate(&database, &indexes, &email, &mut Closed).await;
+        let unshown = unshown.unwrap_err();
+        assert!(unshown.starts_with("the admin was deactivated, and it wasn't shown"), "{unshown}");
+        assert!(deactivated(&client).await);
+    }
+
     #[test]
     fn the_kernel_s_hostname_is_read_without_its_line_ending() {
         let read = std::fs::read_to_string(crate::commands::KERNEL_HOSTNAME).unwrap();
@@ -250,9 +328,10 @@ mod tests {
     }
 
     #[test]
-    fn no_arguments_serve_and_admin_create_takes_none() {
+    fn no_arguments_serve_and_each_admin_command_takes_none() {
         assert_eq!(parse(&[]), Ok(crate::commands::Command::Serve));
         assert_eq!(parse(&["admin", "create"]), Ok(crate::commands::Command::AdminCreate));
+        assert_eq!(parse(&["admin", "deactivate"]), Ok(crate::commands::Command::AdminDeactivate));
     }
 
     #[test]
@@ -263,7 +342,9 @@ mod tests {
             &["admin", "create", "admin@example.com"],
             &["admin", "create", "a@b", "c@d"],
             &["admin", "delete"],
+            &["admin", "deactivate", "admin@example.com"],
             &["Admin", "create"],
+            &["admin", "Deactivate"],
             &["--help"],
         ];
         for arguments in refused {

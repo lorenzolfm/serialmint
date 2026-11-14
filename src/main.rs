@@ -48,6 +48,10 @@ async fn main() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
             crate::commands::admin_create(settings).await?;
             Ok(std::process::ExitCode::SUCCESS)
         },
+        crate::commands::Command::AdminDeactivate => {
+            crate::commands::admin_deactivate(settings).await?;
+            Ok(std::process::ExitCode::SUCCESS)
+        },
     }
 }
 
@@ -57,6 +61,8 @@ async fn serve(
     let crate::environment::Settings {
         grpc_socket,
         rest_socket,
+        admin_grpc_socket,
+        admin_hasher_slots,
         database_url,
         cipher,
         indexes,
@@ -77,9 +83,15 @@ async fn serve(
     let telemetry = telemetry::init(telemetry)?;
     let mut watches = scaffold::watch::Watches::new();
     let sample_watch = watches.hub::<scaffold::features::samples::Archival>();
+    let admin = crate::grpc::admin::AdminState {
+        database: database.clone(),
+        indexes: std::sync::Arc::clone(&indexes),
+        hasher: std::sync::Arc::new(password::Hasher::new(admin_hasher_slots)),
+    };
     let state =
         crate::state::AppState { database: database.clone(), cipher, indexes, sample_watch };
-    let boot = Boot { grpc_socket, rest_socket, migrate_wait, schedule, outbox, watches };
+    let sockets = Sockets { grpc: grpc_socket, rest: rest_socket, admin_grpc: admin_grpc_socket };
+    let boot = Boot { sockets, admin, migrate_wait, schedule, outbox, watches };
     let (code, flush_by) = match run(state, boot, drain_window).await {
         Ran::Stopped { flush_by } => (std::process::ExitCode::SUCCESS, flush_by),
         Ran::Failed { flush_by } => (std::process::ExitCode::FAILURE, flush_by),
@@ -104,9 +116,21 @@ enum Ran {
     Interrupted(crate::shutdown::Signal),
 }
 
+struct Sockets {
+    grpc: std::net::SocketAddr,
+    rest: std::net::SocketAddr,
+    admin_grpc: std::net::SocketAddr,
+}
+
+struct Listeners {
+    grpc: tokio::net::TcpListener,
+    rest: tokio::net::TcpListener,
+    admin_grpc: tokio::net::TcpListener,
+}
+
 struct Boot {
-    grpc_socket: std::net::SocketAddr,
-    rest_socket: std::net::SocketAddr,
+    sockets: Sockets,
+    admin: crate::grpc::admin::AdminState,
     migrate_wait: crate::migrate::MigrateWait,
     schedule: scaffold::cron::Schedule,
     outbox: scaffold::outbox::Outbox,
@@ -118,7 +142,7 @@ async fn run(
     boot: Boot,
     drain_window: crate::shutdown::DrainWindow,
 ) -> Ran {
-    let Boot { grpc_socket, rest_socket, migrate_wait, schedule, outbox, watches } = boot;
+    let Boot { sockets, admin, migrate_wait, schedule, outbox, watches } = boot;
     let failed = |error: &dyn std::fmt::Display| {
         stopped(error);
         Ran::Failed { flush_by: tokio::time::Instant::now() + crate::shutdown::FLUSH_MAX }
@@ -143,14 +167,14 @@ async fn run(
     let bound = tokio::select! {
         biased;
         signal = signals.next() => return failed(&format!("{} during the boot", signal.name())),
-        bound = bind_both(grpc_socket, rest_socket) => bound,
+        bound = bind_all(sockets) => bound,
     };
     let listeners = match bound {
         Ok(listeners) => listeners,
         Err(error) => return failed(&error),
     };
 
-    let (drain, mut tasks) = ready(state, listeners, schedule, outbox, watches);
+    let (drain, mut tasks) = ready(state, admin, listeners, schedule, outbox, watches);
 
     let signal = tokio::select! {
         signal = signals.next() => signal,
@@ -207,16 +231,21 @@ fn ended(
 
 fn ready(
     state: crate::state::AppState,
-    listeners: (tokio::net::TcpListener, tokio::net::TcpListener),
+    admin: crate::grpc::admin::AdminState,
+    listeners: Listeners,
     schedule: scaffold::cron::Schedule,
     outbox: scaffold::outbox::Outbox,
     watches: scaffold::watch::Watches,
 ) -> (stop::Drain, stop::Tasks) {
-    let (grpc, rest) = listeners;
+    let Listeners { grpc, rest, admin_grpc } = listeners;
     let mut tasks = stop::Tasks::new();
     let (draining, drain) = stop::Draining::within(&tasks);
     let (grpc_state, grpc_draining) = (state.clone(), draining.clone());
     tasks.spawn("gRPC", |stop| grpc::serve(grpc, grpc_state, grpc_draining, stop.closed()));
+    let admin_draining = draining.clone();
+    tasks.spawn("admin gRPC", |stop| {
+        grpc::admin::serve(admin_grpc, admin, admin_draining, stop.closed())
+    });
     let (database, leader_draining) = (state.database.clone(), draining.clone());
     let (context, crons_draining) =
         (scaffold::cron::Context { database: state.database.clone() }, draining.clone());
@@ -235,13 +264,12 @@ fn stopped(error: &dyn std::fmt::Display) {
     tracing::error!(%error, "stopped");
 }
 
-async fn bind_both(
-    grpc_socket: std::net::SocketAddr,
-    rest_socket: std::net::SocketAddr,
-) -> Result<(tokio::net::TcpListener, tokio::net::TcpListener), Box<dyn std::error::Error>> {
-    let grpc = bind("gRPC", "GRPC_SOCKET", grpc_socket).await?;
-    let rest = bind("REST", "REST_SOCKET", rest_socket).await?;
-    Ok((grpc, rest))
+async fn bind_all(sockets: Sockets) -> Result<Listeners, Box<dyn std::error::Error>> {
+    let Sockets { grpc, rest, admin_grpc } = sockets;
+    let grpc = bind("gRPC", "GRPC_SOCKET", grpc).await?;
+    let rest = bind("REST", "REST_SOCKET", rest).await?;
+    let admin_grpc = bind("admin gRPC", "ADMIN_GRPC_SOCKET", admin_grpc).await?;
+    Ok(Listeners { grpc, rest, admin_grpc })
 }
 
 async fn bind(
