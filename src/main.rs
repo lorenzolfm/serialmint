@@ -63,6 +63,7 @@ async fn serve(
         rest_socket,
         admin_grpc_socket,
         admin_hasher_slots,
+        trusted_proxies,
         database_url,
         cipher,
         indexes,
@@ -87,6 +88,8 @@ async fn serve(
         database: database.clone(),
         indexes: std::sync::Arc::clone(&indexes),
         hasher: std::sync::Arc::new(password::Hasher::new(admin_hasher_slots)),
+        turns: std::sync::Arc::new(scaffold::features::admin_sessions::Turns::new(&database)),
+        trusted_proxies: std::sync::Arc::new(trusted_proxies),
     };
     let state =
         crate::state::AppState { database: database.clone(), cipher, indexes, sample_watch };

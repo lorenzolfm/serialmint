@@ -15,6 +15,7 @@ pub(crate) struct Settings {
     pub(crate) rest_socket: std::net::SocketAddr,
     pub(crate) admin_grpc_socket: std::net::SocketAddr,
     pub(crate) admin_hasher_slots: std::num::NonZeroU8,
+    pub(crate) trusted_proxies: scaffold::forwarded::TrustedProxies,
     pub(crate) database_url: Secret<zeroize::Zeroizing<String>>,
     pub(crate) cipher: seal::Cipher,
     pub(crate) indexes: blind_index::Indexes,
@@ -40,6 +41,7 @@ impl Settings {
             rest_socket: sources.parse("REST_SOCKET")?,
             admin_grpc_socket: sources.parse("ADMIN_GRPC_SOCKET")?,
             admin_hasher_slots: sources.parse("ADMIN_HASHER_SLOTS")?,
+            trusted_proxies: sources.parse("TRUSTED_PROXIES")?,
             database_url: sources.secret_text("DATABASE_URL")?,
             cipher: seal::Cipher::new(seal::Keys {
                 sensitive: sources.key(key_setting(seal::KeyId::Sensitive))?.into_exposed(),
@@ -120,6 +122,7 @@ trait Public: std::str::FromStr<Err: std::fmt::Display> {}
 
 impl Public for std::net::SocketAddr {}
 impl Public for std::num::NonZeroU8 {}
+impl Public for scaffold::forwarded::TrustedProxies {}
 impl Public for telemetry::Filter {}
 impl Public for telemetry::Protocol {}
 impl Public for telemetry::ResourceAttributes {}
@@ -137,6 +140,7 @@ const _: fn(&Settings, &Entry) = |settings, entry| {
         rest_socket: _,
         admin_grpc_socket: _,
         admin_hasher_slots: _,
+        trusted_proxies: _,
         database_url,
         cipher,
         indexes,
@@ -445,6 +449,7 @@ mod tests {
         assert_eq!(settings.database_url.expose().as_str(), "postgres://localhost/scaffold");
         assert_eq!(settings.telemetry.service_name, "scaffold");
         assert_eq!(settings.telemetry.endpoints, telemetry::Endpoints::default());
+        assert_eq!(settings.trusted_proxies, scaffold::forwarded::TrustedProxies::none());
     }
 
     #[test]

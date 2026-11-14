@@ -39,6 +39,7 @@ pub enum Lock {
     Migrations,
     Leader,
     OutboxClaim,
+    AdminAuth,
 }
 
 impl Lock {
@@ -47,6 +48,7 @@ impl Lock {
             Self::Migrations => 0x5343_4146_0000_0001,
             Self::Leader => 0x5343_4146_0000_0002,
             Self::OutboxClaim => 0x5343_4146_0000_0003,
+            Self::AdminAuth => 0x5343_4146_0000_0004,
         }
     }
 }

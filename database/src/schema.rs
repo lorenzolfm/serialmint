@@ -2,6 +2,18 @@
 
 pub mod sql_types {
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "admin_auth_kind"))]
+    pub struct AdminAuthKind;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "admin_auth_method"))]
+    pub struct AdminAuthMethod;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "admin_auth_outcome"))]
+    pub struct AdminAuthOutcome;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
     #[diesel(postgres_type(name = "admin_password_source"))]
     pub struct AdminPasswordSource;
 
@@ -16,6 +28,10 @@ pub mod sql_types {
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
     #[diesel(postgres_type(name = "blind_index"))]
     pub struct BlindIndex;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "client_address"))]
+    pub struct ClientAddress;
 
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
     #[diesel(postgres_type(name = "cron_error"))]
@@ -107,6 +123,27 @@ diesel::table! {
         last_seen_at -> Timestamptz,
         ended_at -> Nullable<Timestamptz>,
         ended_by -> Nullable<AdminSessionEnd>,
+        sign_in_attempt_id -> Int8,
+    }
+}
+
+diesel::table! {
+    use diesel::sql_types::*;
+    use super::sql_types::BlindIndex;
+    use super::sql_types::AdminAuthKind;
+    use super::sql_types::AdminAuthMethod;
+    use super::sql_types::AdminAuthOutcome;
+    use super::sql_types::ClientAddress;
+
+    admin_user_auth_attempts (id) {
+        id -> Int8,
+        admin_user_id -> Nullable<Int4>,
+        email_blind_index -> Nullable<BlindIndex>,
+        kind -> AdminAuthKind,
+        method -> AdminAuthMethod,
+        outcome -> AdminAuthOutcome,
+        client_address -> ClientAddress,
+        at -> Timestamptz,
     }
 }
 
@@ -129,7 +166,6 @@ diesel::table! {
     use super::sql_types::SealedSensitive;
     use super::sql_types::BlindIndex;
     use super::sql_types::Hostname;
-    use super::sql_types::NonNegativeInteger;
 
     admin_users (id) {
         id -> Int4,
@@ -138,9 +174,6 @@ diesel::table! {
         email -> SealedSensitive,
         email_blind_index -> BlindIndex,
         created_on_host -> Hostname,
-        failed_sign_ins -> NonNegativeInteger,
-        last_failed_at -> Nullable<Timestamptz>,
-        locked_until -> Nullable<Timestamptz>,
         deactivated_at -> Nullable<Timestamptz>,
     }
 }
@@ -247,5 +280,7 @@ diesel::table! {
     }
 }
 
+diesel::joinable!(admin_sessions -> admin_user_auth_attempts (sign_in_attempt_id));
 diesel::joinable!(admin_sessions -> admin_users (admin_user_id));
+diesel::joinable!(admin_user_auth_attempts -> admin_users (admin_user_id));
 diesel::joinable!(admin_user_passwords -> admin_users (admin_user_id));

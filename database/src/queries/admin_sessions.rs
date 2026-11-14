@@ -108,12 +108,14 @@ impl diesel::serialize::ToSql<crate::schema::sql_types::AdminSessionEnd, diesel:
 pub async fn create(
     connection: &mut crate::WriteConnection<'_>,
     admin_user_id: crate::types::AdminUserId,
+    sign_in_attempt_id: crate::types::AdminAuthAttemptId,
     token: &TokenDigest,
 ) -> Result<crate::types::AdminSessionId, crate::Error> {
     let now = connection.now();
     diesel::insert_into(crate::schema::admin_sessions::table)
         .values((
             crate::schema::admin_sessions::admin_user_id.eq(admin_user_id),
+            crate::schema::admin_sessions::sign_in_attempt_id.eq(sign_in_attempt_id),
             crate::schema::admin_sessions::token_sha256.eq(token),
             crate::schema::admin_sessions::created_at.eq(now),
             crate::schema::admin_sessions::last_seen_at.eq(now),

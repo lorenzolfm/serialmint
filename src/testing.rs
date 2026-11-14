@@ -16,6 +16,12 @@ pub(crate) struct Served {
 
 impl Served {
     pub(crate) async fn start() -> Result<Self, Box<dyn std::error::Error>> {
+        Self::start_behind(scaffold::forwarded::TrustedProxies::none()).await
+    }
+
+    pub(crate) async fn start_behind(
+        trusted_proxies: scaffold::forwarded::TrustedProxies,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
         let test_database = database::testing::test_database().await;
         let wait = database::WaitTimeout::new(WAIT_MAX).ok_or("a wait of zero")?;
         let database =
@@ -28,6 +34,8 @@ impl Served {
             database: database.clone(),
             indexes: std::sync::Arc::clone(&indexes),
             hasher: std::sync::Arc::new(password::Hasher::new(std::num::NonZeroU8::MIN)),
+            turns: std::sync::Arc::new(scaffold::features::admin_sessions::Turns::new(&database)),
+            trusted_proxies: std::sync::Arc::new(trusted_proxies),
         };
         let state =
             crate::state::AppState { database: database.clone(), cipher, indexes, sample_watch };

@@ -15,6 +15,8 @@ pub(crate) struct AdminState {
     pub(crate) database: database::Database,
     pub(crate) indexes: std::sync::Arc<blind_index::Indexes>,
     pub(crate) hasher: std::sync::Arc<password::Hasher>,
+    pub(crate) turns: std::sync::Arc<scaffold::features::admin_sessions::Turns>,
+    pub(crate) trusted_proxies: std::sync::Arc<scaffold::forwarded::TrustedProxies>,
 }
 
 struct Admin(AdminState);
@@ -25,8 +27,9 @@ impl Admin {
         request: &tonic::Request<T>,
     ) -> Result<scaffold::features::admin_sessions::FullSession, tonic::Status> {
         let token = token_of(request)?;
+        let AdminState { database, turns, .. } = &self.0;
         let authenticated =
-            scaffold::features::admin_sessions::authenticate(&self.0.database, &token)
+            scaffold::features::admin_sessions::authenticate(database, turns, &token)
                 .await
                 .map_err(|error| session_status(&error))?;
         match authenticated.ok_or_else(no_session)? {
@@ -36,6 +39,20 @@ impl Admin {
             },
         }
     }
+}
+
+fn client_address<T>(
+    request: &tonic::Request<T>,
+    trusted: &scaffold::forwarded::TrustedProxies,
+) -> Result<database::queries::admin_user_auth_attempts::ClientAddress, tonic::Status> {
+    let Some(peer) = request.remote_addr() else {
+        tracing::error!("an admin's request came on no TCP connection");
+        return Err(tonic::Status::internal("the request failed"));
+    };
+    let lines = request.metadata().get_all(scaffold::forwarded::HEADER).into_iter();
+    let lines = lines.map(tonic::metadata::MetadataValue::as_bytes);
+    let client = scaffold::forwarded::client_address(peer.ip(), lines, trusted);
+    Ok(database::queries::admin_user_auth_attempts::ClientAddress::from(client))
 }
 
 fn no_session() -> tonic::Status {
@@ -59,6 +76,15 @@ fn session_status(error: &scaffold::features::admin_sessions::Error) -> tonic::S
         scaffold::features::admin_sessions::Error::Busy(_) => {
             tonic::Status::unavailable("every password check is in use: try again")
         },
+        scaffold::features::admin_sessions::Error::NoTurn
+        | scaffold::features::admin_sessions::Error::QueueFull => {
+            tracing::warn!(%error, "an admin's request got no turn");
+            tonic::Status::unavailable("too many admin requests are waiting: try again")
+        },
+        scaffold::features::admin_sessions::Error::Turn(_) => {
+            tracing::error!(%error, "an admin's request failed");
+            tonic::Status::unavailable("the database is unavailable: try again")
+        },
         scaffold::features::admin_sessions::Error::Hash(_)
         | scaffold::features::admin_sessions::Error::HashCancelled(_)
         | scaffold::features::admin_sessions::Error::Verify(_)
@@ -79,14 +105,21 @@ impl crate::proto::admin::admin_service_server::AdminService for Admin {
         &self,
         request: tonic::Request<crate::proto::admin::SignInRequest>,
     ) -> Result<tonic::Response<crate::proto::admin::SignInResponse>, tonic::Status> {
+        let AdminState { database, indexes, hasher, turns, trusted_proxies } = &self.0;
+        let client_address = client_address(&request, trusted_proxies)?;
         let crate::proto::admin::SignInRequest { email, password } = request.into_inner();
         let password =
             password::Password::try_from(password).map_err(|error| invalid("password", &error))?;
         let email = scaffold::features::admins::Email::try_from(email)
             .map_err(|error| invalid("email", &error))?;
-        let AdminState { database, indexes, hasher } = &self.0;
         let outcome = scaffold::features::admin_sessions::sign_in(
-            database, hasher, indexes, &email, password,
+            database,
+            turns,
+            hasher,
+            indexes,
+            &email,
+            password,
+            client_address,
         )
         .await
         .map_err(|error| session_status(&error))?;
@@ -110,7 +143,8 @@ impl crate::proto::admin::admin_service_server::AdminService for Admin {
         request: tonic::Request<crate::proto::admin::SignOutRequest>,
     ) -> Result<tonic::Response<crate::proto::admin::SignOutResponse>, tonic::Status> {
         let token = token_of(&request)?;
-        let signed_out = scaffold::features::admin_sessions::sign_out(&self.0.database, &token)
+        let AdminState { database, turns, .. } = &self.0;
+        let signed_out = scaffold::features::admin_sessions::sign_out(database, turns, &token)
             .await
             .map_err(|error| session_status(&error))?;
         if !signed_out {
@@ -124,15 +158,22 @@ impl crate::proto::admin::admin_service_server::AdminService for Admin {
         request: tonic::Request<crate::proto::admin::ChangePasswordRequest>,
     ) -> Result<tonic::Response<crate::proto::admin::ChangePasswordResponse>, tonic::Status> {
         let token = token_of(&request)?;
+        let AdminState { database, hasher, turns, trusted_proxies, .. } = &self.0;
+        let client_address = client_address(&request, trusted_proxies)?;
         let crate::proto::admin::ChangePasswordRequest { current_password, new_password } =
             request.into_inner();
         let current = password::Password::try_from(current_password)
             .map_err(|error| invalid("current_password", &error))?;
         let new = password::Password::chosen(new_password)
             .map_err(|error| invalid("new_password", &error))?;
-        let AdminState { database, hasher, .. } = &self.0;
         let outcome = scaffold::features::admin_sessions::change_password(
-            database, hasher, &token, current, new,
+            database,
+            turns,
+            hasher,
+            &token,
+            current,
+            new,
+            client_address,
         )
         .await
         .map_err(|error| session_status(&error))?;
@@ -399,5 +440,69 @@ mod tests {
 
         let locked_out = crate::grpc::admin::LOCKED_OUT;
         assert_status(refused, tonic::Code::PermissionDenied, locked_out, &[&password, NEW]);
+    }
+
+    async fn sign_in_from(
+        client: &mut Client,
+        password: &str,
+        forwarded: &[&str],
+    ) -> Result<crate::proto::admin::SignInResponse, tonic::Status> {
+        let mut request = tonic::Request::new(crate::proto::admin::SignInRequest {
+            email: EMAIL.to_owned(),
+            password: password.to_owned(),
+        });
+        for line in forwarded {
+            request.metadata_mut().append("x-forwarded-for", line.parse().unwrap());
+        }
+        client.sign_in(request).await.map(tonic::Response::into_inner)
+    }
+
+    async fn addresses(served: &crate::testing::Served) -> Vec<String> {
+        let client = served.look().await.unwrap();
+        let select = "SELECT host(client_address) FROM admin_user_auth_attempts ORDER BY id";
+        let rows = client.query(select, &[]).await.unwrap();
+        rows.iter().map(|row| row.get(0)).collect()
+    }
+
+    #[tokio::test]
+    async fn an_attempt_s_address_is_the_peer_s_whatever_a_peer_not_trusted_forwards() {
+        let served = crate::testing::Served::start().await.unwrap();
+        let password = admin(&served).await;
+        let mut client = client(&served.admin_url).await;
+
+        sign_in_from(&mut client, &password, &["198.51.100.4"]).await.unwrap();
+        let wrong = sign_in_from(&mut client, "not the password", &["198.51.100.4"]).await;
+
+        assert_eq!(wrong.err().unwrap().code(), tonic::Code::Unauthenticated);
+        assert_eq!(addresses(&served).await, ["127.0.0.1", "127.0.0.1"]);
+    }
+
+    #[tokio::test]
+    async fn behind_a_trusted_proxy_an_attempt_s_address_is_the_client_it_forwards() {
+        let trusted = "127.0.0.1".parse().unwrap();
+        let served = crate::testing::Served::start_behind(trusted).await.unwrap();
+        let password = admin(&served).await;
+        let mut client = client(&served.admin_url).await;
+
+        let token =
+            sign_in_from(&mut client, &password, &["192.0.2.1, 198.51.100.4"]).await.unwrap();
+        let change = crate::proto::admin::ChangePasswordRequest {
+            current_password: "not the password".to_owned(),
+            new_password: NEW.to_owned(),
+        };
+        let mut request = with_token(change, &token.session_token);
+        request.metadata_mut().append("x-forwarded-for", "2001:db8::9, 127.0.0.1".parse().unwrap());
+        let wrong = client.change_password(request).await;
+        sign_in_from(&mut client, "not the password", &["192.0.2.1", "198.51.100.4:443"])
+            .await
+            .err()
+            .unwrap();
+        sign_in_from(&mut client, "not the password", &[]).await.err().unwrap();
+
+        assert_eq!(wrong.err().unwrap().code(), tonic::Code::PermissionDenied);
+        assert_eq!(
+            addresses(&served).await,
+            ["198.51.100.4", "2001:db8::9", "127.0.0.1", "127.0.0.1"]
+        );
     }
 }

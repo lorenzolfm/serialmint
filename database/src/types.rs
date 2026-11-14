@@ -10,7 +10,7 @@ pub use self::{
         BlindIndex, BlindIndexError, NonEmptyBytea, NonEmptyByteaError, SealedBytea,
         SealedByteaError,
     },
-    ids::{AdminSessionId, AdminUserId, SampleId},
+    ids::{AdminAuthAttemptId, AdminSessionId, AdminUserId, SampleId},
     integer::{
         Negative, NonNegativeBigint, NonNegativeInteger, NonNegativeSmallint, NotPositive,
         PositiveBigint, PositiveInteger, PositiveSmallint,

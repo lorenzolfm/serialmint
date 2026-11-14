@@ -25,6 +25,7 @@ async fn run_command(
             ("REST_SOCKET", "127.0.0.1:0"),
             crate::ADMIN_SOCKET,
             crate::ADMIN_SLOTS,
+            crate::TRUSTED,
             ("DATABASE_URL", database_url),
             sensitive,
             regular,

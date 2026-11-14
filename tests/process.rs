@@ -59,6 +59,7 @@ const BLIND_INDEX: (&str, &str) = (
 );
 const ADMIN_SOCKET: (&str, &str) = ("ADMIN_GRPC_SOCKET", "127.0.0.1:0");
 const ADMIN_SLOTS: (&str, &str) = ("ADMIN_HASHER_SLOTS", "1");
+const TRUSTED: (&str, &str) = ("TRUSTED_PROXIES", "none");
 const DRAIN: (&str, &str) = ("DRAIN_SECONDS", "0");
 const MIGRATE_WAIT: (&str, &str) = ("MIGRATE_WAIT_SECONDS", "60");
 
@@ -83,6 +84,7 @@ async fn serves_on_each_socket_until_sigterm() {
             ("REST_SOCKET", &rest_address.to_string()),
             ("ADMIN_GRPC_SOCKET", &admin_address.to_string()),
             ADMIN_SLOTS,
+            TRUSTED,
             ("DATABASE_URL", test_database.url()),
             SENSITIVE,
             REGULAR,
@@ -150,7 +152,7 @@ async fn reads_the_settings_files_in_its_working_directory() {
     let directory = directory("reads_the_settings_files_in_its_working_directory");
     let base = format!(
         "GRPC_SOCKET={grpc_address}\nREST_SOCKET=127.0.0.1:1\nADMIN_GRPC_SOCKET=127.0.0.1:0\n\
-         ADMIN_HASHER_SLOTS=1\n{}",
+         ADMIN_HASHER_SLOTS=1\nTRUSTED_PROXIES=none\n{}",
         others()
     );
     std::fs::write(directory.join(".env"), base).unwrap();
@@ -193,7 +195,7 @@ async fn a_wrong_setting_stops_the_boot_and_is_named() {
     }
 }
 
-fn refusals() -> [Refused; 24] {
+fn refusals() -> [Refused; 25] {
     [
         Refused {
             name: "missing",
@@ -321,6 +323,14 @@ fn refusals() -> [Refused; 24] {
             error: "MIGRATE_WAIT_SECONDS=0: at least 1, so that the lock can be waited for",
         },
         Refused {
+            name: "trusted_proxies_host_bits",
+            base: Some(settings().replace("TRUSTED_PROXIES=none", "TRUSTED_PROXIES=10.0.0.1/8")),
+            over: None,
+            environment: DATABASE,
+            error: "TRUSTED_PROXIES=10.0.0.1/8: 10.0.0.1/8 sets bits past its prefix: name its \
+                    first address",
+        },
+        Refused {
             name: "protocol",
             base: Some(format!("{}OTEL_EXPORTER_OTLP_PROTOCOL=grpc\n", settings())),
             over: None,
@@ -387,7 +397,7 @@ fn refusals() -> [Refused; 24] {
 
 fn sockets() -> String {
     "GRPC_SOCKET=127.0.0.1:1\nREST_SOCKET=127.0.0.1:2\nADMIN_GRPC_SOCKET=127.0.0.1:3\n\
-     ADMIN_HASHER_SLOTS=1\n"
+     ADMIN_HASHER_SLOTS=1\nTRUSTED_PROXIES=none\n"
         .to_owned()
 }
 
@@ -486,6 +496,7 @@ async fn a_socket_that_cant_be_bound_stops_the_boot_and_is_logged() {
             ("REST_SOCKET", rest.as_str()),
             ("ADMIN_GRPC_SOCKET", admin.as_str()),
             ADMIN_SLOTS,
+            TRUSTED,
             ("DATABASE_URL", test_database.url()),
             SENSITIVE,
             REGULAR,

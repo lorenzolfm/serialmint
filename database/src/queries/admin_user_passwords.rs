@@ -141,6 +141,18 @@ pub(crate) async fn find(
         .await
 }
 
+pub(crate) async fn find_any(
+    connection: &mut crate::ReadConnection<'_>,
+    admin_user_id: Option<crate::types::AdminUserId>,
+) -> Result<Option<Password>, crate::Error> {
+    let ids: Vec<crate::types::AdminUserId> = admin_user_id.into_iter().collect();
+    crate::schema::admin_user_passwords::table
+        .filter(crate::schema::admin_user_passwords::admin_user_id.eq_any(ids))
+        .select(Password::as_select())
+        .load_at_most_one(connection)
+        .await
+}
+
 pub async fn rehash(
     connection: &mut crate::WriteConnection<'_>,
     admin_user_id: crate::types::AdminUserId,

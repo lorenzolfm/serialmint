@@ -111,7 +111,6 @@ pub async fn create(
         crate::schema::admin_users::email_blind_index
             .eq(crate::types::BlindIndex::from(email_blind_index)),
         crate::schema::admin_users::created_on_host.eq(created_on_host),
-        crate::schema::admin_users::failed_sign_ins.eq(crate::types::NonNegativeInteger::ZERO),
     ));
     let made: Made = insert.returning(Made::as_returning()).get_one(connection).await?;
     let stored = Created { public_id: made.public_id, created_at: made.created_at };
@@ -130,38 +129,12 @@ pub async fn exists_by_email_blind_index(
     diesel::select(diesel::dsl::exists(find)).load_one(connection).await
 }
 
-pub const LOCKOUT_FAILURES_MIN: i32 = 5;
-
-pub const LOCKOUT_FIRST: std::time::Duration = std::time::Duration::from_mins(1);
-
-pub const LOCKOUT_MAX: std::time::Duration = std::time::Duration::from_hours(1);
-
-#[must_use]
-pub fn lockout(failed_sign_ins: crate::types::NonNegativeInteger) -> Option<std::time::Duration> {
-    let failed = *failed_sign_ins;
-    if failed >= LOCKOUT_FAILURES_MIN {
-        let doublings = u32::try_from(failed - LOCKOUT_FAILURES_MIN)
-            .unwrap_or_else(|_| unreachable!("a count at its minimum or past it: {failed}"));
-        let lockout = 2_u32
-            .checked_pow(doublings)
-            .and_then(|times| LOCKOUT_FIRST.checked_mul(times))
-            .map_or(LOCKOUT_MAX, |lockout| lockout.min(LOCKOUT_MAX));
-        assert!(lockout >= LOCKOUT_FIRST, "{lockout:?}");
-        assert!(lockout <= LOCKOUT_MAX, "{lockout:?}");
-        Some(lockout)
-    } else {
-        None
-    }
-}
-
-#[derive(Debug, diesel::deserialize::Queryable, diesel::expression::Selectable)]
+#[derive(Debug, Clone, Copy, diesel::deserialize::Queryable, diesel::expression::Selectable)]
 #[diesel(table_name = crate::schema::admin_users, check_for_backend(diesel::pg::Pg))]
 struct Row {
     id: crate::types::AdminUserId,
     public_id: crate::types::Uuidv7,
     created_at: time::OffsetDateTime,
-    failed_sign_ins: crate::types::NonNegativeInteger,
-    locked_until: Option<time::OffsetDateTime>,
     deactivated_at: Option<time::OffsetDateTime>,
 }
 
@@ -171,46 +144,28 @@ pub struct Admin {
     pub public_id: crate::types::Uuidv7,
     pub created_at: time::OffsetDateTime,
     pub password: crate::queries::admin_user_passwords::Password,
-    pub failed_sign_ins: crate::types::NonNegativeInteger,
-    pub locked_until: Option<time::OffsetDateTime>,
     pub deactivated_at: Option<time::OffsetDateTime>,
+}
+
+#[derive(Debug)]
+pub struct ActiveAdmin {
+    pub id: crate::types::AdminUserId,
+    pub public_id: crate::types::Uuidv7,
+    pub created_at: time::OffsetDateTime,
+    pub password: crate::queries::admin_user_passwords::Password,
 }
 
 impl Admin {
     #[must_use]
-    pub fn is_locked(&self, now: crate::TransactionAt) -> bool {
-        self.locked_until.is_some_and(|until| now.get() < until)
+    pub fn active(self) -> Option<ActiveAdmin> {
+        let Self { id, public_id, created_at, password, deactivated_at } = self;
+        deactivated_at.is_none().then_some(ActiveAdmin { id, public_id, created_at, password })
     }
 }
 
-#[derive(Debug)]
-pub struct Failure {
-    admin_user_id: crate::types::AdminUserId,
-    failed_sign_ins: crate::types::NonNegativeInteger,
-    at: time::OffsetDateTime,
-    locked_until: Option<time::OffsetDateTime>,
-}
-
-impl Failure {
-    #[must_use]
-    pub fn after(admin: &Admin, now: crate::TransactionAt) -> Self {
-        assert!(!admin.is_locked(now), "a failure during a lockout isn't counted");
-        let failed_sign_ins = admin.failed_sign_ins.checked_increment().unwrap_or_else(|| {
-            unreachable!("a count past five grows once a lockout of a minute or more ends")
-        });
-        let at = now.get();
-        let locked_until = lockout(failed_sign_ins).map(|lockout| at + lockout);
-        Self { admin_user_id: admin.id, failed_sign_ins, at, locked_until }
-    }
-}
-
-async fn with_its_password(
-    connection: &mut crate::ReadConnection<'_>,
-    row: Row,
-) -> Result<Admin, crate::Error> {
-    let password = crate::queries::admin_user_passwords::find(connection, row.id).await?;
-    let Row { id, public_id, created_at, failed_sign_ins, locked_until, deactivated_at } = row;
-    Ok(Admin { id, public_id, created_at, password, failed_sign_ins, locked_until, deactivated_at })
+fn with_its(row: Row, password: crate::queries::admin_user_passwords::Password) -> Admin {
+    let Row { id, public_id, created_at, deactivated_at } = row;
+    Admin { id, public_id, created_at, password, deactivated_at }
 }
 
 pub async fn find_by_email_blind_index(
@@ -223,9 +178,16 @@ pub async fn find_by_email_blind_index(
         .select(Row::as_select())
         .load_at_most_one(connection)
         .await?;
-    match row {
-        None => Ok(None),
-        Some(row) => with_its_password(connection, row).await.map(Some),
+    let id = row.as_ref().map(|row| row.id);
+    let password = crate::queries::admin_user_passwords::find_any(connection, id).await?;
+    match (row, password) {
+        (None, None) => Ok(None),
+        (Some(row), Some(password)) => Ok(Some(with_its(row, password))),
+        (row, password) => unreachable!(
+            "an admin has its password, and a password its admin: {} and {}",
+            row.is_some(),
+            password.is_some()
+        ),
     }
 }
 
@@ -235,37 +197,8 @@ pub async fn find(
 ) -> Result<Admin, crate::Error> {
     let row = crate::schema::admin_users::table.find(id).select(Row::as_select());
     let row = row.load_one(connection).await?;
-    with_its_password(connection, row).await
-}
-
-pub async fn record_failure(
-    connection: &mut crate::WriteConnection<'_>,
-    failure: &Failure,
-) -> Result<(), crate::Error> {
-    let Failure { admin_user_id, failed_sign_ins, at, locked_until } = *failure;
-    diesel::update(crate::schema::admin_users::table.find(admin_user_id))
-        .set((
-            crate::schema::admin_users::failed_sign_ins.eq(failed_sign_ins),
-            crate::schema::admin_users::last_failed_at.eq(Some(at)),
-            crate::schema::admin_users::locked_until.eq(locked_until),
-        ))
-        .execute_one(connection)
-        .await
-}
-
-pub async fn record_success(
-    connection: &mut crate::WriteConnection<'_>,
-    id: crate::types::AdminUserId,
-) -> Result<(), crate::Error> {
-    let never: Option<time::OffsetDateTime> = None;
-    diesel::update(crate::schema::admin_users::table.find(id))
-        .set((
-            crate::schema::admin_users::failed_sign_ins.eq(crate::types::NonNegativeInteger::ZERO),
-            crate::schema::admin_users::last_failed_at.eq(never),
-            crate::schema::admin_users::locked_until.eq(never),
-        ))
-        .execute_one(connection)
-        .await
+    let password = crate::queries::admin_user_passwords::find(connection, row.id).await?;
+    Ok(with_its(row, password))
 }
 
 pub async fn deactivate(

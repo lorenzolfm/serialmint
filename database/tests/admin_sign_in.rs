@@ -12,6 +12,11 @@ const IDLE_BUT_A_MICROSECOND: std::time::Duration =
 
 type Failed = Box<dyn std::error::Error>;
 
+fn client_address() -> database::queries::admin_user_auth_attempts::ClientAddress {
+    let address = std::net::IpAddr::V4(std::net::Ipv4Addr::new(203, 0, 113, 7));
+    database::queries::admin_user_auth_attempts::ClientAddress::from(address)
+}
+
 fn at(microseconds: i64) -> time::OffsetDateTime {
     time::OffsetDateTime::UNIX_EPOCH + time::Duration::microseconds(microseconds)
 }
@@ -82,22 +87,53 @@ impl Setup {
             .await
     }
 
+    async fn attempt(
+        &self,
+        id: database::types::AdminUserId,
+        outcome: database::queries::admin_user_auth_attempts::SignIn,
+    ) -> Result<Option<time::OffsetDateTime>, database::Error> {
+        let recorded = self.database.write(async move |connection| {
+            let attempt = database::queries::admin_user_auth_attempts::Attempt::SignIn(outcome);
+            database::queries::admin_user_auth_attempts::record(
+                connection,
+                id,
+                attempt,
+                client_address(),
+            )
+            .await
+        });
+        recorded.await?;
+        self.locked_until(id).await
+    }
+
     async fn fail(
         &self,
         id: database::types::AdminUserId,
-    ) -> Result<database::queries::admin_users::Admin, database::Error> {
-        let recorded = self.database.write(async move |connection| {
-            let admin = database::queries::admin_users::find(connection, id).await?;
-            let failure = database::queries::admin_users::Failure::after(&admin, connection.now());
-            database::queries::admin_users::record_failure(connection, &failure).await
-        });
-        recorded.await?;
-        self.reread(id).await
+    ) -> Result<Option<time::OffsetDateTime>, database::Error> {
+        self.attempt(id, database::queries::admin_user_auth_attempts::SignIn::WrongPassword).await
+    }
+
+    async fn locked_until(
+        &self,
+        id: database::types::AdminUserId,
+    ) -> Result<Option<time::OffsetDateTime>, database::Error> {
+        self.database
+            .read(async move |connection| {
+                database::queries::admin_user_auth_attempts::locked_until(connection, Some(id))
+                    .await
+            })
+            .await
     }
 
     async fn locked(&self, id: database::types::AdminUserId) -> Result<bool, database::Error> {
-        let admin = self.reread(id).await?;
-        self.database.read(async move |connection| Ok(admin.is_locked(connection.now()))).await
+        let locked_until = self.locked_until(id).await?;
+        let gate = self.database.read(async move |connection| {
+            Ok(database::queries::admin_user_auth_attempts::active_gate(
+                locked_until,
+                connection.now(),
+            ))
+        });
+        Ok(gate.await? == database::queries::admin_user_auth_attempts::ActiveGate::LockedOut)
     }
 
     async fn session(
@@ -108,9 +144,26 @@ impl Setup {
         let digest = digest(token);
         self.database
             .write(async move |connection| {
-                database::queries::admin_sessions::create(connection, admin, &digest).await
+                let succeeded = database::queries::admin_user_auth_attempts::Attempt::SignIn(
+                    database::queries::admin_user_auth_attempts::SignIn::Succeeded,
+                );
+                let attempt = database::queries::admin_user_auth_attempts::record(
+                    connection,
+                    admin,
+                    succeeded,
+                    client_address(),
+                )
+                .await?;
+                database::queries::admin_sessions::create(connection, admin, attempt, &digest).await
             })
             .await
+    }
+
+    async fn look(&self) -> Result<tokio_postgres::Client, tokio_postgres::Error> {
+        let url = self.test_database.url();
+        let (client, connection) = tokio_postgres::connect(url, tokio_postgres::NoTls).await?;
+        tokio::spawn(connection);
+        Ok(client)
     }
 
     async fn touch(&self, id: database::types::AdminSessionId) -> Result<(), database::Error> {
@@ -191,28 +244,6 @@ async fn setup() -> Result<Setup, database::BuildError> {
     Ok(Setup { test_database, database, clock })
 }
 
-fn failures(count: i32) -> Result<database::types::NonNegativeInteger, database::types::Negative> {
-    database::types::NonNegativeInteger::try_from(count)
-}
-
-#[test]
-fn a_lockout_is_none_before_the_fifth_failure_then_doubles_up_to_an_hour() {
-    let minutes = |failed| {
-        let failed = failures(failed).unwrap();
-        database::queries::admin_users::lockout(failed).map(|lockout| lockout.as_secs() / 60)
-    };
-    for failed in [0, 1, 4] {
-        assert_eq!(minutes(failed), None, "{failed}");
-    }
-    let doubled = [(5, 1), (6, 2), (7, 4), (8, 8), (9, 16), (10, 32), (11, 60), (12, 60)];
-    for (failed, expected) in doubled {
-        assert_eq!(minutes(failed), Some(expected), "{failed}");
-    }
-    for failed in [40, 1000, i32::MAX] {
-        assert_eq!(minutes(failed), Some(60), "{failed}");
-    }
-}
-
 #[tokio::test]
 async fn a_new_admin_is_found_by_its_email_s_tag_with_no_failure_lockout_or_deactivation() {
     let setup = setup().await.unwrap();
@@ -223,8 +254,8 @@ async fn a_new_admin_is_found_by_its_email_s_tag_with_no_failure_lockout_or_deac
     assert_eq!(admin.created_at, start());
     assert_eq!(admin.password.set_at, start());
     assert_eq!(admin.password.source, database::queries::admin_user_passwords::Source::Issued);
-    assert_eq!(*admin.failed_sign_ins, 0);
-    assert_eq!((admin.locked_until, admin.deactivated_at), (None, None));
+    assert_eq!(admin.deactivated_at, None);
+    assert_eq!(setup.locked_until(admin.id).await.unwrap(), None);
     assert!(admin.password.hash.as_str().starts_with("$argon2id$v=19$m=65536,t=3,p=4$"));
     assert_eq!(format!("{:?}", admin.password.hash), "StoredHash(..)");
     let found = setup.find("ADMIN@example.com").await.unwrap().unwrap();
@@ -234,29 +265,239 @@ async fn a_new_admin_is_found_by_its_email_s_tag_with_no_failure_lockout_or_deac
         admin.password.hash.as_str()
     );
     assert!(setup.find("other@example.com").await.unwrap().is_none());
+    let active = setup.reread(admin.id).await.unwrap().active().unwrap();
+    assert_eq!(
+        (active.id, active.public_id, active.created_at),
+        (admin.id, admin.public_id, start())
+    );
 }
 
 #[tokio::test]
-async fn a_failure_is_counted_with_its_lockout_and_a_success_resets_both() {
+async fn the_wrong_passwords_since_the_last_success_lock_the_admin_out_from_the_fifth() {
     let setup = setup().await.unwrap();
-    let admin = setup.admin("admin@example.com").await.unwrap();
-    let id = admin.id;
+    let id = setup.admin("admin@example.com").await.unwrap().id;
+    let other = setup.admin("other@example.com").await.unwrap().id;
 
-    for count in 1..=4 {
-        let failed = setup.fail(id).await.unwrap();
-        assert_eq!((*failed.failed_sign_ins, failed.locked_until), (count, None));
+    for _ in 1..=4 {
+        setup.pass(std::time::Duration::from_secs(1));
+        assert_eq!(setup.fail(id).await.unwrap(), None);
     }
-    let failed = setup.fail(id).await.unwrap();
+    setup.pass(std::time::Duration::from_secs(1));
+    let locked_until = setup.fail(id).await.unwrap();
 
-    let until = start() + std::time::Duration::from_mins(1);
-    assert_eq!((*failed.failed_sign_ins, failed.locked_until), (5, Some(until)));
-    let reset = setup.database.write(async move |connection| {
-        database::queries::admin_users::record_success(connection, id).await
+    assert_eq!(locked_until, Some(setup.now() + std::time::Duration::from_mins(1)));
+    assert_eq!(setup.locked_until(other).await.unwrap(), None);
+    setup.pass(std::time::Duration::from_mins(1));
+    setup.session(id, 1).await.unwrap();
+    assert_eq!(setup.locked_until(id).await.unwrap(), None);
+    for _ in 1..=4 {
+        assert_eq!(setup.fail(id).await.unwrap(), None);
+    }
+    let ended = setup.database.write(async move |connection| {
+        let end = database::queries::admin_sessions::End::SignedOut;
+        database::queries::admin_sessions::end_of(connection, id, end).await
     });
-    reset.await.unwrap();
-    let reset = setup.reread(id).await.unwrap();
-    assert_eq!((*reset.failed_sign_ins, reset.locked_until), (0, None));
-    assert_eq!(reset.password.hash.as_str(), admin.password.hash.as_str());
+    ended.await.unwrap();
+    setup.session(id, 2).await.unwrap();
+    for _ in 1..=4 {
+        assert_eq!(setup.fail(id).await.unwrap(), None);
+    }
+    assert_eq!(
+        setup.fail(id).await.unwrap(),
+        Some(setup.now() + std::time::Duration::from_mins(1))
+    );
+}
+
+#[tokio::test]
+async fn an_attempt_during_a_lockout_is_recorded_and_isn_t_counted() {
+    let setup = setup().await.unwrap();
+    let id = setup.admin("admin@example.com").await.unwrap().id;
+    for _ in 1..=5 {
+        setup.fail(id).await.unwrap();
+    }
+    let locked = database::queries::admin_user_auth_attempts::SignIn::LockedOut;
+
+    let locked_until = setup.attempt(id, locked).await.unwrap();
+
+    assert_eq!(locked_until, Some(start() + std::time::Duration::from_mins(1)));
+    let outcomes = "SELECT outcome::text FROM admin_user_auth_attempts ORDER BY id";
+    let outcomes = setup.look().await.unwrap().query(outcomes, &[]).await.unwrap();
+    let outcomes: Vec<String> = outcomes.iter().map(|row| row.get(0)).collect();
+    let mut expected = vec!["wrong_password"; 5];
+    expected.push("locked_out");
+    assert_eq!(outcomes, expected);
+}
+
+#[tokio::test]
+async fn each_failure_past_the_fifth_doubles_the_lockout_and_the_eleventh_reaches_the_hour() {
+    let setup = setup().await.unwrap();
+    let id = setup.admin("admin@example.com").await.unwrap().id;
+    for _ in 1..=5 {
+        setup.fail(id).await.unwrap();
+    }
+    let mut lockout = std::time::Duration::from_mins(1);
+    for count in 6..=13 {
+        setup.pass(lockout);
+        lockout = (lockout * 2).min(std::time::Duration::from_hours(1));
+
+        let locked_until = setup.fail(id).await.unwrap();
+
+        assert_eq!(locked_until, Some(setup.now() + lockout), "{count}");
+    }
+}
+
+#[tokio::test]
+async fn an_email_of_no_admin_has_its_attempts_recorded_by_its_tag_and_counted_for_nothing() {
+    let setup = setup().await.unwrap();
+    let id = setup.admin("admin@example.com").await.unwrap().id;
+    let mapped = std::net::Ipv4Addr::new(198, 51, 100, 4).to_ipv6_mapped();
+    let mapped = database::queries::admin_user_auth_attempts::ClientAddress::from(
+        std::net::IpAddr::V6(mapped),
+    );
+    assert_eq!(mapped.get(), std::net::IpAddr::V4(std::net::Ipv4Addr::new(198, 51, 100, 4)));
+    let unknown = tag("other@example.com");
+
+    for _ in 1..=6 {
+        let recorded = setup.database.write(async |connection| {
+            database::queries::admin_user_auth_attempts::record_of_no_admin(
+                connection, &unknown, mapped,
+            )
+            .await
+        });
+        recorded.await.unwrap();
+    }
+
+    let found = setup.database.read(async |connection| {
+        database::queries::admin_user_auth_attempts::find_for_sign_in(connection, &unknown).await
+    });
+    let (admin, locked_until) = found.await.unwrap();
+    assert!(admin.is_none());
+    assert_eq!(locked_until, None);
+    assert!(!setup.locked(id).await.unwrap());
+    let rows = "SELECT admin_user_id IS NULL, email_blind_index::bytea, kind::text, \
+                  method::text, outcome::text, client_address::text, \
+                  (extract(epoch FROM at) * 1000000)::int8 = $1 \
+                FROM admin_user_auth_attempts";
+    let rows = setup.look().await.unwrap().query(rows, &[&START_MICROSECONDS]).await.unwrap();
+    assert_eq!(rows.len(), 6);
+    let row = &rows[0];
+    assert!(row.get::<_, bool>(0));
+    assert_eq!(row.get::<_, Vec<u8>>(1), blind_index::Tag::as_bytes(&unknown).as_slice());
+    let texts: Vec<String> = (2..=5).map(|column| row.get(column)).collect();
+    assert_eq!(texts, ["sign_in", "password", "no_admin", "198.51.100.4/32"]);
+    assert!(row.get::<_, bool>(6));
+}
+
+#[tokio::test]
+async fn an_admin_s_attempt_stores_its_kind_and_an_ipv6_address_whole() {
+    let setup = setup().await.unwrap();
+    let id = setup.admin("admin@example.com").await.unwrap().id;
+    let v6 = std::net::Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 9);
+    let v6 =
+        database::queries::admin_user_auth_attempts::ClientAddress::from(std::net::IpAddr::V6(v6));
+
+    let recorded = setup.database.write(async |connection| {
+        let wrong = database::queries::admin_user_auth_attempts::Attempt::ChangePassword(
+            database::queries::admin_user_auth_attempts::PasswordChange::WrongPassword,
+        );
+        database::queries::admin_user_auth_attempts::record(connection, id, wrong, v6).await
+    });
+    let attempt = recorded.await.unwrap();
+
+    let row = "SELECT id, admin_user_id, email_blind_index IS NULL, kind::text, outcome::text, \
+                 client_address::text \
+               FROM admin_user_auth_attempts";
+    let row = setup.look().await.unwrap().query_one(row, &[]).await.unwrap();
+    assert_eq!((row.get::<_, i64>(0), row.get::<_, i32>(1)), (*attempt, *id));
+    assert!(row.get::<_, bool>(2));
+    let texts: Vec<String> = (3..=5).map(|column| row.get(column)).collect();
+    assert_eq!(texts, ["change_password", "wrong_password", "2001:db8::9/128"]);
+}
+
+#[tokio::test]
+async fn a_deactivated_admin_s_sign_in_is_recorded_as_deactivated() {
+    let setup = setup().await.unwrap();
+    let id = setup.admin("admin@example.com").await.unwrap().id;
+    let deactivated = setup.database.write(async move |connection| {
+        database::queries::admin_users::deactivate(connection, id).await
+    });
+    deactivated.await.unwrap();
+
+    let outcome = database::queries::admin_user_auth_attempts::SignIn::Deactivated;
+    let locked_until = setup.attempt(id, outcome).await.unwrap();
+
+    assert_eq!(locked_until, None);
+    let outcomes = "SELECT kind::text, outcome::text FROM admin_user_auth_attempts";
+    let row = setup.look().await.unwrap().query_one(outcomes, &[]).await.unwrap();
+    let row: (String, String) = (row.get(0), row.get(1));
+    assert_eq!(row, ("sign_in".to_owned(), "deactivated".to_owned()));
+}
+
+#[tokio::test]
+async fn a_sign_in_finds_the_admin_and_its_lockout_or_neither() {
+    let setup = setup().await.unwrap();
+    let id = setup.admin("admin@example.com").await.unwrap().id;
+    for _ in 1..=5 {
+        setup.fail(id).await.unwrap();
+    }
+    let find = async |email: &str| {
+        let tag = tag(email);
+        let found = setup.database.read(async move |connection| {
+            database::queries::admin_user_auth_attempts::find_for_sign_in(connection, &tag).await
+        });
+        found.await.unwrap()
+    };
+
+    let (admin, locked_until) = find("Admin@Example.com").await;
+    assert_eq!(admin.map(|admin| admin.id), Some(id));
+    assert_eq!(locked_until, Some(start() + std::time::Duration::from_mins(1)));
+    let (admin, locked_until) = find("other@example.com").await;
+    assert!(admin.is_none());
+    assert_eq!(locked_until, None);
+}
+
+#[tokio::test]
+async fn an_outcome_is_deactivated_then_locked_out_then_what_the_password_check_found() {
+    let setup = setup().await.unwrap();
+    let mut admin = setup.admin("admin@example.com").await.unwrap();
+    for _ in 1..=5 {
+        setup.fail(admin.id).await.unwrap();
+    }
+    let locked = setup.locked_until(admin.id).await.unwrap();
+    assert!(locked.is_some());
+    let none = None;
+    let right = password::Verified::Matches { rehash: false };
+    let wrong = password::Verified::Wrong;
+    let outcome = async |admin: &database::queries::admin_users::Admin, locked_until, verified| {
+        let decided = setup.database.read(async |connection| {
+            let now = connection.now();
+            let gate = database::queries::admin_user_auth_attempts::gate(admin, locked_until, now);
+            Ok(database::queries::admin_user_auth_attempts::sign_in(gate, verified))
+        });
+        decided.await.unwrap()
+    };
+
+    assert_eq!(
+        outcome(&admin, none, &right).await,
+        database::queries::admin_user_auth_attempts::SignIn::Succeeded
+    );
+    assert_eq!(
+        outcome(&admin, none, &wrong).await,
+        database::queries::admin_user_auth_attempts::SignIn::WrongPassword
+    );
+    for verified in [&right, &wrong] {
+        assert_eq!(
+            outcome(&admin, locked, verified).await,
+            database::queries::admin_user_auth_attempts::SignIn::LockedOut
+        );
+    }
+    admin.deactivated_at = Some(start());
+    for (locked_until, verified) in [(none, &right), (locked, &right), (none, &wrong)] {
+        assert_eq!(
+            outcome(&admin, locked_until, verified).await,
+            database::queries::admin_user_auth_attempts::SignIn::Deactivated
+        );
+    }
 }
 
 #[tokio::test]
@@ -271,7 +512,8 @@ async fn an_admin_is_locked_out_until_its_lockout_ends_and_not_a_microsecond_mor
     setup.fail(id).await.unwrap();
 
     assert!(setup.locked(id).await.unwrap());
-    setup.pass(database::queries::admin_users::LOCKOUT_FIRST.checked_sub(MICROSECOND).unwrap());
+    let first = std::time::Duration::from_mins(1);
+    setup.pass(first.checked_sub(MICROSECOND).unwrap());
     assert!(setup.locked(id).await.unwrap());
     setup.pass(MICROSECOND);
     assert!(!setup.locked(id).await.unwrap());
@@ -288,6 +530,16 @@ async fn a_chosen_password_stores_its_hash_at_the_transaction_s_time() {
     let id = admin.id;
     let stored = hash.as_str().to_owned();
     let changed = setup.database.write(async move |connection| {
+        let succeeded = database::queries::admin_user_auth_attempts::Attempt::ChangePassword(
+            database::queries::admin_user_auth_attempts::PasswordChange::Succeeded,
+        );
+        database::queries::admin_user_auth_attempts::record(
+            connection,
+            id,
+            succeeded,
+            client_address(),
+        )
+        .await?;
         database::queries::admin_user_passwords::choose(connection, id, &hash).await
     });
     changed.await.unwrap();
@@ -332,7 +584,7 @@ async fn a_rehash_stores_its_hash_and_keeps_when_and_how_the_password_was_set() 
 }
 
 #[tokio::test]
-async fn a_deactivation_is_stored_at_the_transaction_s_time() {
+async fn a_deactivation_is_stored_at_the_transaction_s_time_and_the_admin_is_no_longer_active() {
     let setup = setup().await.unwrap();
     let admin = setup.admin("admin@example.com").await.unwrap();
     setup.session(admin.id, 1).await.unwrap();
@@ -344,8 +596,9 @@ async fn a_deactivation_is_stored_at_the_transaction_s_time() {
     });
     deactivated.await.unwrap();
 
-    let at = setup.reread(id).await.unwrap().deactivated_at;
-    assert_eq!(at, Some(start() + std::time::Duration::from_secs(1)));
+    let reread = setup.reread(id).await.unwrap();
+    assert_eq!(reread.deactivated_at, Some(start() + std::time::Duration::from_secs(1)));
+    assert!(reread.active().is_none());
     assert!(setup.find_session(1).await.unwrap().is_none());
 }
 
