@@ -1,6 +1,35 @@
 { pkgs, ... }:
 let
   comments = ../../../.config/ast-grep/comments;
+  bashNames = [
+    ".env"
+    ".envrc"
+    ".gitignore"
+  ];
+  scanned = {
+    extensions = [
+      "awk"
+      "nix"
+      "proto"
+      "rs"
+      "sh"
+      "sql"
+      "toml"
+      "yaml"
+      "yml"
+    ];
+    names = bashNames;
+  };
+  unscanned = {
+    extensions = [ "lock" ];
+    names = [ ".gitkeep" ];
+  };
+  patterns =
+    types:
+    pkgs.lib.concatStringsSep " | " (
+      map (extension: "*.${pkgs.lib.escapeShellArg extension}") types.extensions
+      ++ map pkgs.lib.escapeShellArg types.names
+    );
   grammar = language: "${pkgs.tree-sitter-grammars."tree-sitter-${language}"}/parser";
   runBlock = {
     kind = "block_node";
@@ -20,11 +49,7 @@ let
         libraryPath = grammar language;
         extensions = [ language ];
       });
-      languageGlobs.bash = [
-        ".env"
-        ".envrc"
-        ".gitignore"
-      ];
+      languageGlobs.bash = bashNames;
       languageInjections = [
         {
           hostLanguage = "nix";
@@ -180,10 +205,25 @@ in
     }
 
     comments() {
-      local tree=()
+      local tree=() unread=() file status=0
       files tree
+      for file in "''${tree[@]}"; do
+        case "''${file##*/}" in
+          ${patterns scanned}) ;;
+          ${patterns unscanned}) ;;
+          *) unread+=("$file") ;;
+        esac
+      done
       ast-grep test --config ${commentsConfig} --custom-languages allow
-      ast-grep scan --config ${commentsConfig} --custom-languages allow -- "''${tree[@]}"
+      ast-grep scan --config ${commentsConfig} --custom-languages allow -- "''${tree[@]}" ||
+        status=1
+      if [ "''${#unread[@]}" -ne 0 ]; then
+        printf '%s\n' "''${unread[@]}" >&2
+        echo "no comment rule reads the type of each file above: give it a rule in" \
+          ".config/ast-grep/comments, or list it as unscanned in nix/dev/commands/lint.nix" >&2
+        status=1
+      fi
+      return "$status"
     }
 
     doctests() {

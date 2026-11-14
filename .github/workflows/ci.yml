@@ -38,12 +38,14 @@ jobs:
           gc-max-store-size: 0
 
       - name: Clippy
-        run: nix build -L --no-update-lock-file --out-link clippy .#checks.x86_64-linux.clippy
+        run: >-
+          nix build -L --no-update-lock-file --out-link result-clippy
+          .#checks.x86_64-linux.clippy
 
       - name: Test-only queries
         if: ${{ !cancelled() }}
         run: >-
-          nix build -L --no-update-lock-file --out-link test-only-queries
+          nix build -L --no-update-lock-file --out-link result-test-only-queries
           .#checks.x86_64-linux.testOnlyQueries
 
   checks:
@@ -96,26 +98,26 @@ jobs:
       - name: Formatting
         if: ${{ !cancelled() }}
         run: >-
-          nix build -L --no-update-lock-file --keep-going --out-link fmt
+          nix build -L --no-update-lock-file --keep-going --out-link result-fmt
           .#checks.x86_64-linux.fmtRust .#checks.x86_64-linux.fmtNix
           .#checks.x86_64-linux.fmtProto .#checks.x86_64-linux.lineWidth
 
       - name: Select expressions are one value
         if: ${{ !cancelled() }}
         run: >-
-          nix build -L --no-update-lock-file --out-link select-expressions
+          nix build -L --no-update-lock-file --out-link result-select-expressions
           .#checks.x86_64-linux.selectExpressionsAreOneValue
 
       - name: vulnix.toml entries
         if: ${{ !cancelled() }}
         run: >-
-          nix build -L --no-update-lock-file --out-link vulnix-whitelist
+          nix build -L --no-update-lock-file --out-link result-vulnix-whitelist
           .#checks.x86_64-linux.vulnixWhitelist
 
       - name: Build the dev CLI and the formatter
         id: dev
         if: ${{ !cancelled() }}
-        run: nix build -L --no-update-lock-file --out-link dev .#dev .#formatter.x86_64-linux
+        run: nix build -L --no-update-lock-file --out-link result-dev .#dev .#formatter.x86_64-linux
 
       - name: Deny
         if: ${{ !cancelled() && steps.dev.outcome == 'success' }}
@@ -128,13 +130,13 @@ jobs:
       - name: Migrations
         if: ${{ !cancelled() }}
         run: >-
-          nix build -L --no-update-lock-file --out-link migrations-check
+          nix build -L --no-update-lock-file --out-link result-migrations-check
           .#checks.x86_64-linux.migrations
 
       - name: The tests' Postgres
         if: ${{ !cancelled() }}
         run: >-
-          nix build -L --no-update-lock-file --out-link test-postgres-check
+          nix build -L --no-update-lock-file --out-link result-test-postgres-check
           .#checks.x86_64-linux.testPostgres
 
   package:
@@ -164,11 +166,11 @@ jobs:
         run: nix build -L --no-update-lock-file .#default
 
       - name: Build the image
-        run: nix build -L --no-update-lock-file --out-link image .#image
+        run: nix build -L --no-update-lock-file --out-link result-image .#image
 
       - name: Check and start the image
         run: |
-          image=$(docker load --input image | sed -n 's/^Loaded image: //p')
+          image=$(docker load --input result-image | sed -n 's/^Loaded image: //p')
 
           revision=$(docker inspect \
             --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$image")
@@ -216,7 +218,7 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: image
-          path: image
+          path: result-image
           if-no-files-found: error
           retention-days: 1
           compression-level: 0
@@ -241,7 +243,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          image=$(docker load --input image | sed -n 's/^Loaded image: //p')
+          image=$(docker load --input result-image | sed -n 's/^Loaded image: //p')
           target="ghcr.io/${GITHUB_REPOSITORY,,}"
           echo "$GH_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
 
