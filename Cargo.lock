@@ -367,6 +367,7 @@ dependencies = [
  "time",
  "tokio",
  "tokio-postgres",
+ "totp",
  "tracing",
  "tracing-opentelemetry",
  "tracing-subscriber",
@@ -1572,6 +1573,7 @@ dependencies = [
  "tonic-prost",
  "tonic-prost-build",
  "tonic-reflection",
+ "totp",
  "tower",
  "tracing",
  "uuid",
@@ -1667,6 +1669,17 @@ dependencies = [
  "itoa",
  "ryu",
  "serde",
+]
+
+[[package]]
+name = "sha1"
+version = "0.11.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "aacc4cc499359472b4abe1bf11d0b12e688af9a805fa5e3016f9a386dc2d0214"
+dependencies = [
+ "cfg-if",
+ "cpufeatures",
+ "digest",
 ]
 
 [[package]]
@@ -2089,6 +2102,18 @@ dependencies = [
  "tokio-stream",
  "tonic",
  "tonic-prost",
+]
+
+[[package]]
+name = "totp"
+version = "0.1.0"
+dependencies = [
+ "ctutils",
+ "getrandom 0.4.3",
+ "hmac",
+ "sha1",
+ "totp",
+ "zeroize",
 ]
 
 [[package]]

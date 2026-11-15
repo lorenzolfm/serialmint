@@ -169,6 +169,7 @@ where
 fn sealed_bytea_takes_bytes_exactly_when_the_domain_of_each_class_does() {
     sealed_takes_bytes_exactly_when_its_domain_does::<seal::Sensitive>("sealed_sensitive").unwrap();
     sealed_takes_bytes_exactly_when_its_domain_does::<seal::Regular>("sealed_regular").unwrap();
+    sealed_takes_bytes_exactly_when_its_domain_does::<seal::Totp>("sealed_totp").unwrap();
 }
 
 #[test]

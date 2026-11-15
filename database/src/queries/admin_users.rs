@@ -201,6 +201,17 @@ pub async fn find(
     Ok(with_its(row, password))
 }
 
+pub async fn email(
+    connection: &mut crate::ReadConnection<'_>,
+    id: crate::types::AdminUserId,
+) -> Result<crate::types::SealedBytea<EmailClass>, crate::Error> {
+    crate::schema::admin_users::table
+        .find(id)
+        .select(crate::schema::admin_users::email)
+        .load_one(connection)
+        .await
+}
+
 pub async fn deactivate(
     connection: &mut crate::WriteConnection<'_>,
     id: crate::types::AdminUserId,

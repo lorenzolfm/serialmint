@@ -70,6 +70,7 @@ impl diesel::deserialize::FromSql<crate::schema::sql_types::NonEmptyBytea, diese
 #[derive(diesel::expression::AsExpression, diesel::deserialize::FromSqlRow)]
 #[diesel(sql_type = crate::schema::sql_types::SealedSensitive)]
 #[diesel(sql_type = crate::schema::sql_types::SealedRegular)]
+#[diesel(sql_type = crate::schema::sql_types::SealedTotp)]
 pub struct SealedBytea<C: seal::Class>(Vec<u8>, std::marker::PhantomData<fn() -> C>);
 
 impl<C: seal::Class> std::fmt::Debug for SealedBytea<C> {
@@ -203,6 +204,7 @@ macro_rules! sealed_columns {
 sealed_columns! {
     seal::Sensitive: crate::schema::sql_types::SealedSensitive, "sealed_sensitive";
     seal::Regular: crate::schema::sql_types::SealedRegular, "sealed_regular";
+    seal::Totp: crate::schema::sql_types::SealedTotp, "sealed_totp";
 }
 
 #[derive(

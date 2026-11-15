@@ -1,0 +1,1350 @@
+pub const ISSUER: &str = env!("CARGO_PKG_NAME");
+
+pub enum Offered {
+    Nothing,
+    Totp(totp::Code),
+    RecoveryCode(totp::RecoveryCode),
+}
+
+pub(crate) enum Factor {
+    Nothing,
+    Totp(totp::Code),
+    RecoveryCode(database::queries::admin_user_totps::RecoveryCodeBlindIndex),
+}
+
+impl Factor {
+    pub(crate) fn of(offered: Offered, indexes: &blind_index::Indexes) -> Self {
+        match offered {
+            Offered::Nothing => Self::Nothing,
+            Offered::Totp(code) => Self::Totp(code),
+            Offered::RecoveryCode(code) => Self::RecoveryCode(
+                database::queries::admin_user_totps::RecoveryCodeBlindIndex::generate(
+                    indexes,
+                    code.expose(),
+                ),
+            ),
+        }
+    }
+
+    pub(crate) const fn method(&self) -> database::queries::admin_user_auth_attempts::Method {
+        match self {
+            Self::Nothing => database::queries::admin_user_auth_attempts::Method::Password,
+            Self::Totp(_) => database::queries::admin_user_auth_attempts::Method::PasswordAndTotp,
+            Self::RecoveryCode(_) => {
+                database::queries::admin_user_auth_attempts::Method::PasswordAndRecoveryCode
+            },
+        }
+    }
+}
+
+pub(crate) struct Opened {
+    totp_id: database::types::AdminTotpId,
+    secret: Option<totp::Secret>,
+}
+
+pub(crate) fn open_for(
+    cipher: &impl seal::Open,
+    totp: Option<&database::queries::admin_user_totps::Totp>,
+    factor: &Factor,
+    password: database::queries::admin_user_auth_attempts::PasswordCheck,
+) -> Result<Option<Opened>, seal::OpenError> {
+    let (Factor::Totp(_), Some(totp)) = (factor, totp) else {
+        return Ok(None);
+    };
+    let secret = match password {
+        database::queries::admin_user_auth_attempts::PasswordCheck::Matches => {
+            Some(open(cipher, &totp.secret)?)
+        },
+        database::queries::admin_user_auth_attempts::PasswordCheck::Wrong => None,
+    };
+    Ok(Some(Opened { totp_id: totp.id, secret }))
+}
+
+fn open(
+    cipher: &impl seal::Open,
+    sealed: &database::types::SealedBytea<database::queries::admin_user_totps::SecretClass>,
+) -> Result<totp::Secret, seal::OpenError> {
+    let opened: zeroize::Zeroizing<Vec<u8>> = zeroize::Zeroizing::new(cipher.open(sealed)?);
+    let secret = totp::Secret::from_bytes(&opened);
+    Ok(secret.unwrap_or_else(|error| unreachable!("a sealed TOTP secret opens whole: {error}")))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ChangedMeanwhile;
+
+fn now_step(now: database::TransactionAt) -> totp::Step {
+    let seconds = now.get().unix_timestamp();
+    totp::Step::at(seconds).unwrap_or_else(|| unreachable!("{seconds}: a time after the epoch"))
+}
+
+pub(crate) async fn check_second_factor(
+    connection: &mut database::WriteConnection<'_>,
+    totp: Option<&database::queries::admin_user_totps::Totp>,
+    opened: Option<&Opened>,
+    factor: &Factor,
+) -> Result<
+    Result<database::queries::admin_user_auth_attempts::SecondFactor, ChangedMeanwhile>,
+    database::Error,
+> {
+    let checked = match (factor, totp) {
+        (Factor::Nothing, None) => {
+            database::queries::admin_user_auth_attempts::SecondFactor::NotAsked
+        },
+        (Factor::Nothing, Some(_)) => {
+            database::queries::admin_user_auth_attempts::SecondFactor::Missing
+        },
+        (Factor::Totp(code), totp) => match (totp, opened) {
+            (None, None) => database::queries::admin_user_auth_attempts::SecondFactor::Wrong(
+                database::queries::admin_user_auth_attempts::Given::Totp,
+            ),
+            (Some(totp), Some(opened)) => {
+                if opened.totp_id == totp.id {
+                    totp_check(totp, opened, code, now_step(connection.now()))
+                } else {
+                    return Ok(Err(ChangedMeanwhile));
+                }
+            },
+            (Some(_), None) | (None, Some(_)) => return Ok(Err(ChangedMeanwhile)),
+        },
+        (Factor::RecoveryCode(tag), totp) => {
+            let totp_id = totp.map(|totp| totp.id);
+            let found =
+                database::queries::admin_user_totps::find_recovery_code(connection, totp_id, tag)
+                    .await?;
+            match (found, totp_id) {
+                (Some(slot), Some(totp_id)) => {
+                    database::queries::admin_user_auth_attempts::SecondFactor::Matched(
+                        database::queries::admin_user_totps::Spend::RecoveryCode(totp_id, slot),
+                    )
+                },
+                (None, _) => database::queries::admin_user_auth_attempts::SecondFactor::Wrong(
+                    database::queries::admin_user_auth_attempts::Given::RecoveryCode,
+                ),
+                (Some(_), None) => unreachable!("a recovery code of no TOTP is found"),
+            }
+        },
+    };
+    Ok(Ok(checked))
+}
+
+fn totp_check(
+    totp: &database::queries::admin_user_totps::Totp,
+    opened: &Opened,
+    code: &totp::Code,
+    now: totp::Step,
+) -> database::queries::admin_user_auth_attempts::SecondFactor {
+    assert_eq!(opened.totp_id, totp.id, "a code is checked against the TOTP that is on");
+    let wrong = database::queries::admin_user_auth_attempts::SecondFactor::Wrong(
+        database::queries::admin_user_auth_attempts::Given::Totp,
+    );
+    let Some(secret) = &opened.secret else {
+        return wrong;
+    };
+    match secret.matched(code, now) {
+        Some(step) if step > totp.last_step => {
+            database::queries::admin_user_auth_attempts::SecondFactor::Matched(
+                database::queries::admin_user_totps::Spend::Step(totp.id, step),
+            )
+        },
+        Some(_) | None => wrong,
+    }
+}
+
+pub(crate) async fn spend(
+    connection: &mut database::WriteConnection<'_>,
+    passed: database::queries::admin_user_auth_attempts::Passed,
+    attempt: database::types::AdminAuthAttemptId,
+) -> Result<(), database::Error> {
+    match passed {
+        database::queries::admin_user_auth_attempts::Passed::NotAsked => Ok(()),
+        database::queries::admin_user_auth_attempts::Passed::Matched(
+            database::queries::admin_user_totps::Spend::Step(totp, step),
+        ) => database::queries::admin_user_totps::advance(connection, totp, step).await,
+        database::queries::admin_user_auth_attempts::Passed::Matched(
+            database::queries::admin_user_totps::Spend::RecoveryCode(totp, slot),
+        ) => {
+            database::queries::admin_user_totps::use_recovery_code(connection, totp, slot, attempt)
+                .await
+        },
+    }
+}
+
+pub struct Enrolled {
+    pub uri: zeroize::Zeroizing<String>,
+}
+
+pub enum EnrolOutcome {
+    Enrolled(Enrolled),
+    NoSession,
+    MustChangePassword,
+    TotpOn,
+}
+
+enum Enrolling {
+    Made(database::types::SealedBytea<seal::Sensitive>),
+    Refused(FreshRefused),
+    TotpOn,
+}
+
+pub async fn enrol(
+    database: &database::Database,
+    turns: &crate::features::admin_sessions::Turns,
+    cipher: &(impl seal::Seal + seal::Open),
+    token: &crate::features::admin_sessions::Token,
+) -> Result<EnrolOutcome, crate::features::admin_sessions::Error> {
+    let secret =
+        totp::Secret::generate().map_err(crate::features::admin_sessions::Error::Generate)?;
+    let sealed: seal::Ciphertext<database::queries::admin_user_totps::SecretClass> =
+        cipher.seal(secret.expose()).map_err(crate::features::admin_sessions::Error::Seal)?;
+    let digest = token.digest();
+    let made = turns.write(database, async move |connection| {
+        let admin = match fresh_session(connection, &digest).await? {
+            Ok(admin) => admin,
+            Err(refused) => return Ok(Enrolling::Refused(refused)),
+        };
+        let on = database::queries::admin_user_totps::find_on(connection, Some(admin.id)).await?;
+        if on.is_some() {
+            return Ok(Enrolling::TotpOn);
+        }
+        database::queries::admin_user_totps::enrol(connection, admin.id, &sealed).await?;
+        let email = database::queries::admin_users::email(connection, admin.id).await?;
+        Ok(Enrolling::Made(email))
+    });
+    let email = match made.await? {
+        Enrolling::Made(email) => email,
+        Enrolling::Refused(FreshRefused::NoSession) => return Ok(EnrolOutcome::NoSession),
+        Enrolling::Refused(FreshRefused::MustChangePassword) => {
+            return Ok(EnrolOutcome::MustChangePassword);
+        },
+        Enrolling::TotpOn => return Ok(EnrolOutcome::TotpOn),
+    };
+    let email: zeroize::Zeroizing<String> = zeroize::Zeroizing::new(
+        cipher.open(&email).map_err(crate::features::admin_sessions::Error::Open)?,
+    );
+    Ok(EnrolOutcome::Enrolled(Enrolled { uri: secret.uri(ISSUER, &email) }))
+}
+
+pub struct Confirmed {
+    pub recovery_codes:
+        Box<[zeroize::Zeroizing<String>; database::queries::admin_user_totps::RECOVERY_CODES]>,
+}
+
+pub enum ConfirmOutcome {
+    Confirmed(Confirmed),
+    NoSession,
+    MustChangePassword,
+    NoEnrolment,
+    Expired,
+    Refused,
+    LockedOut,
+    ChangedMeanwhile,
+}
+
+const fn confirm_refused(refused: FreshRefused) -> ConfirmOutcome {
+    match refused {
+        FreshRefused::NoSession => ConfirmOutcome::NoSession,
+        FreshRefused::MustChangePassword => ConfirmOutcome::MustChangePassword,
+    }
+}
+
+struct ConfirmFound {
+    hash: String,
+    may_sign_in: bool,
+    enrolment: database::queries::admin_user_totps::Enrolment,
+}
+
+enum ConfirmRead {
+    Found(ConfirmFound),
+    Answer(ConfirmOutcome),
+}
+
+enum Confirmation {
+    Done,
+    Answer(ConfirmOutcome),
+}
+
+async fn pending(
+    connection: &mut database::WriteConnection<'_>,
+    admin: &database::queries::admin_users::ActiveAdmin,
+) -> Result<Result<database::queries::admin_user_totps::Enrolment, ConfirmOutcome>, database::Error>
+{
+    let Some(enrolment) =
+        database::queries::admin_user_totps::pending_enrolment(connection, admin.id).await?
+    else {
+        return Ok(Err(ConfirmOutcome::NoEnrolment));
+    };
+    if enrolment.expired(connection.now()) {
+        let expired = database::queries::admin_user_totps::EnrolmentEnd::Expired;
+        database::queries::admin_user_totps::end_enrolment(connection, enrolment.id, expired)
+            .await?;
+        return Ok(Err(ConfirmOutcome::Expired));
+    }
+    Ok(Ok(enrolment))
+}
+
+pub async fn confirm(
+    database: &database::Database,
+    turns: &crate::features::admin_sessions::Turns,
+    hasher: &password::Hasher,
+    cipher: &impl seal::Open,
+    indexes: &blind_index::Indexes,
+    token: &crate::features::admin_sessions::Token,
+    password: password::Password,
+    code: totp::Code,
+    client_address: database::queries::admin_user_auth_attempts::ClientAddress,
+) -> Result<ConfirmOutcome, crate::features::admin_sessions::Error> {
+    let slot = hasher.slot().map_err(crate::features::admin_sessions::Error::Busy)?;
+    let digest = token.digest();
+    let read = turns.write(database, async move |connection| {
+        let admin = match fresh_session(connection, &digest).await? {
+            Ok(admin) => admin,
+            Err(refused) => return Ok(ConfirmRead::Answer(confirm_refused(refused))),
+        };
+        let enrolment = match pending(connection, &admin).await? {
+            Ok(enrolment) => enrolment,
+            Err(answer) => return Ok(ConfirmRead::Answer(answer)),
+        };
+        let may_sign_in = may_sign_in(connection, &admin).await?;
+        let hash = admin.password.hash.as_str().to_owned();
+        Ok(ConfirmRead::Found(ConfirmFound { hash, may_sign_in, enrolment }))
+    });
+    let found = match read.await? {
+        ConfirmRead::Found(found) => found,
+        ConfirmRead::Answer(answer) => return Ok(answer),
+    };
+    if !found.may_sign_in {
+        return Ok(ConfirmOutcome::LockedOut);
+    }
+    let (found, verified) = verify(slot, password, found, |found| &found.hash).await?;
+    let password = database::queries::admin_user_auth_attempts::PasswordCheck::from(&verified);
+    let secret = match password {
+        database::queries::admin_user_auth_attempts::PasswordCheck::Matches => {
+            EnrolmentSecret::Opened(
+                open(cipher, &found.enrolment.secret)
+                    .map_err(crate::features::admin_sessions::Error::Open)?,
+            )
+        },
+        database::queries::admin_user_auth_attempts::PasswordCheck::Wrong => {
+            EnrolmentSecret::PasswordWrong
+        },
+    };
+    let codes = recovery_codes()?;
+    let tags = codes.each_ref().map(|code| {
+        database::queries::admin_user_totps::RecoveryCodeBlindIndex::generate(
+            indexes,
+            code.expose(),
+        )
+    });
+    let digest = token.digest();
+    let confirmed = turns.write(database, async move |connection| {
+        let confirming = Confirming { found: &found, secret: &secret, code: &code, tags: &tags };
+        record_confirmation(connection, &digest, confirming, client_address).await
+    });
+    if let Confirmation::Answer(answer) = confirmed.await? {
+        return Ok(answer);
+    }
+    let recovery_codes = Box::new(codes.each_ref().map(totp::RecoveryCode::to_text));
+    Ok(ConfirmOutcome::Confirmed(Confirmed { recovery_codes }))
+}
+
+enum EnrolmentSecret {
+    PasswordWrong,
+    Opened(totp::Secret),
+}
+
+struct Confirming<'confirming> {
+    found: &'confirming ConfirmFound,
+    secret: &'confirming EnrolmentSecret,
+    code: &'confirming totp::Code,
+    tags: &'confirming [database::queries::admin_user_totps::RecoveryCodeBlindIndex;
+                     database::queries::admin_user_totps::RECOVERY_CODES],
+}
+
+async fn record_confirmation(
+    connection: &mut database::WriteConnection<'_>,
+    digest: &database::queries::admin_sessions::TokenDigest,
+    confirming: Confirming<'_>,
+    client_address: database::queries::admin_user_auth_attempts::ClientAddress,
+) -> Result<Confirmation, database::Error> {
+    let Confirming { found, secret, code, tags } = confirming;
+    let admin = match fresh_session(connection, digest).await? {
+        Ok(admin) => admin,
+        Err(refused) => return Ok(Confirmation::Answer(confirm_refused(refused))),
+    };
+    if admin.password.hash.as_str() != found.hash {
+        return Ok(Confirmation::Answer(ConfirmOutcome::ChangedMeanwhile));
+    }
+    let enrolment = match pending(connection, &admin).await? {
+        Ok(enrolment) if enrolment.id == found.enrolment.id => enrolment,
+        Ok(_) => return Ok(Confirmation::Answer(ConfirmOutcome::ChangedMeanwhile)),
+        Err(answer) => return Ok(Confirmation::Answer(answer)),
+    };
+    let (password, matched) = match secret {
+        EnrolmentSecret::Opened(secret) => (
+            database::queries::admin_user_auth_attempts::PasswordCheck::Matches,
+            secret.matched(code, now_step(connection.now())),
+        ),
+        EnrolmentSecret::PasswordWrong => {
+            (database::queries::admin_user_auth_attempts::PasswordCheck::Wrong, None)
+        },
+    };
+    let gate = gate(connection, &admin).await?;
+    let attempt =
+        database::queries::admin_user_auth_attempts::Attempt::confirm_totp(gate, password, matched);
+    database::queries::admin_user_auth_attempts::record(
+        connection,
+        admin.id,
+        attempt,
+        client_address,
+    )
+    .await?;
+    match attempt.outcome() {
+        database::queries::admin_user_auth_attempts::Confirmation::Succeeded(step) => {
+            database::queries::admin_user_totps::confirm(
+                connection, admin.id, &enrolment, step, tags,
+            )
+            .await?;
+            Ok(Confirmation::Done)
+        },
+        database::queries::admin_user_auth_attempts::Confirmation::LockedOut => {
+            Ok(Confirmation::Answer(ConfirmOutcome::LockedOut))
+        },
+        database::queries::admin_user_auth_attempts::Confirmation::WrongPassword
+        | database::queries::admin_user_auth_attempts::Confirmation::WrongCode => {
+            Ok(Confirmation::Answer(ConfirmOutcome::Refused))
+        },
+    }
+}
+
+fn recovery_codes() -> Result<
+    [totp::RecoveryCode; database::queries::admin_user_totps::RECOVERY_CODES],
+    crate::features::admin_sessions::Error,
+> {
+    let mut codes = Vec::with_capacity(database::queries::admin_user_totps::RECOVERY_CODES);
+    for _ in 0..database::queries::admin_user_totps::RECOVERY_CODES {
+        let code = totp::RecoveryCode::generate();
+        codes.push(code.map_err(crate::features::admin_sessions::Error::Generate)?);
+    }
+    let codes =
+        <[totp::RecoveryCode; database::queries::admin_user_totps::RECOVERY_CODES]>::try_from(
+            codes,
+        );
+    Ok(codes.unwrap_or_else(|codes| unreachable!("{} codes made", codes.len())))
+}
+
+pub enum RemoveOutcome {
+    Removed,
+    NoSession,
+    MustChangePassword,
+    TotpOff,
+    Refused,
+    LockedOut,
+    ChangedMeanwhile,
+}
+
+const fn remove_refused(refused: FreshRefused) -> RemoveOutcome {
+    match refused {
+        FreshRefused::NoSession => RemoveOutcome::NoSession,
+        FreshRefused::MustChangePassword => RemoveOutcome::MustChangePassword,
+    }
+}
+
+struct RemoveFound {
+    hash: String,
+    may_sign_in: bool,
+    totp: database::queries::admin_user_totps::Totp,
+}
+
+enum RemoveRead {
+    Found(RemoveFound),
+    Answer(RemoveOutcome),
+}
+
+pub async fn remove(
+    database: &database::Database,
+    turns: &crate::features::admin_sessions::Turns,
+    hasher: &password::Hasher,
+    cipher: &impl seal::Open,
+    indexes: &blind_index::Indexes,
+    token: &crate::features::admin_sessions::Token,
+    password: password::Password,
+    offered: Offered,
+    client_address: database::queries::admin_user_auth_attempts::ClientAddress,
+) -> Result<RemoveOutcome, crate::features::admin_sessions::Error> {
+    let slot = hasher.slot().map_err(crate::features::admin_sessions::Error::Busy)?;
+    let factor = Factor::of(offered, indexes);
+    let digest = token.digest();
+    let read = turns.write(database, async move |connection| {
+        let admin = match fresh_session(connection, &digest).await? {
+            Ok(admin) => admin,
+            Err(refused) => return Ok(RemoveRead::Answer(remove_refused(refused))),
+        };
+        let totp = database::queries::admin_user_totps::find_on(connection, Some(admin.id)).await?;
+        let Some(totp) = totp else {
+            return Ok(RemoveRead::Answer(RemoveOutcome::TotpOff));
+        };
+        let may_sign_in = may_sign_in(connection, &admin).await?;
+        let hash = admin.password.hash.as_str().to_owned();
+        Ok(RemoveRead::Found(RemoveFound { hash, may_sign_in, totp }))
+    });
+    let found = match read.await? {
+        RemoveRead::Found(found) => found,
+        RemoveRead::Answer(answer) => return Ok(answer),
+    };
+    if !found.may_sign_in {
+        return Ok(RemoveOutcome::LockedOut);
+    }
+    let (found, verified) = verify(slot, password, found, |found| &found.hash).await?;
+    let password = database::queries::admin_user_auth_attempts::PasswordCheck::from(&verified);
+    let opened = open_for(cipher, Some(&found.totp), &factor, password)
+        .map_err(crate::features::admin_sessions::Error::Open)?;
+    let digest = token.digest();
+    let removed = turns.write(database, async move |connection| {
+        let admin = match fresh_session(connection, &digest).await? {
+            Ok(admin) => admin,
+            Err(refused) => return Ok(remove_refused(refused)),
+        };
+        if admin.password.hash.as_str() != found.hash {
+            return Ok(RemoveOutcome::ChangedMeanwhile);
+        }
+        let totp = database::queries::admin_user_totps::find_on(connection, Some(admin.id)).await?;
+        let Some(totp) = totp.filter(|totp| totp.id == found.totp.id) else {
+            return Ok(RemoveOutcome::ChangedMeanwhile);
+        };
+        let second = check_second_factor(connection, Some(&totp), opened.as_ref(), &factor)
+            .await?
+            .unwrap_or_else(|ChangedMeanwhile| {
+                unreachable!("the TOTP read is the one on, as its id is")
+            });
+        let gate = gate(connection, &admin).await?;
+        let attempt = database::queries::admin_user_auth_attempts::Attempt::remove_totp(
+            gate, password, second,
+        );
+        let attempt_id = database::queries::admin_user_auth_attempts::record(
+            connection,
+            admin.id,
+            attempt,
+            client_address,
+        )
+        .await?;
+        match attempt.outcome() {
+            database::queries::admin_user_auth_attempts::FreshSignIn::Succeeded(passed) => {
+                spend(connection, passed, attempt_id).await?;
+                database::queries::admin_user_totps::remove(connection, totp.id).await?;
+                Ok(RemoveOutcome::Removed)
+            },
+            database::queries::admin_user_auth_attempts::FreshSignIn::LockedOut => {
+                Ok(RemoveOutcome::LockedOut)
+            },
+            database::queries::admin_user_auth_attempts::FreshSignIn::WrongPassword
+            | database::queries::admin_user_auth_attempts::FreshSignIn::WrongSecondFactor
+            | database::queries::admin_user_auth_attempts::FreshSignIn::MissingSecondFactor => {
+                Ok(RemoveOutcome::Refused)
+            },
+        }
+    });
+    removed.await
+}
+
+#[derive(Clone, Copy)]
+enum FreshRefused {
+    NoSession,
+    MustChangePassword,
+}
+
+async fn fresh_session(
+    connection: &mut database::WriteConnection<'_>,
+    digest: &database::queries::admin_sessions::TokenDigest,
+) -> Result<Result<database::queries::admin_users::ActiveAdmin, FreshRefused>, database::Error> {
+    let Some((_, admin)) =
+        crate::features::admin_sessions::authenticated(connection, digest).await?
+    else {
+        return Ok(Err(FreshRefused::NoSession));
+    };
+    if crate::features::admin_sessions::password_must_change(&admin.password) {
+        return Ok(Err(FreshRefused::MustChangePassword));
+    }
+    Ok(Ok(admin))
+}
+
+async fn gate(
+    connection: &mut database::WriteConnection<'_>,
+    admin: &database::queries::admin_users::ActiveAdmin,
+) -> Result<database::queries::admin_user_auth_attempts::ActiveGate, database::Error> {
+    let locked_until =
+        database::queries::admin_user_auth_attempts::locked_until(connection, Some(admin.id))
+            .await?;
+    Ok(database::queries::admin_user_auth_attempts::active_gate(locked_until, connection.now()))
+}
+
+async fn may_sign_in(
+    connection: &mut database::WriteConnection<'_>,
+    admin: &database::queries::admin_users::ActiveAdmin,
+) -> Result<bool, database::Error> {
+    let gate = gate(connection, admin).await?;
+    Ok(gate == database::queries::admin_user_auth_attempts::ActiveGate::Open)
+}
+
+async fn verify<T: Send + 'static>(
+    slot: password::Slot,
+    password: password::Password,
+    found: T,
+    hash: fn(&T) -> &String,
+) -> Result<(T, password::Verified), crate::features::admin_sessions::Error> {
+    let (found, verified) = crate::features::admins::off_the_workers(move || {
+        let verified = slot.verify(&password, hash(&found));
+        (found, verified)
+    })
+    .await
+    .map_err(crate::features::admin_sessions::hash_cancelled)?;
+    Ok((found, verified.map_err(crate::features::admin_sessions::Error::Verify)?))
+}
+
+pub const EXPIRE_ROWS_MAX: std::num::NonZeroU16 = std::num::NonZeroU16::new(100).unwrap();
+
+pub const EXPIRE_ENROLMENTS: crate::cron::Cron = crate::cron::Cron::new(
+    "expire-totp-enrolments",
+    std::time::Duration::from_mins(1),
+    std::time::Duration::from_secs(30),
+    |context, _stop| {
+        Box::pin(async move {
+            let expired = expire_enrolments(&context.database).await?;
+            tracing::info!(expired, "ended the TOTP enrolments past their life");
+            Ok(crate::cron::JobEnd::Finished)
+        })
+    },
+);
+
+pub async fn expire_enrolments(
+    database: &database::Database,
+) -> Result<usize, crate::features::admin_sessions::Error> {
+    let turns = crate::features::admin_sessions::Turns::new(database);
+    let expired = turns.write(database, async |connection| {
+        database::queries::admin_user_totps::expire_enrolments(connection, EXPIRE_ROWS_MAX).await
+    });
+    expired.await
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    pub(crate) fn now_step(setup: &crate::features::admin_sessions::tests::Setup) -> totp::Step {
+        totp::Step::at(setup.clock.lock().unwrap().unix_timestamp()).unwrap()
+    }
+
+    fn code(
+        setup: &crate::features::admin_sessions::tests::Setup,
+        secret: &totp::Secret,
+    ) -> crate::features::admin_totp::Offered {
+        crate::features::admin_totp::Offered::Totp(totp::testing::code(secret, now_step(setup)))
+    }
+
+    fn code_at(secret: &totp::Secret, step: u64) -> crate::features::admin_totp::Offered {
+        let code = totp::testing::code(secret, totp::Step::new(step));
+        crate::features::admin_totp::Offered::Totp(code)
+    }
+
+    fn recovery(text: &str) -> crate::features::admin_totp::Offered {
+        let code = totp::RecoveryCode::from_text(text).unwrap();
+        crate::features::admin_totp::Offered::RecoveryCode(code)
+    }
+
+    const NOTHING: fn() -> crate::features::admin_totp::Offered =
+        || crate::features::admin_totp::Offered::Nothing;
+
+    pub(crate) async fn full(
+        setup: &crate::features::admin_sessions::tests::Setup,
+    ) -> crate::features::admin_sessions::Token {
+        let token = setup.signed_in(setup.password.expose()).await.token;
+        setup.pass(std::time::Duration::from_secs(1));
+        let changed = setup
+            .change_with(
+                &token,
+                setup.password.expose(),
+                NOTHING(),
+                crate::features::admin_sessions::tests::NEW,
+            )
+            .await;
+        assert!(matches!(changed, crate::features::admin_sessions::ChangePasswordOutcome::Changed));
+        token
+    }
+
+    async fn enrol(
+        setup: &crate::features::admin_sessions::tests::Setup,
+        token: &crate::features::admin_sessions::Token,
+    ) -> crate::features::admin_totp::EnrolOutcome {
+        let cipher = seal::testing::cipher();
+        crate::features::admin_totp::enrol(&setup.database, &setup.turns, &cipher, token)
+            .await
+            .unwrap()
+    }
+
+    async fn enrolled(
+        setup: &crate::features::admin_sessions::tests::Setup,
+        token: &crate::features::admin_sessions::Token,
+    ) -> (String, totp::Secret) {
+        let crate::features::admin_totp::EnrolOutcome::Enrolled(enrolled) =
+            enrol(setup, token).await
+        else {
+            panic!("not enrolled");
+        };
+        let secret = totp::testing::secret_of_uri(&enrolled.uri);
+        (enrolled.uri.as_str().to_owned(), secret)
+    }
+
+    async fn confirm(
+        setup: &crate::features::admin_sessions::tests::Setup,
+        token: &crate::features::admin_sessions::Token,
+        password: &str,
+        code: totp::Code,
+    ) -> crate::features::admin_totp::ConfirmOutcome {
+        crate::features::admin_totp::confirm(
+            &setup.database,
+            &setup.turns,
+            &setup.hasher,
+            &seal::testing::cipher(),
+            &blind_index::testing::indexes(),
+            token,
+            password::Password::try_from(password.to_owned()).unwrap(),
+            code,
+            crate::features::admin_sessions::tests::client_address(),
+        )
+        .await
+        .unwrap()
+    }
+
+    async fn remove(
+        setup: &crate::features::admin_sessions::tests::Setup,
+        token: &crate::features::admin_sessions::Token,
+        password: &str,
+        offered: crate::features::admin_totp::Offered,
+    ) -> crate::features::admin_totp::RemoveOutcome {
+        crate::features::admin_totp::remove(
+            &setup.database,
+            &setup.turns,
+            &setup.hasher,
+            &seal::testing::cipher(),
+            &blind_index::testing::indexes(),
+            token,
+            password::Password::try_from(password.to_owned()).unwrap(),
+            offered,
+            crate::features::admin_sessions::tests::client_address(),
+        )
+        .await
+        .unwrap()
+    }
+
+    pub(crate) async fn turned_on(
+        setup: &crate::features::admin_sessions::tests::Setup,
+        token: &crate::features::admin_sessions::Token,
+    ) -> (totp::Secret, Vec<String>) {
+        let (_, secret) = enrolled(setup, token).await;
+        let code = totp::testing::code(&secret, now_step(setup));
+        let crate::features::admin_totp::ConfirmOutcome::Confirmed(confirmed) =
+            confirm(setup, token, crate::features::admin_sessions::tests::NEW, code).await
+        else {
+            panic!("not confirmed");
+        };
+        setup.pass(std::time::Duration::from_secs(30));
+        let codes = confirmed.recovery_codes.iter().map(|code| code.as_str().to_owned()).collect();
+        (secret, codes)
+    }
+
+    async fn signs_in(
+        setup: &crate::features::admin_sessions::tests::Setup,
+        offered: crate::features::admin_totp::Offered,
+    ) -> bool {
+        let signed_in = setup
+            .sign_in_with(
+                crate::features::admin_sessions::tests::EMAIL,
+                crate::features::admin_sessions::tests::NEW,
+                offered,
+            )
+            .await
+            .unwrap();
+        matches!(signed_in, crate::features::admin_sessions::SignInOutcome::SignedIn(_))
+    }
+
+    pub(crate) async fn attempts(
+        setup: &crate::features::admin_sessions::tests::Setup,
+    ) -> Vec<String> {
+        let select = "SELECT concat_ws(' ', kind, method, outcome) FROM admin_user_auth_attempts
+                      ORDER BY id";
+        let rows = setup.client.query(select, &[]).await.unwrap();
+        rows.iter().map(|row| row.get(0)).collect()
+    }
+
+    async fn last_attempt(setup: &crate::features::admin_sessions::tests::Setup) -> String {
+        attempts(setup).await.pop().unwrap()
+    }
+
+    #[tokio::test]
+    async fn an_admin_without_totp_signs_in_with_a_password_alone_and_one_with_totp_on_with_a_code()
+    {
+        let setup = crate::features::admin_sessions::tests::setup().await;
+        full(&setup).await;
+        assert!(signs_in(&setup, NOTHING()).await);
+        let token = setup.signed_in(crate::features::admin_sessions::tests::NEW).await.token;
+        let (secret, _) = turned_on(&setup, &token).await;
+
+        assert!(!signs_in(&setup, NOTHING()).await);
+
+        assert_eq!(last_attempt(&setup).await, "sign_in password missing_second_factor");
+        let far = now_step(&setup).get() - 2;
+        assert!(!signs_in(&setup, code_at(&secret, far)).await);
+        assert_eq!(last_attempt(&setup).await, "sign_in password_and_totp wrong_second_factor");
+        assert!(signs_in(&setup, code(&setup, &secret)).await);
+        assert_eq!(last_attempt(&setup).await, "sign_in password_and_totp succeeded");
+    }
+
+    #[tokio::test]
+    async fn a_code_is_taken_one_step_either_side_and_works_once() {
+        let setup = crate::features::admin_sessions::tests::setup().await;
+        let (secret, _) = turned_on(&setup, &full(&setup).await).await;
+        let now = now_step(&setup).get();
+
+        assert!(signs_in(&setup, code_at(&secret, now + 1)).await);
+
+        assert!(!signs_in(&setup, code_at(&secret, now + 1)).await);
+        assert!(!signs_in(&setup, code_at(&secret, now)).await);
+        setup.pass(std::time::Duration::from_secs(60));
+        assert!(!signs_in(&setup, code_at(&secret, now + 1)).await);
+        assert!(signs_in(&setup, code_at(&secret, now + 2)).await);
+        let other_pod = crate::features::admin_sessions::Turns::new(&setup.database);
+        let (cipher, indexes) = (seal::testing::cipher(), blind_index::testing::indexes());
+        let email = crate::features::admins::Email::try_from(
+            crate::features::admin_sessions::tests::EMAIL.to_owned(),
+        )
+        .unwrap();
+        let again = crate::features::admin_sessions::sign_in(
+            &setup.database,
+            &other_pod,
+            &setup.hasher,
+            &cipher,
+            &indexes,
+            &email,
+            password::Password::try_from(crate::features::admin_sessions::tests::NEW.to_owned())
+                .unwrap(),
+            code_at(&secret, now + 2),
+            crate::features::admin_sessions::tests::client_address(),
+        );
+        assert!(matches!(
+            again.await.unwrap(),
+            crate::features::admin_sessions::SignInOutcome::Refused
+        ));
+        let last_step = "SELECT last_step::int8 FROM admin_user_totps";
+        let stored: i64 = setup.client.query_one(last_step, &[]).await.unwrap().get(0);
+        assert_eq!(u64::try_from(stored).unwrap(), now + 2);
+    }
+
+    #[tokio::test]
+    async fn a_recovery_code_signs_in_once_in_either_case_with_or_without_its_dashes() {
+        let setup = crate::features::admin_sessions::tests::setup().await;
+        let (_, codes) = turned_on(&setup, &full(&setup).await).await;
+
+        assert!(signs_in(&setup, recovery(&codes[0])).await);
+
+        assert!(!signs_in(&setup, recovery(&codes[0])).await);
+        assert_eq!(
+            last_attempt(&setup).await,
+            "sign_in password_and_recovery_code wrong_second_factor"
+        );
+        assert!(signs_in(&setup, recovery(&codes[1].to_lowercase().replace('-', ""))).await);
+        let used =
+            "SELECT count(*) FROM admin_user_recovery_codes WHERE used_by_attempt_id IS NOT NULL";
+        let used: i64 = setup.client.query_one(used, &[]).await.unwrap().get(0);
+        assert_eq!(used, 2);
+    }
+
+    #[tokio::test]
+    async fn ten_recovery_codes_are_shown_once_and_stored_as_tags_alone() {
+        let setup = crate::features::admin_sessions::tests::setup().await;
+
+        let (_, codes) = turned_on(&setup, &full(&setup).await).await;
+
+        assert_eq!(codes.len(), 10);
+        let distinct: std::collections::BTreeSet<&String> = codes.iter().collect();
+        assert_eq!(distinct.len(), 10);
+        let rows = setup
+            .client
+            .query("SELECT code_blind_index::bytea FROM admin_user_recovery_codes", &[]);
+        let stored: Vec<Vec<u8>> = rows.await.unwrap().iter().map(|row| row.get(0)).collect();
+        for text in &codes {
+            let code = totp::RecoveryCode::from_text(text).unwrap();
+            let tag = blind_index::AdminRecoveryCodeBlindIndex::generate(
+                &blind_index::testing::indexes(),
+                code.expose(),
+            );
+            assert!(stored.contains(&blind_index::Tag::as_bytes(&tag).to_vec()));
+            assert!(!stored.iter().any(|stored| {
+                stored.windows(code.expose().len()).any(|window| window == code.expose())
+            }));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_code_or_a_recovery_code_where_totp_is_off_is_refused_as_a_wrong_second_factor() {
+        let setup = crate::features::admin_sessions::tests::setup().await;
+        full(&setup).await;
+        let secret = totp::Secret::generate().unwrap();
+
+        assert!(!signs_in(&setup, code(&setup, &secret)).await);
+        assert!(!signs_in(&setup, recovery("MZXW-6YTB-MZXW-6YTB")).await);
+        let unknown = setup
+            .sign_in_with(
+                "other@example.com",
+                crate::features::admin_sessions::tests::NEW,
+                recovery("MZXW-6YTB-MZXW-6YTB"),
+            )
+            .await
+            .unwrap();
+
+        assert!(matches!(unknown, crate::features::admin_sessions::SignInOutcome::Refused));
+        let attempts = attempts(&setup).await;
+        assert_eq!(
+            attempts[attempts.len() - 3..],
+            [
+                "sign_in password_and_totp wrong_second_factor",
+                "sign_in password_and_recovery_code wrong_second_factor",
+                "sign_in password_and_recovery_code no_admin",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn an_enrolment_names_the_admin_s_email_and_a_new_one_replaces_the_pending_one() {
+        let setup = crate::features::admin_sessions::tests::setup().await;
+        let token = full(&setup).await;
+
+        let (uri, first) = enrolled(&setup, &token).await;
+
+        assert!(uri.starts_with("otpauth://totp/scaffold:admin@example.com?secret="), "{uri}");
+        assert!(uri.ends_with("&issuer=scaffold&algorithm=SHA1&digits=6&period=30"), "{uri}");
+        let (_, second) = enrolled(&setup, &token).await;
+        assert_ne!(first.expose(), second.expose());
+        let refused = confirm(
+            &setup,
+            &token,
+            crate::features::admin_sessions::tests::NEW,
+            totp::testing::code(&first, now_step(&setup)),
+        );
+        assert!(matches!(refused.await, crate::features::admin_totp::ConfirmOutcome::Refused));
+        assert_eq!(
+            last_attempt(&setup).await,
+            "confirm_totp password_and_totp wrong_second_factor"
+        );
+        let confirmed = confirm(
+            &setup,
+            &token,
+            crate::features::admin_sessions::tests::NEW,
+            totp::testing::code(&second, now_step(&setup)),
+        );
+        assert!(matches!(
+            confirmed.await,
+            crate::features::admin_totp::ConfirmOutcome::Confirmed(_)
+        ));
+        let ends = "SELECT coalesce(ended_by::text, 'pending') FROM admin_user_totp_enrolments
+                    ORDER BY id";
+        let rows = setup.client.query(ends, &[]).await.unwrap();
+        let ends: Vec<String> = rows.iter().map(|row| row.get(0)).collect();
+        assert_eq!(ends, ["replaced", "confirmed"]);
+    }
+
+    #[tokio::test]
+    async fn a_new_enrolment_is_refused_while_totp_is_on() {
+        let setup = crate::features::admin_sessions::tests::setup().await;
+        let token = full(&setup).await;
+        let (secret, _) = turned_on(&setup, &token).await;
+
+        let refused = enrol(&setup, &token).await;
+
+        assert!(matches!(refused, crate::features::admin_totp::EnrolOutcome::TotpOn));
+        let code = totp::testing::code(&secret, now_step(&setup));
+        let refused =
+            confirm(&setup, &token, crate::features::admin_sessions::tests::NEW, code).await;
+        assert!(matches!(refused, crate::features::admin_totp::ConfirmOutcome::NoEnrolment));
+    }
+
+    #[tokio::test]
+    async fn a_pending_enrolment_past_10_minutes_is_refused_at_confirm_and_its_secret_cleared() {
+        let setup = crate::features::admin_sessions::tests::setup().await;
+        let token = full(&setup).await;
+        let (_, secret) = enrolled(&setup, &token).await;
+        setup.pass(database::queries::admin_user_totps::ENROLMENT_LIFE);
+        let attempts_before = attempts(&setup).await.len();
+
+        let refused = confirm(
+            &setup,
+            &token,
+            crate::features::admin_sessions::tests::NEW,
+            totp::testing::code(&secret, now_step(&setup)),
+        );
+
+        assert!(matches!(refused.await, crate::features::admin_totp::ConfirmOutcome::Expired));
+        let row = "SELECT concat_ws(' ', ended_by, secret IS NULL) FROM admin_user_totp_enrolments";
+        let row: String = setup.client.query_one(row, &[]).await.unwrap().get(0);
+        assert_eq!(row, "expired t");
+        assert_eq!(attempts(&setup).await.len(), attempts_before);
+        let (_, secret) = enrolled(&setup, &token).await;
+        setup.pass(
+            database::queries::admin_user_totps::ENROLMENT_LIFE
+                .checked_sub(std::time::Duration::from_micros(1))
+                .unwrap(),
+        );
+        let code = totp::testing::code(&secret, now_step(&setup));
+        assert!(matches!(
+            confirm(&setup, &token, crate::features::admin_sessions::tests::NEW, code).await,
+            crate::features::admin_totp::ConfirmOutcome::Confirmed(_)
+        ));
+    }
+
+    #[tokio::test]
+    async fn the_cron_ends_the_enrolments_past_their_life() {
+        let setup = crate::features::admin_sessions::tests::setup().await;
+        let token = full(&setup).await;
+        let (_, secret) = enrolled(&setup, &token).await;
+        assert_eq!(
+            crate::features::admin_totp::expire_enrolments(&setup.database).await.unwrap(),
+            0
+        );
+        setup.pass(database::queries::admin_user_totps::ENROLMENT_LIFE);
+
+        let expired = crate::features::admin_totp::expire_enrolments(&setup.database).await;
+
+        assert_eq!(expired.unwrap(), 1);
+        let code = totp::testing::code(&secret, now_step(&setup));
+        let refused =
+            confirm(&setup, &token, crate::features::admin_sessions::tests::NEW, code).await;
+        assert!(matches!(refused, crate::features::admin_totp::ConfirmOutcome::NoEnrolment));
+    }
+
+    #[tokio::test]
+    async fn each_change_of_a_factor_is_a_fresh_sign_in_counted_towards_the_lockout() {
+        let setup = crate::features::admin_sessions::tests::setup().await;
+        let token = full(&setup).await;
+        let (_, secret) = enrolled(&setup, &token).await;
+        let code = || totp::testing::code(&secret, now_step(&setup));
+        for _ in 0..2 {
+            let refused = confirm(&setup, &token, "not the password", code()).await;
+            assert!(matches!(refused, crate::features::admin_totp::ConfirmOutcome::Refused));
+        }
+        let wrong = totp::testing::code(&secret, totp::Step::new(now_step(&setup).get() - 2));
+        let refused =
+            confirm(&setup, &token, crate::features::admin_sessions::tests::NEW, wrong).await;
+        assert!(matches!(refused, crate::features::admin_totp::ConfirmOutcome::Refused));
+        for _ in 0..2 {
+            setup
+                .sign_in_with(
+                    crate::features::admin_sessions::tests::EMAIL,
+                    "not the password",
+                    NOTHING(),
+                )
+                .await
+                .unwrap();
+        }
+
+        let locked =
+            confirm(&setup, &token, crate::features::admin_sessions::tests::NEW, code()).await;
+
+        assert!(matches!(locked, crate::features::admin_totp::ConfirmOutcome::LockedOut));
+        let attempts = attempts(&setup).await;
+        assert_eq!(
+            attempts[attempts.len() - 5..],
+            [
+                "confirm_totp password_and_totp wrong_password",
+                "confirm_totp password_and_totp wrong_password",
+                "confirm_totp password_and_totp wrong_second_factor",
+                "sign_in password wrong_password",
+                "sign_in password wrong_password",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn removing_totp_takes_the_password_and_a_second_factor_and_leaves_the_password_alone() {
+        let setup = crate::features::admin_sessions::tests::setup().await;
+        let token = full(&setup).await;
+        let (secret, _) = turned_on(&setup, &token).await;
+
+        let missing =
+            remove(&setup, &token, crate::features::admin_sessions::tests::NEW, NOTHING()).await;
+        let wrong = remove(&setup, &token, "not the password", code(&setup, &secret)).await;
+        let removed = remove(
+            &setup,
+            &token,
+            crate::features::admin_sessions::tests::NEW,
+            code(&setup, &secret),
+        )
+        .await;
+
+        assert!(matches!(missing, crate::features::admin_totp::RemoveOutcome::Refused));
+        assert!(matches!(wrong, crate::features::admin_totp::RemoveOutcome::Refused));
+        assert!(matches!(removed, crate::features::admin_totp::RemoveOutcome::Removed));
+        let attempts = attempts(&setup).await;
+        assert_eq!(
+            attempts[attempts.len() - 3..],
+            [
+                "remove_totp password missing_second_factor",
+                "remove_totp password_and_totp wrong_password",
+                "remove_totp password_and_totp succeeded",
+            ]
+        );
+        assert!(signs_in(&setup, NOTHING()).await);
+        let token = setup.signed_in(crate::features::admin_sessions::tests::NEW).await.token;
+        let off =
+            remove(&setup, &token, crate::features::admin_sessions::tests::NEW, NOTHING()).await;
+        assert!(matches!(off, crate::features::admin_totp::RemoveOutcome::TotpOff));
+        let (_, codes) = turned_on(&setup, &token).await;
+        let removed = remove(
+            &setup,
+            &token,
+            crate::features::admin_sessions::tests::NEW,
+            recovery(&codes[3]),
+        )
+        .await;
+        assert!(matches!(removed, crate::features::admin_totp::RemoveOutcome::Removed));
+        let row = "SELECT count(*) FILTER (WHERE secret IS NULL)::int8 FROM admin_user_totps";
+        let cleared: i64 = setup.client.query_one(row, &[]).await.unwrap().get(0);
+        assert_eq!(cleared, 2);
+    }
+
+    #[tokio::test]
+    async fn a_password_change_with_totp_on_needs_a_second_factor() {
+        let setup = crate::features::admin_sessions::tests::setup().await;
+        let token = full(&setup).await;
+        let (secret, codes) = turned_on(&setup, &token).await;
+        let other = "another new password, long enough";
+
+        let missing = setup
+            .change_with(&token, crate::features::admin_sessions::tests::NEW, NOTHING(), other)
+            .await;
+        let wrong = setup
+            .change_with(
+                &token,
+                crate::features::admin_sessions::tests::NEW,
+                recovery("MZXW-6YTB-MZXW-6YTB"),
+                other,
+            )
+            .await;
+        setup.pass(std::time::Duration::from_secs(1));
+        let changed = setup
+            .change_with(
+                &token,
+                crate::features::admin_sessions::tests::NEW,
+                code(&setup, &secret),
+                other,
+            )
+            .await;
+
+        for refused in [missing, wrong] {
+            assert!(matches!(
+                refused,
+                crate::features::admin_sessions::ChangePasswordOutcome::WrongPassword
+            ));
+        }
+        assert!(matches!(changed, crate::features::admin_sessions::ChangePasswordOutcome::Changed));
+        setup.pass(std::time::Duration::from_secs(1));
+        let back = setup
+            .change_with(
+                &token,
+                other,
+                recovery(&codes[0]),
+                crate::features::admin_sessions::tests::NEW,
+            )
+            .await;
+        assert!(matches!(back, crate::features::admin_sessions::ChangePasswordOutcome::Changed));
+        let attempts = attempts(&setup).await;
+        assert_eq!(
+            attempts[attempts.len() - 4..],
+            [
+                "change_password password missing_second_factor",
+                "change_password password_and_recovery_code wrong_second_factor",
+                "change_password password_and_totp succeeded",
+                "change_password password_and_recovery_code succeeded",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_session_of_an_issued_password_or_none_changes_no_factor() {
+        let setup = crate::features::admin_sessions::tests::setup().await;
+        let issued = setup.signed_in(setup.password.expose()).await.token;
+        let none = crate::features::admin_sessions::Token::from_text(&"A".repeat(43)).unwrap();
+        let code = || totp::Code::from_text("123456").unwrap();
+
+        assert!(matches!(
+            enrol(&setup, &issued).await,
+            crate::features::admin_totp::EnrolOutcome::MustChangePassword
+        ));
+        assert!(matches!(
+            confirm(&setup, &issued, setup.password.expose(), code()).await,
+            crate::features::admin_totp::ConfirmOutcome::MustChangePassword
+        ));
+        assert!(matches!(
+            remove(&setup, &issued, setup.password.expose(), NOTHING()).await,
+            crate::features::admin_totp::RemoveOutcome::MustChangePassword
+        ));
+        assert!(matches!(
+            enrol(&setup, &none).await,
+            crate::features::admin_totp::EnrolOutcome::NoSession
+        ));
+        assert!(matches!(
+            confirm(&setup, &none, crate::features::admin_sessions::tests::NEW, code()).await,
+            crate::features::admin_totp::ConfirmOutcome::NoSession
+        ));
+        assert!(matches!(
+            remove(&setup, &none, crate::features::admin_sessions::tests::NEW, NOTHING()).await,
+            crate::features::admin_totp::RemoveOutcome::NoSession
+        ));
+        let enrolments = "SELECT count(*) FROM admin_user_totp_enrolments";
+        let count: i64 = setup.client.query_one(enrolments, &[]).await.unwrap().get(0);
+        assert_eq!(count, 0);
+    }
+
+    #[tokio::test]
+    async fn a_confirmation_read_before_its_enrolment_was_replaced_changes_nothing() {
+        let setup = crate::features::admin_sessions::tests::setup().await;
+        let token = full(&setup).await;
+        let (_, first) = enrolled(&setup, &token).await;
+        let hash = "SELECT password_hash::text FROM admin_user_passwords";
+        let hash: String = setup.client.query_one(hash, &[]).await.unwrap().get(0);
+        let tag = database::queries::admin_users::EmailBlindIndex::generate(
+            &blind_index::testing::indexes(),
+            crate::features::admin_sessions::tests::EMAIL,
+        );
+        let read = setup.database.read(async |connection| {
+            let admin = database::queries::admin_users::find_by_email_blind_index(connection, &tag);
+            let admin = admin.await?.unwrap();
+            database::queries::admin_user_totps::pending_enrolment(connection, admin.id).await
+        });
+        let enrolment = read.await.unwrap().unwrap();
+        let found =
+            crate::features::admin_totp::ConfirmFound { hash, may_sign_in: true, enrolment };
+        enrolled(&setup, &token).await;
+        let before = attempts(&setup).await;
+        let code = totp::testing::code(&first, now_step(&setup));
+        let tags = std::array::from_fn(|index| {
+            let index = u8::try_from(index).unwrap();
+            blind_index::AdminRecoveryCodeBlindIndex::generate(
+                &blind_index::testing::indexes(),
+                &[index; 10],
+            )
+        });
+        let digest = token.digest();
+        let secret = crate::features::admin_totp::EnrolmentSecret::Opened(first);
+
+        let recorded = setup.database.write(async |connection| {
+            let confirming = crate::features::admin_totp::Confirming {
+                found: &found,
+                secret: &secret,
+                code: &code,
+                tags: &tags,
+            };
+            crate::features::admin_totp::record_confirmation(
+                connection,
+                &digest,
+                confirming,
+                crate::features::admin_sessions::tests::client_address(),
+            )
+            .await
+        });
+
+        assert!(matches!(
+            recorded.await.unwrap(),
+            crate::features::admin_totp::Confirmation::Answer(
+                crate::features::admin_totp::ConfirmOutcome::ChangedMeanwhile
+            )
+        ));
+        assert_eq!(attempts(&setup).await, before);
+        let totps = "SELECT count(*) FROM admin_user_totps";
+        assert_eq!(setup.client.query_one(totps, &[]).await.unwrap().get::<_, i64>(0), 0);
+    }
+
+    async fn totp_on(
+        setup: &crate::features::admin_sessions::tests::Setup,
+    ) -> database::queries::admin_user_totps::Totp {
+        let tag = database::queries::admin_users::EmailBlindIndex::generate(
+            &blind_index::testing::indexes(),
+            crate::features::admin_sessions::tests::EMAIL,
+        );
+        let read = setup.database.read(async |connection| {
+            let admin = database::queries::admin_users::find_by_email_blind_index(connection, &tag);
+            let admin = admin.await?.unwrap();
+            database::queries::admin_user_totps::find_on(connection, Some(admin.id)).await
+        });
+        read.await.unwrap().unwrap()
+    }
+
+    async fn checked(
+        setup: &crate::features::admin_sessions::tests::Setup,
+        totp: Option<&database::queries::admin_user_totps::Totp>,
+        opened: Option<&crate::features::admin_totp::Opened>,
+        factor: &crate::features::admin_totp::Factor,
+    ) -> Result<
+        database::queries::admin_user_auth_attempts::SecondFactor,
+        crate::features::admin_totp::ChangedMeanwhile,
+    > {
+        let checked = setup.database.write(async |connection| {
+            crate::features::admin_totp::check_second_factor(connection, totp, opened, factor).await
+        });
+        checked.await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_code_is_checked_against_the_totp_read_and_a_wrong_password_opens_no_secret() {
+        let setup = crate::features::admin_sessions::tests::setup().await;
+        let token = full(&setup).await;
+        let (first, _) = turned_on(&setup, &token).await;
+        let read = totp_on(&setup).await;
+        let cipher = seal::testing::cipher();
+        let indexes = blind_index::testing::indexes();
+        let factor = crate::features::admin_totp::Factor::of(code(&setup, &first), &indexes);
+        let key = |text: &str| text.parse::<seal::Key>().unwrap();
+        let other = seal::Cipher::new(seal::Keys {
+            sensitive: key("U1NTU1NTU1NTU1NTU1NTU1NTU1NTU1NTU1NTU1NTU1M="),
+            regular: key("UlJSUlJSUlJSUlJSUlJSUlJSUlJSUlJSUlJSUlJSUlI="),
+            totp: key("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="),
+        })
+        .unwrap();
+        let right = database::queries::admin_user_auth_attempts::PasswordCheck::Matches;
+        let wrong_password = database::queries::admin_user_auth_attempts::PasswordCheck::Wrong;
+        let opened =
+            crate::features::admin_totp::open_for(&cipher, Some(&read), &factor, right).unwrap();
+        let unopened =
+            crate::features::admin_totp::open_for(&other, Some(&read), &factor, wrong_password)
+                .unwrap();
+        assert!(
+            crate::features::admin_totp::open_for(&other, Some(&read), &factor, right).is_err()
+        );
+
+        let matched = checked(&setup, Some(&read), opened.as_ref(), &factor).await;
+
+        let step = database::queries::admin_user_totps::Spend::Step(read.id, now_step(&setup));
+        assert_eq!(
+            matched,
+            Ok(database::queries::admin_user_auth_attempts::SecondFactor::Matched(step))
+        );
+        assert!(unopened.as_ref().is_some_and(|unopened| unopened.secret.is_none()));
+        let wrong = checked(&setup, Some(&read), unopened.as_ref(), &factor).await;
+        let wrong_code = database::queries::admin_user_auth_attempts::SecondFactor::Wrong(
+            database::queries::admin_user_auth_attempts::Given::Totp,
+        );
+        assert_eq!(wrong, Ok(wrong_code));
+        let meanwhile = Err(crate::features::admin_totp::ChangedMeanwhile);
+        assert_eq!(checked(&setup, Some(&read), None, &factor).await, meanwhile);
+        assert_eq!(checked(&setup, None, opened.as_ref(), &factor).await, meanwhile);
+        let off = checked(&setup, None, None, &factor).await;
+        assert_eq!(off, Ok(wrong_code));
+        let removed = remove(
+            &setup,
+            &token,
+            crate::features::admin_sessions::tests::NEW,
+            code(&setup, &first),
+        );
+        assert!(matches!(removed.await, crate::features::admin_totp::RemoveOutcome::Removed));
+        let (second, _) = turned_on(&setup, &token).await;
+        let again = totp_on(&setup).await;
+        assert_ne!(again.id, read.id);
+        let factor = crate::features::admin_totp::Factor::of(code(&setup, &second), &indexes);
+        assert_eq!(checked(&setup, Some(&again), opened.as_ref(), &factor).await, meanwhile);
+    }
+}

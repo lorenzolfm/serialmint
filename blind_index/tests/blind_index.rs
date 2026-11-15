@@ -61,6 +61,26 @@ fn an_admin_s_email_is_a_known_tag_in_any_case_and_not_a_secret_s() {
 }
 
 #[test]
+fn a_recovery_code_is_a_known_tag_of_its_bytes_and_not_an_email_s() {
+    const CODE: [u8; 32] = [
+        0x8e, 0x28, 0x7f, 0x7f, 0x2c, 0xb4, 0x23, 0x8e, 0x36, 0xc8, 0xd7, 0xaa, 0x16, 0xd3, 0x1e,
+        0xb4, 0x9d, 0x01, 0x76, 0x9b, 0xa4, 0x3b, 0x2d, 0x3f, 0x92, 0x68, 0x18, 0x7d, 0x64, 0x45,
+        0xd9, 0xeb,
+    ];
+    let indexes = blind_index::testing::indexes();
+    let code = |code: &[u8; blind_index::AdminRecoveryCodeBlindIndex::CODE_BYTES]| {
+        *blind_index::AdminRecoveryCodeBlindIndex::generate(&indexes, code).as_bytes()
+    };
+
+    assert_eq!(code(b"foobafooba"), CODE);
+    for other in [b"foobafoobb", b"FOOBAFOOBA", b"\0foobafoob"] {
+        assert_ne!(code(other), CODE, "{other:?}");
+    }
+    let email = blind_index::AdminEmailLowerBlindIndex::generate(&indexes, "foobafooba");
+    assert_ne!(code(b"foobafooba"), *email.as_bytes());
+}
+
+#[test]
 fn tags_are_lowercased_with_the_unicode_version_they_were_made_with() {
     assert_eq!(char::UNICODE_VERSION, (18, 0, 0));
 }

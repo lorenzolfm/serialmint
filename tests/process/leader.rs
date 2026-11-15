@@ -161,6 +161,7 @@ async fn one_that_cant_take_the_migrations_lock_before_its_deadline_exits_1() {
         ("DATABASE_URL", test_database.url()),
         crate::SENSITIVE,
         crate::REGULAR,
+        crate::TOTP,
         crate::BLIND_INDEX,
         crate::LOG,
         crate::VERSION,

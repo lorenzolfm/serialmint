@@ -6,10 +6,11 @@ pub(crate) const ID_BYTES: usize = 2;
 pub enum KeyId {
     Sensitive = 1,
     Regular = 2,
+    Totp = 3,
 }
 
 impl KeyId {
-    pub const ALL: [Self; 2] = [Self::Sensitive, Self::Regular];
+    pub const ALL: [Self; 3] = [Self::Sensitive, Self::Regular, Self::Totp];
 
     #[must_use]
     pub const fn to_bytes(self) -> [u8; ID_BYTES] {
@@ -46,6 +47,8 @@ pub enum Sensitive {}
 
 pub enum Regular {}
 
+pub enum Totp {}
+
 impl Class for Sensitive {
     const ID: KeyId = KeyId::Sensitive;
 }
@@ -54,11 +57,16 @@ impl Class for Regular {
     const ID: KeyId = KeyId::Regular;
 }
 
+impl Class for Totp {
+    const ID: KeyId = KeyId::Totp;
+}
+
 mod sealed {
     pub trait Sealed {}
 
     impl Sealed for crate::key::Sensitive {}
     impl Sealed for crate::key::Regular {}
+    impl Sealed for crate::key::Totp {}
 }
 
 pub struct Key(pub(crate) Box<zeroize::Zeroizing<[u8; KEY_BYTES]>>);
@@ -81,6 +89,7 @@ impl std::str::FromStr for Key {
 pub struct Keys {
     pub sensitive: Key,
     pub regular: Key,
+    pub totp: Key,
 }
 
 #[cfg(test)]

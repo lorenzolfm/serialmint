@@ -55,6 +55,8 @@ impl diesel::serialize::ToSql<crate::schema::sql_types::ClientAddress, diesel::p
 enum Kind {
     SignIn,
     ChangePassword,
+    ConfirmTotp,
+    RemoveTotp,
 }
 
 impl diesel::serialize::ToSql<crate::schema::sql_types::AdminAuthKind, diesel::pg::Pg> for Kind {
@@ -65,6 +67,8 @@ impl diesel::serialize::ToSql<crate::schema::sql_types::AdminAuthKind, diesel::p
         let label = match self {
             Self::SignIn => "sign_in",
             Self::ChangePassword => "change_password",
+            Self::ConfirmTotp => "confirm_totp",
+            Self::RemoveTotp => "remove_totp",
         };
         out.write_all(label.as_bytes())?;
         Ok(diesel::serialize::IsNull::No)
@@ -73,8 +77,10 @@ impl diesel::serialize::ToSql<crate::schema::sql_types::AdminAuthKind, diesel::p
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, diesel::expression::AsExpression)]
 #[diesel(sql_type = crate::schema::sql_types::AdminAuthMethod)]
-enum Method {
+pub enum Method {
     Password,
+    PasswordAndTotp,
+    PasswordAndRecoveryCode,
 }
 
 impl diesel::serialize::ToSql<crate::schema::sql_types::AdminAuthMethod, diesel::pg::Pg>
@@ -86,6 +92,8 @@ impl diesel::serialize::ToSql<crate::schema::sql_types::AdminAuthMethod, diesel:
     ) -> diesel::serialize::Result {
         let label = match self {
             Self::Password => "password",
+            Self::PasswordAndTotp => "password_and_totp",
+            Self::PasswordAndRecoveryCode => "password_and_recovery_code",
         };
         out.write_all(label.as_bytes())?;
         Ok(diesel::serialize::IsNull::No)
@@ -93,24 +101,72 @@ impl diesel::serialize::ToSql<crate::schema::sql_types::AdminAuthMethod, diesel:
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Passed {
+    NotAsked,
+    Matched(crate::queries::admin_user_totps::Spend),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SignIn {
-    Succeeded,
+    Succeeded(Passed),
     WrongPassword,
+    WrongSecondFactor,
+    MissingSecondFactor,
     LockedOut,
     Deactivated,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PasswordChange {
-    Succeeded,
-    WrongPassword,
-    LockedOut,
+impl SignIn {
+    const fn stored(self) -> StoredOutcome {
+        match self {
+            Self::Succeeded(_) => StoredOutcome::Succeeded,
+            Self::WrongPassword => StoredOutcome::WrongPassword,
+            Self::WrongSecondFactor => StoredOutcome::WrongSecondFactor,
+            Self::MissingSecondFactor => StoredOutcome::MissingSecondFactor,
+            Self::LockedOut => StoredOutcome::LockedOut,
+            Self::Deactivated => StoredOutcome::Deactivated,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Attempt {
-    SignIn(SignIn),
-    ChangePassword(PasswordChange),
+pub enum FreshSignIn {
+    Succeeded(Passed),
+    WrongPassword,
+    WrongSecondFactor,
+    MissingSecondFactor,
+    LockedOut,
+}
+
+impl FreshSignIn {
+    const fn stored(self) -> StoredOutcome {
+        match self {
+            Self::Succeeded(_) => StoredOutcome::Succeeded,
+            Self::WrongPassword => StoredOutcome::WrongPassword,
+            Self::WrongSecondFactor => StoredOutcome::WrongSecondFactor,
+            Self::MissingSecondFactor => StoredOutcome::MissingSecondFactor,
+            Self::LockedOut => StoredOutcome::LockedOut,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Confirmation {
+    Succeeded(totp::Step),
+    WrongPassword,
+    WrongCode,
+    LockedOut,
+}
+
+impl Confirmation {
+    const fn stored(self) -> StoredOutcome {
+        match self {
+            Self::Succeeded(_) => StoredOutcome::Succeeded,
+            Self::WrongPassword => StoredOutcome::WrongPassword,
+            Self::WrongCode => StoredOutcome::WrongSecondFactor,
+            Self::LockedOut => StoredOutcome::LockedOut,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, diesel::expression::AsExpression)]
@@ -118,27 +174,93 @@ pub enum Attempt {
 enum StoredOutcome {
     Succeeded,
     WrongPassword,
+    WrongSecondFactor,
+    MissingSecondFactor,
     LockedOut,
     Deactivated,
     NoAdmin,
 }
 
-impl Attempt {
-    const fn stored(self) -> (Kind, StoredOutcome) {
-        match self {
-            Self::SignIn(SignIn::Succeeded) => (Kind::SignIn, StoredOutcome::Succeeded),
-            Self::SignIn(SignIn::WrongPassword) => (Kind::SignIn, StoredOutcome::WrongPassword),
-            Self::SignIn(SignIn::LockedOut) => (Kind::SignIn, StoredOutcome::LockedOut),
-            Self::SignIn(SignIn::Deactivated) => (Kind::SignIn, StoredOutcome::Deactivated),
-            Self::ChangePassword(PasswordChange::Succeeded) => {
-                (Kind::ChangePassword, StoredOutcome::Succeeded)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Attempt<Outcome> {
+    kind: Kind,
+    method: Method,
+    stored: StoredOutcome,
+    outcome: Outcome,
+}
+
+impl<Outcome: Copy> Attempt<Outcome> {
+    #[must_use]
+    pub const fn outcome(&self) -> Outcome {
+        self.outcome
+    }
+}
+
+impl Attempt<SignIn> {
+    #[must_use]
+    pub const fn sign_in(gate: Gate, password: PasswordCheck, second: SecondFactor) -> Self {
+        let outcome = match gate {
+            Gate::Deactivated => SignIn::Deactivated,
+            Gate::Active(gate) => match fresh_sign_in(gate, password, second) {
+                FreshSignIn::Succeeded(passed) => SignIn::Succeeded(passed),
+                FreshSignIn::WrongPassword => SignIn::WrongPassword,
+                FreshSignIn::WrongSecondFactor => SignIn::WrongSecondFactor,
+                FreshSignIn::MissingSecondFactor => SignIn::MissingSecondFactor,
+                FreshSignIn::LockedOut => SignIn::LockedOut,
             },
-            Self::ChangePassword(PasswordChange::WrongPassword) => {
-                (Kind::ChangePassword, StoredOutcome::WrongPassword)
-            },
-            Self::ChangePassword(PasswordChange::LockedOut) => {
-                (Kind::ChangePassword, StoredOutcome::LockedOut)
-            },
+        };
+        Self { kind: Kind::SignIn, method: second.method(), stored: outcome.stored(), outcome }
+    }
+}
+
+impl Attempt<FreshSignIn> {
+    #[must_use]
+    pub const fn change_password(
+        gate: ActiveGate,
+        password: PasswordCheck,
+        second: SecondFactor,
+    ) -> Self {
+        Self::fresh(Kind::ChangePassword, gate, password, second)
+    }
+
+    #[must_use]
+    pub const fn remove_totp(
+        gate: ActiveGate,
+        password: PasswordCheck,
+        second: SecondFactor,
+    ) -> Self {
+        Self::fresh(Kind::RemoveTotp, gate, password, second)
+    }
+
+    const fn fresh(
+        kind: Kind,
+        gate: ActiveGate,
+        password: PasswordCheck,
+        second: SecondFactor,
+    ) -> Self {
+        let outcome = fresh_sign_in(gate, password, second);
+        Self { kind, method: second.method(), stored: outcome.stored(), outcome }
+    }
+}
+
+impl Attempt<Confirmation> {
+    #[must_use]
+    pub const fn confirm_totp(
+        gate: ActiveGate,
+        password: PasswordCheck,
+        matched: Option<totp::Step>,
+    ) -> Self {
+        let outcome = match (gate, password, matched) {
+            (ActiveGate::LockedOut, _, _) => Confirmation::LockedOut,
+            (ActiveGate::Open, PasswordCheck::Wrong, _) => Confirmation::WrongPassword,
+            (ActiveGate::Open, PasswordCheck::Matches, Some(step)) => Confirmation::Succeeded(step),
+            (ActiveGate::Open, PasswordCheck::Matches, None) => Confirmation::WrongCode,
+        };
+        Self {
+            kind: Kind::ConfirmTotp,
+            method: Method::PasswordAndTotp,
+            stored: outcome.stored(),
+            outcome,
         }
     }
 }
@@ -153,6 +275,8 @@ impl diesel::serialize::ToSql<crate::schema::sql_types::AdminAuthOutcome, diesel
         let label = match self {
             Self::Succeeded => "succeeded",
             Self::WrongPassword => "wrong_password",
+            Self::WrongSecondFactor => "wrong_second_factor",
+            Self::MissingSecondFactor => "missing_second_factor",
             Self::LockedOut => "locked_out",
             Self::Deactivated => "deactivated",
             Self::NoAdmin => "no_admin",
@@ -176,20 +300,27 @@ pub async fn locked_until(
     diesel::select(admin_users_locked_until(admin_user_id)).load_one(connection).await
 }
 
-type AdminAndLockout = (Option<crate::queries::admin_users::Admin>, Option<time::OffsetDateTime>);
+pub struct ForSignIn {
+    pub admin: Option<crate::queries::admin_users::Admin>,
+    pub locked_until: Option<time::OffsetDateTime>,
+    pub totp: Option<crate::queries::admin_user_totps::Totp>,
+}
 
 pub async fn find_for_sign_in(
     connection: &mut crate::ReadConnection<'_>,
     email_blind_index: &crate::queries::admin_users::EmailBlindIndex,
-) -> Result<AdminAndLockout, crate::Error> {
+) -> Result<ForSignIn, crate::Error> {
     let admin =
         crate::queries::admin_users::find_by_email_blind_index(connection, email_blind_index)
             .await?;
-    let locked_until = locked_until(connection, admin.as_ref().map(|admin| admin.id)).await?;
+    let id = admin.as_ref().map(|admin| admin.id);
+    let locked_until = locked_until(connection, id).await?;
+    let totp = crate::queries::admin_user_totps::find_on(connection, id).await?;
     if admin.is_none() {
         assert_eq!(locked_until, None, "an email of no admin is locked out of nothing");
+        assert!(totp.is_none(), "an email of no admin has no TOTP");
     }
-    Ok((admin, locked_until))
+    Ok(ForSignIn { admin, locked_until, totp })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -228,29 +359,96 @@ pub fn gate(
     Gate::Active(active_gate(locked_until, now))
 }
 
-#[must_use]
-pub const fn sign_in(gate: Gate, verified: &password::Verified) -> SignIn {
-    match (gate, verified) {
-        (Gate::Deactivated, _) => SignIn::Deactivated,
-        (Gate::Active(ActiveGate::LockedOut), _) => SignIn::LockedOut,
-        (Gate::Active(ActiveGate::Open), password::Verified::Matches { .. }) => SignIn::Succeeded,
-        (Gate::Active(ActiveGate::Open), password::Verified::Wrong) => SignIn::WrongPassword,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Given {
+    Totp,
+    RecoveryCode,
+}
+
+impl Given {
+    #[must_use]
+    pub const fn method(self) -> Method {
+        match self {
+            Self::Totp => Method::PasswordAndTotp,
+            Self::RecoveryCode => Method::PasswordAndRecoveryCode,
+        }
     }
 }
 
-pub async fn record(
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SecondFactor {
+    NotAsked,
+    Missing,
+    Wrong(Given),
+    Matched(crate::queries::admin_user_totps::Spend),
+}
+
+impl SecondFactor {
+    const fn method(self) -> Method {
+        match self {
+            Self::NotAsked | Self::Missing => Method::Password,
+            Self::Wrong(given) => given.method(),
+            Self::Matched(crate::queries::admin_user_totps::Spend::Step(..)) => {
+                Method::PasswordAndTotp
+            },
+            Self::Matched(crate::queries::admin_user_totps::Spend::RecoveryCode(..)) => {
+                Method::PasswordAndRecoveryCode
+            },
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PasswordCheck {
+    Matches,
+    Wrong,
+}
+
+impl From<&password::Verified> for PasswordCheck {
+    fn from(verified: &password::Verified) -> Self {
+        match verified {
+            password::Verified::Matches { .. } => Self::Matches,
+            password::Verified::Wrong => Self::Wrong,
+        }
+    }
+}
+
+const fn fresh_sign_in(
+    gate: ActiveGate,
+    password: PasswordCheck,
+    second: SecondFactor,
+) -> FreshSignIn {
+    match (gate, password, second) {
+        (ActiveGate::LockedOut, _, _) => FreshSignIn::LockedOut,
+        (ActiveGate::Open, PasswordCheck::Wrong, _) => FreshSignIn::WrongPassword,
+        (ActiveGate::Open, PasswordCheck::Matches, SecondFactor::NotAsked) => {
+            FreshSignIn::Succeeded(Passed::NotAsked)
+        },
+        (ActiveGate::Open, PasswordCheck::Matches, SecondFactor::Matched(spend)) => {
+            FreshSignIn::Succeeded(Passed::Matched(spend))
+        },
+        (ActiveGate::Open, PasswordCheck::Matches, SecondFactor::Missing) => {
+            FreshSignIn::MissingSecondFactor
+        },
+        (ActiveGate::Open, PasswordCheck::Matches, SecondFactor::Wrong(_)) => {
+            FreshSignIn::WrongSecondFactor
+        },
+    }
+}
+
+pub async fn record<Outcome: Copy>(
     connection: &mut crate::WriteConnection<'_>,
     admin_user_id: crate::types::AdminUserId,
-    attempt: Attempt,
+    attempt: Attempt<Outcome>,
     client_address: ClientAddress,
 ) -> Result<crate::types::AdminAuthAttemptId, crate::Error> {
-    let (kind, outcome) = attempt.stored();
+    let Attempt { kind, method, stored: outcome, .. } = attempt;
     let now = connection.now();
     diesel::insert_into(crate::schema::admin_user_auth_attempts::table)
         .values((
             crate::schema::admin_user_auth_attempts::admin_user_id.eq(admin_user_id),
             crate::schema::admin_user_auth_attempts::kind.eq(kind),
-            crate::schema::admin_user_auth_attempts::method.eq(Method::Password),
+            crate::schema::admin_user_auth_attempts::method.eq(method),
             crate::schema::admin_user_auth_attempts::outcome.eq(outcome),
             crate::schema::admin_user_auth_attempts::client_address.eq(client_address),
             crate::schema::admin_user_auth_attempts::at.eq(now),
@@ -263,6 +461,7 @@ pub async fn record(
 pub async fn record_of_no_admin(
     connection: &mut crate::WriteConnection<'_>,
     email_blind_index: &crate::queries::admin_users::EmailBlindIndex,
+    method: Method,
     client_address: ClientAddress,
 ) -> Result<(), crate::Error> {
     let now = connection.now();
@@ -271,7 +470,7 @@ pub async fn record_of_no_admin(
             crate::schema::admin_user_auth_attempts::email_blind_index
                 .eq(crate::types::BlindIndex::from(email_blind_index)),
             crate::schema::admin_user_auth_attempts::kind.eq(Kind::SignIn),
-            crate::schema::admin_user_auth_attempts::method.eq(Method::Password),
+            crate::schema::admin_user_auth_attempts::method.eq(method),
             crate::schema::admin_user_auth_attempts::outcome.eq(StoredOutcome::NoAdmin),
             crate::schema::admin_user_auth_attempts::client_address.eq(client_address),
             crate::schema::admin_user_auth_attempts::at.eq(now),

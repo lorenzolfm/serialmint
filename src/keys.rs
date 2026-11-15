@@ -55,8 +55,11 @@ async fn checked(
     cipher: &(impl seal::Seal + seal::Open),
     indexes: &blind_index::Indexes,
 ) -> Result<Checked, KeyCheckError> {
-    let (sensitive, regular): (seal::Ciphertext<seal::Sensitive>, seal::Ciphertext<seal::Regular>) =
-        cipher.seal(&(VALUE, VALUE)).map_err(KeyCheckError::Seal)?;
+    let (sensitive, regular, totp): (
+        seal::Ciphertext<seal::Sensitive>,
+        seal::Ciphertext<seal::Regular>,
+        seal::Ciphertext<seal::Totp>,
+    ) = cipher.seal(&(VALUE, VALUE, VALUE)).map_err(KeyCheckError::Seal)?;
     let tag = blind_index::KeyCheckBlindIndex::generate(indexes);
     let ours = database::types::BlindIndex::from(&tag);
     let recorded = database.write(async move |connection| {
@@ -66,7 +69,8 @@ async fn checked(
             return Ok(recorded);
         }
 
-        database::queries::key_checks::create(connection, &sensitive, &regular, &tag).await?;
+        database::queries::key_checks::create(connection, &sensitive, &regular, &totp, &tag)
+            .await?;
 
         Ok(None)
     });
@@ -75,6 +79,7 @@ async fn checked(
     };
     opens(cipher, &recorded.sensitive)?;
     opens(cipher, &recorded.regular)?;
+    opens(cipher, &recorded.totp)?;
     if recorded.blind_index != ours {
         return Err(KeyCheckError::OtherBlindIndexKey);
     }
@@ -117,9 +122,17 @@ mod tests {
         let zeros = || key("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=");
         let sensitive = "U1NTU1NTU1NTU1NTU1NTU1NTU1NTU1NTU1NTU1NTU1M=";
         let regular = "UlJSUlJSUlJSUlJSUlJSUlJSUlJSUlJSUlJSUlJSUlI=";
+        let totp = "VFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFQ=";
         let keys = match id {
-            seal::KeyId::Sensitive => seal::Keys { sensitive: zeros(), regular: key(regular) },
-            seal::KeyId::Regular => seal::Keys { sensitive: key(sensitive), regular: zeros() },
+            seal::KeyId::Sensitive => {
+                seal::Keys { sensitive: zeros(), regular: key(regular), totp: key(totp) }
+            },
+            seal::KeyId::Regular => {
+                seal::Keys { sensitive: key(sensitive), regular: zeros(), totp: key(totp) }
+            },
+            seal::KeyId::Totp => {
+                seal::Keys { sensitive: key(sensitive), regular: key(regular), totp: zeros() }
+            },
         };
         seal::Cipher::new(keys).unwrap()
     }
@@ -152,6 +165,7 @@ mod tests {
         for (id, setting) in [
             (seal::KeyId::Sensitive, "CIPHER_KEY_SENSITIVE"),
             (seal::KeyId::Regular, "CIPHER_KEY_REGULAR"),
+            (seal::KeyId::Totp, "CIPHER_KEY_TOTP"),
         ] {
             let error = crate::keys::check(&database, &cipher_with_another(id), &indexes)
                 .await

@@ -6,11 +6,18 @@ service AdminService {
   rpc SignOut(SignOutRequest) returns (SignOutResponse);
   rpc ChangePassword(ChangePasswordRequest) returns (ChangePasswordResponse);
   rpc WhoAmI(WhoAmIRequest) returns (WhoAmIResponse);
+  rpc EnrolTotp(EnrolTotpRequest) returns (EnrolTotpResponse);
+  rpc ConfirmTotp(ConfirmTotpRequest) returns (ConfirmTotpResponse);
+  rpc RemoveTotp(RemoveTotpRequest) returns (RemoveTotpResponse);
 }
 
 message SignInRequest {
   string email = 1;
   string password = 2;
+  oneof second_factor {
+    string totp_code = 3;
+    string recovery_code = 4;
+  }
 }
 
 message SignInResponse {
@@ -25,6 +32,10 @@ message SignOutResponse {}
 message ChangePasswordRequest {
   string current_password = 1;
   string new_password = 2;
+  oneof second_factor {
+    string totp_code = 3;
+    string recovery_code = 4;
+  }
 }
 
 message ChangePasswordResponse {}
@@ -34,3 +45,28 @@ message WhoAmIRequest {}
 message WhoAmIResponse {
   string public_id = 1;
 }
+
+message EnrolTotpRequest {}
+
+message EnrolTotpResponse {
+  string otpauth_uri = 1;
+}
+
+message ConfirmTotpRequest {
+  string password = 1;
+  string totp_code = 2;
+}
+
+message ConfirmTotpResponse {
+  repeated string recovery_codes = 1;
+}
+
+message RemoveTotpRequest {
+  string password = 1;
+  oneof second_factor {
+    string totp_code = 2;
+    string recovery_code = 3;
+  }
+}
+
+message RemoveTotpResponse {}

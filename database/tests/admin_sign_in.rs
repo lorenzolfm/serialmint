@@ -90,10 +90,11 @@ impl Setup {
     async fn attempt(
         &self,
         id: database::types::AdminUserId,
-        outcome: database::queries::admin_user_auth_attempts::SignIn,
+        attempt: database::queries::admin_user_auth_attempts::Attempt<
+            database::queries::admin_user_auth_attempts::SignIn,
+        >,
     ) -> Result<Option<time::OffsetDateTime>, database::Error> {
         let recorded = self.database.write(async move |connection| {
-            let attempt = database::queries::admin_user_auth_attempts::Attempt::SignIn(outcome);
             database::queries::admin_user_auth_attempts::record(
                 connection,
                 id,
@@ -110,7 +111,11 @@ impl Setup {
         &self,
         id: database::types::AdminUserId,
     ) -> Result<Option<time::OffsetDateTime>, database::Error> {
-        self.attempt(id, database::queries::admin_user_auth_attempts::SignIn::WrongPassword).await
+        self.attempt(
+            id,
+            signed_in(open(), database::queries::admin_user_auth_attempts::PasswordCheck::Wrong),
+        )
+        .await
     }
 
     async fn locked_until(
@@ -144,8 +149,9 @@ impl Setup {
         let digest = digest(token);
         self.database
             .write(async move |connection| {
-                let succeeded = database::queries::admin_user_auth_attempts::Attempt::SignIn(
-                    database::queries::admin_user_auth_attempts::SignIn::Succeeded,
+                let succeeded = signed_in(
+                    open(),
+                    database::queries::admin_user_auth_attempts::PasswordCheck::Matches,
                 );
                 let attempt = database::queries::admin_user_auth_attempts::record(
                     connection,
@@ -228,6 +234,25 @@ fn tag(email: &str) -> database::queries::admin_users::EmailBlindIndex {
 fn digest(token: u8) -> database::queries::admin_sessions::TokenDigest {
     database::queries::admin_sessions::TokenDigest::of(
         &[token; database::queries::admin_sessions::TOKEN_BYTES],
+    )
+}
+
+const fn open() -> database::queries::admin_user_auth_attempts::Gate {
+    database::queries::admin_user_auth_attempts::Gate::Active(
+        database::queries::admin_user_auth_attempts::ActiveGate::Open,
+    )
+}
+
+const fn signed_in(
+    gate: database::queries::admin_user_auth_attempts::Gate,
+    password: database::queries::admin_user_auth_attempts::PasswordCheck,
+) -> database::queries::admin_user_auth_attempts::Attempt<
+    database::queries::admin_user_auth_attempts::SignIn,
+> {
+    database::queries::admin_user_auth_attempts::Attempt::sign_in(
+        gate,
+        password,
+        database::queries::admin_user_auth_attempts::SecondFactor::NotAsked,
     )
 }
 
@@ -315,7 +340,12 @@ async fn an_attempt_during_a_lockout_is_recorded_and_isn_t_counted() {
     for _ in 1..=5 {
         setup.fail(id).await.unwrap();
     }
-    let locked = database::queries::admin_user_auth_attempts::SignIn::LockedOut;
+    let locked = signed_in(
+        database::queries::admin_user_auth_attempts::Gate::Active(
+            database::queries::admin_user_auth_attempts::ActiveGate::LockedOut,
+        ),
+        database::queries::admin_user_auth_attempts::PasswordCheck::Matches,
+    );
 
     let locked_until = setup.attempt(id, locked).await.unwrap();
 
@@ -360,7 +390,10 @@ async fn an_email_of_no_admin_has_its_attempts_recorded_by_its_tag_and_counted_f
     for _ in 1..=6 {
         let recorded = setup.database.write(async |connection| {
             database::queries::admin_user_auth_attempts::record_of_no_admin(
-                connection, &unknown, mapped,
+                connection,
+                &unknown,
+                database::queries::admin_user_auth_attempts::Method::Password,
+                mapped,
             )
             .await
         });
@@ -370,9 +403,10 @@ async fn an_email_of_no_admin_has_its_attempts_recorded_by_its_tag_and_counted_f
     let found = setup.database.read(async |connection| {
         database::queries::admin_user_auth_attempts::find_for_sign_in(connection, &unknown).await
     });
-    let (admin, locked_until) = found.await.unwrap();
-    assert!(admin.is_none());
-    assert_eq!(locked_until, None);
+    let found = found.await.unwrap();
+    assert!(found.admin.is_none());
+    assert_eq!(found.locked_until, None);
+    assert!(found.totp.is_none());
     assert!(!setup.locked(id).await.unwrap());
     let rows = "SELECT admin_user_id IS NULL, email_blind_index::bytea, kind::text, \
                   method::text, outcome::text, client_address::text, \
@@ -397,8 +431,10 @@ async fn an_admin_s_attempt_stores_its_kind_and_an_ipv6_address_whole() {
         database::queries::admin_user_auth_attempts::ClientAddress::from(std::net::IpAddr::V6(v6));
 
     let recorded = setup.database.write(async |connection| {
-        let wrong = database::queries::admin_user_auth_attempts::Attempt::ChangePassword(
-            database::queries::admin_user_auth_attempts::PasswordChange::WrongPassword,
+        let wrong = database::queries::admin_user_auth_attempts::Attempt::change_password(
+            database::queries::admin_user_auth_attempts::ActiveGate::Open,
+            database::queries::admin_user_auth_attempts::PasswordCheck::Wrong,
+            database::queries::admin_user_auth_attempts::SecondFactor::NotAsked,
         );
         database::queries::admin_user_auth_attempts::record(connection, id, wrong, v6).await
     });
@@ -423,8 +459,11 @@ async fn a_deactivated_admin_s_sign_in_is_recorded_as_deactivated() {
     });
     deactivated.await.unwrap();
 
-    let outcome = database::queries::admin_user_auth_attempts::SignIn::Deactivated;
-    let locked_until = setup.attempt(id, outcome).await.unwrap();
+    let attempt = signed_in(
+        database::queries::admin_user_auth_attempts::Gate::Deactivated,
+        database::queries::admin_user_auth_attempts::PasswordCheck::Matches,
+    );
+    let locked_until = setup.attempt(id, attempt).await.unwrap();
 
     assert_eq!(locked_until, None);
     let outcomes = "SELECT kind::text, outcome::text FROM admin_user_auth_attempts";
@@ -448,56 +487,14 @@ async fn a_sign_in_finds_the_admin_and_its_lockout_or_neither() {
         found.await.unwrap()
     };
 
-    let (admin, locked_until) = find("Admin@Example.com").await;
-    assert_eq!(admin.map(|admin| admin.id), Some(id));
-    assert_eq!(locked_until, Some(start() + std::time::Duration::from_mins(1)));
-    let (admin, locked_until) = find("other@example.com").await;
-    assert!(admin.is_none());
-    assert_eq!(locked_until, None);
-}
-
-#[tokio::test]
-async fn an_outcome_is_deactivated_then_locked_out_then_what_the_password_check_found() {
-    let setup = setup().await.unwrap();
-    let mut admin = setup.admin("admin@example.com").await.unwrap();
-    for _ in 1..=5 {
-        setup.fail(admin.id).await.unwrap();
-    }
-    let locked = setup.locked_until(admin.id).await.unwrap();
-    assert!(locked.is_some());
-    let none = None;
-    let right = password::Verified::Matches { rehash: false };
-    let wrong = password::Verified::Wrong;
-    let outcome = async |admin: &database::queries::admin_users::Admin, locked_until, verified| {
-        let decided = setup.database.read(async |connection| {
-            let now = connection.now();
-            let gate = database::queries::admin_user_auth_attempts::gate(admin, locked_until, now);
-            Ok(database::queries::admin_user_auth_attempts::sign_in(gate, verified))
-        });
-        decided.await.unwrap()
-    };
-
-    assert_eq!(
-        outcome(&admin, none, &right).await,
-        database::queries::admin_user_auth_attempts::SignIn::Succeeded
-    );
-    assert_eq!(
-        outcome(&admin, none, &wrong).await,
-        database::queries::admin_user_auth_attempts::SignIn::WrongPassword
-    );
-    for verified in [&right, &wrong] {
-        assert_eq!(
-            outcome(&admin, locked, verified).await,
-            database::queries::admin_user_auth_attempts::SignIn::LockedOut
-        );
-    }
-    admin.deactivated_at = Some(start());
-    for (locked_until, verified) in [(none, &right), (locked, &right), (none, &wrong)] {
-        assert_eq!(
-            outcome(&admin, locked_until, verified).await,
-            database::queries::admin_user_auth_attempts::SignIn::Deactivated
-        );
-    }
+    let found = find("Admin@Example.com").await;
+    assert_eq!(found.admin.map(|admin| admin.id), Some(id));
+    assert_eq!(found.locked_until, Some(start() + std::time::Duration::from_mins(1)));
+    assert!(found.totp.is_none());
+    let found = find("other@example.com").await;
+    assert!(found.admin.is_none());
+    assert_eq!(found.locked_until, None);
+    assert!(found.totp.is_none());
 }
 
 #[tokio::test]
@@ -530,8 +527,10 @@ async fn a_chosen_password_stores_its_hash_at_the_transaction_s_time() {
     let id = admin.id;
     let stored = hash.as_str().to_owned();
     let changed = setup.database.write(async move |connection| {
-        let succeeded = database::queries::admin_user_auth_attempts::Attempt::ChangePassword(
-            database::queries::admin_user_auth_attempts::PasswordChange::Succeeded,
+        let succeeded = database::queries::admin_user_auth_attempts::Attempt::change_password(
+            database::queries::admin_user_auth_attempts::ActiveGate::Open,
+            database::queries::admin_user_auth_attempts::PasswordCheck::Matches,
+            database::queries::admin_user_auth_attempts::SecondFactor::NotAsked,
         );
         database::queries::admin_user_auth_attempts::record(
             connection,

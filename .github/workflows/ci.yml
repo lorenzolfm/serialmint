@@ -187,6 +187,7 @@ jobs:
           database_url=$(nix run --no-update-lock-file .#dev -- database-url image)
           sensitive=$(openssl rand -base64 32)
           regular=$(openssl rand -base64 32)
+          totp=$(openssl rand -base64 32)
           blind_index_key=$(openssl rand -base64 64)
           blind_index_key=${blind_index_key//$'\n'/}
           container=$(docker run --detach --read-only --network host \
@@ -196,6 +197,7 @@ jobs:
             --env DATABASE_URL="$database_url" \
             --env CIPHER_KEY_SENSITIVE="$sensitive" \
             --env CIPHER_KEY_REGULAR="$regular" \
+            --env CIPHER_KEY_TOTP="$totp" \
             --env BLIND_INDEX_KEY="$blind_index_key" \
             "$image")
           timeout 10 docker wait "$container" || true

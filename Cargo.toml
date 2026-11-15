@@ -27,6 +27,7 @@ tonic-reflection = { workspace = true }
 prost-types = { workspace = true }
 time = { workspace = true, features = ["formatting"] }
 telemetry = { workspace = true }
+totp = { workspace = true }
 tracing = { workspace = true }
 uuid = { workspace = true, features = ["serde"] }
 zeroize = { workspace = true }
@@ -46,6 +47,7 @@ tokio = { workspace = true, features = ["io-util", "process", "test-util", "time
 tokio-postgres = { workspace = true }
 tokio-stream = { workspace = true }
 tonic = { workspace = true, features = ["channel"] }
+totp = { workspace = true, features = ["testing"] }
 tower = { workspace = true, features = ["util"] }
 
 [build-dependencies]
@@ -55,7 +57,7 @@ tonic-prost-build = { workspace = true }
 workspace = true
 
 [workspace]
-members = ["blind_index", "database", "keytext", "password", "seal", "stop", "telemetry"]
+members = ["blind_index", "database", "keytext", "password", "seal", "stop", "telemetry", "totp"]
 
 [workspace.dependencies]
 aes-gcm = { version = "0.11.1", features = [
@@ -132,10 +134,12 @@ proptest = { version = "1.12.0", features = ["std"], default-features = false }
 seal = { path = "seal" }
 serde = { version = "1.0.229", features = ["derive", "std"], default-features = false }
 serde_json = { version = "1.0.154", features = ["std"], default-features = false }
+sha1 = { version = "0.11.0", features = ["zeroize"], default-features = false }
 sha2 = { version = "0.11.1", features = ["zeroize"], default-features = false }
 stop = { path = "stop" }
 telemetry = { path = "telemetry" }
 time = { version = "0.3.55", features = ["std"], default-features = false }
+totp = { path = "totp" }
 tokio = { version = "1.54.1", features = [
   "macros",
   "net",

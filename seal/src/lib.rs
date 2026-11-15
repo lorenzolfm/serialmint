@@ -10,7 +10,7 @@ pub mod testing;
 
 pub use self::{
     each::{Opens, Seals},
-    key::{Class, Key, KeyError, KeyId, Keys, Regular, Sensitive},
+    key::{Class, Key, KeyError, KeyId, Keys, Regular, Sensitive, Totp},
 };
 
 const NONCE_BYTES: usize = 12;
@@ -147,6 +147,7 @@ impl std::error::Error for SameKeys {}
 pub struct Cipher {
     sensitive: Box<aes_gcm::Aes256Gcm>,
     regular: Box<aes_gcm::Aes256Gcm>,
+    totp: Box<aes_gcm::Aes256Gcm>,
 }
 
 impl zeroize::ZeroizeOnDrop for Cipher {}
@@ -154,17 +155,21 @@ impl zeroize::ZeroizeOnDrop for Cipher {}
 const _: fn(&Cipher) = |cipher| {
     wipes(&*cipher.sensitive);
     wipes(&*cipher.regular);
+    wipes(&*cipher.totp);
 };
-const _: () = assert!(size_of::<Cipher>() == 2 * size_of::<usize>());
-const _: () = assert!(size_of::<crate::key::Keys>() == 2 * size_of::<usize>());
+const _: () = assert!(size_of::<Cipher>() == 3 * size_of::<usize>());
+const _: () = assert!(size_of::<crate::key::Keys>() == 3 * size_of::<usize>());
 
 const fn wipes<T: zeroize::ZeroizeOnDrop>(_: &T) {}
 
 impl Cipher {
     pub fn new(keys: crate::key::Keys) -> Result<Self, SameKeys> {
-        let crate::key::Keys { sensitive, regular } = keys;
-        let each: [(crate::key::KeyId, &crate::key::Key); crate::key::KeyId::ALL.len()] =
-            [(crate::key::KeyId::Sensitive, &sensitive), (crate::key::KeyId::Regular, &regular)];
+        let crate::key::Keys { sensitive, regular, totp } = keys;
+        let each: [(crate::key::KeyId, &crate::key::Key); crate::key::KeyId::ALL.len()] = [
+            (crate::key::KeyId::Sensitive, &sensitive),
+            (crate::key::KeyId::Regular, &regular),
+            (crate::key::KeyId::Totp, &totp),
+        ];
         for (index, &(first, key)) in each.iter().enumerate() {
             for &(second, other) in &each[index + 1..] {
                 if key.0 == other.0 {
@@ -174,13 +179,14 @@ impl Cipher {
         }
 
         let aead = |key: &crate::key::Key| Box::new(aes_gcm::Aes256Gcm::new((&**key.0).into()));
-        Ok(Self { sensitive: aead(&sensitive), regular: aead(&regular) })
+        Ok(Self { sensitive: aead(&sensitive), regular: aead(&regular), totp: aead(&totp) })
     }
 
     const fn aead(&self, id: crate::key::KeyId) -> &aes_gcm::Aes256Gcm {
         match id {
             crate::key::KeyId::Sensitive => &self.sensitive,
             crate::key::KeyId::Regular => &self.regular,
+            crate::key::KeyId::Totp => &self.totp,
         }
     }
 

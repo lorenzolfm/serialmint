@@ -53,6 +53,7 @@ const SENSITIVE: (&str, &str) =
     ("CIPHER_KEY_SENSITIVE", "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=");
 const REGULAR: (&str, &str) =
     ("CIPHER_KEY_REGULAR", "HxwdHB0bGhkYFxYVFBMSERAPDg0MCwoJCAcGBQQDAgE=");
+const TOTP: (&str, &str) = ("CIPHER_KEY_TOTP", "VFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFQ=");
 const BLIND_INDEX: (&str, &str) = (
     "BLIND_INDEX_KEY",
     "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8gISIjJCUmJygpKissLS4vMDEyMzQ1Njc4OTo7PD0+Pw==",
@@ -88,6 +89,7 @@ async fn serves_on_each_socket_until_sigterm() {
             ("DATABASE_URL", test_database.url()),
             SENSITIVE,
             REGULAR,
+            TOTP,
             BLIND_INDEX,
             LOG,
             VERSION,
@@ -402,7 +404,7 @@ fn sockets() -> String {
 }
 
 fn others() -> String {
-    [SENSITIVE, REGULAR, BLIND_INDEX, LOG, VERSION, DRAIN, MIGRATE_WAIT]
+    [SENSITIVE, REGULAR, TOTP, BLIND_INDEX, LOG, VERSION, DRAIN, MIGRATE_WAIT]
         .map(|(key, value)| format!("{key}={value}\n"))
         .concat()
 }
@@ -500,6 +502,7 @@ async fn a_socket_that_cant_be_bound_stops_the_boot_and_is_logged() {
             ("DATABASE_URL", test_database.url()),
             SENSITIVE,
             REGULAR,
+            TOTP,
             BLIND_INDEX,
             LOG,
             VERSION,

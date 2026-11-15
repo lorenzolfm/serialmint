@@ -11,6 +11,7 @@ files:
   - seal/**
   - blind_index/**
   - keytext/**
+  - totp/**
   - src/keys.rs
 rule:
   kind: call_expression

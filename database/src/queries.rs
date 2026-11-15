@@ -1,6 +1,7 @@
 pub mod admin_sessions;
 pub mod admin_user_auth_attempts;
 pub mod admin_user_passwords;
+pub mod admin_user_totps;
 pub mod admin_users;
 pub mod cron_runs;
 pub mod key_checks;

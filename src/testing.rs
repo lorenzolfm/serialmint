@@ -32,6 +32,7 @@ impl Served {
         let indexes = std::sync::Arc::new(blind_index::testing::indexes());
         let admin = crate::grpc::admin::AdminState {
             database: database.clone(),
+            cipher: std::sync::Arc::clone(&cipher),
             indexes: std::sync::Arc::clone(&indexes),
             hasher: std::sync::Arc::new(password::Hasher::new(std::num::NonZeroU8::MIN)),
             turns: std::sync::Arc::new(scaffold::features::admin_sessions::Turns::new(&database)),

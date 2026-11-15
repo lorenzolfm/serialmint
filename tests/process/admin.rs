@@ -3,7 +3,7 @@ use tokio::io::AsyncWriteExt as _;
 pub(crate) async fn run(
     name: &str,
     database_url: &str,
-    keys: [(&str, &str); 3],
+    keys: [(&str, &str); 4],
     stdin: &str,
 ) -> std::process::Output {
     run_command(name, "create", database_url, keys, stdin).await
@@ -13,11 +13,11 @@ async fn run_command(
     name: &str,
     command_name: &str,
     database_url: &str,
-    keys: [(&str, &str); 3],
+    keys: [(&str, &str); 4],
     stdin: &str,
 ) -> std::process::Output {
     let directory = crate::directory(name);
-    let [sensitive, regular, blind_index] = keys;
+    let [sensitive, regular, totp, blind_index] = keys;
     let mut command = crate::binary(
         &directory,
         &[
@@ -29,6 +29,7 @@ async fn run_command(
             ("DATABASE_URL", database_url),
             sensitive,
             regular,
+            totp,
             blind_index,
             crate::LOG,
             crate::VERSION,
@@ -48,7 +49,8 @@ async fn run_command(
     child.wait_with_output().await.unwrap()
 }
 
-pub(crate) const KEYS: [(&str, &str); 3] = [crate::SENSITIVE, crate::REGULAR, crate::BLIND_INDEX];
+pub(crate) const KEYS: [(&str, &str); 4] =
+    [crate::SENSITIVE, crate::REGULAR, crate::TOTP, crate::BLIND_INDEX];
 
 async fn client(database_url: &str) -> tokio_postgres::Client {
     let (client, connection) =
@@ -139,7 +141,7 @@ async fn admin_create_refuses_keys_other_than_the_databases() {
     assert!(first.status.success(), "{first:?}");
 
     let other = ("CIPHER_KEY_SENSITIVE", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=");
-    let keys = [other, crate::REGULAR, crate::BLIND_INDEX];
+    let keys = [other, crate::REGULAR, crate::TOTP, crate::BLIND_INDEX];
     let refused = run(name, test_database.url(), keys, "c@d\n").await;
 
     assert_eq!(refused.status.code(), Some(1));

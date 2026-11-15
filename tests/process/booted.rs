@@ -155,6 +155,7 @@ fn command(
         ("DATABASE_URL", database_url),
         crate::SENSITIVE,
         crate::REGULAR,
+        crate::TOTP,
         crate::BLIND_INDEX,
         ("SERVICE_VERSION", VERSION),
     ];

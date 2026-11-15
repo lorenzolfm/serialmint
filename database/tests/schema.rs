@@ -13,9 +13,10 @@ const FIXTURES: &str = "
     INSERT INTO cron_runs (key, interval_ms, slot, started_at, deadline) VALUES (
       'a-cron', 60000, '2026-11-08 12:00:00+00', '2026-11-08 12:00:01+00', '2026-11-08 12:01:01+00'
     );
-    INSERT INTO key_checks (id, created_at, sensitive, regular, blind_index) VALUES (
+    INSERT INTO key_checks (id, created_at, sensitive, regular, totp, blind_index) VALUES (
       TRUE, '2026-11-08 12:00:00+00', decode(rpad('0001', 62, '0'), 'hex'),
-      decode(rpad('0002', 62, '0'), 'hex'), decode(repeat('01', 32), 'hex')
+      decode(rpad('0002', 62, '0'), 'hex'), decode(rpad('0003', 62, '0'), 'hex'),
+      decode(repeat('01', 32), 'hex')
     );
     INSERT INTO outbox (
       address, payload, created_at, attempts, available_at, tries_max, pause_first_ms,
@@ -348,8 +349,8 @@ const REFUSALS: &[(&str, &str, tokio_postgres::error::SqlState)] = &[
     ),
     (
         "a second row of key checks",
-        "INSERT INTO key_checks (id, created_at, sensitive, regular, blind_index)
-         SELECT TRUE, created_at, sensitive, regular, blind_index FROM key_checks",
+        "INSERT INTO key_checks (id, created_at, sensitive, regular, totp, blind_index)
+         SELECT TRUE, created_at, sensitive, regular, totp, blind_index FROM key_checks",
         tokio_postgres::error::SqlState::UNIQUE_VIOLATION,
     ),
     (
@@ -365,6 +366,11 @@ const REFUSALS: &[(&str, &str, tokio_postgres::error::SqlState)] = &[
     (
         "a key check of Regular of another class",
         "UPDATE key_checks SET regular = sensitive",
+        tokio_postgres::error::SqlState::CHECK_VIOLATION,
+    ),
+    (
+        "a key check of Totp of another class",
+        "UPDATE key_checks SET totp = regular",
         tokio_postgres::error::SqlState::CHECK_VIOLATION,
     ),
     (
@@ -1090,6 +1096,7 @@ const NOT_NULL_COLUMNS: &[(&str, &str)] = &[
     ("key_checks", "created_at"),
     ("key_checks", "sensitive"),
     ("key_checks", "regular"),
+    ("key_checks", "totp"),
     ("key_checks", "blind_index"),
     ("outbox", "address"),
     ("outbox", "payload"),

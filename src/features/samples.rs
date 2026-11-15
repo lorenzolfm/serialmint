@@ -880,6 +880,7 @@ mod tests {
         let theirs = seal::Cipher::new(seal::Keys {
             sensitive: key("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="),
             regular: key("AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE="),
+            totp: key("AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI="),
         })
         .unwrap();
         let indexes = blind_index::testing::indexes();

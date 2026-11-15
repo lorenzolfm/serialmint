@@ -44,4 +44,6 @@ diesel_ids!(
     AdminUserId(i32) as Integer,
     AdminSessionId(i64) as BigInt,
     AdminAuthAttemptId(i64) as BigInt,
+    AdminTotpEnrolmentId(i64) as BigInt,
+    AdminTotpId(i32) as Integer,
 );

@@ -11,6 +11,8 @@ const OUTBOX_QUERIES: &str = "database/src/queries/outbox.rs";
 
 const KEY_CHECKS_QUERIES: &str = "database/src/queries/key_checks.rs";
 
+const ADMIN_USER_TOTPS_QUERIES: &str = "database/src/queries/admin_user_totps.rs";
+
 const KEY_CHECK: &str = "key check";
 
 const CRON_SLOT: &str = "cron slot";
@@ -57,9 +59,14 @@ fn without_background(
 fn of_the_background(statement: &Statement) -> bool {
     let (_, file, line, _) = statement;
     let purge = line_of_call("diesel::delete(archived).execute_at_most");
+    let expire = line_in(
+        include_str!("../../database/src/queries/admin_user_totps.rs"),
+        ".execute_at_most(connection, usize::from(rows_max.get()))",
+    );
     match file.as_deref() {
         Some(CRON_RUNS_QUERIES | KEY_CHECKS_QUERIES) => true,
         Some(SAMPLES_QUERIES) => line.as_deref() == Some(purge.as_str()),
+        Some(ADMIN_USER_TOTPS_QUERIES) => line.as_deref() == Some(expire.as_str()),
         Some(OUTBOX_QUERIES) => *statement != sent(),
         _ => false,
     }
@@ -889,7 +896,7 @@ fn with_password(url: &str) -> String {
     format!("{url}{separator}password={PASSWORD}")
 }
 
-const SECRETS: [&str; 8] = [
+const SECRETS: [&str; 9] = [
     TEXT,
     crate::booted::SAMPLE_SECRET,
     crate::booted::SAMPLE_NOTE,
@@ -897,6 +904,7 @@ const SECRETS: [&str; 8] = [
     HEADER,
     crate::SENSITIVE.1,
     crate::REGULAR.1,
+    crate::TOTP.1,
     crate::BLIND_INDEX.1,
 ];
 
@@ -1032,7 +1040,8 @@ async fn an_idle_server_exports_no_spans_or_logs() {
         .filter(|(_, span)| attribute(&span.attributes, "cron.claimed").as_deref() == Some("true"))
         .filter_map(|(_, span)| attribute(&span.attributes, "cron.key"))
         .collect();
-    let keys = ["prune-cron-runs", "purge-archived-samples"].map(str::to_owned);
+    let keys =
+        ["expire-totp-enrolments", "prune-cron-runs", "purge-archived-samples"].map(str::to_owned);
     assert_eq!(claimed, std::collections::BTreeSet::from(keys));
 
     let background = background_traces(&spans);
@@ -1108,6 +1117,7 @@ async fn sign_in(
     let request = crate::admin_proto::SignInRequest {
         email: email.to_owned(),
         password: password.to_owned(),
+        second_factor: None,
     };
     client.sign_in(request).await.map(tonic::Response::into_inner)
 }
@@ -1144,15 +1154,50 @@ async fn no_admin_password_token_or_email_is_exported_or_written() {
     let change = crate::admin_proto::ChangePasswordRequest {
         current_password: password.to_owned(),
         new_password: NEW_PASSWORD.to_owned(),
+        second_factor: None,
     };
     client.change_password(with_token(change, &token)).await.unwrap();
     client.who_am_i(with_token(crate::admin_proto::WhoAmIRequest {}, &token)).await.unwrap();
-    client.sign_out(with_token(crate::admin_proto::SignOutRequest {}, &token)).await.unwrap();
+    let enrol = with_token(crate::admin_proto::EnrolTotpRequest {}, &token);
+    let uri = client.enrol_totp(enrol).await.unwrap().into_inner().otpauth_uri;
+    let secret = totp::testing::secret_of_uri(&uri);
+    let (_, base32) = uri.split_once("secret=").unwrap();
+    let base32 = base32.split('&').next().unwrap().to_owned();
+    #[expect(clippy::disallowed_methods, reason = "the server's wall clock, as an app reads it")]
+    let now = time::OffsetDateTime::now_utc();
+    let step = totp::Step::at(now.unix_timestamp()).unwrap();
+    let confirming = totp::testing::code_text(&secret, step);
+    let confirm = crate::admin_proto::ConfirmTotpRequest {
+        password: NEW_PASSWORD.to_owned(),
+        totp_code: confirming.clone(),
+    };
+    let codes = client.confirm_totp(with_token(confirm, &token)).await.unwrap().into_inner();
+    let signing_in = totp::testing::code_text(&secret, totp::Step::new(step.get() + 1));
+    let request = crate::admin_proto::SignInRequest {
+        email: ADMIN_EMAIL.to_owned(),
+        password: NEW_PASSWORD.to_owned(),
+        second_factor: Some(crate::admin_proto::sign_in_request::SecondFactor::TotpCode(
+            signing_in.clone(),
+        )),
+    };
+    let totp_token = client.sign_in(request).await.unwrap().into_inner().session_token;
+    let remove = crate::admin_proto::RemoveTotpRequest {
+        password: NEW_PASSWORD.to_owned(),
+        second_factor: Some(crate::admin_proto::remove_totp_request::SecondFactor::RecoveryCode(
+            codes.recovery_codes[0].clone(),
+        )),
+    };
+    client.remove_totp(with_token(remove, &totp_token)).await.unwrap();
+    let sign_out = with_token(crate::admin_proto::SignOutRequest {}, &totp_token);
+    client.sign_out(sign_out).await.unwrap();
     let ended = booted.terminate().await;
 
     ended.well();
-    let secrets = [ADMIN_EMAIL, "someone-else", password, WRONG_PASSWORD, NEW_PASSWORD, &token];
-    for secret in secrets {
+    let mut secrets =
+        vec![ADMIN_EMAIL, "someone-else", password, WRONG_PASSWORD, NEW_PASSWORD, &token];
+    secrets.extend([uri.as_str(), &base32, &confirming, &signing_in, &totp_token]);
+    secrets.extend(codes.recovery_codes.iter().map(String::as_str));
+    for secret in &secrets {
         assert!(!ended.stdout.contains(secret), "{secret} on stdout");
     }
     let requests = collector.spans();
@@ -1161,10 +1206,10 @@ async fn no_admin_password_token_or_email_is_exported_or_written() {
         .filter(|(_, span)| span.name.starts_with("scaffold.admin.v1.AdminService/"))
         .map(|(_, span)| span.name.clone())
         .collect();
-    assert_eq!(methods.len(), 4, "{methods:?}");
+    assert_eq!(methods.len(), 7, "{methods:?}");
     for export in collector.exports() {
         let bytes = String::from_utf8_lossy(&export.bytes);
-        for secret in secrets {
+        for secret in &secrets {
             assert!(!bytes.contains(secret), "{secret} in {}", export.path);
         }
     }

@@ -86,6 +86,7 @@ async fn serve(
     let sample_watch = watches.hub::<scaffold::features::samples::Archival>();
     let admin = crate::grpc::admin::AdminState {
         database: database.clone(),
+        cipher: std::sync::Arc::clone(&cipher),
         indexes: std::sync::Arc::clone(&indexes),
         hasher: std::sync::Arc::new(password::Hasher::new(admin_hasher_slots)),
         turns: std::sync::Arc::new(scaffold::features::admin_sessions::Turns::new(&database)),

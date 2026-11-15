@@ -52,9 +52,11 @@ impl Indexes {
         Self { mac: Box::new(hmac::Hmac::new((&**key.0).into())) }
     }
 
-    fn tag(&self, normalized: &str) -> [u8; TAG_BYTES] {
+    fn tag(&self, parts: &[&[u8]]) -> [u8; TAG_BYTES] {
         let mut mac: hmac::Hmac<sha2::Sha256> = hmac::Hmac::clone(&self.mac);
-        mac.update(normalized.as_bytes());
+        for part in parts {
+            mac.update(part);
+        }
         mac.finalize().into_bytes().into()
     }
 }
@@ -69,6 +71,7 @@ mod sealed {
     impl Sealed for crate::SampleSecretLowerBlindIndex {}
     impl Sealed for crate::KeyCheckBlindIndex {}
     impl Sealed for crate::AdminEmailLowerBlindIndex {}
+    impl Sealed for crate::AdminRecoveryCodeBlindIndex {}
 }
 
 #[derive(Debug, PartialEq)]
@@ -77,7 +80,7 @@ pub struct SampleSecretLowerBlindIndex([u8; TAG_BYTES]);
 impl SampleSecretLowerBlindIndex {
     #[must_use]
     pub fn generate(indexes: &Indexes, secret: &str) -> Self {
-        Self(indexes.tag(&secret.to_lowercase()))
+        Self(indexes.tag(&[secret.to_lowercase().as_bytes()]))
     }
 }
 
@@ -95,7 +98,7 @@ impl KeyCheckBlindIndex {
 
     #[must_use]
     pub fn generate(indexes: &Indexes) -> Self {
-        Self(indexes.tag(Self::VALUE))
+        Self(indexes.tag(&[Self::VALUE.as_bytes()]))
     }
 }
 
@@ -113,11 +116,31 @@ impl AdminEmailLowerBlindIndex {
 
     #[must_use]
     pub fn generate(indexes: &Indexes, email: &str) -> Self {
-        Self(indexes.tag(&format!("{}{}", Self::LABEL, email.to_lowercase())))
+        Self(indexes.tag(&[Self::LABEL.as_bytes(), email.to_lowercase().as_bytes()]))
     }
 }
 
 impl Tag for AdminEmailLowerBlindIndex {
+    fn as_bytes(&self) -> &[u8; TAG_BYTES] {
+        &self.0
+    }
+}
+
+#[derive(Debug, PartialEq)]
+pub struct AdminRecoveryCodeBlindIndex([u8; TAG_BYTES]);
+
+impl AdminRecoveryCodeBlindIndex {
+    pub const CODE_BYTES: usize = 10;
+
+    const LABEL: &str = "\0admin recovery code\0";
+
+    #[must_use]
+    pub fn generate(indexes: &Indexes, code: &[u8; Self::CODE_BYTES]) -> Self {
+        Self(indexes.tag(&[Self::LABEL.as_bytes(), code]))
+    }
+}
+
+impl Tag for AdminRecoveryCodeBlindIndex {
     fn as_bytes(&self) -> &[u8; TAG_BYTES] {
         &self.0
     }

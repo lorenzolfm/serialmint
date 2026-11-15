@@ -18,17 +18,22 @@ async fn create(
     value: &[u8],
 ) -> Result<database::queries::key_checks::KeyChecks, Box<dyn std::error::Error>> {
     let cipher = seal::testing::cipher();
-    let (sensitive, regular): (seal::Ciphertext<seal::Sensitive>, seal::Ciphertext<seal::Regular>) =
-        cipher.seal(&(value, value))?;
+    let (sensitive, regular, totp): (
+        seal::Ciphertext<seal::Sensitive>,
+        seal::Ciphertext<seal::Regular>,
+        seal::Ciphertext<seal::Totp>,
+    ) = cipher.seal(&(value, value, value))?;
     let tag = blind_index::KeyCheckBlindIndex::generate(&blind_index::testing::indexes());
     let written = database::queries::key_checks::KeyChecks {
         sensitive: database::types::SealedBytea::from(&sensitive),
         regular: database::types::SealedBytea::from(&regular),
+        totp: database::types::SealedBytea::from(&totp),
         blind_index: database::types::BlindIndex::from(&tag),
     };
     database
         .write(async |connection| {
-            database::queries::key_checks::create(connection, &sensitive, &regular, &tag).await
+            database::queries::key_checks::create(connection, &sensitive, &regular, &totp, &tag)
+                .await
         })
         .await?;
     Ok(written)

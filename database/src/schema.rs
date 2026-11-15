@@ -22,6 +22,10 @@ pub mod sql_types {
     pub struct AdminSessionEnd;
 
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "admin_totp_enrolment_end"))]
+    pub struct AdminTotpEnrolmentEnd;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
     #[diesel(postgres_type(name = "argon2id_hash"))]
     pub struct Argon2idHash;
 
@@ -98,6 +102,10 @@ pub mod sql_types {
     pub struct SealedSensitive;
 
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "sealed_totp"))]
+    pub struct SealedTotp;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
     #[diesel(postgres_type(name = "sha256"))]
     pub struct Sha256;
 
@@ -162,6 +170,50 @@ diesel::table! {
 
 diesel::table! {
     use diesel::sql_types::*;
+    use super::sql_types::BlindIndex;
+
+    admin_user_recovery_codes (admin_user_totp_id, slot) {
+        admin_user_totp_id -> Int4,
+        slot -> Int2,
+        code_blind_index -> Nullable<BlindIndex>,
+        used_by_attempt_id -> Nullable<Int8>,
+    }
+}
+
+diesel::table! {
+    use diesel::sql_types::*;
+    use super::sql_types::SealedTotp;
+    use super::sql_types::AdminTotpEnrolmentEnd;
+
+    admin_user_totp_enrolments (id) {
+        id -> Int8,
+        admin_user_id -> Int4,
+        secret -> Nullable<SealedTotp>,
+        created_at -> Timestamptz,
+        ended_at -> Nullable<Timestamptz>,
+        ended_by -> Nullable<AdminTotpEnrolmentEnd>,
+    }
+}
+
+diesel::table! {
+    use diesel::sql_types::*;
+    use super::sql_types::SealedTotp;
+    use super::sql_types::NonNegativeBigint;
+
+    admin_user_totps (id) {
+        id -> Int4,
+        admin_user_id -> Int4,
+        enrolment_id -> Int8,
+        secret -> Nullable<SealedTotp>,
+        confirmed_at -> Timestamptz,
+        last_step -> NonNegativeBigint,
+        last_step_at -> Timestamptz,
+        removed_at -> Nullable<Timestamptz>,
+    }
+}
+
+diesel::table! {
+    use diesel::sql_types::*;
     use super::sql_types::Uuidv7;
     use super::sql_types::SealedSensitive;
     use super::sql_types::BlindIndex;
@@ -204,6 +256,7 @@ diesel::table! {
     use super::sql_types::SealedSensitive;
     use super::sql_types::SealedRegular;
     use super::sql_types::BlindIndex;
+    use super::sql_types::SealedTotp;
 
     key_checks (id) {
         id -> Tautology,
@@ -211,6 +264,7 @@ diesel::table! {
         sensitive -> SealedSensitive,
         regular -> SealedRegular,
         blind_index -> BlindIndex,
+        totp -> SealedTotp,
     }
 }
 
@@ -284,3 +338,8 @@ diesel::joinable!(admin_sessions -> admin_user_auth_attempts (sign_in_attempt_id
 diesel::joinable!(admin_sessions -> admin_users (admin_user_id));
 diesel::joinable!(admin_user_auth_attempts -> admin_users (admin_user_id));
 diesel::joinable!(admin_user_passwords -> admin_users (admin_user_id));
+diesel::joinable!(admin_user_recovery_codes -> admin_user_auth_attempts (used_by_attempt_id));
+diesel::joinable!(admin_user_recovery_codes -> admin_user_totps (admin_user_totp_id));
+diesel::joinable!(admin_user_totp_enrolments -> admin_users (admin_user_id));
+diesel::joinable!(admin_user_totps -> admin_user_totp_enrolments (enrolment_id));
+diesel::joinable!(admin_user_totps -> admin_users (admin_user_id));
