@@ -1,0 +1,238 @@
+pub(crate) trait Kept: prost::Message + prost::Name + Sized {
+    fn kept(&self) -> Self;
+}
+
+pub(crate) const fn rpc_of(request: &'static str) -> Option<&'static str> {
+    let Some((rpc, b"Request")) = request.as_bytes().split_last_chunk::<7>() else {
+        return None;
+    };
+    match str::from_utf8(rpc) {
+        Ok(rpc) => Some(rpc),
+        Err(_) => None,
+    }
+}
+
+fn blank<T>(_: &T) -> String {
+    String::new()
+}
+
+impl Kept for crate::proto::admin::SignInRequest {
+    fn kept(&self) -> Self {
+        let Self { email, password, second_factor } = self;
+        let second_factor = second_factor.as_ref().map(|given| match given {
+            crate::proto::admin::sign_in_request::SecondFactor::TotpCode(code) => {
+                crate::proto::admin::sign_in_request::SecondFactor::TotpCode(blank(code))
+            },
+            crate::proto::admin::sign_in_request::SecondFactor::RecoveryCode(code) => {
+                crate::proto::admin::sign_in_request::SecondFactor::RecoveryCode(blank(code))
+            },
+        });
+        Self { email: email.clone(), password: blank(password), second_factor }
+    }
+}
+
+impl Kept for crate::proto::admin::SignOutRequest {
+    fn kept(&self) -> Self {
+        let Self {} = self;
+        Self {}
+    }
+}
+
+impl Kept for crate::proto::admin::ChangePasswordRequest {
+    fn kept(&self) -> Self {
+        let Self { current_password, new_password, second_factor } = self;
+        let second_factor = second_factor.as_ref().map(|given| match given {
+            crate::proto::admin::change_password_request::SecondFactor::TotpCode(code) => {
+                crate::proto::admin::change_password_request::SecondFactor::TotpCode(blank(code))
+            },
+            crate::proto::admin::change_password_request::SecondFactor::RecoveryCode(code) => {
+                crate::proto::admin::change_password_request::SecondFactor::RecoveryCode(blank(
+                    code,
+                ))
+            },
+        });
+        Self {
+            current_password: blank(current_password),
+            new_password: blank(new_password),
+            second_factor,
+        }
+    }
+}
+
+impl Kept for crate::proto::admin::WhoAmIRequest {
+    fn kept(&self) -> Self {
+        let Self {} = self;
+        Self {}
+    }
+}
+
+impl Kept for crate::proto::admin::EnrolTotpRequest {
+    fn kept(&self) -> Self {
+        let Self {} = self;
+        Self {}
+    }
+}
+
+impl Kept for crate::proto::admin::ConfirmTotpRequest {
+    fn kept(&self) -> Self {
+        let Self { password, totp_code } = self;
+        Self { password: blank(password), totp_code: blank(totp_code) }
+    }
+}
+
+impl Kept for crate::proto::admin::RemoveTotpRequest {
+    fn kept(&self) -> Self {
+        let Self { password, second_factor } = self;
+        let second_factor = second_factor.as_ref().map(|given| match given {
+            crate::proto::admin::remove_totp_request::SecondFactor::TotpCode(code) => {
+                crate::proto::admin::remove_totp_request::SecondFactor::TotpCode(blank(code))
+            },
+            crate::proto::admin::remove_totp_request::SecondFactor::RecoveryCode(code) => {
+                crate::proto::admin::remove_totp_request::SecondFactor::RecoveryCode(blank(code))
+            },
+        });
+        Self { password: blank(password), second_factor }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::grpc::admin::kept::Kept as _;
+    use prost::Message as _;
+
+    const SECRETS: [&str; 5] =
+        ["hunter2!", "correct horse battery staple", "123456", "ABCD-EFGH-IJKL-MNOP", "654321"];
+
+    fn holds_no_secret(name: &str, kept: &[u8]) {
+        for secret in SECRETS {
+            let found = kept.windows(secret.len()).any(|window| window == secret.as_bytes());
+            assert!(!found, "{name}: {secret} in {kept:?}");
+        }
+    }
+
+    #[test]
+    fn an_rpc_is_named_by_its_request_type_less_its_request_and_another_type_by_none() {
+        assert_eq!(crate::grpc::admin::kept::rpc_of("WhoAmIRequest"), Some("WhoAmI"));
+        assert_eq!(crate::grpc::admin::kept::rpc_of("Request"), Some(""));
+        assert_eq!(crate::grpc::admin::kept::rpc_of("WhoAmIAsked"), None);
+        assert_eq!(crate::grpc::admin::kept::rpc_of("Asked"), None);
+    }
+
+    #[test]
+    fn a_kept_sign_in_holds_its_email_and_which_factor_was_given_and_no_secret() {
+        for (second_factor, kept_factor) in [
+            (None, None),
+            (
+                Some(crate::proto::admin::sign_in_request::SecondFactor::TotpCode(
+                    "123456".to_owned(),
+                )),
+                Some(crate::proto::admin::sign_in_request::SecondFactor::TotpCode(String::new())),
+            ),
+            (
+                Some(crate::proto::admin::sign_in_request::SecondFactor::RecoveryCode(
+                    "ABCD-EFGH-IJKL-MNOP".to_owned(),
+                )),
+                Some(crate::proto::admin::sign_in_request::SecondFactor::RecoveryCode(
+                    String::new(),
+                )),
+            ),
+        ] {
+            let request = crate::proto::admin::SignInRequest {
+                email: "admin@example.com".to_owned(),
+                password: "hunter2!".to_owned(),
+                second_factor,
+            };
+
+            let kept = request.kept();
+
+            let expected = crate::proto::admin::SignInRequest {
+                email: "admin@example.com".to_owned(),
+                password: String::new(),
+                second_factor: kept_factor,
+            };
+            assert!(kept == expected, "the kept request is the one expected");
+            holds_no_secret("SignIn", &kept.encode_to_vec());
+        }
+    }
+
+    #[test]
+    fn a_kept_password_change_holds_which_factor_was_given_and_no_password_or_code() {
+        for (second_factor, kept_factor) in [
+            (None, None),
+            (
+                Some(crate::proto::admin::change_password_request::SecondFactor::TotpCode(
+                    "123456".to_owned(),
+                )),
+                Some(crate::proto::admin::change_password_request::SecondFactor::TotpCode(
+                    String::new(),
+                )),
+            ),
+            (
+                Some(crate::proto::admin::change_password_request::SecondFactor::RecoveryCode(
+                    "ABCD-EFGH-IJKL-MNOP".to_owned(),
+                )),
+                Some(crate::proto::admin::change_password_request::SecondFactor::RecoveryCode(
+                    String::new(),
+                )),
+            ),
+        ] {
+            let request = crate::proto::admin::ChangePasswordRequest {
+                current_password: "hunter2!".to_owned(),
+                new_password: "correct horse battery staple".to_owned(),
+                second_factor,
+            };
+
+            let kept = request.kept();
+
+            let expected = crate::proto::admin::ChangePasswordRequest {
+                current_password: String::new(),
+                new_password: String::new(),
+                second_factor: kept_factor,
+            };
+            assert!(kept == expected, "the kept request is the one expected");
+            holds_no_secret("ChangePassword", &kept.encode_to_vec());
+        }
+    }
+
+    #[test]
+    fn a_kept_confirmation_or_removal_holds_no_password_or_code() {
+        let confirm = crate::proto::admin::ConfirmTotpRequest {
+            password: "hunter2!".to_owned(),
+            totp_code: "123456".to_owned(),
+        };
+        assert!(confirm.kept() == crate::proto::admin::ConfirmTotpRequest::default());
+        for (second_factor, kept_factor) in [
+            (None, None),
+            (
+                Some(crate::proto::admin::remove_totp_request::SecondFactor::TotpCode(
+                    "654321".to_owned(),
+                )),
+                Some(crate::proto::admin::remove_totp_request::SecondFactor::TotpCode(
+                    String::new(),
+                )),
+            ),
+            (
+                Some(crate::proto::admin::remove_totp_request::SecondFactor::RecoveryCode(
+                    "ABCD-EFGH-IJKL-MNOP".to_owned(),
+                )),
+                Some(crate::proto::admin::remove_totp_request::SecondFactor::RecoveryCode(
+                    String::new(),
+                )),
+            ),
+        ] {
+            let remove = crate::proto::admin::RemoveTotpRequest {
+                password: "hunter2!".to_owned(),
+                second_factor,
+            };
+
+            let kept = remove.kept();
+
+            let expected = crate::proto::admin::RemoveTotpRequest {
+                password: String::new(),
+                second_factor: kept_factor,
+            };
+            assert!(kept == expected, "the kept request is the one expected");
+            holds_no_secret("RemoveTotp", &kept.encode_to_vec());
+        }
+    }
+}

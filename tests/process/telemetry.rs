@@ -896,7 +896,7 @@ fn with_password(url: &str) -> String {
     format!("{url}{separator}password={PASSWORD}")
 }
 
-const SECRETS: [&str; 9] = [
+const SECRETS: [&str; 10] = [
     TEXT,
     crate::booted::SAMPLE_SECRET,
     crate::booted::SAMPLE_NOTE,
@@ -905,6 +905,7 @@ const SECRETS: [&str; 9] = [
     crate::SENSITIVE.1,
     crate::REGULAR.1,
     crate::TOTP.1,
+    crate::ADMIN_LOG.1,
     crate::BLIND_INDEX.1,
 ];
 

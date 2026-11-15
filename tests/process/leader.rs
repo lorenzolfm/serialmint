@@ -162,6 +162,7 @@ async fn one_that_cant_take_the_migrations_lock_before_its_deadline_exits_1() {
         crate::SENSITIVE,
         crate::REGULAR,
         crate::TOTP,
+        crate::ADMIN_LOG,
         crate::BLIND_INDEX,
         crate::LOG,
         crate::VERSION,

@@ -1,3 +1,7 @@
+mod kept;
+
+use tracing::Instrument as _;
+
 const REFUSED: &str =
     "the email, the password or the second factor is wrong, or the admin can't sign in now";
 
@@ -35,14 +39,13 @@ pub(crate) struct AdminState {
 struct Admin(AdminState);
 
 impl Admin {
-    async fn full_session<T>(
+    async fn full_session(
         &self,
-        request: &tonic::Request<T>,
+        token: &scaffold::features::admin_sessions::Token,
     ) -> Result<scaffold::features::admin_sessions::FullSession, tonic::Status> {
-        let token = token_of(request)?;
         let AdminState { database, turns, .. } = &self.0;
         let authenticated =
-            scaffold::features::admin_sessions::authenticate(database, turns, &token)
+            scaffold::features::admin_sessions::authenticate(database, turns, token)
                 .await
                 .map_err(|error| session_status(&error))?;
         match authenticated.ok_or_else(no_session)? {
@@ -143,8 +146,200 @@ fn password_of(field: &str, text: String) -> Result<password::Password, tonic::S
     password::Password::try_from(text).map_err(|error| invalid(field, &error))
 }
 
+fn log_status(error: &scaffold::features::admin_logs::Error) -> tonic::Status {
+    match error {
+        scaffold::features::admin_logs::Error::Database(error) => {
+            crate::grpc::database_status(error)
+        },
+        scaffold::features::admin_logs::Error::Seal(_) => {
+            tracing::error!(%error, "an admin's request wasn't logged");
+            tonic::Status::internal("the request failed")
+        },
+    }
+}
+
+impl Admin {
+    async fn open_log<Q: kept::Kept>(
+        &self,
+        request: &tonic::Request<Q>,
+        token: Option<&scaffold::features::admin_sessions::Token>,
+    ) -> Result<scaffold::features::admin_logs::Opened, tonic::Status> {
+        const SERVICE: &str = crate::proto::admin::admin_service_server::SERVICE_NAME;
+        let method = const {
+            let Some(name) = kept::rpc_of(<Q as prost::Name>::NAME) else {
+                panic!("an Admin RPC's request type is named for it, and its name ends in Request");
+            };
+            match database::queries::admin_logs::Method::new(SERVICE, name) {
+                Ok(method) => method,
+                Err(_) => panic!("an Admin RPC's name and service make a method of admin_method"),
+            }
+        };
+        let body = request.get_ref().kept().encode_to_vec();
+        let trace_id = telemetry::trace_id().and_then(database::queries::admin_logs::TraceId::new);
+        let AdminState { database, cipher, .. } = &self.0;
+        let call = scaffold::features::admin_logs::Call { token, method, body: &body, trace_id };
+        scaffold::features::admin_logs::open(database, &**cipher, call)
+            .await
+            .map_err(|error| log_status(&error))
+    }
+
+    async fn answer_log<R>(
+        &self,
+        opened: scaffold::features::admin_logs::Opened,
+        result: Result<R, tonic::Status>,
+    ) -> Result<R, tonic::Status> {
+        let code = result.as_ref().map_or_else(tonic::Status::code, |_| tonic::Code::Ok);
+        let Ok(code) = database::queries::admin_logs::Code::try_from(i32::from(code)) else {
+            unreachable!("{code:?}: one of gRPC's codes");
+        };
+        let AdminState { database, .. } = &self.0;
+        if let Err(error) = scaffold::features::admin_logs::answer(database, opened, code).await {
+            tracing::error!(%error, "an admin's request ran and its log has no code");
+        }
+        result
+    }
+}
+
+struct Logged {
+    admin: std::sync::Arc<Admin>,
+    calls: tokio_util::task::TaskTracker,
+}
+
+impl Logged {
+    async fn run<R: Send + 'static>(
+        &self,
+        call: impl Future<Output = Result<R, tonic::Status>> + Send + 'static,
+    ) -> Result<R, tonic::Status> {
+        match self.calls.spawn(call.instrument(tracing::Span::current())).await {
+            Ok(answered) => answered,
+            Err(error) => {
+                tracing::error!(%error, "an admin's request failed");
+                Err(tonic::Status::internal("the request failed"))
+            },
+        }
+    }
+
+    async fn without_session<Q, R, Handler, Handled>(
+        &self,
+        request: tonic::Request<Q>,
+        handler: Handler,
+    ) -> Result<R, tonic::Status>
+    where
+        Q: kept::Kept + 'static,
+        R: Send + 'static,
+        Handler: FnOnce(std::sync::Arc<Admin>, tonic::Request<Q>) -> Handled + Send + 'static,
+        Handled: Future<Output = Result<R, tonic::Status>> + Send,
+    {
+        let admin = std::sync::Arc::clone(&self.admin);
+        self.run(async move {
+            let opened = admin.open_log(&request, None).await?;
+            let answer = handler(std::sync::Arc::clone(&admin), request).await;
+            admin.answer_log(opened, answer).await
+        })
+        .await
+    }
+
+    async fn with_session<Q, R, Handler, Handled>(
+        &self,
+        request: tonic::Request<Q>,
+        handler: Handler,
+    ) -> Result<R, tonic::Status>
+    where
+        Q: kept::Kept + 'static,
+        R: Send + 'static,
+        Handler: FnOnce(
+                std::sync::Arc<Admin>,
+                scaffold::features::admin_sessions::Token,
+                tonic::Request<Q>,
+            ) -> Handled
+            + Send
+            + 'static,
+        Handled: Future<Output = Result<R, tonic::Status>> + Send,
+    {
+        let admin = std::sync::Arc::clone(&self.admin);
+        self.run(async move {
+            let token = token_of(&request);
+            let opened = admin.open_log(&request, token.as_ref().ok()).await?;
+            let answer = match token {
+                Ok(token) => handler(std::sync::Arc::clone(&admin), token, request).await,
+                Err(status) => Err(status),
+            };
+            admin.answer_log(opened, answer).await
+        })
+        .await
+    }
+}
+
 #[tonic::async_trait]
-impl crate::proto::admin::admin_service_server::AdminService for Admin {
+impl crate::proto::admin::admin_service_server::AdminService for Logged {
+    async fn sign_in(
+        &self,
+        request: tonic::Request<crate::proto::admin::SignInRequest>,
+    ) -> Result<tonic::Response<crate::proto::admin::SignInResponse>, tonic::Status> {
+        let handler =
+            |admin: std::sync::Arc<Admin>, request| async move { admin.sign_in(request).await };
+        self.without_session(request, handler).await
+    }
+
+    async fn sign_out(
+        &self,
+        request: tonic::Request<crate::proto::admin::SignOutRequest>,
+    ) -> Result<tonic::Response<crate::proto::admin::SignOutResponse>, tonic::Status> {
+        let handler =
+            |admin: std::sync::Arc<Admin>, token, _| async move { admin.sign_out(&token).await };
+        self.with_session(request, handler).await
+    }
+
+    async fn change_password(
+        &self,
+        request: tonic::Request<crate::proto::admin::ChangePasswordRequest>,
+    ) -> Result<tonic::Response<crate::proto::admin::ChangePasswordResponse>, tonic::Status> {
+        let handler = |admin: std::sync::Arc<Admin>, token, request| async move {
+            admin.change_password(&token, request).await
+        };
+        self.with_session(request, handler).await
+    }
+
+    async fn who_am_i(
+        &self,
+        request: tonic::Request<crate::proto::admin::WhoAmIRequest>,
+    ) -> Result<tonic::Response<crate::proto::admin::WhoAmIResponse>, tonic::Status> {
+        let handler =
+            |admin: std::sync::Arc<Admin>, token, _| async move { admin.who_am_i(&token).await };
+        self.with_session(request, handler).await
+    }
+
+    async fn enrol_totp(
+        &self,
+        request: tonic::Request<crate::proto::admin::EnrolTotpRequest>,
+    ) -> Result<tonic::Response<crate::proto::admin::EnrolTotpResponse>, tonic::Status> {
+        let handler =
+            |admin: std::sync::Arc<Admin>, token, _| async move { admin.enrol_totp(&token).await };
+        self.with_session(request, handler).await
+    }
+
+    async fn confirm_totp(
+        &self,
+        request: tonic::Request<crate::proto::admin::ConfirmTotpRequest>,
+    ) -> Result<tonic::Response<crate::proto::admin::ConfirmTotpResponse>, tonic::Status> {
+        let handler = |admin: std::sync::Arc<Admin>, token, request| async move {
+            admin.confirm_totp(&token, request).await
+        };
+        self.with_session(request, handler).await
+    }
+
+    async fn remove_totp(
+        &self,
+        request: tonic::Request<crate::proto::admin::RemoveTotpRequest>,
+    ) -> Result<tonic::Response<crate::proto::admin::RemoveTotpResponse>, tonic::Status> {
+        let handler = |admin: std::sync::Arc<Admin>, token, request| async move {
+            admin.remove_totp(&token, request).await
+        };
+        self.with_session(request, handler).await
+    }
+}
+
+impl Admin {
     async fn sign_in(
         &self,
         request: tonic::Request<crate::proto::admin::SignInRequest>,
@@ -196,11 +391,10 @@ impl crate::proto::admin::admin_service_server::AdminService for Admin {
 
     async fn sign_out(
         &self,
-        request: tonic::Request<crate::proto::admin::SignOutRequest>,
+        token: &scaffold::features::admin_sessions::Token,
     ) -> Result<tonic::Response<crate::proto::admin::SignOutResponse>, tonic::Status> {
-        let token = token_of(&request)?;
         let AdminState { database, turns, .. } = &self.0;
-        let signed_out = scaffold::features::admin_sessions::sign_out(database, turns, &token)
+        let signed_out = scaffold::features::admin_sessions::sign_out(database, turns, token)
             .await
             .map_err(|error| session_status(&error))?;
         if !signed_out {
@@ -211,9 +405,9 @@ impl crate::proto::admin::admin_service_server::AdminService for Admin {
 
     async fn change_password(
         &self,
+        token: &scaffold::features::admin_sessions::Token,
         request: tonic::Request<crate::proto::admin::ChangePasswordRequest>,
     ) -> Result<tonic::Response<crate::proto::admin::ChangePasswordResponse>, tonic::Status> {
-        let token = token_of(&request)?;
         let AdminState { database, cipher, indexes, hasher, turns, trusted_proxies } = &self.0;
         let client_address = client_address(&request, trusted_proxies)?;
         let crate::proto::admin::ChangePasswordRequest {
@@ -240,7 +434,7 @@ impl crate::proto::admin::admin_service_server::AdminService for Admin {
             hasher,
             &**cipher,
             indexes,
-            &token,
+            token,
             current,
             offered,
             new,
@@ -272,11 +466,10 @@ impl crate::proto::admin::admin_service_server::AdminService for Admin {
 
     async fn enrol_totp(
         &self,
-        request: tonic::Request<crate::proto::admin::EnrolTotpRequest>,
+        token: &scaffold::features::admin_sessions::Token,
     ) -> Result<tonic::Response<crate::proto::admin::EnrolTotpResponse>, tonic::Status> {
-        let token = token_of(&request)?;
         let AdminState { database, cipher, turns, .. } = &self.0;
-        let outcome = scaffold::features::admin_totp::enrol(database, turns, &**cipher, &token)
+        let outcome = scaffold::features::admin_totp::enrol(database, turns, &**cipher, token)
             .await
             .map_err(|error| session_status(&error))?;
         match outcome {
@@ -297,9 +490,9 @@ impl crate::proto::admin::admin_service_server::AdminService for Admin {
 
     async fn confirm_totp(
         &self,
+        token: &scaffold::features::admin_sessions::Token,
         request: tonic::Request<crate::proto::admin::ConfirmTotpRequest>,
     ) -> Result<tonic::Response<crate::proto::admin::ConfirmTotpResponse>, tonic::Status> {
-        let token = token_of(&request)?;
         let AdminState { database, cipher, indexes, hasher, turns, trusted_proxies } = &self.0;
         let client_address = client_address(&request, trusted_proxies)?;
         let crate::proto::admin::ConfirmTotpRequest { password, totp_code: code } =
@@ -312,7 +505,7 @@ impl crate::proto::admin::admin_service_server::AdminService for Admin {
             hasher,
             &**cipher,
             indexes,
-            &token,
+            token,
             password,
             code,
             client_address,
@@ -351,9 +544,9 @@ impl crate::proto::admin::admin_service_server::AdminService for Admin {
 
     async fn remove_totp(
         &self,
+        token: &scaffold::features::admin_sessions::Token,
         request: tonic::Request<crate::proto::admin::RemoveTotpRequest>,
     ) -> Result<tonic::Response<crate::proto::admin::RemoveTotpResponse>, tonic::Status> {
-        let token = token_of(&request)?;
         let AdminState { database, cipher, indexes, hasher, turns, trusted_proxies } = &self.0;
         let client_address = client_address(&request, trusted_proxies)?;
         let crate::proto::admin::RemoveTotpRequest { password, second_factor } =
@@ -375,7 +568,7 @@ impl crate::proto::admin::admin_service_server::AdminService for Admin {
             hasher,
             &**cipher,
             indexes,
-            &token,
+            token,
             password,
             offered,
             client_address,
@@ -407,9 +600,9 @@ impl crate::proto::admin::admin_service_server::AdminService for Admin {
 
     async fn who_am_i(
         &self,
-        request: tonic::Request<crate::proto::admin::WhoAmIRequest>,
+        token: &scaffold::features::admin_sessions::Token,
     ) -> Result<tonic::Response<crate::proto::admin::WhoAmIResponse>, tonic::Status> {
-        let session = self.full_session(&request).await?;
+        let session = self.full_session(token).await?;
         Ok(tonic::Response::new(crate::proto::admin::WhoAmIResponse {
             public_id: session.public_id().to_string(),
         }))
@@ -422,14 +615,25 @@ pub(crate) async fn serve(
     draining: stop::Draining,
     shutdown: impl Future<Output = ()>,
 ) -> Result<(), stop::Error> {
-    let admin = crate::proto::admin::admin_service_server::AdminServiceServer::new(Admin(state));
+    let calls = tokio_util::task::TaskTracker::new();
+    let logged = Logged { admin: std::sync::Arc::new(Admin(state)), calls: calls.clone() };
+    let admin = crate::proto::admin::admin_service_server::AdminServiceServer::new(logged)
+        .max_decoding_message_size(scaffold::features::admin_logs::BODY_BYTES_MAX);
     let routes = tonic::service::Routes::new(admin);
     let descriptors = crate::proto::admin::FILE_DESCRIPTOR_SET;
-    crate::grpc::serve_routes(listener, descriptors, routes, draining, shutdown).await
+    let served = crate::grpc::serve_routes(listener, descriptors, routes, draining, shutdown).await;
+    calls.close();
+    calls.wait().await;
+    served
 }
 
 #[cfg(test)]
 mod tests {
+    use opentelemetry::trace::TracerProvider as _;
+    use prost::Message as _;
+    use seal::Open as _;
+    use tracing_subscriber::layer::SubscriberExt as _;
+
     const EMAIL: &str = "admin@example.com";
 
     const NEW: &str = "correct horse battery staple";
@@ -894,5 +1098,323 @@ mod tests {
         let fresh = crate::grpc::admin::FRESH_REFUSED;
         assert_status(alone, tonic::Code::PermissionDenied, fresh, &[NEW, other]);
         changed.unwrap();
+    }
+
+    async fn logs(served: &crate::testing::Served) -> Vec<(Option<i64>, String, Option<i16>)> {
+        let look = served.look().await.unwrap();
+        let select = "SELECT admin_session_id, method, code
+                      FROM admin_logs LEFT JOIN admin_log_answers ON admin_log_id = id
+                      ORDER BY id";
+        let rows = look.query(select, &[]).await.unwrap();
+        rows.iter().map(|row| (row.get(0), row.get(1), row.get(2))).collect()
+    }
+
+    async fn bodies(served: &crate::testing::Served) -> Vec<(String, Vec<u8>)> {
+        let look = served.look().await.unwrap();
+        let rows = look.query("SELECT method, body FROM admin_logs ORDER BY id", &[]).await;
+        let cipher = seal::testing::cipher();
+        let open = |row: &tokio_postgres::Row| {
+            let sealed: Option<Vec<u8>> = row.get(1);
+            let body = sealed.map_or_else(Vec::new, |sealed| {
+                cipher.open::<seal::AdminLog, Vec<u8>, _>(sealed.as_slice()).unwrap()
+            });
+            (row.get(0), body)
+        };
+        rows.unwrap().iter().map(open).collect()
+    }
+
+    async fn open_session_id(served: &crate::testing::Served) -> i64 {
+        let look = served.look().await.unwrap();
+        let select = "SELECT id FROM admin_sessions WHERE ended_at IS NULL";
+        look.query_one(select, &[]).await.unwrap().get(0)
+    }
+
+    fn code_of<T>(result: &Result<T, tonic::Status>) -> i16 {
+        let code = result.as_ref().map_or_else(tonic::Status::code, |_| tonic::Code::Ok);
+        i16::try_from(i32::from(code)).unwrap()
+    }
+
+    #[tokio::test]
+    async fn each_method_of_the_service_writes_one_log_answered_with_its_code() {
+        let served = crate::testing::Served::start().await.unwrap();
+        let channel = tonic::transport::Channel::from_shared(served.admin_url.clone()).unwrap();
+        let mut grpc = tonic::client::Grpc::new(channel.connect().await.unwrap());
+        let descriptors = crate::proto::admin::FILE_DESCRIPTOR_SET;
+        let methods: Vec<String> = crate::grpc::methods(&[descriptors])
+            .into_iter()
+            .filter(|method| method.starts_with(database::queries::admin_logs::SERVICE))
+            .collect();
+
+        let mut answered = Vec::new();
+        for method in &methods {
+            let path = format!("/{method}");
+            let path = tonic::codegen::http::uri::PathAndQuery::try_from(path.as_str()).unwrap();
+            grpc.ready().await.unwrap();
+            let codec = tonic_prost::ProstCodec::<(), ()>::default();
+            let result = grpc.unary(tonic::Request::new(()), path, codec).await;
+            answered.push((None, format!("/{method}"), Some(code_of(&result))));
+        }
+
+        assert_eq!(methods.len(), 7, "{methods:?}");
+        assert_eq!(logs(&served).await, answered);
+        assert!(answered.iter().any(|(_, _, code)| *code != Some(0)), "{answered:?}");
+    }
+
+    #[tokio::test]
+    async fn each_method_that_takes_a_session_logs_the_session_of_its_token() {
+        let served = crate::testing::Served::start().await.unwrap();
+        let password = admin(&served).await;
+        let mut client = client(&served.admin_url).await;
+        let channel = tonic::transport::Channel::from_shared(served.admin_url.clone()).unwrap();
+        let mut grpc = tonic::client::Grpc::new(channel.connect().await.unwrap());
+        let descriptors = crate::proto::admin::FILE_DESCRIPTOR_SET;
+        let methods: Vec<String> = crate::grpc::methods(&[descriptors])
+            .into_iter()
+            .filter(|method| method.starts_with(database::queries::admin_logs::SERVICE))
+            .collect();
+        let sign_in_path = format!("/{}/SignIn", database::queries::admin_logs::SERVICE);
+
+        let mut logged = Vec::new();
+        for method in &methods {
+            let token = sign_in(&mut client, EMAIL, &password).await.unwrap().session_token;
+            logged.push((None, sign_in_path.clone(), Some(0)));
+            let session = open_session_id(&served).await;
+            let path = format!("/{method}");
+            let called = tonic::codegen::http::uri::PathAndQuery::try_from(path.as_str()).unwrap();
+            grpc.ready().await.unwrap();
+            let codec = tonic_prost::ProstCodec::<(), ()>::default();
+            let result = grpc.unary(with_token((), &token), called, codec).await;
+            let named = (path != sign_in_path).then_some(session);
+            logged.push((named, path, Some(code_of(&result))));
+        }
+
+        assert_eq!(methods.len(), 7, "{methods:?}");
+        assert_eq!(logs(&served).await, logged);
+    }
+
+    #[tokio::test]
+    async fn a_log_holds_the_trace_id_of_its_request() {
+        const TRACE: &str = "4bf92f3577b34da6a3ce929d0e0e4736";
+        let provider = opentelemetry_sdk::trace::SdkTracerProvider::builder().build();
+        let layer = tracing_opentelemetry::layer().with_tracer(provider.tracer("test"));
+        let _subscriber =
+            tracing::subscriber::set_default(tracing_subscriber::registry().with(layer));
+        let served = crate::testing::Served::start().await.unwrap();
+        let mut client = client(&served.admin_url).await;
+
+        let mut request = tonic::Request::new(crate::proto::admin::WhoAmIRequest {});
+        let traceparent = format!("00-{TRACE}-00f067aa0ba902b7-01").parse().unwrap();
+        request.metadata_mut().insert("traceparent", traceparent);
+        let Err(refused) = client.who_am_i(request).await else {
+            panic!("answered with no token");
+        };
+
+        assert_eq!(refused.code(), tonic::Code::Unauthenticated);
+        let look = served.look().await.unwrap();
+        let rows = look.query("SELECT encode(trace_id, 'hex') FROM admin_logs", &[]).await;
+        let trace_ids: Vec<Option<String>> = rows.unwrap().iter().map(|row| row.get(0)).collect();
+        assert_eq!(trace_ids, [Some(TRACE.to_owned())]);
+    }
+
+    #[tokio::test]
+    async fn a_request_whose_client_gives_up_is_still_answered_in_its_log() {
+        let served = crate::testing::Served::start().await.unwrap();
+        let mut client = client(&served.admin_url).await;
+        let look = served.look().await.unwrap();
+        look.batch_execute("BEGIN; LOCK TABLE admin_log_answers IN ACCESS EXCLUSIVE MODE")
+            .await
+            .unwrap();
+
+        let mut request = tonic::Request::new(crate::proto::admin::WhoAmIRequest {});
+        request.set_timeout(std::time::Duration::from_millis(200));
+        let gave_up = client.who_am_i(request).await;
+        look.batch_execute("COMMIT").await.unwrap();
+
+        let Err(gave_up) = gave_up else {
+            panic!("answered before the client gave up");
+        };
+        assert_eq!(gave_up.code(), tonic::Code::Cancelled);
+        let path = "/scaffold.admin.v1.AdminService/WhoAmI".to_owned();
+        let answered =
+            (None, path, Some(i16::try_from(i32::from(tonic::Code::Unauthenticated)).unwrap()));
+        let mut logs_now = logs(&served).await;
+        for _ in 0..100 {
+            if logs_now.iter().all(|(_, _, code)| code.is_some()) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            logs_now = logs(&served).await;
+        }
+        assert_eq!(logs_now, [answered]);
+    }
+
+    #[tokio::test]
+    async fn a_session_s_log_names_it_and_sign_in_s_and_a_bad_token_s_none() {
+        let served = crate::testing::Served::start().await.unwrap();
+        let password = admin(&served).await;
+        let mut client = client(&served.admin_url).await;
+
+        let token = sign_in(&mut client, EMAIL, &password).await.unwrap().session_token;
+        let session = Some(open_session_id(&served).await);
+        let must_change = who_am_i(&mut client, &token).await;
+        let other = who_am_i(&mut client, &"A".repeat(43)).await;
+        let not_a_token = who_am_i(&mut client, "not a token").await;
+        let signed_out =
+            client.sign_out(with_token(crate::proto::admin::SignOutRequest {}, &token)).await;
+        let after = who_am_i(&mut client, &token).await;
+
+        let path = |name: &str| format!("/scaffold.admin.v1.AdminService/{name}");
+        assert_eq!(
+            logs(&served).await,
+            [
+                (None, path("SignIn"), Some(0)),
+                (session, path("WhoAmI"), Some(code_of(&must_change))),
+                (None, path("WhoAmI"), Some(code_of(&other))),
+                (None, path("WhoAmI"), Some(code_of(&not_a_token))),
+                (session, path("SignOut"), Some(code_of(&signed_out))),
+                (None, path("WhoAmI"), Some(code_of(&after))),
+            ]
+        );
+        assert_eq!(code_of(&must_change), 7);
+        assert_eq!(code_of(&signed_out), 0);
+    }
+
+    #[tokio::test]
+    async fn a_logged_body_keeps_what_was_asked_and_no_password_code_or_token() {
+        let served = crate::testing::Served::start().await.unwrap();
+        let mut client = client(&served.admin_url).await;
+        let first = admin(&served).await;
+        let typo = sign_in(&mut client, EMAIL, "hunter2! hunter2!").await;
+        let token = sign_in(&mut client, EMAIL, &first).await.unwrap().session_token;
+        let change = crate::proto::admin::ChangePasswordRequest {
+            current_password: first.clone(),
+            new_password: NEW.to_owned(),
+            second_factor: None,
+        };
+        client.change_password(with_token(change, &token)).await.unwrap();
+        let uri = enrol(&mut client, &token).await.unwrap();
+        let secret = totp::testing::secret_of_uri(&uri);
+        let confirmed_with = totp_code(&secret, 0);
+        let codes = confirm(&mut client, &token, NEW, &confirmed_with).await.unwrap();
+        let signed_in_with = totp_code(&secret, 1);
+        let code =
+            crate::proto::admin::sign_in_request::SecondFactor::TotpCode(signed_in_with.clone());
+        let second = sign_in_with(&mut client, NEW, Some(code)).await.unwrap().session_token;
+        let recovery =
+            crate::proto::admin::remove_totp_request::SecondFactor::RecoveryCode(codes[0].clone());
+        remove(&mut client, &second, Some(recovery)).await.unwrap();
+
+        assert!(typo.is_err());
+        let bodies = bodies(&served).await;
+        let mut secrets = vec![
+            first.as_str(),
+            "hunter2! hunter2!",
+            NEW,
+            &token,
+            &second,
+            &confirmed_with,
+            &signed_in_with,
+            &uri[uri.find("secret=").unwrap() + 7..][..32],
+        ];
+        secrets.extend(codes.iter().map(String::as_str));
+        for (method, body) in &bodies {
+            for secret in &secrets {
+                let found = body.windows(secret.len()).any(|window| window == secret.as_bytes());
+                assert!(!found, "{method}: {secret}");
+            }
+        }
+        let service = "/scaffold.admin.v1.AdminService/";
+        let methods: Vec<&str> =
+            bodies.iter().map(|(method, _)| method.strip_prefix(service).unwrap()).collect();
+        assert_eq!(
+            methods,
+            [
+                "SignIn",
+                "SignIn",
+                "ChangePassword",
+                "EnrolTotp",
+                "ConfirmTotp",
+                "SignIn",
+                "RemoveTotp"
+            ]
+        );
+        let asked = crate::proto::admin::SignInRequest::decode(bodies[5].1.as_slice()).unwrap();
+        let totp = crate::proto::admin::sign_in_request::SecondFactor::TotpCode(String::new());
+        assert!(
+            asked
+                == crate::proto::admin::SignInRequest {
+                    email: EMAIL.to_owned(),
+                    password: String::new(),
+                    second_factor: Some(totp),
+                },
+            "a sign-in keeps its email and that a code was given"
+        );
+        let removed = crate::proto::admin::RemoveTotpRequest::decode(bodies[6].1.as_slice());
+        let recovery =
+            crate::proto::admin::remove_totp_request::SecondFactor::RecoveryCode(String::new());
+        assert!(removed.unwrap().second_factor == Some(recovery), "a recovery code was given");
+        assert!(bodies[3].1.is_empty(), "an enrolment asks nothing");
+    }
+
+    #[tokio::test]
+    async fn a_request_whose_log_cant_be_written_is_refused_and_its_handler_never_runs() {
+        let served = crate::testing::Served::start().await.unwrap();
+        let password = admin(&served).await;
+        let mut client = client(&served.admin_url).await;
+        let look = served.look().await.unwrap();
+        let refuse =
+            "ALTER TABLE admin_logs ADD CONSTRAINT admin_logs_refused CHECK (FALSE) NOT VALID";
+        look.batch_execute(refuse).await.unwrap();
+
+        let refused = sign_in(&mut client, EMAIL, &password).await;
+
+        assert_status(refused, tonic::Code::Internal, "internal error", &[&password]);
+        let attempts = "SELECT (SELECT count(*) FROM admin_user_auth_attempts)
+                          + (SELECT count(*) FROM admin_sessions)
+                          + (SELECT count(*) FROM admin_logs)";
+        let written: i64 = look.query_one(attempts, &[]).await.unwrap().get(0);
+        assert_eq!(written, 0);
+    }
+
+    #[tokio::test]
+    async fn a_code_that_cant_be_written_leaves_the_handler_s_answer_as_it_was() {
+        let served = crate::testing::Served::start().await.unwrap();
+        let password = admin(&served).await;
+        let mut client = client(&served.admin_url).await;
+        let look = served.look().await.unwrap();
+        let refuse = "ALTER TABLE admin_log_answers
+                        ADD CONSTRAINT admin_log_answers_refused CHECK (FALSE) NOT VALID";
+        look.batch_execute(refuse).await.unwrap();
+
+        let signed_in = sign_in(&mut client, EMAIL, &password).await.unwrap();
+        let wrong = sign_in(&mut client, EMAIL, "not the password").await;
+
+        assert!(signed_in.password_must_change);
+        assert_status(wrong, tonic::Code::Unauthenticated, crate::grpc::admin::REFUSED, &[]);
+        let path = "/scaffold.admin.v1.AdminService/SignIn".to_owned();
+        assert_eq!(logs(&served).await, [(None, path.clone(), None), (None, path, None)]);
+    }
+
+    #[tokio::test]
+    async fn a_request_over_the_bound_is_refused_before_decoding_and_writes_no_log() {
+        let served = crate::testing::Served::start().await.unwrap();
+        let mut client = client(&served.admin_url).await;
+        let bound = 64 * 1024;
+        let ask = async |client: &mut Client, bytes: usize| {
+            let request = crate::proto::admin::SignInRequest {
+                email: "a".repeat(bytes),
+                password: String::new(),
+                second_factor: None,
+            };
+            client.sign_in(request).await.map(drop)
+        };
+
+        let over = ask(&mut client, bound).await;
+        let under = ask(&mut client, bound - 8).await;
+
+        assert_eq!(over.unwrap_err().code(), tonic::Code::OutOfRange);
+        assert_eq!(under.unwrap_err().code(), tonic::Code::InvalidArgument);
+        let path = "/scaffold.admin.v1.AdminService/SignIn".to_owned();
+        assert_eq!(logs(&served).await, [(None, path, Some(3))]);
     }
 }

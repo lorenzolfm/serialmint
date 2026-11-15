@@ -7,10 +7,11 @@ pub enum KeyId {
     Sensitive = 1,
     Regular = 2,
     Totp = 3,
+    AdminLog = 4,
 }
 
 impl KeyId {
-    pub const ALL: [Self; 3] = [Self::Sensitive, Self::Regular, Self::Totp];
+    pub const ALL: [Self; 4] = [Self::Sensitive, Self::Regular, Self::Totp, Self::AdminLog];
 
     #[must_use]
     pub const fn to_bytes(self) -> [u8; ID_BYTES] {
@@ -49,6 +50,8 @@ pub enum Regular {}
 
 pub enum Totp {}
 
+pub enum AdminLog {}
+
 impl Class for Sensitive {
     const ID: KeyId = KeyId::Sensitive;
 }
@@ -61,12 +64,17 @@ impl Class for Totp {
     const ID: KeyId = KeyId::Totp;
 }
 
+impl Class for AdminLog {
+    const ID: KeyId = KeyId::AdminLog;
+}
+
 mod sealed {
     pub trait Sealed {}
 
     impl Sealed for crate::key::Sensitive {}
     impl Sealed for crate::key::Regular {}
     impl Sealed for crate::key::Totp {}
+    impl Sealed for crate::key::AdminLog {}
 }
 
 pub struct Key(pub(crate) Box<zeroize::Zeroizing<[u8; KEY_BYTES]>>);
@@ -90,6 +98,7 @@ pub struct Keys {
     pub sensitive: Key,
     pub regular: Key,
     pub totp: Key,
+    pub admin_log: Key,
 }
 
 #[cfg(test)]

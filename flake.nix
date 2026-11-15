@@ -111,11 +111,13 @@
 
           deps = craneLib.buildDepsOnly common;
 
-          scaffold = craneLib.buildPackage (
+          tested = craneLib.buildPackage (
             common
             // {
+              pnameSuffix = "-tested";
               src = testSrc;
               cargoArtifacts = deps;
+              doInstallCargoArtifacts = true;
               nativeCheckInputs = common.nativeCheckInputs ++ [ sandboxTestPostgres ];
 
               __darwinAllowLocalNetworking = true;
@@ -133,6 +135,14 @@
                   ${doctestLimit} cargo test --profile "$CARGO_PROFILE" --doc --locked ${testRun}
                 )
               '';
+            }
+          );
+
+          scaffold = craneLib.buildPackage (
+            common
+            // {
+              cargoArtifacts = tested;
+              doCheck = false;
 
               meta = {
                 description = "A Rust service to copy and build on";
@@ -141,6 +151,7 @@
                 platforms = systems;
               };
             }
+            // pkgs.lib.optionalAttrs (self ? rev) { SCAFFOLD_COMMIT = self.rev; }
           );
 
           binary = pkgs.lib.getExe scaffold;

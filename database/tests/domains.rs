@@ -170,6 +170,7 @@ fn sealed_bytea_takes_bytes_exactly_when_the_domain_of_each_class_does() {
     sealed_takes_bytes_exactly_when_its_domain_does::<seal::Sensitive>("sealed_sensitive").unwrap();
     sealed_takes_bytes_exactly_when_its_domain_does::<seal::Regular>("sealed_regular").unwrap();
     sealed_takes_bytes_exactly_when_its_domain_does::<seal::Totp>("sealed_totp").unwrap();
+    sealed_takes_bytes_exactly_when_its_domain_does::<seal::AdminLog>("sealed_admin_log").unwrap();
 }
 
 #[test]
@@ -546,4 +547,151 @@ async fn each_get_with_a_count_reads_no_row_past_the_one_after_it() {
     let updated = "SELECT count(*) FROM samples WHERE non_negative_integer = 7";
     let updated: i64 = client.query_one(updated, &[]).await.unwrap().get(0);
     assert_eq!(updated, 0);
+}
+
+fn method_name() -> impl proptest::strategy::Strategy<Value = String> {
+    let character = proptest::prop_oneof![
+        4 => proptest::char::range('A', 'Z'),
+        4 => proptest::char::range('a', 'z'),
+        2 => proptest::char::range('0', '9'),
+        1 => proptest::sample::select(vec!['.', '/', ' ', '\n', 'É', 'ß', '_']),
+    ];
+    let max = database::queries::admin_logs::METHOD_NAME_BYTES_MAX;
+    let length = proptest::prop_oneof![
+        proptest::strategy::Just(0),
+        proptest::strategy::Just(max),
+        proptest::strategy::Just(max + 1),
+        0..max + 4
+    ];
+    length.prop_flat_map(move |length| {
+        proptest::collection::vec(character.clone(), length).prop_map(String::from_iter)
+    })
+}
+
+#[test]
+fn a_method_is_one_of_the_admin_service_exactly_when_the_domain_takes_its_path() {
+    let max = database::queries::admin_logs::METHOD_NAME_BYTES_MAX;
+    agrees(
+        &method_name(),
+        "SELECT $1::text::admin_method",
+        |name| format!("/{}/{name}", database::queries::admin_logs::SERVICE),
+        |name| {
+            database::queries::admin_logs::Method::check(
+                database::queries::admin_logs::SERVICE,
+                &name,
+            )
+            .is_ok()
+        },
+        |name| match name.chars().next() {
+            None => "empty",
+            Some(_) if name.len() > max => "long",
+            Some(first) if !first.is_ascii_uppercase() => "not a capital first",
+            Some(_) if name.chars().all(|character| character.is_ascii_alphanumeric()) => "a name",
+            Some(_) => "with another character",
+        },
+        &["empty", "long", "not a capital first", "a name", "with another character"],
+    )
+    .unwrap();
+}
+
+#[test]
+fn a_method_of_another_service_is_refused() {
+    let of = |service: &str| database::queries::admin_logs::Method::new(service, "WhoAmI");
+
+    assert_eq!(of("scaffold.admin.v1.AdminService").unwrap().name(), "WhoAmI");
+    for service in ["scaffold.v1.ScaffoldService", "", "scaffold.admin.v1.AdminServic"] {
+        assert_eq!(of(service), Err(database::queries::admin_logs::NotAMethod::OtherService));
+    }
+}
+
+#[test]
+fn a_commit_is_40_lowercase_hex_digits_exactly_when_the_domain_takes_it() {
+    let digits = database::queries::admin_logs::COMMIT_DIGITS;
+    let hex = proptest::sample::select("0123456789abcdef".chars().collect::<Vec<_>>());
+    let character = proptest::prop_oneof![
+        8 => hex.clone(),
+        1 => proptest::sample::select(vec!['A', 'F', 'g', 'z', ' ', 'é']),
+    ];
+    let length = proptest::prop_oneof![
+        proptest::strategy::Just(digits - 1),
+        proptest::strategy::Just(digits),
+        proptest::strategy::Just(digits + 1),
+        0..digits + 2
+    ];
+    let of = |character: proptest::strategy::BoxedStrategy<char>| {
+        length.clone().prop_flat_map(move |length| {
+            proptest::collection::vec(character.clone(), length).prop_map(String::from_iter)
+        })
+    };
+    agrees(
+        &proptest::prop_oneof![of(hex.boxed()), of(character.boxed())],
+        "SELECT $1::text::git_commit",
+        Clone::clone,
+        |text| database::queries::admin_logs::Commit::new(&text).is_ok(),
+        |text| {
+            let hex = text.chars().all(|character| matches!(character, '0'..='9' | 'a'..='f'));
+            match (text.chars().count() == digits, hex) {
+                (true, true) => "a commit",
+                (true, false) => "of another character",
+                (false, _) => "of another length",
+            }
+        },
+        &["a commit", "of another character", "of another length"],
+    )
+    .unwrap();
+}
+
+#[test]
+fn a_trace_id_is_16_bytes_not_all_zero_exactly_when_the_domain_takes_it() {
+    let bytes = database::queries::admin_logs::TRACE_ID_BYTES;
+    let length = proptest::prop_oneof![
+        3 => proptest::strategy::Just(bytes),
+        1 => bytes - 2..bytes + 2
+    ];
+    let held = proptest::prop_oneof![
+        1 => proptest::strategy::Just(vec![0; bytes]),
+        4 => length.prop_flat_map(|length| {
+            proptest::collection::vec(proptest::arbitrary::any::<u8>(), length)
+        }),
+    ];
+    agrees(
+        &held,
+        "SELECT $1::bytea::trace_id",
+        Clone::clone,
+        |held| {
+            <[u8; 16]>::try_from(held)
+                .ok()
+                .and_then(database::queries::admin_logs::TraceId::new)
+                .is_some()
+        },
+        |held| match (held.len() == bytes, held.iter().all(|byte| *byte == 0)) {
+            (true, true) => "all zero",
+            (true, false) => "a trace id",
+            (false, _) => "of another length",
+        },
+        &["all zero", "a trace id", "of another length"],
+    )
+    .unwrap();
+}
+
+#[test]
+fn a_code_is_one_of_grpc_s_exactly_when_the_domain_takes_it() {
+    let max = i32::from(database::queries::admin_logs::CODE_MAX);
+    agrees(
+        &(-3_i32..max + 4),
+        "SELECT $1::int2::grpc_code",
+        |code| i16::try_from(*code).unwrap(),
+        |code| database::queries::admin_logs::Code::try_from(code).is_ok(),
+        |code| match *code {
+            code if code < 0 => "negative",
+            code if code > max => "past the last",
+            _ => "a code",
+        },
+        &["negative", "past the last", "a code"],
+    )
+    .unwrap();
+    assert_eq!(
+        database::queries::admin_logs::Code::try_from(i32::MAX),
+        Err(database::queries::admin_logs::UnknownCode(i32::MAX))
+    );
 }

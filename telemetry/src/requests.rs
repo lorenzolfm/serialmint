@@ -391,6 +391,16 @@ impl Drop for Record {
     }
 }
 
+pub const TRACE_ID_BYTES: usize = 16;
+
+#[must_use]
+pub fn trace_id() -> Option<[u8; TRACE_ID_BYTES]> {
+    let context = tracing::Span::current().context();
+    let span = context.span();
+    let span_context = span.span_context();
+    span_context.is_valid().then(|| span_context.trace_id().to_bytes())
+}
+
 #[cfg(test)]
 mod tests {
     use http_body::Body as _;
@@ -894,6 +904,37 @@ mod tests {
         assert_eq!(lines.len(), 1);
         assert!(!lines[0].contains("trace_id"), "{lines:?}");
         assert_eq!(recorded.spans().len(), 0);
+    }
+
+    fn trace_id_in_the_handler(with_opentelemetry: bool) -> Option<[u8; 16]> {
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let held = std::sync::Arc::clone(&seen);
+        recording(with_opentelemetry, async move |meter| {
+            let answer = move |_: http::Request<()>| {
+                let held = std::sync::Arc::clone(&held);
+                async move {
+                    *held.lock().unwrap() = Some(crate::requests::trace_id());
+                    Ok::<_, std::convert::Infallible>(http::Response::new(Frames::new(None)))
+                }
+            };
+            let traced =
+                crate::requests::Requests::http(meter, ROUTE_OF).layer(tower::service_fn(answer));
+            let request = http::Request::get("/healthz")
+                .header("traceparent", format!("00-{TRACE}-{PARENT}-01"))
+                .body(())
+                .unwrap();
+            drain(&mut traced.oneshot(request).await.unwrap().into_body()).await;
+        });
+        let seen = seen.lock().unwrap().take();
+        seen.expect("the handler ran")
+    }
+
+    #[test]
+    fn a_handler_reads_its_request_s_trace_id_and_none_with_no_opentelemetry_layer() {
+        let traced = trace_id_in_the_handler(true).unwrap();
+        assert_eq!(opentelemetry::trace::TraceId::from_bytes(traced).to_string(), TRACE);
+        assert_eq!(trace_id_in_the_handler(false), None);
+        assert_eq!(crate::requests::trace_id(), None);
     }
 
     struct Busy;

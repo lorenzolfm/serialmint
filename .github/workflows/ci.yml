@@ -188,6 +188,7 @@ jobs:
           sensitive=$(openssl rand -base64 32)
           regular=$(openssl rand -base64 32)
           totp=$(openssl rand -base64 32)
+          admin_log=$(openssl rand -base64 32)
           blind_index_key=$(openssl rand -base64 64)
           blind_index_key=${blind_index_key//$'\n'/}
           container=$(docker run --detach --read-only --network host \
@@ -198,6 +199,7 @@ jobs:
             --env CIPHER_KEY_SENSITIVE="$sensitive" \
             --env CIPHER_KEY_REGULAR="$regular" \
             --env CIPHER_KEY_TOTP="$totp" \
+            --env CIPHER_KEY_ADMIN_LOG="$admin_log" \
             --env BLIND_INDEX_KEY="$blind_index_key" \
             "$image")
           timeout 10 docker wait "$container" || true

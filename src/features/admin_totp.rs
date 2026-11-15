@@ -1303,6 +1303,7 @@ pub(crate) mod tests {
             sensitive: key("U1NTU1NTU1NTU1NTU1NTU1NTU1NTU1NTU1NTU1NTU1M="),
             regular: key("UlJSUlJSUlJSUlJSUlJSUlJSUlJSUlJSUlJSUlJSUlI="),
             totp: key("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="),
+            admin_log: key("TExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTEw="),
         })
         .unwrap();
         let right = database::queries::admin_user_auth_attempts::PasswordCheck::Matches;

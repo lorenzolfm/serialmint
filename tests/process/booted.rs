@@ -156,6 +156,7 @@ fn command(
         crate::SENSITIVE,
         crate::REGULAR,
         crate::TOTP,
+        crate::ADMIN_LOG,
         crate::BLIND_INDEX,
         ("SERVICE_VERSION", VERSION),
     ];

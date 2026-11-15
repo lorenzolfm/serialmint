@@ -10,7 +10,7 @@ use tracing_subscriber::util::SubscriberInitExt as _;
 
 pub use crate::{
     filter::{Filter, FilterError},
-    requests::{Requests, RouteOf, Traced, TracedBody, TracedFuture},
+    requests::{Requests, RouteOf, TRACE_ID_BYTES, Traced, TracedBody, TracedFuture, trace_id},
     settings::{
         Endpoint, Endpoints, Headers, Logs, LogsExporter, Protocol, ResourceAttributes,
         SettingError,

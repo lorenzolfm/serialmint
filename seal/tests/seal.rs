@@ -6,6 +6,7 @@ macro_rules! for_each_class {
         $test::<seal::Sensitive>();
         $test::<seal::Regular>();
         $test::<seal::Totp>();
+        $test::<seal::AdminLog>();
     };
 }
 
@@ -14,14 +15,15 @@ fn sensitive(cipher: &impl seal::Seal, plaintext: &[u8]) -> Result<Vec<u8>, seal
     Ok(sealed.into_bytes())
 }
 
-const CLASSES: [seal::KeyId; 3] = [seal::Sensitive::ID, seal::Regular::ID, seal::Totp::ID];
+const CLASSES: [seal::KeyId; 4] =
+    [seal::Sensitive::ID, seal::Regular::ID, seal::Totp::ID, seal::AdminLog::ID];
 
 #[test]
 fn each_class_is_a_type_of_its_id() {
     assert_eq!(CLASSES, seal::KeyId::ALL);
     assert_eq!(
-        (seal::Sensitive::ID, seal::Regular::ID, seal::Totp::ID),
-        (seal::KeyId::Sensitive, seal::KeyId::Regular, seal::KeyId::Totp)
+        (seal::Sensitive::ID, seal::Regular::ID, seal::Totp::ID, seal::AdminLog::ID),
+        (seal::KeyId::Sensitive, seal::KeyId::Regular, seal::KeyId::Totp, seal::KeyId::AdminLog)
     );
 }
 
@@ -30,6 +32,7 @@ fn pinned(id: seal::KeyId) -> [u8; 2] {
         seal::KeyId::Sensitive => [0x00, 0x01],
         seal::KeyId::Regular => [0x00, 0x02],
         seal::KeyId::Totp => [0x00, 0x03],
+        seal::KeyId::AdminLog => [0x00, 0x04],
     }
 }
 
@@ -41,7 +44,10 @@ fn each_key_id_is_two_pinned_bytes_at_the_start_of_its_ciphertexts() {
         assert_eq!(sealed.as_bytes().len(), seal::OVERHEAD_BYTES + b"a value".len());
     }
 
-    assert_eq!(seal::KeyId::ALL, [seal::KeyId::Sensitive, seal::KeyId::Regular, seal::KeyId::Totp]);
+    assert_eq!(
+        seal::KeyId::ALL,
+        [seal::KeyId::Sensitive, seal::KeyId::Regular, seal::KeyId::Totp, seal::KeyId::AdminLog]
+    );
     for id in seal::KeyId::ALL {
         assert_eq!(id.to_bytes(), pinned(id), "{id:?}");
     }
@@ -115,7 +121,7 @@ fn a_ciphertext_shorter_than_an_id_a_nonce_and_a_tag_is_refused() {
 fn an_unknown_key_id_is_refused_and_named() {
     let cipher = seal::testing::cipher();
     let sealed = sensitive(&cipher, b"a value").unwrap();
-    for (bytes, id) in [([0x00, 0x00], 0), ([0x00, 0x04], 4), ([0xff, 0xff], u16::MAX)] {
+    for (bytes, id) in [([0x00, 0x00], 0), ([0x00, 0x05], 5), ([0xff, 0xff], u16::MAX)] {
         let mut changed = sealed.clone();
         changed[..2].copy_from_slice(&bytes);
 
@@ -190,6 +196,7 @@ fn only_the_key_that_sealed_a_ciphertext_opens_it() {
         sensitive: key("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="),
         regular: key("AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE="),
         totp: key("AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI="),
+        admin_log: key("AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwM="),
     })
     .unwrap();
     let refused = other.open::<seal::Sensitive, Vec<u8>, _>(sealed.as_slice());
@@ -229,16 +236,18 @@ fn a_key_is_base64_of_32_bytes() {
     assert_eq!(parse(&format!("{}AA==", "A".repeat(40))), Err(seal::KeyError::Length(31)));
     assert_eq!(parse(&"A".repeat(44)), Err(seal::KeyError::Length(33)));
 
-    let (sensitive, regular, totp) = (
+    let (sensitive, regular, totp, admin_log) = (
         "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=",
         "HxwdHB0bGhkYFxYVFBMSERAPDg0MCwoJCAcGBQQDAgE=",
         "VFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFQ=",
+        "TExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTEw=",
     );
     let cipher = || {
         seal::Cipher::new(seal::Keys {
             sensitive: sensitive.parse().unwrap(),
             regular: regular.parse().unwrap(),
             totp: totp.parse().unwrap(),
+            admin_log: admin_log.parse().unwrap(),
         })
         .unwrap()
     };
@@ -248,23 +257,28 @@ fn a_key_is_base64_of_32_bytes() {
 
 #[test]
 fn two_classes_with_one_key_are_refused() {
-    const KEYS: [&str; 3] = [
+    const KEYS: [&str; 4] = [
         "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
         "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=",
         "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=",
+        "AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwM=",
     ];
     let key = |index: usize| KEYS[index].parse::<seal::Key>().unwrap();
     let same = [
-        ([0, 0, 1], seal::KeyId::Sensitive, seal::KeyId::Regular, "Sensitive and Regular"),
-        ([0, 1, 0], seal::KeyId::Sensitive, seal::KeyId::Totp, "Sensitive and Totp"),
-        ([1, 0, 0], seal::KeyId::Regular, seal::KeyId::Totp, "Regular and Totp"),
-        ([0, 0, 0], seal::KeyId::Sensitive, seal::KeyId::Regular, "Sensitive and Regular"),
+        ([0, 0, 1, 2], seal::KeyId::Sensitive, seal::KeyId::Regular, "Sensitive and Regular"),
+        ([0, 1, 0, 2], seal::KeyId::Sensitive, seal::KeyId::Totp, "Sensitive and Totp"),
+        ([0, 1, 2, 0], seal::KeyId::Sensitive, seal::KeyId::AdminLog, "Sensitive and AdminLog"),
+        ([1, 0, 0, 2], seal::KeyId::Regular, seal::KeyId::Totp, "Regular and Totp"),
+        ([1, 0, 2, 0], seal::KeyId::Regular, seal::KeyId::AdminLog, "Regular and AdminLog"),
+        ([1, 2, 0, 0], seal::KeyId::Totp, seal::KeyId::AdminLog, "Totp and AdminLog"),
+        ([0, 0, 0, 0], seal::KeyId::Sensitive, seal::KeyId::Regular, "Sensitive and Regular"),
     ];
-    for ([sensitive, regular, totp], first, second, named) in same {
+    for ([sensitive, regular, totp, admin_log], first, second, named) in same {
         let refused = seal::Cipher::new(seal::Keys {
             sensitive: key(sensitive),
             regular: key(regular),
             totp: key(totp),
+            admin_log: key(admin_log),
         });
 
         let error = refused.err().unwrap();
@@ -272,6 +286,6 @@ fn two_classes_with_one_key_are_refused() {
         let message = format!("one key for {named}, where each class has its own");
         assert_eq!(error.to_string(), message);
     }
-    let differ = seal::Keys { sensitive: key(0), regular: key(1), totp: key(2) };
+    let differ = seal::Keys { sensitive: key(0), regular: key(1), totp: key(2), admin_log: key(3) };
     assert!(seal::Cipher::new(differ).is_ok());
 }

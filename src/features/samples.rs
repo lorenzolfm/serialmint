@@ -881,6 +881,7 @@ mod tests {
             sensitive: key("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="),
             regular: key("AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE="),
             totp: key("AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI="),
+            admin_log: key("AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwM="),
         })
         .unwrap();
         let indexes = blind_index::testing::indexes();

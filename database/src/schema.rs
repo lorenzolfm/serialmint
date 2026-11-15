@@ -14,6 +14,10 @@ pub mod sql_types {
     pub struct AdminAuthOutcome;
 
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "admin_method"))]
+    pub struct AdminMethod;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
     #[diesel(postgres_type(name = "admin_password_source"))]
     pub struct AdminPasswordSource;
 
@@ -48,6 +52,14 @@ pub mod sql_types {
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
     #[diesel(postgres_type(name = "cron_outcome"))]
     pub struct CronOutcome;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "git_commit"))]
+    pub struct GitCommit;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "grpc_code"))]
+    pub struct GrpcCode;
 
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
     #[diesel(postgres_type(name = "hostname"))]
@@ -94,6 +106,10 @@ pub mod sql_types {
     pub struct PositiveSmallint;
 
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "sealed_admin_log"))]
+    pub struct SealedAdminLog;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
     #[diesel(postgres_type(name = "sealed_regular"))]
     pub struct SealedRegular;
 
@@ -114,8 +130,40 @@ pub mod sql_types {
     pub struct Tautology;
 
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "trace_id"))]
+    pub struct TraceId;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
     #[diesel(postgres_type(name = "uuidv7"))]
     pub struct Uuidv7;
+}
+
+diesel::table! {
+    use diesel::sql_types::*;
+    use super::sql_types::GrpcCode;
+
+    admin_log_answers (admin_log_id) {
+        admin_log_id -> Int8,
+        code -> GrpcCode,
+    }
+}
+
+diesel::table! {
+    use diesel::sql_types::*;
+    use super::sql_types::AdminMethod;
+    use super::sql_types::SealedAdminLog;
+    use super::sql_types::GitCommit;
+    use super::sql_types::TraceId;
+
+    admin_logs (id) {
+        id -> Int8,
+        admin_session_id -> Nullable<Int8>,
+        method -> AdminMethod,
+        body -> Nullable<SealedAdminLog>,
+        commit -> Nullable<GitCommit>,
+        trace_id -> Nullable<TraceId>,
+        at -> Timestamptz,
+    }
 }
 
 diesel::table! {
@@ -257,6 +305,7 @@ diesel::table! {
     use super::sql_types::SealedRegular;
     use super::sql_types::BlindIndex;
     use super::sql_types::SealedTotp;
+    use super::sql_types::SealedAdminLog;
 
     key_checks (id) {
         id -> Tautology,
@@ -265,6 +314,7 @@ diesel::table! {
         regular -> SealedRegular,
         blind_index -> BlindIndex,
         totp -> SealedTotp,
+        admin_log -> SealedAdminLog,
     }
 }
 
@@ -334,6 +384,8 @@ diesel::table! {
     }
 }
 
+diesel::joinable!(admin_log_answers -> admin_logs (admin_log_id));
+diesel::joinable!(admin_logs -> admin_sessions (admin_session_id));
 diesel::joinable!(admin_sessions -> admin_user_auth_attempts (sign_in_attempt_id));
 diesel::joinable!(admin_sessions -> admin_users (admin_user_id));
 diesel::joinable!(admin_user_auth_attempts -> admin_users (admin_user_id));

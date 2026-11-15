@@ -54,6 +54,8 @@ const SENSITIVE: (&str, &str) =
 const REGULAR: (&str, &str) =
     ("CIPHER_KEY_REGULAR", "HxwdHB0bGhkYFxYVFBMSERAPDg0MCwoJCAcGBQQDAgE=");
 const TOTP: (&str, &str) = ("CIPHER_KEY_TOTP", "VFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFQ=");
+const ADMIN_LOG: (&str, &str) =
+    ("CIPHER_KEY_ADMIN_LOG", "TExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTEw=");
 const BLIND_INDEX: (&str, &str) = (
     "BLIND_INDEX_KEY",
     "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8gISIjJCUmJygpKissLS4vMDEyMzQ1Njc4OTo7PD0+Pw==",
@@ -90,6 +92,7 @@ async fn serves_on_each_socket_until_sigterm() {
             SENSITIVE,
             REGULAR,
             TOTP,
+            ADMIN_LOG,
             BLIND_INDEX,
             LOG,
             VERSION,
@@ -404,7 +407,7 @@ fn sockets() -> String {
 }
 
 fn others() -> String {
-    [SENSITIVE, REGULAR, TOTP, BLIND_INDEX, LOG, VERSION, DRAIN, MIGRATE_WAIT]
+    [SENSITIVE, REGULAR, TOTP, ADMIN_LOG, BLIND_INDEX, LOG, VERSION, DRAIN, MIGRATE_WAIT]
         .map(|(key, value)| format!("{key}={value}\n"))
         .concat()
 }
@@ -503,6 +506,7 @@ async fn a_socket_that_cant_be_bound_stops_the_boot_and_is_logged() {
             SENSITIVE,
             REGULAR,
             TOTP,
+            ADMIN_LOG,
             BLIND_INDEX,
             LOG,
             VERSION,

@@ -9,11 +9,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .file_descriptor_set_path(std::path::Path::new(&out_dir).join("scaffold.v1.bin"))
         .compile_protos(&["proto/scaffold/v1/scaffold.proto"], &["proto"])?;
 
+    let mut named = tonic_prost_build::Config::new();
+    named.enable_type_names();
     tonic_prost_build::configure()
         .client_mod_attribute(".", "#[cfg(test)]")
         .skip_debug(["."])
         .file_descriptor_set_path(std::path::Path::new(&out_dir).join("scaffold.admin.v1.bin"))
-        .compile_protos(&["proto/scaffold/admin/v1/admin.proto"], &["proto"])?;
+        .compile_with_config(named, &["proto/scaffold/admin/v1/admin.proto"], &["proto"])?;
 
     Ok(())
 }

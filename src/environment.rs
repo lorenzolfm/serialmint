@@ -47,6 +47,7 @@ impl Settings {
                 sensitive: sources.key(key_setting(seal::KeyId::Sensitive))?.into_exposed(),
                 regular: sources.key(key_setting(seal::KeyId::Regular))?.into_exposed(),
                 totp: sources.key(key_setting(seal::KeyId::Totp))?.into_exposed(),
+                admin_log: sources.key(key_setting(seal::KeyId::AdminLog))?.into_exposed(),
             })
             .map_err(|error @ seal::SameKeys(first, second)| {
                 format!("{}, {}: {error}", key_setting(first), key_setting(second))
@@ -84,6 +85,7 @@ pub(crate) const fn key_setting(id: seal::KeyId) -> &'static str {
         seal::KeyId::Sensitive => "CIPHER_KEY_SENSITIVE",
         seal::KeyId::Regular => "CIPHER_KEY_REGULAR",
         seal::KeyId::Totp => "CIPHER_KEY_TOTP",
+        seal::KeyId::AdminLog => "CIPHER_KEY_ADMIN_LOG",
     }
 }
 
@@ -765,9 +767,13 @@ D=postgres://host/db?options=-c%20x=y
             include_str!("../.env"),
         )
         .unwrap();
-        for key in
-            ["CIPHER_KEY_SENSITIVE", "CIPHER_KEY_REGULAR", "CIPHER_KEY_TOTP", "BLIND_INDEX_KEY"]
-        {
+        for key in [
+            "CIPHER_KEY_SENSITIVE",
+            "CIPHER_KEY_REGULAR",
+            "CIPHER_KEY_TOTP",
+            "CIPHER_KEY_ADMIN_LOG",
+            "BLIND_INDEX_KEY",
+        ] {
             let value = tracked[key].as_str();
 
             let pairs = [(key, value)];
