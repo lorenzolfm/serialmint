@@ -11,8 +11,8 @@ pub use self::{
         SealedByteaError,
     },
     ids::{
-        AdminAuthAttemptId, AdminLogId, AdminSessionId, AdminTotpEnrolmentId, AdminTotpId,
-        AdminUserId, SampleId,
+        AdminAuthAttemptId, AdminLogId, AdminPermissionId, AdminSessionId, AdminTotpEnrolmentId,
+        AdminTotpId, AdminUserId, SampleId,
     },
     integer::{
         Negative, NonNegativeBigint, NonNegativeInteger, NonNegativeSmallint, NotPositive,

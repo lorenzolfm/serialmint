@@ -83,6 +83,7 @@ impl diesel::serialize::ToSql<crate::schema::sql_types::Hostname, diesel::pg::Pg
 )]
 #[diesel(table_name = crate::schema::admin_users, check_for_backend(diesel::pg::Pg))]
 pub struct Created {
+    pub id: crate::types::AdminUserId,
     pub public_id: crate::types::Uuidv7,
     pub created_at: time::OffsetDateTime,
 }
@@ -113,8 +114,8 @@ pub async fn create(
         crate::schema::admin_users::created_on_host.eq(created_on_host),
     ));
     let made: Made = insert.returning(Made::as_returning()).get_one(connection).await?;
-    let stored = Created { public_id: made.public_id, created_at: made.created_at };
-    assert_eq!(stored, Created { public_id, created_at: now.get() });
+    let stored = Created { id: made.id, public_id: made.public_id, created_at: made.created_at };
+    assert_eq!(stored, Created { id: made.id, public_id, created_at: now.get() });
     crate::queries::admin_user_passwords::issue_first(connection, made.id, password_hash).await?;
     Ok(stored)
 }
@@ -223,4 +224,57 @@ pub async fn deactivate(
         .set(crate::schema::admin_users::deactivated_at.eq(now))
         .execute_one(connection)
         .await
+}
+
+pub async fn find_by_public_id(
+    connection: &mut crate::ReadConnection<'_>,
+    public_id: crate::types::Uuidv7,
+) -> Result<Option<Admin>, crate::Error> {
+    let row = crate::schema::admin_users::table
+        .filter(crate::schema::admin_users::public_id.eq(public_id))
+        .select(Row::as_select())
+        .load_at_most_one(connection)
+        .await?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    let password = crate::queries::admin_user_passwords::find(connection, row.id).await?;
+    Ok(Some(with_its(row, password)))
+}
+
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    diesel::deserialize::Queryable,
+    diesel::expression::Selectable,
+)]
+#[diesel(table_name = crate::schema::admin_users, check_for_backend(diesel::pg::Pg))]
+pub struct Named {
+    pub id: crate::types::AdminUserId,
+    pub public_id: crate::types::Uuidv7,
+}
+
+pub async fn public_ids(
+    connection: &mut crate::ReadConnection<'_>,
+    ids: &[crate::types::AdminUserId],
+) -> Result<Vec<Named>, crate::Error> {
+    let Ok(count) = u16::try_from(ids.len()) else {
+        unreachable!("{}: a page names a bounded number of admins", ids.len());
+    };
+    for pair in ids.windows(2) {
+        assert!(*pair[0] < *pair[1], "ids asked for in order, once each: {}", *pair[0]);
+    }
+    let found: Vec<Named> = crate::schema::admin_users::table
+        .filter(crate::schema::admin_users::id.eq_any(ids.iter().copied()))
+        .select(Named::as_select())
+        .load_at_most(connection, count)
+        .await?;
+    for named in &found {
+        assert!(ids.contains(&named.id), "{}: an admin asked for", *named.id);
+    }
+    assert_eq!(found.len(), ids.len(), "every admin asked for exists");
+    Ok(found)
 }

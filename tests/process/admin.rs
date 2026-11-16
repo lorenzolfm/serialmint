@@ -85,10 +85,11 @@ async fn admin_create_makes_an_admin_and_shows_its_password_once() {
     let stdout = String::from_utf8(made.stdout).unwrap();
     assert_eq!(String::from_utf8(made.stderr).unwrap(), "");
     assert!(made.status.success(), "{:?}", made.status);
-    assert_eq!(stdout.lines().count(), 4, "{stdout}");
+    assert_eq!(stdout.lines().count(), 5, "{stdout}");
     let (public_id, password) = (shown(&stdout, "public id"), shown(&stdout, "password"));
     let _: &str = shown(&stdout, "created at");
     let host = shown(&stdout, "created on");
+    assert_eq!(shown(&stdout, "granted"), "/scaffold.admin.v1.AdminService/GrantPermission");
     let client = client(test_database.url()).await;
     let [(stored_id, hash, stored_host)] = <[_; 1]>::try_from(admins(&client).await).unwrap();
     assert_eq!(stored_id, public_id);
@@ -110,6 +111,32 @@ async fn admin_create_makes_an_admin_and_shows_its_password_once() {
     let hasher = password::Hasher::new(std::num::NonZeroU8::MIN);
     let verified = hasher.slot().unwrap().verify(&shown, &hash);
     assert_eq!(verified, Ok(password::Verified::Matches { rehash: false }));
+}
+
+#[tokio::test]
+async fn admin_create_grants_grant_permission_to_the_first_admin_alone() {
+    let test_database = database::testing::test_database().await;
+    let name = "admin_create_grants_the_first_admin";
+
+    let first = run(name, test_database.url(), KEYS, "first@example.com\n").await;
+    let second = run(name, test_database.url(), KEYS, "second@example.com\n").await;
+
+    assert!(first.status.success() && second.status.success(), "{first:?} {second:?}");
+    let first = String::from_utf8(first.stdout).unwrap();
+    let second = String::from_utf8(second.stdout).unwrap();
+    assert_eq!(shown(&first, "granted"), "/scaffold.admin.v1.AdminService/GrantPermission");
+    assert_eq!(shown(&second, "granted"), "nothing");
+    let client = client(test_database.url()).await;
+    let select = "SELECT public_id::text, method::text, granted_by_admin_user_id IS NULL,
+                    expires_at IS NULL, revoked_at IS NULL
+                  FROM admin_user_permissions JOIN admin_users ON admin_users.id = admin_user_id";
+    let rows = client.query(select, &[]).await.unwrap();
+    let grants: Vec<(String, String, bool, bool, bool)> = rows
+        .iter()
+        .map(|row| (row.get(0), row.get(1), row.get(2), row.get(3), row.get(4)))
+        .collect();
+    let path = "/scaffold.admin.v1.AdminService/GrantPermission".to_owned();
+    assert_eq!(grants, [(shown(&first, "public id").to_owned(), path, true, true, true)]);
 }
 
 #[tokio::test]

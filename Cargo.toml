@@ -56,6 +56,8 @@ tracing-opentelemetry = { workspace = true }
 tracing-subscriber = { workspace = true }
 
 [build-dependencies]
+prost = { workspace = true }
+prost-types = { workspace = true }
 tonic-prost-build = { workspace = true }
 
 [lints]

@@ -815,6 +815,14 @@ impl<Row> Page<Row> {
         self.rows
     }
 
+    #[must_use]
+    pub fn map<Mapped>(self, map: impl FnMut(Row) -> Mapped) -> Page<Mapped> {
+        let count = self.rows.len();
+        let rows: Vec<Mapped> = self.rows.into_iter().map(map).collect();
+        assert_eq!(rows.len(), count);
+        Page { rows, more: self.more }
+    }
+
     pub fn try_map<Mapped, E>(
         self,
         map: impl FnMut(Row) -> Result<Mapped, E>,

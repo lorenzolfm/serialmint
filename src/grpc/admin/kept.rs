@@ -1,15 +1,5 @@
-pub(crate) trait Kept: prost::Message + prost::Name + Sized {
+pub(crate) trait Kept: prost::Message + crate::grpc::admin::Called + Sized {
     fn kept(&self) -> Self;
-}
-
-pub(crate) const fn rpc_of(request: &'static str) -> Option<&'static str> {
-    let Some((rpc, b"Request")) = request.as_bytes().split_last_chunk::<7>() else {
-        return None;
-    };
-    match str::from_utf8(rpc) {
-        Ok(rpc) => Some(rpc),
-        Err(_) => None,
-    }
 }
 
 fn blank<T>(_: &T) -> String {
@@ -95,6 +85,58 @@ impl Kept for crate::proto::admin::RemoveTotpRequest {
     }
 }
 
+impl Kept for crate::proto::admin::GrantPermissionRequest {
+    fn kept(&self) -> Self {
+        let Self { public_id, method, password, expiry, second_factor } = self;
+        let second_factor = second_factor.as_ref().map(|given| match given {
+            crate::proto::admin::grant_permission_request::SecondFactor::TotpCode(code) => {
+                crate::proto::admin::grant_permission_request::SecondFactor::TotpCode(blank(code))
+            },
+            crate::proto::admin::grant_permission_request::SecondFactor::RecoveryCode(code) => {
+                crate::proto::admin::grant_permission_request::SecondFactor::RecoveryCode(blank(
+                    code,
+                ))
+            },
+        });
+        Self {
+            public_id: public_id.clone(),
+            method: method.clone(),
+            password: blank(password),
+            expiry: *expiry,
+            second_factor,
+        }
+    }
+}
+
+impl Kept for crate::proto::admin::RevokePermissionRequest {
+    fn kept(&self) -> Self {
+        let Self { public_id, method, password, second_factor } = self;
+        let second_factor = second_factor.as_ref().map(|given| match given {
+            crate::proto::admin::revoke_permission_request::SecondFactor::TotpCode(code) => {
+                crate::proto::admin::revoke_permission_request::SecondFactor::TotpCode(blank(code))
+            },
+            crate::proto::admin::revoke_permission_request::SecondFactor::RecoveryCode(code) => {
+                crate::proto::admin::revoke_permission_request::SecondFactor::RecoveryCode(blank(
+                    code,
+                ))
+            },
+        });
+        Self {
+            public_id: public_id.clone(),
+            method: method.clone(),
+            password: blank(password),
+            second_factor,
+        }
+    }
+}
+
+impl Kept for crate::proto::admin::ListPermissionsRequest {
+    fn kept(&self) -> Self {
+        let Self { public_id, after } = self;
+        Self { public_id: public_id.clone(), after: *after }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use crate::grpc::admin::kept::Kept as _;
@@ -108,14 +150,6 @@ mod tests {
             let found = kept.windows(secret.len()).any(|window| window == secret.as_bytes());
             assert!(!found, "{name}: {secret} in {kept:?}");
         }
-    }
-
-    #[test]
-    fn an_rpc_is_named_by_its_request_type_less_its_request_and_another_type_by_none() {
-        assert_eq!(crate::grpc::admin::kept::rpc_of("WhoAmIRequest"), Some("WhoAmI"));
-        assert_eq!(crate::grpc::admin::kept::rpc_of("Request"), Some(""));
-        assert_eq!(crate::grpc::admin::kept::rpc_of("WhoAmIAsked"), None);
-        assert_eq!(crate::grpc::admin::kept::rpc_of("Asked"), None);
     }
 
     #[test]
@@ -234,5 +268,95 @@ mod tests {
             assert!(kept == expected, "the kept request is the one expected");
             holds_no_secret("RemoveTotp", &kept.encode_to_vec());
         }
+    }
+
+    #[test]
+    fn a_kept_grant_or_revoke_holds_what_was_asked_and_no_password_or_code() {
+        let expiry = Some(crate::proto::admin::grant_permission_request::Expiry::ExpiresAt(
+            prost_types::Timestamp { seconds: 1_800_000_000, nanos: 0 },
+        ));
+        let path = "/scaffold.admin.v1.AdminService/ListPermissions";
+        let public_id = "01900000-0000-7000-8000-000000000000";
+        for (second_factor, kept_factor) in [
+            (None, None),
+            (
+                Some(crate::proto::admin::grant_permission_request::SecondFactor::TotpCode(
+                    "123456".to_owned(),
+                )),
+                Some(crate::proto::admin::grant_permission_request::SecondFactor::TotpCode(
+                    String::new(),
+                )),
+            ),
+            (
+                Some(crate::proto::admin::grant_permission_request::SecondFactor::RecoveryCode(
+                    "ABCD-EFGH-IJKL-MNOP".to_owned(),
+                )),
+                Some(crate::proto::admin::grant_permission_request::SecondFactor::RecoveryCode(
+                    String::new(),
+                )),
+            ),
+        ] {
+            let grant = crate::proto::admin::GrantPermissionRequest {
+                public_id: public_id.to_owned(),
+                method: path.to_owned(),
+                password: "hunter2!".to_owned(),
+                expiry,
+                second_factor,
+            };
+
+            let kept = grant.kept();
+
+            let expected = crate::proto::admin::GrantPermissionRequest {
+                public_id: public_id.to_owned(),
+                method: path.to_owned(),
+                password: String::new(),
+                expiry,
+                second_factor: kept_factor,
+            };
+            assert!(kept == expected, "the kept request is the one expected");
+            holds_no_secret("GrantPermission", &kept.encode_to_vec());
+        }
+        for (second_factor, kept_factor) in [
+            (None, None),
+            (
+                Some(crate::proto::admin::revoke_permission_request::SecondFactor::TotpCode(
+                    "654321".to_owned(),
+                )),
+                Some(crate::proto::admin::revoke_permission_request::SecondFactor::TotpCode(
+                    String::new(),
+                )),
+            ),
+            (
+                Some(crate::proto::admin::revoke_permission_request::SecondFactor::RecoveryCode(
+                    "ABCD-EFGH-IJKL-MNOP".to_owned(),
+                )),
+                Some(crate::proto::admin::revoke_permission_request::SecondFactor::RecoveryCode(
+                    String::new(),
+                )),
+            ),
+        ] {
+            let revoke = crate::proto::admin::RevokePermissionRequest {
+                public_id: public_id.to_owned(),
+                method: path.to_owned(),
+                password: "hunter2!".to_owned(),
+                second_factor,
+            };
+
+            let kept = revoke.kept();
+
+            let expected = crate::proto::admin::RevokePermissionRequest {
+                public_id: public_id.to_owned(),
+                method: path.to_owned(),
+                password: String::new(),
+                second_factor: kept_factor,
+            };
+            assert!(kept == expected, "the kept request is the one expected");
+            holds_no_secret("RevokePermission", &kept.encode_to_vec());
+        }
+        let list = crate::proto::admin::ListPermissionsRequest {
+            public_id: public_id.to_owned(),
+            after: Some(7),
+        };
+        assert!(list.kept() == list, "a list asks nothing secret");
     }
 }

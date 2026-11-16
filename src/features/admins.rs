@@ -98,6 +98,7 @@ impl std::error::Error for Error {}
 pub struct Created {
     pub public_id: database::types::Uuidv7,
     pub created_at: time::OffsetDateTime,
+    pub may_grant: bool,
 }
 
 pub struct Prepared {
@@ -169,14 +170,24 @@ pub async fn create(
 
         let created =
             database::queries::admin_users::create(connection, &sealed, &tag, &hash, host).await?;
+        let grant = crate::features::admin_permissions::Permission::GRANT.method();
+        let held =
+            database::queries::admin_user_permissions::held_by_an_active_admin(connection, grant);
+        let may_grant = !held.await?;
+        if may_grant {
+            let granted = database::queries::admin_user_permissions::grant_at_creation(
+                connection, created.id,
+            );
+            granted.await?;
+        }
 
-        Ok(Some(created))
+        Ok(Some((created, may_grant)))
     });
-    let Some(database::queries::admin_users::Created { public_id, created_at }) = outcome.await?
-    else {
+    let Some((created, may_grant)) = outcome.await? else {
         return Ok(CreateOutcome::EmailTaken);
     };
-    Ok(CreateOutcome::Created(Created { public_id, created_at }))
+    let database::queries::admin_users::Created { id: _, public_id, created_at } = created;
+    Ok(CreateOutcome::Created(Created { public_id, created_at, may_grant }))
 }
 
 pub(crate) struct Cancelled(pub(crate) tokio::task::JoinError);

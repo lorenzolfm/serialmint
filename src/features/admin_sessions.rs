@@ -437,7 +437,7 @@ impl Authenticated {
     }
 }
 
-enum Lookup {
+pub(crate) enum Lookup {
     NoSession,
     Ends(database::types::AdminSessionId, database::queries::admin_sessions::End),
     Open {
@@ -446,7 +446,7 @@ enum Lookup {
     },
 }
 
-async fn look_up(
+pub(crate) async fn look_up(
     connection: &mut database::ReadConnection<'_>,
     digest: &database::queries::admin_sessions::TokenDigest,
 ) -> Result<Lookup, database::Error> {

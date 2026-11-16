@@ -195,10 +195,16 @@ fn write_created(
     created: &scaffold::features::admins::Created,
     host: &database::queries::admin_users::Host,
 ) -> std::io::Result<()> {
-    let scaffold::features::admins::Created { public_id, created_at } = created;
+    let scaffold::features::admins::Created { public_id, created_at, may_grant } = created;
     writeln!(out, "public id: {}", **public_id)?;
     writeln!(out, "created at: {created_at}")?;
     writeln!(out, "created on: {host}")?;
+    if *may_grant {
+        let grant = scaffold::features::admin_permissions::Permission::GRANT.method();
+        writeln!(out, "granted: /{}/{}", database::queries::admin_logs::SERVICE, grant.name())?;
+    } else {
+        writeln!(out, "granted: nothing")?;
+    }
     out.flush()
 }
 
@@ -280,8 +286,16 @@ mod tests {
         let out = String::from_utf8(out.0.concat()).unwrap();
         let labels: Vec<_> = out.lines().filter_map(|line| line.split_once(": ")).collect();
         let labels: Vec<_> = labels.iter().map(|(label, _)| *label).collect();
-        assert_eq!(labels, ["password", "public id", "created at", "created on"], "{out}");
-        assert!(out.ends_with("created on: scaffold-7d9f8b6c4-x2k8q\n"), "{out}");
+        assert_eq!(
+            labels,
+            ["password", "public id", "created at", "created on", "granted"],
+            "{out}"
+        );
+        assert!(out.contains("\ncreated on: scaffold-7d9f8b6c4-x2k8q\n"), "{out}");
+        assert!(
+            out.ends_with("\ngranted: /scaffold.admin.v1.AdminService/GrantPermission\n"),
+            "{out}"
+        );
         assert_eq!(admins(&client).await, 1);
     }
 

@@ -26,6 +26,26 @@ const EXPIRED: &str = "the TOTP enrolment expired: enrol again";
 
 const BEARER: &str = "Bearer ";
 
+const FORBIDDEN: &str = "the admin holds no live grant of this RPC";
+
+const NO_ADMIN: &str = "public_id: no admin has it";
+
+const NO_ACTIVE_ADMIN: &str = "public_id: no active admin has it";
+
+const TO_ONESELF: &str = "public_id: no admin grants to themselves";
+
+const ALREADY_GRANTED: &str = "the admin holds a live grant of that RPC already";
+
+const NO_LIVE_GRANT: &str = "the admin holds no live grant of that RPC";
+
+const NO_EXPIRY: &str = "expiry: a grant has expires_at or never";
+
+pub(crate) trait Called {
+    const RPC: scaffold::features::admin_permissions::Rpc;
+}
+
+include!(concat!(env!("OUT_DIR"), "/admin_requests.rs"));
+
 #[derive(Clone)]
 pub(crate) struct AdminState {
     pub(crate) database: database::Database,
@@ -146,6 +166,95 @@ fn password_of(field: &str, text: String) -> Result<password::Password, tonic::S
     password::Password::try_from(text).map_err(|error| invalid(field, &error))
 }
 
+fn refused_status(refused: scaffold::features::admin_permissions::Refused) -> tonic::Status {
+    match refused {
+        scaffold::features::admin_permissions::Refused::NoSession => no_session(),
+        scaffold::features::admin_permissions::Refused::MustChangePassword => {
+            tonic::Status::permission_denied(MUST_CHANGE)
+        },
+        scaffold::features::admin_permissions::Refused::LockedOut => {
+            tonic::Status::permission_denied(LOCKED_OUT)
+        },
+        scaffold::features::admin_permissions::Refused::WrongCredentials => {
+            tonic::Status::permission_denied(FRESH_REFUSED)
+        },
+        scaffold::features::admin_permissions::Refused::ChangedMeanwhile => {
+            tonic::Status::aborted(CHANGED_MEANWHILE)
+        },
+        scaffold::features::admin_permissions::Refused::Forbidden => {
+            tonic::Status::permission_denied(FORBIDDEN)
+        },
+    }
+}
+
+fn permission_of(
+    method: &str,
+) -> Result<scaffold::features::admin_permissions::Permission, tonic::Status> {
+    scaffold::features::admin_permissions::Permission::of_path(method)
+        .map_err(|error| invalid("method", &error))
+}
+
+const NANOSECONDS_PER_MICROSECOND: u32 = 1_000;
+
+const NANOSECONDS_PER_SECOND: u32 = 1_000_000_000;
+
+fn expiry_of(
+    expiry: Option<crate::proto::admin::grant_permission_request::Expiry>,
+) -> Result<database::queries::admin_user_permissions::Expiry, tonic::Status> {
+    let prost_types::Timestamp { seconds, nanos } = match expiry {
+        None => return Err(tonic::Status::invalid_argument(NO_EXPIRY)),
+        Some(crate::proto::admin::grant_permission_request::Expiry::Never(())) => {
+            return Ok(database::queries::admin_user_permissions::Expiry::Never);
+        },
+        Some(crate::proto::admin::grant_permission_request::Expiry::ExpiresAt(at)) => at,
+    };
+    let nanos =
+        u32::try_from(nanos).ok().filter(|nanos| *nanos < NANOSECONDS_PER_SECOND).ok_or_else(
+            || tonic::Status::invalid_argument("expires_at: nanos is from 0 to 999999999"),
+        )?;
+    let nanos = nanos - nanos % NANOSECONDS_PER_MICROSECOND;
+    let at = time::OffsetDateTime::from_unix_timestamp(seconds)
+        .and_then(|at| at.replace_nanosecond(nanos))
+        .map_err(|error| invalid("expires_at", &error))?;
+    Ok(database::queries::admin_user_permissions::Expiry::At(at))
+}
+
+fn timestamp(at: time::OffsetDateTime) -> prost_types::Timestamp {
+    #[expect(clippy::expect_used, reason = "a second has fewer nanoseconds than an i32 holds")]
+    let nanoseconds = i32::try_from(at.nanosecond()).expect("below 10^9");
+    prost_types::Timestamp { seconds: at.unix_timestamp(), nanos: nanoseconds }
+}
+
+fn permission_message(
+    listed: scaffold::features::admin_permissions::Listed,
+) -> crate::proto::admin::Permission {
+    let scaffold::features::admin_permissions::Listed {
+        method,
+        granted_at,
+        granter,
+        expires_at,
+        revocation,
+    } = listed;
+    let granter = match granter {
+        database::queries::admin_user_permissions::Granter::AtCreation => {
+            crate::proto::admin::permission::Granter::AtCreation(())
+        },
+        database::queries::admin_user_permissions::Granter::Admin(public_id) => {
+            crate::proto::admin::permission::Granter::GrantedBy(public_id.to_string())
+        },
+    };
+    crate::proto::admin::Permission {
+        method: method.as_str().to_owned(),
+        granted_at: Some(timestamp(granted_at)),
+        granter: Some(granter),
+        expires_at: expires_at.map(timestamp),
+        revocation: revocation.map(|revocation| crate::proto::admin::Revocation {
+            at: Some(timestamp(revocation.at)),
+            by: revocation.by.to_string(),
+        }),
+    }
+}
+
 fn log_status(error: &scaffold::features::admin_logs::Error) -> tonic::Status {
     match error {
         scaffold::features::admin_logs::Error::Database(error) => {
@@ -159,21 +268,37 @@ fn log_status(error: &scaffold::features::admin_logs::Error) -> tonic::Status {
 }
 
 impl Admin {
+    async fn permitted(
+        &self,
+        token: &scaffold::features::admin_sessions::Token,
+        rpc: scaffold::features::admin_permissions::Rpc,
+    ) -> Result<(), tonic::Status> {
+        let Some(permission) = scaffold::features::admin_permissions::Permission::of(rpc) else {
+            return Ok(());
+        };
+        let AdminState { database, turns, .. } = &self.0;
+        let checked =
+            scaffold::features::admin_permissions::check(database, turns, token, permission)
+                .await
+                .map_err(|error| session_status(&error))?;
+        match checked {
+            scaffold::features::admin_permissions::Check::Permitted => Ok(()),
+            scaffold::features::admin_permissions::Check::Forbidden => {
+                Err(tonic::Status::permission_denied(FORBIDDEN))
+            },
+            scaffold::features::admin_permissions::Check::NoSession => Err(no_session()),
+            scaffold::features::admin_permissions::Check::MustChangePassword => {
+                Err(tonic::Status::permission_denied(MUST_CHANGE))
+            },
+        }
+    }
+
     async fn open_log<Q: kept::Kept>(
         &self,
         request: &tonic::Request<Q>,
         token: Option<&scaffold::features::admin_sessions::Token>,
     ) -> Result<scaffold::features::admin_logs::Opened, tonic::Status> {
-        const SERVICE: &str = crate::proto::admin::admin_service_server::SERVICE_NAME;
-        let method = const {
-            let Some(name) = kept::rpc_of(<Q as prost::Name>::NAME) else {
-                panic!("an Admin RPC's request type is named for it, and its name ends in Request");
-            };
-            match database::queries::admin_logs::Method::new(SERVICE, name) {
-                Ok(method) => method,
-                Err(_) => panic!("an Admin RPC's name and service make a method of admin_method"),
-            }
-        };
+        let method = const { Q::RPC.method() };
         let body = request.get_ref().kept().encode_to_vec();
         let trace_id = telemetry::trace_id().and_then(database::queries::admin_logs::TraceId::new);
         let AdminState { database, cipher, .. } = &self.0;
@@ -230,6 +355,15 @@ impl Logged {
         Handler: FnOnce(std::sync::Arc<Admin>, tonic::Request<Q>) -> Handled + Send + 'static,
         Handled: Future<Output = Result<R, tonic::Status>> + Send,
     {
+        const {
+            assert!(
+                matches!(
+                    Q::RPC.access(),
+                    scaffold::features::admin_permissions::Access::SelfService
+                ),
+                "an RPC called without a session is one every admin may call"
+            );
+        };
         let admin = std::sync::Arc::clone(&self.admin);
         self.run(async move {
             let opened = admin.open_log(&request, None).await?;
@@ -261,7 +395,10 @@ impl Logged {
             let token = token_of(&request);
             let opened = admin.open_log(&request, token.as_ref().ok()).await?;
             let answer = match token {
-                Ok(token) => handler(std::sync::Arc::clone(&admin), token, request).await,
+                Ok(token) => match admin.permitted(&token, Q::RPC).await {
+                    Ok(()) => handler(std::sync::Arc::clone(&admin), token, request).await,
+                    Err(status) => Err(status),
+                },
                 Err(status) => Err(status),
             };
             admin.answer_log(opened, answer).await
@@ -334,6 +471,36 @@ impl crate::proto::admin::admin_service_server::AdminService for Logged {
     ) -> Result<tonic::Response<crate::proto::admin::RemoveTotpResponse>, tonic::Status> {
         let handler = |admin: std::sync::Arc<Admin>, token, request| async move {
             admin.remove_totp(&token, request).await
+        };
+        self.with_session(request, handler).await
+    }
+
+    async fn grant_permission(
+        &self,
+        request: tonic::Request<crate::proto::admin::GrantPermissionRequest>,
+    ) -> Result<tonic::Response<crate::proto::admin::GrantPermissionResponse>, tonic::Status> {
+        let handler = |admin: std::sync::Arc<Admin>, token, request| async move {
+            admin.grant_permission(&token, request).await
+        };
+        self.with_session(request, handler).await
+    }
+
+    async fn revoke_permission(
+        &self,
+        request: tonic::Request<crate::proto::admin::RevokePermissionRequest>,
+    ) -> Result<tonic::Response<crate::proto::admin::RevokePermissionResponse>, tonic::Status> {
+        let handler = |admin: std::sync::Arc<Admin>, token, request| async move {
+            admin.revoke_permission(&token, request).await
+        };
+        self.with_session(request, handler).await
+    }
+
+    async fn list_permissions(
+        &self,
+        request: tonic::Request<crate::proto::admin::ListPermissionsRequest>,
+    ) -> Result<tonic::Response<crate::proto::admin::ListPermissionsResponse>, tonic::Status> {
+        let handler = |admin: std::sync::Arc<Admin>, _, request| async move {
+            admin.list_permissions(request).await
         };
         self.with_session(request, handler).await
     }
@@ -598,6 +765,149 @@ impl Admin {
         }
     }
 
+    async fn grant_permission(
+        &self,
+        token: &scaffold::features::admin_sessions::Token,
+        request: tonic::Request<crate::proto::admin::GrantPermissionRequest>,
+    ) -> Result<tonic::Response<crate::proto::admin::GrantPermissionResponse>, tonic::Status> {
+        let AdminState { database, cipher, indexes, hasher, turns, trusted_proxies } = &self.0;
+        let client_address = client_address(&request, trusted_proxies)?;
+        let crate::proto::admin::GrantPermissionRequest {
+            public_id,
+            method,
+            password,
+            expiry,
+            second_factor,
+        } = request.into_inner();
+        let password = password_of("password", password)?;
+        let grantee = crate::parse::parse!(public_id)?;
+        let permission = permission_of(&method)?;
+        let expiry = expiry_of(expiry)?;
+        let given = match second_factor {
+            None => Given::Nothing,
+            Some(crate::proto::admin::grant_permission_request::SecondFactor::TotpCode(code)) => {
+                Given::TotpCode(code)
+            },
+            Some(crate::proto::admin::grant_permission_request::SecondFactor::RecoveryCode(
+                code,
+            )) => Given::RecoveryCode(code),
+        };
+        let offered = offered(given)?;
+        let keys =
+            scaffold::features::admin_permissions::Keys { hasher, cipher: &**cipher, indexes };
+        let signed_in = scaffold::features::admin_permissions::FreshSignIn {
+            password,
+            offered,
+            client_address,
+        };
+        let grant =
+            scaffold::features::admin_permissions::Grant { admin: grantee, permission, expiry };
+        let outcome = scaffold::features::admin_permissions::grant(
+            database, turns, &keys, token, signed_in, grant,
+        )
+        .await
+        .map_err(|error| session_status(&error))?;
+        match outcome {
+            scaffold::features::admin_permissions::GrantOutcome::Granted => {
+                Ok(tonic::Response::new(crate::proto::admin::GrantPermissionResponse {}))
+            },
+            scaffold::features::admin_permissions::GrantOutcome::Refused(refused) => {
+                Err(refused_status(refused))
+            },
+            scaffold::features::admin_permissions::GrantOutcome::NoAdmin => {
+                Err(tonic::Status::not_found(NO_ACTIVE_ADMIN))
+            },
+            scaffold::features::admin_permissions::GrantOutcome::ToOneself => {
+                Err(tonic::Status::invalid_argument(TO_ONESELF))
+            },
+            scaffold::features::admin_permissions::GrantOutcome::AlreadyGranted => {
+                Err(tonic::Status::already_exists(ALREADY_GRANTED))
+            },
+            scaffold::features::admin_permissions::GrantOutcome::Expiry(error) => {
+                Err(invalid("expires_at", &error))
+            },
+        }
+    }
+
+    async fn revoke_permission(
+        &self,
+        token: &scaffold::features::admin_sessions::Token,
+        request: tonic::Request<crate::proto::admin::RevokePermissionRequest>,
+    ) -> Result<tonic::Response<crate::proto::admin::RevokePermissionResponse>, tonic::Status> {
+        let AdminState { database, cipher, indexes, hasher, turns, trusted_proxies } = &self.0;
+        let client_address = client_address(&request, trusted_proxies)?;
+        let crate::proto::admin::RevokePermissionRequest {
+            public_id,
+            method,
+            password,
+            second_factor,
+        } = request.into_inner();
+        let password = password_of("password", password)?;
+        let grantee = crate::parse::parse!(public_id)?;
+        let permission = permission_of(&method)?;
+        let given = match second_factor {
+            None => Given::Nothing,
+            Some(crate::proto::admin::revoke_permission_request::SecondFactor::TotpCode(code)) => {
+                Given::TotpCode(code)
+            },
+            Some(crate::proto::admin::revoke_permission_request::SecondFactor::RecoveryCode(
+                code,
+            )) => Given::RecoveryCode(code),
+        };
+        let offered = offered(given)?;
+        let keys =
+            scaffold::features::admin_permissions::Keys { hasher, cipher: &**cipher, indexes };
+        let signed_in = scaffold::features::admin_permissions::FreshSignIn {
+            password,
+            offered,
+            client_address,
+        };
+        let revoke = scaffold::features::admin_permissions::Revoke { admin: grantee, permission };
+        let outcome = scaffold::features::admin_permissions::revoke(
+            database, turns, &keys, token, signed_in, revoke,
+        )
+        .await
+        .map_err(|error| session_status(&error))?;
+        match outcome {
+            scaffold::features::admin_permissions::RevokeOutcome::Revoked => {
+                Ok(tonic::Response::new(crate::proto::admin::RevokePermissionResponse {}))
+            },
+            scaffold::features::admin_permissions::RevokeOutcome::Refused(refused) => {
+                Err(refused_status(refused))
+            },
+            scaffold::features::admin_permissions::RevokeOutcome::NoAdmin => {
+                Err(tonic::Status::not_found(NO_ACTIVE_ADMIN))
+            },
+            scaffold::features::admin_permissions::RevokeOutcome::NoLiveGrant => {
+                Err(tonic::Status::not_found(NO_LIVE_GRANT))
+            },
+        }
+    }
+
+    async fn list_permissions(
+        &self,
+        request: tonic::Request<crate::proto::admin::ListPermissionsRequest>,
+    ) -> Result<tonic::Response<crate::proto::admin::ListPermissionsResponse>, tonic::Status> {
+        let AdminState { database, .. } = &self.0;
+        let crate::proto::admin::ListPermissionsRequest { public_id, after } = request.into_inner();
+        let grantee = crate::parse::parse!(public_id)?;
+        let listed = scaffold::features::admin_permissions::list(database, grantee, after)
+            .await
+            .map_err(|error| crate::grpc::database_status(&error))?;
+        let page = match listed {
+            scaffold::features::admin_permissions::ListOutcome::Listed(page) => page,
+            scaffold::features::admin_permissions::ListOutcome::NoAdmin => {
+                return Err(tonic::Status::not_found(NO_ADMIN));
+            },
+        };
+        let scaffold::features::admin_permissions::Page { grants, next_after } = page;
+        let permissions = grants.into_iter().map(permission_message).collect();
+        Ok(tonic::Response::new(crate::proto::admin::ListPermissionsResponse {
+            permissions,
+            next_after,
+        }))
+    }
+
     async fn who_am_i(
         &self,
         token: &scaffold::features::admin_sessions::Token,
@@ -639,6 +949,10 @@ mod tests {
     const NEW: &str = "correct horse battery staple";
 
     async fn admin(served: &crate::testing::Served) -> String {
+        admin_of(served, EMAIL).await
+    }
+
+    async fn admin_of(served: &crate::testing::Served, email: &str) -> String {
         let database = database::Database::build(
             served.test_database.url(),
             std::num::NonZeroUsize::MIN,
@@ -647,7 +961,7 @@ mod tests {
         .unwrap();
         let hasher = password::Hasher::new(std::num::NonZeroU8::MIN);
         let (cipher, indexes) = (seal::testing::cipher(), blind_index::testing::indexes());
-        let email = scaffold::features::admins::Email::try_from(EMAIL.to_owned()).unwrap();
+        let email = scaffold::features::admins::Email::try_from(email.to_owned()).unwrap();
         let prepared =
             scaffold::features::admins::prepare(&database, &hasher, &cipher, &indexes, &email);
         let scaffold::features::admins::PrepareOutcome::Prepared(prepared) =
@@ -950,8 +1264,16 @@ mod tests {
     }
 
     async fn changed(served: &crate::testing::Served, client: &mut Client) -> String {
-        let password = admin(served).await;
-        let token = sign_in(client, EMAIL, &password).await.unwrap().session_token;
+        changed_as(served, client, EMAIL).await
+    }
+
+    async fn changed_as(
+        served: &crate::testing::Served,
+        client: &mut Client,
+        email: &str,
+    ) -> String {
+        let password = admin_of(served, email).await;
+        let token = sign_in(client, email, &password).await.unwrap().session_token;
         let change = crate::proto::admin::ChangePasswordRequest {
             current_password: password,
             new_password: NEW.to_owned(),
@@ -1155,7 +1477,7 @@ mod tests {
             answered.push((None, format!("/{method}"), Some(code_of(&result))));
         }
 
-        assert_eq!(methods.len(), 7, "{methods:?}");
+        assert_eq!(methods.len(), 10, "{methods:?}");
         assert_eq!(logs(&served).await, answered);
         assert!(answered.iter().any(|(_, _, code)| *code != Some(0)), "{answered:?}");
     }
@@ -1188,7 +1510,7 @@ mod tests {
             logged.push((named, path, Some(code_of(&result))));
         }
 
-        assert_eq!(methods.len(), 7, "{methods:?}");
+        assert_eq!(methods.len(), 10, "{methods:?}");
         assert_eq!(logs(&served).await, logged);
     }
 
@@ -1416,5 +1738,244 @@ mod tests {
         assert_eq!(under.unwrap_err().code(), tonic::Code::InvalidArgument);
         let path = "/scaffold.admin.v1.AdminService/SignIn".to_owned();
         assert_eq!(logs(&served).await, [(None, path, Some(3))]);
+    }
+
+    const OTHER: &str = "other@example.com";
+
+    fn path(name: &str) -> String {
+        format!("/{}/{name}", database::queries::admin_logs::SERVICE)
+    }
+
+    const NEVER: Option<crate::proto::admin::grant_permission_request::Expiry> =
+        Some(crate::proto::admin::grant_permission_request::Expiry::Never(()));
+
+    const fn at(
+        expires_at: prost_types::Timestamp,
+    ) -> crate::proto::admin::grant_permission_request::Expiry {
+        crate::proto::admin::grant_permission_request::Expiry::ExpiresAt(expires_at)
+    }
+
+    fn grant_request(
+        public_id: &str,
+        method: &str,
+        expiry: Option<crate::proto::admin::grant_permission_request::Expiry>,
+    ) -> crate::proto::admin::GrantPermissionRequest {
+        crate::proto::admin::GrantPermissionRequest {
+            public_id: public_id.to_owned(),
+            method: method.to_owned(),
+            password: NEW.to_owned(),
+            expiry,
+            second_factor: None,
+        }
+    }
+
+    async fn grant(
+        client: &mut Client,
+        token: &str,
+        public_id: &str,
+        name: &str,
+    ) -> Result<tonic::Response<crate::proto::admin::GrantPermissionResponse>, tonic::Status> {
+        let request = grant_request(public_id, &path(name), NEVER);
+        client.grant_permission(with_token(request, token)).await
+    }
+
+    async fn list(
+        client: &mut Client,
+        token: &str,
+        public_id: &str,
+    ) -> Result<Vec<crate::proto::admin::Permission>, tonic::Status> {
+        let request = crate::proto::admin::ListPermissionsRequest {
+            public_id: public_id.to_owned(),
+            after: None,
+        };
+        let listed = client.list_permissions(with_token(request, token)).await?.into_inner();
+        assert_eq!(listed.next_after, None);
+        Ok(listed.permissions)
+    }
+
+    fn in_an_hour() -> prost_types::Timestamp {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the server's wall clock, as an app reads it"
+        )]
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap();
+        prost_types::Timestamp { seconds: i64::try_from(now.as_secs()).unwrap() + 3600, nanos: 0 }
+    }
+
+    async fn count(served: &crate::testing::Served, table: &str) -> i64 {
+        let look = served.look().await.unwrap();
+        let select = format!("SELECT count(*) FROM {table}");
+        look.query_one(&select, &[]).await.unwrap().get(0)
+    }
+
+    #[tokio::test]
+    async fn a_permissioned_rpc_without_a_live_grant_is_logged_forbidden_and_never_handled() {
+        let served = crate::testing::Served::start().await.unwrap();
+        let mut client = client(&served.admin_url).await;
+        let first = changed(&served, &mut client).await;
+        let other = changed_as(&served, &mut client, OTHER).await;
+        let first_id = who_am_i(&mut client, &first).await.unwrap();
+        let attempts = count(&served, "admin_user_auth_attempts").await;
+        let logged = logs(&served).await.len();
+
+        let unparsed = grant_request("not a public id", "not a method", NEVER);
+        let granted = client.grant_permission(with_token(unparsed, &other)).await;
+        let request = crate::proto::admin::RevokePermissionRequest {
+            public_id: "not a public id".to_owned(),
+            method: String::new(),
+            password: NEW.to_owned(),
+            second_factor: None,
+        };
+        let revoked = client.revoke_permission(with_token(request, &other)).await;
+        let listed = list(&mut client, &other, "not a public id").await;
+        let by_the_granter = list(&mut client, &first, &first_id).await;
+
+        let forbidden = crate::grpc::admin::FORBIDDEN;
+        assert_status(granted, tonic::Code::PermissionDenied, forbidden, &[NEW]);
+        assert_status(revoked, tonic::Code::PermissionDenied, forbidden, &[NEW]);
+        assert_status(listed, tonic::Code::PermissionDenied, forbidden, &[]);
+        assert_status(by_the_granter, tonic::Code::PermissionDenied, forbidden, &[]);
+        assert_eq!(count(&served, "admin_user_auth_attempts").await, attempts);
+        assert_eq!(count(&served, "admin_user_permissions").await, 1);
+        let look = served.look().await.unwrap();
+        let select = "SELECT id FROM admin_sessions WHERE ended_at IS NULL AND admin_user_id = 2";
+        let session = Some(look.query_one(select, &[]).await.unwrap().get(0));
+        let logs = logs(&served).await;
+        let refused: Vec<_> =
+            logs[logged..].iter().map(|(_, method, code)| (method.clone(), *code)).collect();
+        assert_eq!(
+            refused,
+            [
+                (path("GrantPermission"), Some(7)),
+                (path("RevokePermission"), Some(7)),
+                (path("ListPermissions"), Some(7)),
+                (path("ListPermissions"), Some(7)),
+            ]
+        );
+        assert!(logs[logged..logged + 3].iter().all(|(id, _, _)| *id == session), "{logs:?}");
+    }
+
+    #[tokio::test]
+    async fn an_admin_grants_lists_and_revokes_over_the_api_each_from_the_next_request() {
+        let served = crate::testing::Served::start().await.unwrap();
+        let mut client = client(&served.admin_url).await;
+        let first = changed(&served, &mut client).await;
+        let other = changed_as(&served, &mut client, OTHER).await;
+        let first_id = who_am_i(&mut client, &first).await.unwrap();
+        let other_id = who_am_i(&mut client, &other).await.unwrap();
+
+        let expiry = prost_types::Timestamp { nanos: 123_456_789, ..in_an_hour() };
+        let expires = grant_request(&other_id, &path("GrantPermission"), Some(at(expiry)));
+        client.grant_permission(with_token(expires, &first)).await.unwrap();
+        grant(&mut client, &other, &first_id, "RevokePermission").await.unwrap();
+        grant(&mut client, &other, &first_id, "ListPermissions").await.unwrap();
+        let of_other = list(&mut client, &first, &other_id).await.unwrap();
+        let of_first = list(&mut client, &first, &first_id).await.unwrap();
+        let request = crate::proto::admin::RevokePermissionRequest {
+            public_id: other_id.clone(),
+            method: path("GrantPermission"),
+            password: NEW.to_owned(),
+            second_factor: None,
+        };
+        client.revoke_permission(with_token(request.clone(), &first)).await.unwrap();
+        let after_revoke = grant(&mut client, &other, &first_id, "GrantPermission").await;
+        let twice = client.revoke_permission(with_token(request, &first)).await;
+        let revoked = list(&mut client, &first, &other_id).await.unwrap();
+        grant(&mut client, &first, &other_id, "ListPermissions").await.unwrap();
+        let again = grant(&mut client, &first, &other_id, "ListPermissions").await;
+        let oneself = grant(&mut client, &first, &first_id, "ListPermissions").await;
+
+        let [granted] = of_other.as_slice() else {
+            panic!("{} grants", of_other.len());
+        };
+        assert_eq!(granted.method, path("GrantPermission"));
+        let granted_by = |public_id: &str| {
+            Some(crate::proto::admin::permission::Granter::GrantedBy(public_id.to_owned()))
+        };
+        assert!(granted.granter == granted_by(&first_id), "the grant is by the first admin");
+        let floored = prost_types::Timestamp { nanos: 123_456_000, ..expiry };
+        assert!(granted.expires_at == Some(floored), "the grant expires at the microsecond asked");
+        assert!(granted.granted_at.is_some() && granted.revocation.is_none());
+        let methods: Vec<_> = of_first.iter().map(|grant| grant.method.clone()).collect();
+        assert_eq!(methods, ["GrantPermission", "RevokePermission", "ListPermissions"].map(path));
+        let by: Vec<_> = of_first.iter().map(|grant| grant.granter.clone()).collect();
+        let at_creation = Some(crate::proto::admin::permission::Granter::AtCreation(()));
+        let expected = [at_creation, granted_by(&other_id), granted_by(&other_id)];
+        assert!(by == expected, "the first admin's grants are at creation, then by the other");
+        assert_status(
+            after_revoke,
+            tonic::Code::PermissionDenied,
+            crate::grpc::admin::FORBIDDEN,
+            &[],
+        );
+        let no_live = crate::grpc::admin::NO_LIVE_GRANT;
+        assert_status(twice, tonic::Code::NotFound, no_live, &[NEW]);
+        let Some(revocation) = &revoked[0].revocation else {
+            panic!("the grant is revoked");
+        };
+        assert_eq!(revocation.by, first_id);
+        assert!(revocation.at.is_some());
+        let already = crate::grpc::admin::ALREADY_GRANTED;
+        assert_status(again, tonic::Code::AlreadyExists, already, &[NEW]);
+        let to_oneself = crate::grpc::admin::TO_ONESELF;
+        assert_status(oneself, tonic::Code::InvalidArgument, to_oneself, &[NEW]);
+    }
+
+    #[tokio::test]
+    async fn a_grant_of_no_permission_no_admin_or_an_expiry_out_of_bounds_is_refused_as_such() {
+        let served = crate::testing::Served::start().await.unwrap();
+        let mut client = client(&served.admin_url).await;
+        let first = changed(&served, &mut client).await;
+        let other = changed_as(&served, &mut client, OTHER).await;
+        let other_id = who_am_i(&mut client, &other).await.unwrap();
+        let attempts = count(&served, "admin_user_auth_attempts").await;
+        let list = path("ListPermissions");
+        let at = |seconds: i64, nanos: i32| Some(at(prost_types::Timestamp { seconds, nanos }));
+        let a_year_on = in_an_hour().seconds + 8760 * 3600;
+
+        let mut answered = Vec::new();
+        for request in [
+            grant_request(&other_id, &path("SignIn"), NEVER),
+            grant_request(&other_id, "ListPermissions", NEVER),
+            grant_request("not a public id", &list, NEVER),
+            grant_request("01900000-0000-7000-8000-000000000000", &list, NEVER),
+            grant_request(&other_id, &list, None),
+            grant_request(&other_id, &list, at(1_700_000_000, 0)),
+            grant_request(&other_id, &list, at(a_year_on, 0)),
+            grant_request(&other_id, &list, at(a_year_on, -1)),
+            grant_request(&other_id, &list, at(a_year_on, 1_000_000_000)),
+            grant_request(&other_id, &list, at(a_year_on, i32::MIN)),
+            grant_request(&other_id, &list, at(a_year_on, i32::MAX)),
+        ] {
+            let granted = client.grant_permission(with_token(request, &first)).await;
+            let Err(status) = granted else {
+                panic!("granted");
+            };
+            answered.push((status.code(), status.message().to_owned()));
+        }
+
+        let invalid = tonic::Code::InvalidArgument;
+        let nanos = "expires_at: nanos is from 0 to 999999999";
+        let no_rpc =
+            "method: a permission is the path of an RPC, /scaffold.admin.v1.AdminService/Name";
+        assert_eq!(
+            answered,
+            [
+                (invalid, "method: every signed-in admin may call that RPC, so it is no grant"),
+                (invalid, no_rpc),
+                (invalid, "public_id is not a uuid"),
+                (tonic::Code::NotFound, crate::grpc::admin::NO_ACTIVE_ADMIN),
+                (invalid, crate::grpc::admin::NO_EXPIRY),
+                (invalid, "expires_at: a grant expires after it is made"),
+                (invalid, "expires_at: a grant expires at most 8760 hours after it is made"),
+                (invalid, nanos),
+                (invalid, nanos),
+                (invalid, nanos),
+                (invalid, nanos),
+            ]
+            .map(|(code, message)| (code, message.to_owned()))
+        );
+        assert_eq!(count(&served, "admin_user_auth_attempts").await, attempts);
+        assert_eq!(count(&served, "admin_user_permissions").await, 1);
     }
 }

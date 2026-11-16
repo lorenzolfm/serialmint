@@ -1,6 +1,9 @@
 syntax = "proto3";
 package scaffold.admin.v1;
 
+import "google/protobuf/empty.proto";
+import "google/protobuf/timestamp.proto";
+
 service AdminService {
   rpc SignIn(SignInRequest) returns (SignInResponse);
   rpc SignOut(SignOutRequest) returns (SignOutResponse);
@@ -9,6 +12,9 @@ service AdminService {
   rpc EnrolTotp(EnrolTotpRequest) returns (EnrolTotpResponse);
   rpc ConfirmTotp(ConfirmTotpRequest) returns (ConfirmTotpResponse);
   rpc RemoveTotp(RemoveTotpRequest) returns (RemoveTotpResponse);
+  rpc GrantPermission(GrantPermissionRequest) returns (GrantPermissionResponse);
+  rpc RevokePermission(RevokePermissionRequest) returns (RevokePermissionResponse);
+  rpc ListPermissions(ListPermissionsRequest) returns (ListPermissionsResponse);
 }
 
 message SignInRequest {
@@ -70,3 +76,57 @@ message RemoveTotpRequest {
 }
 
 message RemoveTotpResponse {}
+
+message GrantPermissionRequest {
+  string public_id = 1;
+  string method = 2;
+  oneof expiry {
+    google.protobuf.Timestamp expires_at = 3;
+    google.protobuf.Empty never = 7;
+  }
+  string password = 4;
+  oneof second_factor {
+    string totp_code = 5;
+    string recovery_code = 6;
+  }
+}
+
+message GrantPermissionResponse {}
+
+message RevokePermissionRequest {
+  string public_id = 1;
+  string method = 2;
+  string password = 3;
+  oneof second_factor {
+    string totp_code = 4;
+    string recovery_code = 5;
+  }
+}
+
+message RevokePermissionResponse {}
+
+message ListPermissionsRequest {
+  string public_id = 1;
+  optional int64 after = 2;
+}
+
+message ListPermissionsResponse {
+  repeated Permission permissions = 1;
+  optional int64 next_after = 2;
+}
+
+message Permission {
+  string method = 1;
+  google.protobuf.Timestamp granted_at = 2;
+  oneof granter {
+    google.protobuf.Empty at_creation = 3;
+    string granted_by = 4;
+  }
+  google.protobuf.Timestamp expires_at = 5;
+  Revocation revocation = 6;
+}
+
+message Revocation {
+  google.protobuf.Timestamp at = 1;
+  string by = 2;
+}

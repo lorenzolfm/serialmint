@@ -218,6 +218,22 @@ diesel::table! {
 
 diesel::table! {
     use diesel::sql_types::*;
+    use super::sql_types::AdminMethod;
+
+    admin_user_permissions (id) {
+        id -> Int8,
+        admin_user_id -> Int4,
+        method -> AdminMethod,
+        granted_at -> Timestamptz,
+        granted_by_admin_user_id -> Nullable<Int4>,
+        expires_at -> Nullable<Timestamptz>,
+        revoked_at -> Nullable<Timestamptz>,
+        revoked_by_admin_user_id -> Nullable<Int4>,
+    }
+}
+
+diesel::table! {
+    use diesel::sql_types::*;
     use super::sql_types::BlindIndex;
 
     admin_user_recovery_codes (admin_user_totp_id, slot) {

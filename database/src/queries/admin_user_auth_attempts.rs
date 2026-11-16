@@ -57,6 +57,8 @@ enum Kind {
     ChangePassword,
     ConfirmTotp,
     RemoveTotp,
+    GrantPermission,
+    RevokePermission,
 }
 
 impl diesel::serialize::ToSql<crate::schema::sql_types::AdminAuthKind, diesel::pg::Pg> for Kind {
@@ -69,6 +71,8 @@ impl diesel::serialize::ToSql<crate::schema::sql_types::AdminAuthKind, diesel::p
             Self::ChangePassword => "change_password",
             Self::ConfirmTotp => "confirm_totp",
             Self::RemoveTotp => "remove_totp",
+            Self::GrantPermission => "grant_permission",
+            Self::RevokePermission => "revoke_permission",
         };
         out.write_all(label.as_bytes())?;
         Ok(diesel::serialize::IsNull::No)
@@ -230,6 +234,24 @@ impl Attempt<FreshSignIn> {
         second: SecondFactor,
     ) -> Self {
         Self::fresh(Kind::RemoveTotp, gate, password, second)
+    }
+
+    #[must_use]
+    pub const fn grant_permission(
+        gate: ActiveGate,
+        password: PasswordCheck,
+        second: SecondFactor,
+    ) -> Self {
+        Self::fresh(Kind::GrantPermission, gate, password, second)
+    }
+
+    #[must_use]
+    pub const fn revoke_permission(
+        gate: ActiveGate,
+        password: PasswordCheck,
+        second: SecondFactor,
+    ) -> Self {
+        Self::fresh(Kind::RevokePermission, gate, password, second)
     }
 
     const fn fresh(

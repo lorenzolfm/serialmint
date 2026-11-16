@@ -547,12 +547,12 @@ pub async fn remove(
 }
 
 #[derive(Clone, Copy)]
-enum FreshRefused {
+pub(crate) enum FreshRefused {
     NoSession,
     MustChangePassword,
 }
 
-async fn fresh_session(
+pub(crate) async fn fresh_session(
     connection: &mut database::WriteConnection<'_>,
     digest: &database::queries::admin_sessions::TokenDigest,
 ) -> Result<Result<database::queries::admin_users::ActiveAdmin, FreshRefused>, database::Error> {
@@ -567,7 +567,7 @@ async fn fresh_session(
     Ok(Ok(admin))
 }
 
-async fn gate(
+pub(crate) async fn gate(
     connection: &mut database::WriteConnection<'_>,
     admin: &database::queries::admin_users::ActiveAdmin,
 ) -> Result<database::queries::admin_user_auth_attempts::ActiveGate, database::Error> {
@@ -577,7 +577,7 @@ async fn gate(
     Ok(database::queries::admin_user_auth_attempts::active_gate(locked_until, connection.now()))
 }
 
-async fn may_sign_in(
+pub(crate) async fn may_sign_in(
     connection: &mut database::WriteConnection<'_>,
     admin: &database::queries::admin_users::ActiveAdmin,
 ) -> Result<bool, database::Error> {
@@ -585,7 +585,7 @@ async fn may_sign_in(
     Ok(gate == database::queries::admin_user_auth_attempts::ActiveGate::Open)
 }
 
-async fn verify<T: Send + 'static>(
+pub(crate) async fn verify<T: Send + 'static>(
     slot: password::Slot,
     password: password::Password,
     found: T,
