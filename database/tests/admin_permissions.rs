@@ -97,21 +97,19 @@ fn method(name: &'static str) -> database::queries::admin_logs::Method {
 }
 
 fn fresh(
-    attempt: fn(
-        database::queries::admin_user_auth_attempts::ActiveGate,
-        database::queries::admin_user_auth_attempts::PasswordCheck,
-        database::queries::admin_user_auth_attempts::SecondFactor,
-    ) -> database::queries::admin_user_auth_attempts::Attempt<
-        database::queries::admin_user_auth_attempts::FreshSignIn,
-    >,
+    step_up: database::queries::admin_user_auth_attempts::StepUp,
 ) -> database::queries::admin_user_auth_attempts::Attempt<
-    database::queries::admin_user_auth_attempts::FreshSignIn,
+    database::queries::admin_user_auth_attempts::Passed,
 > {
-    attempt(
+    let attempt = database::queries::admin_user_auth_attempts::Attempt::step_up(
+        step_up,
         database::queries::admin_user_auth_attempts::ActiveGate::Open,
         database::queries::admin_user_auth_attempts::PasswordCheck::Matches,
         database::queries::admin_user_auth_attempts::SecondFactor::NotAsked,
-    )
+    );
+    attempt
+        .judged()
+        .unwrap_or_else(|failed| unreachable!("{failed:?}: an open gate and the password pass"))
 }
 
 fn client_address() -> database::queries::admin_user_auth_attempts::ClientAddress {
@@ -128,7 +126,7 @@ async fn grant(
     expires_at: Option<time::OffsetDateTime>,
 ) -> Result<database::types::AdminPermissionId, database::Error> {
     let granted = setup.database.write(async move |connection| {
-        let attempt = fresh(database::queries::admin_user_auth_attempts::Attempt::grant_permission);
+        let attempt = fresh(database::queries::admin_user_auth_attempts::StepUp::GrantPermission);
         database::queries::admin_user_auth_attempts::record(
             connection,
             by,
@@ -173,8 +171,7 @@ async fn revoke(
     by: database::types::AdminUserId,
 ) -> Result<(), database::Error> {
     let revoked = setup.database.write(async move |connection| {
-        let attempt =
-            fresh(database::queries::admin_user_auth_attempts::Attempt::revoke_permission);
+        let attempt = fresh(database::queries::admin_user_auth_attempts::StepUp::RevokePermission);
         database::queries::admin_user_auth_attempts::record(
             connection,
             by,

@@ -155,6 +155,31 @@ impl FreshSignIn {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FreshFailed {
+    WrongPassword,
+    WrongSecondFactor,
+    MissingSecondFactor,
+    LockedOut,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StepUp {
+    RemoveTotp,
+    GrantPermission,
+    RevokePermission,
+}
+
+impl StepUp {
+    const fn kind(self) -> Kind {
+        match self {
+            Self::RemoveTotp => Kind::RemoveTotp,
+            Self::GrantPermission => Kind::GrantPermission,
+            Self::RevokePermission => Kind::RevokePermission,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Confirmation {
     Succeeded(totp::Step),
     WrongPassword,
@@ -228,30 +253,13 @@ impl Attempt<FreshSignIn> {
     }
 
     #[must_use]
-    pub const fn remove_totp(
+    pub const fn step_up(
+        step_up: StepUp,
         gate: ActiveGate,
         password: PasswordCheck,
         second: SecondFactor,
     ) -> Self {
-        Self::fresh(Kind::RemoveTotp, gate, password, second)
-    }
-
-    #[must_use]
-    pub const fn grant_permission(
-        gate: ActiveGate,
-        password: PasswordCheck,
-        second: SecondFactor,
-    ) -> Self {
-        Self::fresh(Kind::GrantPermission, gate, password, second)
-    }
-
-    #[must_use]
-    pub const fn revoke_permission(
-        gate: ActiveGate,
-        password: PasswordCheck,
-        second: SecondFactor,
-    ) -> Self {
-        Self::fresh(Kind::RevokePermission, gate, password, second)
+        Self::fresh(step_up.kind(), gate, password, second)
     }
 
     const fn fresh(
@@ -262,6 +270,20 @@ impl Attempt<FreshSignIn> {
     ) -> Self {
         let outcome = fresh_sign_in(gate, password, second);
         Self { kind, method: second.method(), stored: outcome.stored(), outcome }
+    }
+
+    pub const fn judged(self) -> Result<Attempt<Passed>, Attempt<FreshFailed>> {
+        let Self { kind, method, stored, outcome } = self;
+        let failed = match outcome {
+            FreshSignIn::Succeeded(passed) => {
+                return Ok(Attempt { kind, method, stored, outcome: passed });
+            },
+            FreshSignIn::WrongPassword => FreshFailed::WrongPassword,
+            FreshSignIn::WrongSecondFactor => FreshFailed::WrongSecondFactor,
+            FreshSignIn::MissingSecondFactor => FreshFailed::MissingSecondFactor,
+            FreshSignIn::LockedOut => FreshFailed::LockedOut,
+        };
+        Err(Attempt { kind, method, stored, outcome: failed })
     }
 }
 

@@ -166,21 +166,29 @@ fn password_of(field: &str, text: String) -> Result<password::Password, tonic::S
     password::Password::try_from(text).map_err(|error| invalid(field, &error))
 }
 
-fn refused_status(refused: scaffold::features::admin_permissions::Refused) -> tonic::Status {
+fn refused_status(refused: scaffold::features::admin_step_up::Refused) -> tonic::Status {
     match refused {
-        scaffold::features::admin_permissions::Refused::NoSession => no_session(),
-        scaffold::features::admin_permissions::Refused::MustChangePassword => {
+        scaffold::features::admin_step_up::Refused::NoSession => no_session(),
+        scaffold::features::admin_step_up::Refused::MustChangePassword => {
             tonic::Status::permission_denied(MUST_CHANGE)
         },
-        scaffold::features::admin_permissions::Refused::LockedOut => {
+        scaffold::features::admin_step_up::Refused::LockedOut => {
             tonic::Status::permission_denied(LOCKED_OUT)
         },
-        scaffold::features::admin_permissions::Refused::WrongCredentials => {
+        scaffold::features::admin_step_up::Refused::WrongCredentials => {
             tonic::Status::permission_denied(FRESH_REFUSED)
         },
-        scaffold::features::admin_permissions::Refused::ChangedMeanwhile => {
+        scaffold::features::admin_step_up::Refused::ChangedMeanwhile => {
             tonic::Status::aborted(CHANGED_MEANWHILE)
         },
+    }
+}
+
+fn permission_refused_status(
+    refused: scaffold::features::admin_permissions::Refused,
+) -> tonic::Status {
+    match refused {
+        scaffold::features::admin_permissions::Refused::StepUp(refused) => refused_status(refused),
         scaffold::features::admin_permissions::Refused::Forbidden => {
             tonic::Status::permission_denied(FORBIDDEN)
         },
@@ -729,38 +737,22 @@ impl Admin {
             },
         };
         let offered = offered(given)?;
-        let outcome = scaffold::features::admin_totp::remove(
-            database,
-            turns,
-            hasher,
-            &**cipher,
-            indexes,
-            token,
-            password,
-            offered,
-            client_address,
-        )
-        .await
-        .map_err(|error| session_status(&error))?;
+        let keys = scaffold::features::admin_step_up::Keys { hasher, cipher: &**cipher, indexes };
+        let credentials =
+            scaffold::features::admin_step_up::Credentials { password, offered, client_address };
+        let outcome =
+            scaffold::features::admin_totp::remove(database, turns, &keys, token, credentials)
+                .await
+                .map_err(|error| session_status(&error))?;
         match outcome {
             scaffold::features::admin_totp::RemoveOutcome::Removed => {
                 Ok(tonic::Response::new(crate::proto::admin::RemoveTotpResponse {}))
             },
-            scaffold::features::admin_totp::RemoveOutcome::NoSession => Err(no_session()),
-            scaffold::features::admin_totp::RemoveOutcome::MustChangePassword => {
-                Err(tonic::Status::permission_denied(MUST_CHANGE))
-            },
             scaffold::features::admin_totp::RemoveOutcome::TotpOff => {
                 Err(tonic::Status::failed_precondition(TOTP_OFF))
             },
-            scaffold::features::admin_totp::RemoveOutcome::Refused => {
-                Err(tonic::Status::permission_denied(FRESH_REFUSED))
-            },
-            scaffold::features::admin_totp::RemoveOutcome::LockedOut => {
-                Err(tonic::Status::permission_denied(LOCKED_OUT))
-            },
-            scaffold::features::admin_totp::RemoveOutcome::ChangedMeanwhile => {
-                Err(tonic::Status::aborted(CHANGED_MEANWHILE))
+            scaffold::features::admin_totp::RemoveOutcome::Refused(refused) => {
+                Err(refused_status(refused))
             },
         }
     }
@@ -793,17 +785,18 @@ impl Admin {
             )) => Given::RecoveryCode(code),
         };
         let offered = offered(given)?;
-        let keys =
-            scaffold::features::admin_permissions::Keys { hasher, cipher: &**cipher, indexes };
-        let signed_in = scaffold::features::admin_permissions::FreshSignIn {
-            password,
-            offered,
-            client_address,
-        };
+        let keys = scaffold::features::admin_step_up::Keys { hasher, cipher: &**cipher, indexes };
+        let credentials =
+            scaffold::features::admin_step_up::Credentials { password, offered, client_address };
         let grant =
             scaffold::features::admin_permissions::Grant { admin: grantee, permission, expiry };
         let outcome = scaffold::features::admin_permissions::grant(
-            database, turns, &keys, token, signed_in, grant,
+            database,
+            turns,
+            &keys,
+            token,
+            credentials,
+            grant,
         )
         .await
         .map_err(|error| session_status(&error))?;
@@ -812,7 +805,7 @@ impl Admin {
                 Ok(tonic::Response::new(crate::proto::admin::GrantPermissionResponse {}))
             },
             scaffold::features::admin_permissions::GrantOutcome::Refused(refused) => {
-                Err(refused_status(refused))
+                Err(permission_refused_status(refused))
             },
             scaffold::features::admin_permissions::GrantOutcome::NoAdmin => {
                 Err(tonic::Status::not_found(NO_ACTIVE_ADMIN))
@@ -855,16 +848,17 @@ impl Admin {
             )) => Given::RecoveryCode(code),
         };
         let offered = offered(given)?;
-        let keys =
-            scaffold::features::admin_permissions::Keys { hasher, cipher: &**cipher, indexes };
-        let signed_in = scaffold::features::admin_permissions::FreshSignIn {
-            password,
-            offered,
-            client_address,
-        };
+        let keys = scaffold::features::admin_step_up::Keys { hasher, cipher: &**cipher, indexes };
+        let credentials =
+            scaffold::features::admin_step_up::Credentials { password, offered, client_address };
         let revoke = scaffold::features::admin_permissions::Revoke { admin: grantee, permission };
         let outcome = scaffold::features::admin_permissions::revoke(
-            database, turns, &keys, token, signed_in, revoke,
+            database,
+            turns,
+            &keys,
+            token,
+            credentials,
+            revoke,
         )
         .await
         .map_err(|error| session_status(&error))?;
@@ -873,7 +867,7 @@ impl Admin {
                 Ok(tonic::Response::new(crate::proto::admin::RevokePermissionResponse {}))
             },
             scaffold::features::admin_permissions::RevokeOutcome::Refused(refused) => {
-                Err(refused_status(refused))
+                Err(permission_refused_status(refused))
             },
             scaffold::features::admin_permissions::RevokeOutcome::NoAdmin => {
                 Err(tonic::Status::not_found(NO_ACTIVE_ADMIN))

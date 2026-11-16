@@ -168,195 +168,54 @@ async fn checked(
     Ok(if live.await?.is_some() { Check::Permitted } else { Check::Forbidden })
 }
 
-pub struct FreshSignIn {
-    pub password: password::Password,
-    pub offered: crate::features::admin_totp::Offered,
-    pub client_address: database::queries::admin_user_auth_attempts::ClientAddress,
-}
-
-pub struct Keys<'keys, Cipher> {
-    pub hasher: &'keys password::Hasher,
-    pub cipher: &'keys Cipher,
-    pub indexes: &'keys blind_index::Indexes,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Refused {
-    NoSession,
-    MustChangePassword,
-    LockedOut,
-    WrongCredentials,
-    ChangedMeanwhile,
-    Forbidden,
-}
-
-struct Found {
-    hash: String,
-    totp: Option<database::queries::admin_user_totps::Totp>,
-}
-
-enum FoundRead {
-    Found(Found),
-    Refused(Refused),
-}
-
-struct Fresh {
-    hash: String,
-    totp_id: Option<database::types::AdminTotpId>,
-    factor: crate::features::admin_totp::Factor,
-    opened: Option<crate::features::admin_totp::Opened>,
-    password: database::queries::admin_user_auth_attempts::PasswordCheck,
-    client_address: database::queries::admin_user_auth_attempts::ClientAddress,
-}
-
-const fn refused_by(refused: crate::features::admin_totp::FreshRefused) -> Refused {
-    match refused {
-        crate::features::admin_totp::FreshRefused::NoSession => Refused::NoSession,
-        crate::features::admin_totp::FreshRefused::MustChangePassword => {
-            Refused::MustChangePassword
-        },
+async fn fresh_admin<'fresh>(
+    connection: &mut database::WriteConnection<'_>,
+    digest: &database::queries::admin_sessions::TokenDigest,
+    fresh: &'fresh crate::features::admin_step_up::Fresh,
+    permission: Permission,
+) -> Result<Result<crate::features::admin_step_up::Rechecked<'fresh>, Refused>, database::Error> {
+    let fresh_admin =
+        match crate::features::admin_step_up::fresh_admin(connection, digest, fresh).await? {
+            Ok(fresh_admin) => fresh_admin,
+            Err(refused) => return Ok(Err(Refused::StepUp(refused))),
+        };
+    let live = database::queries::admin_user_permissions::live(
+        connection,
+        fresh_admin.admin().id,
+        permission.method(),
+    );
+    if live.await?.is_none() {
+        return Ok(Err(Refused::Forbidden));
     }
+    Ok(Ok(fresh_admin))
 }
 
 async fn fresh(
     database: &database::Database,
     turns: &crate::features::admin_sessions::Turns,
-    keys: &Keys<'_, impl seal::Open>,
+    keys: &crate::features::admin_step_up::Keys<'_, impl seal::Open>,
     token: &crate::features::admin_sessions::Token,
-    signed_in: FreshSignIn,
-) -> Result<Result<Fresh, Refused>, crate::features::admin_sessions::Error> {
-    let FreshSignIn { password, offered, client_address } = signed_in;
-    let slot = keys.hasher.slot().map_err(crate::features::admin_sessions::Error::Busy)?;
-    let factor = crate::features::admin_totp::Factor::of(offered, keys.indexes);
-    let digest = token.digest();
-    let found = turns.write(database, async move |connection| {
-        let admin = match crate::features::admin_totp::fresh_session(connection, &digest).await? {
-            Ok(admin) => admin,
-            Err(refused) => return Ok(FoundRead::Refused(refused_by(refused))),
-        };
-        if !crate::features::admin_totp::may_sign_in(connection, &admin).await? {
-            return Ok(FoundRead::Refused(Refused::LockedOut));
-        }
-        let totp = database::queries::admin_user_totps::find_on(connection, Some(admin.id)).await?;
-        let hash = admin.password.hash.as_str().to_owned();
-        Ok(FoundRead::Found(Found { hash, totp }))
-    });
-    let found = match found.await? {
-        FoundRead::Found(found) => found,
-        FoundRead::Refused(refused) => return Ok(Err(refused)),
-    };
-    let (found, verified) =
-        crate::features::admin_totp::verify(slot, password, found, |found| &found.hash).await?;
-    let password = database::queries::admin_user_auth_attempts::PasswordCheck::from(&verified);
-    let opened =
-        crate::features::admin_totp::open_for(keys.cipher, found.totp.as_ref(), &factor, password)
-            .map_err(crate::features::admin_sessions::Error::Open)?;
-    let Found { hash, totp } = found;
-    let totp_id = totp.map(|totp| totp.id);
-    Ok(Ok(Fresh { hash, totp_id, factor, opened, password, client_address }))
-}
-
-async fn fresh_admin(
-    connection: &mut database::WriteConnection<'_>,
-    digest: &database::queries::admin_sessions::TokenDigest,
-    fresh: &Fresh,
-    permission: Permission,
-) -> Result<Result<FreshAdmin, Refused>, database::Error> {
-    let admin = match crate::features::admin_totp::fresh_session(connection, digest).await? {
-        Ok(admin) => admin,
-        Err(refused) => return Ok(Err(refused_by(refused))),
-    };
-    if admin.password.hash.as_str() != fresh.hash {
-        return Ok(Err(Refused::ChangedMeanwhile));
-    }
-    let totp = database::queries::admin_user_totps::find_on(connection, Some(admin.id)).await?;
-    if totp.as_ref().map(|totp| totp.id) != fresh.totp_id {
-        return Ok(Err(Refused::ChangedMeanwhile));
-    }
-    let live =
-        database::queries::admin_user_permissions::live(connection, admin.id, permission.method());
-    if live.await?.is_none() {
-        return Ok(Err(Refused::Forbidden));
-    }
-    Ok(Ok(FreshAdmin { admin, totp }))
-}
-
-struct FreshAdmin {
-    admin: database::queries::admin_users::ActiveAdmin,
-    totp: Option<database::queries::admin_user_totps::Totp>,
-}
-
-type Attempt = fn(
-    database::queries::admin_user_auth_attempts::ActiveGate,
-    database::queries::admin_user_auth_attempts::PasswordCheck,
-    database::queries::admin_user_auth_attempts::SecondFactor,
-) -> database::queries::admin_user_auth_attempts::Attempt<
-    database::queries::admin_user_auth_attempts::FreshSignIn,
->;
-
-struct Passed {
-    attempt: database::queries::admin_user_auth_attempts::Attempt<
-        database::queries::admin_user_auth_attempts::FreshSignIn,
-    >,
-    passed: database::queries::admin_user_auth_attempts::Passed,
-}
-
-async fn judge_fresh(
-    connection: &mut database::WriteConnection<'_>,
-    fresh_admin: &FreshAdmin,
-    fresh: &Fresh,
-    attempt: Attempt,
-) -> Result<Result<Passed, Refused>, database::Error> {
-    let FreshAdmin { admin, totp } = fresh_admin;
-    assert_eq!(totp.as_ref().map(|totp| totp.id), fresh.totp_id, "the TOTP read is the one on");
-    let second = crate::features::admin_totp::check_second_factor(
-        connection,
-        totp.as_ref(),
-        fresh.opened.as_ref(),
-        &fresh.factor,
-    )
-    .await?
-    .unwrap_or_else(|crate::features::admin_totp::ChangedMeanwhile| {
-        unreachable!("the TOTP read is the one on, as its id is")
-    });
-    let gate = crate::features::admin_totp::gate(connection, admin).await?;
-    let attempt = attempt(gate, fresh.password, second);
-    let refused = match attempt.outcome() {
-        database::queries::admin_user_auth_attempts::FreshSignIn::Succeeded(passed) => {
-            return Ok(Ok(Passed { attempt, passed }));
+    credentials: crate::features::admin_step_up::Credentials,
+) -> Result<
+    Result<crate::features::admin_step_up::Fresh, Refused>,
+    crate::features::admin_sessions::Error,
+> {
+    let required = |_: Option<&_>| Ok::<(), std::convert::Infallible>(());
+    let read =
+        crate::features::admin_step_up::read(database, turns, keys, token, credentials, required);
+    Ok(match read.await? {
+        Ok((fresh, ())) => Ok(fresh),
+        Err(crate::features::admin_step_up::Stopped::Refused(refused)) => {
+            Err(Refused::StepUp(refused))
         },
-        database::queries::admin_user_auth_attempts::FreshSignIn::LockedOut => Refused::LockedOut,
-        database::queries::admin_user_auth_attempts::FreshSignIn::WrongPassword
-        | database::queries::admin_user_auth_attempts::FreshSignIn::WrongSecondFactor
-        | database::queries::admin_user_auth_attempts::FreshSignIn::MissingSecondFactor => {
-            Refused::WrongCredentials
-        },
-    };
-    database::queries::admin_user_auth_attempts::record(
-        connection,
-        admin.id,
-        attempt,
-        fresh.client_address,
-    )
-    .await?;
-    Ok(Err(refused))
+        Err(crate::features::admin_step_up::Stopped::Unmet(never)) => match never {},
+    })
 }
 
-async fn record_passed(
-    connection: &mut database::WriteConnection<'_>,
-    fresh_admin: &FreshAdmin,
-    fresh: &Fresh,
-    passed: Passed,
-) -> Result<(), database::Error> {
-    let Passed { attempt, passed } = passed;
-    let attempt_id = database::queries::admin_user_auth_attempts::record(
-        connection,
-        fresh_admin.admin.id,
-        attempt,
-        fresh.client_address,
-    )
-    .await?;
-    crate::features::admin_totp::spend(connection, passed, attempt_id).await
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Refused {
+    StepUp(crate::features::admin_step_up::Refused),
+    Forbidden,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -379,12 +238,12 @@ pub enum GrantOutcome {
 pub async fn grant(
     database: &database::Database,
     turns: &crate::features::admin_sessions::Turns,
-    keys: &Keys<'_, impl seal::Open>,
+    keys: &crate::features::admin_step_up::Keys<'_, impl seal::Open>,
     token: &crate::features::admin_sessions::Token,
-    signed_in: FreshSignIn,
+    credentials: crate::features::admin_step_up::Credentials,
     grant: Grant,
 ) -> Result<GrantOutcome, crate::features::admin_sessions::Error> {
-    let fresh = match fresh(database, turns, keys, token, signed_in).await? {
+    let fresh = match fresh(database, turns, keys, token, credentials).await? {
         Ok(fresh) => fresh,
         Err(refused) => return Ok(GrantOutcome::Refused(refused)),
     };
@@ -398,7 +257,7 @@ pub async fn grant(
 async fn record_grant(
     connection: &mut database::WriteConnection<'_>,
     digest: &database::queries::admin_sessions::TokenDigest,
-    fresh: &Fresh,
+    fresh: &crate::features::admin_step_up::Fresh,
     grant: Grant,
 ) -> Result<GrantOutcome, database::Error> {
     let Grant { admin, permission, expiry } = grant;
@@ -406,10 +265,11 @@ async fn record_grant(
         Ok(granting) => granting,
         Err(refused) => return Ok(GrantOutcome::Refused(refused)),
     };
-    let attempt = database::queries::admin_user_auth_attempts::Attempt::grant_permission;
-    let passed = match judge_fresh(connection, &granting, fresh, attempt).await? {
+    let step_up = database::queries::admin_user_auth_attempts::StepUp::GrantPermission;
+    let judged = crate::features::admin_step_up::judge(connection, &granting, step_up);
+    let passed = match judged.await? {
         Ok(passed) => passed,
-        Err(refused) => return Ok(GrantOutcome::Refused(refused)),
+        Err(refused) => return Ok(GrantOutcome::Refused(Refused::StepUp(refused))),
     };
     let expires_at = match expiry.check(connection.now()) {
         Ok(expires_at) => expires_at,
@@ -419,7 +279,7 @@ async fn record_grant(
     let Some(holder) = found.and_then(database::queries::admin_users::Admin::active) else {
         return Ok(GrantOutcome::NoAdmin);
     };
-    if holder.id == granting.admin.id {
+    if holder.id == granting.admin().id {
         return Ok(GrantOutcome::ToOneself);
     }
     let method = permission.method();
@@ -427,12 +287,12 @@ async fn record_grant(
     if live.await?.is_some() {
         return Ok(GrantOutcome::AlreadyGranted);
     }
-    record_passed(connection, &granting, fresh, passed).await?;
+    crate::features::admin_step_up::record_passed(connection, passed).await?;
     let granted = database::queries::admin_user_permissions::grant(
         connection,
         holder.id,
         method,
-        granting.admin.id,
+        granting.admin().id,
         expires_at,
     )
     .await?;
@@ -458,12 +318,12 @@ pub enum RevokeOutcome {
 pub async fn revoke(
     database: &database::Database,
     turns: &crate::features::admin_sessions::Turns,
-    keys: &Keys<'_, impl seal::Open>,
+    keys: &crate::features::admin_step_up::Keys<'_, impl seal::Open>,
     token: &crate::features::admin_sessions::Token,
-    signed_in: FreshSignIn,
+    credentials: crate::features::admin_step_up::Credentials,
     revoke: Revoke,
 ) -> Result<RevokeOutcome, crate::features::admin_sessions::Error> {
-    let fresh = match fresh(database, turns, keys, token, signed_in).await? {
+    let fresh = match fresh(database, turns, keys, token, credentials).await? {
         Ok(fresh) => fresh,
         Err(refused) => return Ok(RevokeOutcome::Refused(refused)),
     };
@@ -477,7 +337,7 @@ pub async fn revoke(
 async fn record_revoke(
     connection: &mut database::WriteConnection<'_>,
     digest: &database::queries::admin_sessions::TokenDigest,
-    fresh: &Fresh,
+    fresh: &crate::features::admin_step_up::Fresh,
     revoke: Revoke,
 ) -> Result<RevokeOutcome, database::Error> {
     let Revoke { admin, permission } = revoke;
@@ -485,10 +345,11 @@ async fn record_revoke(
         Ok(revoking) => revoking,
         Err(refused) => return Ok(RevokeOutcome::Refused(refused)),
     };
-    let attempt = database::queries::admin_user_auth_attempts::Attempt::revoke_permission;
-    let passed = match judge_fresh(connection, &revoking, fresh, attempt).await? {
+    let step_up = database::queries::admin_user_auth_attempts::StepUp::RevokePermission;
+    let judged = crate::features::admin_step_up::judge(connection, &revoking, step_up);
+    let passed = match judged.await? {
         Ok(passed) => passed,
-        Err(refused) => return Ok(RevokeOutcome::Refused(refused)),
+        Err(refused) => return Ok(RevokeOutcome::Refused(Refused::StepUp(refused))),
     };
     let found = database::queries::admin_users::find_by_public_id(connection, admin).await?;
     let Some(holder) = found.and_then(database::queries::admin_users::Admin::active) else {
@@ -499,8 +360,8 @@ async fn record_revoke(
     let Some(revoked) = live.await? else {
         return Ok(RevokeOutcome::NoLiveGrant);
     };
-    record_passed(connection, &revoking, fresh, passed).await?;
-    database::queries::admin_user_permissions::revoke(connection, revoked, revoking.admin.id)
+    crate::features::admin_step_up::record_passed(connection, passed).await?;
+    database::queries::admin_user_permissions::revoke(connection, revoked, revoking.admin().id)
         .await?;
     let live = database::queries::admin_user_permissions::live(connection, holder.id, method);
     assert_eq!(live.await?, None, "{}: the revoked grant was the one live", *revoked);
@@ -708,8 +569,8 @@ mod tests {
     fn signed(
         password: &str,
         offered: crate::features::admin_totp::Offered,
-    ) -> crate::features::admin_permissions::FreshSignIn {
-        crate::features::admin_permissions::FreshSignIn {
+    ) -> crate::features::admin_step_up::Credentials {
+        crate::features::admin_step_up::Credentials {
             password: password::Password::try_from(password.to_owned()).unwrap(),
             offered,
             client_address: crate::features::admin_sessions::tests::client_address(),
@@ -719,11 +580,11 @@ mod tests {
     async fn grant_with(
         setup: &crate::features::admin_sessions::tests::Setup,
         by: &Signed,
-        signed_in: crate::features::admin_permissions::FreshSignIn,
+        credentials: crate::features::admin_step_up::Credentials,
         grant: crate::features::admin_permissions::Grant,
     ) -> crate::features::admin_permissions::GrantOutcome {
         let (cipher, indexes) = (seal::testing::cipher(), blind_index::testing::indexes());
-        let keys = crate::features::admin_permissions::Keys {
+        let keys = crate::features::admin_step_up::Keys {
             hasher: &setup.hasher,
             cipher: &cipher,
             indexes: &indexes,
@@ -733,7 +594,7 @@ mod tests {
             &setup.turns,
             &keys,
             &by.token,
-            signed_in,
+            credentials,
             grant,
         );
         granted.await.unwrap()
@@ -772,7 +633,7 @@ mod tests {
         name: &str,
     ) -> crate::features::admin_permissions::RevokeOutcome {
         let (cipher, indexes) = (seal::testing::cipher(), blind_index::testing::indexes());
-        let keys = crate::features::admin_permissions::Keys {
+        let keys = crate::features::admin_step_up::Keys {
             hasher: &setup.hasher,
             cipher: &cipher,
             indexes: &indexes,
@@ -1080,7 +941,9 @@ mod tests {
             wrongly.push(grant_with(&setup, &first, wrong(), grant).await);
         }
         let wrong_password = crate::features::admin_permissions::GrantOutcome::Refused(
-            crate::features::admin_permissions::Refused::WrongCredentials,
+            crate::features::admin_permissions::Refused::StepUp(
+                crate::features::admin_step_up::Refused::WrongCredentials,
+            ),
         );
         assert_eq!(wrongly, [wrong_password; 3]);
         let mut attempts = attempts;
@@ -1146,13 +1009,17 @@ mod tests {
         let locked_out = grant(&setup, &first, other.public_id, "ListPermissions", NEVER).await;
 
         let wrong_password = crate::features::admin_permissions::GrantOutcome::Refused(
-            crate::features::admin_permissions::Refused::WrongCredentials,
+            crate::features::admin_permissions::Refused::StepUp(
+                crate::features::admin_step_up::Refused::WrongCredentials,
+            ),
         );
         assert_eq!(refused, [wrong_password; 5]);
         assert_eq!(
             locked_out,
             crate::features::admin_permissions::GrantOutcome::Refused(
-                crate::features::admin_permissions::Refused::LockedOut
+                crate::features::admin_permissions::Refused::StepUp(
+                    crate::features::admin_step_up::Refused::LockedOut,
+                )
             )
         );
         let mut expected = before.clone();
@@ -1196,7 +1063,7 @@ mod tests {
         let missing = missing.await;
         let granted = grant_with(&setup, &first, signed(new, code()), grant).await;
         let (cipher, indexes) = (seal::testing::cipher(), blind_index::testing::indexes());
-        let keys = crate::features::admin_permissions::Keys {
+        let keys = crate::features::admin_step_up::Keys {
             hasher: &setup.hasher,
             cipher: &cipher,
             indexes: &indexes,
@@ -1218,7 +1085,9 @@ mod tests {
         assert_eq!(
             missing,
             crate::features::admin_permissions::GrantOutcome::Refused(
-                crate::features::admin_permissions::Refused::WrongCredentials
+                crate::features::admin_permissions::Refused::StepUp(
+                    crate::features::admin_step_up::Refused::WrongCredentials,
+                )
             )
         );
         assert_eq!(granted, crate::features::admin_permissions::GrantOutcome::Granted);
@@ -1391,19 +1260,10 @@ mod tests {
 
     async fn fresh(
         setup: &crate::features::admin_sessions::tests::Setup,
-        admin_user_id: i32,
-    ) -> crate::features::admin_permissions::Fresh {
-        let select =
-            "SELECT password_hash::text FROM admin_user_passwords WHERE admin_user_id = $1";
-        let hash: String = setup.client.query_one(select, &[&admin_user_id]).await.unwrap().get(0);
-        crate::features::admin_permissions::Fresh {
-            hash,
-            totp_id: None,
-            factor: crate::features::admin_totp::Factor::Nothing,
-            opened: None,
-            password: database::queries::admin_user_auth_attempts::PasswordCheck::Matches,
-            client_address: crate::features::admin_sessions::tests::client_address(),
-        }
+        signed: &Signed,
+    ) -> crate::features::admin_step_up::Fresh {
+        crate::features::admin_step_up::tests::fresh_of_password(&setup.database, &signed.token)
+            .await
     }
 
     #[tokio::test]
@@ -1415,7 +1275,7 @@ mod tests {
         let digest = first.token.digest();
 
         for name in ["ListPermissions", "RevokePermission", "GrantPermission"] {
-            let fresh = fresh(&setup, 1).await;
+            let fresh = fresh(&setup, &first).await;
             let grant = crate::features::admin_permissions::Grant {
                 admin: other.public_id,
                 permission: permission(name),
@@ -1465,7 +1325,7 @@ mod tests {
         assert_eq!(listed, crate::features::admin_permissions::GrantOutcome::Granted);
         let pods = [pod(&setup), pod(&setup)];
         let digest = first.token.digest();
-        let fresh = fresh(&setup, 1).await;
+        let fresh = fresh(&setup, &first).await;
         let revoke = crate::features::admin_permissions::Revoke {
             admin: other.public_id,
             permission: permission("ListPermissions"),
@@ -1519,7 +1379,7 @@ mod tests {
                     grant(&setup, &other, first.public_id, "RevokePermission", NEVER).await;
                 assert_eq!(for_revoking, crate::features::admin_permissions::GrantOutcome::Granted);
             }
-            let (revoking, granting) = (fresh(&setup, 1).await, fresh(&setup, 2).await);
+            let (revoking, granting) = (fresh(&setup, &first).await, fresh(&setup, &other).await);
             let revoke = crate::features::admin_permissions::Revoke {
                 admin: other.public_id,
                 permission: crate::features::admin_permissions::Permission::GRANT,

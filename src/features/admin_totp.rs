@@ -37,27 +37,40 @@ impl Factor {
     }
 }
 
-pub(crate) struct Opened {
-    totp_id: database::types::AdminTotpId,
-    secret: Option<totp::Secret>,
+pub(crate) enum OnFactor {
+    Nothing,
+    Totp { code: totp::Code, secret: Option<totp::Secret> },
+    RecoveryCode(database::queries::admin_user_totps::RecoveryCodeBlindIndex),
+}
+
+pub(crate) enum Second {
+    Off(Factor),
+    On { totp_id: database::types::AdminTotpId, factor: OnFactor },
 }
 
 pub(crate) fn open_for(
     cipher: &impl seal::Open,
     totp: Option<&database::queries::admin_user_totps::Totp>,
-    factor: &Factor,
+    factor: Factor,
     password: database::queries::admin_user_auth_attempts::PasswordCheck,
-) -> Result<Option<Opened>, seal::OpenError> {
-    let (Factor::Totp(_), Some(totp)) = (factor, totp) else {
-        return Ok(None);
+) -> Result<Second, seal::OpenError> {
+    let Some(totp) = totp else {
+        return Ok(Second::Off(factor));
     };
-    let secret = match password {
-        database::queries::admin_user_auth_attempts::PasswordCheck::Matches => {
-            Some(open(cipher, &totp.secret)?)
+    let factor = match factor {
+        Factor::Nothing => OnFactor::Nothing,
+        Factor::Totp(code) => {
+            let secret = match password {
+                database::queries::admin_user_auth_attempts::PasswordCheck::Matches => {
+                    Some(open(cipher, &totp.secret)?)
+                },
+                database::queries::admin_user_auth_attempts::PasswordCheck::Wrong => None,
+            };
+            OnFactor::Totp { code, secret }
         },
-        database::queries::admin_user_auth_attempts::PasswordCheck::Wrong => None,
+        Factor::RecoveryCode(tag) => OnFactor::RecoveryCode(tag),
     };
-    Ok(Some(Opened { totp_id: totp.id, secret }))
+    Ok(Second::On { totp_id: totp.id, factor })
 }
 
 fn open(
@@ -72,6 +85,76 @@ fn open(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ChangedMeanwhile;
 
+pub(crate) struct Paired<'second>(Pairing<'second>);
+
+enum Pairing<'second> {
+    NotAsked,
+    Missing,
+    CodeOfNoTotp,
+    Code {
+        totp: database::queries::admin_user_totps::Totp,
+        code: &'second totp::Code,
+        secret: Option<&'second totp::Secret>,
+    },
+    RecoveryCode {
+        totp_id: Option<database::types::AdminTotpId>,
+        tag: &'second database::queries::admin_user_totps::RecoveryCodeBlindIndex,
+    },
+}
+
+const fn paired_off(factor: &Factor) -> Pairing<'_> {
+    match factor {
+        Factor::Nothing => Pairing::NotAsked,
+        Factor::Totp(_) => Pairing::CodeOfNoTotp,
+        Factor::RecoveryCode(tag) => Pairing::RecoveryCode { totp_id: None, tag },
+    }
+}
+
+fn paired_on(on: database::queries::admin_user_totps::Totp, factor: &OnFactor) -> Pairing<'_> {
+    match factor {
+        OnFactor::Nothing => Pairing::Missing,
+        OnFactor::Totp { code, secret } => {
+            Pairing::Code { totp: on, code, secret: secret.as_ref() }
+        },
+        OnFactor::RecoveryCode(tag) => Pairing::RecoveryCode { totp_id: Some(on.id), tag },
+    }
+}
+
+pub(crate) fn pair_unchanged(
+    second: &Second,
+    on: Option<database::queries::admin_user_totps::Totp>,
+) -> Result<Paired<'_>, ChangedMeanwhile> {
+    match (second, on) {
+        (Second::Off(factor), None) => Ok(Paired(paired_off(factor))),
+        (Second::On { totp_id, factor }, Some(on)) if *totp_id == on.id => {
+            Ok(Paired(paired_on(on, factor)))
+        },
+        (Second::Off(_), Some(_)) | (Second::On { .. }, _) => Err(ChangedMeanwhile),
+    }
+}
+
+pub(crate) fn pair_as_now(
+    second: &Second,
+    on: Option<database::queries::admin_user_totps::Totp>,
+) -> Result<Paired<'_>, ChangedMeanwhile> {
+    let pairing = match (second, on) {
+        (Second::Off(factor), None) => paired_off(factor),
+        (Second::On { totp_id, factor }, Some(on)) if *totp_id == on.id => paired_on(on, factor),
+        (Second::Off(Factor::Totp(_)) | Second::On { factor: OnFactor::Totp { .. }, .. }, _) => {
+            return Err(ChangedMeanwhile);
+        },
+        (Second::Off(Factor::Nothing) | Second::On { factor: OnFactor::Nothing, .. }, on) => {
+            if on.is_some() { Pairing::Missing } else { Pairing::NotAsked }
+        },
+        (
+            Second::Off(Factor::RecoveryCode(tag))
+            | Second::On { factor: OnFactor::RecoveryCode(tag), .. },
+            on,
+        ) => Pairing::RecoveryCode { totp_id: on.map(|on| on.id), tag },
+    };
+    Ok(Paired(pairing))
+}
+
 fn now_step(now: database::TransactionAt) -> totp::Step {
     let seconds = now.get().unix_timestamp();
     totp::Step::at(seconds).unwrap_or_else(|| unreachable!("{seconds}: a time after the epoch"))
@@ -79,65 +162,46 @@ fn now_step(now: database::TransactionAt) -> totp::Step {
 
 pub(crate) async fn check_second_factor(
     connection: &mut database::WriteConnection<'_>,
-    totp: Option<&database::queries::admin_user_totps::Totp>,
-    opened: Option<&Opened>,
-    factor: &Factor,
-) -> Result<
-    Result<database::queries::admin_user_auth_attempts::SecondFactor, ChangedMeanwhile>,
-    database::Error,
-> {
-    let checked = match (factor, totp) {
-        (Factor::Nothing, None) => {
-            database::queries::admin_user_auth_attempts::SecondFactor::NotAsked
+    paired: &Paired<'_>,
+) -> Result<database::queries::admin_user_auth_attempts::SecondFactor, database::Error> {
+    let wrong = database::queries::admin_user_auth_attempts::SecondFactor::Wrong;
+    let checked = match &paired.0 {
+        Pairing::NotAsked => database::queries::admin_user_auth_attempts::SecondFactor::NotAsked,
+        Pairing::Missing => database::queries::admin_user_auth_attempts::SecondFactor::Missing,
+        Pairing::CodeOfNoTotp => wrong(database::queries::admin_user_auth_attempts::Given::Totp),
+        Pairing::Code { totp, code, secret } => {
+            totp_check(totp, *secret, code, now_step(connection.now()))
         },
-        (Factor::Nothing, Some(_)) => {
-            database::queries::admin_user_auth_attempts::SecondFactor::Missing
-        },
-        (Factor::Totp(code), totp) => match (totp, opened) {
-            (None, None) => database::queries::admin_user_auth_attempts::SecondFactor::Wrong(
-                database::queries::admin_user_auth_attempts::Given::Totp,
-            ),
-            (Some(totp), Some(opened)) => {
-                if opened.totp_id == totp.id {
-                    totp_check(totp, opened, code, now_step(connection.now()))
-                } else {
-                    return Ok(Err(ChangedMeanwhile));
-                }
-            },
-            (Some(_), None) | (None, Some(_)) => return Ok(Err(ChangedMeanwhile)),
-        },
-        (Factor::RecoveryCode(tag), totp) => {
-            let totp_id = totp.map(|totp| totp.id);
+        Pairing::RecoveryCode { totp_id, tag } => {
             let found =
-                database::queries::admin_user_totps::find_recovery_code(connection, totp_id, tag)
+                database::queries::admin_user_totps::find_recovery_code(connection, *totp_id, tag)
                     .await?;
             match (found, totp_id) {
                 (Some(slot), Some(totp_id)) => {
                     database::queries::admin_user_auth_attempts::SecondFactor::Matched(
-                        database::queries::admin_user_totps::Spend::RecoveryCode(totp_id, slot),
+                        database::queries::admin_user_totps::Spend::RecoveryCode(*totp_id, slot),
                     )
                 },
-                (None, _) => database::queries::admin_user_auth_attempts::SecondFactor::Wrong(
-                    database::queries::admin_user_auth_attempts::Given::RecoveryCode,
-                ),
+                (None, _) => {
+                    wrong(database::queries::admin_user_auth_attempts::Given::RecoveryCode)
+                },
                 (Some(_), None) => unreachable!("a recovery code of no TOTP is found"),
             }
         },
     };
-    Ok(Ok(checked))
+    Ok(checked)
 }
 
 fn totp_check(
     totp: &database::queries::admin_user_totps::Totp,
-    opened: &Opened,
+    secret: Option<&totp::Secret>,
     code: &totp::Code,
     now: totp::Step,
 ) -> database::queries::admin_user_auth_attempts::SecondFactor {
-    assert_eq!(opened.totp_id, totp.id, "a code is checked against the TOTP that is on");
     let wrong = database::queries::admin_user_auth_attempts::SecondFactor::Wrong(
         database::queries::admin_user_auth_attempts::Given::Totp,
     );
-    let Some(secret) = &opened.secret else {
+    let Some(secret) = secret else {
         return wrong;
     };
     match secret.matched(code, now) {
@@ -182,7 +246,7 @@ pub enum EnrolOutcome {
 
 enum Enrolling {
     Made(database::types::SealedBytea<seal::Sensitive>),
-    Refused(FreshRefused),
+    Refused(crate::features::admin_sessions::FreshRefused),
     TotpOn,
 }
 
@@ -198,10 +262,11 @@ pub async fn enrol(
         cipher.seal(secret.expose()).map_err(crate::features::admin_sessions::Error::Seal)?;
     let digest = token.digest();
     let made = turns.write(database, async move |connection| {
-        let admin = match fresh_session(connection, &digest).await? {
-            Ok(admin) => admin,
-            Err(refused) => return Ok(Enrolling::Refused(refused)),
-        };
+        let admin =
+            match crate::features::admin_sessions::fresh_session(connection, &digest).await? {
+                Ok(admin) => admin,
+                Err(refused) => return Ok(Enrolling::Refused(refused)),
+            };
         let on = database::queries::admin_user_totps::find_on(connection, Some(admin.id)).await?;
         if on.is_some() {
             return Ok(Enrolling::TotpOn);
@@ -212,8 +277,10 @@ pub async fn enrol(
     });
     let email = match made.await? {
         Enrolling::Made(email) => email,
-        Enrolling::Refused(FreshRefused::NoSession) => return Ok(EnrolOutcome::NoSession),
-        Enrolling::Refused(FreshRefused::MustChangePassword) => {
+        Enrolling::Refused(crate::features::admin_sessions::FreshRefused::NoSession) => {
+            return Ok(EnrolOutcome::NoSession);
+        },
+        Enrolling::Refused(crate::features::admin_sessions::FreshRefused::MustChangePassword) => {
             return Ok(EnrolOutcome::MustChangePassword);
         },
         Enrolling::TotpOn => return Ok(EnrolOutcome::TotpOn),
@@ -240,10 +307,12 @@ pub enum ConfirmOutcome {
     ChangedMeanwhile,
 }
 
-const fn confirm_refused(refused: FreshRefused) -> ConfirmOutcome {
+const fn confirm_refused(refused: crate::features::admin_sessions::FreshRefused) -> ConfirmOutcome {
     match refused {
-        FreshRefused::NoSession => ConfirmOutcome::NoSession,
-        FreshRefused::MustChangePassword => ConfirmOutcome::MustChangePassword,
+        crate::features::admin_sessions::FreshRefused::NoSession => ConfirmOutcome::NoSession,
+        crate::features::admin_sessions::FreshRefused::MustChangePassword => {
+            ConfirmOutcome::MustChangePassword
+        },
     }
 }
 
@@ -296,15 +365,16 @@ pub async fn confirm(
     let slot = hasher.slot().map_err(crate::features::admin_sessions::Error::Busy)?;
     let digest = token.digest();
     let read = turns.write(database, async move |connection| {
-        let admin = match fresh_session(connection, &digest).await? {
-            Ok(admin) => admin,
-            Err(refused) => return Ok(ConfirmRead::Answer(confirm_refused(refused))),
-        };
+        let admin =
+            match crate::features::admin_sessions::fresh_session(connection, &digest).await? {
+                Ok(admin) => admin,
+                Err(refused) => return Ok(ConfirmRead::Answer(confirm_refused(refused))),
+            };
         let enrolment = match pending(connection, &admin).await? {
             Ok(enrolment) => enrolment,
             Err(answer) => return Ok(ConfirmRead::Answer(answer)),
         };
-        let may_sign_in = may_sign_in(connection, &admin).await?;
+        let may_sign_in = crate::features::admin_sessions::may_sign_in(connection, &admin).await?;
         let hash = admin.password.hash.as_str().to_owned();
         Ok(ConfirmRead::Found(ConfirmFound { hash, may_sign_in, enrolment }))
     });
@@ -315,7 +385,8 @@ pub async fn confirm(
     if !found.may_sign_in {
         return Ok(ConfirmOutcome::LockedOut);
     }
-    let (found, verified) = verify(slot, password, found, |found| &found.hash).await?;
+    let (found, verified) =
+        crate::features::admin_sessions::verify(slot, password, found, |found| &found.hash).await?;
     let password = database::queries::admin_user_auth_attempts::PasswordCheck::from(&verified);
     let secret = match password {
         database::queries::admin_user_auth_attempts::PasswordCheck::Matches => {
@@ -367,7 +438,7 @@ async fn record_confirmation(
     client_address: database::queries::admin_user_auth_attempts::ClientAddress,
 ) -> Result<Confirmation, database::Error> {
     let Confirming { found, secret, code, tags } = confirming;
-    let admin = match fresh_session(connection, digest).await? {
+    let admin = match crate::features::admin_sessions::fresh_session(connection, digest).await? {
         Ok(admin) => admin,
         Err(refused) => return Ok(Confirmation::Answer(confirm_refused(refused))),
     };
@@ -388,7 +459,7 @@ async fn record_confirmation(
             (database::queries::admin_user_auth_attempts::PasswordCheck::Wrong, None)
         },
     };
-    let gate = gate(connection, &admin).await?;
+    let gate = crate::features::admin_sessions::gate(connection, &admin).await?;
     let attempt =
         database::queries::admin_user_auth_attempts::Attempt::confirm_totp(gate, password, matched);
     database::queries::admin_user_auth_attempts::record(
@@ -434,170 +505,58 @@ fn recovery_codes() -> Result<
 
 pub enum RemoveOutcome {
     Removed,
-    NoSession,
-    MustChangePassword,
     TotpOff,
-    Refused,
-    LockedOut,
-    ChangedMeanwhile,
+    Refused(crate::features::admin_step_up::Refused),
 }
 
-const fn remove_refused(refused: FreshRefused) -> RemoveOutcome {
-    match refused {
-        FreshRefused::NoSession => RemoveOutcome::NoSession,
-        FreshRefused::MustChangePassword => RemoveOutcome::MustChangePassword,
+struct TotpOff;
+
+const fn totp_on(
+    totp: Option<&database::queries::admin_user_totps::Totp>,
+) -> Result<database::types::AdminTotpId, TotpOff> {
+    match totp {
+        Some(totp) => Ok(totp.id),
+        None => Err(TotpOff),
     }
-}
-
-struct RemoveFound {
-    hash: String,
-    may_sign_in: bool,
-    totp: database::queries::admin_user_totps::Totp,
-}
-
-enum RemoveRead {
-    Found(RemoveFound),
-    Answer(RemoveOutcome),
 }
 
 pub async fn remove(
     database: &database::Database,
     turns: &crate::features::admin_sessions::Turns,
-    hasher: &password::Hasher,
-    cipher: &impl seal::Open,
-    indexes: &blind_index::Indexes,
+    keys: &crate::features::admin_step_up::Keys<'_, impl seal::Open>,
     token: &crate::features::admin_sessions::Token,
-    password: password::Password,
-    offered: Offered,
-    client_address: database::queries::admin_user_auth_attempts::ClientAddress,
+    credentials: crate::features::admin_step_up::Credentials,
 ) -> Result<RemoveOutcome, crate::features::admin_sessions::Error> {
-    let slot = hasher.slot().map_err(crate::features::admin_sessions::Error::Busy)?;
-    let factor = Factor::of(offered, indexes);
-    let digest = token.digest();
-    let read = turns.write(database, async move |connection| {
-        let admin = match fresh_session(connection, &digest).await? {
-            Ok(admin) => admin,
-            Err(refused) => return Ok(RemoveRead::Answer(remove_refused(refused))),
-        };
-        let totp = database::queries::admin_user_totps::find_on(connection, Some(admin.id)).await?;
-        let Some(totp) = totp else {
-            return Ok(RemoveRead::Answer(RemoveOutcome::TotpOff));
-        };
-        let may_sign_in = may_sign_in(connection, &admin).await?;
-        let hash = admin.password.hash.as_str().to_owned();
-        Ok(RemoveRead::Found(RemoveFound { hash, may_sign_in, totp }))
-    });
-    let found = match read.await? {
-        RemoveRead::Found(found) => found,
-        RemoveRead::Answer(answer) => return Ok(answer),
+    let read =
+        crate::features::admin_step_up::read(database, turns, keys, token, credentials, totp_on);
+    let (fresh, totp_id) = match read.await? {
+        Ok(read) => read,
+        Err(crate::features::admin_step_up::Stopped::Refused(refused)) => {
+            return Ok(RemoveOutcome::Refused(refused));
+        },
+        Err(crate::features::admin_step_up::Stopped::Unmet(TotpOff)) => {
+            return Ok(RemoveOutcome::TotpOff);
+        },
     };
-    if !found.may_sign_in {
-        return Ok(RemoveOutcome::LockedOut);
-    }
-    let (found, verified) = verify(slot, password, found, |found| &found.hash).await?;
-    let password = database::queries::admin_user_auth_attempts::PasswordCheck::from(&verified);
-    let opened = open_for(cipher, Some(&found.totp), &factor, password)
-        .map_err(crate::features::admin_sessions::Error::Open)?;
     let digest = token.digest();
     let removed = turns.write(database, async move |connection| {
-        let admin = match fresh_session(connection, &digest).await? {
-            Ok(admin) => admin,
-            Err(refused) => return Ok(remove_refused(refused)),
+        let fresh_admin =
+            match crate::features::admin_step_up::fresh_admin(connection, &digest, &fresh).await? {
+                Ok(fresh_admin) => fresh_admin,
+                Err(refused) => return Ok(RemoveOutcome::Refused(refused)),
+            };
+        let step_up = database::queries::admin_user_auth_attempts::StepUp::RemoveTotp;
+        let judged = crate::features::admin_step_up::judge(connection, &fresh_admin, step_up);
+        let judged = judged.await?;
+        let passed = match judged {
+            Ok(passed) => passed,
+            Err(refused) => return Ok(RemoveOutcome::Refused(refused)),
         };
-        if admin.password.hash.as_str() != found.hash {
-            return Ok(RemoveOutcome::ChangedMeanwhile);
-        }
-        let totp = database::queries::admin_user_totps::find_on(connection, Some(admin.id)).await?;
-        let Some(totp) = totp.filter(|totp| totp.id == found.totp.id) else {
-            return Ok(RemoveOutcome::ChangedMeanwhile);
-        };
-        let second = check_second_factor(connection, Some(&totp), opened.as_ref(), &factor)
-            .await?
-            .unwrap_or_else(|ChangedMeanwhile| {
-                unreachable!("the TOTP read is the one on, as its id is")
-            });
-        let gate = gate(connection, &admin).await?;
-        let attempt = database::queries::admin_user_auth_attempts::Attempt::remove_totp(
-            gate, password, second,
-        );
-        let attempt_id = database::queries::admin_user_auth_attempts::record(
-            connection,
-            admin.id,
-            attempt,
-            client_address,
-        )
-        .await?;
-        match attempt.outcome() {
-            database::queries::admin_user_auth_attempts::FreshSignIn::Succeeded(passed) => {
-                spend(connection, passed, attempt_id).await?;
-                database::queries::admin_user_totps::remove(connection, totp.id).await?;
-                Ok(RemoveOutcome::Removed)
-            },
-            database::queries::admin_user_auth_attempts::FreshSignIn::LockedOut => {
-                Ok(RemoveOutcome::LockedOut)
-            },
-            database::queries::admin_user_auth_attempts::FreshSignIn::WrongPassword
-            | database::queries::admin_user_auth_attempts::FreshSignIn::WrongSecondFactor
-            | database::queries::admin_user_auth_attempts::FreshSignIn::MissingSecondFactor => {
-                Ok(RemoveOutcome::Refused)
-            },
-        }
+        crate::features::admin_step_up::record_passed(connection, passed).await?;
+        database::queries::admin_user_totps::remove(connection, totp_id).await?;
+        Ok(RemoveOutcome::Removed)
     });
     removed.await
-}
-
-#[derive(Clone, Copy)]
-pub(crate) enum FreshRefused {
-    NoSession,
-    MustChangePassword,
-}
-
-pub(crate) async fn fresh_session(
-    connection: &mut database::WriteConnection<'_>,
-    digest: &database::queries::admin_sessions::TokenDigest,
-) -> Result<Result<database::queries::admin_users::ActiveAdmin, FreshRefused>, database::Error> {
-    let Some((_, admin)) =
-        crate::features::admin_sessions::authenticated(connection, digest).await?
-    else {
-        return Ok(Err(FreshRefused::NoSession));
-    };
-    if crate::features::admin_sessions::password_must_change(&admin.password) {
-        return Ok(Err(FreshRefused::MustChangePassword));
-    }
-    Ok(Ok(admin))
-}
-
-pub(crate) async fn gate(
-    connection: &mut database::WriteConnection<'_>,
-    admin: &database::queries::admin_users::ActiveAdmin,
-) -> Result<database::queries::admin_user_auth_attempts::ActiveGate, database::Error> {
-    let locked_until =
-        database::queries::admin_user_auth_attempts::locked_until(connection, Some(admin.id))
-            .await?;
-    Ok(database::queries::admin_user_auth_attempts::active_gate(locked_until, connection.now()))
-}
-
-pub(crate) async fn may_sign_in(
-    connection: &mut database::WriteConnection<'_>,
-    admin: &database::queries::admin_users::ActiveAdmin,
-) -> Result<bool, database::Error> {
-    let gate = gate(connection, admin).await?;
-    Ok(gate == database::queries::admin_user_auth_attempts::ActiveGate::Open)
-}
-
-pub(crate) async fn verify<T: Send + 'static>(
-    slot: password::Slot,
-    password: password::Password,
-    found: T,
-    hash: fn(&T) -> &String,
-) -> Result<(T, password::Verified), crate::features::admin_sessions::Error> {
-    let (found, verified) = crate::features::admins::off_the_workers(move || {
-        let verified = slot.verify(&password, hash(&found));
-        (found, verified)
-    })
-    .await
-    .map_err(crate::features::admin_sessions::hash_cancelled)?;
-    Ok((found, verified.map_err(crate::features::admin_sessions::Error::Verify)?))
 }
 
 pub const EXPIRE_ROWS_MAX: std::num::NonZeroU16 = std::num::NonZeroU16::new(100).unwrap();
@@ -718,16 +677,24 @@ pub(crate) mod tests {
         password: &str,
         offered: crate::features::admin_totp::Offered,
     ) -> crate::features::admin_totp::RemoveOutcome {
+        let cipher = seal::testing::cipher();
+        let indexes = blind_index::testing::indexes();
+        let keys = crate::features::admin_step_up::Keys {
+            hasher: &setup.hasher,
+            cipher: &cipher,
+            indexes: &indexes,
+        };
+        let credentials = crate::features::admin_step_up::Credentials {
+            password: password::Password::try_from(password.to_owned()).unwrap(),
+            offered,
+            client_address: crate::features::admin_sessions::tests::client_address(),
+        };
         crate::features::admin_totp::remove(
             &setup.database,
             &setup.turns,
-            &setup.hasher,
-            &seal::testing::cipher(),
-            &blind_index::testing::indexes(),
+            &keys,
             token,
-            password::Password::try_from(password.to_owned()).unwrap(),
-            offered,
-            crate::features::admin_sessions::tests::client_address(),
+            credentials,
         )
         .await
         .unwrap()
@@ -1076,8 +1043,18 @@ pub(crate) mod tests {
         )
         .await;
 
-        assert!(matches!(missing, crate::features::admin_totp::RemoveOutcome::Refused));
-        assert!(matches!(wrong, crate::features::admin_totp::RemoveOutcome::Refused));
+        assert!(matches!(
+            missing,
+            crate::features::admin_totp::RemoveOutcome::Refused(
+                crate::features::admin_step_up::Refused::WrongCredentials
+            )
+        ));
+        assert!(matches!(
+            wrong,
+            crate::features::admin_totp::RemoveOutcome::Refused(
+                crate::features::admin_step_up::Refused::WrongCredentials
+            )
+        ));
         assert!(matches!(removed, crate::features::admin_totp::RemoveOutcome::Removed));
         let attempts = attempts(&setup).await;
         assert_eq!(
@@ -1181,7 +1158,9 @@ pub(crate) mod tests {
         ));
         assert!(matches!(
             remove(&setup, &issued, setup.password.expose(), NOTHING()).await,
-            crate::features::admin_totp::RemoveOutcome::MustChangePassword
+            crate::features::admin_totp::RemoveOutcome::Refused(
+                crate::features::admin_step_up::Refused::MustChangePassword
+            )
         ));
         assert!(matches!(
             enrol(&setup, &none).await,
@@ -1193,7 +1172,9 @@ pub(crate) mod tests {
         ));
         assert!(matches!(
             remove(&setup, &none, crate::features::admin_sessions::tests::NEW, NOTHING()).await,
-            crate::features::admin_totp::RemoveOutcome::NoSession
+            crate::features::admin_totp::RemoveOutcome::Refused(
+                crate::features::admin_step_up::Refused::NoSession
+            )
         ));
         let enrolments = "SELECT count(*) FROM admin_user_totp_enrolments";
         let count: i64 = setup.client.query_one(enrolments, &[]).await.unwrap().get(0);
@@ -1274,17 +1255,29 @@ pub(crate) mod tests {
         read.await.unwrap().unwrap()
     }
 
+    type Pair = for<'second> fn(
+        &'second crate::features::admin_totp::Second,
+        Option<database::queries::admin_user_totps::Totp>,
+    ) -> Result<
+        crate::features::admin_totp::Paired<'second>,
+        crate::features::admin_totp::ChangedMeanwhile,
+    >;
+
     async fn checked(
         setup: &crate::features::admin_sessions::tests::Setup,
-        totp: Option<&database::queries::admin_user_totps::Totp>,
-        opened: Option<&crate::features::admin_totp::Opened>,
-        factor: &crate::features::admin_totp::Factor,
+        second: &crate::features::admin_totp::Second,
+        on: Option<database::queries::admin_user_totps::Totp>,
+        pair: Pair,
     ) -> Result<
         database::queries::admin_user_auth_attempts::SecondFactor,
         crate::features::admin_totp::ChangedMeanwhile,
     > {
-        let checked = setup.database.write(async |connection| {
-            crate::features::admin_totp::check_second_factor(connection, totp, opened, factor).await
+        let paired = pair(second, on);
+        let checked = setup.database.write(async |connection| match &paired {
+            Ok(paired) => {
+                crate::features::admin_totp::check_second_factor(connection, paired).await.map(Ok)
+            },
+            Err(changed) => Ok(Err(*changed)),
         });
         checked.await.unwrap()
     }
@@ -1297,7 +1290,7 @@ pub(crate) mod tests {
         let read = totp_on(&setup).await;
         let cipher = seal::testing::cipher();
         let indexes = blind_index::testing::indexes();
-        let factor = crate::features::admin_totp::Factor::of(code(&setup, &first), &indexes);
+        let factor = || crate::features::admin_totp::Factor::of(code(&setup, &first), &indexes);
         let key = |text: &str| text.parse::<seal::Key>().unwrap();
         let other = seal::Cipher::new(seal::Keys {
             sensitive: key("U1NTU1NTU1NTU1NTU1NTU1NTU1NTU1NTU1NTU1NTU1M="),
@@ -1308,33 +1301,40 @@ pub(crate) mod tests {
         .unwrap();
         let right = database::queries::admin_user_auth_attempts::PasswordCheck::Matches;
         let wrong_password = database::queries::admin_user_auth_attempts::PasswordCheck::Wrong;
-        let opened =
-            crate::features::admin_totp::open_for(&cipher, Some(&read), &factor, right).unwrap();
-        let unopened =
-            crate::features::admin_totp::open_for(&other, Some(&read), &factor, wrong_password)
-                .unwrap();
-        assert!(
-            crate::features::admin_totp::open_for(&other, Some(&read), &factor, right).is_err()
-        );
+        let open_for = crate::features::admin_totp::open_for;
+        let opened = open_for(&cipher, Some(&read), factor(), right).unwrap();
+        let unopened = open_for(&other, Some(&read), factor(), wrong_password).unwrap();
+        assert!(open_for(&other, Some(&read), factor(), right).is_err());
+        let as_now: Pair = crate::features::admin_totp::pair_as_now;
+        let unchanged: Pair = crate::features::admin_totp::pair_unchanged;
 
-        let matched = checked(&setup, Some(&read), opened.as_ref(), &factor).await;
+        let matched = checked(&setup, &opened, Some(totp_on(&setup).await), as_now).await;
 
         let step = database::queries::admin_user_totps::Spend::Step(read.id, now_step(&setup));
         assert_eq!(
             matched,
             Ok(database::queries::admin_user_auth_attempts::SecondFactor::Matched(step))
         );
-        assert!(unopened.as_ref().is_some_and(|unopened| unopened.secret.is_none()));
-        let wrong = checked(&setup, Some(&read), unopened.as_ref(), &factor).await;
+        assert!(matches!(
+            unopened,
+            crate::features::admin_totp::Second::On {
+                factor: crate::features::admin_totp::OnFactor::Totp { secret: None, .. },
+                ..
+            }
+        ));
+        let wrong = checked(&setup, &unopened, Some(totp_on(&setup).await), as_now).await;
         let wrong_code = database::queries::admin_user_auth_attempts::SecondFactor::Wrong(
             database::queries::admin_user_auth_attempts::Given::Totp,
         );
         assert_eq!(wrong, Ok(wrong_code));
         let meanwhile = Err(crate::features::admin_totp::ChangedMeanwhile);
-        assert_eq!(checked(&setup, Some(&read), None, &factor).await, meanwhile);
-        assert_eq!(checked(&setup, None, opened.as_ref(), &factor).await, meanwhile);
-        let off = checked(&setup, None, None, &factor).await;
-        assert_eq!(off, Ok(wrong_code));
+        let off = crate::features::admin_totp::Second::Off(factor());
+        assert_eq!(checked(&setup, &off, Some(totp_on(&setup).await), as_now).await, meanwhile);
+        assert_eq!(checked(&setup, &opened, None, as_now).await, meanwhile);
+        assert_eq!(checked(&setup, &off, None, as_now).await, Ok(wrong_code));
+        let nothing = || crate::features::admin_totp::Factor::Nothing;
+        let nothing_on = open_for(&cipher, Some(&read), nothing(), right).unwrap();
+        let nothing_off = crate::features::admin_totp::Second::Off(nothing());
         let removed = remove(
             &setup,
             &token,
@@ -1342,10 +1342,26 @@ pub(crate) mod tests {
             code(&setup, &first),
         );
         assert!(matches!(removed.await, crate::features::admin_totp::RemoveOutcome::Removed));
-        let (second, _) = turned_on(&setup, &token).await;
+        let not_asked = Ok(database::queries::admin_user_auth_attempts::SecondFactor::NotAsked);
+        assert_eq!(checked(&setup, &nothing_off, None, unchanged).await, not_asked);
+        assert_eq!(checked(&setup, &nothing_on, None, unchanged).await, meanwhile);
+        assert_eq!(checked(&setup, &nothing_on, None, as_now).await, not_asked);
+        turned_on(&setup, &token).await;
         let again = totp_on(&setup).await;
         assert_ne!(again.id, read.id);
-        let factor = crate::features::admin_totp::Factor::of(code(&setup, &second), &indexes);
-        assert_eq!(checked(&setup, Some(&again), opened.as_ref(), &factor).await, meanwhile);
+        let missing = Ok(database::queries::admin_user_auth_attempts::SecondFactor::Missing);
+        for (read_as, pair, expected) in [
+            (&nothing_on, unchanged, meanwhile),
+            (&nothing_on, as_now, missing),
+            (&nothing_off, unchanged, meanwhile),
+            (&nothing_off, as_now, missing),
+            (&opened, unchanged, meanwhile),
+            (&opened, as_now, meanwhile),
+        ] {
+            assert_eq!(checked(&setup, read_as, Some(totp_on(&setup).await), pair).await, expected);
+        }
+        let on_again = open_for(&cipher, Some(&again), nothing(), right).unwrap();
+        let missing_again = checked(&setup, &on_again, Some(totp_on(&setup).await), unchanged);
+        assert_eq!(missing_again.await, missing);
     }
 }

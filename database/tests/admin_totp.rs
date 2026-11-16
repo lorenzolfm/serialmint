@@ -433,7 +433,14 @@ async fn a_removed_totp_keeps_its_row_and_its_codes_without_secret_or_tags() {
 
     let step = totp::Step::new(totp.last_step.get() + 1);
     let removed = setup.database.write(async |connection| {
-        let fresh: Fresh = database::queries::admin_user_auth_attempts::Attempt::remove_totp;
+        let fresh: Fresh = |gate, password, second| {
+            database::queries::admin_user_auth_attempts::Attempt::step_up(
+                database::queries::admin_user_auth_attempts::StepUp::RemoveTotp,
+                gate,
+                password,
+                second,
+            )
+        };
         spend_step(connection, admin, totp.id, fresh, step).await?;
         database::queries::admin_user_totps::remove(connection, totp.id).await
     });
@@ -534,7 +541,14 @@ async fn a_missing_second_factor_and_a_removal_are_recorded_while_the_totp_is_on
         record(
             connection,
             admin,
-            database::queries::admin_user_auth_attempts::Attempt::remove_totp(open, right, missing),
+            database::queries::admin_user_auth_attempts::Attempt::step_up(
+                database::queries::admin_user_auth_attempts::StepUp::RemoveTotp,
+                open,
+                right,
+                missing,
+            )
+            .judged()
+            .unwrap_err(),
         )
         .await
     });
@@ -560,6 +574,57 @@ async fn an_admin_s_email_is_read_sealed() {
 
     let opened: String = seal::testing::cipher().open(&email).unwrap();
     assert_eq!(opened, "admin@example.com");
+}
+
+#[test]
+fn a_step_up_passes_exactly_when_it_succeeds() {
+    let open = database::queries::admin_user_auth_attempts::ActiveGate::Open;
+    let right = database::queries::admin_user_auth_attempts::PasswordCheck::Matches;
+    let not_asked = database::queries::admin_user_auth_attempts::SecondFactor::NotAsked;
+    let cases = [
+        (open, right, not_asked, Ok(database::queries::admin_user_auth_attempts::Passed::NotAsked)),
+        (
+            open,
+            right,
+            database::queries::admin_user_auth_attempts::SecondFactor::Missing,
+            Err(database::queries::admin_user_auth_attempts::FreshFailed::MissingSecondFactor),
+        ),
+        (
+            open,
+            right,
+            database::queries::admin_user_auth_attempts::SecondFactor::Wrong(
+                database::queries::admin_user_auth_attempts::Given::Totp,
+            ),
+            Err(database::queries::admin_user_auth_attempts::FreshFailed::WrongSecondFactor),
+        ),
+        (
+            open,
+            database::queries::admin_user_auth_attempts::PasswordCheck::Wrong,
+            not_asked,
+            Err(database::queries::admin_user_auth_attempts::FreshFailed::WrongPassword),
+        ),
+        (
+            database::queries::admin_user_auth_attempts::ActiveGate::LockedOut,
+            right,
+            not_asked,
+            Err(database::queries::admin_user_auth_attempts::FreshFailed::LockedOut),
+        ),
+    ];
+    let step_ups = [
+        database::queries::admin_user_auth_attempts::StepUp::RemoveTotp,
+        database::queries::admin_user_auth_attempts::StepUp::GrantPermission,
+        database::queries::admin_user_auth_attempts::StepUp::RevokePermission,
+    ];
+    for step_up in step_ups {
+        for (gate, password, second, expected) in cases {
+            let judged = database::queries::admin_user_auth_attempts::Attempt::step_up(
+                step_up, gate, password, second,
+            )
+            .judged();
+            let outcome = judged.map(|passed| passed.outcome()).map_err(|failed| failed.outcome());
+            assert_eq!(outcome, expected, "{step_up:?} {gate:?} {password:?} {second:?}");
+        }
+    }
 }
 
 #[tokio::test]
