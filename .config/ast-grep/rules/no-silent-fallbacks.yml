@@ -12,6 +12,7 @@ files:
   - blind_index/**
   - keytext/**
   - totp/**
+  - webauthn/**
   - src/keys.rs
 rule:
   kind: call_expression

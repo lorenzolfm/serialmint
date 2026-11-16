@@ -64,7 +64,17 @@ tonic-prost-build = { workspace = true }
 workspace = true
 
 [workspace]
-members = ["blind_index", "database", "keytext", "password", "seal", "stop", "telemetry", "totp"]
+members = [
+  "blind_index",
+  "database",
+  "keytext",
+  "password",
+  "seal",
+  "stop",
+  "telemetry",
+  "totp",
+  "webauthn",
+]
 
 [workspace.dependencies]
 aes-gcm = { version = "0.11.1", features = [
@@ -103,6 +113,7 @@ diesel-async = { version = "0.9.2", features = [
   "postgres",
 ], default-features = false }
 diesel_migrations = { version = "2.3.2", default-features = false }
+ed25519-dalek = { version = "3.0.0", default-features = false }
 futures-core = { version = "0.3.34", default-features = false }
 flate2 = { version = "1.1.11", features = ["rust_backend"], default-features = false }
 getrandom = { version = "0.4.3", default-features = false }
@@ -133,6 +144,7 @@ opentelemetry-proto = { version = "0.33.1", features = [
   "trace",
 ], default-features = false }
 opentelemetry-appender-tracing = { version = "0.33.1", default-features = false }
+p256 = { version = "0.14.0", features = ["ecdsa"], default-features = false }
 password = { path = "password" }
 pin-project-lite = { version = "0.2.17", default-features = false }
 prost = { version = "0.14.4", features = ["derive"], default-features = false }
@@ -170,6 +182,7 @@ tracing-subscriber = { version = "0.3.23", features = [
   "registry",
   "std",
 ], default-features = false }
+webauthn = { path = "webauthn" }
 uuid = { version = "1.29.0", features = ["std"], default-features = false }
 zeroize = { version = "1.9.1", features = ["alloc"], default-features = false }
 
