@@ -182,7 +182,7 @@ pub(crate) async fn judge(
 pub(crate) async fn record_passed(
     connection: &mut database::WriteConnection<'_>,
     passed: Passed,
-) -> Result<(), database::Error> {
+) -> Result<database::types::AdminAuthAttemptId, database::Error> {
     let Passed { admin_id, client_address, attempt } = passed;
     let attempt_id = database::queries::admin_user_auth_attempts::record(
         connection,
@@ -191,7 +191,8 @@ pub(crate) async fn record_passed(
         client_address,
     )
     .await?;
-    crate::features::admin_totp::spend(connection, attempt.outcome(), attempt_id).await
+    crate::features::admin_totp::spend(connection, attempt.outcome(), attempt_id).await?;
+    Ok(attempt_id)
 }
 
 #[cfg(test)]

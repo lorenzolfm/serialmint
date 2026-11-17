@@ -152,6 +152,8 @@ fn command(
         crate::ADMIN_SOCKET,
         crate::ADMIN_SLOTS,
         crate::TRUSTED,
+        crate::RELYING_PARTY_ID,
+        crate::ORIGIN,
         ("DATABASE_URL", database_url),
         crate::SENSITIVE,
         crate::REGULAR,

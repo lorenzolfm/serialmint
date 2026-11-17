@@ -63,6 +63,8 @@ const BLIND_INDEX: (&str, &str) = (
 const ADMIN_SOCKET: (&str, &str) = ("ADMIN_GRPC_SOCKET", "127.0.0.1:0");
 const ADMIN_SLOTS: (&str, &str) = ("ADMIN_HASHER_SLOTS", "1");
 const TRUSTED: (&str, &str) = ("TRUSTED_PROXIES", "none");
+const RELYING_PARTY_ID: (&str, &str) = ("WEBAUTHN_RELYING_PARTY_ID", "localhost");
+const ORIGIN: (&str, &str) = ("WEBAUTHN_ORIGIN", "http://localhost");
 const DRAIN: (&str, &str) = ("DRAIN_SECONDS", "0");
 const MIGRATE_WAIT: (&str, &str) = ("MIGRATE_WAIT_SECONDS", "60");
 
@@ -88,6 +90,8 @@ async fn serves_on_each_socket_until_sigterm() {
             ("ADMIN_GRPC_SOCKET", &admin_address.to_string()),
             ADMIN_SLOTS,
             TRUSTED,
+            RELYING_PARTY_ID,
+            ORIGIN,
             ("DATABASE_URL", test_database.url()),
             SENSITIVE,
             REGULAR,
@@ -157,7 +161,8 @@ async fn reads_the_settings_files_in_its_working_directory() {
     let directory = directory("reads_the_settings_files_in_its_working_directory");
     let base = format!(
         "GRPC_SOCKET={grpc_address}\nREST_SOCKET=127.0.0.1:1\nADMIN_GRPC_SOCKET=127.0.0.1:0\n\
-         ADMIN_HASHER_SLOTS=1\nTRUSTED_PROXIES=none\n{}",
+         ADMIN_HASHER_SLOTS=1\nTRUSTED_PROXIES=none\nWEBAUTHN_RELYING_PARTY_ID=localhost\n\
+         WEBAUTHN_ORIGIN=http://localhost\n{}",
         others()
     );
     std::fs::write(directory.join(".env"), base).unwrap();
@@ -402,7 +407,8 @@ fn refusals() -> [Refused; 25] {
 
 fn sockets() -> String {
     "GRPC_SOCKET=127.0.0.1:1\nREST_SOCKET=127.0.0.1:2\nADMIN_GRPC_SOCKET=127.0.0.1:3\n\
-     ADMIN_HASHER_SLOTS=1\nTRUSTED_PROXIES=none\n"
+     ADMIN_HASHER_SLOTS=1\nTRUSTED_PROXIES=none\nWEBAUTHN_RELYING_PARTY_ID=localhost\n\
+     WEBAUTHN_ORIGIN=http://localhost\n"
         .to_owned()
 }
 
@@ -502,6 +508,8 @@ async fn a_socket_that_cant_be_bound_stops_the_boot_and_is_logged() {
             ("ADMIN_GRPC_SOCKET", admin.as_str()),
             ADMIN_SLOTS,
             TRUSTED,
+            RELYING_PARTY_ID,
+            ORIGIN,
             ("DATABASE_URL", test_database.url()),
             SENSITIVE,
             REGULAR,

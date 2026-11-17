@@ -16,7 +16,11 @@ impl Rpc {
             | Self::WhoAmI
             | Self::EnrolTotp
             | Self::ConfirmTotp
-            | Self::RemoveTotp => Access::SelfService,
+            | Self::RemoveTotp
+            | Self::BeginAddPasskey
+            | Self::FinishAddPasskey
+            | Self::ListPasskeys
+            | Self::RemovePasskey => Access::SelfService,
             Self::GrantPermission | Self::RevokePermission | Self::ListPermissions => {
                 Access::Permissioned
             },
@@ -688,6 +692,10 @@ mod tests {
             "EnrolTotp",
             "ConfirmTotp",
             "RemoveTotp",
+            "BeginAddPasskey",
+            "FinishAddPasskey",
+            "ListPasskeys",
+            "RemovePasskey",
         ];
         let permissioned = ["GrantPermission", "RevokePermission", "ListPermissions"];
 
@@ -730,7 +738,7 @@ mod tests {
             let of = crate::features::admin_permissions::Permission::of_path(&path(name));
             assert_eq!(of, Ok(permission(name)), "{name}");
         }
-        for self_service in ["SignIn", "WhoAmI", "RemoveTotp"] {
+        for self_service in ["SignIn", "WhoAmI", "RemoveTotp", "FinishAddPasskey"] {
             let of = crate::features::admin_permissions::Permission::of_path(&path(self_service));
             assert_eq!(of, Err(crate::features::admin_permissions::NotAPermission::SelfService));
         }

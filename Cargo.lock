@@ -420,6 +420,7 @@ dependencies = [
  "tracing-opentelemetry",
  "tracing-subscriber",
  "uuid",
+ "webauthn",
 ]
 
 [[package]]
@@ -1779,6 +1780,7 @@ dependencies = [
  "tracing-opentelemetry",
  "tracing-subscriber",
  "uuid",
+ "webauthn",
  "zeroize",
 ]
 

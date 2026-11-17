@@ -12,6 +12,10 @@ service AdminService {
   rpc EnrolTotp(EnrolTotpRequest) returns (EnrolTotpResponse);
   rpc ConfirmTotp(ConfirmTotpRequest) returns (ConfirmTotpResponse);
   rpc RemoveTotp(RemoveTotpRequest) returns (RemoveTotpResponse);
+  rpc BeginAddPasskey(BeginAddPasskeyRequest) returns (BeginAddPasskeyResponse);
+  rpc FinishAddPasskey(FinishAddPasskeyRequest) returns (FinishAddPasskeyResponse);
+  rpc ListPasskeys(ListPasskeysRequest) returns (ListPasskeysResponse);
+  rpc RemovePasskey(RemovePasskeyRequest) returns (RemovePasskeyResponse);
   rpc GrantPermission(GrantPermissionRequest) returns (GrantPermissionResponse);
   rpc RevokePermission(RevokePermissionRequest) returns (RevokePermissionResponse);
   rpc ListPermissions(ListPermissionsRequest) returns (ListPermissionsResponse);
@@ -130,3 +134,52 @@ message Revocation {
   google.protobuf.Timestamp at = 1;
   string by = 2;
 }
+
+message BeginAddPasskeyRequest {}
+
+message BeginAddPasskeyResponse {
+  bytes challenge = 1;
+  string relying_party_id = 2;
+  bytes user_handle = 3;
+  string user_name = 4;
+  repeated bytes excluded_credential_ids = 5;
+  repeated sint64 algorithms = 6;
+  uint32 timeout_milliseconds = 7;
+}
+
+message FinishAddPasskeyRequest {
+  string name = 1;
+  bytes challenge = 2;
+  bytes client_data_json = 3;
+  bytes attestation_object = 4;
+  string password = 5;
+  oneof second_factor {
+    string totp_code = 6;
+    string recovery_code = 7;
+  }
+}
+
+message FinishAddPasskeyResponse {}
+
+message ListPasskeysRequest {}
+
+message ListPasskeysResponse {
+  repeated Passkey passkeys = 1;
+}
+
+message Passkey {
+  string name = 1;
+  bytes credential_id = 2;
+  google.protobuf.Timestamp added_at = 3;
+}
+
+message RemovePasskeyRequest {
+  bytes credential_id = 1;
+  string password = 2;
+  oneof second_factor {
+    string totp_code = 3;
+    string recovery_code = 4;
+  }
+}
+
+message RemovePasskeyResponse {}

@@ -695,3 +695,61 @@ fn a_code_is_one_of_grpc_s_exactly_when_the_domain_takes_it() {
         Err(database::queries::admin_logs::UnknownCode(i32::MAX))
     );
 }
+
+#[test]
+fn a_passkey_s_name_is_one_exactly_when_the_domain_takes_it() {
+    let max = database::queries::admin_user_passkeys::NAME_CHARACTERS_MAX;
+    let character = proptest::prop_oneof![
+        8 => proptest::char::range('a', 'z'),
+        1 => proptest::sample::select(vec![' ', '\n', 'é', '鍵', '\0']),
+    ];
+    let length = proptest::prop_oneof![
+        proptest::strategy::Just(0),
+        proptest::strategy::Just(max),
+        proptest::strategy::Just(max + 1),
+        0..max + 4
+    ];
+    agrees(
+        &length.prop_flat_map(move |length| {
+            proptest::collection::vec(character.clone(), length).prop_map(String::from_iter)
+        }),
+        "SELECT $1::text::admin_passkey_name",
+        Clone::clone,
+        |name| database::queries::admin_user_passkeys::Name::try_from(name).is_ok(),
+        |name| match name.chars().count() {
+            0 => "empty",
+            _ if name.contains('\0') => "with a NUL",
+            characters if characters > max => "long",
+            _ => "a name",
+        },
+        &["empty", "with a NUL", "long", "a name"],
+    )
+    .unwrap();
+}
+
+#[test]
+fn a_credential_id_is_one_exactly_when_the_domain_takes_it() {
+    let max = webauthn::CREDENTIAL_ID_BYTES_MAX;
+    let length = proptest::prop_oneof![
+        proptest::strategy::Just(0),
+        proptest::strategy::Just(1),
+        proptest::strategy::Just(max),
+        proptest::strategy::Just(max + 1),
+        0..max + 4
+    ];
+    agrees(
+        &length.prop_flat_map(|length| {
+            proptest::collection::vec(proptest::arbitrary::any::<u8>(), length)
+        }),
+        "SELECT $1::bytea::webauthn_credential_id",
+        Clone::clone,
+        |bytes| webauthn::CredentialId::from_bytes(&bytes).is_ok(),
+        |bytes| match bytes.len() {
+            0 => "empty",
+            length if length > max => "long",
+            _ => "an id",
+        },
+        &["empty", "long", "an id"],
+    )
+    .unwrap();
+}

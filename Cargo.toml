@@ -31,6 +31,7 @@ telemetry = { workspace = true }
 totp = { workspace = true }
 tracing = { workspace = true }
 uuid = { workspace = true, features = ["serde"] }
+webauthn = { workspace = true }
 zeroize = { workspace = true }
 
 [dev-dependencies]
@@ -54,6 +55,7 @@ totp = { workspace = true, features = ["testing"] }
 tower = { workspace = true, features = ["util"] }
 tracing-opentelemetry = { workspace = true }
 tracing-subscriber = { workspace = true }
+webauthn = { workspace = true, features = ["testing"] }
 
 [build-dependencies]
 prost = { workspace = true }

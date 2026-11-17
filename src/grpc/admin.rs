@@ -40,6 +40,30 @@ const NO_LIVE_GRANT: &str = "the admin holds no live grant of that RPC";
 
 const NO_EXPIRY: &str = "expiry: a grant has expires_at or never";
 
+const PASSKEYS_FULL: &str = "the admin has as many live passkeys as it may: remove one first";
+
+const NO_CHALLENGE: &str =
+    "challenge: none of the admin's is pending to add a passkey: begin again";
+
+const CHALLENGE_EXPIRED: &str = "challenge: it expired: begin again";
+
+const NAME_TAKEN: &str = "name: a live passkey of the admin has it";
+
+const CREDENTIAL_TAKEN: &str = "the authenticator's credential is a live passkey already";
+
+const NO_PASSKEY: &str = "credential_id: no live passkey of the admin has it";
+
+#[expect(
+    clippy::as_conversions,
+    clippy::cast_possible_truncation,
+    reason = "a u32 to a u128 that widens, and back once the assert shows the life fits"
+)]
+const CHALLENGE_TIMEOUT_MILLISECONDS: u32 = {
+    let life = scaffold::features::admin_passkeys::CHALLENGE_LIFE.as_millis();
+    assert!(life <= u32::MAX as u128, "a challenge lives minutes, not 49 days");
+    life as u32
+};
+
 pub(crate) trait Called {
     const RPC: scaffold::features::admin_permissions::Rpc;
 }
@@ -54,6 +78,7 @@ pub(crate) struct AdminState {
     pub(crate) hasher: std::sync::Arc<password::Hasher>,
     pub(crate) turns: std::sync::Arc<scaffold::features::admin_sessions::Turns>,
     pub(crate) trusted_proxies: std::sync::Arc<scaffold::forwarded::TrustedProxies>,
+    pub(crate) relying_party: std::sync::Arc<webauthn::RelyingParty>,
 }
 
 struct Admin(AdminState);
@@ -164,6 +189,13 @@ fn totp_code(text: String) -> Result<totp::Code, tonic::Status> {
 
 fn password_of(field: &str, text: String) -> Result<password::Password, tonic::Status> {
     password::Password::try_from(text).map_err(|error| invalid(field, &error))
+}
+
+fn passkey_name(
+    text: String,
+) -> Result<database::queries::admin_user_passkeys::Name, tonic::Status> {
+    database::queries::admin_user_passkeys::Name::try_from(text)
+        .map_err(|error| invalid("name", &error))
 }
 
 fn refused_status(refused: scaffold::features::admin_step_up::Refused) -> tonic::Status {
@@ -512,6 +544,46 @@ impl crate::proto::admin::admin_service_server::AdminService for Logged {
         };
         self.with_session(request, handler).await
     }
+
+    async fn begin_add_passkey(
+        &self,
+        request: tonic::Request<crate::proto::admin::BeginAddPasskeyRequest>,
+    ) -> Result<tonic::Response<crate::proto::admin::BeginAddPasskeyResponse>, tonic::Status> {
+        let handler = |admin: std::sync::Arc<Admin>, token, _| async move {
+            admin.begin_add_passkey(&token).await
+        };
+        self.with_session(request, handler).await
+    }
+
+    async fn finish_add_passkey(
+        &self,
+        request: tonic::Request<crate::proto::admin::FinishAddPasskeyRequest>,
+    ) -> Result<tonic::Response<crate::proto::admin::FinishAddPasskeyResponse>, tonic::Status> {
+        let handler = |admin: std::sync::Arc<Admin>, token, request| async move {
+            admin.finish_add_passkey(&token, request).await
+        };
+        self.with_session(request, handler).await
+    }
+
+    async fn list_passkeys(
+        &self,
+        request: tonic::Request<crate::proto::admin::ListPasskeysRequest>,
+    ) -> Result<tonic::Response<crate::proto::admin::ListPasskeysResponse>, tonic::Status> {
+        let handler = |admin: std::sync::Arc<Admin>, token, _| async move {
+            admin.list_passkeys(&token).await
+        };
+        self.with_session(request, handler).await
+    }
+
+    async fn remove_passkey(
+        &self,
+        request: tonic::Request<crate::proto::admin::RemovePasskeyRequest>,
+    ) -> Result<tonic::Response<crate::proto::admin::RemovePasskeyResponse>, tonic::Status> {
+        let handler = |admin: std::sync::Arc<Admin>, token, request| async move {
+            admin.remove_passkey(&token, request).await
+        };
+        self.with_session(request, handler).await
+    }
 }
 
 impl Admin {
@@ -519,7 +591,7 @@ impl Admin {
         &self,
         request: tonic::Request<crate::proto::admin::SignInRequest>,
     ) -> Result<tonic::Response<crate::proto::admin::SignInResponse>, tonic::Status> {
-        let AdminState { database, cipher, indexes, hasher, turns, trusted_proxies } = &self.0;
+        let AdminState { database, cipher, indexes, hasher, turns, trusted_proxies, .. } = &self.0;
         let client_address = client_address(&request, trusted_proxies)?;
         let crate::proto::admin::SignInRequest { email, password, second_factor } =
             request.into_inner();
@@ -583,7 +655,7 @@ impl Admin {
         token: &scaffold::features::admin_sessions::Token,
         request: tonic::Request<crate::proto::admin::ChangePasswordRequest>,
     ) -> Result<tonic::Response<crate::proto::admin::ChangePasswordResponse>, tonic::Status> {
-        let AdminState { database, cipher, indexes, hasher, turns, trusted_proxies } = &self.0;
+        let AdminState { database, cipher, indexes, hasher, turns, trusted_proxies, .. } = &self.0;
         let client_address = client_address(&request, trusted_proxies)?;
         let crate::proto::admin::ChangePasswordRequest {
             current_password,
@@ -668,7 +740,7 @@ impl Admin {
         token: &scaffold::features::admin_sessions::Token,
         request: tonic::Request<crate::proto::admin::ConfirmTotpRequest>,
     ) -> Result<tonic::Response<crate::proto::admin::ConfirmTotpResponse>, tonic::Status> {
-        let AdminState { database, cipher, indexes, hasher, turns, trusted_proxies } = &self.0;
+        let AdminState { database, cipher, indexes, hasher, turns, trusted_proxies, .. } = &self.0;
         let client_address = client_address(&request, trusted_proxies)?;
         let crate::proto::admin::ConfirmTotpRequest { password, totp_code: code } =
             request.into_inner();
@@ -722,7 +794,7 @@ impl Admin {
         token: &scaffold::features::admin_sessions::Token,
         request: tonic::Request<crate::proto::admin::RemoveTotpRequest>,
     ) -> Result<tonic::Response<crate::proto::admin::RemoveTotpResponse>, tonic::Status> {
-        let AdminState { database, cipher, indexes, hasher, turns, trusted_proxies } = &self.0;
+        let AdminState { database, cipher, indexes, hasher, turns, trusted_proxies, .. } = &self.0;
         let client_address = client_address(&request, trusted_proxies)?;
         let crate::proto::admin::RemoveTotpRequest { password, second_factor } =
             request.into_inner();
@@ -762,7 +834,7 @@ impl Admin {
         token: &scaffold::features::admin_sessions::Token,
         request: tonic::Request<crate::proto::admin::GrantPermissionRequest>,
     ) -> Result<tonic::Response<crate::proto::admin::GrantPermissionResponse>, tonic::Status> {
-        let AdminState { database, cipher, indexes, hasher, turns, trusted_proxies } = &self.0;
+        let AdminState { database, cipher, indexes, hasher, turns, trusted_proxies, .. } = &self.0;
         let client_address = client_address(&request, trusted_proxies)?;
         let crate::proto::admin::GrantPermissionRequest {
             public_id,
@@ -827,7 +899,7 @@ impl Admin {
         token: &scaffold::features::admin_sessions::Token,
         request: tonic::Request<crate::proto::admin::RevokePermissionRequest>,
     ) -> Result<tonic::Response<crate::proto::admin::RevokePermissionResponse>, tonic::Status> {
-        let AdminState { database, cipher, indexes, hasher, turns, trusted_proxies } = &self.0;
+        let AdminState { database, cipher, indexes, hasher, turns, trusted_proxies, .. } = &self.0;
         let client_address = client_address(&request, trusted_proxies)?;
         let crate::proto::admin::RevokePermissionRequest {
             public_id,
@@ -910,6 +982,202 @@ impl Admin {
         Ok(tonic::Response::new(crate::proto::admin::WhoAmIResponse {
             public_id: session.public_id().to_string(),
         }))
+    }
+
+    async fn begin_add_passkey(
+        &self,
+        token: &scaffold::features::admin_sessions::Token,
+    ) -> Result<tonic::Response<crate::proto::admin::BeginAddPasskeyResponse>, tonic::Status> {
+        let AdminState { database, cipher, turns, relying_party, .. } = &self.0;
+        let outcome =
+            scaffold::features::admin_passkeys::begin_add(database, turns, &**cipher, token)
+                .await
+                .map_err(|error| session_status(&error))?;
+        let begun = match outcome {
+            scaffold::features::admin_passkeys::BeginOutcome::Begun(begun) => begun,
+            scaffold::features::admin_passkeys::BeginOutcome::NoSession => {
+                return Err(no_session());
+            },
+            scaffold::features::admin_passkeys::BeginOutcome::MustChangePassword => {
+                return Err(tonic::Status::permission_denied(MUST_CHANGE));
+            },
+            scaffold::features::admin_passkeys::BeginOutcome::TooMany => {
+                return Err(tonic::Status::failed_precondition(PASSKEYS_FULL));
+            },
+        };
+        let scaffold::features::admin_passkeys::Begun {
+            challenge,
+            user_handle,
+            user_name,
+            excluded,
+        } = begun;
+        Ok(tonic::Response::new(crate::proto::admin::BeginAddPasskeyResponse {
+            challenge: challenge.expose().to_vec(),
+            relying_party_id: relying_party.id().to_owned(),
+            user_handle: user_handle.as_bytes().to_vec(),
+            user_name: user_name.as_str().to_owned(),
+            excluded_credential_ids: excluded.iter().map(|id| id.expose().to_vec()).collect(),
+            algorithms: webauthn::ALGORITHMS.map(webauthn::Algorithm::cose_identifier).to_vec(),
+            timeout_milliseconds: CHALLENGE_TIMEOUT_MILLISECONDS,
+        }))
+    }
+
+    async fn finish_add_passkey(
+        &self,
+        token: &scaffold::features::admin_sessions::Token,
+        request: tonic::Request<crate::proto::admin::FinishAddPasskeyRequest>,
+    ) -> Result<tonic::Response<crate::proto::admin::FinishAddPasskeyResponse>, tonic::Status> {
+        let AdminState { database, cipher, indexes, hasher, turns, trusted_proxies, .. } = &self.0;
+        let relying_party = &self.0.relying_party;
+        let client_address = client_address(&request, trusted_proxies)?;
+        let crate::proto::admin::FinishAddPasskeyRequest {
+            name,
+            challenge,
+            client_data_json,
+            attestation_object,
+            password,
+            second_factor,
+        } = request.into_inner();
+        let password = password_of("password", password)?;
+        let name = passkey_name(name)?;
+        let challenge = webauthn::Challenge::from_bytes(&challenge)
+            .map_err(|error| invalid("challenge", &error))?;
+        let given = match second_factor {
+            None => Given::Nothing,
+            Some(crate::proto::admin::finish_add_passkey_request::SecondFactor::TotpCode(code)) => {
+                Given::TotpCode(code)
+            },
+            Some(crate::proto::admin::finish_add_passkey_request::SecondFactor::RecoveryCode(
+                code,
+            )) => Given::RecoveryCode(code),
+        };
+        let offered = offered(given)?;
+        let keys = scaffold::features::admin_step_up::Keys { hasher, cipher: &**cipher, indexes };
+        let credentials =
+            scaffold::features::admin_step_up::Credentials { password, offered, client_address };
+        let adding = scaffold::features::admin_passkeys::Adding {
+            name,
+            challenge,
+            client_data_json,
+            attestation_object,
+        };
+        let outcome = scaffold::features::admin_passkeys::finish_add(
+            database,
+            turns,
+            &keys,
+            relying_party,
+            token,
+            credentials,
+            adding,
+        )
+        .await
+        .map_err(|error| session_status(&error))?;
+        match outcome {
+            scaffold::features::admin_passkeys::AddOutcome::Added => {
+                Ok(tonic::Response::new(crate::proto::admin::FinishAddPasskeyResponse {}))
+            },
+            scaffold::features::admin_passkeys::AddOutcome::Refused(refused) => {
+                Err(refused_status(refused))
+            },
+            scaffold::features::admin_passkeys::AddOutcome::Registration(refused) => {
+                Err(invalid("registration", &refused))
+            },
+            scaffold::features::admin_passkeys::AddOutcome::NoChallenge => {
+                Err(tonic::Status::failed_precondition(NO_CHALLENGE))
+            },
+            scaffold::features::admin_passkeys::AddOutcome::Expired => {
+                Err(tonic::Status::failed_precondition(CHALLENGE_EXPIRED))
+            },
+            scaffold::features::admin_passkeys::AddOutcome::TooMany => {
+                Err(tonic::Status::failed_precondition(PASSKEYS_FULL))
+            },
+            scaffold::features::admin_passkeys::AddOutcome::NameTaken => {
+                Err(tonic::Status::already_exists(NAME_TAKEN))
+            },
+            scaffold::features::admin_passkeys::AddOutcome::CredentialTaken => {
+                Err(tonic::Status::already_exists(CREDENTIAL_TAKEN))
+            },
+        }
+    }
+
+    async fn list_passkeys(
+        &self,
+        token: &scaffold::features::admin_sessions::Token,
+    ) -> Result<tonic::Response<crate::proto::admin::ListPasskeysResponse>, tonic::Status> {
+        let AdminState { database, turns, .. } = &self.0;
+        let outcome = scaffold::features::admin_passkeys::list(database, turns, token)
+            .await
+            .map_err(|error| session_status(&error))?;
+        let listed = match outcome {
+            scaffold::features::admin_passkeys::ListOutcome::Listed(listed) => listed,
+            scaffold::features::admin_passkeys::ListOutcome::NoSession => {
+                return Err(no_session());
+            },
+            scaffold::features::admin_passkeys::ListOutcome::MustChangePassword => {
+                return Err(tonic::Status::permission_denied(MUST_CHANGE));
+            },
+        };
+        let passkeys = listed
+            .into_iter()
+            .map(|listed| {
+                let scaffold::features::admin_passkeys::Listed { name, credential_id, added_at } =
+                    listed;
+                crate::proto::admin::Passkey {
+                    name: name.to_string(),
+                    credential_id: credential_id.expose().to_vec(),
+                    added_at: Some(timestamp(added_at)),
+                }
+            })
+            .collect();
+        Ok(tonic::Response::new(crate::proto::admin::ListPasskeysResponse { passkeys }))
+    }
+
+    async fn remove_passkey(
+        &self,
+        token: &scaffold::features::admin_sessions::Token,
+        request: tonic::Request<crate::proto::admin::RemovePasskeyRequest>,
+    ) -> Result<tonic::Response<crate::proto::admin::RemovePasskeyResponse>, tonic::Status> {
+        let AdminState { database, cipher, indexes, hasher, turns, trusted_proxies, .. } = &self.0;
+        let client_address = client_address(&request, trusted_proxies)?;
+        let crate::proto::admin::RemovePasskeyRequest { credential_id, password, second_factor } =
+            request.into_inner();
+        let password = password_of("password", password)?;
+        let credential_id = webauthn::CredentialId::from_bytes(&credential_id)
+            .map_err(|error| invalid("credential_id", &error))?;
+        let given = match second_factor {
+            None => Given::Nothing,
+            Some(crate::proto::admin::remove_passkey_request::SecondFactor::TotpCode(code)) => {
+                Given::TotpCode(code)
+            },
+            Some(crate::proto::admin::remove_passkey_request::SecondFactor::RecoveryCode(code)) => {
+                Given::RecoveryCode(code)
+            },
+        };
+        let offered = offered(given)?;
+        let keys = scaffold::features::admin_step_up::Keys { hasher, cipher: &**cipher, indexes };
+        let credentials =
+            scaffold::features::admin_step_up::Credentials { password, offered, client_address };
+        let outcome = scaffold::features::admin_passkeys::remove(
+            database,
+            turns,
+            &keys,
+            token,
+            credentials,
+            credential_id,
+        )
+        .await
+        .map_err(|error| session_status(&error))?;
+        match outcome {
+            scaffold::features::admin_passkeys::RemoveOutcome::Removed => {
+                Ok(tonic::Response::new(crate::proto::admin::RemovePasskeyResponse {}))
+            },
+            scaffold::features::admin_passkeys::RemoveOutcome::Refused(refused) => {
+                Err(refused_status(refused))
+            },
+            scaffold::features::admin_passkeys::RemoveOutcome::NoPasskey => {
+                Err(tonic::Status::not_found(NO_PASSKEY))
+            },
+        }
     }
 }
 
@@ -1342,6 +1610,118 @@ mod tests {
         sign_in_with(&mut client, NEW, None).await.unwrap();
     }
 
+    async fn begin_adding(
+        client: &mut Client,
+        token: &str,
+    ) -> Result<crate::proto::admin::BeginAddPasskeyResponse, tonic::Status> {
+        let request = with_token(crate::proto::admin::BeginAddPasskeyRequest {}, token);
+        Ok(client.begin_add_passkey(request).await?.into_inner())
+    }
+
+    async fn finish_adding(
+        client: &mut Client,
+        token: &str,
+        name: &str,
+        challenge: &[u8],
+        authenticator: &webauthn::testing::Authenticator,
+    ) -> Result<(), tonic::Status> {
+        let registered = webauthn::Challenge::from_bytes(challenge).map_or_else(
+            |_| webauthn::testing::RegistrationResponse {
+                client_data_json: Vec::new(),
+                attestation_object: Vec::new(),
+            },
+            |challenge| authenticator.register(&crate::testing::relying_party(), &challenge),
+        );
+        let request = crate::proto::admin::FinishAddPasskeyRequest {
+            name: name.to_owned(),
+            challenge: challenge.to_vec(),
+            client_data_json: registered.client_data_json,
+            attestation_object: registered.attestation_object,
+            password: NEW.to_owned(),
+            second_factor: None,
+        };
+        client.finish_add_passkey(with_token(request, token)).await.map(drop)
+    }
+
+    async fn passkeys(client: &mut Client, token: &str) -> Vec<crate::proto::admin::Passkey> {
+        let request = with_token(crate::proto::admin::ListPasskeysRequest {}, token);
+        client.list_passkeys(request).await.unwrap().into_inner().passkeys
+    }
+
+    async fn remove_passkey(
+        client: &mut Client,
+        token: &str,
+        credential_id: &[u8],
+    ) -> Result<(), tonic::Status> {
+        let request = crate::proto::admin::RemovePasskeyRequest {
+            credential_id: credential_id.to_vec(),
+            password: NEW.to_owned(),
+            second_factor: None,
+        };
+        client.remove_passkey(with_token(request, token)).await.map(drop)
+    }
+
+    #[tokio::test]
+    async fn an_admin_adds_lists_and_removes_a_named_passkey() {
+        let served = crate::testing::Served::start().await.unwrap();
+        let mut client = client(&served.admin_url).await;
+        let token = changed(&served, &mut client).await;
+        let laptop = webauthn::testing::Authenticator::new(webauthn::Algorithm::Ed25519);
+
+        let begun = begin_adding(&mut client, &token).await.unwrap();
+        finish_adding(&mut client, &token, "Laptop", &begun.challenge, &laptop).await.unwrap();
+
+        let public_id = who_am_i(&mut client, &token).await.unwrap();
+        let public_id = uuid::Uuid::parse_str(&public_id).unwrap();
+        assert_eq!(begun.challenge.len(), webauthn::CHALLENGE_BYTES);
+        assert_eq!(begun.relying_party_id, crate::testing::RELYING_PARTY_ID);
+        assert_eq!(begun.user_handle, public_id.as_bytes());
+        assert_eq!(begun.user_name, EMAIL);
+        assert_eq!(begun.excluded_credential_ids, Vec::<Vec<u8>>::new());
+        assert_eq!(begun.algorithms, [-7, -8]);
+        assert_eq!(begun.timeout_milliseconds, 300_000);
+        let listed = passkeys(&mut client, &token).await;
+        let named: Vec<_> =
+            listed.iter().map(|passkey| (passkey.name.as_str(), &*passkey.credential_id)).collect();
+        assert_eq!(named, [("Laptop", laptop.credential_id())]);
+        assert!(listed[0].added_at.is_some());
+        let replayed = finish_adding(&mut client, &token, "Phone", &begun.challenge, &laptop).await;
+        let no_challenge = crate::grpc::admin::NO_CHALLENGE;
+        assert_status(replayed, tonic::Code::FailedPrecondition, no_challenge, &[NEW]);
+        let next = begin_adding(&mut client, &token).await.unwrap();
+        assert_eq!(next.excluded_credential_ids, [laptop.credential_id().to_vec()]);
+        let phone = webauthn::testing::Authenticator::new(webauthn::Algorithm::Es256);
+        let same_name = finish_adding(&mut client, &token, "Laptop", &next.challenge, &phone).await;
+        let name_taken = crate::grpc::admin::NAME_TAKEN;
+        assert_status(same_name, tonic::Code::AlreadyExists, name_taken, &[NEW]);
+        let short = finish_adding(&mut client, &token, "Phone", &[7; 31], &phone).await;
+        assert_status(
+            short,
+            tonic::Code::InvalidArgument,
+            &format!("challenge: {}", webauthn::NotAChallenge(31)),
+            &[NEW],
+        );
+        let next = begin_adding(&mut client, &token).await.unwrap();
+        let unnamed = finish_adding(&mut client, &token, "", &next.challenge, &phone).await;
+        let empty = database::queries::admin_user_passkeys::NotAName::Empty;
+        assert_status(unnamed, tonic::Code::InvalidArgument, &format!("name: {empty}"), &[NEW]);
+        let empty = remove_passkey(&mut client, &token, &[]).await;
+        assert_status(
+            empty,
+            tonic::Code::InvalidArgument,
+            &format!("credential_id: {}", webauthn::NotACredentialId(0)),
+            &[NEW],
+        );
+        remove_passkey(&mut client, &token, laptop.credential_id()).await.unwrap();
+        assert!(passkeys(&mut client, &token).await.is_empty(), "the removed passkey is gone");
+        let again = remove_passkey(&mut client, &token, laptop.credential_id()).await;
+        assert_status(again, tonic::Code::NotFound, crate::grpc::admin::NO_PASSKEY, &[NEW]);
+        for (method, body) in bodies(&served).await {
+            let found = body.windows(NEW.len()).any(|window| window == NEW.as_bytes());
+            assert!(!found, "{method}: the password");
+        }
+    }
+
     #[tokio::test]
     async fn a_code_that_isnt_one_is_refused_without_its_text() {
         let served = crate::testing::Served::start().await.unwrap();
@@ -1471,7 +1851,7 @@ mod tests {
             answered.push((None, format!("/{method}"), Some(code_of(&result))));
         }
 
-        assert_eq!(methods.len(), 10, "{methods:?}");
+        assert_eq!(methods.len(), 14, "{methods:?}");
         assert_eq!(logs(&served).await, answered);
         assert!(answered.iter().any(|(_, _, code)| *code != Some(0)), "{answered:?}");
     }
@@ -1504,7 +1884,7 @@ mod tests {
             logged.push((named, path, Some(code_of(&result))));
         }
 
-        assert_eq!(methods.len(), 10, "{methods:?}");
+        assert_eq!(methods.len(), 14, "{methods:?}");
         assert_eq!(logs(&served).await, logged);
     }
 

@@ -158,6 +158,8 @@ async fn one_that_cant_take_the_migrations_lock_before_its_deadline_exits_1() {
         crate::ADMIN_SOCKET,
         crate::ADMIN_SLOTS,
         crate::TRUSTED,
+        crate::RELYING_PARTY_ID,
+        crate::ORIGIN,
         ("DATABASE_URL", test_database.url()),
         crate::SENSITIVE,
         crate::REGULAR,

@@ -16,6 +16,7 @@ pub(crate) struct Settings {
     pub(crate) admin_grpc_socket: std::net::SocketAddr,
     pub(crate) admin_hasher_slots: std::num::NonZeroU8,
     pub(crate) trusted_proxies: scaffold::forwarded::TrustedProxies,
+    pub(crate) relying_party: webauthn::RelyingParty,
     pub(crate) database_url: Secret<zeroize::Zeroizing<String>>,
     pub(crate) cipher: seal::Cipher,
     pub(crate) indexes: blind_index::Indexes,
@@ -42,6 +43,7 @@ impl Settings {
             admin_grpc_socket: sources.parse("ADMIN_GRPC_SOCKET")?,
             admin_hasher_slots: sources.parse("ADMIN_HASHER_SLOTS")?,
             trusted_proxies: sources.parse("TRUSTED_PROXIES")?,
+            relying_party: sources.relying_party()?,
             database_url: sources.secret_text("DATABASE_URL")?,
             cipher: seal::Cipher::new(seal::Keys {
                 sensitive: sources.key(key_setting(seal::KeyId::Sensitive))?.into_exposed(),
@@ -145,6 +147,7 @@ const _: fn(&Settings, &Entry) = |settings, entry| {
         admin_grpc_socket: _,
         admin_hasher_slots: _,
         trusted_proxies: _,
+        relying_party: _,
         database_url,
         cipher,
         indexes,
@@ -253,6 +256,18 @@ impl<P: Process> Sources<P> {
                     .to_owned(),
             ),
         }
+    }
+
+    fn relying_party(&mut self) -> Result<webauthn::RelyingParty, String> {
+        let id = self.take("WEBAUTHN_RELYING_PARTY_ID")?;
+        let origin = self.take("WEBAUTHN_ORIGIN")?;
+        webauthn::RelyingParty::new(&id, &origin).map_err(|error| {
+            format!(
+                "WEBAUTHN_RELYING_PARTY_ID={}, WEBAUTHN_ORIGIN={}: {error}",
+                id.as_str(),
+                origin.as_str()
+            )
+        })
     }
 
     fn refuse(&mut self, key: &str, why: &str) -> Result<(), String> {
@@ -454,6 +469,36 @@ mod tests {
         assert_eq!(settings.telemetry.service_name, "scaffold");
         assert_eq!(settings.telemetry.endpoints, telemetry::Endpoints::default());
         assert_eq!(settings.trusted_proxies, scaffold::forwarded::TrustedProxies::none());
+        assert_eq!(settings.relying_party.id(), "localhost");
+        assert_eq!(settings.relying_party.origin(), "http://localhost");
+    }
+
+    #[test]
+    fn the_relying_party_is_its_id_and_an_origin_on_it_and_a_bad_pair_is_named() {
+        let relying_party = |text: &str| {
+            let mut sources =
+                crate::environment::Sources { files: files(text), process: process(&[]) };
+            sources.relying_party()
+        };
+
+        let read = relying_party(
+            "WEBAUTHN_RELYING_PARTY_ID=example.com\nWEBAUTHN_ORIGIN=https://admin.example.com",
+        )
+        .unwrap();
+        assert_eq!((read.id(), read.origin()), ("example.com", "https://admin.example.com"));
+        let error = relying_party(
+            "WEBAUTHN_RELYING_PARTY_ID=example.com\nWEBAUTHN_ORIGIN=https://example.org",
+        )
+        .unwrap_err();
+        assert_eq!(
+            error,
+            format!(
+                "WEBAUTHN_RELYING_PARTY_ID=example.com, WEBAUTHN_ORIGIN=https://example.org: {}",
+                webauthn::NotARelyingParty
+            )
+        );
+        let missing = relying_party("WEBAUTHN_RELYING_PARTY_ID=example.com").unwrap_err();
+        assert_eq!(missing, "WEBAUTHN_ORIGIN: not set");
     }
 
     #[test]

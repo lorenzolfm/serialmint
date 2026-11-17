@@ -195,6 +195,8 @@ jobs:
             --env GRPC_SOCKET=127.0.0.1:50051 \
             --env REST_SOCKET=127.0.0.1:8080 \
             --env ADMIN_GRPC_SOCKET=127.0.0.1:50052 \
+            --env WEBAUTHN_RELYING_PARTY_ID=localhost \
+            --env WEBAUTHN_ORIGIN=http://localhost \
             --env DATABASE_URL="$database_url" \
             --env CIPHER_KEY_SENSITIVE="$sensitive" \
             --env CIPHER_KEY_REGULAR="$regular" \

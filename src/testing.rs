@@ -5,6 +5,14 @@ pub(crate) const STREAMS_MAX: std::num::NonZeroUsize = std::num::NonZeroUsize::n
 
 pub(crate) const IDLE_MAX: std::time::Duration = std::time::Duration::from_secs(2);
 
+pub(crate) const RELYING_PARTY_ID: &str = "example.com";
+
+pub(crate) const ORIGIN: &str = "https://admin.example.com";
+
+pub(crate) fn relying_party() -> webauthn::RelyingParty {
+    webauthn::RelyingParty::new(RELYING_PARTY_ID, ORIGIN).unwrap()
+}
+
 pub(crate) struct Served {
     pub(crate) test_database: database::testing::TestDatabase,
     pub(crate) grpc_url: String,
@@ -37,6 +45,7 @@ impl Served {
             hasher: std::sync::Arc::new(password::Hasher::new(std::num::NonZeroU8::MIN)),
             turns: std::sync::Arc::new(scaffold::features::admin_sessions::Turns::new(&database)),
             trusted_proxies: std::sync::Arc::new(trusted_proxies),
+            relying_party: std::sync::Arc::new(crate::testing::relying_party()),
         };
         let state =
             crate::state::AppState { database: database.clone(), cipher, indexes, sample_watch };

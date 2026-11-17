@@ -8,4 +8,5 @@ exclude_re = [
     '<impl (std::fmt::|core::fmt::|fmt::)?Display for \w*Error(<.*>)?>::fmt',
     '<impl tokio::io::AsyncWrite for Held>::poll_(flush|shutdown)',
     '<impl Kept for crate::proto::admin::(SignOut|WhoAmI|EnrolTotp|ConfirmTotp)Request>::kept',
+    '<impl Kept for crate::proto::admin::(BeginAddPasskey|ListPasskeys)Request>::kept',
 ]

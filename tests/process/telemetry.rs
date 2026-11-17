@@ -13,6 +13,8 @@ const KEY_CHECKS_QUERIES: &str = "database/src/queries/key_checks.rs";
 
 const ADMIN_USER_TOTPS_QUERIES: &str = "database/src/queries/admin_user_totps.rs";
 
+const ADMIN_PASSKEY_CHALLENGES_QUERIES: &str = "database/src/queries/admin_passkey_challenges.rs";
+
 const KEY_CHECK: &str = "key check";
 
 const CRON_SLOT: &str = "cron slot";
@@ -63,10 +65,17 @@ fn of_the_background(statement: &Statement) -> bool {
         include_str!("../../database/src/queries/admin_user_totps.rs"),
         ".execute_at_most(connection, usize::from(rows_max.get()))",
     );
+    let expire_challenges = line_in(
+        include_str!("../../database/src/queries/admin_passkey_challenges.rs"),
+        ".execute_at_most(connection, usize::from(rows_max.get()))",
+    );
     match file.as_deref() {
         Some(CRON_RUNS_QUERIES | KEY_CHECKS_QUERIES) => true,
         Some(SAMPLES_QUERIES) => line.as_deref() == Some(purge.as_str()),
         Some(ADMIN_USER_TOTPS_QUERIES) => line.as_deref() == Some(expire.as_str()),
+        Some(ADMIN_PASSKEY_CHALLENGES_QUERIES) => {
+            line.as_deref() == Some(expire_challenges.as_str())
+        },
         Some(OUTBOX_QUERIES) => *statement != sent(),
         _ => false,
     }
@@ -1041,8 +1050,13 @@ async fn an_idle_server_exports_no_spans_or_logs() {
         .filter(|(_, span)| attribute(&span.attributes, "cron.claimed").as_deref() == Some("true"))
         .filter_map(|(_, span)| attribute(&span.attributes, "cron.key"))
         .collect();
-    let keys =
-        ["expire-totp-enrolments", "prune-cron-runs", "purge-archived-samples"].map(str::to_owned);
+    let keys = [
+        "expire-passkey-challenges",
+        "expire-totp-enrolments",
+        "prune-cron-runs",
+        "purge-archived-samples",
+    ]
+    .map(str::to_owned);
     assert_eq!(claimed, std::collections::BTreeSet::from(keys));
 
     let background = background_traces(&spans);

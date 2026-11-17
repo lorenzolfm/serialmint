@@ -26,6 +26,7 @@ tokio-postgres = { workspace = true }
 tracing = { workspace = true }
 tracing-opentelemetry = { workspace = true }
 uuid = { workspace = true, features = ["v7"] }
+webauthn = { workspace = true }
 
 [dev-dependencies]
 blind_index = { workspace = true, features = ["testing"] }
@@ -41,6 +42,7 @@ tokio = { workspace = true, features = ["sync", "time"] }
 tracing = { workspace = true }
 tracing-opentelemetry = { workspace = true }
 tracing-subscriber = { workspace = true }
+webauthn = { workspace = true, features = ["testing"] }
 
 [lints]
 workspace = true

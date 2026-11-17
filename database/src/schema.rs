@@ -18,6 +18,14 @@ pub mod sql_types {
     pub struct AdminMethod;
 
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "admin_passkey_ceremony"))]
+    pub struct AdminPasskeyCeremony;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "admin_passkey_name"))]
+    pub struct AdminPasskeyName;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
     #[diesel(postgres_type(name = "admin_password_source"))]
     pub struct AdminPasswordSource;
 
@@ -136,6 +144,22 @@ pub mod sql_types {
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
     #[diesel(postgres_type(name = "uuidv7"))]
     pub struct Uuidv7;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "webauthn_challenge"))]
+    pub struct WebauthnChallenge;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "webauthn_counter"))]
+    pub struct WebauthnCounter;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "webauthn_credential_id"))]
+    pub struct WebauthnCredentialId;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "webauthn_public_key"))]
+    pub struct WebauthnPublicKey;
 }
 
 diesel::table! {
@@ -163,6 +187,19 @@ diesel::table! {
         commit -> Nullable<GitCommit>,
         trace_id -> Nullable<TraceId>,
         at -> Timestamptz,
+    }
+}
+
+diesel::table! {
+    use diesel::sql_types::*;
+    use super::sql_types::WebauthnChallenge;
+    use super::sql_types::AdminPasskeyCeremony;
+
+    admin_passkey_challenges (challenge) {
+        challenge -> WebauthnChallenge,
+        admin_user_id -> Int4,
+        ceremony -> AdminPasskeyCeremony,
+        created_at -> Timestamptz,
     }
 }
 
@@ -200,6 +237,27 @@ diesel::table! {
         outcome -> AdminAuthOutcome,
         client_address -> ClientAddress,
         at -> Timestamptz,
+    }
+}
+
+diesel::table! {
+    use diesel::sql_types::*;
+    use super::sql_types::AdminPasskeyName;
+    use super::sql_types::WebauthnCredentialId;
+    use super::sql_types::WebauthnPublicKey;
+    use super::sql_types::WebauthnCounter;
+
+    admin_user_passkeys (id) {
+        id -> Int4,
+        admin_user_id -> Int4,
+        name -> AdminPasskeyName,
+        credential_id -> Nullable<WebauthnCredentialId>,
+        public_key -> Nullable<WebauthnPublicKey>,
+        counter -> WebauthnCounter,
+        added_at -> Timestamptz,
+        added_by_attempt_id -> Int8,
+        removed_at -> Nullable<Timestamptz>,
+        removed_by_attempt_id -> Nullable<Int8>,
     }
 }
 
@@ -402,9 +460,11 @@ diesel::table! {
 
 diesel::joinable!(admin_log_answers -> admin_logs (admin_log_id));
 diesel::joinable!(admin_logs -> admin_sessions (admin_session_id));
+diesel::joinable!(admin_passkey_challenges -> admin_users (admin_user_id));
 diesel::joinable!(admin_sessions -> admin_user_auth_attempts (sign_in_attempt_id));
 diesel::joinable!(admin_sessions -> admin_users (admin_user_id));
 diesel::joinable!(admin_user_auth_attempts -> admin_users (admin_user_id));
+diesel::joinable!(admin_user_passkeys -> admin_users (admin_user_id));
 diesel::joinable!(admin_user_passwords -> admin_users (admin_user_id));
 diesel::joinable!(admin_user_recovery_codes -> admin_user_auth_attempts (used_by_attempt_id));
 diesel::joinable!(admin_user_recovery_codes -> admin_user_totps (admin_user_totp_id));

@@ -137,6 +137,66 @@ impl Kept for crate::proto::admin::ListPermissionsRequest {
     }
 }
 
+impl Kept for crate::proto::admin::BeginAddPasskeyRequest {
+    fn kept(&self) -> Self {
+        let Self {} = self;
+        Self {}
+    }
+}
+
+impl Kept for crate::proto::admin::FinishAddPasskeyRequest {
+    fn kept(&self) -> Self {
+        let Self {
+            name,
+            challenge,
+            client_data_json,
+            attestation_object,
+            password,
+            second_factor: given,
+        } = self;
+        let second_factor = given.as_ref().map(|given| match given {
+            crate::proto::admin::finish_add_passkey_request::SecondFactor::TotpCode(code) => {
+                crate::proto::admin::finish_add_passkey_request::SecondFactor::TotpCode(blank(code))
+            },
+            crate::proto::admin::finish_add_passkey_request::SecondFactor::RecoveryCode(code) => {
+                crate::proto::admin::finish_add_passkey_request::SecondFactor::RecoveryCode(blank(
+                    code,
+                ))
+            },
+        });
+        Self {
+            name: name.clone(),
+            challenge: challenge.clone(),
+            client_data_json: client_data_json.clone(),
+            attestation_object: attestation_object.clone(),
+            password: blank(password),
+            second_factor,
+        }
+    }
+}
+
+impl Kept for crate::proto::admin::ListPasskeysRequest {
+    fn kept(&self) -> Self {
+        let Self {} = self;
+        Self {}
+    }
+}
+
+impl Kept for crate::proto::admin::RemovePasskeyRequest {
+    fn kept(&self) -> Self {
+        let Self { credential_id, password, second_factor } = self;
+        let second_factor = second_factor.as_ref().map(|given| match given {
+            crate::proto::admin::remove_passkey_request::SecondFactor::TotpCode(code) => {
+                crate::proto::admin::remove_passkey_request::SecondFactor::TotpCode(blank(code))
+            },
+            crate::proto::admin::remove_passkey_request::SecondFactor::RecoveryCode(code) => {
+                crate::proto::admin::remove_passkey_request::SecondFactor::RecoveryCode(blank(code))
+            },
+        });
+        Self { credential_id: credential_id.clone(), password: blank(password), second_factor }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use crate::grpc::admin::kept::Kept as _;
@@ -358,5 +418,91 @@ mod tests {
             after: Some(7),
         };
         assert!(list.kept() == list, "a list asks nothing secret");
+    }
+
+    #[test]
+    fn a_kept_passkey_addition_or_removal_holds_what_was_asked_and_no_password_or_code() {
+        let begin = crate::proto::admin::BeginAddPasskeyRequest {};
+        assert!(begin.kept() == begin, "a begin asks nothing secret");
+        let list = crate::proto::admin::ListPasskeysRequest {};
+        assert!(list.kept() == list, "a list asks nothing secret");
+        let (challenge, client_data_json, attestation_object) =
+            (vec![7; 32], b"{\"type\":\"webauthn.create\"}".to_vec(), vec![0xa3, 1, 2]);
+        for (second_factor, kept_factor) in [
+            (None, None),
+            (
+                Some(crate::proto::admin::finish_add_passkey_request::SecondFactor::TotpCode(
+                    "123456".to_owned(),
+                )),
+                Some(crate::proto::admin::finish_add_passkey_request::SecondFactor::TotpCode(
+                    String::new(),
+                )),
+            ),
+            (
+                Some(crate::proto::admin::finish_add_passkey_request::SecondFactor::RecoveryCode(
+                    "ABCD-EFGH-IJKL-MNOP".to_owned(),
+                )),
+                Some(crate::proto::admin::finish_add_passkey_request::SecondFactor::RecoveryCode(
+                    String::new(),
+                )),
+            ),
+        ] {
+            let finish = crate::proto::admin::FinishAddPasskeyRequest {
+                name: "Laptop".to_owned(),
+                challenge: challenge.clone(),
+                client_data_json: client_data_json.clone(),
+                attestation_object: attestation_object.clone(),
+                password: "hunter2!".to_owned(),
+                second_factor,
+            };
+
+            let kept = finish.kept();
+
+            let expected = crate::proto::admin::FinishAddPasskeyRequest {
+                name: "Laptop".to_owned(),
+                challenge: challenge.clone(),
+                client_data_json: client_data_json.clone(),
+                attestation_object: attestation_object.clone(),
+                password: String::new(),
+                second_factor: kept_factor,
+            };
+            assert!(kept == expected, "the kept request is the one expected");
+            holds_no_secret("FinishAddPasskey", &kept.encode_to_vec());
+        }
+        for (second_factor, kept_factor) in [
+            (None, None),
+            (
+                Some(crate::proto::admin::remove_passkey_request::SecondFactor::TotpCode(
+                    "654321".to_owned(),
+                )),
+                Some(crate::proto::admin::remove_passkey_request::SecondFactor::TotpCode(
+                    String::new(),
+                )),
+            ),
+            (
+                Some(crate::proto::admin::remove_passkey_request::SecondFactor::RecoveryCode(
+                    "ABCD-EFGH-IJKL-MNOP".to_owned(),
+                )),
+                Some(crate::proto::admin::remove_passkey_request::SecondFactor::RecoveryCode(
+                    String::new(),
+                )),
+            ),
+        ] {
+            let remove = crate::proto::admin::RemovePasskeyRequest {
+                credential_id: vec![9; 16],
+                password: "hunter2!".to_owned(),
+                second_factor,
+            };
+
+            let kept = remove.kept();
+
+            let expected = crate::proto::admin::RemovePasskeyRequest {
+                credential_id: vec![9; 16],
+                password: String::new(),
+                second_factor: kept_factor,
+            };
+            assert!(kept == expected, "the kept request is the one expected");
+            holds_no_secret("RemovePasskey", &kept.encode_to_vec());
+        }
     }
 }
