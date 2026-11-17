@@ -58,6 +58,7 @@ tracing-subscriber = { workspace = true }
 webauthn = { workspace = true, features = ["testing"] }
 
 [build-dependencies]
+heck = { workspace = true }
 prost = { workspace = true }
 prost-types = { workspace = true }
 tonic-prost-build = { workspace = true }
@@ -119,6 +120,7 @@ ed25519-dalek = { version = "3.0.0", default-features = false }
 futures-core = { version = "0.3.34", default-features = false }
 flate2 = { version = "1.1.11", features = ["rust_backend"], default-features = false }
 getrandom = { version = "0.4.3", default-features = false }
+heck = { version = "0.5.0", default-features = false }
 hmac = { version = "0.13.0", features = ["zeroize"], default-features = false }
 http = { version = "1.5.0", features = ["std"], default-features = false }
 http-body = { version = "1.1.0", default-features = false }

@@ -1,6 +1,7 @@
 pub(crate) mod admin;
 mod ping;
 mod samples;
+mod whole;
 
 use prost::Message as _;
 use tonic::codegen::tokio_stream::StreamExt as _;
@@ -8,10 +9,10 @@ use tonic::codegen::tokio_stream::StreamExt as _;
 struct Scaffold;
 
 #[tonic::async_trait]
-impl crate::proto::scaffold_service_server::ScaffoldService for Scaffold {
+impl crate::grpc::whole::public::ScaffoldService for Scaffold {
     async fn ping(
         &self,
-        _: tonic::Request<crate::proto::PingRequest>,
+        _: tonic::Request<crate::grpc::whole::public::PingRequest>,
     ) -> Result<tonic::Response<crate::proto::PingResponse>, tonic::Status> {
         Ok(tonic::Response::new(ping::ping()))
     }
@@ -196,10 +197,7 @@ pub(crate) async fn serve(
     draining: stop::Draining,
     shutdown: impl Future<Output = ()>,
 ) -> Result<(), stop::Error> {
-    let routes = tonic::service::Routes::new(
-        crate::proto::scaffold_service_server::ScaffoldServiceServer::new(Scaffold),
-    )
-    .add_service(samples::server(state));
+    let routes = crate::grpc::whole::public::routes(Scaffold, samples::Samples::new(state));
     serve_routes(listener, crate::proto::FILE_DESCRIPTOR_SET, routes, draining, shutdown).await
 }
 

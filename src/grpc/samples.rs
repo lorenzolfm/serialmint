@@ -2,10 +2,10 @@ pub(super) struct Samples {
     state: crate::state::AppState,
 }
 
-pub(super) fn server(
-    state: crate::state::AppState,
-) -> crate::proto::samples_service_server::SamplesServiceServer<Samples> {
-    crate::proto::samples_service_server::SamplesServiceServer::new(Samples { state })
+impl Samples {
+    pub(super) fn new(state: crate::state::AppState) -> Self {
+        Self { state }
+    }
 }
 
 impl From<crate::failure::SampleRefusal> for tonic::Status {
@@ -30,10 +30,10 @@ fn failure_status(error: &scaffold::features::samples::Error) -> tonic::Status {
 }
 
 #[tonic::async_trait]
-impl crate::proto::samples_service_server::SamplesService for Samples {
+impl crate::grpc::whole::public::SamplesService for Samples {
     async fn create_sample(
         &self,
-        request: tonic::Request<crate::proto::CreateSampleRequest>,
+        request: tonic::Request<crate::grpc::whole::public::CreateSampleRequest>,
     ) -> Result<tonic::Response<crate::proto::CreateSampleResponse>, tonic::Status> {
         let (sample, secret, note) = parse_request(request.into_inner())?;
 
@@ -60,9 +60,9 @@ impl crate::proto::samples_service_server::SamplesService for Samples {
 
     async fn get_sample(
         &self,
-        request: tonic::Request<crate::proto::GetSampleRequest>,
+        request: tonic::Request<crate::grpc::whole::public::GetSampleRequest>,
     ) -> Result<tonic::Response<crate::proto::GetSampleResponse>, tonic::Status> {
-        let crate::proto::GetSampleRequest { public_id } = request.into_inner();
+        let crate::grpc::whole::public::GetSampleRequest { public_id } = request.into_inner();
         let public_id = crate::parse::parse!(public_id)?;
 
         let (cipher, indexes) = (self.state.cipher.as_ref(), self.state.indexes.as_ref());
@@ -80,9 +80,10 @@ impl crate::proto::samples_service_server::SamplesService for Samples {
 
     async fn list_samples(
         &self,
-        request: tonic::Request<crate::proto::ListSamplesRequest>,
+        request: tonic::Request<crate::grpc::whole::public::ListSamplesRequest>,
     ) -> Result<tonic::Response<crate::proto::ListSamplesResponse>, tonic::Status> {
-        let crate::proto::ListSamplesRequest { page_size, after } = request.into_inner();
+        let crate::grpc::whole::public::ListSamplesRequest { page_size, after } =
+            request.into_inner();
         let page_size = (page_size != 0).then_some(page_size);
         let page_size: Option<scaffold::features::samples::PageSize> =
             crate::parse::parse!(page_size)?;
@@ -106,9 +107,9 @@ impl crate::proto::samples_service_server::SamplesService for Samples {
 
     async fn archive_sample(
         &self,
-        request: tonic::Request<crate::proto::ArchiveSampleRequest>,
+        request: tonic::Request<crate::grpc::whole::public::ArchiveSampleRequest>,
     ) -> Result<tonic::Response<crate::proto::ArchiveSampleResponse>, tonic::Status> {
-        let crate::proto::ArchiveSampleRequest { public_id } = request.into_inner();
+        let crate::grpc::whole::public::ArchiveSampleRequest { public_id } = request.into_inner();
         let public_id = crate::parse::parse!(public_id)?;
 
         let (cipher, indexes) = (self.state.cipher.as_ref(), self.state.indexes.as_ref());
@@ -133,9 +134,9 @@ impl crate::proto::samples_service_server::SamplesService for Samples {
 
     async fn watch_sample(
         &self,
-        request: tonic::Request<crate::proto::WatchSampleRequest>,
+        request: tonic::Request<crate::grpc::whole::public::WatchSampleRequest>,
     ) -> Result<tonic::Response<Self::WatchSampleStream>, tonic::Status> {
-        let crate::proto::WatchSampleRequest { public_id } = request.into_inner();
+        let crate::grpc::whole::public::WatchSampleRequest { public_id } = request.into_inner();
         let public_id = crate::parse::parse!(public_id)?;
 
         let (database, hub) = (&self.state.database, &self.state.sample_watch);
@@ -163,8 +164,10 @@ type Parsed = (
     Option<database::types::NonEmptyText>,
 );
 
-fn parse_request(request: crate::proto::CreateSampleRequest) -> Result<Parsed, tonic::Status> {
-    let crate::proto::CreateSampleRequest {
+fn parse_request(
+    request: crate::grpc::whole::public::CreateSampleRequest,
+) -> Result<Parsed, tonic::Status> {
+    let crate::grpc::whole::public::CreateSampleRequest {
         non_empty_text,
         non_empty_bytea,
         positive_smallint,

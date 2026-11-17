@@ -1751,6 +1751,7 @@ dependencies = [
  "diesel",
  "flate2",
  "getrandom 0.4.3",
+ "heck",
  "opentelemetry",
  "opentelemetry-proto",
  "opentelemetry_sdk",

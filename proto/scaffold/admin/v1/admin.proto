@@ -30,6 +30,7 @@ message SignInRequest {
   oneof second_factor {
     string totp_code = 3;
     string recovery_code = 4;
+    google.protobuf.Empty none = 5;
   }
 }
 
@@ -48,6 +49,7 @@ message ChangePasswordRequest {
   oneof second_factor {
     string totp_code = 3;
     string recovery_code = 4;
+    google.protobuf.Empty none = 5;
   }
 }
 
@@ -193,6 +195,7 @@ message PasswordProof {
   oneof second_factor {
     string totp_code = 2;
     string recovery_code = 3;
+    google.protobuf.Empty none = 4;
   }
 }
 

@@ -1132,7 +1132,7 @@ async fn sign_in(
     let request = crate::admin_proto::SignInRequest {
         email: email.to_owned(),
         password: password.to_owned(),
-        second_factor: None,
+        second_factor: Some(crate::admin_proto::sign_in_request::SecondFactor::None(())),
     };
     client.sign_in(request).await.map(tonic::Response::into_inner)
 }
@@ -1169,7 +1169,7 @@ async fn no_admin_password_token_or_email_is_exported_or_written() {
     let change = crate::admin_proto::ChangePasswordRequest {
         current_password: password.to_owned(),
         new_password: NEW_PASSWORD.to_owned(),
-        second_factor: None,
+        second_factor: Some(crate::admin_proto::change_password_request::SecondFactor::None(())),
     };
     client.change_password(with_token(change, &token)).await.unwrap();
     client.who_am_i(with_token(crate::admin_proto::WhoAmIRequest {}, &token)).await.unwrap();

@@ -15,6 +15,9 @@ fn kept_password(proof: &crate::proto::admin::PasswordProof) -> crate::proto::ad
         crate::proto::admin::password_proof::SecondFactor::RecoveryCode(code) => {
             crate::proto::admin::password_proof::SecondFactor::RecoveryCode(blank(code))
         },
+        crate::proto::admin::password_proof::SecondFactor::None(()) => {
+            crate::proto::admin::password_proof::SecondFactor::None(())
+        },
     });
     crate::proto::admin::PasswordProof { password: blank(password), second_factor }
 }
@@ -28,6 +31,9 @@ impl Kept for crate::proto::admin::SignInRequest {
             },
             crate::proto::admin::sign_in_request::SecondFactor::RecoveryCode(code) => {
                 crate::proto::admin::sign_in_request::SecondFactor::RecoveryCode(blank(code))
+            },
+            crate::proto::admin::sign_in_request::SecondFactor::None(()) => {
+                crate::proto::admin::sign_in_request::SecondFactor::None(())
             },
         });
         Self { email: email.clone(), password: blank(password), second_factor }
@@ -52,6 +58,9 @@ impl Kept for crate::proto::admin::ChangePasswordRequest {
                 crate::proto::admin::change_password_request::SecondFactor::RecoveryCode(blank(
                     code,
                 ))
+            },
+            crate::proto::admin::change_password_request::SecondFactor::None(()) => {
+                crate::proto::admin::change_password_request::SecondFactor::None(())
             },
         });
         Self {
@@ -292,6 +301,10 @@ mod tests {
         for (second_factor, kept_factor) in [
             (None, None),
             (
+                Some(crate::proto::admin::sign_in_request::SecondFactor::None(())),
+                Some(crate::proto::admin::sign_in_request::SecondFactor::None(())),
+            ),
+            (
                 Some(crate::proto::admin::sign_in_request::SecondFactor::TotpCode(
                     "123456".to_owned(),
                 )),
@@ -328,6 +341,10 @@ mod tests {
     fn a_kept_password_change_holds_which_factor_was_given_and_no_password_or_code() {
         for (second_factor, kept_factor) in [
             (None, None),
+            (
+                Some(crate::proto::admin::change_password_request::SecondFactor::None(())),
+                Some(crate::proto::admin::change_password_request::SecondFactor::None(())),
+            ),
             (
                 Some(crate::proto::admin::change_password_request::SecondFactor::TotpCode(
                     "123456".to_owned(),
@@ -372,6 +389,10 @@ mod tests {
         assert!(confirm.kept() == crate::proto::admin::ConfirmTotpRequest::default());
         for (second_factor, kept_factor) in [
             (None, None),
+            (
+                Some(crate::proto::admin::password_proof::SecondFactor::None(())),
+                Some(crate::proto::admin::password_proof::SecondFactor::None(())),
+            ),
             (
                 Some(crate::proto::admin::password_proof::SecondFactor::TotpCode(
                     "654321".to_owned(),
@@ -421,6 +442,10 @@ mod tests {
         for (second_factor, kept_factor) in [
             (None, None),
             (
+                Some(crate::proto::admin::password_proof::SecondFactor::None(())),
+                Some(crate::proto::admin::password_proof::SecondFactor::None(())),
+            ),
+            (
                 Some(crate::proto::admin::password_proof::SecondFactor::TotpCode(
                     "123456".to_owned(),
                 )),
@@ -465,6 +490,10 @@ mod tests {
         }
         for (second_factor, kept_factor) in [
             (None, None),
+            (
+                Some(crate::proto::admin::password_proof::SecondFactor::None(())),
+                Some(crate::proto::admin::password_proof::SecondFactor::None(())),
+            ),
             (
                 Some(crate::proto::admin::password_proof::SecondFactor::TotpCode(
                     "654321".to_owned(),
@@ -524,6 +553,10 @@ mod tests {
         for (second_factor, kept_factor) in [
             (None, None),
             (
+                Some(crate::proto::admin::password_proof::SecondFactor::None(())),
+                Some(crate::proto::admin::password_proof::SecondFactor::None(())),
+            ),
+            (
                 Some(crate::proto::admin::password_proof::SecondFactor::TotpCode(
                     "123456".to_owned(),
                 )),
@@ -570,6 +603,10 @@ mod tests {
         }
         for (second_factor, kept_factor) in [
             (None, None),
+            (
+                Some(crate::proto::admin::password_proof::SecondFactor::None(())),
+                Some(crate::proto::admin::password_proof::SecondFactor::None(())),
+            ),
             (
                 Some(crate::proto::admin::password_proof::SecondFactor::TotpCode(
                     "654321".to_owned(),
