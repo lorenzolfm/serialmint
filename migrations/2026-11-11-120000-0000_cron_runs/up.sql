@@ -31,7 +31,7 @@ CREATE TABLE cron_runs (
       WHEN outcome = 'failure' THEN finished_at IS NOT NULL AND error IS NOT NULL
       WHEN outcome = 'interrupted'
         THEN finished_at IS NOT NULL AND error IS NULL
-          AND finished_at <= deadline + INTERVAL '60 seconds'
+          AND finished_at <= deadline + INTERVAL '120 seconds'
       WHEN outcome IN ('success', 'abandoned') THEN finished_at IS NOT NULL AND error IS NULL
       ELSE FALSE
     END

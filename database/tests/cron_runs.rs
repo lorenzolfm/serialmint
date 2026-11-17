@@ -252,17 +252,17 @@ async fn the_longest_timeout_s_deadline_is_one_that_the_table_takes() {
 }
 
 #[test]
-fn a_run_is_overdue_a_minute_past_its_deadline() {
-    assert_eq!(database::queries::cron_runs::OVERDUE_AFTER, std::time::Duration::from_secs(60));
+fn a_run_is_overdue_two_minutes_past_its_deadline() {
+    assert_eq!(database::queries::cron_runs::OVERDUE_AFTER, std::time::Duration::from_secs(120));
 }
 
 #[tokio::test]
-async fn a_claim_closes_its_key_s_run_once_it_is_a_minute_past_its_deadline() {
+async fn a_claim_closes_its_key_s_run_once_it_is_two_minutes_past_its_deadline() {
     let setup = Setup::new().await.unwrap();
     setup.at(5);
     let run = setup.claimed(KEY).await.unwrap().unwrap();
     let _other = setup.claimed(OTHER).await.unwrap().unwrap();
-    let overdue_at = 5 + 60 + 60;
+    let overdue_at = 5 + 60 + 120;
 
     setup.at(overdue_at);
     let claim = setup.claim(KEY).await.unwrap();
@@ -271,7 +271,7 @@ async fn a_claim_closes_its_key_s_run_once_it_is_a_minute_past_its_deadline() {
 
     setup.at(overdue_at + 1);
     let claim = setup.claim(KEY).await.unwrap();
-    assert_eq!((claim.abandoned, claim.slot), (true, at(120)));
+    assert_eq!((claim.abandoned, claim.slot), (true, at(180)));
     assert!(claim.run.is_some());
     let abandoned = finished(
         open(KEY, 0, 5),
@@ -279,7 +279,7 @@ async fn a_claim_closes_its_key_s_run_once_it_is_a_minute_past_its_deadline() {
         database::queries::cron_runs::Outcome::Abandoned,
         None,
     );
-    let runs = [abandoned, open(KEY, 120, overdue_at + 1), open(OTHER, 0, 5)];
+    let runs = [abandoned, open(KEY, 180, overdue_at + 1), open(OTHER, 0, 5)];
     assert_eq!(setup.runs().await.unwrap(), runs);
 
     setup.at(overdue_at + 5);
@@ -307,19 +307,19 @@ async fn the_overdue_runs_of_any_key_are_closed_due_longest_ago_first_a_batch_at
     let done =
         finished(open(finished_key, 0, 0), 1, database::queries::cron_runs::Outcome::Success, None);
 
-    setup.at(151);
+    setup.at(211);
     assert_eq!(setup.abandon_all_overdue(std::num::NonZeroU16::MIN).await.unwrap(), 1);
     let first =
-        finished(open(KEY, 0, 0), 151, database::queries::cron_runs::Outcome::Abandoned, None);
+        finished(open(KEY, 0, 0), 211, database::queries::cron_runs::Outcome::Abandoned, None);
     let runs = [first.clone(), open(OTHER, 0, 30), done.clone(), open(third, 60, 100)];
     assert_eq!(setup.runs().await.unwrap(), runs);
 
-    setup.at(152);
+    setup.at(212);
     let ten = std::num::NonZeroU16::new(10).unwrap();
     assert_eq!(setup.abandon_all_overdue(ten).await.unwrap(), 1);
     assert_eq!(setup.abandon_all_overdue(ten).await.unwrap(), 0);
     let second =
-        finished(open(OTHER, 0, 30), 152, database::queries::cron_runs::Outcome::Abandoned, None);
+        finished(open(OTHER, 0, 30), 212, database::queries::cron_runs::Outcome::Abandoned, None);
     assert_eq!(setup.runs().await.unwrap(), [first, second, done, open(third, 60, 100)]);
 }
 

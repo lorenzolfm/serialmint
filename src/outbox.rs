@@ -339,35 +339,13 @@ struct Writes {
     turn: std::sync::Arc<tokio::sync::Mutex<()>>,
 }
 
-const WRITE_ROUNDS: u32 = 3;
-
-fn pause_after(round: u32) -> std::time::Duration {
-    assert!((1..WRITE_ROUNDS).contains(&round), "{round}");
-    let random = std::hash::BuildHasher::hash_one(&std::hash::RandomState::new(), round);
-    let jitter = std::time::Duration::from_micros(random % 10_000);
-    let pause = std::time::Duration::from_millis(10) * round + jitter;
-    assert!(pause >= std::time::Duration::from_millis(10) * round, "{pause:?}");
-    assert!(pause < std::time::Duration::from_millis(10) * (round + 1), "{pause:?}");
-    pause
-}
-
 impl Writes {
     async fn write<T, Body>(&self, body: Body) -> Result<T, database::Error>
     where
-        Body: AsyncFn(&mut database::WriteConnection<'_>) -> Result<T, database::Error> + Clone,
+        Body: AsyncFn(&mut database::WriteConnection<'_>) -> Result<T, database::Error>,
     {
         let turn = self.turn.lock().await;
-        let mut round = 1;
-        let written = loop {
-            assert!((1..=WRITE_ROUNDS).contains(&round), "{round}");
-            match self.database.write(body.clone()).await {
-                Err(error) if error.is_serialization_failure() && round < WRITE_ROUNDS => {
-                    tokio::time::sleep(pause_after(round)).await;
-                },
-                written => break written,
-            }
-            round += 1;
-        };
+        let written = self.database.write(body).await;
         drop(turn);
         written
     }
@@ -1211,29 +1189,6 @@ mod tests {
     }
 
     #[test]
-    fn a_pause_is_ten_milliseconds_a_round_and_less_than_ten_more() {
-        for _ in 0..100 {
-            let first = crate::outbox::pause_after(1);
-            assert!(
-                first >= std::time::Duration::from_millis(10)
-                    && first < std::time::Duration::from_millis(20)
-            );
-            let second = crate::outbox::pause_after(2);
-            assert!(
-                second >= std::time::Duration::from_millis(20)
-                    && second < std::time::Duration::from_millis(30)
-            );
-        }
-        assert_eq!(crate::outbox::WRITE_ROUNDS, 3);
-    }
-
-    #[test]
-    #[should_panic = "3"]
-    fn there_is_no_pause_after_the_last_round() {
-        let _ = crate::outbox::pause_after(3);
-    }
-
-    #[test]
     fn the_worker_listens_again_where_it_does_not_once_its_pause_has_ended() {
         let now = tokio::time::Instant::now();
         let later = now + std::time::Duration::from_nanos(1);
@@ -1252,46 +1207,6 @@ mod tests {
             answered + std::time::Duration::from_secs(5)
         );
         assert_eq!(crate::outbox::FINISHED_WITHIN, std::time::Duration::from_secs(15));
-    }
-
-    #[tokio::test]
-    async fn a_write_that_fails_to_serialize_is_made_again_for_its_rounds() {
-        let test_database = database::testing::test_database().await;
-        let connections = std::num::NonZeroUsize::MIN;
-        let wait = database::WaitTimeout::new(std::time::Duration::from_secs(10)).unwrap();
-        let database = database::Database::build(test_database.url(), connections, wait).unwrap();
-        let writes = crate::outbox::Writes { database, turn: std::sync::Arc::default() };
-        let failing = |fails: usize, error: fn() -> database::Error| {
-            let attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-            let counted = std::sync::Arc::clone(&attempts);
-            let body = async move |_: &mut database::WriteConnection<'_>| {
-                if counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst) < fails {
-                    return Err(error());
-                }
-                Ok(())
-            };
-            (body, attempts)
-        };
-        let unserialized =
-            || database::Error::Aborted(diesel::result::DatabaseErrorKind::SerializationFailure);
-        let refused =
-            || database::Error::Aborted(diesel::result::DatabaseErrorKind::UniqueViolation);
-        let rounds = usize::try_from(crate::outbox::WRITE_ROUNDS).unwrap()
-            * usize::from(database::ATTEMPTS_MAX);
-
-        let (body, attempts) = failing(3, unserialized);
-        assert!(writes.write(body).await.is_ok());
-        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 4);
-        let (body, attempts) = failing(rounds - 1, unserialized);
-        assert!(writes.write(body).await.is_ok());
-        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), rounds);
-        let (body, attempts) = failing(usize::MAX, unserialized);
-        let failed = writes.write(body).await;
-        assert!(failed.is_err_and(|error| error.is_serialization_failure()));
-        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 9);
-        let (body, attempts) = failing(usize::MAX, refused);
-        assert!(writes.write(body).await.is_err());
-        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     #[test]

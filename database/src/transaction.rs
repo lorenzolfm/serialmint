@@ -8,9 +8,54 @@ pub(crate) const READ: &str =
 pub(crate) const WRITE: &str =
     "BEGIN TRANSACTION ISOLATION LEVEL SERIALIZABLE READ WRITE NOT DEFERRABLE";
 
-pub const ATTEMPTS_MAX: u8 = 3;
+pub const ATTEMPTS_MAX: u8 = 10;
 
 const _: () = assert!(ATTEMPTS_MAX >= 1);
+
+const PAUSE_STEP_MICROSECONDS: u64 = 10_000;
+
+const PAUSE_STEP: std::time::Duration = std::time::Duration::from_micros(PAUSE_STEP_MICROSECONDS);
+
+#[expect(clippy::as_conversions, reason = "a u8 to a u32, which widens, as `From` isn't const")]
+const fn pause_max(attempt: u8) -> std::time::Duration {
+    match PAUSE_STEP.checked_mul(attempt as u32 + 1) {
+        Some(pause) => pause,
+        None => unreachable!(),
+    }
+}
+
+const PAUSES_MAX: std::time::Duration = {
+    let mut pauses = std::time::Duration::ZERO;
+    let mut attempt = 1;
+    while attempt < ATTEMPTS_MAX {
+        pauses = match pauses.checked_add(pause_max(attempt)) {
+            Some(pauses) => pauses,
+            None => panic!("the pauses overflow a duration"),
+        };
+        attempt += 1;
+    }
+    pauses
+};
+
+#[expect(clippy::as_conversions, reason = "a u8 to a u32, which widens, as `From` isn't const")]
+pub(crate) const ATTEMPTS_END_WITHIN: std::time::Duration =
+    match crate::TRANSACTION_TIMEOUT.checked_mul(ATTEMPTS_MAX as u32) {
+        Some(attempts) => match attempts.checked_add(PAUSES_MAX) {
+            Some(within) => within,
+            None => panic!("the attempts and their pauses overflow a duration"),
+        },
+        None => panic!("the attempts overflow a duration"),
+    };
+
+fn pause_after(attempt: u8) -> std::time::Duration {
+    assert!((1..ATTEMPTS_MAX).contains(&attempt), "no pause after attempt {attempt}");
+    let step = PAUSE_STEP * u32::from(attempt);
+    let random = std::hash::BuildHasher::hash_one(&std::hash::RandomState::new(), attempt);
+    let jitter = std::time::Duration::from_micros(random % PAUSE_STEP_MICROSECONDS);
+    let pause = step + jitter;
+    assert!(pause < pause_max(attempt), "{pause:?}");
+    pause
+}
 
 pub type Clock = dyn Fn() -> time::OffsetDateTime + Send + Sync;
 
@@ -133,6 +178,7 @@ pub(crate) async fn run<M: Mode, T>(
                     metrics.exhausted::<M>();
                     return Err(failure.into_error());
                 }
+                tokio::time::sleep(pause_after(attempt)).await;
             },
         }
         attempt += 1;
@@ -232,4 +278,43 @@ fn transaction_depth(
 ) -> diesel::QueryResult<Option<std::num::NonZeroU32>> {
     diesel_async::AnsiTransactionManager::transaction_manager_status_mut(connection)
         .transaction_depth()
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_pause_is_ten_milliseconds_an_attempt_and_less_than_ten_more() {
+        for attempt in 1..crate::ATTEMPTS_MAX {
+            let step = std::time::Duration::from_millis(10) * u32::from(attempt);
+            let pauses: std::collections::BTreeSet<_> =
+                (0..100).map(|_| crate::transaction::pause_after(attempt)).collect();
+            assert!(pauses.len() > 1, "attempt {attempt}: no jitter in {pauses:?}");
+            for pause in pauses {
+                assert!(pause >= step, "attempt {attempt}: {pause:?}");
+                assert!(pause < step + std::time::Duration::from_millis(10), "{pause:?}");
+            }
+        }
+    }
+
+    #[test]
+    #[should_panic = "no pause after attempt 10"]
+    fn there_is_no_pause_after_the_last_attempt() {
+        let _ = crate::transaction::pause_after(crate::ATTEMPTS_MAX);
+    }
+
+    #[test]
+    #[should_panic = "no pause after attempt 0"]
+    fn there_is_no_pause_before_the_first_attempt() {
+        let _ = crate::transaction::pause_after(0);
+    }
+
+    #[test]
+    fn ten_attempts_take_a_hundred_seconds_at_most_and_their_pauses_540_milliseconds() {
+        assert_eq!(crate::ATTEMPTS_MAX, 10);
+        assert_eq!(crate::transaction::PAUSES_MAX, std::time::Duration::from_millis(540));
+        assert_eq!(
+            crate::transaction::ATTEMPTS_END_WITHIN,
+            std::time::Duration::from_millis(100_540)
+        );
+    }
 }

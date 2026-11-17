@@ -856,7 +856,7 @@ async fn a_last_try_past_what_a_claim_expires_is_neither_buried_nor_claimed() {
            address, payload, created_at, attempts, available_at, claim, expires_at, tries_max,
            pause_first_ms, pause_max_ms, revivals
          ) SELECT 'a-message', '{{}}', due - INTERVAL '1 hour', 12, due,
-             uuidv7(due - INTERVAL '70 seconds' - clock_timestamp()), due, 12, 1000, 600000, 0
+             uuidv7(due - INTERVAL '130 seconds' - clock_timestamp()), due, 12, 1000, 600000, 0
          FROM generate_series(1, {}),
            (SELECT TIMESTAMPTZ '2025-11-08 11:06:00+00') AS at(due)",
         database::queries::outbox::EXPIRED_MAX.get() + 1,
@@ -1261,30 +1261,38 @@ async fn the_dead_are_listed_in_order_a_hundred_at_a_time_with_their_last_error(
 
 const MESSAGES: usize = 200;
 const WORKERS: usize = 2;
-const CLAIM_ATTEMPTS_MAX: usize = MESSAGES + 1;
+#[expect(clippy::as_conversions, reason = "a u16 to a usize, which widens, as `From` isn't const")]
+const ROUNDS: usize = MESSAGES / (WORKERS * BATCH.get() as usize);
 
-async fn claim_until_none_is_left(
+#[expect(clippy::as_conversions, reason = "a u16 to a usize, which widens, as `From` isn't const")]
+const _: () = assert!(ROUNDS * WORKERS * BATCH.get() as usize == MESSAGES);
+
+async fn claim_in_rounds(
     database: database::Database,
+    together: std::sync::Arc<tokio::sync::Barrier>,
+    attempts: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 ) -> Result<Vec<database::queries::outbox::Hold>, Failed> {
     let mut held = Vec::new();
-    for _ in 0..CLAIM_ATTEMPTS_MAX {
-        let claim = database.write(async |connection| {
+    for round in 0..=ROUNDS {
+        together.wait().await;
+        let counted = std::sync::Arc::clone(&attempts);
+        let claim = database.write(async move |connection| {
+            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             database::queries::outbox::claim(connection, &[ADDRESS], BATCH).await
         });
-        let claim = match claim.await {
-            Err(error) if error.is_serialization_failure() => continue,
-            claim => claim?,
-        };
-        if claim.messages.is_empty() {
-            return Ok(held);
+        let claim = claim.await?;
+        let expected = if round < ROUNDS { usize::from(BATCH.get()) } else { 0 };
+        if claim.messages.len() != expected {
+            return Err(format!("round {round}: {} messages", claim.messages.len()).into());
         }
         held.extend(claim.messages.iter().map(database::queries::outbox::Claimed::hold));
     }
-    Err(format!("no claim came back empty in {CLAIM_ATTEMPTS_MAX} attempts").into())
+    Ok(held)
 }
 
 #[tokio::test]
-async fn two_workers_claiming_at_once_take_disjoint_messages() {
+async fn two_workers_claiming_together_each_round_take_disjoint_messages_and_never_fail_each_other()
+{
     let setup = Setup::new().await.unwrap();
     let payload = database::queries::outbox::Payload::new(serde_json::json!({})).unwrap();
     let sent = setup.database.write(async |connection| {
@@ -1306,20 +1314,26 @@ async fn two_workers_claiming_at_once_take_disjoint_messages() {
     let sent: std::collections::BTreeSet<_> = sent.await.unwrap().into_iter().collect();
     assert_eq!(sent.len(), MESSAGES);
 
+    let together = std::sync::Arc::new(tokio::sync::Barrier::new(WORKERS));
+    let attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let workers: Vec<_> = (0..WORKERS)
         .map(|_| {
             let database =
                 database_at(&setup.test_database, &setup.microseconds, std::num::NonZeroUsize::MIN)
                     .unwrap();
-            tokio::spawn(claim_until_none_is_left(database))
+            let together = std::sync::Arc::clone(&together);
+            tokio::spawn(claim_in_rounds(database, together, std::sync::Arc::clone(&attempts)))
         })
         .collect();
     let mut held = Vec::new();
     for worker in workers {
         let its_own = worker.await.unwrap().unwrap();
-        assert!(!its_own.is_empty(), "each worker claims some");
+        assert_eq!(its_own.len(), MESSAGES / WORKERS);
         held.extend(its_own);
     }
+    let attempts = attempts.load(std::sync::atomic::Ordering::SeqCst);
+    let claims = WORKERS * (ROUNDS + 1);
+    assert!(attempts > claims, "no claim was made again: {attempts} attempts of {claims} claims");
 
     let taken: std::collections::BTreeSet<_> = held.iter().map(|hold| hold.id()).collect();
     assert_eq!(taken.len(), held.len(), "a message claimed twice");

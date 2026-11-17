@@ -1420,7 +1420,7 @@ const MESSAGE_CHANGES: &[(&str, &str, Option<tokio_postgres::error::SqlState>)] 
     (
         "a claim",
         "UPDATE outbox SET attempts = 1, claim = '0190a1b2-c3d4-7e5f-8a6b-7c8d9e0f1a2b',
-           available_at = available_at + INTERVAL '70 seconds'",
+           available_at = available_at + INTERVAL '130 seconds'",
         None,
     ),
     (
@@ -1544,7 +1544,7 @@ async fn a_message_keeps_what_was_sent_and_a_dead_one_changes_only_to_wait_again
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     let select = "SELECT payload::text, attempts::smallint, last_error::text, dead_at IS NULL,
                     revivals::integer, tries_max::smallint,
-                    available_at - created_at = INTERVAL '1 hour 70 seconds'
+                    available_at - created_at = INTERVAL '1 hour 130 seconds'
                   FROM outbox";
     let row = client.query_one(select, &[]).await.unwrap();
     let read = (

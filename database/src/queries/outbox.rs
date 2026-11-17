@@ -21,13 +21,11 @@ pub const PAUSE_MAX: std::time::Duration = std::time::Duration::from_hours(24);
 pub const HANDLING_MAX: std::time::Duration = std::time::Duration::from_secs(10);
 
 pub const CLAIM_FOR: std::time::Duration =
-    std::time::Duration::from_secs(HANDLING_MAX.as_secs() + 60);
+    std::time::Duration::from_secs(HANDLING_MAX.as_secs() + 120);
 
-#[expect(clippy::as_conversions, reason = "a u8 to a u64, which widens, as `From` isn't const")]
 const _: () = assert!(
-    CLAIM_FOR.as_secs()
-        > HANDLING_MAX.as_secs()
-            + crate::TRANSACTION_TIMEOUT.as_secs() * (crate::ATTEMPTS_MAX as u64)
+    CLAIM_FOR.as_micros()
+        > HANDLING_MAX.as_micros() + crate::transaction::ATTEMPTS_END_WITHIN.as_micros()
 );
 
 pub const ADDRESSES_MAX: usize = 64;
@@ -1338,8 +1336,8 @@ mod tests {
     }
 
     #[test]
-    fn a_claim_holds_for_seventy_seconds() {
-        assert_eq!(crate::queries::outbox::CLAIM_FOR, std::time::Duration::from_secs(70));
+    fn a_claim_holds_for_a_hundred_and_thirty_seconds() {
+        assert_eq!(crate::queries::outbox::CLAIM_FOR, std::time::Duration::from_secs(130));
     }
 
     #[test]

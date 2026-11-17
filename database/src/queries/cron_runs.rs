@@ -16,12 +16,10 @@ pub const TIMEOUT_MIN: std::time::Duration = std::time::Duration::from_millis(1)
 
 pub const TIMEOUT_MAX: std::time::Duration = std::time::Duration::from_hours(24);
 
-pub const OVERDUE_AFTER: std::time::Duration = std::time::Duration::from_secs(60);
+pub const OVERDUE_AFTER: std::time::Duration = std::time::Duration::from_secs(120);
 
-#[expect(clippy::as_conversions, reason = "a u8 to a u64, which widens, as `From` isn't const")]
-const _: () = assert!(
-    OVERDUE_AFTER.as_secs() > crate::TRANSACTION_TIMEOUT.as_secs() * (crate::ATTEMPTS_MAX as u64)
-);
+const _: () =
+    assert!(OVERDUE_AFTER.as_micros() > crate::transaction::ATTEMPTS_END_WITHIN.as_micros());
 
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, diesel::expression::AsExpression,

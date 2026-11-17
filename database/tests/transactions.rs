@@ -623,6 +623,29 @@ async fn a_swallowed_serialization_failure_that_keeps_coming_is_what_the_write_f
     }
 }
 
+#[tokio::test]
+async fn an_attempt_after_a_serialization_failure_waits_ten_milliseconds_for_each_attempt_before() {
+    let (test_database, _client) = setup().await.unwrap();
+    let database = database_of(&test_database, ONE).unwrap();
+    let started = std::sync::Mutex::new(Vec::new());
+
+    let read = database
+        .read(async |connection| {
+            started.lock().unwrap().push(std::time::Instant::now());
+            fail(connection, SERIALIZATION_FAILURE).await
+        })
+        .await;
+
+    assert!(read.as_ref().is_err_and(is_serialization_failure), "{read:?}");
+    let started = started.into_inner().unwrap();
+    assert_eq!(started.len(), usize::from(database::ATTEMPTS_MAX));
+    for (attempt, pair) in (1..).zip(started.windows(2)) {
+        let waited = pair[1] - pair[0];
+        let step = std::time::Duration::from_millis(10) * attempt;
+        assert!(waited >= step, "after attempt {attempt}: {waited:?}");
+    }
+}
+
 fn stepping_clock(
     reads: std::sync::Arc<std::sync::atomic::AtomicI64>,
     offset: time::UtcOffset,
@@ -1221,7 +1244,8 @@ async fn each_attempt_is_a_span_and_the_retries_and_the_pool_are_counted() {
         counted
     };
     let failures = counted(&exported, "db.transaction.serialization_failures");
-    assert_eq!(failures, [("read".to_owned(), 3), ("write".to_owned(), 2)]);
+    let attempts = u64::from(database::ATTEMPTS_MAX);
+    assert_eq!(failures, [("read".to_owned(), attempts), ("write".to_owned(), attempts - 1)]);
     let exhausted = counted(&exported, "db.transaction.exhausted");
     assert_eq!(exhausted, [("read".to_owned(), 1)]);
 
@@ -1283,17 +1307,11 @@ async fn each_attempt_is_a_span_and_the_retries_and_the_pool_are_counted() {
         };
         (name.to_owned(), Some(number.to_owned()), failure)
     };
-    assert_eq!(
-        attempts,
-        [
-            attempt("write transaction", "1", true),
-            attempt("write transaction", "2", true),
-            attempt("write transaction", "3", false),
-            attempt("read transaction", "1", true),
-            attempt("read transaction", "2", true),
-            attempt("read transaction", "3", true),
-        ],
-    );
+    let last = database::ATTEMPTS_MAX;
+    let writes =
+        (1..=last).map(|number| attempt("write transaction", &number.to_string(), number < last));
+    let reads = (1..=last).map(|number| attempt("read transaction", &number.to_string(), true));
+    assert_eq!(attempts, writes.chain(reads).collect::<Vec<_>>());
 }
 
 #[tokio::test]

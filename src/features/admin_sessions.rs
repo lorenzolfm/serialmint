@@ -1350,7 +1350,8 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn two_admins_signing_in_together_leave_one_open_session_each() {
+    async fn two_admins_signing_in_together_never_fail_each_other_and_leave_one_open_session_each()
+    {
         const ROUNDS: usize = 100;
         let setup = setup().await;
         let other = "other@example.com";
@@ -1372,6 +1373,7 @@ pub(crate) mod tests {
         let connections = std::num::NonZeroUsize::new(4).unwrap();
         let url = setup.test_database.url();
         let database = database::Database::build(url, connections, CONNECTION_WAIT_MAX).unwrap();
+        let attempts = std::sync::atomic::AtomicUsize::new(0);
         let sign_ins = async |email: &str| {
             let tag = database::queries::admin_users::EmailBlindIndex::generate(&indexes, email);
             let hash = database.read(async |connection| {
@@ -1380,7 +1382,6 @@ pub(crate) mod tests {
                 Ok(admin.await?.unwrap().password.hash.as_str().to_owned())
             });
             let hash = hash.await.unwrap();
-            let mut signed_ins = 0;
             for _ in 0..ROUNDS {
                 let checked = crate::features::admin_sessions::Checked {
                     found: crate::features::admin_sessions::Found {
@@ -1394,6 +1395,7 @@ pub(crate) mod tests {
                     crate::features::admin_totp::Factor::Nothing,
                 );
                 let signed_in = database.write(async |connection| {
+                    attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     crate::features::admin_sessions::record_sign_in(
                         connection,
                         &tag,
@@ -1406,23 +1408,16 @@ pub(crate) mod tests {
                     )
                     .await
                 });
-                match signed_in.await {
-                    Err(error) if error.is_serialization_failure() => {},
-                    signed_in => {
-                        assert_eq!(signed_in.unwrap(), Some(true), "{email}");
-                        signed_ins += 1;
-                    },
-                }
+                assert_eq!(signed_in.await.unwrap(), Some(true), "{email}");
             }
-            signed_ins
         };
 
-        let (signed_ins, others) = tokio::join!(sign_ins(EMAIL), sign_ins(other));
+        tokio::join!(sign_ins(EMAIL), sign_ins(other));
 
-        assert!(signed_ins > 0, "{EMAIL} never signed in");
-        assert!(others > 0, "{other} never signed in");
+        let attempts = attempts.into_inner();
+        assert!(attempts > 2 * ROUNDS, "no sign-in was made again: {attempts} attempts");
         let sessions = setup.sessions().await;
-        assert_eq!(sessions.len(), signed_ins + others);
+        assert_eq!(sessions.len(), 2 * ROUNDS);
         assert_eq!(sessions.iter().filter(|session| *session == "open").count(), 2);
     }
 

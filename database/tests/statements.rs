@@ -352,7 +352,7 @@ async fn a_refused_statement_says_how_on_its_event_and_its_point() {
             ("INSERT", None, 1),
             ("INSERT", Some("unique_violation"), 1),
             ("INSERT", Some("unique_violation"), 1),
-            ("SELECT", Some("serialization_failure"), 3),
+            ("SELECT", Some("serialization_failure"), u64::from(database::ATTEMPTS_MAX)),
         ]
     );
     let lines: Vec<_> = points.iter().map(|(_, line, ..)| *line).collect();
