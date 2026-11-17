@@ -57,7 +57,6 @@ const fn refused_by(refused: crate::features::admin_sessions::FreshRefused) -> R
 
 pub(crate) async fn read<Met: Send + 'static, Unmet: Send + 'static>(
     database: &database::Database,
-    turns: &crate::features::admin_sessions::Turns,
     keys: &Keys<'_, impl seal::Open>,
     token: &crate::features::admin_sessions::Token,
     credentials: Credentials,
@@ -67,7 +66,7 @@ pub(crate) async fn read<Met: Send + 'static, Unmet: Send + 'static>(
     let slot = keys.hasher.slot().map_err(crate::features::admin_sessions::Error::Busy)?;
     let factor = crate::features::admin_totp::Factor::of(offered, keys.indexes);
     let digest = token.digest();
-    let found = turns.write(database, async move |connection| {
+    let found = database.write(async move |connection| {
         let admin = match crate::features::admin_sessions::fresh_session(connection, &digest)
             .await?
         {

@@ -90,7 +90,6 @@ async fn serve(
         cipher: std::sync::Arc::clone(&cipher),
         indexes: std::sync::Arc::clone(&indexes),
         hasher: std::sync::Arc::new(password::Hasher::new(admin_hasher_slots)),
-        turns: std::sync::Arc::new(scaffold::features::admin_sessions::Turns::new(&database)),
         trusted_proxies: std::sync::Arc::new(trusted_proxies),
         relying_party: std::sync::Arc::new(relying_party),
     };

@@ -38,8 +38,6 @@ const MIGRATION_SETTINGS: &str = "SET SESSION default_transaction_isolation = 's
 pub enum Lock {
     Migrations,
     Leader,
-    OutboxClaim,
-    AdminAuth,
 }
 
 impl Lock {
@@ -47,8 +45,6 @@ impl Lock {
         match self {
             Self::Migrations => 0x5343_4146_0000_0001,
             Self::Leader => 0x5343_4146_0000_0002,
-            Self::OutboxClaim => 0x5343_4146_0000_0003,
-            Self::AdminAuth => 0x5343_4146_0000_0004,
         }
     }
 }
@@ -67,8 +63,6 @@ mod sql {
         fn to_regclass(name: diesel::sql_types::Text) -> diesel::sql_types::Nullable<Regclass>;
 
         fn pg_advisory_lock(key: diesel::sql_types::BigInt) -> Void;
-
-        fn pg_advisory_unlock(key: diesel::sql_types::BigInt) -> diesel::sql_types::Bool;
     }
 }
 
@@ -98,52 +92,6 @@ async fn wait_for(connection: &mut crate::Connection, lock: Lock) -> Result<(), 
     let rows = selected.map_err(Error::Query)?;
     assert_eq!(rows, 1, "{lock:?}: a function of no table selects one row");
     Ok(())
-}
-
-pub struct Turns {
-    config: std::sync::Arc<tokio_postgres::Config>,
-    lock: Lock,
-    idle: Option<crate::Connection>,
-}
-
-impl Turns {
-    pub(crate) const fn new(config: std::sync::Arc<tokio_postgres::Config>, lock: Lock) -> Self {
-        Self { config, lock, idle: None }
-    }
-
-    pub async fn take(&mut self) -> Result<Turn<'_>, Error> {
-        let mut connection = match self.idle.take() {
-            Some(connection) => connection,
-            None => connect(&self.config).await?,
-        };
-        wait_for(&mut connection, self.lock).await?;
-        Ok(Turn { turns: self, connection: Some(connection) })
-    }
-}
-
-pub struct Turn<'turns> {
-    turns: &'turns mut Turns,
-    connection: Option<crate::Connection>,
-}
-
-impl Turn<'_> {
-    pub async fn release(mut self) -> Result<(), Error> {
-        let Some(mut connection) = self.connection.take() else {
-            unreachable!("a turn holds its session until it is released");
-        };
-        let lock = self.turns.lock;
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "a lock's statement, in no transaction, which reads whether it held the lock"
-        )]
-        let unlocked = diesel::select(sql::pg_advisory_unlock(lock.key()))
-            .get_result::<bool>(&mut connection)
-            .await;
-        let unlocked = unlocked.map_err(Error::Query)?;
-        assert!(unlocked, "{lock:?}: a turn's session holds its lock");
-        self.turns.idle = Some(connection);
-        Ok(())
-    }
 }
 
 #[derive(Debug)]

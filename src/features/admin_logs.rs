@@ -261,7 +261,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn two_pods_logging_at_once_never_conflict_and_take_no_turn() {
+    async fn two_pods_logging_at_once_never_conflict() {
         const ROUNDS: usize = 100;
         let setup = crate::features::admin_sessions::tests::setup().await;
         let token = setup.signed_in(setup.password.expose()).await.token;

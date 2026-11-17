@@ -78,9 +78,7 @@ async fn deactivate(
             pending.join(", ")
         ));
     }
-    let turns = scaffold::features::admin_sessions::Turns::new(database);
-    let outcome =
-        scaffold::features::admin_sessions::deactivate(database, &turns, indexes, email).await;
+    let outcome = scaffold::features::admin_sessions::deactivate(database, indexes, email).await;
     match outcome.map_err(|error| format!("admin deactivate: {error}"))? {
         scaffold::features::admin_sessions::DeactivateOutcome::Deactivated => {
             writeln!(out, "deactivated, and every session of the admin ended")

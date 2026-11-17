@@ -179,11 +179,6 @@ impl Database {
         lock::pending(&self.locks).await
     }
 
-    #[must_use]
-    pub fn turns(&self, lock: lock::Lock) -> lock::Turns {
-        lock::Turns::new(std::sync::Arc::clone(&self.locks), lock)
-    }
-
     pub async fn listen(
         &self,
         channel: listen::Channel,

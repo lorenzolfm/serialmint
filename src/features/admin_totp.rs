@@ -252,7 +252,6 @@ enum Enrolling {
 
 pub async fn enrol(
     database: &database::Database,
-    turns: &crate::features::admin_sessions::Turns,
     cipher: &(impl seal::Seal + seal::Open),
     token: &crate::features::admin_sessions::Token,
 ) -> Result<EnrolOutcome, crate::features::admin_sessions::Error> {
@@ -261,7 +260,7 @@ pub async fn enrol(
     let sealed: seal::Ciphertext<database::queries::admin_user_totps::SecretClass> =
         cipher.seal(secret.expose()).map_err(crate::features::admin_sessions::Error::Seal)?;
     let digest = token.digest();
-    let made = turns.write(database, async move |connection| {
+    let made = database.write(async move |connection| {
         let admin =
             match crate::features::admin_sessions::fresh_session(connection, &digest).await? {
                 Ok(admin) => admin,
@@ -353,7 +352,6 @@ async fn pending(
 
 pub async fn confirm(
     database: &database::Database,
-    turns: &crate::features::admin_sessions::Turns,
     hasher: &password::Hasher,
     cipher: &impl seal::Open,
     indexes: &blind_index::Indexes,
@@ -364,7 +362,7 @@ pub async fn confirm(
 ) -> Result<ConfirmOutcome, crate::features::admin_sessions::Error> {
     let slot = hasher.slot().map_err(crate::features::admin_sessions::Error::Busy)?;
     let digest = token.digest();
-    let read = turns.write(database, async move |connection| {
+    let read = database.write(async move |connection| {
         let admin =
             match crate::features::admin_sessions::fresh_session(connection, &digest).await? {
                 Ok(admin) => admin,
@@ -407,7 +405,7 @@ pub async fn confirm(
         )
     });
     let digest = token.digest();
-    let confirmed = turns.write(database, async move |connection| {
+    let confirmed = database.write(async move |connection| {
         let confirming = Confirming { found: &found, secret: &secret, code: &code, tags: &tags };
         record_confirmation(connection, &digest, confirming, client_address).await
     });
@@ -522,13 +520,11 @@ const fn totp_on(
 
 pub async fn remove(
     database: &database::Database,
-    turns: &crate::features::admin_sessions::Turns,
     keys: &crate::features::admin_step_up::Keys<'_, impl seal::Open>,
     token: &crate::features::admin_sessions::Token,
     credentials: crate::features::admin_step_up::Credentials,
 ) -> Result<RemoveOutcome, crate::features::admin_sessions::Error> {
-    let read =
-        crate::features::admin_step_up::read(database, turns, keys, token, credentials, totp_on);
+    let read = crate::features::admin_step_up::read(database, keys, token, credentials, totp_on);
     let (fresh, totp_id) = match read.await? {
         Ok(read) => read,
         Err(crate::features::admin_step_up::Stopped::Refused(refused)) => {
@@ -539,7 +535,7 @@ pub async fn remove(
         },
     };
     let digest = token.digest();
-    let removed = turns.write(database, async move |connection| {
+    let removed = database.write(async move |connection| {
         let fresh_admin =
             match crate::features::admin_step_up::fresh_admin(connection, &digest, &fresh).await? {
                 Ok(fresh_admin) => fresh_admin,
@@ -556,7 +552,7 @@ pub async fn remove(
         database::queries::admin_user_totps::remove(connection, totp_id).await?;
         Ok(RemoveOutcome::Removed)
     });
-    removed.await
+    Ok(removed.await?)
 }
 
 pub const EXPIRE_ROWS_MAX: std::num::NonZeroU16 = std::num::NonZeroU16::new(100).unwrap();
@@ -574,14 +570,13 @@ pub const EXPIRE_ENROLMENTS: crate::cron::Cron = crate::cron::Cron::new(
     },
 );
 
-pub async fn expire_enrolments(
-    database: &database::Database,
-) -> Result<usize, crate::features::admin_sessions::Error> {
-    let turns = crate::features::admin_sessions::Turns::new(database);
-    let expired = turns.write(database, async |connection| {
-        database::queries::admin_user_totps::expire_enrolments(connection, EXPIRE_ROWS_MAX).await
-    });
-    expired.await
+pub async fn expire_enrolments(database: &database::Database) -> Result<usize, database::Error> {
+    database
+        .write(async |connection| {
+            database::queries::admin_user_totps::expire_enrolments(connection, EXPIRE_ROWS_MAX)
+                .await
+        })
+        .await
 }
 
 #[cfg(test)]
@@ -632,9 +627,7 @@ pub(crate) mod tests {
         token: &crate::features::admin_sessions::Token,
     ) -> crate::features::admin_totp::EnrolOutcome {
         let cipher = seal::testing::cipher();
-        crate::features::admin_totp::enrol(&setup.database, &setup.turns, &cipher, token)
-            .await
-            .unwrap()
+        crate::features::admin_totp::enrol(&setup.database, &cipher, token).await.unwrap()
     }
 
     async fn enrolled(
@@ -658,7 +651,6 @@ pub(crate) mod tests {
     ) -> crate::features::admin_totp::ConfirmOutcome {
         crate::features::admin_totp::confirm(
             &setup.database,
-            &setup.turns,
             &setup.hasher,
             &seal::testing::cipher(),
             &blind_index::testing::indexes(),
@@ -689,15 +681,9 @@ pub(crate) mod tests {
             offered,
             client_address: crate::features::admin_sessions::tests::client_address(),
         };
-        crate::features::admin_totp::remove(
-            &setup.database,
-            &setup.turns,
-            &keys,
-            token,
-            credentials,
-        )
-        .await
-        .unwrap()
+        crate::features::admin_totp::remove(&setup.database, &keys, token, credentials)
+            .await
+            .unwrap()
     }
 
     pub(crate) async fn turned_on(
@@ -776,7 +762,6 @@ pub(crate) mod tests {
         setup.pass(std::time::Duration::from_secs(60));
         assert!(!signs_in(&setup, code_at(&secret, now + 1)).await);
         assert!(signs_in(&setup, code_at(&secret, now + 2)).await);
-        let other_pod = crate::features::admin_sessions::Turns::new(&setup.database);
         let (cipher, indexes) = (seal::testing::cipher(), blind_index::testing::indexes());
         let email = crate::features::admins::Email::try_from(
             crate::features::admin_sessions::tests::EMAIL.to_owned(),
@@ -784,7 +769,6 @@ pub(crate) mod tests {
         .unwrap();
         let again = crate::features::admin_sessions::sign_in(
             &setup.database,
-            &other_pod,
             &setup.hasher,
             &cipher,
             &indexes,

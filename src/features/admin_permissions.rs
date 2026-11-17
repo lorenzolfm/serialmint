@@ -122,7 +122,6 @@ enum CheckRead {
 
 pub async fn check(
     database: &database::Database,
-    turns: &crate::features::admin_sessions::Turns,
     token: &crate::features::admin_sessions::Token,
     permission: Permission,
 ) -> Result<Check, crate::features::admin_sessions::Error> {
@@ -146,7 +145,7 @@ pub async fn check(
         CheckRead::Answer(check) => Ok(check),
         CheckRead::Write => {
             let digest = token.digest();
-            let written = turns.write(database, async move |connection| {
+            let written = database.write(async move |connection| {
                 let Some((_, admin)) =
                     crate::features::admin_sessions::authenticated(connection, &digest).await?
                 else {
@@ -154,7 +153,7 @@ pub async fn check(
                 };
                 checked(connection, &admin, permission).await
             });
-            written.await
+            Ok(written.await?)
         },
     }
 }
@@ -196,7 +195,6 @@ async fn fresh_admin<'fresh>(
 
 async fn fresh(
     database: &database::Database,
-    turns: &crate::features::admin_sessions::Turns,
     keys: &crate::features::admin_step_up::Keys<'_, impl seal::Open>,
     token: &crate::features::admin_sessions::Token,
     credentials: crate::features::admin_step_up::Credentials,
@@ -205,8 +203,7 @@ async fn fresh(
     crate::features::admin_sessions::Error,
 > {
     let required = |_: Option<&_>| Ok::<(), std::convert::Infallible>(());
-    let read =
-        crate::features::admin_step_up::read(database, turns, keys, token, credentials, required);
+    let read = crate::features::admin_step_up::read(database, keys, token, credentials, required);
     Ok(match read.await? {
         Ok((fresh, ())) => Ok(fresh),
         Err(crate::features::admin_step_up::Stopped::Refused(refused)) => {
@@ -241,21 +238,19 @@ pub enum GrantOutcome {
 
 pub async fn grant(
     database: &database::Database,
-    turns: &crate::features::admin_sessions::Turns,
     keys: &crate::features::admin_step_up::Keys<'_, impl seal::Open>,
     token: &crate::features::admin_sessions::Token,
     credentials: crate::features::admin_step_up::Credentials,
     grant: Grant,
 ) -> Result<GrantOutcome, crate::features::admin_sessions::Error> {
-    let fresh = match fresh(database, turns, keys, token, credentials).await? {
+    let fresh = match fresh(database, keys, token, credentials).await? {
         Ok(fresh) => fresh,
         Err(refused) => return Ok(GrantOutcome::Refused(refused)),
     };
     let digest = token.digest();
-    let granted = turns.write(database, async move |connection| {
-        record_grant(connection, &digest, &fresh, grant).await
-    });
-    granted.await
+    let granted = database
+        .write(async move |connection| record_grant(connection, &digest, &fresh, grant).await);
+    Ok(granted.await?)
 }
 
 async fn record_grant(
@@ -321,21 +316,19 @@ pub enum RevokeOutcome {
 
 pub async fn revoke(
     database: &database::Database,
-    turns: &crate::features::admin_sessions::Turns,
     keys: &crate::features::admin_step_up::Keys<'_, impl seal::Open>,
     token: &crate::features::admin_sessions::Token,
     credentials: crate::features::admin_step_up::Credentials,
     revoke: Revoke,
 ) -> Result<RevokeOutcome, crate::features::admin_sessions::Error> {
-    let fresh = match fresh(database, turns, keys, token, credentials).await? {
+    let fresh = match fresh(database, keys, token, credentials).await? {
         Ok(fresh) => fresh,
         Err(refused) => return Ok(RevokeOutcome::Refused(refused)),
     };
     let digest = token.digest();
-    let revoked = turns.write(database, async move |connection| {
-        record_revoke(connection, &digest, &fresh, revoke).await
-    });
-    revoked.await
+    let revoked = database
+        .write(async move |connection| record_revoke(connection, &digest, &fresh, revoke).await);
+    Ok(revoked.await?)
 }
 
 async fn record_revoke(
@@ -595,7 +588,6 @@ mod tests {
         };
         let granted = crate::features::admin_permissions::grant(
             &setup.database,
-            &setup.turns,
             &keys,
             &by.token,
             credentials,
@@ -649,7 +641,6 @@ mod tests {
         };
         let revoked = crate::features::admin_permissions::revoke(
             &setup.database,
-            &setup.turns,
             &keys,
             &by.token,
             signed(password, nothing),
@@ -663,12 +654,8 @@ mod tests {
         token: &crate::features::admin_sessions::Token,
         name: &str,
     ) -> crate::features::admin_permissions::Check {
-        let checked = crate::features::admin_permissions::check(
-            &setup.database,
-            &setup.turns,
-            token,
-            permission(name),
-        );
+        let checked =
+            crate::features::admin_permissions::check(&setup.database, token, permission(name));
         checked.await.unwrap()
     }
 
@@ -799,12 +786,8 @@ mod tests {
         )
         .unwrap();
 
-        let deactivated = crate::features::admin_sessions::deactivate(
-            &setup.database,
-            &setup.turns,
-            &indexes,
-            &email,
-        );
+        let deactivated =
+            crate::features::admin_sessions::deactivate(&setup.database, &indexes, &email);
         assert!(matches!(
             deactivated.await.unwrap(),
             crate::features::admin_sessions::DeactivateOutcome::Deactivated
@@ -970,12 +953,8 @@ mod tests {
         assert_eq!(setup.attempts().await, more);
         let indexes = blind_index::testing::indexes();
         let email = crate::features::admins::Email::try_from(OTHER.to_owned()).unwrap();
-        let deactivated = crate::features::admin_sessions::deactivate(
-            &setup.database,
-            &setup.turns,
-            &indexes,
-            &email,
-        );
+        let deactivated =
+            crate::features::admin_sessions::deactivate(&setup.database, &indexes, &email);
         deactivated.await.unwrap();
         let to_deactivated =
             grant(&setup, &first, other.public_id, "RevokePermission", NEVER).await;
@@ -1082,7 +1061,6 @@ mod tests {
         };
         let revoked = crate::features::admin_permissions::revoke(
             &setup.database,
-            &setup.turns,
             &keys,
             &first.token,
             signed(new, code()),
@@ -1156,12 +1134,8 @@ mod tests {
         assert_eq!(listing, crate::features::admin_permissions::GrantOutcome::Granted);
         let indexes = blind_index::testing::indexes();
         let email = crate::features::admins::Email::try_from(THIRD.to_owned()).unwrap();
-        let deactivated = crate::features::admin_sessions::deactivate(
-            &setup.database,
-            &setup.turns,
-            &indexes,
-            &email,
-        );
+        let deactivated =
+            crate::features::admin_sessions::deactivate(&setup.database, &indexes, &email);
         deactivated.await.unwrap();
         let attempts = setup.attempts().await;
         let of_deactivated =

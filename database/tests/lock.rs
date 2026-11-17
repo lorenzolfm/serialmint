@@ -96,70 +96,10 @@ async fn each_lock_is_its_own() {
     let leader =
         tokio::time::timeout(WAIT_MAX, database.acquire(database::lock::Lock::Leader)).await;
     let leader = leader.unwrap().unwrap();
-    let claims =
-        tokio::time::timeout(WAIT_MAX, database.acquire(database::lock::Lock::OutboxClaim)).await;
-    let claims = claims.unwrap().unwrap();
-    assert_eq!(advisory(&observer).await.unwrap(), (3, 0));
+    assert_eq!(advisory(&observer).await.unwrap(), (2, 0));
 
-    drop((migrate, leader, claims));
+    drop((migrate, leader));
     until_advisory(&observer, (0, 0)).await.unwrap();
-}
-
-async fn holder(client: &tokio_postgres::Client) -> Result<i32, tokio_postgres::Error> {
-    let row = client
-        .query_one(
-            "SELECT pid FROM pg_locks
-             WHERE locktype = 'advisory' AND granted AND database = (
-               SELECT oid FROM pg_database WHERE datname = current_database()
-             )",
-            &[],
-        )
-        .await?;
-    row.try_get(0)
-}
-
-#[tokio::test]
-async fn a_turn_holds_the_lock_until_its_release_and_its_session_takes_the_next() {
-    let test_database = database::testing::test_database().await;
-    let database = locks(test_database.url()).unwrap();
-    let observer = connect(test_database.url()).await.unwrap();
-    let (mut first, mut second) = (
-        database.turns(database::lock::Lock::OutboxClaim),
-        database.turns(database::lock::Lock::OutboxClaim),
-    );
-
-    let turn = first.take().await.unwrap();
-    let session = holder(&observer).await.unwrap();
-    let waiting = tokio::time::timeout(PENDING_FOR, second.take()).await;
-    assert!(waiting.is_err(), "a turn is taken while another holds the lock");
-    turn.release().await.unwrap();
-    until_advisory(&observer, (0, 0)).await.unwrap();
-
-    let turn = tokio::time::timeout(WAIT_MAX, second.take()).await.unwrap().unwrap();
-    assert_ne!(holder(&observer).await.unwrap(), session);
-    turn.release().await.unwrap();
-    let again = first.take().await.unwrap();
-    assert_eq!(holder(&observer).await.unwrap(), session);
-    again.release().await.unwrap();
-}
-
-#[tokio::test]
-async fn a_turn_dropped_unreleased_lets_the_lock_go_with_its_session() {
-    let test_database = database::testing::test_database().await;
-    let database = locks(test_database.url()).unwrap();
-    let observer = connect(test_database.url()).await.unwrap();
-    let mut turns = database.turns(database::lock::Lock::OutboxClaim);
-
-    let turn = turns.take().await.unwrap();
-    let session = holder(&observer).await.unwrap();
-    drop(turn);
-    until_advisory(&observer, (0, 0)).await.unwrap();
-    let mut other = database.turns(database::lock::Lock::OutboxClaim);
-    tokio::time::timeout(WAIT_MAX, other.take()).await.unwrap().unwrap().release().await.unwrap();
-
-    let next = tokio::time::timeout(WAIT_MAX, turns.take()).await.unwrap().unwrap();
-    assert_ne!(holder(&observer).await.unwrap(), session);
-    next.release().await.unwrap();
 }
 
 #[tokio::test]

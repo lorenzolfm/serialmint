@@ -9,8 +9,6 @@ pub struct Context {
 
 pub type Error = Box<dyn std::error::Error + Send + Sync>;
 
-type ClaimError = Box<dyn std::error::Error + Send + Sync>;
-
 pub trait Message: serde::Serialize + serde::de::DeserializeOwned + Send + Sync + 'static {
     const ADDRESS: database::queries::outbox::Address;
 
@@ -454,7 +452,6 @@ pub async fn run(outbox: Outbox, context: Context, stop: stop::Stop) -> Result<(
         turn: std::sync::Arc::new(tokio::sync::Mutex::new(())),
     };
     let mut worker = Worker {
-        turns: context.database.turns(database::lock::Lock::OutboxClaim),
         outside_addresses: outbox.addresses_of(Kind::Outside),
         in_database_addresses: outbox.addresses_of(Kind::InDatabase),
         outbox,
@@ -473,7 +470,6 @@ struct Worker {
     in_database_addresses: Vec<database::queries::outbox::Address>,
     context: Context,
     writes: Writes,
-    turns: database::lock::Turns,
     listener: Option<database::listen::Listener>,
     listen_at: tokio::time::Instant,
 }
@@ -572,7 +568,7 @@ impl Worker {
         let (mut woken, mut ended) = (false, None);
         let passed = {
             let span = tracing::info_span!("outbox pass", outbox.claimed = tracing::field::Empty);
-            let pass = self.claim_and_deliver(stop).instrument(span);
+            let pass = self.claim_and_deliver().instrument(span);
             let finished_within = async {
                 stop.closed().await;
                 tokio::time::sleep(FINISHED_WITHIN).await;
@@ -599,12 +595,13 @@ impl Worker {
         Passed { again: passed.again || woken, due: passed.due }
     }
 
-    async fn claim_and_deliver(&mut self, stop: &stop::Stop) -> Passed {
-        let claimed = self.claim(stop).await;
+    async fn claim_and_deliver(&self) -> Passed {
+        let (outside, in_database) =
+            (self.outside_addresses.clone(), self.in_database_addresses.clone());
+        let claimed = self.writes.claim(outside, in_database).await;
         let answered = tokio::time::Instant::now();
         let (claim, began) = match claimed {
-            Ok(Some(claimed)) => claimed,
-            Ok(None) => return Passed { again: false, due: None },
+            Ok(claimed) => claimed,
             Err(error) => {
                 tracing::warn!(%error, "the outbox's claim failed");
                 return Passed { again: false, due: Some(retry_after(answered)) };
@@ -655,25 +652,6 @@ impl Worker {
         }
         assert!(deliveries.is_empty());
         Passed { again, due: first_due }
-    }
-
-    async fn claim(
-        &mut self,
-        stop: &stop::Stop,
-    ) -> Result<Option<(database::queries::outbox::Claim, tokio::time::Instant)>, ClaimError> {
-        let turn = tokio::select! {
-            biased;
-            () = stop.closed() => return Ok(None),
-            turn = tokio::time::timeout(WAIT_MAX, self.turns.take()) => turn,
-        };
-        let turn = turn.map_err(|_| "no turn to claim came in time")??;
-        let (outside, in_database) =
-            (self.outside_addresses.clone(), self.in_database_addresses.clone());
-        let claim = self.writes.claim(outside, in_database).await;
-        if let Err(error) = turn.release().await {
-            tracing::warn!(%error, "the outbox's turn to claim ended with its session");
-        }
-        Ok(Some(claim?))
     }
 }
 

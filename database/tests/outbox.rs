@@ -1261,33 +1261,30 @@ async fn the_dead_are_listed_in_order_a_hundred_at_a_time_with_their_last_error(
 
 const MESSAGES: usize = 200;
 const WORKERS: usize = 2;
+const CLAIM_ATTEMPTS_MAX: usize = MESSAGES + 1;
 
-async fn claim_in_turns(
+async fn claim_until_none_is_left(
     database: database::Database,
-    attempts: std::sync::Arc<std::sync::atomic::AtomicUsize>,
-) -> Result<(Vec<database::queries::outbox::Hold>, usize), Failed> {
-    let mut turns = database.turns(database::lock::Lock::OutboxClaim);
+) -> Result<Vec<database::queries::outbox::Hold>, Failed> {
     let mut held = Vec::new();
-    for claims in 1..=MESSAGES + 1 {
-        let turn = turns.take().await?;
-        let counted = std::sync::Arc::clone(&attempts);
-        let claim = database.write(async move |connection| {
-            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    for _ in 0..CLAIM_ATTEMPTS_MAX {
+        let claim = database.write(async |connection| {
             database::queries::outbox::claim(connection, &[ADDRESS], BATCH).await
         });
-        let claim = claim.await;
-        turn.release().await?;
-        let claim = claim?;
+        let claim = match claim.await {
+            Err(error) if error.is_serialization_failure() => continue,
+            claim => claim?,
+        };
         if claim.messages.is_empty() {
-            return Ok((held, claims));
+            return Ok(held);
         }
         held.extend(claim.messages.iter().map(database::queries::outbox::Claimed::hold));
     }
-    Err("more claims than messages".into())
+    Err(format!("no claim came back empty in {CLAIM_ATTEMPTS_MAX} attempts").into())
 }
 
 #[tokio::test]
-async fn claims_in_turns_take_disjoint_messages_and_never_fail_each_other() {
+async fn two_workers_claiming_at_once_take_disjoint_messages() {
     let setup = Setup::new().await.unwrap();
     let payload = database::queries::outbox::Payload::new(serde_json::json!({})).unwrap();
     let sent = setup.database.write(async |connection| {
@@ -1309,28 +1306,24 @@ async fn claims_in_turns_take_disjoint_messages_and_never_fail_each_other() {
     let sent: std::collections::BTreeSet<_> = sent.await.unwrap().into_iter().collect();
     assert_eq!(sent.len(), MESSAGES);
 
-    let attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let workers: Vec<_> = (0..WORKERS)
         .map(|_| {
             let database =
                 database_at(&setup.test_database, &setup.microseconds, std::num::NonZeroUsize::MIN)
                     .unwrap();
-            tokio::spawn(claim_in_turns(database, std::sync::Arc::clone(&attempts)))
+            tokio::spawn(claim_until_none_is_left(database))
         })
         .collect();
     let mut held = Vec::new();
-    let mut claims = 0;
     for worker in workers {
-        let (its_own, its_claims) = worker.await.unwrap().unwrap();
+        let its_own = worker.await.unwrap().unwrap();
         assert!(!its_own.is_empty(), "each worker claims some");
         held.extend(its_own);
-        claims += its_claims;
     }
 
     let taken: std::collections::BTreeSet<_> = held.iter().map(|hold| hold.id()).collect();
     assert_eq!(taken.len(), held.len(), "a message claimed twice");
     assert_eq!(taken, sent);
-    assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), claims, "a claim ran again");
     for hold in held {
         assert!(setup.finish(hold).await.unwrap());
     }

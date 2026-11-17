@@ -76,7 +76,6 @@ pub(crate) struct AdminState {
     pub(crate) cipher: std::sync::Arc<seal::Cipher>,
     pub(crate) indexes: std::sync::Arc<blind_index::Indexes>,
     pub(crate) hasher: std::sync::Arc<password::Hasher>,
-    pub(crate) turns: std::sync::Arc<scaffold::features::admin_sessions::Turns>,
     pub(crate) trusted_proxies: std::sync::Arc<scaffold::forwarded::TrustedProxies>,
     pub(crate) relying_party: std::sync::Arc<webauthn::RelyingParty>,
 }
@@ -88,11 +87,10 @@ impl Admin {
         &self,
         token: &scaffold::features::admin_sessions::Token,
     ) -> Result<scaffold::features::admin_sessions::FullSession, tonic::Status> {
-        let AdminState { database, turns, .. } = &self.0;
-        let authenticated =
-            scaffold::features::admin_sessions::authenticate(database, turns, token)
-                .await
-                .map_err(|error| session_status(&error))?;
+        let AdminState { database, .. } = &self.0;
+        let authenticated = scaffold::features::admin_sessions::authenticate(database, token)
+            .await
+            .map_err(|error| session_status(&error))?;
         match authenticated.ok_or_else(no_session)? {
             scaffold::features::admin_sessions::Authenticated::Full(session) => Ok(session),
             scaffold::features::admin_sessions::Authenticated::MustChangePassword => {
@@ -136,15 +134,6 @@ fn session_status(error: &scaffold::features::admin_sessions::Error) -> tonic::S
         },
         scaffold::features::admin_sessions::Error::Busy(_) => {
             tonic::Status::unavailable("every password check is in use: try again")
-        },
-        scaffold::features::admin_sessions::Error::NoTurn
-        | scaffold::features::admin_sessions::Error::QueueFull => {
-            tracing::warn!(%error, "an admin's request got no turn");
-            tonic::Status::unavailable("too many admin requests are waiting: try again")
-        },
-        scaffold::features::admin_sessions::Error::Turn(_) => {
-            tracing::error!(%error, "an admin's request failed");
-            tonic::Status::unavailable("the database is unavailable: try again")
         },
         scaffold::features::admin_sessions::Error::Hash(_)
         | scaffold::features::admin_sessions::Error::HashCancelled(_)
@@ -316,11 +305,10 @@ impl Admin {
         let Some(permission) = scaffold::features::admin_permissions::Permission::of(rpc) else {
             return Ok(());
         };
-        let AdminState { database, turns, .. } = &self.0;
-        let checked =
-            scaffold::features::admin_permissions::check(database, turns, token, permission)
-                .await
-                .map_err(|error| session_status(&error))?;
+        let AdminState { database, .. } = &self.0;
+        let checked = scaffold::features::admin_permissions::check(database, token, permission)
+            .await
+            .map_err(|error| session_status(&error))?;
         match checked {
             scaffold::features::admin_permissions::Check::Permitted => Ok(()),
             scaffold::features::admin_permissions::Check::Forbidden => {
@@ -591,7 +579,7 @@ impl Admin {
         &self,
         request: tonic::Request<crate::proto::admin::SignInRequest>,
     ) -> Result<tonic::Response<crate::proto::admin::SignInResponse>, tonic::Status> {
-        let AdminState { database, cipher, indexes, hasher, turns, trusted_proxies, .. } = &self.0;
+        let AdminState { database, cipher, indexes, hasher, trusted_proxies, .. } = &self.0;
         let client_address = client_address(&request, trusted_proxies)?;
         let crate::proto::admin::SignInRequest { email, password, second_factor } =
             request.into_inner();
@@ -610,7 +598,6 @@ impl Admin {
         let offered = offered(given)?;
         let outcome = scaffold::features::admin_sessions::sign_in(
             database,
-            turns,
             hasher,
             &**cipher,
             indexes,
@@ -640,8 +627,8 @@ impl Admin {
         &self,
         token: &scaffold::features::admin_sessions::Token,
     ) -> Result<tonic::Response<crate::proto::admin::SignOutResponse>, tonic::Status> {
-        let AdminState { database, turns, .. } = &self.0;
-        let signed_out = scaffold::features::admin_sessions::sign_out(database, turns, token)
+        let AdminState { database, .. } = &self.0;
+        let signed_out = scaffold::features::admin_sessions::sign_out(database, token)
             .await
             .map_err(|error| session_status(&error))?;
         if !signed_out {
@@ -655,7 +642,7 @@ impl Admin {
         token: &scaffold::features::admin_sessions::Token,
         request: tonic::Request<crate::proto::admin::ChangePasswordRequest>,
     ) -> Result<tonic::Response<crate::proto::admin::ChangePasswordResponse>, tonic::Status> {
-        let AdminState { database, cipher, indexes, hasher, turns, trusted_proxies, .. } = &self.0;
+        let AdminState { database, cipher, indexes, hasher, trusted_proxies, .. } = &self.0;
         let client_address = client_address(&request, trusted_proxies)?;
         let crate::proto::admin::ChangePasswordRequest {
             current_password,
@@ -677,7 +664,6 @@ impl Admin {
         let offered = offered(given)?;
         let outcome = scaffold::features::admin_sessions::change_password(
             database,
-            turns,
             hasher,
             &**cipher,
             indexes,
@@ -715,8 +701,8 @@ impl Admin {
         &self,
         token: &scaffold::features::admin_sessions::Token,
     ) -> Result<tonic::Response<crate::proto::admin::EnrolTotpResponse>, tonic::Status> {
-        let AdminState { database, cipher, turns, .. } = &self.0;
-        let outcome = scaffold::features::admin_totp::enrol(database, turns, &**cipher, token)
+        let AdminState { database, cipher, .. } = &self.0;
+        let outcome = scaffold::features::admin_totp::enrol(database, &**cipher, token)
             .await
             .map_err(|error| session_status(&error))?;
         match outcome {
@@ -740,7 +726,7 @@ impl Admin {
         token: &scaffold::features::admin_sessions::Token,
         request: tonic::Request<crate::proto::admin::ConfirmTotpRequest>,
     ) -> Result<tonic::Response<crate::proto::admin::ConfirmTotpResponse>, tonic::Status> {
-        let AdminState { database, cipher, indexes, hasher, turns, trusted_proxies, .. } = &self.0;
+        let AdminState { database, cipher, indexes, hasher, trusted_proxies, .. } = &self.0;
         let client_address = client_address(&request, trusted_proxies)?;
         let crate::proto::admin::ConfirmTotpRequest { password, totp_code: code } =
             request.into_inner();
@@ -748,7 +734,6 @@ impl Admin {
         let code = totp_code(code)?;
         let outcome = scaffold::features::admin_totp::confirm(
             database,
-            turns,
             hasher,
             &**cipher,
             indexes,
@@ -794,7 +779,7 @@ impl Admin {
         token: &scaffold::features::admin_sessions::Token,
         request: tonic::Request<crate::proto::admin::RemoveTotpRequest>,
     ) -> Result<tonic::Response<crate::proto::admin::RemoveTotpResponse>, tonic::Status> {
-        let AdminState { database, cipher, indexes, hasher, turns, trusted_proxies, .. } = &self.0;
+        let AdminState { database, cipher, indexes, hasher, trusted_proxies, .. } = &self.0;
         let client_address = client_address(&request, trusted_proxies)?;
         let crate::proto::admin::RemoveTotpRequest { password, second_factor } =
             request.into_inner();
@@ -812,10 +797,9 @@ impl Admin {
         let keys = scaffold::features::admin_step_up::Keys { hasher, cipher: &**cipher, indexes };
         let credentials =
             scaffold::features::admin_step_up::Credentials { password, offered, client_address };
-        let outcome =
-            scaffold::features::admin_totp::remove(database, turns, &keys, token, credentials)
-                .await
-                .map_err(|error| session_status(&error))?;
+        let outcome = scaffold::features::admin_totp::remove(database, &keys, token, credentials)
+            .await
+            .map_err(|error| session_status(&error))?;
         match outcome {
             scaffold::features::admin_totp::RemoveOutcome::Removed => {
                 Ok(tonic::Response::new(crate::proto::admin::RemoveTotpResponse {}))
@@ -834,7 +818,7 @@ impl Admin {
         token: &scaffold::features::admin_sessions::Token,
         request: tonic::Request<crate::proto::admin::GrantPermissionRequest>,
     ) -> Result<tonic::Response<crate::proto::admin::GrantPermissionResponse>, tonic::Status> {
-        let AdminState { database, cipher, indexes, hasher, turns, trusted_proxies, .. } = &self.0;
+        let AdminState { database, cipher, indexes, hasher, trusted_proxies, .. } = &self.0;
         let client_address = client_address(&request, trusted_proxies)?;
         let crate::proto::admin::GrantPermissionRequest {
             public_id,
@@ -864,7 +848,6 @@ impl Admin {
             scaffold::features::admin_permissions::Grant { admin: grantee, permission, expiry };
         let outcome = scaffold::features::admin_permissions::grant(
             database,
-            turns,
             &keys,
             token,
             credentials,
@@ -899,7 +882,7 @@ impl Admin {
         token: &scaffold::features::admin_sessions::Token,
         request: tonic::Request<crate::proto::admin::RevokePermissionRequest>,
     ) -> Result<tonic::Response<crate::proto::admin::RevokePermissionResponse>, tonic::Status> {
-        let AdminState { database, cipher, indexes, hasher, turns, trusted_proxies, .. } = &self.0;
+        let AdminState { database, cipher, indexes, hasher, trusted_proxies, .. } = &self.0;
         let client_address = client_address(&request, trusted_proxies)?;
         let crate::proto::admin::RevokePermissionRequest {
             public_id,
@@ -926,7 +909,6 @@ impl Admin {
         let revoke = scaffold::features::admin_permissions::Revoke { admin: grantee, permission };
         let outcome = scaffold::features::admin_permissions::revoke(
             database,
-            turns,
             &keys,
             token,
             credentials,
@@ -988,11 +970,10 @@ impl Admin {
         &self,
         token: &scaffold::features::admin_sessions::Token,
     ) -> Result<tonic::Response<crate::proto::admin::BeginAddPasskeyResponse>, tonic::Status> {
-        let AdminState { database, cipher, turns, relying_party, .. } = &self.0;
-        let outcome =
-            scaffold::features::admin_passkeys::begin_add(database, turns, &**cipher, token)
-                .await
-                .map_err(|error| session_status(&error))?;
+        let AdminState { database, cipher, relying_party, .. } = &self.0;
+        let outcome = scaffold::features::admin_passkeys::begin_add(database, &**cipher, token)
+            .await
+            .map_err(|error| session_status(&error))?;
         let begun = match outcome {
             scaffold::features::admin_passkeys::BeginOutcome::Begun(begun) => begun,
             scaffold::features::admin_passkeys::BeginOutcome::NoSession => {
@@ -1027,7 +1008,7 @@ impl Admin {
         token: &scaffold::features::admin_sessions::Token,
         request: tonic::Request<crate::proto::admin::FinishAddPasskeyRequest>,
     ) -> Result<tonic::Response<crate::proto::admin::FinishAddPasskeyResponse>, tonic::Status> {
-        let AdminState { database, cipher, indexes, hasher, turns, trusted_proxies, .. } = &self.0;
+        let AdminState { database, cipher, indexes, hasher, trusted_proxies, .. } = &self.0;
         let relying_party = &self.0.relying_party;
         let client_address = client_address(&request, trusted_proxies)?;
         let crate::proto::admin::FinishAddPasskeyRequest {
@@ -1063,7 +1044,6 @@ impl Admin {
         };
         let outcome = scaffold::features::admin_passkeys::finish_add(
             database,
-            turns,
             &keys,
             relying_party,
             token,
@@ -1104,8 +1084,8 @@ impl Admin {
         &self,
         token: &scaffold::features::admin_sessions::Token,
     ) -> Result<tonic::Response<crate::proto::admin::ListPasskeysResponse>, tonic::Status> {
-        let AdminState { database, turns, .. } = &self.0;
-        let outcome = scaffold::features::admin_passkeys::list(database, turns, token)
+        let AdminState { database, .. } = &self.0;
+        let outcome = scaffold::features::admin_passkeys::list(database, token)
             .await
             .map_err(|error| session_status(&error))?;
         let listed = match outcome {
@@ -1137,7 +1117,7 @@ impl Admin {
         token: &scaffold::features::admin_sessions::Token,
         request: tonic::Request<crate::proto::admin::RemovePasskeyRequest>,
     ) -> Result<tonic::Response<crate::proto::admin::RemovePasskeyResponse>, tonic::Status> {
-        let AdminState { database, cipher, indexes, hasher, turns, trusted_proxies, .. } = &self.0;
+        let AdminState { database, cipher, indexes, hasher, trusted_proxies, .. } = &self.0;
         let client_address = client_address(&request, trusted_proxies)?;
         let crate::proto::admin::RemovePasskeyRequest { credential_id, password, second_factor } =
             request.into_inner();
@@ -1159,7 +1139,6 @@ impl Admin {
             scaffold::features::admin_step_up::Credentials { password, offered, client_address };
         let outcome = scaffold::features::admin_passkeys::remove(
             database,
-            turns,
             &keys,
             token,
             credentials,

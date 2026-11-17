@@ -31,7 +31,6 @@ enum Beginning {
 
 pub async fn begin_add(
     database: &database::Database,
-    turns: &crate::features::admin_sessions::Turns,
     cipher: &impl seal::Open,
     token: &crate::features::admin_sessions::Token,
 ) -> Result<BeginOutcome, crate::features::admin_sessions::Error> {
@@ -39,7 +38,7 @@ pub async fn begin_add(
         .map_err(|error| crate::features::admin_sessions::Error::NoRandomness(error.0))?;
     let digest = token.digest();
     let begun = challenge.clone();
-    let made = turns.write(database, async move |connection| {
+    let made = database.write(async move |connection| {
         let admin =
             match crate::features::admin_sessions::fresh_session(connection, &digest).await? {
                 Ok(admin) => admin,
@@ -74,7 +73,6 @@ pub async fn begin_add(
 
 async fn read_fresh(
     database: &database::Database,
-    turns: &crate::features::admin_sessions::Turns,
     keys: &crate::features::admin_step_up::Keys<'_, impl seal::Open>,
     token: &crate::features::admin_sessions::Token,
     credentials: crate::features::admin_step_up::Credentials,
@@ -83,8 +81,7 @@ async fn read_fresh(
     crate::features::admin_sessions::Error,
 > {
     let required = |_: Option<&_>| Ok::<(), std::convert::Infallible>(());
-    let read =
-        crate::features::admin_step_up::read(database, turns, keys, token, credentials, required);
+    let read = crate::features::admin_step_up::read(database, keys, token, credentials, required);
     Ok(match read.await? {
         Ok((fresh, ())) => Ok(fresh),
         Err(crate::features::admin_step_up::Stopped::Refused(refused)) => Err(refused),
@@ -113,7 +110,6 @@ pub enum AddOutcome {
 
 pub async fn finish_add(
     database: &database::Database,
-    turns: &crate::features::admin_sessions::Turns,
     keys: &crate::features::admin_step_up::Keys<'_, impl seal::Open>,
     relying_party: &webauthn::RelyingParty,
     token: &crate::features::admin_sessions::Token,
@@ -129,16 +125,16 @@ pub async fn finish_add(
         Ok(credential) => credential,
         Err(refused) => return Ok(AddOutcome::Registration(refused)),
     };
-    let fresh = match read_fresh(database, turns, keys, token, credentials).await? {
+    let fresh = match read_fresh(database, keys, token, credentials).await? {
         Ok(fresh) => fresh,
         Err(refused) => return Ok(AddOutcome::Refused(refused)),
     };
     let digest = token.digest();
-    let added = turns.write(database, async move |connection| {
+    let added = database.write(async move |connection| {
         let registered = Registered { challenge: &challenge, name: &name, credential: &credential };
         record_add(connection, &digest, &fresh, registered).await
     });
-    added.await
+    Ok(added.await?)
 }
 
 struct Registered<'registered> {
@@ -216,11 +212,10 @@ pub enum ListOutcome {
 
 pub async fn list(
     database: &database::Database,
-    turns: &crate::features::admin_sessions::Turns,
     token: &crate::features::admin_sessions::Token,
 ) -> Result<ListOutcome, crate::features::admin_sessions::Error> {
     let digest = token.digest();
-    let listed = turns.write(database, async move |connection| {
+    let listed = database.write(async move |connection| {
         let admin =
             match crate::features::admin_sessions::fresh_session(connection, &digest).await? {
                 Ok(admin) => admin,
@@ -246,7 +241,7 @@ pub async fn list(
             .collect();
         Ok(ListOutcome::Listed(listed))
     });
-    listed.await
+    Ok(listed.await?)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -258,21 +253,20 @@ pub enum RemoveOutcome {
 
 pub async fn remove(
     database: &database::Database,
-    turns: &crate::features::admin_sessions::Turns,
     keys: &crate::features::admin_step_up::Keys<'_, impl seal::Open>,
     token: &crate::features::admin_sessions::Token,
     credentials: crate::features::admin_step_up::Credentials,
     credential_id: webauthn::CredentialId,
 ) -> Result<RemoveOutcome, crate::features::admin_sessions::Error> {
-    let fresh = match read_fresh(database, turns, keys, token, credentials).await? {
+    let fresh = match read_fresh(database, keys, token, credentials).await? {
         Ok(fresh) => fresh,
         Err(refused) => return Ok(RemoveOutcome::Refused(refused)),
     };
     let digest = token.digest();
-    let removed = turns.write(database, async move |connection| {
+    let removed = database.write(async move |connection| {
         record_remove(connection, &digest, &fresh, &credential_id).await
     });
-    removed.await
+    Ok(removed.await?)
 }
 
 async fn record_remove(
@@ -321,14 +315,12 @@ pub const EXPIRE_CHALLENGES: crate::cron::Cron = crate::cron::Cron::new(
     },
 );
 
-pub async fn expire_challenges(
-    database: &database::Database,
-) -> Result<usize, crate::features::admin_sessions::Error> {
-    let turns = crate::features::admin_sessions::Turns::new(database);
-    let expired = turns.write(database, async |connection| {
-        database::queries::admin_passkey_challenges::expire(connection, EXPIRE_ROWS_MAX).await
-    });
-    expired.await
+pub async fn expire_challenges(database: &database::Database) -> Result<usize, database::Error> {
+    database
+        .write(async |connection| {
+            database::queries::admin_passkey_challenges::expire(connection, EXPIRE_ROWS_MAX).await
+        })
+        .await
 }
 
 #[cfg(test)]
@@ -366,12 +358,7 @@ mod tests {
         token: &crate::features::admin_sessions::Token,
     ) -> crate::features::admin_passkeys::BeginOutcome {
         let cipher = seal::testing::cipher();
-        let begun = crate::features::admin_passkeys::begin_add(
-            &setup.database,
-            &setup.turns,
-            &cipher,
-            token,
-        );
+        let begun = crate::features::admin_passkeys::begin_add(&setup.database, &cipher, token);
         begun.await.unwrap()
     }
 
@@ -418,7 +405,6 @@ mod tests {
         let relying_party = relying_party();
         let finished = crate::features::admin_passkeys::finish_add(
             &setup.database,
-            &setup.turns,
             &keys,
             &relying_party,
             token,
@@ -442,7 +428,7 @@ mod tests {
         setup: &crate::features::admin_sessions::tests::Setup,
         token: &crate::features::admin_sessions::Token,
     ) -> Vec<String> {
-        let listed = crate::features::admin_passkeys::list(&setup.database, &setup.turns, token);
+        let listed = crate::features::admin_passkeys::list(&setup.database, token);
         let crate::features::admin_passkeys::ListOutcome::Listed(listed) = listed.await.unwrap()
         else {
             panic!("not listed");
@@ -455,7 +441,7 @@ mod tests {
         token: &crate::features::admin_sessions::Token,
         text: &str,
     ) -> webauthn::CredentialId {
-        let listed = crate::features::admin_passkeys::list(&setup.database, &setup.turns, token);
+        let listed = crate::features::admin_passkeys::list(&setup.database, token);
         let crate::features::admin_passkeys::ListOutcome::Listed(listed) = listed.await.unwrap()
         else {
             panic!("not listed");
@@ -478,7 +464,6 @@ mod tests {
         };
         let removed = crate::features::admin_passkeys::remove(
             &setup.database,
-            &setup.turns,
             &keys,
             token,
             credentials,
@@ -794,7 +779,7 @@ mod tests {
         let token = setup.signed_in(setup.password.expose()).await.token;
 
         let begun = begin(&setup, &token).await;
-        let listed = crate::features::admin_passkeys::list(&setup.database, &setup.turns, &token);
+        let listed = crate::features::admin_passkeys::list(&setup.database, &token);
 
         assert!(matches!(begun, crate::features::admin_passkeys::BeginOutcome::MustChangePassword));
         assert_eq!(
