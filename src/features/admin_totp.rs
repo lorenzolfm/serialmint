@@ -263,8 +263,8 @@ pub async fn enrol(
     let made = database.write(async move |connection| {
         let admin =
             match crate::features::admin_sessions::fresh_session(connection, &digest).await? {
-                Ok(admin) => admin,
-                Err(refused) => return Ok(Enrolling::Refused(refused)),
+                std::ops::ControlFlow::Continue(admin) => admin,
+                std::ops::ControlFlow::Break(refused) => return Ok(Enrolling::Refused(refused)),
             };
         let on = database::queries::admin_user_totps::find_on(connection, Some(admin.id)).await?;
         if on.is_some() {
@@ -297,6 +297,10 @@ pub struct Confirmed {
 
 pub enum ConfirmOutcome {
     Confirmed(Confirmed),
+    Unconfirmed(Unconfirmed),
+}
+
+pub enum Unconfirmed {
     NoSession,
     MustChangePassword,
     NoEnrolment,
@@ -306,11 +310,11 @@ pub enum ConfirmOutcome {
     ChangedMeanwhile,
 }
 
-const fn confirm_refused(refused: crate::features::admin_sessions::FreshRefused) -> ConfirmOutcome {
+const fn confirm_refused(refused: crate::features::admin_sessions::FreshRefused) -> Unconfirmed {
     match refused {
-        crate::features::admin_sessions::FreshRefused::NoSession => ConfirmOutcome::NoSession,
+        crate::features::admin_sessions::FreshRefused::NoSession => Unconfirmed::NoSession,
         crate::features::admin_sessions::FreshRefused::MustChangePassword => {
-            ConfirmOutcome::MustChangePassword
+            Unconfirmed::MustChangePassword
         },
     }
 }
@@ -321,33 +325,25 @@ struct ConfirmFound {
     enrolment: database::queries::admin_user_totps::Enrolment,
 }
 
-enum ConfirmRead {
-    Found(ConfirmFound),
-    Answer(ConfirmOutcome),
-}
-
-enum Confirmation {
-    Done,
-    Answer(ConfirmOutcome),
-}
-
 async fn pending(
     connection: &mut database::WriteConnection<'_>,
     admin: &database::queries::admin_users::ActiveAdmin,
-) -> Result<Result<database::queries::admin_user_totps::Enrolment, ConfirmOutcome>, database::Error>
-{
+) -> Result<
+    std::ops::ControlFlow<Unconfirmed, database::queries::admin_user_totps::Enrolment>,
+    database::Error,
+> {
     let Some(enrolment) =
         database::queries::admin_user_totps::pending_enrolment(connection, admin.id).await?
     else {
-        return Ok(Err(ConfirmOutcome::NoEnrolment));
+        return Ok(std::ops::ControlFlow::Break(Unconfirmed::NoEnrolment));
     };
     if enrolment.expired(connection.now()) {
         let expired = database::queries::admin_user_totps::EnrolmentEnd::Expired;
         database::queries::admin_user_totps::end_enrolment(connection, enrolment.id, expired)
             .await?;
-        return Ok(Err(ConfirmOutcome::Expired));
+        return Ok(std::ops::ControlFlow::Break(Unconfirmed::Expired));
     }
-    Ok(Ok(enrolment))
+    Ok(std::ops::ControlFlow::Continue(enrolment))
 }
 
 pub async fn confirm(
@@ -365,23 +361,29 @@ pub async fn confirm(
     let read = database.write(async move |connection| {
         let admin =
             match crate::features::admin_sessions::fresh_session(connection, &digest).await? {
-                Ok(admin) => admin,
-                Err(refused) => return Ok(ConfirmRead::Answer(confirm_refused(refused))),
+                std::ops::ControlFlow::Continue(admin) => admin,
+                std::ops::ControlFlow::Break(refused) => {
+                    return Ok(std::ops::ControlFlow::Break(confirm_refused(refused)));
+                },
             };
         let enrolment = match pending(connection, &admin).await? {
-            Ok(enrolment) => enrolment,
-            Err(answer) => return Ok(ConfirmRead::Answer(answer)),
+            std::ops::ControlFlow::Continue(enrolment) => enrolment,
+            std::ops::ControlFlow::Break(unconfirmed) => {
+                return Ok(std::ops::ControlFlow::Break(unconfirmed));
+            },
         };
         let may_sign_in = crate::features::admin_sessions::may_sign_in(connection, &admin).await?;
         let hash = admin.password.hash.as_str().to_owned();
-        Ok(ConfirmRead::Found(ConfirmFound { hash, may_sign_in, enrolment }))
+        Ok(std::ops::ControlFlow::Continue(ConfirmFound { hash, may_sign_in, enrolment }))
     });
     let found = match read.await? {
-        ConfirmRead::Found(found) => found,
-        ConfirmRead::Answer(answer) => return Ok(answer),
+        std::ops::ControlFlow::Continue(found) => found,
+        std::ops::ControlFlow::Break(unconfirmed) => {
+            return Ok(ConfirmOutcome::Unconfirmed(unconfirmed));
+        },
     };
     if !found.may_sign_in {
-        return Ok(ConfirmOutcome::LockedOut);
+        return Ok(ConfirmOutcome::Unconfirmed(Unconfirmed::LockedOut));
     }
     let (found, verified) =
         crate::features::admin_sessions::verify(slot, password, found, |found| &found.hash).await?;
@@ -409,8 +411,8 @@ pub async fn confirm(
         let confirming = Confirming { found: &found, secret: &secret, code: &code, tags: &tags };
         record_confirmation(connection, &digest, confirming, client_address).await
     });
-    if let Confirmation::Answer(answer) = confirmed.await? {
-        return Ok(answer);
+    if let std::ops::ControlFlow::Break(unconfirmed) = confirmed.await? {
+        return Ok(ConfirmOutcome::Unconfirmed(unconfirmed));
     }
     let recovery_codes = Box::new(codes.each_ref().map(totp::RecoveryCode::to_text));
     Ok(ConfirmOutcome::Confirmed(Confirmed { recovery_codes }))
@@ -434,19 +436,27 @@ async fn record_confirmation(
     digest: &database::queries::admin_sessions::TokenDigest,
     confirming: Confirming<'_>,
     client_address: database::queries::admin_user_auth_attempts::ClientAddress,
-) -> Result<Confirmation, database::Error> {
+) -> Result<std::ops::ControlFlow<Unconfirmed>, database::Error> {
     let Confirming { found, secret, code, tags } = confirming;
     let admin = match crate::features::admin_sessions::fresh_session(connection, digest).await? {
-        Ok(admin) => admin,
-        Err(refused) => return Ok(Confirmation::Answer(confirm_refused(refused))),
+        std::ops::ControlFlow::Continue(admin) => admin,
+        std::ops::ControlFlow::Break(refused) => {
+            return Ok(std::ops::ControlFlow::Break(confirm_refused(refused)));
+        },
     };
     if admin.password.hash.as_str() != found.hash {
-        return Ok(Confirmation::Answer(ConfirmOutcome::ChangedMeanwhile));
+        return Ok(std::ops::ControlFlow::Break(Unconfirmed::ChangedMeanwhile));
     }
     let enrolment = match pending(connection, &admin).await? {
-        Ok(enrolment) if enrolment.id == found.enrolment.id => enrolment,
-        Ok(_) => return Ok(Confirmation::Answer(ConfirmOutcome::ChangedMeanwhile)),
-        Err(answer) => return Ok(Confirmation::Answer(answer)),
+        std::ops::ControlFlow::Continue(enrolment) if enrolment.id == found.enrolment.id => {
+            enrolment
+        },
+        std::ops::ControlFlow::Continue(_) => {
+            return Ok(std::ops::ControlFlow::Break(Unconfirmed::ChangedMeanwhile));
+        },
+        std::ops::ControlFlow::Break(unconfirmed) => {
+            return Ok(std::ops::ControlFlow::Break(unconfirmed));
+        },
     };
     let (password, matched) = match secret {
         EnrolmentSecret::Opened(secret) => (
@@ -473,14 +483,14 @@ async fn record_confirmation(
                 connection, admin.id, &enrolment, step, tags,
             )
             .await?;
-            Ok(Confirmation::Done)
+            Ok(std::ops::ControlFlow::Continue(()))
         },
         database::queries::admin_user_auth_attempts::Confirmation::LockedOut => {
-            Ok(Confirmation::Answer(ConfirmOutcome::LockedOut))
+            Ok(std::ops::ControlFlow::Break(Unconfirmed::LockedOut))
         },
         database::queries::admin_user_auth_attempts::Confirmation::WrongPassword
         | database::queries::admin_user_auth_attempts::Confirmation::WrongCode => {
-            Ok(Confirmation::Answer(ConfirmOutcome::Refused))
+            Ok(std::ops::ControlFlow::Break(Unconfirmed::Refused))
         },
     }
 }
@@ -526,11 +536,11 @@ pub async fn remove(
 ) -> Result<RemoveOutcome, crate::features::admin_sessions::Error> {
     let read = crate::features::admin_step_up::read(database, keys, token, proof, totp_on);
     let (fresh, totp_id) = match read.await? {
-        Ok(read) => read,
-        Err(crate::features::admin_step_up::Stopped::Refused(refused)) => {
+        std::ops::ControlFlow::Continue(read) => read,
+        std::ops::ControlFlow::Break(crate::features::admin_step_up::Stopped::Refused(refused)) => {
             return Ok(RemoveOutcome::Refused(refused));
         },
-        Err(crate::features::admin_step_up::Stopped::Unmet(TotpOff)) => {
+        std::ops::ControlFlow::Break(crate::features::admin_step_up::Stopped::Unmet(TotpOff)) => {
             return Ok(RemoveOutcome::TotpOff);
         },
     };
@@ -538,15 +548,17 @@ pub async fn remove(
     let removed = database.write(async move |connection| {
         let fresh_admin =
             match crate::features::admin_step_up::fresh_admin(connection, &digest, &fresh).await? {
-                Ok(fresh_admin) => fresh_admin,
-                Err(refused) => return Ok(RemoveOutcome::Refused(refused)),
+                std::ops::ControlFlow::Continue(fresh_admin) => fresh_admin,
+                std::ops::ControlFlow::Break(refused) => {
+                    return Ok(RemoveOutcome::Refused(refused));
+                },
             };
         let step_up = database::queries::admin_user_auth_attempts::StepUp::RemoveTotp;
         let judged = crate::features::admin_step_up::judge(connection, &fresh_admin, step_up);
         let judged = judged.await?;
         let passed = match judged {
-            Ok(passed) => passed,
-            Err(refused) => return Ok(RemoveOutcome::Refused(refused)),
+            std::ops::ControlFlow::Continue(passed) => passed,
+            std::ops::ControlFlow::Break(refused) => return Ok(RemoveOutcome::Refused(refused)),
         };
         crate::features::admin_step_up::record_passed(connection, passed).await?;
         database::queries::admin_user_totps::remove(connection, totp_id).await?;
@@ -887,7 +899,12 @@ pub(crate) mod tests {
             crate::features::admin_sessions::tests::NEW,
             totp::testing::code(&first, now_step(&setup)),
         );
-        assert!(matches!(refused.await, crate::features::admin_totp::ConfirmOutcome::Refused));
+        assert!(matches!(
+            refused.await,
+            crate::features::admin_totp::ConfirmOutcome::Unconfirmed(
+                crate::features::admin_totp::Unconfirmed::Refused
+            )
+        ));
         assert_eq!(
             last_attempt(&setup).await,
             "confirm_totp password_and_totp wrong_second_factor"
@@ -921,7 +938,12 @@ pub(crate) mod tests {
         let code = totp::testing::code(&secret, now_step(&setup));
         let refused =
             confirm(&setup, &token, crate::features::admin_sessions::tests::NEW, code).await;
-        assert!(matches!(refused, crate::features::admin_totp::ConfirmOutcome::NoEnrolment));
+        assert!(matches!(
+            refused,
+            crate::features::admin_totp::ConfirmOutcome::Unconfirmed(
+                crate::features::admin_totp::Unconfirmed::NoEnrolment
+            )
+        ));
     }
 
     #[tokio::test]
@@ -939,7 +961,12 @@ pub(crate) mod tests {
             totp::testing::code(&secret, now_step(&setup)),
         );
 
-        assert!(matches!(refused.await, crate::features::admin_totp::ConfirmOutcome::Expired));
+        assert!(matches!(
+            refused.await,
+            crate::features::admin_totp::ConfirmOutcome::Unconfirmed(
+                crate::features::admin_totp::Unconfirmed::Expired
+            )
+        ));
         let row = "SELECT concat_ws(' ', ended_by, secret IS NULL) FROM admin_user_totp_enrolments";
         let row: String = setup.client.query_one(row, &[]).await.unwrap().get(0);
         assert_eq!(row, "expired t");
@@ -974,7 +1001,12 @@ pub(crate) mod tests {
         let code = totp::testing::code(&secret, now_step(&setup));
         let refused =
             confirm(&setup, &token, crate::features::admin_sessions::tests::NEW, code).await;
-        assert!(matches!(refused, crate::features::admin_totp::ConfirmOutcome::NoEnrolment));
+        assert!(matches!(
+            refused,
+            crate::features::admin_totp::ConfirmOutcome::Unconfirmed(
+                crate::features::admin_totp::Unconfirmed::NoEnrolment
+            )
+        ));
     }
 
     #[tokio::test]
@@ -985,12 +1017,22 @@ pub(crate) mod tests {
         let code = || totp::testing::code(&secret, now_step(&setup));
         for _ in 0..2 {
             let refused = confirm(&setup, &token, "not the password", code()).await;
-            assert!(matches!(refused, crate::features::admin_totp::ConfirmOutcome::Refused));
+            assert!(matches!(
+                refused,
+                crate::features::admin_totp::ConfirmOutcome::Unconfirmed(
+                    crate::features::admin_totp::Unconfirmed::Refused
+                )
+            ));
         }
         let wrong = totp::testing::code(&secret, totp::Step::new(now_step(&setup).get() - 2));
         let refused =
             confirm(&setup, &token, crate::features::admin_sessions::tests::NEW, wrong).await;
-        assert!(matches!(refused, crate::features::admin_totp::ConfirmOutcome::Refused));
+        assert!(matches!(
+            refused,
+            crate::features::admin_totp::ConfirmOutcome::Unconfirmed(
+                crate::features::admin_totp::Unconfirmed::Refused
+            )
+        ));
         for _ in 0..2 {
             setup
                 .sign_in_with(
@@ -1005,7 +1047,12 @@ pub(crate) mod tests {
         let locked =
             confirm(&setup, &token, crate::features::admin_sessions::tests::NEW, code()).await;
 
-        assert!(matches!(locked, crate::features::admin_totp::ConfirmOutcome::LockedOut));
+        assert!(matches!(
+            locked,
+            crate::features::admin_totp::ConfirmOutcome::Unconfirmed(
+                crate::features::admin_totp::Unconfirmed::LockedOut
+            )
+        ));
         let attempts = attempts(&setup).await;
         assert_eq!(
             attempts[attempts.len() - 5..],
@@ -1166,7 +1213,9 @@ pub(crate) mod tests {
         ));
         assert!(matches!(
             confirm(&setup, &issued, setup.password.expose(), code()).await,
-            crate::features::admin_totp::ConfirmOutcome::MustChangePassword
+            crate::features::admin_totp::ConfirmOutcome::Unconfirmed(
+                crate::features::admin_totp::Unconfirmed::MustChangePassword
+            )
         ));
         assert!(matches!(
             remove(&setup, &issued, setup.password.expose(), NOTHING()).await,
@@ -1180,7 +1229,9 @@ pub(crate) mod tests {
         ));
         assert!(matches!(
             confirm(&setup, &none, crate::features::admin_sessions::tests::NEW, code()).await,
-            crate::features::admin_totp::ConfirmOutcome::NoSession
+            crate::features::admin_totp::ConfirmOutcome::Unconfirmed(
+                crate::features::admin_totp::Unconfirmed::NoSession
+            )
         ));
         assert!(matches!(
             remove(&setup, &none, crate::features::admin_sessions::tests::NEW, NOTHING()).await,
@@ -1243,8 +1294,8 @@ pub(crate) mod tests {
 
         assert!(matches!(
             recorded.await.unwrap(),
-            crate::features::admin_totp::Confirmation::Answer(
-                crate::features::admin_totp::ConfirmOutcome::ChangedMeanwhile
+            std::ops::ControlFlow::Break(
+                crate::features::admin_totp::Unconfirmed::ChangedMeanwhile
             )
         ));
         assert_eq!(attempts(&setup).await, before);

@@ -6,7 +6,7 @@ pub(crate) async fn lead(
     draining: stop::Draining,
     stop: stop::Stop,
 ) -> Result<(), stop::Error> {
-    let Some(mut held) = wait(&database, &draining).await else {
+    let std::ops::ControlFlow::Continue(mut held) = wait(&database, &draining).await else {
         stop.closed().await;
         return Ok(());
     };
@@ -48,15 +48,15 @@ pub(crate) async fn lead(
 async fn wait(
     database: &database::Database,
     draining: &stop::Draining,
-) -> Option<database::lock::Held> {
+) -> std::ops::ControlFlow<(), database::lock::Held> {
     loop {
         let acquired = tokio::select! {
             biased;
-            () = draining.begun() => return None,
+            () = draining.begun() => return std::ops::ControlFlow::Break(()),
             acquired = database.acquire(database::lock::Lock::Leader) => acquired,
         };
         match acquired {
-            Ok(held) => return Some(held),
+            Ok(held) => return std::ops::ControlFlow::Continue(held),
             Err(error) => {
                 let retry_seconds = RETRY_AFTER.as_secs();
                 tracing::warn!(%error, retry_seconds, "no wait for the leader's lock");
@@ -64,7 +64,7 @@ async fn wait(
         }
         tokio::select! {
             biased;
-            () = draining.begun() => return None,
+            () = draining.begun() => return std::ops::ControlFlow::Break(()),
             () = tokio::time::sleep(RETRY_AFTER) => {},
         }
     }

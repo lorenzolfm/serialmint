@@ -165,7 +165,7 @@ pub async fn create(
             database::queries::admin_users::exists_by_email_blind_index(connection, &tag).await?;
 
         if taken {
-            return Ok(None);
+            return Ok(std::ops::ControlFlow::Break(()));
         }
 
         let created =
@@ -181,9 +181,9 @@ pub async fn create(
             granted.await?;
         }
 
-        Ok(Some((created, may_grant)))
+        Ok(std::ops::ControlFlow::Continue((created, may_grant)))
     });
-    let Some((created, may_grant)) = outcome.await? else {
+    let std::ops::ControlFlow::Continue((created, may_grant)) = outcome.await? else {
         return Ok(CreateOutcome::EmailTaken);
     };
     let database::queries::admin_users::Created { id: _, public_id, created_at } = created;

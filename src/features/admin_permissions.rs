@@ -179,11 +179,16 @@ async fn fresh_admin<'fresh>(
     digest: &database::queries::admin_sessions::TokenDigest,
     fresh: &'fresh crate::features::admin_step_up::Fresh,
     permission: Permission,
-) -> Result<Result<crate::features::admin_step_up::Rechecked<'fresh>, Refused>, database::Error> {
+) -> Result<
+    std::ops::ControlFlow<Refused, crate::features::admin_step_up::Rechecked<'fresh>>,
+    database::Error,
+> {
     let fresh_admin =
         match crate::features::admin_step_up::fresh_admin(connection, digest, fresh).await? {
-            Ok(fresh_admin) => fresh_admin,
-            Err(refused) => return Ok(Err(Refused::StepUp(refused))),
+            std::ops::ControlFlow::Continue(fresh_admin) => fresh_admin,
+            std::ops::ControlFlow::Break(refused) => {
+                return Ok(std::ops::ControlFlow::Break(Refused::StepUp(refused)));
+            },
         };
     let live = database::queries::admin_user_permissions::live(
         connection,
@@ -191,9 +196,9 @@ async fn fresh_admin<'fresh>(
         permission.method(),
     );
     if live.await?.is_none() {
-        return Ok(Err(Refused::Forbidden));
+        return Ok(std::ops::ControlFlow::Break(Refused::Forbidden));
     }
-    Ok(Ok(fresh_admin))
+    Ok(std::ops::ControlFlow::Continue(fresh_admin))
 }
 
 async fn fresh(
@@ -202,18 +207,15 @@ async fn fresh(
     token: &crate::features::admin_sessions::Token,
     proof: crate::features::admin_step_up::Proof,
 ) -> Result<
-    Result<crate::features::admin_step_up::Fresh, Refused>,
+    std::ops::ControlFlow<Refused, crate::features::admin_step_up::Fresh>,
     crate::features::admin_sessions::Error,
 > {
     let required = |_: Option<&_>| Ok::<(), std::convert::Infallible>(());
     let read = crate::features::admin_step_up::read(database, keys, token, proof, required);
-    Ok(match read.await? {
-        Ok((fresh, ())) => Ok(fresh),
-        Err(crate::features::admin_step_up::Stopped::Refused(refused)) => {
-            Err(Refused::StepUp(refused))
-        },
-        Err(crate::features::admin_step_up::Stopped::Unmet(never)) => match never {},
-    })
+    Ok(read.await?.map_continue(|(fresh, ())| fresh).map_break(|stopped| match stopped {
+        crate::features::admin_step_up::Stopped::Refused(refused) => Refused::StepUp(refused),
+        crate::features::admin_step_up::Stopped::Unmet(never) => match never {},
+    }))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -247,8 +249,8 @@ pub async fn grant(
     grant: Grant,
 ) -> Result<GrantOutcome, crate::features::admin_sessions::Error> {
     let fresh = match fresh(database, keys, token, proof).await? {
-        Ok(fresh) => fresh,
-        Err(refused) => return Ok(GrantOutcome::Refused(refused)),
+        std::ops::ControlFlow::Continue(fresh) => fresh,
+        std::ops::ControlFlow::Break(refused) => return Ok(GrantOutcome::Refused(refused)),
     };
     let digest = token.digest();
     let granted = database
@@ -264,14 +266,16 @@ async fn record_grant(
 ) -> Result<GrantOutcome, database::Error> {
     let Grant { admin, permission, expiry } = grant;
     let granting = match fresh_admin(connection, digest, fresh, Permission::GRANT).await? {
-        Ok(granting) => granting,
-        Err(refused) => return Ok(GrantOutcome::Refused(refused)),
+        std::ops::ControlFlow::Continue(granting) => granting,
+        std::ops::ControlFlow::Break(refused) => return Ok(GrantOutcome::Refused(refused)),
     };
     let step_up = database::queries::admin_user_auth_attempts::StepUp::GrantPermission;
     let judged = crate::features::admin_step_up::judge(connection, &granting, step_up);
     let passed = match judged.await? {
-        Ok(passed) => passed,
-        Err(refused) => return Ok(GrantOutcome::Refused(Refused::StepUp(refused))),
+        std::ops::ControlFlow::Continue(passed) => passed,
+        std::ops::ControlFlow::Break(refused) => {
+            return Ok(GrantOutcome::Refused(Refused::StepUp(refused)));
+        },
     };
     let expires_at = match expiry.check(connection.now()) {
         Ok(expires_at) => expires_at,
@@ -325,8 +329,8 @@ pub async fn revoke(
     revoke: Revoke,
 ) -> Result<RevokeOutcome, crate::features::admin_sessions::Error> {
     let fresh = match fresh(database, keys, token, proof).await? {
-        Ok(fresh) => fresh,
-        Err(refused) => return Ok(RevokeOutcome::Refused(refused)),
+        std::ops::ControlFlow::Continue(fresh) => fresh,
+        std::ops::ControlFlow::Break(refused) => return Ok(RevokeOutcome::Refused(refused)),
     };
     let digest = token.digest();
     let revoked = database
@@ -342,14 +346,16 @@ async fn record_revoke(
 ) -> Result<RevokeOutcome, database::Error> {
     let Revoke { admin, permission } = revoke;
     let revoking = match fresh_admin(connection, digest, fresh, Permission::REVOKE).await? {
-        Ok(revoking) => revoking,
-        Err(refused) => return Ok(RevokeOutcome::Refused(refused)),
+        std::ops::ControlFlow::Continue(revoking) => revoking,
+        std::ops::ControlFlow::Break(refused) => return Ok(RevokeOutcome::Refused(refused)),
     };
     let step_up = database::queries::admin_user_auth_attempts::StepUp::RevokePermission;
     let judged = crate::features::admin_step_up::judge(connection, &revoking, step_up);
     let passed = match judged.await? {
-        Ok(passed) => passed,
-        Err(refused) => return Ok(RevokeOutcome::Refused(Refused::StepUp(refused))),
+        std::ops::ControlFlow::Continue(passed) => passed,
+        std::ops::ControlFlow::Break(refused) => {
+            return Ok(RevokeOutcome::Refused(Refused::StepUp(refused)));
+        },
     };
     let found = database::queries::admin_users::find_by_public_id(connection, admin).await?;
     let Some(holder) = found.and_then(database::queries::admin_users::Admin::active) else {

@@ -47,11 +47,6 @@ struct Found {
     totp: Option<database::queries::admin_user_totps::Totp>,
 }
 
-enum FoundRead<Found, Met, Unmet> {
-    Found(Found, Met),
-    Stopped(Stopped<Unmet>),
-}
-
 pub(crate) struct Fresh {
     admin_id: database::types::AdminUserId,
     client_address: database::queries::admin_user_auth_attempts::ClientAddress,
@@ -86,7 +81,10 @@ pub(crate) async fn read<Met: Send + 'static, Unmet: Send + 'static>(
     token: &crate::features::admin_sessions::Token,
     proof: Proof,
     required: Required<Met, Unmet>,
-) -> Result<Result<(Fresh, Met), Stopped<Unmet>>, crate::features::admin_sessions::Error> {
+) -> Result<
+    std::ops::ControlFlow<Stopped<Unmet>, (Fresh, Met)>,
+    crate::features::admin_sessions::Error,
+> {
     match proof {
         Proof::Password(credentials) => {
             read_password(database, keys, token, credentials, required).await
@@ -104,33 +102,37 @@ async fn read_password<Met: Send + 'static, Unmet: Send + 'static>(
     token: &crate::features::admin_sessions::Token,
     credentials: Credentials,
     required: Required<Met, Unmet>,
-) -> Result<Result<(Fresh, Met), Stopped<Unmet>>, crate::features::admin_sessions::Error> {
+) -> Result<
+    std::ops::ControlFlow<Stopped<Unmet>, (Fresh, Met)>,
+    crate::features::admin_sessions::Error,
+> {
     let Credentials { password, offered, client_address } = credentials;
     let slot = keys.hasher.slot().map_err(crate::features::admin_sessions::Error::Busy)?;
     let factor = crate::features::admin_totp::Factor::of(offered, keys.indexes);
     let digest = token.digest();
     let found = database.write(async move |connection| {
-        let admin = match crate::features::admin_sessions::fresh_session(connection, &digest)
-            .await?
-        {
-            Ok(admin) => admin,
-            Err(refused) => return Ok(FoundRead::Stopped(Stopped::Refused(refused_by(refused)))),
-        };
+        let admin =
+            match crate::features::admin_sessions::fresh_session(connection, &digest).await? {
+                std::ops::ControlFlow::Continue(admin) => admin,
+                std::ops::ControlFlow::Break(refused) => {
+                    return Ok(std::ops::ControlFlow::Break(Stopped::Refused(refused_by(refused))));
+                },
+            };
         let totp = database::queries::admin_user_totps::find_on(connection, Some(admin.id)).await?;
         let met = match required(totp.as_ref()) {
             Ok(met) => met,
-            Err(unmet) => return Ok(FoundRead::Stopped(Stopped::Unmet(unmet))),
+            Err(unmet) => return Ok(std::ops::ControlFlow::Break(Stopped::Unmet(unmet))),
         };
         let gate = crate::features::admin_sessions::gate(connection, &admin).await?;
         if gate == database::queries::admin_user_auth_attempts::ActiveGate::LockedOut {
-            return Ok(FoundRead::Stopped(Stopped::Refused(Refused::LockedOut)));
+            return Ok(std::ops::ControlFlow::Break(Stopped::Refused(Refused::LockedOut)));
         }
         let hash = admin.password.hash.as_str().to_owned();
-        Ok(FoundRead::Found(Found { admin_id: admin.id, hash, totp }, met))
+        Ok(std::ops::ControlFlow::Continue((Found { admin_id: admin.id, hash, totp }, met)))
     });
     let (found, met) = match found.await? {
-        FoundRead::Found(found, met) => (found, met),
-        FoundRead::Stopped(stopped) => return Ok(Err(stopped)),
+        std::ops::ControlFlow::Continue(found) => found,
+        std::ops::ControlFlow::Break(stopped) => return Ok(std::ops::ControlFlow::Break(stopped)),
     };
     let (found, verified) =
         crate::features::admin_sessions::verify(slot, password, found, |found| &found.hash).await?;
@@ -140,7 +142,7 @@ async fn read_password<Met: Send + 'static, Unmet: Send + 'static>(
         crate::features::admin_totp::open_for(keys.cipher, totp.as_ref(), factor, password)
             .map_err(crate::features::admin_sessions::Error::Open)?;
     let by = By::Password { hash, second, password };
-    Ok(Ok((Fresh { admin_id, client_address, by }, met)))
+    Ok(std::ops::ControlFlow::Continue((Fresh { admin_id, client_address, by }, met)))
 }
 
 async fn read_passkey<Met: Send + 'static, Unmet: Send + 'static>(
@@ -149,29 +151,33 @@ async fn read_passkey<Met: Send + 'static, Unmet: Send + 'static>(
     proof: PasskeyProof,
     relying_party: webauthn::RelyingParty,
     required: Required<Met, Unmet>,
-) -> Result<Result<(Fresh, Met), Stopped<Unmet>>, crate::features::admin_sessions::Error> {
+) -> Result<
+    std::ops::ControlFlow<Stopped<Unmet>, (Fresh, Met)>,
+    crate::features::admin_sessions::Error,
+> {
     let PasskeyProof { asserted, client_address } = proof;
     let digest = token.digest();
     let found = database.write(async move |connection| {
-        let admin = match crate::features::admin_sessions::fresh_session(connection, &digest)
-            .await?
-        {
-            Ok(admin) => admin,
-            Err(refused) => return Ok(FoundRead::Stopped(Stopped::Refused(refused_by(refused)))),
-        };
+        let admin =
+            match crate::features::admin_sessions::fresh_session(connection, &digest).await? {
+                std::ops::ControlFlow::Continue(admin) => admin,
+                std::ops::ControlFlow::Break(refused) => {
+                    return Ok(std::ops::ControlFlow::Break(Stopped::Refused(refused_by(refused))));
+                },
+            };
         let totp = database::queries::admin_user_totps::find_on(connection, Some(admin.id)).await?;
         let met = match required(totp.as_ref()) {
             Ok(met) => met,
-            Err(unmet) => return Ok(FoundRead::Stopped(Stopped::Unmet(unmet))),
+            Err(unmet) => return Ok(std::ops::ControlFlow::Break(Stopped::Unmet(unmet))),
         };
-        Ok(FoundRead::Found((admin.id, totp.map(|totp| totp.id)), met))
+        Ok(std::ops::ControlFlow::Continue(((admin.id, totp.map(|totp| totp.id)), met)))
     });
     let ((admin_id, totp_id), met) = match found.await? {
-        FoundRead::Found(found, met) => (found, met),
-        FoundRead::Stopped(stopped) => return Ok(Err(stopped)),
+        std::ops::ControlFlow::Continue(found) => found,
+        std::ops::ControlFlow::Break(stopped) => return Ok(std::ops::ControlFlow::Break(stopped)),
     };
     let by = By::Passkey { totp_id, asserted, relying_party };
-    Ok(Ok((Fresh { admin_id, client_address, by }, met)))
+    Ok(std::ops::ControlFlow::Continue((Fresh { admin_id, client_address, by }, met)))
 }
 
 pub(crate) struct Rechecked<'fresh> {
@@ -201,31 +207,33 @@ pub(crate) async fn fresh_admin<'fresh>(
     connection: &mut database::WriteConnection<'_>,
     digest: &database::queries::admin_sessions::TokenDigest,
     fresh: &'fresh Fresh,
-) -> Result<Result<Rechecked<'fresh>, Refused>, database::Error> {
+) -> Result<std::ops::ControlFlow<Refused, Rechecked<'fresh>>, database::Error> {
     let admin = match crate::features::admin_sessions::fresh_session(connection, digest).await? {
-        Ok(admin) => admin,
-        Err(refused) => return Ok(Err(refused_by(refused))),
+        std::ops::ControlFlow::Continue(admin) => admin,
+        std::ops::ControlFlow::Break(refused) => {
+            return Ok(std::ops::ControlFlow::Break(refused_by(refused)));
+        },
     };
     assert_eq!(admin.id, fresh.admin_id, "a session's token stays its admin's");
     let totp = database::queries::admin_user_totps::find_on(connection, Some(admin.id)).await?;
     let by = match &fresh.by {
         By::Password { hash, second, password } => {
             if admin.password.hash.as_str() != hash {
-                return Ok(Err(Refused::ChangedMeanwhile));
+                return Ok(std::ops::ControlFlow::Break(Refused::ChangedMeanwhile));
             }
             let Ok(second) = crate::features::admin_totp::pair_unchanged(second, totp) else {
-                return Ok(Err(Refused::ChangedMeanwhile));
+                return Ok(std::ops::ControlFlow::Break(Refused::ChangedMeanwhile));
             };
             RecheckedBy::Password { second, password: *password }
         },
         By::Passkey { totp_id, asserted, relying_party } => {
             if totp.map(|totp| totp.id) != *totp_id {
-                return Ok(Err(Refused::ChangedMeanwhile));
+                return Ok(std::ops::ControlFlow::Break(Refused::ChangedMeanwhile));
             }
             RecheckedBy::Passkey { asserted, relying_party }
         },
     };
-    Ok(Ok(Rechecked { admin, by, fresh }))
+    Ok(std::ops::ControlFlow::Continue(Rechecked { admin, by, fresh }))
 }
 
 pub(crate) struct Passed {
@@ -251,7 +259,7 @@ pub(crate) async fn judge(
     connection: &mut database::WriteConnection<'_>,
     rechecked: &Rechecked<'_>,
     step_up: database::queries::admin_user_auth_attempts::StepUp,
-) -> Result<Result<Passed, Refused>, database::Error> {
+) -> Result<std::ops::ControlFlow<Refused, Passed>, database::Error> {
     let Rechecked { admin, by, fresh } = rechecked;
     match by {
         RecheckedBy::Password { second, password } => {
@@ -270,7 +278,7 @@ async fn judge_password(
     second: &crate::features::admin_totp::Paired<'_>,
     password: database::queries::admin_user_auth_attempts::PasswordCheck,
     step_up: database::queries::admin_user_auth_attempts::StepUp,
-) -> Result<Result<Passed, Refused>, database::Error> {
+) -> Result<std::ops::ControlFlow<Refused, Passed>, database::Error> {
     let second = crate::features::admin_totp::check_second_factor(connection, second).await?;
     let passkeys =
         crate::features::admin_passkeys::passkeys_of_found(connection, Some(admin.id)).await?;
@@ -284,7 +292,11 @@ async fn judge_password(
     let failed = match attempt.judged() {
         Ok(attempt) => {
             let (admin_id, client_address) = (admin.id, fresh.client_address);
-            return Ok(Ok(Passed { admin_id, client_address, by: PassedBy::Password(attempt) }));
+            return Ok(std::ops::ControlFlow::Continue(Passed {
+                admin_id,
+                client_address,
+                by: PassedBy::Password(attempt),
+            }));
         },
         Err(failed) => failed,
     };
@@ -295,7 +307,7 @@ async fn judge_password(
         fresh.client_address,
     )
     .await?;
-    Ok(Err(match failed.outcome() {
+    Ok(std::ops::ControlFlow::Break(match failed.outcome() {
         database::queries::admin_user_auth_attempts::FreshFailed::LockedOut => Refused::LockedOut,
         database::queries::admin_user_auth_attempts::FreshFailed::WrongPassword
         | database::queries::admin_user_auth_attempts::FreshFailed::WrongSecondFactor
@@ -312,7 +324,7 @@ async fn judge_passkey(
     asserted: &crate::features::admin_passkeys::Asserted,
     relying_party: &webauthn::RelyingParty,
     step_up: database::queries::admin_user_auth_attempts::StepUp,
-) -> Result<Result<Passed, Refused>, database::Error> {
+) -> Result<std::ops::ControlFlow<Refused, Passed>, database::Error> {
     let stepping_up = database::queries::admin_passkey_challenges::Ceremony::StepUp;
     let taken = database::queries::admin_passkey_challenges::take(
         connection,
@@ -323,10 +335,10 @@ async fn judge_passkey(
     match taken.await? {
         database::queries::admin_passkey_challenges::Taken::Live => {},
         database::queries::admin_passkey_challenges::Taken::Expired => {
-            return Ok(Err(Refused::ChallengeExpired));
+            return Ok(std::ops::ControlFlow::Break(Refused::ChallengeExpired));
         },
         database::queries::admin_passkey_challenges::Taken::Missing => {
-            return Ok(Err(Refused::NoChallenge));
+            return Ok(std::ops::ControlFlow::Break(Refused::NoChallenge));
         },
     }
     let owner = crate::features::admin_passkeys::Owner::of(admin);
@@ -343,12 +355,12 @@ async fn judge_passkey(
                 client_address,
             };
             crate::features::admin_passkeys::record_wrong(connection, &recording, wrong).await?;
-            return Ok(Err(Refused::WrongPasskey));
+            return Ok(std::ops::ControlFlow::Break(Refused::WrongPasskey));
         },
     };
     let challenge = asserted.challenge.clone();
     let by = PassedBy::Passkey { step_up, used, challenge };
-    Ok(Ok(Passed { admin_id, client_address, by }))
+    Ok(std::ops::ControlFlow::Continue(Passed { admin_id, client_address, by }))
 }
 
 pub(crate) async fn record_passed(

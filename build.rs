@@ -313,18 +313,13 @@ fn reach<'set>(
     reached: &mut Reached<'set>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let mut path: Vec<Entered<'set>> = Vec::with_capacity(MESSAGE_DEPTH_MAX);
-    if let Some(entered) = entered(messages, paths, request, &path, reached)? {
-        path.push(entered);
-    }
+    enter(messages, paths, request, &mut path, reached)?;
     while let Some(on) = path.last_mut() {
         let Entered { name, message, field_index } = *on;
         on.field_index += 1;
         match message.field.get(field_index) {
             Some(field) if whole_typed(field) => {
-                if let Some(entered) = entered(messages, paths, field.type_name(), &path, reached)?
-                {
-                    path.push(entered);
-                }
+                enter(messages, paths, field.type_name(), &mut path, reached)?;
             },
             Some(_) => {},
             None => {
@@ -340,18 +335,18 @@ fn reach<'set>(
     Ok(())
 }
 
-fn entered<'set>(
+fn enter<'set>(
     messages: &'set Messages,
     paths: &Paths<'_>,
     name: &str,
-    path: &[Entered<'set>],
+    path: &mut Vec<Entered<'set>>,
     reached: &Reached<'set>,
-) -> Result<Option<Entered<'set>>, Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn std::error::Error>> {
     if path.iter().any(|on| on.name == name) {
         return Err(format!("{name}: a request's message holds itself").into());
     }
     if reached.iter().any(|(done, _)| *done == name) {
-        return Ok(None);
+        return Ok(());
     }
     if path.len() >= MESSAGE_DEPTH_MAX {
         let said = format!("a request nests more than {MESSAGE_DEPTH_MAX} messages");
@@ -366,7 +361,8 @@ fn entered<'set>(
     if !message.nested_type.is_empty() || !message.enum_type.is_empty() {
         return Err(format!("{name}: a request's message declares no message or enum in it").into());
     }
-    Ok(Some(Entered { name, message, field_index: 0 }))
+    path.push(Entered { name, message, field_index: 0 });
+    Ok(())
 }
 enum Value {
     Scalar(&'static str),

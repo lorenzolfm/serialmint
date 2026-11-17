@@ -66,8 +66,8 @@ async fn checked(
     let recorded = database.write(async move |connection| {
         let recorded = database::queries::key_checks::find(connection).await?;
 
-        if recorded.is_some() {
-            return Ok(recorded);
+        if let Some(recorded) = recorded {
+            return Ok(std::ops::ControlFlow::Continue(recorded));
         }
 
         database::queries::key_checks::create(
@@ -75,9 +75,11 @@ async fn checked(
         )
         .await?;
 
-        Ok(None)
+        Ok(std::ops::ControlFlow::Break(()))
     });
-    let Some(recorded) = recorded.await.map_err(KeyCheckError::Database)? else {
+    let std::ops::ControlFlow::Continue(recorded) =
+        recorded.await.map_err(KeyCheckError::Database)?
+    else {
         return Ok(Checked::Recorded);
     };
     opens(cipher, &recorded.sensitive)?;

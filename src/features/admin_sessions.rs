@@ -226,7 +226,7 @@ pub async fn sign_in(
         )
         .await
     });
-    let Some(password_must_change) = signed_in.await? else {
+    let std::ops::ControlFlow::Continue(password_must_change) = signed_in.await? else {
         return Ok(SignInOutcome::Refused);
     };
     Ok(SignInOutcome::SignedIn(SignedIn { token, password_must_change }))
@@ -241,7 +241,7 @@ async fn record_sign_in(
     second: &crate::features::admin_totp::Second,
     digest: &database::queries::admin_sessions::TokenDigest,
     client_address: database::queries::admin_user_auth_attempts::ClientAddress,
-) -> Result<Option<bool>, database::Error> {
+) -> Result<std::ops::ControlFlow<(), bool>, database::Error> {
     let database::queries::admin_user_auth_attempts::ForSignIn { admin, locked_until, totp } =
         database::queries::admin_user_auth_attempts::find_for_sign_in(connection, tag).await?;
     let factor_check = match crate::features::admin_totp::pair_as_now(second, totp) {
@@ -263,19 +263,19 @@ async fn record_sign_in(
             client_address,
         )
         .await?;
-        return Ok(None);
+        return Ok(std::ops::ControlFlow::Break(()));
     };
     let Some(checked) = checked else {
-        return Ok(None);
+        return Ok(std::ops::ControlFlow::Break(()));
     };
     if rehashed.is_some() {
         assert!(wants_rehash(checked), "a hash is made again only for a weaker one");
     }
     if admin.password.hash.as_str() != checked.found.hash {
-        return Ok(None);
+        return Ok(std::ops::ControlFlow::Break(()));
     }
     let Ok(second) = factor_check else {
-        return Ok(None);
+        return Ok(std::ops::ControlFlow::Break(()));
     };
     let gate =
         database::queries::admin_user_auth_attempts::gate(&admin, locked_until, connection.now());
@@ -297,13 +297,15 @@ async fn record_sign_in(
             let opened =
                 open_session(connection, admin.id, &admin.password, attempt_id, rehashed, digest)
                     .await?;
-            Ok(Some(opened))
+            Ok(std::ops::ControlFlow::Continue(opened))
         },
         database::queries::admin_user_auth_attempts::SignIn::WrongPassword
         | database::queries::admin_user_auth_attempts::SignIn::WrongSecondFactor
         | database::queries::admin_user_auth_attempts::SignIn::MissingSecondFactor
         | database::queries::admin_user_auth_attempts::SignIn::LockedOut
-        | database::queries::admin_user_auth_attempts::SignIn::Deactivated => Ok(None),
+        | database::queries::admin_user_auth_attempts::SignIn::Deactivated => {
+            Ok(std::ops::ControlFlow::Break(()))
+        },
     }
 }
 
@@ -446,14 +448,17 @@ pub(crate) enum FreshRefused {
 pub(crate) async fn fresh_session(
     connection: &mut database::WriteConnection<'_>,
     digest: &database::queries::admin_sessions::TokenDigest,
-) -> Result<Result<database::queries::admin_users::ActiveAdmin, FreshRefused>, database::Error> {
+) -> Result<
+    std::ops::ControlFlow<FreshRefused, database::queries::admin_users::ActiveAdmin>,
+    database::Error,
+> {
     let Some((_, admin)) = authenticated(connection, digest).await? else {
-        return Ok(Err(FreshRefused::NoSession));
+        return Ok(std::ops::ControlFlow::Break(FreshRefused::NoSession));
     };
     if password_must_change(&admin.password) {
-        return Ok(Err(FreshRefused::MustChangePassword));
+        return Ok(std::ops::ControlFlow::Break(FreshRefused::MustChangePassword));
     }
-    Ok(Ok(admin))
+    Ok(std::ops::ControlFlow::Continue(admin))
 }
 
 pub(crate) async fn gate(
@@ -580,14 +585,14 @@ pub async fn change_password(
     let digest = token.digest();
     let found = database.write(async move |connection| {
         let Some((_, admin)) = authenticated(connection, &digest).await? else {
-            return Ok(None);
+            return Ok(std::ops::ControlFlow::Break(()));
         };
         let may_sign_in = may_sign_in(connection, &admin).await?;
         let totp = database::queries::admin_user_totps::find_on(connection, Some(admin.id)).await?;
         let found = Found { hash: admin.password.hash.as_str().to_owned(), may_sign_in };
-        Ok(Some((found, totp)))
+        Ok(std::ops::ControlFlow::Continue((found, totp)))
     });
-    let Some((found, totp)) = found.await? else {
+    let std::ops::ControlFlow::Continue((found, totp)) = found.await? else {
         return Ok(ChangePasswordOutcome::NoSession);
     };
     if !found.may_sign_in {
@@ -1408,7 +1413,11 @@ pub(crate) mod tests {
                     )
                     .await
                 });
-                assert_eq!(signed_in.await.unwrap(), Some(true), "{email}");
+                assert_eq!(
+                    signed_in.await.unwrap(),
+                    std::ops::ControlFlow::Continue(true),
+                    "{email}"
+                );
             }
         };
 
@@ -1457,7 +1466,7 @@ pub(crate) mod tests {
             .await
         });
 
-        assert_eq!(signed_in.await.unwrap(), None);
+        assert_eq!(signed_in.await.unwrap(), std::ops::ControlFlow::Break(()));
         let other =
             password::Password::try_from("another horse battery staple".to_owned()).unwrap();
         let change = crate::features::admin_sessions::Change::To(

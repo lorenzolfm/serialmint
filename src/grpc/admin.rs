@@ -954,24 +954,28 @@ impl Admin {
                     recovery_codes,
                 }))
             },
-            scaffold::features::admin_totp::ConfirmOutcome::NoSession => Err(no_session()),
-            scaffold::features::admin_totp::ConfirmOutcome::MustChangePassword => {
-                Err(tonic::Status::permission_denied(MUST_CHANGE))
-            },
-            scaffold::features::admin_totp::ConfirmOutcome::NoEnrolment => {
-                Err(tonic::Status::failed_precondition(NO_ENROLMENT))
-            },
-            scaffold::features::admin_totp::ConfirmOutcome::Expired => {
-                Err(tonic::Status::failed_precondition(EXPIRED))
-            },
-            scaffold::features::admin_totp::ConfirmOutcome::Refused => {
-                Err(tonic::Status::permission_denied(FRESH_REFUSED))
-            },
-            scaffold::features::admin_totp::ConfirmOutcome::LockedOut => {
-                Err(tonic::Status::permission_denied(LOCKED_OUT))
-            },
-            scaffold::features::admin_totp::ConfirmOutcome::ChangedMeanwhile => {
-                Err(tonic::Status::aborted(CHANGED_MEANWHILE))
+            scaffold::features::admin_totp::ConfirmOutcome::Unconfirmed(unconfirmed) => {
+                Err(match unconfirmed {
+                    scaffold::features::admin_totp::Unconfirmed::NoSession => no_session(),
+                    scaffold::features::admin_totp::Unconfirmed::MustChangePassword => {
+                        tonic::Status::permission_denied(MUST_CHANGE)
+                    },
+                    scaffold::features::admin_totp::Unconfirmed::NoEnrolment => {
+                        tonic::Status::failed_precondition(NO_ENROLMENT)
+                    },
+                    scaffold::features::admin_totp::Unconfirmed::Expired => {
+                        tonic::Status::failed_precondition(EXPIRED)
+                    },
+                    scaffold::features::admin_totp::Unconfirmed::Refused => {
+                        tonic::Status::permission_denied(FRESH_REFUSED)
+                    },
+                    scaffold::features::admin_totp::Unconfirmed::LockedOut => {
+                        tonic::Status::permission_denied(LOCKED_OUT)
+                    },
+                    scaffold::features::admin_totp::Unconfirmed::ChangedMeanwhile => {
+                        tonic::Status::aborted(CHANGED_MEANWHILE)
+                    },
+                })
             },
         }
     }
