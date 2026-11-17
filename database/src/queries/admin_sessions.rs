@@ -86,6 +86,7 @@ pub enum End {
     Idle,
     Expired,
     Deactivated,
+    PasskeysRemoved,
 }
 
 impl diesel::serialize::ToSql<crate::schema::sql_types::AdminSessionEnd, diesel::pg::Pg> for End {
@@ -99,6 +100,7 @@ impl diesel::serialize::ToSql<crate::schema::sql_types::AdminSessionEnd, diesel:
             Self::Idle => "idle",
             Self::Expired => "expired",
             Self::Deactivated => "deactivated",
+            Self::PasskeysRemoved => "passkeys_removed",
         };
         out.write_all(label.as_bytes())?;
         Ok(diesel::serialize::IsNull::No)

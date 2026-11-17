@@ -4,10 +4,21 @@ pub struct Credentials {
     pub client_address: database::queries::admin_user_auth_attempts::ClientAddress,
 }
 
+pub struct PasskeyProof {
+    pub asserted: crate::features::admin_passkeys::Asserted,
+    pub client_address: database::queries::admin_user_auth_attempts::ClientAddress,
+}
+
+pub enum Proof {
+    Password(Credentials),
+    Passkey(PasskeyProof),
+}
+
 pub struct Keys<'keys, Cipher> {
     pub hasher: &'keys password::Hasher,
     pub cipher: &'keys Cipher,
     pub indexes: &'keys blind_index::Indexes,
+    pub relying_party: &'keys webauthn::RelyingParty,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -16,6 +27,9 @@ pub enum Refused {
     MustChangePassword,
     LockedOut,
     WrongCredentials,
+    WrongPasskey,
+    NoChallenge,
+    ChallengeExpired,
     ChangedMeanwhile,
 }
 
@@ -33,17 +47,28 @@ struct Found {
     totp: Option<database::queries::admin_user_totps::Totp>,
 }
 
-enum FoundRead<Met, Unmet> {
+enum FoundRead<Found, Met, Unmet> {
     Found(Found, Met),
     Stopped(Stopped<Unmet>),
 }
 
 pub(crate) struct Fresh {
     admin_id: database::types::AdminUserId,
-    hash: String,
-    second: crate::features::admin_totp::Second,
-    password: database::queries::admin_user_auth_attempts::PasswordCheck,
     client_address: database::queries::admin_user_auth_attempts::ClientAddress,
+    by: By,
+}
+
+enum By {
+    Password {
+        hash: String,
+        second: crate::features::admin_totp::Second,
+        password: database::queries::admin_user_auth_attempts::PasswordCheck,
+    },
+    Passkey {
+        totp_id: Option<database::types::AdminTotpId>,
+        asserted: crate::features::admin_passkeys::Asserted,
+        relying_party: webauthn::RelyingParty,
+    },
 }
 
 const fn refused_by(refused: crate::features::admin_sessions::FreshRefused) -> Refused {
@@ -56,6 +81,24 @@ const fn refused_by(refused: crate::features::admin_sessions::FreshRefused) -> R
 }
 
 pub(crate) async fn read<Met: Send + 'static, Unmet: Send + 'static>(
+    database: &database::Database,
+    keys: &Keys<'_, impl seal::Open>,
+    token: &crate::features::admin_sessions::Token,
+    proof: Proof,
+    required: Required<Met, Unmet>,
+) -> Result<Result<(Fresh, Met), Stopped<Unmet>>, crate::features::admin_sessions::Error> {
+    match proof {
+        Proof::Password(credentials) => {
+            read_password(database, keys, token, credentials, required).await
+        },
+        Proof::Passkey(proof) => {
+            let relying_party = keys.relying_party.clone();
+            read_passkey(database, token, proof, relying_party, required).await
+        },
+    }
+}
+
+async fn read_password<Met: Send + 'static, Unmet: Send + 'static>(
     database: &database::Database,
     keys: &Keys<'_, impl seal::Open>,
     token: &crate::features::admin_sessions::Token,
@@ -96,14 +139,56 @@ pub(crate) async fn read<Met: Send + 'static, Unmet: Send + 'static>(
     let second =
         crate::features::admin_totp::open_for(keys.cipher, totp.as_ref(), factor, password)
             .map_err(crate::features::admin_sessions::Error::Open)?;
-    let fresh = Fresh { admin_id, hash, second, password, client_address };
-    Ok(Ok((fresh, met)))
+    let by = By::Password { hash, second, password };
+    Ok(Ok((Fresh { admin_id, client_address, by }, met)))
+}
+
+async fn read_passkey<Met: Send + 'static, Unmet: Send + 'static>(
+    database: &database::Database,
+    token: &crate::features::admin_sessions::Token,
+    proof: PasskeyProof,
+    relying_party: webauthn::RelyingParty,
+    required: Required<Met, Unmet>,
+) -> Result<Result<(Fresh, Met), Stopped<Unmet>>, crate::features::admin_sessions::Error> {
+    let PasskeyProof { asserted, client_address } = proof;
+    let digest = token.digest();
+    let found = database.write(async move |connection| {
+        let admin = match crate::features::admin_sessions::fresh_session(connection, &digest)
+            .await?
+        {
+            Ok(admin) => admin,
+            Err(refused) => return Ok(FoundRead::Stopped(Stopped::Refused(refused_by(refused)))),
+        };
+        let totp = database::queries::admin_user_totps::find_on(connection, Some(admin.id)).await?;
+        let met = match required(totp.as_ref()) {
+            Ok(met) => met,
+            Err(unmet) => return Ok(FoundRead::Stopped(Stopped::Unmet(unmet))),
+        };
+        Ok(FoundRead::Found((admin.id, totp.map(|totp| totp.id)), met))
+    });
+    let ((admin_id, totp_id), met) = match found.await? {
+        FoundRead::Found(found, met) => (found, met),
+        FoundRead::Stopped(stopped) => return Ok(Err(stopped)),
+    };
+    let by = By::Passkey { totp_id, asserted, relying_party };
+    Ok(Ok((Fresh { admin_id, client_address, by }, met)))
 }
 
 pub(crate) struct Rechecked<'fresh> {
     admin: database::queries::admin_users::ActiveAdmin,
-    second: crate::features::admin_totp::Paired<'fresh>,
+    by: RecheckedBy<'fresh>,
     fresh: &'fresh Fresh,
+}
+
+enum RecheckedBy<'fresh> {
+    Password {
+        second: crate::features::admin_totp::Paired<'fresh>,
+        password: database::queries::admin_user_auth_attempts::PasswordCheck,
+    },
+    Passkey {
+        asserted: &'fresh crate::features::admin_passkeys::Asserted,
+        relying_party: &'fresh webauthn::RelyingParty,
+    },
 }
 
 impl Rechecked<'_> {
@@ -122,22 +207,44 @@ pub(crate) async fn fresh_admin<'fresh>(
         Err(refused) => return Ok(Err(refused_by(refused))),
     };
     assert_eq!(admin.id, fresh.admin_id, "a session's token stays its admin's");
-    if admin.password.hash.as_str() != fresh.hash {
-        return Ok(Err(Refused::ChangedMeanwhile));
-    }
     let totp = database::queries::admin_user_totps::find_on(connection, Some(admin.id)).await?;
-    let Ok(second) = crate::features::admin_totp::pair_unchanged(&fresh.second, totp) else {
-        return Ok(Err(Refused::ChangedMeanwhile));
+    let by = match &fresh.by {
+        By::Password { hash, second, password } => {
+            if admin.password.hash.as_str() != hash {
+                return Ok(Err(Refused::ChangedMeanwhile));
+            }
+            let Ok(second) = crate::features::admin_totp::pair_unchanged(second, totp) else {
+                return Ok(Err(Refused::ChangedMeanwhile));
+            };
+            RecheckedBy::Password { second, password: *password }
+        },
+        By::Passkey { totp_id, asserted, relying_party } => {
+            if totp.map(|totp| totp.id) != *totp_id {
+                return Ok(Err(Refused::ChangedMeanwhile));
+            }
+            RecheckedBy::Passkey { asserted, relying_party }
+        },
     };
-    Ok(Ok(Rechecked { admin, second, fresh }))
+    Ok(Ok(Rechecked { admin, by, fresh }))
 }
 
 pub(crate) struct Passed {
     admin_id: database::types::AdminUserId,
     client_address: database::queries::admin_user_auth_attempts::ClientAddress,
-    attempt: database::queries::admin_user_auth_attempts::Attempt<
-        database::queries::admin_user_auth_attempts::Passed,
-    >,
+    by: PassedBy,
+}
+
+enum PassedBy {
+    Password(
+        database::queries::admin_user_auth_attempts::Attempt<
+            database::queries::admin_user_auth_attempts::Passed,
+        >,
+    ),
+    Passkey {
+        step_up: database::queries::admin_user_auth_attempts::StepUp,
+        used: crate::features::admin_passkeys::Used,
+        challenge: webauthn::Challenge,
+    },
 }
 
 pub(crate) async fn judge(
@@ -145,19 +252,39 @@ pub(crate) async fn judge(
     rechecked: &Rechecked<'_>,
     step_up: database::queries::admin_user_auth_attempts::StepUp,
 ) -> Result<Result<Passed, Refused>, database::Error> {
-    let Rechecked { admin, second, fresh } = rechecked;
+    let Rechecked { admin, by, fresh } = rechecked;
+    match by {
+        RecheckedBy::Password { second, password } => {
+            judge_password(connection, admin, fresh, second, *password, step_up).await
+        },
+        RecheckedBy::Passkey { asserted, relying_party } => {
+            judge_passkey(connection, admin, fresh, asserted, relying_party, step_up).await
+        },
+    }
+}
+
+async fn judge_password(
+    connection: &mut database::WriteConnection<'_>,
+    admin: &database::queries::admin_users::ActiveAdmin,
+    fresh: &Fresh,
+    second: &crate::features::admin_totp::Paired<'_>,
+    password: database::queries::admin_user_auth_attempts::PasswordCheck,
+    step_up: database::queries::admin_user_auth_attempts::StepUp,
+) -> Result<Result<Passed, Refused>, database::Error> {
     let second = crate::features::admin_totp::check_second_factor(connection, second).await?;
+    let passkeys =
+        crate::features::admin_passkeys::passkeys_of_found(connection, Some(admin.id)).await?;
     let gate = crate::features::admin_sessions::gate(connection, admin).await?;
     let attempt = database::queries::admin_user_auth_attempts::Attempt::step_up(
         step_up,
         gate,
-        fresh.password,
-        second,
+        password,
+        second.asked_with(passkeys),
     );
     let failed = match attempt.judged() {
         Ok(attempt) => {
-            let client_address = fresh.client_address;
-            return Ok(Ok(Passed { admin_id: admin.id, client_address, attempt }));
+            let (admin_id, client_address) = (admin.id, fresh.client_address);
+            return Ok(Ok(Passed { admin_id, client_address, by: PassedBy::Password(attempt) }));
         },
         Err(failed) => failed,
     };
@@ -178,20 +305,79 @@ pub(crate) async fn judge(
     }))
 }
 
+async fn judge_passkey(
+    connection: &mut database::WriteConnection<'_>,
+    admin: &database::queries::admin_users::ActiveAdmin,
+    fresh: &Fresh,
+    asserted: &crate::features::admin_passkeys::Asserted,
+    relying_party: &webauthn::RelyingParty,
+    step_up: database::queries::admin_user_auth_attempts::StepUp,
+) -> Result<Result<Passed, Refused>, database::Error> {
+    let stepping_up = database::queries::admin_passkey_challenges::Ceremony::StepUp;
+    let taken = database::queries::admin_passkey_challenges::take(
+        connection,
+        admin.id,
+        stepping_up,
+        &asserted.challenge,
+    );
+    match taken.await? {
+        database::queries::admin_passkey_challenges::Taken::Live => {},
+        database::queries::admin_passkey_challenges::Taken::Expired => {
+            return Ok(Err(Refused::ChallengeExpired));
+        },
+        database::queries::admin_passkey_challenges::Taken::Missing => {
+            return Ok(Err(Refused::NoChallenge));
+        },
+    }
+    let owner = crate::features::admin_passkeys::Owner::of(admin);
+    let checked =
+        crate::features::admin_passkeys::check(connection, relying_party, owner, asserted).await?;
+    let (admin_id, client_address) = (admin.id, fresh.client_address);
+    let used = match checked {
+        crate::features::admin_passkeys::Checked::Matches(used) => used,
+        crate::features::admin_passkeys::Checked::Wrong(wrong) => {
+            let recording = crate::features::admin_passkeys::Recording {
+                admin_user_id: admin_id,
+                used_for: database::queries::admin_user_auth_attempts::PasskeyUse::StepUp(step_up),
+                challenge: &asserted.challenge,
+                client_address,
+            };
+            crate::features::admin_passkeys::record_wrong(connection, &recording, wrong).await?;
+            return Ok(Err(Refused::WrongPasskey));
+        },
+    };
+    let challenge = asserted.challenge.clone();
+    let by = PassedBy::Passkey { step_up, used, challenge };
+    Ok(Ok(Passed { admin_id, client_address, by }))
+}
+
 pub(crate) async fn record_passed(
     connection: &mut database::WriteConnection<'_>,
     passed: Passed,
 ) -> Result<database::types::AdminAuthAttemptId, database::Error> {
-    let Passed { admin_id, client_address, attempt } = passed;
-    let attempt_id = database::queries::admin_user_auth_attempts::record(
-        connection,
-        admin_id,
-        attempt,
-        client_address,
-    )
-    .await?;
-    crate::features::admin_totp::spend(connection, attempt.outcome(), attempt_id).await?;
-    Ok(attempt_id)
+    let Passed { admin_id, client_address, by } = passed;
+    match by {
+        PassedBy::Password(attempt) => {
+            let attempt_id = database::queries::admin_user_auth_attempts::record(
+                connection,
+                admin_id,
+                attempt,
+                client_address,
+            )
+            .await?;
+            crate::features::admin_totp::spend(connection, attempt.outcome(), attempt_id).await?;
+            Ok(attempt_id)
+        },
+        PassedBy::Passkey { step_up, used, challenge } => {
+            let recording = crate::features::admin_passkeys::Recording {
+                admin_user_id: admin_id,
+                used_for: database::queries::admin_user_auth_attempts::PasskeyUse::StepUp(step_up),
+                challenge: &challenge,
+                client_address,
+            };
+            crate::features::admin_passkeys::record_matched(connection, &recording, used).await
+        },
+    }
 }
 
 #[cfg(test)]
@@ -200,19 +386,45 @@ pub(crate) mod tests {
         database: &database::Database,
         token: &crate::features::admin_sessions::Token,
     ) -> crate::features::admin_step_up::Fresh {
+        fresh_with(database, token, crate::features::admin_totp::Offered::Nothing).await
+    }
+
+    pub(crate) async fn fresh_with(
+        database: &database::Database,
+        token: &crate::features::admin_sessions::Token,
+        offered: crate::features::admin_totp::Offered,
+    ) -> crate::features::admin_step_up::Fresh {
         let digest = token.digest();
         let read = database.write(async move |connection| {
-            crate::features::admin_sessions::authenticated(connection, &digest).await
+            let (_, admin) =
+                crate::features::admin_sessions::authenticated(connection, &digest).await?.unwrap();
+            let totp =
+                database::queries::admin_user_totps::find_on(connection, Some(admin.id)).await?;
+            Ok((admin, totp))
         });
-        let (_, admin) = read.await.unwrap().unwrap();
+        let (admin, totp) = read.await.unwrap();
+        let factor =
+            crate::features::admin_totp::Factor::of(offered, &blind_index::testing::indexes());
+        let password = database::queries::admin_user_auth_attempts::PasswordCheck::Matches;
+        let second = crate::features::admin_totp::open_for(
+            &seal::testing::cipher(),
+            totp.as_ref(),
+            factor,
+            password,
+        )
+        .unwrap();
         crate::features::admin_step_up::Fresh {
             admin_id: admin.id,
-            hash: admin.password.hash.as_str().to_owned(),
-            second: crate::features::admin_totp::Second::Off(
-                crate::features::admin_totp::Factor::Nothing,
-            ),
-            password: database::queries::admin_user_auth_attempts::PasswordCheck::Matches,
             client_address: crate::features::admin_sessions::tests::client_address(),
+            by: crate::features::admin_step_up::By::Password {
+                hash: admin.password.hash.as_str().to_owned(),
+                second,
+                password,
+            },
         }
+    }
+
+    pub(crate) fn relying_party() -> webauthn::RelyingParty {
+        webauthn::RelyingParty::new("example.com", "https://admin.example.com").unwrap()
     }
 }

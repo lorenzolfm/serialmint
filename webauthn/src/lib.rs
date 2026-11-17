@@ -13,6 +13,8 @@ pub const CREDENTIAL_ID_BYTES_MAX: usize = 1023;
 pub const CLIENT_DATA_BYTES_MAX: usize = 2048;
 pub const AUTHENTICATOR_DATA_BYTES_MAX: usize = 2048;
 pub const ATTESTATION_OBJECT_BYTES_MAX: usize = 2048;
+pub const SIGNATURE_BYTES_MAX: usize = 72;
+pub const USER_HANDLE_BYTES_MAX: usize = 64;
 pub const HOST_BYTES_MAX: usize = 253;
 pub const ORIGIN_BYTES_MAX: usize = "https://".len() + HOST_BYTES_MAX + ":65535".len();
 pub const ALGORITHMS: [Algorithm; 2] = [Algorithm::Es256, Algorithm::Ed25519];
@@ -34,6 +36,10 @@ const BACKED_UP: u8 = 0x10;
 const ATTESTED_CREDENTIAL: u8 = 0x40;
 const EXTENSIONS: u8 = 0x80;
 
+const LOCALHOST: &str = "localhost";
+const HTTPS_PORT: &str = "443";
+const HTTP_PORT: &str = "80";
+
 const CREATE: &str = "webauthn.create";
 const GET: &str = "webauthn.get";
 
@@ -53,6 +59,7 @@ const _: () = assert!(CREDENTIAL_ID_BYTES_MAX < AUTHENTICATOR_DATA_BYTES_MAX);
 const _: () = assert!(CREDENTIAL_ID_BYTES_MAX < 1 << 16);
 const _: () = assert!(ORIGIN_BYTES_MAX == 267);
 const _: () = assert!(ATTESTATION_OBJECT_BYTES_MAX <= AUTHENTICATOR_DATA_BYTES_MAX);
+const _: () = assert!(ED25519_SIGNATURE_BYTES < SIGNATURE_BYTES_MAX);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Refused {
@@ -73,6 +80,7 @@ pub enum Refused {
     PublicKey,
     Signature,
     Counter,
+    UserHandle,
 }
 
 impl std::fmt::Display for Refused {
@@ -97,6 +105,7 @@ impl std::fmt::Display for Refused {
             Self::PublicKey => "the public key is not an ES256 or Ed25519 COSE key",
             Self::Signature => "the signature is not the credential's over this response",
             Self::Counter => "the signature counter didn't grow, so the passkey may be cloned",
+            Self::UserHandle => "the assertion names another user than the passkey's",
         })
     }
 }
@@ -126,8 +135,9 @@ pub struct NotARelyingParty;
 impl std::fmt::Display for NotARelyingParty {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str(
-            "a relying party ID is a lowercase host name, and its origin is https:// and that \
-             host or one under it, with a port or none, or http://localhost",
+            "a relying party ID is a lowercase host name of two labels or more, the last not a \
+             number, or localhost, and its origin is https:// and that host or one under it, with \
+             a port other than 443 or none, or http://localhost with a port other than 80 or none",
         )
     }
 }
@@ -170,13 +180,15 @@ pub struct RelyingParty {
 
 impl RelyingParty {
     pub fn new(id: &str, origin: &str) -> Result<Self, NotARelyingParty> {
-        let authority = match origin.strip_prefix("https://") {
-            Some(authority) => authority,
-            None if id == "localhost" => origin.strip_prefix("http://").ok_or(NotARelyingParty)?,
+        let (authority, default_port) = match origin.strip_prefix("https://") {
+            Some(authority) => (authority, HTTPS_PORT),
+            None if id == LOCALHOST => {
+                (origin.strip_prefix("http://").ok_or(NotARelyingParty)?, HTTP_PORT)
+            },
             None => return Err(NotARelyingParty),
         };
         let name = match authority.split_once(':') {
-            Some((name, port)) if port_number(port) => name,
+            Some((name, port)) if port_number(port) && port != default_port => name,
             Some(_) => return Err(NotARelyingParty),
             None => authority,
         };
@@ -189,6 +201,9 @@ impl RelyingParty {
             return Err(NotARelyingParty);
         }
         assert!(host(id), "{id}: the labels at the end of a host are a host");
+        if !domain_or_localhost(id) {
+            return Err(NotARelyingParty);
+        }
         assert!(origin.len() <= ORIGIN_BYTES_MAX, "{origin}: a scheme, a host and a port");
         let id_hash = <[u8; HASH_BYTES]>::from(sha2::Sha256::digest(id.as_bytes()));
         Ok(Self { id: id.into(), origin: origin.into(), id_hash })
@@ -234,12 +249,22 @@ impl RelyingParty {
     pub fn verify_assertion(
         &self,
         challenge: &Challenge,
+        user_handle: &[u8],
         public_key: &PublicKey,
         counter: Counter,
         assertion: &Assertion<'_>,
     ) -> Result<Counter, Refused> {
+        assert!(!user_handle.is_empty(), "a passkey's user handle is a value");
+        assert!(user_handle.len() <= USER_HANDLE_BYTES_MAX, "{}", user_handle.len());
         self.check_client_data(assertion.client_data_json, GET, challenge)?;
+        check_user_handle_length(assertion)?;
+        if assertion.user_handle.is_some_and(|given| given != user_handle) {
+            return Err(Refused::UserHandle);
+        }
         if assertion.authenticator_data.len() > AUTHENTICATOR_DATA_BYTES_MAX {
+            return Err(Refused::TooLong);
+        }
+        if assertion.signature.len() > SIGNATURE_BYTES_MAX {
             return Err(Refused::TooLong);
         }
         let authenticator_data = self.read_authenticator_data(assertion.authenticator_data)?;
@@ -249,7 +274,7 @@ impl RelyingParty {
         let mut signed = Vec::with_capacity(assertion.authenticator_data.len() + HASH_BYTES);
         signed.extend_from_slice(assertion.authenticator_data);
         signed.extend_from_slice(&sha2::Sha256::digest(assertion.client_data_json));
-        assert_eq!(signed.len(), signed.capacity());
+        assert_eq!(signed.len(), assertion.authenticator_data.len() + HASH_BYTES);
         public_key.verify(&signed, assertion.signature)?;
         match (counter, Counter::from(authenticator_data.counter)) {
             (Counter::Zero, read) => Ok(read),
@@ -343,6 +368,20 @@ fn host(text: &str) -> bool {
                     .bytes()
                     .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
         })
+}
+
+const fn check_user_handle_length(assertion: &Assertion<'_>) -> Result<(), Refused> {
+    match assertion.user_handle {
+        Some(given) if given.len() > USER_HANDLE_BYTES_MAX => Err(Refused::TooLong),
+        Some(_) | None => Ok(()),
+    }
+}
+
+fn domain_or_localhost(id: &str) -> bool {
+    match id.rsplit_once('.') {
+        Some((_, last)) => !last.bytes().all(|byte| byte.is_ascii_digit()),
+        None => id == LOCALHOST,
+    }
 }
 
 fn port_number(text: &str) -> bool {
@@ -626,6 +665,7 @@ pub struct Assertion<'response> {
     pub client_data_json: &'response [u8],
     pub authenticator_data: &'response [u8],
     pub signature: &'response [u8],
+    pub user_handle: Option<&'response [u8]>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -641,6 +681,7 @@ mod tests {
 
     const ID: &str = "example.com";
     const ORIGIN: &str = "https://admin.example.com";
+    const USER: &[u8] = b"the user's handle";
     const BOTH: [crate::Algorithm; 2] = crate::ALGORITHMS;
     const VERIFIED: u8 = crate::USER_PRESENT | crate::USER_VERIFIED;
     const REGISTERING: u8 = VERIFIED | crate::ATTESTED_CREDENTIAL;
@@ -700,10 +741,15 @@ mod tests {
         challenge: &crate::Challenge,
     ) -> Result<crate::Counter, crate::Refused> {
         let signature = authenticator.sign(data, client_data_json);
-        let assertion =
-            crate::Assertion { client_data_json, authenticator_data: data, signature: &signature };
+        let assertion = crate::Assertion {
+            client_data_json,
+            authenticator_data: data,
+            signature: &signature,
+            user_handle: None,
+        };
         relying_party().verify_assertion(
             challenge,
+            USER,
             &credential.public_key,
             credential.counter,
             &assertion,
@@ -747,6 +793,7 @@ mod tests {
                 counter = relying_party()
                     .verify_assertion(
                         &challenge,
+                        USER,
                         &registered.public_key,
                         counter,
                         &response.assertion(),
@@ -755,6 +802,83 @@ mod tests {
 
                 assert_eq!(counter, crate::Counter::from(expected), "{algorithm:?}");
                 assert_eq!(authenticator.counter(), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn an_assertion_that_names_a_user_names_the_passkey_s_or_is_refused() {
+        for algorithm in BOTH {
+            let mut naming_none = authenticator(algorithm);
+            let credential = credential(&naming_none);
+            let mut naming_it = naming_none.clone().naming(USER);
+            let mut naming_another = naming_none.clone().naming(b"another user's handle");
+            let mut naming_nothing = naming_none.clone().naming(b"");
+            let verify = |response: &crate::testing::AssertionResponse,
+                          challenge: &crate::Challenge| {
+                relying_party().verify_assertion(
+                    challenge,
+                    USER,
+                    &credential.public_key,
+                    crate::Counter::Zero,
+                    &response.assertion(),
+                )
+            };
+            let cases = [
+                (&mut naming_none, true),
+                (&mut naming_it, true),
+                (&mut naming_another, false),
+                (&mut naming_nothing, false),
+            ];
+            for (index, (authenticator, accepted)) in cases.into_iter().enumerate() {
+                let challenge = challenge();
+                let response = authenticator.assert(&relying_party(), &challenge);
+
+                let verified = verify(&response, &challenge);
+
+                if accepted {
+                    assert!(verified.is_ok(), "{algorithm:?} {index}");
+                } else {
+                    assert_eq!(verified, Err(crate::Refused::UserHandle), "{algorithm:?} {index}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_signature_or_user_handle_past_its_bound_is_too_long() {
+        for algorithm in BOTH {
+            let mut real = authenticator(algorithm).naming(USER);
+            let credential = credential(&real);
+            let challenge = challenge();
+            let response = real.assert(&relying_party(), &challenge);
+            let verify = |assertion: &crate::Assertion<'_>| {
+                relying_party().verify_assertion(
+                    &challenge,
+                    USER,
+                    &credential.public_key,
+                    crate::Counter::Zero,
+                    assertion,
+                )
+            };
+            let at_most = [0; crate::SIGNATURE_BYTES_MAX];
+            let past = [0; crate::SIGNATURE_BYTES_MAX + 1];
+            let handle_at_most = [0; crate::USER_HANDLE_BYTES_MAX];
+            let handle_past = [0; crate::USER_HANDLE_BYTES_MAX + 1];
+            let cases: [(&[u8], &[u8], crate::Refused); 4] = [
+                (&at_most, USER, crate::Refused::Signature),
+                (&past, USER, crate::Refused::TooLong),
+                (&response.signature, &handle_at_most, crate::Refused::UserHandle),
+                (&response.signature, &handle_past, crate::Refused::TooLong),
+            ];
+            for (index, (signature, user_handle, refused)) in cases.into_iter().enumerate() {
+                let assertion = crate::Assertion {
+                    signature,
+                    user_handle: Some(user_handle),
+                    ..response.assertion()
+                };
+
+                assert_eq!(verify(&assertion), Err(refused), "{algorithm:?} {index}");
             }
         }
     }
@@ -770,6 +894,7 @@ mod tests {
 
                 let counter = relying_party().verify_assertion(
                     &challenge,
+                    USER,
                     &credential.public_key,
                     credential.counter,
                     &response.assertion(),
@@ -791,6 +916,7 @@ mod tests {
             let counter = relying_party()
                 .verify_assertion(
                     &challenge,
+                    USER,
                     &credential.public_key,
                     credential.counter,
                     &response.assertion(),
@@ -801,6 +927,7 @@ mod tests {
 
             let refused = relying_party().verify_assertion(
                 &challenge,
+                USER,
                 &credential.public_key,
                 counter,
                 &cloned.assertion(),
@@ -838,6 +965,7 @@ mod tests {
             let verify = |assertion: &crate::Assertion<'_>| {
                 relying_party().verify_assertion(
                     &challenge,
+                    USER,
                     &credential.public_key,
                     credential.counter,
                     assertion,
@@ -863,8 +991,12 @@ mod tests {
             for (index, (client_data_json, authenticator_data, signature)) in
                 cases.into_iter().enumerate()
             {
-                let assertion =
-                    crate::Assertion { client_data_json, authenticator_data, signature };
+                let assertion = crate::Assertion {
+                    client_data_json,
+                    authenticator_data,
+                    signature,
+                    user_handle: None,
+                };
 
                 assert_eq!(
                     verify(&assertion),
@@ -1418,6 +1550,10 @@ mod tests {
             ("example.com", "https://example.com:65535"),
             ("localhost", "http://localhost:3000"),
             ("localhost", "https://localhost"),
+            ("localhost", "https://localhost:80"),
+            ("localhost", "http://localhost:443"),
+            ("example.com", "https://example.com:80"),
+            ("1.example.com", "https://1.example.com"),
             ("a-b.c1", "https://x.a-b.c1"),
             ("example.com", longest_label_origin.as_str()),
         ];
@@ -1469,11 +1605,18 @@ mod tests {
             ("ex ample.com", "https://ex ample.com"),
             ("exämple.com", "https://exämple.com"),
             ("localhost", "http://localhost.evil"),
+            ("example.com", "https://example.com:443"),
+            ("example.com", "https://admin.example.com:443"),
+            ("localhost", "http://localhost:80"),
+            ("com", "https://com"),
+            ("internal", "https://admin.internal"),
+            ("127.0.0.1", "https://127.0.0.1"),
+            ("example.123", "https://example.123"),
             ("localhost", "ftp://localhost"),
             ("example.com", "http://localhost"),
             (&long_label, &format!("https://{long_label}")),
             (&long_host, &format!("https://{long_host}")),
-            ("com", &format!("https://{longest_host}:65535x")),
+            ("a.com", &format!("https://{longest_host}:65535x")),
         ];
         for (id, origin) in refused {
             assert_eq!(
@@ -1483,7 +1626,9 @@ mod tests {
             );
         }
         assert_eq!(crate::ORIGIN_BYTES_MAX, "https://".len() + 253 + ":65535".len());
-        assert!(crate::RelyingParty::new("com", &format!("https://{longest_host}:65535")).is_ok());
+        assert!(
+            crate::RelyingParty::new("a.com", &format!("https://{longest_host}:65535")).is_ok()
+        );
     }
 
     #[test]
@@ -1526,6 +1671,7 @@ mod tests {
                 crate::Refused::Counter,
                 "the signature counter didn't grow, so the passkey may be cloned",
             ),
+            (crate::Refused::UserHandle, "the assertion names another user than the passkey's"),
             (
                 crate::Refused::AttestedCredential,
                 "the authenticator's data has no credential to register, or one to sign in",

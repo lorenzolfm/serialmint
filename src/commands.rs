@@ -1,13 +1,14 @@
 use std::io::BufRead as _;
 
-const USAGE: &str = "usage: scaffold, to serve, or scaffold admin create or scaffold admin \
-                     deactivate, with the email on stdin";
+const USAGE: &str = "usage: scaffold, to serve, or scaffold admin create, scaffold admin \
+                     deactivate or scaffold admin remove-passkeys, with the email on stdin";
 
 #[derive(Debug, PartialEq)]
 pub(crate) enum Command {
     Serve,
     AdminCreate,
     AdminDeactivate,
+    AdminRemovePasskeys,
 }
 
 impl Command {
@@ -25,6 +26,9 @@ impl Command {
             [admin, create] if admin == "admin" && create == "create" => Ok(Self::AdminCreate),
             [admin, deactivate] if admin == "admin" && deactivate == "deactivate" => {
                 Ok(Self::AdminDeactivate)
+            },
+            [admin, remove] if admin == "admin" && remove == "remove-passkeys" => {
+                Ok(Self::AdminRemovePasskeys)
             },
             _ => Err(USAGE.to_owned()),
         }
@@ -90,6 +94,58 @@ async fn deactivate(
         },
         scaffold::features::admin_sessions::DeactivateOutcome::AlreadyDeactivated => {
             Err("admin deactivate: the admin of that email is deactivated already".to_owned())
+        },
+    }
+}
+
+pub(crate) async fn admin_remove_passkeys(
+    settings: crate::environment::Settings,
+) -> Result<(), String> {
+    let email = read_email(std::io::stdin().lock())
+        .map_err(|error| format!("admin remove-passkeys: {error}"))?;
+    let crate::environment::Settings { database_url, indexes, .. } = settings;
+    let host = kernel_host()?;
+    let database = database::Database::build(
+        database_url.expose(),
+        std::num::NonZeroUsize::MIN,
+        crate::CONNECTION_WAIT_MAX,
+    )
+    .map_err(|error| format!("DATABASE_URL: {error}"))?;
+    let mut out = std::io::stdout().lock();
+    let removed = remove_passkeys(&database, &indexes, &email, &host, &mut out).await;
+    database.close();
+    removed
+}
+
+async fn remove_passkeys(
+    database: &database::Database,
+    indexes: &blind_index::Indexes,
+    email: &scaffold::features::admins::Email,
+    host: &database::queries::admin_users::Host,
+    out: &mut impl std::io::Write,
+) -> Result<(), String> {
+    let pending = database.pending_migrations().await.map_err(|error| error.to_string())?;
+    if !pending.is_empty() {
+        return Err(format!(
+            "the database has migrations to run, which the service's boot runs: {}",
+            pending.join(", ")
+        ));
+    }
+    let outcome = scaffold::features::admin_passkeys::remove_all(database, indexes, email, host);
+    match outcome.await.map_err(|error| format!("admin remove-passkeys: {error}"))? {
+        scaffold::features::admin_passkeys::RemoveAllOutcome::Removed(removed) => {
+            writeln!(out, "removed {removed} passkeys, and the admin's session ended")
+                .and_then(|()| out.flush())
+                .map_err(|error| format!("the passkeys were removed, and it wasn't shown: {error}"))
+        },
+        scaffold::features::admin_passkeys::RemoveAllOutcome::NotFound => {
+            Err("admin remove-passkeys: no admin has that email".to_owned())
+        },
+        scaffold::features::admin_passkeys::RemoveAllOutcome::Deactivated => {
+            Err("admin remove-passkeys: the admin of that email is deactivated".to_owned())
+        },
+        scaffold::features::admin_passkeys::RemoveAllOutcome::NoPasskey => {
+            Err("admin remove-passkeys: the admin of that email has no live passkey".to_owned())
         },
     }
 }
@@ -328,6 +384,53 @@ mod tests {
         assert!(deactivated(&client).await);
     }
 
+    #[tokio::test]
+    async fn admin_remove_passkeys_refuses_migrations_to_run_and_says_where_it_wasnt_shown() {
+        let (_test_database, database, client) = setup().await;
+        create(&database, &mut Writes(Vec::new())).await.unwrap();
+        let added = "INSERT INTO admin_user_auth_attempts (
+                       admin_user_id, kind, method, outcome, client_address, at
+                     ) SELECT id, 'add_passkey', 'password', 'succeeded', '203.0.113.7', now()
+                       FROM admin_users;
+                     INSERT INTO admin_user_passkeys (
+                       admin_user_id, name, credential_id, public_key, counter, added_at,
+                       added_by_attempt_id
+                     ) SELECT id, 'Laptop', decode('0a0a', 'hex'), decode('a5', 'hex'), 0, now(),
+                         (SELECT max(id) FROM admin_user_auth_attempts)
+                       FROM admin_users";
+        client.batch_execute(added).await.unwrap();
+        let indexes = blind_index::testing::indexes();
+        let email =
+            scaffold::features::admins::Email::try_from("admin@example.com".to_owned()).unwrap();
+        let host =
+            database::queries::admin_users::Host::try_from("scaffold-7d9f8b6c4-x2k8q".to_owned())
+                .unwrap();
+        let live = "SELECT count(*) FROM admin_user_passkeys WHERE removed_at IS NULL";
+        let latest = "DELETE FROM __diesel_schema_migrations
+                      WHERE version = (SELECT max(version) FROM __diesel_schema_migrations)
+                      RETURNING version";
+        let version: String = client.query_one(latest, &[]).await.unwrap().get(0);
+
+        let mut closed = Closed;
+        let refused =
+            crate::commands::remove_passkeys(&database, &indexes, &email, &host, &mut closed);
+
+        let refused = refused.await.unwrap_err();
+        assert!(refused.contains("the database has migrations to run"), "{refused}");
+        assert!(refused.contains(&version), "{refused}");
+        assert_eq!(client.query_one(live, &[]).await.unwrap().get::<_, i64>(0), 1);
+        let restore = "INSERT INTO __diesel_schema_migrations (version) VALUES ($1)";
+        client.execute(restore, &[&version]).await.unwrap();
+        let unshown =
+            crate::commands::remove_passkeys(&database, &indexes, &email, &host, &mut closed);
+        let unshown = unshown.await.unwrap_err();
+        assert!(unshown.starts_with("the passkeys were removed, and it wasn't shown"), "{unshown}");
+        assert_eq!(client.query_one(live, &[]).await.unwrap().get::<_, i64>(0), 0);
+        let select = "SELECT removed_on_host::text FROM admin_user_passkeys";
+        let on: String = client.query_one(select, &[]).await.unwrap().get(0);
+        assert_eq!(on, "scaffold-7d9f8b6c4-x2k8q");
+    }
+
     #[test]
     fn the_kernel_s_hostname_is_read_without_its_line_ending() {
         let read = std::fs::read_to_string(crate::commands::KERNEL_HOSTNAME).unwrap();
@@ -346,6 +449,10 @@ mod tests {
         assert_eq!(parse(&[]), Ok(crate::commands::Command::Serve));
         assert_eq!(parse(&["admin", "create"]), Ok(crate::commands::Command::AdminCreate));
         assert_eq!(parse(&["admin", "deactivate"]), Ok(crate::commands::Command::AdminDeactivate));
+        assert_eq!(
+            parse(&["admin", "remove-passkeys"]),
+            Ok(crate::commands::Command::AdminRemovePasskeys)
+        );
     }
 
     #[test]
@@ -357,6 +464,8 @@ mod tests {
             &["admin", "create", "a@b", "c@d"],
             &["admin", "delete"],
             &["admin", "deactivate", "admin@example.com"],
+            &["admin", "remove-passkeys", "admin@example.com"],
+            &["admin", "remove_passkeys"],
             &["Admin", "create"],
             &["admin", "Deactivate"],
             &["--help"],

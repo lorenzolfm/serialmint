@@ -156,6 +156,7 @@ pub struct Authenticator {
     credential_id: Vec<u8>,
     counter: u32,
     has_counter: bool,
+    user_handle: Option<Vec<u8>>,
 }
 
 pub struct RegistrationResponse {
@@ -178,6 +179,7 @@ pub struct AssertionResponse {
     pub client_data_json: Vec<u8>,
     pub authenticator_data: Vec<u8>,
     pub signature: Vec<u8>,
+    pub user_handle: Option<Vec<u8>>,
 }
 
 impl AssertionResponse {
@@ -187,6 +189,7 @@ impl AssertionResponse {
             client_data_json: &self.client_data_json,
             authenticator_data: &self.authenticator_data,
             signature: &self.signature,
+            user_handle: self.user_handle.as_deref(),
         }
     }
 }
@@ -201,12 +204,17 @@ impl Authenticator {
             },
         };
         let credential_id = random::<CREDENTIAL_ID_BYTES>().to_vec();
-        Self { key, credential_id, counter: 0, has_counter: true }
+        Self { key, credential_id, counter: 0, has_counter: true, user_handle: None }
     }
 
     #[must_use]
     pub fn without_counter(algorithm: crate::Algorithm) -> Self {
         Self { has_counter: false, ..Self::new(algorithm) }
+    }
+
+    #[must_use]
+    pub fn naming(self, user_handle: &[u8]) -> Self {
+        Self { user_handle: Some(user_handle.to_vec()), ..self }
     }
 
     #[must_use]
@@ -284,6 +292,7 @@ impl Authenticator {
             signature: self.sign(&data, &client_data),
             client_data_json: client_data,
             authenticator_data: data,
+            user_handle: self.user_handle.clone(),
         }
     }
 }

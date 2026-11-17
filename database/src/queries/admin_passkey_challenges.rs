@@ -9,11 +9,10 @@ pub const LIFE: std::time::Duration = std::time::Duration::from_mins(5);
 #[diesel(sql_type = crate::schema::sql_types::AdminPasskeyCeremony)]
 pub enum Ceremony {
     AddPasskey,
-    SignIn,
     StepUp,
 }
 
-const CEREMONIES: [Ceremony; 3] = [Ceremony::AddPasskey, Ceremony::SignIn, Ceremony::StepUp];
+const CEREMONIES: [Ceremony; 2] = [Ceremony::AddPasskey, Ceremony::StepUp];
 
 impl diesel::serialize::ToSql<crate::schema::sql_types::AdminPasskeyCeremony, diesel::pg::Pg>
     for Ceremony
@@ -24,7 +23,6 @@ impl diesel::serialize::ToSql<crate::schema::sql_types::AdminPasskeyCeremony, di
     ) -> diesel::serialize::Result {
         let label = match self {
             Self::AddPasskey => "add_passkey",
-            Self::SignIn => "sign_in",
             Self::StepUp => "step_up",
         };
         out.write_all(label.as_bytes())?;
@@ -34,10 +32,10 @@ impl diesel::serialize::ToSql<crate::schema::sql_types::AdminPasskeyCeremony, di
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, diesel::expression::AsExpression)]
 #[diesel(sql_type = crate::schema::sql_types::WebauthnChallenge)]
-struct Stored([u8; webauthn::CHALLENGE_BYTES]);
+pub(crate) struct Stored([u8; webauthn::CHALLENGE_BYTES]);
 
 impl Stored {
-    const fn of(challenge: &webauthn::Challenge) -> Self {
+    pub(crate) const fn of(challenge: &webauthn::Challenge) -> Self {
         Self(*challenge.expose())
     }
 }

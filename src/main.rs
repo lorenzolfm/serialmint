@@ -52,6 +52,10 @@ async fn main() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
             crate::commands::admin_deactivate(settings).await?;
             Ok(std::process::ExitCode::SUCCESS)
         },
+        crate::commands::Command::AdminRemovePasskeys => {
+            crate::commands::admin_remove_passkeys(settings).await?;
+            Ok(std::process::ExitCode::SUCCESS)
+        },
     }
 }
 

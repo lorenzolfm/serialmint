@@ -1,5 +1,6 @@
 use crate::Run as _;
 use diesel::expression_methods::ExpressionMethods as _;
+use diesel::query_dsl::QueryDsl as _;
 use std::io::Write as _;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, diesel::expression::AsExpression)]
@@ -83,16 +84,34 @@ impl diesel::serialize::ToSql<crate::schema::sql_types::AdminAuthKind, diesel::p
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, diesel::expression::AsExpression)]
-#[diesel(sql_type = crate::schema::sql_types::AdminAuthMethod)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Method {
     Password,
     PasswordAndTotp,
     PasswordAndRecoveryCode,
 }
 
+impl Method {
+    const fn stored(self) -> StoredMethod {
+        match self {
+            Self::Password => StoredMethod::Password,
+            Self::PasswordAndTotp => StoredMethod::PasswordAndTotp,
+            Self::PasswordAndRecoveryCode => StoredMethod::PasswordAndRecoveryCode,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, diesel::expression::AsExpression)]
+#[diesel(sql_type = crate::schema::sql_types::AdminAuthMethod)]
+enum StoredMethod {
+    Password,
+    PasswordAndTotp,
+    PasswordAndRecoveryCode,
+    Passkey,
+}
+
 impl diesel::serialize::ToSql<crate::schema::sql_types::AdminAuthMethod, diesel::pg::Pg>
-    for Method
+    for StoredMethod
 {
     fn to_sql<'bytes>(
         &'bytes self,
@@ -102,6 +121,7 @@ impl diesel::serialize::ToSql<crate::schema::sql_types::AdminAuthMethod, diesel:
             Self::Password => "password",
             Self::PasswordAndTotp => "password_and_totp",
             Self::PasswordAndRecoveryCode => "password_and_recovery_code",
+            Self::Passkey => "passkey",
         };
         out.write_all(label.as_bytes())?;
         Ok(diesel::serialize::IsNull::No)
@@ -188,6 +208,45 @@ impl StepUp {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PasskeyUse {
+    SignIn,
+    StepUp(StepUp),
+}
+
+impl PasskeyUse {
+    const fn kind(self) -> Kind {
+        match self {
+            Self::SignIn => Kind::SignIn,
+            Self::StepUp(step_up) => step_up.kind(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PasskeyAttempt {
+    kind: Kind,
+    stored: StoredOutcome,
+    passkey_id: Option<crate::types::AdminPasskeyId>,
+}
+
+impl PasskeyAttempt {
+    #[must_use]
+    pub const fn succeeded(used: PasskeyUse, passkey_id: crate::types::AdminPasskeyId) -> Self {
+        Self { kind: used.kind(), stored: StoredOutcome::Succeeded, passkey_id: Some(passkey_id) }
+    }
+
+    #[must_use]
+    pub const fn wrong(used: PasskeyUse, found: Option<crate::types::AdminPasskeyId>) -> Self {
+        Self { kind: used.kind(), stored: StoredOutcome::WrongPasskey, passkey_id: found }
+    }
+
+    #[must_use]
+    pub const fn deactivated() -> Self {
+        Self { kind: Kind::SignIn, stored: StoredOutcome::Deactivated, passkey_id: None }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Confirmation {
     Succeeded(totp::Step),
     WrongPassword,
@@ -213,6 +272,7 @@ enum StoredOutcome {
     WrongPassword,
     WrongSecondFactor,
     MissingSecondFactor,
+    WrongPasskey,
     LockedOut,
     Deactivated,
     NoAdmin,
@@ -329,6 +389,7 @@ impl diesel::serialize::ToSql<crate::schema::sql_types::AdminAuthOutcome, diesel
             Self::WrongPassword => "wrong_password",
             Self::WrongSecondFactor => "wrong_second_factor",
             Self::MissingSecondFactor => "missing_second_factor",
+            Self::WrongPasskey => "wrong_passkey",
             Self::LockedOut => "locked_out",
             Self::Deactivated => "deactivated",
             Self::NoAdmin => "no_admin",
@@ -451,6 +512,22 @@ impl SecondFactor {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Passkeys {
+    None,
+    Live,
+}
+
+impl SecondFactor {
+    #[must_use]
+    pub const fn asked_with(self, passkeys: Passkeys) -> Self {
+        match (self, passkeys) {
+            (Self::NotAsked, Passkeys::Live) => Self::Missing,
+            (second, Passkeys::None | Passkeys::Live) => second,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PasswordCheck {
     Matches,
     Wrong,
@@ -500,7 +577,7 @@ pub async fn record<Outcome: Copy>(
         .values((
             crate::schema::admin_user_auth_attempts::admin_user_id.eq(admin_user_id),
             crate::schema::admin_user_auth_attempts::kind.eq(kind),
-            crate::schema::admin_user_auth_attempts::method.eq(method),
+            crate::schema::admin_user_auth_attempts::method.eq(method.stored()),
             crate::schema::admin_user_auth_attempts::outcome.eq(outcome),
             crate::schema::admin_user_auth_attempts::client_address.eq(client_address),
             crate::schema::admin_user_auth_attempts::at.eq(now),
@@ -522,10 +599,66 @@ pub async fn record_of_no_admin(
             crate::schema::admin_user_auth_attempts::email_blind_index
                 .eq(crate::types::BlindIndex::from(email_blind_index)),
             crate::schema::admin_user_auth_attempts::kind.eq(Kind::SignIn),
-            crate::schema::admin_user_auth_attempts::method.eq(method),
+            crate::schema::admin_user_auth_attempts::method.eq(method.stored()),
             crate::schema::admin_user_auth_attempts::outcome.eq(StoredOutcome::NoAdmin),
             crate::schema::admin_user_auth_attempts::client_address.eq(client_address),
             crate::schema::admin_user_auth_attempts::at.eq(now),
+        ))
+        .execute_one(connection)
+        .await
+}
+
+pub async fn passkey_challenge_used(
+    connection: &mut crate::ReadConnection<'_>,
+    challenge: &webauthn::Challenge,
+) -> Result<bool, crate::Error> {
+    let stored = crate::queries::admin_passkey_challenges::Stored::of(challenge);
+    let used = crate::schema::admin_user_auth_attempts::table
+        .filter(crate::schema::admin_user_auth_attempts::passkey_challenge.eq(stored));
+    diesel::select(diesel::dsl::exists(used)).load_one(connection).await
+}
+
+pub async fn record_passkey(
+    connection: &mut crate::WriteConnection<'_>,
+    admin_user_id: crate::types::AdminUserId,
+    attempt: PasskeyAttempt,
+    challenge: &webauthn::Challenge,
+    client_address: ClientAddress,
+) -> Result<crate::types::AdminAuthAttemptId, crate::Error> {
+    let PasskeyAttempt { kind, stored: outcome, passkey_id } = attempt;
+    let now = connection.now();
+    let stored = crate::queries::admin_passkey_challenges::Stored::of(challenge);
+    diesel::insert_into(crate::schema::admin_user_auth_attempts::table)
+        .values((
+            crate::schema::admin_user_auth_attempts::admin_user_id.eq(admin_user_id),
+            crate::schema::admin_user_auth_attempts::kind.eq(kind),
+            crate::schema::admin_user_auth_attempts::method.eq(StoredMethod::Passkey),
+            crate::schema::admin_user_auth_attempts::outcome.eq(outcome),
+            crate::schema::admin_user_auth_attempts::client_address.eq(client_address),
+            crate::schema::admin_user_auth_attempts::at.eq(now),
+            crate::schema::admin_user_auth_attempts::passkey_challenge.eq(stored),
+            crate::schema::admin_user_auth_attempts::passkey_id.eq(passkey_id),
+        ))
+        .returning(crate::schema::admin_user_auth_attempts::id)
+        .get_one(connection)
+        .await
+}
+
+pub async fn record_passkey_sign_in_of_no_admin(
+    connection: &mut crate::WriteConnection<'_>,
+    challenge: &webauthn::Challenge,
+    client_address: ClientAddress,
+) -> Result<(), crate::Error> {
+    let now = connection.now();
+    let stored = crate::queries::admin_passkey_challenges::Stored::of(challenge);
+    diesel::insert_into(crate::schema::admin_user_auth_attempts::table)
+        .values((
+            crate::schema::admin_user_auth_attempts::kind.eq(Kind::SignIn),
+            crate::schema::admin_user_auth_attempts::method.eq(StoredMethod::Passkey),
+            crate::schema::admin_user_auth_attempts::outcome.eq(StoredOutcome::NoAdmin),
+            crate::schema::admin_user_auth_attempts::client_address.eq(client_address),
+            crate::schema::admin_user_auth_attempts::at.eq(now),
+            crate::schema::admin_user_auth_attempts::passkey_challenge.eq(stored),
         ))
         .execute_one(connection)
         .await

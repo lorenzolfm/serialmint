@@ -16,6 +16,9 @@ service AdminService {
   rpc FinishAddPasskey(FinishAddPasskeyRequest) returns (FinishAddPasskeyResponse);
   rpc ListPasskeys(ListPasskeysRequest) returns (ListPasskeysResponse);
   rpc RemovePasskey(RemovePasskeyRequest) returns (RemovePasskeyResponse);
+  rpc BeginPasskeySignIn(BeginPasskeySignInRequest) returns (BeginPasskeySignInResponse);
+  rpc FinishPasskeySignIn(FinishPasskeySignInRequest) returns (FinishPasskeySignInResponse);
+  rpc BeginPasskeyStepUp(BeginPasskeyStepUpRequest) returns (BeginPasskeyStepUpResponse);
   rpc GrantPermission(GrantPermissionRequest) returns (GrantPermissionResponse);
   rpc RevokePermission(RevokePermissionRequest) returns (RevokePermissionResponse);
   rpc ListPermissions(ListPermissionsRequest) returns (ListPermissionsResponse);
@@ -72,10 +75,10 @@ message ConfirmTotpResponse {
 }
 
 message RemoveTotpRequest {
-  string password = 1;
-  oneof second_factor {
-    string totp_code = 2;
-    string recovery_code = 3;
+  reserved 1 to 3;
+  oneof proof {
+    PasswordProof password = 4;
+    PasskeyAssertion passkey = 5;
   }
 }
 
@@ -88,10 +91,10 @@ message GrantPermissionRequest {
     google.protobuf.Timestamp expires_at = 3;
     google.protobuf.Empty never = 7;
   }
-  string password = 4;
-  oneof second_factor {
-    string totp_code = 5;
-    string recovery_code = 6;
+  reserved 4 to 6;
+  oneof proof {
+    PasswordProof password = 8;
+    PasskeyAssertion passkey = 9;
   }
 }
 
@@ -100,10 +103,10 @@ message GrantPermissionResponse {}
 message RevokePermissionRequest {
   string public_id = 1;
   string method = 2;
-  string password = 3;
-  oneof second_factor {
-    string totp_code = 4;
-    string recovery_code = 5;
+  reserved 3 to 5;
+  oneof proof {
+    PasswordProof password = 6;
+    PasskeyAssertion passkey = 7;
   }
 }
 
@@ -145,6 +148,7 @@ message BeginAddPasskeyResponse {
   repeated bytes excluded_credential_ids = 5;
   repeated sint64 algorithms = 6;
   uint32 timeout_milliseconds = 7;
+  bool resident_key_required = 8;
 }
 
 message FinishAddPasskeyRequest {
@@ -152,10 +156,10 @@ message FinishAddPasskeyRequest {
   bytes challenge = 2;
   bytes client_data_json = 3;
   bytes attestation_object = 4;
-  string password = 5;
-  oneof second_factor {
-    string totp_code = 6;
-    string recovery_code = 7;
+  reserved 5 to 7;
+  oneof proof {
+    PasswordProof password = 8;
+    PasskeyAssertion passkey = 9;
   }
 }
 
@@ -175,11 +179,54 @@ message Passkey {
 
 message RemovePasskeyRequest {
   bytes credential_id = 1;
-  string password = 2;
-  oneof second_factor {
-    string totp_code = 3;
-    string recovery_code = 4;
+  reserved 2 to 4;
+  oneof proof {
+    PasswordProof password = 5;
+    PasskeyAssertion passkey = 6;
   }
 }
 
 message RemovePasskeyResponse {}
+
+message PasswordProof {
+  string password = 1;
+  oneof second_factor {
+    string totp_code = 2;
+    string recovery_code = 3;
+  }
+}
+
+message PasskeyAssertion {
+  bytes challenge = 1;
+  bytes credential_id = 2;
+  bytes client_data_json = 3;
+  bytes authenticator_data = 4;
+  bytes signature = 5;
+  optional bytes user_handle = 6;
+}
+
+message BeginPasskeySignInRequest {}
+
+message BeginPasskeySignInResponse {
+  bytes challenge = 1;
+  string relying_party_id = 2;
+  uint32 timeout_milliseconds = 3;
+}
+
+message FinishPasskeySignInRequest {
+  PasskeyAssertion assertion = 1;
+}
+
+message FinishPasskeySignInResponse {
+  string session_token = 1;
+  bool password_must_change = 2;
+}
+
+message BeginPasskeyStepUpRequest {}
+
+message BeginPasskeyStepUpResponse {
+  bytes challenge = 1;
+  string relying_party_id = 2;
+  repeated bytes allowed_credential_ids = 3;
+  uint32 timeout_milliseconds = 4;
+}

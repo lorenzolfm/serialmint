@@ -1196,11 +1196,14 @@ async fn no_admin_password_token_or_email_is_exported_or_written() {
         )),
     };
     let totp_token = client.sign_in(request).await.unwrap().into_inner().session_token;
-    let remove = crate::admin_proto::RemoveTotpRequest {
+    let proven = crate::admin_proto::PasswordProof {
         password: NEW_PASSWORD.to_owned(),
-        second_factor: Some(crate::admin_proto::remove_totp_request::SecondFactor::RecoveryCode(
+        second_factor: Some(crate::admin_proto::password_proof::SecondFactor::RecoveryCode(
             codes.recovery_codes[0].clone(),
         )),
+    };
+    let remove = crate::admin_proto::RemoveTotpRequest {
+        proof: Some(crate::admin_proto::remove_totp_request::Proof::Password(proven)),
     };
     client.remove_totp(with_token(remove, &totp_token)).await.unwrap();
     let sign_out = with_token(crate::admin_proto::SignOutRequest {}, &totp_token);

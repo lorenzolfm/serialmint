@@ -59,6 +59,14 @@ impl Indexes {
         }
         mac.finalize().into_bytes().into()
     }
+
+    fn verifies(&self, parts: &[&[u8]], truncated: &[u8]) -> bool {
+        let mut mac: hmac::Hmac<sha2::Sha256> = hmac::Hmac::clone(&self.mac);
+        for part in parts {
+            mac.update(part);
+        }
+        mac.verify_truncated_left(truncated).is_ok()
+    }
 }
 
 pub trait Tag: sealed::Sealed {
@@ -143,5 +151,69 @@ impl AdminRecoveryCodeBlindIndex {
 impl Tag for AdminRecoveryCodeBlindIndex {
     fn as_bytes(&self) -> &[u8; TAG_BYTES] {
         &self.0
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct AdminPasskeySignInChallengeTag([u8; Self::BYTES]);
+
+impl AdminPasskeySignInChallengeTag {
+    pub const BYTES: usize = 16;
+    pub const STAMP_BYTES: usize = 16;
+
+    const LABEL: &str = "\0admin passkey sign-in challenge\0";
+
+    #[must_use]
+    pub fn generate(indexes: &Indexes, stamp: &[u8; Self::STAMP_BYTES]) -> Self {
+        let tag = indexes.tag(&[Self::LABEL.as_bytes(), stamp]);
+        let mut truncated = [0; Self::BYTES];
+        truncated.copy_from_slice(&tag[..Self::BYTES]);
+        Self(truncated)
+    }
+
+    #[must_use]
+    pub fn verifies(
+        indexes: &Indexes,
+        stamp: &[u8; Self::STAMP_BYTES],
+        tag: &[u8; Self::BYTES],
+    ) -> bool {
+        indexes.verifies(&[Self::LABEL.as_bytes(), stamp], tag)
+    }
+
+    #[must_use]
+    pub const fn as_bytes(&self) -> &[u8; Self::BYTES] {
+        &self.0
+    }
+}
+
+const _: () = assert!(AdminPasskeySignInChallengeTag::BYTES < TAG_BYTES);
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_sign_in_challenge_tag_verifies_for_its_stamp_alone_under_its_key() {
+        let indexes = crate::testing::indexes();
+        let other_key = crate::Indexes::new(&crate::Key(Box::new([9; crate::KEY_BYTES].into())));
+        let stamp = [7; crate::AdminPasskeySignInChallengeTag::STAMP_BYTES];
+        let tag = crate::AdminPasskeySignInChallengeTag::generate(&indexes, &stamp);
+        let full = indexes.tag(&[crate::AdminPasskeySignInChallengeTag::LABEL.as_bytes(), &stamp]);
+
+        assert_eq!(tag.as_bytes()[..], full[..crate::AdminPasskeySignInChallengeTag::BYTES]);
+        assert_eq!(tag, crate::AdminPasskeySignInChallengeTag::generate(&indexes, &stamp));
+        let verifies = |indexes, stamp: &[u8; 16], tag: &[u8; 16]| {
+            crate::AdminPasskeySignInChallengeTag::verifies(indexes, stamp, tag)
+        };
+        assert!(verifies(&indexes, &stamp, tag.as_bytes()));
+        assert!(!verifies(&other_key, &stamp, tag.as_bytes()));
+        for index in 0..crate::AdminPasskeySignInChallengeTag::STAMP_BYTES {
+            let mut later = stamp;
+            later[index] ^= 1;
+            assert!(!verifies(&indexes, &later, tag.as_bytes()), "{index}");
+        }
+        for index in 0..crate::AdminPasskeySignInChallengeTag::BYTES {
+            let mut forged = *tag.as_bytes();
+            forged[index] ^= 1;
+            assert!(!verifies(&indexes, &stamp, &forged), "{index}");
+        }
     }
 }

@@ -9,7 +9,7 @@ fn start() -> time::OffsetDateTime {
 }
 
 struct Setup {
-    _test_database: database::testing::TestDatabase,
+    test_database: database::testing::TestDatabase,
     database: database::Database,
     clock: std::sync::Arc<std::sync::Mutex<time::OffsetDateTime>>,
 }
@@ -33,7 +33,7 @@ async fn setup() -> Result<Setup, database::BuildError> {
             *read.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
         }),
     )?;
-    Ok(Setup { _test_database: test_database, database, clock })
+    Ok(Setup { test_database, database, clock })
 }
 
 async fn admin(
@@ -142,6 +142,36 @@ async fn take(
     taken.await
 }
 
+async fn stepped_up(
+    connection: &mut database::WriteConnection<'_>,
+    admin_user_id: database::types::AdminUserId,
+    step_up: database::queries::admin_user_auth_attempts::StepUp,
+) -> Result<database::types::AdminAuthAttemptId, database::Error> {
+    let live = database::queries::admin_user_passkeys::live(connection, admin_user_id).await?;
+    if let Some(passkey) = live.first() {
+        let used = database::queries::admin_user_auth_attempts::PasskeyUse::StepUp(step_up);
+        let attempt = database::queries::admin_user_auth_attempts::PasskeyAttempt::succeeded(
+            used, passkey.id,
+        );
+        let challenge = challenge();
+        let recorded = database::queries::admin_user_auth_attempts::record_passkey(
+            connection,
+            admin_user_id,
+            attempt,
+            &challenge,
+            client_address(),
+        );
+        return recorded.await;
+    }
+    database::queries::admin_user_auth_attempts::record(
+        connection,
+        admin_user_id,
+        passed(step_up),
+        client_address(),
+    )
+    .await
+}
+
 async fn add(
     setup: &Setup,
     admin_user_id: database::types::AdminUserId,
@@ -150,14 +180,8 @@ async fn add(
 ) -> Result<database::types::AdminPasskeyId, database::Error> {
     let (named, credential) = (name(text), credential.clone());
     let added = setup.database.write(async move |connection| {
-        let attempt = passed(database::queries::admin_user_auth_attempts::StepUp::AddPasskey);
-        let attempt = database::queries::admin_user_auth_attempts::record(
-            connection,
-            admin_user_id,
-            attempt,
-            client_address(),
-        )
-        .await?;
+        let step_up = database::queries::admin_user_auth_attempts::StepUp::AddPasskey;
+        let attempt = stepped_up(connection, admin_user_id, step_up).await?;
         let added = database::queries::admin_user_passkeys::add(
             connection,
             admin_user_id,
@@ -178,14 +202,8 @@ async fn remove(
     id: database::types::AdminPasskeyId,
 ) -> Result<(), database::Error> {
     let removed = setup.database.write(async move |connection| {
-        let attempt = passed(database::queries::admin_user_auth_attempts::StepUp::RemovePasskey);
-        let attempt = database::queries::admin_user_auth_attempts::record(
-            connection,
-            admin_user_id,
-            attempt,
-            client_address(),
-        )
-        .await?;
+        let step_up = database::queries::admin_user_auth_attempts::StepUp::RemovePasskey;
+        let attempt = stepped_up(connection, admin_user_id, step_up).await?;
         database::queries::admin_user_passkeys::remove(connection, id, attempt).await
     });
     let removed = removed.await;
@@ -260,11 +278,7 @@ async fn a_challenge_is_taken_once_and_only_by_its_admin_for_its_ceremony() {
     let first = admin(&setup, "first@example.com").await.unwrap();
     let other = admin(&setup, "other@example.com").await.unwrap();
     let adding = database::queries::admin_passkey_challenges::Ceremony::AddPasskey;
-    let ceremonies = [
-        adding,
-        database::queries::admin_passkey_challenges::Ceremony::SignIn,
-        database::queries::admin_passkey_challenges::Ceremony::StepUp,
-    ];
+    let ceremonies = [adding, database::queries::admin_passkey_challenges::Ceremony::StepUp];
     let missing = database::queries::admin_passkey_challenges::Taken::Missing;
     let live = database::queries::admin_passkey_challenges::Taken::Live;
 
@@ -295,18 +309,18 @@ async fn a_challenge_begun_replaces_its_admin_s_pending_one_of_its_ceremony_alon
     let first = admin(&setup, "first@example.com").await.unwrap();
     let other = admin(&setup, "other@example.com").await.unwrap();
     let adding = database::queries::admin_passkey_challenges::Ceremony::AddPasskey;
-    let signing_in = database::queries::admin_passkey_challenges::Ceremony::SignIn;
+    let stepping_up = database::queries::admin_passkey_challenges::Ceremony::StepUp;
     let missing = database::queries::admin_passkey_challenges::Taken::Missing;
     let live = database::queries::admin_passkey_challenges::Taken::Live;
     let replaced = begin(&setup, first, adding).await.unwrap();
-    let kept_for_signing_in = begin(&setup, first, signing_in).await.unwrap();
+    let kept_for_stepping_up = begin(&setup, first, stepping_up).await.unwrap();
     let kept_for_other = begin(&setup, other, adding).await.unwrap();
 
     let replacing = begin(&setup, first, adding).await.unwrap();
 
     assert_eq!(take(&setup, first, adding, &replaced).await.unwrap(), missing);
     assert_eq!(take(&setup, first, adding, &replacing).await.unwrap(), live);
-    assert_eq!(take(&setup, first, signing_in, &kept_for_signing_in).await.unwrap(), live);
+    assert_eq!(take(&setup, first, stepping_up, &kept_for_stepping_up).await.unwrap(), live);
     assert_eq!(take(&setup, other, adding, &kept_for_other).await.unwrap(), live);
 }
 
@@ -339,11 +353,7 @@ async fn the_expired_challenges_are_deleted_oldest_first_at_most_the_rows_asked(
     let first = admin(&setup, "first@example.com").await.unwrap();
     let other = admin(&setup, "other@example.com").await.unwrap();
     let adding = database::queries::admin_passkey_challenges::Ceremony::AddPasskey;
-    let ceremonies = [
-        adding,
-        database::queries::admin_passkey_challenges::Ceremony::SignIn,
-        database::queries::admin_passkey_challenges::Ceremony::StepUp,
-    ];
+    let ceremonies = [adding, database::queries::admin_passkey_challenges::Ceremony::StepUp];
     let mut begun = Vec::new();
     for ceremony in ceremonies {
         begun.push((ceremony, begin(&setup, first, ceremony).await.unwrap()));
@@ -352,7 +362,7 @@ async fn the_expired_challenges_are_deleted_oldest_first_at_most_the_rows_asked(
     let fresh = begin(&setup, other, adding).await.unwrap();
     let second = std::time::Duration::from_secs(1);
     setup.pass(database::queries::admin_passkey_challenges::LIFE.checked_sub(second).unwrap());
-    let two = std::num::NonZeroU16::new(2).unwrap();
+    let one = std::num::NonZeroU16::MIN;
 
     let expire = async |rows_max| {
         let expired = setup.database.write(async move |connection| {
@@ -360,9 +370,9 @@ async fn the_expired_challenges_are_deleted_oldest_first_at_most_the_rows_asked(
         });
         expired.await.unwrap()
     };
-    let runs = [expire(two).await, expire(two).await, expire(two).await];
+    let runs = [expire(one).await, expire(one).await, expire(one).await];
 
-    assert_eq!(runs, [2, 1, 0]);
+    assert_eq!(runs, [1, 1, 0]);
     for (ceremony, spent) in &begun {
         let taken = take(&setup, first, *ceremony, spent).await.unwrap();
         assert_eq!(taken, database::queries::admin_passkey_challenges::Taken::Missing);
@@ -377,11 +387,7 @@ async fn an_admin_deactivated_with_pending_challenges_loses_them_and_another_kee
     let first = admin(&setup, "first@example.com").await.unwrap();
     let other = admin(&setup, "other@example.com").await.unwrap();
     let adding = database::queries::admin_passkey_challenges::Ceremony::AddPasskey;
-    let ceremonies = [
-        adding,
-        database::queries::admin_passkey_challenges::Ceremony::SignIn,
-        database::queries::admin_passkey_challenges::Ceremony::StepUp,
-    ];
+    let ceremonies = [adding, database::queries::admin_passkey_challenges::Ceremony::StepUp];
     let mut begun = Vec::new();
     for ceremony in ceremonies {
         begun.push((ceremony, begin(&setup, first, ceremony).await.unwrap()));
@@ -492,4 +498,255 @@ fn a_name_is_1_to_64_characters_with_no_nul() {
     );
     assert_eq!(database::queries::admin_user_passkeys::NAME_CHARACTERS_MAX, 64);
     assert_eq!(database::queries::admin_user_passkeys::LIVE_MAX, 10);
+}
+
+async fn used(setup: &Setup, challenge: &webauthn::Challenge) -> Result<bool, database::Error> {
+    let challenge = challenge.clone();
+    let used = setup.database.read(async move |connection| {
+        database::queries::admin_user_auth_attempts::passkey_challenge_used(connection, &challenge)
+            .await
+    });
+    used.await
+}
+
+#[tokio::test]
+async fn a_passkey_sign_in_s_challenge_is_kept_on_its_attempt_and_is_used_once_by_anyone() {
+    let setup = setup().await.unwrap();
+    let first = admin(&setup, "first@example.com").await.unwrap();
+    let (signed, other) = (challenge(), challenge());
+    let recorded = signed.clone();
+
+    let attempt = setup.database.write(async move |connection| {
+        let attempt = database::queries::admin_user_auth_attempts::PasskeyAttempt::wrong(
+            database::queries::admin_user_auth_attempts::PasskeyUse::SignIn,
+            None,
+        );
+        database::queries::admin_user_auth_attempts::record_passkey(
+            connection,
+            first,
+            attempt,
+            &recorded,
+            client_address(),
+        )
+        .await
+    });
+    attempt.await.unwrap();
+
+    assert!(used(&setup, &signed).await.unwrap(), "the challenge signed with");
+    assert!(!used(&setup, &other).await.unwrap(), "another challenge");
+    let again = signed.clone();
+    let reused = setup.database.write(async move |connection| {
+        database::queries::admin_user_auth_attempts::record_passkey_sign_in_of_no_admin(
+            connection,
+            &again,
+            client_address(),
+        )
+        .await
+    });
+    let reused = reused.await.unwrap_err();
+    assert!(unique(&reused, "admin_user_auth_attempts_passkey_challenge_used_once"), "{reused:?}");
+    let fresh = other.clone();
+    let of_nobody = setup.database.write(async move |connection| {
+        database::queries::admin_user_auth_attempts::record_passkey_sign_in_of_no_admin(
+            connection,
+            &fresh,
+            client_address(),
+        )
+        .await
+    });
+    of_nobody.await.unwrap();
+    assert!(used(&setup, &other).await.unwrap(), "a challenge of no live passkey");
+}
+
+type Asserted = (database::types::AdminUserId, webauthn::PublicKey, webauthn::Counter);
+
+async fn for_assertion(
+    setup: &Setup,
+    credential_id: &webauthn::CredentialId,
+) -> Result<Option<Asserted>, database::Error> {
+    let credential_id = credential_id.clone();
+    let found = setup.database.read(async move |connection| {
+        database::queries::admin_user_passkeys::find_for_assertion(connection, &credential_id).await
+    });
+    Ok(found.await?.map(|found| (found.admin_user_id, found.public_key, found.counter)))
+}
+
+async fn any_live(
+    setup: &Setup,
+    admin_user_id: Option<database::types::AdminUserId>,
+) -> Result<bool, database::Error> {
+    let live = setup.database.read(async move |connection| {
+        database::queries::admin_user_passkeys::any_live_of_found(connection, admin_user_id).await
+    });
+    live.await
+}
+
+#[tokio::test]
+async fn a_live_passkey_is_found_by_its_credential_with_its_admin_and_its_counter_advances() {
+    let setup = setup().await.unwrap();
+    let first = admin(&setup, "first@example.com").await.unwrap();
+    let other = admin(&setup, "other@example.com").await.unwrap();
+    let laptop = credential();
+    let id = add(&setup, first, "Laptop", &laptop).await.unwrap();
+    let phone = credential();
+    add(&setup, other, "Phone", &phone).await.unwrap();
+
+    let found = for_assertion(&setup, &laptop.id).await.unwrap();
+
+    assert_eq!(found, Some((first, laptop.public_key.clone(), webauthn::Counter::Zero)));
+    let other_found = for_assertion(&setup, &phone.id).await.unwrap();
+    assert_eq!(other_found, Some((other, phone.public_key.clone(), webauthn::Counter::Zero)));
+    assert_eq!(for_assertion(&setup, &credential().id).await.unwrap(), None);
+    assert!(any_live(&setup, Some(first)).await.unwrap(), "the admin's passkey is live");
+    assert!(!any_live(&setup, None).await.unwrap(), "no admin has none");
+    let advanced = setup.database.write(async move |connection| {
+        let counter = webauthn::Counter::from(3);
+        database::queries::admin_user_passkeys::advance(connection, id, counter).await
+    });
+    advanced.await.unwrap();
+    let found = for_assertion(&setup, &laptop.id).await.unwrap();
+    assert_eq!(found, Some((first, laptop.public_key.clone(), webauthn::Counter::from(3))));
+    let kept = setup.database.write(async move |connection| {
+        let counter = webauthn::Counter::from(3);
+        database::queries::admin_user_passkeys::advance(connection, id, counter).await
+    });
+    assert!(kept.await.is_err(), "a counter that didn't grow");
+    remove(&setup, first, id).await.unwrap();
+    assert_eq!(for_assertion(&setup, &laptop.id).await.unwrap(), None);
+    assert!(!any_live(&setup, Some(first)).await.unwrap(), "the removed passkey isn't live");
+}
+
+#[tokio::test]
+async fn an_admin_s_live_passkeys_are_removed_on_a_host_at_once_and_another_s_are_kept() {
+    let setup = setup().await.unwrap();
+    let first = admin(&setup, "first@example.com").await.unwrap();
+    let other = admin(&setup, "other@example.com").await.unwrap();
+    add(&setup, first, "Laptop", &credential()).await.unwrap();
+    add(&setup, first, "Phone", &credential()).await.unwrap();
+    add(&setup, other, "Laptop", &credential()).await.unwrap();
+    let host =
+        database::queries::admin_users::Host::try_from("scaffold-7d9f8b6c4-x2k8q".to_owned())
+            .unwrap();
+    let removed_by = async |host: database::queries::admin_users::Host| {
+        let removed = setup.database.write(async move |connection| {
+            database::queries::admin_user_passkeys::remove_on_host(connection, first, &host).await
+        });
+        removed.await
+    };
+
+    let removed = removed_by(host.clone()).await.unwrap();
+
+    assert_eq!(removed, 2);
+    assert_eq!(live(&setup, first).await.unwrap(), []);
+    assert_eq!(live(&setup, other).await.unwrap().len(), 1);
+    assert_eq!(removed_by(host).await.unwrap(), 0);
+}
+
+async fn attempts(setup: &Setup) -> Vec<String> {
+    let (client, connection) =
+        tokio_postgres::connect(setup.test_database.url(), tokio_postgres::NoTls)
+            .await
+            .unwrap_or_else(|error| unreachable!("{error}"));
+    tokio::spawn(connection);
+    let select = "SELECT concat_ws(' ', kind, method, outcome, passkey_id)
+                  FROM admin_user_auth_attempts ORDER BY id";
+    let rows = client.query(select, &[]).await.unwrap_or_else(|error| unreachable!("{error}"));
+    rows.iter().map(|row| row.get(0)).collect()
+}
+
+#[tokio::test]
+async fn a_passkey_attempt_is_stored_by_passkey_with_its_outcome_and_steps_up_once_one_is_live() {
+    let setup = setup().await.unwrap();
+    let first = admin(&setup, "first@example.com").await.unwrap();
+    let gone = admin(&setup, "gone@example.com").await.unwrap();
+    let deactivated = setup.database.write(async move |connection| {
+        database::queries::admin_users::deactivate(connection, gone).await
+    });
+    deactivated.await.unwrap();
+    let laptop = add(&setup, first, "Laptop", &credential()).await.unwrap();
+    add(&setup, first, "Phone", &credential()).await.unwrap();
+    let signing_in = database::queries::admin_user_auth_attempts::PasskeyUse::SignIn;
+    let removing = database::queries::admin_user_auth_attempts::PasskeyUse::StepUp(
+        database::queries::admin_user_auth_attempts::StepUp::RemovePasskey,
+    );
+
+    let recorded = setup.database.write(async move |connection| {
+        for (id, attempt) in [
+            (
+                first,
+                database::queries::admin_user_auth_attempts::PasskeyAttempt::wrong(
+                    signing_in, None,
+                ),
+            ),
+            (
+                first,
+                database::queries::admin_user_auth_attempts::PasskeyAttempt::wrong(
+                    signing_in,
+                    Some(laptop),
+                ),
+            ),
+            (gone, database::queries::admin_user_auth_attempts::PasskeyAttempt::deactivated()),
+            (
+                first,
+                database::queries::admin_user_auth_attempts::PasskeyAttempt::wrong(
+                    removing,
+                    Some(laptop),
+                ),
+            ),
+        ] {
+            database::queries::admin_user_auth_attempts::record_passkey(
+                connection,
+                id,
+                attempt,
+                &challenge(),
+                client_address(),
+            )
+            .await?;
+        }
+        database::queries::admin_user_auth_attempts::record_passkey_sign_in_of_no_admin(
+            connection,
+            &challenge(),
+            client_address(),
+        )
+        .await
+    });
+    recorded.await.unwrap();
+
+    assert_eq!(
+        attempts(&setup).await,
+        [
+            "add_passkey password succeeded",
+            "add_passkey passkey succeeded 1",
+            "sign_in passkey wrong_passkey",
+            "sign_in passkey wrong_passkey 1",
+            "sign_in passkey deactivated",
+            "remove_passkey passkey wrong_passkey 1",
+            "sign_in passkey no_admin",
+        ]
+    );
+}
+
+#[test]
+fn a_live_passkey_makes_a_password_alone_miss_its_second_factor_and_changes_nothing_else() {
+    let live = database::queries::admin_user_auth_attempts::Passkeys::Live;
+    let none = database::queries::admin_user_auth_attempts::Passkeys::None;
+    let totp = database::queries::admin_user_auth_attempts::Given::Totp;
+    let code = database::queries::admin_user_auth_attempts::Given::RecoveryCode;
+    let cases = [
+        database::queries::admin_user_auth_attempts::SecondFactor::NotAsked,
+        database::queries::admin_user_auth_attempts::SecondFactor::Missing,
+        database::queries::admin_user_auth_attempts::SecondFactor::Wrong(totp),
+        database::queries::admin_user_auth_attempts::SecondFactor::Wrong(code),
+    ];
+    for second in cases {
+        let expected =
+            if second == database::queries::admin_user_auth_attempts::SecondFactor::NotAsked {
+                database::queries::admin_user_auth_attempts::SecondFactor::Missing
+            } else {
+                second
+            };
+
+        assert_eq!(second.asked_with(live), expected, "{second:?}");
+        assert_eq!(second.asked_with(none), second, "{second:?}");
+    }
 }

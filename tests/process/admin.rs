@@ -241,3 +241,48 @@ async fn admin_deactivate_deactivates_the_admin_of_the_email_on_stdin() {
         assert!(!stderr.contains("example.com"), "{stdin:?}: {stderr}");
     }
 }
+
+#[tokio::test]
+async fn admin_remove_passkeys_clears_the_admin_s_live_passkeys_on_this_host() {
+    let test_database = database::testing::test_database().await;
+    let name = "admin_remove_passkeys_clears";
+    let made = run(name, test_database.url(), KEYS, "admin@example.com\n").await;
+    assert!(made.status.success(), "{made:?}");
+    let client = client(test_database.url()).await;
+    let added = "INSERT INTO admin_user_auth_attempts (
+                   admin_user_id, kind, method, outcome, client_address, at
+                 ) SELECT id, 'add_passkey', 'password', 'succeeded', '203.0.113.7', now()
+                   FROM admin_users;
+                 INSERT INTO admin_user_passkeys (
+                   admin_user_id, name, credential_id, public_key, counter, added_at,
+                   added_by_attempt_id
+                 ) SELECT id, 'Laptop', decode('0a0a', 'hex'), decode('a5', 'hex'), 0, now(),
+                     (SELECT max(id) FROM admin_user_auth_attempts)
+                   FROM admin_users";
+    client.batch_execute(added).await.unwrap();
+
+    let removed =
+        run_command(name, "remove-passkeys", test_database.url(), KEYS, "Admin@Example.com\n")
+            .await;
+
+    assert_eq!(String::from_utf8(removed.stderr).unwrap(), "");
+    assert!(removed.status.success(), "{:?}", removed.status);
+    let stdout = String::from_utf8(removed.stdout).unwrap();
+    assert_eq!(stdout, "removed 1 passkeys, and the admin's session ended\n");
+    let select = "SELECT removed_on_host IS NOT NULL AND credential_id IS NULL
+                  FROM admin_user_passkeys";
+    assert!(client.query_one(select, &[]).await.unwrap().get::<_, bool>(0));
+    for (stdin, said) in [
+        ("admin@example.com\n", "the admin of that email has no live passkey"),
+        ("other@example.com\n", "no admin has that email"),
+        ("", "admin remove-passkeys: read no email from stdin"),
+    ] {
+        let refused = run_command(name, "remove-passkeys", test_database.url(), KEYS, stdin).await;
+
+        assert_eq!(refused.status.code(), Some(1), "{stdin:?}");
+        assert_eq!(String::from_utf8(refused.stdout).unwrap(), "", "{stdin:?}");
+        let stderr = String::from_utf8(refused.stderr).unwrap();
+        assert!(stderr.contains(said), "{stdin:?}: {stderr}");
+        assert!(!stderr.contains("example.com"), "{stdin:?}: {stderr}");
+    }
+}

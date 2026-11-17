@@ -28,7 +28,7 @@ impl std::fmt::Display for NotAToken {
 impl std::error::Error for NotAToken {}
 
 impl Token {
-    fn generate() -> Result<Self, getrandom::Error> {
+    pub(crate) fn generate() -> Result<Self, getrandom::Error> {
         let mut bytes = Box::new(zeroize::Zeroizing::new([0; _]));
         getrandom::fill(&mut **bytes)?;
         Ok(Self(bytes))
@@ -250,6 +250,11 @@ async fn record_sign_in(
         },
         Err(changed) => Err(changed),
     };
+    let passkeys = crate::features::admin_passkeys::passkeys_of_found(
+        connection,
+        admin.as_ref().map(|admin| admin.id),
+    );
+    let passkeys = passkeys.await?;
     let Some(admin) = admin else {
         database::queries::admin_user_auth_attempts::record_of_no_admin(
             connection,
@@ -276,6 +281,7 @@ async fn record_sign_in(
         database::queries::admin_user_auth_attempts::gate(&admin, locked_until, connection.now());
     let password =
         database::queries::admin_user_auth_attempts::PasswordCheck::from(&checked.verified);
+    let second = second.asked_with(passkeys);
     let attempt =
         database::queries::admin_user_auth_attempts::Attempt::sign_in(gate, password, second);
     let attempt_id = database::queries::admin_user_auth_attempts::record(
@@ -288,7 +294,9 @@ async fn record_sign_in(
     match attempt.outcome() {
         database::queries::admin_user_auth_attempts::SignIn::Succeeded(passed) => {
             crate::features::admin_totp::spend(connection, passed, attempt_id).await?;
-            let opened = open_session(connection, &admin, attempt_id, rehashed, digest).await?;
+            let opened =
+                open_session(connection, admin.id, &admin.password, attempt_id, rehashed, digest)
+                    .await?;
             Ok(Some(opened))
         },
         database::queries::admin_user_auth_attempts::SignIn::WrongPassword
@@ -299,20 +307,21 @@ async fn record_sign_in(
     }
 }
 
-async fn open_session(
+pub(crate) async fn open_session(
     connection: &mut database::WriteConnection<'_>,
-    admin: &database::queries::admin_users::Admin,
+    admin_user_id: database::types::AdminUserId,
+    password: &database::queries::admin_user_passwords::Password,
     attempt: database::types::AdminAuthAttemptId,
     rehashed: Option<&password::Hash>,
     digest: &database::queries::admin_sessions::TokenDigest,
 ) -> Result<bool, database::Error> {
     if let Some(hash) = rehashed {
-        database::queries::admin_user_passwords::rehash(connection, admin.id, hash).await?;
+        database::queries::admin_user_passwords::rehash(connection, admin_user_id, hash).await?;
     }
     let replaced = database::queries::admin_sessions::End::Replaced;
-    database::queries::admin_sessions::end_of(connection, admin.id, replaced).await?;
-    database::queries::admin_sessions::create(connection, admin.id, attempt, digest).await?;
-    Ok(password_must_change(&admin.password))
+    database::queries::admin_sessions::end_of(connection, admin_user_id, replaced).await?;
+    database::queries::admin_sessions::create(connection, admin_user_id, attempt, digest).await?;
+    Ok(password_must_change(password))
 }
 
 async fn rehash(

@@ -1,4 +1,5 @@
 pub mod admin_logs;
+pub mod admin_passkey_sign_in;
 pub mod admin_passkeys;
 pub mod admin_permissions;
 pub mod admin_sessions;

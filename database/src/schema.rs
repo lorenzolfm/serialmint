@@ -227,6 +227,7 @@ diesel::table! {
     use super::sql_types::AdminAuthMethod;
     use super::sql_types::AdminAuthOutcome;
     use super::sql_types::ClientAddress;
+    use super::sql_types::WebauthnChallenge;
 
     admin_user_auth_attempts (id) {
         id -> Int8,
@@ -237,6 +238,8 @@ diesel::table! {
         outcome -> AdminAuthOutcome,
         client_address -> ClientAddress,
         at -> Timestamptz,
+        passkey_challenge -> Nullable<WebauthnChallenge>,
+        passkey_id -> Nullable<Int4>,
     }
 }
 
@@ -246,6 +249,7 @@ diesel::table! {
     use super::sql_types::WebauthnCredentialId;
     use super::sql_types::WebauthnPublicKey;
     use super::sql_types::WebauthnCounter;
+    use super::sql_types::Hostname;
 
     admin_user_passkeys (id) {
         id -> Int4,
@@ -258,6 +262,7 @@ diesel::table! {
         added_by_attempt_id -> Int8,
         removed_at -> Nullable<Timestamptz>,
         removed_by_attempt_id -> Nullable<Int8>,
+        removed_on_host -> Nullable<Hostname>,
     }
 }
 

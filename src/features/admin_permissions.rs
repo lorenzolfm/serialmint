@@ -20,7 +20,10 @@ impl Rpc {
             | Self::BeginAddPasskey
             | Self::FinishAddPasskey
             | Self::ListPasskeys
-            | Self::RemovePasskey => Access::SelfService,
+            | Self::RemovePasskey
+            | Self::BeginPasskeySignIn
+            | Self::FinishPasskeySignIn
+            | Self::BeginPasskeyStepUp => Access::SelfService,
             Self::GrantPermission | Self::RevokePermission | Self::ListPermissions => {
                 Access::Permissioned
             },
@@ -197,13 +200,13 @@ async fn fresh(
     database: &database::Database,
     keys: &crate::features::admin_step_up::Keys<'_, impl seal::Open>,
     token: &crate::features::admin_sessions::Token,
-    credentials: crate::features::admin_step_up::Credentials,
+    proof: crate::features::admin_step_up::Proof,
 ) -> Result<
     Result<crate::features::admin_step_up::Fresh, Refused>,
     crate::features::admin_sessions::Error,
 > {
     let required = |_: Option<&_>| Ok::<(), std::convert::Infallible>(());
-    let read = crate::features::admin_step_up::read(database, keys, token, credentials, required);
+    let read = crate::features::admin_step_up::read(database, keys, token, proof, required);
     Ok(match read.await? {
         Ok((fresh, ())) => Ok(fresh),
         Err(crate::features::admin_step_up::Stopped::Refused(refused)) => {
@@ -240,10 +243,10 @@ pub async fn grant(
     database: &database::Database,
     keys: &crate::features::admin_step_up::Keys<'_, impl seal::Open>,
     token: &crate::features::admin_sessions::Token,
-    credentials: crate::features::admin_step_up::Credentials,
+    proof: crate::features::admin_step_up::Proof,
     grant: Grant,
 ) -> Result<GrantOutcome, crate::features::admin_sessions::Error> {
-    let fresh = match fresh(database, keys, token, credentials).await? {
+    let fresh = match fresh(database, keys, token, proof).await? {
         Ok(fresh) => fresh,
         Err(refused) => return Ok(GrantOutcome::Refused(refused)),
     };
@@ -318,10 +321,10 @@ pub async fn revoke(
     database: &database::Database,
     keys: &crate::features::admin_step_up::Keys<'_, impl seal::Open>,
     token: &crate::features::admin_sessions::Token,
-    credentials: crate::features::admin_step_up::Credentials,
+    proof: crate::features::admin_step_up::Proof,
     revoke: Revoke,
 ) -> Result<RevokeOutcome, crate::features::admin_sessions::Error> {
-    let fresh = match fresh(database, keys, token, credentials).await? {
+    let fresh = match fresh(database, keys, token, proof).await? {
         Ok(fresh) => fresh,
         Err(refused) => return Ok(RevokeOutcome::Refused(refused)),
     };
@@ -580,17 +583,29 @@ mod tests {
         credentials: crate::features::admin_step_up::Credentials,
         grant: crate::features::admin_permissions::Grant,
     ) -> crate::features::admin_permissions::GrantOutcome {
+        let proof = crate::features::admin_step_up::Proof::Password(credentials);
+        grant_by(setup, by, proof, grant).await
+    }
+
+    async fn grant_by(
+        setup: &crate::features::admin_sessions::tests::Setup,
+        by: &Signed,
+        proof: crate::features::admin_step_up::Proof,
+        grant: crate::features::admin_permissions::Grant,
+    ) -> crate::features::admin_permissions::GrantOutcome {
         let (cipher, indexes) = (seal::testing::cipher(), blind_index::testing::indexes());
+        let relying_party = crate::features::admin_step_up::tests::relying_party();
         let keys = crate::features::admin_step_up::Keys {
             hasher: &setup.hasher,
             cipher: &cipher,
             indexes: &indexes,
+            relying_party: &relying_party,
         };
         let granted = crate::features::admin_permissions::grant(
             &setup.database,
             &keys,
             &by.token,
-            credentials,
+            proof,
             grant,
         );
         granted.await.unwrap()
@@ -628,13 +643,26 @@ mod tests {
         from: database::types::Uuidv7,
         name: &str,
     ) -> crate::features::admin_permissions::RevokeOutcome {
+        let nothing = crate::features::admin_totp::Offered::Nothing;
+        let proof = crate::features::admin_step_up::Proof::Password(signed(password, nothing));
+        revoke_by(setup, by, proof, from, name).await
+    }
+
+    async fn revoke_by(
+        setup: &crate::features::admin_sessions::tests::Setup,
+        by: &Signed,
+        proof: crate::features::admin_step_up::Proof,
+        from: database::types::Uuidv7,
+        name: &str,
+    ) -> crate::features::admin_permissions::RevokeOutcome {
         let (cipher, indexes) = (seal::testing::cipher(), blind_index::testing::indexes());
+        let relying_party = crate::features::admin_step_up::tests::relying_party();
         let keys = crate::features::admin_step_up::Keys {
             hasher: &setup.hasher,
             cipher: &cipher,
             indexes: &indexes,
+            relying_party: &relying_party,
         };
-        let nothing = crate::features::admin_totp::Offered::Nothing;
         let revoke = crate::features::admin_permissions::Revoke {
             admin: from,
             permission: permission(name),
@@ -643,7 +671,7 @@ mod tests {
             &setup.database,
             &keys,
             &by.token,
-            signed(password, nothing),
+            proof,
             revoke,
         );
         revoked.await.unwrap()
@@ -683,6 +711,9 @@ mod tests {
             "FinishAddPasskey",
             "ListPasskeys",
             "RemovePasskey",
+            "BeginPasskeySignIn",
+            "FinishPasskeySignIn",
+            "BeginPasskeyStepUp",
         ];
         let permissioned = ["GrantPermission", "RevokePermission", "ListPermissions"];
 
@@ -1050,10 +1081,12 @@ mod tests {
         let missing = missing.await;
         let granted = grant_with(&setup, &first, signed(new, code()), grant).await;
         let (cipher, indexes) = (seal::testing::cipher(), blind_index::testing::indexes());
+        let relying_party = crate::features::admin_step_up::tests::relying_party();
         let keys = crate::features::admin_step_up::Keys {
             hasher: &setup.hasher,
             cipher: &cipher,
             indexes: &indexes,
+            relying_party: &relying_party,
         };
         let revoke = crate::features::admin_permissions::Revoke {
             admin: other.public_id,
@@ -1063,7 +1096,7 @@ mod tests {
             &setup.database,
             &keys,
             &first.token,
-            signed(new, code()),
+            crate::features::admin_step_up::Proof::Password(signed(new, code())),
             revoke,
         )
         .await;
@@ -1091,6 +1124,59 @@ mod tests {
                 "grant_permission succeeded 203.0.113.7",
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn a_passkey_steps_up_to_grant_and_to_revoke_and_the_password_alone_then_doesn_t() {
+        let setup = crate::features::admin_sessions::tests::setup().await;
+        let first = first(&setup).await;
+        let other = other(&setup, OTHER).await;
+        let granted = grant(&setup, &first, other.public_id, "GrantPermission", NEVER).await;
+        assert_eq!(granted, crate::features::admin_permissions::GrantOutcome::Granted);
+        let for_revoking = grant(&setup, &other, first.public_id, "RevokePermission", NEVER).await;
+        assert_eq!(for_revoking, crate::features::admin_permissions::GrantOutcome::Granted);
+        let passkeys = crate::features::admin_passkeys::tests::first_passkey;
+        let mut laptop = passkeys(&setup, &first.token, "Laptop").await;
+        let new = crate::features::admin_sessions::tests::NEW;
+
+        let alone = grant(&setup, &first, other.public_id, "ListPermissions", NEVER).await;
+        let proof =
+            crate::features::admin_passkeys::tests::by_passkey(&setup, &first.token, &mut laptop);
+        let list = crate::features::admin_permissions::Grant {
+            admin: other.public_id,
+            permission: permission("ListPermissions"),
+            expiry: NEVER,
+        };
+        let granted = grant_by(&setup, &first, proof.await, list).await;
+        let alone_revoking =
+            revoke_with(&setup, &first, new, other.public_id, "ListPermissions").await;
+        let proof =
+            crate::features::admin_passkeys::tests::by_passkey(&setup, &first.token, &mut laptop);
+        let revoked =
+            revoke_by(&setup, &first, proof.await, other.public_id, "ListPermissions").await;
+
+        let wrong = crate::features::admin_permissions::Refused::StepUp(
+            crate::features::admin_step_up::Refused::WrongCredentials,
+        );
+        assert_eq!(alone, crate::features::admin_permissions::GrantOutcome::Refused(wrong));
+        assert_eq!(granted, crate::features::admin_permissions::GrantOutcome::Granted);
+        assert_eq!(
+            alone_revoking,
+            crate::features::admin_permissions::RevokeOutcome::Refused(wrong)
+        );
+        assert_eq!(revoked, crate::features::admin_permissions::RevokeOutcome::Revoked);
+        let attempts = setup.attempts().await;
+        assert_eq!(
+            attempts[attempts.len() - 4..],
+            [
+                "grant_permission missing_second_factor 203.0.113.7",
+                "grant_permission succeeded 203.0.113.7",
+                "revoke_permission missing_second_factor 203.0.113.7",
+                "revoke_permission succeeded 203.0.113.7",
+            ]
+        );
+        let grants = grants(&setup).await;
+        assert_eq!(grants.last().unwrap(), &format!("2 {} 1 never 1", path("ListPermissions")));
     }
 
     #[tokio::test]

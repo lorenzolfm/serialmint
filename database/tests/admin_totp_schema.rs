@@ -849,7 +849,7 @@ async fn a_deactivated_admin_s_totp_and_codes_change_no_more() {
 #[tokio::test]
 async fn an_attempt_asks_for_a_second_factor_exactly_when_its_admin_s_totp_is_on() {
     let (_test_database, client) = setup(&[]).await.unwrap();
-    let when = "admin_user_auth_attempts_second_factor_when_the_totp_is_on";
+    let when = "admin_user_auth_attempts_second_factor_when_one_is_on";
     let off = vec![
         check(
             "a missing second factor while TOTP is off",

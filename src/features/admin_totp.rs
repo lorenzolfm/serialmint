@@ -522,9 +522,9 @@ pub async fn remove(
     database: &database::Database,
     keys: &crate::features::admin_step_up::Keys<'_, impl seal::Open>,
     token: &crate::features::admin_sessions::Token,
-    credentials: crate::features::admin_step_up::Credentials,
+    proof: crate::features::admin_step_up::Proof,
 ) -> Result<RemoveOutcome, crate::features::admin_sessions::Error> {
-    let read = crate::features::admin_step_up::read(database, keys, token, credentials, totp_on);
+    let read = crate::features::admin_step_up::read(database, keys, token, proof, totp_on);
     let (fresh, totp_id) = match read.await? {
         Ok(read) => read,
         Err(crate::features::admin_step_up::Stopped::Refused(refused)) => {
@@ -669,21 +669,30 @@ pub(crate) mod tests {
         password: &str,
         offered: crate::features::admin_totp::Offered,
     ) -> crate::features::admin_totp::RemoveOutcome {
-        let cipher = seal::testing::cipher();
-        let indexes = blind_index::testing::indexes();
-        let keys = crate::features::admin_step_up::Keys {
-            hasher: &setup.hasher,
-            cipher: &cipher,
-            indexes: &indexes,
-        };
         let credentials = crate::features::admin_step_up::Credentials {
             password: password::Password::try_from(password.to_owned()).unwrap(),
             offered,
             client_address: crate::features::admin_sessions::tests::client_address(),
         };
-        crate::features::admin_totp::remove(&setup.database, &keys, token, credentials)
-            .await
-            .unwrap()
+        let proof = crate::features::admin_step_up::Proof::Password(credentials);
+        removed_by(setup, token, proof).await
+    }
+
+    async fn removed_by(
+        setup: &crate::features::admin_sessions::tests::Setup,
+        token: &crate::features::admin_sessions::Token,
+        proof: crate::features::admin_step_up::Proof,
+    ) -> crate::features::admin_totp::RemoveOutcome {
+        let cipher = seal::testing::cipher();
+        let indexes = blind_index::testing::indexes();
+        let relying_party = crate::features::admin_step_up::tests::relying_party();
+        let keys = crate::features::admin_step_up::Keys {
+            hasher: &setup.hasher,
+            cipher: &cipher,
+            indexes: &indexes,
+            relying_party: &relying_party,
+        };
+        crate::features::admin_totp::remove(&setup.database, &keys, token, proof).await.unwrap()
     }
 
     pub(crate) async fn turned_on(
@@ -1066,6 +1075,25 @@ pub(crate) mod tests {
         let row = "SELECT count(*) FILTER (WHERE secret IS NULL)::int8 FROM admin_user_totps";
         let cleared: i64 = setup.client.query_one(row, &[]).await.unwrap().get(0);
         assert_eq!(cleared, 2);
+    }
+
+    #[tokio::test]
+    async fn a_passkey_steps_up_to_remove_totp_and_one_where_totp_is_off_is_refused_as_off() {
+        let setup = crate::features::admin_sessions::tests::setup().await;
+        let token = full(&setup).await;
+        let passkeys = crate::features::admin_passkeys::tests::first_passkey;
+        let mut laptop = passkeys(&setup, &token, "Laptop").await;
+        turned_on(&setup, &token).await;
+
+        let proof = crate::features::admin_passkeys::tests::by_passkey(&setup, &token, &mut laptop);
+        let removed = removed_by(&setup, &token, proof.await).await;
+
+        assert!(matches!(removed, crate::features::admin_totp::RemoveOutcome::Removed));
+        assert_eq!(last_attempt(&setup).await, "remove_totp passkey succeeded");
+        let proof = crate::features::admin_passkeys::tests::by_passkey(&setup, &token, &mut laptop);
+        let off = removed_by(&setup, &token, proof.await).await;
+        assert!(matches!(off, crate::features::admin_totp::RemoveOutcome::TotpOff));
+        assert_eq!(last_attempt(&setup).await, "remove_totp passkey succeeded");
     }
 
     #[tokio::test]

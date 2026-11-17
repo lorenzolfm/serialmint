@@ -200,6 +200,11 @@ impl Database {
         self.pool.close();
     }
 
+    #[must_use]
+    pub fn now(&self) -> crate::TransactionAt {
+        crate::TransactionAt::new((self.clock)())
+    }
+
     pub async fn read<T, Body>(&self, body: Body) -> Result<T, crate::error::Error>
     where
         Body: AsyncFn(&mut crate::connection::ReadConnection<'_>) -> Result<T, crate::error::Error>,

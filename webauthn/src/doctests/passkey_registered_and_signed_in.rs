@@ -5,7 +5,14 @@ let response = authenticator.register(&relying_party, &challenge);
 let credential = relying_party.verify_registration(&challenge, &response.registration()).unwrap();
 let challenge = webauthn::Challenge::generate().unwrap();
 let response = authenticator.assert(&relying_party, &challenge);
+let user_handle = b"the user's handle";
 let counter = relying_party
-    .verify_assertion(&challenge, &credential.public_key, credential.counter, &response.assertion())
+    .verify_assertion(
+        &challenge,
+        user_handle,
+        &credential.public_key,
+        credential.counter,
+        &response.assertion(),
+    )
     .unwrap();
 assert_eq!(counter, webauthn::Counter::from(1));

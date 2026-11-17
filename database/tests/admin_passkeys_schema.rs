@@ -19,10 +19,26 @@ fn at(offset: &str) -> String {
 
 fn attempt(by: i32, kind: &str, offset: &str) -> String {
     format!(
-        "INSERT INTO admin_user_auth_attempts (
-           admin_user_id, kind, method, outcome, client_address, at
-         ) VALUES ({by}, '{kind}', 'password', 'succeeded', '203.0.113.7', {})",
+        "WITH live AS (
+           SELECT min(id) AS passkey_id FROM admin_user_passkeys
+           WHERE removed_at IS NULL AND admin_user_id = {by}
+         )
+         INSERT INTO admin_user_auth_attempts (
+           admin_user_id, kind, method, outcome, client_address, at, passkey_challenge, passkey_id
+         )
+         SELECT {by}, '{kind}',
+           (CASE WHEN passkey_id IS NULL THEN 'password' ELSE 'passkey' END)::admin_auth_method,
+           'succeeded', '203.0.113.7', {}, CASE WHEN passkey_id IS NOT NULL THEN {A_CHALLENGE} END,
+           passkey_id
+         FROM live",
         at(offset)
+    )
+}
+
+fn live_passkey_of(admin: i32) -> String {
+    format!(
+        "(SELECT min(id) FROM admin_user_passkeys
+          WHERE removed_at IS NULL AND admin_user_id = {admin})"
     )
 }
 
@@ -267,9 +283,9 @@ async fn a_passkey_changes_only_as_it_is_removed_once_by_its_attempt_and_keeps_i
             "admin_user_passkeys_fixed",
         ),
         check(
-            "its counter moved",
-            format!("{changed} counter = 1 {of_it}"),
-            "admin_user_passkeys_fixed",
+            "its counter kept as it was used",
+            format!("{changed} counter = 0 {of_it}"),
+            "admin_user_passkeys_counter_grows",
         ),
         check(
             "its credential swapped",
@@ -284,7 +300,7 @@ async fn a_passkey_changes_only_as_it_is_removed_once_by_its_attempt_and_keeps_i
         check(
             "removed with no attempt",
             update(1, "Laptop", "2 minutes").replace(LAST_ATTEMPT, "NULL"),
-            "admin_user_passkeys_removed_with_its_attempt",
+            "admin_user_passkeys_removed_by_an_attempt_or_on_a_host",
         ),
         check(
             "removed by the attempt that added it",
@@ -415,7 +431,7 @@ async fn a_challenge_is_of_an_admin_active_while_it_is_pending_and_is_only_ever_
 
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     client.batch_execute(&begin(1, 1, "add_passkey", "2 minutes")).await.unwrap();
-    client.batch_execute(&begin(1, 2, "sign_in", "2 minutes")).await.unwrap();
+    client.batch_execute(&begin(1, 2, "step_up", "2 minutes")).await.unwrap();
     let pending = vec![
         unique(
             "a second pending one of the admin's ceremony",
@@ -453,7 +469,7 @@ async fn a_challenge_is_of_an_admin_active_while_it_is_pending_and_is_only_ever_
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     client.batch_execute(&format!("DELETE FROM admin_passkey_challenges {of_it}")).await.unwrap();
     let left = "SELECT ceremony::text FROM admin_passkey_challenges";
-    assert_eq!(client.query_one(left, &[]).await.unwrap().get::<_, String>(0), "sign_in");
+    assert_eq!(client.query_one(left, &[]).await.unwrap().get::<_, String>(0), "step_up");
     client.batch_execute("DELETE FROM admin_passkey_challenges").await.unwrap();
     client.batch_execute(&deactivate(1, "4 minutes")).await.unwrap();
 }
@@ -520,4 +536,412 @@ async fn a_passkey_s_columns_hold_what_webauthn_and_its_name_allow() {
         .replace("decode('a501020326', 'hex')", &bytes(public_key_max))
         .replace(", 0,", ", 4294967295,");
     client.batch_execute(&widest).await.unwrap();
+}
+
+const HOST: &str = "scaffold-7d9f8b6c4-x2k8q";
+
+fn signed_in(of: i32, offset: &str) -> String {
+    format!(
+        "INSERT INTO admin_user_auth_attempts (
+           admin_user_id, kind, method, outcome, client_address, at
+         ) VALUES ({of}, 'sign_in', 'password', 'succeeded', '203.0.113.7', {at});
+         INSERT INTO admin_sessions (
+           admin_user_id, token_sha256, created_at, last_seen_at, sign_in_attempt_id
+         ) VALUES ({of}, decode(repeat('03', 32), 'hex'), {at}, {at}, {LAST_ATTEMPT})",
+        at = at(offset)
+    )
+}
+
+fn removed_on_host(of: i32, host: &str, offset: &str) -> String {
+    format!(
+        "UPDATE admin_user_passkeys SET credential_id = NULL, public_key = NULL, removed_at = {},
+           removed_on_host = '{host}'
+         WHERE admin_user_id = {of} AND removed_at IS NULL",
+        at(offset)
+    )
+}
+
+fn session_ended(of: i32, by: &str, offset: &str) -> String {
+    format!(
+        "UPDATE admin_sessions SET token_sha256 = NULL, ended_at = {}, ended_by = '{by}'
+         WHERE admin_user_id = {of} AND ended_at IS NULL",
+        at(offset)
+    )
+}
+
+const A_CHALLENGE: &str = "decode(md5(random()::text) || md5(random()::text), 'hex')";
+
+fn tried(by: i32, kind: &str, method: &str, outcome: &str, offset: &str) -> String {
+    let named = if method == "passkey" && outcome == "succeeded" {
+        live_passkey_of(by)
+    } else {
+        "NULL".to_owned()
+    };
+    tried_naming(by, kind, method, outcome, &named, offset)
+}
+
+fn tried_naming(
+    by: i32,
+    kind: &str,
+    method: &str,
+    outcome: &str,
+    passkey: &str,
+    offset: &str,
+) -> String {
+    let challenge = if method == "passkey" { A_CHALLENGE } else { "NULL" };
+    format!(
+        "INSERT INTO admin_user_auth_attempts (
+           admin_user_id, kind, method, outcome, client_address, at, passkey_challenge, passkey_id
+         ) VALUES (
+           {by}, '{kind}', '{method}', '{outcome}', '203.0.113.7', {}, {challenge}, {passkey}
+         )",
+        at(offset)
+    )
+}
+
+#[tokio::test]
+async fn a_live_passkey_s_counter_grows_as_it_is_used_and_never_falls() {
+    let laptop = add(1, "Laptop", 1, "1 minute");
+    let (_test_database, client) = setup(&[&laptop]).await.unwrap();
+    let changed = "UPDATE admin_user_passkeys SET";
+    let of_it = "WHERE name = 'Laptop'";
+    let counter = |value: u32| format!("{changed} counter = {value} {of_it}");
+    client.batch_execute(&counter(5)).await.unwrap();
+
+    let refusals = vec![
+        check("kept as it was", counter(5), "admin_user_passkeys_counter_grows"),
+        check("fallen", counter(4), "admin_user_passkeys_counter_grows"),
+        check(
+            "grown with its key",
+            format!("{changed} counter = 6, public_key = decode('a5', 'hex') {of_it}"),
+            "admin_user_passkeys_changed_only_by_removal",
+        ),
+        check(
+            "grown with its name",
+            format!("{changed} counter = 6, name = 'Phone' {of_it}"),
+            "admin_user_passkeys_fixed",
+        ),
+    ];
+    let wrong = wrong_of(&client, refusals).await;
+
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    client.batch_execute(&counter(u32::MAX)).await.unwrap();
+    client.batch_execute(&remove(1, "Laptop", "2 minutes")).await.unwrap();
+    let removed = vec![check(
+        "a removed one's counter moved",
+        format!("{changed} counter = counter {of_it}"),
+        "admin_user_passkeys_removed_fixed",
+    )];
+    let wrong = wrong_of(&client, removed).await;
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    let select = "SELECT counter FROM admin_user_passkeys";
+    let counter: i64 = client.query_one(select, &[]).await.unwrap().get(0);
+    assert_eq!(counter, i64::from(u32::MAX));
+}
+
+#[tokio::test]
+async fn a_passkey_removed_on_a_host_takes_no_attempt_and_ends_its_admin_s_session_with_it() {
+    let states = [signed_in(1, "30 seconds"), add(1, "Laptop", 1, "1 minute")];
+    let phone = add(1, "Phone", 2, "90 seconds");
+    let (_test_database, client) = setup(&[&states[0], &states[1], &phone]).await.unwrap();
+    let changed = "UPDATE admin_user_passkeys SET";
+
+    let refusals = vec![
+        check(
+            "by an attempt and on a host",
+            format!(
+                "{};
+                 {changed} credential_id = NULL, public_key = NULL, removed_at = {},
+                   removed_by_attempt_id = {LAST_ATTEMPT}, removed_on_host = '{HOST}'
+                 WHERE name = 'Laptop'",
+                attempt(1, "remove_passkey", "2 minutes"),
+                at("2 minutes")
+            ),
+            "admin_user_passkeys_removed_by_one",
+        ),
+        check(
+            "by neither",
+            format!(
+                "{changed} credential_id = NULL, public_key = NULL, removed_at = {}
+                 WHERE name = 'Laptop'",
+                at("2 minutes")
+            ),
+            "admin_user_passkeys_removed_by_an_attempt_or_on_a_host",
+        ),
+        check(
+            "a host named while live",
+            format!("{changed} removed_on_host = '{HOST}' WHERE name = 'Laptop'"),
+            "admin_user_passkeys_changed_only_by_removal",
+        ),
+        check(
+            "on a host that is not one",
+            removed_on_host(1, "Not A Host", "2 minutes"),
+            "hostname_of_a_host",
+        ),
+        check(
+            "the session ended by a removal that wasn't",
+            session_ended(1, "passkeys_removed", "2 minutes"),
+            "admin_sessions_ended_by_its_passkeys_removal",
+        ),
+        check(
+            "removed on a host with its admin's session live",
+            removed_on_host(1, HOST, "2 minutes"),
+            "admin_user_passkeys_removed_on_a_host_without_a_session",
+        ),
+        check(
+            "one of two removed on a host",
+            format!(
+                "{} AND name = 'Laptop';
+                 {}",
+                removed_on_host(1, HOST, "2 minutes"),
+                session_ended(1, "passkeys_removed", "2 minutes")
+            ),
+            "admin_user_passkeys_removed_on_a_host_all_at_once",
+        ),
+    ];
+    let wrong = wrong_of(&client, refusals).await;
+
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    let removed = format!(
+        "{};
+         {}",
+        removed_on_host(1, HOST, "2 minutes"),
+        session_ended(1, "passkeys_removed", "2 minutes")
+    );
+    client.batch_execute(&removed).await.unwrap();
+    assert_eq!(
+        passkeys(&client).await.unwrap(),
+        ["1 Laptop cleared removed", "1 Phone cleared removed"]
+    );
+    let select = "SELECT count(*) FROM admin_user_passkeys WHERE removed_on_host IS NOT NULL
+                    AND removed_by_attempt_id IS NULL";
+    assert_eq!(client.query_one(select, &[]).await.unwrap().get::<_, i64>(0), 2);
+    let select = "SELECT ended_by::text FROM admin_sessions";
+    let ended: String = client.query_one(select, &[]).await.unwrap().get(0);
+    assert_eq!(ended, "passkeys_removed");
+}
+
+fn signed_with(challenge: &str, kind: &str, method: &str, outcome: &str) -> String {
+    format!(
+        "INSERT INTO admin_user_auth_attempts (
+           admin_user_id, kind, method, outcome, client_address, at, passkey_challenge
+         ) VALUES (1, '{kind}', '{method}', '{outcome}', '203.0.113.7', {}, {challenge})",
+        at("1 minute")
+    )
+}
+
+#[tokio::test]
+async fn a_passkey_attempt_alone_holds_its_challenge_and_holds_it_once() {
+    let (_test_database, client) = setup(&[]).await.unwrap();
+    let one = format!("decode(repeat('01', {}), 'hex')", webauthn::CHALLENGE_BYTES);
+    let two = format!("decode(repeat('02', {}), 'hex')", webauthn::CHALLENGE_BYTES);
+    let short = format!("decode(repeat('01', {}), 'hex')", webauthn::CHALLENGE_BYTES - 1);
+    let with = "admin_user_auth_attempts_passkey_with_its_challenge";
+    client.batch_execute(&signed_with(&one, "sign_in", "passkey", "wrong_passkey")).await.unwrap();
+    let stepped_up = signed_with(&two, "grant_permission", "passkey", "wrong_passkey");
+    client.batch_execute(&stepped_up).await.unwrap();
+
+    let refusals = vec![
+        check(
+            "a passkey sign-in with none",
+            signed_with("NULL", "sign_in", "passkey", "wrong_passkey"),
+            with,
+        ),
+        check(
+            "a password sign-in with one",
+            signed_with(A_CHALLENGE, "sign_in", "password", "wrong_password"),
+            with,
+        ),
+        check(
+            "a passkey step-up with none",
+            signed_with("NULL", "grant_permission", "passkey", "wrong_passkey"),
+            with,
+        ),
+        check(
+            "a password step-up with one",
+            signed_with(A_CHALLENGE, "grant_permission", "password", "wrong_password"),
+            with,
+        ),
+        unique(
+            "a step-up's challenge used again by a sign-in",
+            signed_with(&two, "sign_in", "passkey", "wrong_passkey"),
+            "admin_user_auth_attempts_passkey_challenge_used_once",
+        ),
+        check(
+            "a byte short",
+            signed_with(&short, "sign_in", "passkey", "wrong_passkey"),
+            "webauthn_challenge_of_32_bytes",
+        ),
+        unique(
+            "used again",
+            signed_with(&one, "sign_in", "passkey", "wrong_passkey"),
+            "admin_user_auth_attempts_passkey_challenge_used_once",
+        ),
+    ];
+    let wrong = wrong_of(&client, refusals).await;
+
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    let sign_in = client.batch_execute(&begin(1, 2, "sign_in", "1 minute")).await.unwrap_err();
+    let code = sign_in.as_db_error().map(|error| error.code().clone());
+    assert_eq!(code, Some(tokio_postgres::error::SqlState::INVALID_TEXT_REPRESENTATION));
+    let select = "SELECT enum_range(NULL::admin_passkey_ceremony)::text";
+    let ceremonies: String = client.query_one(select, &[]).await.unwrap().get(0);
+    assert_eq!(ceremonies, "{add_passkey,step_up}");
+}
+
+#[tokio::test]
+async fn a_passkey_attempt_is_never_locked_out_counts_for_no_lockout_and_needs_a_live_one() {
+    let (_test_database, client) = setup(&[]).await.unwrap();
+
+    let refusals = vec![
+        check(
+            "a passkey sign-in with no live passkey",
+            tried(1, "sign_in", "passkey", "succeeded", "1 minute"),
+            "admin_user_auth_attempts_succeeded_by_its_passkey",
+        ),
+        check(
+            "a wrong passkey of a password",
+            tried(1, "sign_in", "password", "wrong_passkey", "1 minute"),
+            "admin_user_auth_attempts_wrong_passkey_of_a_passkey",
+        ),
+        check(
+            "a passkey with a wrong password",
+            tried(1, "sign_in", "passkey", "wrong_password", "1 minute"),
+            "admin_user_auth_attempts_passkey_outcomes",
+        ),
+        check(
+            "a passkey locked out",
+            tried(1, "sign_in", "passkey", "locked_out", "1 minute"),
+            "admin_user_auth_attempts_passkey_outcomes",
+        ),
+        check(
+            "a password changed with a passkey",
+            tried(1, "change_password", "passkey", "wrong_passkey", "1 minute"),
+            "admin_user_auth_attempts_passkey_changes_no_password",
+        ),
+        check(
+            "a passkey attempt of an email",
+            format!(
+                "INSERT INTO admin_user_auth_attempts (
+                   email_blind_index, kind, method, outcome, client_address, at, passkey_challenge
+                 ) VALUES (
+                   decode(repeat('09', 32), 'hex'), 'sign_in', 'passkey', 'no_admin',
+                   '203.0.113.7', now(), {A_CHALLENGE}
+                 )"
+            ),
+            "admin_user_auth_attempts_passkey_of_no_email",
+        ),
+        check(
+            "a password attempt of no admin and no email",
+            "INSERT INTO admin_user_auth_attempts (kind, method, outcome, client_address, at)
+             VALUES ('sign_in', 'password', 'no_admin', '203.0.113.7', now())"
+                .to_owned(),
+            "admin_user_auth_attempts_of_an_admin_or_an_email",
+        ),
+    ];
+    let wrong = wrong_of(&client, refusals).await;
+
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    client
+        .batch_execute(&tried(1, "sign_in", "passkey", "wrong_passkey", "1 minute"))
+        .await
+        .unwrap();
+    let no_admin = format!(
+        "INSERT INTO admin_user_auth_attempts (
+           kind, method, outcome, client_address, at, passkey_challenge
+         ) VALUES ('sign_in', 'passkey', 'no_admin', '203.0.113.7', now(), {A_CHALLENGE})"
+    );
+    client.batch_execute(&no_admin).await.unwrap();
+    client.batch_execute(&add(1, "Laptop", 1, "2 minutes")).await.unwrap();
+    let laptop = live_passkey_of(1);
+    let with_a_passkey = vec![
+        check(
+            "the password alone signs in",
+            tried(1, "sign_in", "password", "succeeded", "3 minutes"),
+            "admin_user_auth_attempts_password_alone_without_a_passkey",
+        ),
+        check(
+            "the password alone steps up",
+            tried(1, "grant_permission", "password", "succeeded", "3 minutes"),
+            "admin_user_auth_attempts_password_alone_without_a_passkey",
+        ),
+        check(
+            "a password change missing a second factor",
+            tried(1, "change_password", "password", "missing_second_factor", "3 minutes"),
+            "admin_user_auth_attempts_second_factor_when_one_is_on",
+        ),
+        check(
+            "a password attempt naming a passkey",
+            tried_naming(1, "sign_in", "password", "wrong_password", &laptop, "3 minutes"),
+            "admin_user_auth_attempts_passkey_id_of_a_checked_passkey",
+        ),
+        check(
+            "an attempt of no admin naming a passkey",
+            format!(
+                "INSERT INTO admin_user_auth_attempts (
+                   kind, method, outcome, client_address, at, passkey_challenge, passkey_id
+                 ) VALUES (
+                   'sign_in', 'passkey', 'no_admin', '203.0.113.7', now(), {A_CHALLENGE},
+                   {laptop}
+                 )"
+            ),
+            "admin_user_auth_attempts_passkey_id_of_a_checked_passkey",
+        ),
+        (
+            "naming another admin's passkey",
+            tried_naming(2, "sign_in", "passkey", "succeeded", &laptop, "3 minutes"),
+            tokio_postgres::error::SqlState::FOREIGN_KEY_VIOLATION,
+            "admin_user_auth_attempts_passkey_of_its_admin",
+        ),
+    ];
+    let wrong = wrong_of(&client, with_a_passkey).await;
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    let found_wrong = tried_naming(1, "sign_in", "passkey", "wrong_passkey", &laptop, "3 minutes");
+    client.batch_execute(&found_wrong).await.unwrap();
+    let phone = format!(
+        "{};
+         {}",
+        add(1, "Phone", 2, "3 minutes"),
+        remove(1, "Phone", "3 minutes")
+    );
+    client.batch_execute(&phone).await.unwrap();
+    let removed = "(SELECT id FROM admin_user_passkeys WHERE name = 'Phone')";
+    let named_removed = vec![check(
+        "naming a removed passkey",
+        tried_naming(1, "sign_in", "passkey", "wrong_passkey", removed, "3 minutes"),
+        "admin_user_auth_attempts_passkey_of_a_live_one",
+    )];
+    let wrong = wrong_of(&client, named_removed).await;
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    let missing = tried(1, "sign_in", "password", "missing_second_factor", "3 minutes");
+    client.batch_execute(&missing).await.unwrap();
+    for _ in 0..4 {
+        let wrong = tried(1, "sign_in", "password", "wrong_password", "4 minutes");
+        client.batch_execute(&wrong).await.unwrap();
+    }
+    for _ in 0..3 {
+        let wrong = tried(1, "sign_in", "passkey", "wrong_passkey", "4 minutes");
+        client.batch_execute(&wrong).await.unwrap();
+    }
+    let locked = format!("SELECT admin_users_locked_until(1) = {}", at("5 minutes"));
+    assert!(client.query_one(&locked, &[]).await.unwrap().get::<_, bool>(0));
+    let signed_in_by_passkey = format!(
+        "BEGIN;
+         {};
+         INSERT INTO admin_sessions (
+           admin_user_id, token_sha256, created_at, last_seen_at, sign_in_attempt_id
+         ) VALUES (1, decode(repeat('03', 32), 'hex'), {at}, {at}, {LAST_ATTEMPT});
+         COMMIT",
+        tried(1, "sign_in", "passkey", "succeeded", "4 minutes"),
+        at = at("4 minutes")
+    );
+    client.batch_execute(&signed_in_by_passkey).await.unwrap();
+    assert!(client.query_one(&locked, &[]).await.unwrap().get::<_, bool>(0));
+    let still_locked = vec![check(
+        "a wrong password after a passkey sign-in, not locked out",
+        tried(1, "sign_in", "password", "wrong_password", "4 minutes"),
+        "admin_user_auth_attempts_locked_out_when_the_admin_is",
+    )];
+    let wrong = wrong_of(&client, still_locked).await;
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
