@@ -24,9 +24,11 @@ impl Rpc {
             | Self::BeginPasskeySignIn
             | Self::FinishPasskeySignIn
             | Self::BeginPasskeyStepUp => Access::SelfService,
-            Self::GrantPermission | Self::RevokePermission | Self::ListPermissions => {
-                Access::Permissioned
-            },
+            Self::GrantPermission
+            | Self::RevokePermission
+            | Self::ListPermissions
+            | Self::SetCronEnabled
+            | Self::ListCrons => Access::Permissioned,
         }
     }
 
@@ -58,10 +60,21 @@ const _: () = assert!(matches!(Rpc::GrantPermission.access(), Access::Permission
 
 const _: () = assert!(matches!(Rpc::RevokePermission.access(), Access::Permissioned));
 
+const _: () = assert!(matches!(Rpc::SetCronEnabled.access(), Access::Permissioned));
+
+const SET_CRON_ENABLED_NAME: &[u8] = database::queries::crons::SET_CRON_ENABLED.name().as_bytes();
+
+const _: () = assert!(
+    matches!(Rpc::SetCronEnabled.method().name().as_bytes(), SET_CRON_ENABLED_NAME),
+    "the store's crons_changed_by_a_holder trigger names SetCronEnabled's path"
+);
+
 impl Permission {
     pub const GRANT: Self = Self(Rpc::GrantPermission);
 
     pub const REVOKE: Self = Self(Rpc::RevokePermission);
+
+    pub const SET_CRON_ENABLED: Self = Self(Rpc::SetCronEnabled);
 
     #[must_use]
     pub const fn of(rpc: Rpc) -> Option<Self> {
@@ -157,7 +170,7 @@ pub async fn check(
                     if session.last_seen_due(connection.now()) {
                         return Ok(CheckRead::Write);
                     }
-                    let checked = checked(connection, &admin, permission.method()).await?;
+                    let checked = checked(connection, &admin, permission).await?;
                     Ok(CheckRead::Answer(checked.into()))
                 },
             }
@@ -172,7 +185,7 @@ pub async fn check(
                 else {
                     return Ok(Check::NoSession);
                 };
-                Ok(checked(connection, &admin, permission.method()).await?.into())
+                Ok(checked(connection, &admin, permission).await?.into())
             });
             Ok(written.await?)
         },
@@ -182,12 +195,13 @@ pub async fn check(
 pub(crate) async fn checked(
     connection: &mut database::ReadConnection<'_>,
     admin: &database::queries::admin_users::ActiveAdmin,
-    method: database::queries::admin_logs::Method,
+    permission: Permission,
 ) -> Result<Checked, database::Error> {
     if crate::features::admin_sessions::password_must_change(&admin.password) {
         return Ok(Checked::MustChangePassword);
     }
-    let live = database::queries::admin_user_permissions::live(connection, admin.id, method);
+    let live =
+        database::queries::admin_user_permissions::live(connection, admin.id, permission.method());
     Ok(if live.await?.is_some() { Checked::Permitted } else { Checked::Forbidden })
 }
 
@@ -755,7 +769,13 @@ pub(crate) mod tests {
             "FinishPasskeySignIn",
             "BeginPasskeyStepUp",
         ];
-        let permissioned = ["GrantPermission", "RevokePermission", "ListPermissions"];
+        let permissioned = [
+            "GrantPermission",
+            "RevokePermission",
+            "ListPermissions",
+            "SetCronEnabled",
+            "ListCrons",
+        ];
 
         let names: Vec<&str> =
             crate::features::admin_permissions::Rpc::ALL.iter().map(|rpc| rpc.name()).collect();
@@ -788,11 +808,21 @@ pub(crate) mod tests {
             crate::features::admin_permissions::Permission::REVOKE,
             permission("RevokePermission")
         );
+        assert_eq!(
+            crate::features::admin_permissions::Permission::SET_CRON_ENABLED,
+            permission("SetCronEnabled")
+        );
     }
 
     #[test]
     fn a_grant_names_the_full_path_of_a_permissioned_rpc() {
-        for name in ["GrantPermission", "RevokePermission", "ListPermissions"] {
+        for name in [
+            "GrantPermission",
+            "RevokePermission",
+            "ListPermissions",
+            "SetCronEnabled",
+            "ListCrons",
+        ] {
             let of = crate::features::admin_permissions::Permission::of_path(&path(name));
             assert_eq!(of, Ok(permission(name)), "{name}");
         }

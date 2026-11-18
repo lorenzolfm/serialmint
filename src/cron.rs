@@ -212,8 +212,18 @@ impl Schedule {
     }
 
     #[must_use]
-    pub fn find(&self, key: &str) -> Option<&'static Cron> {
-        self.crons.iter().copied().find(|cron| cron.key.get() == key)
+    pub fn find(&self, key: &str) -> Option<Scheduled> {
+        self.crons.iter().find(|cron| cron.key.get() == key).map(|cron| Scheduled(cron.key))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Scheduled(database::queries::cron_runs::Key);
+
+impl Scheduled {
+    #[must_use]
+    pub const fn key(self) -> database::queries::cron_runs::Key {
+        self.0
     }
 }
 
@@ -225,7 +235,7 @@ fn runs_per_prune(interval: database::queries::cron_runs::Interval) -> u64 {
 }
 
 pub async fn run(
-    schedule: Schedule,
+    schedule: std::sync::Arc<Schedule>,
     context: Context,
     draining: stop::Draining,
     stop: stop::Stop,
@@ -233,7 +243,7 @@ pub async fn run(
     let turn = std::sync::Arc::new(tokio::sync::Mutex::new(()));
     let mut tasks = stop::Tasks::new();
     let (crons_draining, crons_drain) = stop::Draining::within(&tasks);
-    for cron in schedule.crons {
+    for &cron in schedule.crons() {
         let (context, turn, draining) = (context.clone(), turn.clone(), crons_draining.clone());
         tasks.spawn(cron.key.get(), |stop| async move {
             let writes = Writes { database: context.database.clone(), turn, stop: stop.clone() };
@@ -724,6 +734,19 @@ mod tests {
         assert_eq!(too_frequent, crate::cron::ScheduleError::TooFrequent(360_002 + 3));
         let said = "crons that finish 360005 runs an hour, where the prune keeps up with 100000";
         assert_eq!(too_frequent.to_string(), said);
+    }
+
+    #[test]
+    fn a_schedule_finds_each_of_its_crons_by_key_and_no_other() {
+        let schedule = crate::cron::Schedule::new(&UNIQUE).unwrap();
+
+        for key in ["prune-cron-runs", "a", "b"] {
+            let found = schedule.find(key).map(|cron| cron.key().get());
+            assert_eq!(found, Some(key));
+        }
+        for key in ["c", "a-removed-cron", "Not A Key", ""] {
+            assert!(schedule.find(key).is_none(), "{key}");
+        }
     }
 
     #[test]

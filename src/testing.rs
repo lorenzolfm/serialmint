@@ -45,6 +45,7 @@ impl Served {
             hasher: std::sync::Arc::new(password::Hasher::new(std::num::NonZeroU8::MIN)),
             trusted_proxies: std::sync::Arc::new(trusted_proxies),
             relying_party: std::sync::Arc::new(crate::testing::relying_party()),
+            schedule: std::sync::Arc::new(scaffold::cron::Schedule::new(scaffold::crons::CRONS)?),
         };
         let state =
             crate::state::AppState { database: database.clone(), cipher, indexes, sample_watch };

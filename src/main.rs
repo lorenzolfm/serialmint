@@ -79,6 +79,7 @@ async fn serve(
     let (cipher, indexes) = (std::sync::Arc::new(cipher), std::sync::Arc::new(indexes));
     let schedule = scaffold::cron::Schedule::new(scaffold::crons::CRONS)
         .map_err(|error| format!("crons: {error}"))?;
+    let schedule = std::sync::Arc::new(schedule);
     let outbox = scaffold::outbox::Outbox::new(scaffold::messages::HANDLERS)
         .map_err(|error| format!("outbox: {error}"))?;
 
@@ -96,6 +97,7 @@ async fn serve(
         hasher: std::sync::Arc::new(password::Hasher::new(admin_hasher_slots)),
         trusted_proxies: std::sync::Arc::new(trusted_proxies),
         relying_party: std::sync::Arc::new(relying_party),
+        schedule: std::sync::Arc::clone(&schedule),
     };
     let state =
         crate::state::AppState { database: database.clone(), cipher, indexes, sample_watch };
@@ -141,7 +143,7 @@ struct Boot {
     sockets: Sockets,
     admin: crate::grpc::admin::AdminState,
     migrate_wait: crate::migrate::MigrateWait,
-    schedule: scaffold::cron::Schedule,
+    schedule: std::sync::Arc<scaffold::cron::Schedule>,
     outbox: scaffold::outbox::Outbox,
     watches: scaffold::watch::Watches,
 }
@@ -242,7 +244,7 @@ fn ready(
     state: crate::state::AppState,
     admin: crate::grpc::admin::AdminState,
     listeners: Listeners,
-    schedule: scaffold::cron::Schedule,
+    schedule: std::sync::Arc<scaffold::cron::Schedule>,
     outbox: scaffold::outbox::Outbox,
     watches: scaffold::watch::Watches,
 ) -> (stop::Drain, stop::Tasks) {

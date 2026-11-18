@@ -69,7 +69,7 @@ struct Scheduler {
 
 impl Scheduler {
     fn start(crons: &'static [scaffold::cron::Cron], database: database::Database) -> Self {
-        let schedule = scaffold::cron::Schedule::new(crons).unwrap();
+        let schedule = std::sync::Arc::new(scaffold::cron::Schedule::new(crons).unwrap());
         let mut tasks = stop::Tasks::new();
         let (draining, drain) = stop::Draining::within(&tasks);
         tasks.spawn("crons", |stop| {

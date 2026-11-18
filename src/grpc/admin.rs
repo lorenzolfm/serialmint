@@ -62,6 +62,10 @@ const NO_STEP_UP_CHALLENGE: &str =
 
 const STEP_UP_EXPIRED: &str = "passkey: the challenge to step up expired: begin again";
 
+const NOT_A_CRON_KEY: &str = "key: a cron's key is lowercase words joined by '-'";
+
+const NO_CRON: &str = "key: the scheduler runs no cron of that key";
+
 #[expect(
     clippy::as_conversions,
     clippy::cast_possible_truncation,
@@ -87,6 +91,7 @@ pub(crate) struct AdminState {
     pub(crate) hasher: std::sync::Arc<password::Hasher>,
     pub(crate) trusted_proxies: std::sync::Arc<scaffold::forwarded::TrustedProxies>,
     pub(crate) relying_party: std::sync::Arc<webauthn::RelyingParty>,
+    pub(crate) schedule: std::sync::Arc<scaffold::cron::Schedule>,
 }
 
 struct Admin(AdminState);
@@ -464,6 +469,52 @@ fn permission_message(
     }
 }
 
+const _: () =
+    assert!(database::queries::cron_runs::INTERVAL_MAX.as_secs() <= i64::MAX.unsigned_abs());
+
+const _: () =
+    assert!(database::queries::cron_runs::TIMEOUT_MAX.as_secs() <= i64::MAX.unsigned_abs());
+
+fn interval(interval: database::queries::cron_runs::Interval) -> prost_types::Duration {
+    #[expect(
+        clippy::expect_used,
+        reason = "an Interval is INTERVAL_MAX at most, whose seconds a const assert fits in an i64"
+    )]
+    prost_types::Duration::try_from(interval.get()).expect("a cron's interval fits a Duration")
+}
+
+fn timeout(timeout: database::queries::cron_runs::Timeout) -> prost_types::Duration {
+    #[expect(
+        clippy::expect_used,
+        reason = "a Timeout is TIMEOUT_MAX at most, whose seconds a const assert fits in an i64"
+    )]
+    prost_types::Duration::try_from(timeout.get()).expect("a cron's timeout fits a Duration")
+}
+
+fn cron_message(listed: scaffold::features::crons::Listed) -> crate::proto::admin::Cron {
+    let scaffold::features::crons::Listed { key, interval, timeout, switch } = listed;
+    let switch = match switch {
+        database::queries::crons::Switch::NeverChanged => {
+            crate::proto::admin::cron::Switch::NeverChanged(())
+        },
+        database::queries::crons::Switch::Changed(database::queries::crons::Change {
+            enabled,
+            at,
+            by_public_id,
+        }) => crate::proto::admin::cron::Switch::Changed(crate::proto::admin::CronChange {
+            enabled,
+            at: Some(timestamp(at)),
+            by: by_public_id.to_string(),
+        }),
+    };
+    crate::proto::admin::Cron {
+        key: key.get().to_owned(),
+        interval: Some(crate::grpc::admin::interval(interval)),
+        timeout: Some(crate::grpc::admin::timeout(timeout)),
+        switch: Some(switch),
+    }
+}
+
 fn log_status(error: &scaffold::features::admin_logs::Error) -> tonic::Status {
     match error {
         scaffold::features::admin_logs::Error::Database(error) => {
@@ -717,6 +768,24 @@ impl crate::proto::admin::admin_service_server::AdminService for Logged {
         let handler = |admin: std::sync::Arc<Admin>, _, request| async move {
             admin.list_permissions(request).await
         };
+        self.with_session(request, handler).await
+    }
+
+    async fn set_cron_enabled(
+        &self,
+        request: tonic::Request<crate::proto::admin::SetCronEnabledRequest>,
+    ) -> Result<tonic::Response<crate::proto::admin::SetCronEnabledResponse>, tonic::Status> {
+        let handler = |admin: std::sync::Arc<Admin>, token, request| async move {
+            admin.set_cron_enabled(&token, request).await
+        };
+        self.with_session(request, handler).await
+    }
+
+    async fn list_crons(
+        &self,
+        request: tonic::Request<crate::proto::admin::ListCronsRequest>,
+    ) -> Result<tonic::Response<crate::proto::admin::ListCronsResponse>, tonic::Status> {
+        let handler = |admin: std::sync::Arc<Admin>, _, _| async move { admin.list_crons().await };
         self.with_session(request, handler).await
     }
 
@@ -1130,6 +1199,52 @@ impl Admin {
             permissions,
             next_after,
         }))
+    }
+
+    async fn set_cron_enabled(
+        &self,
+        token: &scaffold::features::admin_sessions::Token,
+        request: tonic::Request<crate::grpc::whole::admin::SetCronEnabledRequest>,
+    ) -> Result<tonic::Response<crate::proto::admin::SetCronEnabledResponse>, tonic::Status> {
+        let AdminState { database, schedule, .. } = &self.0;
+        let crate::grpc::whole::admin::SetCronEnabledRequest { key, switch } = request.into_inner();
+        if !database::queries::cron_runs::Key::is_valid(&key) {
+            return Err(tonic::Status::invalid_argument(NOT_A_CRON_KEY));
+        }
+        let enabled = match switch {
+            crate::grpc::whole::admin::set_cron_enabled_request::Switch::On(()) => true,
+            crate::grpc::whole::admin::set_cron_enabled_request::Switch::Off(()) => false,
+        };
+        let Some(cron) = schedule.find(&key) else {
+            return Err(tonic::Status::not_found(NO_CRON));
+        };
+        let set = scaffold::features::crons::SetEnabled { cron, enabled };
+        let outcome = scaffold::features::crons::set(database, token, set)
+            .await
+            .map_err(|error| crate::grpc::database_status(&error))?;
+        match outcome {
+            scaffold::features::crons::SetOutcome::Set => {
+                Ok(tonic::Response::new(crate::proto::admin::SetCronEnabledResponse {}))
+            },
+            scaffold::features::crons::SetOutcome::NoSession => Err(no_session()),
+            scaffold::features::crons::SetOutcome::MustChangePassword => {
+                Err(tonic::Status::permission_denied(MUST_CHANGE))
+            },
+            scaffold::features::crons::SetOutcome::Forbidden => {
+                Err(tonic::Status::permission_denied(FORBIDDEN))
+            },
+        }
+    }
+
+    async fn list_crons(
+        &self,
+    ) -> Result<tonic::Response<crate::proto::admin::ListCronsResponse>, tonic::Status> {
+        let AdminState { database, schedule, .. } = &self.0;
+        let listed = scaffold::features::crons::list(database, schedule)
+            .await
+            .map_err(|error| crate::grpc::database_status(&error))?;
+        let crons = listed.into_iter().map(cron_message).collect();
+        Ok(tonic::Response::new(crate::proto::admin::ListCronsResponse { crons }))
     }
 
     async fn who_am_i(
@@ -2243,7 +2358,7 @@ mod tests {
             answered.push((None, format!("/{method}"), Some(code_of(&result))));
         }
 
-        assert_eq!(methods.len(), 17, "{methods:?}");
+        assert_eq!(methods.len(), 19, "{methods:?}");
         assert_eq!(logs(&served).await, answered);
         assert!(answered.iter().any(|(_, _, code)| *code != Some(0)), "{answered:?}");
     }
@@ -2279,7 +2394,7 @@ mod tests {
             logged.push((named, path, Some(code_of(&result))));
         }
 
-        assert_eq!(methods.len(), 17, "{methods:?}");
+        assert_eq!(methods.len(), 19, "{methods:?}");
         assert_eq!(logs(&served).await, logged);
     }
 
@@ -2822,11 +2937,17 @@ mod tests {
     }
 
     #[test]
-    fn the_one_oneof_of_a_response_is_a_permission_s_granter() {
+    fn the_oneofs_of_a_response_are_a_permission_s_granter_and_a_cron_s_switch() {
         let (_, answered) = oneofs_of_each_method(crate::proto::admin::FILE_DESCRIPTOR_SET);
         let (_, public) = oneofs_of_each_method(crate::proto::FILE_DESCRIPTOR_SET);
 
-        assert_eq!(answered, [(path("ListPermissions"), "permissions.granter".to_owned())]);
+        assert_eq!(
+            answered,
+            [
+                (path("ListPermissions"), "permissions.granter".to_owned()),
+                (path("ListCrons"), "crons.switch".to_owned()),
+            ]
+        );
         assert_eq!(public, []);
     }
 
@@ -2889,5 +3010,147 @@ mod tests {
             .collect();
         assert_eq!(answers, methods.map(|method| (path(method), Some(3))));
         assert_eq!(count(&served, "admin_user_auth_attempts").await, attempts);
+    }
+
+    fn cron_switch(enabled: bool) -> crate::proto::admin::set_cron_enabled_request::Switch {
+        if enabled {
+            crate::proto::admin::set_cron_enabled_request::Switch::On(())
+        } else {
+            crate::proto::admin::set_cron_enabled_request::Switch::Off(())
+        }
+    }
+
+    async fn set_cron(
+        client: &mut Client,
+        token: &str,
+        key: &str,
+        enabled: Option<bool>,
+    ) -> Result<(), tonic::Status> {
+        let switch = enabled.map(cron_switch);
+        let request = crate::proto::admin::SetCronEnabledRequest { key: key.to_owned(), switch };
+        client.set_cron_enabled(with_token(request, token)).await.map(drop)
+    }
+
+    async fn crons(
+        client: &mut Client,
+        token: &str,
+    ) -> Result<Vec<crate::proto::admin::Cron>, tonic::Status> {
+        let request = with_token(crate::proto::admin::ListCronsRequest {}, token);
+        Ok(client.list_crons(request).await?.into_inner().crons)
+    }
+
+    async fn changed_at(served: &crate::testing::Served, key: &str) -> prost_types::Timestamp {
+        let look = served.look().await.unwrap();
+        let select = "SELECT EXTRACT(EPOCH FROM date_trunc('second', changed_at))::bigint,
+                             EXTRACT(MICROSECONDS FROM changed_at)::bigint % 1000000
+                      FROM crons WHERE key = $1::text";
+        let row = look.query_one(select, &[&key]).await.unwrap();
+        let (seconds, microseconds): (i64, i64) = (row.get(0), row.get(1));
+        let nanos = i32::try_from(microseconds * 1000).unwrap();
+        prost_types::Timestamp { seconds, nanos }
+    }
+
+    #[tokio::test]
+    async fn an_admin_with_the_grants_switches_a_cron_and_lists_each_cron_with_its_switch() {
+        let served = crate::testing::Served::start().await.unwrap();
+        let mut client = client(&served.admin_url).await;
+        let first = changed(&served, &mut client).await;
+        let other = changed_as(&served, &mut client, OTHER).await;
+        let other_id = who_am_i(&mut client, &other).await.unwrap();
+        grant(&mut client, &first, &other_id, "SetCronEnabled").await.unwrap();
+        grant(&mut client, &first, &other_id, "ListCrons").await.unwrap();
+        let schedule = scaffold::cron::Schedule::new(scaffold::crons::CRONS).unwrap();
+        let [prune, purge, ..] = schedule.crons() else {
+            panic!("the scheduler's own cron and the first of CRONS");
+        };
+        let (prune, purge) = (prune.key().get(), purge.key().get());
+
+        let never = crons(&mut client, &other).await.unwrap();
+        set_cron(&mut client, &other, purge, Some(true)).await.unwrap();
+        let on_at = changed_at(&served, purge).await;
+        set_cron(&mut client, &other, purge, Some(true)).await.unwrap();
+        set_cron(&mut client, &other, prune, Some(false)).await.unwrap();
+        let switched = crons(&mut client, &other).await.unwrap();
+
+        let listed = |switch_of: &dyn Fn(&str) -> crate::proto::admin::cron::Switch| {
+            let crons = schedule.crons().iter().map(|cron| crate::proto::admin::Cron {
+                key: cron.key().get().to_owned(),
+                interval: Some(prost_types::Duration::try_from(cron.interval().get()).unwrap()),
+                timeout: Some(prost_types::Duration::try_from(cron.timeout().get()).unwrap()),
+                switch: Some(switch_of(cron.key().get())),
+            });
+            crons.collect::<Vec<_>>()
+        };
+        let never_changed = |_: &str| crate::proto::admin::cron::Switch::NeverChanged(());
+        assert!(never == listed(&never_changed), "each cron is listed never changed");
+        assert_eq!(never[0].key, "prune-cron-runs");
+        let on = crate::proto::admin::cron::Switch::Changed(crate::proto::admin::CronChange {
+            enabled: true,
+            at: Some(on_at),
+            by: other_id.clone(),
+        });
+        let after = |key: &str| if key == purge { on.clone() } else { never_changed(key) };
+        assert!(switched == listed(&after), "the cron switched on is listed with its change");
+        assert_eq!(count(&served, "crons").await, 1);
+        let bodies = bodies(&served).await;
+        let asked: Vec<_> = bodies
+            .iter()
+            .filter(|(method, _)| *method == path("SetCronEnabled"))
+            .map(|(_, body)| crate::proto::admin::SetCronEnabledRequest::decode(&body[..]).unwrap())
+            .collect();
+        let set = |key: &str, enabled| crate::proto::admin::SetCronEnabledRequest {
+            key: key.to_owned(),
+            switch: Some(cron_switch(enabled)),
+        };
+        let kept = [set(purge, true), set(purge, true), set(prune, false)];
+        assert!(asked == kept, "each switch is logged whole");
+    }
+
+    #[tokio::test]
+    async fn a_cron_rpc_without_its_grant_a_key_that_isn_t_one_or_no_switch_is_refused_unwritten() {
+        let served = crate::testing::Served::start().await.unwrap();
+        let mut client = client(&served.admin_url).await;
+        let first = changed(&served, &mut client).await;
+        let other = changed_as(&served, &mut client, OTHER).await;
+        let other_id = who_am_i(&mut client, &other).await.unwrap();
+        grant(&mut client, &first, &other_id, "SetCronEnabled").await.unwrap();
+        let logged = logs(&served).await.len();
+
+        let listed = crons(&mut client, &other).await;
+        let ungranted = set_cron(&mut client, &first, "prune-cron-runs", Some(true)).await;
+        let not_a_key = set_cron(&mut client, &other, "Not A Key", Some(true)).await;
+        let empty = set_cron(&mut client, &other, "", Some(true)).await;
+        let too_long = set_cron(&mut client, &other, &"a".repeat(65), Some(true)).await;
+        let no_switch = set_cron(&mut client, &other, "prune-cron-runs", None).await;
+        let removed = set_cron(&mut client, &other, "a-removed-cron", Some(true)).await;
+
+        let forbidden = crate::grpc::admin::FORBIDDEN;
+        assert_status(listed, tonic::Code::PermissionDenied, forbidden, &[]);
+        assert_status(ungranted, tonic::Code::PermissionDenied, forbidden, &[]);
+        let not_a_cron_key = crate::grpc::admin::NOT_A_CRON_KEY;
+        assert_status(not_a_key, tonic::Code::InvalidArgument, not_a_cron_key, &[]);
+        assert_status(empty, tonic::Code::InvalidArgument, not_a_cron_key, &[]);
+        assert_status(too_long, tonic::Code::InvalidArgument, not_a_cron_key, &[]);
+        let unset = "switch: a request sets one of on or off";
+        assert_status(no_switch, tonic::Code::InvalidArgument, unset, &[]);
+        assert_status(removed, tonic::Code::NotFound, crate::grpc::admin::NO_CRON, &[]);
+        assert_eq!(count(&served, "crons").await, 0);
+        let answers: Vec<_> = logs(&served).await[logged..]
+            .iter()
+            .map(|(_, method, code)| (method.clone(), *code))
+            .collect();
+        let set = path("SetCronEnabled");
+        assert_eq!(
+            answers,
+            [
+                (path("ListCrons"), Some(7)),
+                (set.clone(), Some(7)),
+                (set.clone(), Some(3)),
+                (set.clone(), Some(3)),
+                (set.clone(), Some(3)),
+                (set.clone(), Some(3)),
+                (set, Some(5)),
+            ]
+        );
     }
 }

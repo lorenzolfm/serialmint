@@ -151,6 +151,20 @@ impl Kept for crate::proto::admin::ListPermissionsRequest {
     }
 }
 
+impl Kept for crate::proto::admin::SetCronEnabledRequest {
+    fn kept(&self) -> Self {
+        let Self { key, switch } = self;
+        Self { key: key.clone(), switch: *switch }
+    }
+}
+
+impl Kept for crate::proto::admin::ListCronsRequest {
+    fn kept(&self) -> Self {
+        let Self {} = self;
+        Self {}
+    }
+}
+
 impl Kept for crate::proto::admin::BeginAddPasskeyRequest {
     fn kept(&self) -> Self {
         let Self {} = self;
@@ -540,6 +554,21 @@ mod tests {
             after: Some(7),
         };
         assert!(list.kept() == list, "a list asks nothing secret");
+    }
+
+    #[test]
+    fn a_kept_cron_switch_holds_its_key_and_which_way_it_switches() {
+        let on = crate::proto::admin::set_cron_enabled_request::Switch::On(());
+        let off = crate::proto::admin::set_cron_enabled_request::Switch::Off(());
+        for (way, switch) in [("on", Some(on)), ("off", Some(off)), ("unset", None)] {
+            let set = crate::proto::admin::SetCronEnabledRequest {
+                key: "prune-cron-runs".to_owned(),
+                switch,
+            };
+            assert!(set.kept() == set, "{way}: a switch asks nothing secret");
+        }
+        let list = crate::proto::admin::ListCronsRequest {};
+        assert!(list.kept() == list, "a list asks nothing");
     }
 
     #[test]

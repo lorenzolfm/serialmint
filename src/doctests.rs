@@ -24,6 +24,7 @@ macro_rules! doctests {
 }
 
 doctests! {
+    cron_scheduled_by_hand: fails E0603,
     grpc_from_the_library: fails E0433,
     send_on_a_read_connection: fails E0308,
     send_on_a_write_connection: runs,

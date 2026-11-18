@@ -1,6 +1,7 @@
 syntax = "proto3";
 package scaffold.admin.v1;
 
+import "google/protobuf/duration.proto";
 import "google/protobuf/empty.proto";
 import "google/protobuf/timestamp.proto";
 
@@ -22,6 +23,8 @@ service AdminService {
   rpc GrantPermission(GrantPermissionRequest) returns (GrantPermissionResponse);
   rpc RevokePermission(RevokePermissionRequest) returns (RevokePermissionResponse);
   rpc ListPermissions(ListPermissionsRequest) returns (ListPermissionsResponse);
+  rpc SetCronEnabled(SetCronEnabledRequest) returns (SetCronEnabledResponse);
+  rpc ListCrons(ListCronsRequest) returns (ListCronsResponse);
 }
 
 message SignInRequest {
@@ -138,6 +141,38 @@ message Permission {
 message Revocation {
   google.protobuf.Timestamp at = 1;
   string by = 2;
+}
+
+message SetCronEnabledRequest {
+  string key = 1;
+  oneof switch {
+    google.protobuf.Empty on = 2;
+    google.protobuf.Empty off = 3;
+  }
+}
+
+message SetCronEnabledResponse {}
+
+message ListCronsRequest {}
+
+message ListCronsResponse {
+  repeated Cron crons = 1;
+}
+
+message Cron {
+  string key = 1;
+  google.protobuf.Duration interval = 2;
+  google.protobuf.Duration timeout = 3;
+  oneof switch {
+    google.protobuf.Empty never_changed = 4;
+    CronChange changed = 5;
+  }
+}
+
+message CronChange {
+  bool enabled = 1;
+  google.protobuf.Timestamp at = 2;
+  string by = 3;
 }
 
 message BeginAddPasskeyRequest {}
