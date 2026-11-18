@@ -6,5 +6,6 @@ pub mod admin_sessions;
 pub mod admin_step_up;
 pub mod admin_totp;
 pub mod admins;
+pub mod crons;
 pub mod ping;
 pub mod samples;

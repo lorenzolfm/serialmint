@@ -118,6 +118,23 @@ pub enum Check {
     MustChangePassword,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Checked {
+    Permitted,
+    Forbidden,
+    MustChangePassword,
+}
+
+impl From<Checked> for Check {
+    fn from(checked: Checked) -> Self {
+        match checked {
+            Checked::Permitted => Self::Permitted,
+            Checked::Forbidden => Self::Forbidden,
+            Checked::MustChangePassword => Self::MustChangePassword,
+        }
+    }
+}
+
 enum CheckRead {
     Answer(Check),
     Write,
@@ -140,7 +157,8 @@ pub async fn check(
                     if session.last_seen_due(connection.now()) {
                         return Ok(CheckRead::Write);
                     }
-                    Ok(CheckRead::Answer(checked(connection, &admin, permission).await?))
+                    let checked = checked(connection, &admin, permission.method()).await?;
+                    Ok(CheckRead::Answer(checked.into()))
                 },
             }
         });
@@ -154,24 +172,23 @@ pub async fn check(
                 else {
                     return Ok(Check::NoSession);
                 };
-                checked(connection, &admin, permission).await
+                Ok(checked(connection, &admin, permission.method()).await?.into())
             });
             Ok(written.await?)
         },
     }
 }
 
-async fn checked(
+pub(crate) async fn checked(
     connection: &mut database::ReadConnection<'_>,
     admin: &database::queries::admin_users::ActiveAdmin,
-    permission: Permission,
-) -> Result<Check, database::Error> {
+    method: database::queries::admin_logs::Method,
+) -> Result<Checked, database::Error> {
     if crate::features::admin_sessions::password_must_change(&admin.password) {
-        return Ok(Check::MustChangePassword);
+        return Ok(Checked::MustChangePassword);
     }
-    let live =
-        database::queries::admin_user_permissions::live(connection, admin.id, permission.method());
-    Ok(if live.await?.is_some() { Check::Permitted } else { Check::Forbidden })
+    let live = database::queries::admin_user_permissions::live(connection, admin.id, method);
+    Ok(if live.await?.is_some() { Checked::Permitted } else { Checked::Forbidden })
 }
 
 async fn fresh_admin<'fresh>(
@@ -468,7 +485,7 @@ pub async fn list(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     const OTHER: &str = "other@example.com";
 
     const THIRD: &str = "third@example.com";
@@ -485,9 +502,9 @@ mod tests {
         format!("/{}/{name}", database::queries::admin_logs::SERVICE)
     }
 
-    struct Signed {
-        token: crate::features::admin_sessions::Token,
-        public_id: database::types::Uuidv7,
+    pub(crate) struct Signed {
+        pub(crate) token: crate::features::admin_sessions::Token,
+        pub(crate) public_id: database::types::Uuidv7,
     }
 
     async fn public_id(
@@ -502,13 +519,22 @@ mod tests {
         session.public_id()
     }
 
-    async fn first(setup: &crate::features::admin_sessions::tests::Setup) -> Signed {
+    pub(crate) async fn first(setup: &crate::features::admin_sessions::tests::Setup) -> Signed {
         let token = crate::features::admin_totp::tests::full(setup).await;
         let public_id = public_id(setup, &token).await;
         Signed { token, public_id }
     }
 
-    async fn made(setup: &crate::features::admin_sessions::tests::Setup, email: &str) -> bool {
+    pub(crate) struct Issued {
+        pub(crate) signed_in: crate::features::admin_sessions::SignedIn,
+        password: String,
+        may_grant: bool,
+    }
+
+    pub(crate) async fn issued(
+        setup: &crate::features::admin_sessions::tests::Setup,
+        email: &str,
+    ) -> Issued {
         let (cipher, indexes) = (seal::testing::cipher(), blind_index::testing::indexes());
         let email = crate::features::admins::Email::try_from(email.to_owned()).unwrap();
         let prepared = crate::features::admins::prepare(
@@ -537,6 +563,11 @@ mod tests {
         let crate::features::admin_sessions::SignInOutcome::SignedIn(signed_in) = signed_in else {
             panic!("refused");
         };
+        Issued { signed_in, password, may_grant: created.may_grant }
+    }
+
+    async fn made(setup: &crate::features::admin_sessions::tests::Setup, email: &str) -> bool {
+        let Issued { signed_in, password, may_grant } = issued(setup, email).await;
         setup.pass(std::time::Duration::from_secs(1));
         let nothing = crate::features::admin_totp::Offered::Nothing;
         let changed = setup
@@ -548,10 +579,13 @@ mod tests {
             )
             .await;
         assert!(matches!(changed, crate::features::admin_sessions::ChangePasswordOutcome::Changed));
-        created.may_grant
+        may_grant
     }
 
-    async fn other(setup: &crate::features::admin_sessions::tests::Setup, email: &str) -> Signed {
+    pub(crate) async fn other(
+        setup: &crate::features::admin_sessions::tests::Setup,
+        email: &str,
+    ) -> Signed {
         made(setup, email).await;
         signed_in(setup, email).await
     }
@@ -1321,7 +1355,7 @@ mod tests {
         assert_eq!(first_page.next_after, None);
     }
 
-    fn pod(setup: &crate::features::admin_sessions::tests::Setup) -> database::Database {
+    pub(crate) fn pod(setup: &crate::features::admin_sessions::tests::Setup) -> database::Database {
         let clock = std::sync::Arc::clone(&setup.clock);
         database::Database::build_with_clock(
             setup.test_database.url(),

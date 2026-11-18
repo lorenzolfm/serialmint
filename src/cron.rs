@@ -29,6 +29,8 @@ pub const FINISHED_WITHIN: std::time::Duration =
 
 pub const CRONS_MAX: usize = stop::TASKS_MAX;
 
+const _: () = assert!(CRONS_MAX <= database::queries::crons::SWITCHES_MAX);
+
 const RETRY_AFTER: std::time::Duration = std::time::Duration::from_secs(5);
 
 pub struct Cron {
@@ -52,6 +54,21 @@ impl Cron {
             database::queries::cron_runs::Timeout::new(timeout),
         );
         Self { key, interval, timeout, job }
+    }
+
+    #[must_use]
+    pub const fn key(&self) -> database::queries::cron_runs::Key {
+        self.key
+    }
+
+    #[must_use]
+    pub const fn interval(&self) -> database::queries::cron_runs::Interval {
+        self.interval
+    }
+
+    #[must_use]
+    pub const fn timeout(&self) -> database::queries::cron_runs::Timeout {
+        self.timeout
     }
 }
 
@@ -135,6 +152,7 @@ where
 
 pub struct Schedule {
     crons: Vec<&'static Cron>,
+    keys: database::queries::crons::Keys,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -169,16 +187,33 @@ impl Schedule {
         if crons.len() > CRONS_MAX {
             return Err(ScheduleError::TooMany(crons.len()));
         }
-        for (index, cron) in crons.iter().enumerate() {
-            if crons[..index].iter().any(|before| before.key == cron.key) {
-                return Err(ScheduleError::SameKey(cron.key));
-            }
-        }
+        let keys = database::queries::crons::Keys::new(crons.iter().map(|cron| cron.key).collect())
+            .map_err(|error| match error {
+                database::queries::crons::KeysError::SameKey(key) => ScheduleError::SameKey(key),
+                database::queries::crons::KeysError::TooMany(count) => {
+                    ScheduleError::TooMany(count)
+                },
+            })?;
         let runs: u64 = crons.iter().map(|cron| runs_per_prune(cron.interval)).sum();
         if runs > RUNS_PER_PRUNE_MAX {
             return Err(ScheduleError::TooFrequent(runs));
         }
-        Ok(Self { crons })
+        Ok(Self { crons, keys })
+    }
+
+    #[must_use]
+    pub fn crons(&self) -> &[&'static Cron] {
+        &self.crons
+    }
+
+    #[must_use]
+    pub const fn keys(&self) -> &database::queries::crons::Keys {
+        &self.keys
+    }
+
+    #[must_use]
+    pub fn find(&self, key: &str) -> Option<&'static Cron> {
+        self.crons.iter().copied().find(|cron| cron.key.get() == key)
     }
 }
 
