@@ -7,6 +7,8 @@ const SAMPLES_QUERIES: &str = "database/src/queries/samples.rs";
 
 const CRON_RUNS_QUERIES: &str = "database/src/queries/cron_runs.rs";
 
+const CRONS_QUERIES: &str = "database/src/queries/crons.rs";
+
 const OUTBOX_QUERIES: &str = "database/src/queries/outbox.rs";
 
 const KEY_CHECKS_QUERIES: &str = "database/src/queries/key_checks.rs";
@@ -69,8 +71,11 @@ fn of_the_background(statement: &Statement) -> bool {
         include_str!("../../database/src/queries/admin_passkey_challenges.rs"),
         ".execute_at_most(connection, usize::from(rows_max.get()))",
     );
+    let crons = include_str!("../../database/src/queries/crons.rs");
+    let claimed = line_in(crons, "let enabled = switch.load_at_most_one(connection).await?;");
     match file.as_deref() {
         Some(CRON_RUNS_QUERIES | KEY_CHECKS_QUERIES) => true,
+        Some(CRONS_QUERIES) => line.as_deref() == Some(claimed.as_str()),
         Some(SAMPLES_QUERIES) => line.as_deref() == Some(purge.as_str()),
         Some(ADMIN_USER_TOTPS_QUERIES) => line.as_deref() == Some(expire.as_str()),
         Some(ADMIN_PASSKEY_CHALLENGES_QUERIES) => {
@@ -1034,7 +1039,17 @@ async fn an_idle_server_exports_no_spans_or_logs() {
     let collector = crate::collector::Collector::start().await;
     let endpoint = collector.endpoint();
     let environment = [("OTEL_EXPORTER_OTLP_ENDPOINT", endpoint.as_str()), ("RUST_LOG", "trace")];
-    let booted = crate::booted::Booted::start_on_its_own("an_idle_server", &environment).await;
+    let test_database = database::testing::test_database().await;
+    let switcher = database::testing::Switcher::new(test_database.url()).await.unwrap();
+    let keys = [
+        "expire-passkey-challenges",
+        "expire-totp-enrolments",
+        "prune-cron-runs",
+        "purge-archived-samples",
+    ];
+    switcher.on(&keys).await.unwrap();
+    let booted =
+        crate::booted::Booted::start("an_idle_server", test_database.url(), &environment).await;
     tokio::time::sleep(std::time::Duration::from_secs(3)).await;
     booted.terminate().await.well();
 
@@ -1047,17 +1062,17 @@ async fn an_idle_server_exports_no_spans_or_logs() {
     assert_eq!(claimed, [Some("0".to_owned())]);
     let slots = spans.iter().filter(|(_, span)| span.name == CRON_SLOT);
     let claimed: std::collections::BTreeSet<_> = slots
-        .filter(|(_, span)| attribute(&span.attributes, "cron.claimed").as_deref() == Some("true"))
+        .filter(|(_, span)| attribute(&span.attributes, "cron.run").as_deref() == Some("claimed"))
         .filter_map(|(_, span)| attribute(&span.attributes, "cron.key"))
         .collect();
-    let keys = [
-        "expire-passkey-challenges",
-        "expire-totp-enrolments",
-        "prune-cron-runs",
-        "purge-archived-samples",
-    ]
-    .map(str::to_owned);
-    assert_eq!(claimed, std::collections::BTreeSet::from(keys));
+    assert_eq!(claimed, std::collections::BTreeSet::from(keys.map(str::to_owned)));
+    let runs: std::collections::BTreeSet<_> = spans
+        .iter()
+        .filter(|(_, span)| span.name == CRON_SLOT)
+        .map(|(_, span)| attribute(&span.attributes, "cron.run"))
+        .collect();
+    let on = std::collections::BTreeSet::from(["claimed", "taken"].map(|run| Some(run.to_owned())));
+    assert!(runs.is_subset(&on), "{runs:?}");
 
     let background = background_traces(&spans);
     let (of_background, others): (Vec<_>, Vec<_>) =

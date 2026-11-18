@@ -8,6 +8,7 @@ pub mod admin_user_permissions;
 pub mod admin_user_totps;
 pub mod admin_users;
 pub mod cron_runs;
+pub mod crons;
 pub mod key_checks;
 pub mod outbox;
 pub mod samples;

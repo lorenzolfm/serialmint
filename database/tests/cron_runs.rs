@@ -39,6 +39,8 @@ impl Setup {
         let (client, connection) =
             tokio_postgres::connect(test_database.url(), tokio_postgres::NoTls).await?;
         tokio::spawn(connection);
+        let switcher = database::testing::Switcher::new(test_database.url()).await?;
+        switcher.on(&["a-cron", "another-cron", "third", "finished", "open"]).await?;
         Ok(Self { _test_database: test_database, database: database?, seconds, client })
     }
 
@@ -68,7 +70,13 @@ impl Setup {
         &self,
         key: database::queries::cron_runs::Key,
     ) -> Result<Option<database::queries::cron_runs::Claimed>, database::Error> {
-        Ok(self.claim(key).await?.run)
+        match self.claim(key).await?.run {
+            database::queries::cron_runs::SlotRun::Claimed(run) => Ok(Some(run)),
+            database::queries::cron_runs::SlotRun::Taken => Ok(None),
+            database::queries::cron_runs::SlotRun::SwitchedOff => {
+                unreachable!("{}: every cron here is switched on", key.get())
+            },
+        }
     }
 
     async fn finish(
@@ -162,22 +170,24 @@ async fn a_slot_is_claimed_once_and_none_while_its_key_has_a_run_open() {
     setup.at(5);
     let claim = setup.claim(KEY).await.unwrap();
     assert_eq!((claim.now, claim.slot, claim.abandoned), (at(5), at(0), false));
-    let first = claim.run.unwrap();
-    assert_eq!(setup.claim(KEY).await.unwrap().run, None);
+    let database::queries::cron_runs::SlotRun::Claimed(first) = claim.run else {
+        unreachable!("{claim:?}")
+    };
+    assert_eq!(setup.claim(KEY).await.unwrap().run, database::queries::cron_runs::SlotRun::Taken);
     setup.at(65);
     let next = setup.claim(KEY).await.unwrap();
-    assert_eq!((next.slot, next.run), (at(60), None));
+    assert_eq!((next.slot, next.run), (at(60), database::queries::cron_runs::SlotRun::Taken));
     assert_eq!(setup.claim(OTHER).await.unwrap().slot, at(60));
     assert_eq!(setup.runs().await.unwrap(), [open(KEY, 0, 5), open(OTHER, 60, 65)]);
 
     setup.at(70);
     assert!(setup.finish(&first, database::queries::cron_runs::Ended::Success).await.unwrap());
     setup.at(6);
-    assert_eq!(setup.claim(KEY).await.unwrap().run, None);
+    assert_eq!(setup.claim(KEY).await.unwrap().run, database::queries::cron_runs::SlotRun::Taken);
     setup.at(70);
     let next = setup.claim(KEY).await.unwrap();
     assert_eq!(next.slot, at(60));
-    assert!(next.run.is_some());
+    assert!(matches!(next.run, database::queries::cron_runs::SlotRun::Claimed(_)));
     let first = finished(open(KEY, 0, 5), 70, database::queries::cron_runs::Outcome::Success, None);
     assert_eq!(setup.runs().await.unwrap(), [first, open(KEY, 60, 70), open(OTHER, 60, 65)]);
 }
@@ -245,7 +255,7 @@ async fn the_longest_timeout_s_deadline_is_one_that_the_table_takes() {
         )
         .await
         .unwrap();
-    assert!(claim.run.is_some());
+    assert!(matches!(claim.run, database::queries::cron_runs::SlotRun::Claimed(_)));
     let day = i64::try_from(database::queries::cron_runs::TIMEOUT_MAX.as_micros()).unwrap();
     let run = Row { deadline: micros_at(5) + day, ..open(KEY, 0, 5) };
     assert_eq!(setup.runs().await.unwrap(), [run]);
@@ -266,13 +276,13 @@ async fn a_claim_closes_its_key_s_run_once_it_is_two_minutes_past_its_deadline()
 
     setup.at(overdue_at);
     let claim = setup.claim(KEY).await.unwrap();
-    assert_eq!((claim.abandoned, claim.run), (false, None));
+    assert_eq!((claim.abandoned, claim.run), (false, database::queries::cron_runs::SlotRun::Taken));
     assert_eq!(setup.runs().await.unwrap(), [open(KEY, 0, 5), open(OTHER, 0, 5)]);
 
     setup.at(overdue_at + 1);
     let claim = setup.claim(KEY).await.unwrap();
     assert_eq!((claim.abandoned, claim.slot), (true, at(180)));
-    assert!(claim.run.is_some());
+    assert!(matches!(claim.run, database::queries::cron_runs::SlotRun::Claimed(_)));
     let abandoned = finished(
         open(KEY, 0, 5),
         overdue_at + 1,

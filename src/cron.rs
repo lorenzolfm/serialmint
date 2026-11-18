@@ -252,7 +252,7 @@ async fn keep(
             "cron slot",
             cron.key = cron.key.get(),
             cron.slot = tracing::field::Empty,
-            cron.claimed = tracing::field::Empty,
+            cron.run = tracing::field::Empty,
         );
         let next = slot(cron, context, writes, draining, stop).instrument(span).await;
         tokio::select! {
@@ -285,11 +285,11 @@ async fn slot(
     assert!(claim.slot <= claim.now, "{} before its slot {}", claim.now, claim.slot);
     let span = tracing::Span::current();
     span.record("cron.slot", tracing::field::display(claim.slot));
-    span.record("cron.claimed", claim.run.is_some());
+    span.record("cron.run", claim.run.label());
     if claim.abandoned {
         tracing::warn!("a run that was overdue, of a pod that looks dead, is abandoned");
     }
-    if let Some(run) = &claim.run {
+    if let database::queries::cron_runs::SlotRun::Claimed(run) = &claim.run {
         let claimed = ClaimedSlot { cron, run: run.clone(), deadline: woke + cron.timeout.get() };
         claimed.run(context.clone(), writes, draining, stop.clone()).await;
     }
@@ -523,7 +523,12 @@ mod tests {
         now: time::OffsetDateTime,
         slot: time::OffsetDateTime,
     ) -> database::queries::cron_runs::Claim {
-        database::queries::cron_runs::Claim { now, slot, run: None, abandoned: false }
+        database::queries::cron_runs::Claim {
+            now,
+            slot,
+            run: database::queries::cron_runs::SlotRun::Taken,
+            abandoned: false,
+        }
     }
 
     #[test]

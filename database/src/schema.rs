@@ -379,6 +379,18 @@ diesel::table! {
 
 diesel::table! {
     use diesel::sql_types::*;
+    use super::sql_types::CronKey;
+
+    crons (key) {
+        key -> CronKey,
+        enabled -> Bool,
+        changed_at -> Timestamptz,
+        changed_by_admin_user_id -> Int4,
+    }
+}
+
+diesel::table! {
+    use diesel::sql_types::*;
     use super::sql_types::Tautology;
     use super::sql_types::SealedSensitive;
     use super::sql_types::SealedRegular;
@@ -476,3 +488,4 @@ diesel::joinable!(admin_user_recovery_codes -> admin_user_totps (admin_user_totp
 diesel::joinable!(admin_user_totp_enrolments -> admin_users (admin_user_id));
 diesel::joinable!(admin_user_totps -> admin_user_totp_enrolments (enrolment_id));
 diesel::joinable!(admin_user_totps -> admin_users (admin_user_id));
+diesel::joinable!(crons -> admin_users (changed_by_admin_user_id));

@@ -207,10 +207,28 @@ pub struct Claimed {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SlotRun {
+    Claimed(Claimed),
+    Taken,
+    SwitchedOff,
+}
+
+impl SlotRun {
+    #[must_use]
+    pub const fn label(&self) -> &'static str {
+        match self {
+            Self::Claimed(_) => "claimed",
+            Self::Taken => "taken",
+            Self::SwitchedOff => "switched-off",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Claim {
     pub now: time::OffsetDateTime,
     pub slot: time::OffsetDateTime,
-    pub run: Option<Claimed>,
+    pub run: SlotRun,
     pub abandoned: bool,
 }
 
@@ -223,20 +241,25 @@ pub async fn claim(
     let now = connection.now();
     let slot = interval.slot_of(now.get());
     let abandoned = abandon_overdue(connection, key).await?;
-    let insert = diesel::insert_into(crate::schema::cron_runs::table)
-        .values((
-            crate::schema::cron_runs::key.eq(key),
-            crate::schema::cron_runs::interval_ms.eq(interval.milliseconds()),
-            crate::schema::cron_runs::slot.eq(slot),
-            crate::schema::cron_runs::started_at.eq(now),
-            crate::schema::cron_runs::deadline.eq(now.get() + timeout.get()),
-            crate::schema::cron_runs::finished_at.eq(None::<crate::TransactionAt>),
-            crate::schema::cron_runs::outcome.eq(None::<Outcome>),
-            crate::schema::cron_runs::error.eq(None::<CronError>),
-        ))
-        .on_conflict_do_nothing();
-    let claimed = insert.execute_at_most_one(connection).await?;
-    let run = claimed.then_some(Claimed { key, slot });
+    let switched_on = crate::queries::crons::switched_on(connection, key).await?;
+    let run = if switched_on {
+        let insert = diesel::insert_into(crate::schema::cron_runs::table)
+            .values((
+                crate::schema::cron_runs::key.eq(key),
+                crate::schema::cron_runs::interval_ms.eq(interval.milliseconds()),
+                crate::schema::cron_runs::slot.eq(slot),
+                crate::schema::cron_runs::started_at.eq(now),
+                crate::schema::cron_runs::deadline.eq(now.get() + timeout.get()),
+                crate::schema::cron_runs::finished_at.eq(None::<crate::TransactionAt>),
+                crate::schema::cron_runs::outcome.eq(None::<Outcome>),
+                crate::schema::cron_runs::error.eq(None::<CronError>),
+            ))
+            .on_conflict_do_nothing();
+        let claimed = insert.execute_at_most_one(connection).await?;
+        if claimed { SlotRun::Claimed(Claimed { key, slot }) } else { SlotRun::Taken }
+    } else {
+        SlotRun::SwitchedOff
+    };
     Ok(Claim { now: now.get(), slot, run, abandoned })
 }
 
