@@ -6,7 +6,7 @@ let credential = relying_party.verify_registration(&challenge, &response.registr
 let challenge = webauthn::Challenge::generate().unwrap();
 let response = authenticator.assert(&relying_party, &challenge);
 let user_handle = b"the user's handle";
-let counter = relying_party
+let signed = relying_party
     .verify_assertion(
         &challenge,
         user_handle,
@@ -15,4 +15,4 @@ let counter = relying_party
         &response.assertion(),
     )
     .unwrap();
-assert_eq!(counter, webauthn::Counter::from(1));
+assert_eq!(signed, webauthn::Signed::Counter(std::num::NonZeroU32::MIN));

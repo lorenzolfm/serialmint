@@ -16,8 +16,7 @@ pub struct Asserted {
 
 pub(crate) struct Used {
     id: database::types::AdminPasskeyId,
-    stored: webauthn::Counter,
-    signed: webauthn::Counter,
+    signed: webauthn::Signed,
 }
 
 pub(crate) struct Wrong {
@@ -79,7 +78,7 @@ pub(crate) fn check_found(
     );
     let wrong = Wrong { found: Some(found.id) };
     match verified {
-        Ok(signed) => Checked::Matches(Used { id: found.id, stored: found.counter, signed }),
+        Ok(signed) => Checked::Matches(Used { id: found.id, signed }),
         Err(refused @ (webauthn::Refused::Counter | webauthn::Refused::UserHandle)) => {
             tracing::warn!(
                 %refused,
@@ -107,16 +106,17 @@ pub(crate) async fn record_matched(
     recording: &Recording<'_>,
     used: Used,
 ) -> Result<database::types::AdminAuthAttemptId, database::Error> {
-    let Used { id, stored, signed } = used;
+    let Used { id, signed } = used;
     let attempt = database::queries::admin_user_auth_attempts::PasskeyAttempt::succeeded(
         recording.used_for,
         id,
     );
     let attempt_id = record(connection, recording, attempt).await?;
-    if signed == stored {
-        assert_eq!(stored, webauthn::Counter::Zero, "a counter that didn't grow is of none");
-    } else {
-        database::queries::admin_user_passkeys::advance(connection, id, signed).await?;
+    match signed {
+        webauthn::Signed::Counter(counter) => {
+            database::queries::admin_user_passkeys::advance(connection, id, counter).await?;
+        },
+        webauthn::Signed::NoCounter => {},
     }
     Ok(attempt_id)
 }

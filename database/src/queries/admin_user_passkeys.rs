@@ -167,7 +167,7 @@ impl diesel::deserialize::FromSql<crate::schema::sql_types::WebauthnPublicKey, d
     diesel::deserialize::FromSqlRow,
 )]
 #[diesel(sql_type = crate::schema::sql_types::WebauthnCounter)]
-struct StoredCounter(i64);
+struct StoredCounter(webauthn::Counter);
 
 impl diesel::deserialize::FromSql<crate::schema::sql_types::WebauthnCounter, diesel::pg::Pg>
     for StoredCounter
@@ -177,21 +177,9 @@ impl diesel::deserialize::FromSql<crate::schema::sql_types::WebauthnCounter, die
             diesel::deserialize::FromSql::<diesel::sql_types::BigInt, diesel::pg::Pg>::from_sql(
                 bytes,
             )?;
-        Ok(Self(counter))
-    }
-}
-
-impl From<StoredCounter> for webauthn::Counter {
-    fn from(StoredCounter(counter): StoredCounter) -> Self {
-        let counter = u32::try_from(counter)
-            .unwrap_or_else(|_| unreachable!("{counter}: a webauthn_counter is 32 bits"));
-        Self::from(counter)
-    }
-}
-
-impl From<webauthn::Counter> for StoredCounter {
-    fn from(counter: webauthn::Counter) -> Self {
-        Self(i64::from(u32::from(counter)))
+        let counter =
+            u32::try_from(counter).map_err(|_| format!("a webauthn_counter: {counter}"))?;
+        Ok(Self(webauthn::Counter::from(counter)))
     }
 }
 
@@ -202,8 +190,9 @@ impl diesel::serialize::ToSql<crate::schema::sql_types::WebauthnCounter, diesel:
         &'bytes self,
         out: &mut diesel::serialize::Output<'bytes, '_, diesel::pg::Pg>,
     ) -> diesel::serialize::Result {
+        let counter = i64::from(u32::from(self.0));
         diesel::serialize::ToSql::<diesel::sql_types::BigInt, diesel::pg::Pg>::to_sql(
-            &self.0,
+            &counter,
             &mut out.reborrow(),
         )
     }
@@ -327,28 +316,29 @@ pub async fn find_for_assertion(
         .load_at_most_one(connection)
         .await?;
     Ok(row.map(
-        |AssertedRow { id, admin_user_id, public_key: ReadPublicKey(public_key), counter }| {
-            ForAssertion {
-                id,
-                admin_user_id,
-                public_key,
-                counter: webauthn::Counter::from(counter),
-            }
-        },
+        |AssertedRow {
+             id,
+             admin_user_id,
+             public_key: ReadPublicKey(public_key),
+             counter: StoredCounter(counter),
+         }| { ForAssertion { id, admin_user_id, public_key, counter } },
     ))
 }
 
 pub async fn advance(
     connection: &mut crate::WriteConnection<'_>,
     id: crate::types::AdminPasskeyId,
-    counter: webauthn::Counter,
+    counter: std::num::NonZeroU32,
 ) -> Result<(), crate::Error> {
     diesel::update(
         crate::schema::admin_user_passkeys::table
             .find(id)
             .filter(crate::schema::admin_user_passkeys::removed_at.is_null()),
     )
-    .set(crate::schema::admin_user_passkeys::counter.eq(StoredCounter::from(counter)))
+    .set(
+        crate::schema::admin_user_passkeys::counter
+            .eq(StoredCounter(webauthn::Counter::At(counter))),
+    )
     .execute_one(connection)
     .await
 }
@@ -379,7 +369,7 @@ pub async fn add(
             crate::schema::admin_user_passkeys::credential_id.eq(StoredCredentialId(id.clone())),
             crate::schema::admin_user_passkeys::public_key
                 .eq(StoredPublicKey(public_key.cose().into())),
-            crate::schema::admin_user_passkeys::counter.eq(StoredCounter::from(*counter)),
+            crate::schema::admin_user_passkeys::counter.eq(StoredCounter(*counter)),
             crate::schema::admin_user_passkeys::added_at.eq(now),
             crate::schema::admin_user_passkeys::added_by_attempt_id.eq(added_by),
         ))

@@ -600,14 +600,14 @@ async fn a_live_passkey_is_found_by_its_credential_with_its_admin_and_its_counte
     assert!(any_live(&setup, Some(first)).await.unwrap(), "the admin's passkey is live");
     assert!(!any_live(&setup, None).await.unwrap(), "no admin has none");
     let advanced = setup.database.write(async move |connection| {
-        let counter = webauthn::Counter::from(3);
+        let counter = std::num::NonZeroU32::new(3).unwrap();
         database::queries::admin_user_passkeys::advance(connection, id, counter).await
     });
     advanced.await.unwrap();
     let found = for_assertion(&setup, &laptop.id).await.unwrap();
     assert_eq!(found, Some((first, laptop.public_key.clone(), webauthn::Counter::from(3))));
     let kept = setup.database.write(async move |connection| {
-        let counter = webauthn::Counter::from(3);
+        let counter = std::num::NonZeroU32::new(3).unwrap();
         database::queries::admin_user_passkeys::advance(connection, id, counter).await
     });
     assert!(kept.await.is_err(), "a counter that didn't grow");

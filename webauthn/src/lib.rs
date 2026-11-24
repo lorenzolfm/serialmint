@@ -300,7 +300,7 @@ impl RelyingParty {
         public_key: &PublicKey,
         counter: Counter,
         assertion: &Assertion<'_>,
-    ) -> Result<Counter, Refused> {
+    ) -> Result<Signed, Refused> {
         assert!(!user_handle.is_empty(), "a passkey's user handle is a value");
         assert!(user_handle.len() <= USER_HANDLE_BYTES_MAX, "{}", user_handle.len());
         self.check_client_data(assertion.client_data_json, GET, challenge)?;
@@ -320,14 +320,15 @@ impl RelyingParty {
         if authenticator_data.attested.is_some() {
             return Err(Refused::AttestedCredential);
         }
-        let mut signed = Vec::with_capacity(assertion.authenticator_data.len() + HASH_BYTES);
-        signed.extend_from_slice(assertion.authenticator_data);
-        signed.extend_from_slice(&sha2::Sha256::digest(assertion.client_data_json));
-        assert_eq!(signed.len(), assertion.authenticator_data.len() + HASH_BYTES);
-        public_key.verify(&signed, assertion.signature)?;
+        let mut message = Vec::with_capacity(assertion.authenticator_data.len() + HASH_BYTES);
+        message.extend_from_slice(assertion.authenticator_data);
+        message.extend_from_slice(&sha2::Sha256::digest(assertion.client_data_json));
+        assert_eq!(message.len(), assertion.authenticator_data.len() + HASH_BYTES);
+        public_key.verify(&message, assertion.signature)?;
         match (counter, Counter::from(authenticator_data.counter)) {
-            (Counter::Zero, read) => Ok(read),
-            (Counter::At(stored), Counter::At(read)) if read > stored => Ok(Counter::At(read)),
+            (Counter::Zero, Counter::Zero) => Ok(Signed::NoCounter),
+            (Counter::Zero, Counter::At(read)) => Ok(Signed::Counter(read)),
+            (Counter::At(stored), Counter::At(read)) if read > stored => Ok(Signed::Counter(read)),
             (Counter::At(_), _) => Err(Refused::Counter),
         }
     }
@@ -534,6 +535,12 @@ impl From<Counter> for u32 {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Signed {
+    Counter(std::num::NonZeroU32),
+    NoCounter,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NotAPublicKey;
 
 impl std::fmt::Display for NotAPublicKey {
@@ -732,13 +739,17 @@ mod tests {
         relying_party().verify_registration(&challenge, &response.registration()).unwrap()
     }
 
+    fn counted(counter: u32) -> crate::Signed {
+        crate::Signed::Counter(std::num::NonZeroU32::new(counter).unwrap())
+    }
+
     fn asserted(
         authenticator: &crate::testing::Authenticator,
         credential: &crate::Credential,
         data: &[u8],
         client_data_json: &[u8],
         challenge: &crate::Challenge,
-    ) -> Result<crate::Counter, crate::Refused> {
+    ) -> Result<crate::Signed, crate::Refused> {
         let signature = authenticator.sign(data, client_data_json);
         let assertion = crate::Assertion {
             client_data_json,
@@ -777,18 +788,17 @@ mod tests {
                 let response = authenticator.assert(&relying_party(), &challenge);
                 assert_eq!(response.credential_id, authenticator.credential_id());
 
-                counter = relying_party()
-                    .verify_assertion(
-                        &challenge,
-                        USER,
-                        &registered.public_key,
-                        counter,
-                        &response.assertion(),
-                    )
-                    .unwrap();
+                let signed = relying_party().verify_assertion(
+                    &challenge,
+                    USER,
+                    &registered.public_key,
+                    counter,
+                    &response.assertion(),
+                );
 
-                assert_eq!(counter, crate::Counter::from(expected), "{algorithm:?}");
+                assert_eq!(signed, Ok(counted(expected)), "{algorithm:?}");
                 assert_eq!(authenticator.counter(), expected);
+                counter = crate::Counter::from(expected);
             }
         }
     }
@@ -887,7 +897,7 @@ mod tests {
                     &response.assertion(),
                 );
 
-                assert_eq!(counter, Ok(crate::Counter::Zero), "{algorithm:?}");
+                assert_eq!(counter, Ok(crate::Signed::NoCounter), "{algorithm:?}");
             }
         }
     }
@@ -900,15 +910,15 @@ mod tests {
             let mut copy = authenticator.clone();
             let challenge = challenge();
             let response = authenticator.assert(&relying_party(), &challenge);
-            let counter = relying_party()
-                .verify_assertion(
-                    &challenge,
-                    USER,
-                    &credential.public_key,
-                    credential.counter,
-                    &response.assertion(),
-                )
-                .unwrap();
+            let signed = relying_party().verify_assertion(
+                &challenge,
+                USER,
+                &credential.public_key,
+                credential.counter,
+                &response.assertion(),
+            );
+            assert_eq!(signed, Ok(counted(1)), "{algorithm:?}");
+            let counter = crate::Counter::from(1);
             let challenge = crate::Challenge::generate().unwrap();
             let cloned = copy.assert(&relying_party(), &challenge);
 
@@ -927,8 +937,8 @@ mod tests {
                 (0, Err(crate::Refused::Counter)),
                 (4, Err(crate::Refused::Counter)),
                 (5, Err(crate::Refused::Counter)),
-                (6, Ok(crate::Counter::from(6))),
-                (u32::MAX, Ok(crate::Counter::from(u32::MAX))),
+                (6, Ok(counted(6))),
+                (u32::MAX, Ok(counted(u32::MAX))),
             ] {
                 let data = crate::testing::authenticator_data(ID, VERIFIED, sent, None);
                 let client_data =
@@ -1177,8 +1187,8 @@ mod tests {
             }
             assert_eq!(other_id(REGISTERING).err(), Some(crate::Refused::RelyingPartyId));
             let assertions = [
-                (VERIFIED, Ok(crate::Counter::from(1))),
-                (VERIFIED | backup | backed_up, Ok(crate::Counter::from(1))),
+                (VERIFIED, Ok(counted(1))),
+                (VERIFIED | backup | backed_up, Ok(counted(1))),
                 (crate::USER_VERIFIED, Err(crate::Refused::UserPresent)),
                 (crate::USER_PRESENT, Err(crate::Refused::UserVerified)),
                 (VERIFIED | backed_up, Err(crate::Refused::BackupState)),
@@ -1323,7 +1333,7 @@ mod tests {
         let client_data = crate::testing::client_data_json(crate::testing::GET, &challenge, ORIGIN);
         assert_eq!(
             asserted(&authenticator, &credential, &data, &client_data, &challenge),
-            Ok(crate::Counter::from(1))
+            Ok(counted(1))
         );
     }
 
