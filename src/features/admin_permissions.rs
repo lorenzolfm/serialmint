@@ -54,47 +54,65 @@ impl Rpc {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Permission(Rpc);
+pub struct Permission(database::queries::admin_user_permissions::PermissionMethod);
 
-const _: () = assert!(matches!(Rpc::GrantPermission.access(), Access::Permissioned));
-
-const _: () = assert!(matches!(Rpc::RevokePermission.access(), Access::Permissioned));
-
-const _: () = assert!(matches!(Rpc::SetCronEnabled.access(), Access::Permissioned));
-
-const SET_CRON_ENABLED_NAME: &[u8] = database::queries::crons::SET_CRON_ENABLED.name().as_bytes();
-
-const _: () = assert!(
-    matches!(Rpc::SetCronEnabled.method().name().as_bytes(), SET_CRON_ENABLED_NAME),
-    "the store's crons_changed_by_a_holder trigger names SetCronEnabled's path"
-);
+const _: () = {
+    let mut permissioned = 0;
+    let mut index = 0;
+    while index < Rpc::ALL.len() {
+        let rpc = Rpc::ALL[index];
+        let named = database::queries::admin_user_permissions::PermissionMethod::named(rpc.name());
+        match rpc.access() {
+            Access::Permissioned => {
+                assert!(named.is_some(), "a permissioned RPC names a permission method");
+                permissioned += 1;
+            },
+            Access::SelfService => {
+                assert!(named.is_none(), "a self-service RPC names no permission method");
+            },
+        }
+        index += 1;
+    }
+    assert!(
+        permissioned == database::queries::admin_user_permissions::PermissionMethod::NAMES.len(),
+        "every permission method names a permissioned RPC"
+    );
+};
 
 impl Permission {
-    pub const GRANT: Self = Self(Rpc::GrantPermission);
+    pub const GRANT: Self = Self(database::queries::admin_user_permissions::GRANT_PERMISSION);
 
-    pub const REVOKE: Self = Self(Rpc::RevokePermission);
+    pub const REVOKE: Self =
+        match database::queries::admin_user_permissions::PermissionMethod::named("RevokePermission")
+        {
+            Some(method) => Self(method),
+            None => panic!("RevokePermission is a permissioned RPC"),
+        };
 
-    pub const SET_CRON_ENABLED: Self = Self(Rpc::SetCronEnabled);
+    pub const SET_CRON_ENABLED: Self = Self(database::queries::crons::SET_CRON_ENABLED);
 
     #[must_use]
     pub const fn from_rpc(rpc: Rpc) -> Option<Self> {
-        match rpc.access() {
-            Access::Permissioned => Some(Self(rpc)),
-            Access::SelfService => None,
+        match database::queries::admin_user_permissions::PermissionMethod::named(rpc.name()) {
+            Some(method) => Some(Self(method)),
+            None => None,
         }
     }
 
     pub fn from_path(path: &str) -> Result<Self, NotAPermission> {
-        let name = path.strip_prefix('/').and_then(|path| {
-            path.strip_prefix(database::queries::admin_logs::SERVICE)?.strip_prefix('/')
-        });
+        let name = database::queries::admin_logs::Method::name_of_path(path);
         let rpc = name.and_then(Rpc::named).ok_or(NotAPermission::NoRpc)?;
         Self::from_rpc(rpc).ok_or(NotAPermission::SelfService)
     }
 
     #[must_use]
-    pub const fn method(self) -> database::queries::admin_logs::Method {
-        self.0.method()
+    pub fn path(self) -> String {
+        self.method().to_string()
+    }
+
+    #[must_use]
+    pub const fn method(self) -> database::queries::admin_user_permissions::PermissionMethod {
+        self.0
     }
 }
 
@@ -400,9 +418,9 @@ async fn record_revoke(
     Ok(RevokeOutcome::Revoked)
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Listed {
-    pub method: database::queries::admin_logs::MethodPath,
+    pub permission: Permission,
     pub granted_at: time::OffsetDateTime,
     pub granter: database::queries::admin_user_permissions::Granter<database::types::Uuidv7>,
     pub expires_at: Option<time::OffsetDateTime>,
@@ -486,7 +504,8 @@ pub async fn list(
                         by: public_id(revocation.by),
                     }
                 });
-                Listed { method, granted_at, granter, expires_at, revocation }
+                let permission = Permission(method);
+                Listed { permission, granted_at, granter, expires_at, revocation }
             })
             .collect();
         Ok(ListOutcome::Listed(Page { grants, next_after }))
@@ -780,10 +799,6 @@ pub(crate) mod tests {
         for rpc in crate::features::admin_permissions::Rpc::ALL {
             assert_eq!(rpc.method().name(), rpc.name());
         }
-        assert_eq!(
-            crate::features::admin_permissions::Permission::GRANT.method(),
-            database::queries::admin_user_permissions::GRANT_PERMISSION
-        );
         for name in self_service {
             let access = rpc(name).access();
             assert_eq!(access, crate::features::admin_permissions::Access::SelfService, "{name}");
@@ -792,7 +807,7 @@ pub(crate) mod tests {
         for name in permissioned {
             let access = rpc(name).access();
             assert_eq!(access, crate::features::admin_permissions::Access::Permissioned, "{name}");
-            assert_eq!(permission(name).0, rpc(name));
+            assert_eq!(permission(name).method().method().name(), name);
             assert_eq!(rpc(name).method().name(), name);
         }
         assert_eq!(crate::features::admin_permissions::Rpc::named("Nothing"), None);
@@ -821,6 +836,7 @@ pub(crate) mod tests {
         ] {
             let found = crate::features::admin_permissions::Permission::from_path(&path(name));
             assert_eq!(found, Ok(permission(name)), "{name}");
+            assert_eq!(permission(name).path(), path(name), "{name}");
         }
         for self_service in ["SignIn", "WhoAmI", "RemoveTotp", "FinishAddPasskey"] {
             let found =
@@ -1338,13 +1354,13 @@ pub(crate) mod tests {
         let rows = usize::from(database::queries::admin_user_permissions::PAGE_ROWS.get());
         assert_eq!(page.grants.len(), rows);
         let crate::features::admin_permissions::Listed {
-            method,
+            permission: listed,
             granted_at,
             granter,
             expires_at,
             revocation,
         } = &page.grants[0];
-        assert_eq!(method.as_str(), path("GrantPermission"));
+        assert_eq!(*listed, crate::features::admin_permissions::Permission::GRANT);
         assert_eq!(
             (*granter, *expires_at),
             (database::queries::admin_user_permissions::Granter::Admin(first.public_id), None)
@@ -1363,7 +1379,7 @@ pub(crate) mod tests {
         };
         assert_eq!(rest.next_after, None);
         assert_eq!(rest.grants.len(), 1);
-        assert!(rest.grants.iter().all(|grant| grant.method.as_str() == path("ListPermissions")));
+        assert!(rest.grants.iter().all(|grant| grant.permission == permission("ListPermissions")));
         let first_listed =
             crate::features::admin_permissions::list(&setup.database, first.public_id, None);
         let crate::features::admin_permissions::ListOutcome::Listed(first_page) =
@@ -1619,6 +1635,28 @@ pub(crate) mod tests {
         let count = "SELECT count(*) FROM admin_user_permissions";
         let count: i64 = client.query_one(count, &[]).await.unwrap().get(0);
         assert_eq!(count, 1);
+    }
+
+    #[tokio::test]
+    async fn the_store_takes_a_grant_s_method_exactly_when_its_rpc_is_permissioned() {
+        let setup = crate::features::admin_sessions::tests::setup().await;
+        let client = &setup.client;
+        let take = |path: String| async move {
+            let cast = "SELECT $1::text::admin_permission_method";
+            client.query_one(cast, &[&path]).await.map(|_| ()).map_err(|error| {
+                error.as_db_error().and_then(|error| error.constraint()).map(str::to_owned)
+            })
+        };
+        let refused = Err(Some("admin_permission_method_of_a_permissioned_rpc".to_owned()));
+
+        for rpc in crate::features::admin_permissions::Rpc::ALL {
+            let taken = take(path(rpc.name())).await;
+            match crate::features::admin_permissions::Permission::from_rpc(rpc) {
+                Some(_) => assert_eq!(taken, Ok(()), "{}", rpc.name()),
+                None => assert_eq!(taken, refused, "{}", rpc.name()),
+            }
+        }
+        assert_eq!(take(path("Nothing")).await, refused);
     }
 
     #[tokio::test]

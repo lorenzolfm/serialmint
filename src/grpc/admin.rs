@@ -444,7 +444,7 @@ fn permission_message(
     listed: scaffold::features::admin_permissions::Listed,
 ) -> crate::proto::admin::Permission {
     let scaffold::features::admin_permissions::Listed {
-        method,
+        permission,
         granted_at,
         granter,
         expires_at,
@@ -459,7 +459,7 @@ fn permission_message(
         },
     };
     crate::proto::admin::Permission {
-        method: method.as_str().to_owned(),
+        method: permission.path(),
         granted_at: Some(timestamp(granted_at)),
         granter: Some(granter),
         expires_at: expires_at.map(timestamp),

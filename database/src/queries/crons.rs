@@ -41,13 +41,10 @@ impl Keys {
     }
 }
 
-pub const SET_CRON_ENABLED: crate::queries::admin_logs::Method =
-    match crate::queries::admin_logs::Method::new(
-        crate::queries::admin_logs::SERVICE,
-        "SetCronEnabled",
-    ) {
-        Ok(method) => method,
-        Err(_) => panic!("SetCronEnabled makes a method of admin_method"),
+pub const SET_CRON_ENABLED: crate::queries::admin_user_permissions::PermissionMethod =
+    match crate::queries::admin_user_permissions::PermissionMethod::named("SetCronEnabled") {
+        Some(method) => method,
+        None => panic!("SetCronEnabled is a permissioned RPC"),
     };
 
 pub(crate) async fn switched_on(

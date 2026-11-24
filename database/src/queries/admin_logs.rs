@@ -71,44 +71,28 @@ impl Method {
     }
 }
 
+impl Method {
+    #[must_use]
+    pub fn name_of_path(path: &str) -> Option<&str> {
+        let name = path.strip_prefix('/').and_then(|path| path.strip_prefix(SERVICE));
+        name.and_then(|path| path.strip_prefix('/'))
+    }
+}
+
+impl std::fmt::Display for Method {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self(name) = self;
+        write!(formatter, "/{SERVICE}/{name}")
+    }
+}
+
 impl diesel::serialize::ToSql<crate::schema::sql_types::AdminMethod, diesel::pg::Pg> for Method {
     fn to_sql<'bytes>(
         &'bytes self,
         out: &mut diesel::serialize::Output<'bytes, '_, diesel::pg::Pg>,
     ) -> diesel::serialize::Result {
-        let Self(name) = self;
-        for part in ["/", SERVICE, "/", name] {
-            std::io::Write::write_all(out, part.as_bytes())?;
-        }
+        std::io::Write::write_fmt(out, format_args!("{self}"))?;
         Ok(diesel::serialize::IsNull::No)
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, diesel::deserialize::FromSqlRow)]
-pub struct MethodPath(String);
-
-impl MethodPath {
-    #[must_use]
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-impl diesel::deserialize::FromSql<crate::schema::sql_types::AdminMethod, diesel::pg::Pg>
-    for MethodPath
-{
-    fn from_sql(bytes: diesel::pg::PgValue<'_>) -> diesel::deserialize::Result<Self> {
-        let path: String =
-            diesel::deserialize::FromSql::<diesel::sql_types::Text, diesel::pg::Pg>::from_sql(
-                bytes,
-            )?;
-        let name = path.strip_prefix('/').and_then(|path| path.strip_prefix(SERVICE));
-        let name = name.and_then(|path| path.strip_prefix('/'));
-        let Some(name) = name else {
-            return Err(format!("{path}: a method path of {SERVICE}").into());
-        };
-        Method::check(SERVICE, name)?;
-        Ok(Self(path))
     }
 }
 

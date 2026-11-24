@@ -255,7 +255,7 @@ fn write_created(
     writeln!(out, "created on: {host}")?;
     if *may_grant {
         let grant = scaffold::features::admin_permissions::Permission::GRANT.method();
-        writeln!(out, "granted: /{}/{}", database::queries::admin_logs::SERVICE, grant.name())?;
+        writeln!(out, "granted: {grant}")?;
     } else {
         writeln!(out, "granted: nothing")?;
     }

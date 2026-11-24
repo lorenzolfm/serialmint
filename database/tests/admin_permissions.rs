@@ -91,9 +91,9 @@ async fn root(
     Ok((created, granted))
 }
 
-fn method(name: &'static str) -> database::queries::admin_logs::Method {
-    database::queries::admin_logs::Method::new(database::queries::admin_logs::SERVICE, name)
-        .unwrap_or_else(|error| unreachable!("{name}: {error}"))
+fn method(name: &'static str) -> database::queries::admin_user_permissions::PermissionMethod {
+    database::queries::admin_user_permissions::PermissionMethod::named(name)
+        .unwrap_or_else(|| unreachable!("{name}: a permissioned RPC"))
 }
 
 fn fresh(
@@ -312,7 +312,7 @@ async fn an_admin_is_found_by_its_public_id_and_named_by_it() {
 }
 
 #[tokio::test]
-async fn an_admin_s_grants_are_paged_by_id_with_their_method_path() {
+async fn an_admin_s_grants_are_paged_by_id_with_their_method() {
     let setup = setup().await.unwrap();
     let (first, _) = granting(&setup).await.unwrap();
     let other = admin(&setup, "third@example.com").await.unwrap();
@@ -335,18 +335,28 @@ async fn an_admin_s_grants_are_paged_by_id_with_their_method_path() {
     let (page, last, rest) = paged.await.unwrap();
 
     assert_eq!(page.rows().len(), rows);
-    let path = |name: &str| format!("/{}/{name}", database::queries::admin_logs::SERVICE);
-    assert!(page.rows().iter().all(|grant| grant.method.as_str() == path("ListPermissions")));
+    assert!(page.rows().iter().all(|grant| grant.method == method("ListPermissions")));
     assert!(page.rows().iter().all(|grant| grant.revocation.map(|by| by.by) == Some(first.id)));
     assert_eq!(last, page.rows().last().map(|grant| *grant.id));
     let [granted] = rest.rows() else {
         panic!("{} grants after the page", rest.rows().len());
     };
-    assert_eq!(granted.method.as_str(), path("GrantPermission"));
+    assert_eq!(granted.method, method("GrantPermission"));
     assert_eq!(
         granted.granter,
         database::queries::admin_user_permissions::Granter::Admin(first.id)
     );
     assert_eq!((granted.expires_at, granted.revocation), (None, None));
     assert_eq!(rest.more_after(), None);
+}
+
+#[test]
+fn a_permission_method_is_named_by_one_of_its_names_and_by_nothing_else() {
+    for name in database::queries::admin_user_permissions::PermissionMethod::NAMES {
+        assert_eq!(method(name).method().name(), name);
+    }
+    for name in ["SignIn", "Nothing", "", "ListCron", "ListCronss", "listCrons"] {
+        let named = database::queries::admin_user_permissions::PermissionMethod::named(name);
+        assert_eq!(named, None, "{name}");
+    }
 }

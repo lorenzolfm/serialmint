@@ -30,6 +30,10 @@ pub mod sql_types {
     pub struct AdminPasswordSource;
 
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "admin_permission_method"))]
+    pub struct AdminPermissionMethod;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
     #[diesel(postgres_type(name = "admin_session_end"))]
     pub struct AdminSessionEnd;
 
@@ -281,12 +285,12 @@ diesel::table! {
 
 diesel::table! {
     use diesel::sql_types::*;
-    use super::sql_types::AdminMethod;
+    use super::sql_types::AdminPermissionMethod;
 
     admin_user_permissions (id) {
         id -> Int8,
         admin_user_id -> Int4,
-        method -> AdminMethod,
+        method -> AdminPermissionMethod,
         granted_at -> Timestamptz,
         granted_by_admin_user_id -> Nullable<Int4>,
         expires_at -> Nullable<Timestamptz>,

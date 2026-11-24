@@ -22,14 +22,99 @@ pub const EXPIRY_MAX: time::Duration = time::Duration::hours(8760);
 
 pub const PAGE_ROWS: std::num::NonZeroU16 = std::num::NonZeroU16::new(100).unwrap();
 
-pub const GRANT_PERMISSION: crate::queries::admin_logs::Method =
-    match crate::queries::admin_logs::Method::new(
-        crate::queries::admin_logs::SERVICE,
-        "GrantPermission",
-    ) {
-        Ok(method) => method,
-        Err(_) => panic!("GrantPermission makes a method of admin_method"),
-    };
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    diesel::expression::AsExpression,
+    diesel::deserialize::FromSqlRow,
+)]
+#[diesel(sql_type = crate::schema::sql_types::AdminPermissionMethod)]
+pub struct PermissionMethod(crate::queries::admin_logs::Method);
+
+const fn same_name(left: &str, right: &str) -> bool {
+    let (left, right) = (left.as_bytes(), right.as_bytes());
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut index = 0;
+    while index < left.len() {
+        if left[index] != right[index] {
+            return false;
+        }
+        index += 1;
+    }
+    true
+}
+
+impl PermissionMethod {
+    pub const NAMES: [&'static str; 5] =
+        ["GrantPermission", "RevokePermission", "ListPermissions", "SetCronEnabled", "ListCrons"];
+
+    #[must_use]
+    pub const fn named(name: &str) -> Option<Self> {
+        let mut index = 0;
+        while index < Self::NAMES.len() {
+            let known = Self::NAMES[index];
+            if same_name(known, name) {
+                return match crate::queries::admin_logs::Method::new(
+                    crate::queries::admin_logs::SERVICE,
+                    known,
+                ) {
+                    Ok(method) => Some(Self(method)),
+                    Err(_) => None,
+                };
+            }
+            index += 1;
+        }
+        None
+    }
+
+    #[must_use]
+    pub const fn method(self) -> crate::queries::admin_logs::Method {
+        self.0
+    }
+}
+
+impl std::fmt::Display for PermissionMethod {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self(method) = self;
+        method.fmt(formatter)
+    }
+}
+
+impl diesel::serialize::ToSql<crate::schema::sql_types::AdminPermissionMethod, diesel::pg::Pg>
+    for PermissionMethod
+{
+    fn to_sql<'bytes>(
+        &'bytes self,
+        out: &mut diesel::serialize::Output<'bytes, '_, diesel::pg::Pg>,
+    ) -> diesel::serialize::Result {
+        std::io::Write::write_fmt(out, format_args!("{self}"))?;
+        Ok(diesel::serialize::IsNull::No)
+    }
+}
+
+impl diesel::deserialize::FromSql<crate::schema::sql_types::AdminPermissionMethod, diesel::pg::Pg>
+    for PermissionMethod
+{
+    fn from_sql(bytes: diesel::pg::PgValue<'_>) -> diesel::deserialize::Result<Self> {
+        let path: String =
+            diesel::deserialize::FromSql::<diesel::sql_types::Text, diesel::pg::Pg>::from_sql(
+                bytes,
+            )?;
+        let name = crate::queries::admin_logs::Method::name_of_path(&path);
+        let found = name.and_then(Self::named);
+        found.ok_or_else(|| format!("{path}: the path of a permissioned RPC").into())
+    }
+}
+
+pub const GRANT_PERMISSION: PermissionMethod = match PermissionMethod::named("GrantPermission") {
+    Some(method) => method,
+    None => panic!("GrantPermission is a permissioned RPC"),
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Expiry {
@@ -79,7 +164,7 @@ impl Expiry {
 pub async fn grant(
     connection: &mut crate::WriteConnection<'_>,
     admin_user_id: crate::types::AdminUserId,
-    method: crate::queries::admin_logs::Method,
+    method: PermissionMethod,
     granter: crate::types::AdminUserId,
     expires_at: Option<time::OffsetDateTime>,
 ) -> Result<crate::types::AdminPermissionId, crate::Error> {
@@ -102,7 +187,7 @@ pub async fn grant_at_creation(
 async fn insert(
     connection: &mut crate::WriteConnection<'_>,
     admin_user_id: crate::types::AdminUserId,
-    method: crate::queries::admin_logs::Method,
+    method: PermissionMethod,
     granted_by: Option<crate::types::AdminUserId>,
     expires_at: Option<time::OffsetDateTime>,
 ) -> Result<crate::types::AdminPermissionId, crate::Error> {
@@ -123,7 +208,7 @@ async fn insert(
 pub async fn live(
     connection: &mut crate::ReadConnection<'_>,
     admin_user_id: crate::types::AdminUserId,
-    method: crate::queries::admin_logs::Method,
+    method: PermissionMethod,
 ) -> Result<Option<crate::types::AdminPermissionId>, crate::Error> {
     let now = connection.now();
     let unexpired = crate::schema::admin_user_permissions::expires_at
@@ -161,7 +246,7 @@ pub async fn revoke(
 
 pub async fn held_by_an_active_admin(
     connection: &mut crate::ReadConnection<'_>,
-    method: crate::queries::admin_logs::Method,
+    method: PermissionMethod,
 ) -> Result<bool, crate::Error> {
     let now = connection.now();
     let unexpired = crate::schema::admin_user_permissions::expires_at
@@ -188,21 +273,21 @@ pub struct Revocation<Admin> {
     pub by: Admin,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Grant {
     pub id: crate::types::AdminPermissionId,
-    pub method: crate::queries::admin_logs::MethodPath,
+    pub method: PermissionMethod,
     pub granted_at: time::OffsetDateTime,
     pub granter: Granter<crate::types::AdminUserId>,
     pub expires_at: Option<time::OffsetDateTime>,
     pub revocation: Option<Revocation<crate::types::AdminUserId>>,
 }
 
-#[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
+#[derive(Clone, Copy, diesel::deserialize::Queryable, diesel::expression::Selectable)]
 #[diesel(table_name = crate::schema::admin_user_permissions, check_for_backend(diesel::pg::Pg))]
 struct Row {
     id: crate::types::AdminPermissionId,
-    method: crate::queries::admin_logs::MethodPath,
+    method: PermissionMethod,
     granted_at: time::OffsetDateTime,
     granted_by_admin_user_id: Option<crate::types::AdminUserId>,
     expires_at: Option<time::OffsetDateTime>,
