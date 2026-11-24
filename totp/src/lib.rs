@@ -269,10 +269,14 @@ const _: fn(&RecoveryCode) = |code| wipes(&*code.0);
 const _: () = assert!(size_of::<RecoveryCode>() == size_of::<usize>());
 
 impl RecoveryCode {
-    pub fn generate() -> Result<Self, GenerateError> {
-        let mut bytes = Box::new(zeroize::Zeroizing::new([0; RECOVERY_CODE_BYTES]));
-        getrandom::fill(&mut **bytes).map_err(GenerateError)?;
-        Ok(Self(bytes))
+    pub fn generate_all() -> Result<[Self; RECOVERY_CODES], GenerateError> {
+        let mut bytes = zeroize::Zeroizing::new([[0; RECOVERY_CODE_BYTES]; RECOVERY_CODES]);
+        getrandom::fill(bytes.as_flattened_mut()).map_err(GenerateError)?;
+        Ok(std::array::from_fn(|index| {
+            let mut code = Box::new(zeroize::Zeroizing::new([0; RECOVERY_CODE_BYTES]));
+            code.copy_from_slice(&bytes[index]);
+            Self(code)
+        }))
     }
 
     pub fn from_text(text: &str) -> Result<Self, NotARecoveryCode> {
@@ -467,7 +471,8 @@ mod tests {
 
     #[test]
     fn a_recovery_code_is_16_base32_characters_in_groups_of_four_and_reads_back() {
-        let code = crate::RecoveryCode::generate().unwrap();
+        let codes = crate::RecoveryCode::generate_all().unwrap();
+        let code = &codes[0];
         let text = code.to_text();
 
         assert_eq!(text.len(), 19);
@@ -478,7 +483,9 @@ mod tests {
         assert_eq!(lower.expose(), code.expose());
         let joined = crate::RecoveryCode::from_text(&text.replace('-', "")).unwrap();
         assert_eq!(joined.expose(), code.expose());
-        assert_ne!(crate::RecoveryCode::generate().unwrap().expose(), code.expose());
+        let distinct: std::collections::HashSet<_> =
+            codes.iter().map(|code| *code.expose()).collect();
+        assert_eq!(distinct.len(), crate::RECOVERY_CODES);
 
         let known = crate::RecoveryCode::from_text("MZXW-6YTB-MZXW-6YTB").unwrap();
         assert_eq!(known.expose(), b"foobafooba");

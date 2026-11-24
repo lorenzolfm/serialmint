@@ -25,16 +25,6 @@ impl Factor {
             ),
         }
     }
-
-    pub(crate) const fn method(&self) -> database::queries::admin_user_auth_attempts::Method {
-        match self {
-            Self::Nothing => database::queries::admin_user_auth_attempts::Method::Password,
-            Self::Totp(_) => database::queries::admin_user_auth_attempts::Method::PasswordAndTotp,
-            Self::RecoveryCode(_) => {
-                database::queries::admin_user_auth_attempts::Method::PasswordAndRecoveryCode
-            },
-        }
-    }
 }
 
 pub(crate) enum OnFactor {
@@ -170,7 +160,15 @@ pub(crate) async fn check_second_factor(
         Pairing::Missing => database::queries::admin_user_auth_attempts::SecondFactor::Missing,
         Pairing::CodeOfNoTotp => wrong(database::queries::admin_user_auth_attempts::Given::Totp),
         Pairing::Code { totp, code, secret } => {
-            totp_check(totp, *secret, code, now_step(connection.now()))
+            let now = now_step(connection.now());
+            match secret.and_then(|secret| secret.matched(code, now)) {
+                Some(step) if step > totp.last_step => {
+                    database::queries::admin_user_auth_attempts::SecondFactor::Matched(
+                        database::queries::admin_user_totps::Spend::Step(totp.id, step),
+                    )
+                },
+                Some(_) | None => wrong(database::queries::admin_user_auth_attempts::Given::Totp),
+            }
         },
         Pairing::RecoveryCode { totp_id, tag } => {
             let found =
@@ -190,28 +188,6 @@ pub(crate) async fn check_second_factor(
         },
     };
     Ok(checked)
-}
-
-fn totp_check(
-    totp: &database::queries::admin_user_totps::Totp,
-    secret: Option<&totp::Secret>,
-    code: &totp::Code,
-    now: totp::Step,
-) -> database::queries::admin_user_auth_attempts::SecondFactor {
-    let wrong = database::queries::admin_user_auth_attempts::SecondFactor::Wrong(
-        database::queries::admin_user_auth_attempts::Given::Totp,
-    );
-    let Some(secret) = secret else {
-        return wrong;
-    };
-    match secret.matched(code, now) {
-        Some(step) if step > totp.last_step => {
-            database::queries::admin_user_auth_attempts::SecondFactor::Matched(
-                database::queries::admin_user_totps::Spend::Step(totp.id, step),
-            )
-        },
-        Some(_) | None => wrong,
-    }
 }
 
 pub(crate) async fn spend(
@@ -320,7 +296,7 @@ const fn confirm_refused(refused: crate::features::admin_sessions::FreshRefused)
 }
 
 struct ConfirmFound {
-    hash: String,
+    hash: database::queries::admin_user_passwords::StoredHash,
     may_sign_in: bool,
     enrolment: database::queries::admin_user_totps::Enrolment,
 }
@@ -373,7 +349,7 @@ pub async fn confirm(
             },
         };
         let may_sign_in = crate::features::admin_sessions::may_sign_in(connection, &admin).await?;
-        let hash = admin.password.hash.as_str().to_owned();
+        let hash = admin.password.hash;
         Ok(std::ops::ControlFlow::Continue(ConfirmFound { hash, may_sign_in, enrolment }))
     });
     let found = match read.await? {
@@ -399,7 +375,8 @@ pub async fn confirm(
             EnrolmentSecret::PasswordWrong
         },
     };
-    let codes = recovery_codes()?;
+    let codes = totp::RecoveryCode::generate_all()
+        .map_err(crate::features::admin_sessions::Error::Generate)?;
     let tags = codes.each_ref().map(|code| {
         database::queries::admin_user_totps::RecoveryCodeBlindIndex::generate(
             indexes,
@@ -444,7 +421,7 @@ async fn record_confirmation(
             return Ok(std::ops::ControlFlow::Break(confirm_refused(refused)));
         },
     };
-    if admin.password.hash.as_str() != found.hash {
+    if admin.password.hash != found.hash {
         return Ok(std::ops::ControlFlow::Break(Unconfirmed::ChangedMeanwhile));
     }
     let enrolment = match pending(connection, &admin).await? {
@@ -493,22 +470,6 @@ async fn record_confirmation(
             Ok(std::ops::ControlFlow::Break(Unconfirmed::Refused))
         },
     }
-}
-
-fn recovery_codes() -> Result<
-    [totp::RecoveryCode; database::queries::admin_user_totps::RECOVERY_CODES],
-    crate::features::admin_sessions::Error,
-> {
-    let mut codes = Vec::with_capacity(database::queries::admin_user_totps::RECOVERY_CODES);
-    for _ in 0..database::queries::admin_user_totps::RECOVERY_CODES {
-        let code = totp::RecoveryCode::generate();
-        codes.push(code.map_err(crate::features::admin_sessions::Error::Generate)?);
-    }
-    let codes =
-        <[totp::RecoveryCode; database::queries::admin_user_totps::RECOVERY_CODES]>::try_from(
-            codes,
-        );
-    Ok(codes.unwrap_or_else(|codes| unreachable!("{} codes made", codes.len())))
 }
 
 pub enum RemoveOutcome {
@@ -1250,8 +1211,7 @@ pub(crate) mod tests {
         let setup = crate::features::admin_sessions::tests::setup().await;
         let token = full(&setup).await;
         let (_, first) = enrolled(&setup, &token).await;
-        let hash = "SELECT password_hash::text FROM admin_user_passwords";
-        let hash: String = setup.client.query_one(hash, &[]).await.unwrap().get(0);
+        let hash = setup.stored_hash().await;
         let tag = database::queries::admin_users::EmailBlindIndex::generate(
             &blind_index::testing::indexes(),
             crate::features::admin_sessions::tests::EMAIL,

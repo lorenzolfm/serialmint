@@ -14,17 +14,6 @@ pub struct Asserted {
     pub user_handle: Option<Vec<u8>>,
 }
 
-impl Asserted {
-    fn assertion(&self) -> webauthn::Assertion<'_> {
-        webauthn::Assertion {
-            client_data_json: &self.client_data_json,
-            authenticator_data: &self.authenticator_data,
-            signature: &self.signature,
-            user_handle: self.user_handle.as_deref(),
-        }
-    }
-}
-
 pub(crate) struct Used {
     id: database::types::AdminPasskeyId,
     stored: webauthn::Counter,
@@ -81,7 +70,12 @@ pub(crate) fn check_found(
         owner.user_handle.as_bytes(),
         &found.public_key,
         found.counter,
-        &asserted.assertion(),
+        &webauthn::Assertion {
+            client_data_json: &asserted.client_data_json,
+            authenticator_data: &asserted.authenticator_data,
+            signature: &asserted.signature,
+            user_handle: asserted.user_handle.as_deref(),
+        },
     );
     let wrong = Wrong { found: Some(found.id) };
     match verified {
@@ -1099,29 +1093,6 @@ pub(crate) mod tests {
         assert_eq!(rows(&setup).await, ["Laptop held live"]);
     }
 
-    async fn added_meanwhile(setup: &crate::features::admin_sessions::tests::Setup, text: &str) {
-        let micros = setup.clock.lock().unwrap().unix_timestamp_nanos() / 1000;
-        let at = format!("(TIMESTAMPTZ 'epoch' + {micros} * INTERVAL '1 microsecond')");
-        let added = format!(
-            "INSERT INTO admin_user_auth_attempts (
-               admin_user_id, kind, method, outcome, client_address, at, passkey_challenge,
-               passkey_id
-             ) SELECT id, 'add_passkey', 'passkey', 'succeeded', '203.0.113.7', {at},
-                 decode(md5(random()::text) || md5(random()::text), 'hex'),
-                 (SELECT min(passkey.id) FROM admin_user_passkeys AS passkey
-                  WHERE passkey.admin_user_id = admin_users.id AND passkey.removed_at IS NULL)
-               FROM admin_users;
-             INSERT INTO admin_user_passkeys (
-               admin_user_id, name, credential_id, public_key, counter, added_at,
-               added_by_attempt_id
-             ) SELECT id, '{text}', decode(repeat('0a', 16), 'hex'), decode('a501020326', 'hex'),
-                 0, {at}, (SELECT max(id) FROM admin_user_auth_attempts)
-               FROM admin_users"
-        );
-        setup.client.batch_execute(&added).await.unwrap();
-        setup.pass(std::time::Duration::from_secs(1));
-    }
-
     #[tokio::test]
     async fn the_eleventh_live_passkey_is_refused_at_begin_and_at_finish() {
         let setup = crate::features::admin_sessions::tests::setup().await;
@@ -1134,7 +1105,26 @@ pub(crate) mod tests {
             assert_eq!(outcome, added, "{index}");
         }
         let eleventh = begun(&setup, &token).await;
-        added_meanwhile(&setup, "Key 10").await;
+        let micros = setup.clock.lock().unwrap().unix_timestamp_nanos() / 1000;
+        let at = format!("(TIMESTAMPTZ 'epoch' + {micros} * INTERVAL '1 microsecond')");
+        let inserted = format!(
+            "INSERT INTO admin_user_auth_attempts (
+               admin_user_id, kind, method, outcome, client_address, at, passkey_challenge,
+               passkey_id
+             ) SELECT id, 'add_passkey', 'passkey', 'succeeded', '203.0.113.7', {at},
+                 decode(md5(random()::text) || md5(random()::text), 'hex'),
+                 (SELECT min(passkey.id) FROM admin_user_passkeys AS passkey
+                  WHERE passkey.admin_user_id = admin_users.id AND passkey.removed_at IS NULL)
+               FROM admin_users;
+             INSERT INTO admin_user_passkeys (
+               admin_user_id, name, credential_id, public_key, counter, added_at,
+               added_by_attempt_id
+             ) SELECT id, 'Key 10', decode(repeat('0a', 16), 'hex'), decode('a501020326', 'hex'),
+                 0, {at}, (SELECT max(id) FROM admin_user_auth_attempts)
+               FROM admin_users"
+        );
+        setup.client.batch_execute(&inserted).await.unwrap();
+        setup.pass(std::time::Duration::from_secs(1));
 
         let at_finish = finish(
             &setup,
@@ -1254,24 +1244,29 @@ pub(crate) mod tests {
         )
     }
 
-    async fn race(
-        setup: &crate::features::admin_sessions::tests::Setup,
-        token: &crate::features::admin_sessions::Token,
-        code: &str,
-        names: [&str; 2],
-    ) -> [crate::features::admin_passkeys::AddOutcome; 2] {
-        let pods = [pod(setup), pod(setup)];
+    #[tokio::test]
+    async fn two_finishes_of_one_challenge_at_once_on_two_pods_past_the_ninth_make_one_tenth() {
+        let setup = crate::features::admin_sessions::tests::setup().await;
+        let token = crate::features::admin_totp::tests::full(&setup).await;
+        let (secret, codes) = crate::features::admin_totp::tests::turned_on(&setup, &token).await;
+        let added = crate::features::admin_passkeys::AddOutcome::Added;
+        for index in 1..crate::features::admin_passkeys::LIVE_MAX {
+            let outcome =
+                add(&setup, &token, &secret, &format!("Key {index}"), &authenticator()).await;
+            assert_eq!(outcome, added, "{index}");
+        }
+        let pods = [pod(&setup), pod(&setup)];
         let digest = token.digest();
         let fresh = crate::features::admin_step_up::tests::fresh_with(
             &setup.database,
-            token,
-            recovery_code(code),
+            &token,
+            recovery_code(&codes[0]),
         )
         .await;
-        let challenge = begun(setup, token).await.challenge;
+        let challenge = begun(&setup, &token).await.challenge;
         let credentials =
             [registered(&challenge, &authenticator()), registered(&challenge, &authenticator())];
-        let names = names.map(name);
+        let names = ["Key 10", "Key 11"].map(name);
         let on = async |index: usize| {
             pods[index]
                 .write(async |connection| {
@@ -1290,26 +1285,9 @@ pub(crate) mod tests {
         };
 
         let (one, two) = tokio::join!(on(0), on(1));
-
         let mut outcomes = [one, two];
         outcomes
             .sort_by_key(|outcome| *outcome != crate::features::admin_passkeys::AddOutcome::Added);
-        outcomes
-    }
-
-    #[tokio::test]
-    async fn two_finishes_of_one_challenge_at_once_on_two_pods_past_the_ninth_make_one_tenth() {
-        let setup = crate::features::admin_sessions::tests::setup().await;
-        let token = crate::features::admin_totp::tests::full(&setup).await;
-        let (secret, codes) = crate::features::admin_totp::tests::turned_on(&setup, &token).await;
-        let added = crate::features::admin_passkeys::AddOutcome::Added;
-        for index in 1..crate::features::admin_passkeys::LIVE_MAX {
-            let outcome =
-                add(&setup, &token, &secret, &format!("Key {index}"), &authenticator()).await;
-            assert_eq!(outcome, added, "{index}");
-        }
-
-        let outcomes = race(&setup, &token, &codes[0], ["Key 10", "Key 11"]).await;
 
         assert_eq!(outcomes, [added, crate::features::admin_passkeys::AddOutcome::NoChallenge]);
         assert_eq!(listed(&setup, &token).await.len(), 10);

@@ -333,7 +333,17 @@ pub const PURGE_ARCHIVED: crate::cron::Cron = crate::cron::Cron::new(
     std::time::Duration::from_secs(60),
     |context, stop| {
         Box::pin(async move {
-            let batch = || purge_archived(&context.database);
+            let batch = || {
+                context.database.write(async |connection| {
+                    let before = connection.now().get() - ARCHIVED_FOR;
+                    database::queries::samples::delete_archived_before(
+                        connection,
+                        before,
+                        PURGE_BATCH_ROWS_MAX,
+                    )
+                    .await
+                })
+            };
             let (rows_max, batches_max) = (PURGE_BATCH_ROWS_MAX, PURGE_BATCHES_MAX);
             let deleted =
                 crate::cron::delete_in_batches(&stop, rows_max, batches_max, batch).await?;
@@ -342,20 +352,6 @@ pub const PURGE_ARCHIVED: crate::cron::Cron = crate::cron::Cron::new(
         })
     },
 );
-
-pub async fn purge_archived(database: &database::Database) -> Result<usize, database::Error> {
-    database
-        .write(async |connection| {
-            let before = connection.now().get() - ARCHIVED_FOR;
-            database::queries::samples::delete_archived_before(
-                connection,
-                before,
-                PURGE_BATCH_ROWS_MAX,
-            )
-            .await
-        })
-        .await
-}
 
 pub async fn gauge(database: database::Database, stop: stop::Stop) {
     let gauge = opentelemetry::global::meter(env!("CARGO_PKG_NAME"))

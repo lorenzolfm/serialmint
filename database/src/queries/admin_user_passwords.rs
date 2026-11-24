@@ -28,7 +28,7 @@ impl diesel::serialize::ToSql<crate::schema::sql_types::Argon2idHash, diesel::pg
     }
 }
 
-#[derive(diesel::deserialize::FromSqlRow)]
+#[derive(Clone, PartialEq, Eq, diesel::deserialize::FromSqlRow)]
 pub struct StoredHash(String);
 
 impl std::fmt::Debug for StoredHash {

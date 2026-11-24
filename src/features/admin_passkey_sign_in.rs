@@ -179,7 +179,6 @@ async fn record(
         admin.id,
         &admin.password,
         attempt_id,
-        None,
         digest,
     );
     Ok(Opened::Session { password_must_change: opened.await? })

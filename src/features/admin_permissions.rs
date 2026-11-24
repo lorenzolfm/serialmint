@@ -93,11 +93,6 @@ impl Permission {
     }
 
     #[must_use]
-    pub const fn rpc(self) -> Rpc {
-        self.0
-    }
-
-    #[must_use]
     pub const fn method(self) -> database::queries::admin_logs::Method {
         self.0.method()
     }
@@ -797,7 +792,7 @@ pub(crate) mod tests {
         for name in permissioned {
             let access = rpc(name).access();
             assert_eq!(access, crate::features::admin_permissions::Access::Permissioned, "{name}");
-            assert_eq!(permission(name).rpc(), rpc(name));
+            assert_eq!(permission(name).0, rpc(name));
             assert_eq!(rpc(name).method().name(), name);
         }
         assert_eq!(crate::features::admin_permissions::Rpc::named("Nothing"), None);
@@ -1402,8 +1397,12 @@ pub(crate) mod tests {
         setup: &crate::features::admin_sessions::tests::Setup,
         signed: &Signed,
     ) -> crate::features::admin_step_up::Fresh {
-        crate::features::admin_step_up::tests::fresh_of_password(&setup.database, &signed.token)
-            .await
+        crate::features::admin_step_up::tests::fresh_with(
+            &setup.database,
+            &signed.token,
+            crate::features::admin_totp::Offered::Nothing,
+        )
+        .await
     }
 
     #[tokio::test]

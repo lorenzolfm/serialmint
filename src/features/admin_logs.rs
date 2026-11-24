@@ -28,18 +28,6 @@ impl std::fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
-fn unanswered() -> &'static opentelemetry::metrics::Counter<u64> {
-    static UNANSWERED: std::sync::OnceLock<opentelemetry::metrics::Counter<u64>> =
-        std::sync::OnceLock::new();
-    UNANSWERED.get_or_init(|| {
-        opentelemetry::global::meter(env!("CARGO_PKG_NAME"))
-            .u64_counter("admin.logs.unanswered")
-            .with_description("Admin requests whose code their log doesn't hold")
-            .with_unit("{request}")
-            .build()
-    })
-}
-
 #[derive(Debug)]
 #[must_use = "a log is answered once its handler returns"]
 pub struct Opened {
@@ -50,7 +38,16 @@ pub struct Opened {
 impl Drop for Opened {
     fn drop(&mut self) {
         if !self.answered {
-            unanswered().add(1, &[]);
+            static UNANSWERED: std::sync::OnceLock<opentelemetry::metrics::Counter<u64>> =
+                std::sync::OnceLock::new();
+            let unanswered = UNANSWERED.get_or_init(|| {
+                opentelemetry::global::meter(env!("CARGO_PKG_NAME"))
+                    .u64_counter("admin.logs.unanswered")
+                    .with_description("Admin requests whose code their log doesn't hold")
+                    .with_unit("{request}")
+                    .build()
+            });
+            unanswered.add(1, &[]);
         }
     }
 }
@@ -143,31 +140,17 @@ mod tests {
         rows.iter().map(|row| row.get(0)).collect()
     }
 
-    async fn bodies(setup: &crate::features::admin_sessions::tests::Setup) -> Vec<Option<Vec<u8>>> {
-        let rows = setup.client.query("SELECT body FROM admin_logs ORDER BY id", &[]).await;
-        let cipher = seal::testing::cipher();
-        let open = |row: &tokio_postgres::Row| {
-            let sealed: Option<Vec<u8>> = row.get(0);
-            sealed
-                .map(|sealed| cipher.open::<seal::AdminLog, Vec<u8>, _>(sealed.as_slice()).unwrap())
-        };
-        rows.unwrap().iter().map(open).collect()
-    }
-
-    fn other_token() -> crate::features::admin_sessions::Token {
-        crate::features::admin_sessions::Token::from_text(&"A".repeat(43)).unwrap()
-    }
-
     #[tokio::test]
     async fn a_log_names_the_session_its_token_finds_and_none_for_another() {
         let setup = crate::features::admin_sessions::tests::setup().await;
         let signed_in = setup.signed_in(setup.password.expose()).await;
         let session: i64 =
             setup.client.query_one("SELECT id FROM admin_sessions", &[]).await.unwrap().get(0);
+        let other = crate::features::admin_sessions::Token::from_text(&"A".repeat(43)).unwrap();
 
         let opened = [
             open(&setup, Some(&signed_in.token), b"a body").await,
-            open(&setup, Some(&other_token()), b"").await,
+            open(&setup, Some(&other), b"").await,
             open(&setup, None, b"").await,
         ];
         for opened in opened {
@@ -187,7 +170,15 @@ mod tests {
                 format!("none {path} {trace} {commit} 0"),
             ]
         );
-        assert_eq!(bodies(&setup).await, [Some(b"a body".to_vec()), None, None]);
+        let rows = setup.client.query("SELECT body FROM admin_logs ORDER BY id", &[]).await;
+        let cipher = seal::testing::cipher();
+        let open_body = |row: &tokio_postgres::Row| {
+            let sealed: Option<Vec<u8>> = row.get(0);
+            sealed
+                .map(|sealed| cipher.open::<seal::AdminLog, Vec<u8>, _>(sealed.as_slice()).unwrap())
+        };
+        let bodies: Vec<Option<Vec<u8>>> = rows.unwrap().iter().map(open_body).collect();
+        assert_eq!(bodies, [Some(b"a body".to_vec()), None, None]);
     }
 
     #[tokio::test]
