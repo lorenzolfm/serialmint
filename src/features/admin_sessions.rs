@@ -116,6 +116,71 @@ pub enum SignInOutcome {
     Refused,
 }
 
+pub const REFUSAL_FLOOR_MAX: std::time::Duration = std::time::Duration::from_secs(5);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RefusalFloor(std::time::Duration);
+
+impl RefusalFloor {
+    const fn from_millis(millis: u64) -> Result<Self, RefusalFloorError> {
+        if millis == 0 {
+            return Err(RefusalFloorError::Zero);
+        }
+        let floor = std::time::Duration::from_millis(millis);
+        if floor.as_millis() > REFUSAL_FLOOR_MAX.as_millis() {
+            return Err(RefusalFloorError::PastMax);
+        }
+        Ok(Self(floor))
+    }
+
+    async fn hold(self, came_in_at: tokio::time::Instant) {
+        let answer_at = came_in_at + self.0;
+        let late = tokio::time::Instant::now().saturating_duration_since(answer_at);
+        if !late.is_zero() {
+            tracing::warn!(
+                floor_ms = self.0.as_millis(),
+                late_ms = late.as_millis(),
+                "a refused sign-in took longer than the floor, so it answers now"
+            );
+        }
+        tokio::time::sleep_until(answer_at).await;
+    }
+}
+
+impl std::str::FromStr for RefusalFloor {
+    type Err = RefusalFloorError;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        let millis: u64 = text.parse().map_err(|_| RefusalFloorError::NotMillis)?;
+        Self::from_millis(millis)
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum RefusalFloorError {
+    NotMillis,
+    Zero,
+    PastMax,
+}
+
+impl std::fmt::Display for RefusalFloorError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotMillis => formatter.write_str("a whole number of milliseconds"),
+            Self::Zero => {
+                formatter.write_str("at least 1, so that every refused sign-in takes the same time")
+            },
+            Self::PastMax => write!(
+                formatter,
+                "at most {}, so that a held refusal finishes within a shutdown",
+                REFUSAL_FLOOR_MAX.as_millis()
+            ),
+        }
+    }
+}
+
+impl std::error::Error for RefusalFloorError {}
+
 pub(crate) fn password_must_change(
     password: &database::queries::admin_user_passwords::Password,
 ) -> bool {
@@ -171,8 +236,39 @@ pub async fn sign_in(
     password: password::Password,
     offered: crate::features::admin_totp::Offered,
     client_address: database::queries::admin_user_auth_attempts::ClientAddress,
+    floor: RefusalFloor,
 ) -> Result<SignInOutcome, Error> {
+    let came_in_at = tokio::time::Instant::now();
     let slot = hasher.slot().map_err(Error::Busy)?;
+    let answer = sign_in_outcome(
+        slot,
+        database,
+        hasher,
+        cipher,
+        indexes,
+        email,
+        password,
+        offered,
+        client_address,
+    )
+    .await;
+    if !matches!(answer, Ok(SignInOutcome::SignedIn(_))) {
+        floor.hold(came_in_at).await;
+    }
+    answer
+}
+
+async fn sign_in_outcome(
+    slot: password::Slot,
+    database: &database::Database,
+    hasher: &password::Hasher,
+    cipher: &impl seal::Open,
+    indexes: &blind_index::Indexes,
+    email: &crate::features::admins::Email,
+    password: password::Password,
+    offered: crate::features::admin_totp::Offered,
+    client_address: database::queries::admin_user_auth_attempts::ClientAddress,
+) -> Result<SignInOutcome, Error> {
     let factor = crate::features::admin_totp::Factor::of(offered, indexes);
     let tag = || database::queries::admin_users::EmailBlindIndex::generate(indexes, email.as_str());
     let read_tag = tag();
@@ -713,6 +809,12 @@ pub(crate) mod tests {
 
     pub(crate) const EMAIL: &str = "admin@example.com";
 
+    pub(crate) const FLOOR: crate::features::admin_sessions::RefusalFloor =
+        match crate::features::admin_sessions::RefusalFloor::from_millis(1) {
+            Ok(floor) => floor,
+            Err(_) => panic!("1 ms is a floor"),
+        };
+
     const SOURCE: std::net::IpAddr = std::net::IpAddr::V4(std::net::Ipv4Addr::new(203, 0, 113, 7));
 
     pub(crate) fn client_address() -> database::queries::admin_user_auth_attempts::ClientAddress {
@@ -766,6 +868,19 @@ pub(crate) mod tests {
             crate::features::admin_sessions::SignInOutcome,
             crate::features::admin_sessions::Error,
         > {
+            self.sign_in_with_floor(FLOOR, email, password, offered).await
+        }
+
+        async fn sign_in_with_floor(
+            &self,
+            floor: crate::features::admin_sessions::RefusalFloor,
+            email: &str,
+            password: &str,
+            offered: crate::features::admin_totp::Offered,
+        ) -> Result<
+            crate::features::admin_sessions::SignInOutcome,
+            crate::features::admin_sessions::Error,
+        > {
             let email = crate::features::admins::Email::try_from(email.to_owned()).unwrap();
             let password = password::Password::try_from(password.to_owned()).unwrap();
             let indexes = blind_index::testing::indexes();
@@ -778,6 +893,7 @@ pub(crate) mod tests {
                 password,
                 offered,
                 client_address(),
+                floor,
             )
             .await
         }
@@ -935,6 +1051,217 @@ pub(crate) mod tests {
             authenticated,
             crate::features::admin_sessions::Authenticated::MustChangePassword
         ));
+    }
+
+    #[test]
+    fn a_refusal_floor_is_whole_milliseconds_from_one_to_its_most() {
+        let floor = |text: &str| {
+            text.parse().map(|floor: crate::features::admin_sessions::RefusalFloor| floor.0)
+        };
+        for text in ["1", "+1"] {
+            assert_eq!(floor(text), Ok(std::time::Duration::from_millis(1)), "{text}");
+        }
+        let most = crate::features::admin_sessions::REFUSAL_FLOOR_MAX;
+        assert_eq!(floor(&most.as_millis().to_string()), Ok(most));
+        let past = (most.as_millis() + 1).to_string();
+        assert_eq!(
+            past.parse::<crate::features::admin_sessions::RefusalFloor>(),
+            Err(crate::features::admin_sessions::RefusalFloorError::PastMax)
+        );
+        assert_eq!(
+            "0".parse::<crate::features::admin_sessions::RefusalFloor>(),
+            Err(crate::features::admin_sessions::RefusalFloorError::Zero)
+        );
+        for text in ["-1", "1.5", "1ms", " 1", ""] {
+            assert_eq!(
+                text.parse::<crate::features::admin_sessions::RefusalFloor>(),
+                Err(crate::features::admin_sessions::RefusalFloorError::NotMillis),
+                "{text}"
+            );
+        }
+        assert_eq!(
+            crate::features::admin_sessions::RefusalFloorError::PastMax.to_string(),
+            "at most 5000, so that a held refusal finishes within a shutdown",
+        );
+    }
+
+    async fn held(
+        setup: &Setup,
+        floor: crate::features::admin_sessions::RefusalFloor,
+        email: &str,
+        password: &str,
+        offered: crate::features::admin_totp::Offered,
+    ) -> (std::time::Duration, String) {
+        let came_in_at = std::time::Instant::now();
+        let outcome = setup.sign_in_with_floor(floor, email, password, offered).await.unwrap();
+        let taken = came_in_at.elapsed();
+        assert!(matches!(outcome, crate::features::admin_sessions::SignInOutcome::Refused));
+        let last = setup.attempts().await.pop().unwrap();
+        (taken, last.split(' ').nth(1).unwrap().to_owned())
+    }
+
+    #[tokio::test]
+    async fn every_refused_sign_in_answers_no_sooner_than_the_floor_and_a_success_is_not_held() {
+        let floor = "500".parse().unwrap();
+        let setup = setup().await;
+        let token = crate::features::admin_totp::tests::full(&setup).await;
+        let (secret, _) = crate::features::admin_totp::tests::turned_on(&setup, &token).await;
+        let code = || {
+            let now = crate::features::admin_totp::tests::now_step(&setup);
+            crate::features::admin_totp::Offered::Totp(totp::testing::code(&secret, now))
+        };
+        let far = || {
+            let far = crate::features::admin_totp::tests::now_step(&setup).get() - 2;
+            let far = totp::testing::code(&secret, totp::Step::new(far));
+            crate::features::admin_totp::Offered::Totp(far)
+        };
+        let nothing = || crate::features::admin_totp::Offered::Nothing;
+        let mut paths = Vec::new();
+
+        paths.push(held(&setup, floor, "other@example.com", NEW, nothing()).await);
+        paths.push(held(&setup, floor, EMAIL, "not the password", code()).await);
+        paths.push(held(&setup, floor, EMAIL, NEW, nothing()).await);
+        paths.push(held(&setup, floor, EMAIL, NEW, far()).await);
+        let most = "5000".parse().unwrap();
+        let came_in_at = std::time::Instant::now();
+        let signed_in = setup.sign_in_with_floor(most, EMAIL, NEW, code()).await.unwrap();
+        let signing_in_took = came_in_at.elapsed();
+        setup.pass(std::time::Duration::from_secs(30));
+        for _ in 1..=5 {
+            assert!(setup.refused("not the password").await);
+        }
+        paths.push(held(&setup, floor, EMAIL, NEW, code()).await);
+        setup.pass(std::time::Duration::from_mins(1));
+        let email = crate::features::admins::Email::try_from(EMAIL.to_owned()).unwrap();
+        let indexes = blind_index::testing::indexes();
+        crate::features::admin_sessions::deactivate(&setup.database, &indexes, &email)
+            .await
+            .unwrap();
+        paths.push(held(&setup, floor, EMAIL, NEW, code()).await);
+
+        assert!(matches!(signed_in, crate::features::admin_sessions::SignInOutcome::SignedIn(_)));
+        assert!(signing_in_took < most.0, "{signing_in_took:?}");
+        let outcomes: Vec<&str> = paths.iter().map(|(_, outcome)| outcome.as_str()).collect();
+        assert_eq!(
+            outcomes,
+            [
+                "no_admin",
+                "wrong_password",
+                "missing_second_factor",
+                "wrong_second_factor",
+                "locked_out",
+                "deactivated"
+            ]
+        );
+        for (taken, outcome) in &paths {
+            assert!(*taken >= floor.0, "{outcome}: {taken:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_sign_in_that_fails_after_the_lookup_is_held_and_a_busy_one_answers_at_once() {
+        let setup = setup().await;
+        let token = crate::features::admin_totp::tests::full(&setup).await;
+        let (secret, _) = crate::features::admin_totp::tests::turned_on(&setup, &token).await;
+        let key = |text: &str| text.parse::<seal::Key>().unwrap();
+        let theirs = seal::Cipher::new(seal::Keys {
+            sensitive: key("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="),
+            regular: key("AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE="),
+            totp: key("AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI="),
+            admin_log: key("AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwM="),
+        })
+        .unwrap();
+        let indexes = blind_index::testing::indexes();
+        let email = crate::features::admins::Email::try_from(EMAIL.to_owned()).unwrap();
+        let sign_in = async |floor: crate::features::admin_sessions::RefusalFloor| {
+            let now = crate::features::admin_totp::tests::now_step(&setup);
+            let offered =
+                crate::features::admin_totp::Offered::Totp(totp::testing::code(&secret, now));
+            let password = password::Password::try_from(NEW.to_owned()).unwrap();
+            let came_in_at = std::time::Instant::now();
+            let answer = crate::features::admin_sessions::sign_in(
+                &setup.database,
+                &setup.hasher,
+                &theirs,
+                &indexes,
+                &email,
+                password,
+                offered,
+                client_address(),
+                floor,
+            )
+            .await;
+            (came_in_at.elapsed(), answer)
+        };
+        let floor: crate::features::admin_sessions::RefusalFloor = "500".parse().unwrap();
+        let most: crate::features::admin_sessions::RefusalFloor = "5000".parse().unwrap();
+
+        let (failing_took, failed) = sign_in(floor).await;
+        let held = setup.hasher.slot().unwrap();
+        let (busy_took, busy) = sign_in(most).await;
+        drop(held);
+
+        assert!(matches!(
+            failed,
+            Err(crate::features::admin_sessions::Error::Open(seal::OpenError::TagMismatch))
+        ));
+        assert!(failing_took >= floor.0, "{failing_took:?}");
+        assert!(matches!(busy, Err(crate::features::admin_sessions::Error::Busy(password::Busy))));
+        assert!(busy_took < most.0, "{busy_took:?}");
+    }
+
+    #[derive(Default, Clone)]
+    struct Warnings(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
+
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Warnings {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            let metadata = event.metadata();
+            if *metadata.level() == tracing::Level::WARN
+                && metadata.target() == "scaffold::features::admin_sessions"
+            {
+                let mut fields = Fields(Vec::new());
+                event.record(&mut fields);
+                self.0.lock().unwrap().push(fields.0.join(" "));
+            }
+        }
+    }
+
+    struct Fields(Vec<String>);
+
+    impl tracing::field::Visit for Fields {
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            match field.name() {
+                "late_ms" => self.0.push("late_ms".to_owned()),
+                name => self.0.push(format!("{name}={value:?}")),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refusal_already_past_the_floor_answers_and_warns_that_it_was_late() {
+        use tracing_subscriber::layer::SubscriberExt as _;
+        let warnings = Warnings::default();
+        let subscriber = tracing_subscriber::registry().with(warnings.clone());
+        let _subscriber = tracing::subscriber::set_default(subscriber);
+        let setup = setup().await;
+        let floor = "1000".parse().unwrap();
+        let nothing = || crate::features::admin_totp::Offered::Nothing;
+
+        let (_, kept) = held(&setup, floor, "other@example.com", NEW, nothing()).await;
+        let none = warnings.0.lock().unwrap().clone();
+        let (_, late) = held(&setup, FLOOR, "other@example.com", NEW, nothing()).await;
+
+        assert_eq!((kept.as_str(), late.as_str()), ("no_admin", "no_admin"));
+        assert_eq!(none, Vec::<String>::new());
+        assert_eq!(
+            *warnings.0.lock().unwrap(),
+            ["message=a refused sign-in took longer than the floor, so it answers now floor_ms=1 \
+              late_ms"]
+        );
     }
 
     #[tokio::test]

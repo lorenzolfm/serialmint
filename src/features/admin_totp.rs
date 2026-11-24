@@ -798,6 +798,7 @@ pub(crate) mod tests {
                 .unwrap(),
             code_at(&secret, now + 2),
             crate::features::admin_sessions::tests::client_address(),
+            crate::features::admin_sessions::tests::FLOOR,
         );
         assert!(matches!(
             again.await.unwrap(),

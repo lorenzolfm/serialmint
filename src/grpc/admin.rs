@@ -89,6 +89,7 @@ pub(crate) struct AdminState {
     pub(crate) cipher: std::sync::Arc<seal::Cipher>,
     pub(crate) indexes: std::sync::Arc<blind_index::Indexes>,
     pub(crate) hasher: std::sync::Arc<password::Hasher>,
+    pub(crate) refusal_floor: scaffold::features::admin_sessions::RefusalFloor,
     pub(crate) trusted_proxies: std::sync::Arc<scaffold::forwarded::TrustedProxies>,
     pub(crate) relying_party: std::sync::Arc<webauthn::RelyingParty>,
     pub(crate) schedule: std::sync::Arc<scaffold::cron::Schedule>,
@@ -868,7 +869,9 @@ impl Admin {
         &self,
         request: tonic::Request<crate::grpc::whole::admin::SignInRequest>,
     ) -> Result<tonic::Response<crate::proto::admin::SignInResponse>, tonic::Status> {
-        let AdminState { database, cipher, indexes, hasher, trusted_proxies, .. } = &self.0;
+        let AdminState {
+            database, cipher, indexes, hasher, refusal_floor, trusted_proxies, ..
+        } = &self.0;
         let client_address = client_address(&request, trusted_proxies)?;
         let crate::grpc::whole::admin::SignInRequest { email, password, second_factor } =
             request.into_inner();
@@ -885,6 +888,7 @@ impl Admin {
             password,
             offered,
             client_address,
+            *refusal_floor,
         )
         .await
         .map_err(|error| session_status(&error))?;

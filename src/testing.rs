@@ -43,6 +43,7 @@ impl Served {
             cipher: std::sync::Arc::clone(&cipher),
             indexes: std::sync::Arc::clone(&indexes),
             hasher: std::sync::Arc::new(password::Hasher::new(std::num::NonZeroU8::MIN)),
+            refusal_floor: "1".parse()?,
             trusted_proxies: std::sync::Arc::new(trusted_proxies),
             relying_party: std::sync::Arc::new(crate::testing::relying_party()),
             schedule: std::sync::Arc::new(scaffold::cron::Schedule::new(scaffold::crons::CRONS)?),

@@ -62,6 +62,7 @@ const BLIND_INDEX: (&str, &str) = (
 );
 const ADMIN_SOCKET: (&str, &str) = ("ADMIN_GRPC_SOCKET", "127.0.0.1:0");
 const ADMIN_SLOTS: (&str, &str) = ("ADMIN_HASHER_SLOTS", "1");
+const REFUSAL_FLOOR: (&str, &str) = ("ADMIN_SIGN_IN_REFUSAL_FLOOR_MILLIS", "1");
 const TRUSTED: (&str, &str) = ("TRUSTED_PROXIES", "none");
 const RELYING_PARTY_ID: (&str, &str) = ("WEBAUTHN_RELYING_PARTY_ID", "localhost");
 const ORIGIN: (&str, &str) = ("WEBAUTHN_ORIGIN", "http://localhost");
@@ -89,6 +90,7 @@ async fn serves_on_each_socket_until_sigterm() {
             ("REST_SOCKET", &rest_address.to_string()),
             ("ADMIN_GRPC_SOCKET", &admin_address.to_string()),
             ADMIN_SLOTS,
+            REFUSAL_FLOOR,
             TRUSTED,
             RELYING_PARTY_ID,
             ORIGIN,
@@ -161,7 +163,8 @@ async fn reads_the_settings_files_in_its_working_directory() {
     let directory = directory("reads_the_settings_files_in_its_working_directory");
     let base = format!(
         "GRPC_SOCKET={grpc_address}\nREST_SOCKET=127.0.0.1:1\nADMIN_GRPC_SOCKET=127.0.0.1:0\n\
-         ADMIN_HASHER_SLOTS=1\nTRUSTED_PROXIES=none\nWEBAUTHN_RELYING_PARTY_ID=localhost\n\
+         ADMIN_HASHER_SLOTS=1\nADMIN_SIGN_IN_REFUSAL_FLOOR_MILLIS=1\nTRUSTED_PROXIES=none\n\
+         WEBAUTHN_RELYING_PARTY_ID=localhost\n\
          WEBAUTHN_ORIGIN=http://localhost\n{}",
         others()
     );
@@ -205,7 +208,7 @@ async fn a_wrong_setting_stops_the_boot_and_is_named() {
     }
 }
 
-fn refusals() -> [Refused; 25] {
+fn refusals() -> [Refused; 26] {
     [
         Refused {
             name: "missing",
@@ -319,6 +322,17 @@ fn refusals() -> [Refused; 25] {
                     the shutdown's 25s",
         },
         Refused {
+            name: "refusal_floor_past_max",
+            base: Some(settings().replace(
+                "ADMIN_SIGN_IN_REFUSAL_FLOOR_MILLIS=1\n",
+                "ADMIN_SIGN_IN_REFUSAL_FLOOR_MILLIS=5001\n",
+            )),
+            over: None,
+            environment: DATABASE,
+            error: "ADMIN_SIGN_IN_REFUSAL_FLOOR_MILLIS=5001: at most 5000, so that a held refusal \
+                    finishes within a shutdown",
+        },
+        Refused {
             name: "drain_not_seconds",
             base: Some(settings().replace("DRAIN_SECONDS=0", "DRAIN_SECONDS=2s")),
             over: None,
@@ -407,8 +421,8 @@ fn refusals() -> [Refused; 25] {
 
 fn sockets() -> String {
     "GRPC_SOCKET=127.0.0.1:1\nREST_SOCKET=127.0.0.1:2\nADMIN_GRPC_SOCKET=127.0.0.1:3\n\
-     ADMIN_HASHER_SLOTS=1\nTRUSTED_PROXIES=none\nWEBAUTHN_RELYING_PARTY_ID=localhost\n\
-     WEBAUTHN_ORIGIN=http://localhost\n"
+     ADMIN_HASHER_SLOTS=1\nADMIN_SIGN_IN_REFUSAL_FLOOR_MILLIS=1\nTRUSTED_PROXIES=none\n\
+     WEBAUTHN_RELYING_PARTY_ID=localhost\nWEBAUTHN_ORIGIN=http://localhost\n"
         .to_owned()
 }
 
@@ -507,6 +521,7 @@ async fn a_socket_that_cant_be_bound_stops_the_boot_and_is_logged() {
             ("REST_SOCKET", rest.as_str()),
             ("ADMIN_GRPC_SOCKET", admin.as_str()),
             ADMIN_SLOTS,
+            REFUSAL_FLOOR,
             TRUSTED,
             RELYING_PARTY_ID,
             ORIGIN,
