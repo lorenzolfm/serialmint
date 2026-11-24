@@ -44,12 +44,6 @@ impl Setup {
         at(self.clock.load(std::sync::atomic::Ordering::SeqCst))
     }
 
-    fn pass_to(&self, then: time::OffsetDateTime) {
-        let by = (then - self.now()).whole_microseconds();
-        let by = i64::try_from(by).unwrap_or_else(|_| unreachable!("{by}"));
-        self.clock.fetch_add(by, std::sync::atomic::Ordering::SeqCst);
-    }
-
     async fn admin(&self, email: &str) -> Result<database::queries::admin_users::Admin, Failed> {
         let sealed = seal::testing::cipher().seal(email)?;
         let hasher = password::Hasher::new(std::num::NonZeroU8::MIN);
@@ -659,7 +653,7 @@ async fn a_session_times_out_30_minutes_idle_and_expires_8_hours_after_it_was_ma
         setup.touch(id).await.unwrap();
     }
     let end = made + database::queries::admin_sessions::LIFE_MAX;
-    setup.pass_to(end - MICROSECOND);
+    setup.pass(std::time::Duration::try_from(end - MICROSECOND - setup.now()).unwrap());
     assert_eq!(setup.timed_out(2).await.unwrap(), None);
     setup.pass(MICROSECOND);
     assert_eq!(

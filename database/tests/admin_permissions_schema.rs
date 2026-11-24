@@ -335,11 +335,24 @@ async fn a_grant_with_no_granter_is_made_with_its_admin_while_no_active_admin_ho
         )
     };
 
-    let refusals = vec![check(
-        "after its admin was made",
-        no_granter(1, &at("1 second")),
-        "admin_user_permissions_granted_at_creation",
-    )];
+    let refusals = vec![
+        check(
+            "after its admin was made",
+            no_granter(1, &at("1 second")),
+            "admin_user_permissions_granted_at_creation",
+        ),
+        check(
+            "with an expiry",
+            format!(
+                "INSERT INTO admin_user_permissions (admin_user_id, method, granted_at, expires_at)
+                 VALUES (1, '{}', {}, {})",
+                path("GrantPermission"),
+                at("0 seconds"),
+                at("1 hour")
+            ),
+            "admin_user_permissions_at_creation_never_expires",
+        ),
+    ];
     let wrong = wrong_of(&client, refusals).await;
 
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));

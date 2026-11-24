@@ -6,13 +6,6 @@ async fn connect(url: &str) -> Result<tokio_postgres::Client, tokio_postgres::Er
     Ok(client)
 }
 
-async fn is_gone(url: &str) -> bool {
-    let connected = connect(url).await;
-    connected.is_err_and(|error| {
-        error.code() == Some(&tokio_postgres::error::SqlState::INVALID_CATALOG_NAME)
-    })
-}
-
 async fn table_exists(
     client: &tokio_postgres::Client,
     name: &str,
@@ -99,7 +92,11 @@ async fn a_new_clone_removes_only_the_clones_whose_handle_has_gone() {
     tokio::time::timeout(SWEEP_WAIT_MAX, async {
         loop {
             let _sweeps = database::testing::test_database().await;
-            if is_gone(&gone_url).await {
+            let connected = connect(&gone_url).await;
+            let swept = connected.is_err_and(|error| {
+                error.code() == Some(&tokio_postgres::error::SqlState::INVALID_CATALOG_NAME)
+            });
+            if swept {
                 return;
             }
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;

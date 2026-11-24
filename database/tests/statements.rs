@@ -84,7 +84,13 @@ impl Recorded {
         let spans = self.spans.get_finished_spans()?;
         Ok(spans
             .iter()
-            .map(|span: &opentelemetry_sdk::trace::SpanData| (span.name.to_string(), events(span)))
+            .map(|span: &opentelemetry_sdk::trace::SpanData| {
+                let events = span.events.iter().map(|event| Event {
+                    name: event.name.clone().into_owned(),
+                    attributes: event.attributes.clone(),
+                });
+                (span.name.to_string(), events.collect())
+            })
             .collect())
     }
 
@@ -137,29 +143,12 @@ impl Event {
         }
     }
 
-    fn keys(&self) -> Vec<&str> {
-        self.attributes.iter().map(|key_value| key_value.key.as_str()).collect()
-    }
-
     fn seconds(&self) -> Option<f64> {
         match self.get("db.client.operation.duration")? {
             opentelemetry::Value::F64(seconds) => Some(*seconds),
             _ => None,
         }
     }
-
-    fn site(&self) -> (&str, Option<String>, Option<i64>) {
-        (self.name.as_str(), self.text("code.file.path"), self.integer("code.line.number"))
-    }
-}
-
-fn events(span: &opentelemetry_sdk::trace::SpanData) -> Vec<Event> {
-    let events = span.events.iter();
-    let events = events.map(|event| Event {
-        name: event.name.clone().into_owned(),
-        attributes: event.attributes.clone(),
-    });
-    events.collect()
 }
 
 fn point_attribute(
@@ -225,11 +214,21 @@ async fn each_statement_is_an_event_on_its_attempt_by_its_kind_and_the_line_that
     let attempts = recorded.attempts().unwrap();
     let names: Vec<_> = attempts.iter().map(|(name, _)| name.as_str()).collect();
     assert_eq!(names, ["write transaction", "read transaction"]);
-    let sites: Vec<Vec<_>> =
-        attempts.iter().map(|(_, events)| events.iter().map(Event::site).collect()).collect();
+    let sites: Vec<Vec<_>> = attempts
+        .iter()
+        .map(|(_, events)| {
+            let sites = events.iter().map(|event| {
+                let file = event.text("code.file.path");
+                (event.name.as_str(), file, event.integer("code.line.number"))
+            });
+            sites.collect()
+        })
+        .collect();
     assert_eq!(sites, [expected[..5].to_vec(), expected[5..].to_vec()]);
     for event in attempts.iter().flat_map(|(_, events)| events) {
-        assert_eq!(event.keys(), EVENT_KEYS, "{event:?}");
+        let keys: Vec<&str> =
+            event.attributes.iter().map(|key_value| key_value.key.as_str()).collect();
+        assert_eq!(keys, EVENT_KEYS, "{event:?}");
         assert!(event.integer("code.column.number").is_some_and(|column| column > 0), "{event:?}");
         assert!(event.seconds().is_some_and(|seconds| seconds >= 0.0), "{event:?}");
     }

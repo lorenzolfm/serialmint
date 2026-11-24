@@ -174,31 +174,32 @@ pub async fn grant(
         assert!(at > now.get(), "{at}: an expiry after now");
         assert!(at <= now.get() + EXPIRY_MAX, "{at}: an expiry at most its max on");
     }
-    insert(connection, admin_user_id, method, Some(granter), expires_at).await
+    diesel::insert_into(crate::schema::admin_user_permissions::table)
+        .values((
+            crate::schema::admin_user_permissions::admin_user_id.eq(admin_user_id),
+            crate::schema::admin_user_permissions::method.eq(method),
+            crate::schema::admin_user_permissions::granted_at.eq(now),
+            crate::schema::admin_user_permissions::granted_by_admin_user_id.eq(Some(granter)),
+            crate::schema::admin_user_permissions::expires_at.eq(expires_at),
+        ))
+        .returning(crate::schema::admin_user_permissions::id)
+        .get_one(connection)
+        .await
 }
 
 pub async fn grant_at_creation(
     connection: &mut crate::WriteConnection<'_>,
     admin_user_id: crate::types::AdminUserId,
 ) -> Result<crate::types::AdminPermissionId, crate::Error> {
-    insert(connection, admin_user_id, GRANT_PERMISSION, None, None).await
-}
-
-async fn insert(
-    connection: &mut crate::WriteConnection<'_>,
-    admin_user_id: crate::types::AdminUserId,
-    method: PermissionMethod,
-    granted_by: Option<crate::types::AdminUserId>,
-    expires_at: Option<time::OffsetDateTime>,
-) -> Result<crate::types::AdminPermissionId, crate::Error> {
     let now = connection.now();
     diesel::insert_into(crate::schema::admin_user_permissions::table)
         .values((
             crate::schema::admin_user_permissions::admin_user_id.eq(admin_user_id),
-            crate::schema::admin_user_permissions::method.eq(method),
+            crate::schema::admin_user_permissions::method.eq(GRANT_PERMISSION),
             crate::schema::admin_user_permissions::granted_at.eq(now),
-            crate::schema::admin_user_permissions::granted_by_admin_user_id.eq(granted_by),
-            crate::schema::admin_user_permissions::expires_at.eq(expires_at),
+            crate::schema::admin_user_permissions::granted_by_admin_user_id
+                .eq(None::<crate::types::AdminUserId>),
+            crate::schema::admin_user_permissions::expires_at.eq(None::<time::OffsetDateTime>),
         ))
         .returning(crate::schema::admin_user_permissions::id)
         .get_one(connection)
@@ -295,25 +296,6 @@ struct Row {
     revoked_by_admin_user_id: Option<crate::types::AdminUserId>,
 }
 
-fn grant_of(row: Row) -> Grant {
-    let Row {
-        id,
-        method,
-        granted_at,
-        granted_by_admin_user_id,
-        expires_at,
-        revoked_at,
-        revoked_by_admin_user_id,
-    } = row;
-    let granter = granted_by_admin_user_id.map_or(Granter::AtCreation, Granter::Admin);
-    let revocation = match (revoked_at, revoked_by_admin_user_id) {
-        (None, None) => None,
-        (Some(at), Some(by)) => Some(Revocation { at, by }),
-        (at, by) => unreachable!("{}: revoked at {at:?} by {by:?}, one without the other", *id),
-    };
-    Grant { id, method, granted_at, granter, expires_at, revocation }
-}
-
 pub async fn list_granted_to(
     connection: &mut crate::ReadConnection<'_>,
     admin_user_id: crate::types::AdminUserId,
@@ -328,7 +310,26 @@ pub async fn list_granted_to(
         list = list.filter(crate::schema::admin_user_permissions::id.gt(after));
     }
     let page: crate::Page<Row> = list.load_page(connection, PAGE_ROWS).await?;
-    let page = page.map(grant_of);
+    let page = page.map(|row| {
+        let Row {
+            id,
+            method,
+            granted_at,
+            granted_by_admin_user_id,
+            expires_at,
+            revoked_at,
+            revoked_by_admin_user_id,
+        } = row;
+        let granter = granted_by_admin_user_id.map_or(Granter::AtCreation, Granter::Admin);
+        let revocation = match (revoked_at, revoked_by_admin_user_id) {
+            (None, None) => None,
+            (Some(at), Some(by)) => Some(Revocation { at, by }),
+            (at, by) => {
+                unreachable!("{}: revoked at {at:?} by {by:?}, one without the other", *id)
+            },
+        };
+        Grant { id, method, granted_at, granter, expires_at, revocation }
+    });
     for pair in page.rows().windows(2) {
         assert!(*pair[0].id < *pair[1].id, "{} {}", *pair[0].id, *pair[1].id);
     }

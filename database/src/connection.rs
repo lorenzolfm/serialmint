@@ -60,16 +60,6 @@ pub(crate) mod sealed {
         Aborted(diesel::result::DatabaseErrorKind),
     }
 
-    impl Standing {
-        pub const fn aborted(self) -> Option<diesel::result::DatabaseErrorKind> {
-            match self {
-                Self::Alive | Self::Miscounted { .. } => None,
-                Self::InDoubt => Some(diesel::result::DatabaseErrorKind::Unknown),
-                Self::Aborted(kind) => Some(kind),
-            }
-        }
-    }
-
     pub trait Writable: Session {
         fn miscounted(&mut self, expected: &std::ops::RangeInclusive<usize>, found: crate::Found);
     }
@@ -768,7 +758,36 @@ where
         #[expect(clippy::disallowed_methods, reason = "`Run` is built on it, and counts its rows")]
         let returned =
             match diesel_async::RunQueryDsl::load_stream(statement, connection.raw()).await {
-                Ok(stream) => read_returned(std::pin::pin!(stream), *expected.end()).await,
+                Ok(stream) => 'read: {
+                    let mut stream = std::pin::pin!(stream);
+                    let rows_max = *expected.end();
+                    let mut rows = Vec::new();
+                    let mut came: usize = 0;
+                    let mut undecoded = None;
+                    for _ in 0..=rows_max {
+                        let next = std::future::poll_fn(|context| {
+                            futures_core::Stream::poll_next(stream.as_mut(), context)
+                        });
+                        let Some(row) = next.await else {
+                            let found = crate::Found::Exactly(came);
+                            break 'read Ok(Returned { rows, found, undecoded });
+                        };
+                        match row {
+                            Ok(row) => rows.push(row),
+                            Err(error @ diesel::result::Error::DatabaseError(..)) => {
+                                break 'read Err(error);
+                            },
+                            Err(error) => {
+                                if undecoded.is_none() {
+                                    undecoded = Some(error);
+                                }
+                            },
+                        }
+                        came += 1;
+                    }
+                    assert_eq!(came, usize::from(rows_max) + 1);
+                    Ok(Returned { rows, found: crate::Found::PastMax, undecoded })
+                },
                 Err(error) => Err(error),
             };
         let answered = call.answered(sent);
@@ -838,36 +857,6 @@ struct Returned<Row> {
     rows: Vec<Row>,
     found: crate::Found,
     undecoded: Option<diesel::result::Error>,
-}
-
-async fn read_returned<Row, Rows>(
-    mut stream: std::pin::Pin<&mut Rows>,
-    rows_max: u16,
-) -> Result<Returned<Row>, diesel::result::Error>
-where
-    Rows: futures_core::Stream<Item = Result<Row, diesel::result::Error>>,
-{
-    let mut rows = Vec::new();
-    let mut came: usize = 0;
-    let mut undecoded = None;
-    for _ in 0..=rows_max {
-        let Some(row) = std::future::poll_fn(|context| stream.as_mut().poll_next(context)).await
-        else {
-            return Ok(Returned { rows, found: crate::Found::Exactly(came), undecoded });
-        };
-        match row {
-            Ok(row) => rows.push(row),
-            Err(error @ diesel::result::Error::DatabaseError(..)) => return Err(error),
-            Err(error) => {
-                if undecoded.is_none() {
-                    undecoded = Some(error);
-                }
-            },
-        }
-        came += 1;
-    }
-    assert_eq!(came, usize::from(rows_max) + 1);
-    Ok(Returned { rows, found: crate::Found::PastMax, undecoded })
 }
 
 pub(crate) fn settled<S: sealed::Session, T>(

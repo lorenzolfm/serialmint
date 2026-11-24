@@ -17,13 +17,6 @@ impl Channel {
             Self::Watch => "watch",
         }
     }
-
-    const fn application_name(self) -> &'static str {
-        match self {
-            Self::Outbox => "outbox listener",
-            Self::Watch => "watch listener",
-        }
-    }
 }
 
 pub use crate::lock::Error;
@@ -33,7 +26,10 @@ pub(crate) async fn listen(
     channel: Channel,
 ) -> Result<Listener, crate::lock::Error> {
     let mut config = config.clone();
-    config.application_name(channel.application_name());
+    config.application_name(match channel {
+        Channel::Outbox => "outbox listener",
+        Channel::Watch => "watch listener",
+    });
     let mut connection = crate::lock::connect(&config).await?;
     let name = channel.name();
     assert!(name.bytes().all(|byte| byte.is_ascii_lowercase()), "{name}");

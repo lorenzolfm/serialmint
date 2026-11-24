@@ -156,20 +156,14 @@ enum Gate {
     Committed(std::sync::Arc<tokio::sync::Notify>),
 }
 
-impl Gate {
-    async fn pass(&self) {
-        match self {
-            Self::Meet(barrier) => {
-                barrier.wait().await;
-            },
-            Self::Committed(committed) => committed.notified().await,
-        }
-    }
-}
-
 async fn pass(gates: &[Gate]) {
     for gate in gates {
-        gate.pass().await;
+        match gate {
+            Gate::Meet(barrier) => {
+                barrier.wait().await;
+            },
+            Gate::Committed(committed) => committed.notified().await,
+        }
     }
 }
 
@@ -858,18 +852,6 @@ async fn a_refusal_after_a_row_that_does_not_decode_commits_nothing_and_fails() 
     assert_eq!(item_ids(&client).await.unwrap(), [0_i32; 0]);
 }
 
-async fn running_slowly(
-    client: &tokio_postgres::Client,
-    pid: i32,
-) -> Result<(), tokio_postgres::Error> {
-    let running = "SELECT EXISTS (SELECT FROM pg_stat_activity
-                     WHERE pid = $1 AND state = 'active' AND query LIKE '%slow_fail_with%')";
-    while !client.query_one(running, &[&pid]).await?.get::<_, bool>(0) {
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-    }
-    Ok(())
-}
-
 async fn drop_a_slow_statement(
     database: &database::Database,
     client: &tokio_postgres::Client,
@@ -883,9 +865,18 @@ async fn drop_a_slow_statement(
             let failed = |message: String| {
                 database::Error::Query(diesel::result::Error::QueryBuilderError(message.into()))
             };
+            let running = async {
+                let running = "SELECT EXISTS (SELECT FROM pg_stat_activity
+                                 WHERE pid = $1 AND state = 'active'
+                                 AND query LIKE '%slow_fail_with%')";
+                while !client.query_one(running, &[&pid]).await?.get::<_, bool>(0) {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+                Ok::<_, tokio_postgres::Error>(())
+            };
             tokio::select! {
                 ran = slow => Err(failed(format!("ran to its end before it was dropped: {ran:?}"))),
-                running = running_slowly(client, pid) => {
+                running = running => {
                     running.map_err(|error| failed(error.to_string()))
                 },
             }
@@ -1020,8 +1011,41 @@ const WAIT_PROXIED: database::WaitTimeout =
 async fn a_server_that_never_answers_the_session_settings_is_given_up_on_at_the_timeout() {
     let (test_database, _client) = setup().await.unwrap();
     let held = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let url = holding_proxy(test_database.url(), "statement_timeout", std::sync::Arc::clone(&held))
-        .unwrap();
+    let config: tokio_postgres::Config = test_database.url().parse().unwrap();
+    let (Some(user), Some(dbname), [tokio_postgres::config::Host::Unix(directory)], [port]) =
+        (config.get_user(), config.get_dbname(), config.get_hosts(), config.get_ports())
+    else {
+        panic!("not one socket: {}", test_database.url());
+    };
+    let socket = directory.join(format!(".s.PGSQL.{port}"));
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url =
+        format!("postgres://{user}@127.0.0.1:{}/{dbname}", listener.local_addr().unwrap().port());
+    let marker = b"statement_timeout";
+    let proxy_held = std::sync::Arc::clone(&held);
+    std::thread::spawn(move || -> std::io::Result<()> {
+        let (client, _) = listener.accept()?;
+        let server = std::os::unix::net::UnixStream::connect(socket)?;
+        let (mut from_server, mut to_client) = (server.try_clone()?, client.try_clone()?);
+        std::thread::spawn(move || std::io::copy(&mut from_server, &mut to_client));
+
+        let (mut from_client, mut to_server) = (client, server);
+        let mut sent = Vec::new();
+        let mut buffer = [0; 8192];
+        loop {
+            let read = from_client.read(&mut buffer)?;
+            if read == 0 {
+                return Ok(());
+            }
+            sent.extend_from_slice(&buffer[..read]);
+            if sent.windows(marker.len()).any(|window| window == marker) {
+                proxy_held.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            if !proxy_held.load(std::sync::atomic::Ordering::SeqCst) {
+                to_server.write_all(&buffer[..read])?;
+            }
+        }
+    });
     let database = database::Database::build(&url, ONE, WAIT_PROXIED).unwrap();
 
     let read = database.read(async |_connection| Ok(())).await;
@@ -1037,53 +1061,6 @@ async fn a_server_that_never_answers_the_session_settings_is_given_up_on_at_the_
         held.load(std::sync::atomic::Ordering::SeqCst),
         "the timeout came before the settings were sent"
     );
-}
-
-fn holding_proxy(
-    url: &str,
-    marker: &'static str,
-    held: std::sync::Arc<std::sync::atomic::AtomicBool>,
-) -> std::io::Result<String> {
-    let config: tokio_postgres::Config = url.parse().map_err(std::io::Error::other)?;
-    let (Some(user), Some(dbname), [tokio_postgres::config::Host::Unix(directory)], [port]) =
-        (config.get_user(), config.get_dbname(), config.get_hosts(), config.get_ports())
-    else {
-        return Err(std::io::Error::other(format!("not one socket: {url}")));
-    };
-    let socket = directory.join(format!(".s.PGSQL.{port}"));
-    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
-    let proxied = format!("postgres://{user}@127.0.0.1:{}/{dbname}", listener.local_addr()?.port());
-    std::thread::spawn(move || pass_through(&listener, &socket, marker.as_bytes(), &held));
-    Ok(proxied)
-}
-
-fn pass_through(
-    listener: &std::net::TcpListener,
-    socket: &std::path::Path,
-    marker: &[u8],
-    held: &std::sync::atomic::AtomicBool,
-) -> std::io::Result<()> {
-    let (client, _) = listener.accept()?;
-    let server = std::os::unix::net::UnixStream::connect(socket)?;
-    let (mut from_server, mut to_client) = (server.try_clone()?, client.try_clone()?);
-    std::thread::spawn(move || std::io::copy(&mut from_server, &mut to_client));
-
-    let (mut from_client, mut to_server) = (client, server);
-    let mut sent = Vec::new();
-    let mut buffer = [0; 8192];
-    loop {
-        let read = from_client.read(&mut buffer)?;
-        if read == 0 {
-            return Ok(());
-        }
-        sent.extend_from_slice(&buffer[..read]);
-        if sent.windows(marker.len()).any(|window| window == marker) {
-            held.store(true, std::sync::atomic::Ordering::SeqCst);
-        }
-        if !held.load(std::sync::atomic::Ordering::SeqCst) {
-            to_server.write_all(&buffer[..read])?;
-        }
-    }
 }
 
 #[tokio::test]

@@ -18,23 +18,6 @@ async fn setup()
     Ok((test_database, client))
 }
 
-async fn domain_takes(
-    client: &tokio_postgres::Client,
-    select: &str,
-    value: &(dyn tokio_postgres::types::ToSql + Sync),
-) -> Result<bool, tokio_postgres::Error> {
-    match client.query_one(select, &[value]).await {
-        Ok(_) => Ok(true),
-        Err(error) => match error.code() {
-            Some(
-                &tokio_postgres::error::SqlState::CHECK_VIOLATION
-                | &tokio_postgres::error::SqlState::CHARACTER_NOT_IN_REPERTOIRE,
-            ) => Ok(false),
-            _ => Err(error),
-        },
-    }
-}
-
 fn agrees<T: Clone + std::fmt::Debug, P: tokio_postgres::types::ToSql + Sync>(
     strategy: &impl proptest::strategy::Strategy<Value = T>,
     select: &str,
@@ -59,7 +42,19 @@ fn agrees<T: Clone + std::fmt::Debug, P: tokio_postgres::types::ToSql + Sync>(
         .run(strategy, |value| {
             *seen.borrow_mut().entry(kind(&value)).or_default() += 1;
 
-            let stored = runtime.block_on(domain_takes(&client, select, &param(&value)));
+            let param = param(&value);
+            let stored = runtime.block_on(async {
+                match client.query_one(select, &[&param]).await {
+                    Ok(_) => Ok(true),
+                    Err(error) => match error.code() {
+                        Some(
+                            &tokio_postgres::error::SqlState::CHECK_VIOLATION
+                            | &tokio_postgres::error::SqlState::CHARACTER_NOT_IN_REPERTOIRE,
+                        ) => Ok(false),
+                        _ => Err(error),
+                    },
+                }
+            });
             let stored = stored
                 .map_err(|error| proptest::test_runner::TestCaseError::fail(error.to_string()))?;
             proptest::prop_assert_eq!(takes(value), stored);
@@ -75,14 +70,11 @@ fn agrees<T: Clone + std::fmt::Debug, P: tokio_postgres::types::ToSql + Sync>(
     Ok(())
 }
 
-fn text() -> impl proptest::strategy::Strategy<Value = String> {
-    proptest::collection::vec(proptest::arbitrary::any::<char>(), 0..8).prop_map(String::from_iter)
-}
-
 #[test]
 fn non_empty_text_takes_a_text_exactly_when_the_domain_does() {
     agrees(
-        &text(),
+        &proptest::collection::vec(proptest::arbitrary::any::<char>(), 0..8)
+            .prop_map(String::from_iter),
         "SELECT $1::text::non_empty_text",
         Clone::clone,
         |text| database::types::NonEmptyText::try_from(text).is_ok(),
@@ -336,22 +328,19 @@ fn tautology_takes_a_bool_exactly_when_the_domain_does() {
     .unwrap();
 }
 
-fn uuid() -> impl proptest::strategy::Strategy<Value = uuid::Uuid> {
+#[test]
+fn uuidv7_takes_a_uuid_exactly_when_the_domain_does() {
     let version = proptest::prop_oneof![3 => proptest::strategy::Just(7_u8), 1 => 0_u8..16];
     let variant = proptest::prop_oneof![3 => proptest::strategy::Just(0b10_u8), 1 => 0_u8..4];
-    (proptest::arbitrary::any::<[u8; 16]>(), version, variant).prop_map(
+    let uuids = (proptest::arbitrary::any::<[u8; 16]>(), version, variant).prop_map(
         |(mut bytes, version, variant)| {
             bytes[6] = (bytes[6] & 0x0f) | (version << 4);
             bytes[8] = (bytes[8] & 0x3f) | (variant << 6);
             uuid::Uuid::from_bytes(bytes)
         },
-    )
-}
-
-#[test]
-fn uuidv7_takes_a_uuid_exactly_when_the_domain_does() {
+    );
     agrees(
-        &uuid(),
+        &uuids,
         "SELECT $1::text::uuid::uuidv7",
         uuid::Uuid::to_string,
         |uuid| database::types::Uuidv7::try_from(uuid).is_ok(),
@@ -549,30 +538,26 @@ async fn each_get_with_a_count_reads_no_row_past_the_one_after_it() {
     assert_eq!(updated, 0);
 }
 
-fn method_name() -> impl proptest::strategy::Strategy<Value = String> {
+#[test]
+fn a_method_is_one_of_the_admin_service_exactly_when_the_domain_takes_its_path() {
+    let max = database::queries::admin_logs::METHOD_NAME_BYTES_MAX;
     let character = proptest::prop_oneof![
         4 => proptest::char::range('A', 'Z'),
         4 => proptest::char::range('a', 'z'),
         2 => proptest::char::range('0', '9'),
         1 => proptest::sample::select(vec!['.', '/', ' ', '\n', 'É', 'ß', '_']),
     ];
-    let max = database::queries::admin_logs::METHOD_NAME_BYTES_MAX;
     let length = proptest::prop_oneof![
         proptest::strategy::Just(0),
         proptest::strategy::Just(max),
         proptest::strategy::Just(max + 1),
         0..max + 4
     ];
-    length.prop_flat_map(move |length| {
+    let names = length.prop_flat_map(move |length| {
         proptest::collection::vec(character.clone(), length).prop_map(String::from_iter)
-    })
-}
-
-#[test]
-fn a_method_is_one_of_the_admin_service_exactly_when_the_domain_takes_its_path() {
-    let max = database::queries::admin_logs::METHOD_NAME_BYTES_MAX;
+    });
     agrees(
-        &method_name(),
+        &names,
         "SELECT $1::text::admin_method",
         |name| format!("/{}/{name}", database::queries::admin_logs::SERVICE),
         |name| {

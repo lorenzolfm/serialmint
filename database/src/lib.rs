@@ -167,7 +167,7 @@ impl Database {
         let pool = pool.expect("deadpool refuses timeouts with no runtime, and this names one");
 
         let metrics = metrics::Recorder::new(pool.clone(), &pool_name);
-        let locks = std::sync::Arc::new(lock::keepalives(config));
+        let locks = std::sync::Arc::new(config);
         Ok(Self { pool, locks, clock, metrics })
     }
 

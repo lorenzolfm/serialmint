@@ -33,7 +33,9 @@ impl Setup {
         let seconds = std::sync::Arc::new(std::sync::atomic::AtomicI64::new(-60));
         let url = test_database.url().to_owned();
         let database = pod(&url, &seconds)?;
-        let client = read_committed_client(&url).await?;
+        let (client, connection) = tokio_postgres::connect(&url, tokio_postgres::NoTls).await?;
+        tokio::spawn(connection);
+        client.batch_execute("SET default_transaction_isolation = 'read committed'").await?;
         let root = admin(&database, "root@example.com", true).await?;
         let switcher = admin(&database, "switcher@example.com", false).await?;
         let granted = database.write(async |connection| {
@@ -65,10 +67,6 @@ impl Setup {
 
     fn at(&self, seconds: i64) {
         self.seconds.store(seconds, std::sync::atomic::Ordering::SeqCst);
-    }
-
-    fn pod(&self) -> database::Database {
-        pod(&self.url, &self.seconds).unwrap_or_else(|error| unreachable!("{error}"))
     }
 
     async fn claim(
@@ -156,13 +154,6 @@ async fn claim(
         database::queries::cron_runs::claim(connection, key, EVERY, TIMEOUT).await
     });
     claim.await
-}
-
-async fn read_committed_client(url: &str) -> Result<tokio_postgres::Client, tokio_postgres::Error> {
-    let (client, connection) = tokio_postgres::connect(url, tokio_postgres::NoTls).await?;
-    tokio::spawn(connection);
-    client.batch_execute("SET default_transaction_isolation = 'read committed'").await?;
-    Ok(client)
 }
 
 fn claimed(run: &database::queries::cron_runs::SlotRun) -> database::queries::cron_runs::Claimed {
@@ -263,7 +254,7 @@ async fn a_dead_pod_s_overdue_run_is_abandoned_with_its_cron_off() {
 #[tokio::test]
 async fn a_claim_and_a_first_switch_on_of_one_cron_at_once_keep_the_switch() {
     let setup = Setup::new().await.unwrap();
-    let pod = setup.pod();
+    let claimer = pod(&setup.url, &setup.seconds).unwrap_or_else(|error| unreachable!("{error}"));
     let keys = ["race-zero", "race-one", "race-two", "race-three", "race-four", "race-five"]
         .map(database::queries::cron_runs::Key::new);
     setup.at(5);
@@ -274,7 +265,7 @@ async fn a_claim_and_a_first_switch_on_of_one_cron_at_once_keep_the_switch() {
         let barrier = tokio::sync::Barrier::new(2);
         let claiming = async {
             barrier.wait().await;
-            claim(&pod, key).await.unwrap()
+            claim(&claimer, key).await.unwrap()
         };
         let switching = async {
             barrier.wait().await;

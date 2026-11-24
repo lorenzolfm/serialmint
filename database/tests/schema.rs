@@ -1028,58 +1028,6 @@ async fn lets_through_each_statement_at_the_edge_of_a_retry_policy_s_rule() {
 const SALT: &str = "BwcHBwcHBwcHBwcHBwcHBw";
 const OUTPUT: &str = "IxQ8XQNLJVfIQnKB3y93POS66vFs3QMdfISZvazHzuo";
 
-fn not_argon2id() -> impl Iterator<Item = (String, String, tokio_postgres::error::SqlState)> {
-    let short_salt = &SALT[..20];
-    let short_output = &OUTPUT[..40];
-    let off_salt = format!("{}x", &SALT[..SALT.len() - 1]);
-    let off_output = format!("{}p", &OUTPUT[..OUTPUT.len() - 1]);
-    [
-        ("empty", String::new()),
-        ("bcrypt", "$2b$12$R9h/cIPz0gi.URNNX3kh2OPST9/PgBkqquzi.Ss7KIUgO2t0jWMUW".to_owned()),
-        ("argon2i", format!("$argon2i$v=19$m=65536,t=3,p=4${SALT}${OUTPUT}")),
-        ("argon2id v16", format!("$argon2id$v=16$m=65536,t=3,p=4${SALT}${OUTPUT}")),
-        ("of no version", format!("$argon2id$m=65536,t=3,p=4${SALT}${OUTPUT}")),
-        ("of a zero cost", format!("$argon2id$v=19$m=0,t=3,p=4${SALT}${OUTPUT}")),
-        ("of weaker parameters", format!("$argon2id$v=19$m=19456,t=2,p=1${SALT}${OUTPUT}")),
-        ("of stronger parameters", format!("$argon2id$v=19$m=65536,t=4,p=4${SALT}${OUTPUT}")),
-        ("of a cost Argon2 refuses", format!("$argon2id$v=19$m=1,t=1,p=1${SALT}${OUTPUT}")),
-        ("of a non-canonical salt", format!("$argon2id$v=19$m=65536,t=3,p=4${off_salt}${OUTPUT}")),
-        ("of a non-canonical hash", format!("$argon2id$v=19$m=65536,t=3,p=4${SALT}${off_output}")),
-        ("of a short salt", format!("$argon2id$v=19$m=65536,t=3,p=4${short_salt}${OUTPUT}")),
-        ("of a short hash", format!("$argon2id$v=19$m=65536,t=3,p=4${SALT}${short_output}")),
-        ("padded", format!("$argon2id$v=19$m=65536,t=3,p=4${SALT}==${OUTPUT}=")),
-        ("of a key id", format!("$argon2id$v=19$m=65536,t=3,p=4,keyid=AAAA${SALT}${OUTPUT}")),
-        (
-            "with a line after it",
-            format!("$argon2id$v=19$m=65536,t=3,p=4${SALT}${OUTPUT}\nhunter2"),
-        ),
-    ]
-    .into_iter()
-    .map(|(label, text)| {
-        let label = format!("an admin's password hash {label}");
-        let statement = format!("UPDATE admin_user_passwords SET password_hash = E'{text}'");
-        (label, statement, tokio_postgres::error::SqlState::CHECK_VIOLATION)
-    })
-}
-
-fn past_the_last_try() -> impl Iterator<Item = (String, String, tokio_postgres::error::SqlState)> {
-    let past = LAST + 1;
-    [
-        (
-            "a message's attempts past its tries",
-            format!("UPDATE outbox SET attempts = {past}, last_error = 'refused'"),
-        ),
-        (
-            "a message put back after its last try",
-            format!("UPDATE outbox SET attempts = {LAST}, last_error = 'refused'"),
-        ),
-    ]
-    .into_iter()
-    .map(|(label, statement)| {
-        (label.to_owned(), statement, tokio_postgres::error::SqlState::CHECK_VIOLATION)
-    })
-}
-
 const NOT_NULL_COLUMNS: &[(&str, &str)] = &[
     ("samples", "public_id"),
     ("samples", "created_at"),
@@ -1172,9 +1120,56 @@ async fn refuses_each_statement_that_breaks_a_rule() {
         ((*label).to_owned(), (*statement).to_owned(), expected.clone())
     });
 
+    let past = LAST + 1;
+    let past_the_last_try = [
+        (
+            "a message's attempts past its tries",
+            format!("UPDATE outbox SET attempts = {past}, last_error = 'refused'"),
+        ),
+        (
+            "a message put back after its last try",
+            format!("UPDATE outbox SET attempts = {LAST}, last_error = 'refused'"),
+        ),
+    ]
+    .into_iter()
+    .map(|(label, statement)| {
+        (label.to_owned(), statement, tokio_postgres::error::SqlState::CHECK_VIOLATION)
+    });
+    let short_salt = &SALT[..20];
+    let short_output = &OUTPUT[..40];
+    let off_salt = format!("{}x", &SALT[..SALT.len() - 1]);
+    let off_output = format!("{}p", &OUTPUT[..OUTPUT.len() - 1]);
+    let not_argon2id = [
+        ("empty", String::new()),
+        ("bcrypt", "$2b$12$R9h/cIPz0gi.URNNX3kh2OPST9/PgBkqquzi.Ss7KIUgO2t0jWMUW".to_owned()),
+        ("argon2i", format!("$argon2i$v=19$m=65536,t=3,p=4${SALT}${OUTPUT}")),
+        ("argon2id v16", format!("$argon2id$v=16$m=65536,t=3,p=4${SALT}${OUTPUT}")),
+        ("of no version", format!("$argon2id$m=65536,t=3,p=4${SALT}${OUTPUT}")),
+        ("of a zero cost", format!("$argon2id$v=19$m=0,t=3,p=4${SALT}${OUTPUT}")),
+        ("of weaker parameters", format!("$argon2id$v=19$m=19456,t=2,p=1${SALT}${OUTPUT}")),
+        ("of stronger parameters", format!("$argon2id$v=19$m=65536,t=4,p=4${SALT}${OUTPUT}")),
+        ("of a cost Argon2 refuses", format!("$argon2id$v=19$m=1,t=1,p=1${SALT}${OUTPUT}")),
+        ("of a non-canonical salt", format!("$argon2id$v=19$m=65536,t=3,p=4${off_salt}${OUTPUT}")),
+        ("of a non-canonical hash", format!("$argon2id$v=19$m=65536,t=3,p=4${SALT}${off_output}")),
+        ("of a short salt", format!("$argon2id$v=19$m=65536,t=3,p=4${short_salt}${OUTPUT}")),
+        ("of a short hash", format!("$argon2id$v=19$m=65536,t=3,p=4${SALT}${short_output}")),
+        ("padded", format!("$argon2id$v=19$m=65536,t=3,p=4${SALT}==${OUTPUT}=")),
+        ("of a key id", format!("$argon2id$v=19$m=65536,t=3,p=4,keyid=AAAA${SALT}${OUTPUT}")),
+        (
+            "with a line after it",
+            format!("$argon2id$v=19$m=65536,t=3,p=4${SALT}${OUTPUT}\nhunter2"),
+        ),
+    ]
+    .into_iter()
+    .map(|(label, text)| {
+        let label = format!("an admin's password hash {label}");
+        let statement = format!("UPDATE admin_user_passwords SET password_hash = E'{text}'");
+        (label, statement, tokio_postgres::error::SqlState::CHECK_VIOLATION)
+    });
+
     let mut wrong = Vec::new();
     for (label, statement, expected) in
-        listed.chain(past_the_last_try()).chain(not_argon2id()).chain(nulls)
+        listed.chain(past_the_last_try).chain(not_argon2id).chain(nulls)
     {
         match client.batch_execute(&statement).await {
             Ok(()) => wrong.push(format!("{label}: let through")),

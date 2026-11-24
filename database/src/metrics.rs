@@ -22,7 +22,65 @@ impl Recorder {
     }
 
     pub(crate) fn get(&self) -> &Metrics {
-        self.made.get_or_init(|| Metrics::new(&self.pool, &self.pool_name))
+        self.made.get_or_init(|| {
+            let meter = opentelemetry::global::meter("database");
+            let serialization_failures = meter
+                .u64_counter("db.transaction.serialization_failures")
+                .with_description("Attempts at a transaction that the server couldn't serialize")
+                .with_unit("{attempt}")
+                .build();
+            let exhausted = meter
+                .u64_counter("db.transaction.exhausted")
+                .with_description(
+                    "Transactions that gave up after their last attempt failed to serialize",
+                )
+                .with_unit("{transaction}")
+                .build();
+            let wait_time = meter
+                .f64_histogram("db.client.connection.wait_time")
+                .with_description("How long taking a connection from the pool took")
+                .with_unit("s")
+                .with_boundaries(WAIT_BUCKETS.to_vec())
+                .build();
+            let operation_duration = meter
+                .f64_histogram("db.client.operation.duration")
+                .with_description("How long each statement took, from its sending to its answer")
+                .with_unit("s")
+                .with_boundaries(OPERATION_BUCKETS.to_vec())
+                .build();
+            let observed = self.pool.clone();
+            let named = self.pool_name.clone();
+            let connections = meter
+                .i64_observable_up_down_counter("db.client.connection.count")
+                .with_description("The connections that the pool holds, by whether each is in use")
+                .with_unit("{connection}")
+                .with_callback(move |observer| {
+                    let status = observed.status();
+                    assert!(status.size <= status.max_size, "{status:?}");
+                    assert!(status.available <= status.size, "{status:?}");
+                    let idle = status.available;
+                    let used = status.size - idle;
+                    for (state, count) in [("used", used), ("idle", idle)] {
+                        #[expect(
+                            clippy::expect_used,
+                            reason = "at most the pool's size, a few dozen"
+                        )]
+                        let count = i64::try_from(count).expect("a pool's connections fit an i64");
+                        let state =
+                            opentelemetry::KeyValue::new("db.client.connection.state", state);
+                        observer.observe(count, &[state, named.clone()]);
+                    }
+                })
+                .build();
+            Metrics {
+                serialization_failures,
+                exhausted,
+                wait_time,
+                operation_duration,
+                _connections: connections,
+                pool_name: self.pool_name.clone(),
+            }
+        })
     }
 }
 
@@ -36,65 +94,6 @@ pub struct Metrics {
 }
 
 impl Metrics {
-    fn new(
-        pool: &diesel_async::pooled_connection::deadpool::Pool<diesel_async::AsyncPgConnection>,
-        pool_name: &opentelemetry::KeyValue,
-    ) -> Self {
-        let meter = opentelemetry::global::meter("database");
-        let serialization_failures = meter
-            .u64_counter("db.transaction.serialization_failures")
-            .with_description("Attempts at a transaction that the server couldn't serialize")
-            .with_unit("{attempt}")
-            .build();
-        let exhausted = meter
-            .u64_counter("db.transaction.exhausted")
-            .with_description(
-                "Transactions that gave up after their last attempt failed to serialize",
-            )
-            .with_unit("{transaction}")
-            .build();
-        let wait_time = meter
-            .f64_histogram("db.client.connection.wait_time")
-            .with_description("How long taking a connection from the pool took")
-            .with_unit("s")
-            .with_boundaries(WAIT_BUCKETS.to_vec())
-            .build();
-        let operation_duration = meter
-            .f64_histogram("db.client.operation.duration")
-            .with_description("How long each statement took, from its sending to its answer")
-            .with_unit("s")
-            .with_boundaries(OPERATION_BUCKETS.to_vec())
-            .build();
-        let observed = pool.clone();
-        let named = pool_name.clone();
-        let connections = meter
-            .i64_observable_up_down_counter("db.client.connection.count")
-            .with_description("The connections that the pool holds, by whether each is in use")
-            .with_unit("{connection}")
-            .with_callback(move |observer| {
-                let status = observed.status();
-                assert!(status.size <= status.max_size, "{status:?}");
-                assert!(status.available <= status.size, "{status:?}");
-                let idle = status.available;
-                let used = status.size - idle;
-                for (state, count) in [("used", used), ("idle", idle)] {
-                    #[expect(clippy::expect_used, reason = "at most the pool's size, a few dozen")]
-                    let count = i64::try_from(count).expect("a pool's connections fit an i64");
-                    let state = opentelemetry::KeyValue::new("db.client.connection.state", state);
-                    observer.observe(count, &[state, named.clone()]);
-                }
-            })
-            .build();
-        Self {
-            serialization_failures,
-            exhausted,
-            wait_time,
-            operation_duration,
-            _connections: connections,
-            pool_name: pool_name.clone(),
-        }
-    }
-
     pub(crate) fn serialization_failure<M: crate::transaction::Mode>(&self) {
         self.serialization_failures.add(1, &[mode_attribute::<M>()]);
     }

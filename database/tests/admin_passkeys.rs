@@ -57,17 +57,13 @@ async fn admin(
     Ok(created.id)
 }
 
-fn relying_party() -> webauthn::RelyingParty {
-    webauthn::RelyingParty::new("example.com", "https://admin.example.com")
-        .unwrap_or_else(|error| unreachable!("{error}"))
-}
-
 fn challenge() -> webauthn::Challenge {
     webauthn::Challenge::generate().unwrap_or_else(|error| unreachable!("{error}"))
 }
 
 fn credential() -> webauthn::Credential {
-    let relying_party = relying_party();
+    let relying_party = webauthn::RelyingParty::new("example.com", "https://admin.example.com")
+        .unwrap_or_else(|error| unreachable!("{error}"));
     let challenge = challenge();
     let authenticator = webauthn::testing::Authenticator::new(webauthn::Algorithm::Es256);
     let response = authenticator.register(&relying_party, &challenge);
@@ -85,22 +81,6 @@ fn client_address() -> database::queries::admin_user_auth_attempts::ClientAddres
     database::queries::admin_user_auth_attempts::ClientAddress::from(std::net::IpAddr::V4(
         std::net::Ipv4Addr::new(203, 0, 113, 7),
     ))
-}
-
-fn passed(
-    step_up: database::queries::admin_user_auth_attempts::StepUp,
-) -> database::queries::admin_user_auth_attempts::Attempt<
-    database::queries::admin_user_auth_attempts::Passed,
-> {
-    let attempt = database::queries::admin_user_auth_attempts::Attempt::step_up(
-        step_up,
-        database::queries::admin_user_auth_attempts::ActiveGate::Open,
-        database::queries::admin_user_auth_attempts::PasswordCheck::Matches,
-        database::queries::admin_user_auth_attempts::SecondFactor::NotAsked,
-    );
-    attempt
-        .judged()
-        .unwrap_or_else(|failed| unreachable!("{failed:?}: an open gate and the password pass"))
 }
 
 async fn begin(
@@ -163,10 +143,19 @@ async fn stepped_up(
         );
         return recorded.await;
     }
+    let attempt = database::queries::admin_user_auth_attempts::Attempt::step_up(
+        step_up,
+        database::queries::admin_user_auth_attempts::ActiveGate::Open,
+        database::queries::admin_user_auth_attempts::PasswordCheck::Matches,
+        database::queries::admin_user_auth_attempts::SecondFactor::NotAsked,
+    );
+    let passed = attempt
+        .judged()
+        .unwrap_or_else(|failed| unreachable!("{failed:?}: an open gate and the password pass"));
     database::queries::admin_user_auth_attempts::record(
         connection,
         admin_user_id,
-        passed(step_up),
+        passed,
         client_address(),
     )
     .await
@@ -642,18 +631,6 @@ async fn an_admin_s_live_passkeys_are_removed_on_a_host_at_once_and_another_s_ar
     assert_eq!(removed_by(host).await.unwrap(), 0);
 }
 
-async fn attempts(setup: &Setup) -> Vec<String> {
-    let (client, connection) =
-        tokio_postgres::connect(setup.test_database.url(), tokio_postgres::NoTls)
-            .await
-            .unwrap_or_else(|error| unreachable!("{error}"));
-    tokio::spawn(connection);
-    let select = "SELECT concat_ws(' ', kind, method, outcome, passkey_id)
-                  FROM admin_user_auth_attempts ORDER BY id";
-    let rows = client.query(select, &[]).await.unwrap_or_else(|error| unreachable!("{error}"));
-    rows.iter().map(|row| row.get(0)).collect()
-}
-
 #[tokio::test]
 async fn a_passkey_attempt_is_stored_by_passkey_with_its_outcome_and_steps_up_once_one_is_live() {
     let setup = setup().await.unwrap();
@@ -712,8 +689,17 @@ async fn a_passkey_attempt_is_stored_by_passkey_with_its_outcome_and_steps_up_on
     });
     recorded.await.unwrap();
 
+    let (client, connection) =
+        tokio_postgres::connect(setup.test_database.url(), tokio_postgres::NoTls)
+            .await
+            .unwrap_or_else(|error| unreachable!("{error}"));
+    tokio::spawn(connection);
+    let select = "SELECT concat_ws(' ', kind, method, outcome, passkey_id)
+                  FROM admin_user_auth_attempts ORDER BY id";
+    let rows = client.query(select, &[]).await.unwrap_or_else(|error| unreachable!("{error}"));
+    let attempts: Vec<String> = rows.iter().map(|row| row.get(0)).collect();
     assert_eq!(
-        attempts(&setup).await,
+        attempts,
         [
             "add_passkey password succeeded",
             "add_passkey passkey succeeded 1",

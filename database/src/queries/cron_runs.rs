@@ -190,14 +190,6 @@ impl Ended {
             Self::Interrupted => Outcome::Interrupted,
         }
     }
-
-    #[must_use]
-    pub const fn error(&self) -> Option<&CronError> {
-        match self {
-            Self::Failure(error) => Some(error),
-            Self::Success | Self::Interrupted => None,
-        }
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -240,7 +232,16 @@ pub async fn claim(
 ) -> Result<Claim, crate::Error> {
     let now = connection.now();
     let slot = interval.slot_of(now.get());
-    let abandoned = abandon_overdue(connection, key).await?;
+    let overdue = crate::schema::cron_runs::table
+        .filter(crate::schema::cron_runs::key.eq(key))
+        .filter(crate::schema::cron_runs::finished_at.is_null())
+        .filter(crate::schema::cron_runs::deadline.lt(now.get() - OVERDUE_AFTER));
+    let abandon = diesel::update(overdue).set((
+        crate::schema::cron_runs::finished_at.eq(now),
+        crate::schema::cron_runs::outcome.eq(Outcome::Abandoned),
+        crate::schema::cron_runs::error.eq(None::<CronError>),
+    ));
+    let abandoned = abandon.execute_at_most_one(connection).await?;
     let switched_on = crate::queries::crons::switched_on(connection, key).await?;
     let run = if switched_on {
         let insert = diesel::insert_into(crate::schema::cron_runs::table)
@@ -261,23 +262,6 @@ pub async fn claim(
         SlotRun::SwitchedOff
     };
     Ok(Claim { now: now.get(), slot, run, abandoned })
-}
-
-async fn abandon_overdue(
-    connection: &mut crate::WriteConnection<'_>,
-    key: Key,
-) -> Result<bool, crate::Error> {
-    let now = connection.now();
-    let overdue = crate::schema::cron_runs::table
-        .filter(crate::schema::cron_runs::key.eq(key))
-        .filter(crate::schema::cron_runs::finished_at.is_null())
-        .filter(crate::schema::cron_runs::deadline.lt(now.get() - OVERDUE_AFTER));
-    let abandon = diesel::update(overdue).set((
-        crate::schema::cron_runs::finished_at.eq(now),
-        crate::schema::cron_runs::outcome.eq(Outcome::Abandoned),
-        crate::schema::cron_runs::error.eq(None::<CronError>),
-    ));
-    abandon.execute_at_most_one(connection).await
 }
 
 pub async fn abandon_all_overdue(
@@ -318,7 +302,10 @@ pub async fn finish(
     let finish = diesel::update(open).set((
         crate::schema::cron_runs::finished_at.eq(now),
         crate::schema::cron_runs::outcome.eq(ended.outcome()),
-        crate::schema::cron_runs::error.eq(ended.error()),
+        crate::schema::cron_runs::error.eq(match ended {
+            Ended::Failure(error) => Some(error),
+            Ended::Success | Ended::Interrupted => None,
+        }),
     ));
     finish.execute_at_most_one(connection).await
 }

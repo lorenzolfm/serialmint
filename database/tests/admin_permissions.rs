@@ -197,17 +197,6 @@ async fn granting(
     Ok((first, other))
 }
 
-async fn checked(
-    setup: &Setup,
-    expiry: database::queries::admin_user_permissions::Expiry,
-) -> Result<
-    Result<Option<time::OffsetDateTime>, database::queries::admin_user_permissions::NotAnExpiry>,
-    database::Error,
-> {
-    let checked = setup.database.read(async move |connection| Ok(expiry.check(connection.now())));
-    checked.await
-}
-
 #[tokio::test]
 async fn an_expiry_is_after_now_and_at_most_its_max_on() {
     let setup = setup().await.unwrap();
@@ -230,7 +219,9 @@ async fn an_expiry_is_after_now_and_at_most_its_max_on() {
     ];
 
     for (expiry, expected) in checks {
-        assert_eq!(checked(&setup, expiry).await.unwrap(), expected, "{expiry:?}");
+        let checked =
+            setup.database.read(async move |connection| Ok(expiry.check(connection.now())));
+        assert_eq!(checked.await.unwrap(), expected, "{expiry:?}");
     }
     assert_eq!(max, time::Duration::hours(8760));
     assert_eq!(not_after_now.to_string(), "a grant expires after it is made");

@@ -43,16 +43,6 @@ fn code_tag(byte: u8) -> database::queries::admin_user_totps::RecoveryCodeBlindI
     )
 }
 
-fn code_tags() -> [database::queries::admin_user_totps::RecoveryCodeBlindIndex; 10] {
-    std::array::from_fn(|index| {
-        code_tag(u8::try_from(index).unwrap_or_else(|_| unreachable!("{index}: one of 10")))
-    })
-}
-
-fn sealed(byte: u8) -> Result<seal::Ciphertext<seal::Totp>, seal::SealError> {
-    seal::testing::cipher().seal(&[byte; 20])
-}
-
 fn step(setup: &Setup) -> totp::Step {
     let now = setup.now().unix_timestamp();
     totp::Step::at(now).unwrap_or_else(|| unreachable!("{now}: a time after the epoch"))
@@ -96,7 +86,7 @@ impl Setup {
         admin: database::types::AdminUserId,
         byte: u8,
     ) -> Result<database::types::AdminTotpEnrolmentId, Failed> {
-        let secret = sealed(byte)?;
+        let secret = seal::testing::cipher().seal(&[byte; 20])?;
         self.database
             .write(async move |connection| {
                 database::queries::admin_user_totps::enrol(connection, admin, &secret).await
@@ -145,7 +135,11 @@ impl Setup {
                 admin,
                 &enrolment,
                 step,
-                &code_tags(),
+                &std::array::from_fn(|index| {
+                    code_tag(
+                        u8::try_from(index).unwrap_or_else(|_| unreachable!("{index}: one of 10")),
+                    )
+                }),
             )
             .await
         });
@@ -166,7 +160,7 @@ impl Setup {
     }
 }
 
-async fn record<Outcome: Copy>(
+async fn record<Outcome: database::queries::admin_user_auth_attempts::Recorded>(
     connection: &mut database::WriteConnection<'_>,
     admin: database::types::AdminUserId,
     attempt: database::queries::admin_user_auth_attempts::Attempt<Outcome>,

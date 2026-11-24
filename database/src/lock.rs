@@ -18,18 +18,6 @@ const SESSION: &str = "SET SESSION default_transaction_isolation = 'read committ
                        SET SESSION tcp_keepalives_count = 10; \
                        SET SESSION tcp_user_timeout = '20s'";
 
-const KEEPALIVE_IDLE: std::time::Duration = std::time::Duration::from_secs(5);
-
-pub(crate) fn keepalives(mut config: tokio_postgres::Config) -> tokio_postgres::Config {
-    config
-        .keepalives(true)
-        .keepalives_idle(KEEPALIVE_IDLE)
-        .keepalives_interval(std::time::Duration::from_secs(1))
-        .keepalives_retries(3)
-        .tcp_user_timeout(std::time::Duration::from_secs(8));
-    config
-}
-
 const MIGRATION_SETTINGS: &str = "SET SESSION default_transaction_isolation = 'serializable'; \
                                   SET SESSION lock_timeout = '2s'; \
                                   SET SESSION transaction_timeout = '10s'";
@@ -38,15 +26,6 @@ const MIGRATION_SETTINGS: &str = "SET SESSION default_transaction_isolation = 's
 pub enum Lock {
     Migrations,
     Leader,
-}
-
-impl Lock {
-    const fn key(self) -> i64 {
-        match self {
-            Self::Migrations => 0x5343_4146_0000_0001,
-            Self::Leader => 0x5343_4146_0000_0002,
-        }
-    }
 }
 
 mod sql {
@@ -68,11 +47,28 @@ mod sql {
 
 pub(crate) async fn acquire(config: &tokio_postgres::Config, lock: Lock) -> Result<Held, Error> {
     let mut connection = connect(config).await?;
-    wait_for(&mut connection, lock).await?;
+    let key = match lock {
+        Lock::Migrations => 0x5343_4146_0000_0001,
+        Lock::Leader => 0x5343_4146_0000_0002,
+    };
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "a lock's one row is `void`, which isn't read, and no transaction counts it"
+    )]
+    let selected = diesel::select(sql::pg_advisory_lock(key)).execute(&mut connection).await;
+    let rows = selected.map_err(Error::Query)?;
+    assert_eq!(rows, 1, "{lock:?}: a function of no table selects one row");
     Ok(Held { connection, lock })
 }
 
 pub(crate) async fn connect(config: &tokio_postgres::Config) -> Result<crate::Connection, Error> {
+    let mut config = config.clone();
+    config
+        .keepalives(true)
+        .keepalives_idle(std::time::Duration::from_secs(5))
+        .keepalives_interval(std::time::Duration::from_secs(1))
+        .keepalives_retries(3)
+        .tcp_user_timeout(std::time::Duration::from_secs(8));
     let connected = config.connect(tokio_postgres::NoTls).await;
     let (client, connection) = connected.map_err(|error| {
         Error::Connect(diesel::ConnectionError::BadConnection(error.to_string()))
@@ -81,17 +77,6 @@ pub(crate) async fn connect(config: &tokio_postgres::Config) -> Result<crate::Co
     let mut connection = connection.map_err(Error::Connect)?;
     connection.batch_execute(SESSION).await.map_err(Error::Query)?;
     Ok(connection)
-}
-
-async fn wait_for(connection: &mut crate::Connection, lock: Lock) -> Result<(), Error> {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "a lock's one row is `void`, which isn't read, and no transaction counts it"
-    )]
-    let selected = diesel::select(sql::pg_advisory_lock(lock.key())).execute(connection).await;
-    let rows = selected.map_err(Error::Query)?;
-    assert_eq!(rows, 1, "{lock:?}: a function of no table selects one row");
-    Ok(())
 }
 
 #[derive(Debug)]

@@ -391,19 +391,6 @@ async fn a_prune_deletes_a_batch_of_the_oldest_at_most() {
     assert_eq!(setup.runs().await.unwrap(), []);
 }
 
-fn key() -> impl proptest::strategy::Strategy<Value = String> {
-    let bytes = proptest::prop_oneof![
-        4 => proptest::sample::select(b"az09-".to_vec()),
-        1 => proptest::sample::select(b"AZ_ .`{/:".to_vec()),
-    ];
-    let short = proptest::collection::vec(bytes.clone(), 0..8);
-    let long = proptest::collection::vec(
-        proptest::prop_oneof![9 => proptest::strategy::Just(b'a'), 1 => bytes],
-        60..70,
-    );
-    proptest::prop_oneof![short, long].prop_map(|bytes| bytes.into_iter().map(char::from).collect())
-}
-
 fn kind(key: &str) -> &'static str {
     if key.is_empty() {
         "empty"
@@ -440,8 +427,19 @@ fn a_key_is_valid_exactly_when_the_table_takes_it() {
     let mut runner = proptest::test_runner::TestRunner::new(config);
     let seen = std::cell::RefCell::new(std::collections::BTreeSet::new());
     let slot = std::cell::Cell::new(0.0_f64);
+    let bytes = proptest::prop_oneof![
+        4 => proptest::sample::select(b"az09-".to_vec()),
+        1 => proptest::sample::select(b"AZ_ .`{/:".to_vec()),
+    ];
+    let short = proptest::collection::vec(bytes.clone(), 0..8);
+    let long = proptest::collection::vec(
+        proptest::prop_oneof![9 => proptest::strategy::Just(b'a'), 1 => bytes],
+        60..70,
+    );
+    let keys = proptest::prop_oneof![short, long]
+        .prop_map(|bytes| bytes.into_iter().map(char::from).collect::<String>());
     runner
-        .run(&key(), |key| {
+        .run(&keys, |key| {
             seen.borrow_mut().insert(kind(&key));
             slot.set(slot.get() + 1.0);
             let inserted = runtime.block_on(setup.client.execute(insert, &[&key, &slot.get()]));

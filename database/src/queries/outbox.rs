@@ -598,8 +598,75 @@ pub async fn claim(
     assert!(!addresses.is_empty(), "a claim of no address claims nothing");
     assert!(addresses.len() <= ADDRESSES_MAX, "{} addresses", addresses.len());
     let now = connection.now();
-    let expired = expire(connection, addresses).await?;
-    let buried = bury_lapsed(connection, addresses, batch).await?;
+    let expired: Vec<Expired> = {
+        let stale = diesel::alias!(crate::schema::outbox as stale);
+        let ids = stale
+            .select(stale.field(crate::schema::outbox::id))
+            .filter(stale.field(crate::schema::outbox::dead_at).is_null())
+            .filter(stale.field(crate::schema::outbox::expired_at).is_null())
+            .filter(stale.field(crate::schema::outbox::available_at).le(now))
+            .filter(stale.field(crate::schema::outbox::expires_at).le(now))
+            .filter(stale.field(crate::schema::outbox::address).eq_any(addresses))
+            .limit(i64::from(EXPIRED_MAX.get()))
+            .for_update()
+            .skip_locked();
+        let lapsed = OutboxError::cut(
+            "the claim of its try lapsed past its expiry, as its worker died or ran past it",
+        );
+        let last_error =
+            diesel::dsl::case_when(crate::schema::outbox::claim.is_not_null(), Some(lapsed))
+                .otherwise(crate::schema::outbox::last_error);
+        let end = diesel::update(
+            crate::schema::outbox::table.filter(crate::schema::outbox::id.eq_any(ids)),
+        )
+        .set((
+            crate::schema::outbox::expired_at.eq(Some(now)),
+            crate::schema::outbox::claim.eq(None::<crate::types::Uuidv7>),
+            crate::schema::outbox::last_error.eq(last_error),
+        ));
+        let rows: Vec<ExpiredRow> = end
+            .returning(ExpiredRow::as_returning())
+            .get_at_most(connection, EXPIRED_MAX.get())
+            .await?;
+        let expired = rows.into_iter().map(|ExpiredRow { id, address }| Expired {
+            id,
+            address: named(id, &address, addresses),
+        });
+        expired.collect()
+    };
+    let buried = {
+        let lapsed = diesel::alias!(crate::schema::outbox as lapsed);
+        let ids = lapsed
+            .select(lapsed.field(crate::schema::outbox::id))
+            .filter(lapsed.field(crate::schema::outbox::dead_at).is_null())
+            .filter(lapsed.field(crate::schema::outbox::expired_at).is_null())
+            .filter(lapsed.field(crate::schema::outbox::available_at).le(now))
+            .filter(
+                lapsed
+                    .field(crate::schema::outbox::expires_at)
+                    .is_null()
+                    .or(lapsed.field(crate::schema::outbox::expires_at).gt(now)),
+            )
+            .filter(NotShortOf::new(
+                lapsed.field(crate::schema::outbox::attempts),
+                lapsed.field(crate::schema::outbox::tries_max),
+            ))
+            .filter(lapsed.field(crate::schema::outbox::address).eq_any(addresses))
+            .limit(i64::from(batch.get()))
+            .for_update()
+            .skip_locked();
+        let error =
+            OutboxError::cut("the claim of its last try lapsed, as its worker died or ran past it");
+        let bury = diesel::update(
+            crate::schema::outbox::table.filter(crate::schema::outbox::id.eq_any(ids)),
+        )
+        .set((
+            crate::schema::outbox::dead_at.eq(Some(now)),
+            crate::schema::outbox::claim.eq(None::<crate::types::Uuidv7>),
+            crate::schema::outbox::last_error.eq(Some(error)),
+        ));
+        bury.execute_at_most(connection, usize::from(batch.get())).await?
+    };
 
     let token = crate::types::Uuidv7::new(now);
     let due = diesel::alias!(crate::schema::outbox as due);
@@ -636,29 +703,46 @@ pub async fn claim(
             ));
     let rows: Vec<ClaimedRow> =
         take.returning(ClaimedRow::as_returning()).get_at_most(connection, batch.get()).await?;
-    let messages = rows.into_iter().map(|row| claimed(row, addresses, token)).collect();
+    let messages = rows
+        .into_iter()
+        .map(|row| {
+            let ClaimedRow {
+                id,
+                address,
+                payload,
+                attempts,
+                expires_at,
+                tries_max,
+                pause_first_ms,
+                pause_max_ms,
+            } = row;
+            let address = named(id, &address, addresses);
+            let policy = Policy::from_columns(id, tries_max, pause_first_ms, pause_max_ms);
+            let Some(tries) = Try::new(*attempts, policy) else {
+                unreachable!("{id:?}: try {}", *attempts);
+            };
+            Claimed { id, address, payload, hold: Hold { id, token, tries, expires_at } }
+        })
+        .collect();
 
-    let next_due = first_due(connection, addresses).await?;
-    Ok(Claim { now: now.get(), messages, expired, buried, next_due })
-}
-
-fn claimed(row: ClaimedRow, addresses: &[Address], token: crate::types::Uuidv7) -> Claimed {
-    let ClaimedRow {
-        id,
-        address,
-        payload,
-        attempts,
-        expires_at,
-        tries_max,
-        pause_first_ms,
-        pause_max_ms,
-    } = row;
-    let address = named(id, &address, addresses);
-    let policy = Policy::from_columns(id, tries_max, pause_first_ms, pause_max_ms);
-    let Some(tries) = Try::new(*attempts, policy) else {
-        unreachable!("{id:?}: try {}", *attempts);
+    let next_due = {
+        let never_expires = || crate::schema::outbox::expires_at.is_null();
+        let first = crate::schema::outbox::table
+            .select(crate::schema::outbox::available_at)
+            .filter(crate::schema::outbox::dead_at.is_null())
+            .filter(crate::schema::outbox::expired_at.is_null())
+            .filter(
+                never_expires().or(crate::schema::outbox::expires_at
+                    .gt(crate::schema::outbox::available_at.nullable())),
+            )
+            .filter(never_expires().or(crate::schema::outbox::expires_at.gt(now)))
+            .filter(crate::schema::outbox::address.eq_any(addresses))
+            .order(crate::schema::outbox::available_at)
+            .load_page(connection, std::num::NonZeroU16::MIN)
+            .await?;
+        first.into_rows().into_iter().next()
     };
-    Claimed { id, address, payload, hold: Hold { id, token, tries, expires_at } }
+    Ok(Claim { now: now.get(), messages, expired, buried, next_due })
 }
 
 fn named(id: MessageId, address: &AddressText, addresses: &[Address]) -> Address {
@@ -668,109 +752,11 @@ fn named(id: MessageId, address: &AddressText, addresses: &[Address]) -> Address
     named
 }
 
-async fn expire(
-    connection: &mut crate::WriteConnection<'_>,
-    addresses: &[Address],
-) -> Result<Vec<Expired>, crate::Error> {
-    let now = connection.now();
-    let stale = diesel::alias!(crate::schema::outbox as stale);
-    let ids = stale
-        .select(stale.field(crate::schema::outbox::id))
-        .filter(stale.field(crate::schema::outbox::dead_at).is_null())
-        .filter(stale.field(crate::schema::outbox::expired_at).is_null())
-        .filter(stale.field(crate::schema::outbox::available_at).le(now))
-        .filter(stale.field(crate::schema::outbox::expires_at).le(now))
-        .filter(stale.field(crate::schema::outbox::address).eq_any(addresses))
-        .limit(i64::from(EXPIRED_MAX.get()))
-        .for_update()
-        .skip_locked();
-    let lapsed = OutboxError::cut(
-        "the claim of its try lapsed past its expiry, as its worker died or ran past it",
-    );
-    let last_error =
-        diesel::dsl::case_when(crate::schema::outbox::claim.is_not_null(), Some(lapsed))
-            .otherwise(crate::schema::outbox::last_error);
-    let end =
-        diesel::update(crate::schema::outbox::table.filter(crate::schema::outbox::id.eq_any(ids)))
-            .set((
-                crate::schema::outbox::expired_at.eq(Some(now)),
-                crate::schema::outbox::claim.eq(None::<crate::types::Uuidv7>),
-                crate::schema::outbox::last_error.eq(last_error),
-            ));
-    let rows: Vec<ExpiredRow> = end
-        .returning(ExpiredRow::as_returning())
-        .get_at_most(connection, EXPIRED_MAX.get())
-        .await?;
-    let expired = rows
-        .into_iter()
-        .map(|ExpiredRow { id, address }| Expired { id, address: named(id, &address, addresses) });
-    Ok(expired.collect())
-}
-
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
 #[diesel(table_name = crate::schema::outbox, check_for_backend(diesel::pg::Pg))]
 struct ExpiredRow {
     id: MessageId,
     address: AddressText,
-}
-
-async fn bury_lapsed(
-    connection: &mut crate::WriteConnection<'_>,
-    addresses: &[Address],
-    batch: std::num::NonZeroU16,
-) -> Result<usize, crate::Error> {
-    let now = connection.now();
-    let lapsed = diesel::alias!(crate::schema::outbox as lapsed);
-    let ids = lapsed
-        .select(lapsed.field(crate::schema::outbox::id))
-        .filter(lapsed.field(crate::schema::outbox::dead_at).is_null())
-        .filter(lapsed.field(crate::schema::outbox::expired_at).is_null())
-        .filter(lapsed.field(crate::schema::outbox::available_at).le(now))
-        .filter(
-            lapsed
-                .field(crate::schema::outbox::expires_at)
-                .is_null()
-                .or(lapsed.field(crate::schema::outbox::expires_at).gt(now)),
-        )
-        .filter(NotShortOf::new(
-            lapsed.field(crate::schema::outbox::attempts),
-            lapsed.field(crate::schema::outbox::tries_max),
-        ))
-        .filter(lapsed.field(crate::schema::outbox::address).eq_any(addresses))
-        .limit(i64::from(batch.get()))
-        .for_update()
-        .skip_locked();
-    let error =
-        OutboxError::cut("the claim of its last try lapsed, as its worker died or ran past it");
-    let bury =
-        diesel::update(crate::schema::outbox::table.filter(crate::schema::outbox::id.eq_any(ids)))
-            .set((
-                crate::schema::outbox::dead_at.eq(Some(now)),
-                crate::schema::outbox::claim.eq(None::<crate::types::Uuidv7>),
-                crate::schema::outbox::last_error.eq(Some(error)),
-            ));
-    bury.execute_at_most(connection, usize::from(batch.get())).await
-}
-
-async fn first_due(
-    connection: &mut crate::WriteConnection<'_>,
-    addresses: &[Address],
-) -> Result<Option<time::OffsetDateTime>, crate::Error> {
-    let now = connection.now();
-    let never_expires = || crate::schema::outbox::expires_at.is_null();
-    let first = crate::schema::outbox::table
-        .select(crate::schema::outbox::available_at)
-        .filter(crate::schema::outbox::dead_at.is_null())
-        .filter(crate::schema::outbox::expired_at.is_null())
-        .filter(never_expires().or(
-            crate::schema::outbox::expires_at.gt(crate::schema::outbox::available_at.nullable()),
-        ))
-        .filter(never_expires().or(crate::schema::outbox::expires_at.gt(now)))
-        .filter(crate::schema::outbox::address.eq_any(addresses))
-        .order(crate::schema::outbox::available_at)
-        .load_page(connection, std::num::NonZeroU16::MIN)
-        .await?;
-    Ok(first.into_rows().into_iter().next())
 }
 
 pub async fn finish(
@@ -989,11 +975,19 @@ struct DeadRow {
     id: MessageId,
     address: AddressText,
     created_at: time::OffsetDateTime,
-    dead_at: Option<time::OffsetDateTime>,
+    #[diesel(
+        select_expression = crate::schema::outbox::dead_at.assume_not_null(),
+        select_expression_type = diesel::dsl::AssumeNotNull<crate::schema::outbox::dead_at>,
+    )]
+    dead_at: time::OffsetDateTime,
     attempts: crate::types::NonNegativeSmallint,
     tries_max: crate::types::PositiveSmallint,
     revivals: crate::types::NonNegativeInteger,
-    last_error: Option<OutboxError>,
+    #[diesel(
+        select_expression = crate::schema::outbox::last_error.assume_not_null(),
+        select_expression_type = diesel::dsl::AssumeNotNull<crate::schema::outbox::last_error>,
+    )]
+    last_error: OutboxError,
     expires_at: Option<time::OffsetDateTime>,
 }
 
@@ -1019,37 +1013,35 @@ pub async fn dead(
         None => dead().load_page(connection, DEAD_LISTED_MAX).await?,
     };
     let more = page.more_after().is_some();
-    let messages = page.into_rows().into_iter().map(dead_of).collect();
+    let messages = page
+        .into_rows()
+        .into_iter()
+        .map(|row| {
+            let DeadRow {
+                id,
+                address,
+                created_at,
+                dead_at,
+                attempts,
+                tries_max,
+                revivals,
+                last_error,
+                expires_at,
+            } = row;
+            assert_eq!(*attempts, *tries_max, "{id:?}: a dead message short of its last try");
+            Dead {
+                id,
+                address: address.0,
+                created_at,
+                dead_at,
+                attempts: (*attempts).unsigned_abs(),
+                revivals: (*revivals).unsigned_abs(),
+                last_error,
+                expires_at,
+            }
+        })
+        .collect();
     Ok(DeadPage { now: connection.now().get(), messages, more })
-}
-
-#[cfg(feature = "testing")]
-fn dead_of(row: DeadRow) -> Dead {
-    let DeadRow {
-        id,
-        address,
-        created_at,
-        dead_at,
-        attempts,
-        tries_max,
-        revivals,
-        last_error,
-        expires_at,
-    } = row;
-    let (Some(dead_at), Some(last_error)) = (dead_at, last_error) else {
-        unreachable!("{id:?}: a dead message with no time of death or no error");
-    };
-    assert_eq!(*attempts, *tries_max, "{id:?}: a dead message short of its last try");
-    Dead {
-        id,
-        address: address.0,
-        created_at,
-        dead_at,
-        attempts: (*attempts).unsigned_abs(),
-        revivals: (*revivals).unsigned_abs(),
-        last_error,
-        expires_at,
-    }
 }
 
 pub const COUNTED_ADDRESSES_MAX: std::num::NonZeroU16 = std::num::NonZeroU16::new(64).unwrap();
@@ -1113,7 +1105,15 @@ pub async fn count_by_state(
 
     let more = [&unhandled, &dead, &expired].iter().any(|page| page.more_after().is_some());
     let counted = |page: crate::Page<AddressCountRow>| {
-        page.into_rows().into_iter().map(address_count).collect()
+        page.into_rows()
+            .into_iter()
+            .map(|row| {
+                let AddressCountRow { address, messages } = row;
+                let messages =
+                    u64::try_from(messages).unwrap_or_else(|_| unreachable!("{messages}"));
+                AddressCount { address: address.0, messages }
+            })
+            .collect()
     };
     Ok(Counts {
         waiting: counted(waiting),
@@ -1122,12 +1122,6 @@ pub async fn count_by_state(
         expired: counted(expired),
         more,
     })
-}
-
-fn address_count(row: AddressCountRow) -> AddressCount {
-    let AddressCountRow { address, messages } = row;
-    let messages = u64::try_from(messages).unwrap_or_else(|_| unreachable!("{messages}"));
-    AddressCount { address: address.0, messages }
 }
 
 #[cfg(test)]

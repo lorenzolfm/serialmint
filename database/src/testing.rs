@@ -184,50 +184,45 @@ async fn clone_template(url: &str, source: Source) -> Result<TestDatabase, Error
     let template = Template::parse(url)?;
 
     let (owner, mut connection) = template.server.connect(tokio_postgres::NoTls).await?;
+    let made = async {
+        let id: i32 = owner.query_one("SELECT pg_backend_pid()", &[]).await?.try_get(0)?;
+        owner.execute("SELECT pg_advisory_lock($1)", &[&i64::from(id)]).await?;
+
+        sweep(&owner).await?;
+
+        let clone = clone_name(id);
+        assert_eq!(clone_id(&clone), Some(id), "{clone}");
+        let template_name = match source {
+            Source::Migrated => {
+                assert!(is_template_name(&template.name), "{}", template.name);
+                &template.name
+            },
+            Source::Empty => EMPTY_TEMPLATE,
+        };
+        owner
+            .batch_execute(&format!(
+                "CREATE DATABASE {clone} TEMPLATE {template_name} STRATEGY FILE_COPY"
+            ))
+            .await?;
+
+        let url = template.url_of(&clone);
+        let reached = url.parse::<tokio_postgres::Config>().ok();
+        assert_eq!(
+            reached.as_ref().and_then(tokio_postgres::Config::get_dbname),
+            Some(clone.as_str()),
+            "{clone}"
+        );
+
+        Ok::<_, Error>(url)
+    };
     let url = tokio::select! {
-        made = make_clone(&owner, &template, source) => made?,
+        made = made => made?,
         ended = &mut connection => {
             return Err(ended.map_or_else(Error::Postgres, |()| Error::OwnerEnded));
         },
     };
 
     Ok(TestDatabase { url, _owner: (owner, connection) })
-}
-
-async fn make_clone(
-    owner: &tokio_postgres::Client,
-    template: &Template<'_>,
-    source: Source,
-) -> Result<String, Error> {
-    let id: i32 = owner.query_one("SELECT pg_backend_pid()", &[]).await?.try_get(0)?;
-    owner.execute("SELECT pg_advisory_lock($1)", &[&i64::from(id)]).await?;
-
-    sweep(owner).await?;
-
-    let clone = clone_name(id);
-    assert_eq!(clone_id(&clone), Some(id), "{clone}");
-    let template_name = match source {
-        Source::Migrated => {
-            assert!(is_template_name(&template.name), "{}", template.name);
-            &template.name
-        },
-        Source::Empty => EMPTY_TEMPLATE,
-    };
-    owner
-        .batch_execute(&format!(
-            "CREATE DATABASE {clone} TEMPLATE {template_name} STRATEGY FILE_COPY"
-        ))
-        .await?;
-
-    let url = template.url_of(&clone);
-    let reached = url.parse::<tokio_postgres::Config>().ok();
-    assert_eq!(
-        reached.as_ref().and_then(tokio_postgres::Config::get_dbname),
-        Some(clone.as_str()),
-        "{clone}"
-    );
-
-    Ok(url)
 }
 
 async fn sweep(owner: &tokio_postgres::Client) -> Result<(), Error> {
@@ -291,11 +286,23 @@ impl<'url> Template<'url> {
         if !is_template_name(&name) {
             return Err(Error::NotATestDatabase { name: Some(name) });
         }
-        let Some((url_before_name, url_after_name)) = split_around_name(url, &name) else {
+        let split = url.split_once(&format!("/{name}")).filter(|(before, after)| {
+            let probe = clone_name(0);
+            let config = format!("{before}/{probe}{after}").parse::<tokio_postgres::Config>();
+            config.is_ok_and(|config| config.get_dbname() == Some(probe.as_str()))
+        });
+        let Some((url_before_name, url_after_name)) = split else {
             return Err(Error::NoCloneUrl { name });
         };
 
-        if !reaches_only_a_socket(&server) {
+        let reaches_only_a_socket = if server.get_hostaddrs().is_empty() {
+            let hosts = server.get_hosts();
+            !hosts.is_empty()
+                && hosts.iter().all(|host| matches!(host, tokio_postgres::config::Host::Unix(_)))
+        } else {
+            false
+        };
+        if !reaches_only_a_socket {
             return Err(Error::NotASocket);
         }
 
@@ -313,24 +320,6 @@ fn is_template_name(name: &str) -> bool {
         hash.len() == TEMPLATE_HASH_LENGTH
             && hash.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
     })
-}
-
-fn split_around_name<'url>(url: &'url str, name: &str) -> Option<(&'url str, &'url str)> {
-    let (before, after) = url.split_once(&format!("/{name}"))?;
-
-    let probe = clone_name(0);
-    let config: tokio_postgres::Config = format!("{before}/{probe}{after}").parse().ok()?;
-    (config.get_dbname() == Some(probe.as_str())).then_some((before, after))
-}
-
-fn reaches_only_a_socket(server: &tokio_postgres::Config) -> bool {
-    if server.get_hostaddrs().is_empty() {
-        let hosts = server.get_hosts();
-        !hosts.is_empty()
-            && hosts.iter().all(|host| matches!(host, tokio_postgres::config::Host::Unix(_)))
-    } else {
-        false
-    }
 }
 
 #[cfg(test)]

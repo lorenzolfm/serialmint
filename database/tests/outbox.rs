@@ -1267,29 +1267,6 @@ const ROUNDS: usize = MESSAGES / (WORKERS * BATCH.get() as usize);
 #[expect(clippy::as_conversions, reason = "a u16 to a usize, which widens, as `From` isn't const")]
 const _: () = assert!(ROUNDS * WORKERS * BATCH.get() as usize == MESSAGES);
 
-async fn claim_in_rounds(
-    database: database::Database,
-    together: std::sync::Arc<tokio::sync::Barrier>,
-    attempts: std::sync::Arc<std::sync::atomic::AtomicUsize>,
-) -> Result<Vec<database::queries::outbox::Hold>, Failed> {
-    let mut held = Vec::new();
-    for round in 0..=ROUNDS {
-        together.wait().await;
-        let counted = std::sync::Arc::clone(&attempts);
-        let claim = database.write(async move |connection| {
-            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            database::queries::outbox::claim(connection, &[ADDRESS], BATCH).await
-        });
-        let claim = claim.await?;
-        let expected = if round < ROUNDS { usize::from(BATCH.get()) } else { 0 };
-        if claim.messages.len() != expected {
-            return Err(format!("round {round}: {} messages", claim.messages.len()).into());
-        }
-        held.extend(claim.messages.iter().map(database::queries::outbox::Claimed::hold));
-    }
-    Ok(held)
-}
-
 #[tokio::test]
 async fn two_workers_claiming_together_each_round_take_disjoint_messages_and_never_fail_each_other()
 {
@@ -1322,7 +1299,29 @@ async fn two_workers_claiming_together_each_round_take_disjoint_messages_and_nev
                 database_at(&setup.test_database, &setup.microseconds, std::num::NonZeroUsize::MIN)
                     .unwrap();
             let together = std::sync::Arc::clone(&together);
-            tokio::spawn(claim_in_rounds(database, together, std::sync::Arc::clone(&attempts)))
+            let attempts = std::sync::Arc::clone(&attempts);
+            tokio::spawn(async move {
+                let mut held = Vec::new();
+                for round in 0..=ROUNDS {
+                    together.wait().await;
+                    let counted = std::sync::Arc::clone(&attempts);
+                    let claim = database.write(async move |connection| {
+                        counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        database::queries::outbox::claim(connection, &[ADDRESS], BATCH).await
+                    });
+                    let claim = claim.await?;
+                    let expected = if round < ROUNDS { usize::from(BATCH.get()) } else { 0 };
+                    if claim.messages.len() != expected {
+                        return Err(
+                            format!("round {round}: {} messages", claim.messages.len()).into()
+                        );
+                    }
+                    held.extend(
+                        claim.messages.iter().map(database::queries::outbox::Claimed::hold),
+                    );
+                }
+                Ok::<_, Failed>(held)
+            })
         })
         .collect();
     let mut held = Vec::new();
@@ -1374,19 +1373,6 @@ async fn a_listener_whose_session_ends_says_so() {
     assert!(ended.starts_with("the session that listened ended"), "{ended}");
 }
 
-fn address() -> impl proptest::strategy::Strategy<Value = String> {
-    let bytes = proptest::prop_oneof![
-        4 => proptest::sample::select(b"az09-".to_vec()),
-        1 => proptest::sample::select(b"AZ_ .`{/:".to_vec()),
-    ];
-    let short = proptest::collection::vec(bytes.clone(), 0..8);
-    let long = proptest::collection::vec(
-        proptest::prop_oneof![9 => proptest::strategy::Just(b'a'), 1 => bytes],
-        60..70,
-    );
-    proptest::prop_oneof![short, long].prop_map(|bytes| bytes.into_iter().map(char::from).collect())
-}
-
 fn kind(address: &str) -> &'static str {
     if address.is_empty() {
         "empty"
@@ -1417,8 +1403,19 @@ fn an_address_is_valid_exactly_when_the_domain_takes_it() {
     };
     let mut runner = proptest::test_runner::TestRunner::new(config);
     let seen = std::cell::RefCell::new(std::collections::BTreeSet::new());
+    let bytes = proptest::prop_oneof![
+        4 => proptest::sample::select(b"az09-".to_vec()),
+        1 => proptest::sample::select(b"AZ_ .`{/:".to_vec()),
+    ];
+    let short = proptest::collection::vec(bytes.clone(), 0..8);
+    let long = proptest::collection::vec(
+        proptest::prop_oneof![9 => proptest::strategy::Just(b'a'), 1 => bytes],
+        60..70,
+    );
+    let addresses = proptest::prop_oneof![short, long]
+        .prop_map(|bytes| bytes.into_iter().map(char::from).collect::<String>());
     runner
-        .run(&address(), |address| {
+        .run(&addresses, |address| {
             seen.borrow_mut().insert(kind(&address));
             let taken = match runtime.block_on(setup.client.query_one(select, &[&address])) {
                 Ok(_) => true,
