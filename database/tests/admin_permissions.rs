@@ -333,11 +333,12 @@ async fn an_admin_s_grants_are_paged_by_id_with_their_method() {
         panic!("{} grants after the page", rest.rows().len());
     };
     assert_eq!(granted.method, method("GrantPermission"));
+    let never = database::queries::admin_user_permissions::Expiry::Never;
     assert_eq!(
         granted.granter,
-        database::queries::admin_user_permissions::Granter::Admin(first.id)
+        database::queries::admin_user_permissions::Granter::Admin { by: first.id, expiry: never }
     );
-    assert_eq!((granted.expires_at, granted.revocation), (None, None));
+    assert_eq!(granted.revocation, None);
     assert_eq!(rest.more_after(), None);
 }
 

@@ -206,6 +206,11 @@ const REFUSALS: &[(&str, &str, tokio_postgres::error::SqlState)] = &[
         tokio_postgres::error::SqlState::CHECK_VIOLATION,
     ),
     (
+        "a sample archived before it was created",
+        "UPDATE samples SET archived_at = created_at - INTERVAL '1 microsecond'",
+        tokio_postgres::error::SqlState::CHECK_VIOLATION,
+    ),
+    (
         "a cron run's outcome without finished_at",
         "UPDATE cron_runs SET outcome = 'success'",
         tokio_postgres::error::SqlState::CHECK_VIOLATION,

@@ -11,7 +11,13 @@ const CLIENT_WAIT_MAX: std::time::Duration = std::time::Duration::from_secs(10);
 const _: () = assert!(CLIENT_WAIT_MAX.as_nanos() < crate::shutdown::WAIT_MIN.as_nanos());
 
 pub(crate) fn router(state: crate::state::AppState, draining: stop::Draining) -> axum::Router {
-    let readyz = move || std::future::ready(readyz(&draining));
+    let readyz = move || {
+        std::future::ready(if draining.has_begun() {
+            Err(Refusal::new(axum::http::StatusCode::SERVICE_UNAVAILABLE, "the server is stopping"))
+        } else {
+            Ok(axum::http::StatusCode::OK)
+        })
+    };
     let routes = axum::Router::new()
         .route("/healthz", axum::routing::get(healthz))
         .route("/readyz", axum::routing::get(readyz))
@@ -60,16 +66,6 @@ async fn no_method() -> Refusal {
 
 async fn healthz() -> axum::http::StatusCode {
     axum::http::StatusCode::NO_CONTENT
-}
-
-fn readyz(draining: &stop::Draining) -> Result<axum::http::StatusCode, Refusal> {
-    if draining.has_begun() {
-        return Err(Refusal::new(
-            axum::http::StatusCode::SERVICE_UNAVAILABLE,
-            "the server is stopping",
-        ));
-    }
-    Ok(axum::http::StatusCode::OK)
 }
 
 pub(crate) struct Refusal {

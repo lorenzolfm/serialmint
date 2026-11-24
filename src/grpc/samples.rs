@@ -35,7 +35,34 @@ impl crate::grpc::whole::public::SamplesService for Samples {
         &self,
         request: tonic::Request<crate::grpc::whole::public::CreateSampleRequest>,
     ) -> Result<tonic::Response<crate::proto::CreateSampleResponse>, tonic::Status> {
-        let (sample, secret, note) = parse_request(request.into_inner())?;
+        let crate::grpc::whole::public::CreateSampleRequest {
+            non_empty_text,
+            non_empty_bytea,
+            positive_smallint,
+            positive_integer,
+            positive_bigint,
+            non_negative_smallint,
+            non_negative_integer,
+            non_negative_bigint,
+            tautology,
+            uuidv7,
+            secret,
+            note,
+        } = request.into_inner();
+        let sample = database::queries::samples::NewSample {
+            non_empty_text: crate::parse::parse!(non_empty_text)?,
+            non_empty_bytea: crate::parse::parse!(non_empty_bytea)?,
+            positive_smallint: crate::parse::parse!(positive_smallint)?,
+            positive_integer: crate::parse::parse!(positive_integer)?,
+            positive_bigint: crate::parse::parse!(positive_bigint)?,
+            non_negative_smallint: crate::parse::parse!(non_negative_smallint)?,
+            non_negative_integer: crate::parse::parse!(non_negative_integer)?,
+            non_negative_bigint: crate::parse::parse!(non_negative_bigint)?,
+            tautology: crate::parse::parse!(tautology)?,
+            uuidv7: crate::parse::parse!(uuidv7)?,
+        };
+        let secret = crate::parse::parse!(secret)?;
+        let note = crate::parse::parse!(note)?;
 
         let (cipher, indexes) = (self.state.cipher.as_ref(), self.state.indexes.as_ref());
         let created = scaffold::features::samples::create(
@@ -48,7 +75,7 @@ impl crate::grpc::whole::public::SamplesService for Samples {
         );
         match created.await {
             Ok(scaffold::features::samples::CreateOutcome::Created(sample)) => {
-                let sample = Some(sample_message(sample));
+                let sample = Some(sample_message(sample.into()));
                 Ok(tonic::Response::new(crate::proto::CreateSampleResponse { sample }))
             },
             Ok(scaffold::features::samples::CreateOutcome::SecretTaken) => {
@@ -84,7 +111,6 @@ impl crate::grpc::whole::public::SamplesService for Samples {
     ) -> Result<tonic::Response<crate::proto::ListSamplesResponse>, tonic::Status> {
         let crate::grpc::whole::public::ListSamplesRequest { page_size, after } =
             request.into_inner();
-        let page_size = (page_size != 0).then_some(page_size);
         let page_size: Option<scaffold::features::samples::PageSize> =
             crate::parse::parse!(page_size)?;
         let page_size = page_size.unwrap_or(scaffold::features::samples::PageSize::MAX);
@@ -100,7 +126,13 @@ impl crate::grpc::whole::public::SamplesService for Samples {
         )
         .await
         {
-            Ok(page) => Ok(tonic::Response::new(page_response(page))),
+            Ok(page) => {
+                let next_after = page.more_after().map(|last| uuid_text(last.public_id));
+                Ok(tonic::Response::new(crate::proto::ListSamplesResponse {
+                    samples: page.into_rows().into_iter().map(sample_message).collect(),
+                    next_after,
+                }))
+            },
             Err(error) => Err(failure_status(&error)),
         }
     }
@@ -117,7 +149,7 @@ impl crate::grpc::whole::public::SamplesService for Samples {
             .await
         {
             Ok(scaffold::features::samples::ArchiveOutcome::Archived(sample)) => {
-                let sample = Some(sample_message(sample));
+                let sample = Some(sample_message(sample.into()));
                 Ok(tonic::Response::new(crate::proto::ArchiveSampleResponse { sample }))
             },
             Ok(scaffold::features::samples::ArchiveOutcome::NotFound) => {
@@ -150,51 +182,15 @@ impl crate::grpc::whole::public::SamplesService for Samples {
             Ok(scaffold::watch::Opened::NotFound) => {
                 Err(crate::failure::SampleRefusal::NotFound.into())
             },
-            Ok(scaffold::watch::Opened::Refused(refused)) => {
-                Err(crate::grpc::refused_status(refused))
+            Ok(scaffold::watch::Opened::Refused(scaffold::watch::Refused::Full)) => {
+                Err(tonic::Status::resource_exhausted("the server holds as many watches as it can"))
+            },
+            Ok(scaffold::watch::Opened::Refused(scaffold::watch::Refused::Stopping)) => {
+                Err(tonic::Status::unavailable(crate::grpc::WATCH_STOPPING))
             },
             Err(error) => Err(crate::grpc::database_status(&error)),
         }
     }
-}
-
-type Parsed = (
-    database::queries::samples::NewSample,
-    database::types::NonEmptyText,
-    Option<database::types::NonEmptyText>,
-);
-
-fn parse_request(
-    request: crate::grpc::whole::public::CreateSampleRequest,
-) -> Result<Parsed, tonic::Status> {
-    let crate::grpc::whole::public::CreateSampleRequest {
-        non_empty_text,
-        non_empty_bytea,
-        positive_smallint,
-        positive_integer,
-        positive_bigint,
-        non_negative_smallint,
-        non_negative_integer,
-        non_negative_bigint,
-        tautology,
-        uuidv7,
-        secret,
-        note,
-    } = request;
-
-    let sample = database::queries::samples::NewSample {
-        non_empty_text: crate::parse::parse!(non_empty_text)?,
-        non_empty_bytea: crate::parse::parse!(non_empty_bytea)?,
-        positive_smallint: crate::parse::parse!(positive_smallint)?,
-        positive_integer: crate::parse::parse!(positive_integer)?,
-        positive_bigint: crate::parse::parse!(positive_bigint)?,
-        non_negative_smallint: crate::parse::parse!(non_negative_smallint)?,
-        non_negative_integer: crate::parse::parse!(non_negative_integer)?,
-        non_negative_bigint: crate::parse::parse!(non_negative_bigint)?,
-        tautology: crate::parse::parse!(tautology)?,
-        uuidv7: crate::parse::parse!(uuidv7)?,
-    };
-    Ok((sample, crate::parse::parse!(secret)?, crate::parse::parse!(note)?))
 }
 
 fn uuid_text(uuid: database::types::Uuidv7) -> String {
@@ -245,16 +241,6 @@ fn sample_message(sample: scaffold::features::samples::Sample) -> crate::proto::
         archived_at: archived_at.map(timestamp),
         secret: secret.into_string(),
         note: note.map(database::types::NonEmptyText::into_string),
-    }
-}
-
-fn page_response(
-    page: database::Page<scaffold::features::samples::Sample>,
-) -> crate::proto::ListSamplesResponse {
-    let next_after = page.more_after().map(|last| uuid_text(last.public_id));
-    crate::proto::ListSamplesResponse {
-        samples: page.into_rows().into_iter().map(sample_message).collect(),
-        next_after,
     }
 }
 
@@ -588,43 +574,6 @@ mod tests {
                                       $11::text::non_empty_text::text,
                                       $12::text::non_empty_text::text";
 
-    async fn store_takes(
-        client: &tokio_postgres::Client,
-        request: &crate::proto::CreateSampleRequest,
-    ) -> Result<Option<crate::proto::Sample>, tokio_postgres::Error> {
-        let row = client
-            .query_one(
-                STORE_TAKES,
-                &[
-                    &request.non_empty_text,
-                    &request.non_empty_bytea,
-                    &request.positive_smallint,
-                    &request.positive_integer,
-                    &request.positive_bigint,
-                    &request.non_negative_smallint,
-                    &request.non_negative_integer,
-                    &request.non_negative_bigint,
-                    &request.tautology,
-                    &request.uuidv7,
-                    &request.secret,
-                    &request.note,
-                ],
-            )
-            .await;
-        match row {
-            Ok(row) => sample(&row, row.try_get(13)?, row.try_get(14)?).map(Some),
-            Err(error) => match error.code() {
-                Some(
-                    &tokio_postgres::error::SqlState::CHECK_VIOLATION
-                    | &tokio_postgres::error::SqlState::CHARACTER_NOT_IN_REPERTOIRE
-                    | &tokio_postgres::error::SqlState::NUMERIC_VALUE_OUT_OF_RANGE
-                    | &tokio_postgres::error::SqlState::INVALID_TEXT_REPRESENTATION,
-                ) => Ok(None),
-                _ => Err(error),
-            },
-        }
-    }
-
     fn text() -> impl proptest::strategy::Strategy<Value = String> {
         let character = proptest::arbitrary::any::<char>()
             .prop_filter("a NUL is a case of its own", |character| *character != '\0');
@@ -632,13 +581,6 @@ mod tests {
             8 => proptest::collection::vec(character, 1..4).prop_map(String::from_iter),
             1 => proptest::strategy::Just(String::new()),
             1 => proptest::strategy::Just("a\0b".to_owned()),
-        ]
-    }
-
-    fn bytes() -> impl proptest::strategy::Strategy<Value = Vec<u8>> {
-        proptest::prop_oneof![
-            9 => proptest::collection::vec(proptest::arbitrary::any::<u8>(), 1..4),
-            1 => proptest::strategy::Just(Vec::new()),
         ]
     }
 
@@ -672,54 +614,11 @@ mod tests {
         ]
     }
 
-    fn tautology() -> impl proptest::strategy::Strategy<Value = bool> {
-        proptest::prop_oneof![
-            9 => proptest::strategy::Just(true),
-            1 => proptest::strategy::Just(false),
-        ]
-    }
-
     fn v7() -> impl proptest::strategy::Strategy<Value = uuid::Uuid> {
         proptest::arbitrary::any::<[u8; 16]>().prop_map(|mut bytes| {
             bytes[6] = (bytes[6] & 0x0f) | 0x70;
             bytes[8] = (bytes[8] & 0x3f) | 0x80;
             uuid::Uuid::from_bytes(bytes)
-        })
-    }
-
-    fn uuid() -> impl proptest::strategy::Strategy<Value = String> {
-        let v7 = (v7(), form()).prop_map(|(uuid, form)| form.format(uuid));
-        proptest::prop_oneof![
-            8 => v7,
-            1 => proptest::arbitrary::any::<u128>()
-                .prop_map(|bits| uuid::Uuid::from_u128(bits).to_string()),
-            1 => proptest::prop_oneof![
-                proptest::strategy::Just(String::new()),
-                proptest::strategy::Just("not a uuid".to_owned()),
-            ],
-        ]
-    }
-
-    fn note() -> impl proptest::strategy::Strategy<Value = Option<String>> {
-        proptest::prop_oneof![1 => proptest::strategy::Just(None), 3 => text().prop_map(Some)]
-    }
-
-    fn request() -> impl proptest::strategy::Strategy<Value = crate::proto::CreateSampleRequest> {
-        let first = (text(), bytes(), smallint(1), integer(1), bigint(1));
-        let second = (smallint(0), integer(0), bigint(0), tautology(), uuid(), text(), note());
-        (first, second).prop_map(|(first, second)| crate::proto::CreateSampleRequest {
-            non_empty_text: first.0,
-            non_empty_bytea: first.1,
-            positive_smallint: first.2,
-            positive_integer: first.3,
-            positive_bigint: first.4,
-            non_negative_smallint: second.0,
-            non_negative_integer: second.1,
-            non_negative_bigint: second.2,
-            tautology: second.3,
-            uuidv7: second.4,
-            secret: second.5,
-            note: second.6,
         })
     }
 
@@ -740,8 +639,44 @@ mod tests {
         let mut runner = proptest::test_runner::TestRunner::new(config);
         let (created, refused) = (std::cell::Cell::new(0_u32), std::cell::Cell::new(0_u32));
         let cases = std::cell::Cell::new(0_u32);
+        let bytes = proptest::prop_oneof![
+            9 => proptest::collection::vec(proptest::arbitrary::any::<u8>(), 1..4),
+            1 => proptest::strategy::Just(Vec::new()),
+        ];
+        let tautology = proptest::prop_oneof![
+            9 => proptest::strategy::Just(true),
+            1 => proptest::strategy::Just(false),
+        ];
+        let uuid = proptest::prop_oneof![
+            8 => (v7(), form()).prop_map(|(uuid, form)| form.format(uuid)),
+            1 => proptest::arbitrary::any::<u128>()
+                .prop_map(|bits| uuid::Uuid::from_u128(bits).to_string()),
+            1 => proptest::prop_oneof![
+                proptest::strategy::Just(String::new()),
+                proptest::strategy::Just("not a uuid".to_owned()),
+            ],
+        ];
+        let note =
+            proptest::prop_oneof![1 => proptest::strategy::Just(None), 3 => text().prop_map(Some)];
+        let first = (text(), bytes, smallint(1), integer(1), bigint(1));
+        let second = (smallint(0), integer(0), bigint(0), tautology, uuid, text(), note);
+        let requests =
+            (first, second).prop_map(|(first, second)| crate::proto::CreateSampleRequest {
+                non_empty_text: first.0,
+                non_empty_bytea: first.1,
+                positive_smallint: first.2,
+                positive_integer: first.3,
+                positive_bigint: first.4,
+                non_negative_smallint: second.0,
+                non_negative_integer: second.1,
+                non_negative_bigint: second.2,
+                tautology: second.3,
+                uuidv7: second.4,
+                secret: second.5,
+                note: second.6,
+            });
         runner
-            .run(&request(), |mut request| {
+            .run(&requests, |mut request| {
                 cases.set(cases.get() + 1);
                 if !request.secret.is_empty() {
                     request.secret = format!("{} #{}", request.secret, cases.get());
@@ -749,8 +684,39 @@ mod tests {
                 let fail = |error: &dyn std::error::Error| {
                     proptest::test_runner::TestCaseError::fail(error.to_string())
                 };
-                let expected = runtime.block_on(store_takes(&look, &request));
-                let expected = expected.map_err(|error| fail(&error))?;
+                let row = runtime.block_on(look.query_one(
+                    STORE_TAKES,
+                    &[
+                        &request.non_empty_text,
+                        &request.non_empty_bytea,
+                        &request.positive_smallint,
+                        &request.positive_integer,
+                        &request.positive_bigint,
+                        &request.non_negative_smallint,
+                        &request.non_negative_integer,
+                        &request.non_negative_bigint,
+                        &request.tautology,
+                        &request.uuidv7,
+                        &request.secret,
+                        &request.note,
+                    ],
+                ));
+                let expected = match row {
+                    Ok(row) => {
+                        let secret = row.try_get(13).map_err(|error| fail(&error))?;
+                        let note = row.try_get(14).map_err(|error| fail(&error))?;
+                        Some(sample(&row, secret, note).map_err(|error| fail(&error))?)
+                    },
+                    Err(error) => match error.code() {
+                        Some(
+                            &tokio_postgres::error::SqlState::CHECK_VIOLATION
+                            | &tokio_postgres::error::SqlState::CHARACTER_NOT_IN_REPERTOIRE
+                            | &tokio_postgres::error::SqlState::NUMERIC_VALUE_OUT_OF_RANGE
+                            | &tokio_postgres::error::SqlState::INVALID_TEXT_REPRESENTATION,
+                        ) => None,
+                        _ => return Err(fail(&error)),
+                    },
+                };
                 let before = runtime.block_on(stored(&look)).map_err(|error| fail(&error))?;
 
                 let response = runtime.block_on(client.clone().create_sample(request));
@@ -1011,22 +977,23 @@ mod tests {
         }
         created.sort_by(|left, right| left.public_id.cmp(&right.public_id));
 
-        let first = crate::proto::ListSamplesRequest { page_size: 2, after: None };
+        let first = crate::proto::ListSamplesRequest { page_size: Some(2), after: None };
         let first = client.list_samples(first).await.unwrap().into_inner();
         assert_eq!(first.samples, created[..2]);
         assert_eq!(first.next_after.as_ref(), Some(&created[1].public_id));
-        let second = crate::proto::ListSamplesRequest { page_size: 2, after: first.next_after };
+        let second =
+            crate::proto::ListSamplesRequest { page_size: Some(2), after: first.next_after };
         let second = client.list_samples(second).await.unwrap().into_inner();
         let last =
             crate::proto::ListSamplesResponse { samples: created[2..].to_vec(), next_after: None };
         assert_eq!(second, last);
 
-        for page_size in [0, 100] {
+        for page_size in [None, Some(100)] {
             let all = crate::proto::ListSamplesRequest { page_size, after: None };
             let all = client.list_samples(all).await.unwrap().into_inner();
             let expected =
                 crate::proto::ListSamplesResponse { samples: created.clone(), next_after: None };
-            assert_eq!(all, expected, "{page_size}");
+            assert_eq!(all, expected, "{page_size:?}");
         }
     }
 
@@ -1050,7 +1017,7 @@ mod tests {
                 code_and_message(
                     client
                         .list_samples(crate::proto::ListSamplesRequest {
-                            page_size: 101,
+                            page_size: Some(101),
                             after: None,
                         })
                         .await,
@@ -1061,7 +1028,18 @@ mod tests {
                 code_and_message(
                     client
                         .list_samples(crate::proto::ListSamplesRequest {
-                            page_size: 1,
+                            page_size: Some(0),
+                            after: None,
+                        })
+                        .await,
+                ),
+                "page_size is zero",
+            ),
+            (
+                code_and_message(
+                    client
+                        .list_samples(crate::proto::ListSamplesRequest {
+                            page_size: Some(1),
                             after: Some(v4.to_owned()),
                         })
                         .await,
@@ -1082,31 +1060,6 @@ mod tests {
     enum Refusal {
         NoUuid,
         NotV7,
-    }
-
-    impl Refusal {
-        const fn message(self) -> &'static str {
-            match self {
-                Self::NoUuid => "public_id is not a uuid",
-                Self::NotV7 => "public_id is not a version 7 uuid",
-            }
-        }
-    }
-
-    async fn store_reads(
-        client: &tokio_postgres::Client,
-        text: &str,
-    ) -> Result<Result<String, Refusal>, tokio_postgres::Error> {
-        match client.query_one("SELECT $1::text::uuid::uuidv7::text", &[&text]).await {
-            Ok(row) => Ok(Ok(row.try_get(0)?)),
-            Err(error) => match error.code() {
-                Some(&tokio_postgres::error::SqlState::INVALID_TEXT_REPRESENTATION) => {
-                    Ok(Err(Refusal::NoUuid))
-                },
-                Some(&tokio_postgres::error::SqlState::CHECK_VIOLATION) => Ok(Err(Refusal::NotV7)),
-                _ => Err(error),
-            },
-        }
     }
 
     #[derive(Debug, Clone, Copy)]
@@ -1144,20 +1097,6 @@ mod tests {
         NoUuid(&'static str),
     }
 
-    fn sent() -> impl proptest::strategy::Strategy<Value = Sent> {
-        proptest::prop_oneof![
-            4 => (0..SAMPLES, form()).prop_map(|(sample, form)| Sent::Created(sample, form)),
-            2 => (v7(), form()).prop_map(|(uuid, form)| Sent::Any(uuid, form)),
-            2 => (proptest::arbitrary::any::<u128>(), form())
-                .prop_map(|(bits, form)| Sent::Any(uuid::Uuid::from_u128(bits), form)),
-            1 => proptest::prop_oneof![
-                proptest::strategy::Just(Sent::NoUuid("")),
-                proptest::strategy::Just(Sent::NoUuid("nope")),
-                proptest::strategy::Just(Sent::NoUuid("0190a1b2-c3d4-7e5f-8a6b-7c8d9e0f1a2")),
-            ],
-        ]
-    }
-
     #[test]
     fn get_sample_finds_a_public_id_in_each_form_exactly_where_postgres_does() {
         let runtime = tokio::runtime::Runtime::new().unwrap();
@@ -1182,8 +1121,19 @@ mod tests {
         let (matched, unmatched) = (std::cell::Cell::new(0_u32), std::cell::Cell::new(0_u32));
         let (no_uuid, not_v7) = (std::cell::Cell::new(0_u32), std::cell::Cell::new(0_u32));
         let count = |kind: &std::cell::Cell<u32>| kind.set(kind.get() + 1);
+        let sent = proptest::prop_oneof![
+            4 => (0..SAMPLES, form()).prop_map(|(sample, form)| Sent::Created(sample, form)),
+            2 => (v7(), form()).prop_map(|(uuid, form)| Sent::Any(uuid, form)),
+            2 => (proptest::arbitrary::any::<u128>(), form())
+                .prop_map(|(bits, form)| Sent::Any(uuid::Uuid::from_u128(bits), form)),
+            1 => proptest::prop_oneof![
+                proptest::strategy::Just(Sent::NoUuid("")),
+                proptest::strategy::Just(Sent::NoUuid("nope")),
+                proptest::strategy::Just(Sent::NoUuid("0190a1b2-c3d4-7e5f-8a6b-7c8d9e0f1a2")),
+            ],
+        ];
         runner
-            .run(&sent(), |sent| {
+            .run(&sent, |sent| {
                 let text = match &sent {
                     Sent::Created(sample, form) => {
                         form.format(uuid::Uuid::try_parse(&created[*sample].public_id).unwrap())
@@ -1191,10 +1141,22 @@ mod tests {
                     Sent::Any(uuid, form) => form.format(*uuid),
                     Sent::NoUuid(text) => (*text).to_owned(),
                 };
-                let read = runtime.block_on(store_reads(&look, &text));
-                let read = read.map_err(|error| {
+                let fail = |error: &tokio_postgres::Error| {
                     proptest::test_runner::TestCaseError::fail(error.to_string())
-                })?;
+                };
+                let select = "SELECT $1::text::uuid::uuidv7::text";
+                let read = match runtime.block_on(look.query_one(select, &[&text])) {
+                    Ok(row) => Ok(row.try_get::<_, String>(0).map_err(|error| fail(&error))?),
+                    Err(error) => match error.code() {
+                        Some(&tokio_postgres::error::SqlState::INVALID_TEXT_REPRESENTATION) => {
+                            Err(Refusal::NoUuid)
+                        },
+                        Some(&tokio_postgres::error::SqlState::CHECK_VIOLATION) => {
+                            Err(Refusal::NotV7)
+                        },
+                        _ => return Err(fail(&error)),
+                    },
+                };
                 let found = runtime.block_on(client.clone().get_sample(get(&text)));
 
                 match (read, found) {
@@ -1227,7 +1189,11 @@ mod tests {
                             "{:?}",
                             status
                         );
-                        proptest::prop_assert_eq!(status.message(), refusal.message());
+                        let message = match refusal {
+                            Refusal::NoUuid => "public_id is not a uuid",
+                            Refusal::NotV7 => "public_id is not a version 7 uuid",
+                        };
+                        proptest::prop_assert_eq!(status.message(), message);
                         count(match refusal {
                             Refusal::NoUuid => &no_uuid,
                             Refusal::NotV7 => &not_v7,

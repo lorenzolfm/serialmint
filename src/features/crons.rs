@@ -50,15 +50,47 @@ pub struct Listed {
     pub switch: database::queries::crons::Switch,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ListOutcome<L = Vec<Listed>> {
+    Listed(L),
+    NoSession,
+    MustChangePassword,
+    Forbidden,
+}
+
 pub async fn list(
     database: &database::Database,
+    token: &crate::features::admin_sessions::Token,
     schedule: &crate::cron::Schedule,
-) -> Result<Vec<Listed>, database::Error> {
+) -> Result<ListOutcome, database::Error> {
     let crons = schedule.crons();
     let keys = schedule.keys().clone();
-    let read = database
-        .read(async move |connection| database::queries::crons::switches(connection, &keys).await);
-    let switches = read.await?;
+    let digest = token.digest();
+    let read = database.write(async move |connection| {
+        let Some((_, admin)) =
+            crate::features::admin_sessions::authenticated(connection, &digest).await?
+        else {
+            return Ok(ListOutcome::NoSession);
+        };
+        let permission = crate::features::admin_permissions::Permission::LIST_CRONS;
+        match crate::features::admin_permissions::checked(connection, &admin, permission).await? {
+            crate::features::admin_permissions::Checked::Permitted => {},
+            crate::features::admin_permissions::Checked::Forbidden => {
+                return Ok(ListOutcome::Forbidden);
+            },
+            crate::features::admin_permissions::Checked::MustChangePassword => {
+                return Ok(ListOutcome::MustChangePassword);
+            },
+        }
+        let switches = database::queries::crons::switches(connection, &keys).await?;
+        Ok(ListOutcome::Listed(switches))
+    });
+    let switches = match read.await? {
+        ListOutcome::Listed(switches) => switches,
+        ListOutcome::NoSession => return Ok(ListOutcome::NoSession),
+        ListOutcome::MustChangePassword => return Ok(ListOutcome::MustChangePassword),
+        ListOutcome::Forbidden => return Ok(ListOutcome::Forbidden),
+    };
     assert_eq!(switches.len(), crons.len(), "a switch for each cron");
     let listed = crons
         .iter()
@@ -70,7 +102,7 @@ pub async fn list(
             switch,
         })
         .collect();
-    Ok(listed)
+    Ok(ListOutcome::Listed(listed))
 }
 
 #[cfg(test)]
@@ -112,6 +144,16 @@ mod tests {
         root: &crate::features::admin_permissions::tests::Signed,
         email: &str,
     ) -> crate::features::admin_permissions::tests::Signed {
+        let permission = crate::features::admin_permissions::Permission::SET_CRON_ENABLED;
+        holder_of(setup, root, email, permission).await
+    }
+
+    async fn holder_of(
+        setup: &crate::features::admin_sessions::tests::Setup,
+        root: &crate::features::admin_permissions::tests::Signed,
+        email: &str,
+        permission: crate::features::admin_permissions::Permission,
+    ) -> crate::features::admin_permissions::tests::Signed {
         let holder = crate::features::admin_permissions::tests::other(setup, email).await;
         let (root, to) = (root.public_id, holder.public_id);
         let granted = setup.database.write(async move |connection| {
@@ -129,7 +171,7 @@ mod tests {
             let address = crate::features::admin_sessions::tests::client_address();
             database::queries::admin_user_auth_attempts::record(connection, root, attempt, address)
                 .await?;
-            let method = database::queries::crons::SET_CRON_ENABLED;
+            let method = permission.method();
             database::queries::admin_user_permissions::grant(connection, to, method, root, None)
                 .await
         });
@@ -264,6 +306,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_list_without_a_session_a_changed_password_or_the_grant_is_refused() {
+        let setup = crate::features::admin_sessions::tests::setup().await;
+        let root = crate::features::admin_permissions::tests::first(&setup).await;
+        let schedule = schedule(CRONS);
+        let switcher = holder(&setup, &root, OTHER).await;
+        let permission = crate::features::admin_permissions::Permission::LIST_CRONS;
+        let signed_out = holder_of(&setup, &root, THIRD, permission).await;
+        let out = crate::features::admin_sessions::sign_out(&setup.database, &signed_out.token);
+        assert!(out.await.unwrap());
+        let issued = crate::features::admin_permissions::tests::issued(&setup, FOURTH).await;
+        assert!(issued.signed_in.password_must_change);
+
+        let mut outcomes = Vec::new();
+        for by in [&switcher.token, &signed_out.token, &issued.signed_in.token] {
+            outcomes
+                .push(crate::features::crons::list(&setup.database, by, &schedule).await.unwrap());
+        }
+
+        let refused = [
+            crate::features::crons::ListOutcome::Forbidden,
+            crate::features::crons::ListOutcome::NoSession,
+            crate::features::crons::ListOutcome::MustChangePassword,
+        ];
+        assert_eq!(outcomes, refused);
+    }
+
+    #[tokio::test]
     async fn a_list_holds_each_scheduled_cron_in_order_and_none_the_schedule_dropped() {
         let setup = crate::features::admin_sessions::tests::setup().await;
         let root = crate::features::admin_permissions::tests::first(&setup).await;
@@ -279,10 +348,14 @@ mod tests {
             switch(&setup.database, &both, &other.token, "prune-cron-runs", false).await;
         assert_eq!([on, prune_on, prune_off], [crate::features::crons::SetOutcome::Set; 3]);
         let off_at = now(&setup);
+        let permission = crate::features::admin_permissions::Permission::LIST_CRONS;
+        let reader = holder_of(&setup, &root, FOURTH, permission).await;
 
-        let listed = crate::features::crons::list(&setup.database, &both).await.unwrap();
+        let listed = crate::features::crons::list(&setup.database, &reader.token, &both);
+        let listed = listed.await.unwrap();
         let fewer = schedule(&CRONS[1..]);
-        let dropped = crate::features::crons::list(&setup.database, &fewer).await.unwrap();
+        let dropped = crate::features::crons::list(&setup.database, &reader.token, &fewer);
+        let dropped = dropped.await.unwrap();
 
         let changed = |enabled, at, by: &crate::features::admin_permissions::tests::Signed| {
             database::queries::crons::Switch::Changed(database::queries::crons::Change {
@@ -309,8 +382,11 @@ mod tests {
             timeout: database::queries::cron_runs::Timeout::new(std::time::Duration::from_secs(5)),
             switch: database::queries::crons::Switch::NeverChanged,
         };
-        assert_eq!(listed, [prune, a_cron, another]);
-        assert_eq!(dropped, [prune, another]);
+        assert_eq!(
+            listed,
+            crate::features::crons::ListOutcome::Listed(vec![prune, a_cron, another])
+        );
+        assert_eq!(dropped, crate::features::crons::ListOutcome::Listed(vec![prune, another]));
     }
 
     #[tokio::test]

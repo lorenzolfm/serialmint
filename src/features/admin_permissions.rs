@@ -89,7 +89,20 @@ impl Permission {
             None => panic!("RevokePermission is a permissioned RPC"),
         };
 
+    pub const LIST: Self =
+        match database::queries::admin_user_permissions::PermissionMethod::named("ListPermissions")
+        {
+            Some(method) => Self(method),
+            None => panic!("ListPermissions is a permissioned RPC"),
+        };
+
     pub const SET_CRON_ENABLED: Self = Self(database::queries::crons::SET_CRON_ENABLED);
+
+    pub const LIST_CRONS: Self =
+        match database::queries::admin_user_permissions::PermissionMethod::named("ListCrons") {
+            Some(method) => Self(method),
+            None => panic!("ListCrons is a permissioned RPC"),
+        };
 
     #[must_use]
     pub const fn from_rpc(rpc: Rpc) -> Option<Self> {
@@ -423,7 +436,6 @@ pub struct Listed {
     pub permission: Permission,
     pub granted_at: time::OffsetDateTime,
     pub granter: database::queries::admin_user_permissions::Granter<database::types::Uuidv7>,
-    pub expires_at: Option<time::OffsetDateTime>,
     pub revocation:
         Option<database::queries::admin_user_permissions::Revocation<database::types::Uuidv7>>,
 }
@@ -437,15 +449,30 @@ pub struct Page {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ListOutcome {
     Listed(Page),
+    NoSession,
+    MustChangePassword,
+    Forbidden,
     NoAdmin,
 }
 
 pub async fn list(
     database: &database::Database,
+    token: &crate::features::admin_sessions::Token,
     admin: database::types::Uuidv7,
     after: Option<i64>,
 ) -> Result<ListOutcome, database::Error> {
-    let listed = database.read(async move |connection| {
+    let digest = token.digest();
+    let listed = database.write(async move |connection| {
+        let Some((_, reader)) =
+            crate::features::admin_sessions::authenticated(connection, &digest).await?
+        else {
+            return Ok(ListOutcome::NoSession);
+        };
+        match checked(connection, &reader, Permission::LIST).await? {
+            Checked::Permitted => {},
+            Checked::Forbidden => return Ok(ListOutcome::Forbidden),
+            Checked::MustChangePassword => return Ok(ListOutcome::MustChangePassword),
+        }
         let found = database::queries::admin_users::find_by_public_id(connection, admin).await?;
         let Some(holder) = found else {
             return Ok(ListOutcome::NoAdmin);
@@ -461,7 +488,9 @@ pub async fn list(
             .flat_map(|grant| {
                 let granter = match grant.granter {
                     database::queries::admin_user_permissions::Granter::AtCreation => None,
-                    database::queries::admin_user_permissions::Granter::Admin(id) => Some(id),
+                    database::queries::admin_user_permissions::Granter::Admin { by, .. } => {
+                        Some(by)
+                    },
                 };
                 [granter, grant.revocation.map(|revocation| revocation.by)]
             })
@@ -487,15 +516,15 @@ pub async fn list(
                     method,
                     granted_at,
                     granter,
-                    expires_at,
                     revocation,
                 } = grant;
                 let granter = match granter {
                     database::queries::admin_user_permissions::Granter::AtCreation => {
                         database::queries::admin_user_permissions::Granter::AtCreation
                     },
-                    database::queries::admin_user_permissions::Granter::Admin(id) => {
-                        database::queries::admin_user_permissions::Granter::Admin(public_id(id))
+                    database::queries::admin_user_permissions::Granter::Admin { by, expiry } => {
+                        let by = public_id(by);
+                        database::queries::admin_user_permissions::Granter::Admin { by, expiry }
                     },
                 };
                 let revocation = revocation.map(|revocation| {
@@ -505,7 +534,7 @@ pub async fn list(
                     }
                 });
                 let permission = Permission(method);
-                Listed { permission, granted_at, granter, expires_at, revocation }
+                Listed { permission, granted_at, granter, revocation }
             })
             .collect();
         Ok(ListOutcome::Listed(Page { grants, next_after }))
@@ -518,6 +547,8 @@ pub(crate) mod tests {
     const OTHER: &str = "other@example.com";
 
     const THIRD: &str = "third@example.com";
+
+    const READER: &str = "reader@example.com";
 
     fn rpc(name: &str) -> crate::features::admin_permissions::Rpc {
         crate::features::admin_permissions::Rpc::named(name).unwrap()
@@ -1289,11 +1320,14 @@ pub(crate) mod tests {
         assert_eq!(granted, crate::features::admin_permissions::GrantOutcome::Granted);
         let for_revoking = grant(&setup, &other, first.public_id, "RevokePermission", NEVER).await;
         assert_eq!(for_revoking, crate::features::admin_permissions::GrantOutcome::Granted);
+        let for_listing = grant(&setup, &first, other.public_id, "ListPermissions", NEVER).await;
+        assert_eq!(for_listing, crate::features::admin_permissions::GrantOutcome::Granted);
         let unknown = unknown();
         let new = crate::features::admin_sessions::tests::NEW;
 
         let revoked = revoke_with(&setup, &first, new, unknown, "GrantPermission").await;
-        let listed = crate::features::admin_permissions::list(&setup.database, unknown, None);
+        let listed =
+            crate::features::admin_permissions::list(&setup.database, &other.token, unknown, None);
 
         assert_eq!(revoked, crate::features::admin_permissions::RevokeOutcome::NoAdmin);
         assert_eq!(listed.await.unwrap(), crate::features::admin_permissions::ListOutcome::NoAdmin);
@@ -1316,6 +1350,38 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn a_list_without_a_session_a_changed_password_or_the_grant_is_refused() {
+        let setup = crate::features::admin_sessions::tests::setup().await;
+        let first = first(&setup).await;
+        let signed_out = other(&setup, OTHER).await;
+        let to = signed_out.public_id;
+        let for_listing = grant(&setup, &first, to, "ListPermissions", NEVER).await;
+        assert_eq!(for_listing, crate::features::admin_permissions::GrantOutcome::Granted);
+        let out = crate::features::admin_sessions::sign_out(&setup.database, &signed_out.token);
+        assert!(out.await.unwrap());
+        let issued = issued(&setup, THIRD).await;
+        assert!(issued.signed_in.password_must_change);
+
+        let mut outcomes = Vec::new();
+        for by in [&first.token, &signed_out.token, &issued.signed_in.token] {
+            let listed = crate::features::admin_permissions::list(
+                &setup.database,
+                by,
+                first.public_id,
+                None,
+            );
+            outcomes.push(listed.await.unwrap());
+        }
+
+        let refused = [
+            crate::features::admin_permissions::ListOutcome::Forbidden,
+            crate::features::admin_permissions::ListOutcome::NoSession,
+            crate::features::admin_permissions::ListOutcome::MustChangePassword,
+        ];
+        assert_eq!(outcomes, refused);
+    }
+
+    #[tokio::test]
     async fn a_list_names_who_granted_and_revoked_each_grant_a_page_at_a_time() {
         let setup = crate::features::admin_sessions::tests::setup().await;
         let first = first(&setup).await;
@@ -1327,6 +1393,9 @@ pub(crate) mod tests {
         let new = crate::features::admin_sessions::tests::NEW;
         let revoked = revoke_with(&setup, &first, new, other.public_id, "GrantPermission").await;
         assert_eq!(revoked, crate::features::admin_permissions::RevokeOutcome::Revoked);
+        let reader = crate::features::admin_permissions::tests::other(&setup, READER).await;
+        let for_listing = grant(&setup, &first, reader.public_id, "ListPermissions", NEVER).await;
+        assert_eq!(for_listing, crate::features::admin_permissions::GrantOutcome::Granted);
         let granted_and_revoked = "DO $$
             BEGIN
               INSERT INTO admin_user_auth_attempts
@@ -1344,8 +1413,9 @@ pub(crate) mod tests {
             $$";
         setup.client.batch_execute(granted_and_revoked).await.unwrap();
 
+        let token = &reader.token;
         let listed =
-            crate::features::admin_permissions::list(&setup.database, other.public_id, None);
+            crate::features::admin_permissions::list(&setup.database, token, other.public_id, None);
         let crate::features::admin_permissions::ListOutcome::Listed(page) = listed.await.unwrap()
         else {
             panic!("no admin");
@@ -1357,13 +1427,15 @@ pub(crate) mod tests {
             permission: listed,
             granted_at,
             granter,
-            expires_at,
             revocation,
         } = &page.grants[0];
         assert_eq!(*listed, crate::features::admin_permissions::Permission::GRANT);
         assert_eq!(
-            (*granter, *expires_at),
-            (database::queries::admin_user_permissions::Granter::Admin(first.public_id), None)
+            *granter,
+            database::queries::admin_user_permissions::Granter::Admin {
+                by: first.public_id,
+                expiry: NEVER
+            }
         );
         let Some(revocation) = revocation else {
             panic!("the first grant is revoked");
@@ -1371,8 +1443,12 @@ pub(crate) mod tests {
         assert_eq!(revocation.by, first.public_id);
         assert!(revocation.at >= *granted_at);
         let after = page.next_after;
-        let rest =
-            crate::features::admin_permissions::list(&setup.database, other.public_id, after);
+        let rest = crate::features::admin_permissions::list(
+            &setup.database,
+            token,
+            other.public_id,
+            after,
+        );
         let crate::features::admin_permissions::ListOutcome::Listed(rest) = rest.await.unwrap()
         else {
             panic!("no admin");
@@ -1381,7 +1457,7 @@ pub(crate) mod tests {
         assert_eq!(rest.grants.len(), 1);
         assert!(rest.grants.iter().all(|grant| grant.permission == permission("ListPermissions")));
         let first_listed =
-            crate::features::admin_permissions::list(&setup.database, first.public_id, None);
+            crate::features::admin_permissions::list(&setup.database, token, first.public_id, None);
         let crate::features::admin_permissions::ListOutcome::Listed(first_page) =
             first_listed.await.unwrap()
         else {
@@ -1392,7 +1468,10 @@ pub(crate) mod tests {
             by,
             [
                 database::queries::admin_user_permissions::Granter::AtCreation,
-                database::queries::admin_user_permissions::Granter::Admin(other.public_id),
+                database::queries::admin_user_permissions::Granter::Admin {
+                    by: other.public_id,
+                    expiry: NEVER
+                },
             ]
         );
         assert_eq!(first_page.next_after, None);

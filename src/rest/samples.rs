@@ -64,8 +64,34 @@ async fn create(
     (axum::http::StatusCode, [(axum::http::header::HeaderName, String); 1], axum::Json<SampleBody>),
     crate::rest::Refusal,
 > {
-    let axum::Json(body) = body?;
-    let (sample, secret, note) = parse_body(body)?;
+    let axum::Json(CreateBody {
+        non_empty_text,
+        non_empty_bytea,
+        positive_smallint,
+        positive_integer,
+        positive_bigint,
+        non_negative_smallint,
+        non_negative_integer,
+        non_negative_bigint,
+        tautology,
+        uuidv7,
+        secret,
+        note,
+    }) = body?;
+    let sample = database::queries::samples::NewSample {
+        non_empty_text: crate::parse::parse!(non_empty_text)?,
+        non_empty_bytea: crate::parse::parse!(non_empty_bytea)?,
+        positive_smallint: crate::parse::parse!(positive_smallint)?,
+        positive_integer: crate::parse::parse!(positive_integer)?,
+        positive_bigint: crate::parse::parse!(positive_bigint)?,
+        non_negative_smallint: crate::parse::parse!(non_negative_smallint)?,
+        non_negative_integer: crate::parse::parse!(non_negative_integer)?,
+        non_negative_bigint: crate::parse::parse!(non_negative_bigint)?,
+        tautology: crate::parse::parse!(tautology)?,
+        uuidv7: crate::parse::parse!(uuidv7)?,
+    };
+    let secret = crate::parse::parse!(secret)?;
+    let note = crate::parse::parse!(note)?;
 
     let (cipher, indexes) = (state.cipher.as_ref(), state.indexes.as_ref());
     match scaffold::features::samples::create(
@@ -79,12 +105,11 @@ async fn create(
     .await
     {
         Ok(scaffold::features::samples::CreateOutcome::Created(sample)) => {
-            assert!(sample.archived_at.is_none());
             let location = format!("/samples/{}", uuid_text(sample.public_id));
             Ok((
                 axum::http::StatusCode::CREATED,
                 [(axum::http::header::LOCATION, location)],
-                axum::Json(sample_body(sample)?),
+                axum::Json(sample_body(sample.into())?),
             ))
         },
         Ok(scaffold::features::samples::CreateOutcome::SecretTaken) => {
@@ -132,7 +157,11 @@ async fn list(
     match scaffold::features::samples::list(&state.database, cipher, indexes, after, page_size)
         .await
     {
-        Ok(page) => Ok(axum::Json(page_body(page)?)),
+        Ok(page) => {
+            let next_after = page.more_after().map(|last| uuid_text(last.public_id));
+            let samples = page.into_rows().into_iter().map(sample_body);
+            Ok(axum::Json(PageBody { samples: samples.collect::<Result<_, _>>()?, next_after }))
+        },
         Err(error) => Err(failure_refusal(&error)),
     }
 }
@@ -147,8 +176,7 @@ async fn archive(
     let (cipher, indexes) = (state.cipher.as_ref(), state.indexes.as_ref());
     match scaffold::features::samples::archive(&state.database, cipher, indexes, public_id).await {
         Ok(scaffold::features::samples::ArchiveOutcome::Archived(sample)) => {
-            assert!(sample.archived_at.is_some());
-            Ok(axum::Json(sample_body(sample)?))
+            Ok(axum::Json(sample_body(sample.into())?))
         },
         Ok(scaffold::features::samples::ArchiveOutcome::NotFound) => {
             Err(crate::failure::SampleRefusal::NotFound.into())
@@ -158,43 +186,6 @@ async fn archive(
         },
         Err(error) => Err(failure_refusal(&error)),
     }
-}
-
-type Parsed = (
-    database::queries::samples::NewSample,
-    database::types::NonEmptyText,
-    Option<database::types::NonEmptyText>,
-);
-
-fn parse_body(body: CreateBody) -> Result<Parsed, crate::rest::Refusal> {
-    let CreateBody {
-        non_empty_text,
-        non_empty_bytea,
-        positive_smallint,
-        positive_integer,
-        positive_bigint,
-        non_negative_smallint,
-        non_negative_integer,
-        non_negative_bigint,
-        tautology,
-        uuidv7,
-        secret,
-        note,
-    } = body;
-
-    let sample = database::queries::samples::NewSample {
-        non_empty_text: crate::parse::parse!(non_empty_text)?,
-        non_empty_bytea: crate::parse::parse!(non_empty_bytea)?,
-        positive_smallint: crate::parse::parse!(positive_smallint)?,
-        positive_integer: crate::parse::parse!(positive_integer)?,
-        positive_bigint: crate::parse::parse!(positive_bigint)?,
-        non_negative_smallint: crate::parse::parse!(non_negative_smallint)?,
-        non_negative_integer: crate::parse::parse!(non_negative_integer)?,
-        non_negative_bigint: crate::parse::parse!(non_negative_bigint)?,
-        tautology: crate::parse::parse!(tautology)?,
-        uuidv7: crate::parse::parse!(uuidv7)?,
-    };
-    Ok((sample, crate::parse::parse!(secret)?, crate::parse::parse!(note)?))
 }
 
 #[derive(serde::Serialize)]
@@ -284,16 +275,6 @@ fn sample_body(
         archived_at: archived_at.map(timestamp).transpose()?,
         secret: secret.into_string(),
         note: note.map(database::types::NonEmptyText::into_string),
-    })
-}
-
-fn page_body(
-    page: database::Page<scaffold::features::samples::Sample>,
-) -> Result<PageBody, crate::rest::Refusal> {
-    let next_after = page.more_after().map(|last| uuid_text(last.public_id));
-    Ok(PageBody {
-        samples: page.into_rows().into_iter().map(sample_body).collect::<Result<_, _>>()?,
-        next_after,
     })
 }
 
@@ -786,6 +767,8 @@ mod tests {
     async fn gives_each_time_in_utc_as_rfc_3339() {
         let served = crate::testing::Served::start().await.unwrap();
         let look = served.look().await.unwrap();
+        let unordered = "ALTER TABLE samples DROP CONSTRAINT samples_archived_after_created";
+        look.batch_execute(unordered).await.unwrap();
         let cases = [
             ("2026-11-08 10:02:56.123456-03", Some("2026-11-08T13:02:56.123456Z")),
             ("2026-11-08 13:02:56.1+00", Some("2026-11-08T13:02:56.1Z")),

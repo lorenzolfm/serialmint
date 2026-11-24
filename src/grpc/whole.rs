@@ -13,11 +13,6 @@ impl Unset {
     pub(crate) fn new(path: &str, said: &'static str) -> Self {
         Self { path: path.to_owned(), said }
     }
-
-    pub(crate) fn status(&self) -> tonic::Status {
-        let Self { path, said } = self;
-        tonic::Status::invalid_argument(format!("{path}: {said}"))
-    }
 }
 
 pub(crate) fn required<T>(value: Option<T>, field: &str) -> Result<T, Unset> {
@@ -32,7 +27,9 @@ pub(crate) fn request<Q: Whole>(
     request: tonic::Request<Q>,
 ) -> Result<tonic::Request<Q::Whole>, tonic::Status> {
     let (metadata, extensions, message) = request.into_parts();
-    let message = message.whole().map_err(|unset| unset.status())?;
+    let message = message.whole().map_err(|Unset { path, said }| {
+        tonic::Status::invalid_argument(format!("{path}: {said}"))
+    })?;
     Ok(tonic::Request::from_parts(metadata, extensions, message))
 }
 

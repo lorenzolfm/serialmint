@@ -58,7 +58,8 @@ CREATE TABLE samples (
   CONSTRAINT samples_public_id_of_created_at CHECK (
     created_at >= uuid_extract_timestamp(public_id)
     AND created_at < uuid_extract_timestamp(public_id) + INTERVAL '1 millisecond'
-  )
+  ),
+  CONSTRAINT samples_archived_after_created CHECK (archived_at >= created_at)
 );
 
 CREATE FUNCTION samples_archive_once() RETURNS TRIGGER LANGUAGE plpgsql AS $$

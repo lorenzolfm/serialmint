@@ -265,7 +265,7 @@ pub async fn held_by_an_active_admin(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Granter<Admin> {
     AtCreation,
-    Admin(Admin),
+    Admin { by: Admin, expiry: Expiry },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -280,7 +280,6 @@ pub struct Grant {
     pub method: PermissionMethod,
     pub granted_at: time::OffsetDateTime,
     pub granter: Granter<crate::types::AdminUserId>,
-    pub expires_at: Option<time::OffsetDateTime>,
     pub revocation: Option<Revocation<crate::types::AdminUserId>>,
 }
 
@@ -320,7 +319,14 @@ pub async fn list_granted_to(
             revoked_at,
             revoked_by_admin_user_id,
         } = row;
-        let granter = granted_by_admin_user_id.map_or(Granter::AtCreation, Granter::Admin);
+        let granter = match (granted_by_admin_user_id, expires_at) {
+            (None, None) => Granter::AtCreation,
+            (Some(by), None) => Granter::Admin { by, expiry: Expiry::Never },
+            (Some(by), Some(at)) => Granter::Admin { by, expiry: Expiry::At(at) },
+            (None, Some(at)) => {
+                unreachable!("{}: made with its admin, and expiring at {at}", *id)
+            },
+        };
         let revocation = match (revoked_at, revoked_by_admin_user_id) {
             (None, None) => None,
             (Some(at), Some(by)) => Some(Revocation { at, by }),
@@ -328,7 +334,7 @@ pub async fn list_granted_to(
                 unreachable!("{}: revoked at {at:?} by {by:?}, one without the other", *id)
             },
         };
-        Grant { id, method, granted_at, granter, expires_at, revocation }
+        Grant { id, method, granted_at, granter, revocation }
     });
     for pair in page.rows().windows(2) {
         assert!(*pair[0].id < *pair[1].id, "{} {}", *pair[0].id, *pair[1].id);

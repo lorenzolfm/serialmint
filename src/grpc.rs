@@ -1,10 +1,11 @@
 pub(crate) mod admin;
-mod ping;
 mod samples;
 mod whole;
 
 use prost::Message as _;
 use tonic::codegen::tokio_stream::StreamExt as _;
+
+const WATCH_STOPPING: &str = "the server is stopping: open the watch again";
 
 struct Scaffold;
 
@@ -14,7 +15,9 @@ impl crate::grpc::whole::public::ScaffoldService for Scaffold {
         &self,
         _: tonic::Request<crate::grpc::whole::public::PingRequest>,
     ) -> Result<tonic::Response<crate::proto::PingResponse>, tonic::Status> {
-        Ok(tonic::Response::new(ping::ping()))
+        Ok(tonic::Response::new(crate::proto::PingResponse {
+            message: scaffold::features::ping::ping().to_owned(),
+        }))
     }
 }
 
@@ -33,32 +36,6 @@ fn database_status(error: &database::Error) -> tonic::Status {
         crate::failure::DatabaseFailure::Conflicted => tonic::Status::aborted(message),
         crate::failure::DatabaseFailure::CommitUnknown => tonic::Status::unknown(message),
         crate::failure::DatabaseFailure::Internal => tonic::Status::internal(message),
-    }
-}
-
-fn refused_status(refused: scaffold::watch::Refused) -> tonic::Status {
-    match refused {
-        scaffold::watch::Refused::Full => {
-            tonic::Status::resource_exhausted("the server holds as many watches as it can")
-        },
-        scaffold::watch::Refused::Stopping => {
-            tonic::Status::unavailable("the server is stopping: open the watch again")
-        },
-    }
-}
-
-fn end_status(end: scaffold::watch::End) -> Option<tonic::Status> {
-    match end {
-        scaffold::watch::End::Last => None,
-        scaffold::watch::End::Idle => Some(tonic::Status::unavailable(
-            "the watch went too long without a change: open it again",
-        )),
-        scaffold::watch::End::Stopped => {
-            Some(tonic::Status::unavailable("the server is stopping: open the watch again"))
-        },
-        scaffold::watch::End::Gone => {
-            Some(tonic::Status::not_found("what the watch watched is gone"))
-        },
     }
 }
 
@@ -117,7 +94,19 @@ impl<W: scaffold::watch::Watch, M: Send + 'static> tonic::codegen::tokio_stream:
             },
             Err(end) => {
                 this.next = None;
-                std::task::Poll::Ready(end_status(end).map(Err))
+                let status = match end {
+                    scaffold::watch::End::Last => None,
+                    scaffold::watch::End::Idle => Some(tonic::Status::unavailable(
+                        "the watch went too long without a change: open it again",
+                    )),
+                    scaffold::watch::End::Stopped => {
+                        Some(tonic::Status::unavailable(WATCH_STOPPING))
+                    },
+                    scaffold::watch::End::Gone => {
+                        Some(tonic::Status::not_found("what the watch watched is gone"))
+                    },
+                };
+                std::task::Poll::Ready(status.map(Err))
             },
         }
     }
@@ -151,42 +140,6 @@ fn services(descriptors: &'static [u8]) -> Vec<(String, prost_types::ServiceDesc
     services
 }
 
-struct Health {
-    reporter: tonic_health::server::HealthReporter,
-    services: Vec<String>,
-}
-
-impl Health {
-    async fn serving(
-        descriptors: &'static [u8],
-    ) -> (Self, tonic_health::pb::health_server::HealthServer<tonic_health::server::HealthService>)
-    {
-        let services: Vec<_> = services(descriptors).into_iter().map(|(name, _)| name).collect();
-        assert!(!services.is_empty(), "the protos define this project's services");
-        let reporter = tonic_health::server::HealthReporter::new();
-        for name in &services {
-            reporter.set_service_status(name, tonic_health::ServingStatus::Serving).await;
-        }
-        let service = tonic_health::pb::health_server::HealthServer::new(
-            tonic_health::server::HealthService::from_health_reporter(reporter.clone()),
-        );
-        (Self { reporter, services }, service)
-    }
-
-    async fn not_serving(&self) {
-        for name in names(&self.services) {
-            self.reporter.set_service_status(name, tonic_health::ServingStatus::NotServing).await;
-        }
-    }
-
-    async fn end(self) {
-        let Self { mut reporter, services } = self;
-        for name in names(&services) {
-            reporter.clear_service_status(name).await;
-        }
-    }
-}
-
 fn names(services: &[String]) -> impl Iterator<Item = &str> {
     [""].into_iter().chain(services.iter().map(String::as_str))
 }
@@ -209,12 +162,24 @@ pub(crate) async fn serve_routes(
     shutdown: impl Future<Output = ()>,
 ) -> Result<(), stop::Error> {
     let reflected = [descriptors, tonic_health::pb::FILE_DESCRIPTOR_SET];
-    let (health, health_service) = Health::serving(descriptors).await;
+    let service_names: Vec<_> = services(descriptors).into_iter().map(|(name, _)| name).collect();
+    assert!(!service_names.is_empty(), "the protos define this project's services");
+    let mut reporter = tonic_health::server::HealthReporter::new();
+    for name in &service_names {
+        reporter.set_service_status(name, tonic_health::ServingStatus::Serving).await;
+    }
+    let health_service = tonic_health::pb::health_server::HealthServer::new(
+        tonic_health::server::HealthService::from_health_reporter(reporter.clone()),
+    );
     let shutdown = async move {
         draining.begun().await;
-        health.not_serving().await;
+        for name in names(&service_names) {
+            reporter.set_service_status(name, tonic_health::ServingStatus::NotServing).await;
+        }
         shutdown.await;
-        health.end().await;
+        for name in names(&service_names) {
+            reporter.clear_service_status(name).await;
+        }
     };
 
     let mut reflection = tonic_reflection::server::Builder::configure();
@@ -237,6 +202,20 @@ pub(crate) async fn serve_routes(
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn answers_a_real_client_over_loopback() {
+        let served = crate::testing::Served::start().await.unwrap();
+
+        let mut client = crate::proto::scaffold_service_client::ScaffoldServiceClient::connect(
+            served.grpc_url.clone(),
+        )
+        .await
+        .unwrap();
+        let response = client.ping(crate::proto::PingRequest {}).await.unwrap().into_inner();
+
+        assert_eq!(response.message, "pong");
+    }
+
     fn refused(kind: diesel::result::DatabaseErrorKind) -> diesel::result::Error {
         diesel::result::Error::DatabaseError(kind, Box::new("refused on table samples".to_owned()))
     }

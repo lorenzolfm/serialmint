@@ -1,23 +1,49 @@
 #[derive(Debug, Clone, PartialEq)]
-pub struct Sample {
+pub struct Sample<Archival = Option<time::OffsetDateTime>> {
     pub public_id: database::types::Uuidv7,
     pub created_at: time::OffsetDateTime,
-    pub archived_at: Option<time::OffsetDateTime>,
+    pub archived_at: Archival,
     pub secret: database::types::NonEmptyText,
     pub note: Option<database::types::NonEmptyText>,
     pub values: database::queries::samples::NewSample,
 }
 
+impl From<Sample<()>> for Sample {
+    fn from(live: Sample<()>) -> Self {
+        let Sample { public_id, created_at, archived_at: (), secret, note, values } = live;
+        Self { public_id, created_at, archived_at: None, secret, note, values }
+    }
+}
+
+impl From<Sample<time::OffsetDateTime>> for Sample {
+    fn from(archived: Sample<time::OffsetDateTime>) -> Self {
+        let Sample { public_id, created_at, archived_at, secret, note, values } = archived;
+        Self { public_id, created_at, archived_at: Some(archived_at), secret, note, values }
+    }
+}
+
 impl Sample {
+    fn read(
+        cipher: &impl seal::Open,
+        indexes: &blind_index::Indexes,
+        stored: database::queries::samples::Sample,
+    ) -> Result<Self, Error> {
+        let archived_at = stored.archived_at;
+        Self::opened(cipher, indexes, stored, archived_at)
+    }
+}
+
+impl<Archival> Sample<Archival> {
     fn from_stored(
         stored: database::queries::samples::Sample,
+        archived_at: Archival,
         secret: database::types::NonEmptyText,
         note: Option<database::types::NonEmptyText>,
     ) -> Self {
         let database::queries::samples::Sample {
             public_id,
             created_at,
-            archived_at,
+            archived_at: _,
             secret: _,
             secret_blind_index: _,
             note: _,
@@ -30,6 +56,7 @@ impl Sample {
         cipher: &impl seal::Open,
         indexes: &blind_index::Indexes,
         stored: database::queries::samples::Sample,
+        archived_at: Archival,
     ) -> Result<Self, Error> {
         let (secret, note): (String, Option<String>) =
             cipher.open(&(&stored.secret, &stored.note)).map_err(Error::Open)?;
@@ -44,7 +71,7 @@ impl Sample {
         {
             return Err(Error::TagNotSecret);
         }
-        Ok(Self::from_stored(stored, secret, note))
+        Ok(Self::from_stored(stored, archived_at, secret, note))
     }
 }
 
@@ -86,7 +113,7 @@ impl std::fmt::Display for Error {
 impl std::error::Error for Error {}
 
 #[derive(Debug, PartialEq)]
-pub enum CreateOutcome<S = Sample> {
+pub enum CreateOutcome<S = Sample<()>> {
     Created(S),
     SecretTaken,
 }
@@ -125,7 +152,7 @@ pub async fn create(
     });
     match outcome.await? {
         CreateOutcome::Created(stored) => {
-            Ok(CreateOutcome::Created(Sample::from_stored(stored, secret, note)))
+            Ok(CreateOutcome::Created(Sample::from_stored(stored, (), secret, note)))
         },
         CreateOutcome::SecretTaken => Ok(CreateOutcome::SecretTaken),
     }
@@ -142,7 +169,7 @@ pub async fn get(
             database::queries::samples::find_by_public_id(connection, public_id).await
         })
         .await?;
-    stored.map(|stored| Sample::opened(cipher, indexes, stored)).transpose()
+    stored.map(|stored| Sample::read(cipher, indexes, stored)).transpose()
 }
 
 pub async fn find_by_secret(
@@ -157,7 +184,7 @@ pub async fn find_by_secret(
             database::queries::samples::find_by_secret_blind_index(connection, &tag).await
         })
         .await?;
-    stored.map(|stored| Sample::opened(cipher, indexes, stored)).transpose()
+    stored.map(|stored| Sample::read(cipher, indexes, stored)).transpose()
 }
 
 #[derive(Debug, PartialEq)]
@@ -212,11 +239,11 @@ pub async fn list(
     let page = database.read(async move |connection| {
         database::queries::samples::list_after_public_id(connection, after, size).await
     });
-    page.await?.try_map(|stored| Sample::opened(cipher, indexes, stored))
+    page.await?.try_map(|stored| Sample::read(cipher, indexes, stored))
 }
 
 #[derive(Debug, PartialEq)]
-pub enum ArchiveOutcome<S = Sample> {
+pub enum ArchiveOutcome<S = Sample<time::OffsetDateTime>> {
     Archived(S),
     NotFound,
     AlreadyArchived,
@@ -243,11 +270,11 @@ pub async fn archive(
         let sample = database::queries::samples::archive_by_id(connection, target.id).await?;
         assert_eq!(sample.public_id, public_id);
 
-        Ok(ArchiveOutcome::Archived(sample))
+        Ok(ArchiveOutcome::Archived((sample, connection.now().get())))
     });
     match outcome.await? {
-        ArchiveOutcome::Archived(stored) => {
-            Sample::opened(cipher, indexes, stored).map(ArchiveOutcome::Archived)
+        ArchiveOutcome::Archived((stored, archived_at)) => {
+            Sample::opened(cipher, indexes, stored, archived_at).map(ArchiveOutcome::Archived)
         },
         ArchiveOutcome::NotFound => Ok(ArchiveOutcome::NotFound),
         ArchiveOutcome::AlreadyArchived => Ok(ArchiveOutcome::AlreadyArchived),
@@ -430,7 +457,7 @@ mod tests {
         let crate::features::samples::CreateOutcome::Created(sample) = outcome else {
             panic!("{outcome:?}");
         };
-        sample
+        sample.into()
     }
 
     async fn find_by_secret(
@@ -567,9 +594,11 @@ mod tests {
         let created = create(&database, sample("a sample")).await.unwrap();
 
         let archived = archive(&database, created.public_id).await.unwrap();
-        let expected =
-            crate::features::samples::Sample { archived_at: Some(at(1)), ..created.clone() };
-        assert_eq!(archived, crate::features::samples::ArchiveOutcome::Archived(expected.clone()));
+        let crate::features::samples::ArchiveOutcome::Archived(archived) = archived else {
+            panic!("{archived:?}");
+        };
+        let expected = crate::features::samples::Sample { archived_at: Some(at(1)), ..created };
+        assert_eq!(crate::features::samples::Sample::from(archived), expected);
         let written_by_archive = written().await;
 
         assert_eq!(
@@ -601,7 +630,8 @@ mod tests {
         else {
             panic!("{outcomes:?}");
         };
-        assert_eq!(get(&database, created.public_id).await.unwrap().as_ref(), Some(archived));
+        let archived = crate::features::samples::Sample::from(archived.clone());
+        assert_eq!(get(&database, created.public_id).await.unwrap(), Some(archived));
     }
 
     #[test]
@@ -637,7 +667,7 @@ mod tests {
         else {
             panic!("not archived");
         };
-        created[2] = archived;
+        created[2] = archived.into();
         let mut by_public_id = created.clone();
         by_public_id.sort_by_key(|sample| sample.public_id);
         assert_eq!(by_public_id, created);
@@ -725,7 +755,7 @@ mod tests {
         else {
             panic!("not archived");
         };
-        assert_eq!(find_by_secret(&database, "são paulo, 1").await.unwrap(), Some(archived));
+        assert_eq!(find_by_secret(&database, "são paulo, 1").await.unwrap(), Some(archived.into()));
     }
 
     #[tokio::test]
@@ -781,7 +811,7 @@ mod tests {
             .await
             .unwrap()
             .into_rows();
-        assert_eq!(listed, std::slice::from_ref(stored));
+        assert_eq!(listed, [stored.clone().into()]);
     }
 
     fn tag_not_secret<T: std::fmt::Debug>(

@@ -132,10 +132,18 @@ message Permission {
   google.protobuf.Timestamp granted_at = 2;
   oneof granter {
     google.protobuf.Empty at_creation = 3;
-    string granted_by = 4;
+    GrantedBy granted_by = 7;
   }
-  google.protobuf.Timestamp expires_at = 5;
+  reserved 4, 5;
   Revocation revocation = 6;
+}
+
+message GrantedBy {
+  string by = 1;
+  oneof expiry {
+    google.protobuf.Timestamp expires_at = 2;
+    google.protobuf.Empty never = 3;
+  }
 }
 
 message Revocation {

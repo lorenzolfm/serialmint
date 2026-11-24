@@ -67,7 +67,7 @@ message GetSampleResponse {
 }
 
 message ListSamplesRequest {
-  uint32 page_size = 1;
+  optional uint32 page_size = 1;
   optional string after = 2;
 }
 
