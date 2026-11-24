@@ -59,14 +59,6 @@ impl Indexes {
         }
         mac.finalize().into_bytes().into()
     }
-
-    fn verifies(&self, parts: &[&[u8]], truncated: &[u8]) -> bool {
-        let mut mac: hmac::Hmac<sha2::Sha256> = hmac::Hmac::clone(&self.mac);
-        for part in parts {
-            mac.update(part);
-        }
-        mac.verify_truncated_left(truncated).is_ok()
-    }
 }
 
 pub trait Tag: sealed::Sealed {
@@ -177,7 +169,10 @@ impl AdminPasskeySignInChallengeTag {
         stamp: &[u8; Self::STAMP_BYTES],
         tag: &[u8; Self::BYTES],
     ) -> bool {
-        indexes.verifies(&[Self::LABEL.as_bytes(), stamp], tag)
+        let mut mac: hmac::Hmac<sha2::Sha256> = hmac::Hmac::clone(&indexes.mac);
+        mac.update(Self::LABEL.as_bytes());
+        mac.update(stamp);
+        mac.verify_truncated_left(tag).is_ok()
     }
 
     #[must_use]

@@ -188,8 +188,21 @@ impl RelyingParty {
             None => return Err(NotARelyingParty),
         };
         let name = match authority.split_once(':') {
-            Some((name, port)) if port_number(port) && port != default_port => name,
-            Some(_) => return Err(NotARelyingParty),
+            Some((name, port)) => {
+                if port.starts_with('0') {
+                    return Err(NotARelyingParty);
+                }
+                if !port.bytes().all(|byte| byte.is_ascii_digit()) {
+                    return Err(NotARelyingParty);
+                }
+                if port.parse::<u16>().is_err() {
+                    return Err(NotARelyingParty);
+                }
+                if port == default_port {
+                    return Err(NotARelyingParty);
+                }
+                name
+            },
             None => authority,
         };
         if !host(name) {
@@ -201,7 +214,11 @@ impl RelyingParty {
             return Err(NotARelyingParty);
         }
         assert!(host(id), "{id}: the labels at the end of a host are a host");
-        if !domain_or_localhost(id) {
+        let domain_or_localhost = match id.rsplit_once('.') {
+            Some((_, last)) => !last.bytes().all(|byte| byte.is_ascii_digit()),
+            None => id == LOCALHOST,
+        };
+        if !domain_or_localhost {
             return Err(NotARelyingParty);
         }
         assert!(origin.len() <= ORIGIN_BYTES_MAX, "{origin}: a scheme, a host and a port");
@@ -228,7 +245,37 @@ impl RelyingParty {
         if registration.attestation_object.len() > ATTESTATION_OBJECT_BYTES_MAX {
             return Err(Refused::TooLong);
         }
-        let authenticator_data_bytes = attested_data(registration.attestation_object)?;
+        let mut reader = crate::cbor::Reader::new(registration.attestation_object);
+        if reader.map_count()? != 3 {
+            return Err(Refused::Malformed);
+        }
+        let mut format = None;
+        let mut statement = None;
+        let mut authenticator_data_bytes = None;
+        for _ in 0..3 {
+            match reader.text()? {
+                "fmt" => once(&mut format, reader.text()?)?,
+                "attStmt" => {
+                    if reader.map_count()? != 0 {
+                        return Err(Refused::Attestation);
+                    }
+                    once(&mut statement, ())?;
+                },
+                "authData" => once(&mut authenticator_data_bytes, reader.bytes()?)?,
+                _ => return Err(Refused::Malformed),
+            }
+        }
+        if !reader.finished() {
+            return Err(Refused::Malformed);
+        }
+        let (Some(format), Some(()), Some(authenticator_data_bytes)) =
+            (format, statement, authenticator_data_bytes)
+        else {
+            unreachable!("three distinct keys of three were read");
+        };
+        if format != "none" {
+            return Err(Refused::Attestation);
+        }
         let authenticator_data = self.read_authenticator_data(authenticator_data_bytes)?;
         let Some(attested) = authenticator_data.attested else {
             return Err(Refused::AttestedCredential);
@@ -257,7 +304,9 @@ impl RelyingParty {
         assert!(!user_handle.is_empty(), "a passkey's user handle is a value");
         assert!(user_handle.len() <= USER_HANDLE_BYTES_MAX, "{}", user_handle.len());
         self.check_client_data(assertion.client_data_json, GET, challenge)?;
-        check_user_handle_length(assertion)?;
+        if assertion.user_handle.is_some_and(|given| given.len() > USER_HANDLE_BYTES_MAX) {
+            return Err(Refused::TooLong);
+        }
         if assertion.user_handle.is_some_and(|given| given != user_handle) {
             return Err(Refused::UserHandle);
         }
@@ -370,115 +419,12 @@ fn host(text: &str) -> bool {
         })
 }
 
-const fn check_user_handle_length(assertion: &Assertion<'_>) -> Result<(), Refused> {
-    match assertion.user_handle {
-        Some(given) if given.len() > USER_HANDLE_BYTES_MAX => Err(Refused::TooLong),
-        Some(_) | None => Ok(()),
-    }
-}
-
-fn domain_or_localhost(id: &str) -> bool {
-    match id.rsplit_once('.') {
-        Some((_, last)) => !last.bytes().all(|byte| byte.is_ascii_digit()),
-        None => id == LOCALHOST,
-    }
-}
-
-fn port_number(text: &str) -> bool {
-    !text.starts_with('0')
-        && text.bytes().all(|byte| byte.is_ascii_digit())
-        && text.parse::<u16>().is_ok()
-}
-
-fn attested_data(attestation_object: &[u8]) -> Result<&[u8], Refused> {
-    let mut reader = crate::cbor::Reader::new(attestation_object);
-    if reader.map_count()? != 3 {
-        return Err(Refused::Malformed);
-    }
-    let mut format = None;
-    let mut statement = None;
-    let mut authenticator_data = None;
-    for _ in 0..3 {
-        match reader.text()? {
-            "fmt" => once(&mut format, reader.text()?)?,
-            "attStmt" => {
-                if reader.map_count()? != 0 {
-                    return Err(Refused::Attestation);
-                }
-                once(&mut statement, ())?;
-            },
-            "authData" => once(&mut authenticator_data, reader.bytes()?)?,
-            _ => return Err(Refused::Malformed),
-        }
-    }
-    if !reader.finished() {
-        return Err(Refused::Malformed);
-    }
-    let (Some(format), Some(()), Some(authenticator_data)) =
-        (format, statement, authenticator_data)
-    else {
-        unreachable!("three distinct keys of three were read");
-    };
-    if format != "none" {
-        return Err(Refused::Attestation);
-    }
-    Ok(authenticator_data)
-}
-
 fn once<T>(slot: &mut Option<T>, value: T) -> Result<(), Refused> {
     if slot.is_some() {
         return Err(Refused::Malformed);
     }
     *slot = Some(value);
     Ok(())
-}
-
-fn read_public_key(reader: &mut crate::cbor::Reader<'_>) -> Result<Key, Refused> {
-    let count = reader.map_count()?;
-    let mut key_type = None;
-    let mut algorithm = None;
-    let mut curve = None;
-    let mut x = None;
-    let mut y = None;
-    for _ in 0..count {
-        let label = reader.integer()?;
-        match label {
-            COSE_KEY_TYPE => once(&mut key_type, reader.integer()?),
-            COSE_ALGORITHM => once(&mut algorithm, reader.integer()?),
-            COSE_CURVE => once(&mut curve, reader.integer()?),
-            COSE_X => once(&mut x, reader.bytes()?),
-            COSE_Y => once(&mut y, reader.bytes()?),
-            _ => return Err(Refused::PublicKey),
-        }?;
-    }
-    let es256 = Algorithm::Es256.cose_identifier();
-    let ed25519 = Algorithm::Ed25519.cose_identifier();
-    match (key_type, algorithm, curve, x, y) {
-        (Some(COSE_KEY_TYPE_EC2), Some(identifier), Some(COSE_CURVE_P256), Some(x), Some(y))
-            if identifier == es256 =>
-        {
-            if x.len() != COORDINATE_BYTES || y.len() != COORDINATE_BYTES {
-                return Err(Refused::PublicKey);
-            }
-            let point = [&[SEC1_UNCOMPRESSED][..], x, y].concat();
-            assert_eq!(point.len(), 1 + 2 * COORDINATE_BYTES);
-            let key = p256::ecdsa::VerifyingKey::from_sec1_bytes(&point)
-                .map_err(|_| Refused::PublicKey)?;
-            Ok(Key::Es256(key))
-        },
-        (Some(COSE_KEY_TYPE_OKP), Some(identifier), Some(COSE_CURVE_ED25519), Some(x), None)
-            if identifier == ed25519 =>
-        {
-            let bytes = <&[u8; COORDINATE_BYTES]>::try_from(x).map_err(|_| Refused::PublicKey)?;
-            let key =
-                ed25519_dalek::VerifyingKey::from_bytes(bytes).map_err(|_| Refused::PublicKey)?;
-            if key.is_weak() || key.to_edwards().compress().as_bytes() != bytes {
-                return Err(Refused::PublicKey);
-            }
-            Ok(Key::Ed25519(key))
-        },
-        _ => Err(Refused::PublicKey),
-    }
 }
 
 #[derive(serde::Deserialize)]
@@ -622,7 +568,60 @@ impl PublicKey {
 
     fn read(reader: &mut crate::cbor::Reader<'_>) -> Result<Self, Refused> {
         let start = reader.position();
-        let key = read_public_key(reader)?;
+        let count = reader.map_count()?;
+        let mut key_type = None;
+        let mut algorithm = None;
+        let mut curve = None;
+        let mut x = None;
+        let mut y = None;
+        for _ in 0..count {
+            let label = reader.integer()?;
+            match label {
+                COSE_KEY_TYPE => once(&mut key_type, reader.integer()?),
+                COSE_ALGORITHM => once(&mut algorithm, reader.integer()?),
+                COSE_CURVE => once(&mut curve, reader.integer()?),
+                COSE_X => once(&mut x, reader.bytes()?),
+                COSE_Y => once(&mut y, reader.bytes()?),
+                _ => return Err(Refused::PublicKey),
+            }?;
+        }
+        let es256 = Algorithm::Es256.cose_identifier();
+        let ed25519 = Algorithm::Ed25519.cose_identifier();
+        let key = match (key_type, algorithm, curve, x, y) {
+            (
+                Some(COSE_KEY_TYPE_EC2),
+                Some(identifier),
+                Some(COSE_CURVE_P256),
+                Some(x),
+                Some(y),
+            ) if identifier == es256 => {
+                if x.len() != COORDINATE_BYTES || y.len() != COORDINATE_BYTES {
+                    return Err(Refused::PublicKey);
+                }
+                let point = [&[SEC1_UNCOMPRESSED][..], x, y].concat();
+                assert_eq!(point.len(), 1 + 2 * COORDINATE_BYTES);
+                let key = p256::ecdsa::VerifyingKey::from_sec1_bytes(&point)
+                    .map_err(|_| Refused::PublicKey)?;
+                Key::Es256(key)
+            },
+            (
+                Some(COSE_KEY_TYPE_OKP),
+                Some(identifier),
+                Some(COSE_CURVE_ED25519),
+                Some(x),
+                None,
+            ) if identifier == ed25519 => {
+                let bytes =
+                    <&[u8; COORDINATE_BYTES]>::try_from(x).map_err(|_| Refused::PublicKey)?;
+                let key = ed25519_dalek::VerifyingKey::from_bytes(bytes)
+                    .map_err(|_| Refused::PublicKey)?;
+                if key.is_weak() || key.to_edwards().compress().as_bytes() != bytes {
+                    return Err(Refused::PublicKey);
+                }
+                Key::Ed25519(key)
+            },
+            _ => return Err(Refused::PublicKey),
+        };
         Ok(Self { cose: reader.since(start).into(), key })
     }
 
@@ -754,18 +753,6 @@ mod tests {
             credential.counter,
             &assertion,
         )
-    }
-
-    fn asserted_with(
-        authenticator: &crate::testing::Authenticator,
-        flags: u8,
-        counter: u32,
-    ) -> Result<crate::Counter, crate::Refused> {
-        let credential = credential(authenticator);
-        let challenge = challenge();
-        let data = crate::testing::authenticator_data(ID, flags, counter, None);
-        let client_data = crate::testing::client_data_json(crate::testing::GET, &challenge, ORIGIN);
-        asserted(authenticator, &credential, &data, &client_data, &challenge)
     }
 
     #[test]
@@ -1198,7 +1185,13 @@ mod tests {
                 (REGISTERING, Err(crate::Refused::Malformed)),
             ];
             for (flags, expected) in assertions {
-                let counter = asserted_with(&authenticator, flags, 1);
+                let credential = credential(&authenticator);
+                let challenge = challenge();
+                let data = crate::testing::authenticator_data(ID, flags, 1, None);
+                let client_data =
+                    crate::testing::client_data_json(crate::testing::GET, &challenge, ORIGIN);
+                let counter =
+                    asserted(&authenticator, &credential, &data, &client_data, &challenge);
 
                 assert_eq!(counter, expected, "{algorithm:?} {flags:#04x}");
             }

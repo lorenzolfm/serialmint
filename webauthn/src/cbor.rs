@@ -131,7 +131,28 @@ impl<'bytes> Reader<'bytes> {
         let heads_max = self.bytes[self.position..].len();
         for _ in 0..heads_max {
             let before = self.position;
-            let items = self.skip_head()?;
+            let (major, argument) = self.head()?;
+            let items = match major {
+                UNSIGNED => 0,
+                NEGATIVE => {
+                    i64::try_from(argument).map_err(|_| Malformed)?;
+                    0
+                },
+                BYTES => {
+                    self.take(usize::try_from(argument).map_err(|_| Malformed)?)?;
+                    0
+                },
+                TEXT => {
+                    let length = usize::try_from(argument).map_err(|_| Malformed)?;
+                    std::str::from_utf8(self.take(length)?).map_err(|_| Malformed)?;
+                    0
+                },
+                ARRAY | MAP if argument > ITEMS_MAX => return Err(Malformed),
+                ARRAY => argument,
+                MAP => 2 * argument,
+                SIMPLE if argument == FALSE || argument == TRUE => 0,
+                _ => return Err(Malformed),
+            };
             assert!(
                 self.position > before,
                 "a head takes a byte at least, so heads_max bounds them"
@@ -160,31 +181,6 @@ impl<'bytes> Reader<'bytes> {
         }
         assert!(self.finished(), "heads_max heads took a byte each");
         Err(Malformed)
-    }
-
-    fn skip_head(&mut self) -> Result<u64, Malformed> {
-        let (major, argument) = self.head()?;
-        match major {
-            UNSIGNED => Ok(0),
-            NEGATIVE => {
-                i64::try_from(argument).map_err(|_| Malformed)?;
-                Ok(0)
-            },
-            BYTES => {
-                self.take(usize::try_from(argument).map_err(|_| Malformed)?)?;
-                Ok(0)
-            },
-            TEXT => {
-                let length = usize::try_from(argument).map_err(|_| Malformed)?;
-                std::str::from_utf8(self.take(length)?).map_err(|_| Malformed)?;
-                Ok(0)
-            },
-            ARRAY | MAP if argument > ITEMS_MAX => Err(Malformed),
-            ARRAY => Ok(argument),
-            MAP => Ok(2 * argument),
-            SIMPLE if argument == FALSE || argument == TRUE => Ok(0),
-            _ => Err(Malformed),
-        }
     }
 }
 

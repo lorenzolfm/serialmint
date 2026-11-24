@@ -227,7 +227,8 @@ impl Cipher {
             ciphertext.split_first_chunk::<{ crate::key::ID_BYTES }>().ok_or(too_short)?;
         let (&nonce, rest) = rest.split_first_chunk::<NONCE_BYTES>().ok_or(too_short)?;
         let (sealed, &tag) = rest.split_last_chunk::<TAG_BYTES>().ok_or(too_short)?;
-        let id = crate::key::KeyId::from_bytes(id).map_err(OpenError::UnknownKey)?;
+        let found = crate::key::KeyId::ALL.into_iter().find(|known| known.to_bytes() == id);
+        let id = found.ok_or(OpenError::UnknownKey(u16::from_be_bytes(id)))?;
         if id != expected {
             return Err(OpenError::OtherClass { found: id, expected });
         }

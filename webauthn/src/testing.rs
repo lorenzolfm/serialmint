@@ -198,7 +198,14 @@ impl Authenticator {
     #[must_use]
     pub fn new(algorithm: crate::Algorithm) -> Self {
         let key = match algorithm {
-            crate::Algorithm::Es256 => SigningKey::Es256(p256_key()),
+            crate::Algorithm::Es256 => 'key: {
+                for _ in 0..KEY_ATTEMPTS_MAX {
+                    if let Ok(key) = p256::ecdsa::SigningKey::from_slice(&random::<32>()) {
+                        break 'key SigningKey::Es256(key);
+                    }
+                }
+                unreachable!("{KEY_ATTEMPTS_MAX} random scalars were all out of P-256's order")
+            },
             crate::Algorithm::Ed25519 => {
                 SigningKey::Ed25519(ed25519_dalek::SigningKey::from_bytes(&random()))
             },
@@ -301,13 +308,4 @@ fn random<const LENGTH: usize>() -> [u8; LENGTH] {
     let mut bytes = [0; LENGTH];
     getrandom::fill(&mut bytes).unwrap_or_else(|error| unreachable!("{error}"));
     bytes
-}
-
-fn p256_key() -> p256::ecdsa::SigningKey {
-    for _ in 0..KEY_ATTEMPTS_MAX {
-        if let Ok(key) = p256::ecdsa::SigningKey::from_slice(&random::<32>()) {
-            return key;
-        }
-    }
-    unreachable!("{KEY_ATTEMPTS_MAX} random scalars were all out of P-256's order")
 }

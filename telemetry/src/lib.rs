@@ -79,7 +79,9 @@ pub fn init(settings: Settings) -> Result<Telemetry, InitError> {
             opentelemetry_sdk::trace::Sampler::AlwaysOn,
         )));
     if let Some(endpoint) = &endpoints.traces {
-        let spans = exporter.spans(endpoint)?;
+        let builder = opentelemetry_otlp::SpanExporter::builder().with_http();
+        let built = exporter.configure(builder, endpoint).build();
+        let spans = built.map_err(|error| InitError::Exporter("traces", error))?;
         let config = opentelemetry_sdk::trace::BatchConfigBuilder::default()
             .with_max_queue_size(QUEUE_MAX)
             .with_max_export_batch_size(BATCH_MAX)
@@ -94,7 +96,9 @@ pub fn init(settings: Settings) -> Result<Telemetry, InitError> {
 
     let logs = match &endpoints.logs {
         Some(endpoint) => {
-            let records = exporter.logs(endpoint)?;
+            let builder = opentelemetry_otlp::LogExporter::builder().with_http();
+            let built = exporter.configure(builder, endpoint).build();
+            let records = built.map_err(|error| InitError::Exporter("logs", error))?;
             let config = opentelemetry_sdk::logs::BatchConfigBuilder::default()
                 .with_max_queue_size(QUEUE_MAX)
                 .with_max_export_batch_size(BATCH_MAX)
@@ -114,10 +118,14 @@ pub fn init(settings: Settings) -> Result<Telemetry, InitError> {
 
     let metrics = match &endpoints.metrics {
         Some(endpoint) => {
-            let reader =
-                opentelemetry_sdk::metrics::PeriodicReader::builder(exporter.metrics(endpoint)?)
-                    .with_interval(METRICS_INTERVAL)
-                    .build();
+            let builder = opentelemetry_otlp::MetricExporter::builder()
+                .with_http()
+                .with_temporality(opentelemetry_sdk::metrics::Temporality::Cumulative);
+            let built = exporter.configure(builder, endpoint).build();
+            let measurements = built.map_err(|error| InitError::Exporter("metrics", error))?;
+            let reader = opentelemetry_sdk::metrics::PeriodicReader::builder(measurements)
+                .with_interval(METRICS_INTERVAL)
+                .build();
             let provider = opentelemetry_sdk::metrics::SdkMeterProvider::builder()
                 .with_resource(resource)
                 .with_reader(reader)
@@ -212,35 +220,6 @@ struct Exporter {
 }
 
 impl Exporter {
-    fn spans(
-        &self,
-        endpoint: &crate::settings::Endpoint,
-    ) -> Result<opentelemetry_otlp::SpanExporter, InitError> {
-        let builder = opentelemetry_otlp::SpanExporter::builder().with_http();
-        let built = self.configure(builder, endpoint).build();
-        built.map_err(|error| InitError::Exporter("traces", error))
-    }
-
-    fn logs(
-        &self,
-        endpoint: &crate::settings::Endpoint,
-    ) -> Result<opentelemetry_otlp::LogExporter, InitError> {
-        let builder = opentelemetry_otlp::LogExporter::builder().with_http();
-        let built = self.configure(builder, endpoint).build();
-        built.map_err(|error| InitError::Exporter("logs", error))
-    }
-
-    fn metrics(
-        &self,
-        endpoint: &crate::settings::Endpoint,
-    ) -> Result<opentelemetry_otlp::MetricExporter, InitError> {
-        let builder = opentelemetry_otlp::MetricExporter::builder()
-            .with_http()
-            .with_temporality(opentelemetry_sdk::metrics::Temporality::Cumulative);
-        let built = self.configure(builder, endpoint).build();
-        built.map_err(|error| InitError::Exporter("metrics", error))
-    }
-
     fn configure<B: opentelemetry_otlp::WithExportConfig + opentelemetry_otlp::WithHttpConfig>(
         &self,
         builder: B,

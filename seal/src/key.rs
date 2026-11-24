@@ -34,10 +34,6 @@ impl KeyId {
         let id = self as u16;
         id
     }
-
-    pub(crate) fn from_bytes(bytes: [u8; ID_BYTES]) -> Result<Self, u16> {
-        Self::ALL.into_iter().find(|id| id.to_bytes() == bytes).ok_or(u16::from_be_bytes(bytes))
-    }
 }
 
 pub trait Class: sealed::Sealed {

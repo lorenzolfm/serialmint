@@ -139,106 +139,7 @@ where
     }
 
     fn call(&mut self, request: http::Request<RequestBody>) -> Self::Future {
-        let record = Record::new(&self.requests, &request);
-        let span = record.span.clone();
-        let inner = span.in_scope(|| self.inner.call(request));
-        TracedFuture { inner, span, record: Some(record) }
-    }
-}
-
-pin_project_lite::pin_project! {
-    pub struct TracedFuture<F> {
-        #[pin]
-        inner: F,
-        span: tracing::Span,
-        record: Option<Record>,
-    }
-}
-
-impl<F, B, E> Future for TracedFuture<F>
-where
-    F: Future<Output = Result<http::Response<B>, E>>,
-{
-    type Output = Result<http::Response<TracedBody<B>>, E>;
-
-    fn poll(
-        self: std::pin::Pin<&mut Self>,
-        context: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<Self::Output> {
-        let this = self.project();
-        let entered = this.span.enter();
-        let response = std::task::ready!(this.inner.poll(context));
-        drop(entered);
-        #[expect(clippy::expect_used, reason = "a future is polled no more once it is ready")]
-        let mut record = this.record.take().expect("a request's response is made once");
-        let response = response?;
-        record.head(response.status(), response.headers());
-        let span = this.span.clone();
-        std::task::Poll::Ready(Ok(response.map(|inner| TracedBody {
-            inner,
-            span,
-            record: Some(record),
-        })))
-    }
-}
-
-pin_project_lite::pin_project! {
-    pub struct TracedBody<B> {
-        #[pin]
-        inner: B,
-        span: tracing::Span,
-        record: Option<Record>,
-    }
-}
-
-impl<B: http_body::Body> http_body::Body for TracedBody<B> {
-    type Data = B::Data;
-    type Error = B::Error;
-
-    fn poll_frame(
-        self: std::pin::Pin<&mut Self>,
-        context: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
-        let this = self.project();
-        let polled = this.span.in_scope(|| this.inner.poll_frame(context));
-        match &polled {
-            std::task::Poll::Ready(Some(Ok(frame))) => {
-                if let (Some(record), Some(trailers)) = (this.record.as_mut(), frame.trailers_ref())
-                {
-                    record.trailers(trailers);
-                }
-            },
-            std::task::Poll::Ready(None | Some(Err(_))) => drop(this.record.take()),
-            std::task::Poll::Pending => {},
-        }
-        polled
-    }
-
-    fn is_end_stream(&self) -> bool {
-        self.inner.is_end_stream()
-    }
-
-    fn size_hint(&self) -> http_body::SizeHint {
-        self.inner.size_hint()
-    }
-}
-
-struct Record {
-    span: tracing::Span,
-    started: std::time::Instant,
-    trace_id: Option<opentelemetry::trace::TraceId>,
-    duration: opentelemetry::metrics::Histogram<f64>,
-    seen: Seen,
-}
-
-enum Seen {
-    Grpc { method: std::borrow::Cow<'static, str>, status: Option<GrpcCode> },
-    Http { method: &'static str, route: Option<String>, status: Option<http::StatusCode> },
-}
-
-impl Record {
-    fn new<B>(requests: &Requests, request: &http::Request<B>) -> Self {
-        let (span, seen) = match &requests.protocol {
+        let (span, seen) = match &self.requests.protocol {
             Protocol::Grpc { methods } => {
                 let path = request.uri().path().strip_prefix('/');
                 let method = match path.and_then(|path| methods.get(path)) {
@@ -289,108 +190,193 @@ impl Record {
         let span_context = context.span().span_context().clone();
         let trace_id = span_context.is_valid().then(|| span_context.trace_id());
 
-        Self {
+        let record = Record {
             span,
             started: std::time::Instant::now(),
             trace_id,
-            duration: requests.duration.clone(),
+            duration: self.requests.duration.clone(),
             seen,
-        }
+        };
+        let span = record.span.clone();
+        let inner = span.in_scope(|| self.inner.call(request));
+        TracedFuture { inner, span, record: Some(record) }
     }
+}
 
-    fn head(&mut self, code: http::StatusCode, headers: &http::HeaderMap) {
-        match &mut self.seen {
+pin_project_lite::pin_project! {
+    pub struct TracedFuture<F> {
+        #[pin]
+        inner: F,
+        span: tracing::Span,
+        record: Option<Record>,
+    }
+}
+
+impl<F, B, E> Future for TracedFuture<F>
+where
+    F: Future<Output = Result<http::Response<B>, E>>,
+{
+    type Output = Result<http::Response<TracedBody<B>>, E>;
+
+    fn poll(
+        self: std::pin::Pin<&mut Self>,
+        context: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        let this = self.project();
+        let entered = this.span.enter();
+        let response = std::task::ready!(this.inner.poll(context));
+        drop(entered);
+        #[expect(clippy::expect_used, reason = "a future is polled no more once it is ready")]
+        let mut record = this.record.take().expect("a request's response is made once");
+        let response = response?;
+        match &mut record.seen {
             Seen::Grpc { status, .. } => {
                 assert!(status.is_none(), "a response's head is seen once, and first");
-                if let Some(header) = headers.get(GRPC_STATUS) {
+                if let Some(header) = response.headers().get(GRPC_STATUS) {
                     *status = Some(GrpcCode::parse_or_unknown(header));
                 }
             },
             Seen::Http { status, .. } => {
                 assert!(status.is_none(), "a response's head is seen once, and first");
-                *status = Some(code);
+                *status = Some(response.status());
             },
         }
+        let span = this.span.clone();
+        std::task::Poll::Ready(Ok(response.map(|inner| TracedBody {
+            inner,
+            span,
+            record: Some(record),
+        })))
     }
+}
 
-    fn trailers(&mut self, trailers: &http::HeaderMap) {
-        if let (Seen::Grpc { status, .. }, Some(trailer)) =
-            (&mut self.seen, trailers.get(GRPC_STATUS))
-        {
-            assert!(status.is_none(), "grpc-status in a response's head and in its trailers");
-            *status = Some(GrpcCode::parse_or_unknown(trailer));
-        }
+pin_project_lite::pin_project! {
+    pub struct TracedBody<B> {
+        #[pin]
+        inner: B,
+        span: tracing::Span,
+        record: Option<Record>,
     }
+}
 
-    fn finish(&self, took: std::time::Duration) {
-        let span = &self.span;
-        let trace_id = self.trace_id.map(tracing::field::display);
-        match &self.seen {
-            Seen::Grpc { method, status } => {
-                let code = status.map(GrpcCode::name);
-                let error = status.filter(|code| code.is_server_error()).map(GrpcCode::name);
-                if let Some(code) = code {
-                    span.record("rpc.response.status_code", code);
+impl<B: http_body::Body> http_body::Body for TracedBody<B> {
+    type Data = B::Data;
+    type Error = B::Error;
+
+    fn poll_frame(
+        self: std::pin::Pin<&mut Self>,
+        context: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
+        let this = self.project();
+        let polled = this.span.in_scope(|| this.inner.poll_frame(context));
+        match &polled {
+            std::task::Poll::Ready(Some(Ok(frame))) => {
+                let trailer = frame.trailers_ref().and_then(|trailers| trailers.get(GRPC_STATUS));
+                if let (Some(Record { seen: Seen::Grpc { status, .. }, .. }), Some(trailer)) =
+                    (this.record.as_mut(), trailer)
+                {
+                    assert!(
+                        status.is_none(),
+                        "grpc-status in a response's head and in its trailers"
+                    );
+                    *status = Some(GrpcCode::parse_or_unknown(trailer));
                 }
-                if let Some(error) = error {
-                    span.record("error.type", error);
-                    span.record("otel.status_code", "error");
-                }
-
-                let mut attributes = vec![
-                    opentelemetry::KeyValue::new("rpc.system.name", "grpc"),
-                    opentelemetry::KeyValue::new("rpc.method", method.clone()),
-                ];
-                attributes.extend(
-                    code.map(|code| opentelemetry::KeyValue::new("rpc.response.status_code", code)),
-                );
-                attributes
-                    .extend(error.map(|error| opentelemetry::KeyValue::new("error.type", error)));
-                self.duration.record(took.as_secs_f64(), &attributes);
-
-                tracing::info!(%method, status = code, ?took, trace_id, "gRPC request");
             },
-            Seen::Http { method, route, status } => {
-                let code = status.map(|status| status.as_u16());
-                let error =
-                    status.filter(http::StatusCode::is_server_error).map(|status| status.as_u16());
-                if let Some(code) = code {
-                    span.record("http.response.status_code", i64::from(code));
-                }
-                if let Some(error) = error {
-                    span.record("error.type", error.to_string());
-                    span.record("otel.status_code", "error");
-                }
-
-                let mut attributes = vec![
-                    opentelemetry::KeyValue::new("http.request.method", *method),
-                    opentelemetry::KeyValue::new("url.scheme", "http"),
-                ];
-                attributes.extend(
-                    route
-                        .iter()
-                        .map(|route| opentelemetry::KeyValue::new("http.route", route.clone())),
-                );
-                attributes.extend(code.map(|code| {
-                    opentelemetry::KeyValue::new("http.response.status_code", i64::from(code))
-                }));
-                attributes
-                    .extend(error.map(|error| {
-                        opentelemetry::KeyValue::new("error.type", error.to_string())
-                    }));
-                self.duration.record(took.as_secs_f64(), &attributes);
-
-                let route = route.as_deref();
-                tracing::info!(method, route, status = code, ?took, trace_id, "HTTP request");
-            },
+            std::task::Poll::Ready(None | Some(Err(_))) => drop(this.record.take()),
+            std::task::Poll::Pending => {},
         }
+        polled
     }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> http_body::SizeHint {
+        self.inner.size_hint()
+    }
+}
+
+struct Record {
+    span: tracing::Span,
+    started: std::time::Instant,
+    trace_id: Option<opentelemetry::trace::TraceId>,
+    duration: opentelemetry::metrics::Histogram<f64>,
+    seen: Seen,
+}
+
+enum Seen {
+    Grpc { method: std::borrow::Cow<'static, str>, status: Option<GrpcCode> },
+    Http { method: &'static str, route: Option<String>, status: Option<http::StatusCode> },
 }
 
 impl Drop for Record {
     fn drop(&mut self) {
         let took = self.started.elapsed();
-        self.span.in_scope(|| self.finish(took));
+        self.span.in_scope(|| {
+            let span = &self.span;
+            let trace_id = self.trace_id.map(tracing::field::display);
+            match &self.seen {
+                Seen::Grpc { method, status } => {
+                    let code = status.map(GrpcCode::name);
+                    let error = status.filter(|code| code.is_server_error()).map(GrpcCode::name);
+                    if let Some(code) = code {
+                        span.record("rpc.response.status_code", code);
+                    }
+                    if let Some(error) = error {
+                        span.record("error.type", error);
+                        span.record("otel.status_code", "error");
+                    }
+
+                    let mut attributes = vec![
+                        opentelemetry::KeyValue::new("rpc.system.name", "grpc"),
+                        opentelemetry::KeyValue::new("rpc.method", method.clone()),
+                    ];
+                    attributes.extend(code.map(|code| {
+                        opentelemetry::KeyValue::new("rpc.response.status_code", code)
+                    }));
+                    attributes.extend(
+                        error.map(|error| opentelemetry::KeyValue::new("error.type", error)),
+                    );
+                    self.duration.record(took.as_secs_f64(), &attributes);
+
+                    tracing::info!(%method, status = code, ?took, trace_id, "gRPC request");
+                },
+                Seen::Http { method, route, status } => {
+                    let code = status.map(|status| status.as_u16());
+                    let error = status
+                        .filter(http::StatusCode::is_server_error)
+                        .map(|status| status.as_u16());
+                    if let Some(code) = code {
+                        span.record("http.response.status_code", i64::from(code));
+                    }
+                    if let Some(error) = error {
+                        span.record("error.type", error.to_string());
+                        span.record("otel.status_code", "error");
+                    }
+
+                    let mut attributes = vec![
+                        opentelemetry::KeyValue::new("http.request.method", *method),
+                        opentelemetry::KeyValue::new("url.scheme", "http"),
+                    ];
+                    attributes.extend(
+                        route
+                            .iter()
+                            .map(|route| opentelemetry::KeyValue::new("http.route", route.clone())),
+                    );
+                    attributes.extend(code.map(|code| {
+                        opentelemetry::KeyValue::new("http.response.status_code", i64::from(code))
+                    }));
+                    attributes.extend(error.map(|error| {
+                        opentelemetry::KeyValue::new("error.type", error.to_string())
+                    }));
+                    self.duration.record(took.as_secs_f64(), &attributes);
+
+                    let route = route.as_deref();
+                    tracing::info!(method, route, status = code, ?took, trace_id, "HTTP request");
+                },
+            }
+        });
     }
 }
 

@@ -161,7 +161,11 @@ impl Stopping {
             unreachable!("a task joined past the {TASKS_MAX} that the set holds at most");
         }
         assert!(failures.len() <= TASKS_MAX + 1);
-        if failures.is_empty() { Ok(()) } else { Err(Failures::new(failures)) }
+        let mut failures = failures.into_iter();
+        match failures.next() {
+            Some(first) => Err(Failures { first, rest: failures.collect() }),
+            None => Ok(()),
+        }
     }
 }
 
@@ -194,20 +198,14 @@ enum End {
 }
 
 #[derive(Debug)]
-pub struct Failures(Vec<Failure>);
-
-impl Failures {
-    fn new(failures: Vec<Failure>) -> Self {
-        assert!(!failures.is_empty(), "a wait that failed has a failure");
-        Self(failures)
-    }
+pub struct Failures {
+    first: Failure,
+    rest: Vec<Failure>,
 }
 
-impl std::ops::Deref for Failures {
-    type Target = [Failure];
-
-    fn deref(&self) -> &[Failure] {
-        &self.0
+impl Failures {
+    pub fn iter(&self) -> impl Iterator<Item = &Failure> {
+        std::iter::once(&self.first).chain(&self.rest)
     }
 }
 
@@ -336,10 +334,11 @@ mod tests {
 
         let started = tokio::time::Instant::now();
         let failures = tasks.stop().wait(started + DEADLINE).await.unwrap_err();
+        let failures: Vec<_> = failures.iter().collect();
         assert_eq!(started.elapsed(), DEADLINE);
         assert!(
             matches!(
-                &failures[..],
+                failures.as_slice(),
                 [crate::Failure::Unfinished { first: "a", rest }] if *rest == ["c"]
             ),
             "{failures:?}",
@@ -420,7 +419,8 @@ mod tests {
 
         let started = tokio::time::Instant::now();
         let failures = tasks.stop().wait(started + DEADLINE).await.unwrap_err();
-        assert!(matches!(&failures[..], [crate::Failure::Ended("early")]), "{failures:?}");
+        let failures: Vec<_> = failures.iter().collect();
+        assert!(matches!(failures.as_slice(), [crate::Failure::Ended("early")]), "{failures:?}");
     }
 
     #[tokio::test(start_paused = true)]

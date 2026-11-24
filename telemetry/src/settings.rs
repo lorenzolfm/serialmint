@@ -48,18 +48,6 @@ impl std::error::Error for SettingError {}
 #[derive(PartialEq)]
 pub struct Endpoint(http::Uri);
 
-impl Endpoint {
-    fn join(&self, signal: &str) -> Self {
-        let base = self.0.to_string();
-        let separator = if base.ends_with('/') { "" } else { "/" };
-        let joined = format!("{base}{separator}{signal}");
-        let joined = joined.parse::<http::Uri>();
-        #[expect(clippy::expect_used, reason = "a path of letters after a valid URL is valid")]
-        let joined = joined.expect("an endpoint with a signal's path after it");
-        Self(joined)
-    }
-}
-
 impl std::str::FromStr for Endpoint {
     type Err = SettingError;
 
@@ -117,7 +105,20 @@ impl Endpoints {
         logs: Logs,
         metrics: Option<Endpoint>,
     ) -> Self {
-        let under_all = |signal| all.map(|all| all.join(signal));
+        let under_all = |signal: &str| {
+            all.map(|all| {
+                let base = all.0.to_string();
+                let separator = if base.ends_with('/') { "" } else { "/" };
+                let joined = format!("{base}{separator}{signal}");
+                let joined = joined.parse::<http::Uri>();
+                #[expect(
+                    clippy::expect_used,
+                    reason = "a path of letters after a valid URL is valid"
+                )]
+                let joined = joined.expect("an endpoint with a signal's path after it");
+                Endpoint(joined)
+            })
+        };
         let logs = match logs {
             Logs::Otlp(own) => own.or_else(|| under_all("v1/logs")),
             Logs::Off => None,

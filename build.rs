@@ -43,31 +43,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let out_dir = std::env::var("OUT_DIR")?;
     let out_dir = std::path::Path::new(&out_dir);
 
-    each_proto_listed()?;
-
-    let mut whole = String::new();
-    for package in &PACKAGES {
-        let descriptors_path = out_dir.join(format!("{}.bin", package.name));
-        let configured = tonic_prost_build::configure().client_mod_attribute(".", "#[cfg(test)]");
-        let configured = if package.debug { configured } else { configured.skip_debug(["."]) };
-        configured
-            .file_descriptor_set_path(&descriptors_path)
-            .compile_protos(&[package.file], &[PROTO_ROOT])?;
-
-        let descriptors = std::fs::read(&descriptors_path)?;
-        whole_package(&mut whole, package, &descriptors)?;
-        if package.name == ADMIN_PACKAGE {
-            let rpcs = admin_rpcs(&descriptors)?;
-            std::fs::write(out_dir.join("admin_rpcs.rs"), rpc_enum(&rpcs)?)?;
-            std::fs::write(out_dir.join("admin_requests.rs"), request_impls(&rpcs)?)?;
-        }
-    }
-    std::fs::write(out_dir.join("whole.rs"), whole)?;
-
-    Ok(())
-}
-
-fn each_proto_listed() -> Result<(), Box<dyn std::error::Error>> {
     let mut found = Vec::new();
     let mut directories = vec![std::path::PathBuf::from(PROTO_ROOT)];
     while let Some(directory) = directories.pop() {
@@ -99,46 +74,66 @@ fn each_proto_listed() -> Result<(), Box<dyn std::error::Error>> {
         )
         .into());
     }
+
+    let mut whole = String::new();
+    for package in &PACKAGES {
+        let descriptors_path = out_dir.join(format!("{}.bin", package.name));
+        let configured = tonic_prost_build::configure().client_mod_attribute(".", "#[cfg(test)]");
+        let configured = if package.debug { configured } else { configured.skip_debug(["."]) };
+        configured
+            .file_descriptor_set_path(&descriptors_path)
+            .compile_protos(&[package.file], &[PROTO_ROOT])?;
+
+        let descriptors = std::fs::read(&descriptors_path)?;
+        whole_package(&mut whole, package, &descriptors)?;
+        if package.name == ADMIN_PACKAGE {
+            let set = prost_types::FileDescriptorSet::decode(&*descriptors)?;
+            let services: Vec<prost_types::ServiceDescriptorProto> = set
+                .file
+                .into_iter()
+                .filter(|file| file.package() == ADMIN_PACKAGE)
+                .flat_map(|file| file.service)
+                .filter(|service| service.name() == ADMIN_SERVICE)
+                .collect();
+            let [service] = services.as_slice() else {
+                return Err(format!(
+                    "{} services named {ADMIN_PACKAGE}.{ADMIN_SERVICE}",
+                    services.len()
+                )
+                .into());
+            };
+            let prefix = format!(".{ADMIN_PACKAGE}.");
+            let mut rpcs = Vec::with_capacity(service.method.len());
+            for method in &service.method {
+                let name = method.name().to_owned();
+                let Some(request) = method.input_type().strip_prefix(&prefix) else {
+                    return Err(format!(
+                        "{name}: an Admin RPC asks with a message of {ADMIN_PACKAGE}"
+                    )
+                    .into());
+                };
+                if request.contains('.') {
+                    return Err(
+                        format!("{name}: an Admin RPC asks with a message of its own").into()
+                    );
+                }
+                rpcs.push(Rpc { name, request: request.to_owned() });
+            }
+            if rpcs.is_empty() {
+                return Err(format!("{ADMIN_PACKAGE}.{ADMIN_SERVICE} has no RPC").into());
+            }
+            std::fs::write(out_dir.join("admin_rpcs.rs"), rpc_enum(&rpcs)?)?;
+            std::fs::write(out_dir.join("admin_requests.rs"), request_impls(&rpcs)?)?;
+        }
+    }
+    std::fs::write(out_dir.join("whole.rs"), whole)?;
+
     Ok(())
 }
 
 struct Rpc {
     name: String,
     request: String,
-}
-
-fn admin_rpcs(descriptors: &[u8]) -> Result<Vec<Rpc>, Box<dyn std::error::Error>> {
-    let set = prost_types::FileDescriptorSet::decode(descriptors)?;
-    let services: Vec<prost_types::ServiceDescriptorProto> = set
-        .file
-        .into_iter()
-        .filter(|file| file.package() == ADMIN_PACKAGE)
-        .flat_map(|file| file.service)
-        .filter(|service| service.name() == ADMIN_SERVICE)
-        .collect();
-    let [service] = services.as_slice() else {
-        return Err(
-            format!("{} services named {ADMIN_PACKAGE}.{ADMIN_SERVICE}", services.len()).into()
-        );
-    };
-    let prefix = format!(".{ADMIN_PACKAGE}.");
-    let mut rpcs = Vec::with_capacity(service.method.len());
-    for method in &service.method {
-        let name = method.name().to_owned();
-        let Some(request) = method.input_type().strip_prefix(&prefix) else {
-            return Err(
-                format!("{name}: an Admin RPC asks with a message of {ADMIN_PACKAGE}").into()
-            );
-        };
-        if request.contains('.') {
-            return Err(format!("{name}: an Admin RPC asks with a message of its own").into());
-        }
-        rpcs.push(Rpc { name, request: request.to_owned() });
-    }
-    if rpcs.is_empty() {
-        return Err(format!("{ADMIN_PACKAGE}.{ADMIN_SERVICE} has no RPC").into());
-    }
-    Ok(rpcs)
 }
 
 fn rpc_enum(rpcs: &[Rpc]) -> Result<String, std::fmt::Error> {
@@ -227,11 +222,6 @@ fn well_known(type_name: &str) -> Option<&'static str> {
     WELL_KNOWN.iter().find(|(name, _)| *name == type_name).map(|(_, rust)| *rust)
 }
 
-fn whole_typed(field: &prost_types::FieldDescriptorProto) -> bool {
-    let message_typed = field.r#type() == prost_types::field_descriptor_proto::Type::Message;
-    message_typed && field.type_name() != EMPTY && well_known(field.type_name()).is_none()
-}
-
 fn whole_package(
     out: &mut String,
     package: &Package,
@@ -269,11 +259,105 @@ fn whole_package(
             if method.client_streaming() {
                 return Err(format!("{named}: a request is one message, not a stream").into());
             }
-            reach(&messages, &paths, method.input_type(), &mut reached)?;
+            let mut path: Vec<Entered<'_>> = Vec::with_capacity(MESSAGE_DEPTH_MAX);
+            enter(&messages, &paths, method.input_type(), &mut path, &reached)?;
+            while let Some(on) = path.last_mut() {
+                let Entered { name, message, field_index } = *on;
+                on.field_index += 1;
+                match message.field.get(field_index) {
+                    Some(field) if field.type_name() == EMPTY => {},
+                    Some(field) if well_known(field.type_name()).is_some() => {},
+                    Some(field)
+                        if field.r#type() == prost_types::field_descriptor_proto::Type::Message =>
+                    {
+                        enter(&messages, &paths, field.type_name(), &mut path, &reached)?;
+                    },
+                    Some(_) => {},
+                    None => {
+                        path.pop();
+                        if reached.len() >= MESSAGES_COUNT_MAX {
+                            let said =
+                                format!("requests reach more than {MESSAGES_COUNT_MAX} messages");
+                            return Err(format!("{name}: {said}").into());
+                        }
+                        reached.push((name, message));
+                    },
+                }
+            }
         }
     }
-    let described: Vec<Described<'_>> =
-        reached.iter().map(|(_, message)| described(&paths, message)).collect::<Result<_, _>>()?;
+    let mut described = Vec::with_capacity(reached.len());
+    for (_, message) in &reached {
+        let name = message.name();
+        let mut fields = Vec::new();
+        let mut declared: Vec<(&str, Vec<_>)> =
+            message.oneof_decl.iter().map(|oneof| (oneof.name(), Vec::new())).collect();
+        for field in &message.field {
+            let value = match field.r#type() {
+                prost_types::field_descriptor_proto::Type::Double => Value::Scalar("f64"),
+                prost_types::field_descriptor_proto::Type::Float => Value::Scalar("f32"),
+                prost_types::field_descriptor_proto::Type::Int64
+                | prost_types::field_descriptor_proto::Type::Sint64
+                | prost_types::field_descriptor_proto::Type::Sfixed64 => Value::Scalar("i64"),
+                prost_types::field_descriptor_proto::Type::Uint64
+                | prost_types::field_descriptor_proto::Type::Fixed64 => Value::Scalar("u64"),
+                prost_types::field_descriptor_proto::Type::Int32
+                | prost_types::field_descriptor_proto::Type::Sint32
+                | prost_types::field_descriptor_proto::Type::Sfixed32 => Value::Scalar("i32"),
+                prost_types::field_descriptor_proto::Type::Uint32
+                | prost_types::field_descriptor_proto::Type::Fixed32 => Value::Scalar("u32"),
+                prost_types::field_descriptor_proto::Type::Bool => Value::Scalar("bool"),
+                prost_types::field_descriptor_proto::Type::String => Value::Scalar("String"),
+                prost_types::field_descriptor_proto::Type::Bytes => Value::Scalar("Vec<u8>"),
+                prost_types::field_descriptor_proto::Type::Message
+                    if field.type_name() == EMPTY =>
+                {
+                    Value::Empty
+                },
+                prost_types::field_descriptor_proto::Type::Message => {
+                    if let Some(rust) = well_known(field.type_name()) {
+                        Value::WellKnown(rust)
+                    } else {
+                        let Some(name) = paths.local(field.type_name()) else {
+                            let package = paths.package;
+                            return Err(format!("{}: a message of {package}", field.name()).into());
+                        };
+                        Value::Message(name.to_owned())
+                    }
+                },
+                prost_types::field_descriptor_proto::Type::Enum
+                | prost_types::field_descriptor_proto::Type::Group => {
+                    let said = format!("{}: a request holds no enum or group", field.name());
+                    return Err(said.into());
+                },
+            };
+            let oneof_index = field
+                .oneof_index
+                .map(usize::try_from)
+                .transpose()
+                .map_err(|error| format!("{name}.{}: oneof_index: {error}", field.name()))?;
+            match oneof_index {
+                Some(index) if !field.proto3_optional() => match declared.get_mut(index) {
+                    Some((_, arms)) => arms.push((field, value)),
+                    None => {
+                        return Err(format!("{name}.{}: in no oneof declared", field.name()).into());
+                    },
+                },
+                Some(_) | None => fields.push((field, value)),
+            }
+        }
+        let arms_count: usize = declared.iter().map(|(_, arms)| arms.len()).sum();
+        assert_eq!(fields.len() + arms_count, message.field.len(), "{name}: each field lands once");
+        let oneofs = declared
+            .into_iter()
+            .filter_map(|(name, arms)| {
+                let mut arms = arms.into_iter();
+                let first = arms.next()?;
+                Some(Oneof { name, first, rest: arms.collect() })
+            })
+            .collect();
+        described.push(Described { name, module: name.to_snake_case(), fields, oneofs });
+    }
     let adapted = package.name != ADMIN_PACKAGE;
     let mut types = std::collections::BTreeSet::new();
     let declared = described
@@ -303,35 +387,6 @@ fn whole_package(
     }
     writeln!(out, "}}")?;
     writeln!(out)?;
-    Ok(())
-}
-
-fn reach<'set>(
-    messages: &'set Messages,
-    paths: &Paths<'_>,
-    request: &str,
-    reached: &mut Reached<'set>,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let mut path: Vec<Entered<'set>> = Vec::with_capacity(MESSAGE_DEPTH_MAX);
-    enter(messages, paths, request, &mut path, reached)?;
-    while let Some(on) = path.last_mut() {
-        let Entered { name, message, field_index } = *on;
-        on.field_index += 1;
-        match message.field.get(field_index) {
-            Some(field) if whole_typed(field) => {
-                enter(messages, paths, field.type_name(), &mut path, reached)?;
-            },
-            Some(_) => {},
-            None => {
-                path.pop();
-                if reached.len() >= MESSAGES_COUNT_MAX {
-                    let said = format!("requests reach more than {MESSAGES_COUNT_MAX} messages");
-                    return Err(format!("{name}: {said}").into());
-                }
-                reached.push((name, message));
-            },
-        }
-    }
     Ok(())
 }
 
@@ -372,47 +427,6 @@ enum Value {
 }
 
 impl Value {
-    fn from_field(
-        paths: &Paths<'_>,
-        field: &prost_types::FieldDescriptorProto,
-    ) -> Result<Self, Box<dyn std::error::Error>> {
-        let scalar = match field.r#type() {
-            prost_types::field_descriptor_proto::Type::Double => "f64",
-            prost_types::field_descriptor_proto::Type::Float => "f32",
-            prost_types::field_descriptor_proto::Type::Int64
-            | prost_types::field_descriptor_proto::Type::Sint64
-            | prost_types::field_descriptor_proto::Type::Sfixed64 => "i64",
-            prost_types::field_descriptor_proto::Type::Uint64
-            | prost_types::field_descriptor_proto::Type::Fixed64 => "u64",
-            prost_types::field_descriptor_proto::Type::Int32
-            | prost_types::field_descriptor_proto::Type::Sint32
-            | prost_types::field_descriptor_proto::Type::Sfixed32 => "i32",
-            prost_types::field_descriptor_proto::Type::Uint32
-            | prost_types::field_descriptor_proto::Type::Fixed32 => "u32",
-            prost_types::field_descriptor_proto::Type::Bool => "bool",
-            prost_types::field_descriptor_proto::Type::String => "String",
-            prost_types::field_descriptor_proto::Type::Bytes => "Vec<u8>",
-            prost_types::field_descriptor_proto::Type::Message => {
-                if field.type_name() == EMPTY {
-                    return Ok(Self::Empty);
-                }
-                if let Some(rust) = well_known(field.type_name()) {
-                    return Ok(Self::WellKnown(rust));
-                }
-                let Some(name) = paths.local(field.type_name()) else {
-                    let package = paths.package;
-                    return Err(format!("{}: a message of {package}", field.name()).into());
-                };
-                return Ok(Self::Message(name.to_owned()));
-            },
-            prost_types::field_descriptor_proto::Type::Enum
-            | prost_types::field_descriptor_proto::Type::Group => {
-                return Err(format!("{}: a request holds no enum or group", field.name()).into());
-            },
-        };
-        Ok(Self::Scalar(scalar))
-    }
-
     fn rust(&self, paths: &Paths<'_>) -> String {
         match self {
             Self::Scalar(rust) | Self::WellKnown(rust) => (*rust).to_owned(),
@@ -426,17 +440,16 @@ fn within(value: &str, field: &str) -> String {
     format!("{HELPERS}::within({HELPERS}::Whole::whole({value}), \"{field}\")")
 }
 
-fn one_of(arms: &[&str]) -> String {
-    match arms {
-        [] => String::new(),
-        [only] => (*only).to_owned(),
-        [first @ .., last] => format!("{} or {last}", first.join(", ")),
-    }
-}
-
 struct Oneof<'message> {
     name: &'message str,
-    arms: Vec<(&'message prost_types::FieldDescriptorProto, Value)>,
+    first: (&'message prost_types::FieldDescriptorProto, Value),
+    rest: Vec<(&'message prost_types::FieldDescriptorProto, Value)>,
+}
+
+impl<'message> Oneof<'message> {
+    fn arms(&self) -> impl Iterator<Item = &(&'message prost_types::FieldDescriptorProto, Value)> {
+        std::iter::once(&self.first).chain(&self.rest)
+    }
 }
 
 struct Described<'message> {
@@ -444,38 +457,6 @@ struct Described<'message> {
     module: String,
     fields: Vec<(&'message prost_types::FieldDescriptorProto, Value)>,
     oneofs: Vec<Oneof<'message>>,
-}
-
-fn described<'message>(
-    paths: &Paths<'_>,
-    message: &'message prost_types::DescriptorProto,
-) -> Result<Described<'message>, Box<dyn std::error::Error>> {
-    let name = message.name();
-    let mut fields = Vec::new();
-    let mut oneofs: Vec<Oneof<'_>> = message
-        .oneof_decl
-        .iter()
-        .map(|oneof| Oneof { name: oneof.name(), arms: Vec::new() })
-        .collect();
-    for field in &message.field {
-        let value = Value::from_field(paths, field)?;
-        let oneof_index = field
-            .oneof_index
-            .map(usize::try_from)
-            .transpose()
-            .map_err(|error| format!("{name}.{}: oneof_index: {error}", field.name()))?;
-        match oneof_index {
-            Some(index) if !field.proto3_optional() => match oneofs.get_mut(index) {
-                Some(oneof) => oneof.arms.push((field, value)),
-                None => return Err(format!("{name}.{}: in no oneof declared", field.name()).into()),
-            },
-            Some(_) | None => fields.push((field, value)),
-        }
-    }
-    let arms_count: usize = oneofs.iter().map(|oneof| oneof.arms.len()).sum();
-    assert_eq!(fields.len() + arms_count, message.field.len(), "{name}: each field lands once");
-    oneofs.retain(|oneof| !oneof.arms.is_empty());
-    Ok(Described { name, module: name.to_snake_case(), fields, oneofs })
 }
 
 fn repeated(field: &prost_types::FieldDescriptorProto) -> bool {
@@ -522,7 +503,7 @@ fn whole_oneofs(
     writeln!(out, "pub(crate) mod {module} {{")?;
     for oneof in oneofs {
         writeln!(out, "    pub(crate) enum {} {{", oneof.name.to_upper_camel_case())?;
-        for (field, value) in &oneof.arms {
+        for (field, value) in oneof.arms() {
             let arm = field.name().to_upper_camel_case();
             writeln!(out, "        {arm}({}),", value.rust(paths))?;
         }
@@ -530,33 +511,6 @@ fn whole_oneofs(
     }
     writeln!(out, "}}")?;
     writeln!(out)
-}
-
-fn field_made(field: &prost_types::FieldDescriptorProto, value: &Value) -> String {
-    let rust_name = field.name().to_snake_case();
-    let proto_name = field.name();
-    match value {
-        Value::Scalar(_) => rust_name,
-        Value::Empty | Value::WellKnown(_) if field.proto3_optional() || repeated(field) => {
-            rust_name
-        },
-        Value::Empty | Value::WellKnown(_) => {
-            format!("{rust_name}: {HELPERS}::required({rust_name}, \"{proto_name}\")?")
-        },
-        Value::Message(_) if field.proto3_optional() => {
-            let made = within("value", proto_name);
-            format!("{rust_name}: {rust_name}.map(|value| {made}).transpose()?")
-        },
-        Value::Message(_) if repeated(field) => {
-            let made = within("value", proto_name);
-            let all = "collect::<Result<Vec<_>, _>>()?";
-            format!("{rust_name}: {rust_name}.into_iter().map(|value| {made}).{all}")
-        },
-        Value::Message(_) => {
-            let set = format!("{HELPERS}::required({rust_name}, \"{proto_name}\")?");
-            format!("{rust_name}: {}?", within(&set, proto_name))
-        },
-    }
 }
 
 fn whole_impl(out: &mut String, paths: &Paths<'_>, described: &Described<'_>) -> std::fmt::Result {
@@ -572,14 +526,37 @@ fn whole_impl(out: &mut String, paths: &Paths<'_>, described: &Described<'_>) ->
     writeln!(out, "        let Self {{ {} }} = self;", names.join(", "))?;
     writeln!(out, "        Ok({whole}::{name} {{")?;
     for (field, value) in fields {
-        writeln!(out, "            {},", field_made(field, value))?;
+        let rust_name = field.name().to_snake_case();
+        let proto_name = field.name();
+        let made = match value {
+            Value::Scalar(_) => rust_name,
+            Value::Empty | Value::WellKnown(_) if field.proto3_optional() || repeated(field) => {
+                rust_name
+            },
+            Value::Empty | Value::WellKnown(_) => {
+                format!("{rust_name}: {HELPERS}::required({rust_name}, \"{proto_name}\")?")
+            },
+            Value::Message(_) if field.proto3_optional() => {
+                let whole_value = within("value", proto_name);
+                format!("{rust_name}: {rust_name}.map(|value| {whole_value}).transpose()?")
+            },
+            Value::Message(_) if repeated(field) => {
+                let whole_value = within("value", proto_name);
+                let all = "collect::<Result<Vec<_>, _>>()?";
+                format!("{rust_name}: {rust_name}.into_iter().map(|value| {whole_value}).{all}")
+            },
+            Value::Message(_) => {
+                let set = format!("{HELPERS}::required({rust_name}, \"{proto_name}\")?");
+                format!("{rust_name}: {}?", within(&set, proto_name))
+            },
+        };
+        writeln!(out, "            {made},")?;
     }
     for oneof in oneofs {
-        assert!(!oneof.arms.is_empty(), "{name}.{}: a oneof kept has an arm", oneof.name);
         let rust_name = oneof.name.to_snake_case();
         let enum_name = oneof.name.to_upper_camel_case();
         writeln!(out, "            {rust_name}: match {rust_name} {{")?;
-        for (field, value) in &oneof.arms {
+        for (field, value) in oneof.arms() {
             let arm = field.name().to_upper_camel_case();
             let (bound, made) = match value {
                 Value::Empty => ("()".to_owned(), "()".to_owned()),
@@ -592,8 +569,17 @@ fn whole_impl(out: &mut String, paths: &Paths<'_>, described: &Described<'_>) ->
             let to = format!("{whole}::{module}::{enum_name}::{arm}({made})");
             writeln!(out, "                Some({from}) => {to},")?;
         }
-        let arms: Vec<&str> = oneof.arms.iter().map(|(field, _)| field.name()).collect();
-        let said = format!("a request sets one of {}", one_of(&arms));
+        let listed = match oneof.rest.split_last() {
+            None => oneof.first.0.name().to_owned(),
+            Some(((last, _), between)) => {
+                let leading: Vec<&str> = std::iter::once(&oneof.first)
+                    .chain(between)
+                    .map(|(field, _)| field.name())
+                    .collect();
+                format!("{} or {}", leading.join(", "), last.name())
+            },
+        };
+        let said = format!("a request sets one of {listed}");
         let unset = format!("{HELPERS}::Unset::new(\"{}\", \"{said}\")", oneof.name);
         writeln!(out, "                None => return Err({unset}),")?;
         writeln!(out, "            }},")?;
