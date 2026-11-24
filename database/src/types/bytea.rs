@@ -298,14 +298,14 @@ mod tests {
         type Sealed = crate::types::bytea::SealedBytea<seal::Sensitive>;
 
         let least = seal::OVERHEAD_BYTES + 1;
-        let of = |id: [u8; 2], length: usize| [&id[..], &vec![0xff; length - 2]].concat();
-        for bytes in [of([0, 1], least), of([0, 1], least + 1)] {
+        let padded = |id: [u8; 2], length: usize| [&id[..], &vec![0xff; length - 2]].concat();
+        for bytes in [padded([0, 1], least), padded([0, 1], least + 1)] {
             let taken = Sealed::try_from(bytes.clone()).unwrap();
 
             assert_eq!(&*taken, bytes.as_slice());
             assert_eq!(taken.into_vec(), bytes);
         }
-        let short = Sealed::try_from(of([0, 1], least - 1));
+        let short = Sealed::try_from(padded([0, 1], least - 1));
         assert_eq!(short, Err(crate::types::bytea::SealedByteaError::TooShort(least - 1)));
         assert_eq!(
             Sealed::try_from(Vec::new()),
@@ -314,7 +314,7 @@ mod tests {
         let text = Sealed::try_from(vec![b'1'; least]);
         assert_eq!(text, Err(crate::types::bytea::SealedByteaError::NoKeyId));
         for (id, found) in [([0, 2], 2), ([0, 0], 0), ([0, 0xff], 0xff)] {
-            let refused = Sealed::try_from(of(id, least));
+            let refused = Sealed::try_from(padded(id, least));
             let other = crate::types::bytea::SealedByteaError::OtherClass {
                 found,
                 expected: seal::KeyId::Sensitive,
@@ -322,7 +322,7 @@ mod tests {
             assert_eq!(refused, Err(other), "{id:?}");
         }
         let regular =
-            crate::types::bytea::SealedBytea::<seal::Regular>::try_from(of([0, 1], least))
+            crate::types::bytea::SealedBytea::<seal::Regular>::try_from(padded([0, 1], least))
                 .unwrap_err();
         assert_eq!(
             regular,

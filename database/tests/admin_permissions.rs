@@ -325,9 +325,11 @@ async fn an_admin_s_grants_are_paged_by_id_with_their_method_path() {
 
     let paged = setup.database.read(async move |connection| {
         let page =
-            database::queries::admin_user_permissions::of_admin(connection, other.id, None).await?;
+            database::queries::admin_user_permissions::list_granted_to(connection, other.id, None)
+                .await?;
         let last = page.more_after().map(|grant| *grant.id);
-        let rest = database::queries::admin_user_permissions::of_admin(connection, other.id, last);
+        let rest =
+            database::queries::admin_user_permissions::list_granted_to(connection, other.id, last);
         Ok((page, last, rest.await?))
     });
     let (page, last, rest) = paged.await.unwrap();

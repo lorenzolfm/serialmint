@@ -130,7 +130,7 @@ impl From<axum::extract::rejection::PathRejection> for Refusal {
 
 fn database_refusal(error: &database::Error) -> Refusal {
     tracing::error!(%error, "database error");
-    let failure = crate::failure::DatabaseFailure::of(error);
+    let failure = crate::failure::DatabaseFailure::classify(error);
     let status = match failure {
         crate::failure::DatabaseFailure::Unavailable
         | crate::failure::DatabaseFailure::Conflicted => {

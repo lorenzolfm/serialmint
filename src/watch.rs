@@ -134,7 +134,7 @@ impl Watches {
         Hub(hub)
     }
 
-    fn of(&self, topic: &str) -> Option<&dyn Fanout> {
+    fn find(&self, topic: &str) -> Option<&dyn Fanout> {
         self.hubs.iter().find(|hub| hub.topic().get() == topic).map(|hub| &**hub)
     }
 
@@ -143,7 +143,7 @@ impl Watches {
             tracing::warn!(payload, "a watch's notification that names no key");
             return;
         };
-        if let Some(hub) = self.of(topic) {
+        if let Some(hub) = self.find(topic) {
             hub.changed(key);
         }
     }
@@ -204,7 +204,7 @@ impl<W: Watch> Hub<W> {
             Slot::Gone => return Ok(Opened::NotFound),
             Slot::Unread => unreachable!("an offer of a value leaves one held"),
         };
-        let sent = Sent::of::<W>(&first, self.0.bounds.idle_max);
+        let sent = Sent::after_sending::<W>(&first, self.0.bounds.idle_max);
         Ok(Opened::Watching { first: first.value, watcher: Watcher { subscription, sent } })
     }
 
@@ -438,7 +438,10 @@ enum Sent {
 }
 
 impl Sent {
-    fn of<W: Watch>(versioned: &Versioned<W::Value>, idle_max: std::time::Duration) -> Self {
+    fn after_sending<W: Watch>(
+        versioned: &Versioned<W::Value>,
+        idle_max: std::time::Duration,
+    ) -> Self {
         if W::is_last(&versioned.value) {
             return Self::Last;
         }
@@ -482,7 +485,7 @@ impl<W: Watch> Watcher<W> {
                 Slot::Unread => unreachable!("a watcher is given once its key holds a value"),
             };
             if let Some(newer) = newer {
-                self.sent = Sent::of::<W>(&newer, idle_max);
+                self.sent = Sent::after_sending::<W>(&newer, idle_max);
                 return Ok(newer.value);
             }
             assert!(!woken, "a watcher woke with no newer value");

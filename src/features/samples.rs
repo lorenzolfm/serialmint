@@ -9,7 +9,7 @@ pub struct Sample {
 }
 
 impl Sample {
-    fn of(
+    fn from_stored(
         stored: database::queries::samples::Sample,
         secret: database::types::NonEmptyText,
         note: Option<database::types::NonEmptyText>,
@@ -44,7 +44,7 @@ impl Sample {
         {
             return Err(Error::TagNotSecret);
         }
-        Ok(Self::of(stored, secret, note))
+        Ok(Self::from_stored(stored, secret, note))
     }
 }
 
@@ -125,7 +125,7 @@ pub async fn create(
     });
     match outcome.await? {
         CreateOutcome::Created(stored) => {
-            Ok(CreateOutcome::Created(Sample::of(stored, secret, note)))
+            Ok(CreateOutcome::Created(Sample::from_stored(stored, secret, note)))
         },
         CreateOutcome::SecretTaken => Ok(CreateOutcome::SecretTaken),
     }

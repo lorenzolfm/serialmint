@@ -41,7 +41,7 @@ pub(crate) enum ErrorType {
 }
 
 impl ErrorType {
-    pub(crate) fn of(refusal: &crate::error::Refusal) -> Self {
+    pub(crate) fn classify(refusal: &crate::error::Refusal) -> Self {
         match refusal {
             crate::error::Refusal::Query(diesel::result::Error::DatabaseError(kind, _)) => {
                 Self::refused(*kind)
@@ -150,7 +150,7 @@ impl Answered {
         metrics: &crate::metrics::Metrics,
         refusal: Option<&crate::error::Refusal>,
     ) {
-        let failure = refusal.map(ErrorType::of);
+        let failure = refusal.map(ErrorType::classify);
         metrics.operation(self.call, self.seconds, failure);
         let mut attributes = self.call.attributes(failure);
         attributes.push(opentelemetry::KeyValue::new("db.client.operation.duration", self.seconds));
@@ -223,7 +223,7 @@ mod tests {
                 "row_count",
             ),
         ] {
-            assert_eq!(crate::call::ErrorType::of(&refusal).name(), kind, "{refusal:?}");
+            assert_eq!(crate::call::ErrorType::classify(&refusal).name(), kind, "{refusal:?}");
         }
     }
 }

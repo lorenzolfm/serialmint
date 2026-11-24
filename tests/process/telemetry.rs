@@ -60,7 +60,7 @@ fn without_background(
     others.cloned().collect()
 }
 
-fn of_the_background(statement: &Statement) -> bool {
+fn runs_in_the_background(statement: &Statement) -> bool {
     let (_, file, line, _) = statement;
     let purge = line_of_call("diesel::delete(archived).execute_at_most");
     let expire = line_in(
@@ -271,7 +271,7 @@ fn operation_series(
             );
             ((kind, site.0, site.1, failure), count)
         })
-        .filter(|(statement, _)| !of_the_background(statement))
+        .filter(|(statement, _)| !runs_in_the_background(statement))
         .collect();
     series.sort();
     series

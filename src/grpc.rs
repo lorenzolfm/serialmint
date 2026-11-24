@@ -26,7 +26,7 @@ impl From<crate::parse::FieldError> for tonic::Status {
 
 fn database_status(error: &database::Error) -> tonic::Status {
     tracing::error!(%error, "database error");
-    let failure = crate::failure::DatabaseFailure::of(error);
+    let failure = crate::failure::DatabaseFailure::classify(error);
     let message = failure.message();
     match failure {
         crate::failure::DatabaseFailure::Unavailable => tonic::Status::unavailable(message),

@@ -9,7 +9,7 @@ pub(crate) enum DatabaseFailure {
 }
 
 impl DatabaseFailure {
-    pub(crate) fn of(error: &database::Error) -> Self {
+    pub(crate) fn classify(error: &database::Error) -> Self {
         match error {
             database::Error::Pool(_) => Self::Unavailable,
             database::Error::Query(_) | database::Error::Aborted(_)
@@ -40,7 +40,7 @@ pub(crate) enum SampleFailure<'error> {
 }
 
 impl SampleFailure<'_> {
-    pub(crate) const fn of(error: &scaffold::features::samples::Error) -> SampleFailure<'_> {
+    pub(crate) const fn classify(error: &scaffold::features::samples::Error) -> SampleFailure<'_> {
         match error {
             scaffold::features::samples::Error::Database(error) => SampleFailure::Database(error),
             scaffold::features::samples::Error::Seal(_)

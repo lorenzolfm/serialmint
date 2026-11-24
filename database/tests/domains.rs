@@ -596,11 +596,14 @@ fn a_method_is_one_of_the_admin_service_exactly_when_the_domain_takes_its_path()
 
 #[test]
 fn a_method_of_another_service_is_refused() {
-    let of = |service: &str| database::queries::admin_logs::Method::new(service, "WhoAmI");
+    let method_in = |service: &str| database::queries::admin_logs::Method::new(service, "WhoAmI");
 
-    assert_eq!(of("scaffold.admin.v1.AdminService").unwrap().name(), "WhoAmI");
+    assert_eq!(method_in("scaffold.admin.v1.AdminService").unwrap().name(), "WhoAmI");
     for service in ["scaffold.v1.ScaffoldService", "", "scaffold.admin.v1.AdminServic"] {
-        assert_eq!(of(service), Err(database::queries::admin_logs::NotAMethod::OtherService));
+        assert_eq!(
+            method_in(service),
+            Err(database::queries::admin_logs::NotAMethod::OtherService)
+        );
     }
 }
 
@@ -618,13 +621,13 @@ fn a_commit_is_40_lowercase_hex_digits_exactly_when_the_domain_takes_it() {
         proptest::strategy::Just(digits + 1),
         0..digits + 2
     ];
-    let of = |character: proptest::strategy::BoxedStrategy<char>| {
+    let strings = |character: proptest::strategy::BoxedStrategy<char>| {
         length.clone().prop_flat_map(move |length| {
             proptest::collection::vec(character.clone(), length).prop_map(String::from_iter)
         })
     };
     agrees(
-        &proptest::prop_oneof![of(hex.boxed()), of(character.boxed())],
+        &proptest::prop_oneof![strings(hex.boxed()), strings(character.boxed())],
         "SELECT $1::text::git_commit",
         Clone::clone,
         |text| database::queries::admin_logs::Commit::new(&text).is_ok(),

@@ -406,7 +406,7 @@ fn permission_refused_status(
 fn permission_of(
     method: &str,
 ) -> Result<scaffold::features::admin_permissions::Permission, tonic::Status> {
-    scaffold::features::admin_permissions::Permission::of_path(method)
+    scaffold::features::admin_permissions::Permission::from_path(method)
         .map_err(|error| invalid("method", &error))
 }
 
@@ -534,7 +534,8 @@ impl Admin {
         token: &scaffold::features::admin_sessions::Token,
         rpc: scaffold::features::admin_permissions::Rpc,
     ) -> Result<(), tonic::Status> {
-        let Some(permission) = scaffold::features::admin_permissions::Permission::of(rpc) else {
+        let Some(permission) = scaffold::features::admin_permissions::Permission::from_rpc(rpc)
+        else {
             return Ok(());
         };
         let AdminState { database, .. } = &self.0;

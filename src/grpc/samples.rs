@@ -20,7 +20,7 @@ impl From<crate::failure::SampleRefusal> for tonic::Status {
 }
 
 fn failure_status(error: &scaffold::features::samples::Error) -> tonic::Status {
-    match crate::failure::SampleFailure::of(error) {
+    match crate::failure::SampleFailure::classify(error) {
         crate::failure::SampleFailure::Database(error) => crate::grpc::database_status(error),
         crate::failure::SampleFailure::Internal => {
             tracing::error!(%error, "a sample failed");
@@ -688,7 +688,7 @@ mod tests {
     }
 
     fn uuid() -> impl proptest::strategy::Strategy<Value = String> {
-        let v7 = (v7(), form()).prop_map(|(uuid, form)| form.of(uuid));
+        let v7 = (v7(), form()).prop_map(|(uuid, form)| form.format(uuid));
         proptest::prop_oneof![
             8 => v7,
             1 => proptest::arbitrary::any::<u128>()
@@ -1118,7 +1118,7 @@ mod tests {
     }
 
     impl Form {
-        fn of(self, uuid: uuid::Uuid) -> String {
+        fn format(self, uuid: uuid::Uuid) -> String {
             match self {
                 Self::Hyphenated => uuid.hyphenated().to_string(),
                 Self::Simple => uuid.simple().to_string(),
@@ -1186,9 +1186,9 @@ mod tests {
             .run(&sent(), |sent| {
                 let text = match &sent {
                     Sent::Created(sample, form) => {
-                        form.of(uuid::Uuid::try_parse(&created[*sample].public_id).unwrap())
+                        form.format(uuid::Uuid::try_parse(&created[*sample].public_id).unwrap())
                     },
-                    Sent::Any(uuid, form) => form.of(*uuid),
+                    Sent::Any(uuid, form) => form.format(*uuid),
                     Sent::NoUuid(text) => (*text).to_owned(),
                 };
                 let read = runtime.block_on(store_reads(&look, &text));

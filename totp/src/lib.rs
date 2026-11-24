@@ -361,18 +361,18 @@ mod tests {
     #[test]
     fn a_code_matches_its_step_and_one_either_side_and_says_which() {
         let at = crate::Step::at(1_111_111_111).unwrap();
-        let of = |step: u64| format!("{:06}", secret().code_at(step));
+        let code_at = |step: u64| format!("{:06}", secret().code_at(step));
 
         for offset in [-1_i64, 0, 1] {
             let step = at.get().checked_add_signed(offset).unwrap();
-            assert_eq!(secret().matched(&code(&of(step)), at), Some(crate::Step::new(step)));
+            assert_eq!(secret().matched(&code(&code_at(step)), at), Some(crate::Step::new(step)));
         }
         for offset in [-3_i64, -2, 2, 3] {
             let step = at.get().checked_add_signed(offset).unwrap();
-            assert_eq!(secret().matched(&code(&of(step)), at), None, "{offset}");
+            assert_eq!(secret().matched(&code(&code_at(step)), at), None, "{offset}");
         }
         let other = crate::Secret::from_bytes(&[7; 20]).unwrap();
-        assert_eq!(other.matched(&code(&of(at.get())), at), None);
+        assert_eq!(other.matched(&code(&code_at(at.get())), at), None);
     }
 
     #[test]

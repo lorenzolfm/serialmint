@@ -108,7 +108,7 @@ async fn read_password<Met: Send + 'static, Unmet: Send + 'static>(
 > {
     let Credentials { password, offered, client_address } = credentials;
     let slot = keys.hasher.slot().map_err(crate::features::admin_sessions::Error::Busy)?;
-    let factor = crate::features::admin_totp::Factor::of(offered, keys.indexes);
+    let factor = crate::features::admin_totp::Factor::blind_indexed(offered, keys.indexes);
     let digest = token.digest();
     let found = database.write(async move |connection| {
         let admin =
@@ -341,7 +341,7 @@ async fn judge_passkey(
             return Ok(std::ops::ControlFlow::Break(Refused::NoChallenge));
         },
     }
-    let owner = crate::features::admin_passkeys::Owner::of(admin);
+    let owner = crate::features::admin_passkeys::Owner::from_admin(admin);
     let checked =
         crate::features::admin_passkeys::check(connection, relying_party, owner, asserted).await?;
     let (admin_id, client_address) = (admin.id, fresh.client_address);
@@ -415,8 +415,10 @@ pub(crate) mod tests {
             Ok((admin, totp))
         });
         let (admin, totp) = read.await.unwrap();
-        let factor =
-            crate::features::admin_totp::Factor::of(offered, &blind_index::testing::indexes());
+        let factor = crate::features::admin_totp::Factor::blind_indexed(
+            offered,
+            &blind_index::testing::indexes(),
+        );
         let password = database::queries::admin_user_auth_attempts::PasswordCheck::Matches;
         let second = crate::features::admin_totp::open_for(
             &seal::testing::cipher(),

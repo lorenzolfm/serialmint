@@ -42,7 +42,7 @@ pub(crate) struct Owner {
 }
 
 impl Owner {
-    pub(crate) const fn of(admin: &database::queries::admin_users::ActiveAdmin) -> Self {
+    pub(crate) const fn from_admin(admin: &database::queries::admin_users::ActiveAdmin) -> Self {
         Self { id: admin.id, user_handle: admin.public_id }
     }
 }

@@ -13,7 +13,7 @@ pub(crate) enum Factor {
 }
 
 impl Factor {
-    pub(crate) fn of(offered: Offered, indexes: &blind_index::Indexes) -> Self {
+    pub(crate) fn blind_indexed(offered: Offered, indexes: &blind_index::Indexes) -> Self {
         match offered {
             Offered::Nothing => Self::Nothing,
             Offered::Totp(code) => Self::Totp(code),
@@ -1354,7 +1354,8 @@ pub(crate) mod tests {
         let read = totp_on(&setup).await;
         let cipher = seal::testing::cipher();
         let indexes = blind_index::testing::indexes();
-        let factor = || crate::features::admin_totp::Factor::of(code(&setup, &first), &indexes);
+        let factor =
+            || crate::features::admin_totp::Factor::blind_indexed(code(&setup, &first), &indexes);
         let key = |text: &str| text.parse::<seal::Key>().unwrap();
         let other = seal::Cipher::new(seal::Keys {
             sensitive: key("U1NTU1NTU1NTU1NTU1NTU1NTU1NTU1NTU1NTU1NTU1M="),

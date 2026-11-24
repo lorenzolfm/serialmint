@@ -35,7 +35,7 @@ impl diesel::serialize::ToSql<crate::schema::sql_types::AdminPasskeyCeremony, di
 pub(crate) struct Stored([u8; webauthn::CHALLENGE_BYTES]);
 
 impl Stored {
-    pub(crate) const fn of(challenge: &webauthn::Challenge) -> Self {
+    pub(crate) const fn from_challenge(challenge: &webauthn::Challenge) -> Self {
         Self(*challenge.expose())
     }
 }
@@ -67,7 +67,8 @@ pub async fn begin(
     diesel::delete(pending).execute_at_most_one(connection).await?;
     diesel::insert_into(crate::schema::admin_passkey_challenges::table)
         .values((
-            crate::schema::admin_passkey_challenges::challenge.eq(Stored::of(challenge)),
+            crate::schema::admin_passkey_challenges::challenge
+                .eq(Stored::from_challenge(challenge)),
             crate::schema::admin_passkey_challenges::admin_user_id.eq(admin_user_id),
             crate::schema::admin_passkey_challenges::ceremony.eq(ceremony),
             crate::schema::admin_passkey_challenges::created_at.eq(now),
@@ -91,7 +92,7 @@ pub async fn take(
 ) -> Result<Taken, crate::Error> {
     let now = connection.now();
     let taken = crate::schema::admin_passkey_challenges::table
-        .find(Stored::of(challenge))
+        .find(Stored::from_challenge(challenge))
         .filter(crate::schema::admin_passkey_challenges::admin_user_id.eq(admin_user_id))
         .filter(crate::schema::admin_passkey_challenges::ceremony.eq(ceremony));
     let created_at: Option<time::OffsetDateTime> = diesel::delete(taken)

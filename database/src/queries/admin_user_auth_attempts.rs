@@ -612,7 +612,7 @@ pub async fn passkey_challenge_used(
     connection: &mut crate::ReadConnection<'_>,
     challenge: &webauthn::Challenge,
 ) -> Result<bool, crate::Error> {
-    let stored = crate::queries::admin_passkey_challenges::Stored::of(challenge);
+    let stored = crate::queries::admin_passkey_challenges::Stored::from_challenge(challenge);
     let used = crate::schema::admin_user_auth_attempts::table
         .filter(crate::schema::admin_user_auth_attempts::passkey_challenge.eq(stored));
     diesel::select(diesel::dsl::exists(used)).load_one(connection).await
@@ -627,7 +627,7 @@ pub async fn record_passkey(
 ) -> Result<crate::types::AdminAuthAttemptId, crate::Error> {
     let PasskeyAttempt { kind, stored: outcome, passkey_id } = attempt;
     let now = connection.now();
-    let stored = crate::queries::admin_passkey_challenges::Stored::of(challenge);
+    let stored = crate::queries::admin_passkey_challenges::Stored::from_challenge(challenge);
     diesel::insert_into(crate::schema::admin_user_auth_attempts::table)
         .values((
             crate::schema::admin_user_auth_attempts::admin_user_id.eq(admin_user_id),
@@ -650,7 +650,7 @@ pub async fn record_passkey_sign_in_of_no_admin(
     client_address: ClientAddress,
 ) -> Result<(), crate::Error> {
     let now = connection.now();
-    let stored = crate::queries::admin_passkey_challenges::Stored::of(challenge);
+    let stored = crate::queries::admin_passkey_challenges::Stored::from_challenge(challenge);
     diesel::insert_into(crate::schema::admin_user_auth_attempts::table)
         .values((
             crate::schema::admin_user_auth_attempts::kind.eq(Kind::SignIn),

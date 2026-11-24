@@ -77,19 +77,19 @@ impl Permission {
     pub const SET_CRON_ENABLED: Self = Self(Rpc::SetCronEnabled);
 
     #[must_use]
-    pub const fn of(rpc: Rpc) -> Option<Self> {
+    pub const fn from_rpc(rpc: Rpc) -> Option<Self> {
         match rpc.access() {
             Access::Permissioned => Some(Self(rpc)),
             Access::SelfService => None,
         }
     }
 
-    pub fn of_path(path: &str) -> Result<Self, NotAPermission> {
+    pub fn from_path(path: &str) -> Result<Self, NotAPermission> {
         let name = path.strip_prefix('/').and_then(|path| {
             path.strip_prefix(database::queries::admin_logs::SERVICE)?.strip_prefix('/')
         });
         let rpc = name.and_then(Rpc::named).ok_or(NotAPermission::NoRpc)?;
-        Self::of(rpc).ok_or(NotAPermission::SelfService)
+        Self::from_rpc(rpc).ok_or(NotAPermission::SelfService)
     }
 
     #[must_use]
@@ -437,8 +437,9 @@ pub async fn list(
         let Some(holder) = found else {
             return Ok(ListOutcome::NoAdmin);
         };
-        let page =
-            database::queries::admin_user_permissions::of_admin(connection, holder.id, after);
+        let page = database::queries::admin_user_permissions::list_granted_to(
+            connection, holder.id, after,
+        );
         let page = page.await?;
         let next_after = page.more_after().map(|grant| *grant.id);
         let mut admin_user_ids: Vec<database::types::AdminUserId> = page
@@ -509,7 +510,7 @@ pub(crate) mod tests {
     }
 
     fn permission(name: &str) -> crate::features::admin_permissions::Permission {
-        crate::features::admin_permissions::Permission::of(rpc(name)).unwrap()
+        crate::features::admin_permissions::Permission::from_rpc(rpc(name)).unwrap()
     }
 
     fn path(name: &str) -> String {
@@ -791,7 +792,7 @@ pub(crate) mod tests {
         for name in self_service {
             let access = rpc(name).access();
             assert_eq!(access, crate::features::admin_permissions::Access::SelfService, "{name}");
-            assert_eq!(crate::features::admin_permissions::Permission::of(rpc(name)), None);
+            assert_eq!(crate::features::admin_permissions::Permission::from_rpc(rpc(name)), None);
         }
         for name in permissioned {
             let access = rpc(name).access();
@@ -823,12 +824,13 @@ pub(crate) mod tests {
             "SetCronEnabled",
             "ListCrons",
         ] {
-            let of = crate::features::admin_permissions::Permission::of_path(&path(name));
-            assert_eq!(of, Ok(permission(name)), "{name}");
+            let found = crate::features::admin_permissions::Permission::from_path(&path(name));
+            assert_eq!(found, Ok(permission(name)), "{name}");
         }
         for self_service in ["SignIn", "WhoAmI", "RemoveTotp", "FinishAddPasskey"] {
-            let of = crate::features::admin_permissions::Permission::of_path(&path(self_service));
-            assert_eq!(of, Err(crate::features::admin_permissions::NotAPermission::SelfService));
+            let found =
+                crate::features::admin_permissions::Permission::from_path(&path(self_service));
+            assert_eq!(found, Err(crate::features::admin_permissions::NotAPermission::SelfService));
         }
         for no_rpc in [
             "",
@@ -844,9 +846,9 @@ pub(crate) mod tests {
             "/scaffold.admin.v1.AdminServiceX/GrantPermission",
             "/scaffold.admin.v1.AdminService/Nothing",
         ] {
-            let of = crate::features::admin_permissions::Permission::of_path(no_rpc);
+            let found = crate::features::admin_permissions::Permission::from_path(no_rpc);
             assert_eq!(
-                of,
+                found,
                 Err(crate::features::admin_permissions::NotAPermission::NoRpc),
                 "{no_rpc}"
             );

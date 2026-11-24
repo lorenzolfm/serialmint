@@ -162,7 +162,7 @@ async fn record(
         challenge,
         client_address,
     };
-    let owner = crate::features::admin_passkeys::Owner::of(&admin);
+    let owner = crate::features::admin_passkeys::Owner::from_admin(&admin);
     let checked =
         crate::features::admin_passkeys::check_found(relying_party, owner, &found, asserted);
     let used = match checked {

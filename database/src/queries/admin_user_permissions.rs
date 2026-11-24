@@ -229,7 +229,7 @@ fn grant_of(row: Row) -> Grant {
     Grant { id, method, granted_at, granter, expires_at, revocation }
 }
 
-pub async fn of_admin(
+pub async fn list_granted_to(
     connection: &mut crate::ReadConnection<'_>,
     admin_user_id: crate::types::AdminUserId,
     after: Option<i64>,

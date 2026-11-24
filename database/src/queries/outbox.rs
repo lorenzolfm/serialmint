@@ -104,11 +104,14 @@ impl std::fmt::Display for PolicyError {
 impl std::error::Error for PolicyError {}
 
 impl Policy {
-    pub const DEFAULT: Self =
-        Self::of(12, std::time::Duration::from_secs(1), std::time::Duration::from_mins(10));
+    pub const DEFAULT: Self = Self::new_or_panic(
+        12,
+        std::time::Duration::from_secs(1),
+        std::time::Duration::from_mins(10),
+    );
 
     #[must_use]
-    pub const fn of(
+    pub const fn new_or_panic(
         tries_max: u16,
         pause_first: std::time::Duration,
         pause_max: std::time::Duration,
@@ -180,7 +183,7 @@ impl Policy {
         (tries_max, milliseconds(self.pause_first), milliseconds(self.pause_max))
     }
 
-    fn of_columns(
+    fn from_columns(
         id: MessageId,
         tries_max: crate::types::PositiveSmallint,
         pause_first: crate::types::PositiveInteger,
@@ -651,7 +654,7 @@ fn claimed(row: ClaimedRow, addresses: &[Address], token: crate::types::Uuidv7) 
         pause_max_ms,
     } = row;
     let address = named(id, &address, addresses);
-    let policy = Policy::of_columns(id, tries_max, pause_first_ms, pause_max_ms);
+    let policy = Policy::from_columns(id, tries_max, pause_first_ms, pause_max_ms);
     let Some(tries) = Try::new(*attempts, policy) else {
         unreachable!("{id:?}: try {}", *attempts);
     };
@@ -1221,7 +1224,7 @@ mod tests {
                     i32::try_from(policy.pause_max().as_millis()).unwrap()
                 )
             );
-            assert_eq!(crate::queries::outbox::Policy::of_columns(id, tries, first, max), policy);
+            assert_eq!(crate::queries::outbox::Policy::from_columns(id, tries, first, max), policy);
         }
     }
 

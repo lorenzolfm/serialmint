@@ -232,7 +232,7 @@ fn tag(email: &str) -> database::queries::admin_users::EmailBlindIndex {
 }
 
 fn digest(token: u8) -> database::queries::admin_sessions::TokenDigest {
-    database::queries::admin_sessions::TokenDigest::of(
+    database::queries::admin_sessions::TokenDigest::digest(
         &[token; database::queries::admin_sessions::TOKEN_BYTES],
     )
 }

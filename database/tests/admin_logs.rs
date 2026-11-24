@@ -54,7 +54,7 @@ impl Setup {
     async fn session(&self) -> Result<database::types::AdminSessionId, Failed> {
         self.client().await?.batch_execute(SESSION).await?;
         let token = [SESSION_TOKEN; database::queries::admin_sessions::TOKEN_BYTES];
-        let digest = database::queries::admin_sessions::TokenDigest::of(&token);
+        let digest = database::queries::admin_sessions::TokenDigest::digest(&token);
         let found = self.database.read(async move |connection| {
             database::queries::admin_sessions::find_by_token(connection, &digest).await
         });
@@ -202,14 +202,14 @@ fn a_commit_s_text_is_its_digits() {
 
 #[test]
 fn a_method_s_name_is_at_most_64_bytes() {
-    let of = |name: &str| {
+    let check = |name: &str| {
         database::queries::admin_logs::Method::check(database::queries::admin_logs::SERVICE, name)
     };
     let max = database::queries::admin_logs::METHOD_NAME_BYTES_MAX;
 
-    assert_eq!(of(&"A".repeat(max)), Ok(()));
+    assert_eq!(check(&"A".repeat(max)), Ok(()));
     for bytes in [max + 1, max + 2] {
-        assert_eq!(of(&"A".repeat(bytes)), Err(database::queries::admin_logs::NotAMethod::Name));
+        assert_eq!(check(&"A".repeat(bytes)), Err(database::queries::admin_logs::NotAMethod::Name));
     }
 }
 

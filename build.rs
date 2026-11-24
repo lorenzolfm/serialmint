@@ -372,7 +372,7 @@ enum Value {
 }
 
 impl Value {
-    fn of(
+    fn from_field(
         paths: &Paths<'_>,
         field: &prost_types::FieldDescriptorProto,
     ) -> Result<Self, Box<dyn std::error::Error>> {
@@ -458,7 +458,7 @@ fn described<'message>(
         .map(|oneof| Oneof { name: oneof.name(), arms: Vec::new() })
         .collect();
     for field in &message.field {
-        let value = Value::of(paths, field)?;
+        let value = Value::from_field(paths, field)?;
         let oneof_index = field
             .oneof_index
             .map(usize::try_from)

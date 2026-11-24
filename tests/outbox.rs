@@ -478,7 +478,7 @@ struct Once;
 impl scaffold::outbox::Message for Once {
     const ADDRESS: scaffold::outbox::Address = scaffold::outbox::Address::new("once");
     const TIME_TO_LIVE: Option<scaffold::outbox::TimeToLive> = None;
-    const RETRY: scaffold::outbox::Policy = scaffold::outbox::Policy::of(
+    const RETRY: scaffold::outbox::Policy = scaffold::outbox::Policy::new_or_panic(
         1,
         scaffold::outbox::Policy::DEFAULT.pause_first(),
         scaffold::outbox::Policy::DEFAULT.pause_max(),

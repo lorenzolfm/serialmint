@@ -30,7 +30,7 @@ struct GrpcCode(u8);
 impl GrpcCode {
     const UNKNOWN: Self = Self(2);
 
-    fn of(value: &http::HeaderValue) -> Self {
+    fn parse_or_unknown(value: &http::HeaderValue) -> Self {
         let digits = value.as_bytes();
         let canonical = digits.iter().all(u8::is_ascii_digit)
             && (digits.len() == 1 || digits.first() != Some(&b'0'));
@@ -39,7 +39,10 @@ impl GrpcCode {
     }
 
     fn name(self) -> &'static str {
-        #[expect(clippy::expect_used, reason = "made by `of` and `UNKNOWN`, each in the table")]
+        #[expect(
+            clippy::expect_used,
+            reason = "made by `parse_or_unknown` and `UNKNOWN`, each in the table"
+        )]
         let name = GRPC_CODES.get(usize::from(self.0)).expect("a code that gRPC names");
         name
     }
@@ -300,7 +303,7 @@ impl Record {
             Seen::Grpc { status, .. } => {
                 assert!(status.is_none(), "a response's head is seen once, and first");
                 if let Some(header) = headers.get(GRPC_STATUS) {
-                    *status = Some(GrpcCode::of(header));
+                    *status = Some(GrpcCode::parse_or_unknown(header));
                 }
             },
             Seen::Http { status, .. } => {
@@ -315,7 +318,7 @@ impl Record {
             (&mut self.seen, trailers.get(GRPC_STATUS))
         {
             assert!(status.is_none(), "grpc-status in a response's head and in its trailers");
-            *status = Some(GrpcCode::of(trailer));
+            *status = Some(GrpcCode::parse_or_unknown(trailer));
         }
     }
 
@@ -821,15 +824,16 @@ mod tests {
             "DATA_LOSS",
         ];
         for (number, name) in crate::requests::GRPC_CODES.iter().enumerate() {
-            let code = crate::requests::GrpcCode::of(
+            let code = crate::requests::GrpcCode::parse_or_unknown(
                 &http::HeaderValue::from_str(&number.to_string()).unwrap(),
             );
             assert_eq!(code.name(), *name);
             assert_eq!(code.is_server_error(), server_errors.contains(name), "{name}");
         }
         for unnamed in ["17", "255", "256", "-1", "", "OK", "5 ", "+5", "05", "00"] {
-            let code =
-                crate::requests::GrpcCode::of(&http::HeaderValue::from_str(unnamed).unwrap());
+            let code = crate::requests::GrpcCode::parse_or_unknown(
+                &http::HeaderValue::from_str(unnamed).unwrap(),
+            );
             assert_eq!(code, crate::requests::GrpcCode::UNKNOWN, "{unnamed:?}");
         }
     }

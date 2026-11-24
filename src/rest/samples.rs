@@ -18,7 +18,7 @@ impl From<crate::failure::SampleRefusal> for crate::rest::Refusal {
 }
 
 fn failure_refusal(error: &scaffold::features::samples::Error) -> crate::rest::Refusal {
-    match crate::failure::SampleFailure::of(error) {
+    match crate::failure::SampleFailure::classify(error) {
         crate::failure::SampleFailure::Database(error) => crate::rest::database_refusal(error),
         crate::failure::SampleFailure::Internal => {
             tracing::error!(%error, "a sample failed");

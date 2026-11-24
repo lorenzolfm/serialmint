@@ -31,7 +31,7 @@ impl std::fmt::Debug for TokenDigest {
 
 impl TokenDigest {
     #[must_use]
-    pub fn of(token: &[u8; TOKEN_BYTES]) -> Self {
+    pub fn digest(token: &[u8; TOKEN_BYTES]) -> Self {
         Self(sha2::Sha256::digest(token).into())
     }
 }
@@ -171,9 +171,9 @@ pub async fn end_of(
     admin_user_id: crate::types::AdminUserId,
     end: End,
 ) -> Result<(), crate::Error> {
-    let of = crate::schema::admin_sessions::admin_user_id.eq(admin_user_id);
+    let theirs = crate::schema::admin_sessions::admin_user_id.eq(admin_user_id);
     let open = crate::schema::admin_sessions::ended_at.is_null();
-    let session = crate::schema::admin_sessions::table.filter(of).filter(open);
+    let session = crate::schema::admin_sessions::table.filter(theirs).filter(open);
     let Some(session) = session.select(Session::as_select()).load_at_most_one(connection).await?
     else {
         return Ok(());

@@ -932,7 +932,7 @@ mod tests {
     impl crate::outbox::Message for Once {
         const ADDRESS: crate::outbox::Address = crate::outbox::Address::new("once");
         const TIME_TO_LIVE: Option<crate::outbox::TimeToLive> = None;
-        const RETRY: crate::outbox::Policy = crate::outbox::Policy::of(
+        const RETRY: crate::outbox::Policy = crate::outbox::Policy::new_or_panic(
             1,
             std::time::Duration::from_millis(1),
             std::time::Duration::from_millis(1),

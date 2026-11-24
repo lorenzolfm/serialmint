@@ -115,7 +115,7 @@ impl Tasks {
             unreachable!("no task to fail: none was spawned, or each has failed already");
         };
         let (task, end) = self.set.end(joined);
-        let Some(failure) = Failure::of(task, end) else {
+        let Some(failure) = Failure::from_end(task, end) else {
             unreachable!("{task}: ended after a stop that the set holds back");
         };
         failure
@@ -144,7 +144,7 @@ impl Stopping {
                     },
                     Ok(Some(joined)) => {
                         let (task, end) = set.end(joined);
-                        failures.extend(Failure::of(task, end));
+                        failures.extend(Failure::from_end(task, end));
                     },
                     Err(_elapsed) => {
                         let mut unfinished: Vec<_> = set.names.values().copied().collect();
@@ -220,7 +220,7 @@ pub enum Failure {
 }
 
 impl Failure {
-    fn of(task: &'static str, end: Result<End, tokio::task::JoinError>) -> Option<Self> {
+    fn from_end(task: &'static str, end: Result<End, tokio::task::JoinError>) -> Option<Self> {
         match end {
             Ok(End::Stopped) => None,
             Ok(End::Early) => Some(Self::Ended(task)),

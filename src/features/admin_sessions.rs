@@ -61,7 +61,7 @@ impl Token {
     }
 
     pub(crate) fn digest(&self) -> database::queries::admin_sessions::TokenDigest {
-        database::queries::admin_sessions::TokenDigest::of(&self.0)
+        database::queries::admin_sessions::TokenDigest::digest(&self.0)
     }
 }
 
@@ -193,7 +193,7 @@ struct Found {
 }
 
 impl Found {
-    fn of(
+    fn gated(
         admin: &database::queries::admin_users::Admin,
         locked_until: Option<time::OffsetDateTime>,
         now: database::TransactionAt,
@@ -269,7 +269,7 @@ async fn sign_in_outcome(
     offered: crate::features::admin_totp::Offered,
     client_address: database::queries::admin_user_auth_attempts::ClientAddress,
 ) -> Result<SignInOutcome, Error> {
-    let factor = crate::features::admin_totp::Factor::of(offered, indexes);
+    let factor = crate::features::admin_totp::Factor::blind_indexed(offered, indexes);
     let tag = || database::queries::admin_users::EmailBlindIndex::generate(indexes, email.as_str());
     let read_tag = tag();
     let found = database
@@ -279,7 +279,7 @@ async fn sign_in_outcome(
             )
             .await?;
             let now = connection.now();
-            let admin = found.admin.map(|admin| Found::of(&admin, found.locked_until, now));
+            let admin = found.admin.map(|admin| Found::gated(&admin, found.locked_until, now));
             Ok((admin, found.totp))
         })
         .await?;
@@ -469,7 +469,7 @@ pub enum Authenticated {
 }
 
 impl Authenticated {
-    fn of(
+    fn from_session(
         session: &database::queries::admin_sessions::Session,
         admin: &database::queries::admin_users::ActiveAdmin,
     ) -> Self {
@@ -608,7 +608,7 @@ pub async fn authenticate(
                 if session.last_seen_due(connection.now()) {
                     Answer::Write
                 } else {
-                    Answer::Read(Some(Authenticated::of(&session, &admin)))
+                    Answer::Read(Some(Authenticated::from_session(&session, &admin)))
                 }
             },
         };
@@ -620,7 +620,7 @@ pub async fn authenticate(
             let digest = token.digest();
             let written = database.write(async move |connection| {
                 let found = authenticated(connection, &digest).await?;
-                Ok(found.map(|(session, admin)| Authenticated::of(&session, &admin)))
+                Ok(found.map(|(session, admin)| Authenticated::from_session(&session, &admin)))
             });
             Ok(written.await?)
         },
@@ -676,7 +676,7 @@ pub async fn change_password(
     if new.is(&current) {
         return Ok(ChangePasswordOutcome::SamePassword);
     }
-    let factor = crate::features::admin_totp::Factor::of(offered, indexes);
+    let factor = crate::features::admin_totp::Factor::blind_indexed(offered, indexes);
     let slot = hasher.slot().map_err(Error::Busy)?;
     let digest = token.digest();
     let found = database.write(async move |connection| {
@@ -1770,7 +1770,7 @@ pub(crate) mod tests {
         let offered =
             crate::features::admin_totp::Offered::Totp(totp::testing::code(&secret, step));
         let second = crate::features::admin_totp::Second::Off(
-            crate::features::admin_totp::Factor::of(offered, &indexes),
+            crate::features::admin_totp::Factor::blind_indexed(offered, &indexes),
         );
         let checked = crate::features::admin_sessions::Checked {
             found: crate::features::admin_sessions::Found { hash: hash.clone(), may_sign_in: true },
