@@ -679,24 +679,40 @@ fn a_trace_id_is_16_bytes_not_all_zero_exactly_when_the_domain_takes_it() {
 
 #[test]
 fn a_code_is_one_of_grpc_s_exactly_when_the_domain_takes_it() {
-    let max = i32::from(database::queries::admin_logs::CODE_MAX);
+    let written = [
+        database::queries::admin_logs::Code::Ok,
+        database::queries::admin_logs::Code::Cancelled,
+        database::queries::admin_logs::Code::Unknown,
+        database::queries::admin_logs::Code::InvalidArgument,
+        database::queries::admin_logs::Code::DeadlineExceeded,
+        database::queries::admin_logs::Code::NotFound,
+        database::queries::admin_logs::Code::AlreadyExists,
+        database::queries::admin_logs::Code::PermissionDenied,
+        database::queries::admin_logs::Code::ResourceExhausted,
+        database::queries::admin_logs::Code::FailedPrecondition,
+        database::queries::admin_logs::Code::Aborted,
+        database::queries::admin_logs::Code::OutOfRange,
+        database::queries::admin_logs::Code::Unimplemented,
+        database::queries::admin_logs::Code::Internal,
+        database::queries::admin_logs::Code::Unavailable,
+        database::queries::admin_logs::Code::DataLoss,
+        database::queries::admin_logs::Code::Unauthenticated,
+    ]
+    .map(i16::from);
+    let last = written.iter().copied().max().unwrap();
     agrees(
-        &(-3_i32..max + 4),
+        &(-3_i16..last + 4),
         "SELECT $1::int2::grpc_code",
-        |code| i16::try_from(*code).unwrap(),
-        |code| database::queries::admin_logs::Code::try_from(code).is_ok(),
+        |code| *code,
+        |code| written.contains(&code),
         |code| match *code {
             code if code < 0 => "negative",
-            code if code > max => "past the last",
+            code if code > last => "past the last",
             _ => "a code",
         },
         &["negative", "past the last", "a code"],
     )
     .unwrap();
-    assert_eq!(
-        database::queries::admin_logs::Code::try_from(i32::MAX),
-        Err(database::queries::admin_logs::UnknownCode(i32::MAX))
-    );
 }
 
 #[test]

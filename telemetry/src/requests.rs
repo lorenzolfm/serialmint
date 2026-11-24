@@ -4,52 +4,38 @@ use tracing_opentelemetry::OpenTelemetrySpanExt as _;
 
 const GRPC_STATUS: &str = "grpc-status";
 
-const GRPC_CODES: [&str; 17] = [
-    "OK",
-    "CANCELLED",
-    "UNKNOWN",
-    "INVALID_ARGUMENT",
-    "DEADLINE_EXCEEDED",
-    "NOT_FOUND",
-    "ALREADY_EXISTS",
-    "PERMISSION_DENIED",
-    "RESOURCE_EXHAUSTED",
-    "FAILED_PRECONDITION",
-    "ABORTED",
-    "OUT_OF_RANGE",
-    "UNIMPLEMENTED",
-    "INTERNAL",
-    "UNAVAILABLE",
-    "DATA_LOSS",
-    "UNAUTHENTICATED",
-];
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct GrpcCode(u8);
-
-impl GrpcCode {
-    const UNKNOWN: Self = Self(2);
-
-    fn parse_or_unknown(value: &http::HeaderValue) -> Self {
-        let digits = value.as_bytes();
-        let canonical = digits.iter().all(u8::is_ascii_digit)
-            && (digits.len() == 1 || digits.first() != Some(&b'0'));
-        let code = value.to_str().ok().filter(|_| canonical).and_then(|text| text.parse().ok());
-        code.filter(|&code| usize::from(code) < GRPC_CODES.len()).map_or(Self::UNKNOWN, Self)
+const fn grpc_name(code: tonic::Code) -> &'static str {
+    match code {
+        tonic::Code::Ok => "OK",
+        tonic::Code::Cancelled => "CANCELLED",
+        tonic::Code::Unknown => "UNKNOWN",
+        tonic::Code::InvalidArgument => "INVALID_ARGUMENT",
+        tonic::Code::DeadlineExceeded => "DEADLINE_EXCEEDED",
+        tonic::Code::NotFound => "NOT_FOUND",
+        tonic::Code::AlreadyExists => "ALREADY_EXISTS",
+        tonic::Code::PermissionDenied => "PERMISSION_DENIED",
+        tonic::Code::ResourceExhausted => "RESOURCE_EXHAUSTED",
+        tonic::Code::FailedPrecondition => "FAILED_PRECONDITION",
+        tonic::Code::Aborted => "ABORTED",
+        tonic::Code::OutOfRange => "OUT_OF_RANGE",
+        tonic::Code::Unimplemented => "UNIMPLEMENTED",
+        tonic::Code::Internal => "INTERNAL",
+        tonic::Code::Unavailable => "UNAVAILABLE",
+        tonic::Code::DataLoss => "DATA_LOSS",
+        tonic::Code::Unauthenticated => "UNAUTHENTICATED",
     }
+}
 
-    fn name(self) -> &'static str {
-        #[expect(
-            clippy::expect_used,
-            reason = "made by `parse_or_unknown` and `UNKNOWN`, each in the table"
-        )]
-        let name = GRPC_CODES.get(usize::from(self.0)).expect("a code that gRPC names");
-        name
-    }
-
-    const fn is_server_error(self) -> bool {
-        matches!(self.0, 2 | 4 | 12 | 13 | 14 | 15)
-    }
+const fn is_server_error(code: tonic::Code) -> bool {
+    matches!(
+        code,
+        tonic::Code::Unknown
+            | tonic::Code::DeadlineExceeded
+            | tonic::Code::Unimplemented
+            | tonic::Code::Internal
+            | tonic::Code::Unavailable
+            | tonic::Code::DataLoss
+    )
 }
 
 const HTTP_METHODS: [http::Method; 9] = [
@@ -233,7 +219,7 @@ where
             Seen::Grpc { status, .. } => {
                 assert!(status.is_none(), "a response's head is seen once, and first");
                 if let Some(header) = response.headers().get(GRPC_STATUS) {
-                    *status = Some(GrpcCode::parse_or_unknown(header));
+                    *status = Some(tonic::Code::from_bytes(header.as_bytes()));
                 }
             },
             Seen::Http { status, .. } => {
@@ -279,7 +265,7 @@ impl<B: http_body::Body> http_body::Body for TracedBody<B> {
                         status.is_none(),
                         "grpc-status in a response's head and in its trailers"
                     );
-                    *status = Some(GrpcCode::parse_or_unknown(trailer));
+                    *status = Some(tonic::Code::from_bytes(trailer.as_bytes()));
                 }
             },
             std::task::Poll::Ready(None | Some(Err(_))) => drop(this.record.take()),
@@ -306,7 +292,7 @@ struct Record {
 }
 
 enum Seen {
-    Grpc { method: std::borrow::Cow<'static, str>, status: Option<GrpcCode> },
+    Grpc { method: std::borrow::Cow<'static, str>, status: Option<tonic::Code> },
     Http { method: &'static str, route: Option<String>, status: Option<http::StatusCode> },
 }
 
@@ -318,8 +304,8 @@ impl Drop for Record {
             let trace_id = self.trace_id.map(tracing::field::display);
             match &self.seen {
                 Seen::Grpc { method, status } => {
-                    let code = status.map(GrpcCode::name);
-                    let error = status.filter(|code| code.is_server_error()).map(GrpcCode::name);
+                    let code = status.map(grpc_name);
+                    let error = status.filter(|&code| is_server_error(code)).map(grpc_name);
                     if let Some(code) = code {
                         span.record("rpc.response.status_code", code);
                     }
@@ -800,7 +786,26 @@ mod tests {
     }
 
     #[test]
-    fn a_grpc_code_is_one_that_grpc_names() {
+    fn each_grpc_code_has_the_name_and_class_grpc_gives_it() {
+        let names = [
+            "OK",
+            "CANCELLED",
+            "UNKNOWN",
+            "INVALID_ARGUMENT",
+            "DEADLINE_EXCEEDED",
+            "NOT_FOUND",
+            "ALREADY_EXISTS",
+            "PERMISSION_DENIED",
+            "RESOURCE_EXHAUSTED",
+            "FAILED_PRECONDITION",
+            "ABORTED",
+            "OUT_OF_RANGE",
+            "UNIMPLEMENTED",
+            "INTERNAL",
+            "UNAVAILABLE",
+            "DATA_LOSS",
+            "UNAUTHENTICATED",
+        ];
         let server_errors = [
             "UNKNOWN",
             "DEADLINE_EXCEEDED",
@@ -809,18 +814,14 @@ mod tests {
             "UNAVAILABLE",
             "DATA_LOSS",
         ];
-        for (number, name) in crate::requests::GRPC_CODES.iter().enumerate() {
-            let code = crate::requests::GrpcCode::parse_or_unknown(
-                &http::HeaderValue::from_str(&number.to_string()).unwrap(),
+        for (number, name) in names.iter().enumerate() {
+            let code = tonic::Code::from_bytes(number.to_string().as_bytes());
+            assert_eq!(crate::requests::grpc_name(code), *name);
+            assert_eq!(
+                crate::requests::is_server_error(code),
+                server_errors.contains(name),
+                "{name}"
             );
-            assert_eq!(code.name(), *name);
-            assert_eq!(code.is_server_error(), server_errors.contains(name), "{name}");
-        }
-        for unnamed in ["17", "255", "256", "-1", "", "OK", "5 ", "+5", "05", "00"] {
-            let code = crate::requests::GrpcCode::parse_or_unknown(
-                &http::HeaderValue::from_str(unnamed).unwrap(),
-            );
-            assert_eq!(code, crate::requests::GrpcCode::UNKNOWN, "{unnamed:?}");
         }
     }
 

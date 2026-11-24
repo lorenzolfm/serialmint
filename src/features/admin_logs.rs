@@ -154,7 +154,7 @@ mod tests {
             open(&setup, None, b"").await,
         ];
         for opened in opened {
-            let code = database::queries::admin_logs::Code::try_from(0).unwrap();
+            let code = database::queries::admin_logs::Code::Ok;
             crate::features::admin_logs::answer(&setup.database, opened, code).await.unwrap();
         }
 
@@ -203,7 +203,7 @@ mod tests {
         let setup = crate::features::admin_sessions::tests::setup().await;
         let opened = open(&setup, None, b"").await;
 
-        let code = database::queries::admin_logs::Code::try_from(16).unwrap();
+        let code = database::queries::admin_logs::Code::Unauthenticated;
         crate::features::admin_logs::answer(&setup.database, opened, code).await.unwrap();
 
         assert!(logs(&setup).await[0].ends_with(" 16"), "{:?}", logs(&setup).await);
@@ -217,7 +217,7 @@ mod tests {
             opentelemetry_sdk::metrics::SdkMeterProvider::builder().with_reader(reader).build();
         opentelemetry::global::set_meter_provider(meters.clone());
         let setup = crate::features::admin_sessions::tests::setup().await;
-        let code = database::queries::admin_logs::Code::try_from(0).unwrap();
+        let code = database::queries::admin_logs::Code::Ok;
 
         let answered = open(&setup, None, b"").await;
         crate::features::admin_logs::answer(&setup.database, answered, code).await.unwrap();
@@ -275,7 +275,7 @@ mod tests {
                 };
                 let opened =
                     crate::features::admin_logs::open(database, &cipher, call).await.unwrap();
-                let code = database::queries::admin_logs::Code::try_from(0).unwrap();
+                let code = database::queries::admin_logs::Code::Ok;
                 crate::features::admin_logs::answer(database, opened, code).await.unwrap();
             }
         };

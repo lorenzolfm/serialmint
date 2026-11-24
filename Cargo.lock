@@ -2054,6 +2054,7 @@ dependencies = [
  "opentelemetry_sdk",
  "pin-project-lite",
  "tokio",
+ "tonic",
  "tower",
  "tracing",
  "tracing-opentelemetry",

@@ -574,15 +574,35 @@ impl Admin {
         opened: scaffold::features::admin_logs::Opened,
         result: Result<R, tonic::Status>,
     ) -> Result<R, tonic::Status> {
-        let code = result.as_ref().map_or_else(tonic::Status::code, |_| tonic::Code::Ok);
-        let Ok(code) = database::queries::admin_logs::Code::try_from(i32::from(code)) else {
-            unreachable!("{code:?}: one of gRPC's codes");
-        };
+        let code =
+            logged_code(result.as_ref().map_or_else(tonic::Status::code, |_| tonic::Code::Ok));
         let AdminState { database, .. } = &self.0;
         if let Err(error) = scaffold::features::admin_logs::answer(database, opened, code).await {
             tracing::error!(%error, "an admin's request ran and its log has no code");
         }
         result
+    }
+}
+
+const fn logged_code(code: tonic::Code) -> database::queries::admin_logs::Code {
+    match code {
+        tonic::Code::Ok => database::queries::admin_logs::Code::Ok,
+        tonic::Code::Cancelled => database::queries::admin_logs::Code::Cancelled,
+        tonic::Code::Unknown => database::queries::admin_logs::Code::Unknown,
+        tonic::Code::InvalidArgument => database::queries::admin_logs::Code::InvalidArgument,
+        tonic::Code::DeadlineExceeded => database::queries::admin_logs::Code::DeadlineExceeded,
+        tonic::Code::NotFound => database::queries::admin_logs::Code::NotFound,
+        tonic::Code::AlreadyExists => database::queries::admin_logs::Code::AlreadyExists,
+        tonic::Code::PermissionDenied => database::queries::admin_logs::Code::PermissionDenied,
+        tonic::Code::ResourceExhausted => database::queries::admin_logs::Code::ResourceExhausted,
+        tonic::Code::FailedPrecondition => database::queries::admin_logs::Code::FailedPrecondition,
+        tonic::Code::Aborted => database::queries::admin_logs::Code::Aborted,
+        tonic::Code::OutOfRange => database::queries::admin_logs::Code::OutOfRange,
+        tonic::Code::Unimplemented => database::queries::admin_logs::Code::Unimplemented,
+        tonic::Code::Internal => database::queries::admin_logs::Code::Internal,
+        tonic::Code::Unavailable => database::queries::admin_logs::Code::Unavailable,
+        tonic::Code::DataLoss => database::queries::admin_logs::Code::DataLoss,
+        tonic::Code::Unauthenticated => database::queries::admin_logs::Code::Unauthenticated,
     }
 }
 
@@ -3157,5 +3177,13 @@ mod tests {
                 (set, Some(5)),
             ]
         );
+    }
+
+    #[test]
+    fn a_handler_s_code_is_logged_as_its_wire_number() {
+        for number in 0..17 {
+            let code = crate::grpc::admin::logged_code(tonic::Code::from(number));
+            assert_eq!(i32::from(i16::from(code)), number);
+        }
     }
 }

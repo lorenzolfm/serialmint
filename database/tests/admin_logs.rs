@@ -91,11 +91,8 @@ impl Setup {
     async fn answer(
         &self,
         id: database::types::AdminLogId,
-        code: i32,
+        code: database::queries::admin_logs::Code,
     ) -> Result<(), database::Error> {
-        let Ok(code) = database::queries::admin_logs::Code::try_from(code) else {
-            unreachable!("{code}: a gRPC code");
-        };
         self.database
             .write(async move |connection| {
                 database::queries::admin_logs::answer(connection, id, code).await
@@ -171,9 +168,9 @@ async fn a_log_is_answered_once() {
     let first = setup.log(None, "SignIn", b"", None, None).await.unwrap();
     let second = setup.log(None, "SignIn", b"", None, None).await.unwrap();
 
-    setup.answer(first, 16).await.unwrap();
-    setup.answer(second, 0).await.unwrap();
-    let again = setup.answer(first, 0).await.unwrap_err();
+    setup.answer(first, database::queries::admin_logs::Code::Unauthenticated).await.unwrap();
+    setup.answer(second, database::queries::admin_logs::Code::Ok).await.unwrap();
+    let again = setup.answer(first, database::queries::admin_logs::Code::Ok).await.unwrap_err();
 
     let database::Error::Query(diesel::result::Error::DatabaseError(kind, info)) = again else {
         panic!("{again:?}");
@@ -226,9 +223,5 @@ fn each_refusal_says_what_a_value_has_to_be() {
     assert_eq!(
         database::queries::admin_logs::NotACommit.to_string(),
         "a commit is 40 lowercase hex digits"
-    );
-    assert_eq!(
-        database::queries::admin_logs::UnknownCode(17).to_string(),
-        "17 is no gRPC code, which runs from 0 to 16"
     );
 }

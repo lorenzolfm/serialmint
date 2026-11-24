@@ -191,30 +191,49 @@ impl diesel::serialize::ToSql<crate::schema::sql_types::TraceId, diesel::pg::Pg>
     }
 }
 
-pub const CODE_MAX: u8 = 16;
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, diesel::expression::AsExpression)]
 #[diesel(sql_type = crate::schema::sql_types::GrpcCode)]
-pub struct Code(i16);
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct UnknownCode(pub i32);
-
-impl std::fmt::Display for UnknownCode {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let Self(code) = self;
-        write!(formatter, "{code} is no gRPC code, which runs from 0 to {CODE_MAX}")
-    }
+pub enum Code {
+    Ok,
+    Cancelled,
+    Unknown,
+    InvalidArgument,
+    DeadlineExceeded,
+    NotFound,
+    AlreadyExists,
+    PermissionDenied,
+    ResourceExhausted,
+    FailedPrecondition,
+    Aborted,
+    OutOfRange,
+    Unimplemented,
+    Internal,
+    Unavailable,
+    DataLoss,
+    Unauthenticated,
 }
 
-impl std::error::Error for UnknownCode {}
-
-impl TryFrom<i32> for Code {
-    type Error = UnknownCode;
-
-    fn try_from(code: i32) -> Result<Self, Self::Error> {
-        let known = u8::try_from(code).ok().filter(|code| *code <= CODE_MAX);
-        known.map(|code| Self(i16::from(code))).ok_or(UnknownCode(code))
+impl From<Code> for i16 {
+    fn from(code: Code) -> Self {
+        match code {
+            Code::Ok => 0,
+            Code::Cancelled => 1,
+            Code::Unknown => 2,
+            Code::InvalidArgument => 3,
+            Code::DeadlineExceeded => 4,
+            Code::NotFound => 5,
+            Code::AlreadyExists => 6,
+            Code::PermissionDenied => 7,
+            Code::ResourceExhausted => 8,
+            Code::FailedPrecondition => 9,
+            Code::Aborted => 10,
+            Code::OutOfRange => 11,
+            Code::Unimplemented => 12,
+            Code::Internal => 13,
+            Code::Unavailable => 14,
+            Code::DataLoss => 15,
+            Code::Unauthenticated => 16,
+        }
     }
 }
 
@@ -224,7 +243,7 @@ impl diesel::serialize::ToSql<crate::schema::sql_types::GrpcCode, diesel::pg::Pg
         out: &mut diesel::serialize::Output<'bytes, '_, diesel::pg::Pg>,
     ) -> diesel::serialize::Result {
         diesel::serialize::ToSql::<diesel::sql_types::SmallInt, diesel::pg::Pg>::to_sql(
-            &self.0,
+            &i16::from(*self),
             &mut out.reborrow(),
         )
     }
