@@ -338,6 +338,12 @@ const REFUSALS: &[(&str, &str, tokio_postgres::error::SqlState)] = &[
         tokio_postgres::error::SqlState::CHECK_VIOLATION,
     ),
     (
+        "a cron run that finishes before it starts",
+        "UPDATE cron_runs SET finished_at = started_at - INTERVAL '1 microsecond',
+           outcome = 'success'",
+        tokio_postgres::error::SqlState::CHECK_VIOLATION,
+    ),
+    (
         "a second open run of one cron",
         "INSERT INTO cron_runs (key, interval_ms, slot, started_at, deadline) VALUES (
            'a-cron', 60000, '2026-11-08 12:01:00+00', '2026-11-08 12:01:01+00',

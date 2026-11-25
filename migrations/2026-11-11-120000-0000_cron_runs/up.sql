@@ -25,6 +25,7 @@ CREATE TABLE cron_runs (
     AND (EXTRACT(EPOCH FROM slot) * 1000) % interval_ms = 0
   ),
   CONSTRAINT cron_runs_deadline_after_start CHECK (deadline > started_at),
+  CONSTRAINT cron_runs_finished_after_start CHECK (finished_at >= started_at),
   CONSTRAINT cron_runs_state CHECK (
     CASE
       WHEN outcome IS NULL THEN finished_at IS NULL AND error IS NULL
