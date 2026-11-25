@@ -76,7 +76,35 @@ static PRUNE: Cron = Cron::new(
     "prune-cron-runs",
     PRUNE_INTERVAL,
     std::time::Duration::from_secs(60),
-    |context, stop| Box::pin(prune(context, stop)),
+    |context, stop| {
+        Box::pin(async move {
+            let abandon = async |connection: &mut database::WriteConnection<'_>| {
+                database::queries::cron_runs::abandon_all_overdue(connection, PRUNE_BATCH_ROWS_MAX)
+                    .await
+            };
+            let abandoned = context.database.write(abandon).await?;
+            let batch = || {
+                context.database.write(async |connection| {
+                    let before = connection.now().get() - PRUNE_AFTER;
+                    database::queries::cron_runs::prune_finished_before(
+                        connection,
+                        before,
+                        PRUNE_BATCH_ROWS_MAX,
+                    )
+                    .await
+                })
+            };
+            let deleted =
+                delete_in_batches(&stop, PRUNE_BATCH_ROWS_MAX, PRUNE_BATCHES_MAX, batch).await?;
+            tracing::info!(
+                abandoned,
+                pruned = deleted.rows,
+                "abandoned the overdue runs that no claim did, and pruned those that finished long \
+                 ago"
+            );
+            Ok::<_, Error>(deleted.end)
+        })
+    },
 );
 
 const PRUNE_INTERVAL: std::time::Duration = std::time::Duration::from_hours(1);
@@ -90,31 +118,6 @@ pub const PRUNE_BATCHES_MAX: std::num::NonZeroU16 = std::num::NonZeroU16::new(20
 #[expect(clippy::as_conversions, reason = "two u16s to a u64, which widens, as `From` isn't const")]
 pub const RUNS_PER_PRUNE_MAX: u64 =
     PRUNE_BATCH_ROWS_MAX.get() as u64 * PRUNE_BATCHES_MAX.get() as u64 / 2;
-
-async fn prune(context: Context, stop: stop::Stop) -> Result<JobEnd, Error> {
-    let abandon = async |connection: &mut database::WriteConnection<'_>| {
-        database::queries::cron_runs::abandon_all_overdue(connection, PRUNE_BATCH_ROWS_MAX).await
-    };
-    let abandoned = context.database.write(abandon).await?;
-    let batch = || {
-        context.database.write(async |connection| {
-            let before = connection.now().get() - PRUNE_AFTER;
-            database::queries::cron_runs::prune_finished_before(
-                connection,
-                before,
-                PRUNE_BATCH_ROWS_MAX,
-            )
-            .await
-        })
-    };
-    let deleted = delete_in_batches(&stop, PRUNE_BATCH_ROWS_MAX, PRUNE_BATCHES_MAX, batch).await?;
-    tracing::info!(
-        abandoned,
-        pruned = deleted.rows,
-        "abandoned the overdue runs that no claim did, and pruned those that finished long ago"
-    );
-    Ok(deleted.end)
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Deleted {
@@ -247,12 +250,141 @@ pub async fn run(
         let (context, turn, draining) = (context.clone(), turn.clone(), crons_draining.clone());
         tasks.spawn(cron.key.get(), |stop| async move {
             let writes = Writes { database: context.database.clone(), turn, stop: stop.clone() };
-            keep(cron, &context, &writes, &draining, &stop).await;
+            while !draining.has_begun() {
+                let span = tracing::info_span!(
+                    "cron slot",
+                    cron.key = cron.key.get(),
+                    cron.slot = tracing::field::Empty,
+                    cron.run = tracing::field::Empty,
+                );
+                let slot = async {
+                    let woke = tokio::time::Instant::now();
+                    let (key, interval, timeout) = (cron.key, cron.interval, cron.timeout);
+                    let claimed = writes
+                        .write(async move |connection| {
+                            database::queries::cron_runs::claim(connection, key, interval, timeout)
+                                .await
+                        })
+                        .await;
+                    let answered = tokio::time::Instant::now();
+                    let claim = match claimed {
+                        Ok(claim) => claim,
+                        Err(error) => {
+                            let retry_after = RETRY_AFTER.min(cron.interval.get());
+                            let retry_ms = retry_after.as_millis();
+                            tracing::warn!(
+                                %error,
+                                retry_ms,
+                                "the slot's claim has no answer, so the pod skips it"
+                            );
+                            return answered + retry_after;
+                        },
+                    };
+                    assert!(
+                        claim.slot <= claim.now,
+                        "{} before its slot {}",
+                        claim.now,
+                        claim.slot
+                    );
+                    let span = tracing::Span::current();
+                    span.record("cron.slot", tracing::field::display(claim.slot));
+                    span.record("cron.run", claim.run.label());
+                    if claim.abandoned {
+                        tracing::warn!(
+                            "a run that was overdue, of a pod that looks dead, is abandoned"
+                        );
+                    }
+                    if let database::queries::cron_runs::SlotRun::Claimed(run) = &claim.run {
+                        let deadline = woke + cron.timeout.get();
+                        if stop.is_closed() {
+                            assert!(
+                                draining.has_begun(),
+                                "the drain begins by the stop at the latest"
+                            );
+                        }
+                        let ended = if draining.has_begun() {
+                            database::queries::cron_runs::Ended::Interrupted
+                        } else {
+                            tracing::info!("cron run started");
+                            'job: {
+                                if tokio::time::Instant::now() >= deadline {
+                                    break 'job timed_out(cron.timeout.get());
+                                }
+                                let called =
+                                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                        (cron.job)(context.clone(), stop.clone())
+                                    }));
+                                let job = match called {
+                                    Ok(job) => caught(job),
+                                    Err(payload) => break 'job panicked(&*payload),
+                                };
+                                let stop_wait_over = async {
+                                    stop.closed().await;
+                                    tokio::time::sleep(STOP_WAIT).await;
+                                };
+                                tokio::select! {
+                                    ended = job => ended,
+                                    () = tokio::time::sleep_until(deadline) => {
+                                        timed_out(cron.timeout.get())
+                                    },
+                                    () = stop_wait_over => {
+                                        database::queries::cron_runs::Ended::Interrupted
+                                    },
+                                }
+                            }
+                        };
+                        let outcome = ended.outcome().label();
+                        match &ended {
+                            database::queries::cron_runs::Ended::Failure(error) => {
+                                tracing::warn!(outcome, error = &**error, "cron run ended");
+                            },
+                            database::queries::cron_runs::Ended::Success
+                            | database::queries::cron_runs::Ended::Interrupted => {
+                                tracing::info!(outcome, "cron run ended");
+                            },
+                        }
+                        let run = run.clone();
+                        let finish = writes.write(async move |connection| {
+                            database::queries::cron_runs::finish(connection, &run, &ended).await
+                        });
+                        match finish.await {
+                            Ok(true) => {},
+                            Ok(false) => {
+                                tracing::warn!(
+                                    "the run was closed already, so its end is left out"
+                                );
+                            },
+                            Err(error) => tracing::warn!(%error, "the run's end wasn't written"),
+                        }
+                    }
+                    next_slot_at(answered, &claim, cron.interval, tokio::time::Instant::now())
+                };
+                let next = slot.instrument(span).await;
+                tokio::select! {
+                    biased;
+                    () = draining.begun() => break,
+                    () = tokio::time::sleep_until(next) => {},
+                }
+            }
             stop.closed().await;
             Ok(())
         });
     }
-    let failure = run_until_stopped(&mut tasks, &draining, crons_drain, &stop).await;
+    let failure_before_the_drain = tokio::select! {
+        biased;
+        () = draining.begun() => None,
+        failure = tasks.failure() => Some(failure),
+        () = stop.closed() => unreachable!("the stop came before the drain"),
+    };
+    drop(crons_drain);
+    let failure = if let Some(failure) = failure_before_the_drain {
+        Some(failure)
+    } else {
+        tokio::select! {
+            () = stop.closed() => None,
+            failure = tasks.failure() => Some(failure),
+        }
+    };
     assert!(crons_draining.has_begun());
     if failure.is_none() {
         assert!(stop.is_closed());
@@ -266,81 +398,6 @@ pub async fn run(
     if errors.is_empty() { Ok(()) } else { Err(errors.join("; ").into()) }
 }
 
-async fn run_until_stopped(
-    tasks: &mut stop::Tasks,
-    draining: &stop::Draining,
-    crons_drain: stop::Drain,
-    stop: &stop::Stop,
-) -> Option<stop::Failure> {
-    tokio::select! {
-        biased;
-        () = draining.begun() => {},
-        failure = tasks.failure() => return Some(failure),
-        () = stop.closed() => unreachable!("the stop came before the drain"),
-    }
-    drop(crons_drain);
-    tokio::select! {
-        () = stop.closed() => None,
-        failure = tasks.failure() => Some(failure),
-    }
-}
-
-async fn keep(
-    cron: &'static Cron,
-    context: &Context,
-    writes: &Writes,
-    draining: &stop::Draining,
-    stop: &stop::Stop,
-) {
-    while !draining.has_begun() {
-        let span = tracing::info_span!(
-            "cron slot",
-            cron.key = cron.key.get(),
-            cron.slot = tracing::field::Empty,
-            cron.run = tracing::field::Empty,
-        );
-        let next = slot(cron, context, writes, draining, stop).instrument(span).await;
-        tokio::select! {
-            biased;
-            () = draining.begun() => return,
-            () = tokio::time::sleep_until(next) => {},
-        }
-    }
-}
-
-async fn slot(
-    cron: &'static Cron,
-    context: &Context,
-    writes: &Writes,
-    draining: &stop::Draining,
-    stop: &stop::Stop,
-) -> tokio::time::Instant {
-    let woke = tokio::time::Instant::now();
-    let claimed = writes.claim(cron).await;
-    let answered = tokio::time::Instant::now();
-    let claim = match claimed {
-        Ok(claim) => claim,
-        Err(error) => {
-            let retry_after = RETRY_AFTER.min(cron.interval.get());
-            let retry_ms = retry_after.as_millis();
-            tracing::warn!(%error, retry_ms, "the slot's claim has no answer, so the pod skips it");
-            return answered + retry_after;
-        },
-    };
-    assert!(claim.slot <= claim.now, "{} before its slot {}", claim.now, claim.slot);
-    let span = tracing::Span::current();
-    span.record("cron.slot", tracing::field::display(claim.slot));
-    span.record("cron.run", claim.run.label());
-    if claim.abandoned {
-        tracing::warn!("a run that was overdue, of a pod that looks dead, is abandoned");
-    }
-    if let database::queries::cron_runs::SlotRun::Claimed(run) = &claim.run {
-        let claimed = ClaimedSlot { cron, run: run.clone(), deadline: woke + cron.timeout.get() };
-        claimed.run(context.clone(), writes, draining, stop.clone()).await;
-    }
-    next_slot_at(answered, &claim, cron.interval, tokio::time::Instant::now())
-}
-
 struct Writes {
     database: database::Database,
     turn: std::sync::Arc<tokio::sync::Mutex<()>>,
@@ -348,36 +405,13 @@ struct Writes {
 }
 
 impl Writes {
-    async fn claim(
-        &self,
-        cron: &'static Cron,
-    ) -> Result<database::queries::cron_runs::Claim, WriteError> {
-        let (key, interval, timeout) = (cron.key, cron.interval, cron.timeout);
-        let claim = self.database.write(async move |connection| {
-            database::queries::cron_runs::claim(connection, key, interval, timeout).await
-        });
-        self.in_turn(claim).await
-    }
-
-    async fn finish(
-        &self,
-        run: &database::queries::cron_runs::Claimed,
-        ended: database::queries::cron_runs::Ended,
-    ) -> Result<bool, WriteError> {
-        let run = run.clone();
-        let finish = self.database.write(async move |connection| {
-            database::queries::cron_runs::finish(connection, &run, &ended).await
-        });
-        self.in_turn(finish).await
-    }
-
-    async fn in_turn<T>(
-        &self,
-        write: impl Future<Output = Result<T, database::Error>>,
-    ) -> Result<T, WriteError> {
+    async fn write<T, Body>(&self, body: Body) -> Result<T, WriteError>
+    where
+        Body: AsyncFn(&mut database::WriteConnection<'_>) -> Result<T, database::Error>,
+    {
         let written = async {
             let turn = self.turn.lock().await;
-            let written = write.await;
+            let written = self.database.write(body).await;
             drop(turn);
             written
         };
@@ -432,107 +466,33 @@ fn next_slot_at(
     next
 }
 
-struct ClaimedSlot {
-    cron: &'static Cron,
-    run: database::queries::cron_runs::Claimed,
-    deadline: tokio::time::Instant,
-}
-
-impl ClaimedSlot {
-    async fn run(
-        self,
-        context: Context,
-        writes: &Writes,
-        draining: &stop::Draining,
-        stop: stop::Stop,
-    ) {
-        if stop.is_closed() {
-            assert!(draining.has_begun(), "the drain begins by the stop at the latest");
-        }
-        let ended = if draining.has_begun() {
-            database::queries::cron_runs::Ended::Interrupted
-        } else {
-            tracing::info!("cron run started");
-            self.job(context.clone(), stop).await
-        };
-        let outcome = ended.outcome().label();
-        match &ended {
-            database::queries::cron_runs::Ended::Failure(error) => {
-                tracing::warn!(outcome, error = &**error, "cron run ended");
-            },
-            database::queries::cron_runs::Ended::Success
-            | database::queries::cron_runs::Ended::Interrupted => {
-                tracing::info!(outcome, "cron run ended");
-            },
-        }
-        self.finish(writes, ended).await;
-    }
-
-    async fn job(&self, context: Context, stop: stop::Stop) -> database::queries::cron_runs::Ended {
-        if tokio::time::Instant::now() >= self.deadline {
-            return timed_out(self.cron.timeout.get());
-        }
-        let called = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            (self.cron.job)(context, stop.clone())
-        }));
-        let job = match called {
-            Ok(job) => caught(job),
-            Err(payload) => return panicked(&*payload),
-        };
-        let stop_wait_over = async move {
-            stop.closed().await;
-            tokio::time::sleep(STOP_WAIT).await;
-        };
-        tokio::select! {
-            ended = job => ended,
-            () = tokio::time::sleep_until(self.deadline) => timed_out(self.cron.timeout.get()),
-            () = stop_wait_over => database::queries::cron_runs::Ended::Interrupted,
-        }
-    }
-
-    async fn finish(&self, writes: &Writes, ended: database::queries::cron_runs::Ended) {
-        match writes.finish(&self.run, ended).await {
-            Ok(true) => {},
-            Ok(false) => tracing::warn!("the run was closed already, so its end is left out"),
-            Err(error) => tracing::warn!(%error, "the run's end wasn't written"),
-        }
-    }
-}
-
 fn caught(job: JobFuture) -> impl Future<Output = database::queries::cron_runs::Ended> + Send {
-    let mut job = Guarded(Some(job));
+    let mut guarded = Guarded(Some(job));
     std::future::poll_fn(move |context| {
-        let polled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job.poll(context)));
+        let polled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let Some(job) = guarded.0.as_mut() else {
+                unreachable!("a job's future is held until dropped")
+            };
+            match job.as_mut().poll(context) {
+                std::task::Poll::Pending => std::task::Poll::Pending,
+                std::task::Poll::Ready(Ok(JobEnd::Finished)) => {
+                    std::task::Poll::Ready(database::queries::cron_runs::Ended::Success)
+                },
+                std::task::Poll::Ready(Ok(JobEnd::Interrupted)) => {
+                    std::task::Poll::Ready(database::queries::cron_runs::Ended::Interrupted)
+                },
+                std::task::Poll::Ready(Err(error)) => {
+                    std::task::Poll::Ready(database::queries::cron_runs::Ended::Failure(
+                        database::queries::cron_runs::CronError::cut(&error.to_string()),
+                    ))
+                },
+            }
+        }));
         polled.unwrap_or_else(|payload| std::task::Poll::Ready(panicked(&*payload)))
     })
 }
 
 struct Guarded(Option<JobFuture>);
-
-impl Guarded {
-    fn poll(
-        &mut self,
-        context: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<database::queries::cron_runs::Ended> {
-        let Some(job) = self.0.as_mut() else {
-            unreachable!("a job's future is held until dropped")
-        };
-        match job.as_mut().poll(context) {
-            std::task::Poll::Pending => std::task::Poll::Pending,
-            std::task::Poll::Ready(Ok(JobEnd::Finished)) => {
-                std::task::Poll::Ready(database::queries::cron_runs::Ended::Success)
-            },
-            std::task::Poll::Ready(Ok(JobEnd::Interrupted)) => {
-                std::task::Poll::Ready(database::queries::cron_runs::Ended::Interrupted)
-            },
-            std::task::Poll::Ready(Err(error)) => {
-                std::task::Poll::Ready(database::queries::cron_runs::Ended::Failure(
-                    database::queries::cron_runs::CronError::cut(&error.to_string()),
-                ))
-            },
-        }
-    }
-}
 
 impl Drop for Guarded {
     fn drop(&mut self) {
@@ -564,24 +524,17 @@ mod tests {
         time::OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(seconds)
     }
 
-    fn claim(
-        now: time::OffsetDateTime,
-        slot: time::OffsetDateTime,
-    ) -> database::queries::cron_runs::Claim {
-        database::queries::cron_runs::Claim {
-            now,
-            slot,
-            run: database::queries::cron_runs::SlotRun::Taken,
-            abandoned: false,
-        }
-    }
-
     #[test]
     fn the_next_slot_is_the_first_that_starts_after_now() {
         let interval = std::time::Duration::from_millis(300);
         let every = database::queries::cron_runs::Interval::new(interval);
         let answered = tokio::time::Instant::now();
-        let claimed = claim(at(10) + time::Duration::milliseconds(50), at(10));
+        let claimed = database::queries::cron_runs::Claim {
+            now: at(10) + time::Duration::milliseconds(50),
+            slot: at(10),
+            run: database::queries::cron_runs::SlotRun::Taken,
+            abandoned: false,
+        };
         let next = answered + std::time::Duration::from_millis(250);
 
         assert_eq!(crate::cron::next_slot_at(answered, &claimed, every, answered), next);

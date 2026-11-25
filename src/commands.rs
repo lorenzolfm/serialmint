@@ -206,16 +206,38 @@ async fn create(
             return Err(EMAIL_TAKEN.to_owned());
         },
     };
-    write_password(out, &prepared).map_err(|error| {
+    let password = prepared.password().expose();
+    let length = PASSWORD_LABEL.len() + password.len() + 1;
+    let mut line = zeroize::Zeroizing::new(String::with_capacity(length));
+    line.push_str(PASSWORD_LABEL);
+    line.push_str(password);
+    line.push('\n');
+    assert_eq!(line.len(), length);
+    assert_eq!(line.capacity(), length);
+    let shown =
+        out.flush().and_then(|()| out.write_all(line.as_bytes())).and_then(|()| out.flush());
+    drop(line);
+    shown.map_err(|error| {
         format!("admin create: no admin was made, as its password wasn't shown: {error}")
     })?;
     let outcome = scaffold::features::admins::create(database, prepared, host).await;
     let shown = "and the password shown is of no admin, unless a run again says the email is taken";
     match outcome.map_err(|error| format!("admin create: {error}, {shown}"))? {
         scaffold::features::admins::CreateOutcome::Created(created) => {
-            write_created(out, &created, host).map_err(|error| {
-                format!("the admin was made, and its public id not shown: {error}")
-            })
+            let scaffold::features::admins::Created { public_id, created_at, may_grant } = created;
+            let granted = if may_grant {
+                scaffold::features::admin_permissions::Permission::GRANT.method().to_string()
+            } else {
+                "nothing".to_owned()
+            };
+            writeln!(out, "public id: {}", *public_id)
+                .and_then(|()| writeln!(out, "created at: {created_at}"))
+                .and_then(|()| writeln!(out, "created on: {host}"))
+                .and_then(|()| writeln!(out, "granted: {granted}"))
+                .and_then(|()| out.flush())
+                .map_err(|error| {
+                    format!("the admin was made, and its public id not shown: {error}")
+                })
         },
         scaffold::features::admins::CreateOutcome::EmailTaken => {
             Err(format!("{EMAIL_TAKEN}, and the password shown is of no admin"))
@@ -226,41 +248,6 @@ async fn create(
 const EMAIL_TAKEN: &str = "admin create: an admin has that email already";
 
 const PASSWORD_LABEL: &str = "password: ";
-
-fn write_password(
-    out: &mut impl std::io::Write,
-    prepared: &scaffold::features::admins::Prepared,
-) -> std::io::Result<()> {
-    let password = prepared.password().expose();
-    let length = PASSWORD_LABEL.len() + password.len() + 1;
-    let mut line = zeroize::Zeroizing::new(String::with_capacity(length));
-    line.push_str(PASSWORD_LABEL);
-    line.push_str(password);
-    line.push('\n');
-    assert_eq!(line.len(), length);
-    assert_eq!(line.capacity(), length);
-    out.flush()?;
-    out.write_all(line.as_bytes())?;
-    out.flush()
-}
-
-fn write_created(
-    out: &mut impl std::io::Write,
-    created: &scaffold::features::admins::Created,
-    host: &database::queries::admin_users::Host,
-) -> std::io::Result<()> {
-    let scaffold::features::admins::Created { public_id, created_at, may_grant } = created;
-    writeln!(out, "public id: {}", **public_id)?;
-    writeln!(out, "created at: {created_at}")?;
-    writeln!(out, "created on: {host}")?;
-    if *may_grant {
-        let grant = scaffold::features::admin_permissions::Permission::GRANT.method();
-        writeln!(out, "granted: {grant}")?;
-    } else {
-        writeln!(out, "granted: nothing")?;
-    }
-    out.flush()
-}
 
 #[cfg(test)]
 mod tests {

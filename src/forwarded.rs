@@ -19,26 +19,18 @@ const fn width(address: std::net::IpAddr) -> u8 {
     }
 }
 
-fn mask_v4(prefix: u8) -> u32 {
-    assert!(prefix <= 32, "{prefix}");
-    u32::MAX.checked_shl(32 - u32::from(prefix)).unwrap_or(0)
-}
-
-fn mask_v6(prefix: u8) -> u128 {
-    assert!(prefix <= 128, "{prefix}");
-    u128::MAX.checked_shl(128 - u32::from(prefix)).unwrap_or(0)
-}
-
 impl Network {
     #[must_use]
     pub fn contains(self, address: std::net::IpAddr) -> bool {
         assert!(self.prefix <= width(self.first), "{self:?}: a prefix fits its address");
         match (self.first, address) {
             (std::net::IpAddr::V4(first), std::net::IpAddr::V4(address)) => {
-                u32::from(address) & mask_v4(self.prefix) == u32::from(first)
+                let mask = u32::MAX.checked_shl(32 - u32::from(self.prefix)).unwrap_or(0);
+                u32::from(address) & mask == u32::from(first)
             },
             (std::net::IpAddr::V6(first), std::net::IpAddr::V6(address)) => {
-                u128::from(address) & mask_v6(self.prefix) == u128::from(first)
+                let mask = u128::MAX.checked_shl(128 - u32::from(self.prefix)).unwrap_or(0);
+                u128::from(address) & mask == u128::from(first)
             },
             (std::net::IpAddr::V4(_), std::net::IpAddr::V6(_))
             | (std::net::IpAddr::V6(_), std::net::IpAddr::V4(_)) => false,
@@ -75,14 +67,6 @@ impl std::fmt::Display for NetworkError {
 
 impl std::error::Error for NetworkError {}
 
-fn prefix_of(text: &str) -> Option<u8> {
-    match text.as_bytes() {
-        [b'0'] => Some(0),
-        [b'1'..=b'9', ..] => text.parse().ok(),
-        _ => None,
-    }
-}
-
 impl std::str::FromStr for Network {
     type Err = NetworkError;
 
@@ -102,7 +86,12 @@ impl std::str::FromStr for Network {
         let prefix = match prefix {
             None => width,
             Some(prefix) => {
-                prefix_of(prefix).ok_or_else(|| NetworkError::NotAPrefix(prefix.to_owned()))?
+                let parsed = match prefix.as_bytes() {
+                    [b'0'] => Some(0),
+                    [b'1'..=b'9', ..] => prefix.parse().ok(),
+                    _ => None,
+                };
+                parsed.ok_or_else(|| NetworkError::NotAPrefix(prefix.to_owned()))?
             },
         };
         if prefix > width {
@@ -181,11 +170,6 @@ impl TrustedProxies {
 
 const GARBLED: &str = "";
 
-fn hop(entry: &str) -> Option<std::net::IpAddr> {
-    let entry = entry.trim_matches([' ', '\t']);
-    entry.parse::<std::net::IpAddr>().ok().map(|address| address.to_canonical())
-}
-
 #[must_use]
 pub fn client_address<'header>(
     peer: std::net::IpAddr,
@@ -196,35 +180,30 @@ pub fn client_address<'header>(
     if !trusted.trust(peer) {
         return peer;
     }
-    let client = walk(peer, lines, trusted);
+    let client = 'walk: {
+        let mut last = peer;
+        let hops =
+            lines.rev().flat_map(|line| std::str::from_utf8(line).unwrap_or(GARBLED).rsplit(','));
+        for (walked, entry) in hops.enumerate() {
+            assert!(walked <= HOPS_MAX, "{walked} hops walked");
+            assert!(trusted.trust(last), "{last}: the walk reads past trusted hops only");
+            if walked == HOPS_MAX {
+                break 'walk last;
+            }
+            let entry = entry.trim_matches([' ', '\t']);
+            let Ok(address) = entry.parse::<std::net::IpAddr>() else {
+                break 'walk last;
+            };
+            let address = address.to_canonical();
+            if !trusted.trust(address) {
+                break 'walk address;
+            }
+            last = address;
+        }
+        last
+    };
     assert_eq!(client, client.to_canonical(), "a client's address is canonical");
     client
-}
-
-fn walk<'header>(
-    peer: std::net::IpAddr,
-    lines: impl DoubleEndedIterator<Item = &'header [u8]>,
-    trusted: &TrustedProxies,
-) -> std::net::IpAddr {
-    assert!(trusted.trust(peer), "{peer}: the walk starts at a trusted peer");
-    let mut last = peer;
-    let hops =
-        lines.rev().flat_map(|line| std::str::from_utf8(line).unwrap_or(GARBLED).rsplit(','));
-    for (walked, entry) in hops.enumerate() {
-        assert!(walked <= HOPS_MAX, "{walked} hops walked");
-        assert!(trusted.trust(last), "{last}: the walk reads past trusted hops only");
-        if walked == HOPS_MAX {
-            return last;
-        }
-        let Some(address) = hop(entry) else {
-            return last;
-        };
-        if !trusted.trust(address) {
-            return address;
-        }
-        last = address;
-    }
-    last
 }
 
 #[cfg(test)]

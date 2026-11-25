@@ -39,9 +39,39 @@ impl Booted {
             .spawn()
             .unwrap();
         let (bound, addresses) = tokio::sync::oneshot::channel();
-        let lines = std::sync::Arc::default();
-        let stdout = read_bound(child.stdout.take().unwrap(), bound, std::sync::Arc::clone(&lines));
-        let stderr = read_all(child.stderr.take().unwrap());
+        let lines: std::sync::Arc<std::sync::Mutex<Vec<String>>> = std::sync::Arc::default();
+        let (pipe, lines_so_far) = (child.stdout.take().unwrap(), std::sync::Arc::clone(&lines));
+        let stdout = tokio::spawn(async move {
+            let mut lines = tokio::io::BufReader::new(pipe).lines();
+            let (mut grpc, mut rest, mut admin, mut bound) = (None, None, None, Some(bound));
+            let mut text = String::new();
+            while let Some(line) = lines.next_line().await.unwrap() {
+                let address = |server: &str| {
+                    let (before, after) = line.split_once(" listening address=")?;
+                    let named = before.strip_suffix(server)?;
+                    (named.ends_with(' ') && !named.ends_with(" admin ")).then_some(())?;
+                    after.split_whitespace().next()?.parse::<std::net::SocketAddr>().ok()
+                };
+                grpc = grpc.or_else(|| address("gRPC"));
+                rest = rest.or_else(|| address("REST"));
+                admin = admin.or_else(|| address("admin gRPC"));
+                if let (Some(grpc), Some(rest), Some(admin)) = (grpc, rest, admin)
+                    && let Some(bound) = bound.take()
+                {
+                    let _gone = bound.send(Addresses { grpc, rest, admin });
+                }
+                text.push_str(&line);
+                text.push('\n');
+                lines_so_far.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(line);
+            }
+            text
+        });
+        let mut pipe = child.stderr.take().unwrap();
+        let stderr = tokio::spawn(async move {
+            let mut text = String::new();
+            pipe.read_to_string(&mut text).await.unwrap();
+            text
+        });
         let Ok(Addresses { grpc: grpc_address, rest: rest_address, admin: admin_address }) =
             tokio::time::timeout(crate::WAIT_MAX, addresses).await.unwrap()
         else {
@@ -172,52 +202,10 @@ fn command(
     crate::binary(&crate::directory(name), &all)
 }
 
-fn read_bound(
-    pipe: impl tokio::io::AsyncRead + Unpin + Send + 'static,
-    bound: tokio::sync::oneshot::Sender<Addresses>,
-    lines_so_far: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
-) -> tokio::task::JoinHandle<String> {
-    tokio::spawn(async move {
-        let mut lines = tokio::io::BufReader::new(pipe).lines();
-        let (mut grpc, mut rest, mut admin, mut bound) = (None, None, None, Some(bound));
-        let mut text = String::new();
-        while let Some(line) = lines.next_line().await.unwrap() {
-            let address = |server: &str| {
-                let (before, after) = line.split_once(" listening address=")?;
-                let named = before.strip_suffix(server)?;
-                (named.ends_with(' ') && !named.ends_with(" admin ")).then_some(())?;
-                after.split_whitespace().next()?.parse::<std::net::SocketAddr>().ok()
-            };
-            grpc = grpc.or_else(|| address("gRPC"));
-            rest = rest.or_else(|| address("REST"));
-            admin = admin.or_else(|| address("admin gRPC"));
-            if let (Some(grpc), Some(rest), Some(admin)) = (grpc, rest, admin)
-                && let Some(bound) = bound.take()
-            {
-                let _gone = bound.send(Addresses { grpc, rest, admin });
-            }
-            text.push_str(&line);
-            text.push('\n');
-            lines_so_far.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(line);
-        }
-        text
-    })
-}
-
 pub struct Addresses {
     grpc: std::net::SocketAddr,
     rest: std::net::SocketAddr,
     admin: std::net::SocketAddr,
-}
-
-fn read_all(
-    mut pipe: impl tokio::io::AsyncRead + Unpin + Send + 'static,
-) -> tokio::task::JoinHandle<String> {
-    tokio::spawn(async move {
-        let mut text = String::new();
-        pipe.read_to_string(&mut text).await.unwrap();
-        text
-    })
 }
 
 pub async fn rest(

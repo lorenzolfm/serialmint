@@ -339,8 +339,7 @@ async fn a_drain_marks_the_key_of_each_notification_that_came_already() {
     tokio::time::sleep(QUIET).await;
 
     crate::watch::drain(&mut listener, &watches).unwrap();
-    let changed = |id| hub.0.lock().keys.get(&id).is_some_and(|state| state.changed);
-    assert!(changed(1) && changed(3));
+    assert_eq!(hub.0.lock().take(), [1, 3]);
     assert!(listener.try_next().is_none());
     drop((first, third));
 }
@@ -404,10 +403,12 @@ async fn a_key_is_marked_once_in_order_and_its_mark_goes_with_it() {
     for payload in ["counter 2", "counter 1", "counter 2"] {
         watches.heard(payload);
     }
-    assert_eq!(hub.0.lock().changed, [2, 1]);
+    assert_eq!(hub.0.lock().take(), [2, 1]);
 
+    for payload in ["counter 2", "counter 1"] {
+        watches.heard(payload);
+    }
     drop(two);
-    assert_eq!(hub.0.lock().changed, [1]);
     assert_eq!(hub.0.lock().take(), [1]);
     assert!(!watches.hubs[0].has_changed());
     watches.hubs[0].all_changed();
@@ -464,7 +465,9 @@ async fn a_watch_past_the_most_is_refused_until_one_ends() {
 }
 
 fn keys(hub: &crate::watch::Hub<Counted>) -> usize {
-    hub.0.lock().keys.len()
+    let mut held = hub.0.lock();
+    held.mark_all();
+    held.take().len()
 }
 
 #[tokio::test]
@@ -537,7 +540,7 @@ async fn at_the_stop_every_watch_ends_and_the_listener_closes() {
     set(&client, 2, 1).await;
     let held = || {
         let held = hub.0.lock();
-        let held = held.keys.get(&2).unwrap().sender.borrow();
+        let held = held.sender(&2).unwrap().borrow();
         matches!(
             &*held,
             crate::watch::Slot::Present(held) if held.version == crate::watch::Version::new(2)

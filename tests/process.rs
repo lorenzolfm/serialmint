@@ -194,22 +194,7 @@ const DATABASE: &[(&str, &str)] = &[("DATABASE_URL", NO_DATABASE)];
 
 #[tokio::test]
 async fn a_wrong_setting_stops_the_boot_and_is_named() {
-    for Refused { name, base, over, environment, error } in refusals() {
-        let directory = directory(&format!("a_wrong_setting_stops_the_boot_and_is_named_{name}"));
-        if let Some(base) = base {
-            std::fs::write(directory.join(".env"), base).unwrap();
-        }
-        if let Some(over) = over {
-            std::fs::write(directory.join(".env.override"), over).unwrap();
-        }
-
-        let stderr = refused(&directory, environment).await;
-        assert_eq!(stderr, format!("Error: \"{error}\"\n"), "{name}");
-    }
-}
-
-fn refusals() -> [Refused; 26] {
-    [
+    let refusals: [Refused; 26] = [
         Refused {
             name: "missing",
             base: Some(settings()),
@@ -251,7 +236,7 @@ fn refusals() -> [Refused; 26] {
             over: None,
             environment: DATABASE,
             error: "CIPHER_KEY_SENSITIVE, CIPHER_KEY_REGULAR: one key for Sensitive and Regular, \
-                    where each class has its own",
+                        where each class has its own",
         },
         Refused {
             name: "blind_index_key_not_base64",
@@ -276,7 +261,7 @@ fn refusals() -> [Refused; 26] {
                 ("CIPHER_KEY_SENSITIVE", "XnmfzTlR+QK/vA9cgEemHIUmRaWLYeb8P7EJqUqv0Ps="),
             ],
             error: "CIPHER_KEY_SENSITIVE: the public key that .env tracks, where a deployment sets \
-                    its own",
+                        its own",
         },
         Refused {
             name: "bad",
@@ -319,7 +304,7 @@ fn refusals() -> [Refused; 26] {
             over: None,
             environment: DATABASE,
             error: "DRAIN_SECONDS=5: at most 4, so that what is in flight has 16s to finish within \
-                    the shutdown's 25s",
+                        the shutdown's 25s",
         },
         Refused {
             name: "refusal_floor_past_max",
@@ -352,7 +337,7 @@ fn refusals() -> [Refused; 26] {
             over: None,
             environment: DATABASE,
             error: "TRUSTED_PROXIES=10.0.0.1/8: 10.0.0.1/8 sets bits past its prefix: name its \
-                    first address",
+                        first address",
         },
         Refused {
             name: "protocol",
@@ -380,7 +365,7 @@ fn refusals() -> [Refused; 26] {
                 ("OTEL_EXPORTER_OTLP_METRICS_HEADERS", "authorization=Basic%20hunter2"),
             ],
             error: "OTEL_EXPORTER_OTLP_METRICS_HEADERS: every signal's headers are \
-                    OTEL_EXPORTER_OTLP_HEADERS",
+                        OTEL_EXPORTER_OTLP_HEADERS",
         },
         Refused {
             name: "logs_endpoint_unused",
@@ -391,7 +376,7 @@ fn refusals() -> [Refused; 26] {
             over: None,
             environment: DATABASE,
             error: "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT: set, and OTEL_LOGS_EXPORTER=none sends no \
-                    logs",
+                        logs",
         },
         Refused {
             name: "log_filter",
@@ -399,8 +384,8 @@ fn refusals() -> [Refused; 26] {
             over: None,
             environment: DATABASE,
             error: "RUST_LOG=info,scaffold=loud: error parsing level filter: expected one of \
-                    \\\"off\\\", \\\"error\\\", \\\"warn\\\", \\\"info\\\", \\\"debug\\\", \
-                    \\\"trace\\\", or a number 0-5",
+                        \\\"off\\\", \\\"error\\\", \\\"warn\\\", \\\"info\\\", \\\"debug\\\", \
+                        \\\"trace\\\", or a number 0-5",
         },
         Refused {
             name: "at_the_most",
@@ -416,7 +401,19 @@ fn refusals() -> [Refused; 26] {
             environment: DATABASE,
             error: ".env: over 65535 bytes",
         },
-    ]
+    ];
+    for Refused { name, base, over, environment, error } in refusals {
+        let directory = directory(&format!("a_wrong_setting_stops_the_boot_and_is_named_{name}"));
+        if let Some(base) = base {
+            std::fs::write(directory.join(".env"), base).unwrap();
+        }
+        if let Some(over) = over {
+            std::fs::write(directory.join(".env.override"), over).unwrap();
+        }
+
+        let stderr = refused(&directory, environment).await;
+        assert_eq!(stderr, format!("Error: \"{error}\"\n"), "{name}");
+    }
 }
 
 fn sockets() -> String {
@@ -545,6 +542,7 @@ async fn a_socket_that_cant_be_bound_stops_the_boot_and_is_logged() {
         let stdout = String::from_utf8(output.stdout).unwrap();
         let error = line_of(&stdout, &format!("stopped error={variable}={held_address}: "));
         assert!(error.contains(" ERROR "), "{error}");
+        assert!(!stdout.contains("no time left to flush the telemetry"), "{variable}: {stdout}");
         let logs = collector.logs();
         let stopped = logs.iter().filter(|(_, record)| collector::body(record) == "stopped");
         assert_eq!(stopped.count(), 1, "{variable}: {logs:?}");

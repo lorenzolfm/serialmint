@@ -45,31 +45,6 @@ impl std::fmt::Display for MigrateWaitError {
     }
 }
 
-pub(crate) async fn migrate(
-    database: &database::Database,
-    wait: MigrateWait,
-    signals: &mut crate::shutdown::Signals,
-) -> Result<(), String> {
-    let acquired = tokio::select! {
-        biased;
-        signal = signals.next() => return Err(format!("{} during the boot", signal.name())),
-        () = tokio::time::sleep(wait.get()) => {
-            return Err(format!(
-                "MIGRATE_WAIT_SECONDS={}: the migrations' lock was held for all of it",
-                wait.get().as_secs(),
-            ));
-        },
-        acquired = database.acquire(database::lock::Lock::Migrations) => acquired,
-    };
-    let held = acquired.map_err(|error| format!("the migrations' lock: {error}"))?;
-    let ran = held.migrate().await.map_err(|error| error.to_string())?;
-    for version in &ran {
-        tracing::info!(%version, "migration run");
-    }
-    tracing::info!(count = ran.len(), "migrated");
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     #[test]

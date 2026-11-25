@@ -121,10 +121,7 @@ impl Watches {
     pub fn hub<W: Watch>(&mut self) -> Hub<W> {
         let topic = W::TOPIC;
         assert!(self.hubs.iter().all(|hub| hub.topic() != topic), "{topic:?}: a hub already");
-        let held = std::sync::Mutex::new(Held {
-            keys: std::collections::HashMap::new(),
-            changed: std::collections::VecDeque::new(),
-        });
+        let held = std::sync::Mutex::new(crate::watch::held::Held::new());
         let hub = std::sync::Arc::new(HubState::<W> {
             held,
             bounds: std::sync::Arc::clone(&self.bounds),
@@ -134,16 +131,12 @@ impl Watches {
         Hub(hub)
     }
 
-    fn find(&self, topic: &str) -> Option<&dyn Fanout> {
-        self.hubs.iter().find(|hub| hub.topic().get() == topic).map(|hub| &**hub)
-    }
-
     fn heard(&self, payload: &str) {
         let Some((topic, key)) = payload.split_once(' ') else {
             tracing::warn!(payload, "a watch's notification that names no key");
             return;
         };
-        if let Some(hub) = self.find(topic) {
+        if let Some(hub) = self.hubs.iter().find(|hub| hub.topic().get() == topic) {
             hub.changed(key);
         }
     }
@@ -194,10 +187,10 @@ impl<W: Watch> Hub<W> {
         };
         assert_eq!(read_key, key, "a read of one key gave another");
         let held = self.0.lock();
-        let Some(state) = held.keys.get(&key) else {
+        let Some(sender) = held.sender(&key) else {
             unreachable!("a key is held while it has a watcher: {key:?}");
         };
-        offer(&state.sender, Some(versioned));
+        offer(sender, Some(versioned));
         drop(held);
         let first = match &*subscription.receiver().borrow_and_update() {
             Slot::Present(first) => first.clone(),
@@ -209,21 +202,7 @@ impl<W: Watch> Hub<W> {
     }
 
     fn subscribe(&self, key: W::Key, permit: tokio::sync::OwnedSemaphorePermit) -> Subscription<W> {
-        let mut held = self.0.lock();
-        let receiver = match held.keys.entry(key.clone()) {
-            std::collections::hash_map::Entry::Occupied(occupied) => {
-                occupied.get().sender.subscribe()
-            },
-            std::collections::hash_map::Entry::Vacant(vacant) => {
-                let (sender, receiver) = tokio::sync::watch::channel(Slot::Unread);
-                vacant.insert(KeyState { sender, changed: false });
-                receiver
-            },
-        };
-        let keys = held.keys.len();
-        let streams_max = self.0.bounds.streams_max.get();
-        assert!(keys <= streams_max, "{keys} keys, past the {streams_max} watchers that hold them");
-        drop(held);
+        let receiver = self.0.lock().subscribe(key.clone(), self.0.bounds.streams_max);
         Subscription {
             hub: std::sync::Arc::clone(&self.0),
             key,
@@ -254,107 +233,14 @@ fn offer<V>(sender: &tokio::sync::watch::Sender<Slot<V>>, found: Option<Versione
     assert!(held, "an older value held, or none");
 }
 
-struct KeyState<V> {
-    sender: tokio::sync::watch::Sender<Slot<V>>,
-    changed: bool,
-}
-
 struct HubState<W: Watch> {
-    held: std::sync::Mutex<Held<W>>,
+    held: std::sync::Mutex<crate::watch::held::Held<W>>,
     bounds: std::sync::Arc<Bounds>,
 }
 
-struct Held<W: Watch> {
-    keys: std::collections::HashMap<W::Key, KeyState<W::Value>>,
-    changed: std::collections::VecDeque<W::Key>,
-}
-
-impl<W: Watch> Held<W> {
-    fn mark(&mut self, key: &W::Key) {
-        let Some(state) = self.keys.get_mut(key) else {
-            return;
-        };
-        if state.changed {
-            return;
-        }
-        state.changed = true;
-        self.changed.push_back(key.clone());
-        assert!(self.changed.len() <= self.keys.len(), "a key marked twice: {key:?}");
-    }
-
-    fn mark_all(&mut self) {
-        let Self { keys, changed } = self;
-        for (key, state) in keys.iter_mut() {
-            if state.changed {
-                continue;
-            }
-            state.changed = true;
-            changed.push_back(key.clone());
-        }
-        assert_eq!(changed.len(), keys.len(), "a key marked twice, or one marked and not held");
-    }
-
-    fn take(&mut self) -> Vec<W::Key> {
-        let count = self.changed.len().min(READ_KEYS_MAX);
-        let taken: Vec<W::Key> = self.changed.drain(..count).collect();
-        for key in &taken {
-            let Some(state) = self.keys.get_mut(key) else {
-                unreachable!("a key that is marked is held: {key:?}");
-            };
-            assert!(state.changed, "a key in the queue of changes that isn't marked: {key:?}");
-            state.changed = false;
-        }
-        taken
-    }
-
-    fn remove(&mut self, key: &W::Key) {
-        let Some(state) = self.keys.remove(key) else {
-            unreachable!("a key is held while it has a watcher: {key:?}");
-        };
-        if state.changed {
-            let marked = self.changed.len();
-            self.changed.retain(|changed| changed != key);
-            assert_eq!(self.changed.len() + 1, marked, "a marked key is queued once: {key:?}");
-        }
-        assert!(self.changed.len() <= self.keys.len(), "a key marked and not held");
-    }
-}
-
 impl<W: Watch> HubState<W> {
-    fn lock(&self) -> std::sync::MutexGuard<'_, Held<W>> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, crate::watch::held::Held<W>> {
         self.held.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-
-    async fn read_batch(&self, database: &database::Database) -> Result<(), database::Error> {
-        let changed = self.lock().take();
-        if changed.is_empty() {
-            return Ok(());
-        }
-        assert!(changed.len() <= READ_KEYS_MAX, "{} keys", changed.len());
-        let keys = changed.clone();
-        let read = database.read(async move |connection| W::read(connection, &keys).await).await;
-        let values = match read {
-            Ok(values) => values,
-            Err(error) => {
-                let mut held = self.lock();
-                for key in &changed {
-                    held.mark(key);
-                }
-                return Err(error);
-            },
-        };
-        let mut values = values;
-        let held = self.lock();
-        for key in &changed {
-            let found = values.iter().position(|(found, _)| found == key);
-            let found = found.map(|index| values.swap_remove(index).1);
-            if let Some(state) = held.keys.get(key) {
-                offer(&state.sender, found);
-            }
-        }
-        let asked = changed.len();
-        assert!(values.is_empty(), "a read of {asked} keys gave one that it wasn't asked for");
-        Ok(())
     }
 }
 
@@ -394,14 +280,44 @@ impl<W: Watch> Fanout for HubState<W> {
     }
 
     fn has_changed(&self) -> bool {
-        !self.lock().changed.is_empty()
+        self.lock().has_changed()
     }
 
     fn read_changed<'hub>(
         &'hub self,
         database: &'hub database::Database,
     ) -> std::pin::Pin<Box<dyn Future<Output = Result<(), database::Error>> + Send + 'hub>> {
-        Box::pin(self.read_batch(database))
+        Box::pin(async move {
+            let changed = self.lock().take();
+            if changed.is_empty() {
+                return Ok(());
+            }
+            assert!(changed.len() <= READ_KEYS_MAX, "{} keys", changed.len());
+            let keys = changed.clone();
+            let read =
+                database.read(async move |connection| W::read(connection, &keys).await).await;
+            let mut values = match read {
+                Ok(values) => values,
+                Err(error) => {
+                    let mut held = self.lock();
+                    for key in &changed {
+                        held.mark(key);
+                    }
+                    return Err(error);
+                },
+            };
+            let held = self.lock();
+            for key in &changed {
+                let found = values.iter().position(|(found, _)| found == key);
+                let found = found.map(|index| values.swap_remove(index).1);
+                if let Some(sender) = held.sender(key) {
+                    offer(sender, found);
+                }
+            }
+            let asked = changed.len();
+            assert!(values.is_empty(), "a read of {asked} keys gave one that it wasn't asked for");
+            Ok(())
+        })
     }
 }
 
@@ -422,12 +338,7 @@ impl<W: Watch> Drop for Subscription<W> {
     fn drop(&mut self) {
         let mut held = self.hub.lock();
         drop(self.receiver.take());
-        let Some(state) = held.keys.get(&self.key) else {
-            unreachable!("a key is held while it has a watcher: {:?}", self.key);
-        };
-        if state.sender.receiver_count() == 0 {
-            held.remove(&self.key);
-        }
+        held.release(&self.key);
     }
 }
 
@@ -509,8 +420,97 @@ pub async fn run(
 ) -> Result<(), stop::Error> {
     let session = Session::Paused { until: tokio::time::Instant::now() };
     let mut listening = Listening { watches, database, session };
-    listening.keep(&stop).await;
-    Ok(())
+    let mut read_at = tokio::time::Instant::now();
+    loop {
+        if stop.is_closed() {
+            return Ok(());
+        }
+        listening.listen(&stop).await;
+        if stop.is_closed() {
+            return Ok(());
+        }
+        let mut wake = None;
+        if listening.watches.hubs.iter().any(|hub| hub.has_changed()) {
+            if read_at <= tokio::time::Instant::now() {
+                let mut ended = None;
+                let Listening { watches, database, session } = &mut listening;
+                let read = {
+                    let read = async {
+                        let mut read = Read::Succeeded;
+                        for hub in &watches.hubs {
+                            if let Err(error) = hub.read_changed(database).await {
+                                let topic = hub.topic().get();
+                                tracing::warn!(%error, topic, "a watch's read failed");
+                                read = Read::Failed;
+                            }
+                        }
+                        read
+                    };
+                    let hearing = async {
+                        if let Session::Listening(listener) = session {
+                            ended = Some(loop {
+                                match listener.next().await {
+                                    Ok(payload) => watches.heard(&payload),
+                                    Err(ended) => break ended,
+                                }
+                            });
+                        }
+                        std::future::pending::<std::convert::Infallible>().await
+                    };
+                    tokio::select! {
+                        biased;
+                        () = stop.closed() => Read::Stopped,
+                        read = read => read,
+                        never = hearing => match never {},
+                    }
+                };
+                if let Some(ended) = ended {
+                    listening.listen_again(&ended);
+                }
+                match read {
+                    Read::Succeeded => {},
+                    Read::Failed => read_at = tokio::time::Instant::now() + RETRY_AFTER,
+                    Read::Stopped => return Ok(()),
+                }
+                continue;
+            }
+            wake = Some(read_at);
+        }
+        if let Session::Paused { until } = listening.session {
+            wake = Some(wake.map_or(until, |wake: tokio::time::Instant| wake.min(until)));
+        }
+        let next = async {
+            match &mut listening.session {
+                Session::Listening(listener) => listener.next().await,
+                Session::Paused { .. } => std::future::pending().await,
+            }
+        };
+        let woken = async {
+            match wake {
+                Some(wake) => tokio::time::sleep_until(wake).await,
+                None => std::future::pending().await,
+            }
+        };
+        let next = tokio::select! {
+            biased;
+            () = stop.closed() => return Ok(()),
+            next = next => next,
+            () = woken => continue,
+        };
+        let ended = match next {
+            Ok(payload) => {
+                listening.watches.heard(&payload);
+                match &mut listening.session {
+                    Session::Listening(listener) => drain(listener, &listening.watches).err(),
+                    Session::Paused { .. } => None,
+                }
+            },
+            Err(ended) => Some(ended),
+        };
+        if let Some(ended) = ended {
+            listening.listen_again(&ended);
+        }
+    }
 }
 
 struct Listening {
@@ -536,35 +536,6 @@ enum Read {
 }
 
 impl Listening {
-    async fn keep(&mut self, stop: &stop::Stop) {
-        let mut read_at = tokio::time::Instant::now();
-        loop {
-            if stop.is_closed() {
-                return;
-            }
-            self.listen(stop).await;
-            if stop.is_closed() {
-                return;
-            }
-            let mut wake = None;
-            if self.watches.hubs.iter().any(|hub| hub.has_changed()) {
-                if read_at <= tokio::time::Instant::now() {
-                    match self.read(stop).await {
-                        Read::Succeeded => {},
-                        Read::Failed => read_at = tokio::time::Instant::now() + RETRY_AFTER,
-                        Read::Stopped => return,
-                    }
-                    continue;
-                }
-                wake = Some(read_at);
-            }
-            if let Session::Paused { until } = self.session {
-                wake = Some(wake.map_or(until, |wake: tokio::time::Instant| wake.min(until)));
-            }
-            self.wait(stop, wake).await;
-        }
-    }
-
     async fn listen(&mut self, stop: &stop::Stop) {
         let Session::Paused { until } = self.session else {
             return;
@@ -595,73 +566,6 @@ impl Listening {
         self.session = Session::Paused { until: tokio::time::Instant::now() + RETRY_AFTER };
     }
 
-    async fn read(&mut self, stop: &stop::Stop) -> Read {
-        let mut ended = None;
-        let Self { watches, database, session } = self;
-        let read = {
-            let read = async {
-                let mut read = Read::Succeeded;
-                for hub in &watches.hubs {
-                    if let Err(error) = hub.read_changed(database).await {
-                        tracing::warn!(%error, topic = hub.topic().get(), "a watch's read failed");
-                        read = Read::Failed;
-                    }
-                }
-                read
-            };
-            let hearing = async {
-                if let Session::Listening(listener) = session {
-                    ended = Some(hear(listener, watches).await);
-                }
-                std::future::pending::<std::convert::Infallible>().await
-            };
-            tokio::select! {
-                biased;
-                () = stop.closed() => Read::Stopped,
-                read = read => read,
-                never = hearing => match never {},
-            }
-        };
-        if let Some(ended) = ended {
-            self.listen_again(&ended);
-        }
-        read
-    }
-
-    async fn wait(&mut self, stop: &stop::Stop, wake: Option<tokio::time::Instant>) {
-        let next = async {
-            match &mut self.session {
-                Session::Listening(listener) => listener.next().await,
-                Session::Paused { .. } => std::future::pending().await,
-            }
-        };
-        let woken = async {
-            match wake {
-                Some(wake) => tokio::time::sleep_until(wake).await,
-                None => std::future::pending().await,
-            }
-        };
-        let next = tokio::select! {
-            biased;
-            () = stop.closed() => return,
-            next = next => next,
-            () = woken => return,
-        };
-        let ended = match next {
-            Ok(payload) => {
-                self.watches.heard(&payload);
-                match &mut self.session {
-                    Session::Listening(listener) => drain(listener, &self.watches).err(),
-                    Session::Paused { .. } => None,
-                }
-            },
-            Err(ended) => Some(ended),
-        };
-        if let Some(ended) = ended {
-            self.listen_again(&ended);
-        }
-    }
-
     fn listen_again(&mut self, ended: &database::listen::Ended) {
         self.session = Session::Paused { until: tokio::time::Instant::now() };
         tracing::warn!(error = %ended, "the watches' listener listens again");
@@ -685,17 +589,7 @@ fn drain(
     Ok(())
 }
 
-async fn hear(
-    listener: &mut database::listen::Listener,
-    watches: &Watches,
-) -> database::listen::Ended {
-    loop {
-        match listener.next().await {
-            Ok(payload) => watches.heard(&payload),
-            Err(ended) => return ended,
-        }
-    }
-}
+mod held;
 
 #[cfg(test)]
 mod tests;

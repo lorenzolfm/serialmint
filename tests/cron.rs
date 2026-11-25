@@ -39,17 +39,13 @@ const SWITCHED_ON: [&str; 26] = [
 async fn setup()
 -> (database::testing::TestDatabase, tokio_postgres::Client, database::testing::Switcher) {
     let test_database = database::testing::test_database().await;
-    let client = look(test_database.url()).await;
+    let (client, connection) =
+        tokio_postgres::connect(test_database.url(), tokio_postgres::NoTls).await.unwrap();
+    tokio::spawn(connection);
+    client.batch_execute("SET default_transaction_isolation = 'read committed'").await.unwrap();
     let switcher = database::testing::Switcher::new(test_database.url()).await.unwrap();
     switcher.on(&SWITCHED_ON).await.unwrap();
     (test_database, client, switcher)
-}
-
-async fn look(url: &str) -> tokio_postgres::Client {
-    let (client, connection) = tokio_postgres::connect(url, tokio_postgres::NoTls).await.unwrap();
-    tokio::spawn(connection);
-    client.batch_execute("SET default_transaction_isolation = 'read committed'").await.unwrap();
-    client
 }
 
 fn database_ahead(url: &str, offset: time::Duration) -> database::Database {
@@ -80,14 +76,6 @@ impl Scheduler {
 
     fn on(crons: &'static [scaffold::cron::Cron], url: &str) -> Self {
         Self::start(crons, database_ahead(url, time::Duration::ZERO))
-    }
-
-    fn drain(&mut self) {
-        self.drain = None;
-    }
-
-    async fn failure(&mut self) -> stop::Failure {
-        tokio::time::timeout(WAIT_MAX, self.tasks.failure()).await.unwrap()
     }
 
     async fn stop(self) {
@@ -409,7 +397,7 @@ static PAST_THE_CATCH: [scaffold::cron::Cron; 1] = [scaffold::cron::Cron::new(
 async fn a_cron_s_task_that_fails_ends_the_others_and_fails_the_scheduler() {
     let (test_database, client, _switcher) = setup().await;
     let mut scheduler = Scheduler::on(&PAST_THE_CATCH, test_database.url());
-    let failure = scheduler.failure().await;
+    let failure = tokio::time::timeout(WAIT_MAX, scheduler.tasks.failure()).await.unwrap();
     scheduler.stop().await;
 
     assert_eq!(failure.to_string(), "crons: panics-past-the-catch panicked");
@@ -582,7 +570,7 @@ async fn in_the_drain_no_run_starts_and_a_job_that_runs_runs_on() {
         |runs| matches!(runs, [run] if run.finished_at.is_none()),
     )
     .await;
-    scheduler.drain();
+    drop(scheduler.drain.take());
     let calls = DRAINING_CALLS.load(std::sync::atomic::Ordering::SeqCst);
     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
 
@@ -601,10 +589,6 @@ async fn in_the_drain_no_run_starts_and_a_job_that_runs_runs_on() {
     assert!(other.iter().all(|run| run.outcome.as_deref() == Some("interrupted")), "{claimed:?}");
 }
 
-async fn silent() -> tokio::net::TcpListener {
-    tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap()
-}
-
 static QUEUED: [scaffold::cron::Cron; 1] = [scaffold::cron::Cron::new(
     "queued-behind-the-prune",
     EVERY,
@@ -614,7 +598,7 @@ static QUEUED: [scaffold::cron::Cron; 1] = [scaffold::cron::Cron::new(
 
 #[tokio::test]
 async fn at_the_stop_a_write_that_still_waits_is_dropped_in_time() {
-    let silent = silent().await;
+    let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("postgres://cron@{}/cron", silent.local_addr().unwrap());
     let database = database::Database::build(
         &url,

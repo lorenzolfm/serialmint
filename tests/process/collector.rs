@@ -170,13 +170,6 @@ pub fn text(value: &opentelemetry_proto::tonic::common::v1::AnyValue) -> String 
     }
 }
 
-pub fn resource_attributes(
-    resource: &opentelemetry_proto::tonic::resource::v1::Resource,
-    keys: &[&str],
-) -> Vec<Option<String>> {
-    keys.iter().map(|key| attribute(&resource.attributes, key)).collect()
-}
-
 pub fn hex(id: &[u8]) -> String {
     const DIGITS: &[u8; 16] = b"0123456789abcdef";
     let digits = id.iter().flat_map(|byte| [byte >> 4, byte & 0xf]);

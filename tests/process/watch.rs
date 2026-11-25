@@ -27,15 +27,6 @@ async fn watch(
     watch
 }
 
-async fn archive(channel: tonic::transport::Channel, public_id: &str) -> prost_types::Timestamp {
-    let request = crate::proto::ArchiveSampleRequest { public_id: public_id.to_owned() };
-    let archived = crate::proto::samples_service_client::SamplesServiceClient::new(channel)
-        .archive_sample(request)
-        .await
-        .unwrap();
-    archived.into_inner().sample.unwrap().archived_at.unwrap()
-}
-
 async fn archived_then_ended(
     watch: &mut tonic::Streaming<crate::proto::WatchSampleResponse>,
     at: prost_types::Timestamp,
@@ -62,7 +53,13 @@ async fn a_change_through_either_pod_reaches_the_watches_on_both() {
         let mut on_first = watch(first_channel.clone(), public_id).await;
         let mut on_second = watch(second_channel.clone(), public_id).await;
         let archived_at = tokio::time::Instant::now();
-        let at = archive(through.clone(), public_id).await;
+        let request = crate::proto::ArchiveSampleRequest { public_id: public_id.clone() };
+        let archived =
+            crate::proto::samples_service_client::SamplesServiceClient::new(through.clone())
+                .archive_sample(request)
+                .await
+                .unwrap();
+        let at = archived.into_inner().sample.unwrap().archived_at.unwrap();
         archived_then_ended(&mut on_first, at).await;
         archived_then_ended(&mut on_second, at).await;
         assert!(

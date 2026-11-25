@@ -12,6 +12,7 @@ base64 = { workspace = true }
 blind_index = { workspace = true }
 database = { workspace = true }
 getrandom = { workspace = true }
+indexmap = { workspace = true }
 opentelemetry = { workspace = true, features = ["metrics"] }
 password = { workspace = true }
 prost = { workspace = true }
@@ -124,6 +125,7 @@ heck = { version = "0.5.0", default-features = false }
 hmac = { version = "0.13.0", features = ["zeroize"], default-features = false }
 http = { version = "1.5.0", features = ["std"], default-features = false }
 http-body = { version = "1.1.0", default-features = false }
+indexmap = { version = "2.14.2", features = ["std"], default-features = false }
 keytext = { path = "keytext" }
 opentelemetry = { version = "0.33.1", default-features = false }
 opentelemetry_sdk = { version = "0.33.1", features = [

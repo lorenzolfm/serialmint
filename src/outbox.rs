@@ -39,15 +39,6 @@ pub enum Kind {
     Outside,
 }
 
-impl Kind {
-    const fn name(self) -> &'static str {
-        match self {
-            Self::InDatabase => "in_database",
-            Self::Outside => "outside",
-        }
-    }
-}
-
 #[derive(Debug, PartialEq, Eq)]
 enum Delivered {
     Handled,
@@ -83,11 +74,6 @@ impl Handler {
     #[must_use]
     pub const fn outside<M: Outside>() -> Self {
         Self { address: M::ADDRESS, kind: Kind::Outside, deliver: deliver_outside::<M> }
-    }
-
-    #[must_use]
-    pub const fn address(&self) -> database::queries::outbox::Address {
-        self.address
     }
 
     #[must_use]
@@ -148,7 +134,11 @@ fn deliver_outside<M: Outside>(
             Ok(Err(error)) => return Delivered::Failed(error.to_string()),
             Ok(Ok(())) => {},
         }
-        match writes.finish(claimed.hold()).await {
+        let hold = claimed.hold();
+        let finished = writes.write(async move |connection| {
+            database::queries::outbox::finish(connection, hold).await
+        });
+        match finished.await {
             Ok(true) => Delivered::Handled,
             Ok(false) => Delivered::Lost,
             Err(error) => {
@@ -289,6 +279,17 @@ impl Outbox {
         of_kind.map(|handler| handler.address).collect()
     }
 
+    fn claiming(&self) -> Option<Claiming> {
+        let outside = self.addresses_of(Kind::Outside);
+        let in_database = self.addresses_of(Kind::InDatabase);
+        match (outside.is_empty(), in_database.is_empty()) {
+            (true, true) => None,
+            (false, true) => Some(Claiming::Outside(outside)),
+            (true, false) => Some(Claiming::InDatabase(in_database)),
+            (false, false) => Some(Claiming::Both { outside, in_database }),
+        }
+    }
+
     fn came_full(
         &self,
         addresses: impl IntoIterator<Item = database::queries::outbox::Address>,
@@ -300,14 +301,6 @@ impl Outbox {
             "{in_database} in-database messages"
         );
         outside == usize::from(BATCH.get()) || in_database == usize::from(BATCH_IN_DATABASE.get())
-    }
-
-    fn expired_full(&self, expired: &[database::queries::outbox::Expired]) -> bool {
-        let (outside, in_database) = self.by_kind(expired.iter().map(|expired| expired.address));
-        let most = usize::from(database::queries::outbox::EXPIRED_MAX.get());
-        assert!(outside <= most, "{outside} outside messages expired");
-        assert!(in_database <= most, "{in_database} in-database messages expired");
-        outside == most || in_database == most
     }
 
     fn by_kind(
@@ -349,304 +342,295 @@ impl Writes {
         drop(turn);
         written
     }
-
-    async fn claim(
-        &self,
-        outside: Vec<database::queries::outbox::Address>,
-        in_database: Vec<database::queries::outbox::Address>,
-    ) -> Result<(database::queries::outbox::Claim, tokio::time::Instant), database::Error> {
-        self.write(async move |connection| {
-            let began = tokio::time::Instant::now();
-            let outside = claim_of(connection, &outside, BATCH).await?;
-            let in_database = claim_of(connection, &in_database, BATCH_IN_DATABASE).await?;
-            Ok((merged(outside, in_database), began))
-        })
-        .await
-    }
-
-    async fn finish(&self, hold: database::queries::outbox::Hold) -> Result<bool, database::Error> {
-        self.write(async move |connection| {
-            database::queries::outbox::finish(connection, hold).await
-        })
-        .await
-    }
-
-    async fn fail(
-        &self,
-        hold: database::queries::outbox::Hold,
-        error: database::queries::outbox::OutboxError,
-    ) -> Result<database::queries::outbox::PutBack, database::Error> {
-        self.write(async move |connection| {
-            database::queries::outbox::fail(connection, hold, &error).await
-        })
-        .await
-    }
 }
 
-async fn claim_of(
-    connection: &mut database::WriteConnection<'_>,
-    addresses: &[database::queries::outbox::Address],
-    batch: std::num::NonZeroU16,
-) -> Result<Option<database::queries::outbox::Claim>, database::Error> {
-    if addresses.is_empty() {
-        return Ok(None);
-    }
-    database::queries::outbox::claim(connection, addresses, batch).await.map(Some)
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Claiming {
+    Outside(Vec<database::queries::outbox::Address>),
+    InDatabase(Vec<database::queries::outbox::Address>),
+    Both {
+        outside: Vec<database::queries::outbox::Address>,
+        in_database: Vec<database::queries::outbox::Address>,
+    },
 }
 
 fn merged(
-    outside: Option<database::queries::outbox::Claim>,
-    in_database: Option<database::queries::outbox::Claim>,
+    outside: database::queries::outbox::Claim,
+    in_database: database::queries::outbox::Claim,
 ) -> database::queries::outbox::Claim {
-    match (outside, in_database) {
-        (Some(claim), None) | (None, Some(claim)) => claim,
-        (Some(outside), Some(in_database)) => {
-            assert_eq!(outside.now, in_database.now);
-            let mut messages = outside.messages;
-            messages.extend(in_database.messages);
-            let next_due = outside.next_due.into_iter().chain(in_database.next_due).min();
-            let buried = outside.buried + in_database.buried;
-            let mut expired = outside.expired;
-            expired.extend(in_database.expired);
-            database::queries::outbox::Claim {
-                now: outside.now,
-                messages,
-                expired,
-                buried,
-                next_due,
-            }
-        },
-        (None, None) => unreachable!("a worker with no handler claims nothing"),
-    }
+    assert_eq!(outside.now, in_database.now);
+    let mut messages = outside.messages;
+    messages.extend(in_database.messages);
+    let next_due = outside.next_due.into_iter().chain(in_database.next_due).min();
+    let buried = outside.buried + in_database.buried;
+    let mut expired = outside.expired;
+    expired.extend(in_database.expired);
+    database::queries::outbox::Claim { now: outside.now, messages, expired, buried, next_due }
 }
 
 pub async fn run(outbox: Outbox, context: Context, stop: stop::Stop) -> Result<(), stop::Error> {
-    if outbox.handlers.is_empty() {
+    let Some(claiming) = outbox.claiming() else {
         stop.closed().await;
         return Ok(());
-    }
+    };
     let writes = Writes {
         database: context.database.clone(),
         turn: std::sync::Arc::new(tokio::sync::Mutex::new(())),
     };
-    let mut worker = Worker {
-        outside_addresses: outbox.addresses_of(Kind::Outside),
-        in_database_addresses: outbox.addresses_of(Kind::InDatabase),
-        outbox,
-        context,
-        writes,
-        listener: None,
-        listen_at: tokio::time::Instant::now(),
-    };
-    worker.keep(&stop).await;
-    Ok(())
-}
-
-struct Worker {
-    outbox: Outbox,
-    outside_addresses: Vec<database::queries::outbox::Address>,
-    in_database_addresses: Vec<database::queries::outbox::Address>,
-    context: Context,
-    writes: Writes,
-    listener: Option<database::listen::Listener>,
-    listen_at: tokio::time::Instant,
-}
-
-struct Passed {
-    again: bool,
-    due: Option<tokio::time::Instant>,
-}
-
-impl Worker {
-    async fn keep(&mut self, stop: &stop::Stop) {
-        loop {
-            if stop.is_closed() {
-                return;
-            }
-            self.listen(stop).await;
-            if stop.is_closed() {
-                return;
-            }
-            let passed = self.pass(stop).await;
-            if stop.is_closed() {
-                return;
-            }
-            if passed.again {
-                continue;
-            }
-            let poll_at = tokio::time::Instant::now() + self.outbox.poll_every;
-            let mut wake = passed.due.map_or(poll_at, |due| due.min(poll_at));
-            if self.listener.is_none() {
-                wake = wake.min(self.listen_at);
-            }
-            self.wait(stop, wake).await;
+    let mut session = Session::Paused { until: tokio::time::Instant::now() };
+    loop {
+        if stop.is_closed() {
+            return Ok(());
         }
-    }
-
-    async fn listen(&mut self, stop: &stop::Stop) {
-        if !listens_now(self.listener.is_some(), tokio::time::Instant::now(), self.listen_at) {
-            return;
-        }
-        let made = tokio::select! {
-            biased;
-            () = stop.closed() => return,
-            made = tokio::time::timeout(
-                WAIT_MAX,
-                self.context.database.listen(database::listen::Channel::Outbox),
-            ) => made,
-        };
-        match made {
-            Ok(Ok(listener)) => self.listener = Some(listener),
-            Ok(Err(error)) => {
-                tracing::warn!(%error, "the outbox's worker isn't listening, and polls");
-                self.listen_at = retry_after(tokio::time::Instant::now());
-            },
-            Err(_elapsed) => {
-                tracing::warn!("the outbox's worker didn't listen in time, and polls");
-                self.listen_at = retry_after(tokio::time::Instant::now());
-            },
-        }
-    }
-
-    async fn wait(&mut self, stop: &stop::Stop, wake: tokio::time::Instant) {
-        let notified = async {
-            match &mut self.listener {
-                Some(listener) => listener.notified().await,
-                None => std::future::pending().await,
+        if let Session::Paused { until } = session
+            && pause_ended(until, tokio::time::Instant::now())
+        {
+            let made = tokio::select! {
+                biased;
+                () = stop.closed() => return Ok(()),
+                made = tokio::time::timeout(
+                    WAIT_MAX,
+                    context.database.listen(database::listen::Channel::Outbox),
+                ) => made,
+            };
+            match made {
+                Ok(Ok(listener)) => session = Session::Listening(listener),
+                Ok(Err(error)) => {
+                    tracing::warn!(%error, "the outbox's worker isn't listening, and polls");
+                    let until = retry_after(tokio::time::Instant::now());
+                    session = Session::Paused { until };
+                },
+                Err(_elapsed) => {
+                    tracing::warn!("the outbox's worker didn't listen in time, and polls");
+                    let until = retry_after(tokio::time::Instant::now());
+                    session = Session::Paused { until };
+                },
             }
-        };
-        let notified = tokio::select! {
-            biased;
-            () = stop.closed() => return,
-            notified = notified => notified,
-            () = tokio::time::sleep_until(wake) => return,
-        };
-        let ended = match notified {
-            Ok(()) => {
-                self.listener.as_mut().map(database::listen::Listener::drain).and_then(Result::err)
-            },
-            Err(ended) => Some(ended),
-        };
-        if let Some(ended) = ended {
-            self.listen_again(&ended);
         }
-    }
-
-    fn listen_again(&mut self, ended: &database::listen::Ended) {
-        self.listener = None;
-        assert!(
-            self.listen_at <= tokio::time::Instant::now(),
-            "a listener whose pause hadn't ended"
-        );
-        tracing::warn!(error = %ended, "the outbox's worker listens again");
-    }
-
-    async fn pass(&mut self, stop: &stop::Stop) -> Passed {
-        let mut listener = self.listener.take();
+        if stop.is_closed() {
+            return Ok(());
+        }
         let (mut woken, mut ended) = (false, None);
         let passed = {
             let span = tracing::info_span!("outbox pass", outbox.claimed = tracing::field::Empty);
-            let pass = self.claim_and_deliver().instrument(span);
+            let pass = async {
+                let claiming = claiming.clone();
+                let claimed = writes.write(async move |connection| {
+                    let began = tokio::time::Instant::now();
+                    let claim = match &claiming {
+                        Claiming::Outside(addresses) => {
+                            database::queries::outbox::claim(connection, addresses, BATCH).await?
+                        },
+                        Claiming::InDatabase(addresses) => {
+                            let batch = BATCH_IN_DATABASE;
+                            database::queries::outbox::claim(connection, addresses, batch).await?
+                        },
+                        Claiming::Both { outside, in_database } => {
+                            let outside =
+                                database::queries::outbox::claim(connection, outside, BATCH)
+                                    .await?;
+                            let batch = BATCH_IN_DATABASE;
+                            let in_database =
+                                database::queries::outbox::claim(connection, in_database, batch)
+                                    .await?;
+                            merged(outside, in_database)
+                        },
+                    };
+                    Ok((claim, began))
+                });
+                let claimed = claimed.await;
+                let answered = tokio::time::Instant::now();
+                let (claim, began) = match claimed {
+                    Ok(claimed) => claimed,
+                    Err(error) => {
+                        tracing::warn!(%error, "the outbox's claim failed");
+                        return Passed::Due(Some(retry_after(answered)));
+                    },
+                };
+                let claimed_count = claim.messages.len();
+                tracing::Span::current().record("outbox.claimed", claimed_count);
+                assert!(claim.buried <= BURIED_MAX, "{} buried", claim.buried);
+                if claim.buried > 0 {
+                    tracing::error!(
+                        buried = claim.buried,
+                        "outbox messages are dead, their last try lost"
+                    );
+                }
+                assert!(
+                    claim.expired.len() <= CLAIM_EXPIRED_MAX,
+                    "{} expired",
+                    claim.expired.len()
+                );
+                for database::queries::outbox::Expired { id, address } in &claim.expired {
+                    let (id, address) = (**id, address.get());
+                    tracing::warn!(
+                        message.id = id,
+                        message.address = address,
+                        "an outbox message expired"
+                    );
+                }
+                let came_full = outbox.came_full(
+                    claim.messages.iter().map(database::queries::outbox::Claimed::address),
+                );
+                let expired = claim.expired.iter().map(|expired| expired.address);
+                let (outside_expired, in_database_expired) = outbox.by_kind(expired);
+                let expired_max = usize::from(database::queries::outbox::EXPIRED_MAX.get());
+                assert!(
+                    outside_expired <= expired_max,
+                    "{outside_expired} outside messages expired"
+                );
+                assert!(
+                    in_database_expired <= expired_max,
+                    "{in_database_expired} in-database messages expired"
+                );
+                let expired_full =
+                    outside_expired == expired_max || in_database_expired == expired_max;
+                let again = came_full || expired_full;
+                let due = |at: time::OffsetDateTime| at_instant(answered, claim.now, at);
+                let mut first_due = claim.next_due.map(due);
+
+                let deadline = began + database::queries::outbox::HANDLING_MAX;
+                let mut deliveries = tokio::task::JoinSet::new();
+                for message in claim.messages {
+                    let handler = outbox.handler(message.address());
+                    let kind = match handler.kind {
+                        Kind::InDatabase => "in_database",
+                        Kind::Outside => "outside",
+                    };
+                    let span = tracing::info_span!(
+                        "outbox message",
+                        message.id = %*message.id(),
+                        message.address = message.address().get(),
+                        message.kind = kind,
+                        message.tries = message.tries().get(),
+                    );
+                    let (context, writes) = (context.clone(), writes.clone());
+                    let delivery = async move {
+                        let hold = message.hold();
+                        let delivery =
+                            (handler.deliver)(context, writes.clone(), message, deadline);
+                        match Caught(Some(delivery)).await {
+                            Delivered::Handled => {
+                                tracing::debug!("outbox message handled");
+                                None
+                            },
+                            Delivered::Lost => {
+                                tracing::warn!(
+                                    "an outbox message's claim had passed to another worker"
+                                );
+                                None
+                            },
+                            Delivered::Failed(error) => {
+                                put_back(&writes, hold, &error, &error).await
+                            },
+                            Delivered::Undecoded { type_name, error } => {
+                                let (recorded, logged) = undecoded(type_name, &error);
+                                put_back(&writes, hold, &recorded, &logged).await
+                            },
+                        }
+                    };
+                    deliveries.spawn(delivery.instrument(span));
+                }
+                for _ in 0..claimed_count {
+                    let Some(joined) = deliveries.join_next().await else {
+                        unreachable!("a delivery for each message claimed");
+                    };
+                    let due_again = match joined.map_err(tokio::task::JoinError::try_into_panic) {
+                        Ok(due_again) => due_again,
+                        Err(Ok(panicked)) => std::panic::resume_unwind(panicked),
+                        Err(Err(cancelled)) => unreachable!("a delivery cancelled: {cancelled}"),
+                    };
+                    if let Some(at) = due_again {
+                        let at = due(at);
+                        first_due = Some(first_due.map_or(at, |first| first.min(at)));
+                    }
+                }
+                assert!(deliveries.is_empty());
+                if again { Passed::Again } else { Passed::Due(first_due) }
+            };
             let finished_within = async {
                 stop.closed().await;
                 tokio::time::sleep(FINISHED_WITHIN).await;
             };
             let hearing = async {
-                if let Some(listener) = listener.as_mut() {
+                if let Session::Listening(listener) = &mut session {
                     ended = Some(hear(listener, &mut woken).await);
                 }
                 std::future::pending::<std::convert::Infallible>().await
             };
             tokio::select! {
-                passed = pass => passed,
+                passed = pass.instrument(span) => passed,
                 () = finished_within => {
                     tracing::warn!("the outbox's worker stopped before its messages ended");
-                    Passed { again: false, due: None }
+                    Passed::Stopped
                 },
                 never = hearing => match never {},
             }
         };
-        self.listener = listener;
         if let Some(ended) = ended {
-            self.listen_again(&ended);
+            listen_again(&mut session, &ended);
         }
-        Passed { again: passed.again || woken, due: passed.due }
-    }
-
-    async fn claim_and_deliver(&self) -> Passed {
-        let (outside, in_database) =
-            (self.outside_addresses.clone(), self.in_database_addresses.clone());
-        let claimed = self.writes.claim(outside, in_database).await;
-        let answered = tokio::time::Instant::now();
-        let (claim, began) = match claimed {
-            Ok(claimed) => claimed,
-            Err(error) => {
-                tracing::warn!(%error, "the outbox's claim failed");
-                return Passed { again: false, due: Some(retry_after(answered)) };
-            },
+        let due = match passed {
+            Passed::Stopped => return Ok(()),
+            Passed::Again => continue,
+            Passed::Due(_) if woken => continue,
+            Passed::Due(due) => due,
         };
-        let claimed_count = claim.messages.len();
-        tracing::Span::current().record("outbox.claimed", claimed_count);
-        assert!(claim.buried <= BURIED_MAX, "{} buried", claim.buried);
-        if claim.buried > 0 {
-            tracing::error!(buried = claim.buried, "outbox messages are dead, their last try lost");
+        if stop.is_closed() {
+            return Ok(());
         }
-        log_expired(&claim.expired);
-        let again = self
-            .outbox
-            .came_full(claim.messages.iter().map(database::queries::outbox::Claimed::address))
-            || self.outbox.expired_full(&claim.expired);
-        let due = |at: time::OffsetDateTime| at_instant(answered, claim.now, at);
-        let mut first_due = claim.next_due.map(due);
-
-        let deadline = began + database::queries::outbox::HANDLING_MAX;
-        let mut deliveries = tokio::task::JoinSet::new();
-        for message in claim.messages {
-            let handler = self.outbox.handler(message.address());
-            let span = tracing::info_span!(
-                "outbox message",
-                message.id = %*message.id(),
-                message.address = message.address().get(),
-                message.kind = handler.kind.name(),
-                message.tries = message.tries().get(),
-            );
-            let (context, writes) = (self.context.clone(), self.writes.clone());
-            let delivery = deliver(handler, context, writes, message, deadline);
-            deliveries.spawn(delivery.instrument(span));
+        let poll_at = tokio::time::Instant::now() + outbox.poll_every;
+        let mut wake = due.map_or(poll_at, |due| due.min(poll_at));
+        if let Session::Paused { until } = session {
+            wake = wake.min(until);
         }
-        for _ in 0..claimed_count {
-            let Some(joined) = deliveries.join_next().await else {
-                unreachable!("a delivery for each message claimed");
-            };
-            let due_again = match joined.map_err(tokio::task::JoinError::try_into_panic) {
-                Ok(due_again) => due_again,
-                Err(Ok(panicked)) => std::panic::resume_unwind(panicked),
-                Err(Err(cancelled)) => unreachable!("a delivery cancelled: {cancelled}"),
-            };
-            if let Some(at) = due_again {
-                let at = due(at);
-                first_due = Some(first_due.map_or(at, |first| first.min(at)));
+        let notified = async {
+            match &mut session {
+                Session::Listening(listener) => listener.notified().await,
+                Session::Paused { .. } => std::future::pending().await,
             }
+        };
+        let notified = tokio::select! {
+            biased;
+            () = stop.closed() => return Ok(()),
+            notified = notified => notified,
+            () = tokio::time::sleep_until(wake) => continue,
+        };
+        let ended = match notified {
+            Ok(()) => match &mut session {
+                Session::Listening(listener) => listener.drain().err(),
+                Session::Paused { .. } => None,
+            },
+            Err(ended) => Some(ended),
+        };
+        if let Some(ended) = ended {
+            listen_again(&mut session, &ended);
         }
-        assert!(deliveries.is_empty());
-        Passed { again, due: first_due }
     }
 }
 
-fn log_expired(expired: &[database::queries::outbox::Expired]) {
-    assert!(expired.len() <= CLAIM_EXPIRED_MAX, "{} expired", expired.len());
-    for database::queries::outbox::Expired { id, address } in expired {
-        let (id, address) = (**id, address.get());
-        tracing::warn!(message.id = id, message.address = address, "an outbox message expired");
-    }
+enum Passed {
+    Again,
+    Due(Option<tokio::time::Instant>),
+    Stopped,
 }
 
-fn listens_now(
-    listening: bool,
-    now: tokio::time::Instant,
-    listen_at: tokio::time::Instant,
-) -> bool {
-    !listening && now >= listen_at
+#[expect(
+    clippy::large_enum_variant,
+    reason = "one for the process, so what a paused one leaves unused is held once, and not boxed"
+)]
+enum Session {
+    Listening(database::listen::Listener),
+    Paused { until: tokio::time::Instant },
+}
+
+fn listen_again(session: &mut Session, ended: &database::listen::Ended) {
+    *session = Session::Paused { until: tokio::time::Instant::now() };
+    tracing::warn!(error = %ended, "the outbox's worker listens again");
+}
+
+fn pause_ended(until: tokio::time::Instant, now: tokio::time::Instant) -> bool {
+    until <= now
 }
 
 async fn hear(
@@ -676,33 +660,6 @@ fn at_instant(
     }
     let until = std::time::Duration::try_from(until).unwrap_or_else(|_| unreachable!("{until}"));
     answered + until
-}
-
-async fn deliver(
-    handler: &'static Handler,
-    context: Context,
-    writes: Writes,
-    message: database::queries::outbox::Claimed,
-    deadline: tokio::time::Instant,
-) -> Option<time::OffsetDateTime> {
-    let hold = message.hold();
-    let delivered =
-        Caught(Some((handler.deliver)(context, writes.clone(), message, deadline))).await;
-    match delivered {
-        Delivered::Handled => {
-            tracing::debug!("outbox message handled");
-            None
-        },
-        Delivered::Lost => {
-            tracing::warn!("an outbox message's claim had passed to another worker");
-            None
-        },
-        Delivered::Failed(error) => put_back(&writes, hold, &error, &error).await,
-        Delivered::Undecoded { type_name, error } => {
-            let (recorded, logged) = undecoded(type_name, &error);
-            put_back(&writes, hold, &recorded, &logged).await
-        },
-    }
 }
 
 struct Caught(Option<Delivery>);
@@ -826,8 +783,11 @@ async fn put_back(
     recorded: &str,
     error: &str,
 ) -> Option<time::OffsetDateTime> {
-    let put = writes.fail(hold, database::queries::outbox::OutboxError::cut(recorded)).await;
-    match put {
+    let cut = database::queries::outbox::OutboxError::cut(recorded);
+    let put = writes.write(async move |connection| {
+        database::queries::outbox::fail(connection, hold, &cut).await
+    });
+    match put.await {
         Ok(database::queries::outbox::PutBack::Retry { at }) => {
             tracing::warn!(error, "an outbox message failed, and goes back");
             Some(at)
@@ -954,6 +914,8 @@ mod tests {
         crate::outbox::Handler::outside::<First>(),
         crate::outbox::Handler::in_database::<Third>(),
     ];
+    static IN_DATABASE: [crate::outbox::Handler; 1] =
+        [crate::outbox::Handler::in_database::<Third>()];
     static SAME: [crate::outbox::Handler; 3] = [
         crate::outbox::Handler::outside::<First>(),
         crate::outbox::Handler::outside::<Second>(),
@@ -968,11 +930,23 @@ mod tests {
             [First::ADDRESS, Second::ADDRESS]
         );
         assert_eq!(outbox.addresses_of(crate::outbox::Kind::InDatabase), []);
-        assert_eq!(outbox.handler(Second::ADDRESS).address(), Second::ADDRESS);
+        assert_eq!(outbox.handler(Second::ADDRESS).address, Second::ADDRESS);
         let both = crate::outbox::Outbox::new(&BOTH_KINDS).unwrap();
         assert_eq!(both.addresses_of(crate::outbox::Kind::Outside), [First::ADDRESS]);
         assert_eq!(both.addresses_of(crate::outbox::Kind::InDatabase), [Third::ADDRESS]);
         assert_eq!(both.addresses(), [First::ADDRESS, Third::ADDRESS]);
+
+        let outside = crate::outbox::Claiming::Outside(vec![First::ADDRESS, Second::ADDRESS]);
+        assert_eq!(outbox.claiming(), Some(outside));
+        let in_database = crate::outbox::Outbox::new(&IN_DATABASE).unwrap();
+        let alone = crate::outbox::Claiming::InDatabase(vec![Third::ADDRESS]);
+        assert_eq!(in_database.claiming(), Some(alone));
+        let both_claimed = crate::outbox::Claiming::Both {
+            outside: vec![First::ADDRESS],
+            in_database: vec![Third::ADDRESS],
+        };
+        assert_eq!(both.claiming(), Some(both_claimed));
+        assert_eq!(crate::outbox::Outbox::new(&[]).unwrap().claiming(), None);
 
         let same = crate::outbox::Outbox::new(&SAME).err().unwrap();
         assert_eq!(same, crate::outbox::HandlersError::SameAddress(First::ADDRESS));
@@ -1081,20 +1055,9 @@ mod tests {
             next_due,
         };
         let (soon, later) = (Some(now + time::Duration::SECOND), Some(now + time::Duration::HOUR));
-        assert_eq!(crate::outbox::merged(Some(claim(1, soon)), None), claim(1, soon));
-        assert_eq!(crate::outbox::merged(None, Some(claim(1, later))), claim(1, later));
-        assert_eq!(
-            crate::outbox::merged(Some(claim(1, later)), Some(claim(2, soon))),
-            claim(3, soon)
-        );
-        assert_eq!(
-            crate::outbox::merged(Some(claim(0, soon)), Some(claim(0, None))),
-            claim(0, soon)
-        );
-        assert_eq!(
-            crate::outbox::merged(Some(claim(0, None)), Some(claim(0, None))),
-            claim(0, None)
-        );
+        assert_eq!(crate::outbox::merged(claim(1, later), claim(2, soon)), claim(3, soon));
+        assert_eq!(crate::outbox::merged(claim(0, soon), claim(0, None)), claim(0, soon));
+        assert_eq!(crate::outbox::merged(claim(0, None), claim(0, None)), claim(0, None));
     }
 
     #[test]
@@ -1160,8 +1123,8 @@ mod tests {
                 crate::outbox::Delivered::Handled
             }
         });
-        let polled = futures_poll_once(&mut pending);
-        assert!(polled.is_pending());
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(pending.as_mut().poll(&mut context).is_pending());
         drop(crate::outbox::Caught(Some(pending)));
     }
 
@@ -1181,22 +1144,13 @@ mod tests {
         assert_eq!(logged, "the payload isn't a Count");
     }
 
-    fn futures_poll_once(
-        delivery: &mut crate::outbox::Delivery,
-    ) -> std::task::Poll<crate::outbox::Delivered> {
-        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
-        delivery.as_mut().poll(&mut context)
-    }
-
     #[test]
-    fn the_worker_listens_again_where_it_does_not_once_its_pause_has_ended() {
+    fn a_pause_ends_at_its_instant() {
         let now = tokio::time::Instant::now();
         let later = now + std::time::Duration::from_nanos(1);
-        assert!(crate::outbox::listens_now(false, now, now));
-        assert!(crate::outbox::listens_now(false, later, now));
-        assert!(!crate::outbox::listens_now(false, now, later));
-        assert!(!crate::outbox::listens_now(true, now, now));
-        assert!(!crate::outbox::listens_now(true, later, now));
+        assert!(crate::outbox::pause_ended(now, now));
+        assert!(crate::outbox::pause_ended(now, later));
+        assert!(!crate::outbox::pause_ended(later, now));
     }
 
     #[test]

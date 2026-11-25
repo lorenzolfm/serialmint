@@ -77,7 +77,11 @@ impl Settings {
             },
         };
         for key in SIGNAL_HEADERS {
-            sources.refuse(key, "every signal's headers are OTEL_EXPORTER_OTLP_HEADERS")?;
+            if sources.optional_text(key)?.is_some() {
+                return Err(format!(
+                    "{key}: every signal's headers are OTEL_EXPORTER_OTLP_HEADERS"
+                ));
+            }
         }
         sources.finish()?;
         Ok(settings)
@@ -274,13 +278,6 @@ impl<P: Process> Sources<P> {
         })
     }
 
-    fn refuse(&mut self, key: &str, why: &str) -> Result<(), String> {
-        match self.optional_text(key)? {
-            None => Ok(()),
-            Some(_) => Err(format!("{key}: {why}")),
-        }
-    }
-
     fn take(&mut self, key: &str) -> Result<zeroize::Zeroizing<String>, String> {
         self.take_from(key).map(|(value, _)| value)
     }
@@ -374,12 +371,26 @@ fn parse(
         let Some((key, value)) = line.split_once('=') else {
             return Err(format!("{file}:{number}: not KEY=value"));
         };
-        if !is_key(key) {
+        let mut bytes = key.bytes();
+        let first_valid =
+            bytes.next().is_some_and(|byte| byte.is_ascii_uppercase() || byte == b'_');
+        let rest_valid =
+            bytes.all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit() || byte == b'_');
+        let key_valid = first_valid && rest_valid;
+        if !key_valid {
             return Err(format!(
                 "{file}:{number}: a key is A-Z, 0-9 and _, and doesn't start with a digit"
             ));
         }
-        let Some(value) = unquote(value) else {
+        let unquoted = if let Some(quoted) = value.strip_prefix('\'') {
+            quoted.strip_suffix('\'').filter(|inner| !inner.contains('\''))
+        } else {
+            let special = |character: char| {
+                character.is_whitespace() || matches!(character, '\'' | '"' | '#' | '$' | '\\')
+            };
+            (!value.contains(special)).then_some(value)
+        };
+        let Some(value) = unquoted else {
             return Err(format!("{file}:{number}: {key}: {VALUE_RULE}"));
         };
 
@@ -392,22 +403,6 @@ fn parse(
 
 const VALUE_RULE: &str =
     "a value with whitespace, \", #, $ or \\ goes in '...', and no value can hold a '";
-
-fn is_key(key: &str) -> bool {
-    let mut bytes = key.bytes();
-    let first = bytes.next().is_some_and(|byte| byte.is_ascii_uppercase() || byte == b'_');
-    first && bytes.all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit() || byte == b'_')
-}
-
-fn unquote(value: &str) -> Option<&str> {
-    if let Some(quoted) = value.strip_prefix('\'') {
-        return quoted.strip_suffix('\'').filter(|inner| !inner.contains('\''));
-    }
-    let special = |character: char| {
-        character.is_whitespace() || matches!(character, '\'' | '"' | '#' | '$' | '\\')
-    };
-    (!value.contains(special)).then_some(value)
-}
 
 fn layer(
     base: std::collections::BTreeMap<String, zeroize::Zeroizing<String>>,

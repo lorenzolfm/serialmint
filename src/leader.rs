@@ -6,7 +6,27 @@ pub(crate) async fn lead(
     draining: stop::Draining,
     stop: stop::Stop,
 ) -> Result<(), stop::Error> {
-    let std::ops::ControlFlow::Continue(mut held) = wait(&database, &draining).await else {
+    let acquired = 'acquire: loop {
+        let acquired = tokio::select! {
+            biased;
+            () = draining.begun() => break 'acquire std::ops::ControlFlow::Break(()),
+            acquired = database.acquire(database::lock::Lock::Leader) => acquired,
+        };
+        match acquired {
+            Ok(held) => break 'acquire std::ops::ControlFlow::Continue(held),
+            Err(error) => {
+                let retry_seconds = RETRY_AFTER.as_secs();
+                tracing::warn!(%error, retry_seconds, "no wait for the leader's lock");
+            },
+        }
+        tokio::select! {
+            biased;
+            () = draining.begun() => break 'acquire std::ops::ControlFlow::Break(()),
+            () = tokio::time::sleep(RETRY_AFTER) => {},
+        }
+    };
+    let std::ops::ControlFlow::Continue(mut held) = acquired else {
+        assert!(draining.has_begun(), "the wait for the leader's lock ends at the drain alone");
         stop.closed().await;
         return Ok(());
     };
@@ -43,29 +63,4 @@ pub(crate) async fn lead(
 
     let errors: Vec<String> = cut_short.into_iter().chain(failures).collect();
     if errors.is_empty() { Ok(()) } else { Err(errors.join("; ").into()) }
-}
-
-async fn wait(
-    database: &database::Database,
-    draining: &stop::Draining,
-) -> std::ops::ControlFlow<(), database::lock::Held> {
-    loop {
-        let acquired = tokio::select! {
-            biased;
-            () = draining.begun() => return std::ops::ControlFlow::Break(()),
-            acquired = database.acquire(database::lock::Lock::Leader) => acquired,
-        };
-        match acquired {
-            Ok(held) => return std::ops::ControlFlow::Continue(held),
-            Err(error) => {
-                let retry_seconds = RETRY_AFTER.as_secs();
-                tracing::warn!(%error, retry_seconds, "no wait for the leader's lock");
-            },
-        }
-        tokio::select! {
-            biased;
-            () = draining.begun() => return std::ops::ControlFlow::Break(()),
-            () = tokio::time::sleep(RETRY_AFTER) => {},
-        }
-    }
 }

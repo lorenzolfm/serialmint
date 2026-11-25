@@ -196,18 +196,6 @@ async fn a_second_signal_during_the_wait_exits_non_zero_at_once() {
     silent.shutdown().await.unwrap();
 }
 
-async fn hold(database_url: &str, public_ids: &[&str]) -> tokio_postgres::Client {
-    let (client, connection) =
-        tokio_postgres::connect(database_url, tokio_postgres::NoTls).await.unwrap();
-    tokio::spawn(connection);
-    client.batch_execute("BEGIN ISOLATION LEVEL READ COMMITTED").await.unwrap();
-    for public_id in public_ids {
-        let hold = format!("SELECT FROM samples WHERE public_id = '{public_id}'::uuid FOR UPDATE");
-        assert_eq!(client.execute(hold.as_str(), &[]).await.unwrap(), 1);
-    }
-    client
-}
-
 async fn look(database_url: &str) -> tokio_postgres::Client {
     let (client, connection) =
         tokio_postgres::connect(database_url, tokio_postgres::NoTls).await.unwrap();
@@ -244,7 +232,15 @@ async fn requests_in_flight_at_sigterm_finish_and_the_exit_is_0() {
     let (grpc_address, rest_address) = (booted.grpc_address, booted.rest_address);
     let by_rest = create(rest_address, "by-rest").await;
     let by_grpc = create(rest_address, "by-grpc").await;
-    let held = hold(test_database.url(), &[&by_rest, &by_grpc]).await;
+    let (held, connection) =
+        tokio_postgres::connect(test_database.url(), tokio_postgres::NoTls).await.unwrap();
+    tokio::spawn(connection);
+    held.batch_execute("BEGIN ISOLATION LEVEL READ COMMITTED").await.unwrap();
+    for public_id in [&by_rest, &by_grpc] {
+        let select =
+            format!("SELECT FROM samples WHERE public_id = '{public_id}'::uuid FOR UPDATE");
+        assert_eq!(held.execute(select.as_str(), &[]).await.unwrap(), 1);
+    }
     let look = look(test_database.url()).await;
 
     let path = format!("/samples/{by_rest}/archive");

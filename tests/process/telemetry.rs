@@ -60,32 +60,6 @@ fn without_background(
     others.cloned().collect()
 }
 
-fn runs_in_the_background(statement: &Statement) -> bool {
-    let (_, file, line, _) = statement;
-    let purge = line_of_call("diesel::delete(archived).execute_at_most");
-    let expire = line_in(
-        include_str!("../../database/src/queries/admin_user_totps.rs"),
-        ".execute_at_most(connection, usize::from(rows_max.get()))",
-    );
-    let expire_challenges = line_in(
-        include_str!("../../database/src/queries/admin_passkey_challenges.rs"),
-        ".execute_at_most(connection, usize::from(rows_max.get()))",
-    );
-    let crons = include_str!("../../database/src/queries/crons.rs");
-    let claimed = line_in(crons, "let enabled = switch.load_at_most_one(connection).await?;");
-    match file.as_deref() {
-        Some(CRON_RUNS_QUERIES | KEY_CHECKS_QUERIES) => true,
-        Some(CRONS_QUERIES) => line.as_deref() == Some(claimed.as_str()),
-        Some(SAMPLES_QUERIES) => line.as_deref() == Some(purge.as_str()),
-        Some(ADMIN_USER_TOTPS_QUERIES) => line.as_deref() == Some(expire.as_str()),
-        Some(ADMIN_PASSKEY_CHALLENGES_QUERIES) => {
-            line.as_deref() == Some(expire_challenges.as_str())
-        },
-        Some(OUTBOX_QUERIES) => *statement != sent(),
-        _ => false,
-    }
-}
-
 async fn leader_elsewhere(database_url: &str) -> database::lock::Held {
     crate::hold(database_url, database::lock::Lock::Leader).await
 }
@@ -104,15 +78,6 @@ async fn health_check(channel: tonic::transport::Channel, traceparent: Option<&s
         .unwrap()
         .into_inner();
     assert_eq!(health.status(), tonic_health::pb::health_check_response::ServingStatus::Serving);
-}
-
-async fn call_unknown(channel: tonic::transport::Channel, path: &'static str) {
-    let mut client = tonic::client::Grpc::new(channel);
-    client.ready().await.unwrap();
-    let codec = tonic_prost::ProstCodec::<(), ()>::default();
-    let path = tonic::codegen::http::uri::PathAndQuery::from_static(path);
-    let status = client.unary(tonic::Request::new(()), path, codec).await.unwrap_err();
-    assert_eq!(status.code(), tonic::Code::Unimplemented, "{status:?}");
 }
 
 fn traceparent(trace: &str, parent: &str) -> String {
@@ -247,6 +212,17 @@ fn operation_series(
     )],
 ) -> Vec<(Statement, u64)> {
     let points = histogram_counts(metrics, "db.client.operation.duration", &OPERATION_BUCKETS);
+    let purge = line_of_call("diesel::delete(archived).execute_at_most");
+    let expire = line_in(
+        include_str!("../../database/src/queries/admin_user_totps.rs"),
+        ".execute_at_most(connection, usize::from(rows_max.get()))",
+    );
+    let expire_challenges = line_in(
+        include_str!("../../database/src/queries/admin_passkey_challenges.rs"),
+        ".execute_at_most(connection, usize::from(rows_max.get()))",
+    );
+    let crons = include_str!("../../database/src/queries/crons.rs");
+    let claimed = line_in(crons, "let enabled = switch.load_at_most_one(connection).await?;");
     let mut series: Vec<_> = points
         .into_iter()
         .map(|(attributes, count)| {
@@ -271,7 +247,21 @@ fn operation_series(
             );
             ((kind, site.0, site.1, failure), count)
         })
-        .filter(|(statement, _)| !runs_in_the_background(statement))
+        .filter(|(statement, _)| {
+            let (_, file, line, _) = statement;
+            let runs_in_the_background = match file.as_deref() {
+                Some(CRON_RUNS_QUERIES | KEY_CHECKS_QUERIES) => true,
+                Some(CRONS_QUERIES) => line.as_deref() == Some(claimed.as_str()),
+                Some(SAMPLES_QUERIES) => line.as_deref() == Some(purge.as_str()),
+                Some(ADMIN_USER_TOTPS_QUERIES) => line.as_deref() == Some(expire.as_str()),
+                Some(ADMIN_PASSKEY_CHALLENGES_QUERIES) => {
+                    line.as_deref() == Some(expire_challenges.as_str())
+                },
+                Some(OUTBOX_QUERIES) => *statement != sent(),
+                _ => false,
+            };
+            !runs_in_the_background
+        })
         .collect();
     series.sort();
     series
@@ -456,8 +446,11 @@ async fn each_request_arrives_as_a_span_a_log_record_and_metrics() {
         .map(|(resource, _)| resource)
         .chain(logs.iter().map(|(resource, _)| resource))
         .chain(metrics.iter().map(|(resource, _)| resource));
-    let seen: std::collections::BTreeSet<_> =
-        resources.map(|resource| crate::collector::resource_attributes(resource, &keys)).collect();
+    let seen: std::collections::BTreeSet<Vec<_>> = resources
+        .map(|resource| {
+            keys.iter().map(|key| crate::collector::attribute(&resource.attributes, key)).collect()
+        })
+        .collect();
     assert_eq!(seen.len(), 1, "{seen:?}");
     let resource = seen.into_iter().next().unwrap();
     assert_eq!(resource[0].as_deref(), Some("scaffold"));
@@ -479,7 +472,14 @@ async fn an_unknown_path_or_method_is_a_constant() {
         crate::booted::rest(booted.rest_address, "GET", "/probe-path-sent?q=probe-query", &[], "")
             .await;
     assert!(response.starts_with("HTTP/1.1 404 Not Found\r\n"), "{response}");
-    call_unknown(booted.channel().await, "/scaffold.v1.ScaffoldService/ProbeMethodSent").await;
+    let mut client = tonic::client::Grpc::new(booted.channel().await);
+    client.ready().await.unwrap();
+    let codec = tonic_prost::ProstCodec::<(), ()>::default();
+    let path = tonic::codegen::http::uri::PathAndQuery::from_static(
+        "/scaffold.v1.ScaffoldService/ProbeMethodSent",
+    );
+    let status = client.unary(tonic::Request::new(()), path, codec).await.unwrap_err();
+    assert_eq!(status.code(), tonic::Code::Unimplemented, "{status:?}");
     booted.terminate().await.well();
 
     for export in collector.exports() {
@@ -905,11 +905,6 @@ const TEXT: &str = "the-text-of-a-sample";
 const PASSWORD: &str = "the-password-of-the-database-url";
 const HEADER: &str = "the-value-of-the-exporters-header";
 
-fn with_password(url: &str) -> String {
-    let separator = if url.contains('?') { '&' } else { '?' };
-    format!("{url}{separator}password={PASSWORD}")
-}
-
 const SECRETS: [&str; 10] = [
     TEXT,
     crate::booted::SAMPLE_SECRET,
@@ -934,7 +929,9 @@ async fn no_secret_is_exported_or_written() {
         ("RUST_LOG", "trace"),
     ];
     let test_database = database::testing::test_database().await;
-    let reached = with_password(test_database.url());
+    let url = test_database.url();
+    let separator = if url.contains('?') { '&' } else { '?' };
+    let reached = format!("{url}{separator}password={PASSWORD}");
     let mut booted =
         crate::booted::Booted::start("no_secret_reached", &reached, &environment).await;
     let created = crate::booted::rest(

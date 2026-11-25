@@ -103,9 +103,122 @@ async fn serve(
     };
     let state =
         crate::state::AppState { database: database.clone(), cipher, indexes, sample_watch };
-    let sockets = Sockets { grpc: grpc_socket, rest: rest_socket, admin_grpc: admin_grpc_socket };
-    let boot = Boot { sockets, admin, migrate_wait, schedule, outbox, watches };
-    let (code, flush_by) = match run(state, boot, drain_window).await {
+    let ran = 'ran: {
+        let failed = |error: &dyn std::fmt::Display| {
+            stopped(error);
+            Ran::Failed { flush_by: tokio::time::Instant::now() + crate::shutdown::FLUSH_MAX }
+        };
+
+        let mut signals = match crate::shutdown::Signals::new() {
+            Ok(signals) => signals,
+            Err(error) => break 'ran failed(&format!("signals: {error}")),
+        };
+        let acquired = tokio::select! {
+            biased;
+            signal = signals.next() => {
+                break 'ran failed(&format!("{} during the boot", signal.name()))
+            },
+            () = tokio::time::sleep(migrate_wait.get()) => {
+                break 'ran failed(&format!(
+                    "MIGRATE_WAIT_SECONDS={}: the migrations' lock was held for all of it",
+                    migrate_wait.get().as_secs(),
+                ))
+            },
+            acquired = state.database.acquire(database::lock::Lock::Migrations) => acquired,
+        };
+        let held = match acquired {
+            Ok(held) => held,
+            Err(error) => break 'ran failed(&format!("the migrations' lock: {error}")),
+        };
+        let ran = match held.migrate().await {
+            Ok(ran) => ran,
+            Err(error) => break 'ran failed(&error),
+        };
+        for version in &ran {
+            tracing::info!(%version, "migration run");
+        }
+        tracing::info!(count = ran.len(), "migrated");
+        let checked = tokio::select! {
+            biased;
+            signal = signals.next() => {
+                break 'ran failed(&format!("{} during the boot", signal.name()))
+            },
+            checked = keys::check(&state.database, &*state.cipher, &state.indexes) => checked,
+        };
+        match checked {
+            Ok(checked) => tracing::info!(?checked, "the keys are the database's"),
+            Err(error) => break 'ran failed(&error),
+        }
+        let bind_all = async {
+            let grpc = bind("gRPC", "GRPC_SOCKET", grpc_socket).await?;
+            let rest = bind("REST", "REST_SOCKET", rest_socket).await?;
+            let admin_grpc = bind("admin gRPC", "ADMIN_GRPC_SOCKET", admin_grpc_socket).await?;
+            Ok::<_, Box<dyn std::error::Error>>((grpc, rest, admin_grpc))
+        };
+        let bound = tokio::select! {
+            biased;
+            signal = signals.next() => {
+                break 'ran failed(&format!("{} during the boot", signal.name()))
+            },
+            bound = bind_all => bound,
+        };
+        let (grpc, rest, admin_grpc) = match bound {
+            Ok(listeners) => listeners,
+            Err(error) => break 'ran failed(&error),
+        };
+
+        let mut tasks = stop::Tasks::new();
+        let (draining, drain) = stop::Draining::within(&tasks);
+        let (grpc_state, grpc_draining) = (state.clone(), draining.clone());
+        tasks.spawn("gRPC", |stop| grpc::serve(grpc, grpc_state, grpc_draining, stop.closed()));
+        let admin_draining = draining.clone();
+        tasks.spawn("admin gRPC", |stop| {
+            grpc::admin::serve(admin_grpc, admin, admin_draining, stop.closed())
+        });
+        let (leader_database, leader_draining) = (state.database.clone(), draining.clone());
+        let (cron_context, crons_draining) =
+            (scaffold::cron::Context { database: state.database.clone() }, draining.clone());
+        tasks.spawn("crons", |stop| {
+            scaffold::cron::run(schedule, cron_context, crons_draining, stop)
+        });
+        let outbox_context = scaffold::outbox::Context { database: state.database.clone() };
+        let outbox_addresses = outbox.addresses();
+        tasks.spawn("outbox", |stop| scaffold::outbox::run(outbox, outbox_context, stop));
+        let watch_database = state.database.clone();
+        tasks.spawn("watch", |stop| scaffold::watch::run(watches, watch_database, stop));
+        tasks.spawn("REST", |stop| rest::serve(rest, state, draining, stop.closed()));
+        tasks.spawn("leader", |stop| {
+            leader::lead(leader_database, outbox_addresses, leader_draining, stop)
+        });
+
+        let signal = tokio::select! {
+            signal = signals.next() => signal,
+            failure = tasks.failure() => break 'ran failed(&failure),
+        };
+        let signalled = tokio::time::Instant::now();
+        let flush_by = signalled + crate::shutdown::SHUTDOWN_MAX;
+        let drain_seconds = drain_window.get().as_secs();
+        tracing::info!(signal = signal.name(), drain_seconds, "draining");
+        drop(drain);
+        assert!(drain_window.get() <= crate::shutdown::DRAIN_MAX, "{:?}", drain_window.get());
+        let window = tokio::select! {
+            () = tokio::time::sleep(drain_window.get()) => Window::RanItsCourse,
+            signal = signals.next() => break 'ran Ran::Interrupted(signal),
+            failure = tasks.failure() => {
+                stopped(&failure);
+                Window::CutShort
+            },
+        };
+
+        let stopping = tasks.stop();
+
+        let waited = tokio::select! {
+            waited = stopping.wait(signalled + crate::shutdown::FINISHED_BY) => waited,
+            signal = signals.next() => break 'ran Ran::Interrupted(signal),
+        };
+        ended(window, waited, flush_by)
+    };
+    let (code, flush_by) = match ran {
         Ran::Stopped { flush_by } => (std::process::ExitCode::SUCCESS, flush_by),
         Ran::Failed { flush_by } => (std::process::ExitCode::FAILURE, flush_by),
         Ran::Interrupted(signal) => {
@@ -119,7 +232,16 @@ async fn serve(
     if within.is_zero() {
         tracing::warn!("no time left to flush the telemetry");
     }
-    flush_within(telemetry, within).await;
+    let flushed = tokio::task::spawn_blocking(move || telemetry.shutdown(within)).await;
+    match flushed {
+        Ok(Ok(())) => {},
+        Ok(Err(error)) => {
+            tracing::warn!(target: telemetry::STDOUT_ALONE, %error, "telemetry left unexported");
+        },
+        Err(error) => {
+            tracing::warn!(target: telemetry::STDOUT_ALONE, %error, "telemetry's shutdown failed");
+        },
+    }
     Ok(code)
 }
 
@@ -127,94 +249,6 @@ enum Ran {
     Stopped { flush_by: tokio::time::Instant },
     Failed { flush_by: tokio::time::Instant },
     Interrupted(crate::shutdown::Signal),
-}
-
-struct Sockets {
-    grpc: std::net::SocketAddr,
-    rest: std::net::SocketAddr,
-    admin_grpc: std::net::SocketAddr,
-}
-
-struct Listeners {
-    grpc: tokio::net::TcpListener,
-    rest: tokio::net::TcpListener,
-    admin_grpc: tokio::net::TcpListener,
-}
-
-struct Boot {
-    sockets: Sockets,
-    admin: crate::grpc::admin::AdminState,
-    migrate_wait: crate::migrate::MigrateWait,
-    schedule: std::sync::Arc<scaffold::cron::Schedule>,
-    outbox: scaffold::outbox::Outbox,
-    watches: scaffold::watch::Watches,
-}
-
-async fn run(
-    state: crate::state::AppState,
-    boot: Boot,
-    drain_window: crate::shutdown::DrainWindow,
-) -> Ran {
-    let Boot { sockets, admin, migrate_wait, schedule, outbox, watches } = boot;
-    let failed = |error: &dyn std::fmt::Display| {
-        stopped(error);
-        Ran::Failed { flush_by: tokio::time::Instant::now() + crate::shutdown::FLUSH_MAX }
-    };
-
-    let mut signals = match crate::shutdown::Signals::new() {
-        Ok(signals) => signals,
-        Err(error) => return failed(&format!("signals: {error}")),
-    };
-    if let Err(error) = migrate::migrate(&state.database, migrate_wait, &mut signals).await {
-        return failed(&error);
-    }
-    let checked = tokio::select! {
-        biased;
-        signal = signals.next() => return failed(&format!("{} during the boot", signal.name())),
-        checked = keys::check(&state.database, &*state.cipher, &state.indexes) => checked,
-    };
-    match checked {
-        Ok(checked) => tracing::info!(?checked, "the keys are the database's"),
-        Err(error) => return failed(&error),
-    }
-    let bound = tokio::select! {
-        biased;
-        signal = signals.next() => return failed(&format!("{} during the boot", signal.name())),
-        bound = bind_all(sockets) => bound,
-    };
-    let listeners = match bound {
-        Ok(listeners) => listeners,
-        Err(error) => return failed(&error),
-    };
-
-    let (drain, mut tasks) = ready(state, admin, listeners, schedule, outbox, watches);
-
-    let signal = tokio::select! {
-        signal = signals.next() => signal,
-        failure = tasks.failure() => return failed(&failure),
-    };
-    let signalled = tokio::time::Instant::now();
-    let flush_by = signalled + crate::shutdown::SHUTDOWN_MAX;
-    let drain_seconds = drain_window.get().as_secs();
-    tracing::info!(signal = signal.name(), drain_seconds, "draining");
-    drop(drain);
-    assert!(drain_window.get() <= crate::shutdown::DRAIN_MAX, "{:?}", drain_window.get());
-    let window = tokio::select! {
-        () = tokio::time::sleep(drain_window.get()) => Window::RanItsCourse,
-        signal = signals.next() => return Ran::Interrupted(signal),
-        failure = tasks.failure() => {
-            stopped(&failure);
-            Window::CutShort
-        },
-    };
-
-    let stopping = tasks.stop();
-
-    let waited = tokio::select! {
-        waited = stopping.wait(signalled + crate::shutdown::FINISHED_BY) => waited,
-        signal = signals.next() => return Ran::Interrupted(signal),
-    };
-    ended(window, waited, flush_by)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -242,47 +276,8 @@ fn ended(
     }
 }
 
-fn ready(
-    state: crate::state::AppState,
-    admin: crate::grpc::admin::AdminState,
-    listeners: Listeners,
-    schedule: std::sync::Arc<scaffold::cron::Schedule>,
-    outbox: scaffold::outbox::Outbox,
-    watches: scaffold::watch::Watches,
-) -> (stop::Drain, stop::Tasks) {
-    let Listeners { grpc, rest, admin_grpc } = listeners;
-    let mut tasks = stop::Tasks::new();
-    let (draining, drain) = stop::Draining::within(&tasks);
-    let (grpc_state, grpc_draining) = (state.clone(), draining.clone());
-    tasks.spawn("gRPC", |stop| grpc::serve(grpc, grpc_state, grpc_draining, stop.closed()));
-    let admin_draining = draining.clone();
-    tasks.spawn("admin gRPC", |stop| {
-        grpc::admin::serve(admin_grpc, admin, admin_draining, stop.closed())
-    });
-    let (database, leader_draining) = (state.database.clone(), draining.clone());
-    let (context, crons_draining) =
-        (scaffold::cron::Context { database: state.database.clone() }, draining.clone());
-    tasks.spawn("crons", |stop| scaffold::cron::run(schedule, context, crons_draining, stop));
-    let context = scaffold::outbox::Context { database: state.database.clone() };
-    let outbox_addresses = outbox.addresses();
-    tasks.spawn("outbox", |stop| scaffold::outbox::run(outbox, context, stop));
-    let watch_database = state.database.clone();
-    tasks.spawn("watch", |stop| scaffold::watch::run(watches, watch_database, stop));
-    tasks.spawn("REST", |stop| rest::serve(rest, state, draining, stop.closed()));
-    tasks.spawn("leader", |stop| leader::lead(database, outbox_addresses, leader_draining, stop));
-    (drain, tasks)
-}
-
 fn stopped(error: &dyn std::fmt::Display) {
     tracing::error!(%error, "stopped");
-}
-
-async fn bind_all(sockets: Sockets) -> Result<Listeners, Box<dyn std::error::Error>> {
-    let Sockets { grpc, rest, admin_grpc } = sockets;
-    let grpc = bind("gRPC", "GRPC_SOCKET", grpc).await?;
-    let rest = bind("REST", "REST_SOCKET", rest).await?;
-    let admin_grpc = bind("admin gRPC", "ADMIN_GRPC_SOCKET", admin_grpc).await?;
-    Ok(Listeners { grpc, rest, admin_grpc })
 }
 
 async fn bind(
@@ -298,28 +293,8 @@ async fn bind(
     Ok(listener)
 }
 
-async fn flush_within(telemetry: telemetry::Telemetry, within: std::time::Duration) {
-    let flushed = tokio::task::spawn_blocking(move || telemetry.shutdown(within)).await;
-    match flushed {
-        Ok(Ok(())) => {},
-        Ok(Err(error)) => {
-            tracing::warn!(target: telemetry::STDOUT_ALONE, %error, "telemetry left unexported");
-        },
-        Err(error) => {
-            tracing::warn!(target: telemetry::STDOUT_ALONE, %error, "telemetry's shutdown failed");
-        },
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    async fn failures() -> stop::Failures {
-        let mut tasks = stop::Tasks::new();
-        tasks.spawn("REST", |_| async { Err("refused".into()) });
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
-        tasks.stop().wait(deadline).await.unwrap_err()
-    }
-
     #[tokio::test]
     async fn the_run_stops_well_only_if_the_window_ran_its_course_and_every_task_finished() {
         let flush_by = tokio::time::Instant::now();
@@ -329,7 +304,11 @@ mod tests {
         let ran = crate::ended(crate::Window::CutShort, Ok(()), flush_by);
         assert!(matches!(ran, crate::Ran::Failed { flush_by: by } if by == flush_by));
         for window in [crate::Window::RanItsCourse, crate::Window::CutShort] {
-            let ran = crate::ended(window, Err(failures().await), flush_by);
+            let mut tasks = stop::Tasks::new();
+            tasks.spawn("REST", |_| async { Err("refused".into()) });
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+            let failures = tasks.stop().wait(deadline).await.unwrap_err();
+            let ran = crate::ended(window, Err(failures), flush_by);
             assert!(
                 matches!(ran, crate::Ran::Failed { flush_by: by } if by == flush_by),
                 "{window:?}"
