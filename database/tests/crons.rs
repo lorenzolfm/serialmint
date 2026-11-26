@@ -54,7 +54,7 @@ impl Setup {
             let grant = database::queries::admin_user_permissions::grant(
                 connection,
                 switcher,
-                database::queries::crons::SET_CRON_ENABLED,
+                database::queries::admin_user_permissions::PermissionMethod::SetCronEnabled,
                 root,
                 None,
             );

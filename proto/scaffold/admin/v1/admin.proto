@@ -80,11 +80,8 @@ message ConfirmTotpResponse {
 }
 
 message RemoveTotpRequest {
-  reserved 1 to 3;
-  oneof proof {
-    PasswordProof password = 4;
-    PasskeyAssertion passkey = 5;
-  }
+  reserved 1 to 5;
+  StepUpProof proof = 6;
 }
 
 message RemoveTotpResponse {}
@@ -96,11 +93,8 @@ message GrantPermissionRequest {
     google.protobuf.Timestamp expires_at = 3;
     google.protobuf.Empty never = 7;
   }
-  reserved 4 to 6;
-  oneof proof {
-    PasswordProof password = 8;
-    PasskeyAssertion passkey = 9;
-  }
+  reserved 4 to 6, 8, 9;
+  StepUpProof proof = 10;
 }
 
 message GrantPermissionResponse {}
@@ -108,11 +102,8 @@ message GrantPermissionResponse {}
 message RevokePermissionRequest {
   string public_id = 1;
   string method = 2;
-  reserved 3 to 5;
-  oneof proof {
-    PasswordProof password = 6;
-    PasskeyAssertion passkey = 7;
-  }
+  reserved 3 to 7;
+  StepUpProof proof = 8;
 }
 
 message RevokePermissionResponse {}
@@ -201,11 +192,8 @@ message FinishAddPasskeyRequest {
   bytes challenge = 2;
   bytes client_data_json = 3;
   bytes attestation_object = 4;
-  reserved 5 to 7;
-  oneof proof {
-    PasswordProof password = 8;
-    PasskeyAssertion passkey = 9;
-  }
+  reserved 5 to 9;
+  StepUpProof proof = 10;
 }
 
 message FinishAddPasskeyResponse {}
@@ -224,14 +212,18 @@ message Passkey {
 
 message RemovePasskeyRequest {
   bytes credential_id = 1;
-  reserved 2 to 4;
-  oneof proof {
-    PasswordProof password = 5;
-    PasskeyAssertion passkey = 6;
-  }
+  reserved 2 to 6;
+  StepUpProof proof = 7;
 }
 
 message RemovePasskeyResponse {}
+
+message StepUpProof {
+  oneof by {
+    PasswordProof password = 1;
+    PasskeyAssertion passkey = 2;
+  }
+}
 
 message PasswordProof {
   string password = 1;

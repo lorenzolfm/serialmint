@@ -75,11 +75,6 @@ impl Handler {
     pub const fn outside<M: Outside>() -> Self {
         Self { address: M::ADDRESS, kind: Kind::Outside, deliver: deliver_outside::<M> }
     }
-
-    #[must_use]
-    pub const fn kind(&self) -> Kind {
-        self.kind
-    }
 }
 
 fn decoded<M: Message>(claimed: &database::queries::outbox::Claimed) -> Result<M, Delivered> {

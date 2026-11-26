@@ -132,19 +132,6 @@ impl RefusalFloor {
         }
         Ok(Self(floor))
     }
-
-    async fn hold(self, came_in_at: tokio::time::Instant) {
-        let answer_at = came_in_at + self.0;
-        let late = tokio::time::Instant::now().saturating_duration_since(answer_at);
-        if !late.is_zero() {
-            tracing::warn!(
-                floor_ms = self.0.as_millis(),
-                late_ms = late.as_millis(),
-                "a refused sign-in took longer than the floor, so it answers now"
-            );
-        }
-        tokio::time::sleep_until(answer_at).await;
-    }
 }
 
 impl std::str::FromStr for RefusalFloor {
@@ -219,128 +206,121 @@ pub async fn sign_in(
 ) -> Result<SignInOutcome, Error> {
     let came_in_at = tokio::time::Instant::now();
     let slot = hasher.slot().map_err(Error::Busy)?;
-    let answer = sign_in_outcome(
-        slot,
-        database,
-        hasher,
-        cipher,
-        indexes,
-        email,
-        password,
-        offered,
-        client_address,
-    )
+    let answer = async {
+        let factor = crate::features::admin_totp::Factor::blind_indexed(offered, indexes);
+        let tag =
+            || database::queries::admin_users::EmailBlindIndex::generate(indexes, email.as_str());
+        let read_tag = tag();
+        let found = database
+            .read(async move |connection| {
+                let found = database::queries::admin_user_auth_attempts::find_for_sign_in(
+                    connection, &read_tag,
+                )
+                .await?;
+                let now = connection.now();
+                let admin = found.admin.map(|admin| {
+                    let gate = database::queries::admin_user_auth_attempts::gate(
+                        &admin,
+                        found.locked_until,
+                        now,
+                    );
+                    let open = database::queries::admin_user_auth_attempts::ActiveGate::Open;
+                    let may_sign_in =
+                        gate == database::queries::admin_user_auth_attempts::Gate::Active(open);
+                    Found { hash: admin.password.hash, may_sign_in }
+                });
+                Ok((admin, found.totp))
+            })
+            .await?;
+        let (found, totp) = found;
+        let (password, verified) = crate::features::admins::off_the_workers(move || {
+            let Some(found) = found else {
+                drop(slot.refuse(&password));
+                return (password, Ok(None));
+            };
+            let verified = slot.verify(&password, found.hash.as_str());
+            (password, verified.map(|verified| Some((found, verified))))
+        })
+        .await
+        .map_err(hash_cancelled)?;
+        let verified = verified.map_err(Error::Verify)?;
+        let password_check = verified.as_ref().map_or(
+            database::queries::admin_user_auth_attempts::PasswordCheck::Wrong,
+            |(_, verified)| {
+                database::queries::admin_user_auth_attempts::PasswordCheck::from(verified)
+            },
+        );
+        let method = match factor {
+            crate::features::admin_totp::Factor::Nothing => {
+                database::queries::admin_user_auth_attempts::Method::Password
+            },
+            crate::features::admin_totp::Factor::Totp(_) => {
+                database::queries::admin_user_auth_attempts::Method::PasswordAndTotp
+            },
+            crate::features::admin_totp::Factor::RecoveryCode(_) => {
+                database::queries::admin_user_auth_attempts::Method::PasswordAndRecoveryCode
+            },
+        };
+        let second =
+            crate::features::admin_totp::open_for(cipher, totp.as_ref(), factor, password_check)
+                .map_err(Error::Open)?;
+        let checked = match verified {
+            None => None,
+            Some((found, password::Verified::Wrong)) => Some(Checked::Wrong { hash: found.hash }),
+            Some((found, verified)) if wants_rehash(&verified, found.may_sign_in) => {
+                let rehashed = match hasher.slot() {
+                    Ok(slot) => {
+                        let made =
+                            crate::features::admins::off_the_workers(move || slot.hash(&password))
+                                .await
+                                .map_err(hash_cancelled)?;
+                        Some(made.map_err(Error::Hash)?)
+                    },
+                    Err(password::Busy) => None,
+                };
+                Some(Checked::Matches { hash: found.hash, rehashed })
+            },
+            Some((found, password::Verified::Matches { .. })) => {
+                Some(Checked::Matches { hash: found.hash, rehashed: None })
+            },
+        };
+        let token = Token::generate().map_err(Error::NoRandomness)?;
+        let digest = token.digest();
+        let write_tag = tag();
+        let signed_in = database.write(async move |connection| {
+            record_sign_in(
+                connection,
+                &write_tag,
+                checked.as_ref(),
+                method,
+                &second,
+                &digest,
+                client_address,
+            )
+            .await
+        });
+        let outcome = match signed_in.await? {
+            std::ops::ControlFlow::Continue(password_must_change) => {
+                SignInOutcome::SignedIn(SignedIn { token, password_must_change })
+            },
+            std::ops::ControlFlow::Break(()) => SignInOutcome::Refused,
+        };
+        Ok::<_, Error>(outcome)
+    }
     .await;
     if !matches!(answer, Ok(SignInOutcome::SignedIn(_))) {
-        floor.hold(came_in_at).await;
+        let answer_at = came_in_at + floor.0;
+        let late = tokio::time::Instant::now().saturating_duration_since(answer_at);
+        if !late.is_zero() {
+            tracing::warn!(
+                floor_ms = floor.0.as_millis(),
+                late_ms = late.as_millis(),
+                "a refused sign-in took longer than the floor, so it answers now"
+            );
+        }
+        tokio::time::sleep_until(answer_at).await;
     }
     answer
-}
-
-async fn sign_in_outcome(
-    slot: password::Slot,
-    database: &database::Database,
-    hasher: &password::Hasher,
-    cipher: &impl seal::Open,
-    indexes: &blind_index::Indexes,
-    email: &crate::features::admins::Email,
-    password: password::Password,
-    offered: crate::features::admin_totp::Offered,
-    client_address: database::queries::admin_user_auth_attempts::ClientAddress,
-) -> Result<SignInOutcome, Error> {
-    let factor = crate::features::admin_totp::Factor::blind_indexed(offered, indexes);
-    let tag = || database::queries::admin_users::EmailBlindIndex::generate(indexes, email.as_str());
-    let read_tag = tag();
-    let found = database
-        .read(async move |connection| {
-            let found = database::queries::admin_user_auth_attempts::find_for_sign_in(
-                connection, &read_tag,
-            )
-            .await?;
-            let now = connection.now();
-            let admin = found.admin.map(|admin| {
-                let gate = database::queries::admin_user_auth_attempts::gate(
-                    &admin,
-                    found.locked_until,
-                    now,
-                );
-                let open = database::queries::admin_user_auth_attempts::ActiveGate::Open;
-                let may_sign_in =
-                    gate == database::queries::admin_user_auth_attempts::Gate::Active(open);
-                Found { hash: admin.password.hash, may_sign_in }
-            });
-            Ok((admin, found.totp))
-        })
-        .await?;
-    let (found, totp) = found;
-    let (password, verified) = crate::features::admins::off_the_workers(move || {
-        let Some(found) = found else {
-            drop(slot.refuse(&password));
-            return (password, Ok(None));
-        };
-        let verified = slot.verify(&password, found.hash.as_str());
-        (password, verified.map(|verified| Some((found, verified))))
-    })
-    .await
-    .map_err(hash_cancelled)?;
-    let verified = verified.map_err(Error::Verify)?;
-    let password_check = verified.as_ref().map_or(
-        database::queries::admin_user_auth_attempts::PasswordCheck::Wrong,
-        |(_, verified)| database::queries::admin_user_auth_attempts::PasswordCheck::from(verified),
-    );
-    let method = match factor {
-        crate::features::admin_totp::Factor::Nothing => {
-            database::queries::admin_user_auth_attempts::Method::Password
-        },
-        crate::features::admin_totp::Factor::Totp(_) => {
-            database::queries::admin_user_auth_attempts::Method::PasswordAndTotp
-        },
-        crate::features::admin_totp::Factor::RecoveryCode(_) => {
-            database::queries::admin_user_auth_attempts::Method::PasswordAndRecoveryCode
-        },
-    };
-    let second =
-        crate::features::admin_totp::open_for(cipher, totp.as_ref(), factor, password_check)
-            .map_err(Error::Open)?;
-    let checked = match verified {
-        None => None,
-        Some((found, password::Verified::Wrong)) => Some(Checked::Wrong { hash: found.hash }),
-        Some((found, verified)) if wants_rehash(&verified, found.may_sign_in) => {
-            let rehashed = match hasher.slot() {
-                Ok(slot) => {
-                    let made =
-                        crate::features::admins::off_the_workers(move || slot.hash(&password))
-                            .await
-                            .map_err(hash_cancelled)?;
-                    Some(made.map_err(Error::Hash)?)
-                },
-                Err(password::Busy) => None,
-            };
-            Some(Checked::Matches { hash: found.hash, rehashed })
-        },
-        Some((found, password::Verified::Matches { .. })) => {
-            Some(Checked::Matches { hash: found.hash, rehashed: None })
-        },
-    };
-    let token = Token::generate().map_err(Error::NoRandomness)?;
-    let digest = token.digest();
-    let write_tag = tag();
-    let signed_in = database.write(async move |connection| {
-        record_sign_in(
-            connection,
-            &write_tag,
-            checked.as_ref(),
-            method,
-            &second,
-            &digest,
-            client_address,
-        )
-        .await
-    });
-    let std::ops::ControlFlow::Continue(password_must_change) = signed_in.await? else {
-        return Ok(SignInOutcome::Refused);
-    };
-    Ok(SignInOutcome::SignedIn(SignedIn { token, password_must_change }))
 }
 
 async fn record_sign_in(

@@ -237,82 +237,15 @@ fn asserted_of(
     })
 }
 
-enum Proven {
-    Password(crate::grpc::whole::admin::PasswordProof),
-    Passkey(crate::grpc::whole::admin::PasskeyAssertion),
-}
-
-impl From<crate::grpc::whole::admin::remove_totp_request::Proof> for Proven {
-    fn from(proof: crate::grpc::whole::admin::remove_totp_request::Proof) -> Self {
-        match proof {
-            crate::grpc::whole::admin::remove_totp_request::Proof::Password(password) => {
-                Self::Password(password)
-            },
-            crate::grpc::whole::admin::remove_totp_request::Proof::Passkey(passkey) => {
-                Self::Passkey(passkey)
-            },
-        }
-    }
-}
-
-impl From<crate::grpc::whole::admin::grant_permission_request::Proof> for Proven {
-    fn from(proof: crate::grpc::whole::admin::grant_permission_request::Proof) -> Self {
-        match proof {
-            crate::grpc::whole::admin::grant_permission_request::Proof::Password(password) => {
-                Self::Password(password)
-            },
-            crate::grpc::whole::admin::grant_permission_request::Proof::Passkey(passkey) => {
-                Self::Passkey(passkey)
-            },
-        }
-    }
-}
-
-impl From<crate::grpc::whole::admin::revoke_permission_request::Proof> for Proven {
-    fn from(proof: crate::grpc::whole::admin::revoke_permission_request::Proof) -> Self {
-        match proof {
-            crate::grpc::whole::admin::revoke_permission_request::Proof::Password(password) => {
-                Self::Password(password)
-            },
-            crate::grpc::whole::admin::revoke_permission_request::Proof::Passkey(passkey) => {
-                Self::Passkey(passkey)
-            },
-        }
-    }
-}
-
-impl From<crate::grpc::whole::admin::finish_add_passkey_request::Proof> for Proven {
-    fn from(proof: crate::grpc::whole::admin::finish_add_passkey_request::Proof) -> Self {
-        match proof {
-            crate::grpc::whole::admin::finish_add_passkey_request::Proof::Password(password) => {
-                Self::Password(password)
-            },
-            crate::grpc::whole::admin::finish_add_passkey_request::Proof::Passkey(passkey) => {
-                Self::Passkey(passkey)
-            },
-        }
-    }
-}
-
-impl From<crate::grpc::whole::admin::remove_passkey_request::Proof> for Proven {
-    fn from(proof: crate::grpc::whole::admin::remove_passkey_request::Proof) -> Self {
-        match proof {
-            crate::grpc::whole::admin::remove_passkey_request::Proof::Password(password) => {
-                Self::Password(password)
-            },
-            crate::grpc::whole::admin::remove_passkey_request::Proof::Passkey(passkey) => {
-                Self::Passkey(passkey)
-            },
-        }
-    }
-}
-
 fn proof_of(
-    proof: Proven,
+    proof: crate::grpc::whole::admin::StepUpProof,
     client_address: database::queries::admin_user_auth_attempts::ClientAddress,
 ) -> Result<scaffold::features::admin_step_up::Proof, tonic::Status> {
-    match proof {
-        Proven::Password(crate::grpc::whole::admin::PasswordProof { password, second_factor }) => {
+    let crate::grpc::whole::admin::StepUpProof { by } = proof;
+    match by {
+        crate::grpc::whole::admin::step_up_proof::By::Password(
+            crate::grpc::whole::admin::PasswordProof { password, second_factor },
+        ) => {
             let password = password_of("password", password)?;
             let offered = offered(second_factor.into())?;
             let credentials = scaffold::features::admin_step_up::Credentials {
@@ -322,7 +255,7 @@ fn proof_of(
             };
             Ok(scaffold::features::admin_step_up::Proof::Password(credentials))
         },
-        Proven::Passkey(assertion) => {
+        crate::grpc::whole::admin::step_up_proof::By::Passkey(assertion) => {
             let asserted = asserted_of(assertion)?;
             let proof =
                 scaffold::features::admin_step_up::PasskeyProof { asserted, client_address };
@@ -823,7 +756,7 @@ impl crate::proto::admin::admin_service_server::AdminService for Logged {
                 indexes,
                 relying_party,
             };
-            let credentials = proof_of(Proven::from(proof), client_address)?;
+            let credentials = proof_of(proof, client_address)?;
             let outcome =
                 scaffold::features::admin_totp::remove(database, &keys, &token, credentials)
                     .await
@@ -894,7 +827,7 @@ impl crate::proto::admin::admin_service_server::AdminService for Logged {
                 indexes,
                 relying_party,
             };
-            let credentials = proof_of(Proven::from(proof), client_address)?;
+            let credentials = proof_of(proof, client_address)?;
             let grant =
                 scaffold::features::admin_permissions::Grant { admin: grantee, permission, expiry };
             let outcome = scaffold::features::admin_permissions::grant(
@@ -955,7 +888,7 @@ impl crate::proto::admin::admin_service_server::AdminService for Logged {
                 indexes,
                 relying_party,
             };
-            let credentials = proof_of(Proven::from(proof), client_address)?;
+            let credentials = proof_of(proof, client_address)?;
             let revoke =
                 scaffold::features::admin_permissions::Revoke { admin: grantee, permission };
             let outcome = scaffold::features::admin_permissions::revoke(
@@ -1243,7 +1176,7 @@ impl crate::proto::admin::admin_service_server::AdminService for Logged {
                 indexes,
                 relying_party,
             };
-            let credentials = proof_of(Proven::from(proof), client_address)?;
+            let credentials = proof_of(proof, client_address)?;
             let adding = scaffold::features::admin_passkeys::Adding {
                 name,
                 challenge,
@@ -1352,7 +1285,7 @@ impl crate::proto::admin::admin_service_server::AdminService for Logged {
                 indexes,
                 relying_party,
             };
-            let credentials = proof_of(Proven::from(proof), client_address)?;
+            let credentials = proof_of(proof, client_address)?;
             let outcome = scaffold::features::admin_passkeys::remove(
                 database,
                 &keys,
@@ -1864,7 +1797,9 @@ mod tests {
     ) -> Result<(), tonic::Status> {
         let password = by_password(second_factor);
         let request = crate::proto::admin::RemoveTotpRequest {
-            proof: Some(crate::proto::admin::remove_totp_request::Proof::Password(password)),
+            proof: Some(crate::proto::admin::StepUpProof {
+                by: Some(crate::proto::admin::step_up_proof::By::Password(password)),
+            }),
         };
         client.remove_totp(with_token(request, token)).await.map(drop)
     }
@@ -1933,11 +1868,13 @@ mod tests {
             challenge: challenge.to_vec(),
             client_data_json: registered.client_data_json,
             attestation_object: registered.attestation_object,
-            proof: Some(crate::proto::admin::finish_add_passkey_request::Proof::Password(
-                by_password(Some(crate::proto::admin::password_proof::SecondFactor::RecoveryCode(
-                    recovery_code.to_owned(),
-                ))),
-            )),
+            proof: Some(crate::proto::admin::StepUpProof {
+                by: Some(crate::proto::admin::step_up_proof::By::Password(by_password(Some(
+                    crate::proto::admin::password_proof::SecondFactor::RecoveryCode(
+                        recovery_code.to_owned(),
+                    ),
+                )))),
+            }),
         };
         client.finish_add_passkey(with_token(request, token)).await.map(drop)
     }
@@ -1955,11 +1892,13 @@ mod tests {
     ) -> Result<(), tonic::Status> {
         let request = crate::proto::admin::RemovePasskeyRequest {
             credential_id: credential_id.to_vec(),
-            proof: Some(crate::proto::admin::remove_passkey_request::Proof::Password(by_password(
-                Some(crate::proto::admin::password_proof::SecondFactor::RecoveryCode(
-                    recovery_code.to_owned(),
-                )),
-            ))),
+            proof: Some(crate::proto::admin::StepUpProof {
+                by: Some(crate::proto::admin::step_up_proof::By::Password(by_password(Some(
+                    crate::proto::admin::password_proof::SecondFactor::RecoveryCode(
+                        recovery_code.to_owned(),
+                    ),
+                )))),
+            }),
         };
         client.remove_passkey(with_token(request, token)).await.map(drop)
     }
@@ -2049,9 +1988,11 @@ mod tests {
             challenge: begun.challenge,
             client_data_json: registered.client_data_json,
             attestation_object: registered.attestation_object,
-            proof: Some(crate::proto::admin::finish_add_passkey_request::Proof::Password(
-                by_password(NO_FACTOR_TO_STEP_UP),
-            )),
+            proof: Some(crate::proto::admin::StepUpProof {
+                by: Some(crate::proto::admin::step_up_proof::By::Password(by_password(
+                    NO_FACTOR_TO_STEP_UP,
+                ))),
+            }),
         };
         client.finish_add_passkey(with_token(request, token)).await.unwrap();
         authenticator
@@ -2118,10 +2059,12 @@ mod tests {
         assert_eq!(stepping_up.allowed_credential_ids, [laptop.credential_id().to_vec()]);
         let request = crate::proto::admin::RemovePasskeyRequest {
             credential_id: laptop.credential_id().to_vec(),
-            proof: Some(crate::proto::admin::remove_passkey_request::Proof::Passkey(assertion(
-                &mut laptop,
-                &stepping_up.challenge,
-            ))),
+            proof: Some(crate::proto::admin::StepUpProof {
+                by: Some(crate::proto::admin::step_up_proof::By::Passkey(assertion(
+                    &mut laptop,
+                    &stepping_up.challenge,
+                ))),
+            }),
         };
         client.remove_passkey(with_token(request, &token)).await.unwrap();
         let none = begin_stepping_up(&mut client, &token).await;
@@ -2503,7 +2446,9 @@ mod tests {
             password: String::new(),
             second_factor: Some(recovery),
         };
-        let proof = Some(crate::proto::admin::remove_totp_request::Proof::Password(kept));
+        let proof = Some(crate::proto::admin::StepUpProof {
+            by: Some(crate::proto::admin::step_up_proof::By::Password(kept)),
+        });
         assert!(removed.unwrap().proof == proof, "a recovery code was given");
         assert!(bodies[3].1.is_empty(), "an enrolment asks nothing");
     }
@@ -2594,9 +2539,11 @@ mod tests {
             public_id: public_id.to_owned(),
             method: method.to_owned(),
             expiry,
-            proof: Some(crate::proto::admin::grant_permission_request::Proof::Password(
-                by_password(NO_FACTOR_TO_STEP_UP),
-            )),
+            proof: Some(crate::proto::admin::StepUpProof {
+                by: Some(crate::proto::admin::step_up_proof::By::Password(by_password(
+                    NO_FACTOR_TO_STEP_UP,
+                ))),
+            }),
         }
     }
 
@@ -2654,9 +2601,11 @@ mod tests {
         let request = crate::proto::admin::RevokePermissionRequest {
             public_id: "not a public id".to_owned(),
             method: String::new(),
-            proof: Some(crate::proto::admin::revoke_permission_request::Proof::Password(
-                by_password(NO_FACTOR_TO_STEP_UP),
-            )),
+            proof: Some(crate::proto::admin::StepUpProof {
+                by: Some(crate::proto::admin::step_up_proof::By::Password(by_password(
+                    NO_FACTOR_TO_STEP_UP,
+                ))),
+            }),
         };
         let revoked = client.revoke_permission(with_token(request, &other)).await;
         let listed = list(&mut client, &other, "not a public id").await;
@@ -2706,9 +2655,11 @@ mod tests {
         let request = crate::proto::admin::RevokePermissionRequest {
             public_id: other_id.clone(),
             method: path("GrantPermission"),
-            proof: Some(crate::proto::admin::revoke_permission_request::Proof::Password(
-                by_password(NO_FACTOR_TO_STEP_UP),
-            )),
+            proof: Some(crate::proto::admin::StepUpProof {
+                by: Some(crate::proto::admin::step_up_proof::By::Password(by_password(
+                    NO_FACTOR_TO_STEP_UP,
+                ))),
+            }),
         };
         client.revoke_permission(with_token(request.clone(), &first)).await.unwrap();
         let after_revoke = grant(&mut client, &other, &first_id, "GrantPermission").await;
@@ -2913,10 +2864,15 @@ mod tests {
         answered.push(finish_signing_in(&mut client, None).await.map(drop));
         let request = crate::proto::admin::RemoveTotpRequest { proof: None };
         answered.push(client.remove_totp(with_token(request, &first)).await.map(drop));
+        let empty = Some(crate::proto::admin::StepUpProof { by: None });
+        let request = crate::proto::admin::RemoveTotpRequest { proof: empty };
+        answered.push(client.remove_totp(with_token(request, &first)).await.map(drop));
         let unset =
             crate::proto::admin::PasswordProof { password: NEW.to_owned(), second_factor: None };
         let request = crate::proto::admin::RemoveTotpRequest {
-            proof: Some(crate::proto::admin::remove_totp_request::Proof::Password(unset)),
+            proof: Some(crate::proto::admin::StepUpProof {
+                by: Some(crate::proto::admin::step_up_proof::By::Password(unset)),
+            }),
         };
         answered.push(client.remove_totp(with_token(request, &first)).await.map(drop));
         let request = crate::proto::admin::GrantPermissionRequest {
@@ -2938,14 +2894,21 @@ mod tests {
             [
                 format!("second_factor: {factors}"),
                 "assertion: a request sets it".to_owned(),
-                "proof: a request sets one of password or passkey".to_owned(),
-                format!("password.second_factor: {factors}"),
+                "proof: a request sets it".to_owned(),
+                "proof.by: a request sets one of password or passkey".to_owned(),
+                format!("proof.password.second_factor: {factors}"),
                 "expiry: a request sets one of expires_at or never".to_owned(),
             ]
             .map(|said| (tonic::Code::InvalidArgument, said))
         );
-        let methods =
-            ["SignIn", "FinishPasskeySignIn", "RemoveTotp", "RemoveTotp", "GrantPermission"];
+        let methods = [
+            "SignIn",
+            "FinishPasskeySignIn",
+            "RemoveTotp",
+            "RemoveTotp",
+            "RemoveTotp",
+            "GrantPermission",
+        ];
         let answers: Vec<_> = logs(&served).await[logged..]
             .iter()
             .map(|(_, method, code)| (method.clone(), *code))

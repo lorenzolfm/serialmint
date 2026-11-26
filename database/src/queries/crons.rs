@@ -41,12 +41,6 @@ impl Keys {
     }
 }
 
-pub const SET_CRON_ENABLED: crate::queries::admin_user_permissions::PermissionMethod =
-    match crate::queries::admin_user_permissions::PermissionMethod::named("SetCronEnabled") {
-        Some(method) => method,
-        None => panic!("SetCronEnabled is a permissioned RPC"),
-    };
-
 pub(crate) async fn switched_on(
     connection: &mut crate::WriteConnection<'_>,
     key: crate::queries::cron_runs::Key,

@@ -8,7 +8,9 @@ pub enum Access {
 
 impl Rpc {
     #[must_use]
-    pub const fn access(self) -> Access {
+    pub const fn permission(
+        self,
+    ) -> Option<database::queries::admin_user_permissions::PermissionMethod> {
         match self {
             Self::SignIn
             | Self::SignOut
@@ -23,12 +25,30 @@ impl Rpc {
             | Self::RemovePasskey
             | Self::BeginPasskeySignIn
             | Self::FinishPasskeySignIn
-            | Self::BeginPasskeyStepUp => Access::SelfService,
-            Self::GrantPermission
-            | Self::RevokePermission
-            | Self::ListPermissions
-            | Self::SetCronEnabled
-            | Self::ListCrons => Access::Permissioned,
+            | Self::BeginPasskeyStepUp => None,
+            Self::GrantPermission => {
+                Some(database::queries::admin_user_permissions::PermissionMethod::GrantPermission)
+            },
+            Self::RevokePermission => {
+                Some(database::queries::admin_user_permissions::PermissionMethod::RevokePermission)
+            },
+            Self::ListPermissions => {
+                Some(database::queries::admin_user_permissions::PermissionMethod::ListPermissions)
+            },
+            Self::SetCronEnabled => {
+                Some(database::queries::admin_user_permissions::PermissionMethod::SetCronEnabled)
+            },
+            Self::ListCrons => {
+                Some(database::queries::admin_user_permissions::PermissionMethod::ListCrons)
+            },
+        }
+    }
+
+    #[must_use]
+    pub const fn access(self) -> Access {
+        match self.permission() {
+            Some(_) => Access::Permissioned,
+            None => Access::SelfService,
         }
     }
 
@@ -60,53 +80,36 @@ const _: () = {
     let mut permissioned = 0;
     let mut index = 0;
     while index < Rpc::ALL.len() {
-        let rpc = Rpc::ALL[index];
-        let named = database::queries::admin_user_permissions::PermissionMethod::named(rpc.name());
-        match rpc.access() {
-            Access::Permissioned => {
-                assert!(named.is_some(), "a permissioned RPC names a permission method");
-                permissioned += 1;
-            },
-            Access::SelfService => {
-                assert!(named.is_none(), "a self-service RPC names no permission method");
-            },
+        if Rpc::ALL[index].permission().is_some() {
+            permissioned += 1;
         }
         index += 1;
     }
     assert!(
-        permissioned == database::queries::admin_user_permissions::PermissionMethod::NAMES.len(),
-        "every permission method names a permissioned RPC"
+        permissioned == database::queries::admin_user_permissions::PermissionMethod::ALL.len(),
+        "every permission method is a permissioned RPC's"
     );
 };
 
 impl Permission {
-    pub const GRANT: Self = Self(database::queries::admin_user_permissions::GRANT_PERMISSION);
+    pub const GRANT: Self =
+        Self(database::queries::admin_user_permissions::PermissionMethod::GrantPermission);
 
     pub const REVOKE: Self =
-        match database::queries::admin_user_permissions::PermissionMethod::named("RevokePermission")
-        {
-            Some(method) => Self(method),
-            None => panic!("RevokePermission is a permissioned RPC"),
-        };
+        Self(database::queries::admin_user_permissions::PermissionMethod::RevokePermission);
 
     pub const LIST: Self =
-        match database::queries::admin_user_permissions::PermissionMethod::named("ListPermissions")
-        {
-            Some(method) => Self(method),
-            None => panic!("ListPermissions is a permissioned RPC"),
-        };
+        Self(database::queries::admin_user_permissions::PermissionMethod::ListPermissions);
 
-    pub const SET_CRON_ENABLED: Self = Self(database::queries::crons::SET_CRON_ENABLED);
+    pub const SET_CRON_ENABLED: Self =
+        Self(database::queries::admin_user_permissions::PermissionMethod::SetCronEnabled);
 
     pub const LIST_CRONS: Self =
-        match database::queries::admin_user_permissions::PermissionMethod::named("ListCrons") {
-            Some(method) => Self(method),
-            None => panic!("ListCrons is a permissioned RPC"),
-        };
+        Self(database::queries::admin_user_permissions::PermissionMethod::ListCrons);
 
     #[must_use]
     pub const fn from_rpc(rpc: Rpc) -> Option<Self> {
-        match database::queries::admin_user_permissions::PermissionMethod::named(rpc.name()) {
+        match rpc.permission() {
             Some(method) => Some(Self(method)),
             None => None,
         }
@@ -838,7 +841,9 @@ pub(crate) mod tests {
         for name in permissioned {
             let access = rpc(name).access();
             assert_eq!(access, crate::features::admin_permissions::Access::Permissioned, "{name}");
-            assert_eq!(permission(name).method().method().name(), name);
+            assert_eq!(permission(name).method().name(), name);
+            let found = database::queries::admin_user_permissions::PermissionMethod::named(name);
+            assert_eq!(found, Some(permission(name).method()), "{name}");
             assert_eq!(rpc(name).method().name(), name);
         }
         assert_eq!(crate::features::admin_permissions::Rpc::named("Nothing"), None);

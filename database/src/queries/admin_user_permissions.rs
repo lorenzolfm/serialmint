@@ -32,56 +32,43 @@ pub const PAGE_ROWS: std::num::NonZeroU16 = std::num::NonZeroU16::new(100).unwra
     diesel::deserialize::FromSqlRow,
 )]
 #[diesel(sql_type = crate::schema::sql_types::AdminPermissionMethod)]
-pub struct PermissionMethod(crate::queries::admin_logs::Method);
-
-const fn same_name(left: &str, right: &str) -> bool {
-    let (left, right) = (left.as_bytes(), right.as_bytes());
-    if left.len() != right.len() {
-        return false;
-    }
-    let mut index = 0;
-    while index < left.len() {
-        if left[index] != right[index] {
-            return false;
-        }
-        index += 1;
-    }
-    true
+pub enum PermissionMethod {
+    GrantPermission,
+    RevokePermission,
+    ListPermissions,
+    SetCronEnabled,
+    ListCrons,
 }
 
 impl PermissionMethod {
-    pub const NAMES: [&'static str; 5] =
-        ["GrantPermission", "RevokePermission", "ListPermissions", "SetCronEnabled", "ListCrons"];
+    pub const ALL: [Self; 5] = [
+        Self::GrantPermission,
+        Self::RevokePermission,
+        Self::ListPermissions,
+        Self::SetCronEnabled,
+        Self::ListCrons,
+    ];
 
     #[must_use]
-    pub const fn named(name: &str) -> Option<Self> {
-        let mut index = 0;
-        while index < Self::NAMES.len() {
-            let known = Self::NAMES[index];
-            if same_name(known, name) {
-                return match crate::queries::admin_logs::Method::new(
-                    crate::queries::admin_logs::SERVICE,
-                    known,
-                ) {
-                    Ok(method) => Some(Self(method)),
-                    Err(_) => None,
-                };
-            }
-            index += 1;
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::GrantPermission => "GrantPermission",
+            Self::RevokePermission => "RevokePermission",
+            Self::ListPermissions => "ListPermissions",
+            Self::SetCronEnabled => "SetCronEnabled",
+            Self::ListCrons => "ListCrons",
         }
-        None
     }
 
     #[must_use]
-    pub const fn method(self) -> crate::queries::admin_logs::Method {
-        self.0
+    pub fn named(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|method| method.name() == name)
     }
 }
 
 impl std::fmt::Display for PermissionMethod {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let Self(method) = self;
-        method.fmt(formatter)
+        write!(formatter, "/{}/{}", crate::queries::admin_logs::SERVICE, self.name())
     }
 }
 
@@ -110,11 +97,6 @@ impl diesel::deserialize::FromSql<crate::schema::sql_types::AdminPermissionMetho
         found.ok_or_else(|| format!("{path}: the path of a permissioned RPC").into())
     }
 }
-
-pub const GRANT_PERMISSION: PermissionMethod = match PermissionMethod::named("GrantPermission") {
-    Some(method) => method,
-    None => panic!("GrantPermission is a permissioned RPC"),
-};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Expiry {
@@ -195,7 +177,7 @@ pub async fn grant_at_creation(
     diesel::insert_into(crate::schema::admin_user_permissions::table)
         .values((
             crate::schema::admin_user_permissions::admin_user_id.eq(admin_user_id),
-            crate::schema::admin_user_permissions::method.eq(GRANT_PERMISSION),
+            crate::schema::admin_user_permissions::method.eq(PermissionMethod::GrantPermission),
             crate::schema::admin_user_permissions::granted_at.eq(now),
             crate::schema::admin_user_permissions::granted_by_admin_user_id
                 .eq(None::<crate::types::AdminUserId>),

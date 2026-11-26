@@ -91,10 +91,14 @@ async fn root(
     Ok((created, granted))
 }
 
-fn method(name: &'static str) -> database::queries::admin_user_permissions::PermissionMethod {
-    database::queries::admin_user_permissions::PermissionMethod::named(name)
-        .unwrap_or_else(|| unreachable!("{name}: a permissioned RPC"))
-}
+const GRANT: database::queries::admin_user_permissions::PermissionMethod =
+    database::queries::admin_user_permissions::PermissionMethod::GrantPermission;
+
+const REVOKE: database::queries::admin_user_permissions::PermissionMethod =
+    database::queries::admin_user_permissions::PermissionMethod::RevokePermission;
+
+const LIST: database::queries::admin_user_permissions::PermissionMethod =
+    database::queries::admin_user_permissions::PermissionMethod::ListPermissions;
 
 fn fresh(
     step_up: database::queries::admin_user_auth_attempts::StepUp,
@@ -121,7 +125,7 @@ fn client_address() -> database::queries::admin_user_auth_attempts::ClientAddres
 async fn grant(
     setup: &Setup,
     to: database::types::AdminUserId,
-    name: &'static str,
+    method: database::queries::admin_user_permissions::PermissionMethod,
     by: database::types::AdminUserId,
     expires_at: Option<time::OffsetDateTime>,
 ) -> Result<database::types::AdminPermissionId, database::Error> {
@@ -134,14 +138,8 @@ async fn grant(
             client_address(),
         )
         .await?;
-        database::queries::admin_user_permissions::grant(
-            connection,
-            to,
-            method(name),
-            by,
-            expires_at,
-        )
-        .await
+        database::queries::admin_user_permissions::grant(connection, to, method, by, expires_at)
+            .await
     });
     granted.await
 }
@@ -149,18 +147,20 @@ async fn grant(
 async fn live(
     setup: &Setup,
     of: database::types::AdminUserId,
-    name: &'static str,
+    method: database::queries::admin_user_permissions::PermissionMethod,
 ) -> Result<Option<database::types::AdminPermissionId>, database::Error> {
     let found = setup.database.read(async move |connection| {
-        database::queries::admin_user_permissions::live(connection, of, method(name)).await
+        database::queries::admin_user_permissions::live(connection, of, method).await
     });
     found.await
 }
 
-async fn held(setup: &Setup, name: &'static str) -> Result<bool, database::Error> {
+async fn held(
+    setup: &Setup,
+    method: database::queries::admin_user_permissions::PermissionMethod,
+) -> Result<bool, database::Error> {
     let held = setup.database.read(async move |connection| {
-        database::queries::admin_user_permissions::held_by_an_active_admin(connection, method(name))
-            .await
+        database::queries::admin_user_permissions::held_by_an_active_admin(connection, method).await
     });
     held.await
 }
@@ -192,8 +192,8 @@ async fn granting(
 > {
     let (first, _) = root(setup, "first@example.com").await?;
     let other = admin(setup, "other@example.com").await?;
-    grant(setup, other.id, "GrantPermission", first.id, None).await?;
-    grant(setup, first.id, "RevokePermission", other.id, None).await?;
+    grant(setup, other.id, GRANT, first.id, None).await?;
+    grant(setup, first.id, REVOKE, other.id, None).await?;
     Ok((first, other))
 }
 
@@ -235,22 +235,22 @@ async fn a_grant_is_live_for_its_admin_and_method_until_it_expires_or_is_revoked
     let other = admin(&setup, "third@example.com").await.unwrap();
     let soon = setup.now() + time::Duration::minutes(10);
 
-    let expiring = grant(&setup, other.id, "ListPermissions", first.id, Some(soon)).await.unwrap();
+    let expiring = grant(&setup, other.id, LIST, first.id, Some(soon)).await.unwrap();
 
-    assert_eq!(live(&setup, other.id, "ListPermissions").await.unwrap(), Some(expiring));
-    assert_eq!(live(&setup, first.id, "ListPermissions").await.unwrap(), None);
-    assert_eq!(live(&setup, granter.id, "ListPermissions").await.unwrap(), None);
-    assert_eq!(live(&setup, other.id, "RevokePermission").await.unwrap(), None);
+    assert_eq!(live(&setup, other.id, LIST).await.unwrap(), Some(expiring));
+    assert_eq!(live(&setup, first.id, LIST).await.unwrap(), None);
+    assert_eq!(live(&setup, granter.id, LIST).await.unwrap(), None);
+    assert_eq!(live(&setup, other.id, REVOKE).await.unwrap(), None);
     setup.pass(time::Duration::minutes(10) - time::Duration::microseconds(1));
-    assert_eq!(live(&setup, other.id, "ListPermissions").await.unwrap(), Some(expiring));
+    assert_eq!(live(&setup, other.id, LIST).await.unwrap(), Some(expiring));
     setup.pass(time::Duration::microseconds(1));
-    assert_eq!(live(&setup, other.id, "ListPermissions").await.unwrap(), None);
+    assert_eq!(live(&setup, other.id, LIST).await.unwrap(), None);
     let expired = revoke(&setup, expiring, first.id).await.unwrap_err();
     assert!(matches!(expired, database::Error::RowCount { .. }), "{expired:?}");
-    let lasting = grant(&setup, other.id, "ListPermissions", first.id, None).await.unwrap();
-    assert_eq!(live(&setup, other.id, "ListPermissions").await.unwrap(), Some(lasting));
+    let lasting = grant(&setup, other.id, LIST, first.id, None).await.unwrap();
+    assert_eq!(live(&setup, other.id, LIST).await.unwrap(), Some(lasting));
     revoke(&setup, lasting, first.id).await.unwrap();
-    assert_eq!(live(&setup, other.id, "ListPermissions").await.unwrap(), None);
+    assert_eq!(live(&setup, other.id, LIST).await.unwrap(), None);
     let twice = revoke(&setup, lasting, first.id).await.unwrap_err();
     assert!(matches!(twice, database::Error::RowCount { .. }), "{twice:?}");
 }
@@ -259,22 +259,22 @@ async fn a_grant_is_live_for_its_admin_and_method_until_it_expires_or_is_revoked
 async fn a_method_is_held_while_an_active_admin_has_a_live_grant_of_it() {
     let setup = setup().await.unwrap();
 
-    assert!(!held(&setup, "GrantPermission").await.unwrap());
+    assert!(!held(&setup, GRANT).await.unwrap());
     let (first, created) = root(&setup, "first@example.com").await.unwrap();
     let other = admin(&setup, "other@example.com").await.unwrap();
-    assert_eq!(live(&setup, first.id, "GrantPermission").await.unwrap(), Some(created));
-    assert!(held(&setup, "GrantPermission").await.unwrap());
-    assert!(!held(&setup, "ListPermissions").await.unwrap());
+    assert_eq!(live(&setup, first.id, GRANT).await.unwrap(), Some(created));
+    assert!(held(&setup, GRANT).await.unwrap());
+    assert!(!held(&setup, LIST).await.unwrap());
     let soon = setup.now() + time::Duration::minutes(1);
-    grant(&setup, other.id, "ListPermissions", first.id, Some(soon)).await.unwrap();
-    assert!(held(&setup, "ListPermissions").await.unwrap());
+    grant(&setup, other.id, LIST, first.id, Some(soon)).await.unwrap();
+    assert!(held(&setup, LIST).await.unwrap());
     setup.pass(time::Duration::minutes(1));
-    assert!(!held(&setup, "ListPermissions").await.unwrap());
+    assert!(!held(&setup, LIST).await.unwrap());
     let deactivated = setup.database.write(async move |connection| {
         database::queries::admin_users::deactivate(connection, first.id).await
     });
     deactivated.await.unwrap();
-    assert!(!held(&setup, "GrantPermission").await.unwrap());
+    assert!(!held(&setup, GRANT).await.unwrap());
 }
 
 #[tokio::test]
@@ -309,10 +309,10 @@ async fn an_admin_s_grants_are_paged_by_id_with_their_method() {
     let other = admin(&setup, "third@example.com").await.unwrap();
     let rows = usize::from(database::queries::admin_user_permissions::PAGE_ROWS.get());
     for _ in 0..rows {
-        let id = grant(&setup, other.id, "ListPermissions", first.id, None).await.unwrap();
+        let id = grant(&setup, other.id, LIST, first.id, None).await.unwrap();
         revoke(&setup, id, first.id).await.unwrap();
     }
-    grant(&setup, other.id, "GrantPermission", first.id, None).await.unwrap();
+    grant(&setup, other.id, GRANT, first.id, None).await.unwrap();
 
     let paged = setup.database.read(async move |connection| {
         let page =
@@ -326,13 +326,13 @@ async fn an_admin_s_grants_are_paged_by_id_with_their_method() {
     let (page, last, rest) = paged.await.unwrap();
 
     assert_eq!(page.rows().len(), rows);
-    assert!(page.rows().iter().all(|grant| grant.method == method("ListPermissions")));
+    assert!(page.rows().iter().all(|grant| grant.method == LIST));
     assert!(page.rows().iter().all(|grant| grant.revocation.map(|by| by.by) == Some(first.id)));
     assert_eq!(last, page.rows().last().map(|grant| *grant.id));
     let [granted] = rest.rows() else {
         panic!("{} grants after the page", rest.rows().len());
     };
-    assert_eq!(granted.method, method("GrantPermission"));
+    assert_eq!(granted.method, GRANT);
     let never = database::queries::admin_user_permissions::Expiry::Never;
     assert_eq!(
         granted.granter,
@@ -344,8 +344,10 @@ async fn an_admin_s_grants_are_paged_by_id_with_their_method() {
 
 #[test]
 fn a_permission_method_is_named_by_one_of_its_names_and_by_nothing_else() {
-    for name in database::queries::admin_user_permissions::PermissionMethod::NAMES {
-        assert_eq!(method(name).method().name(), name);
+    for method in database::queries::admin_user_permissions::PermissionMethod::ALL {
+        let named =
+            database::queries::admin_user_permissions::PermissionMethod::named(method.name());
+        assert_eq!(named, Some(method));
     }
     for name in ["SignIn", "Nothing", "", "ListCron", "ListCronss", "listCrons"] {
         let named = database::queries::admin_user_permissions::PermissionMethod::named(name);
