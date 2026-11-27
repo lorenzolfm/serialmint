@@ -6,27 +6,26 @@ fn blank<T>(_: &T) -> String {
     String::new()
 }
 
-fn kept_password(proof: &crate::proto::admin::PasswordProof) -> crate::proto::admin::PasswordProof {
-    let crate::proto::admin::PasswordProof { password, second_factor } = proof;
-    let second_factor = second_factor.as_ref().map(|given| match given {
-        crate::proto::admin::password_proof::SecondFactor::TotpCode(code) => {
-            crate::proto::admin::password_proof::SecondFactor::TotpCode(blank(code))
-        },
-        crate::proto::admin::password_proof::SecondFactor::RecoveryCode(code) => {
-            crate::proto::admin::password_proof::SecondFactor::RecoveryCode(blank(code))
-        },
-        crate::proto::admin::password_proof::SecondFactor::None(()) => {
-            crate::proto::admin::password_proof::SecondFactor::None(())
-        },
-    });
-    crate::proto::admin::PasswordProof { password: blank(password), second_factor }
-}
-
 fn kept_proof(proof: &crate::proto::admin::StepUpProof) -> crate::proto::admin::StepUpProof {
     let crate::proto::admin::StepUpProof { by } = proof;
     let by = by.as_ref().map(|by| match by {
-        crate::proto::admin::step_up_proof::By::Password(password) => {
-            crate::proto::admin::step_up_proof::By::Password(kept_password(password))
+        crate::proto::admin::step_up_proof::By::Password(proof) => {
+            let crate::proto::admin::PasswordProof { password, second_factor } = proof;
+            let second_factor = second_factor.as_ref().map(|given| match given {
+                crate::proto::admin::password_proof::SecondFactor::TotpCode(code) => {
+                    crate::proto::admin::password_proof::SecondFactor::TotpCode(blank(code))
+                },
+                crate::proto::admin::password_proof::SecondFactor::RecoveryCode(code) => {
+                    crate::proto::admin::password_proof::SecondFactor::RecoveryCode(blank(code))
+                },
+                crate::proto::admin::password_proof::SecondFactor::None(()) => {
+                    crate::proto::admin::password_proof::SecondFactor::None(())
+                },
+            });
+            crate::proto::admin::step_up_proof::By::Password(crate::proto::admin::PasswordProof {
+                password: blank(password),
+                second_factor,
+            })
         },
         crate::proto::admin::step_up_proof::By::Passkey(passkey) => {
             crate::proto::admin::step_up_proof::By::Passkey(passkey.clone())
