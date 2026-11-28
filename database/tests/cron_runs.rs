@@ -1,3 +1,5 @@
+#![expect(clippy::disallowed_types, reason = "integration tests use database_runtime")]
+
 use proptest::strategy::Strategy as _;
 const CONNECTION_WAIT_MAX: database::WaitTimeout =
     database::WaitTimeout::new(std::time::Duration::from_secs(10)).unwrap();
@@ -18,7 +20,7 @@ fn at(seconds: i64) -> time::OffsetDateTime {
 
 struct Setup {
     _test_database: database::testing::TestDatabase,
-    database: database::Database,
+    database: database_runtime::Database,
     seconds: std::sync::Arc<std::sync::atomic::AtomicI64>,
     client: tokio_postgres::Client,
 }
@@ -30,9 +32,9 @@ impl Setup {
         let read = std::sync::Arc::clone(&seconds);
         let clock = std::sync::Arc::new(move || at(read.load(std::sync::atomic::Ordering::SeqCst)));
         let connections = std::num::NonZeroU16::MIN;
-        let (database, _close) = database::Database::build_with_clock(
+        let (database, _close) = database_runtime::Database::build_with_clock(
             test_database.database_url(),
-            database::PoolOptions::new("test", connections, CONNECTION_WAIT_MAX),
+            database_runtime::PoolOptions::new("test", connections, CONNECTION_WAIT_MAX),
             clock,
         );
         let (client, connection) =

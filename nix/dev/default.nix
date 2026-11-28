@@ -4,6 +4,7 @@
   buildTools,
   clippyRun,
   clippyGated,
+  isolatedCrates,
   testRun,
   doctestLimit,
   testTools,
@@ -32,6 +33,7 @@ let
         buildTools
         clippyRun
         clippyGated
+        isolatedCrates
         testRun
         doctestLimit
         testTools

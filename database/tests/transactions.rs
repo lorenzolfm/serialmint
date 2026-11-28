@@ -1,3 +1,5 @@
+#![expect(clippy::disallowed_types, reason = "integration tests use database_runtime and sockets")]
+
 use opentelemetry::trace::TracerProvider as _;
 use std::io::Read as _;
 use std::io::Write as _;
@@ -104,10 +106,10 @@ const TWO: std::num::NonZeroU16 = ONE.saturating_add(1);
 fn database_of(
     test_database: &database::testing::TestDatabase,
     connections_max: std::num::NonZeroU16,
-) -> database::Database {
-    let (database, _close) = database::Database::build(
+) -> database_runtime::Database {
+    let (database, _close) = database_runtime::Database::build(
         test_database.database_url(),
-        database::PoolOptions::new("test", connections_max, CONNECTION_WAIT_MAX),
+        database_runtime::PoolOptions::new("test", connections_max, CONNECTION_WAIT_MAX),
     );
     database
 }
@@ -172,7 +174,7 @@ async fn pass(gates: &[Gate]) {
 }
 
 struct OffCall {
-    database: database::Database,
+    database: database_runtime::Database,
     name: String,
     after_read: Vec<Gate>,
     after_write: Vec<Gate>,
@@ -189,7 +191,7 @@ struct Ran {
 
 impl OffCall {
     fn new(
-        database: &database::Database,
+        database: &database_runtime::Database,
         name: &str,
         after_read: Vec<Gate>,
         after_write: Vec<Gate>,
@@ -663,9 +665,9 @@ async fn now_is_one_time_for_each_attempt_and_a_new_one_for_the_next() {
     let reads = std::sync::Arc::new(std::sync::atomic::AtomicI64::new(0));
     let clock =
         stepping_clock(std::sync::Arc::clone(&reads), time::UtcOffset::from_hms(3, 0, 0).unwrap());
-    let (database, _close) = database::Database::build_with_clock(
+    let (database, _close) = database_runtime::Database::build_with_clock(
         test_database.database_url(),
-        database::PoolOptions::new("test", ONE, CONNECTION_WAIT_MAX),
+        database_runtime::PoolOptions::new("test", ONE, CONNECTION_WAIT_MAX),
         clock,
     );
     let attempts = std::sync::atomic::AtomicU8::new(0);
@@ -859,7 +861,7 @@ async fn a_refusal_after_a_row_that_does_not_decode_commits_nothing_and_fails() 
 }
 
 async fn drop_a_slow_statement(
-    database: &database::Database,
+    database: &database_runtime::Database,
     client: &tokio_postgres::Client,
     sqlstate: Option<&'static str>,
 ) -> Result<(), database::Error> {
@@ -918,7 +920,7 @@ async fn a_dropped_statement_that_the_server_takes_commits() {
 
 #[test]
 fn a_url_that_the_client_cannot_read_fails_the_build() {
-    let built = database::Url::parse("postgres://postgres:hunter2@127.0.0.1:x/scaffold");
+    let built = database_runtime::Url::parse("postgres://postgres:hunter2@127.0.0.1:x/scaffold");
 
     let Err(error) = built else { panic!("a port of `x` built") };
     let message = error.to_string();
@@ -929,51 +931,52 @@ fn a_url_that_the_client_cannot_read_fails_the_build() {
 #[test]
 fn a_url_past_its_length_limit_fails_the_build() {
     let prefix = "postgres://postgres:hunter2@127.0.0.1:5432/scaffold?application_name=";
-    let at_limit = format!("{prefix}{}", "a".repeat(database::URL_BYTES_MAX - prefix.len()));
-    assert_eq!(at_limit.len(), database::URL_BYTES_MAX);
-    let parsed = database::Url::parse(&at_limit).unwrap();
+    let at_limit =
+        format!("{prefix}{}", "a".repeat(database_runtime::URL_BYTES_MAX - prefix.len()));
+    assert_eq!(at_limit.len(), database_runtime::URL_BYTES_MAX);
+    let parsed = database_runtime::Url::parse(&at_limit).unwrap();
     assert_eq!(format!("{parsed:?}"), "Url(..)");
 
     let past_limit = format!("{at_limit}a");
-    let Err(error) = database::Url::parse(&past_limit) else {
+    let Err(error) = database_runtime::Url::parse(&past_limit) else {
         panic!("a URL past URL_BYTES_MAX built");
     };
     let message = error.to_string();
-    assert!(message.contains(&database::URL_BYTES_MAX.to_string()), "{message}");
+    assert!(message.contains(&database_runtime::URL_BYTES_MAX.to_string()), "{message}");
     assert!(!message.contains("hunter2"), "{message}");
 }
 
 #[test]
 fn a_url_with_too_many_hosts_fails_the_build() {
-    let hosts = vec!["127.0.0.1"; database::HOSTS_MAX].join(",");
+    let hosts = vec!["127.0.0.1"; database_runtime::HOSTS_MAX].join(",");
     let at_limit = format!("postgres://postgres:hunter2@{hosts}/scaffold");
-    assert!(database::Url::parse(&at_limit).is_ok());
+    assert!(database_runtime::Url::parse(&at_limit).is_ok());
 
     let past_limit = format!("postgres://postgres:hunter2@{hosts},127.0.0.1/scaffold");
-    let Err(error) = database::Url::parse(&past_limit) else {
+    let Err(error) = database_runtime::Url::parse(&past_limit) else {
         panic!("a URL past HOSTS_MAX built");
     };
     let message = error.to_string();
-    assert!(message.contains(&database::HOSTS_MAX.to_string()), "{message}");
+    assert!(message.contains(&database_runtime::HOSTS_MAX.to_string()), "{message}");
     assert!(!message.contains("hunter2"), "{message}");
 }
 
 #[test]
 fn a_url_with_too_many_hostaddrs_or_mismatched_hostaddrs_fails_the_build() {
-    let addrs = vec!["127.0.0.1"; database::HOSTS_MAX].join(",");
+    let addrs = vec!["127.0.0.1"; database_runtime::HOSTS_MAX].join(",");
     let at_limit = format!("hostaddr={addrs} password=hunter2");
-    assert!(database::Url::parse(&at_limit).is_ok());
+    assert!(database_runtime::Url::parse(&at_limit).is_ok());
 
     let past_limit = format!("hostaddr={addrs},127.0.0.1 password=hunter2");
-    let Err(error) = database::Url::parse(&past_limit) else {
+    let Err(error) = database_runtime::Url::parse(&past_limit) else {
         panic!("hostaddrs past HOSTS_MAX built");
     };
     let message = error.to_string();
-    assert!(message.contains(&database::HOSTS_MAX.to_string()), "{message}");
+    assert!(message.contains(&database_runtime::HOSTS_MAX.to_string()), "{message}");
     assert!(!message.contains("hunter2"), "{message}");
 
     let mismatched = "postgres://postgres:hunter2@127.0.0.1/scaffold?hostaddr=127.0.0.1,127.0.0.2";
-    let Err(error) = database::Url::parse(mismatched) else {
+    let Err(error) = database_runtime::Url::parse(mismatched) else {
         panic!("mismatched hosts and hostaddrs built");
     };
     let message = error.to_string();
@@ -983,13 +986,13 @@ fn a_url_with_too_many_hostaddrs_or_mismatched_hostaddrs_fails_the_build() {
 
 #[test]
 fn a_url_with_a_hostaddr_alone_builds() {
-    assert!(database::Url::parse("hostaddr=127.0.0.1").is_ok());
+    assert!(database_runtime::Url::parse("hostaddr=127.0.0.1").is_ok());
 }
 
 #[test]
 fn a_url_that_names_no_host_or_an_empty_host_fails_the_build() {
     for url in ["", "dbname=scaffold password=hunter2", "postgres://,"] {
-        let built = database::Url::parse(url);
+        let built = database_runtime::Url::parse(url);
 
         let Err(error) = built else { panic!("{url:?} built") };
         let message = error.to_string();
@@ -1001,7 +1004,7 @@ fn a_url_that_names_no_host_or_an_empty_host_fails_the_build() {
         "postgres://127.0.0.1,/scaffold",
         "postgres://postgres:hunter2@,127.0.0.1/scaffold",
     ] {
-        let Err(error) = database::Url::parse(url) else { panic!("{url:?} built") };
+        let Err(error) = database_runtime::Url::parse(url) else { panic!("{url:?} built") };
         let message = error.to_string();
         assert_eq!(message, "the database URL has an empty host in its host list");
         assert!(!message.contains("hunter2"), "{message}");
@@ -1012,7 +1015,7 @@ fn a_url_that_names_no_host_or_an_empty_host_fails_the_build() {
 fn a_url_that_requires_tls_fails_the_build() {
     for setting in ["sslmode", "channel_binding"] {
         let url = format!("postgres://postgres:hunter2@127.0.0.1:5432/scaffold?{setting}=require");
-        let built = database::Url::parse(&url);
+        let built = database_runtime::Url::parse(&url);
 
         let Err(error) = built else { panic!("{setting}=require built") };
         let message = error.to_string();
@@ -1024,96 +1027,103 @@ fn a_url_that_requires_tls_fails_the_build() {
 #[test]
 fn pool_options_keeps_its_fields_and_computes_its_checkout_max() {
     const LONGEST_NAME: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-    assert_eq!(LONGEST_NAME.len(), database::POOL_NAME_SIZE_MAX);
-    let max_connections = std::num::NonZeroU16::new(database::CONNECTIONS_MAX).unwrap();
+    assert_eq!(LONGEST_NAME.len(), database_runtime::POOL_NAME_SIZE_MAX);
+    let max_connections = std::num::NonZeroU16::new(database_runtime::CONNECTIONS_MAX).unwrap();
     let max_wait =
-        database::WaitTimeout::new(std::time::Duration::MAX / database::WAIT_PHASES).unwrap();
-    let options = database::PoolOptions::new(LONGEST_NAME, max_connections, max_wait);
+        database::WaitTimeout::new(std::time::Duration::MAX / database_runtime::WAIT_PHASES)
+            .unwrap();
+    let options = database_runtime::PoolOptions::new(LONGEST_NAME, max_connections, max_wait);
     assert_eq!(options.name().get(), LONGEST_NAME);
     assert_eq!(options.connections_max(), max_connections);
     assert_eq!(options.wait_max(), max_wait);
-    assert_eq!(options.checkout_max(), max_wait.get() * database::WAIT_PHASES);
-    let url = database::Url::parse("postgres://postgres@127.0.0.1:5432/scaffold").unwrap();
-    let (_database, closer) = database::Database::build(&url, options);
+    assert_eq!(options.checkout_max(), max_wait.get() * database_runtime::WAIT_PHASES);
+    let url = database_runtime::Url::parse("postgres://postgres@127.0.0.1:5432/scaffold").unwrap();
+    let (_database, closer) = database_runtime::Database::build(&url, options);
     closer.close();
 
-    let standard = database::PoolOptions::try_new("a-pool-1", ONE, CONNECTION_WAIT_MAX).unwrap();
+    let standard =
+        database_runtime::PoolOptions::try_new("a-pool-1", ONE, CONNECTION_WAIT_MAX).unwrap();
     assert_eq!(standard.checkout_max(), std::time::Duration::from_secs(30));
-    let at_max = database::PoolOptions::try_new(LONGEST_NAME, max_connections, max_wait).unwrap();
+    let at_max =
+        database_runtime::PoolOptions::try_new(LONGEST_NAME, max_connections, max_wait).unwrap();
     assert_eq!(at_max.connections_max(), max_connections);
     assert_eq!(
-        database::PoolOptions::try_new("Bad", ONE, CONNECTION_WAIT_MAX).unwrap_err(),
-        database::PoolOptionsError::InvalidName
+        database_runtime::PoolOptions::try_new("Bad", ONE, CONNECTION_WAIT_MAX).unwrap_err(),
+        database_runtime::PoolOptionsError::InvalidName
     );
-    let past_max = std::num::NonZeroU16::new(database::CONNECTIONS_MAX + 1).unwrap();
+    let past_max = std::num::NonZeroU16::new(database_runtime::CONNECTIONS_MAX + 1).unwrap();
     assert_eq!(
-        database::PoolOptions::try_new("test", past_max, CONNECTION_WAIT_MAX).unwrap_err(),
-        database::PoolOptionsError::TooManyConnections(past_max.get())
+        database_runtime::PoolOptions::try_new("test", past_max, CONNECTION_WAIT_MAX).unwrap_err(),
+        database_runtime::PoolOptionsError::TooManyConnections(past_max.get())
     );
     assert_eq!(
-        database::PoolOptionsError::InvalidName.to_string(),
+        database_runtime::PoolOptionsError::InvalidName.to_string(),
         "a pool's name is lowercase words joined by '-'"
     );
     assert!(
-        database::PoolOptionsError::TooManyConnections(past_max.get())
+        database_runtime::PoolOptionsError::TooManyConnections(past_max.get())
             .to_string()
-            .contains(&database::CONNECTIONS_MAX.to_string())
+            .contains(&database_runtime::CONNECTIONS_MAX.to_string())
     );
 }
 
 #[test]
 fn pool_name_same_matches_equal_names_alone() {
     const LONGEST: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-    assert_eq!(LONGEST.len(), database::POOL_NAME_SIZE_MAX);
-    let longest = database::PoolName::new(LONGEST);
+    assert_eq!(LONGEST.len(), database_runtime::POOL_NAME_SIZE_MAX);
+    let longest = database_runtime::PoolName::new(LONGEST);
     assert!(longest.same(longest));
-    let public = database::PoolName::new("public");
-    assert!(public.same(database::PoolName::new("public")));
-    assert!(!public.same(database::PoolName::new("admin")));
-    assert!(!public.same(database::PoolName::new("publi")));
-    assert!(!public.same(database::PoolName::new("xublic")));
-    assert!(!public.same(database::PoolName::new("publix")));
-    assert_eq!(database::PoolName::try_new("public"), Ok(public));
-    assert_eq!(database::PoolName::try_new("Bad"), Err(database::PoolOptionsError::InvalidName));
+    let public = database_runtime::PoolName::new("public");
+    assert!(public.same(database_runtime::PoolName::new("public")));
+    assert!(!public.same(database_runtime::PoolName::new("admin")));
+    assert!(!public.same(database_runtime::PoolName::new("publi")));
+    assert!(!public.same(database_runtime::PoolName::new("xublic")));
+    assert!(!public.same(database_runtime::PoolName::new("publix")));
+    assert_eq!(database_runtime::PoolName::try_new("public"), Ok(public));
+    assert_eq!(
+        database_runtime::PoolName::try_new("Bad"),
+        Err(database_runtime::PoolOptionsError::InvalidName)
+    );
 }
 
 #[test]
 #[should_panic = "a pool's name is lowercase words joined by '-'"]
 fn a_pool_with_no_name_is_refused() {
-    let _ = database::PoolOptions::new("", ONE, CONNECTION_WAIT_MAX);
+    let _ = database_runtime::PoolOptions::new("", ONE, CONNECTION_WAIT_MAX);
 }
 
 #[test]
 #[should_panic = "a pool's name is lowercase words joined by '-'"]
 fn a_pool_with_an_uppercase_name_is_refused() {
-    let _ = database::PoolOptions::new("Test", ONE, CONNECTION_WAIT_MAX);
+    let _ = database_runtime::PoolOptions::new("Test", ONE, CONNECTION_WAIT_MAX);
 }
 
 #[test]
 #[should_panic = "a pool's name is lowercase words joined by '-'"]
 fn a_pool_with_a_name_past_its_limit_is_refused() {
     const TOO_LONG: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-    assert_eq!(TOO_LONG.len(), database::POOL_NAME_SIZE_MAX + 1);
-    let _ = database::PoolOptions::new(TOO_LONG, ONE, CONNECTION_WAIT_MAX);
+    assert_eq!(TOO_LONG.len(), database_runtime::POOL_NAME_SIZE_MAX + 1);
+    let _ = database_runtime::PoolOptions::new(TOO_LONG, ONE, CONNECTION_WAIT_MAX);
 }
 
 #[test]
 #[should_panic = "a pool's connections_max exceeds CONNECTIONS_MAX"]
 fn a_pool_past_connections_max_is_refused() {
-    let past_max = std::num::NonZeroU16::new(database::CONNECTIONS_MAX + 1).unwrap();
-    let _ = database::PoolOptions::new("test", past_max, CONNECTION_WAIT_MAX);
+    let past_max = std::num::NonZeroU16::new(database_runtime::CONNECTIONS_MAX + 1).unwrap();
+    let _ = database_runtime::PoolOptions::new("test", past_max, CONNECTION_WAIT_MAX);
 }
 
 #[test]
 fn a_wait_timeout_of_zero_or_overflowing_checkout_is_none() {
     assert_eq!(database::WaitTimeout::new(std::time::Duration::ZERO), None);
     assert_eq!(database::WaitTimeout::new(std::time::Duration::MAX), None);
-    let just_over =
-        std::time::Duration::MAX / database::WAIT_PHASES + std::time::Duration::from_nanos(1);
+    let just_over = std::time::Duration::MAX / database_runtime::WAIT_PHASES
+        + std::time::Duration::from_nanos(1);
     assert_eq!(database::WaitTimeout::new(just_over), None);
     let at_max =
-        database::WaitTimeout::new(std::time::Duration::MAX / database::WAIT_PHASES).unwrap();
-    assert_eq!(at_max.checkout_max(), at_max.get() * database::WAIT_PHASES);
+        database::WaitTimeout::new(std::time::Duration::MAX / database_runtime::WAIT_PHASES)
+            .unwrap();
+    assert_eq!(at_max.checkout_max(), at_max.get() * database_runtime::WAIT_PHASES);
     let shortest = database::WaitTimeout::new(std::time::Duration::from_nanos(1))
         .map(database::WaitTimeout::get);
     assert_eq!(shortest, Some(std::time::Duration::from_nanos(1)));
@@ -1122,12 +1132,12 @@ fn a_wait_timeout_of_zero_or_overflowing_checkout_is_none() {
 #[tokio::test]
 async fn a_pool_names_its_backends_by_its_pool_name_unless_the_url_sets_one() {
     const LONGEST: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-    assert_eq!(LONGEST.len(), database::POOL_NAME_SIZE_MAX);
+    assert_eq!(LONGEST.len(), database_runtime::POOL_NAME_SIZE_MAX);
     let (test_database, client) = setup().await.unwrap();
     for name in ["named-pool", LONGEST] {
-        let (database, close) = database::Database::build(
+        let (database, close) = database_runtime::Database::build(
             test_database.database_url(),
-            database::PoolOptions::new(name, ONE, CONNECTION_WAIT_MAX),
+            database_runtime::PoolOptions::new(name, ONE, CONNECTION_WAIT_MAX),
         );
         let pid: i32 = database
             .read(async |connection| diesel::select(pg_backend_pid()).load_one(connection).await)
@@ -1144,10 +1154,11 @@ async fn a_pool_names_its_backends_by_its_pool_name_unless_the_url_sets_one() {
 
     let url = test_database.url();
     let separator = if url.contains('?') { '&' } else { '?' };
-    let custom: database::Url = format!("{url}{separator}application_name=custom").parse().unwrap();
-    let (database, close) = database::Database::build(
+    let custom: database_runtime::Url =
+        format!("{url}{separator}application_name=custom").parse().unwrap();
+    let (database, close) = database_runtime::Database::build(
         &custom,
-        database::PoolOptions::new("named-pool", ONE, CONNECTION_WAIT_MAX),
+        database_runtime::PoolOptions::new("named-pool", ONE, CONNECTION_WAIT_MAX),
     );
     let pid: i32 = database
         .read(async |connection| diesel::select(pg_backend_pid()).load_one(connection).await)
@@ -1165,9 +1176,9 @@ async fn a_pool_names_its_backends_by_its_pool_name_unless_the_url_sets_one() {
 #[tokio::test]
 async fn a_transaction_waits_for_a_connection_no_longer_than_the_timeout() {
     let (test_database, _client) = setup().await.unwrap();
-    let (database, _close) = database::Database::build(
+    let (database, _close) = database_runtime::Database::build(
         test_database.database_url(),
-        database::PoolOptions::new("test", ONE, WAIT_SHORT),
+        database_runtime::PoolOptions::new("test", ONE, WAIT_SHORT),
     );
     let (held, released) = (tokio::sync::Notify::new(), tokio::sync::Notify::new());
 
@@ -1198,10 +1209,12 @@ async fn a_transaction_waits_for_a_connection_no_longer_than_the_timeout() {
 async fn a_server_that_never_answers_is_given_up_on_at_the_timeout() {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
-    let url: database::Url =
+    let url: database_runtime::Url =
         format!("postgres://postgres@127.0.0.1:{port}/scaffold").parse().unwrap();
-    let (database, _close) =
-        database::Database::build(&url, database::PoolOptions::new("test", ONE, WAIT_SHORT));
+    let (database, _close) = database_runtime::Database::build(
+        &url,
+        database_runtime::PoolOptions::new("test", ONE, WAIT_SHORT),
+    );
 
     let read = database.read(async |_connection| Ok(())).await;
 
@@ -1230,7 +1243,7 @@ async fn a_server_that_never_answers_the_session_settings_is_given_up_on_at_the_
     };
     let socket = directory.join(format!(".s.PGSQL.{port}"));
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let url: database::Url =
+    let url: database_runtime::Url =
         format!("postgres://{user}@127.0.0.1:{}/{dbname}", listener.local_addr().unwrap().port())
             .parse()
             .unwrap();
@@ -1259,8 +1272,10 @@ async fn a_server_that_never_answers_the_session_settings_is_given_up_on_at_the_
             }
         }
     });
-    let (database, _close) =
-        database::Database::build(&url, database::PoolOptions::new("test", ONE, WAIT_PROXIED));
+    let (database, _close) = database_runtime::Database::build(
+        &url,
+        database_runtime::PoolOptions::new("test", ONE, WAIT_PROXIED),
+    );
 
     let read = database.read(async |_connection| Ok(())).await;
 
@@ -1508,9 +1523,9 @@ async fn each_attempt_is_a_span_and_the_retries_and_the_pool_are_counted() {
 #[tokio::test]
 async fn a_closed_pool_ends_its_connections_and_takes_no_more() {
     let (test_database, client) = setup().await.unwrap();
-    let (database, closer) = database::Database::build(
+    let (database, closer) = database_runtime::Database::build(
         test_database.database_url(),
-        database::PoolOptions::new("test", ONE, CONNECTION_WAIT_MAX),
+        database_runtime::PoolOptions::new("test", ONE, CONNECTION_WAIT_MAX),
     );
     let pid = database
         .read(async |connection| diesel::select(pg_backend_pid()).load_one(connection).await)

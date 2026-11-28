@@ -1,3 +1,5 @@
+#![expect(clippy::disallowed_types, reason = "integration tests use database_runtime")]
+
 use database::Run as _;
 use diesel::expression_methods::ExpressionMethods as _;
 use diesel::query_dsl::QueryDsl as _;
@@ -24,7 +26,7 @@ const CONNECTION_WAIT_MAX: database::WaitTimeout =
 const ITEMS: i32 = 4;
 
 async fn setup() -> Result<
-    (database::testing::TestDatabase, tokio_postgres::Client, database::Database),
+    (database::testing::TestDatabase, tokio_postgres::Client, database_runtime::Database),
     Box<dyn std::error::Error>,
 > {
     let test_database = database::testing::test_database().await;
@@ -42,9 +44,9 @@ async fn setup() -> Result<
              END $body$;"
         ))
         .await?;
-    let (database, _close) = database::Database::build(
+    let (database, _close) = database_runtime::Database::build(
         test_database.database_url(),
-        database::PoolOptions::new("test", std::num::NonZeroU16::MIN, CONNECTION_WAIT_MAX),
+        database_runtime::PoolOptions::new("test", std::num::NonZeroU16::MIN, CONNECTION_WAIT_MAX),
     );
     Ok((test_database, client, database))
 }
@@ -64,7 +66,7 @@ fn assert_row_count<T: std::fmt::Debug>(
 }
 
 async fn miscounted<T>(
-    database: &database::Database,
+    database: &database_runtime::Database,
     body: impl AsyncFn(&mut database::WriteConnection<'_>) -> Result<T, database::Error>,
 ) -> Option<(T, Result<(), database::Error>)> {
     let returned = std::cell::Cell::new(None);

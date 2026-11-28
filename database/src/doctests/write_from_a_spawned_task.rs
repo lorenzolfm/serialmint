@@ -9,7 +9,7 @@ diesel::table! {
     }
 }
 
-async fn rename(database: &database::Database, id: i32, body: &str) -> Result<(), database::Error> {
+async fn rename(database: &database::Pool, id: i32, body: &str) -> Result<(), database::Error> {
     let body = body.to_owned();
     database.write(async move |connection| {
         let rename = diesel::update(notes::table.find(id)).set(notes::body.eq(&body));
@@ -18,6 +18,6 @@ async fn rename(database: &database::Database, id: i32, body: &str) -> Result<()
     .await
 }
 
-fn serve(database: database::Database) {
+fn serve(database: database::Pool) {
     tokio::spawn(async move { rename(&database, 1, "renamed").await });
 }

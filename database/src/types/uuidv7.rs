@@ -140,7 +140,7 @@ mod tests {
     #[test]
     fn new_makes_a_version_7_of_the_millisecond_of_its_time() {
         for nanoseconds in NANOSECONDS_SINCE_1970 {
-            let at = crate::TransactionAt::new(
+            let at = database_runtime::testing::transaction_at(
                 time::OffsetDateTime::from_unix_timestamp_nanos(nanoseconds).unwrap(),
             );
 
@@ -155,7 +155,7 @@ mod tests {
 
     #[test]
     fn new_makes_another_each_time_at_the_same_time() {
-        let at = crate::TransactionAt::new(
+        let at = database_runtime::testing::transaction_at(
             time::OffsetDateTime::from_unix_timestamp_nanos(NANOSECONDS_SINCE_1970[1]).unwrap(),
         );
 
@@ -165,7 +165,7 @@ mod tests {
     #[test]
     #[should_panic = "a time before 1970"]
     fn new_refuses_a_time_before_1970() {
-        let at = crate::TransactionAt::new(
+        let at = database_runtime::testing::transaction_at(
             time::OffsetDateTime::from_unix_timestamp_nanos(-1_000).unwrap(),
         );
 
@@ -176,7 +176,7 @@ mod tests {
     fn holds_millisecond_of_matches_only_times_in_its_millisecond() {
         let base =
             time::OffsetDateTime::from_unix_timestamp_nanos(1_762_605_296_123_000_000).unwrap();
-        let id = crate::types::uuidv7::Uuidv7::new(crate::TransactionAt::new(
+        let id = crate::types::uuidv7::Uuidv7::new(database_runtime::testing::transaction_at(
             base + time::Duration::microseconds(456),
         ));
 

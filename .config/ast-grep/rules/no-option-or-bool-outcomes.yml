@@ -8,11 +8,10 @@ note: |
   An `Err` is a hard failure: the database, the cipher, a corrupt row. What the caller asked
   for and that isn't so, a row that isn't there or a session that ended, is an `Ok` variant
   that each transport maps to its own answer.
-  Checked: a `pub` fn under src/features whose return type is `Result<Option<_>, _>` or
+  Checked: a `pub` fn under features/src whose return type is `Result<Option<_>, _>` or
   `Result<bool, _>`. A `pub(crate)` helper and a fn that can't fail are not.
 files:
-  - src/features.rs
-  - src/features/**
+  - features/src/**
 rule:
   kind: function_item
   all:

@@ -15,10 +15,10 @@ pub(crate) struct Settings {
     pub(crate) rest_socket: std::net::SocketAddr,
     pub(crate) admin_grpc_socket: std::net::SocketAddr,
     pub(crate) admin_hasher_slots: std::num::NonZeroU8,
-    pub(crate) admin_error_floor: crate::grpc::admin::floor::ErrorFloor,
-    pub(crate) trusted_proxies: scaffold::forwarded::TrustedProxies,
+    pub(crate) admin_error_floor: handlers::grpc::admin::floor::ErrorFloor,
+    pub(crate) trusted_proxies: features::forwarded::TrustedProxies,
     pub(crate) relying_party: webauthn::RelyingParty,
-    pub(crate) database_url: Secret<database::Url>,
+    pub(crate) database_url: Secret<database_runtime::Url>,
     pub(crate) cipher: seal::Cipher,
     pub(crate) indexes: blind_index::Indexes,
     pub(crate) drain_window: crate::shutdown::DrainWindow,
@@ -134,14 +134,14 @@ trait Public: std::str::FromStr<Err: std::fmt::Display> {}
 
 impl Public for std::net::SocketAddr {}
 impl Public for std::num::NonZeroU8 {}
-impl Public for scaffold::forwarded::TrustedProxies {}
+impl Public for features::forwarded::TrustedProxies {}
 impl Public for telemetry::Filter {}
 impl Public for telemetry::Protocol {}
 impl Public for telemetry::ResourceAttributes {}
 impl Public for telemetry::LogsExporter {}
 impl Public for crate::shutdown::DrainWindow {}
 impl Public for crate::migrate::MigrateWait {}
-impl Public for crate::grpc::admin::floor::ErrorFloor {}
+impl Public for handlers::grpc::admin::floor::ErrorFloor {}
 
 pub(crate) struct Secret<T>(T);
 
@@ -471,7 +471,7 @@ mod tests {
         assert_eq!(format!("{:?}", settings.database_url), "Secret(..)");
         assert_eq!(settings.telemetry.service_name, "scaffold");
         assert_eq!(settings.telemetry.endpoints, telemetry::Endpoints::default());
-        assert_eq!(settings.trusted_proxies, scaffold::forwarded::TrustedProxies::none());
+        assert_eq!(settings.trusted_proxies, features::forwarded::TrustedProxies::none());
         assert_eq!(settings.relying_party.id(), "localhost");
         assert_eq!(settings.relying_party.origin(), "http://localhost");
     }

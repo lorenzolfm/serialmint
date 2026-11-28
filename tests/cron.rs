@@ -48,17 +48,17 @@ async fn setup()
     (test_database, client, switcher)
 }
 
-fn database_ahead(url: &str, offset: time::Duration) -> database::Database {
+fn database_ahead(url: &str, offset: time::Duration) -> database_runtime::Database {
     let clock = std::sync::Arc::new(move || {
         #[expect(clippy::disallowed_methods, reason = "a pod's clock, which this moves on")]
         let now = time::OffsetDateTime::now_utc();
         now + offset
     });
     let connections = std::num::NonZeroU16::new(4).unwrap();
-    let url: database::Url = url.parse().unwrap();
-    let (database, _close) = database::Database::build_with_clock(
+    let url: database_runtime::Url = url.parse().unwrap();
+    let (database, _close) = database_runtime::Database::build_with_clock(
         &url,
-        database::PoolOptions::new("test", connections, CONNECTION_WAIT_MAX),
+        database_runtime::PoolOptions::new("test", connections, CONNECTION_WAIT_MAX),
         clock,
     );
     database
@@ -70,7 +70,7 @@ struct Scheduler {
 }
 
 impl Scheduler {
-    fn start(crons: &'static [scaffold::cron::Cron], database: database::Database) -> Self {
+    fn start(crons: &'static [scaffold::cron::Cron], database: database_runtime::Database) -> Self {
         let schedule = std::sync::Arc::new(scaffold::cron::Schedule::new(crons).unwrap());
         let mut tasks = stop::Tasks::new();
         let (draining, drain) = stop::Draining::within(&tasks);
@@ -605,11 +605,11 @@ static QUEUED: [scaffold::cron::Cron; 1] = [scaffold::cron::Cron::new(
 #[tokio::test]
 async fn at_the_stop_a_write_that_still_waits_is_dropped_in_time() {
     let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url: database::Url =
+    let url: database_runtime::Url =
         format!("postgres://cron@{}/cron", silent.local_addr().unwrap()).parse().unwrap();
-    let (database, _close) = database::Database::build(
+    let (database, _close) = database_runtime::Database::build(
         &url,
-        database::PoolOptions::new(
+        database_runtime::PoolOptions::new(
             "test",
             std::num::NonZeroU16::new(4).unwrap(),
             CONNECTION_WAIT_MAX,
@@ -845,30 +845,24 @@ async fn purge_archived_samples_deletes_the_samples_archived_past_the_age_and_no
     for secret in ["a secret", "another secret", "a third secret"] {
         let secret = database::types::NonEmptyText::try_from(secret.to_owned()).unwrap();
         let outcome =
-            scaffold::features::samples::create(&at(0), &cipher, &indexes, sample(), secret, None)
+            features::samples::create(&at(0).pool(), &cipher, &indexes, sample(), secret, None)
                 .await;
         let outcome = outcome.unwrap();
-        let scaffold::features::samples::CreateOutcome::Created(stored) = outcome else {
+        let features::samples::CreateOutcome::Created(stored) = outcome else {
             panic!("{outcome:?}")
         };
         created.push(stored);
     }
     let archived =
-        scaffold::features::samples::archive(&at(0), &cipher, &indexes, created[0].public_id)
+        features::samples::archive(&at(0).pool(), &cipher, &indexes, created[0].public_id)
             .await
             .unwrap();
-    assert!(
-        matches!(archived, scaffold::features::samples::ArchiveOutcome::Archived(_)),
-        "{archived:?}"
-    );
+    assert!(matches!(archived, features::samples::ArchiveOutcome::Archived(_)), "{archived:?}");
     let archived =
-        scaffold::features::samples::archive(&at(10), &cipher, &indexes, created[1].public_id)
+        features::samples::archive(&at(10).pool(), &cipher, &indexes, created[1].public_id)
             .await
             .unwrap();
-    assert!(
-        matches!(archived, scaffold::features::samples::ArchiveOutcome::Archived(_)),
-        "{archived:?}"
-    );
+    assert!(matches!(archived, features::samples::ArchiveOutcome::Archived(_)), "{archived:?}");
 
     let scheduler = Scheduler::start(scaffold::crons::CRONS, at(31));
     until_finished(&client, "purge-archived-samples", 1).await;

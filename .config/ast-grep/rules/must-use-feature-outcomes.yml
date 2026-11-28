@@ -7,11 +7,10 @@ message: >-
 note: |
   A feature reports expected outcomes as `Ok(Outcome::...)` rather than `Err(...)`. Without
   `#[must_use]`, ignoring the `Ok` value compiles quietly.
-  Checked: every `pub enum` under src/features whose name ends in `Outcome` has a `#[must_use]`
+  Checked: every `pub enum` under features/src whose name ends in `Outcome` has a `#[must_use]`
   attribute.
 files:
-  - src/features.rs
-  - src/features/**
+  - features/src/**
 rule:
   kind: enum_item
   all:

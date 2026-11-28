@@ -24,7 +24,7 @@ uuid = { workspace = true, features = ["v4"] }
 
 [dev-dependencies]
 opentelemetry_sdk = { workspace = true, features = ["testing"] }
-tokio = { workspace = true, features = ["rt"] }
+tokio = { workspace = true, features = ["macros", "net", "rt", "rt-multi-thread"] }
 tower = { workspace = true, features = ["util"] }
 
 [lints]

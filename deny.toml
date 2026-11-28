@@ -11,6 +11,8 @@ deny = [
   { crate = "blind_index", wrappers = [
     "blind_index",
     "database",
+    "features",
+    "handlers",
     "scaffold",
   ], reason = "telemetry and stop depend on no crate of the workspace" },
   { crate = "keytext", wrappers = [
@@ -19,33 +21,77 @@ deny = [
   ], reason = "telemetry and stop depend on no crate of the workspace" },
   { crate = "password", wrappers = [
     "database",
+    "features",
+    "handlers",
     "scaffold",
   ], reason = "telemetry and stop depend on no crate of the workspace" },
   { crate = "seal", wrappers = [
     "database",
+    "features",
+    "handlers",
     "scaffold",
     "seal",
   ], reason = "telemetry and stop depend on no crate of the workspace" },
   { crate = "database", wrappers = [
     "database",
+    "features",
+    "handlers",
     "scaffold",
   ], reason = "telemetry and stop depend on no crate of the workspace" },
+  { crate = "database_runtime", wrappers = [
+    "database",
+    "database_runtime",
+    "scaffold",
+  ], reason = "only scaffold builds a Database, acquires locks, migrates, or listens" },
   { crate = "totp", wrappers = [
     "database",
+    "features",
+    "handlers",
     "scaffold",
     "totp",
   ], reason = "telemetry and stop depend on no crate of the workspace" },
   { crate = "webauthn", wrappers = [
     "database",
+    "features",
+    "handlers",
     "scaffold",
     "webauthn",
   ], reason = "telemetry and stop depend on no crate of the workspace" },
   { crate = "telemetry", wrappers = [
+    "handlers",
     "scaffold",
-  ], reason = "stop depends on no crate of the workspace" },
+  ], reason = "only handlers and scaffold reach telemetry" },
   { crate = "stop", wrappers = [
+    "features",
+    "handlers",
     "scaffold",
   ], reason = "telemetry depends on no crate of the workspace" },
+  { crate = "features", wrappers = [
+    "handlers",
+    "scaffold",
+  ], reason = "only handlers and scaffold reach features" },
+  { crate = "handlers", wrappers = [
+    "scaffold",
+  ], reason = "only scaffold wires handlers to a listener" },
+  { crate = "axum", wrappers = [
+    "handlers",
+    "scaffold",
+    "tonic",
+  ], reason = "only handlers and scaffold name HTTP transport types" },
+  { crate = "tonic", wrappers = [
+    "handlers",
+    "scaffold",
+    "telemetry",
+    "tonic-health",
+    "tonic-prost",
+    "tonic-reflection",
+  ], reason = "features and the pure crates name no gRPC transport" },
+  { crate = "tonic-health", wrappers = [
+    "scaffold",
+  ], reason = "only scaffold runs gRPC servers" },
+  { crate = "tonic-reflection", wrappers = [
+    "scaffold",
+  ], reason = "only scaffold runs gRPC servers" },
 ]
 
 [sources]

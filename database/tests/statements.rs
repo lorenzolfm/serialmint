@@ -1,3 +1,5 @@
+#![expect(clippy::disallowed_types, reason = "integration tests use database_runtime")]
+
 use opentelemetry::trace::TracerProvider as _;
 use tracing_subscriber::layer::SubscriberExt as _;
 
@@ -27,7 +29,8 @@ const CONNECTION_WAIT_MAX: database::WaitTimeout =
     database::WaitTimeout::new(std::time::Duration::from_secs(10)).unwrap();
 
 async fn setup()
--> Result<(database::testing::TestDatabase, database::Database), Box<dyn std::error::Error>> {
+-> Result<(database::testing::TestDatabase, database_runtime::Database), Box<dyn std::error::Error>>
+{
     let test_database = database::testing::test_database().await;
     let (client, connection) =
         tokio_postgres::connect(test_database.url(), tokio_postgres::NoTls).await?;
@@ -45,9 +48,9 @@ async fn setup()
                AS 'SELECT 1 FROM pg_sleep(seconds)';",
         )
         .await?;
-    let (database, _close) = database::Database::build(
+    let (database, _close) = database_runtime::Database::build(
         test_database.database_url(),
-        database::PoolOptions::new("test", std::num::NonZeroU16::MIN, CONNECTION_WAIT_MAX),
+        database_runtime::PoolOptions::new("test", std::num::NonZeroU16::MIN, CONNECTION_WAIT_MAX),
     );
     Ok((test_database, database))
 }

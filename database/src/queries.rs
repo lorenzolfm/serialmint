@@ -14,24 +14,7 @@ pub mod outbox;
 pub mod samples;
 
 pub(crate) const fn is_words(text: &str, size_max: usize) -> bool {
-    let bytes = text.as_bytes();
-    if bytes.is_empty() {
-        return false;
-    }
-    if bytes.len() > size_max {
-        return false;
-    }
-    let mut word_starts = true;
-    let mut index = 0;
-    while index < bytes.len() {
-        match bytes[index] {
-            b'a'..=b'z' | b'0'..=b'9' => word_starts = false,
-            b'-' if !word_starts => word_starts = true,
-            _ => return false,
-        }
-        index += 1;
-    }
-    !word_starts
+    database_runtime::is_words(text, size_max)
 }
 
 fn cut(text: &str, size_max: usize) -> String {

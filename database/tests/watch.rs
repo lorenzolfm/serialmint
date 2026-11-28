@@ -1,3 +1,5 @@
+#![expect(clippy::disallowed_types, reason = "integration tests use database_runtime")]
+
 const CONNECTION_WAIT_MAX: database::WaitTimeout =
     database::WaitTimeout::new(std::time::Duration::from_secs(10)).unwrap();
 
@@ -9,8 +11,8 @@ async fn setup() -> Result<
     (
         database::testing::TestDatabase,
         tokio_postgres::Client,
-        database::Database,
-        database::Sessions,
+        database_runtime::Database,
+        database_runtime::Sessions,
     ),
     Box<dyn std::error::Error>,
 > {
@@ -19,15 +21,18 @@ async fn setup() -> Result<
         tokio_postgres::connect(test_database.url(), tokio_postgres::NoTls).await?;
     tokio::spawn(connection);
     client.batch_execute("SET default_transaction_isolation = 'read committed'").await?;
-    let (database, _close_pool) = database::Database::build(
+    let (database, _close_pool) = database_runtime::Database::build(
         test_database.database_url(),
-        database::PoolOptions::new("test", std::num::NonZeroU16::MIN, CONNECTION_WAIT_MAX),
+        database_runtime::PoolOptions::new("test", std::num::NonZeroU16::MIN, CONNECTION_WAIT_MAX),
     );
-    let (sessions, _close_sessions) = database::Sessions::new(test_database.database_url());
+    let (sessions, _close_sessions) = database_runtime::Sessions::new(test_database.database_url());
     Ok((test_database, client, database, sessions))
 }
 
-async fn notify(database: &database::Database, payloads: &[&str]) -> Result<(), database::Error> {
+async fn notify(
+    database: &database_runtime::Database,
+    payloads: &[&str],
+) -> Result<(), database::Error> {
     let written = database.write(async |connection| {
         for payload in payloads {
             let channel = database::listen::Channel::Watch;

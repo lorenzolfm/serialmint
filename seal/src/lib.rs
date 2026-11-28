@@ -8,10 +8,17 @@ mod key;
 #[cfg(feature = "testing")]
 pub mod testing;
 
-pub use self::{
-    each::{Opens, Seals},
-    key::{AdminLog, Class, Key, KeyError, KeyId, Keys, Regular, Sensitive, Totp},
-};
+pub use self::each::Opens;
+pub use self::each::Seals;
+pub use self::key::AdminLog;
+pub use self::key::Class;
+pub use self::key::Key;
+pub use self::key::KeyError;
+pub use self::key::KeyId;
+pub use self::key::Keys;
+pub use self::key::Regular;
+pub use self::key::Sensitive;
+pub use self::key::Totp;
 
 const NONCE_BYTES: usize = 12;
 const TAG_BYTES: usize = 16;

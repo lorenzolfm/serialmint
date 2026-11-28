@@ -60,8 +60,8 @@ fn without_background(
     others.cloned().collect()
 }
 
-async fn leader_elsewhere(database_url: &str) -> database::lock::Held {
-    crate::hold(database_url, database::lock::Lock::Leader).await
+async fn leader_elsewhere(database_url: &str) -> database_runtime::lock::Held {
+    crate::hold(database_url, database_runtime::lock::Lock::Leader).await
 }
 
 async fn health_check(channel: tonic::transport::Channel, traceparent: Option<&str>) {
@@ -191,7 +191,8 @@ fn sent() -> Statement {
 
 fn woken() -> Statement {
     let source = include_str!("../../database/src/listen.rs");
-    let line = line_in(source, "diesel::select(pg_notify(channel.name(), payload)).execute_one");
+    let call = "diesel::select(sql::pg_notify(channel.name(), payload)).execute_one";
+    let line = line_in(source, call);
     ("SELECT".to_owned(), Some("database/src/listen.rs".to_owned()), Some(line), None)
 }
 

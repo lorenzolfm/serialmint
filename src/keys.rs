@@ -43,7 +43,7 @@ impl std::fmt::Display for KeyCheckError {
 impl std::error::Error for KeyCheckError {}
 
 pub(crate) async fn check(
-    database: &database::Database,
+    database: &database_runtime::Database,
     cipher: &(impl seal::Seal + seal::Open),
     indexes: &blind_index::Indexes,
 ) -> Result<Checked, KeyCheckError> {
@@ -104,11 +104,15 @@ mod tests {
     const CONNECTION_WAIT_MAX: database::WaitTimeout =
         database::WaitTimeout::new(std::time::Duration::from_secs(10)).unwrap();
 
-    async fn setup() -> (database::testing::TestDatabase, database::Database) {
+    async fn setup() -> (database::testing::TestDatabase, database_runtime::Database) {
         let test_database = database::testing::test_database().await;
-        let (database, _close) = database::Database::build(
+        let (database, _close) = database_runtime::Database::build(
             test_database.database_url(),
-            database::PoolOptions::new("test", std::num::NonZeroU16::MIN, CONNECTION_WAIT_MAX),
+            database_runtime::PoolOptions::new(
+                "test",
+                std::num::NonZeroU16::MIN,
+                CONNECTION_WAIT_MAX,
+            ),
         );
         (test_database, database)
     }

@@ -42,8 +42,8 @@ pub(crate) async fn admin_create(settings: crate::environment::Settings) -> Resu
     let host = kernel_host()?;
     let hasher = password::Hasher::new(std::num::NonZeroU8::MIN);
     let (database, close_pool) =
-        database::Database::build(database_url.expose(), crate::databases::COMMAND);
-    let (sessions, close_sessions) = database::Sessions::new(database_url.expose());
+        database_runtime::Database::build(database_url.expose(), crate::databases::COMMAND);
+    let (sessions, close_sessions) = database_runtime::Sessions::new(database_url.expose());
     drop(database_url);
     let mut out = std::io::stdout().lock();
     let made =
@@ -58,8 +58,8 @@ pub(crate) async fn admin_deactivate(settings: crate::environment::Settings) -> 
         .map_err(|error| format!("admin deactivate: {error}"))?;
     let crate::environment::Settings { database_url, indexes, .. } = settings;
     let (database, close_pool) =
-        database::Database::build(database_url.expose(), crate::databases::COMMAND);
-    let (sessions, close_sessions) = database::Sessions::new(database_url.expose());
+        database_runtime::Database::build(database_url.expose(), crate::databases::COMMAND);
+    let (sessions, close_sessions) = database_runtime::Sessions::new(database_url.expose());
     drop(database_url);
     let mut out = std::io::stdout().lock();
     let deactivated = deactivate(&database, &sessions, &indexes, &email, &mut out).await;
@@ -69,10 +69,10 @@ pub(crate) async fn admin_deactivate(settings: crate::environment::Settings) -> 
 }
 
 async fn deactivate(
-    database: &database::Database,
-    sessions: &database::Sessions,
+    database: &database_runtime::Database,
+    sessions: &database_runtime::Sessions,
     indexes: &blind_index::Indexes,
-    email: &scaffold::features::admins::Email,
+    email: &features::admins::Email,
     out: &mut impl std::io::Write,
 ) -> Result<(), String> {
     let pending = sessions.pending_migrations().await.map_err(|error| error.to_string())?;
@@ -82,17 +82,17 @@ async fn deactivate(
             pending.join(", ")
         ));
     }
-    let outcome = scaffold::features::admin_sessions::deactivate(database, indexes, email).await;
+    let outcome = features::admin_sessions::deactivate(&database.pool(), indexes, email).await;
     match outcome.map_err(|error| format!("admin deactivate: {error}"))? {
-        scaffold::features::admin_sessions::DeactivateOutcome::Deactivated => {
+        features::admin_sessions::DeactivateOutcome::Deactivated => {
             writeln!(out, "deactivated, and every session of the admin ended")
                 .and_then(|()| out.flush())
                 .map_err(|error| format!("the admin was deactivated, and it wasn't shown: {error}"))
         },
-        scaffold::features::admin_sessions::DeactivateOutcome::NotFound => {
+        features::admin_sessions::DeactivateOutcome::NotFound => {
             Err("admin deactivate: no admin has that email".to_owned())
         },
-        scaffold::features::admin_sessions::DeactivateOutcome::AlreadyDeactivated => {
+        features::admin_sessions::DeactivateOutcome::AlreadyDeactivated => {
             Err("admin deactivate: the admin of that email is deactivated already".to_owned())
         },
     }
@@ -106,8 +106,8 @@ pub(crate) async fn admin_remove_passkeys(
     let crate::environment::Settings { database_url, indexes, .. } = settings;
     let host = kernel_host()?;
     let (database, close_pool) =
-        database::Database::build(database_url.expose(), crate::databases::COMMAND);
-    let (sessions, close_sessions) = database::Sessions::new(database_url.expose());
+        database_runtime::Database::build(database_url.expose(), crate::databases::COMMAND);
+    let (sessions, close_sessions) = database_runtime::Sessions::new(database_url.expose());
     drop(database_url);
     let mut out = std::io::stdout().lock();
     let removed = remove_passkeys(&database, &sessions, &indexes, &email, &host, &mut out).await;
@@ -117,10 +117,10 @@ pub(crate) async fn admin_remove_passkeys(
 }
 
 async fn remove_passkeys(
-    database: &database::Database,
-    sessions: &database::Sessions,
+    database: &database_runtime::Database,
+    sessions: &database_runtime::Sessions,
     indexes: &blind_index::Indexes,
-    email: &scaffold::features::admins::Email,
+    email: &features::admins::Email,
     host: &database::queries::admin_users::Host,
     out: &mut impl std::io::Write,
 ) -> Result<(), String> {
@@ -131,20 +131,21 @@ async fn remove_passkeys(
             pending.join(", ")
         ));
     }
-    let outcome = scaffold::features::admin_passkeys::remove_all(database, indexes, email, host);
+    let pool = database.pool();
+    let outcome = features::admin_passkeys::remove_all(&pool, indexes, email, host);
     match outcome.await.map_err(|error| format!("admin remove-passkeys: {error}"))? {
-        scaffold::features::admin_passkeys::RemoveAllOutcome::Removed(removed) => {
+        features::admin_passkeys::RemoveAllOutcome::Removed(removed) => {
             writeln!(out, "removed {removed} passkeys, and the admin's session ended")
                 .and_then(|()| out.flush())
                 .map_err(|error| format!("the passkeys were removed, and it wasn't shown: {error}"))
         },
-        scaffold::features::admin_passkeys::RemoveAllOutcome::NotFound => {
+        features::admin_passkeys::RemoveAllOutcome::NotFound => {
             Err("admin remove-passkeys: no admin has that email".to_owned())
         },
-        scaffold::features::admin_passkeys::RemoveAllOutcome::Deactivated => {
+        features::admin_passkeys::RemoveAllOutcome::Deactivated => {
             Err("admin remove-passkeys: the admin of that email is deactivated".to_owned())
         },
-        scaffold::features::admin_passkeys::RemoveAllOutcome::NoPasskey => {
+        features::admin_passkeys::RemoveAllOutcome::NoPasskey => {
             Err("admin remove-passkeys: the admin of that email has no live passkey".to_owned())
         },
     }
@@ -152,8 +153,8 @@ async fn remove_passkeys(
 
 const NO_EMAIL: &str = "read no email from stdin";
 
-fn read_email(input: impl std::io::BufRead) -> Result<scaffold::features::admins::Email, String> {
-    let line_bytes_max = scaffold::features::admins::EMAIL_BYTES_MAX + 1;
+fn read_email(input: impl std::io::BufRead) -> Result<features::admins::Email, String> {
+    let line_bytes_max = features::admins::EMAIL_BYTES_MAX + 1;
     let limit = u64::try_from(line_bytes_max)
         .unwrap_or_else(|error| unreachable!("an email's line is a few bytes: {error}"));
     let mut line = Vec::with_capacity(line_bytes_max);
@@ -164,11 +165,10 @@ fn read_email(input: impl std::io::BufRead) -> Result<scaffold::features::admins
     if line.is_empty() {
         return Err(NO_EMAIL.to_owned());
     }
-    let refused =
-        |error: scaffold::features::admins::EmailError| format!("the email on stdin: {error}");
+    let refused = |error: features::admins::EmailError| format!("the email on stdin: {error}");
     let text = String::from_utf8(line)
-        .map_err(|_| refused(scaffold::features::admins::EmailError::NotPrintableAscii))?;
-    scaffold::features::admins::Email::try_from(text).map_err(refused)
+        .map_err(|_| refused(features::admins::EmailError::NotPrintableAscii))?;
+    features::admins::Email::try_from(text).map_err(refused)
 }
 
 const KERNEL_HOSTNAME: &str = "/proc/sys/kernel/hostname";
@@ -182,12 +182,12 @@ fn kernel_host() -> Result<database::queries::admin_users::Host, String> {
 }
 
 async fn create(
-    database: &database::Database,
-    sessions: &database::Sessions,
+    database: &database_runtime::Database,
+    sessions: &database_runtime::Sessions,
     hasher: &password::Hasher,
     cipher: &seal::Cipher,
     indexes: &blind_index::Indexes,
-    email: &scaffold::features::admins::Email,
+    email: &features::admins::Email,
     host: &database::queries::admin_users::Host,
     out: &mut impl std::io::Write,
 ) -> Result<(), String> {
@@ -199,11 +199,11 @@ async fn create(
         ));
     }
     crate::keys::check(database, cipher, indexes).await.map_err(|error| error.to_string())?;
-    let outcome =
-        scaffold::features::admins::prepare(database, hasher, cipher, indexes, email).await;
+    let pool = database.pool();
+    let outcome = features::admins::prepare(&pool, hasher, cipher, indexes, email).await;
     let prepared = match outcome.map_err(|error| format!("admin create: {error}"))? {
-        scaffold::features::admins::PrepareOutcome::Prepared(prepared) => prepared,
-        scaffold::features::admins::PrepareOutcome::EmailTaken => {
+        features::admins::PrepareOutcome::Prepared(prepared) => prepared,
+        features::admins::PrepareOutcome::EmailTaken => {
             return Err(EMAIL_TAKEN.to_owned());
         },
     };
@@ -221,13 +221,13 @@ async fn create(
     shown.map_err(|error| {
         format!("admin create: no admin was made, as its password wasn't shown: {error}")
     })?;
-    let outcome = scaffold::features::admins::create(database, prepared, host).await;
+    let outcome = features::admins::create(&pool, prepared, host).await;
     let shown = "and the password shown is of no admin, unless a run again says the email is taken";
     match outcome.map_err(|error| format!("admin create: {error}, {shown}"))? {
-        scaffold::features::admins::CreateOutcome::Created(created) => {
-            let scaffold::features::admins::Created { public_id, created_at, may_grant } = created;
+        features::admins::CreateOutcome::Created(created) => {
+            let features::admins::Created { public_id, created_at, may_grant } = created;
             let granted = if may_grant {
-                scaffold::features::admin_permissions::Permission::GRANT.method().to_string()
+                features::admin_permissions::Permission::GRANT.method().to_string()
             } else {
                 "nothing".to_owned()
             };
@@ -240,7 +240,7 @@ async fn create(
                     format!("the admin was made, and its public id not shown: {error}")
                 })
         },
-        scaffold::features::admins::CreateOutcome::EmailTaken => {
+        features::admins::CreateOutcome::EmailTaken => {
             Err(format!("{EMAIL_TAKEN}, and the password shown is of no admin"))
         },
     }
@@ -280,16 +280,19 @@ mod tests {
 
     type Setup = (
         database::testing::TestDatabase,
-        database::Database,
-        database::Sessions,
+        database_runtime::Database,
+        database_runtime::Sessions,
         tokio_postgres::Client,
     );
 
     async fn setup() -> Setup {
         let test_database = database::testing::test_database().await;
-        let (database, _close_pool) =
-            database::Database::build(test_database.database_url(), crate::databases::COMMAND);
-        let (sessions, _close_sessions) = database::Sessions::new(test_database.database_url());
+        let (database, _close_pool) = database_runtime::Database::build(
+            test_database.database_url(),
+            crate::databases::COMMAND,
+        );
+        let (sessions, _close_sessions) =
+            database_runtime::Sessions::new(test_database.database_url());
         let (client, connection) =
             tokio_postgres::connect(test_database.url(), tokio_postgres::NoTls).await.unwrap();
         tokio::spawn(connection);
@@ -297,13 +300,12 @@ mod tests {
     }
 
     async fn create(
-        database: &database::Database,
-        sessions: &database::Sessions,
+        database: &database_runtime::Database,
+        sessions: &database_runtime::Sessions,
         out: &mut impl std::io::Write,
     ) -> Result<(), String> {
         let (cipher, indexes) = (seal::testing::cipher(), blind_index::testing::indexes());
-        let email =
-            scaffold::features::admins::Email::try_from("admin@example.com".to_owned()).unwrap();
+        let email = features::admins::Email::try_from("admin@example.com".to_owned()).unwrap();
         let hasher = password::Hasher::new(std::num::NonZeroU8::MIN);
         let host =
             database::queries::admin_users::Host::try_from("scaffold-7d9f8b6c4-x2k8q".to_owned())
@@ -355,8 +357,7 @@ mod tests {
         let (_test_database, database, sessions, client) = setup().await;
         create(&database, &sessions, &mut Writes(Vec::new())).await.unwrap();
         let indexes = blind_index::testing::indexes();
-        let email =
-            scaffold::features::admins::Email::try_from("admin@example.com".to_owned()).unwrap();
+        let email = features::admins::Email::try_from("admin@example.com".to_owned()).unwrap();
         let latest = "DELETE FROM __diesel_schema_migrations
                       WHERE version = (SELECT max(version) FROM __diesel_schema_migrations)
                       RETURNING version";
@@ -394,8 +395,7 @@ mod tests {
                        FROM admin_users";
         client.batch_execute(added).await.unwrap();
         let indexes = blind_index::testing::indexes();
-        let email =
-            scaffold::features::admins::Email::try_from("admin@example.com".to_owned()).unwrap();
+        let email = features::admins::Email::try_from("admin@example.com".to_owned()).unwrap();
         let host =
             database::queries::admin_users::Host::try_from("scaffold-7d9f8b6c4-x2k8q".to_owned())
                 .unwrap();
@@ -487,8 +487,7 @@ mod tests {
 
     #[test]
     fn the_email_is_the_first_line_of_stdin_without_its_line_ending() {
-        let longest =
-            format!("{}@b", "a".repeat(scaffold::features::admins::EMAIL_BYTES_MAX - "@b".len()));
+        let longest = format!("{}@b", "a".repeat(features::admins::EMAIL_BYTES_MAX - "@b".len()));
         for input in ["admin@example.com\n", "admin@example.com", "admin@example.com\nc@d\n"] {
             assert_eq!(read_email(input.as_bytes()), Ok("admin@example.com".to_owned()));
         }
@@ -497,10 +496,8 @@ mod tests {
 
     #[test]
     fn stdin_with_no_email_or_one_that_isnt_one_is_refused_without_it() {
-        let longer = format!(
-            "{}@b",
-            "a".repeat(scaffold::features::admins::EMAIL_BYTES_MAX + 1 - "@b".len())
-        );
+        let longer =
+            format!("{}@b", "a".repeat(features::admins::EMAIL_BYTES_MAX + 1 - "@b".len()));
         let refused = [
             (&b""[..], crate::commands::NO_EMAIL.to_owned()),
             (b"\n", crate::commands::NO_EMAIL.to_owned()),
@@ -515,10 +512,7 @@ mod tests {
             ),
             (
                 longer.as_bytes(),
-                format!(
-                    "an email is at most {} bytes",
-                    scaffold::features::admins::EMAIL_BYTES_MAX
-                ),
+                format!("an email is at most {} bytes", features::admins::EMAIL_BYTES_MAX),
             ),
         ];
         for (input, said) in refused {
@@ -526,7 +520,7 @@ mod tests {
             assert!(refused.ends_with(&said), "{input:?}: {refused}");
             assert!(!refused.contains("example.com"), "{input:?}: {refused}");
         }
-        let endless = "a".repeat(10 * scaffold::features::admins::EMAIL_BYTES_MAX);
+        let endless = "a".repeat(10 * features::admins::EMAIL_BYTES_MAX);
         let refused = read_email(endless.as_bytes()).unwrap_err();
         assert!(refused.ends_with("bytes"), "{refused}");
     }

@@ -1,3 +1,5 @@
+#![expect(clippy::disallowed_types, reason = "integration tests use database_runtime")]
+
 use seal::Seal as _;
 
 const CONNECTION_WAIT_MAX: database::WaitTimeout =
@@ -11,11 +13,11 @@ fn now() -> time::OffsetDateTime {
 }
 
 async fn setup()
--> Result<(database::testing::TestDatabase, database::Database), database::BuildError> {
+-> Result<(database::testing::TestDatabase, database_runtime::Database), database::BuildError> {
     let test_database = database::testing::test_database().await;
-    let (database, _close) = database::Database::build_with_clock(
+    let (database, _close) = database_runtime::Database::build_with_clock(
         test_database.database_url(),
-        database::PoolOptions::new("test", std::num::NonZeroU16::MIN, CONNECTION_WAIT_MAX),
+        database_runtime::PoolOptions::new("test", std::num::NonZeroU16::MIN, CONNECTION_WAIT_MAX),
         std::sync::Arc::new(now),
     );
     Ok((test_database, database))
@@ -29,7 +31,7 @@ fn tag(email: &str) -> database::queries::admin_users::EmailBlindIndex {
 }
 
 async fn create(
-    database: &database::Database,
+    database: &database_runtime::Database,
     email: &str,
 ) -> Result<
     Result<database::queries::admin_users::Created, database::Error>,
@@ -47,7 +49,10 @@ async fn create(
     Ok(created.await)
 }
 
-async fn exists(database: &database::Database, email: &str) -> Result<bool, database::Error> {
+async fn exists(
+    database: &database_runtime::Database,
+    email: &str,
+) -> Result<bool, database::Error> {
     let tag = tag(email);
     database
         .read(async move |connection| {

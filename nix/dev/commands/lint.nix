@@ -183,7 +183,7 @@ in
 
     layers() {
       local features=() status=0
-      files features 'src/features/*' 'src/features.rs'
+      files features 'features/src/*'
       if [ "''${#features[@]}" -eq 0 ]; then
         return 0
       fi
@@ -191,12 +191,117 @@ in
         "''${features[@]}" >&2 || status=$?
       case "$status" in
         0)
-          echo "a feature above names a transport: that belongs in src/grpc or src/rest" >&2
+          echo "a feature above names a transport: that belongs in handlers/src/grpc or" \
+            "handlers/src/rest" >&2
           return 1
           ;;
         1) return 0 ;;
         *) return "$status" ;;
       esac
+    }
+
+    clippy_configs() {
+      local configs=()
+      files configs '*/clippy.toml'
+      if [ "''${#configs[@]}" -eq 0 ]; then
+        return 0
+      fi
+      gawk '
+        function finish(file) {
+          if (file == "" || file == root) {
+            return
+          }
+          for (key in root_settings) {
+            if (!(key in settings) || settings[key] != root_settings[key]) {
+              printf "%s: missing or mismatched root clippy.toml setting %s = %s\n",
+                file, key, root_settings[key] > "/dev/stderr"
+              status = 1
+            }
+          }
+          for (entry in root_paths) {
+            if (!(entry in paths)) {
+              split(entry, parts, SUBSEP)
+              printf "%s: missing root clippy.toml %s path %s\n",
+                file, parts[1], parts[2] > "/dev/stderr"
+              status = 1
+            }
+          }
+        }
+        FNR == 1 {
+          finish(current)
+          current = FILENAME
+          if (root == "") {
+            root = FILENAME
+          }
+          section = ""
+          in_array = 0
+          delete settings
+          delete paths
+        }
+        /^\[\[[a-z-]+\]\]/ {
+          section = $0
+          sub(/^\[\[/, "", section)
+          sub(/\]\].*$/, "", section)
+          in_array = 0
+          next
+        }
+        /^[a-z-]+[[:space:]]*=[[:space:]]*\[/ {
+          match($0, /^([a-z-]+)[[:space:]]*=/, m)
+          section = m[1]
+          in_array = 1
+          if (match($0, /path[[:space:]]*=[[:space:]]*"([^"]+)"/, p)) {
+            if (FILENAME == root) {
+              root_paths[section, p[1]] = 1
+            } else {
+              paths[section, p[1]] = 1
+            }
+          }
+          if ($0 ~ /\][[:space:]]*$/) {
+            in_array = 0
+            section = ""
+          }
+          next
+        }
+        in_array {
+          if (match($0, /path[[:space:]]*=[[:space:]]*"([^"]+)"/, p)) {
+            if (FILENAME == root) {
+              root_paths[section, p[1]] = 1
+            } else {
+              paths[section, p[1]] = 1
+            }
+          }
+          if ($0 ~ /\][[:space:]]*$/) {
+            in_array = 0
+            section = ""
+          }
+          next
+        }
+        section != "" && match($0, /^path[[:space:]]*=[[:space:]]*"([^"]+)"/, p) {
+          if (FILENAME == root) {
+            root_paths[section, p[1]] = 1
+          } else {
+            paths[section, p[1]] = 1
+          }
+          next
+        }
+        section == "" && match($0, /^([a-z-]+)[[:space:]]*=[[:space:]]*(.+)$/, m) {
+          val = m[2]
+          sub(/[[:space:]]+$/, "", val)
+          if (FILENAME == root) {
+            root_settings[m[1]] = val
+          } else {
+            settings[m[1]] = val
+          }
+        }
+        END {
+          finish(current)
+          if (length(root_settings) == 0 || length(root_paths) == 0) {
+            print "clippy.toml: parsed no root settings or paths" > "/dev/stderr"
+            exit 1
+          }
+          exit status
+        }
+      ' clippy.toml "''${configs[@]}"
     }
 
     ast_grep() {
@@ -356,6 +461,7 @@ in
     rule breaking breaking
     rule modules modules
     rule layers layers
+    rule clippy-configs clippy_configs
     rule ast-grep ast_grep
     rule comments comments
     rule doctests doctests

@@ -18,6 +18,9 @@ valid:
   - |
       use tracing::Instrument as _;
       fn instruments(future: Instrument) {}
+  - |
+      pub use crate::outbox::Slots;
+      enum Error { Slots(u16) }
 invalid:
   - |
       pub use crate::lock::Error;

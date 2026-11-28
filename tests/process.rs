@@ -16,10 +16,8 @@ mod telemetry;
 mod watch;
 
 #[expect(
-    clippy::pedantic,
     clippy::allow_attributes,
     clippy::allow_attributes_without_reason,
-    clippy::as_conversions,
     dead_code,
     reason = "it is generated, and this calls the one method of it that a test needs"
 )]
@@ -28,10 +26,8 @@ mod proto {
 }
 
 #[expect(
-    clippy::pedantic,
     clippy::allow_attributes,
     clippy::allow_attributes_without_reason,
-    clippy::as_conversions,
     dead_code,
     reason = "it is generated, and this calls the methods of it that a test needs"
 )]
@@ -67,9 +63,12 @@ const ORIGIN: (&str, &str) = ("WEBAUTHN_ORIGIN", "http://localhost");
 const DRAIN: (&str, &str) = ("DRAIN_SECONDS", "0");
 const MIGRATE_WAIT: (&str, &str) = ("MIGRATE_WAIT_SECONDS", "60");
 
-async fn hold(database_url: &str, lock: database::lock::Lock) -> database::lock::Held {
-    let url: database::Url = database_url.parse().unwrap();
-    let (sessions, _close) = database::Sessions::new(&url);
+async fn hold(
+    database_url: &str,
+    lock: database_runtime::lock::Lock,
+) -> database_runtime::lock::Held {
+    let url: database_runtime::Url = database_url.parse().unwrap();
+    let (sessions, _close) = database_runtime::Sessions::new(&url);
     sessions.acquire(lock).await.unwrap()
 }
 

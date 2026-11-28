@@ -1,3 +1,5 @@
+#![expect(clippy::disallowed_types, reason = "integration tests use database_runtime")]
+
 use proptest::strategy::Strategy as _;
 
 use database::Run as _;
@@ -50,8 +52,8 @@ type Failed = Box<dyn std::error::Error + Send + Sync>;
 
 struct Setup {
     test_database: database::testing::TestDatabase,
-    database: database::Database,
-    sessions: database::Sessions,
+    database: database_runtime::Database,
+    sessions: database_runtime::Sessions,
     microseconds: std::sync::Arc<std::sync::atomic::AtomicI64>,
     client: tokio_postgres::Client,
 }
@@ -61,7 +63,8 @@ impl Setup {
         let test_database = database::testing::test_database().await;
         let microseconds = std::sync::Arc::new(std::sync::atomic::AtomicI64::new(0));
         let database = database_at(&test_database, &microseconds, std::num::NonZeroU16::MIN);
-        let (sessions, _close_sessions) = database::Sessions::new(test_database.database_url());
+        let (sessions, _close_sessions) =
+            database_runtime::Sessions::new(test_database.database_url());
         let (client, connection) =
             tokio_postgres::connect(test_database.url(), tokio_postgres::NoTls).await?;
         tokio::spawn(connection);
@@ -290,12 +293,12 @@ fn database_at(
     test_database: &database::testing::TestDatabase,
     microseconds: &std::sync::Arc<std::sync::atomic::AtomicI64>,
     connections: std::num::NonZeroU16,
-) -> database::Database {
+) -> database_runtime::Database {
     let read = std::sync::Arc::clone(microseconds);
     let clock = std::sync::Arc::new(move || at(read.load(std::sync::atomic::Ordering::SeqCst)));
-    let (database, _close) = database::Database::build_with_clock(
+    let (database, _close) = database_runtime::Database::build_with_clock(
         test_database.database_url(),
-        database::PoolOptions::new("test", connections, CONNECTION_WAIT_MAX),
+        database_runtime::PoolOptions::new("test", connections, CONNECTION_WAIT_MAX),
         clock,
     );
     database
@@ -323,13 +326,15 @@ fn one(
     Ok(claimed)
 }
 
-async fn listening(setup: &Setup) -> Result<database::listen::Listener, database::listen::Error> {
+async fn listening(
+    setup: &Setup,
+) -> Result<database_runtime::listen::Listener, database_runtime::listen::Error> {
     setup.sessions.listen(database::listen::Channel::Outbox).await
 }
 
 async fn notified_soon(
-    listener: &mut database::listen::Listener,
-) -> Result<bool, database::listen::Ended> {
+    listener: &mut database_runtime::listen::Listener,
+) -> Result<bool, database_runtime::listen::Ended> {
     match tokio::time::timeout(QUIET, listener.notified()).await {
         Ok(notified) => notified.map(|()| true),
         Err(_elapsed) => Ok(false),

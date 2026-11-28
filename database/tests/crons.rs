@@ -1,3 +1,5 @@
+#![expect(clippy::disallowed_types, reason = "integration tests use database_runtime")]
+
 use seal::Seal as _;
 
 const CONNECTION_WAIT_MAX: database::WaitTimeout =
@@ -21,7 +23,7 @@ fn at(seconds: i64) -> time::OffsetDateTime {
 struct Setup {
     _test_database: database::testing::TestDatabase,
     url: String,
-    database: database::Database,
+    database: database_runtime::Database,
     seconds: std::sync::Arc<std::sync::atomic::AtomicI64>,
     client: tokio_postgres::Client,
     switcher: database::types::AdminUserId,
@@ -109,20 +111,20 @@ impl Setup {
 fn pod(
     url: &str,
     seconds: &std::sync::Arc<std::sync::atomic::AtomicI64>,
-) -> Result<database::Database, database::BuildError> {
+) -> Result<database_runtime::Database, database::BuildError> {
     let read = std::sync::Arc::clone(seconds);
     let clock = std::sync::Arc::new(move || at(read.load(std::sync::atomic::Ordering::SeqCst)));
     let url = url.parse()?;
-    let (database, _close) = database::Database::build_with_clock(
+    let (database, _close) = database_runtime::Database::build_with_clock(
         &url,
-        database::PoolOptions::new("test", std::num::NonZeroU16::MIN, CONNECTION_WAIT_MAX),
+        database_runtime::PoolOptions::new("test", std::num::NonZeroU16::MIN, CONNECTION_WAIT_MAX),
         clock,
     );
     Ok(database)
 }
 
 async fn admin(
-    database: &database::Database,
+    database: &database_runtime::Database,
     email: &str,
     root: bool,
 ) -> Result<database::types::AdminUserId, Box<dyn std::error::Error>> {
@@ -148,7 +150,7 @@ async fn admin(
 }
 
 async fn claim(
-    database: &database::Database,
+    database: &database_runtime::Database,
     key: database::queries::cron_runs::Key,
 ) -> Result<database::queries::cron_runs::Claim, database::Error> {
     let claim = database.write(async |connection| {

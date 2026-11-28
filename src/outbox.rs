@@ -1,95 +1,18 @@
-pub use database::queries::outbox::{Address, Kind, MessageId, Policy, TimeToLive};
+pub use features::outbox::{
+    Address, Concurrency, Kind, Message, MessageId, Outgoing, OutgoingError, Policy, SLOTS_MAX,
+    Slots, SlotsError, TimeToLive, send,
+};
 
 use tracing::Instrument as _;
 
 #[derive(Clone)]
 pub struct Context {
-    pub database: database::Database,
+    pub database: database_runtime::Database,
 }
 
 pub type Error = Box<dyn std::error::Error + Send + Sync>;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Slots(std::num::NonZeroU16);
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SlotsError(pub u16);
-
-impl std::fmt::Display for SlotsError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(formatter, "{} slots, where a handler runs 1 to {SLOTS_MAX}", self.0)
-    }
-}
-
-impl std::error::Error for SlotsError {}
-
-impl Slots {
-    pub const ONE: Self = Self::new_or_panic(1);
-
-    #[must_use]
-    pub const fn new_or_panic(slots: u16) -> Self {
-        let made = Self::new(slots);
-        assert!(made.is_ok(), "a handler runs 1 to SLOTS_MAX messages at once");
-        match made {
-            Ok(slots) => slots,
-            Err(_) => unreachable!(),
-        }
-    }
-
-    pub const fn new(slots: u16) -> Result<Self, SlotsError> {
-        if slots > SLOTS_MAX {
-            return Err(SlotsError(slots));
-        }
-        match std::num::NonZeroU16::new(slots) {
-            Some(slots) => Ok(Self(slots)),
-            None => Err(SlotsError(0)),
-        }
-    }
-
-    #[must_use]
-    pub const fn get(self) -> std::num::NonZeroU16 {
-        self.0
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Concurrency {
-    Concurrent(Slots),
-    Serial,
-}
-
-impl Concurrency {
-    #[must_use]
-    pub const fn concurrent(slots: u16) -> Self {
-        Self::Concurrent(Slots::new_or_panic(slots))
-    }
-
-    const fn slots(self) -> std::num::NonZeroU16 {
-        match self {
-            Self::Concurrent(slots) => slots.get(),
-            Self::Serial => std::num::NonZeroU16::MIN,
-        }
-    }
-
-    const fn stored(self) -> database::queries::outbox::Concurrency {
-        match self {
-            Self::Concurrent(_) => database::queries::outbox::Concurrency::Concurrent,
-            Self::Serial => database::queries::outbox::Concurrency::Serial,
-        }
-    }
-}
-
-pub trait Message: serde::Serialize + serde::de::DeserializeOwned + Send + Sync + 'static {
-    const ADDRESS: database::queries::outbox::Address;
-
-    const KIND: database::queries::outbox::Kind;
-
-    const RETRY: database::queries::outbox::Policy = database::queries::outbox::Policy::DEFAULT;
-
-    const CONCURRENCY: Concurrency;
-}
-
-pub trait InDatabase: Message {
+pub trait InDatabase: features::outbox::Message {
     fn handle(
         connection: &mut database::WriteConnection<'_>,
         id: database::queries::outbox::MessageId,
@@ -97,7 +20,7 @@ pub trait InDatabase: Message {
     ) -> impl Future<Output = Result<(), database::Error>> + Send;
 }
 
-pub trait Outside: Message {
+pub trait Outside: features::outbox::Message {
     fn handle(
         context: Context,
         id: database::queries::outbox::MessageId,
@@ -123,7 +46,7 @@ impl InDatabaseMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Mode {
     InDatabase(InDatabaseMode),
-    Outside(Concurrency),
+    Outside(features::outbox::Concurrency),
 }
 
 impl Mode {
@@ -165,8 +88,8 @@ impl Handler {
     #[must_use]
     pub const fn in_database<M: InDatabase>() -> Self {
         let mode = match M::CONCURRENCY {
-            Concurrency::Serial => InDatabaseMode::Serial,
-            Concurrency::Concurrent(slots) => {
+            features::outbox::Concurrency::Serial => InDatabaseMode::Serial,
+            features::outbox::Concurrency::Concurrent(slots) => {
                 assert!(
                     slots.get().get() == 1,
                     "an in-database handler runs at most one message at once"
@@ -191,7 +114,9 @@ impl Handler {
     }
 }
 
-fn decoded<M: Message>(claimed: &database::queries::outbox::Claimed) -> Result<M, Delivered> {
+fn decoded<M: features::outbox::Message>(
+    claimed: &database::queries::outbox::Claimed,
+) -> Result<M, Delivered> {
     let value = (**claimed.payload()).clone();
     serde_json::from_value(value).map_err(|error| Delivered::Undecoded {
         type_name: std::any::type_name::<M>(),
@@ -258,64 +183,6 @@ fn deliver_outside<M: Outside>(
     })
 }
 
-#[derive(Debug, Clone, PartialEq)]
-pub struct Outgoing {
-    address: database::queries::outbox::Address,
-    payload: database::queries::outbox::Payload,
-    kind: database::queries::outbox::Kind,
-    policy: database::queries::outbox::Policy,
-    concurrency: database::queries::outbox::Concurrency,
-}
-
-#[derive(Debug)]
-pub enum OutgoingError {
-    Json(serde_json::Error),
-    TooLarge(database::queries::outbox::PayloadTooLarge),
-}
-
-impl std::fmt::Display for OutgoingError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Json(error) => write!(formatter, "a message that isn't JSON: {error}"),
-            Self::TooLarge(error) => error.fmt(formatter),
-        }
-    }
-}
-
-impl std::error::Error for OutgoingError {}
-
-impl Outgoing {
-    pub fn new<M: Message>(message: &M) -> Result<Self, OutgoingError> {
-        let value = serde_json::to_value(message).map_err(OutgoingError::Json)?;
-        let payload =
-            database::queries::outbox::Payload::new(value).map_err(OutgoingError::TooLarge)?;
-        Ok(Self {
-            address: M::ADDRESS,
-            payload,
-            kind: M::KIND,
-            policy: M::RETRY,
-            concurrency: M::CONCURRENCY.stored(),
-        })
-    }
-}
-
-pub async fn send(
-    connection: &mut database::WriteConnection<'_>,
-    outgoing: &Outgoing,
-) -> Result<database::queries::outbox::MessageId, database::Error> {
-    database::queries::outbox::send(
-        connection,
-        outgoing.address,
-        &outgoing.payload,
-        outgoing.kind,
-        outgoing.policy,
-        outgoing.concurrency,
-    )
-    .await
-}
-
-pub const SLOTS_MAX: u16 = 5;
-
 pub const CLAIMS_APART_MIN: std::time::Duration = std::time::Duration::from_millis(20);
 
 pub const POLL_EVERY: std::time::Duration = std::time::Duration::from_mins(1);
@@ -330,10 +197,6 @@ const RETRY_AFTER: std::time::Duration = std::time::Duration::from_secs(5);
 
 const WAIT_MAX: std::time::Duration = std::time::Duration::from_secs(5);
 
-const _: () = assert!(SLOTS_MAX >= 1);
-const _: () = assert!(SLOTS_MAX <= database::queries::outbox::CLAIMED_MAX.get());
-#[expect(clippy::as_conversions, reason = "a u16 to a usize, which widens, as `From` isn't const")]
-const _: () = assert!(SLOTS_MAX as usize <= database::queries::outbox::ADDRESSES_MAX);
 const _: () = assert!(!CLAIMS_APART_MIN.is_zero());
 const _: () = assert!(CLAIMS_APART_MIN.as_nanos() < RETRY_AFTER.as_nanos());
 const _: () = assert!(CLAIMS_APART_MIN.as_nanos() < POLL_EVERY.as_nanos());
@@ -366,7 +229,8 @@ impl std::fmt::Display for HandlersError {
             Self::Slots(slots) => {
                 write!(
                     formatter,
-                    "the handlers run {slots} at once, where a pod runs {SLOTS_MAX} at most"
+                    "the handlers run {slots} at once, where a pod runs {} at most",
+                    features::outbox::SLOTS_MAX,
                 )
             },
         }
@@ -394,10 +258,10 @@ impl Outbox {
         if has_in_database {
             slots_total += 1;
         }
-        if slots_total > SLOTS_MAX {
+        if slots_total > features::outbox::SLOTS_MAX {
             return Err(HandlersError::Slots(slots_total));
         }
-        assert!(slots_total <= SLOTS_MAX);
+        assert!(slots_total <= features::outbox::SLOTS_MAX);
         assert!(handlers.len() <= database::queries::outbox::ADDRESSES_MAX);
         Ok(Self { handlers: handlers.iter().collect(), poll_every: POLL_EVERY })
     }
@@ -421,12 +285,12 @@ impl Outbox {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ConcurrentLoad {
-    Open { in_flight: u16, capacity: Slots, backlogged: bool },
-    Full { capacity: Slots },
+    Open { in_flight: u16, capacity: features::outbox::Slots, backlogged: bool },
+    Full { capacity: features::outbox::Slots },
 }
 
 impl ConcurrentLoad {
-    const fn empty(capacity: Slots) -> Self {
+    const fn empty(capacity: features::outbox::Slots) -> Self {
         Self::Open { in_flight: 0, capacity, backlogged: false }
     }
 
@@ -668,11 +532,13 @@ impl Loads {
         for &handler in handlers {
             match handler.mode {
                 Mode::InDatabase(mode) => in_database.push((handler, mode)),
-                Mode::Outside(Concurrency::Concurrent(slots)) => outside.push(OutsideSlot {
-                    handler,
-                    load: Load::Concurrent(ConcurrentLoad::empty(slots)),
-                }),
-                Mode::Outside(Concurrency::Serial) => outside.push(OutsideSlot {
+                Mode::Outside(features::outbox::Concurrency::Concurrent(slots)) => {
+                    outside.push(OutsideSlot {
+                        handler,
+                        load: Load::Concurrent(ConcurrentLoad::empty(slots)),
+                    });
+                },
+                Mode::Outside(features::outbox::Concurrency::Serial) => outside.push(OutsideSlot {
                     handler,
                     load: Load::Serial(SerialLoad::Idle { backlogged: false }),
                 }),
@@ -743,7 +609,7 @@ impl Loads {
     }
 
     fn record_claim(&mut self, taken: &[database::queries::outbox::Address]) {
-        assert!(taken.len() <= usize::from(SLOTS_MAX));
+        assert!(taken.len() <= usize::from(features::outbox::SLOTS_MAX));
         let mut accounted = 0_usize;
         for slot in &mut self.outside {
             let took = taken.iter().filter(|address| **address == slot.handler.address).count();
@@ -802,7 +668,7 @@ fn next_claim_at(
 
 #[derive(Clone)]
 struct Writes {
-    database: database::Database,
+    database: database_runtime::Database,
     turn: std::sync::Arc<tokio::sync::Mutex<()>>,
 }
 
@@ -848,7 +714,7 @@ fn finish_delivery(loads: &mut Loads, joined: Joined) -> Option<tokio::time::Ins
 pub async fn run(
     outbox: Outbox,
     context: Context,
-    sessions: database::Sessions,
+    sessions: database_runtime::Sessions,
     stop: stop::Stop,
 ) -> Result<(), stop::Error> {
     if outbox.handlers.is_empty() {
@@ -874,7 +740,7 @@ pub async fn run(
     'running: loop {
         let in_flight = loads.in_flight();
         assert_eq!(deliveries.len(), in_flight);
-        assert!(in_flight <= usize::from(SLOTS_MAX));
+        assert!(in_flight <= usize::from(features::outbox::SLOTS_MAX));
         if stop.is_closed() {
             break 'running;
         }
@@ -991,7 +857,7 @@ pub async fn run(
                     at_instant(answered, claim_now, at)
                 });
                 assert!(
-                    claim.messages.len() <= usize::from(SLOTS_MAX),
+                    claim.messages.len() <= usize::from(features::outbox::SLOTS_MAX),
                     "{} messages claimed",
                     claim.messages.len()
                 );
@@ -1097,7 +963,10 @@ pub async fn run(
         }
     }
     let remaining = deliveries.len();
-    assert!(remaining <= usize::from(SLOTS_MAX), "{remaining} deliveries in flight");
+    assert!(
+        remaining <= usize::from(features::outbox::SLOTS_MAX),
+        "{remaining} deliveries in flight"
+    );
     for _ in 0..remaining {
         tokio::select! {
             biased;
@@ -1123,11 +992,11 @@ pub async fn run(
     reason = "one for the process, so what a paused one leaves unused is held once, and not boxed"
 )]
 enum Session {
-    Listening(database::listen::Listener),
+    Listening(database_runtime::listen::Listener),
     Paused { until: tokio::time::Instant },
 }
 
-fn listen_again(session: &mut Session, ended: &database::listen::Ended) {
+fn listen_again(session: &mut Session, ended: &database_runtime::listen::Ended) {
     *session = Session::Paused { until: tokio::time::Instant::now() };
     tracing::warn!(error = %ended, "the outbox's worker listens again");
 }
@@ -1190,7 +1059,7 @@ impl Drop for Caught {
 }
 
 pub async fn gauge(
-    database: database::Database,
+    database: database_runtime::Database,
     addresses: Vec<database::queries::outbox::Address>,
     stop: stop::Stop,
 ) {
@@ -1382,32 +1251,6 @@ mod tests {
     }
 
     #[derive(serde::Serialize, serde::Deserialize)]
-    struct Once;
-
-    impl crate::outbox::Message for Once {
-        const ADDRESS: crate::outbox::Address = crate::outbox::Address::new("once");
-        const KIND: crate::outbox::Kind = crate::outbox::Kind::Lasting;
-        const CONCURRENCY: crate::outbox::Concurrency = crate::outbox::Concurrency::concurrent(1);
-        const RETRY: crate::outbox::Policy = crate::outbox::Policy::new_or_panic(
-            1,
-            std::time::Duration::from_millis(1),
-            std::time::Duration::from_millis(1),
-        );
-    }
-
-    #[test]
-    fn a_message_retries_as_the_outbox_did_unless_it_says_otherwise() {
-        let outgoing = crate::outbox::Outgoing::new(&First).unwrap();
-        assert_eq!(outgoing.policy, crate::outbox::Policy::DEFAULT);
-        assert_eq!(outgoing.concurrency, database::queries::outbox::Concurrency::Concurrent);
-        let outgoing = crate::outbox::Outgoing::new(&Second).unwrap();
-        assert_eq!(outgoing.concurrency, database::queries::outbox::Concurrency::Serial);
-        let outgoing = crate::outbox::Outgoing::new(&Once).unwrap();
-        assert_eq!(outgoing.policy, Once::RETRY);
-        assert_ne!(Once::RETRY, crate::outbox::Policy::DEFAULT);
-    }
-
-    #[derive(serde::Serialize, serde::Deserialize)]
     struct Wide<const SLOTS: u16>;
 
     impl<const SLOTS: u16> crate::outbox::Message for Wide<SLOTS> {
@@ -1445,7 +1288,6 @@ mod tests {
             std::future::ready(Ok(()))
         }
     }
-
     static UNIQUE: [crate::outbox::Handler; 2] =
         [crate::outbox::Handler::outside::<First>(), crate::outbox::Handler::outside::<Second>()];
     static SAME: [crate::outbox::Handler; 3] = [

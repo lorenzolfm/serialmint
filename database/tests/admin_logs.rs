@@ -1,3 +1,5 @@
+#![expect(clippy::disallowed_types, reason = "integration tests use database_runtime")]
+
 use seal::Open as _;
 use seal::Seal as _;
 
@@ -37,14 +39,14 @@ const SESSION: &str = "
 
 struct Setup {
     test_database: database::testing::TestDatabase,
-    database: database::Database,
+    database: database_runtime::Database,
 }
 
 async fn setup() -> Result<Setup, Failed> {
     let test_database = database::testing::test_database().await;
-    let (database, _close) = database::Database::build(
+    let (database, _close) = database_runtime::Database::build(
         test_database.database_url(),
-        database::PoolOptions::new("test", std::num::NonZeroU16::MIN, CONNECTION_WAIT_MAX),
+        database_runtime::PoolOptions::new("test", std::num::NonZeroU16::MIN, CONNECTION_WAIT_MAX),
     );
     Ok(Setup { test_database, database })
 }

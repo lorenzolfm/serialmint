@@ -401,11 +401,10 @@ dependencies = [
  "argon2",
  "blind_index",
  "database",
+ "database_runtime",
  "deadpool",
  "diesel",
  "diesel-async",
- "diesel_migrations",
- "futures-core",
  "opentelemetry",
  "opentelemetry_sdk",
  "password",
@@ -422,6 +421,26 @@ dependencies = [
  "tracing-subscriber",
  "uuid",
  "webauthn",
+]
+
+[[package]]
+name = "database_runtime"
+version = "0.1.0"
+dependencies = [
+ "database_runtime",
+ "deadpool",
+ "diesel",
+ "diesel-async",
+ "diesel_migrations",
+ "futures-core",
+ "opentelemetry",
+ "opentelemetry_sdk",
+ "time",
+ "tokio",
+ "tokio-postgres",
+ "tracing",
+ "tracing-opentelemetry",
+ "tracing-subscriber",
  "zeroize",
 ]
 
@@ -646,6 +665,40 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "da7c62ceae207dd37ea5b845da6a0696c799f85e97da1ab5b7910be3c1c80223"
 
 [[package]]
+name = "features"
+version = "0.1.0"
+dependencies = [
+ "argon2",
+ "base64",
+ "blind_index",
+ "database",
+ "diesel",
+ "getrandom 0.4.3",
+ "indexmap",
+ "opentelemetry",
+ "opentelemetry_sdk",
+ "password",
+ "proptest",
+ "prost",
+ "prost-types",
+ "seal",
+ "serde",
+ "serde_json",
+ "sha2",
+ "stop",
+ "time",
+ "tokio",
+ "tokio-postgres",
+ "tonic-prost-build",
+ "totp",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
+ "webauthn",
+ "zeroize",
+]
+
+[[package]]
 name = "ff"
 version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -825,6 +878,40 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
+]
+
+[[package]]
+name = "handlers"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "base64",
+ "blind_index",
+ "database",
+ "deadpool",
+ "diesel",
+ "features",
+ "heck",
+ "password",
+ "prost",
+ "prost-types",
+ "seal",
+ "serde",
+ "serde_json",
+ "stop",
+ "telemetry",
+ "time",
+ "tokio",
+ "tokio-util",
+ "tonic",
+ "tonic-prost",
+ "tonic-prost-build",
+ "totp",
+ "tower",
+ "tracing",
+ "uuid",
+ "webauthn",
+ "zeroize",
 ]
 
 [[package]]
@@ -1749,12 +1836,12 @@ dependencies = [
  "base64",
  "blind_index",
  "database",
+ "database_runtime",
  "deadpool",
  "diesel",
+ "features",
  "flate2",
- "getrandom 0.4.3",
- "heck",
- "indexmap",
+ "handlers",
  "opentelemetry",
  "opentelemetry-proto",
  "opentelemetry_sdk",

@@ -1,9 +1,10 @@
 pub use database::queries::cron_runs::{OVERDUE_AFTER, TIMEOUT_MAX, TIMEOUT_MIN};
+pub use features::cron::{Scheduled, Spec};
 use tracing::Instrument as _;
 
 #[derive(Clone)]
 pub struct Context {
-    pub database: database::Database,
+    pub database: database_runtime::Database,
 }
 
 pub type Error = Box<dyn std::error::Error + Send + Sync>;
@@ -161,6 +162,7 @@ where
 
 pub struct Schedule {
     crons: Vec<&'static Cron>,
+    specs: Vec<features::cron::Spec>,
     keys: database::queries::crons::Keys,
 }
 
@@ -190,13 +192,31 @@ impl std::fmt::Display for ScheduleError {
 
 impl std::error::Error for ScheduleError {}
 
+impl features::cron::Schedule for Schedule {
+    fn specs(&self) -> &[features::cron::Spec] {
+        &self.specs
+    }
+
+    fn keys(&self) -> &database::queries::crons::Keys {
+        &self.keys
+    }
+}
+
 impl Schedule {
     pub fn new(crons: &'static [Cron]) -> Result<Self, ScheduleError> {
         let crons: Vec<&'static Cron> = BUILT_IN.into_iter().chain(crons).collect();
         if crons.len() > CRONS_MAX {
             return Err(ScheduleError::TooMany(crons.len()));
         }
-        let keys = database::queries::crons::Keys::new(crons.iter().map(|cron| cron.key).collect())
+        let specs: Vec<features::cron::Spec> = crons
+            .iter()
+            .map(|cron| features::cron::Spec {
+                key: cron.key,
+                interval: cron.interval,
+                timeout: cron.timeout,
+            })
+            .collect();
+        let keys = database::queries::crons::Keys::new(specs.iter().map(|spec| spec.key).collect())
             .map_err(|error| match error {
                 database::queries::crons::KeysError::SameKey(key) => ScheduleError::SameKey(key),
                 database::queries::crons::KeysError::TooMany(count) => {
@@ -207,7 +227,7 @@ impl Schedule {
         if runs > RUNS_PER_PRUNE_MAX {
             return Err(ScheduleError::TooFrequent(runs));
         }
-        Ok(Self { crons, keys })
+        Ok(Self { crons, specs, keys })
     }
 
     #[must_use]
@@ -221,18 +241,11 @@ impl Schedule {
     }
 
     #[must_use]
-    pub fn find(&self, key: &str) -> Option<Scheduled> {
-        self.crons.iter().find(|cron| cron.key.get() == key).map(|cron| Scheduled(cron.key))
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Scheduled(database::queries::cron_runs::Key);
-
-impl Scheduled {
-    #[must_use]
-    pub const fn key(self) -> database::queries::cron_runs::Key {
-        self.0
+    pub fn find(
+        &self,
+        key: database::queries::cron_runs::KeyName<'_>,
+    ) -> Option<features::cron::Scheduled<Self>> {
+        features::cron::find(self, key)
     }
 }
 
@@ -405,7 +418,7 @@ pub async fn run(
 }
 
 struct Writes {
-    database: database::Database,
+    database: database_runtime::Database,
     turn: std::sync::Arc<tokio::sync::Mutex<()>>,
     stop: stop::Stop,
 }
@@ -705,11 +718,16 @@ mod tests {
         let schedule = crate::cron::Schedule::new(&UNIQUE).unwrap();
 
         for key in ["prune-cron-runs", "a", "b"] {
-            let found = schedule.find(key).map(|cron| cron.key().get());
+            let parsed = database::queries::cron_runs::KeyName::parse(key).unwrap();
+            let found = schedule.find(parsed).map(|cron| cron.key().get());
             assert_eq!(found, Some(key));
         }
-        for key in ["c", "a-removed-cron", "Not A Key", ""] {
-            assert!(schedule.find(key).is_none(), "{key}");
+        for key in ["c", "a-removed-cron"] {
+            let parsed = database::queries::cron_runs::KeyName::parse(key).unwrap();
+            assert!(schedule.find(parsed).is_none(), "{key}");
+        }
+        for key in ["Not A Key", ""] {
+            assert!(database::queries::cron_runs::KeyName::parse(key).is_none(), "{key}");
         }
     }
 

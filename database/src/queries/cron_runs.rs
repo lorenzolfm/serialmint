@@ -19,7 +19,7 @@ pub const TIMEOUT_MAX: std::time::Duration = std::time::Duration::from_hours(24)
 pub const OVERDUE_AFTER: std::time::Duration = std::time::Duration::from_secs(120);
 
 const _: () =
-    assert!(OVERDUE_AFTER.as_micros() > crate::transaction::ATTEMPTS_END_WITHIN.as_micros());
+    assert!(OVERDUE_AFTER.as_micros() > database_runtime::ATTEMPTS_END_WITHIN.as_micros());
 
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, diesel::expression::AsExpression,
@@ -41,6 +41,21 @@ impl Key {
 
     #[must_use]
     pub const fn get(self) -> &'static str {
+        self.0
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeyName<'a>(&'a str);
+
+impl<'a> KeyName<'a> {
+    #[must_use]
+    pub const fn parse(text: &'a str) -> Option<Self> {
+        if Key::is_valid(text) { Some(Self(text)) } else { None }
+    }
+
+    #[must_use]
+    pub const fn as_str(self) -> &'a str {
         self.0
     }
 }

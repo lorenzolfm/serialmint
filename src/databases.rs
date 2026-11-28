@@ -1,28 +1,28 @@
-const PUBLIC: database::PoolOptions = database::PoolOptions::new(
+const PUBLIC: database_runtime::PoolOptions = database_runtime::PoolOptions::new(
     "public",
     std::num::NonZeroU16::new(10).unwrap(),
     database::WaitTimeout::new(std::time::Duration::from_secs(5)).unwrap(),
 );
 
-const ADMIN: database::PoolOptions = database::PoolOptions::new(
+const ADMIN: database_runtime::PoolOptions = database_runtime::PoolOptions::new(
     "admin",
     std::num::NonZeroU16::new(2).unwrap(),
     database::WaitTimeout::new(std::time::Duration::from_secs(5)).unwrap(),
 );
 
-const OUTBOX: database::PoolOptions = database::PoolOptions::new(
+const OUTBOX: database_runtime::PoolOptions = database_runtime::PoolOptions::new(
     "outbox",
     std::num::NonZeroU16::new(10).unwrap(),
     database::WaitTimeout::new(std::time::Duration::from_secs(5)).unwrap(),
 );
 
-const CRONS: database::PoolOptions = database::PoolOptions::new(
+const CRONS: database_runtime::PoolOptions = database_runtime::PoolOptions::new(
     "crons",
     std::num::NonZeroU16::new(5).unwrap(),
     database::WaitTimeout::new(std::time::Duration::from_secs(5)).unwrap(),
 );
 
-pub(crate) const COMMAND: database::PoolOptions = database::PoolOptions::new(
+pub(crate) const COMMAND: database_runtime::PoolOptions = database_runtime::PoolOptions::new(
     "command",
     std::num::NonZeroU16::MIN,
     database::WaitTimeout::new(std::time::Duration::from_secs(5)).unwrap(),
@@ -50,7 +50,7 @@ impl ServedPool {
         }
     }
 
-    const fn options(self) -> database::PoolOptions {
+    const fn options(self) -> database_runtime::PoolOptions {
         match self {
             Self::Public => PUBLIC,
             Self::Admin => ADMIN,
@@ -67,14 +67,14 @@ const _: () = {
     assert!(matches!(ServedPool::ALL[ServedPool::Crons.index()], ServedPool::Crons));
 };
 
-const SERVED: [database::PoolOptions; ServedPool::COUNT] = [
+const SERVED: [database_runtime::PoolOptions; ServedPool::COUNT] = [
     ServedPool::Public.options(),
     ServedPool::Admin.options(),
     ServedPool::Outbox.options(),
     ServedPool::Crons.options(),
 ];
 
-const ALL: [database::PoolOptions; ServedPool::COUNT + 1] = [
+const ALL: [database_runtime::PoolOptions; ServedPool::COUNT + 1] = [
     ServedPool::Public.options(),
     ServedPool::Admin.options(),
     ServedPool::Outbox.options(),
@@ -90,7 +90,7 @@ const PODS_MAX: u16 = 2;
 
 const SERVER_CONNECTIONS_MAX: u16 = 97;
 
-const fn connections_total(pools: &[database::PoolOptions]) -> Option<u16> {
+const fn connections_total(pools: &[database_runtime::PoolOptions]) -> Option<u16> {
     let mut total: u16 = 0;
     let mut index = 0;
     while index < pools.len() {
@@ -103,7 +103,7 @@ const fn connections_total(pools: &[database::PoolOptions]) -> Option<u16> {
     Some(total)
 }
 
-const fn all_names_distinct(pools: &[database::PoolOptions]) -> bool {
+const fn all_names_distinct(pools: &[database_runtime::PoolOptions]) -> bool {
     let mut right = 1;
     while right < pools.len() {
         let mut left = 0;
@@ -118,7 +118,10 @@ const fn all_names_distinct(pools: &[database::PoolOptions]) -> bool {
     true
 }
 
-const fn all_checkouts_under(pools: &[database::PoolOptions], limit: std::time::Duration) -> bool {
+const fn all_checkouts_under(
+    pools: &[database_runtime::PoolOptions],
+    limit: std::time::Duration,
+) -> bool {
     let mut index = 0;
     while index < pools.len() {
         if pools[index].checkout_max().as_nanos() >= limit.as_nanos() {
@@ -155,7 +158,7 @@ const _: () = assert!(
 
 const CAPACITY_WAIT_MAX: std::time::Duration = PUBLIC.wait_max().get();
 
-pub(crate) async fn check_capacity(sessions: &database::Sessions) -> Result<(), String> {
+pub(crate) async fn check_capacity(sessions: &database_runtime::Sessions) -> Result<(), String> {
     let usable = tokio::time::timeout(CAPACITY_WAIT_MAX, sessions.usable_connections()).await;
     let Ok(usable) = usable else {
         return Err(format!(
@@ -173,21 +176,25 @@ pub(crate) async fn check_capacity(sessions: &database::Sessions) -> Result<(), 
 }
 
 pub(crate) struct Databases {
-    pub(crate) public: database::Database,
-    pub(crate) admin: database::Database,
-    pub(crate) outbox: database::Database,
-    pub(crate) crons: database::Database,
-    pub(crate) sessions: database::Sessions,
-    closers: [database::Closer; ServedPool::COUNT + 1],
+    pub(crate) public: database_runtime::Database,
+    pub(crate) admin: database_runtime::Database,
+    pub(crate) outbox: database_runtime::Database,
+    pub(crate) crons: database_runtime::Database,
+    pub(crate) sessions: database_runtime::Sessions,
+    closers: [database_runtime::Closer; ServedPool::COUNT + 1],
 }
 
 impl Databases {
-    pub(crate) fn build(url: &database::Url) -> Self {
-        let (public, close_public) = database::Database::build(url, ServedPool::Public.options());
-        let (admin, close_admin) = database::Database::build(url, ServedPool::Admin.options());
-        let (outbox, close_outbox) = database::Database::build(url, ServedPool::Outbox.options());
-        let (crons, close_crons) = database::Database::build(url, ServedPool::Crons.options());
-        let (sessions, close_sessions) = database::Sessions::new(url);
+    pub(crate) fn build(url: &database_runtime::Url) -> Self {
+        let (public, close_public) =
+            database_runtime::Database::build(url, ServedPool::Public.options());
+        let (admin, close_admin) =
+            database_runtime::Database::build(url, ServedPool::Admin.options());
+        let (outbox, close_outbox) =
+            database_runtime::Database::build(url, ServedPool::Outbox.options());
+        let (crons, close_crons) =
+            database_runtime::Database::build(url, ServedPool::Crons.options());
+        let (sessions, close_sessions) = database_runtime::Sessions::new(url);
         Self {
             public,
             admin,
@@ -208,11 +215,11 @@ impl Databases {
 
 #[cfg(test)]
 mod tests {
-    fn pool(name: &'static str, size: u16, wait_seconds: u64) -> database::PoolOptions {
+    fn pool(name: &'static str, size: u16, wait_seconds: u64) -> database_runtime::PoolOptions {
         let size = std::num::NonZeroU16::new(size).unwrap();
         let wait =
             database::WaitTimeout::new(std::time::Duration::from_secs(wait_seconds)).unwrap();
-        database::PoolOptions::new(name, size, wait)
+        database_runtime::PoolOptions::new(name, size, wait)
     }
 
     #[test]
@@ -228,7 +235,7 @@ mod tests {
             Some(12)
         );
         assert_eq!(crate::databases::connections_total(&crate::databases::SERVED), Some(27));
-        let overflow = [pool("a", database::CONNECTIONS_MAX, 1); 65];
+        let overflow = [pool("a", database_runtime::CONNECTIONS_MAX, 1); 65];
         assert_eq!(crate::databases::connections_total(&overflow), None);
         assert_eq!(crate::databases::CONNECTIONS_REQUIRED, 61);
     }
@@ -269,7 +276,7 @@ mod tests {
     #[tokio::test]
     async fn check_capacity_passes_when_the_database_fits_and_refuses_when_it_doesnt() {
         let test_database = database::testing::test_database().await;
-        let (sessions, closer) = database::Sessions::new(test_database.database_url());
+        let (sessions, closer) = database_runtime::Sessions::new(test_database.database_url());
         crate::databases::check_capacity(&sessions).await.unwrap();
 
         let (client, connection) =
@@ -304,9 +311,9 @@ mod tests {
     async fn check_capacity_gives_up_when_a_server_never_answers() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
-        let url: database::Url =
+        let url: database_runtime::Url =
             format!("postgres://postgres@127.0.0.1:{port}/scaffold").parse().unwrap();
-        let (sessions, closer) = database::Sessions::new(&url);
+        let (sessions, closer) = database_runtime::Sessions::new(&url);
         let began = tokio::time::Instant::now();
 
         let error = crate::databases::check_capacity(&sessions).await.unwrap_err();

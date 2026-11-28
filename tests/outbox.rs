@@ -23,18 +23,18 @@ async fn setup() -> (database::testing::TestDatabase, tokio_postgres::Client) {
     (test_database, client)
 }
 
-fn database_with(url: &str, clock: std::sync::Arc<database::Clock>) -> database::Database {
+fn database_with(url: &str, clock: std::sync::Arc<database::Clock>) -> database_runtime::Database {
     let connections = std::num::NonZeroU16::new(8).unwrap();
-    let url: database::Url = url.parse().unwrap();
-    let (database, _close) = database::Database::build_with_clock(
+    let url: database_runtime::Url = url.parse().unwrap();
+    let (database, _close) = database_runtime::Database::build_with_clock(
         &url,
-        database::PoolOptions::new("test", connections, CONNECTION_WAIT_MAX),
+        database_runtime::PoolOptions::new("test", connections, CONNECTION_WAIT_MAX),
         clock,
     );
     database
 }
 
-fn database_ahead(url: &str, offset: time::Duration) -> database::Database {
+fn database_ahead(url: &str, offset: time::Duration) -> database_runtime::Database {
     let clock = std::sync::Arc::new(move || {
         #[expect(clippy::disallowed_methods, reason = "a pod's clock, which this moves on")]
         let now = time::OffsetDateTime::now_utc();
@@ -43,7 +43,7 @@ fn database_ahead(url: &str, offset: time::Duration) -> database::Database {
     database_with(url, clock)
 }
 
-fn database_on(url: &str) -> database::Database {
+fn database_on(url: &str) -> database_runtime::Database {
     database_ahead(url, time::Duration::ZERO)
 }
 
@@ -56,12 +56,12 @@ impl Worker {
     fn start(
         handlers: &'static [scaffold::outbox::Handler],
         url: &str,
-        database: database::Database,
+        database: database_runtime::Database,
         poll_every: std::time::Duration,
     ) -> Self {
         let outbox = scaffold::outbox::Outbox::new(handlers).unwrap().polling_every(poll_every);
-        let url: database::Url = url.parse().unwrap();
-        let (sessions, _close) = database::Sessions::new(&url);
+        let url: database_runtime::Url = url.parse().unwrap();
+        let (sessions, _close) = database_runtime::Sessions::new(&url);
         let (stop, guard) = stop::new();
         let running = tokio::spawn(scaffold::outbox::run(
             outbox,
@@ -80,7 +80,7 @@ impl Worker {
 }
 
 async fn send<M: scaffold::outbox::Message>(
-    database: &database::Database,
+    database: &database_runtime::Database,
     message: &M,
 ) -> scaffold::outbox::MessageId {
     let outgoing = scaffold::outbox::Outgoing::new(message).unwrap();
@@ -1226,7 +1226,7 @@ impl scaffold::outbox::Outside for Paced {
 static PACING: [scaffold::outbox::Handler; 1] = [scaffold::outbox::Handler::outside::<Paced>()];
 
 async fn send_all<M: scaffold::outbox::Message>(
-    database: &database::Database,
+    database: &database_runtime::Database,
     messages: Vec<M>,
 ) -> Vec<scaffold::outbox::MessageId> {
     let outgoing: Vec<_> =

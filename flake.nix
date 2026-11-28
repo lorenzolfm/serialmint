@@ -57,7 +57,7 @@
             root = ./.;
             fileset = pkgs.lib.fileset.unions [
               cargoFiles
-              ./clippy.toml
+              (pkgs.lib.fileset.fileFilter (file: file.name == "clippy.toml") ./.)
             ];
           };
 
@@ -204,13 +204,28 @@
 
           clippyRun = "--all-targets --workspace";
 
+          isolatedCrates = [
+            "blind_index"
+            "database"
+            "features"
+            "handlers"
+            "keytext"
+            "password"
+            "seal"
+            "stop"
+            "totp"
+            "webauthn"
+          ];
+
           clippyGated = command: ''
             clippy_log="$(mktemp)"
-            { ${command} 2>&1 1>&3 | tee "$clippy_log" >&2; } 3>&1
+            { ${pkgs.lib.trim command} 2>&1 1>&3 | tee "$clippy_log" >&2; } 3>&1
             if grep --quiet --extended-regexp 'clippy\.toml:[0-9]+:[0-9]+' "$clippy_log"; then
               echo "clippy.toml has a path above that clippy can't resolve, so its lint is off" >&2
+              rm -f "$clippy_log"
               exit 1
             fi
+            rm -f "$clippy_log"
           '';
 
           clippy = craneLib.cargoClippy (
@@ -221,6 +236,11 @@
               buildPhase = ''
                 runHook preBuild
                 ${clippyGated "cargoWithProfile clippy --locked ${clippyRun} -- -D warnings"}
+                for crate in ${pkgs.lib.concatStringsSep " " isolatedCrates}; do
+                  ${clippyGated ''
+                    cargoWithProfile clippy --locked -p "$crate" --lib -- -D warnings
+                  ''}
+                done
                 runHook postBuild
               '';
               doCheck = false;
@@ -758,6 +778,7 @@
               buildTools
               clippyRun
               clippyGated
+              isolatedCrates
               testRun
               doctestLimit
               onTestPostgres

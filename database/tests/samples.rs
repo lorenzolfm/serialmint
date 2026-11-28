@@ -1,3 +1,5 @@
+#![expect(clippy::disallowed_types, reason = "integration tests use database_runtime")]
+
 use seal::Seal as _;
 
 use database::Run as _;
@@ -15,12 +17,12 @@ fn stepping_clock() -> std::sync::Arc<database::Clock> {
 }
 
 async fn setup()
--> Result<(database::testing::TestDatabase, database::Database), database::BuildError> {
+-> Result<(database::testing::TestDatabase, database_runtime::Database), database::BuildError> {
     let test_database = database::testing::test_database().await;
     let clock = stepping_clock();
-    let (database, _close) = database::Database::build_with_clock(
+    let (database, _close) = database_runtime::Database::build_with_clock(
         test_database.database_url(),
-        database::PoolOptions::new("test", std::num::NonZeroU16::MIN, CONNECTION_WAIT_MAX),
+        database_runtime::PoolOptions::new("test", std::num::NonZeroU16::MIN, CONNECTION_WAIT_MAX),
         clock,
     );
     Ok((test_database, database))
@@ -47,7 +49,7 @@ fn tag(secret: &str) -> database::queries::samples::SecretBlindIndex {
 }
 
 async fn create(
-    database: &database::Database,
+    database: &database_runtime::Database,
     text: &str,
 ) -> Result<database::queries::samples::Sample, Box<dyn std::error::Error>> {
     let sample = sample(text)?;
@@ -62,7 +64,7 @@ async fn create(
 }
 
 async fn archive(
-    database: &database::Database,
+    database: &database_runtime::Database,
     public_id: database::types::Uuidv7,
 ) -> Result<Option<database::queries::samples::Sample>, database::Error> {
     database

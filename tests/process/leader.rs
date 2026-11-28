@@ -126,7 +126,7 @@ async fn two_that_boot_together_on_an_empty_database_both_get_ready_and_each_mig
 async fn one_that_boots_while_another_holds_the_migrations_lock_waits_then_runs_none() {
     let test_database = database::testing::test_database().await;
     let look = look(test_database.url()).await;
-    let held = crate::hold(test_database.url(), database::lock::Lock::Migrations).await;
+    let held = crate::hold(test_database.url(), database_runtime::lock::Lock::Migrations).await;
 
     let url = test_database.url().to_owned();
     let mut booting =
@@ -150,7 +150,7 @@ async fn one_that_boots_while_another_holds_the_migrations_lock_waits_then_runs_
 #[tokio::test]
 async fn one_that_cant_take_the_migrations_lock_before_its_deadline_exits_1() {
     let test_database = database::testing::test_database().await;
-    let _held = crate::hold(test_database.url(), database::lock::Lock::Migrations).await;
+    let _held = crate::hold(test_database.url(), database_runtime::lock::Lock::Migrations).await;
     let directory = crate::directory("cant_take_the_migrations_lock");
     let environment = [
         ("GRPC_SOCKET", "127.0.0.1:0"),

@@ -3,6 +3,7 @@
   buildTools,
   clippyRun,
   clippyGated,
+  isolatedCrates,
   ...
 }:
 {
@@ -36,6 +37,16 @@
       cargo clippy --locked --release ${clippyRun} "$@" -- -D warnings "''${diagnostic_width[@]}"
     }
 
+    clippy_isolated() {
+      cargo clippy --locked --release -p "$1" --lib -- -D warnings "''${diagnostic_width[@]}"
+    }
+
     ${clippyGated ''clippy "$@"''}
+
+    if [ "$#" -eq 0 ]; then
+      for crate in ${pkgs.lib.concatStringsSep " " isolatedCrates}; do
+        ${clippyGated ''clippy_isolated "$crate"''}
+      done
+    fi
   '';
 }

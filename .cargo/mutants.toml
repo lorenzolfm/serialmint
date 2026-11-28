@@ -1,5 +1,7 @@
 test_tool = "nextest"
 
+test_workspace = true
+
 minimum_test_timeout = 300
 
 additional_cargo_test_args = ["--max-fail=1:immediate", "--profile=default"]

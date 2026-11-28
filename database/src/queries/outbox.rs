@@ -26,7 +26,7 @@ pub const CLAIM_FOR: std::time::Duration =
 
 const _: () = assert!(
     CLAIM_FOR.as_micros()
-        > HANDLING_MAX.as_micros() + crate::transaction::ATTEMPTS_END_WITHIN.as_micros()
+        > HANDLING_MAX.as_micros() + database_runtime::ATTEMPTS_END_WITHIN.as_micros()
 );
 
 pub const ADDRESSES_MAX: usize = 64;

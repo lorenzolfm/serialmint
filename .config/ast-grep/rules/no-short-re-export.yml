@@ -22,6 +22,9 @@ rule:
       - follows:
           regex: ^(::|\.)$
       - inside:
+          kind: enum_variant
+          field: name
+      - inside:
           kind: use_declaration
           stopBy: end
   inside:

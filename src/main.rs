@@ -1,16 +1,25 @@
 mod commands;
 mod databases;
 mod environment;
-mod failure;
-mod grpc;
 mod keys;
 mod leader;
 mod migrate;
-mod parse;
-mod proto;
-mod rest;
+#[cfg(test)]
+#[expect(
+    clippy::allow_attributes,
+    clippy::allow_attributes_without_reason,
+    dead_code,
+    reason = "it is generated, and the tests call the clients"
+)]
+mod proto {
+    tonic::include_proto!("scaffold.v1");
+
+    pub(crate) mod admin {
+        tonic::include_proto!("scaffold.admin.v1");
+    }
+}
+mod serve;
 mod shutdown;
-mod state;
 #[cfg(test)]
 mod testing;
 
@@ -72,10 +81,11 @@ async fn serve(
     drop(database_url);
 
     let telemetry = telemetry::init(telemetry)?;
-    let mut watches = scaffold::watch::Watches::new();
-    let sample_watch = watches.hub::<scaffold::features::samples::Archival>();
-    let admin = crate::grpc::admin::AdminState {
-        database: databases.admin.clone(),
+    let mut watches = scaffold::watch::Builder::new();
+    let sample_watch = watches.hub::<features::samples::Archival>();
+    let watches = watches.build();
+    let admin = handlers::grpc::admin::AdminState {
+        database: databases.admin.pool(),
         cipher: std::sync::Arc::clone(&cipher),
         indexes: std::sync::Arc::clone(&indexes),
         hasher: std::sync::Arc::new(password::Hasher::new(admin_hasher_slots)),
@@ -84,8 +94,8 @@ async fn serve(
         relying_party: std::sync::Arc::new(relying_party),
         schedule: std::sync::Arc::clone(&schedule),
     };
-    let state = crate::state::AppState {
-        database: databases.public.clone(),
+    let state = handlers::state::AppState {
+        database: databases.public.pool(),
         cipher,
         indexes,
         sample_watch,
@@ -111,7 +121,9 @@ async fn serve(
                     migrate_wait.get().as_secs(),
                 ))
             },
-            acquired = databases.sessions.acquire(database::lock::Lock::Migrations) => acquired,
+            acquired = databases.sessions.acquire(database_runtime::lock::Lock::Migrations) => {
+                acquired
+            },
         };
         let held = match acquired {
             Ok(held) => held,
@@ -167,10 +179,10 @@ async fn serve(
         let mut tasks = stop::Tasks::new();
         let (draining, drain) = stop::Draining::within(&tasks);
         let (grpc_state, grpc_draining) = (state.clone(), draining.clone());
-        tasks.spawn("gRPC", |stop| grpc::serve(grpc, grpc_state, grpc_draining, stop.closed()));
+        tasks.spawn("gRPC", |stop| serve::grpc(grpc, grpc_state, grpc_draining, stop.closed()));
         let admin_draining = draining.clone();
         tasks.spawn("admin gRPC", |stop| {
-            grpc::admin::serve(admin_grpc, admin, admin_draining, stop.closed())
+            serve::admin_grpc(admin_grpc, admin, admin_draining, stop.closed())
         });
         let (leader_samples, leader_outbox, leader_sessions, leader_draining) = (
             databases.public.clone(),
@@ -194,7 +206,7 @@ async fn serve(
         tasks.spawn("watch", |stop| {
             scaffold::watch::run(watches, watch_database, watch_sessions, stop)
         });
-        tasks.spawn("REST", |stop| rest::serve(rest, state, draining, stop.closed()));
+        tasks.spawn("REST", |stop| serve::rest(rest, state, draining, stop.closed()));
         tasks.spawn("leader", |stop| {
             leader::lead(
                 leader_samples,

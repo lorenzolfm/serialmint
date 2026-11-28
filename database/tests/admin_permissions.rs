@@ -1,3 +1,5 @@
+#![expect(clippy::disallowed_types, reason = "integration tests use database_runtime")]
+
 use seal::Seal as _;
 
 const CONNECTION_WAIT_MAX: database::WaitTimeout =
@@ -10,7 +12,7 @@ fn start() -> time::OffsetDateTime {
 
 struct Setup {
     _test_database: database::testing::TestDatabase,
-    database: database::Database,
+    database: database_runtime::Database,
     clock: std::sync::Arc<std::sync::Mutex<time::OffsetDateTime>>,
 }
 
@@ -29,9 +31,9 @@ async fn setup() -> Result<Setup, database::BuildError> {
     let test_database = database::testing::test_database().await;
     let clock = std::sync::Arc::new(std::sync::Mutex::new(start()));
     let read = std::sync::Arc::clone(&clock);
-    let (database, _close) = database::Database::build_with_clock(
+    let (database, _close) = database_runtime::Database::build_with_clock(
         test_database.database_url(),
-        database::PoolOptions::new("test", std::num::NonZeroU16::MIN, CONNECTION_WAIT_MAX),
+        database_runtime::PoolOptions::new("test", std::num::NonZeroU16::MIN, CONNECTION_WAIT_MAX),
         std::sync::Arc::new(move || {
             *read.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
         }),

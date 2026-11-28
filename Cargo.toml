@@ -7,29 +7,35 @@ repository = "https://github.com/lorenzolfm/scaffold"
 publish = false
 
 [dependencies]
-axum = { workspace = true }
-base64 = { workspace = true }
+axum = { workspace = true, features = ["tokio"] }
 blind_index = { workspace = true }
 database = { workspace = true }
-getrandom = { workspace = true }
-indexmap = { workspace = true }
+database_runtime = { workspace = true }
+features = { workspace = true }
+handlers = { workspace = true }
 opentelemetry = { workspace = true, features = ["metrics"] }
 password = { workspace = true }
 prost = { workspace = true }
+prost-types = { workspace = true }
 seal = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 stop = { workspace = true }
-tokio = { workspace = true, features = ["rt", "sync", "time"] }
-tokio-util = { workspace = true, features = ["rt"] }
-tonic = { workspace = true }
-tonic-health = { workspace = true }
-tonic-prost = { workspace = true }
-tonic-reflection = { workspace = true }
-prost-types = { workspace = true }
-time = { workspace = true, features = ["formatting"] }
 telemetry = { workspace = true }
-totp = { workspace = true }
+time = { workspace = true, features = ["formatting"] }
+tokio = { workspace = true, features = [
+  "macros",
+  "net",
+  "rt-multi-thread",
+  "signal",
+  "sync",
+  "time",
+] }
+tokio-util = { workspace = true, features = ["rt"] }
+tonic = { workspace = true, features = ["server"] }
+tonic-health = { workspace = true }
+tonic-reflection = { workspace = true }
+tower = { workspace = true }
 tracing = { workspace = true }
 uuid = { workspace = true, features = ["serde"] }
 webauthn = { workspace = true }
@@ -37,9 +43,11 @@ zeroize = { workspace = true }
 
 [dev-dependencies]
 argon2 = { workspace = true }
+base64 = { workspace = true }
 blind_index = { workspace = true, features = ["testing"] }
-deadpool = { workspace = true, features = ["managed"] }
 database = { workspace = true, features = ["testing"] }
+database_runtime = { workspace = true, features = ["testing"] }
+deadpool = { workspace = true, features = ["managed"] }
 diesel = { workspace = true }
 flate2 = { workspace = true }
 opentelemetry = { workspace = true, features = ["trace"] }
@@ -52,6 +60,7 @@ tokio = { workspace = true, features = ["io-util", "process", "test-util", "time
 tokio-postgres = { workspace = true }
 tokio-stream = { workspace = true }
 tonic = { workspace = true, features = ["channel"] }
+tonic-prost = { workspace = true }
 totp = { workspace = true, features = ["testing"] }
 tower = { workspace = true, features = ["util"] }
 tracing-opentelemetry = { workspace = true }
@@ -59,9 +68,6 @@ tracing-subscriber = { workspace = true }
 webauthn = { workspace = true, features = ["testing"] }
 
 [build-dependencies]
-heck = { workspace = true }
-prost = { workspace = true }
-prost-types = { workspace = true }
 tonic-prost-build = { workspace = true }
 
 [lints]
@@ -71,6 +77,9 @@ workspace = true
 members = [
   "blind_index",
   "database",
+  "database_runtime",
+  "features",
+  "handlers",
   "keytext",
   "password",
   "seal",
@@ -97,12 +106,12 @@ axum = { version = "0.8.9", features = [
   "json",
   "matched-path",
   "query",
-  "tokio",
 ], default-features = false }
 base64 = { version = "0.22.1", features = ["alloc"], default-features = false }
 blind_index = { path = "blind_index" }
 ctutils = { version = "0.4.8", default-features = false }
 database = { path = "database" }
+database_runtime = { path = "database_runtime" }
 deadpool = { version = "0.13.1", features = ["rt_tokio_1"], default-features = false }
 diesel = { version = "2.3.14", features = [
   "32-column-tables",
@@ -118,9 +127,11 @@ diesel-async = { version = "0.9.2", features = [
 ], default-features = false }
 diesel_migrations = { version = "2.3.2", default-features = false }
 ed25519-dalek = { version = "3.0.0", default-features = false }
+features = { path = "features" }
 futures-core = { version = "0.3.34", default-features = false }
 flate2 = { version = "1.1.11", features = ["rust_backend"], default-features = false }
 getrandom = { version = "0.4.3", default-features = false }
+handlers = { path = "handlers" }
 heck = { version = "0.5.0", default-features = false }
 hmac = { version = "0.13.0", features = ["zeroize"], default-features = false }
 http = { version = "1.5.0", features = ["std"], default-features = false }
@@ -165,16 +176,11 @@ stop = { path = "stop" }
 telemetry = { path = "telemetry" }
 time = { version = "0.3.55", features = ["std"], default-features = false }
 totp = { path = "totp" }
-tokio = { version = "1.54.1", features = [
-  "macros",
-  "net",
-  "rt-multi-thread",
-  "signal",
-], default-features = false }
+tokio = { version = "1.54.1", default-features = false }
 tokio-postgres = { version = "0.7.18", features = ["runtime"], default-features = false }
 tokio-stream = { version = "0.1.19", default-features = false }
 tokio-util = { version = "0.7.20", default-features = false }
-tonic = { version = "0.14.9", features = ["codegen", "router", "server"], default-features = false }
+tonic = { version = "0.14.9", features = ["codegen", "router"], default-features = false }
 tonic-health = { version = "0.14.9", default-features = false }
 tonic-prost = { version = "0.14.9", default-features = false }
 tonic-prost-build = { version = "0.14.9", features = ["transport"], default-features = false }
