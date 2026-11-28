@@ -143,18 +143,24 @@ impl Setup {
         let digest = digest(token);
         self.database
             .write(async move |connection| {
-                let succeeded = signed_in(
-                    open(),
-                    database::queries::admin_user_auth_attempts::PasswordCheck::Matches,
-                );
-                let attempt = database::queries::admin_user_auth_attempts::record(
+                let admin = database::queries::admin_users::find(connection, admin).await?;
+                let recorded = database::queries::admin_user_auth_attempts::record_sign_in(
                     connection,
-                    admin,
-                    succeeded,
+                    &admin,
+                    None,
+                    database::queries::admin_user_auth_attempts::PasswordCheck::Matches,
+                    database::queries::admin_user_auth_attempts::SecondFactor::NotAsked,
                     client_address(),
                 )
                 .await?;
-                database::queries::admin_sessions::create(connection, admin, attempt, &digest).await
+                let database::queries::admin_user_auth_attempts::SignInRecorded::Succeeded {
+                    sign_in,
+                    ..
+                } = recorded
+                else {
+                    unreachable!("an open gate with a matching password succeeds");
+                };
+                database::queries::admin_sessions::create(connection, sign_in, &digest).await
             })
             .await
     }
@@ -189,7 +195,7 @@ impl Setup {
     async fn timed_out(
         &self,
         token: u8,
-    ) -> Result<Option<database::queries::admin_sessions::End>, Failed> {
+    ) -> Result<Option<database::queries::admin_sessions::Timeout>, Failed> {
         let session = self.find_session(token).await?.ok_or("no session of the token")?;
         let timed_out = self
             .database
@@ -285,8 +291,8 @@ async fn a_new_admin_is_found_by_its_email_s_tag_with_no_failure_lockout_or_deac
     assert!(setup.find("other@example.com").await.unwrap().is_none());
     let active = setup.reread(admin.id).await.unwrap().active().unwrap();
     assert_eq!(
-        (active.id, active.public_id, active.created_at),
-        (admin.id, admin.public_id, start())
+        (active.id(), active.public_id(), active.password().hash.as_str()),
+        (admin.id, admin.public_id, admin.password.hash.as_str())
     );
 }
 
@@ -596,6 +602,10 @@ async fn a_deactivation_is_stored_at_the_transaction_s_time_and_the_admin_is_no_
     let reread = setup.reread(id).await.unwrap();
     assert_eq!(reread.deactivated_at, Some(start() + std::time::Duration::from_secs(1)));
     assert!(reread.active().is_none());
+    let active = setup.database.read(async move |connection| {
+        database::queries::admin_users::find_active(connection, id).await
+    });
+    assert!(matches!(active.await, Err(database::Error::RowCount { .. })));
     assert!(setup.find_session(1).await.unwrap().is_none());
     let again = setup.database.write(async move |connection| {
         database::queries::admin_users::deactivate(connection, id).await
@@ -612,15 +622,15 @@ async fn a_session_is_found_by_its_token_s_digest_and_seen_at_the_transaction_s_
     let id = setup.session(admin.id, 1).await.unwrap();
 
     let session = setup.find_session(1).await.unwrap().unwrap();
-    assert_eq!((session.id, session.admin_user_id), (id, admin.id));
-    assert_eq!((session.created_at, session.last_seen_at), (start(), start()));
+    assert_eq!((session.id(), session.admin_user_id()), (id, admin.id));
+    assert_eq!((session.created_at(), session.last_seen_at()), (start(), start()));
     assert!(setup.find_session(2).await.unwrap().is_none());
     assert_eq!(format!("{:?}", digest(1)), "TokenDigest(..)");
     setup.pass(std::time::Duration::from_mins(1));
     setup.touch(id).await.unwrap();
     let seen = setup.find_session(1).await.unwrap().unwrap();
-    assert_eq!(seen.last_seen_at, start() + std::time::Duration::from_mins(1));
-    assert_eq!(seen.created_at, start());
+    assert_eq!(seen.last_seen_at(), start() + std::time::Duration::from_mins(1));
+    assert_eq!(seen.created_at(), start());
     let end = async || {
         let ended = setup.database.write(async move |connection| {
             database::queries::admin_sessions::end(
@@ -651,7 +661,7 @@ async fn a_session_times_out_30_minutes_idle_and_expires_8_hours_after_it_was_ma
     setup.pass(MICROSECOND);
     assert_eq!(
         setup.timed_out(1).await.unwrap(),
-        Some(database::queries::admin_sessions::End::Idle)
+        Some(database::queries::admin_sessions::Timeout::Idle)
     );
 
     let other = setup.admin("other@example.com").await.unwrap();
@@ -669,7 +679,54 @@ async fn a_session_times_out_30_minutes_idle_and_expires_8_hours_after_it_was_ma
     setup.pass(MICROSECOND);
     assert_eq!(
         setup.timed_out(2).await.unwrap(),
-        Some(database::queries::admin_sessions::End::Expired)
+        Some(database::queries::admin_sessions::Timeout::Expired)
+    );
+}
+
+#[tokio::test]
+async fn touch_refuses_an_idle_an_expired_or_a_later_seen_session_and_reads_refuse_corrupt_rows() {
+    let setup = setup().await.unwrap();
+    let admin = setup.admin("admin@example.com").await.unwrap();
+    let id = setup.session(admin.id, 1).await.unwrap();
+
+    setup.pass(database::queries::admin_sessions::IDLE_MAX);
+    let idle = setup.touch(id).await.unwrap_err();
+    assert!(matches!(idle, database::Error::RowCount { .. }), "{idle:?}");
+    assert_eq!(setup.find_session(1).await.unwrap().unwrap().last_seen_at(), start());
+
+    let other = setup.admin("other@example.com").await.unwrap();
+    let other_id = setup.session(other.id, 2).await.unwrap();
+    let made = setup.now();
+    while setup.now() + database::queries::admin_sessions::IDLE_MAX
+        < made + database::queries::admin_sessions::LIFE_MAX
+    {
+        setup.pass(std::time::Duration::from_mins(10));
+        setup.touch(other_id).await.unwrap();
+    }
+    let last = setup.now();
+    setup.clock.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    let backwards = setup.touch(other_id).await.unwrap_err();
+    assert!(matches!(backwards, database::Error::RowCount { .. }), "{backwards:?}");
+    assert_eq!(setup.find_session(2).await.unwrap().unwrap().last_seen_at(), last);
+
+    let end = made + database::queries::admin_sessions::LIFE_MAX;
+    setup.pass(std::time::Duration::try_from(end - setup.now()).unwrap());
+    let expired = setup.touch(other_id).await.unwrap_err();
+    assert!(matches!(expired, database::Error::RowCount { .. }), "{expired:?}");
+    assert_eq!(setup.find_session(2).await.unwrap().unwrap().last_seen_at(), last);
+
+    let client = setup.look().await.unwrap();
+    client
+        .batch_execute(
+            "ALTER TABLE admin_sessions DROP CONSTRAINT admin_sessions_seen_within_its_life;
+             UPDATE admin_sessions SET last_seen_at = created_at - INTERVAL '1 microsecond'",
+        )
+        .await
+        .unwrap();
+    let corrupt = setup.find_session(1).await.unwrap_err();
+    assert!(
+        matches!(corrupt, database::Error::Query(diesel::result::Error::DeserializationError(_))),
+        "{corrupt:?}"
     );
 }
 

@@ -139,6 +139,13 @@ struct Row {
     deactivated_at: Option<time::OffsetDateTime>,
 }
 
+#[derive(Debug, Clone, Copy, diesel::deserialize::Queryable, diesel::expression::Selectable)]
+#[diesel(table_name = crate::schema::admin_users, check_for_backend(diesel::pg::Pg))]
+struct ActiveRow {
+    id: crate::types::AdminUserId,
+    public_id: crate::types::Uuidv7,
+}
+
 #[derive(Debug)]
 pub struct Admin {
     pub id: crate::types::AdminUserId,
@@ -150,17 +157,38 @@ pub struct Admin {
 
 #[derive(Debug)]
 pub struct ActiveAdmin {
-    pub id: crate::types::AdminUserId,
-    pub public_id: crate::types::Uuidv7,
-    pub created_at: time::OffsetDateTime,
-    pub password: crate::queries::admin_user_passwords::Password,
+    id: crate::types::AdminUserId,
+    public_id: crate::types::Uuidv7,
+    password: crate::queries::admin_user_passwords::Password,
+}
+
+impl ActiveAdmin {
+    #[must_use]
+    pub const fn id(&self) -> crate::types::AdminUserId {
+        self.id
+    }
+
+    #[must_use]
+    pub const fn public_id(&self) -> crate::types::Uuidv7 {
+        self.public_id
+    }
+
+    #[must_use]
+    pub const fn password(&self) -> &crate::queries::admin_user_passwords::Password {
+        &self.password
+    }
+
+    #[must_use]
+    pub fn into_password(self) -> crate::queries::admin_user_passwords::Password {
+        self.password
+    }
 }
 
 impl Admin {
     #[must_use]
     pub fn active(self) -> Option<ActiveAdmin> {
-        let Self { id, public_id, created_at, password, deactivated_at } = self;
-        deactivated_at.is_none().then_some(ActiveAdmin { id, public_id, created_at, password })
+        let Self { id, public_id, created_at: _, password, deactivated_at } = self;
+        deactivated_at.is_none().then_some(ActiveAdmin { id, public_id, password })
     }
 }
 
@@ -200,6 +228,21 @@ pub async fn find(
     let row = row.load_one(connection).await?;
     let password = crate::queries::admin_user_passwords::find(connection, row.id).await?;
     Ok(with_its(row, password))
+}
+
+pub async fn find_active(
+    connection: &mut crate::ReadConnection<'_>,
+    id: crate::types::AdminUserId,
+) -> Result<ActiveAdmin, crate::Error> {
+    let row = crate::schema::admin_users::table
+        .find(id)
+        .filter(crate::schema::admin_users::deactivated_at.is_null())
+        .select(ActiveRow::as_select())
+        .load_one(connection)
+        .await?;
+    let password = crate::queries::admin_user_passwords::find(connection, row.id).await?;
+    let ActiveRow { id, public_id } = row;
+    Ok(ActiveAdmin { id, public_id, password })
 }
 
 pub async fn email(

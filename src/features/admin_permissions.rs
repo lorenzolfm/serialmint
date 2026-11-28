@@ -153,6 +153,7 @@ impl std::fmt::Display for NotAPermission {
 impl std::error::Error for NotAPermission {}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[must_use]
 pub enum Check {
     Permitted,
     Forbidden,
@@ -195,11 +196,11 @@ pub async fn check(
                     Ok(CheckRead::Answer(Check::NoSession))
                 },
                 crate::features::admin_sessions::Lookup::Ends(..) => Ok(CheckRead::Write),
-                crate::features::admin_sessions::Lookup::Open { session, admin } => {
-                    if session.last_seen_due(connection.now()) {
+                crate::features::admin_sessions::Lookup::Open(open) => {
+                    if open.last_seen_due() {
                         return Ok(CheckRead::Write);
                     }
-                    let checked = checked(connection, &admin, permission).await?;
+                    let checked = checked(connection, open.admin(), permission).await?;
                     Ok(CheckRead::Answer(checked.into()))
                 },
             }
@@ -209,7 +210,7 @@ pub async fn check(
         CheckRead::Write => {
             let digest = token.digest();
             let written = database.write(async move |connection| {
-                let Some((_, admin)) =
+                let Some(admin) =
                     crate::features::admin_sessions::authenticated(connection, &digest).await?
                 else {
                     return Ok(Check::NoSession);
@@ -226,11 +227,14 @@ pub(crate) async fn checked(
     admin: &database::queries::admin_users::ActiveAdmin,
     permission: Permission,
 ) -> Result<Checked, database::Error> {
-    if crate::features::admin_sessions::password_must_change(&admin.password) {
+    if crate::features::admin_sessions::password_must_change(admin.password()) {
         return Ok(Checked::MustChangePassword);
     }
-    let live =
-        database::queries::admin_user_permissions::live(connection, admin.id, permission.method());
+    let live = database::queries::admin_user_permissions::live(
+        connection,
+        admin.id(),
+        permission.method(),
+    );
     Ok(if live.await?.is_some() { Checked::Permitted } else { Checked::Forbidden })
 }
 
@@ -252,7 +256,7 @@ async fn fresh_admin<'fresh>(
         };
     let live = database::queries::admin_user_permissions::live(
         connection,
-        fresh_admin.admin().id,
+        fresh_admin.admin().id(),
         permission.method(),
     );
     if live.await?.is_none() {
@@ -292,6 +296,7 @@ pub struct Grant {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[must_use]
 pub enum GrantOutcome {
     Granted,
     Refused(Refused),
@@ -345,24 +350,25 @@ async fn record_grant(
     let Some(holder) = found.and_then(database::queries::admin_users::Admin::active) else {
         return Ok(GrantOutcome::NoAdmin);
     };
-    if holder.id == granting.admin().id {
+    if holder.id() == granting.admin().id() {
         return Ok(GrantOutcome::ToOneself);
     }
     let method = permission.method();
-    let already = database::queries::admin_user_permissions::granted(connection, holder.id, method);
+    let already =
+        database::queries::admin_user_permissions::granted(connection, holder.id(), method);
     if already.await?.is_some() {
         return Ok(GrantOutcome::AlreadyGranted);
     }
     crate::features::admin_step_up::record_passed(connection, passed).await?;
     let granted = database::queries::admin_user_permissions::grant(
         connection,
-        holder.id,
+        holder.id(),
         method,
-        granting.admin().id,
+        granting.admin().id(),
         expires_at,
     )
     .await?;
-    let live = database::queries::admin_user_permissions::live(connection, holder.id, method);
+    let live = database::queries::admin_user_permissions::live(connection, holder.id(), method);
     assert_eq!(live.await?, Some(granted), "the grant made is the one live grant");
     Ok(GrantOutcome::Granted)
 }
@@ -374,6 +380,7 @@ pub struct Revoke {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[must_use]
 pub enum RevokeOutcome {
     Revoked,
     Refused(Refused),
@@ -422,14 +429,14 @@ async fn record_revoke(
         return Ok(RevokeOutcome::NoAdmin);
     };
     let method = permission.method();
-    let live = database::queries::admin_user_permissions::live(connection, holder.id, method);
+    let live = database::queries::admin_user_permissions::live(connection, holder.id(), method);
     let Some(revoked) = live.await? else {
         return Ok(RevokeOutcome::NoLiveGrant);
     };
     crate::features::admin_step_up::record_passed(connection, passed).await?;
-    database::queries::admin_user_permissions::revoke(connection, revoked, revoking.admin().id)
+    database::queries::admin_user_permissions::revoke(connection, revoked, revoking.admin().id())
         .await?;
-    let live = database::queries::admin_user_permissions::live(connection, holder.id, method);
+    let live = database::queries::admin_user_permissions::live(connection, holder.id(), method);
     assert_eq!(live.await?, None, "{}: the revoked grant was the one live", *revoked);
     Ok(RevokeOutcome::Revoked)
 }
@@ -450,6 +457,7 @@ pub struct Page {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[must_use]
 pub enum ListOutcome {
     Listed(Page),
     NoSession,
@@ -466,7 +474,7 @@ pub async fn list(
 ) -> Result<ListOutcome, database::Error> {
     let digest = token.digest();
     let listed = database.write(async move |connection| {
-        let Some((_, reader)) =
+        let Some(reader) =
             crate::features::admin_sessions::authenticated(connection, &digest).await?
         else {
             return Ok(ListOutcome::NoSession);
@@ -574,7 +582,7 @@ pub(crate) mod tests {
         setup: &crate::features::admin_sessions::tests::Setup,
         token: &crate::features::admin_sessions::Token,
     ) -> database::types::Uuidv7 {
-        let Some(crate::features::admin_sessions::Authenticated::Full(session)) =
+        let crate::features::admin_sessions::AuthenticateOutcome::Full(session) =
             setup.authenticated(token).await
         else {
             panic!("no full session");
@@ -1105,7 +1113,10 @@ pub(crate) mod tests {
         let email = crate::features::admins::Email::try_from(OTHER.to_owned()).unwrap();
         let deactivated =
             crate::features::admin_sessions::deactivate(&setup.database, &indexes, &email);
-        deactivated.await.unwrap();
+        assert!(matches!(
+            deactivated.await.unwrap(),
+            crate::features::admin_sessions::DeactivateOutcome::Deactivated
+        ));
         let to_deactivated =
             grant(&setup, &first, other.public_id, "RevokePermission", NEVER).await;
         assert_eq!(to_deactivated, crate::features::admin_permissions::GrantOutcome::NoAdmin);
@@ -1344,7 +1355,10 @@ pub(crate) mod tests {
         let email = crate::features::admins::Email::try_from(THIRD.to_owned()).unwrap();
         let deactivated =
             crate::features::admin_sessions::deactivate(&setup.database, &indexes, &email);
-        deactivated.await.unwrap();
+        assert!(matches!(
+            deactivated.await.unwrap(),
+            crate::features::admin_sessions::DeactivateOutcome::Deactivated
+        ));
         let attempts = setup.attempts().await;
         let of_deactivated =
             revoke_with(&setup, &first, new, third.public_id, "ListPermissions").await;
@@ -1363,7 +1377,7 @@ pub(crate) mod tests {
         let for_listing = grant(&setup, &first, to, "ListPermissions", NEVER).await;
         assert_eq!(for_listing, crate::features::admin_permissions::GrantOutcome::Granted);
         let out = crate::features::admin_sessions::sign_out(&setup.database, &signed_out.token);
-        assert!(out.await.unwrap());
+        assert_eq!(out.await.unwrap(), crate::features::admin_sessions::SignOutOutcome::SignedOut);
         let issued = issued(&setup, THIRD).await;
         assert!(issued.signed_in.password_must_change);
 

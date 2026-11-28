@@ -31,7 +31,7 @@ pub(crate) struct Owner {
 
 impl Owner {
     pub(crate) const fn from_admin(admin: &database::queries::admin_users::ActiveAdmin) -> Self {
-        Self { id: admin.id, user_handle: admin.public_id }
+        Self { id: admin.id(), user_handle: admin.public_id() }
     }
 }
 
@@ -101,6 +101,19 @@ pub(crate) struct Recording<'recording> {
     pub(crate) client_address: database::queries::admin_user_auth_attempts::ClientAddress,
 }
 
+async fn advance_counter(
+    connection: &mut database::WriteConnection<'_>,
+    id: database::types::AdminPasskeyId,
+    signed: webauthn::Signed,
+) -> Result<(), database::Error> {
+    match signed {
+        webauthn::Signed::Counter(counter) => {
+            database::queries::admin_user_passkeys::advance(connection, id, counter).await
+        },
+        webauthn::Signed::NoCounter => Ok(()),
+    }
+}
+
 pub(crate) async fn record_matched(
     connection: &mut database::WriteConnection<'_>,
     recording: &Recording<'_>,
@@ -112,13 +125,28 @@ pub(crate) async fn record_matched(
         id,
     );
     let attempt_id = record(connection, recording, attempt).await?;
-    match signed {
-        webauthn::Signed::Counter(counter) => {
-            database::queries::admin_user_passkeys::advance(connection, id, counter).await?;
-        },
-        webauthn::Signed::NoCounter => {},
-    }
+    advance_counter(connection, id, signed).await?;
     Ok(attempt_id)
+}
+
+pub(crate) async fn record_sign_in_matched(
+    connection: &mut database::WriteConnection<'_>,
+    admin: &database::queries::admin_users::ActiveAdmin,
+    challenge: &webauthn::Challenge,
+    client_address: database::queries::admin_user_auth_attempts::ClientAddress,
+    used: Used,
+) -> Result<database::queries::admin_user_auth_attempts::RecordedSignIn, database::Error> {
+    let Used { id, signed } = used;
+    let sign_in = database::queries::admin_user_auth_attempts::record_passkey_sign_in(
+        connection,
+        admin,
+        id,
+        challenge,
+        client_address,
+    )
+    .await?;
+    advance_counter(connection, id, signed).await?;
+    Ok(sign_in)
 }
 
 pub(crate) async fn record_wrong(
@@ -168,6 +196,7 @@ pub struct Begun {
     pub excluded: Vec<webauthn::CredentialId>,
 }
 
+#[must_use]
 pub enum BeginOutcome {
     Begun(Begun),
     NoSession,
@@ -200,15 +229,20 @@ pub async fn begin_add(
                 std::ops::ControlFlow::Continue(admin) => admin,
                 std::ops::ControlFlow::Break(refused) => return Ok(Beginning::Refused(refused)),
             };
-        let live = database::queries::admin_user_passkeys::live(connection, admin.id).await?;
+        let live = database::queries::admin_user_passkeys::live(connection, admin.id()).await?;
         if live.len() >= usize::from(LIVE_MAX) {
             return Ok(Beginning::TooMany);
         }
-        database::queries::admin_passkey_challenges::begin(connection, admin.id, CEREMONY, &begun)
-            .await?;
-        let email = database::queries::admin_users::email(connection, admin.id).await?;
+        database::queries::admin_passkey_challenges::begin(
+            connection,
+            admin.id(),
+            CEREMONY,
+            &begun,
+        )
+        .await?;
+        let email = database::queries::admin_users::email(connection, admin.id()).await?;
         let excluded = live.into_iter().map(|passkey| passkey.credential_id).collect();
-        Ok(Beginning::Made { user_handle: admin.public_id, email, excluded })
+        Ok(Beginning::Made { user_handle: admin.public_id(), email, excluded })
     });
     let (user_handle, email, excluded) = match made.await? {
         Beginning::Made { user_handle, email, excluded } => (user_handle, email, excluded),
@@ -255,6 +289,7 @@ pub struct Adding {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[must_use]
 pub enum AddOutcome {
     Added,
     Refused(crate::features::admin_step_up::Refused),
@@ -312,7 +347,7 @@ async fn record_add(
             std::ops::ControlFlow::Continue(rechecked) => rechecked,
             std::ops::ControlFlow::Break(refused) => return Ok(AddOutcome::Refused(refused)),
         };
-    let admin_id = rechecked.admin().id;
+    let admin_id = rechecked.admin().id();
     let challenge_taken = database::queries::admin_passkey_challenges::take(
         connection, admin_id, CEREMONY, challenge,
     );
@@ -361,6 +396,7 @@ pub struct Listed {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[must_use]
 pub enum ListOutcome {
     Listed(Vec<Listed>),
     NoSession,
@@ -387,7 +423,7 @@ pub async fn list(
                     return Ok(ListOutcome::MustChangePassword);
                 },
             };
-        let live = database::queries::admin_user_passkeys::live(connection, admin.id).await?;
+        let live = database::queries::admin_user_passkeys::live(connection, admin.id()).await?;
         let listed = live
             .into_iter()
             .map(|passkey| {
@@ -406,6 +442,7 @@ pub async fn list(
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[must_use]
 pub enum RemoveOutcome {
     Removed,
     Refused(crate::features::admin_step_up::Refused),
@@ -447,7 +484,7 @@ async fn record_remove(
         std::ops::ControlFlow::Continue(passed) => passed,
         std::ops::ControlFlow::Break(refused) => return Ok(RemoveOutcome::Refused(refused)),
     };
-    let admin_id = rechecked.admin().id;
+    let admin_id = rechecked.admin().id();
     let found = database::queries::admin_user_passkeys::find_live_by_credential(
         connection,
         admin_id,
@@ -466,6 +503,7 @@ pub struct StepUpBegun {
     pub allowed: Vec<webauthn::CredentialId>,
 }
 
+#[must_use]
 pub enum BeginStepUpOutcome {
     Begun(StepUpBegun),
     NoSession,
@@ -494,14 +532,14 @@ pub async fn begin_step_up(
             std::ops::ControlFlow::Continue(admin) => admin,
             std::ops::ControlFlow::Break(refused) => return Ok(StepUpBeginning::Refused(refused)),
         };
-        let live = database::queries::admin_user_passkeys::live(connection, admin.id).await?;
+        let live = database::queries::admin_user_passkeys::live(connection, admin.id()).await?;
         if live.is_empty() {
             return Ok(StepUpBeginning::NoPasskey);
         }
         let stepping_up = database::queries::admin_passkey_challenges::Ceremony::StepUp;
         let pending = database::queries::admin_passkey_challenges::begin(
             connection,
-            admin.id,
+            admin.id(),
             stepping_up,
             &begun,
         );
@@ -524,6 +562,7 @@ pub async fn begin_step_up(
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[must_use]
 pub enum RemoveAllOutcome {
     Removed(usize),
     NotFound,
@@ -547,16 +586,16 @@ pub async fn remove_all(
         let Some(admin) = admin.active() else {
             return Ok(RemoveAllOutcome::Deactivated);
         };
-        let live = database::queries::admin_user_passkeys::live(connection, admin.id).await?;
+        let live = database::queries::admin_user_passkeys::live(connection, admin.id()).await?;
         if live.is_empty() {
             return Ok(RemoveAllOutcome::NoPasskey);
         }
         let removed =
-            database::queries::admin_user_passkeys::remove_on_host(connection, admin.id, &host);
+            database::queries::admin_user_passkeys::remove_on_host(connection, admin.id(), &host);
         let removed = removed.await?;
         assert_eq!(removed, live.len(), "every live passkey of the admin is removed");
         let end = database::queries::admin_sessions::End::PasskeysRemoved;
-        database::queries::admin_sessions::end_of(connection, admin.id, end).await?;
+        database::queries::admin_sessions::end_of(connection, admin.id(), end).await?;
         Ok(RemoveAllOutcome::Removed(removed))
     });
     Ok(removed.await?)
@@ -861,7 +900,7 @@ pub(crate) mod tests {
                 .await;
 
         assert_eq!(outcome, crate::features::admin_passkeys::AddOutcome::Added);
-        let Some(crate::features::admin_sessions::Authenticated::Full(session)) =
+        let crate::features::admin_sessions::AuthenticateOutcome::Full(session) =
             setup.authenticated(&token).await
         else {
             panic!("no full session");
@@ -1554,7 +1593,7 @@ pub(crate) mod tests {
         assert_eq!(rows(&setup).await, ["Laptop cleared removed", "Phone cleared removed"]);
         let select = "SELECT count(*) FROM admin_user_passkeys WHERE removed_on_host IS NOT NULL";
         assert_eq!(setup.client.query_one(select, &[]).await.unwrap().get::<_, i64>(0), 2);
-        assert!(setup.authenticated(&token).await.is_none(), "the session ended");
+        assert!(!setup.has_session(&token).await, "the session ended");
         assert_eq!(setup.sessions().await.last().unwrap(), "passkeys_removed");
         let again = removed_all(&setup, email).await;
         assert_eq!(again, crate::features::admin_passkeys::RemoveAllOutcome::NoPasskey);
@@ -1563,7 +1602,10 @@ pub(crate) mod tests {
         let address = crate::features::admins::Email::try_from(email.to_owned()).unwrap();
         let deactivated =
             crate::features::admin_sessions::deactivate(&setup.database, &indexes, &address);
-        deactivated.await.unwrap();
+        assert!(matches!(
+            deactivated.await.unwrap(),
+            crate::features::admin_sessions::DeactivateOutcome::Deactivated
+        ));
         let gone = removed_all(&setup, email).await;
         assert_eq!(gone, crate::features::admin_passkeys::RemoveAllOutcome::Deactivated);
     }

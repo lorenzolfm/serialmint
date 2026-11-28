@@ -1,4 +1,4 @@
-#[derive(Debug, Clone, Copy, PartialEq, diesel::expression::AsExpression)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, diesel::expression::AsExpression)]
 #[diesel(sql_type = diesel::sql_types::Timestamptz)]
 pub struct TransactionAt(time::OffsetDateTime);
 

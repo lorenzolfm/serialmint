@@ -96,11 +96,14 @@ impl crate::grpc::whole::public::SamplesService for Samples {
         match scaffold::features::samples::get(&self.state.database, cipher, indexes, public_id)
             .await
         {
-            Ok(Some(sample)) => {
+            Ok(scaffold::features::samples::FindOutcome::Found(sample)) => {
+                assert_eq!(sample.public_id, public_id);
                 let sample = Some(sample_message(sample));
                 Ok(tonic::Response::new(crate::proto::GetSampleResponse { sample }))
             },
-            Ok(None) => Err(crate::failure::SampleRefusal::NotFound.into()),
+            Ok(scaffold::features::samples::FindOutcome::NotFound) => {
+                Err(crate::failure::SampleRefusal::NotFound.into())
+            },
             Err(error) => Err(failure_status(&error)),
         }
     }
@@ -175,7 +178,13 @@ impl crate::grpc::whole::public::SamplesService for Samples {
         match scaffold::features::samples::watch(database, hub, public_id).await {
             Ok(scaffold::watch::Opened::Watching { first, watcher }) => {
                 let message = |archived_at: Option<time::OffsetDateTime>| {
-                    crate::proto::WatchSampleResponse { archived_at: archived_at.map(timestamp) }
+                    let archival = Some(match archived_at {
+                        None => crate::proto::watch_sample_response::Archival::Active(()),
+                        Some(at) => {
+                            crate::proto::watch_sample_response::Archival::Archived(timestamp(at))
+                        },
+                    });
+                    crate::proto::WatchSampleResponse { archival }
                 };
                 Ok(tonic::Response::new(crate::grpc::watched(first, watcher, message)))
             },
@@ -225,6 +234,10 @@ fn sample_message(sample: scaffold::features::samples::Sample) -> crate::proto::
             },
     } = sample;
 
+    let archival = Some(match archived_at {
+        None => crate::proto::sample::Archival::Active(()),
+        Some(at) => crate::proto::sample::Archival::Archived(timestamp(at)),
+    });
     crate::proto::Sample {
         public_id: uuid_text(public_id),
         non_empty_text: non_empty_text.into_string(),
@@ -238,9 +251,9 @@ fn sample_message(sample: scaffold::features::samples::Sample) -> crate::proto::
         tautology: *tautology,
         uuidv7: uuid_text(uuidv7),
         created_at: Some(timestamp(created_at)),
-        archived_at: archived_at.map(timestamp),
         secret: secret.into_string(),
         note: note.map(database::types::NonEmptyText::into_string),
+        archival,
     }
 }
 
@@ -319,6 +332,10 @@ mod tests {
         secret: String,
         note: Option<String>,
     ) -> Result<crate::proto::Sample, tokio_postgres::Error> {
+        let archival = Some(match row.try_get::<_, Option<i64>>(12)?.map(timestamp) {
+            None => crate::proto::sample::Archival::Active(()),
+            Some(at) => crate::proto::sample::Archival::Archived(at),
+        });
         Ok(crate::proto::Sample {
             public_id: row.try_get(0)?,
             non_empty_text: row.try_get(1)?,
@@ -332,9 +349,9 @@ mod tests {
             tautology: row.try_get(9)?,
             uuidv7: row.try_get(10)?,
             created_at: row.try_get::<_, Option<i64>>(11)?.map(timestamp),
-            archived_at: row.try_get::<_, Option<i64>>(12)?.map(timestamp),
             secret,
             note,
+            archival,
         })
     }
 
@@ -399,9 +416,9 @@ mod tests {
             tautology: true,
             uuidv7: V7.to_owned(),
             created_at: row.created_at,
-            archived_at: None,
             secret: SECRET.to_owned(),
             note: Some(NOTE.to_owned()),
+            archival: Some(crate::proto::sample::Archival::Active(())),
         };
         assert_eq!(sample, expected);
         assert_eq!(stored, [expected]);
@@ -792,7 +809,7 @@ mod tests {
 
         let created = client.create_sample(taken()).await.unwrap().into_sample();
         assert_eq!(stored(&look).await.unwrap(), std::slice::from_ref(&created));
-        assert_eq!(created.archived_at, None);
+        assert_eq!(created.archival, Some(crate::proto::sample::Archival::Active(())));
 
         let got = client.get_sample(get(&created.public_id)).await.unwrap().into_sample();
         assert_eq!(got, created);
@@ -807,8 +824,17 @@ mod tests {
 
         let archived =
             client.archive_sample(archive(&created.public_id)).await.unwrap().into_sample();
-        assert_eq!(crate::proto::Sample { archived_at: None, ..archived.clone() }, created);
-        assert!(archived.archived_at.is_some(), "{archived:?}");
+        assert_eq!(
+            crate::proto::Sample {
+                archival: Some(crate::proto::sample::Archival::Active(())),
+                ..archived.clone()
+            },
+            created
+        );
+        assert!(
+            matches!(archived.archival, Some(crate::proto::sample::Archival::Archived(_))),
+            "{archived:?}"
+        );
         assert_eq!(stored(&look).await.unwrap(), std::slice::from_ref(&archived));
 
         let again = client.archive_sample(archive(&created.public_id)).await;
@@ -849,25 +875,23 @@ mod tests {
 
         let mut watching = client.watch_sample(watch(&created.public_id)).await.unwrap();
         let watching = watching.get_mut();
+        let active = Some(crate::proto::watch_sample_response::Archival::Active(()));
         let first = next_message(watching).await.unwrap();
-        assert_eq!(first, Some(crate::proto::WatchSampleResponse { archived_at: None }));
+        assert_eq!(first, Some(crate::proto::WatchSampleResponse { archival: active }));
         let archived =
             client.archive_sample(archive(&created.public_id)).await.unwrap().into_sample();
-        assert!(archived.archived_at.is_some(), "{archived:?}");
+        let Some(crate::proto::sample::Archival::Archived(at)) = archived.archival else {
+            panic!("{archived:?}");
+        };
+        let archived_watch = Some(crate::proto::watch_sample_response::Archival::Archived(at));
         let last = next_message(watching).await.unwrap();
-        assert_eq!(
-            last,
-            Some(crate::proto::WatchSampleResponse { archived_at: archived.archived_at })
-        );
+        assert_eq!(last, Some(crate::proto::WatchSampleResponse { archival: archived_watch }));
         assert_eq!(next_message(watching).await.unwrap(), None);
 
         let mut again = client.watch_sample(watch(&created.public_id)).await.unwrap();
         let again = again.get_mut();
         let only = next_message(again).await.unwrap();
-        assert_eq!(
-            only,
-            Some(crate::proto::WatchSampleResponse { archived_at: archived.archived_at })
-        );
+        assert_eq!(only, Some(crate::proto::WatchSampleResponse { archival: archived_watch }));
         assert_eq!(next_message(again).await.unwrap(), None);
     }
 
@@ -878,8 +902,9 @@ mod tests {
         let created = client.create_sample(taken()).await.unwrap().into_sample();
         let mut watching = client.watch_sample(watch(&created.public_id)).await.unwrap();
         let watching = watching.get_mut();
+        let active = Some(crate::proto::watch_sample_response::Archival::Active(()));
         let first = next_message(watching).await.unwrap();
-        assert_eq!(first, Some(crate::proto::WatchSampleResponse { archived_at: None }));
+        assert_eq!(first, Some(crate::proto::WatchSampleResponse { archival: active }));
 
         let delete = "WITH deleted AS (
                         DELETE FROM samples WHERE public_id = $1::text::uuid RETURNING public_id

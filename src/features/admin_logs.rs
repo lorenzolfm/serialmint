@@ -73,7 +73,7 @@ pub async fn open(
             let found = database.read(async move |connection| {
                 database::queries::admin_sessions::find_by_token(connection, &digest).await
             });
-            found.await.map_err(Error::Database)?.map(|session| session.id)
+            found.await.map_err(Error::Database)?.map(|session| session.id())
         },
     };
     let body: Option<seal::Ciphertext<database::queries::admin_logs::BodyClass>> =
@@ -191,7 +191,9 @@ mod tests {
         let found = setup.authenticated(&signed_in.token).await;
         let ended = open(&setup, Some(&signed_in.token), b"").await;
 
-        assert!(found.is_none(), "{found:?}");
+        let no_session =
+            matches!(found, crate::features::admin_sessions::AuthenticateOutcome::NoSession);
+        assert!(no_session, "{found:?}");
         drop((timed_out, ended));
         let logs = logs(&setup).await;
         assert!(!logs[0].starts_with("none "), "{logs:?}");

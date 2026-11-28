@@ -17,4 +17,5 @@ migrations = [
   "2026-11-24-120000-0000_admin_permission_at_creation_never_expires",
   "2026-11-27-120000-0000_rules_in_rust",
   "2026-11-28-120000-0000_outbox_kind",
+  "2026-11-28-130000-0000_admin_session_relations",
 ]

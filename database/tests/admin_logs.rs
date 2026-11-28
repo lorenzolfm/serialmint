@@ -57,7 +57,7 @@ impl Setup {
         let found = self.database.read(async move |connection| {
             database::queries::admin_sessions::find_by_token(connection, &digest).await
         });
-        Ok(found.await?.ok_or("no session of the token just made")?.id)
+        Ok(found.await?.ok_or("no session of the token just made")?.id())
     }
 
     async fn log(

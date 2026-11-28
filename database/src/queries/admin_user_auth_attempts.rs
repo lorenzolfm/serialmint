@@ -643,6 +643,81 @@ const fn fresh_sign_in(
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub struct RecordedSignIn {
+    attempt_id: crate::types::AdminAuthAttemptId,
+    admin_user_id: crate::types::AdminUserId,
+    at: crate::TransactionAt,
+}
+
+impl RecordedSignIn {
+    #[must_use]
+    pub const fn attempt_id(&self) -> crate::types::AdminAuthAttemptId {
+        self.attempt_id
+    }
+
+    #[must_use]
+    pub const fn admin_user_id(&self) -> crate::types::AdminUserId {
+        self.admin_user_id
+    }
+
+    #[must_use]
+    pub const fn at(&self) -> crate::TransactionAt {
+        self.at
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+#[must_use]
+pub enum SignInRecorded {
+    Succeeded { sign_in: RecordedSignIn, passed: Passed },
+    Refused,
+}
+
+pub async fn record_sign_in(
+    connection: &mut crate::WriteConnection<'_>,
+    admin: &crate::queries::admin_users::Admin,
+    locked_until: Option<time::OffsetDateTime>,
+    password: PasswordCheck,
+    second: SecondFactor,
+    client_address: ClientAddress,
+) -> Result<SignInRecorded, crate::Error> {
+    let gate = gate(admin, locked_until, connection.now());
+    let attempt = Attempt::sign_in(gate, password, second);
+    let attempt_id = record(connection, admin.id, attempt, client_address).await?;
+    Ok(match attempt.outcome() {
+        SignIn::Succeeded(passed) => {
+            assert_eq!(admin.deactivated_at, None, "a deactivated admin doesn't sign in");
+            SignInRecorded::Succeeded {
+                sign_in: RecordedSignIn {
+                    attempt_id,
+                    admin_user_id: admin.id,
+                    at: connection.now(),
+                },
+                passed,
+            }
+        },
+        SignIn::WrongPassword
+        | SignIn::WrongSecondFactor
+        | SignIn::MissingSecondFactor
+        | SignIn::LockedOut
+        | SignIn::Deactivated => SignInRecorded::Refused,
+    })
+}
+
+pub async fn record_passkey_sign_in(
+    connection: &mut crate::WriteConnection<'_>,
+    admin: &crate::queries::admin_users::ActiveAdmin,
+    passkey_id: crate::types::AdminPasskeyId,
+    challenge: &webauthn::Challenge,
+    client_address: ClientAddress,
+) -> Result<RecordedSignIn, crate::Error> {
+    let attempt = PasskeyAttempt::succeeded(PasskeyUse::SignIn, passkey_id);
+    let attempt_id =
+        record_passkey(connection, admin.id(), attempt, challenge, client_address).await?;
+    Ok(RecordedSignIn { attempt_id, admin_user_id: admin.id(), at: connection.now() })
+}
+
 pub async fn record<Outcome: Recorded>(
     connection: &mut crate::WriteConnection<'_>,
     admin_user_id: crate::types::AdminUserId,

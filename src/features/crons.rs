@@ -5,6 +5,7 @@ pub struct SetEnabled {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[must_use]
 pub enum SetOutcome {
     Set,
     NoSession,
@@ -21,7 +22,7 @@ pub async fn set(
     let key = cron.key();
     let digest = token.digest();
     let written = database.write(async move |connection| {
-        let Some((_, admin)) =
+        let Some(admin) =
             crate::features::admin_sessions::authenticated(connection, &digest).await?
         else {
             return Ok(SetOutcome::NoSession);
@@ -36,7 +37,7 @@ pub async fn set(
                 return Ok(SetOutcome::MustChangePassword);
             },
         }
-        database::queries::crons::set(connection, key, enabled, admin.id).await?;
+        database::queries::crons::set(connection, key, enabled, admin.id()).await?;
         Ok(SetOutcome::Set)
     });
     written.await
@@ -51,6 +52,7 @@ pub struct Listed {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[must_use]
 pub enum ListOutcome<L = Vec<Listed>> {
     Listed(L),
     NoSession,
@@ -67,7 +69,7 @@ pub async fn list(
     let keys = schedule.keys().clone();
     let digest = token.digest();
     let read = database.write(async move |connection| {
-        let Some((_, admin)) =
+        let Some(admin) =
             crate::features::admin_sessions::authenticated(connection, &digest).await?
         else {
             return Ok(ListOutcome::NoSession);
@@ -285,7 +287,7 @@ mod tests {
         let other = holder(&setup, &root, OTHER).await;
         let signed_out = holder(&setup, &root, THIRD).await;
         let out = crate::features::admin_sessions::sign_out(&setup.database, &signed_out.token);
-        assert!(out.await.unwrap());
+        assert_eq!(out.await.unwrap(), crate::features::admin_sessions::SignOutOutcome::SignedOut);
         let issued = crate::features::admin_permissions::tests::issued(&setup, FOURTH).await;
         assert!(issued.signed_in.password_must_change);
 
@@ -314,7 +316,7 @@ mod tests {
         let permission = crate::features::admin_permissions::Permission::LIST_CRONS;
         let signed_out = holder_of(&setup, &root, THIRD, permission).await;
         let out = crate::features::admin_sessions::sign_out(&setup.database, &signed_out.token);
-        assert!(out.await.unwrap());
+        assert_eq!(out.await.unwrap(), crate::features::admin_sessions::SignOutOutcome::SignedOut);
         let issued = crate::features::admin_permissions::tests::issued(&setup, FOURTH).await;
         assert!(issued.signed_in.password_must_change);
 

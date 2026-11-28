@@ -111,6 +111,7 @@ pub struct SignedIn {
     pub password_must_change: bool,
 }
 
+#[must_use]
 pub enum SignInOutcome {
     SignedIn(SignedIn),
     Refused,
@@ -299,33 +300,29 @@ async fn record_sign_in(
     let Ok(second) = factor_check else {
         return Ok(std::ops::ControlFlow::Break(()));
     };
-    let gate =
-        database::queries::admin_user_auth_attempts::gate(&admin, locked_until, connection.now());
     let second = second.asked_with(passkeys);
-    let attempt =
-        database::queries::admin_user_auth_attempts::Attempt::sign_in(gate, password, second);
-    let attempt_id = database::queries::admin_user_auth_attempts::record(
+    let recorded = database::queries::admin_user_auth_attempts::record_sign_in(
         connection,
-        admin.id,
-        attempt,
+        &admin,
+        locked_until,
+        password,
+        second,
         client_address,
     )
     .await?;
-    match attempt.outcome() {
-        database::queries::admin_user_auth_attempts::SignIn::Succeeded(passed) => {
-            crate::features::admin_totp::spend(connection, passed, attempt_id).await?;
+    match recorded {
+        database::queries::admin_user_auth_attempts::SignInRecorded::Succeeded {
+            sign_in,
+            passed,
+        } => {
+            crate::features::admin_totp::spend(connection, passed, sign_in.attempt_id()).await?;
             if let Some(hash) = rehashed {
                 database::queries::admin_user_passwords::rehash(connection, admin.id, hash).await?;
             }
-            let opened =
-                open_session(connection, admin.id, &admin.password, attempt_id, digest).await?;
-            Ok(std::ops::ControlFlow::Continue(opened))
+            open_session(connection, sign_in, digest).await?;
+            Ok(std::ops::ControlFlow::Continue(password_must_change(&admin.password)))
         },
-        database::queries::admin_user_auth_attempts::SignIn::WrongPassword
-        | database::queries::admin_user_auth_attempts::SignIn::WrongSecondFactor
-        | database::queries::admin_user_auth_attempts::SignIn::MissingSecondFactor
-        | database::queries::admin_user_auth_attempts::SignIn::LockedOut
-        | database::queries::admin_user_auth_attempts::SignIn::Deactivated => {
+        database::queries::admin_user_auth_attempts::SignInRecorded::Refused => {
             Ok(std::ops::ControlFlow::Break(()))
         },
     }
@@ -333,15 +330,14 @@ async fn record_sign_in(
 
 pub(crate) async fn open_session(
     connection: &mut database::WriteConnection<'_>,
-    admin_user_id: database::types::AdminUserId,
-    password: &database::queries::admin_user_passwords::Password,
-    attempt: database::types::AdminAuthAttemptId,
+    sign_in: database::queries::admin_user_auth_attempts::RecordedSignIn,
     digest: &database::queries::admin_sessions::TokenDigest,
-) -> Result<bool, database::Error> {
+) -> Result<(), database::Error> {
     let replaced = database::queries::admin_sessions::End::Replaced;
-    database::queries::admin_sessions::end_of(connection, admin_user_id, replaced).await?;
-    database::queries::admin_sessions::create(connection, admin_user_id, attempt, digest).await?;
-    Ok(password_must_change(password))
+    database::queries::admin_sessions::end_of(connection, sign_in.admin_user_id(), replaced)
+        .await?;
+    database::queries::admin_sessions::create(connection, sign_in, digest).await?;
+    Ok(())
 }
 
 pub(crate) fn hash_cancelled(error: crate::features::admins::Cancelled) -> Error {
@@ -361,32 +357,51 @@ impl FullSession {
 }
 
 #[derive(Debug)]
-pub enum Authenticated {
+#[must_use]
+pub enum AuthenticateOutcome {
     Full(FullSession),
     MustChangePassword,
+    NoSession,
 }
 
-impl Authenticated {
-    fn from_session(
-        session: &database::queries::admin_sessions::Session,
-        admin: &database::queries::admin_users::ActiveAdmin,
-    ) -> Self {
-        assert_eq!(session.admin_user_id, admin.id, "a session is its admin's");
-        if password_must_change(&admin.password) {
+impl AuthenticateOutcome {
+    fn from_admin(admin: &database::queries::admin_users::ActiveAdmin) -> Self {
+        if password_must_change(admin.password()) {
             Self::MustChangePassword
         } else {
-            Self::Full(FullSession { public_id: admin.public_id })
+            Self::Full(FullSession { public_id: admin.public_id() })
         }
+    }
+}
+
+pub(crate) struct OpenSession {
+    id: database::types::AdminSessionId,
+    admin: database::queries::admin_users::ActiveAdmin,
+    last_seen_due: bool,
+}
+
+impl OpenSession {
+    pub(crate) const fn id(&self) -> database::types::AdminSessionId {
+        self.id
+    }
+
+    pub(crate) const fn admin(&self) -> &database::queries::admin_users::ActiveAdmin {
+        &self.admin
+    }
+
+    pub(crate) const fn last_seen_due(&self) -> bool {
+        self.last_seen_due
+    }
+
+    pub(crate) fn into_admin(self) -> database::queries::admin_users::ActiveAdmin {
+        self.admin
     }
 }
 
 pub(crate) enum Lookup {
     NoSession,
-    Ends(database::types::AdminSessionId, database::queries::admin_sessions::End),
-    Open {
-        session: database::queries::admin_sessions::Session,
-        admin: database::queries::admin_users::ActiveAdmin,
-    },
+    Ends(database::types::AdminSessionId, database::queries::admin_sessions::Timeout),
+    Open(OpenSession),
 }
 
 pub(crate) async fn look_up(
@@ -398,37 +413,34 @@ pub(crate) async fn look_up(
     else {
         return Ok(Lookup::NoSession);
     };
-    if let Some(end) = session.timed_out(connection.now()) {
-        return Ok(Lookup::Ends(session.id, end));
+    let now = connection.now();
+    if let Some(timeout) = session.timed_out(now) {
+        return Ok(Lookup::Ends(session.id(), timeout));
     }
-    let admin = database::queries::admin_users::find(connection, session.admin_user_id).await?;
-    let Some(admin) = admin.active() else {
-        unreachable!("an open session's admin is active");
-    };
-    Ok(Lookup::Open { session, admin })
+    let admin =
+        database::queries::admin_users::find_active(connection, session.admin_user_id()).await?;
+    Ok(Lookup::Open(OpenSession {
+        id: session.id(),
+        admin,
+        last_seen_due: session.last_seen_due(now),
+    }))
 }
 
 pub(crate) async fn authenticated(
     connection: &mut database::WriteConnection<'_>,
     digest: &database::queries::admin_sessions::TokenDigest,
-) -> Result<
-    Option<(
-        database::queries::admin_sessions::Session,
-        database::queries::admin_users::ActiveAdmin,
-    )>,
-    database::Error,
-> {
+) -> Result<Option<database::queries::admin_users::ActiveAdmin>, database::Error> {
     match look_up(connection, digest).await? {
         Lookup::NoSession => Ok(None),
-        Lookup::Ends(session_id, end) => {
-            database::queries::admin_sessions::end(connection, session_id, end).await?;
+        Lookup::Ends(session_id, timeout) => {
+            database::queries::admin_sessions::end(connection, session_id, timeout.into()).await?;
             Ok(None)
         },
-        Lookup::Open { session, admin } => {
-            if session.last_seen_due(connection.now()) {
-                database::queries::admin_sessions::touch(connection, session.id).await?;
+        Lookup::Open(open) => {
+            if open.last_seen_due() {
+                database::queries::admin_sessions::touch(connection, open.id()).await?;
             }
-            Ok(Some((session, admin)))
+            Ok(Some(open.into_admin()))
         },
     }
 }
@@ -446,10 +458,10 @@ pub(crate) async fn fresh_session(
     std::ops::ControlFlow<FreshRefused, database::queries::admin_users::ActiveAdmin>,
     database::Error,
 > {
-    let Some((_, admin)) = authenticated(connection, digest).await? else {
+    let Some(admin) = authenticated(connection, digest).await? else {
         return Ok(std::ops::ControlFlow::Break(FreshRefused::NoSession));
     };
-    if password_must_change(&admin.password) {
+    if password_must_change(admin.password()) {
         return Ok(std::ops::ControlFlow::Break(FreshRefused::MustChangePassword));
     }
     Ok(std::ops::ControlFlow::Continue(admin))
@@ -460,7 +472,7 @@ pub(crate) async fn gate(
     admin: &database::queries::admin_users::ActiveAdmin,
 ) -> Result<database::queries::admin_user_auth_attempts::ActiveGate, database::Error> {
     let locked_until =
-        database::queries::admin_user_auth_attempts::locked_until(connection, Some(admin.id))
+        database::queries::admin_user_auth_attempts::locked_until(connection, Some(admin.id()))
             .await?;
     Ok(database::queries::admin_user_auth_attempts::active_gate(locked_until, connection.now()))
 }
@@ -489,63 +501,97 @@ pub(crate) async fn verify<T: Send + 'static>(
 }
 
 enum Answer {
-    Read(Option<Authenticated>),
+    Read(AuthenticateOutcome),
     Write,
 }
 
 pub async fn authenticate(
     database: &database::Database,
     token: &Token,
-) -> Result<Option<Authenticated>, Error> {
+) -> Result<AuthenticateOutcome, Error> {
     let digest = token.digest();
     let answer = database.read(async move |connection| {
         let answer = match look_up(connection, &digest).await? {
-            Lookup::NoSession => Answer::Read(None),
+            Lookup::NoSession => Answer::Read(AuthenticateOutcome::NoSession),
             Lookup::Ends(..) => Answer::Write,
-            Lookup::Open { session, admin } => {
-                if session.last_seen_due(connection.now()) {
+            Lookup::Open(open) => {
+                if open.last_seen_due() {
                     Answer::Write
                 } else {
-                    Answer::Read(Some(Authenticated::from_session(&session, &admin)))
+                    Answer::Read(AuthenticateOutcome::from_admin(open.admin()))
                 }
             },
         };
         Ok(answer)
     });
     match answer.await? {
-        Answer::Read(authenticated) => Ok(authenticated),
+        Answer::Read(outcome) => Ok(outcome),
         Answer::Write => {
             let digest = token.digest();
             let written = database.write(async move |connection| {
-                let found = authenticated(connection, &digest).await?;
-                Ok(found.map(|(session, admin)| Authenticated::from_session(&session, &admin)))
+                let Some(admin) = authenticated(connection, &digest).await? else {
+                    return Ok(AuthenticateOutcome::NoSession);
+                };
+                Ok(AuthenticateOutcome::from_admin(&admin))
             });
             Ok(written.await?)
         },
     }
 }
 
-pub async fn sign_out(database: &database::Database, token: &Token) -> Result<bool, Error> {
-    let digest = token.digest();
-    let found = database.read(async move |connection| {
-        let lookup = look_up(connection, &digest).await?;
-        Ok(!matches!(lookup, Lookup::NoSession))
-    });
-    if !found.await? {
-        return Ok(false);
-    }
-    let digest = token.digest();
-    let signed_out = database.write(async move |connection| {
-        let Some((session, _)) = authenticated(connection, &digest).await? else {
-            return Ok(false);
-        };
-        let end = database::queries::admin_sessions::End::SignedOut;
-        database::queries::admin_sessions::end(connection, session.id, end).await?;
-        Ok(true)
-    });
-    Ok(signed_out.await?)
+#[derive(Debug, PartialEq)]
+#[must_use]
+pub enum SignOutOutcome {
+    SignedOut,
+    NoSession,
 }
 
+enum SignOutRead {
+    NoSession,
+    Write,
+}
+
+pub async fn sign_out(
+    database: &database::Database,
+    token: &Token,
+) -> Result<SignOutOutcome, Error> {
+    let digest = token.digest();
+    let read = database.read(async move |connection| {
+        let read = match look_up(connection, &digest).await? {
+            Lookup::NoSession => SignOutRead::NoSession,
+            Lookup::Ends(..) | Lookup::Open(_) => SignOutRead::Write,
+        };
+        Ok(read)
+    });
+    match read.await? {
+        SignOutRead::NoSession => Ok(SignOutOutcome::NoSession),
+        SignOutRead::Write => {
+            let digest = token.digest();
+            let signed_out = database.write(async move |connection| {
+                match look_up(connection, &digest).await? {
+                    Lookup::NoSession => Ok(SignOutOutcome::NoSession),
+                    Lookup::Ends(session_id, timeout) => {
+                        database::queries::admin_sessions::end(
+                            connection,
+                            session_id,
+                            timeout.into(),
+                        )
+                        .await?;
+                        Ok(SignOutOutcome::NoSession)
+                    },
+                    Lookup::Open(open) => {
+                        let end = database::queries::admin_sessions::End::SignedOut;
+                        database::queries::admin_sessions::end(connection, open.id(), end).await?;
+                        Ok(SignOutOutcome::SignedOut)
+                    },
+                }
+            });
+            Ok(signed_out.await?)
+        },
+    }
+}
+
+#[must_use]
 pub enum ChangePasswordOutcome {
     Changed,
     NoSession,
@@ -578,12 +624,13 @@ pub async fn change_password(
     let slot = hasher.slot().map_err(Error::Busy)?;
     let digest = token.digest();
     let found = database.write(async move |connection| {
-        let Some((_, admin)) = authenticated(connection, &digest).await? else {
+        let Some(admin) = authenticated(connection, &digest).await? else {
             return Ok(std::ops::ControlFlow::Break(()));
         };
         let may_sign_in = may_sign_in(connection, &admin).await?;
-        let totp = database::queries::admin_user_totps::find_on(connection, Some(admin.id)).await?;
-        let found = Found { hash: admin.password.hash, may_sign_in };
+        let totp =
+            database::queries::admin_user_totps::find_on(connection, Some(admin.id())).await?;
+        let found = Found { hash: admin.into_password().hash, may_sign_in };
         Ok(std::ops::ControlFlow::Continue((found, totp)))
     });
     let std::ops::ControlFlow::Continue((found, totp)) = found.await? else {
@@ -637,14 +684,14 @@ async fn record_change(
     client_address: database::queries::admin_user_auth_attempts::ClientAddress,
 ) -> Result<ChangePasswordOutcome, database::Error> {
     let Changing { hash_read, change, second } = changing;
-    let Some((_, admin)) = authenticated(connection, digest).await? else {
+    let Some(admin) = authenticated(connection, digest).await? else {
         return Ok(ChangePasswordOutcome::NoSession);
     };
-    if admin.password.hash != *hash_read {
+    if admin.password().hash != *hash_read {
         return Ok(ChangePasswordOutcome::ChangedMeanwhile);
     }
     let gate = gate(connection, &admin).await?;
-    let totp = database::queries::admin_user_totps::find_on(connection, Some(admin.id)).await?;
+    let totp = database::queries::admin_user_totps::find_on(connection, Some(admin.id())).await?;
     let (password, chosen) = match change {
         Change::To(hash) => {
             (database::queries::admin_user_auth_attempts::PasswordCheck::Matches, Some(hash))
@@ -662,7 +709,7 @@ async fn record_change(
     );
     let attempt_id = database::queries::admin_user_auth_attempts::record(
         connection,
-        admin.id,
+        admin.id(),
         attempt,
         client_address,
     )
@@ -682,11 +729,12 @@ async fn record_change(
     };
     if let Some((hash, passed)) = chosen {
         crate::features::admin_totp::spend(connection, passed, attempt_id).await?;
-        database::queries::admin_user_passwords::choose(connection, admin.id, hash).await?;
+        database::queries::admin_user_passwords::choose(connection, admin.id(), hash).await?;
     }
     Ok(answer)
 }
 
+#[must_use]
 pub enum DeactivateOutcome {
     Deactivated,
     NotFound,
@@ -810,10 +858,21 @@ pub(crate) mod tests {
         pub(crate) async fn authenticated(
             &self,
             token: &crate::features::admin_sessions::Token,
-        ) -> Option<crate::features::admin_sessions::Authenticated> {
+        ) -> crate::features::admin_sessions::AuthenticateOutcome {
             let authenticated =
                 crate::features::admin_sessions::authenticate(&self.database, token);
             authenticated.await.unwrap()
+        }
+
+        pub(crate) async fn has_session(
+            &self,
+            token: &crate::features::admin_sessions::Token,
+        ) -> bool {
+            matches!(
+                self.authenticated(token).await,
+                crate::features::admin_sessions::AuthenticateOutcome::Full(_)
+                    | crate::features::admin_sessions::AuthenticateOutcome::MustChangePassword
+            )
         }
 
         async fn change(
@@ -924,7 +983,8 @@ pub(crate) mod tests {
         let host =
             database::queries::admin_users::Host::try_from("scaffold-7d9f8b6c4-x2k8q".to_owned())
                 .unwrap();
-        crate::features::admins::create(&database, prepared, &host).await.unwrap();
+        let created = crate::features::admins::create(&database, prepared, &host).await.unwrap();
+        assert!(matches!(created, crate::features::admins::CreateOutcome::Created(_)));
         Setup { test_database, database, client, clock, hasher, password }
     }
 
@@ -949,10 +1009,10 @@ pub(crate) mod tests {
         assert!(!stored.windows(32).any(|window| window == raw.0.as_slice()));
         let digest = <sha2::Sha256 as sha2::Digest>::digest(raw.0.as_slice());
         assert_eq!(stored, digest.as_slice());
-        let authenticated = setup.authenticated(&signed_in.token).await.unwrap();
+        let authenticated = setup.authenticated(&signed_in.token).await;
         assert!(matches!(
             authenticated,
-            crate::features::admin_sessions::Authenticated::MustChangePassword
+            crate::features::admin_sessions::AuthenticateOutcome::MustChangePassword
         ));
     }
 
@@ -1038,22 +1098,22 @@ pub(crate) mod tests {
         let idle = setup.signed_in(setup.password.expose()).await.token;
 
         setup.pass(std::time::Duration::from_mins(30) - std::time::Duration::from_micros(1));
-        assert!(setup.authenticated(&idle).await.is_some());
+        assert!(setup.has_session(&idle).await);
         setup.pass(std::time::Duration::from_mins(30) - std::time::Duration::from_micros(1));
-        assert!(setup.authenticated(&idle).await.is_some());
+        assert!(setup.has_session(&idle).await);
         setup.pass(std::time::Duration::from_mins(30));
-        assert!(setup.authenticated(&idle).await.is_none());
+        assert!(!setup.has_session(&idle).await);
         assert_eq!(setup.sessions().await, ["idle"]);
 
         let busy = setup.signed_in(setup.password.expose()).await.token;
         for _ in 0..(8 * 60 / 10 - 1) {
             setup.pass(std::time::Duration::from_mins(10));
-            assert!(setup.authenticated(&busy).await.is_some());
+            assert!(setup.has_session(&busy).await);
         }
         setup.pass(std::time::Duration::from_mins(10) - std::time::Duration::from_micros(1));
-        assert!(setup.authenticated(&busy).await.is_some());
+        assert!(setup.has_session(&busy).await);
         setup.pass(std::time::Duration::from_micros(1));
-        assert!(setup.authenticated(&busy).await.is_none());
+        assert!(!setup.has_session(&busy).await);
         assert_eq!(setup.sessions().await, ["idle", "expired"]);
     }
 
@@ -1065,10 +1125,10 @@ pub(crate) mod tests {
         let after = setup.signed_in(setup.password.expose()).await.token;
 
         assert_eq!(setup.sessions().await, ["replaced", "open"]);
-        assert!(setup.authenticated(&before).await.is_none());
-        assert!(setup.authenticated(&after).await.is_some());
+        assert!(!setup.has_session(&before).await);
+        assert!(setup.has_session(&after).await);
         assert!(setup.refused("not the password").await);
-        assert!(setup.authenticated(&after).await.is_some());
+        assert!(setup.has_session(&after).await);
     }
 
     #[tokio::test]
@@ -1111,15 +1171,15 @@ pub(crate) mod tests {
         let step = database::queries::admin_sessions::LAST_SEEN_STEP;
 
         setup.pass(step.checked_sub(std::time::Duration::from_micros(1)).unwrap());
-        assert!(setup.authenticated(&token).await.is_some());
+        assert!(setup.has_session(&token).await);
         assert_eq!(last_seen(&setup).await, micros(start()));
         setup.pass(std::time::Duration::from_micros(1));
-        assert!(setup.authenticated(&token).await.is_some());
+        assert!(setup.has_session(&token).await);
         assert_eq!(last_seen(&setup).await, micros(start() + step));
 
         setup.pass(database::queries::admin_sessions::IDLE_MAX);
 
-        assert!(setup.authenticated(&token).await.is_none());
+        assert!(!setup.has_session(&token).await);
         assert_eq!(setup.sessions().await, ["idle"]);
     }
 
@@ -1128,11 +1188,31 @@ pub(crate) mod tests {
         let setup = setup().await;
         let token = setup.signed_in(setup.password.expose()).await.token;
 
-        assert!(crate::features::admin_sessions::sign_out(&setup.database, &token).await.unwrap());
+        let out = crate::features::admin_sessions::sign_out(&setup.database, &token);
+        assert_eq!(out.await.unwrap(), crate::features::admin_sessions::SignOutOutcome::SignedOut);
 
-        assert!(setup.authenticated(&token).await.is_none());
-        assert!(!crate::features::admin_sessions::sign_out(&setup.database, &token).await.unwrap());
+        assert!(!setup.has_session(&token).await);
+        let out = crate::features::admin_sessions::sign_out(&setup.database, &token);
+        assert_eq!(out.await.unwrap(), crate::features::admin_sessions::SignOutOutcome::NoSession);
         assert_eq!(setup.sessions().await, ["signed_out"]);
+    }
+
+    #[tokio::test]
+    async fn sign_out_leaves_last_seen_at_untouched_and_ends_a_timed_out_session_for_its_timeout() {
+        let setup = setup().await;
+        let token = setup.signed_in(setup.password.expose()).await.token;
+        setup.pass(database::queries::admin_sessions::LAST_SEEN_STEP * 5);
+
+        let out = crate::features::admin_sessions::sign_out(&setup.database, &token);
+        assert_eq!(out.await.unwrap(), crate::features::admin_sessions::SignOutOutcome::SignedOut);
+        assert_eq!(last_seen(&setup).await, micros(start()));
+        assert_eq!(setup.sessions().await, ["signed_out"]);
+
+        let idle = setup.signed_in(setup.password.expose()).await.token;
+        setup.pass(database::queries::admin_sessions::IDLE_MAX);
+        let out = crate::features::admin_sessions::sign_out(&setup.database, &idle);
+        assert_eq!(out.await.unwrap(), crate::features::admin_sessions::SignOutOutcome::NoSession);
+        assert_eq!(setup.sessions().await, ["signed_out", "idle"]);
     }
 
     #[tokio::test]
@@ -1157,8 +1237,8 @@ pub(crate) mod tests {
 
         assert!(matches!(changed, crate::features::admin_sessions::ChangePasswordOutcome::Changed));
         assert_eq!(setup.row().await.0, 0);
-        let kept = setup.authenticated(&current).await.unwrap();
-        assert!(matches!(kept, crate::features::admin_sessions::Authenticated::Full(_)));
+        let kept = setup.authenticated(&current).await;
+        assert!(matches!(kept, crate::features::admin_sessions::AuthenticateOutcome::Full(_)));
         assert!(setup.refused(setup.password.expose()).await);
         assert!(!setup.signed_in(NEW).await.password_must_change);
         let row = setup.client.query_one(
@@ -1195,8 +1275,8 @@ pub(crate) mod tests {
         assert_eq!(setup.row().await, (5, Some(until), hash));
         assert_eq!(setup.attempts().await.len(), attempts);
         assert!(matches!(
-            setup.authenticated(&token).await.unwrap(),
-            crate::features::admin_sessions::Authenticated::MustChangePassword
+            setup.authenticated(&token).await,
+            crate::features::admin_sessions::AuthenticateOutcome::MustChangePassword
         ));
     }
 
@@ -1245,7 +1325,8 @@ pub(crate) mod tests {
     async fn a_password_change_on_no_session_changes_nothing() {
         let setup = setup().await;
         let token = setup.signed_in(setup.password.expose()).await.token;
-        crate::features::admin_sessions::sign_out(&setup.database, &token).await.unwrap();
+        let out = crate::features::admin_sessions::sign_out(&setup.database, &token);
+        assert_eq!(out.await.unwrap(), crate::features::admin_sessions::SignOutOutcome::SignedOut);
         let hash = setup.row().await.2;
 
         let refused = setup.change(&token, setup.password.expose(), NEW).await;
@@ -1276,7 +1357,7 @@ pub(crate) mod tests {
             crate::features::admin_sessions::DeactivateOutcome::Deactivated
         ));
         assert_eq!(setup.sessions().await, ["deactivated"]);
-        assert!(setup.authenticated(&token).await.is_none());
+        assert!(!setup.has_session(&token).await);
         let other = "SELECT deactivated_at = ended_at FROM admin_users, admin_sessions";
         assert!(setup.client.query_one(other, &[]).await.unwrap().get::<_, bool>(0));
         assert!(setup.refused(setup.password.expose()).await);
@@ -1335,7 +1416,7 @@ pub(crate) mod tests {
             crate::features::admin_sessions::SignInOutcome::SignedIn(signed_in) => {
                 assert_eq!(setup.sessions().await, ["deactivated"]);
                 assert_eq!(last, Some("sign_in succeeded 203.0.113.7"));
-                assert!(setup.authenticated(&signed_in.token).await.is_none());
+                assert!(!setup.has_session(&signed_in.token).await);
             },
             crate::features::admin_sessions::SignInOutcome::Refused => {
                 assert_eq!(setup.sessions().await, [""; 0]);
@@ -1410,12 +1491,25 @@ pub(crate) mod tests {
         let setup = setup().await;
         let token = setup.signed_in(setup.password.expose()).await.token;
 
-        setup.change(&token, "not the password", NEW).await;
-        setup.change(&token, setup.password.expose(), setup.password.expose()).await;
+        assert!(matches!(
+            setup.change(&token, "not the password", NEW).await,
+            crate::features::admin_sessions::ChangePasswordOutcome::WrongPassword
+        ));
+        assert!(matches!(
+            setup.change(&token, setup.password.expose(), setup.password.expose()).await,
+            crate::features::admin_sessions::ChangePasswordOutcome::SamePassword
+        ));
         setup.pass(std::time::Duration::from_secs(1));
-        setup.change(&token, setup.password.expose(), NEW).await;
-        crate::features::admin_sessions::sign_out(&setup.database, &token).await.unwrap();
-        setup.change(&token, NEW, "another new password, as long").await;
+        assert!(matches!(
+            setup.change(&token, setup.password.expose(), NEW).await,
+            crate::features::admin_sessions::ChangePasswordOutcome::Changed
+        ));
+        let out = crate::features::admin_sessions::sign_out(&setup.database, &token);
+        assert_eq!(out.await.unwrap(), crate::features::admin_sessions::SignOutOutcome::SignedOut);
+        assert!(matches!(
+            setup.change(&token, NEW, "another new password, as long").await,
+            crate::features::admin_sessions::ChangePasswordOutcome::NoSession
+        ));
 
         assert_eq!(
             setup.attempts().await,
@@ -1447,7 +1541,9 @@ pub(crate) mod tests {
             panic!("the email is taken");
         };
         let host = database::queries::admin_users::Host::try_from("scaffold-0".to_owned()).unwrap();
-        crate::features::admins::create(&setup.database, prepared, &host).await.unwrap();
+        let created =
+            crate::features::admins::create(&setup.database, prepared, &host).await.unwrap();
+        assert!(matches!(created, crate::features::admins::CreateOutcome::Created(_)));
         let connections = std::num::NonZeroU16::new(4).unwrap();
         let url = setup.test_database.database_url();
         let (database, _close) = database::Database::build(

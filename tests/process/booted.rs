@@ -239,8 +239,8 @@ pub async fn rest(
 pub fn sample_json(text: &str) -> String {
     let values = [
         r#""non_empty_bytea":"AA==""#,
-        r#""positive_smallint":1,"positive_integer":1,"positive_bigint":1"#,
-        r#""non_negative_smallint":0,"non_negative_integer":0,"non_negative_bigint":0"#,
+        r#""positive_smallint":1,"positive_integer":1,"positive_bigint":"1""#,
+        r#""non_negative_smallint":0,"non_negative_integer":0,"non_negative_bigint":"0""#,
         r#""tautology":true,"uuidv7":"0190a1b2-c3d4-7e5f-8a6b-7c8d9e0f1a2b""#,
         &format!(r#""secret":"{SAMPLE_SECRET} of {text}""#),
         &format!(r#""note":"{SAMPLE_NOTE}""#),

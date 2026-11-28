@@ -265,7 +265,7 @@ async fn requests_in_flight_at_sigterm_finish_and_the_exit_is_0() {
     assert!(archived.contains(&format!("\"public_id\":\"{by_rest}\"")), "{archived}");
     let archived = archived_by_grpc.await.unwrap().unwrap().into_inner().sample.unwrap();
     assert_eq!(archived.public_id, by_grpc);
-    assert!(archived.archived_at.is_some());
+    assert!(matches!(archived.archival, Some(crate::proto::sample::Archival::Archived(_))));
     booted.ended(signalled).await.well();
 }
 

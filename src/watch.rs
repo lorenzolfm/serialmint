@@ -165,6 +165,7 @@ pub enum Refused {
     Stopping,
 }
 
+#[must_use]
 pub enum Opened<W: Watch> {
     Watching { first: W::Value, watcher: Watcher<W> },
     NotFound,

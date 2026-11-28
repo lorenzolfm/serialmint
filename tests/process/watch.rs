@@ -23,7 +23,8 @@ async fn watch(
         .unwrap();
     let mut watch = watch.into_inner();
     let first = tokio::time::timeout(crate::WAIT_MAX, watch.message()).await.unwrap().unwrap();
-    assert_eq!(first, Some(crate::proto::WatchSampleResponse { archived_at: None }));
+    let active = Some(crate::proto::watch_sample_response::Archival::Active(()));
+    assert_eq!(first, Some(crate::proto::WatchSampleResponse { archival: active }));
     watch
 }
 
@@ -32,7 +33,8 @@ async fn archived_then_ended(
     at: prost_types::Timestamp,
 ) {
     let last = tokio::time::timeout(crate::WAIT_MAX, watch.message()).await.unwrap().unwrap();
-    assert_eq!(last, Some(crate::proto::WatchSampleResponse { archived_at: Some(at) }));
+    let archived = Some(crate::proto::watch_sample_response::Archival::Archived(at));
+    assert_eq!(last, Some(crate::proto::WatchSampleResponse { archival: archived }));
     assert_eq!(
         tokio::time::timeout(crate::WAIT_MAX, watch.message()).await.unwrap().unwrap(),
         None
@@ -59,7 +61,11 @@ async fn a_change_through_either_pod_reaches_the_watches_on_both() {
                 .archive_sample(request)
                 .await
                 .unwrap();
-        let at = archived.into_inner().sample.unwrap().archived_at.unwrap();
+        let Some(crate::proto::sample::Archival::Archived(at)) =
+            archived.into_inner().sample.unwrap().archival
+        else {
+            panic!("not archived");
+        };
         archived_then_ended(&mut on_first, at).await;
         archived_then_ended(&mut on_second, at).await;
         assert!(

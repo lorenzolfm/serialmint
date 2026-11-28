@@ -558,13 +558,15 @@ impl crate::proto::admin::admin_service_server::AdminService for Logged {
     ) -> Result<tonic::Response<crate::proto::admin::SignOutResponse>, tonic::Status> {
         self.with_session(request, |admin, token, _| async move {
             let AdminState { database, .. } = &admin.0;
-            let signed_out = scaffold::features::admin_sessions::sign_out(database, &token)
+            let outcome = scaffold::features::admin_sessions::sign_out(database, &token)
                 .await
                 .map_err(|error| session_status(&error))?;
-            if !signed_out {
-                return Err(no_session());
+            match outcome {
+                scaffold::features::admin_sessions::SignOutOutcome::SignedOut => {
+                    Ok(tonic::Response::new(crate::proto::admin::SignOutResponse {}))
+                },
+                scaffold::features::admin_sessions::SignOutOutcome::NoSession => Err(no_session()),
             }
-            Ok(tonic::Response::new(crate::proto::admin::SignOutResponse {}))
         })
         .await
     }
@@ -628,13 +630,16 @@ impl crate::proto::admin::admin_service_server::AdminService for Logged {
     ) -> Result<tonic::Response<crate::proto::admin::WhoAmIResponse>, tonic::Status> {
         self.with_session(request, |admin, token, _| async move {
             let AdminState { database, .. } = &admin.0;
-            let authenticated = scaffold::features::admin_sessions::authenticate(database, &token)
+            let outcome = scaffold::features::admin_sessions::authenticate(database, &token)
                 .await
                 .map_err(|error| session_status(&error))?;
-            let session = match authenticated.ok_or_else(no_session)? {
-                scaffold::features::admin_sessions::Authenticated::Full(session) => session,
-                scaffold::features::admin_sessions::Authenticated::MustChangePassword => {
+            let session = match outcome {
+                scaffold::features::admin_sessions::AuthenticateOutcome::Full(session) => session,
+                scaffold::features::admin_sessions::AuthenticateOutcome::MustChangePassword => {
                     return Err(tonic::Status::permission_denied(MUST_CHANGE));
+                },
+                scaffold::features::admin_sessions::AuthenticateOutcome::NoSession => {
+                    return Err(no_session());
                 },
             };
             Ok(tonic::Response::new(crate::proto::admin::WhoAmIResponse {
@@ -1461,7 +1466,8 @@ mod tests {
         let host =
             database::queries::admin_users::Host::try_from("scaffold-7d9f8b6c4-x2k8q".to_owned())
                 .unwrap();
-        scaffold::features::admins::create(&database, prepared, &host).await.unwrap();
+        let created = scaffold::features::admins::create(&database, prepared, &host).await.unwrap();
+        assert!(matches!(created, scaffold::features::admins::CreateOutcome::Created(_)));
         password
     }
 
@@ -2828,9 +2834,10 @@ mod tests {
     }
 
     #[test]
-    fn the_oneofs_of_a_response_are_a_permission_s_granter_and_its_expiry_and_a_cron_s_switch() {
+    fn the_oneofs_of_a_response_are_a_permission_s_a_cron_s_and_a_sample_s_archival() {
         let (_, answered) = oneofs_of_each_method(crate::proto::admin::FILE_DESCRIPTOR_SET);
         let (_, public) = oneofs_of_each_method(crate::proto::FILE_DESCRIPTOR_SET);
+        let sample = |method: &str| format!("/scaffold.v1.SamplesService/{method}");
 
         assert_eq!(
             answered,
@@ -2840,7 +2847,16 @@ mod tests {
                 (path("ListCrons"), "crons.switch".to_owned()),
             ]
         );
-        assert_eq!(public, []);
+        assert_eq!(
+            public,
+            [
+                (sample("CreateSample"), "sample.archival".to_owned()),
+                (sample("GetSample"), "sample.archival".to_owned()),
+                (sample("ListSamples"), "samples.archival".to_owned()),
+                (sample("ArchiveSample"), "sample.archival".to_owned()),
+                (sample("WatchSample"), "archival".to_owned()),
+            ]
+        );
     }
 
     #[tokio::test]

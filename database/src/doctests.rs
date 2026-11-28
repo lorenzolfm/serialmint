@@ -24,6 +24,7 @@ macro_rules! doctests {
 }
 
 doctests! {
+    active_admin_built_by_hand: fails E0451,
     admin_created_with_a_password_hash: runs,
     admin_created_with_a_str_for_its_password_hash: fails E0308,
     address_column_compared_with_text: fails E0277,
@@ -72,6 +73,7 @@ doctests! {
     positive_integer_column_compared_with_an_integer: fails E0277,
     positive_smallint_built_by_hand: fails E0423,
     positive_smallint_column_compared_with_an_integer: fails E0277,
+    recorded_sign_in_used_twice: fails E0382,
     regular_column_read_as_sensitive: fails E0277,
     regular_column_set_to_sensitive: fails E0277,
     regular_column_written_and_read_as_regular: runs,

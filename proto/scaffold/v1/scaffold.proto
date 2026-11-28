@@ -1,6 +1,7 @@
 syntax = "proto3";
 package scaffold.v1;
 
+import "google/protobuf/empty.proto";
 import "google/protobuf/timestamp.proto";
 
 service ScaffoldService {
@@ -53,9 +54,14 @@ message Sample {
   bool tautology = 10;
   string uuidv7 = 11;
   google.protobuf.Timestamp created_at = 12;
-  google.protobuf.Timestamp archived_at = 13;
+  reserved 13;
+  reserved "archived_at";
   string secret = 14;
   optional string note = 15;
+  oneof archival {
+    google.protobuf.Empty active = 16;
+    google.protobuf.Timestamp archived = 17;
+  }
 }
 
 message GetSampleRequest {
@@ -89,5 +95,10 @@ message WatchSampleRequest {
 }
 
 message WatchSampleResponse {
-  google.protobuf.Timestamp archived_at = 1;
+  reserved 1;
+  reserved "archived_at";
+  oneof archival {
+    google.protobuf.Empty active = 2;
+    google.protobuf.Timestamp archived = 3;
+  }
 }

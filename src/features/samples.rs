@@ -58,6 +58,12 @@ impl<Archival> Sample<Archival> {
         stored: database::queries::samples::Sample,
         archived_at: Archival,
     ) -> Result<Self, Error> {
+        if !stored.public_id.holds_millisecond_of(stored.created_at) {
+            return Err(Error::PublicIdNotCreatedAt);
+        }
+        if stored.archived_at.is_some_and(|archived| archived < stored.created_at) {
+            return Err(Error::ArchivedBeforeCreated);
+        }
         let (secret, note): (String, Option<String>) =
             cipher.open(&(&stored.secret, &stored.note)).map_err(Error::Open)?;
         let secret = database::types::NonEmptyText::try_from(secret).map_err(Error::NotText)?;
@@ -82,6 +88,8 @@ pub enum Error {
     Open(seal::OpenError),
     NotText(database::types::NonEmptyTextError),
     TagNotSecret,
+    PublicIdNotCreatedAt,
+    ArchivedBeforeCreated,
 }
 
 impl From<database::Error> for Error {
@@ -106,6 +114,12 @@ impl std::fmt::Display for Error {
             Self::TagNotSecret => {
                 formatter.write_str("a sample's secret_blind_index isn't the tag of its secret")
             },
+            Self::PublicIdNotCreatedAt => {
+                formatter.write_str("a sample's public_id isn't of its created_at's millisecond")
+            },
+            Self::ArchivedBeforeCreated => {
+                formatter.write_str("a sample's archived_at is before its created_at")
+            },
         }
     }
 }
@@ -113,6 +127,7 @@ impl std::fmt::Display for Error {
 impl std::error::Error for Error {}
 
 #[derive(Debug, PartialEq)]
+#[must_use]
 pub enum CreateOutcome<S = Sample<()>> {
     Created(S),
     SecretTaken,
@@ -158,18 +173,30 @@ pub async fn create(
     }
 }
 
+#[derive(Debug, PartialEq)]
+#[must_use]
+pub enum FindOutcome {
+    Found(Sample),
+    NotFound,
+}
+
 pub async fn get(
     database: &database::Database,
     cipher: &impl seal::Open,
     indexes: &blind_index::Indexes,
     public_id: database::types::Uuidv7,
-) -> Result<Option<Sample>, Error> {
+) -> Result<FindOutcome, Error> {
     let stored = database
         .read(async move |connection| {
             database::queries::samples::find_by_public_id(connection, public_id).await
         })
         .await?;
-    stored.map(|stored| Sample::read(cipher, indexes, stored)).transpose()
+    let Some(stored) = stored else {
+        return Ok(FindOutcome::NotFound);
+    };
+    let sample = Sample::read(cipher, indexes, stored)?;
+    assert_eq!(sample.public_id, public_id);
+    Ok(FindOutcome::Found(sample))
 }
 
 pub async fn find_by_secret(
@@ -177,14 +204,22 @@ pub async fn find_by_secret(
     cipher: &impl seal::Open,
     indexes: &blind_index::Indexes,
     secret: &database::types::NonEmptyText,
-) -> Result<Option<Sample>, Error> {
+) -> Result<FindOutcome, Error> {
     let tag = database::queries::samples::SecretBlindIndex::generate(indexes, secret);
+    let expected_tag = database::types::BlindIndex::from(&tag);
     let stored = database
         .read(async move |connection| {
             database::queries::samples::find_by_secret_blind_index(connection, &tag).await
         })
         .await?;
-    stored.map(|stored| Sample::read(cipher, indexes, stored)).transpose()
+    let Some(stored) = stored else {
+        return Ok(FindOutcome::NotFound);
+    };
+    assert!(
+        stored.secret_blind_index == expected_tag,
+        "a found sample has the secret's blind index"
+    );
+    Sample::read(cipher, indexes, stored).map(FindOutcome::Found)
 }
 
 #[derive(Debug, PartialEq)]
@@ -243,6 +278,7 @@ pub async fn list(
 }
 
 #[derive(Debug, PartialEq)]
+#[must_use]
 pub enum ArchiveOutcome<S = Sample<time::OffsetDateTime>> {
     Archived(S),
     NotFound,
@@ -464,7 +500,7 @@ mod tests {
     async fn find_by_secret(
         database: &database::Database,
         secret: &str,
-    ) -> Result<Option<crate::features::samples::Sample>, crate::features::samples::Error> {
+    ) -> Result<crate::features::samples::FindOutcome, crate::features::samples::Error> {
         let (cipher, indexes) = (seal::testing::cipher(), blind_index::testing::indexes());
         crate::features::samples::find_by_secret(
             database,
@@ -478,7 +514,7 @@ mod tests {
     async fn get(
         database: &database::Database,
         public_id: database::types::Uuidv7,
-    ) -> Result<Option<crate::features::samples::Sample>, crate::features::samples::Error> {
+    ) -> Result<crate::features::samples::FindOutcome, crate::features::samples::Error> {
         let (cipher, indexes) = (seal::testing::cipher(), blind_index::testing::indexes());
         crate::features::samples::get(database, &cipher, &indexes, public_id).await
     }
@@ -558,7 +594,10 @@ mod tests {
         let milliseconds =
             i64::try_from(seconds).unwrap() * 1_000 + i64::from(nanoseconds / 1_000_000);
         assert_eq!(milliseconds, START_MICROSECONDS / 1_000);
-        assert_eq!(get(&database, created.public_id).await.unwrap(), Some(created));
+        assert_eq!(
+            get(&database, created.public_id).await.unwrap(),
+            crate::features::samples::FindOutcome::Found(created)
+        );
     }
 
     #[tokio::test]
@@ -568,12 +607,18 @@ mod tests {
         let none = uuid::Uuid::from_u128(0x0190_0000_0000_7000_8000_0000_0000_0001);
         let none = database::types::Uuidv7::try_from(none).unwrap();
 
-        assert_eq!(get(&database, none).await.unwrap(), None);
+        assert_eq!(
+            get(&database, none).await.unwrap(),
+            crate::features::samples::FindOutcome::NotFound
+        );
         assert_eq!(
             archive(&database, none).await.unwrap(),
             crate::features::samples::ArchiveOutcome::NotFound
         );
-        assert_eq!(get(&database, other.public_id).await.unwrap(), Some(other));
+        assert_eq!(
+            get(&database, other.public_id).await.unwrap(),
+            crate::features::samples::FindOutcome::Found(other)
+        );
         let (client, connection) =
             tokio_postgres::connect(test_database.url(), tokio_postgres::NoTls).await.unwrap();
         tokio::spawn(connection);
@@ -606,7 +651,10 @@ mod tests {
             crate::features::samples::ArchiveOutcome::AlreadyArchived
         );
         assert_eq!(written().await, written_by_archive);
-        assert_eq!(get(&database, created.public_id).await.unwrap(), Some(expected));
+        assert_eq!(
+            get(&database, created.public_id).await.unwrap(),
+            crate::features::samples::FindOutcome::Found(expected)
+        );
     }
 
     #[tokio::test]
@@ -631,7 +679,10 @@ mod tests {
             panic!("{outcomes:?}");
         };
         let archived = crate::features::samples::Sample::from(archived.clone());
-        assert_eq!(get(&database, created.public_id).await.unwrap(), Some(archived));
+        assert_eq!(
+            get(&database, created.public_id).await.unwrap(),
+            crate::features::samples::FindOutcome::Found(archived)
+        );
     }
 
     #[test]
@@ -705,7 +756,11 @@ mod tests {
         let created =
             created(create_with_secret(&database, sample("a"), "São Paulo, 1").await.unwrap());
         assert_eq!(&*created.secret, "São Paulo, 1");
-        let got = get(&database, created.public_id).await.unwrap().unwrap();
+        let crate::features::samples::FindOutcome::Found(got) =
+            get(&database, created.public_id).await.unwrap()
+        else {
+            panic!("not found");
+        };
         let listed = list(&database, None, crate::features::samples::PageSize::MAX)
             .await
             .unwrap()
@@ -744,18 +799,30 @@ mod tests {
 
         for spelling in ["São Paulo, 1", "SÃO PAULO, 1", "são paulo, 1"] {
             let found = find_by_secret(&database, spelling).await.unwrap();
-            assert_eq!(found.as_ref(), Some(&created), "{spelling}");
+            assert_eq!(
+                found,
+                crate::features::samples::FindOutcome::Found(created.clone()),
+                "{spelling}"
+            );
         }
-        assert_eq!(find_by_secret(&database, "RECIFE").await.unwrap(), Some(other));
+        assert_eq!(
+            find_by_secret(&database, "RECIFE").await.unwrap(),
+            crate::features::samples::FindOutcome::Found(other)
+        );
         for none in ["São Paulo", "Sao Paulo, 1", "Rio"] {
-            assert_eq!(find_by_secret(&database, none).await.unwrap(), None, "{none}");
+            assert_eq!(
+                find_by_secret(&database, none).await.unwrap(),
+                crate::features::samples::FindOutcome::NotFound,
+                "{none}"
+            );
         }
         let crate::features::samples::ArchiveOutcome::Archived(archived) =
             archive(&database, created.public_id).await.unwrap()
         else {
             panic!("not archived");
         };
-        assert_eq!(find_by_secret(&database, "são paulo, 1").await.unwrap(), Some(archived.into()));
+        let found = find_by_secret(&database, "são paulo, 1").await.unwrap();
+        assert_eq!(found, crate::features::samples::FindOutcome::Found(archived.into()));
     }
 
     #[tokio::test]
@@ -782,7 +849,8 @@ mod tests {
         let other = create_with_secret(&database, sample("other"), "São Paulo, 2").await.unwrap();
         let other = created(other);
         assert_eq!(&*other.secret, "São Paulo, 2");
-        archive(&database, first.public_id).await.unwrap();
+        let archived = archive(&database, first.public_id).await.unwrap();
+        assert!(matches!(archived, crate::features::samples::ArchiveOutcome::Archived(_)));
         let outcome = create_with_secret(&database, sample("third"), "são paulo, 1").await.unwrap();
         assert_eq!(outcome, crate::features::samples::CreateOutcome::SecretTaken);
     }
@@ -875,10 +943,16 @@ mod tests {
         .await;
         let stored = created(stored.unwrap());
 
-        assert_eq!(find_by_secret(&database, SECRET).await.unwrap(), None);
+        assert_eq!(
+            find_by_secret(&database, SECRET).await.unwrap(),
+            crate::features::samples::FindOutcome::NotFound
+        );
         let ours = create_with_secret(&database, sample("ours"), SECRET).await.unwrap();
         let ours = created(ours);
-        assert_eq!(find_by_secret(&database, SECRET).await.unwrap(), Some(ours));
+        assert_eq!(
+            find_by_secret(&database, SECRET).await.unwrap(),
+            crate::features::samples::FindOutcome::Found(ours)
+        );
         tag_not_secret("get", get(&database, stored.public_id).await);
         tag_not_secret(
             "list",
@@ -953,11 +1027,9 @@ mod tests {
         let unnoted = create(&database, sample("b")).await.unwrap();
         assert_eq!((noted.note.as_deref(), unnoted.note.as_deref()), (Some("São Paulo, 1"), None));
         for sample in [&noted, &unnoted] {
-            assert_eq!(get(&database, sample.public_id).await.unwrap().as_ref(), Some(sample));
-            assert_eq!(
-                find_by_secret(&database, &sample.secret).await.unwrap().as_ref(),
-                Some(sample)
-            );
+            let found = crate::features::samples::FindOutcome::Found(sample.clone());
+            assert_eq!(get(&database, sample.public_id).await.unwrap(), found);
+            assert_eq!(find_by_secret(&database, &sample.secret).await.unwrap(), found);
         }
         let listed = list(&database, None, crate::features::samples::PageSize::MAX)
             .await
@@ -1032,5 +1104,64 @@ mod tests {
             let created: crate::features::samples::Created = serde_json::from_str(payload).unwrap();
             assert_eq!(created, crate::features::samples::Created { public_id }, "{payload}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_sample_whose_times_break_its_rules_fails_each_read() {
+        let (test_database, database) = setup(1).await;
+        let shifted = create(&database, sample("shifted")).await.unwrap();
+        let earlier = create(&database, sample("earlier")).await.unwrap();
+        let at_creation = create(&database, sample("at_creation")).await.unwrap();
+        let (client, connection) =
+            tokio_postgres::connect(test_database.url(), tokio_postgres::NoTls).await.unwrap();
+        tokio::spawn(connection);
+        let archive_at_creation =
+            "UPDATE samples SET archived_at = created_at WHERE non_empty_text = 'at_creation'";
+        client.batch_execute(archive_at_creation).await.unwrap();
+        let expected = crate::features::samples::Sample {
+            archived_at: Some(at_creation.created_at),
+            ..at_creation
+        };
+        assert_eq!(
+            get(&database, expected.public_id).await.unwrap(),
+            crate::features::samples::FindOutcome::Found(expected)
+        );
+        let corrupt = "ALTER TABLE samples
+                         DROP CONSTRAINT samples_public_id_of_created_at,
+                         DROP CONSTRAINT samples_archived_after_created;
+                       UPDATE samples SET created_at = created_at + INTERVAL '1 millisecond'
+                         WHERE non_empty_text = 'shifted';
+                       UPDATE samples SET archived_at = created_at - INTERVAL '1 microsecond'
+                         WHERE non_empty_text = 'earlier'";
+        client.batch_execute(corrupt).await.unwrap();
+
+        assert!(matches!(
+            get(&database, shifted.public_id).await,
+            Err(crate::features::samples::Error::PublicIdNotCreatedAt)
+        ));
+        assert!(matches!(
+            find_by_secret(&database, &shifted.secret).await,
+            Err(crate::features::samples::Error::PublicIdNotCreatedAt)
+        ));
+        assert!(matches!(
+            get(&database, earlier.public_id).await,
+            Err(crate::features::samples::Error::ArchivedBeforeCreated)
+        ));
+        assert!(matches!(
+            find_by_secret(&database, &earlier.secret).await,
+            Err(crate::features::samples::Error::ArchivedBeforeCreated)
+        ));
+        assert!(matches!(
+            list(&database, None, crate::features::samples::PageSize::MAX).await,
+            Err(crate::features::samples::Error::PublicIdNotCreatedAt)
+        ));
+        assert_eq!(
+            crate::features::samples::Error::PublicIdNotCreatedAt.to_string(),
+            "a sample's public_id isn't of its created_at's millisecond"
+        );
+        assert_eq!(
+            crate::features::samples::Error::ArchivedBeforeCreated.to_string(),
+            "a sample's archived_at is before its created_at"
+        );
     }
 }

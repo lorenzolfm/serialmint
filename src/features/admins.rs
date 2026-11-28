@@ -115,11 +115,13 @@ impl Prepared {
     }
 }
 
+#[must_use]
 pub enum PrepareOutcome {
     Prepared(Prepared),
     EmailTaken,
 }
 
+#[must_use]
 pub enum CreateOutcome {
     Created(Created),
     EmailTaken,

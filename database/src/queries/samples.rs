@@ -105,8 +105,16 @@ pub async fn find_by_secret_blind_index(
 ) -> Result<Option<Sample>, crate::Error> {
     let secret_blind_index = crate::types::BlindIndex::from(secret_blind_index);
     let find = crate::schema::samples::table
-        .filter(crate::schema::samples::secret_blind_index.eq(secret_blind_index));
-    find.select(Sample::as_select()).load_at_most_one(connection).await
+        .filter(crate::schema::samples::secret_blind_index.eq(&secret_blind_index));
+    let found: Option<Sample> =
+        find.select(Sample::as_select()).load_at_most_one(connection).await?;
+    if let Some(sample) = &found {
+        assert!(
+            sample.secret_blind_index == secret_blind_index,
+            "a found sample has the secret's blind index"
+        );
+    }
+    Ok(found)
 }
 
 pub async fn exists_by_secret_blind_index(

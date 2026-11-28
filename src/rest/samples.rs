@@ -34,10 +34,10 @@ struct CreateBody {
     non_empty_bytea: Base64,
     positive_smallint: i32,
     positive_integer: i32,
-    positive_bigint: i64,
+    positive_bigint: Bigint,
     non_negative_smallint: i32,
     non_negative_integer: i32,
-    non_negative_bigint: i64,
+    non_negative_bigint: Bigint,
     tautology: bool,
     uuidv7: String,
     secret: String,
@@ -54,6 +54,24 @@ impl crate::parse::FromWire<Base64> for database::types::NonEmptyBytea {
             .decode(wire.0)
             .map_err(|_| "is not base64".to_owned())?;
         Self::from_wire(bytes)
+    }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(transparent)]
+struct Bigint(String);
+
+impl crate::parse::FromWire<Bigint> for database::types::PositiveBigint {
+    fn from_wire(wire: Bigint) -> Result<Self, String> {
+        let value = wire.0.parse::<i64>().map_err(|_| "is not a bigint".to_owned())?;
+        Self::from_wire(value)
+    }
+}
+
+impl crate::parse::FromWire<Bigint> for database::types::NonNegativeBigint {
+    fn from_wire(wire: Bigint) -> Result<Self, String> {
+        let value = wire.0.parse::<i64>().map_err(|_| "is not a bigint".to_owned())?;
+        Self::from_wire(value)
     }
 }
 
@@ -128,11 +146,13 @@ async fn get_sample(
 
     let (cipher, indexes) = (state.cipher.as_ref(), state.indexes.as_ref());
     match scaffold::features::samples::get(&state.database, cipher, indexes, public_id).await {
-        Ok(Some(sample)) => {
+        Ok(scaffold::features::samples::FindOutcome::Found(sample)) => {
             assert_eq!(sample.public_id, public_id);
             Ok(axum::Json(sample_body(sample)?))
         },
-        Ok(None) => Err(crate::failure::SampleRefusal::NotFound.into()),
+        Ok(scaffold::features::samples::FindOutcome::NotFound) => {
+            Err(crate::failure::SampleRefusal::NotFound.into())
+        },
         Err(error) => Err(failure_refusal(&error)),
     }
 }
@@ -195,10 +215,10 @@ struct SampleBody {
     non_empty_bytea: String,
     positive_smallint: i16,
     positive_integer: i32,
-    positive_bigint: i64,
+    positive_bigint: String,
     non_negative_smallint: i16,
     non_negative_integer: i32,
-    non_negative_bigint: i64,
+    non_negative_bigint: String,
     tautology: bool,
     uuidv7: String,
     created_at: String,
@@ -265,10 +285,10 @@ fn sample_body(
             .encode(non_empty_bytea.into_vec()),
         positive_smallint: *positive_smallint,
         positive_integer: *positive_integer,
-        positive_bigint: *positive_bigint,
+        positive_bigint: positive_bigint.to_string(),
         non_negative_smallint: *non_negative_smallint,
         non_negative_integer: *non_negative_integer,
-        non_negative_bigint: *non_negative_bigint,
+        non_negative_bigint: non_negative_bigint.to_string(),
         tautology: *tautology,
         uuidv7: uuid_text(uuidv7),
         created_at: timestamp(created_at)?,
@@ -296,10 +316,10 @@ mod tests {
             "non_empty_bytea": "AA==",
             "positive_smallint": 32767,
             "positive_integer": i32::MAX,
-            "positive_bigint": 1,
+            "positive_bigint": "1",
             "non_negative_smallint": 0,
             "non_negative_integer": 0,
-            "non_negative_bigint": i64::MAX,
+            "non_negative_bigint": i64::MAX.to_string(),
             "tautology": true,
             "uuidv7": V7,
             "secret": SECRET,
@@ -378,10 +398,10 @@ mod tests {
                 'non_empty_bytea', encode(non_empty_bytea::bytea, 'base64'),
                 'positive_smallint', positive_smallint::smallint,
                 'positive_integer', positive_integer::integer,
-                'positive_bigint', positive_bigint::bigint,
+                'positive_bigint', positive_bigint::text,
                 'non_negative_smallint', non_negative_smallint::smallint,
                 'non_negative_integer', non_negative_integer::integer,
-                'non_negative_bigint', non_negative_bigint::bigint,
+                'non_negative_bigint', non_negative_bigint::text,
                 'tautology', tautology::boolean,
                 'uuidv7', uuidv7::text,
                 'created_at', regexp_replace(
@@ -494,10 +514,18 @@ mod tests {
                 with("positive_integer", serde_json::json!(i32::MIN)),
                 "positive_integer is not positive",
             ),
-            (with("positive_bigint", serde_json::json!(0)), "positive_bigint is not positive"),
+            (with("positive_bigint", serde_json::json!("0")), "positive_bigint is not positive"),
             (
-                with("positive_bigint", serde_json::json!(i64::MIN)),
+                with("positive_bigint", serde_json::json!(i64::MIN.to_string())),
                 "positive_bigint is not positive",
+            ),
+            (
+                with("positive_bigint", serde_json::json!("not a bigint")),
+                "positive_bigint is not a bigint",
+            ),
+            (
+                with("positive_bigint", serde_json::json!("9223372036854775808")),
+                "positive_bigint is not a bigint",
             ),
             (
                 with("non_negative_smallint", serde_json::json!(-1)),
@@ -511,7 +539,14 @@ mod tests {
                 with("non_negative_integer", serde_json::json!(-1)),
                 "non_negative_integer is negative",
             ),
-            (with("non_negative_bigint", serde_json::json!(-1)), "non_negative_bigint is negative"),
+            (
+                with("non_negative_bigint", serde_json::json!("-1")),
+                "non_negative_bigint is negative",
+            ),
+            (
+                with("non_negative_bigint", serde_json::json!("not a bigint")),
+                "non_negative_bigint is not a bigint",
+            ),
             (with("tautology", serde_json::json!(false)), "tautology is not true"),
             (with("secret", serde_json::json!("")), "secret is empty"),
             (with("secret", serde_json::json!("a\0b")), "secret holds a NUL character"),
@@ -571,6 +606,14 @@ mod tests {
             (
                 with("positive_integer", serde_json::json!("1")),
                 "positive_integer: invalid type: string",
+            ),
+            (
+                with("positive_bigint", serde_json::json!(1)),
+                "positive_bigint: invalid type: integer",
+            ),
+            (
+                with("non_negative_bigint", serde_json::json!(0)),
+                "non_negative_bigint: invalid type: integer",
             ),
             (
                 with("positive_integer", serde_json::json!(2_147_483_648_i64)),
@@ -767,15 +810,11 @@ mod tests {
     async fn gives_each_time_in_utc_as_rfc_3339() {
         let served = crate::testing::Served::start().await.unwrap();
         let look = served.look().await.unwrap();
-        let unordered = "ALTER TABLE samples DROP CONSTRAINT samples_archived_after_created";
-        look.batch_execute(unordered).await.unwrap();
         let cases = [
-            ("2026-11-08 10:02:56.123456-03", Some("2026-11-08T13:02:56.123456Z")),
-            ("2026-11-08 13:02:56.1+00", Some("2026-11-08T13:02:56.1Z")),
-            ("2026-11-08 13:02:56.000010+00", Some("2026-11-08T13:02:56.00001Z")),
-            ("2026-11-08 13:02:56+00", Some("2026-11-08T13:02:56Z")),
-            ("0001-12-31 23:59:59+00 BC", Some("0000-12-31T23:59:59Z")),
-            ("0002-12-31 23:59:59+00 BC", None),
+            ("2099-11-08 10:02:56.123456-03", "2099-11-08T13:02:56.123456Z"),
+            ("2099-11-08 13:02:56.1+00", "2099-11-08T13:02:56.1Z"),
+            ("2099-11-08 13:02:56.000010+00", "2099-11-08T13:02:56.00001Z"),
+            ("2099-11-08 13:02:56+00", "2099-11-08T13:02:56Z"),
         ];
 
         for (index, (archived_at, expected)) in cases.into_iter().enumerate() {
@@ -787,17 +826,28 @@ mod tests {
             assert_eq!(updated, 1);
 
             let got = get(&served, &format!("/samples/{public_id}")).await;
-            let expected = expected.map_or_else(
-                || (axum::http::StatusCode::INTERNAL_SERVER_ERROR, message("internal error")),
-                |text| {
-                    (
-                        axum::http::StatusCode::OK,
-                        with_key(&created, "archived_at", serde_json::json!(text)),
-                    )
-                },
+            let expected = (
+                axum::http::StatusCode::OK,
+                with_key(&created, "archived_at", serde_json::json!(expected)),
             );
             assert_eq!((got.status, got.body), expected, "{archived_at}");
         }
+
+        let year_zero = time::Date::from_calendar_date(0, time::Month::December, 31)
+            .unwrap()
+            .with_hms(23, 59, 59)
+            .unwrap()
+            .assume_utc();
+        assert_eq!(
+            crate::rest::samples::timestamp(year_zero).ok(),
+            Some("0000-12-31T23:59:59Z".to_owned())
+        );
+        let before_zero = time::Date::from_calendar_date(-1, time::Month::December, 31)
+            .unwrap()
+            .with_hms(23, 59, 59)
+            .unwrap()
+            .assume_utc();
+        assert!(crate::rest::samples::timestamp(before_zero).is_err());
     }
 
     #[tokio::test]
@@ -896,6 +946,11 @@ mod tests {
                 at.format(&time::format_description::well_known::Rfc3339).unwrap()
             })
         };
+        let archived_at = match sample.archival {
+            Some(crate::proto::sample::Archival::Active(())) => None,
+            Some(crate::proto::sample::Archival::Archived(at)) => Some(at),
+            None => panic!("sample archival unset: {sample:?}"),
+        };
         serde_json::json!({
             "public_id": sample.public_id,
             "non_empty_text": sample.non_empty_text,
@@ -903,14 +958,14 @@ mod tests {
                 base64::engine::general_purpose::STANDARD.encode(&sample.non_empty_bytea),
             "positive_smallint": sample.positive_smallint,
             "positive_integer": sample.positive_integer,
-            "positive_bigint": sample.positive_bigint,
+            "positive_bigint": sample.positive_bigint.to_string(),
             "non_negative_smallint": sample.non_negative_smallint,
             "non_negative_integer": sample.non_negative_integer,
-            "non_negative_bigint": sample.non_negative_bigint,
+            "non_negative_bigint": sample.non_negative_bigint.to_string(),
             "tautology": sample.tautology,
             "uuidv7": sample.uuidv7,
             "created_at": time(sample.created_at),
-            "archived_at": time(sample.archived_at),
+            "archived_at": time(archived_at),
             "secret": sample.secret,
             "note": sample.note,
         })

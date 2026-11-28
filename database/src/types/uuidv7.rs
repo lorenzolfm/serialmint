@@ -32,6 +32,18 @@ impl Uuidv7 {
         assert!(Self::try_from(uuid).is_ok(), "{uuid}");
         Self(uuid)
     }
+
+    #[must_use]
+    pub fn holds_millisecond_of(self, at: time::OffsetDateTime) -> bool {
+        let timestamp = self
+            .0
+            .get_timestamp()
+            .unwrap_or_else(|| unreachable!("{}: a version 7 uuid holds a timestamp", self.0));
+        let (seconds, subsec_nanos) = timestamp.to_unix();
+        let start = i128::from(seconds) * 1_000_000_000 + i128::from(subsec_nanos);
+        let at = at.unix_timestamp_nanos();
+        at >= start && at < start + 1_000_000
+    }
 }
 
 #[derive(Debug, PartialEq)]
@@ -158,5 +170,23 @@ mod tests {
         );
 
         let _ = crate::types::uuidv7::Uuidv7::new(at);
+    }
+
+    #[test]
+    fn holds_millisecond_of_matches_only_times_in_its_millisecond() {
+        let base =
+            time::OffsetDateTime::from_unix_timestamp_nanos(1_762_605_296_123_000_000).unwrap();
+        let id = crate::types::uuidv7::Uuidv7::new(crate::TransactionAt::new(
+            base + time::Duration::microseconds(456),
+        ));
+
+        assert!(id.holds_millisecond_of(base));
+        assert!(id.holds_millisecond_of(base + time::Duration::nanoseconds(999_999)));
+        assert!(!id.holds_millisecond_of(base - time::Duration::nanoseconds(1)));
+        assert!(!id.holds_millisecond_of(base + time::Duration::milliseconds(1)));
+
+        let far = uuid::Uuid::from_u128(0xffff_ffff_ffff_7000_8000_0000_0000_0000);
+        let far = crate::types::uuidv7::Uuidv7::try_from(far).unwrap();
+        assert!(!far.holds_millisecond_of(base));
     }
 }

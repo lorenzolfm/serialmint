@@ -46,7 +46,9 @@ impl SampleFailure<'_> {
             scaffold::features::samples::Error::Seal(_)
             | scaffold::features::samples::Error::Open(_)
             | scaffold::features::samples::Error::NotText(_)
-            | scaffold::features::samples::Error::TagNotSecret => SampleFailure::Internal,
+            | scaffold::features::samples::Error::TagNotSecret
+            | scaffold::features::samples::Error::PublicIdNotCreatedAt
+            | scaffold::features::samples::Error::ArchivedBeforeCreated => SampleFailure::Internal,
         }
     }
 }

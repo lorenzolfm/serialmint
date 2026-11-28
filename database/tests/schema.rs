@@ -1462,3 +1462,139 @@ async fn an_admin_is_deleted_with_its_password_only_while_no_attempt_is_its_own(
     let left = client.query_one(left, &[]).await.unwrap();
     assert_eq!(left.get::<_, i64>(0), 0);
 }
+
+#[tokio::test]
+async fn an_open_session_is_of_an_active_admin_and_its_succeeded_sign_in() {
+    let (_test_database, client) = setup().await.unwrap();
+    client.batch_execute(OTHER_ADMIN).await.unwrap();
+    let other_sign_in = "
+        INSERT INTO admin_user_auth_attempts (
+          admin_user_id, kind, method, outcome, client_address, at
+        )
+        SELECT max(id), 'sign_in', 'password', 'succeeded', '203.0.113.7', max(created_at)
+        FROM admin_users;
+        INSERT INTO admin_user_auth_attempts (
+          admin_user_id, kind, method, outcome, client_address, at
+        )
+        SELECT min(id), 'sign_in', 'password', 'wrong_password', '203.0.113.7', min(created_at)
+        FROM admin_users;
+        INSERT INTO admin_user_auth_attempts (
+          admin_user_id, kind, method, outcome, client_address, at
+        )
+        SELECT min(id), 'change_password', 'password', 'succeeded', '203.0.113.7', min(created_at)
+        FROM admin_users;
+        UPDATE admin_users SET deactivated_at = created_at
+        WHERE id = (SELECT max(id) FROM admin_users)";
+    client.batch_execute(other_sign_in).await.unwrap();
+
+    let refusals = [
+        (
+            "an admin deactivated while its session is open",
+            "UPDATE admin_users SET deactivated_at = created_at
+             WHERE id = (SELECT min(id) FROM admin_users)",
+            "admin_sessions_open_of_an_active_admin",
+        ),
+        (
+            "a session opened for a deactivated admin",
+            "INSERT INTO admin_sessions (
+               admin_user_id, token_sha256, created_at, last_seen_at, sign_in_attempt_id
+             )
+             SELECT id, decode(repeat('04', 32), 'hex'), created_at, created_at,
+               (SELECT id FROM admin_user_auth_attempts
+                WHERE admin_user_id = admin_users.id AND kind = 'sign_in' AND outcome = 'succeeded')
+             FROM admin_users WHERE id = (SELECT max(id) FROM admin_users)",
+            "admin_sessions_open_of_an_active_admin",
+        ),
+        (
+            "a session of another admin's succeeded sign-in",
+            "UPDATE admin_sessions SET token_sha256 = NULL, ended_at = last_seen_at,
+               ended_by = 'signed_out';
+             INSERT INTO admin_sessions (
+               admin_user_id, token_sha256, created_at, last_seen_at, sign_in_attempt_id
+             )
+             SELECT min(id), decode(repeat('05', 32), 'hex'), min(created_at), min(created_at),
+               (SELECT id FROM admin_user_auth_attempts
+                WHERE admin_user_id = (SELECT max(id) FROM admin_users)
+                  AND kind = 'sign_in' AND outcome = 'succeeded')
+             FROM admin_users",
+            "admin_sessions_of_its_sign_in",
+        ),
+        (
+            "a session of a failed sign-in",
+            "UPDATE admin_sessions SET token_sha256 = NULL, ended_at = last_seen_at,
+               ended_by = 'signed_out';
+             INSERT INTO admin_sessions (
+               admin_user_id, token_sha256, created_at, last_seen_at, sign_in_attempt_id
+             )
+             SELECT min(id), decode(repeat('06', 32), 'hex'), min(created_at), min(created_at),
+               (SELECT id FROM admin_user_auth_attempts WHERE outcome = 'wrong_password')
+             FROM admin_users",
+            "admin_sessions_of_its_sign_in",
+        ),
+        (
+            "a session of a password change",
+            "UPDATE admin_sessions SET token_sha256 = NULL, ended_at = last_seen_at,
+               ended_by = 'signed_out';
+             INSERT INTO admin_sessions (
+               admin_user_id, token_sha256, created_at, last_seen_at, sign_in_attempt_id
+             )
+             SELECT min(id), decode(repeat('07', 32), 'hex'), min(created_at), min(created_at),
+               (SELECT id FROM admin_user_auth_attempts WHERE kind = 'change_password')
+             FROM admin_users",
+            "admin_sessions_of_its_sign_in",
+        ),
+        (
+            "a session made at another time than its sign-in",
+            "UPDATE admin_sessions SET token_sha256 = NULL, ended_at = last_seen_at,
+               ended_by = 'signed_out';
+             INSERT INTO admin_user_auth_attempts (
+               admin_user_id, kind, method, outcome, client_address, at
+             )
+             SELECT min(id), 'sign_in', 'password', 'succeeded', '203.0.113.7', min(created_at)
+             FROM admin_users;
+             INSERT INTO admin_sessions (
+               admin_user_id, token_sha256, created_at, last_seen_at, sign_in_attempt_id
+             )
+             SELECT min(id), decode(repeat('08', 32), 'hex'),
+               min(created_at) + INTERVAL '1 second', min(created_at) + INTERVAL '1 second',
+               (SELECT max(id) FROM admin_user_auth_attempts)
+             FROM admin_users",
+            "admin_sessions_of_its_sign_in",
+        ),
+    ];
+
+    let mut wrong = Vec::new();
+    for (label, statement, constraint) in refusals {
+        let ran = client.batch_execute(&format!("BEGIN; {statement}; ROLLBACK")).await;
+        let refused = ran.as_ref().err().and_then(|error| error.as_db_error());
+        let refused = refused.map(|error| (error.code(), error.constraint()));
+        let expected = (&tokio_postgres::error::SqlState::FOREIGN_KEY_VIOLATION, Some(constraint));
+        if refused != Some(expected) {
+            wrong.push(format!("{label}: {ran:?}"));
+        }
+        client.batch_execute("ROLLBACK").await.unwrap();
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+
+    let end_and_deactivate = "
+        UPDATE admin_sessions SET token_sha256 = NULL, ended_at = last_seen_at,
+          ended_by = 'deactivated';
+        UPDATE admin_users SET deactivated_at = created_at
+        WHERE id = (SELECT min(id) FROM admin_users)";
+    client.batch_execute(end_and_deactivate).await.unwrap();
+    let reopened = client
+        .batch_execute(
+            "UPDATE admin_sessions SET token_sha256 = decode(repeat('09', 32), 'hex'),
+               ended_at = NULL, ended_by = NULL",
+        )
+        .await
+        .unwrap_err();
+    let reopened = reopened.as_db_error().map(|error| (error.code(), error.constraint()));
+    assert_eq!(
+        reopened,
+        Some((
+            &tokio_postgres::error::SqlState::FOREIGN_KEY_VIOLATION,
+            Some("admin_sessions_open_of_an_active_admin")
+        ))
+    );
+}

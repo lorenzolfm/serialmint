@@ -213,6 +213,7 @@ pub struct Enrolled {
     pub uri: zeroize::Zeroizing<String>,
 }
 
+#[must_use]
 pub enum EnrolOutcome {
     Enrolled(Enrolled),
     NoSession,
@@ -242,12 +243,12 @@ pub async fn enrol(
                 std::ops::ControlFlow::Continue(admin) => admin,
                 std::ops::ControlFlow::Break(refused) => return Ok(Enrolling::Refused(refused)),
             };
-        let on = database::queries::admin_user_totps::find_on(connection, Some(admin.id)).await?;
+        let on = database::queries::admin_user_totps::find_on(connection, Some(admin.id())).await?;
         if on.is_some() {
             return Ok(Enrolling::TotpOn);
         }
-        database::queries::admin_user_totps::enrol(connection, admin.id, &sealed).await?;
-        let email = database::queries::admin_users::email(connection, admin.id).await?;
+        database::queries::admin_user_totps::enrol(connection, admin.id(), &sealed).await?;
+        let email = database::queries::admin_users::email(connection, admin.id()).await?;
         Ok(Enrolling::Made(email))
     });
     let email = match made.await? {
@@ -271,6 +272,7 @@ pub struct Confirmed {
         Box<[zeroize::Zeroizing<String>; database::queries::admin_user_totps::RECOVERY_CODES]>,
 }
 
+#[must_use]
 pub enum ConfirmOutcome {
     Confirmed(Confirmed),
     Unconfirmed(Unconfirmed),
@@ -309,7 +311,7 @@ async fn pending(
     database::Error,
 > {
     let Some(enrolment) =
-        database::queries::admin_user_totps::pending_enrolment(connection, admin.id).await?
+        database::queries::admin_user_totps::pending_enrolment(connection, admin.id()).await?
     else {
         return Ok(std::ops::ControlFlow::Break(Unconfirmed::NoEnrolment));
     };
@@ -349,7 +351,7 @@ pub async fn confirm(
             },
         };
         let may_sign_in = crate::features::admin_sessions::may_sign_in(connection, &admin).await?;
-        let hash = admin.password.hash;
+        let hash = admin.into_password().hash;
         Ok(std::ops::ControlFlow::Continue(ConfirmFound { hash, may_sign_in, enrolment }))
     });
     let found = match read.await? {
@@ -421,7 +423,7 @@ async fn record_confirmation(
             return Ok(std::ops::ControlFlow::Break(confirm_refused(refused)));
         },
     };
-    if admin.password.hash != found.hash {
+    if admin.password().hash != found.hash {
         return Ok(std::ops::ControlFlow::Break(Unconfirmed::ChangedMeanwhile));
     }
     let enrolment = match pending(connection, &admin).await? {
@@ -449,7 +451,7 @@ async fn record_confirmation(
         database::queries::admin_user_auth_attempts::Attempt::confirm_totp(gate, password, matched);
     database::queries::admin_user_auth_attempts::record(
         connection,
-        admin.id,
+        admin.id(),
         attempt,
         client_address,
     )
@@ -457,7 +459,11 @@ async fn record_confirmation(
     match attempt.outcome() {
         database::queries::admin_user_auth_attempts::Confirmation::Succeeded(step) => {
             database::queries::admin_user_totps::confirm(
-                connection, admin.id, &enrolment, step, tags,
+                connection,
+                admin.id(),
+                &enrolment,
+                step,
+                tags,
             )
             .await?;
             Ok(std::ops::ControlFlow::Continue(()))
@@ -472,6 +478,7 @@ async fn record_confirmation(
     }
 }
 
+#[must_use]
 pub enum RemoveOutcome {
     Removed,
     TotpOff,
@@ -1067,7 +1074,7 @@ pub(crate) mod tests {
             )
         ));
         for _ in 0..2 {
-            setup
+            let outcome = setup
                 .sign_in_with(
                     crate::features::admin_sessions::tests::EMAIL,
                     "not the password",
@@ -1075,6 +1082,7 @@ pub(crate) mod tests {
                 )
                 .await
                 .unwrap();
+            assert!(matches!(outcome, crate::features::admin_sessions::SignInOutcome::Refused));
         }
 
         let locked =

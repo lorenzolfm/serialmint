@@ -215,6 +215,7 @@ diesel::table! {
     use diesel::sql_types::*;
     use super::sql_types::Sha256;
     use super::sql_types::AdminSessionEnd;
+    use super::sql_types::Tautology;
 
     admin_sessions (id) {
         id -> Int8,
@@ -225,6 +226,8 @@ diesel::table! {
         ended_at -> Nullable<Timestamptz>,
         ended_by -> Nullable<AdminSessionEnd>,
         sign_in_attempt_id -> Int8,
+        open -> Nullable<Tautology>,
+        sign_in_succeeded -> Tautology,
     }
 }
 
@@ -236,6 +239,7 @@ diesel::table! {
     use super::sql_types::AdminAuthOutcome;
     use super::sql_types::ClientAddress;
     use super::sql_types::WebauthnChallenge;
+    use super::sql_types::Tautology;
 
     admin_user_auth_attempts (id) {
         id -> Int8,
@@ -248,6 +252,7 @@ diesel::table! {
         at -> Timestamptz,
         passkey_challenge -> Nullable<WebauthnChallenge>,
         passkey_id -> Nullable<Int4>,
+        succeeded_sign_in -> Nullable<Tautology>,
     }
 }
 
@@ -353,6 +358,7 @@ diesel::table! {
     use super::sql_types::SealedSensitive;
     use super::sql_types::BlindIndex;
     use super::sql_types::Hostname;
+    use super::sql_types::Tautology;
 
     admin_users (id) {
         id -> Int4,
@@ -362,6 +368,7 @@ diesel::table! {
         email_blind_index -> BlindIndex,
         created_on_host -> Hostname,
         deactivated_at -> Nullable<Timestamptz>,
+        active -> Nullable<Tautology>,
     }
 }
 
@@ -488,8 +495,6 @@ diesel::table! {
 diesel::joinable!(admin_log_answers -> admin_logs (admin_log_id));
 diesel::joinable!(admin_logs -> admin_sessions (admin_session_id));
 diesel::joinable!(admin_passkey_challenges -> admin_users (admin_user_id));
-diesel::joinable!(admin_sessions -> admin_user_auth_attempts (sign_in_attempt_id));
-diesel::joinable!(admin_sessions -> admin_users (admin_user_id));
 diesel::joinable!(admin_user_auth_attempts -> admin_users (admin_user_id));
 diesel::joinable!(admin_user_passkeys -> admin_users (admin_user_id));
 diesel::joinable!(admin_user_passwords -> admin_users (admin_user_id));

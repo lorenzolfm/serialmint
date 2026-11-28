@@ -172,16 +172,18 @@ async fn record(
             return Ok(Opened::Refused);
         },
     };
-    let attempt_id =
-        crate::features::admin_passkeys::record_matched(connection, &recording, used).await?;
-    let opened = crate::features::admin_sessions::open_session(
+    let sign_in = crate::features::admin_passkeys::record_sign_in_matched(
         connection,
-        admin.id,
-        &admin.password,
-        attempt_id,
-        digest,
-    );
-    Ok(Opened::Session { password_must_change: opened.await? })
+        &admin,
+        challenge,
+        client_address,
+        used,
+    )
+    .await?;
+    crate::features::admin_sessions::open_session(connection, sign_in, digest).await?;
+    let password_must_change =
+        crate::features::admin_sessions::password_must_change(admin.password());
+    Ok(Opened::Session { password_must_change })
 }
 
 #[cfg(test)]
@@ -245,12 +247,12 @@ mod tests {
         let signed_in = signed_in_by(&setup, &mut laptop).await.unwrap();
 
         assert!(!signed_in.password_must_change, "the password was chosen");
-        let Some(crate::features::admin_sessions::Authenticated::Full(_)) =
+        let crate::features::admin_sessions::AuthenticateOutcome::Full(_) =
             setup.authenticated(&signed_in.token).await
         else {
             panic!("no full session");
         };
-        assert!(setup.authenticated(&token).await.is_none(), "the earlier session is replaced");
+        assert!(!setup.has_session(&token).await, "the earlier session is replaced");
         assert_eq!(
             crate::features::admin_passkeys::tests::last_attempt(&setup).await,
             "sign_in passkey succeeded"
@@ -609,7 +611,7 @@ mod with_a_passkey {
         assert!(signed_in.password_must_change, "the password is the one issued");
         assert!(matches!(
             setup.authenticated(&signed_in.token).await,
-            Some(crate::features::admin_sessions::Authenticated::MustChangePassword)
+            crate::features::admin_sessions::AuthenticateOutcome::MustChangePassword
         ));
     }
 
