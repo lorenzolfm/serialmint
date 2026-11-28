@@ -425,10 +425,11 @@ impl<W: Watch> Watcher<W> {
 pub async fn run(
     watches: Watches,
     database: database::Database,
+    sessions: database::Sessions,
     stop: stop::Stop,
 ) -> Result<(), stop::Error> {
     let session = Session::Paused { until: tokio::time::Instant::now() };
-    let mut listening = Listening { watches, database, session };
+    let mut listening = Listening { watches, database, sessions, session };
     let mut read_at = tokio::time::Instant::now();
     loop {
         if stop.is_closed() {
@@ -442,7 +443,7 @@ pub async fn run(
         if listening.watches.hubs.iter().any(|hub| hub.has_changed()) {
             if read_at <= tokio::time::Instant::now() {
                 let mut ended = None;
-                let Listening { watches, database, session } = &mut listening;
+                let Listening { watches, database, sessions: _, session } = &mut listening;
                 let read = {
                     let read = async {
                         let mut read = Read::Succeeded;
@@ -525,6 +526,7 @@ pub async fn run(
 struct Listening {
     watches: Watches,
     database: database::Database,
+    sessions: database::Sessions,
     session: Session,
 }
 
@@ -557,7 +559,7 @@ impl Listening {
             () = stop.closed() => return,
             made = tokio::time::timeout(
                 LISTEN_WAIT_MAX,
-                self.database.listen(database::listen::Channel::Watch),
+                self.sessions.listen(database::listen::Channel::Watch),
             ) => made,
         };
         let error = match made {

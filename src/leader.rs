@@ -1,7 +1,9 @@
 const RETRY_AFTER: std::time::Duration = std::time::Duration::from_secs(5);
 
 pub(crate) async fn lead(
-    database: database::Database,
+    samples_database: database::Database,
+    outbox_database: database::Database,
+    sessions: database::Sessions,
     outbox_addresses: Vec<scaffold::outbox::Address>,
     draining: stop::Draining,
     stop: stop::Stop,
@@ -10,7 +12,7 @@ pub(crate) async fn lead(
         let acquired = tokio::select! {
             biased;
             () = draining.begun() => break 'acquire std::ops::ControlFlow::Break(()),
-            acquired = database.acquire(database::lock::Lock::Leader) => acquired,
+            acquired = sessions.acquire(database::lock::Lock::Leader) => acquired,
         };
         match acquired {
             Ok(held) => break 'acquire std::ops::ControlFlow::Continue(held),
@@ -33,13 +35,12 @@ pub(crate) async fn lead(
     tracing::info!("leading");
 
     let mut tasks = stop::Tasks::new();
-    let samples_database = database.clone();
     tasks.spawn("samples gauge", |stop| async move {
         scaffold::features::samples::gauge(samples_database, stop).await;
         Ok(())
     });
     tasks.spawn("outbox gauge", |stop| async move {
-        scaffold::outbox::gauge(database, outbox_addresses, stop).await;
+        scaffold::outbox::gauge(outbox_database, outbox_addresses, stop).await;
         Ok(())
     });
     let cut_short = tokio::select! {

@@ -29,11 +29,10 @@ impl Setup {
         let seconds = std::sync::Arc::new(std::sync::atomic::AtomicI64::new(0));
         let read = std::sync::Arc::clone(&seconds);
         let clock = std::sync::Arc::new(move || at(read.load(std::sync::atomic::Ordering::SeqCst)));
-        let connections = std::num::NonZeroUsize::MIN;
-        let database = database::Database::build_with_clock(
-            test_database.url(),
-            connections,
-            CONNECTION_WAIT_MAX,
+        let connections = std::num::NonZeroU16::MIN;
+        let (database, _close) = database::Database::build_with_clock(
+            test_database.database_url(),
+            database::PoolOptions::new("test", connections, CONNECTION_WAIT_MAX),
             clock,
         );
         let (client, connection) =
@@ -41,7 +40,7 @@ impl Setup {
         tokio::spawn(connection);
         let switcher = database::testing::Switcher::new(test_database.url()).await?;
         switcher.on(&["a-cron", "another-cron", "third", "finished", "open"]).await?;
-        Ok(Self { _test_database: test_database, database: database?, seconds, client })
+        Ok(Self { _test_database: test_database, database, seconds, client })
     }
 
     fn at(&self, seconds: i64) {

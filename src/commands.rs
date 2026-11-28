@@ -41,15 +41,15 @@ pub(crate) async fn admin_create(settings: crate::environment::Settings) -> Resu
     let crate::environment::Settings { database_url, cipher, indexes, .. } = settings;
     let host = kernel_host()?;
     let hasher = password::Hasher::new(std::num::NonZeroU8::MIN);
-    let database = database::Database::build(
-        database_url.expose(),
-        std::num::NonZeroUsize::MIN,
-        crate::CONNECTION_WAIT_MAX,
-    )
-    .map_err(|error| format!("DATABASE_URL: {error}"))?;
+    let (database, close_pool) =
+        database::Database::build(database_url.expose(), crate::databases::COMMAND);
+    let (sessions, close_sessions) = database::Sessions::new(database_url.expose());
+    drop(database_url);
     let mut out = std::io::stdout().lock();
-    let made = create(&database, &hasher, &cipher, &indexes, &email, &host, &mut out).await;
-    database.close();
+    let made =
+        create(&database, &sessions, &hasher, &cipher, &indexes, &email, &host, &mut out).await;
+    close_pool.close();
+    close_sessions.close();
     made
 }
 
@@ -57,25 +57,25 @@ pub(crate) async fn admin_deactivate(settings: crate::environment::Settings) -> 
     let email = read_email(std::io::stdin().lock())
         .map_err(|error| format!("admin deactivate: {error}"))?;
     let crate::environment::Settings { database_url, indexes, .. } = settings;
-    let database = database::Database::build(
-        database_url.expose(),
-        std::num::NonZeroUsize::MIN,
-        crate::CONNECTION_WAIT_MAX,
-    )
-    .map_err(|error| format!("DATABASE_URL: {error}"))?;
+    let (database, close_pool) =
+        database::Database::build(database_url.expose(), crate::databases::COMMAND);
+    let (sessions, close_sessions) = database::Sessions::new(database_url.expose());
+    drop(database_url);
     let mut out = std::io::stdout().lock();
-    let deactivated = deactivate(&database, &indexes, &email, &mut out).await;
-    database.close();
+    let deactivated = deactivate(&database, &sessions, &indexes, &email, &mut out).await;
+    close_pool.close();
+    close_sessions.close();
     deactivated
 }
 
 async fn deactivate(
     database: &database::Database,
+    sessions: &database::Sessions,
     indexes: &blind_index::Indexes,
     email: &scaffold::features::admins::Email,
     out: &mut impl std::io::Write,
 ) -> Result<(), String> {
-    let pending = database.pending_migrations().await.map_err(|error| error.to_string())?;
+    let pending = sessions.pending_migrations().await.map_err(|error| error.to_string())?;
     if !pending.is_empty() {
         return Err(format!(
             "the database has migrations to run, which the service's boot runs: {}",
@@ -105,26 +105,26 @@ pub(crate) async fn admin_remove_passkeys(
         .map_err(|error| format!("admin remove-passkeys: {error}"))?;
     let crate::environment::Settings { database_url, indexes, .. } = settings;
     let host = kernel_host()?;
-    let database = database::Database::build(
-        database_url.expose(),
-        std::num::NonZeroUsize::MIN,
-        crate::CONNECTION_WAIT_MAX,
-    )
-    .map_err(|error| format!("DATABASE_URL: {error}"))?;
+    let (database, close_pool) =
+        database::Database::build(database_url.expose(), crate::databases::COMMAND);
+    let (sessions, close_sessions) = database::Sessions::new(database_url.expose());
+    drop(database_url);
     let mut out = std::io::stdout().lock();
-    let removed = remove_passkeys(&database, &indexes, &email, &host, &mut out).await;
-    database.close();
+    let removed = remove_passkeys(&database, &sessions, &indexes, &email, &host, &mut out).await;
+    close_pool.close();
+    close_sessions.close();
     removed
 }
 
 async fn remove_passkeys(
     database: &database::Database,
+    sessions: &database::Sessions,
     indexes: &blind_index::Indexes,
     email: &scaffold::features::admins::Email,
     host: &database::queries::admin_users::Host,
     out: &mut impl std::io::Write,
 ) -> Result<(), String> {
-    let pending = database.pending_migrations().await.map_err(|error| error.to_string())?;
+    let pending = sessions.pending_migrations().await.map_err(|error| error.to_string())?;
     if !pending.is_empty() {
         return Err(format!(
             "the database has migrations to run, which the service's boot runs: {}",
@@ -183,6 +183,7 @@ fn kernel_host() -> Result<database::queries::admin_users::Host, String> {
 
 async fn create(
     database: &database::Database,
+    sessions: &database::Sessions,
     hasher: &password::Hasher,
     cipher: &seal::Cipher,
     indexes: &blind_index::Indexes,
@@ -190,7 +191,7 @@ async fn create(
     host: &database::queries::admin_users::Host,
     out: &mut impl std::io::Write,
 ) -> Result<(), String> {
-    let pending = database.pending_migrations().await.map_err(|error| error.to_string())?;
+    let pending = sessions.pending_migrations().await.map_err(|error| error.to_string())?;
     if !pending.is_empty() {
         return Err(format!(
             "the database has migrations to run, which the service's boot runs: {}",
@@ -277,24 +278,27 @@ mod tests {
         }
     }
 
-    type Setup = (database::testing::TestDatabase, database::Database, tokio_postgres::Client);
+    type Setup = (
+        database::testing::TestDatabase,
+        database::Database,
+        database::Sessions,
+        tokio_postgres::Client,
+    );
 
     async fn setup() -> Setup {
         let test_database = database::testing::test_database().await;
-        let database = database::Database::build(
-            test_database.url(),
-            std::num::NonZeroUsize::MIN,
-            crate::CONNECTION_WAIT_MAX,
-        )
-        .unwrap();
+        let (database, _close_pool) =
+            database::Database::build(test_database.database_url(), crate::databases::COMMAND);
+        let (sessions, _close_sessions) = database::Sessions::new(test_database.database_url());
         let (client, connection) =
             tokio_postgres::connect(test_database.url(), tokio_postgres::NoTls).await.unwrap();
         tokio::spawn(connection);
-        (test_database, database, client)
+        (test_database, database, sessions, client)
     }
 
     async fn create(
         database: &database::Database,
+        sessions: &database::Sessions,
         out: &mut impl std::io::Write,
     ) -> Result<(), String> {
         let (cipher, indexes) = (seal::testing::cipher(), blind_index::testing::indexes());
@@ -304,7 +308,8 @@ mod tests {
         let host =
             database::queries::admin_users::Host::try_from("scaffold-7d9f8b6c4-x2k8q".to_owned())
                 .unwrap();
-        crate::commands::create(database, &hasher, &cipher, &indexes, &email, &host, out).await
+        crate::commands::create(database, sessions, &hasher, &cipher, &indexes, &email, &host, out)
+            .await
     }
 
     async fn admins(client: &tokio_postgres::Client) -> i64 {
@@ -313,14 +318,14 @@ mod tests {
 
     #[tokio::test]
     async fn admin_create_makes_no_admin_where_its_password_isnt_shown() {
-        let (_test_database, database, client) = setup().await;
+        let (_test_database, database, sessions, client) = setup().await;
 
-        let refused = create(&database, &mut Closed).await.unwrap_err();
+        let refused = create(&database, &sessions, &mut Closed).await.unwrap_err();
 
         assert!(refused.contains("no admin was made, as its password wasn't shown"), "{refused}");
         assert_eq!(admins(&client).await, 0);
         let mut out = Writes(Vec::new());
-        create(&database, &mut out).await.unwrap();
+        create(&database, &sessions, &mut out).await.unwrap();
         let first = String::from_utf8(out.0[0].clone()).unwrap();
         assert!(first.starts_with("password: ") && first.ends_with('\n'), "{first:?}");
         assert_eq!(first.lines().count(), 1, "{first:?}");
@@ -347,8 +352,8 @@ mod tests {
 
     #[tokio::test]
     async fn admin_deactivate_refuses_migrations_to_run_and_says_where_it_wasnt_shown() {
-        let (_test_database, database, client) = setup().await;
-        create(&database, &mut Writes(Vec::new())).await.unwrap();
+        let (_test_database, database, sessions, client) = setup().await;
+        create(&database, &sessions, &mut Writes(Vec::new())).await.unwrap();
         let indexes = blind_index::testing::indexes();
         let email =
             scaffold::features::admins::Email::try_from("admin@example.com".to_owned()).unwrap();
@@ -357,7 +362,8 @@ mod tests {
                       RETURNING version";
         let version: String = client.query_one(latest, &[]).await.unwrap().get(0);
 
-        let refused = crate::commands::deactivate(&database, &indexes, &email, &mut Closed).await;
+        let refused =
+            crate::commands::deactivate(&database, &sessions, &indexes, &email, &mut Closed).await;
 
         let refused = refused.unwrap_err();
         assert!(refused.contains("the database has migrations to run"), "{refused}");
@@ -365,7 +371,8 @@ mod tests {
         assert!(!deactivated(&client).await);
         let restore = "INSERT INTO __diesel_schema_migrations (version) VALUES ($1)";
         client.execute(restore, &[&version]).await.unwrap();
-        let unshown = crate::commands::deactivate(&database, &indexes, &email, &mut Closed).await;
+        let unshown =
+            crate::commands::deactivate(&database, &sessions, &indexes, &email, &mut Closed).await;
         let unshown = unshown.unwrap_err();
         assert!(unshown.starts_with("the admin was deactivated, and it wasn't shown"), "{unshown}");
         assert!(deactivated(&client).await);
@@ -373,8 +380,8 @@ mod tests {
 
     #[tokio::test]
     async fn admin_remove_passkeys_refuses_migrations_to_run_and_says_where_it_wasnt_shown() {
-        let (_test_database, database, client) = setup().await;
-        create(&database, &mut Writes(Vec::new())).await.unwrap();
+        let (_test_database, database, sessions, client) = setup().await;
+        create(&database, &sessions, &mut Writes(Vec::new())).await.unwrap();
         let added = "INSERT INTO admin_user_auth_attempts (
                        admin_user_id, kind, method, outcome, client_address, at
                      ) SELECT id, 'add_passkey', 'password', 'succeeded', '203.0.113.7', now()
@@ -399,8 +406,14 @@ mod tests {
         let version: String = client.query_one(latest, &[]).await.unwrap().get(0);
 
         let mut closed = Closed;
-        let refused =
-            crate::commands::remove_passkeys(&database, &indexes, &email, &host, &mut closed);
+        let refused = crate::commands::remove_passkeys(
+            &database,
+            &sessions,
+            &indexes,
+            &email,
+            &host,
+            &mut closed,
+        );
 
         let refused = refused.await.unwrap_err();
         assert!(refused.contains("the database has migrations to run"), "{refused}");
@@ -408,8 +421,14 @@ mod tests {
         assert_eq!(client.query_one(live, &[]).await.unwrap().get::<_, i64>(0), 1);
         let restore = "INSERT INTO __diesel_schema_migrations (version) VALUES ($1)";
         client.execute(restore, &[&version]).await.unwrap();
-        let unshown =
-            crate::commands::remove_passkeys(&database, &indexes, &email, &host, &mut closed);
+        let unshown = crate::commands::remove_passkeys(
+            &database,
+            &sessions,
+            &indexes,
+            &email,
+            &host,
+            &mut closed,
+        );
         let unshown = unshown.await.unwrap_err();
         assert!(unshown.starts_with("the passkeys were removed, and it wasn't shown"), "{unshown}");
         assert_eq!(client.query_one(live, &[]).await.unwrap().get::<_, i64>(0), 0);

@@ -256,11 +256,15 @@ mod tests {
         const ROUNDS: usize = 100;
         let setup = crate::features::admin_sessions::tests::setup().await;
         let token = setup.signed_in(setup.password.expose()).await.token;
-        let connections = std::num::NonZeroUsize::new(4).unwrap();
-        let url = setup.test_database.url();
+        let connections = std::num::NonZeroU16::new(4).unwrap();
+        let url = setup.test_database.database_url();
         let pod = || {
             let wait = database::WaitTimeout::new(std::time::Duration::from_secs(10)).unwrap();
-            database::Database::build(url, connections, wait).unwrap()
+            let (database, _close) = database::Database::build(
+                url,
+                database::PoolOptions::new("test", connections, wait),
+            );
+            database
         };
         let pods = [pod(), pod()];
         let log_rounds = async |database: &database::Database, token| {

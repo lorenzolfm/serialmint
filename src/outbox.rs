@@ -376,7 +376,12 @@ impl ClaimedPass {
     }
 }
 
-pub async fn run(outbox: Outbox, context: Context, stop: stop::Stop) -> Result<(), stop::Error> {
+pub async fn run(
+    outbox: Outbox,
+    context: Context,
+    sessions: database::Sessions,
+    stop: stop::Stop,
+) -> Result<(), stop::Error> {
     let Some(claiming) = outbox.claiming() else {
         stop.closed().await;
         return Ok(());
@@ -398,7 +403,7 @@ pub async fn run(outbox: Outbox, context: Context, stop: stop::Stop) -> Result<(
                 () = stop.closed() => return Ok(()),
                 made = tokio::time::timeout(
                     WAIT_MAX,
-                    context.database.listen(database::listen::Channel::Outbox),
+                    sessions.listen(database::listen::Channel::Outbox),
                 ) => made,
             };
             match made {
@@ -1092,9 +1097,10 @@ mod tests {
     -> (database::queries::outbox::Claimed, database::queries::outbox::Claimed) {
         let test_database = database::testing::test_database().await;
         let wait = database::WaitTimeout::new(std::time::Duration::from_secs(10)).unwrap();
-        let database =
-            database::Database::build(test_database.url(), std::num::NonZeroUsize::MIN, wait)
-                .unwrap();
+        let (database, _close_pool) = database::Database::build(
+            test_database.database_url(),
+            database::PoolOptions::new("test", std::num::NonZeroU16::MIN, wait),
+        );
         let first = crate::outbox::Outgoing::new(&First).unwrap();
         let third = crate::outbox::Outgoing::new(&Third).unwrap();
         let (outside, in_database) = database
@@ -1300,10 +1306,12 @@ mod tests {
     async fn hearing_takes_each_notification_as_it_comes() {
         let test_database = database::testing::test_database().await;
         let wait = database::WaitTimeout::new(std::time::Duration::from_secs(10)).unwrap();
-        let database =
-            database::Database::build(test_database.url(), std::num::NonZeroUsize::MIN, wait)
-                .unwrap();
-        let mut listener = database.listen(database::listen::Channel::Outbox).await.unwrap();
+        let (database, _close_pool) = database::Database::build(
+            test_database.database_url(),
+            database::PoolOptions::new("test", std::num::NonZeroU16::MIN, wait),
+        );
+        let (sessions, _close_sessions) = database::Sessions::new(test_database.database_url());
+        let mut listener = sessions.listen(database::listen::Channel::Outbox).await.unwrap();
         let outgoing = crate::outbox::Outgoing::new(&First).unwrap();
         for _ in 0..3 {
             database

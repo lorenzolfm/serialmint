@@ -1443,12 +1443,10 @@ mod tests {
         Some(crate::proto::admin::password_proof::SecondFactor::None(()));
 
     async fn admin_of(served: &crate::testing::Served, email: &str) -> String {
-        let database = database::Database::build(
-            served.test_database.url(),
-            std::num::NonZeroUsize::MIN,
-            crate::CONNECTION_WAIT_MAX,
-        )
-        .unwrap();
+        let (database, _close) = database::Database::build(
+            served.test_database.database_url(),
+            crate::databases::COMMAND,
+        );
         let hasher = password::Hasher::new(std::num::NonZeroU8::MIN);
         let (cipher, indexes) = (seal::testing::cipher(), blind_index::testing::indexes());
         let email = scaffold::features::admins::Email::try_from(email.to_owned()).unwrap();

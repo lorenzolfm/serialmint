@@ -112,12 +112,13 @@ fn pod(
 ) -> Result<database::Database, database::BuildError> {
     let read = std::sync::Arc::clone(seconds);
     let clock = std::sync::Arc::new(move || at(read.load(std::sync::atomic::Ordering::SeqCst)));
-    database::Database::build_with_clock(
-        url,
-        std::num::NonZeroUsize::MIN,
-        CONNECTION_WAIT_MAX,
+    let url = url.parse()?;
+    let (database, _close) = database::Database::build_with_clock(
+        &url,
+        database::PoolOptions::new("test", std::num::NonZeroU16::MIN, CONNECTION_WAIT_MAX),
         clock,
-    )
+    );
+    Ok(database)
 }
 
 async fn admin(

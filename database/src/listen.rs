@@ -11,6 +11,22 @@ pub enum Channel {
 }
 
 impl Channel {
+    pub const ALL: [Self; 2] = [Self::Outbox, Self::Watch];
+
+    #[expect(
+        clippy::as_conversions,
+        clippy::cast_possible_truncation,
+        reason = "ALL holds a handful of channels, which fits u16"
+    )]
+    pub const COUNT: u16 = Self::ALL.len() as u16;
+
+    const fn index(self) -> usize {
+        match self {
+            Self::Outbox => 0,
+            Self::Watch => 1,
+        }
+    }
+
     #[must_use]
     pub const fn name(self) -> &'static str {
         match self {
@@ -19,6 +35,14 @@ impl Channel {
         }
     }
 }
+
+const _: () = {
+    #[expect(clippy::as_conversions, reason = "u16::MAX widens to usize, and From isn't const")]
+    const MAX: usize = u16::MAX as usize;
+    assert!(Channel::ALL.len() <= MAX);
+    assert!(matches!(Channel::ALL[Channel::Outbox.index()], Channel::Outbox));
+    assert!(matches!(Channel::ALL[Channel::Watch.index()], Channel::Watch));
+};
 
 pub use crate::lock::Error;
 
@@ -50,7 +74,7 @@ pub(crate) async fn listen(
         Channel::Outbox => "outbox listener",
         Channel::Watch => "watch listener",
     });
-    let mut connection = crate::lock::connect(&config).await?;
+    let mut connection = crate::lock::connect(config).await?;
     let name = channel.name();
     assert!(name.bytes().all(|byte| byte.is_ascii_lowercase()), "{name}");
     connection.batch_execute(&format!("LISTEN {name}")).await.map_err(crate::lock::Error::Query)?;

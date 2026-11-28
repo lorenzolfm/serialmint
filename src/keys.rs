@@ -106,12 +106,10 @@ mod tests {
 
     async fn setup() -> (database::testing::TestDatabase, database::Database) {
         let test_database = database::testing::test_database().await;
-        let database = database::Database::build(
-            test_database.url(),
-            std::num::NonZeroUsize::MIN,
-            CONNECTION_WAIT_MAX,
-        )
-        .unwrap();
+        let (database, _close) = database::Database::build(
+            test_database.database_url(),
+            database::PoolOptions::new("test", std::num::NonZeroU16::MIN, CONNECTION_WAIT_MAX),
+        );
         (test_database, database)
     }
 

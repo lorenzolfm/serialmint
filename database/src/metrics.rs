@@ -13,11 +13,10 @@ pub(crate) struct Recorder {
 impl Recorder {
     pub(crate) fn new(
         pool: diesel_async::pooled_connection::deadpool::Pool<diesel_async::AsyncPgConnection>,
-        pool_name: &str,
+        pool_name: crate::PoolName,
     ) -> Self {
-        assert!(!pool_name.is_empty(), "a pool with no name");
         let pool_name =
-            opentelemetry::KeyValue::new("db.client.connection.pool.name", pool_name.to_owned());
+            opentelemetry::KeyValue::new("db.client.connection.pool.name", pool_name.get());
         Self { made: std::sync::Arc::new(std::sync::OnceLock::new()), pool, pool_name }
     }
 

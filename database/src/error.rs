@@ -1,13 +1,44 @@
 pub type PoolError = diesel_async::pooled_connection::deadpool::PoolError;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PoolOptionsError {
+    InvalidName,
+    TooManyConnections(u16),
+}
+
+impl std::fmt::Display for PoolOptionsError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidName => {
+                formatter.write_str("a pool's name is lowercase words joined by '-'")
+            },
+            Self::TooManyConnections(connections) => write!(
+                formatter,
+                "a pool of {connections} connections, over the {} allowed",
+                crate::CONNECTIONS_MAX,
+            ),
+        }
+    }
+}
+
+impl std::error::Error for PoolOptionsError {}
+
 #[derive(Debug)]
 pub struct BuildError(pub(crate) BuildFailure);
 
 #[derive(Debug)]
 pub(crate) enum BuildFailure {
+    UrlTooLong(usize),
+
     Unreadable(tokio_postgres::Error),
 
+    TooManyHosts(usize),
+
     NoHost,
+
+    EmptyHost,
+
+    MismatchedHostaddrs { hosts: usize, hostaddrs: usize },
 
     RequiresTls(&'static str),
 }
@@ -15,6 +46,11 @@ pub(crate) enum BuildFailure {
 impl std::fmt::Display for BuildError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match &self.0 {
+            BuildFailure::UrlTooLong(bytes) => write!(
+                formatter,
+                "the database URL is {bytes} bytes, over the {} allowed",
+                crate::URL_BYTES_MAX,
+            ),
             BuildFailure::Unreadable(error) => {
                 write!(formatter, "the database URL can't be read: {error}")?;
                 match std::error::Error::source(error) {
@@ -22,8 +58,20 @@ impl std::fmt::Display for BuildError {
                     None => Ok(()),
                 }
             },
+            BuildFailure::TooManyHosts(hosts) => write!(
+                formatter,
+                "the database URL names {hosts} hosts, over the {} allowed",
+                crate::HOSTS_MAX,
+            ),
             BuildFailure::NoHost => formatter
                 .write_str("the database URL names no host, so every connection would fail"),
+            BuildFailure::EmptyHost => {
+                formatter.write_str("the database URL has an empty host in its host list")
+            },
+            BuildFailure::MismatchedHostaddrs { hosts, hostaddrs } => write!(
+                formatter,
+                "the database URL names {hosts} hosts and {hostaddrs} hostaddrs, which must match"
+            ),
             BuildFailure::RequiresTls(setting) => write!(
                 formatter,
                 "the database URL sets {setting}=require, and this client has no TLS, so every \

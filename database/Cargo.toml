@@ -27,6 +27,7 @@ tracing = { workspace = true }
 tracing-opentelemetry = { workspace = true }
 uuid = { workspace = true, features = ["v7"] }
 webauthn = { workspace = true }
+zeroize = { workspace = true }
 
 [dev-dependencies]
 blind_index = { workspace = true, features = ["testing"] }

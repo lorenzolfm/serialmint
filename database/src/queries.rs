@@ -13,7 +13,7 @@ pub mod key_checks;
 pub mod outbox;
 pub mod samples;
 
-const fn is_words(text: &str, size_max: usize) -> bool {
+pub(crate) const fn is_words(text: &str, size_max: usize) -> bool {
     let bytes = text.as_bytes();
     if bytes.is_empty() {
         return false;

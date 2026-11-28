@@ -903,13 +903,11 @@ pub(crate) mod tests {
         let test_database = database::testing::test_database().await;
         let clock = std::sync::Arc::new(std::sync::Mutex::new(start()));
         let read = std::sync::Arc::clone(&clock);
-        let database = database::Database::build_with_clock(
-            test_database.url(),
-            std::num::NonZeroUsize::MIN,
-            CONNECTION_WAIT_MAX,
+        let (database, _close) = database::Database::build_with_clock(
+            test_database.database_url(),
+            database::PoolOptions::new("test", std::num::NonZeroU16::MIN, CONNECTION_WAIT_MAX),
             std::sync::Arc::new(move || *read.lock().unwrap()),
-        )
-        .unwrap();
+        );
         let (client, connection) =
             tokio_postgres::connect(test_database.url(), tokio_postgres::NoTls).await.unwrap();
         tokio::spawn(connection);
@@ -1450,9 +1448,12 @@ pub(crate) mod tests {
         };
         let host = database::queries::admin_users::Host::try_from("scaffold-0".to_owned()).unwrap();
         crate::features::admins::create(&setup.database, prepared, &host).await.unwrap();
-        let connections = std::num::NonZeroUsize::new(4).unwrap();
-        let url = setup.test_database.url();
-        let database = database::Database::build(url, connections, CONNECTION_WAIT_MAX).unwrap();
+        let connections = std::num::NonZeroU16::new(4).unwrap();
+        let url = setup.test_database.database_url();
+        let (database, _close) = database::Database::build(
+            url,
+            database::PoolOptions::new("test", connections, CONNECTION_WAIT_MAX),
+        );
         let attempts = std::sync::atomic::AtomicUsize::new(0);
         let sign_ins = async |email: &str| {
             let tag = database::queries::admin_users::EmailBlindIndex::generate(&indexes, email);

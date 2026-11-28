@@ -615,13 +615,16 @@ mod with_a_passkey {
 
     fn pod(setup: &crate::features::admin_sessions::tests::Setup) -> database::Database {
         let clock = std::sync::Arc::clone(&setup.clock);
-        database::Database::build_with_clock(
-            setup.test_database.url(),
-            std::num::NonZeroUsize::MIN,
-            database::WaitTimeout::new(std::time::Duration::from_secs(10)).unwrap(),
+        let (database, _close) = database::Database::build_with_clock(
+            setup.test_database.database_url(),
+            database::PoolOptions::new(
+                "test",
+                std::num::NonZeroU16::MIN,
+                database::WaitTimeout::new(std::time::Duration::from_secs(10)).unwrap(),
+            ),
             std::sync::Arc::new(move || *clock.lock().unwrap()),
-        )
-        .unwrap()
+        );
+        database
     }
 
     #[tokio::test]

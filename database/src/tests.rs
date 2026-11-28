@@ -52,8 +52,10 @@ async fn read_committed_database() -> (crate::testing::TestDatabase, crate::Data
         .unwrap();
 
     let wait = crate::WaitTimeout::new(std::time::Duration::from_secs(10)).unwrap();
-    let database =
-        crate::Database::build(test_database.url(), std::num::NonZeroUsize::MIN, wait).unwrap();
+    let (database, _close) = crate::Database::build(
+        test_database.database_url(),
+        crate::PoolOptions::new("test", std::num::NonZeroU16::MIN, wait),
+    );
     (test_database, database)
 }
 
@@ -162,19 +164,4 @@ async fn rows_back_read_to_their_end_settle_the_write_and_rows_left_unread_misco
         matches!(written, Err(crate::Error::RowCount { found: crate::Found::PastMax, .. })),
         "{written:?}"
     );
-}
-
-#[test]
-fn a_pool_is_named_by_the_database_the_user_or_the_host() {
-    for (url, name) in [
-        ("postgres://scaffold@db.internal/samples", "samples"),
-        ("postgres://scaffold@db.internal", "scaffold"),
-        ("postgres://@db.internal", "db.internal"),
-        ("postgres://db.internal,replica.internal", "db.internal"),
-        ("host=/run/postgresql", "/run/postgresql"),
-        ("hostaddr=127.0.0.1", "127.0.0.1"),
-    ] {
-        let config = url.parse::<tokio_postgres::Config>().unwrap();
-        assert_eq!(crate::pool_name(&config).as_deref(), Some(name), "{url}");
-    }
 }

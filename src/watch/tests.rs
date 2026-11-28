@@ -115,8 +115,22 @@ async fn setup(count: i32) -> (database::testing::TestDatabase, tokio_postgres::
 }
 
 fn database_on(url: &str) -> database::Database {
-    database::Database::build(url, std::num::NonZeroUsize::new(4).unwrap(), CONNECTION_WAIT_MAX)
-        .unwrap()
+    let url: database::Url = url.parse().unwrap();
+    let (database, _close) = database::Database::build(
+        &url,
+        database::PoolOptions::new(
+            "test",
+            std::num::NonZeroU16::new(4).unwrap(),
+            CONNECTION_WAIT_MAX,
+        ),
+    );
+    database
+}
+
+fn sessions_on(url: &str) -> database::Sessions {
+    let url: database::Url = url.parse().unwrap();
+    let (sessions, _close) = database::Sessions::new(&url);
+    sessions
 }
 
 async fn set(client: &tokio_postgres::Client, id: i32, value: i32) {
@@ -137,13 +151,15 @@ struct Running {
 impl Running {
     async fn start(
         mut watches: crate::watch::Watches,
+        url: &str,
         database: database::Database,
         client: &tokio_postgres::Client,
     ) -> Self {
         let hub = watches.hub::<Counted>();
         let before = listeners(client).await;
+        let sessions = sessions_on(url);
         let (stop, guard) = stop::new();
-        let task = tokio::spawn(crate::watch::run(watches, database, stop));
+        let task = tokio::spawn(crate::watch::run(watches, database, sessions, stop));
         until_listening(client, before + 1).await;
         Self { hub, guard, task }
     }
@@ -203,6 +219,7 @@ async fn a_watcher_gets_the_current_value_as_it_opens_and_each_committed_change_
     set(&client, 1, 7).await;
     let running = Running::start(
         crate::watch::Watches::bounded(STREAMS, crate::watch::IDLE_MAX),
+        test_database.url(),
         database.clone(),
         &client,
     )
@@ -231,6 +248,7 @@ async fn a_change_that_rolls_back_never_reaches_a_watcher() {
     let database = database_on(test_database.url());
     let running = Running::start(
         crate::watch::Watches::bounded(STREAMS, crate::watch::IDLE_MAX),
+        test_database.url(),
         database.clone(),
         &client,
     )
@@ -259,6 +277,7 @@ async fn a_change_that_commits_while_the_listener_reconnects_still_reaches_its_w
     let database = database_on(test_database.url());
     let running = Running::start(
         crate::watch::Watches::bounded(STREAMS, crate::watch::IDLE_MAX),
+        test_database.url(),
         database.clone(),
         &client,
     )
@@ -288,8 +307,9 @@ async fn a_listen_marks_each_watched_key_as_changed() {
     let mut watches = crate::watch::Watches::bounded(STREAMS, crate::watch::IDLE_MAX);
     let hub = watches.hub::<Counted>();
     let (_, open_one) = open(&hub, &database, 1).await;
+    let sessions = sessions_on(test_database.url());
     let session = crate::watch::Session::Paused { until: tokio::time::Instant::now() };
-    let mut listening = crate::watch::Listening { watches, database, session };
+    let mut listening = crate::watch::Listening { watches, database, sessions, session };
     assert!(!listening.watches.hubs[0].has_changed());
 
     let (stop, guard) = stop::new();
@@ -303,11 +323,15 @@ async fn a_listen_marks_each_watched_key_as_changed() {
 #[tokio::test]
 async fn a_listen_that_fails_is_tried_again_after_a_pause() {
     let wait = database::WaitTimeout::new(std::time::Duration::from_secs(1)).unwrap();
-    let nowhere = "postgres://scaffold@127.0.0.1:1/scaffold";
-    let database = database::Database::build(nowhere, std::num::NonZeroUsize::MIN, wait).unwrap();
+    let nowhere: database::Url = "postgres://scaffold@127.0.0.1:1/scaffold".parse().unwrap();
+    let (database, _close_pool) = database::Database::build(
+        &nowhere,
+        database::PoolOptions::new("test", std::num::NonZeroU16::MIN, wait),
+    );
+    let (sessions, _close_sessions) = database::Sessions::new(&nowhere);
     let watches = crate::watch::Watches::bounded(STREAMS, crate::watch::IDLE_MAX);
     let session = crate::watch::Session::Paused { until: tokio::time::Instant::now() };
-    let mut listening = crate::watch::Listening { watches, database, session };
+    let mut listening = crate::watch::Listening { watches, database, sessions, session };
 
     let (stop, guard) = stop::new();
     let tried = tokio::time::Instant::now();
@@ -337,7 +361,8 @@ async fn a_drain_marks_the_key_of_each_notification_that_came_already() {
     let mut watches = crate::watch::Watches::bounded(STREAMS, crate::watch::IDLE_MAX);
     let hub = watches.hub::<Counted>();
     let ((_, first), (_, third)) = (open(&hub, &database, 1).await, open(&hub, &database, 3).await);
-    let mut listener = database.listen(database::listen::Channel::Watch).await.unwrap();
+    let sessions = sessions_on(test_database.url());
+    let mut listener = sessions.listen(database::listen::Channel::Watch).await.unwrap();
     for id in 1..=3 {
         set(&client, id, 1).await;
     }
@@ -355,6 +380,7 @@ async fn a_watcher_that_reads_slowly_gets_the_latest_value_and_holds_one() {
     let database = database_on(test_database.url());
     let running = Running::start(
         crate::watch::Watches::bounded(STREAMS, crate::watch::IDLE_MAX),
+        test_database.url(),
         database.clone(),
         &client,
     )
@@ -428,9 +454,10 @@ async fn a_change_reaches_the_watchers_of_each_pod() {
     let (first_database, second_database) =
         (database_on(test_database.url()), database_on(test_database.url()));
     let watches = crate::watch::Watches::bounded(STREAMS, crate::watch::IDLE_MAX);
-    let first = Running::start(watches, first_database.clone(), &client).await;
+    let first = Running::start(watches, test_database.url(), first_database.clone(), &client).await;
     let watches = crate::watch::Watches::bounded(STREAMS, crate::watch::IDLE_MAX);
-    let second = Running::start(watches, second_database.clone(), &client).await;
+    let second =
+        Running::start(watches, test_database.url(), second_database.clone(), &client).await;
     let (first_value, mut on_first) = open(&first.hub, &first_database, 1).await;
     let (second_value, mut on_second) = open(&second.hub, &second_database, 1).await;
     assert_eq!((first_value, second_value), (0, 0));
@@ -450,7 +477,7 @@ async fn a_watch_past_the_most_is_refused_until_one_ends() {
         std::num::NonZeroUsize::new(2).unwrap(),
         crate::watch::IDLE_MAX,
     );
-    let running = Running::start(watches, database.clone(), &client).await;
+    let running = Running::start(watches, test_database.url(), database.clone(), &client).await;
     assert!(matches!(running.hub.open(&database, 3).await, Ok(crate::watch::Opened::NotFound)));
     let (_, first) = open(&running.hub, &database, 1).await;
     let (_, second) = open(&running.hub, &database, 2).await;
@@ -481,6 +508,7 @@ async fn a_key_is_held_until_its_last_watcher_ends() {
     let database = database_on(test_database.url());
     let running = Running::start(
         crate::watch::Watches::bounded(STREAMS, crate::watch::IDLE_MAX),
+        test_database.url(),
         database.clone(),
         &client,
     )
@@ -535,6 +563,7 @@ async fn at_the_stop_every_watch_ends_and_the_listener_closes() {
     let database = database_on(test_database.url());
     let running = Running::start(
         crate::watch::Watches::bounded(STREAMS, crate::watch::IDLE_MAX),
+        test_database.url(),
         database.clone(),
         &client,
     )
@@ -575,6 +604,7 @@ async fn a_watch_ends_once_it_has_sent_the_last_value() {
     let database = database_on(test_database.url());
     let running = Running::start(
         crate::watch::Watches::bounded(STREAMS, crate::watch::IDLE_MAX),
+        test_database.url(),
         database.clone(),
         &client,
     )
@@ -599,6 +629,7 @@ async fn a_watch_ends_once_its_row_is_gone() {
     let database = database_on(test_database.url());
     let running = Running::start(
         crate::watch::Watches::bounded(STREAMS, crate::watch::IDLE_MAX),
+        test_database.url(),
         database.clone(),
         &client,
     )
@@ -632,9 +663,13 @@ async fn a_watch_ends_once_it_has_gone_its_idle_limit_without_a_value() {
     let (test_database, client) = setup(1).await;
     let database = database_on(test_database.url());
     let idle = std::time::Duration::from_secs(1);
-    let running =
-        Running::start(crate::watch::Watches::bounded(STREAMS, idle), database.clone(), &client)
-            .await;
+    let running = Running::start(
+        crate::watch::Watches::bounded(STREAMS, idle),
+        test_database.url(),
+        database.clone(),
+        &client,
+    )
+    .await;
     let (first, mut watcher) = open(&running.hub, &database, 1).await;
     assert_eq!(first, 0);
 
@@ -655,6 +690,7 @@ async fn a_read_that_fails_is_made_again_after_a_pause() {
     let database = database_on(test_database.url());
     let running = Running::start(
         crate::watch::Watches::bounded(STREAMS, crate::watch::IDLE_MAX),
+        test_database.url(),
         database.clone(),
         &client,
     )
@@ -687,6 +723,7 @@ async fn the_keys_that_changed_are_read_in_batches_until_none_is_left() {
     let streams = std::num::NonZeroUsize::new(crate::watch::READ_KEYS_MAX * 3).unwrap();
     let running = Running::start(
         crate::watch::Watches::bounded(streams, crate::watch::IDLE_MAX),
+        test_database.url(),
         database.clone(),
         &client,
     )

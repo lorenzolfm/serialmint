@@ -22,6 +22,11 @@ const MIGRATION_SETTINGS: &str = "SET SESSION default_transaction_isolation = 's
                                   SET SESSION lock_timeout = '2s'; \
                                   SET SESSION transaction_timeout = '10s'";
 
+const CAPACITY_SESSION: &str = "SET SESSION default_transaction_isolation = 'read committed'; \
+                                SET SESSION statement_timeout = '5s'; \
+                                SET SESSION lock_timeout = '2s'; \
+                                SET SESSION transaction_timeout = '10s'";
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Lock {
     Migrations,
@@ -46,6 +51,13 @@ pub(crate) mod sql {
 }
 
 pub(crate) async fn acquire(config: &tokio_postgres::Config, lock: Lock) -> Result<Held, Error> {
+    let mut config = config.clone();
+    if config.get_application_name().is_none() {
+        config.application_name(match lock {
+            Lock::Migrations => "migrations lock",
+            Lock::Leader => "leader lock",
+        });
+    }
     let mut connection = connect(config).await?;
     let key = match lock {
         Lock::Migrations => 0x5343_4146_0000_0001,
@@ -61,8 +73,61 @@ pub(crate) async fn acquire(config: &tokio_postgres::Config, lock: Lock) -> Resu
     Ok(Held { connection, lock })
 }
 
-pub(crate) async fn connect(config: &tokio_postgres::Config) -> Result<crate::Connection, Error> {
+#[derive(diesel::deserialize::QueryableByName)]
+struct UsableConnections {
+    #[diesel(sql_type = diesel::sql_types::Integer)]
+    usable: i32,
+}
+
+const USABLE_CONNECTIONS: &str = "
+    SELECT GREATEST(
+      0,
+      LEAST(
+        current_setting('max_connections')::int
+          - current_setting('superuser_reserved_connections')::int
+          - CASE
+              WHEN pg_has_role(session_user, 'pg_use_reserved_connections', 'USAGE') THEN 0
+              ELSE current_setting('reserved_connections')::int
+            END,
+        COALESCE(
+          NULLIF((SELECT rolconnlimit FROM pg_roles WHERE rolname = session_user), -1),
+          2147483647
+        ),
+        COALESCE(
+          NULLIF((SELECT datconnlimit FROM pg_database WHERE datname = current_database()), -1),
+          2147483647
+        )
+      )
+    )::int AS usable";
+
+pub(crate) async fn usable_connections(config: &tokio_postgres::Config) -> Result<u32, Error> {
     let mut config = config.clone();
+    if config.get_application_name().is_none() {
+        config.application_name("capacity check");
+    }
+    if config.get_connect_timeout().is_none() {
+        config.connect_timeout(crate::TRANSACTION_TIMEOUT);
+    }
+    let mut connection = connect_raw(config).await?;
+    connection.batch_execute(CAPACITY_SESSION).await.map_err(Error::Query)?;
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "a single-row server setting query outside any pool"
+    )]
+    let row: UsableConnections = diesel::sql_query(USABLE_CONNECTIONS)
+        .get_result(&mut connection)
+        .await
+        .map_err(Error::Query)?;
+    Ok(u32::try_from(row.usable).unwrap_or_else(|_| unreachable!("GREATEST(0, ..) is >= 0")))
+}
+
+pub(crate) async fn connect(config: tokio_postgres::Config) -> Result<crate::Connection, Error> {
+    let mut connection = connect_raw(config).await?;
+    connection.batch_execute(SESSION).await.map_err(Error::Query)?;
+    Ok(connection)
+}
+
+async fn connect_raw(mut config: tokio_postgres::Config) -> Result<crate::Connection, Error> {
     config
         .keepalives(true)
         .keepalives_idle(std::time::Duration::from_secs(5))
@@ -74,15 +139,14 @@ pub(crate) async fn connect(config: &tokio_postgres::Config) -> Result<crate::Co
         Error::Connect(diesel::ConnectionError::BadConnection(error.to_string()))
     })?;
     let connection = crate::Connection::try_from_client_and_connection(client, connection).await;
-    let mut connection = connection.map_err(Error::Connect)?;
-    connection.batch_execute(SESSION).await.map_err(Error::Query)?;
-    Ok(connection)
+    connection.map_err(Error::Connect)
 }
 
 #[derive(Debug)]
 pub enum Error {
     Connect(diesel::ConnectionError),
     Query(diesel::result::Error),
+    Closed,
 }
 
 impl std::fmt::Display for Error {
@@ -90,6 +154,7 @@ impl std::fmt::Display for Error {
         match self {
             Self::Connect(error) => write!(formatter, "connecting: {error}"),
             Self::Query(error) => write!(formatter, "{error}"),
+            Self::Closed => formatter.write_str("the database sessions are closed"),
         }
     }
 }
@@ -133,7 +198,8 @@ impl Held {
 const MIGRATIONS_TABLE: &str = "__diesel_schema_migrations";
 
 pub(crate) async fn pending(config: &tokio_postgres::Config) -> Result<Vec<String>, MigrateError> {
-    let mut connection = connect(config).await.map_err(|error| MigrateError(error.into()))?;
+    let connected = connect(config.clone()).await;
+    let mut connection = connected.map_err(|error| MigrateError(error.into()))?;
     let recorded = diesel::select(sql::to_regclass(MIGRATIONS_TABLE).is_not_null());
     #[expect(
         clippy::disallowed_methods,
@@ -191,6 +257,12 @@ impl std::error::Error for Lost {}
 
 #[derive(Debug)]
 pub struct MigrateError(Box<dyn std::error::Error + Send + Sync>);
+
+impl MigrateError {
+    pub(crate) fn closed() -> Self {
+        Self(Box::new(Error::Closed))
+    }
+}
 
 impl std::fmt::Display for MigrateError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

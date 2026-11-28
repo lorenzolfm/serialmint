@@ -54,8 +54,14 @@ fn database_ahead(url: &str, offset: time::Duration) -> database::Database {
         let now = time::OffsetDateTime::now_utc();
         now + offset
     });
-    let connections = std::num::NonZeroUsize::new(4).unwrap();
-    database::Database::build_with_clock(url, connections, CONNECTION_WAIT_MAX, clock).unwrap()
+    let connections = std::num::NonZeroU16::new(4).unwrap();
+    let url: database::Url = url.parse().unwrap();
+    let (database, _close) = database::Database::build_with_clock(
+        &url,
+        database::PoolOptions::new("test", connections, CONNECTION_WAIT_MAX),
+        clock,
+    );
+    database
 }
 
 struct Scheduler {
@@ -599,13 +605,16 @@ static QUEUED: [scaffold::cron::Cron; 1] = [scaffold::cron::Cron::new(
 #[tokio::test]
 async fn at_the_stop_a_write_that_still_waits_is_dropped_in_time() {
     let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("postgres://cron@{}/cron", silent.local_addr().unwrap());
-    let database = database::Database::build(
+    let url: database::Url =
+        format!("postgres://cron@{}/cron", silent.local_addr().unwrap()).parse().unwrap();
+    let (database, _close) = database::Database::build(
         &url,
-        std::num::NonZeroUsize::new(4).unwrap(),
-        CONNECTION_WAIT_MAX,
-    )
-    .unwrap();
+        database::PoolOptions::new(
+            "test",
+            std::num::NonZeroU16::new(4).unwrap(),
+            CONNECTION_WAIT_MAX,
+        ),
+    );
     let scheduler = Scheduler::start(&QUEUED, database);
     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
     let stopped = tokio::time::Instant::now();

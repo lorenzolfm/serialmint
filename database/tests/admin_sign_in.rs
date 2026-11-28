@@ -254,12 +254,11 @@ async fn setup() -> Result<Setup, database::BuildError> {
     let test_database = database::testing::test_database().await;
     let clock = std::sync::Arc::new(std::sync::atomic::AtomicI64::new(START_MICROSECONDS));
     let read = std::sync::Arc::clone(&clock);
-    let database = database::Database::build_with_clock(
-        test_database.url(),
-        std::num::NonZeroUsize::MIN,
-        CONNECTION_WAIT_MAX,
+    let (database, _close) = database::Database::build_with_clock(
+        test_database.database_url(),
+        database::PoolOptions::new("test", std::num::NonZeroU16::MIN, CONNECTION_WAIT_MAX),
         std::sync::Arc::new(move || at(read.load(std::sync::atomic::Ordering::SeqCst))),
-    )?;
+    );
     Ok(Setup { test_database, database, clock })
 }
 

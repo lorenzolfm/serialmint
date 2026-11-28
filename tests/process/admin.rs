@@ -197,6 +197,20 @@ async fn arguments_that_name_no_command_are_refused_with_the_usage() {
 }
 
 #[tokio::test]
+async fn admin_create_refuses_an_invalid_database_url_before_reading_stdin() {
+    let name = "admin_create_refuses_invalid_database_url";
+    let bad_url = "postgres://postgres:hunter2@127.0.0.1:not-a-port/scaffold";
+    let refused = run(name, bad_url, KEYS, "").await;
+
+    assert_eq!(refused.status.code(), Some(1));
+    assert_eq!(String::from_utf8(refused.stdout).unwrap(), "");
+    let stderr = String::from_utf8(refused.stderr).unwrap();
+    assert!(stderr.contains("DATABASE_URL: "), "{stderr}");
+    assert!(!stderr.contains("stdin"), "{stderr}");
+    assert!(!stderr.contains("hunter2"), "{stderr}");
+}
+
+#[tokio::test]
 async fn admin_create_with_nothing_on_stdin_makes_no_admin() {
     let test_database = database::testing::test_database().await;
     let name = "admin_create_with_nothing_on_stdin";

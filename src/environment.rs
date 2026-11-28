@@ -18,7 +18,7 @@ pub(crate) struct Settings {
     pub(crate) admin_error_floor: crate::grpc::admin::floor::ErrorFloor,
     pub(crate) trusted_proxies: scaffold::forwarded::TrustedProxies,
     pub(crate) relying_party: webauthn::RelyingParty,
-    pub(crate) database_url: Secret<zeroize::Zeroizing<String>>,
+    pub(crate) database_url: Secret<database::Url>,
     pub(crate) cipher: seal::Cipher,
     pub(crate) indexes: blind_index::Indexes,
     pub(crate) drain_window: crate::shutdown::DrainWindow,
@@ -46,7 +46,7 @@ impl Settings {
             admin_error_floor: sources.parse("ADMIN_ERROR_FLOOR_MILLIS")?,
             trusted_proxies: sources.parse("TRUSTED_PROXIES")?,
             relying_party: sources.relying_party()?,
-            database_url: sources.secret_text("DATABASE_URL")?,
+            database_url: sources.secret("DATABASE_URL")?,
             cipher: seal::Cipher::new(seal::Keys {
                 sensitive: sources.key(key_setting(seal::KeyId::Sensitive))?.into_exposed(),
                 regular: sources.key(key_setting(seal::KeyId::Regular))?.into_exposed(),
@@ -227,8 +227,12 @@ impl<P: Process> Sources<P> {
         value.parse().map(Secret).map_err(|error| format!("{key}: {error}"))
     }
 
-    fn secret_text(&mut self, key: &str) -> Result<Secret<zeroize::Zeroizing<String>>, String> {
-        self.take(key).map(Secret)
+    fn secret<T: std::str::FromStr<Err: std::fmt::Display>>(
+        &mut self,
+        key: &str,
+    ) -> Result<Secret<T>, String> {
+        let value = self.take(key)?;
+        value.parse().map(Secret).map_err(|error| format!("{key}: {error}"))
     }
 
     fn optional<T: Public>(&mut self, key: &str) -> Result<Option<T>, String> {
@@ -451,7 +455,7 @@ mod tests {
         sources: &mut crate::environment::Sources<P>,
         key: &str,
     ) -> Result<String, String> {
-        sources.secret_text(key).map(|secret| secret.0.as_str().to_owned())
+        sources.secret::<String>(key).map(|secret| secret.0)
     }
 
     #[test]
@@ -464,12 +468,25 @@ mod tests {
             process,
         })
         .unwrap();
-        assert_eq!(settings.database_url.expose().as_str(), "postgres://localhost/scaffold");
+        assert_eq!(format!("{:?}", settings.database_url), "Secret(..)");
         assert_eq!(settings.telemetry.service_name, "scaffold");
         assert_eq!(settings.telemetry.endpoints, telemetry::Endpoints::default());
         assert_eq!(settings.trusted_proxies, scaffold::forwarded::TrustedProxies::none());
         assert_eq!(settings.relying_party.id(), "localhost");
         assert_eq!(settings.relying_party.origin(), "http://localhost");
+    }
+
+    #[test]
+    fn an_invalid_database_url_is_refused_in_settings_without_printing_it() {
+        let bad_url = "postgres://postgres:hunter2@127.0.0.1:not-a-port/scaffold";
+        let error = crate::environment::Settings::from_sources(crate::environment::Sources {
+            files: files(include_str!("../.env")),
+            process: process(&[("DATABASE_URL", bad_url)]),
+        })
+        .err()
+        .unwrap();
+        assert!(error.starts_with("DATABASE_URL: "), "{error}");
+        assert!(!error.contains("hunter2"), "{error}");
     }
 
     #[test]
@@ -800,7 +817,7 @@ D=postgres://host/db?options=-c%20x=y
 
         let error = sources.key::<u16>("PORT").unwrap_err();
         assert_eq!(error, "PORT: invalid digit found in string");
-        let read = sources.secret_text("URL").unwrap();
+        let read = sources.secret::<String>("URL").unwrap();
         assert_eq!(format!("{read:?}"), "Secret(..)");
     }
 

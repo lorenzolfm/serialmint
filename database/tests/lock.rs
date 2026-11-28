@@ -4,10 +4,9 @@ const PENDING_FOR: std::time::Duration = std::time::Duration::from_millis(500);
 
 const DEFERRABLE_WAIT_MAX: std::time::Duration = std::time::Duration::from_secs(30);
 
-const CONNECTION_WAIT_MAX: database::WaitTimeout = database::WaitTimeout::new(WAIT_MAX).unwrap();
-
-fn locks(url: &str) -> Result<database::Database, database::BuildError> {
-    database::Database::build(url, std::num::NonZeroUsize::MIN, CONNECTION_WAIT_MAX)
+fn locks(url: &str) -> Result<(database::Sessions, database::Closer), database::BuildError> {
+    let url: database::Url = url.parse()?;
+    Ok(database::Sessions::new(&url))
 }
 
 async fn connect(url: &str) -> Result<tokio_postgres::Client, tokio_postgres::Error> {
@@ -53,7 +52,7 @@ async fn until_advisory(
 #[tokio::test]
 async fn a_lock_waits_while_another_session_holds_it_and_is_taken_once_that_goes() {
     let test_database = database::testing::test_database().await;
-    let database = locks(test_database.url()).unwrap();
+    let (database, _close) = locks(test_database.url()).unwrap();
     let observer = connect(test_database.url()).await.unwrap();
     let held = database.acquire(database::lock::Lock::Leader).await.unwrap();
     assert_eq!(advisory(&observer).await.unwrap(), (1, 0));
@@ -72,7 +71,7 @@ async fn a_lock_waits_while_another_session_holds_it_and_is_taken_once_that_goes
 #[tokio::test]
 async fn a_wait_for_a_lock_holds_no_serializable_transaction_open() {
     let test_database = database::testing::test_database().await;
-    let database = locks(test_database.url()).unwrap();
+    let (database, _close) = locks(test_database.url()).unwrap();
     let observer = connect(test_database.url()).await.unwrap();
     let _held = database.acquire(database::lock::Lock::Leader).await.unwrap();
     let waiter = database.clone();
@@ -89,7 +88,7 @@ async fn a_wait_for_a_lock_holds_no_serializable_transaction_open() {
 #[tokio::test]
 async fn each_lock_is_its_own() {
     let test_database = database::testing::test_database().await;
-    let database = locks(test_database.url()).unwrap();
+    let (database, _close) = locks(test_database.url()).unwrap();
     let observer = connect(test_database.url()).await.unwrap();
 
     let migrate = database.acquire(database::lock::Lock::Migrations).await.unwrap();
@@ -105,7 +104,7 @@ async fn each_lock_is_its_own() {
 #[tokio::test]
 async fn a_dropped_wait_leaves_no_session_waiting() {
     let test_database = database::testing::test_database().await;
-    let database = locks(test_database.url()).unwrap();
+    let (database, _close) = locks(test_database.url()).unwrap();
     let observer = connect(test_database.url()).await.unwrap();
     let held = database.acquire(database::lock::Lock::Leader).await.unwrap();
 
@@ -143,7 +142,7 @@ async fn no_limit_that_the_database_sets_ends_a_wait_or_a_held_lock() {
         )
         .await
         .unwrap();
-    let database = locks(test_database.url()).unwrap();
+    let (database, _close) = locks(test_database.url()).unwrap();
     let mut held = database.acquire(database::lock::Lock::Leader).await.unwrap();
 
     let waiter = database.clone();
@@ -159,7 +158,7 @@ async fn no_limit_that_the_database_sets_ends_a_wait_or_a_held_lock() {
 #[tokio::test]
 async fn a_held_lock_sees_its_session_end() {
     let test_database = database::testing::test_database().await;
-    let database = locks(test_database.url()).unwrap();
+    let (database, _close) = locks(test_database.url()).unwrap();
     let observer = connect(test_database.url()).await.unwrap();
     let mut held = database.acquire(database::lock::Lock::Leader).await.unwrap();
     assert!(tokio::time::timeout(PENDING_FOR, held.lost()).await.is_err());
@@ -187,7 +186,7 @@ async fn a_held_lock_sees_its_session_end() {
 #[tokio::test]
 async fn the_migrations_run_once_under_their_lock_which_goes_with_them() {
     let test_database = database::testing::empty_test_database().await;
-    let database = locks(test_database.url()).unwrap();
+    let (database, _close) = locks(test_database.url()).unwrap();
     let observer = connect(test_database.url()).await.unwrap();
 
     let migrate = database.acquire(database::lock::Lock::Migrations).await.unwrap();
@@ -210,7 +209,7 @@ async fn the_migrations_run_once_under_their_lock_which_goes_with_them() {
 #[tokio::test]
 async fn each_migration_runs_serializable_on_the_session_that_waited_read_committed() {
     let test_database = database::testing::empty_test_database().await;
-    let database = locks(test_database.url()).unwrap();
+    let (database, _close) = locks(test_database.url()).unwrap();
     let observer = connect(test_database.url()).await.unwrap();
     observer
         .batch_execute(
@@ -240,7 +239,7 @@ async fn each_migration_runs_serializable_on_the_session_that_waited_read_commit
 #[tokio::test]
 async fn the_pending_migrations_are_those_that_the_migrations_run() {
     let test_database = database::testing::empty_test_database().await;
-    let database = locks(test_database.url()).unwrap();
+    let (database, _close) = locks(test_database.url()).unwrap();
 
     let pending = database.pending_migrations().await.unwrap();
 
@@ -258,7 +257,7 @@ async fn the_pending_migrations_are_those_that_the_migrations_run() {
 #[tokio::test]
 async fn the_template_leaves_no_migration_to_run() {
     let test_database = database::testing::test_database().await;
-    let database = locks(test_database.url()).unwrap();
+    let (database, _close) = locks(test_database.url()).unwrap();
     let migrate = database.acquire(database::lock::Lock::Migrations).await.unwrap();
     assert_eq!(migrate.migrate().await.unwrap(), Vec::<String>::new());
 }
@@ -267,15 +266,64 @@ async fn the_template_leaves_no_migration_to_run() {
 #[should_panic = "the migrations run under their own lock"]
 async fn the_migrations_run_only_under_their_lock() {
     let test_database = database::testing::test_database().await;
-    let database = locks(test_database.url()).unwrap();
+    let (database, _close) = locks(test_database.url()).unwrap();
     let leader = database.acquire(database::lock::Lock::Leader).await.unwrap();
     let _unreached = leader.migrate().await;
 }
 
 #[tokio::test]
 async fn a_lock_on_no_server_fails_to_connect() {
-    let database = locks("postgres://scaffold@127.0.0.1:1/scaffold").unwrap();
+    let (database, _close) = locks("postgres://scaffold@127.0.0.1:1/scaffold").unwrap();
     let failed = database.acquire(database::lock::Lock::Leader).await;
     let Err(error) = failed else { panic!("a lock on no server") };
     assert!(matches!(error, database::lock::Error::Connect(_)), "{error:?}");
+}
+
+#[tokio::test]
+async fn closed_sessions_refuse_new_locks_migrations_and_capacity_checks() {
+    let test_database = database::testing::test_database().await;
+    let (sessions, closer) = database::Sessions::new(test_database.database_url());
+    assert!(sessions.usable_connections().await.unwrap() > 0);
+    closer.close();
+
+    assert!(matches!(
+        sessions.acquire(database::lock::Lock::Leader).await,
+        Err(database::lock::Error::Closed)
+    ));
+    assert!(matches!(
+        sessions.listen(database::listen::Channel::Watch).await,
+        Err(database::listen::Error::Closed)
+    ));
+    assert!(matches!(sessions.usable_connections().await, Err(database::lock::Error::Closed)));
+    let pending = sessions.pending_migrations().await.unwrap_err().to_string();
+    assert!(pending.contains("closed"), "{pending}");
+}
+
+#[tokio::test]
+async fn usable_connections_uses_the_session_role_even_after_set_role() {
+    let test_database = database::testing::test_database().await;
+    let admin = connect(test_database.url()).await.unwrap();
+    let database_name: String =
+        admin.query_one("SELECT current_database()", &[]).await.unwrap().get(0);
+    let login = format!("{database_name}_login");
+    let switched = format!("{database_name}_switched");
+    admin
+        .batch_execute(&format!(
+            "CREATE ROLE {login} LOGIN NOINHERIT CONNECTION LIMIT 12;
+             CREATE ROLE {switched} NOLOGIN CONNECTION LIMIT 50;
+             GRANT {switched} TO {login};
+             ALTER ROLE {login} SET role = {switched};"
+        ))
+        .await
+        .unwrap();
+
+    let url = test_database.url();
+    let rest = url.strip_prefix("postgres://postgres@").unwrap();
+    let login_url = format!("postgres://{login}@{rest}");
+    let (sessions, closer) = locks(&login_url).unwrap();
+    let usable = sessions.usable_connections().await;
+    closer.close();
+
+    admin.batch_execute(&format!("DROP ROLE {login}, {switched}")).await.unwrap();
+    assert_eq!(usable.unwrap(), 12);
 }

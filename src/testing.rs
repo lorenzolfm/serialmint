@@ -45,8 +45,11 @@ impl Served {
     ) -> Result<Self, Box<dyn std::error::Error>> {
         let test_database = database::testing::test_database().await;
         let wait = database::WaitTimeout::new(WAIT_MAX).ok_or("a wait of zero")?;
-        let database =
-            database::Database::build(test_database.url(), std::num::NonZeroUsize::MIN, wait)?;
+        let (database, _close_pool) = database::Database::build(
+            test_database.database_url(),
+            database::PoolOptions::new("test", std::num::NonZeroU16::MIN, wait),
+        );
+        let (sessions, _close_sessions) = database::Sessions::new(test_database.database_url());
         let cipher = std::sync::Arc::new(seal::testing::cipher());
         let mut watches = scaffold::watch::Watches::bounded(STREAMS_MAX, IDLE_MAX);
         let sample_watch = watches.hub();
@@ -67,7 +70,7 @@ impl Served {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let address: std::net::SocketAddr = listener.local_addr()?;
         let mut tasks = stop::Tasks::new();
-        tasks.spawn("watch", |stop| scaffold::watch::run(watches, database, stop));
+        tasks.spawn("watch", |stop| scaffold::watch::run(watches, database, sessions, stop));
         let (draining, drain) = stop::Draining::within(&tasks);
         let serve =
             crate::grpc::serve(listener, state.clone(), draining.clone(), std::future::pending());

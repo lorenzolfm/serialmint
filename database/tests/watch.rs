@@ -6,7 +6,12 @@ const WAIT_MAX: std::time::Duration = std::time::Duration::from_secs(30);
 const QUIET: std::time::Duration = std::time::Duration::from_millis(500);
 
 async fn setup() -> Result<
-    (database::testing::TestDatabase, tokio_postgres::Client, database::Database),
+    (
+        database::testing::TestDatabase,
+        tokio_postgres::Client,
+        database::Database,
+        database::Sessions,
+    ),
     Box<dyn std::error::Error>,
 > {
     let test_database = database::testing::test_database().await;
@@ -14,12 +19,12 @@ async fn setup() -> Result<
         tokio_postgres::connect(test_database.url(), tokio_postgres::NoTls).await?;
     tokio::spawn(connection);
     client.batch_execute("SET default_transaction_isolation = 'read committed'").await?;
-    let database = database::Database::build(
-        test_database.url(),
-        std::num::NonZeroUsize::MIN,
-        CONNECTION_WAIT_MAX,
-    )?;
-    Ok((test_database, client, database))
+    let (database, _close_pool) = database::Database::build(
+        test_database.database_url(),
+        database::PoolOptions::new("test", std::num::NonZeroU16::MIN, CONNECTION_WAIT_MAX),
+    );
+    let (sessions, _close_sessions) = database::Sessions::new(test_database.database_url());
+    Ok((test_database, client, database, sessions))
 }
 
 async fn notify(database: &database::Database, payloads: &[&str]) -> Result<(), database::Error> {
@@ -35,8 +40,8 @@ async fn notify(database: &database::Database, payloads: &[&str]) -> Result<(), 
 
 #[tokio::test]
 async fn a_write_that_commits_notifies_its_payload_and_one_rolled_back_nothing() {
-    let (_database, _client, database) = setup().await.unwrap();
-    let mut listener = database.listen(database::listen::Channel::Watch).await.unwrap();
+    let (_database, _client, database, sessions) = setup().await.unwrap();
+    let mut listener = sessions.listen(database::listen::Channel::Watch).await.unwrap();
 
     notify(&database, &["sample first"]).await.unwrap();
     let heard = tokio::time::timeout(WAIT_MAX, listener.next()).await.unwrap().unwrap();
@@ -61,8 +66,8 @@ async fn a_write_that_commits_notifies_its_payload_and_one_rolled_back_nothing()
 
 #[tokio::test]
 async fn a_notification_that_came_already_is_given_without_a_wait() {
-    let (_database, _client, database) = setup().await.unwrap();
-    let mut listener = database.listen(database::listen::Channel::Watch).await.unwrap();
+    let (_database, _client, database, sessions) = setup().await.unwrap();
+    let mut listener = sessions.listen(database::listen::Channel::Watch).await.unwrap();
     assert!(listener.try_next().is_none());
 
     notify(&database, &["sample first"]).await.unwrap();
@@ -82,8 +87,8 @@ async fn a_notification_that_came_already_is_given_without_a_wait() {
 
 #[tokio::test]
 async fn a_watch_listener_is_named_and_its_end_is_given() {
-    let (_database, client, database) = setup().await.unwrap();
-    let mut listener = database.listen(database::listen::Channel::Watch).await.unwrap();
+    let (_database, client, _database_pool, sessions) = setup().await.unwrap();
+    let mut listener = sessions.listen(database::listen::Channel::Watch).await.unwrap();
     let ended = client
         .query_one(
             "SELECT count(pg_terminate_backend(pid)) FROM pg_stat_activity

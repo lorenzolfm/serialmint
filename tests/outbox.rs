@@ -24,8 +24,14 @@ async fn setup() -> (database::testing::TestDatabase, tokio_postgres::Client) {
 }
 
 fn database_with(url: &str, clock: std::sync::Arc<database::Clock>) -> database::Database {
-    let connections = std::num::NonZeroUsize::new(8).unwrap();
-    database::Database::build_with_clock(url, connections, CONNECTION_WAIT_MAX, clock).unwrap()
+    let connections = std::num::NonZeroU16::new(8).unwrap();
+    let url: database::Url = url.parse().unwrap();
+    let (database, _close) = database::Database::build_with_clock(
+        &url,
+        database::PoolOptions::new("test", connections, CONNECTION_WAIT_MAX),
+        clock,
+    );
+    database
 }
 
 fn database_ahead(url: &str, offset: time::Duration) -> database::Database {
@@ -49,14 +55,18 @@ struct Worker {
 impl Worker {
     fn start(
         handlers: &'static [scaffold::outbox::Handler],
+        url: &str,
         database: database::Database,
         poll_every: std::time::Duration,
     ) -> Self {
         let outbox = scaffold::outbox::Outbox::new(handlers).unwrap().polling_every(poll_every);
+        let url: database::Url = url.parse().unwrap();
+        let (sessions, _close) = database::Sessions::new(&url);
         let (stop, guard) = stop::new();
         let running = tokio::spawn(scaffold::outbox::run(
             outbox,
             scaffold::outbox::Context { database },
+            sessions,
             stop,
         ));
         Self { guard, running }
@@ -179,7 +189,7 @@ static PINGS: [scaffold::outbox::Handler; 1] = [scaffold::outbox::Handler::outsi
 async fn a_committed_message_is_handled_within_a_second_of_its_notification() {
     let (test_database, client) = setup().await;
     let database = database_on(test_database.url());
-    let worker = Worker::start(&PINGS, database.clone(), HOUR);
+    let worker = Worker::start(&PINGS, test_database.url(), database.clone(), HOUR);
     until_listening(&client, 1).await;
 
     let sent_at = tokio::time::Instant::now();
@@ -197,7 +207,7 @@ async fn a_committed_message_is_handled_within_a_second_of_its_notification() {
 async fn a_message_that_commits_while_the_listener_reconnects_is_handled_without_the_poll() {
     let (test_database, client) = setup().await;
     let database = database_on(test_database.url());
-    let worker = Worker::start(&PINGS, database.clone(), HOUR);
+    let worker = Worker::start(&PINGS, test_database.url(), database.clone(), HOUR);
     until_listening(&client, 1).await;
 
     let ended = client
@@ -234,7 +244,7 @@ async fn a_rolled_back_send_is_never_handled_and_a_retried_one_once() {
         .await
         .unwrap();
     let database = database_on(test_database.url());
-    let worker = Worker::start(&PINGS, database.clone(), HOUR);
+    let worker = Worker::start(&PINGS, test_database.url(), database.clone(), HOUR);
     until_listening(&client, 1).await;
     let outgoing = scaffold::outbox::Outgoing::new(&Ping).unwrap();
 
@@ -344,8 +354,9 @@ async fn two_workers_apply_each_message_once_and_never_claim_one_both() {
     let (test_database, client) = setup().await;
     client.batch_execute("CREATE TABLE applied (message BIGINT NOT NULL)").await.unwrap();
     let database = database_on(test_database.url());
-    let workers: Vec<_> =
-        (0..2).map(|_| Worker::start(&BOTH, database_on(test_database.url()), HOUR)).collect();
+    let workers: Vec<_> = (0..2)
+        .map(|_| Worker::start(&BOTH, test_database.url(), database_on(test_database.url()), HOUR))
+        .collect();
     until_listening(&client, 2).await;
 
     let applied: Vec<_> = (0..MESSAGES)
@@ -419,7 +430,12 @@ async fn a_failing_handler_is_tried_after_each_pause_and_after_the_last_its_mess
         time::OffsetDateTime::UNIX_EPOCH + time::Duration::microseconds(at)
     });
     let database = database_with(test_database.url(), clock);
-    let worker = Worker::start(&REFUSING, database.clone(), std::time::Duration::from_millis(10));
+    let worker = Worker::start(
+        &REFUSING,
+        test_database.url(),
+        database.clone(),
+        std::time::Duration::from_millis(10),
+    );
     until_listening(&client, 1).await;
     send(&database, &Refused).await;
 
@@ -504,7 +520,7 @@ static ONCES: [scaffold::outbox::Handler; 1] = [scaffold::outbox::Handler::outsi
 async fn a_message_of_one_try_dies_at_its_first_failure_and_revived_is_handled_under_its_id() {
     let (test_database, client) = setup().await;
     let database = database_on(test_database.url());
-    let worker = Worker::start(&ONCES, database.clone(), HOUR);
+    let worker = Worker::start(&ONCES, test_database.url(), database.clone(), HOUR);
     until_listening(&client, 1).await;
     let id = send(&database, &Once).await;
 
@@ -586,7 +602,12 @@ async fn a_failing_handler_s_message_expires_before_its_last_try_and_is_never_tr
     let (microseconds, clock) = set_clock();
     let start = microseconds.load(std::sync::atomic::Ordering::SeqCst);
     let database = database_with(test_database.url(), clock);
-    let worker = Worker::start(&STALES, database.clone(), std::time::Duration::from_millis(10));
+    let worker = Worker::start(
+        &STALES,
+        test_database.url(),
+        database.clone(),
+        std::time::Duration::from_millis(10),
+    );
     until_listening(&client, 1).await;
     send(&database, &Stale).await;
 
@@ -622,7 +643,7 @@ async fn a_message_whose_expiry_passes_with_no_worker_up_is_never_handled() {
     let four = i64::try_from(std::time::Duration::from_secs(4).as_micros()).unwrap();
     microseconds.fetch_add(four, std::sync::atomic::Ordering::SeqCst);
 
-    let worker = Worker::start(&STALES, database.clone(), HOUR);
+    let worker = Worker::start(&STALES, test_database.url(), database.clone(), HOUR);
     let row = until_expired(&client).await;
     worker.stop().await;
     let state = (row.attempts, row.claimed, row.last_error, row.dead);
@@ -642,7 +663,7 @@ async fn a_backlog_past_its_expiry_is_expired_whole_before_the_next_poll() {
     let four = i64::try_from(std::time::Duration::from_secs(4).as_micros()).unwrap();
     microseconds.fetch_add(four, std::sync::atomic::Ordering::SeqCst);
 
-    let worker = Worker::start(&STALES, database.clone(), HOUR);
+    let worker = Worker::start(&STALES, test_database.url(), database.clone(), HOUR);
     let expired = async || {
         let rows = rows(&client).await;
         rows.iter().all(|row| row.expired).then_some(rows)
@@ -688,7 +709,7 @@ async fn child_whose_handler_hangs() {
     let Ok(url) = std::env::var(CHILD_DATABASE_URL) else {
         return;
     };
-    let _worker = Worker::start(&HANGING, database_on(&url), HOUR);
+    let _worker = Worker::start(&HANGING, &url, database_on(&url), HOUR);
     std::future::pending::<()>().await;
 }
 
@@ -718,7 +739,8 @@ async fn a_worker_killed_mid_handler_leaves_its_message_until_its_claim_lapses()
 
     let claim_for = time::Duration::try_from(database::queries::outbox::CLAIM_FOR).unwrap();
     let almost = database_ahead(test_database.url(), claim_for - time::Duration::seconds(10));
-    let early = Worker::start(&HANGING, almost, std::time::Duration::from_millis(10));
+    let early =
+        Worker::start(&HANGING, test_database.url(), almost, std::time::Duration::from_millis(10));
     until_listening(&client, 1).await;
     tokio::time::sleep(QUIET).await;
     early.stop().await;
@@ -726,7 +748,8 @@ async fn a_worker_killed_mid_handler_leaves_its_message_until_its_claim_lapses()
     assert_eq!(HANG_CALLS.load(std::sync::atomic::Ordering::SeqCst), 0);
 
     let past = database_ahead(test_database.url(), claim_for + time::Duration::seconds(1));
-    let late = Worker::start(&HANGING, past, std::time::Duration::from_millis(10));
+    let late =
+        Worker::start(&HANGING, test_database.url(), past, std::time::Duration::from_millis(10));
     until_empty(&client).await;
     late.stop().await;
     assert_eq!(HANG_CALLS.load(std::sync::atomic::Ordering::SeqCst), 1);
@@ -761,8 +784,12 @@ static HOLDING: [scaffold::outbox::Handler; 1] = [scaffold::outbox::Handler::out
 async fn at_the_stop_the_worker_takes_no_new_message_and_finishes_the_one_it_holds() {
     let (test_database, client) = setup().await;
     let database = database_on(test_database.url());
-    let Worker { guard, running } =
-        Worker::start(&HOLDING, database.clone(), std::time::Duration::from_millis(10));
+    let Worker { guard, running } = Worker::start(
+        &HOLDING,
+        test_database.url(),
+        database.clone(),
+        std::time::Duration::from_millis(10),
+    );
     until_listening(&client, 1).await;
     let held = send(&database, &Held).await;
     until("the handler", async || {
@@ -815,7 +842,7 @@ static LARGES: [scaffold::outbox::Handler; 1] = [scaffold::outbox::Handler::outs
 async fn a_payload_past_what_a_notification_holds_is_handled() {
     let (test_database, client) = setup().await;
     let database = database_on(test_database.url());
-    let worker = Worker::start(&LARGES, database.clone(), HOUR);
+    let worker = Worker::start(&LARGES, test_database.url(), database.clone(), HOUR);
     until_listening(&client, 1).await;
     send(&database, &Large { text: "x".repeat(20_000) }).await;
     until_empty(&client).await;
@@ -867,7 +894,7 @@ async fn first_failure(client: &tokio_postgres::Client) -> String {
 async fn a_handler_that_panics_puts_its_message_back_and_the_worker_goes_on() {
     let (test_database, client) = setup().await;
     let database = database_on(test_database.url());
-    let worker = Worker::start(&FAULTY, database.clone(), HOUR);
+    let worker = Worker::start(&FAULTY, test_database.url(), database.clone(), HOUR);
     until_listening(&client, 1).await;
     send(&database, &Faulty { fault: Fault::Panics }).await;
     assert_eq!(first_failure(&client).await, "panicked: a handler's bug");
@@ -886,7 +913,8 @@ async fn a_payload_that_is_not_its_type_puts_its_message_back() {
         )
         .await
         .unwrap();
-    let worker = Worker::start(&FAULTY, database_on(test_database.url()), HOUR);
+    let worker =
+        Worker::start(&FAULTY, test_database.url(), database_on(test_database.url()), HOUR);
     let error = first_failure(&client).await;
     worker.stop().await;
     assert!(error.starts_with("the payload isn't a outbox::Faulty: unknown variant"), "{error}");
@@ -896,7 +924,7 @@ async fn a_payload_that_is_not_its_type_puts_its_message_back() {
 async fn a_handler_past_its_deadline_is_dropped_and_its_message_goes_back() {
     let (test_database, client) = setup().await;
     let database = database_on(test_database.url());
-    let worker = Worker::start(&FAULTY, database.clone(), HOUR);
+    let worker = Worker::start(&FAULTY, test_database.url(), database.clone(), HOUR);
     until_listening(&client, 1).await;
     let sent = tokio::time::Instant::now();
     send(&database, &Faulty { fault: Fault::Hangs }).await;
@@ -955,7 +983,7 @@ async fn in_database_messages_are_claimed_one_at_a_time_so_none_runs_out_another
     let (test_database, client) = setup().await;
     create_slept(&client).await;
     let database = database_on(test_database.url());
-    let worker = Worker::start(&SLOWS, database.clone(), HOUR);
+    let worker = Worker::start(&SLOWS, test_database.url(), database.clone(), HOUR);
     until_listening(&client, 1).await;
     let slows: Vec<_> = (0..3).map(|_| scaffold::outbox::Outgoing::new(&Slow).unwrap()).collect();
     database
@@ -1027,7 +1055,7 @@ async fn an_outside_message_s_delete_waits_past_its_deadline_and_it_is_not_put_b
     let (test_database, client) = setup().await;
     create_slept(&client).await;
     let database = database_on(test_database.url());
-    let worker = Worker::start(&QUICK_AND_STUCK, database.clone(), HOUR);
+    let worker = Worker::start(&QUICK_AND_STUCK, test_database.url(), database.clone(), HOUR);
     until_listening(&client, 1).await;
     let (quick, stuck) = (
         scaffold::outbox::Outgoing::new(&Quick).unwrap(),

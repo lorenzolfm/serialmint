@@ -40,6 +40,7 @@ type Failed = Box<dyn std::error::Error + Send + Sync>;
 struct Setup {
     test_database: database::testing::TestDatabase,
     database: database::Database,
+    sessions: database::Sessions,
     microseconds: std::sync::Arc<std::sync::atomic::AtomicI64>,
     client: tokio_postgres::Client,
 }
@@ -48,23 +49,23 @@ impl Setup {
     async fn new() -> Result<Self, Failed> {
         let test_database = database::testing::test_database().await;
         let microseconds = std::sync::Arc::new(std::sync::atomic::AtomicI64::new(0));
-        let database = database_at(&test_database, &microseconds, std::num::NonZeroUsize::MIN)?;
+        let database = database_at(&test_database, &microseconds, std::num::NonZeroU16::MIN);
+        let (sessions, _close_sessions) = database::Sessions::new(test_database.database_url());
         let (client, connection) =
             tokio_postgres::connect(test_database.url(), tokio_postgres::NoTls).await?;
         tokio::spawn(connection);
         let isolation = "SET default_transaction_isolation = 'read committed'";
         client.batch_execute(isolation).await?;
-        Ok(Self { test_database, database, microseconds, client })
+        Ok(Self { test_database, database, sessions, microseconds, client })
     }
 
     fn at(&self, microseconds: i64) {
         self.microseconds.store(microseconds, std::sync::atomic::Ordering::SeqCst);
     }
 
-    fn reconnect(&mut self) -> Result<(), database::BuildError> {
+    fn reconnect(&mut self) {
         self.database =
-            database_at(&self.test_database, &self.microseconds, std::num::NonZeroUsize::MIN)?;
-        Ok(())
+            database_at(&self.test_database, &self.microseconds, std::num::NonZeroU16::MIN);
     }
 
     async fn send(
@@ -239,16 +240,16 @@ fn policy(tries_max: u16, first_ms: u64, max_ms: u64) -> database::queries::outb
 fn database_at(
     test_database: &database::testing::TestDatabase,
     microseconds: &std::sync::Arc<std::sync::atomic::AtomicI64>,
-    connections: std::num::NonZeroUsize,
-) -> Result<database::Database, database::BuildError> {
+    connections: std::num::NonZeroU16,
+) -> database::Database {
     let read = std::sync::Arc::clone(microseconds);
     let clock = std::sync::Arc::new(move || at(read.load(std::sync::atomic::Ordering::SeqCst)));
-    database::Database::build_with_clock(
-        test_database.url(),
-        connections,
-        CONNECTION_WAIT_MAX,
+    let (database, _close) = database::Database::build_with_clock(
+        test_database.database_url(),
+        database::PoolOptions::new("test", connections, CONNECTION_WAIT_MAX),
         clock,
-    )
+    );
+    database
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -274,7 +275,7 @@ fn one(
 }
 
 async fn listening(setup: &Setup) -> Result<database::listen::Listener, database::listen::Error> {
-    setup.database.listen(database::listen::Channel::Outbox).await
+    setup.sessions.listen(database::listen::Channel::Outbox).await
 }
 
 async fn notified_soon(
@@ -1337,8 +1338,7 @@ async fn two_workers_claiming_together_each_round_take_disjoint_messages_and_nev
     let workers: Vec<_> = (0..WORKERS)
         .map(|_| {
             let database =
-                database_at(&setup.test_database, &setup.microseconds, std::num::NonZeroUsize::MIN)
-                    .unwrap();
+                database_at(&setup.test_database, &setup.microseconds, std::num::NonZeroU16::MIN);
             let together = std::sync::Arc::clone(&together);
             let attempts = std::sync::Arc::clone(&attempts);
             tokio::spawn(async move {
@@ -1663,7 +1663,7 @@ async fn the_expiry_s_down_deletes_the_expired_and_keeps_the_rest_and_its_up_exp
     setup.client.batch_execute(POLICY_UP).await.unwrap();
     setup.client.batch_execute(RULES_UP).await.unwrap();
     setup.client.batch_execute(KIND_UP).await.unwrap();
-    setup.reconnect().unwrap();
+    setup.reconnect();
     let rows = setup.rows().await.unwrap();
     assert!(rows.iter().all(|row| row.expires_at.is_none() && row.expired_at.is_none()));
     let claim = setup.claim(&[ADDRESS]).await.unwrap();
@@ -1717,7 +1717,7 @@ async fn the_policy_s_down_deletes_what_the_release_before_cannot_hold_and_its_u
     setup.client.batch_execute(POLICY_UP).await.unwrap();
     setup.client.batch_execute(RULES_UP).await.unwrap();
     setup.client.batch_execute(KIND_UP).await.unwrap();
-    setup.reconnect().unwrap();
+    setup.reconnect();
     let policies = "SELECT DISTINCT tries_max::smallint, pause_first_ms::integer,
                       pause_max_ms::integer, revivals::integer
                     FROM outbox";

@@ -1,4 +1,5 @@
 mod commands;
+mod databases;
 mod environment;
 mod failure;
 mod grpc;
@@ -13,28 +14,11 @@ mod state;
 #[cfg(test)]
 mod testing;
 
-const CONNECTIONS_MAX: std::num::NonZeroUsize = std::num::NonZeroUsize::new(10).unwrap();
-
-const CONNECTION_WAIT_MAX: database::WaitTimeout =
-    database::WaitTimeout::new(std::time::Duration::from_secs(5)).unwrap();
-
-const _: () = assert!(
-    crate::shutdown::WAIT_MIN.as_nanos()
-        > CONNECTION_WAIT_MAX.get().checked_mul(3).unwrap().as_nanos()
-);
-
 const _: () =
     assert!(scaffold::cron::FINISHED_WITHIN.as_secs() < crate::shutdown::WAIT_MIN.as_secs());
 
 const _: () =
     assert!(scaffold::outbox::FINISHED_WITHIN.as_nanos() < crate::shutdown::WAIT_MIN.as_nanos());
-
-#[expect(clippy::as_conversions, reason = "a u16 to a usize, which widens, as `From` isn't const")]
-const _: () = assert!(
-    (scaffold::outbox::BATCH.get() as usize + scaffold::outbox::BATCH_IN_DATABASE.get() as usize)
-        * 2
-        <= CONNECTIONS_MAX.get()
-);
 
 const _: () = assert!(telemetry::EXPORT_TIMEOUT.as_nanos() < crate::shutdown::FLUSH_MAX.as_nanos());
 
@@ -84,15 +68,14 @@ async fn serve(
     let outbox = scaffold::outbox::Outbox::new(scaffold::messages::HANDLERS)
         .map_err(|error| format!("outbox: {error}"))?;
 
-    let database =
-        database::Database::build(database_url.expose(), CONNECTIONS_MAX, CONNECTION_WAIT_MAX)
-            .map_err(|error| format!("DATABASE_URL: {error}"))?;
+    let databases = crate::databases::Databases::build(database_url.expose());
+    drop(database_url);
 
     let telemetry = telemetry::init(telemetry)?;
     let mut watches = scaffold::watch::Watches::new();
     let sample_watch = watches.hub::<scaffold::features::samples::Archival>();
     let admin = crate::grpc::admin::AdminState {
-        database: database.clone(),
+        database: databases.admin.clone(),
         cipher: std::sync::Arc::clone(&cipher),
         indexes: std::sync::Arc::clone(&indexes),
         hasher: std::sync::Arc::new(password::Hasher::new(admin_hasher_slots)),
@@ -101,8 +84,12 @@ async fn serve(
         relying_party: std::sync::Arc::new(relying_party),
         schedule: std::sync::Arc::clone(&schedule),
     };
-    let state =
-        crate::state::AppState { database: database.clone(), cipher, indexes, sample_watch };
+    let state = crate::state::AppState {
+        database: databases.public.clone(),
+        cipher,
+        indexes,
+        sample_watch,
+    };
     let ran = 'ran: {
         let failed = |error: &dyn std::fmt::Display| {
             stopped(error);
@@ -124,12 +111,22 @@ async fn serve(
                     migrate_wait.get().as_secs(),
                 ))
             },
-            acquired = state.database.acquire(database::lock::Lock::Migrations) => acquired,
+            acquired = databases.sessions.acquire(database::lock::Lock::Migrations) => acquired,
         };
         let held = match acquired {
             Ok(held) => held,
             Err(error) => break 'ran failed(&format!("the migrations' lock: {error}")),
         };
+        let capacity = tokio::select! {
+            biased;
+            signal = signals.next() => {
+                break 'ran failed(&format!("{} during the boot", signal.name()))
+            },
+            capacity = crate::databases::check_capacity(&databases.sessions) => capacity,
+        };
+        if let Err(error) = capacity {
+            break 'ran failed(&error);
+        }
         let ran = match held.migrate().await {
             Ok(ran) => ran,
             Err(error) => break 'ran failed(&error),
@@ -143,7 +140,7 @@ async fn serve(
             signal = signals.next() => {
                 break 'ran failed(&format!("{} during the boot", signal.name()))
             },
-            checked = keys::check(&state.database, &*state.cipher, &state.indexes) => checked,
+            checked = keys::check(&databases.public, &*state.cipher, &state.indexes) => checked,
         };
         match checked {
             Ok(checked) => tracing::info!(?checked, "the keys are the database's"),
@@ -175,20 +172,38 @@ async fn serve(
         tasks.spawn("admin gRPC", |stop| {
             grpc::admin::serve(admin_grpc, admin, admin_draining, stop.closed())
         });
-        let (leader_database, leader_draining) = (state.database.clone(), draining.clone());
+        let (leader_samples, leader_outbox, leader_sessions, leader_draining) = (
+            databases.public.clone(),
+            databases.outbox.clone(),
+            databases.sessions.clone(),
+            draining.clone(),
+        );
         let (cron_context, crons_draining) =
-            (scaffold::cron::Context { database: state.database.clone() }, draining.clone());
+            (scaffold::cron::Context { database: databases.crons.clone() }, draining.clone());
         tasks.spawn("crons", |stop| {
             scaffold::cron::run(schedule, cron_context, crons_draining, stop)
         });
-        let outbox_context = scaffold::outbox::Context { database: state.database.clone() };
+        let outbox_context = scaffold::outbox::Context { database: databases.outbox.clone() };
+        let outbox_sessions = databases.sessions.clone();
         let outbox_addresses = outbox.addresses();
-        tasks.spawn("outbox", |stop| scaffold::outbox::run(outbox, outbox_context, stop));
-        let watch_database = state.database.clone();
-        tasks.spawn("watch", |stop| scaffold::watch::run(watches, watch_database, stop));
+        tasks.spawn("outbox", |stop| {
+            scaffold::outbox::run(outbox, outbox_context, outbox_sessions, stop)
+        });
+        let (watch_database, watch_sessions) =
+            (databases.public.clone(), databases.sessions.clone());
+        tasks.spawn("watch", |stop| {
+            scaffold::watch::run(watches, watch_database, watch_sessions, stop)
+        });
         tasks.spawn("REST", |stop| rest::serve(rest, state, draining, stop.closed()));
         tasks.spawn("leader", |stop| {
-            leader::lead(leader_database, outbox_addresses, leader_draining, stop)
+            leader::lead(
+                leader_samples,
+                leader_outbox,
+                leader_sessions,
+                outbox_addresses,
+                leader_draining,
+                stop,
+            )
         });
 
         let signal = tokio::select! {
@@ -227,7 +242,7 @@ async fn serve(
         },
     };
 
-    database.close();
+    databases.close();
     let within = flush_by.saturating_duration_since(tokio::time::Instant::now());
     if within.is_zero() {
         tracing::warn!("no time left to flush the telemetry");

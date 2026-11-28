@@ -11,6 +11,7 @@ const EMPTY_TEMPLATE: &str = "template0";
 
 pub struct TestDatabase {
     url: String,
+    parsed: crate::Url,
 
     _owner: (
         tokio_postgres::Client,
@@ -22,6 +23,11 @@ impl TestDatabase {
     #[must_use]
     pub fn url(&self) -> &str {
         &self.url
+    }
+
+    #[must_use]
+    pub fn database_url(&self) -> &crate::Url {
+        &self.parsed
     }
 }
 
@@ -222,7 +228,8 @@ async fn clone_template(url: &str, source: Source) -> Result<TestDatabase, Error
         },
     };
 
-    Ok(TestDatabase { url, _owner: (owner, connection) })
+    let parsed = url.parse().unwrap_or_else(|error| unreachable!("a test clone's URL: {error}"));
+    Ok(TestDatabase { url, parsed, _owner: (owner, connection) })
 }
 
 async fn sweep(owner: &tokio_postgres::Client) -> Result<(), Error> {
@@ -501,7 +508,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_sweep_removes_a_clone_that_it_can_lock() {
-        let crate::testing::TestDatabase { url, _owner: (owner, connection) } =
+        let crate::testing::TestDatabase { url, parsed: _, _owner: (owner, connection) } =
             crate::testing::test_database().await;
         tokio::spawn(connection);
 

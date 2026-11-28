@@ -511,21 +511,20 @@ mod tests {
         time::OffsetDateTime::from_unix_timestamp_nanos(microseconds * 1_000).unwrap()
     }
 
-    async fn setup(connections: usize) -> (database::testing::TestDatabase, database::Database) {
+    async fn setup(connections: u16) -> (database::testing::TestDatabase, database::Database) {
         let test_database = database::testing::test_database().await;
         let reads = std::sync::atomic::AtomicI64::new(0);
         let clock =
             std::sync::Arc::new(
                 move || at(reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst)),
             );
-        let connections = std::num::NonZeroUsize::new(connections).unwrap();
-        let database = database::Database::build_with_clock(
-            test_database.url(),
-            connections,
-            CONNECTION_WAIT_MAX,
+        let connections = std::num::NonZeroU16::new(connections).unwrap();
+        let (database, _close) = database::Database::build_with_clock(
+            test_database.database_url(),
+            database::PoolOptions::new("test", connections, CONNECTION_WAIT_MAX),
             clock,
         );
-        (test_database, database.unwrap())
+        (test_database, database)
     }
 
     fn sample(text: &str) -> database::queries::samples::NewSample {

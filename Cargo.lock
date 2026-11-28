@@ -421,6 +421,7 @@ dependencies = [
  "tracing-subscriber",
  "uuid",
  "webauthn",
+ "zeroize",
 ]
 
 [[package]]

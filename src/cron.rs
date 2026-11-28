@@ -27,6 +27,12 @@ const FINISHED_SPARE: std::time::Duration = std::time::Duration::from_secs(1);
 pub const FINISHED_WITHIN: std::time::Duration =
     STOP_WAIT.checked_add(WRITE_AFTER_STOP).unwrap().checked_add(FINISHED_SPARE).unwrap();
 
+const BUILT_IN_COUNT: usize = 1;
+
+static BUILT_IN: [&Cron; BUILT_IN_COUNT] = [&PRUNE];
+
+pub const CONNECTIONS_EXTRA: usize = BUILT_IN_COUNT + 1;
+
 pub const CRONS_MAX: usize = stop::TASKS_MAX;
 
 const _: () = assert!(CRONS_MAX <= database::queries::crons::SWITCHES_MAX);
@@ -186,7 +192,7 @@ impl std::error::Error for ScheduleError {}
 
 impl Schedule {
     pub fn new(crons: &'static [Cron]) -> Result<Self, ScheduleError> {
-        let crons: Vec<&'static Cron> = std::iter::once(&PRUNE).chain(crons).collect();
+        let crons: Vec<&'static Cron> = BUILT_IN.into_iter().chain(crons).collect();
         if crons.len() > CRONS_MAX {
             return Err(ScheduleError::TooMany(crons.len()));
         }
@@ -520,6 +526,11 @@ fn panicked(payload: &(dyn std::any::Any + Send)) -> database::queries::cron_run
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_crons_pool_has_a_connection_for_each_built_in_job_and_one_for_the_runner() {
+        assert_eq!(crate::cron::CONNECTIONS_EXTRA, crate::cron::BUILT_IN.len() + 1);
+    }
+
     fn at(seconds: i64) -> time::OffsetDateTime {
         time::OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(seconds)
     }

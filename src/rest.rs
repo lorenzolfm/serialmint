@@ -252,10 +252,10 @@ mod tests {
     #[tokio::test]
     async fn readyz_is_200_until_the_signal_and_503_from_then() {
         let wait = database::WaitTimeout::new(WAIT_MAX).unwrap();
-        let database = database::Database::build(
-            "postgres://scaffold@127.0.0.1:1/scaffold",
-            std::num::NonZeroUsize::MIN,
-            wait,
+        let url: database::Url = "postgres://scaffold@127.0.0.1:1/scaffold".parse().unwrap();
+        let (database, _close) = database::Database::build(
+            &url,
+            database::PoolOptions::new("test", std::num::NonZeroU16::MIN, wait),
         );
         let tasks = stop::Tasks::new();
         let (draining, drain) = stop::Draining::within(&tasks);
@@ -264,8 +264,7 @@ mod tests {
             std::sync::Arc::new(blind_index::testing::indexes()),
         );
         let sample_watch = scaffold::watch::Watches::new().hub();
-        let state =
-            crate::state::AppState { database: database.unwrap(), cipher, indexes, sample_watch };
+        let state = crate::state::AppState { database, cipher, indexes, sample_watch };
         let router = crate::rest::router(state, draining);
         let readyz =
             || axum::http::Request::get("/readyz").body(axum::body::Body::empty()).unwrap();

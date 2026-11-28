@@ -41,8 +41,6 @@ mod admin_proto {
 
 const WAIT_MAX: std::time::Duration = std::time::Duration::from_secs(30);
 
-const CONNECTION_WAIT_MAX: database::WaitTimeout = database::WaitTimeout::new(WAIT_MAX).unwrap();
-
 const NO_DATABASE: &str = "postgres://scaffold@127.0.0.1:1/scaffold";
 
 const BYTES_MAX: usize = 65535;
@@ -70,10 +68,9 @@ const DRAIN: (&str, &str) = ("DRAIN_SECONDS", "0");
 const MIGRATE_WAIT: (&str, &str) = ("MIGRATE_WAIT_SECONDS", "60");
 
 async fn hold(database_url: &str, lock: database::lock::Lock) -> database::lock::Held {
-    let database =
-        database::Database::build(database_url, std::num::NonZeroUsize::MIN, CONNECTION_WAIT_MAX)
-            .unwrap();
-    database.acquire(lock).await.unwrap()
+    let url: database::Url = database_url.parse().unwrap();
+    let (sessions, _close) = database::Sessions::new(&url);
+    sessions.acquire(lock).await.unwrap()
 }
 
 #[tokio::test]
@@ -498,6 +495,35 @@ async fn a_key_other_than_the_databases_stops_the_boot() {
     let said = "CIPHER_KEY_SENSITIVE: not the key that the database's values are sealed under";
     assert!(ended.stdout.contains(said), "{}", ended.stdout);
     assert!(!ended.stdout.contains(other[0].1), "{}", ended.stdout);
+}
+
+#[tokio::test]
+async fn an_undersized_database_stops_the_boot_before_migrating() {
+    let test_database = database::testing::empty_test_database().await;
+    let (client, connection) =
+        tokio_postgres::connect(test_database.url(), tokio_postgres::NoTls).await.unwrap();
+    tokio::spawn(connection);
+    client
+        .batch_execute(
+            "DO $$ BEGIN
+               EXECUTE format('ALTER DATABASE %I CONNECTION LIMIT 10', current_database());
+             END $$",
+        )
+        .await
+        .unwrap();
+
+    let name = "an_undersized_database_stops_the_boot_before_migrating";
+    let ended = booted::Booted::refused(name, test_database.url(), &[]).await;
+
+    assert_eq!(ended.stderr, "");
+    assert!(ended.stdout.contains("the database allows 10 connections"), "{}", ended.stdout);
+    assert!(!ended.stdout.contains(" migrated "), "{}", ended.stdout);
+    let migrations: Option<String> = client
+        .query_one("SELECT to_regclass('__diesel_schema_migrations')::text", &[])
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(migrations, None);
 }
 
 #[tokio::test]

@@ -42,11 +42,10 @@ async fn setup() -> Result<
              END $body$;"
         ))
         .await?;
-    let database = database::Database::build(
-        test_database.url(),
-        std::num::NonZeroUsize::MIN,
-        CONNECTION_WAIT_MAX,
-    )?;
+    let (database, _close) = database::Database::build(
+        test_database.database_url(),
+        database::PoolOptions::new("test", std::num::NonZeroU16::MIN, CONNECTION_WAIT_MAX),
+    );
     Ok((test_database, client, database))
 }
 

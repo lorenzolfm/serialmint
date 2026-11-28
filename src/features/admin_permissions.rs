@@ -1484,13 +1484,16 @@ pub(crate) mod tests {
 
     pub(crate) fn pod(setup: &crate::features::admin_sessions::tests::Setup) -> database::Database {
         let clock = std::sync::Arc::clone(&setup.clock);
-        database::Database::build_with_clock(
-            setup.test_database.url(),
-            std::num::NonZeroUsize::MIN,
-            database::WaitTimeout::new(std::time::Duration::from_secs(10)).unwrap(),
+        let (database, _close) = database::Database::build_with_clock(
+            setup.test_database.database_url(),
+            database::PoolOptions::new(
+                "test",
+                std::num::NonZeroU16::MIN,
+                database::WaitTimeout::new(std::time::Duration::from_secs(10)).unwrap(),
+            ),
             std::sync::Arc::new(move || *clock.lock().unwrap()),
-        )
-        .unwrap()
+        );
+        database
     }
 
     async fn fresh(
@@ -1678,12 +1681,15 @@ pub(crate) mod tests {
     async fn two_admins_made_at_once_with_no_holder_on_two_pods_grant_grant_permission_once() {
         let test_database = database::testing::test_database().await;
         let pod = || {
-            database::Database::build(
-                test_database.url(),
-                std::num::NonZeroUsize::MIN,
-                database::WaitTimeout::new(std::time::Duration::from_secs(10)).unwrap(),
-            )
-            .unwrap()
+            let (database, _close) = database::Database::build(
+                test_database.database_url(),
+                database::PoolOptions::new(
+                    "test",
+                    std::num::NonZeroU16::MIN,
+                    database::WaitTimeout::new(std::time::Duration::from_secs(10)).unwrap(),
+                ),
+            );
+            database
         };
         let pods = [pod(), pod()];
         let hasher = password::Hasher::new(std::num::NonZeroU8::MIN);

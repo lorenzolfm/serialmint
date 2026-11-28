@@ -1258,3 +1258,69 @@ async fn no_admin_password_token_or_email_is_exported_or_written() {
         }
     }
 }
+
+#[tokio::test]
+async fn each_served_pool_exports_its_own_metrics() {
+    let collector = crate::collector::Collector::start().await;
+    let endpoint = collector.endpoint();
+    let environment = [("OTEL_EXPORTER_OTLP_ENDPOINT", endpoint.as_str())];
+    let test_database = database::testing::test_database().await;
+    let switcher = database::testing::Switcher::new(test_database.url()).await.unwrap();
+    switcher.on(&["prune-cron-runs"]).await.unwrap();
+    let booted = crate::booted::Booted::start(
+        "each_served_pool_exports_its_own_metrics",
+        test_database.url(),
+        &environment,
+    )
+    .await;
+
+    let created = crate::booted::rest(
+        booted.rest_address,
+        "POST",
+        "/samples",
+        &[],
+        &crate::booted::sample_json("a"),
+    )
+    .await;
+    assert!(created.starts_with("HTTP/1.1 201 Created\r\n"), "{created}");
+    let mut admin = AdminClient::connect(format!("http://{}", booted.admin_address)).await.unwrap();
+    let refused =
+        sign_in(&mut admin, "missing@example.com", "wrong-password-1").await.err().unwrap();
+    assert_eq!(refused.code(), tonic::Code::Unauthenticated);
+    let (client, connection) =
+        tokio_postgres::connect(test_database.url(), tokio_postgres::NoTls).await.unwrap();
+    tokio::spawn(connection);
+    let active_pools = "SELECT count(DISTINCT application_name) FROM pg_stat_activity
+                        WHERE datname = current_database()
+                          AND application_name IN ('admin', 'crons', 'outbox', 'public')";
+    tokio::time::timeout(crate::WAIT_MAX, async {
+        while client.query_one(active_pools, &[]).await.unwrap().get::<_, i64>(0) < 4 {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    booted.terminate().await.well();
+
+    let metrics = collector.metrics();
+    let wait_pools: std::collections::BTreeSet<String> =
+        histogram_points(&metrics, "db.client.connection.wait_time")
+            .into_iter()
+            .filter_map(|point| attribute(&point, "db.client.connection.pool.name"))
+            .collect();
+    let expected =
+        std::collections::BTreeSet::from(["admin", "crons", "outbox", "public"].map(str::to_owned));
+    assert_eq!(wait_pools, expected);
+
+    let count_pools: std::collections::BTreeSet<String> = metrics
+        .iter()
+        .filter(|(_, metric)| metric.name == "db.client.connection.count")
+        .filter_map(|(_, metric)| match &metric.data {
+            Some(opentelemetry_proto::tonic::metrics::v1::metric::Data::Sum(sum)) => Some(sum),
+            _ => None,
+        })
+        .flat_map(|sum| &sum.data_points)
+        .filter_map(|point| attribute(&point.attributes, "db.client.connection.pool.name"))
+        .collect();
+    assert_eq!(count_pools, expected);
+}

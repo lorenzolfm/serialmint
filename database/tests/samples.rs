@@ -18,12 +18,11 @@ async fn setup()
 -> Result<(database::testing::TestDatabase, database::Database), database::BuildError> {
     let test_database = database::testing::test_database().await;
     let clock = stepping_clock();
-    let database = database::Database::build_with_clock(
-        test_database.url(),
-        std::num::NonZeroUsize::MIN,
-        CONNECTION_WAIT_MAX,
+    let (database, _close) = database::Database::build_with_clock(
+        test_database.database_url(),
+        database::PoolOptions::new("test", std::num::NonZeroU16::MIN, CONNECTION_WAIT_MAX),
         clock,
-    )?;
+    );
     Ok((test_database, database))
 }
 
