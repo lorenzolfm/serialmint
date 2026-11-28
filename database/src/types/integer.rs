@@ -27,7 +27,7 @@ macro_rules! integer {
         at least $least:literal or $error:ident
     ) => {
         $(#[$doc])*
-        #[derive(Debug, Clone, Copy, PartialEq)]
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
         #[derive(diesel::expression::AsExpression, diesel::deserialize::FromSqlRow)]
         #[diesel(sql_type = crate::schema::sql_types::$name)]
         pub struct $name($integer);

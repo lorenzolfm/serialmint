@@ -106,6 +106,10 @@ pub mod sql_types {
     pub struct OutboxError;
 
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "outbox_kind"))]
+    pub struct OutboxKind;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
     #[diesel(postgres_type(name = "positive_bigint"))]
     pub struct PositiveBigint;
 
@@ -422,6 +426,7 @@ diesel::table! {
     use super::sql_types::PositiveSmallint;
     use super::sql_types::PositiveInteger;
     use super::sql_types::NonNegativeInteger;
+    use super::sql_types::OutboxKind;
 
     outbox (id) {
         id -> Int8,
@@ -439,6 +444,7 @@ diesel::table! {
         pause_first_ms -> PositiveInteger,
         pause_max_ms -> PositiveInteger,
         revivals -> NonNegativeInteger,
+        kind -> OutboxKind,
     }
 }
 

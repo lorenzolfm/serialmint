@@ -5,6 +5,7 @@ use diesel::expression_methods::BoolExpressionMethods as _;
 use diesel::expression_methods::ExpressionMethods as _;
 use diesel::expression_methods::NullableExpressionMethods as _;
 use diesel::query_dsl::QueryDsl as _;
+use std::io::Write as _;
 
 pub const ADDRESS_SIZE_MAX: usize = 64;
 
@@ -60,6 +61,94 @@ impl TimeToLive {
     #[must_use]
     pub const fn get(self) -> std::time::Duration {
         self.0
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    Expiring(TimeToLive),
+    Lasting,
+}
+
+impl Kind {
+    const fn stored(self) -> StoredKind {
+        match self {
+            Self::Expiring(_) => StoredKind::Expiring,
+            Self::Lasting => StoredKind::Lasting,
+        }
+    }
+}
+
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    diesel::expression::AsExpression,
+    diesel::deserialize::FromSqlRow,
+)]
+#[diesel(sql_type = crate::schema::sql_types::OutboxKind)]
+enum StoredKind {
+    Expiring,
+    Lasting,
+}
+
+impl StoredKind {
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Expiring => "expiring",
+            Self::Lasting => "lasting",
+        }
+    }
+}
+
+impl diesel::serialize::ToSql<crate::schema::sql_types::OutboxKind, diesel::pg::Pg> for StoredKind {
+    fn to_sql<'bytes>(
+        &'bytes self,
+        out: &mut diesel::serialize::Output<'bytes, '_, diesel::pg::Pg>,
+    ) -> diesel::serialize::Result {
+        out.write_all(self.label().as_bytes())?;
+        Ok(diesel::serialize::IsNull::No)
+    }
+}
+
+impl diesel::deserialize::FromSql<crate::schema::sql_types::OutboxKind, diesel::pg::Pg>
+    for StoredKind
+{
+    fn from_sql(bytes: diesel::pg::PgValue<'_>) -> diesel::deserialize::Result<Self> {
+        [Self::Expiring, Self::Lasting]
+            .into_iter()
+            .find(|kind| kind.label().as_bytes() == bytes.as_bytes())
+            .ok_or_else(|| {
+                let text = String::from_utf8_lossy(bytes.as_bytes());
+                format!("an outbox_kind of {text:?}").into()
+            })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Expiry {
+    Expiring(time::OffsetDateTime),
+    Lasting,
+}
+
+impl Expiry {
+    fn from_columns(
+        id: MessageId,
+        kind: StoredKind,
+        expires_at: Option<time::OffsetDateTime>,
+    ) -> Self {
+        match (kind, expires_at) {
+            (StoredKind::Expiring, Some(at)) => Self::Expiring(at),
+            (StoredKind::Lasting, None) => Self::Lasting,
+            (StoredKind::Lasting, Some(at)) => {
+                unreachable!("{id:?}: an expiry at {at} on a lasting message")
+            },
+            (StoredKind::Expiring, None) => {
+                unreachable!("{id:?}: an expiring message with no expiry")
+            },
+        }
     }
 }
 
@@ -377,7 +466,7 @@ impl diesel::deserialize::FromSql<diesel::sql_types::Jsonb, diesel::pg::Pg> for 
     diesel::deserialize::FromSqlRow,
 )]
 #[diesel(sql_type = diesel::sql_types::BigInt)]
-pub struct MessageId(i64);
+pub struct MessageId(crate::types::PositiveBigint);
 
 #[cfg(feature = "testing")]
 impl MessageId {
@@ -385,7 +474,7 @@ impl MessageId {
     pub fn parse(text: &str) -> Option<Self> {
         let digits = !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit());
         let id: i64 = text.parse().ok().filter(|_| digits)?;
-        (id > 0).then_some(Self(id))
+        crate::types::PositiveBigint::try_from(id).ok().map(Self)
     }
 }
 
@@ -399,8 +488,13 @@ impl std::ops::Deref for MessageId {
 
 impl diesel::deserialize::FromSql<diesel::sql_types::BigInt, diesel::pg::Pg> for MessageId {
     fn from_sql(bytes: diesel::pg::PgValue<'_>) -> diesel::deserialize::Result<Self> {
-        diesel::deserialize::FromSql::<diesel::sql_types::BigInt, diesel::pg::Pg>::from_sql(bytes)
+        let id: i64 =
+            diesel::deserialize::FromSql::<diesel::sql_types::BigInt, diesel::pg::Pg>::from_sql(
+                bytes,
+            )?;
+        crate::types::PositiveBigint::try_from(id)
             .map(Self)
+            .map_err(|error| format!("an outbox id that {error}").into())
     }
 }
 
@@ -410,7 +504,7 @@ impl diesel::serialize::ToSql<diesel::sql_types::BigInt, diesel::pg::Pg> for Mes
         out: &mut diesel::serialize::Output<'bytes, '_, diesel::pg::Pg>,
     ) -> diesel::serialize::Result {
         diesel::serialize::ToSql::<diesel::sql_types::BigInt, diesel::pg::Pg>::to_sql(
-            &self.0,
+            &*self.0,
             &mut out.reborrow(),
         )
     }
@@ -483,7 +577,7 @@ pub async fn send(
     connection: &mut crate::WriteConnection<'_>,
     address: Address,
     payload: &Payload,
-    time_to_live: Option<TimeToLive>,
+    kind: Kind,
     policy: Policy,
 ) -> Result<MessageId, crate::Error> {
     let now = connection.now();
@@ -491,7 +585,15 @@ pub async fn send(
         crate::types::NonNegativeSmallint::try_from(0).unwrap_or_else(|_| unreachable!());
     let never_revived =
         crate::types::NonNegativeInteger::try_from(0).unwrap_or_else(|_| unreachable!());
-    let expires_at = time_to_live.map(|time_to_live| now.get() + time_to_live.get());
+    let expires_at = match kind {
+        Kind::Expiring(time_to_live) => {
+            let at = now.get() + time_to_live.get();
+            assert!(at >= now.get() + TIME_TO_LIVE_MIN, "expires at {at}, sent at {}", now.get());
+            assert!(at <= now.get() + TIME_TO_LIVE_MAX, "expires at {at}, sent at {}", now.get());
+            Some(at)
+        },
+        Kind::Lasting => None,
+    };
     let (tries_max, pause_first, pause_max) = policy.columns();
     let insert = diesel::insert_into(crate::schema::outbox::table).values((
         crate::schema::outbox::address.eq(address),
@@ -508,8 +610,9 @@ pub async fn send(
         crate::schema::outbox::pause_first_ms.eq(pause_first),
         crate::schema::outbox::pause_max_ms.eq(pause_max),
         crate::schema::outbox::revivals.eq(never_revived),
+        crate::schema::outbox::kind.eq(kind.stored()),
     ));
-    let id = insert.returning(crate::schema::outbox::id).get_one(connection).await?;
+    let id: MessageId = insert.returning(crate::schema::outbox::id).get_one(connection).await?;
     crate::listen::notify(connection, crate::listen::Channel::Outbox, "").await?;
     Ok(id)
 }
@@ -554,7 +657,7 @@ pub struct Hold {
     id: MessageId,
     token: crate::types::Uuidv7,
     tries: Try,
-    expires_at: Option<time::OffsetDateTime>,
+    expiry: Expiry,
 }
 
 impl Hold {
@@ -575,6 +678,7 @@ struct ClaimedRow {
     tries_max: crate::types::PositiveSmallint,
     pause_first_ms: crate::types::PositiveInteger,
     pause_max_ms: crate::types::PositiveInteger,
+    kind: StoredKind,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -604,6 +708,7 @@ pub async fn claim(
         let stale = diesel::alias!(crate::schema::outbox as stale);
         let ids = stale
             .select(stale.field(crate::schema::outbox::id))
+            .filter(stale.field(crate::schema::outbox::kind).eq(StoredKind::Expiring))
             .filter(stale.field(crate::schema::outbox::dead_at).is_null())
             .filter(stale.field(crate::schema::outbox::expired_at).is_null())
             .filter(stale.field(crate::schema::outbox::available_at).le(now))
@@ -645,8 +750,8 @@ pub async fn claim(
             .filter(lapsed.field(crate::schema::outbox::available_at).le(now))
             .filter(
                 lapsed
-                    .field(crate::schema::outbox::expires_at)
-                    .is_null()
+                    .field(crate::schema::outbox::kind)
+                    .eq(StoredKind::Lasting)
                     .or(lapsed.field(crate::schema::outbox::expires_at).gt(now)),
             )
             .filter(NotShortOf::new(
@@ -679,8 +784,8 @@ pub async fn claim(
         .filter(due.field(crate::schema::outbox::expired_at).is_null())
         .filter(available_at.le(now))
         .filter(
-            due.field(crate::schema::outbox::expires_at)
-                .is_null()
+            due.field(crate::schema::outbox::kind)
+                .eq(StoredKind::Lasting)
                 .or(due.field(crate::schema::outbox::expires_at).gt(now)),
         )
         .filter(ShortOf::new(
@@ -717,27 +822,29 @@ pub async fn claim(
                 tries_max,
                 pause_first_ms,
                 pause_max_ms,
+                kind,
             } = row;
+            let expiry = Expiry::from_columns(id, kind, expires_at);
             let address = named(id, &address, addresses);
             let policy = Policy::from_columns(id, tries_max, pause_first_ms, pause_max_ms);
             let Some(tries) = Try::new(*attempts, policy) else {
                 unreachable!("{id:?}: try {}", *attempts);
             };
-            Claimed { id, address, payload, hold: Hold { id, token, tries, expires_at } }
+            Claimed { id, address, payload, hold: Hold { id, token, tries, expiry } }
         })
         .collect();
 
     let next_due = {
-        let never_expires = || crate::schema::outbox::expires_at.is_null();
+        let lasting = || crate::schema::outbox::kind.eq(StoredKind::Lasting);
         let first = crate::schema::outbox::table
             .select(crate::schema::outbox::available_at)
             .filter(crate::schema::outbox::dead_at.is_null())
             .filter(crate::schema::outbox::expired_at.is_null())
             .filter(
-                never_expires().or(crate::schema::outbox::expires_at
+                lasting().or(crate::schema::outbox::expires_at
                     .gt(crate::schema::outbox::available_at.nullable())),
             )
-            .filter(never_expires().or(crate::schema::outbox::expires_at.gt(now)))
+            .filter(lasting().or(crate::schema::outbox::expires_at.gt(now)))
             .filter(crate::schema::outbox::address.eq_any(addresses))
             .order(crate::schema::outbox::available_at)
             .load_page(connection, std::num::NonZeroU16::MIN)
@@ -783,26 +890,32 @@ pub enum PutBack {
 enum AfterFailure {
     Retry { at: time::OffsetDateTime },
     Dead,
-    Expired,
+    Expired { by: time::OffsetDateTime },
 }
 
-fn after_failure(
-    tries: Try,
-    expires_at: Option<time::OffsetDateTime>,
-    now: time::OffsetDateTime,
-) -> AfterFailure {
+fn after_failure(tries: Try, expiry: Expiry, now: time::OffsetDateTime) -> AfterFailure {
     let next = tries.pause().map(|pause| now + pause);
-    let ends_at = next.unwrap_or(now);
-    let before_expiry = expires_at.is_none_or(|expires_at| ends_at < expires_at);
-    let after = if before_expiry {
-        next.map_or(AfterFailure::Dead, |at| AfterFailure::Retry { at })
-    } else {
-        AfterFailure::Expired
+    let after = match expiry {
+        Expiry::Lasting => next.map_or(AfterFailure::Dead, |at| AfterFailure::Retry { at }),
+        Expiry::Expiring(expires_at) => {
+            let ends_at = next.unwrap_or(now);
+            if ends_at < expires_at {
+                next.map_or(AfterFailure::Dead, |at| AfterFailure::Retry { at })
+            } else {
+                AfterFailure::Expired { by: ends_at }
+            }
+        },
     };
     if let AfterFailure::Retry { at } = after {
         assert!(at > now, "a retry at {at}, at {now}");
-        if let Some(expires_at) = expires_at {
+        if let Expiry::Expiring(expires_at) = expiry {
             assert!(at < expires_at, "a retry at {at}, past its expiry at {expires_at}");
+        }
+    }
+    if let AfterFailure::Expired { by } = after {
+        assert!(by >= now, "expired by {by}, at {now}");
+        if let Expiry::Expiring(expires_at) = expiry {
+            assert!(by >= expires_at, "expired by {by}, before its expiry at {expires_at}");
         }
     }
     after
@@ -817,9 +930,12 @@ pub async fn fail(
     let ours = crate::schema::outbox::table
         .find(hold.id)
         .filter(crate::schema::outbox::claim.eq(hold.token));
-    let (put, ended) = match after_failure(hold.tries, hold.expires_at, now.get()) {
+    let (put, ended) = match after_failure(hold.tries, hold.expiry, now.get()) {
         AfterFailure::Retry { at } => {
-            let back = diesel::update(ours).set((
+            let living = crate::schema::outbox::kind
+                .eq(StoredKind::Lasting)
+                .or(crate::schema::outbox::expires_at.gt(at));
+            let back = diesel::update(ours.filter(living)).set((
                 crate::schema::outbox::available_at.eq(at),
                 crate::schema::outbox::claim.eq(None::<crate::types::Uuidv7>),
                 crate::schema::outbox::last_error.eq(Some(error)),
@@ -827,15 +943,21 @@ pub async fn fail(
             (back.execute_at_most_one(connection).await?, PutBack::Retry { at })
         },
         AfterFailure::Dead => {
-            let bury = diesel::update(ours).set((
+            let living = crate::schema::outbox::kind
+                .eq(StoredKind::Lasting)
+                .or(crate::schema::outbox::expires_at.gt(now));
+            let bury = diesel::update(ours.filter(living)).set((
                 crate::schema::outbox::dead_at.eq(Some(now)),
                 crate::schema::outbox::claim.eq(None::<crate::types::Uuidv7>),
                 crate::schema::outbox::last_error.eq(Some(error)),
             ));
             (bury.execute_at_most_one(connection).await?, PutBack::Dead)
         },
-        AfterFailure::Expired => {
-            let end = diesel::update(ours).set((
+        AfterFailure::Expired { by } => {
+            let expired = crate::schema::outbox::kind
+                .eq(StoredKind::Expiring)
+                .and(crate::schema::outbox::expires_at.le(by));
+            let end = diesel::update(ours.filter(expired)).set((
                 crate::schema::outbox::expired_at.eq(Some(now)),
                 crate::schema::outbox::claim.eq(None::<crate::types::Uuidv7>),
                 crate::schema::outbox::last_error.eq(Some(error)),
@@ -869,7 +991,9 @@ pub async fn revive(
             .filter(crate::schema::outbox::address.eq_any(addresses))
     };
     let living = dead().filter(
-        crate::schema::outbox::expires_at.is_null().or(crate::schema::outbox::expires_at.gt(now)),
+        crate::schema::outbox::kind
+            .eq(StoredKind::Lasting)
+            .or(crate::schema::outbox::expires_at.gt(now)),
     );
     if diesel::update(living).set(revived(now)).execute_at_most_one(connection).await? {
         crate::listen::notify(connection, crate::listen::Channel::Outbox, "").await?;
@@ -877,6 +1001,7 @@ pub async fn revive(
     }
     let past = dead()
         .select(crate::schema::outbox::expires_at.assume_not_null())
+        .filter(crate::schema::outbox::kind.eq(StoredKind::Expiring))
         .filter(crate::schema::outbox::expires_at.le(now));
     let past = past.load_at_most_one(connection).await?;
     Ok(past.map_or(Revival::NoneDead, |expires_at| Revival::PastItsExpiry { expires_at }))
@@ -897,8 +1022,8 @@ pub async fn revive_all(
         .filter(dead.field(crate::schema::outbox::dead_at).is_not_null())
         .filter(dead.field(crate::schema::outbox::address).eq(address))
         .filter(
-            dead.field(crate::schema::outbox::expires_at)
-                .is_null()
+            dead.field(crate::schema::outbox::kind)
+                .eq(StoredKind::Lasting)
                 .or(dead.field(crate::schema::outbox::expires_at).gt(now)),
         )
         .order(dead.field(crate::schema::outbox::id))
@@ -963,7 +1088,7 @@ pub struct Dead {
     pub attempts: u16,
     pub revivals: u32,
     pub last_error: OutboxError,
-    pub expires_at: Option<time::OffsetDateTime>,
+    pub expiry: Expiry,
 }
 
 #[cfg(feature = "testing")]
@@ -995,6 +1120,7 @@ struct DeadRow {
     )]
     last_error: OutboxError,
     expires_at: Option<time::OffsetDateTime>,
+    kind: StoredKind,
 }
 
 #[cfg(feature = "testing")]
@@ -1003,7 +1129,7 @@ pub async fn dead(
     address: Option<Address>,
     after: Option<MessageId>,
 ) -> Result<DeadPage, crate::Error> {
-    let after = after.map_or(0, |after| after.0);
+    let after = after.map_or(0, |after| *after);
     let dead = || {
         crate::schema::outbox::table
             .select(DeadRow::as_select())
@@ -1033,8 +1159,10 @@ pub async fn dead(
                 revivals,
                 last_error,
                 expires_at,
+                kind,
             } = row;
             assert_eq!(*attempts, *tries_max, "{id:?}: a dead message short of its last try");
+            let expiry = Expiry::from_columns(id, kind, expires_at);
             Dead {
                 id,
                 address: address.0,
@@ -1043,7 +1171,7 @@ pub async fn dead(
                 attempts: (*attempts).unsigned_abs(),
                 revivals: (*revivals).unsigned_abs(),
                 last_error,
-                expires_at,
+                expiry,
             }
         })
         .collect();
@@ -1211,7 +1339,8 @@ mod tests {
 
     #[test]
     fn a_policy_is_the_columns_it_is_written_as() {
-        let id = crate::queries::outbox::MessageId(1);
+        let id =
+            crate::queries::outbox::MessageId(crate::types::PositiveBigint::try_from(1).unwrap());
         for policy in
             [crate::queries::outbox::Policy::DEFAULT, policy(1, 1, 1), policy(100, 1, 86_400_000)]
         {
@@ -1309,33 +1438,116 @@ mod tests {
         );
         let next = now + time::Duration::SECOND;
         let micro = time::Duration::MICROSECOND;
+        let lasting = crate::queries::outbox::Expiry::Lasting;
+        let expiring = crate::queries::outbox::Expiry::Expiring;
 
         assert_eq!(
-            crate::queries::outbox::after_failure(first, None, now),
+            crate::queries::outbox::after_failure(first, lasting, now),
             crate::queries::outbox::AfterFailure::Retry { at: next }
         );
         assert_eq!(
-            crate::queries::outbox::after_failure(last, None, now),
+            crate::queries::outbox::after_failure(last, lasting, now),
             crate::queries::outbox::AfterFailure::Dead
         );
-        let retried = crate::queries::outbox::after_failure(first, Some(next + micro), now);
+        let retried = crate::queries::outbox::after_failure(first, expiring(next + micro), now);
         assert_eq!(retried, crate::queries::outbox::AfterFailure::Retry { at: next });
         assert_eq!(
-            crate::queries::outbox::after_failure(first, Some(next), now),
-            crate::queries::outbox::AfterFailure::Expired
+            crate::queries::outbox::after_failure(first, expiring(next), now),
+            crate::queries::outbox::AfterFailure::Expired { by: next }
         );
         assert_eq!(
-            crate::queries::outbox::after_failure(first, Some(now - micro), now),
-            crate::queries::outbox::AfterFailure::Expired
+            crate::queries::outbox::after_failure(first, expiring(now - micro), now),
+            crate::queries::outbox::AfterFailure::Expired { by: next }
         );
         assert_eq!(
-            crate::queries::outbox::after_failure(last, Some(now + micro), now),
+            crate::queries::outbox::after_failure(last, expiring(now + micro), now),
             crate::queries::outbox::AfterFailure::Dead
         );
         assert_eq!(
-            crate::queries::outbox::after_failure(last, Some(now), now),
-            crate::queries::outbox::AfterFailure::Expired
+            crate::queries::outbox::after_failure(last, expiring(now), now),
+            crate::queries::outbox::AfterFailure::Expired { by: now }
         );
+    }
+
+    #[test]
+    fn an_expiry_comes_from_a_matching_kind_and_timestamp() {
+        let id =
+            crate::queries::outbox::MessageId(crate::types::PositiveBigint::try_from(1).unwrap());
+        let at = time::OffsetDateTime::UNIX_EPOCH + time::Duration::hours(1);
+        assert_eq!(
+            crate::queries::outbox::Expiry::from_columns(
+                id,
+                crate::queries::outbox::StoredKind::Lasting,
+                None
+            ),
+            crate::queries::outbox::Expiry::Lasting
+        );
+        assert_eq!(
+            crate::queries::outbox::Expiry::from_columns(
+                id,
+                crate::queries::outbox::StoredKind::Expiring,
+                Some(at)
+            ),
+            crate::queries::outbox::Expiry::Expiring(at)
+        );
+    }
+
+    #[test]
+    #[should_panic = "an expiry at"]
+    fn a_lasting_message_with_an_expiry_is_refused() {
+        let id =
+            crate::queries::outbox::MessageId(crate::types::PositiveBigint::try_from(1).unwrap());
+        let _ = crate::queries::outbox::Expiry::from_columns(
+            id,
+            crate::queries::outbox::StoredKind::Lasting,
+            Some(time::OffsetDateTime::UNIX_EPOCH),
+        );
+    }
+
+    #[test]
+    #[should_panic = "an expiring message with no expiry"]
+    fn an_expiring_message_with_no_expiry_is_refused() {
+        let id =
+            crate::queries::outbox::MessageId(crate::types::PositiveBigint::try_from(1).unwrap());
+        let _ = crate::queries::outbox::Expiry::from_columns(
+            id,
+            crate::queries::outbox::StoredKind::Expiring,
+            None,
+        );
+    }
+
+    #[test]
+    fn a_stored_kind_reads_its_labels_and_refuses_others() {
+        let lookup = || std::num::NonZeroU32::MIN;
+        let read = |bytes: &'static [u8]| {
+            let value = diesel::pg::PgValue::new(bytes, &lookup);
+            <crate::queries::outbox::StoredKind as diesel::deserialize::FromSql<
+                crate::schema::sql_types::OutboxKind,
+                diesel::pg::Pg,
+            >>::from_sql(value)
+        };
+        assert_eq!(read(b"expiring").unwrap(), crate::queries::outbox::StoredKind::Expiring);
+        assert_eq!(read(b"lasting").unwrap(), crate::queries::outbox::StoredKind::Lasting);
+        let error = read(b"forever").unwrap_err().to_string();
+        assert_eq!(error, "an outbox_kind of \"forever\"");
+    }
+
+    #[test]
+    fn a_message_id_from_sql_refuses_non_positive_values() {
+        let lookup = || std::num::NonZeroU32::MIN;
+        let read = |id: i64| {
+            let bytes = id.to_be_bytes();
+            let value = diesel::pg::PgValue::new(&bytes, &lookup);
+            <crate::queries::outbox::MessageId as diesel::deserialize::FromSql<
+                diesel::sql_types::BigInt,
+                diesel::pg::Pg,
+            >>::from_sql(value)
+        };
+        assert_eq!(*read(1).unwrap(), 1);
+        for invalid in [0, -1, i64::MIN] {
+            let error = read(invalid).unwrap_err().to_string();
+            assert_eq!(error, "an outbox id that is not positive", "{invalid}");
+        }
     }
 
     #[test]

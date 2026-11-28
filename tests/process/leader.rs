@@ -323,17 +323,18 @@ async fn the_gauges_come_from_the_leader_alone() {
     let messages = "DELETE FROM outbox;
                     INSERT INTO outbox (
                       address, payload, created_at, attempts, available_at, last_error, dead_at,
-                      expires_at, expired_at, tries_max, pause_first_ms, pause_max_ms, revivals
+                      expires_at, expired_at, tries_max, pause_first_ms, pause_max_ms, revivals,
+                      kind
                     ) VALUES
                       ('sample-created', '{}', now(), 0, now() + INTERVAL '1 day', NULL, NULL, NULL,
-                       NULL, 12, 1000, 600000, 0),
+                       NULL, 12, 1000, 600000, 0, 'lasting'),
                       ('sample-created', '{}', now(), 12, now(), 'refused', now(), NULL, NULL, 12,
-                       1000, 600000, 0),
+                       1000, 600000, 0, 'lasting'),
                       ('sample-created', '{}', now(), 0, now(), NULL, NULL,
                        now() + INTERVAL '1 second', now() + INTERVAL '1 second', 12, 1000, 600000,
-                       0),
+                       0, 'expiring'),
                       ('a-removed-message', '{}', now(), 0, now(), NULL, NULL, NULL, NULL, 12,
-                       1000, 600000, 0)";
+                       1000, 600000, 0, 'lasting')";
     look.batch_execute(messages).await.unwrap();
     let (leader, standby) =
         leader_and_standby("gauge", test_database.url(), &environment, &look).await;

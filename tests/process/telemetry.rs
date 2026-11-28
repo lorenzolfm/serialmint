@@ -184,7 +184,8 @@ fn statement(kind: &str, line: &str, failure: Option<&str>) -> Statement {
 
 fn sent() -> Statement {
     let source = include_str!("../../database/src/queries/outbox.rs");
-    let line = line_in(source, "let id = insert.returning(crate::schema::outbox::id).get_one");
+    let line =
+        line_in(source, "let id: MessageId = insert.returning(crate::schema::outbox::id).get_one");
     ("INSERT".to_owned(), Some(OUTBOX_QUERIES.to_owned()), Some(line), None)
 }
 
@@ -796,9 +797,9 @@ async fn a_last_try_whose_claim_lapsed_is_buried_and_said_at_error() {
     client
         .batch_execute(
             "INSERT INTO outbox (address, payload, created_at, attempts, available_at, claim,
-               tries_max, pause_first_ms, pause_max_ms, revivals)
-             VALUES ('sample-created', '{}', now(), 12, now() - INTERVAL '1 second', uuidv7(), 12,
-               1000, 600000, 0)",
+               tries_max, pause_first_ms, pause_max_ms, revivals, kind)
+             VALUES ('sample-created', '{}', now() - INTERVAL '1 second', 12,
+               now() - INTERVAL '1 second', uuidv7(), 12, 1000, 600000, 0, 'lasting')",
         )
         .await
         .unwrap();
@@ -828,9 +829,10 @@ async fn a_message_past_its_expiry_is_left_expired_and_said_at_warn() {
     tokio::spawn(connection);
     let sent =
         "INSERT INTO outbox (address, payload, created_at, attempts, available_at, expires_at,
-           tries_max, pause_first_ms, pause_max_ms, revivals)
+           tries_max, pause_first_ms, pause_max_ms, revivals, kind)
                 VALUES ('sample-created', '{}', now() - INTERVAL '1 minute', 0,
-                  now() - INTERVAL '1 minute', now() - INTERVAL '1 second', 12, 1000, 600000, 0)
+                  now() - INTERVAL '1 minute', now() - INTERVAL '1 second', 12, 1000, 600000, 0,
+                  'expiring')
                 RETURNING id";
     let id: i64 = client.query_one(sent, &[]).await.unwrap().get(0);
     let booted =

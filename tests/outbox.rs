@@ -159,7 +159,7 @@ struct Ping;
 
 impl scaffold::outbox::Message for Ping {
     const ADDRESS: scaffold::outbox::Address = scaffold::outbox::Address::new("ping");
-    const TIME_TO_LIVE: Option<scaffold::outbox::TimeToLive> = None;
+    const KIND: scaffold::outbox::Kind = scaffold::outbox::Kind::Lasting;
 }
 
 impl scaffold::outbox::Outside for Ping {
@@ -279,7 +279,7 @@ struct Applied {
 
 impl scaffold::outbox::Message for Applied {
     const ADDRESS: scaffold::outbox::Address = scaffold::outbox::Address::new("applied");
-    const TIME_TO_LIVE: Option<scaffold::outbox::TimeToLive> = None;
+    const KIND: scaffold::outbox::Kind = scaffold::outbox::Kind::Lasting;
 }
 
 impl scaffold::outbox::InDatabase for Applied {
@@ -306,7 +306,7 @@ struct Touched {
 
 impl scaffold::outbox::Message for Touched {
     const ADDRESS: scaffold::outbox::Address = scaffold::outbox::Address::new("touched");
-    const TIME_TO_LIVE: Option<scaffold::outbox::TimeToLive> = None;
+    const KIND: scaffold::outbox::Kind = scaffold::outbox::Kind::Lasting;
 }
 
 struct Touching(scaffold::outbox::MessageId);
@@ -387,7 +387,7 @@ struct Refused;
 
 impl scaffold::outbox::Message for Refused {
     const ADDRESS: scaffold::outbox::Address = scaffold::outbox::Address::new("refused");
-    const TIME_TO_LIVE: Option<scaffold::outbox::TimeToLive> = None;
+    const KIND: scaffold::outbox::Kind = scaffold::outbox::Kind::Lasting;
 }
 
 impl scaffold::outbox::Outside for Refused {
@@ -477,7 +477,7 @@ struct Once;
 
 impl scaffold::outbox::Message for Once {
     const ADDRESS: scaffold::outbox::Address = scaffold::outbox::Address::new("once");
-    const TIME_TO_LIVE: Option<scaffold::outbox::TimeToLive> = None;
+    const KIND: scaffold::outbox::Kind = scaffold::outbox::Kind::Lasting;
     const RETRY: scaffold::outbox::Policy = scaffold::outbox::Policy::new_or_panic(
         1,
         scaffold::outbox::Policy::DEFAULT.pause_first(),
@@ -542,8 +542,9 @@ struct Stale;
 
 impl scaffold::outbox::Message for Stale {
     const ADDRESS: scaffold::outbox::Address = scaffold::outbox::Address::new("stale");
-    const TIME_TO_LIVE: Option<scaffold::outbox::TimeToLive> =
-        Some(scaffold::outbox::TimeToLive::new(std::time::Duration::from_secs(4)));
+    const KIND: scaffold::outbox::Kind = scaffold::outbox::Kind::Expiring(
+        scaffold::outbox::TimeToLive::new(std::time::Duration::from_secs(4)),
+    );
 }
 
 impl scaffold::outbox::Outside for Stale {
@@ -660,7 +661,7 @@ struct Hangs;
 
 impl scaffold::outbox::Message for Hangs {
     const ADDRESS: scaffold::outbox::Address = scaffold::outbox::Address::new("hangs");
-    const TIME_TO_LIVE: Option<scaffold::outbox::TimeToLive> = None;
+    const KIND: scaffold::outbox::Kind = scaffold::outbox::Kind::Lasting;
 }
 
 impl scaffold::outbox::Outside for Hangs {
@@ -739,7 +740,7 @@ struct Held;
 
 impl scaffold::outbox::Message for Held {
     const ADDRESS: scaffold::outbox::Address = scaffold::outbox::Address::new("held");
-    const TIME_TO_LIVE: Option<scaffold::outbox::TimeToLive> = None;
+    const KIND: scaffold::outbox::Kind = scaffold::outbox::Kind::Lasting;
 }
 
 impl scaffold::outbox::Outside for Held {
@@ -794,7 +795,7 @@ struct Large {
 
 impl scaffold::outbox::Message for Large {
     const ADDRESS: scaffold::outbox::Address = scaffold::outbox::Address::new("large");
-    const TIME_TO_LIVE: Option<scaffold::outbox::TimeToLive> = None;
+    const KIND: scaffold::outbox::Kind = scaffold::outbox::Kind::Lasting;
 }
 
 impl scaffold::outbox::Outside for Large {
@@ -835,7 +836,7 @@ enum Fault {
 
 impl scaffold::outbox::Message for Faulty {
     const ADDRESS: scaffold::outbox::Address = scaffold::outbox::Address::new("faulty");
-    const TIME_TO_LIVE: Option<scaffold::outbox::TimeToLive> = None;
+    const KIND: scaffold::outbox::Kind = scaffold::outbox::Kind::Lasting;
 }
 
 impl scaffold::outbox::Outside for Faulty {
@@ -879,8 +880,9 @@ async fn a_payload_that_is_not_its_type_puts_its_message_back() {
     client
         .batch_execute(
             "INSERT INTO outbox (address, payload, created_at, attempts, available_at, tries_max,
-               pause_first_ms, pause_max_ms, revivals)
-             VALUES ('faulty', '{\"fault\": \"Unknown\"}', now(), 0, now(), 12, 1000, 600000, 0)",
+               pause_first_ms, pause_max_ms, revivals, kind)
+             VALUES ('faulty', '{\"fault\": \"Unknown\"}', now(), 0, now(), 12, 1000, 600000, 0,
+               'lasting')",
         )
         .await
         .unwrap();
@@ -932,7 +934,7 @@ struct Slow;
 
 impl scaffold::outbox::Message for Slow {
     const ADDRESS: scaffold::outbox::Address = scaffold::outbox::Address::new("slow");
-    const TIME_TO_LIVE: Option<scaffold::outbox::TimeToLive> = None;
+    const KIND: scaffold::outbox::Kind = scaffold::outbox::Kind::Lasting;
 }
 
 impl scaffold::outbox::InDatabase for Slow {
@@ -979,7 +981,7 @@ struct Quick;
 
 impl scaffold::outbox::Message for Quick {
     const ADDRESS: scaffold::outbox::Address = scaffold::outbox::Address::new("quick");
-    const TIME_TO_LIVE: Option<scaffold::outbox::TimeToLive> = None;
+    const KIND: scaffold::outbox::Kind = scaffold::outbox::Kind::Lasting;
 }
 
 impl scaffold::outbox::Outside for Quick {
@@ -999,7 +1001,7 @@ struct Stuck;
 
 impl scaffold::outbox::Message for Stuck {
     const ADDRESS: scaffold::outbox::Address = scaffold::outbox::Address::new("stuck");
-    const TIME_TO_LIVE: Option<scaffold::outbox::TimeToLive> = None;
+    const KIND: scaffold::outbox::Kind = scaffold::outbox::Kind::Lasting;
 }
 
 impl scaffold::outbox::InDatabase for Stuck {

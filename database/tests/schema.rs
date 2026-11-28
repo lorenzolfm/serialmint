@@ -22,10 +22,10 @@ const FIXTURES: &str = "
     );
     INSERT INTO outbox (
       address, payload, created_at, attempts, available_at, tries_max, pause_first_ms,
-      pause_max_ms, revivals
+      pause_max_ms, revivals, kind
     ) VALUES (
       'a-message', '{\"n\": 1}', '2026-11-08 12:00:00+00', 0, '2026-11-08 12:00:00+00', 12, 1000,
-      600000, 0
+      600000, 0, 'lasting'
     );
     INSERT INTO admin_users (
       public_id, created_at, email, email_blind_index, created_on_host
@@ -424,9 +424,9 @@ const REFUSALS: &[(&str, &str, tokio_postgres::error::SqlState)] = &[
     (
         "a message's id that the code gives",
         "INSERT INTO outbox (id, address, payload, created_at, attempts, available_at, tries_max,
-           pause_first_ms, pause_max_ms, revivals)
+           pause_first_ms, pause_max_ms, revivals, kind)
          SELECT id + 1, address, payload, created_at, attempts, available_at, tries_max,
-         pause_first_ms, pause_max_ms, revivals FROM outbox",
+         pause_first_ms, pause_max_ms, revivals, kind FROM outbox",
         tokio_postgres::error::SqlState::GENERATED_ALWAYS,
     ),
     (
@@ -437,19 +437,19 @@ const REFUSALS: &[(&str, &str, tokio_postgres::error::SqlState)] = &[
     (
         "a row of outbox with no id",
         "INSERT INTO outbox (id, address, payload, created_at, attempts, available_at, tries_max,
-           pause_first_ms, pause_max_ms, revivals)
+           pause_first_ms, pause_max_ms, revivals, kind)
          OVERRIDING SYSTEM VALUE
          SELECT NULL, address, payload, created_at, attempts, available_at, tries_max,
-         pause_first_ms, pause_max_ms, revivals FROM outbox",
+         pause_first_ms, pause_max_ms, revivals, kind FROM outbox",
         tokio_postgres::error::SqlState::NOT_NULL_VIOLATION,
     ),
     (
         "a second message of one id",
         "INSERT INTO outbox (id, address, payload, created_at, attempts, available_at, tries_max,
-           pause_first_ms, pause_max_ms, revivals)
+           pause_first_ms, pause_max_ms, revivals, kind)
          OVERRIDING SYSTEM VALUE
          SELECT id, address, payload, created_at, attempts, available_at, tries_max,
-         pause_first_ms, pause_max_ms, revivals FROM outbox",
+         pause_first_ms, pause_max_ms, revivals, kind FROM outbox",
         tokio_postgres::error::SqlState::UNIQUE_VIOLATION,
     ),
     (
@@ -505,58 +505,59 @@ const REFUSALS: &[(&str, &str, tokio_postgres::error::SqlState)] = &[
     ),
     (
         "a message that expires as it is sent",
-        "UPDATE outbox SET expires_at = created_at",
+        "UPDATE outbox SET kind = 'expiring', expires_at = created_at",
         tokio_postgres::error::SqlState::CHECK_VIOLATION,
     ),
     (
         "a message never tried, due at its expiry",
-        "UPDATE outbox SET created_at = created_at - INTERVAL '1 hour', expires_at = available_at",
+        "UPDATE outbox SET created_at = created_at - INTERVAL '1 hour',
+           kind = 'expiring', expires_at = available_at",
         tokio_postgres::error::SqlState::CHECK_VIOLATION,
     ),
     (
         "a message put back, due at its expiry",
-        "UPDATE outbox SET created_at = created_at - INTERVAL '1 hour', expires_at = available_at,
+        "UPDATE outbox SET created_at = created_at - INTERVAL '1 hour',
+           kind = 'expiring', expires_at = available_at,
            attempts = 1, last_error = 'refused'",
         tokio_postgres::error::SqlState::CHECK_VIOLATION,
     ),
     (
-        "an expired message with no expiry",
-        "UPDATE outbox SET expired_at = created_at",
-        tokio_postgres::error::SqlState::CHECK_VIOLATION,
-    ),
-    (
         "an expired message that a claim holds",
-        "UPDATE outbox SET expires_at = created_at + INTERVAL '1 second', expired_at = created_at,
+        "UPDATE outbox SET kind = 'expiring',
+           expires_at = created_at + INTERVAL '1 second', expired_at = created_at,
            attempts = 1, claim = '0190a1b2-c3d4-7e5f-8a6b-7c8d9e0f1a2b'",
         tokio_postgres::error::SqlState::CHECK_VIOLATION,
     ),
     (
         "a message both dead and expired",
-        "UPDATE outbox SET expires_at = created_at + INTERVAL '1 second', expired_at = created_at,
+        "UPDATE outbox SET kind = 'expiring',
+           expires_at = created_at + INTERVAL '1 second', expired_at = created_at,
            attempts = 1, dead_at = created_at, last_error = 'refused'",
         tokio_postgres::error::SqlState::CHECK_VIOLATION,
     ),
     (
         "an expired message tried, with no error",
-        "UPDATE outbox SET expires_at = created_at + INTERVAL '1 second',
+        "UPDATE outbox SET kind = 'expiring', expires_at = created_at + INTERVAL '1 second',
            expired_at = created_at + INTERVAL '1 second', attempts = 1",
         tokio_postgres::error::SqlState::CHECK_VIOLATION,
     ),
     (
         "an expired message never tried, with an error",
-        "UPDATE outbox SET expires_at = created_at + INTERVAL '1 second',
+        "UPDATE outbox SET kind = 'expiring', expires_at = created_at + INTERVAL '1 second',
            expired_at = created_at + INTERVAL '1 second', last_error = 'refused'",
         tokio_postgres::error::SqlState::CHECK_VIOLATION,
     ),
     (
         "a message claimed at its expiry",
-        "UPDATE outbox SET expires_at = created_at + INTERVAL '1 second', attempts = 1,
+        "UPDATE outbox SET kind = 'expiring',
+           expires_at = created_at + INTERVAL '1 second', attempts = 1,
            claim = '01a1bb07-9de8-7e5f-8a6b-7c8d9e0f1a2b'",
         tokio_postgres::error::SqlState::CHECK_VIOLATION,
     ),
     (
         "a message that expires past a week after it is sent",
-        "UPDATE outbox SET expires_at = created_at + INTERVAL '168 hours 1 microsecond'",
+        "UPDATE outbox SET kind = 'expiring',
+           expires_at = created_at + INTERVAL '168 hours 1 microsecond'",
         tokio_postgres::error::SqlState::CHECK_VIOLATION,
     ),
     (
@@ -564,6 +565,7 @@ const REFUSALS: &[(&str, &str, tokio_postgres::error::SqlState)] = &[
         "SET LOCAL TimeZone = 'Europe/Berlin';
          UPDATE outbox SET created_at = '2026-10-21 12:00:00+00',
            available_at = '2026-10-21 12:00:00+00',
+           kind = 'expiring',
            expires_at = TIMESTAMPTZ '2026-10-21 12:00:00+00' + INTERVAL '168 hours 1 microsecond'",
         tokio_postgres::error::SqlState::CHECK_VIOLATION,
     ),
@@ -594,7 +596,8 @@ const REFUSALS: &[(&str, &str, tokio_postgres::error::SqlState)] = &[
     ),
     (
         "a revived message, expired with no error",
-        "UPDATE outbox SET revivals = 1, expires_at = created_at + INTERVAL '1 second',
+        "UPDATE outbox SET revivals = 1,
+           kind = 'expiring', expires_at = created_at + INTERVAL '1 second',
            expired_at = created_at + INTERVAL '1 second'",
         tokio_postgres::error::SqlState::CHECK_VIOLATION,
     ),
@@ -909,19 +912,41 @@ async fn lets_through_each_statement_at_the_edge_of_an_expiry_s_rule() {
         ),
         (
             "a message claimed the millisecond before its expiry",
-            "UPDATE outbox SET expires_at = created_at + INTERVAL '1 second', attempts = 1,
+            "UPDATE outbox SET kind = 'expiring',
+               expires_at = created_at + INTERVAL '1 second', attempts = 1,
                claim = '01a1bb07-9de7-7e5f-8a6b-7c8d9e0f1a2b'",
         ),
         (
             "a message that expires a week after it is sent",
-            "UPDATE outbox SET expires_at = created_at + INTERVAL '168 hours'",
+            "UPDATE outbox SET kind = 'expiring', expires_at = created_at + INTERVAL '168 hours'",
         ),
         (
             "a message that expires a week after it is sent, across the clocks going forward",
             "SET LOCAL TimeZone = 'Europe/Berlin';
              UPDATE outbox SET created_at = '2026-03-25 12:00:00+00',
                available_at = '2026-03-25 12:00:00+00',
+               kind = 'expiring',
                expires_at = TIMESTAMPTZ '2026-03-25 12:00:00+00' + INTERVAL '168 hours'",
+        ),
+        (
+            "an expiring message dead the microsecond before its expiry",
+            "UPDATE outbox SET kind = 'expiring',
+               expires_at = created_at + INTERVAL '1 second',
+               attempts = 12, last_error = 'refused',
+               dead_at = created_at + INTERVAL '1 second' - INTERVAL '1 microsecond'",
+        ),
+        (
+            "a message whose non-last try fails and expires before its expiry",
+            "UPDATE outbox SET kind = 'expiring',
+               expires_at = created_at + INTERVAL '2 seconds',
+               attempts = 1, last_error = 'refused', expired_at = created_at",
+        ),
+        (
+            "a message whose last try fails at its expiry",
+            "UPDATE outbox SET kind = 'expiring',
+               expires_at = created_at + INTERVAL '1 second',
+               attempts = 12, last_error = 'refused',
+               expired_at = created_at + INTERVAL '1 second'",
         ),
     ];
 
@@ -947,6 +972,112 @@ async fn a_refused_pause_names_the_rule_it_breaks() {
         refused,
         Some((&tokio_postgres::error::SqlState::CHECK_VIOLATION, Some("outbox_pauses_ordered")))
     );
+}
+
+#[tokio::test]
+async fn a_message_whose_kind_and_expiry_disagree_is_refused_by_the_rule_that_ties_them() {
+    let (_test_database, client) = setup().await.unwrap();
+    let disagreeing = [
+        (
+            "a lasting message with an expiry",
+            "UPDATE outbox SET expires_at = created_at + INTERVAL '1 second'",
+        ),
+        ("an expiring message with no expiry", "UPDATE outbox SET kind = 'expiring'"),
+    ];
+    let mut wrong = refused_by(&client, &disagreeing, "outbox_expiry_of_its_kind").await;
+    let expired = [
+        ("an expired lasting message", "UPDATE outbox SET expired_at = created_at"),
+        (
+            "an expiring message dead at its expiry",
+            "UPDATE outbox SET kind = 'expiring',
+               expires_at = created_at + INTERVAL '1 second',
+               attempts = 12, last_error = 'refused',
+               dead_at = created_at + INTERVAL '1 second'",
+        ),
+        (
+            "an unattempted message expired before its expiry",
+            "UPDATE outbox SET kind = 'expiring',
+               expires_at = created_at + INTERVAL '1 second',
+               expired_at = created_at + INTERVAL '1 second' - INTERVAL '1 microsecond'",
+        ),
+        (
+            "a last try expired before its expiry",
+            "UPDATE outbox SET kind = 'expiring',
+               expires_at = created_at + INTERVAL '1 second',
+               attempts = 12, last_error = 'refused',
+               expired_at = created_at + INTERVAL '1 second' - INTERVAL '1 microsecond'",
+        ),
+        (
+            "a first claim with an error",
+            "UPDATE outbox SET attempts = 1, last_error = 'refused',
+               claim = '0190a1b2-c3d4-7e5f-8a6b-7c8d9e0f1a2b'",
+        ),
+        (
+            "a revived claim with no error",
+            "UPDATE outbox SET attempts = 1, revivals = 1,
+               claim = '0190a1b2-c3d4-7e5f-8a6b-7c8d9e0f1a2b'",
+        ),
+    ];
+    wrong.extend(refused_by(&client, &expired, "outbox_state").await);
+    let ttl = [
+        (
+            "an expiry short of a second",
+            "UPDATE outbox SET kind = 'expiring',
+               expires_at = created_at + INTERVAL '999 milliseconds'",
+        ),
+        (
+            "an expiry of part of a second",
+            "UPDATE outbox SET kind = 'expiring',
+               expires_at = created_at + INTERVAL '1 second 500 milliseconds'",
+        ),
+    ];
+    wrong.extend(refused_by(&client, &ttl, "outbox_expires_after_sent").await);
+    let ordered = [
+        (
+            "a message available before it was sent",
+            "UPDATE outbox SET available_at = created_at - INTERVAL '1 microsecond'",
+        ),
+        (
+            "a message dead before it was sent",
+            "UPDATE outbox SET attempts = 12, last_error = 'refused',
+               dead_at = created_at - INTERVAL '1 microsecond'",
+        ),
+        (
+            "a message expired before it was sent",
+            "UPDATE outbox SET kind = 'expiring',
+               expires_at = created_at + INTERVAL '1 second',
+               attempts = 1, last_error = 'refused',
+               expired_at = created_at - INTERVAL '1 microsecond'",
+        ),
+        (
+            "a message with infinite created_at",
+            "UPDATE outbox SET created_at = 'infinity', available_at = 'infinity'",
+        ),
+        ("a message with infinite available_at", "UPDATE outbox SET available_at = 'infinity'"),
+        (
+            "a message with infinite dead_at",
+            "UPDATE outbox SET attempts = 12, last_error = 'refused', dead_at = 'infinity'",
+        ),
+        (
+            "a message with infinite expired_at",
+            "UPDATE outbox SET kind = 'expiring',
+               expires_at = created_at + INTERVAL '1 second', expired_at = 'infinity'",
+        ),
+    ];
+    wrong.extend(refused_by(&client, &ordered, "outbox_timestamps_ordered").await);
+    let id = [(
+        "a message with a zero id",
+        "INSERT INTO outbox (id, address, payload, created_at, attempts, available_at, tries_max,
+           pause_first_ms, pause_max_ms, revivals, kind)
+         OVERRIDING SYSTEM VALUE
+         SELECT 0, address, payload, created_at, attempts, available_at, tries_max,
+           pause_first_ms, pause_max_ms, revivals, kind FROM outbox",
+    )];
+    wrong.extend(refused_by(&client, &id, "outbox_id_positive").await);
+    let unnamed = client.batch_execute("UPDATE outbox SET kind = 'forever'").await.unwrap_err();
+    let unnamed = unnamed.as_db_error().map(tokio_postgres::error::DbError::code);
+    assert_eq!(unnamed, Some(&tokio_postgres::error::SqlState::INVALID_TEXT_REPRESENTATION));
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
 #[tokio::test]
@@ -1004,7 +1135,7 @@ async fn lets_through_each_statement_at_the_edge_of_a_retry_policy_s_rule() {
         (
             "a revived message, expired with its error",
             "UPDATE outbox SET revivals = 1, last_error = 'refused',
-               expires_at = created_at + INTERVAL '1 second',
+               kind = 'expiring', expires_at = created_at + INTERVAL '1 second',
                expired_at = created_at + INTERVAL '1 second'",
         ),
     ];
@@ -1059,6 +1190,7 @@ const NOT_NULL_COLUMNS: &[(&str, &str)] = &[
     ("outbox", "pause_first_ms"),
     ("outbox", "pause_max_ms"),
     ("outbox", "revivals"),
+    ("outbox", "kind"),
     ("admin_users", "public_id"),
     ("admin_users", "created_at"),
     ("admin_users", "email"),
