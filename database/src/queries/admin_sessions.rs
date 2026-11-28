@@ -195,18 +195,22 @@ pub async fn find_by_token(
     row.map(Session::from_row).transpose()
 }
 
+fn open() -> diesel::dsl::IsNull<crate::schema::admin_sessions::ended_at> {
+    crate::schema::admin_sessions::ended_at.is_null()
+}
+
 pub async fn touch(
     connection: &mut crate::WriteConnection<'_>,
     id: crate::types::AdminSessionId,
 ) -> Result<(), crate::Error> {
     let now = connection.now();
-    let open = crate::schema::admin_sessions::table
+    let session = crate::schema::admin_sessions::table
         .find(id)
-        .filter(crate::schema::admin_sessions::ended_at.is_null())
+        .filter(open())
         .filter(crate::schema::admin_sessions::last_seen_at.le(now))
         .filter(crate::schema::admin_sessions::last_seen_at.gt(now.get() - IDLE_MAX))
         .filter(crate::schema::admin_sessions::created_at.gt(now.get() - LIFE_MAX));
-    diesel::update(open)
+    diesel::update(session)
         .set(crate::schema::admin_sessions::last_seen_at.eq(now))
         .execute_one(connection)
         .await
@@ -217,9 +221,8 @@ pub async fn end(
     id: crate::types::AdminSessionId,
     end: End,
 ) -> Result<(), crate::Error> {
-    let open = crate::schema::admin_sessions::ended_at.is_null();
     let now = connection.now();
-    diesel::update(crate::schema::admin_sessions::table.find(id).filter(open))
+    diesel::update(crate::schema::admin_sessions::table.find(id).filter(open()))
         .set((
             crate::schema::admin_sessions::token_sha256.eq(None::<TokenDigest>),
             crate::schema::admin_sessions::ended_at.eq(now),
@@ -235,8 +238,7 @@ pub async fn end_of(
     end: End,
 ) -> Result<(), crate::Error> {
     let theirs = crate::schema::admin_sessions::admin_user_id.eq(admin_user_id);
-    let open = crate::schema::admin_sessions::ended_at.is_null();
-    let session = crate::schema::admin_sessions::table.filter(theirs).filter(open);
+    let session = crate::schema::admin_sessions::table.filter(theirs).filter(open());
     let Some(row) = session.select(Row::as_select()).load_at_most_one(connection).await? else {
         return Ok(());
     };

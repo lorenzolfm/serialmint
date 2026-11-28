@@ -332,11 +332,11 @@ mod tests {
         );
         assert_eq!(email_blind_index, blind_index::Tag::as_bytes(&tag));
         let hasher = hasher();
-        let verified = hasher.slot().unwrap().verify(&admin.password, &password_hash);
-        assert_eq!(verified, Ok(password::Verified::Matches { rehash: false }));
+        let verified = hasher.slot().unwrap().verify(admin.password, &password_hash);
+        assert!(matches!(verified, Ok(password::Verified::Current)), "{verified:?}");
         let other = password::Password::generate().unwrap();
-        let verified = hasher.slot().unwrap().verify(&other, &password_hash);
-        assert_eq!(verified, Ok(password::Verified::Wrong));
+        let verified = hasher.slot().unwrap().verify(other, &password_hash);
+        assert!(matches!(verified, Ok(password::Verified::Wrong)), "{verified:?}");
     }
 
     #[tokio::test]

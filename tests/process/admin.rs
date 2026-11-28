@@ -112,8 +112,8 @@ async fn admin_create_makes_an_admin_and_shows_its_password_once() {
     assert_eq!(admins(&client).await.len(), 1);
     let shown = password::Password::try_from(password.to_owned()).unwrap();
     let hasher = password::Hasher::new(std::num::NonZeroU8::MIN);
-    let verified = hasher.slot().unwrap().verify(&shown, &hash);
-    assert_eq!(verified, Ok(password::Verified::Matches { rehash: false }));
+    let verified = hasher.slot().unwrap().verify(shown, &hash);
+    assert!(matches!(verified, Ok(password::Verified::Current)), "{verified:?}");
 }
 
 #[tokio::test]

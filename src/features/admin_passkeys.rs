@@ -229,7 +229,8 @@ pub async fn begin_add(
                 std::ops::ControlFlow::Continue(admin) => admin,
                 std::ops::ControlFlow::Break(refused) => return Ok(Beginning::Refused(refused)),
             };
-        let live = database::queries::admin_user_passkeys::live(connection, admin.id()).await?;
+        let live =
+            database::queries::admin_user_passkeys::list_live(connection, admin.id()).await?;
         if live.len() >= usize::from(LIVE_MAX) {
             return Ok(Beginning::TooMany);
         }
@@ -366,7 +367,7 @@ async fn record_add(
         std::ops::ControlFlow::Continue(passed) => passed,
         std::ops::ControlFlow::Break(refused) => return Ok(AddOutcome::Refused(refused)),
     };
-    let live = database::queries::admin_user_passkeys::live(connection, admin_id).await?;
+    let live = database::queries::admin_user_passkeys::list_live(connection, admin_id).await?;
     if live.len() >= usize::from(LIVE_MAX) {
         return Ok(AddOutcome::TooMany);
     }
@@ -423,7 +424,8 @@ pub async fn list(
                     return Ok(ListOutcome::MustChangePassword);
                 },
             };
-        let live = database::queries::admin_user_passkeys::live(connection, admin.id()).await?;
+        let live =
+            database::queries::admin_user_passkeys::list_live(connection, admin.id()).await?;
         let listed = live
             .into_iter()
             .map(|passkey| {
@@ -532,7 +534,8 @@ pub async fn begin_step_up(
             std::ops::ControlFlow::Continue(admin) => admin,
             std::ops::ControlFlow::Break(refused) => return Ok(StepUpBeginning::Refused(refused)),
         };
-        let live = database::queries::admin_user_passkeys::live(connection, admin.id()).await?;
+        let live =
+            database::queries::admin_user_passkeys::list_live(connection, admin.id()).await?;
         if live.is_empty() {
             return Ok(StepUpBeginning::NoPasskey);
         }
@@ -586,7 +589,8 @@ pub async fn remove_all(
         let Some(admin) = admin.active() else {
             return Ok(RemoveAllOutcome::Deactivated);
         };
-        let live = database::queries::admin_user_passkeys::live(connection, admin.id()).await?;
+        let live =
+            database::queries::admin_user_passkeys::list_live(connection, admin.id()).await?;
         if live.is_empty() {
             return Ok(RemoveAllOutcome::NoPasskey);
         }

@@ -170,7 +170,7 @@ impl Setup {
     ) -> Result<database::queries::outbox::DeadPage, database::Error> {
         self.database
             .read(async |connection| {
-                database::queries::outbox::dead(connection, address, after).await
+                database::queries::outbox::list_dead(connection, address, after).await
             })
             .await
     }

@@ -63,13 +63,25 @@ impl Enrolment {
     }
 }
 
+fn pending() -> diesel::dsl::IsNull<crate::schema::admin_user_totp_enrolments::ended_at> {
+    crate::schema::admin_user_totp_enrolments::ended_at.is_null()
+}
+
+fn on() -> diesel::dsl::IsNull<crate::schema::admin_user_totps::removed_at> {
+    crate::schema::admin_user_totps::removed_at.is_null()
+}
+
+fn usable() -> diesel::dsl::IsNotNull<crate::schema::admin_user_recovery_codes::code_blind_index> {
+    crate::schema::admin_user_recovery_codes::code_blind_index.is_not_null()
+}
+
 pub async fn pending_enrolment(
     connection: &mut crate::ReadConnection<'_>,
     admin_user_id: crate::types::AdminUserId,
 ) -> Result<Option<Enrolment>, crate::Error> {
     let row = crate::schema::admin_user_totp_enrolments::table
         .filter(crate::schema::admin_user_totp_enrolments::admin_user_id.eq(admin_user_id))
-        .filter(crate::schema::admin_user_totp_enrolments::ended_at.is_null())
+        .filter(pending())
         .select(EnrolmentRow::as_select())
         .load_at_most_one(connection)
         .await?;
@@ -110,9 +122,8 @@ pub async fn end_enrolment(
     id: crate::types::AdminTotpEnrolmentId,
     end: EnrolmentEnd,
 ) -> Result<(), crate::Error> {
-    let pending = crate::schema::admin_user_totp_enrolments::ended_at.is_null();
     let now = connection.now();
-    diesel::update(crate::schema::admin_user_totp_enrolments::table.find(id).filter(pending))
+    diesel::update(crate::schema::admin_user_totp_enrolments::table.find(id).filter(pending()))
         .set((
             crate::schema::admin_user_totp_enrolments::secret
                 .eq(None::<crate::types::SealedBytea<SecretClass>>),
@@ -179,7 +190,7 @@ pub async fn find_on(
     let ids: Vec<crate::types::AdminUserId> = admin_user_id.into_iter().collect();
     let row = crate::schema::admin_user_totps::table
         .filter(crate::schema::admin_user_totps::admin_user_id.eq_any(ids))
-        .filter(crate::schema::admin_user_totps::removed_at.is_null())
+        .filter(on())
         .select(TotpRow::as_select())
         .load_at_most_one(connection)
         .await?;
@@ -244,7 +255,7 @@ pub async fn advance(
     diesel::update(
         crate::schema::admin_user_totps::table
             .find(id)
-            .filter(crate::schema::admin_user_totps::removed_at.is_null())
+            .filter(on())
             .filter(crate::schema::admin_user_totps::last_step.lt(step))
             .filter(crate::schema::admin_user_totps::last_step_at.lt(now)),
     )
@@ -302,9 +313,7 @@ pub async fn use_recovery_code(
     attempt: crate::types::AdminAuthAttemptId,
 ) -> Result<(), crate::Error> {
     diesel::update(
-        crate::schema::admin_user_recovery_codes::table
-            .find((totp_id, slot.0))
-            .filter(crate::schema::admin_user_recovery_codes::code_blind_index.is_not_null()),
+        crate::schema::admin_user_recovery_codes::table.find((totp_id, slot.0)).filter(usable()),
     )
     .set((
         crate::schema::admin_user_recovery_codes::code_blind_index
@@ -320,21 +329,18 @@ pub async fn remove(
     id: crate::types::AdminTotpId,
 ) -> Result<(), crate::Error> {
     let now = connection.now();
-    diesel::update(
-        crate::schema::admin_user_totps::table
-            .find(id)
-            .filter(crate::schema::admin_user_totps::removed_at.is_null()),
-    )
-    .set((
-        crate::schema::admin_user_totps::secret.eq(None::<crate::types::SealedBytea<SecretClass>>),
-        crate::schema::admin_user_totps::removed_at.eq(now),
-    ))
-    .execute_one(connection)
-    .await?;
+    diesel::update(crate::schema::admin_user_totps::table.find(id).filter(on()))
+        .set((
+            crate::schema::admin_user_totps::secret
+                .eq(None::<crate::types::SealedBytea<SecretClass>>),
+            crate::schema::admin_user_totps::removed_at.eq(now),
+        ))
+        .execute_one(connection)
+        .await?;
     diesel::update(
         crate::schema::admin_user_recovery_codes::table
             .filter(crate::schema::admin_user_recovery_codes::admin_user_totp_id.eq(id))
-            .filter(crate::schema::admin_user_recovery_codes::code_blind_index.is_not_null()),
+            .filter(usable()),
     )
     .set(
         crate::schema::admin_user_recovery_codes::code_blind_index

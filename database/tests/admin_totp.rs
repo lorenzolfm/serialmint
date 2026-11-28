@@ -237,6 +237,13 @@ async fn an_enrolment_is_pending_with_its_secret_until_the_next_replaces_it_or_f
     let second = setup.enrol(admin, 2).await.unwrap();
     assert_eq!(setup.texts(ENROLMENTS).await.unwrap(), ["replaced f", "pending t"]);
     assert_eq!(setup.pending(admin).await.unwrap().map(|pending| pending.id), Some(second));
+    let ended_again = setup.database.write(async move |connection| {
+        let expired = database::queries::admin_user_totps::EnrolmentEnd::Expired;
+        database::queries::admin_user_totps::end_enrolment(connection, first, expired).await
+    });
+    let ended_again = ended_again.await.unwrap_err();
+    assert!(matches!(ended_again, database::Error::RowCount { .. }), "{ended_again:?}");
+    assert_eq!(setup.texts(ENROLMENTS).await.unwrap(), ["replaced f", "pending t"]);
     setup.pass(database::queries::admin_user_totps::ENROLMENT_LIFE);
     setup.enrol(admin, 3).await.unwrap();
     assert_eq!(setup.texts(ENROLMENTS).await.unwrap(), ["replaced f", "expired f", "pending t"]);
@@ -333,7 +340,8 @@ async fn a_totp_s_last_step_moves_only_forward() {
             let fresh: Fresh =
                 database::queries::admin_user_auth_attempts::Attempt::change_password;
             spend_step(connection, admin, totp.id, fresh, totp::Step::new(step)).await?;
-            database::queries::admin_user_passwords::choose(connection, admin, &hash).await
+            let held = database::queries::admin_users::find(connection, admin).await?.password.hash;
+            database::queries::admin_user_passwords::choose(connection, admin, &held, &hash).await
         });
         advanced.await
     };
@@ -391,7 +399,8 @@ async fn a_recovery_code_is_found_by_its_tag_in_its_own_totp_and_used_once() {
                 connection, totp.id, slot, attempt,
             )
             .await?;
-            database::queries::admin_user_passwords::choose(connection, admin, &hash).await
+            let held = database::queries::admin_users::find(connection, admin).await?.password.hash;
+            database::queries::admin_user_passwords::choose(connection, admin, &held, &hash).await
         });
         used.await
     };
@@ -453,6 +462,13 @@ async fn a_removed_totp_keeps_its_row_and_its_codes_without_secret_or_tags() {
     let tags =
         "SELECT count(*)::text FROM admin_user_recovery_codes WHERE code_blind_index IS NULL";
     assert_eq!(setup.texts(tags).await.unwrap(), ["10"]);
+    setup.pass(std::time::Duration::from_secs(1));
+    let removed_again = setup.database.write(async |connection| {
+        database::queries::admin_user_totps::remove(connection, totp.id).await
+    });
+    let removed_again = removed_again.await.unwrap_err();
+    assert!(matches!(removed_again, database::Error::RowCount { .. }), "{removed_again:?}");
+    assert_eq!(setup.texts(row).await.unwrap(), ["t t"]);
     setup.enrol(admin, 2).await.unwrap();
     assert!(setup.pending(admin).await.unwrap().is_some());
 }
@@ -700,7 +716,7 @@ async fn an_outcome_is_deactivated_then_locked_out_then_the_password_then_the_se
             );
         }
     }
-    let verified = [password::Verified::Matches { rehash: true }, password::Verified::Wrong];
+    let verified = [password::Verified::Current, password::Verified::Wrong];
     let checks: Vec<_> = verified
         .iter()
         .map(database::queries::admin_user_auth_attempts::PasswordCheck::from)

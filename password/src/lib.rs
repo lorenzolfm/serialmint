@@ -258,24 +258,32 @@ impl Slot {
         Ok(self.hash_with_salt(password.expose().as_bytes(), &salt))
     }
 
-    pub fn verify(mut self, password: &Password, stored: &str) -> Result<Verified, VerifyError> {
-        self.verify_bytes(password.expose().as_bytes(), stored)
+    pub fn verify(mut self, password: Password, stored: &str) -> Result<Verified, VerifyError> {
+        let check = self.check(password.expose().as_bytes(), stored)?;
+        Ok(check.verified(password, stored))
     }
 
     pub fn verify_and_keep(
         mut self,
-        password: &Password,
+        password: Password,
         stored: &str,
     ) -> (Result<Verified, VerifyError>, Self) {
-        let verified = self.verify_bytes(password.expose().as_bytes(), stored);
+        let check = self.check(password.expose().as_bytes(), stored);
         self.memory.zeroize();
-        (verified, self)
+        (check.map(|check| check.verified(password, stored)), self)
     }
 
     #[must_use]
-    pub fn refuse(mut self, password: &Password) -> Verified {
-        self.verify_bytes(password.expose().as_bytes(), REFUSED)
+    pub fn refuse(self, password: Password) -> Verified {
+        self.verify(password, REFUSED)
             .unwrap_or_else(|error| unreachable!("the code's own hash is checked: {error}"))
+    }
+
+    pub fn rehash(self, weaker: Weaker) -> Result<Rehashed, HashError> {
+        let Weaker { password, stored } = weaker;
+        let hash = self.hash(&password)?;
+        assert_ne!(hash.as_str(), stored, "a rehash is a hash under other parameters");
+        Ok(Rehashed { replaces: stored, hash })
     }
 
     fn hash_with_salt(mut self, password: &[u8], salt: &[u8; SALT_BYTES]) -> Hash {
@@ -297,16 +305,16 @@ impl Slot {
         Hash(hashed.to_string())
     }
 
-    fn verify_bytes(&mut self, password: &[u8], stored: &str) -> Result<Verified, VerifyError> {
+    fn check(&mut self, password: &[u8], stored: &str) -> Result<Check, VerifyError> {
         let parsed = argon2::PasswordHash::new(stored).map_err(|_| VerifyError::NotPhc)?;
         let Stored { standing, parameters, salt, expected } = stored_of(&parsed)?;
         let output = argon2id(&mut self.memory, &parameters, password, salt);
         let output = argon2::password_hash::phc::Output::new(&output)
             .unwrap_or_else(|error| unreachable!("a hash encodes: {error}"));
         if bool::from(output.ct_eq(expected)) {
-            Ok(Verified::Matches { rehash: standing == Standing::Weaker })
+            Ok(Check::Matches(standing))
         } else {
-            Ok(Verified::Wrong)
+            Ok(Check::Wrong)
         }
     }
 }
@@ -336,9 +344,64 @@ fn argon2id(
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub enum Verified {
-    Matches { rehash: bool },
+enum Check {
+    Matches(Standing),
     Wrong,
+}
+
+impl Check {
+    fn verified(self, password: Password, stored: &str) -> Verified {
+        match self {
+            Self::Matches(Standing::Current) => Verified::Current,
+            Self::Matches(Standing::Weaker) => {
+                Verified::Weaker(Weaker { password, stored: stored.to_owned() })
+            },
+            Self::Wrong => Verified::Wrong,
+        }
+    }
+}
+
+#[derive(Debug)]
+pub enum Verified {
+    Current,
+    Weaker(Weaker),
+    Wrong,
+}
+
+pub struct Weaker {
+    password: Password,
+    stored: String,
+}
+
+const _: fn(&Weaker) = |weaker| wipes(&weaker.password);
+
+impl std::fmt::Debug for Weaker {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("Weaker(..)")
+    }
+}
+
+pub struct Rehashed {
+    replaces: String,
+    hash: Hash,
+}
+
+impl std::fmt::Debug for Rehashed {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("Rehashed(..)")
+    }
+}
+
+impl Rehashed {
+    #[must_use]
+    pub fn replaces(&self) -> &str {
+        &self.replaces
+    }
+
+    #[must_use]
+    pub fn hash(&self) -> &Hash {
+        &self.hash
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -434,12 +497,12 @@ mod tests {
         argon2.hash_password_with_salt(password, &[7; crate::SALT_BYTES]).unwrap().to_string()
     }
 
-    fn verify_bytes(
+    fn check(
         hasher: &crate::Hasher,
         password: &[u8],
         stored: &str,
-    ) -> Result<crate::Verified, crate::VerifyError> {
-        hasher.slot().unwrap().verify_bytes(password, stored)
+    ) -> Result<crate::Check, crate::VerifyError> {
+        hasher.slot().unwrap().check(password, stored)
     }
 
     fn wiped(hasher: &crate::Hasher) -> bool {
@@ -456,9 +519,9 @@ mod tests {
         let made = hasher.slot().unwrap().hash_with_salt(b"password", &[7; crate::SALT_BYTES]);
 
         assert_eq!(made.as_str(), KNOWN);
-        let matches = Ok(crate::Verified::Matches { rehash: false });
-        assert_eq!(verify_bytes(&hasher, b"password", KNOWN), matches);
-        assert_eq!(verify_bytes(&hasher, b"passwore", KNOWN), Ok(crate::Verified::Wrong));
+        let matches = Ok(crate::Check::Matches(crate::Standing::Current));
+        assert_eq!(check(&hasher, b"password", KNOWN), matches);
+        assert_eq!(check(&hasher, b"passwore", KNOWN), Ok(crate::Check::Wrong));
     }
 
     #[test]
@@ -537,34 +600,32 @@ mod tests {
         let held = hasher.slot().unwrap();
         assert_eq!(hasher.slot().err(), Some(crate::Busy));
 
-        let refused = held.refuse(&crate::Password::generate().unwrap());
+        let refused = held.refuse(crate::Password::generate().unwrap());
 
-        assert_eq!(refused, crate::Verified::Wrong);
+        assert!(matches!(refused, crate::Verified::Wrong), "{refused:?}");
         assert!(wiped(&hasher));
-        let checked = hasher
-            .slot()
-            .unwrap()
-            .refuse(&crate::Password::try_from("refused".to_owned()).unwrap());
-        assert_eq!(checked, crate::Verified::Matches { rehash: false });
+        let checked =
+            hasher.slot().unwrap().refuse(crate::Password::try_from("refused".to_owned()).unwrap());
+        assert!(matches!(checked, crate::Verified::Current), "{checked:?}");
         assert!(wiped(&hasher));
     }
 
     #[test]
     fn a_password_matches_its_hash_and_no_other_password_does() {
         let hasher = hasher();
-        let password = crate::Password::generate().unwrap();
-        let other = crate::Password::generate().unwrap();
+        let password = || crate::Password::try_from("password".to_owned()).unwrap();
+        let other = || crate::Password::try_from("passwore".to_owned()).unwrap();
 
-        let first = hasher.slot().unwrap().hash(&password).unwrap();
-        let second = hasher.slot().unwrap().hash(&password).unwrap();
+        let first = hasher.slot().unwrap().hash(&password()).unwrap();
+        let second = hasher.slot().unwrap().hash(&password()).unwrap();
 
         assert_ne!(first, second);
         for made in [&first, &second] {
             assert!(made.as_str().starts_with("$argon2id$v=19$m=65536,t=3,p=4$"));
-            let verified = hasher.slot().unwrap().verify(&password, made.as_str());
-            assert_eq!(verified, Ok(crate::Verified::Matches { rehash: false }));
-            let verified = hasher.slot().unwrap().verify(&other, made.as_str());
-            assert_eq!(verified, Ok(crate::Verified::Wrong));
+            let verified = hasher.slot().unwrap().verify(password(), made.as_str());
+            assert!(matches!(verified, Ok(crate::Verified::Current)), "{verified:?}");
+            let verified = hasher.slot().unwrap().verify(other(), made.as_str());
+            assert!(matches!(verified, Ok(crate::Verified::Wrong)), "{verified:?}");
         }
         assert_eq!(format!("{first:?}"), "Hash(..)");
     }
@@ -595,31 +656,29 @@ mod tests {
         let made = hasher.slot().unwrap().hash_with_salt(b"password", &[7; crate::SALT_BYTES]);
         assert!(wiped(&hasher));
 
-        let verified = verify_bytes(&hasher, b"password", made.as_str());
-        assert_eq!(verified, Ok(crate::Verified::Matches { rehash: false }));
+        let verified = check(&hasher, b"password", made.as_str());
+        assert_eq!(verified, Ok(crate::Check::Matches(crate::Standing::Current)));
         assert!(wiped(&hasher));
     }
 
     #[test]
     fn a_slot_kept_after_a_check_stays_held_wiped_and_hashes_again() {
         let hasher = hasher();
-        let password = crate::Password::generate().unwrap();
-        let other = crate::Password::generate().unwrap();
-        let made = hasher.slot().unwrap().hash(&password).unwrap();
+        let password = || crate::Password::try_from("password".to_owned()).unwrap();
+        let other = || crate::Password::try_from("passwore".to_owned()).unwrap();
+        let made = hasher.slot().unwrap().hash(&password()).unwrap();
 
-        for (offered, expected) in [
-            (&password, Ok(crate::Verified::Matches { rehash: false })),
-            (&other, Ok(crate::Verified::Wrong)),
-        ] {
+        for (offered, matches) in [(password(), true), (other(), false)] {
             let (verified, kept) = hasher.slot().unwrap().verify_and_keep(offered, made.as_str());
 
-            assert_eq!(verified, expected);
+            assert_eq!(matches!(verified, Ok(crate::Verified::Current)), matches, "{verified:?}");
+            assert_eq!(matches!(verified, Ok(crate::Verified::Wrong)), !matches, "{verified:?}");
             assert_eq!(hasher.slot().err(), Some(crate::Busy));
             assert!(kept.memory.iter().all(|block| block.as_ref().iter().all(|&word| word == 0)));
-            let again = kept.hash(&other).unwrap();
+            let again = kept.hash(&other()).unwrap();
             assert!(wiped(&hasher));
-            let checked = hasher.slot().unwrap().verify(&other, again.as_str());
-            assert_eq!(checked, Ok(crate::Verified::Matches { rehash: false }));
+            let checked = hasher.slot().unwrap().verify(other(), again.as_str());
+            assert!(matches!(checked, Ok(crate::Verified::Current)), "{checked:?}");
         }
     }
 
@@ -635,11 +694,33 @@ mod tests {
         for parameters in weaker {
             let stored = hash_under(argon2::Algorithm::Argon2id, parameters.clone(), b"password");
 
-            let verified = verify_bytes(&hasher, b"password", &stored);
-            assert_eq!(verified, Ok(crate::Verified::Matches { rehash: true }), "{stored}");
-            let wrong = verify_bytes(&hasher, b"passwore", &stored);
-            assert_eq!(wrong, Ok(crate::Verified::Wrong), "{stored}");
+            let verified = check(&hasher, b"password", &stored);
+            assert_eq!(verified, Ok(crate::Check::Matches(crate::Standing::Weaker)), "{stored}");
+            let wrong = check(&hasher, b"passwore", &stored);
+            assert_eq!(wrong, Ok(crate::Check::Wrong), "{stored}");
         }
+    }
+
+    #[test]
+    fn a_rehash_is_of_the_password_that_matched_under_the_parameters_and_replaces_its_hash() {
+        let hasher = hasher();
+        let parameters = argon2::Params::new(19 * 1024, 2, 1, Some(crate::HASH_BYTES)).unwrap();
+        let stored = hash_under(argon2::Algorithm::Argon2id, parameters, b"password");
+        let password = || crate::Password::try_from("password".to_owned()).unwrap();
+
+        let verified = hasher.slot().unwrap().verify(password(), &stored).unwrap();
+        let crate::Verified::Weaker(weaker) = verified else {
+            panic!("{verified:?}");
+        };
+        assert_eq!(format!("{weaker:?}"), "Weaker(..)");
+        let rehashed = hasher.slot().unwrap().rehash(weaker).unwrap();
+
+        assert_eq!(rehashed.replaces(), stored);
+        assert!(rehashed.hash().as_str().starts_with("$argon2id$v=19$m=65536,t=3,p=4$"));
+        let verified = hasher.slot().unwrap().verify(password(), rehashed.hash().as_str());
+        assert!(matches!(verified, Ok(crate::Verified::Current)), "{verified:?}");
+        assert_eq!(format!("{rehashed:?}"), "Rehashed(..)");
+        assert!(wiped(&hasher));
     }
 
     #[test]
@@ -653,7 +734,7 @@ mod tests {
             format!("$argon2id$v=19$m=65536,t=3,p=5${salt}${output}"),
         ];
         for stored in past {
-            let refused = verify_bytes(&hasher, b"password", &stored);
+            let refused = check(&hasher, b"password", &stored);
             assert_eq!(refused, Err(crate::VerifyError::PastParameters), "{stored}");
         }
     }
@@ -675,7 +756,7 @@ mod tests {
             format!("$argon2id$v=19$m=65536,t=3,p=4${salt}"),
         ];
         for stored in other {
-            let refused = verify_bytes(&hasher, b"password", &stored);
+            let refused = check(&hasher, b"password", &stored);
             assert_eq!(refused, Err(crate::VerifyError::OtherShape), "{stored}");
         }
     }
@@ -686,20 +767,17 @@ mod tests {
         let parameters = argon2::Params::new(64 * 1024, 3, 4, Some(crate::HASH_BYTES)).unwrap();
         for algorithm in [argon2::Algorithm::Argon2i, argon2::Algorithm::Argon2d] {
             let stored = hash_under(algorithm, parameters.clone(), b"password");
-            let refused = verify_bytes(&hasher, b"password", &stored);
+            let refused = check(&hasher, b"password", &stored);
             assert_eq!(refused, Err(crate::VerifyError::NotArgon2id), "{stored}");
         }
         let salt_and_output = "BwcHBwcHBwcHBwcHBwcHBw$IxQ8XQNLJVfIQnKB3y93POS66vFs3QMdfISZvazHzuo";
         let older = format!("$argon2id$v=16$m=65536,t=3,p=4${salt_and_output}");
-        assert_eq!(
-            verify_bytes(&hasher, b"password", &older),
-            Err(crate::VerifyError::NotArgon2id)
-        );
+        assert_eq!(check(&hasher, b"password", &older), Err(crate::VerifyError::NotArgon2id));
         let unversioned = format!("$argon2id$m=65536,t=3,p=4${salt_and_output}");
-        let refused = verify_bytes(&hasher, b"password", &unversioned);
+        let refused = check(&hasher, b"password", &unversioned);
         assert_eq!(refused, Err(crate::VerifyError::NotArgon2id));
         for stored in ["", "password", "$argon2id$", "$argon2id$v=19$m=x,t=3,p=4$a$b"] {
-            let refused = verify_bytes(&hasher, b"password", stored);
+            let refused = check(&hasher, b"password", stored);
             assert_eq!(refused, Err(crate::VerifyError::NotPhc), "{stored}");
         }
     }

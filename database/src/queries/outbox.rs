@@ -696,6 +696,28 @@ pub struct Expired {
     pub address: Address,
 }
 
+fn live() -> diesel::dsl::And<
+    diesel::dsl::IsNull<crate::schema::outbox::dead_at>,
+    diesel::dsl::IsNull<crate::schema::outbox::expired_at>,
+> {
+    crate::schema::outbox::dead_at.is_null().and(crate::schema::outbox::expired_at.is_null())
+}
+
+fn dead() -> diesel::dsl::IsNotNull<crate::schema::outbox::dead_at> {
+    crate::schema::outbox::dead_at.is_not_null()
+}
+
+type Unexpired = diesel::dsl::Or<
+    diesel::dsl::Eq<crate::schema::outbox::kind, StoredKind>,
+    diesel::dsl::Gt<crate::schema::outbox::expires_at, crate::TransactionAt>,
+>;
+
+fn unexpired(now: crate::TransactionAt) -> Unexpired {
+    crate::schema::outbox::kind
+        .eq(StoredKind::Lasting)
+        .or(crate::schema::outbox::expires_at.gt(now))
+}
+
 pub async fn claim(
     connection: &mut crate::WriteConnection<'_>,
     addresses: &[Address],
@@ -838,13 +860,12 @@ pub async fn claim(
         let lasting = || crate::schema::outbox::kind.eq(StoredKind::Lasting);
         let first = crate::schema::outbox::table
             .select(crate::schema::outbox::available_at)
-            .filter(crate::schema::outbox::dead_at.is_null())
-            .filter(crate::schema::outbox::expired_at.is_null())
+            .filter(live())
             .filter(
                 lasting().or(crate::schema::outbox::expires_at
                     .gt(crate::schema::outbox::available_at.nullable())),
             )
-            .filter(lasting().or(crate::schema::outbox::expires_at.gt(now)))
+            .filter(unexpired(now))
             .filter(crate::schema::outbox::address.eq_any(addresses))
             .order(crate::schema::outbox::available_at)
             .load_page(connection, std::num::NonZeroU16::MIN)
@@ -943,10 +964,7 @@ pub async fn fail(
             (back.execute_at_most_one(connection).await?, PutBack::Retry { at })
         },
         AfterFailure::Dead => {
-            let living = crate::schema::outbox::kind
-                .eq(StoredKind::Lasting)
-                .or(crate::schema::outbox::expires_at.gt(now));
-            let bury = diesel::update(ours.filter(living)).set((
+            let bury = diesel::update(ours.filter(unexpired(now))).set((
                 crate::schema::outbox::dead_at.eq(Some(now)),
                 crate::schema::outbox::claim.eq(None::<crate::types::Uuidv7>),
                 crate::schema::outbox::last_error.eq(Some(error)),
@@ -984,22 +1002,18 @@ pub async fn revive(
 ) -> Result<Revival, crate::Error> {
     assert!(addresses.len() <= ADDRESSES_MAX, "{} addresses", addresses.len());
     let now = connection.now();
-    let dead = || {
+    let dead_message = || {
         crate::schema::outbox::table
             .find(id)
-            .filter(crate::schema::outbox::dead_at.is_not_null())
+            .filter(dead())
             .filter(crate::schema::outbox::address.eq_any(addresses))
     };
-    let living = dead().filter(
-        crate::schema::outbox::kind
-            .eq(StoredKind::Lasting)
-            .or(crate::schema::outbox::expires_at.gt(now)),
-    );
-    if diesel::update(living).set(revived(now)).execute_at_most_one(connection).await? {
+    let revivable = dead_message().filter(unexpired(now));
+    if diesel::update(revivable).set(revived(now)).execute_at_most_one(connection).await? {
         crate::listen::notify(connection, crate::listen::Channel::Outbox, "").await?;
         return Ok(Revival::Revived);
     }
-    let past = dead()
+    let past = dead_message()
         .select(crate::schema::outbox::expires_at.assume_not_null())
         .filter(crate::schema::outbox::kind.eq(StoredKind::Expiring))
         .filter(crate::schema::outbox::expires_at.le(now));
@@ -1124,25 +1138,25 @@ struct DeadRow {
 }
 
 #[cfg(feature = "testing")]
-pub async fn dead(
+pub async fn list_dead(
     connection: &mut crate::ReadConnection<'_>,
     address: Option<Address>,
     after: Option<MessageId>,
 ) -> Result<DeadPage, crate::Error> {
     let after = after.map_or(0, |after| *after);
-    let dead = || {
+    let dead_rows = || {
         crate::schema::outbox::table
             .select(DeadRow::as_select())
-            .filter(crate::schema::outbox::dead_at.is_not_null())
+            .filter(dead())
             .filter(crate::schema::outbox::id.gt(after))
             .order(crate::schema::outbox::id)
     };
     let page = match address {
         Some(address) => {
-            let of_address = dead().filter(crate::schema::outbox::address.eq(address));
+            let of_address = dead_rows().filter(crate::schema::outbox::address.eq(address));
             of_address.load_page(connection, DEAD_LISTED_MAX).await?
         },
-        None => dead().load_page(connection, DEAD_LISTED_MAX).await?,
+        None => dead_rows().load_page(connection, DEAD_LISTED_MAX).await?,
     };
     let more = page.more_after().is_some();
     let messages = page
@@ -1209,35 +1223,30 @@ pub async fn count_by_state(
     addresses: &[Address],
 ) -> Result<Counts, crate::Error> {
     assert!(addresses.len() <= ADDRESSES_MAX, "{} addresses", addresses.len());
-    let live = || {
-        crate::schema::outbox::table
-            .filter(crate::schema::outbox::dead_at.is_null())
-            .filter(crate::schema::outbox::expired_at.is_null())
-    };
+    let live_rows = || crate::schema::outbox::table.filter(live());
     let most_first = || (diesel::dsl::count_star().desc(), crate::schema::outbox::address);
-    let waiting = live()
+    let waiting = live_rows()
         .filter(crate::schema::outbox::address.eq_any(addresses))
         .group_by(crate::schema::outbox::address);
     let waiting = waiting.select(AddressCountRow::as_select()).order(most_first());
     let waiting = waiting.load_page(connection, COUNTED_ADDRESSES_MAX).await?;
     assert!(waiting.more_after().is_none(), "{} addresses waiting", waiting.rows().len());
-    let unhandled = live()
+    let unhandled = live_rows()
         .filter(crate::schema::outbox::address.ne_all(addresses))
         .group_by(crate::schema::outbox::address);
     let unhandled = unhandled.select(AddressCountRow::as_select()).order(most_first());
     let unhandled = unhandled.load_page(connection, COUNTED_ADDRESSES_MAX).await?;
-    let dead = crate::schema::outbox::table
-        .filter(crate::schema::outbox::dead_at.is_not_null())
-        .group_by(crate::schema::outbox::address);
-    let dead = dead.select(AddressCountRow::as_select()).order(most_first());
-    let dead = dead.load_page(connection, COUNTED_ADDRESSES_MAX).await?;
+    let dead_rows =
+        crate::schema::outbox::table.filter(dead()).group_by(crate::schema::outbox::address);
+    let dead_rows = dead_rows.select(AddressCountRow::as_select()).order(most_first());
+    let dead_rows = dead_rows.load_page(connection, COUNTED_ADDRESSES_MAX).await?;
     let expired = crate::schema::outbox::table
         .filter(crate::schema::outbox::expired_at.is_not_null())
         .group_by(crate::schema::outbox::address);
     let expired = expired.select(AddressCountRow::as_select()).order(most_first());
     let expired = expired.load_page(connection, COUNTED_ADDRESSES_MAX).await?;
 
-    let more = [&unhandled, &dead, &expired].iter().any(|page| page.more_after().is_some());
+    let more = [&unhandled, &dead_rows, &expired].iter().any(|page| page.more_after().is_some());
     let counted = |page: crate::Page<AddressCountRow>| {
         page.into_rows()
             .into_iter()
@@ -1252,7 +1261,7 @@ pub async fn count_by_state(
     Ok(Counts {
         waiting: counted(waiting),
         unhandled: counted(unhandled),
-        dead: counted(dead),
+        dead: counted(dead_rows),
         expired: counted(expired),
         more,
     })

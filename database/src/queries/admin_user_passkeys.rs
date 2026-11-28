@@ -220,13 +220,17 @@ pub struct Passkey {
     pub added_at: time::OffsetDateTime,
 }
 
-pub async fn live(
+fn live() -> diesel::dsl::IsNull<crate::schema::admin_user_passkeys::removed_at> {
+    crate::schema::admin_user_passkeys::removed_at.is_null()
+}
+
+pub async fn list_live(
     connection: &mut crate::ReadConnection<'_>,
     admin_user_id: crate::types::AdminUserId,
 ) -> Result<Vec<Passkey>, crate::Error> {
     let rows: Vec<LiveRow> = crate::schema::admin_user_passkeys::table
         .filter(crate::schema::admin_user_passkeys::admin_user_id.eq(admin_user_id))
-        .filter(crate::schema::admin_user_passkeys::removed_at.is_null())
+        .filter(live())
         .select(LiveRow::as_select())
         .order(crate::schema::admin_user_passkeys::id)
         .load_at_most(connection, LIVE_MAX)
@@ -252,7 +256,7 @@ pub async fn find_live(
     crate::schema::admin_user_passkeys::table
         .filter(crate::schema::admin_user_passkeys::admin_user_id.eq(admin_user_id))
         .filter(crate::schema::admin_user_passkeys::name.eq(name.clone()))
-        .filter(crate::schema::admin_user_passkeys::removed_at.is_null())
+        .filter(live())
         .select(crate::schema::admin_user_passkeys::id)
         .load_at_most_one(connection)
         .await
@@ -267,6 +271,7 @@ pub async fn find_live_by_credential(
     crate::schema::admin_user_passkeys::table
         .filter(crate::schema::admin_user_passkeys::admin_user_id.eq(admin_user_id))
         .filter(crate::schema::admin_user_passkeys::credential_id.eq(stored))
+        .filter(live())
         .select(crate::schema::admin_user_passkeys::id)
         .load_at_most_one(connection)
         .await
@@ -279,7 +284,7 @@ pub async fn any_live_of_found(
     let ids: Vec<crate::types::AdminUserId> = found.into_iter().collect();
     let live = crate::schema::admin_user_passkeys::table
         .filter(crate::schema::admin_user_passkeys::admin_user_id.eq_any(ids))
-        .filter(crate::schema::admin_user_passkeys::removed_at.is_null());
+        .filter(live());
     diesel::select(diesel::dsl::exists(live)).load_one(connection).await
 }
 
@@ -311,7 +316,7 @@ pub async fn find_for_assertion(
     let stored = StoredCredentialId(credential_id.clone());
     let row: Option<AssertedRow> = crate::schema::admin_user_passkeys::table
         .filter(crate::schema::admin_user_passkeys::credential_id.eq(stored))
-        .filter(crate::schema::admin_user_passkeys::removed_at.is_null())
+        .filter(live())
         .select(AssertedRow::as_select())
         .load_at_most_one(connection)
         .await?;
@@ -334,7 +339,7 @@ pub async fn advance(
     diesel::update(
         crate::schema::admin_user_passkeys::table
             .find(id)
-            .filter(crate::schema::admin_user_passkeys::removed_at.is_null())
+            .filter(live())
             .filter(crate::schema::admin_user_passkeys::counter.lt(counter_now)),
     )
     .set(crate::schema::admin_user_passkeys::counter.eq(counter_now))
@@ -383,19 +388,15 @@ pub async fn remove(
     removed_by: crate::types::AdminAuthAttemptId,
 ) -> Result<(), crate::Error> {
     let now = connection.now();
-    diesel::update(
-        crate::schema::admin_user_passkeys::table
-            .find(id)
-            .filter(crate::schema::admin_user_passkeys::removed_at.is_null()),
-    )
-    .set((
-        crate::schema::admin_user_passkeys::credential_id.eq(None::<StoredCredentialId>),
-        crate::schema::admin_user_passkeys::public_key.eq(None::<StoredPublicKey>),
-        crate::schema::admin_user_passkeys::removed_at.eq(now),
-        crate::schema::admin_user_passkeys::removed_by_attempt_id.eq(removed_by),
-    ))
-    .execute_one(connection)
-    .await
+    diesel::update(crate::schema::admin_user_passkeys::table.find(id).filter(live()))
+        .set((
+            crate::schema::admin_user_passkeys::credential_id.eq(None::<StoredCredentialId>),
+            crate::schema::admin_user_passkeys::public_key.eq(None::<StoredPublicKey>),
+            crate::schema::admin_user_passkeys::removed_at.eq(now),
+            crate::schema::admin_user_passkeys::removed_by_attempt_id.eq(removed_by),
+        ))
+        .execute_one(connection)
+        .await
 }
 
 pub async fn remove_on_host(
@@ -407,7 +408,7 @@ pub async fn remove_on_host(
     diesel::update(
         crate::schema::admin_user_passkeys::table
             .filter(crate::schema::admin_user_passkeys::admin_user_id.eq(admin_user_id))
-            .filter(crate::schema::admin_user_passkeys::removed_at.is_null()),
+            .filter(live()),
     )
     .set((
         crate::schema::admin_user_passkeys::credential_id.eq(None::<StoredCredentialId>),

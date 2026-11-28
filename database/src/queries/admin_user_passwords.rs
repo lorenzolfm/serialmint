@@ -153,15 +153,24 @@ pub(crate) async fn find_any(
         .await
 }
 
+fn holding(
+    hash_read: &str,
+) -> diesel::dsl::Eq<crate::schema::admin_user_passwords::password_hash, PasswordHash<'_>> {
+    crate::schema::admin_user_passwords::password_hash.eq(PasswordHash(hash_read))
+}
+
 pub async fn rehash(
     connection: &mut crate::WriteConnection<'_>,
     admin_user_id: crate::types::AdminUserId,
-    password_hash: &password::Hash,
+    rehashed: &password::Rehashed,
 ) -> Result<(), crate::Error> {
-    diesel::update(crate::schema::admin_user_passwords::table.find(admin_user_id))
+    let password = crate::schema::admin_user_passwords::table
+        .find(admin_user_id)
+        .filter(holding(rehashed.replaces()));
+    diesel::update(password)
         .set(
             crate::schema::admin_user_passwords::password_hash
-                .eq(PasswordHash::from(password_hash)),
+                .eq(PasswordHash::from(rehashed.hash())),
         )
         .execute_one(connection)
         .await
@@ -170,11 +179,14 @@ pub async fn rehash(
 pub async fn choose(
     connection: &mut crate::WriteConnection<'_>,
     admin_user_id: crate::types::AdminUserId,
+    hash_read: &StoredHash,
     password_hash: &password::Hash,
 ) -> Result<(), crate::Error> {
+    assert!(hash_read.as_str() != password_hash.as_str(), "a chosen hash is the hash it read");
     let now = connection.now();
     let set_earlier = crate::schema::admin_user_passwords::table
         .find(admin_user_id)
+        .filter(holding(hash_read.as_str()))
         .filter(crate::schema::admin_user_passwords::set_at.lt(now));
     diesel::update(set_earlier)
         .set((

@@ -134,12 +134,12 @@ enum Checked {
     },
     Matches {
         hash: database::queries::admin_user_passwords::StoredHash,
-        rehashed: Option<password::Hash>,
+        rehashed: Option<password::Rehashed>,
     },
 }
 
 fn wants_rehash(verified: &password::Verified, may_sign_in: bool) -> bool {
-    may_sign_in && *verified == password::Verified::Matches { rehash: true }
+    may_sign_in && matches!(verified, password::Verified::Weaker(_))
 }
 
 pub async fn sign_in(
@@ -178,13 +178,13 @@ pub async fn sign_in(
         })
         .await?;
     let (found, totp) = found;
-    let (password, verified) = crate::features::admins::off_the_workers(move || {
+    let verified = crate::features::admins::off_the_workers(move || {
         let Some(found) = found else {
-            drop(slot.refuse(&password));
-            return (password, Ok(None));
+            drop(slot.refuse(password));
+            return Ok(None);
         };
-        let verified = slot.verify(&password, found.hash.as_str());
-        (password, verified.map(|verified| Some((found, verified))))
+        let verified = slot.verify(password, found.hash.as_str());
+        verified.map(|verified| Some((found, verified)))
     })
     .await
     .map_err(hash_cancelled)?;
@@ -211,10 +211,13 @@ pub async fn sign_in(
         None => None,
         Some((found, password::Verified::Wrong)) => Some(Checked::Wrong { hash: found.hash }),
         Some((found, verified)) if wants_rehash(&verified, found.may_sign_in) => {
+            let password::Verified::Weaker(weaker) = verified else {
+                unreachable!("only a password that matched a weaker hash is hashed again");
+            };
             let rehashed = match hasher.slot() {
                 Ok(slot) => {
                     let made =
-                        crate::features::admins::off_the_workers(move || slot.hash(&password))
+                        crate::features::admins::off_the_workers(move || slot.rehash(weaker))
                             .await
                             .map_err(hash_cancelled)?;
                     Some(made.map_err(Error::Hash)?)
@@ -223,7 +226,7 @@ pub async fn sign_in(
             };
             Some(Checked::Matches { hash: found.hash, rehashed })
         },
-        Some((found, password::Verified::Matches { .. })) => {
+        Some((found, password::Verified::Current | password::Verified::Weaker(_))) => {
             Some(Checked::Matches { hash: found.hash, rehashed: None })
         },
     };
@@ -492,7 +495,7 @@ pub(crate) async fn verify<T: Send + 'static>(
     hash: fn(&T) -> &database::queries::admin_user_passwords::StoredHash,
 ) -> Result<(T, password::Verified), Error> {
     let (found, verified) = crate::features::admins::off_the_workers(move || {
-        let verified = slot.verify(&password, hash(&found).as_str());
+        let verified = slot.verify(password, hash(&found).as_str());
         (found, verified)
     })
     .await
@@ -640,7 +643,7 @@ pub async fn change_password(
         return Ok(ChangePasswordOutcome::LockedOut);
     }
     let (found, verified, slot) = crate::features::admins::off_the_workers(move || {
-        let (verified, slot) = slot.verify_and_keep(&current, found.hash.as_str());
+        let (verified, slot) = slot.verify_and_keep(current, found.hash.as_str());
         (found, verified, slot)
     })
     .await
@@ -652,7 +655,7 @@ pub async fn change_password(
         crate::features::admin_totp::open_for(cipher, totp.as_ref(), factor, password_check)
             .map_err(Error::Open)?;
     let change = match verified {
-        password::Verified::Matches { .. } => {
+        password::Verified::Current | password::Verified::Weaker(_) => {
             let made = crate::features::admins::off_the_workers(move || slot.hash(&new))
                 .await
                 .map_err(hash_cancelled)?;
@@ -729,7 +732,8 @@ async fn record_change(
     };
     if let Some((hash, passed)) = chosen {
         crate::features::admin_totp::spend(connection, passed, attempt_id).await?;
-        database::queries::admin_user_passwords::choose(connection, admin.id(), hash).await?;
+        database::queries::admin_user_passwords::choose(connection, admin.id(), hash_read, hash)
+            .await?;
     }
     Ok(answer)
 }
@@ -1148,11 +1152,21 @@ pub(crate) mod tests {
     #[test]
     fn a_weaker_hash_is_hashed_again_only_where_the_admin_read_may_sign_in() {
         let wants = crate::features::admin_sessions::wants_rehash;
-        let weaker = password::Verified::Matches { rehash: true };
+        let parameters = argon2::Params::new(19 * 1024, 2, 1, Some(password::HASH_BYTES)).unwrap();
+        let argon2 =
+            argon2::Argon2::new(argon2::Algorithm::Argon2id, argon2::Version::V0x13, parameters);
+        let salt = [7; password::SALT_BYTES];
+        let stored = argon2::PasswordHasher::hash_password_with_salt(&argon2, b"password", &salt)
+            .unwrap()
+            .to_string();
+        let password = password::Password::try_from("password".to_owned()).unwrap();
+        let hasher = password::Hasher::new(std::num::NonZeroU8::MIN);
+        let weaker = hasher.slot().unwrap().verify(password, &stored).unwrap();
+        assert!(matches!(weaker, password::Verified::Weaker(_)), "{weaker:?}");
 
         assert!(wants(&weaker, true));
         assert!(!wants(&weaker, false));
-        for other in [password::Verified::Matches { rehash: false }, password::Verified::Wrong] {
+        for other in [password::Verified::Current, password::Verified::Wrong] {
             assert!(!wants(&other, true), "{other:?}");
             assert!(!wants(&other, false), "{other:?}");
         }
@@ -1451,8 +1465,9 @@ pub(crate) mod tests {
 
         let stored = setup.row().await.2;
         assert!(stored.starts_with("$argon2id$v=19$m=65536,t=3,p=4$"), "{stored}");
-        let verified = setup.hasher.slot().unwrap().verify(&setup.password, &stored);
-        assert_eq!(verified, Ok(password::Verified::Matches { rehash: false }));
+        let shown = password::Password::try_from(setup.password.expose().to_owned()).unwrap();
+        let verified = setup.hasher.slot().unwrap().verify(shown, &stored);
+        assert!(matches!(verified, Ok(password::Verified::Current)), "{verified:?}");
         let must_change = setup.signed_in(setup.password.expose()).await.password_must_change;
         assert!(must_change);
     }

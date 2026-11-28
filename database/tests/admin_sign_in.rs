@@ -165,6 +165,32 @@ impl Setup {
             .await
     }
 
+    async fn weaker_held(
+        &self,
+        id: database::types::AdminUserId,
+    ) -> Result<password::Rehashed, Failed> {
+        let parameters = argon2::Params::new(19 * 1024, 2, 1, Some(password::HASH_BYTES))?;
+        let argon2 =
+            argon2::Argon2::new(argon2::Algorithm::Argon2id, argon2::Version::V0x13, parameters);
+        let salt = [7; password::SALT_BYTES];
+        let weaker = argon2::PasswordHasher::hash_password_with_salt(&argon2, b"password", &salt)?;
+        let weaker = weaker.to_string();
+        let client = self.look().await?;
+        client
+            .batch_execute("ALTER DOMAIN argon2id_hash DROP CONSTRAINT argon2id_hash_phc")
+            .await?;
+        let held = "UPDATE admin_user_passwords SET password_hash = $1::text::argon2id_hash \
+                    WHERE admin_user_id = $2";
+        let rows = client.execute(held, &[&weaker, &*id]).await?;
+        assert_eq!(rows, 1);
+        let hasher = password::Hasher::new(std::num::NonZeroU8::MIN);
+        let password = password::Password::try_from("password".to_owned())?;
+        let password::Verified::Weaker(weaker) = hasher.slot()?.verify(password, &weaker)? else {
+            return Err("the password matched no weaker hash".into());
+        };
+        Ok(hasher.slot()?.rehash(weaker)?)
+    }
+
     async fn look(&self) -> Result<tokio_postgres::Client, tokio_postgres::Error> {
         let url = self.test_database.url();
         let (client, connection) = tokio_postgres::connect(url, tokio_postgres::NoTls).await?;
@@ -522,8 +548,9 @@ async fn a_chosen_password_stores_its_hash_at_the_transaction_s_time() {
     let hasher = password::Hasher::new(std::num::NonZeroU8::MIN);
     let hash = hasher.slot().unwrap().hash(&password::Password::generate().unwrap()).unwrap();
     let id = admin.id;
+    let held = admin.password.hash;
     let at_once = setup.database.write(async |connection| {
-        database::queries::admin_user_passwords::choose(connection, id, &hash).await
+        database::queries::admin_user_passwords::choose(connection, id, &held, &hash).await
     });
     let at_once = at_once.await.unwrap_err();
     assert!(matches!(at_once, database::Error::RowCount { .. }), "{at_once:?}");
@@ -543,7 +570,7 @@ async fn a_chosen_password_stores_its_hash_at_the_transaction_s_time() {
             client_address(),
         )
         .await?;
-        database::queries::admin_user_passwords::choose(connection, id, &hash).await
+        database::queries::admin_user_passwords::choose(connection, id, &held, &hash).await
     });
     changed.await.unwrap();
 
@@ -558,32 +585,54 @@ async fn a_chosen_password_stores_its_hash_at_the_transaction_s_time() {
 async fn a_rehash_stores_its_hash_and_keeps_when_and_how_the_password_was_set() {
     let setup = setup().await.unwrap();
     let admin = setup.admin("admin@example.com").await.unwrap();
-    let url = setup.test_database.url();
-    let (client, connection) = tokio_postgres::connect(url, tokio_postgres::NoTls).await.unwrap();
-    tokio::spawn(connection);
-    client
-        .batch_execute(
-            "ALTER DOMAIN argon2id_hash DROP CONSTRAINT argon2id_hash_phc;
-             UPDATE admin_user_passwords SET password_hash = '$argon2id$v=19$m=19456,t=2,p=1$\
-               BwcHBwcHBwcHBwcHBwcHBw$IxQ8XQNLJVfIQnKB3y93POS66vFs3QMdfISZvazHzuo'",
-        )
-        .await
-        .unwrap();
-    let hasher = password::Hasher::new(std::num::NonZeroU8::MIN);
-    let hash = hasher.slot().unwrap().hash(&password::Password::generate().unwrap()).unwrap();
+    let id = admin.id;
+    let rehashed = setup.weaker_held(id).await.unwrap();
     setup.pass(std::time::Duration::from_secs(1));
 
-    let id = admin.id;
-    let stored = hash.as_str().to_owned();
-    let rehashed = setup.database.write(async move |connection| {
-        database::queries::admin_user_passwords::rehash(connection, id, &hash).await
+    let stored = rehashed.hash().as_str().to_owned();
+    let written = setup.database.write(async |connection| {
+        database::queries::admin_user_passwords::rehash(connection, id, &rehashed).await
     });
-    rehashed.await.unwrap();
+    written.await.unwrap();
 
     let rehashed = setup.reread(id).await.unwrap();
     assert_eq!(rehashed.password.hash.as_str(), stored);
     assert_eq!(rehashed.password.set_at, start());
     assert_eq!(rehashed.password.source, database::queries::admin_user_passwords::Source::Issued);
+}
+
+#[tokio::test]
+async fn a_password_is_neither_chosen_nor_rehashed_from_a_hash_it_no_longer_holds() {
+    let setup = setup().await.unwrap();
+    let admin = setup.admin("admin@example.com").await.unwrap();
+    let id = admin.id;
+    let rehashed = setup.weaker_held(id).await.unwrap();
+    let hasher = password::Hasher::new(std::num::NonZeroU8::MIN);
+    let hash = || hasher.slot().unwrap().hash(&password::Password::generate().unwrap()).unwrap();
+    let (chosen, later) = (hash(), hash());
+    let stored = chosen.as_str().to_owned();
+    let held = setup.reread(id).await.unwrap().password.hash;
+    setup.pass(std::time::Duration::from_secs(1));
+    let changed = setup.database.write(async |connection| {
+        database::queries::admin_user_passwords::choose(connection, id, &held, &chosen).await
+    });
+    changed.await.unwrap();
+    setup.pass(std::time::Duration::from_secs(1));
+
+    let chosen_again = setup.database.write(async |connection| {
+        database::queries::admin_user_passwords::choose(connection, id, &held, &later).await
+    });
+    let chosen_again = chosen_again.await.unwrap_err();
+    let written = setup.database.write(async |connection| {
+        database::queries::admin_user_passwords::rehash(connection, id, &rehashed).await
+    });
+    let written = written.await.unwrap_err();
+
+    assert!(matches!(chosen_again, database::Error::RowCount { .. }), "{chosen_again:?}");
+    assert!(matches!(written, database::Error::RowCount { .. }), "{written:?}");
+    let kept = setup.reread(id).await.unwrap();
+    assert_eq!(kept.password.hash.as_str(), stored);
+    assert_eq!(kept.password.set_at, start() + std::time::Duration::from_secs(1));
 }
 
 #[tokio::test]
@@ -777,6 +826,28 @@ async fn the_session_of_an_admin_ends_and_no_other_s() {
     assert_eq!(setup.tokens(&[1, 2]).await.unwrap(), [2]);
     setup.session(admin.id, 3).await.unwrap();
     assert_eq!(setup.tokens(&[1, 2, 3]).await.unwrap(), [2, 3]);
+}
+
+#[tokio::test]
+async fn a_session_ends_once_and_an_end_of_an_ended_one_changes_nothing() {
+    let setup = setup().await.unwrap();
+    let admin = setup.admin("admin@example.com").await.unwrap();
+    let id = setup.session(admin.id, 1).await.unwrap();
+    let end = async |end: database::queries::admin_sessions::End| {
+        let ended = setup.database.write(async move |connection| {
+            database::queries::admin_sessions::end(connection, id, end).await
+        });
+        ended.await
+    };
+    end(database::queries::admin_sessions::End::SignedOut).await.unwrap();
+    setup.pass(std::time::Duration::from_secs(1));
+
+    let again = end(database::queries::admin_sessions::End::Replaced).await.unwrap_err();
+
+    assert!(matches!(again, database::Error::RowCount { .. }), "{again:?}");
+    let ended = "SELECT concat_ws(' ', ended_by, ended_at = created_at) FROM admin_sessions";
+    let ended: String = setup.look().await.unwrap().query_one(ended, &[]).await.unwrap().get(0);
+    assert_eq!(ended, "signed_out t");
 }
 
 #[tokio::test]

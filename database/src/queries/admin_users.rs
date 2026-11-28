@@ -236,7 +236,7 @@ pub async fn find_active(
 ) -> Result<ActiveAdmin, crate::Error> {
     let row = crate::schema::admin_users::table
         .find(id)
-        .filter(crate::schema::admin_users::deactivated_at.is_null())
+        .filter(active())
         .select(ActiveRow::as_select())
         .load_one(connection)
         .await?;
@@ -256,6 +256,10 @@ pub async fn email(
         .await
 }
 
+pub(crate) fn active() -> diesel::dsl::IsNull<crate::schema::admin_users::deactivated_at> {
+    crate::schema::admin_users::deactivated_at.is_null()
+}
+
 pub async fn deactivate(
     connection: &mut crate::WriteConnection<'_>,
     id: crate::types::AdminUserId,
@@ -264,10 +268,8 @@ pub async fn deactivate(
     crate::queries::admin_sessions::end_of(connection, id, end).await?;
     crate::queries::admin_passkey_challenges::delete_of(connection, id).await?;
     let now = connection.now();
-    let active = crate::schema::admin_users::table
-        .find(id)
-        .filter(crate::schema::admin_users::deactivated_at.is_null());
-    diesel::update(active)
+    let admin = crate::schema::admin_users::table.find(id).filter(active());
+    diesel::update(admin)
         .set(crate::schema::admin_users::deactivated_at.eq(now))
         .execute_one(connection)
         .await

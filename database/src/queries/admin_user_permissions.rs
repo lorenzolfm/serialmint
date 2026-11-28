@@ -188,7 +188,22 @@ pub async fn grant_at_creation(
         .await
 }
 
-fn unrevoked(
+type Held = diesel::dsl::And<
+    diesel::dsl::IsNull<crate::schema::admin_user_permissions::revoked_at>,
+    diesel::dsl::Or<
+        diesel::dsl::IsNull<crate::schema::admin_user_permissions::expires_at>,
+        diesel::dsl::Gt<crate::schema::admin_user_permissions::expires_at, crate::TransactionAt>,
+    >,
+>;
+
+fn held(now: crate::TransactionAt) -> Held {
+    let unexpired = crate::schema::admin_user_permissions::expires_at
+        .is_null()
+        .or(crate::schema::admin_user_permissions::expires_at.gt(now));
+    crate::schema::admin_user_permissions::revoked_at.is_null().and(unexpired)
+}
+
+fn held_of(
     admin_user_id: crate::types::AdminUserId,
     method: PermissionMethod,
     now: crate::TransactionAt,
@@ -197,14 +212,10 @@ fn unrevoked(
     diesel::pg::Pg,
     diesel::sql_types::BigInt,
 > {
-    let unexpired = crate::schema::admin_user_permissions::expires_at
-        .is_null()
-        .or(crate::schema::admin_user_permissions::expires_at.gt(now));
     crate::schema::admin_user_permissions::table
         .filter(crate::schema::admin_user_permissions::admin_user_id.eq(admin_user_id))
         .filter(crate::schema::admin_user_permissions::method.eq(method))
-        .filter(crate::schema::admin_user_permissions::revoked_at.is_null())
-        .filter(unexpired)
+        .filter(held(now))
         .select(crate::schema::admin_user_permissions::id)
         .into_boxed()
 }
@@ -215,7 +226,7 @@ pub async fn live(
     method: PermissionMethod,
 ) -> Result<Option<crate::types::AdminPermissionId>, crate::Error> {
     let now = connection.now();
-    unrevoked(admin_user_id, method, now)
+    held_of(admin_user_id, method, now)
         .filter(crate::schema::admin_user_permissions::granted_at.le(now))
         .load_at_most_one(connection)
         .await
@@ -227,7 +238,7 @@ pub async fn granted(
     method: PermissionMethod,
 ) -> Result<Option<crate::types::AdminPermissionId>, crate::Error> {
     let now = connection.now();
-    unrevoked(admin_user_id, method, now).load_at_most_one(connection).await
+    held_of(admin_user_id, method, now).load_at_most_one(connection).await
 }
 
 pub async fn revoke(
@@ -236,12 +247,8 @@ pub async fn revoke(
     revoker: crate::types::AdminUserId,
 ) -> Result<(), crate::Error> {
     let now = connection.now();
-    let unrevoked = crate::schema::admin_user_permissions::revoked_at.is_null();
-    let unexpired = crate::schema::admin_user_permissions::expires_at
-        .is_null()
-        .or(crate::schema::admin_user_permissions::expires_at.gt(now));
-    let live = crate::schema::admin_user_permissions::table.find(id).filter(unrevoked);
-    diesel::update(live.filter(unexpired))
+    let permission = crate::schema::admin_user_permissions::table.find(id).filter(held(now));
+    diesel::update(permission)
         .set((
             crate::schema::admin_user_permissions::revoked_at.eq(now),
             crate::schema::admin_user_permissions::revoked_by_admin_user_id.eq(revoker),
@@ -255,15 +262,11 @@ pub async fn held_by_an_active_admin(
     method: PermissionMethod,
 ) -> Result<bool, crate::Error> {
     let now = connection.now();
-    let unexpired = crate::schema::admin_user_permissions::expires_at
-        .is_null()
-        .or(crate::schema::admin_user_permissions::expires_at.gt(now));
     let held = crate::schema::admin_user_permissions::table
         .inner_join(crate::schema::admin_users::table)
         .filter(crate::schema::admin_user_permissions::method.eq(method))
-        .filter(crate::schema::admin_user_permissions::revoked_at.is_null())
-        .filter(unexpired)
-        .filter(crate::schema::admin_users::deactivated_at.is_null());
+        .filter(held(now))
+        .filter(crate::queries::admin_users::active());
     diesel::select(diesel::dsl::exists(held)).load_one(connection).await
 }
 

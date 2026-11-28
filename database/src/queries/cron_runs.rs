@@ -224,6 +224,10 @@ pub struct Claim {
     pub abandoned: bool,
 }
 
+fn open() -> diesel::dsl::IsNull<crate::schema::cron_runs::finished_at> {
+    crate::schema::cron_runs::finished_at.is_null()
+}
+
 pub async fn claim(
     connection: &mut crate::WriteConnection<'_>,
     key: Key,
@@ -234,7 +238,7 @@ pub async fn claim(
     let slot = interval.slot_of(now.get());
     let overdue = crate::schema::cron_runs::table
         .filter(crate::schema::cron_runs::key.eq(key))
-        .filter(crate::schema::cron_runs::finished_at.is_null())
+        .filter(open())
         .filter(crate::schema::cron_runs::deadline.lt(now.get() - OVERDUE_AFTER));
     let abandon = diesel::update(overdue).set((
         crate::schema::cron_runs::finished_at.eq(now),
@@ -296,10 +300,8 @@ pub async fn finish(
     ended: &Ended,
 ) -> Result<bool, crate::Error> {
     let now = connection.now();
-    let open = crate::schema::cron_runs::table
-        .find((run.key, run.slot))
-        .filter(crate::schema::cron_runs::finished_at.is_null());
-    let finish = diesel::update(open).set((
+    let claimed = crate::schema::cron_runs::table.find((run.key, run.slot)).filter(open());
+    let finish = diesel::update(claimed).set((
         crate::schema::cron_runs::finished_at.eq(now),
         crate::schema::cron_runs::outcome.eq(ended.outcome()),
         crate::schema::cron_runs::error.eq(match ended {

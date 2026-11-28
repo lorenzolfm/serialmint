@@ -183,12 +183,22 @@ pub async fn list_after_public_id(
     Ok(page)
 }
 
+fn unarchived() -> diesel::dsl::IsNull<crate::schema::samples::archived_at> {
+    crate::schema::samples::archived_at.is_null()
+}
+
+type IsArchived = diesel::dsl::IsNotNull<crate::schema::samples::archived_at>;
+
+fn archived() -> IsArchived {
+    crate::schema::samples::archived_at.is_not_null()
+}
+
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
 #[diesel(table_name = crate::schema::samples, check_for_backend(diesel::pg::Pg))]
 pub struct ArchiveTarget {
     pub id: crate::types::SampleId,
-    #[diesel(select_expression = crate::schema::samples::archived_at.is_not_null())]
-    #[diesel(select_expression_type = diesel::dsl::IsNotNull<crate::schema::samples::archived_at>)]
+    #[diesel(select_expression = archived())]
+    #[diesel(select_expression_type = IsArchived)]
     pub archived: bool,
 }
 
@@ -207,10 +217,10 @@ pub async fn archive_by_id(
     id: crate::types::SampleId,
 ) -> Result<Sample, crate::Error> {
     let now = connection.now();
-    let unarchived = crate::schema::samples::table
+    let sample = crate::schema::samples::table
         .filter(crate::schema::samples::id.eq(id))
-        .filter(crate::schema::samples::archived_at.is_null());
-    let update = diesel::update(unarchived).set(crate::schema::samples::archived_at.eq(now));
+        .filter(unarchived());
+    let update = diesel::update(sample).set(crate::schema::samples::archived_at.eq(now));
     let sample: Sample = update.returning(Sample::as_returning()).get_one(connection).await?;
     assert_eq!(sample.archived_at, Some(now.get()));
     Ok(sample)
@@ -241,12 +251,9 @@ pub struct Counts {
 pub async fn count_by_state(
     connection: &mut crate::ReadConnection<'_>,
 ) -> Result<Counts, crate::Error> {
-    let active =
-        crate::schema::samples::table.filter(crate::schema::samples::archived_at.is_null()).count();
+    let active = crate::schema::samples::table.filter(unarchived()).count();
     let active: i64 = active.load_one(connection).await?;
-    let archived = crate::schema::samples::table
-        .filter(crate::schema::samples::archived_at.is_not_null())
-        .count();
+    let archived = crate::schema::samples::table.filter(archived()).count();
     let archived: i64 = archived.load_one(connection).await?;
     let count = |counted: i64| u64::try_from(counted).unwrap_or_else(|_| unreachable!("{counted}"));
     Ok(Counts { active: count(active), archived: count(archived) })

@@ -614,7 +614,7 @@ pub enum PasswordCheck {
 impl From<&password::Verified> for PasswordCheck {
     fn from(verified: &password::Verified) -> Self {
         match verified {
-            password::Verified::Matches { .. } => Self::Matches,
+            password::Verified::Current | password::Verified::Weaker(_) => Self::Matches,
             password::Verified::Wrong => Self::Wrong,
         }
     }

@@ -126,7 +126,7 @@ async fn stepped_up(
     admin_user_id: database::types::AdminUserId,
     step_up: database::queries::admin_user_auth_attempts::StepUp,
 ) -> Result<database::types::AdminAuthAttemptId, database::Error> {
-    let live = database::queries::admin_user_passkeys::live(connection, admin_user_id).await?;
+    let live = database::queries::admin_user_passkeys::list_live(connection, admin_user_id).await?;
     if let Some(passkey) = live.first() {
         let used = database::queries::admin_user_auth_attempts::PasskeyUse::StepUp(step_up);
         let attempt = database::queries::admin_user_auth_attempts::PasskeyAttempt::succeeded(
@@ -204,7 +204,7 @@ async fn live(
     admin_user_id: database::types::AdminUserId,
 ) -> Result<Vec<database::queries::admin_user_passkeys::Passkey>, database::Error> {
     let live = setup.database.read(async move |connection| {
-        database::queries::admin_user_passkeys::live(connection, admin_user_id).await
+        database::queries::admin_user_passkeys::list_live(connection, admin_user_id).await
     });
     live.await
 }
