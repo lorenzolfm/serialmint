@@ -45,9 +45,10 @@ pub fn pool(
     wait_timeout: crate::WaitTimeout,
 ) -> Result<crate::Pool, crate::BuildError> {
     let url: crate::Url = url.parse()?;
-    let (database, _close) = crate::Database::build(
+    let (database, _close) = crate::Database::build_with_budgeting(
         &url,
         crate::PoolOptions::new("test", connections_max, wait_timeout),
+        crate::Budgeting::WhenScoped,
     );
     Ok(database.pool())
 }
@@ -63,6 +64,7 @@ pub fn pool_with_clock(
         &url,
         crate::PoolOptions::new("test", connections_max, wait_timeout),
         clock,
+        crate::Budgeting::WhenScoped,
     );
     Ok(database.pool())
 }

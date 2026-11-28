@@ -292,6 +292,7 @@ async fn setup() -> Result<Setup, database::BuildError> {
         test_database.database_url(),
         database_runtime::PoolOptions::new("test", std::num::NonZeroU16::MIN, CONNECTION_WAIT_MAX),
         std::sync::Arc::new(move || at(read.load(std::sync::atomic::Ordering::SeqCst))),
+        database::Budgeting::WhenScoped,
     );
     Ok(Setup { test_database, database, clock })
 }

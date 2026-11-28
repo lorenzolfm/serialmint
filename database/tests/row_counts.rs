@@ -44,9 +44,10 @@ async fn setup() -> Result<
              END $body$;"
         ))
         .await?;
-    let (database, _close) = database_runtime::Database::build(
+    let (database, _close) = database_runtime::Database::build_with_budgeting(
         test_database.database_url(),
         database_runtime::PoolOptions::new("test", std::num::NonZeroU16::MIN, CONNECTION_WAIT_MAX),
+        database::Budgeting::WhenScoped,
     );
     Ok((test_database, client, database))
 }

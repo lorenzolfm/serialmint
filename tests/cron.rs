@@ -7,7 +7,7 @@ const EVERY: std::time::Duration = std::time::Duration::from_millis(200);
 
 const CHILD_DATABASE_URL: &str = "CRON_TEST_CHILD_DATABASE_URL";
 
-const SWITCHED_ON: [&str; 26] = [
+const SWITCHED_ON: [&str; 27] = [
     "prune-cron-runs",
     "purge-archived-samples",
     "expire-totp-enrolments",
@@ -16,6 +16,7 @@ const SWITCHED_ON: [&str; 26] = [
     "two-pods",
     "outlasts-its-interval",
     "fails-then-panics",
+    "past-its-budget",
     "panics-beside-its-poll",
     "hangs-past-its-timeout",
     "panics-past-the-catch",
@@ -60,6 +61,7 @@ fn database_ahead(url: &str, offset: time::Duration) -> database_runtime::Databa
         &url,
         database_runtime::PoolOptions::new("test", connections, CONNECTION_WAIT_MAX),
         clock,
+        database::Budgeting::Required,
     );
     database
 }
@@ -168,13 +170,18 @@ fn successes(runs: &[Row], pods: usize) -> usize {
 }
 
 static ONCE_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-static ONCE: [scaffold::cron::Cron; 1] =
-    [scaffold::cron::Cron::new("once-a-slot", EVERY, std::time::Duration::from_secs(5), |_, _| {
+static ONCE: [scaffold::cron::Cron; 1] = [scaffold::cron::Cron::new(
+    "once-a-slot",
+    EVERY,
+    std::time::Duration::from_secs(5),
+    database::Budget::of(0),
+    |_, _| {
         Box::pin(async {
             ONCE_CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             Ok(scaffold::cron::JobEnd::Finished)
         })
-    })];
+    },
+)];
 
 #[tokio::test]
 async fn a_cron_runs_once_a_slot_with_a_row_for_each() {
@@ -192,13 +199,18 @@ async fn a_cron_runs_once_a_slot_with_a_row_for_each() {
 }
 
 static TWO_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-static TWO: [scaffold::cron::Cron; 1] =
-    [scaffold::cron::Cron::new("two-pods", EVERY, std::time::Duration::from_secs(5), |_, _| {
+static TWO: [scaffold::cron::Cron; 1] = [scaffold::cron::Cron::new(
+    "two-pods",
+    EVERY,
+    std::time::Duration::from_secs(5),
+    database::Budget::of(0),
+    |_, _| {
         Box::pin(async {
             TWO_CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             Ok(scaffold::cron::JobEnd::Finished)
         })
-    })];
+    },
+)];
 
 #[tokio::test]
 async fn two_schedulers_on_one_database_run_each_slot_once() {
@@ -226,6 +238,7 @@ static LONG: [scaffold::cron::Cron; 1] = [scaffold::cron::Cron::new(
     "outlasts-its-interval",
     EVERY,
     std::time::Duration::from_secs(5),
+    database::Budget::of(0),
     |_, _| {
         Box::pin(async {
             LONG_CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -261,6 +274,7 @@ static FAILING: [scaffold::cron::Cron; 1] = [scaffold::cron::Cron::new(
     "fails-then-panics",
     EVERY,
     std::time::Duration::from_secs(5),
+    database::Budget::of(0),
     |_, _| {
         Box::pin(async {
             match FAILING_CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
@@ -293,6 +307,59 @@ async fn a_job_that_returns_an_error_or_panics_is_a_failure_and_the_next_slot_ru
     assert_eq!(steps(&runs[..3]), [microseconds(EVERY); 2]);
 }
 
+static OVER_BUDGET_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static OVER_BUDGET_FIRST: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static OVER_BUDGET_SECOND: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static OVER_BUDGET: [scaffold::cron::Cron; 1] = [scaffold::cron::Cron::new(
+    "past-its-budget",
+    EVERY,
+    std::time::Duration::from_secs(5),
+    database::Budget::of(1),
+    |context, _| {
+        Box::pin(async move {
+            let call = OVER_BUDGET_CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            context
+                .database
+                .read(async |_| {
+                    OVER_BUDGET_FIRST.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    Ok(())
+                })
+                .await?;
+            if call == 0 {
+                context
+                    .database
+                    .read(async |_| {
+                        OVER_BUDGET_SECOND.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        Ok(())
+                    })
+                    .await?;
+            }
+            Ok(scaffold::cron::JobEnd::Finished)
+        })
+    },
+)];
+
+#[tokio::test]
+async fn a_job_past_its_transaction_budget_is_a_failure_and_the_next_slot_runs() {
+    let (test_database, client, _switcher) = setup().await;
+    let scheduler = Scheduler::on(&OVER_BUDGET, test_database.url());
+    until_finished(&client, "past-its-budget", 2).await;
+    scheduler.stop().await;
+
+    let runs = runs(&client, "past-its-budget").await;
+    let ends: Vec<_> =
+        runs.iter().map(|run| (run.outcome.as_deref(), run.error.as_deref())).collect();
+    assert_eq!(
+        ends[..2],
+        [
+            (Some("failure"), Some("panicked: transaction 2 of a budget of 1")),
+            (Some("success"), None),
+        ],
+    );
+    assert!(OVER_BUDGET_FIRST.load(std::sync::atomic::Ordering::SeqCst) >= 2);
+    assert_eq!(OVER_BUDGET_SECOND.load(std::sync::atomic::Ordering::SeqCst), 0);
+}
+
 #[derive(Debug)]
 struct PanicsInWords;
 
@@ -315,8 +382,12 @@ impl Drop for PanicsAsDropped {
 const BESIDE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(300);
 
 static BESIDE_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-static BESIDE: [scaffold::cron::Cron; 1] =
-    [scaffold::cron::Cron::new("panics-beside-its-poll", EVERY, BESIDE_TIMEOUT, |_, _| {
+static BESIDE: [scaffold::cron::Cron; 1] = [scaffold::cron::Cron::new(
+    "panics-beside-its-poll",
+    EVERY,
+    BESIDE_TIMEOUT,
+    database::Budget::of(0),
+    |_, _| {
         let job: scaffold::cron::JobFuture =
             match BESIDE_CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
                 0 => panic!("a bug in the job's call"),
@@ -329,7 +400,8 @@ static BESIDE: [scaffold::cron::Cron; 1] =
                 _ => Box::pin(async { Ok(scaffold::cron::JobEnd::Finished) }),
             };
         job
-    })];
+    },
+)];
 
 #[tokio::test]
 async fn a_job_that_panics_beside_its_poll_is_a_failure_and_the_scheduler_runs_on() {
@@ -368,6 +440,7 @@ static HUNG: [scaffold::cron::Cron; 1] = [scaffold::cron::Cron::new(
     "hangs-past-its-timeout",
     std::time::Duration::from_millis(500),
     HUNG_TIMEOUT,
+    database::Budget::of(0),
     |_, _| {
         Box::pin(async {
             let _dropped = Dropped;
@@ -389,6 +462,7 @@ static PAST_THE_CATCH: [scaffold::cron::Cron; 1] = [scaffold::cron::Cron::new(
     "panics-past-the-catch",
     EVERY,
     std::time::Duration::from_secs(5),
+    database::Budget::of(0),
     |_, _| {
         let job: scaffold::cron::JobFuture = Box::pin(async {
             std::panic::panic_any(PanicsPastTheCatch);
@@ -416,6 +490,7 @@ static LATE: [scaffold::cron::Cron; 1] = [scaffold::cron::Cron::new(
     "claimed-past-its-timeout",
     std::time::Duration::from_hours(1),
     std::time::Duration::from_millis(100),
+    database::Budget::of(0),
     |_, _| {
         LATE_CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Box::pin(async { Ok(scaffold::cron::JobEnd::Finished) })
@@ -470,6 +545,7 @@ static STOPPING: [scaffold::cron::Cron; 3] = [
         "sees-the-stop",
         std::time::Duration::from_hours(1),
         std::time::Duration::from_secs(60),
+        database::Budget::of(0),
         |_, stop| {
             Box::pin(async move {
                 stop.closed().await;
@@ -482,6 +558,7 @@ static STOPPING: [scaffold::cron::Cron; 3] = [
         "ignores-the-stop",
         std::time::Duration::from_hours(1),
         std::time::Duration::from_secs(60),
+        database::Budget::of(0),
         |_, _| {
             Box::pin(async {
                 STOPPING_IGNORED.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -494,6 +571,7 @@ static STOPPING: [scaffold::cron::Cron; 3] = [
         "would-start",
         std::time::Duration::from_millis(100),
         std::time::Duration::from_secs(5),
+        database::Budget::of(0),
         |_, _| {
             Box::pin(async {
                 STOPPING_CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -545,6 +623,7 @@ static DRAINING: [scaffold::cron::Cron; 2] = [
         "runs-through-the-drain",
         std::time::Duration::from_hours(1),
         std::time::Duration::from_secs(60),
+        database::Budget::of(0),
         |_, stop| {
             Box::pin(async move {
                 stop.closed().await;
@@ -556,6 +635,7 @@ static DRAINING: [scaffold::cron::Cron; 2] = [
         "would-claim",
         std::time::Duration::from_millis(100),
         std::time::Duration::from_secs(5),
+        database::Budget::of(0),
         |_, _| {
             Box::pin(async {
                 DRAINING_CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -599,6 +679,7 @@ static QUEUED: [scaffold::cron::Cron; 1] = [scaffold::cron::Cron::new(
     "queued-behind-the-prune",
     EVERY,
     std::time::Duration::from_secs(5),
+    database::Budget::of(0),
     |_, _| Box::pin(async { Ok(scaffold::cron::JobEnd::Finished) }),
 )];
 
@@ -632,22 +713,32 @@ const HANGS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 const HANGS_EVERY: std::time::Duration = std::time::Duration::from_secs(10);
 
-static HANGS: [scaffold::cron::Cron; 1] =
-    [scaffold::cron::Cron::new("killed-mid-run", HANGS_EVERY, HANGS_TIMEOUT, |_, _| {
+static HANGS: [scaffold::cron::Cron; 1] = [scaffold::cron::Cron::new(
+    "killed-mid-run",
+    HANGS_EVERY,
+    HANGS_TIMEOUT,
+    database::Budget::of(0),
+    |_, _| {
         Box::pin(async {
             std::future::pending::<()>().await;
             Ok(scaffold::cron::JobEnd::Finished)
         })
-    })];
+    },
+)];
 
 static AFTER_KILL_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-static AFTER_KILL: [scaffold::cron::Cron; 1] =
-    [scaffold::cron::Cron::new("killed-mid-run", HANGS_EVERY, HANGS_TIMEOUT, |_, _| {
+static AFTER_KILL: [scaffold::cron::Cron; 1] = [scaffold::cron::Cron::new(
+    "killed-mid-run",
+    HANGS_EVERY,
+    HANGS_TIMEOUT,
+    database::Budget::of(0),
+    |_, _| {
         Box::pin(async {
             AFTER_KILL_CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             Ok(scaffold::cron::JobEnd::Finished)
         })
-    })];
+    },
+)];
 
 #[tokio::test]
 #[ignore = "the child process of a test, which runs it with its database"]
@@ -713,6 +804,7 @@ static RETRIES: [scaffold::cron::Cron; 1] = [scaffold::cron::Cron::new(
     "retries",
     std::time::Duration::from_secs(30),
     std::time::Duration::from_secs(5),
+    database::Budget::of(0),
     |_, _| Box::pin(async { Ok(scaffold::cron::JobEnd::Finished) }),
 )];
 
@@ -753,15 +845,19 @@ async fn a_claim_that_fails_is_tried_again_after_a_pause() {
     );
 }
 
-static OLD: [scaffold::cron::Cron; 1] =
-    [scaffold::cron::Cron::new("long-ago", EVERY, std::time::Duration::from_secs(5), |_, _| {
-        Box::pin(async { Ok(scaffold::cron::JobEnd::Finished) })
-    })];
+static OLD: [scaffold::cron::Cron; 1] = [scaffold::cron::Cron::new(
+    "long-ago",
+    EVERY,
+    std::time::Duration::from_secs(5),
+    database::Budget::of(0),
+    |_, _| Box::pin(async { Ok(scaffold::cron::JobEnd::Finished) }),
+)];
 
 static RECENT: [scaffold::cron::Cron; 1] = [scaffold::cron::Cron::new(
     "not-so-long-ago",
     EVERY,
     std::time::Duration::from_secs(5),
+    database::Budget::of(0),
     |_, _| Box::pin(async { Ok(scaffold::cron::JobEnd::Finished) }),
 )];
 
@@ -844,24 +940,33 @@ async fn purge_archived_samples_deletes_the_samples_archived_past_the_age_and_no
     let mut created = Vec::new();
     for secret in ["a secret", "another secret", "a third secret"] {
         let secret = database::types::NonEmptyText::try_from(secret.to_owned()).unwrap();
-        let outcome =
-            features::samples::create(&at(0).pool(), &cipher, &indexes, sample(), secret, None)
-                .await;
+        let pool = at(0).pool();
+        let outcome = database::within(
+            database::Budget::of(1),
+            features::samples::create(&pool, &cipher, &indexes, sample(), secret, None),
+        )
+        .await;
         let outcome = outcome.unwrap();
         let features::samples::CreateOutcome::Created(stored) = outcome else {
             panic!("{outcome:?}")
         };
         created.push(stored);
     }
-    let archived =
-        features::samples::archive(&at(0).pool(), &cipher, &indexes, created[0].public_id)
-            .await
-            .unwrap();
+    let pool = at(0).pool();
+    let archived = database::within(
+        database::Budget::of(1),
+        features::samples::archive(&pool, &cipher, &indexes, created[0].public_id),
+    )
+    .await
+    .unwrap();
     assert!(matches!(archived, features::samples::ArchiveOutcome::Archived(_)), "{archived:?}");
-    let archived =
-        features::samples::archive(&at(10).pool(), &cipher, &indexes, created[1].public_id)
-            .await
-            .unwrap();
+    let pool = at(10).pool();
+    let archived = database::within(
+        database::Budget::of(1),
+        features::samples::archive(&pool, &cipher, &indexes, created[1].public_id),
+    )
+    .await
+    .unwrap();
     assert!(matches!(archived, features::samples::ArchiveOutcome::Archived(_)), "{archived:?}");
 
     let scheduler = Scheduler::start(scaffold::crons::CRONS, at(31));
@@ -878,15 +983,25 @@ async fn purge_archived_samples_deletes_the_samples_archived_past_the_age_and_no
 
 static SWITCHED_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static SWITCHED: [scaffold::cron::Cron; 2] = [
-    scaffold::cron::Cron::new("switched-off", EVERY, std::time::Duration::from_secs(5), |_, _| {
-        Box::pin(async {
-            SWITCHED_CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            Ok(scaffold::cron::JobEnd::Finished)
-        })
-    }),
-    scaffold::cron::Cron::new("left-on", EVERY, std::time::Duration::from_secs(5), |_, _| {
-        Box::pin(async { Ok(scaffold::cron::JobEnd::Finished) })
-    }),
+    scaffold::cron::Cron::new(
+        "switched-off",
+        EVERY,
+        std::time::Duration::from_secs(5),
+        database::Budget::of(0),
+        |_, _| {
+            Box::pin(async {
+                SWITCHED_CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(scaffold::cron::JobEnd::Finished)
+            })
+        },
+    ),
+    scaffold::cron::Cron::new(
+        "left-on",
+        EVERY,
+        std::time::Duration::from_secs(5),
+        database::Budget::of(0),
+        |_, _| Box::pin(async { Ok(scaffold::cron::JobEnd::Finished) }),
+    ),
 ];
 
 #[tokio::test]
@@ -909,8 +1024,12 @@ async fn a_cron_switched_off_claims_no_slot_and_runs_again_once_switched_on() {
 static IN_FLIGHT_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static IN_FLIGHT_RELEASED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
-static IN_FLIGHT: [scaffold::cron::Cron; 1] =
-    [scaffold::cron::Cron::new("in-flight", EVERY, std::time::Duration::from_secs(5), |_, _| {
+static IN_FLIGHT: [scaffold::cron::Cron; 1] = [scaffold::cron::Cron::new(
+    "in-flight",
+    EVERY,
+    std::time::Duration::from_secs(5),
+    database::Budget::of(0),
+    |_, _| {
         Box::pin(async {
             IN_FLIGHT_CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             while !IN_FLIGHT_RELEASED.load(std::sync::atomic::Ordering::SeqCst) {
@@ -918,7 +1037,8 @@ static IN_FLIGHT: [scaffold::cron::Cron; 1] =
             }
             Ok(scaffold::cron::JobEnd::Finished)
         })
-    })];
+    },
+)];
 
 #[tokio::test]
 async fn a_run_in_flight_as_its_cron_is_switched_off_finishes_and_no_slot_after_runs() {
@@ -943,6 +1063,7 @@ static UNSWITCHED: [scaffold::cron::Cron; 2] = [
         "never-switched",
         EVERY,
         std::time::Duration::from_secs(5),
+        database::Budget::of(0),
         |_, _| {
             Box::pin(async {
                 UNSWITCHED_CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -954,6 +1075,7 @@ static UNSWITCHED: [scaffold::cron::Cron; 2] = [
         "beside-the-unswitched",
         EVERY,
         std::time::Duration::from_secs(5),
+        database::Budget::of(0),
         |_, _| Box::pin(async { Ok(scaffold::cron::JobEnd::Finished) }),
     ),
 ];

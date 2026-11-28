@@ -403,9 +403,10 @@ fn decode_failure<T: std::fmt::Debug>(
 async fn a_stored_row_that_breaks_each_rule_is_an_error_on_read() {
     let (test_database, client) = setup().await.unwrap();
     client.batch_execute(BROKEN_ROW).await.unwrap();
-    let (database, _close) = database_runtime::Database::build(
+    let (database, _close) = database_runtime::Database::build_with_budgeting(
         test_database.database_url(),
         database_runtime::PoolOptions::new("test", std::num::NonZeroU16::MIN, CONNECTION_WAIT_MAX),
+        database::Budgeting::WhenScoped,
     );
 
     macro_rules! read {
@@ -479,9 +480,10 @@ const THIRD_ROW_BROKEN: &str = r"
 async fn each_get_with_a_count_reads_no_row_past_the_one_after_it() {
     let (test_database, client) = setup().await.unwrap();
     client.batch_execute(THIRD_ROW_BROKEN).await.unwrap();
-    let (database, _close) = database_runtime::Database::build(
+    let (database, _close) = database_runtime::Database::build_with_budgeting(
         test_database.database_url(),
         database_runtime::PoolOptions::new("test", std::num::NonZeroU16::MIN, CONNECTION_WAIT_MAX),
+        database::Budgeting::WhenScoped,
     );
     let seven = database::types::NonNegativeInteger::try_from(7).unwrap();
 

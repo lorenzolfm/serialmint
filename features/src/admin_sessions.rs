@@ -129,13 +129,28 @@ struct Found {
 }
 
 enum Checked {
+    NoAdmin {
+        second: crate::admin_totp::Second,
+    },
     Wrong {
         hash: database::queries::admin_user_passwords::StoredHash,
+        second: crate::admin_totp::Second,
     },
     Matches {
         hash: database::queries::admin_user_passwords::StoredHash,
         rehashed: Option<password::Rehashed>,
+        second: crate::admin_totp::Second,
     },
+}
+
+impl Checked {
+    const fn second(&self) -> &crate::admin_totp::Second {
+        match self {
+            Self::NoAdmin { second }
+            | Self::Wrong { second, .. }
+            | Self::Matches { second, .. } => second,
+        }
+    }
 }
 
 fn wants_rehash(verified: &password::Verified, may_sign_in: bool) -> bool {
@@ -189,10 +204,6 @@ pub async fn sign_in(
     .await
     .map_err(hash_cancelled)?;
     let verified = verified.map_err(Error::Verify)?;
-    let password_check = verified.as_ref().map_or(
-        database::queries::admin_user_auth_attempts::PasswordCheck::Wrong,
-        |(_, verified)| database::queries::admin_user_auth_attempts::PasswordCheck::from(verified),
-    );
     let method = match factor {
         crate::admin_totp::Factor::Nothing => {
             database::queries::admin_user_auth_attempts::Method::Password
@@ -204,44 +215,47 @@ pub async fn sign_in(
             database::queries::admin_user_auth_attempts::Method::PasswordAndRecoveryCode
         },
     };
-    let second = crate::admin_totp::open_for(cipher, totp.as_ref(), factor, password_check)
-        .map_err(Error::Open)?;
     let checked = match verified {
-        None => None,
-        Some((found, password::Verified::Wrong)) => Some(Checked::Wrong { hash: found.hash }),
-        Some((found, verified)) if wants_rehash(&verified, found.may_sign_in) => {
-            let password::Verified::Weaker(weaker) = verified else {
-                unreachable!("only a password that matched a weaker hash is hashed again");
-            };
-            let rehashed = match hasher.slot() {
-                Ok(slot) => {
-                    let made = crate::admins::off_the_workers(move || slot.rehash(weaker))
-                        .await
-                        .map_err(hash_cancelled)?;
-                    Some(made.map_err(Error::Hash)?)
-                },
-                Err(password::Busy) => None,
-            };
-            Some(Checked::Matches { hash: found.hash, rehashed })
+        None => {
+            let wrong = database::queries::admin_user_auth_attempts::PasswordCheck::Wrong;
+            let second = crate::admin_totp::open_for(cipher, totp.as_ref(), factor, wrong)
+                .map_err(Error::Open)?;
+            Checked::NoAdmin { second }
         },
-        Some((found, password::Verified::Current | password::Verified::Weaker(_))) => {
-            Some(Checked::Matches { hash: found.hash, rehashed: None })
+        Some((found, password::Verified::Wrong)) => {
+            let wrong = database::queries::admin_user_auth_attempts::PasswordCheck::Wrong;
+            let second = crate::admin_totp::open_for(cipher, totp.as_ref(), factor, wrong)
+                .map_err(Error::Open)?;
+            Checked::Wrong { hash: found.hash, second }
+        },
+        Some((found, verified)) => {
+            let matches = database::queries::admin_user_auth_attempts::PasswordCheck::Matches;
+            let second = crate::admin_totp::open_for(cipher, totp.as_ref(), factor, matches)
+                .map_err(Error::Open)?;
+            let rehashed = if wants_rehash(&verified, found.may_sign_in) {
+                let password::Verified::Weaker(weaker) = verified else {
+                    unreachable!("only a password that matched a weaker hash is hashed again");
+                };
+                match hasher.slot() {
+                    Ok(slot) => {
+                        let made = crate::admins::off_the_workers(move || slot.rehash(weaker))
+                            .await
+                            .map_err(hash_cancelled)?;
+                        Some(made.map_err(Error::Hash)?)
+                    },
+                    Err(password::Busy) => None,
+                }
+            } else {
+                None
+            };
+            Checked::Matches { hash: found.hash, rehashed, second }
         },
     };
     let token = Token::generate().map_err(Error::NoRandomness)?;
     let digest = token.digest();
     let write_tag = tag();
     let signed_in = database.write(async move |connection| {
-        record_sign_in(
-            connection,
-            &write_tag,
-            checked.as_ref(),
-            method,
-            &second,
-            &digest,
-            client_address,
-        )
-        .await
+        record_sign_in(connection, &write_tag, &checked, method, &digest, client_address).await
     });
     let outcome = match signed_in.await? {
         std::ops::ControlFlow::Continue(password_must_change) => {
@@ -255,16 +269,19 @@ pub async fn sign_in(
 async fn record_sign_in(
     connection: &mut database::WriteConnection<'_>,
     tag: &database::queries::admin_users::EmailBlindIndex,
-    checked: Option<&Checked>,
+    checked: &Checked,
     method: database::queries::admin_user_auth_attempts::Method,
-    second: &crate::admin_totp::Second,
     digest: &database::queries::admin_sessions::TokenDigest,
     client_address: database::queries::admin_user_auth_attempts::ClientAddress,
 ) -> Result<std::ops::ControlFlow<(), bool>, database::Error> {
     let database::queries::admin_user_auth_attempts::ForSignIn { admin, locked_until, totp } =
         database::queries::admin_user_auth_attempts::find_for_sign_in(connection, tag).await?;
-    let factor_check = match crate::admin_totp::pair_as_now(second, totp) {
-        Ok(paired) => Ok(crate::admin_totp::check_second_factor(connection, &paired).await?),
+    let factor_check = match crate::admin_totp::pair_as_now(checked.second(), totp) {
+        Ok(paired) => {
+            let password = paired.password();
+            let second = crate::admin_totp::check_second_factor(connection, &paired).await?;
+            Ok((password, second))
+        },
         Err(changed) => Err(changed),
     };
     let passkeys =
@@ -280,21 +297,15 @@ async fn record_sign_in(
         .await?;
         return Ok(std::ops::ControlFlow::Break(()));
     };
-    let (hash_read, password, rehashed) = match checked {
-        None => return Ok(std::ops::ControlFlow::Break(())),
-        Some(Checked::Wrong { hash }) => {
-            (hash, database::queries::admin_user_auth_attempts::PasswordCheck::Wrong, None)
-        },
-        Some(Checked::Matches { hash, rehashed }) => (
-            hash,
-            database::queries::admin_user_auth_attempts::PasswordCheck::Matches,
-            rehashed.as_ref(),
-        ),
+    let (hash_read, rehashed) = match checked {
+        Checked::NoAdmin { .. } => return Ok(std::ops::ControlFlow::Break(())),
+        Checked::Wrong { hash, .. } => (hash, None),
+        Checked::Matches { hash, rehashed, .. } => (hash, rehashed.as_ref()),
     };
     if admin.password.hash != *hash_read {
         return Ok(std::ops::ControlFlow::Break(()));
     }
-    let Ok(second) = factor_check else {
+    let Ok((password, second)) = factor_check else {
         return Ok(std::ops::ControlFlow::Break(()));
     };
     let second = second.asked_with(passkeys);
@@ -423,22 +434,40 @@ pub(crate) async fn look_up(
     }))
 }
 
-pub(crate) async fn authenticated(
+pub(crate) enum Seen {
+    NoSession,
+    Ended(database::types::AdminSessionId),
+    Open(OpenSession),
+}
+
+pub(crate) async fn seen(
     connection: &mut database::WriteConnection<'_>,
     digest: &database::queries::admin_sessions::TokenDigest,
-) -> Result<Option<database::queries::admin_users::ActiveAdmin>, database::Error> {
+) -> Result<Seen, database::Error> {
     match look_up(connection, digest).await? {
-        Lookup::NoSession => Ok(None),
+        Lookup::NoSession => Ok(Seen::NoSession),
         Lookup::Ends(session_id, timeout) => {
             database::queries::admin_sessions::end(connection, session_id, timeout.into()).await?;
-            Ok(None)
+            let found = database::queries::admin_sessions::find_by_token(connection, digest);
+            assert!(found.await?.is_none(), "an ended session's token finds nothing");
+            Ok(Seen::Ended(session_id))
         },
         Lookup::Open(open) => {
             if open.last_seen_due() {
                 database::queries::admin_sessions::touch(connection, open.id()).await?;
             }
-            Ok(Some(open.into_admin()))
+            Ok(Seen::Open(open))
         },
+    }
+}
+
+pub(crate) async fn authenticated(
+    connection: &mut database::WriteConnection<'_>,
+    digest: &database::queries::admin_sessions::TokenDigest,
+) -> Result<Option<database::queries::admin_users::ActiveAdmin>, database::Error> {
+    match seen(connection, digest).await? {
+        Seen::NoSession | Seen::Ended(_) => Ok(None),
+        Seen::Open(open) => Ok(Some(open.into_admin())),
     }
 }
 
@@ -543,46 +572,27 @@ pub enum SignOutOutcome {
     NoSession,
 }
 
-enum SignOutRead {
-    NoSession,
-    Write,
-}
-
 pub async fn sign_out(database: &database::Pool, token: &Token) -> Result<SignOutOutcome, Error> {
     let digest = token.digest();
-    let read = database.read(async move |connection| {
-        let read = match look_up(connection, &digest).await? {
-            Lookup::NoSession => SignOutRead::NoSession,
-            Lookup::Ends(..) | Lookup::Open(_) => SignOutRead::Write,
-        };
-        Ok(read)
-    });
-    match read.await? {
-        SignOutRead::NoSession => Ok(SignOutOutcome::NoSession),
-        SignOutRead::Write => {
-            let digest = token.digest();
-            let signed_out = database.write(async move |connection| {
-                match look_up(connection, &digest).await? {
-                    Lookup::NoSession => Ok(SignOutOutcome::NoSession),
-                    Lookup::Ends(session_id, timeout) => {
-                        database::queries::admin_sessions::end(
-                            connection,
-                            session_id,
-                            timeout.into(),
-                        )
-                        .await?;
-                        Ok(SignOutOutcome::NoSession)
-                    },
-                    Lookup::Open(open) => {
-                        let end = database::queries::admin_sessions::End::SignedOut;
-                        database::queries::admin_sessions::end(connection, open.id(), end).await?;
-                        Ok(SignOutOutcome::SignedOut)
-                    },
-                }
-            });
-            Ok(signed_out.await?)
-        },
-    }
+    let signed_out =
+        database.write(async move |connection| match look_up(connection, &digest).await? {
+            Lookup::NoSession => Ok(SignOutOutcome::NoSession),
+            Lookup::Ends(session_id, timeout) => {
+                database::queries::admin_sessions::end(connection, session_id, timeout.into())
+                    .await?;
+                let found = database::queries::admin_sessions::find_by_token(connection, &digest);
+                assert!(found.await?.is_none(), "an ended session's token finds nothing");
+                Ok(SignOutOutcome::NoSession)
+            },
+            Lookup::Open(open) => {
+                let end = database::queries::admin_sessions::End::SignedOut;
+                database::queries::admin_sessions::end(connection, open.id(), end).await?;
+                let found = database::queries::admin_sessions::find_by_token(connection, &digest);
+                assert!(found.await?.is_none(), "a signed-out session's token finds nothing");
+                Ok(SignOutOutcome::SignedOut)
+            },
+        });
+    Ok(signed_out.await?)
 }
 
 #[must_use]
@@ -596,8 +606,16 @@ pub enum ChangePasswordOutcome {
 }
 
 enum Change {
-    WrongCurrent,
-    To(password::Hash),
+    WrongCurrent { second: crate::admin_totp::Second },
+    To { hash: password::Hash, second: crate::admin_totp::Second },
+}
+
+impl Change {
+    const fn second(&self) -> &crate::admin_totp::Second {
+        match self {
+            Self::WrongCurrent { second } | Self::To { second, .. } => second,
+        }
+    }
 }
 
 pub async fn change_password(
@@ -640,25 +658,27 @@ pub async fn change_password(
     .await
     .map_err(hash_cancelled)?;
     let verified = verified.map_err(Error::Verify)?;
-    let password_check =
-        database::queries::admin_user_auth_attempts::PasswordCheck::from(&verified);
-    let second = crate::admin_totp::open_for(cipher, totp.as_ref(), factor, password_check)
-        .map_err(Error::Open)?;
     let change = match verified {
         password::Verified::Current | password::Verified::Weaker(_) => {
+            let matches = database::queries::admin_user_auth_attempts::PasswordCheck::Matches;
+            let second = crate::admin_totp::open_for(cipher, totp.as_ref(), factor, matches)
+                .map_err(Error::Open)?;
             let made = crate::admins::off_the_workers(move || slot.hash(&new))
                 .await
                 .map_err(hash_cancelled)?;
-            Change::To(made.map_err(Error::Hash)?)
+            Change::To { hash: made.map_err(Error::Hash)?, second }
         },
         password::Verified::Wrong => {
             drop(slot);
-            Change::WrongCurrent
+            let wrong = database::queries::admin_user_auth_attempts::PasswordCheck::Wrong;
+            let second = crate::admin_totp::open_for(cipher, totp.as_ref(), factor, wrong)
+                .map_err(Error::Open)?;
+            Change::WrongCurrent { second }
         },
     };
     let digest = token.digest();
     let changed = database.write(async move |connection| {
-        let changing = Changing { hash_read: &found.hash, change: &change, second: &second };
+        let changing = Changing { hash_read: &found.hash, change: &change };
         record_change(connection, &digest, changing, client_address).await
     });
     Ok(changed.await?)
@@ -667,7 +687,6 @@ pub async fn change_password(
 struct Changing<'changing> {
     hash_read: &'changing database::queries::admin_user_passwords::StoredHash,
     change: &'changing Change,
-    second: &'changing crate::admin_totp::Second,
 }
 
 async fn record_change(
@@ -676,7 +695,7 @@ async fn record_change(
     changing: Changing<'_>,
     client_address: database::queries::admin_user_auth_attempts::ClientAddress,
 ) -> Result<ChangePasswordOutcome, database::Error> {
-    let Changing { hash_read, change, second } = changing;
+    let Changing { hash_read, change } = changing;
     let Some(admin) = authenticated(connection, digest).await? else {
         return Ok(ChangePasswordOutcome::NoSession);
     };
@@ -685,16 +704,13 @@ async fn record_change(
     }
     let gate = gate(connection, &admin).await?;
     let totp = database::queries::admin_user_totps::find_on(connection, Some(admin.id())).await?;
-    let (password, chosen) = match change {
-        Change::To(hash) => {
-            (database::queries::admin_user_auth_attempts::PasswordCheck::Matches, Some(hash))
-        },
-        Change::WrongCurrent => {
-            (database::queries::admin_user_auth_attempts::PasswordCheck::Wrong, None)
-        },
-    };
-    let Ok(paired) = crate::admin_totp::pair_as_now(second, totp) else {
+    let Ok(paired) = crate::admin_totp::pair_as_now(change.second(), totp) else {
         return Ok(ChangePasswordOutcome::ChangedMeanwhile);
+    };
+    let password = paired.password();
+    let chosen = match change {
+        Change::To { hash, .. } => Some(hash),
+        Change::WrongCurrent { .. } => None,
     };
     let second = crate::admin_totp::check_second_factor(connection, &paired).await?;
     let attempt = database::queries::admin_user_auth_attempts::Attempt::change_password(
@@ -1264,16 +1280,15 @@ pub(crate) mod tests {
         assert!(matches!(changed, crate::admin_sessions::ChangePasswordOutcome::Changed));
         let before = setup.row().await;
         let hash = setup.hasher.slot().unwrap().hash(&password::Password::generate().unwrap());
-        let change = crate::admin_sessions::Change::To(hash.unwrap());
+        let second = crate::admin_totp::Second::Off {
+            password: database::queries::admin_user_auth_attempts::PasswordCheck::Matches,
+            factor: crate::admin_totp::Factor::Nothing,
+        };
+        let change = crate::admin_sessions::Change::To { hash: hash.unwrap(), second };
         let digest = token.digest();
-
-        let second = crate::admin_totp::Second::Off(crate::admin_totp::Factor::Nothing);
         let recorded = setup.database.write(async |connection| {
-            let changing = crate::admin_sessions::Changing {
-                hash_read: &hash_read,
-                change: &change,
-                second: &second,
-            };
+            let changing =
+                crate::admin_sessions::Changing { hash_read: &hash_read, change: &change };
             crate::admin_sessions::record_change(connection, &digest, changing, client_address())
                 .await
         });
@@ -1508,18 +1523,23 @@ pub(crate) mod tests {
             });
             let hash = hash.await.unwrap();
             for _ in 0..ROUNDS {
-                let checked =
-                    crate::admin_sessions::Checked::Matches { hash: hash.clone(), rehashed: None };
+                let second = crate::admin_totp::Second::Off {
+                    password: database::queries::admin_user_auth_attempts::PasswordCheck::Matches,
+                    factor: crate::admin_totp::Factor::Nothing,
+                };
+                let checked = crate::admin_sessions::Checked::Matches {
+                    hash: hash.clone(),
+                    rehashed: None,
+                    second,
+                };
                 let digest = crate::admin_sessions::Token::generate().unwrap().digest();
-                let second = crate::admin_totp::Second::Off(crate::admin_totp::Factor::Nothing);
                 let signed_in = database.write(async |connection| {
                     attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     crate::admin_sessions::record_sign_in(
                         connection,
                         &tag,
-                        Some(&checked),
+                        &checked,
                         database::queries::admin_user_auth_attempts::Method::Password,
-                        &second,
                         &digest,
                         client_address(),
                     )
@@ -1551,12 +1571,18 @@ pub(crate) mod tests {
         let tag = database::queries::admin_users::EmailBlindIndex::generate(&indexes, EMAIL);
         let hash = setup.stored_hash().await;
         let step = crate::admin_totp::tests::now_step(&setup);
-        let offered = crate::admin_totp::Offered::Totp(totp::testing::code(&secret, step));
-        let second = crate::admin_totp::Second::Off(crate::admin_totp::Factor::blind_indexed(
-            offered, &indexes,
-        ));
-        let checked =
-            crate::admin_sessions::Checked::Matches { hash: hash.clone(), rehashed: None };
+        let second = || {
+            let offered = crate::admin_totp::Offered::Totp(totp::testing::code(&secret, step));
+            crate::admin_totp::Second::Off {
+                password: database::queries::admin_user_auth_attempts::PasswordCheck::Matches,
+                factor: crate::admin_totp::Factor::blind_indexed(offered, &indexes),
+            }
+        };
+        let checked = crate::admin_sessions::Checked::Matches {
+            hash: hash.clone(),
+            rehashed: None,
+            second: second(),
+        };
         let digest = crate::admin_sessions::Token::generate().unwrap().digest();
         let before = crate::admin_totp::tests::attempts(&setup).await;
 
@@ -1564,9 +1590,8 @@ pub(crate) mod tests {
             crate::admin_sessions::record_sign_in(
                 connection,
                 &tag,
-                Some(&checked),
+                &checked,
                 database::queries::admin_user_auth_attempts::Method::PasswordAndTotp,
-                &second,
                 &digest,
                 client_address(),
             )
@@ -1576,15 +1601,13 @@ pub(crate) mod tests {
         assert_eq!(signed_in.await.unwrap(), std::ops::ControlFlow::Break(()));
         let other =
             password::Password::try_from("another horse battery staple".to_owned()).unwrap();
-        let change =
-            crate::admin_sessions::Change::To(setup.hasher.slot().unwrap().hash(&other).unwrap());
+        let change = crate::admin_sessions::Change::To {
+            hash: setup.hasher.slot().unwrap().hash(&other).unwrap(),
+            second: second(),
+        };
         let session = token.digest();
         let changed = setup.database.write(async |connection| {
-            let changing = crate::admin_sessions::Changing {
-                hash_read: &hash,
-                change: &change,
-                second: &second,
-            };
+            let changing = crate::admin_sessions::Changing { hash_read: &hash, change: &change };
             crate::admin_sessions::record_change(connection, &session, changing, client_address())
                 .await
         });

@@ -21,6 +21,8 @@ pub trait InDatabase: features::outbox::Message {
 }
 
 pub trait Outside: features::outbox::Message {
+    const TRANSACTIONS: database::Budget;
+
     fn handle(
         context: Context,
         id: database::queries::outbox::MessageId,
@@ -163,7 +165,8 @@ fn deliver_outside<M: Outside>(
             Ok(message) => message,
             Err(failed) => return failed,
         };
-        match tokio::time::timeout_at(deadline, M::handle(context, claimed.id(), message)).await {
+        let handled = database::within(M::TRANSACTIONS, M::handle(context, claimed.id(), message));
+        match tokio::time::timeout_at(deadline, handled).await {
             Err(_elapsed) => return timed_out(),
             Ok(Err(error)) => return Delivered::Failed(error.to_string()),
             Ok(Ok(())) => {},
@@ -685,7 +688,7 @@ impl Writes {
     where
         Body: AsyncFn(&mut database::WriteConnection<'_>) -> Result<T, database::Error>,
     {
-        let written = self.database.write(body).await;
+        let written = database::within(database::Budget::of(1), self.database.write(body)).await;
         drop(turn);
         written
     }
@@ -1073,9 +1076,12 @@ pub async fn gauge(
     let mut shown = std::collections::BTreeSet::new();
     loop {
         let named = addresses.clone();
-        let count = database.read(async move |connection| {
-            database::queries::outbox::count_by_state(connection, &named).await
-        });
+        let count = database::within(
+            database::Budget::of(1),
+            database.read(async move |connection| {
+                database::queries::outbox::count_by_state(connection, &named).await
+            }),
+        );
         let counted = tokio::select! {
             () = stop.closed() => return,
             counted = count => counted,
@@ -1184,6 +1190,8 @@ mod tests {
     }
 
     impl crate::outbox::Outside for First {
+        const TRANSACTIONS: database::Budget = database::Budget::of(0);
+
         fn handle(
             _: crate::outbox::Context,
             _: crate::outbox::MessageId,
@@ -1203,6 +1211,8 @@ mod tests {
     }
 
     impl crate::outbox::Outside for Second {
+        const TRANSACTIONS: database::Budget = database::Budget::of(0);
+
         fn handle(
             _: crate::outbox::Context,
             _: crate::outbox::MessageId,
@@ -1222,6 +1232,8 @@ mod tests {
     }
 
     impl crate::outbox::Outside for AlsoFirst {
+        const TRANSACTIONS: database::Budget = database::Budget::of(0);
+
         fn handle(
             _: crate::outbox::Context,
             _: crate::outbox::MessageId,
@@ -1261,6 +1273,8 @@ mod tests {
     }
 
     impl<const SLOTS: u16> crate::outbox::Outside for Wide<SLOTS> {
+        const TRANSACTIONS: database::Budget = database::Budget::of(0);
+
         fn handle(
             _: crate::outbox::Context,
             _: crate::outbox::MessageId,

@@ -1,4 +1,6 @@
 impl crate::outbox::Outside for features::samples::Created {
+    const TRANSACTIONS: database::Budget = database::Budget::of(0);
+
     #[expect(
         clippy::unused_async_trait_impl,
         reason = "a stand-in for a call outside, which a copy's handler awaits"

@@ -1,3 +1,5 @@
+const TRANSACTIONS_MAX: database::Budget = database::Budget::of(1);
+
 pub(super) struct Samples {
     state: crate::state::AppState,
 }
@@ -31,6 +33,8 @@ fn failure_status(error: &features::samples::Error) -> tonic::Status {
 
 #[tonic::async_trait]
 impl crate::grpc::whole::public::SamplesService for Samples {
+    const CREATE_SAMPLE_TRANSACTIONS: database::Budget = TRANSACTIONS_MAX;
+
     async fn create_sample(
         &self,
         request: tonic::Request<crate::grpc::whole::public::CreateSampleRequest>,
@@ -79,6 +83,8 @@ impl crate::grpc::whole::public::SamplesService for Samples {
         }
     }
 
+    const GET_SAMPLE_TRANSACTIONS: database::Budget = TRANSACTIONS_MAX;
+
     async fn get_sample(
         &self,
         request: tonic::Request<crate::grpc::whole::public::GetSampleRequest>,
@@ -99,6 +105,8 @@ impl crate::grpc::whole::public::SamplesService for Samples {
             Err(error) => Err(failure_status(&error)),
         }
     }
+
+    const LIST_SAMPLES_TRANSACTIONS: database::Budget = TRANSACTIONS_MAX;
 
     async fn list_samples(
         &self,
@@ -124,6 +132,8 @@ impl crate::grpc::whole::public::SamplesService for Samples {
         }
     }
 
+    const ARCHIVE_SAMPLE_TRANSACTIONS: database::Budget = TRANSACTIONS_MAX;
+
     async fn archive_sample(
         &self,
         request: tonic::Request<crate::grpc::whole::public::ArchiveSampleRequest>,
@@ -146,6 +156,8 @@ impl crate::grpc::whole::public::SamplesService for Samples {
             Err(error) => Err(failure_status(&error)),
         }
     }
+
+    const WATCH_SAMPLE_TRANSACTIONS: database::Budget = TRANSACTIONS_MAX;
 
     type WatchSampleStream = tonic::codegen::BoxStream<crate::proto::WatchSampleResponse>;
 

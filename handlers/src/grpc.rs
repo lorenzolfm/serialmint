@@ -10,6 +10,8 @@ struct Scaffold;
 
 #[tonic::async_trait]
 impl crate::grpc::whole::public::ScaffoldService for Scaffold {
+    const PING_TRANSACTIONS: database::Budget = database::Budget::of(0);
+
     async fn ping(
         &self,
         _: tonic::Request<crate::grpc::whole::public::PingRequest>,

@@ -9,6 +9,8 @@ impl scaffold::outbox::Message for Sample {
 }
 
 impl scaffold::outbox::Outside for Sample {
+    const TRANSACTIONS: database::Budget = database::Budget::of(0);
+
     fn handle(
         _: scaffold::outbox::Context,
         _: scaffold::outbox::MessageId,

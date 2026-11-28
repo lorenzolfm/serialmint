@@ -13,6 +13,8 @@ const ADMIN_PACKAGE: &str = "scaffold.admin.v1";
 
 const ADMIN_SERVICE: &str = "AdminService";
 
+const ADMIN_STEP_UP_PROOF: &str = ".scaffold.admin.v1.StepUpProof";
+
 const PROTO_ROOT: &str = "../proto";
 
 const PROTO_FILES_MAX: usize = 64;
@@ -93,13 +95,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         whole_package(&mut whole, package, &descriptors)?;
         if package.name == ADMIN_PACKAGE {
             let set = prost_types::FileDescriptorSet::decode(&*descriptors)?;
-            let services: Vec<prost_types::ServiceDescriptorProto> = set
-                .file
-                .into_iter()
-                .filter(|file| file.package() == ADMIN_PACKAGE)
-                .flat_map(|file| file.service)
-                .filter(|service| service.name() == ADMIN_SERVICE)
-                .collect();
+            let mut admin_messages = std::collections::BTreeMap::new();
+            let mut services = Vec::new();
+            for file in set.file.into_iter().filter(|file| file.package() == ADMIN_PACKAGE) {
+                for message in file.message_type {
+                    admin_messages.insert(message.name().to_owned(), message);
+                }
+                services.extend(
+                    file.service.into_iter().filter(|service| service.name() == ADMIN_SERVICE),
+                );
+            }
             let [service] = services.as_slice() else {
                 return Err(format!(
                     "{} services named {ADMIN_PACKAGE}.{ADMIN_SERVICE}",
@@ -111,6 +116,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let mut rpcs = Vec::with_capacity(service.method.len());
             for method in &service.method {
                 let name = method.name().to_owned();
+                if method.client_streaming() || method.server_streaming() {
+                    return Err(format!("{name}: an Admin RPC is unary").into());
+                }
                 let Some(request) = method.input_type().strip_prefix(&prefix) else {
                     return Err(format!(
                         "{name}: an Admin RPC asks with a message of {ADMIN_PACKAGE}"
@@ -122,12 +130,53 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         format!("{name}: an Admin RPC asks with a message of its own").into()
                     );
                 }
-                rpcs.push(Rpc { name, request: request.to_owned() });
+                let Some(response) = method.output_type().strip_prefix(&prefix) else {
+                    return Err(format!(
+                        "{name}: an Admin RPC answers with a message of {ADMIN_PACKAGE}"
+                    )
+                    .into());
+                };
+                if response.contains('.') {
+                    return Err(
+                        format!("{name}: an Admin RPC answers with a message of its own").into()
+                    );
+                }
+                let Some(descriptor) = admin_messages.get(request) else {
+                    return Err(format!("{name}: {request} isn't described").into());
+                };
+                let mut proof_field = None;
+                for field in &descriptor.field {
+                    if field.type_name() == ADMIN_STEP_UP_PROOF {
+                        if field.label() == prost_types::field_descriptor_proto::Label::Repeated
+                            || field.proto3_optional()
+                            || field.oneof_index.is_some()
+                        {
+                            return Err(format!(
+                                "{name}: {request}.{} is a singular StepUpProof field",
+                                field.name()
+                            )
+                            .into());
+                        }
+                        if proof_field.replace(field.name().to_snake_case()).is_some() {
+                            return Err(format!(
+                                "{name}: {request} holds more than one StepUpProof"
+                            )
+                            .into());
+                        }
+                    }
+                }
+                rpcs.push(Rpc {
+                    function: name.to_snake_case(),
+                    name,
+                    request: request.to_owned(),
+                    response: response.to_owned(),
+                    proof_field,
+                });
             }
             if rpcs.is_empty() {
                 return Err(format!("{ADMIN_PACKAGE}.{ADMIN_SERVICE} has no RPC").into());
             }
-            std::fs::write(out_dir.join("admin_requests.rs"), request_impls(&rpcs)?)?;
+            std::fs::write(out_dir.join("admin_requests.rs"), admin_service(&rpcs)?)?;
         }
     }
     std::fs::write(out_dir.join("whole.rs"), whole)?;
@@ -137,10 +186,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 struct Rpc {
     name: String,
+    function: String,
     request: String,
+    response: String,
+    proof_field: Option<String>,
 }
 
-fn request_impls(rpcs: &[Rpc]) -> Result<String, std::fmt::Error> {
+fn admin_service(rpcs: &[Rpc]) -> Result<String, std::fmt::Error> {
     let mut out = String::new();
     for rpc in rpcs {
         writeln!(
@@ -156,7 +208,85 @@ fn request_impls(rpcs: &[Rpc]) -> Result<String, std::fmt::Error> {
         )?;
         writeln!(out, "}}")?;
         writeln!(out)?;
+        if let Some(field) = &rpc.proof_field {
+            writeln!(
+                out,
+                "impl crate::grpc::admin::SteppedUp for crate::proto::admin::{} {{",
+                rpc.request
+            )?;
+            writeln!(
+                out,
+                "    fn step_up_proof(&self) -> Option<&crate::proto::admin::StepUpProof> {{"
+            )?;
+            writeln!(out, "        self.{field}.as_ref()")?;
+            writeln!(out, "    }}")?;
+            writeln!(out, "}}")?;
+        } else {
+            writeln!(
+                out,
+                "impl crate::grpc::admin::FixedBudget for crate::proto::admin::{} {{}}",
+                rpc.request
+            )?;
+        }
+        writeln!(out)?;
     }
+    writeln!(
+        out,
+        "trait AdminHandlers<S: features::cron::Schedule + 'static>: Send + Sync + 'static {{"
+    )?;
+    for rpc in rpcs {
+        writeln!(
+            out,
+            "    type {}Mode: crate::grpc::admin::SessionMode<crate::proto::admin::{}>;",
+            rpc.name, rpc.request
+        )?;
+        writeln!(out, "    fn {}(", rpc.function)?;
+        writeln!(out, "        admin: std::sync::Arc<crate::grpc::admin::Admin<S>>,")?;
+        writeln!(
+            out,
+            "        session: <Self::{}Mode as crate::grpc::admin::SessionMode<\
+             crate::proto::admin::{}>>::Session,",
+            rpc.name, rpc.request
+        )?;
+        writeln!(
+            out,
+            "        request: tonic::Request<crate::grpc::whole::admin::{}>,",
+            rpc.request
+        )?;
+        writeln!(
+            out,
+            "    ) -> impl Future<Output = Result<tonic::Response<crate::proto::admin::{}>, \
+             tonic::Status>> + Send + 'static;",
+            rpc.response
+        )?;
+    }
+    writeln!(out, "}}")?;
+    writeln!(out)?;
+    writeln!(out, "#[tonic::async_trait]")?;
+    writeln!(
+        out,
+        "impl<S: features::cron::Schedule + 'static, H: AdminHandlers<S>> \
+         crate::proto::admin::admin_service_server::AdminService \
+         for crate::grpc::admin::Logged<S, H> {{"
+    )?;
+    for rpc in rpcs {
+        writeln!(out, "    async fn {}(", rpc.function)?;
+        writeln!(out, "        &self,")?;
+        writeln!(out, "        request: tonic::Request<crate::proto::admin::{}>,", rpc.request)?;
+        writeln!(
+            out,
+            "    ) -> Result<tonic::Response<crate::proto::admin::{}>, tonic::Status> {{",
+            rpc.response
+        )?;
+        writeln!(
+            out,
+            "        <H::{}Mode as crate::grpc::admin::SessionMode<_>>::call(\
+             self, request, H::{}).await",
+            rpc.name, rpc.function
+        )?;
+        writeln!(out, "    }}")?;
+    }
+    writeln!(out, "}}")?;
     Ok(out)
 }
 
@@ -613,6 +743,8 @@ fn service_trait(
     writeln!(out, "#[tonic::async_trait]")?;
     writeln!(out, "pub(crate) trait {}: Send + Sync + 'static {{", service.name())?;
     for rpc in served(paths, service)? {
+        let transactions = format!("{}_TRANSACTIONS", rpc.function.to_uppercase());
+        writeln!(out, "    const {transactions}: database::Budget;")?;
         if rpc.streamed {
             let item = format!("Result<{}, tonic::Status>", rpc.response);
             let stream = format!("tonic::codegen::tokio_stream::Stream<Item = {item}>");
@@ -655,7 +787,10 @@ fn service_adapter(
         )?;
         writeln!(out, "        let Self(service) = self;")?;
         let made = format!("{HELPERS}::request(request)?");
-        writeln!(out, "        {whole}::{name}::{}(service, {made}).await", rpc.function)?;
+        let transactions = format!("{}_TRANSACTIONS", rpc.function.to_uppercase());
+        let budget = format!("<T as {whole}::{name}>::{transactions}");
+        let call = format!("{whole}::{name}::{}(service, {made})", rpc.function);
+        writeln!(out, "        database::within({budget}, {call}).await")?;
         writeln!(out, "    }}")?;
     }
     writeln!(out, "}}")?;

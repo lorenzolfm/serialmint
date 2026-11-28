@@ -134,6 +134,7 @@ impl<T> Attempt<T> {
 }
 
 pub(crate) async fn run<M: Mode, T>(
+    _spent: crate::budget::Spent,
     connection: &mut crate::Connection,
     clock: &Clock,
     metrics: &crate::metrics::Metrics,

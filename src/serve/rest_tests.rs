@@ -92,7 +92,10 @@ async fn a_connection_waits_on_its_client_and_not_on_the_service() {
         axum::http::StatusCode::NO_CONTENT
     };
     let router = handlers::rest::served::<_, crate::serve::limit::Serving>(
-        axum::Router::new().route("/slow", axum::routing::any(slow)),
+        handlers::rest::budgeted::BudgetedRouter::new(
+            database::Budget::of(0),
+            axum::Router::new().route("/slow", axum::routing::any(slow)),
+        ),
     );
     let listener = crate::serve::limit::Limited::new(listener, 2, CLIENT_WAIT);
     tokio::spawn(crate::serve::serve_on(listener, router, std::future::pending()));

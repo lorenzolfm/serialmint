@@ -59,26 +59,25 @@ pub struct Call<'a> {
     pub trace_id: Option<database::queries::admin_logs::TraceId>,
 }
 
-pub async fn open(
+async fn open_with<T, Gate>(
     database: &database::Pool,
     cipher: &impl seal::Seal,
     call: Call<'_>,
-) -> Result<Opened, Error> {
+    gate: Gate,
+) -> Result<(Opened, T), Error>
+where
+    Gate: AsyncFn(
+        &mut database::WriteConnection<'_>,
+        Option<&database::queries::admin_sessions::TokenDigest>,
+    ) -> Result<(Option<database::types::AdminSessionId>, T), database::Error>,
+{
     let Call { token, method, body, trace_id } = call;
     assert!(body.len() <= BODY_BYTES_MAX, "{}: an admin's request is bounded", body.len());
-    let admin_session_id = match token {
-        None => None,
-        Some(token) => {
-            let digest = token.digest();
-            let found = database.read(async move |connection| {
-                database::queries::admin_sessions::find_by_token(connection, &digest).await
-            });
-            found.await.map_err(Error::Database)?.map(|session| session.id())
-        },
-    };
+    let digest = token.map(crate::admin_sessions::Token::digest);
     let body: Option<seal::Ciphertext<database::queries::admin_logs::BodyClass>> =
         if body.is_empty() { None } else { Some(cipher.seal(body).map_err(Error::Seal)?) };
     let created = database.write(async move |connection| {
+        let (admin_session_id, out) = gate(connection, digest.as_ref()).await?;
         let log = database::queries::admin_logs::NewLog {
             admin_session_id,
             method,
@@ -86,9 +85,55 @@ pub async fn open(
             commit: COMMIT,
             trace_id,
         };
-        database::queries::admin_logs::create(connection, log).await
+        let id = database::queries::admin_logs::create(connection, log).await?;
+        Ok((id, out))
     });
-    created.await.map(|id| Opened { id, answered: false }).map_err(Error::Database)
+    let (id, out) = created.await.map_err(Error::Database)?;
+    Ok((Opened { id, answered: false }, out))
+}
+
+pub async fn open(
+    database: &database::Pool,
+    cipher: &impl seal::Seal,
+    call: Call<'_>,
+) -> Result<Opened, Error> {
+    let (opened, ()) = open_with(database, cipher, call, async |connection, digest| {
+        let admin_session_id = match digest {
+            None => None,
+            Some(digest) => database::queries::admin_sessions::find_by_token(connection, digest)
+                .await?
+                .map(|session| session.id()),
+        };
+        Ok((admin_session_id, ()))
+    })
+    .await?;
+    Ok(opened)
+}
+
+pub async fn open_permissioned(
+    database: &database::Pool,
+    cipher: &impl seal::Seal,
+    call: Call<'_>,
+    permission: crate::admin_permissions::Permission,
+) -> Result<(Opened, crate::admin_permissions::Check), Error> {
+    open_with(database, cipher, call, async move |connection, digest| {
+        let Some(digest) = digest else {
+            return Ok((None, crate::admin_permissions::Check::NoSession));
+        };
+        let gated = crate::admin_permissions::gate(connection, digest, permission);
+        Ok(match gated.await? {
+            crate::admin_permissions::Gated::NoSession => {
+                (None, crate::admin_permissions::Check::NoSession)
+            },
+            crate::admin_permissions::Gated::Ended(session_id) => {
+                (Some(session_id), crate::admin_permissions::Check::NoSession)
+            },
+            crate::admin_permissions::Gated::Checked { session_id, checked } => {
+                (Some(session_id), checked.into())
+            },
+        })
+    })
+    .await
 }
 
 pub async fn answer(

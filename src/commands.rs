@@ -82,7 +82,12 @@ async fn deactivate(
             pending.join(", ")
         ));
     }
-    let outcome = features::admin_sessions::deactivate(&database.pool(), indexes, email).await;
+    let pool = database.pool();
+    let outcome = database::within(
+        database::Budget::of(1),
+        features::admin_sessions::deactivate(&pool, indexes, email),
+    )
+    .await;
     match outcome.map_err(|error| format!("admin deactivate: {error}"))? {
         features::admin_sessions::DeactivateOutcome::Deactivated => {
             writeln!(out, "deactivated, and every session of the admin ended")
@@ -132,7 +137,10 @@ async fn remove_passkeys(
         ));
     }
     let pool = database.pool();
-    let outcome = features::admin_passkeys::remove_all(&pool, indexes, email, host);
+    let outcome = database::within(
+        database::Budget::of(1),
+        features::admin_passkeys::remove_all(&pool, indexes, email, host),
+    );
     match outcome.await.map_err(|error| format!("admin remove-passkeys: {error}"))? {
         features::admin_passkeys::RemoveAllOutcome::Removed(removed) => {
             writeln!(out, "removed {removed} passkeys, and the admin's session ended")
@@ -200,7 +208,11 @@ async fn create(
     }
     crate::keys::check(database, cipher, indexes).await.map_err(|error| error.to_string())?;
     let pool = database.pool();
-    let outcome = features::admins::prepare(&pool, hasher, cipher, indexes, email).await;
+    let outcome = database::within(
+        database::Budget::of(1),
+        features::admins::prepare(&pool, hasher, cipher, indexes, email),
+    )
+    .await;
     let prepared = match outcome.map_err(|error| format!("admin create: {error}"))? {
         features::admins::PrepareOutcome::Prepared(prepared) => prepared,
         features::admins::PrepareOutcome::EmailTaken => {
@@ -221,7 +233,9 @@ async fn create(
     shown.map_err(|error| {
         format!("admin create: no admin was made, as its password wasn't shown: {error}")
     })?;
-    let outcome = features::admins::create(&pool, prepared, host).await;
+    let outcome =
+        database::within(database::Budget::of(1), features::admins::create(&pool, prepared, host))
+            .await;
     let shown = "and the password shown is of no admin, unless a run again says the email is taken";
     match outcome.map_err(|error| format!("admin create: {error}, {shown}"))? {
         features::admins::CreateOutcome::Created(created) => {

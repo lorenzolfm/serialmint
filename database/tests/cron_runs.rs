@@ -36,6 +36,7 @@ impl Setup {
             test_database.database_url(),
             database_runtime::PoolOptions::new("test", connections, CONNECTION_WAIT_MAX),
             clock,
+            database::Budgeting::WhenScoped,
         );
         let (client, connection) =
             tokio_postgres::connect(test_database.url(), tokio_postgres::NoTls).await?;

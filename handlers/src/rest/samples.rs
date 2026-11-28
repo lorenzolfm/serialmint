@@ -1,10 +1,15 @@
 use base64::Engine as _;
 
-pub(super) fn routes() -> axum::Router<crate::state::AppState> {
-    axum::Router::new()
-        .route("/samples", axum::routing::post(create).get(list))
-        .route("/samples/{public_id}", axum::routing::get(get_sample))
-        .route("/samples/{public_id}/archive", axum::routing::post(archive))
+const TRANSACTIONS_MAX: database::Budget = database::Budget::of(1);
+
+pub(super) fn routes() -> crate::rest::budgeted::BudgetedRouter<crate::state::AppState> {
+    crate::rest::budgeted::BudgetedRouter::new(
+        TRANSACTIONS_MAX,
+        axum::Router::new()
+            .route("/samples", axum::routing::post(create).get(list))
+            .route("/samples/{public_id}", axum::routing::get(get_sample))
+            .route("/samples/{public_id}/archive", axum::routing::post(archive)),
+    )
 }
 
 impl From<crate::failure::SampleRefusal> for crate::rest::Refusal {

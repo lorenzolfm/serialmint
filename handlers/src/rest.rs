@@ -13,6 +13,33 @@ pub trait InService: Send + Sync + 'static {
 #[derive(Clone)]
 struct Tracked<C>(C);
 
+pub mod budgeted {
+    #[must_use]
+    pub struct BudgetedRouter<S>(axum::Router<S>);
+
+    impl<S: Clone + Send + Sync + 'static> BudgetedRouter<S> {
+        pub fn new(budget: database::Budget, routes: axum::Router<S>) -> Self {
+            Self(routes.layer(axum::middleware::from_fn_with_state(budget, within_budget)))
+        }
+
+        pub fn merge(self, other: Self) -> Self {
+            Self(self.0.merge(other.0))
+        }
+
+        pub(super) fn into_router(self) -> axum::Router<S> {
+            self.0
+        }
+    }
+
+    async fn within_budget(
+        axum::extract::State(transactions): axum::extract::State<database::Budget>,
+        request: axum::extract::Request,
+        next: axum::middleware::Next,
+    ) -> axum::response::Response {
+        database::within(transactions, next.run(request)).await
+    }
+}
+
 #[derive(Clone)]
 pub struct Connection<C> {
     router: axum::Router,
@@ -59,7 +86,7 @@ impl<C: InService + Clone> Served<C> {
     }
 }
 
-fn app_routes(draining: stop::Draining) -> axum::Router<crate::state::AppState> {
+fn app_routes(draining: stop::Draining) -> budgeted::BudgetedRouter<crate::state::AppState> {
     let readyz = move || {
         std::future::ready(if draining.has_begun() {
             Err(Refusal::new(axum::http::StatusCode::SERVICE_UNAVAILABLE, "the server is stopping"))
@@ -67,10 +94,24 @@ fn app_routes(draining: stop::Draining) -> axum::Router<crate::state::AppState> 
             Ok(axum::http::StatusCode::OK)
         })
     };
-    axum::Router::new()
-        .route("/healthz", axum::routing::get(healthz))
-        .route("/readyz", axum::routing::get(readyz))
-        .merge(samples::routes())
+    let probes = budgeted::BudgetedRouter::new(
+        database::Budget::of(0),
+        axum::Router::new()
+            .route("/healthz", axum::routing::get(healthz))
+            .route("/readyz", axum::routing::get(readyz)),
+    );
+    probes.merge(samples::routes())
+}
+
+fn with_fallbacks<S: Clone + Send + Sync + 'static>(
+    routes: budgeted::BudgetedRouter<S>,
+) -> axum::Router<S> {
+    routes
+        .into_router()
+        .fallback(|| database::within(database::Budget::of(0), std::future::ready(no_route())))
+        .method_not_allowed_fallback(|| {
+            database::within(database::Budget::of(0), std::future::ready(no_method()))
+        })
 }
 
 fn outer_layers<S: Clone + Send + Sync + 'static>(routes: axum::Router<S>) -> axum::Router<S> {
@@ -80,10 +121,7 @@ fn outer_layers<S: Clone + Send + Sync + 'static>(routes: axum::Router<S>) -> ax
 }
 
 pub fn router(state: crate::state::AppState, draining: stop::Draining) -> axum::Router {
-    let routes = app_routes(draining)
-        .fallback(no_route)
-        .method_not_allowed_fallback(no_method)
-        .layer(axum::middleware::from_fn(read_body));
+    let routes = with_fallbacks(app_routes(draining)).layer(axum::middleware::from_fn(read_body));
     outer_layers(routes).with_state(state)
 }
 
@@ -95,12 +133,9 @@ pub fn router_with<C: InService + Clone>(
 }
 
 pub fn served<S: Clone + Send + Sync + 'static, C: InService + Clone>(
-    routes: axum::Router<S>,
+    routes: budgeted::BudgetedRouter<S>,
 ) -> Served<C, S> {
-    let routes = routes
-        .fallback(no_route)
-        .method_not_allowed_fallback(no_method)
-        .layer(axum::middleware::from_fn(in_service::<C>));
+    let routes = with_fallbacks(routes).layer(axum::middleware::from_fn(in_service::<C>));
     Served { router: outer_layers(routes), _connection: std::marker::PhantomData }
 }
 
@@ -142,11 +177,11 @@ async fn in_service<C: InService + Clone>(
     Ok(response)
 }
 
-async fn no_route() -> Refusal {
+fn no_route() -> Refusal {
     Refusal::new(axum::http::StatusCode::NOT_FOUND, "no route has that path")
 }
 
-async fn no_method() -> Refusal {
+fn no_method() -> Refusal {
     Refusal::new(axum::http::StatusCode::METHOD_NOT_ALLOWED, "the route doesn't take that method")
 }
 
@@ -345,9 +380,10 @@ mod tests {
 
     #[tokio::test]
     async fn served_without_tracker_fails_loudly_with_internal_error() {
-        let served = crate::rest::served::<(), Dummy>(
+        let served = crate::rest::served::<(), Dummy>(crate::rest::budgeted::BudgetedRouter::new(
+            database::Budget::of(0),
             axum::Router::new().route("/ping", axum::routing::get(|| async { "ok" })),
-        );
+        ));
         let request = || axum::http::Request::get("/ping").body(axum::body::Body::empty()).unwrap();
 
         let response = served.router.clone().oneshot(request()).await.unwrap();

@@ -283,7 +283,7 @@ pub enum Spend {
     RecoveryCode(crate::types::AdminTotpId, RecoveryCodeSlot),
 }
 
-pub async fn find_recovery_code(
+async fn recovery_code_query(
     connection: &mut crate::ReadConnection<'_>,
     totp_id: Option<crate::types::AdminTotpId>,
     code: &RecoveryCodeBlindIndex,
@@ -304,6 +304,23 @@ pub async fn find_recovery_code(
         assert!(within, "{slot}: a slot of {RECOVERY_CODES}");
     }
     Ok(slot.map(RecoveryCodeSlot))
+}
+
+pub async fn find_recovery_code(
+    connection: &mut crate::ReadConnection<'_>,
+    totp_id: crate::types::AdminTotpId,
+    code: &RecoveryCodeBlindIndex,
+) -> Result<Option<RecoveryCodeSlot>, crate::Error> {
+    recovery_code_query(connection, Some(totp_id), code).await
+}
+
+pub async fn probe_no_recovery_code(
+    connection: &mut crate::ReadConnection<'_>,
+    code: &RecoveryCodeBlindIndex,
+) -> Result<(), crate::Error> {
+    let found = recovery_code_query(connection, None, code).await?;
+    assert!(found.is_none(), "a recovery code of no TOTP is found");
+    Ok(())
 }
 
 pub async fn use_recovery_code(

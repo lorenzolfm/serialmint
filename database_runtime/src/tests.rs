@@ -52,9 +52,10 @@ async fn read_committed_database() -> (crate::testing::TestDatabase, crate::Data
         .unwrap();
 
     let wait = crate::WaitTimeout::new(std::time::Duration::from_secs(10)).unwrap();
-    let (database, _close) = crate::Database::build(
+    let (database, _close) = crate::Database::build_with_budgeting(
         test_database.database_url(),
         crate::PoolOptions::new("test", std::num::NonZeroU16::MIN, wait),
+        crate::budget::Budgeting::WhenScoped,
     );
     (test_database, database)
 }

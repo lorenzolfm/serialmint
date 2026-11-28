@@ -341,22 +341,27 @@ mod tests {
         let gate = std::sync::Arc::new(tokio::sync::RwLock::new(()));
         let closed = std::sync::Arc::clone(&gate).write_owned().await;
         let mut holding = tokio::task::JoinSet::new();
+        let one = database::Budget::of(1);
         for _ in 0..holders {
             let (public, held, gate) = (databases.public.clone(), held.clone(), gate.clone());
             holding.spawn(async move {
-                public
-                    .read(async move |_connection| {
+                database::within(
+                    one,
+                    public.read(async move |_connection| {
                         held.wait().await;
                         drop(gate.read().await);
                         Ok(())
-                    })
-                    .await
+                    }),
+                )
+                .await
             });
         }
         held.wait().await;
 
         let began = tokio::time::Instant::now();
-        let admin = databases.admin.write(async |connection| Ok(connection.now())).await;
+        let admin =
+            database::within(one, databases.admin.write(async |connection| Ok(connection.now())))
+                .await;
         let admin_took = began.elapsed();
         let rooms: Vec<_> = scaffold::outbox::Outbox::new(scaffold::messages::HANDLERS)
             .unwrap()
@@ -371,22 +376,28 @@ mod tests {
             .collect();
         let rooms = database::queries::outbox::Rooms::new(rooms).unwrap();
         let began = tokio::time::Instant::now();
-        let claimed = databases
-            .outbox
-            .write(async |connection| database::queries::outbox::claim(connection, &rooms).await)
-            .await;
+        let claimed = database::within(
+            one,
+            databases.outbox.write(async |connection| {
+                database::queries::outbox::claim(connection, &rooms).await
+            }),
+        )
+        .await;
         let outbox_took = began.elapsed();
         let cron = &scaffold::crons::CRONS[0];
         let (key, interval, timeout) = (cron.key(), cron.interval(), cron.timeout());
         let began = tokio::time::Instant::now();
-        let slot = databases
-            .crons
-            .write(async move |connection| {
+        let slot = database::within(
+            one,
+            databases.crons.write(async move |connection| {
                 database::queries::cron_runs::claim(connection, key, interval, timeout).await
-            })
-            .await;
+            }),
+        )
+        .await;
         let crons_took = began.elapsed();
-        let public = databases.public.read(async |connection| Ok(connection.now())).await;
+        let public =
+            database::within(one, databases.public.read(async |connection| Ok(connection.now())))
+                .await;
         drop(closed);
         for _ in 0..holders {
             let outcome = holding.join_next().await.unwrap().unwrap();

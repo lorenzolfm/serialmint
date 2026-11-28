@@ -73,8 +73,12 @@ async fn samples_gauge(database: database_runtime::Database, stop: stop::Stop) {
         .with_description("The samples that the database holds, by state, from the leader alone")
         .build();
     loop {
-        let read = database
-            .read(async |connection| database::queries::samples::count_by_state(connection).await);
+        let read = database::within(
+            database::Budget::of(1),
+            database.read(async |connection| {
+                database::queries::samples::count_by_state(connection).await
+            }),
+        );
         let counted = tokio::select! {
             () = stop.closed() => return,
             counted = read => counted,

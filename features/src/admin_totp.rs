@@ -27,15 +27,85 @@ impl Factor {
     }
 }
 
-pub(crate) enum OnFactor {
+pub(crate) enum MatchedOnFactor {
     Nothing,
-    Totp { code: totp::Code, secret: Option<totp::Secret> },
+    Totp { code: totp::Code, secret: totp::Secret },
     RecoveryCode(database::queries::admin_user_totps::RecoveryCodeBlindIndex),
 }
 
+pub(crate) enum OnFactor {
+    PasswordWrong(Factor),
+    PasswordMatches(MatchedOnFactor),
+}
+
+impl OnFactor {
+    const fn password(&self) -> database::queries::admin_user_auth_attempts::PasswordCheck {
+        match self {
+            Self::PasswordWrong(_) => {
+                database::queries::admin_user_auth_attempts::PasswordCheck::Wrong
+            },
+            Self::PasswordMatches(_) => {
+                database::queries::admin_user_auth_attempts::PasswordCheck::Matches
+            },
+        }
+    }
+}
+
+pub(crate) struct OnSecond {
+    totp_id: database::types::AdminTotpId,
+    factor: OnFactor,
+}
+
+impl OnSecond {
+    pub(crate) const fn totp_id(&self) -> database::types::AdminTotpId {
+        self.totp_id
+    }
+
+    pub(crate) const fn password(
+        &self,
+    ) -> database::queries::admin_user_auth_attempts::PasswordCheck {
+        self.factor.password()
+    }
+}
+
 pub(crate) enum Second {
-    Off(Factor),
-    On { totp_id: database::types::AdminTotpId, factor: OnFactor },
+    Off { password: database::queries::admin_user_auth_attempts::PasswordCheck, factor: Factor },
+    On(OnSecond),
+}
+
+impl Second {
+    pub(crate) const fn password(
+        &self,
+    ) -> database::queries::admin_user_auth_attempts::PasswordCheck {
+        match self {
+            Self::Off { password, .. } => *password,
+            Self::On(on) => on.password(),
+        }
+    }
+}
+
+pub(crate) fn open_on(
+    cipher: &impl seal::Open,
+    totp: &database::queries::admin_user_totps::Totp,
+    factor: Factor,
+    password: database::queries::admin_user_auth_attempts::PasswordCheck,
+) -> Result<OnSecond, seal::OpenError> {
+    let factor = match password {
+        database::queries::admin_user_auth_attempts::PasswordCheck::Wrong => {
+            OnFactor::PasswordWrong(factor)
+        },
+        database::queries::admin_user_auth_attempts::PasswordCheck::Matches => {
+            let matched = match factor {
+                Factor::Nothing => MatchedOnFactor::Nothing,
+                Factor::Totp(code) => {
+                    MatchedOnFactor::Totp { code, secret: open(cipher, &totp.secret)? }
+                },
+                Factor::RecoveryCode(tag) => MatchedOnFactor::RecoveryCode(tag),
+            };
+            OnFactor::PasswordMatches(matched)
+        },
+    };
+    Ok(OnSecond { totp_id: totp.id, factor })
 }
 
 pub(crate) fn open_for(
@@ -44,23 +114,10 @@ pub(crate) fn open_for(
     factor: Factor,
     password: database::queries::admin_user_auth_attempts::PasswordCheck,
 ) -> Result<Second, seal::OpenError> {
-    let Some(totp) = totp else {
-        return Ok(Second::Off(factor));
-    };
-    let factor = match factor {
-        Factor::Nothing => OnFactor::Nothing,
-        Factor::Totp(code) => {
-            let secret = match password {
-                database::queries::admin_user_auth_attempts::PasswordCheck::Matches => {
-                    Some(open(cipher, &totp.secret)?)
-                },
-                database::queries::admin_user_auth_attempts::PasswordCheck::Wrong => None,
-            };
-            OnFactor::Totp { code, secret }
-        },
-        Factor::RecoveryCode(tag) => OnFactor::RecoveryCode(tag),
-    };
-    Ok(Second::On { totp_id: totp.id, factor })
+    match totp {
+        None => Ok(Second::Off { password, factor }),
+        Some(totp) => Ok(Second::On(open_on(cipher, totp, factor, password)?)),
+    }
 }
 
 fn open(
@@ -75,19 +132,34 @@ fn open(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ChangedMeanwhile;
 
-pub(crate) struct Paired<'second>(Pairing<'second>);
+pub(crate) struct Paired<'second> {
+    password: database::queries::admin_user_auth_attempts::PasswordCheck,
+    pairing: Pairing<'second>,
+}
+
+impl Paired<'_> {
+    pub(crate) const fn password(
+        &self,
+    ) -> database::queries::admin_user_auth_attempts::PasswordCheck {
+        self.password
+    }
+}
 
 enum Pairing<'second> {
     NotAsked,
     Missing,
     CodeOfNoTotp,
+    CodeWithWrongPassword,
     Code {
         totp: database::queries::admin_user_totps::Totp,
         code: &'second totp::Code,
-        secret: Option<&'second totp::Secret>,
+        secret: &'second totp::Secret,
+    },
+    RecoveryCodeOfNoTotp {
+        tag: &'second database::queries::admin_user_totps::RecoveryCodeBlindIndex,
     },
     RecoveryCode {
-        totp_id: Option<database::types::AdminTotpId>,
+        totp_id: database::types::AdminTotpId,
         tag: &'second database::queries::admin_user_totps::RecoveryCodeBlindIndex,
     },
 }
@@ -96,17 +168,34 @@ const fn paired_off(factor: &Factor) -> Pairing<'_> {
     match factor {
         Factor::Nothing => Pairing::NotAsked,
         Factor::Totp(_) => Pairing::CodeOfNoTotp,
-        Factor::RecoveryCode(tag) => Pairing::RecoveryCode { totp_id: None, tag },
+        Factor::RecoveryCode(tag) => Pairing::RecoveryCodeOfNoTotp { tag },
     }
 }
 
 fn paired_on(on: database::queries::admin_user_totps::Totp, factor: &OnFactor) -> Pairing<'_> {
     match factor {
-        OnFactor::Nothing => Pairing::Missing,
-        OnFactor::Totp { code, secret } => {
-            Pairing::Code { totp: on, code, secret: secret.as_ref() }
+        OnFactor::PasswordWrong(Factor::Nothing)
+        | OnFactor::PasswordMatches(MatchedOnFactor::Nothing) => Pairing::Missing,
+        OnFactor::PasswordWrong(Factor::Totp(_)) => Pairing::CodeWithWrongPassword,
+        OnFactor::PasswordMatches(MatchedOnFactor::Totp { code, secret }) => {
+            Pairing::Code { totp: on, code, secret }
         },
-        OnFactor::RecoveryCode(tag) => Pairing::RecoveryCode { totp_id: Some(on.id), tag },
+        OnFactor::PasswordWrong(Factor::RecoveryCode(tag))
+        | OnFactor::PasswordMatches(MatchedOnFactor::RecoveryCode(tag)) => {
+            Pairing::RecoveryCode { totp_id: on.id, tag }
+        },
+    }
+}
+
+pub(crate) fn pair_unchanged_on(
+    second: &OnSecond,
+    on: Option<database::queries::admin_user_totps::Totp>,
+) -> Result<Paired<'_>, ChangedMeanwhile> {
+    match on {
+        Some(on) if on.id == second.totp_id => {
+            Ok(Paired { password: second.password(), pairing: paired_on(on, &second.factor) })
+        },
+        Some(_) | None => Err(ChangedMeanwhile),
     }
 }
 
@@ -115,11 +204,33 @@ pub(crate) fn pair_unchanged(
     on: Option<database::queries::admin_user_totps::Totp>,
 ) -> Result<Paired<'_>, ChangedMeanwhile> {
     match (second, on) {
-        (Second::Off(factor), None) => Ok(Paired(paired_off(factor))),
-        (Second::On { totp_id, factor }, Some(on)) if *totp_id == on.id => {
-            Ok(Paired(paired_on(on, factor)))
+        (Second::Off { password, factor }, None) => {
+            Ok(Paired { password: *password, pairing: paired_off(factor) })
         },
-        (Second::Off(_), Some(_)) | (Second::On { .. }, _) => Err(ChangedMeanwhile),
+        (Second::On(on_second), on) => pair_unchanged_on(on_second, on),
+        (Second::Off { .. }, Some(_)) => Err(ChangedMeanwhile),
+    }
+}
+
+enum GivenKind<'second> {
+    Nothing,
+    Totp,
+    RecoveryCode(&'second database::queries::admin_user_totps::RecoveryCodeBlindIndex),
+}
+
+const fn given_kind(second: &Second) -> GivenKind<'_> {
+    match second {
+        Second::Off { factor, .. }
+        | Second::On(OnSecond { factor: OnFactor::PasswordWrong(factor), .. }) => match factor {
+            Factor::Nothing => GivenKind::Nothing,
+            Factor::Totp(_) => GivenKind::Totp,
+            Factor::RecoveryCode(tag) => GivenKind::RecoveryCode(tag),
+        },
+        Second::On(OnSecond { factor: OnFactor::PasswordMatches(factor), .. }) => match factor {
+            MatchedOnFactor::Nothing => GivenKind::Nothing,
+            MatchedOnFactor::Totp { .. } => GivenKind::Totp,
+            MatchedOnFactor::RecoveryCode(tag) => GivenKind::RecoveryCode(tag),
+        },
     }
 }
 
@@ -128,21 +239,26 @@ pub(crate) fn pair_as_now(
     on: Option<database::queries::admin_user_totps::Totp>,
 ) -> Result<Paired<'_>, ChangedMeanwhile> {
     let pairing = match (second, on) {
-        (Second::Off(factor), None) => paired_off(factor),
-        (Second::On { totp_id, factor }, Some(on)) if *totp_id == on.id => paired_on(on, factor),
-        (Second::Off(Factor::Totp(_)) | Second::On { factor: OnFactor::Totp { .. }, .. }, _) => {
-            return Err(ChangedMeanwhile);
+        (Second::Off { factor, .. }, None) => paired_off(factor),
+        (Second::On(on_second), Some(on)) if on_second.totp_id == on.id => {
+            paired_on(on, &on_second.factor)
         },
-        (Second::Off(Factor::Nothing) | Second::On { factor: OnFactor::Nothing, .. }, on) => {
-            if on.is_some() { Pairing::Missing } else { Pairing::NotAsked }
+        (_, on) => match given_kind(second) {
+            GivenKind::Totp => return Err(ChangedMeanwhile),
+            GivenKind::Nothing => {
+                if on.is_some() {
+                    Pairing::Missing
+                } else {
+                    Pairing::NotAsked
+                }
+            },
+            GivenKind::RecoveryCode(tag) => match on {
+                Some(on) => Pairing::RecoveryCode { totp_id: on.id, tag },
+                None => Pairing::RecoveryCodeOfNoTotp { tag },
+            },
         },
-        (
-            Second::Off(Factor::RecoveryCode(tag))
-            | Second::On { factor: OnFactor::RecoveryCode(tag), .. },
-            on,
-        ) => Pairing::RecoveryCode { totp_id: on.map(|on| on.id), tag },
     };
-    Ok(Paired(pairing))
+    Ok(Paired { password: second.password(), pairing })
 }
 
 fn now_step(now: database::TransactionAt) -> totp::Step {
@@ -155,13 +271,15 @@ pub(crate) async fn check_second_factor(
     paired: &Paired<'_>,
 ) -> Result<database::queries::admin_user_auth_attempts::SecondFactor, database::Error> {
     let wrong = database::queries::admin_user_auth_attempts::SecondFactor::Wrong;
-    let checked = match &paired.0 {
+    let checked = match &paired.pairing {
         Pairing::NotAsked => database::queries::admin_user_auth_attempts::SecondFactor::NotAsked,
         Pairing::Missing => database::queries::admin_user_auth_attempts::SecondFactor::Missing,
-        Pairing::CodeOfNoTotp => wrong(database::queries::admin_user_auth_attempts::Given::Totp),
+        Pairing::CodeOfNoTotp | Pairing::CodeWithWrongPassword => {
+            wrong(database::queries::admin_user_auth_attempts::Given::Totp)
+        },
         Pairing::Code { totp, code, secret } => {
             let now = now_step(connection.now());
-            match secret.and_then(|secret| secret.matched(code, now)) {
+            match secret.matched(code, now) {
                 Some(step) if step > totp.last_step => {
                     database::queries::admin_user_auth_attempts::SecondFactor::Matched(
                         database::queries::admin_user_totps::Spend::Step(totp.id, step),
@@ -170,20 +288,19 @@ pub(crate) async fn check_second_factor(
                 Some(_) | None => wrong(database::queries::admin_user_auth_attempts::Given::Totp),
             }
         },
+        Pairing::RecoveryCodeOfNoTotp { tag } => {
+            database::queries::admin_user_totps::probe_no_recovery_code(connection, tag).await?;
+            wrong(database::queries::admin_user_auth_attempts::Given::RecoveryCode)
+        },
         Pairing::RecoveryCode { totp_id, tag } => {
             let found =
                 database::queries::admin_user_totps::find_recovery_code(connection, *totp_id, tag)
                     .await?;
-            match (found, totp_id) {
-                (Some(slot), Some(totp_id)) => {
-                    database::queries::admin_user_auth_attempts::SecondFactor::Matched(
-                        database::queries::admin_user_totps::Spend::RecoveryCode(*totp_id, slot),
-                    )
-                },
-                (None, _) => {
-                    wrong(database::queries::admin_user_auth_attempts::Given::RecoveryCode)
-                },
-                (Some(_), None) => unreachable!("a recovery code of no TOTP is found"),
+            match found {
+                Some(slot) => database::queries::admin_user_auth_attempts::SecondFactor::Matched(
+                    database::queries::admin_user_totps::Spend::RecoveryCode(*totp_id, slot),
+                ),
+                None => wrong(database::queries::admin_user_auth_attempts::Given::RecoveryCode),
             }
         },
     };
@@ -479,14 +596,10 @@ pub enum RemoveOutcome {
     Refused(crate::admin_step_up::Refused),
 }
 
-struct TotpOff;
-
-const fn totp_on(
-    totp: Option<&database::queries::admin_user_totps::Totp>,
-) -> Result<database::types::AdminTotpId, TotpOff> {
-    match totp {
-        Some(totp) => Ok(totp.id),
-        None => Err(TotpOff),
+const fn removal_stopped(stopped: crate::admin_step_up::TotpStopped) -> RemoveOutcome {
+    match stopped {
+        crate::admin_step_up::TotpStopped::Refused(refused) => RemoveOutcome::Refused(refused),
+        crate::admin_step_up::TotpStopped::TotpOff => RemoveOutcome::TotpOff,
     }
 }
 
@@ -496,25 +609,18 @@ pub async fn remove(
     token: &crate::admin_sessions::Token,
     proof: crate::admin_step_up::Proof,
 ) -> Result<RemoveOutcome, crate::admin_sessions::Error> {
-    let read = crate::admin_step_up::read(database, keys, token, proof, totp_on);
-    let (fresh, totp_id) = match read.await? {
-        std::ops::ControlFlow::Continue(read) => read,
-        std::ops::ControlFlow::Break(crate::admin_step_up::Stopped::Refused(refused)) => {
-            return Ok(RemoveOutcome::Refused(refused));
-        },
-        std::ops::ControlFlow::Break(crate::admin_step_up::Stopped::Unmet(TotpOff)) => {
-            return Ok(RemoveOutcome::TotpOff);
-        },
+    let proved = crate::admin_step_up::prove_with_totp(database, keys, token, proof);
+    let fresh = match proved.await? {
+        std::ops::ControlFlow::Continue(fresh) => fresh,
+        std::ops::ControlFlow::Break(stopped) => return Ok(removal_stopped(stopped)),
     };
     let digest = token.digest();
     let removed = database.write(async move |connection| {
-        let fresh_admin =
-            match crate::admin_step_up::fresh_admin(connection, &digest, &fresh).await? {
-                std::ops::ControlFlow::Continue(fresh_admin) => fresh_admin,
-                std::ops::ControlFlow::Break(refused) => {
-                    return Ok(RemoveOutcome::Refused(refused));
-                },
-            };
+        let rechecked = crate::admin_step_up::fresh_admin_with_totp(connection, &digest, &fresh);
+        let (fresh_admin, totp_id) = match rechecked.await? {
+            std::ops::ControlFlow::Continue(rechecked) => rechecked,
+            std::ops::ControlFlow::Break(stopped) => return Ok(removal_stopped(stopped)),
+        };
         let step_up = database::queries::admin_user_auth_attempts::StepUp::RemoveTotp;
         let judged = crate::admin_step_up::judge(connection, &fresh_admin, step_up);
         let judged = judged.await?;
@@ -1330,10 +1436,12 @@ pub(crate) mod tests {
         );
         assert!(matches!(
             unopened,
-            crate::admin_totp::Second::On {
-                factor: crate::admin_totp::OnFactor::Totp { secret: None, .. },
+            crate::admin_totp::Second::On(crate::admin_totp::OnSecond {
+                factor: crate::admin_totp::OnFactor::PasswordWrong(
+                    crate::admin_totp::Factor::Totp(_)
+                ),
                 ..
-            }
+            })
         ));
         let wrong = checked(&setup, &unopened, Some(totp_on(&setup).await), as_now).await;
         let wrong_code = database::queries::admin_user_auth_attempts::SecondFactor::Wrong(
@@ -1341,13 +1449,13 @@ pub(crate) mod tests {
         );
         assert_eq!(wrong, Ok(wrong_code));
         let meanwhile = Err(crate::admin_totp::ChangedMeanwhile);
-        let off = crate::admin_totp::Second::Off(factor());
+        let off = crate::admin_totp::Second::Off { password: right, factor: factor() };
         assert_eq!(checked(&setup, &off, Some(totp_on(&setup).await), as_now).await, meanwhile);
         assert_eq!(checked(&setup, &opened, None, as_now).await, meanwhile);
         assert_eq!(checked(&setup, &off, None, as_now).await, Ok(wrong_code));
         let nothing = || crate::admin_totp::Factor::Nothing;
         let nothing_on = open_for(&cipher, Some(&read), nothing(), right).unwrap();
-        let nothing_off = crate::admin_totp::Second::Off(nothing());
+        let nothing_off = crate::admin_totp::Second::Off { password: right, factor: nothing() };
         let removed =
             remove(&setup, &token, crate::admin_sessions::tests::NEW, code(&setup, &first));
         assert!(matches!(removed.await, crate::admin_totp::RemoveOutcome::Removed));

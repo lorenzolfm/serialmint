@@ -56,20 +56,23 @@ pub(crate) async fn check(
         ) = cipher.seal(&(VALUE, VALUE, VALUE, VALUE)).map_err(KeyCheckError::Seal)?;
         let tag = blind_index::KeyCheckBlindIndex::generate(indexes);
         let ours = database::types::BlindIndex::from(&tag);
-        let recorded = database.write(async move |connection| {
-            let recorded = database::queries::key_checks::find(connection).await?;
+        let recorded = database::within(
+            database::Budget::of(1),
+            database.write(async move |connection| {
+                let recorded = database::queries::key_checks::find(connection).await?;
 
-            if let Some(recorded) = recorded {
-                return Ok(std::ops::ControlFlow::Continue(recorded));
-            }
+                if let Some(recorded) = recorded {
+                    return Ok(std::ops::ControlFlow::Continue(recorded));
+                }
 
-            database::queries::key_checks::create(
-                connection, &sensitive, &regular, &totp, &admin_log, &tag,
-            )
-            .await?;
+                database::queries::key_checks::create(
+                    connection, &sensitive, &regular, &totp, &admin_log, &tag,
+                )
+                .await?;
 
-            Ok(std::ops::ControlFlow::Break(()))
-        });
+                Ok(std::ops::ControlFlow::Break(()))
+            }),
+        );
         let std::ops::ControlFlow::Continue(recorded) =
             recorded.await.map_err(KeyCheckError::Database)?
         else {

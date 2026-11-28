@@ -95,13 +95,14 @@ async fn setup(count: i32) -> (database::testing::TestDatabase, tokio_postgres::
 
 fn database_on(url: &str) -> database_runtime::Database {
     let url: database_runtime::Url = url.parse().unwrap();
-    let (database, _close) = database_runtime::Database::build(
+    let (database, _close) = database_runtime::Database::build_with_budgeting(
         &url,
         database_runtime::PoolOptions::new(
             "test",
             std::num::NonZeroU16::new(4).unwrap(),
             CONNECTION_WAIT_MAX,
         ),
+        database::Budgeting::WhenScoped,
     );
     database
 }

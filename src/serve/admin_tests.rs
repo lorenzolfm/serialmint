@@ -17,9 +17,10 @@ const NO_FACTOR_TO_STEP_UP: Option<crate::proto::admin::password_proof::SecondFa
     Some(crate::proto::admin::password_proof::SecondFactor::None(()));
 
 async fn admin_of(served: &crate::testing::Served, email: &str) -> String {
-    let (database, _close) = database_runtime::Database::build(
+    let (database, _close) = database_runtime::Database::build_with_budgeting(
         served.test_database.database_url(),
         crate::databases::COMMAND,
+        database::Budgeting::WhenScoped,
     );
     let hasher = password::Hasher::new(std::num::NonZeroU8::MIN);
     let (cipher, indexes) = (seal::testing::cipher(), blind_index::testing::indexes());
@@ -137,6 +138,36 @@ async fn a_new_admin_changes_its_password_before_anything_else_then_signs_out() 
     let request = with_token(crate::proto::admin::SignOutRequest {}, &token);
     let refused = client.sign_out(request).await;
     assert_status(refused, tonic::Code::Unauthenticated, handlers::grpc::admin::NO_SESSION, &[]);
+}
+
+#[tokio::test]
+async fn who_am_i_of_a_session_last_seen_a_step_ago_sees_it_again() {
+    let served = crate::testing::Served::start().await.unwrap();
+    let password = admin_of(&served, EMAIL).await;
+    let mut client = client(&served.admin_url).await;
+    let token = sign_in(&mut client, EMAIL, &password).await.unwrap().session_token;
+    let look = served.look().await.unwrap();
+    let back = "WITH earlier AS (
+                  INSERT INTO admin_user_auth_attempts (
+                    admin_user_id, email_blind_index, kind, method, outcome, client_address, at
+                  )
+                  SELECT admin_user_id, email_blind_index, kind, method, outcome,
+                    client_address, at - interval '2 minutes'
+                  FROM admin_user_auth_attempts
+                  RETURNING id, at
+                )
+                UPDATE admin_sessions
+                SET sign_in_attempt_id = earlier.id, created_at = earlier.at,
+                  last_seen_at = earlier.at
+                FROM earlier";
+    assert_eq!(look.execute(back, &[]).await.unwrap(), 1);
+
+    let refused = who_am_i(&mut client, &token).await;
+
+    let must_change = handlers::grpc::admin::MUST_CHANGE;
+    assert_status(refused, tonic::Code::PermissionDenied, must_change, &[&token]);
+    let seen = "SELECT last_seen_at - created_at >= interval '2 minutes' FROM admin_sessions";
+    assert!(look.query_one(seen, &[]).await.unwrap().get::<_, bool>(0));
 }
 
 #[tokio::test]

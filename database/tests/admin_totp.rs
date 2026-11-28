@@ -215,6 +215,7 @@ async fn setup() -> Result<Setup, database::BuildError> {
         test_database.database_url(),
         database_runtime::PoolOptions::new("test", std::num::NonZeroU16::MIN, CONNECTION_WAIT_MAX),
         std::sync::Arc::new(move || at(read.load(std::sync::atomic::Ordering::SeqCst))),
+        database::Budgeting::WhenScoped,
     );
     Ok(Setup { test_database, database, clock })
 }
@@ -376,12 +377,21 @@ async fn a_recovery_code_is_found_by_its_tag_in_its_own_totp_and_used_once() {
     let admin = setup.admin("admin@example.com").await.unwrap();
     setup.enrol(admin, 1).await.unwrap();
     let totp = setup.confirm(admin).await.unwrap();
-    let find = async |totp_id: Option<database::types::AdminTotpId>, byte: u8| {
+    let find = async |totp_id: database::types::AdminTotpId, byte: u8| {
         let found = setup.database.read(async move |connection| {
             let tag = code_tag(byte);
             database::queries::admin_user_totps::find_recovery_code(connection, totp_id, &tag).await
         });
         found.await.unwrap()
+    };
+    let probe = async |byte: u8| {
+        setup
+            .database
+            .read(async move |connection| {
+                let tag = code_tag(byte);
+                database::queries::admin_user_totps::probe_no_recovery_code(connection, &tag).await
+            })
+            .await
     };
     let hash = password::Hasher::new(std::num::NonZeroU8::MIN)
         .slot()
@@ -407,18 +417,16 @@ async fn a_recovery_code_is_found_by_its_tag_in_its_own_totp_and_used_once() {
         used.await
     };
 
-    let slot = find(Some(totp.id), 2).await.unwrap();
+    let slot = find(totp.id, 2).await.unwrap();
 
     assert_eq!(slot.get(), 3);
-    assert_eq!(find(None, 2).await, None);
-    assert_eq!(find(Some(totp.id), 10).await, None);
+    probe(2).await.unwrap();
+    assert_eq!(find(totp.id, 10).await, None);
     use_slot(slot).await.unwrap();
-    assert_eq!(find(Some(totp.id), 2).await, None);
+    assert_eq!(find(totp.id, 2).await, None);
     assert!(use_slot(slot).await.is_err());
     assert_eq!(
-        find(Some(totp.id), 9)
-            .await
-            .map(database::queries::admin_user_totps::RecoveryCodeSlot::get),
+        find(totp.id, 9).await.map(database::queries::admin_user_totps::RecoveryCodeSlot::get),
         Some(10)
     );
     let used = "SELECT concat_ws(' ', slot, attempts.kind, attempts.method, attempts.at = (
@@ -431,6 +439,14 @@ async fn a_recovery_code_is_found_by_its_tag_in_its_own_totp_and_used_once() {
         setup.texts(used).await.unwrap(),
         ["3 change_password password_and_recovery_code t"]
     );
+    setup
+        .look()
+        .await
+        .unwrap()
+        .batch_execute("DROP TABLE admin_user_recovery_codes")
+        .await
+        .unwrap();
+    assert!(matches!(probe(2).await, Err(database::Error::Query(_))));
 }
 
 #[tokio::test]

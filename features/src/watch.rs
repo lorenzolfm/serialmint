@@ -354,8 +354,11 @@ impl<W: Watch> Fanout for HubState<W> {
             }
             assert!(changed.len() <= READ_KEYS_MAX, "{} keys", changed.len());
             let keys = changed.clone();
-            let read =
-                database.read(async move |connection| W::read(connection, &keys).await).await;
+            let read = database::within(
+                database::Budget::of(1),
+                database.read(async move |connection| W::read(connection, &keys).await),
+            )
+            .await;
             let mut values = match read {
                 Ok(values) => values,
                 Err(error) => {

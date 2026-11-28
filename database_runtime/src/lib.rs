@@ -4,6 +4,7 @@ pub mod lock;
 #[cfg(feature = "testing")]
 pub mod testing;
 
+mod budget;
 mod call;
 mod connection;
 #[cfg(doctest)]
@@ -18,7 +19,10 @@ mod tests;
 
 use diesel_async::SimpleAsyncConnection as _;
 
+#[cfg(feature = "testing")]
+pub use crate::budget::Budgeting;
 pub use crate::{
+    budget::{Budget, within},
     connection::{Page, ReadConnection, Run, TransactionAt, WriteConnection, sealed::Shape},
     error::{BuildError, Error, Found, PoolError, PoolOptionsError},
     transaction::{ATTEMPTS_END_WITHIN, ATTEMPTS_MAX, Clock},
@@ -382,6 +386,8 @@ pub struct Pool {
     connections: diesel_async::pooled_connection::deadpool::Pool<Connection>,
     clock: std::sync::Arc<crate::transaction::Clock>,
     metrics: metrics::Recorder,
+    #[cfg(feature = "testing")]
+    budgeting: crate::budget::Budgeting,
 }
 
 impl Pool {
@@ -404,8 +410,13 @@ impl Pool {
     where
         Body: AsyncFn(&mut crate::connection::ReadConnection<'_>) -> Result<T, crate::error::Error>,
     {
+        let spent = crate::budget::spend(
+            #[cfg(feature = "testing")]
+            self.budgeting,
+        );
         let mut connection = self.connection().await?;
         transaction::run::<transaction::Read, T>(
+            spent,
             &mut connection,
             &*self.clock,
             self.metrics.get(),
@@ -419,8 +430,13 @@ impl Pool {
         Body:
             AsyncFn(&mut crate::connection::WriteConnection<'_>) -> Result<T, crate::error::Error>,
     {
+        let spent = crate::budget::spend(
+            #[cfg(feature = "testing")]
+            self.budgeting,
+        );
         let mut connection = self.connection().await?;
         transaction::run::<transaction::Write, T>(
+            spent,
             &mut connection,
             &*self.clock,
             self.metrics.get(),
@@ -428,6 +444,14 @@ impl Pool {
         )
         .await
     }
+}
+
+fn production_clock() -> std::sync::Arc<crate::transaction::Clock> {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the production clock, which each transaction reads once"
+    )]
+    std::sync::Arc::new(time::OffsetDateTime::now_utc)
 }
 
 #[derive(Clone)]
@@ -438,12 +462,23 @@ pub struct Database {
 impl Database {
     #[must_use]
     pub fn build(url: &Url, options: PoolOptions) -> (Self, Closer) {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "the production clock, which each transaction reads once"
-        )]
-        let clock = std::sync::Arc::new(time::OffsetDateTime::now_utc);
-        Self::with_clock(url, options, clock)
+        Self::with_clock(
+            url,
+            options,
+            production_clock(),
+            #[cfg(feature = "testing")]
+            crate::budget::Budgeting::Required,
+        )
+    }
+
+    #[cfg(feature = "testing")]
+    #[must_use]
+    pub fn build_with_budgeting(
+        url: &Url,
+        options: PoolOptions,
+        budgeting: crate::budget::Budgeting,
+    ) -> (Self, Closer) {
+        Self::with_clock(url, options, production_clock(), budgeting)
     }
 
     #[cfg(feature = "testing")]
@@ -452,14 +487,16 @@ impl Database {
         url: &Url,
         options: PoolOptions,
         clock: std::sync::Arc<crate::transaction::Clock>,
+        budgeting: crate::budget::Budgeting,
     ) -> (Self, Closer) {
-        Self::with_clock(url, options, clock)
+        Self::with_clock(url, options, clock, budgeting)
     }
 
     fn with_clock(
         url: &Url,
         options: PoolOptions,
         clock: std::sync::Arc<crate::transaction::Clock>,
+        #[cfg(feature = "testing")] budgeting: crate::budget::Budgeting,
     ) -> (Self, Closer) {
         let mut pool_config = url.config();
         if pool_config.get_application_name().is_none() {
@@ -499,7 +536,18 @@ impl Database {
 
         let metrics = metrics::Recorder::new(pool.clone(), options.name);
         let closer = Closer(CloseTarget::Pool(pool.clone()));
-        (Self { pool: Pool { connections: pool, clock, metrics } }, closer)
+        (
+            Self {
+                pool: Pool {
+                    connections: pool,
+                    clock,
+                    metrics,
+                    #[cfg(feature = "testing")]
+                    budgeting,
+                },
+            },
+            closer,
+        )
     }
 
     #[must_use]

@@ -6,6 +6,12 @@ pub enum Access {
     Permissioned,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Session {
+    None,
+    Required,
+}
+
 impl Rpc {
     #[must_use]
     pub const fn permission(
@@ -53,6 +59,29 @@ impl Rpc {
     }
 
     #[must_use]
+    pub const fn session(self) -> Session {
+        match self {
+            Self::SignIn | Self::BeginPasskeySignIn | Self::FinishPasskeySignIn => Session::None,
+            Self::SignOut
+            | Self::ChangePassword
+            | Self::WhoAmI
+            | Self::EnrolTotp
+            | Self::ConfirmTotp
+            | Self::RemoveTotp
+            | Self::BeginAddPasskey
+            | Self::FinishAddPasskey
+            | Self::ListPasskeys
+            | Self::RemovePasskey
+            | Self::BeginPasskeyStepUp
+            | Self::GrantPermission
+            | Self::RevokePermission
+            | Self::ListPermissions
+            | Self::SetCronEnabled
+            | Self::ListCrons => Session::Required,
+        }
+    }
+
+    #[must_use]
     pub const fn method(self) -> database::queries::admin_logs::Method {
         match database::queries::admin_logs::Method::new(
             database::queries::admin_logs::SERVICE,
@@ -80,7 +109,12 @@ const _: () = {
     let mut permissioned = 0;
     let mut index = 0;
     while index < Rpc::ALL.len() {
-        if Rpc::ALL[index].permission().is_some() {
+        let rpc = Rpc::ALL[index];
+        if rpc.permission().is_some() {
+            assert!(
+                matches!(rpc.session(), Session::Required),
+                "every permissioned RPC requires a session"
+            );
             permissioned += 1;
         }
         index += 1;
@@ -178,42 +212,23 @@ impl From<Checked> for Check {
     }
 }
 
-enum CheckRead {
-    Answer(Check),
-    Write,
+pub(crate) enum Gated {
+    NoSession,
+    Ended(database::types::AdminSessionId),
+    Checked { session_id: database::types::AdminSessionId, checked: Checked },
 }
 
-pub async fn check(
-    database: &database::Pool,
-    token: &crate::admin_sessions::Token,
+pub(crate) async fn gate(
+    connection: &mut database::WriteConnection<'_>,
+    digest: &database::queries::admin_sessions::TokenDigest,
     permission: Permission,
-) -> Result<Check, crate::admin_sessions::Error> {
-    let digest = token.digest();
-    let read = database.read(async move |connection| {
-        match crate::admin_sessions::look_up(connection, &digest).await? {
-            crate::admin_sessions::Lookup::NoSession => Ok(CheckRead::Answer(Check::NoSession)),
-            crate::admin_sessions::Lookup::Ends(..) => Ok(CheckRead::Write),
-            crate::admin_sessions::Lookup::Open(open) => {
-                if open.last_seen_due() {
-                    return Ok(CheckRead::Write);
-                }
-                let checked = checked(connection, open.admin(), permission).await?;
-                Ok(CheckRead::Answer(checked.into()))
-            },
-        }
-    });
-    match read.await? {
-        CheckRead::Answer(check) => Ok(check),
-        CheckRead::Write => {
-            let digest = token.digest();
-            let written = database.write(async move |connection| {
-                let Some(admin) = crate::admin_sessions::authenticated(connection, &digest).await?
-                else {
-                    return Ok(Check::NoSession);
-                };
-                Ok(checked(connection, &admin, permission).await?.into())
-            });
-            Ok(written.await?)
+) -> Result<Gated, database::Error> {
+    match crate::admin_sessions::seen(connection, digest).await? {
+        crate::admin_sessions::Seen::NoSession => Ok(Gated::NoSession),
+        crate::admin_sessions::Seen::Ended(session_id) => Ok(Gated::Ended(session_id)),
+        crate::admin_sessions::Seen::Open(open) => {
+            let checked = checked(connection, open.admin(), permission).await?;
+            Ok(Gated::Checked { session_id: open.id(), checked })
         },
     }
 }
@@ -236,8 +251,6 @@ pub(crate) async fn checked(
 
 type Rechecked<'fresh> = std::ops::ControlFlow<Refused, crate::admin_step_up::Rechecked<'fresh>>;
 
-type FreshRead = std::ops::ControlFlow<Refused, crate::admin_step_up::Fresh>;
-
 async fn fresh_admin<'fresh>(
     connection: &mut database::WriteConnection<'_>,
     digest: &database::queries::admin_sessions::TokenDigest,
@@ -259,20 +272,6 @@ async fn fresh_admin<'fresh>(
         return Ok(std::ops::ControlFlow::Break(Refused::Forbidden));
     }
     Ok(std::ops::ControlFlow::Continue(fresh_admin))
-}
-
-async fn fresh(
-    database: &database::Pool,
-    keys: &crate::admin_step_up::Keys<'_, impl seal::Open>,
-    token: &crate::admin_sessions::Token,
-    proof: crate::admin_step_up::Proof,
-) -> Result<FreshRead, crate::admin_sessions::Error> {
-    let required = |_: Option<&_>| Ok::<(), std::convert::Infallible>(());
-    let read = crate::admin_step_up::read(database, keys, token, proof, required);
-    Ok(read.await?.map_continue(|(fresh, ())| fresh).map_break(|stopped| match stopped {
-        crate::admin_step_up::Stopped::Refused(refused) => Refused::StepUp(refused),
-        crate::admin_step_up::Stopped::Unmet(never) => match never {},
-    }))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -306,9 +305,11 @@ pub async fn grant(
     proof: crate::admin_step_up::Proof,
     grant: Grant,
 ) -> Result<GrantOutcome, crate::admin_sessions::Error> {
-    let fresh = match fresh(database, keys, token, proof).await? {
+    let fresh = match crate::admin_step_up::prove(database, keys, token, proof).await? {
         std::ops::ControlFlow::Continue(fresh) => fresh,
-        std::ops::ControlFlow::Break(refused) => return Ok(GrantOutcome::Refused(refused)),
+        std::ops::ControlFlow::Break(refused) => {
+            return Ok(GrantOutcome::Refused(Refused::StepUp(refused)));
+        },
     };
     let digest = token.digest();
     let granted = database
@@ -388,9 +389,11 @@ pub async fn revoke(
     proof: crate::admin_step_up::Proof,
     revoke: Revoke,
 ) -> Result<RevokeOutcome, crate::admin_sessions::Error> {
-    let fresh = match fresh(database, keys, token, proof).await? {
+    let fresh = match crate::admin_step_up::prove(database, keys, token, proof).await? {
         std::ops::ControlFlow::Continue(fresh) => fresh,
-        std::ops::ControlFlow::Break(refused) => return Ok(RevokeOutcome::Refused(refused)),
+        std::ops::ControlFlow::Break(refused) => {
+            return Ok(RevokeOutcome::Refused(Refused::StepUp(refused)));
+        },
     };
     let digest = token.digest();
     let revoked = database
@@ -745,8 +748,19 @@ pub(crate) mod tests {
         token: &crate::admin_sessions::Token,
         name: &str,
     ) -> crate::admin_permissions::Check {
-        let checked = crate::admin_permissions::check(&setup.database, token, permission(name));
-        checked.await.unwrap()
+        let call = crate::admin_logs::Call {
+            token: Some(token),
+            method: rpc(name).method(),
+            body: b"",
+            trace_id: None,
+        };
+        let cipher = seal::testing::cipher();
+        let opened =
+            crate::admin_logs::open_permissioned(&setup.database, &cipher, call, permission(name));
+        let (opened, check) = opened.await.unwrap();
+        let code = database::queries::admin_logs::Code::Ok;
+        crate::admin_logs::answer(&setup.database, opened, code).await.unwrap();
+        check
     }
 
     async fn grants(setup: &crate::admin_sessions::tests::Setup) -> Vec<String> {

@@ -21,9 +21,10 @@ async fn setup() -> Result<
         tokio_postgres::connect(test_database.url(), tokio_postgres::NoTls).await?;
     tokio::spawn(connection);
     client.batch_execute("SET default_transaction_isolation = 'read committed'").await?;
-    let (database, _close_pool) = database_runtime::Database::build(
+    let (database, _close_pool) = database_runtime::Database::build_with_budgeting(
         test_database.database_url(),
         database_runtime::PoolOptions::new("test", std::num::NonZeroU16::MIN, CONNECTION_WAIT_MAX),
+        database::Budgeting::WhenScoped,
     );
     let (sessions, _close_sessions) = database_runtime::Sessions::new(test_database.database_url());
     Ok((test_database, client, database, sessions))

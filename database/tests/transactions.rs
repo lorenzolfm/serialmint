@@ -107,9 +107,10 @@ fn database_of(
     test_database: &database::testing::TestDatabase,
     connections_max: std::num::NonZeroU16,
 ) -> database_runtime::Database {
-    let (database, _close) = database_runtime::Database::build(
+    let (database, _close) = database_runtime::Database::build_with_budgeting(
         test_database.database_url(),
         database_runtime::PoolOptions::new("test", connections_max, CONNECTION_WAIT_MAX),
+        database::Budgeting::WhenScoped,
     );
     database
 }
@@ -669,6 +670,7 @@ async fn now_is_one_time_for_each_attempt_and_a_new_one_for_the_next() {
         test_database.database_url(),
         database_runtime::PoolOptions::new("test", ONE, CONNECTION_WAIT_MAX),
         clock,
+        database::Budgeting::WhenScoped,
     );
     let attempts = std::sync::atomic::AtomicU8::new(0);
     let seen = std::sync::Mutex::new(Vec::new());
@@ -1135,9 +1137,10 @@ async fn a_pool_names_its_backends_by_its_pool_name_unless_the_url_sets_one() {
     assert_eq!(LONGEST.len(), database_runtime::POOL_NAME_SIZE_MAX);
     let (test_database, client) = setup().await.unwrap();
     for name in ["named-pool", LONGEST] {
-        let (database, close) = database_runtime::Database::build(
+        let (database, close) = database_runtime::Database::build_with_budgeting(
             test_database.database_url(),
             database_runtime::PoolOptions::new(name, ONE, CONNECTION_WAIT_MAX),
+            database::Budgeting::WhenScoped,
         );
         let pid: i32 = database
             .read(async |connection| diesel::select(pg_backend_pid()).load_one(connection).await)
@@ -1156,9 +1159,10 @@ async fn a_pool_names_its_backends_by_its_pool_name_unless_the_url_sets_one() {
     let separator = if url.contains('?') { '&' } else { '?' };
     let custom: database_runtime::Url =
         format!("{url}{separator}application_name=custom").parse().unwrap();
-    let (database, close) = database_runtime::Database::build(
+    let (database, close) = database_runtime::Database::build_with_budgeting(
         &custom,
         database_runtime::PoolOptions::new("named-pool", ONE, CONNECTION_WAIT_MAX),
+        database::Budgeting::WhenScoped,
     );
     let pid: i32 = database
         .read(async |connection| diesel::select(pg_backend_pid()).load_one(connection).await)
@@ -1176,9 +1180,10 @@ async fn a_pool_names_its_backends_by_its_pool_name_unless_the_url_sets_one() {
 #[tokio::test]
 async fn a_transaction_waits_for_a_connection_no_longer_than_the_timeout() {
     let (test_database, _client) = setup().await.unwrap();
-    let (database, _close) = database_runtime::Database::build(
+    let (database, _close) = database_runtime::Database::build_with_budgeting(
         test_database.database_url(),
         database_runtime::PoolOptions::new("test", ONE, WAIT_SHORT),
+        database::Budgeting::WhenScoped,
     );
     let (held, released) = (tokio::sync::Notify::new(), tokio::sync::Notify::new());
 
@@ -1211,9 +1216,10 @@ async fn a_server_that_never_answers_is_given_up_on_at_the_timeout() {
     let port = listener.local_addr().unwrap().port();
     let url: database_runtime::Url =
         format!("postgres://postgres@127.0.0.1:{port}/scaffold").parse().unwrap();
-    let (database, _close) = database_runtime::Database::build(
+    let (database, _close) = database_runtime::Database::build_with_budgeting(
         &url,
         database_runtime::PoolOptions::new("test", ONE, WAIT_SHORT),
+        database::Budgeting::WhenScoped,
     );
 
     let read = database.read(async |_connection| Ok(())).await;
@@ -1272,9 +1278,10 @@ async fn a_server_that_never_answers_the_session_settings_is_given_up_on_at_the_
             }
         }
     });
-    let (database, _close) = database_runtime::Database::build(
+    let (database, _close) = database_runtime::Database::build_with_budgeting(
         &url,
         database_runtime::PoolOptions::new("test", ONE, WAIT_PROXIED),
+        database::Budgeting::WhenScoped,
     );
 
     let read = database.read(async |_connection| Ok(())).await;
@@ -1523,9 +1530,10 @@ async fn each_attempt_is_a_span_and_the_retries_and_the_pool_are_counted() {
 #[tokio::test]
 async fn a_closed_pool_ends_its_connections_and_takes_no_more() {
     let (test_database, client) = setup().await.unwrap();
-    let (database, closer) = database_runtime::Database::build(
+    let (database, closer) = database_runtime::Database::build_with_budgeting(
         test_database.database_url(),
         database_runtime::PoolOptions::new("test", ONE, CONNECTION_WAIT_MAX),
+        database::Budgeting::WhenScoped,
     );
     let pid = database
         .read(async |connection| diesel::select(pg_backend_pid()).load_one(connection).await)

@@ -300,6 +300,7 @@ fn database_at(
         test_database.database_url(),
         database_runtime::PoolOptions::new("test", connections, CONNECTION_WAIT_MAX),
         clock,
+        database::Budgeting::WhenScoped,
     );
     database
 }

@@ -24,6 +24,7 @@ async fn setup()
         test_database.database_url(),
         database_runtime::PoolOptions::new("test", std::num::NonZeroU16::MIN, CONNECTION_WAIT_MAX),
         clock,
+        database::Budgeting::WhenScoped,
     );
     Ok((test_database, database))
 }

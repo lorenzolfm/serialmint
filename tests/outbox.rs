@@ -30,6 +30,7 @@ fn database_with(url: &str, clock: std::sync::Arc<database::Clock>) -> database_
         &url,
         database_runtime::PoolOptions::new("test", connections, CONNECTION_WAIT_MAX),
         clock,
+        database::Budgeting::Required,
     );
     database
 }
@@ -84,10 +85,12 @@ async fn send<M: scaffold::outbox::Message>(
     message: &M,
 ) -> scaffold::outbox::MessageId {
     let outgoing = scaffold::outbox::Outgoing::new(message).unwrap();
-    database
-        .write(async |connection| scaffold::outbox::send(connection, &outgoing).await)
-        .await
-        .unwrap()
+    database::within(
+        database::Budget::of(1),
+        database.write(async |connection| scaffold::outbox::send(connection, &outgoing).await),
+    )
+    .await
+    .unwrap()
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -174,6 +177,8 @@ impl scaffold::outbox::Message for Ping {
 }
 
 impl scaffold::outbox::Outside for Ping {
+    const TRANSACTIONS: database::Budget = database::Budget::of(0);
+
     fn handle(
         _: scaffold::outbox::Context,
         id: scaffold::outbox::MessageId,
@@ -249,25 +254,31 @@ async fn a_rolled_back_send_is_never_handled_and_a_retried_one_once() {
     until_listening(&client, 1).await;
     let outgoing = scaffold::outbox::Outgoing::new(&Ping).unwrap();
 
-    let rolled_back = database.write(async |connection| {
-        scaffold::outbox::send(connection, &outgoing).await?;
-        Err::<(), _>(database::Error::RowCount {
-            expected: 1..=1,
-            found: database::Found::Exactly(0),
-        })
-    });
+    let rolled_back = database::within(
+        database::Budget::of(1),
+        database.write(async |connection| {
+            scaffold::outbox::send(connection, &outgoing).await?;
+            Err::<(), _>(database::Error::RowCount {
+                expected: 1..=1,
+                found: database::Found::Exactly(0),
+            })
+        }),
+    );
     assert!(rolled_back.await.is_err());
     tokio::time::sleep(QUIET).await;
     assert_eq!(pinged(), []);
 
     let attempts = std::sync::atomic::AtomicUsize::new(0);
-    let retried = database.write(async |connection| {
-        let id = scaffold::outbox::send(connection, &outgoing).await?;
-        if attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
-            diesel::select(fail_with("40001")).load_one::<i32>(connection).await?;
-        }
-        Ok(id)
-    });
+    let retried = database::within(
+        database::Budget::of(1),
+        database.write(async |connection| {
+            let id = scaffold::outbox::send(connection, &outgoing).await?;
+            if attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                diesel::select(fail_with("40001")).load_one::<i32>(connection).await?;
+            }
+            Ok(id)
+        }),
+    );
     let id = retried.await.unwrap();
     assert_eq!(attempts.into_inner(), 2);
     until("the ping", async || (pinged() == [id]).then_some(())).await;
@@ -331,6 +342,8 @@ impl Drop for Touching {
 }
 
 impl scaffold::outbox::Outside for Touched {
+    const TRANSACTIONS: database::Budget = database::Budget::of(0);
+
     async fn handle(
         _: scaffold::outbox::Context,
         id: scaffold::outbox::MessageId,
@@ -368,14 +381,17 @@ async fn two_workers_apply_each_message_once_and_never_claim_one_both() {
     let touched: Vec<_> = (0..MESSAGES)
         .map(|index| scaffold::outbox::Outgoing::new(&Touched { index }).unwrap())
         .collect();
-    let sent = database.write(async |connection| {
-        let (mut applied_ids, mut touched_ids) = (Vec::new(), Vec::new());
-        for (applied, touched) in applied.iter().zip(&touched) {
-            applied_ids.push(scaffold::outbox::send(connection, applied).await?);
-            touched_ids.push(scaffold::outbox::send(connection, touched).await?);
-        }
-        Ok((applied_ids, touched_ids))
-    });
+    let sent = database::within(
+        database::Budget::of(1),
+        database.write(async |connection| {
+            let (mut applied_ids, mut touched_ids) = (Vec::new(), Vec::new());
+            for (applied, touched) in applied.iter().zip(&touched) {
+                applied_ids.push(scaffold::outbox::send(connection, applied).await?);
+                touched_ids.push(scaffold::outbox::send(connection, touched).await?);
+            }
+            Ok((applied_ids, touched_ids))
+        }),
+    );
     let (applied_ids, touched_ids) = sent.await.unwrap();
     until_empty(&client).await;
     for worker in workers {
@@ -406,6 +422,8 @@ impl scaffold::outbox::Message for Refused {
 }
 
 impl scaffold::outbox::Outside for Refused {
+    const TRANSACTIONS: database::Budget = database::Budget::of(0);
+
     fn handle(
         _: scaffold::outbox::Context,
         _: scaffold::outbox::MessageId,
@@ -507,6 +525,8 @@ impl scaffold::outbox::Message for Once {
 }
 
 impl scaffold::outbox::Outside for Once {
+    const TRANSACTIONS: database::Budget = database::Budget::of(0);
+
     fn handle(
         _: scaffold::outbox::Context,
         id: scaffold::outbox::MessageId,
@@ -539,17 +559,19 @@ async fn a_message_of_one_try_dies_at_its_first_failure_and_revived_is_handled_u
     assert_eq!(state, (1, false, Some("refused, the first call")));
     assert_eq!(*ONCE_CALLS.lock().unwrap(), [id]);
 
-    let revived = database
-        .write(async |connection| {
+    let revived = database::within(
+        database::Budget::of(1),
+        database.write(async |connection| {
             database::queries::outbox::revive(
                 connection,
                 id,
                 &[<Once as scaffold::outbox::Message>::ADDRESS],
             )
             .await
-        })
-        .await
-        .unwrap();
+        }),
+    )
+    .await
+    .unwrap();
     assert_eq!(revived, database::queries::outbox::Revival::Revived);
     until_empty(&client).await;
     worker.stop().await;
@@ -570,6 +592,8 @@ impl scaffold::outbox::Message for Stale {
 }
 
 impl scaffold::outbox::Outside for Stale {
+    const TRANSACTIONS: database::Budget = database::Budget::of(0);
+
     fn handle(
         _: scaffold::outbox::Context,
         _: scaffold::outbox::MessageId,
@@ -693,6 +717,8 @@ impl scaffold::outbox::Message for Hangs {
 }
 
 impl scaffold::outbox::Outside for Hangs {
+    const TRANSACTIONS: database::Budget = database::Budget::of(0);
+
     async fn handle(
         _: scaffold::outbox::Context,
         _: scaffold::outbox::MessageId,
@@ -775,6 +801,8 @@ impl scaffold::outbox::Message for Held {
 }
 
 impl scaffold::outbox::Outside for Held {
+    const TRANSACTIONS: database::Budget = database::Budget::of(0);
+
     async fn handle(
         _: scaffold::outbox::Context,
         _: scaffold::outbox::MessageId,
@@ -838,6 +866,8 @@ impl scaffold::outbox::Message for Large {
 }
 
 impl scaffold::outbox::Outside for Large {
+    const TRANSACTIONS: database::Budget = database::Budget::of(0);
+
     fn handle(
         _: scaffold::outbox::Context,
         _: scaffold::outbox::MessageId,
@@ -880,6 +910,8 @@ impl scaffold::outbox::Message for Faulty {
 }
 
 impl scaffold::outbox::Outside for Faulty {
+    const TRANSACTIONS: database::Budget = database::Budget::of(0);
+
     async fn handle(
         _: scaffold::outbox::Context,
         _: scaffold::outbox::MessageId,
@@ -912,6 +944,74 @@ async fn a_handler_that_panics_puts_its_message_back_and_the_worker_goes_on() {
     send(&database, &Faulty { fault: Fault::Panics }).await;
     assert_eq!(first_failure(&client).await, "panicked: a handler's bug");
     worker.stop().await;
+}
+
+static OVER_BUDGET_FIRST: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static OVER_BUDGET_SECOND: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct OverBudget;
+
+impl scaffold::outbox::Message for OverBudget {
+    const ADDRESS: scaffold::outbox::Address = scaffold::outbox::Address::new("over-budget");
+    const KIND: scaffold::outbox::Kind = scaffold::outbox::Kind::Lasting;
+    const RETRY: scaffold::outbox::Policy = scaffold::outbox::Policy::new_or_panic(
+        1,
+        scaffold::outbox::Policy::DEFAULT.pause_first(),
+        scaffold::outbox::Policy::DEFAULT.pause_max(),
+    );
+    const CONCURRENCY: scaffold::outbox::Concurrency = scaffold::outbox::Concurrency::concurrent(1);
+}
+
+impl scaffold::outbox::Outside for OverBudget {
+    const TRANSACTIONS: database::Budget = database::Budget::of(1);
+
+    async fn handle(
+        context: scaffold::outbox::Context,
+        _: scaffold::outbox::MessageId,
+        _: Self,
+    ) -> Result<(), scaffold::outbox::Error> {
+        context
+            .database
+            .read(async |_| {
+                OVER_BUDGET_FIRST.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(())
+            })
+            .await?;
+        context
+            .database
+            .read(async |_| {
+                OVER_BUDGET_SECOND.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(())
+            })
+            .await?;
+        Ok(())
+    }
+}
+
+static OVER_BUDGETS: [scaffold::outbox::Handler; 1] =
+    [scaffold::outbox::Handler::outside::<OverBudget>()];
+
+#[tokio::test]
+async fn a_handler_past_its_transaction_budget_dies_without_running_the_extra_transaction() {
+    let (test_database, client) = setup().await;
+    let database = database_on(test_database.url());
+    let worker = Worker::start(&OVER_BUDGETS, test_database.url(), database.clone(), HOUR);
+    until_listening(&client, 1).await;
+    send(&database, &OverBudget).await;
+
+    let dead = async || {
+        let rows = rows(&client).await;
+        let [row] = &rows[..] else { return None };
+        row.dead.then(|| row.clone())
+    };
+    let row = until("the over-budget message dead", dead).await;
+    worker.stop().await;
+
+    let state = (row.attempts, row.claimed, row.last_error.as_deref());
+    assert_eq!(state, (1, false, Some("panicked: transaction 2 of a budget of 1")));
+    assert_eq!(OVER_BUDGET_FIRST.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(OVER_BUDGET_SECOND.load(std::sync::atomic::Ordering::SeqCst), 0);
 }
 
 #[tokio::test]
@@ -1000,15 +1100,17 @@ async fn in_database_messages_are_claimed_one_at_a_time_so_none_runs_out_another
     let worker = Worker::start(&SLOWS, test_database.url(), database.clone(), HOUR);
     until_listening(&client, 1).await;
     let slows: Vec<_> = (0..3).map(|_| scaffold::outbox::Outgoing::new(&Slow).unwrap()).collect();
-    database
-        .write(async |connection| {
+    database::within(
+        database::Budget::of(1),
+        database.write(async |connection| {
             for slow in &slows {
                 scaffold::outbox::send(connection, slow).await?;
             }
             Ok(())
-        })
-        .await
-        .unwrap();
+        }),
+    )
+    .await
+    .unwrap();
 
     until_empty(&client).await;
     tokio::time::sleep(QUIET).await;
@@ -1028,6 +1130,8 @@ impl scaffold::outbox::Message for Quick {
 }
 
 impl scaffold::outbox::Outside for Quick {
+    const TRANSACTIONS: database::Budget = database::Budget::of(0);
+
     async fn handle(
         _: scaffold::outbox::Context,
         _: scaffold::outbox::MessageId,
@@ -1078,15 +1182,17 @@ async fn an_outside_message_s_delete_waits_past_its_deadline_and_it_is_not_put_b
         scaffold::outbox::Outgoing::new(&Stuck).unwrap(),
     );
     let sent = tokio::time::Instant::now();
-    let quick = database
-        .write(async |connection| {
+    let quick = database::within(
+        database::Budget::of(1),
+        database.write(async |connection| {
             let stuck = scaffold::outbox::send(connection, &stuck).await?;
             let quick = scaffold::outbox::send(connection, &quick).await?;
             Ok((quick, stuck))
-        })
-        .await
-        .unwrap()
-        .0;
+        }),
+    )
+    .await
+    .unwrap()
+    .0;
 
     let gone = async || rows(&client).await.iter().all(|row| row.id != quick.to_string());
     until("the quick message deleted", async || gone().await.then_some(())).await;
@@ -1145,6 +1251,8 @@ impl scaffold::outbox::Message for Gated {
 }
 
 impl scaffold::outbox::Outside for Gated {
+    const TRANSACTIONS: database::Budget = database::Budget::of(0);
+
     async fn handle(
         _: scaffold::outbox::Context,
         id: scaffold::outbox::MessageId,
@@ -1211,6 +1319,8 @@ impl scaffold::outbox::Message for Paced {
 }
 
 impl scaffold::outbox::Outside for Paced {
+    const TRANSACTIONS: database::Budget = database::Budget::of(0);
+
     async fn handle(
         _: scaffold::outbox::Context,
         id: scaffold::outbox::MessageId,
@@ -1231,13 +1341,16 @@ async fn send_all<M: scaffold::outbox::Message>(
 ) -> Vec<scaffold::outbox::MessageId> {
     let outgoing: Vec<_> =
         messages.iter().map(|message| scaffold::outbox::Outgoing::new(message).unwrap()).collect();
-    let sent = database.write(async |connection| {
-        let mut ids = Vec::with_capacity(outgoing.len());
-        for outgoing in &outgoing {
-            ids.push(scaffold::outbox::send(connection, outgoing).await?);
-        }
-        Ok(ids)
-    });
+    let sent = database::within(
+        database::Budget::of(1),
+        database.write(async |connection| {
+            let mut ids = Vec::with_capacity(outgoing.len());
+            for outgoing in &outgoing {
+                ids.push(scaffold::outbox::send(connection, outgoing).await?);
+            }
+            Ok(ids)
+        }),
+    );
     sent.await.unwrap()
 }
 
@@ -1307,6 +1420,8 @@ impl scaffold::outbox::Message for Single {
 }
 
 impl scaffold::outbox::Outside for Single {
+    const TRANSACTIONS: database::Budget = database::Budget::of(0);
+
     async fn handle(
         _: scaffold::outbox::Context,
         id: scaffold::outbox::MessageId,
@@ -1356,6 +1471,8 @@ impl scaffold::outbox::Message for Burst {
 }
 
 impl scaffold::outbox::Outside for Burst {
+    const TRANSACTIONS: database::Budget = database::Budget::of(0);
+
     fn handle(
         _: scaffold::outbox::Context,
         _: scaffold::outbox::MessageId,
@@ -1420,6 +1537,8 @@ impl scaffold::outbox::Message for FullOnError {
 }
 
 impl scaffold::outbox::Outside for FullOnError {
+    const TRANSACTIONS: database::Budget = database::Budget::of(0);
+
     async fn handle(
         _: scaffold::outbox::Context,
         id: scaffold::outbox::MessageId,
@@ -1447,6 +1566,8 @@ impl scaffold::outbox::Message for PeerOnError {
 }
 
 impl scaffold::outbox::Outside for PeerOnError {
+    const TRANSACTIONS: database::Budget = database::Budget::of(0);
+
     fn handle(
         _: scaffold::outbox::Context,
         id: scaffold::outbox::MessageId,
@@ -1587,15 +1708,17 @@ async fn in_database_handlers_of_different_addresses_run_one_at_a_time_and_none_
     let one = scaffold::outbox::Outgoing::new(&SlowOne).unwrap();
     let two = scaffold::outbox::Outgoing::new(&SlowTwo).unwrap();
     let three = scaffold::outbox::Outgoing::new(&SlowThree).unwrap();
-    database
-        .write(async |connection| {
+    database::within(
+        database::Budget::of(1),
+        database.write(async |connection| {
             scaffold::outbox::send(connection, &one).await?;
             scaffold::outbox::send(connection, &two).await?;
             scaffold::outbox::send(connection, &three).await?;
             Ok(())
-        })
-        .await
-        .unwrap();
+        }),
+    )
+    .await
+    .unwrap();
 
     until_empty(&client).await;
     tokio::time::sleep(QUIET).await;
@@ -1636,6 +1759,8 @@ impl scaffold::outbox::Message for AfterStop {
 }
 
 impl scaffold::outbox::Outside for AfterStop {
+    const TRANSACTIONS: database::Budget = database::Budget::of(0);
+
     fn handle(
         _: scaffold::outbox::Context,
         _: scaffold::outbox::MessageId,
@@ -1688,6 +1813,8 @@ impl scaffold::outbox::Message for Lapsed {
 }
 
 impl scaffold::outbox::Outside for Lapsed {
+    const TRANSACTIONS: database::Budget = database::Budget::of(0);
+
     async fn handle(
         _: scaffold::outbox::Context,
         _: scaffold::outbox::MessageId,

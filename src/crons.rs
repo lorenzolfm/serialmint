@@ -8,6 +8,7 @@ pub const PURGE_ARCHIVED: crate::cron::Cron = crate::cron::Cron::new(
     "purge-archived-samples",
     std::time::Duration::from_hours(1),
     std::time::Duration::from_secs(60),
+    database::Budget::of(PURGE_BATCHES_MAX.get()),
     |context, stop| {
         Box::pin(async move {
             let batch = || {
@@ -34,6 +35,7 @@ pub const EXPIRE_ENROLMENTS: crate::cron::Cron = crate::cron::Cron::new(
     "expire-totp-enrolments",
     std::time::Duration::from_mins(1),
     std::time::Duration::from_secs(30),
+    database::Budget::of(1),
     |context, _stop| {
         Box::pin(async move {
             let expired = features::admin_totp::expire_enrolments(&context.database.pool()).await?;
@@ -47,6 +49,7 @@ pub const EXPIRE_CHALLENGES: crate::cron::Cron = crate::cron::Cron::new(
     "expire-passkey-challenges",
     std::time::Duration::from_mins(1),
     std::time::Duration::from_secs(30),
+    database::Budget::of(1),
     |context, _stop| {
         Box::pin(async move {
             let expired =

@@ -260,23 +260,6 @@ pub async fn begin_add(
     Ok(BeginOutcome::Begun(Begun { challenge, user_handle, user_name, excluded }))
 }
 
-async fn read_fresh(
-    database: &database::Pool,
-    keys: &crate::admin_step_up::Keys<'_, impl seal::Open>,
-    token: &crate::admin_sessions::Token,
-    proof: crate::admin_step_up::Proof,
-) -> Result<
-    std::ops::ControlFlow<crate::admin_step_up::Refused, crate::admin_step_up::Fresh>,
-    crate::admin_sessions::Error,
-> {
-    let required = |_: Option<&_>| Ok::<(), std::convert::Infallible>(());
-    let read = crate::admin_step_up::read(database, keys, token, proof, required);
-    Ok(read.await?.map_continue(|(fresh, ())| fresh).map_break(|stopped| match stopped {
-        crate::admin_step_up::Stopped::Refused(refused) => refused,
-        crate::admin_step_up::Stopped::Unmet(never) => match never {},
-    }))
-}
-
 pub struct Adding {
     pub name: database::queries::admin_user_passkeys::Name,
     pub challenge: webauthn::Challenge,
@@ -313,7 +296,7 @@ pub async fn finish_add(
         Ok(credential) => credential,
         Err(refused) => return Ok(AddOutcome::Registration(refused)),
     };
-    let fresh = match read_fresh(database, keys, token, proof).await? {
+    let fresh = match crate::admin_step_up::prove(database, keys, token, proof).await? {
         std::ops::ControlFlow::Continue(fresh) => fresh,
         std::ops::ControlFlow::Break(refused) => return Ok(AddOutcome::Refused(refused)),
     };
@@ -449,7 +432,7 @@ pub async fn remove(
     proof: crate::admin_step_up::Proof,
     credential_id: webauthn::CredentialId,
 ) -> Result<RemoveOutcome, crate::admin_sessions::Error> {
-    let fresh = match read_fresh(database, keys, token, proof).await? {
+    let fresh = match crate::admin_step_up::prove(database, keys, token, proof).await? {
         std::ops::ControlFlow::Continue(fresh) => fresh,
         std::ops::ControlFlow::Break(refused) => return Ok(RemoveOutcome::Refused(refused)),
     };

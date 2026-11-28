@@ -37,6 +37,7 @@ async fn setup() -> Result<Setup, database::BuildError> {
         std::sync::Arc::new(move || {
             *read.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
         }),
+        database::Budgeting::WhenScoped,
     );
     Ok(Setup { _test_database: test_database, database, clock })
 }

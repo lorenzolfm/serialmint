@@ -19,6 +19,9 @@ mod doctests;
 mod shape;
 
 pub use database_runtime::ATTEMPTS_MAX;
+pub use database_runtime::Budget;
+#[cfg(feature = "testing")]
+pub use database_runtime::Budgeting;
 pub use database_runtime::BuildError;
 pub use database_runtime::Clock;
 pub use database_runtime::Error;
@@ -32,3 +35,4 @@ pub use database_runtime::TRANSACTION_TIMEOUT;
 pub use database_runtime::TransactionAt;
 pub use database_runtime::WaitTimeout;
 pub use database_runtime::WriteConnection;
+pub use database_runtime::within;
