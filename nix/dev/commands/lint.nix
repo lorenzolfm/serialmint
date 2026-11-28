@@ -281,12 +281,49 @@ in
     }
 
     migrations() {
-      local sql=()
-      files sql 'migrations/*.sql' ':(exclude)migrations/00000000000000_diesel_initial_setup/'
-      if [ "''${#sql[@]}" -eq 0 ]; then
-        return 0
+      local all=() sql=() bad=() missing_up=() file rest dir base status=0
+      local -A dirs=() has_up=()
+      files all 'migrations/' ':(exclude)migrations/.gitkeep' \
+        ':(exclude)migrations/00000000000000_diesel_initial_setup/'
+      for file in "''${all[@]}"; do
+        rest="''${file#migrations/}"
+        if [[ "$rest" != */* ]]; then
+          bad+=("$file")
+          continue
+        fi
+        dir="''${rest%%/*}"
+        base="''${rest#*/}"
+        dirs["$dir"]=1
+        case "$base" in
+          up.sql)
+            has_up["$dir"]=1
+            sql+=("$file")
+            ;;
+          down.sql)
+            sql+=("$file")
+            ;;
+          metadata.toml) ;;
+          *) bad+=("$file") ;;
+        esac
+      done
+      for dir in "''${!dirs[@]}"; do
+        if [ -z "''${has_up["$dir"]:-}" ]; then
+          missing_up+=("migrations/$dir")
+        fi
+      done
+      if [ "''${#bad[@]}" -ne 0 ]; then
+        printf '%s\n' "''${bad[@]}" >&2
+        echo "each migration holds only up.sql, down.sql and optional metadata.toml" >&2
+        status=1
       fi
-      gawk --file ${../migrations.awk} "''${sql[@]}"
+      if [ "''${#missing_up[@]}" -ne 0 ]; then
+        printf '%s\n' "''${missing_up[@]}" >&2
+        echo "each migration above has no up.sql" >&2
+        status=1
+      fi
+      LC_ALL=C gawk --assign attested=.config/migrations-last-release.toml \
+        --file ${../migrations.awk} "''${sql[@]}" || status=1
+      return "$status"
     }
 
     one_migration() {

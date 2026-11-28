@@ -487,17 +487,31 @@
                 touch "$out"
               '';
 
+          attestedLastRelease =
+            let
+              parsed = builtins.fromTOML (builtins.readFile ./.config/migrations-last-release.toml);
+              names = parsed.migrations or null;
+            in
+            assert pkgs.lib.assertMsg (
+              builtins.attrNames parsed == [ "migrations" ]
+              && builtins.isList names
+              && pkgs.lib.all (name: builtins.isString name && name != "") names
+            ) ".config/migrations-last-release.toml: expected migrations = [ \"...\" ]";
+            names;
+
           migrations =
             pkgs.runCommand "scaffold-migrations"
               {
                 nativeBuildInputs = [
                   (postgres.cluster { directory = ''"$NIX_BUILD_TOP/postgres"''; })
                   pkgs.diesel-cli
+                  pkgs.gawk
                   postgres.postgresql
                 ];
                 src = pkgs.lib.fileset.toSource {
                   root = ./.;
                   fileset = pkgs.lib.fileset.unions [
+                    ./.config/migrations-last-release.toml
                     ./database/src/schema.rs
                     ./diesel.toml
                     ./migrations
@@ -519,17 +533,143 @@
                     --exclude-table=__diesel_schema_migrations "$DATABASE_URL"
                 }
 
+                catalog() {
+                  psql "$DATABASE_URL" --no-psqlrc --quiet --tuples-only --no-align \
+                    --field-separator=$'\t' --set=ON_ERROR_STOP=1 <<'SQL'
+                  CREATE FUNCTION pg_temp.domain_rejects_null(type_oid oid) RETURNS boolean
+                    LANGUAGE plpgsql AS $$
+                  DECLARE
+                    schema_name name;
+                    type_name name;
+                    base oid;
+                  BEGIN
+                    SELECT n.nspname, t.typname, t.typbasetype
+                      INTO schema_name, type_name, base
+                      FROM pg_type t
+                      JOIN pg_namespace n ON n.oid = t.typnamespace
+                     WHERE t.oid = type_oid;
+                    IF base IS NULL OR base = 0 THEN
+                      RETURN FALSE;
+                    END IF;
+                    EXECUTE format('SELECT NULL::%I.%I', schema_name, type_name);
+                    RETURN FALSE;
+                  EXCEPTION
+                    WHEN not_null_violation OR check_violation THEN
+                      RETURN TRUE;
+                  END
+                  $$;
+                  SELECT 'rel', c.oid, n.nspname, c.relname, c.relkind
+                    FROM pg_class c
+                    JOIN pg_namespace n ON n.oid = c.relnamespace
+                   WHERE c.relkind IN ('r', 'p', 'v', 'm', 'S', 'f', 'c')
+                     AND c.relname <> '__diesel_schema_migrations'
+                     AND n.nspname !~ '^pg_'
+                     AND n.nspname <> 'information_schema';
+                  SELECT 'att', a.attrelid, a.attnum, n.nspname, c.relname, c.relkind,
+                         a.attname, a.atttypid, a.atttypmod, a.attcollation, a.attnotnull,
+                         a.attidentity, a.attgenerated, pg_temp.domain_rejects_null(a.atttypid)
+                    FROM pg_attribute a
+                    JOIN pg_class c ON c.oid = a.attrelid
+                    JOIN pg_namespace n ON n.oid = c.relnamespace
+                   WHERE a.attnum > 0
+                     AND NOT a.attisdropped
+                     AND c.relkind IN ('r', 'p', 'v', 'm', 'f', 'c')
+                     AND c.relname <> '__diesel_schema_migrations'
+                     AND n.nspname !~ '^pg_'
+                     AND n.nspname <> 'information_schema';
+                  SELECT 'typ', t.oid, n.nspname, t.typname, t.typtype, t.typnotnull
+                    FROM pg_type t
+                    JOIN pg_namespace n ON n.oid = t.typnamespace
+                   WHERE t.typtype IN ('c', 'd', 'e', 'r', 'm')
+                     AND (t.typrelid = 0 OR EXISTS (
+                       SELECT 1 FROM pg_class c WHERE c.oid = t.typrelid AND c.relkind = 'c'
+                     ))
+                     AND n.nspname !~ '^pg_'
+                     AND n.nspname <> 'information_schema';
+                  SELECT 'enm', e.oid, e.enumtypid, n.nspname, t.typname, e.enumlabel
+                    FROM pg_enum e
+                    JOIN pg_type t ON t.oid = e.enumtypid
+                    JOIN pg_namespace n ON n.oid = t.typnamespace
+                   WHERE n.nspname !~ '^pg_'
+                     AND n.nspname <> 'information_schema';
+                  SELECT 'prc', p.oid, n.nspname, p.proname,
+                         pg_get_function_identity_arguments(p.oid), p.prorettype,
+                         CASE WHEN p.prokind IN ('f', 'p', 'w')
+                           THEN md5(pg_get_functiondef(p.oid))
+                           ELSE '''
+                         END
+                    FROM pg_proc p
+                    JOIN pg_namespace n ON n.oid = p.pronamespace
+                   WHERE n.nspname !~ '^pg_'
+                     AND n.nspname <> 'information_schema';
+                  SELECT 'trg', t.oid, t.tgrelid, n.nspname, c.relname, t.tgname,
+                         t.tgenabled, md5(pg_get_triggerdef(t.oid))
+                    FROM pg_trigger t
+                    JOIN pg_class c ON c.oid = t.tgrelid
+                    JOIN pg_namespace n ON n.oid = c.relnamespace
+                   WHERE NOT t.tgisinternal
+                     AND n.nspname !~ '^pg_'
+                     AND n.nspname <> 'information_schema';
+                  SELECT 'idx', i.indexrelid, i.indrelid, n.nspname, c.relname, ic.relname,
+                         i.indisunique
+                    FROM pg_index i
+                    JOIN pg_class c ON c.oid = i.indrelid
+                    JOIN pg_class ic ON ic.oid = i.indexrelid
+                    JOIN pg_namespace n ON n.oid = c.relnamespace
+                   WHERE c.relname <> '__diesel_schema_migrations'
+                     AND n.nspname !~ '^pg_'
+                     AND n.nspname <> 'information_schema';
+                  SELECT 'con', con.oid,
+                         CASE WHEN con.conrelid <> 0 THEN 'rel' ELSE 'typ' END,
+                         CASE WHEN con.conrelid <> 0 THEN con.conrelid ELSE con.contypid END,
+                         n.nspname,
+                         CASE WHEN con.conrelid <> 0 THEN c.relname ELSE t.typname END,
+                         con.conname, con.contype
+                    FROM pg_constraint con
+                    JOIN pg_namespace n ON n.oid = con.connamespace
+                    LEFT JOIN pg_class c ON c.oid = con.conrelid
+                    LEFT JOIN pg_type t ON t.oid = con.contypid
+                   WHERE con.contype IN ('c', 'f', 'p', 'u', 'x', 'n')
+                     AND (c.relname IS NULL OR c.relname <> '__diesel_schema_migrations')
+                     AND n.nspname !~ '^pg_'
+                     AND n.nspname <> 'information_schema';
+                SQL
+                }
+
+                declare -A attested=()
+                ${pkgs.lib.concatMapStringsSep "\n                " (
+                  name: "attested[${pkgs.lib.escapeShellArg name}]=1"
+                ) attestedLastRelease}
+
                 shopt -s nullglob
 
                 one_at_a_time="$NIX_BUILD_TOP/one-at-a-time"
                 mkdir "$one_at_a_time"
                 names=()
+                declare -A seen=()
                 for migration in migrations/*; do
                   name="$(basename "$migration")"
                   names+=("$name")
+                  seen["$name"]=1
                   dump > "$NIX_BUILD_TOP/before-$name"
+                  catalog > "$NIX_BUILD_TOP/catalog-before-$name"
                   ln -s "$src/$migration" "$one_at_a_time/"
                   diesel migration run --migration-dir "$one_at_a_time"
+                  catalog > "$NIX_BUILD_TOP/catalog-after-$name"
+                  is_attested=0
+                  if [ -n "''${attested["$name"]:-}" ]; then
+                    is_attested=1
+                  fi
+                  gawk --assign migration="$name" --assign attested="$is_attested" \
+                    --file ${./nix/migrations-catalog.awk} \
+                    "$NIX_BUILD_TOP/catalog-before-$name" "$NIX_BUILD_TOP/catalog-after-$name"
+                done
+
+                for name in "''${!attested[@]}"; do
+                  if [ -z "''${seen["$name"]:-}" ]; then
+                    echo "$name in .config/migrations-last-release.toml names no migration" >&2
+                    exit 1
+                  fi
                 done
 
                 for ((index = ''${#names[@]} - 1; index >= 0; index--)); do
