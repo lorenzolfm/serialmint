@@ -18,4 +18,5 @@ migrations = [
   "2026-11-27-120000-0000_rules_in_rust",
   "2026-11-28-120000-0000_outbox_kind",
   "2026-11-28-130000-0000_admin_session_relations",
+  "2026-11-28-140000-0000_outbox_concurrency",
 ]

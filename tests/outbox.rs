@@ -170,6 +170,7 @@ struct Ping;
 impl scaffold::outbox::Message for Ping {
     const ADDRESS: scaffold::outbox::Address = scaffold::outbox::Address::new("ping");
     const KIND: scaffold::outbox::Kind = scaffold::outbox::Kind::Lasting;
+    const CONCURRENCY: scaffold::outbox::Concurrency = scaffold::outbox::Concurrency::concurrent(4);
 }
 
 impl scaffold::outbox::Outside for Ping {
@@ -290,6 +291,7 @@ struct Applied {
 impl scaffold::outbox::Message for Applied {
     const ADDRESS: scaffold::outbox::Address = scaffold::outbox::Address::new("applied");
     const KIND: scaffold::outbox::Kind = scaffold::outbox::Kind::Lasting;
+    const CONCURRENCY: scaffold::outbox::Concurrency = scaffold::outbox::Concurrency::concurrent(1);
 }
 
 impl scaffold::outbox::InDatabase for Applied {
@@ -317,6 +319,7 @@ struct Touched {
 impl scaffold::outbox::Message for Touched {
     const ADDRESS: scaffold::outbox::Address = scaffold::outbox::Address::new("touched");
     const KIND: scaffold::outbox::Kind = scaffold::outbox::Kind::Lasting;
+    const CONCURRENCY: scaffold::outbox::Concurrency = scaffold::outbox::Concurrency::concurrent(4);
 }
 
 struct Touching(scaffold::outbox::MessageId);
@@ -399,6 +402,7 @@ struct Refused;
 impl scaffold::outbox::Message for Refused {
     const ADDRESS: scaffold::outbox::Address = scaffold::outbox::Address::new("refused");
     const KIND: scaffold::outbox::Kind = scaffold::outbox::Kind::Lasting;
+    const CONCURRENCY: scaffold::outbox::Concurrency = scaffold::outbox::Concurrency::concurrent(4);
 }
 
 impl scaffold::outbox::Outside for Refused {
@@ -499,6 +503,7 @@ impl scaffold::outbox::Message for Once {
         scaffold::outbox::Policy::DEFAULT.pause_first(),
         scaffold::outbox::Policy::DEFAULT.pause_max(),
     );
+    const CONCURRENCY: scaffold::outbox::Concurrency = scaffold::outbox::Concurrency::concurrent(4);
 }
 
 impl scaffold::outbox::Outside for Once {
@@ -561,6 +566,7 @@ impl scaffold::outbox::Message for Stale {
     const KIND: scaffold::outbox::Kind = scaffold::outbox::Kind::Expiring(
         scaffold::outbox::TimeToLive::new(std::time::Duration::from_secs(4)),
     );
+    const CONCURRENCY: scaffold::outbox::Concurrency = scaffold::outbox::Concurrency::concurrent(4);
 }
 
 impl scaffold::outbox::Outside for Stale {
@@ -683,6 +689,7 @@ struct Hangs;
 impl scaffold::outbox::Message for Hangs {
     const ADDRESS: scaffold::outbox::Address = scaffold::outbox::Address::new("hangs");
     const KIND: scaffold::outbox::Kind = scaffold::outbox::Kind::Lasting;
+    const CONCURRENCY: scaffold::outbox::Concurrency = scaffold::outbox::Concurrency::concurrent(4);
 }
 
 impl scaffold::outbox::Outside for Hangs {
@@ -764,6 +771,7 @@ struct Held;
 impl scaffold::outbox::Message for Held {
     const ADDRESS: scaffold::outbox::Address = scaffold::outbox::Address::new("held");
     const KIND: scaffold::outbox::Kind = scaffold::outbox::Kind::Lasting;
+    const CONCURRENCY: scaffold::outbox::Concurrency = scaffold::outbox::Concurrency::concurrent(4);
 }
 
 impl scaffold::outbox::Outside for Held {
@@ -781,7 +789,7 @@ impl scaffold::outbox::Outside for Held {
 static HOLDING: [scaffold::outbox::Handler; 1] = [scaffold::outbox::Handler::outside::<Held>()];
 
 #[tokio::test]
-async fn at_the_stop_the_worker_takes_no_new_message_and_finishes_the_one_it_holds() {
+async fn at_the_stop_the_worker_takes_no_new_message_and_finishes_what_every_slot_holds() {
     let (test_database, client) = setup().await;
     let database = database_on(test_database.url());
     let Worker { guard, running } = Worker::start(
@@ -791,24 +799,27 @@ async fn at_the_stop_the_worker_takes_no_new_message_and_finishes_the_one_it_hol
         std::time::Duration::from_millis(10),
     );
     until_listening(&client, 1).await;
-    let held = send(&database, &Held).await;
-    until("the handler", async || {
-        (HELD_CALLS.load(std::sync::atomic::Ordering::SeqCst) == 1).then_some(())
+    let held = [send(&database, &Held).await, send(&database, &Held).await];
+    until("the handlers", async || {
+        (HELD_CALLS.load(std::sync::atomic::Ordering::SeqCst) == 2).then_some(())
     })
     .await;
 
     drop(guard);
     let after = send(&database, &Held).await;
     tokio::time::sleep(QUIET).await;
-    assert!(!running.is_finished(), "the worker ended before the message that it holds");
+    assert!(!running.is_finished(), "the worker ended before the messages that it holds");
+    GATE.add_permits(1);
+    tokio::time::sleep(QUIET).await;
+    assert!(!running.is_finished(), "the worker ended before the second message that it holds");
     GATE.add_permits(1);
     tokio::time::timeout(WAIT_MAX, running).await.unwrap().unwrap().unwrap();
 
-    assert_eq!(HELD_CALLS.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(HELD_CALLS.load(std::sync::atomic::Ordering::SeqCst), 2);
     let rows = rows(&client).await;
     let ids: Vec<_> = rows.iter().map(|row| row.id.clone()).collect();
     assert_eq!(ids, [after.to_string()]);
-    assert_ne!(after, held);
+    assert!(!held.contains(&after));
     assert_eq!((rows[0].attempts, rows[0].claimed), (0, false));
     assert_eq!(listeners(&client).await, 0);
 }
@@ -823,6 +834,7 @@ struct Large {
 impl scaffold::outbox::Message for Large {
     const ADDRESS: scaffold::outbox::Address = scaffold::outbox::Address::new("large");
     const KIND: scaffold::outbox::Kind = scaffold::outbox::Kind::Lasting;
+    const CONCURRENCY: scaffold::outbox::Concurrency = scaffold::outbox::Concurrency::concurrent(4);
 }
 
 impl scaffold::outbox::Outside for Large {
@@ -864,6 +876,7 @@ enum Fault {
 impl scaffold::outbox::Message for Faulty {
     const ADDRESS: scaffold::outbox::Address = scaffold::outbox::Address::new("faulty");
     const KIND: scaffold::outbox::Kind = scaffold::outbox::Kind::Lasting;
+    const CONCURRENCY: scaffold::outbox::Concurrency = scaffold::outbox::Concurrency::concurrent(4);
 }
 
 impl scaffold::outbox::Outside for Faulty {
@@ -907,9 +920,9 @@ async fn a_payload_that_is_not_its_type_puts_its_message_back() {
     client
         .batch_execute(
             "INSERT INTO outbox (address, payload, created_at, attempts, available_at, tries_max,
-               pause_first_ms, pause_max_ms, revivals, kind)
+               pause_first_ms, pause_max_ms, revivals, kind, concurrency)
              VALUES ('faulty', '{\"fault\": \"Unknown\"}', now(), 0, now(), 12, 1000, 600000, 0,
-               'lasting')",
+               'lasting', 'concurrent')",
         )
         .await
         .unwrap();
@@ -963,6 +976,7 @@ struct Slow;
 impl scaffold::outbox::Message for Slow {
     const ADDRESS: scaffold::outbox::Address = scaffold::outbox::Address::new("slow");
     const KIND: scaffold::outbox::Kind = scaffold::outbox::Kind::Lasting;
+    const CONCURRENCY: scaffold::outbox::Concurrency = scaffold::outbox::Concurrency::concurrent(1);
 }
 
 impl scaffold::outbox::InDatabase for Slow {
@@ -1010,6 +1024,7 @@ struct Quick;
 impl scaffold::outbox::Message for Quick {
     const ADDRESS: scaffold::outbox::Address = scaffold::outbox::Address::new("quick");
     const KIND: scaffold::outbox::Kind = scaffold::outbox::Kind::Lasting;
+    const CONCURRENCY: scaffold::outbox::Concurrency = scaffold::outbox::Concurrency::concurrent(4);
 }
 
 impl scaffold::outbox::Outside for Quick {
@@ -1030,6 +1045,7 @@ struct Stuck;
 impl scaffold::outbox::Message for Stuck {
     const ADDRESS: scaffold::outbox::Address = scaffold::outbox::Address::new("stuck");
     const KIND: scaffold::outbox::Kind = scaffold::outbox::Kind::Lasting;
+    const CONCURRENCY: scaffold::outbox::Concurrency = scaffold::outbox::Concurrency::concurrent(1);
 }
 
 impl scaffold::outbox::InDatabase for Stuck {
@@ -1078,4 +1094,652 @@ async fn an_outside_message_s_delete_waits_past_its_deadline_and_it_is_not_put_b
     assert_eq!(QUICK_CALLS.load(std::sync::atomic::Ordering::SeqCst), 1);
     assert!(took >= std::time::Duration::from_secs(10), "it didn't wait for the turn: {took:?}");
     worker.stop().await;
+}
+
+struct Running {
+    now: std::sync::atomic::AtomicUsize,
+    most: std::sync::atomic::AtomicUsize,
+}
+
+impl Running {
+    const fn new() -> Self {
+        Self {
+            now: std::sync::atomic::AtomicUsize::new(0),
+            most: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    fn start(&'static self) -> RunningOne {
+        let now = self.now.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        self.most.fetch_max(now, std::sync::atomic::Ordering::SeqCst);
+        RunningOne(self)
+    }
+
+    fn most(&self) -> usize {
+        self.most.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+struct RunningOne(&'static Running);
+
+impl Drop for RunningOne {
+    fn drop(&mut self) {
+        self.0.now.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+static GATED_GATE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(0);
+static GATED_STARTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static UNGATED: std::sync::Mutex<Vec<scaffold::outbox::MessageId>> =
+    std::sync::Mutex::new(Vec::new());
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Gated {
+    gated: bool,
+}
+
+impl scaffold::outbox::Message for Gated {
+    const ADDRESS: scaffold::outbox::Address = scaffold::outbox::Address::new("gated");
+    const KIND: scaffold::outbox::Kind = scaffold::outbox::Kind::Lasting;
+    const CONCURRENCY: scaffold::outbox::Concurrency = scaffold::outbox::Concurrency::concurrent(2);
+}
+
+impl scaffold::outbox::Outside for Gated {
+    async fn handle(
+        _: scaffold::outbox::Context,
+        id: scaffold::outbox::MessageId,
+        message: Self,
+    ) -> Result<(), scaffold::outbox::Error> {
+        if message.gated {
+            GATED_STARTS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            GATED_GATE.acquire().await?.forget();
+        } else {
+            UNGATED.lock().unwrap().push(id);
+        }
+        Ok(())
+    }
+}
+
+static GATING: [scaffold::outbox::Handler; 1] = [scaffold::outbox::Handler::outside::<Gated>()];
+
+async fn until_gated(count: usize) {
+    until("the gated handlers", async || {
+        (GATED_STARTS.load(std::sync::atomic::Ordering::SeqCst) == count).then_some(())
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_handler_held_to_its_deadline_holds_up_none_of_its_address_s_other_messages() {
+    let (test_database, client) = setup().await;
+    let database = database_on(test_database.url());
+    let worker = Worker::start(&GATING, test_database.url(), database.clone(), HOUR);
+    until_listening(&client, 1).await;
+    let gated = send(&database, &Gated { gated: true }).await;
+    until_gated(1).await;
+
+    let mut ungated = Vec::new();
+    for _ in 0..5 {
+        ungated.push(send(&database, &Gated { gated: false }).await);
+    }
+    let only_gated = async || {
+        let rows = rows(&client).await;
+        let [row] = &rows[..] else { return None };
+        (row.id == gated.to_string()).then(|| row.clone())
+    };
+    let row = until("the other messages", only_gated).await;
+    assert!(row.claimed);
+    assert_eq!(*UNGATED.lock().unwrap(), ungated);
+    GATED_GATE.add_permits(1);
+    until_empty(&client).await;
+    worker.stop().await;
+    assert_eq!(*UNGATED.lock().unwrap(), ungated);
+    assert_eq!(GATED_STARTS.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+static PACED_RUNNING: Running = Running::new();
+static PACED: std::sync::Mutex<Vec<scaffold::outbox::MessageId>> =
+    std::sync::Mutex::new(Vec::new());
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Paced;
+
+impl scaffold::outbox::Message for Paced {
+    const ADDRESS: scaffold::outbox::Address = scaffold::outbox::Address::new("paced");
+    const KIND: scaffold::outbox::Kind = scaffold::outbox::Kind::Lasting;
+    const CONCURRENCY: scaffold::outbox::Concurrency = scaffold::outbox::Concurrency::concurrent(2);
+}
+
+impl scaffold::outbox::Outside for Paced {
+    async fn handle(
+        _: scaffold::outbox::Context,
+        id: scaffold::outbox::MessageId,
+        _: Self,
+    ) -> Result<(), scaffold::outbox::Error> {
+        let _running = PACED_RUNNING.start();
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        PACED.lock().unwrap().push(id);
+        Ok(())
+    }
+}
+
+static PACING: [scaffold::outbox::Handler; 1] = [scaffold::outbox::Handler::outside::<Paced>()];
+
+async fn send_all<M: scaffold::outbox::Message>(
+    database: &database::Database,
+    messages: Vec<M>,
+) -> Vec<scaffold::outbox::MessageId> {
+    let outgoing: Vec<_> =
+        messages.iter().map(|message| scaffold::outbox::Outgoing::new(message).unwrap()).collect();
+    let sent = database.write(async |connection| {
+        let mut ids = Vec::with_capacity(outgoing.len());
+        for outgoing in &outgoing {
+            ids.push(scaffold::outbox::send(connection, outgoing).await?);
+        }
+        Ok(ids)
+    });
+    sent.await.unwrap()
+}
+
+#[tokio::test]
+async fn an_address_that_runs_two_at_once_never_runs_more_under_a_backlog() {
+    let (test_database, client) = setup().await;
+    let database = database_on(test_database.url());
+    let sent = send_all(&database, (0..30).map(|_| Paced).collect()).await;
+    let worker = Worker::start(&PACING, test_database.url(), database.clone(), HOUR);
+    until_empty(&client).await;
+    worker.stop().await;
+
+    assert_eq!(PACED_RUNNING.most(), 2);
+    let mut handled = PACED.lock().unwrap().clone();
+    handled.sort();
+    assert_eq!(handled, sent);
+}
+
+static GATED_AND_PACED: [scaffold::outbox::Handler; 2] =
+    [scaffold::outbox::Handler::outside::<Gated>(), scaffold::outbox::Handler::outside::<Paced>()];
+
+#[tokio::test]
+async fn an_address_held_at_its_limit_holds_up_none_of_another_address_s_messages() {
+    let (test_database, client) = setup().await;
+    let database = database_on(test_database.url());
+    let worker = Worker::start(&GATED_AND_PACED, test_database.url(), database.clone(), HOUR);
+    until_listening(&client, 1).await;
+    let gated = send_all(&database, vec![Gated { gated: true }, Gated { gated: true }]).await;
+    until_gated(2).await;
+    let waiting = send(&database, &Gated { gated: true }).await;
+
+    let paced = send_all(&database, (0..3).map(|_| Paced).collect()).await;
+    let gated_left = async || {
+        let rows = rows(&client).await;
+        (rows.len() == 3).then_some(rows)
+    };
+    let rows = until("the other address's messages", gated_left).await;
+    let mut handled = PACED.lock().unwrap().clone();
+    handled.sort();
+    assert_eq!(handled, paced);
+    let ids: Vec<_> = rows.iter().map(|row| row.id.clone()).collect();
+    let expected = [gated[0], gated[1], waiting].map(|id| id.to_string());
+    assert_eq!(ids, expected);
+    assert_eq!(rows.iter().map(|row| row.claimed).collect::<Vec<_>>(), [true, true, false]);
+    assert_eq!(GATED_STARTS.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+    GATED_GATE.add_permits(3);
+    until_empty(&client).await;
+    worker.stop().await;
+    assert_eq!(GATED_STARTS.load(std::sync::atomic::Ordering::SeqCst), 3);
+    let mut handled = PACED.lock().unwrap().clone();
+    handled.sort();
+    assert_eq!(handled, paced);
+}
+
+static SINGLE_RUNNING: Running = Running::new();
+static SINGLES: std::sync::Mutex<Vec<scaffold::outbox::MessageId>> =
+    std::sync::Mutex::new(Vec::new());
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Single;
+
+impl scaffold::outbox::Message for Single {
+    const ADDRESS: scaffold::outbox::Address = scaffold::outbox::Address::new("single");
+    const KIND: scaffold::outbox::Kind = scaffold::outbox::Kind::Lasting;
+    const CONCURRENCY: scaffold::outbox::Concurrency = scaffold::outbox::Concurrency::Serial;
+}
+
+impl scaffold::outbox::Outside for Single {
+    async fn handle(
+        _: scaffold::outbox::Context,
+        id: scaffold::outbox::MessageId,
+        _: Self,
+    ) -> Result<(), scaffold::outbox::Error> {
+        let _running = SINGLE_RUNNING.start();
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        SINGLES.lock().unwrap().push(id);
+        Ok(())
+    }
+}
+
+static SINGLE: [scaffold::outbox::Handler; 1] = [scaffold::outbox::Handler::outside::<Single>()];
+
+#[tokio::test]
+async fn a_serial_address_never_runs_two_at_once_across_two_workers_over_one_table() {
+    let (test_database, client) = setup().await;
+    let database = database_on(test_database.url());
+    let workers: Vec<_> = (0..2)
+        .map(|_| {
+            let polled = std::time::Duration::from_millis(10);
+            Worker::start(&SINGLE, test_database.url(), database_on(test_database.url()), polled)
+        })
+        .collect();
+    until_listening(&client, 2).await;
+    let sent = send_all(&database, (0..40).map(|_| Single).collect()).await;
+    until_empty(&client).await;
+    for worker in workers {
+        worker.stop().await;
+    }
+
+    assert_eq!(SINGLE_RUNNING.most(), 1);
+    let mut handled = SINGLES.lock().unwrap().clone();
+    handled.sort();
+    assert_eq!(handled, sent);
+}
+
+static BURST_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Burst;
+
+impl scaffold::outbox::Message for Burst {
+    const ADDRESS: scaffold::outbox::Address = scaffold::outbox::Address::new("burst");
+    const KIND: scaffold::outbox::Kind = scaffold::outbox::Kind::Lasting;
+    const CONCURRENCY: scaffold::outbox::Concurrency = scaffold::outbox::Concurrency::concurrent(4);
+}
+
+impl scaffold::outbox::Outside for Burst {
+    fn handle(
+        _: scaffold::outbox::Context,
+        _: scaffold::outbox::MessageId,
+        _: Self,
+    ) -> impl Future<Output = Result<(), scaffold::outbox::Error>> {
+        BURST_CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        std::future::ready(Ok(()))
+    }
+}
+
+static BURSTS: [scaffold::outbox::Handler; 1] = [scaffold::outbox::Handler::outside::<Burst>()];
+
+#[tokio::test]
+async fn under_a_backlog_claims_come_a_gap_apart_and_each_takes_what_has_freed() {
+    const MESSAGES: usize = 200;
+    let (test_database, client) = setup().await;
+    client
+        .batch_execute(
+            "CREATE TABLE claims (claim UUID NOT NULL);
+             CREATE FUNCTION claimed() RETURNS TRIGGER LANGUAGE plpgsql AS $$
+             BEGIN
+               INSERT INTO claims VALUES (NEW.claim);
+               RETURN NULL;
+             END $$;
+             CREATE TRIGGER claimed AFTER UPDATE OF claim ON outbox
+               FOR EACH ROW WHEN (NEW.claim IS NOT NULL) EXECUTE FUNCTION claimed();",
+        )
+        .await
+        .unwrap();
+    let database = database_on(test_database.url());
+    send_all(&database, (0..MESSAGES).map(|_| Burst).collect()).await;
+
+    let started = tokio::time::Instant::now();
+    let worker = Worker::start(&BURSTS, test_database.url(), database.clone(), HOUR);
+    until_empty(&client).await;
+    let took = started.elapsed();
+    worker.stop().await;
+
+    let row = client.query_one("SELECT count(DISTINCT claim) FROM claims", &[]).await.unwrap();
+    let claims = usize::try_from(row.get::<_, i64>(0)).unwrap();
+    let gaps = took.as_micros() / scaffold::outbox::CLAIMS_APART_MIN.as_micros();
+    let most = usize::try_from(gaps).unwrap() + 1;
+    assert!(claims <= most, "{claims} claims in {took:?}, past {most}");
+    assert!(claims < MESSAGES, "{claims} claims of {MESSAGES} messages");
+    assert_eq!(BURST_CALLS.load(std::sync::atomic::Ordering::SeqCst), MESSAGES);
+}
+
+static FAILED_GATE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(0);
+static FAILED_STARTED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static FAILED_DONE: std::sync::Mutex<Vec<scaffold::outbox::MessageId>> =
+    std::sync::Mutex::new(Vec::new());
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct FullOnError {
+    gated: bool,
+}
+
+impl scaffold::outbox::Message for FullOnError {
+    const ADDRESS: scaffold::outbox::Address = scaffold::outbox::Address::new("full-on-error");
+    const KIND: scaffold::outbox::Kind = scaffold::outbox::Kind::Lasting;
+    const CONCURRENCY: scaffold::outbox::Concurrency = scaffold::outbox::Concurrency::concurrent(1);
+}
+
+impl scaffold::outbox::Outside for FullOnError {
+    async fn handle(
+        _: scaffold::outbox::Context,
+        id: scaffold::outbox::MessageId,
+        message: Self,
+    ) -> Result<(), scaffold::outbox::Error> {
+        if message.gated {
+            FAILED_STARTED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            FAILED_GATE.acquire().await?.forget();
+        }
+        FAILED_DONE.lock().unwrap().push(id);
+        Ok(())
+    }
+}
+
+static PEER_DONE: std::sync::Mutex<Vec<scaffold::outbox::MessageId>> =
+    std::sync::Mutex::new(Vec::new());
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct PeerOnError;
+
+impl scaffold::outbox::Message for PeerOnError {
+    const ADDRESS: scaffold::outbox::Address = scaffold::outbox::Address::new("peer-on-error");
+    const KIND: scaffold::outbox::Kind = scaffold::outbox::Kind::Lasting;
+    const CONCURRENCY: scaffold::outbox::Concurrency = scaffold::outbox::Concurrency::concurrent(1);
+}
+
+impl scaffold::outbox::Outside for PeerOnError {
+    fn handle(
+        _: scaffold::outbox::Context,
+        id: scaffold::outbox::MessageId,
+        _: Self,
+    ) -> impl Future<Output = Result<(), scaffold::outbox::Error>> {
+        PEER_DONE.lock().unwrap().push(id);
+        std::future::ready(Ok(()))
+    }
+}
+
+static FULL_AND_PEER: [scaffold::outbox::Handler; 2] = [
+    scaffold::outbox::Handler::outside::<FullOnError>(),
+    scaffold::outbox::Handler::outside::<PeerOnError>(),
+];
+
+#[tokio::test]
+async fn a_failed_claim_keeps_a_full_address_s_backlog_across_another_address_s_claim() {
+    let (test_database, client) = setup().await;
+    let database = database_on(test_database.url());
+    let worker = Worker::start(&FULL_AND_PEER, test_database.url(), database.clone(), HOUR);
+    until_listening(&client, 1).await;
+
+    let first = send(&database, &FullOnError { gated: true }).await;
+    until("the gated handler", async || {
+        (FAILED_STARTED.load(std::sync::atomic::Ordering::SeqCst) == 1).then_some(())
+    })
+    .await;
+    let queued = send(&database, &FullOnError { gated: false }).await;
+
+    client
+        .batch_execute(
+            "CREATE SEQUENCE fail_once;
+             CREATE FUNCTION fail_peer_claim_once() RETURNS TRIGGER LANGUAGE plpgsql AS $$
+             BEGIN
+               IF NEW.address = 'peer-on-error' AND nextval('fail_once') = 1 THEN
+                 RAISE EXCEPTION 'transient claim failure' USING ERRCODE = '22000';
+               END IF;
+               RETURN NEW;
+             END $$;
+             CREATE TRIGGER fail_peer_claim_once BEFORE UPDATE OF claim ON outbox
+               FOR EACH ROW WHEN (NEW.claim IS NOT NULL)
+               EXECUTE FUNCTION fail_peer_claim_once();",
+        )
+        .await
+        .unwrap();
+
+    let peer = send(&database, &PeerOnError).await;
+    until("the peer after retry", async || (*PEER_DONE.lock().unwrap() == [peer]).then_some(()))
+        .await;
+    let attempts = client.query_one("SELECT last_value FROM fail_once", &[]).await.unwrap();
+    assert_eq!(attempts.get::<_, i64>(0), 2);
+    until("the peer deleted", async || (rows(&client).await.len() == 2).then_some(())).await;
+
+    FAILED_GATE.add_permits(1);
+    until_empty(&client).await;
+    worker.stop().await;
+
+    assert_eq!(*FAILED_DONE.lock().unwrap(), [first, queued]);
+    assert_eq!(*PEER_DONE.lock().unwrap(), [peer]);
+}
+
+static MULTI_DB_STARTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct SlowOne;
+
+impl scaffold::outbox::Message for SlowOne {
+    const ADDRESS: scaffold::outbox::Address = scaffold::outbox::Address::new("slow-one");
+    const KIND: scaffold::outbox::Kind = scaffold::outbox::Kind::Lasting;
+    const CONCURRENCY: scaffold::outbox::Concurrency = scaffold::outbox::Concurrency::concurrent(1);
+}
+
+impl scaffold::outbox::InDatabase for SlowOne {
+    async fn handle(
+        connection: &mut database::WriteConnection<'_>,
+        _: scaffold::outbox::MessageId,
+        _: &Self,
+    ) -> Result<(), database::Error> {
+        MULTI_DB_STARTS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        diesel::select(slept(4.0)).load_one::<i32>(connection).await.map(drop)
+    }
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct SlowTwo;
+
+impl scaffold::outbox::Message for SlowTwo {
+    const ADDRESS: scaffold::outbox::Address = scaffold::outbox::Address::new("slow-two");
+    const KIND: scaffold::outbox::Kind = scaffold::outbox::Kind::Lasting;
+    const CONCURRENCY: scaffold::outbox::Concurrency = scaffold::outbox::Concurrency::Serial;
+}
+
+impl scaffold::outbox::InDatabase for SlowTwo {
+    async fn handle(
+        connection: &mut database::WriteConnection<'_>,
+        _: scaffold::outbox::MessageId,
+        _: &Self,
+    ) -> Result<(), database::Error> {
+        MULTI_DB_STARTS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        diesel::select(slept(4.0)).load_one::<i32>(connection).await.map(drop)
+    }
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct SlowThree;
+
+impl scaffold::outbox::Message for SlowThree {
+    const ADDRESS: scaffold::outbox::Address = scaffold::outbox::Address::new("slow-three");
+    const KIND: scaffold::outbox::Kind = scaffold::outbox::Kind::Lasting;
+    const CONCURRENCY: scaffold::outbox::Concurrency = scaffold::outbox::Concurrency::concurrent(1);
+}
+
+impl scaffold::outbox::InDatabase for SlowThree {
+    async fn handle(
+        connection: &mut database::WriteConnection<'_>,
+        _: scaffold::outbox::MessageId,
+        _: &Self,
+    ) -> Result<(), database::Error> {
+        MULTI_DB_STARTS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        diesel::select(slept(4.0)).load_one::<i32>(connection).await.map(drop)
+    }
+}
+
+static MULTI_SLOW_IN_DATABASE: [scaffold::outbox::Handler; 3] = [
+    scaffold::outbox::Handler::in_database::<SlowOne>(),
+    scaffold::outbox::Handler::in_database::<SlowTwo>(),
+    scaffold::outbox::Handler::in_database::<SlowThree>(),
+];
+
+#[tokio::test]
+async fn in_database_handlers_of_different_addresses_run_one_at_a_time_and_none_times_out() {
+    let (test_database, client) = setup().await;
+    create_slept(&client).await;
+    let database = database_on(test_database.url());
+    let worker =
+        Worker::start(&MULTI_SLOW_IN_DATABASE, test_database.url(), database.clone(), HOUR);
+    until_listening(&client, 1).await;
+    let one = scaffold::outbox::Outgoing::new(&SlowOne).unwrap();
+    let two = scaffold::outbox::Outgoing::new(&SlowTwo).unwrap();
+    let three = scaffold::outbox::Outgoing::new(&SlowThree).unwrap();
+    database
+        .write(async |connection| {
+            scaffold::outbox::send(connection, &one).await?;
+            scaffold::outbox::send(connection, &two).await?;
+            scaffold::outbox::send(connection, &three).await?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    until_empty(&client).await;
+    tokio::time::sleep(QUIET).await;
+    worker.stop().await;
+    assert_eq!(MULTI_DB_STARTS.load(std::sync::atomic::Ordering::SeqCst), 3);
+}
+
+static HOLD_TURN_STARTED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static AFTER_STOP_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct HoldTurn;
+
+impl scaffold::outbox::Message for HoldTurn {
+    const ADDRESS: scaffold::outbox::Address = scaffold::outbox::Address::new("hold-turn");
+    const KIND: scaffold::outbox::Kind = scaffold::outbox::Kind::Lasting;
+    const CONCURRENCY: scaffold::outbox::Concurrency = scaffold::outbox::Concurrency::concurrent(1);
+}
+
+impl scaffold::outbox::InDatabase for HoldTurn {
+    async fn handle(
+        connection: &mut database::WriteConnection<'_>,
+        _: scaffold::outbox::MessageId,
+        _: &Self,
+    ) -> Result<(), database::Error> {
+        HOLD_TURN_STARTED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        diesel::select(slept(1.5)).load_one::<i32>(connection).await.map(drop)
+    }
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct AfterStop;
+
+impl scaffold::outbox::Message for AfterStop {
+    const ADDRESS: scaffold::outbox::Address = scaffold::outbox::Address::new("after-stop");
+    const KIND: scaffold::outbox::Kind = scaffold::outbox::Kind::Lasting;
+    const CONCURRENCY: scaffold::outbox::Concurrency = scaffold::outbox::Concurrency::concurrent(1);
+}
+
+impl scaffold::outbox::Outside for AfterStop {
+    fn handle(
+        _: scaffold::outbox::Context,
+        _: scaffold::outbox::MessageId,
+        _: Self,
+    ) -> impl Future<Output = Result<(), scaffold::outbox::Error>> {
+        AFTER_STOP_CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        std::future::ready(Ok(()))
+    }
+}
+
+static HOLD_AND_AFTER_STOP: [scaffold::outbox::Handler; 2] = [
+    scaffold::outbox::Handler::in_database::<HoldTurn>(),
+    scaffold::outbox::Handler::outside::<AfterStop>(),
+];
+
+#[tokio::test]
+async fn a_stop_while_a_claim_waits_for_the_turn_claims_nothing_more() {
+    let (test_database, client) = setup().await;
+    create_slept(&client).await;
+    let database = database_on(test_database.url());
+    let worker = Worker::start(&HOLD_AND_AFTER_STOP, test_database.url(), database.clone(), HOUR);
+    until_listening(&client, 1).await;
+
+    send(&database, &HoldTurn).await;
+    until("the in-database handler holding the turn", async || {
+        (HOLD_TURN_STARTED.load(std::sync::atomic::Ordering::SeqCst) == 1).then_some(())
+    })
+    .await;
+
+    let waiting = send(&database, &AfterStop).await;
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    worker.stop().await;
+
+    assert_eq!(AFTER_STOP_CALLS.load(std::sync::atomic::Ordering::SeqCst), 0);
+    let remaining = rows(&client).await;
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].id, waiting.to_string());
+    assert_eq!((remaining[0].attempts, remaining[0].claimed), (0, false));
+}
+
+static LAPSED_GATE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(0);
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Lapsed;
+
+impl scaffold::outbox::Message for Lapsed {
+    const ADDRESS: scaffold::outbox::Address = scaffold::outbox::Address::new("lapsed");
+    const KIND: scaffold::outbox::Kind = scaffold::outbox::Kind::Lasting;
+    const CONCURRENCY: scaffold::outbox::Concurrency = scaffold::outbox::Concurrency::concurrent(1);
+}
+
+impl scaffold::outbox::Outside for Lapsed {
+    async fn handle(
+        _: scaffold::outbox::Context,
+        _: scaffold::outbox::MessageId,
+        _: Self,
+    ) -> Result<(), scaffold::outbox::Error> {
+        LAPSED_GATE.acquire().await?.forget();
+        Ok(())
+    }
+}
+
+static LAPSED_AND_PING: [scaffold::outbox::Handler; 2] =
+    [scaffold::outbox::Handler::outside::<Lapsed>(), scaffold::outbox::Handler::outside::<Ping>()];
+
+#[tokio::test]
+async fn a_backlog_of_lapsed_claims_is_released_whole_before_the_next_poll() {
+    let (test_database, client) = setup().await;
+    let released_max = usize::from(database::queries::outbox::RELEASED_MAX.get());
+    let backlog = released_max + 1;
+    let lapsed = format!(
+        "INSERT INTO outbox (
+           address, payload, created_at, attempts, available_at, claim, tries_max,
+           pause_first_ms, pause_max_ms, revivals, kind, concurrency
+         ) SELECT 'lapsed', 'null', now() - INTERVAL '1 second', 1, now() - INTERVAL '1 second',
+             uuidv7(), 12, 1000, 600000, 0, 'lasting', 'concurrent'
+         FROM generate_series(1, {backlog})"
+    );
+    client.batch_execute(&lapsed).await.unwrap();
+    let database = database_on(test_database.url());
+    let Worker { guard, running } =
+        Worker::start(&LAPSED_AND_PING, test_database.url(), database.clone(), HOUR);
+    let released = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let current = rows(&client).await;
+            if current.iter().filter(|row| row.claimed).count() == 1 {
+                return current;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    drop(guard);
+    LAPSED_GATE.add_permits(1);
+    tokio::time::timeout(WAIT_MAX, running).await.unwrap().unwrap().unwrap();
+
+    assert_eq!(released.len(), backlog);
+    let error = Some("the claim of its try lapsed, as its worker died or ran past it");
+    assert!(
+        released.iter().all(|row| row.last_error.as_deref() == error),
+        "a lapsed claim wasn't released: {released:?}"
+    );
+    let remaining = rows(&client).await;
+    assert_eq!(remaining.len(), released_max);
+    assert!(remaining.iter().all(|row| !row.claimed && row.attempts == 1), "{remaining:?}");
 }

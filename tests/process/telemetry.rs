@@ -21,7 +21,7 @@ const KEY_CHECK: &str = "key check";
 
 const CRON_SLOT: &str = "cron slot";
 
-const OUTBOX_PASS: &str = "outbox pass";
+const OUTBOX_CLAIM: &str = "outbox claim";
 
 fn traces_of(
     spans: &[(
@@ -41,7 +41,7 @@ fn background_traces(
     )],
 ) -> std::collections::BTreeSet<Vec<u8>> {
     let mut background = traces_of(spans, CRON_SLOT);
-    background.extend(traces_of(spans, OUTBOX_PASS));
+    background.extend(traces_of(spans, OUTBOX_CLAIM));
     background
 }
 
@@ -797,9 +797,10 @@ async fn a_last_try_whose_claim_lapsed_is_buried_and_said_at_error() {
     client
         .batch_execute(
             "INSERT INTO outbox (address, payload, created_at, attempts, available_at, claim,
-               tries_max, pause_first_ms, pause_max_ms, revivals, kind)
+               tries_max, pause_first_ms, pause_max_ms, revivals, kind, concurrency)
              VALUES ('sample-created', '{}', now() - INTERVAL '1 second', 12,
-               now() - INTERVAL '1 second', uuidv7(), 12, 1000, 600000, 0, 'lasting')",
+               now() - INTERVAL '1 second', uuidv7(), 12, 1000, 600000, 0, 'lasting',
+               'concurrent')",
         )
         .await
         .unwrap();
@@ -822,6 +823,42 @@ async fn a_last_try_whose_claim_lapsed_is_buried_and_said_at_error() {
 }
 
 #[tokio::test]
+async fn a_try_whose_claim_lapsed_is_released_and_said_at_warn() {
+    let test_database = database::testing::test_database().await;
+    let (client, connection) =
+        tokio_postgres::connect(test_database.url(), tokio_postgres::NoTls).await.unwrap();
+    tokio::spawn(connection);
+    client
+        .batch_execute(
+            "INSERT INTO outbox (address, payload, created_at, attempts, available_at, claim,
+               tries_max, pause_first_ms, pause_max_ms, revivals, kind, concurrency)
+             VALUES ('sample-created', '{\"public_id\": \"0190a1b2-c3d4-7e5f-8a6b-7c8d9e0f1a2b\"}',
+               now() - INTERVAL '1 second', 1, now() - INTERVAL '1 second', uuidv7(), 12, 1000,
+               600000, 0, 'lasting', 'concurrent')",
+        )
+        .await
+        .unwrap();
+    let booted =
+        crate::booted::Booted::start("a_try_whose_claim_lapsed", test_database.url(), &[]).await;
+    tokio::time::timeout(crate::WAIT_MAX, async {
+        let count = "SELECT count(*) FROM outbox";
+        while client.query_one(count, &[]).await.unwrap().get::<_, i64>(0) > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let ended = booted.terminate().await;
+    ended.well();
+
+    let said = lines_with(
+        &ended.stdout,
+        &[" WARN ", "outbox messages had lapsed claims released", "released=1"],
+    );
+    assert_eq!(said.len(), 1, "{}", ended.stdout);
+}
+
+#[tokio::test]
 async fn a_message_past_its_expiry_is_left_expired_and_said_at_warn() {
     let test_database = database::testing::test_database().await;
     let (client, connection) =
@@ -829,10 +866,10 @@ async fn a_message_past_its_expiry_is_left_expired_and_said_at_warn() {
     tokio::spawn(connection);
     let sent =
         "INSERT INTO outbox (address, payload, created_at, attempts, available_at, expires_at,
-           tries_max, pause_first_ms, pause_max_ms, revivals, kind)
+           tries_max, pause_first_ms, pause_max_ms, revivals, kind, concurrency)
                 VALUES ('sample-created', '{}', now() - INTERVAL '1 minute', 0,
                   now() - INTERVAL '1 minute', now() - INTERVAL '1 second', 12, 1000, 600000, 0,
-                  'expiring')
+                  'expiring', 'concurrent')
                 RETURNING id";
     let id: i64 = client.query_one(sent, &[]).await.unwrap().get(0);
     let booted =
@@ -1065,7 +1102,7 @@ async fn an_idle_server_exports_no_spans_or_logs() {
     let spans = collector.spans();
     assert_eq!(names(&without_background(&spans)), ["read transaction", "read transaction"]);
     assert_eq!(traces_of(&spans, KEY_CHECK).len(), 1);
-    let passes = spans.iter().filter(|(_, span)| span.name == OUTBOX_PASS);
+    let passes = spans.iter().filter(|(_, span)| span.name == OUTBOX_CLAIM);
     let claimed: Vec<_> =
         passes.map(|(_, span)| attribute(&span.attributes, "outbox.claimed")).collect();
     assert_eq!(claimed, [Some("0".to_owned())]);
@@ -1088,7 +1125,7 @@ async fn an_idle_server_exports_no_spans_or_logs() {
         collector.logs().into_iter().partition(|(_, record)| background.contains(&record.trace_id));
     let passes: std::collections::BTreeSet<_> = spans
         .iter()
-        .filter(|(_, span)| span.name == OUTBOX_PASS)
+        .filter(|(_, span)| span.name == OUTBOX_CLAIM)
         .map(|(_, span)| span.trace_id.clone())
         .collect();
     let (of_passes, of_crons): (Vec<_>, Vec<_>) =

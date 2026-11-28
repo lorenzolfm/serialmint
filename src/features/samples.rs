@@ -367,6 +367,7 @@ pub struct Created {
 impl crate::outbox::Message for Created {
     const ADDRESS: crate::outbox::Address = crate::outbox::Address::new("sample-created");
     const KIND: crate::outbox::Kind = crate::outbox::Kind::Lasting;
+    const CONCURRENCY: crate::outbox::Concurrency = crate::outbox::Concurrency::concurrent(4);
 }
 
 impl crate::outbox::Outside for Created {

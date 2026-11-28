@@ -145,10 +145,7 @@ const _: () = assert!(all_names_distinct(&ALL));
 
 const _: () = assert!(all_checkouts_under(&ALL, crate::shutdown::WAIT_MIN));
 
-const _: () = assert!(
-    (scaffold::outbox::BATCH.get() + scaffold::outbox::BATCH_IN_DATABASE.get()) * 2
-        <= OUTBOX.connections_max().get()
-);
+const _: () = assert!(scaffold::outbox::SLOTS_MAX * 2 <= OUTBOX.connections_max().get());
 
 #[expect(clippy::as_conversions, reason = "a u16 to a usize, which widens, as `From` isn't const")]
 const _: () = assert!(
@@ -354,15 +351,22 @@ mod tests {
         let began = tokio::time::Instant::now();
         let admin = databases.admin.write(async |connection| Ok(connection.now())).await;
         let admin_took = began.elapsed();
-        let addresses =
-            scaffold::outbox::Outbox::new(scaffold::messages::HANDLERS).unwrap().addresses();
+        let rooms: Vec<_> = scaffold::outbox::Outbox::new(scaffold::messages::HANDLERS)
+            .unwrap()
+            .addresses()
+            .into_iter()
+            .map(|address| database::queries::outbox::AddressRoom {
+                address,
+                room: database::queries::outbox::Room::Open(
+                    database::queries::outbox::OpenRoom::Concurrent(std::num::NonZeroU16::MIN),
+                ),
+            })
+            .collect();
+        let rooms = database::queries::outbox::Rooms::new(rooms).unwrap();
         let began = tokio::time::Instant::now();
         let claimed = databases
             .outbox
-            .write(async |connection| {
-                database::queries::outbox::claim(connection, &addresses, scaffold::outbox::BATCH)
-                    .await
-            })
+            .write(async |connection| database::queries::outbox::claim(connection, &rooms).await)
             .await;
         let outbox_took = began.elapsed();
         let cron = &scaffold::crons::CRONS[0];

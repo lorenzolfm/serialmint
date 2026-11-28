@@ -12,7 +12,7 @@ pkgs.writeShellApplication {
         synchronous_commit = "off";
         full_page_writes = "off";
 
-        max_connections = "2000";
+        max_connections = "4000";
 
         dynamic_shared_memory_type = "mmap";
       };

@@ -201,7 +201,8 @@ async fn of_two_that_run_one_holds_the_leaders_lock_and_both_are_ready() {
     }
     assert_eq!(advisory(&look).await, (1, 1));
 
-    let (leader, standby) = tokio::join!(leader.terminate(), standby.terminate());
+    let standby = standby.terminate().await;
+    let leader = leader.terminate().await;
     leader.well();
     standby.well();
     assert!(!standby.stdout.contains(LEADING), "{}", standby.stdout);
@@ -279,7 +280,8 @@ async fn a_standby_whose_wait_fails_waits_again() {
     let ready = crate::booted::rest(standby.rest_address, "GET", "/readyz", &[], "").await;
     assert!(ready.starts_with("HTTP/1.1 200 OK\r\n"), "{ready}");
 
-    let (leader, standby) = tokio::join!(leader.terminate(), standby.terminate());
+    let standby = standby.terminate().await;
+    let leader = leader.terminate().await;
     leader.well();
     standby.well();
     assert!(!standby.stdout.contains(LEADING), "{}", standby.stdout);
@@ -324,17 +326,17 @@ async fn the_gauges_come_from_the_leader_alone() {
                     INSERT INTO outbox (
                       address, payload, created_at, attempts, available_at, last_error, dead_at,
                       expires_at, expired_at, tries_max, pause_first_ms, pause_max_ms, revivals,
-                      kind
+                      kind, concurrency
                     ) VALUES
                       ('sample-created', '{}', now(), 0, now() + INTERVAL '1 day', NULL, NULL, NULL,
-                       NULL, 12, 1000, 600000, 0, 'lasting'),
+                       NULL, 12, 1000, 600000, 0, 'lasting', 'concurrent'),
                       ('sample-created', '{}', now(), 12, now(), 'refused', now(), NULL, NULL, 12,
-                       1000, 600000, 0, 'lasting'),
+                       1000, 600000, 0, 'lasting', 'concurrent'),
                       ('sample-created', '{}', now(), 0, now(), NULL, NULL,
                        now() + INTERVAL '1 second', now() + INTERVAL '1 second', 12, 1000, 600000,
-                       0, 'expiring'),
+                       0, 'expiring', 'concurrent'),
                       ('a-removed-message', '{}', now(), 0, now(), NULL, NULL, NULL, NULL, 12,
-                       1000, 600000, 0, 'lasting')";
+                       1000, 600000, 0, 'lasting', 'concurrent')";
     look.batch_execute(messages).await.unwrap();
     let (leader, standby) =
         leader_and_standby("gauge", test_database.url(), &environment, &look).await;

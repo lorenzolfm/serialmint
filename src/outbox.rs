@@ -9,12 +9,84 @@ pub struct Context {
 
 pub type Error = Box<dyn std::error::Error + Send + Sync>;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Slots(std::num::NonZeroU16);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SlotsError(pub u16);
+
+impl std::fmt::Display for SlotsError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "{} slots, where a handler runs 1 to {SLOTS_MAX}", self.0)
+    }
+}
+
+impl std::error::Error for SlotsError {}
+
+impl Slots {
+    pub const ONE: Self = Self::new_or_panic(1);
+
+    #[must_use]
+    pub const fn new_or_panic(slots: u16) -> Self {
+        let made = Self::new(slots);
+        assert!(made.is_ok(), "a handler runs 1 to SLOTS_MAX messages at once");
+        match made {
+            Ok(slots) => slots,
+            Err(_) => unreachable!(),
+        }
+    }
+
+    pub const fn new(slots: u16) -> Result<Self, SlotsError> {
+        if slots > SLOTS_MAX {
+            return Err(SlotsError(slots));
+        }
+        match std::num::NonZeroU16::new(slots) {
+            Some(slots) => Ok(Self(slots)),
+            None => Err(SlotsError(0)),
+        }
+    }
+
+    #[must_use]
+    pub const fn get(self) -> std::num::NonZeroU16 {
+        self.0
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Concurrency {
+    Concurrent(Slots),
+    Serial,
+}
+
+impl Concurrency {
+    #[must_use]
+    pub const fn concurrent(slots: u16) -> Self {
+        Self::Concurrent(Slots::new_or_panic(slots))
+    }
+
+    const fn slots(self) -> std::num::NonZeroU16 {
+        match self {
+            Self::Concurrent(slots) => slots.get(),
+            Self::Serial => std::num::NonZeroU16::MIN,
+        }
+    }
+
+    const fn stored(self) -> database::queries::outbox::Concurrency {
+        match self {
+            Self::Concurrent(_) => database::queries::outbox::Concurrency::Concurrent,
+            Self::Serial => database::queries::outbox::Concurrency::Serial,
+        }
+    }
+}
+
 pub trait Message: serde::Serialize + serde::de::DeserializeOwned + Send + Sync + 'static {
     const ADDRESS: database::queries::outbox::Address;
 
     const KIND: database::queries::outbox::Kind;
 
     const RETRY: database::queries::outbox::Policy = database::queries::outbox::Policy::DEFAULT;
+
+    const CONCURRENCY: Concurrency;
 }
 
 pub trait InDatabase: Message {
@@ -34,9 +106,33 @@ pub trait Outside: Message {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Handling {
-    InDatabase,
-    Outside,
+enum InDatabaseMode {
+    PerPod,
+    Serial,
+}
+
+impl InDatabaseMode {
+    const fn stored(self) -> database::queries::outbox::Concurrency {
+        match self {
+            Self::PerPod => database::queries::outbox::Concurrency::Concurrent,
+            Self::Serial => database::queries::outbox::Concurrency::Serial,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    InDatabase(InDatabaseMode),
+    Outside(Concurrency),
+}
+
+impl Mode {
+    const fn handling(self) -> &'static str {
+        match self {
+            Self::InDatabase(_) => "in_database",
+            Self::Outside(_) => "outside",
+        }
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -60,7 +156,7 @@ fn timed_out() -> Delivered {
 
 pub struct Handler {
     address: database::queries::outbox::Address,
-    handling: Handling,
+    mode: Mode,
     deliver:
         fn(Context, Writes, database::queries::outbox::Claimed, tokio::time::Instant) -> Delivery,
 }
@@ -68,16 +164,30 @@ pub struct Handler {
 impl Handler {
     #[must_use]
     pub const fn in_database<M: InDatabase>() -> Self {
+        let mode = match M::CONCURRENCY {
+            Concurrency::Serial => InDatabaseMode::Serial,
+            Concurrency::Concurrent(slots) => {
+                assert!(
+                    slots.get().get() == 1,
+                    "an in-database handler runs at most one message at once"
+                );
+                InDatabaseMode::PerPod
+            },
+        };
         Self {
             address: M::ADDRESS,
-            handling: Handling::InDatabase,
+            mode: Mode::InDatabase(mode),
             deliver: deliver_in_database::<M>,
         }
     }
 
     #[must_use]
     pub const fn outside<M: Outside>() -> Self {
-        Self { address: M::ADDRESS, handling: Handling::Outside, deliver: deliver_outside::<M> }
+        Self {
+            address: M::ADDRESS,
+            mode: Mode::Outside(M::CONCURRENCY),
+            deliver: deliver_outside::<M>,
+        }
     }
 }
 
@@ -154,6 +264,7 @@ pub struct Outgoing {
     payload: database::queries::outbox::Payload,
     kind: database::queries::outbox::Kind,
     policy: database::queries::outbox::Policy,
+    concurrency: database::queries::outbox::Concurrency,
 }
 
 #[derive(Debug)]
@@ -178,7 +289,13 @@ impl Outgoing {
         let value = serde_json::to_value(message).map_err(OutgoingError::Json)?;
         let payload =
             database::queries::outbox::Payload::new(value).map_err(OutgoingError::TooLarge)?;
-        Ok(Self { address: M::ADDRESS, payload, kind: M::KIND, policy: M::RETRY })
+        Ok(Self {
+            address: M::ADDRESS,
+            payload,
+            kind: M::KIND,
+            policy: M::RETRY,
+            concurrency: M::CONCURRENCY.stored(),
+        })
     }
 }
 
@@ -192,13 +309,14 @@ pub async fn send(
         &outgoing.payload,
         outgoing.kind,
         outgoing.policy,
+        outgoing.concurrency,
     )
     .await
 }
 
-pub const BATCH: std::num::NonZeroU16 = std::num::NonZeroU16::new(4).unwrap();
+pub const SLOTS_MAX: u16 = 5;
 
-pub const BATCH_IN_DATABASE: std::num::NonZeroU16 = std::num::NonZeroU16::MIN;
+pub const CLAIMS_APART_MIN: std::time::Duration = std::time::Duration::from_millis(20);
 
 pub const POLL_EVERY: std::time::Duration = std::time::Duration::from_mins(1);
 
@@ -212,6 +330,14 @@ const RETRY_AFTER: std::time::Duration = std::time::Duration::from_secs(5);
 
 const WAIT_MAX: std::time::Duration = std::time::Duration::from_secs(5);
 
+const _: () = assert!(SLOTS_MAX >= 1);
+const _: () = assert!(SLOTS_MAX <= database::queries::outbox::CLAIMED_MAX.get());
+#[expect(clippy::as_conversions, reason = "a u16 to a usize, which widens, as `From` isn't const")]
+const _: () = assert!(SLOTS_MAX as usize <= database::queries::outbox::ADDRESSES_MAX);
+const _: () = assert!(!CLAIMS_APART_MIN.is_zero());
+const _: () = assert!(CLAIMS_APART_MIN.as_nanos() < RETRY_AFTER.as_nanos());
+const _: () = assert!(CLAIMS_APART_MIN.as_nanos() < POLL_EVERY.as_nanos());
+
 pub struct Outbox {
     handlers: Vec<&'static Handler>,
     poll_every: std::time::Duration,
@@ -221,6 +347,7 @@ pub struct Outbox {
 pub enum HandlersError {
     SameAddress(database::queries::outbox::Address),
     TooMany(usize),
+    Slots(u16),
 }
 
 impl std::fmt::Display for HandlersError {
@@ -236,6 +363,12 @@ impl std::fmt::Display for HandlersError {
                     database::queries::outbox::ADDRESSES_MAX
                 )
             },
+            Self::Slots(slots) => {
+                write!(
+                    formatter,
+                    "the handlers run {slots} at once, where a pod runs {SLOTS_MAX} at most"
+                )
+            },
         }
     }
 }
@@ -247,11 +380,25 @@ impl Outbox {
         if handlers.len() > database::queries::outbox::ADDRESSES_MAX {
             return Err(HandlersError::TooMany(handlers.len()));
         }
+        let mut slots_total: u16 = 0;
+        let mut has_in_database = false;
         for (index, handler) in handlers.iter().enumerate() {
             if handlers[..index].iter().any(|before| before.address == handler.address) {
                 return Err(HandlersError::SameAddress(handler.address));
             }
+            match handler.mode {
+                Mode::InDatabase(_) => has_in_database = true,
+                Mode::Outside(concurrency) => slots_total += concurrency.slots().get(),
+            }
         }
+        if has_in_database {
+            slots_total += 1;
+        }
+        if slots_total > SLOTS_MAX {
+            return Err(HandlersError::Slots(slots_total));
+        }
+        assert!(slots_total <= SLOTS_MAX);
+        assert!(handlers.len() <= database::queries::outbox::ADDRESSES_MAX);
         Ok(Self { handlers: handlers.iter().collect(), poll_every: POLL_EVERY })
     }
 
@@ -267,44 +414,390 @@ impl Outbox {
         self.handlers.iter().map(|handler| handler.address).collect()
     }
 
-    fn addresses_of(&self, handling: Handling) -> Vec<database::queries::outbox::Address> {
-        assert!(
-            self.handlers.len() <= database::queries::outbox::ADDRESSES_MAX,
-            "{} handlers",
-            self.handlers.len()
-        );
-        let handled = self.handlers.iter().filter(|handler| handler.handling == handling);
-        handled.map(|handler| handler.address).collect()
+    fn loads(&self) -> Loads {
+        Loads::new(&self.handlers)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ConcurrentLoad {
+    Open { in_flight: u16, capacity: Slots, backlogged: bool },
+    Full { capacity: Slots },
+}
+
+impl ConcurrentLoad {
+    const fn empty(capacity: Slots) -> Self {
+        Self::Open { in_flight: 0, capacity, backlogged: false }
     }
 
-    fn claiming(&self) -> Option<Claiming> {
-        assert!(
-            self.handlers.len() <= database::queries::outbox::ADDRESSES_MAX,
-            "{} handlers",
-            self.handlers.len()
-        );
-        let outside = self.addresses_of(Handling::Outside);
-        let in_database = self.addresses_of(Handling::InDatabase);
-        assert_eq!(
-            outside.len() + in_database.len(),
-            self.handlers.len(),
-            "each handler is outside or in-database"
-        );
-        match (outside.is_empty(), in_database.is_empty()) {
-            (true, true) => None,
-            (false, true) => Some(Claiming::Outside(outside)),
-            (true, false) => Some(Claiming::InDatabase(in_database)),
-            (false, false) => Some(Claiming::Both { outside, in_database }),
+    const fn in_flight(self) -> u16 {
+        match self {
+            Self::Open { in_flight, .. } => in_flight,
+            Self::Full { capacity } => capacity.get().get(),
         }
     }
 
-    fn handler(&self, address: database::queries::outbox::Address) -> &'static Handler {
-        let found = self.handlers.iter().find(|handler| handler.address == address);
-        let Some(handler) = found else {
-            unreachable!("{address:?}: a claim of the handlers' addresses gave another");
-        };
-        handler
+    const fn room(self) -> database::queries::outbox::Room {
+        match self {
+            Self::Open { in_flight, capacity, .. } => {
+                let free = capacity.get().get() - in_flight;
+                match std::num::NonZeroU16::new(free) {
+                    Some(free) => database::queries::outbox::Room::Open(
+                        database::queries::outbox::OpenRoom::Concurrent(free),
+                    ),
+                    None => unreachable!(),
+                }
+            },
+            Self::Full { .. } => database::queries::outbox::Room::Full,
+        }
     }
+
+    const fn wants_claim(self, wanted: bool) -> bool {
+        match self {
+            Self::Open { backlogged, .. } => wanted || backlogged,
+            Self::Full { .. } => false,
+        }
+    }
+
+    fn record_claim(&mut self, took: u16) {
+        match self {
+            Self::Open { in_flight, capacity, backlogged } => {
+                let max = capacity.get().get();
+                let asked = max - *in_flight;
+                assert!(took <= asked, "{took} of {asked}");
+                let next = *in_flight + took;
+                if next == max {
+                    *self = Self::Full { capacity: *capacity };
+                } else {
+                    *in_flight = next;
+                    *backlogged = false;
+                }
+            },
+            Self::Full { .. } => assert_eq!(took, 0, "{took} of 0"),
+        }
+    }
+
+    fn finish_one(&mut self) {
+        match *self {
+            Self::Full { capacity } => {
+                *self =
+                    Self::Open { in_flight: capacity.get().get() - 1, capacity, backlogged: true };
+            },
+            Self::Open { in_flight, capacity, backlogged } => {
+                assert!(in_flight > 0, "a delivery ended that wasn't in flight");
+                *self = Self::Open { in_flight: in_flight - 1, capacity, backlogged };
+            },
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SerialLoad {
+    Idle { backlogged: bool },
+    Running,
+}
+
+impl SerialLoad {
+    const fn in_flight(self) -> u16 {
+        match self {
+            Self::Idle { .. } => 0,
+            Self::Running => 1,
+        }
+    }
+
+    const fn room(self) -> database::queries::outbox::Room {
+        match self {
+            Self::Idle { .. } => {
+                database::queries::outbox::Room::Open(database::queries::outbox::OpenRoom::Serial)
+            },
+            Self::Running => database::queries::outbox::Room::Full,
+        }
+    }
+
+    const fn wants_claim(self, wanted: bool) -> bool {
+        match self {
+            Self::Idle { backlogged } => wanted || backlogged,
+            Self::Running => false,
+        }
+    }
+
+    fn record_claim(&mut self, took: u16) {
+        match self {
+            Self::Idle { backlogged } => {
+                assert!(took <= 1, "{took} of 1");
+                if took == 1 {
+                    *self = Self::Running;
+                } else {
+                    *backlogged = false;
+                }
+            },
+            Self::Running => assert_eq!(took, 0, "{took} of 0"),
+        }
+    }
+
+    fn finish_one(&mut self) {
+        match *self {
+            Self::Running => *self = Self::Idle { backlogged: true },
+            Self::Idle { .. } => unreachable!("a delivery ended that wasn't in flight"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Load {
+    Concurrent(ConcurrentLoad),
+    Serial(SerialLoad),
+}
+
+impl Load {
+    const fn in_flight(self) -> u16 {
+        match self {
+            Self::Concurrent(load) => load.in_flight(),
+            Self::Serial(load) => load.in_flight(),
+        }
+    }
+
+    const fn room(self) -> database::queries::outbox::Room {
+        match self {
+            Self::Concurrent(load) => load.room(),
+            Self::Serial(load) => load.room(),
+        }
+    }
+
+    const fn wants_claim(self, wanted: bool) -> bool {
+        match self {
+            Self::Concurrent(load) => load.wants_claim(wanted),
+            Self::Serial(load) => load.wants_claim(wanted),
+        }
+    }
+
+    fn record_claim(&mut self, took: u16) {
+        match self {
+            Self::Concurrent(load) => load.record_claim(took),
+            Self::Serial(load) => load.record_claim(took),
+        }
+    }
+
+    fn finish_one(&mut self) {
+        match self {
+            Self::Concurrent(load) => load.finish_one(),
+            Self::Serial(load) => load.finish_one(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InDatabaseLoad {
+    Idle { backlogged: bool },
+    Running { index: usize },
+}
+
+impl InDatabaseLoad {
+    const fn in_flight(self) -> u16 {
+        match self {
+            Self::Idle { .. } => 0,
+            Self::Running { .. } => 1,
+        }
+    }
+
+    const fn room(self, mode: InDatabaseMode) -> database::queries::outbox::Room {
+        match self {
+            Self::Idle { .. } => database::queries::outbox::Room::Shared(mode.stored()),
+            Self::Running { .. } => database::queries::outbox::Room::Full,
+        }
+    }
+
+    const fn wants_claim(self, wanted: bool) -> bool {
+        match self {
+            Self::Idle { backlogged } => wanted || backlogged,
+            Self::Running { .. } => false,
+        }
+    }
+
+    fn record_claim(&mut self, claimed: Option<usize>) {
+        match self {
+            Self::Idle { backlogged } => {
+                if let Some(index) = claimed {
+                    *self = Self::Running { index };
+                } else {
+                    *backlogged = false;
+                }
+            },
+            Self::Running { .. } => {
+                assert!(claimed.is_none(), "claimed an in-database message while one ran");
+            },
+        }
+    }
+
+    fn finish_one(&mut self, finished: usize) {
+        match *self {
+            Self::Running { index } => {
+                assert_eq!(index, finished, "in-database slot {finished} ended while {index} ran");
+                *self = Self::Idle { backlogged: true };
+            },
+            Self::Idle { .. } => unreachable!("a delivery ended that wasn't in flight"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SlotId {
+    Outside(usize),
+    InDatabase(usize),
+}
+
+struct OutsideSlot {
+    handler: &'static Handler,
+    load: Load,
+}
+
+struct InDatabaseSlots {
+    handlers: Vec<(&'static Handler, InDatabaseMode)>,
+    load: InDatabaseLoad,
+}
+
+struct Loads {
+    outside: Vec<OutsideSlot>,
+    in_database: Option<InDatabaseSlots>,
+}
+
+impl Loads {
+    fn new(handlers: &[&'static Handler]) -> Self {
+        let mut outside = Vec::new();
+        let mut in_database = Vec::new();
+        for &handler in handlers {
+            match handler.mode {
+                Mode::InDatabase(mode) => in_database.push((handler, mode)),
+                Mode::Outside(Concurrency::Concurrent(slots)) => outside.push(OutsideSlot {
+                    handler,
+                    load: Load::Concurrent(ConcurrentLoad::empty(slots)),
+                }),
+                Mode::Outside(Concurrency::Serial) => outside.push(OutsideSlot {
+                    handler,
+                    load: Load::Serial(SerialLoad::Idle { backlogged: false }),
+                }),
+            }
+        }
+        let in_database = (!in_database.is_empty()).then_some(InDatabaseSlots {
+            handlers: in_database,
+            load: InDatabaseLoad::Idle { backlogged: false },
+        });
+        Self { outside, in_database }
+    }
+
+    fn in_flight(&self) -> usize {
+        let outside: usize =
+            self.outside.iter().map(|slot| usize::from(slot.load.in_flight())).sum();
+        let in_database =
+            self.in_database.as_ref().map_or(0, |slots| usize::from(slots.load.in_flight()));
+        outside + in_database
+    }
+
+    fn wants_claim(&self, wanted: bool) -> bool {
+        self.outside.iter().any(|slot| slot.load.wants_claim(wanted))
+            || self.in_database.as_ref().is_some_and(|slots| slots.load.wants_claim(wanted))
+    }
+
+    fn rooms(&self) -> database::queries::outbox::Rooms {
+        let count =
+            self.outside.len() + self.in_database.as_ref().map_or(0, |db| db.handlers.len());
+        assert!(count > 0, "a claim of no address claims nothing");
+        assert!(count <= database::queries::outbox::ADDRESSES_MAX);
+        let mut entries = Vec::with_capacity(count);
+        for slot in &self.outside {
+            entries.push(database::queries::outbox::AddressRoom {
+                address: slot.handler.address,
+                room: slot.load.room(),
+            });
+        }
+        if let Some(in_database) = &self.in_database {
+            for &(handler, mode) in &in_database.handlers {
+                entries.push(database::queries::outbox::AddressRoom {
+                    address: handler.address,
+                    room: in_database.load.room(mode),
+                });
+            }
+        }
+        database::queries::outbox::Rooms::new(entries)
+            .unwrap_or_else(|error: database::queries::outbox::RoomsError| unreachable!("{error}"))
+    }
+
+    fn slot_of(&self, address: database::queries::outbox::Address) -> (SlotId, &'static Handler) {
+        if let Some((index, slot)) =
+            self.outside.iter().enumerate().find(|(_, slot)| slot.handler.address == address)
+        {
+            assert_eq!(slot.handler.address, address);
+            return (SlotId::Outside(index), slot.handler);
+        }
+        if let Some(in_database) = &self.in_database
+            && let Some((index, &(handler, _))) = in_database
+                .handlers
+                .iter()
+                .enumerate()
+                .find(|(_, (handler, _))| handler.address == address)
+        {
+            assert_eq!(handler.address, address);
+            return (SlotId::InDatabase(index), handler);
+        }
+        unreachable!("{address:?}: a claim of the handlers' addresses gave another");
+    }
+
+    fn record_claim(&mut self, taken: &[database::queries::outbox::Address]) {
+        assert!(taken.len() <= usize::from(SLOTS_MAX));
+        let mut accounted = 0_usize;
+        for slot in &mut self.outside {
+            let took = taken.iter().filter(|address| **address == slot.handler.address).count();
+            accounted += took;
+            let took = u16::try_from(took).unwrap_or_else(|_| unreachable!("{took}"));
+            slot.load.record_claim(took);
+        }
+        if let Some(in_database) = &mut self.in_database {
+            let mut claimed = None;
+            for (index, &(handler, _)) in in_database.handlers.iter().enumerate() {
+                let took = taken.iter().filter(|address| **address == handler.address).count();
+                accounted += took;
+                if took > 0 {
+                    assert_eq!(took, 1, "{took} of 1");
+                    assert!(claimed.is_none(), "two in-database messages claimed at once");
+                    claimed = Some(index);
+                }
+            }
+            in_database.load.record_claim(claimed);
+        }
+        assert_eq!(accounted, taken.len(), "{accounted} of {} taken", taken.len());
+    }
+
+    fn finish_one(&mut self, slot: SlotId) {
+        match slot {
+            SlotId::Outside(index) => {
+                assert!(index < self.outside.len(), "slot index {index} of {}", self.outside.len());
+                self.outside[index].load.finish_one();
+            },
+            SlotId::InDatabase(index) => {
+                let Some(in_database) = &mut self.in_database else {
+                    unreachable!("an in-database delivery ended with no in-database handler");
+                };
+                assert!(
+                    index < in_database.handlers.len(),
+                    "in-database slot index {index} of {}",
+                    in_database.handlers.len()
+                );
+                in_database.load.finish_one(index);
+            },
+        }
+    }
+}
+
+fn next_claim_at(
+    after: Option<tokio::time::Instant>,
+    now: tokio::time::Instant,
+) -> tokio::time::Instant {
+    let at = after.map_or(now, |after| now.max(after));
+    assert!(at >= now, "next claim {at:?} before {now:?}");
+    if let Some(after) = after {
+        assert!(at >= after, "next claim {at:?} before {after:?}");
+    }
+    at
 }
 
 #[derive(Clone)]
@@ -314,66 +807,42 @@ struct Writes {
 }
 
 impl Writes {
-    async fn write<T, Body>(&self, body: Body) -> Result<T, database::Error>
+    async fn turn(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.turn.lock().await
+    }
+
+    async fn write_with_turn<T, Body>(
+        &self,
+        turn: tokio::sync::MutexGuard<'_, ()>,
+        body: Body,
+    ) -> Result<T, database::Error>
     where
         Body: AsyncFn(&mut database::WriteConnection<'_>) -> Result<T, database::Error>,
     {
-        let turn = self.turn.lock().await;
         let written = self.database.write(body).await;
         drop(turn);
         written
     }
-}
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum Claiming {
-    Outside(Vec<database::queries::outbox::Address>),
-    InDatabase(Vec<database::queries::outbox::Address>),
-    Both {
-        outside: Vec<database::queries::outbox::Address>,
-        in_database: Vec<database::queries::outbox::Address>,
-    },
-}
-
-#[derive(Debug, PartialEq)]
-struct ClaimedPass {
-    claim: database::queries::outbox::Claim,
-    again: bool,
-}
-
-impl ClaimedPass {
-    fn one(claim: database::queries::outbox::Claim, batch: std::num::NonZeroU16) -> Self {
-        let batch = usize::from(batch.get());
-        let expired_max = usize::from(database::queries::outbox::EXPIRED_MAX.get());
-        assert!(claim.messages.len() <= batch, "{} messages", claim.messages.len());
-        assert!(claim.buried <= batch, "{} buried", claim.buried);
-        assert!(claim.expired.len() <= expired_max, "{} expired", claim.expired.len());
-        let again = claim.messages.len() == batch || claim.expired.len() == expired_max;
-        Self { claim, again }
+    async fn write<T, Body>(&self, body: Body) -> Result<T, database::Error>
+    where
+        Body: AsyncFn(&mut database::WriteConnection<'_>) -> Result<T, database::Error>,
+    {
+        let turn = self.turn().await;
+        self.write_with_turn(turn, body).await
     }
+}
 
-    fn both(
-        outside: database::queries::outbox::Claim,
-        in_database: database::queries::outbox::Claim,
-    ) -> Self {
-        let outside = Self::one(outside, BATCH);
-        let in_database = Self::one(in_database, BATCH_IN_DATABASE);
-        assert_eq!(outside.claim.now, in_database.claim.now);
-        let mut messages = outside.claim.messages;
-        messages.extend(in_database.claim.messages);
-        let next_due = outside.claim.next_due.into_iter().chain(in_database.claim.next_due).min();
-        let buried = outside.claim.buried + in_database.claim.buried;
-        let mut expired = outside.claim.expired;
-        expired.extend(in_database.claim.expired);
-        let claim = database::queries::outbox::Claim {
-            now: outside.claim.now,
-            messages,
-            expired,
-            buried,
-            next_due,
-        };
-        Self { claim, again: outside.again || in_database.again }
-    }
+type Joined = Result<(SlotId, Option<tokio::time::Instant>), tokio::task::JoinError>;
+
+fn finish_delivery(loads: &mut Loads, joined: Joined) -> Option<tokio::time::Instant> {
+    let (slot, due_again) = match joined.map_err(tokio::task::JoinError::try_into_panic) {
+        Ok(ended) => ended,
+        Err(Ok(panicked)) => std::panic::resume_unwind(panicked),
+        Err(Err(cancelled)) => unreachable!("a delivery cancelled: {cancelled}"),
+    };
+    loads.finish_one(slot);
+    due_again
 }
 
 pub async fn run(
@@ -382,32 +851,49 @@ pub async fn run(
     sessions: database::Sessions,
     stop: stop::Stop,
 ) -> Result<(), stop::Error> {
-    let Some(claiming) = outbox.claiming() else {
+    if outbox.handlers.is_empty() {
         stop.closed().await;
         return Ok(());
-    };
+    }
     let writes = Writes {
         database: context.database.clone(),
         turn: std::sync::Arc::new(tokio::sync::Mutex::new(())),
     };
+    let mut loads = outbox.loads();
+    let mut deliveries = tokio::task::JoinSet::new();
     let mut session = Session::Paused { until: tokio::time::Instant::now() };
-    loop {
+    let mut wanted = true;
+    let mut due: Option<tokio::time::Instant> = None;
+    let mut claim_after: Option<tokio::time::Instant> = None;
+    let mut poll_at = tokio::time::Instant::now();
+    let finished_within = async {
+        stop.closed().await;
+        tokio::time::sleep(FINISHED_WITHIN).await;
+    };
+    let mut finished_within = std::pin::pin!(finished_within);
+    'running: loop {
+        let in_flight = loads.in_flight();
+        assert_eq!(deliveries.len(), in_flight);
+        assert!(in_flight <= usize::from(SLOTS_MAX));
         if stop.is_closed() {
-            return Ok(());
+            break 'running;
         }
         if let Session::Paused { until } = session
             && pause_ended(until, tokio::time::Instant::now())
         {
             let made = tokio::select! {
                 biased;
-                () = stop.closed() => return Ok(()),
+                () = stop.closed() => break 'running,
                 made = tokio::time::timeout(
                     WAIT_MAX,
                     sessions.listen(database::listen::Channel::Outbox),
                 ) => made,
             };
             match made {
-                Ok(Ok(listener)) => session = Session::Listening(listener),
+                Ok(Ok(listener)) => {
+                    session = Session::Listening(listener);
+                    wanted = true;
+                },
                 Ok(Err(error)) => {
                     tracing::warn!(%error, "the outbox's worker isn't listening, and polls");
                     let until = retry_after(tokio::time::Instant::now());
@@ -421,59 +907,73 @@ pub async fn run(
             }
         }
         if stop.is_closed() {
-            return Ok(());
+            break 'running;
         }
-        let (mut woken, mut ended) = (false, None);
-        let passed = {
-            let span = tracing::info_span!("outbox pass", outbox.claimed = tracing::field::Empty);
-            let pass = async {
-                let claiming = claiming.clone();
-                let claimed = writes.write(async move |connection| {
+        let claim_wait = if loads.wants_claim(wanted) {
+            let now = tokio::time::Instant::now();
+            let next_claim = next_claim_at(claim_after, now);
+            if next_claim <= now {
+                let turn = tokio::select! {
+                    biased;
+                    () = stop.closed() => break 'running,
+                    Some(joined) = deliveries.join_next() => {
+                        if let Some(at) = finish_delivery(&mut loads, joined) {
+                            due = Some(due.map_or(at, |due| due.min(at)));
+                        }
+                        continue 'running;
+                    },
+                    turn = writes.turn() => turn,
+                };
+                if stop.is_closed() {
+                    drop(turn);
+                    break 'running;
+                }
+                claim_after = Some(tokio::time::Instant::now() + CLAIMS_APART_MIN);
+                let span =
+                    tracing::info_span!("outbox claim", outbox.claimed = tracing::field::Empty);
+                let asked = loads.rooms();
+                let claimed = writes.write_with_turn(turn, async move |connection| {
                     let began = tokio::time::Instant::now();
-                    let pass = match &claiming {
-                        Claiming::Outside(addresses) => {
-                            let claim =
-                                database::queries::outbox::claim(connection, addresses, BATCH)
-                                    .await?;
-                            ClaimedPass::one(claim, BATCH)
-                        },
-                        Claiming::InDatabase(addresses) => {
-                            let batch = BATCH_IN_DATABASE;
-                            let claim =
-                                database::queries::outbox::claim(connection, addresses, batch)
-                                    .await?;
-                            ClaimedPass::one(claim, batch)
-                        },
-                        Claiming::Both { outside, in_database } => {
-                            let outside =
-                                database::queries::outbox::claim(connection, outside, BATCH)
-                                    .await?;
-                            let batch = BATCH_IN_DATABASE;
-                            let in_database =
-                                database::queries::outbox::claim(connection, in_database, batch)
-                                    .await?;
-                            ClaimedPass::both(outside, in_database)
-                        },
-                    };
-                    Ok((pass, began))
+                    let claim = database::queries::outbox::claim(connection, &asked).await?;
+                    Ok((claim, began))
                 });
-                let claimed = claimed.await;
+                let claimed = tokio::select! {
+                    biased;
+                    () = &mut finished_within => {
+                        tracing::warn!("the outbox's worker stopped before its claim ended");
+                        return Ok(());
+                    },
+                    claimed = claimed.instrument(span.clone()) => claimed,
+                };
                 let answered = tokio::time::Instant::now();
-                let (ClaimedPass { claim, again }, began) = match claimed {
+                poll_at = answered + outbox.poll_every;
+                let (claim, began) = match claimed {
                     Ok(claimed) => claimed,
                     Err(error) => {
                         tracing::warn!(%error, "the outbox's claim failed");
-                        return Passed::Due(Some(retry_after(answered)));
+                        claim_after = Some(retry_after(answered));
+                        continue 'running;
                     },
                 };
-                let claimed_count = claim.messages.len();
-                tracing::Span::current().record("outbox.claimed", claimed_count);
+                span.record("outbox.claimed", claim.messages.len());
+                let buried_max = usize::from(database::queries::outbox::BURIED_MAX.get());
+                assert!(claim.buried <= buried_max, "{} buried", claim.buried);
                 if claim.buried > 0 {
                     tracing::error!(
                         buried = claim.buried,
                         "outbox messages are dead, their last try lost"
                     );
                 }
+                let released_max = usize::from(database::queries::outbox::RELEASED_MAX.get());
+                assert!(claim.released <= released_max, "{} released", claim.released);
+                if claim.released > 0 {
+                    tracing::warn!(
+                        released = claim.released,
+                        "outbox messages had lapsed claims released"
+                    );
+                }
+                let expired_max = usize::from(database::queries::outbox::EXPIRED_MAX.get());
+                assert!(claim.expired.len() <= expired_max, "{} expired", claim.expired.len());
                 for database::queries::outbox::Expired { id, address } in &claim.expired {
                     let (id, address) = (**id, address.get());
                     tracing::warn!(
@@ -482,18 +982,32 @@ pub async fn run(
                         "an outbox message expired"
                     );
                 }
-                let due = |at: time::OffsetDateTime| at_instant(answered, claim.now, at);
-                let mut first_due = claim.next_due.map(due);
+                wanted = claim.buried == buried_max
+                    || claim.released == released_max
+                    || claim.expired.len() == expired_max;
+                let claim_now = claim.now;
+                due = claim.next_due.map(|at| {
+                    assert!(at > claim_now, "next_due {at} is not after {claim_now}");
+                    at_instant(answered, claim_now, at)
+                });
+                assert!(
+                    claim.messages.len() <= usize::from(SLOTS_MAX),
+                    "{} messages claimed",
+                    claim.messages.len()
+                );
+                let taken: Vec<_> = claim
+                    .messages
+                    .iter()
+                    .map(database::queries::outbox::Claimed::address)
+                    .collect();
+                loads.record_claim(&taken);
 
                 let deadline = began + database::queries::outbox::HANDLING_MAX;
-                let mut deliveries = tokio::task::JoinSet::new();
                 for message in claim.messages {
-                    let handler = outbox.handler(message.address());
-                    let handling = match handler.handling {
-                        Handling::InDatabase => "in_database",
-                        Handling::Outside => "outside",
-                    };
+                    let (slot, handler) = loads.slot_of(message.address());
+                    let handling = handler.mode.handling();
                     let span = tracing::info_span!(
+                        parent: &span,
                         "outbox message",
                         message.id = %*message.id(),
                         message.address = message.address().get(),
@@ -505,7 +1019,7 @@ pub async fn run(
                         let hold = message.hold();
                         let delivery =
                             (handler.deliver)(context, writes.clone(), message, deadline);
-                        match Caught(Some(delivery)).await {
+                        let due_again = match Caught(Some(delivery)).await {
                             Delivered::Handled => {
                                 tracing::debug!("outbox message handled");
                                 None
@@ -523,62 +1037,24 @@ pub async fn run(
                                 let (recorded, logged) = undecoded(type_name, &error);
                                 put_back(&writes, hold, &recorded, &logged).await
                             },
-                        }
+                        };
+                        (slot, due_again.map(|at| at_instant(answered, claim_now, at)))
                     };
                     deliveries.spawn(delivery.instrument(span));
                 }
-                for _ in 0..claimed_count {
-                    let Some(joined) = deliveries.join_next().await else {
-                        unreachable!("a delivery for each message claimed");
-                    };
-                    let due_again = match joined.map_err(tokio::task::JoinError::try_into_panic) {
-                        Ok(due_again) => due_again,
-                        Err(Ok(panicked)) => std::panic::resume_unwind(panicked),
-                        Err(Err(cancelled)) => unreachable!("a delivery cancelled: {cancelled}"),
-                    };
-                    if let Some(at) = due_again {
-                        let at = due(at);
-                        first_due = Some(first_due.map_or(at, |first| first.min(at)));
-                    }
-                }
-                assert!(deliveries.is_empty());
-                if again { Passed::Again } else { Passed::Due(first_due) }
-            };
-            let finished_within = async {
-                stop.closed().await;
-                tokio::time::sleep(FINISHED_WITHIN).await;
-            };
-            let hearing = async {
-                if let Session::Listening(listener) = &mut session {
-                    ended = Some(hear(listener, &mut woken).await);
-                }
-                std::future::pending::<std::convert::Infallible>().await
-            };
-            tokio::select! {
-                passed = pass.instrument(span) => passed,
-                () = finished_within => {
-                    tracing::warn!("the outbox's worker stopped before its messages ended");
-                    Passed::Stopped
-                },
-                never = hearing => match never {},
+                continue 'running;
             }
+            Some(next_claim)
+        } else {
+            None
         };
-        if let Some(ended) = ended {
-            listen_again(&mut session, &ended);
-        }
-        let due = match passed {
-            Passed::Stopped => return Ok(()),
-            Passed::Again => continue,
-            Passed::Due(_) if woken => continue,
-            Passed::Due(due) => due,
-        };
-        if stop.is_closed() {
-            return Ok(());
-        }
-        let poll_at = tokio::time::Instant::now() + outbox.poll_every;
+
         let mut wake = due.map_or(poll_at, |due| due.min(poll_at));
         if let Session::Paused { until } = session {
             wake = wake.min(until);
+        }
+        if let Some(next_claim) = claim_wait {
+            wake = wake.min(next_claim);
         }
         let notified = async {
             match &mut session {
@@ -586,29 +1062,60 @@ pub async fn run(
                 Session::Paused { .. } => std::future::pending().await,
             }
         };
-        let notified = tokio::select! {
+        tokio::select! {
             biased;
-            () = stop.closed() => return Ok(()),
-            notified = notified => notified,
-            () = tokio::time::sleep_until(wake) => continue,
-        };
-        let ended = match notified {
-            Ok(()) => match &mut session {
-                Session::Listening(listener) => listener.drain().err(),
-                Session::Paused { .. } => None,
+            () = stop.closed() => break 'running,
+            Some(joined) = deliveries.join_next() => {
+                if let Some(at) = finish_delivery(&mut loads, joined) {
+                    due = Some(due.map_or(at, |due| due.min(at)));
+                }
             },
-            Err(ended) => Some(ended),
-        };
-        if let Some(ended) = ended {
-            listen_again(&mut session, &ended);
+            notified = notified => {
+                wanted = true;
+                let ended = match notified {
+                    Ok(()) => match &mut session {
+                        Session::Listening(listener) => listener.drain().err(),
+                        Session::Paused { .. } => None,
+                    },
+                    Err(ended) => Some(ended),
+                };
+                if let Some(ended) = ended {
+                    listen_again(&mut session, &ended);
+                }
+            },
+            () = tokio::time::sleep_until(wake) => {
+                let now = tokio::time::Instant::now();
+                if poll_at <= now {
+                    wanted = true;
+                    poll_at = now + outbox.poll_every;
+                }
+                if due.is_some_and(|due| due <= now) {
+                    wanted = true;
+                    due = None;
+                }
+            },
         }
     }
-}
-
-enum Passed {
-    Again,
-    Due(Option<tokio::time::Instant>),
-    Stopped,
+    let remaining = deliveries.len();
+    assert!(remaining <= usize::from(SLOTS_MAX), "{remaining} deliveries in flight");
+    for _ in 0..remaining {
+        tokio::select! {
+            biased;
+            () = &mut finished_within => {
+                tracing::warn!("the outbox's worker stopped before its messages ended");
+                return Ok(());
+            },
+            joined = deliveries.join_next() => {
+                let Some(joined) = joined else {
+                    unreachable!("a delivery for each in-flight message");
+                };
+                finish_delivery(&mut loads, joined);
+            },
+        }
+    }
+    assert!(deliveries.is_empty());
+    assert_eq!(loads.in_flight(), 0);
+    Ok(())
 }
 
 #[expect(
@@ -627,18 +1134,6 @@ fn listen_again(session: &mut Session, ended: &database::listen::Ended) {
 
 fn pause_ended(until: tokio::time::Instant, now: tokio::time::Instant) -> bool {
     until <= now
-}
-
-async fn hear(
-    listener: &mut database::listen::Listener,
-    woken: &mut bool,
-) -> database::listen::Ended {
-    loop {
-        if let Err(ended) = listener.notified().await {
-            return ended;
-        }
-        *woken = true;
-    }
 }
 
 fn retry_after(answered: tokio::time::Instant) -> tokio::time::Instant {
@@ -816,6 +1311,7 @@ mod tests {
     impl crate::outbox::Message for First {
         const ADDRESS: crate::outbox::Address = crate::outbox::Address::new("first");
         const KIND: crate::outbox::Kind = crate::outbox::Kind::Lasting;
+        const CONCURRENCY: crate::outbox::Concurrency = crate::outbox::Concurrency::concurrent(3);
     }
 
     impl crate::outbox::Outside for First {
@@ -834,6 +1330,7 @@ mod tests {
     impl crate::outbox::Message for Second {
         const ADDRESS: crate::outbox::Address = crate::outbox::Address::new("second");
         const KIND: crate::outbox::Kind = crate::outbox::Kind::Lasting;
+        const CONCURRENCY: crate::outbox::Concurrency = crate::outbox::Concurrency::Serial;
     }
 
     impl crate::outbox::Outside for Second {
@@ -852,6 +1349,7 @@ mod tests {
     impl crate::outbox::Message for AlsoFirst {
         const ADDRESS: crate::outbox::Address = crate::outbox::Address::new("first");
         const KIND: crate::outbox::Kind = crate::outbox::Kind::Lasting;
+        const CONCURRENCY: crate::outbox::Concurrency = crate::outbox::Concurrency::concurrent(3);
     }
 
     impl crate::outbox::Outside for AlsoFirst {
@@ -870,6 +1368,7 @@ mod tests {
     impl crate::outbox::Message for Third {
         const ADDRESS: crate::outbox::Address = crate::outbox::Address::new("third");
         const KIND: crate::outbox::Kind = crate::outbox::Kind::Lasting;
+        const CONCURRENCY: crate::outbox::Concurrency = crate::outbox::Concurrency::concurrent(1);
     }
 
     impl crate::outbox::InDatabase for Third {
@@ -888,6 +1387,7 @@ mod tests {
     impl crate::outbox::Message for Once {
         const ADDRESS: crate::outbox::Address = crate::outbox::Address::new("once");
         const KIND: crate::outbox::Kind = crate::outbox::Kind::Lasting;
+        const CONCURRENCY: crate::outbox::Concurrency = crate::outbox::Concurrency::concurrent(1);
         const RETRY: crate::outbox::Policy = crate::outbox::Policy::new_or_panic(
             1,
             std::time::Duration::from_millis(1),
@@ -899,19 +1399,55 @@ mod tests {
     fn a_message_retries_as_the_outbox_did_unless_it_says_otherwise() {
         let outgoing = crate::outbox::Outgoing::new(&First).unwrap();
         assert_eq!(outgoing.policy, crate::outbox::Policy::DEFAULT);
+        assert_eq!(outgoing.concurrency, database::queries::outbox::Concurrency::Concurrent);
+        let outgoing = crate::outbox::Outgoing::new(&Second).unwrap();
+        assert_eq!(outgoing.concurrency, database::queries::outbox::Concurrency::Serial);
         let outgoing = crate::outbox::Outgoing::new(&Once).unwrap();
         assert_eq!(outgoing.policy, Once::RETRY);
         assert_ne!(Once::RETRY, crate::outbox::Policy::DEFAULT);
     }
 
+    #[derive(serde::Serialize, serde::Deserialize)]
+    struct Wide<const SLOTS: u16>;
+
+    impl<const SLOTS: u16> crate::outbox::Message for Wide<SLOTS> {
+        const ADDRESS: crate::outbox::Address = crate::outbox::Address::new("wide");
+        const KIND: crate::outbox::Kind = crate::outbox::Kind::Lasting;
+        const CONCURRENCY: crate::outbox::Concurrency =
+            crate::outbox::Concurrency::concurrent(SLOTS);
+    }
+
+    impl<const SLOTS: u16> crate::outbox::Outside for Wide<SLOTS> {
+        fn handle(
+            _: crate::outbox::Context,
+            _: crate::outbox::MessageId,
+            _: Self,
+        ) -> impl Future<Output = Result<(), crate::outbox::Error>> {
+            std::future::ready(Ok(()))
+        }
+    }
+
+    #[derive(serde::Serialize, serde::Deserialize)]
+    struct Alone;
+
+    impl crate::outbox::Message for Alone {
+        const ADDRESS: crate::outbox::Address = crate::outbox::Address::new("alone");
+        const KIND: crate::outbox::Kind = crate::outbox::Kind::Lasting;
+        const CONCURRENCY: crate::outbox::Concurrency = crate::outbox::Concurrency::Serial;
+    }
+
+    impl crate::outbox::InDatabase for Alone {
+        fn handle(
+            _: &mut database::WriteConnection<'_>,
+            _: crate::outbox::MessageId,
+            _: &Self,
+        ) -> impl Future<Output = Result<(), database::Error>> {
+            std::future::ready(Ok(()))
+        }
+    }
+
     static UNIQUE: [crate::outbox::Handler; 2] =
         [crate::outbox::Handler::outside::<First>(), crate::outbox::Handler::outside::<Second>()];
-    static BOTH_HANDLINGS: [crate::outbox::Handler; 2] = [
-        crate::outbox::Handler::outside::<First>(),
-        crate::outbox::Handler::in_database::<Third>(),
-    ];
-    static IN_DATABASE: [crate::outbox::Handler; 1] =
-        [crate::outbox::Handler::in_database::<Third>()];
     static SAME: [crate::outbox::Handler; 3] = [
         crate::outbox::Handler::outside::<First>(),
         crate::outbox::Handler::outside::<Second>(),
@@ -921,32 +1457,273 @@ mod tests {
     #[test]
     fn an_outbox_is_of_handlers_each_of_an_address_of_its_own() {
         let outbox = crate::outbox::Outbox::new(&UNIQUE).unwrap();
-        assert_eq!(
-            outbox.addresses_of(crate::outbox::Handling::Outside),
-            [First::ADDRESS, Second::ADDRESS]
-        );
-        assert_eq!(outbox.addresses_of(crate::outbox::Handling::InDatabase), []);
-        assert_eq!(outbox.handler(Second::ADDRESS).address, Second::ADDRESS);
-        let both = crate::outbox::Outbox::new(&BOTH_HANDLINGS).unwrap();
-        assert_eq!(both.addresses_of(crate::outbox::Handling::Outside), [First::ADDRESS]);
-        assert_eq!(both.addresses_of(crate::outbox::Handling::InDatabase), [Third::ADDRESS]);
-        assert_eq!(both.addresses(), [First::ADDRESS, Third::ADDRESS]);
-
-        let outside = crate::outbox::Claiming::Outside(vec![First::ADDRESS, Second::ADDRESS]);
-        assert_eq!(outbox.claiming(), Some(outside));
-        let in_database = crate::outbox::Outbox::new(&IN_DATABASE).unwrap();
-        let alone = crate::outbox::Claiming::InDatabase(vec![Third::ADDRESS]);
-        assert_eq!(in_database.claiming(), Some(alone));
-        let both_claimed = crate::outbox::Claiming::Both {
-            outside: vec![First::ADDRESS],
-            in_database: vec![Third::ADDRESS],
-        };
-        assert_eq!(both.claiming(), Some(both_claimed));
-        assert_eq!(crate::outbox::Outbox::new(&[]).unwrap().claiming(), None);
+        assert_eq!(outbox.addresses(), [First::ADDRESS, Second::ADDRESS]);
+        let loads = outbox.loads();
+        assert_eq!(loads.slot_of(First::ADDRESS).0, crate::outbox::SlotId::Outside(0));
+        assert_eq!(loads.slot_of(Second::ADDRESS).0, crate::outbox::SlotId::Outside(1));
+        let none: [crate::outbox::Address; 0] = [];
+        assert_eq!(crate::outbox::Outbox::new(&[]).unwrap().addresses(), none);
 
         let same = crate::outbox::Outbox::new(&SAME).err().unwrap();
         assert_eq!(same, crate::outbox::HandlersError::SameAddress(First::ADDRESS));
         assert_eq!(same.to_string(), "two handlers have the address first");
+    }
+
+    static FIVE_AT_ONCE: [crate::outbox::Handler; 1] =
+        [crate::outbox::Handler::outside::<Wide<5>>()];
+    static ONE_IN_DATABASE: [crate::outbox::Handler; 1] =
+        [crate::outbox::Handler::in_database::<Third>()];
+    static SERIAL_IN_DATABASE: [crate::outbox::Handler; 1] =
+        [crate::outbox::Handler::in_database::<Alone>()];
+
+    #[test]
+    fn slots_are_one_to_five_and_in_database_runs_one_at_most() {
+        for count in [1, 2, 5] {
+            assert_eq!(crate::outbox::Slots::new(count).map(|s| s.get().get()), Ok(count));
+        }
+        for count in [0, 6, u16::MAX] {
+            let error = crate::outbox::Slots::new(count).unwrap_err();
+            assert_eq!(error, crate::outbox::SlotsError(count));
+            assert_eq!(error.to_string(), format!("{count} slots, where a handler runs 1 to 5"));
+        }
+        for handlers in [&FIVE_AT_ONCE, &ONE_IN_DATABASE, &SERIAL_IN_DATABASE] {
+            assert!(crate::outbox::Outbox::new(handlers).is_ok());
+        }
+    }
+
+    static FIVE_IN_ALL: [crate::outbox::Handler; 4] = [
+        crate::outbox::Handler::outside::<First>(),
+        crate::outbox::Handler::outside::<Second>(),
+        crate::outbox::Handler::in_database::<Third>(),
+        crate::outbox::Handler::in_database::<Alone>(),
+    ];
+    static SIX_IN_ALL: [crate::outbox::Handler; 2] = [
+        crate::outbox::Handler::outside::<Wide<5>>(),
+        crate::outbox::Handler::in_database::<Alone>(),
+    ];
+
+    #[test]
+    fn a_pod_runs_five_at_once_at_most_of_all_its_addresses() {
+        assert!(crate::outbox::Outbox::new(&FIVE_IN_ALL).is_ok());
+        let error = crate::outbox::Outbox::new(&SIX_IN_ALL).err().unwrap();
+        assert_eq!(error, crate::outbox::HandlersError::Slots(6));
+        assert_eq!(error.to_string(), "the handlers run 6 at once, where a pod runs 5 at most");
+    }
+
+    fn room(
+        address: crate::outbox::Address,
+        room: database::queries::outbox::Room,
+    ) -> database::queries::outbox::AddressRoom {
+        database::queries::outbox::AddressRoom { address, room }
+    }
+
+    fn concurrent(rows: u16) -> database::queries::outbox::Room {
+        database::queries::outbox::Room::Open(database::queries::outbox::OpenRoom::Concurrent(
+            std::num::NonZeroU16::new(rows).unwrap(),
+        ))
+    }
+
+    const FULL: database::queries::outbox::Room = database::queries::outbox::Room::Full;
+    const SERIAL: database::queries::outbox::Room =
+        database::queries::outbox::Room::Open(database::queries::outbox::OpenRoom::Serial);
+    const SHARED_CONCURRENT: database::queries::outbox::Room =
+        database::queries::outbox::Room::Shared(database::queries::outbox::Concurrency::Concurrent);
+    const SHARED_SERIAL: database::queries::outbox::Room =
+        database::queries::outbox::Room::Shared(database::queries::outbox::Concurrency::Serial);
+
+    #[test]
+    fn an_address_tracks_its_room_and_backlog_across_claims_and_finished_deliveries() {
+        let outbox = crate::outbox::Outbox::new(&UNIQUE).unwrap();
+        let mut loads = outbox.loads();
+        let expected = |first, second| {
+            database::queries::outbox::Rooms::new(vec![
+                room(First::ADDRESS, first),
+                room(Second::ADDRESS, second),
+            ])
+            .unwrap()
+        };
+
+        assert_eq!(loads.rooms(), expected(concurrent(3), SERIAL));
+        assert!(!loads.wants_claim(false));
+        assert!(loads.wants_claim(true));
+
+        loads.record_claim(&[First::ADDRESS, First::ADDRESS, Second::ADDRESS]);
+        assert_eq!(loads.rooms(), expected(concurrent(1), FULL));
+        assert!(!loads.wants_claim(false));
+        assert!(loads.wants_claim(true));
+
+        loads.record_claim(&[First::ADDRESS]);
+        assert!(!loads.wants_claim(true));
+
+        let now = tokio::time::Instant::now();
+        let soon = now + std::time::Duration::from_secs(1);
+        assert_eq!(
+            crate::outbox::finish_delivery(
+                &mut loads,
+                Ok((crate::outbox::SlotId::Outside(1), None))
+            ),
+            None
+        );
+        assert_eq!(loads.rooms(), expected(FULL, SERIAL));
+        assert!(loads.wants_claim(false));
+
+        assert_eq!(
+            crate::outbox::finish_delivery(
+                &mut loads,
+                Ok((crate::outbox::SlotId::Outside(0), Some(soon))),
+            ),
+            Some(soon)
+        );
+        assert_eq!(loads.rooms(), expected(concurrent(1), SERIAL));
+        assert!(loads.wants_claim(false));
+
+        loads.record_claim(&[]);
+        assert!(!loads.wants_claim(false));
+        assert_eq!(
+            crate::outbox::finish_delivery(
+                &mut loads,
+                Ok((crate::outbox::SlotId::Outside(0), None))
+            ),
+            None
+        );
+        assert_eq!(
+            crate::outbox::finish_delivery(
+                &mut loads,
+                Ok((crate::outbox::SlotId::Outside(0), None))
+            ),
+            None
+        );
+        assert_eq!(loads.rooms(), expected(concurrent(3), SERIAL));
+    }
+
+    #[test]
+    fn in_database_handlers_share_one_slot_across_all_of_their_addresses() {
+        let outbox = crate::outbox::Outbox::new(&FIVE_IN_ALL).unwrap();
+        let mut loads = outbox.loads();
+        let expected = |first, second, third, alone| {
+            database::queries::outbox::Rooms::new(vec![
+                room(First::ADDRESS, first),
+                room(Second::ADDRESS, second),
+                room(Third::ADDRESS, third),
+                room(Alone::ADDRESS, alone),
+            ])
+            .unwrap()
+        };
+
+        assert_eq!(loads.slot_of(Third::ADDRESS).0, crate::outbox::SlotId::InDatabase(0));
+        assert_eq!(loads.slot_of(Alone::ADDRESS).0, crate::outbox::SlotId::InDatabase(1));
+        assert_eq!(
+            loads.rooms(),
+            expected(concurrent(3), SERIAL, SHARED_CONCURRENT, SHARED_SERIAL)
+        );
+
+        loads.record_claim(&[Third::ADDRESS]);
+        assert_eq!(loads.in_flight(), 1);
+        assert_eq!(loads.rooms(), expected(concurrent(3), SERIAL, FULL, FULL));
+        assert!(!loads.wants_claim(false));
+
+        assert_eq!(
+            crate::outbox::finish_delivery(
+                &mut loads,
+                Ok((crate::outbox::SlotId::InDatabase(0), None)),
+            ),
+            None
+        );
+        assert_eq!(loads.in_flight(), 0);
+        assert!(loads.wants_claim(false));
+        assert_eq!(
+            loads.rooms(),
+            expected(concurrent(3), SERIAL, SHARED_CONCURRENT, SHARED_SERIAL)
+        );
+
+        loads.record_claim(&[]);
+        assert!(!loads.wants_claim(false));
+    }
+
+    #[test]
+    #[should_panic = "two in-database messages claimed at once"]
+    fn a_claim_that_took_two_in_database_addresses_is_a_bug() {
+        let outbox = crate::outbox::Outbox::new(&FIVE_IN_ALL).unwrap();
+        let mut loads = outbox.loads();
+        loads.record_claim(&[Third::ADDRESS, Alone::ADDRESS]);
+    }
+
+    #[test]
+    #[should_panic = "claimed an in-database message while one ran"]
+    fn a_claim_that_took_an_in_database_message_while_one_ran_is_a_bug() {
+        let outbox = crate::outbox::Outbox::new(&FIVE_IN_ALL).unwrap();
+        let mut loads = outbox.loads();
+        loads.record_claim(&[Third::ADDRESS]);
+        loads.record_claim(&[Alone::ADDRESS]);
+    }
+
+    #[test]
+    #[should_panic = "2 of 1"]
+    fn a_claim_that_took_more_than_an_address_asked_for_is_a_bug() {
+        let outbox = crate::outbox::Outbox::new(&UNIQUE).unwrap();
+        let mut loads = outbox.loads();
+        loads.record_claim(&[Second::ADDRESS; 2]);
+    }
+
+    #[test]
+    #[should_panic = "2 of 1"]
+    fn a_claim_that_took_past_a_concurrent_address_s_free_slots_is_a_bug() {
+        let outbox = crate::outbox::Outbox::new(&UNIQUE).unwrap();
+        let mut loads = outbox.loads();
+        loads.record_claim(&[First::ADDRESS; 2]);
+        loads.record_claim(&[First::ADDRESS; 2]);
+    }
+
+    #[test]
+    #[should_panic = "1 of 0"]
+    fn a_claim_that_took_for_a_full_address_is_a_bug() {
+        let outbox = crate::outbox::Outbox::new(&UNIQUE).unwrap();
+        let mut loads = outbox.loads();
+        loads.record_claim(&[Second::ADDRESS]);
+        loads.record_claim(&[Second::ADDRESS]);
+    }
+
+    #[test]
+    #[should_panic = "0 of 1 taken"]
+    fn a_claim_that_took_an_unlisted_address_is_a_bug() {
+        let outbox = crate::outbox::Outbox::new(&UNIQUE).unwrap();
+        let mut loads = outbox.loads();
+        loads.record_claim(&[Third::ADDRESS]);
+    }
+
+    #[test]
+    fn a_claim_comes_twenty_milliseconds_after_the_last_at_the_soonest() {
+        let now = tokio::time::Instant::now();
+        let apart = std::time::Duration::from_millis(20);
+        assert_eq!(crate::outbox::CLAIMS_APART_MIN, apart);
+        assert_eq!(crate::outbox::next_claim_at(None, now), now);
+        assert_eq!(crate::outbox::next_claim_at(Some(now + apart), now), now + apart);
+        let soon = now + std::time::Duration::from_millis(15);
+        assert_eq!(crate::outbox::next_claim_at(Some(soon), now), soon);
+        let past = now.checked_sub(std::time::Duration::from_secs(1)).unwrap();
+        assert_eq!(crate::outbox::next_claim_at(Some(past), now), now);
+    }
+
+    #[test]
+    #[should_panic = "a delivery ended that wasn't in flight"]
+    fn a_delivery_that_ends_with_none_in_flight_is_a_bug() {
+        let outbox = crate::outbox::Outbox::new(&UNIQUE).unwrap();
+        let mut loads = outbox.loads();
+        let _ = crate::outbox::finish_delivery(
+            &mut loads,
+            Ok((crate::outbox::SlotId::Outside(0), None)),
+        );
+    }
+
+    #[test]
+    #[should_panic = "slot index 2 of 2"]
+    fn a_delivery_with_an_out_of_bounds_index_is_a_bug() {
+        let outbox = crate::outbox::Outbox::new(&UNIQUE).unwrap();
+        let mut loads = outbox.loads();
+        let _ = crate::outbox::finish_delivery(
+            &mut loads,
+            Ok((crate::outbox::SlotId::Outside(2), None)),
+        );
     }
 
     #[test]
@@ -1011,176 +1788,6 @@ mod tests {
         let expected = expected.map(|(state, address, count)| ((state, address.to_owned()), count));
         assert_eq!(recorded, std::collections::BTreeMap::from(expected));
         assert_eq!(crate::outbox::held(recorded, &before), before);
-    }
-
-    fn expired_of(
-        address: crate::outbox::Address,
-        count: usize,
-    ) -> Vec<database::queries::outbox::Expired> {
-        let id = database::queries::outbox::MessageId::parse("1").unwrap();
-        vec![database::queries::outbox::Expired { id, address }; count]
-    }
-
-    #[test]
-    fn a_claim_pass_runs_again_when_either_handling_fills_its_expired_cap() {
-        let now = time::OffsetDateTime::UNIX_EPOCH;
-        let expired_max = usize::from(database::queries::outbox::EXPIRED_MAX.get());
-        let claim = |buried, expired, next_due| database::queries::outbox::Claim {
-            now,
-            messages: vec![],
-            expired,
-            buried,
-            next_due,
-        };
-        let (soon, later) = (Some(now + time::Duration::SECOND), Some(now + time::Duration::HOUR));
-        let empty =
-            crate::outbox::ClaimedPass::both(claim(1, vec![], later), claim(1, vec![], soon));
-        assert_eq!(empty.claim, claim(2, vec![], soon));
-        assert!(!empty.again);
-
-        let full_outside = crate::outbox::ClaimedPass::both(
-            claim(0, expired_of(First::ADDRESS, expired_max), None),
-            claim(0, vec![], soon),
-        );
-        assert!(full_outside.again);
-        assert_eq!(full_outside.claim.expired.len(), expired_max);
-        assert_eq!(full_outside.claim.next_due, soon);
-
-        let full_in_database = crate::outbox::ClaimedPass::both(
-            claim(0, expired_of(First::ADDRESS, expired_max - 1), None),
-            claim(0, expired_of(Third::ADDRESS, expired_max), None),
-        );
-        assert!(full_in_database.again);
-        assert_eq!(full_in_database.claim.expired.len(), 2 * expired_max - 1);
-        assert_eq!(full_in_database.claim.next_due, None);
-
-        let short = crate::outbox::ClaimedPass::one(
-            claim(0, expired_of(First::ADDRESS, expired_max - 1), None),
-            crate::outbox::BATCH,
-        );
-        assert!(!short.again);
-        let full = crate::outbox::ClaimedPass::one(
-            claim(0, expired_of(First::ADDRESS, expired_max), None),
-            crate::outbox::BATCH,
-        );
-        assert!(full.again);
-    }
-
-    #[test]
-    #[should_panic = "2 buried"]
-    fn a_claim_pass_refuses_buried_past_its_batch() {
-        let claim = database::queries::outbox::Claim {
-            now: time::OffsetDateTime::UNIX_EPOCH,
-            messages: vec![],
-            expired: vec![],
-            buried: 2,
-            next_due: None,
-        };
-        let _ = crate::outbox::ClaimedPass::one(claim, crate::outbox::BATCH_IN_DATABASE);
-    }
-
-    #[test]
-    #[should_panic = "65 expired"]
-    fn a_claim_pass_refuses_expired_past_the_cap() {
-        let expired_max = usize::from(database::queries::outbox::EXPIRED_MAX.get());
-        let claim = database::queries::outbox::Claim {
-            now: time::OffsetDateTime::UNIX_EPOCH,
-            messages: vec![],
-            expired: expired_of(First::ADDRESS, expired_max + 1),
-            buried: 0,
-            next_due: None,
-        };
-        let _ = crate::outbox::ClaimedPass::one(claim, crate::outbox::BATCH);
-    }
-
-    async fn claimed_pair()
-    -> (database::queries::outbox::Claimed, database::queries::outbox::Claimed) {
-        let test_database = database::testing::test_database().await;
-        let wait = database::WaitTimeout::new(std::time::Duration::from_secs(10)).unwrap();
-        let (database, _close_pool) = database::Database::build(
-            test_database.database_url(),
-            database::PoolOptions::new("test", std::num::NonZeroU16::MIN, wait),
-        );
-        let first = crate::outbox::Outgoing::new(&First).unwrap();
-        let third = crate::outbox::Outgoing::new(&Third).unwrap();
-        let (outside, in_database) = database
-            .write(async move |connection| {
-                crate::outbox::send(connection, &first).await?;
-                crate::outbox::send(connection, &third).await?;
-                let outside = database::queries::outbox::claim(
-                    connection,
-                    &[First::ADDRESS],
-                    crate::outbox::BATCH,
-                )
-                .await?;
-                let in_database = database::queries::outbox::claim(
-                    connection,
-                    &[Third::ADDRESS],
-                    crate::outbox::BATCH_IN_DATABASE,
-                )
-                .await?;
-                Ok((outside.messages, in_database.messages))
-            })
-            .await
-            .unwrap();
-        let [outside] = <[_; 1]>::try_from(outside).unwrap();
-        let [in_database] = <[_; 1]>::try_from(in_database).unwrap();
-        (outside, in_database)
-    }
-
-    #[tokio::test]
-    async fn a_claim_pass_runs_again_when_either_handling_fills_its_message_batch() {
-        let (outside, in_database) = claimed_pair().await;
-        let now = time::OffsetDateTime::UNIX_EPOCH;
-        let claim = |messages| database::queries::outbox::Claim {
-            now,
-            messages,
-            expired: vec![],
-            buried: 0,
-            next_due: None,
-        };
-        let batch = usize::from(crate::outbox::BATCH.get());
-        let short = crate::outbox::ClaimedPass::one(
-            claim(vec![outside.clone(); batch - 1]),
-            crate::outbox::BATCH,
-        );
-        assert!(!short.again);
-        let full = crate::outbox::ClaimedPass::one(
-            claim(vec![outside.clone(); batch]),
-            crate::outbox::BATCH,
-        );
-        assert!(full.again);
-
-        let neither = crate::outbox::ClaimedPass::both(
-            claim(vec![outside.clone(); batch - 1]),
-            claim(vec![]),
-        );
-        assert!(!neither.again);
-        assert_eq!(neither.claim.messages.len(), batch - 1);
-
-        let full_outside =
-            crate::outbox::ClaimedPass::both(claim(vec![outside.clone(); batch]), claim(vec![]));
-        assert!(full_outside.again);
-        assert_eq!(full_outside.claim.messages.len(), batch);
-
-        let full_in_database =
-            crate::outbox::ClaimedPass::both(claim(vec![outside]), claim(vec![in_database]));
-        assert!(full_in_database.again);
-        assert_eq!(full_in_database.claim.messages.len(), 2);
-    }
-
-    #[tokio::test]
-    #[should_panic = "2 messages"]
-    async fn a_claim_pass_refuses_messages_past_its_batch() {
-        let (_, in_database) = claimed_pair().await;
-        let claim = database::queries::outbox::Claim {
-            now: time::OffsetDateTime::UNIX_EPOCH,
-            messages: vec![in_database.clone(), in_database],
-            expired: vec![],
-            buried: 0,
-            next_due: None,
-        };
-        let _ = crate::outbox::ClaimedPass::one(claim, crate::outbox::BATCH_IN_DATABASE);
     }
 
     #[test]
@@ -1300,31 +1907,5 @@ mod tests {
             crate::outbox::at_instant(answered, now, now - time::Duration::seconds(1)),
             answered
         );
-    }
-
-    #[tokio::test]
-    async fn hearing_takes_each_notification_as_it_comes() {
-        let test_database = database::testing::test_database().await;
-        let wait = database::WaitTimeout::new(std::time::Duration::from_secs(10)).unwrap();
-        let (database, _close_pool) = database::Database::build(
-            test_database.database_url(),
-            database::PoolOptions::new("test", std::num::NonZeroU16::MIN, wait),
-        );
-        let (sessions, _close_sessions) = database::Sessions::new(test_database.database_url());
-        let mut listener = sessions.listen(database::listen::Channel::Outbox).await.unwrap();
-        let outgoing = crate::outbox::Outgoing::new(&First).unwrap();
-        for _ in 0..3 {
-            database
-                .write(async |connection| crate::outbox::send(connection, &outgoing).await)
-                .await
-                .unwrap();
-        }
-
-        let mut woken = false;
-        let hearing = crate::outbox::hear(&mut listener, &mut woken);
-        let heard = tokio::time::timeout(std::time::Duration::from_millis(500), hearing).await;
-        assert!(heard.is_err(), "the session ended: {heard:?}");
-        assert!(woken);
-        assert_eq!(listener.drain().unwrap(), 0);
     }
 }

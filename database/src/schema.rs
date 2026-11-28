@@ -102,6 +102,10 @@ pub mod sql_types {
     pub struct OutboxAddress;
 
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "outbox_concurrency"))]
+    pub struct OutboxConcurrency;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
     #[diesel(postgres_type(name = "outbox_error"))]
     pub struct OutboxError;
 
@@ -434,6 +438,7 @@ diesel::table! {
     use super::sql_types::PositiveInteger;
     use super::sql_types::NonNegativeInteger;
     use super::sql_types::OutboxKind;
+    use super::sql_types::OutboxConcurrency;
 
     outbox (id) {
         id -> Int8,
@@ -452,6 +457,7 @@ diesel::table! {
         pause_max_ms -> PositiveInteger,
         revivals -> NonNegativeInteger,
         kind -> OutboxKind,
+        concurrency -> OutboxConcurrency,
     }
 }
 

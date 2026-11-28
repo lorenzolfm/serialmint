@@ -78,6 +78,7 @@ doctests! {
     regular_column_set_to_sensitive: fails E0277,
     regular_column_written_and_read_as_regular: runs,
     returning_columns_into_a_struct: fails E0277,
+    rooms_built_by_hand: fails E0451,
     sample_id_built_by_hand: fails E0423,
     sample_id_converted_from_an_integer: fails E0277,
     sample_note_sealed_as_sensitive: fails E0308,

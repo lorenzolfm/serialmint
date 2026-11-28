@@ -33,6 +33,15 @@ pub const ADDRESSES_MAX: usize = 64;
 
 pub const EXPIRED_MAX: std::num::NonZeroU16 = std::num::NonZeroU16::new(64).unwrap();
 
+pub const BURIED_MAX: std::num::NonZeroU16 = std::num::NonZeroU16::new(64).unwrap();
+
+pub const RELEASED_MAX: std::num::NonZeroU16 = std::num::NonZeroU16::new(64).unwrap();
+
+pub const CLAIMED_MAX: std::num::NonZeroU16 = std::num::NonZeroU16::new(64).unwrap();
+
+#[expect(clippy::as_conversions, reason = "a u16 to a usize, which widens, as `From` isn't const")]
+const _: () = assert!(CLAIMED_MAX.get() as usize >= ADDRESSES_MAX);
+
 #[cfg(feature = "testing")]
 pub const REVIVED_MAX: std::num::NonZeroU16 = std::num::NonZeroU16::new(1000).unwrap();
 
@@ -573,12 +582,36 @@ diesel::infix_operator!(
     backend: diesel::pg::Pg
 );
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, diesel::expression::AsExpression)]
+#[diesel(sql_type = crate::schema::sql_types::OutboxConcurrency)]
+pub enum Concurrency {
+    Concurrent,
+    Serial,
+}
+
+impl diesel::serialize::ToSql<crate::schema::sql_types::OutboxConcurrency, diesel::pg::Pg>
+    for Concurrency
+{
+    fn to_sql<'bytes>(
+        &'bytes self,
+        out: &mut diesel::serialize::Output<'bytes, '_, diesel::pg::Pg>,
+    ) -> diesel::serialize::Result {
+        let label = match self {
+            Self::Concurrent => "concurrent",
+            Self::Serial => "serial",
+        };
+        out.write_all(label.as_bytes())?;
+        Ok(diesel::serialize::IsNull::No)
+    }
+}
+
 pub async fn send(
     connection: &mut crate::WriteConnection<'_>,
     address: Address,
     payload: &Payload,
     kind: Kind,
     policy: Policy,
+    concurrency: Concurrency,
 ) -> Result<MessageId, crate::Error> {
     let now = connection.now();
     let none_yet =
@@ -611,6 +644,7 @@ pub async fn send(
         crate::schema::outbox::pause_max_ms.eq(pause_max),
         crate::schema::outbox::revivals.eq(never_revived),
         crate::schema::outbox::kind.eq(kind.stored()),
+        crate::schema::outbox::concurrency.eq(concurrency),
     ));
     let id: MessageId = insert.returning(crate::schema::outbox::id).get_one(connection).await?;
     crate::listen::notify(connection, crate::listen::Channel::Outbox, "").await?;
@@ -687,6 +721,7 @@ pub struct Claim {
     pub messages: Vec<Claimed>,
     pub expired: Vec<Expired>,
     pub buried: usize,
+    pub released: usize,
     pub next_due: Option<time::OffsetDateTime>,
 }
 
@@ -694,6 +729,105 @@ pub struct Claim {
 pub struct Expired {
     pub id: MessageId,
     pub address: Address,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OpenRoom {
+    Concurrent(std::num::NonZeroU16),
+    Serial,
+}
+
+impl OpenRoom {
+    const fn rows_max(self) -> std::num::NonZeroU16 {
+        match self {
+            Self::Concurrent(rows_max) => rows_max,
+            Self::Serial => std::num::NonZeroU16::MIN,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Room {
+    Full,
+    Open(OpenRoom),
+    Shared(Concurrency),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AddressRoom {
+    pub address: Address,
+    pub room: Room,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RoomsError {
+    Empty,
+    TooManyAddresses(usize),
+    SameAddress(Address),
+    TooManyRows(usize),
+    AllFull,
+}
+
+impl std::fmt::Display for RoomsError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Empty => formatter.write_str("a claim of no address claims nothing"),
+            Self::TooManyAddresses(count) => {
+                write!(formatter, "{count} addresses, past {ADDRESSES_MAX}")
+            },
+            Self::SameAddress(address) => write!(formatter, "{} named twice", address.get()),
+            Self::TooManyRows(requested) => {
+                write!(formatter, "{requested} rows requested, past {}", CLAIMED_MAX.get())
+            },
+            Self::AllFull => formatter.write_str("a claim with no room claims nothing"),
+        }
+    }
+}
+
+impl std::error::Error for RoomsError {}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Rooms {
+    entries: Vec<AddressRoom>,
+    addresses: Vec<Address>,
+    requested: usize,
+}
+
+impl Rooms {
+    pub fn new(mut entries: Vec<AddressRoom>) -> Result<Self, RoomsError> {
+        if entries.is_empty() {
+            return Err(RoomsError::Empty);
+        }
+        if entries.len() > ADDRESSES_MAX {
+            return Err(RoomsError::TooManyAddresses(entries.len()));
+        }
+        let mut requested = 0_usize;
+        let mut has_shared = false;
+        let mut seen = Vec::with_capacity(entries.len());
+        for entry in &entries {
+            if seen.contains(&entry.address) {
+                return Err(RoomsError::SameAddress(entry.address));
+            }
+            seen.push(entry.address);
+            match entry.room {
+                Room::Full => {},
+                Room::Open(open) => requested += usize::from(open.rows_max().get()),
+                Room::Shared(_) => has_shared = true,
+            }
+        }
+        if has_shared {
+            requested += 1;
+        }
+        if requested == 0 {
+            return Err(RoomsError::AllFull);
+        }
+        if requested > usize::from(CLAIMED_MAX.get()) {
+            return Err(RoomsError::TooManyRows(requested));
+        }
+        entries.sort_unstable_by_key(|entry| entry.address.get());
+        let addresses = entries.iter().map(|entry| entry.address).collect();
+        Ok(Self { entries, addresses, requested })
+    }
 }
 
 fn live() -> diesel::dsl::And<
@@ -720,11 +854,10 @@ fn unexpired(now: crate::TransactionAt) -> Unexpired {
 
 pub async fn claim(
     connection: &mut crate::WriteConnection<'_>,
-    addresses: &[Address],
-    batch: std::num::NonZeroU16,
+    rooms: &Rooms,
 ) -> Result<Claim, crate::Error> {
-    assert!(!addresses.is_empty(), "a claim of no address claims nothing");
-    assert!(addresses.len() <= ADDRESSES_MAX, "{} addresses", addresses.len());
+    let addresses = &rooms.addresses[..];
+    let requested = rooms.requested;
     let now = connection.now();
     let expired: Vec<Expired> = {
         let stale = diesel::alias!(crate::schema::outbox as stale);
@@ -753,11 +886,11 @@ pub async fn claim(
             crate::schema::outbox::claim.eq(None::<crate::types::Uuidv7>),
             crate::schema::outbox::last_error.eq(last_error),
         ));
-        let rows: Vec<ExpiredRow> = end
+        let expired_rows: Vec<ExpiredRow> = end
             .returning(ExpiredRow::as_returning())
             .get_at_most(connection, EXPIRED_MAX.get())
             .await?;
-        let expired = rows.into_iter().map(|ExpiredRow { id, address }| Expired {
+        let expired = expired_rows.into_iter().map(|ExpiredRow { id, address }| Expired {
             id,
             address: named(id, &address, addresses),
         });
@@ -781,7 +914,7 @@ pub async fn claim(
                 lapsed.field(crate::schema::outbox::tries_max),
             ))
             .filter(lapsed.field(crate::schema::outbox::address).eq_any(addresses))
-            .limit(i64::from(batch.get()))
+            .limit(i64::from(BURIED_MAX.get()))
             .for_update()
             .skip_locked();
         let error =
@@ -794,85 +927,291 @@ pub async fn claim(
             crate::schema::outbox::claim.eq(None::<crate::types::Uuidv7>),
             crate::schema::outbox::last_error.eq(Some(error)),
         ));
-        bury.execute_at_most(connection, usize::from(batch.get())).await?
+        bury.execute_at_most(connection, usize::from(BURIED_MAX.get())).await?
+    };
+    let released = {
+        let lapsed = diesel::alias!(crate::schema::outbox as lapsed);
+        let ids = lapsed
+            .select(lapsed.field(crate::schema::outbox::id))
+            .filter(lapsed.field(crate::schema::outbox::dead_at).is_null())
+            .filter(lapsed.field(crate::schema::outbox::expired_at).is_null())
+            .filter(lapsed.field(crate::schema::outbox::claim).is_not_null())
+            .filter(lapsed.field(crate::schema::outbox::available_at).le(now))
+            .filter(
+                lapsed
+                    .field(crate::schema::outbox::kind)
+                    .eq(StoredKind::Lasting)
+                    .or(lapsed.field(crate::schema::outbox::expires_at).gt(now)),
+            )
+            .filter(ShortOf::new(
+                lapsed.field(crate::schema::outbox::attempts),
+                lapsed.field(crate::schema::outbox::tries_max),
+            ))
+            .filter(lapsed.field(crate::schema::outbox::address).eq_any(addresses))
+            .limit(i64::from(RELEASED_MAX.get()))
+            .for_update()
+            .skip_locked();
+        let error =
+            OutboxError::cut("the claim of its try lapsed, as its worker died or ran past it");
+        let release = diesel::update(
+            crate::schema::outbox::table.filter(crate::schema::outbox::id.eq_any(ids)),
+        )
+        .set((
+            crate::schema::outbox::claim.eq(None::<crate::types::Uuidv7>),
+            crate::schema::outbox::last_error.eq(Some(error)),
+        ));
+        release.execute_at_most(connection, usize::from(RELEASED_MAX.get())).await?
     };
 
     let token = crate::types::Uuidv7::new(now);
-    let due = diesel::alias!(crate::schema::outbox as due);
-    let available_at = due.field(crate::schema::outbox::available_at);
-    let ids = due
-        .select(due.field(crate::schema::outbox::id))
-        .filter(due.field(crate::schema::outbox::dead_at).is_null())
-        .filter(due.field(crate::schema::outbox::expired_at).is_null())
-        .filter(available_at.le(now))
-        .filter(
-            due.field(crate::schema::outbox::kind)
-                .eq(StoredKind::Lasting)
-                .or(due.field(crate::schema::outbox::expires_at).gt(now)),
-        )
-        .filter(ShortOf::new(
-            due.field(crate::schema::outbox::attempts),
-            due.field(crate::schema::outbox::tries_max),
-        ))
-        .filter(due.field(crate::schema::outbox::address).eq_any(addresses))
-        .order(available_at)
-        .limit(i64::from(batch.get()))
-        .for_update()
-        .skip_locked();
+    let mut messages = Vec::with_capacity(requested);
     let one = crate::types::NonNegativeSmallint::try_from(1).unwrap_or_else(|_| unreachable!());
-    let take =
-        diesel::update(crate::schema::outbox::table.filter(crate::schema::outbox::id.eq_any(ids)))
-            .set((
+    let mut shared_concurrent = Vec::new();
+    let mut shared_serial = Vec::new();
+    for &AddressRoom { address, room } in &rooms.entries {
+        let open = match room {
+            Room::Full => continue,
+            Room::Open(open) => open,
+            Room::Shared(Concurrency::Concurrent) => {
+                shared_concurrent.push(address);
+                continue;
+            },
+            Room::Shared(Concurrency::Serial) => {
+                shared_serial.push(address);
+                continue;
+            },
+        };
+        let rows_max = open.rows_max();
+        let due = diesel::alias!(crate::schema::outbox as due);
+        let available_at = due.field(crate::schema::outbox::available_at);
+        let due_ids = due
+            .select(due.field(crate::schema::outbox::id))
+            .filter(due.field(crate::schema::outbox::dead_at).is_null())
+            .filter(due.field(crate::schema::outbox::expired_at).is_null())
+            .filter(due.field(crate::schema::outbox::claim).is_null())
+            .filter(available_at.le(now))
+            .filter(
+                due.field(crate::schema::outbox::kind)
+                    .eq(StoredKind::Lasting)
+                    .or(due.field(crate::schema::outbox::expires_at).gt(now)),
+            )
+            .filter(ShortOf::new(
+                due.field(crate::schema::outbox::attempts),
+                due.field(crate::schema::outbox::tries_max),
+            ))
+            .filter(due.field(crate::schema::outbox::address).eq(address))
+            .order((available_at, due.field(crate::schema::outbox::id)))
+            .limit(i64::from(rows_max.get()));
+        let concurrency = match open {
+            OpenRoom::Concurrent(_) => Concurrency::Concurrent,
+            OpenRoom::Serial => Concurrency::Serial,
+        };
+        let update_values = || {
+            (
                 crate::schema::outbox::attempts.eq(PlusSmallint::new(
                     crate::schema::outbox::attempts,
                     one.into_sql::<crate::schema::sql_types::NonNegativeSmallint>(),
                 )),
                 crate::schema::outbox::available_at.eq(now.get() + CLAIM_FOR),
                 crate::schema::outbox::claim.eq(Some(token)),
-            ));
-    let rows: Vec<ClaimedRow> =
-        take.returning(ClaimedRow::as_returning()).get_at_most(connection, batch.get()).await?;
-    let messages = rows
-        .into_iter()
-        .map(|row| {
-            let ClaimedRow {
-                id,
-                address,
-                payload,
-                attempts,
-                expires_at,
-                tries_max,
-                pause_first_ms,
-                pause_max_ms,
-                kind,
-            } = row;
-            let expiry = Expiry::from_columns(id, kind, expires_at);
-            let address = named(id, &address, addresses);
-            let policy = Policy::from_columns(id, tries_max, pause_first_ms, pause_max_ms);
-            let Some(tries) = Try::new(*attempts, policy) else {
-                unreachable!("{id:?}: try {}", *attempts);
-            };
-            Claimed { id, address, payload, hold: Hold { id, token, tries, expiry } }
-        })
-        .collect();
+                crate::schema::outbox::concurrency.eq(concurrency),
+            )
+        };
+        let claimed: Vec<ClaimedRow> = match open {
+            OpenRoom::Concurrent(_) => {
+                let ids = due_ids.for_update().skip_locked();
+                let target =
+                    crate::schema::outbox::table.filter(crate::schema::outbox::id.eq_any(ids));
+                let take = diesel::update(target).set(update_values());
+                take.returning(ClaimedRow::as_returning())
+                    .get_at_most(connection, rows_max.get())
+                    .await?
+            },
+            OpenRoom::Serial => {
+                let ids = due_ids.for_update();
+                let held = diesel::alias!(crate::schema::outbox as held);
+                let held = held
+                    .select(held.field(crate::schema::outbox::id))
+                    .filter(held.field(crate::schema::outbox::address).eq(address))
+                    .filter(held.field(crate::schema::outbox::claim).is_not_null())
+                    .filter(held.field(crate::schema::outbox::dead_at).is_null())
+                    .filter(held.field(crate::schema::outbox::expired_at).is_null());
+                let target = crate::schema::outbox::table
+                    .filter(crate::schema::outbox::id.eq_any(ids))
+                    .filter(diesel::dsl::not(diesel::dsl::exists(held)));
+                let take = diesel::update(target).set(update_values());
+                take.returning(ClaimedRow::as_returning())
+                    .get_at_most(connection, rows_max.get())
+                    .await
+                    .map_err(map_serial_claim_conflict)?
+            },
+        };
+        messages.extend(
+            claimed
+                .into_iter()
+                .map(|row| claimed_message(row, token, std::slice::from_ref(&address))),
+        );
+    }
+
+    let open_serial = if shared_serial.is_empty() {
+        Vec::new()
+    } else {
+        let max = u16::try_from(shared_serial.len()).unwrap_or_else(|_| unreachable!());
+        let held: Vec<HeldAddress> = crate::schema::outbox::table
+            .select(HeldAddress::as_select())
+            .distinct()
+            .filter(crate::schema::outbox::address.eq_any(&shared_serial))
+            .filter(crate::schema::outbox::claim.is_not_null())
+            .filter(live())
+            .load_at_most(connection, max)
+            .await?;
+        shared_serial
+            .iter()
+            .copied()
+            .filter(|address| !held.iter().any(|row| row.address.0 == address.get()))
+            .collect()
+    };
+    let mut claimable = Vec::with_capacity(shared_concurrent.len() + open_serial.len());
+    claimable.extend_from_slice(&shared_concurrent);
+    claimable.extend_from_slice(&open_serial);
+    if !claimable.is_empty() {
+        let due = diesel::alias!(crate::schema::outbox as due);
+        let available_at = due.field(crate::schema::outbox::available_at);
+        let ids = due
+            .select(due.field(crate::schema::outbox::id))
+            .filter(due.field(crate::schema::outbox::dead_at).is_null())
+            .filter(due.field(crate::schema::outbox::expired_at).is_null())
+            .filter(due.field(crate::schema::outbox::claim).is_null())
+            .filter(available_at.le(now))
+            .filter(
+                due.field(crate::schema::outbox::kind)
+                    .eq(StoredKind::Lasting)
+                    .or(due.field(crate::schema::outbox::expires_at).gt(now)),
+            )
+            .filter(ShortOf::new(
+                due.field(crate::schema::outbox::attempts),
+                due.field(crate::schema::outbox::tries_max),
+            ))
+            .filter(due.field(crate::schema::outbox::address).eq_any(&claimable))
+            .order((available_at, due.field(crate::schema::outbox::id)))
+            .limit(1)
+            .for_update()
+            .skip_locked();
+        let target = crate::schema::outbox::table.filter(crate::schema::outbox::id.eq_any(ids));
+        let claimed: Vec<ClaimedRow> = match (shared_concurrent.is_empty(), open_serial.is_empty())
+        {
+            (false, true) => {
+                let take = diesel::update(target).set((
+                    crate::schema::outbox::attempts.eq(PlusSmallint::new(
+                        crate::schema::outbox::attempts,
+                        one.into_sql::<crate::schema::sql_types::NonNegativeSmallint>(),
+                    )),
+                    crate::schema::outbox::available_at.eq(now.get() + CLAIM_FOR),
+                    crate::schema::outbox::claim.eq(Some(token)),
+                    crate::schema::outbox::concurrency.eq(Concurrency::Concurrent),
+                ));
+                take.returning(ClaimedRow::as_returning()).get_at_most(connection, 1).await?
+            },
+            (true, false) => {
+                let take = diesel::update(target).set((
+                    crate::schema::outbox::attempts.eq(PlusSmallint::new(
+                        crate::schema::outbox::attempts,
+                        one.into_sql::<crate::schema::sql_types::NonNegativeSmallint>(),
+                    )),
+                    crate::schema::outbox::available_at.eq(now.get() + CLAIM_FOR),
+                    crate::schema::outbox::claim.eq(Some(token)),
+                    crate::schema::outbox::concurrency.eq(Concurrency::Serial),
+                ));
+                take.returning(ClaimedRow::as_returning())
+                    .get_at_most(connection, 1)
+                    .await
+                    .map_err(map_serial_claim_conflict)?
+            },
+            (false, false) => {
+                let concurrency = diesel::dsl::case_when(
+                    crate::schema::outbox::address.eq_any(&open_serial),
+                    Concurrency::Serial.into_sql::<crate::schema::sql_types::OutboxConcurrency>(),
+                )
+                .otherwise(Concurrency::Concurrent);
+                let take = diesel::update(target).set((
+                    crate::schema::outbox::attempts.eq(PlusSmallint::new(
+                        crate::schema::outbox::attempts,
+                        one.into_sql::<crate::schema::sql_types::NonNegativeSmallint>(),
+                    )),
+                    crate::schema::outbox::available_at.eq(now.get() + CLAIM_FOR),
+                    crate::schema::outbox::claim.eq(Some(token)),
+                    crate::schema::outbox::concurrency.eq(concurrency),
+                ));
+                take.returning(ClaimedRow::as_returning())
+                    .get_at_most(connection, 1)
+                    .await
+                    .map_err(map_serial_claim_conflict)?
+            },
+            (true, true) => unreachable!(),
+        };
+        messages.extend(claimed.into_iter().map(|row| claimed_message(row, token, &claimable)));
+    }
 
     let next_due = {
         let lasting = || crate::schema::outbox::kind.eq(StoredKind::Lasting);
         let first = crate::schema::outbox::table
             .select(crate::schema::outbox::available_at)
             .filter(live())
+            .filter(crate::schema::outbox::available_at.gt(now))
             .filter(
                 lasting().or(crate::schema::outbox::expires_at
                     .gt(crate::schema::outbox::available_at.nullable())),
             )
-            .filter(unexpired(now))
             .filter(crate::schema::outbox::address.eq_any(addresses))
             .order(crate::schema::outbox::available_at)
             .load_page(connection, std::num::NonZeroU16::MIN)
             .await?;
         first.into_rows().into_iter().next()
     };
-    Ok(Claim { now: now.get(), messages, expired, buried, next_due })
+    assert!(messages.len() <= requested, "{} claimed of {requested} requested", messages.len());
+    assert!(expired.len() <= usize::from(EXPIRED_MAX.get()), "{} expired", expired.len());
+    assert!(buried <= usize::from(BURIED_MAX.get()), "{buried} buried");
+    assert!(released <= usize::from(RELEASED_MAX.get()), "{released} released");
+    if let Some(at) = next_due {
+        assert!(at > now.get(), "next_due {at} is not after {}", now.get());
+    }
+    Ok(Claim { now: now.get(), messages, expired, buried, released, next_due })
+}
+
+fn claimed_message(row: ClaimedRow, token: crate::types::Uuidv7, addresses: &[Address]) -> Claimed {
+    let ClaimedRow {
+        id,
+        address: text,
+        payload,
+        attempts,
+        expires_at,
+        tries_max,
+        pause_first_ms,
+        pause_max_ms,
+        kind,
+    } = row;
+    let expiry = Expiry::from_columns(id, kind, expires_at);
+    let named = named(id, &text, addresses);
+    let policy = Policy::from_columns(id, tries_max, pause_first_ms, pause_max_ms);
+    let Some(tries) = Try::new(*attempts, policy) else {
+        unreachable!("{id:?}: try {}", *attempts);
+    };
+    Claimed { id, address: named, payload, hold: Hold { id, token, tries, expiry } }
+}
+
+fn map_serial_claim_conflict(error: crate::Error) -> crate::Error {
+    match error {
+        crate::Error::Query(diesel::result::Error::DatabaseError(
+            diesel::result::DatabaseErrorKind::UniqueViolation,
+            info,
+        )) if info.constraint_name() == Some("outbox_serial_claimed") => {
+            crate::Error::Query(diesel::result::Error::DatabaseError(
+                diesel::result::DatabaseErrorKind::SerializationFailure,
+                info,
+            ))
+        },
+        other => other,
+    }
 }
 
 fn named(id: MessageId, address: &AddressText, addresses: &[Address]) -> Address {
@@ -880,6 +1219,12 @@ fn named(id: MessageId, address: &AddressText, addresses: &[Address]) -> Address
         unreachable!("{id:?}: a statement of {addresses:?} took a message to {:?}", address.0);
     };
     named
+}
+
+#[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
+#[diesel(table_name = crate::schema::outbox, check_for_backend(diesel::pg::Pg))]
+struct HeldAddress {
+    address: AddressText,
 }
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
@@ -893,9 +1238,11 @@ pub async fn finish(
     connection: &mut crate::WriteConnection<'_>,
     hold: Hold,
 ) -> Result<bool, crate::Error> {
+    let now = connection.now();
     let ours = crate::schema::outbox::table
         .find(hold.id)
-        .filter(crate::schema::outbox::claim.eq(hold.token));
+        .filter(crate::schema::outbox::claim.eq(hold.token))
+        .filter(crate::schema::outbox::available_at.gt(now));
     diesel::delete(ours).execute_at_most_one(connection).await
 }
 
@@ -950,7 +1297,8 @@ pub async fn fail(
     let now = connection.now();
     let ours = crate::schema::outbox::table
         .find(hold.id)
-        .filter(crate::schema::outbox::claim.eq(hold.token));
+        .filter(crate::schema::outbox::claim.eq(hold.token))
+        .filter(crate::schema::outbox::available_at.gt(now));
     let (put, ended) = match after_failure(hold.tries, hold.expiry, now.get()) {
         AfterFailure::Retry { at } => {
             let living = crate::schema::outbox::kind
@@ -1389,8 +1737,158 @@ mod tests {
     }
 
     #[test]
-    fn a_claim_expires_sixty_four_at_most() {
+    fn a_claim_expires_buries_releases_and_claims_sixty_four_at_most() {
         assert_eq!(crate::queries::outbox::EXPIRED_MAX.get(), 64);
+        assert_eq!(crate::queries::outbox::BURIED_MAX.get(), 64);
+        assert_eq!(crate::queries::outbox::RELEASED_MAX.get(), 64);
+        assert_eq!(crate::queries::outbox::CLAIMED_MAX.get(), 64);
+    }
+
+    #[test]
+    fn rooms_are_unique_non_empty_addresses_with_room_within_the_claim_bounds() {
+        let first = crate::queries::outbox::Address::new("first");
+        let second = crate::queries::outbox::Address::new("second");
+        let third = crate::queries::outbox::Address::new("third");
+        let concurrent = |rows: u16| {
+            crate::queries::outbox::Room::Open(crate::queries::outbox::OpenRoom::Concurrent(
+                std::num::NonZeroU16::new(rows).unwrap(),
+            ))
+        };
+        let serial = crate::queries::outbox::Room::Open(crate::queries::outbox::OpenRoom::Serial);
+        let shared_concurrent =
+            crate::queries::outbox::Room::Shared(crate::queries::outbox::Concurrency::Concurrent);
+        let shared_serial =
+            crate::queries::outbox::Room::Shared(crate::queries::outbox::Concurrency::Serial);
+        let full = crate::queries::outbox::Room::Full;
+        let entry = |address, room| crate::queries::outbox::AddressRoom { address, room };
+
+        assert!(crate::queries::outbox::Rooms::new(vec![entry(first, concurrent(64))]).is_ok());
+        assert!(
+            crate::queries::outbox::Rooms::new(vec![entry(first, serial), entry(second, full)])
+                .is_ok()
+        );
+        assert!(
+            crate::queries::outbox::Rooms::new(vec![
+                entry(first, concurrent(63)),
+                entry(second, shared_concurrent),
+                entry(third, shared_serial),
+            ])
+            .is_ok()
+        );
+        let refused = [
+            (
+                vec![],
+                crate::queries::outbox::RoomsError::Empty,
+                "a claim of no address claims nothing",
+            ),
+            (
+                vec![entry(first, full)],
+                crate::queries::outbox::RoomsError::AllFull,
+                "a claim with no room claims nothing",
+            ),
+            (
+                vec![entry(first, serial), entry(first, full)],
+                crate::queries::outbox::RoomsError::SameAddress(first),
+                "first named twice",
+            ),
+            (
+                vec![entry(first, concurrent(65))],
+                crate::queries::outbox::RoomsError::TooManyRows(65),
+                "65 rows requested, past 64",
+            ),
+            (
+                vec![entry(first, concurrent(64)), entry(second, serial)],
+                crate::queries::outbox::RoomsError::TooManyRows(65),
+                "65 rows requested, past 64",
+            ),
+            (
+                vec![entry(first, concurrent(64)), entry(second, shared_concurrent)],
+                crate::queries::outbox::RoomsError::TooManyRows(65),
+                "65 rows requested, past 64",
+            ),
+        ];
+        for (entries, expected, said) in refused {
+            let error = crate::queries::outbox::Rooms::new(entries).unwrap_err();
+            assert_eq!(error, expected);
+            assert_eq!(error.to_string(), said);
+        }
+        let too_many: Vec<_> =
+            (0..=crate::queries::outbox::ADDRESSES_MAX).map(|_| entry(first, serial)).collect();
+        let error = crate::queries::outbox::Rooms::new(too_many).unwrap_err();
+        assert_eq!(
+            error,
+            crate::queries::outbox::RoomsError::TooManyAddresses(
+                crate::queries::outbox::ADDRESSES_MAX + 1
+            )
+        );
+        assert_eq!(error.to_string(), "65 addresses, past 64");
+    }
+
+    #[test]
+    fn only_a_unique_violation_on_outbox_serial_claimed_maps_to_a_serialization_failure() {
+        #[derive(Debug)]
+        struct Constraint {
+            message: String,
+            name: Option<&'static str>,
+        }
+
+        impl diesel::result::DatabaseErrorInformation for Constraint {
+            fn message(&self) -> &str {
+                &self.message
+            }
+
+            fn details(&self) -> Option<&str> {
+                None
+            }
+
+            fn hint(&self) -> Option<&str> {
+                None
+            }
+
+            fn table_name(&self) -> Option<&str> {
+                Some("outbox")
+            }
+
+            fn column_name(&self) -> Option<&str> {
+                None
+            }
+
+            fn constraint_name(&self) -> Option<&str> {
+                self.name
+            }
+
+            fn statement_position(&self) -> Option<i32> {
+                None
+            }
+        }
+
+        let error = |kind, name| {
+            crate::Error::Query(diesel::result::Error::DatabaseError(
+                kind,
+                Box::new(Constraint { message: String::from("conflict"), name }),
+            ))
+        };
+
+        let serial = error(
+            diesel::result::DatabaseErrorKind::UniqueViolation,
+            Some("outbox_serial_claimed"),
+        );
+        assert!(
+            crate::queries::outbox::map_serial_claim_conflict(serial).is_serialization_failure()
+        );
+
+        let other_unique =
+            error(diesel::result::DatabaseErrorKind::UniqueViolation, Some("outbox_pkey"));
+        assert!(
+            !crate::queries::outbox::map_serial_claim_conflict(other_unique)
+                .is_serialization_failure()
+        );
+
+        let check =
+            error(diesel::result::DatabaseErrorKind::CheckViolation, Some("outbox_serial_claimed"));
+        assert!(
+            !crate::queries::outbox::map_serial_claim_conflict(check).is_serialization_failure()
+        );
     }
 
     #[test]

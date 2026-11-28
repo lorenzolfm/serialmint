@@ -22,10 +22,10 @@ const FIXTURES: &str = "
     );
     INSERT INTO outbox (
       address, payload, created_at, attempts, available_at, tries_max, pause_first_ms,
-      pause_max_ms, revivals, kind
+      pause_max_ms, revivals, kind, concurrency
     ) VALUES (
       'a-message', '{\"n\": 1}', '2026-11-08 12:00:00+00', 0, '2026-11-08 12:00:00+00', 12, 1000,
-      600000, 0, 'lasting'
+      600000, 0, 'lasting', 'concurrent'
     );
     INSERT INTO admin_users (
       public_id, created_at, email, email_blind_index, created_on_host
@@ -424,9 +424,9 @@ const REFUSALS: &[(&str, &str, tokio_postgres::error::SqlState)] = &[
     (
         "a message's id that the code gives",
         "INSERT INTO outbox (id, address, payload, created_at, attempts, available_at, tries_max,
-           pause_first_ms, pause_max_ms, revivals, kind)
+           pause_first_ms, pause_max_ms, revivals, kind, concurrency)
          SELECT id + 1, address, payload, created_at, attempts, available_at, tries_max,
-         pause_first_ms, pause_max_ms, revivals, kind FROM outbox",
+         pause_first_ms, pause_max_ms, revivals, kind, concurrency FROM outbox",
         tokio_postgres::error::SqlState::GENERATED_ALWAYS,
     ),
     (
@@ -437,19 +437,19 @@ const REFUSALS: &[(&str, &str, tokio_postgres::error::SqlState)] = &[
     (
         "a row of outbox with no id",
         "INSERT INTO outbox (id, address, payload, created_at, attempts, available_at, tries_max,
-           pause_first_ms, pause_max_ms, revivals, kind)
+           pause_first_ms, pause_max_ms, revivals, kind, concurrency)
          OVERRIDING SYSTEM VALUE
          SELECT NULL, address, payload, created_at, attempts, available_at, tries_max,
-         pause_first_ms, pause_max_ms, revivals, kind FROM outbox",
+         pause_first_ms, pause_max_ms, revivals, kind, concurrency FROM outbox",
         tokio_postgres::error::SqlState::NOT_NULL_VIOLATION,
     ),
     (
         "a second message of one id",
         "INSERT INTO outbox (id, address, payload, created_at, attempts, available_at, tries_max,
-           pause_first_ms, pause_max_ms, revivals, kind)
+           pause_first_ms, pause_max_ms, revivals, kind, concurrency)
          OVERRIDING SYSTEM VALUE
          SELECT id, address, payload, created_at, attempts, available_at, tries_max,
-         pause_first_ms, pause_max_ms, revivals, kind FROM outbox",
+         pause_first_ms, pause_max_ms, revivals, kind, concurrency FROM outbox",
         tokio_postgres::error::SqlState::UNIQUE_VIOLATION,
     ),
     (
@@ -611,6 +611,24 @@ const REFUSALS: &[(&str, &str, tokio_postgres::error::SqlState)] = &[
         "a message put back after the last try of its own",
         "UPDATE outbox SET tries_max = 2, attempts = 2, last_error = 'refused'",
         tokio_postgres::error::SqlState::CHECK_VIOLATION,
+    ),
+    (
+        "a message of a concurrency the outbox doesn't know",
+        "UPDATE outbox SET concurrency = 'parallel'",
+        tokio_postgres::error::SqlState::INVALID_TEXT_REPRESENTATION,
+    ),
+    (
+        "a second claimed message of a serial address",
+        "UPDATE outbox SET attempts = 1, claim = '0190a1b2-c3d4-7e5f-8a6b-7c8d9e0f1a2b',
+           concurrency = 'serial';
+         INSERT INTO outbox (
+           address, payload, created_at, attempts, available_at, claim, tries_max, pause_first_ms,
+           pause_max_ms, revivals, kind, concurrency
+         ) SELECT address, payload, created_at, 1, available_at,
+             '0190a1b2-c3d4-7e5f-8a6b-7c8d9e0f1a2c', tries_max, pause_first_ms, pause_max_ms,
+             revivals, kind, 'serial'
+           FROM outbox",
+        tokio_postgres::error::SqlState::UNIQUE_VIOLATION,
     ),
     (
         "an admin's email in the clear",
@@ -1068,10 +1086,10 @@ async fn a_message_whose_kind_and_expiry_disagree_is_refused_by_the_rule_that_ti
     let id = [(
         "a message with a zero id",
         "INSERT INTO outbox (id, address, payload, created_at, attempts, available_at, tries_max,
-           pause_first_ms, pause_max_ms, revivals, kind)
+           pause_first_ms, pause_max_ms, revivals, kind, concurrency)
          OVERRIDING SYSTEM VALUE
          SELECT 0, address, payload, created_at, attempts, available_at, tries_max,
-           pause_first_ms, pause_max_ms, revivals, kind FROM outbox",
+           pause_first_ms, pause_max_ms, revivals, kind, concurrency FROM outbox",
     )];
     wrong.extend(refused_by(&client, &id, "outbox_id_positive").await);
     let unnamed = client.batch_execute("UPDATE outbox SET kind = 'forever'").await.unwrap_err();
@@ -1191,6 +1209,7 @@ const NOT_NULL_COLUMNS: &[(&str, &str)] = &[
     ("outbox", "pause_max_ms"),
     ("outbox", "revivals"),
     ("outbox", "kind"),
+    ("outbox", "concurrency"),
     ("admin_users", "public_id"),
     ("admin_users", "created_at"),
     ("admin_users", "email"),
