@@ -231,8 +231,8 @@ mod tests {
     }
 
     async fn locked_out(setup: &crate::features::admin_sessions::tests::Setup) -> bool {
-        let select = "SELECT admin_users_locked_until(id) IS NOT NULL FROM admin_users";
-        setup.client.query_one(select, &[]).await.unwrap().get(0)
+        let (_, locked_until, _) = setup.row().await;
+        locked_until.is_some()
     }
 
     #[tokio::test]
@@ -519,8 +519,8 @@ mod refusals {
         });
         assert_eq!(after.await, unknown, "the removed laptop is no passkey");
         assert_eq!(named(&setup).await, None, "the removed laptop");
-        let select = "SELECT admin_users_locked_until(id) IS NULL FROM admin_users";
-        assert!(setup.client.query_one(select, &[]).await.unwrap().get::<_, bool>(0));
+        let (_, locked_until, _) = setup.row().await;
+        assert_eq!(locked_until, None);
         let password = setup.sign_in_with(
             crate::features::admin_sessions::tests::EMAIL,
             crate::features::admin_sessions::tests::NEW,

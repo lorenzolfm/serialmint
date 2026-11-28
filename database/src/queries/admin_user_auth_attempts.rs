@@ -1,4 +1,6 @@
 use crate::Run as _;
+use diesel::expression::SelectableHelper as _;
+use diesel::expression_methods::BoolExpressionMethods as _;
 use diesel::expression_methods::ExpressionMethods as _;
 use diesel::query_dsl::QueryDsl as _;
 use std::io::Write as _;
@@ -424,18 +426,69 @@ impl diesel::serialize::ToSql<crate::schema::sql_types::AdminAuthOutcome, diesel
     }
 }
 
-#[diesel::expression::functions::declare_sql_function]
-extern "SQL" {
-    fn admin_users_locked_until(
-        admin: diesel::sql_types::Nullable<diesel::sql_types::Integer>,
-    ) -> diesel::sql_types::Nullable<diesel::sql_types::Timestamptz>;
+pub const FAILURES_TO_LOCK_OUT: u16 = 5;
+
+pub const LOCKOUT_FIRST: std::time::Duration = std::time::Duration::from_mins(1);
+
+pub const LOCKOUT_MAX: std::time::Duration = std::time::Duration::from_hours(1);
+
+const FAILURES_READ_MAX: std::num::NonZeroU16 = std::num::NonZeroU16::new(11).unwrap();
+
+const _: () = {
+    let doublings = FAILURES_READ_MAX.get() - FAILURES_TO_LOCK_OUT;
+    assert!(LOCKOUT_FIRST.as_secs() << doublings >= LOCKOUT_MAX.as_secs());
+    assert!(LOCKOUT_FIRST.as_secs() << (doublings - 1) < LOCKOUT_MAX.as_secs());
+};
+
+fn lockout(failures: usize) -> Option<std::time::Duration> {
+    let failures = u16::try_from(failures).unwrap_or_else(|_| unreachable!());
+    assert!(failures <= FAILURES_READ_MAX.get(), "{failures} failures");
+    let doublings = failures.checked_sub(FAILURES_TO_LOCK_OUT)?;
+    Some((LOCKOUT_FIRST * 2_u32.pow(u32::from(doublings))).min(LOCKOUT_MAX))
+}
+
+#[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
+#[diesel(table_name = crate::schema::admin_user_auth_attempts, check_for_backend(diesel::pg::Pg))]
+struct Counted {
+    #[diesel(
+        select_expression = crate::schema::admin_user_auth_attempts::outcome
+            .eq(sealed::StoredOutcome::Succeeded),
+        select_expression_type = diesel::dsl::Eq<
+            crate::schema::admin_user_auth_attempts::outcome,
+            sealed::StoredOutcome,
+        >,
+    )]
+    succeeded: bool,
+    at: time::OffsetDateTime,
 }
 
 pub async fn locked_until(
     connection: &mut crate::ReadConnection<'_>,
     admin_user_id: Option<crate::types::AdminUserId>,
 ) -> Result<Option<time::OffsetDateTime>, crate::Error> {
-    diesel::select(admin_users_locked_until(admin_user_id)).load_one(connection).await
+    let Some(admin_user_id) = admin_user_id else {
+        return Ok(None);
+    };
+    let succeeded =
+        crate::schema::admin_user_auth_attempts::outcome.eq(sealed::StoredOutcome::Succeeded);
+    let failed = crate::schema::admin_user_auth_attempts::outcome.eq_any([
+        sealed::StoredOutcome::WrongPassword,
+        sealed::StoredOutcome::WrongSecondFactor,
+        sealed::StoredOutcome::MissingSecondFactor,
+    ]);
+    let without_a_passkey =
+        crate::schema::admin_user_auth_attempts::method.ne(StoredMethod::Passkey);
+    let counted = crate::schema::admin_user_auth_attempts::table
+        .filter(crate::schema::admin_user_auth_attempts::admin_user_id.eq(admin_user_id))
+        .filter(failed.or(succeeded.and(without_a_passkey)))
+        .order(crate::schema::admin_user_auth_attempts::id.desc())
+        .select(Counted::as_select());
+    let latest: crate::Page<Counted> = counted.load_page(connection, FAILURES_READ_MAX).await?;
+    let failures = latest.rows().iter().take_while(|attempt| !attempt.succeeded).count();
+    let Some(lockout) = lockout(failures) else {
+        return Ok(None);
+    };
+    Ok(Some(latest.rows()[0].at + lockout))
 }
 
 pub struct ForSignIn {

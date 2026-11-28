@@ -184,8 +184,14 @@ fn statement(kind: &str, line: &str, failure: Option<&str>) -> Statement {
 
 fn sent() -> Statement {
     let source = include_str!("../../database/src/queries/outbox.rs");
-    let line = line_in(source, "insert.returning(crate::schema::outbox::id).get_one");
+    let line = line_in(source, "let id = insert.returning(crate::schema::outbox::id).get_one");
     ("INSERT".to_owned(), Some(OUTBOX_QUERIES.to_owned()), Some(line), None)
+}
+
+fn woken() -> Statement {
+    let source = include_str!("../../database/src/listen.rs");
+    let line = line_in(source, "diesel::select(pg_notify(channel.name(), payload)).execute_one");
+    ("SELECT".to_owned(), Some("database/src/listen.rs".to_owned()), Some(line), None)
 }
 
 fn secret_gate() -> Statement {
@@ -695,7 +701,7 @@ async fn each_statement_is_an_event_on_its_attempt_and_a_series_by_its_call_site
     let select = statement("SELECT", &select, None);
     let spans = collector.spans();
     let written = statements_of(&spans, "write transaction");
-    assert_eq!(written, [vec![secret_gate(), insert.clone(), sent()]]);
+    assert_eq!(written, [vec![secret_gate(), insert.clone(), sent(), woken()]]);
     let reads = statements_of(&spans, "read transaction");
     assert_eq!(reads, vec![vec![select.clone()]; usize::try_from(READS).unwrap()]);
     let outside_background = without_background(&spans);
@@ -716,7 +722,8 @@ async fn each_statement_is_an_event_on_its_attempt_and_a_series_by_its_call_site
     }
 
     let series = operation_series(&collector.metrics());
-    let mut expected = [(sent(), 1), (insert, 1), (select, READS), (secret_gate(), 1)];
+    let mut expected =
+        [(sent(), 1), (woken(), 1), (insert, 1), (select, READS), (secret_gate(), 1)];
     expected.sort();
     assert_eq!(series, expected);
 
@@ -893,10 +900,13 @@ async fn a_statement_that_a_unique_key_refuses_says_so_on_its_event_and_its_poin
     writes.sort();
     assert_eq!(
         writes,
-        [vec![secret_gate(), inserted.clone(), sent()], vec![secret_gate(), refused.clone()]]
+        [
+            vec![secret_gate(), inserted.clone(), sent(), woken()],
+            vec![secret_gate(), refused.clone()]
+        ]
     );
     let series = operation_series(&collector.metrics());
-    let mut expected = [(sent(), 1), (inserted, 1), (refused, 1), (secret_gate(), 2)];
+    let mut expected = [(sent(), 1), (woken(), 1), (inserted, 1), (refused, 1), (secret_gate(), 2)];
     expected.sort();
     assert_eq!(series, expected);
 }
@@ -969,7 +979,7 @@ async fn no_secret_is_exported_or_written() {
 
     let create = line_of_call("let stored: Sample = insert.returning");
     let written = statements_of(&collector.spans(), "write transaction");
-    assert_eq!(written, [vec![secret_gate(), statement("INSERT", &create, None), sent()]]);
+    assert_eq!(written, [vec![secret_gate(), statement("INSERT", &create, None), sent(), woken()]]);
     let exports = collector.exports();
     assert!(exports.iter().any(|export| export.path == "/v1/logs"));
     for export in exports {

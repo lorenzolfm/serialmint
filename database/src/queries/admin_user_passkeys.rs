@@ -330,15 +330,14 @@ pub async fn advance(
     id: crate::types::AdminPasskeyId,
     counter: std::num::NonZeroU32,
 ) -> Result<(), crate::Error> {
+    let counter_now = StoredCounter(webauthn::Counter::At(counter));
     diesel::update(
         crate::schema::admin_user_passkeys::table
             .find(id)
-            .filter(crate::schema::admin_user_passkeys::removed_at.is_null()),
+            .filter(crate::schema::admin_user_passkeys::removed_at.is_null())
+            .filter(crate::schema::admin_user_passkeys::counter.lt(counter_now)),
     )
-    .set(
-        crate::schema::admin_user_passkeys::counter
-            .eq(StoredCounter(webauthn::Counter::At(counter))),
-    )
+    .set(crate::schema::admin_user_passkeys::counter.eq(counter_now))
     .execute_one(connection)
     .await
 }

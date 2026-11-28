@@ -269,6 +269,7 @@ pub async fn archive(
 
         let sample = database::queries::samples::archive_by_id(connection, target.id).await?;
         assert_eq!(sample.public_id, public_id);
+        crate::watch::changed::<Archival>(connection, &public_id.to_string()).await?;
 
         Ok(ArchiveOutcome::Archived((sample, connection.now().get())))
     });
@@ -847,11 +848,9 @@ mod tests {
         let (client, connection) =
             tokio_postgres::connect(test_database.url(), tokio_postgres::NoTls).await.unwrap();
         tokio::spawn(connection);
-        let swap = "ALTER TABLE samples DISABLE TRIGGER samples_archive_once;
-                    UPDATE samples SET secret = (
+        let swap = "UPDATE samples SET secret = (
                       SELECT secret FROM samples AS other WHERE other.id <> samples.id
-                    );
-                    ALTER TABLE samples ENABLE TRIGGER samples_archive_once;";
+                    )";
         client.batch_execute(swap).await.unwrap();
 
         assert_tag_not_secret(&database, created(first).public_id, "São Paulo, 1").await;
@@ -925,11 +924,9 @@ mod tests {
         let (client, connection) =
             tokio_postgres::connect(test_database.url(), tokio_postgres::NoTls).await.unwrap();
         tokio::spawn(connection);
-        let flip = "ALTER TABLE samples DISABLE TRIGGER samples_archive_once;
-                    UPDATE samples
+        let flip = "UPDATE samples
                       SET secret = set_byte(secret::bytea, 20, get_byte(secret::bytea, 20) # 1)
-                      WHERE non_empty_text = 'flipped';
-                    ALTER TABLE samples ENABLE TRIGGER samples_archive_once;";
+                      WHERE non_empty_text = 'flipped'";
         client.batch_execute(flip).await.unwrap();
 
         for sample in [&flipped, &other] {
@@ -1009,11 +1006,9 @@ mod tests {
         let (client, connection) =
             tokio_postgres::connect(test_database.url(), tokio_postgres::NoTls).await.unwrap();
         tokio::spawn(connection);
-        let flip = "ALTER TABLE samples DISABLE TRIGGER samples_archive_once;
-                    UPDATE samples
+        let flip = "UPDATE samples
                       SET note = set_byte(note::bytea, 20, get_byte(note::bytea, 20) # 1)
-                      WHERE non_empty_text = 'flipped';
-                    ALTER TABLE samples ENABLE TRIGGER samples_archive_once;";
+                      WHERE non_empty_text = 'flipped'";
         client.batch_execute(flip).await.unwrap();
 
         let error = seal::OpenError::TagMismatch;

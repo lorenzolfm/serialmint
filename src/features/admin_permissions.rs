@@ -349,8 +349,8 @@ async fn record_grant(
         return Ok(GrantOutcome::ToOneself);
     }
     let method = permission.method();
-    let live = database::queries::admin_user_permissions::live(connection, holder.id, method);
-    if live.await?.is_some() {
+    let already = database::queries::admin_user_permissions::granted(connection, holder.id, method);
+    if already.await?.is_some() {
         return Ok(GrantOutcome::AlreadyGranted);
     }
     crate::features::admin_step_up::record_passed(connection, passed).await?;
@@ -1744,7 +1744,29 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn the_store_refuses_a_grant_to_oneself_or_with_no_granter_after_its_admin_is_made() {
+    async fn a_grant_made_before_a_clock_stepped_back_is_already_granted_and_not_yet_live() {
+        let setup = crate::features::admin_sessions::tests::setup().await;
+        let first = first(&setup).await;
+        let other = other(&setup, OTHER).await;
+        setup.pass(std::time::Duration::from_secs(1));
+        let granted = grant(&setup, &first, other.public_id, "ListPermissions", NEVER).await;
+        assert_eq!(granted, crate::features::admin_permissions::GrantOutcome::Granted);
+        let before = grants(&setup).await;
+        *setup.clock.lock().unwrap() -= std::time::Duration::from_millis(1);
+
+        let twice = grant(&setup, &first, other.public_id, "ListPermissions", NEVER).await;
+        let early = check(&setup, &other.token, "ListPermissions").await;
+
+        assert_eq!(twice, crate::features::admin_permissions::GrantOutcome::AlreadyGranted);
+        assert_eq!(early, crate::features::admin_permissions::Check::Forbidden);
+        assert_eq!(grants(&setup).await, before);
+        setup.pass(std::time::Duration::from_secs(1));
+        let later = check(&setup, &other.token, "ListPermissions").await;
+        assert_eq!(later, crate::features::admin_permissions::Check::Permitted);
+    }
+
+    #[tokio::test]
+    async fn the_store_refuses_a_grant_to_oneself_or_of_another_method_with_no_granter() {
         let setup = crate::features::admin_sessions::tests::setup().await;
         let client = &setup.client;
         let insert = |granted_by: Option<i32>, name: &str| {
@@ -1759,7 +1781,6 @@ pub(crate) mod tests {
 
         let to_oneself = insert(Some(1), "ListPermissions").await.unwrap_err();
         let no_granter = insert(None, "ListPermissions").await.unwrap_err();
-        let after_made = insert(None, "GrantPermission").await.unwrap_err();
 
         let constraint = |error: &tokio_postgres::Error| {
             error.as_db_error().and_then(|error| error.constraint()).map(str::to_owned)
@@ -1771,10 +1792,6 @@ pub(crate) mod tests {
         assert_eq!(
             constraint(&no_granter).as_deref(),
             Some("admin_user_permissions_granted_by_an_admin_or_at_creation")
-        );
-        assert_eq!(
-            constraint(&after_made).as_deref(),
-            Some("admin_user_permissions_granted_at_creation")
         );
     }
 }

@@ -347,6 +347,12 @@ async fn a_totp_s_last_step_moves_only_forward() {
     assert!(advance(last).await.is_err());
     advance(last + 3).await.unwrap();
     assert_eq!(setup.totp(Some(admin)).await.unwrap().unwrap().last_step.get(), last + 3);
+    let at_once = setup.database.write(async |connection| {
+        let fresh: Fresh = database::queries::admin_user_auth_attempts::Attempt::change_password;
+        spend_step(connection, admin, totp.id, fresh, totp::Step::new(last + 4)).await
+    });
+    let at_once = at_once.await.unwrap_err();
+    assert!(matches!(at_once, database::Error::RowCount { .. }), "{at_once:?}");
     assert!(advance(last + 7).await.is_err());
     assert_eq!(setup.totp(Some(admin)).await.unwrap().unwrap().last_step.get(), last + 3);
     let row = "SELECT concat_ws(' ', last_step = floor(extract(epoch FROM last_step_at) / 30) - 1,

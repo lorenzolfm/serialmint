@@ -933,7 +933,7 @@ pub(crate) mod tests {
             .unwrap()
         }
 
-        async fn row(&self) -> (i64, Option<i64>, String) {
+        pub(crate) async fn row(&self) -> (i64, Option<i64>, String) {
             let select = "SELECT password_hash::text FROM admin_user_passwords";
             let hash = self.client.query_one(select, &[]).await.unwrap().get(0);
             let failed = "SELECT count(*) FROM admin_user_auth_attempts
@@ -1589,6 +1589,59 @@ pub(crate) mod tests {
             deactivate("other@example.com").await,
             crate::features::admin_sessions::DeactivateOutcome::NotFound
         ));
+    }
+
+    #[tokio::test]
+    async fn a_sign_in_and_a_deactivation_at_once_on_two_pods_leave_no_open_session() {
+        let setup = setup().await;
+        let pods = [
+            crate::features::admin_permissions::tests::pod(&setup),
+            crate::features::admin_permissions::tests::pod(&setup),
+        ];
+        let (cipher, indexes) = (seal::testing::cipher(), blind_index::testing::indexes());
+        let email = crate::features::admins::Email::try_from(EMAIL.to_owned()).unwrap();
+        let password = password::Password::try_from(setup.password.expose().to_owned()).unwrap();
+        let barrier = tokio::sync::Barrier::new(2);
+        let sign_in = async {
+            barrier.wait().await;
+            let signed_in = crate::features::admin_sessions::sign_in(
+                &pods[0],
+                &setup.hasher,
+                &cipher,
+                &indexes,
+                &email,
+                password,
+                crate::features::admin_totp::Offered::Nothing,
+                client_address(),
+                FLOOR,
+            );
+            signed_in.await.unwrap()
+        };
+        let deactivate = async {
+            barrier.wait().await;
+            crate::features::admin_sessions::deactivate(&pods[1], &indexes, &email).await.unwrap()
+        };
+
+        let (signed_in, deactivated) = tokio::join!(sign_in, deactivate);
+
+        assert!(matches!(
+            deactivated,
+            crate::features::admin_sessions::DeactivateOutcome::Deactivated
+        ));
+        let attempts = setup.attempts().await;
+        let last = attempts.last().map(String::as_str);
+        match signed_in {
+            crate::features::admin_sessions::SignInOutcome::SignedIn(signed_in) => {
+                assert_eq!(setup.sessions().await, ["deactivated"]);
+                assert_eq!(last, Some("sign_in succeeded 203.0.113.7"));
+                assert!(setup.authenticated(&signed_in.token).await.is_none());
+            },
+            crate::features::admin_sessions::SignInOutcome::Refused => {
+                assert_eq!(setup.sessions().await, [""; 0]);
+                assert_eq!(last, Some("sign_in deactivated 203.0.113.7"));
+            },
+        }
+        assert!(setup.refused(setup.password.expose()).await);
     }
 
     #[tokio::test]

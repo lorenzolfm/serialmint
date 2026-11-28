@@ -28,7 +28,7 @@ pub enum Lock {
     Leader,
 }
 
-mod sql {
+pub(crate) mod sql {
     #[derive(diesel::sql_types::SqlType, diesel::query_builder::QueryId)]
     #[diesel(postgres_type(oid = 2278, array_oid = 0))]
     pub struct Void;

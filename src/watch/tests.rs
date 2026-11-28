@@ -105,9 +105,7 @@ async fn setup(count: i32) -> (database::testing::TestDatabase, tokio_postgres::
             "SET default_transaction_isolation = 'read committed';
              CREATE TABLE counters (
                id INT PRIMARY KEY, value INT NOT NULL, version BIGINT NOT NULL
-             );
-             CREATE TRIGGER counters_watch_notify AFTER UPDATE OR DELETE ON counters
-               FOR EACH ROW EXECUTE FUNCTION watch_notify('counter', 'id');",
+             );",
         )
         .await
         .unwrap();
@@ -122,7 +120,11 @@ fn database_on(url: &str) -> database::Database {
 }
 
 async fn set(client: &tokio_postgres::Client, id: i32, value: i32) {
-    let update = "UPDATE counters SET value = $2, version = version + 1 WHERE id = $1";
+    let update = "WITH changed AS (
+                    UPDATE counters SET value = $2, version = version + 1 WHERE id = $1
+                    RETURNING id
+                  )
+                  SELECT pg_notify('watch', 'counter ' || id) FROM changed";
     assert_eq!(client.execute(update, &[&id, &value]).await.unwrap(), 1);
 }
 
@@ -238,7 +240,10 @@ async fn a_change_that_rolls_back_never_reaches_a_watcher() {
 
     client
         .batch_execute(
-            "BEGIN; UPDATE counters SET value = 99, version = version + 1 WHERE id = 1; ROLLBACK",
+            "BEGIN;
+             UPDATE counters SET value = 99, version = version + 1 WHERE id = 1;
+             SELECT pg_notify('watch', 'counter 1');
+             ROLLBACK",
         )
         .await
         .unwrap();
@@ -602,7 +607,8 @@ async fn a_watch_ends_once_its_row_is_gone() {
         (open(&running.hub, &database, 1).await, open(&running.hub, &database, 2).await);
     assert_eq!((first, second), (0, 0));
 
-    let delete = "DELETE FROM counters WHERE id = $1";
+    let delete = "WITH changed AS (DELETE FROM counters WHERE id = $1 RETURNING id)
+                  SELECT pg_notify('watch', 'counter ' || id) FROM changed";
     assert_eq!(client.execute(delete, &[&1]).await.unwrap(), 1);
     assert_eq!(next(&mut deleted).await, Err(crate::watch::End::Gone));
     assert_eq!(next(&mut deleted).await, Err(crate::watch::End::Gone));
@@ -693,7 +699,11 @@ async fn the_keys_that_changed_are_read_in_batches_until_none_is_left() {
     }
 
     let reads = READS.load(std::sync::atomic::Ordering::SeqCst);
-    client.execute("UPDATE counters SET value = id, version = version + 1", &[]).await.unwrap();
+    let update = "WITH changed AS (
+                    UPDATE counters SET value = id, version = version + 1 RETURNING id
+                  )
+                  SELECT pg_notify('watch', 'counter ' || id) FROM changed";
+    client.execute(update, &[]).await.unwrap();
     for (id, watcher) in (1..).zip(&mut each) {
         assert_eq!(next(watcher).await, Ok(id));
     }

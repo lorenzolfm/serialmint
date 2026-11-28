@@ -1,3 +1,4 @@
+use crate::Run as _;
 use diesel_async::SimpleAsyncConnection as _;
 use futures_core::Stream as _;
 
@@ -20,6 +21,25 @@ impl Channel {
 }
 
 pub use crate::lock::Error;
+
+#[diesel::expression::functions::declare_sql_function]
+extern "SQL" {
+    fn pg_notify(
+        channel: diesel::sql_types::Text,
+        payload: diesel::sql_types::Text,
+    ) -> crate::lock::sql::Void;
+}
+
+pub const PAYLOAD_SIZE_MAX: usize = 7999;
+
+pub async fn notify(
+    connection: &mut crate::WriteConnection<'_>,
+    channel: Channel,
+    payload: &str,
+) -> Result<(), crate::Error> {
+    assert!(payload.len() <= PAYLOAD_SIZE_MAX, "a payload of {} bytes", payload.len());
+    diesel::select(pg_notify(channel.name(), payload)).execute_one(connection).await
+}
 
 pub(crate) async fn listen(
     config: &tokio_postgres::Config,

@@ -460,7 +460,6 @@ async fn a_stored_row_that_breaks_each_rule_is_an_error_on_read() {
 
 const THIRD_ROW_BROKEN: &str = r"
     ALTER DOMAIN positive_integer DROP CONSTRAINT positive_integer_positive;
-    ALTER TABLE samples DISABLE TRIGGER samples_archive_once;
     INSERT INTO samples (
       public_id, created_at, non_empty_text, non_empty_bytea, positive_smallint, positive_integer,
       positive_bigint, non_negative_smallint, non_negative_integer, non_negative_bigint, tautology,

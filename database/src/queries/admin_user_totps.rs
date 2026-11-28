@@ -245,7 +245,8 @@ pub async fn advance(
         crate::schema::admin_user_totps::table
             .find(id)
             .filter(crate::schema::admin_user_totps::removed_at.is_null())
-            .filter(crate::schema::admin_user_totps::last_step.lt(step)),
+            .filter(crate::schema::admin_user_totps::last_step.lt(step))
+            .filter(crate::schema::admin_user_totps::last_step_at.lt(now)),
     )
     .set((
         crate::schema::admin_user_totps::last_step.eq(step),

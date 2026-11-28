@@ -328,12 +328,8 @@ async fn the_logs_are_truncated_only_while_they_hold_none() {
 }
 
 #[tokio::test]
-async fn a_session_with_a_log_is_never_deleted_even_without_its_own_rule() {
+async fn a_session_with_a_log_is_never_deleted() {
     let (_test_database, client) = setup(&[&log()]).await.unwrap();
-    client
-        .batch_execute("ALTER TABLE admin_sessions DISABLE TRIGGER admin_sessions_kept")
-        .await
-        .unwrap();
 
     let ran = client.batch_execute("DELETE FROM admin_sessions").await;
 
@@ -350,12 +346,8 @@ async fn a_session_with_a_log_is_never_deleted_even_without_its_own_rule() {
 }
 
 #[tokio::test]
-async fn a_session_with_no_log_is_deleted_without_its_own_rule() {
+async fn a_session_with_no_log_is_deleted() {
     let (_test_database, client) = setup(&[&log_with("admin_session_id", "NULL")]).await.unwrap();
-    client
-        .batch_execute("ALTER TABLE admin_sessions DISABLE TRIGGER admin_sessions_kept")
-        .await
-        .unwrap();
 
     client.batch_execute("DELETE FROM admin_sessions").await.unwrap();
 

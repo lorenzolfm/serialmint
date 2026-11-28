@@ -810,10 +810,8 @@ mod tests {
         .unwrap();
         let created = create(&served, &taken()).await.body;
         let public_id = created["public_id"].as_str().unwrap();
-        let flip = "ALTER TABLE samples DISABLE TRIGGER samples_archive_once;
-                    UPDATE samples
-                      SET secret = set_byte(secret::bytea, 20, get_byte(secret::bytea, 20) # 1);
-                    ALTER TABLE samples ENABLE TRIGGER samples_archive_once;";
+        let flip = "UPDATE samples
+                      SET secret = set_byte(secret::bytea, 20, get_byte(secret::bytea, 20) # 1)";
         served.look().await.unwrap().batch_execute(flip).await.unwrap();
 
         let got = get(&served, &format!("/samples/{public_id}")).await;

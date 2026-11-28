@@ -241,6 +241,9 @@ async fn a_grant_is_live_for_its_admin_and_method_until_it_expires_or_is_revoked
     assert_eq!(live(&setup, first.id, LIST).await.unwrap(), None);
     assert_eq!(live(&setup, granter.id, LIST).await.unwrap(), None);
     assert_eq!(live(&setup, other.id, REVOKE).await.unwrap(), None);
+    setup.pass(-time::Duration::microseconds(1));
+    assert_eq!(live(&setup, other.id, LIST).await.unwrap(), None);
+    setup.pass(time::Duration::microseconds(1));
     setup.pass(time::Duration::minutes(10) - time::Duration::microseconds(1));
     assert_eq!(live(&setup, other.id, LIST).await.unwrap(), Some(expiring));
     setup.pass(time::Duration::microseconds(1));
@@ -253,6 +256,43 @@ async fn a_grant_is_live_for_its_admin_and_method_until_it_expires_or_is_revoked
     assert_eq!(live(&setup, other.id, LIST).await.unwrap(), None);
     let twice = revoke(&setup, lasting, first.id).await.unwrap_err();
     assert!(matches!(twice, database::Error::RowCount { .. }), "{twice:?}");
+}
+
+async fn granted(
+    setup: &Setup,
+    of: database::types::AdminUserId,
+    method: database::queries::admin_user_permissions::PermissionMethod,
+) -> Result<Option<database::types::AdminPermissionId>, database::Error> {
+    let found = setup.database.read(async move |connection| {
+        database::queries::admin_user_permissions::granted(connection, of, method).await
+    });
+    found.await
+}
+
+#[tokio::test]
+async fn a_grant_is_granted_before_it_is_live_until_it_expires_or_is_revoked() {
+    let setup = setup().await.unwrap();
+    let (first, granter) = granting(&setup).await.unwrap();
+    let other = admin(&setup, "third@example.com").await.unwrap();
+    let soon = setup.now() + time::Duration::minutes(10);
+
+    let expiring = grant(&setup, other.id, LIST, first.id, Some(soon)).await.unwrap();
+
+    assert_eq!(granted(&setup, other.id, LIST).await.unwrap(), Some(expiring));
+    assert_eq!(granted(&setup, first.id, LIST).await.unwrap(), None);
+    assert_eq!(granted(&setup, granter.id, LIST).await.unwrap(), None);
+    assert_eq!(granted(&setup, other.id, REVOKE).await.unwrap(), None);
+    setup.pass(-time::Duration::microseconds(1));
+    assert_eq!(live(&setup, other.id, LIST).await.unwrap(), None);
+    assert_eq!(granted(&setup, other.id, LIST).await.unwrap(), Some(expiring));
+    setup.pass(time::Duration::minutes(10));
+    assert_eq!(granted(&setup, other.id, LIST).await.unwrap(), Some(expiring));
+    setup.pass(time::Duration::microseconds(1));
+    assert_eq!(granted(&setup, other.id, LIST).await.unwrap(), None);
+    let lasting = grant(&setup, other.id, LIST, first.id, None).await.unwrap();
+    assert_eq!(granted(&setup, other.id, LIST).await.unwrap(), Some(lasting));
+    revoke(&setup, lasting, first.id).await.unwrap();
+    assert_eq!(granted(&setup, other.id, LIST).await.unwrap(), None);
 }
 
 #[tokio::test]

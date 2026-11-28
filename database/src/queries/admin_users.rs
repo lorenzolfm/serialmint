@@ -221,7 +221,10 @@ pub async fn deactivate(
     crate::queries::admin_sessions::end_of(connection, id, end).await?;
     crate::queries::admin_passkey_challenges::delete_of(connection, id).await?;
     let now = connection.now();
-    diesel::update(crate::schema::admin_users::table.find(id))
+    let active = crate::schema::admin_users::table
+        .find(id)
+        .filter(crate::schema::admin_users::deactivated_at.is_null());
+    diesel::update(active)
         .set(crate::schema::admin_users::deactivated_at.eq(now))
         .execute_one(connection)
         .await

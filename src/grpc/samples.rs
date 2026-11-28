@@ -881,7 +881,10 @@ mod tests {
         let first = next_message(watching).await.unwrap();
         assert_eq!(first, Some(crate::proto::WatchSampleResponse { archived_at: None }));
 
-        let delete = "DELETE FROM samples WHERE public_id = $1::text::uuid";
+        let delete = "WITH deleted AS (
+                        DELETE FROM samples WHERE public_id = $1::text::uuid RETURNING public_id
+                      )
+                      SELECT pg_notify('watch', 'sample ' || public_id) FROM deleted";
         let look = served.look().await.unwrap();
         let deleted = tokio::time::Instant::now();
         assert_eq!(look.execute(delete, &[&created.public_id]).await.unwrap(), 1);

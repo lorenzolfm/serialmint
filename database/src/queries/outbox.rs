@@ -509,7 +509,9 @@ pub async fn send(
         crate::schema::outbox::pause_max_ms.eq(pause_max),
         crate::schema::outbox::revivals.eq(never_revived),
     ));
-    insert.returning(crate::schema::outbox::id).get_one(connection).await
+    let id = insert.returning(crate::schema::outbox::id).get_one(connection).await?;
+    crate::listen::notify(connection, crate::listen::Channel::Outbox, "").await?;
+    Ok(id)
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -870,6 +872,7 @@ pub async fn revive(
         crate::schema::outbox::expires_at.is_null().or(crate::schema::outbox::expires_at.gt(now)),
     );
     if diesel::update(living).set(revived(now)).execute_at_most_one(connection).await? {
+        crate::listen::notify(connection, crate::listen::Channel::Outbox, "").await?;
         return Ok(Revival::Revived);
     }
     let past = dead()
@@ -908,6 +911,9 @@ pub async fn revive_all(
         .get_at_most(connection, REVIVED_MAX.get())
         .await?;
     ids.sort_unstable();
+    if !ids.is_empty() {
+        crate::listen::notify(connection, crate::listen::Channel::Outbox, "").await?;
+    }
     Ok(ids)
 }
 

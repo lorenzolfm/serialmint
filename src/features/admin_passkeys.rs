@@ -1451,8 +1451,8 @@ pub(crate) mod tests {
         assert_eq!(unrecorded, before);
         assert_eq!(wrongs, [refused(crate::features::admin_step_up::Refused::WrongPasskey); 6]);
         assert_eq!(last_attempt(&setup).await, "remove_passkey passkey wrong_passkey");
-        let select = "SELECT admin_users_locked_until(id) IS NULL FROM admin_users";
-        assert!(setup.client.query_one(select, &[]).await.unwrap().get::<_, bool>(0));
+        let (_, locked_until, _) = setup.row().await;
+        assert_eq!(locked_until, None);
         let proof = by_passkey(&setup, &token, &mut laptop).await;
         let laptop_id = webauthn::CredentialId::from_bytes(laptop.credential_id()).unwrap();
         let removed = removed_by(&setup, &token, proof, &laptop_id).await;

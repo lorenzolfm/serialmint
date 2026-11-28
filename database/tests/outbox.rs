@@ -1174,12 +1174,17 @@ async fn a_revive_of_an_address_takes_its_dead_alone_in_order_a_thousand_at_most
     let ids = setup.client.query("SELECT id FROM outbox ORDER BY id", &[]).await.unwrap();
     let ids: Vec<i64> = ids.iter().map(|row| row.get(0)).collect();
     let of_address: Vec<i64> = [&ids[..1], &ids[2..]].concat();
+    let mut listener = listening(&setup).await.unwrap();
 
     let revived = setup.revive_all(ADDRESS).await.unwrap();
     assert_eq!(revived.iter().map(|id| **id).collect::<Vec<_>>(), of_address[..1000]);
+    assert!(notified_soon(&mut listener).await.unwrap());
     let revived = setup.revive_all(ADDRESS).await.unwrap();
     assert_eq!(revived.iter().map(|id| **id).collect::<Vec<_>>(), of_address[1000..]);
+    assert!(notified_soon(&mut listener).await.unwrap());
+    listener.drain().unwrap();
     assert_eq!(setup.revive_all(ADDRESS).await.unwrap(), []);
+    assert!(!notified_soon(&mut listener).await.unwrap());
 
     let counts = setup.count(&[ADDRESS, OTHER]).await.unwrap();
     let state = (counts.waiting, counts.dead, counts.unhandled, counts.expired);
@@ -1498,6 +1503,9 @@ fn a_cut_error_is_one_that_the_domain_takes_and_is_the_text_where_it_takes_that(
 
 const SERIAL_UP: &str =
     include_str!("../../migrations/2026-11-12-150000-0000_outbox_incremental_id/up.sql");
+const RULES_DOWN: &str =
+    include_str!("../../migrations/2026-11-27-120000-0000_rules_in_rust/down.sql");
+
 const SERIAL_DOWN: &str =
     include_str!("../../migrations/2026-11-12-150000-0000_outbox_incremental_id/down.sql");
 
@@ -1520,6 +1528,7 @@ const ROWS_BUT_THE_ID: &str = "SELECT (to_jsonb(outbox) - 'id')::text FROM outbo
 #[tokio::test]
 async fn the_migration_numbers_the_messages_already_sent_in_the_order_that_they_were_sent() {
     let setup = Setup::new().await.unwrap();
+    setup.client.batch_execute(RULES_DOWN).await.unwrap();
     setup.client.batch_execute(POLICY_DOWN).await.unwrap();
     setup.client.batch_execute(EXPIRY_DOWN).await.unwrap();
     setup.client.batch_execute(NAMES_DOWN).await.unwrap();
@@ -1589,6 +1598,7 @@ async fn the_expiry_s_down_deletes_the_expired_and_keeps_the_rest_and_its_up_exp
     let rows = |rows: Vec<tokio_postgres::Row>| -> Vec<serde_json::Value> {
         rows.iter().map(|row| serde_json::from_str(row.get(0)).unwrap()).collect()
     };
+    setup.client.batch_execute(RULES_DOWN).await.unwrap();
     setup.client.batch_execute(POLICY_DOWN).await.unwrap();
     let before = rows(setup.client.query(all_but_the_expiry, &[&*stale]).await.unwrap());
 
@@ -1642,6 +1652,7 @@ async fn the_policy_s_down_deletes_what_the_release_before_cannot_hold_and_its_u
     let before = rows(setup.client.query(all_but_the_policy, &[&*revived]).await.unwrap());
     assert_eq!(before.len(), 3);
 
+    setup.client.batch_execute(RULES_DOWN).await.unwrap();
     setup.client.batch_execute(POLICY_DOWN).await.unwrap();
     let kept = "SELECT to_jsonb(outbox)::text FROM outbox ORDER BY id";
     assert_eq!(rows(setup.client.query(kept, &[]).await.unwrap()), before);

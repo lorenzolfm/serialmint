@@ -188,12 +188,15 @@ pub async fn grant_at_creation(
         .await
 }
 
-pub async fn live(
-    connection: &mut crate::ReadConnection<'_>,
+fn unrevoked(
     admin_user_id: crate::types::AdminUserId,
     method: PermissionMethod,
-) -> Result<Option<crate::types::AdminPermissionId>, crate::Error> {
-    let now = connection.now();
+    now: crate::TransactionAt,
+) -> crate::schema::admin_user_permissions::BoxedQuery<
+    'static,
+    diesel::pg::Pg,
+    diesel::sql_types::BigInt,
+> {
     let unexpired = crate::schema::admin_user_permissions::expires_at
         .is_null()
         .or(crate::schema::admin_user_permissions::expires_at.gt(now));
@@ -203,8 +206,28 @@ pub async fn live(
         .filter(crate::schema::admin_user_permissions::revoked_at.is_null())
         .filter(unexpired)
         .select(crate::schema::admin_user_permissions::id)
+        .into_boxed()
+}
+
+pub async fn live(
+    connection: &mut crate::ReadConnection<'_>,
+    admin_user_id: crate::types::AdminUserId,
+    method: PermissionMethod,
+) -> Result<Option<crate::types::AdminPermissionId>, crate::Error> {
+    let now = connection.now();
+    unrevoked(admin_user_id, method, now)
+        .filter(crate::schema::admin_user_permissions::granted_at.le(now))
         .load_at_most_one(connection)
         .await
+}
+
+pub async fn granted(
+    connection: &mut crate::ReadConnection<'_>,
+    admin_user_id: crate::types::AdminUserId,
+    method: PermissionMethod,
+) -> Result<Option<crate::types::AdminPermissionId>, crate::Error> {
+    let now = connection.now();
+    unrevoked(admin_user_id, method, now).load_at_most_one(connection).await
 }
 
 pub async fn revoke(

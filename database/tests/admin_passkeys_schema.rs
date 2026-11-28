@@ -146,7 +146,7 @@ async fn passkeys(client: &tokio_postgres::Client) -> Result<Vec<String>, tokio_
 }
 
 #[tokio::test]
-async fn a_passkey_is_added_live_by_a_fresh_sign_in_of_its_active_admin() {
+async fn a_passkey_is_added_by_one_attempt_with_a_name_and_a_credential_of_its_own() {
     let (_test_database, client) = setup(&[]).await.unwrap();
 
     let refusals = vec![
@@ -155,38 +155,6 @@ async fn a_passkey_is_added_live_by_a_fresh_sign_in_of_its_active_admin() {
             insert(1, "Laptop", &credential(1), "1 minute").replace(LAST_ATTEMPT, "0"),
             tokio_postgres::error::SqlState::FOREIGN_KEY_VIOLATION,
             "admin_user_passkeys_added_by_attempt_id_fkey",
-        ),
-        check(
-            "with an attempt that failed",
-            format!(
-                "{};
-                 {}",
-                attempt(1, "add_passkey", "1 minute").replace("'succeeded'", "'wrong_password'"),
-                insert(1, "Laptop", &credential(1), "1 minute")
-            ),
-            "admin_user_passkeys_added_by_its_attempt",
-        ),
-        check(
-            "with another admin's attempt",
-            format!(
-                "{};
-                 {}",
-                attempt(2, "add_passkey", "1 minute"),
-                insert(1, "Laptop", &credential(1), "1 minute")
-            ),
-            "admin_user_passkeys_added_by_its_attempt",
-        ),
-        check(
-            "added removed",
-            format!(
-                "{};
-                 INSERT INTO admin_user_passkeys (
-                   admin_user_id, name, counter, added_at, removed_at
-                 ) VALUES (1, 'Laptop', 0, {at}, {at})",
-                attempt(1, "add_passkey", "1 minute"),
-                at = at("1 minute")
-            ),
-            "admin_user_passkeys_added_live",
         ),
         check(
             "live with no credential",
@@ -213,11 +181,6 @@ async fn a_passkey_is_added_live_by_a_fresh_sign_in_of_its_active_admin() {
             ),
             "admin_user_passkeys_removed_without_its_public_key",
         ),
-        check(
-            "an attempt that says it added one, with none added",
-            attempt(1, "add_passkey", "1 minute"),
-            "admin_user_auth_attempts_succeeded_with_its_change",
-        ),
     ];
     let wrong = wrong_of(&client, refusals).await;
 
@@ -234,21 +197,6 @@ async fn a_passkey_is_added_live_by_a_fresh_sign_in_of_its_active_admin() {
             "a credential another passkey holds",
             add(1, "Phone", 1, "3 minutes"),
             "admin_user_passkeys_credential_id_unique",
-        ),
-        check(
-            "to a deactivated admin",
-            insert(2, "Laptop", &credential(3), "3 minutes"),
-            "admin_user_passkeys_of_an_active_admin",
-        ),
-        check(
-            "with an attempt of another kind",
-            format!(
-                "{};
-                 {}",
-                remove(1, "Laptop", "3 minutes"),
-                insert(1, "Phone", &credential(2), "3 minutes")
-            ),
-            "admin_user_passkeys_added_by_its_attempt",
         ),
         unique(
             "two by one attempt",
@@ -268,7 +216,7 @@ async fn a_passkey_is_added_live_by_a_fresh_sign_in_of_its_active_admin() {
 }
 
 #[tokio::test]
-async fn a_passkey_changes_only_as_it_is_removed_once_by_its_attempt_and_keeps_its_row() {
+async fn a_passkey_is_removed_by_one_attempt_or_on_a_host_without_its_credential() {
     let laptop = add(1, "Laptop", 1, "1 minute");
     let phone = add(1, "Phone", 2, "90 seconds");
     let (_test_database, client) = setup(&[&laptop, &phone]).await.unwrap();
@@ -276,36 +224,10 @@ async fn a_passkey_changes_only_as_it_is_removed_once_by_its_attempt_and_keeps_i
     let of_it = "WHERE name = 'Laptop'";
 
     let refusals = vec![
-        check("renamed", format!("{changed} name = 'Phone' {of_it}"), "admin_user_passkeys_fixed"),
-        check(
-            "moved to another admin",
-            format!("{changed} admin_user_id = 2 {of_it}"),
-            "admin_user_passkeys_fixed",
-        ),
-        check(
-            "its counter kept as it was used",
-            format!("{changed} counter = 0 {of_it}"),
-            "admin_user_passkeys_counter_grows",
-        ),
-        check(
-            "its credential swapped",
-            format!("{changed} credential_id = {} {of_it}", credential(2)),
-            "admin_user_passkeys_changed_only_by_removal",
-        ),
-        check(
-            "its time changed",
-            format!("{changed} added_at = added_at - INTERVAL '1 second' {of_it}"),
-            "admin_user_passkeys_fixed",
-        ),
         check(
             "removed with no attempt",
             update(1, "Laptop", "2 minutes").replace(LAST_ATTEMPT, "NULL"),
             "admin_user_passkeys_removed_by_an_attempt_or_on_a_host",
-        ),
-        check(
-            "removed by the attempt that added it",
-            update(1, "Laptop", "2 minutes"),
-            "admin_user_passkeys_removed_by_its_attempt",
         ),
         unique(
             "two removed by one attempt",
@@ -346,44 +268,11 @@ async fn a_passkey_changes_only_as_it_is_removed_once_by_its_attempt_and_keeps_i
             remove(1, "Laptop", "30 seconds"),
             "admin_user_passkeys_removed_after_added",
         ),
-        check(
-            "an attempt that says it removed one, with none removed",
-            attempt(1, "remove_passkey", "2 minutes"),
-            "admin_user_auth_attempts_succeeded_with_its_change",
-        ),
-        check(
-            "deleted",
-            format!("DELETE FROM admin_user_passkeys {of_it}"),
-            "admin_user_passkeys_kept",
-        ),
     ];
     let wrong = wrong_of(&client, refusals).await;
 
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     client.batch_execute(&remove(1, "Laptop", "2 minutes")).await.unwrap();
-    let removed = vec![
-        check(
-            "a removed passkey restored",
-            format!(
-                "{changed} credential_id = {}, public_key = decode('a5', 'hex'), removed_at = NULL \
-                 {of_it}",
-                credential(1)
-            ),
-            "admin_user_passkeys_removed_fixed",
-        ),
-        check(
-            "a removed passkey removed again",
-            remove(1, "Laptop", "3 minutes").replace("AND removed_at IS NULL", ""),
-            "admin_user_passkeys_removed_fixed",
-        ),
-        check(
-            "a removed passkey deleted",
-            format!("DELETE FROM admin_user_passkeys {of_it}"),
-            "admin_user_passkeys_kept",
-        ),
-    ];
-    let wrong = wrong_of(&client, removed).await;
-    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     client.batch_execute(&add(1, "Laptop", 1, "4 minutes")).await.unwrap();
     assert_eq!(
         passkeys(&client).await.unwrap(),
@@ -392,81 +281,30 @@ async fn a_passkey_changes_only_as_it_is_removed_once_by_its_attempt_and_keeps_i
 }
 
 #[tokio::test]
-async fn a_deactivated_admin_s_passkeys_change_no_more_and_go_with_the_admin() {
-    let laptop = add(1, "Laptop", 1, "1 minute");
-    let (_test_database, client) = setup(&[&laptop, &deactivate(1, "2 minutes")]).await.unwrap();
-
-    let refusals = vec![check(
-        "a deactivated admin's passkey removed",
-        update(1, "Laptop", "3 minutes"),
-        "admin_users_deactivated_fixed",
-    )];
-    let wrong = wrong_of(&client, refusals).await;
-
-    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
-    let kept = "SELECT count(*) FROM admin_user_passkeys";
-    assert_eq!(client.query_one(kept, &[]).await.unwrap().get::<_, i64>(0), 1);
-}
-
-#[tokio::test]
-async fn a_challenge_is_of_an_admin_active_while_it_is_pending_and_is_only_ever_deleted() {
+async fn a_challenge_is_of_32_bytes_and_one_is_pending_per_admin_and_ceremony() {
     let (_test_database, client) = setup(&[&deactivate(2, "1 minute")]).await.unwrap();
 
-    let refusals = vec![
-        check(
-            "of a deactivated admin",
-            begin(2, 1, "add_passkey", "2 minutes"),
-            "admin_passkey_challenges_of_an_active_admin",
+    let refusals = vec![check(
+        "a byte short",
+        begin(1, 1, "add_passkey", "2 minutes").replace(
+            &format!("{})", webauthn::CHALLENGE_BYTES),
+            &format!("{})", webauthn::CHALLENGE_BYTES - 1),
         ),
-        check(
-            "a byte short",
-            begin(1, 1, "add_passkey", "2 minutes").replace(
-                &format!("{})", webauthn::CHALLENGE_BYTES),
-                &format!("{})", webauthn::CHALLENGE_BYTES - 1),
-            ),
-            "webauthn_challenge_of_32_bytes",
-        ),
-    ];
+        "webauthn_challenge_of_32_bytes",
+    )];
     let wrong = wrong_of(&client, refusals).await;
 
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     client.batch_execute(&begin(1, 1, "add_passkey", "2 minutes")).await.unwrap();
     client.batch_execute(&begin(1, 2, "step_up", "2 minutes")).await.unwrap();
-    let pending = vec![
-        unique(
-            "a second pending one of the admin's ceremony",
-            begin(1, 3, "add_passkey", "3 minutes"),
-            "admin_passkey_challenges_one_pending_per_admin_and_ceremony",
-        ),
-        check(
-            "its admin deactivated",
-            deactivate(1, "3 minutes"),
-            "admin_users_deactivated_without_a_challenge",
-        ),
-    ];
+    let pending = vec![unique(
+        "a second pending one of the admin's ceremony",
+        begin(1, 3, "add_passkey", "3 minutes"),
+        "admin_passkey_challenges_one_pending_per_admin_and_ceremony",
+    )];
     let wrong = wrong_of(&client, pending).await;
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
-    let changed = "UPDATE admin_passkey_challenges SET";
     let of_it = "WHERE ceremony = 'add_passkey'";
-    let updates = vec![
-        check(
-            "for another ceremony",
-            format!("{changed} ceremony = 'step_up' {of_it}"),
-            "admin_passkey_challenges_fixed",
-        ),
-        check(
-            "to another admin",
-            format!("{changed} admin_user_id = 2 {of_it}"),
-            "admin_passkey_challenges_fixed",
-        ),
-        check(
-            "made younger",
-            format!("{changed} created_at = created_at + INTERVAL '1 minute' {of_it}"),
-            "admin_passkey_challenges_fixed",
-        ),
-    ];
-    let wrong = wrong_of(&client, updates).await;
-    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     client.batch_execute(&format!("DELETE FROM admin_passkey_challenges {of_it}")).await.unwrap();
     let left = "SELECT ceremony::text FROM admin_passkey_challenges";
     assert_eq!(client.query_one(left, &[]).await.unwrap().get::<_, String>(0), "step_up");
@@ -600,47 +438,7 @@ fn tried_naming(
 }
 
 #[tokio::test]
-async fn a_live_passkey_s_counter_grows_as_it_is_used_and_never_falls() {
-    let laptop = add(1, "Laptop", 1, "1 minute");
-    let (_test_database, client) = setup(&[&laptop]).await.unwrap();
-    let changed = "UPDATE admin_user_passkeys SET";
-    let of_it = "WHERE name = 'Laptop'";
-    let counter = |value: u32| format!("{changed} counter = {value} {of_it}");
-    client.batch_execute(&counter(5)).await.unwrap();
-
-    let refusals = vec![
-        check("kept as it was", counter(5), "admin_user_passkeys_counter_grows"),
-        check("fallen", counter(4), "admin_user_passkeys_counter_grows"),
-        check(
-            "grown with its key",
-            format!("{changed} counter = 6, public_key = decode('a5', 'hex') {of_it}"),
-            "admin_user_passkeys_changed_only_by_removal",
-        ),
-        check(
-            "grown with its name",
-            format!("{changed} counter = 6, name = 'Phone' {of_it}"),
-            "admin_user_passkeys_fixed",
-        ),
-    ];
-    let wrong = wrong_of(&client, refusals).await;
-
-    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
-    client.batch_execute(&counter(u32::MAX)).await.unwrap();
-    client.batch_execute(&remove(1, "Laptop", "2 minutes")).await.unwrap();
-    let removed = vec![check(
-        "a removed one's counter moved",
-        format!("{changed} counter = counter {of_it}"),
-        "admin_user_passkeys_removed_fixed",
-    )];
-    let wrong = wrong_of(&client, removed).await;
-    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
-    let select = "SELECT counter FROM admin_user_passkeys";
-    let counter: i64 = client.query_one(select, &[]).await.unwrap().get(0);
-    assert_eq!(counter, i64::from(u32::MAX));
-}
-
-#[tokio::test]
-async fn a_passkey_removed_on_a_host_takes_no_attempt_and_ends_its_admin_s_session_with_it() {
+async fn a_passkey_removed_on_a_host_takes_no_attempt() {
     let states = [signed_in(1, "30 seconds"), add(1, "Laptop", 1, "1 minute")];
     let phone = add(1, "Phone", 2, "90 seconds");
     let (_test_database, client) = setup(&[&states[0], &states[1], &phone]).await.unwrap();
@@ -669,34 +467,9 @@ async fn a_passkey_removed_on_a_host_takes_no_attempt_and_ends_its_admin_s_sessi
             "admin_user_passkeys_removed_by_an_attempt_or_on_a_host",
         ),
         check(
-            "a host named while live",
-            format!("{changed} removed_on_host = '{HOST}' WHERE name = 'Laptop'"),
-            "admin_user_passkeys_changed_only_by_removal",
-        ),
-        check(
             "on a host that is not one",
             removed_on_host(1, "Not A Host", "2 minutes"),
             "hostname_of_a_host",
-        ),
-        check(
-            "the session ended by a removal that wasn't",
-            session_ended(1, "passkeys_removed", "2 minutes"),
-            "admin_sessions_ended_by_its_passkeys_removal",
-        ),
-        check(
-            "removed on a host with its admin's session live",
-            removed_on_host(1, HOST, "2 minutes"),
-            "admin_user_passkeys_removed_on_a_host_without_a_session",
-        ),
-        check(
-            "one of two removed on a host",
-            format!(
-                "{} AND name = 'Laptop';
-                 {}",
-                removed_on_host(1, HOST, "2 minutes"),
-                session_ended(1, "passkeys_removed", "2 minutes")
-            ),
-            "admin_user_passkeys_removed_on_a_host_all_at_once",
         ),
     ];
     let wrong = wrong_of(&client, refusals).await;
@@ -790,7 +563,7 @@ async fn a_passkey_attempt_alone_holds_its_challenge_and_holds_it_once() {
 }
 
 #[tokio::test]
-async fn a_passkey_attempt_is_never_locked_out_counts_for_no_lockout_and_needs_a_live_one() {
+async fn a_passkey_attempt_is_never_locked_out_and_names_a_passkey_of_its_admin() {
     let (_test_database, client) = setup(&[]).await.unwrap();
 
     let refusals = vec![
@@ -856,21 +629,6 @@ async fn a_passkey_attempt_is_never_locked_out_counts_for_no_lockout_and_needs_a
     let laptop = live_passkey_of(1);
     let with_a_passkey = vec![
         check(
-            "the password alone signs in",
-            tried(1, "sign_in", "password", "succeeded", "3 minutes"),
-            "admin_user_auth_attempts_password_alone_without_a_passkey",
-        ),
-        check(
-            "the password alone steps up",
-            tried(1, "grant_permission", "password", "succeeded", "3 minutes"),
-            "admin_user_auth_attempts_password_alone_without_a_passkey",
-        ),
-        check(
-            "a password change missing a second factor",
-            tried(1, "change_password", "password", "missing_second_factor", "3 minutes"),
-            "admin_user_auth_attempts_second_factor_when_one_is_on",
-        ),
-        check(
             "a password attempt naming a passkey",
             tried_naming(1, "sign_in", "password", "wrong_password", &laptop, "3 minutes"),
             "admin_user_auth_attempts_passkey_id_of_a_checked_passkey",
@@ -898,50 +656,4 @@ async fn a_passkey_attempt_is_never_locked_out_counts_for_no_lockout_and_needs_a
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     let found_wrong = tried_naming(1, "sign_in", "passkey", "wrong_passkey", &laptop, "3 minutes");
     client.batch_execute(&found_wrong).await.unwrap();
-    let phone = format!(
-        "{};
-         {}",
-        add(1, "Phone", 2, "3 minutes"),
-        remove(1, "Phone", "3 minutes")
-    );
-    client.batch_execute(&phone).await.unwrap();
-    let removed = "(SELECT id FROM admin_user_passkeys WHERE name = 'Phone')";
-    let named_removed = vec![check(
-        "naming a removed passkey",
-        tried_naming(1, "sign_in", "passkey", "wrong_passkey", removed, "3 minutes"),
-        "admin_user_auth_attempts_passkey_of_a_live_one",
-    )];
-    let wrong = wrong_of(&client, named_removed).await;
-    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
-    let missing = tried(1, "sign_in", "password", "missing_second_factor", "3 minutes");
-    client.batch_execute(&missing).await.unwrap();
-    for _ in 0..4 {
-        let wrong = tried(1, "sign_in", "password", "wrong_password", "4 minutes");
-        client.batch_execute(&wrong).await.unwrap();
-    }
-    for _ in 0..3 {
-        let wrong = tried(1, "sign_in", "passkey", "wrong_passkey", "4 minutes");
-        client.batch_execute(&wrong).await.unwrap();
-    }
-    let locked = format!("SELECT admin_users_locked_until(1) = {}", at("5 minutes"));
-    assert!(client.query_one(&locked, &[]).await.unwrap().get::<_, bool>(0));
-    let signed_in_by_passkey = format!(
-        "BEGIN;
-         {};
-         INSERT INTO admin_sessions (
-           admin_user_id, token_sha256, created_at, last_seen_at, sign_in_attempt_id
-         ) VALUES (1, decode(repeat('03', 32), 'hex'), {at}, {at}, {LAST_ATTEMPT});
-         COMMIT",
-        tried(1, "sign_in", "passkey", "succeeded", "4 minutes"),
-        at = at("4 minutes")
-    );
-    client.batch_execute(&signed_in_by_passkey).await.unwrap();
-    assert!(client.query_one(&locked, &[]).await.unwrap().get::<_, bool>(0));
-    let still_locked = vec![check(
-        "a wrong password after a passkey sign-in, not locked out",
-        tried(1, "sign_in", "password", "wrong_password", "4 minutes"),
-        "admin_user_auth_attempts_locked_out_when_the_admin_is",
-    )];
-    let wrong = wrong_of(&client, still_locked).await;
-    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }

@@ -16,6 +16,9 @@ const ADMINS: &str = "
     SELECT id, '/scaffold.admin.v1.AdminService/GrantPermission', created_at
     FROM admin_users WHERE id = 1";
 
+const RULES_DOWN: &str =
+    include_str!("../../migrations/2026-11-27-120000-0000_rules_in_rust/down.sql");
+
 const DOWN: &str = include_str!("../../migrations/2026-11-17-130000-0000_crons/down.sql");
 
 const UP: &str = include_str!("../../migrations/2026-11-17-130000-0000_crons/up.sql");
@@ -119,84 +122,11 @@ async fn rows(client: &tokio_postgres::Client) -> Result<Vec<String>, tokio_post
 }
 
 #[tokio::test]
-async fn a_cron_is_switched_on_first_by_an_active_admin_who_holds_the_grant_at_its_time() {
-    let (_test_database, client) = setup().await.unwrap();
-
-    let refusals = vec![
-        check(
-            "made off, which a cron with no row already is",
-            format!(
-                "INSERT INTO crons (key, enabled, changed_at, changed_by_admin_user_id)
-                 VALUES ('a-cron', FALSE, {}, 3)",
-                at("7 minutes")
-            ),
-            "crons_made_on",
-        ),
-        check(
-            "switched by an admin with no grant of it",
-            switched("a-cron", 1, "7 minutes"),
-            "crons_changed_by_a_holder",
-        ),
-        check(
-            "switched before the grant",
-            switched("a-cron", 2, "30 seconds"),
-            "crons_changed_by_a_holder",
-        ),
-        check(
-            "switched once the grant was revoked",
-            switched("a-cron", 2, "5 minutes"),
-            "crons_changed_by_a_holder",
-        ),
-        check(
-            "switched once the grant expired",
-            switched("a-cron", 3, "10 minutes"),
-            "crons_changed_by_a_holder",
-        ),
-        check(
-            "switched by a deactivated admin",
-            format!(
-                "UPDATE admin_users SET deactivated_at = {} WHERE id = 3;
-                 {}",
-                at("7 minutes"),
-                switched("a-cron", 3, "8 minutes")
-            ),
-            "crons_changed_by_a_holder",
-        ),
-        check(
-            "switched again by an admin with no grant of it",
-            update("switched", false, 1, "7 minutes"),
-            "crons_changed_by_a_holder",
-        ),
-    ];
-    let wrong = wrong_of(&client, refusals).await;
-
-    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
-    assert_eq!(rows(&client).await.unwrap(), ["switched on 3"]);
-    client.batch_execute(&switched("by-a-holder", 2, "4 minutes")).await.unwrap();
-    client.batch_execute(&switched("by-another-holder", 3, "9 minutes")).await.unwrap();
-    client.batch_execute(&update("switched", false, 3, "7 minutes")).await.unwrap();
-    assert_eq!(
-        rows(&client).await.unwrap(),
-        ["by-a-holder on 2", "by-another-holder on 3", "switched off 3"]
-    );
-}
-
-#[tokio::test]
-async fn a_cron_changes_only_as_it_is_switched_the_other_way_and_keeps_its_row() {
+async fn a_cron_keeps_its_row() {
     let (_test_database, client) = setup().await.unwrap();
     let of_it = "WHERE key = 'switched'";
 
     let refusals = vec![
-        check(
-            "its key changed",
-            format!("UPDATE crons SET key = 'another' {of_it}"),
-            "crons_fixed",
-        ),
-        check(
-            "switched to what it is",
-            update("switched", true, 3, "7 minutes"),
-            "crons_switched_the_other_way",
-        ),
         check("deleted", format!("DELETE FROM crons {of_it}"), "crons_kept"),
         check("truncated", "TRUNCATE crons".to_owned(), "crons_kept"),
     ];
@@ -236,6 +166,7 @@ async fn the_migration_is_undone_and_done_again_while_no_admin_switched_a_cron()
         tokio_postgres::connect(test_database.url(), tokio_postgres::NoTls).await.unwrap();
     tokio::spawn(connection);
 
+    client.batch_execute(RULES_DOWN).await.unwrap();
     client.batch_execute(DOWN).await.unwrap();
 
     let table = client.query_one("SELECT to_regclass('crons')::text", &[]).await.unwrap();

@@ -789,6 +789,79 @@ pub(crate) mod tests {
         assert_eq!(used, 2);
     }
 
+    async fn race(
+        setup: &crate::features::admin_sessions::tests::Setup,
+        offered: fn(&totp::Secret, &[String], u64) -> crate::features::admin_totp::Offered,
+    ) -> [bool; 2] {
+        let (secret, codes) = turned_on(setup, &full(setup).await).await;
+        let step = now_step(setup).get();
+        let pods = [
+            crate::features::admin_permissions::tests::pod(setup),
+            crate::features::admin_permissions::tests::pod(setup),
+        ];
+        let barrier = tokio::sync::Barrier::new(2);
+        let on = async |pod: &database::Database| {
+            let (cipher, indexes) = (seal::testing::cipher(), blind_index::testing::indexes());
+            let email = crate::features::admins::Email::try_from(
+                crate::features::admin_sessions::tests::EMAIL.to_owned(),
+            )
+            .unwrap();
+            let new = crate::features::admin_sessions::tests::NEW.to_owned();
+            let hasher = password::Hasher::new(std::num::NonZeroU8::MIN);
+            barrier.wait().await;
+            let signed_in = crate::features::admin_sessions::sign_in(
+                pod,
+                &hasher,
+                &cipher,
+                &indexes,
+                &email,
+                password::Password::try_from(new).unwrap(),
+                offered(&secret, &codes, step),
+                crate::features::admin_sessions::tests::client_address(),
+                crate::features::admin_sessions::tests::FLOOR,
+            );
+            matches!(
+                signed_in.await.unwrap(),
+                crate::features::admin_sessions::SignInOutcome::SignedIn(_)
+            )
+        };
+        let (one, two) = tokio::join!(on(&pods[0]), on(&pods[1]));
+        [one, two]
+    }
+
+    #[tokio::test]
+    async fn two_sign_ins_with_one_code_at_once_on_two_pods_spend_its_step_once() {
+        let setup = crate::features::admin_sessions::tests::setup().await;
+
+        let [one, two] = race(&setup, |secret, _, step| code_at(secret, step + 1)).await;
+
+        assert_ne!(one, two, "one of the two signs in");
+        let spent = "SELECT count(*) FROM admin_user_auth_attempts
+                     WHERE kind = 'sign_in' AND method = 'password_and_totp'
+                       AND outcome = 'succeeded'";
+        let spent: i64 = setup.client.query_one(spent, &[]).await.unwrap().get(0);
+        assert_eq!(spent, 1);
+        assert_eq!(last_attempt(&setup).await, "sign_in password_and_totp wrong_second_factor");
+        assert_eq!(setup.sessions().await.last().map(String::as_str), Some("open"));
+    }
+
+    #[tokio::test]
+    async fn two_sign_ins_with_one_recovery_code_at_once_on_two_pods_use_it_once() {
+        let setup = crate::features::admin_sessions::tests::setup().await;
+
+        let [one, two] = race(&setup, |_, codes, _| recovery(&codes[0])).await;
+
+        assert_ne!(one, two, "one of the two signs in");
+        let used =
+            "SELECT count(*) FROM admin_user_recovery_codes WHERE used_by_attempt_id IS NOT NULL";
+        let used: i64 = setup.client.query_one(used, &[]).await.unwrap().get(0);
+        assert_eq!(used, 1);
+        assert_eq!(
+            last_attempt(&setup).await,
+            "sign_in password_and_recovery_code wrong_second_factor"
+        );
+    }
+
     #[tokio::test]
     async fn ten_recovery_codes_are_shown_once_and_stored_as_tags_alone() {
         let setup = crate::features::admin_sessions::tests::setup().await;

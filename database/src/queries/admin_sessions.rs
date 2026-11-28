@@ -143,7 +143,10 @@ pub async fn touch(
     id: crate::types::AdminSessionId,
 ) -> Result<(), crate::Error> {
     let now = connection.now();
-    diesel::update(crate::schema::admin_sessions::table.find(id))
+    let open = crate::schema::admin_sessions::table
+        .find(id)
+        .filter(crate::schema::admin_sessions::ended_at.is_null());
+    diesel::update(open)
         .set(crate::schema::admin_sessions::last_seen_at.eq(now))
         .execute_one(connection)
         .await

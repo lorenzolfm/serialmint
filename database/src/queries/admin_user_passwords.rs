@@ -173,7 +173,10 @@ pub async fn choose(
     password_hash: &password::Hash,
 ) -> Result<(), crate::Error> {
     let now = connection.now();
-    diesel::update(crate::schema::admin_user_passwords::table.find(admin_user_id))
+    let set_earlier = crate::schema::admin_user_passwords::table
+        .find(admin_user_id)
+        .filter(crate::schema::admin_user_passwords::set_at.lt(now));
+    diesel::update(set_earlier)
         .set((
             crate::schema::admin_user_passwords::source.eq(Source::Chosen),
             crate::schema::admin_user_passwords::password_hash

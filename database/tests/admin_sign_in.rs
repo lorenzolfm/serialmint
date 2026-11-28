@@ -516,9 +516,14 @@ async fn a_chosen_password_stores_its_hash_at_the_transaction_s_time() {
     let admin = setup.admin("admin@example.com").await.unwrap();
     let hasher = password::Hasher::new(std::num::NonZeroU8::MIN);
     let hash = hasher.slot().unwrap().hash(&password::Password::generate().unwrap()).unwrap();
+    let id = admin.id;
+    let at_once = setup.database.write(async |connection| {
+        database::queries::admin_user_passwords::choose(connection, id, &hash).await
+    });
+    let at_once = at_once.await.unwrap_err();
+    assert!(matches!(at_once, database::Error::RowCount { .. }), "{at_once:?}");
     setup.pass(std::time::Duration::from_secs(1));
 
-    let id = admin.id;
     let stored = hash.as_str().to_owned();
     let changed = setup.database.write(async move |connection| {
         let succeeded = database::queries::admin_user_auth_attempts::Attempt::change_password(
@@ -593,6 +598,11 @@ async fn a_deactivation_is_stored_at_the_transaction_s_time_and_the_admin_is_no_
     assert_eq!(reread.deactivated_at, Some(start() + std::time::Duration::from_secs(1)));
     assert!(reread.active().is_none());
     assert!(setup.find_session(1).await.unwrap().is_none());
+    let again = setup.database.write(async move |connection| {
+        database::queries::admin_users::deactivate(connection, id).await
+    });
+    let again = again.await.unwrap_err();
+    assert!(matches!(again, database::Error::RowCount { .. }), "{again:?}");
 }
 
 #[tokio::test]
@@ -626,6 +636,8 @@ async fn a_session_is_found_by_its_token_s_digest_and_seen_at_the_transaction_s_
     end().await.unwrap();
     assert!(setup.find_session(1).await.unwrap().is_none());
     assert!(end().await.is_err());
+    let seen_ended = setup.touch(id).await.unwrap_err();
+    assert!(matches!(seen_ended, database::Error::RowCount { .. }), "{seen_ended:?}");
 }
 
 #[tokio::test]

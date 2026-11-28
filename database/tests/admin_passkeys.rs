@@ -600,6 +600,11 @@ async fn a_live_passkey_is_found_by_its_credential_with_its_admin_and_its_counte
         database::queries::admin_user_passkeys::advance(connection, id, counter).await
     });
     assert!(kept.await.is_err(), "a counter that didn't grow");
+    let fallen = setup.database.write(async move |connection| {
+        let counter = std::num::NonZeroU32::new(2).unwrap();
+        database::queries::admin_user_passkeys::advance(connection, id, counter).await
+    });
+    assert!(fallen.await.is_err(), "a counter that fell");
     remove(&setup, first, id).await.unwrap();
     assert_eq!(for_assertion(&setup, &laptop.id).await.unwrap(), None);
     assert!(!any_live(&setup, Some(first)).await.unwrap(), "the removed passkey isn't live");

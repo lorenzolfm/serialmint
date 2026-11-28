@@ -76,6 +76,15 @@ pub trait Watch: Send + Sync + 'static {
     fn is_last(value: &Self::Value) -> bool;
 }
 
+pub async fn changed<W: Watch>(
+    connection: &mut database::WriteConnection<'_>,
+    key: &str,
+) -> Result<(), database::Error> {
+    assert!(W::key(key).is_some(), "{key}: a key of {:?}", W::TOPIC);
+    let payload = format!("{} {key}", W::TOPIC.get());
+    database::listen::notify(connection, database::listen::Channel::Watch, &payload).await
+}
+
 pub const STREAMS_MAX: std::num::NonZeroUsize = std::num::NonZeroUsize::new(1024).unwrap();
 
 pub const IDLE_MAX: std::time::Duration = std::time::Duration::from_mins(10);
