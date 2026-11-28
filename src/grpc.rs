@@ -151,13 +151,15 @@ pub(crate) async fn serve(
     shutdown: impl Future<Output = ()>,
 ) -> Result<(), stop::Error> {
     let routes = crate::grpc::whole::public::routes(Scaffold, samples::Samples::new(state));
-    serve_routes(listener, crate::proto::FILE_DESCRIPTOR_SET, routes, draining, shutdown).await
+    serve_routes(listener, crate::proto::FILE_DESCRIPTOR_SET, routes, None, draining, shutdown)
+        .await
 }
 
 pub(crate) async fn serve_routes(
     listener: tokio::net::TcpListener,
     descriptors: &'static [u8],
     routes: tonic::service::Routes,
+    streams_per_connection_max: Option<std::num::NonZeroU32>,
     draining: stop::Draining,
     shutdown: impl Future<Output = ()>,
 ) -> Result<(), stop::Error> {
@@ -192,6 +194,7 @@ pub(crate) async fn serve_routes(
     let incoming = tonic::transport::server::TcpIncoming::from(listener).with_nodelay(Some(true));
 
     tonic::transport::Server::builder()
+        .max_concurrent_streams(streams_per_connection_max.map(std::num::NonZeroU32::get))
         .layer(telemetry::Requests::grpc(&telemetry::meter(), methods(&reflected)))
         .add_routes(routes)
         .serve_with_incoming_shutdown(incoming, shutdown)

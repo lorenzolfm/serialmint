@@ -116,58 +116,6 @@ pub enum SignInOutcome {
     Refused,
 }
 
-pub const REFUSAL_FLOOR_MAX: std::time::Duration = std::time::Duration::from_secs(5);
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct RefusalFloor(std::time::Duration);
-
-impl RefusalFloor {
-    const fn from_millis(millis: u64) -> Result<Self, RefusalFloorError> {
-        if millis == 0 {
-            return Err(RefusalFloorError::Zero);
-        }
-        let floor = std::time::Duration::from_millis(millis);
-        if floor.as_millis() > REFUSAL_FLOOR_MAX.as_millis() {
-            return Err(RefusalFloorError::PastMax);
-        }
-        Ok(Self(floor))
-    }
-}
-
-impl std::str::FromStr for RefusalFloor {
-    type Err = RefusalFloorError;
-
-    fn from_str(text: &str) -> Result<Self, Self::Err> {
-        let millis: u64 = text.parse().map_err(|_| RefusalFloorError::NotMillis)?;
-        Self::from_millis(millis)
-    }
-}
-
-#[derive(Debug, PartialEq, Eq)]
-pub enum RefusalFloorError {
-    NotMillis,
-    Zero,
-    PastMax,
-}
-
-impl std::fmt::Display for RefusalFloorError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::NotMillis => formatter.write_str("a whole number of milliseconds"),
-            Self::Zero => {
-                formatter.write_str("at least 1, so that every refused sign-in takes the same time")
-            },
-            Self::PastMax => write!(
-                formatter,
-                "at most {}, so that a held refusal finishes within a shutdown",
-                REFUSAL_FLOOR_MAX.as_millis()
-            ),
-        }
-    }
-}
-
-impl std::error::Error for RefusalFloorError {}
-
 pub(crate) fn password_must_change(
     password: &database::queries::admin_user_passwords::Password,
 ) -> bool {
@@ -202,125 +150,104 @@ pub async fn sign_in(
     password: password::Password,
     offered: crate::features::admin_totp::Offered,
     client_address: database::queries::admin_user_auth_attempts::ClientAddress,
-    floor: RefusalFloor,
 ) -> Result<SignInOutcome, Error> {
-    let came_in_at = tokio::time::Instant::now();
     let slot = hasher.slot().map_err(Error::Busy)?;
-    let answer = async {
-        let factor = crate::features::admin_totp::Factor::blind_indexed(offered, indexes);
-        let tag =
-            || database::queries::admin_users::EmailBlindIndex::generate(indexes, email.as_str());
-        let read_tag = tag();
-        let found = database
-            .read(async move |connection| {
-                let found = database::queries::admin_user_auth_attempts::find_for_sign_in(
-                    connection, &read_tag,
-                )
-                .await?;
-                let now = connection.now();
-                let admin = found.admin.map(|admin| {
-                    let gate = database::queries::admin_user_auth_attempts::gate(
-                        &admin,
-                        found.locked_until,
-                        now,
-                    );
-                    let open = database::queries::admin_user_auth_attempts::ActiveGate::Open;
-                    let may_sign_in =
-                        gate == database::queries::admin_user_auth_attempts::Gate::Active(open);
-                    Found { hash: admin.password.hash, may_sign_in }
-                });
-                Ok((admin, found.totp))
-            })
-            .await?;
-        let (found, totp) = found;
-        let (password, verified) = crate::features::admins::off_the_workers(move || {
-            let Some(found) = found else {
-                drop(slot.refuse(&password));
-                return (password, Ok(None));
-            };
-            let verified = slot.verify(&password, found.hash.as_str());
-            (password, verified.map(|verified| Some((found, verified))))
-        })
-        .await
-        .map_err(hash_cancelled)?;
-        let verified = verified.map_err(Error::Verify)?;
-        let password_check = verified.as_ref().map_or(
-            database::queries::admin_user_auth_attempts::PasswordCheck::Wrong,
-            |(_, verified)| {
-                database::queries::admin_user_auth_attempts::PasswordCheck::from(verified)
-            },
-        );
-        let method = match factor {
-            crate::features::admin_totp::Factor::Nothing => {
-                database::queries::admin_user_auth_attempts::Method::Password
-            },
-            crate::features::admin_totp::Factor::Totp(_) => {
-                database::queries::admin_user_auth_attempts::Method::PasswordAndTotp
-            },
-            crate::features::admin_totp::Factor::RecoveryCode(_) => {
-                database::queries::admin_user_auth_attempts::Method::PasswordAndRecoveryCode
-            },
-        };
-        let second =
-            crate::features::admin_totp::open_for(cipher, totp.as_ref(), factor, password_check)
-                .map_err(Error::Open)?;
-        let checked = match verified {
-            None => None,
-            Some((found, password::Verified::Wrong)) => Some(Checked::Wrong { hash: found.hash }),
-            Some((found, verified)) if wants_rehash(&verified, found.may_sign_in) => {
-                let rehashed = match hasher.slot() {
-                    Ok(slot) => {
-                        let made =
-                            crate::features::admins::off_the_workers(move || slot.hash(&password))
-                                .await
-                                .map_err(hash_cancelled)?;
-                        Some(made.map_err(Error::Hash)?)
-                    },
-                    Err(password::Busy) => None,
-                };
-                Some(Checked::Matches { hash: found.hash, rehashed })
-            },
-            Some((found, password::Verified::Matches { .. })) => {
-                Some(Checked::Matches { hash: found.hash, rehashed: None })
-            },
-        };
-        let token = Token::generate().map_err(Error::NoRandomness)?;
-        let digest = token.digest();
-        let write_tag = tag();
-        let signed_in = database.write(async move |connection| {
-            record_sign_in(
-                connection,
-                &write_tag,
-                checked.as_ref(),
-                method,
-                &second,
-                &digest,
-                client_address,
+    let factor = crate::features::admin_totp::Factor::blind_indexed(offered, indexes);
+    let tag = || database::queries::admin_users::EmailBlindIndex::generate(indexes, email.as_str());
+    let read_tag = tag();
+    let found = database
+        .read(async move |connection| {
+            let found = database::queries::admin_user_auth_attempts::find_for_sign_in(
+                connection, &read_tag,
             )
-            .await
-        });
-        let outcome = match signed_in.await? {
-            std::ops::ControlFlow::Continue(password_must_change) => {
-                SignInOutcome::SignedIn(SignedIn { token, password_must_change })
-            },
-            std::ops::ControlFlow::Break(()) => SignInOutcome::Refused,
+            .await?;
+            let now = connection.now();
+            let admin = found.admin.map(|admin| {
+                let gate = database::queries::admin_user_auth_attempts::gate(
+                    &admin,
+                    found.locked_until,
+                    now,
+                );
+                let open = database::queries::admin_user_auth_attempts::ActiveGate::Open;
+                let may_sign_in =
+                    gate == database::queries::admin_user_auth_attempts::Gate::Active(open);
+                Found { hash: admin.password.hash, may_sign_in }
+            });
+            Ok((admin, found.totp))
+        })
+        .await?;
+    let (found, totp) = found;
+    let (password, verified) = crate::features::admins::off_the_workers(move || {
+        let Some(found) = found else {
+            drop(slot.refuse(&password));
+            return (password, Ok(None));
         };
-        Ok::<_, Error>(outcome)
-    }
-    .await;
-    if !matches!(answer, Ok(SignInOutcome::SignedIn(_))) {
-        let answer_at = came_in_at + floor.0;
-        let late = tokio::time::Instant::now().saturating_duration_since(answer_at);
-        if !late.is_zero() {
-            tracing::warn!(
-                floor_ms = floor.0.as_millis(),
-                late_ms = late.as_millis(),
-                "a refused sign-in took longer than the floor, so it answers now"
-            );
-        }
-        tokio::time::sleep_until(answer_at).await;
-    }
-    answer
+        let verified = slot.verify(&password, found.hash.as_str());
+        (password, verified.map(|verified| Some((found, verified))))
+    })
+    .await
+    .map_err(hash_cancelled)?;
+    let verified = verified.map_err(Error::Verify)?;
+    let password_check = verified.as_ref().map_or(
+        database::queries::admin_user_auth_attempts::PasswordCheck::Wrong,
+        |(_, verified)| database::queries::admin_user_auth_attempts::PasswordCheck::from(verified),
+    );
+    let method = match factor {
+        crate::features::admin_totp::Factor::Nothing => {
+            database::queries::admin_user_auth_attempts::Method::Password
+        },
+        crate::features::admin_totp::Factor::Totp(_) => {
+            database::queries::admin_user_auth_attempts::Method::PasswordAndTotp
+        },
+        crate::features::admin_totp::Factor::RecoveryCode(_) => {
+            database::queries::admin_user_auth_attempts::Method::PasswordAndRecoveryCode
+        },
+    };
+    let second =
+        crate::features::admin_totp::open_for(cipher, totp.as_ref(), factor, password_check)
+            .map_err(Error::Open)?;
+    let checked = match verified {
+        None => None,
+        Some((found, password::Verified::Wrong)) => Some(Checked::Wrong { hash: found.hash }),
+        Some((found, verified)) if wants_rehash(&verified, found.may_sign_in) => {
+            let rehashed = match hasher.slot() {
+                Ok(slot) => {
+                    let made =
+                        crate::features::admins::off_the_workers(move || slot.hash(&password))
+                            .await
+                            .map_err(hash_cancelled)?;
+                    Some(made.map_err(Error::Hash)?)
+                },
+                Err(password::Busy) => None,
+            };
+            Some(Checked::Matches { hash: found.hash, rehashed })
+        },
+        Some((found, password::Verified::Matches { .. })) => {
+            Some(Checked::Matches { hash: found.hash, rehashed: None })
+        },
+    };
+    let token = Token::generate().map_err(Error::NoRandomness)?;
+    let digest = token.digest();
+    let write_tag = tag();
+    let signed_in = database.write(async move |connection| {
+        record_sign_in(
+            connection,
+            &write_tag,
+            checked.as_ref(),
+            method,
+            &second,
+            &digest,
+            client_address,
+        )
+        .await
+    });
+    let outcome = match signed_in.await? {
+        std::ops::ControlFlow::Continue(password_must_change) => {
+            SignInOutcome::SignedIn(SignedIn { token, password_must_change })
+        },
+        std::ops::ControlFlow::Break(()) => SignInOutcome::Refused,
+    };
+    Ok(outcome)
 }
 
 async fn record_sign_in(
@@ -665,7 +592,13 @@ pub async fn change_password(
     if !found.may_sign_in {
         return Ok(ChangePasswordOutcome::LockedOut);
     }
-    let (found, verified) = verify(slot, current, found, |found| &found.hash).await?;
+    let (found, verified, slot) = crate::features::admins::off_the_workers(move || {
+        let (verified, slot) = slot.verify_and_keep(&current, found.hash.as_str());
+        (found, verified, slot)
+    })
+    .await
+    .map_err(hash_cancelled)?;
+    let verified = verified.map_err(Error::Verify)?;
     let password_check =
         database::queries::admin_user_auth_attempts::PasswordCheck::from(&verified);
     let second =
@@ -673,13 +606,15 @@ pub async fn change_password(
             .map_err(Error::Open)?;
     let change = match verified {
         password::Verified::Matches { .. } => {
-            let slot = hasher.slot().map_err(Error::Busy)?;
             let made = crate::features::admins::off_the_workers(move || slot.hash(&new))
                 .await
                 .map_err(hash_cancelled)?;
             Change::To(made.map_err(Error::Hash)?)
         },
-        password::Verified::Wrong => Change::WrongCurrent,
+        password::Verified::Wrong => {
+            drop(slot);
+            Change::WrongCurrent
+        },
     };
     let digest = token.digest();
     let changed = database.write(async move |connection| {
@@ -786,12 +721,6 @@ pub(crate) mod tests {
 
     pub(crate) const EMAIL: &str = "admin@example.com";
 
-    pub(crate) const FLOOR: crate::features::admin_sessions::RefusalFloor =
-        match crate::features::admin_sessions::RefusalFloor::from_millis(1) {
-            Ok(floor) => floor,
-            Err(_) => panic!("1 ms is a floor"),
-        };
-
     const SOURCE: std::net::IpAddr = std::net::IpAddr::V4(std::net::Ipv4Addr::new(203, 0, 113, 7));
 
     pub(crate) fn client_address() -> database::queries::admin_user_auth_attempts::ClientAddress {
@@ -845,19 +774,6 @@ pub(crate) mod tests {
             crate::features::admin_sessions::SignInOutcome,
             crate::features::admin_sessions::Error,
         > {
-            self.sign_in_with_floor(FLOOR, email, password, offered).await
-        }
-
-        async fn sign_in_with_floor(
-            &self,
-            floor: crate::features::admin_sessions::RefusalFloor,
-            email: &str,
-            password: &str,
-            offered: crate::features::admin_totp::Offered,
-        ) -> Result<
-            crate::features::admin_sessions::SignInOutcome,
-            crate::features::admin_sessions::Error,
-        > {
             let email = crate::features::admins::Email::try_from(email.to_owned()).unwrap();
             let password = password::Password::try_from(password.to_owned()).unwrap();
             let indexes = blind_index::testing::indexes();
@@ -870,7 +786,6 @@ pub(crate) mod tests {
                 password,
                 offered,
                 client_address(),
-                floor,
             )
             .await
         }
@@ -1041,217 +956,6 @@ pub(crate) mod tests {
             authenticated,
             crate::features::admin_sessions::Authenticated::MustChangePassword
         ));
-    }
-
-    #[test]
-    fn a_refusal_floor_is_whole_milliseconds_from_one_to_its_most() {
-        let floor = |text: &str| {
-            text.parse().map(|floor: crate::features::admin_sessions::RefusalFloor| floor.0)
-        };
-        for text in ["1", "+1"] {
-            assert_eq!(floor(text), Ok(std::time::Duration::from_millis(1)), "{text}");
-        }
-        let most = crate::features::admin_sessions::REFUSAL_FLOOR_MAX;
-        assert_eq!(floor(&most.as_millis().to_string()), Ok(most));
-        let past = (most.as_millis() + 1).to_string();
-        assert_eq!(
-            past.parse::<crate::features::admin_sessions::RefusalFloor>(),
-            Err(crate::features::admin_sessions::RefusalFloorError::PastMax)
-        );
-        assert_eq!(
-            "0".parse::<crate::features::admin_sessions::RefusalFloor>(),
-            Err(crate::features::admin_sessions::RefusalFloorError::Zero)
-        );
-        for text in ["-1", "1.5", "1ms", " 1", ""] {
-            assert_eq!(
-                text.parse::<crate::features::admin_sessions::RefusalFloor>(),
-                Err(crate::features::admin_sessions::RefusalFloorError::NotMillis),
-                "{text}"
-            );
-        }
-        assert_eq!(
-            crate::features::admin_sessions::RefusalFloorError::PastMax.to_string(),
-            "at most 5000, so that a held refusal finishes within a shutdown",
-        );
-    }
-
-    async fn held(
-        setup: &Setup,
-        floor: crate::features::admin_sessions::RefusalFloor,
-        email: &str,
-        password: &str,
-        offered: crate::features::admin_totp::Offered,
-    ) -> (std::time::Duration, String) {
-        let came_in_at = std::time::Instant::now();
-        let outcome = setup.sign_in_with_floor(floor, email, password, offered).await.unwrap();
-        let taken = came_in_at.elapsed();
-        assert!(matches!(outcome, crate::features::admin_sessions::SignInOutcome::Refused));
-        let last = setup.attempts().await.pop().unwrap();
-        (taken, last.split(' ').nth(1).unwrap().to_owned())
-    }
-
-    #[tokio::test]
-    async fn every_refused_sign_in_answers_no_sooner_than_the_floor_and_a_success_is_not_held() {
-        let floor = "500".parse().unwrap();
-        let setup = setup().await;
-        let token = crate::features::admin_totp::tests::full(&setup).await;
-        let (secret, _) = crate::features::admin_totp::tests::turned_on(&setup, &token).await;
-        let code = || {
-            let now = crate::features::admin_totp::tests::now_step(&setup);
-            crate::features::admin_totp::Offered::Totp(totp::testing::code(&secret, now))
-        };
-        let far = || {
-            let far = crate::features::admin_totp::tests::now_step(&setup).get() - 2;
-            let far = totp::testing::code(&secret, totp::Step::new(far));
-            crate::features::admin_totp::Offered::Totp(far)
-        };
-        let nothing = || crate::features::admin_totp::Offered::Nothing;
-        let mut paths = Vec::new();
-
-        paths.push(held(&setup, floor, "other@example.com", NEW, nothing()).await);
-        paths.push(held(&setup, floor, EMAIL, "not the password", code()).await);
-        paths.push(held(&setup, floor, EMAIL, NEW, nothing()).await);
-        paths.push(held(&setup, floor, EMAIL, NEW, far()).await);
-        let most = "5000".parse().unwrap();
-        let came_in_at = std::time::Instant::now();
-        let signed_in = setup.sign_in_with_floor(most, EMAIL, NEW, code()).await.unwrap();
-        let signing_in_took = came_in_at.elapsed();
-        setup.pass(std::time::Duration::from_secs(30));
-        for _ in 1..=5 {
-            assert!(setup.refused("not the password").await);
-        }
-        paths.push(held(&setup, floor, EMAIL, NEW, code()).await);
-        setup.pass(std::time::Duration::from_mins(1));
-        let email = crate::features::admins::Email::try_from(EMAIL.to_owned()).unwrap();
-        let indexes = blind_index::testing::indexes();
-        crate::features::admin_sessions::deactivate(&setup.database, &indexes, &email)
-            .await
-            .unwrap();
-        paths.push(held(&setup, floor, EMAIL, NEW, code()).await);
-
-        assert!(matches!(signed_in, crate::features::admin_sessions::SignInOutcome::SignedIn(_)));
-        assert!(signing_in_took < most.0, "{signing_in_took:?}");
-        let outcomes: Vec<&str> = paths.iter().map(|(_, outcome)| outcome.as_str()).collect();
-        assert_eq!(
-            outcomes,
-            [
-                "no_admin",
-                "wrong_password",
-                "missing_second_factor",
-                "wrong_second_factor",
-                "locked_out",
-                "deactivated"
-            ]
-        );
-        for (taken, outcome) in &paths {
-            assert!(*taken >= floor.0, "{outcome}: {taken:?}");
-        }
-    }
-
-    #[tokio::test]
-    async fn a_sign_in_that_fails_after_the_lookup_is_held_and_a_busy_one_answers_at_once() {
-        let setup = setup().await;
-        let token = crate::features::admin_totp::tests::full(&setup).await;
-        let (secret, _) = crate::features::admin_totp::tests::turned_on(&setup, &token).await;
-        let key = |text: &str| text.parse::<seal::Key>().unwrap();
-        let theirs = seal::Cipher::new(seal::Keys {
-            sensitive: key("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="),
-            regular: key("AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE="),
-            totp: key("AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI="),
-            admin_log: key("AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwM="),
-        })
-        .unwrap();
-        let indexes = blind_index::testing::indexes();
-        let email = crate::features::admins::Email::try_from(EMAIL.to_owned()).unwrap();
-        let sign_in = async |floor: crate::features::admin_sessions::RefusalFloor| {
-            let now = crate::features::admin_totp::tests::now_step(&setup);
-            let offered =
-                crate::features::admin_totp::Offered::Totp(totp::testing::code(&secret, now));
-            let password = password::Password::try_from(NEW.to_owned()).unwrap();
-            let came_in_at = std::time::Instant::now();
-            let answer = crate::features::admin_sessions::sign_in(
-                &setup.database,
-                &setup.hasher,
-                &theirs,
-                &indexes,
-                &email,
-                password,
-                offered,
-                client_address(),
-                floor,
-            )
-            .await;
-            (came_in_at.elapsed(), answer)
-        };
-        let floor: crate::features::admin_sessions::RefusalFloor = "500".parse().unwrap();
-        let most: crate::features::admin_sessions::RefusalFloor = "5000".parse().unwrap();
-
-        let (failing_took, failed) = sign_in(floor).await;
-        let held = setup.hasher.slot().unwrap();
-        let (busy_took, busy) = sign_in(most).await;
-        drop(held);
-
-        assert!(matches!(
-            failed,
-            Err(crate::features::admin_sessions::Error::Open(seal::OpenError::TagMismatch))
-        ));
-        assert!(failing_took >= floor.0, "{failing_took:?}");
-        assert!(matches!(busy, Err(crate::features::admin_sessions::Error::Busy(password::Busy))));
-        assert!(busy_took < most.0, "{busy_took:?}");
-    }
-
-    #[derive(Default, Clone)]
-    struct Warnings(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
-
-    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Warnings {
-        fn on_event(
-            &self,
-            event: &tracing::Event<'_>,
-            _: tracing_subscriber::layer::Context<'_, S>,
-        ) {
-            let metadata = event.metadata();
-            if *metadata.level() == tracing::Level::WARN
-                && metadata.target() == "scaffold::features::admin_sessions"
-            {
-                let mut fields = Fields(Vec::new());
-                event.record(&mut fields);
-                self.0.lock().unwrap().push(fields.0.join(" "));
-            }
-        }
-    }
-
-    struct Fields(Vec<String>);
-
-    impl tracing::field::Visit for Fields {
-        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
-            match field.name() {
-                "late_ms" => self.0.push("late_ms".to_owned()),
-                name => self.0.push(format!("{name}={value:?}")),
-            }
-        }
-    }
-
-    #[tokio::test]
-    async fn a_refusal_already_past_the_floor_answers_and_warns_that_it_was_late() {
-        use tracing_subscriber::layer::SubscriberExt as _;
-        let warnings = Warnings::default();
-        let subscriber = tracing_subscriber::registry().with(warnings.clone());
-        let _subscriber = tracing::subscriber::set_default(subscriber);
-        let setup = setup().await;
-        let floor = "1000".parse().unwrap();
-        let nothing = || crate::features::admin_totp::Offered::Nothing;
-
-        let (_, kept) = held(&setup, floor, "other@example.com", NEW, nothing()).await;
-        let none = warnings.0.lock().unwrap().clone();
-        let (_, late) = held(&setup, FLOOR, "other@example.com", NEW, nothing()).await;
-
-        assert_eq!((kept.as_str(), late.as_str()), ("no_admin", "no_admin"));
-        assert_eq!(none, Vec::<String>::new());
-        assert_eq!(
-            *warnings.0.lock().unwrap(),
-            ["message=a refused sign-in took longer than the floor, so it answers now floor_ms=1 \
-              late_ms"]
-        );
     }
 
     #[tokio::test]
@@ -1613,7 +1317,6 @@ pub(crate) mod tests {
                 password,
                 crate::features::admin_totp::Offered::Nothing,
                 client_address(),
-                FLOOR,
             );
             signed_in.await.unwrap()
         };

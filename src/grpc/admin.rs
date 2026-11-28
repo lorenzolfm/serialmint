@@ -1,3 +1,4 @@
+pub(crate) mod floor;
 mod kept;
 
 use tracing::Instrument as _;
@@ -25,6 +26,9 @@ const NO_ENROLMENT: &str = "no TOTP enrolment is pending: enrol first";
 const EXPIRED: &str = "the TOTP enrolment expired: enrol again";
 
 const BEARER: &str = "Bearer ";
+
+pub(crate) const STREAMS_PER_CONNECTION_MAX: std::num::NonZeroU32 =
+    std::num::NonZeroU32::new(32).unwrap();
 
 const FORBIDDEN: &str = "the admin holds no live grant of this RPC";
 
@@ -89,7 +93,7 @@ pub(crate) struct AdminState {
     pub(crate) cipher: std::sync::Arc<seal::Cipher>,
     pub(crate) indexes: std::sync::Arc<blind_index::Indexes>,
     pub(crate) hasher: std::sync::Arc<password::Hasher>,
-    pub(crate) refusal_floor: scaffold::features::admin_sessions::RefusalFloor,
+    pub(crate) error_floor: crate::grpc::admin::floor::ErrorFloor,
     pub(crate) trusted_proxies: std::sync::Arc<scaffold::forwarded::TrustedProxies>,
     pub(crate) relying_party: std::sync::Arc<webauthn::RelyingParty>,
     pub(crate) schedule: std::sync::Arc<scaffold::cron::Schedule>,
@@ -396,13 +400,17 @@ impl Logged {
         &self,
         call: impl Future<Output = Result<R, tonic::Status>> + Send + 'static,
     ) -> Result<R, tonic::Status> {
-        match self.calls.spawn(call.instrument(tracing::Span::current())).await {
-            Ok(answered) => answered,
-            Err(error) => {
-                tracing::error!(%error, "an admin's request failed");
-                Err(tonic::Status::internal("the request failed"))
-            },
-        }
+        let spawned = self.calls.spawn(call.instrument(tracing::Span::current()));
+        let answered = async {
+            match spawned.await {
+                Ok(answered) => answered,
+                Err(error) => {
+                    tracing::error!(%error, "an admin's request failed");
+                    Err(tonic::Status::internal("the request failed"))
+                },
+            }
+        };
+        self.admin.0.error_floor.hold_errors(answered).await
     }
 
     async fn without_session<Q, R, Handler, Handled>(
@@ -505,15 +513,7 @@ impl crate::proto::admin::admin_service_server::AdminService for Logged {
         request: tonic::Request<crate::proto::admin::SignInRequest>,
     ) -> Result<tonic::Response<crate::proto::admin::SignInResponse>, tonic::Status> {
         self.without_session(request, |admin, request| async move {
-            let AdminState {
-                database,
-                cipher,
-                indexes,
-                hasher,
-                refusal_floor,
-                trusted_proxies,
-                ..
-            } = &admin.0;
+            let AdminState { database, cipher, indexes, hasher, trusted_proxies, .. } = &admin.0;
             let client_address = client_address(&request, trusted_proxies)?;
             let crate::grpc::whole::admin::SignInRequest { email, password, second_factor } =
                 request.into_inner();
@@ -530,7 +530,6 @@ impl crate::proto::admin::admin_service_server::AdminService for Logged {
                 password,
                 offered,
                 client_address,
-                *refusal_floor,
             )
             .await
             .map_err(|error| session_status(&error))?;
@@ -1415,7 +1414,9 @@ pub(crate) async fn serve(
         .max_decoding_message_size(scaffold::features::admin_logs::BODY_BYTES_MAX);
     let routes = tonic::service::Routes::new(admin);
     let descriptors = crate::proto::admin::FILE_DESCRIPTOR_SET;
-    let served = crate::grpc::serve_routes(listener, descriptors, routes, draining, shutdown).await;
+    let streams = Some(STREAMS_PER_CONNECTION_MAX);
+    let served =
+        crate::grpc::serve_routes(listener, descriptors, routes, streams, draining, shutdown).await;
     calls.close();
     calls.wait().await;
     served

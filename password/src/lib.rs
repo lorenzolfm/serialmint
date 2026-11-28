@@ -258,12 +258,22 @@ impl Slot {
         Ok(self.hash_with_salt(password.expose().as_bytes(), &salt))
     }
 
-    pub fn verify(self, password: &Password, stored: &str) -> Result<Verified, VerifyError> {
+    pub fn verify(mut self, password: &Password, stored: &str) -> Result<Verified, VerifyError> {
         self.verify_bytes(password.expose().as_bytes(), stored)
     }
 
+    pub fn verify_and_keep(
+        mut self,
+        password: &Password,
+        stored: &str,
+    ) -> (Result<Verified, VerifyError>, Self) {
+        let verified = self.verify_bytes(password.expose().as_bytes(), stored);
+        self.memory.zeroize();
+        (verified, self)
+    }
+
     #[must_use]
-    pub fn refuse(self, password: &Password) -> Verified {
+    pub fn refuse(mut self, password: &Password) -> Verified {
         self.verify_bytes(password.expose().as_bytes(), REFUSED)
             .unwrap_or_else(|error| unreachable!("the code's own hash is checked: {error}"))
     }
@@ -287,7 +297,7 @@ impl Slot {
         Hash(hashed.to_string())
     }
 
-    fn verify_bytes(mut self, password: &[u8], stored: &str) -> Result<Verified, VerifyError> {
+    fn verify_bytes(&mut self, password: &[u8], stored: &str) -> Result<Verified, VerifyError> {
         let parsed = argon2::PasswordHash::new(stored).map_err(|_| VerifyError::NotPhc)?;
         let Stored { standing, parameters, salt, expected } = stored_of(&parsed)?;
         let output = argon2id(&mut self.memory, &parameters, password, salt);
@@ -588,6 +598,29 @@ mod tests {
         let verified = verify_bytes(&hasher, b"password", made.as_str());
         assert_eq!(verified, Ok(crate::Verified::Matches { rehash: false }));
         assert!(wiped(&hasher));
+    }
+
+    #[test]
+    fn a_slot_kept_after_a_check_stays_held_wiped_and_hashes_again() {
+        let hasher = hasher();
+        let password = crate::Password::generate().unwrap();
+        let other = crate::Password::generate().unwrap();
+        let made = hasher.slot().unwrap().hash(&password).unwrap();
+
+        for (offered, expected) in [
+            (&password, Ok(crate::Verified::Matches { rehash: false })),
+            (&other, Ok(crate::Verified::Wrong)),
+        ] {
+            let (verified, kept) = hasher.slot().unwrap().verify_and_keep(offered, made.as_str());
+
+            assert_eq!(verified, expected);
+            assert_eq!(hasher.slot().err(), Some(crate::Busy));
+            assert!(kept.memory.iter().all(|block| block.as_ref().iter().all(|&word| word == 0)));
+            let again = kept.hash(&other).unwrap();
+            assert!(wiped(&hasher));
+            let checked = hasher.slot().unwrap().verify(&other, again.as_str());
+            assert_eq!(checked, Ok(crate::Verified::Matches { rehash: false }));
+        }
     }
 
     #[test]

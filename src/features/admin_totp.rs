@@ -759,7 +759,6 @@ pub(crate) mod tests {
                 .unwrap(),
             code_at(&secret, now + 2),
             crate::features::admin_sessions::tests::client_address(),
-            crate::features::admin_sessions::tests::FLOOR,
         );
         assert!(matches!(
             again.await.unwrap(),
@@ -818,7 +817,6 @@ pub(crate) mod tests {
                 password::Password::try_from(new).unwrap(),
                 offered(&secret, &codes, step),
                 crate::features::admin_sessions::tests::client_address(),
-                crate::features::admin_sessions::tests::FLOOR,
             );
             matches!(
                 signed_in.await.unwrap(),

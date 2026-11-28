@@ -25,7 +25,7 @@ async fn run_command(
             ("REST_SOCKET", "127.0.0.1:0"),
             crate::ADMIN_SOCKET,
             crate::ADMIN_SLOTS,
-            crate::REFUSAL_FLOOR,
+            crate::ERROR_FLOOR,
             crate::TRUSTED,
             crate::RELYING_PARTY_ID,
             crate::ORIGIN,

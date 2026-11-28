@@ -30,6 +30,19 @@ impl Served {
     pub(crate) async fn start_behind(
         trusted_proxies: scaffold::forwarded::TrustedProxies,
     ) -> Result<Self, Box<dyn std::error::Error>> {
+        Self::start_with(trusted_proxies, "1".parse()?).await
+    }
+
+    pub(crate) async fn start_held(
+        error_floor: crate::grpc::admin::floor::ErrorFloor,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        Self::start_with(scaffold::forwarded::TrustedProxies::none(), error_floor).await
+    }
+
+    async fn start_with(
+        trusted_proxies: scaffold::forwarded::TrustedProxies,
+        error_floor: crate::grpc::admin::floor::ErrorFloor,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
         let test_database = database::testing::test_database().await;
         let wait = database::WaitTimeout::new(WAIT_MAX).ok_or("a wait of zero")?;
         let database =
@@ -43,7 +56,7 @@ impl Served {
             cipher: std::sync::Arc::clone(&cipher),
             indexes: std::sync::Arc::clone(&indexes),
             hasher: std::sync::Arc::new(password::Hasher::new(std::num::NonZeroU8::MIN)),
-            refusal_floor: "1".parse()?,
+            error_floor,
             trusted_proxies: std::sync::Arc::new(trusted_proxies),
             relying_party: std::sync::Arc::new(crate::testing::relying_party()),
             schedule: std::sync::Arc::new(scaffold::cron::Schedule::new(scaffold::crons::CRONS)?),

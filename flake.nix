@@ -168,7 +168,7 @@
                 "DRAIN_SECONDS=4"
                 "MIGRATE_WAIT_SECONDS=60"
                 "ADMIN_HASHER_SLOTS=2"
-                "ADMIN_SIGN_IN_REFUSAL_FLOOR_MILLIS=1000"
+                "ADMIN_ERROR_FLOOR_MILLIS=1000"
                 "TRUSTED_PROXIES=none"
               ];
               User = "65532:65532";

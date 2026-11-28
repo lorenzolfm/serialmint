@@ -15,7 +15,7 @@ pub(crate) struct Settings {
     pub(crate) rest_socket: std::net::SocketAddr,
     pub(crate) admin_grpc_socket: std::net::SocketAddr,
     pub(crate) admin_hasher_slots: std::num::NonZeroU8,
-    pub(crate) admin_sign_in_refusal_floor: scaffold::features::admin_sessions::RefusalFloor,
+    pub(crate) admin_error_floor: crate::grpc::admin::floor::ErrorFloor,
     pub(crate) trusted_proxies: scaffold::forwarded::TrustedProxies,
     pub(crate) relying_party: webauthn::RelyingParty,
     pub(crate) database_url: Secret<zeroize::Zeroizing<String>>,
@@ -43,7 +43,7 @@ impl Settings {
             rest_socket: sources.parse("REST_SOCKET")?,
             admin_grpc_socket: sources.parse("ADMIN_GRPC_SOCKET")?,
             admin_hasher_slots: sources.parse("ADMIN_HASHER_SLOTS")?,
-            admin_sign_in_refusal_floor: sources.parse("ADMIN_SIGN_IN_REFUSAL_FLOOR_MILLIS")?,
+            admin_error_floor: sources.parse("ADMIN_ERROR_FLOOR_MILLIS")?,
             trusted_proxies: sources.parse("TRUSTED_PROXIES")?,
             relying_party: sources.relying_party()?,
             database_url: sources.secret_text("DATABASE_URL")?,
@@ -141,7 +141,7 @@ impl Public for telemetry::ResourceAttributes {}
 impl Public for telemetry::LogsExporter {}
 impl Public for crate::shutdown::DrainWindow {}
 impl Public for crate::migrate::MigrateWait {}
-impl Public for scaffold::features::admin_sessions::RefusalFloor {}
+impl Public for crate::grpc::admin::floor::ErrorFloor {}
 
 pub(crate) struct Secret<T>(T);
 
@@ -153,7 +153,7 @@ const _: fn(&Settings, &Entry) = |settings, entry| {
         rest_socket: _,
         admin_grpc_socket: _,
         admin_hasher_slots: _,
-        admin_sign_in_refusal_floor: _,
+        admin_error_floor: _,
         trusted_proxies: _,
         relying_party: _,
         database_url,

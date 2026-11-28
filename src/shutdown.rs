@@ -14,9 +14,8 @@ pub(crate) const LEADER_WAIT: std::time::Duration = std::time::Duration::from_se
 
 const _: () = assert!(LEADER_WAIT.as_secs() < WAIT_MIN.as_secs());
 
-const _: () = assert!(
-    scaffold::features::admin_sessions::REFUSAL_FLOOR_MAX.as_millis() < WAIT_MIN.as_millis()
-);
+const _: () =
+    assert!(crate::grpc::admin::floor::ERROR_FLOOR_MAX.as_millis() < WAIT_MIN.as_millis());
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct DrainWindow(std::time::Duration);
