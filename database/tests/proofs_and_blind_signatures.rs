@@ -117,13 +117,20 @@ async fn proofs_and_blind_signatures_round_trip_and_reject_duplicate_primary_key
     let signature_batch =
         database::queries::NonEmptyBatch::try_from_vec(vec![new_signature]).unwrap();
 
+    let request_digest = database::queries::RequestDigest::new([0xab; 32]);
+    assert_eq!(format!("{request_digest:?}"), "RequestDigest(..)");
+
     database
         .write(async |connection| {
-            database::queries::proofs::insert_spent(connection, &proof_batch).await?;
+            database::queries::proofs::insert_spent(connection, &proof_batch, Some(request_digest))
+                .await?;
+            database::queries::proofs::bump_state_versions(connection, &[hashed_secret]).await?;
+            database::queries::proofs::bump_state_versions(connection, &[hashed_secret]).await?;
             database::queries::blind_signatures::insert_batch(
                 connection,
                 &signature_batch,
                 database::queries::blind_signatures::SignatureQuote::Swap,
+                Some(request_digest),
             )
             .await
         })
@@ -134,7 +141,7 @@ async fn proofs_and_blind_signatures_round_trip_and_reject_duplicate_primary_key
     let signature_query =
         database::queries::BoundedBatch::try_from_vec(vec![blinded_message]).unwrap();
 
-    let (found_proofs, found_signatures, audited_proofs) = database
+    let (found_proofs, found_signatures, audited_proofs, state_versions) = database
         .read(async |connection| {
             let found_proofs =
                 database::queries::proofs::find_by_hashed_secrets(connection, &proof_query).await?;
@@ -149,7 +156,10 @@ async fn proofs_and_blind_signatures_round_trip_and_reject_duplicate_primary_key
                 database::queries::proofs::BATCH_MAX,
             )
             .await?;
-            Ok((found_proofs, found_signatures, audited_proofs))
+            let state_versions =
+                database::queries::proofs::find_state_versions(connection, &[hashed_secret])
+                    .await?;
+            Ok((found_proofs, found_signatures, audited_proofs, state_versions))
         })
         .await
         .unwrap();
@@ -158,11 +168,15 @@ async fn proofs_and_blind_signatures_round_trip_and_reject_duplicate_primary_key
     assert_eq!(found_proofs[0].hashed_secret(), hashed_secret);
     assert_eq!(found_proofs[0].keyset_row_id(), keyset.id());
     assert_eq!(found_proofs[0].amount(), amount);
+    assert_eq!(found_proofs[0].signature(), signature);
     assert!(matches!(
         found_proofs[0].state(),
         database::queries::proofs::ProofState::Spent { witness: Some(found_witness), .. }
-            if found_witness == &witness
+            if found_witness == &witness && found_witness.as_str() == "{\"signatures\":[\"aa\"]}"
     ));
+    assert_eq!(found_proofs[0].melt_quote_id(), None);
+    assert_eq!(found_proofs[0].request_digest(), Some(request_digest));
+    assert_eq!(state_versions, vec![(hashed_secret, 2)]);
 
     assert_eq!(audited_proofs.rows().len(), 1);
     assert_eq!(audited_proofs.rows()[0].hashed_secret, hashed_secret);
@@ -175,10 +189,13 @@ async fn proofs_and_blind_signatures_round_trip_and_reject_duplicate_primary_key
     assert_eq!(found_signatures[0].amount(), amount);
     assert_eq!(found_signatures[0].blinded_signature(), blinded_signature);
     assert_eq!(found_signatures[0].dleq(), dleq);
+    assert_eq!(found_signatures[0].mint_quote_id(), None);
+    assert_eq!(found_signatures[0].melt_quote_id(), None);
+    assert_eq!(found_signatures[0].request_digest(), Some(request_digest));
 
     let duplicate_proof = database
         .write(async |connection| {
-            database::queries::proofs::insert_spent(connection, &proof_batch).await
+            database::queries::proofs::insert_spent(connection, &proof_batch, None).await
         })
         .await
         .unwrap_err();
@@ -193,6 +210,7 @@ async fn proofs_and_blind_signatures_round_trip_and_reject_duplicate_primary_key
                 connection,
                 &signature_batch,
                 database::queries::blind_signatures::SignatureQuote::Swap,
+                None,
             )
             .await
         })
@@ -262,6 +280,122 @@ async fn proofs_and_blind_signatures_round_trip_and_reject_duplicate_primary_key
     assert!(!pending_any);
     assert!(mixed_any);
 
+    let pending_query =
+        database::queries::BoundedBatch::try_from_vec(vec![pending_hashed]).unwrap();
+    let pending_rows = database
+        .read(async |connection| {
+            database::queries::proofs::find_by_hashed_secrets(connection, &pending_query).await
+        })
+        .await
+        .unwrap();
+    assert_eq!(pending_rows.len(), 1);
+    assert_eq!(pending_rows[0].melt_quote_id().map(|id| *id), Some(melt_quote_id));
+
+    let mint_quote_digest = database::queries::mint_quotes::QuoteDigest::from_uuidv7(
+        database::types::Uuidv7::new(database_runtime::testing::transaction_at(
+            time::OffsetDateTime::from_unix_timestamp(1_762_600_000).unwrap(),
+        )),
+    );
+    let mint_quote = database
+        .write(async |connection| {
+            database::queries::mint_quotes::create(
+                connection,
+                mint_quote_digest,
+                database::queries::keysets::MintUnit::Sat,
+                database::types::PositiveBigint::try_from(8).unwrap(),
+                None,
+                None,
+                std::time::Duration::from_mins(10),
+            )
+            .await
+        })
+        .await
+        .unwrap();
+    let melt_quote_digest = database::queries::mint_quotes::QuoteDigest::from_uuidv7(
+        database::types::Uuidv7::new(database_runtime::testing::transaction_at(
+            time::OffsetDateTime::from_unix_timestamp(1_762_600_001).unwrap(),
+        )),
+    );
+    let melt_quote = database
+        .write(async |connection| {
+            database::queries::melt_quotes::create(
+                connection,
+                melt_quote_digest,
+                database::queries::keysets::MintUnit::Sat,
+                database::types::PositiveBigint::try_from(8).unwrap(),
+                database::types::NonNegativeBigint::try_from(0).unwrap(),
+                &database::queries::mint_quotes::Bolt11Invoice::new("lnbc80n1p0meltq".to_owned())
+                    .unwrap(),
+                database::queries::mint_quotes::PaymentHash::new([0xcd; 32]),
+                connection.now().get() + std::time::Duration::from_mins(10),
+            )
+            .await
+        })
+        .await
+        .unwrap();
+    let mint_blinded = cashu::blind(b"mint-sig-secret", &blinding).unwrap();
+    let melt_blinded = cashu::blind(b"melt-sig-secret", &blinding).unwrap();
+    let mint_sig = database::queries::blind_signatures::NewBlindSignature::new(
+        &keyset,
+        mint_blinded,
+        amount,
+        cashu::sign_with_dleq(&secret_key, &mint_blinded).unwrap(),
+    );
+    let melt_sig = database::queries::blind_signatures::NewBlindSignature::new(
+        &keyset,
+        melt_blinded,
+        amount,
+        cashu::sign_with_dleq(&secret_key, &melt_blinded).unwrap(),
+    );
+    client
+        .execute(
+            "INSERT INTO blinded_messages (blinded_message) VALUES ($1::bytea)",
+            &[&melt_blinded.to_compressed_bytes().as_slice()],
+        )
+        .await
+        .unwrap();
+    let mint_sig_batch = database::queries::NonEmptyBatch::try_from_vec(vec![mint_sig]).unwrap();
+    let melt_sig_batch = database::queries::NonEmptyBatch::try_from_vec(vec![melt_sig]).unwrap();
+    database
+        .write(async |connection| {
+            database::queries::blind_signatures::insert_batch(
+                connection,
+                &mint_sig_batch,
+                database::queries::blind_signatures::SignatureQuote::Mint(mint_quote.id()),
+                None,
+            )
+            .await?;
+            database::queries::blind_signatures::insert_batch(
+                connection,
+                &melt_sig_batch,
+                database::queries::blind_signatures::SignatureQuote::Melt(melt_quote.id()),
+                None,
+            )
+            .await
+        })
+        .await
+        .unwrap();
+    let mint_melt_query =
+        database::queries::BoundedBatch::try_from_vec(vec![mint_blinded, melt_blinded]).unwrap();
+    let mint_melt_sigs = database
+        .read(async |connection| {
+            database::queries::blind_signatures::find_by_blinded_messages(
+                connection,
+                &mint_melt_query,
+            )
+            .await
+        })
+        .await
+        .unwrap();
+    let found_mint_sig =
+        mint_melt_sigs.iter().find(|sig| sig.blinded_message() == mint_blinded).unwrap();
+    assert_eq!(found_mint_sig.mint_quote_id(), Some(mint_quote.id()));
+    assert_eq!(found_mint_sig.melt_quote_id(), None);
+    let found_melt_sig =
+        mint_melt_sigs.iter().find(|sig| sig.blinded_message() == melt_blinded).unwrap();
+    assert_eq!(found_melt_sig.mint_quote_id(), None);
+    assert_eq!(found_melt_sig.melt_quote_id(), Some(melt_quote.id()));
+
     let mut off_curve = [0_u8; cashu::POINT_COMPRESSED_BYTES];
     off_curve[0] = 0x02;
     assert!(cashu::Point::from_compressed_bytes(&off_curve).is_err());
@@ -281,8 +415,15 @@ async fn proofs_and_blind_signatures_round_trip_and_reject_duplicate_primary_key
         .read(async |connection| {
             database::queries::proofs::find_by_hashed_secrets(connection, &valid_hashed_query).await
         })
-        .await;
-    assert!(corrupted_point_read.is_ok(), "find_by_hashed_secrets does not deserialize signature");
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            corrupted_point_read,
+            database::Error::Query(diesel::result::Error::DeserializationError(_))
+        ),
+        "{corrupted_point_read:?}"
+    );
 
     let audit_corrupted = database
         .read(async |connection| {
@@ -354,6 +495,50 @@ async fn proofs_and_blind_signatures_round_trip_and_reject_duplicate_primary_key
     assert!(
         format!("{off_curve_read:?}").contains("a cashu_point that is invalid"),
         "{off_curve_read:?}"
+    );
+
+    let balances = database
+        .read(async |connection| {
+            database::queries::blind_signatures::outstanding_by_keyset(connection).await
+        })
+        .await
+        .unwrap();
+    assert_eq!(balances.len(), 1);
+    assert_eq!(balances[0].keyset_id(), keyset.keyset_id());
+    assert_eq!(balances[0].issued_satoshis(), 32);
+    assert_eq!(balances[0].spent_satoshis(), 16);
+    assert_eq!(
+        balances[0].outstanding(),
+        database::queries::blind_signatures::OutstandingBalance::Solvent(16)
+    );
+
+    let excess_hashed = cashu::hash_to_curve(b"excess-spent-proof").unwrap();
+    client
+        .execute(
+            "INSERT INTO proofs (
+               hashed_secret, keyset_id, amount, secret, signature, seen_at, spent_at
+             ) VALUES ($1::bytea, $2, 64, 'excess-spent-proof', $3::bytea, now(), now())",
+            &[
+                &excess_hashed.to_compressed_bytes().as_slice(),
+                &*keyset.id(),
+                &signature.to_compressed_bytes().as_slice(),
+            ],
+        )
+        .await
+        .unwrap();
+    let insolvent_balances = database
+        .read(async |connection| {
+            database::queries::blind_signatures::outstanding_by_keyset(connection).await
+        })
+        .await
+        .unwrap();
+    assert_eq!(insolvent_balances[0].issued_satoshis(), 32);
+    assert_eq!(insolvent_balances[0].spent_satoshis(), 80);
+    assert_eq!(
+        insolvent_balances[0].outstanding(),
+        database::queries::blind_signatures::OutstandingBalance::SpentExceedsIssued {
+            excess_satoshis: 48,
+        }
     );
 
     client
