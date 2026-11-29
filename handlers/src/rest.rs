@@ -3,6 +3,7 @@ use axum::extract::FromRequest as _;
 mod cashu;
 mod keysets;
 mod samples;
+mod swap;
 
 const BODY_MAX: usize = 64 * 1024;
 
@@ -102,7 +103,7 @@ fn app_routes(draining: stop::Draining) -> budgeted::BudgetedRouter<crate::state
             .route("/healthz", axum::routing::get(healthz))
             .route("/readyz", axum::routing::get(readyz)),
     );
-    probes.merge(samples::routes()).merge(keysets::routes())
+    probes.merge(samples::routes()).merge(keysets::routes()).merge(swap::routes())
 }
 
 fn with_fallbacks<S: Clone + Send + Sync + 'static>(

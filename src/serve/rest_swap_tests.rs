@@ -1,0 +1,369 @@
+const ADMIN_EMAIL: &str = "admin@example.com";
+const OPERATOR_EMAIL: &str = "operator@example.com";
+
+async fn post_json(
+    served: &crate::testing::Served,
+    path: &str,
+    payload: &serde_json::Value,
+) -> (axum::http::StatusCode, serde_json::Value) {
+    let body = serde_json::to_vec(payload).unwrap();
+    let request = axum::http::Request::post(path)
+        .header(axum::http::header::CONTENT_TYPE, "application/json")
+        .body(axum::body::Body::from(body))
+        .unwrap();
+    let response = served.rest(request).await;
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    (status, json)
+}
+
+fn scalar_from(byte: u8) -> cashu::Scalar {
+    cashu::Scalar::from_bytes(&[byte; cashu::SCALAR_BYTES]).unwrap()
+}
+
+fn mint_seed_proof(
+    keyset_id: cashu::KeysetId,
+    amount: u64,
+    secret: &str,
+    blinding_byte: u8,
+) -> serde_json::Value {
+    let seed = cashu::testing::seed();
+    let secret_key = seed.derive_secret_key("sat", 0, amount).unwrap();
+    let blinding = scalar_from(blinding_byte);
+    let blinded_message = cashu::blind(secret.as_bytes(), &blinding).unwrap();
+    let blinded_signature = cashu::sign(&secret_key, &blinded_message);
+    let signature =
+        cashu::unblind(&blinded_signature, &blinding, &secret_key.public_key()).unwrap();
+    serde_json::json!({
+        "amount": amount,
+        "id": keyset_id.to_hex(),
+        "secret": secret,
+        "C": signature.to_hex(),
+        "witness": "{\"signatures\":[\"aa\"]}",
+        "dleq": { "e": "00", "s": "00", "r": "00" },
+    })
+}
+
+fn blinded_output(
+    keyset_id: cashu::KeysetId,
+    amount: u64,
+    secret: &str,
+    blinding_byte: u8,
+) -> (serde_json::Value, cashu::Point, cashu::Scalar) {
+    let blinding = scalar_from(blinding_byte);
+    let blinded_message = cashu::blind(secret.as_bytes(), &blinding).unwrap();
+    let json = serde_json::json!({
+        "amount": amount,
+        "id": keyset_id.to_hex(),
+        "B_": blinded_message.to_hex(),
+    });
+    (json, blinded_message, blinding)
+}
+
+#[tokio::test]
+async fn swap_checkstate_and_restore_follow_nut03_07_09_12() {
+    let served = crate::testing::Served::start().await.unwrap();
+
+    let (status, keys_body) = crate::serve::rest_keysets_tests::get_json(&served, "/v1/keys").await;
+    assert_eq!(status, axum::http::StatusCode::OK);
+    let keyset_id_hex = keys_body["keysets"][0]["id"].as_str().unwrap();
+    let keyset_id = cashu::KeysetId::from_hex(keyset_id_hex).unwrap();
+    let mint_public_key_four =
+        cashu::Point::from_hex(keys_body["keysets"][0]["keys"]["4"].as_str().unwrap()).unwrap();
+
+    let (status, empty_check) =
+        post_json(&served, "/v1/checkstate", &serde_json::json!({ "Ys": [] })).await;
+    assert_eq!(status, axum::http::StatusCode::OK);
+    assert_eq!(empty_check, serde_json::json!({ "states": [] }));
+
+    let (status, empty_restore) =
+        post_json(&served, "/v1/restore", &serde_json::json!({ "outputs": [] })).await;
+    assert_eq!(status, axum::http::StatusCode::OK);
+    assert_eq!(empty_restore, serde_json::json!({ "outputs": [], "signatures": [] }));
+
+    let input_secret = "rest-swap-secret-8";
+    let input_hashed_secret = cashu::hash_to_curve(input_secret.as_bytes()).unwrap();
+    let input_proof = mint_seed_proof(keyset_id, 8, input_secret, 10);
+
+    let (status, before_state) = post_json(
+        &served,
+        "/v1/checkstate",
+        &serde_json::json!({ "Ys": [input_hashed_secret.to_hex()] }),
+    )
+    .await;
+    assert_eq!(status, axum::http::StatusCode::OK);
+    assert_eq!(
+        before_state,
+        serde_json::json!({
+            "states": [{
+                "Y": input_hashed_secret.to_hex(),
+                "state": "UNSPENT",
+                "witness": null,
+            }]
+        })
+    );
+
+    let (first_output_json, first_blinded, first_blinding) =
+        blinded_output(keyset_id, 4, "rest-out-first", 11);
+    let (second_output_json, second_blinded, second_blinding) =
+        blinded_output(keyset_id, 4, "rest-out-second", 12);
+
+    let (status, swapped) = post_json(
+        &served,
+        "/v1/swap",
+        &serde_json::json!({
+            "inputs": [input_proof],
+            "outputs": [first_output_json, second_output_json],
+        }),
+    )
+    .await;
+    assert_eq!(status, axum::http::StatusCode::OK, "{swapped}");
+    let signatures = swapped["signatures"].as_array().unwrap();
+    assert_eq!(signatures.len(), 2);
+
+    let mut unblinded_first = None;
+    let mut unblinded_second = None;
+    for (index, (blinded_point, blinding)) in
+        [(first_blinded, first_blinding), (second_blinded, second_blinding)].into_iter().enumerate()
+    {
+        let entry = &signatures[index];
+        assert_eq!(entry["amount"], 4);
+        assert_eq!(entry["id"], keyset_id_hex);
+        let blinded_signature = cashu::Point::from_hex(entry["C_"].as_str().unwrap()).unwrap();
+        let dleq = cashu::DleqProof {
+            e: cashu::Scalar::from_hex(entry["dleq"]["e"].as_str().unwrap()).unwrap(),
+            s: cashu::Scalar::from_hex(entry["dleq"]["s"].as_str().unwrap()).unwrap(),
+        };
+        cashu::verify_dleq_blind_signature(
+            &mint_public_key_four,
+            &blinded_point,
+            &blinded_signature,
+            &dleq,
+        )
+        .unwrap();
+        let unblinded =
+            cashu::unblind(&blinded_signature, &blinding, &mint_public_key_four).unwrap();
+        if index == 0 {
+            unblinded_first = Some(unblinded);
+        } else {
+            unblinded_second = Some(unblinded);
+        }
+    }
+
+    let unspent_hashed_secret = cashu::hash_to_curve(b"rest-unspent").unwrap();
+    let (status, after_state) = post_json(
+        &served,
+        "/v1/checkstate",
+        &serde_json::json!({
+            "Ys": [
+                input_hashed_secret.to_hex(),
+                unspent_hashed_secret.to_hex(),
+                input_hashed_secret.to_hex(),
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(status, axum::http::StatusCode::OK);
+    assert_eq!(after_state["states"].as_array().unwrap().len(), 3);
+    assert_eq!(after_state["states"][0]["state"], "SPENT");
+    assert_eq!(after_state["states"][0]["witness"], "{\"signatures\":[\"aa\"]}");
+    assert_eq!(after_state["states"][1]["state"], "UNSPENT");
+    assert_eq!(after_state["states"][1]["witness"], serde_json::Value::Null);
+    assert_eq!(after_state["states"][2]["state"], "SPENT");
+
+    let (unknown_output_json, _, _) = blinded_output(keyset_id, 4, "rest-never-signed", 13);
+    let placeholder_first = serde_json::json!({
+        "amount": 0,
+        "id": "placeholder",
+        "B_": first_blinded.to_hex(),
+    });
+    let (status, restored) = post_json(
+        &served,
+        "/v1/restore",
+        &serde_json::json!({
+            "outputs": [
+                placeholder_first,
+                unknown_output_json,
+                second_output_json,
+                first_output_json,
+            ],
+        }),
+    )
+    .await;
+    assert_eq!(status, axum::http::StatusCode::OK, "{restored}");
+    assert_eq!(
+        restored["outputs"],
+        serde_json::json!([first_output_json, second_output_json, first_output_json])
+    );
+    assert_eq!(
+        restored["signatures"],
+        serde_json::json!([signatures[0], signatures[1], signatures[0]])
+    );
+
+    let (retry_output_json, _, _) = blinded_output(keyset_id, 8, "rest-double-spend-out", 14);
+    let (status, double_spent) = post_json(
+        &served,
+        "/v1/swap",
+        &serde_json::json!({
+            "inputs": [input_proof],
+            "outputs": [retry_output_json],
+        }),
+    )
+    .await;
+    assert_eq!(status, axum::http::StatusCode::BAD_REQUEST);
+    assert_eq!(double_spent["code"], 11001, "{double_spent}");
+
+    let swapped_proof = serde_json::json!({
+        "amount": 4,
+        "id": keyset_id_hex,
+        "secret": "rest-out-first",
+        "C": unblinded_first.unwrap().to_hex(),
+    });
+    let (status, already_signed) = post_json(
+        &served,
+        "/v1/swap",
+        &serde_json::json!({
+            "inputs": [swapped_proof],
+            "outputs": [first_output_json],
+        }),
+    )
+    .await;
+    assert_eq!(status, axum::http::StatusCode::BAD_REQUEST);
+    assert_eq!(already_signed["code"], 11003, "{already_signed}");
+
+    let (status, unbalanced) = post_json(
+        &served,
+        "/v1/swap",
+        &serde_json::json!({
+            "inputs": [swapped_proof],
+            "outputs": [retry_output_json],
+        }),
+    )
+    .await;
+    assert_eq!(status, axum::http::StatusCode::BAD_REQUEST);
+    assert_eq!(unbalanced["code"], 11005, "{unbalanced}");
+
+    let mut admin =
+        crate::serve::rest_keysets_tests::AdminClient::connect(served.admin_url.clone())
+            .await
+            .unwrap();
+    let (first_token, _) = crate::serve::rest_keysets_tests::sign_in_and_change_password(
+        &mut admin,
+        &served,
+        ADMIN_EMAIL,
+    )
+    .await;
+    let (operator_token, operator_id) =
+        crate::serve::rest_keysets_tests::sign_in_and_change_password(
+            &mut admin,
+            &served,
+            OPERATOR_EMAIL,
+        )
+        .await;
+    admin
+        .grant_permission(crate::serve::rest_keysets_tests::with_token(
+            crate::proto::admin::GrantPermissionRequest {
+                public_id: operator_id,
+                method: "/cashu_mint.admin.v1.AdminService/RotateKeyset".to_owned(),
+                expiry: Some(crate::proto::admin::grant_permission_request::Expiry::Never(())),
+                proof: Some(crate::serve::rest_keysets_tests::password_proof(
+                    crate::serve::rest_keysets_tests::NEW,
+                )),
+            },
+            &first_token,
+        ))
+        .await
+        .unwrap();
+    let rotated = admin
+        .rotate_keyset(crate::serve::rest_keysets_tests::with_token(
+            crate::proto::admin::RotateKeysetRequest {
+                unit: "sat".to_owned(),
+                input_fee_parts_per_thousand: 1000,
+                proof: Some(crate::serve::rest_keysets_tests::password_proof(
+                    crate::serve::rest_keysets_tests::NEW,
+                )),
+            },
+            &operator_token,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    let fee_keyset_id = cashu::KeysetId::from_hex(&rotated.keyset_id).unwrap();
+
+    let (inactive_target, _, _) = blinded_output(keyset_id, 4, "rest-inactive-target", 15);
+    let (status, inactive_refused) = post_json(
+        &served,
+        "/v1/swap",
+        &serde_json::json!({
+            "inputs": [swapped_proof],
+            "outputs": [inactive_target],
+        }),
+    )
+    .await;
+    assert_eq!(status, axum::http::StatusCode::BAD_REQUEST);
+    assert_eq!(inactive_refused["code"], 12002, "{inactive_refused}");
+
+    let (migrated_output, _, migrated_blinding) =
+        blinded_output(fee_keyset_id, 4, "rest-migrated-four", 16);
+    let second_swapped_proof = serde_json::json!({
+        "amount": 4,
+        "id": keyset_id_hex,
+        "secret": "rest-out-second",
+        "C": unblinded_second.unwrap().to_hex(),
+    });
+    let (status, migrated) = post_json(
+        &served,
+        "/v1/swap",
+        &serde_json::json!({
+            "inputs": [second_swapped_proof],
+            "outputs": [migrated_output],
+        }),
+    )
+    .await;
+    assert_eq!(status, axum::http::StatusCode::OK, "{migrated}");
+
+    let (status, fee_keys_body) =
+        crate::serve::rest_keysets_tests::get_json(&served, "/v1/keys").await;
+    assert_eq!(status, axum::http::StatusCode::OK);
+    let fee_public_key_four =
+        cashu::Point::from_hex(fee_keys_body["keysets"][0]["keys"]["4"].as_str().unwrap()).unwrap();
+    let migrated_blinded_signature =
+        cashu::Point::from_hex(migrated["signatures"][0]["C_"].as_str().unwrap()).unwrap();
+    let migrated_signature =
+        cashu::unblind(&migrated_blinded_signature, &migrated_blinding, &fee_public_key_four)
+            .unwrap();
+    let fee_proof = serde_json::json!({
+        "amount": 4,
+        "id": rotated.keyset_id,
+        "secret": "rest-migrated-four",
+        "C": migrated_signature.to_hex(),
+    });
+
+    let (missing_fee_output, _, _) = blinded_output(fee_keyset_id, 4, "rest-missing-fee", 17);
+    let (status, missing_fee) = post_json(
+        &served,
+        "/v1/swap",
+        &serde_json::json!({
+            "inputs": [fee_proof],
+            "outputs": [missing_fee_output],
+        }),
+    )
+    .await;
+    assert_eq!(status, axum::http::StatusCode::BAD_REQUEST);
+    assert_eq!(missing_fee["code"], 11005, "{missing_fee}");
+
+    let (fee_paid_two, _, _) = blinded_output(fee_keyset_id, 2, "rest-fee-paid-2", 18);
+    let (fee_paid_one, _, _) = blinded_output(fee_keyset_id, 1, "rest-fee-paid-1", 19);
+    let (status, fee_paid) = post_json(
+        &served,
+        "/v1/swap",
+        &serde_json::json!({
+            "inputs": [fee_proof],
+            "outputs": [fee_paid_two, fee_paid_one],
+        }),
+    )
+    .await;
+    assert_eq!(status, axum::http::StatusCode::OK, "{fee_paid}");
+    assert_eq!(fee_paid["signatures"].as_array().unwrap().len(), 2);
+}
