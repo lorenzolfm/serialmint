@@ -7,6 +7,7 @@ mod melt;
 mod mint;
 mod samples;
 mod swap;
+mod ws;
 
 pub(crate) const BODY_MAX: std::num::NonZeroUsize = std::num::NonZeroUsize::new(64 * 1024).unwrap();
 
@@ -120,6 +121,7 @@ impl<C: InService + Clone> Served<C> {
 }
 
 fn app_routes(draining: stop::Draining) -> budgeted::BudgetedRouter<crate::state::AppState> {
+    let ws_draining = draining.clone();
     let readyz = move || {
         std::future::ready(if draining.has_begun() {
             Err(Refusal::new(axum::http::StatusCode::SERVICE_UNAVAILABLE, "the server is stopping"))
@@ -139,6 +141,7 @@ fn app_routes(draining: stop::Draining) -> budgeted::BudgetedRouter<crate::state
         .merge(swap::routes())
         .merge(mint::routes())
         .merge(melt::routes())
+        .merge(ws::routes(ws_draining))
 }
 
 async fn fallback_no_route() -> Refusal {
@@ -425,6 +428,7 @@ mod tests {
         let sample_watch = features::watch::Hub::stopped();
         let mint_quote_watch = features::watch::Hub::stopped();
         let melt_quote_watch = features::watch::Hub::stopped();
+        let proof_state_watch = features::watch::Hub::stopped();
         let state = crate::state::AppState {
             database: database.unwrap(),
             cipher,
@@ -434,6 +438,7 @@ mod tests {
             sample_watch,
             mint_quote_watch,
             melt_quote_watch,
+            proof_state_watch,
         };
         let router = crate::rest::router(state, draining);
         let readyz =

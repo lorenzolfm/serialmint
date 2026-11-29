@@ -31,7 +31,7 @@ struct PostMeltQuoteBolt11Body {
 }
 
 #[derive(serde::Serialize)]
-struct PostMeltQuoteBolt11Response {
+pub(crate) struct PostMeltQuoteBolt11Response {
     quote: String,
     request: String,
     amount: u64,
@@ -47,6 +47,8 @@ struct PostMeltQuoteBolt11Response {
 
 #[derive(serde::Deserialize)]
 struct BlankOutputBody {
+    #[serde(default)]
+    amount: u64,
     #[serde(rename = "id")]
     keyset_id: String,
     #[serde(rename = "B_")]
@@ -85,7 +87,7 @@ fn prefers_respond_async(headers: &axum::http::HeaderMap) -> bool {
         })
 }
 
-fn format_quote_response(
+pub(crate) fn format_quote_response(
     quote_id: features::melt::MeltQuoteId,
     quote: &database::queries::melt_quotes::MeltQuote,
     change: Vec<features::swap::IssuedSignature>,
@@ -190,7 +192,7 @@ async fn get_melt_quote(
 fn parse_blank_output(
     body: BlankOutputBody,
 ) -> Result<features::melt::BlankOutputInput, crate::rest::cashu::CashuRefusal> {
-    let BlankOutputBody { keyset_id, blinded_message } = body;
+    let BlankOutputBody { amount, keyset_id, blinded_message } = body;
     let Ok(keyset_id) = cashu::KeysetId::from_hex(&keyset_id) else {
         return Err(crate::rest::cashu::CashuRefusal::protocol(
             crate::rest::cashu::CashuProtocolError::UnknownKeyset,
@@ -201,7 +203,7 @@ fn parse_blank_output(
             crate::rest::cashu::CashuProtocolError::ProofVerificationFailed,
         ));
     };
-    Ok(features::melt::BlankOutputInput { keyset_id, blinded_message })
+    Ok(features::melt::BlankOutputInput { amount, keyset_id, blinded_message })
 }
 
 async fn post_melt(
@@ -254,6 +256,9 @@ async fn post_melt(
 
     let pending_quote = match outcome {
         features::melt::MeltOutcome::Sent { quote } => quote,
+        features::melt::MeltOutcome::Replayed { quote, change } => {
+            return Ok(axum::Json(format_quote_response(quote_id, &quote, change)));
+        },
         features::melt::MeltOutcome::NotFound => {
             return Err(crate::rest::cashu::CashuRefusal::protocol(
                 crate::rest::cashu::CashuProtocolError::UnknownQuote,
