@@ -69,10 +69,21 @@ async fn serve(
         cipher,
         indexes,
         mint_keys,
+        lnd_endpoint,
+        lnd_tls_certificate,
+        lnd_macaroon,
         drain_window,
         migrate_wait,
         telemetry,
     } = settings;
+    let lightning: std::sync::Arc<dyn cashu_mint::lightning::Lightning> = std::sync::Arc::new(
+        cashu_mint::lightning::LndClient::connect_lazy(
+            &lnd_endpoint,
+            &lnd_tls_certificate,
+            lnd_macaroon.into_exposed(),
+        )
+        .map_err(|error| format!("LND: {error}"))?,
+    );
     let (cipher, indexes, mint_keys) =
         (std::sync::Arc::new(cipher), std::sync::Arc::new(indexes), std::sync::Arc::new(mint_keys));
     let schedule = cashu_mint::cron::Schedule::new(cashu_mint::crons::CRONS)
@@ -87,6 +98,7 @@ async fn serve(
     let telemetry = telemetry::init(telemetry)?;
     let mut watches = cashu_mint::watch::Builder::new();
     let sample_watch = watches.hub::<features::samples::Archival>();
+    let mint_quote_watch = watches.hub::<features::mint::MintQuoteWatch>();
     let watches = watches.build();
     let admin = handlers::grpc::admin::AdminState {
         database: databases.admin.pool(),
@@ -106,6 +118,7 @@ async fn serve(
         mint_keys,
         mint_version: env!("CARGO_PKG_VERSION"),
         sample_watch,
+        mint_quote_watch,
     };
     let ran = 'ran: {
         let failed = |error: &dyn std::fmt::Display| {
@@ -212,12 +225,18 @@ async fn serve(
             databases.sessions.clone(),
             draining.clone(),
         );
-        let (cron_context, crons_draining) =
-            (cashu_mint::cron::Context { database: databases.crons.clone() }, draining.clone());
+        let (cron_context, crons_draining) = (
+            cashu_mint::cron::Context {
+                database: databases.crons.clone(),
+                lightning: std::sync::Arc::clone(&lightning),
+            },
+            draining.clone(),
+        );
         tasks.spawn("crons", |stop| {
             cashu_mint::cron::run(schedule, cron_context, crons_draining, stop)
         });
-        let outbox_context = cashu_mint::outbox::Context { database: databases.outbox.clone() };
+        let outbox_context =
+            cashu_mint::outbox::Context { database: databases.outbox.clone(), lightning };
         let outbox_sessions = databases.sessions.clone();
         let outbox_addresses = outbox.addresses();
         tasks.spawn("outbox", |stop| {
