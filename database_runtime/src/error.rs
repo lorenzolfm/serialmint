@@ -108,6 +108,17 @@ impl Error {
         )
     }
 
+    #[must_use]
+    pub fn unique_violation_constraint(&self) -> Option<&str> {
+        match self {
+            Self::Query(diesel::result::Error::DatabaseError(
+                diesel::result::DatabaseErrorKind::UniqueViolation,
+                info,
+            )) => info.constraint_name(),
+            _ => None,
+        }
+    }
+
     pub(crate) fn serialization_failure(self) -> Result<SerializationFailure, Self> {
         if self.is_serialization_failure() { Ok(SerializationFailure(self)) } else { Err(self) }
     }

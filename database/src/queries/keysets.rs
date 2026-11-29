@@ -16,57 +16,6 @@ const _: () = assert!(DERIVATION_INDEX_MAX == 999 && KEYSETS_MAX.get() == 1000);
     Copy,
     PartialEq,
     Eq,
-    Hash,
-    diesel::expression::AsExpression,
-    diesel::deserialize::FromSqlRow,
-)]
-#[diesel(sql_type = crate::schema::sql_types::CashuKeysetId)]
-struct StoredKeysetId(cashu::KeysetId);
-
-impl StoredKeysetId {
-    const fn new(keyset_id: cashu::KeysetId) -> Self {
-        Self(keyset_id)
-    }
-
-    const fn get(self) -> cashu::KeysetId {
-        self.0
-    }
-}
-
-impl diesel::serialize::ToSql<crate::schema::sql_types::CashuKeysetId, diesel::pg::Pg>
-    for StoredKeysetId
-{
-    fn to_sql<'bytes>(
-        &'bytes self,
-        out: &mut diesel::serialize::Output<'bytes, '_, diesel::pg::Pg>,
-    ) -> diesel::serialize::Result {
-        diesel::serialize::ToSql::<diesel::sql_types::Binary, diesel::pg::Pg>::to_sql(
-            self.0.as_bytes(),
-            &mut out.reborrow(),
-        )
-    }
-}
-
-impl diesel::deserialize::FromSql<crate::schema::sql_types::CashuKeysetId, diesel::pg::Pg>
-    for StoredKeysetId
-{
-    fn from_sql(bytes: diesel::pg::PgValue<'_>) -> diesel::deserialize::Result<Self> {
-        let raw: Vec<u8> =
-            diesel::deserialize::FromSql::<diesel::sql_types::Binary, diesel::pg::Pg>::from_sql(
-                bytes,
-            )?;
-        cashu::KeysetId::from_bytes(&raw)
-            .map(Self)
-            .map_err(|error| format!("a cashu_keyset_id that is invalid: {error}").into())
-    }
-}
-
-#[derive(
-    Debug,
-    Clone,
-    Copy,
-    PartialEq,
-    Eq,
     PartialOrd,
     Ord,
     Hash,
@@ -192,7 +141,7 @@ impl Keyset {
 #[diesel(table_name = crate::schema::keysets, check_for_backend(diesel::pg::Pg))]
 struct Row {
     id: crate::types::KeysetRowId,
-    keyset_id: StoredKeysetId,
+    keyset_id: crate::queries::cashu_types::StoredKeysetId,
     unit: MintUnit,
     derivation_index: crate::types::NonNegativeInteger,
     input_fee_parts_per_thousand: crate::types::NonNegativeInteger,
@@ -260,7 +209,10 @@ pub async fn find_by_keyset_id(
     keyset_id: cashu::KeysetId,
 ) -> Result<Option<Keyset>, crate::Error> {
     let row: Option<Row> = crate::schema::keysets::table
-        .filter(crate::schema::keysets::keyset_id.eq(StoredKeysetId::new(keyset_id)))
+        .filter(
+            crate::schema::keysets::keyset_id
+                .eq(crate::queries::cashu_types::StoredKeysetId::new(keyset_id)),
+        )
         .select(Row::as_select())
         .load_at_most_one(connection)
         .await?;
@@ -291,7 +243,8 @@ pub async fn create_initial(
         .unwrap_or_else(|_| unreachable!("zero is non-negative"));
     let row: Option<Row> = diesel::insert_into(crate::schema::keysets::table)
         .values((
-            crate::schema::keysets::keyset_id.eq(StoredKeysetId::new(keyset_id)),
+            crate::schema::keysets::keyset_id
+                .eq(crate::queries::cashu_types::StoredKeysetId::new(keyset_id)),
             crate::schema::keysets::unit.eq(unit),
             crate::schema::keysets::derivation_index.eq(derivation_index),
             crate::schema::keysets::input_fee_parts_per_thousand.eq(input_fee_parts_per_thousand),
@@ -346,7 +299,8 @@ pub async fn create_rotated(
         .unwrap_or_else(|_| unreachable!("positive_integer is non-negative"));
     let row: Row = diesel::insert_into(crate::schema::keysets::table)
         .values((
-            crate::schema::keysets::keyset_id.eq(StoredKeysetId::new(keyset_id)),
+            crate::schema::keysets::keyset_id
+                .eq(crate::queries::cashu_types::StoredKeysetId::new(keyset_id)),
             crate::schema::keysets::unit.eq(unit),
             crate::schema::keysets::derivation_index.eq(derivation_index),
             crate::schema::keysets::input_fee_parts_per_thousand.eq(input_fee_parts_per_thousand),
