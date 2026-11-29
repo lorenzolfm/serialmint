@@ -402,6 +402,7 @@ pub enum MintOutcome {
     AmountOutOfRange,
     Unbalanced,
     AlreadySigned,
+    OutputsPending,
 }
 
 #[derive(Debug)]
@@ -578,6 +579,14 @@ async fn execute_mint_transaction(
     if !existing_signatures.is_empty() {
         return Ok(Ok(MintOutcome::AlreadySigned));
     }
+    let pending_change = database::queries::melt_quotes::find_change_outputs_by_blinded_messages(
+        connection,
+        &blinded_messages,
+    )
+    .await?;
+    if !pending_change.is_empty() {
+        return Ok(Ok(MintOutcome::OutputsPending));
+    }
 
     let mut new_signatures = Vec::with_capacity(prepared_outputs.len());
     let mut issued = Vec::with_capacity(prepared_outputs.len());
@@ -624,7 +633,7 @@ async fn execute_mint_transaction(
     database::queries::blind_signatures::insert_batch(
         connection,
         &new_signatures,
-        Some(quote.id()),
+        database::queries::blind_signatures::SignatureQuote::Mint(quote.id()),
     )
     .await?;
 
