@@ -9,6 +9,7 @@ publish = false
 [dependencies]
 axum = { workspace = true, features = ["tokio"] }
 blind_index = { workspace = true }
+cashu = { workspace = true }
 database = { workspace = true }
 database_runtime = { workspace = true }
 features = { workspace = true }
@@ -45,6 +46,7 @@ zeroize = { workspace = true }
 argon2 = { workspace = true }
 base64 = { workspace = true }
 blind_index = { workspace = true, features = ["testing"] }
+cashu = { workspace = true, features = ["testing"] }
 database = { workspace = true, features = ["testing"] }
 database_runtime = { workspace = true, features = ["testing"] }
 deadpool = { workspace = true, features = ["managed"] }

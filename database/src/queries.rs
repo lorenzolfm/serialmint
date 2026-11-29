@@ -10,6 +10,7 @@ pub mod admin_users;
 pub mod cron_runs;
 pub mod crons;
 pub mod key_checks;
+pub mod keysets;
 pub mod outbox;
 pub mod samples;
 

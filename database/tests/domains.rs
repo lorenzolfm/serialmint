@@ -756,3 +756,42 @@ fn a_credential_id_is_one_exactly_when_the_domain_takes_it() {
     )
     .unwrap();
 }
+
+#[test]
+fn a_cashu_keyset_id_is_v1_or_v2_exactly_when_the_domain_takes_it() {
+    let length = proptest::prop_oneof![
+        3 => proptest::strategy::Just(cashu::KEYSET_ID_V1_BYTES),
+        3 => proptest::strategy::Just(cashu::KEYSET_ID_V2_BYTES),
+        1 => proptest::strategy::Just(0),
+        1 => 1..cashu::KEYSET_ID_V2_BYTES + 4,
+    ];
+    let version = proptest::prop_oneof![
+        3 => proptest::strategy::Just(0x00_u8),
+        3 => proptest::strategy::Just(0x01_u8),
+        1 => proptest::arbitrary::any::<u8>(),
+    ];
+    let strategy = (length, version).prop_flat_map(|(length, version)| {
+        proptest::collection::vec(proptest::arbitrary::any::<u8>(), length).prop_map(
+            move |mut bytes| {
+                if let Some(first) = bytes.first_mut() {
+                    *first = version;
+                }
+                bytes
+            },
+        )
+    });
+    agrees(
+        &strategy,
+        "SELECT $1::bytea::cashu_keyset_id",
+        Clone::clone,
+        |bytes| cashu::KeysetId::from_bytes(&bytes).is_ok(),
+        |bytes| match (bytes.len(), bytes.first()) {
+            (cashu::KEYSET_ID_V1_BYTES, Some(0x00)) => "v1",
+            (cashu::KEYSET_ID_V2_BYTES, Some(0x01)) => "v2",
+            (cashu::KEYSET_ID_V1_BYTES | cashu::KEYSET_ID_V2_BYTES, _) => "wrong version",
+            _ => "wrong length",
+        },
+        &["v1", "v2", "wrong version", "wrong length"],
+    )
+    .unwrap();
+}
