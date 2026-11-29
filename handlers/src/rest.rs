@@ -2,6 +2,7 @@ use axum::extract::FromRequest as _;
 
 mod cashu;
 mod keysets;
+mod mint;
 mod samples;
 mod swap;
 
@@ -103,7 +104,11 @@ fn app_routes(draining: stop::Draining) -> budgeted::BudgetedRouter<crate::state
             .route("/healthz", axum::routing::get(healthz))
             .route("/readyz", axum::routing::get(readyz)),
     );
-    probes.merge(samples::routes()).merge(keysets::routes()).merge(swap::routes())
+    probes
+        .merge(samples::routes())
+        .merge(keysets::routes())
+        .merge(swap::routes())
+        .merge(mint::routes())
 }
 
 fn with_fallbacks<S: Clone + Send + Sync + 'static>(
@@ -356,6 +361,7 @@ mod tests {
         let mint_keys =
             std::sync::Arc::new(features::keysets::MintKeys::new(cashu::testing::seed()).unwrap());
         let sample_watch = features::watch::Hub::stopped();
+        let mint_quote_watch = features::watch::Hub::stopped();
         let state = crate::state::AppState {
             database: database.unwrap(),
             cipher,
@@ -363,6 +369,7 @@ mod tests {
             mint_keys,
             mint_version: env!("CARGO_PKG_VERSION"),
             sample_watch,
+            mint_quote_watch,
         };
         let router = crate::rest::router(state, draining);
         let readyz =

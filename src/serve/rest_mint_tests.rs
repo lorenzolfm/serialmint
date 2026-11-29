@@ -1,0 +1,240 @@
+async fn post_json(
+    served: &crate::testing::Served,
+    path: &str,
+    body: &serde_json::Value,
+) -> (axum::http::StatusCode, serde_json::Value) {
+    let request = axum::http::Request::post(path)
+        .header(axum::http::header::CONTENT_TYPE, "application/json")
+        .body(axum::body::Body::from(body.to_string()))
+        .unwrap();
+    let response = served.rest(request).await;
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    (status, json)
+}
+
+fn blind_output(label: &str) -> (String, cashu::Scalar, cashu::Point) {
+    let secret = format!("rest-mint-secret-{label}");
+    let mut bytes = [0_u8; 32];
+    for (slot, byte) in bytes.iter_mut().zip(label.as_bytes().iter().cycle()) {
+        *slot = byte.wrapping_add(31);
+    }
+    bytes[0] |= 1;
+    let blinding = cashu::Scalar::from_bytes(&bytes).unwrap();
+    let blinded = cashu::blind(secret.as_bytes(), &blinding).unwrap();
+    (secret, blinding, blinded)
+}
+
+#[tokio::test]
+async fn mint_quote_outbox_watch_settle_mint_dleq_and_swap_end_to_end() {
+    let lightning = std::sync::Arc::new(cashu_mint::lightning::FakeLightning::new());
+    let served = crate::testing::Served::start_with_lightning(std::sync::Arc::clone(&lightning))
+        .await
+        .unwrap();
+
+    let (status, keys_body) = crate::serve::rest_keysets_tests::get_json(&served, "/v1/keys").await;
+    assert_eq!(status, axum::http::StatusCode::OK);
+    let keyset_id = keys_body["keysets"][0]["id"].as_str().unwrap().to_owned();
+    let public_key_eight =
+        cashu::Point::from_hex(keys_body["keysets"][0]["keys"]["8"].as_str().unwrap()).unwrap();
+    let public_key_two =
+        cashu::Point::from_hex(keys_body["keysets"][0]["keys"]["2"].as_str().unwrap()).unwrap();
+
+    let (status, quoted) = post_json(
+        &served,
+        "/v1/mint/quote/bolt11",
+        &serde_json::json!({
+            "amount": 10,
+            "unit": "sat",
+            "description": "mint e2e",
+        }),
+    )
+    .await;
+    assert_eq!(status, axum::http::StatusCode::OK, "{quoted}");
+    let quote_id = quoted["quote"].as_str().unwrap().to_owned();
+    assert!(features::mint::QuoteId::parse(&quote_id).is_ok(), "{quote_id}");
+    assert_eq!(quoted["request"], "lnbcrt10n1p0fake1");
+    assert_eq!(quoted["amount"], 10);
+    assert_eq!(quoted["unit"], "sat");
+    assert_eq!(quoted["method"], "bolt11");
+    assert_eq!(quoted["amount_paid"], 0);
+    assert_eq!(quoted["amount_issued"], 0);
+    assert_eq!(quoted["state"], "UNPAID");
+    let updated_initial = quoted["updated_at"].as_i64().unwrap();
+    assert!(quoted["expiry"].as_i64().unwrap() > updated_initial);
+
+    let (payment_hash, invoice_amount, invoice_memo) = lightning.last_invoice().unwrap();
+    assert_eq!(invoice_amount, 10);
+    assert_eq!(invoice_memo, "mint e2e");
+
+    let quote_path = format!("/v1/mint/quote/bolt11/{quote_id}");
+    let (status, polled) = crate::serve::rest_keysets_tests::get_json(&served, &quote_path).await;
+    assert_eq!(status, axum::http::StatusCode::OK);
+    assert_eq!(polled, quoted);
+
+    let (secret_eight, blinding_eight, blinded_eight) = blind_output("eight");
+    let (secret_two, blinding_two, blinded_two) = blind_output("two");
+    let outputs_payload = serde_json::json!([
+        { "amount": 8, "id": keyset_id, "B_": blinded_eight.to_hex() },
+        { "amount": 2, "id": keyset_id, "B_": blinded_two.to_hex() },
+    ]);
+
+    let (status, unpaid_error) = post_json(
+        &served,
+        "/v1/mint/bolt11",
+        &serde_json::json!({ "quote": quote_id, "outputs": outputs_payload }),
+    )
+    .await;
+    assert_eq!(status, axum::http::StatusCode::BAD_REQUEST);
+    assert_eq!(unpaid_error["code"], 20001);
+
+    let settle_index = lightning.settle(payment_hash);
+    assert_eq!(settle_index, 1);
+    let settled = served.settle_mint_invoices().await.unwrap();
+    assert_eq!(settled, features::mint::PaidOutcome { credited: 1, cursor: Some(1) });
+
+    let (status, paid_quote) =
+        crate::serve::rest_keysets_tests::get_json(&served, &quote_path).await;
+    assert_eq!(status, axum::http::StatusCode::OK);
+    assert_eq!(paid_quote["state"], "PAID");
+    assert_eq!(paid_quote["amount_paid"], 10);
+    assert_eq!(paid_quote["amount_issued"], 0);
+    let updated_paid = paid_quote["updated_at"].as_i64().unwrap();
+    assert!(updated_paid > updated_initial);
+
+    let (status, minted) = post_json(
+        &served,
+        "/v1/mint/bolt11",
+        &serde_json::json!({ "quote": quote_id, "outputs": outputs_payload }),
+    )
+    .await;
+    assert_eq!(status, axum::http::StatusCode::OK, "{minted}");
+    let signatures = minted["signatures"].as_array().unwrap();
+    assert_eq!(signatures.len(), 2);
+
+    let unblind_and_verify = |signature_json: &serde_json::Value,
+                              blinded: &cashu::Point,
+                              blinding: &cashu::Scalar,
+                              mint_public_key: &cashu::Point,
+                              secret: &str| {
+        let blinded_signature =
+            cashu::Point::from_hex(signature_json["C_"].as_str().unwrap()).unwrap();
+        let dleq = cashu::DleqProof {
+            e: cashu::Scalar::from_hex(signature_json["dleq"]["e"].as_str().unwrap()).unwrap(),
+            s: cashu::Scalar::from_hex(signature_json["dleq"]["s"].as_str().unwrap()).unwrap(),
+        };
+        cashu::verify_dleq_blind_signature(mint_public_key, blinded, &blinded_signature, &dleq)
+            .unwrap();
+        let unblinded = cashu::unblind(&blinded_signature, blinding, mint_public_key).unwrap();
+        cashu::verify_dleq_proof(mint_public_key, secret.as_bytes(), &unblinded, blinding, &dleq)
+            .unwrap();
+        unblinded
+    };
+
+    let signature_eight = unblind_and_verify(
+        &signatures[0],
+        &blinded_eight,
+        &blinding_eight,
+        &public_key_eight,
+        &secret_eight,
+    );
+    let signature_two = unblind_and_verify(
+        &signatures[1],
+        &blinded_two,
+        &blinding_two,
+        &public_key_two,
+        &secret_two,
+    );
+
+    let (status, issued_quote) =
+        crate::serve::rest_keysets_tests::get_json(&served, &quote_path).await;
+    assert_eq!(status, axum::http::StatusCode::OK);
+    assert_eq!(issued_quote["state"], "ISSUED");
+    assert_eq!(issued_quote["amount_paid"], 10);
+    assert_eq!(issued_quote["amount_issued"], 10);
+    assert!(issued_quote["updated_at"].as_i64().unwrap() > updated_paid);
+
+    let (_, _, extra_blinded) = blind_output("extra");
+    let (status, already_issued) = post_json(
+        &served,
+        "/v1/mint/bolt11",
+        &serde_json::json!({
+            "quote": quote_id,
+            "outputs": [{ "amount": 2, "id": keyset_id, "B_": extra_blinded.to_hex() }],
+        }),
+    )
+    .await;
+    assert_eq!(status, axum::http::StatusCode::BAD_REQUEST);
+    assert_eq!(already_issued["code"], 20002);
+
+    let (_, _, swapped_eight) = blind_output("swapped-eight");
+    let (_, _, swapped_two) = blind_output("swapped-two");
+    let (status, swapped) = post_json(
+        &served,
+        "/v1/swap",
+        &serde_json::json!({
+            "inputs": [
+                {
+                    "amount": 8,
+                    "id": keyset_id,
+                    "secret": secret_eight,
+                    "C": signature_eight.to_hex(),
+                },
+                {
+                    "amount": 2,
+                    "id": keyset_id,
+                    "secret": secret_two,
+                    "C": signature_two.to_hex(),
+                },
+            ],
+            "outputs": [
+                { "amount": 8, "id": keyset_id, "B_": swapped_eight.to_hex() },
+                { "amount": 2, "id": keyset_id, "B_": swapped_two.to_hex() },
+            ],
+        }),
+    )
+    .await;
+    assert_eq!(status, axum::http::StatusCode::OK, "{swapped}");
+    assert_eq!(swapped["signatures"].as_array().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn mint_routes_enforce_validation_errors_and_service_unavailable_on_lnd_failure() {
+    let lightning = std::sync::Arc::new(cashu_mint::lightning::FakeLightning::failing("lnd down"));
+    let served = crate::testing::Served::start_with_lightning(std::sync::Arc::clone(&lightning))
+        .await
+        .unwrap();
+
+    let (status, bad_unit) = post_json(
+        &served,
+        "/v1/mint/quote/bolt11",
+        &serde_json::json!({ "amount": 10, "unit": "usd" }),
+    )
+    .await;
+    assert_eq!(status, axum::http::StatusCode::BAD_REQUEST);
+    assert_eq!(bad_unit["code"], 11013);
+
+    let (status, bad_amount) = post_json(
+        &served,
+        "/v1/mint/quote/bolt11",
+        &serde_json::json!({ "amount": 0, "unit": "sat" }),
+    )
+    .await;
+    assert_eq!(status, axum::http::StatusCode::BAD_REQUEST);
+    assert_eq!(bad_amount["code"], 11006);
+
+    let (status, unknown_poll) =
+        crate::serve::rest_keysets_tests::get_json(&served, "/v1/mint/quote/bolt11/not-a-uuid")
+            .await;
+    assert_eq!(status, axum::http::StatusCode::BAD_REQUEST);
+    assert_eq!(unknown_poll["code"], 50000);
+
+    let (status, unavailable) = post_json(
+        &served,
+        "/v1/mint/quote/bolt11",
+        &serde_json::json!({ "amount": 10, "unit": "sat" }),
+    )
+    .await;
+    assert_eq!(status, axum::http::StatusCode::SERVICE_UNAVAILABLE, "{unavailable}");
+}

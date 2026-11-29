@@ -10,10 +10,15 @@ pub(crate) enum CashuProtocolError {
     DuplicateOutputs,
     MultipleUnits,
     UnitMismatch,
+    UnitUnsupported,
     MaxInputsExceeded,
     MaxOutputsExceeded,
     UnknownKeyset,
     InactiveKeyset,
+    QuoteNotPaid,
+    QuoteAlreadyIssued,
+    QuoteExpired,
+    UnknownQuote,
 }
 
 impl CashuProtocolError {
@@ -29,10 +34,15 @@ impl CashuProtocolError {
             Self::DuplicateOutputs => 11008,
             Self::MultipleUnits => 11009,
             Self::UnitMismatch => 11010,
+            Self::UnitUnsupported => 11013,
             Self::MaxInputsExceeded => 11014,
             Self::MaxOutputsExceeded => 11015,
             Self::UnknownKeyset => 12001,
             Self::InactiveKeyset => 12002,
+            Self::QuoteNotPaid => 20001,
+            Self::QuoteAlreadyIssued => 20002,
+            Self::QuoteExpired => 20007,
+            Self::UnknownQuote => 50000,
         }
     }
 
@@ -48,10 +58,15 @@ impl CashuProtocolError {
             Self::DuplicateOutputs => "duplicate outputs provided",
             Self::MultipleUnits => "inputs or outputs of multiple units",
             Self::UnitMismatch => "inputs and outputs not of same unit",
+            Self::UnitUnsupported => "unit in request is not supported",
             Self::MaxInputsExceeded => "max inputs exceeded",
             Self::MaxOutputsExceeded => "max outputs exceeded",
             Self::UnknownKeyset => "keyset is not known",
             Self::InactiveKeyset => "keyset is inactive, cannot sign messages",
+            Self::QuoteNotPaid => "quote request is not paid",
+            Self::QuoteAlreadyIssued => "quote has already been issued",
+            Self::QuoteExpired => "quote is expired",
+            Self::UnknownQuote => "unknown quote",
         }
     }
 }
@@ -73,6 +88,20 @@ impl CashuRefusal {
     pub(crate) fn internal() -> Self {
         Self::Transport(crate::rest::Refusal::internal())
     }
+
+    pub(crate) fn service_unavailable(message: &'static str) -> Self {
+        Self::Transport(crate::rest::Refusal::new(
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            message,
+        ))
+    }
+
+    pub(crate) fn unprocessable(message: impl Into<String>) -> Self {
+        Self::Transport(crate::rest::Refusal::new(
+            axum::http::StatusCode::UNPROCESSABLE_ENTITY,
+            message,
+        ))
+    }
 }
 
 #[derive(serde::Serialize)]
@@ -92,4 +121,55 @@ impl axum::response::IntoResponse for CashuRefusal {
             Self::Transport(refusal) => refusal.into_response(),
         }
     }
+}
+
+#[derive(serde::Deserialize, serde::Serialize)]
+pub(crate) struct BlindedMessageBody {
+    pub(crate) amount: u64,
+    #[serde(rename = "id")]
+    pub(crate) keyset_id: String,
+    #[serde(rename = "B_")]
+    pub(crate) blinded_message: String,
+}
+
+#[derive(serde::Serialize)]
+pub(crate) struct DleqBody {
+    #[serde(rename = "e")]
+    pub(crate) challenge: String,
+    #[serde(rename = "s")]
+    pub(crate) response: String,
+}
+
+#[derive(serde::Serialize)]
+pub(crate) struct BlindSignatureBody {
+    pub(crate) amount: u64,
+    #[serde(rename = "id")]
+    pub(crate) keyset_id: String,
+    #[serde(rename = "C_")]
+    pub(crate) blinded_signature: String,
+    pub(crate) dleq: DleqBody,
+}
+
+pub(crate) fn format_signature(signature: features::swap::IssuedSignature) -> BlindSignatureBody {
+    BlindSignatureBody {
+        amount: signature.amount,
+        keyset_id: signature.keyset_id.to_hex(),
+        blinded_signature: signature.blinded_signature.to_hex(),
+        dleq: DleqBody {
+            challenge: signature.dleq.e.to_hex(),
+            response: signature.dleq.s.to_hex(),
+        },
+    }
+}
+
+pub(crate) fn parse_blinded_message(
+    body: &BlindedMessageBody,
+) -> Result<features::swap::BlindedMessageInput, CashuRefusal> {
+    let Ok(keyset_id) = cashu::KeysetId::from_hex(&body.keyset_id) else {
+        return Err(CashuRefusal::protocol(CashuProtocolError::UnknownKeyset));
+    };
+    let Ok(blinded_message) = cashu::Point::from_hex(&body.blinded_message) else {
+        return Err(CashuRefusal::protocol(CashuProtocolError::ProofVerificationFailed));
+    };
+    Ok(features::swap::BlindedMessageInput { amount: body.amount, keyset_id, blinded_message })
 }

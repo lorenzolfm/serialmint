@@ -24,48 +24,21 @@ struct ProofBody {
     witness: Option<String>,
 }
 
-#[derive(serde::Deserialize, serde::Serialize)]
-struct BlindedMessageBody {
-    amount: u64,
-    #[serde(rename = "id")]
-    keyset_id: String,
-    #[serde(rename = "B_")]
-    blinded_message: String,
-}
-
 #[derive(serde::Deserialize)]
 struct RestoreOutputBody {
     #[serde(rename = "B_")]
     blinded_message: String,
 }
 
-#[derive(serde::Serialize)]
-struct DleqBody {
-    #[serde(rename = "e")]
-    challenge: String,
-    #[serde(rename = "s")]
-    response: String,
-}
-
-#[derive(serde::Serialize)]
-struct BlindSignatureBody {
-    amount: u64,
-    #[serde(rename = "id")]
-    keyset_id: String,
-    #[serde(rename = "C_")]
-    blinded_signature: String,
-    dleq: DleqBody,
-}
-
 #[derive(serde::Deserialize)]
 struct PostSwapBody {
     inputs: Vec<ProofBody>,
-    outputs: Vec<BlindedMessageBody>,
+    outputs: Vec<crate::rest::cashu::BlindedMessageBody>,
 }
 
 #[derive(serde::Serialize)]
 struct PostSwapResponse {
-    signatures: Vec<BlindSignatureBody>,
+    signatures: Vec<crate::rest::cashu::BlindSignatureBody>,
 }
 
 #[derive(serde::Deserialize)]
@@ -94,36 +67,8 @@ struct PostRestoreBody {
 
 #[derive(serde::Serialize)]
 struct PostRestoreResponse {
-    outputs: Vec<BlindedMessageBody>,
-    signatures: Vec<BlindSignatureBody>,
-}
-
-fn format_signature(signature: features::swap::IssuedSignature) -> BlindSignatureBody {
-    BlindSignatureBody {
-        amount: signature.amount,
-        keyset_id: signature.keyset_id.to_hex(),
-        blinded_signature: signature.blinded_signature.to_hex(),
-        dleq: DleqBody {
-            challenge: signature.dleq.e.to_hex(),
-            response: signature.dleq.s.to_hex(),
-        },
-    }
-}
-
-fn parse_blinded_message(
-    body: &BlindedMessageBody,
-) -> Result<features::swap::BlindedMessageInput, crate::rest::cashu::CashuRefusal> {
-    let Ok(keyset_id) = cashu::KeysetId::from_hex(&body.keyset_id) else {
-        return Err(crate::rest::cashu::CashuRefusal::protocol(
-            crate::rest::cashu::CashuProtocolError::UnknownKeyset,
-        ));
-    };
-    let Ok(blinded_message) = cashu::Point::from_hex(&body.blinded_message) else {
-        return Err(crate::rest::cashu::CashuRefusal::protocol(
-            crate::rest::cashu::CashuProtocolError::ProofVerificationFailed,
-        ));
-    };
-    Ok(features::swap::BlindedMessageInput { amount: body.amount, keyset_id, blinded_message })
+    outputs: Vec<crate::rest::cashu::BlindedMessageBody>,
+    signatures: Vec<crate::rest::cashu::BlindSignatureBody>,
 }
 
 fn parse_proof(
@@ -199,14 +144,14 @@ async fn post_swap(
     let inputs: Vec<features::swap::ProofInput> =
         inputs.into_iter().map(parse_proof).collect::<Result<_, _>>()?;
     let outputs: Vec<features::swap::BlindedMessageInput> =
-        outputs.iter().map(parse_blinded_message).collect::<Result<_, _>>()?;
+        outputs.iter().map(crate::rest::cashu::parse_blinded_message).collect::<Result<_, _>>()?;
 
     let outcome = features::swap::swap(&state.database, &state.mint_keys, inputs, outputs)
         .await
         .map_err(|error| swap_error_refusal(&error))?;
     match outcome {
         features::swap::SwapOutcome::Swapped(signatures) => Ok(axum::Json(PostSwapResponse {
-            signatures: signatures.into_iter().map(format_signature).collect(),
+            signatures: signatures.into_iter().map(crate::rest::cashu::format_signature).collect(),
         })),
         features::swap::SwapOutcome::EmptyInputs
         | features::swap::SwapOutcome::EmptyOutputs
@@ -359,12 +304,12 @@ async fn post_restore(
             let mut restored_outputs = Vec::with_capacity(entries.len());
             let mut signatures = Vec::with_capacity(entries.len());
             for entry in entries {
-                restored_outputs.push(BlindedMessageBody {
+                restored_outputs.push(crate::rest::cashu::BlindedMessageBody {
                     amount: entry.signature.amount,
                     keyset_id: entry.signature.keyset_id.to_hex(),
                     blinded_message: entry.blinded_message.to_hex(),
                 });
-                signatures.push(format_signature(entry.signature));
+                signatures.push(crate::rest::cashu::format_signature(entry.signature));
             }
             Ok(axum::Json(PostRestoreResponse { outputs: restored_outputs, signatures }))
         },
