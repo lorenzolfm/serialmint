@@ -50,6 +50,10 @@ pub mod sql_types {
     pub struct BlindIndex;
 
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "bolt11"))]
+    pub struct Bolt11;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
     #[diesel(postgres_type(name = "cashu_keyset_id"))]
     pub struct CashuKeysetId;
 
@@ -407,6 +411,7 @@ diesel::table! {
         dleq_challenge -> CashuScalar,
         dleq_response -> CashuScalar,
         created_at -> Timestamptz,
+        mint_quote_id -> Nullable<Int8>,
     }
 }
 
@@ -484,6 +489,45 @@ diesel::table! {
         active -> Nullable<Tautology>,
         created_succeeded -> Nullable<Tautology>,
         deactivated_succeeded -> Nullable<Tautology>,
+    }
+}
+
+diesel::table! {
+    use diesel::sql_types::*;
+    use super::sql_types::Tautology;
+    use super::sql_types::NonNegativeBigint;
+
+    lightning_cursor (id) {
+        id -> Tautology,
+        settle_index -> NonNegativeBigint,
+        moved_at -> Timestamptz,
+    }
+}
+
+diesel::table! {
+    use diesel::sql_types::*;
+    use super::sql_types::Sha256;
+    use super::sql_types::MintUnit;
+    use super::sql_types::PositiveBigint;
+    use super::sql_types::NonEmptyText;
+    use super::sql_types::Bolt11;
+    use super::sql_types::NonNegativeBigint;
+
+    mint_quotes (id) {
+        id -> Int8,
+        quote_sha256 -> Sha256,
+        unit -> MintUnit,
+        amount -> PositiveBigint,
+        description -> Nullable<NonEmptyText>,
+        created_at -> Timestamptz,
+        expires_at -> Timestamptz,
+        updated_at -> Timestamptz,
+        request -> Nullable<Bolt11>,
+        payment_hash -> Nullable<Sha256>,
+        amount_paid -> NonNegativeBigint,
+        amount_issued -> NonNegativeBigint,
+        paid_at -> Nullable<Timestamptz>,
+        issued_at -> Nullable<Timestamptz>,
     }
 }
 
@@ -587,5 +631,6 @@ diesel::joinable!(admin_user_totp_enrolments -> admin_users (admin_user_id));
 diesel::joinable!(admin_user_totps -> admin_user_totp_enrolments (enrolment_id));
 diesel::joinable!(admin_user_totps -> admin_users (admin_user_id));
 diesel::joinable!(blind_signatures -> keysets (keyset_id));
+diesel::joinable!(blind_signatures -> mint_quotes (mint_quote_id));
 diesel::joinable!(crons -> admin_users (changed_by_admin_user_id));
 diesel::joinable!(proofs -> keysets (keyset_id));

@@ -136,6 +136,7 @@ pub async fn find_by_blinded_messages(
 pub async fn insert_batch(
     connection: &mut crate::WriteConnection<'_>,
     signatures: &[NewBlindSignature],
+    mint_quote_id: Option<crate::types::MintQuoteId>,
 ) -> Result<(), crate::Error> {
     assert!(!signatures.is_empty(), "insert_batch requires at least one signature");
     assert!(
@@ -160,6 +161,7 @@ pub async fn insert_batch(
                 crate::schema::blind_signatures::dleq_response
                     .eq(crate::queries::cashu_types::StoredScalar::new(signature.dleq.s)),
                 crate::schema::blind_signatures::created_at.eq(now),
+                crate::schema::blind_signatures::mint_quote_id.eq(mint_quote_id),
             )
         })
         .collect();

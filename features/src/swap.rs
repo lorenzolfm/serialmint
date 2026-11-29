@@ -404,7 +404,7 @@ async fn execute_swap(
         .sort_unstable_by_key(|signature| signature.blinded_message.to_compressed_bytes());
 
     database::queries::proofs::insert_spent(connection, &new_proofs).await?;
-    database::queries::blind_signatures::insert_batch(connection, &new_signatures).await?;
+    database::queries::blind_signatures::insert_batch(connection, &new_signatures, None).await?;
 
     assert_eq!(issued.len(), outputs.len());
     Ok(std::ops::ControlFlow::Continue(SwapOutcome::Swapped(issued)))

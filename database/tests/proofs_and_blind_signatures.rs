@@ -92,6 +92,7 @@ async fn proofs_and_blind_signatures_round_trip_and_reject_duplicate_primary_key
             database::queries::blind_signatures::insert_batch(
                 connection,
                 std::slice::from_ref(&new_signature),
+                None,
             )
             .await
         })
@@ -144,6 +145,7 @@ async fn proofs_and_blind_signatures_round_trip_and_reject_duplicate_primary_key
             database::queries::blind_signatures::insert_batch(
                 connection,
                 std::slice::from_ref(&new_signature),
+                None,
             )
             .await
         })
