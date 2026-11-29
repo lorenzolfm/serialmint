@@ -44,6 +44,7 @@
             (craneLib.fileset.cargoTomlAndLock ./.)
             (craneLib.fileset.rust ./.)
             ./proto
+            ./lnd_proto
             ./.env
             ./migrations
           ];

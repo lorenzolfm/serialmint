@@ -1,0 +1,51 @@
+syntax = "proto3";
+
+package lnrpc;
+
+service Lightning {
+  rpc AddInvoice(Invoice) returns (AddInvoiceResponse);
+  rpc ListInvoices(ListInvoiceRequest) returns (ListInvoiceResponse);
+  rpc SubscribeInvoices(InvoiceSubscription) returns (stream Invoice);
+}
+
+message Invoice {
+  enum InvoiceState {
+    OPEN = 0;
+    SETTLED = 1;
+    CANCELED = 2;
+    ACCEPTED = 3;
+  }
+
+  string memo = 1;
+  bytes r_hash = 4;
+  int64 value = 5;
+  string payment_request = 9;
+  int64 expiry = 11;
+  uint64 settle_index = 17;
+  int64 amt_paid_sat = 19;
+  InvoiceState state = 21;
+}
+
+message AddInvoiceResponse {
+  bytes r_hash = 1;
+  string payment_request = 2;
+  uint64 add_index = 16;
+}
+
+message ListInvoiceRequest {
+  bool pending_only = 1;
+  uint64 index_offset = 4;
+  uint64 num_max_invoices = 5;
+  bool reversed = 6;
+}
+
+message ListInvoiceResponse {
+  repeated Invoice invoices = 1;
+  uint64 last_index_offset = 2;
+  uint64 first_index_offset = 3;
+}
+
+message InvoiceSubscription {
+  uint64 add_index = 1;
+  uint64 settle_index = 2;
+}
