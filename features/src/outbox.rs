@@ -4,7 +4,7 @@ pub use database::queries::outbox::MessageId;
 pub use database::queries::outbox::Policy;
 pub use database::queries::outbox::TimeToLive;
 
-pub const SLOTS_MAX: u16 = 8;
+pub const SLOTS_MAX: u16 = 12;
 
 const _: () = assert!(SLOTS_MAX >= 1);
 const _: () = assert!(SLOTS_MAX <= database::queries::outbox::CLAIMED_MAX.get());

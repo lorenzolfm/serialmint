@@ -426,6 +426,7 @@ pub enum MintOutcome {
     UnitMismatch,
     Unbalanced,
     AlreadySigned,
+    OutputsPending,
 }
 
 #[derive(Debug)]
@@ -587,6 +588,14 @@ async fn mint_preflight(
     if !existing_signatures.is_empty() {
         return Ok(PreflightOutcome::Refused(MintOutcome::AlreadySigned));
     }
+    let pending_change = database::queries::melt_quotes::find_change_outputs_by_blinded_messages(
+        connection,
+        &staged.blinded_messages,
+    )
+    .await?;
+    if !pending_change.is_empty() {
+        return Ok(PreflightOutcome::Refused(MintOutcome::OutputsPending));
+    }
 
     Ok(PreflightOutcome::Ready(output_keysets))
 }
@@ -670,11 +679,19 @@ async fn mint_commit(
     if !existing_signatures.is_empty() {
         return Ok(CommitOutcome::Refused(MintOutcome::AlreadySigned));
     }
+    let pending_change = database::queries::melt_quotes::find_change_outputs_by_blinded_messages(
+        connection,
+        &staged.blinded_messages,
+    )
+    .await?;
+    if !pending_change.is_empty() {
+        return Ok(CommitOutcome::Refused(MintOutcome::OutputsPending));
+    }
 
     database::queries::blind_signatures::insert_batch(
         connection,
         &commit.new_signatures,
-        Some(paid.id()),
+        database::queries::blind_signatures::SignatureQuote::Mint(paid.id()),
     )
     .await?;
 

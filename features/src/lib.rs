@@ -1,6 +1,7 @@
 pub const SERVICE_NAME: &str = "cashu-mint";
 
 pub mod admin_logs;
+pub mod admin_outbox;
 pub mod admin_passkey_sign_in;
 pub mod admin_passkeys;
 pub mod admin_permissions;
@@ -12,6 +13,7 @@ pub mod cron;
 pub mod crons;
 pub mod forwarded;
 pub mod keysets;
+pub mod melt;
 pub mod mint;
 pub mod outbox;
 pub mod ping;
