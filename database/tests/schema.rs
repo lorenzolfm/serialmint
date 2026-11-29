@@ -2053,3 +2053,122 @@ async fn keysets_enforce_one_active_per_unit_and_provenance() {
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
+
+#[tokio::test]
+async fn proofs_and_blind_signatures_enforce_amount_length_and_timestamp_bounds() {
+    let (_test_database, client) = setup().await.unwrap();
+
+    client
+        .batch_execute(
+            "INSERT INTO keysets (
+               keyset_id, unit, derivation_index, input_fee_parts_per_thousand, created_at
+             ) VALUES (
+               decode('01' || repeat('aa', 32), 'hex'), 'sat', 0, 0, '2026-11-29 12:00:00+00'
+             );
+             INSERT INTO proofs (
+               hashed_secret, keyset_id, amount, secret, signature, seen_at, spent_at
+             ) VALUES (
+               decode('02' || repeat('11', 32), 'hex'),
+               (SELECT id FROM keysets LIMIT 1),
+               8,
+               'secret-1',
+               decode('03' || repeat('22', 32), 'hex'),
+               '2026-11-29 12:01:00+00',
+               '2026-11-29 12:01:00+00'
+             );
+             INSERT INTO blind_signatures (
+               blinded_message, keyset_id, amount, blinded_signature,
+               dleq_challenge, dleq_response, created_at
+             ) VALUES (
+               decode('02' || repeat('33', 32), 'hex'),
+               (SELECT id FROM keysets LIMIT 1),
+               8,
+               decode('03' || repeat('44', 32), 'hex'),
+               decode(repeat('55', 32), 'hex'),
+               decode(repeat('66', 32), 'hex'),
+               '2026-11-29 12:01:00+00'
+             )",
+        )
+        .await
+        .unwrap();
+
+    let refusals = [
+        (
+            "proof with non-power-of-two amount",
+            "UPDATE proofs SET amount = 3",
+            tokio_postgres::error::SqlState::CHECK_VIOLATION,
+            Some("proofs_amount_power_of_two"),
+        ),
+        (
+            "proof with amount past 2^31",
+            "UPDATE proofs SET amount = 4294967296",
+            tokio_postgres::error::SqlState::CHECK_VIOLATION,
+            Some("proofs_amount_power_of_two"),
+        ),
+        (
+            "proof with secret past 4096 bytes",
+            "UPDATE proofs SET secret = repeat('a', 4097)",
+            tokio_postgres::error::SqlState::CHECK_VIOLATION,
+            Some("proofs_secret_length_max"),
+        ),
+        (
+            "proof with witness past 16384 bytes",
+            "UPDATE proofs SET witness = repeat('a', 16385)",
+            tokio_postgres::error::SqlState::CHECK_VIOLATION,
+            Some("proofs_witness_length_max"),
+        ),
+        (
+            "proof with infinite seen_at",
+            "UPDATE proofs SET seen_at = 'infinity', spent_at = NULL",
+            tokio_postgres::error::SqlState::CHECK_VIOLATION,
+            Some("proofs_timestamps_finite"),
+        ),
+        (
+            "proof with infinite spent_at",
+            "UPDATE proofs SET spent_at = 'infinity'",
+            tokio_postgres::error::SqlState::CHECK_VIOLATION,
+            Some("proofs_timestamps_finite"),
+        ),
+        (
+            "proof spent before seen",
+            "UPDATE proofs SET spent_at = seen_at - INTERVAL '1 microsecond'",
+            tokio_postgres::error::SqlState::CHECK_VIOLATION,
+            Some("proofs_spent_after_seen"),
+        ),
+        (
+            "blind signature with non-power-of-two amount",
+            "UPDATE blind_signatures SET amount = 6",
+            tokio_postgres::error::SqlState::CHECK_VIOLATION,
+            Some("blind_signatures_amount_power_of_two"),
+        ),
+        (
+            "blind signature with amount past 2^31",
+            "UPDATE blind_signatures SET amount = 4294967296",
+            tokio_postgres::error::SqlState::CHECK_VIOLATION,
+            Some("blind_signatures_amount_power_of_two"),
+        ),
+        (
+            "blind signature with infinite created_at",
+            "UPDATE blind_signatures SET created_at = 'infinity'",
+            tokio_postgres::error::SqlState::CHECK_VIOLATION,
+            Some("blind_signatures_created_at_finite"),
+        ),
+    ];
+
+    let mut wrong = Vec::new();
+    for (label, statement, expected_state, expected_constraint) in refusals {
+        let ran = client.batch_execute(&format!("BEGIN; {statement}; ROLLBACK")).await;
+        let refused = ran
+            .as_ref()
+            .err()
+            .and_then(|error| error.as_db_error())
+            .map(|error| (error.code(), error.constraint()));
+        if refused != Some((&expected_state, expected_constraint)) {
+            wrong.push(format!(
+                "{label}: expected ({expected_state:?}, {expected_constraint:?}), got {ran:?}"
+            ));
+        }
+        client.batch_execute("ROLLBACK").await.unwrap();
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}

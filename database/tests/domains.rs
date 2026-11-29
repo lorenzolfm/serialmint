@@ -873,3 +873,106 @@ fn a_keyset_input_fee_is_in_bounds_exactly_when_the_domain_takes_it() {
     )
     .unwrap();
 }
+
+const SECP256K1_FIELD_PRIME: [u8; 32] = [
+    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xfe, 0xff, 0xff, 0xfc, 0x2f,
+];
+
+const SECP256K1_GROUP_ORDER: [u8; 32] = [
+    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xfe,
+    0xba, 0xae, 0xdc, 0xe6, 0xaf, 0x48, 0xa0, 0x3b, 0xbf, 0xd2, 0x5e, 0x8c, 0xd0, 0x36, 0x41, 0x41,
+];
+
+#[test]
+fn a_cashu_point_matches_compressed_prefix_and_field_bound() {
+    let mut below_prime = SECP256K1_FIELD_PRIME;
+    below_prime[31] -= 1;
+    let mut above_prime = SECP256K1_FIELD_PRIME;
+    above_prime[31] += 1;
+
+    let with_prefix = |prefix: u8, coordinate: [u8; 32]| {
+        let mut bytes = Vec::with_capacity(cashu::POINT_COMPRESSED_BYTES);
+        bytes.push(prefix);
+        bytes.extend_from_slice(&coordinate);
+        bytes
+    };
+    let valid_prefix =
+        proptest::prop_oneof![proptest::strategy::Just(0x02_u8), proptest::strategy::Just(0x03_u8)];
+    let tail = proptest::collection::vec(proptest::arbitrary::any::<u8>(), 32);
+    let prefixed = (valid_prefix, tail).prop_map(|(prefix, mut coordinate)| {
+        let mut bytes = Vec::with_capacity(cashu::POINT_COMPRESSED_BYTES);
+        bytes.push(prefix);
+        bytes.append(&mut coordinate);
+        bytes
+    });
+    let strategy = proptest::prop_oneof![
+        3 => prefixed,
+        1 => proptest::strategy::Just(with_prefix(0x02, below_prime)),
+        1 => proptest::strategy::Just(with_prefix(0x02, SECP256K1_FIELD_PRIME)),
+        1 => proptest::strategy::Just(with_prefix(0x03, above_prime)),
+        1 => proptest::strategy::Just(with_prefix(0x04, [1; 32])),
+        1 => proptest::collection::vec(proptest::arbitrary::any::<u8>(), 0..36),
+    ];
+
+    agrees(
+        &strategy,
+        "SELECT $1::bytea::cashu_point",
+        Clone::clone,
+        |bytes| {
+            bytes.len() == cashu::POINT_COMPRESSED_BYTES
+                && matches!(bytes[0], 0x02 | 0x03)
+                && bytes[1..] < SECP256K1_FIELD_PRIME[..]
+        },
+        |bytes| {
+            if bytes.len() != cashu::POINT_COMPRESSED_BYTES {
+                "wrong length"
+            } else if !matches!(bytes[0], 0x02 | 0x03) {
+                "wrong prefix"
+            } else if bytes[1..] >= SECP256K1_FIELD_PRIME[..] {
+                "past prime"
+            } else {
+                "valid encoding"
+            }
+        },
+        &["valid encoding", "wrong prefix", "past prime", "wrong length"],
+    )
+    .unwrap();
+}
+
+#[test]
+fn a_cashu_scalar_is_nonzero_below_group_order_exactly_when_the_domain_takes_it() {
+    let mut below_order = SECP256K1_GROUP_ORDER;
+    below_order[31] -= 1;
+    let mut above_order = SECP256K1_GROUP_ORDER;
+    above_order[31] += 1;
+
+    let strategy = proptest::prop_oneof![
+        3 => proptest::collection::vec(proptest::arbitrary::any::<u8>(), cashu::SCALAR_BYTES),
+        1 => proptest::strategy::Just(vec![0_u8; cashu::SCALAR_BYTES]),
+        1 => proptest::strategy::Just(below_order.to_vec()),
+        1 => proptest::strategy::Just(SECP256K1_GROUP_ORDER.to_vec()),
+        1 => proptest::strategy::Just(above_order.to_vec()),
+        1 => proptest::collection::vec(proptest::arbitrary::any::<u8>(), 0..35),
+    ];
+
+    agrees(
+        &strategy,
+        "SELECT $1::bytea::cashu_scalar",
+        Clone::clone,
+        |bytes| cashu::Scalar::from_bytes(&bytes).is_ok(),
+        |bytes| {
+            if bytes.len() != cashu::SCALAR_BYTES {
+                "wrong length"
+            } else if bytes.iter().all(|byte| *byte == 0) {
+                "zero"
+            } else if bytes.as_slice() >= SECP256K1_GROUP_ORDER.as_slice() {
+                "past order"
+            } else {
+                "valid scalar"
+            }
+        },
+        &["valid scalar", "zero", "past order", "wrong length"],
+    )
+    .unwrap();
+}
