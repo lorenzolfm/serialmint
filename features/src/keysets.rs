@@ -155,6 +155,19 @@ impl MintKeys {
         Ok((keyset_id, DerivedKeyset { denominations }))
     }
 
+    #[must_use]
+    pub fn cached_keyset(
+        &self,
+        keyset_id: cashu::KeysetId,
+    ) -> Option<std::sync::Arc<DerivedKeyset>> {
+        let v2_id = database::queries::keysets::KeysetIdV2::try_from(keyset_id).ok()?;
+        self.cache
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&v2_id)
+            .map(std::sync::Arc::clone)
+    }
+
     pub fn keyset_for(
         &self,
         keyset: &database::queries::keysets::Keyset,
