@@ -39,16 +39,22 @@ pub enum PermissionMethod {
     SetCronEnabled,
     ListCrons,
     RotateKeyset,
+    ListPendingMelts,
+    ListDeadMessages,
+    ReviveMessage,
 }
 
 impl PermissionMethod {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 9] = [
         Self::GrantPermission,
         Self::RevokePermission,
         Self::ListPermissions,
         Self::SetCronEnabled,
         Self::ListCrons,
         Self::RotateKeyset,
+        Self::ListPendingMelts,
+        Self::ListDeadMessages,
+        Self::ReviveMessage,
     ];
 
     #[must_use]
@@ -60,6 +66,9 @@ impl PermissionMethod {
             Self::SetCronEnabled => "SetCronEnabled",
             Self::ListCrons => "ListCrons",
             Self::RotateKeyset => "RotateKeyset",
+            Self::ListPendingMelts => "ListPendingMelts",
+            Self::ListDeadMessages => "ListDeadMessages",
+            Self::ReviveMessage => "ReviveMessage",
         }
     }
 

@@ -120,8 +120,12 @@ async fn proofs_and_blind_signatures_round_trip_and_reject_duplicate_primary_key
     database
         .write(async |connection| {
             database::queries::proofs::insert_spent(connection, &proof_batch).await?;
-            database::queries::blind_signatures::insert_batch(connection, &signature_batch, None)
-                .await
+            database::queries::blind_signatures::insert_batch(
+                connection,
+                &signature_batch,
+                database::queries::blind_signatures::SignatureQuote::Swap,
+            )
+            .await
         })
         .await
         .unwrap();
@@ -185,8 +189,12 @@ async fn proofs_and_blind_signatures_round_trip_and_reject_duplicate_primary_key
 
     let duplicate_signature = database
         .write(async |connection| {
-            database::queries::blind_signatures::insert_batch(connection, &signature_batch, None)
-                .await
+            database::queries::blind_signatures::insert_batch(
+                connection,
+                &signature_batch,
+                database::queries::blind_signatures::SignatureQuote::Swap,
+            )
+            .await
         })
         .await
         .unwrap_err();
