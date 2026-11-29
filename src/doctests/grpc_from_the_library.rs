@@ -1,1 +1,1 @@
-drop(cashu_mint::grpc::serve);
+drop(serialmint::grpc::serve);

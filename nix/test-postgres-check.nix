@@ -3,7 +3,7 @@
   postgres,
   sandboxTestPostgres,
 }:
-pkgs.runCommand "cashu-mint-test-postgres"
+pkgs.runCommand "serialmint-test-postgres"
   {
     nativeBuildInputs = [
       postgres.postgresql

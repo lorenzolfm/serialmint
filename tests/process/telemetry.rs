@@ -466,7 +466,7 @@ async fn each_request_arrives_as_a_span_a_log_record_and_metrics() {
         .collect();
     assert_eq!(seen.len(), 1, "{seen:?}");
     let resource = seen.into_iter().next().unwrap();
-    assert_eq!(resource[0].as_deref(), Some("cashu-mint"));
+    assert_eq!(resource[0].as_deref(), Some("serialmint"));
     assert_eq!(resource[1].as_deref(), Some(crate::booted::VERSION));
     assert!(resource[2].as_ref().is_some_and(|id| id.len() == 36), "{resource:?}");
     assert_eq!(resource[3].as_deref(), Some("tests"));
@@ -489,7 +489,7 @@ async fn an_unknown_path_or_method_is_a_constant() {
     client.ready().await.unwrap();
     let codec = tonic_prost::ProstCodec::<(), ()>::default();
     let path = tonic::codegen::http::uri::PathAndQuery::from_static(
-        "/cashu_mint.v1.CashuMintService/ProbeMethodSent",
+        "/serialmint.v1.SerialmintService/ProbeMethodSent",
     );
     let status = client.unary(tonic::Request::new(()), path, codec).await.unwrap_err();
     assert_eq!(status.code(), tonic::Code::Unimplemented, "{status:?}");
@@ -1010,7 +1010,7 @@ async fn no_secret_is_exported_or_written() {
     health_check(booted.channel().await, None).await;
     let reached = booted.terminate().await;
 
-    let unreached = format!("postgres://cashu_mint:{PASSWORD}@127.0.0.1:1/cashu_mint");
+    let unreached = format!("postgres://serialmint:{PASSWORD}@127.0.0.1:1/serialmint");
     let unreached =
         crate::booted::Booted::refused("no_secret_unreached", &unreached, &environment).await;
 
@@ -1312,7 +1312,7 @@ async fn no_admin_password_token_or_email_is_exported_or_written() {
     let requests = collector.spans();
     let methods: std::collections::BTreeSet<_> = requests
         .iter()
-        .filter(|(_, span)| span.name.starts_with("cashu_mint.admin.v1.AdminService/"))
+        .filter(|(_, span)| span.name.starts_with("serialmint.admin.v1.AdminService/"))
         .map(|(_, span)| span.name.clone())
         .collect();
     assert_eq!(methods.len(), 7, "{methods:?}");

@@ -416,12 +416,12 @@ mod tests {
 
     #[test]
     fn a_secret_is_20_bytes_and_its_uri_names_it_in_base32_with_the_rfc_s_defaults() {
-        let uri = secret().uri("cashu-mint", "admin@example.com");
+        let uri = secret().uri("serialmint", "admin@example.com");
 
         assert_eq!(
             uri.as_str(),
-            "otpauth://totp/cashu-mint:admin@example.com?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ\
-             &issuer=cashu-mint&algorithm=SHA1&digits=6&period=30"
+            "otpauth://totp/serialmint:admin@example.com?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ\
+             &issuer=serialmint&algorithm=SHA1&digits=6&period=30"
         );
         let odd = secret().uri("a b", "a+b%c&d?e:f/g#h@i.j");
         assert_eq!(
@@ -444,7 +444,7 @@ mod tests {
     #[test]
     fn a_uri_s_secret_reads_back_and_its_codes_are_the_secret_s() {
         let secret = crate::Secret::generate().unwrap();
-        let uri = secret.uri("cashu-mint", "admin@example.com");
+        let uri = secret.uri("serialmint", "admin@example.com");
 
         let read = crate::testing::secret_of_uri(&uri);
 

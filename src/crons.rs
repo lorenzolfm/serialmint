@@ -336,12 +336,12 @@ fn solvency_metrics() -> &'static SolvencyMetrics {
         let meter = opentelemetry::global::meter(env!("CARGO_PKG_NAME"));
         SolvencyMetrics {
             outstanding_satoshis: meter
-                .u64_gauge("cashu_mint.outstanding_satoshis")
+                .u64_gauge("serialmint.outstanding_satoshis")
                 .with_unit("sat")
                 .with_description("Outstanding ecash per keyset")
                 .build(),
             channel_balance_satoshis: meter
-                .u64_gauge("cashu_mint.channel_balance_satoshis")
+                .u64_gauge("serialmint.channel_balance_satoshis")
                 .with_unit("sat")
                 .with_description("Local Lightning channel balance reported by LND")
                 .build(),

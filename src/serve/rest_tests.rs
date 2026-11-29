@@ -7,7 +7,7 @@ const WAIT_MAX: std::time::Duration = std::time::Duration::from_secs(10);
 async fn answers_a_real_client_over_loopback() {
     let served = crate::testing::Served::start().await.unwrap();
 
-    let mut client = crate::proto::cashu_mint_service_client::CashuMintServiceClient::connect(
+    let mut client = crate::proto::serialmint_service_client::SerialmintServiceClient::connect(
         served.grpc_url.clone(),
     )
     .await
@@ -102,7 +102,7 @@ async fn a_connection_waits_on_its_client_and_not_on_the_service() {
 
     let started = tokio::time::Instant::now();
     let mut slow = tokio::net::TcpStream::connect(address).await.unwrap();
-    slow.write_all(b"GET /slow HTTP/1.1\r\nHost: cashu-mint\r\n\r\n").await.unwrap();
+    slow.write_all(b"GET /slow HTTP/1.1\r\nHost: serialmint\r\n\r\n").await.unwrap();
     let mut response = Vec::new();
     tokio::time::timeout(WAIT_MAX, slow.read_to_end(&mut response)).await.unwrap().unwrap();
     let response = String::from_utf8(response).unwrap();
@@ -111,7 +111,7 @@ async fn a_connection_waits_on_its_client_and_not_on_the_service() {
     assert!(started.elapsed() >= CLIENT_WAIT * 4, "{:?}", started.elapsed());
 
     let mut stalled = tokio::net::TcpStream::connect(address).await.unwrap();
-    let head = b"POST /slow HTTP/1.1\r\nHost: cashu-mint\r\nContent-Length: 1\r\n\r\n";
+    let head = b"POST /slow HTTP/1.1\r\nHost: serialmint\r\nContent-Length: 1\r\n\r\n";
     stalled.write_all(head).await.unwrap();
     let mut response = Vec::new();
     drop(tokio::time::timeout(WAIT_MAX, stalled.read_to_end(&mut response)).await.unwrap());

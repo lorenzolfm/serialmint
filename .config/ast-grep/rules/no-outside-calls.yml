@@ -4,7 +4,7 @@ severity: error
 message: >-
   A gRPC or REST handler, the features it calls, and the pure workspace crates reach the database
   pool and nothing outside the process: no crate off this rule's list, no socket, no process, no
-  file. A call outside goes in the root `cashu-mint` crate (`impl outbox::Outside` or a cron body),
+  file. A call outside goes in the root `serialmint` crate (`impl outbox::Outside` or a cron body),
   which a handler reaches through the outbox.
 note: |
   A client may close its connection at any point, and that cuts the handler off where it stands:

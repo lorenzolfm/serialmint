@@ -3,8 +3,8 @@ const PROTO_ROOT: &str = "proto";
 const LND_PROTO_ROOT: &str = "lnd_proto";
 
 const PACKAGES: [(&str, bool); 2] = [
-    ("proto/cashu_mint/v1/cashu_mint.proto", true),
-    ("proto/cashu_mint/admin/v1/admin.proto", false),
+    ("proto/serialmint/v1/serialmint.proto", true),
+    ("proto/serialmint/admin/v1/admin.proto", false),
 ];
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {

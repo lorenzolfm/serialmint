@@ -151,7 +151,7 @@ impl Builder {
     }
 }
 
-#[must_use = "drive Watches with cashu_mint::watch::run so its hubs receive changes"]
+#[must_use = "drive Watches with serialmint::watch::run so its hubs receive changes"]
 pub struct Watches {
     hubs: Vec<std::sync::Arc<dyn Fanout>>,
     _guard: stop::Guard,

@@ -73,18 +73,18 @@ struct Scheduler {
 
 impl Scheduler {
     fn start(
-        crons: &'static [cashu_mint::cron::Cron],
+        crons: &'static [serialmint::cron::Cron],
         database: database_runtime::Database,
     ) -> Self {
-        let schedule = std::sync::Arc::new(cashu_mint::cron::Schedule::new(crons).unwrap());
+        let schedule = std::sync::Arc::new(serialmint::cron::Schedule::new(crons).unwrap());
         let mut tasks = stop::Tasks::new();
         let (draining, drain) = stop::Draining::within(&tasks);
         tasks.spawn("crons", |stop| {
-            cashu_mint::cron::run(
+            serialmint::cron::run(
                 schedule,
-                cashu_mint::cron::Context {
+                serialmint::cron::Context {
                     database,
-                    lightning: std::sync::Arc::new(cashu_mint::lightning::FakeLightning::new()),
+                    lightning: std::sync::Arc::new(serialmint::lightning::FakeLightning::new()),
                     mint_keys: std::sync::Arc::new(
                         features::keysets::MintKeys::new(cashu::testing::seed()).unwrap(),
                     ),
@@ -96,7 +96,7 @@ impl Scheduler {
         Self { drain: Some(drain), tasks }
     }
 
-    fn on(crons: &'static [cashu_mint::cron::Cron], url: &str) -> Self {
+    fn on(crons: &'static [serialmint::cron::Cron], url: &str) -> Self {
         Self::start(crons, database_ahead(url, time::Duration::ZERO))
     }
 
@@ -184,7 +184,7 @@ fn successes(runs: &[Row], pods: usize) -> usize {
 }
 
 static ONCE_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-static ONCE: [cashu_mint::cron::Cron; 1] = [cashu_mint::cron::Cron::new(
+static ONCE: [serialmint::cron::Cron; 1] = [serialmint::cron::Cron::new(
     "once-a-slot",
     EVERY,
     std::time::Duration::from_secs(5),
@@ -192,7 +192,7 @@ static ONCE: [cashu_mint::cron::Cron; 1] = [cashu_mint::cron::Cron::new(
     |_, _| {
         Box::pin(async {
             ONCE_CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            Ok(cashu_mint::cron::JobEnd::Finished)
+            Ok(serialmint::cron::JobEnd::Finished)
         })
     },
 )];
@@ -213,7 +213,7 @@ async fn a_cron_runs_once_a_slot_with_a_row_for_each() {
 }
 
 static TWO_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-static TWO: [cashu_mint::cron::Cron; 1] = [cashu_mint::cron::Cron::new(
+static TWO: [serialmint::cron::Cron; 1] = [serialmint::cron::Cron::new(
     "two-pods",
     EVERY,
     std::time::Duration::from_secs(5),
@@ -221,7 +221,7 @@ static TWO: [cashu_mint::cron::Cron; 1] = [cashu_mint::cron::Cron::new(
     |_, _| {
         Box::pin(async {
             TWO_CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            Ok(cashu_mint::cron::JobEnd::Finished)
+            Ok(serialmint::cron::JobEnd::Finished)
         })
     },
 )];
@@ -248,7 +248,7 @@ static LONG_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsi
 
 const LONG_TAKES: std::time::Duration = std::time::Duration::from_millis(500);
 
-static LONG: [cashu_mint::cron::Cron; 1] = [cashu_mint::cron::Cron::new(
+static LONG: [serialmint::cron::Cron; 1] = [serialmint::cron::Cron::new(
     "outlasts-its-interval",
     EVERY,
     std::time::Duration::from_secs(5),
@@ -260,7 +260,7 @@ static LONG: [cashu_mint::cron::Cron; 1] = [cashu_mint::cron::Cron::new(
             LONG_MOST.fetch_max(running, std::sync::atomic::Ordering::SeqCst);
             tokio::time::sleep(LONG_TAKES).await;
             LONG_RUNNING.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
-            Ok(cashu_mint::cron::JobEnd::Finished)
+            Ok(serialmint::cron::JobEnd::Finished)
         })
     },
 )];
@@ -284,7 +284,7 @@ async fn a_run_that_outlasts_its_interval_skips_the_next_slots_and_never_overlap
 }
 
 static FAILING_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-static FAILING: [cashu_mint::cron::Cron; 1] = [cashu_mint::cron::Cron::new(
+static FAILING: [serialmint::cron::Cron; 1] = [serialmint::cron::Cron::new(
     "fails-then-panics",
     EVERY,
     std::time::Duration::from_secs(5),
@@ -294,7 +294,7 @@ static FAILING: [cashu_mint::cron::Cron; 1] = [cashu_mint::cron::Cron::new(
             match FAILING_CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
                 0 => Err("the partner refused".into()),
                 1 => panic!("a bug in the job"),
-                _ => Ok(cashu_mint::cron::JobEnd::Finished),
+                _ => Ok(serialmint::cron::JobEnd::Finished),
             }
         })
     },
@@ -324,7 +324,7 @@ async fn a_job_that_returns_an_error_or_panics_is_a_failure_and_the_next_slot_ru
 static OVER_BUDGET_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static OVER_BUDGET_FIRST: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static OVER_BUDGET_SECOND: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-static OVER_BUDGET: [cashu_mint::cron::Cron; 1] = [cashu_mint::cron::Cron::new(
+static OVER_BUDGET: [serialmint::cron::Cron; 1] = [serialmint::cron::Cron::new(
     "past-its-budget",
     EVERY,
     std::time::Duration::from_secs(5),
@@ -348,7 +348,7 @@ static OVER_BUDGET: [cashu_mint::cron::Cron; 1] = [cashu_mint::cron::Cron::new(
                     })
                     .await?;
             }
-            Ok(cashu_mint::cron::JobEnd::Finished)
+            Ok(serialmint::cron::JobEnd::Finished)
         })
     },
 )];
@@ -396,22 +396,22 @@ impl Drop for PanicsAsDropped {
 const BESIDE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(300);
 
 static BESIDE_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-static BESIDE: [cashu_mint::cron::Cron; 1] = [cashu_mint::cron::Cron::new(
+static BESIDE: [serialmint::cron::Cron; 1] = [serialmint::cron::Cron::new(
     "panics-beside-its-poll",
     EVERY,
     BESIDE_TIMEOUT,
     database::Budget::of(0),
     |_, _| {
-        let job: cashu_mint::cron::JobFuture =
+        let job: serialmint::cron::JobFuture =
             match BESIDE_CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
                 0 => panic!("a bug in the job's call"),
                 1 => Box::pin(async { Err(Box::new(PanicsInWords).into()) }),
                 2 => Box::pin(async {
                     let _dropped = PanicsAsDropped;
                     std::future::pending::<()>().await;
-                    Ok(cashu_mint::cron::JobEnd::Finished)
+                    Ok(serialmint::cron::JobEnd::Finished)
                 }),
-                _ => Box::pin(async { Ok(cashu_mint::cron::JobEnd::Finished) }),
+                _ => Box::pin(async { Ok(serialmint::cron::JobEnd::Finished) }),
             };
         job
     },
@@ -450,7 +450,7 @@ impl Drop for Dropped {
 
 const HUNG_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(300);
 
-static HUNG: [cashu_mint::cron::Cron; 1] = [cashu_mint::cron::Cron::new(
+static HUNG: [serialmint::cron::Cron; 1] = [serialmint::cron::Cron::new(
     "hangs-past-its-timeout",
     std::time::Duration::from_millis(500),
     HUNG_TIMEOUT,
@@ -459,7 +459,7 @@ static HUNG: [cashu_mint::cron::Cron; 1] = [cashu_mint::cron::Cron::new(
         Box::pin(async {
             let _dropped = Dropped;
             std::future::pending::<()>().await;
-            Ok(cashu_mint::cron::JobEnd::Finished)
+            Ok(serialmint::cron::JobEnd::Finished)
         })
     },
 )];
@@ -472,16 +472,16 @@ impl Drop for PanicsPastTheCatch {
     }
 }
 
-static PAST_THE_CATCH: [cashu_mint::cron::Cron; 1] = [cashu_mint::cron::Cron::new(
+static PAST_THE_CATCH: [serialmint::cron::Cron; 1] = [serialmint::cron::Cron::new(
     "panics-past-the-catch",
     EVERY,
     std::time::Duration::from_secs(5),
     database::Budget::of(0),
     |_, _| {
-        let job: cashu_mint::cron::JobFuture = Box::pin(async {
+        let job: serialmint::cron::JobFuture = Box::pin(async {
             std::panic::panic_any(PanicsPastTheCatch);
             #[expect(unreachable_code, reason = "the job's type, after the panic")]
-            Ok(cashu_mint::cron::JobEnd::Finished)
+            Ok(serialmint::cron::JobEnd::Finished)
         });
         job
     },
@@ -500,14 +500,14 @@ async fn a_cron_s_task_that_fails_ends_the_others_and_fails_the_scheduler() {
 
 static LATE_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-static LATE: [cashu_mint::cron::Cron; 1] = [cashu_mint::cron::Cron::new(
+static LATE: [serialmint::cron::Cron; 1] = [serialmint::cron::Cron::new(
     "claimed-past-its-timeout",
     std::time::Duration::from_hours(1),
     std::time::Duration::from_millis(100),
     database::Budget::of(0),
     |_, _| {
         LATE_CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        Box::pin(async { Ok(cashu_mint::cron::JobEnd::Finished) })
+        Box::pin(async { Ok(serialmint::cron::JobEnd::Finished) })
     },
 )];
 
@@ -554,8 +554,8 @@ async fn a_job_past_its_timeout_is_dropped_and_its_run_is_a_failure() {
 static STOPPING_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static STOPPING_IGNORED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-static STOPPING: [cashu_mint::cron::Cron; 3] = [
-    cashu_mint::cron::Cron::new(
+static STOPPING: [serialmint::cron::Cron; 3] = [
+    serialmint::cron::Cron::new(
         "sees-the-stop",
         std::time::Duration::from_hours(1),
         std::time::Duration::from_secs(60),
@@ -564,11 +564,11 @@ static STOPPING: [cashu_mint::cron::Cron; 3] = [
             Box::pin(async move {
                 stop.closed().await;
                 tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-                Ok(cashu_mint::cron::JobEnd::Interrupted)
+                Ok(serialmint::cron::JobEnd::Interrupted)
             })
         },
     ),
-    cashu_mint::cron::Cron::new(
+    serialmint::cron::Cron::new(
         "ignores-the-stop",
         std::time::Duration::from_hours(1),
         std::time::Duration::from_secs(60),
@@ -577,11 +577,11 @@ static STOPPING: [cashu_mint::cron::Cron; 3] = [
             Box::pin(async {
                 STOPPING_IGNORED.store(true, std::sync::atomic::Ordering::SeqCst);
                 std::future::pending::<()>().await;
-                Ok(cashu_mint::cron::JobEnd::Finished)
+                Ok(serialmint::cron::JobEnd::Finished)
             })
         },
     ),
-    cashu_mint::cron::Cron::new(
+    serialmint::cron::Cron::new(
         "would-start",
         std::time::Duration::from_millis(100),
         std::time::Duration::from_secs(5),
@@ -589,7 +589,7 @@ static STOPPING: [cashu_mint::cron::Cron; 3] = [
         |_, _| {
             Box::pin(async {
                 STOPPING_CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                Ok(cashu_mint::cron::JobEnd::Finished)
+                Ok(serialmint::cron::JobEnd::Finished)
             })
         },
     ),
@@ -615,8 +615,8 @@ async fn at_the_stop_no_run_starts_and_a_job_cut_short_is_interrupted() {
     scheduler.stop().await;
     let took = stopped.elapsed();
 
-    assert!(took >= cashu_mint::cron::STOP_WAIT, "{took:?}");
-    assert!(took < cashu_mint::cron::FINISHED_WITHIN, "{took:?}");
+    assert!(took >= serialmint::cron::STOP_WAIT, "{took:?}");
+    assert!(took < serialmint::cron::FINISHED_WITHIN, "{took:?}");
     assert_eq!(STOPPING_CALLS.load(std::sync::atomic::Ordering::SeqCst), calls);
     for key in ["sees-the-stop", "ignores-the-stop"] {
         let runs = runs(&client, key).await;
@@ -632,8 +632,8 @@ async fn at_the_stop_no_run_starts_and_a_job_cut_short_is_interrupted() {
 
 static DRAINING_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-static DRAINING: [cashu_mint::cron::Cron; 2] = [
-    cashu_mint::cron::Cron::new(
+static DRAINING: [serialmint::cron::Cron; 2] = [
+    serialmint::cron::Cron::new(
         "runs-through-the-drain",
         std::time::Duration::from_hours(1),
         std::time::Duration::from_secs(60),
@@ -641,11 +641,11 @@ static DRAINING: [cashu_mint::cron::Cron; 2] = [
         |_, stop| {
             Box::pin(async move {
                 stop.closed().await;
-                Ok(cashu_mint::cron::JobEnd::Interrupted)
+                Ok(serialmint::cron::JobEnd::Interrupted)
             })
         },
     ),
-    cashu_mint::cron::Cron::new(
+    serialmint::cron::Cron::new(
         "would-claim",
         std::time::Duration::from_millis(100),
         std::time::Duration::from_secs(5),
@@ -653,7 +653,7 @@ static DRAINING: [cashu_mint::cron::Cron; 2] = [
         |_, _| {
             Box::pin(async {
                 DRAINING_CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                Ok(cashu_mint::cron::JobEnd::Finished)
+                Ok(serialmint::cron::JobEnd::Finished)
             })
         },
     ),
@@ -689,12 +689,12 @@ async fn in_the_drain_no_run_starts_and_a_job_that_runs_runs_on() {
     assert!(other.iter().all(|run| run.outcome.as_deref() == Some("interrupted")), "{claimed:?}");
 }
 
-static QUEUED: [cashu_mint::cron::Cron; 1] = [cashu_mint::cron::Cron::new(
+static QUEUED: [serialmint::cron::Cron; 1] = [serialmint::cron::Cron::new(
     "queued-behind-the-prune",
     EVERY,
     std::time::Duration::from_secs(5),
     database::Budget::of(0),
-    |_, _| Box::pin(async { Ok(cashu_mint::cron::JobEnd::Finished) }),
+    |_, _| Box::pin(async { Ok(serialmint::cron::JobEnd::Finished) }),
 )];
 
 #[tokio::test]
@@ -716,9 +716,9 @@ async fn at_the_stop_a_write_that_still_waits_is_dropped_in_time() {
     scheduler.stop().await;
     let took = stopped.elapsed();
 
-    assert!(took >= cashu_mint::cron::WRITE_AFTER_STOP, "{took:?}");
+    assert!(took >= serialmint::cron::WRITE_AFTER_STOP, "{took:?}");
     assert!(
-        took < cashu_mint::cron::WRITE_AFTER_STOP + std::time::Duration::from_secs(1),
+        took < serialmint::cron::WRITE_AFTER_STOP + std::time::Duration::from_secs(1),
         "{took:?}"
     );
 }
@@ -727,7 +727,7 @@ const HANGS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 const HANGS_EVERY: std::time::Duration = std::time::Duration::from_secs(10);
 
-static HANGS: [cashu_mint::cron::Cron; 1] = [cashu_mint::cron::Cron::new(
+static HANGS: [serialmint::cron::Cron; 1] = [serialmint::cron::Cron::new(
     "killed-mid-run",
     HANGS_EVERY,
     HANGS_TIMEOUT,
@@ -735,13 +735,13 @@ static HANGS: [cashu_mint::cron::Cron; 1] = [cashu_mint::cron::Cron::new(
     |_, _| {
         Box::pin(async {
             std::future::pending::<()>().await;
-            Ok(cashu_mint::cron::JobEnd::Finished)
+            Ok(serialmint::cron::JobEnd::Finished)
         })
     },
 )];
 
 static AFTER_KILL_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-static AFTER_KILL: [cashu_mint::cron::Cron; 1] = [cashu_mint::cron::Cron::new(
+static AFTER_KILL: [serialmint::cron::Cron; 1] = [serialmint::cron::Cron::new(
     "killed-mid-run",
     HANGS_EVERY,
     HANGS_TIMEOUT,
@@ -749,7 +749,7 @@ static AFTER_KILL: [cashu_mint::cron::Cron; 1] = [cashu_mint::cron::Cron::new(
     |_, _| {
         Box::pin(async {
             AFTER_KILL_CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            Ok(cashu_mint::cron::JobEnd::Finished)
+            Ok(serialmint::cron::JobEnd::Finished)
         })
     },
 )];
@@ -793,7 +793,7 @@ async fn a_pod_killed_mid_run_leaves_its_run_open_until_another_closes_it_once_o
     let now = time::OffsetDateTime::now_utc();
     let started =
         time::OffsetDateTime::from_unix_timestamp_nanos(i128::from(open.started_at) * 1_000);
-    let to_overdue = started.unwrap() + HANGS_TIMEOUT + cashu_mint::cron::OVERDUE_AFTER - now;
+    let to_overdue = started.unwrap() + HANGS_TIMEOUT + serialmint::cron::OVERDUE_AFTER - now;
     let almost = to_overdue - time::Duration::seconds(1);
     let almost_overdue = Scheduler::start(&AFTER_KILL, database_ahead(test_database.url(), almost));
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
@@ -814,12 +814,12 @@ async fn a_pod_killed_mid_run_leaves_its_run_open_until_another_closes_it_once_o
     assert!(AFTER_KILL_CALLS.load(std::sync::atomic::Ordering::SeqCst) >= 1);
 }
 
-static RETRIES: [cashu_mint::cron::Cron; 1] = [cashu_mint::cron::Cron::new(
+static RETRIES: [serialmint::cron::Cron; 1] = [serialmint::cron::Cron::new(
     "retries",
     std::time::Duration::from_secs(30),
     std::time::Duration::from_secs(5),
     database::Budget::of(0),
-    |_, _| Box::pin(async { Ok(cashu_mint::cron::JobEnd::Finished) }),
+    |_, _| Box::pin(async { Ok(serialmint::cron::JobEnd::Finished) }),
 )];
 
 #[tokio::test]
@@ -859,20 +859,20 @@ async fn a_claim_that_fails_is_tried_again_after_a_pause() {
     );
 }
 
-static OLD: [cashu_mint::cron::Cron; 1] = [cashu_mint::cron::Cron::new(
+static OLD: [serialmint::cron::Cron; 1] = [serialmint::cron::Cron::new(
     "long-ago",
     EVERY,
     std::time::Duration::from_secs(5),
     database::Budget::of(0),
-    |_, _| Box::pin(async { Ok(cashu_mint::cron::JobEnd::Finished) }),
+    |_, _| Box::pin(async { Ok(serialmint::cron::JobEnd::Finished) }),
 )];
 
-static RECENT: [cashu_mint::cron::Cron; 1] = [cashu_mint::cron::Cron::new(
+static RECENT: [serialmint::cron::Cron; 1] = [serialmint::cron::Cron::new(
     "not-so-long-ago",
     EVERY,
     std::time::Duration::from_secs(5),
     database::Budget::of(0),
-    |_, _| Box::pin(async { Ok(cashu_mint::cron::JobEnd::Finished) }),
+    |_, _| Box::pin(async { Ok(serialmint::cron::JobEnd::Finished) }),
 )];
 
 #[tokio::test]
@@ -983,7 +983,7 @@ async fn purge_archived_samples_deletes_the_samples_archived_past_the_age_and_no
     .unwrap();
     assert!(matches!(archived, features::samples::ArchiveOutcome::Archived(_)), "{archived:?}");
 
-    let scheduler = Scheduler::start(cashu_mint::crons::CRONS, at(31));
+    let scheduler = Scheduler::start(serialmint::crons::CRONS, at(31));
     until_finished(&client, "purge-archived-samples", 1).await;
     scheduler.stop().await;
 
@@ -996,8 +996,8 @@ async fn purge_archived_samples_deletes_the_samples_archived_past_the_age_and_no
 }
 
 static SWITCHED_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-static SWITCHED: [cashu_mint::cron::Cron; 2] = [
-    cashu_mint::cron::Cron::new(
+static SWITCHED: [serialmint::cron::Cron; 2] = [
+    serialmint::cron::Cron::new(
         "switched-off",
         EVERY,
         std::time::Duration::from_secs(5),
@@ -1005,16 +1005,16 @@ static SWITCHED: [cashu_mint::cron::Cron; 2] = [
         |_, _| {
             Box::pin(async {
                 SWITCHED_CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                Ok(cashu_mint::cron::JobEnd::Finished)
+                Ok(serialmint::cron::JobEnd::Finished)
             })
         },
     ),
-    cashu_mint::cron::Cron::new(
+    serialmint::cron::Cron::new(
         "left-on",
         EVERY,
         std::time::Duration::from_secs(5),
         database::Budget::of(0),
-        |_, _| Box::pin(async { Ok(cashu_mint::cron::JobEnd::Finished) }),
+        |_, _| Box::pin(async { Ok(serialmint::cron::JobEnd::Finished) }),
     ),
 ];
 
@@ -1038,7 +1038,7 @@ async fn a_cron_switched_off_claims_no_slot_and_runs_again_once_switched_on() {
 static IN_FLIGHT_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static IN_FLIGHT_RELEASED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
-static IN_FLIGHT: [cashu_mint::cron::Cron; 1] = [cashu_mint::cron::Cron::new(
+static IN_FLIGHT: [serialmint::cron::Cron; 1] = [serialmint::cron::Cron::new(
     "in-flight",
     EVERY,
     std::time::Duration::from_secs(5),
@@ -1049,7 +1049,7 @@ static IN_FLIGHT: [cashu_mint::cron::Cron; 1] = [cashu_mint::cron::Cron::new(
             while !IN_FLIGHT_RELEASED.load(std::sync::atomic::Ordering::SeqCst) {
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             }
-            Ok(cashu_mint::cron::JobEnd::Finished)
+            Ok(serialmint::cron::JobEnd::Finished)
         })
     },
 )];
@@ -1072,8 +1072,8 @@ async fn a_run_in_flight_as_its_cron_is_switched_off_finishes_and_no_slot_after_
 }
 
 static UNSWITCHED_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-static UNSWITCHED: [cashu_mint::cron::Cron; 2] = [
-    cashu_mint::cron::Cron::new(
+static UNSWITCHED: [serialmint::cron::Cron; 2] = [
+    serialmint::cron::Cron::new(
         "never-switched",
         EVERY,
         std::time::Duration::from_secs(5),
@@ -1081,16 +1081,16 @@ static UNSWITCHED: [cashu_mint::cron::Cron; 2] = [
         |_, _| {
             Box::pin(async {
                 UNSWITCHED_CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                Ok(cashu_mint::cron::JobEnd::Finished)
+                Ok(serialmint::cron::JobEnd::Finished)
             })
         },
     ),
-    cashu_mint::cron::Cron::new(
+    serialmint::cron::Cron::new(
         "beside-the-unswitched",
         EVERY,
         std::time::Duration::from_secs(5),
         database::Budget::of(0),
-        |_, _| Box::pin(async { Ok(cashu_mint::cron::JobEnd::Finished) }),
+        |_, _| Box::pin(async { Ok(serialmint::cron::JobEnd::Finished) }),
     ),
 ];
 

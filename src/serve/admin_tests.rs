@@ -32,7 +32,7 @@ async fn admin_of(served: &crate::testing::Served, email: &str) -> String {
     };
     let password = prepared.password().expose().to_owned();
     let host =
-        database::queries::admin_users::Host::try_from("cashu-mint-7d9f8b6c4-x2k8q".to_owned())
+        database::queries::admin_users::Host::try_from("serialmint-7d9f8b6c4-x2k8q".to_owned())
             .unwrap();
     let created = features::admins::create(&pool, prepared, &host).await.unwrap();
     assert!(matches!(created, features::admins::CreateOutcome::Created(_)));
@@ -406,7 +406,7 @@ async fn an_admin_turns_totp_on_then_signs_in_with_a_code_once_and_turns_it_off(
     let secret = totp::testing::secret_of_uri(&uri);
     let codes = confirm(&mut client, &token, NEW, &totp_code(&secret, 0)).await.unwrap();
 
-    assert!(uri.starts_with("otpauth://totp/cashu-mint:admin@example.com?secret="), "{uri}");
+    assert!(uri.starts_with("otpauth://totp/serialmint:admin@example.com?secret="), "{uri}");
     assert_eq!(codes.len(), 10);
     let secrets: Vec<&str> = codes.iter().map(String::as_str).chain([NEW, uri.as_str()]).collect();
     let alone = sign_in_with(&mut client, NEW, NO_FACTOR_TO_SIGN_IN).await;
@@ -660,7 +660,7 @@ async fn an_admin_signs_in_with_a_passkey_alone_then_steps_up_with_it_to_remove_
     let no_passkey = handlers::grpc::admin::NO_LIVE_PASSKEY;
     assert_status(none, tonic::Code::FailedPrecondition, no_passkey, &[]);
     sign_in_with(&mut client, NEW, NO_FACTOR_TO_SIGN_IN).await.unwrap();
-    let service = "/cashu_mint.admin.v1.AdminService/";
+    let service = "/serialmint.admin.v1.AdminService/";
     let logged = bodies(&served).await;
     let methods: Vec<&str> = logged.iter().map(|(method, _)| method.as_str()).collect();
     for method in ["BeginPasskeySignIn", "FinishPasskeySignIn", "BeginPasskeyStepUp"] {
@@ -912,7 +912,7 @@ async fn a_request_whose_client_gives_up_is_still_answered_in_its_log() {
         panic!("answered before the client gave up");
     };
     assert_eq!(gave_up.code(), tonic::Code::Cancelled);
-    let path = "/cashu_mint.admin.v1.AdminService/WhoAmI".to_owned();
+    let path = "/serialmint.admin.v1.AdminService/WhoAmI".to_owned();
     let answered =
         (None, path, Some(i16::try_from(i32::from(tonic::Code::Unauthenticated)).unwrap()));
     let mut logs_now = logs(&served).await;
@@ -941,7 +941,7 @@ async fn a_session_s_log_names_it_and_sign_in_s_and_a_bad_token_s_none() {
         client.sign_out(with_token(crate::proto::admin::SignOutRequest {}, &token)).await;
     let after = who_am_i(&mut client, &token).await;
 
-    let path = |name: &str| format!("/cashu_mint.admin.v1.AdminService/{name}");
+    let path = |name: &str| format!("/serialmint.admin.v1.AdminService/{name}");
     assert_eq!(
         logs(&served).await,
         [
@@ -1000,7 +1000,7 @@ async fn a_logged_body_keeps_what_was_asked_and_no_password_code_or_token() {
             assert!(!found, "{method}: {secret}");
         }
     }
-    let service = "/cashu_mint.admin.v1.AdminService/";
+    let service = "/serialmint.admin.v1.AdminService/";
     let methods: Vec<&str> =
         bodies.iter().map(|(method, _)| method.strip_prefix(service).unwrap()).collect();
     assert_eq!(
@@ -1065,7 +1065,7 @@ async fn a_code_that_cant_be_written_leaves_the_handler_s_answer_as_it_was() {
 
     assert!(signed_in.password_must_change);
     assert_status(wrong, tonic::Code::Unauthenticated, handlers::grpc::admin::REFUSED, &[]);
-    let path = "/cashu_mint.admin.v1.AdminService/SignIn".to_owned();
+    let path = "/serialmint.admin.v1.AdminService/SignIn".to_owned();
     assert_eq!(logs(&served).await, [(None, path.clone(), None), (None, path, None)]);
 }
 
@@ -1088,7 +1088,7 @@ async fn a_request_over_the_bound_is_refused_before_decoding_and_writes_no_log()
 
     assert_eq!(over.unwrap_err().code(), tonic::Code::OutOfRange);
     assert_eq!(under.unwrap_err().code(), tonic::Code::InvalidArgument);
-    let path = "/cashu_mint.admin.v1.AdminService/SignIn".to_owned();
+    let path = "/serialmint.admin.v1.AdminService/SignIn".to_owned();
     assert_eq!(logs(&served).await, [(None, path, Some(3))]);
 }
 
@@ -1320,7 +1320,7 @@ async fn a_grant_of_no_permission_no_admin_or_an_expiry_out_of_bounds_is_refused
     let invalid = tonic::Code::InvalidArgument;
     let nanos = "expires_at: nanos is from 0 to 999999999";
     let no_rpc =
-        "method: a permission is the path of an RPC, /cashu_mint.admin.v1.AdminService/Name";
+        "method: a permission is the path of an RPC, /serialmint.admin.v1.AdminService/Name";
     assert_eq!(
         answered,
         [
@@ -1405,7 +1405,7 @@ fn oneofs_of_each_method(descriptors: &[u8]) -> (Oneofs, Oneofs) {
 fn the_oneofs_of_a_response_are_a_permission_s_a_cron_s_and_a_sample_s_archival() {
     let (_, answered) = oneofs_of_each_method(handlers::proto::admin::FILE_DESCRIPTOR_SET);
     let (_, public) = oneofs_of_each_method(handlers::proto::FILE_DESCRIPTOR_SET);
-    let sample = |method: &str| format!("/cashu_mint.v1.SamplesService/{method}");
+    let sample = |method: &str| format!("/serialmint.v1.SamplesService/{method}");
 
     assert_eq!(
         answered,
@@ -1536,7 +1536,7 @@ async fn an_admin_with_the_grants_switches_a_cron_and_lists_each_cron_with_its_s
     let other_id = who_am_i(&mut client, &other).await.unwrap();
     grant(&mut client, &first, &other_id, "SetCronEnabled").await.unwrap();
     grant(&mut client, &first, &other_id, "ListCrons").await.unwrap();
-    let schedule = cashu_mint::cron::Schedule::new(cashu_mint::crons::CRONS).unwrap();
+    let schedule = serialmint::cron::Schedule::new(serialmint::crons::CRONS).unwrap();
     let [prune, purge, ..] = schedule.crons() else {
         panic!("the scheduler's own cron and the first of CRONS");
     };

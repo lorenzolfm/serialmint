@@ -1001,8 +1001,8 @@ pub(crate) mod tests {
 
         let (uri, first) = enrolled(&setup, &token).await;
 
-        assert!(uri.starts_with("otpauth://totp/cashu-mint:admin@example.com?secret="), "{uri}");
-        assert!(uri.ends_with("&issuer=cashu-mint&algorithm=SHA1&digits=6&period=30"), "{uri}");
+        assert!(uri.starts_with("otpauth://totp/serialmint:admin@example.com?secret="), "{uri}");
+        assert!(uri.ends_with("&issuer=serialmint&algorithm=SHA1&digits=6&period=30"), "{uri}");
         let (_, second) = enrolled(&setup, &token).await;
         assert_ne!(first.expose(), second.expose());
         let refused = confirm(

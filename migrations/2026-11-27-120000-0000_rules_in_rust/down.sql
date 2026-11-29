@@ -438,7 +438,7 @@ BEGIN
   ) OR NOT EXISTS (
     SELECT FROM admin_user_permissions
     WHERE admin_user_id = NEW.granted_by_admin_user_id
-      AND method = '/cashu_mint.admin.v1.AdminService/GrantPermission'
+      AND method = '/serialmint.admin.v1.AdminService/GrantPermission'
       AND granted_at <= NEW.granted_at
       AND (revoked_at IS NULL OR revoked_at > NEW.granted_at)
       AND (expires_at IS NULL OR expires_at > NEW.granted_at)
@@ -464,7 +464,7 @@ BEGIN
       USING ERRCODE = 'check_violation', CONSTRAINT = 'admin_user_permissions_of_an_active_admin';
   END IF;
   IF NEW.granted_by_admin_user_id IS NULL
-    AND NEW.method = '/cashu_mint.admin.v1.AdminService/GrantPermission'
+    AND NEW.method = '/serialmint.admin.v1.AdminService/GrantPermission'
     AND (created <> NEW.granted_at OR EXISTS (
       SELECT FROM admin_user_permissions
       JOIN admin_users ON admin_users.id = admin_user_permissions.admin_user_id
@@ -493,7 +493,7 @@ BEGIN
   ) OR NOT EXISTS (
     SELECT FROM admin_user_permissions
     WHERE admin_user_id = NEW.revoked_by_admin_user_id
-      AND method = '/cashu_mint.admin.v1.AdminService/RevokePermission'
+      AND method = '/serialmint.admin.v1.AdminService/RevokePermission'
       AND granted_at <= NEW.revoked_at
       AND (id = NEW.id OR revoked_at IS NULL OR revoked_at > NEW.revoked_at)
       AND (expires_at IS NULL OR expires_at > NEW.revoked_at)
@@ -842,7 +842,7 @@ BEGIN
     SELECT FROM admin_user_permissions
     JOIN admin_users ON admin_users.id = admin_user_permissions.admin_user_id
     WHERE admin_user_permissions.admin_user_id = NEW.changed_by_admin_user_id
-      AND admin_user_permissions.method = '/cashu_mint.admin.v1.AdminService/SetCronEnabled'
+      AND admin_user_permissions.method = '/serialmint.admin.v1.AdminService/SetCronEnabled'
       AND admin_user_permissions.granted_at <= NEW.changed_at
       AND (
         admin_user_permissions.revoked_at IS NULL
