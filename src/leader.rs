@@ -4,7 +4,7 @@ pub(crate) async fn lead(
     samples_database: database_runtime::Database,
     outbox_database: database_runtime::Database,
     sessions: database_runtime::Sessions,
-    outbox_addresses: Vec<cashu_mint::outbox::Address>,
+    outbox_addresses: Vec<serialmint::outbox::Address>,
     draining: stop::Draining,
     stop: stop::Stop,
 ) -> Result<(), stop::Error> {
@@ -40,7 +40,7 @@ pub(crate) async fn lead(
         Ok(())
     });
     tasks.spawn("outbox gauge", |stop| async move {
-        cashu_mint::outbox::gauge(outbox_database, outbox_addresses, stop).await;
+        serialmint::outbox::gauge(outbox_database, outbox_addresses, stop).await;
         Ok(())
     });
     let cut_short = tokio::select! {
@@ -68,7 +68,7 @@ pub(crate) async fn lead(
 
 async fn samples_gauge(database: database_runtime::Database, stop: stop::Stop) {
     let gauge = opentelemetry::global::meter(env!("CARGO_PKG_NAME"))
-        .u64_gauge("cashu_mint.samples")
+        .u64_gauge("serialmint.samples")
         .with_unit("{sample}")
         .with_description("The samples that the database holds, by state, from the leader alone")
         .build();

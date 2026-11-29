@@ -19,7 +19,7 @@ pub(crate) struct Served {
     pub(crate) grpc_url: String,
     pub(crate) admin_url: String,
     pub(crate) ws_url: String,
-    pub(crate) lightning: std::sync::Arc<cashu_mint::lightning::FakeLightning>,
+    pub(crate) lightning: std::sync::Arc<serialmint::lightning::FakeLightning>,
     mint_keys: std::sync::Arc<features::keysets::MintKeys>,
     database: database_runtime::Database,
     router: axum::Router,
@@ -38,7 +38,7 @@ impl Served {
         Self::start_with(
             trusted_proxies,
             "1".parse()?,
-            std::sync::Arc::new(cashu_mint::lightning::FakeLightning::new()),
+            std::sync::Arc::new(serialmint::lightning::FakeLightning::new()),
             false,
         )
         .await
@@ -50,14 +50,14 @@ impl Served {
         Self::start_with(
             features::forwarded::TrustedProxies::none(),
             error_floor,
-            std::sync::Arc::new(cashu_mint::lightning::FakeLightning::new()),
+            std::sync::Arc::new(serialmint::lightning::FakeLightning::new()),
             false,
         )
         .await
     }
 
     pub(crate) async fn start_with_lightning(
-        lightning: std::sync::Arc<cashu_mint::lightning::FakeLightning>,
+        lightning: std::sync::Arc<serialmint::lightning::FakeLightning>,
     ) -> Result<Self, Box<dyn std::error::Error>> {
         Self::start_with(features::forwarded::TrustedProxies::none(), "1".parse()?, lightning, true)
             .await
@@ -66,7 +66,7 @@ impl Served {
     async fn start_with(
         trusted_proxies: features::forwarded::TrustedProxies,
         error_floor: handlers::grpc::admin::floor::ErrorFloor,
-        lightning: std::sync::Arc<cashu_mint::lightning::FakeLightning>,
+        lightning: std::sync::Arc<serialmint::lightning::FakeLightning>,
         run_outbox: bool,
     ) -> Result<Self, Box<dyn std::error::Error>> {
         let test_database = database::testing::test_database().await;
@@ -84,7 +84,7 @@ impl Served {
         let (sessions, _close_sessions) =
             database_runtime::Sessions::new(test_database.database_url());
         let cipher = std::sync::Arc::new(seal::testing::cipher());
-        let mut watches = cashu_mint::watch::Builder::bounded(STREAMS_MAX, IDLE_MAX);
+        let mut watches = serialmint::watch::Builder::bounded(STREAMS_MAX, IDLE_MAX);
         let sample_watch = watches.hub();
         let mint_quote_watch = watches.hub();
         let melt_quote_watch = watches.hub();
@@ -102,7 +102,7 @@ impl Served {
                 | features::keysets::BootOutcome::Verified { .. }
         ));
         let schedule =
-            std::sync::Arc::new(cashu_mint::cron::Schedule::new(cashu_mint::crons::CRONS)?);
+            std::sync::Arc::new(serialmint::cron::Schedule::new(serialmint::crons::CRONS)?);
         let admin = handlers::grpc::admin::AdminState {
             database: pool.clone(),
             cipher: std::sync::Arc::clone(&cipher),
@@ -113,7 +113,7 @@ impl Served {
             trusted_proxies: std::sync::Arc::new(trusted_proxies),
             relying_party: std::sync::Arc::new(crate::testing::relying_party()),
             schedule,
-            outbox_addresses: cashu_mint::messages::ADDRESSES,
+            outbox_addresses: serialmint::messages::ADDRESSES,
         };
         let state = handlers::state::AppState {
             database: pool,
@@ -133,21 +133,21 @@ impl Served {
         let watch_database = database.clone();
         let watch_sessions = sessions.clone();
         tasks.spawn("watch", |stop| {
-            cashu_mint::watch::run(watches, watch_database, watch_sessions, stop)
+            serialmint::watch::run(watches, watch_database, watch_sessions, stop)
         });
         if run_outbox {
-            let outbox = cashu_mint::outbox::Outbox::new(cashu_mint::messages::HANDLERS)?
+            let outbox = serialmint::outbox::Outbox::new(serialmint::messages::HANDLERS)?
                 .polling_every(std::time::Duration::from_millis(50));
             let cloned_lightning = std::sync::Arc::clone(&lightning);
-            let lightning_client: std::sync::Arc<dyn cashu_mint::lightning::Lightning> =
+            let lightning_client: std::sync::Arc<dyn serialmint::lightning::Lightning> =
                 cloned_lightning;
-            let outbox_context = cashu_mint::outbox::Context {
+            let outbox_context = serialmint::outbox::Context {
                 database: database.clone(),
                 lightning: lightning_client,
                 mint_keys: std::sync::Arc::clone(&mint_keys),
             };
             tasks.spawn("outbox", |stop| {
-                cashu_mint::outbox::run(outbox, outbox_context, sessions, stop)
+                serialmint::outbox::run(outbox, outbox_context, sessions, stop)
             });
         }
         let (draining, drain) = stop::Draining::within(&tasks);
@@ -194,18 +194,18 @@ impl Served {
 
     pub(crate) async fn settle_mint_invoices(
         &self,
-    ) -> Result<features::mint::PaidOutcome, cashu_mint::cron::Error> {
+    ) -> Result<features::mint::PaidOutcome, serialmint::cron::Error> {
         let cloned_lightning = std::sync::Arc::clone(&self.lightning);
-        let lightning_client: std::sync::Arc<dyn cashu_mint::lightning::Lightning> =
+        let lightning_client: std::sync::Arc<dyn serialmint::lightning::Lightning> =
             cloned_lightning;
-        let context = cashu_mint::cron::Context {
+        let context = serialmint::cron::Context {
             database: self.database.clone(),
             lightning: lightning_client,
             mint_keys: std::sync::Arc::clone(&self.mint_keys),
         };
         database::within(
             database::Budget::of(2),
-            cashu_mint::crons::settle_mint_invoices_once(&context),
+            serialmint::crons::settle_mint_invoices_once(&context),
         )
         .await
     }
@@ -213,11 +213,11 @@ impl Served {
     pub(crate) async fn settle_pending_melts(
         &self,
         minimum_age: std::time::Duration,
-    ) -> Result<cashu_mint::crons::PendingMeltsChecked, cashu_mint::cron::Error> {
+    ) -> Result<serialmint::crons::PendingMeltsChecked, serialmint::cron::Error> {
         let cloned_lightning = std::sync::Arc::clone(&self.lightning);
-        let lightning_client: std::sync::Arc<dyn cashu_mint::lightning::Lightning> =
+        let lightning_client: std::sync::Arc<dyn serialmint::lightning::Lightning> =
             cloned_lightning;
-        let context = cashu_mint::cron::Context {
+        let context = serialmint::cron::Context {
             database: self.database.clone(),
             lightning: lightning_client,
             mint_keys: std::sync::Arc::clone(&self.mint_keys),
@@ -225,42 +225,42 @@ impl Served {
         let (stop, _guard) = stop::new();
         database::within(
             database::Budget::of(1 + features::melt::PENDING_SETTLE_BATCH_MAX.get()),
-            cashu_mint::crons::settle_pending_melts_once(&context, &stop, minimum_age),
+            serialmint::crons::settle_pending_melts_once(&context, &stop, minimum_age),
         )
         .await
     }
 
     pub(crate) async fn expire_quotes(
         &self,
-    ) -> Result<cashu_mint::crons::ExpiredQuotesDeleted, cashu_mint::cron::Error> {
+    ) -> Result<serialmint::crons::ExpiredQuotesDeleted, serialmint::cron::Error> {
         let cloned_lightning = std::sync::Arc::clone(&self.lightning);
-        let lightning_client: std::sync::Arc<dyn cashu_mint::lightning::Lightning> =
+        let lightning_client: std::sync::Arc<dyn serialmint::lightning::Lightning> =
             cloned_lightning;
-        let context = cashu_mint::cron::Context {
+        let context = serialmint::cron::Context {
             database: self.database.clone(),
             lightning: lightning_client,
             mint_keys: std::sync::Arc::clone(&self.mint_keys),
         };
         let (stop, _guard) = stop::new();
         database::within(
-            database::Budget::of(cashu_mint::crons::EXPIRE_QUOTES_BATCHES_MAX.get() * 2),
-            cashu_mint::crons::expire_quotes_once(&context, &stop),
+            database::Budget::of(serialmint::crons::EXPIRE_QUOTES_BATCHES_MAX.get() * 2),
+            serialmint::crons::expire_quotes_once(&context, &stop),
         )
         .await
     }
 
     pub(crate) async fn check_solvency(
         &self,
-    ) -> Result<cashu_mint::crons::SolvencyChecked, cashu_mint::cron::Error> {
+    ) -> Result<serialmint::crons::SolvencyChecked, serialmint::cron::Error> {
         let cloned_lightning = std::sync::Arc::clone(&self.lightning);
-        let lightning_client: std::sync::Arc<dyn cashu_mint::lightning::Lightning> =
+        let lightning_client: std::sync::Arc<dyn serialmint::lightning::Lightning> =
             cloned_lightning;
-        let context = cashu_mint::cron::Context {
+        let context = serialmint::cron::Context {
             database: self.database.clone(),
             lightning: lightning_client,
             mint_keys: std::sync::Arc::clone(&self.mint_keys),
         };
-        database::within(database::Budget::of(1), cashu_mint::crons::check_solvency_once(&context))
+        database::within(database::Budget::of(1), serialmint::crons::check_solvency_once(&context))
             .await
     }
 

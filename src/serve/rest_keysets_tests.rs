@@ -31,7 +31,7 @@ async fn create_admin(served: &crate::testing::Served, email: &str) -> String {
     };
     let password = prepared.password().expose().to_owned();
     let host =
-        database::queries::admin_users::Host::try_from("cashu-mint-7d9f8b6c4-x2k8q".to_owned())
+        database::queries::admin_users::Host::try_from("serialmint-7d9f8b6c4-x2k8q".to_owned())
             .unwrap();
     let created = features::admins::create(&pool, prepared, &host).await.unwrap();
     assert!(matches!(created, features::admins::CreateOutcome::Created(_)));
@@ -109,8 +109,8 @@ async fn info_keys_keysets_and_rotate_keyset_follow_nut01_02_06() {
 
     let (status, info) = get_json(&served, "/v1/info").await;
     assert_eq!(status, axum::http::StatusCode::OK);
-    assert_eq!(info["name"], "cashu-mint");
-    assert_eq!(info["version"], format!("cashu-mint/{}", env!("CARGO_PKG_VERSION")));
+    assert_eq!(info["name"], "serialmint");
+    assert_eq!(info["version"], format!("serialmint/{}", env!("CARGO_PKG_VERSION")));
     assert_eq!(info["max_array_length"], 100);
     assert_eq!(
         info["nuts"],
@@ -244,7 +244,7 @@ async fn info_keys_keysets_and_rotate_keyset_follow_nut01_02_06() {
         .grant_permission(with_token(
             crate::proto::admin::GrantPermissionRequest {
                 public_id: operator_id,
-                method: "/cashu_mint.admin.v1.AdminService/RotateKeyset".to_owned(),
+                method: "/serialmint.admin.v1.AdminService/RotateKeyset".to_owned(),
                 expiry: Some(crate::proto::admin::grant_permission_request::Expiry::Never(())),
                 proof: Some(password_proof(NEW)),
             },
@@ -319,7 +319,7 @@ async fn info_keys_keysets_and_rotate_keyset_follow_nut01_02_06() {
     let log_row = client
         .query_one(
             "SELECT body FROM admin_logs
-             WHERE method = '/cashu_mint.admin.v1.AdminService/RotateKeyset'
+             WHERE method = '/serialmint.admin.v1.AdminService/RotateKeyset'
                AND body IS NOT NULL
              ORDER BY id DESC LIMIT 1",
             &[],

@@ -51,7 +51,7 @@ fn signed_invoice(
 
 async fn mint_proof(
     served: &crate::testing::Served,
-    lightning: &cashu_mint::lightning::FakeLightning,
+    lightning: &serialmint::lightning::FakeLightning,
     keyset_id: &str,
     public_key: &cashu::Point,
     amount: u64,
@@ -90,7 +90,7 @@ async fn mint_proof(
 
 #[tokio::test]
 async fn melt_end_to_end_returns_nut08_change_with_dleq_that_swaps_cleanly() {
-    let lightning = std::sync::Arc::new(cashu_mint::lightning::FakeLightning::new());
+    let lightning = std::sync::Arc::new(serialmint::lightning::FakeLightning::new());
     let served = crate::testing::Served::start_with_lightning(std::sync::Arc::clone(&lightning))
         .await
         .unwrap();
@@ -109,7 +109,7 @@ async fn melt_end_to_end_returns_nut08_change_with_dleq_that_swaps_cleanly() {
     let invoice = signed_invoice(10, preimage);
     lightning.set_payment_behavior(
         payment_hash,
-        cashu_mint::lightning::FakePaymentBehavior::Succeed { preimage, fee_paid_satoshis: 0 },
+        serialmint::lightning::FakePaymentBehavior::Succeed { preimage, fee_paid_satoshis: 0 },
     );
 
     let (status, quoted) = post_json(
@@ -222,7 +222,7 @@ async fn melt_end_to_end_returns_nut08_change_with_dleq_that_swaps_cleanly() {
 
 #[tokio::test]
 async fn unknown_is_not_failed_and_only_definite_failure_frees_pending_proofs() {
-    let lightning = std::sync::Arc::new(cashu_mint::lightning::FakeLightning::new());
+    let lightning = std::sync::Arc::new(serialmint::lightning::FakeLightning::new());
     let served = crate::testing::Served::start_with_lightning(std::sync::Arc::clone(&lightning))
         .await
         .unwrap();
@@ -240,7 +240,7 @@ async fn unknown_is_not_failed_and_only_definite_failure_frees_pending_proofs() 
     let invoice = signed_invoice(10, preimage);
     lightning.set_payment_behavior(
         payment_hash,
-        cashu_mint::lightning::FakePaymentBehavior::HangInFlight,
+        serialmint::lightning::FakePaymentBehavior::HangInFlight,
     );
 
     let (status, quoted) = post_json(
@@ -314,7 +314,7 @@ async fn unknown_is_not_failed_and_only_definite_failure_frees_pending_proofs() 
     assert_eq!(check_error.failed, 0);
     assert_eq!(check_error.still_pending, 1);
 
-    lightning.set_tracked_payment(payment_hash, cashu_mint::lightning::PaymentState::Unknown);
+    lightning.set_tracked_payment(payment_hash, serialmint::lightning::PaymentState::Unknown);
     let check_unknown = served.settle_pending_melts(std::time::Duration::ZERO).await.unwrap();
     assert_eq!(check_unknown.failed, 0);
     assert_eq!(check_unknown.still_pending, 1);
@@ -329,7 +329,7 @@ async fn unknown_is_not_failed_and_only_definite_failure_frees_pending_proofs() 
 
     lightning.set_tracked_payment(
         payment_hash,
-        cashu_mint::lightning::PaymentState::Failed { created_at: None },
+        serialmint::lightning::PaymentState::Failed { created_at: None },
     );
     let check_failed = served.settle_pending_melts(std::time::Duration::ZERO).await.unwrap();
     assert_eq!(check_failed.failed, 1);
@@ -347,7 +347,7 @@ async fn unknown_is_not_failed_and_only_definite_failure_frees_pending_proofs() 
     let fail_preimage = database::queries::melt_quotes::PaymentPreimage::new([0x66; 32]);
     let fail_hash = fail_preimage.payment_hash();
     let fail_invoice = signed_invoice(10, fail_preimage);
-    lightning.set_payment_behavior(fail_hash, cashu_mint::lightning::FakePaymentBehavior::Fail);
+    lightning.set_payment_behavior(fail_hash, serialmint::lightning::FakePaymentBehavior::Fail);
     let (status, fail_quoted) = post_json(
         &served,
         "/v1/melt/quote/bolt11",
@@ -375,7 +375,7 @@ async fn unknown_is_not_failed_and_only_definite_failure_frees_pending_proofs() 
 
     lightning.set_payment_behavior(
         fail_hash,
-        cashu_mint::lightning::FakePaymentBehavior::Succeed {
+        serialmint::lightning::FakePaymentBehavior::Succeed {
             preimage: fail_preimage,
             fee_paid_satoshis: 1,
         },
@@ -403,7 +403,7 @@ async fn unknown_is_not_failed_and_only_definite_failure_frees_pending_proofs() 
 
 #[tokio::test]
 async fn admin_lists_pending_melts_revives_dead_pay_requested_and_expire_quotes_cleans_unpaid() {
-    let lightning = std::sync::Arc::new(cashu_mint::lightning::FakeLightning::new());
+    let lightning = std::sync::Arc::new(serialmint::lightning::FakeLightning::new());
     let served = crate::testing::Served::start_with_lightning(std::sync::Arc::clone(&lightning))
         .await
         .unwrap();
@@ -445,9 +445,9 @@ async fn admin_lists_pending_melts_revives_dead_pay_requested_and_expire_quotes_
     assert_eq!(forbidden.code(), tonic::Code::PermissionDenied);
 
     for method in [
-        "/cashu_mint.admin.v1.AdminService/ListPendingMelts",
-        "/cashu_mint.admin.v1.AdminService/ListDeadMessages",
-        "/cashu_mint.admin.v1.AdminService/ReviveMessage",
+        "/serialmint.admin.v1.AdminService/ListPendingMelts",
+        "/serialmint.admin.v1.AdminService/ListDeadMessages",
+        "/serialmint.admin.v1.AdminService/ReviveMessage",
     ] {
         drop(
             admin
@@ -474,7 +474,7 @@ async fn admin_lists_pending_melts_revives_dead_pay_requested_and_expire_quotes_
     let invoice = signed_invoice(10, preimage);
     lightning.set_payment_behavior(
         payment_hash,
-        cashu_mint::lightning::FakePaymentBehavior::Error("lnd router down".to_owned()),
+        serialmint::lightning::FakePaymentBehavior::Error("lnd router down".to_owned()),
     );
     let (status, quoted) = post_json(
         &served,
@@ -545,7 +545,7 @@ async fn admin_lists_pending_melts_revives_dead_pay_requested_and_expire_quotes_
 
     lightning.set_payment_behavior(
         payment_hash,
-        cashu_mint::lightning::FakePaymentBehavior::Succeed { preimage, fee_paid_satoshis: 1 },
+        serialmint::lightning::FakePaymentBehavior::Succeed { preimage, fee_paid_satoshis: 1 },
     );
     drop(
         admin

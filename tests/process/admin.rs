@@ -102,7 +102,7 @@ async fn admin_create_makes_an_admin_and_shows_its_password_once() {
     let (public_id, password) = (shown(&stdout, "public id"), shown(&stdout, "password"));
     let _: &str = shown(&stdout, "created at");
     let host = shown(&stdout, "created on");
-    assert_eq!(shown(&stdout, "granted"), "/cashu_mint.admin.v1.AdminService/GrantPermission");
+    assert_eq!(shown(&stdout, "granted"), "/serialmint.admin.v1.AdminService/GrantPermission");
     let client = client(test_database.url()).await;
     let [(stored_id, hash, stored_host)] = <[_; 1]>::try_from(admins(&client).await).unwrap();
     assert_eq!(stored_id, public_id);
@@ -137,7 +137,7 @@ async fn admin_create_grants_grant_permission_to_the_first_admin_alone() {
     assert!(first.status.success() && second.status.success(), "{first:?} {second:?}");
     let first = String::from_utf8(first.stdout).unwrap();
     let second = String::from_utf8(second.stdout).unwrap();
-    assert_eq!(shown(&first, "granted"), "/cashu_mint.admin.v1.AdminService/GrantPermission");
+    assert_eq!(shown(&first, "granted"), "/serialmint.admin.v1.AdminService/GrantPermission");
     assert_eq!(shown(&second, "granted"), "nothing");
     let client = client(test_database.url()).await;
     let select = "SELECT public_id::text, method::text, granted_by_admin_user_id IS NULL,
@@ -148,7 +148,7 @@ async fn admin_create_grants_grant_permission_to_the_first_admin_alone() {
         .iter()
         .map(|row| (row.get(0), row.get(1), row.get(2), row.get(3), row.get(4)))
         .collect();
-    let path = "/cashu_mint.admin.v1.AdminService/GrantPermission".to_owned();
+    let path = "/serialmint.admin.v1.AdminService/GrantPermission".to_owned();
     assert_eq!(grants, [(shown(&first, "public id").to_owned(), path, true, true, true)]);
 }
 
@@ -209,14 +209,14 @@ async fn arguments_that_name_no_command_are_refused_with_the_usage() {
 
         assert_eq!(refused.status.code(), Some(1), "{arguments:?}");
         let stderr = String::from_utf8(refused.stderr).unwrap();
-        assert!(stderr.contains("usage: cashu-mint"), "{arguments:?}: {stderr}");
+        assert!(stderr.contains("usage: serialmint"), "{arguments:?}: {stderr}");
     }
 }
 
 #[tokio::test]
 async fn admin_create_refuses_an_invalid_database_url_before_reading_stdin() {
     let name = "admin_create_refuses_invalid_database_url";
-    let bad_url = "postgres://postgres:hunter2@127.0.0.1:not-a-port/cashu_mint";
+    let bad_url = "postgres://postgres:hunter2@127.0.0.1:not-a-port/serialmint";
     let refused = run(name, bad_url, KEYS, "").await;
 
     assert_eq!(refused.status.code(), Some(1));

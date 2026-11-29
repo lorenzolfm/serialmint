@@ -52,7 +52,7 @@ impl Setup {
         let hash = hasher.slot()?.hash(&password::Password::generate()?)?;
         let tag = tag(email);
         let host = database::queries::admin_users::Host::try_from(
-            "cashu-mint-7d9f8b6c4-x2k8q".to_owned(),
+            "serialmint-7d9f8b6c4-x2k8q".to_owned(),
         )?;
         let created = self.database.write(async move |connection| {
             database::queries::admin_users::create(connection, &sealed, &tag, &hash, &host).await

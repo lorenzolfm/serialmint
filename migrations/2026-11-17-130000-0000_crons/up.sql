@@ -45,7 +45,7 @@ BEGIN
     SELECT FROM admin_user_permissions
     JOIN admin_users ON admin_users.id = admin_user_permissions.admin_user_id
     WHERE admin_user_permissions.admin_user_id = NEW.changed_by_admin_user_id
-      AND admin_user_permissions.method = '/cashu_mint.admin.v1.AdminService/SetCronEnabled'
+      AND admin_user_permissions.method = '/serialmint.admin.v1.AdminService/SetCronEnabled'
       AND admin_user_permissions.granted_at <= NEW.changed_at
       AND (
         admin_user_permissions.revoked_at IS NULL

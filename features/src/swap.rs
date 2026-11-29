@@ -540,7 +540,7 @@ fn swap_request_digest(
     outputs: &[PreparedOutput],
 ) -> database::queries::RequestDigest {
     let mut hasher = sha2::Sha256::new();
-    hasher.update(b"cashu-mint:nut19:swap:v1");
+    hasher.update(b"serialmint:nut19:swap:v1");
     let input_count =
         u32::try_from(inputs.len()).unwrap_or_else(|_| unreachable!("inputs length fits in u32"));
     hasher.update(input_count.to_be_bytes());

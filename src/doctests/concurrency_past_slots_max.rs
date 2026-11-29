@@ -1,2 +1,2 @@
-const PAST: cashu_mint::outbox::Concurrency =
-    cashu_mint::outbox::Concurrency::concurrent(cashu_mint::outbox::SLOTS_MAX + 1);
+const PAST: serialmint::outbox::Concurrency =
+    serialmint::outbox::Concurrency::concurrent(serialmint::outbox::SLOTS_MAX + 1);

@@ -265,7 +265,7 @@ async fn swap_checkstate_and_restore_follow_nut03_07_09_12() {
         .grant_permission(crate::serve::rest_keysets_tests::with_token(
             crate::proto::admin::GrantPermissionRequest {
                 public_id: operator_id,
-                method: "/cashu_mint.admin.v1.AdminService/RotateKeyset".to_owned(),
+                method: "/serialmint.admin.v1.AdminService/RotateKeyset".to_owned(),
                 expiry: Some(crate::proto::admin::grant_permission_request::Expiry::Never(())),
                 proof: Some(crate::serve::rest_keysets_tests::password_proof(
                     crate::serve::rest_keysets_tests::NEW,

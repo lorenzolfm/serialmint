@@ -28,7 +28,7 @@ fn blind_output(label: &str) -> (String, cashu::Scalar, cashu::Point) {
 
 #[tokio::test]
 async fn mint_quote_outbox_watch_settle_mint_dleq_and_swap_end_to_end() {
-    let lightning = std::sync::Arc::new(cashu_mint::lightning::FakeLightning::new());
+    let lightning = std::sync::Arc::new(serialmint::lightning::FakeLightning::new());
     let served = crate::testing::Served::start_with_lightning(std::sync::Arc::clone(&lightning))
         .await
         .unwrap();
@@ -201,7 +201,7 @@ async fn mint_quote_outbox_watch_settle_mint_dleq_and_swap_end_to_end() {
 
 #[tokio::test]
 async fn mint_routes_enforce_validation_errors_and_service_unavailable_on_lnd_failure() {
-    let lightning = std::sync::Arc::new(cashu_mint::lightning::FakeLightning::failing("lnd down"));
+    let lightning = std::sync::Arc::new(serialmint::lightning::FakeLightning::failing("lnd down"));
     let served = crate::testing::Served::start_with_lightning(std::sync::Arc::clone(&lightning))
         .await
         .unwrap();

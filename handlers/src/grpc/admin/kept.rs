@@ -276,14 +276,14 @@ mod tests {
         assert!(remove_totp.kept() == remove_totp, "RemoveTotp keeps the assertion");
         let grant = crate::proto::admin::GrantPermissionRequest {
             public_id: "01900000-0000-7000-8000-000000000000".to_owned(),
-            method: "/cashu_mint.admin.v1.AdminService/ListPermissions".to_owned(),
+            method: "/serialmint.admin.v1.AdminService/ListPermissions".to_owned(),
             expiry: None,
             proof: proof.clone(),
         };
         assert!(grant.kept() == grant, "GrantPermission keeps the assertion");
         let revoke = crate::proto::admin::RevokePermissionRequest {
             public_id: "01900000-0000-7000-8000-000000000000".to_owned(),
-            method: "/cashu_mint.admin.v1.AdminService/ListPermissions".to_owned(),
+            method: "/serialmint.admin.v1.AdminService/ListPermissions".to_owned(),
             proof: proof.clone(),
         };
         assert!(revoke.kept() == revoke, "RevokePermission keeps the assertion");
@@ -453,7 +453,7 @@ mod tests {
         let expiry = Some(crate::proto::admin::grant_permission_request::Expiry::ExpiresAt(
             prost_types::Timestamp { seconds: 1_800_000_000, nanos: 0 },
         ));
-        let path = "/cashu_mint.admin.v1.AdminService/ListPermissions";
+        let path = "/serialmint.admin.v1.AdminService/ListPermissions";
         let public_id = "01900000-0000-7000-8000-000000000000";
         for (second_factor, kept_factor) in [
             (None, None),

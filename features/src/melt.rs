@@ -1211,7 +1211,7 @@ fn melt_request_digest(
     outputs: &[BlankOutputInput],
 ) -> database::queries::RequestDigest {
     let mut hasher = sha2::Sha256::new();
-    hasher.update(b"cashu-mint:nut19:melt:v1");
+    hasher.update(b"serialmint:nut19:melt:v1");
     hasher.update(quote_digest.to_hex().as_bytes());
     let input_count = u32::try_from(prepared_inputs.len())
         .unwrap_or_else(|_| unreachable!("prepared_inputs length fits in u32"));

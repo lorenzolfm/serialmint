@@ -14,10 +14,10 @@ mod migrate;
     reason = "it is generated, and the tests call the clients"
 )]
 mod proto {
-    tonic::include_proto!("cashu_mint.v1");
+    tonic::include_proto!("serialmint.v1");
 
     pub(crate) mod admin {
-        tonic::include_proto!("cashu_mint.admin.v1");
+        tonic::include_proto!("serialmint.admin.v1");
     }
 }
 mod serve;
@@ -26,10 +26,10 @@ mod shutdown;
 mod testing;
 
 const _: () =
-    assert!(cashu_mint::cron::FINISHED_WITHIN.as_secs() < crate::shutdown::WAIT_MIN.as_secs());
+    assert!(serialmint::cron::FINISHED_WITHIN.as_secs() < crate::shutdown::WAIT_MIN.as_secs());
 
 const _: () =
-    assert!(cashu_mint::outbox::FINISHED_WITHIN.as_nanos() < crate::shutdown::WAIT_MIN.as_nanos());
+    assert!(serialmint::outbox::FINISHED_WITHIN.as_nanos() < crate::shutdown::WAIT_MIN.as_nanos());
 
 const _: () = assert!(telemetry::EXPORT_TIMEOUT.as_nanos() < crate::shutdown::FLUSH_MAX.as_nanos());
 
@@ -76,8 +76,8 @@ async fn serve(
         migrate_wait,
         telemetry,
     } = settings;
-    let lightning: std::sync::Arc<dyn cashu_mint::lightning::Lightning> = std::sync::Arc::new(
-        cashu_mint::lightning::LndClient::connect_lazy(
+    let lightning: std::sync::Arc<dyn serialmint::lightning::Lightning> = std::sync::Arc::new(
+        serialmint::lightning::LndClient::connect_lazy(
             &lnd_endpoint,
             &lnd_tls_certificate,
             lnd_macaroon.into_exposed(),
@@ -86,17 +86,17 @@ async fn serve(
     );
     let (cipher, indexes, mint_keys) =
         (std::sync::Arc::new(cipher), std::sync::Arc::new(indexes), std::sync::Arc::new(mint_keys));
-    let schedule = cashu_mint::cron::Schedule::new(cashu_mint::crons::CRONS)
+    let schedule = serialmint::cron::Schedule::new(serialmint::crons::CRONS)
         .map_err(|error| format!("crons: {error}"))?;
     let schedule = std::sync::Arc::new(schedule);
-    let outbox = cashu_mint::outbox::Outbox::new(cashu_mint::messages::HANDLERS)
+    let outbox = serialmint::outbox::Outbox::new(serialmint::messages::HANDLERS)
         .map_err(|error| format!("outbox: {error}"))?;
 
     let databases = crate::databases::Databases::build(database_url.expose());
     drop(database_url);
 
     let telemetry = telemetry::init(telemetry)?;
-    let mut watches = cashu_mint::watch::Builder::new();
+    let mut watches = serialmint::watch::Builder::new();
     let sample_watch = watches.hub::<features::samples::Archival>();
     let mint_quote_watch = watches.hub::<features::mint::MintQuoteWatch>();
     let melt_quote_watch = watches.hub::<features::melt::MeltQuoteWatch>();
@@ -112,7 +112,7 @@ async fn serve(
         trusted_proxies: std::sync::Arc::new(trusted_proxies),
         relying_party: std::sync::Arc::new(relying_party),
         schedule: std::sync::Arc::clone(&schedule),
-        outbox_addresses: cashu_mint::messages::ADDRESSES,
+        outbox_addresses: serialmint::messages::ADDRESSES,
     };
     let state = handlers::state::AppState {
         database: databases.public.pool(),
@@ -231,7 +231,7 @@ async fn serve(
             draining.clone(),
         );
         let (cron_context, crons_draining) = (
-            cashu_mint::cron::Context {
+            serialmint::cron::Context {
                 database: databases.crons.clone(),
                 lightning: std::sync::Arc::clone(&lightning),
                 mint_keys: std::sync::Arc::clone(&mint_keys),
@@ -239,9 +239,9 @@ async fn serve(
             draining.clone(),
         );
         tasks.spawn("crons", |stop| {
-            cashu_mint::cron::run(schedule, cron_context, crons_draining, stop)
+            serialmint::cron::run(schedule, cron_context, crons_draining, stop)
         });
-        let outbox_context = cashu_mint::outbox::Context {
+        let outbox_context = serialmint::outbox::Context {
             database: databases.outbox.clone(),
             lightning,
             mint_keys,
@@ -249,12 +249,12 @@ async fn serve(
         let outbox_sessions = databases.sessions.clone();
         let outbox_addresses = outbox.addresses();
         tasks.spawn("outbox", |stop| {
-            cashu_mint::outbox::run(outbox, outbox_context, outbox_sessions, stop)
+            serialmint::outbox::run(outbox, outbox_context, outbox_sessions, stop)
         });
         let (watch_database, watch_sessions) =
             (databases.public.clone(), databases.sessions.clone());
         tasks.spawn("watch", |stop| {
-            cashu_mint::watch::run(watches, watch_database, watch_sessions, stop)
+            serialmint::watch::run(watches, watch_database, watch_sessions, stop)
         });
         tasks.spawn("REST", |stop| serve::rest(rest, state, draining, stop.closed()));
         tasks.spawn("leader", |stop| {

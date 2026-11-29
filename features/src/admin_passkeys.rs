@@ -1484,7 +1484,7 @@ pub(crate) mod tests {
         let indexes = blind_index::testing::indexes();
         let email = crate::admins::Email::try_from(email.to_owned()).unwrap();
         let host =
-            database::queries::admin_users::Host::try_from("cashu-mint-7d9f8b6c4-x2k8q".to_owned())
+            database::queries::admin_users::Host::try_from("serialmint-7d9f8b6c4-x2k8q".to_owned())
                 .unwrap();
         let removed = crate::admin_passkeys::remove_all(&setup.database, &indexes, &email, &host);
         removed.await.unwrap()

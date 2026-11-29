@@ -1,9 +1,9 @@
 [package]
-name = "cashu-mint"
+name = "serialmint"
 version = "0.1.0"
 edition = "2024"
 description = "Bolt11 Cashu mint"
-repository = "https://github.com/lorenzolfm/cashu-mint"
+repository = "https://github.com/lorenzolfm/serialmint"
 publish = false
 
 [dependencies]
