@@ -138,7 +138,29 @@ async fn info_keys_keysets_and_rotate_keyset_follow_nut01_02_06() {
             "7": { "supported": true },
             "8": { "supported": true },
             "9": { "supported": true },
+            "10": { "supported": true },
+            "11": { "supported": true },
             "12": { "supported": true },
+            "17": {
+                "supported": [{
+                    "method": "bolt11",
+                    "unit": "sat",
+                    "commands": [
+                        "bolt11_mint_quote",
+                        "bolt11_melt_quote",
+                        "proof_state",
+                    ],
+                }],
+            },
+            "19": {
+                "ttl": null,
+                "cached_endpoints": [
+                    { "method": "POST", "path": "/v1/mint/bolt11" },
+                    { "method": "POST", "path": "/v1/melt/bolt11" },
+                    { "method": "POST", "path": "/v1/swap" },
+                ],
+            },
+            "20": { "supported": true },
         })
     );
     let expected_public_key = features::keysets::MintKeys::new(cashu::testing::seed())

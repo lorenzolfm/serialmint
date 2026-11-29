@@ -23,6 +23,8 @@ pub(crate) enum CashuProtocolError {
     QuotePending,
     InvoiceAlreadyPaid,
     QuoteExpired,
+    InvalidMintSignature,
+    InvalidMintPubkey,
     UnknownQuote,
 }
 
@@ -52,6 +54,8 @@ impl CashuProtocolError {
             Self::QuotePending => 20005,
             Self::InvoiceAlreadyPaid => 20006,
             Self::QuoteExpired => 20007,
+            Self::InvalidMintSignature => 20008,
+            Self::InvalidMintPubkey => 20009,
             Self::UnknownQuote => 50000,
         }
     }
@@ -81,6 +85,8 @@ impl CashuProtocolError {
             Self::QuotePending => "quote is pending",
             Self::InvoiceAlreadyPaid => "invoice already paid",
             Self::QuoteExpired => "quote is expired",
+            Self::InvalidMintSignature => "signature for mint request invalid",
+            Self::InvalidMintPubkey => "invalid public key for mint quote",
             Self::UnknownQuote => "unknown quote",
         }
     }

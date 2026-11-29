@@ -319,6 +319,10 @@ pub trait Lightning: Send + Sync + 'static {
     ) -> std::pin::Pin<
         Box<dyn Future<Output = Result<PaymentOutcome, LightningError>> + Send + 'client>,
     >;
+
+    fn channel_balance_satoshis<'client>(
+        &'client self,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Result<u64, LightningError>> + Send + 'client>>;
 }
 
 pub struct LndClient {
@@ -661,6 +665,21 @@ impl Lightning for LndClient {
             Ok(PaymentOutcome::InFlight)
         })
     }
+
+    fn channel_balance_satoshis<'client>(
+        &'client self,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Result<u64, LightningError>> + Send + 'client>> {
+        Box::pin(async move {
+            let mut client = lnrpc::lightning_client::LightningClient::new(self.channel.clone());
+            let request = self.unary_request(lnrpc::ChannelBalanceRequest {})?;
+            let response = client
+                .channel_balance(request)
+                .await
+                .map_err(|status| LightningError::Rpc(status.to_string()))?
+                .into_inner();
+            Ok(response.local_balance.map_or(0, |amount| amount.sat))
+        })
+    }
 }
 
 fn parse_payment_state(payment: &lnrpc::Payment) -> Result<PaymentState, LightningError> {
@@ -726,6 +745,7 @@ struct FakeState {
         std::collections::HashMap<database::queries::mint_quotes::PaymentHash, PaymentState>,
     payment_attempts: std::collections::HashMap<database::queries::mint_quotes::PaymentHash, u32>,
     track_errors: std::collections::HashMap<database::queries::mint_quotes::PaymentHash, String>,
+    channel_balance_satoshis: u64,
 }
 
 struct FakeInvoice {
@@ -810,6 +830,11 @@ impl FakeLightning {
     ) {
         let mut state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         drop(state.payment_behaviors.insert(payment_hash, behavior));
+    }
+
+    pub fn set_channel_balance_satoshis(&self, satoshis: u64) {
+        let mut state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.channel_balance_satoshis = satoshis;
     }
 
     pub fn set_tracked_payment(
@@ -968,6 +993,18 @@ impl Lightning for FakeLightning {
             }
         })
     }
+
+    fn channel_balance_satoshis<'client>(
+        &'client self,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Result<u64, LightningError>> + Send + 'client>> {
+        Box::pin(async move {
+            let state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(message) = &state.fail_with {
+                return Err(LightningError::Rpc(message.clone()));
+            }
+            Ok(state.channel_balance_satoshis)
+        })
+    }
 }
 
 #[cfg(test)]
@@ -1070,6 +1107,20 @@ mod tests {
                 std::future::pending::<()>().await;
             });
             Ok(tonic::Response::new(tokio_stream::wrappers::ReceiverStream::new(receiver)))
+        }
+
+        async fn channel_balance(
+            &self,
+            request: tonic::Request<crate::lightning::lnrpc::ChannelBalanceRequest>,
+        ) -> Result<tonic::Response<crate::lightning::lnrpc::ChannelBalanceResponse>, tonic::Status>
+        {
+            self.check_macaroon(&request)?;
+            Ok(tonic::Response::new(crate::lightning::lnrpc::ChannelBalanceResponse {
+                local_balance: Some(crate::lightning::lnrpc::Amount {
+                    sat: 123_456,
+                    msat: 123_456_000,
+                }),
+            }))
         }
     }
 
@@ -1216,6 +1267,7 @@ mod tests {
             }]
         );
 
+        assert_eq!(client.channel_balance_satoshis().await.unwrap(), 123_456);
         server.abort();
     }
 
