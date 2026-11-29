@@ -1,6 +1,7 @@
 pub use self::cashu_types::DENOMINATION_MAX;
 pub use self::cashu_types::Denomination;
 pub use self::cashu_types::InvalidDenomination;
+pub use self::cashu_types::RequestDigest;
 
 pub mod admin_logs;
 pub mod admin_passkey_challenges;

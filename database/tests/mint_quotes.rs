@@ -24,6 +24,7 @@ async fn mint_quote_lifecycle_and_lightning_cursor_advance_monotonically() {
     let amount = database::types::PositiveBigint::try_from(100).unwrap();
     let description =
         database::queries::mint_quotes::QuoteDescription::new("espresso".to_owned()).unwrap();
+    let pubkey = cashu::SecretKey::from_bytes(&[0x33; 32]).unwrap().public_key();
     let created = database
         .write(async move |connection| {
             database::queries::mint_quotes::create(
@@ -32,6 +33,7 @@ async fn mint_quote_lifecycle_and_lightning_cursor_advance_monotonically() {
                 database::queries::keysets::MintUnit::Sat,
                 amount,
                 Some(&description),
+                Some(pubkey),
                 std::time::Duration::from_mins(10),
             )
             .await
@@ -41,6 +43,7 @@ async fn mint_quote_lifecycle_and_lightning_cursor_advance_monotonically() {
     assert_eq!(created.quote_digest(), digest);
     assert_eq!(created.amount(), 100);
     assert_eq!(created.description(), Some("espresso"));
+    assert_eq!(created.pubkey(), Some(pubkey));
     assert_eq!(created.amount_paid(), 0);
     assert_eq!(created.amount_issued(), 0);
     assert!(created.request().is_none());

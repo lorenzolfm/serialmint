@@ -188,3 +188,65 @@ impl diesel::deserialize::FromSql<crate::schema::sql_types::CashuScalar, diesel:
             .map_err(|error| format!("a cashu_scalar that is invalid: {error}").into())
     }
 }
+
+pub const REQUEST_DIGEST_BYTES: usize = 32;
+
+#[derive(
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Hash,
+    diesel::expression::AsExpression,
+    diesel::deserialize::FromSqlRow,
+)]
+#[diesel(sql_type = crate::schema::sql_types::Sha256)]
+pub struct RequestDigest([u8; REQUEST_DIGEST_BYTES]);
+
+impl std::fmt::Debug for RequestDigest {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("RequestDigest(..)")
+    }
+}
+
+impl RequestDigest {
+    #[must_use]
+    pub const fn new(bytes: [u8; REQUEST_DIGEST_BYTES]) -> Self {
+        Self(bytes)
+    }
+
+    #[must_use]
+    pub const fn as_bytes(&self) -> &[u8; REQUEST_DIGEST_BYTES] {
+        &self.0
+    }
+}
+
+impl diesel::serialize::ToSql<crate::schema::sql_types::Sha256, diesel::pg::Pg> for RequestDigest {
+    fn to_sql<'bytes>(
+        &'bytes self,
+        out: &mut diesel::serialize::Output<'bytes, '_, diesel::pg::Pg>,
+    ) -> diesel::serialize::Result {
+        diesel::serialize::ToSql::<diesel::sql_types::Binary, diesel::pg::Pg>::to_sql(
+            self.0.as_slice(),
+            &mut out.reborrow(),
+        )
+    }
+}
+
+impl diesel::deserialize::FromSql<crate::schema::sql_types::Sha256, diesel::pg::Pg>
+    for RequestDigest
+{
+    fn from_sql(bytes: diesel::pg::PgValue<'_>) -> diesel::deserialize::Result<Self> {
+        let raw: Vec<u8> =
+            diesel::deserialize::FromSql::<diesel::sql_types::Binary, diesel::pg::Pg>::from_sql(
+                bytes,
+            )?;
+        let array: [u8; REQUEST_DIGEST_BYTES] = raw.try_into().map_err(|raw: Vec<u8>| {
+            format!(
+                "a request_digest of {} bytes, where sha256 is {REQUEST_DIGEST_BYTES}",
+                raw.len()
+            )
+        })?;
+        Ok(Self(array))
+    }
+}
