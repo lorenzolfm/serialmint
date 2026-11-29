@@ -49,3 +49,34 @@ message InvoiceSubscription {
   uint64 add_index = 1;
   uint64 settle_index = 2;
 }
+
+enum PaymentFailureReason {
+  FAILURE_REASON_NONE = 0;
+  FAILURE_REASON_TIMEOUT = 1;
+  FAILURE_REASON_NO_ROUTE = 2;
+  FAILURE_REASON_ERROR = 3;
+  FAILURE_REASON_INCORRECT_PAYMENT_DETAILS = 4;
+  FAILURE_REASON_INSUFFICIENT_BALANCE = 5;
+  FAILURE_REASON_CANCELED = 6;
+}
+
+message Payment {
+  enum PaymentStatus {
+    UNKNOWN = 0;
+    IN_FLIGHT = 1;
+    SUCCEEDED = 2;
+    FAILED = 3;
+    INITIATED = 4;
+  }
+
+  string payment_hash = 1;
+  string payment_preimage = 6;
+  int64 value_sat = 7;
+  int64 value_msat = 8;
+  string payment_request = 9;
+  PaymentStatus status = 10;
+  int64 fee_sat = 11;
+  int64 fee_msat = 12;
+  int64 creation_time_ns = 15;
+  PaymentFailureReason failure_reason = 16;
+}

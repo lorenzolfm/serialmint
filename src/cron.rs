@@ -6,6 +6,7 @@ use tracing::Instrument as _;
 pub struct Context {
     pub database: database_runtime::Database,
     pub lightning: std::sync::Arc<dyn crate::lightning::Lightning>,
+    pub mint_keys: std::sync::Arc<features::keysets::MintKeys>,
 }
 
 pub type Error = Box<dyn std::error::Error + Send + Sync>;

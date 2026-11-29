@@ -394,6 +394,7 @@ async fn the_gauges_come_from_the_leader_alone() {
         ("dead", "sample-created", 1),
         ("expired", "sample-created", 1),
         ("unhandled", "a-removed-message", 1),
+        ("waiting", "melt-pay-requested", 0),
         ("waiting", "mint-invoice-requested", 0),
         ("waiting", "sample-created", 1),
     ];

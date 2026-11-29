@@ -69,6 +69,9 @@ impl Worker {
             cashu_mint::outbox::Context {
                 database,
                 lightning: std::sync::Arc::new(cashu_mint::lightning::FakeLightning::new()),
+                mint_keys: std::sync::Arc::new(
+                    features::keysets::MintKeys::new(cashu::testing::seed()).unwrap(),
+                ),
             },
             sessions,
             stop,
