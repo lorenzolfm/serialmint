@@ -303,6 +303,109 @@ pub async fn expire_quotes_once(
     })
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[must_use]
+pub struct SolvencyChecked {
+    pub total_outstanding_satoshis: u64,
+    pub channel_balance_satoshis: u64,
+    pub solvent: bool,
+    pub end: crate::cron::JobEnd,
+}
+
+pub const CHECK_SOLVENCY: crate::cron::Cron = crate::cron::Cron::new(
+    "check-solvency",
+    std::time::Duration::from_mins(5),
+    std::time::Duration::from_secs(30),
+    database::Budget::of(1),
+    |context, _stop| {
+        Box::pin(async move {
+            let checked = check_solvency_once(&context).await?;
+            Ok(checked.end)
+        })
+    },
+);
+
+struct SolvencyMetrics {
+    outstanding_satoshis: opentelemetry::metrics::Gauge<u64>,
+    channel_balance_satoshis: opentelemetry::metrics::Gauge<u64>,
+}
+
+fn solvency_metrics() -> &'static SolvencyMetrics {
+    static METRICS: std::sync::OnceLock<SolvencyMetrics> = std::sync::OnceLock::new();
+    METRICS.get_or_init(|| {
+        let meter = opentelemetry::global::meter(env!("CARGO_PKG_NAME"));
+        SolvencyMetrics {
+            outstanding_satoshis: meter
+                .u64_gauge("cashu_mint.outstanding_satoshis")
+                .with_unit("sat")
+                .with_description("Outstanding ecash per keyset")
+                .build(),
+            channel_balance_satoshis: meter
+                .u64_gauge("cashu_mint.channel_balance_satoshis")
+                .with_unit("sat")
+                .with_description("Local Lightning channel balance reported by LND")
+                .build(),
+        }
+    })
+}
+
+pub async fn check_solvency_once(
+    context: &crate::cron::Context,
+) -> Result<SolvencyChecked, crate::cron::Error> {
+    let pool = context.database.pool();
+    let report = features::solvency::report(&pool).await?;
+    let channel_balance_satoshis = context.lightning.channel_balance_satoshis().await?;
+
+    let metrics = solvency_metrics();
+    for keyset in &report.keysets {
+        metrics.outstanding_satoshis.record(
+            keyset.outstanding_satoshis,
+            &[
+                opentelemetry::KeyValue::new("keyset.id", keyset.keyset_id.to_hex()),
+                opentelemetry::KeyValue::new("keyset.unit", keyset.unit.as_str()),
+            ],
+        );
+    }
+    metrics.channel_balance_satoshis.record(channel_balance_satoshis, &[]);
+
+    for anomaly in &report.ledger_anomalies {
+        tracing::error!(
+            keyset_id = %anomaly.keyset_id.to_hex(),
+            unit = anomaly.unit.as_str(),
+            issued_satoshis = anomaly.issued_satoshis,
+            spent_satoshis = anomaly.spent_satoshis,
+            excess_spent_satoshis = anomaly.excess_spent_satoshis,
+            "mint ledger anomaly detected: spent proofs exceed issued signatures"
+        );
+    }
+
+    let solvent = report.ledger_anomalies.is_empty()
+        && channel_balance_satoshis >= report.total_outstanding_satoshis;
+    if solvent {
+        tracing::debug!(
+            total_outstanding_satoshis = report.total_outstanding_satoshis,
+            channel_balance_satoshis,
+            "mint solvency check passed"
+        );
+    } else {
+        let deficit_satoshis =
+            report.total_outstanding_satoshis.saturating_sub(channel_balance_satoshis);
+        tracing::error!(
+            total_outstanding_satoshis = report.total_outstanding_satoshis,
+            channel_balance_satoshis,
+            deficit_satoshis,
+            ledger_anomalies = report.ledger_anomalies.len(),
+            "mint insolvency detected: channel balance is below outstanding ecash"
+        );
+    }
+    Ok(SolvencyChecked {
+        total_outstanding_satoshis: report.total_outstanding_satoshis,
+        channel_balance_satoshis,
+        solvent,
+        end: crate::cron::JobEnd::Finished,
+    })
+}
+
 pub static CRONS: &[crate::cron::Cron] = &[
     PURGE_ARCHIVED,
     EXPIRE_ENROLMENTS,
@@ -310,6 +413,7 @@ pub static CRONS: &[crate::cron::Cron] = &[
     SETTLE_MINT_INVOICES,
     SETTLE_PENDING_MELTS,
     EXPIRE_QUOTES,
+    CHECK_SOLVENCY,
 ];
 
 #[cfg(test)]
@@ -340,5 +444,14 @@ mod tests {
             std::time::Duration::from_hours(1)
         );
         assert_eq!(crate::crons::EXPIRE_QUOTES.timeout().get(), std::time::Duration::from_secs(60));
+        assert_eq!(crate::crons::CHECK_SOLVENCY.key().get(), "check-solvency");
+        assert_eq!(
+            crate::crons::CHECK_SOLVENCY.interval().get(),
+            std::time::Duration::from_mins(5)
+        );
+        assert_eq!(
+            crate::crons::CHECK_SOLVENCY.timeout().get(),
+            std::time::Duration::from_secs(30)
+        );
     }
 }

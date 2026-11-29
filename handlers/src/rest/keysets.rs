@@ -162,13 +162,37 @@ async fn get_info(
         }],
         "disabled": false,
     });
+    let nut17 = serde_json::json!({
+        "supported": [{
+            "method": "bolt11",
+            "unit": "sat",
+            "commands": [
+                "bolt11_mint_quote",
+                "bolt11_melt_quote",
+                "proof_state",
+            ],
+        }],
+    });
+    let nut19 = serde_json::json!({
+        "ttl": null,
+        "cached_endpoints": [
+            { "method": "POST", "path": "/v1/mint/bolt11" },
+            { "method": "POST", "path": "/v1/melt/bolt11" },
+            { "method": "POST", "path": "/v1/swap" },
+        ],
+    });
     let nuts = std::collections::BTreeMap::from([
         ("4", nut04),
         ("5", nut05),
         ("7", supported.clone()),
         ("8", supported.clone()),
         ("9", supported.clone()),
-        ("12", supported),
+        ("10", supported.clone()),
+        ("11", supported.clone()),
+        ("12", supported.clone()),
+        ("17", nut17),
+        ("19", nut19),
+        ("20", supported),
     ]);
     axum::Json(GetInfoResponse {
         name: features::SERVICE_NAME,

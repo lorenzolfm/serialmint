@@ -1,0 +1,378 @@
+#[cfg(test)]
+mod tests {
+    use sha2::Digest as _;
+
+    fn keypair(byte: u8) -> (cashu::SecretKey, cashu::Point) {
+        let secret = cashu::SecretKey::from_bytes(&[byte; 32]).unwrap();
+        let public = secret.public_key();
+        (secret, public)
+    }
+
+    fn witness_json(signatures: &[cashu::SchnorrSignature]) -> String {
+        let list: Vec<String> = signatures.iter().map(cashu::SchnorrSignature::to_hex).collect();
+        serde_json::json!({ "signatures": list }).to_string()
+    }
+
+    #[test]
+    fn schnorr_verification_matches_libsecp256k1_bip340() {
+        let secp = bitcoin::secp256k1::Secp256k1::new();
+        let raw_secret = [0x2a; 32];
+        let secp_secret = bitcoin::secp256k1::SecretKey::from_slice(&raw_secret).unwrap();
+        let secp_keypair = bitcoin::secp256k1::Keypair::from_secret_key(&secp, &secp_secret);
+        let secp_pubkey = bitcoin::secp256k1::PublicKey::from_keypair(&secp_keypair);
+        let cashu_pubkey = cashu::Point::from_compressed_bytes(&secp_pubkey.serialize()).unwrap();
+
+        let message = b"Cashu NUT-11 and NUT-20 BIP-340 interop check";
+        let digest: [u8; 32] = sha2::Sha256::digest(message).into();
+        let secp_message = bitcoin::secp256k1::Message::from_digest(digest);
+        let secp_sig = secp.sign_schnorr_no_aux_rand(&secp_message, &secp_keypair);
+        let cashu_sig = cashu::SchnorrSignature::from_bytes(secp_sig.serialize());
+
+        cashu::verify_schnorr_message(&cashu_pubkey, message, &cashu_sig).unwrap();
+        assert_eq!(
+            cashu::verify_schnorr_message(&cashu_pubkey, b"tampered", &cashu_sig),
+            Err(cashu::SchnorrError::VerificationFailed)
+        );
+
+        let cashu_secret = cashu::SecretKey::from_bytes(&raw_secret).unwrap();
+        let produced = cashu::sign_schnorr_message(&cashu_secret, message);
+        cashu::verify_schnorr_message(&cashu_pubkey, message, &produced).unwrap();
+        let secp_produced =
+            bitcoin::secp256k1::schnorr::Signature::from_slice(produced.as_bytes()).unwrap();
+        let (xonly, _) = secp_pubkey.x_only_public_key();
+        secp.verify_schnorr(&secp_produced, &secp_message, &xonly).unwrap();
+    }
+
+    #[test]
+    fn p2pk_basic_multisig_locktime_refund_and_canonicalization() {
+        let (secret_a, public_a) = keypair(0x11);
+        let (secret_b, public_b) = keypair(0x22);
+        let (_secret_c, public_c) = keypair(0x33);
+        let (secret_refund, public_refund) = keypair(0x44);
+        let proof_c = cashu::hash_to_curve(b"proof-c").unwrap();
+        let now: i64 = 1_900_000_000;
+
+        let basic_secret = serde_json::json!([
+            "P2PK",
+            {
+                "nonce": "nonce-1",
+                "data": public_a.to_hex(),
+                "tags": [["sigflag", "SIG_INPUTS"]],
+            }
+        ])
+        .to_string();
+        let valid_signature_a = cashu::sign_schnorr_message(&secret_a, basic_secret.as_bytes());
+        let valid_witness = witness_json(&[valid_signature_a]);
+        let wrong_witness =
+            witness_json(&[cashu::sign_schnorr_message(&secret_b, basic_secret.as_bytes())]);
+
+        let proof_input = cashu::P2pkProofInput {
+            secret: &basic_secret,
+            signature: proof_c,
+            witness: Some(&valid_witness),
+        };
+        let formatted_debug = format!("{proof_input:?}");
+        assert!(!formatted_debug.contains("nonce-1"));
+        assert!(!formatted_debug.contains(&valid_signature_a.to_hex()));
+
+        cashu::verify_p2pk_inputs(&[proof_input], cashu::P2pkOperation::Swap { outputs: &[] }, now)
+            .unwrap();
+        assert_eq!(
+            cashu::verify_p2pk_inputs(
+                &[cashu::P2pkProofInput {
+                    secret: &basic_secret,
+                    signature: proof_c,
+                    witness: None
+                }],
+                cashu::P2pkOperation::Swap { outputs: &[] },
+                now,
+            ),
+            Err(cashu::P2pkError::InsufficientSignatures)
+        );
+        assert_eq!(
+            cashu::verify_p2pk_inputs(
+                &[cashu::P2pkProofInput {
+                    secret: &basic_secret,
+                    signature: proof_c,
+                    witness: Some(&wrong_witness),
+                }],
+                cashu::P2pkOperation::Swap { outputs: &[] },
+                now,
+            ),
+            Err(cashu::P2pkError::InsufficientSignatures)
+        );
+
+        let multisig_secret = serde_json::json!([
+            "P2PK",
+            {
+                "nonce": "nonce-2",
+                "data": public_a.to_hex().to_uppercase(),
+                "tags": [
+                    ["pubkeys", public_b.to_hex(), public_c.to_hex()],
+                    ["n_sigs", "2"],
+                    ["locktime", (now + 60).to_string()],
+                    ["refund", public_refund.to_hex()],
+                ],
+            }
+        ])
+        .to_string();
+        let signature_a = cashu::sign_schnorr_message(&secret_a, multisig_secret.as_bytes());
+        let signature_b = cashu::sign_schnorr_message(&secret_b, multisig_secret.as_bytes());
+        let signature_refund =
+            cashu::sign_schnorr_message(&secret_refund, multisig_secret.as_bytes());
+
+        let duplicate_a_witness = witness_json(&[signature_a, signature_a]);
+        assert_eq!(
+            cashu::verify_p2pk_inputs(
+                &[cashu::P2pkProofInput {
+                    secret: &multisig_secret,
+                    signature: proof_c,
+                    witness: Some(&duplicate_a_witness),
+                }],
+                cashu::P2pkOperation::Swap { outputs: &[] },
+                now,
+            ),
+            Err(cashu::P2pkError::InsufficientSignatures)
+        );
+
+        let two_of_three = witness_json(&[signature_a, signature_b]);
+        cashu::verify_p2pk_inputs(
+            &[cashu::P2pkProofInput {
+                secret: &multisig_secret,
+                signature: proof_c,
+                witness: Some(&two_of_three),
+            }],
+            cashu::P2pkOperation::Swap { outputs: &[] },
+            now,
+        )
+        .unwrap();
+
+        let refund_witness = witness_json(&[signature_refund]);
+        assert_eq!(
+            cashu::verify_p2pk_inputs(
+                &[cashu::P2pkProofInput {
+                    secret: &multisig_secret,
+                    signature: proof_c,
+                    witness: Some(&refund_witness),
+                }],
+                cashu::P2pkOperation::Swap { outputs: &[] },
+                now + 60,
+            ),
+            Err(cashu::P2pkError::InsufficientSignatures)
+        );
+        cashu::verify_p2pk_inputs(
+            &[cashu::P2pkProofInput {
+                secret: &multisig_secret,
+                signature: proof_c,
+                witness: Some(&refund_witness),
+            }],
+            cashu::P2pkOperation::Swap { outputs: &[] },
+            now + 61,
+        )
+        .unwrap();
+
+        let expired_no_refund = serde_json::json!([
+            "P2PK",
+            {
+                "nonce": "nonce-3",
+                "data": public_a.to_hex(),
+                "tags": [["locktime", (now - 1).to_string()]],
+            }
+        ])
+        .to_string();
+        cashu::verify_p2pk_inputs(
+            &[cashu::P2pkProofInput {
+                secret: &expired_no_refund,
+                signature: proof_c,
+                witness: None,
+            }],
+            cashu::P2pkOperation::Swap { outputs: &[] },
+            now,
+        )
+        .unwrap();
+
+        let mut flipped_prefix = public_a.to_compressed_bytes();
+        flipped_prefix[0] = if flipped_prefix[0] == 0x02 { 0x03 } else { 0x02 };
+        let same_x_pubkey = cashu::Point::from_compressed_bytes(&flipped_prefix).unwrap();
+        let duplicate_x_secret = serde_json::json!([
+            "P2PK",
+            {
+                "nonce": "nonce-4",
+                "data": public_a.to_hex(),
+                "tags": [["pubkeys", same_x_pubkey.to_hex()]],
+            }
+        ])
+        .to_string();
+        assert_eq!(
+            cashu::verify_p2pk_inputs(
+                &[cashu::P2pkProofInput {
+                    secret: &duplicate_x_secret,
+                    signature: proof_c,
+                    witness: None
+                }],
+                cashu::P2pkOperation::Swap { outputs: &[] },
+                now,
+            ),
+            Err(cashu::P2pkError::MalformedSecret)
+        );
+
+        let duplicate_tag_secret = serde_json::json!([
+            "P2PK",
+            {
+                "nonce": "nonce-5",
+                "data": public_a.to_hex(),
+                "tags": [["n_sigs", "1"], ["n_sigs", "1"]],
+            }
+        ])
+        .to_string();
+        assert_eq!(
+            cashu::verify_p2pk_inputs(
+                &[cashu::P2pkProofInput {
+                    secret: &duplicate_tag_secret,
+                    signature: proof_c,
+                    witness: None
+                }],
+                cashu::P2pkOperation::Swap { outputs: &[] },
+                now,
+            ),
+            Err(cashu::P2pkError::MalformedSecret)
+        );
+
+        let leading_plus_secret = serde_json::json!([
+            "P2PK",
+            {
+                "nonce": "nonce-6",
+                "data": public_a.to_hex(),
+                "tags": [["n_sigs", "+1"]],
+            }
+        ])
+        .to_string();
+        assert_eq!(
+            cashu::verify_p2pk_inputs(
+                &[cashu::P2pkProofInput {
+                    secret: &leading_plus_secret,
+                    signature: proof_c,
+                    witness: None
+                }],
+                cashu::P2pkOperation::Swap { outputs: &[] },
+                now,
+            ),
+            Err(cashu::P2pkError::MalformedSecret)
+        );
+    }
+
+    #[test]
+    fn p2pk_sig_all_verifies_swap_and_melt_aggregation_and_rejects_mixed_inputs() {
+        let (secret_a, public_a) = keypair(0x55);
+        let proof_c1 = cashu::hash_to_curve(b"c1").unwrap();
+        let proof_c2 = cashu::hash_to_curve(b"c2").unwrap();
+        let output_b1 = cashu::hash_to_curve(b"b1").unwrap();
+        let now: i64 = 1_900_000_000;
+
+        let secret_1 = serde_json::json!([
+            "P2PK",
+            {
+                "nonce": "n1",
+                "data": public_a.to_hex(),
+                "tags": [["sigflag", "SIG_ALL"]],
+            }
+        ])
+        .to_string();
+        let secret_2 = serde_json::json!([
+            "P2PK",
+            {
+                "nonce": "n2",
+                "data": public_a.to_hex(),
+                "tags": [["sigflag", "SIG_ALL"]],
+            }
+        ])
+        .to_string();
+
+        let outputs = [cashu::P2pkOutputInput { amount: 8, blinded_message: output_b1 }];
+        let swap_message = format!(
+            "{secret_1}{}{secret_2}{}8{}",
+            proof_c1.to_hex(),
+            proof_c2.to_hex(),
+            output_b1.to_hex()
+        );
+        let swap_witness =
+            witness_json(&[cashu::sign_schnorr_message(&secret_a, swap_message.as_bytes())]);
+        cashu::verify_p2pk_inputs(
+            &[
+                cashu::P2pkProofInput {
+                    secret: &secret_1,
+                    signature: proof_c1,
+                    witness: Some(&swap_witness),
+                },
+                cashu::P2pkProofInput { secret: &secret_2, signature: proof_c2, witness: None },
+            ],
+            cashu::P2pkOperation::Swap { outputs: &outputs },
+            now,
+        )
+        .unwrap();
+
+        assert_eq!(
+            cashu::verify_p2pk_inputs(
+                &[
+                    cashu::P2pkProofInput {
+                        secret: &secret_1,
+                        signature: proof_c1,
+                        witness: Some(&swap_witness),
+                    },
+                    cashu::P2pkProofInput {
+                        secret: "plain-secret",
+                        signature: proof_c2,
+                        witness: None
+                    },
+                ],
+                cashu::P2pkOperation::Swap { outputs: &outputs },
+                now,
+            ),
+            Err(cashu::P2pkError::SignatureFlagMismatch)
+        );
+
+        let quote_id = "019e6d5a-2347-7000-8afa-051ae571f334";
+        let melt_outputs = [cashu::P2pkOutputInput { amount: 0, blinded_message: output_b1 }];
+        let melt_message =
+            format!("{secret_1}{}0{}{quote_id}", proof_c1.to_hex(), output_b1.to_hex());
+        let melt_witness =
+            witness_json(&[cashu::sign_schnorr_message(&secret_a, melt_message.as_bytes())]);
+        cashu::verify_p2pk_inputs(
+            &[cashu::P2pkProofInput {
+                secret: &secret_1,
+                signature: proof_c1,
+                witness: Some(&melt_witness),
+            }],
+            cashu::P2pkOperation::Melt { outputs: &melt_outputs, quote_id },
+            now,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn nut20_mint_quote_signature_encodes_domain_and_minimal_amounts() {
+        let (secret, public) = keypair(0x77);
+        let quote_id = "9d745270-1405-46de-b5c5-e2762b4f5e00";
+        let output_1 = cashu::hash_to_curve(b"mint-out-1").unwrap();
+        let output_2 = cashu::hash_to_curve(b"mint-out-2").unwrap();
+        let outputs = [
+            cashu::MintQuoteOutput { amount: 8, blinded_message: output_1 },
+            cashu::MintQuoteOutput { amount: 256, blinded_message: output_2 },
+        ];
+        let message = cashu::mint_quote_signature_message(quote_id, &outputs);
+        assert!(message.starts_with(b"Cashu_MintQuoteSig_v1"));
+        let expected_length = b"Cashu_MintQuoteSig_v1".len()
+            + 4
+            + quote_id.len()
+            + (4 + 1 + 4 + 33)
+            + (4 + 2 + 4 + 33);
+        assert_eq!(message.len(), expected_length);
+
+        let signature = cashu::sign_schnorr_message(&secret, &message);
+        cashu::verify_mint_quote_signature(&public, quote_id, &outputs, &signature).unwrap();
+        assert_eq!(
+            cashu::verify_mint_quote_signature(&public, "other-quote", &outputs, &signature),
+            Err(cashu::SchnorrError::VerificationFailed)
+        );
+    }
+}

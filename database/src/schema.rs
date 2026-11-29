@@ -406,6 +406,7 @@ diesel::table! {
     use super::sql_types::CashuPoint;
     use super::sql_types::PositiveBigint;
     use super::sql_types::CashuScalar;
+    use super::sql_types::Sha256;
 
     blind_signatures (blinded_message) {
         blinded_message -> CashuPoint,
@@ -417,6 +418,7 @@ diesel::table! {
         created_at -> Timestamptz,
         mint_quote_id -> Nullable<Int8>,
         melt_quote_id -> Nullable<Int8>,
+        request_digest -> Nullable<Sha256>,
     }
 }
 
@@ -547,6 +549,7 @@ diesel::table! {
         fee_paid -> Nullable<NonNegativeBigint>,
         preimage -> Nullable<PaymentPreimage>,
         state_version -> NonNegativeInteger,
+        request_digest -> Nullable<Sha256>,
     }
 }
 
@@ -558,6 +561,7 @@ diesel::table! {
     use super::sql_types::NonEmptyText;
     use super::sql_types::Bolt11;
     use super::sql_types::NonNegativeBigint;
+    use super::sql_types::CashuPoint;
 
     mint_quotes (id) {
         id -> Int8,
@@ -574,6 +578,7 @@ diesel::table! {
         amount_issued -> NonNegativeBigint,
         paid_at -> Nullable<Timestamptz>,
         issued_at -> Nullable<Timestamptz>,
+        pubkey -> Nullable<CashuPoint>,
     }
 }
 
@@ -614,7 +619,19 @@ diesel::table! {
     use diesel::sql_types::*;
     use super::sql_types::CashuPoint;
     use super::sql_types::PositiveBigint;
+
+    proof_state_versions (hashed_secret) {
+        hashed_secret -> CashuPoint,
+        state_version -> PositiveBigint,
+    }
+}
+
+diesel::table! {
+    use diesel::sql_types::*;
+    use super::sql_types::CashuPoint;
+    use super::sql_types::PositiveBigint;
     use super::sql_types::NonEmptyText;
+    use super::sql_types::Sha256;
 
     proofs (hashed_secret) {
         hashed_secret -> CashuPoint,
@@ -626,6 +643,7 @@ diesel::table! {
         seen_at -> Timestamptz,
         spent_at -> Nullable<Timestamptz>,
         melt_quote_id -> Nullable<Int8>,
+        request_digest -> Nullable<Sha256>,
     }
 }
 

@@ -140,6 +140,7 @@ pub struct MeltQuote {
     fee_paid: Option<u64>,
     preimage: Option<PaymentPreimage>,
     state_version: u32,
+    request_digest: Option<crate::queries::RequestDigest>,
 }
 
 impl MeltQuote {
@@ -223,6 +224,11 @@ impl MeltQuote {
             MeltQuoteState::Unpaid
         }
     }
+
+    #[must_use]
+    pub const fn request_digest(&self) -> Option<crate::queries::RequestDigest> {
+        self.request_digest
+    }
 }
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
@@ -242,6 +248,7 @@ struct Row {
     fee_paid: Option<crate::types::NonNegativeBigint>,
     preimage: Option<PaymentPreimage>,
     state_version: crate::types::NonNegativeInteger,
+    request_digest: Option<crate::queries::RequestDigest>,
 }
 
 impl Row {
@@ -261,6 +268,7 @@ impl Row {
             fee_paid,
             preimage,
             state_version,
+            request_digest,
         } = self;
         let amount =
             u64::try_from(*amount).unwrap_or_else(|_| unreachable!("positive_bigint fits in u64"));
@@ -305,6 +313,7 @@ impl Row {
             fee_paid,
             preimage,
             state_version,
+            request_digest,
         }
     }
 }
@@ -401,6 +410,7 @@ fn next_state_version(current: u32) -> crate::types::NonNegativeInteger {
 pub async fn mark_pending(
     connection: &mut crate::WriteConnection<'_>,
     quote: &MeltQuote,
+    request_digest: Option<crate::queries::RequestDigest>,
 ) -> Result<MeltQuote, crate::Error> {
     assert!(quote.pending_at().is_none(), "mark_pending requires an unpaid quote");
     assert!(quote.paid_at().is_none(), "mark_pending requires an unpaid quote");
@@ -415,6 +425,7 @@ pub async fn mark_pending(
         .set((
             crate::schema::melt_quotes::pending_at.eq(Some(pending_at)),
             crate::schema::melt_quotes::state_version.eq(next_version),
+            crate::schema::melt_quotes::request_digest.eq(request_digest),
         ))
         .returning(Row::as_select())
         .get_one(connection)
@@ -470,6 +481,7 @@ pub async fn clear_pending(
         .set((
             crate::schema::melt_quotes::pending_at.eq(None::<time::OffsetDateTime>),
             crate::schema::melt_quotes::state_version.eq(next_version),
+            crate::schema::melt_quotes::request_digest.eq(None::<crate::queries::RequestDigest>),
         ))
         .returning(Row::as_select())
         .get_one(connection)

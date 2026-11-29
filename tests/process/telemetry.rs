@@ -1121,7 +1121,8 @@ async fn an_idle_server_exports_no_spans_or_logs() {
         .filter_map(|(_, span)| attribute(&span.attributes, "cron.key"))
         .collect();
     assert_eq!(claimed, std::collections::BTreeSet::from(keys.map(str::to_owned)));
-    let born_off = ["settle-mint-invoices", "settle-pending-melts", "expire-quotes"];
+    let born_off =
+        ["settle-mint-invoices", "settle-pending-melts", "expire-quotes", "check-solvency"];
     let runs_on: std::collections::BTreeSet<_> = spans
         .iter()
         .filter(|(_, span)| {

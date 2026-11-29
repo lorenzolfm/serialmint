@@ -18,6 +18,7 @@ pub mod mint;
 pub mod outbox;
 pub mod ping;
 pub mod samples;
+pub mod solvency;
 pub mod swap;
 pub mod watch;
 

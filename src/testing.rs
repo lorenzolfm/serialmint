@@ -18,6 +18,7 @@ pub(crate) struct Served {
     pub(crate) test_database: database::testing::TestDatabase,
     pub(crate) grpc_url: String,
     pub(crate) admin_url: String,
+    pub(crate) ws_url: String,
     pub(crate) lightning: std::sync::Arc<cashu_mint::lightning::FakeLightning>,
     mint_keys: std::sync::Arc<features::keysets::MintKeys>,
     database: database_runtime::Database,
@@ -87,6 +88,7 @@ impl Served {
         let sample_watch = watches.hub();
         let mint_quote_watch = watches.hub();
         let melt_quote_watch = watches.hub();
+        let proof_state_watch = watches.hub();
         let watches = watches.build();
         let indexes = std::sync::Arc::new(blind_index::testing::indexes());
         let mint_keys =
@@ -122,6 +124,7 @@ impl Served {
             sample_watch,
             mint_quote_watch,
             melt_quote_watch,
+            proof_state_watch,
         };
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
@@ -161,13 +164,25 @@ impl Served {
         );
         tokio::spawn(serve_admin);
 
+        let rest_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let rest_address: std::net::SocketAddr = rest_listener.local_addr()?;
+        let serve_rest = crate::serve::rest(
+            rest_listener,
+            state.clone(),
+            draining.clone(),
+            std::future::pending(),
+        );
+        tokio::spawn(serve_rest);
+
         let router = handlers::rest::router(state, draining);
         let grpc_url = format!("http://{address}");
         let admin_url = format!("http://{admin_address}");
+        let ws_url = format!("ws://{rest_address}/v1/ws");
         Ok(Self {
             test_database,
             grpc_url,
             admin_url,
+            ws_url,
             lightning,
             mint_keys,
             database,
@@ -232,6 +247,21 @@ impl Served {
             cashu_mint::crons::expire_quotes_once(&context, &stop),
         )
         .await
+    }
+
+    pub(crate) async fn check_solvency(
+        &self,
+    ) -> Result<cashu_mint::crons::SolvencyChecked, cashu_mint::cron::Error> {
+        let cloned_lightning = std::sync::Arc::clone(&self.lightning);
+        let lightning_client: std::sync::Arc<dyn cashu_mint::lightning::Lightning> =
+            cloned_lightning;
+        let context = cashu_mint::cron::Context {
+            database: self.database.clone(),
+            lightning: lightning_client,
+            mint_keys: std::sync::Arc::clone(&self.mint_keys),
+        };
+        database::within(database::Budget::of(1), cashu_mint::crons::check_solvency_once(&context))
+            .await
     }
 
     pub(crate) async fn rest(

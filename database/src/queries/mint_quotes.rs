@@ -295,6 +295,7 @@ pub struct MintQuote {
     unit: crate::queries::keysets::MintUnit,
     amount: u64,
     description: Option<QuoteDescription>,
+    pubkey: Option<cashu::Point>,
     created_at: time::OffsetDateTime,
     expires_at: time::OffsetDateTime,
     updated_at: time::OffsetDateTime,
@@ -329,6 +330,11 @@ impl MintQuote {
     #[must_use]
     pub fn description(&self) -> Option<&str> {
         self.description.as_ref().map(QuoteDescription::as_str)
+    }
+
+    #[must_use]
+    pub const fn pubkey(&self) -> Option<cashu::Point> {
+        self.pubkey
     }
 
     #[must_use]
@@ -401,6 +407,7 @@ struct Row {
     unit: crate::queries::keysets::MintUnit,
     amount: crate::types::PositiveBigint,
     description: Option<crate::types::NonEmptyText>,
+    pubkey: Option<crate::queries::cashu_types::StoredPoint>,
     created_at: time::OffsetDateTime,
     expires_at: time::OffsetDateTime,
     updated_at: time::OffsetDateTime,
@@ -420,6 +427,7 @@ impl Row {
             unit,
             amount,
             description,
+            pubkey,
             created_at,
             expires_at,
             updated_at,
@@ -473,6 +481,7 @@ impl Row {
             unit,
             amount,
             description,
+            pubkey: pubkey.map(crate::queries::cashu_types::StoredPoint::get),
             created_at,
             expires_at,
             updated_at,
@@ -506,6 +515,7 @@ pub async fn create(
     unit: crate::queries::keysets::MintUnit,
     amount: crate::types::PositiveBigint,
     description: Option<&QuoteDescription>,
+    pubkey: Option<cashu::Point>,
     expires_in: std::time::Duration,
 ) -> Result<MintQuote, crate::Error> {
     assert!(!expires_in.is_zero(), "mint quote expiry duration must be positive");
@@ -519,6 +529,8 @@ pub async fn create(
             crate::schema::mint_quotes::unit.eq(unit),
             crate::schema::mint_quotes::amount.eq(amount),
             crate::schema::mint_quotes::description.eq(description.map(|text| &text.0)),
+            crate::schema::mint_quotes::pubkey
+                .eq(pubkey.map(crate::queries::cashu_types::StoredPoint::new)),
             crate::schema::mint_quotes::created_at.eq(now),
             crate::schema::mint_quotes::expires_at.eq(expires_at),
             crate::schema::mint_quotes::updated_at.eq(now),
