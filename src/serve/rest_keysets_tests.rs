@@ -125,7 +125,18 @@ async fn info_keys_keysets_and_rotate_keyset_follow_nut01_02_06() {
                 }],
                 "disabled": false,
             },
+            "5": {
+                "methods": [{
+                    "method": "bolt11",
+                    "unit": "sat",
+                    "min_amount": features::melt::AMOUNT_MIN,
+                    "max_amount": features::melt::AMOUNT_MAX,
+                    "options": { "amountless": false },
+                }],
+                "disabled": false,
+            },
             "7": { "supported": true },
+            "8": { "supported": true },
             "9": { "supported": true },
             "12": { "supported": true },
         })

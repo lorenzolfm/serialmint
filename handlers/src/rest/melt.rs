@@ -1,0 +1,393 @@
+const MELT_WAIT_MAX: std::time::Duration = std::time::Duration::from_secs(15);
+
+const WATCH_UPDATES_MAX: usize = 32;
+
+pub(crate) fn routes() -> crate::rest::budgeted::BudgetedRouter<crate::state::AppState> {
+    let single_transaction = crate::rest::budgeted::BudgetedRouter::new(
+        database::Budget::of(1),
+        axum::Router::new()
+            .route("/v1/melt/quote/bolt11", axum::routing::post(post_melt_quote))
+            .route("/v1/melt/quote/bolt11/{quote}", axum::routing::get(get_melt_quote)),
+    );
+    let melt_route = crate::rest::budgeted::BudgetedRouter::new(
+        database::Budget::of(2),
+        axum::Router::new().route("/v1/melt/bolt11", axum::routing::post(post_melt)),
+    );
+    single_transaction.merge(melt_route)
+}
+
+#[derive(serde::Deserialize)]
+struct PostMeltQuoteOptionsBody {
+    #[serde(default)]
+    amountless: Option<serde_json::Value>,
+}
+
+#[derive(serde::Deserialize)]
+struct PostMeltQuoteBolt11Body {
+    request: String,
+    unit: String,
+    #[serde(default)]
+    options: Option<PostMeltQuoteOptionsBody>,
+}
+
+#[derive(serde::Serialize)]
+struct PostMeltQuoteBolt11Response {
+    quote: String,
+    request: String,
+    amount: u64,
+    unit: String,
+    method: &'static str,
+    fee_reserve: u64,
+    state: &'static str,
+    expiry: i64,
+    payment_preimage: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    change: Vec<crate::rest::cashu::BlindSignatureBody>,
+}
+
+#[derive(serde::Deserialize)]
+struct BlankOutputBody {
+    #[serde(rename = "id")]
+    keyset_id: String,
+    #[serde(rename = "B_")]
+    blinded_message: String,
+}
+
+#[derive(serde::Deserialize)]
+struct PostMeltBolt11Body {
+    quote: String,
+    inputs: Vec<crate::rest::cashu::ProofBody>,
+    #[serde(default)]
+    outputs: Option<Vec<BlankOutputBody>>,
+    #[serde(default)]
+    prefer_async: Option<bool>,
+}
+
+fn format_melt_state(state: database::queries::melt_quotes::MeltQuoteState) -> &'static str {
+    match state {
+        database::queries::melt_quotes::MeltQuoteState::Unpaid => "UNPAID",
+        database::queries::melt_quotes::MeltQuoteState::Pending => "PENDING",
+        database::queries::melt_quotes::MeltQuoteState::Paid => "PAID",
+    }
+}
+
+fn format_quote_response(
+    quote_id: features::melt::MeltQuoteId,
+    quote: &database::queries::melt_quotes::MeltQuote,
+    change: Vec<features::swap::IssuedSignature>,
+) -> PostMeltQuoteBolt11Response {
+    PostMeltQuoteBolt11Response {
+        quote: quote_id.to_string(),
+        request: quote.request().to_owned(),
+        amount: quote.amount(),
+        unit: quote.unit().to_string(),
+        method: "bolt11",
+        fee_reserve: quote.fee_reserve(),
+        state: format_melt_state(quote.state()),
+        expiry: quote.expires_at().unix_timestamp(),
+        payment_preimage: quote
+            .preimage()
+            .map(database::queries::melt_quotes::PaymentPreimage::to_hex),
+        change: change.into_iter().map(crate::rest::cashu::format_signature).collect(),
+    }
+}
+
+async fn post_melt_quote(
+    axum::extract::State(state): axum::extract::State<crate::state::AppState>,
+    body: Result<axum::Json<PostMeltQuoteBolt11Body>, axum::extract::rejection::JsonRejection>,
+) -> Result<axum::Json<PostMeltQuoteBolt11Response>, crate::rest::cashu::CashuRefusal> {
+    let axum::Json(PostMeltQuoteBolt11Body { request, unit, options }) =
+        body.map_err(|rejection| crate::rest::cashu::CashuRefusal::Transport(rejection.into()))?;
+    let Ok(unit) = unit.parse::<database::queries::keysets::MintUnit>() else {
+        return Err(crate::rest::cashu::CashuRefusal::protocol(
+            crate::rest::cashu::CashuProtocolError::UnitUnsupported,
+        ));
+    };
+    if options.and_then(|value| value.amountless).is_some() {
+        return Err(crate::rest::cashu::CashuRefusal::protocol(
+            crate::rest::cashu::CashuProtocolError::AmountlessNotSupported,
+        ));
+    }
+    match features::melt::quote(&state.database, unit, request)
+        .await
+        .map_err(|error| crate::rest::cashu::CashuRefusal::database(&error))?
+    {
+        features::melt::QuoteOutcome::Quoted { quote_id, quote } => {
+            Ok(axum::Json(format_quote_response(quote_id, &quote, Vec::new())))
+        },
+        features::melt::QuoteOutcome::InvoiceUnreadable => {
+            Err(crate::rest::cashu::CashuRefusal::unprocessable("request: unreadable bolt11"))
+        },
+        features::melt::QuoteOutcome::AmountlessNotSupported => {
+            Err(crate::rest::cashu::CashuRefusal::protocol(
+                crate::rest::cashu::CashuProtocolError::AmountlessNotSupported,
+            ))
+        },
+        features::melt::QuoteOutcome::AmountOutOfRange => {
+            Err(crate::rest::cashu::CashuRefusal::protocol(
+                crate::rest::cashu::CashuProtocolError::AmountOutOfRange,
+            ))
+        },
+        features::melt::QuoteOutcome::Expired => Err(crate::rest::cashu::CashuRefusal::protocol(
+            crate::rest::cashu::CashuProtocolError::QuoteExpired,
+        )),
+        features::melt::QuoteOutcome::AlreadyPending => {
+            Err(crate::rest::cashu::CashuRefusal::protocol(
+                crate::rest::cashu::CashuProtocolError::QuotePending,
+            ))
+        },
+        features::melt::QuoteOutcome::AlreadyPaid => {
+            Err(crate::rest::cashu::CashuRefusal::protocol(
+                crate::rest::cashu::CashuProtocolError::InvoiceAlreadyPaid,
+            ))
+        },
+    }
+}
+
+async fn get_melt_quote(
+    axum::extract::State(state): axum::extract::State<crate::state::AppState>,
+    path: Result<axum::extract::Path<String>, axum::extract::rejection::PathRejection>,
+) -> Result<axum::Json<PostMeltQuoteBolt11Response>, crate::rest::cashu::CashuRefusal> {
+    let Ok(axum::extract::Path(raw_quote_id)) = path else {
+        return Err(crate::rest::cashu::CashuRefusal::protocol(
+            crate::rest::cashu::CashuProtocolError::UnknownQuote,
+        ));
+    };
+    let Ok(quote_id) = raw_quote_id.parse::<features::melt::MeltQuoteId>() else {
+        return Err(crate::rest::cashu::CashuRefusal::protocol(
+            crate::rest::cashu::CashuProtocolError::UnknownQuote,
+        ));
+    };
+    match features::melt::find_quote(&state.database, quote_id)
+        .await
+        .map_err(|error| crate::rest::cashu::CashuRefusal::database(&error))?
+    {
+        features::melt::FindQuoteOutcome::Found(snapshot) => {
+            Ok(axum::Json(format_quote_response(quote_id, &snapshot.quote, snapshot.change)))
+        },
+        features::melt::FindQuoteOutcome::NotFound => {
+            Err(crate::rest::cashu::CashuRefusal::protocol(
+                crate::rest::cashu::CashuProtocolError::UnknownQuote,
+            ))
+        },
+    }
+}
+
+fn parse_blank_output(
+    body: BlankOutputBody,
+) -> Result<features::melt::BlankOutputInput, crate::rest::cashu::CashuRefusal> {
+    let BlankOutputBody { keyset_id, blinded_message } = body;
+    let Ok(keyset_id) = cashu::KeysetId::from_hex(&keyset_id) else {
+        return Err(crate::rest::cashu::CashuRefusal::protocol(
+            crate::rest::cashu::CashuProtocolError::UnknownKeyset,
+        ));
+    };
+    let Ok(blinded_message) = cashu::Point::from_hex(&blinded_message) else {
+        return Err(crate::rest::cashu::CashuRefusal::protocol(
+            crate::rest::cashu::CashuProtocolError::ProofVerificationFailed,
+        ));
+    };
+    Ok(features::melt::BlankOutputInput { keyset_id, blinded_message })
+}
+
+async fn post_melt(
+    axum::extract::State(state): axum::extract::State<crate::state::AppState>,
+    body: Result<axum::Json<PostMeltBolt11Body>, axum::extract::rejection::JsonRejection>,
+) -> Result<axum::Json<PostMeltQuoteBolt11Response>, crate::rest::cashu::CashuRefusal> {
+    let axum::Json(PostMeltBolt11Body { quote: raw_quote_id, inputs, outputs, prefer_async }) =
+        body.map_err(|rejection| crate::rest::cashu::CashuRefusal::Transport(rejection.into()))?;
+    let outputs = outputs.unwrap_or_default();
+    let prefer_async = prefer_async.unwrap_or(false);
+    let Ok(quote_id) = raw_quote_id.parse::<features::melt::MeltQuoteId>() else {
+        return Err(crate::rest::cashu::CashuRefusal::protocol(
+            crate::rest::cashu::CashuProtocolError::UnknownQuote,
+        ));
+    };
+    let max_items = usize::try_from(features::keysets::MAX_ARRAY_LENGTH)
+        .unwrap_or_else(|_| unreachable!("MAX_ARRAY_LENGTH fits in usize"));
+    if inputs.len() > max_items {
+        return Err(crate::rest::cashu::CashuRefusal::protocol(
+            crate::rest::cashu::CashuProtocolError::MaxInputsExceeded,
+        ));
+    }
+    if outputs.len() > max_items {
+        return Err(crate::rest::cashu::CashuRefusal::protocol(
+            crate::rest::cashu::CashuProtocolError::MaxOutputsExceeded,
+        ));
+    }
+    let inputs: Vec<features::swap::ProofInput> =
+        inputs.into_iter().map(crate::rest::cashu::parse_proof).collect::<Result<_, _>>()?;
+    let outputs: Vec<features::melt::BlankOutputInput> =
+        outputs.into_iter().map(parse_blank_output).collect::<Result<_, _>>()?;
+
+    let outcome =
+        features::melt::melt(&state.database, &state.mint_keys, quote_id, inputs, outputs)
+            .await
+            .map_err(|error| match error {
+                features::melt::MeltError::Database(database_error) => {
+                    crate::rest::cashu::CashuRefusal::database(&database_error)
+                },
+                features::melt::MeltError::Derivation(derivation_error) => {
+                    tracing::error!(error = %derivation_error, "melt keyset derivation failed");
+                    crate::rest::cashu::CashuRefusal::internal()
+                },
+                features::melt::MeltError::HashToCurve(hash_error) => {
+                    tracing::error!(error = %hash_error, "melt hash_to_curve failed");
+                    crate::rest::cashu::CashuRefusal::internal()
+                },
+            })?;
+
+    let pending_quote = match outcome {
+        features::melt::MeltOutcome::Sent { quote } => quote,
+        features::melt::MeltOutcome::NotFound => {
+            return Err(crate::rest::cashu::CashuRefusal::protocol(
+                crate::rest::cashu::CashuProtocolError::UnknownQuote,
+            ));
+        },
+        features::melt::MeltOutcome::QuotePending => {
+            return Err(crate::rest::cashu::CashuRefusal::protocol(
+                crate::rest::cashu::CashuProtocolError::QuotePending,
+            ));
+        },
+        features::melt::MeltOutcome::AlreadyPaid => {
+            return Err(crate::rest::cashu::CashuRefusal::protocol(
+                crate::rest::cashu::CashuProtocolError::InvoiceAlreadyPaid,
+            ));
+        },
+        features::melt::MeltOutcome::Expired => {
+            return Err(crate::rest::cashu::CashuRefusal::protocol(
+                crate::rest::cashu::CashuProtocolError::QuoteExpired,
+            ));
+        },
+        features::melt::MeltOutcome::EmptyInputs | features::melt::MeltOutcome::Unbalanced => {
+            return Err(crate::rest::cashu::CashuRefusal::protocol(
+                crate::rest::cashu::CashuProtocolError::TransactionUnbalanced,
+            ));
+        },
+        features::melt::MeltOutcome::MaxInputsExceeded => {
+            return Err(crate::rest::cashu::CashuRefusal::protocol(
+                crate::rest::cashu::CashuProtocolError::MaxInputsExceeded,
+            ));
+        },
+        features::melt::MeltOutcome::MaxOutputsExceeded => {
+            return Err(crate::rest::cashu::CashuRefusal::protocol(
+                crate::rest::cashu::CashuProtocolError::MaxOutputsExceeded,
+            ));
+        },
+        features::melt::MeltOutcome::DuplicateInputs => {
+            return Err(crate::rest::cashu::CashuRefusal::protocol(
+                crate::rest::cashu::CashuProtocolError::DuplicateInputs,
+            ));
+        },
+        features::melt::MeltOutcome::DuplicateOutputs => {
+            return Err(crate::rest::cashu::CashuRefusal::protocol(
+                crate::rest::cashu::CashuProtocolError::DuplicateOutputs,
+            ));
+        },
+        features::melt::MeltOutcome::UnknownKeyset => {
+            return Err(crate::rest::cashu::CashuRefusal::protocol(
+                crate::rest::cashu::CashuProtocolError::UnknownKeyset,
+            ));
+        },
+        features::melt::MeltOutcome::InactiveKeyset => {
+            return Err(crate::rest::cashu::CashuRefusal::protocol(
+                crate::rest::cashu::CashuProtocolError::InactiveKeyset,
+            ));
+        },
+        features::melt::MeltOutcome::MultipleUnits => {
+            return Err(crate::rest::cashu::CashuRefusal::protocol(
+                crate::rest::cashu::CashuProtocolError::MultipleUnits,
+            ));
+        },
+        features::melt::MeltOutcome::UnitMismatch => {
+            return Err(crate::rest::cashu::CashuRefusal::protocol(
+                crate::rest::cashu::CashuProtocolError::UnitMismatch,
+            ));
+        },
+        features::melt::MeltOutcome::ProofVerificationFailed => {
+            return Err(crate::rest::cashu::CashuRefusal::protocol(
+                crate::rest::cashu::CashuProtocolError::ProofVerificationFailed,
+            ));
+        },
+        features::melt::MeltOutcome::AlreadySpent => {
+            return Err(crate::rest::cashu::CashuRefusal::protocol(
+                crate::rest::cashu::CashuProtocolError::ProofsAlreadySpent,
+            ));
+        },
+        features::melt::MeltOutcome::ProofsPending => {
+            return Err(crate::rest::cashu::CashuRefusal::protocol(
+                crate::rest::cashu::CashuProtocolError::ProofsPending,
+            ));
+        },
+        features::melt::MeltOutcome::OutputsAlreadySigned => {
+            return Err(crate::rest::cashu::CashuRefusal::protocol(
+                crate::rest::cashu::CashuProtocolError::OutputsAlreadySigned,
+            ));
+        },
+        features::melt::MeltOutcome::OutputsPending => {
+            return Err(crate::rest::cashu::CashuRefusal::protocol(
+                crate::rest::cashu::CashuProtocolError::OutputsPending,
+            ));
+        },
+    };
+
+    if prefer_async {
+        return Ok(axum::Json(format_quote_response(quote_id, &pending_quote, Vec::new())));
+    }
+
+    let pending_version = pending_quote.state_version();
+    let opened = features::melt::watch(
+        &state.database,
+        &state.melt_quote_watch,
+        pending_quote.quote_digest(),
+    )
+    .await
+    .map_err(|error| crate::rest::cashu::CashuRefusal::database(&error))?;
+    let (first, mut watcher) = match opened {
+        features::watch::Opened::Watching { first, watcher } => (first, watcher),
+        features::watch::Opened::NotFound => {
+            tracing::warn!("melt quote watch returned NotFound for pending quote");
+            return Ok(axum::Json(format_quote_response(quote_id, &pending_quote, Vec::new())));
+        },
+        features::watch::Opened::Refused(refusal) => {
+            tracing::warn!(?refusal, "melt quote watch refused; returning PENDING");
+            return Ok(axum::Json(format_quote_response(quote_id, &pending_quote, Vec::new())));
+        },
+    };
+    if first.quote.paid_at().is_some() {
+        return Ok(axum::Json(format_quote_response(quote_id, &first.quote, first.change)));
+    }
+    if first.quote.state_version() > pending_version {
+        return Err(crate::rest::cashu::CashuRefusal::protocol(
+            crate::rest::cashu::CashuProtocolError::LightningPaymentFailed,
+        ));
+    }
+
+    let deadline = tokio::time::Instant::now() + MELT_WAIT_MAX;
+    for _ in 0..WATCH_UPDATES_MAX {
+        match tokio::time::timeout_at(deadline, watcher.next()).await {
+            Ok(Ok(updated)) => {
+                if updated.quote.paid_at().is_some() {
+                    return Ok(axum::Json(format_quote_response(
+                        quote_id,
+                        &updated.quote,
+                        updated.change,
+                    )));
+                }
+                if updated.quote.state_version() > pending_version {
+                    return Err(crate::rest::cashu::CashuRefusal::protocol(
+                        crate::rest::cashu::CashuProtocolError::LightningPaymentFailed,
+                    ));
+                }
+            },
+            Ok(Err(error)) => {
+                tracing::warn!(?error, "melt quote watch stream ended early; returning PENDING");
+                return Ok(axum::Json(format_quote_response(quote_id, &pending_quote, Vec::new())));
+            },
+            Err(_) => {
+                return Ok(axum::Json(format_quote_response(quote_id, &pending_quote, Vec::new())));
+            },
+        }
+    }
+    Ok(axum::Json(format_quote_response(quote_id, &pending_quote, Vec::new())))
+}
