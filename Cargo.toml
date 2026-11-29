@@ -47,6 +47,7 @@ zeroize = { workspace = true }
 [dev-dependencies]
 argon2 = { workspace = true }
 base64 = { workspace = true }
+bitcoin = { workspace = true }
 blind_index = { workspace = true, features = ["testing"] }
 cashu = { workspace = true, features = ["testing"] }
 database = { workspace = true, features = ["testing"] }
@@ -54,6 +55,7 @@ database_runtime = { workspace = true, features = ["testing"] }
 deadpool = { workspace = true, features = ["managed"] }
 diesel = { workspace = true }
 flate2 = { workspace = true }
+lightning-invoice = { workspace = true }
 opentelemetry = { workspace = true, features = ["trace"] }
 opentelemetry-proto = { workspace = true }
 opentelemetry_sdk = { workspace = true, features = ["testing"] }
@@ -113,6 +115,7 @@ axum = { version = "0.8.9", features = [
   "query",
 ], default-features = false }
 base64 = { version = "0.22.1", features = ["alloc"], default-features = false }
+bitcoin = { version = "0.32.102", default-features = false }
 blind_index = { path = "blind_index" }
 cashu = { path = "cashu" }
 ctutils = { version = "0.4.8", default-features = false }
@@ -145,6 +148,7 @@ http-body = { version = "1.1.0", default-features = false }
 indexmap = { version = "2.14.2", features = ["std"], default-features = false }
 k256 = { version = "0.14.0", features = ["arithmetic"], default-features = false }
 keytext = { path = "keytext" }
+lightning-invoice = { version = "0.34.2", features = ["std"], default-features = false }
 opentelemetry = { version = "0.33.1", default-features = false }
 opentelemetry_sdk = { version = "0.33.1", features = [
   "internal-logs",

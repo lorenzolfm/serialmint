@@ -4,6 +4,8 @@ pub const PURGE_BATCH_ROWS_MAX: std::num::NonZeroU16 = std::num::NonZeroU16::new
 
 pub const PURGE_BATCHES_MAX: std::num::NonZeroU16 = std::num::NonZeroU16::new(50).unwrap();
 
+pub const EXPIRE_QUOTES_BATCHES_MAX: std::num::NonZeroU16 = std::num::NonZeroU16::new(25).unwrap();
+
 pub const PURGE_ARCHIVED: crate::cron::Cron = crate::cron::Cron::new(
     "purge-archived-samples",
     std::time::Duration::from_hours(1),
@@ -95,13 +97,225 @@ pub async fn settle_mint_invoices_once(
     Ok(outcome)
 }
 
-pub static CRONS: &[crate::cron::Cron] =
-    &[PURGE_ARCHIVED, EXPIRE_ENROLMENTS, EXPIRE_CHALLENGES, SETTLE_MINT_INVOICES];
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[must_use]
+pub struct PendingMeltsChecked {
+    pub settled: usize,
+    pub failed: usize,
+    pub still_pending: usize,
+    pub end: crate::cron::JobEnd,
+}
+
+pub const SETTLE_PENDING_MELTS: crate::cron::Cron = crate::cron::Cron::new(
+    "settle-pending-melts",
+    std::time::Duration::from_secs(10),
+    std::time::Duration::from_secs(30),
+    database::Budget::of(1 + features::melt::PENDING_SETTLE_BATCH_MAX.get()),
+    |context, stop| {
+        Box::pin(async move {
+            let checked =
+                settle_pending_melts_once(&context, &stop, features::melt::PENDING_SETTLE_AGE)
+                    .await?;
+            if checked.settled > 0 || checked.failed > 0 {
+                tracing::info!(
+                    settled = checked.settled,
+                    failed = checked.failed,
+                    still_pending = checked.still_pending,
+                    "reconciled pending melts"
+                );
+            } else {
+                tracing::debug!(still_pending = checked.still_pending, "checked pending melts");
+            }
+            Ok(checked.end)
+        })
+    },
+);
+
+pub async fn settle_pending_melts_once(
+    context: &crate::cron::Context,
+    stop: &stop::Stop,
+    minimum_age: std::time::Duration,
+) -> Result<PendingMeltsChecked, crate::cron::Error> {
+    if stop.is_closed() {
+        return Ok(PendingMeltsChecked {
+            settled: 0,
+            failed: 0,
+            still_pending: 0,
+            end: crate::cron::JobEnd::Interrupted,
+        });
+    }
+    let pool = context.database.pool();
+    let pending = features::melt::stale_pending_melts(
+        &pool,
+        minimum_age,
+        features::melt::PENDING_SETTLE_BATCH_MAX,
+    )
+    .await?;
+    let mut settled = 0_usize;
+    let mut failed = 0_usize;
+    let mut still_pending = 0_usize;
+    for melt in pending {
+        if stop.is_closed() {
+            return Ok(PendingMeltsChecked {
+                settled,
+                failed,
+                still_pending,
+                end: crate::cron::JobEnd::Interrupted,
+            });
+        }
+        match context.lightning.track_payment(melt.payment_hash).await {
+            Ok(crate::lightning::PaymentState::Succeeded { preimage, fee_paid_satoshis }) => {
+                match features::melt::settled(
+                    &pool,
+                    &context.mint_keys,
+                    melt.quote_digest,
+                    preimage,
+                    fee_paid_satoshis,
+                )
+                .await?
+                {
+                    features::melt::SettleOutcome::Settled { .. } => settled += 1,
+                    features::melt::SettleOutcome::PreimageMismatch => {
+                        tracing::error!(
+                            payment_hash = %melt.payment_hash.to_hex(),
+                            "node returned mismatched preimage for pending melt"
+                        );
+                        still_pending += 1;
+                    },
+                    features::melt::SettleOutcome::AlreadySettled
+                    | features::melt::SettleOutcome::NotPending
+                    | features::melt::SettleOutcome::NotFound => {},
+                }
+            },
+            Ok(crate::lightning::PaymentState::Failed { created_at }) => {
+                if created_at.is_some_and(|at| at + time::Duration::seconds(5) < melt.pending_at) {
+                    tracing::warn!(
+                        payment_hash = %melt.payment_hash.to_hex(),
+                        "node reported a failed payment older than pending_at; leaving melt pending"
+                    );
+                    still_pending += 1;
+                } else {
+                    let outcome = features::melt::failed(&pool, melt.quote_digest).await?;
+                    if matches!(outcome, features::melt::FailOutcome::Failed { .. }) {
+                        failed += 1;
+                    }
+                }
+            },
+            Ok(
+                crate::lightning::PaymentState::InFlight | crate::lightning::PaymentState::Unknown,
+            ) => {
+                still_pending += 1;
+            },
+            Err(error) => {
+                tracing::warn!(
+                    payment_hash = %melt.payment_hash.to_hex(),
+                    error = %error,
+                    "tracking pending melt failed; leaving melt pending"
+                );
+                still_pending += 1;
+            },
+        }
+    }
+    Ok(PendingMeltsChecked { settled, failed, still_pending, end: crate::cron::JobEnd::Finished })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[must_use]
+pub struct ExpiredQuotesDeleted {
+    pub mint_quotes: u64,
+    pub melt_quotes: u64,
+    pub end: crate::cron::JobEnd,
+}
+
+pub const EXPIRE_QUOTES: crate::cron::Cron = crate::cron::Cron::new(
+    "expire-quotes",
+    std::time::Duration::from_hours(1),
+    std::time::Duration::from_secs(60),
+    database::Budget::of(EXPIRE_QUOTES_BATCHES_MAX.get() * 2),
+    |context, stop| {
+        Box::pin(async move {
+            let deleted = expire_quotes_once(&context, &stop).await?;
+            if deleted.mint_quotes > 0 || deleted.melt_quotes > 0 {
+                tracing::info!(
+                    mint_quotes = deleted.mint_quotes,
+                    melt_quotes = deleted.melt_quotes,
+                    "deleted expired unpaid quotes"
+                );
+            } else {
+                tracing::debug!("checked expired unpaid quotes");
+            }
+            Ok(deleted.end)
+        })
+    },
+);
+
+pub async fn expire_quotes_once(
+    context: &crate::cron::Context,
+    stop: &stop::Stop,
+) -> Result<ExpiredQuotesDeleted, crate::cron::Error> {
+    let mint_batch = || {
+        context.database.write(async |connection| {
+            let now = connection.now().get();
+            database::queries::mint_quotes::delete_unpaid_expired_before(
+                connection,
+                now,
+                PURGE_BATCH_ROWS_MAX,
+            )
+            .await
+        })
+    };
+    let mint_deleted = crate::cron::delete_in_batches(
+        stop,
+        PURGE_BATCH_ROWS_MAX,
+        EXPIRE_QUOTES_BATCHES_MAX,
+        mint_batch,
+    )
+    .await?;
+    if mint_deleted.end == crate::cron::JobEnd::Interrupted {
+        return Ok(ExpiredQuotesDeleted {
+            mint_quotes: mint_deleted.rows,
+            melt_quotes: 0,
+            end: crate::cron::JobEnd::Interrupted,
+        });
+    }
+    let melt_batch = || {
+        context.database.write(async |connection| {
+            let now = connection.now().get();
+            database::queries::melt_quotes::delete_unpaid_expired_before(
+                connection,
+                now,
+                PURGE_BATCH_ROWS_MAX,
+            )
+            .await
+        })
+    };
+    let melt_deleted = crate::cron::delete_in_batches(
+        stop,
+        PURGE_BATCH_ROWS_MAX,
+        EXPIRE_QUOTES_BATCHES_MAX,
+        melt_batch,
+    )
+    .await?;
+    Ok(ExpiredQuotesDeleted {
+        mint_quotes: mint_deleted.rows,
+        melt_quotes: melt_deleted.rows,
+        end: melt_deleted.end,
+    })
+}
+
+pub static CRONS: &[crate::cron::Cron] = &[
+    PURGE_ARCHIVED,
+    EXPIRE_ENROLMENTS,
+    EXPIRE_CHALLENGES,
+    SETTLE_MINT_INVOICES,
+    SETTLE_PENDING_MELTS,
+    EXPIRE_QUOTES,
+];
 
 #[cfg(test)]
 mod tests {
     #[test]
-    fn settle_mint_invoices_cron_matches_its_schedule_contract() {
+    fn mint_and_melt_crons_match_their_schedule_contracts() {
         assert_eq!(crate::crons::SETTLE_MINT_INVOICES.key().get(), "settle-mint-invoices");
         assert_eq!(
             crate::crons::SETTLE_MINT_INVOICES.interval().get(),
@@ -111,5 +325,20 @@ mod tests {
             crate::crons::SETTLE_MINT_INVOICES.timeout().get(),
             std::time::Duration::from_secs(10)
         );
+        assert_eq!(crate::crons::SETTLE_PENDING_MELTS.key().get(), "settle-pending-melts");
+        assert_eq!(
+            crate::crons::SETTLE_PENDING_MELTS.interval().get(),
+            std::time::Duration::from_secs(10)
+        );
+        assert_eq!(
+            crate::crons::SETTLE_PENDING_MELTS.timeout().get(),
+            std::time::Duration::from_secs(30)
+        );
+        assert_eq!(crate::crons::EXPIRE_QUOTES.key().get(), "expire-quotes");
+        assert_eq!(
+            crate::crons::EXPIRE_QUOTES.interval().get(),
+            std::time::Duration::from_hours(1)
+        );
+        assert_eq!(crate::crons::EXPIRE_QUOTES.timeout().get(), std::time::Duration::from_secs(60));
     }
 }

@@ -686,7 +686,25 @@ pub async fn record_issuance(
     row.into_mint_quote()
 }
 
-fn encode_lower_hex(bytes: &[u8; DIGEST_BYTES]) -> String {
+pub async fn delete_unpaid_expired_before(
+    connection: &mut crate::WriteConnection<'_>,
+    before: time::OffsetDateTime,
+    batch: std::num::NonZeroU16,
+) -> Result<usize, crate::Error> {
+    let expired_quotes = diesel::alias!(crate::schema::mint_quotes as expired_mint_quotes);
+    let expires_at = expired_quotes.field(crate::schema::mint_quotes::expires_at);
+    let oldest = expired_quotes
+        .select(expired_quotes.field(crate::schema::mint_quotes::id))
+        .filter(expired_quotes.field(crate::schema::mint_quotes::paid_at).is_null())
+        .filter(expires_at.le(before))
+        .order((expires_at, expired_quotes.field(crate::schema::mint_quotes::id)))
+        .limit(i64::from(batch.get()));
+    let targets =
+        crate::schema::mint_quotes::table.filter(crate::schema::mint_quotes::id.eq_any(oldest));
+    diesel::delete(targets).execute_at_most(connection, usize::from(batch.get())).await
+}
+
+pub(crate) fn encode_lower_hex(bytes: &[u8; DIGEST_BYTES]) -> String {
     const DIGITS: &[u8; 16] = b"0123456789abcdef";
     let mut output = String::with_capacity(DIGEST_BYTES * 2);
     for &byte in bytes {
@@ -696,7 +714,7 @@ fn encode_lower_hex(bytes: &[u8; DIGEST_BYTES]) -> String {
     output
 }
 
-fn decode_lower_hex_32(text: &str) -> Option<[u8; DIGEST_BYTES]> {
+pub(crate) fn decode_lower_hex_32(text: &str) -> Option<[u8; DIGEST_BYTES]> {
     let raw = text.as_bytes();
     if raw.len() != DIGEST_BYTES * 2 {
         return None;

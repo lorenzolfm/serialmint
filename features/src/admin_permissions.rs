@@ -50,6 +50,15 @@ impl Rpc {
             Self::RotateKeyset => {
                 Some(database::queries::admin_user_permissions::PermissionMethod::RotateKeyset)
             },
+            Self::ListPendingMelts => {
+                Some(database::queries::admin_user_permissions::PermissionMethod::ListPendingMelts)
+            },
+            Self::ListDeadMessages => {
+                Some(database::queries::admin_user_permissions::PermissionMethod::ListDeadMessages)
+            },
+            Self::ReviveMessage => {
+                Some(database::queries::admin_user_permissions::PermissionMethod::ReviveMessage)
+            },
         }
     }
 
@@ -81,7 +90,10 @@ impl Rpc {
             | Self::ListPermissions
             | Self::SetCronEnabled
             | Self::ListCrons
-            | Self::RotateKeyset => Session::Required,
+            | Self::RotateKeyset
+            | Self::ListPendingMelts
+            | Self::ListDeadMessages
+            | Self::ReviveMessage => Session::Required,
         }
     }
 
@@ -147,6 +159,15 @@ impl Permission {
 
     pub const ROTATE_KEYSET: Self =
         Self(database::queries::admin_user_permissions::PermissionMethod::RotateKeyset);
+
+    pub const LIST_PENDING_MELTS: Self =
+        Self(database::queries::admin_user_permissions::PermissionMethod::ListPendingMelts);
+
+    pub const LIST_DEAD_MESSAGES: Self =
+        Self(database::queries::admin_user_permissions::PermissionMethod::ListDeadMessages);
+
+    pub const REVIVE_MESSAGE: Self =
+        Self(database::queries::admin_user_permissions::PermissionMethod::ReviveMessage);
 
     #[must_use]
     pub const fn from_rpc(rpc: Rpc) -> Option<Self> {
@@ -805,6 +826,9 @@ pub(crate) mod tests {
             "SetCronEnabled",
             "ListCrons",
             "RotateKeyset",
+            "ListPendingMelts",
+            "ListDeadMessages",
+            "ReviveMessage",
         ];
 
         let names: Vec<&str> =
@@ -835,6 +859,18 @@ pub(crate) mod tests {
             permission("SetCronEnabled")
         );
         assert_eq!(crate::admin_permissions::Permission::ROTATE_KEYSET, permission("RotateKeyset"));
+        assert_eq!(
+            crate::admin_permissions::Permission::LIST_PENDING_MELTS,
+            permission("ListPendingMelts")
+        );
+        assert_eq!(
+            crate::admin_permissions::Permission::LIST_DEAD_MESSAGES,
+            permission("ListDeadMessages")
+        );
+        assert_eq!(
+            crate::admin_permissions::Permission::REVIVE_MESSAGE,
+            permission("ReviveMessage")
+        );
     }
 
     #[test]
@@ -846,6 +882,9 @@ pub(crate) mod tests {
             "SetCronEnabled",
             "ListCrons",
             "RotateKeyset",
+            "ListPendingMelts",
+            "ListDeadMessages",
+            "ReviveMessage",
         ] {
             let found = crate::admin_permissions::Permission::from_path(&path(name));
             assert_eq!(found, Ok(permission(name)), "{name}");

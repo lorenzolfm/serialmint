@@ -1,0 +1,248 @@
+const CONNECTION_WAIT_MAX: database::WaitTimeout =
+    database::WaitTimeout::new(std::time::Duration::from_secs(10)).unwrap();
+
+#[tokio::test]
+async fn melt_quotes_lifecycle_pagination_change_outputs_and_expiry_batches() {
+    let test_database = database::testing::test_database().await;
+    let base = time::OffsetDateTime::from_unix_timestamp(1_900_000_000).unwrap();
+    let pool = database::testing::pool_with_clock(
+        test_database.url(),
+        std::num::NonZeroU16::MIN,
+        CONNECTION_WAIT_MAX,
+        std::sync::Arc::new(move || base),
+    )
+    .unwrap();
+
+    let keyset = pool
+        .write(async |connection| {
+            let keyset_id = cashu::KeysetId::from_hex("0001020304050607").unwrap();
+            let fee = database::types::NonNegativeInteger::try_from(0).unwrap();
+            database::queries::keysets::create_initial(
+                connection,
+                keyset_id,
+                database::queries::keysets::MintUnit::Sat,
+                fee,
+            )
+            .await
+        })
+        .await
+        .unwrap()
+        .unwrap();
+
+    let preimage = database::queries::melt_quotes::PaymentPreimage::new([0x42; 32]);
+    assert_eq!(format!("{preimage:?}"), "PaymentPreimage(..)");
+    let payment_hash = preimage.payment_hash();
+    assert!(preimage.matches(payment_hash));
+    assert!(!preimage.matches(database::queries::mint_quotes::PaymentHash::new([0x11; 32])));
+    assert_eq!(
+        database::queries::melt_quotes::PaymentPreimage::from_hex(&preimage.to_hex()),
+        Ok(preimage)
+    );
+
+    let invoice =
+        database::queries::mint_quotes::Bolt11Invoice::new("lnbc100n1p0testmelt".to_owned())
+            .unwrap();
+    let digest_a = database::queries::mint_quotes::QuoteDigest::from_hex(&"11".repeat(32)).unwrap();
+    let digest_b = database::queries::mint_quotes::QuoteDigest::from_hex(&"22".repeat(32)).unwrap();
+    let digest_c = database::queries::mint_quotes::QuoteDigest::from_hex(&"33".repeat(32)).unwrap();
+    let amount = database::types::PositiveBigint::try_from(100).unwrap();
+    let fee_reserve = database::types::NonNegativeBigint::try_from(2).unwrap();
+
+    let invoice_a = invoice.clone();
+    let quote_a = pool
+        .write(async move |connection| {
+            let now = connection.now().get();
+            database::queries::melt_quotes::create(
+                connection,
+                digest_a,
+                database::queries::keysets::MintUnit::Sat,
+                amount,
+                fee_reserve,
+                &invoice_a,
+                payment_hash,
+                now + time::Duration::minutes(10),
+            )
+            .await
+        })
+        .await
+        .unwrap();
+    let invoice_b = invoice.clone();
+    let quote_b = pool
+        .write(async move |connection| {
+            let now = connection.now().get();
+            database::queries::melt_quotes::create(
+                connection,
+                digest_b,
+                database::queries::keysets::MintUnit::Sat,
+                amount,
+                fee_reserve,
+                &invoice_b,
+                database::queries::mint_quotes::PaymentHash::new([0x77; 32]),
+                now + time::Duration::minutes(10),
+            )
+            .await
+        })
+        .await
+        .unwrap();
+    let quote_c = pool
+        .write(async move |connection| {
+            let now = connection.now().get();
+            database::queries::melt_quotes::create(
+                connection,
+                digest_c,
+                database::queries::keysets::MintUnit::Sat,
+                amount,
+                fee_reserve,
+                &invoice,
+                database::queries::mint_quotes::PaymentHash::new([0x88; 32]),
+                now + time::Duration::seconds(30),
+            )
+            .await
+        })
+        .await
+        .unwrap();
+    assert_eq!(quote_a.state(), database::queries::melt_quotes::MeltQuoteState::Unpaid);
+    assert_eq!(quote_a.state_version(), 0);
+
+    let pending_b = pool
+        .write(async move |connection| {
+            database::queries::melt_quotes::mark_pending(connection, &quote_b).await
+        })
+        .await
+        .unwrap();
+    assert_eq!(pending_b.state(), database::queries::melt_quotes::MeltQuoteState::Pending);
+    assert_eq!(pending_b.state_version(), 1);
+
+    let later_pool = database::testing::pool_with_clock(
+        test_database.url(),
+        std::num::NonZeroU16::MIN,
+        CONNECTION_WAIT_MAX,
+        std::sync::Arc::new(move || base + time::Duration::seconds(5)),
+    )
+    .unwrap();
+    let pending_a = later_pool
+        .write(async move |connection| {
+            database::queries::melt_quotes::mark_pending(connection, &quote_a).await
+        })
+        .await
+        .unwrap();
+    assert!(pending_a.pending_at().unwrap() > pending_b.pending_at().unwrap());
+    assert!(*pending_a.id() < *pending_b.id());
+
+    let cursor = database::queries::melt_quotes::PendingMeltCursor {
+        pending_at: pending_b.pending_at().unwrap(),
+        id: database::types::PositiveBigint::try_from(*pending_b.id()).unwrap(),
+    };
+    let (all_pending, second_half) = later_pool
+        .read(async move |connection| {
+            let all = database::queries::melt_quotes::list_pending_page(connection, None).await?;
+            let rest =
+                database::queries::melt_quotes::list_pending_page(connection, Some(cursor)).await?;
+            Ok((all.into_rows(), rest.into_rows()))
+        })
+        .await
+        .unwrap();
+    assert_eq!(all_pending.len(), 2);
+    assert_eq!(all_pending[0].id(), pending_b.id());
+    assert_eq!(all_pending[1].id(), pending_a.id());
+    assert_eq!(second_half.len(), 1);
+    assert_eq!(second_half[0].id(), pending_a.id());
+
+    let point_one = cashu::hash_to_curve(b"change-slot-1").unwrap();
+    let point_two = cashu::hash_to_curve(b"change-slot-2").unwrap();
+    let quote_a_id = pending_a.id();
+    let keyset_row_id = keyset.id();
+    later_pool
+        .write(async move |connection| {
+            database::queries::melt_quotes::insert_change_outputs(
+                connection,
+                quote_a_id,
+                &[
+                    database::queries::melt_quotes::NewChangeOutput {
+                        slot: 2,
+                        blinded_message: point_two,
+                        keyset_row_id,
+                    },
+                    database::queries::melt_quotes::NewChangeOutput {
+                        slot: 1,
+                        blinded_message: point_one,
+                        keyset_row_id,
+                    },
+                ],
+            )
+            .await
+        })
+        .await
+        .unwrap();
+
+    let ordered_outputs = later_pool
+        .read(async move |connection| {
+            database::queries::melt_quotes::find_change_outputs_by_melt_quote(
+                connection, quote_a_id,
+            )
+            .await
+        })
+        .await
+        .unwrap();
+    assert_eq!(ordered_outputs.len(), 2);
+    assert_eq!(ordered_outputs[0].slot(), 1);
+    assert_eq!(ordered_outputs[0].blinded_message(), point_one);
+    assert_eq!(ordered_outputs[1].slot(), 2);
+    assert_eq!(ordered_outputs[1].blinded_message(), point_two);
+
+    let cleared_b = later_pool
+        .write(async move |connection| {
+            database::queries::melt_quotes::clear_pending(connection, &pending_b).await
+        })
+        .await
+        .unwrap();
+    assert_eq!(cleared_b.state(), database::queries::melt_quotes::MeltQuoteState::Unpaid);
+    assert_eq!(cleared_b.state_version(), 2);
+
+    let paid_a = later_pool
+        .write(async move |connection| {
+            let fee_paid = database::types::NonNegativeBigint::try_from(1).unwrap();
+            database::queries::melt_quotes::mark_paid(connection, &pending_a, fee_paid, preimage)
+                .await
+        })
+        .await
+        .unwrap();
+    assert_eq!(paid_a.state(), database::queries::melt_quotes::MeltQuoteState::Paid);
+    assert_eq!(paid_a.preimage(), Some(preimage));
+    assert_eq!(paid_a.fee_paid(), Some(1));
+    assert_eq!(paid_a.state_version(), 2);
+
+    let future_pool = database::testing::pool_with_clock(
+        test_database.url(),
+        std::num::NonZeroU16::MIN,
+        CONNECTION_WAIT_MAX,
+        std::sync::Arc::new(move || base + time::Duration::minutes(2)),
+    )
+    .unwrap();
+    let deleted = future_pool
+        .write(async move |connection| {
+            let now = connection.now().get();
+            database::queries::melt_quotes::delete_unpaid_expired_before(
+                connection,
+                now,
+                std::num::NonZeroU16::new(10).unwrap(),
+            )
+            .await
+        })
+        .await
+        .unwrap();
+    assert_eq!(deleted, 1);
+
+    let remaining = future_pool
+        .read(async move |connection| {
+            database::queries::melt_quotes::find_by_digests(
+                connection,
+                &[digest_a, digest_b, digest_c],
+            )
+            .await
+        })
+        .await
+        .unwrap();
+    assert_eq!(remaining.len(), 2);
+    assert!(remaining.iter().all(|quote| quote.id() != quote_c.id()));
+}

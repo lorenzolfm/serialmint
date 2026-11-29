@@ -48,6 +48,7 @@ pub enum SwapOutcome {
     AlreadySpent,
     Pending,
     AlreadySigned,
+    OutputsPending,
 }
 
 #[derive(Debug)]
@@ -358,6 +359,14 @@ async fn execute_swap(
     if !existing_signatures.is_empty() {
         return Ok(std::ops::ControlFlow::Continue(SwapOutcome::AlreadySigned));
     }
+    let pending_change = database::queries::melt_quotes::find_change_outputs_by_blinded_messages(
+        connection,
+        &blinded_messages,
+    )
+    .await?;
+    if !pending_change.is_empty() {
+        return Ok(std::ops::ControlFlow::Continue(SwapOutcome::OutputsPending));
+    }
 
     let mut new_signatures = Vec::with_capacity(outputs.len());
     let mut issued = Vec::with_capacity(outputs.len());
@@ -404,7 +413,12 @@ async fn execute_swap(
         .sort_unstable_by_key(|signature| signature.blinded_message.to_compressed_bytes());
 
     database::queries::proofs::insert_spent(connection, &new_proofs).await?;
-    database::queries::blind_signatures::insert_batch(connection, &new_signatures, None).await?;
+    database::queries::blind_signatures::insert_batch(
+        connection,
+        &new_signatures,
+        database::queries::blind_signatures::SignatureQuote::Swap,
+    )
+    .await?;
 
     assert_eq!(issued.len(), outputs.len());
     Ok(std::ops::ControlFlow::Continue(SwapOutcome::Swapped(issued)))
@@ -942,17 +956,36 @@ mod tests {
 
         let pending_proof = mint_proof_directly(&keys, &initial, 8, "pending-secret", 28);
         let pending_hashed_secret = cashu::hash_to_curve(b"pending-secret").unwrap();
+        let melt_quote_id: i64 = setup
+            .client
+            .query_one(
+                "INSERT INTO melt_quotes (
+                   quote_sha256, unit, amount, fee_reserve, request, payment_hash,
+                   created_at, expires_at, pending_at, state_version
+                 ) VALUES (
+                   decode(repeat('aa', 32), 'hex'), 'sat', 8, 2, 'lnbc80n1swaptest',
+                   decode(repeat('bb', 32), 'hex'),
+                   now(), now() + INTERVAL '15 minutes', now(), 1
+                 )
+                 RETURNING id",
+                &[],
+            )
+            .await
+            .unwrap()
+            .get(0);
         setup
             .client
             .execute(
                 "INSERT INTO proofs (
-                   hashed_secret, keyset_id, amount, secret, signature, witness, seen_at, spent_at
+                   hashed_secret, keyset_id, amount, secret, signature, witness,
+                   seen_at, spent_at, melt_quote_id
                  ) VALUES ($1::bytea, $2, 8, 'pending-secret', $3::bytea, 'secret-preimage',
-                   now(), NULL)",
+                   now(), NULL, $4)",
                 &[
                     &pending_hashed_secret.to_compressed_bytes().as_slice(),
                     &*initial.id(),
                     &pending_proof.signature.to_compressed_bytes().as_slice(),
+                    &melt_quote_id,
                 ],
             )
             .await

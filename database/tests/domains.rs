@@ -957,3 +957,32 @@ fn a_bolt11_invoice_agrees_with_the_domain() {
     )
     .unwrap();
 }
+
+#[test]
+fn a_payment_preimage_agrees_with_the_domain() {
+    let expected = database::queries::melt_quotes::PREIMAGE_BYTES;
+    let length = proptest::prop_oneof![
+        proptest::strategy::Just(0),
+        proptest::strategy::Just(expected - 1),
+        proptest::strategy::Just(expected),
+        proptest::strategy::Just(expected + 1),
+        0..expected + 8
+    ];
+
+    agrees(
+        &length.prop_flat_map(|length| {
+            proptest::collection::vec(proptest::arbitrary::any::<u8>(), length)
+        }),
+        "SELECT $1::bytea::payment_preimage",
+        Clone::clone,
+        |bytes| <[u8; 32]>::try_from(bytes.as_slice()).is_ok(),
+        |bytes| match bytes.len() {
+            0 => "empty",
+            length if length < expected => "short",
+            length if length == expected => "32 bytes",
+            _ => "long",
+        },
+        &["empty", "short", "32 bytes", "long"],
+    )
+    .unwrap();
+}

@@ -18,6 +18,7 @@ pub mod crons;
 pub mod key_checks;
 pub mod keysets;
 pub mod lightning_cursor;
+pub mod melt_quotes;
 pub mod mint_quotes;
 pub mod outbox;
 pub mod proofs;

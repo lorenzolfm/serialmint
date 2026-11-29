@@ -150,9 +150,23 @@ async fn get_info(
         }],
         "disabled": false,
     });
+    let nut05 = serde_json::json!({
+        "methods": [{
+            "method": "bolt11",
+            "unit": "sat",
+            "min_amount": features::melt::AMOUNT_MIN,
+            "max_amount": features::melt::AMOUNT_MAX,
+            "options": {
+                "amountless": false,
+            },
+        }],
+        "disabled": false,
+    });
     let nuts = std::collections::BTreeMap::from([
         ("4", nut04),
+        ("5", nut05),
         ("7", supported.clone()),
+        ("8", supported.clone()),
         ("9", supported.clone()),
         ("12", supported),
     ]);

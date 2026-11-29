@@ -281,5 +281,10 @@ async fn post_mint(
                 crate::rest::cashu::CashuProtocolError::OutputsAlreadySigned,
             ))
         },
+        features::mint::MintOutcome::OutputsPending => {
+            Err(crate::rest::cashu::CashuRefusal::protocol(
+                crate::rest::cashu::CashuProtocolError::OutputsPending,
+            ))
+        },
     }
 }

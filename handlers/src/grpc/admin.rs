@@ -73,6 +73,12 @@ pub const NO_ACTIVE_KEYSET: &str = "unit: no active keyset exists to rotate";
 
 pub const DERIVATION_INDEX_EXHAUSTED: &str = "unit: derivation index exhausted";
 
+pub const NOT_AN_OUTBOX_ADDRESS: &str = "address: not a handled outbox address";
+
+pub const NO_DEAD_MESSAGE: &str = "id: no dead message of a handled address has it";
+
+pub const DEAD_MESSAGE_EXPIRED: &str = "id: the dead message is past its expiry";
+
 #[expect(
     clippy::as_conversions,
     clippy::cast_possible_truncation,
@@ -123,6 +129,7 @@ pub struct AdminState<S: features::cron::Schedule> {
     pub trusted_proxies: std::sync::Arc<features::forwarded::TrustedProxies>,
     pub relying_party: std::sync::Arc<webauthn::RelyingParty>,
     pub schedule: std::sync::Arc<S>,
+    pub outbox_addresses: &'static [features::outbox::Address],
 }
 
 impl<S: features::cron::Schedule> Clone for AdminState<S> {
@@ -137,6 +144,7 @@ impl<S: features::cron::Schedule> Clone for AdminState<S> {
             trusted_proxies: std::sync::Arc::clone(&self.trusted_proxies),
             relying_party: std::sync::Arc::clone(&self.relying_party),
             schedule: std::sync::Arc::clone(&self.schedule),
+            outbox_addresses: self.outbox_addresses,
         }
     }
 }
@@ -1554,6 +1562,191 @@ impl<S: features::cron::Schedule + 'static> AdminHandlers<S> for Handlers {
             },
             features::keysets::RotateOutcome::DerivationIndexExhausted => {
                 Err(tonic::Status::resource_exhausted(DERIVATION_INDEX_EXHAUSTED))
+            },
+        }
+    }
+
+    type ListPendingMeltsMode = SignedIn<{ logged_transactions(1) }>;
+
+    async fn list_pending_melts(
+        admin: std::sync::Arc<Admin<S>>,
+        token: features::admin_sessions::Token,
+        request: tonic::Request<crate::grpc::whole::admin::ListPendingMeltsRequest>,
+    ) -> Result<tonic::Response<crate::proto::admin::ListPendingMeltsResponse>, tonic::Status> {
+        let AdminState { database, .. } = &admin.0;
+        let crate::grpc::whole::admin::ListPendingMeltsRequest { after } = request.into_inner();
+        let after = after
+            .map(|cursor| {
+                let id = database::types::PositiveBigint::try_from(cursor.id)
+                    .map_err(|error| invalid("after.id", &error))?;
+                let prost_types::Timestamp { seconds, nanos } = cursor.pending_at;
+                let nanos = u32::try_from(nanos)
+                    .ok()
+                    .filter(|nanos| *nanos < NANOSECONDS_PER_SECOND)
+                    .ok_or_else(|| {
+                        tonic::Status::invalid_argument(
+                            "after.pending_at: nanos is from 0 to 999999999",
+                        )
+                    })?;
+                let nanos = nanos - nanos % NANOSECONDS_PER_MICROSECOND;
+                let pending_at = time::OffsetDateTime::from_unix_timestamp(seconds)
+                    .and_then(|at| at.replace_nanosecond(nanos))
+                    .map_err(|error| invalid("after.pending_at", &error))?;
+                if pending_at < time::OffsetDateTime::UNIX_EPOCH {
+                    return Err(tonic::Status::invalid_argument(
+                        "after.pending_at: must be at or after the Unix epoch",
+                    ));
+                }
+                Ok::<_, tonic::Status>(database::queries::melt_quotes::PendingMeltCursor {
+                    pending_at,
+                    id,
+                })
+            })
+            .transpose()?;
+        let outcome = features::melt::list_pending_melts(database, &token, after)
+            .await
+            .map_err(|error| crate::grpc::database_status(&error))?;
+        let page = match outcome {
+            features::melt::ListPendingMeltsOutcome::Listed(page) => page,
+            features::melt::ListPendingMeltsOutcome::NoSession => return Err(no_session()),
+            features::melt::ListPendingMeltsOutcome::MustChangePassword => {
+                return Err(tonic::Status::permission_denied(MUST_CHANGE));
+            },
+            features::melt::ListPendingMeltsOutcome::Forbidden => {
+                return Err(tonic::Status::permission_denied(FORBIDDEN));
+            },
+        };
+        let melts = page
+            .melts
+            .into_iter()
+            .map(|quote| {
+                let pending_at = quote
+                    .pending_at()
+                    .unwrap_or_else(|| unreachable!("pending page returns only pending melts"));
+                crate::proto::admin::PendingMelt {
+                    id: *quote.id(),
+                    unit: quote.unit().to_string(),
+                    amount: quote.amount(),
+                    fee_reserve: quote.fee_reserve(),
+                    payment_hash: quote.payment_hash().to_hex(),
+                    created_at: Some(timestamp(quote.created_at())),
+                    pending_at: Some(timestamp(pending_at)),
+                    expires_at: Some(timestamp(quote.expires_at())),
+                }
+            })
+            .collect();
+        let next_after = page.next_after.map(|cursor| crate::proto::admin::PendingMeltCursor {
+            pending_at: Some(timestamp(cursor.pending_at)),
+            id: *cursor.id,
+        });
+        Ok(tonic::Response::new(crate::proto::admin::ListPendingMeltsResponse {
+            melts,
+            next_after,
+        }))
+    }
+
+    type ListDeadMessagesMode = SignedIn<{ logged_transactions(1) }>;
+
+    async fn list_dead_messages(
+        admin: std::sync::Arc<Admin<S>>,
+        token: features::admin_sessions::Token,
+        request: tonic::Request<crate::grpc::whole::admin::ListDeadMessagesRequest>,
+    ) -> Result<tonic::Response<crate::proto::admin::ListDeadMessagesResponse>, tonic::Status> {
+        let AdminState { database, outbox_addresses, .. } = &admin.0;
+        let crate::grpc::whole::admin::ListDeadMessagesRequest { address, after } =
+            request.into_inner();
+        let address = match address {
+            Some(raw) => {
+                let matched = outbox_addresses.iter().copied().find(|known| known.get() == raw);
+                Some(
+                    matched
+                        .ok_or_else(|| tonic::Status::invalid_argument(NOT_AN_OUTBOX_ADDRESS))?,
+                )
+            },
+            None => None,
+        };
+        let after = after
+            .map(|id| {
+                database::types::PositiveBigint::try_from(id)
+                    .map(database::queries::outbox::MessageId::new)
+                    .map_err(|error| invalid("after", &error))
+            })
+            .transpose()?;
+        let outcome = features::admin_outbox::list_dead_messages(database, &token, address, after)
+            .await
+            .map_err(|error| crate::grpc::database_status(&error))?;
+        let page = match outcome {
+            features::admin_outbox::ListDeadMessagesOutcome::Listed(page) => page,
+            features::admin_outbox::ListDeadMessagesOutcome::NoSession => return Err(no_session()),
+            features::admin_outbox::ListDeadMessagesOutcome::MustChangePassword => {
+                return Err(tonic::Status::permission_denied(MUST_CHANGE));
+            },
+            features::admin_outbox::ListDeadMessagesOutcome::Forbidden => {
+                return Err(tonic::Status::permission_denied(FORBIDDEN));
+            },
+        };
+        let messages = page
+            .messages
+            .into_iter()
+            .map(|dead| {
+                let expires_at = match dead.expiry {
+                    database::queries::outbox::Expiry::Lasting => None,
+                    database::queries::outbox::Expiry::Expiring(expires_at) => {
+                        Some(timestamp(expires_at))
+                    },
+                };
+                crate::proto::admin::DeadMessage {
+                    id: *dead.id,
+                    address: dead.address,
+                    created_at: Some(timestamp(dead.created_at)),
+                    dead_at: Some(timestamp(dead.dead_at)),
+                    attempts: u32::from(dead.attempts),
+                    revivals: dead.revivals,
+                    last_error: (*dead.last_error).to_owned(),
+                    expires_at,
+                }
+            })
+            .collect();
+        let next_after = page.next_after.map(|id| *id);
+        Ok(tonic::Response::new(crate::proto::admin::ListDeadMessagesResponse {
+            messages,
+            next_after,
+        }))
+    }
+
+    type ReviveMessageMode = SignedIn<{ logged_transactions(1) }>;
+
+    async fn revive_message(
+        admin: std::sync::Arc<Admin<S>>,
+        token: features::admin_sessions::Token,
+        request: tonic::Request<crate::grpc::whole::admin::ReviveMessageRequest>,
+    ) -> Result<tonic::Response<crate::proto::admin::ReviveMessageResponse>, tonic::Status> {
+        let AdminState { database, outbox_addresses, .. } = &admin.0;
+        let outbox_addresses = *outbox_addresses;
+        let crate::grpc::whole::admin::ReviveMessageRequest { id } = request.into_inner();
+        let id = database::types::PositiveBigint::try_from(id)
+            .map(database::queries::outbox::MessageId::new)
+            .map_err(|error| invalid("id", &error))?;
+        let outcome =
+            features::admin_outbox::revive_message(database, &token, id, outbox_addresses)
+                .await
+                .map_err(|error| crate::grpc::database_status(&error))?;
+        match outcome {
+            features::admin_outbox::ReviveMessageOutcome::Revived => {
+                Ok(tonic::Response::new(crate::proto::admin::ReviveMessageResponse {}))
+            },
+            features::admin_outbox::ReviveMessageOutcome::PastItsExpiry { .. } => {
+                Err(tonic::Status::failed_precondition(DEAD_MESSAGE_EXPIRED))
+            },
+            features::admin_outbox::ReviveMessageOutcome::NoneDead => {
+                Err(tonic::Status::not_found(NO_DEAD_MESSAGE))
+            },
+            features::admin_outbox::ReviveMessageOutcome::NoSession => Err(no_session()),
+            features::admin_outbox::ReviveMessageOutcome::MustChangePassword => {
+                Err(tonic::Status::permission_denied(MUST_CHANGE))
+            },
+            features::admin_outbox::ReviveMessageOutcome::Forbidden => {
+                Err(tonic::Status::permission_denied(FORBIDDEN))
             },
         }
     }

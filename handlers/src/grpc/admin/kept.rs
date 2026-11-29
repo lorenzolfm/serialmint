@@ -217,6 +217,27 @@ impl Kept for crate::proto::admin::RotateKeysetRequest {
     }
 }
 
+impl Kept for crate::proto::admin::ListPendingMeltsRequest {
+    fn kept(&self) -> Self {
+        let Self { after } = self;
+        Self { after: *after }
+    }
+}
+
+impl Kept for crate::proto::admin::ListDeadMessagesRequest {
+    fn kept(&self) -> Self {
+        let Self { address, after } = self;
+        Self { address: address.clone(), after: *after }
+    }
+}
+
+impl Kept for crate::proto::admin::ReviveMessageRequest {
+    fn kept(&self) -> Self {
+        let Self { id } = self;
+        Self { id: *id }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use crate::grpc::admin::kept::Kept as _;
@@ -725,5 +746,28 @@ mod tests {
             assert!(kept == expected, "the kept request is the one expected");
             holds_no_secret("RotateKeyset", &kept.encode_to_vec());
         }
+    }
+
+    #[test]
+    fn melt_and_outbox_admin_requests_keep_their_fields_and_hold_no_secret() {
+        let pending_request = crate::proto::admin::ListPendingMeltsRequest {
+            after: Some(crate::proto::admin::PendingMeltCursor {
+                pending_at: Some(prost_types::Timestamp { seconds: 1_900_000_000, nanos: 0 }),
+                id: 7,
+            }),
+        };
+        assert!(pending_request.kept() == pending_request);
+        holds_no_secret("ListPendingMelts", &pending_request.kept().encode_to_vec());
+
+        let dead_request = crate::proto::admin::ListDeadMessagesRequest {
+            address: Some("melt-pay-requested".to_owned()),
+            after: Some(12),
+        };
+        assert!(dead_request.kept() == dead_request);
+        holds_no_secret("ListDeadMessages", &dead_request.kept().encode_to_vec());
+
+        let revive_request = crate::proto::admin::ReviveMessageRequest { id: 12 };
+        assert!(revive_request.kept() == revive_request);
+        holds_no_secret("ReviveMessage", &revive_request.kept().encode_to_vec());
     }
 }
