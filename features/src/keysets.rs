@@ -168,6 +168,18 @@ impl MintKeys {
         Ok((keyset_id, DerivedKeyset { public_keys, secret_keys }))
     }
 
+    #[must_use]
+    pub fn cached_keyset(
+        &self,
+        keyset_id: cashu::KeysetId,
+    ) -> Option<std::sync::Arc<DerivedKeyset>> {
+        self.cache
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&keyset_id)
+            .map(std::sync::Arc::clone)
+    }
+
     pub fn keyset_for(
         &self,
         keyset: &database::queries::keysets::Keyset,

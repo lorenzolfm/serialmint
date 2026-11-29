@@ -15,6 +15,7 @@ pub mod keysets;
 pub mod outbox;
 pub mod ping;
 pub mod samples;
+pub mod swap;
 pub mod watch;
 
 #[cfg(doctest)]
