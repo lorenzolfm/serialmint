@@ -18,6 +18,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     tonic_prost_build::configure()
         .build_server(true)
         .build_client(true)
-        .compile_protos(&["lnd_proto/lnrpc.proto"], &[LND_PROTO_ROOT])?;
+        .skip_debug([".lnrpc.Payment"])
+        .compile_protos(
+            &["lnd_proto/lnrpc.proto", "lnd_proto/routerrpc.proto"],
+            &[LND_PROTO_ROOT],
+        )?;
     Ok(())
 }
