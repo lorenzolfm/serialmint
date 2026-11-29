@@ -11,6 +11,7 @@ pub mod admins;
 pub mod cron;
 pub mod crons;
 pub mod forwarded;
+pub mod keysets;
 pub mod outbox;
 pub mod ping;
 pub mod samples;
