@@ -19,6 +19,7 @@ pub(crate) struct Served {
     pub(crate) grpc_url: String,
     pub(crate) admin_url: String,
     pub(crate) lightning: std::sync::Arc<cashu_mint::lightning::FakeLightning>,
+    mint_keys: std::sync::Arc<features::keysets::MintKeys>,
     database: database_runtime::Database,
     router: axum::Router,
     _drain: stop::Drain,
@@ -85,6 +86,7 @@ impl Served {
         let mut watches = cashu_mint::watch::Builder::bounded(STREAMS_MAX, IDLE_MAX);
         let sample_watch = watches.hub();
         let mint_quote_watch = watches.hub();
+        let melt_quote_watch = watches.hub();
         let watches = watches.build();
         let indexes = std::sync::Arc::new(blind_index::testing::indexes());
         let mint_keys =
@@ -109,15 +111,17 @@ impl Served {
             trusted_proxies: std::sync::Arc::new(trusted_proxies),
             relying_party: std::sync::Arc::new(crate::testing::relying_party()),
             schedule,
+            outbox_addresses: cashu_mint::messages::ADDRESSES,
         };
         let state = handlers::state::AppState {
             database: pool,
             cipher,
             indexes,
-            mint_keys,
+            mint_keys: std::sync::Arc::clone(&mint_keys),
             mint_version: env!("CARGO_PKG_VERSION"),
             sample_watch,
             mint_quote_watch,
+            melt_quote_watch,
         };
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
@@ -137,6 +141,7 @@ impl Served {
             let outbox_context = cashu_mint::outbox::Context {
                 database: database.clone(),
                 lightning: lightning_client,
+                mint_keys: std::sync::Arc::clone(&mint_keys),
             };
             tasks.spawn("outbox", |stop| {
                 cashu_mint::outbox::run(outbox, outbox_context, sessions, stop)
@@ -164,6 +169,7 @@ impl Served {
             grpc_url,
             admin_url,
             lightning,
+            mint_keys,
             database,
             router,
             _drain: drain,
@@ -180,10 +186,50 @@ impl Served {
         let context = cashu_mint::cron::Context {
             database: self.database.clone(),
             lightning: lightning_client,
+            mint_keys: std::sync::Arc::clone(&self.mint_keys),
         };
         database::within(
             database::Budget::of(2),
             cashu_mint::crons::settle_mint_invoices_once(&context),
+        )
+        .await
+    }
+
+    pub(crate) async fn settle_pending_melts(
+        &self,
+        minimum_age: std::time::Duration,
+    ) -> Result<cashu_mint::crons::PendingMeltsChecked, cashu_mint::cron::Error> {
+        let cloned_lightning = std::sync::Arc::clone(&self.lightning);
+        let lightning_client: std::sync::Arc<dyn cashu_mint::lightning::Lightning> =
+            cloned_lightning;
+        let context = cashu_mint::cron::Context {
+            database: self.database.clone(),
+            lightning: lightning_client,
+            mint_keys: std::sync::Arc::clone(&self.mint_keys),
+        };
+        let (stop, _guard) = stop::new();
+        database::within(
+            database::Budget::of(1 + features::melt::PENDING_SETTLE_BATCH_MAX.get()),
+            cashu_mint::crons::settle_pending_melts_once(&context, &stop, minimum_age),
+        )
+        .await
+    }
+
+    pub(crate) async fn expire_quotes(
+        &self,
+    ) -> Result<cashu_mint::crons::ExpiredQuotesDeleted, cashu_mint::cron::Error> {
+        let cloned_lightning = std::sync::Arc::clone(&self.lightning);
+        let lightning_client: std::sync::Arc<dyn cashu_mint::lightning::Lightning> =
+            cloned_lightning;
+        let context = cashu_mint::cron::Context {
+            database: self.database.clone(),
+            lightning: lightning_client,
+            mint_keys: std::sync::Arc::clone(&self.mint_keys),
+        };
+        let (stop, _guard) = stop::new();
+        database::within(
+            database::Budget::of(cashu_mint::crons::EXPIRE_QUOTES_BATCHES_MAX.get() * 2),
+            cashu_mint::crons::expire_quotes_once(&context, &stop),
         )
         .await
     }

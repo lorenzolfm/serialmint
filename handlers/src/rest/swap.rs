@@ -13,18 +13,6 @@ pub(crate) fn routes() -> crate::rest::budgeted::BudgetedRouter<crate::state::Ap
 }
 
 #[derive(serde::Deserialize)]
-struct ProofBody {
-    amount: u64,
-    #[serde(rename = "id")]
-    keyset_id: String,
-    secret: String,
-    #[serde(rename = "C")]
-    signature: String,
-    #[serde(default)]
-    witness: Option<String>,
-}
-
-#[derive(serde::Deserialize)]
 struct RestoreOutputBody {
     #[serde(rename = "B_")]
     blinded_message: String,
@@ -32,7 +20,7 @@ struct RestoreOutputBody {
 
 #[derive(serde::Deserialize)]
 struct PostSwapBody {
-    inputs: Vec<ProofBody>,
+    inputs: Vec<crate::rest::cashu::ProofBody>,
     outputs: Vec<crate::rest::cashu::BlindedMessageBody>,
 }
 
@@ -69,38 +57,6 @@ struct PostRestoreBody {
 struct PostRestoreResponse {
     outputs: Vec<crate::rest::cashu::BlindedMessageBody>,
     signatures: Vec<crate::rest::cashu::BlindSignatureBody>,
-}
-
-fn parse_proof(
-    body: ProofBody,
-) -> Result<features::swap::ProofInput, crate::rest::cashu::CashuRefusal> {
-    let Ok(keyset_id) = cashu::KeysetId::from_hex(&body.keyset_id) else {
-        return Err(crate::rest::cashu::CashuRefusal::protocol(
-            crate::rest::cashu::CashuProtocolError::UnknownKeyset,
-        ));
-    };
-    let Ok(secret) = database::queries::proofs::ProofSecret::try_from(body.secret) else {
-        return Err(crate::rest::cashu::CashuRefusal::protocol(
-            crate::rest::cashu::CashuProtocolError::ProofVerificationFailed,
-        ));
-    };
-    let Ok(signature) = cashu::Point::from_hex(&body.signature) else {
-        return Err(crate::rest::cashu::CashuRefusal::protocol(
-            crate::rest::cashu::CashuProtocolError::ProofVerificationFailed,
-        ));
-    };
-    let witness = match body.witness.filter(|text| !text.is_empty()) {
-        Some(text) => match database::queries::proofs::ProofWitness::try_from(text) {
-            Ok(witness) => Some(witness),
-            Err(_) => {
-                return Err(crate::rest::cashu::CashuRefusal::protocol(
-                    crate::rest::cashu::CashuProtocolError::ProofVerificationFailed,
-                ));
-            },
-        },
-        None => None,
-    };
-    Ok(features::swap::ProofInput { amount: body.amount, keyset_id, secret, signature, witness })
 }
 
 fn swap_error_refusal(error: &features::swap::SwapError) -> crate::rest::cashu::CashuRefusal {
@@ -142,7 +98,7 @@ async fn post_swap(
         ));
     }
     let inputs: Vec<features::swap::ProofInput> =
-        inputs.into_iter().map(parse_proof).collect::<Result<_, _>>()?;
+        inputs.into_iter().map(crate::rest::cashu::parse_proof).collect::<Result<_, _>>()?;
     let outputs: Vec<features::swap::BlindedMessageInput> =
         outputs.iter().map(crate::rest::cashu::parse_blinded_message).collect::<Result<_, _>>()?;
 
@@ -221,6 +177,11 @@ async fn post_swap(
         features::swap::SwapOutcome::AlreadySigned => {
             Err(crate::rest::cashu::CashuRefusal::protocol(
                 crate::rest::cashu::CashuProtocolError::OutputsAlreadySigned,
+            ))
+        },
+        features::swap::SwapOutcome::OutputsPending => {
+            Err(crate::rest::cashu::CashuRefusal::protocol(
+                crate::rest::cashu::CashuProtocolError::OutputsPending,
             ))
         },
     }

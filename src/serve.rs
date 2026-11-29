@@ -212,6 +212,8 @@ mod grpc_samples_tests;
 #[cfg(test)]
 mod rest_keysets_tests;
 #[cfg(test)]
+mod rest_melt_tests;
+#[cfg(test)]
 mod rest_mint_tests;
 #[cfg(test)]
 mod rest_samples_tests;
