@@ -4,7 +4,7 @@ mod vectors {
 
     fn decode_hex(text: &str) -> Vec<u8> {
         let (pairs, remainder) = text.as_bytes().as_chunks::<2>();
-        assert_eq!(remainder, []);
+        assert_eq!(remainder, [0_u8; 0]);
         let mut output = Vec::with_capacity(pairs.len());
         for &[high_byte, low_byte] in pairs {
             let high = nibble(high_byte);
