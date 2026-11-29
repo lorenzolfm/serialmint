@@ -1,3 +1,5 @@
+use sha2::Digest as _;
+
 const _: () = assert!(
     crate::keysets::MAX_ARRAY_LENGTH == 100
         && database::queries::proofs::BATCH_MAX.get() == 100
@@ -77,12 +79,14 @@ enum SwapInternalError {
     Dleq(cashu::DleqError),
 }
 
+#[derive(Clone)]
 struct PreparedInput {
     input: ProofInput,
     hashed_secret: cashu::Point,
     verified_before_transaction: bool,
 }
 
+#[derive(Clone)]
 struct PreparedOutput {
     output: BlindedMessageInput,
     precomputed: Option<(cashu::Point, cashu::DleqProof)>,
@@ -170,14 +174,47 @@ pub async fn swap(
         prepared_outputs.push(PreparedOutput { output, precomputed });
     }
 
+    let p2pk_inputs: Vec<cashu::P2pkProofInput<'_>> = prepared_inputs
+        .iter()
+        .map(|prepared| cashu::P2pkProofInput {
+            secret: prepared.input.secret.as_str(),
+            signature: prepared.input.signature,
+            witness: prepared
+                .input
+                .witness
+                .as_ref()
+                .map(database::queries::proofs::ProofWitness::as_str),
+        })
+        .collect();
+    let p2pk_outputs: Vec<cashu::P2pkOutputInput> = prepared_outputs
+        .iter()
+        .map(|prepared| cashu::P2pkOutputInput {
+            amount: prepared.output.amount,
+            blinded_message: prepared.output.blinded_message,
+        })
+        .collect();
+    if cashu::verify_p2pk_inputs(
+        &p2pk_inputs,
+        cashu::P2pkOperation::Swap { outputs: &p2pk_outputs },
+        database.now().get().unix_timestamp(),
+    )
+    .is_err()
+    {
+        return Ok(SwapOutcome::ProofVerificationFailed);
+    }
+
+    let request_digest = swap_request_digest(&prepared_inputs, &prepared_outputs);
     let owned_mint_keys = std::sync::Arc::clone(mint_keys);
+    let inputs_for_write = prepared_inputs.clone();
+    let outputs_for_write = prepared_outputs.clone();
     let written = database
         .write(async move |connection| {
             execute_swap(
                 connection,
                 &owned_mint_keys,
-                &prepared_inputs,
-                &prepared_outputs,
+                request_digest,
+                &inputs_for_write,
+                &outputs_for_write,
                 input_sum,
                 output_sum,
             )
@@ -195,27 +232,79 @@ pub async fn swap(
         },
         Err(error) => match error.unique_violation_constraint() {
             Some(database::queries::proofs::PRIMARY_KEY_CONSTRAINT) => {
-                classify_proof_conflict(database, hashed_secrets).await
+                classify_swap_conflict(
+                    database,
+                    request_digest,
+                    &prepared_inputs,
+                    &prepared_outputs,
+                    hashed_secrets,
+                    false,
+                )
+                .await
             },
             Some(database::queries::blind_signatures::PRIMARY_KEY_CONSTRAINT) => {
-                Ok(SwapOutcome::AlreadySigned)
+                classify_swap_conflict(
+                    database,
+                    request_digest,
+                    &prepared_inputs,
+                    &prepared_outputs,
+                    hashed_secrets,
+                    true,
+                )
+                .await
             },
             _ => Err(SwapError::Database(error)),
         },
     }
 }
 
-async fn classify_proof_conflict(
+async fn classify_swap_conflict(
     database: &database::Pool,
+    request_digest: database::queries::RequestDigest,
+    inputs: &[PreparedInput],
+    outputs: &[PreparedOutput],
     hashed_secrets: Vec<cashu::Point>,
+    signature_conflict: bool,
 ) -> Result<SwapOutcome, SwapError> {
-    let existing = database
+    let blinded_messages: Vec<cashu::Point> =
+        outputs.iter().map(|prepared| prepared.output.blinded_message).collect();
+    let (keysets_list, existing_proofs, existing_signatures) = database
         .read(async move |connection| {
-            database::queries::proofs::find_by_hashed_secrets(connection, &hashed_secrets).await
+            let keysets_list = database::queries::keysets::list(connection).await?;
+            let existing_proofs =
+                database::queries::proofs::find_by_hashed_secrets(connection, &hashed_secrets)
+                    .await?;
+            let existing_signatures =
+                database::queries::blind_signatures::find_by_blinded_messages(
+                    connection,
+                    &blinded_messages,
+                )
+                .await?;
+            Ok((keysets_list, existing_proofs, existing_signatures))
         })
         .await
         .map_err(SwapError::Database)?;
-    if existing
+
+    let keysets: std::collections::HashMap<cashu::KeysetId, database::queries::keysets::Keyset> =
+        keysets_list.into_iter().map(|keyset| (keyset.keyset_id(), keyset)).collect();
+    let input_keysets: Option<Vec<database::queries::keysets::Keyset>> =
+        inputs.iter().map(|prepared| keysets.get(&prepared.input.keyset_id).copied()).collect();
+    if let Some(input_keysets) = input_keysets
+        && let Some(replayed) = match_swap_replay(
+            request_digest,
+            inputs,
+            &input_keysets,
+            outputs,
+            &existing_proofs,
+            &existing_signatures,
+        )
+    {
+        return Ok(SwapOutcome::Swapped(replayed));
+    }
+    if signature_conflict {
+        return Ok(SwapOutcome::AlreadySigned);
+    }
+    if existing_proofs
         .iter()
         .any(|proof| matches!(proof.state(), database::queries::proofs::ProofState::Spent { .. }))
     {
@@ -227,6 +316,7 @@ async fn classify_proof_conflict(
 async fn execute_swap(
     connection: &mut database::WriteConnection<'_>,
     mint_keys: &crate::keysets::MintKeys,
+    request_digest: database::queries::RequestDigest,
     inputs: &[PreparedInput],
     outputs: &[PreparedOutput],
     input_sum: u64,
@@ -256,12 +346,13 @@ async fn execute_swap(
 
     let mut output_unit: Option<database::queries::keysets::MintUnit> = None;
     let mut output_keysets = Vec::with_capacity(outputs.len());
+    let mut any_inactive_output_keyset = false;
     for prepared in outputs {
         let Some(keyset) = keysets.get(&prepared.output.keyset_id).copied() else {
             return Ok(std::ops::ControlFlow::Continue(SwapOutcome::UnknownKeyset));
         };
         if !keyset.is_active() {
-            return Ok(std::ops::ControlFlow::Continue(SwapOutcome::InactiveKeyset));
+            any_inactive_output_keyset = true;
         }
         if let Some(unit) = output_unit {
             if unit != keyset.unit() {
@@ -339,16 +430,6 @@ async fn execute_swap(
 
     let existing_proofs =
         database::queries::proofs::find_by_hashed_secrets(connection, &hashed_secrets).await?;
-    if existing_proofs
-        .iter()
-        .any(|proof| matches!(proof.state(), database::queries::proofs::ProofState::Spent { .. }))
-    {
-        return Ok(std::ops::ControlFlow::Continue(SwapOutcome::AlreadySpent));
-    }
-    if !existing_proofs.is_empty() {
-        return Ok(std::ops::ControlFlow::Continue(SwapOutcome::Pending));
-    }
-
     let blinded_messages: Vec<cashu::Point> =
         outputs.iter().map(|prepared| prepared.output.blinded_message).collect();
     let existing_signatures = database::queries::blind_signatures::find_by_blinded_messages(
@@ -356,6 +437,31 @@ async fn execute_swap(
         &blinded_messages,
     )
     .await?;
+
+    if !existing_proofs.is_empty()
+        && let Some(replayed) = match_swap_replay(
+            request_digest,
+            inputs,
+            &input_keysets,
+            outputs,
+            &existing_proofs,
+            &existing_signatures,
+        )
+    {
+        return Ok(std::ops::ControlFlow::Continue(SwapOutcome::Swapped(replayed)));
+    }
+    if any_inactive_output_keyset {
+        return Ok(std::ops::ControlFlow::Continue(SwapOutcome::InactiveKeyset));
+    }
+    if !existing_proofs.is_empty() {
+        if existing_proofs.iter().any(|proof| {
+            matches!(proof.state(), database::queries::proofs::ProofState::Spent { .. })
+        }) {
+            return Ok(std::ops::ControlFlow::Continue(SwapOutcome::AlreadySpent));
+        }
+        return Ok(std::ops::ControlFlow::Continue(SwapOutcome::Pending));
+    }
+
     if !existing_signatures.is_empty() {
         return Ok(std::ops::ControlFlow::Continue(SwapOutcome::AlreadySigned));
     }
@@ -412,16 +518,117 @@ async fn execute_swap(
     new_signatures
         .sort_unstable_by_key(|signature| signature.blinded_message.to_compressed_bytes());
 
-    database::queries::proofs::insert_spent(connection, &new_proofs).await?;
+    database::queries::proofs::insert_spent(connection, &new_proofs, Some(request_digest)).await?;
+    database::queries::proofs::bump_state_versions(connection, &hashed_secrets).await?;
     database::queries::blind_signatures::insert_batch(
         connection,
         &new_signatures,
         database::queries::blind_signatures::SignatureQuote::Swap,
+        Some(request_digest),
     )
     .await?;
+    for hashed_secret in &hashed_secrets {
+        crate::watch::changed::<ProofStateWatch>(connection, hashed_secret).await?;
+    }
 
     assert_eq!(issued.len(), outputs.len());
     Ok(std::ops::ControlFlow::Continue(SwapOutcome::Swapped(issued)))
+}
+
+fn swap_request_digest(
+    inputs: &[PreparedInput],
+    outputs: &[PreparedOutput],
+) -> database::queries::RequestDigest {
+    let mut hasher = sha2::Sha256::new();
+    hasher.update(b"cashu-mint:nut19:swap:v1");
+    let input_count =
+        u32::try_from(inputs.len()).unwrap_or_else(|_| unreachable!("inputs length fits in u32"));
+    hasher.update(input_count.to_be_bytes());
+    for prepared in inputs {
+        let keyset_bytes = prepared.input.keyset_id.as_bytes();
+        let keyset_length = u32::try_from(keyset_bytes.len())
+            .unwrap_or_else(|_| unreachable!("keyset id length fits in u32"));
+        hasher.update(keyset_length.to_be_bytes());
+        hasher.update(keyset_bytes);
+        hasher.update(prepared.input.amount.to_be_bytes());
+        hasher.update(prepared.hashed_secret.to_compressed_bytes());
+        hasher.update(prepared.input.signature.to_compressed_bytes());
+    }
+    let output_count =
+        u32::try_from(outputs.len()).unwrap_or_else(|_| unreachable!("outputs length fits in u32"));
+    hasher.update(output_count.to_be_bytes());
+    for prepared in outputs {
+        let keyset_bytes = prepared.output.keyset_id.as_bytes();
+        let keyset_length = u32::try_from(keyset_bytes.len())
+            .unwrap_or_else(|_| unreachable!("keyset id length fits in u32"));
+        hasher.update(keyset_length.to_be_bytes());
+        hasher.update(keyset_bytes);
+        hasher.update(prepared.output.amount.to_be_bytes());
+        hasher.update(prepared.output.blinded_message.to_compressed_bytes());
+    }
+    database::queries::RequestDigest::new(hasher.finalize().into())
+}
+
+fn match_swap_replay(
+    request_digest: database::queries::RequestDigest,
+    inputs: &[PreparedInput],
+    input_keysets: &[database::queries::keysets::Keyset],
+    outputs: &[PreparedOutput],
+    existing_proofs: &[database::queries::proofs::StoredProof],
+    existing_signatures: &[database::queries::blind_signatures::StoredBlindSignature],
+) -> Option<Vec<IssuedSignature>> {
+    if existing_proofs.len() != inputs.len() || existing_signatures.len() != outputs.len() {
+        return None;
+    }
+    let proofs_by_secret: std::collections::HashMap<
+        [u8; cashu::POINT_COMPRESSED_BYTES],
+        &database::queries::proofs::StoredProof,
+    > = existing_proofs
+        .iter()
+        .map(|proof| (proof.hashed_secret().to_compressed_bytes(), proof))
+        .collect();
+    for (prepared, keyset) in inputs.iter().zip(input_keysets) {
+        let stored = proofs_by_secret.get(&prepared.hashed_secret.to_compressed_bytes())?;
+        let database::queries::proofs::ProofState::Spent { .. } = stored.state() else {
+            return None;
+        };
+        if stored.melt_quote_id().is_some()
+            || stored.request_digest() != Some(request_digest)
+            || stored.keyset_row_id() != keyset.id()
+            || stored.amount() != prepared.input.amount
+            || stored.signature() != prepared.input.signature
+        {
+            return None;
+        }
+    }
+
+    let signatures_by_blinded: std::collections::HashMap<
+        [u8; cashu::POINT_COMPRESSED_BYTES],
+        &database::queries::blind_signatures::StoredBlindSignature,
+    > = existing_signatures
+        .iter()
+        .map(|signature| (signature.blinded_message().to_compressed_bytes(), signature))
+        .collect();
+    let mut replayed = Vec::with_capacity(outputs.len());
+    for prepared in outputs {
+        let stored =
+            signatures_by_blinded.get(&prepared.output.blinded_message.to_compressed_bytes())?;
+        if stored.mint_quote_id().is_some()
+            || stored.melt_quote_id().is_some()
+            || stored.request_digest() != Some(request_digest)
+            || stored.keyset_id() != prepared.output.keyset_id
+            || stored.amount() != prepared.output.amount
+        {
+            return None;
+        }
+        replayed.push(IssuedSignature {
+            amount: stored.amount(),
+            keyset_id: stored.keyset_id(),
+            blinded_signature: stored.blinded_signature(),
+            dleq: stored.dleq(),
+        });
+    }
+    Some(replayed)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -447,6 +654,74 @@ pub struct CheckedProofState {
     pub hashed_secret: cashu::Point,
     pub state: TokenState,
     pub witness: Option<String>,
+}
+
+pub struct ProofStateWatch;
+
+impl crate::watch::Watch for ProofStateWatch {
+    const TOPIC: crate::watch::Topic = crate::watch::Topic::new("proof-state");
+
+    type Key = cashu::Point;
+
+    type Value = CheckedProofState;
+
+    fn key(text: &str) -> Option<Self::Key> {
+        cashu::Point::from_hex(text).ok()
+    }
+
+    fn format_key(key: &Self::Key) -> String {
+        key.to_hex()
+    }
+
+    async fn read(
+        connection: &mut database::ReadConnection<'_>,
+        keys: &[Self::Key],
+    ) -> Result<crate::watch::Values<Self>, database::Error> {
+        assert!(keys.len() <= crate::watch::READ_KEYS_MAX, "{} proof keys", keys.len());
+        let found = database::queries::proofs::find_by_hashed_secrets(connection, keys).await?;
+        let versions = database::queries::proofs::find_state_versions(connection, keys).await?;
+        let by_point: std::collections::HashMap<
+            cashu::Point,
+            database::queries::proofs::StoredProof,
+        > = found.into_iter().map(|proof| (proof.hashed_secret(), proof)).collect();
+        let version_by_point: std::collections::HashMap<cashu::Point, u64> =
+            versions.into_iter().collect();
+        let mut results = Vec::with_capacity(keys.len());
+        for &hashed_secret in keys {
+            let (fallback_version, state, witness) = match by_point.get(&hashed_secret) {
+                Some(proof) => match proof.state() {
+                    database::queries::proofs::ProofState::Pending => {
+                        (1_u64, TokenState::Pending, None)
+                    },
+                    database::queries::proofs::ProofState::Spent { .. } => {
+                        (2_u64, TokenState::Spent, proof.witness().map(str::to_owned))
+                    },
+                },
+                None => (0_u64, TokenState::Unspent, None),
+            };
+            let version = version_by_point.get(&hashed_secret).copied().unwrap_or(fallback_version);
+            results.push((
+                hashed_secret,
+                crate::watch::Versioned {
+                    version: crate::watch::Version::new(version),
+                    value: CheckedProofState { hashed_secret, state, witness },
+                },
+            ));
+        }
+        Ok(results)
+    }
+
+    fn is_last(value: &Self::Value) -> bool {
+        value.state == TokenState::Spent
+    }
+}
+
+pub async fn watch_proof_state(
+    database: &database::Pool,
+    hub: &crate::watch::Hub<ProofStateWatch>,
+    hashed_secret: cashu::Point,
+) -> Result<crate::watch::Opened<ProofStateWatch>, database::Error> {
+    hub.open(database, hashed_secret).await
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
