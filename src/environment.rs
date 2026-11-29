@@ -22,6 +22,9 @@ pub(crate) struct Settings {
     pub(crate) cipher: seal::Cipher,
     pub(crate) indexes: blind_index::Indexes,
     pub(crate) mint_keys: features::keysets::MintKeys,
+    pub(crate) lnd_endpoint: cashu_mint::lightning::LndEndpoint,
+    pub(crate) lnd_tls_certificate: cashu_mint::lightning::LndTlsCertificate,
+    pub(crate) lnd_macaroon: Secret<cashu_mint::lightning::LndMacaroon>,
     pub(crate) drain_window: crate::shutdown::DrainWindow,
     pub(crate) migrate_wait: crate::migrate::MigrateWait,
     pub(crate) telemetry: telemetry::Settings,
@@ -60,6 +63,9 @@ impl Settings {
             indexes: blind_index::Indexes::new(sources.key("BLIND_INDEX_KEY")?.expose()),
             mint_keys: features::keysets::MintKeys::new(sources.key("MINT_SEED")?.into_exposed())
                 .map_err(|error| format!("MINT_SEED: {error}"))?,
+            lnd_endpoint: sources.parse("LND_ENDPOINT")?,
+            lnd_tls_certificate: sources.parse("LND_TLS_CERT")?,
+            lnd_macaroon: sources.key("LND_MACAROON")?,
             drain_window: sources.parse("DRAIN_SECONDS")?,
             migrate_wait: sources.parse("MIGRATE_WAIT_SECONDS")?,
             telemetry: telemetry::Settings {
@@ -145,6 +151,8 @@ impl Public for telemetry::LogsExporter {}
 impl Public for crate::shutdown::DrainWindow {}
 impl Public for crate::migrate::MigrateWait {}
 impl Public for handlers::grpc::admin::floor::ErrorFloor {}
+impl Public for cashu_mint::lightning::LndEndpoint {}
+impl Public for cashu_mint::lightning::LndTlsCertificate {}
 
 pub(crate) struct Secret<T>(T);
 
@@ -163,6 +171,9 @@ const _: fn(&Settings, &Entry) = |settings, entry| {
         cipher,
         indexes,
         mint_keys,
+        lnd_endpoint: _,
+        lnd_tls_certificate: _,
+        lnd_macaroon,
         drain_window: _,
         migrate_wait: _,
         telemetry:
@@ -181,6 +192,7 @@ const _: fn(&Settings, &Entry) = |settings, entry| {
     wipes(cipher);
     wipes(indexes);
     wipes(mint_keys);
+    wipes(lnd_macaroon);
     wipes(value);
 };
 
@@ -840,6 +852,7 @@ D=postgres://host/db?options=-c%20x=y
             "CIPHER_KEY_ADMIN_LOG",
             "BLIND_INDEX_KEY",
             "MINT_SEED",
+            "LND_MACAROON",
         ] {
             let value = tracked[key].as_str();
 

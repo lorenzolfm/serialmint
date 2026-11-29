@@ -8,6 +8,7 @@ publish = false
 
 [dependencies]
 axum = { workspace = true, features = ["tokio"] }
+base64 = { workspace = true }
 blind_index = { workspace = true }
 cashu = { workspace = true }
 database = { workspace = true }
@@ -33,8 +34,9 @@ tokio = { workspace = true, features = [
   "time",
 ] }
 tokio-util = { workspace = true, features = ["rt"] }
-tonic = { workspace = true, features = ["server"] }
+tonic = { workspace = true, features = ["channel", "server", "tls-ring"] }
 tonic-health = { workspace = true }
+tonic-prost = { workspace = true }
 tonic-reflection = { workspace = true }
 tower = { workspace = true }
 tracing = { workspace = true }

@@ -60,4 +60,56 @@ pub const EXPIRE_CHALLENGES: crate::cron::Cron = crate::cron::Cron::new(
     },
 );
 
-pub static CRONS: &[crate::cron::Cron] = &[PURGE_ARCHIVED, EXPIRE_ENROLMENTS, EXPIRE_CHALLENGES];
+pub const SETTLE_MINT_INVOICES: crate::cron::Cron = crate::cron::Cron::new(
+    "settle-mint-invoices",
+    std::time::Duration::from_secs(2),
+    std::time::Duration::from_secs(10),
+    database::Budget::of(2),
+    |context, stop| {
+        Box::pin(async move {
+            if stop.is_closed() {
+                return Ok(crate::cron::JobEnd::Interrupted);
+            }
+            let outcome = settle_mint_invoices_once(&context).await?;
+            if outcome.credited > 0 {
+                tracing::info!(
+                    credited = outcome.credited,
+                    cursor = ?outcome.cursor,
+                    "settled mint invoices"
+                );
+            } else {
+                tracing::debug!(cursor = ?outcome.cursor, "checked settled mint invoices");
+            }
+            Ok(crate::cron::JobEnd::Finished)
+        })
+    },
+);
+
+pub async fn settle_mint_invoices_once(
+    context: &crate::cron::Context,
+) -> Result<features::mint::PaidOutcome, crate::cron::Error> {
+    let pool = context.database.pool();
+    let cursor = features::mint::read_cursor(&pool).await?;
+    let settled = context.lightning.settled_invoices_after(cursor).await?;
+    let outcome = features::mint::paid(&pool, settled).await?;
+    Ok(outcome)
+}
+
+pub static CRONS: &[crate::cron::Cron] =
+    &[PURGE_ARCHIVED, EXPIRE_ENROLMENTS, EXPIRE_CHALLENGES, SETTLE_MINT_INVOICES];
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn settle_mint_invoices_cron_matches_its_schedule_contract() {
+        assert_eq!(crate::crons::SETTLE_MINT_INVOICES.key().get(), "settle-mint-invoices");
+        assert_eq!(
+            crate::crons::SETTLE_MINT_INVOICES.interval().get(),
+            std::time::Duration::from_secs(2)
+        );
+        assert_eq!(
+            crate::crons::SETTLE_MINT_INVOICES.timeout().get(),
+            std::time::Duration::from_secs(10)
+        );
+    }
+}

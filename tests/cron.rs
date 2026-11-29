@@ -80,7 +80,15 @@ impl Scheduler {
         let mut tasks = stop::Tasks::new();
         let (draining, drain) = stop::Draining::within(&tasks);
         tasks.spawn("crons", |stop| {
-            cashu_mint::cron::run(schedule, cashu_mint::cron::Context { database }, draining, stop)
+            cashu_mint::cron::run(
+                schedule,
+                cashu_mint::cron::Context {
+                    database,
+                    lightning: std::sync::Arc::new(cashu_mint::lightning::FakeLightning::new()),
+                },
+                draining,
+                stop,
+            )
         });
         Self { drain: Some(drain), tasks }
     }
