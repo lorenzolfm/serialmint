@@ -107,6 +107,11 @@ pub struct ProofWitness(crate::types::NonEmptyText);
 
 impl ProofWitness {
     #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    #[must_use]
     pub fn into_string(self) -> String {
         self.0.into_string()
     }
@@ -403,6 +408,7 @@ pub async fn list_for_audit(
     Ok(page.map(AuditRow::into_audit))
 }
 
+#[cfg(feature = "testing")]
 pub async fn any_spent(
     connection: &mut crate::ReadConnection<'_>,
     hashed_secrets: &crate::queries::NonEmptyBatch<cashu::Point, BATCH_MAX_USIZE>,

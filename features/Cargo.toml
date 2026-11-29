@@ -20,6 +20,7 @@ password = { workspace = true }
 seal = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+sha2 = { workspace = true }
 stop = { workspace = true }
 time = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
@@ -39,7 +40,6 @@ diesel = { workspace = true }
 opentelemetry_sdk = { workspace = true, features = ["testing"] }
 proptest = { workspace = true }
 seal = { workspace = true, features = ["testing"] }
-sha2 = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util", "time"] }
 tokio-postgres = { workspace = true }
 totp = { workspace = true, features = ["testing"] }
