@@ -214,4 +214,6 @@ mod rest_keysets_tests;
 #[cfg(test)]
 mod rest_samples_tests;
 #[cfg(test)]
+mod rest_swap_tests;
+#[cfg(test)]
 mod rest_tests;

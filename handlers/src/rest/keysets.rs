@@ -149,11 +149,17 @@ async fn get_keysets(
 async fn get_info(
     axum::extract::State(state): axum::extract::State<crate::state::AppState>,
 ) -> axum::Json<GetInfoResponse> {
+    let supported = serde_json::json!({ "supported": true });
+    let nuts = std::collections::BTreeMap::from([
+        ("7", supported.clone()),
+        ("9", supported.clone()),
+        ("12", supported),
+    ]);
     axum::Json(GetInfoResponse {
         name: features::SERVICE_NAME,
         public_key: state.mint_keys.mint_public_key().to_hex(),
         version: format!("{}/{}", features::SERVICE_NAME, state.mint_version),
         max_array_length: features::keysets::ARRAY_LENGTH_MAX,
-        nuts: std::collections::BTreeMap::new(),
+        nuts,
     })
 }
