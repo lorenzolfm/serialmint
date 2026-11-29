@@ -15,10 +15,10 @@ async fn setup() -> (database::testing::TestDatabase, database_runtime::Database
     (test_database, database)
 }
 
-fn sample_keyset_id(fill: u8) -> cashu::KeysetId {
+fn sample_keyset_id(fill: u8) -> Result<cashu::KeysetId, cashu::KeysetIdError> {
     let mut bytes = [fill; cashu::KEYSET_ID_V2_BYTES];
     bytes[0] = 0x01;
-    cashu::KeysetId::from_bytes(&bytes).unwrap()
+    cashu::KeysetId::from_bytes(&bytes)
 }
 
 #[test]
@@ -36,7 +36,7 @@ fn mint_unit_parses_sat_and_refuses_others() {
 #[tokio::test]
 async fn create_initial_is_idempotent_on_conflict_and_queries_round_trip() {
     let (_test_database, database) = setup().await;
-    let first_id = sample_keyset_id(0xaa);
+    let first_id = sample_keyset_id(0xaa).unwrap();
     let zero_fee = database::types::NonNegativeInteger::try_from(0).unwrap();
 
     let created = database
@@ -63,7 +63,7 @@ async fn create_initial_is_idempotent_on_conflict_and_queries_round_trip() {
         .write(async |connection| {
             database::queries::keysets::create_initial(
                 connection,
-                sample_keyset_id(0xbb),
+                sample_keyset_id(0xbb).unwrap(),
                 database::queries::keysets::MintUnit::Sat,
                 zero_fee,
             )
@@ -96,7 +96,7 @@ async fn create_initial_is_idempotent_on_conflict_and_queries_round_trip() {
 #[tokio::test]
 async fn deactivate_on_an_already_deactivated_keyset_fails_row_count() {
     let (_test_database, database) = setup().await;
-    let first_id = sample_keyset_id(0xaa);
+    let first_id = sample_keyset_id(0xaa).unwrap();
     let zero_fee = database::types::NonNegativeInteger::try_from(0).unwrap();
     let initial = database
         .write(async |connection| {

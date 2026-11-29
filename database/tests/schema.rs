@@ -1636,8 +1636,11 @@ async fn keysets_enforce_one_active_per_unit_and_provenance() {
     {
         let statement = format!("BEGIN; UPDATE keysets SET {column} = NULL; ROLLBACK");
         let ran = client.batch_execute(&statement).await;
-        let refused =
-            ran.as_ref().err().and_then(|error| error.as_db_error()).map(|error| error.code());
+        let refused = ran
+            .as_ref()
+            .err()
+            .and_then(|error| error.as_db_error())
+            .map(tokio_postgres::error::DbError::code);
         if refused != Some(&tokio_postgres::error::SqlState::NOT_NULL_VIOLATION) {
             wrong.push(format!("keysets.{column} NOT NULL: got {ran:?}"));
         }

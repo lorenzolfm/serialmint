@@ -45,15 +45,15 @@ fn with_token<T>(message: T, token: &str) -> tonic::Request<T> {
     request
 }
 
-fn password_proof(password: &str) -> Option<crate::proto::admin::StepUpProof> {
-    Some(crate::proto::admin::StepUpProof {
+fn password_proof(password: &str) -> crate::proto::admin::StepUpProof {
+    crate::proto::admin::StepUpProof {
         by: Some(crate::proto::admin::step_up_proof::By::Password(
             crate::proto::admin::PasswordProof {
                 password: password.to_owned(),
                 second_factor: NO_FACTOR_TO_STEP_UP,
             },
         )),
-    })
+    }
 }
 
 async fn sign_in_and_change_password(
@@ -165,7 +165,7 @@ async fn info_keys_keysets_and_rotate_keyset_follow_nut01_02_06() {
         .rotate_keyset(crate::proto::admin::RotateKeysetRequest {
             unit: "sat".to_owned(),
             input_fee_parts_per_thousand: 100,
-            proof: password_proof(NEW),
+            proof: Some(password_proof(NEW)),
         })
         .await
         .err()
@@ -181,7 +181,7 @@ async fn info_keys_keysets_and_rotate_keyset_follow_nut01_02_06() {
             crate::proto::admin::RotateKeysetRequest {
                 unit: "sat".to_owned(),
                 input_fee_parts_per_thousand: 100,
-                proof: password_proof(NEW),
+                proof: Some(password_proof(NEW)),
             },
             &operator_token,
         ))
@@ -196,7 +196,7 @@ async fn info_keys_keysets_and_rotate_keyset_follow_nut01_02_06() {
                 public_id: operator_id,
                 method: "/cashu_mint.admin.v1.AdminService/RotateKeyset".to_owned(),
                 expiry: Some(crate::proto::admin::grant_permission_request::Expiry::Never(())),
-                proof: password_proof(NEW),
+                proof: Some(password_proof(NEW)),
             },
             &first_token,
         ))
@@ -208,7 +208,7 @@ async fn info_keys_keysets_and_rotate_keyset_follow_nut01_02_06() {
             crate::proto::admin::RotateKeysetRequest {
                 unit: "usd".to_owned(),
                 input_fee_parts_per_thousand: 100,
-                proof: password_proof(NEW),
+                proof: Some(password_proof(NEW)),
             },
             &operator_token,
         ))
@@ -223,7 +223,7 @@ async fn info_keys_keysets_and_rotate_keyset_follow_nut01_02_06() {
                 unit: "sat".to_owned(),
                 input_fee_parts_per_thousand: features::keysets::INPUT_FEE_PARTS_PER_THOUSAND_MAX
                     + 1,
-                proof: password_proof(NEW),
+                proof: Some(password_proof(NEW)),
             },
             &operator_token,
         ))
@@ -251,7 +251,7 @@ async fn info_keys_keysets_and_rotate_keyset_follow_nut01_02_06() {
             crate::proto::admin::RotateKeysetRequest {
                 unit: "sat".to_owned(),
                 input_fee_parts_per_thousand: 100,
-                proof: password_proof(NEW),
+                proof: Some(password_proof(NEW)),
             },
             &operator_token,
         ))

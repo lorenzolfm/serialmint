@@ -8,7 +8,7 @@ pub const KEYSETS_MAX: std::num::NonZeroU16 = std::num::NonZeroU16::new(1000).un
 
 pub const DERIVATION_INDEX_MAX: u32 = 999;
 
-const _: () = assert!(DERIVATION_INDEX_MAX as usize + 1 == KEYSETS_MAX.get() as usize);
+const _: () = assert!(DERIVATION_INDEX_MAX == 999 && KEYSETS_MAX.get() == 1000);
 
 #[derive(
     Debug,
@@ -138,7 +138,7 @@ impl diesel::deserialize::FromSql<crate::schema::sql_types::MintUnit, diesel::pg
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Keyset {
     id: crate::types::KeysetRowId,
-    keyset_id: cashu::KeysetId,
+    cashu_id: cashu::KeysetId,
     unit: MintUnit,
     derivation_index: u32,
     input_fee_parts_per_thousand: u32,
@@ -154,7 +154,7 @@ impl Keyset {
 
     #[must_use]
     pub const fn keyset_id(&self) -> cashu::KeysetId {
-        self.keyset_id
+        self.cashu_id
     }
 
     #[must_use]
@@ -224,7 +224,7 @@ impl Row {
             .unwrap_or_else(|_| unreachable!("non_negative_integer fits in u32"));
         Keyset {
             id,
-            keyset_id: keyset_id.get(),
+            cashu_id: keyset_id.get(),
             unit,
             derivation_index,
             input_fee_parts_per_thousand,
