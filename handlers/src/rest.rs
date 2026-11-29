@@ -1,5 +1,7 @@
 use axum::extract::FromRequest as _;
 
+mod cashu;
+mod keysets;
 mod samples;
 
 const BODY_MAX: usize = 64 * 1024;
@@ -100,7 +102,7 @@ fn app_routes(draining: stop::Draining) -> budgeted::BudgetedRouter<crate::state
             .route("/healthz", axum::routing::get(healthz))
             .route("/readyz", axum::routing::get(readyz)),
     );
-    probes.merge(samples::routes())
+    probes.merge(samples::routes()).merge(keysets::routes())
 }
 
 fn with_fallbacks<S: Clone + Send + Sync + 'static>(
@@ -350,9 +352,17 @@ mod tests {
             std::sync::Arc::new(seal::testing::cipher()),
             std::sync::Arc::new(blind_index::testing::indexes()),
         );
+        let mint_keys =
+            std::sync::Arc::new(features::keysets::MintKeys::new(cashu::testing::seed()).unwrap());
         let sample_watch = features::watch::Hub::stopped();
-        let state =
-            crate::state::AppState { database: database.unwrap(), cipher, indexes, sample_watch };
+        let state = crate::state::AppState {
+            database: database.unwrap(),
+            cipher,
+            indexes,
+            mint_keys,
+            mint_version: env!("CARGO_PKG_VERSION"),
+            sample_watch,
+        };
         let router = crate::rest::router(state, draining);
         let readyz =
             || axum::http::Request::get("/readyz").body(axum::body::Body::empty()).unwrap();

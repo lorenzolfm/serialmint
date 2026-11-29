@@ -54,6 +54,10 @@ const BLIND_INDEX: (&str, &str) = (
     "BLIND_INDEX_KEY",
     "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8gISIjJCUmJygpKissLS4vMDEyMzQ1Njc4OTo7PD0+Pw==",
 );
+const MINT_SEED: (&str, &str) = (
+    "MINT_SEED",
+    "EBESExQVFhcYGRobHB0eHyAhIiMkJSYnKCkqKywtLi8wMTIzNDU2Nzg5Ojs8PT4/QEFCQ0RFRkdISUpLTE1OTw==",
+);
 const ADMIN_SOCKET: (&str, &str) = ("ADMIN_GRPC_SOCKET", "127.0.0.1:0");
 const ADMIN_SLOTS: (&str, &str) = ("ADMIN_HASHER_SLOTS", "1");
 const ERROR_FLOOR: (&str, &str) = ("ADMIN_ERROR_FLOOR_MILLIS", "1");
@@ -96,6 +100,7 @@ async fn serves_on_each_socket_until_sigterm() {
             TOTP,
             ADMIN_LOG,
             BLIND_INDEX,
+            MINT_SEED,
             LOG,
             VERSION,
             DRAIN,
@@ -420,7 +425,7 @@ fn sockets() -> String {
 }
 
 fn others() -> String {
-    [SENSITIVE, REGULAR, TOTP, ADMIN_LOG, BLIND_INDEX, LOG, VERSION, DRAIN, MIGRATE_WAIT]
+    [SENSITIVE, REGULAR, TOTP, ADMIN_LOG, BLIND_INDEX, MINT_SEED, LOG, VERSION, DRAIN, MIGRATE_WAIT]
         .map(|(key, value)| format!("{key}={value}\n"))
         .concat()
 }
@@ -497,6 +502,29 @@ async fn a_key_other_than_the_databases_stops_the_boot() {
 }
 
 #[tokio::test]
+async fn a_mint_seed_other_than_the_databases_stops_the_boot() {
+    let test_database = database::testing::test_database().await;
+    let first = booted::Booted::start(
+        "a_mint_seed_other_than_the_databases_first",
+        test_database.url(),
+        &[],
+    );
+    first.await.terminate().await.well();
+
+    let other = [(
+        "MINT_SEED",
+        "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQ==",
+    )];
+    let name = "a_mint_seed_other_than_the_databases";
+    let ended = booted::Booted::refused(name, test_database.url(), &other).await;
+
+    assert_eq!(ended.stderr, "");
+    let said = "MINT_SEED: keyset (sat, index 0) in database has id ";
+    assert!(ended.stdout.contains(said), "{}", ended.stdout);
+    assert!(!ended.stdout.contains(other[0].1), "{}", ended.stdout);
+}
+
+#[tokio::test]
 async fn an_undersized_database_stops_the_boot_before_migrating() {
     let test_database = database::testing::empty_test_database().await;
     let (client, connection) =
@@ -553,6 +581,7 @@ async fn a_socket_that_cant_be_bound_stops_the_boot_and_is_logged() {
             TOTP,
             ADMIN_LOG,
             BLIND_INDEX,
+            MINT_SEED,
             LOG,
             VERSION,
             DRAIN,

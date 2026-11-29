@@ -13,11 +13,15 @@ const OUTBOX_QUERIES: &str = "database/src/queries/outbox.rs";
 
 const KEY_CHECKS_QUERIES: &str = "database/src/queries/key_checks.rs";
 
+const KEYSETS_QUERIES: &str = "database/src/queries/keysets.rs";
+
 const ADMIN_USER_TOTPS_QUERIES: &str = "database/src/queries/admin_user_totps.rs";
 
 const ADMIN_PASSKEY_CHALLENGES_QUERIES: &str = "database/src/queries/admin_passkey_challenges.rs";
 
 const KEY_CHECK: &str = "key check";
+
+const KEYSET_BOOT: &str = "keyset boot";
 
 const CRON_SLOT: &str = "cron slot";
 
@@ -56,6 +60,7 @@ fn without_background(
 )> {
     let mut theirs = background_traces(spans);
     theirs.extend(traces_of(spans, KEY_CHECK));
+    theirs.extend(traces_of(spans, KEYSET_BOOT));
     let others = spans.iter().filter(|(_, span)| !theirs.contains(&span.trace_id));
     others.cloned().collect()
 }
@@ -258,7 +263,7 @@ fn operation_series(
         .filter(|(statement, _)| {
             let (_, file, line, _) = statement;
             let runs_in_the_background = match file.as_deref() {
-                Some(CRON_RUNS_QUERIES | KEY_CHECKS_QUERIES) => true,
+                Some(CRON_RUNS_QUERIES | KEY_CHECKS_QUERIES | KEYSETS_QUERIES) => true,
                 Some(CRONS_QUERIES) => line.as_deref() == Some(claimed.as_str()),
                 Some(SAMPLES_QUERIES) => line.as_deref() == Some(purge.as_str()),
                 Some(ADMIN_USER_TOTPS_QUERIES) => line.as_deref() == Some(expire.as_str()),
@@ -955,7 +960,7 @@ const TEXT: &str = "the-text-of-a-sample";
 const PASSWORD: &str = "the-password-of-the-database-url";
 const HEADER: &str = "the-value-of-the-exporters-header";
 
-const SECRETS: [&str; 10] = [
+const SECRETS: [&str; 11] = [
     TEXT,
     crate::booted::SAMPLE_SECRET,
     crate::booted::SAMPLE_NOTE,
@@ -966,6 +971,7 @@ const SECRETS: [&str; 10] = [
     crate::TOTP.1,
     crate::ADMIN_LOG.1,
     crate::BLIND_INDEX.1,
+    crate::MINT_SEED.1,
 ];
 
 #[tokio::test]
@@ -1103,6 +1109,7 @@ async fn an_idle_server_exports_no_spans_or_logs() {
     let spans = collector.spans();
     assert_eq!(names(&without_background(&spans)), ["read transaction", "read transaction"]);
     assert_eq!(traces_of(&spans, KEY_CHECK).len(), 1);
+    assert_eq!(traces_of(&spans, KEYSET_BOOT).len(), 1);
     let passes = spans.iter().filter(|(_, span)| span.name == OUTBOX_CLAIM);
     let claimed: Vec<_> =
         passes.map(|(_, span)| attribute(&span.attributes, "outbox.claimed")).collect();
@@ -1142,6 +1149,7 @@ async fn an_idle_server_exports_no_spans_or_logs() {
     let boot_and_stop = [
         "migrated",
         "the keys are the database's",
+        "the keysets are ready",
         "gRPC listening",
         "REST listening",
         "admin gRPC listening",

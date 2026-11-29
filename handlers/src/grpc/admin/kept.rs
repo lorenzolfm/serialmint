@@ -205,6 +205,18 @@ impl Kept for crate::proto::admin::BeginPasskeyStepUpRequest {
     }
 }
 
+impl Kept for crate::proto::admin::RotateKeysetRequest {
+    fn kept(&self) -> Self {
+        let Self { unit, input_fee_parts_per_thousand, proof } = self;
+        let proof = proof.as_ref().map(kept_proof);
+        Self {
+            unit: unit.clone(),
+            input_fee_parts_per_thousand: *input_fee_parts_per_thousand,
+            proof,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use crate::grpc::admin::kept::Kept as _;
@@ -262,9 +274,17 @@ mod tests {
             proof: proof.clone(),
         };
         assert!(add.kept() == add, "FinishAddPasskey keeps the assertion");
-        let remove =
-            crate::proto::admin::RemovePasskeyRequest { credential_id: vec![9; 16], proof };
+        let remove = crate::proto::admin::RemovePasskeyRequest {
+            credential_id: vec![9; 16],
+            proof: proof.clone(),
+        };
         assert!(remove.kept() == remove, "RemovePasskey keeps the assertion");
+        let rotate = crate::proto::admin::RotateKeysetRequest {
+            unit: "sat".to_owned(),
+            input_fee_parts_per_thousand: 100,
+            proof,
+        };
+        assert!(rotate.kept() == rotate, "RotateKeyset keeps the assertion");
     }
 
     #[test]
@@ -651,6 +671,59 @@ mod tests {
             };
             assert!(kept == expected, "the kept request is the one expected");
             holds_no_secret("RemovePasskey", &kept.encode_to_vec());
+        }
+    }
+
+    #[test]
+    fn a_kept_keyset_rotation_holds_unit_and_fee_and_no_password_or_code() {
+        for (second_factor, kept_factor) in [
+            (None, None),
+            (
+                Some(crate::proto::admin::password_proof::SecondFactor::None(())),
+                Some(crate::proto::admin::password_proof::SecondFactor::None(())),
+            ),
+            (
+                Some(crate::proto::admin::password_proof::SecondFactor::TotpCode(
+                    "123456".to_owned(),
+                )),
+                Some(crate::proto::admin::password_proof::SecondFactor::TotpCode(String::new())),
+            ),
+            (
+                Some(crate::proto::admin::password_proof::SecondFactor::RecoveryCode(
+                    "ABCD-EFGH-IJKL-MNOP".to_owned(),
+                )),
+                Some(
+                    crate::proto::admin::password_proof::SecondFactor::RecoveryCode(String::new()),
+                ),
+            ),
+        ] {
+            let rotate = crate::proto::admin::RotateKeysetRequest {
+                unit: "sat".to_owned(),
+                input_fee_parts_per_thousand: 100,
+                proof: Some(crate::proto::admin::StepUpProof {
+                    by: Some(crate::proto::admin::step_up_proof::By::Password(
+                        crate::proto::admin::PasswordProof {
+                            password: "hunter2!".to_owned(),
+                            second_factor,
+                        },
+                    )),
+                }),
+            };
+            let kept = rotate.kept();
+            let expected = crate::proto::admin::RotateKeysetRequest {
+                unit: "sat".to_owned(),
+                input_fee_parts_per_thousand: 100,
+                proof: Some(crate::proto::admin::StepUpProof {
+                    by: Some(crate::proto::admin::step_up_proof::By::Password(
+                        crate::proto::admin::PasswordProof {
+                            password: String::new(),
+                            second_factor: kept_factor,
+                        },
+                    )),
+                }),
+            };
+            assert!(kept == expected, "the kept request is the one expected");
+            holds_no_secret("RotateKeyset", &kept.encode_to_vec());
         }
     }
 }

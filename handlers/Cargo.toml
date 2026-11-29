@@ -8,6 +8,7 @@ publish = false
 axum = { workspace = true }
 base64 = { workspace = true }
 blind_index = { workspace = true }
+cashu = { workspace = true }
 database = { workspace = true }
 features = { workspace = true }
 password = { workspace = true }
@@ -32,6 +33,7 @@ zeroize = { workspace = true }
 
 [dev-dependencies]
 blind_index = { workspace = true, features = ["testing"] }
+cashu = { workspace = true, features = ["testing"] }
 database = { workspace = true, features = ["testing"] }
 deadpool = { workspace = true, features = ["managed"] }
 diesel = { workspace = true }
