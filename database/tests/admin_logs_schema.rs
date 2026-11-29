@@ -4,7 +4,7 @@ const ADMIN: &str = "
     ) VALUES (
       '01a1bb07-9a00-7e5f-8a6b-000000000001', '2026-11-08 12:00:00+00',
       decode(rpad('0001', 62, '0'), 'hex'), decode(repeat('01', 32), 'hex'),
-      'scaffold-7d9f8b6c4-x2k8q'
+      'cashu-mint-7d9f8b6c4-x2k8q'
     );
     INSERT INTO admin_user_passwords (admin_user_id, source, password_hash, set_at)
     SELECT id, 'issued',
@@ -23,7 +23,7 @@ const ADMIN: &str = "
       (SELECT max(id) FROM admin_user_auth_attempts)
     FROM admin_users";
 
-const METHOD: &str = "'/scaffold.admin.v1.AdminService/WhoAmI'";
+const METHOD: &str = "'/cashu_mint.admin.v1.AdminService/WhoAmI'";
 
 const BODY: &str = "decode(rpad('0004', 62, '0'), 'hex')";
 
@@ -112,7 +112,7 @@ async fn wrong_of_lets(
 }
 
 fn name_of(bytes: usize) -> String {
-    format!("'/scaffold.admin.v1.AdminService/A{}'", "b".repeat(bytes - 1))
+    format!("'/cashu_mint.admin.v1.AdminService/A{}'", "b".repeat(bytes - 1))
 }
 
 #[tokio::test]
@@ -125,28 +125,28 @@ async fn a_log_holds_a_method_of_the_admin_service_a_sealed_body_a_commit_and_a_
     let refusals = vec![
         check(
             "a method of another service",
-            log_with("method", "'/scaffold.v1.ScaffoldService/Ping'"),
+            log_with("method", "'/cashu_mint.v1.CashuMintService/Ping'"),
             method,
         ),
         check("a method of no service", log_with("method", "'/WhoAmI'"), method),
         check(
             "a method whose name starts lowercase",
-            log_with("method", "'/scaffold.admin.v1.AdminService/whoAmI'"),
+            log_with("method", "'/cashu_mint.admin.v1.AdminService/whoAmI'"),
             method,
         ),
         check(
             "a method of no name",
-            log_with("method", "'/scaffold.admin.v1.AdminService/'"),
+            log_with("method", "'/cashu_mint.admin.v1.AdminService/'"),
             method,
         ),
         check(
             "a method whose name holds a dot",
-            log_with("method", "'/scaffold.admin.v1.AdminService/Who.Am'"),
+            log_with("method", "'/cashu_mint.admin.v1.AdminService/Who.Am'"),
             method,
         ),
         check(
             "a method followed by a line",
-            log_with("method", "E'/scaffold.admin.v1.AdminService/WhoAmI\\n'"),
+            log_with("method", "E'/cashu_mint.admin.v1.AdminService/WhoAmI\\n'"),
             method,
         ),
         check("a method of a name of 65 bytes", log_with("method", &name_of(65)), method),
@@ -208,12 +208,12 @@ async fn a_log_holds_a_method_of_the_admin_service_a_sealed_body_a_commit_and_a_
         ("a log of no body", log_with("body", "NULL")),
         (
             "a method of a name of one capital",
-            log_with("method", "'/scaffold.admin.v1.AdminService/A'"),
+            log_with("method", "'/cashu_mint.admin.v1.AdminService/A'"),
         ),
         ("a method of a name of 64 bytes", log_with("method", &name_of(64))),
         (
             "a method whose name holds digits",
-            log_with("method", "'/scaffold.admin.v1.AdminService/V2Of3'"),
+            log_with("method", "'/cashu_mint.admin.v1.AdminService/V2Of3'"),
         ),
         (
             "a trace id with one byte not zero",

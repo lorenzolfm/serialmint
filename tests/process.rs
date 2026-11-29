@@ -22,7 +22,7 @@ mod watch;
     reason = "it is generated, and this calls the one method of it that a test needs"
 )]
 mod proto {
-    tonic::include_proto!("scaffold.v1");
+    tonic::include_proto!("cashu_mint.v1");
 }
 
 #[expect(
@@ -32,12 +32,12 @@ mod proto {
     reason = "it is generated, and this calls the methods of it that a test needs"
 )]
 mod admin_proto {
-    tonic::include_proto!("scaffold.admin.v1");
+    tonic::include_proto!("cashu_mint.admin.v1");
 }
 
 const WAIT_MAX: std::time::Duration = std::time::Duration::from_secs(30);
 
-const NO_DATABASE: &str = "postgres://scaffold@127.0.0.1:1/scaffold";
+const NO_DATABASE: &str = "postgres://cashu_mint@127.0.0.1:1/cashu_mint";
 
 const BYTES_MAX: usize = 65535;
 
@@ -111,16 +111,16 @@ async fn serves_on_each_socket_until_sigterm() {
     assert_eq!(
         services,
         [
+            "cashu_mint.v1.CashuMintService",
+            "cashu_mint.v1.SamplesService",
             "grpc.health.v1.Health",
             "grpc.reflection.v1.ServerReflection",
-            "scaffold.v1.SamplesService",
-            "scaffold.v1.ScaffoldService",
         ],
     );
 
     let health = tonic_health::pb::health_client::HealthClient::new(channel)
         .check(tonic_health::pb::HealthCheckRequest {
-            service: "scaffold.v1.ScaffoldService".to_owned(),
+            service: "cashu_mint.v1.CashuMintService".to_owned(),
         })
         .await
         .unwrap()
@@ -136,14 +136,14 @@ async fn serves_on_each_socket_until_sigterm() {
     assert_eq!(
         services,
         [
+            "cashu_mint.admin.v1.AdminService",
             "grpc.health.v1.Health",
             "grpc.reflection.v1.ServerReflection",
-            "scaffold.admin.v1.AdminService",
         ],
     );
     let health = tonic_health::pb::health_client::HealthClient::new(admin)
         .check(tonic_health::pb::HealthCheckRequest {
-            service: "scaffold.admin.v1.AdminService".to_owned(),
+            service: "cashu_mint.admin.v1.AdminService".to_owned(),
         })
         .await
         .unwrap()
@@ -209,7 +209,7 @@ async fn a_wrong_setting_stops_the_boot_and_is_named() {
             name: "no_host",
             base: Some(settings()),
             over: None,
-            environment: &[("DATABASE_URL", "dbname=scaffold")],
+            environment: &[("DATABASE_URL", "dbname=cashu_mint")],
             error: "DATABASE_URL: the database URL names no host, so every connection would fail",
         },
         Refused {
@@ -376,10 +376,10 @@ async fn a_wrong_setting_stops_the_boot_and_is_named() {
         },
         Refused {
             name: "log_filter",
-            base: Some(settings().replace("RUST_LOG=info", "RUST_LOG=info,scaffold=loud")),
+            base: Some(settings().replace("RUST_LOG=info", "RUST_LOG=info,cashu_mint=loud")),
             over: None,
             environment: DATABASE,
-            error: "RUST_LOG=info,scaffold=loud: error parsing level filter: expected one of \
+            error: "RUST_LOG=info,cashu_mint=loud: error parsing level filter: expected one of \
                         \\\"off\\\", \\\"error\\\", \\\"warn\\\", \\\"info\\\", \\\"debug\\\", \
                         \\\"trace\\\", or a number 0-5",
         },
@@ -474,7 +474,7 @@ fn directory(name: &str) -> std::path::PathBuf {
 }
 
 fn binary(directory: &std::path::Path, environment: &[(&str, &str)]) -> tokio::process::Command {
-    let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_scaffold"));
+    let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_cashu-mint"));
     command.current_dir(directory).env_clear().envs(environment.iter().copied()).kill_on_drop(true);
     command
 }
@@ -643,7 +643,7 @@ async fn list_services(channel: tonic::transport::Channel) -> Vec<String> {
 
 async fn get_healthz(rest_address: std::net::SocketAddr) -> String {
     let mut stream = tokio::net::TcpStream::connect(rest_address).await.unwrap();
-    let request = b"GET /healthz HTTP/1.1\r\nHost: scaffold\r\nConnection: close\r\n\r\n";
+    let request = b"GET /healthz HTTP/1.1\r\nHost: cashu-mint\r\nConnection: close\r\n\r\n";
     stream.write_all(request).await.unwrap();
     let mut response = String::new();
     tokio::time::timeout(WAIT_MAX, stream.read_to_string(&mut response)).await.unwrap().unwrap();

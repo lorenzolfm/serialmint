@@ -113,7 +113,7 @@ pkgs.writeShellApplication {
     pkgs.tempo
   ];
   text = ''
-    dir="$(mktemp -d "''${TMPDIR:-/tmp}/scaffold-lgtm.XXXXXX")"
+    dir="$(mktemp -d "''${TMPDIR:-/tmp}/cashu-mint-lgtm.XXXXXX")"
     pids=()
     stop() {
       if [ "''${#pids[@]}" -gt 0 ]; then

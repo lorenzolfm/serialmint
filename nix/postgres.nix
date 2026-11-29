@@ -86,7 +86,7 @@ let
     {
       directory,
       reach ? loopback,
-      database ? "scaffold",
+      database ? "cashu_mint",
       settings ? { },
     }:
     let

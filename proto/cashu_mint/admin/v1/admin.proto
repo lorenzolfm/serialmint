@@ -1,5 +1,5 @@
 syntax = "proto3";
-package scaffold.admin.v1;
+package cashu_mint.admin.v1;
 
 import "google/protobuf/duration.proto";
 import "google/protobuf/empty.proto";

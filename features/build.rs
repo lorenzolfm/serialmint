@@ -7,13 +7,13 @@
 use prost::Message as _;
 use std::fmt::Write as _;
 
-const ADMIN_PACKAGE: &str = "scaffold.admin.v1";
+const ADMIN_PACKAGE: &str = "cashu_mint.admin.v1";
 
 const ADMIN_SERVICE: &str = "AdminService";
 
 const PROTO_ROOT: &str = "../proto";
 
-const ADMIN_PROTO: &str = "../proto/scaffold/admin/v1/admin.proto";
+const ADMIN_PROTO: &str = "../proto/cashu_mint/admin/v1/admin.proto";
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("cargo::rerun-if-changed={ADMIN_PROTO}");

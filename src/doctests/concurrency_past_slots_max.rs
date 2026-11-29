@@ -1,2 +1,2 @@
-const PAST: scaffold::outbox::Concurrency =
-    scaffold::outbox::Concurrency::concurrent(scaffold::outbox::SLOTS_MAX + 1);
+const PAST: cashu_mint::outbox::Concurrency =
+    cashu_mint::outbox::Concurrency::concurrent(cashu_mint::outbox::SLOTS_MAX + 1);

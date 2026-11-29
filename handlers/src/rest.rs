@@ -340,7 +340,7 @@ mod tests {
     async fn readyz_is_200_until_the_signal_and_503_from_then() {
         let wait = database::WaitTimeout::new(WAIT_MAX).unwrap();
         let database = database::testing::pool(
-            "postgres://scaffold@127.0.0.1:1/scaffold",
+            "postgres://cashu_mint@127.0.0.1:1/cashu_mint",
             std::num::NonZeroU16::MIN,
             wait,
         );

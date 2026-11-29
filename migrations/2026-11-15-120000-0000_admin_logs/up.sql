@@ -5,7 +5,7 @@ CREATE DOMAIN sealed_admin_log AS sealed_bytea CONSTRAINT sealed_admin_log_class
 ALTER TABLE key_checks ADD COLUMN admin_log sealed_admin_log NOT NULL;
 
 CREATE DOMAIN admin_method AS TEXT CONSTRAINT admin_method_of_the_admin_service CHECK (
-  VALUE ~ '^/scaffold\.admin\.v1\.AdminService/[A-Z][A-Za-z0-9]{0,63}$'
+  VALUE ~ '^/cashu_mint\.admin\.v1\.AdminService/[A-Z][A-Za-z0-9]{0,63}$'
 );
 
 CREATE DOMAIN git_commit AS TEXT CONSTRAINT git_commit_of_40_hex_digits CHECK (

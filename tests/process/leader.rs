@@ -383,9 +383,9 @@ async fn the_gauges_come_from_the_leader_alone() {
         points.sort();
         points
     };
-    let samples = last_points("scaffold.samples", &["sample.state"]);
+    let samples = last_points("cashu_mint.samples", &["sample.state"]);
     assert_eq!(samples, [(vec!["active".to_owned()], 1), (vec!["archived".to_owned()], 0)]);
-    let outbox = last_points("scaffold.outbox", &["message.state", "message.address"]);
+    let outbox = last_points("cashu_mint.outbox", &["message.state", "message.address"]);
     let each = [
         ("dead", "sample-created", 1),
         ("expired", "sample-created", 1),

@@ -15,39 +15,39 @@ reason = "use connection.now(), the transaction's one time"
 
 [[disallowed-types]]
 path = "database_runtime::Closer"
-reason = "only scaffold closes a pool or session handle"
+reason = "only cashu-mint closes a pool or session handle"
 
 [[disallowed-types]]
 path = "database_runtime::Database"
-reason = "only scaffold builds or holds Database"
+reason = "only cashu-mint builds or holds Database"
 
 [[disallowed-types]]
 path = "database_runtime::PoolName"
-reason = "only scaffold configures database pools"
+reason = "only cashu-mint configures database pools"
 
 [[disallowed-types]]
 path = "database_runtime::PoolOptions"
-reason = "only scaffold configures database pools"
+reason = "only cashu-mint configures database pools"
 
 [[disallowed-types]]
 path = "database_runtime::Sessions"
-reason = "only scaffold holds unpooled database sessions"
+reason = "only cashu-mint holds unpooled database sessions"
 
 [[disallowed-types]]
 path = "database_runtime::Url"
-reason = "only scaffold parses a database URL"
+reason = "only cashu-mint parses a database URL"
 
 [[disallowed-types]]
 path = "database_runtime::listen::Listener"
-reason = "only scaffold holds a LISTEN session"
+reason = "only cashu-mint holds a LISTEN session"
 
 [[disallowed-types]]
 path = "database_runtime::lock::Held"
-reason = "only scaffold holds an advisory lock"
+reason = "only cashu-mint holds an advisory lock"
 
 [[disallowed-types]]
 path = "database_runtime::lock::Lock"
-reason = "only scaffold acquires an advisory lock"
+reason = "only cashu-mint acquires an advisory lock"
 
 [[disallowed-types]]
 path = "std::fs::File"

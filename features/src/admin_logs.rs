@@ -1,9 +1,9 @@
 pub const COMMIT: Option<database::queries::admin_logs::Commit> =
-    match option_env!("SCAFFOLD_COMMIT") {
+    match option_env!("CASHU_MINT_COMMIT") {
         None => None,
         Some(text) => match database::queries::admin_logs::Commit::new(text) {
             Ok(commit) => Some(commit),
-            Err(_) => panic!("SCAFFOLD_COMMIT is a commit's 40 lowercase hex digits"),
+            Err(_) => panic!("CASHU_MINT_COMMIT is a commit's 40 lowercase hex digits"),
         },
     };
 
@@ -203,7 +203,7 @@ mod tests {
 
         let commit = crate::admin_logs::COMMIT
             .map_or_else(|| "no-commit".to_owned(), |commit| commit.as_str().to_owned());
-        let path = "/scaffold.admin.v1.AdminService/WhoAmI";
+        let path = "/cashu_mint.admin.v1.AdminService/WhoAmI";
         let trace = "07".repeat(16);
         assert_eq!(
             logs(&setup).await,

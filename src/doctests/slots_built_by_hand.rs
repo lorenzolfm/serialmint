@@ -1,1 +1,1 @@
-let _ = scaffold::outbox::Slots(std::num::NonZeroU16::MIN);
+let _ = cashu_mint::outbox::Slots(std::num::NonZeroU16::MIN);

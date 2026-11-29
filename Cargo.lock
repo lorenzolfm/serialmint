@@ -219,6 +219,54 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "fc652a48c352aef3ea3aed32080501cf3ef6ed5da78602a020c991775b0aff04"
 
 [[package]]
+name = "cashu-mint"
+version = "0.1.0"
+dependencies = [
+ "argon2",
+ "axum",
+ "base64",
+ "blind_index",
+ "database",
+ "database_runtime",
+ "deadpool",
+ "diesel",
+ "features",
+ "flate2",
+ "handlers",
+ "opentelemetry",
+ "opentelemetry-proto",
+ "opentelemetry_sdk",
+ "password",
+ "proptest",
+ "prost",
+ "prost-types",
+ "seal",
+ "serde",
+ "serde_json",
+ "sha2",
+ "stop",
+ "telemetry",
+ "time",
+ "tokio",
+ "tokio-postgres",
+ "tokio-stream",
+ "tokio-util",
+ "tonic",
+ "tonic-health",
+ "tonic-prost",
+ "tonic-prost-build",
+ "tonic-reflection",
+ "totp",
+ "tower",
+ "tracing",
+ "tracing-opentelemetry",
+ "tracing-subscriber",
+ "uuid",
+ "webauthn",
+ "zeroize",
+]
+
+[[package]]
 name = "cfg-if"
 version = "1.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1826,54 +1874,6 @@ name = "ryu"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9774ba4a74de5f7b1c1451ed6cd5285a32eddb5cccb8cc655a4e50009e06477f"
-
-[[package]]
-name = "scaffold"
-version = "0.1.0"
-dependencies = [
- "argon2",
- "axum",
- "base64",
- "blind_index",
- "database",
- "database_runtime",
- "deadpool",
- "diesel",
- "features",
- "flate2",
- "handlers",
- "opentelemetry",
- "opentelemetry-proto",
- "opentelemetry_sdk",
- "password",
- "proptest",
- "prost",
- "prost-types",
- "seal",
- "serde",
- "serde_json",
- "sha2",
- "stop",
- "telemetry",
- "time",
- "tokio",
- "tokio-postgres",
- "tokio-stream",
- "tokio-util",
- "tonic",
- "tonic-health",
- "tonic-prost",
- "tonic-prost-build",
- "tonic-reflection",
- "totp",
- "tower",
- "tracing",
- "tracing-opentelemetry",
- "tracing-subscriber",
- "uuid",
- "webauthn",
- "zeroize",
-]
 
 [[package]]
 name = "scopeguard"

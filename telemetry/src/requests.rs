@@ -695,7 +695,7 @@ mod tests {
 
     #[test]
     fn a_grpc_request_is_recorded_by_its_method_and_the_status_that_ends_it() {
-        const METHOD: &str = "scaffold.v1.SamplesService/GetSample";
+        const METHOD: &str = "cashu_mint.v1.SamplesService/GetSample";
         let known = format!("/{METHOD}");
         let known = known.as_str();
         let cases = [
@@ -711,7 +711,7 @@ mod tests {
             (known, http::HeaderMap::new(), Some(grpc_status("42")), "UNKNOWN", Some("UNKNOWN")),
             (known, grpc_status("ok"), None, "UNKNOWN", Some("UNKNOWN")),
             (
-                "/scaffold.v1.SamplesService/Nope",
+                "/cashu_mint.v1.SamplesService/Nope",
                 grpc_status("12"),
                 None,
                 "UNIMPLEMENTED",
@@ -845,11 +845,11 @@ mod tests {
                     grpc_status("0"),
                 ))))
             };
-            let methods = ["scaffold.v1.ScaffoldService/Ping".to_owned()];
+            let methods = ["cashu_mint.v1.CashuMintService/Ping".to_owned()];
             let traced =
                 crate::requests::Requests::grpc(meter, methods).layer(tower::service_fn(answer));
             let request =
-                http::Request::post("/scaffold.v1.ScaffoldService/Ping").body(()).unwrap();
+                http::Request::post("/cashu_mint.v1.CashuMintService/Ping").body(()).unwrap();
             drop(traced.oneshot(request).await.unwrap());
         });
 
@@ -858,7 +858,7 @@ mod tests {
         assert!(lines[0].contains(": HTTP request method=\"GET\" trace_id="), "{lines:?}");
         assert!(!lines[0].contains("status="), "{lines:?}");
         assert!(
-            lines[1].contains("gRPC request method=scaffold.v1.ScaffoldService/Ping trace_id"),
+            lines[1].contains("gRPC request method=cashu_mint.v1.CashuMintService/Ping trace_id"),
             "{lines:?}"
         );
         assert!(!lines[1].contains("status="), "{lines:?}");
@@ -874,7 +874,7 @@ mod tests {
         points.sort();
         let mut expected = vec![
             (texts(&["http.request.method=GET", "url.scheme=http"]), 1),
-            (texts(&["rpc.method=scaffold.v1.ScaffoldService/Ping", "rpc.system.name=grpc"]), 1),
+            (texts(&["rpc.method=cashu_mint.v1.CashuMintService/Ping", "rpc.system.name=grpc"]), 1),
         ];
         expected.sort();
         assert_eq!(points, expected);

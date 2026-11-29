@@ -1,21 +1,21 @@
 #[derive(serde::Serialize, serde::Deserialize)]
 struct Sample;
 
-impl scaffold::outbox::Message for Sample {
-    const ADDRESS: scaffold::outbox::Address = scaffold::outbox::Address::new("sample");
-    const KIND: scaffold::outbox::Kind = scaffold::outbox::Kind::Lasting;
-    const CONCURRENCY: scaffold::outbox::Concurrency =
-        scaffold::outbox::Concurrency::concurrent(2);
+impl cashu_mint::outbox::Message for Sample {
+    const ADDRESS: cashu_mint::outbox::Address = cashu_mint::outbox::Address::new("sample");
+    const KIND: cashu_mint::outbox::Kind = cashu_mint::outbox::Kind::Lasting;
+    const CONCURRENCY: cashu_mint::outbox::Concurrency =
+        cashu_mint::outbox::Concurrency::concurrent(2);
 }
 
-impl scaffold::outbox::InDatabase for Sample {
+impl cashu_mint::outbox::InDatabase for Sample {
     fn handle(
         _: &mut database::WriteConnection<'_>,
-        _: scaffold::outbox::MessageId,
+        _: cashu_mint::outbox::MessageId,
         _: &Self,
     ) -> impl Future<Output = Result<(), database::Error>> {
         std::future::ready(Ok(()))
     }
 }
 
-const _: scaffold::outbox::Handler = scaffold::outbox::Handler::in_database::<Sample>();
+const _: cashu_mint::outbox::Handler = cashu_mint::outbox::Handler::in_database::<Sample>();

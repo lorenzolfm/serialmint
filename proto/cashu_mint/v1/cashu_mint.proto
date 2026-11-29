@@ -1,10 +1,10 @@
 syntax = "proto3";
-package scaffold.v1;
+package cashu_mint.v1;
 
 import "google/protobuf/empty.proto";
 import "google/protobuf/timestamp.proto";
 
-service ScaffoldService {
+service CashuMintService {
   rpc Ping(PingRequest) returns (PingResponse);
 }
 

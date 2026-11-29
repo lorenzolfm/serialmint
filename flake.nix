@@ -1,5 +1,5 @@
 {
-  description = "scaffold: a Rust service to copy and build on";
+  description = "cashu-mint: bolt11 Cashu mint";
 
   inputs = {
     nixpkgs.url = "github:nixos/nixpkgs/nixos-unstable";
@@ -101,7 +101,7 @@
           '';
 
           common = {
-            pname = "scaffold";
+            pname = "cashu-mint";
             inherit version src;
             strictDeps = true;
             cargoExtraArgs = "--locked --workspace";
@@ -138,23 +138,23 @@
             }
           );
 
-          scaffold = craneLib.buildPackage (
+          cashu-mint = craneLib.buildPackage (
             common
             // {
               cargoArtifacts = tested;
               doCheck = false;
 
               meta = {
-                description = "A Rust service to copy and build on";
-                homepage = "https://github.com/lorenzolfm/scaffold";
-                mainProgram = "scaffold";
+                description = "Bolt11 Cashu mint";
+                homepage = "https://github.com/lorenzolfm/cashu-mint";
+                mainProgram = "cashu-mint";
                 platforms = systems;
               };
             }
-            // pkgs.lib.optionalAttrs (self ? rev) { SCAFFOLD_COMMIT = self.rev; }
+            // pkgs.lib.optionalAttrs (self ? rev) { CASHU_MINT_COMMIT = self.rev; }
           );
 
-          binary = pkgs.lib.getExe scaffold;
+          binary = pkgs.lib.getExe cashu-mint;
 
           revision = self.rev or "dirty";
           uncheckedImage = pkgs.dockerTools.buildLayeredImage {
@@ -174,12 +174,12 @@
               User = "65532:65532";
               Labels = {
                 "org.opencontainers.image.revision" = revision;
-                "org.opencontainers.image.source" = scaffold.meta.homepage;
+                "org.opencontainers.image.source" = cashu-mint.meta.homepage;
               };
             };
           };
 
-          image = pkgs.runCommand "scaffold-image.tar.gz" { nativeBuildInputs = [ pkgs.jq ]; } ''
+          image = pkgs.runCommand "cashu-mint-image.tar.gz" { nativeBuildInputs = [ pkgs.jq ]; } ''
             tar -xzf ${uncheckedImage}
 
             config=$(jq -r '.[0].Config' manifest.json)
@@ -276,7 +276,7 @@
           };
 
           fmtNix =
-            pkgs.runCommand "scaffold-fmt-nix"
+            pkgs.runCommand "cashu-mint-fmt-nix"
               {
                 nativeBuildInputs = [ pkgs.nixfmt ];
                 src = pkgs.lib.fileset.toSource {
@@ -290,7 +290,7 @@
               '';
 
           fmtProto =
-            pkgs.runCommand "scaffold-fmt-proto"
+            pkgs.runCommand "cashu-mint-fmt-proto"
               {
                 nativeBuildInputs = [ pkgs.buf ];
                 src = pkgs.lib.fileset.toSource {
@@ -415,7 +415,7 @@
           lineWidth = import ./nix/line-width.nix { inherit pkgs width; };
 
           lineWidthCheck =
-            pkgs.runCommand "scaffold-line-width"
+            pkgs.runCommand "cashu-mint-line-width"
               {
                 nativeBuildInputs = [
                   lineWidth
@@ -461,7 +461,7 @@
               + "and nothing else: "
               + toString (builtins.attrNames wrong)
             );
-            pkgs.runCommand "scaffold-vulnix-whitelist" { } ''
+            pkgs.runCommand "cashu-mint-vulnix-whitelist" { } ''
               latest=$(date --utc --date 'today + 6 months' +%F)
               check_until() {
                 if [ "$(date --utc --date "$2" +%F 2>/dev/null)" != "$2" ]; then
@@ -482,7 +482,7 @@
             '';
 
           selectExpressionsAreOneValue =
-            pkgs.runCommand "scaffold-select-expressions"
+            pkgs.runCommand "cashu-mint-select-expressions"
               {
                 nativeBuildInputs = [ pkgs.gnugrep ];
                 src = pkgs.lib.fileset.toSource {
@@ -520,7 +520,7 @@
             names;
 
           migrations =
-            pkgs.runCommand "scaffold-migrations"
+            pkgs.runCommand "cashu-mint-migrations"
               {
                 nativeBuildInputs = [
                   (postgres.cluster { directory = ''"$NIX_BUILD_TOP/postgres"''; })
@@ -791,8 +791,8 @@
         in
         {
           packages = {
-            inherit dev scaffold;
-            default = scaffold;
+            inherit dev cashu-mint;
+            default = cashu-mint;
           }
           // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux { inherit image; };
 
@@ -814,7 +814,7 @@
             };
 
           formatter = pkgs.writeShellApplication {
-            name = "scaffold-fmt";
+            name = "cashu-mint-fmt";
             text = ''
               args=()
               for arg in "$@"; do
@@ -843,7 +843,7 @@
 
             shellHook = ''
               rust="$(rustc --version | cut -d' ' -f2)"
-              echo "scaffold: rust $rust; run 'dev help' for the command set" >&2
+              echo "cashu-mint: rust $rust; run 'dev help' for the command set" >&2
             '';
           };
         };

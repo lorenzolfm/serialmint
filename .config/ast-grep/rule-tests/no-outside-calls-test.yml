@@ -98,7 +98,7 @@ invalid:
   - async fn test_db() { database::testing::test_database().await; }
   - 'struct Fake; impl features::cron::Schedule for Fake {}'
   - 'struct Fake; impl Schedule for Fake {}'
-  - fn helper() { scaffold::outbox::run(); }
+  - fn helper() { cashu_mint::outbox::run(); }
   - fn helper() { super::commands::admin_create(s); }
   - fn helper() { super::super::environment::Settings::read(); }
   - fn calls() { ::reqwest::get("https://example.com"); }
@@ -109,7 +109,7 @@ invalid:
   - pub(crate) use reqwest;
   - pub(crate) use std;
   - 'macro_rules! std { () => {}; } pub(crate) use std;'
-  - pub use scaffold;
+  - pub use cashu_mint;
   - pub use std::net;
   - pub use tokio::net;
   - pub use tonic::transport;

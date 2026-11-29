@@ -148,11 +148,11 @@ const _: () = assert!(all_names_distinct(&ALL));
 
 const _: () = assert!(all_checkouts_under(&ALL, crate::shutdown::WAIT_MIN));
 
-const _: () = assert!(scaffold::outbox::SLOTS_MAX * 2 <= OUTBOX.connections_max().get());
+const _: () = assert!(cashu_mint::outbox::SLOTS_MAX * 2 <= OUTBOX.connections_max().get());
 
 #[expect(clippy::as_conversions, reason = "a u16 to a usize, which widens, as `From` isn't const")]
 const _: () = assert!(
-    scaffold::crons::CRONS.len() + scaffold::cron::CONNECTIONS_EXTRA
+    cashu_mint::crons::CRONS.len() + cashu_mint::cron::CONNECTIONS_EXTRA
         <= CRONS.connections_max().get() as usize
 );
 
@@ -312,7 +312,7 @@ mod tests {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let url: database_runtime::Url =
-            format!("postgres://postgres@127.0.0.1:{port}/scaffold").parse().unwrap();
+            format!("postgres://postgres@127.0.0.1:{port}/cashu_mint").parse().unwrap();
         let (sessions, closer) = database_runtime::Sessions::new(&url);
         let began = tokio::time::Instant::now();
 
@@ -363,7 +363,7 @@ mod tests {
             database::within(one, databases.admin.write(async |connection| Ok(connection.now())))
                 .await;
         let admin_took = began.elapsed();
-        let rooms: Vec<_> = scaffold::outbox::Outbox::new(scaffold::messages::HANDLERS)
+        let rooms: Vec<_> = cashu_mint::outbox::Outbox::new(cashu_mint::messages::HANDLERS)
             .unwrap()
             .addresses()
             .into_iter()
@@ -384,7 +384,7 @@ mod tests {
         )
         .await;
         let outbox_took = began.elapsed();
-        let cron = &scaffold::crons::CRONS[0];
+        let cron = &cashu_mint::crons::CRONS[0];
         let (key, interval, timeout) = (cron.key(), cron.interval(), cron.timeout());
         let began = tokio::time::Instant::now();
         let slot = database::within(

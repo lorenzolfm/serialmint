@@ -626,9 +626,9 @@ snapshots:
       style: secondary
       start: 16
       end: 29
-  "fn delivers() { scaffold::outbox::Outside::handle(c, i, m); }":
+  "fn delivers() { cashu_mint::outbox::Outside::handle(c, i, m); }":
     labels:
-    - source: scaffold::outbox::Outside
+    - source: cashu_mint::outbox::Outside
       style: primary
       start: 16
       end: 41
@@ -640,7 +640,7 @@ snapshots:
       style: secondary
       start: 26
       end: 32
-    - source: scaffold::outbox
+    - source: cashu_mint::outbox
       style: secondary
       start: 16
       end: 32
@@ -720,23 +720,23 @@ snapshots:
       style: secondary
       start: 14
       end: 19
-  "fn helper() { scaffold::outbox::run(); }":
+  "fn helper() { cashu_mint::outbox::run(); }":
     labels:
-    - source: scaffold
+    - source: cashu_mint
       style: primary
       start: 14
-      end: 22
-    - source: scaffold::outbox
+      end: 24
+    - source: cashu_mint::outbox
       style: secondary
       start: 14
-      end: 30
-  "fn helper() { scaffold::outside::send(); }":
+      end: 32
+  "fn helper() { cashu_mint::outside::send(); }":
     labels:
-    - source: scaffold::outside
+    - source: cashu_mint::outside
       style: primary
       start: 14
       end: 31
-    - source: scaffold
+    - source: cashu_mint
       style: secondary
       start: 14
       end: 22
@@ -2000,16 +2000,16 @@ snapshots:
       style: secondary
       start: 0
       end: 16
-  pub use scaffold;:
+  pub use cashu_mint;:
     labels:
-    - source: scaffold
+    - source: cashu_mint
       style: primary
       start: 8
-      end: 16
-    - source: pub use scaffold;
+      end: 18
+    - source: pub use cashu_mint;
       style: secondary
       start: 0
-      end: 17
+      end: 19
   "pub use std::net::{TcpStream};":
     labels:
     - source: std::net::{TcpStream}

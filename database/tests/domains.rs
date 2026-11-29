@@ -582,8 +582,8 @@ fn a_method_is_one_of_the_admin_service_exactly_when_the_domain_takes_its_path()
 fn a_method_of_another_service_is_refused() {
     let method_in = |service: &str| database::queries::admin_logs::Method::new(service, "WhoAmI");
 
-    assert_eq!(method_in("scaffold.admin.v1.AdminService").unwrap().name(), "WhoAmI");
-    for service in ["scaffold.v1.ScaffoldService", "", "scaffold.admin.v1.AdminServic"] {
+    assert_eq!(method_in("cashu_mint.admin.v1.AdminService").unwrap().name(), "WhoAmI");
+    for service in ["cashu_mint.v1.CashuMintService", "", "cashu_mint.admin.v1.AdminServic"] {
         assert_eq!(
             method_in(service),
             Err(database::queries::admin_logs::NotAMethod::OtherService)

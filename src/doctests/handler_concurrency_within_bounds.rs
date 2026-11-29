@@ -1,23 +1,23 @@
 #[derive(serde::Serialize, serde::Deserialize)]
 struct Sample;
 
-impl scaffold::outbox::Message for Sample {
-    const ADDRESS: scaffold::outbox::Address = scaffold::outbox::Address::new("sample");
-    const KIND: scaffold::outbox::Kind = scaffold::outbox::Kind::Lasting;
-    const CONCURRENCY: scaffold::outbox::Concurrency =
-        scaffold::outbox::Concurrency::concurrent(scaffold::outbox::SLOTS_MAX);
+impl cashu_mint::outbox::Message for Sample {
+    const ADDRESS: cashu_mint::outbox::Address = cashu_mint::outbox::Address::new("sample");
+    const KIND: cashu_mint::outbox::Kind = cashu_mint::outbox::Kind::Lasting;
+    const CONCURRENCY: cashu_mint::outbox::Concurrency =
+        cashu_mint::outbox::Concurrency::concurrent(cashu_mint::outbox::SLOTS_MAX);
 }
 
-impl scaffold::outbox::Outside for Sample {
+impl cashu_mint::outbox::Outside for Sample {
     const TRANSACTIONS: database::Budget = database::Budget::of(0);
 
     fn handle(
-        _: scaffold::outbox::Context,
-        _: scaffold::outbox::MessageId,
+        _: cashu_mint::outbox::Context,
+        _: cashu_mint::outbox::MessageId,
         _: Self,
-    ) -> impl Future<Output = Result<(), scaffold::outbox::Error>> {
+    ) -> impl Future<Output = Result<(), cashu_mint::outbox::Error>> {
         std::future::ready(Ok(()))
     }
 }
 
-const _: scaffold::outbox::Handler = scaffold::outbox::Handler::outside::<Sample>();
+const _: cashu_mint::outbox::Handler = cashu_mint::outbox::Handler::outside::<Sample>();

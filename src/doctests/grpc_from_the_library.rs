@@ -1,1 +1,1 @@
-drop(scaffold::grpc::serve);
+drop(cashu_mint::grpc::serve);

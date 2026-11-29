@@ -12,10 +12,10 @@ mod migrate;
     reason = "it is generated, and the tests call the clients"
 )]
 mod proto {
-    tonic::include_proto!("scaffold.v1");
+    tonic::include_proto!("cashu_mint.v1");
 
     pub(crate) mod admin {
-        tonic::include_proto!("scaffold.admin.v1");
+        tonic::include_proto!("cashu_mint.admin.v1");
     }
 }
 mod serve;
@@ -24,10 +24,10 @@ mod shutdown;
 mod testing;
 
 const _: () =
-    assert!(scaffold::cron::FINISHED_WITHIN.as_secs() < crate::shutdown::WAIT_MIN.as_secs());
+    assert!(cashu_mint::cron::FINISHED_WITHIN.as_secs() < crate::shutdown::WAIT_MIN.as_secs());
 
 const _: () =
-    assert!(scaffold::outbox::FINISHED_WITHIN.as_nanos() < crate::shutdown::WAIT_MIN.as_nanos());
+    assert!(cashu_mint::outbox::FINISHED_WITHIN.as_nanos() < crate::shutdown::WAIT_MIN.as_nanos());
 
 const _: () = assert!(telemetry::EXPORT_TIMEOUT.as_nanos() < crate::shutdown::FLUSH_MAX.as_nanos());
 
@@ -71,17 +71,17 @@ async fn serve(
         telemetry,
     } = settings;
     let (cipher, indexes) = (std::sync::Arc::new(cipher), std::sync::Arc::new(indexes));
-    let schedule = scaffold::cron::Schedule::new(scaffold::crons::CRONS)
+    let schedule = cashu_mint::cron::Schedule::new(cashu_mint::crons::CRONS)
         .map_err(|error| format!("crons: {error}"))?;
     let schedule = std::sync::Arc::new(schedule);
-    let outbox = scaffold::outbox::Outbox::new(scaffold::messages::HANDLERS)
+    let outbox = cashu_mint::outbox::Outbox::new(cashu_mint::messages::HANDLERS)
         .map_err(|error| format!("outbox: {error}"))?;
 
     let databases = crate::databases::Databases::build(database_url.expose());
     drop(database_url);
 
     let telemetry = telemetry::init(telemetry)?;
-    let mut watches = scaffold::watch::Builder::new();
+    let mut watches = cashu_mint::watch::Builder::new();
     let sample_watch = watches.hub::<features::samples::Archival>();
     let watches = watches.build();
     let admin = handlers::grpc::admin::AdminState {
@@ -191,20 +191,20 @@ async fn serve(
             draining.clone(),
         );
         let (cron_context, crons_draining) =
-            (scaffold::cron::Context { database: databases.crons.clone() }, draining.clone());
+            (cashu_mint::cron::Context { database: databases.crons.clone() }, draining.clone());
         tasks.spawn("crons", |stop| {
-            scaffold::cron::run(schedule, cron_context, crons_draining, stop)
+            cashu_mint::cron::run(schedule, cron_context, crons_draining, stop)
         });
-        let outbox_context = scaffold::outbox::Context { database: databases.outbox.clone() };
+        let outbox_context = cashu_mint::outbox::Context { database: databases.outbox.clone() };
         let outbox_sessions = databases.sessions.clone();
         let outbox_addresses = outbox.addresses();
         tasks.spawn("outbox", |stop| {
-            scaffold::outbox::run(outbox, outbox_context, outbox_sessions, stop)
+            cashu_mint::outbox::run(outbox, outbox_context, outbox_sessions, stop)
         });
         let (watch_database, watch_sessions) =
             (databases.public.clone(), databases.sessions.clone());
         tasks.spawn("watch", |stop| {
-            scaffold::watch::run(watches, watch_database, watch_sessions, stop)
+            cashu_mint::watch::run(watches, watch_database, watch_sessions, stop)
         });
         tasks.spawn("REST", |stop| serve::rest(rest, state, draining, stop.closed()));
         tasks.spawn("leader", |stop| {

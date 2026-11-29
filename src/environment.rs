@@ -461,7 +461,7 @@ mod tests {
     #[test]
     fn the_tracked_file_and_a_database_url_are_every_setting() {
         let files = files(include_str!("../.env"));
-        let process = process(&[("DATABASE_URL", "postgres://localhost/scaffold")]);
+        let process = process(&[("DATABASE_URL", "postgres://localhost/cashu_mint")]);
 
         let settings = crate::environment::Settings::from_sources(crate::environment::Sources {
             files,
@@ -469,7 +469,7 @@ mod tests {
         })
         .unwrap();
         assert_eq!(format!("{:?}", settings.database_url), "Secret(..)");
-        assert_eq!(settings.telemetry.service_name, "scaffold");
+        assert_eq!(settings.telemetry.service_name, "cashu-mint");
         assert_eq!(settings.telemetry.endpoints, telemetry::Endpoints::default());
         assert_eq!(settings.trusted_proxies, features::forwarded::TrustedProxies::none());
         assert_eq!(settings.relying_party.id(), "localhost");
@@ -478,7 +478,7 @@ mod tests {
 
     #[test]
     fn an_invalid_database_url_is_refused_in_settings_without_printing_it() {
-        let bad_url = "postgres://postgres:hunter2@127.0.0.1:not-a-port/scaffold";
+        let bad_url = "postgres://postgres:hunter2@127.0.0.1:not-a-port/cashu_mint";
         let error = crate::environment::Settings::from_sources(crate::environment::Sources {
             files: files(include_str!("../.env")),
             process: process(&[("DATABASE_URL", bad_url)]),
@@ -571,7 +571,7 @@ mod tests {
             "OTEL_EXPORTER_OTLP_HEADERS=authorization=Basic%20hunter2\n",
         );
         let process =
-            process(&[("DATABASE_URL", "postgres://scaffold:hunter2@localhost/scaffold")]);
+            process(&[("DATABASE_URL", "postgres://cashu_mint:hunter2@localhost/cashu_mint")]);
         let settings = crate::environment::Settings::from_sources(crate::environment::Sources {
             files: files(&text),
             process,
@@ -584,7 +584,7 @@ mod tests {
 
     #[test]
     fn a_signals_own_headers_are_refused() {
-        let database = ("DATABASE_URL", "postgres://localhost/scaffold");
+        let database = ("DATABASE_URL", "postgres://localhost/cashu_mint");
         for key in crate::environment::SIGNAL_HEADERS {
             let pairs = [database, (key, "authorization=Basic%20hunter2")];
             let environment = process(&pairs);

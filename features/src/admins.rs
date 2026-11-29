@@ -235,7 +235,7 @@ mod tests {
     }
 
     fn host() -> database::queries::admin_users::Host {
-        database::queries::admin_users::Host::try_from("scaffold-7d9f8b6c4-x2k8q".to_owned())
+        database::queries::admin_users::Host::try_from("cashu-mint-7d9f8b6c4-x2k8q".to_owned())
             .unwrap()
     }
 
@@ -315,7 +315,7 @@ mod tests {
         let [(public_id, email, email_blind_index, password_hash, created_on_host)] =
             <[_; 1]>::try_from(rows(&client).await).unwrap();
         assert_eq!(public_id, admin.created.public_id.to_string());
-        assert_eq!(created_on_host, "scaffold-7d9f8b6c4-x2k8q");
+        assert_eq!(created_on_host, "cashu-mint-7d9f8b6c4-x2k8q");
         for clear in
             [&b"Admin@Example.com"[..], b"admin@example.com", admin.password.expose().as_bytes()]
         {

@@ -6,10 +6,10 @@ use tonic::codegen::tokio_stream::StreamExt as _;
 
 pub const WATCH_STOPPING: &str = "the server is stopping: open the watch again";
 
-struct Scaffold;
+struct CashuMint;
 
 #[tonic::async_trait]
-impl crate::grpc::whole::public::ScaffoldService for Scaffold {
+impl crate::grpc::whole::public::CashuMintService for CashuMint {
     const PING_TRANSACTIONS: database::Budget = database::Budget::of(0);
 
     async fn ping(
@@ -115,7 +115,7 @@ impl<W: features::watch::Watch, M: Send + 'static> tonic::codegen::tokio_stream:
 
 #[must_use]
 pub fn routes(state: crate::state::AppState) -> tonic::service::Routes {
-    crate::grpc::whole::public::routes(Scaffold, samples::Samples::new(state))
+    crate::grpc::whole::public::routes(CashuMint, samples::Samples::new(state))
 }
 
 #[cfg(test)]

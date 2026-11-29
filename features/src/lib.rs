@@ -1,4 +1,4 @@
-pub const SERVICE_NAME: &str = "scaffold";
+pub const SERVICE_NAME: &str = "cashu-mint";
 
 pub mod admin_logs;
 pub mod admin_passkey_sign_in;

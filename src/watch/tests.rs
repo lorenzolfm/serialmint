@@ -306,7 +306,7 @@ async fn a_listen_marks_each_watched_key_as_changed() {
 async fn a_listen_that_fails_is_tried_again_after_a_pause() {
     let wait = database::WaitTimeout::new(std::time::Duration::from_secs(1)).unwrap();
     let nowhere: database_runtime::Url =
-        "postgres://scaffold@127.0.0.1:1/scaffold".parse().unwrap();
+        "postgres://cashu_mint@127.0.0.1:1/cashu_mint".parse().unwrap();
     let (database, _close_pool) = database_runtime::Database::build(
         &nowhere,
         database_runtime::PoolOptions::new("test", std::num::NonZeroU16::MIN, wait),

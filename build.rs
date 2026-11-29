@@ -1,7 +1,9 @@
 const PROTO_ROOT: &str = "proto";
 
-const PACKAGES: [(&str, bool); 2] =
-    [("proto/scaffold/v1/scaffold.proto", true), ("proto/scaffold/admin/v1/admin.proto", false)];
+const PACKAGES: [(&str, bool); 2] = [
+    ("proto/cashu_mint/v1/cashu_mint.proto", true),
+    ("proto/cashu_mint/admin/v1/admin.proto", false),
+];
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("cargo::rerun-if-changed={PROTO_ROOT}");

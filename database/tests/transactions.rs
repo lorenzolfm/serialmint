@@ -439,14 +439,14 @@ async fn a_read_that_returns_an_error_commits_and_a_write_rolls_back() {
 
     let read: Result<(), _> = database
         .read(async |connection| {
-            let set = set_config("scaffold.read", "set", false);
+            let set = set_config("cashu_mint.read", "set", false);
             diesel::select(set).load_one::<String>(connection).await?;
             Err(own_error())
         })
         .await;
     let written: Result<(), _> = database
         .write(async |connection| {
-            let set = set_config("scaffold.write", "set", false);
+            let set = set_config("cashu_mint.write", "set", false);
             diesel::select(set).load_one::<String>(connection).await?;
             Err(own_error())
         })
@@ -454,8 +454,9 @@ async fn a_read_that_returns_an_error_commits_and_a_write_rolls_back() {
     let settings = database
         .read(async |connection| {
             let setting = |name| diesel::select(current_setting(name, true));
-            let read = setting("scaffold.read").load_one::<Option<String>>(connection).await?;
-            let written = setting("scaffold.write").load_one::<Option<String>>(connection).await?;
+            let read = setting("cashu_mint.read").load_one::<Option<String>>(connection).await?;
+            let written =
+                setting("cashu_mint.write").load_one::<Option<String>>(connection).await?;
             Ok((read, written))
         })
         .await
@@ -922,7 +923,7 @@ async fn a_dropped_statement_that_the_server_takes_commits() {
 
 #[test]
 fn a_url_that_the_client_cannot_read_fails_the_build() {
-    let built = database_runtime::Url::parse("postgres://postgres:hunter2@127.0.0.1:x/scaffold");
+    let built = database_runtime::Url::parse("postgres://postgres:hunter2@127.0.0.1:x/cashu_mint");
 
     let Err(error) = built else { panic!("a port of `x` built") };
     let message = error.to_string();
@@ -932,7 +933,7 @@ fn a_url_that_the_client_cannot_read_fails_the_build() {
 
 #[test]
 fn a_url_past_its_length_limit_fails_the_build() {
-    let prefix = "postgres://postgres:hunter2@127.0.0.1:5432/scaffold?application_name=";
+    let prefix = "postgres://postgres:hunter2@127.0.0.1:5432/cashu_mint?application_name=";
     let at_limit =
         format!("{prefix}{}", "a".repeat(database_runtime::URL_BYTES_MAX - prefix.len()));
     assert_eq!(at_limit.len(), database_runtime::URL_BYTES_MAX);
@@ -951,10 +952,10 @@ fn a_url_past_its_length_limit_fails_the_build() {
 #[test]
 fn a_url_with_too_many_hosts_fails_the_build() {
     let hosts = vec!["127.0.0.1"; database_runtime::HOSTS_MAX].join(",");
-    let at_limit = format!("postgres://postgres:hunter2@{hosts}/scaffold");
+    let at_limit = format!("postgres://postgres:hunter2@{hosts}/cashu_mint");
     assert!(database_runtime::Url::parse(&at_limit).is_ok());
 
-    let past_limit = format!("postgres://postgres:hunter2@{hosts},127.0.0.1/scaffold");
+    let past_limit = format!("postgres://postgres:hunter2@{hosts},127.0.0.1/cashu_mint");
     let Err(error) = database_runtime::Url::parse(&past_limit) else {
         panic!("a URL past HOSTS_MAX built");
     };
@@ -977,7 +978,8 @@ fn a_url_with_too_many_hostaddrs_or_mismatched_hostaddrs_fails_the_build() {
     assert!(message.contains(&database_runtime::HOSTS_MAX.to_string()), "{message}");
     assert!(!message.contains("hunter2"), "{message}");
 
-    let mismatched = "postgres://postgres:hunter2@127.0.0.1/scaffold?hostaddr=127.0.0.1,127.0.0.2";
+    let mismatched =
+        "postgres://postgres:hunter2@127.0.0.1/cashu_mint?hostaddr=127.0.0.1,127.0.0.2";
     let Err(error) = database_runtime::Url::parse(mismatched) else {
         panic!("mismatched hosts and hostaddrs built");
     };
@@ -993,7 +995,7 @@ fn a_url_with_a_hostaddr_alone_builds() {
 
 #[test]
 fn a_url_that_names_no_host_or_an_empty_host_fails_the_build() {
-    for url in ["", "dbname=scaffold password=hunter2", "postgres://,"] {
+    for url in ["", "dbname=cashu_mint password=hunter2", "postgres://,"] {
         let built = database_runtime::Url::parse(url);
 
         let Err(error) = built else { panic!("{url:?} built") };
@@ -1002,9 +1004,9 @@ fn a_url_that_names_no_host_or_an_empty_host_fails_the_build() {
     }
 
     for url in [
-        "postgres://,127.0.0.1/scaffold",
-        "postgres://127.0.0.1,/scaffold",
-        "postgres://postgres:hunter2@,127.0.0.1/scaffold",
+        "postgres://,127.0.0.1/cashu_mint",
+        "postgres://127.0.0.1,/cashu_mint",
+        "postgres://postgres:hunter2@,127.0.0.1/cashu_mint",
     ] {
         let Err(error) = database_runtime::Url::parse(url) else { panic!("{url:?} built") };
         let message = error.to_string();
@@ -1016,7 +1018,8 @@ fn a_url_that_names_no_host_or_an_empty_host_fails_the_build() {
 #[test]
 fn a_url_that_requires_tls_fails_the_build() {
     for setting in ["sslmode", "channel_binding"] {
-        let url = format!("postgres://postgres:hunter2@127.0.0.1:5432/scaffold?{setting}=require");
+        let url =
+            format!("postgres://postgres:hunter2@127.0.0.1:5432/cashu_mint?{setting}=require");
         let built = database_runtime::Url::parse(&url);
 
         let Err(error) = built else { panic!("{setting}=require built") };
@@ -1039,7 +1042,8 @@ fn pool_options_keeps_its_fields_and_computes_its_checkout_max() {
     assert_eq!(options.connections_max(), max_connections);
     assert_eq!(options.wait_max(), max_wait);
     assert_eq!(options.checkout_max(), max_wait.get() * database_runtime::WAIT_PHASES);
-    let url = database_runtime::Url::parse("postgres://postgres@127.0.0.1:5432/scaffold").unwrap();
+    let url =
+        database_runtime::Url::parse("postgres://postgres@127.0.0.1:5432/cashu_mint").unwrap();
     let (_database, closer) = database_runtime::Database::build(&url, options);
     closer.close();
 
@@ -1215,7 +1219,7 @@ async fn a_server_that_never_answers_is_given_up_on_at_the_timeout() {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let url: database_runtime::Url =
-        format!("postgres://postgres@127.0.0.1:{port}/scaffold").parse().unwrap();
+        format!("postgres://postgres@127.0.0.1:{port}/cashu_mint").parse().unwrap();
     let (database, _close) = database_runtime::Database::build_with_budgeting(
         &url,
         database_runtime::PoolOptions::new("test", ONE, WAIT_SHORT),

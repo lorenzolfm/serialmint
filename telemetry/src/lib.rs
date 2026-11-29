@@ -346,9 +346,9 @@ mod tests {
     #[test]
     fn what_is_exported_is_info_and_up_and_nothing_of_the_exporters() {
         let exported = crate::exported();
-        assert!(exported.would_enable("scaffold::rest", &tracing::Level::INFO));
+        assert!(exported.would_enable("cashu_mint::rest", &tracing::Level::INFO));
         assert!(exported.would_enable("database", &tracing::Level::ERROR));
-        assert!(!exported.would_enable("scaffold", &tracing::Level::DEBUG));
+        assert!(!exported.would_enable("cashu_mint", &tracing::Level::DEBUG));
         for target in [
             "opentelemetry",
             "opentelemetry_sdk",
@@ -516,7 +516,7 @@ mod tests {
         };
 
         let hidden = Lines::default();
-        assert_eq!(panics("scaffold=debug", &hidden), ["outside a span", "in a span"]);
+        assert_eq!(panics("cashu_mint=debug", &hidden), ["outside a span", "in a span"]);
         assert!(hidden.0.lock().unwrap().is_empty());
 
         let written = Lines::default();

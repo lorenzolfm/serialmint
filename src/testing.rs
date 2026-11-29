@@ -54,11 +54,12 @@ impl Served {
         let (sessions, _close_sessions) =
             database_runtime::Sessions::new(test_database.database_url());
         let cipher = std::sync::Arc::new(seal::testing::cipher());
-        let mut watches = scaffold::watch::Builder::bounded(STREAMS_MAX, IDLE_MAX);
+        let mut watches = cashu_mint::watch::Builder::bounded(STREAMS_MAX, IDLE_MAX);
         let sample_watch = watches.hub();
         let watches = watches.build();
         let indexes = std::sync::Arc::new(blind_index::testing::indexes());
-        let schedule = std::sync::Arc::new(scaffold::cron::Schedule::new(scaffold::crons::CRONS)?);
+        let schedule =
+            std::sync::Arc::new(cashu_mint::cron::Schedule::new(cashu_mint::crons::CRONS)?);
         let admin = handlers::grpc::admin::AdminState {
             database: pool.clone(),
             cipher: std::sync::Arc::clone(&cipher),
@@ -74,7 +75,7 @@ impl Served {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let address: std::net::SocketAddr = listener.local_addr()?;
         let mut tasks = stop::Tasks::new();
-        tasks.spawn("watch", |stop| scaffold::watch::run(watches, database, sessions, stop));
+        tasks.spawn("watch", |stop| cashu_mint::watch::run(watches, database, sessions, stop));
         let (draining, drain) = stop::Draining::within(&tasks);
         let serve =
             crate::serve::grpc(listener, state.clone(), draining.clone(), std::future::pending());
