@@ -91,6 +91,7 @@ pub struct StoredProof {
     amount: crate::queries::Denomination,
     witness: Option<ProofWitness>,
     seen_at: time::OffsetDateTime,
+    melt_quote_id: Option<crate::types::MeltQuoteId>,
     state: ProofState,
 }
 
@@ -124,6 +125,11 @@ impl StoredProof {
     pub const fn seen_at(&self) -> time::OffsetDateTime {
         self.seen_at
     }
+
+    #[must_use]
+    pub const fn melt_quote_id(&self) -> Option<crate::types::MeltQuoteId> {
+        self.melt_quote_id
+    }
 }
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
@@ -135,21 +141,23 @@ struct Row {
     witness: Option<crate::types::NonEmptyText>,
     seen_at: time::OffsetDateTime,
     spent_at: Option<time::OffsetDateTime>,
+    melt_quote_id: Option<crate::types::MeltQuoteId>,
 }
 
 impl Row {
     fn into_stored(self) -> StoredProof {
-        let Self { hashed_secret, keyset_id, amount, witness, seen_at, spent_at } = self;
+        let Self { hashed_secret, keyset_id, amount, witness, seen_at, spent_at, melt_quote_id } =
+            self;
         let amount_u64 =
             u64::try_from(*amount).unwrap_or_else(|_| unreachable!("positive_bigint fits in u64"));
         let amount = crate::queries::Denomination::new(amount_u64)
             .unwrap_or_else(|error| unreachable!("SQL enforces power-of-two amount: {error}"));
-        let state = match spent_at {
-            Some(at) => {
-                assert!(at >= seen_at, "SQL enforces spent_at >= seen_at");
-                ProofState::Spent { at }
-            },
-            None => ProofState::Pending,
+        let state = if let Some(at) = spent_at {
+            assert!(at >= seen_at, "SQL enforces spent_at >= seen_at");
+            ProofState::Spent { at }
+        } else {
+            assert!(melt_quote_id.is_some(), "SQL enforces pending proof has melt_quote_id");
+            ProofState::Pending
         };
         let witness = witness.map(|text| {
             ProofWitness::try_from(text.into_string())
@@ -161,6 +169,7 @@ impl Row {
             amount,
             witness,
             seen_at,
+            melt_quote_id,
             state,
         }
     }
@@ -231,4 +240,81 @@ pub async fn insert_spent(
         .values(rows)
         .execute_exact(connection, expected)
         .await
+}
+
+pub async fn insert_pending(
+    connection: &mut crate::WriteConnection<'_>,
+    melt_quote_id: crate::types::MeltQuoteId,
+    proofs: &[NewSpentProof],
+) -> Result<(), crate::Error> {
+    assert!(!proofs.is_empty(), "insert_pending requires at least one proof");
+    assert!(
+        proofs.len() <= usize::from(BATCH_MAX.get()),
+        "proofs length {} exceeded BATCH_MAX",
+        proofs.len()
+    );
+    let expected = proofs.len();
+    let now = connection.now();
+    let rows: Vec<_> = proofs
+        .iter()
+        .map(|proof| {
+            (
+                crate::schema::proofs::hashed_secret
+                    .eq(crate::queries::cashu_types::StoredPoint::new(proof.hashed_secret)),
+                crate::schema::proofs::keyset_id.eq(proof.keyset_row_id),
+                crate::schema::proofs::amount.eq(proof.amount.as_positive_bigint()),
+                crate::schema::proofs::secret.eq(&proof.secret.0),
+                crate::schema::proofs::signature
+                    .eq(crate::queries::cashu_types::StoredPoint::new(proof.signature)),
+                crate::schema::proofs::witness.eq(proof.witness.as_ref().map(|witness| &witness.0)),
+                crate::schema::proofs::seen_at.eq(now),
+                crate::schema::proofs::spent_at.eq(None::<crate::TransactionAt>),
+                crate::schema::proofs::melt_quote_id.eq(Some(melt_quote_id)),
+            )
+        })
+        .collect();
+    diesel::insert_into(crate::schema::proofs::table)
+        .values(rows)
+        .execute_exact(connection, expected)
+        .await
+}
+
+pub async fn find_by_melt_quote(
+    connection: &mut crate::ReadConnection<'_>,
+    melt_quote_id: crate::types::MeltQuoteId,
+) -> Result<Vec<StoredProof>, crate::Error> {
+    let rows: Vec<Row> = crate::schema::proofs::table
+        .filter(crate::schema::proofs::melt_quote_id.eq(Some(melt_quote_id)))
+        .order(crate::schema::proofs::hashed_secret)
+        .select(Row::as_select())
+        .load_at_most(connection, BATCH_MAX.get())
+        .await?;
+    Ok(rows.into_iter().map(Row::into_stored).collect())
+}
+
+pub async fn mark_spent_by_melt_quote(
+    connection: &mut crate::WriteConnection<'_>,
+    melt_quote_id: crate::types::MeltQuoteId,
+    spent_at: time::OffsetDateTime,
+    expected_count: usize,
+) -> Result<(), crate::Error> {
+    assert!(expected_count > 0, "mark_spent_by_melt_quote requires at least one proof");
+    assert!(expected_count <= usize::from(BATCH_MAX.get()), "expected_count exceeds BATCH_MAX");
+    let target = crate::schema::proofs::table
+        .filter(crate::schema::proofs::melt_quote_id.eq(Some(melt_quote_id)))
+        .filter(crate::schema::proofs::spent_at.is_null());
+    diesel::update(target)
+        .set(crate::schema::proofs::spent_at.eq(Some(spent_at)))
+        .execute_exact(connection, expected_count)
+        .await
+}
+
+pub async fn delete_pending_by_melt_quote(
+    connection: &mut crate::WriteConnection<'_>,
+    melt_quote_id: crate::types::MeltQuoteId,
+) -> Result<usize, crate::Error> {
+    let target = crate::schema::proofs::table
+        .filter(crate::schema::proofs::melt_quote_id.eq(Some(melt_quote_id)))
+        .filter(crate::schema::proofs::spent_at.is_null());
+    diesel::delete(target).execute_at_most(connection, usize::from(BATCH_MAX.get())).await
 }

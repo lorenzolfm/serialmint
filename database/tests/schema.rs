@@ -1958,7 +1958,7 @@ async fn proofs_and_blind_signatures_enforce_amount_length_and_timestamp_bounds(
         ),
         (
             "proof with infinite seen_at",
-            "UPDATE proofs SET seen_at = 'infinity', spent_at = NULL",
+            "UPDATE proofs SET seen_at = '-infinity'",
             tokio_postgres::error::SqlState::CHECK_VIOLATION,
             Some("proofs_timestamps_finite"),
         ),
@@ -2257,6 +2257,212 @@ async fn mint_quotes_and_lightning_cursor_refuse_every_illegal_state() {
              )",
             tokio_postgres::error::SqlState::FOREIGN_KEY_VIOLATION,
             Some("blind_signatures_mint_quote_id_fkey"),
+        ),
+    ];
+
+    let mut wrong = Vec::new();
+    for (label, statement, expected_state, expected_constraint) in refusals {
+        let ran = client.batch_execute(&format!("BEGIN; {statement}; ROLLBACK")).await;
+        let refused = ran
+            .as_ref()
+            .err()
+            .and_then(|error| error.as_db_error())
+            .map(|error| (error.code(), error.constraint()));
+        if refused != Some((&expected_state, expected_constraint)) {
+            wrong.push(format!(
+                "{label}: expected ({expected_state:?}, {expected_constraint:?}), got {ran:?}"
+            ));
+        }
+        client.batch_execute("ROLLBACK").await.unwrap();
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[tokio::test]
+async fn melt_quotes_and_change_outputs_refuse_every_illegal_state() {
+    let (_database, client) = setup().await.unwrap();
+    client
+        .batch_execute(
+            "INSERT INTO keysets (
+               keyset_id, unit, derivation_index, input_fee_parts_per_thousand,
+               created_at, deactivated_at, created_by_admin_user_id,
+               created_by_attempt_id, deactivated_by_admin_user_id, deactivated_by_attempt_id
+             ) VALUES (
+               decode('0001020304050607', 'hex'),
+               'sat',
+               0,
+               0,
+               '2026-11-29 12:00:00+00',
+               NULL,
+               NULL,
+               NULL,
+               NULL,
+               NULL
+             );
+             INSERT INTO mint_quotes (
+               quote_sha256, unit, amount, description, created_at, expires_at, updated_at,
+               request, payment_hash, amount_paid, amount_issued, paid_at, issued_at
+             ) VALUES (
+               decode(repeat('11', 32), 'hex'),
+               'sat',
+               100,
+               NULL,
+               '2026-11-29 12:00:00+00',
+               '2026-11-29 12:10:00+00',
+               '2026-11-29 12:00:00+00',
+               NULL,
+               NULL,
+               0,
+               0,
+               NULL,
+               NULL
+             );
+             INSERT INTO melt_quotes (
+               quote_sha256, unit, amount, fee_reserve, request, payment_hash,
+               created_at, expires_at, pending_at, paid_at, fee_paid, preimage, state_version
+             ) VALUES (
+               decode(repeat('44', 32), 'hex'),
+               'sat',
+               100,
+               2,
+               'lnbc100n1p0testmelt',
+               decode(repeat('55', 32), 'hex'),
+               '2026-11-29 12:00:00+00',
+               '2026-11-29 12:10:00+00',
+               NULL,
+               NULL,
+               NULL,
+               NULL,
+               0
+             )",
+        )
+        .await
+        .unwrap();
+
+    let refusals = [
+        (
+            "payment_preimage not 32 bytes",
+            "UPDATE melt_quotes
+               SET pending_at = created_at,
+                   paid_at = created_at,
+                   fee_paid = 1,
+                   preimage = decode(repeat('aa', 31), 'hex')",
+            tokio_postgres::error::SqlState::CHECK_VIOLATION,
+            Some("payment_preimage_32_bytes"),
+        ),
+        (
+            "melt quote paid without pending_at",
+            "UPDATE melt_quotes
+               SET paid_at = created_at,
+                   fee_paid = 1,
+                   preimage = decode(repeat('aa', 32), 'hex')",
+            tokio_postgres::error::SqlState::CHECK_VIOLATION,
+            Some("melt_quotes_paid_state"),
+        ),
+        (
+            "melt quote paid without preimage",
+            "UPDATE melt_quotes
+               SET pending_at = created_at,
+                   paid_at = created_at,
+                   fee_paid = 1",
+            tokio_postgres::error::SqlState::CHECK_VIOLATION,
+            Some("melt_quotes_paid_state"),
+        ),
+        (
+            "melt quote expires before created_at",
+            "UPDATE melt_quotes SET expires_at = created_at",
+            tokio_postgres::error::SqlState::CHECK_VIOLATION,
+            Some("melt_quotes_expires_after_created"),
+        ),
+        (
+            "melt quote pending before created_at",
+            "UPDATE melt_quotes SET pending_at = created_at - INTERVAL '1 second'",
+            tokio_postgres::error::SqlState::CHECK_VIOLATION,
+            Some("melt_quotes_pending_after_created"),
+        ),
+        (
+            "melt quote paid before pending_at",
+            "UPDATE melt_quotes
+               SET pending_at = created_at + INTERVAL '5 seconds',
+                   paid_at = created_at + INTERVAL '4 seconds',
+                   fee_paid = 1,
+                   preimage = decode(repeat('aa', 32), 'hex')",
+            tokio_postgres::error::SqlState::CHECK_VIOLATION,
+            Some("melt_quotes_paid_state"),
+        ),
+        (
+            "two active melt quotes for same payment_hash",
+            "UPDATE melt_quotes SET pending_at = created_at;
+             INSERT INTO melt_quotes (
+               quote_sha256, unit, amount, fee_reserve, request, payment_hash,
+               created_at, expires_at, pending_at, paid_at, fee_paid, preimage, state_version
+             ) VALUES (
+               decode(repeat('66', 32), 'hex'),
+               'sat',
+               100,
+               2,
+               'lnbc100n1p0testmelt',
+               decode(repeat('55', 32), 'hex'),
+               '2026-11-29 12:00:00+00',
+               '2026-11-29 12:10:00+00',
+               '2026-11-29 12:00:01+00',
+               NULL,
+               NULL,
+               NULL,
+               1
+             )",
+            tokio_postgres::error::SqlState::UNIQUE_VIOLATION,
+            Some("melt_quotes_active_payment_hash"),
+        ),
+        (
+            "melt_change_outputs slot past 100",
+            "INSERT INTO melt_change_outputs (melt_quote_id, slot, blinded_message, keyset_id)
+             VALUES (
+               (SELECT id FROM melt_quotes LIMIT 1),
+               101,
+               decode('02' || repeat('11', 32), 'hex'),
+               (SELECT id FROM keysets LIMIT 1)
+             )",
+            tokio_postgres::error::SqlState::CHECK_VIOLATION,
+            Some("melt_change_outputs_slot_bounds"),
+        ),
+        (
+            "proof neither spent nor held by a melt quote",
+            "INSERT INTO proofs (
+               hashed_secret, keyset_id, amount, secret, signature, witness,
+               seen_at, spent_at, melt_quote_id
+             ) VALUES (
+               decode('02' || repeat('11', 32), 'hex'),
+               (SELECT id FROM keysets LIMIT 1),
+               1,
+               'secret-neither',
+               decode('02' || repeat('22', 32), 'hex'),
+               NULL,
+               '2026-11-29 12:00:00+00',
+               NULL,
+               NULL
+             )",
+            tokio_postgres::error::SqlState::CHECK_VIOLATION,
+            Some("proofs_spent_or_pending"),
+        ),
+        (
+            "blind_signatures carrying both mint_quote_id and melt_quote_id",
+            "INSERT INTO blind_signatures (
+               blinded_message, keyset_id, amount, blinded_signature,
+               dleq_challenge, dleq_response, created_at, mint_quote_id, melt_quote_id
+             ) VALUES (
+               decode('02' || repeat('11', 32), 'hex'),
+               (SELECT id FROM keysets LIMIT 1),
+               1,
+               decode('02' || repeat('22', 32), 'hex'),
+               decode(repeat('01', 32), 'hex'),
+               decode(repeat('02', 32), 'hex'),
+               '2026-11-29 12:00:00+00',
+               (SELECT id FROM mint_quotes LIMIT 1),
+               (SELECT id FROM melt_quotes LIMIT 1)
+             )",
+            tokio_postgres::error::SqlState::CHECK_VIOLATION,
+            Some("blind_signatures_at_most_one_quote"),
         ),
     ];
 
