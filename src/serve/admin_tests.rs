@@ -830,7 +830,7 @@ async fn each_method_of_the_service_writes_one_log_answered_with_its_code() {
         answered.push((None, format!("/{method}"), Some(code_of(&result))));
     }
 
-    assert_eq!(methods.len(), 19, "{methods:?}");
+    assert_eq!(methods.len(), 20, "{methods:?}");
     assert_eq!(logs(&served).await, answered);
     assert!(answered.iter().any(|(_, _, code)| *code != Some(0)), "{answered:?}");
 }
@@ -866,7 +866,7 @@ async fn each_method_that_takes_a_session_logs_the_session_of_its_token() {
         logged.push((named, path, Some(code_of(&result))));
     }
 
-    assert_eq!(methods.len(), 19, "{methods:?}");
+    assert_eq!(methods.len(), 20, "{methods:?}");
     assert_eq!(logs(&served).await, logged);
 }
 
@@ -1413,6 +1413,7 @@ fn the_oneofs_of_a_response_are_a_permission_s_a_cron_s_and_a_sample_s_archival(
             (path("ListPermissions"), "permissions.granter".to_owned()),
             (path("ListPermissions"), "permissions.granted_by.expiry".to_owned()),
             (path("ListCrons"), "crons.switch".to_owned()),
+            (path("RotateKeyset"), "unit".to_owned()),
         ]
     );
     assert_eq!(

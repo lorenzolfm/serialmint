@@ -1617,3 +1617,439 @@ async fn an_open_session_is_of_an_active_admin_and_its_succeeded_sign_in() {
         ))
     );
 }
+
+#[tokio::test]
+async fn mint_unit_all_names_every_label_of_the_mint_unit_enum() {
+    let (_test_database, client) = setup().await.unwrap();
+    let rows = client.query("SELECT unnest(enum_range(NULL::mint_unit))::text", &[]).await.unwrap();
+    let labels: Vec<String> = rows.iter().map(|row| row.get(0)).collect();
+    let all: Vec<&str> =
+        database::queries::keysets::MintUnit::ALL.iter().map(|unit| unit.as_str()).collect();
+    assert_eq!(labels, all);
+}
+
+#[tokio::test]
+async fn keysets_enforce_one_active_per_unit_and_provenance() {
+    let (_test_database, client) = setup().await.unwrap();
+
+    let initial = "
+        INSERT INTO keysets (
+          keyset_id, unit, derivation_index, input_fee_parts_per_thousand, created_at
+        ) VALUES (
+          decode('01' || repeat('aa', 32), 'hex'), 'sat', 0, 0, '2026-11-29 12:00:00+00'
+        )";
+    client.batch_execute(initial).await.unwrap();
+
+    let mut wrong = Vec::new();
+    for column in
+        ["keyset_id", "unit", "derivation_index", "input_fee_parts_per_thousand", "created_at"]
+    {
+        let statement = format!("BEGIN; UPDATE keysets SET {column} = NULL; ROLLBACK");
+        let ran = client.batch_execute(&statement).await;
+        let refused = ran
+            .as_ref()
+            .err()
+            .and_then(|error| error.as_db_error())
+            .map(tokio_postgres::error::DbError::code);
+        if refused != Some(&tokio_postgres::error::SqlState::NOT_NULL_VIOLATION) {
+            wrong.push(format!("keysets.{column} NOT NULL: got {ran:?}"));
+        }
+        client.batch_execute("ROLLBACK").await.unwrap();
+    }
+
+    let derivation_index_past_max = format!(
+        "INSERT INTO admin_user_auth_attempts (
+               admin_user_id, kind, method, outcome, client_address, at
+             )
+             SELECT id, 'rotate_keyset', 'password', 'succeeded', '203.0.113.7',
+               '2026-11-29 12:01:00+00'
+             FROM admin_users;
+             UPDATE keysets SET
+               deactivated_at = '2026-11-29 12:01:00+00',
+               deactivated_by_admin_user_id = (SELECT min(id) FROM admin_users),
+               deactivated_by_attempt_id = (SELECT max(id) FROM admin_user_auth_attempts);
+             INSERT INTO keysets (
+               keyset_id, unit, derivation_index, input_fee_parts_per_thousand, created_at,
+               created_by_admin_user_id, created_by_attempt_id
+             )
+             SELECT decode('01' || repeat('bb', 32), 'hex'), 'sat', {past_max}, 0,
+               '2026-11-29 12:01:00+00', id, (SELECT max(id) FROM admin_user_auth_attempts)
+             FROM admin_users",
+        past_max = database::queries::keysets::DERIVATION_INDEX_MAX + 1,
+    );
+    let input_fee_past_max = format!(
+        "UPDATE keysets SET input_fee_parts_per_thousand = {past_max}",
+        past_max = database::queries::keysets::INPUT_FEE_PARTS_PER_THOUSAND_MAX + 1,
+    );
+    let refusals = [
+        (
+            "a second active keyset for the same unit",
+            "INSERT INTO admin_user_auth_attempts (
+               admin_user_id, kind, method, outcome, client_address, at
+             )
+             SELECT id, 'rotate_keyset', 'password', 'succeeded', '203.0.113.7',
+               '2026-11-29 12:01:00+00'
+             FROM admin_users;
+             INSERT INTO keysets (
+               keyset_id, unit, derivation_index, input_fee_parts_per_thousand, created_at,
+               created_by_admin_user_id, created_by_attempt_id
+             )
+             SELECT decode('01' || repeat('bb', 32), 'hex'), 'sat', 1, 100,
+               '2026-11-29 12:01:00+00', id, (SELECT max(id) FROM admin_user_auth_attempts)
+             FROM admin_users",
+            tokio_postgres::error::SqlState::UNIQUE_VIOLATION,
+            Some("keysets_one_active_per_unit"),
+        ),
+        (
+            "a duplicate keyset_id after deactivation",
+            "INSERT INTO admin_user_auth_attempts (
+               admin_user_id, kind, method, outcome, client_address, at
+             )
+             SELECT id, 'rotate_keyset', 'password', 'succeeded', '203.0.113.7',
+               '2026-11-29 12:01:00+00'
+             FROM admin_users;
+             UPDATE keysets SET
+               deactivated_at = '2026-11-29 12:01:00+00',
+               deactivated_by_admin_user_id = (SELECT min(id) FROM admin_users),
+               deactivated_by_attempt_id = (SELECT max(id) FROM admin_user_auth_attempts);
+             INSERT INTO keysets (
+               keyset_id, unit, derivation_index, input_fee_parts_per_thousand, created_at,
+               created_by_admin_user_id, created_by_attempt_id
+             )
+             SELECT decode('01' || repeat('aa', 32), 'hex'), 'sat', 1, 0,
+               '2026-11-29 12:01:00+00', id, (SELECT max(id) FROM admin_user_auth_attempts)
+             FROM admin_users",
+            tokio_postgres::error::SqlState::UNIQUE_VIOLATION,
+            Some("keysets_keyset_id_unique"),
+        ),
+        (
+            "a duplicate derivation_index for the same unit",
+            "INSERT INTO admin_user_auth_attempts (
+               admin_user_id, kind, method, outcome, client_address, at
+             )
+             SELECT id, 'rotate_keyset', 'password', 'succeeded', '203.0.113.7',
+               '2026-11-29 12:01:00+00'
+             FROM admin_users;
+             UPDATE keysets SET
+               deactivated_at = '2026-11-29 12:01:00+00',
+               deactivated_by_admin_user_id = (SELECT min(id) FROM admin_users),
+               deactivated_by_attempt_id = (SELECT max(id) FROM admin_user_auth_attempts);
+             INSERT INTO keysets (
+               keyset_id, unit, derivation_index, input_fee_parts_per_thousand, created_at
+             ) VALUES (
+               decode('01' || repeat('cc', 32), 'hex'), 'sat', 0, 0, '2026-11-29 12:01:00+00'
+             )",
+            tokio_postgres::error::SqlState::UNIQUE_VIOLATION,
+            Some("keysets_derivation_index_unique"),
+        ),
+        (
+            "a derivation_index at the cap",
+            derivation_index_past_max.as_str(),
+            tokio_postgres::error::SqlState::CHECK_VIOLATION,
+            Some("keyset_derivation_index_bounds"),
+        ),
+        (
+            "a negative derivation_index",
+            "UPDATE keysets SET derivation_index = -1",
+            tokio_postgres::error::SqlState::CHECK_VIOLATION,
+            Some("keyset_derivation_index_bounds"),
+        ),
+        (
+            "a fee above the cap",
+            input_fee_past_max.as_str(),
+            tokio_postgres::error::SqlState::CHECK_VIOLATION,
+            Some("keyset_input_fee_bounds"),
+        ),
+        (
+            "a negative fee",
+            "UPDATE keysets SET input_fee_parts_per_thousand = -1",
+            tokio_postgres::error::SqlState::CHECK_VIOLATION,
+            Some("keyset_input_fee_bounds"),
+        ),
+        (
+            "a v1 keyset id",
+            "UPDATE keysets SET keyset_id = decode('00' || repeat('aa', 7), 'hex')",
+            tokio_postgres::error::SqlState::CHECK_VIOLATION,
+            Some("keysets_v2_id"),
+        ),
+        (
+            "an infinite created_at",
+            "UPDATE keysets SET created_at = 'infinity'",
+            tokio_postgres::error::SqlState::CHECK_VIOLATION,
+            Some("keysets_timestamps_finite"),
+        ),
+        (
+            "an initial keyset with an admin creator",
+            "UPDATE keysets SET created_by_admin_user_id = (SELECT min(id) FROM admin_users),
+               created_by_attempt_id = (SELECT max(id) FROM admin_user_auth_attempts)",
+            tokio_postgres::error::SqlState::CHECK_VIOLATION,
+            Some("keysets_initial_without_admin"),
+        ),
+        (
+            "a non-initial keyset without an admin creator",
+            "UPDATE keysets SET derivation_index = 1",
+            tokio_postgres::error::SqlState::CHECK_VIOLATION,
+            Some("keysets_initial_without_admin"),
+        ),
+        (
+            "a keyset created with admin but no attempt",
+            "UPDATE keysets SET derivation_index = 1,
+               created_by_admin_user_id = (SELECT min(id) FROM admin_users)",
+            tokio_postgres::error::SqlState::CHECK_VIOLATION,
+            Some("keysets_created_with_its_attempt"),
+        ),
+        (
+            "a keyset deactivated before creation",
+            "INSERT INTO admin_user_auth_attempts (
+               admin_user_id, kind, method, outcome, client_address, at
+             )
+             SELECT id, 'rotate_keyset', 'password', 'succeeded', '203.0.113.7',
+               '2026-11-29 11:59:59+00'
+             FROM admin_users;
+             UPDATE keysets SET deactivated_at = '2026-11-29 11:59:59+00',
+               deactivated_by_admin_user_id = (SELECT min(id) FROM admin_users),
+               deactivated_by_attempt_id = (SELECT max(id) FROM admin_user_auth_attempts)",
+            tokio_postgres::error::SqlState::CHECK_VIOLATION,
+            Some("keysets_deactivated_after_created"),
+        ),
+        (
+            "a keyset deactivated without admin provenance",
+            "UPDATE keysets SET deactivated_at = created_at",
+            tokio_postgres::error::SqlState::CHECK_VIOLATION,
+            Some("keysets_deactivated_with_its_admin"),
+        ),
+        (
+            "a keyset deactivated with admin but no attempt",
+            "UPDATE keysets SET deactivated_at = created_at,
+               deactivated_by_admin_user_id = (SELECT min(id) FROM admin_users)",
+            tokio_postgres::error::SqlState::CHECK_VIOLATION,
+            Some("keysets_deactivated_with_its_attempt"),
+        ),
+        (
+            "a keyset referencing a failed attempt for creation",
+            "INSERT INTO admin_user_auth_attempts (
+               admin_user_id, kind, method, outcome, client_address, at
+             )
+             SELECT id, 'rotate_keyset', 'password', 'succeeded', '203.0.113.7',
+               '2026-11-29 12:01:00+00'
+             FROM admin_users;
+             UPDATE keysets SET
+               deactivated_at = '2026-11-29 12:01:00+00',
+               deactivated_by_admin_user_id = (SELECT min(id) FROM admin_users),
+               deactivated_by_attempt_id = (SELECT max(id) FROM admin_user_auth_attempts);
+             INSERT INTO admin_user_auth_attempts (
+               admin_user_id, kind, method, outcome, client_address, at
+             )
+             SELECT id, 'rotate_keyset', 'password', 'wrong_password', '203.0.113.7',
+               '2026-11-29 12:02:00+00'
+             FROM admin_users;
+             INSERT INTO keysets (
+               keyset_id, unit, derivation_index, input_fee_parts_per_thousand, created_at,
+               created_by_admin_user_id, created_by_attempt_id
+             )
+             SELECT decode('01' || repeat('dd', 32), 'hex'), 'sat', 1, 0,
+               '2026-11-29 12:02:00+00', id, (SELECT max(id) FROM admin_user_auth_attempts)
+             FROM admin_users",
+            tokio_postgres::error::SqlState::FOREIGN_KEY_VIOLATION,
+            Some("keysets_created_by_succeeded_attempt"),
+        ),
+        (
+            "a keyset referencing a failed attempt for deactivation",
+            "INSERT INTO admin_user_auth_attempts (
+               admin_user_id, kind, method, outcome, client_address, at
+             )
+             SELECT id, 'rotate_keyset', 'password', 'wrong_password', '203.0.113.7',
+               '2026-11-29 12:01:00+00'
+             FROM admin_users;
+             UPDATE keysets SET
+               deactivated_at = '2026-11-29 12:01:00+00',
+               deactivated_by_admin_user_id = (SELECT min(id) FROM admin_users),
+               deactivated_by_attempt_id = (SELECT max(id) FROM admin_user_auth_attempts)",
+            tokio_postgres::error::SqlState::FOREIGN_KEY_VIOLATION,
+            Some("keysets_deactivated_by_succeeded_attempt"),
+        ),
+        (
+            "a keyset created and deactivated by the same attempt",
+            "INSERT INTO admin_user_auth_attempts (
+               admin_user_id, kind, method, outcome, client_address, at
+             )
+             SELECT id, 'rotate_keyset', 'password', 'succeeded', '203.0.113.7',
+               '2026-11-29 12:01:00+00'
+             FROM admin_users;
+             UPDATE keysets SET
+               deactivated_at = '2026-11-29 12:01:00+00',
+               deactivated_by_admin_user_id = (SELECT min(id) FROM admin_users),
+               deactivated_by_attempt_id = (SELECT max(id) FROM admin_user_auth_attempts);
+             INSERT INTO admin_user_auth_attempts (
+               admin_user_id, kind, method, outcome, client_address, at
+             )
+             SELECT id, 'rotate_keyset', 'password', 'succeeded', '203.0.113.7',
+               '2026-11-29 12:02:00+00'
+             FROM admin_users;
+             INSERT INTO keysets (
+               keyset_id, unit, derivation_index, input_fee_parts_per_thousand, created_at,
+               created_by_admin_user_id, created_by_attempt_id,
+               deactivated_at, deactivated_by_admin_user_id, deactivated_by_attempt_id
+             )
+             SELECT decode('01' || repeat('ee', 32), 'hex'), 'sat', 1, 0,
+               '2026-11-29 12:02:00+00', id, (SELECT max(id) FROM admin_user_auth_attempts),
+               '2026-11-29 12:02:00+00', id, (SELECT max(id) FROM admin_user_auth_attempts)
+             FROM admin_users",
+            tokio_postgres::error::SqlState::CHECK_VIOLATION,
+            Some("keysets_distinct_attempts"),
+        ),
+        (
+            "a keyset with an unsupported unit",
+            "UPDATE keysets SET unit = 'usd'",
+            tokio_postgres::error::SqlState::INVALID_TEXT_REPRESENTATION,
+            None,
+        ),
+        (
+            "a keyset deactivated by a succeeded sign_in attempt",
+            "INSERT INTO admin_user_auth_attempts (
+               admin_user_id, kind, method, outcome, client_address, at
+             )
+             SELECT id, 'sign_in', 'password', 'succeeded', '203.0.113.7',
+               '2026-11-29 12:01:00+00'
+             FROM admin_users;
+             UPDATE keysets SET
+               deactivated_at = '2026-11-29 12:01:00+00',
+               deactivated_by_admin_user_id = (SELECT min(id) FROM admin_users),
+               deactivated_by_attempt_id = (SELECT max(id) FROM admin_user_auth_attempts)",
+            tokio_postgres::error::SqlState::FOREIGN_KEY_VIOLATION,
+            Some("keysets_deactivated_by_succeeded_attempt"),
+        ),
+        (
+            "a keyset created by a succeeded sign_in attempt",
+            "INSERT INTO admin_user_auth_attempts (
+               admin_user_id, kind, method, outcome, client_address, at
+             )
+             SELECT id, 'rotate_keyset', 'password', 'succeeded', '203.0.113.7',
+               '2026-11-29 12:01:00+00'
+             FROM admin_users;
+             UPDATE keysets SET
+               deactivated_at = '2026-11-29 12:01:00+00',
+               deactivated_by_admin_user_id = (SELECT min(id) FROM admin_users),
+               deactivated_by_attempt_id = (SELECT max(id) FROM admin_user_auth_attempts);
+             INSERT INTO admin_user_auth_attempts (
+               admin_user_id, kind, method, outcome, client_address, at
+             )
+             SELECT id, 'sign_in', 'password', 'succeeded', '203.0.113.7',
+               '2026-11-29 12:02:00+00'
+             FROM admin_users;
+             INSERT INTO keysets (
+               keyset_id, unit, derivation_index, input_fee_parts_per_thousand, created_at,
+               created_by_admin_user_id, created_by_attempt_id
+             )
+             SELECT decode('01' || repeat('dd', 32), 'hex'), 'sat', 1, 0,
+               '2026-11-29 12:02:00+00', id, (SELECT max(id) FROM admin_user_auth_attempts)
+             FROM admin_users",
+            tokio_postgres::error::SqlState::FOREIGN_KEY_VIOLATION,
+            Some("keysets_created_by_succeeded_attempt"),
+        ),
+        (
+            "a rotated keyset skipping a derivation index",
+            "INSERT INTO admin_user_auth_attempts (
+               admin_user_id, kind, method, outcome, client_address, at
+             )
+             SELECT id, 'rotate_keyset', 'password', 'succeeded', '203.0.113.7',
+               '2026-11-29 12:01:00+00'
+             FROM admin_users;
+             UPDATE keysets SET
+               deactivated_at = '2026-11-29 12:01:00+00',
+               deactivated_by_admin_user_id = (SELECT min(id) FROM admin_users),
+               deactivated_by_attempt_id = (SELECT max(id) FROM admin_user_auth_attempts);
+             INSERT INTO keysets (
+               keyset_id, unit, derivation_index, input_fee_parts_per_thousand, created_at,
+               created_by_admin_user_id, created_by_attempt_id
+             )
+             SELECT decode('01' || repeat('bb', 32), 'hex'), 'sat', 2, 0,
+               '2026-11-29 12:01:00+00', id, (SELECT max(id) FROM admin_user_auth_attempts)
+             FROM admin_users",
+            tokio_postgres::error::SqlState::FOREIGN_KEY_VIOLATION,
+            Some("keysets_rotated_from_previous"),
+        ),
+        (
+            "a rotated keyset created by a different attempt than its predecessor deactivation",
+            "INSERT INTO admin_user_auth_attempts (
+               admin_user_id, kind, method, outcome, client_address, at
+             )
+             SELECT id, 'rotate_keyset', 'password', 'succeeded', '203.0.113.7',
+               '2026-11-29 12:01:00+00'
+             FROM admin_users;
+             UPDATE keysets SET
+               deactivated_at = '2026-11-29 12:01:00+00',
+               deactivated_by_admin_user_id = (SELECT min(id) FROM admin_users),
+               deactivated_by_attempt_id = (SELECT max(id) FROM admin_user_auth_attempts);
+             INSERT INTO admin_user_auth_attempts (
+               admin_user_id, kind, method, outcome, client_address, at
+             )
+             SELECT id, 'rotate_keyset', 'password', 'succeeded', '203.0.113.7',
+               '2026-11-29 12:02:00+00'
+             FROM admin_users;
+             INSERT INTO keysets (
+               keyset_id, unit, derivation_index, input_fee_parts_per_thousand, created_at,
+               created_by_admin_user_id, created_by_attempt_id
+             )
+             SELECT decode('01' || repeat('bb', 32), 'hex'), 'sat', 1, 0,
+               '2026-11-29 12:02:00+00', id, (SELECT max(id) FROM admin_user_auth_attempts)
+             FROM admin_users",
+            tokio_postgres::error::SqlState::FOREIGN_KEY_VIOLATION,
+            Some("keysets_rotated_from_previous"),
+        ),
+        (
+            "reactivating a superseded keyset",
+            "INSERT INTO admin_user_auth_attempts (
+               admin_user_id, kind, method, outcome, client_address, at
+             )
+             SELECT id, 'rotate_keyset', 'password', 'succeeded', '203.0.113.7',
+               '2026-11-29 12:01:00+00'
+             FROM admin_users;
+             UPDATE keysets SET
+               deactivated_at = '2026-11-29 12:01:00+00',
+               deactivated_by_admin_user_id = (SELECT min(id) FROM admin_users),
+               deactivated_by_attempt_id = (SELECT max(id) FROM admin_user_auth_attempts);
+             INSERT INTO keysets (
+               keyset_id, unit, derivation_index, input_fee_parts_per_thousand, created_at,
+               created_by_admin_user_id, created_by_attempt_id
+             )
+             SELECT decode('01' || repeat('bb', 32), 'hex'), 'sat', 1, 0,
+               '2026-11-29 12:01:00+00', id, (SELECT max(id) FROM admin_user_auth_attempts)
+             FROM admin_users;
+             INSERT INTO admin_user_auth_attempts (
+               admin_user_id, kind, method, outcome, client_address, at
+             )
+             SELECT id, 'rotate_keyset', 'password', 'succeeded', '203.0.113.7',
+               '2026-11-29 12:02:00+00'
+             FROM admin_users;
+             UPDATE keysets SET
+               deactivated_at = '2026-11-29 12:02:00+00',
+               deactivated_by_admin_user_id = (SELECT min(id) FROM admin_users),
+               deactivated_by_attempt_id = (SELECT max(id) FROM admin_user_auth_attempts)
+             WHERE derivation_index = 1;
+             UPDATE keysets SET
+               deactivated_at = NULL,
+               deactivated_by_admin_user_id = NULL,
+               deactivated_by_attempt_id = NULL
+             WHERE derivation_index = 0",
+            tokio_postgres::error::SqlState::FOREIGN_KEY_VIOLATION,
+            Some("keysets_rotated_from_previous"),
+        ),
+    ];
+
+    for (label, statement, expected_state, expected_constraint) in refusals {
+        let ran = client.batch_execute(&format!("BEGIN; {statement}; ROLLBACK")).await;
+        let refused = ran
+            .as_ref()
+            .err()
+            .and_then(|error| error.as_db_error())
+            .map(|error| (error.code(), error.constraint()));
+        if refused != Some((&expected_state, expected_constraint)) {
+            wrong.push(format!(
+                "{label}: expected ({expected_state:?}, {expected_constraint:?}), got {ran:?}"
+            ));
+        }
+        client.batch_execute("ROLLBACK").await.unwrap();
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}

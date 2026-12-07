@@ -64,6 +64,7 @@ enum Kind {
     RevokePermission,
     AddPasskey,
     RemovePasskey,
+    RotateKeyset,
 }
 
 impl diesel::serialize::ToSql<crate::schema::sql_types::AdminAuthKind, diesel::pg::Pg> for Kind {
@@ -80,6 +81,7 @@ impl diesel::serialize::ToSql<crate::schema::sql_types::AdminAuthKind, diesel::p
             Self::RevokePermission => "revoke_permission",
             Self::AddPasskey => "add_passkey",
             Self::RemovePasskey => "remove_passkey",
+            Self::RotateKeyset => "rotate_keyset",
         };
         out.write_all(label.as_bytes())?;
         Ok(diesel::serialize::IsNull::No)
@@ -170,6 +172,7 @@ pub enum StepUp {
     RevokePermission,
     AddPasskey,
     RemovePasskey,
+    RotateKeyset,
 }
 
 impl StepUp {
@@ -180,6 +183,7 @@ impl StepUp {
             Self::RevokePermission => Kind::RevokePermission,
             Self::AddPasskey => Kind::AddPasskey,
             Self::RemovePasskey => Kind::RemovePasskey,
+            Self::RotateKeyset => Kind::RotateKeyset,
         }
     }
 }
@@ -342,6 +346,19 @@ impl Attempt<SignIn> {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RotationPassed {
+    method: Method,
+    outcome: Passed,
+}
+
+impl RotationPassed {
+    #[must_use]
+    pub const fn outcome(&self) -> Passed {
+        self.outcome
+    }
+}
+
 impl Attempt<FreshSignIn> {
     #[must_use]
     pub const fn change_password(
@@ -360,6 +377,17 @@ impl Attempt<FreshSignIn> {
         second: SecondFactor,
     ) -> Self {
         Self::fresh(step_up.kind(), gate, password, second)
+    }
+
+    pub const fn step_up_rotation(
+        gate: ActiveGate,
+        password: PasswordCheck,
+        second: SecondFactor,
+    ) -> Result<RotationPassed, Attempt<FreshFailed>> {
+        match Self::fresh(Kind::RotateKeyset, gate, password, second).judged() {
+            Ok(passed) => Ok(RotationPassed { method: passed.method, outcome: passed.outcome }),
+            Err(failed) => Err(failed),
+        }
     }
 
     const fn fresh(
@@ -716,6 +744,55 @@ pub async fn record_passkey_sign_in(
     let attempt_id =
         record_passkey(connection, admin.id(), attempt, challenge, client_address).await?;
     Ok(RecordedSignIn { attempt_id, admin_user_id: admin.id(), at: connection.now() })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RecordedRotation {
+    attempt_id: crate::types::AdminAuthAttemptId,
+    admin_user_id: crate::types::AdminUserId,
+    at: crate::TransactionAt,
+}
+
+impl RecordedRotation {
+    #[must_use]
+    pub const fn attempt_id(&self) -> crate::types::AdminAuthAttemptId {
+        self.attempt_id
+    }
+
+    #[must_use]
+    pub const fn admin_user_id(&self) -> crate::types::AdminUserId {
+        self.admin_user_id
+    }
+
+    #[must_use]
+    pub const fn at(&self) -> crate::TransactionAt {
+        self.at
+    }
+}
+
+pub async fn record_rotation(
+    connection: &mut crate::WriteConnection<'_>,
+    admin_user_id: crate::types::AdminUserId,
+    passed: RotationPassed,
+    client_address: ClientAddress,
+) -> Result<RecordedRotation, crate::Error> {
+    let attempt =
+        Attempt { kind: Kind::RotateKeyset, method: passed.method, outcome: passed.outcome };
+    let attempt_id = record(connection, admin_user_id, attempt, client_address).await?;
+    Ok(RecordedRotation { attempt_id, admin_user_id, at: connection.now() })
+}
+
+pub async fn record_passkey_rotation(
+    connection: &mut crate::WriteConnection<'_>,
+    admin_user_id: crate::types::AdminUserId,
+    passkey_id: crate::types::AdminPasskeyId,
+    challenge: &webauthn::Challenge,
+    client_address: ClientAddress,
+) -> Result<RecordedRotation, crate::Error> {
+    let attempt = PasskeyAttempt::succeeded(PasskeyUse::StepUp(StepUp::RotateKeyset), passkey_id);
+    let attempt_id =
+        record_passkey(connection, admin_user_id, attempt, challenge, client_address).await?;
+    Ok(RecordedRotation { attempt_id, admin_user_id, at: connection.now() })
 }
 
 pub async fn record<Outcome: Recorded>(

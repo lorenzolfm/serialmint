@@ -17,6 +17,10 @@ deny = [
   ], reason = "telemetry and stop depend on no crate of the workspace" },
   { crate = "cashu", wrappers = [
     "cashu",
+    "database",
+    "features",
+    "handlers",
+    "cashu-mint",
   ], reason = "telemetry and stop depend on no crate of the workspace" },
   { crate = "keytext", wrappers = [
     "blind_index",

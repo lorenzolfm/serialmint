@@ -10,6 +10,7 @@ testing = []
 [dependencies]
 base64 = { workspace = true }
 blind_index = { workspace = true }
+cashu = { workspace = true }
 database = { workspace = true }
 getrandom = { workspace = true }
 indexmap = { workspace = true }
@@ -30,6 +31,7 @@ zeroize = { workspace = true }
 [dev-dependencies]
 argon2 = { workspace = true }
 blind_index = { workspace = true, features = ["testing"] }
+cashu = { workspace = true, features = ["testing"] }
 database = { workspace = true, features = ["testing"] }
 diesel = { workspace = true }
 opentelemetry_sdk = { workspace = true, features = ["testing"] }

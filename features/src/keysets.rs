@@ -1,0 +1,1354 @@
+pub const DENOMINATION_COUNT: usize = 32;
+
+pub const ARRAY_LENGTH_MAX: u32 = 100;
+
+const IDENTITY_KEY_UNIT: &str = "mint";
+
+const _: () = assert!(DENOMINATION_COUNT > 0);
+const _: () = assert!(DENOMINATION_COUNT < 63);
+const _: () = assert!(DENOMINATION_COUNT <= cashu::KEYSET_KEYS_MAX);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeysetDerivationError {
+    Derive(cashu::DeriveKeyError),
+    SeedMismatch {
+        unit: database::queries::keysets::MintUnit,
+        derivation_index: database::queries::keysets::DerivationIndex,
+        stored: database::queries::keysets::KeysetIdV2,
+        derived: database::queries::keysets::KeysetIdV2,
+    },
+}
+
+impl std::fmt::Display for KeysetDerivationError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Derive(error) => write!(formatter, "deriving keyset keys: {error}"),
+            Self::SeedMismatch { unit, derivation_index, stored, derived } => write!(
+                formatter,
+                "MINT_SEED: keyset ({unit}, index {derivation_index}) in database has id \
+                 {stored}, but MINT_SEED derives {derived}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for KeysetDerivationError {}
+
+fn amount_of(index: usize) -> std::num::NonZeroU64 {
+    assert!(index < DENOMINATION_COUNT);
+    std::num::NonZeroU64::new(1_u64 << index)
+        .unwrap_or_else(|| unreachable!("a power of two is non-zero"))
+}
+
+struct Denomination {
+    secret_key: cashu::SecretKey,
+    public_key: cashu::Point,
+}
+
+pub struct DerivedKeyset {
+    denominations: Box<[Denomination; DENOMINATION_COUNT]>,
+}
+
+impl zeroize::ZeroizeOnDrop for DerivedKeyset {}
+
+impl DerivedKeyset {
+    pub fn public_keys(&self) -> impl ExactSizeIterator<Item = (u64, cashu::Point)> + '_ {
+        self.denominations
+            .iter()
+            .enumerate()
+            .map(|(index, denomination)| (amount_of(index).get(), denomination.public_key))
+    }
+
+    #[must_use]
+    pub fn secret_key(&self, amount: u64) -> Option<&cashu::SecretKey> {
+        if amount.is_power_of_two() {
+            let index = usize::try_from(amount.trailing_zeros())
+                .unwrap_or_else(|_| unreachable!("a bit position fits in usize"));
+            let denomination = self.denominations.get(index)?;
+            assert_eq!(amount_of(index).get(), amount);
+            Some(&denomination.secret_key)
+        } else {
+            None
+        }
+    }
+}
+
+pub struct MintKeys {
+    seed: cashu::Seed,
+    mint_public_key: cashu::Point,
+    cache: std::sync::RwLock<
+        std::collections::HashMap<
+            database::queries::keysets::KeysetIdV2,
+            std::sync::Arc<DerivedKeyset>,
+        >,
+    >,
+}
+
+impl zeroize::ZeroizeOnDrop for MintKeys {}
+
+const fn wipes<T: zeroize::ZeroizeOnDrop>(_: &T) {}
+const _: fn(&MintKeys) = |keys| wipes(&keys.seed);
+const _: fn(&Denomination) = |denomination| wipes(&denomination.secret_key);
+
+const _: () = assert!(database::queries::keysets::MintUnit::ALL.len() == 1);
+const _: () = assert!(
+    IDENTITY_KEY_UNIT.len() != database::queries::keysets::MintUnit::Sat.as_str().len(),
+    "identity key domain must be distinct from mint currency units"
+);
+
+impl MintKeys {
+    pub fn new(seed: cashu::Seed) -> Result<Self, cashu::DeriveKeyError> {
+        let identity_unit = cashu::Unit::parse(IDENTITY_KEY_UNIT)
+            .unwrap_or_else(|_| unreachable!("IDENTITY_KEY_UNIT is a valid unit"));
+        let identity = seed.derive_secret_key(identity_unit, 0, std::num::NonZeroU64::MIN)?;
+        let mint_public_key = identity.public_key();
+        Ok(Self {
+            seed,
+            mint_public_key,
+            cache: std::sync::RwLock::new(std::collections::HashMap::new()),
+        })
+    }
+
+    #[must_use]
+    pub const fn mint_public_key(&self) -> cashu::Point {
+        self.mint_public_key
+    }
+
+    pub fn derive_keyset(
+        &self,
+        unit: database::queries::keysets::MintUnit,
+        derivation_index: database::queries::keysets::DerivationIndex,
+        input_fee_parts_per_thousand: database::queries::keysets::InputFeePartsPerThousand,
+    ) -> Result<(database::queries::keysets::KeysetIdV2, DerivedKeyset), KeysetDerivationError>
+    {
+        let cashu_unit = cashu::Unit::parse(unit.as_str())
+            .unwrap_or_else(|_| unreachable!("every MintUnit is a valid cashu unit"));
+        let mut denominations = Vec::with_capacity(DENOMINATION_COUNT);
+        for index in 0..DENOMINATION_COUNT {
+            let secret_key = self
+                .seed
+                .derive_secret_key(cashu_unit, derivation_index.get(), amount_of(index))
+                .map_err(KeysetDerivationError::Derive)?;
+            let public_key = secret_key.public_key();
+            denominations.push(Denomination { secret_key, public_key });
+        }
+        let denominations: Box<[Denomination; DENOMINATION_COUNT]> = denominations
+            .into_boxed_slice()
+            .try_into()
+            .unwrap_or_else(|_| unreachable!("the loop derives DENOMINATION_COUNT keys"));
+        let keyset_keys = cashu::KeysetKeys::new(
+            denominations
+                .iter()
+                .enumerate()
+                .map(|(index, denomination)| (amount_of(index), denomination.public_key))
+                .collect(),
+        )
+        .unwrap_or_else(|_| unreachable!("DENOMINATION_COUNT is within 1..=KEYSET_KEYS_MAX"));
+        let keyset_id = cashu::KeysetId::derive_v2(
+            &keyset_keys,
+            cashu_unit,
+            input_fee_parts_per_thousand.get(),
+            None,
+        );
+        let keyset_id = database::queries::keysets::KeysetIdV2::try_from(keyset_id)
+            .unwrap_or_else(|_| unreachable!("derive_v2 produces a v2 keyset id"));
+        Ok((keyset_id, DerivedKeyset { denominations }))
+    }
+
+    pub fn keyset_for(
+        &self,
+        keyset: &database::queries::keysets::Keyset,
+    ) -> Result<std::sync::Arc<DerivedKeyset>, KeysetDerivationError> {
+        self.derive_or_cached(
+            keyset.keyset_id(),
+            keyset.unit(),
+            keyset.derivation_index(),
+            keyset.input_fee_parts_per_thousand(),
+        )
+    }
+
+    pub fn active_keyset_for(
+        &self,
+        keyset: &database::queries::keysets::ActiveKeyset,
+    ) -> Result<std::sync::Arc<DerivedKeyset>, KeysetDerivationError> {
+        self.derive_or_cached(
+            keyset.keyset_id(),
+            keyset.unit(),
+            keyset.derivation_index(),
+            keyset.input_fee_parts_per_thousand(),
+        )
+    }
+
+    fn derive_or_cached(
+        &self,
+        stored_id: database::queries::keysets::KeysetIdV2,
+        unit: database::queries::keysets::MintUnit,
+        derivation_index: database::queries::keysets::DerivationIndex,
+        input_fee_parts_per_thousand: database::queries::keysets::InputFeePartsPerThousand,
+    ) -> Result<std::sync::Arc<DerivedKeyset>, KeysetDerivationError> {
+        if let Some(cached) =
+            self.cache.read().unwrap_or_else(std::sync::PoisonError::into_inner).get(&stored_id)
+        {
+            return Ok(std::sync::Arc::clone(cached));
+        }
+        let (derived_id, derived) =
+            self.derive_keyset(unit, derivation_index, input_fee_parts_per_thousand)?;
+        if derived_id != stored_id {
+            return Err(KeysetDerivationError::SeedMismatch {
+                unit,
+                derivation_index,
+                stored: stored_id,
+                derived: derived_id,
+            });
+        }
+        Ok(self.cache_insert(stored_id, derived))
+    }
+
+    fn cache_insert(
+        &self,
+        keyset_id: database::queries::keysets::KeysetIdV2,
+        derived: DerivedKeyset,
+    ) -> std::sync::Arc<DerivedKeyset> {
+        let count_max = usize::from(database::queries::keysets::KEYSET_COUNT_MAX.get());
+        let mut cache = self.cache.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let count = cache.len();
+        assert!(count <= count_max, "keyset cache count {count} exceeds KEYSET_COUNT_MAX");
+        let entry = match cache.entry(keyset_id) {
+            std::collections::hash_map::Entry::Occupied(occupied) => {
+                assert!(
+                    occupied.get().public_keys().eq(derived.public_keys()),
+                    "two derivations of keyset {keyset_id} disagree"
+                );
+                std::sync::Arc::clone(occupied.get())
+            },
+            std::collections::hash_map::Entry::Vacant(vacant) => {
+                assert!(count < count_max, "keyset cache is full at KEYSET_COUNT_MAX");
+                std::sync::Arc::clone(vacant.insert(std::sync::Arc::new(derived)))
+            },
+        };
+        assert!(cache.len() <= count_max);
+        entry
+    }
+}
+
+pub struct ActiveKeysetWithKeys {
+    pub keyset: database::queries::keysets::ActiveKeyset,
+    pub keys: std::sync::Arc<DerivedKeyset>,
+}
+
+pub struct KeysetWithKeys {
+    pub keyset: database::queries::keysets::Keyset,
+    pub keys: std::sync::Arc<DerivedKeyset>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[must_use]
+pub enum BootOutcome {
+    CreatedInitial(database::queries::keysets::ActiveKeyset),
+    Verified { count: usize },
+}
+
+#[derive(Debug)]
+pub enum BootError {
+    Database(database::Error),
+    Derivation(KeysetDerivationError),
+    NoActiveSatKeyset,
+}
+
+impl std::fmt::Display for BootError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Database(error) => write!(formatter, "booting keysets: {error}"),
+            Self::Derivation(error) => std::fmt::Display::fmt(error, formatter),
+            Self::NoActiveSatKeyset => {
+                formatter.write_str("database has sat keysets, but none is active")
+            },
+        }
+    }
+}
+
+impl std::error::Error for BootError {}
+
+enum BootWrite {
+    Created(database::queries::keysets::ActiveKeyset),
+    Existing(Vec<database::queries::keysets::Keyset>),
+    AlreadyBooted,
+}
+
+pub async fn boot(
+    database: &database::Pool,
+    mint_keys: &MintKeys,
+) -> Result<BootOutcome, BootError> {
+    let initial_unit = database::queries::keysets::MintUnit::Sat;
+    let initial_fee = database::queries::keysets::InputFeePartsPerThousand::ZERO;
+    let (initial_id, initial_derived) = mint_keys
+        .derive_keyset(
+            initial_unit,
+            database::queries::keysets::DerivationIndex::INITIAL,
+            initial_fee,
+        )
+        .map_err(BootError::Derivation)?;
+
+    let written = database
+        .write(async |connection| {
+            let existing = database::queries::keysets::list(connection).await?;
+            if existing.is_empty() {
+                let created = database::queries::keysets::create_initial(
+                    connection,
+                    initial_id,
+                    initial_unit,
+                    initial_fee,
+                )
+                .await?;
+                return Ok(match created {
+                    Some(created) => BootWrite::Created(created),
+                    None => BootWrite::AlreadyBooted,
+                });
+            }
+            Ok(BootWrite::Existing(existing))
+        })
+        .await
+        .map_err(BootError::Database)?;
+
+    let existing = match written {
+        BootWrite::Created(created) => {
+            drop(mint_keys.cache_insert(initial_id, initial_derived));
+            return Ok(BootOutcome::CreatedInitial(created));
+        },
+        BootWrite::Existing(existing) => existing,
+        BootWrite::AlreadyBooted => database
+            .read(async |connection| database::queries::keysets::list(connection).await)
+            .await
+            .map_err(BootError::Database)?,
+    };
+    drop(initial_derived);
+    for keyset in &existing {
+        drop(mint_keys.keyset_for(keyset).map_err(BootError::Derivation)?);
+    }
+    let has_active_sat = existing
+        .iter()
+        .filter(|keyset| keyset.unit() == database::queries::keysets::MintUnit::Sat)
+        .any(database::queries::keysets::Keyset::is_active);
+    if has_active_sat {
+        Ok(BootOutcome::Verified { count: existing.len() })
+    } else {
+        Err(BootError::NoActiveSatKeyset)
+    }
+}
+
+#[derive(Debug)]
+pub enum KeysError {
+    Database(database::Error),
+    Derivation(KeysetDerivationError),
+}
+
+impl std::fmt::Display for KeysError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Database(error) => std::fmt::Display::fmt(error, formatter),
+            Self::Derivation(error) => std::fmt::Display::fmt(error, formatter),
+        }
+    }
+}
+
+impl std::error::Error for KeysError {}
+
+#[must_use]
+pub enum ActiveKeysOutcome {
+    Found(Vec<ActiveKeysetWithKeys>),
+}
+
+pub async fn active_keys(
+    database: &database::Pool,
+    mint_keys: &MintKeys,
+) -> Result<ActiveKeysOutcome, KeysError> {
+    let rows = database
+        .read(async move |connection| database::queries::keysets::list_active(connection).await)
+        .await
+        .map_err(KeysError::Database)?;
+    let mut keysets = Vec::with_capacity(rows.len());
+    for keyset in rows {
+        let keys = mint_keys.active_keyset_for(&keyset).map_err(KeysError::Derivation)?;
+        keysets.push(ActiveKeysetWithKeys { keyset, keys });
+    }
+    Ok(ActiveKeysOutcome::Found(keysets))
+}
+
+#[must_use]
+pub enum KeysByIdOutcome {
+    Found(KeysetWithKeys),
+    NotFound,
+}
+
+pub async fn keys_by_id(
+    database: &database::Pool,
+    mint_keys: &MintKeys,
+    keyset_id: cashu::KeysetId,
+) -> Result<KeysByIdOutcome, KeysError> {
+    let Ok(v2_id) = database::queries::keysets::KeysetIdV2::try_from(keyset_id) else {
+        return Ok(KeysByIdOutcome::NotFound);
+    };
+    let found = database
+        .read(async move |connection| {
+            database::queries::keysets::find_by_keyset_id(connection, v2_id).await
+        })
+        .await
+        .map_err(KeysError::Database)?;
+    let Some(keyset) = found else {
+        return Ok(KeysByIdOutcome::NotFound);
+    };
+    let keys = mint_keys.keyset_for(&keyset).map_err(KeysError::Derivation)?;
+    Ok(KeysByIdOutcome::Found(KeysetWithKeys { keyset, keys }))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[must_use]
+pub enum ListOutcome {
+    Listed(Vec<database::queries::keysets::Keyset>),
+}
+
+pub async fn list(database: &database::Pool) -> Result<ListOutcome, database::Error> {
+    let rows = database
+        .read(async move |connection| database::queries::keysets::list(connection).await)
+        .await?;
+    Ok(ListOutcome::Listed(rows))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Rotate {
+    pub unit: database::queries::keysets::MintUnit,
+    pub input_fee_parts_per_thousand: database::queries::keysets::InputFeePartsPerThousand,
+    pub expected_active_keyset_id: database::queries::keysets::KeysetIdV2,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[must_use]
+pub enum RotateOutcome {
+    Rotated(database::queries::keysets::ActiveKeyset),
+    Refused(crate::admin_permissions::Refused),
+    NoActiveKeyset,
+    ActiveKeysetChanged,
+    DerivationIndexExhausted,
+}
+
+#[derive(Debug)]
+pub enum RotateError {
+    Session(crate::admin_sessions::Error),
+    Database(database::Error),
+    Derivation(KeysetDerivationError),
+}
+
+impl std::fmt::Display for RotateError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Session(error) => std::fmt::Display::fmt(error, formatter),
+            Self::Database(error) => std::fmt::Display::fmt(error, formatter),
+            Self::Derivation(error) => std::fmt::Display::fmt(error, formatter),
+        }
+    }
+}
+
+impl std::error::Error for RotateError {}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NotRotated {
+    Refused(crate::admin_permissions::Refused),
+    NoActiveKeyset,
+    ActiveKeysetChanged,
+    DerivationIndexExhausted,
+}
+
+impl NotRotated {
+    const fn outcome(self) -> RotateOutcome {
+        match self {
+            Self::Refused(refused) => RotateOutcome::Refused(refused),
+            Self::NoActiveKeyset => RotateOutcome::NoActiveKeyset,
+            Self::ActiveKeysetChanged => RotateOutcome::ActiveKeysetChanged,
+            Self::DerivationIndexExhausted => RotateOutcome::DerivationIndexExhausted,
+        }
+    }
+}
+
+enum RotateWrite {
+    Rotated { keyset: database::queries::keysets::ActiveKeyset, derived: DerivedKeyset },
+    NotRotated(NotRotated),
+}
+
+pub async fn rotate(
+    database: &database::Pool,
+    keys: &crate::admin_step_up::Keys<'_, impl seal::Open>,
+    mint_keys: &std::sync::Arc<MintKeys>,
+    token: &crate::admin_sessions::Token,
+    proof: crate::admin_step_up::Proof,
+    rotate: Rotate,
+) -> Result<RotateOutcome, RotateError> {
+    let fresh = match crate::admin_step_up::prove(database, keys, token, proof)
+        .await
+        .map_err(RotateError::Session)?
+    {
+        std::ops::ControlFlow::Continue(fresh) => fresh,
+        std::ops::ControlFlow::Break(refused) => {
+            return Ok(RotateOutcome::Refused(crate::admin_permissions::Refused::StepUp(refused)));
+        },
+    };
+    let digest = token.digest();
+    let owned_mint_keys = std::sync::Arc::clone(mint_keys);
+    let result = database
+        .write(async move |connection| {
+            record_rotate(connection, &owned_mint_keys, &digest, &fresh, rotate).await
+        })
+        .await
+        .map_err(RotateError::Database)?;
+
+    match result {
+        std::ops::ControlFlow::Continue(RotateWrite::Rotated { keyset, derived }) => {
+            drop(mint_keys.cache_insert(keyset.keyset_id(), derived));
+            Ok(RotateOutcome::Rotated(keyset))
+        },
+        std::ops::ControlFlow::Continue(RotateWrite::NotRotated(not_rotated)) => {
+            Ok(not_rotated.outcome())
+        },
+        std::ops::ControlFlow::Break(error) => Err(RotateError::Derivation(error)),
+    }
+}
+
+async fn record_rotate(
+    connection: &mut database::WriteConnection<'_>,
+    mint_keys: &MintKeys,
+    digest: &database::queries::admin_sessions::TokenDigest,
+    fresh: &crate::admin_step_up::Fresh,
+    rotate: Rotate,
+) -> Result<std::ops::ControlFlow<KeysetDerivationError, RotateWrite>, database::Error> {
+    let not_rotated = |reason| Ok(std::ops::ControlFlow::Continue(RotateWrite::NotRotated(reason)));
+    let rotating = match crate::admin_permissions::fresh_admin(
+        connection,
+        digest,
+        fresh,
+        crate::admin_permissions::Permission::ROTATE_KEYSET,
+    )
+    .await?
+    {
+        std::ops::ControlFlow::Continue(rotating) => rotating,
+        std::ops::ControlFlow::Break(refused) => return not_rotated(NotRotated::Refused(refused)),
+    };
+    let passed = match crate::admin_step_up::judge_rotation(connection, &rotating).await? {
+        std::ops::ControlFlow::Continue(passed) => passed,
+        std::ops::ControlFlow::Break(refused) => {
+            return not_rotated(NotRotated::Refused(crate::admin_permissions::Refused::StepUp(
+                refused,
+            )));
+        },
+    };
+    let Some(current) = database::queries::keysets::find_active(connection, rotate.unit).await?
+    else {
+        return not_rotated(NotRotated::NoActiveKeyset);
+    };
+    if current.keyset_id() != rotate.expected_active_keyset_id {
+        return not_rotated(NotRotated::ActiveKeysetChanged);
+    }
+    let Some(next_index) = current.derivation_index().next() else {
+        return not_rotated(NotRotated::DerivationIndexExhausted);
+    };
+    let (new_keyset_id, derived) = match mint_keys.derive_keyset(
+        rotate.unit,
+        next_index.as_derivation_index(),
+        rotate.input_fee_parts_per_thousand,
+    ) {
+        Ok(pair) => pair,
+        Err(error) => return Ok(std::ops::ControlFlow::Break(error)),
+    };
+    let recorded = crate::admin_step_up::record_rotation(connection, passed).await?;
+    let created = database::queries::keysets::rotate(
+        connection,
+        &current,
+        next_index,
+        new_keyset_id,
+        rotate.input_fee_parts_per_thousand,
+        &recorded,
+    )
+    .await?;
+    Ok(std::ops::ControlFlow::Continue(RotateWrite::Rotated { keyset: created, derived }))
+}
+
+#[cfg(test)]
+mod tests {
+    const OTHER_SEED_BASE64: &str =
+        "ERITFBUWFxgZGhscHR4fICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj9AQUJDREVGR0hJSktMTU5PUQ==";
+
+    const CONNECTION_WAIT_MAX: database::WaitTimeout =
+        database::WaitTimeout::new(std::time::Duration::from_secs(10)).unwrap();
+
+    fn mint_keys() -> std::sync::Arc<crate::keysets::MintKeys> {
+        std::sync::Arc::new(crate::keysets::MintKeys::new(cashu::testing::seed()).unwrap())
+    }
+
+    fn other_mint_keys() -> crate::keysets::MintKeys {
+        let seed: cashu::Seed = OTHER_SEED_BASE64.parse().unwrap();
+        crate::keysets::MintKeys::new(seed).unwrap()
+    }
+
+    fn concurrent_pool(setup: &crate::admin_sessions::tests::Setup) -> database::Pool {
+        let clock = std::sync::Arc::clone(&setup.clock);
+        database::testing::pool_with_clock(
+            setup.test_database.url(),
+            std::num::NonZeroU16::new(2).unwrap(),
+            CONNECTION_WAIT_MAX,
+            std::sync::Arc::new(move || *clock.lock().unwrap()),
+        )
+        .unwrap()
+    }
+
+    fn password_proof(password: &str) -> crate::admin_step_up::Proof {
+        crate::admin_step_up::Proof::Password(crate::admin_step_up::Credentials {
+            password: password::Password::try_from(password.to_owned()).unwrap(),
+            offered: crate::admin_totp::Offered::Nothing,
+            client_address: crate::admin_sessions::tests::client_address(),
+        })
+    }
+
+    async fn grant_rotate(
+        setup: &crate::admin_sessions::tests::Setup,
+        granter: &crate::admin_permissions::tests::Signed,
+        target: database::types::Uuidv7,
+    ) {
+        let (cipher, indexes) = (seal::testing::cipher(), blind_index::testing::indexes());
+        let relying_party = crate::admin_step_up::tests::relying_party();
+        let keys = crate::admin_step_up::Keys {
+            hasher: &setup.hasher,
+            cipher: &cipher,
+            indexes: &indexes,
+            relying_party: &relying_party,
+        };
+        let grant = crate::admin_permissions::Grant {
+            admin: target,
+            permission: crate::admin_permissions::Permission::ROTATE_KEYSET,
+            expiry: database::queries::admin_user_permissions::Expiry::Never,
+        };
+        let outcome = crate::admin_permissions::grant(
+            &setup.database,
+            &keys,
+            &granter.token,
+            password_proof(crate::admin_sessions::tests::NEW),
+            grant,
+        )
+        .await
+        .unwrap();
+        assert_eq!(outcome, crate::admin_permissions::GrantOutcome::Granted);
+    }
+
+    #[tokio::test]
+    async fn boot_creates_initial_sat_keyset_verifies_on_restart_and_refuses_wrong_seed() {
+        let setup = crate::admin_sessions::tests::setup().await;
+        let keys = mint_keys();
+
+        let first = crate::keysets::boot(&setup.database, &keys).await.unwrap();
+        let crate::keysets::BootOutcome::CreatedInitial(initial) = first else {
+            panic!("expected CreatedInitial, got {first:?}");
+        };
+        assert_eq!(initial.unit(), database::queries::keysets::MintUnit::Sat);
+        assert_eq!(
+            initial.derivation_index(),
+            database::queries::keysets::DerivationIndex::INITIAL
+        );
+        assert_eq!(
+            initial.input_fee_parts_per_thousand(),
+            database::queries::keysets::InputFeePartsPerThousand::ZERO
+        );
+
+        let second = crate::keysets::boot(&setup.database, &keys).await.unwrap();
+        assert_eq!(second, crate::keysets::BootOutcome::Verified { count: 1 });
+
+        let wrong_keys = other_mint_keys();
+        let wrong = crate::keysets::boot(&setup.database, &wrong_keys).await.unwrap_err();
+        assert!(
+            matches!(
+                wrong,
+                crate::keysets::BootError::Derivation(
+                    crate::keysets::KeysetDerivationError::SeedMismatch {
+                        derivation_index,
+                        ..
+                    }
+                ) if derivation_index == database::queries::keysets::DerivationIndex::INITIAL
+            ),
+            "{wrong}"
+        );
+        assert!(wrong.to_string().contains("MINT_SEED"), "{wrong}");
+
+        let wrong_read =
+            crate::keysets::active_keys(&setup.database, &wrong_keys).await.err().unwrap();
+        assert!(
+            matches!(
+                wrong_read,
+                crate::keysets::KeysError::Derivation(
+                    crate::keysets::KeysetDerivationError::SeedMismatch { .. }
+                )
+            ),
+            "{wrong_read}"
+        );
+
+        let crate::keysets::ActiveKeysOutcome::Found(active) =
+            crate::keysets::active_keys(&setup.database, &keys).await.unwrap();
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].keyset, initial);
+        assert_eq!(active[0].keys.public_keys().len(), crate::keysets::DENOMINATION_COUNT);
+        let public_keys: std::collections::BTreeMap<u64, cashu::Point> =
+            active[0].keys.public_keys().collect();
+        let one_sat_secret = active[0].keys.secret_key(1).unwrap();
+        assert_eq!(one_sat_secret.public_key(), public_keys[&1]);
+        let largest = 1_u64 << (crate::keysets::DENOMINATION_COUNT - 1);
+        assert_eq!(active[0].keys.secret_key(largest).unwrap().public_key(), public_keys[&largest]);
+        assert!(active[0].keys.secret_key(3).is_none());
+        assert!(active[0].keys.secret_key(0).is_none());
+        assert!(active[0].keys.secret_key(largest << 1).is_none());
+
+        let crate::keysets::KeysByIdOutcome::Found(by_id) =
+            crate::keysets::keys_by_id(&setup.database, &keys, initial.keyset_id().get())
+                .await
+                .unwrap()
+        else {
+            panic!("expected Found");
+        };
+        assert_eq!(by_id.keyset, database::queries::keysets::Keyset::Active(initial));
+
+        let unknown_id = cashu::KeysetId::from_bytes(&[0x00; cashu::KEYSET_ID_V1_BYTES]).unwrap();
+        let missing = database::within(
+            database::Budget::of(0),
+            crate::keysets::keys_by_id(&setup.database, &keys, unknown_id),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(missing, crate::keysets::KeysByIdOutcome::NotFound));
+    }
+
+    #[tokio::test]
+    async fn boot_refuses_database_with_only_inactive_sat_keyset() {
+        let setup = crate::admin_sessions::tests::setup().await;
+        let keys = mint_keys();
+        let crate::keysets::BootOutcome::CreatedInitial(initial) =
+            crate::keysets::boot(&setup.database, &keys).await.unwrap()
+        else {
+            panic!("expected CreatedInitial");
+        };
+        let first_admin = crate::admin_permissions::tests::first(&setup).await;
+        setup
+            .client
+            .batch_execute(&format!(
+                "INSERT INTO admin_user_auth_attempts (
+                   admin_user_id, kind, method, outcome, client_address, at
+                 )
+                 SELECT id, 'rotate_keyset', 'password', 'succeeded', '203.0.113.7',
+                   '2026-11-29 12:01:00+00'
+                 FROM admin_users WHERE public_id = '{}';
+                 UPDATE keysets SET
+                   deactivated_at = '2026-11-29 12:01:00+00',
+                   deactivated_by_admin_user_id = (
+                     SELECT id FROM admin_users WHERE public_id = '{}'
+                   ),
+                   deactivated_by_attempt_id = (SELECT max(id) FROM admin_user_auth_attempts)
+                 WHERE id = {}",
+                *first_admin.public_id,
+                *first_admin.public_id,
+                *initial.id(),
+            ))
+            .await
+            .unwrap();
+
+        let refused = crate::keysets::boot(&setup.database, &keys).await.unwrap_err();
+        assert!(matches!(refused, crate::keysets::BootError::NoActiveSatKeyset), "{refused}");
+        assert!(refused.to_string().contains("none is active"), "{refused}");
+    }
+
+    #[tokio::test]
+    async fn two_pods_booting_together_on_empty_database_agree() {
+        let setup = crate::admin_sessions::tests::setup().await;
+        let pool_a = concurrent_pool(&setup);
+        let pool_b = concurrent_pool(&setup);
+        let keys_a = mint_keys();
+        let keys_b = mint_keys();
+
+        let (one, two) = tokio::join!(
+            crate::keysets::boot(&pool_a, &keys_a),
+            crate::keysets::boot(&pool_b, &keys_b),
+        );
+        let outcomes = [one.unwrap(), two.unwrap()];
+        let created = outcomes
+            .iter()
+            .filter(|outcome| matches!(outcome, crate::keysets::BootOutcome::CreatedInitial(_)))
+            .count();
+        let verified = outcomes
+            .iter()
+            .filter(|outcome| matches!(outcome, crate::keysets::BootOutcome::Verified { count: 1 }))
+            .count();
+        assert_eq!((created, verified), (1, 1), "{outcomes:?}");
+
+        let crate::keysets::ListOutcome::Listed(all) =
+            crate::keysets::list(&setup.database).await.unwrap();
+        assert_eq!(all.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn rotate_requires_permission_and_step_up_and_transitions_active_keyset() {
+        let setup = crate::admin_sessions::tests::setup().await;
+        let keys = mint_keys();
+        let crate::keysets::BootOutcome::CreatedInitial(initial) =
+            crate::keysets::boot(&setup.database, &keys).await.unwrap()
+        else {
+            panic!("expected CreatedInitial");
+        };
+        let first_admin = crate::admin_permissions::tests::first(&setup).await;
+        let operator = crate::admin_permissions::tests::other(&setup, "operator@example.com").await;
+
+        let (cipher, indexes) = (seal::testing::cipher(), blind_index::testing::indexes());
+        let relying_party = crate::admin_step_up::tests::relying_party();
+        let step_up_keys = crate::admin_step_up::Keys {
+            hasher: &setup.hasher,
+            cipher: &cipher,
+            indexes: &indexes,
+            relying_party: &relying_party,
+        };
+        let request = crate::keysets::Rotate {
+            unit: database::queries::keysets::MintUnit::Sat,
+            input_fee_parts_per_thousand:
+                database::queries::keysets::InputFeePartsPerThousand::new(100).unwrap(),
+            expected_active_keyset_id: initial.keyset_id(),
+        };
+
+        let forbidden = crate::keysets::rotate(
+            &setup.database,
+            &step_up_keys,
+            &keys,
+            &operator.token,
+            password_proof(crate::admin_sessions::tests::NEW),
+            request,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            forbidden,
+            crate::keysets::RotateOutcome::Refused(crate::admin_permissions::Refused::Forbidden)
+        );
+
+        grant_rotate(&setup, &first_admin, operator.public_id).await;
+
+        let wrong_password = crate::keysets::rotate(
+            &setup.database,
+            &step_up_keys,
+            &keys,
+            &operator.token,
+            password_proof("not-the-operators-password-1"),
+            request,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            wrong_password,
+            crate::keysets::RotateOutcome::Refused(crate::admin_permissions::Refused::StepUp(
+                crate::admin_step_up::Refused::WrongCredentials
+            ))
+        );
+
+        let rotated = crate::keysets::rotate(
+            &setup.database,
+            &step_up_keys,
+            &keys,
+            &operator.token,
+            password_proof(crate::admin_sessions::tests::NEW),
+            request,
+        )
+        .await
+        .unwrap();
+        let crate::keysets::RotateOutcome::Rotated(second) = rotated else {
+            panic!("expected Rotated, got {rotated:?}");
+        };
+        assert_eq!(second.derivation_index().get(), 1);
+        assert_eq!(second.input_fee_parts_per_thousand().get(), 100);
+        assert_ne!(second.keyset_id(), initial.keyset_id());
+
+        let stale_retry = crate::keysets::rotate(
+            &setup.database,
+            &step_up_keys,
+            &keys,
+            &operator.token,
+            password_proof(crate::admin_sessions::tests::NEW),
+            request,
+        )
+        .await
+        .unwrap();
+        assert_eq!(stale_retry, crate::keysets::RotateOutcome::ActiveKeysetChanged);
+
+        let crate::keysets::ActiveKeysOutcome::Found(active) =
+            crate::keysets::active_keys(&setup.database, &keys).await.unwrap();
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].keyset.keyset_id(), second.keyset_id());
+
+        let crate::keysets::ListOutcome::Listed(all) =
+            crate::keysets::list(&setup.database).await.unwrap();
+        assert_eq!(all.len(), 2);
+        assert!(!all[0].is_active());
+        assert!(all[1].is_active());
+
+        let crate::keysets::KeysByIdOutcome::Found(old_found) =
+            crate::keysets::keys_by_id(&setup.database, &keys, initial.keyset_id().get())
+                .await
+                .unwrap()
+        else {
+            panic!("expected inactive keyset to remain queryable by id");
+        };
+        assert!(!old_found.keyset.is_active());
+    }
+
+    #[tokio::test]
+    async fn rotate_reports_no_active_keyset_and_derivation_index_exhausted() {
+        let setup = crate::admin_sessions::tests::setup().await;
+        let keys = mint_keys();
+        let first_admin = crate::admin_permissions::tests::first(&setup).await;
+        let operator = crate::admin_permissions::tests::other(&setup, "operator@example.com").await;
+        grant_rotate(&setup, &first_admin, operator.public_id).await;
+
+        let (cipher, indexes) = (seal::testing::cipher(), blind_index::testing::indexes());
+        let relying_party = crate::admin_step_up::tests::relying_party();
+        let step_up_keys = crate::admin_step_up::Keys {
+            hasher: &setup.hasher,
+            cipher: &cipher,
+            indexes: &indexes,
+            relying_party: &relying_party,
+        };
+        let (max_id, _) = keys
+            .derive_keyset(
+                database::queries::keysets::MintUnit::Sat,
+                database::queries::keysets::DerivationIndex::new(
+                    database::queries::keysets::DERIVATION_INDEX_MAX,
+                )
+                .unwrap(),
+                database::queries::keysets::InputFeePartsPerThousand::ZERO,
+            )
+            .unwrap();
+        let request = crate::keysets::Rotate {
+            unit: database::queries::keysets::MintUnit::Sat,
+            input_fee_parts_per_thousand:
+                database::queries::keysets::InputFeePartsPerThousand::ZERO,
+            expected_active_keyset_id: max_id,
+        };
+
+        let none = crate::keysets::rotate(
+            &setup.database,
+            &step_up_keys,
+            &keys,
+            &operator.token,
+            password_proof(crate::admin_sessions::tests::NEW),
+            request,
+        )
+        .await
+        .unwrap();
+        assert_eq!(none, crate::keysets::RotateOutcome::NoActiveKeyset);
+
+        setup
+            .client
+            .batch_execute(&format!(
+                "DO $$
+                 DECLARE
+                   admin_id INT := (SELECT id FROM admin_users WHERE public_id = '{admin}');
+                   at_base TIMESTAMPTZ := '2026-11-29 12:00:00+00';
+                   attempt BIGINT;
+                   idx INT;
+                   ts TIMESTAMPTZ;
+                 BEGIN
+                   INSERT INTO keysets (
+                     keyset_id, unit, derivation_index, input_fee_parts_per_thousand, created_at
+                   ) VALUES (
+                     decode('01' || lpad(to_hex(0), 64, '0'), 'hex'), 'sat', 0, 0, at_base
+                   );
+                   FOR idx IN 1..{max_idx} LOOP
+                     ts := at_base + make_interval(secs => idx);
+                     INSERT INTO admin_user_auth_attempts (
+                       admin_user_id, kind, method, outcome, client_address, at
+                     ) VALUES (
+                       admin_id, 'rotate_keyset', 'password', 'succeeded', '203.0.113.7', ts
+                     ) RETURNING id INTO attempt;
+                     UPDATE keysets SET
+                       deactivated_at = ts,
+                       deactivated_by_admin_user_id = admin_id,
+                       deactivated_by_attempt_id = attempt
+                     WHERE unit = 'sat' AND derivation_index = idx - 1;
+                     INSERT INTO keysets (
+                       keyset_id, unit, derivation_index, input_fee_parts_per_thousand,
+                       created_at, created_by_admin_user_id, created_by_attempt_id
+                     ) VALUES (
+                       CASE WHEN idx = {max_idx}
+                         THEN decode('{max_id}', 'hex')
+                         ELSE decode('01' || lpad(to_hex(idx), 64, '0'), 'hex')
+                       END,
+                       'sat', idx, 0, ts, admin_id, attempt
+                     );
+                   END LOOP;
+                 END $$",
+                admin = *first_admin.public_id,
+                max_idx = database::queries::keysets::DERIVATION_INDEX_MAX,
+                max_id = max_id,
+            ))
+            .await
+            .unwrap();
+
+        let exhausted = crate::keysets::rotate(
+            &setup.database,
+            &step_up_keys,
+            &keys,
+            &operator.token,
+            password_proof(crate::admin_sessions::tests::NEW),
+            request,
+        )
+        .await
+        .unwrap();
+        assert_eq!(exhausted, crate::keysets::RotateOutcome::DerivationIndexExhausted);
+    }
+
+    #[tokio::test]
+    async fn two_rotations_of_the_same_active_keyset_at_once_rotate_only_once() {
+        let setup = crate::admin_sessions::tests::setup().await;
+        let keys = mint_keys();
+        let crate::keysets::BootOutcome::CreatedInitial(initial) =
+            crate::keysets::boot(&setup.database, &keys).await.unwrap()
+        else {
+            panic!("expected CreatedInitial");
+        };
+        let first_admin = crate::admin_permissions::tests::first(&setup).await;
+        let operator_a =
+            crate::admin_permissions::tests::other(&setup, "operator-a@example.com").await;
+        let operator_b =
+            crate::admin_permissions::tests::other(&setup, "operator-b@example.com").await;
+        grant_rotate(&setup, &first_admin, operator_a.public_id).await;
+        grant_rotate(&setup, &first_admin, operator_b.public_id).await;
+
+        let pool_a = concurrent_pool(&setup);
+        let pool_b = concurrent_pool(&setup);
+        let (cipher, indexes) = (seal::testing::cipher(), blind_index::testing::indexes());
+        let relying_party = crate::admin_step_up::tests::relying_party();
+        let hasher_a = password::Hasher::new(std::num::NonZeroU8::MIN);
+        let hasher_b = password::Hasher::new(std::num::NonZeroU8::MIN);
+        let step_up_keys_a = crate::admin_step_up::Keys {
+            hasher: &hasher_a,
+            cipher: &cipher,
+            indexes: &indexes,
+            relying_party: &relying_party,
+        };
+        let step_up_keys_b = crate::admin_step_up::Keys {
+            hasher: &hasher_b,
+            cipher: &cipher,
+            indexes: &indexes,
+            relying_party: &relying_party,
+        };
+        let request_a = crate::keysets::Rotate {
+            unit: database::queries::keysets::MintUnit::Sat,
+            input_fee_parts_per_thousand:
+                database::queries::keysets::InputFeePartsPerThousand::new(50).unwrap(),
+            expected_active_keyset_id: initial.keyset_id(),
+        };
+        let request_b = crate::keysets::Rotate {
+            unit: database::queries::keysets::MintUnit::Sat,
+            input_fee_parts_per_thousand:
+                database::queries::keysets::InputFeePartsPerThousand::new(75).unwrap(),
+            expected_active_keyset_id: initial.keyset_id(),
+        };
+
+        let (outcome_a, outcome_b) = tokio::join!(
+            crate::keysets::rotate(
+                &pool_a,
+                &step_up_keys_a,
+                &keys,
+                &operator_a.token,
+                password_proof(crate::admin_sessions::tests::NEW),
+                request_a,
+            ),
+            crate::keysets::rotate(
+                &pool_b,
+                &step_up_keys_b,
+                &keys,
+                &operator_b.token,
+                password_proof(crate::admin_sessions::tests::NEW),
+                request_b,
+            ),
+        );
+
+        let outcomes = [outcome_a.unwrap(), outcome_b.unwrap()];
+        let rotated: Vec<_> = outcomes
+            .iter()
+            .filter_map(|outcome| match outcome {
+                crate::keysets::RotateOutcome::Rotated(keyset) => Some(*keyset),
+                _ => None,
+            })
+            .collect();
+        let changed = outcomes
+            .iter()
+            .filter(|outcome| matches!(outcome, crate::keysets::RotateOutcome::ActiveKeysetChanged))
+            .count();
+        assert_eq!((rotated.len(), changed), (1, 1), "{outcomes:?}");
+        assert_eq!(rotated[0].derivation_index().get(), 1);
+
+        let crate::keysets::ListOutcome::Listed(all) =
+            crate::keysets::list(&setup.database).await.unwrap();
+        assert_eq!(all.len(), 2);
+        assert_eq!(all.iter().filter(|keyset| keyset.is_active()).count(), 1);
+        assert_eq!(all[1].derivation_index().get(), 1);
+        assert!(all[1].is_active());
+    }
+
+    #[tokio::test]
+    async fn rotate_with_passkey_checks_challenge_records_attempt_and_advances_counter() {
+        let setup = crate::admin_sessions::tests::setup().await;
+        let keys = mint_keys();
+        let crate::keysets::BootOutcome::CreatedInitial(initial) =
+            crate::keysets::boot(&setup.database, &keys).await.unwrap()
+        else {
+            panic!("expected CreatedInitial");
+        };
+        let first_admin = crate::admin_permissions::tests::first(&setup).await;
+        let operator = crate::admin_permissions::tests::other(&setup, "operator@example.com").await;
+        grant_rotate(&setup, &first_admin, operator.public_id).await;
+
+        let mut authenticator =
+            crate::admin_passkeys::tests::first_passkey(&setup, &operator.token, "YubiKey").await;
+        let (cipher, indexes) = (seal::testing::cipher(), blind_index::testing::indexes());
+        let relying_party = crate::admin_passkeys::tests::relying_party();
+        let step_up_keys = crate::admin_step_up::Keys {
+            hasher: &setup.hasher,
+            cipher: &cipher,
+            indexes: &indexes,
+            relying_party: &relying_party,
+        };
+        let request = crate::keysets::Rotate {
+            unit: database::queries::keysets::MintUnit::Sat,
+            input_fee_parts_per_thousand:
+                database::queries::keysets::InputFeePartsPerThousand::new(50).unwrap(),
+            expected_active_keyset_id: initial.keyset_id(),
+        };
+
+        let unissued = webauthn::Challenge::generate().unwrap();
+        let missing = crate::keysets::rotate(
+            &setup.database,
+            &step_up_keys,
+            &keys,
+            &operator.token,
+            crate::admin_step_up::Proof::Passkey(crate::admin_step_up::PasskeyProof {
+                asserted: crate::admin_passkeys::tests::asserted(&mut authenticator, &unissued),
+                client_address: crate::admin_sessions::tests::client_address(),
+            }),
+            request,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            missing,
+            crate::keysets::RotateOutcome::Refused(crate::admin_permissions::Refused::StepUp(
+                crate::admin_step_up::Refused::NoChallenge,
+            ))
+        );
+
+        let expired_proof =
+            crate::admin_passkeys::tests::by_passkey(&setup, &operator.token, &mut authenticator)
+                .await;
+        setup.pass(std::time::Duration::from_mins(6));
+        let expired = crate::keysets::rotate(
+            &setup.database,
+            &step_up_keys,
+            &keys,
+            &operator.token,
+            expired_proof,
+            request,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            expired,
+            crate::keysets::RotateOutcome::Refused(crate::admin_permissions::Refused::StepUp(
+                crate::admin_step_up::Refused::ChallengeExpired,
+            ))
+        );
+
+        let mut stranger = crate::admin_passkeys::tests::authenticator();
+        let wrong_proof =
+            crate::admin_passkeys::tests::by_passkey(&setup, &operator.token, &mut stranger).await;
+        let wrong = crate::keysets::rotate(
+            &setup.database,
+            &step_up_keys,
+            &keys,
+            &operator.token,
+            wrong_proof,
+            request,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            wrong,
+            crate::keysets::RotateOutcome::Refused(crate::admin_permissions::Refused::StepUp(
+                crate::admin_step_up::Refused::WrongPasskey,
+            ))
+        );
+        assert_eq!(
+            crate::admin_passkeys::tests::last_attempt(&setup).await,
+            "rotate_keyset passkey wrong_passkey"
+        );
+
+        let counter_before: i64 = setup
+            .client
+            .query_one("SELECT counter FROM admin_user_passkeys WHERE removed_at IS NULL", &[])
+            .await
+            .unwrap()
+            .get(0);
+        let valid_proof =
+            crate::admin_passkeys::tests::by_passkey(&setup, &operator.token, &mut authenticator)
+                .await;
+        let rotated = crate::keysets::rotate(
+            &setup.database,
+            &step_up_keys,
+            &keys,
+            &operator.token,
+            valid_proof,
+            request,
+        )
+        .await
+        .unwrap();
+        let crate::keysets::RotateOutcome::Rotated(second) = rotated else {
+            panic!("expected Rotated, got {rotated:?}");
+        };
+        assert_eq!(second.derivation_index().get(), 1);
+        assert_eq!(
+            crate::admin_passkeys::tests::last_attempt(&setup).await,
+            "rotate_keyset passkey succeeded"
+        );
+        let counter_after: i64 = setup
+            .client
+            .query_one("SELECT counter FROM admin_user_passkeys WHERE removed_at IS NULL", &[])
+            .await
+            .unwrap()
+            .get(0);
+        assert!(counter_after > counter_before, "{counter_after} <= {counter_before}");
+    }
+
+    #[tokio::test]
+    async fn rotate_with_totp_spends_code_and_locks_out_after_repeated_failures() {
+        let setup = crate::admin_sessions::tests::setup().await;
+        let keys = mint_keys();
+        let crate::keysets::BootOutcome::CreatedInitial(initial) =
+            crate::keysets::boot(&setup.database, &keys).await.unwrap()
+        else {
+            panic!("expected CreatedInitial");
+        };
+        let first_admin = crate::admin_permissions::tests::first(&setup).await;
+        let operator = crate::admin_permissions::tests::other(&setup, "operator@example.com").await;
+        grant_rotate(&setup, &first_admin, operator.public_id).await;
+        let secret = crate::admin_passkeys::tests::totp_on(&setup, &operator.token).await;
+
+        let (cipher, indexes) = (seal::testing::cipher(), blind_index::testing::indexes());
+        let relying_party = crate::admin_step_up::tests::relying_party();
+        let step_up_keys = crate::admin_step_up::Keys {
+            hasher: &setup.hasher,
+            cipher: &cipher,
+            indexes: &indexes,
+            relying_party: &relying_party,
+        };
+        let request = crate::keysets::Rotate {
+            unit: database::queries::keysets::MintUnit::Sat,
+            input_fee_parts_per_thousand:
+                database::queries::keysets::InputFeePartsPerThousand::new(25).unwrap(),
+            expected_active_keyset_id: initial.keyset_id(),
+        };
+
+        let missing_code = crate::keysets::rotate(
+            &setup.database,
+            &step_up_keys,
+            &keys,
+            &operator.token,
+            password_proof(crate::admin_sessions::tests::NEW),
+            request,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            missing_code,
+            crate::keysets::RotateOutcome::Refused(crate::admin_permissions::Refused::StepUp(
+                crate::admin_step_up::Refused::WrongCredentials,
+            ))
+        );
+
+        let credentials = crate::admin_passkeys::tests::by_code(&setup, &secret);
+        let step = crate::admin_totp::tests::now_step(&setup);
+        let same_code = totp::testing::code(&secret, step);
+        let rotated = crate::keysets::rotate(
+            &setup.database,
+            &step_up_keys,
+            &keys,
+            &operator.token,
+            crate::admin_step_up::Proof::Password(credentials),
+            request,
+        )
+        .await
+        .unwrap();
+        let crate::keysets::RotateOutcome::Rotated(second) = rotated else {
+            panic!("expected Rotated, got {rotated:?}");
+        };
+        assert_eq!(second.derivation_index().get(), 1);
+
+        let next_request = crate::keysets::Rotate {
+            unit: database::queries::keysets::MintUnit::Sat,
+            input_fee_parts_per_thousand:
+                database::queries::keysets::InputFeePartsPerThousand::ZERO,
+            expected_active_keyset_id: second.keyset_id(),
+        };
+        let replayed = crate::keysets::rotate(
+            &setup.database,
+            &step_up_keys,
+            &keys,
+            &operator.token,
+            crate::admin_step_up::Proof::Password(crate::admin_passkeys::tests::credentials(
+                crate::admin_sessions::tests::NEW,
+                crate::admin_totp::Offered::Totp(same_code),
+            )),
+            next_request,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            replayed,
+            crate::keysets::RotateOutcome::Refused(crate::admin_permissions::Refused::StepUp(
+                crate::admin_step_up::Refused::WrongCredentials,
+            ))
+        );
+
+        for _ in 1..database::queries::admin_user_auth_attempts::FAILURES_TO_LOCK_OUT {
+            let wrong = crate::keysets::rotate(
+                &setup.database,
+                &step_up_keys,
+                &keys,
+                &operator.token,
+                password_proof("not-the-operators-password-1"),
+                next_request,
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                wrong,
+                crate::keysets::RotateOutcome::Refused(crate::admin_permissions::Refused::StepUp(
+                    crate::admin_step_up::Refused::WrongCredentials,
+                ))
+            );
+        }
+
+        let fresh_credentials = crate::admin_passkeys::tests::by_code(&setup, &secret);
+        let locked = crate::keysets::rotate(
+            &setup.database,
+            &step_up_keys,
+            &keys,
+            &operator.token,
+            crate::admin_step_up::Proof::Password(fresh_credentials),
+            next_request,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            locked,
+            crate::keysets::RotateOutcome::Refused(crate::admin_permissions::Refused::StepUp(
+                crate::admin_step_up::Refused::LockedOut,
+            ))
+        );
+    }
+}

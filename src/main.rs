@@ -1,3 +1,5 @@
+use tracing::Instrument as _;
+
 mod commands;
 mod databases;
 mod environment;
@@ -66,11 +68,13 @@ async fn serve(
         database_url,
         cipher,
         indexes,
+        mint_keys,
         drain_window,
         migrate_wait,
         telemetry,
     } = settings;
-    let (cipher, indexes) = (std::sync::Arc::new(cipher), std::sync::Arc::new(indexes));
+    let (cipher, indexes, mint_keys) =
+        (std::sync::Arc::new(cipher), std::sync::Arc::new(indexes), std::sync::Arc::new(mint_keys));
     let schedule = cashu_mint::cron::Schedule::new(cashu_mint::crons::CRONS)
         .map_err(|error| format!("crons: {error}"))?;
     let schedule = std::sync::Arc::new(schedule);
@@ -88,6 +92,7 @@ async fn serve(
         database: databases.admin.pool(),
         cipher: std::sync::Arc::clone(&cipher),
         indexes: std::sync::Arc::clone(&indexes),
+        mint_keys: std::sync::Arc::clone(&mint_keys),
         hasher: std::sync::Arc::new(password::Hasher::new(admin_hasher_slots)),
         error_floor: admin_error_floor,
         trusted_proxies: std::sync::Arc::new(trusted_proxies),
@@ -98,6 +103,8 @@ async fn serve(
         database: databases.public.pool(),
         cipher,
         indexes,
+        mint_keys,
+        mint_version: env!("CARGO_PKG_VERSION"),
         sample_watch,
     };
     let ran = 'ran: {
@@ -156,6 +163,21 @@ async fn serve(
         };
         match checked {
             Ok(checked) => tracing::info!(?checked, "the keys are the database's"),
+            Err(error) => break 'ran failed(&error),
+        }
+        let keysets_booted = tokio::select! {
+            biased;
+            signal = signals.next() => {
+                break 'ran failed(&format!("{} during the boot", signal.name()))
+            },
+            booted = database::within(
+                database::Budget::of(2),
+                features::keysets::boot(&state.database, &state.mint_keys),
+            )
+            .instrument(tracing::info_span!("keyset boot")) => booted,
+        };
+        match keysets_booted {
+            Ok(booted) => tracing::info!(?booted, "the keysets are ready"),
             Err(error) => break 'ran failed(&error),
         }
         let bind_all = async {

@@ -192,6 +192,8 @@ jobs:
           admin_log=$(openssl rand -base64 32)
           blind_index_key=$(openssl rand -base64 64)
           blind_index_key=${blind_index_key//$'\n'/}
+          mint_seed=$(openssl rand -base64 64)
+          mint_seed=${mint_seed//$'\n'/}
           container=$(docker run --detach --read-only --network host \
             --env GRPC_SOCKET=127.0.0.1:50051 \
             --env REST_SOCKET=127.0.0.1:8080 \
@@ -204,6 +206,7 @@ jobs:
             --env CIPHER_KEY_TOTP="$totp" \
             --env CIPHER_KEY_ADMIN_LOG="$admin_log" \
             --env BLIND_INDEX_KEY="$blind_index_key" \
+            --env MINT_SEED="$mint_seed" \
             "$image")
           timeout 10 docker wait "$container" || true
           logs=$(docker logs "$container" 2>&1)

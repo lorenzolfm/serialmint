@@ -50,6 +50,10 @@ pub mod sql_types {
     pub struct BlindIndex;
 
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "cashu_keyset_id"))]
+    pub struct CashuKeysetId;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
     #[diesel(postgres_type(name = "client_address"))]
     pub struct ClientAddress;
 
@@ -76,6 +80,18 @@ pub mod sql_types {
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
     #[diesel(postgres_type(name = "hostname"))]
     pub struct Hostname;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "keyset_derivation_index"))]
+    pub struct KeysetDerivationIndex;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "keyset_input_fee_parts_per_thousand"))]
+    pub struct KeysetInputFeePartsPerThousand;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "mint_unit"))]
+    pub struct MintUnit;
 
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
     #[diesel(postgres_type(name = "non_empty_bytea"))]
@@ -257,6 +273,7 @@ diesel::table! {
         passkey_challenge -> Nullable<WebauthnChallenge>,
         passkey_id -> Nullable<Int4>,
         succeeded_sign_in -> Nullable<Tautology>,
+        succeeded_rotate_keyset -> Nullable<Tautology>,
     }
 }
 
@@ -425,6 +442,33 @@ diesel::table! {
         blind_index -> BlindIndex,
         totp -> SealedTotp,
         admin_log -> SealedAdminLog,
+    }
+}
+
+diesel::table! {
+    use diesel::sql_types::*;
+    use super::sql_types::CashuKeysetId;
+    use super::sql_types::MintUnit;
+    use super::sql_types::KeysetDerivationIndex;
+    use super::sql_types::KeysetInputFeePartsPerThousand;
+    use super::sql_types::Tautology;
+
+    keysets (id) {
+        id -> Int4,
+        keyset_id -> CashuKeysetId,
+        unit -> MintUnit,
+        derivation_index -> KeysetDerivationIndex,
+        input_fee_parts_per_thousand -> KeysetInputFeePartsPerThousand,
+        created_at -> Timestamptz,
+        created_by_admin_user_id -> Nullable<Int4>,
+        created_by_attempt_id -> Nullable<Int8>,
+        deactivated_at -> Nullable<Timestamptz>,
+        deactivated_by_admin_user_id -> Nullable<Int4>,
+        deactivated_by_attempt_id -> Nullable<Int8>,
+        active -> Nullable<Tautology>,
+        created_succeeded -> Nullable<Tautology>,
+        deactivated_succeeded -> Nullable<Tautology>,
+        previous_derivation_index -> Nullable<KeysetDerivationIndex>,
     }
 }
 

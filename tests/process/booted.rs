@@ -191,6 +191,7 @@ fn command(
         crate::TOTP,
         crate::ADMIN_LOG,
         crate::BLIND_INDEX,
+        crate::MINT_SEED,
         ("SERVICE_VERSION", VERSION),
     ];
     for default in [crate::LOG, crate::DRAIN, crate::MIGRATE_WAIT] {

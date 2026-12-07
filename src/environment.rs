@@ -21,6 +21,7 @@ pub(crate) struct Settings {
     pub(crate) database_url: Secret<database_runtime::Url>,
     pub(crate) cipher: seal::Cipher,
     pub(crate) indexes: blind_index::Indexes,
+    pub(crate) mint_keys: features::keysets::MintKeys,
     pub(crate) drain_window: crate::shutdown::DrainWindow,
     pub(crate) migrate_wait: crate::migrate::MigrateWait,
     pub(crate) telemetry: telemetry::Settings,
@@ -57,6 +58,8 @@ impl Settings {
                 format!("{}, {}: {error}", key_setting(first), key_setting(second))
             })?,
             indexes: blind_index::Indexes::new(sources.key("BLIND_INDEX_KEY")?.expose()),
+            mint_keys: features::keysets::MintKeys::new(sources.key("MINT_SEED")?.into_exposed())
+                .map_err(|error| format!("MINT_SEED: {error}"))?,
             drain_window: sources.parse("DRAIN_SECONDS")?,
             migrate_wait: sources.parse("MIGRATE_WAIT_SECONDS")?,
             telemetry: telemetry::Settings {
@@ -159,6 +162,7 @@ const _: fn(&Settings, &Entry) = |settings, entry| {
         database_url,
         cipher,
         indexes,
+        mint_keys,
         drain_window: _,
         migrate_wait: _,
         telemetry:
@@ -176,6 +180,7 @@ const _: fn(&Settings, &Entry) = |settings, entry| {
     wipes(database_url);
     wipes(cipher);
     wipes(indexes);
+    wipes(mint_keys);
     wipes(value);
 };
 
@@ -834,6 +839,7 @@ D=postgres://host/db?options=-c%20x=y
             "CIPHER_KEY_TOTP",
             "CIPHER_KEY_ADMIN_LOG",
             "BLIND_INDEX_KEY",
+            "MINT_SEED",
         ] {
             let value = tracked[key].as_str();
 
