@@ -311,11 +311,43 @@ enum PassedBy {
     },
 }
 
-pub(crate) async fn judge(
+pub(crate) struct PassedRotation {
+    admin_id: database::types::AdminUserId,
+    client_address: database::queries::admin_user_auth_attempts::ClientAddress,
+    by: PassedRotationBy,
+}
+
+enum PassedRotationBy {
+    Password(database::queries::admin_user_auth_attempts::RotationPassed),
+    Passkey { used: crate::admin_passkeys::Used, challenge: webauthn::Challenge },
+}
+
+enum JudgedBy<P> {
+    Password(P),
+    Passkey { used: crate::admin_passkeys::Used, challenge: webauthn::Challenge },
+}
+
+struct Judged<P> {
+    admin_id: database::types::AdminUserId,
+    client_address: database::queries::admin_user_auth_attempts::ClientAddress,
+    by: JudgedBy<P>,
+}
+
+async fn judge_with<P>(
     connection: &mut database::WriteConnection<'_>,
     rechecked: &Rechecked<'_>,
     step_up: database::queries::admin_user_auth_attempts::StepUp,
-) -> Result<std::ops::ControlFlow<Refused, Passed>, database::Error> {
+    judge_password: impl FnOnce(
+        database::queries::admin_user_auth_attempts::ActiveGate,
+        database::queries::admin_user_auth_attempts::PasswordCheck,
+        database::queries::admin_user_auth_attempts::SecondFactor,
+    ) -> Result<
+        P,
+        database::queries::admin_user_auth_attempts::Attempt<
+            database::queries::admin_user_auth_attempts::FreshFailed,
+        >,
+    >,
+) -> Result<std::ops::ControlFlow<Refused, Judged<P>>, database::Error> {
     let Rechecked { admin, by, client_address } = rechecked;
     let client_address = *client_address;
     match by {
@@ -325,18 +357,12 @@ pub(crate) async fn judge(
             let passkeys =
                 crate::admin_passkeys::passkeys_of_found(connection, Some(admin.id())).await?;
             let gate = crate::admin_sessions::gate(connection, admin).await?;
-            let attempt = database::queries::admin_user_auth_attempts::Attempt::step_up(
-                step_up,
-                gate,
-                password,
-                second.asked_with(passkeys),
-            );
-            let failed = match attempt.judged() {
-                Ok(attempt) => {
-                    return Ok(std::ops::ControlFlow::Continue(Passed {
+            let failed = match judge_password(gate, password, second.asked_with(passkeys)) {
+                Ok(passed) => {
+                    return Ok(std::ops::ControlFlow::Continue(Judged {
                         admin_id: admin.id(),
                         client_address,
-                        by: PassedBy::Password(attempt),
+                        by: JudgedBy::Password(passed),
                     }));
                 },
                 Err(failed) => failed,
@@ -396,10 +422,34 @@ pub(crate) async fn judge(
                 },
             };
             let challenge = asserted.challenge.clone();
-            let by = PassedBy::Passkey { step_up, used, challenge };
-            Ok(std::ops::ControlFlow::Continue(Passed { admin_id, client_address, by }))
+            Ok(std::ops::ControlFlow::Continue(Judged {
+                admin_id,
+                client_address,
+                by: JudgedBy::Passkey { used, challenge },
+            }))
         },
     }
+}
+
+pub(crate) async fn judge(
+    connection: &mut database::WriteConnection<'_>,
+    rechecked: &Rechecked<'_>,
+    step_up: database::queries::admin_user_auth_attempts::StepUp,
+) -> Result<std::ops::ControlFlow<Refused, Passed>, database::Error> {
+    let judged = judge_with(connection, rechecked, step_up, |gate, password, second| {
+        database::queries::admin_user_auth_attempts::Attempt::step_up(
+            step_up, gate, password, second,
+        )
+        .judged()
+    })
+    .await?;
+    Ok(judged.map_continue(|Judged { admin_id, client_address, by }| {
+        let by = match by {
+            JudgedBy::Password(attempt) => PassedBy::Password(attempt),
+            JudgedBy::Passkey { used, challenge } => PassedBy::Passkey { step_up, used, challenge },
+        };
+        Passed { admin_id, client_address, by }
+    }))
 }
 
 pub(crate) async fn record_passed(
@@ -427,6 +477,57 @@ pub(crate) async fn record_passed(
                 client_address,
             };
             crate::admin_passkeys::record_matched(connection, &recording, used).await
+        },
+    }
+}
+
+pub(crate) async fn judge_rotation(
+    connection: &mut database::WriteConnection<'_>,
+    rechecked: &Rechecked<'_>,
+) -> Result<std::ops::ControlFlow<Refused, PassedRotation>, database::Error> {
+    let step_up = database::queries::admin_user_auth_attempts::StepUp::RotateKeyset;
+    let judged = judge_with(
+        connection,
+        rechecked,
+        step_up,
+        database::queries::admin_user_auth_attempts::Attempt::step_up_rotation,
+    )
+    .await?;
+    Ok(judged.map_continue(|Judged { admin_id, client_address, by }| {
+        let by = match by {
+            JudgedBy::Password(passed) => PassedRotationBy::Password(passed),
+            JudgedBy::Passkey { used, challenge } => PassedRotationBy::Passkey { used, challenge },
+        };
+        PassedRotation { admin_id, client_address, by }
+    }))
+}
+
+pub(crate) async fn record_rotation(
+    connection: &mut database::WriteConnection<'_>,
+    passed: PassedRotation,
+) -> Result<database::queries::admin_user_auth_attempts::RecordedRotation, database::Error> {
+    let PassedRotation { admin_id, client_address, by } = passed;
+    match by {
+        PassedRotationBy::Password(passed) => {
+            let recorded = database::queries::admin_user_auth_attempts::record_rotation(
+                connection,
+                admin_id,
+                passed,
+                client_address,
+            )
+            .await?;
+            crate::admin_totp::spend(connection, passed.outcome(), recorded.attempt_id()).await?;
+            Ok(recorded)
+        },
+        PassedRotationBy::Passkey { used, challenge } => {
+            crate::admin_passkeys::record_rotation_matched(
+                connection,
+                admin_id,
+                &challenge,
+                client_address,
+                used,
+            )
+            .await
         },
     }
 }

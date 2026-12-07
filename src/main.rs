@@ -92,6 +92,7 @@ async fn serve(
         database: databases.admin.pool(),
         cipher: std::sync::Arc::clone(&cipher),
         indexes: std::sync::Arc::clone(&indexes),
+        mint_keys: std::sync::Arc::clone(&mint_keys),
         hasher: std::sync::Arc::new(password::Hasher::new(admin_hasher_slots)),
         error_floor: admin_error_floor,
         trusted_proxies: std::sync::Arc::new(trusted_proxies),

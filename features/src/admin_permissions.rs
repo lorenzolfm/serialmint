@@ -47,6 +47,9 @@ impl Rpc {
             Self::ListCrons => {
                 Some(database::queries::admin_user_permissions::PermissionMethod::ListCrons)
             },
+            Self::RotateKeyset => {
+                Some(database::queries::admin_user_permissions::PermissionMethod::RotateKeyset)
+            },
         }
     }
 
@@ -77,7 +80,8 @@ impl Rpc {
             | Self::RevokePermission
             | Self::ListPermissions
             | Self::SetCronEnabled
-            | Self::ListCrons => Session::Required,
+            | Self::ListCrons
+            | Self::RotateKeyset => Session::Required,
         }
     }
 
@@ -140,6 +144,9 @@ impl Permission {
 
     pub const LIST_CRONS: Self =
         Self(database::queries::admin_user_permissions::PermissionMethod::ListCrons);
+
+    pub const ROTATE_KEYSET: Self =
+        Self(database::queries::admin_user_permissions::PermissionMethod::RotateKeyset);
 
     #[must_use]
     pub const fn from_rpc(rpc: Rpc) -> Option<Self> {
@@ -251,7 +258,7 @@ pub(crate) async fn checked(
 
 type Rechecked<'fresh> = std::ops::ControlFlow<Refused, crate::admin_step_up::Rechecked<'fresh>>;
 
-async fn fresh_admin<'fresh>(
+pub(crate) async fn fresh_admin<'fresh>(
     connection: &mut database::WriteConnection<'_>,
     digest: &database::queries::admin_sessions::TokenDigest,
     fresh: &'fresh crate::admin_step_up::Fresh,
@@ -797,6 +804,7 @@ pub(crate) mod tests {
             "ListPermissions",
             "SetCronEnabled",
             "ListCrons",
+            "RotateKeyset",
         ];
 
         let names: Vec<&str> =
@@ -826,6 +834,7 @@ pub(crate) mod tests {
             crate::admin_permissions::Permission::SET_CRON_ENABLED,
             permission("SetCronEnabled")
         );
+        assert_eq!(crate::admin_permissions::Permission::ROTATE_KEYSET, permission("RotateKeyset"));
     }
 
     #[test]
@@ -836,6 +845,7 @@ pub(crate) mod tests {
             "ListPermissions",
             "SetCronEnabled",
             "ListCrons",
+            "RotateKeyset",
         ] {
             let found = crate::admin_permissions::Permission::from_path(&path(name));
             assert_eq!(found, Ok(permission(name)), "{name}");

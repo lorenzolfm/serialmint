@@ -149,6 +149,26 @@ pub(crate) async fn record_sign_in_matched(
     Ok(sign_in)
 }
 
+pub(crate) async fn record_rotation_matched(
+    connection: &mut database::WriteConnection<'_>,
+    admin_user_id: database::types::AdminUserId,
+    challenge: &webauthn::Challenge,
+    client_address: database::queries::admin_user_auth_attempts::ClientAddress,
+    used: Used,
+) -> Result<database::queries::admin_user_auth_attempts::RecordedRotation, database::Error> {
+    let Used { id, signed } = used;
+    let recorded = database::queries::admin_user_auth_attempts::record_passkey_rotation(
+        connection,
+        admin_user_id,
+        id,
+        challenge,
+        client_address,
+    )
+    .await?;
+    advance_counter(connection, id, signed).await?;
+    Ok(recorded)
+}
+
 pub(crate) async fn record_wrong(
     connection: &mut database::WriteConnection<'_>,
     recording: &Recording<'_>,

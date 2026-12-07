@@ -74,6 +74,7 @@ impl Served {
             database: pool.clone(),
             cipher: std::sync::Arc::clone(&cipher),
             indexes: std::sync::Arc::clone(&indexes),
+            mint_keys: std::sync::Arc::clone(&mint_keys),
             hasher: std::sync::Arc::new(password::Hasher::new(std::num::NonZeroU8::MIN)),
             error_floor,
             trusted_proxies: std::sync::Arc::new(trusted_proxies),

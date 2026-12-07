@@ -69,6 +69,13 @@ pub const NOT_A_CRON_KEY: &str = "key: a cron's key is lowercase words joined by
 
 pub const NO_CRON: &str = "key: the scheduler runs no cron of that key";
 
+pub const NO_ACTIVE_KEYSET: &str = "unit: no active keyset exists to rotate";
+
+pub const ACTIVE_KEYSET_CHANGED: &str =
+    "expected_active_keyset_id: the active keyset has already changed";
+
+pub const DERIVATION_INDEX_EXHAUSTED: &str = "unit: derivation index exhausted";
+
 #[expect(
     clippy::as_conversions,
     clippy::cast_possible_truncation,
@@ -113,6 +120,7 @@ pub struct AdminState<S: features::cron::Schedule> {
     pub database: database::Pool,
     pub cipher: std::sync::Arc<seal::Cipher>,
     pub indexes: std::sync::Arc<blind_index::Indexes>,
+    pub mint_keys: std::sync::Arc<features::keysets::MintKeys>,
     pub hasher: std::sync::Arc<password::Hasher>,
     pub error_floor: crate::grpc::admin::floor::ErrorFloor,
     pub trusted_proxies: std::sync::Arc<features::forwarded::TrustedProxies>,
@@ -126,6 +134,7 @@ impl<S: features::cron::Schedule> Clone for AdminState<S> {
             database: self.database.clone(),
             cipher: std::sync::Arc::clone(&self.cipher),
             indexes: std::sync::Arc::clone(&self.indexes),
+            mint_keys: std::sync::Arc::clone(&self.mint_keys),
             hasher: std::sync::Arc::clone(&self.hasher),
             error_floor: self.error_floor,
             trusted_proxies: std::sync::Arc::clone(&self.trusted_proxies),
@@ -1486,6 +1495,106 @@ impl<S: features::cron::Schedule + 'static> AdminHandlers<S> for Handlers {
             allowed_credential_ids: allowed.iter().map(|id| id.expose().to_vec()).collect(),
             timeout_milliseconds: CHALLENGE_TIMEOUT_MILLISECONDS,
         }))
+    }
+
+    type RotateKeysetMode = StepUp;
+
+    async fn rotate_keyset(
+        admin: std::sync::Arc<Admin<S>>,
+        token: features::admin_sessions::Token,
+        request: tonic::Request<crate::grpc::whole::admin::RotateKeysetRequest>,
+    ) -> Result<tonic::Response<crate::proto::admin::RotateKeysetResponse>, tonic::Status> {
+        let AdminState {
+            database,
+            cipher,
+            indexes,
+            mint_keys,
+            hasher,
+            trusted_proxies,
+            relying_party,
+            ..
+        } = &admin.0;
+        let client_address = client_address(&request, trusted_proxies)?;
+        let crate::grpc::whole::admin::RotateKeysetRequest {
+            unit,
+            input_fee,
+            expected_active_keyset_id,
+            proof,
+        } = request.into_inner();
+        let unit = match unit {
+            crate::grpc::whole::admin::rotate_keyset_request::Unit::Sat(()) => {
+                database::queries::keysets::MintUnit::Sat
+            },
+        };
+        let input_fee_parts_per_thousand = match input_fee {
+            crate::grpc::whole::admin::rotate_keyset_request::InputFee::Zero(()) => {
+                database::queries::keysets::InputFeePartsPerThousand::ZERO
+            },
+            crate::grpc::whole::admin::rotate_keyset_request::InputFee::PartsPerThousand(0) => {
+                return Err(tonic::Status::invalid_argument(
+                    "input_fee.parts_per_thousand: must be positive; use input_fee.zero for zero \
+                     fee",
+                ));
+            },
+            crate::grpc::whole::admin::rotate_keyset_request::InputFee::PartsPerThousand(value) => {
+                database::queries::keysets::InputFeePartsPerThousand::new(value)
+                    .map_err(|error| invalid("input_fee.parts_per_thousand", &error))?
+            },
+        };
+        let expected_active_keyset_id = cashu::KeysetId::from_hex(&expected_active_keyset_id)
+            .map_err(|error| invalid("expected_active_keyset_id", &error))?;
+        let expected_active_keyset_id =
+            database::queries::keysets::KeysetIdV2::try_from(expected_active_keyset_id)
+                .map_err(|error| invalid("expected_active_keyset_id", &error))?;
+        let proof = proof_of(proof, client_address)?;
+        let keys =
+            features::admin_step_up::Keys { hasher, cipher: &**cipher, indexes, relying_party };
+        let rotate = features::keysets::Rotate {
+            unit,
+            input_fee_parts_per_thousand,
+            expected_active_keyset_id,
+        };
+        let outcome = features::keysets::rotate(database, &keys, mint_keys, &token, proof, rotate)
+            .await
+            .map_err(|error| match error {
+                features::keysets::RotateError::Session(session_error) => {
+                    session_status(&session_error)
+                },
+                features::keysets::RotateError::Database(database_error) => {
+                    crate::grpc::database_status(&database_error)
+                },
+                features::keysets::RotateError::Derivation(derivation_error) => {
+                    tracing::error!(error = %derivation_error, "keyset rotation failed");
+                    tonic::Status::internal("the request failed")
+                },
+            })?;
+        match outcome {
+            features::keysets::RotateOutcome::Rotated(keyset) => {
+                let response_unit = match keyset.unit() {
+                    database::queries::keysets::MintUnit::Sat => {
+                        crate::proto::admin::rotate_keyset_response::Unit::Sat(())
+                    },
+                };
+                Ok(tonic::Response::new(crate::proto::admin::RotateKeysetResponse {
+                    keyset_id: keyset.keyset_id().to_hex(),
+                    unit: Some(response_unit),
+                    derivation_index: keyset.derivation_index().get(),
+                    input_fee_parts_per_thousand: keyset.input_fee_parts_per_thousand().get(),
+                }))
+            },
+            features::keysets::RotateOutcome::Refused(refused) => {
+                Err(permission_refused_status(refused))
+            },
+            features::keysets::RotateOutcome::NoActiveKeyset => {
+                Err(tonic::Status::failed_precondition(NO_ACTIVE_KEYSET))
+            },
+            features::keysets::RotateOutcome::ActiveKeysetChanged => {
+                Err(tonic::Status::failed_precondition(ACTIVE_KEYSET_CHANGED))
+            },
+            features::keysets::RotateOutcome::DerivationIndexExhausted => {
+                Err(tonic::Status::resource_exhausted(DERIVATION_INDEX_EXHAUSTED))
+            },
+        }
     }
 }
 
