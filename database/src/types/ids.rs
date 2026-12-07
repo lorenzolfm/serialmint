@@ -49,4 +49,5 @@ diesel_ids!(
     AdminLogId(i64) as BigInt,
     AdminPermissionId(i64) as BigInt,
     AdminPasskeyId(i32) as Integer,
+    KeysetRowId(i32) as Integer,
 );

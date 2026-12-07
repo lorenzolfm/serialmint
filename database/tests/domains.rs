@@ -756,3 +756,120 @@ fn a_credential_id_is_one_exactly_when_the_domain_takes_it() {
     )
     .unwrap();
 }
+
+#[test]
+fn a_cashu_keyset_id_is_v1_or_v2_exactly_when_the_domain_takes_it() {
+    let length = proptest::prop_oneof![
+        3 => proptest::strategy::Just(cashu::KEYSET_ID_V1_BYTES),
+        3 => proptest::strategy::Just(cashu::KEYSET_ID_V2_BYTES),
+        1 => proptest::strategy::Just(0),
+        1 => 1..cashu::KEYSET_ID_V2_BYTES + 4,
+    ];
+    let version = proptest::prop_oneof![
+        3 => proptest::strategy::Just(0x00_u8),
+        3 => proptest::strategy::Just(0x01_u8),
+        1 => proptest::arbitrary::any::<u8>(),
+    ];
+    let strategy = (length, version).prop_flat_map(|(length, version)| {
+        proptest::collection::vec(proptest::arbitrary::any::<u8>(), length).prop_map(
+            move |mut bytes| {
+                if let Some(first) = bytes.first_mut() {
+                    *first = version;
+                }
+                bytes
+            },
+        )
+    });
+    agrees(
+        &strategy,
+        "SELECT $1::bytea::cashu_keyset_id",
+        Clone::clone,
+        |bytes| cashu::KeysetId::from_bytes(&bytes).is_ok(),
+        |bytes| match (bytes.len(), bytes.first()) {
+            (cashu::KEYSET_ID_V1_BYTES, Some(0x00)) => "v1",
+            (cashu::KEYSET_ID_V2_BYTES, Some(0x01)) => "v2",
+            (cashu::KEYSET_ID_V1_BYTES | cashu::KEYSET_ID_V2_BYTES, _) => "wrong version",
+            _ => "wrong length",
+        },
+        &["v1", "v2", "wrong version", "wrong length"],
+    )
+    .unwrap();
+}
+
+#[test]
+fn a_keyset_derivation_index_is_in_bounds_exactly_when_the_domain_takes_it() {
+    let max = i32::try_from(database::queries::keysets::DERIVATION_INDEX_MAX).unwrap();
+    let strategy = proptest::prop_oneof![
+        1 => proptest::strategy::Just(0),
+        1 => proptest::strategy::Just(max),
+        1 => proptest::strategy::Just(max + 1),
+        1 => proptest::strategy::Just(-1),
+        2 => 1..=max,
+        2 => (max + 1)..=(max + 100),
+        2 => -100..0_i32,
+        1 => proptest::arbitrary::any::<i32>(),
+    ];
+    agrees(
+        &strategy,
+        "SELECT $1::int4::keyset_derivation_index",
+        |&value| value,
+        |value| {
+            u32::try_from(value)
+                .ok()
+                .and_then(|v| database::queries::keysets::DerivationIndex::new(v).ok())
+                .is_some()
+        },
+        |&value| {
+            if value < 0 {
+                "negative"
+            } else if value == 0 {
+                "initial"
+            } else if value <= max {
+                "rotated"
+            } else {
+                "past max"
+            }
+        },
+        &["negative", "initial", "rotated", "past max"],
+    )
+    .unwrap();
+}
+
+#[test]
+fn a_keyset_input_fee_is_in_bounds_exactly_when_the_domain_takes_it() {
+    let max = i32::try_from(database::queries::keysets::INPUT_FEE_PARTS_PER_THOUSAND_MAX).unwrap();
+    let strategy = proptest::prop_oneof![
+        1 => proptest::strategy::Just(0),
+        1 => proptest::strategy::Just(max),
+        1 => proptest::strategy::Just(max + 1),
+        1 => proptest::strategy::Just(-1),
+        2 => 1..=max,
+        2 => (max + 1)..=(max + 1000),
+        2 => -100..0_i32,
+        1 => proptest::arbitrary::any::<i32>(),
+    ];
+    agrees(
+        &strategy,
+        "SELECT $1::int4::keyset_input_fee_parts_per_thousand",
+        |&value| value,
+        |value| {
+            u32::try_from(value)
+                .ok()
+                .and_then(|v| database::queries::keysets::InputFeePartsPerThousand::new(v).ok())
+                .is_some()
+        },
+        |&value| {
+            if value < 0 {
+                "negative"
+            } else if value == 0 {
+                "zero"
+            } else if value <= max {
+                "positive"
+            } else {
+                "past max"
+            }
+        },
+        &["negative", "zero", "positive", "past max"],
+    )
+    .unwrap();
+}

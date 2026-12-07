@@ -462,6 +462,7 @@ version = "0.1.0"
 dependencies = [
  "argon2",
  "blind_index",
+ "cashu",
  "database",
  "database_runtime",
  "deadpool",

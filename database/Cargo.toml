@@ -9,6 +9,7 @@ testing = ["database_runtime/testing"]
 
 [dependencies]
 blind_index = { workspace = true }
+cashu = { workspace = true }
 database_runtime = { workspace = true }
 diesel = { workspace = true }
 password = { workspace = true }
