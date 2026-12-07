@@ -1,10 +1,11 @@
+use ctutils::CtEq as _;
 use k256::elliptic_curve::Group as _;
 use k256::elliptic_curve::sec1::ToSec1Point as _;
 
 pub const POINT_COMPRESSED_BYTES: usize = 33;
 pub const POINT_UNCOMPRESSED_BYTES: usize = 65;
 
-const COMPRESSED_EVEN: u8 = 0x02;
+pub(crate) const COMPRESSED_EVEN: u8 = 0x02;
 const COMPRESSED_ODD: u8 = 0x03;
 const UNCOMPRESSED_PREFIX: u8 = 0x04;
 const POINT_COMPRESSED_HEX_BYTES: usize = POINT_COMPRESSED_BYTES * 2;
@@ -83,12 +84,29 @@ impl Point {
         })
     }
 
+    pub(crate) fn from_even_x(x_coordinate: &[u8; 32]) -> Option<Self> {
+        let mut candidate = [0_u8; POINT_COMPRESSED_BYTES];
+        candidate[0] = COMPRESSED_EVEN;
+        candidate[1..].copy_from_slice(x_coordinate);
+        match k256::PublicKey::from_sec1_bytes(&candidate) {
+            Ok(public_key) => {
+                assert_eq!(public_key.to_sec1_point(true).as_bytes(), &candidate);
+                Some(Self(public_key))
+            },
+            Err(_) => None,
+        }
+    }
+
     pub(crate) fn from_projective(point: k256::ProjectivePoint) -> Option<Self> {
         let Ok(public_key) = k256::PublicKey::from_affine(point.to_affine()) else {
             assert!(bool::from(point.is_identity()));
             return None;
         };
         Some(Self(public_key))
+    }
+
+    pub(crate) fn projective(&self) -> k256::ProjectivePoint {
+        self.0.to_projective()
     }
 
     #[must_use]
@@ -116,6 +134,13 @@ impl Point {
     #[must_use]
     pub fn to_hex(&self) -> String {
         crate::hex::encode_lowercase(&self.to_compressed_bytes())
+    }
+
+    #[must_use]
+    pub(crate) fn constant_time_eq(&self, other: &Self) -> bool {
+        let left = self.to_compressed_bytes();
+        let right = other.to_compressed_bytes();
+        bool::from(left.ct_eq(&right))
     }
 }
 

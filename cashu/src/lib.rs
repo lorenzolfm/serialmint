@@ -1,3 +1,4 @@
+mod bdhke;
 #[cfg(doctest)]
 mod doctests;
 mod hex;
@@ -9,6 +10,19 @@ mod seed;
 pub mod testing;
 mod unit;
 
+pub use self::bdhke::BlindError;
+pub use self::bdhke::HASH_TO_CURVE_ATTEMPTS_MAX;
+pub use self::bdhke::HashToCurveError;
+pub use self::bdhke::InvalidSignature;
+pub use self::bdhke::PointSignature;
+pub use self::bdhke::UnblindError;
+pub use self::bdhke::VerifyError;
+pub use self::bdhke::blind;
+pub use self::bdhke::hash_to_curve;
+pub use self::bdhke::sign;
+pub use self::bdhke::unblind;
+pub use self::bdhke::verify;
+pub use self::bdhke::verify_point;
 pub use self::point::POINT_COMPRESSED_BYTES;
 pub use self::point::POINT_UNCOMPRESSED_BYTES;
 pub use self::point::Point;

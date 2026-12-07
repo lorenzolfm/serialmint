@@ -83,6 +83,10 @@ impl Scalar {
         crate::Point::from_projective(point)
             .unwrap_or_else(|| unreachable!("a non-zero scalar times G is never the identity"))
     }
+
+    pub(crate) fn as_k256(&self) -> &k256::Scalar {
+        self.0.as_ref()
+    }
 }
 
 impl std::str::FromStr for Scalar {

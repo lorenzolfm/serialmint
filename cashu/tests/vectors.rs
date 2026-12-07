@@ -1,5 +1,7 @@
 #[cfg(test)]
 mod vectors {
+    use proptest::prelude::Strategy as _;
+
     fn decode_hex(text: &str) -> Vec<u8> {
         let (pairs, remainder) = text.as_bytes().as_chunks::<2>();
         assert_eq!(remainder, []);
@@ -27,6 +29,74 @@ mod vectors {
 
     fn unit(text: &str) -> cashu::Unit {
         cashu::Unit::parse(text).unwrap()
+    }
+
+    #[test]
+    fn nut00_hash_to_curve_vectors() {
+        let vectors = [
+            (
+                "0000000000000000000000000000000000000000000000000000000000000000",
+                "024cce997d3b518f739663b757deaec95bcd9473c30a14ac2fd04023a739d1a725",
+            ),
+            (
+                "0000000000000000000000000000000000000000000000000000000000000001",
+                "022e7158e11c9506f1aa4248bf531298daa7febd6194f003edcd9b93ade6253acf",
+            ),
+            (
+                "0000000000000000000000000000000000000000000000000000000000000002",
+                "026cdbe15362df59cd1dd3c9c11de8aedac2106eca69236ecd9fbe117af897be4f",
+            ),
+        ];
+        for (message_hex, expected_point) in vectors {
+            let message = decode_hex(message_hex);
+            let point = cashu::hash_to_curve(&message).unwrap();
+            assert_eq!(point.to_hex(), expected_point);
+            assert_eq!(point.to_string(), expected_point);
+        }
+    }
+
+    #[test]
+    fn nut00_blinded_message_vectors() {
+        let vectors = [
+            (
+                "d341ee4871f1f889041e63cf0d3823c713eea6aff01e80f1719f08f9e5be98f6",
+                "99fce58439fc37412ab3468b73db0569322588f62fb3a49182d67e23d877824a",
+                "033b1a9737a40cc3fd9b6af4b723632b76a67a36782596304612a6c2bfb5197e6d",
+            ),
+            (
+                "f1aaf16c2239746f369572c0784d9dd3d032d952c2d992175873fb58fae31a60",
+                "f78476ea7cc9ade20f9e05e58a804cf19533f03ea805ece5fee88c8e2874ba50",
+                "029bdf2d716ee366eddf599ba252786c1033f47e230248a4612a5670ab931f1763",
+            ),
+        ];
+        for (secret_hex, blinding_hex, expected_blinded) in vectors {
+            let secret = decode_hex(secret_hex);
+            let blinding_factor = cashu::Scalar::from_hex(blinding_hex).unwrap();
+            let blinded = cashu::blind(&secret, &blinding_factor).unwrap();
+            assert_eq!(blinded.to_hex(), expected_blinded);
+        }
+    }
+
+    #[test]
+    fn nut00_blinded_signature_vectors() {
+        let vectors = [
+            (
+                "0000000000000000000000000000000000000000000000000000000000000001",
+                "02a9acc1e48c25eeeb9289b5031cc57da9fe72f3fe2861d264bdc074209b107ba2",
+                "02a9acc1e48c25eeeb9289b5031cc57da9fe72f3fe2861d264bdc074209b107ba2",
+            ),
+            (
+                "7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f",
+                "02a9acc1e48c25eeeb9289b5031cc57da9fe72f3fe2861d264bdc074209b107ba2",
+                "0398bc70ce8184d27ba89834d19f5199c84443c31131e48d3c1214db24247d005d",
+            ),
+        ];
+        for (key_hex, blinded_hex, expected_signature) in vectors {
+            let secret_key = cashu::SecretKey::from_bytes(&decode_hex(key_hex)).unwrap();
+            let blinded_message = cashu::Point::from_hex(blinded_hex).unwrap();
+            let signature = cashu::sign(&secret_key, &blinded_message);
+            assert_eq!(signature.to_hex(), expected_signature);
+        }
     }
 
     #[test]
@@ -156,11 +226,69 @@ mod vectors {
             Box::new(cashu::ScalarHexError::OutOfRange),
             Box::new(cashu::InvalidUnit),
             Box::new(cashu::DeriveKeyError),
+            Box::new(cashu::HashToCurveError),
+            Box::new(cashu::BlindError::HashToCurve(cashu::HashToCurveError)),
+            Box::new(cashu::BlindError::Identity),
+            Box::new(cashu::UnblindError),
+            Box::new(cashu::InvalidSignature),
+            Box::new(cashu::VerifyError::HashToCurve(cashu::HashToCurveError)),
+            Box::new(cashu::VerifyError::InvalidSignature),
         ];
         for error in errors {
             assert_ne!(error.to_string(), "");
         }
         assert!(cashu::PointHexError::InvalidHex.to_string().contains("66"));
         assert!(cashu::ScalarHexError::InvalidHex.to_string().contains("64"));
+    }
+
+    fn valid_scalar() -> impl proptest::prelude::Strategy<Value = cashu::Scalar> {
+        proptest::prelude::any::<[u8; cashu::SCALAR_BYTES]>().prop_map(|mut bytes| {
+            bytes[0] &= 0x7f;
+            bytes[cashu::SCALAR_BYTES - 1] |= 0x01;
+            cashu::Scalar::from_bytes(&bytes).unwrap()
+        })
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn bdhke_roundtrip(
+            secret in proptest::collection::vec(proptest::prelude::any::<u8>(), 1..128),
+            blinding_factor in valid_scalar(),
+            derivation_index in 0_u32..16_u32,
+            amount_shift in 0_u32..63_u32,
+        ) {
+            let seed = cashu::testing::seed();
+            let sat = unit("sat");
+            let denomination = amount(1_u64 << amount_shift);
+            let secret_key = seed.derive_secret_key(sat, derivation_index, denomination).unwrap();
+            let other_key =
+                seed.derive_secret_key(sat, derivation_index + 1, denomination).unwrap();
+            let mint_public_key = secret_key.public_key();
+
+            let blinded = cashu::blind(&secret, &blinding_factor).unwrap();
+            let blinded_signature = cashu::sign(&secret_key, &blinded);
+            let signature =
+                cashu::unblind(&blinded_signature, &blinding_factor, &mint_public_key).unwrap();
+            let hashed_secret = cashu::hash_to_curve(&secret).unwrap();
+            proptest::prop_assert_eq!(
+                cashu::verify_point(
+                    &secret_key,
+                    cashu::PointSignature { hashed_secret: &hashed_secret, signature: &signature },
+                ),
+                Ok(())
+            );
+            proptest::prop_assert_eq!(
+                cashu::verify_point(
+                    &other_key,
+                    cashu::PointSignature { hashed_secret: &hashed_secret, signature: &signature },
+                ),
+                Err(cashu::InvalidSignature)
+            );
+            proptest::prop_assert_eq!(cashu::verify(&secret_key, &secret, &signature), Ok(()));
+            proptest::prop_assert_eq!(
+                cashu::verify(&other_key, &secret, &signature),
+                Err(cashu::VerifyError::InvalidSignature)
+            );
+        }
     }
 }
