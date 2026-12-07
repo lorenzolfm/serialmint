@@ -25,6 +25,10 @@ macro_rules! doctests {
 
 doctests! {
     cron_scheduled_by_hand: fails E0451,
+    derived_keyset_displayed: fails E0277,
+    derived_keyset_formatted_for_debugging: fails E0277,
+    mint_keys_displayed: fails E0277,
+    mint_keys_formatted_for_debugging: fails E0277,
     send_on_a_read_connection: fails E0308,
     send_on_a_write_connection: runs,
     session_token_built_by_hand: fails E0603,

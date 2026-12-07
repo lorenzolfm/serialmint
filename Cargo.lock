@@ -734,6 +734,7 @@ dependencies = [
  "argon2",
  "base64",
  "blind_index",
+ "cashu",
  "database",
  "diesel",
  "getrandom 0.4.3",
