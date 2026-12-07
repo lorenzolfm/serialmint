@@ -20,6 +20,15 @@ pub(crate) fn encode_lowercase(source: &[u8]) -> String {
     target
 }
 
+pub(crate) fn encode_lowercase_into(source: &[u8], target: &mut [u8]) {
+    assert!(source.len() <= ENCODE_BYTES_MAX);
+    assert_eq!(target.len(), source.len() * 2);
+    for (index, &byte) in source.iter().enumerate() {
+        target[index * 2] = LOWER_HEX[usize::from(byte >> 4)];
+        target[index * 2 + 1] = LOWER_HEX[usize::from(byte & 0x0f)];
+    }
+}
+
 pub(crate) fn decode_array<const N: usize>(text: &str) -> Result<[u8; N], HexError> {
     const {
         assert!(N <= usize::MAX / 2);

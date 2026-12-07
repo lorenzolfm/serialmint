@@ -1,3 +1,5 @@
+use k256::elliptic_curve::PrimeField as _;
+
 pub struct SecretKey(Box<zeroize::Zeroizing<k256::NonZeroScalar>>);
 
 impl zeroize::ZeroizeOnDrop for SecretKey {}
@@ -27,6 +29,12 @@ impl SecretKey {
         let point = k256::ProjectivePoint::GENERATOR * *scalar.as_ref();
         crate::Point::from_projective(point)
             .unwrap_or_else(|| unreachable!("a valid secret key times G is never the identity"))
+    }
+
+    pub(crate) fn to_bytes(&self) -> zeroize::Zeroizing<[u8; crate::SCALAR_BYTES]> {
+        let bytes: [u8; crate::SCALAR_BYTES] = self.0.to_repr().into();
+        assert_ne!(bytes, [0_u8; crate::SCALAR_BYTES]);
+        zeroize::Zeroizing::new(bytes)
     }
 
     pub(crate) fn non_zero_scalar(&self) -> &k256::NonZeroScalar {

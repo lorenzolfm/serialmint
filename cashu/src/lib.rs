@@ -1,4 +1,5 @@
 mod bdhke;
+mod dleq;
 #[cfg(doctest)]
 mod doctests;
 mod hex;
@@ -23,6 +24,18 @@ pub use self::bdhke::sign;
 pub use self::bdhke::unblind;
 pub use self::bdhke::verify;
 pub use self::bdhke::verify_point;
+pub use self::dleq::BlindSignature;
+pub use self::dleq::DleqError;
+pub use self::dleq::DleqProof;
+pub use self::dleq::HashEPoints;
+pub use self::dleq::InvalidBlindSignatureDleq;
+pub use self::dleq::InvalidDleq;
+pub use self::dleq::NONCE_ATTEMPTS_MAX;
+pub use self::dleq::SignedBlindedMessage;
+pub use self::dleq::hash_e;
+pub use self::dleq::sign_with_dleq;
+pub use self::dleq::verify_dleq_blind_signature;
+pub use self::dleq::verify_dleq_proof;
 pub use self::point::POINT_COMPRESSED_BYTES;
 pub use self::point::POINT_UNCOMPRESSED_BYTES;
 pub use self::point::Point;

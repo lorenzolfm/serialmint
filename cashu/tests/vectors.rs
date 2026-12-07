@@ -137,6 +137,145 @@ mod vectors {
     }
 
     #[test]
+    fn nut12_hash_e_vector() {
+        let one = cashu::Point::from_hex(
+            "020000000000000000000000000000000000000000000000000000000000000001",
+        )
+        .unwrap();
+        let c_blinded = cashu::Point::from_hex(
+            "02a9acc1e48c25eeeb9289b5031cc57da9fe72f3fe2861d264bdc074209b107ba2",
+        )
+        .unwrap();
+        let digest = cashu::hash_e(cashu::HashEPoints {
+            r1: &one,
+            r2: &one,
+            mint_public_key: &one,
+            blinded_signature: &c_blinded,
+        });
+        assert_eq!(
+            digest.as_slice(),
+            decode_hex("a4dc034b74338c28c6bc3ea49731f2a24440fc7c4affc08b31a93fc9fbe6401e")
+                .as_slice()
+        );
+    }
+
+    #[test]
+    fn nut12_deterministic_nonce_vector() {
+        let secret_key = cashu::SecretKey::from_bytes(&decode_hex(
+            "0000000000000000000000000000000000000000000000000000000000000002",
+        ))
+        .unwrap();
+        let expected_public_key =
+            "02c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5";
+        assert_eq!(secret_key.public_key().to_hex(), expected_public_key);
+
+        let blinded_message = cashu::Point::from_hex(
+            "02a9acc1e48c25eeeb9289b5031cc57da9fe72f3fe2861d264bdc074209b107ba2",
+        )
+        .unwrap();
+        let expected_blinded_signature =
+            "0244eccfc7a348274458bb38044c7f3c389b3c2086c7ec18b5812d2877ab937787";
+
+        let signed = cashu::sign_with_dleq(&secret_key, &blinded_message).unwrap();
+        let blinded_signature = signed.blinded_signature;
+        let dleq = signed.dleq;
+        assert_eq!(blinded_signature, cashu::sign(&secret_key, &blinded_message));
+        assert_eq!(blinded_signature.to_hex(), expected_blinded_signature);
+        assert_eq!(
+            dleq.e.to_hex(),
+            "2a16ffee280aff3c429045607f9b8e0bf8b35910c44c1b20b9dfaf01b263d7b3"
+        );
+        assert_eq!(
+            dleq.s.to_hex(),
+            "9df27731238334718d120d4f74611a7c668233f988e687ac3fb188f0a34a2dab"
+        );
+        let mint_public_key = secret_key.public_key();
+        assert_eq!(
+            cashu::verify_dleq_blind_signature(
+                cashu::BlindSignature {
+                    mint_public_key: &mint_public_key,
+                    blinded_message: &blinded_message,
+                    blinded_signature: &blinded_signature,
+                },
+                &dleq,
+            ),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn nut12_verify_blind_signature_and_proof_vectors() {
+        let mint_public_key = cashu::Point::from_hex(
+            "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
+        )
+        .unwrap();
+        let blinded_message = cashu::Point::from_hex(
+            "02a9acc1e48c25eeeb9289b5031cc57da9fe72f3fe2861d264bdc074209b107ba2",
+        )
+        .unwrap();
+        let blinded_signature = cashu::Point::from_hex(
+            "02a9acc1e48c25eeeb9289b5031cc57da9fe72f3fe2861d264bdc074209b107ba2",
+        )
+        .unwrap();
+        let dleq = cashu::DleqProof {
+            e: "9818e061ee51d5c8edc3342369a554998ff7b4381c8652d724cdf46429be73d9".parse().unwrap(),
+            s: "9818e061ee51d5c8edc3342369a554998ff7b4381c8652d724cdf46429be73da".parse().unwrap(),
+        };
+        let statement = cashu::BlindSignature {
+            mint_public_key: &mint_public_key,
+            blinded_message: &blinded_message,
+            blinded_signature: &blinded_signature,
+        };
+        assert_eq!(cashu::verify_dleq_blind_signature(statement, &dleq), Ok(()));
+
+        let identity_dleq = cashu::DleqProof { e: dleq.s, s: dleq.s };
+        assert_eq!(
+            cashu::verify_dleq_blind_signature(statement, &identity_dleq),
+            Err(cashu::InvalidBlindSignatureDleq::Identity)
+        );
+
+        let one: cashu::Scalar =
+            "0000000000000000000000000000000000000000000000000000000000000001".parse().unwrap();
+        let mismatch_dleq = cashu::DleqProof { e: one, s: dleq.s };
+        assert_eq!(
+            cashu::verify_dleq_blind_signature(statement, &mismatch_dleq),
+            Err(cashu::InvalidBlindSignatureDleq::Mismatch)
+        );
+
+        let secret = b"daf4dd00a2b68a0858a80450f52c8a7d2ccf87d375e43e216e0c571f089f63e9";
+        let signature = cashu::Point::from_hex(
+            "024369d2d22a80ecf78f3937da9d5f30c1b9f74f0c32684d583cca0fa6a61cdcfc",
+        )
+        .unwrap();
+        let blinding_factor: cashu::Scalar =
+            "a6d13fcd7a18442e6076f5e1e7c887ad5de40a019824bdfa9fe740d302e8d861".parse().unwrap();
+        let proof_dleq = cashu::DleqProof {
+            e: "b31e58ac6527f34975ffab13e70a48b6d2b0d35abc4b03f0151f09ee1a9763d4".parse().unwrap(),
+            s: "8fbae004c59e754d71df67e392b6ae4e29293113ddc2ec86592a0431d16306d8".parse().unwrap(),
+        };
+        assert_eq!(
+            cashu::verify_dleq_proof(
+                &mint_public_key,
+                secret,
+                &signature,
+                &blinding_factor,
+                &proof_dleq,
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            cashu::verify_dleq_proof(
+                &mint_public_key,
+                b"wrong secret",
+                &signature,
+                &blinding_factor,
+                &proof_dleq,
+            ),
+            Err(cashu::InvalidDleq::Mismatch)
+        );
+    }
+
+    #[test]
     fn scalar_and_seed_validation_and_derivation() {
         assert_eq!(
             cashu::Scalar::from_bytes(&[0_u8; 31]),
@@ -233,6 +372,14 @@ mod vectors {
             Box::new(cashu::InvalidSignature),
             Box::new(cashu::VerifyError::HashToCurve(cashu::HashToCurveError)),
             Box::new(cashu::VerifyError::InvalidSignature),
+            Box::new(cashu::DleqError::NonceExhausted),
+            Box::new(cashu::DleqError::DegenerateChallenge),
+            Box::new(cashu::DleqError::DegenerateResponse),
+            Box::new(cashu::InvalidBlindSignatureDleq::Identity),
+            Box::new(cashu::InvalidBlindSignatureDleq::Mismatch),
+            Box::new(cashu::InvalidDleq::HashToCurve(cashu::HashToCurveError)),
+            Box::new(cashu::InvalidDleq::Identity),
+            Box::new(cashu::InvalidDleq::Mismatch),
         ];
         for error in errors {
             assert_ne!(error.to_string(), "");
@@ -251,7 +398,7 @@ mod vectors {
 
     proptest::proptest! {
         #[test]
-        fn bdhke_roundtrip(
+        fn bdhke_and_dleq_roundtrip(
             secret in proptest::collection::vec(proptest::prelude::any::<u8>(), 1..128),
             blinding_factor in valid_scalar(),
             derivation_index in 0_u32..16_u32,
@@ -266,7 +413,22 @@ mod vectors {
             let mint_public_key = secret_key.public_key();
 
             let blinded = cashu::blind(&secret, &blinding_factor).unwrap();
-            let blinded_signature = cashu::sign(&secret_key, &blinded);
+            let signed = cashu::sign_with_dleq(&secret_key, &blinded).unwrap();
+            let blinded_signature = signed.blinded_signature;
+            let dleq = signed.dleq;
+            proptest::prop_assert_eq!(blinded_signature, cashu::sign(&secret_key, &blinded));
+            proptest::prop_assert_eq!(
+                cashu::verify_dleq_blind_signature(
+                    cashu::BlindSignature {
+                        mint_public_key: &mint_public_key,
+                        blinded_message: &blinded,
+                        blinded_signature: &blinded_signature,
+                    },
+                    &dleq,
+                ),
+                Ok(())
+            );
+
             let signature =
                 cashu::unblind(&blinded_signature, &blinding_factor, &mint_public_key).unwrap();
             let hashed_secret = cashu::hash_to_curve(&secret).unwrap();
@@ -288,6 +450,16 @@ mod vectors {
             proptest::prop_assert_eq!(
                 cashu::verify(&other_key, &secret, &signature),
                 Err(cashu::VerifyError::InvalidSignature)
+            );
+            proptest::prop_assert_eq!(
+                cashu::verify_dleq_proof(
+                    &mint_public_key,
+                    &secret,
+                    &signature,
+                    &blinding_factor,
+                    &dleq,
+                ),
+                Ok(())
             );
         }
     }

@@ -59,6 +59,10 @@ impl Scalar {
         scalar.map(Self)
     }
 
+    pub(crate) fn from_non_zero(scalar: k256::NonZeroScalar) -> Self {
+        Self(scalar)
+    }
+
     pub fn from_hex(text: &str) -> Result<Self, ScalarHexError> {
         let bytes = crate::hex::decode_array::<SCALAR_BYTES>(text)
             .map_err(|_| ScalarHexError::InvalidHex)?;
