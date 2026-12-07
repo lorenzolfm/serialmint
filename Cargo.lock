@@ -219,6 +219,20 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "fc652a48c352aef3ea3aed32080501cf3ef6ed5da78602a020c991775b0aff04"
 
 [[package]]
+name = "cashu"
+version = "0.1.0"
+dependencies = [
+ "cashu",
+ "ctutils",
+ "hmac",
+ "k256",
+ "keytext",
+ "proptest",
+ "sha2",
+ "zeroize",
+]
+
+[[package]]
 name = "cashu-mint"
 version = "0.1.0"
 dependencies = [
@@ -1153,6 +1167,18 @@ dependencies = [
  "cfg-if",
  "futures-util",
  "wasm-bindgen",
+]
+
+[[package]]
+name = "k256"
+version = "0.14.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "93f50113171a713f4a4231ef82eb26703607139b35dcb56241f0ceab2ae1f7d8"
+dependencies = [
+ "cpubits",
+ "elliptic-curve",
+ "primeorder",
+ "wnaf",
 ]
 
 [[package]]

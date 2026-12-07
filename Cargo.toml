@@ -76,6 +76,7 @@ workspace = true
 [workspace]
 members = [
   "blind_index",
+  "cashu",
   "database",
   "database_runtime",
   "features",
@@ -109,6 +110,7 @@ axum = { version = "0.8.9", features = [
 ], default-features = false }
 base64 = { version = "0.22.1", features = ["alloc"], default-features = false }
 blind_index = { path = "blind_index" }
+cashu = { path = "cashu" }
 ctutils = { version = "0.4.8", default-features = false }
 database = { path = "database" }
 database_runtime = { path = "database_runtime" }
@@ -137,6 +139,7 @@ hmac = { version = "0.13.0", features = ["zeroize"], default-features = false }
 http = { version = "1.5.0", features = ["std"], default-features = false }
 http-body = { version = "1.1.0", default-features = false }
 indexmap = { version = "2.14.2", features = ["std"], default-features = false }
+k256 = { version = "0.14.0", features = ["arithmetic"], default-features = false }
 keytext = { path = "keytext" }
 opentelemetry = { version = "0.33.1", default-features = false }
 opentelemetry_sdk = { version = "0.33.1", features = [

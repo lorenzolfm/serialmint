@@ -10,6 +10,7 @@ note: |
 files:
   - seal/**
   - blind_index/**
+  - cashu/**
   - keytext/**
   - totp/**
   - webauthn/**
