@@ -58,6 +58,16 @@ impl Served {
         let sample_watch = watches.hub();
         let watches = watches.build();
         let indexes = std::sync::Arc::new(blind_index::testing::indexes());
+        let mint_keys =
+            std::sync::Arc::new(features::keysets::MintKeys::new(cashu::testing::seed())?);
+        let booted =
+            database::within(database::Budget::of(2), features::keysets::boot(&pool, &mint_keys))
+                .await?;
+        assert!(matches!(
+            booted,
+            features::keysets::BootOutcome::CreatedInitial(_)
+                | features::keysets::BootOutcome::Verified { .. }
+        ));
         let schedule =
             std::sync::Arc::new(cashu_mint::cron::Schedule::new(cashu_mint::crons::CRONS)?);
         let admin = handlers::grpc::admin::AdminState {
@@ -70,7 +80,14 @@ impl Served {
             relying_party: std::sync::Arc::new(crate::testing::relying_party()),
             schedule,
         };
-        let state = handlers::state::AppState { database: pool, cipher, indexes, sample_watch };
+        let state = handlers::state::AppState {
+            database: pool,
+            cipher,
+            indexes,
+            mint_keys,
+            mint_version: env!("CARGO_PKG_VERSION"),
+            sample_watch,
+        };
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let address: std::net::SocketAddr = listener.local_addr()?;
