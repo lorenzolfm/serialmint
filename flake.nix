@@ -206,6 +206,7 @@
 
           isolatedCrates = [
             "blind_index"
+            "cashu"
             "database"
             "features"
             "handlers"
