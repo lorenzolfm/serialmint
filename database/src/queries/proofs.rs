@@ -261,6 +261,7 @@ impl Row {
     }
 }
 
+#[cfg(feature = "testing")]
 #[derive(Debug, Clone, PartialEq)]
 pub struct AuditProof {
     hashed_secret: cashu::Point,
@@ -272,6 +273,7 @@ pub struct AuditProof {
     state: ProofState,
 }
 
+#[cfg(feature = "testing")]
 impl AuditProof {
     #[must_use]
     pub const fn hashed_secret(&self) -> cashu::Point {
@@ -309,6 +311,7 @@ impl AuditProof {
     }
 }
 
+#[cfg(feature = "testing")]
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
 #[diesel(table_name = crate::schema::proofs, check_for_backend(diesel::pg::Pg))]
 struct AuditRow {
@@ -322,6 +325,7 @@ struct AuditRow {
     spent_at: Option<time::OffsetDateTime>,
 }
 
+#[cfg(feature = "testing")]
 impl AuditRow {
     fn into_audit(self) -> AuditProof {
         let Self {
@@ -383,6 +387,7 @@ pub async fn find_by_hashed_secrets(
     Ok(rows.into_iter().map(Row::into_stored).collect())
 }
 
+#[cfg(feature = "testing")]
 pub async fn list_for_audit(
     connection: &mut crate::ReadConnection<'_>,
     after: Option<cashu::Point>,

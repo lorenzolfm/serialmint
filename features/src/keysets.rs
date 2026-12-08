@@ -158,8 +158,9 @@ impl MintKeys {
         Ok((keyset_id, DerivedKeyset { denominations }))
     }
 
+    #[cfg(test)]
     #[must_use]
-    pub fn cached_keyset(
+    pub(crate) fn cached_keyset(
         &self,
         keyset_id: cashu::KeysetId,
     ) -> Option<std::sync::Arc<DerivedKeyset>> {

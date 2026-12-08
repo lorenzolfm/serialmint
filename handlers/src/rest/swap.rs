@@ -1,6 +1,11 @@
+const SWAP_BODY_MAX: usize = 512 * 1024;
+
+const _: () = assert!(SWAP_BODY_MAX > crate::rest::BODY_MAX);
+
 pub(crate) fn routes() -> crate::rest::budgeted::BudgetedRouter<crate::state::AppState> {
-    let swap_route = crate::rest::budgeted::BudgetedRouter::new(
-        database::Budget::of(2),
+    let swap_route = crate::rest::budgeted::BudgetedRouter::with_body_limit(
+        database::Budget::of(3),
+        SWAP_BODY_MAX,
         axum::Router::new().route("/v1/swap", axum::routing::post(post_swap)),
     );
     let read_routes = crate::rest::budgeted::BudgetedRouter::new(
@@ -196,6 +201,10 @@ fn swap_error_refusal(error: &features::swap::SwapError) -> crate::rest::cashu::
         },
         features::swap::SwapError::Dleq(dleq_error) => {
             tracing::error!(error = %dleq_error, "swap DLEQ proof generation failed");
+            crate::rest::cashu::CashuRefusal::internal()
+        },
+        features::swap::SwapError::CryptoCancelled(cancel_error) => {
+            tracing::error!(error = %cancel_error, "swap cryptography task was cancelled");
             crate::rest::cashu::CashuRefusal::internal()
         },
     }

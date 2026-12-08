@@ -410,3 +410,45 @@ async fn swap_checkstate_and_restore_follow_nut03_07_09_12() {
     assert_eq!(status, axum::http::StatusCode::OK, "{fee_paid}");
     assert_eq!(fee_paid["signatures"].as_array().unwrap().len(), 2);
 }
+
+#[tokio::test]
+async fn swap_accepts_large_witness_payloads_past_default_body_limit_and_refuses_oversized() {
+    const DEFAULT_BODY_MAX: usize = 64 * 1024;
+    const SWAP_BODY_MAX: usize = 512 * 1024;
+
+    let served = crate::testing::Served::start().await.unwrap();
+    let (status, keys_body) = crate::serve::rest_keysets_tests::get_json(&served, "/v1/keys").await;
+    assert_eq!(status, axum::http::StatusCode::OK);
+    let keyset_id =
+        cashu::KeysetId::from_hex(keys_body["keysets"][0]["id"].as_str().unwrap()).unwrap();
+
+    let large_witness = "w".repeat(15_000);
+    let mut inputs = Vec::with_capacity(6);
+    for index in 0_u8..6 {
+        let mut proof =
+            mint_seed_proof(keyset_id, 1, &format!("large-body-secret-{index}"), 100 + index);
+        proof["witness"] = serde_json::json!(large_witness);
+        inputs.push(proof);
+    }
+    let (out_four, _, _) = blinded_output(keyset_id, 4, "large-body-out-4", 120);
+    let (out_two, _, _) = blinded_output(keyset_id, 2, "large-body-out-2", 121);
+    let payload = serde_json::json!({
+        "inputs": inputs,
+        "outputs": [out_four, out_two],
+    });
+    let encoded = serde_json::to_vec(&payload).unwrap();
+    assert!(encoded.len() > DEFAULT_BODY_MAX, "expected >64KiB payload, got {}", encoded.len());
+    assert!(encoded.len() < SWAP_BODY_MAX, "expected <512KiB payload, got {}", encoded.len());
+
+    let (status, body) = post_json(&served, "/v1/swap", &payload).await;
+    assert_eq!(status, axum::http::StatusCode::OK, "{body}");
+    assert_eq!(body["signatures"].as_array().unwrap().len(), 2);
+
+    let oversized = vec![b' '; SWAP_BODY_MAX + 1];
+    let request = axum::http::Request::post("/v1/swap")
+        .header(axum::http::header::CONTENT_TYPE, "application/json")
+        .body(axum::body::Body::from(oversized))
+        .unwrap();
+    let response = served.rest(request).await;
+    assert_eq!(response.status(), axum::http::StatusCode::PAYLOAD_TOO_LARGE);
+}
