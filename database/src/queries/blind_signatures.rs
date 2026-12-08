@@ -130,6 +130,10 @@ pub async fn find_by_blinded_messages(
         .select(Row::as_select())
         .load_at_most(connection, BATCH_MAX.get())
         .await?;
+    assert!(
+        rows.len() <= blinded_messages.len(),
+        "blind_signatures primary key guarantees at most one row per queried blinded_message"
+    );
     Ok(rows.into_iter().map(Row::into_stored).collect())
 }
 

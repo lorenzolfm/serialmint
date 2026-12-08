@@ -2,6 +2,9 @@ use std::io::Write as _;
 
 pub const DENOMINATION_MAX: u64 = 1_u64 << 31;
 
+const _: () = assert!(DENOMINATION_MAX.is_power_of_two());
+const _: () = assert!(DENOMINATION_MAX <= i64::MAX.unsigned_abs());
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct InvalidDenomination {
     pub amount: u64,
@@ -24,14 +27,19 @@ pub struct Denomination(crate::types::PositiveBigint);
 
 impl Denomination {
     pub fn new(amount: u64) -> Result<Self, InvalidDenomination> {
-        if !amount.is_power_of_two() || amount > DENOMINATION_MAX {
-            return Err(InvalidDenomination { amount });
+        if amount.is_power_of_two() {
+            if amount <= DENOMINATION_MAX {
+                let amount_i64 = i64::try_from(amount)
+                    .unwrap_or_else(|_| unreachable!("DENOMINATION_MAX fits in i64"));
+                let positive = crate::types::PositiveBigint::try_from(amount_i64)
+                    .unwrap_or_else(|_| unreachable!("power of two is positive"));
+                Ok(Self(positive))
+            } else {
+                Err(InvalidDenomination { amount })
+            }
+        } else {
+            Err(InvalidDenomination { amount })
         }
-        let amount_i64 =
-            i64::try_from(amount).unwrap_or_else(|_| unreachable!("DENOMINATION_MAX fits in i64"));
-        let positive = crate::types::PositiveBigint::try_from(amount_i64)
-            .unwrap_or_else(|_| unreachable!("power of two is positive"));
-        Ok(Self(positive))
     }
 
     #[must_use]

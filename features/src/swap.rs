@@ -1,7 +1,10 @@
+const _: () = assert!(crate::keysets::ARRAY_LENGTH_MAX == 100);
+const _: () = assert!(crate::keysets::ARRAY_LENGTH_MAX_USIZE == 100);
+const _: () = assert!(database::queries::proofs::BATCH_MAX.get() == 100);
+const _: () = assert!(database::queries::blind_signatures::BATCH_MAX.get() == 100);
+const _: () = assert!(crate::keysets::ARRAY_LENGTH_MAX_USIZE <= cashu::INPUT_FEES_MAX);
 const _: () = assert!(
-    crate::keysets::ARRAY_LENGTH_MAX == 100
-        && database::queries::proofs::BATCH_MAX.get() == 100
-        && database::queries::blind_signatures::BATCH_MAX.get() == 100
+    (1_u64 << (crate::keysets::DENOMINATION_COUNT - 1)) <= database::queries::DENOMINATION_MAX
 );
 
 #[derive(Debug, Clone, PartialEq)]
@@ -76,15 +79,30 @@ enum SwapInternalError {
     Dleq(cashu::DleqError),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PreVerification {
+    Unchecked,
+    Verified,
+    Failed,
+}
+
 struct PreparedInput {
     input: ProofInput,
     hashed_secret: cashu::Point,
-    verified_before_transaction: bool,
+    pre_verification: PreVerification,
 }
 
 struct PreparedOutput {
     output: BlindedMessageInput,
     precomputed: Option<(cashu::Point, cashu::DleqProof)>,
+}
+
+struct PreparedSwap {
+    inputs: Vec<PreparedInput>,
+    outputs: Vec<PreparedOutput>,
+    hashed_secrets: Vec<cashu::Point>,
+    input_sum: u64,
+    output_sum: u64,
 }
 
 pub async fn swap(
@@ -93,22 +111,20 @@ pub async fn swap(
     inputs: Vec<ProofInput>,
     outputs: Vec<BlindedMessageInput>,
 ) -> Result<SwapOutcome, SwapError> {
-    let max_items = usize::try_from(crate::keysets::ARRAY_LENGTH_MAX)
-        .unwrap_or_else(|_| unreachable!("ARRAY_LENGTH_MAX fits in usize"));
     if inputs.is_empty() {
         return Ok(SwapOutcome::EmptyInputs);
     }
-    if inputs.len() > max_items {
+    if inputs.len() > crate::keysets::ARRAY_LENGTH_MAX_USIZE {
         return Ok(SwapOutcome::MaxInputsExceeded);
     }
     if outputs.is_empty() {
         return Ok(SwapOutcome::EmptyOutputs);
     }
-    if outputs.len() > max_items {
+    if outputs.len() > crate::keysets::ARRAY_LENGTH_MAX_USIZE {
         return Ok(SwapOutcome::MaxOutputsExceeded);
     }
 
-    let mut prepared_inputs = Vec::with_capacity(inputs.len());
+    let mut staged_inputs = Vec::with_capacity(inputs.len());
     let mut hashed_secrets = Vec::with_capacity(inputs.len());
     let mut seen_inputs = std::collections::HashSet::with_capacity(inputs.len());
     let mut input_sum: u64 = 0;
@@ -123,32 +139,10 @@ pub async fn swap(
             return Ok(SwapOutcome::DuplicateInputs);
         }
         hashed_secrets.push(hashed_secret);
-
-        let verified_before_transaction =
-            if let Some(derived) = mint_keys.cached_keyset(input.keyset_id) {
-                let Some(secret_key) = derived.secret_key(input.amount) else {
-                    return Ok(SwapOutcome::ProofVerificationFailed);
-                };
-                if cashu::verify_point(
-                    secret_key,
-                    cashu::PointSignature {
-                        hashed_secret: &hashed_secret,
-                        signature: &input.signature,
-                    },
-                )
-                .is_err()
-                {
-                    return Ok(SwapOutcome::ProofVerificationFailed);
-                }
-                true
-            } else {
-                false
-            };
-
-        prepared_inputs.push(PreparedInput { input, hashed_secret, verified_before_transaction });
+        staged_inputs.push((input, hashed_secret));
     }
 
-    let mut prepared_outputs = Vec::with_capacity(outputs.len());
+    let mut staged_outputs = Vec::with_capacity(outputs.len());
     let mut seen_outputs = std::collections::HashSet::with_capacity(outputs.len());
     let mut output_sum: u64 = 0;
     for output in outputs {
@@ -159,39 +153,87 @@ pub async fn swap(
         if !seen_outputs.insert(output.blinded_message.to_compressed_bytes()) {
             return Ok(SwapOutcome::DuplicateOutputs);
         }
+        staged_outputs.push(output);
+    }
 
-        let precomputed = if let Some(derived) = mint_keys.cached_keyset(output.keyset_id) {
-            if let Some(secret_key) = derived.secret_key(output.amount) {
-                let signed = cashu::sign_with_dleq(secret_key, &output.blinded_message)
-                    .map_err(SwapError::Dleq)?;
-                Some((signed.blinded_signature, signed.dleq))
+    let mut prepared_inputs = Vec::with_capacity(staged_inputs.len());
+    let mut any_input_failed = false;
+    for (input, hashed_secret) in staged_inputs {
+        let pre_verification = if let Some(derived) = mint_keys.cached_keyset(input.keyset_id) {
+            if let Some(secret_key) = derived.secret_key(input.amount) {
+                if cashu::verify_point(
+                    secret_key,
+                    cashu::PointSignature {
+                        hashed_secret: &hashed_secret,
+                        signature: &input.signature,
+                    },
+                )
+                .is_ok()
+                {
+                    PreVerification::Verified
+                } else {
+                    any_input_failed = true;
+                    PreVerification::Failed
+                }
+            } else {
+                any_input_failed = true;
+                PreVerification::Failed
+            }
+        } else {
+            PreVerification::Unchecked
+        };
+        prepared_inputs.push(PreparedInput { input, hashed_secret, pre_verification });
+    }
+
+    let may_precompute_outputs = output_sum <= input_sum && !any_input_failed;
+    let mut prepared_outputs = Vec::with_capacity(staged_outputs.len());
+    for output in staged_outputs {
+        let precomputed = if may_precompute_outputs {
+            if let Some(derived) = mint_keys.cached_keyset(output.keyset_id) {
+                if let Some(secret_key) = derived.secret_key(output.amount) {
+                    let signed = cashu::sign_with_dleq(secret_key, &output.blinded_message)
+                        .map_err(SwapError::Dleq)?;
+                    Some((signed.blinded_signature, signed.dleq))
+                } else {
+                    None
+                }
             } else {
                 None
             }
         } else {
             None
         };
-
         prepared_outputs.push(PreparedOutput { output, precomputed });
     }
 
+    assert_eq!(prepared_inputs.len(), hashed_secrets.len());
+    assert_eq!(prepared_inputs.len(), seen_inputs.len());
+    assert_eq!(prepared_outputs.len(), seen_outputs.len());
+    assert!(prepared_inputs.len() <= crate::keysets::ARRAY_LENGTH_MAX_USIZE);
+    assert!(prepared_outputs.len() <= crate::keysets::ARRAY_LENGTH_MAX_USIZE);
+
+    let prepared = std::sync::Arc::new(PreparedSwap {
+        inputs: prepared_inputs,
+        outputs: prepared_outputs,
+        hashed_secrets,
+        input_sum,
+        output_sum,
+    });
+    let prepared_for_write = std::sync::Arc::clone(&prepared);
     let owned_mint_keys = std::sync::Arc::clone(mint_keys);
     let written = database
         .write(async move |connection| {
-            execute_swap(
-                connection,
-                &owned_mint_keys,
-                &prepared_inputs,
-                &prepared_outputs,
-                input_sum,
-                output_sum,
-            )
-            .await
+            swap_execute(connection, &owned_mint_keys, &prepared_for_write).await
         })
         .await;
 
     match written {
-        Ok(std::ops::ControlFlow::Continue(outcome)) => Ok(outcome),
+        Ok(std::ops::ControlFlow::Continue(outcome)) => {
+            if let SwapOutcome::Swapped(ref signatures) = outcome {
+                assert_eq!(signatures.len(), prepared.outputs.len());
+            }
+            Ok(outcome)
+        },
         Ok(std::ops::ControlFlow::Break(SwapInternalError::Derivation(error))) => {
             Err(SwapError::Derivation(error))
         },
@@ -200,7 +242,7 @@ pub async fn swap(
         },
         Err(error) => match error.unique_violation_constraint() {
             Some(database::queries::proofs::PRIMARY_KEY_CONSTRAINT) => {
-                classify_proof_conflict(database, hashed_secrets).await
+                swap_classify_proof_conflict(database, prepared).await
             },
             Some(database::queries::blind_signatures::PRIMARY_KEY_CONSTRAINT) => {
                 Ok(SwapOutcome::AlreadySigned)
@@ -210,42 +252,59 @@ pub async fn swap(
     }
 }
 
-async fn classify_proof_conflict(
+async fn swap_classify_proof_conflict(
     database: &database::Pool,
-    hashed_secrets: Vec<cashu::Point>,
+    prepared: std::sync::Arc<PreparedSwap>,
 ) -> Result<SwapOutcome, SwapError> {
+    assert_ne!(prepared.hashed_secrets.len(), 0);
+    assert!(prepared.hashed_secrets.len() <= crate::keysets::ARRAY_LENGTH_MAX_USIZE);
+    let prepared_for_read = std::sync::Arc::clone(&prepared);
     let existing = database
         .read(async move |connection| {
-            database::queries::proofs::find_by_hashed_secrets(connection, &hashed_secrets).await
+            database::queries::proofs::find_by_hashed_secrets(
+                connection,
+                &prepared_for_read.hashed_secrets,
+            )
+            .await
         })
         .await
         .map_err(SwapError::Database)?;
+    assert!(existing.len() <= prepared.hashed_secrets.len());
     if existing
         .iter()
         .any(|proof| matches!(proof.state(), database::queries::proofs::ProofState::Spent { .. }))
     {
         return Ok(SwapOutcome::AlreadySpent);
     }
+    assert!(
+        existing
+            .iter()
+            .any(|proof| matches!(proof.state(), database::queries::proofs::ProofState::Pending)),
+        "proofs_pkey unique violation without a spent proof must have a pending proof"
+    );
     Ok(SwapOutcome::Pending)
 }
 
-async fn execute_swap(
+async fn swap_execute(
     connection: &mut database::WriteConnection<'_>,
     mint_keys: &crate::keysets::MintKeys,
-    inputs: &[PreparedInput],
-    outputs: &[PreparedOutput],
-    input_sum: u64,
-    output_sum: u64,
+    prepared: &PreparedSwap,
 ) -> Result<std::ops::ControlFlow<SwapInternalError, SwapOutcome>, database::Error> {
+    assert!(!prepared.inputs.is_empty());
+    assert!(prepared.inputs.len() <= crate::keysets::ARRAY_LENGTH_MAX_USIZE);
+    assert_eq!(prepared.inputs.len(), prepared.hashed_secrets.len());
+    assert!(!prepared.outputs.is_empty());
+    assert!(prepared.outputs.len() <= crate::keysets::ARRAY_LENGTH_MAX_USIZE);
+
     let keysets_list = database::queries::keysets::list(connection).await?;
     let keysets: std::collections::HashMap<cashu::KeysetId, database::queries::keysets::Keyset> =
         keysets_list.into_iter().map(|keyset| (keyset.keyset_id().get(), keyset)).collect();
 
     let mut input_unit: Option<database::queries::keysets::MintUnit> = None;
-    let mut input_fees = Vec::with_capacity(inputs.len());
-    let mut input_keysets = Vec::with_capacity(inputs.len());
-    for prepared in inputs {
-        let Some(keyset) = keysets.get(&prepared.input.keyset_id).copied() else {
+    let mut input_fees = Vec::with_capacity(prepared.inputs.len());
+    let mut input_keysets = Vec::with_capacity(prepared.inputs.len());
+    for prepared_input in &prepared.inputs {
+        let Some(keyset) = keysets.get(&prepared_input.input.keyset_id).copied() else {
             return Ok(std::ops::ControlFlow::Continue(SwapOutcome::UnknownKeyset));
         };
         if let Some(unit) = input_unit {
@@ -260,9 +319,9 @@ async fn execute_swap(
     }
 
     let mut output_unit: Option<database::queries::keysets::MintUnit> = None;
-    let mut output_keysets = Vec::with_capacity(outputs.len());
-    for prepared in outputs {
-        let Some(keyset) = keysets.get(&prepared.output.keyset_id).copied() else {
+    let mut output_keysets = Vec::with_capacity(prepared.outputs.len());
+    for prepared_output in &prepared.outputs {
+        let Some(keyset) = keysets.get(&prepared_output.output.keyset_id).copied() else {
             return Ok(std::ops::ControlFlow::Continue(SwapOutcome::UnknownKeyset));
         };
         if !keyset.is_active() {
@@ -278,16 +337,20 @@ async fn execute_swap(
         output_keysets.push(keyset);
     }
 
+    let input_unit = input_unit.unwrap_or_else(|| unreachable!("prepared.inputs is non-empty"));
+    let output_unit = output_unit.unwrap_or_else(|| unreachable!("prepared.outputs is non-empty"));
     if input_unit != output_unit {
         return Ok(std::ops::ControlFlow::Continue(SwapOutcome::UnitMismatch));
     }
 
-    let Ok(fee) = cashu::input_fee(&input_fees) else {
-        return Ok(std::ops::ControlFlow::Continue(SwapOutcome::Unbalanced));
-    };
-    if input_sum.checked_sub(fee) != Some(output_sum) {
+    let fee = cashu::input_fee(&input_fees)
+        .unwrap_or_else(|_| unreachable!("inputs bounded by ARRAY_LENGTH_MAX <= INPUT_FEES_MAX"));
+    if prepared.input_sum.checked_sub(fee) != Some(prepared.output_sum) {
         return Ok(std::ops::ControlFlow::Continue(SwapOutcome::Unbalanced));
     }
+
+    assert_eq!(input_keysets.len(), prepared.inputs.len());
+    assert_eq!(output_keysets.len(), prepared.outputs.len());
 
     let mut derived_cache: std::collections::HashMap<
         database::queries::keysets::KeysetIdV2,
@@ -307,49 +370,57 @@ async fn execute_swap(
         }
     }
 
-    let mut new_proofs = Vec::with_capacity(inputs.len());
-    let mut hashed_secrets = Vec::with_capacity(inputs.len());
-    for (prepared, keyset) in inputs.iter().zip(&input_keysets) {
-        if !prepared.verified_before_transaction {
-            let derived = &derived_cache[&keyset.keyset_id()];
-            let Some(secret_key) = derived.secret_key(prepared.input.amount) else {
+    let mut new_proofs = Vec::with_capacity(prepared.inputs.len());
+    for (prepared_input, keyset) in prepared.inputs.iter().zip(&input_keysets) {
+        match prepared_input.pre_verification {
+            PreVerification::Verified => {},
+            PreVerification::Failed => {
                 return Ok(std::ops::ControlFlow::Continue(SwapOutcome::ProofVerificationFailed));
-            };
-            if cashu::verify_point(
-                secret_key,
-                cashu::PointSignature {
-                    hashed_secret: &prepared.hashed_secret,
-                    signature: &prepared.input.signature,
-                },
-            )
-            .is_err()
-            {
-                return Ok(std::ops::ControlFlow::Continue(SwapOutcome::ProofVerificationFailed));
-            }
+            },
+            PreVerification::Unchecked => {
+                let derived = &derived_cache[&keyset.keyset_id()];
+                let Some(secret_key) = derived.secret_key(prepared_input.input.amount) else {
+                    return Ok(std::ops::ControlFlow::Continue(
+                        SwapOutcome::ProofVerificationFailed,
+                    ));
+                };
+                if cashu::verify_point(
+                    secret_key,
+                    cashu::PointSignature {
+                        hashed_secret: &prepared_input.hashed_secret,
+                        signature: &prepared_input.input.signature,
+                    },
+                )
+                .is_err()
+                {
+                    return Ok(std::ops::ControlFlow::Continue(
+                        SwapOutcome::ProofVerificationFailed,
+                    ));
+                }
+            },
         }
-        let Ok(amount) = database::queries::Denomination::new(prepared.input.amount) else {
-            return Ok(std::ops::ControlFlow::Continue(SwapOutcome::ProofVerificationFailed));
-        };
-        hashed_secrets.push(prepared.hashed_secret);
+        let amount = database::queries::Denomination::new(prepared_input.input.amount)
+            .unwrap_or_else(|_| unreachable!("supported input denomination is valid"));
         new_proofs.push(database::queries::proofs::NewSpentProof {
-            hashed_secret: prepared.hashed_secret,
+            hashed_secret: prepared_input.hashed_secret,
             keyset_row_id: keyset.id(),
             amount,
-            secret: prepared.input.secret.clone(),
-            signature: prepared.input.signature,
-            witness: prepared.input.witness.clone(),
+            secret: prepared_input.input.secret.clone(),
+            signature: prepared_input.input.signature,
+            witness: prepared_input.input.witness.clone(),
         });
     }
 
-    for (prepared, keyset) in outputs.iter().zip(&output_keysets) {
+    for (prepared_output, keyset) in prepared.outputs.iter().zip(&output_keysets) {
         let derived = &derived_cache[&keyset.keyset_id()];
-        if derived.secret_key(prepared.output.amount).is_none() {
+        if derived.secret_key(prepared_output.output.amount).is_none() {
             return Ok(std::ops::ControlFlow::Continue(SwapOutcome::AmountOutOfRange));
         }
     }
 
     let existing_proofs =
-        database::queries::proofs::find_by_hashed_secrets(connection, &hashed_secrets).await?;
+        database::queries::proofs::find_by_hashed_secrets(connection, &prepared.hashed_secrets)
+            .await?;
     if existing_proofs
         .iter()
         .any(|proof| matches!(proof.state(), database::queries::proofs::ProofState::Spent { .. }))
@@ -361,7 +432,7 @@ async fn execute_swap(
     }
 
     let blinded_messages: Vec<cashu::Point> =
-        outputs.iter().map(|prepared| prepared.output.blinded_message).collect();
+        prepared.outputs.iter().map(|entry| entry.output.blinded_message).collect();
     let existing_signatures = database::queries::blind_signatures::find_by_blinded_messages(
         connection,
         &blinded_messages,
@@ -371,35 +442,36 @@ async fn execute_swap(
         return Ok(std::ops::ControlFlow::Continue(SwapOutcome::AlreadySigned));
     }
 
-    let mut new_signatures = Vec::with_capacity(outputs.len());
-    let mut issued = Vec::with_capacity(outputs.len());
-    for (prepared, keyset) in outputs.iter().zip(&output_keysets) {
-        let (blinded_signature, dleq) = if let Some(pair) = prepared.precomputed {
+    let mut new_signatures = Vec::with_capacity(prepared.outputs.len());
+    let mut issued = Vec::with_capacity(prepared.outputs.len());
+    for (prepared_output, keyset) in prepared.outputs.iter().zip(&output_keysets) {
+        let (blinded_signature, dleq) = if let Some(pair) = prepared_output.precomputed {
             pair
         } else {
             let derived = &derived_cache[&keyset.keyset_id()];
             let secret_key = derived
-                .secret_key(prepared.output.amount)
+                .secret_key(prepared_output.output.amount)
                 .unwrap_or_else(|| unreachable!("output denomination already validated"));
-            let signed = match cashu::sign_with_dleq(secret_key, &prepared.output.blinded_message) {
-                Ok(signed) => signed,
-                Err(error) => {
-                    return Ok(std::ops::ControlFlow::Break(SwapInternalError::Dleq(error)));
-                },
-            };
+            let signed =
+                match cashu::sign_with_dleq(secret_key, &prepared_output.output.blinded_message) {
+                    Ok(signed) => signed,
+                    Err(error) => {
+                        return Ok(std::ops::ControlFlow::Break(SwapInternalError::Dleq(error)));
+                    },
+                };
             (signed.blinded_signature, signed.dleq)
         };
-        let amount = database::queries::Denomination::new(prepared.output.amount)
+        let amount = database::queries::Denomination::new(prepared_output.output.amount)
             .unwrap_or_else(|_| unreachable!("supported output denomination is valid"));
         new_signatures.push(database::queries::blind_signatures::NewBlindSignature {
-            blinded_message: prepared.output.blinded_message,
+            blinded_message: prepared_output.output.blinded_message,
             keyset_row_id: keyset.id(),
             amount,
             blinded_signature,
             dleq,
         });
         issued.push(IssuedSignature {
-            amount: prepared.output.amount,
+            amount: prepared_output.output.amount,
             keyset_id: keyset.keyset_id().get(),
             blinded_signature,
             dleq,
@@ -410,10 +482,31 @@ async fn execute_swap(
     new_signatures
         .sort_unstable_by_key(|signature| signature.blinded_message.to_compressed_bytes());
 
+    assert_eq!(new_proofs.len(), prepared.inputs.len());
+    assert_eq!(new_signatures.len(), prepared.outputs.len());
+    assert!(new_proofs.windows(2).all(|pair| {
+        pair[0].hashed_secret.to_compressed_bytes() < pair[1].hashed_secret.to_compressed_bytes()
+    }));
+    assert!(new_signatures.windows(2).all(|pair| {
+        pair[0].blinded_message.to_compressed_bytes()
+            < pair[1].blinded_message.to_compressed_bytes()
+    }));
+    let proofs_sum: u64 = new_proofs
+        .iter()
+        .try_fold(0_u64, |total, proof| total.checked_add(proof.amount.get()))
+        .unwrap_or_else(|| unreachable!("input_sum already checked for overflow"));
+    let signatures_sum: u64 = new_signatures
+        .iter()
+        .try_fold(0_u64, |total, signature| total.checked_add(signature.amount.get()))
+        .unwrap_or_else(|| unreachable!("output_sum already checked for overflow"));
+    assert_eq!(proofs_sum, prepared.input_sum);
+    assert_eq!(signatures_sum, prepared.output_sum);
+    assert_eq!(proofs_sum.checked_sub(fee), Some(signatures_sum));
+
     database::queries::proofs::insert_spent(connection, &new_proofs).await?;
     database::queries::blind_signatures::insert_batch(connection, &new_signatures).await?;
 
-    assert_eq!(issued.len(), outputs.len());
+    assert_eq!(issued.len(), prepared.outputs.len());
     Ok(std::ops::ControlFlow::Continue(SwapOutcome::Swapped(issued)))
 }
 
@@ -453,28 +546,31 @@ pub async fn check_state(
     database: &database::Pool,
     hashed_secrets: Vec<cashu::Point>,
 ) -> Result<CheckStateOutcome, database::Error> {
-    let max_items = usize::try_from(crate::keysets::ARRAY_LENGTH_MAX)
-        .unwrap_or_else(|_| unreachable!("ARRAY_LENGTH_MAX fits in usize"));
-    if hashed_secrets.len() > max_items {
+    if hashed_secrets.len() > crate::keysets::ARRAY_LENGTH_MAX_USIZE {
         return Ok(CheckStateOutcome::MaxInputsExceeded);
     }
     if hashed_secrets.is_empty() {
         return Ok(CheckStateOutcome::Checked(Vec::new()));
     }
 
-    let mut unique = Vec::with_capacity(hashed_secrets.len());
-    let mut seen = std::collections::HashSet::with_capacity(hashed_secrets.len());
+    let requested_count = hashed_secrets.len();
+    let mut unique = Vec::with_capacity(requested_count);
+    let mut seen = std::collections::HashSet::with_capacity(requested_count);
     for point in &hashed_secrets {
         if seen.insert(point.to_compressed_bytes()) {
             unique.push(*point);
         }
     }
+    assert!(unique.len() <= requested_count);
+    assert!(unique.len() <= crate::keysets::ARRAY_LENGTH_MAX_USIZE);
+    let unique_count = unique.len();
 
     let found = database
         .read(async move |connection| {
             database::queries::proofs::find_by_hashed_secrets(connection, &unique).await
         })
         .await?;
+    assert!(found.len() <= unique_count);
 
     let by_point: std::collections::HashMap<
         [u8; cashu::POINT_COMPRESSED_BYTES],
@@ -484,7 +580,7 @@ pub async fn check_state(
         .map(|proof| (proof.hashed_secret().to_compressed_bytes(), proof))
         .collect();
 
-    let states = hashed_secrets
+    let states: Vec<CheckedProofState> = hashed_secrets
         .into_iter()
         .map(|hashed_secret| match by_point.get(&hashed_secret.to_compressed_bytes()) {
             Some(proof) => match proof.state() {
@@ -500,6 +596,7 @@ pub async fn check_state(
             None => CheckedProofState { hashed_secret, state: TokenState::Unspent, witness: None },
         })
         .collect();
+    assert_eq!(states.len(), requested_count);
 
     Ok(CheckStateOutcome::Checked(states))
 }
@@ -521,28 +618,31 @@ pub async fn restore(
     database: &database::Pool,
     blinded_messages: Vec<cashu::Point>,
 ) -> Result<RestoreOutcome, database::Error> {
-    let max_items = usize::try_from(crate::keysets::ARRAY_LENGTH_MAX)
-        .unwrap_or_else(|_| unreachable!("ARRAY_LENGTH_MAX fits in usize"));
-    if blinded_messages.len() > max_items {
+    if blinded_messages.len() > crate::keysets::ARRAY_LENGTH_MAX_USIZE {
         return Ok(RestoreOutcome::MaxOutputsExceeded);
     }
     if blinded_messages.is_empty() {
         return Ok(RestoreOutcome::Restored(Vec::new()));
     }
 
-    let mut unique = Vec::with_capacity(blinded_messages.len());
-    let mut seen = std::collections::HashSet::with_capacity(blinded_messages.len());
+    let requested_count = blinded_messages.len();
+    let mut unique = Vec::with_capacity(requested_count);
+    let mut seen = std::collections::HashSet::with_capacity(requested_count);
     for blinded_message in &blinded_messages {
         if seen.insert(blinded_message.to_compressed_bytes()) {
             unique.push(*blinded_message);
         }
     }
+    assert!(unique.len() <= requested_count);
+    assert!(unique.len() <= crate::keysets::ARRAY_LENGTH_MAX_USIZE);
+    let unique_count = unique.len();
 
     let found = database
         .read(async move |connection| {
             database::queries::blind_signatures::find_by_blinded_messages(connection, &unique).await
         })
         .await?;
+    assert!(found.len() <= unique_count);
 
     let by_point: std::collections::HashMap<
         [u8; cashu::POINT_COMPRESSED_BYTES],
@@ -552,9 +652,10 @@ pub async fn restore(
         .map(|signature| (signature.blinded_message().to_compressed_bytes(), signature))
         .collect();
 
-    let mut restored = Vec::new();
+    let mut restored = Vec::with_capacity(requested_count);
     for blinded_message in blinded_messages {
         if let Some(stored) = by_point.get(&blinded_message.to_compressed_bytes()) {
+            assert_eq!(stored.blinded_message(), blinded_message);
             restored.push(RestoredEntry {
                 blinded_message: stored.blinded_message(),
                 signature: IssuedSignature {
@@ -566,6 +667,7 @@ pub async fn restore(
             });
         }
     }
+    assert!(restored.len() <= requested_count);
 
     Ok(RestoreOutcome::Restored(restored))
 }
@@ -1222,5 +1324,50 @@ mod tests {
             }
         }
         assert_eq!(succeeded, WORKERS);
+    }
+
+    #[tokio::test]
+    async fn warm_and_cold_keyset_cache_preserve_identical_error_precedence() {
+        let setup = crate::admin_sessions::tests::setup().await;
+        let warm_keys = mint_keys();
+        let crate::keysets::BootOutcome::CreatedInitial(initial) =
+            crate::keysets::boot(&setup.database, &warm_keys).await.unwrap()
+        else {
+            panic!("expected CreatedInitial");
+        };
+
+        let mut forged = mint_proof_directly(&warm_keys, &initial, 8, "cache-parity-secret", 41);
+        let (four_output, _) = make_output(initial.keyset_id().get(), 4, "cache-parity-out-4", 42);
+        let (sixteen_output, _) =
+            make_output(initial.keyset_id().get(), 16, "cache-parity-out-16", 43);
+        let unknown_id = cashu::KeysetId::from_bytes(&[0x00; cashu::KEYSET_ID_V1_BYTES]).unwrap();
+        let (unknown_output, _) = make_output(unknown_id, 8, "cache-parity-unknown", 44);
+        forged.signature = four_output.blinded_message;
+
+        assert!(warm_keys.cached_keyset(initial.keyset_id().get()).is_some());
+
+        for (outputs, expected) in [
+            (vec![four_output, four_output], crate::swap::SwapOutcome::DuplicateOutputs),
+            (vec![unknown_output], crate::swap::SwapOutcome::UnknownKeyset),
+            (vec![sixteen_output], crate::swap::SwapOutcome::Unbalanced),
+        ] {
+            let cold_keys = mint_keys();
+            assert!(cold_keys.cached_keyset(initial.keyset_id().get()).is_none());
+
+            let warm_outcome = crate::swap::swap(
+                &setup.database,
+                &warm_keys,
+                vec![forged.clone()],
+                outputs.clone(),
+            )
+            .await
+            .unwrap();
+            let cold_outcome =
+                crate::swap::swap(&setup.database, &cold_keys, vec![forged.clone()], outputs)
+                    .await
+                    .unwrap();
+            assert_eq!(warm_outcome, expected);
+            assert_eq!(cold_outcome, expected);
+        }
     }
 }

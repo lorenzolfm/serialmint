@@ -11,18 +11,21 @@ pub const SECRET_BYTES_MAX: usize = 4096;
 
 pub const WITNESS_BYTES_MAX: usize = 16384;
 
+const _: () = assert!(SECRET_BYTES_MAX > 0);
+const _: () = assert!(WITNESS_BYTES_MAX > 0);
+
 #[derive(Debug, PartialEq)]
 pub enum TextBoundsError {
     Text(crate::types::NonEmptyTextError),
-    TooLong { length: usize, max: usize },
+    TooLong { length_bytes: usize, length_bytes_max: usize },
 }
 
 impl std::fmt::Display for TextBoundsError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Text(error) => std::fmt::Display::fmt(error, formatter),
-            Self::TooLong { length, max } => {
-                write!(formatter, "{length} bytes exceeds maximum {max}")
+            Self::TooLong { length_bytes, length_bytes_max } => {
+                write!(formatter, "{length_bytes} bytes exceeds maximum {length_bytes_max}")
             },
         }
     }
@@ -51,7 +54,10 @@ impl TryFrom<String> for ProofSecret {
 
     fn try_from(value: String) -> Result<Self, Self::Error> {
         if value.len() > SECRET_BYTES_MAX {
-            return Err(TextBoundsError::TooLong { length: value.len(), max: SECRET_BYTES_MAX });
+            return Err(TextBoundsError::TooLong {
+                length_bytes: value.len(),
+                length_bytes_max: SECRET_BYTES_MAX,
+            });
         }
         crate::types::NonEmptyText::try_from(value).map(Self).map_err(TextBoundsError::Text)
     }
@@ -72,7 +78,10 @@ impl TryFrom<String> for ProofWitness {
 
     fn try_from(value: String) -> Result<Self, Self::Error> {
         if value.len() > WITNESS_BYTES_MAX {
-            return Err(TextBoundsError::TooLong { length: value.len(), max: WITNESS_BYTES_MAX });
+            return Err(TextBoundsError::TooLong {
+                length_bytes: value.len(),
+                length_bytes_max: WITNESS_BYTES_MAX,
+            });
         }
         crate::types::NonEmptyText::try_from(value).map(Self).map_err(TextBoundsError::Text)
     }
@@ -195,6 +204,10 @@ pub async fn find_by_hashed_secrets(
         .select(Row::as_select())
         .load_at_most(connection, BATCH_MAX.get())
         .await?;
+    assert!(
+        rows.len() <= hashed_secrets.len(),
+        "proofs primary key guarantees at most one row per queried hashed_secret"
+    );
     Ok(rows.into_iter().map(Row::into_stored).collect())
 }
 

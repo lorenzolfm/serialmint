@@ -2,11 +2,18 @@ pub const DENOMINATION_COUNT: usize = 32;
 
 pub const ARRAY_LENGTH_MAX: u32 = 100;
 
+#[expect(
+    clippy::as_conversions,
+    reason = "ARRAY_LENGTH_MAX is 100, which fits in usize on every target; `TryFrom` is not const"
+)]
+pub const ARRAY_LENGTH_MAX_USIZE: usize = ARRAY_LENGTH_MAX as usize;
+
 const IDENTITY_KEY_UNIT: &str = "mint";
 
 const _: () = assert!(DENOMINATION_COUNT > 0);
 const _: () = assert!(DENOMINATION_COUNT < 63);
 const _: () = assert!(DENOMINATION_COUNT <= cashu::KEYSET_KEYS_MAX);
+const _: () = assert!(ARRAY_LENGTH_MAX_USIZE == 100);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KeysetDerivationError {
