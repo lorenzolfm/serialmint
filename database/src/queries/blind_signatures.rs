@@ -15,12 +15,17 @@ impl diesel::query_source::TableNotEqual<crate::schema::blind_signatures::table>
 
 pub const BATCH_MAX: std::num::NonZeroU16 = std::num::NonZeroU16::new(100).unwrap();
 
+pub const BATCH_MAX_USIZE: usize = 100;
+
 pub const PRIMARY_KEY_CONSTRAINT: &str = "blind_signatures_pkey";
+
+const _: () = assert!(BATCH_MAX_USIZE == 100);
+const _: () = assert!(BATCH_MAX.get() == 100);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StoredBlindSignature {
     blinded_message: cashu::Point,
-    keyset_id: cashu::KeysetId,
+    keyset_id: crate::queries::keysets::KeysetIdV2,
     amount: crate::queries::Denomination,
     blinded_signature: cashu::Point,
     dleq: cashu::DleqProof,
@@ -34,13 +39,13 @@ impl StoredBlindSignature {
     }
 
     #[must_use]
-    pub const fn keyset_id(&self) -> cashu::KeysetId {
+    pub const fn keyset_id(&self) -> crate::queries::keysets::KeysetIdV2 {
         self.keyset_id
     }
 
     #[must_use]
-    pub fn amount(&self) -> u64 {
-        self.amount.get()
+    pub const fn amount(&self) -> crate::queries::Denomination {
+        self.amount
     }
 
     #[must_use]
@@ -65,7 +70,7 @@ struct Row {
     blinded_message: crate::queries::cashu_types::StoredPoint,
     #[diesel(select_expression = crate::schema::keysets::keyset_id)]
     keyset_id: crate::queries::keysets::KeysetIdV2,
-    amount: crate::types::PositiveBigint,
+    amount: crate::queries::Denomination,
     blinded_signature: crate::queries::cashu_types::StoredPoint,
     dleq_challenge: crate::queries::cashu_types::StoredScalar,
     dleq_response: crate::queries::cashu_types::StoredScalar,
@@ -83,13 +88,9 @@ impl Row {
             dleq_response,
             created_at,
         } = self;
-        let amount_u64 =
-            u64::try_from(*amount).unwrap_or_else(|_| unreachable!("positive_bigint fits in u64"));
-        let amount = crate::queries::Denomination::new(amount_u64)
-            .unwrap_or_else(|error| unreachable!("SQL enforces power-of-two amount: {error}"));
         StoredBlindSignature {
             blinded_message: blinded_message.get(),
-            keyset_id: keyset_id.get(),
+            keyset_id,
             amount,
             blinded_signature: blinded_signature.get(),
             dleq: cashu::DleqProof { e: dleq_challenge.get(), s: dleq_response.get() },
@@ -100,22 +101,45 @@ impl Row {
 
 #[derive(Debug, Clone, Copy)]
 pub struct NewBlindSignature {
-    pub blinded_message: cashu::Point,
-    pub keyset_row_id: crate::types::KeysetRowId,
-    pub amount: crate::queries::Denomination,
-    pub blinded_signature: cashu::Point,
-    pub dleq: cashu::DleqProof,
+    blinded_message: cashu::Point,
+    keyset_row_id: crate::types::KeysetRowId,
+    amount: crate::queries::Denomination,
+    blinded_signature: cashu::Point,
+    dleq: cashu::DleqProof,
+}
+
+impl NewBlindSignature {
+    #[must_use]
+    pub const fn new(
+        keyset: &crate::queries::keysets::ActiveKeyset,
+        blinded_message: cashu::Point,
+        amount: crate::queries::Denomination,
+        signed: cashu::SignedBlindedMessage,
+    ) -> Self {
+        Self {
+            blinded_message,
+            keyset_row_id: keyset.id(),
+            amount,
+            blinded_signature: signed.blinded_signature,
+            dleq: signed.dleq,
+        }
+    }
+
+    #[must_use]
+    pub const fn blinded_message(&self) -> cashu::Point {
+        self.blinded_message
+    }
+
+    #[must_use]
+    pub const fn amount(&self) -> crate::queries::Denomination {
+        self.amount
+    }
 }
 
 pub async fn find_by_blinded_messages(
     connection: &mut crate::ReadConnection<'_>,
-    blinded_messages: &[cashu::Point],
+    blinded_messages: &crate::queries::BoundedBatch<cashu::Point, BATCH_MAX_USIZE>,
 ) -> Result<Vec<StoredBlindSignature>, crate::Error> {
-    assert!(
-        blinded_messages.len() <= usize::from(BATCH_MAX.get()),
-        "blinded_messages length {} exceeded BATCH_MAX",
-        blinded_messages.len()
-    );
     if blinded_messages.is_empty() {
         return Ok(Vec::new());
     }
@@ -139,14 +163,8 @@ pub async fn find_by_blinded_messages(
 
 pub async fn insert_batch(
     connection: &mut crate::WriteConnection<'_>,
-    signatures: &[NewBlindSignature],
+    signatures: &crate::queries::NonEmptyBatch<NewBlindSignature, BATCH_MAX_USIZE>,
 ) -> Result<(), crate::Error> {
-    assert!(!signatures.is_empty(), "insert_batch requires at least one signature");
-    assert!(
-        signatures.len() <= usize::from(BATCH_MAX.get()),
-        "signatures length {} exceeded BATCH_MAX",
-        signatures.len()
-    );
     let expected = signatures.len();
     let now = connection.now();
     let rows: Vec<_> = signatures
@@ -156,7 +174,7 @@ pub async fn insert_batch(
                 crate::schema::blind_signatures::blinded_message
                     .eq(crate::queries::cashu_types::StoredPoint::new(signature.blinded_message)),
                 crate::schema::blind_signatures::keyset_id.eq(signature.keyset_row_id),
-                crate::schema::blind_signatures::amount.eq(signature.amount.as_positive_bigint()),
+                crate::schema::blind_signatures::amount.eq(signature.amount),
                 crate::schema::blind_signatures::blinded_signature
                     .eq(crate::queries::cashu_types::StoredPoint::new(signature.blinded_signature)),
                 crate::schema::blind_signatures::dleq_challenge

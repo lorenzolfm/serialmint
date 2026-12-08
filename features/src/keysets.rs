@@ -13,6 +13,7 @@ const IDENTITY_KEY_UNIT: &str = "mint";
 const _: () = assert!(DENOMINATION_COUNT > 0);
 const _: () = assert!(DENOMINATION_COUNT < 63);
 const _: () = assert!(DENOMINATION_COUNT <= cashu::KEYSET_KEYS_MAX);
+const _: () = assert!((1_u64 << (DENOMINATION_COUNT - 1)) == database::queries::DENOMINATION_MAX);
 const _: () = assert!(ARRAY_LENGTH_MAX_USIZE == 100);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -67,16 +68,11 @@ impl DerivedKeyset {
     }
 
     #[must_use]
-    pub fn secret_key(&self, amount: u64) -> Option<&cashu::SecretKey> {
-        if amount.is_power_of_two() {
-            let index = usize::try_from(amount.trailing_zeros())
-                .unwrap_or_else(|_| unreachable!("a bit position fits in usize"));
-            let denomination = self.denominations.get(index)?;
-            assert_eq!(amount_of(index).get(), amount);
-            Some(&denomination.secret_key)
-        } else {
-            None
-        }
+    pub fn secret_key(&self, amount: database::queries::Denomination) -> &cashu::SecretKey {
+        let index = amount.bit_index();
+        let denomination = &self.denominations[index];
+        assert_eq!(amount_of(index).get(), amount.get());
+        &denomination.secret_key
     }
 }
 
@@ -713,13 +709,18 @@ mod tests {
         assert_eq!(active[0].keys.public_keys().len(), crate::keysets::DENOMINATION_COUNT);
         let public_keys: std::collections::BTreeMap<u64, cashu::Point> =
             active[0].keys.public_keys().collect();
-        let one_sat_secret = active[0].keys.secret_key(1).unwrap();
+        let one_sat = database::queries::Denomination::new(1).unwrap();
+        let one_sat_secret = active[0].keys.secret_key(one_sat);
         assert_eq!(one_sat_secret.public_key(), public_keys[&1]);
         let largest = 1_u64 << (crate::keysets::DENOMINATION_COUNT - 1);
-        assert_eq!(active[0].keys.secret_key(largest).unwrap().public_key(), public_keys[&largest]);
-        assert!(active[0].keys.secret_key(3).is_none());
-        assert!(active[0].keys.secret_key(0).is_none());
-        assert!(active[0].keys.secret_key(largest << 1).is_none());
+        let largest_denomination = database::queries::Denomination::new(largest).unwrap();
+        assert_eq!(
+            active[0].keys.secret_key(largest_denomination).public_key(),
+            public_keys[&largest]
+        );
+        assert!(database::queries::Denomination::new(3).is_err());
+        assert!(database::queries::Denomination::new(0).is_err());
+        assert!(database::queries::Denomination::new(largest << 1).is_err());
 
         let crate::keysets::KeysByIdOutcome::Found(by_id) =
             crate::keysets::keys_by_id(&setup.database, &keys, initial.keyset_id().get())

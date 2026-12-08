@@ -111,6 +111,42 @@ async fn swap_checkstate_and_restore_follow_nut03_07_09_12() {
     let (second_output_json, second_blinded, second_blinding) =
         blinded_output(keyset_id, 4, "rest-out-second", 12);
 
+    let (status, empty_inputs) =
+        post_json(&served, "/v1/swap", &serde_json::json!({ "inputs": [], "outputs": [] })).await;
+    assert_eq!(status, axum::http::StatusCode::BAD_REQUEST);
+    assert_eq!(empty_inputs["code"], 11005, "{empty_inputs}");
+
+    let mut empty_witness_proof = input_proof.clone();
+    empty_witness_proof["witness"] = serde_json::json!("");
+    let (status, empty_witness) = post_json(
+        &served,
+        "/v1/swap",
+        &serde_json::json!({
+            "inputs": [empty_witness_proof],
+            "outputs": [first_output_json],
+        }),
+    )
+    .await;
+    assert_eq!(status, axum::http::StatusCode::BAD_REQUEST);
+    assert_eq!(empty_witness["code"], 10001, "{empty_witness}");
+
+    let invalid_amount_output = serde_json::json!({
+        "amount": 3,
+        "id": keyset_id_hex,
+        "B_": first_blinded.to_hex(),
+    });
+    let (status, invalid_output_amount) = post_json(
+        &served,
+        "/v1/swap",
+        &serde_json::json!({
+            "inputs": [input_proof],
+            "outputs": [invalid_amount_output],
+        }),
+    )
+    .await;
+    assert_eq!(status, axum::http::StatusCode::BAD_REQUEST);
+    assert_eq!(invalid_output_amount["code"], 11006, "{invalid_output_amount}");
+
     let (status, swapped) = post_json(
         &served,
         "/v1/swap",

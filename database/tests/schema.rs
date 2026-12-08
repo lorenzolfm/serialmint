@@ -2094,28 +2094,34 @@ async fn proofs_and_blind_signatures_enforce_amount_length_and_timestamp_bounds(
 
     let refusals = [
         (
+            "proof with odd-y hashed_secret",
+            "UPDATE proofs SET hashed_secret = decode('03' || repeat('11', 32), 'hex')",
+            tokio_postgres::error::SqlState::CHECK_VIOLATION,
+            Some("proofs_hashed_secret_even_y"),
+        ),
+        (
             "proof with non-power-of-two amount",
             "UPDATE proofs SET amount = 3",
             tokio_postgres::error::SqlState::CHECK_VIOLATION,
-            Some("proofs_amount_power_of_two"),
+            Some("cashu_denomination_power_of_two"),
         ),
         (
             "proof with amount past 2^31",
             "UPDATE proofs SET amount = 4294967296",
             tokio_postgres::error::SqlState::CHECK_VIOLATION,
-            Some("proofs_amount_power_of_two"),
+            Some("cashu_denomination_power_of_two"),
         ),
         (
             "proof with secret past 4096 bytes",
             "UPDATE proofs SET secret = repeat('a', 4097)",
             tokio_postgres::error::SqlState::CHECK_VIOLATION,
-            Some("proofs_secret_length_max"),
+            Some("cashu_proof_secret_length_max"),
         ),
         (
             "proof with witness past 16384 bytes",
             "UPDATE proofs SET witness = repeat('a', 16385)",
             tokio_postgres::error::SqlState::CHECK_VIOLATION,
-            Some("proofs_witness_length_max"),
+            Some("cashu_proof_witness_length_max"),
         ),
         (
             "proof with infinite seen_at",
@@ -2139,13 +2145,13 @@ async fn proofs_and_blind_signatures_enforce_amount_length_and_timestamp_bounds(
             "blind signature with non-power-of-two amount",
             "UPDATE blind_signatures SET amount = 6",
             tokio_postgres::error::SqlState::CHECK_VIOLATION,
-            Some("blind_signatures_amount_power_of_two"),
+            Some("cashu_denomination_power_of_two"),
         ),
         (
             "blind signature with amount past 2^31",
             "UPDATE blind_signatures SET amount = 4294967296",
             tokio_postgres::error::SqlState::CHECK_VIOLATION,
-            Some("blind_signatures_amount_power_of_two"),
+            Some("cashu_denomination_power_of_two"),
         ),
         (
             "blind signature with infinite created_at",

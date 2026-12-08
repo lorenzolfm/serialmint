@@ -976,3 +976,122 @@ fn a_cashu_scalar_is_nonzero_below_group_order_exactly_when_the_domain_takes_it(
     )
     .unwrap();
 }
+
+#[test]
+fn a_cashu_denomination_is_power_of_two_in_bounds_exactly_when_the_domain_takes_it() {
+    let max = i64::try_from(database::queries::DENOMINATION_MAX).unwrap();
+    let powers = (0_u32..32).map(|bit| 1_i64 << bit).collect::<Vec<_>>();
+    let strategy = proptest::prop_oneof![
+        3 => proptest::sample::select(powers),
+        1 => proptest::strategy::Just(0_i64),
+        1 => proptest::strategy::Just(-1_i64),
+        1 => proptest::strategy::Just(3_i64),
+        1 => proptest::strategy::Just(max + 1),
+        1 => proptest::strategy::Just(max * 2),
+        1 => proptest::arbitrary::any::<i64>(),
+    ];
+    agrees(
+        &strategy,
+        "SELECT $1::int8::cashu_denomination",
+        |&value| value,
+        |value| {
+            u64::try_from(value)
+                .ok()
+                .and_then(|amount| database::queries::Denomination::new(amount).ok())
+                .is_some()
+        },
+        |&value| {
+            if value <= 0 {
+                "not positive"
+            } else if value > max {
+                "past max"
+            } else if (value & (value - 1)) != 0 {
+                "not power of two"
+            } else {
+                "valid denomination"
+            }
+        },
+        &["not positive", "past max", "not power of two", "valid denomination"],
+    )
+    .unwrap();
+}
+
+#[test]
+fn a_cashu_proof_secret_is_in_bounds_exactly_when_the_domain_takes_it() {
+    let max = database::queries::proofs::SECRET_BYTES_MAX;
+    let short_char = proptest::prop_oneof![
+        8 => proptest::char::range('a', 'z'),
+        1 => proptest::sample::select(vec![' ', '\n', 'é', '\0']),
+    ];
+    let short = (0..32_usize).prop_flat_map(move |length| {
+        proptest::collection::vec(short_char.clone(), length).prop_map(String::from_iter)
+    });
+    let strategy = proptest::prop_oneof![
+        1 => proptest::strategy::Just(String::new()),
+        1 => proptest::strategy::Just("a".repeat(max)),
+        1 => proptest::strategy::Just("é".repeat(max / 2)),
+        1 => proptest::strategy::Just("a".repeat(max + 1)),
+        1 => proptest::strategy::Just(format!("{}a", "é".repeat(max / 2))),
+        1 => proptest::strategy::Just("has\0nul".to_owned()),
+        4 => short,
+    ];
+    agrees(
+        &strategy,
+        "SELECT $1::text::cashu_proof_secret",
+        Clone::clone,
+        |text| database::queries::proofs::ProofSecret::try_from(text).is_ok(),
+        |text| {
+            if text.is_empty() {
+                "empty"
+            } else if text.contains('\0') {
+                "with a NUL"
+            } else if text.len() > max {
+                "too long"
+            } else {
+                "valid secret"
+            }
+        },
+        &["empty", "with a NUL", "too long", "valid secret"],
+    )
+    .unwrap();
+}
+
+#[test]
+fn a_cashu_proof_witness_is_in_bounds_exactly_when_the_domain_takes_it() {
+    let max = database::queries::proofs::WITNESS_BYTES_MAX;
+    let short_char = proptest::prop_oneof![
+        8 => proptest::char::range('a', 'z'),
+        1 => proptest::sample::select(vec![' ', '\n', 'é', '\0']),
+    ];
+    let short = (0..32_usize).prop_flat_map(move |length| {
+        proptest::collection::vec(short_char.clone(), length).prop_map(String::from_iter)
+    });
+    let strategy = proptest::prop_oneof![
+        1 => proptest::strategy::Just(String::new()),
+        1 => proptest::strategy::Just("a".repeat(max)),
+        1 => proptest::strategy::Just("é".repeat(max / 2)),
+        1 => proptest::strategy::Just("a".repeat(max + 1)),
+        1 => proptest::strategy::Just(format!("{}a", "é".repeat(max / 2))),
+        1 => proptest::strategy::Just("has\0nul".to_owned()),
+        4 => short,
+    ];
+    agrees(
+        &strategy,
+        "SELECT $1::text::cashu_proof_witness",
+        Clone::clone,
+        |text| database::queries::proofs::ProofWitness::try_from(text).is_ok(),
+        |text| {
+            if text.is_empty() {
+                "empty"
+            } else if text.contains('\0') {
+                "with a NUL"
+            } else if text.len() > max {
+                "too long"
+            } else {
+                "valid witness"
+            }
+        },
+        &["empty", "with a NUL", "too long", "valid witness"],
+    )
+    .unwrap();
+}

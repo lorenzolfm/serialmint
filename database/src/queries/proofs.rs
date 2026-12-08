@@ -5,12 +5,16 @@ use diesel::query_dsl::QueryDsl as _;
 
 pub const BATCH_MAX: std::num::NonZeroU16 = std::num::NonZeroU16::new(100).unwrap();
 
+pub const BATCH_MAX_USIZE: usize = 100;
+
 pub const PRIMARY_KEY_CONSTRAINT: &str = "proofs_pkey";
 
 pub const SECRET_BYTES_MAX: usize = 4096;
 
 pub const WITNESS_BYTES_MAX: usize = 16384;
 
+const _: () = assert!(BATCH_MAX_USIZE == 100);
+const _: () = assert!(BATCH_MAX.get() == 100);
 const _: () = assert!(SECRET_BYTES_MAX > 0);
 const _: () = assert!(WITNESS_BYTES_MAX > 0);
 
@@ -33,7 +37,8 @@ impl std::fmt::Display for TextBoundsError {
 
 impl std::error::Error for TextBoundsError {}
 
-#[derive(Clone, PartialEq)]
+#[derive(Clone, PartialEq, diesel::expression::AsExpression, diesel::deserialize::FromSqlRow)]
+#[diesel(sql_type = crate::schema::sql_types::CashuProofSecret)]
 pub struct ProofSecret(crate::types::NonEmptyText);
 
 impl std::fmt::Debug for ProofSecret {
@@ -63,13 +68,48 @@ impl TryFrom<String> for ProofSecret {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+impl diesel::serialize::ToSql<crate::schema::sql_types::CashuProofSecret, diesel::pg::Pg>
+    for ProofSecret
+{
+    fn to_sql<'bytes>(
+        &'bytes self,
+        out: &mut diesel::serialize::Output<'bytes, '_, diesel::pg::Pg>,
+    ) -> diesel::serialize::Result {
+        diesel::serialize::ToSql::<diesel::sql_types::Text, diesel::pg::Pg>::to_sql(
+            self.as_str(),
+            &mut out.reborrow(),
+        )
+    }
+}
+
+impl diesel::deserialize::FromSql<crate::schema::sql_types::CashuProofSecret, diesel::pg::Pg>
+    for ProofSecret
+{
+    fn from_sql(bytes: diesel::pg::PgValue<'_>) -> diesel::deserialize::Result<Self> {
+        let text: String =
+            diesel::deserialize::FromSql::<diesel::sql_types::Text, diesel::pg::Pg>::from_sql(
+                bytes,
+            )?;
+        Self::try_from(text)
+            .map_err(|error| format!("a cashu_proof_secret that is invalid: {error}").into())
+    }
+}
+
+#[derive(
+    Debug, Clone, PartialEq, diesel::expression::AsExpression, diesel::deserialize::FromSqlRow,
+)]
+#[diesel(sql_type = crate::schema::sql_types::CashuProofWitness)]
 pub struct ProofWitness(crate::types::NonEmptyText);
 
 impl ProofWitness {
     #[must_use]
     pub fn as_str(&self) -> &str {
         &self.0
+    }
+
+    #[must_use]
+    pub fn into_string(self) -> String {
+        self.0.into_string()
     }
 }
 
@@ -87,10 +127,71 @@ impl TryFrom<String> for ProofWitness {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+impl diesel::serialize::ToSql<crate::schema::sql_types::CashuProofWitness, diesel::pg::Pg>
+    for ProofWitness
+{
+    fn to_sql<'bytes>(
+        &'bytes self,
+        out: &mut diesel::serialize::Output<'bytes, '_, diesel::pg::Pg>,
+    ) -> diesel::serialize::Result {
+        diesel::serialize::ToSql::<diesel::sql_types::Text, diesel::pg::Pg>::to_sql(
+            self.as_str(),
+            &mut out.reborrow(),
+        )
+    }
+}
+
+impl diesel::deserialize::FromSql<crate::schema::sql_types::CashuProofWitness, diesel::pg::Pg>
+    for ProofWitness
+{
+    fn from_sql(bytes: diesel::pg::PgValue<'_>) -> diesel::deserialize::Result<Self> {
+        let text: String =
+            diesel::deserialize::FromSql::<diesel::sql_types::Text, diesel::pg::Pg>::from_sql(
+                bytes,
+            )?;
+        Self::try_from(text)
+            .map_err(|error| format!("a cashu_proof_witness that is invalid: {error}").into())
+    }
+}
+
+#[derive(Clone, PartialEq)]
+pub struct HashedProofSecret {
+    secret: ProofSecret,
+    hashed_secret: cashu::Point,
+}
+
+impl std::fmt::Debug for HashedProofSecret {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("HashedProofSecret")
+            .field("secret", &self.secret)
+            .field("hashed_secret", &self.hashed_secret)
+            .finish()
+    }
+}
+
+impl HashedProofSecret {
+    pub fn new(secret: ProofSecret) -> Result<Self, cashu::HashToCurveError> {
+        let hashed_secret = cashu::hash_to_curve(secret.as_str().as_bytes())?;
+        assert_eq!(hashed_secret.to_compressed_bytes()[0], 0x02);
+        Ok(Self { secret, hashed_secret })
+    }
+
+    #[must_use]
+    pub const fn secret(&self) -> &ProofSecret {
+        &self.secret
+    }
+
+    #[must_use]
+    pub const fn hashed_secret(&self) -> cashu::Point {
+        self.hashed_secret
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub enum ProofState {
     Pending,
-    Spent { at: time::OffsetDateTime },
+    Spent { at: time::OffsetDateTime, witness: Option<ProofWitness> },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -98,7 +199,6 @@ pub struct StoredProof {
     hashed_secret: cashu::Point,
     keyset_row_id: crate::types::KeysetRowId,
     amount: crate::queries::Denomination,
-    witness: Option<ProofWitness>,
     seen_at: time::OffsetDateTime,
     state: ProofState,
 }
@@ -115,18 +215,13 @@ impl StoredProof {
     }
 
     #[must_use]
-    pub fn amount(&self) -> u64 {
-        self.amount.get()
+    pub const fn amount(&self) -> crate::queries::Denomination {
+        self.amount
     }
 
     #[must_use]
-    pub const fn state(&self) -> ProofState {
-        self.state
-    }
-
-    #[must_use]
-    pub fn witness(&self) -> Option<&str> {
-        self.witness.as_ref().map(ProofWitness::as_str)
+    pub const fn state(&self) -> &ProofState {
+        &self.state
     }
 
     #[must_use]
@@ -140,8 +235,8 @@ impl StoredProof {
 struct Row {
     hashed_secret: crate::queries::cashu_types::StoredPoint,
     keyset_id: crate::types::KeysetRowId,
-    amount: crate::types::PositiveBigint,
-    witness: Option<crate::types::NonEmptyText>,
+    amount: crate::queries::Denomination,
+    witness: Option<ProofWitness>,
     seen_at: time::OffsetDateTime,
     spent_at: Option<time::OffsetDateTime>,
 }
@@ -149,26 +244,109 @@ struct Row {
 impl Row {
     fn into_stored(self) -> StoredProof {
         let Self { hashed_secret, keyset_id, amount, witness, seen_at, spent_at } = self;
-        let amount_u64 =
-            u64::try_from(*amount).unwrap_or_else(|_| unreachable!("positive_bigint fits in u64"));
-        let amount = crate::queries::Denomination::new(amount_u64)
-            .unwrap_or_else(|error| unreachable!("SQL enforces power-of-two amount: {error}"));
         let state = match spent_at {
             Some(at) => {
                 assert!(at >= seen_at, "SQL enforces spent_at >= seen_at");
-                ProofState::Spent { at }
+                ProofState::Spent { at, witness }
             },
             None => ProofState::Pending,
         };
-        let witness = witness.map(|text| {
-            ProofWitness::try_from(text.into_string())
-                .unwrap_or_else(|error| unreachable!("SQL enforces witness length max: {error}"))
-        });
         StoredProof {
             hashed_secret: hashed_secret.get(),
             keyset_row_id: keyset_id,
             amount,
+            seen_at,
+            state,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct AuditProof {
+    hashed_secret: cashu::Point,
+    keyset_row_id: crate::types::KeysetRowId,
+    amount: crate::queries::Denomination,
+    secret: ProofSecret,
+    signature: cashu::Point,
+    seen_at: time::OffsetDateTime,
+    state: ProofState,
+}
+
+impl AuditProof {
+    #[must_use]
+    pub const fn hashed_secret(&self) -> cashu::Point {
+        self.hashed_secret
+    }
+
+    #[must_use]
+    pub const fn keyset_row_id(&self) -> crate::types::KeysetRowId {
+        self.keyset_row_id
+    }
+
+    #[must_use]
+    pub const fn amount(&self) -> crate::queries::Denomination {
+        self.amount
+    }
+
+    #[must_use]
+    pub const fn secret(&self) -> &ProofSecret {
+        &self.secret
+    }
+
+    #[must_use]
+    pub const fn signature(&self) -> cashu::Point {
+        self.signature
+    }
+
+    #[must_use]
+    pub const fn seen_at(&self) -> time::OffsetDateTime {
+        self.seen_at
+    }
+
+    #[must_use]
+    pub const fn state(&self) -> &ProofState {
+        &self.state
+    }
+}
+
+#[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
+#[diesel(table_name = crate::schema::proofs, check_for_backend(diesel::pg::Pg))]
+struct AuditRow {
+    hashed_secret: crate::queries::cashu_types::StoredPoint,
+    keyset_id: crate::types::KeysetRowId,
+    amount: crate::queries::Denomination,
+    secret: ProofSecret,
+    signature: crate::queries::cashu_types::StoredPoint,
+    witness: Option<ProofWitness>,
+    seen_at: time::OffsetDateTime,
+    spent_at: Option<time::OffsetDateTime>,
+}
+
+impl AuditRow {
+    fn into_audit(self) -> AuditProof {
+        let Self {
+            hashed_secret,
+            keyset_id,
+            amount,
+            secret,
+            signature,
             witness,
+            seen_at,
+            spent_at,
+        } = self;
+        let state = match spent_at {
+            Some(at) => {
+                assert!(at >= seen_at, "SQL enforces spent_at >= seen_at");
+                ProofState::Spent { at, witness }
+            },
+            None => ProofState::Pending,
+        };
+        AuditProof {
+            hashed_secret: hashed_secret.get(),
+            keyset_row_id: keyset_id,
+            amount,
+            secret,
+            signature: signature.get(),
             seen_at,
             state,
         }
@@ -177,23 +355,17 @@ impl Row {
 
 #[derive(Debug, Clone)]
 pub struct NewSpentProof {
-    pub hashed_secret: cashu::Point,
+    pub secret: HashedProofSecret,
     pub keyset_row_id: crate::types::KeysetRowId,
     pub amount: crate::queries::Denomination,
-    pub secret: ProofSecret,
     pub signature: cashu::Point,
     pub witness: Option<ProofWitness>,
 }
 
 pub async fn find_by_hashed_secrets(
     connection: &mut crate::ReadConnection<'_>,
-    hashed_secrets: &[cashu::Point],
+    hashed_secrets: &crate::queries::BoundedBatch<cashu::Point, BATCH_MAX_USIZE>,
 ) -> Result<Vec<StoredProof>, crate::Error> {
-    assert!(
-        hashed_secrets.len() <= usize::from(BATCH_MAX.get()),
-        "hashed_secrets length {} exceeded BATCH_MAX",
-        hashed_secrets.len()
-    );
     if hashed_secrets.is_empty() {
         return Ok(Vec::new());
     }
@@ -211,30 +383,45 @@ pub async fn find_by_hashed_secrets(
     Ok(rows.into_iter().map(Row::into_stored).collect())
 }
 
+pub async fn list_for_audit(
+    connection: &mut crate::ReadConnection<'_>,
+    after: Option<cashu::Point>,
+    size: std::num::NonZeroU16,
+) -> Result<crate::Page<AuditProof>, crate::Error> {
+    assert!(size <= BATCH_MAX, "audit page size {size} exceeds BATCH_MAX {BATCH_MAX}");
+    let mut query = crate::schema::proofs::table
+        .select(AuditRow::as_select())
+        .order(crate::schema::proofs::hashed_secret.asc())
+        .into_boxed();
+    if let Some(after) = after {
+        query = query.filter(
+            crate::schema::proofs::hashed_secret
+                .gt(crate::queries::cashu_types::StoredPoint::new(after)),
+        );
+    }
+    let page: crate::Page<AuditRow> = query.load_page(connection, size).await?;
+    Ok(page.map(AuditRow::into_audit))
+}
+
 pub async fn insert_spent(
     connection: &mut crate::WriteConnection<'_>,
-    proofs: &[NewSpentProof],
+    proofs: &crate::queries::NonEmptyBatch<NewSpentProof, BATCH_MAX_USIZE>,
 ) -> Result<(), crate::Error> {
-    assert!(!proofs.is_empty(), "insert_spent requires at least one proof");
-    assert!(
-        proofs.len() <= usize::from(BATCH_MAX.get()),
-        "proofs length {} exceeded BATCH_MAX",
-        proofs.len()
-    );
     let expected = proofs.len();
     let now = connection.now();
     let rows: Vec<_> = proofs
         .iter()
         .map(|proof| {
             (
-                crate::schema::proofs::hashed_secret
-                    .eq(crate::queries::cashu_types::StoredPoint::new(proof.hashed_secret)),
+                crate::schema::proofs::hashed_secret.eq(
+                    crate::queries::cashu_types::StoredPoint::new(proof.secret.hashed_secret()),
+                ),
                 crate::schema::proofs::keyset_id.eq(proof.keyset_row_id),
-                crate::schema::proofs::amount.eq(proof.amount.as_positive_bigint()),
-                crate::schema::proofs::secret.eq(&proof.secret.0),
+                crate::schema::proofs::amount.eq(proof.amount),
+                crate::schema::proofs::secret.eq(proof.secret.secret()),
                 crate::schema::proofs::signature
                     .eq(crate::queries::cashu_types::StoredPoint::new(proof.signature)),
-                crate::schema::proofs::witness.eq(proof.witness.as_ref().map(|witness| &witness.0)),
+                crate::schema::proofs::witness.eq(proof.witness.as_ref()),
                 crate::schema::proofs::seen_at.eq(now),
                 crate::schema::proofs::spent_at.eq(Some(now)),
             )

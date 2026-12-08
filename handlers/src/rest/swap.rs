@@ -82,6 +82,19 @@ struct ProofStateBody {
     witness: Option<String>,
 }
 
+impl From<features::swap::CheckedProofState> for ProofStateBody {
+    fn from(entry: features::swap::CheckedProofState) -> Self {
+        let (state, witness) = match entry.state {
+            features::swap::TokenState::Unspent => ("UNSPENT", None),
+            features::swap::TokenState::Pending => ("PENDING", None),
+            features::swap::TokenState::Spent { witness } => {
+                ("SPENT", witness.map(database::queries::proofs::ProofWitness::into_string))
+            },
+        };
+        Self { hashed_secret: entry.hashed_secret.to_hex(), state, witness }
+    }
+}
+
 #[derive(serde::Serialize)]
 struct PostCheckStateResponse {
     states: Vec<ProofStateBody>,
@@ -100,7 +113,7 @@ struct PostRestoreResponse {
 
 fn format_signature(signature: features::swap::IssuedSignature) -> BlindSignatureBody {
     BlindSignatureBody {
-        amount: signature.amount,
+        amount: signature.amount.get(),
         keyset_id: signature.keyset_id.to_hex(),
         blinded_signature: signature.blinded_signature.to_hex(),
         dleq: DleqBody {
@@ -113,6 +126,11 @@ fn format_signature(signature: features::swap::IssuedSignature) -> BlindSignatur
 fn parse_blinded_message(
     body: &BlindedMessageBody,
 ) -> Result<features::swap::BlindedMessageInput, crate::rest::cashu::CashuRefusal> {
+    let Ok(amount) = database::queries::Denomination::new(body.amount) else {
+        return Err(crate::rest::cashu::CashuRefusal::protocol(
+            crate::rest::cashu::CashuProtocolError::AmountOutOfRange,
+        ));
+    };
     let Ok(keyset_id) = cashu::KeysetId::from_hex(&body.keyset_id) else {
         return Err(crate::rest::cashu::CashuRefusal::protocol(
             crate::rest::cashu::CashuProtocolError::UnknownKeyset,
@@ -123,12 +141,17 @@ fn parse_blinded_message(
             crate::rest::cashu::CashuProtocolError::ProofVerificationFailed,
         ));
     };
-    Ok(features::swap::BlindedMessageInput { amount: body.amount, keyset_id, blinded_message })
+    Ok(features::swap::BlindedMessageInput { amount, keyset_id, blinded_message })
 }
 
 fn parse_proof(
     body: ProofBody,
 ) -> Result<features::swap::ProofInput, crate::rest::cashu::CashuRefusal> {
+    let Ok(amount) = database::queries::Denomination::new(body.amount) else {
+        return Err(crate::rest::cashu::CashuRefusal::protocol(
+            crate::rest::cashu::CashuProtocolError::ProofVerificationFailed,
+        ));
+    };
     let Ok(keyset_id) = cashu::KeysetId::from_hex(&body.keyset_id) else {
         return Err(crate::rest::cashu::CashuRefusal::protocol(
             crate::rest::cashu::CashuProtocolError::UnknownKeyset,
@@ -144,7 +167,7 @@ fn parse_proof(
             crate::rest::cashu::CashuProtocolError::ProofVerificationFailed,
         ));
     };
-    let witness = match body.witness.filter(|text| !text.is_empty()) {
+    let witness = match body.witness {
         Some(text) => match database::queries::proofs::ProofWitness::try_from(text) {
             Ok(witness) => Some(witness),
             Err(_) => {
@@ -155,7 +178,7 @@ fn parse_proof(
         },
         None => None,
     };
-    Ok(features::swap::ProofInput { amount: body.amount, keyset_id, secret, signature, witness })
+    Ok(features::swap::ProofInput { amount, keyset_id, secret, signature, witness })
 }
 
 fn swap_error_refusal(error: &features::swap::SwapError) -> crate::rest::cashu::CashuRefusal {
@@ -184,21 +207,32 @@ async fn post_swap(
 ) -> Result<axum::Json<PostSwapResponse>, crate::rest::cashu::CashuRefusal> {
     let axum::Json(PostSwapBody { inputs, outputs }) =
         body.map_err(|rejection| crate::rest::cashu::CashuRefusal::Transport(rejection.into()))?;
-    if inputs.len() > features::keysets::ARRAY_LENGTH_MAX_USIZE {
-        return Err(crate::rest::cashu::CashuRefusal::protocol(
-            crate::rest::cashu::CashuProtocolError::MaxInputsExceeded,
-        ));
-    }
-    if outputs.len() > features::keysets::ARRAY_LENGTH_MAX_USIZE {
-        return Err(crate::rest::cashu::CashuRefusal::protocol(
-            crate::rest::cashu::CashuProtocolError::MaxOutputsExceeded,
-        ));
-    }
+    let inputs = features::swap::SwapBatch::try_from_vec(inputs).map_err(|error| match error {
+        database::queries::NonEmptyBatchError::Empty => crate::rest::cashu::CashuRefusal::protocol(
+            crate::rest::cashu::CashuProtocolError::TransactionUnbalanced,
+        ),
+        database::queries::NonEmptyBatchError::TooLarge { .. } => {
+            crate::rest::cashu::CashuRefusal::protocol(
+                crate::rest::cashu::CashuProtocolError::MaxInputsExceeded,
+            )
+        },
+    })?;
+    let outputs =
+        features::swap::SwapBatch::try_from_vec(outputs).map_err(|error| match error {
+            database::queries::NonEmptyBatchError::Empty => {
+                crate::rest::cashu::CashuRefusal::protocol(
+                    crate::rest::cashu::CashuProtocolError::TransactionUnbalanced,
+                )
+            },
+            database::queries::NonEmptyBatchError::TooLarge { .. } => {
+                crate::rest::cashu::CashuRefusal::protocol(
+                    crate::rest::cashu::CashuProtocolError::MaxOutputsExceeded,
+                )
+            },
+        })?;
     let outputs_count = outputs.len();
-    let inputs: Vec<features::swap::ProofInput> =
-        inputs.into_iter().map(parse_proof).collect::<Result<_, _>>()?;
-    let outputs: Vec<features::swap::BlindedMessageInput> =
-        outputs.iter().map(parse_blinded_message).collect::<Result<_, _>>()?;
+    let inputs = inputs.try_map_into(parse_proof)?;
+    let outputs = outputs.try_map_into(|body| parse_blinded_message(&body))?;
 
     let outcome = features::swap::swap(&state.database, &state.mint_keys, inputs, outputs)
         .await
@@ -210,23 +244,9 @@ async fn post_swap(
                 signatures: signatures.into_iter().map(format_signature).collect(),
             }))
         },
-        features::swap::SwapOutcome::EmptyInputs
-        | features::swap::SwapOutcome::EmptyOutputs
-        | features::swap::SwapOutcome::Unbalanced => {
-            Err(crate::rest::cashu::CashuRefusal::protocol(
-                crate::rest::cashu::CashuProtocolError::TransactionUnbalanced,
-            ))
-        },
-        features::swap::SwapOutcome::MaxInputsExceeded => {
-            Err(crate::rest::cashu::CashuRefusal::protocol(
-                crate::rest::cashu::CashuProtocolError::MaxInputsExceeded,
-            ))
-        },
-        features::swap::SwapOutcome::MaxOutputsExceeded => {
-            Err(crate::rest::cashu::CashuRefusal::protocol(
-                crate::rest::cashu::CashuProtocolError::MaxOutputsExceeded,
-            ))
-        },
+        features::swap::SwapOutcome::Unbalanced => Err(crate::rest::cashu::CashuRefusal::protocol(
+            crate::rest::cashu::CashuProtocolError::TransactionUnbalanced,
+        )),
         features::swap::SwapOutcome::DuplicateInputs => {
             Err(crate::rest::cashu::CashuRefusal::protocol(
                 crate::rest::cashu::CashuProtocolError::DuplicateInputs,
@@ -257,11 +277,6 @@ async fn post_swap(
                 crate::rest::cashu::CashuProtocolError::UnitMismatch,
             ))
         },
-        features::swap::SwapOutcome::AmountOutOfRange => {
-            Err(crate::rest::cashu::CashuRefusal::protocol(
-                crate::rest::cashu::CashuProtocolError::AmountOutOfRange,
-            ))
-        },
         features::swap::SwapOutcome::ProofVerificationFailed => {
             Err(crate::rest::cashu::CashuRefusal::protocol(
                 crate::rest::cashu::CashuProtocolError::ProofVerificationFailed,
@@ -289,45 +304,28 @@ async fn post_check_state(
 ) -> Result<axum::Json<PostCheckStateResponse>, crate::rest::cashu::CashuRefusal> {
     let axum::Json(PostCheckStateBody { hashed_secrets }) =
         body.map_err(|rejection| crate::rest::cashu::CashuRefusal::Transport(rejection.into()))?;
-    if hashed_secrets.len() > features::keysets::ARRAY_LENGTH_MAX_USIZE {
-        return Err(crate::rest::cashu::CashuRefusal::protocol(
-            crate::rest::cashu::CashuProtocolError::MaxInputsExceeded,
-        ));
-    }
-    let requested_count = hashed_secrets.len();
-    let mut points = Vec::with_capacity(requested_count);
-    for raw in hashed_secrets {
-        let Ok(point) = cashu::Point::from_hex(&raw) else {
-            return Err(crate::rest::cashu::CashuRefusal::protocol(
-                crate::rest::cashu::CashuProtocolError::ProofVerificationFailed,
-            ));
-        };
-        points.push(point);
-    }
-
-    match features::swap::check_state(&state.database, points)
-        .await
-        .map_err(|error| crate::rest::cashu::CashuRefusal::database(&error))?
-    {
-        features::swap::CheckStateOutcome::Checked(states) => {
-            assert_eq!(states.len(), requested_count);
-            Ok(axum::Json(PostCheckStateResponse {
-                states: states
-                    .into_iter()
-                    .map(|entry| ProofStateBody {
-                        hashed_secret: entry.hashed_secret.to_hex(),
-                        state: entry.state.as_str(),
-                        witness: entry.witness,
-                    })
-                    .collect(),
-            }))
-        },
-        features::swap::CheckStateOutcome::MaxInputsExceeded => {
-            Err(crate::rest::cashu::CashuRefusal::protocol(
+    let hashed_secrets =
+        features::swap::QueryBatch::try_from_vec(hashed_secrets).map_err(|_| {
+            crate::rest::cashu::CashuRefusal::protocol(
                 crate::rest::cashu::CashuProtocolError::MaxInputsExceeded,
-            ))
-        },
-    }
+            )
+        })?;
+    let requested_count = hashed_secrets.len();
+    let points = hashed_secrets.try_map_into(|raw| {
+        cashu::Point::from_hex(&raw).map_err(|_| {
+            crate::rest::cashu::CashuRefusal::protocol(
+                crate::rest::cashu::CashuProtocolError::ProofVerificationFailed,
+            )
+        })
+    })?;
+
+    let states = features::swap::check_state(&state.database, points)
+        .await
+        .map_err(|error| crate::rest::cashu::CashuRefusal::database(&error))?;
+    assert_eq!(states.len(), requested_count);
+    Ok(axum::Json(PostCheckStateResponse {
+        states: states.into_iter().map(ProofStateBody::from).collect(),
+    }))
 }
 
 async fn post_restore(
@@ -336,45 +334,34 @@ async fn post_restore(
 ) -> Result<axum::Json<PostRestoreResponse>, crate::rest::cashu::CashuRefusal> {
     let axum::Json(PostRestoreBody { outputs }) =
         body.map_err(|rejection| crate::rest::cashu::CashuRefusal::Transport(rejection.into()))?;
-    if outputs.len() > features::keysets::ARRAY_LENGTH_MAX_USIZE {
-        return Err(crate::rest::cashu::CashuRefusal::protocol(
+    let outputs = features::swap::QueryBatch::try_from_vec(outputs).map_err(|_| {
+        crate::rest::cashu::CashuRefusal::protocol(
             crate::rest::cashu::CashuProtocolError::MaxOutputsExceeded,
-        ));
-    }
+        )
+    })?;
     let requested_count = outputs.len();
-    let mut blinded_messages = Vec::with_capacity(requested_count);
-    for output in outputs {
-        let Ok(point) = cashu::Point::from_hex(&output.blinded_message) else {
-            return Err(crate::rest::cashu::CashuRefusal::protocol(
+    let blinded_messages = outputs.try_map_into(|output| {
+        cashu::Point::from_hex(&output.blinded_message).map_err(|_| {
+            crate::rest::cashu::CashuRefusal::protocol(
                 crate::rest::cashu::CashuProtocolError::ProofVerificationFailed,
-            ));
-        };
-        blinded_messages.push(point);
-    }
+            )
+        })
+    })?;
 
-    match features::swap::restore(&state.database, blinded_messages)
+    let entries = features::swap::restore(&state.database, blinded_messages)
         .await
-        .map_err(|error| crate::rest::cashu::CashuRefusal::database(&error))?
-    {
-        features::swap::RestoreOutcome::Restored(entries) => {
-            let mut restored_outputs = Vec::with_capacity(entries.len());
-            let mut signatures = Vec::with_capacity(entries.len());
-            for entry in entries {
-                restored_outputs.push(BlindedMessageBody {
-                    amount: entry.signature.amount,
-                    keyset_id: entry.signature.keyset_id.to_hex(),
-                    blinded_message: entry.blinded_message.to_hex(),
-                });
-                signatures.push(format_signature(entry.signature));
-            }
-            assert_eq!(restored_outputs.len(), signatures.len());
-            assert!(restored_outputs.len() <= requested_count);
-            Ok(axum::Json(PostRestoreResponse { outputs: restored_outputs, signatures }))
-        },
-        features::swap::RestoreOutcome::MaxOutputsExceeded => {
-            Err(crate::rest::cashu::CashuRefusal::protocol(
-                crate::rest::cashu::CashuProtocolError::MaxOutputsExceeded,
-            ))
-        },
+        .map_err(|error| crate::rest::cashu::CashuRefusal::database(&error))?;
+    let mut restored_outputs = Vec::with_capacity(entries.len());
+    let mut signatures = Vec::with_capacity(entries.len());
+    for entry in entries {
+        restored_outputs.push(BlindedMessageBody {
+            amount: entry.signature.amount.get(),
+            keyset_id: entry.signature.keyset_id.to_hex(),
+            blinded_message: entry.blinded_message.to_hex(),
+        });
+        signatures.push(format_signature(entry.signature));
     }
+    assert_eq!(restored_outputs.len(), signatures.len());
+    assert!(restored_outputs.len() <= requested_count);
+    Ok(axum::Json(PostRestoreResponse { outputs: restored_outputs, signatures }))
 }

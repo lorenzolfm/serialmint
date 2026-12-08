@@ -1,6 +1,10 @@
+pub use self::cashu_types::BatchTooLarge;
+pub use self::cashu_types::BoundedBatch;
 pub use self::cashu_types::DENOMINATION_MAX;
 pub use self::cashu_types::Denomination;
 pub use self::cashu_types::InvalidDenomination;
+pub use self::cashu_types::NonEmptyBatch;
+pub use self::cashu_types::NonEmptyBatchError;
 
 pub mod admin_logs;
 pub mod admin_passkey_challenges;

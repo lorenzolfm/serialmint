@@ -29,6 +29,10 @@ fn denomination_enforces_power_of_two_bounds_and_secret_redacts_debug() {
     let debugged = format!("{secret:?}");
     assert_eq!(debugged, "ProofSecret(..)");
     assert!(!debugged.contains("bearer-ecash-secret"));
+
+    let hashed = database::queries::proofs::HashedProofSecret::new(secret).unwrap();
+    let hashed_debug = format!("{hashed:?}");
+    assert!(!hashed_debug.contains("bearer-ecash-secret"));
 }
 
 #[tokio::test]
@@ -59,7 +63,10 @@ async fn proofs_and_blind_signatures_round_trip_and_reject_duplicate_primary_key
         .unwrap();
 
     let blinding = cashu::Scalar::from_bytes(&[7_u8; cashu::SCALAR_BYTES]).unwrap();
-    let hashed_secret = cashu::hash_to_curve(b"secret-alpha").unwrap();
+    let raw_secret =
+        database::queries::proofs::ProofSecret::try_from("secret-alpha".to_owned()).unwrap();
+    let hashed = database::queries::proofs::HashedProofSecret::new(raw_secret).unwrap();
+    let hashed_secret = hashed.hashed_secret();
     let blinded_message = cashu::blind(b"secret-alpha", &blinding).unwrap();
     let signed = cashu::sign_with_dleq(&secret_key, &blinded_message).unwrap();
     let blinded_signature = signed.blinded_signature;
@@ -67,53 +74,55 @@ async fn proofs_and_blind_signatures_round_trip_and_reject_duplicate_primary_key
     let signature =
         cashu::unblind(&blinded_signature, &blinding, &secret_key.public_key()).unwrap();
     let amount = database::queries::Denomination::new(8).unwrap();
+    let witness =
+        database::queries::proofs::ProofWitness::try_from("{\"signatures\":[\"aa\"]}".to_owned())
+            .unwrap();
 
     let new_proof = database::queries::proofs::NewSpentProof {
-        hashed_secret,
+        secret: hashed,
         keyset_row_id: keyset.id(),
         amount,
-        secret: database::queries::proofs::ProofSecret::try_from("secret-alpha".to_owned())
-            .unwrap(),
         signature,
-        witness: Some(
-            database::queries::proofs::ProofWitness::try_from(
-                "{\"signatures\":[\"aa\"]}".to_owned(),
-            )
-            .unwrap(),
-        ),
+        witness: Some(witness.clone()),
     };
-    let new_signature = database::queries::blind_signatures::NewBlindSignature {
+    let new_signature = database::queries::blind_signatures::NewBlindSignature::new(
+        &keyset,
         blinded_message,
-        keyset_row_id: keyset.id(),
         amount,
-        blinded_signature,
-        dleq,
-    };
+        signed,
+    );
+    let proof_batch = database::queries::NonEmptyBatch::try_from_vec(vec![new_proof]).unwrap();
+    let signature_batch =
+        database::queries::NonEmptyBatch::try_from_vec(vec![new_signature]).unwrap();
 
     database
         .write(async |connection| {
-            database::queries::proofs::insert_spent(connection, std::slice::from_ref(&new_proof))
-                .await?;
-            database::queries::blind_signatures::insert_batch(
-                connection,
-                std::slice::from_ref(&new_signature),
-            )
-            .await
+            database::queries::proofs::insert_spent(connection, &proof_batch).await?;
+            database::queries::blind_signatures::insert_batch(connection, &signature_batch).await
         })
         .await
         .unwrap();
 
-    let (found_proofs, found_signatures) = database
+    let proof_query = database::queries::BoundedBatch::try_from_vec(vec![hashed_secret]).unwrap();
+    let signature_query =
+        database::queries::BoundedBatch::try_from_vec(vec![blinded_message]).unwrap();
+
+    let (found_proofs, found_signatures, audited_proofs) = database
         .read(async |connection| {
             let found_proofs =
-                database::queries::proofs::find_by_hashed_secrets(connection, &[hashed_secret])
-                    .await?;
+                database::queries::proofs::find_by_hashed_secrets(connection, &proof_query).await?;
             let found_signatures = database::queries::blind_signatures::find_by_blinded_messages(
                 connection,
-                &[blinded_message],
+                &signature_query,
             )
             .await?;
-            Ok((found_proofs, found_signatures))
+            let audited_proofs = database::queries::proofs::list_for_audit(
+                connection,
+                None,
+                database::queries::proofs::BATCH_MAX,
+            )
+            .await?;
+            Ok((found_proofs, found_signatures, audited_proofs))
         })
         .await
         .unwrap();
@@ -121,21 +130,28 @@ async fn proofs_and_blind_signatures_round_trip_and_reject_duplicate_primary_key
     assert_eq!(found_proofs.len(), 1);
     assert_eq!(found_proofs[0].hashed_secret(), hashed_secret);
     assert_eq!(found_proofs[0].keyset_row_id(), keyset.id());
-    assert_eq!(found_proofs[0].amount(), 8);
-    assert!(matches!(found_proofs[0].state(), database::queries::proofs::ProofState::Spent { .. }));
-    assert_eq!(found_proofs[0].witness(), Some("{\"signatures\":[\"aa\"]}"));
+    assert_eq!(found_proofs[0].amount(), amount);
+    assert!(matches!(
+        found_proofs[0].state(),
+        database::queries::proofs::ProofState::Spent { witness: Some(found_witness), .. }
+            if found_witness == &witness
+    ));
+
+    assert_eq!(audited_proofs.rows().len(), 1);
+    assert_eq!(audited_proofs.rows()[0].hashed_secret(), hashed_secret);
+    assert_eq!(audited_proofs.rows()[0].secret().as_str(), "secret-alpha");
+    assert_eq!(audited_proofs.rows()[0].signature(), signature);
 
     assert_eq!(found_signatures.len(), 1);
     assert_eq!(found_signatures[0].blinded_message(), blinded_message);
-    assert_eq!(found_signatures[0].keyset_id(), keyset_id);
-    assert_eq!(found_signatures[0].amount(), 8);
+    assert_eq!(found_signatures[0].keyset_id(), keyset_id_v2);
+    assert_eq!(found_signatures[0].amount(), amount);
     assert_eq!(found_signatures[0].blinded_signature(), blinded_signature);
     assert_eq!(found_signatures[0].dleq(), dleq);
 
     let duplicate_proof = database
         .write(async |connection| {
-            database::queries::proofs::insert_spent(connection, std::slice::from_ref(&new_proof))
-                .await
+            database::queries::proofs::insert_spent(connection, &proof_batch).await
         })
         .await
         .unwrap_err();
@@ -146,11 +162,7 @@ async fn proofs_and_blind_signatures_round_trip_and_reject_duplicate_primary_key
 
     let duplicate_signature = database
         .write(async |connection| {
-            database::queries::blind_signatures::insert_batch(
-                connection,
-                std::slice::from_ref(&new_signature),
-            )
-            .await
+            database::queries::blind_signatures::insert_batch(connection, &signature_batch).await
         })
         .await
         .unwrap_err();
@@ -175,12 +187,37 @@ async fn proofs_and_blind_signatures_round_trip_and_reject_duplicate_primary_key
         )
         .await
         .unwrap();
+    let valid_hashed_query =
+        database::queries::BoundedBatch::try_from_vec(vec![valid_hashed]).unwrap();
     let corrupted_point_read = database
         .read(async |connection| {
-            database::queries::proofs::find_by_hashed_secrets(connection, &[valid_hashed]).await
+            database::queries::proofs::find_by_hashed_secrets(connection, &valid_hashed_query).await
         })
         .await;
     assert!(corrupted_point_read.is_ok(), "find_by_hashed_secrets does not deserialize signature");
+
+    let audit_corrupted = database
+        .read(async |connection| {
+            database::queries::proofs::list_for_audit(
+                connection,
+                None,
+                database::queries::proofs::BATCH_MAX,
+            )
+            .await
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            audit_corrupted,
+            database::Error::Query(diesel::result::Error::DeserializationError(_))
+        ),
+        "{audit_corrupted:?}"
+    );
+    assert!(
+        format!("{audit_corrupted:?}").contains("a cashu_point that is invalid"),
+        "{audit_corrupted:?}"
+    );
 
     let valid_blinded = cashu::hash_to_curve(b"off-curve-blinded-signature").unwrap();
     client
@@ -200,11 +237,13 @@ async fn proofs_and_blind_signatures_round_trip_and_reject_duplicate_primary_key
         )
         .await
         .unwrap();
+    let valid_blinded_query =
+        database::queries::BoundedBatch::try_from_vec(vec![valid_blinded]).unwrap();
     let off_curve_read = database
         .read(async |connection| {
             database::queries::blind_signatures::find_by_blinded_messages(
                 connection,
-                &[valid_blinded],
+                &valid_blinded_query,
             )
             .await
         })
@@ -220,5 +259,30 @@ async fn proofs_and_blind_signatures_round_trip_and_reject_duplicate_primary_key
     assert!(
         format!("{off_curve_read:?}").contains("a cashu_point that is invalid"),
         "{off_curve_read:?}"
+    );
+
+    client
+        .batch_execute(
+            "ALTER DOMAIN cashu_denomination DROP CONSTRAINT cashu_denomination_power_of_two;
+             UPDATE proofs SET amount = 3 WHERE secret = 'secret-alpha'",
+        )
+        .await
+        .unwrap();
+    let corrupted_denomination = database
+        .read(async |connection| {
+            database::queries::proofs::find_by_hashed_secrets(connection, &proof_query).await
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            corrupted_denomination,
+            database::Error::Query(diesel::result::Error::DeserializationError(_))
+        ),
+        "{corrupted_denomination:?}"
+    );
+    assert!(
+        format!("{corrupted_denomination:?}").contains("a cashu_denomination that is invalid"),
+        "{corrupted_denomination:?}"
     );
 }

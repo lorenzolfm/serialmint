@@ -50,12 +50,24 @@ pub mod sql_types {
     pub struct BlindIndex;
 
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "cashu_denomination"))]
+    pub struct CashuDenomination;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
     #[diesel(postgres_type(name = "cashu_keyset_id"))]
     pub struct CashuKeysetId;
 
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
     #[diesel(postgres_type(name = "cashu_point"))]
     pub struct CashuPoint;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "cashu_proof_secret"))]
+    pub struct CashuProofSecret;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "cashu_proof_witness"))]
+    pub struct CashuProofWitness;
 
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
     #[diesel(postgres_type(name = "cashu_scalar"))]
@@ -404,13 +416,13 @@ diesel::table! {
 diesel::table! {
     use diesel::sql_types::*;
     use super::sql_types::CashuPoint;
-    use super::sql_types::PositiveBigint;
+    use super::sql_types::CashuDenomination;
     use super::sql_types::CashuScalar;
 
     blind_signatures (blinded_message) {
         blinded_message -> CashuPoint,
         keyset_id -> Int4,
-        amount -> PositiveBigint,
+        amount -> CashuDenomination,
         blinded_signature -> CashuPoint,
         dleq_challenge -> CashuScalar,
         dleq_response -> CashuScalar,
@@ -533,16 +545,17 @@ diesel::table! {
 diesel::table! {
     use diesel::sql_types::*;
     use super::sql_types::CashuPoint;
-    use super::sql_types::PositiveBigint;
-    use super::sql_types::NonEmptyText;
+    use super::sql_types::CashuDenomination;
+    use super::sql_types::CashuProofSecret;
+    use super::sql_types::CashuProofWitness;
 
     proofs (hashed_secret) {
         hashed_secret -> CashuPoint,
         keyset_id -> Int4,
-        amount -> PositiveBigint,
-        secret -> NonEmptyText,
+        amount -> CashuDenomination,
+        secret -> CashuProofSecret,
         signature -> CashuPoint,
-        witness -> Nullable<NonEmptyText>,
+        witness -> Nullable<CashuProofWitness>,
         seen_at -> Timestamptz,
         spent_at -> Nullable<Timestamptz>,
     }
