@@ -54,17 +54,20 @@ impl ProofSecret {
     }
 }
 
+fn bounded_text<const MAX: usize>(
+    value: String,
+) -> Result<crate::types::NonEmptyText, TextBoundsError> {
+    if value.len() > MAX {
+        return Err(TextBoundsError::TooLong { length_bytes: value.len(), length_bytes_max: MAX });
+    }
+    crate::types::NonEmptyText::try_from(value).map_err(TextBoundsError::Text)
+}
+
 impl TryFrom<String> for ProofSecret {
     type Error = TextBoundsError;
 
     fn try_from(value: String) -> Result<Self, Self::Error> {
-        if value.len() > SECRET_BYTES_MAX {
-            return Err(TextBoundsError::TooLong {
-                length_bytes: value.len(),
-                length_bytes_max: SECRET_BYTES_MAX,
-            });
-        }
-        crate::types::NonEmptyText::try_from(value).map(Self).map_err(TextBoundsError::Text)
+        bounded_text::<SECRET_BYTES_MAX>(value).map(Self)
     }
 }
 
@@ -103,11 +106,6 @@ pub struct ProofWitness(crate::types::NonEmptyText);
 
 impl ProofWitness {
     #[must_use]
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-
-    #[must_use]
     pub fn into_string(self) -> String {
         self.0.into_string()
     }
@@ -117,13 +115,7 @@ impl TryFrom<String> for ProofWitness {
     type Error = TextBoundsError;
 
     fn try_from(value: String) -> Result<Self, Self::Error> {
-        if value.len() > WITNESS_BYTES_MAX {
-            return Err(TextBoundsError::TooLong {
-                length_bytes: value.len(),
-                length_bytes_max: WITNESS_BYTES_MAX,
-            });
-        }
-        crate::types::NonEmptyText::try_from(value).map(Self).map_err(TextBoundsError::Text)
+        bounded_text::<WITNESS_BYTES_MAX>(value).map(Self)
     }
 }
 
@@ -135,7 +127,7 @@ impl diesel::serialize::ToSql<crate::schema::sql_types::CashuProofWitness, diese
         out: &mut diesel::serialize::Output<'bytes, '_, diesel::pg::Pg>,
     ) -> diesel::serialize::Result {
         diesel::serialize::ToSql::<diesel::sql_types::Text, diesel::pg::Pg>::to_sql(
-            self.as_str(),
+            &*self.0,
             &mut out.reborrow(),
         )
     }
@@ -154,20 +146,10 @@ impl diesel::deserialize::FromSql<crate::schema::sql_types::CashuProofWitness, d
     }
 }
 
-#[derive(Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct HashedProofSecret {
     secret: ProofSecret,
     hashed_secret: cashu::Point,
-}
-
-impl std::fmt::Debug for HashedProofSecret {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("HashedProofSecret")
-            .field("secret", &self.secret)
-            .field("hashed_secret", &self.hashed_secret)
-            .finish()
-    }
 }
 
 impl HashedProofSecret {
@@ -199,7 +181,6 @@ pub struct StoredProof {
     hashed_secret: cashu::Point,
     keyset_row_id: crate::types::KeysetRowId,
     amount: crate::queries::Denomination,
-    seen_at: time::OffsetDateTime,
     state: ProofState,
 }
 
@@ -223,11 +204,6 @@ impl StoredProof {
     pub const fn state(&self) -> &ProofState {
         &self.state
     }
-
-    #[must_use]
-    pub const fn seen_at(&self) -> time::OffsetDateTime {
-        self.seen_at
-    }
 }
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
@@ -244,7 +220,7 @@ struct Row {
 impl Row {
     fn into_stored(self) -> StoredProof {
         let Self { hashed_secret, keyset_id, amount, witness, seen_at, spent_at } = self;
-        let hashed_secret = hashed_secret.get();
+        let hashed_secret = hashed_secret.0;
         assert_eq!(
             hashed_secret.to_compressed_bytes()[0],
             0x02,
@@ -257,58 +233,20 @@ impl Row {
             },
             None => ProofState::Pending,
         };
-        StoredProof { hashed_secret, keyset_row_id: keyset_id, amount, seen_at, state }
+        StoredProof { hashed_secret, keyset_row_id: keyset_id, amount, state }
     }
 }
 
 #[cfg(feature = "testing")]
 #[derive(Debug, Clone, PartialEq)]
 pub struct AuditProof {
-    hashed_secret: cashu::Point,
-    keyset_row_id: crate::types::KeysetRowId,
-    amount: crate::queries::Denomination,
-    secret: ProofSecret,
-    signature: cashu::Point,
-    seen_at: time::OffsetDateTime,
-    state: ProofState,
-}
-
-#[cfg(feature = "testing")]
-impl AuditProof {
-    #[must_use]
-    pub const fn hashed_secret(&self) -> cashu::Point {
-        self.hashed_secret
-    }
-
-    #[must_use]
-    pub const fn keyset_row_id(&self) -> crate::types::KeysetRowId {
-        self.keyset_row_id
-    }
-
-    #[must_use]
-    pub const fn amount(&self) -> crate::queries::Denomination {
-        self.amount
-    }
-
-    #[must_use]
-    pub const fn secret(&self) -> &ProofSecret {
-        &self.secret
-    }
-
-    #[must_use]
-    pub const fn signature(&self) -> cashu::Point {
-        self.signature
-    }
-
-    #[must_use]
-    pub const fn seen_at(&self) -> time::OffsetDateTime {
-        self.seen_at
-    }
-
-    #[must_use]
-    pub const fn state(&self) -> &ProofState {
-        &self.state
-    }
+    pub hashed_secret: cashu::Point,
+    pub keyset_row_id: crate::types::KeysetRowId,
+    pub amount: crate::queries::Denomination,
+    pub secret: ProofSecret,
+    pub signature: cashu::Point,
+    pub seen_at: time::OffsetDateTime,
+    pub state: ProofState,
 }
 
 #[cfg(feature = "testing")]
@@ -338,7 +276,7 @@ impl AuditRow {
             seen_at,
             spent_at,
         } = self;
-        let hashed_secret = hashed_secret.get();
+        let hashed_secret = hashed_secret.0;
         assert_eq!(
             hashed_secret.to_compressed_bytes()[0],
             0x02,
@@ -356,7 +294,7 @@ impl AuditRow {
             keyset_row_id: keyset_id,
             amount,
             secret,
-            signature: signature.get(),
+            signature: signature.0,
             seen_at,
             state,
         }
@@ -380,7 +318,7 @@ pub async fn find_by_hashed_secrets(
         return Ok(Vec::new());
     }
     let stored: Vec<crate::queries::cashu_types::StoredPoint> =
-        hashed_secrets.iter().copied().map(crate::queries::cashu_types::StoredPoint::new).collect();
+        hashed_secrets.iter().copied().map(crate::queries::cashu_types::StoredPoint).collect();
     let rows: Vec<Row> = crate::schema::proofs::table
         .filter(crate::schema::proofs::hashed_secret.eq_any(stored))
         .select(Row::as_select())
@@ -407,7 +345,7 @@ pub async fn list_for_audit(
     if let Some(after) = after {
         query = query.filter(
             crate::schema::proofs::hashed_secret
-                .gt(crate::queries::cashu_types::StoredPoint::new(after)),
+                .gt(crate::queries::cashu_types::StoredPoint(after)),
         );
     }
     let page: crate::Page<AuditRow> = query.load_page(connection, size).await?;
@@ -429,12 +367,12 @@ pub async fn insert_spent(
             assert_eq!(hashed_secret.to_compressed_bytes()[0], 0x02);
             (
                 crate::schema::proofs::hashed_secret
-                    .eq(crate::queries::cashu_types::StoredPoint::new(hashed_secret)),
+                    .eq(crate::queries::cashu_types::StoredPoint(hashed_secret)),
                 crate::schema::proofs::keyset_id.eq(proof.keyset_row_id),
                 crate::schema::proofs::amount.eq(proof.amount),
                 crate::schema::proofs::secret.eq(proof.secret.secret()),
                 crate::schema::proofs::signature
-                    .eq(crate::queries::cashu_types::StoredPoint::new(proof.signature)),
+                    .eq(crate::queries::cashu_types::StoredPoint(proof.signature)),
                 crate::schema::proofs::witness.eq(proof.witness.as_ref()),
                 crate::schema::proofs::seen_at.eq(now),
                 crate::schema::proofs::spent_at.eq(Some(now)),

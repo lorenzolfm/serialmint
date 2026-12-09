@@ -29,7 +29,6 @@ pub struct StoredBlindSignature {
     amount: crate::queries::Denomination,
     blinded_signature: cashu::Point,
     dleq: cashu::DleqProof,
-    created_at: time::OffsetDateTime,
 }
 
 impl StoredBlindSignature {
@@ -57,11 +56,6 @@ impl StoredBlindSignature {
     pub const fn dleq(&self) -> cashu::DleqProof {
         self.dleq
     }
-
-    #[must_use]
-    pub const fn created_at(&self) -> time::OffsetDateTime {
-        self.created_at
-    }
 }
 
 #[derive(Clone, Copy, diesel::deserialize::Queryable, diesel::expression::Selectable)]
@@ -74,7 +68,6 @@ struct Row {
     blinded_signature: crate::queries::cashu_types::StoredPoint,
     dleq_challenge: crate::queries::cashu_types::StoredScalar,
     dleq_response: crate::queries::cashu_types::StoredScalar,
-    created_at: time::OffsetDateTime,
 }
 
 impl Row {
@@ -86,15 +79,13 @@ impl Row {
             blinded_signature,
             dleq_challenge,
             dleq_response,
-            created_at,
         } = self;
         StoredBlindSignature {
-            blinded_message: blinded_message.get(),
+            blinded_message: blinded_message.0,
             keyset_id,
             amount,
-            blinded_signature: blinded_signature.get(),
-            dleq: cashu::DleqProof { e: dleq_challenge.get(), s: dleq_response.get() },
-            created_at,
+            blinded_signature: blinded_signature.0,
+            dleq: cashu::DleqProof { e: dleq_challenge.0, s: dleq_response.0 },
         }
     }
 }
@@ -143,11 +134,8 @@ pub async fn find_by_blinded_messages(
     if blinded_messages.is_empty() {
         return Ok(Vec::new());
     }
-    let stored: Vec<crate::queries::cashu_types::StoredPoint> = blinded_messages
-        .iter()
-        .copied()
-        .map(crate::queries::cashu_types::StoredPoint::new)
-        .collect();
+    let stored: Vec<crate::queries::cashu_types::StoredPoint> =
+        blinded_messages.iter().copied().map(crate::queries::cashu_types::StoredPoint).collect();
     let rows: Vec<Row> = crate::schema::blind_signatures::table
         .inner_join(crate::schema::keysets::table)
         .filter(crate::schema::blind_signatures::blinded_message.eq_any(stored))
@@ -174,15 +162,15 @@ pub async fn insert_batch(
         .map(|signature| {
             (
                 crate::schema::blind_signatures::blinded_message
-                    .eq(crate::queries::cashu_types::StoredPoint::new(signature.blinded_message)),
+                    .eq(crate::queries::cashu_types::StoredPoint(signature.blinded_message)),
                 crate::schema::blind_signatures::keyset_id.eq(signature.keyset_row_id),
                 crate::schema::blind_signatures::amount.eq(signature.amount),
                 crate::schema::blind_signatures::blinded_signature
-                    .eq(crate::queries::cashu_types::StoredPoint::new(signature.blinded_signature)),
+                    .eq(crate::queries::cashu_types::StoredPoint(signature.blinded_signature)),
                 crate::schema::blind_signatures::dleq_challenge
-                    .eq(crate::queries::cashu_types::StoredScalar::new(signature.dleq.e)),
+                    .eq(crate::queries::cashu_types::StoredScalar(signature.dleq.e)),
                 crate::schema::blind_signatures::dleq_response
-                    .eq(crate::queries::cashu_types::StoredScalar::new(signature.dleq.s)),
+                    .eq(crate::queries::cashu_types::StoredScalar(signature.dleq.s)),
                 crate::schema::blind_signatures::created_at.eq(now),
             )
         })

@@ -32,7 +32,29 @@ fn denomination_enforces_power_of_two_bounds_and_secret_redacts_debug() {
 
     let hashed = database::queries::proofs::HashedProofSecret::new(secret).unwrap();
     let hashed_debug = format!("{hashed:?}");
+    assert!(hashed_debug.contains("ProofSecret(..)"), "{hashed_debug}");
     assert!(!hashed_debug.contains("bearer-ecash-secret"));
+
+    let empty = database::queries::BoundedBatch::<u8, 4>::try_from_vec(Vec::new()).unwrap();
+    assert!(empty.is_empty());
+    let at_max = database::queries::BoundedBatch::<u8, 4>::try_from_vec(vec![1, 2, 3, 4]).unwrap();
+    assert_eq!(&*at_max, &[1, 2, 3, 4]);
+    assert_eq!(
+        database::queries::BoundedBatch::<u8, 4>::try_from_vec(vec![0; 5]),
+        Err(database::queries::BatchTooLargeError { length: 5, max: 4 })
+    );
+    let non_empty_at_max =
+        database::queries::NonEmptyBatch::<u8, 4>::try_from_vec(vec![1, 2, 3, 4]).unwrap();
+    assert_eq!(&*non_empty_at_max, &[1, 2, 3, 4]);
+    assert_eq!(*non_empty_at_max.first(), 1);
+    assert_eq!(
+        database::queries::NonEmptyBatch::<u8, 4>::try_from_vec(Vec::new()),
+        Err(database::queries::NonEmptyBatchError::Empty)
+    );
+    assert_eq!(
+        database::queries::NonEmptyBatch::<u8, 4>::try_from_vec(vec![0; 5]),
+        Err(database::queries::NonEmptyBatchError::TooLarge { length: 5, max: 4 })
+    );
 }
 
 #[tokio::test]
@@ -138,9 +160,9 @@ async fn proofs_and_blind_signatures_round_trip_and_reject_duplicate_primary_key
     ));
 
     assert_eq!(audited_proofs.rows().len(), 1);
-    assert_eq!(audited_proofs.rows()[0].hashed_secret(), hashed_secret);
-    assert_eq!(audited_proofs.rows()[0].secret().as_str(), "secret-alpha");
-    assert_eq!(audited_proofs.rows()[0].signature(), signature);
+    assert_eq!(audited_proofs.rows()[0].hashed_secret, hashed_secret);
+    assert_eq!(audited_proofs.rows()[0].secret.as_str(), "secret-alpha");
+    assert_eq!(audited_proofs.rows()[0].signature, signature);
 
     assert_eq!(found_signatures.len(), 1);
     assert_eq!(found_signatures[0].blinded_message(), blinded_message);

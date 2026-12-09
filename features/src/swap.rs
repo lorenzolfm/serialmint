@@ -256,7 +256,7 @@ async fn swap_preflight(
     let mut input_fees = Vec::with_capacity(staged.inputs.len());
     let mut input_keysets: Vec<database::queries::keysets::Keyset> =
         Vec::with_capacity(staged.inputs.len());
-    for staged_input in &staged.inputs {
+    for staged_input in staged.inputs.iter() {
         let Some(keyset) = keysets.get(&staged_input.keyset_id).copied() else {
             return Ok(PreflightOutcome::Refused(SwapOutcome::UnknownKeyset));
         };
@@ -271,7 +271,7 @@ async fn swap_preflight(
 
     let mut output_keysets: Vec<database::queries::keysets::ActiveKeyset> =
         Vec::with_capacity(staged.outputs.len());
-    for staged_output in &staged.outputs {
+    for staged_output in staged.outputs.iter() {
         let Some(keyset) = keysets.get(&staged_output.keyset_id).copied() else {
             return Ok(PreflightOutcome::Refused(SwapOutcome::UnknownKeyset));
         };
@@ -342,7 +342,7 @@ fn verify_and_sign(
         database::queries::keysets::KeysetIdV2,
         std::sync::Arc<crate::keysets::DerivedKeyset>,
     > = std::collections::HashMap::new();
-    for keyset in &preflight.input_keysets {
+    for keyset in preflight.input_keysets.iter() {
         if let std::collections::hash_map::Entry::Vacant(vacant) =
             derived_cache.entry(keyset.keyset_id())
         {
@@ -351,7 +351,7 @@ fn verify_and_sign(
         }
     }
 
-    for (staged_input, keyset) in staged.inputs.iter().zip(&preflight.input_keysets) {
+    for (staged_input, keyset) in staged.inputs.iter().zip(preflight.input_keysets.iter()) {
         let derived = &derived_cache[&keyset.keyset_id()];
         let secret_key = derived.secret_key(staged_input.amount);
         let hashed_secret = staged_input.secret.hashed_secret();
@@ -379,7 +379,7 @@ fn verify_and_sign(
     let new_proofs: Vec<database::queries::proofs::NewSpentProof> = staged
         .inputs
         .iter()
-        .zip(&preflight.input_keysets)
+        .zip(preflight.input_keysets.iter())
         .map(|(staged_input, keyset)| database::queries::proofs::NewSpentProof {
             secret: staged_input.secret.clone(),
             keyset_row_id: keyset.id(),
@@ -391,7 +391,7 @@ fn verify_and_sign(
 
     let mut output_keyset_ids = Vec::with_capacity(output_keysets.len());
     let mut seen_output_keyset_ids = std::collections::HashSet::new();
-    for active in output_keysets {
+    for active in output_keysets.iter() {
         if seen_output_keyset_ids.insert(active.keyset_id()) {
             output_keyset_ids.push(active.keyset_id());
         }
@@ -405,7 +405,7 @@ fn verify_and_sign(
 
     let mut new_signatures = Vec::with_capacity(staged.outputs.len());
     let mut issued = Vec::with_capacity(staged.outputs.len());
-    for (staged_output, active) in staged.outputs.iter().zip(output_keysets) {
+    for (staged_output, active) in staged.outputs.iter().zip(output_keysets.iter()) {
         let derived = &derived_cache[&active.keyset_id()];
         let secret_key = derived.secret_key(staged_output.amount);
         let signed = cashu::sign_with_dleq(secret_key, &staged_output.blinded_message)
@@ -436,11 +436,11 @@ fn verify_and_sign(
     assert_eq!(new_proofs.len(), staged.inputs.len());
     assert_eq!(new_signatures.len(), staged.outputs.len());
     assert_eq!(issued.len(), staged.outputs.len());
-    assert!(new_proofs.as_slice().windows(2).all(|pair| {
+    assert!(new_proofs.windows(2).all(|pair| {
         pair[0].secret.hashed_secret().to_compressed_bytes()
             < pair[1].secret.hashed_secret().to_compressed_bytes()
     }));
-    assert!(new_signatures.as_slice().windows(2).all(|pair| {
+    assert!(new_signatures.windows(2).all(|pair| {
         pair[0].blinded_message().to_compressed_bytes()
             < pair[1].blinded_message().to_compressed_bytes()
     }));
@@ -610,7 +610,7 @@ pub async fn check_state(
     let requested_count = hashed_secrets.len();
     let mut unique = Vec::with_capacity(requested_count);
     let mut seen = std::collections::HashSet::with_capacity(requested_count);
-    for point in &hashed_secrets {
+    for point in hashed_secrets.iter() {
         if seen.insert(point.to_compressed_bytes()) {
             unique.push(*point);
         }
@@ -673,7 +673,7 @@ pub async fn restore(
     let requested_count = blinded_messages.len();
     let mut unique = Vec::with_capacity(requested_count);
     let mut seen = std::collections::HashSet::with_capacity(requested_count);
-    for blinded_message in &blinded_messages {
+    for blinded_message in blinded_messages.iter() {
         if seen.insert(blinded_message.to_compressed_bytes()) {
             unique.push(*blinded_message);
         }
@@ -1161,12 +1161,171 @@ mod tests {
 
         assert_eq!(
             crate::swap::QueryBatch::try_from_vec(vec![pending_hashed_secret; 101]),
-            Err(database::queries::BatchTooLarge { length: 101, max: 100 })
+            Err(database::queries::BatchTooLargeError { length: 101, max: 100 })
         );
         assert_eq!(
             crate::swap::QueryBatch::try_from_vec(vec![eight_output.blinded_message; 101]),
-            Err(database::queries::BatchTooLarge { length: 101, max: 100 })
+            Err(database::queries::BatchTooLargeError { length: 101, max: 100 })
         );
+        assert_eq!(
+            database::within(
+                database::Budget::of(0),
+                crate::swap::check_state(&setup.database, query_batch(Vec::new())),
+            )
+            .await
+            .unwrap(),
+            Vec::new()
+        );
+        assert_eq!(
+            database::within(
+                database::Budget::of(0),
+                crate::swap::restore(&setup.database, query_batch(Vec::new())),
+            )
+            .await
+            .unwrap(),
+            Vec::new()
+        );
+    }
+
+    fn multi_connection_pool(setup: &crate::admin_sessions::tests::Setup) -> database::Pool {
+        let clock = std::sync::Arc::clone(&setup.clock);
+        database::testing::pool_with_clock(
+            setup.test_database.url(),
+            std::num::NonZeroU16::new(8).unwrap(),
+            database::WaitTimeout::new(std::time::Duration::from_secs(10)).unwrap(),
+            std::sync::Arc::new(move || *clock.lock().unwrap()),
+        )
+        .unwrap()
+    }
+
+    async fn wait_until_peer_blocked_on_lock(client: &tokio_postgres::Client) {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let waiting: i64 = client
+                .query_one(
+                    "SELECT count(*) FROM pg_stat_activity
+                     WHERE datname = current_database()
+                       AND pid <> pg_backend_pid()
+                       AND wait_event_type = 'Lock'",
+                    &[],
+                )
+                .await
+                .unwrap()
+                .get(0);
+            if waiting > 0 {
+                return;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for swap commit INSERT to block on unique-index lock"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn commit_unique_violation_race_classifies_spent_pending_and_already_signed() {
+        let setup = crate::admin_sessions::tests::setup().await;
+        let pool = multi_connection_pool(&setup);
+        let keys = mint_keys();
+        let crate::keysets::BootOutcome::CreatedInitial(initial) =
+            crate::keysets::boot(&pool, &keys).await.unwrap()
+        else {
+            panic!("expected CreatedInitial");
+        };
+
+        for (secret, is_spent, expected) in [
+            ("race-spent-proof", true, crate::swap::SwapOutcome::AlreadySpent),
+            ("race-pending-proof", false, crate::swap::SwapOutcome::Pending),
+        ] {
+            let proof = mint_proof_directly(&keys, &initial, 8, secret, 150);
+            let hashed_secret = cashu::hash_to_curve(secret.as_bytes()).unwrap();
+            let (output, _) =
+                make_output(initial.keyset_id().get(), 8, &format!("{secret}-out"), 151);
+
+            setup.client.batch_execute("BEGIN").await.unwrap();
+            let insert_sql = if is_spent {
+                "INSERT INTO proofs (
+                   hashed_secret, keyset_id, amount, secret, signature, seen_at, spent_at
+                 ) VALUES ($1::bytea, $2, 8, $3::text, $4::bytea, now(), now())"
+            } else {
+                "INSERT INTO proofs (
+                   hashed_secret, keyset_id, amount, secret, signature, seen_at, spent_at
+                 ) VALUES ($1::bytea, $2, 8, $3::text, $4::bytea, now(), NULL)"
+            };
+            setup
+                .client
+                .execute(
+                    insert_sql,
+                    &[
+                        &hashed_secret.to_compressed_bytes().as_slice(),
+                        &*initial.id(),
+                        &secret,
+                        &proof.signature.to_compressed_bytes().as_slice(),
+                    ],
+                )
+                .await
+                .unwrap();
+
+            let task = tokio::spawn({
+                let pool = pool.clone();
+                let keys = std::sync::Arc::clone(&keys);
+                async move {
+                    crate::swap::swap(
+                        &pool,
+                        &keys,
+                        swap_batch(vec![proof]),
+                        swap_batch(vec![output]),
+                    )
+                    .await
+                }
+            });
+
+            wait_until_peer_blocked_on_lock(&setup.client).await;
+            setup.client.batch_execute("COMMIT").await.unwrap();
+
+            assert_eq!(task.await.unwrap().unwrap(), expected);
+        }
+
+        let proof = mint_proof_directly(&keys, &initial, 8, "race-output-proof", 152);
+        let (output, _) = make_output(initial.keyset_id().get(), 8, "race-dup-output", 153);
+        let secret_key = keys.active_keyset_for(&initial).unwrap();
+        let signed =
+            cashu::sign_with_dleq(secret_key.secret_key(denom(8)), &output.blinded_message)
+                .unwrap();
+
+        setup.client.batch_execute("BEGIN").await.unwrap();
+        setup
+            .client
+            .execute(
+                "INSERT INTO blind_signatures (
+                   blinded_message, keyset_id, amount, blinded_signature,
+                   dleq_challenge, dleq_response, created_at
+                 ) VALUES ($1::bytea, $2, 8, $3::bytea, $4::bytea, $5::bytea, now())",
+                &[
+                    &output.blinded_message.to_compressed_bytes().as_slice(),
+                    &*initial.id(),
+                    &signed.blinded_signature.to_compressed_bytes().as_slice(),
+                    &signed.dleq.e.to_bytes().as_slice(),
+                    &signed.dleq.s.to_bytes().as_slice(),
+                ],
+            )
+            .await
+            .unwrap();
+
+        let task = tokio::spawn({
+            let pool = pool.clone();
+            let keys = std::sync::Arc::clone(&keys);
+            async move {
+                crate::swap::swap(&pool, &keys, swap_batch(vec![proof]), swap_batch(vec![output]))
+                    .await
+            }
+        });
+
+        wait_until_peer_blocked_on_lock(&setup.client).await;
+        setup.client.batch_execute("COMMIT").await.unwrap();
+
+        assert_eq!(task.await.unwrap().unwrap(), crate::swap::SwapOutcome::AlreadySigned);
     }
 
     #[tokio::test]
@@ -1197,9 +1356,10 @@ mod tests {
     async fn concurrent_double_spend_behind_barrier_succeeds_exactly_once() {
         const RACERS: usize = 8;
         let setup = crate::admin_sessions::tests::setup().await;
+        let pool = multi_connection_pool(&setup);
         let keys = mint_keys();
         let crate::keysets::BootOutcome::CreatedInitial(initial) =
-            crate::keysets::boot(&setup.database, &keys).await.unwrap()
+            crate::keysets::boot(&pool, &keys).await.unwrap()
         else {
             panic!("expected CreatedInitial");
         };
@@ -1208,7 +1368,7 @@ mod tests {
         let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(RACERS));
         let mut tasks = tokio::task::JoinSet::new();
         for racer in 0..RACERS {
-            let database = setup.database.clone();
+            let database = pool.clone();
             let keys = std::sync::Arc::clone(&keys);
             let proof = shared_proof.clone();
             let (output, _) = make_output(
@@ -1253,9 +1413,10 @@ mod tests {
     async fn concurrent_duplicate_output_behind_barrier_succeeds_exactly_once() {
         const RACERS: usize = 4;
         let setup = crate::admin_sessions::tests::setup().await;
+        let pool = multi_connection_pool(&setup);
         let keys = mint_keys();
         let crate::keysets::BootOutcome::CreatedInitial(initial) =
-            crate::keysets::boot(&setup.database, &keys).await.unwrap()
+            crate::keysets::boot(&pool, &keys).await.unwrap()
         else {
             panic!("expected CreatedInitial");
         };
@@ -1267,7 +1428,7 @@ mod tests {
         for racer in 0..RACERS {
             let secret = format!("distinct-proof-dup-out-{racer}");
             raced_hashed_secrets.push(cashu::hash_to_curve(secret.as_bytes()).unwrap());
-            let database = setup.database.clone();
+            let database = pool.clone();
             let keys = std::sync::Arc::clone(&keys);
             let proof =
                 mint_proof_directly(&keys, &initial, 8, &secret, u8::try_from(70 + racer).unwrap());
@@ -1310,9 +1471,10 @@ mod tests {
     #[tokio::test]
     async fn reversed_order_overlapping_swaps_never_deadlock() {
         let setup = crate::admin_sessions::tests::setup().await;
+        let pool = multi_connection_pool(&setup);
         let keys = mint_keys();
         let crate::keysets::BootOutcome::CreatedInitial(initial) =
-            crate::keysets::boot(&setup.database, &keys).await.unwrap()
+            crate::keysets::boot(&pool, &keys).await.unwrap()
         else {
             panic!("expected CreatedInitial");
         };
@@ -1325,7 +1487,7 @@ mod tests {
         let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(2));
         let (left, right) = tokio::join!(
             {
-                let database = setup.database.clone();
+                let database = pool.clone();
                 let keys = std::sync::Arc::clone(&keys);
                 let barrier = std::sync::Arc::clone(&barrier);
                 let inputs = swap_batch(vec![first_proof.clone(), second_proof.clone()]);
@@ -1336,7 +1498,7 @@ mod tests {
                 }
             },
             {
-                let database = setup.database.clone();
+                let database = pool.clone();
                 let keys = std::sync::Arc::clone(&keys);
                 let barrier = std::sync::Arc::clone(&barrier);
                 let inputs = swap_batch(vec![second_proof, first_proof]);
@@ -1363,9 +1525,10 @@ mod tests {
     async fn parallel_independent_swaps_on_small_table_behind_barrier_all_succeed() {
         const WORKERS: usize = 8;
         let setup = crate::admin_sessions::tests::setup().await;
+        let pool = multi_connection_pool(&setup);
         let keys = mint_keys();
         let crate::keysets::BootOutcome::CreatedInitial(initial) =
-            crate::keysets::boot(&setup.database, &keys).await.unwrap()
+            crate::keysets::boot(&pool, &keys).await.unwrap()
         else {
             panic!("expected CreatedInitial");
         };
@@ -1373,7 +1536,7 @@ mod tests {
         let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(WORKERS));
         let mut tasks = tokio::task::JoinSet::new();
         for worker in 0..WORKERS {
-            let database = setup.database.clone();
+            let database = pool.clone();
             let keys = std::sync::Arc::clone(&keys);
             let proof = mint_proof_directly(
                 &keys,
