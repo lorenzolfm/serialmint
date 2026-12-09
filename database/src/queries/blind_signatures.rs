@@ -166,6 +166,8 @@ pub async fn insert_batch(
     signatures: &crate::queries::NonEmptyBatch<NewBlindSignature, BATCH_MAX_USIZE>,
 ) -> Result<(), crate::Error> {
     let expected = signatures.len();
+    assert!(expected >= 1);
+    assert!(expected <= BATCH_MAX_USIZE);
     let now = connection.now();
     let rows: Vec<_> = signatures
         .iter()
@@ -185,6 +187,7 @@ pub async fn insert_batch(
             )
         })
         .collect();
+    assert_eq!(rows.len(), expected);
     diesel::insert_into(crate::schema::blind_signatures::table)
         .values(rows)
         .execute_exact(connection, expected)

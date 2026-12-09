@@ -1,6 +1,6 @@
-const SWAP_BODY_MAX: usize = 512 * 1024;
+const SWAP_BODY_MAX: std::num::NonZeroUsize = std::num::NonZeroUsize::new(512 * 1024).unwrap();
 
-const _: () = assert!(SWAP_BODY_MAX > crate::rest::BODY_MAX);
+const _: () = assert!(SWAP_BODY_MAX.get() > crate::rest::BODY_MAX.get());
 
 pub(crate) fn routes() -> crate::rest::budgeted::BudgetedRouter<crate::state::AppState> {
     let swap_route = crate::rest::budgeted::BudgetedRouter::with_body_limit(

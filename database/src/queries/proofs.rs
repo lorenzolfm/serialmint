@@ -244,6 +244,12 @@ struct Row {
 impl Row {
     fn into_stored(self) -> StoredProof {
         let Self { hashed_secret, keyset_id, amount, witness, seen_at, spent_at } = self;
+        let hashed_secret = hashed_secret.get();
+        assert_eq!(
+            hashed_secret.to_compressed_bytes()[0],
+            0x02,
+            "SQL enforces proofs_hashed_secret_even_y"
+        );
         let state = match spent_at {
             Some(at) => {
                 assert!(at >= seen_at, "SQL enforces spent_at >= seen_at");
@@ -251,13 +257,7 @@ impl Row {
             },
             None => ProofState::Pending,
         };
-        StoredProof {
-            hashed_secret: hashed_secret.get(),
-            keyset_row_id: keyset_id,
-            amount,
-            seen_at,
-            state,
-        }
+        StoredProof { hashed_secret, keyset_row_id: keyset_id, amount, seen_at, state }
     }
 }
 
@@ -338,6 +338,12 @@ impl AuditRow {
             seen_at,
             spent_at,
         } = self;
+        let hashed_secret = hashed_secret.get();
+        assert_eq!(
+            hashed_secret.to_compressed_bytes()[0],
+            0x02,
+            "SQL enforces proofs_hashed_secret_even_y"
+        );
         let state = match spent_at {
             Some(at) => {
                 assert!(at >= seen_at, "SQL enforces spent_at >= seen_at");
@@ -346,7 +352,7 @@ impl AuditRow {
             None => ProofState::Pending,
         };
         AuditProof {
-            hashed_secret: hashed_secret.get(),
+            hashed_secret,
             keyset_row_id: keyset_id,
             amount,
             secret,
@@ -413,14 +419,17 @@ pub async fn insert_spent(
     proofs: &crate::queries::NonEmptyBatch<NewSpentProof, BATCH_MAX_USIZE>,
 ) -> Result<(), crate::Error> {
     let expected = proofs.len();
+    assert!(expected >= 1);
+    assert!(expected <= BATCH_MAX_USIZE);
     let now = connection.now();
     let rows: Vec<_> = proofs
         .iter()
         .map(|proof| {
+            let hashed_secret = proof.secret.hashed_secret();
+            assert_eq!(hashed_secret.to_compressed_bytes()[0], 0x02);
             (
-                crate::schema::proofs::hashed_secret.eq(
-                    crate::queries::cashu_types::StoredPoint::new(proof.secret.hashed_secret()),
-                ),
+                crate::schema::proofs::hashed_secret
+                    .eq(crate::queries::cashu_types::StoredPoint::new(hashed_secret)),
                 crate::schema::proofs::keyset_id.eq(proof.keyset_row_id),
                 crate::schema::proofs::amount.eq(proof.amount),
                 crate::schema::proofs::secret.eq(proof.secret.secret()),
@@ -432,6 +441,7 @@ pub async fn insert_spent(
             )
         })
         .collect();
+    assert_eq!(rows.len(), expected);
     diesel::insert_into(crate::schema::proofs::table)
         .values(rows)
         .execute_exact(connection, expected)

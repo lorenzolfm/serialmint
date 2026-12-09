@@ -84,15 +84,22 @@ impl std::error::Error for SwapError {}
 
 struct StagedInput {
     amount: database::queries::Denomination,
-    keyset_id: cashu::KeysetId,
+    keyset_id: database::queries::keysets::KeysetIdV2,
     secret: database::queries::proofs::HashedProofSecret,
     signature: cashu::Point,
     witness: Option<database::queries::proofs::ProofWitness>,
 }
 
+#[derive(Clone, Copy)]
+struct StagedOutput {
+    amount: database::queries::Denomination,
+    keyset_id: database::queries::keysets::KeysetIdV2,
+    blinded_message: cashu::Point,
+}
+
 struct StagedSwap {
     inputs: SwapBatch<StagedInput>,
-    outputs: SwapBatch<BlindedMessageInput>,
+    outputs: SwapBatch<StagedOutput>,
     hashed_secrets: QueryBatch<cashu::Point>,
     blinded_messages: QueryBatch<cashu::Point>,
     input_sum: u64,
@@ -106,17 +113,29 @@ enum StageOutcome {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PreflightConflict {
-    None,
     AlreadySpent,
     Pending,
     AlreadySigned,
 }
 
+impl PreflightConflict {
+    const fn outcome(self) -> SwapOutcome {
+        match self {
+            Self::AlreadySpent => SwapOutcome::AlreadySpent,
+            Self::Pending => SwapOutcome::Pending,
+            Self::AlreadySigned => SwapOutcome::AlreadySigned,
+        }
+    }
+}
+
+enum PreflightPlan {
+    Sign { output_keysets: SwapBatch<database::queries::keysets::ActiveKeyset>, fee: u64 },
+    Refuse(PreflightConflict),
+}
+
 struct PreflightSwap {
-    input_keysets: Vec<database::queries::keysets::Keyset>,
-    output_keysets: Vec<database::queries::keysets::ActiveKeyset>,
-    fee: u64,
-    conflict: PreflightConflict,
+    input_keysets: SwapBatch<database::queries::keysets::Keyset>,
+    plan: PreflightPlan,
 }
 
 enum PreflightOutcome {
@@ -147,7 +166,7 @@ fn stage_swap(
     inputs: SwapBatch<ProofInput>,
     outputs: SwapBatch<BlindedMessageInput>,
 ) -> Result<StageOutcome, cashu::HashToCurveError> {
-    let mut staged_inputs = Vec::with_capacity(inputs.len());
+    let mut hashed_inputs = Vec::with_capacity(inputs.len());
     let mut hashed_secrets = Vec::with_capacity(inputs.len());
     let mut seen_inputs = std::collections::HashSet::with_capacity(inputs.len());
     let mut input_sum: u64 = 0;
@@ -161,16 +180,10 @@ fn stage_swap(
             return Ok(StageOutcome::Refused(SwapOutcome::DuplicateInputs));
         }
         hashed_secrets.push(hashed_secret);
-        staged_inputs.push(StagedInput {
-            amount: input.amount,
-            keyset_id: input.keyset_id,
-            secret: hashed,
-            signature: input.signature,
-            witness: input.witness,
-        });
+        hashed_inputs.push((input.amount, input.keyset_id, hashed, input.signature, input.witness));
     }
 
-    let mut staged_outputs = Vec::with_capacity(outputs.len());
+    let mut raw_outputs = Vec::with_capacity(outputs.len());
     let mut blinded_messages = Vec::with_capacity(outputs.len());
     let mut seen_outputs = std::collections::HashSet::with_capacity(outputs.len());
     let mut output_sum: u64 = 0;
@@ -182,7 +195,28 @@ fn stage_swap(
             return Ok(StageOutcome::Refused(SwapOutcome::DuplicateOutputs));
         }
         blinded_messages.push(output.blinded_message);
-        staged_outputs.push(output);
+        raw_outputs.push(output);
+    }
+
+    let mut staged_inputs = Vec::with_capacity(hashed_inputs.len());
+    for (amount, keyset_id, secret, signature, witness) in hashed_inputs {
+        let Ok(keyset_id) = database::queries::keysets::KeysetIdV2::try_from(keyset_id) else {
+            return Ok(StageOutcome::Refused(SwapOutcome::UnknownKeyset));
+        };
+        staged_inputs.push(StagedInput { amount, keyset_id, secret, signature, witness });
+    }
+
+    let mut staged_outputs = Vec::with_capacity(raw_outputs.len());
+    for output in raw_outputs {
+        let Ok(keyset_id) = database::queries::keysets::KeysetIdV2::try_from(output.keyset_id)
+        else {
+            return Ok(StageOutcome::Refused(SwapOutcome::UnknownKeyset));
+        };
+        staged_outputs.push(StagedOutput {
+            amount: output.amount,
+            keyset_id,
+            blinded_message: output.blinded_message,
+        });
     }
 
     assert_eq!(staged_inputs.len(), seen_inputs.len());
@@ -214,8 +248,10 @@ async fn swap_preflight(
     staged: &StagedSwap,
 ) -> Result<PreflightOutcome, database::Error> {
     let keysets_list = database::queries::keysets::list(connection).await?;
-    let keysets: std::collections::HashMap<cashu::KeysetId, database::queries::keysets::Keyset> =
-        keysets_list.into_iter().map(|keyset| (keyset.keyset_id().get(), keyset)).collect();
+    let keysets: std::collections::HashMap<
+        database::queries::keysets::KeysetIdV2,
+        database::queries::keysets::Keyset,
+    > = keysets_list.into_iter().map(|keyset| (keyset.keyset_id(), keyset)).collect();
 
     let mut input_fees = Vec::with_capacity(staged.inputs.len());
     let mut input_keysets: Vec<database::queries::keysets::Keyset> =
@@ -250,8 +286,15 @@ async fn swap_preflight(
         output_keysets.push(active);
     }
 
-    let input_unit = input_keysets[0].unit();
-    let output_unit = output_keysets[0].unit();
+    let input_keysets = SwapBatch::try_from_vec(input_keysets)
+        .unwrap_or_else(|_| unreachable!("input_keysets came from SwapBatch"));
+    let output_keysets = SwapBatch::try_from_vec(output_keysets)
+        .unwrap_or_else(|_| unreachable!("output_keysets came from SwapBatch"));
+    assert_eq!(input_keysets.len(), staged.inputs.len());
+    assert_eq!(output_keysets.len(), staged.outputs.len());
+
+    let input_unit = input_keysets.first().unit();
+    let output_unit = output_keysets.first().unit();
     if input_unit != output_unit {
         return Ok(PreflightOutcome::Refused(SwapOutcome::UnitMismatch));
     }
@@ -262,19 +305,16 @@ async fn swap_preflight(
         return Ok(PreflightOutcome::Refused(SwapOutcome::Unbalanced));
     }
 
-    assert_eq!(input_keysets.len(), staged.inputs.len());
-    assert_eq!(output_keysets.len(), staged.outputs.len());
-
     let existing_proofs =
         database::queries::proofs::find_by_hashed_secrets(connection, &staged.hashed_secrets)
             .await?;
-    let conflict = if existing_proofs
+    let plan = if existing_proofs
         .iter()
         .any(|proof| matches!(proof.state(), database::queries::proofs::ProofState::Spent { .. }))
     {
-        PreflightConflict::AlreadySpent
+        PreflightPlan::Refuse(PreflightConflict::AlreadySpent)
     } else if !existing_proofs.is_empty() {
-        PreflightConflict::Pending
+        PreflightPlan::Refuse(PreflightConflict::Pending)
     } else {
         let existing_signatures = database::queries::blind_signatures::find_by_blinded_messages(
             connection,
@@ -282,13 +322,13 @@ async fn swap_preflight(
         )
         .await?;
         if existing_signatures.is_empty() {
-            PreflightConflict::None
+            PreflightPlan::Sign { output_keysets, fee }
         } else {
-            PreflightConflict::AlreadySigned
+            PreflightPlan::Refuse(PreflightConflict::AlreadySigned)
         }
     };
 
-    Ok(PreflightOutcome::Ready(PreflightSwap { input_keysets, output_keysets, fee, conflict }))
+    Ok(PreflightOutcome::Ready(PreflightSwap { input_keysets, plan }))
 }
 
 fn verify_and_sign(
@@ -297,7 +337,6 @@ fn verify_and_sign(
     preflight: &PreflightSwap,
 ) -> Result<VerifyAndSignOutcome, SwapError> {
     assert_eq!(preflight.input_keysets.len(), staged.inputs.len());
-    assert_eq!(preflight.output_keysets.len(), staged.outputs.len());
 
     let mut derived_cache: std::collections::HashMap<
         database::queries::keysets::KeysetIdV2,
@@ -312,7 +351,6 @@ fn verify_and_sign(
         }
     }
 
-    let mut new_proofs = Vec::with_capacity(staged.inputs.len());
     for (staged_input, keyset) in staged.inputs.iter().zip(&preflight.input_keysets) {
         let derived = &derived_cache[&keyset.keyset_id()];
         let secret_key = derived.secret_key(staged_input.amount);
@@ -328,31 +366,32 @@ fn verify_and_sign(
         {
             return Ok(VerifyAndSignOutcome::Refused(SwapOutcome::ProofVerificationFailed));
         }
-        new_proofs.push(database::queries::proofs::NewSpentProof {
+    }
+
+    let (output_keysets, fee) = match &preflight.plan {
+        PreflightPlan::Refuse(conflict) => {
+            return Ok(VerifyAndSignOutcome::Refused(conflict.outcome()));
+        },
+        PreflightPlan::Sign { output_keysets, fee } => (output_keysets, *fee),
+    };
+    assert_eq!(output_keysets.len(), staged.outputs.len());
+
+    let new_proofs: Vec<database::queries::proofs::NewSpentProof> = staged
+        .inputs
+        .iter()
+        .zip(&preflight.input_keysets)
+        .map(|(staged_input, keyset)| database::queries::proofs::NewSpentProof {
             secret: staged_input.secret.clone(),
             keyset_row_id: keyset.id(),
             amount: staged_input.amount,
             signature: staged_input.signature,
             witness: staged_input.witness.clone(),
-        });
-    }
+        })
+        .collect();
 
-    match preflight.conflict {
-        PreflightConflict::AlreadySpent => {
-            return Ok(VerifyAndSignOutcome::Refused(SwapOutcome::AlreadySpent));
-        },
-        PreflightConflict::Pending => {
-            return Ok(VerifyAndSignOutcome::Refused(SwapOutcome::Pending));
-        },
-        PreflightConflict::AlreadySigned => {
-            return Ok(VerifyAndSignOutcome::Refused(SwapOutcome::AlreadySigned));
-        },
-        PreflightConflict::None => {},
-    }
-
-    let mut output_keyset_ids = Vec::with_capacity(preflight.output_keysets.len());
+    let mut output_keyset_ids = Vec::with_capacity(output_keysets.len());
     let mut seen_output_keyset_ids = std::collections::HashSet::new();
-    for active in &preflight.output_keysets {
+    for active in output_keysets {
         if seen_output_keyset_ids.insert(active.keyset_id()) {
             output_keyset_ids.push(active.keyset_id());
         }
@@ -366,7 +405,7 @@ fn verify_and_sign(
 
     let mut new_signatures = Vec::with_capacity(staged.outputs.len());
     let mut issued = Vec::with_capacity(staged.outputs.len());
-    for (staged_output, active) in staged.outputs.iter().zip(&preflight.output_keysets) {
+    for (staged_output, active) in staged.outputs.iter().zip(output_keysets) {
         let derived = &derived_cache[&active.keyset_id()];
         let secret_key = derived.secret_key(staged_output.amount);
         let signed = cashu::sign_with_dleq(secret_key, &staged_output.blinded_message)
@@ -415,7 +454,7 @@ fn verify_and_sign(
         .unwrap_or_else(|| unreachable!("ARRAY_LENGTH_MAX * DENOMINATION_MAX fits in u64"));
     assert_eq!(proofs_sum, staged.input_sum);
     assert_eq!(signatures_sum, staged.output_sum);
-    assert_eq!(proofs_sum.checked_sub(preflight.fee), Some(signatures_sum));
+    assert_eq!(proofs_sum.checked_sub(fee), Some(signatures_sum));
 
     Ok(VerifyAndSignOutcome::Signed(SignedSwap {
         new_proofs,
@@ -1441,11 +1480,14 @@ mod tests {
 
         let cold_keys = mint_keys();
         assert!(cold_keys.cached_keyset(initial.keyset_id().get()).is_none());
-        let outcome = crate::swap::swap(
-            &setup.database,
-            &cold_keys,
-            swap_batch(vec![fake_input]),
-            swap_batch(vec![active_out]),
+        let outcome = database::within(
+            database::Budget::of(0),
+            crate::swap::swap(
+                &setup.database,
+                &cold_keys,
+                swap_batch(vec![fake_input]),
+                swap_batch(vec![active_out]),
+            ),
         )
         .await
         .unwrap();

@@ -451,4 +451,24 @@ async fn swap_accepts_large_witness_payloads_past_default_body_limit_and_refuses
         .unwrap();
     let response = served.rest(request).await;
     assert_eq!(response.status(), axum::http::StatusCode::PAYLOAD_TOO_LARGE);
+
+    let past_default = vec![b' '; DEFAULT_BODY_MAX + 1];
+    for path in ["/v1/checkstate", "/v1/restore"] {
+        let request = axum::http::Request::post(path)
+            .header(axum::http::header::CONTENT_TYPE, "application/json")
+            .body(axum::body::Body::from(past_default.clone()))
+            .unwrap();
+        let response = served.rest(request).await;
+        assert_eq!(response.status(), axum::http::StatusCode::PAYLOAD_TOO_LARGE, "{path}");
+    }
+
+    let wrong_method =
+        axum::http::Request::get("/v1/swap").body(axum::body::Body::empty()).unwrap();
+    let response = served.rest(wrong_method).await;
+    assert_eq!(response.status(), axum::http::StatusCode::METHOD_NOT_ALLOWED);
+
+    let wrong_method_oversized =
+        axum::http::Request::get("/v1/swap").body(axum::body::Body::from(past_default)).unwrap();
+    let response = served.rest(wrong_method_oversized).await;
+    assert_eq!(response.status(), axum::http::StatusCode::PAYLOAD_TOO_LARGE);
 }

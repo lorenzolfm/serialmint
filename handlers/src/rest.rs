@@ -6,7 +6,7 @@ mod keysets;
 mod samples;
 mod swap;
 
-pub(crate) const BODY_MAX: usize = 64 * 1024;
+pub(crate) const BODY_MAX: std::num::NonZeroUsize = std::num::NonZeroUsize::new(64 * 1024).unwrap();
 
 pub trait InService: Send + Sync + 'static {
     type Guard: Send;
@@ -20,7 +20,7 @@ struct Tracked<C>(C);
 pub mod budgeted {
     struct Group<S> {
         budget: database::Budget,
-        body_max: usize,
+        body_max: std::num::NonZeroUsize,
         routes: axum::Router<S>,
     }
 
@@ -34,10 +34,9 @@ pub mod budgeted {
 
         pub(crate) fn with_body_limit(
             budget: database::Budget,
-            body_max: usize,
+            body_max: std::num::NonZeroUsize,
             routes: axum::Router<S>,
         ) -> Self {
-            assert!(body_max > 0);
             Self(vec![Group { budget, body_max, routes }])
         }
 
@@ -55,8 +54,8 @@ pub mod budgeted {
                 let budgeted = group
                     .routes
                     .layer(axum::middleware::from_fn_with_state(group.budget, within_budget));
-                let bounded =
-                    wrap(budgeted).layer(axum::extract::DefaultBodyLimit::max(group.body_max));
+                let bounded = wrap(budgeted)
+                    .layer(axum::extract::DefaultBodyLimit::max(group.body_max.get()));
                 merged = merged.merge(bounded);
             }
             merged
@@ -152,10 +151,12 @@ fn with_read_body<S: Clone + Send + Sync + 'static>(
         .fallback(
             fallback_no_route
                 .layer(body.clone())
-                .layer(axum::extract::DefaultBodyLimit::max(BODY_MAX)),
+                .layer(axum::extract::DefaultBodyLimit::max(BODY_MAX.get())),
         )
         .method_not_allowed_fallback(
-            fallback_no_method.layer(body).layer(axum::extract::DefaultBodyLimit::max(BODY_MAX)),
+            fallback_no_method
+                .layer(body)
+                .layer(axum::extract::DefaultBodyLimit::max(BODY_MAX.get())),
         )
 }
 
@@ -168,10 +169,12 @@ fn with_in_service<S: Clone + Send + Sync + 'static, C: InService + Clone>(
         .fallback(
             fallback_no_route
                 .layer(body.clone())
-                .layer(axum::extract::DefaultBodyLimit::max(BODY_MAX)),
+                .layer(axum::extract::DefaultBodyLimit::max(BODY_MAX.get())),
         )
         .method_not_allowed_fallback(
-            fallback_no_method.layer(body).layer(axum::extract::DefaultBodyLimit::max(BODY_MAX)),
+            fallback_no_method
+                .layer(body)
+                .layer(axum::extract::DefaultBodyLimit::max(BODY_MAX.get())),
         )
 }
 
