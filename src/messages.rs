@@ -24,8 +24,7 @@ impl crate::outbox::Outside for features::mint::InvoiceRequested {
         id: crate::outbox::MessageId,
         requested: Self,
     ) -> Result<(), crate::outbox::Error> {
-        let quote_digest =
-            database::queries::mint_quotes::QuoteDigest::from_hex(&requested.quote_digest_hex)?;
+        let quote_digest = requested.quote_digest;
         let pool = context.database.pool();
         let (amount_satoshis, memo, expiry_seconds) =
             match features::mint::pending_invoice(&pool, quote_digest).await? {

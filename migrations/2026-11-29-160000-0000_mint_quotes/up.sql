@@ -59,7 +59,7 @@ CREATE INDEX mint_quotes_unpaid_expires_at
 
 CREATE TABLE lightning_cursor (
   id tautology PRIMARY KEY,
-  settle_index non_negative_bigint NOT NULL,
+  settle_index positive_bigint NOT NULL,
   moved_at TIMESTAMPTZ NOT NULL,
   CONSTRAINT lightning_cursor_moved_at_finite CHECK (isfinite(moved_at))
 );

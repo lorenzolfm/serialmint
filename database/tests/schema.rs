@@ -2203,7 +2203,7 @@ async fn mint_quotes_and_lightning_cursor_refuse_every_illegal_state() {
                NULL
              );
              INSERT INTO lightning_cursor (id, settle_index, moved_at)
-             VALUES (TRUE, 0, '2026-11-29 12:00:00+00');",
+             VALUES (TRUE, 1, '2026-11-29 12:00:00+00');",
         )
         .await
         .unwrap();
@@ -2318,6 +2318,12 @@ async fn mint_quotes_and_lightning_cursor_refuse_every_illegal_state() {
             "UPDATE mint_quotes SET expires_at = 'infinity'",
             tokio_postgres::error::SqlState::CHECK_VIOLATION,
             Some("mint_quotes_timestamps_finite"),
+        ),
+        (
+            "lightning_cursor with zero settle_index",
+            "UPDATE lightning_cursor SET settle_index = 0",
+            tokio_postgres::error::SqlState::CHECK_VIOLATION,
+            Some("positive_bigint_positive"),
         ),
         (
             "lightning_cursor with infinite moved_at",

@@ -5,13 +5,13 @@ use diesel::query_dsl::QueryDsl as _;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LightningCursor {
-    settle_index: u64,
+    settle_index: std::num::NonZeroU64,
     moved_at: time::OffsetDateTime,
 }
 
 impl LightningCursor {
     #[must_use]
-    pub const fn settle_index(&self) -> u64 {
+    pub const fn settle_index(&self) -> std::num::NonZeroU64 {
         self.settle_index
     }
 
@@ -24,14 +24,16 @@ impl LightningCursor {
 #[derive(Clone, Copy, diesel::deserialize::Queryable, diesel::expression::Selectable)]
 #[diesel(table_name = crate::schema::lightning_cursor, check_for_backend(diesel::pg::Pg))]
 struct Row {
-    settle_index: crate::types::NonNegativeBigint,
+    settle_index: crate::types::PositiveBigint,
     moved_at: time::OffsetDateTime,
 }
 
 impl Row {
     fn into_cursor(self) -> LightningCursor {
-        let settle_index = u64::try_from(*self.settle_index)
-            .unwrap_or_else(|_| unreachable!("non_negative_bigint fits in u64"));
+        let raw = u64::try_from(*self.settle_index)
+            .unwrap_or_else(|_| unreachable!("positive_bigint fits in u64"));
+        let settle_index = std::num::NonZeroU64::new(raw)
+            .unwrap_or_else(|| unreachable!("positive_bigint is positive"));
         LightningCursor { settle_index, moved_at: self.moved_at }
     }
 }
@@ -49,7 +51,7 @@ pub async fn read(
 
 pub async fn advance(
     connection: &mut crate::WriteConnection<'_>,
-    settle_index: crate::types::NonNegativeBigint,
+    settle_index: crate::types::PositiveBigint,
 ) -> Result<LightningCursor, crate::Error> {
     let now = connection.now();
     let inserted: Option<Row> = diesel::insert_into(crate::schema::lightning_cursor::table)
@@ -63,6 +65,7 @@ pub async fn advance(
         .get_at_most_one(connection)
         .await?;
     if let Some(row) = inserted {
+        assert_eq!(*row.settle_index, *settle_index);
         return Ok(row.into_cursor());
     }
     let existing = crate::schema::lightning_cursor::table
@@ -84,5 +87,7 @@ pub async fn advance(
         .returning(Row::as_select())
         .get_one(connection)
         .await?;
+    assert!(*row.settle_index >= *settle_index);
+    assert!(*row.settle_index > *existing.settle_index);
     Ok(row.into_cursor())
 }

@@ -63,7 +63,9 @@ impl Settings {
             indexes: blind_index::Indexes::new(sources.key("BLIND_INDEX_KEY")?.expose()),
             mint_keys: features::keysets::MintKeys::new(sources.key("MINT_SEED")?.into_exposed())
                 .map_err(|error| format!("MINT_SEED: {error}"))?,
-            lnd_endpoint: sources.parse("LND_ENDPOINT")?,
+            lnd_endpoint: sources
+                .secret::<cashu_mint::lightning::LndEndpoint>("LND_ENDPOINT")?
+                .into_exposed(),
             lnd_tls_certificate: sources.parse("LND_TLS_CERT")?,
             lnd_macaroon: sources.key("LND_MACAROON")?,
             drain_window: sources.parse("DRAIN_SECONDS")?,
@@ -151,7 +153,6 @@ impl Public for telemetry::LogsExporter {}
 impl Public for crate::shutdown::DrainWindow {}
 impl Public for crate::migrate::MigrateWait {}
 impl Public for handlers::grpc::admin::floor::ErrorFloor {}
-impl Public for cashu_mint::lightning::LndEndpoint {}
 impl Public for cashu_mint::lightning::LndTlsCertificate {}
 
 pub(crate) struct Secret<T>(T);
@@ -912,5 +913,18 @@ D=postgres://host/db?options=-c%20x=y
             crate::environment::Sources { files: files("READ=1"), process: process(&[]) };
         secret(&mut sources, "READ").unwrap();
         sources.finish().unwrap();
+    }
+
+    #[test]
+    fn a_bad_lnd_endpoint_never_echoes_embedded_credentials() {
+        let pairs = [("LND_ENDPOINT", "https://user:supersecret@127.0.0.1:10009")];
+        let mut sources = crate::environment::Sources {
+            files: std::collections::BTreeMap::new(),
+            process: process(&pairs),
+        };
+        let error =
+            sources.secret::<cashu_mint::lightning::LndEndpoint>("LND_ENDPOINT").unwrap_err();
+        assert_eq!(error, "LND_ENDPOINT: must not contain embedded credentials");
+        assert!(!error.contains("supersecret"), "{error}");
     }
 }

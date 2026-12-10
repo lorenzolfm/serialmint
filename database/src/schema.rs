@@ -517,11 +517,11 @@ diesel::table! {
 diesel::table! {
     use diesel::sql_types::*;
     use super::sql_types::Tautology;
-    use super::sql_types::NonNegativeBigint;
+    use super::sql_types::PositiveBigint;
 
     lightning_cursor (id) {
         id -> Tautology,
-        settle_index -> NonNegativeBigint,
+        settle_index -> PositiveBigint,
         moved_at -> Timestamptz,
     }
 }

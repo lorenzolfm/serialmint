@@ -62,12 +62,11 @@ pub enum MintQuoteState {
 impl MintQuoteState {
     #[must_use]
     pub const fn from_quote(quote: &database::queries::mint_quotes::MintQuote) -> Self {
-        if quote.issued_at().is_some() {
-            Self::Issued
-        } else if quote.paid_at().is_some() {
-            Self::Paid
-        } else {
-            Self::Unpaid
+        match quote {
+            database::queries::mint_quotes::MintQuote::AwaitingInvoice(_)
+            | database::queries::mint_quotes::MintQuote::Unpaid(_) => Self::Unpaid,
+            database::queries::mint_quotes::MintQuote::Paid(_) => Self::Paid,
+            database::queries::mint_quotes::MintQuote::Issued(_) => Self::Issued,
         }
     }
 
@@ -117,7 +116,7 @@ impl crate::watch::Watch for MintQuoteWatch {
     }
 
     fn is_last(quote: &Self::Value) -> bool {
-        quote.issued_at().is_some()
+        matches!(quote, database::queries::mint_quotes::MintQuote::Issued(_))
     }
 }
 
@@ -129,9 +128,27 @@ pub async fn watch(
     hub.open(database, quote_digest).await
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+mod quote_digest_hex {
+    pub(super) fn serialize<S: serde::Serializer>(
+        digest: &database::queries::mint_quotes::QuoteDigest,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&digest.to_hex())
+    }
+
+    pub(super) fn deserialize<'de, D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<database::queries::mint_quotes::QuoteDigest, D::Error> {
+        let text: String = serde::Deserialize::deserialize(deserializer)?;
+        database::queries::mint_quotes::QuoteDigest::from_hex(&text)
+            .map_err(serde::de::Error::custom)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct InvoiceRequested {
-    pub quote_digest_hex: String,
+    #[serde(with = "quote_digest_hex")]
+    pub quote_digest: database::queries::mint_quotes::QuoteDigest,
 }
 
 impl crate::outbox::Message for InvoiceRequested {
@@ -143,7 +160,7 @@ impl crate::outbox::Message for InvoiceRequested {
 #[derive(Debug, Clone, PartialEq)]
 #[must_use]
 pub enum QuoteOutcome {
-    Quoted { quote_id: QuoteId, quote: Box<database::queries::mint_quotes::MintQuote> },
+    Quoted { quote_id: QuoteId, quote: Box<database::queries::mint_quotes::AwaitingInvoiceQuote> },
     AmountOutOfRange,
 }
 
@@ -174,10 +191,12 @@ pub async fn quote(
                 QUOTE_LIFE,
             )
             .await?;
-            let outgoing = crate::outbox::Outgoing::new(&InvoiceRequested {
-                quote_digest_hex: digest.to_hex(),
-            })
-            .unwrap_or_else(|error| unreachable!("InvoiceRequested is small valid JSON: {error}"));
+            assert_eq!(stored.amount().get(), amount);
+            assert_eq!(stored.unit(), unit);
+            let outgoing = crate::outbox::Outgoing::new(&InvoiceRequested { quote_digest: digest })
+                .unwrap_or_else(|error| {
+                    unreachable!("InvoiceRequested is small valid JSON: {error}")
+                });
             crate::outbox::send(connection, &outgoing).await?;
             Ok((quote_id, stored))
         })
@@ -212,7 +231,11 @@ pub async fn find_quote(
 #[derive(Debug, Clone, PartialEq)]
 #[must_use]
 pub enum PendingInvoiceOutcome {
-    Pending { amount: u64, description: Option<String>, remaining_expiry_seconds: u64 },
+    Pending {
+        amount: std::num::NonZeroU64,
+        description: Option<String>,
+        remaining_expiry_seconds: std::num::NonZeroU64,
+    },
     AlreadyHasInvoice,
     Expired,
     NotFound,
@@ -229,19 +252,20 @@ pub async fn pending_invoice(
             else {
                 return Ok(PendingInvoiceOutcome::NotFound);
             };
-            if quote.request().is_some() {
+            let database::queries::mint_quotes::MintQuote::AwaitingInvoice(awaiting) = quote else {
                 return Ok(PendingInvoiceOutcome::AlreadyHasInvoice);
-            }
-            let remaining_seconds = (quote.expires_at() - connection.now().get()).whole_seconds();
-            let Ok(remaining_expiry_seconds) = u64::try_from(remaining_seconds) else {
+            };
+            let remaining_seconds =
+                (awaiting.expires_at() - connection.now().get()).whole_seconds();
+            let Ok(remaining_u64) = u64::try_from(remaining_seconds) else {
                 return Ok(PendingInvoiceOutcome::Expired);
             };
-            if remaining_expiry_seconds == 0 {
+            let Some(remaining_expiry_seconds) = std::num::NonZeroU64::new(remaining_u64) else {
                 return Ok(PendingInvoiceOutcome::Expired);
-            }
+            };
             Ok(PendingInvoiceOutcome::Pending {
-                amount: quote.amount(),
-                description: quote.description().map(str::to_owned),
+                amount: awaiting.amount(),
+                description: awaiting.description().map(str::to_owned),
                 remaining_expiry_seconds,
             })
         })
@@ -251,7 +275,7 @@ pub async fn pending_invoice(
 #[derive(Debug, Clone, PartialEq)]
 #[must_use]
 pub enum RecordInvoiceOutcome {
-    Recorded(Box<database::queries::mint_quotes::MintQuote>),
+    Recorded(Box<database::queries::mint_quotes::UnpaidQuote>),
     AlreadyHasInvoice(Box<database::queries::mint_quotes::MintQuote>),
     NotFound,
 }
@@ -269,16 +293,18 @@ pub async fn record_invoice(
             else {
                 return Ok(RecordInvoiceOutcome::NotFound);
             };
-            if quote.request().is_some() {
+            let database::queries::mint_quotes::MintQuote::AwaitingInvoice(awaiting) = quote else {
                 return Ok(RecordInvoiceOutcome::AlreadyHasInvoice(Box::new(quote)));
-            }
+            };
             let updated = database::queries::mint_quotes::record_invoice(
                 connection,
-                &quote,
+                &awaiting,
                 &request,
                 payment_hash,
             )
             .await?;
+            assert_eq!(updated.quote_digest(), quote_digest);
+            assert_eq!(updated.payment_hash(), payment_hash);
             crate::watch::changed::<MintQuoteWatch>(connection, &quote_digest).await?;
             Ok(RecordInvoiceOutcome::Recorded(Box::new(updated)))
         })
@@ -289,14 +315,14 @@ pub async fn read_cursor(database: &database::Pool) -> Result<u64, database::Err
     let cursor = database
         .read(async |connection| database::queries::lightning_cursor::read(connection).await)
         .await?;
-    Ok(cursor.map_or(0, |cursor| cursor.settle_index()))
+    Ok(cursor.map_or(0, |cursor| cursor.settle_index().get()))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SettledInvoice {
     pub payment_hash: database::queries::mint_quotes::PaymentHash,
     pub amount_paid_satoshis: u64,
-    pub settle_index: database::types::NonNegativeBigint,
+    pub settle_index: database::types::PositiveBigint,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -315,36 +341,36 @@ pub async fn paid(
         "settled batch {} exceeds SETTLED_BATCH_MAX",
         settled.len()
     );
-    if settled.is_empty() {
+    let Some(max_settle_index_raw) = settled.iter().map(|invoice| *invoice.settle_index).max()
+    else {
         return Ok(PaidOutcome { credited: 0, cursor: None });
+    };
+    let max_settle_index_stored = database::types::PositiveBigint::try_from(max_settle_index_raw)
+        .unwrap_or_else(|_| unreachable!("settle_index is positive"));
+
+    let mut amount_by_hash = std::collections::HashMap::with_capacity(settled.len());
+    let mut unique_hashes = Vec::with_capacity(settled.len());
+    for invoice in &settled {
+        if invoice.amount_paid_satoshis == 0 {
+            continue;
+        }
+        match amount_by_hash.entry(invoice.payment_hash) {
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                slot.insert(invoice.amount_paid_satoshis);
+                unique_hashes.push(invoice.payment_hash);
+            },
+            std::collections::hash_map::Entry::Occupied(mut slot) => {
+                let current = *slot.get();
+                if invoice.amount_paid_satoshis > current {
+                    slot.insert(invoice.amount_paid_satoshis);
+                }
+            },
+        }
     }
-    let max_settle_index_raw =
-        settled.iter().map(|invoice| *invoice.settle_index).max().unwrap_or(0);
-    let max_settle_index_stored =
-        database::types::NonNegativeBigint::try_from(max_settle_index_raw)
-            .unwrap_or_else(|_| unreachable!("settle_index is non-negative"));
+    assert!(unique_hashes.len() <= settled.len());
 
     database
         .write(async move |connection| {
-            let mut amount_by_hash = std::collections::HashMap::with_capacity(settled.len());
-            let mut unique_hashes = Vec::with_capacity(settled.len());
-            for invoice in &settled {
-                if invoice.amount_paid_satoshis == 0 {
-                    continue;
-                }
-                match amount_by_hash.entry(invoice.payment_hash) {
-                    std::collections::hash_map::Entry::Vacant(slot) => {
-                        slot.insert(invoice.amount_paid_satoshis);
-                        unique_hashes.push(invoice.payment_hash);
-                    },
-                    std::collections::hash_map::Entry::Occupied(mut slot) => {
-                        let current = *slot.get();
-                        if invoice.amount_paid_satoshis > current {
-                            slot.insert(invoice.amount_paid_satoshis);
-                        }
-                    },
-                }
-            }
             let mut quotes =
                 database::queries::mint_quotes::find_by_payment_hashes(connection, &unique_hashes)
                     .await?;
@@ -352,32 +378,35 @@ pub async fn paid(
 
             let mut credited = 0_usize;
             for quote in &quotes {
-                if quote.paid_at().is_some() {
-                    continue;
-                }
-                let Some(payment_hash) = quote.payment_hash() else {
+                let database::queries::mint_quotes::MintQuote::Unpaid(unpaid) = quote else {
                     continue;
                 };
-                let Some(&amount_paid_satoshis) = amount_by_hash.get(&payment_hash) else {
+                assert_eq!(
+                    unpaid.unit(),
+                    database::queries::keysets::MintUnit::Sat,
+                    "satoshi payment credited only to sat quotes"
+                );
+                let Some(&amount_paid_satoshis) = amount_by_hash.get(&unpaid.payment_hash()) else {
                     continue;
                 };
-                let credit_amount = amount_paid_satoshis.min(quote.amount());
+                let credit_amount = amount_paid_satoshis.min(unpaid.amount().get());
                 let credit_i64 = i64::try_from(credit_amount)
                     .unwrap_or_else(|_| unreachable!("quote amount fits in i64"));
                 let credit_positive = database::types::PositiveBigint::try_from(credit_i64)
                     .unwrap_or_else(|_| unreachable!("credit_amount is positive"));
                 let updated =
-                    database::queries::mint_quotes::mark_paid(connection, quote, credit_positive)
+                    database::queries::mint_quotes::mark_paid(connection, unpaid, credit_positive)
                         .await?;
                 crate::watch::changed::<MintQuoteWatch>(connection, &updated.quote_digest())
                     .await?;
                 credited += 1;
             }
+            assert!(credited <= quotes.len());
 
             let cursor =
                 database::queries::lightning_cursor::advance(connection, max_settle_index_stored)
                     .await?;
-            Ok(PaidOutcome { credited, cursor: Some(cursor.settle_index()) })
+            Ok(PaidOutcome { credited, cursor: Some(cursor.settle_index().get()) })
         })
         .await
 }
@@ -473,25 +502,30 @@ fn stage_mint(
     StageOutcome::Staged(StagedMint { quote_digest, outputs, blinded_messages, output_sum })
 }
 
-fn refuse_quote(
+fn check_mintable(
     quote: &database::queries::mint_quotes::MintQuote,
     now: time::OffsetDateTime,
     output_sum: u64,
-) -> Option<MintOutcome> {
+) -> Result<&database::queries::mint_quotes::PaidQuote, MintOutcome> {
     assert!(output_sum > 0);
-    if quote.issued_at().is_some() {
-        return Some(MintOutcome::AlreadyIssued);
+    match quote {
+        database::queries::mint_quotes::MintQuote::Issued(_) => Err(MintOutcome::AlreadyIssued),
+        database::queries::mint_quotes::MintQuote::AwaitingInvoice(_)
+        | database::queries::mint_quotes::MintQuote::Unpaid(_) => {
+            if now >= quote.expires_at() {
+                Err(MintOutcome::Expired)
+            } else {
+                Err(MintOutcome::NotPaid)
+            }
+        },
+        database::queries::mint_quotes::MintQuote::Paid(paid) => {
+            if output_sum > paid.mintable_amount().get() {
+                Err(MintOutcome::Unbalanced)
+            } else {
+                Ok(paid)
+            }
+        },
     }
-    if quote.amount_paid() == 0 {
-        if now >= quote.expires_at() {
-            return Some(MintOutcome::Expired);
-        }
-        return Some(MintOutcome::NotPaid);
-    }
-    if output_sum > quote.mintable_amount() {
-        return Some(MintOutcome::Unbalanced);
-    }
-    None
 }
 
 async fn mint_preflight(
@@ -503,9 +537,10 @@ async fn mint_preflight(
     else {
         return Ok(PreflightOutcome::Refused(MintOutcome::NotFound));
     };
-    if let Some(refused) = refuse_quote(&quote, connection.now().get(), staged.output_sum) {
-        return Ok(PreflightOutcome::Refused(refused));
-    }
+    let paid = match check_mintable(&quote, connection.now().get(), staged.output_sum) {
+        Ok(paid) => paid,
+        Err(refused) => return Ok(PreflightOutcome::Refused(refused)),
+    };
 
     let keysets_list = database::queries::keysets::list(connection).await?;
     let keysets: std::collections::HashMap<
@@ -536,7 +571,7 @@ async fn mint_preflight(
     let output_keysets = crate::swap::SwapBatch::try_from_vec(output_keysets)
         .unwrap_or_else(|_| unreachable!("output_keysets came from SwapBatch"));
     assert_eq!(output_keysets.len(), staged.outputs.len());
-    if output_keysets.first().unit() != quote.unit() {
+    if output_keysets.first().unit() != paid.unit() {
         return Ok(PreflightOutcome::Refused(MintOutcome::UnitMismatch));
     }
 
@@ -625,9 +660,10 @@ async fn mint_commit(
     else {
         return Ok(CommitOutcome::Refused(MintOutcome::NotFound));
     };
-    if let Some(refused) = refuse_quote(&quote, connection.now().get(), staged.output_sum) {
-        return Ok(CommitOutcome::Refused(refused));
-    }
+    let paid = match check_mintable(&quote, connection.now().get(), staged.output_sum) {
+        Ok(paid) => paid,
+        Err(refused) => return Ok(CommitOutcome::Refused(refused)),
+    };
 
     let active_keysets = database::queries::keysets::list_active(connection).await?;
     for required_id in &signed.output_keyset_ids {
@@ -648,21 +684,21 @@ async fn mint_commit(
     database::queries::blind_signatures::insert_batch(
         connection,
         &signed.new_signatures,
-        Some(quote.id()),
+        Some(paid.id()),
     )
     .await?;
 
-    let next_issued = quote
+    let next_issued = paid
         .amount_issued()
         .checked_add(staged.output_sum)
         .unwrap_or_else(|| unreachable!("output_sum <= mintable_amount"));
-    assert!(next_issued <= quote.amount_paid());
+    assert!(next_issued <= paid.amount_paid().get());
     let next_issued_i64 =
         i64::try_from(next_issued).unwrap_or_else(|_| unreachable!("amount fits in i64"));
     let next_issued_positive = database::types::PositiveBigint::try_from(next_issued_i64)
         .unwrap_or_else(|_| unreachable!("next_issued is positive"));
     let updated =
-        database::queries::mint_quotes::record_issuance(connection, &quote, next_issued_positive)
+        database::queries::mint_quotes::record_issuance(connection, paid, next_issued_positive)
             .await?;
     assert_eq!(updated.amount_issued(), next_issued);
     crate::watch::changed::<MintQuoteWatch>(connection, &staged.quote_digest).await?;
@@ -835,10 +871,12 @@ mod tests {
             panic!("expected quoted");
         };
         assert_eq!(format!("{quote_id:?}"), "QuoteId(..)");
-        assert_eq!(quote.amount(), 10);
+        assert_eq!(quote.amount().get(), 10);
         assert_eq!(quote.description(), Some("latte"));
         assert_eq!(
-            crate::mint::MintQuoteState::from_quote(&quote),
+            crate::mint::MintQuoteState::from_quote(
+                &database::queries::mint_quotes::MintQuote::from((*quote).clone())
+            ),
             crate::mint::MintQuoteState::Unpaid
         );
 
@@ -870,7 +908,7 @@ mod tests {
         let crate::mint::RecordInvoiceOutcome::Recorded(with_invoice) = recorded else {
             panic!("expected Recorded: {recorded:?}");
         };
-        assert_eq!(with_invoice.request(), Some(&invoice));
+        assert_eq!(with_invoice.request(), &invoice);
         assert!(with_invoice.updated_at().unix_timestamp() > quote.updated_at().unix_timestamp());
 
         let idempotent =
@@ -879,7 +917,7 @@ mod tests {
                 .unwrap();
         assert!(matches!(idempotent, crate::mint::RecordInvoiceOutcome::AlreadyHasInvoice(_)));
 
-        let index_42 = database::types::NonNegativeBigint::try_from(42).unwrap();
+        let index_42 = database::types::PositiveBigint::try_from(42).unwrap();
         let paid = crate::mint::paid(
             &database,
             vec![crate::mint::SettledInvoice {
@@ -1031,7 +1069,7 @@ mod tests {
                 .unwrap(),
             crate::mint::RecordInvoiceOutcome::Recorded(_)
         ));
-        let index_one = database::types::NonNegativeBigint::try_from(1).unwrap();
+        let index_one = database::types::PositiveBigint::try_from(1).unwrap();
         let settled = crate::mint::paid(
             &database,
             vec![crate::mint::SettledInvoice {
@@ -1086,8 +1124,8 @@ mod tests {
             crate::mint::RecordInvoiceOutcome::Recorded(_)
         ));
 
-        let index_five = database::types::NonNegativeBigint::try_from(5).unwrap();
-        let index_six = database::types::NonNegativeBigint::try_from(6).unwrap();
+        let index_five = database::types::PositiveBigint::try_from(5).unwrap();
+        let index_six = database::types::PositiveBigint::try_from(6).unwrap();
         let first_paid = crate::mint::paid(
             &database,
             vec![
@@ -1186,7 +1224,7 @@ mod tests {
                 .unwrap(),
             crate::mint::RecordInvoiceOutcome::Recorded(_)
         ));
-        let index_one = database::types::NonNegativeBigint::try_from(1).unwrap();
+        let index_one = database::types::PositiveBigint::try_from(1).unwrap();
         let settled = crate::mint::paid(
             &database,
             vec![crate::mint::SettledInvoice {

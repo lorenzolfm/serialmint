@@ -56,15 +56,28 @@ fn format_quote_response(
     quote_id: features::mint::QuoteId,
     quote: &database::queries::mint_quotes::MintQuote,
 ) -> Option<PostMintQuoteBolt11Response> {
-    let request = quote.request()?.as_str().to_owned();
+    let (request, amount_paid, amount_issued) = match quote {
+        database::queries::mint_quotes::MintQuote::AwaitingInvoice(_) => return None,
+        database::queries::mint_quotes::MintQuote::Unpaid(unpaid) => {
+            (unpaid.request().as_str().to_owned(), 0, 0)
+        },
+        database::queries::mint_quotes::MintQuote::Paid(paid) => {
+            (paid.request().as_str().to_owned(), paid.amount_paid().get(), paid.amount_issued())
+        },
+        database::queries::mint_quotes::MintQuote::Issued(issued) => (
+            issued.request().as_str().to_owned(),
+            issued.amount_paid().get(),
+            issued.amount_issued().get(),
+        ),
+    };
     Some(PostMintQuoteBolt11Response {
         quote: quote_id.to_hyphenated_string(),
         request,
-        amount: quote.amount(),
+        amount: quote.amount().get(),
         unit: quote.unit().to_string(),
         method: PAYMENT_METHOD_BOLT11,
-        amount_paid: quote.amount_paid(),
-        amount_issued: quote.amount_issued(),
+        amount_paid,
+        amount_issued,
         updated_at: quote.updated_at().unix_timestamp(),
         state: features::mint::MintQuoteState::from_quote(quote).as_str(),
         expiry: quote.expires_at().unix_timestamp(),
@@ -203,6 +216,7 @@ async fn post_mint(
                 )
             },
         })?;
+    let outputs_count = outputs.len();
     let outputs = outputs.try_map_into(|body| crate::rest::cashu::parse_blinded_message(&body))?;
 
     let outcome = features::mint::mint(&state.database, &state.mint_keys, quote_id, outputs)
@@ -226,9 +240,15 @@ async fn post_mint(
         })?;
 
     match outcome {
-        features::mint::MintOutcome::Minted(signatures) => Ok(axum::Json(PostMintBolt11Response {
-            signatures: signatures.into_iter().map(crate::rest::cashu::format_signature).collect(),
-        })),
+        features::mint::MintOutcome::Minted(signatures) => {
+            assert_eq!(signatures.len(), outputs_count);
+            Ok(axum::Json(PostMintBolt11Response {
+                signatures: signatures
+                    .into_iter()
+                    .map(crate::rest::cashu::format_signature)
+                    .collect(),
+            }))
+        },
         features::mint::MintOutcome::Unbalanced => Err(crate::rest::cashu::CashuRefusal::protocol(
             crate::rest::cashu::CashuProtocolError::TransactionUnbalanced,
         )),

@@ -14,9 +14,21 @@ const STREAM_MESSAGES_MAX: usize = 1000;
 
 const LIST_PAGE_SIZE: u64 = 100;
 
+const LIST_PAGE_SIZE_USIZE: usize = 100;
+
+const LIST_PAGES_MAX: usize = 100;
+
+const LIST_SCAN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
 const TLS_CERTIFICATE_BYTES_MAX: usize = 32 * 1024;
 
+const TLS_CERTIFICATE_BASE64_BYTES_MAX: usize = TLS_CERTIFICATE_BYTES_MAX.div_ceil(3) * 4;
+
 const MACAROON_HEX_MAX: usize = 8192;
+
+const _: () = assert!(LIST_PAGE_SIZE == 100);
+const _: () = assert!(LIST_PAGE_SIZE_USIZE == 100);
+const _: () = assert!(LIST_PAGES_MAX >= 1);
 
 #[expect(
     clippy::allow_attributes,
@@ -81,19 +93,8 @@ pub struct LndEndpoint(tonic::transport::Uri);
 
 impl LndEndpoint {
     #[must_use]
-    pub fn is_tls(&self) -> bool {
-        self.0.scheme_str() == Some("https")
-    }
-
-    #[must_use]
     pub const fn uri(&self) -> &tonic::transport::Uri {
         &self.0
-    }
-
-    #[cfg(test)]
-    fn insecure_http_for_test(address: std::net::SocketAddr) -> Self {
-        let uri: tonic::transport::Uri = format!("http://{address}").parse().unwrap();
-        Self(uri)
     }
 }
 
@@ -108,6 +109,9 @@ impl std::str::FromStr for LndEndpoint {
         let Some(authority) = uri.authority() else {
             return Err(LndEndpointError::MissingHost);
         };
+        if authority.host().is_empty() {
+            return Err(LndEndpointError::MissingHost);
+        }
         if authority.as_str().contains('@') {
             return Err(LndEndpointError::ContainsCredentials);
         }
@@ -162,6 +166,9 @@ impl std::str::FromStr for LndTlsCertificate {
     type Err = LndTlsCertificateError;
 
     fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        if raw.len() > TLS_CERTIFICATE_BASE64_BYTES_MAX {
+            return Err(LndTlsCertificateError::TooLarge);
+        }
         let bytes = base64::engine::general_purpose::STANDARD
             .decode(raw)
             .map_err(|_| LndTlsCertificateError::NotBase64)?;
@@ -172,9 +179,13 @@ impl std::str::FromStr for LndTlsCertificate {
             return Err(LndTlsCertificateError::TooLarge);
         }
         let pem = std::str::from_utf8(&bytes).map_err(|_| LndTlsCertificateError::NotUtf8)?;
-        if !pem.contains("-----BEGIN CERTIFICATE-----")
-            || !pem.contains("-----END CERTIFICATE-----")
-        {
+        let Some(begin) = pem.find("-----BEGIN CERTIFICATE-----") else {
+            return Err(LndTlsCertificateError::NotPemCertificate);
+        };
+        let Some(end) = pem.rfind("-----END CERTIFICATE-----") else {
+            return Err(LndTlsCertificateError::NotPemCertificate);
+        };
+        if begin >= end {
             return Err(LndTlsCertificateError::NotPemCertificate);
         }
         Ok(Self(bytes))
@@ -211,12 +222,11 @@ impl std::fmt::Debug for LndMacaroon {
 }
 
 impl LndMacaroon {
-    fn metadata_value(
-        &self,
-    ) -> Result<tonic::metadata::MetadataValue<tonic::metadata::Ascii>, LightningError> {
-        self.0.as_str().parse().map_err(|_| {
-            LightningError::InvalidConfiguration("macaroon is not valid ASCII metadata".to_owned())
-        })
+    fn metadata_value(&self) -> tonic::metadata::MetadataValue<tonic::metadata::Ascii> {
+        self.0
+            .as_str()
+            .parse()
+            .unwrap_or_else(|_| unreachable!("hexadecimal ASCII is valid gRPC metadata"))
     }
 }
 
@@ -239,9 +249,9 @@ impl std::str::FromStr for LndMacaroon {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InvoiceRequest {
-    pub amount_satoshis: u64,
+    pub amount_satoshis: std::num::NonZeroU64,
     pub memo: String,
-    pub expiry_seconds: u64,
+    pub expiry_seconds: std::num::NonZeroU64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -281,86 +291,120 @@ impl LndClient {
         tls_certificate: &LndTlsCertificate,
         macaroon: LndMacaroon,
     ) -> Result<Self, LightningError> {
-        let mut builder = tonic::transport::Endpoint::from(endpoint.uri().clone())
-            .connect_timeout(CONNECT_TIMEOUT);
-        if endpoint.is_tls() {
-            let certificate_authority =
-                tonic::transport::Certificate::from_pem(tls_certificate.pem_bytes());
-            let tls =
-                tonic::transport::ClientTlsConfig::new().ca_certificate(certificate_authority);
-            builder = builder
-                .tls_config(tls)
-                .map_err(|error| LightningError::InvalidConfiguration(error.to_string()))?;
-        }
+        assert_eq!(endpoint.uri().scheme_str(), Some("https"));
+        let certificate_authority =
+            tonic::transport::Certificate::from_pem(tls_certificate.pem_bytes());
+        let tls = tonic::transport::ClientTlsConfig::new().ca_certificate(certificate_authority);
+        let builder = tonic::transport::Endpoint::from(endpoint.uri().clone())
+            .connect_timeout(CONNECT_TIMEOUT)
+            .tls_config(tls)
+            .map_err(|error| LightningError::InvalidConfiguration(error.to_string()))?;
         let channel = builder.connect_lazy();
         Ok(Self { channel, macaroon })
     }
 
-    fn unary_request<T>(&self, message: T) -> Result<tonic::Request<T>, LightningError> {
-        let mut request = tonic::Request::new(message);
-        request.set_timeout(UNARY_RPC_TIMEOUT);
-        request.metadata_mut().insert("macaroon", self.macaroon.metadata_value()?);
-        Ok(request)
+    #[cfg(test)]
+    fn connect_insecure_for_test(address: std::net::SocketAddr, macaroon: LndMacaroon) -> Self {
+        let uri: tonic::transport::Uri = format!("http://{address}").parse().unwrap();
+        let channel =
+            tonic::transport::Endpoint::from(uri).connect_timeout(CONNECT_TIMEOUT).connect_lazy();
+        Self { channel, macaroon }
     }
 
-    fn streaming_request<T>(&self, message: T) -> Result<tonic::Request<T>, LightningError> {
+    fn unary_request<T>(&self, message: T, timeout: std::time::Duration) -> tonic::Request<T> {
         let mut request = tonic::Request::new(message);
-        request.metadata_mut().insert("macaroon", self.macaroon.metadata_value()?);
-        Ok(request)
+        request.set_timeout(timeout);
+        request.metadata_mut().insert("macaroon", self.macaroon.metadata_value());
+        request
     }
 
-    async fn list_settled_window(
+    fn streaming_request<T>(&self, message: T) -> tonic::Request<T> {
+        let mut request = tonic::Request::new(message);
+        request.metadata_mut().insert("macaroon", self.macaroon.metadata_value());
+        request
+    }
+
+    async fn list_invoices_page(
         &self,
-        reversed: bool,
-    ) -> Result<Vec<features::mint::SettledInvoice>, LightningError> {
+        index_offset: u64,
+        timeout: std::time::Duration,
+    ) -> Result<lnrpc::ListInvoiceResponse, LightningError> {
         let mut client = lnrpc::lightning_client::LightningClient::new(self.channel.clone());
-        let request = self.unary_request(lnrpc::ListInvoiceRequest {
-            pending_only: false,
-            index_offset: 0,
-            num_max_invoices: LIST_PAGE_SIZE,
-            reversed,
-        })?;
+        let request = self.unary_request(
+            lnrpc::ListInvoiceRequest {
+                pending_only: false,
+                index_offset,
+                num_max_invoices: LIST_PAGE_SIZE,
+                reversed: false,
+            },
+            timeout,
+        );
         let response = client
             .list_invoices(request)
             .await
             .map_err(|status| LightningError::Rpc(status.to_string()))?
             .into_inner();
-        let mut settled = Vec::new();
-        for invoice in response.invoices {
-            if let Some(parsed) = parse_settled_invoice(&invoice, 0)? {
-                settled.push(parsed);
-            }
+        if response.invoices.len() > LIST_PAGE_SIZE_USIZE {
+            return Err(LightningError::InvalidResponse(format!(
+                "ListInvoices returned {} invoices, exceeding page size {LIST_PAGE_SIZE_USIZE}",
+                response.invoices.len()
+            )));
         }
-        Ok(settled)
+        Ok(response)
     }
 
     async fn settled_from_start(
         &self,
     ) -> Result<Vec<features::mint::SettledInvoice>, LightningError> {
         let mut by_index = std::collections::BTreeMap::new();
-        by_index.extend(
-            self.subscribe_settled_after(1)
-                .await?
-                .into_iter()
-                .map(|invoice| (*invoice.settle_index, invoice)),
-        );
-        if !by_index.contains_key(&1) {
+        let deadline = tokio::time::Instant::now() + LIST_SCAN_TIMEOUT;
+        let mut index_offset: u64 = 0;
+        let mut found_first = false;
+        let mut exhausted = false;
+
+        for _ in 0..LIST_PAGES_MAX {
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let wait = UNARY_RPC_TIMEOUT.min(deadline.saturating_duration_since(now));
+            let response = self.list_invoices_page(index_offset, wait).await?;
+            let page_len = response.invoices.len();
+            for invoice in &response.invoices {
+                if let Some(parsed) = parse_settled_invoice(invoice, 0)? {
+                    by_index.insert(*parsed.settle_index, parsed);
+                }
+            }
+            if by_index.contains_key(&1) {
+                found_first = true;
+                break;
+            }
+            if page_len < LIST_PAGE_SIZE_USIZE || response.last_index_offset <= index_offset {
+                exhausted = true;
+                break;
+            }
+            index_offset = response.last_index_offset;
+        }
+
+        if !found_first && !exhausted {
+            return Err(LightningError::Rpc(
+                "ListInvoices scan reached bound before locating settle_index 1".to_owned(),
+            ));
+        }
+
+        if found_first {
             by_index.extend(
-                self.list_settled_window(true)
+                self.subscribe_settled_after(1)
                     .await?
                     .into_iter()
                     .map(|invoice| (*invoice.settle_index, invoice)),
             );
         }
-        if !by_index.contains_key(&1) {
-            by_index.extend(
-                self.list_settled_window(false)
-                    .await?
-                    .into_iter()
-                    .map(|invoice| (*invoice.settle_index, invoice)),
-            );
-        }
-        Ok(by_index.into_values().take(features::mint::SETTLED_BATCH_MAX).collect())
+
+        let batch: Vec<_> =
+            by_index.into_values().take(features::mint::SETTLED_BATCH_MAX).collect();
+        assert!(batch.len() <= features::mint::SETTLED_BATCH_MAX);
+        Ok(batch)
     }
 
     async fn subscribe_settled_after(
@@ -372,7 +416,7 @@ impl LndClient {
         let request = self.streaming_request(lnrpc::InvoiceSubscription {
             add_index: 0,
             settle_index: after_settle_index,
-        })?;
+        });
         let response =
             tokio::time::timeout(STREAM_OPEN_TIMEOUT, client.subscribe_invoices(request))
                 .await
@@ -403,6 +447,7 @@ impl LndClient {
             }
         }
         settled.sort_unstable_by_key(|invoice| *invoice.settle_index);
+        assert!(settled.len() <= features::mint::SETTLED_BATCH_MAX);
         Ok(settled)
     }
 }
@@ -411,9 +456,18 @@ fn parse_settled_invoice(
     invoice: &lnrpc::Invoice,
     after_settle_index: u64,
 ) -> Result<Option<features::mint::SettledInvoice>, LightningError> {
-    if invoice.state() != lnrpc::invoice::InvoiceState::Settled
-        || invoice.settle_index <= after_settle_index
-    {
+    let state = lnrpc::invoice::InvoiceState::try_from(invoice.state).map_err(|_| {
+        LightningError::InvalidResponse(format!("unknown invoice state: {}", invoice.state))
+    })?;
+    if state != lnrpc::invoice::InvoiceState::Settled {
+        return Ok(None);
+    }
+    if invoice.settle_index == 0 {
+        return Err(LightningError::InvalidResponse(
+            "settled invoice has settle_index 0".to_owned(),
+        ));
+    }
+    if invoice.settle_index <= after_settle_index {
         return Ok(None);
     }
     let hash_bytes: [u8; 32] = invoice.r_hash.as_slice().try_into().map_err(|_| {
@@ -435,8 +489,10 @@ fn parse_settled_invoice(
         ))
     })?;
     let settle_index =
-        database::types::NonNegativeBigint::try_from(settle_index_i64).map_err(|_| {
-            LightningError::InvalidResponse("settled invoice settle_index is negative".to_owned())
+        database::types::PositiveBigint::try_from(settle_index_i64).map_err(|_| {
+            LightningError::InvalidResponse(
+                "settled invoice settle_index is not positive".to_owned(),
+            )
         })?;
     Ok(Some(features::mint::SettledInvoice {
         payment_hash: database::queries::mint_quotes::PaymentHash::new(hash_bytes),
@@ -453,19 +509,19 @@ impl Lightning for LndClient {
         Box<dyn Future<Output = Result<CreatedInvoice, LightningError>> + Send + 'client>,
     > {
         Box::pin(async move {
-            let value = i64::try_from(request.amount_satoshis).map_err(|_| {
+            let value = i64::try_from(request.amount_satoshis.get()).map_err(|_| {
                 LightningError::InvalidConfiguration("amount_satoshis exceeds i64".to_owned())
             })?;
-            let expiry = i64::try_from(request.expiry_seconds).map_err(|_| {
+            let expiry = i64::try_from(request.expiry_seconds.get()).map_err(|_| {
                 LightningError::InvalidConfiguration("expiry_seconds exceeds i64".to_owned())
             })?;
+            assert!(value > 0);
+            assert!(expiry > 0);
             let mut client = lnrpc::lightning_client::LightningClient::new(self.channel.clone());
-            let rpc_request = self.unary_request(lnrpc::Invoice {
-                memo: request.memo,
-                value,
-                expiry,
-                ..Default::default()
-            })?;
+            let rpc_request = self.unary_request(
+                lnrpc::Invoice { memo: request.memo, value, expiry, ..Default::default() },
+                UNARY_RPC_TIMEOUT,
+            );
             let response = client
                 .add_invoice(rpc_request)
                 .await
@@ -522,7 +578,7 @@ struct FakeInvoice {
     payment_hash: database::queries::mint_quotes::PaymentHash,
     amount_satoshis: u64,
     memo: String,
-    settled: Option<(database::types::NonNegativeBigint, u64)>,
+    settled: Option<(database::types::PositiveBigint, u64)>,
 }
 
 pub struct FakeLightning {
@@ -565,7 +621,7 @@ impl FakeLightning {
     ) -> u64 {
         let mut state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         state.next_settle_index += 1;
-        let settle_index = database::types::NonNegativeBigint::try_from(state.next_settle_index)
+        let settle_index = database::types::PositiveBigint::try_from(state.next_settle_index)
             .unwrap_or_else(|_| unreachable!("settle_index is positive"));
         let invoice =
             state.invoices.iter_mut().find(|invoice| invoice.payment_hash == payment_hash);
@@ -611,12 +667,12 @@ impl Lightning for FakeLightning {
             let mut hash_bytes = [0_u8; 32];
             hash_bytes[24..32].copy_from_slice(&id.to_be_bytes());
             let payment_hash = database::queries::mint_quotes::PaymentHash::new(hash_bytes);
-            let raw = format!("lnbcrt{}n1p0fake{id}", request.amount_satoshis);
+            let raw = format!("lnbcrt{}n1p0fake{id}", request.amount_satoshis.get());
             let bolt11 = database::queries::mint_quotes::Bolt11Invoice::new(raw)
                 .unwrap_or_else(|error| unreachable!("fake invoice is valid bolt11: {error}"));
             state.invoices.push(FakeInvoice {
                 payment_hash,
-                amount_satoshis: request.amount_satoshis,
+                amount_satoshis: request.amount_satoshis.get(),
                 memo: request.memo,
                 settled: None,
             });
@@ -718,17 +774,29 @@ mod tests {
         ) -> Result<tonic::Response<crate::lightning::lnrpc::ListInvoiceResponse>, tonic::Status>
         {
             self.check_macaroon(&request)?;
-            let reversed = request.into_inner().reversed;
-            let mut invoices =
+            let inner = request.into_inner();
+            let all =
                 self.invoices.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
-            if reversed {
-                invoices.reverse();
-            }
-            let last_index_offset = u64::try_from(invoices.len()).unwrap();
+            let start = usize::try_from(inner.index_offset).unwrap();
+            let max_count = usize::try_from(inner.num_max_invoices).unwrap();
+            let mut invoices: Vec<_> = if inner.reversed {
+                let mut rev = all;
+                rev.reverse();
+                rev.into_iter().take(max_count).collect()
+            } else {
+                all.into_iter().skip(start).take(max_count).collect()
+            };
+            let last_index_offset = if invoices.is_empty() {
+                inner.index_offset
+            } else {
+                inner.index_offset + u64::try_from(invoices.len()).unwrap()
+            };
+            let first_index_offset = if invoices.is_empty() { 0 } else { inner.index_offset + 1 };
+            invoices.shrink_to_fit();
             Ok(tonic::Response::new(crate::lightning::lnrpc::ListInvoiceResponse {
                 invoices,
                 last_index_offset,
-                first_index_offset: 1,
+                first_index_offset,
             }))
         }
 
@@ -765,8 +833,13 @@ mod tests {
 
     #[test]
     fn config_parsers_validate_endpoint_certificate_and_macaroon() {
-        assert!(
-            "https://127.0.0.1:10009".parse::<crate::lightning::LndEndpoint>().unwrap().is_tls()
+        assert_eq!(
+            "https://127.0.0.1:10009"
+                .parse::<crate::lightning::LndEndpoint>()
+                .unwrap()
+                .uri()
+                .scheme_str(),
+            Some("https")
         );
         assert_eq!(
             "http://127.0.0.1:10009".parse::<crate::lightning::LndEndpoint>(),
@@ -798,6 +871,17 @@ mod tests {
             not_pem.parse::<crate::lightning::LndTlsCertificate>(),
             Err(crate::lightning::LndTlsCertificateError::NotPemCertificate)
         );
+        let inverted_pem = base64::engine::general_purpose::STANDARD
+            .encode("-----END CERTIFICATE-----\n-----BEGIN CERTIFICATE-----\n");
+        assert_eq!(
+            inverted_pem.parse::<crate::lightning::LndTlsCertificate>(),
+            Err(crate::lightning::LndTlsCertificateError::NotPemCertificate)
+        );
+        let oversized = "A".repeat(crate::lightning::TLS_CERTIFICATE_BASE64_BYTES_MAX + 4);
+        assert_eq!(
+            oversized.parse::<crate::lightning::LndTlsCertificate>(),
+            Err(crate::lightning::LndTlsCertificateError::TooLarge)
+        );
 
         let macaroon: crate::lightning::LndMacaroon = "020103AbCd".parse().unwrap();
         assert_eq!(format!("{macaroon:?}"), "LndMacaroon(..)");
@@ -825,6 +909,30 @@ mod tests {
             crate::lightning::parse_settled_invoice(&overflow_invoice, 0),
             Err(crate::lightning::LightningError::InvalidResponse(_))
         ));
+
+        let zero_index_invoice = crate::lightning::lnrpc::Invoice {
+            r_hash: vec![0xaa; 32],
+            settle_index: 0,
+            amt_paid_sat: 10,
+            state: crate::lightning::lnrpc::invoice::InvoiceState::Settled.into(),
+            ..Default::default()
+        };
+        assert!(matches!(
+            crate::lightning::parse_settled_invoice(&zero_index_invoice, 0),
+            Err(crate::lightning::LightningError::InvalidResponse(_))
+        ));
+
+        let unknown_state_invoice = crate::lightning::lnrpc::Invoice {
+            r_hash: vec![0xaa; 32],
+            settle_index: 1,
+            amt_paid_sat: 10,
+            state: 99,
+            ..Default::default()
+        };
+        assert!(matches!(
+            crate::lightning::parse_settled_invoice(&unknown_state_invoice, 0),
+            Err(crate::lightning::LightningError::InvalidResponse(_))
+        ));
     }
 
     #[tokio::test]
@@ -845,27 +953,22 @@ mod tests {
                 .unwrap();
         });
 
-        let endpoint = crate::lightning::LndEndpoint::insecure_http_for_test(address);
-        let pem = "-----BEGIN CERTIFICATE-----\nZmFrZQ==\n-----END CERTIFICATE-----\n";
-        let certificate: crate::lightning::LndTlsCertificate =
-            base64::engine::general_purpose::STANDARD.encode(pem).parse().unwrap();
         let macaroon: crate::lightning::LndMacaroon = "DEADBEEF".parse().unwrap();
-        let client =
-            crate::lightning::LndClient::connect_lazy(&endpoint, &certificate, macaroon).unwrap();
+        let client = crate::lightning::LndClient::connect_insecure_for_test(address, macaroon);
 
         let first = client
             .add_invoice(crate::lightning::InvoiceRequest {
-                amount_satoshis: 50,
+                amount_satoshis: std::num::NonZeroU64::new(50).unwrap(),
                 memo: "one".to_owned(),
-                expiry_seconds: 600,
+                expiry_seconds: std::num::NonZeroU64::new(600).unwrap(),
             })
             .await
             .unwrap();
         let second = client
             .add_invoice(crate::lightning::InvoiceRequest {
-                amount_satoshis: 75,
+                amount_satoshis: std::num::NonZeroU64::new(75).unwrap(),
                 memo: "two".to_owned(),
-                expiry_seconds: 600,
+                expiry_seconds: std::num::NonZeroU64::new(600).unwrap(),
             })
             .await
             .unwrap();
@@ -886,7 +989,7 @@ mod tests {
             vec![features::mint::SettledInvoice {
                 payment_hash: first.payment_hash,
                 amount_paid_satoshis: 50,
-                settle_index: database::types::NonNegativeBigint::try_from(1).unwrap(),
+                settle_index: database::types::PositiveBigint::try_from(1).unwrap(),
             }]
         );
 
@@ -902,8 +1005,71 @@ mod tests {
             vec![features::mint::SettledInvoice {
                 payment_hash: second.payment_hash,
                 amount_paid_satoshis: 75,
-                settle_index: database::types::NonNegativeBigint::try_from(2).unwrap(),
+                settle_index: database::types::PositiveBigint::try_from(2).unwrap(),
             }]
+        );
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn settled_from_start_paginates_so_settle_index_one_in_middle_is_never_skipped() {
+        let mut seeded = Vec::with_capacity(250);
+        for index in 1_u32..=250 {
+            let mut r_hash = vec![0_u8; 32];
+            r_hash[28..32].copy_from_slice(&index.to_be_bytes());
+            let (state, settle_index, amt_paid_sat) = match index {
+                150 => (crate::lightning::lnrpc::invoice::InvoiceState::Settled.into(), 1, 21),
+                151 => (crate::lightning::lnrpc::invoice::InvoiceState::Settled.into(), 2, 42),
+                _ => (crate::lightning::lnrpc::invoice::InvoiceState::Open.into(), 0, 0),
+            };
+            seeded.push(crate::lightning::lnrpc::Invoice {
+                memo: String::new(),
+                r_hash,
+                value: 21,
+                payment_request: format!("lnbcrt210n1p0seed{index}"),
+                expiry: 600,
+                settle_index,
+                amt_paid_sat,
+                state,
+            });
+        }
+        let hash_150: [u8; 32] = seeded[149].r_hash.clone().try_into().unwrap();
+        let hash_151: [u8; 32] = seeded[150].r_hash.clone().try_into().unwrap();
+
+        let mock = MockLnd {
+            expected_macaroon: "deadbeef".to_owned(),
+            invoices: std::sync::Arc::new(std::sync::Mutex::new(seeded)),
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
+        let server = tokio::spawn(async move {
+            tonic::transport::Server::builder()
+                .add_service(crate::lightning::lnrpc::lightning_server::LightningServer::new(mock))
+                .serve_with_incoming(incoming)
+                .await
+                .unwrap();
+        });
+
+        let macaroon: crate::lightning::LndMacaroon = "DEADBEEF".parse().unwrap();
+        let client = crate::lightning::LndClient::connect_insecure_for_test(address, macaroon);
+
+        let batch = client.settled_invoices_after(0).await.unwrap();
+        assert_eq!(
+            batch,
+            vec![
+                features::mint::SettledInvoice {
+                    payment_hash: database::queries::mint_quotes::PaymentHash::new(hash_150),
+                    amount_paid_satoshis: 21,
+                    settle_index: database::types::PositiveBigint::try_from(1).unwrap(),
+                },
+                features::mint::SettledInvoice {
+                    payment_hash: database::queries::mint_quotes::PaymentHash::new(hash_151),
+                    amount_paid_satoshis: 42,
+                    settle_index: database::types::PositiveBigint::try_from(2).unwrap(),
+                },
+            ]
         );
 
         server.abort();
