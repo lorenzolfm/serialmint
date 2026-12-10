@@ -8,6 +8,7 @@ use tracing::Instrument as _;
 #[derive(Clone)]
 pub struct Context {
     pub database: database_runtime::Database,
+    pub lightning: std::sync::Arc<dyn crate::lightning::Lightning>,
 }
 
 pub type Error = Box<dyn std::error::Error + Send + Sync>;
@@ -1325,24 +1326,24 @@ mod tests {
         assert_eq!(same.to_string(), "two handlers have the address first");
     }
 
-    static FIVE_AT_ONCE: [crate::outbox::Handler; 1] =
-        [crate::outbox::Handler::outside::<Wide<5>>()];
+    static EIGHT_AT_ONCE: [crate::outbox::Handler; 1] =
+        [crate::outbox::Handler::outside::<Wide<8>>()];
     static ONE_IN_DATABASE: [crate::outbox::Handler; 1] =
         [crate::outbox::Handler::in_database::<Third>()];
     static SERIAL_IN_DATABASE: [crate::outbox::Handler; 1] =
         [crate::outbox::Handler::in_database::<Alone>()];
 
     #[test]
-    fn slots_are_one_to_five_and_in_database_runs_one_at_most() {
-        for count in [1, 2, 5] {
+    fn slots_are_one_to_eight_and_in_database_runs_one_at_most() {
+        for count in [1, 2, 8] {
             assert_eq!(crate::outbox::Slots::new(count).map(|s| s.get().get()), Ok(count));
         }
-        for count in [0, 6, u16::MAX] {
+        for count in [0, 9, u16::MAX] {
             let error = crate::outbox::Slots::new(count).unwrap_err();
             assert_eq!(error, crate::outbox::SlotsError(count));
-            assert_eq!(error.to_string(), format!("{count} slots, where a handler runs 1 to 5"));
+            assert_eq!(error.to_string(), format!("{count} slots, where a handler runs 1 to 8"));
         }
-        for handlers in [&FIVE_AT_ONCE, &ONE_IN_DATABASE, &SERIAL_IN_DATABASE] {
+        for handlers in [&EIGHT_AT_ONCE, &ONE_IN_DATABASE, &SERIAL_IN_DATABASE] {
             assert!(crate::outbox::Outbox::new(handlers).is_ok());
         }
     }
@@ -1353,17 +1354,17 @@ mod tests {
         crate::outbox::Handler::in_database::<Third>(),
         crate::outbox::Handler::in_database::<Alone>(),
     ];
-    static SIX_IN_ALL: [crate::outbox::Handler; 2] = [
-        crate::outbox::Handler::outside::<Wide<5>>(),
+    static NINE_IN_ALL: [crate::outbox::Handler; 2] = [
+        crate::outbox::Handler::outside::<Wide<8>>(),
         crate::outbox::Handler::in_database::<Alone>(),
     ];
 
     #[test]
-    fn a_pod_runs_five_at_once_at_most_of_all_its_addresses() {
+    fn a_pod_runs_eight_at_once_at_most_of_all_its_addresses() {
         assert!(crate::outbox::Outbox::new(&FIVE_IN_ALL).is_ok());
-        let error = crate::outbox::Outbox::new(&SIX_IN_ALL).err().unwrap();
-        assert_eq!(error, crate::outbox::HandlersError::Slots(6));
-        assert_eq!(error.to_string(), "the handlers run 6 at once, where a pod runs 5 at most");
+        let error = crate::outbox::Outbox::new(&NINE_IN_ALL).err().unwrap();
+        assert_eq!(error, crate::outbox::HandlersError::Slots(9));
+        assert_eq!(error.to_string(), "the handlers run 9 at once, where a pod runs 8 at most");
     }
 
     fn room(

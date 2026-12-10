@@ -115,6 +115,16 @@ async fn info_keys_keysets_and_rotate_keyset_follow_nut01_02_06() {
     assert_eq!(
         info["nuts"],
         serde_json::json!({
+            "4": {
+                "methods": [{
+                    "method": "bolt11",
+                    "unit": "sat",
+                    "min_amount": features::mint::AMOUNT_MIN,
+                    "max_amount": features::mint::AMOUNT_MAX,
+                    "options": { "description": true },
+                }],
+                "disabled": false,
+            },
             "7": { "supported": true },
             "9": { "supported": true },
             "12": { "supported": true },

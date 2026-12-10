@@ -1,0 +1,1268 @@
+pub const AMOUNT_MIN: u64 = 1;
+
+pub const AMOUNT_MAX: u64 = 1_000_000;
+
+pub const QUOTE_LIFE: std::time::Duration = std::time::Duration::from_mins(10);
+
+pub const INVOICE_REQUEST_TIME_TO_LIVE: crate::outbox::TimeToLive =
+    crate::outbox::TimeToLive::new(std::time::Duration::from_secs(30));
+
+pub const SETTLED_BATCH_MAX: usize = 100;
+
+const _: () = assert!(crate::keysets::ARRAY_LENGTH_MAX_USIZE == 100);
+const _: () = assert!(database::queries::mint_quotes::BATCH_MAX.get() == 100);
+const _: () = assert!(database::queries::blind_signatures::BATCH_MAX_USIZE == 100);
+const _: () = assert!(SETTLED_BATCH_MAX == 100);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct QuoteId(database::types::Uuidv7);
+
+impl std::fmt::Debug for QuoteId {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("QuoteId(..)")
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InvalidQuoteId;
+
+impl std::fmt::Display for InvalidQuoteId {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("is not a valid UUIDv7 mint quote id")
+    }
+}
+
+impl std::error::Error for InvalidQuoteId {}
+
+impl QuoteId {
+    pub fn parse(text: &str) -> Result<Self, InvalidQuoteId> {
+        let parsed = uuid::Uuid::try_parse(text).map_err(|_| InvalidQuoteId)?;
+        let uuidv7 = database::types::Uuidv7::try_from(parsed).map_err(|_| InvalidQuoteId)?;
+        Ok(Self(uuidv7))
+    }
+
+    #[must_use]
+    pub fn digest(self) -> database::queries::mint_quotes::QuoteDigest {
+        database::queries::mint_quotes::QuoteDigest::from_uuidv7(self.0)
+    }
+
+    #[must_use]
+    pub fn to_hyphenated_string(self) -> String {
+        self.0.hyphenated().to_string()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MintQuoteState {
+    Unpaid,
+    Paid,
+    Issued,
+}
+
+impl MintQuoteState {
+    #[must_use]
+    pub const fn from_quote(quote: &database::queries::mint_quotes::MintQuote) -> Self {
+        match quote {
+            database::queries::mint_quotes::MintQuote::AwaitingInvoice(_)
+            | database::queries::mint_quotes::MintQuote::Unpaid(_) => Self::Unpaid,
+            database::queries::mint_quotes::MintQuote::Paid(_) => Self::Paid,
+            database::queries::mint_quotes::MintQuote::Issued(_) => Self::Issued,
+        }
+    }
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Unpaid => "UNPAID",
+            Self::Paid => "PAID",
+            Self::Issued => "ISSUED",
+        }
+    }
+}
+
+pub struct MintQuoteWatch;
+
+impl crate::watch::Watch for MintQuoteWatch {
+    const TOPIC: crate::watch::Topic = crate::watch::Topic::new("mint-quote");
+
+    type Key = database::queries::mint_quotes::QuoteDigest;
+
+    type Value = database::queries::mint_quotes::MintQuote;
+
+    fn key(text: &str) -> Option<Self::Key> {
+        database::queries::mint_quotes::QuoteDigest::from_hex(text).ok()
+    }
+
+    fn format_key(key: &Self::Key) -> String {
+        key.to_hex()
+    }
+
+    async fn read(
+        connection: &mut database::ReadConnection<'_>,
+        keys: &[Self::Key],
+    ) -> Result<crate::watch::Values<Self>, database::Error> {
+        assert!(keys.len() <= crate::watch::READ_KEYS_MAX, "{} quote digests", keys.len());
+        let quotes = database::queries::mint_quotes::find_by_digests(connection, keys).await?;
+        let versioned = quotes
+            .into_iter()
+            .map(|quote| {
+                let seconds = u64::try_from(quote.updated_at().unix_timestamp())
+                    .unwrap_or_else(|_| unreachable!("mint quote updated_at is past UNIX epoch"));
+                let version = crate::watch::Version::new(seconds);
+                (quote.quote_digest(), crate::watch::Versioned { version, value: quote })
+            })
+            .collect();
+        Ok(versioned)
+    }
+
+    fn is_last(quote: &Self::Value) -> bool {
+        matches!(quote, database::queries::mint_quotes::MintQuote::Issued(_))
+    }
+}
+
+pub async fn watch(
+    database: &database::Pool,
+    hub: &crate::watch::Hub<MintQuoteWatch>,
+    quote_digest: database::queries::mint_quotes::QuoteDigest,
+) -> Result<crate::watch::Opened<MintQuoteWatch>, database::Error> {
+    hub.open(database, quote_digest).await
+}
+
+mod quote_digest_hex {
+    pub(super) fn serialize<S: serde::Serializer>(
+        digest: &database::queries::mint_quotes::QuoteDigest,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&digest.to_hex())
+    }
+
+    pub(super) fn deserialize<'de, D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<database::queries::mint_quotes::QuoteDigest, D::Error> {
+        let text: String = serde::Deserialize::deserialize(deserializer)?;
+        database::queries::mint_quotes::QuoteDigest::from_hex(&text)
+            .map_err(serde::de::Error::custom)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct InvoiceRequested {
+    #[serde(with = "quote_digest_hex")]
+    pub quote_digest: database::queries::mint_quotes::QuoteDigest,
+}
+
+impl crate::outbox::Message for InvoiceRequested {
+    const ADDRESS: crate::outbox::Address = crate::outbox::Address::new("mint-invoice-requested");
+    const KIND: crate::outbox::Kind = crate::outbox::Kind::Expiring(INVOICE_REQUEST_TIME_TO_LIVE);
+    const CONCURRENCY: crate::outbox::Concurrency = crate::outbox::Concurrency::concurrent(4);
+}
+
+#[derive(Debug, Clone, PartialEq)]
+#[must_use]
+pub enum QuoteOutcome {
+    Quoted { quote_id: QuoteId, quote: Box<database::queries::mint_quotes::AwaitingInvoiceQuote> },
+    AmountOutOfRange,
+}
+
+pub async fn quote(
+    database: &database::Pool,
+    unit: database::queries::keysets::MintUnit,
+    amount: u64,
+    description: Option<database::queries::mint_quotes::QuoteDescription>,
+) -> Result<QuoteOutcome, database::Error> {
+    if !(AMOUNT_MIN..=AMOUNT_MAX).contains(&amount) {
+        return Ok(QuoteOutcome::AmountOutOfRange);
+    }
+    let amount_i64 =
+        i64::try_from(amount).unwrap_or_else(|_| unreachable!("AMOUNT_MAX fits in i64"));
+    let positive = database::types::PositiveBigint::try_from(amount_i64)
+        .unwrap_or_else(|_| unreachable!("AMOUNT_MIN is positive"));
+
+    let (quote_id, stored) = database
+        .write(async move |connection| {
+            let quote_id = QuoteId(database::types::Uuidv7::new(connection.now()));
+            let digest = quote_id.digest();
+            let stored = database::queries::mint_quotes::create(
+                connection,
+                digest,
+                unit,
+                positive,
+                description.as_ref(),
+                QUOTE_LIFE,
+            )
+            .await?;
+            assert_eq!(stored.amount().get(), amount);
+            assert_eq!(stored.unit(), unit);
+            let outgoing = crate::outbox::Outgoing::new(&InvoiceRequested { quote_digest: digest })
+                .unwrap_or_else(|error| {
+                    unreachable!("InvoiceRequested is small valid JSON: {error}")
+                });
+            crate::outbox::send(connection, &outgoing).await?;
+            Ok((quote_id, stored))
+        })
+        .await?;
+
+    Ok(QuoteOutcome::Quoted { quote_id, quote: Box::new(stored) })
+}
+
+#[derive(Debug, Clone, PartialEq)]
+#[must_use]
+pub enum FindQuoteOutcome {
+    Found(Box<database::queries::mint_quotes::MintQuote>),
+    NotFound,
+}
+
+pub async fn find_quote(
+    database: &database::Pool,
+    quote_id: QuoteId,
+) -> Result<FindQuoteOutcome, database::Error> {
+    let quote_digest = quote_id.digest();
+    let found = database
+        .read(async move |connection| {
+            database::queries::mint_quotes::find_by_digest(connection, quote_digest).await
+        })
+        .await?;
+    Ok(match found {
+        Some(quote) => FindQuoteOutcome::Found(Box::new(quote)),
+        None => FindQuoteOutcome::NotFound,
+    })
+}
+
+#[derive(Debug, Clone, PartialEq)]
+#[must_use]
+pub enum PendingInvoiceOutcome {
+    Pending {
+        amount: std::num::NonZeroU64,
+        description: Option<String>,
+        remaining_expiry_seconds: std::num::NonZeroU64,
+    },
+    AlreadyHasInvoice,
+    Expired,
+    NotFound,
+}
+
+pub async fn pending_invoice(
+    database: &database::Pool,
+    quote_digest: database::queries::mint_quotes::QuoteDigest,
+) -> Result<PendingInvoiceOutcome, database::Error> {
+    database
+        .read(async move |connection| {
+            let Some(quote) =
+                database::queries::mint_quotes::find_by_digest(connection, quote_digest).await?
+            else {
+                return Ok(PendingInvoiceOutcome::NotFound);
+            };
+            let database::queries::mint_quotes::MintQuote::AwaitingInvoice(awaiting) = quote else {
+                return Ok(PendingInvoiceOutcome::AlreadyHasInvoice);
+            };
+            let remaining_seconds =
+                (awaiting.expires_at() - connection.now().get()).whole_seconds();
+            let Ok(remaining_u64) = u64::try_from(remaining_seconds) else {
+                return Ok(PendingInvoiceOutcome::Expired);
+            };
+            let Some(remaining_expiry_seconds) = std::num::NonZeroU64::new(remaining_u64) else {
+                return Ok(PendingInvoiceOutcome::Expired);
+            };
+            Ok(PendingInvoiceOutcome::Pending {
+                amount: awaiting.amount(),
+                description: awaiting.description().map(str::to_owned),
+                remaining_expiry_seconds,
+            })
+        })
+        .await
+}
+
+#[derive(Debug, Clone, PartialEq)]
+#[must_use]
+pub enum RecordInvoiceOutcome {
+    Recorded(Box<database::queries::mint_quotes::UnpaidQuote>),
+    AlreadyHasInvoice(Box<database::queries::mint_quotes::MintQuote>),
+    NotFound,
+}
+
+pub async fn record_invoice(
+    database: &database::Pool,
+    quote_digest: database::queries::mint_quotes::QuoteDigest,
+    request: database::queries::mint_quotes::Bolt11Invoice,
+    payment_hash: database::queries::mint_quotes::PaymentHash,
+) -> Result<RecordInvoiceOutcome, database::Error> {
+    database
+        .write(async move |connection| {
+            let Some(quote) =
+                database::queries::mint_quotes::find_by_digest(connection, quote_digest).await?
+            else {
+                return Ok(RecordInvoiceOutcome::NotFound);
+            };
+            let database::queries::mint_quotes::MintQuote::AwaitingInvoice(awaiting) = quote else {
+                return Ok(RecordInvoiceOutcome::AlreadyHasInvoice(Box::new(quote)));
+            };
+            let updated = database::queries::mint_quotes::record_invoice(
+                connection,
+                &awaiting,
+                &request,
+                payment_hash,
+            )
+            .await?;
+            assert_eq!(updated.quote_digest(), quote_digest);
+            assert_eq!(updated.payment_hash(), payment_hash);
+            crate::watch::changed::<MintQuoteWatch>(connection, &quote_digest).await?;
+            Ok(RecordInvoiceOutcome::Recorded(Box::new(updated)))
+        })
+        .await
+}
+
+pub async fn read_cursor(database: &database::Pool) -> Result<u64, database::Error> {
+    let cursor = database
+        .read(async |connection| database::queries::lightning_cursor::read(connection).await)
+        .await?;
+    Ok(cursor.map_or(0, |cursor| cursor.settle_index().get()))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SettledInvoice {
+    pub payment_hash: database::queries::mint_quotes::PaymentHash,
+    pub amount_paid_satoshis: u64,
+    pub settle_index: database::types::PositiveBigint,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[must_use]
+pub struct PaidOutcome {
+    pub credited: usize,
+    pub cursor: Option<u64>,
+}
+
+pub async fn paid(
+    database: &database::Pool,
+    settled: Vec<SettledInvoice>,
+) -> Result<PaidOutcome, database::Error> {
+    assert!(
+        settled.len() <= SETTLED_BATCH_MAX,
+        "settled batch {} exceeds SETTLED_BATCH_MAX",
+        settled.len()
+    );
+    let Some(max_settle_index_raw) = settled.iter().map(|invoice| *invoice.settle_index).max()
+    else {
+        return Ok(PaidOutcome { credited: 0, cursor: None });
+    };
+    let max_settle_index_stored = database::types::PositiveBigint::try_from(max_settle_index_raw)
+        .unwrap_or_else(|_| unreachable!("settle_index is positive"));
+
+    let mut amount_by_hash = std::collections::HashMap::with_capacity(settled.len());
+    let mut unique_hashes = Vec::with_capacity(settled.len());
+    for invoice in &settled {
+        if invoice.amount_paid_satoshis == 0 {
+            continue;
+        }
+        match amount_by_hash.entry(invoice.payment_hash) {
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                slot.insert(invoice.amount_paid_satoshis);
+                unique_hashes.push(invoice.payment_hash);
+            },
+            std::collections::hash_map::Entry::Occupied(mut slot) => {
+                let current = *slot.get();
+                if invoice.amount_paid_satoshis > current {
+                    slot.insert(invoice.amount_paid_satoshis);
+                }
+            },
+        }
+    }
+    assert!(unique_hashes.len() <= settled.len());
+
+    database
+        .write(async move |connection| {
+            let mut quotes =
+                database::queries::mint_quotes::find_by_payment_hashes(connection, &unique_hashes)
+                    .await?;
+            quotes.sort_unstable_by_key(|quote| *quote.id());
+
+            let mut credited = 0_usize;
+            for quote in &quotes {
+                let database::queries::mint_quotes::MintQuote::Unpaid(unpaid) = quote else {
+                    continue;
+                };
+                assert_eq!(
+                    unpaid.unit(),
+                    database::queries::keysets::MintUnit::Sat,
+                    "satoshi payment credited only to sat quotes"
+                );
+                let Some(&amount_paid_satoshis) = amount_by_hash.get(&unpaid.payment_hash()) else {
+                    continue;
+                };
+                let credit_amount = amount_paid_satoshis.min(unpaid.amount().get());
+                let credit_i64 = i64::try_from(credit_amount)
+                    .unwrap_or_else(|_| unreachable!("quote amount fits in i64"));
+                let credit_positive = database::types::PositiveBigint::try_from(credit_i64)
+                    .unwrap_or_else(|_| unreachable!("credit_amount is positive"));
+                let updated =
+                    database::queries::mint_quotes::mark_paid(connection, unpaid, credit_positive)
+                        .await?;
+                crate::watch::changed::<MintQuoteWatch>(connection, &updated.quote_digest())
+                    .await?;
+                credited += 1;
+            }
+            assert!(credited <= quotes.len());
+
+            let cursor =
+                database::queries::lightning_cursor::advance(connection, max_settle_index_stored)
+                    .await?;
+            Ok(PaidOutcome { credited, cursor: Some(cursor.settle_index().get()) })
+        })
+        .await
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[must_use]
+pub enum MintOutcome {
+    Minted(Vec<crate::swap::IssuedSignature>),
+    DuplicateOutputs,
+    NotFound,
+    NotPaid,
+    Expired,
+    AlreadyIssued,
+    UnknownKeyset,
+    InactiveKeyset,
+    MultipleUnits,
+    UnitMismatch,
+    Unbalanced,
+    AlreadySigned,
+}
+
+#[derive(Debug)]
+pub enum MintError {
+    Database(database::Error),
+    Derivation(crate::keysets::KeysetDerivationError),
+    Dleq(cashu::DleqError),
+    CryptoCancelled(tokio::task::JoinError),
+}
+
+impl std::fmt::Display for MintError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Database(error) => write!(formatter, "minting proofs: {error}"),
+            Self::Derivation(error) => std::fmt::Display::fmt(error, formatter),
+            Self::Dleq(error) => std::fmt::Display::fmt(error, formatter),
+            Self::CryptoCancelled(error) => {
+                write!(formatter, "mint cryptography was cancelled: {error}")
+            },
+        }
+    }
+}
+
+impl std::error::Error for MintError {}
+
+struct StagedMint {
+    quote_digest: database::queries::mint_quotes::QuoteDigest,
+    outputs: crate::swap::SwapBatch<crate::swap::BlindedMessageInput>,
+    blinded_messages: crate::swap::QueryBatch<cashu::Point>,
+    output_sum: u64,
+}
+
+enum StageOutcome {
+    Staged(StagedMint),
+    Refused(MintOutcome),
+}
+
+enum PreflightOutcome {
+    Ready(crate::swap::SwapBatch<database::queries::keysets::ActiveKeyset>),
+    Refused(MintOutcome),
+}
+
+struct SignedMint {
+    new_signatures: crate::swap::SwapBatch<database::queries::blind_signatures::NewBlindSignature>,
+    issued: Vec<crate::swap::IssuedSignature>,
+    output_keyset_ids: Vec<database::queries::keysets::KeysetIdV2>,
+}
+
+enum CommitOutcome {
+    Committed,
+    Refused(MintOutcome),
+}
+
+fn stage_mint(
+    quote_digest: database::queries::mint_quotes::QuoteDigest,
+    outputs: crate::swap::SwapBatch<crate::swap::BlindedMessageInput>,
+) -> StageOutcome {
+    let mut blinded_messages = Vec::with_capacity(outputs.len());
+    let mut seen_outputs = std::collections::HashSet::with_capacity(outputs.len());
+    let mut output_sum: u64 = 0;
+    for output in outputs.iter() {
+        output_sum = output_sum
+            .checked_add(output.amount.get())
+            .unwrap_or_else(|| unreachable!("ARRAY_LENGTH_MAX * DENOMINATION_MAX fits in u64"));
+        if !seen_outputs.insert(output.blinded_message.to_compressed_bytes()) {
+            return StageOutcome::Refused(MintOutcome::DuplicateOutputs);
+        }
+        blinded_messages.push(output.blinded_message);
+    }
+    assert_eq!(blinded_messages.len(), outputs.len());
+    assert!(output_sum > 0, "every denomination is at least one");
+    let blinded_messages = crate::swap::QueryBatch::try_from_vec(blinded_messages)
+        .unwrap_or_else(|_| unreachable!("outputs are bounded by ARRAY_LENGTH_MAX"));
+    StageOutcome::Staged(StagedMint { quote_digest, outputs, blinded_messages, output_sum })
+}
+
+fn check_mintable(
+    quote: &database::queries::mint_quotes::MintQuote,
+    now: time::OffsetDateTime,
+    output_sum: u64,
+) -> Result<&database::queries::mint_quotes::PaidQuote, MintOutcome> {
+    assert!(output_sum > 0);
+    match quote {
+        database::queries::mint_quotes::MintQuote::Issued(_) => Err(MintOutcome::AlreadyIssued),
+        database::queries::mint_quotes::MintQuote::AwaitingInvoice(_)
+        | database::queries::mint_quotes::MintQuote::Unpaid(_) => {
+            if now >= quote.expires_at() {
+                Err(MintOutcome::Expired)
+            } else {
+                Err(MintOutcome::NotPaid)
+            }
+        },
+        database::queries::mint_quotes::MintQuote::Paid(paid) => {
+            if output_sum > paid.mintable_amount().get() {
+                Err(MintOutcome::Unbalanced)
+            } else {
+                Ok(paid)
+            }
+        },
+    }
+}
+
+async fn mint_preflight(
+    connection: &mut database::ReadConnection<'_>,
+    staged: &StagedMint,
+) -> Result<PreflightOutcome, database::Error> {
+    let Some(quote) =
+        database::queries::mint_quotes::find_by_digest(connection, staged.quote_digest).await?
+    else {
+        return Ok(PreflightOutcome::Refused(MintOutcome::NotFound));
+    };
+    let paid = match check_mintable(&quote, connection.now().get(), staged.output_sum) {
+        Ok(paid) => paid,
+        Err(refused) => return Ok(PreflightOutcome::Refused(refused)),
+    };
+
+    let keysets_list = database::queries::keysets::list(connection).await?;
+    let keysets: std::collections::HashMap<
+        database::queries::keysets::KeysetIdV2,
+        database::queries::keysets::Keyset,
+    > = keysets_list.into_iter().map(|keyset| (keyset.keyset_id(), keyset)).collect();
+
+    let mut output_keysets: Vec<database::queries::keysets::ActiveKeyset> =
+        Vec::with_capacity(staged.outputs.len());
+    for output in staged.outputs.iter() {
+        let Ok(keyset_id) = database::queries::keysets::KeysetIdV2::try_from(output.keyset_id)
+        else {
+            return Ok(PreflightOutcome::Refused(MintOutcome::UnknownKeyset));
+        };
+        let Some(keyset) = keysets.get(&keyset_id).copied() else {
+            return Ok(PreflightOutcome::Refused(MintOutcome::UnknownKeyset));
+        };
+        let database::queries::keysets::Keyset::Active(active) = keyset else {
+            return Ok(PreflightOutcome::Refused(MintOutcome::InactiveKeyset));
+        };
+        if let Some(first) = output_keysets.first()
+            && first.unit() != active.unit()
+        {
+            return Ok(PreflightOutcome::Refused(MintOutcome::MultipleUnits));
+        }
+        output_keysets.push(active);
+    }
+    let output_keysets = crate::swap::SwapBatch::try_from_vec(output_keysets)
+        .unwrap_or_else(|_| unreachable!("output_keysets came from SwapBatch"));
+    assert_eq!(output_keysets.len(), staged.outputs.len());
+    if output_keysets.first().unit() != paid.unit() {
+        return Ok(PreflightOutcome::Refused(MintOutcome::UnitMismatch));
+    }
+
+    let existing_signatures = database::queries::blind_signatures::find_by_blinded_messages(
+        connection,
+        &staged.blinded_messages,
+    )
+    .await?;
+    if !existing_signatures.is_empty() {
+        return Ok(PreflightOutcome::Refused(MintOutcome::AlreadySigned));
+    }
+
+    Ok(PreflightOutcome::Ready(output_keysets))
+}
+
+fn mint_sign(
+    mint_keys: &crate::keysets::MintKeys,
+    staged: &StagedMint,
+    output_keysets: &crate::swap::SwapBatch<database::queries::keysets::ActiveKeyset>,
+) -> Result<SignedMint, MintError> {
+    assert_eq!(output_keysets.len(), staged.outputs.len());
+
+    let mut derived_cache: std::collections::HashMap<
+        database::queries::keysets::KeysetIdV2,
+        std::sync::Arc<crate::keysets::DerivedKeyset>,
+    > = std::collections::HashMap::new();
+    let mut output_keyset_ids = Vec::with_capacity(output_keysets.len());
+    for active in output_keysets.iter() {
+        if let std::collections::hash_map::Entry::Vacant(vacant) =
+            derived_cache.entry(active.keyset_id())
+        {
+            let derived = mint_keys.active_keyset_for(active).map_err(MintError::Derivation)?;
+            vacant.insert(derived);
+            output_keyset_ids.push(active.keyset_id());
+        }
+    }
+
+    let mut new_signatures = Vec::with_capacity(staged.outputs.len());
+    let mut issued = Vec::with_capacity(staged.outputs.len());
+    for (output, active) in staged.outputs.iter().zip(output_keysets.iter()) {
+        let derived = &derived_cache[&active.keyset_id()];
+        let secret_key = derived.secret_key(output.amount);
+        let signed =
+            cashu::sign_with_dleq(secret_key, &output.blinded_message).map_err(MintError::Dleq)?;
+        new_signatures.push(database::queries::blind_signatures::NewBlindSignature::new(
+            active,
+            output.blinded_message,
+            output.amount,
+            signed,
+        ));
+        issued.push(crate::swap::IssuedSignature {
+            amount: output.amount,
+            keyset_id: active.keyset_id(),
+            blinded_signature: signed.blinded_signature,
+            dleq: signed.dleq,
+        });
+    }
+
+    let mut new_signatures = crate::swap::SwapBatch::try_from_vec(new_signatures)
+        .unwrap_or_else(|_| unreachable!("new_signatures came from SwapBatch"));
+    new_signatures
+        .sort_unstable_by_key(|signature| signature.blinded_message().to_compressed_bytes());
+
+    assert_eq!(new_signatures.len(), staged.outputs.len());
+    assert_eq!(issued.len(), staged.outputs.len());
+    assert!(new_signatures.windows(2).all(|pair| {
+        pair[0].blinded_message().to_compressed_bytes()
+            < pair[1].blinded_message().to_compressed_bytes()
+    }));
+    let signatures_sum: u64 = new_signatures
+        .iter()
+        .try_fold(0_u64, |total, signature| total.checked_add(signature.amount().get()))
+        .unwrap_or_else(|| unreachable!("ARRAY_LENGTH_MAX * DENOMINATION_MAX fits in u64"));
+    assert_eq!(signatures_sum, staged.output_sum);
+
+    Ok(SignedMint { new_signatures, issued, output_keyset_ids })
+}
+
+async fn mint_commit(
+    connection: &mut database::WriteConnection<'_>,
+    staged: &StagedMint,
+    signed: &SignedMint,
+) -> Result<CommitOutcome, database::Error> {
+    let Some(quote) =
+        database::queries::mint_quotes::find_by_digest(connection, staged.quote_digest).await?
+    else {
+        return Ok(CommitOutcome::Refused(MintOutcome::NotFound));
+    };
+    let paid = match check_mintable(&quote, connection.now().get(), staged.output_sum) {
+        Ok(paid) => paid,
+        Err(refused) => return Ok(CommitOutcome::Refused(refused)),
+    };
+
+    let active_keysets = database::queries::keysets::list_active(connection).await?;
+    for required_id in &signed.output_keyset_ids {
+        if !active_keysets.iter().any(|active| active.keyset_id() == *required_id) {
+            return Ok(CommitOutcome::Refused(MintOutcome::InactiveKeyset));
+        }
+    }
+
+    let existing_signatures = database::queries::blind_signatures::find_by_blinded_messages(
+        connection,
+        &staged.blinded_messages,
+    )
+    .await?;
+    if !existing_signatures.is_empty() {
+        return Ok(CommitOutcome::Refused(MintOutcome::AlreadySigned));
+    }
+
+    database::queries::blind_signatures::insert_batch(
+        connection,
+        &signed.new_signatures,
+        Some(paid.id()),
+    )
+    .await?;
+
+    let next_issued = paid
+        .amount_issued()
+        .checked_add(staged.output_sum)
+        .unwrap_or_else(|| unreachable!("output_sum <= mintable_amount"));
+    assert!(next_issued <= paid.amount_paid().get());
+    let next_issued_i64 =
+        i64::try_from(next_issued).unwrap_or_else(|_| unreachable!("amount fits in i64"));
+    let next_issued_positive = database::types::PositiveBigint::try_from(next_issued_i64)
+        .unwrap_or_else(|_| unreachable!("next_issued is positive"));
+    let updated =
+        database::queries::mint_quotes::record_issuance(connection, paid, next_issued_positive)
+            .await?;
+    assert_eq!(updated.amount_issued(), next_issued);
+    crate::watch::changed::<MintQuoteWatch>(connection, &staged.quote_digest).await?;
+
+    Ok(CommitOutcome::Committed)
+}
+
+pub async fn mint(
+    database: &database::Pool,
+    mint_keys: &std::sync::Arc<crate::keysets::MintKeys>,
+    quote_id: QuoteId,
+    outputs: crate::swap::SwapBatch<crate::swap::BlindedMessageInput>,
+) -> Result<MintOutcome, MintError> {
+    let outputs_count = outputs.len();
+    let staged = match stage_mint(quote_id.digest(), outputs) {
+        StageOutcome::Staged(staged) => std::sync::Arc::new(staged),
+        StageOutcome::Refused(outcome) => return Ok(outcome),
+    };
+
+    let staged_for_preflight = std::sync::Arc::clone(&staged);
+    let preflight = database
+        .read(async move |connection| mint_preflight(connection, &staged_for_preflight).await)
+        .await
+        .map_err(MintError::Database)?;
+    let output_keysets = match preflight {
+        PreflightOutcome::Ready(output_keysets) => output_keysets,
+        PreflightOutcome::Refused(outcome) => return Ok(outcome),
+    };
+
+    let owned_mint_keys = std::sync::Arc::clone(mint_keys);
+    let staged_for_sign = std::sync::Arc::clone(&staged);
+    let signed = crate::admins::off_the_workers(move || {
+        mint_sign(&owned_mint_keys, &staged_for_sign, &output_keysets)
+    })
+    .await
+    .map_err(|cancelled| MintError::CryptoCancelled(cancelled.0))??;
+    let signed = std::sync::Arc::new(signed);
+
+    let signed_for_commit = std::sync::Arc::clone(&signed);
+    let written = database
+        .write(async move |connection| mint_commit(connection, &staged, &signed_for_commit).await)
+        .await;
+
+    match written {
+        Ok(CommitOutcome::Committed) => {
+            assert_eq!(signed.issued.len(), outputs_count);
+            Ok(MintOutcome::Minted(signed.issued.clone()))
+        },
+        Ok(CommitOutcome::Refused(outcome)) => Ok(outcome),
+        Err(error) => {
+            if error.unique_violation_constraint()
+                == Some(database::queries::blind_signatures::PRIMARY_KEY_CONSTRAINT)
+            {
+                return Ok(MintOutcome::AlreadySigned);
+            }
+            Err(MintError::Database(error))
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    const CONNECTION_WAIT_MAX: database::WaitTimeout =
+        database::WaitTimeout::new(std::time::Duration::from_secs(10)).unwrap();
+
+    const START_UNIX: i64 = 1_762_600_000;
+
+    async fn setup_with_clock(
+        connections: u16,
+        clock: std::sync::Arc<dyn Fn() -> time::OffsetDateTime + Send + Sync>,
+    ) -> (
+        database::testing::TestDatabase,
+        database::Pool,
+        std::sync::Arc<crate::keysets::MintKeys>,
+        database::queries::keysets::ActiveKeyset,
+    ) {
+        let test_database = database::testing::test_database().await;
+        let database = database::testing::pool_with_clock(
+            test_database.url(),
+            std::num::NonZeroU16::new(connections).unwrap(),
+            CONNECTION_WAIT_MAX,
+            clock,
+        )
+        .unwrap();
+        let mint_keys =
+            std::sync::Arc::new(crate::keysets::MintKeys::new(cashu::testing::seed()).unwrap());
+        let booted = crate::keysets::boot(&database, &mint_keys).await.unwrap();
+        let crate::keysets::BootOutcome::CreatedInitial(keyset) = booted else {
+            panic!("expected initial keyset creation: {booted:?}");
+        };
+        (test_database, database, mint_keys, keyset)
+    }
+
+    async fn setup(
+        connections: u16,
+    ) -> (
+        database::testing::TestDatabase,
+        database::Pool,
+        std::sync::Arc<crate::keysets::MintKeys>,
+        database::queries::keysets::ActiveKeyset,
+    ) {
+        let now = time::OffsetDateTime::from_unix_timestamp(START_UNIX).unwrap();
+        setup_with_clock(connections, std::sync::Arc::new(move || now)).await
+    }
+
+    fn make_output(
+        keyset_id: cashu::KeysetId,
+        amount: u64,
+        label: &str,
+    ) -> (crate::swap::BlindedMessageInput, cashu::Scalar, String) {
+        let secret = format!("mint-secret-{label}");
+        let mut blinding_bytes = [0_u8; 32];
+        for (slot, byte) in blinding_bytes.iter_mut().zip(label.as_bytes().iter().cycle()) {
+            *slot = byte.wrapping_add(17);
+        }
+        blinding_bytes[0] |= 1;
+        let blinding = cashu::Scalar::from_bytes(&blinding_bytes).unwrap();
+        let blinded_message = cashu::blind(secret.as_bytes(), &blinding).unwrap();
+        let amount = database::queries::Denomination::new(amount).unwrap();
+        (crate::swap::BlindedMessageInput { amount, keyset_id, blinded_message }, blinding, secret)
+    }
+
+    fn batch(
+        outputs: Vec<crate::swap::BlindedMessageInput>,
+    ) -> crate::swap::SwapBatch<crate::swap::BlindedMessageInput> {
+        crate::swap::SwapBatch::try_from_vec(outputs).unwrap()
+    }
+
+    fn public_key_for(
+        mint_keys: &crate::keysets::MintKeys,
+        keyset: &database::queries::keysets::ActiveKeyset,
+        amount: u64,
+    ) -> cashu::Point {
+        let derived = mint_keys.active_keyset_for(keyset).unwrap();
+        derived.secret_key(database::queries::Denomination::new(amount).unwrap()).public_key()
+    }
+
+    #[tokio::test]
+    async fn quote_record_invoice_paid_and_partial_then_full_mint_with_dleq() {
+        let (_test_database, database, mint_keys, keyset) = setup(2).await;
+
+        assert_eq!(
+            crate::mint::quote(&database, database::queries::keysets::MintUnit::Sat, 0, None)
+                .await
+                .unwrap(),
+            crate::mint::QuoteOutcome::AmountOutOfRange
+        );
+        assert_eq!(
+            crate::mint::quote(
+                &database,
+                database::queries::keysets::MintUnit::Sat,
+                crate::mint::AMOUNT_MAX + 1,
+                None
+            )
+            .await
+            .unwrap(),
+            crate::mint::QuoteOutcome::AmountOutOfRange
+        );
+
+        let description =
+            database::queries::mint_quotes::QuoteDescription::new("latte".to_owned()).unwrap();
+        let crate::mint::QuoteOutcome::Quoted { quote_id, quote } = crate::mint::quote(
+            &database,
+            database::queries::keysets::MintUnit::Sat,
+            10,
+            Some(description),
+        )
+        .await
+        .unwrap() else {
+            panic!("expected quoted");
+        };
+        assert_eq!(format!("{quote_id:?}"), "QuoteId(..)");
+        assert_eq!(quote.amount().get(), 10);
+        assert_eq!(quote.description(), Some("latte"));
+        assert_eq!(
+            crate::mint::MintQuoteState::from_quote(
+                &database::queries::mint_quotes::MintQuote::from((*quote).clone())
+            ),
+            crate::mint::MintQuoteState::Unpaid
+        );
+
+        let (output_eight, blinding_eight, _secret_eight) =
+            make_output(keyset.keyset_id().get(), 8, "eight");
+        let (output_two, blinding_two, _secret_two) =
+            make_output(keyset.keyset_id().get(), 2, "two");
+
+        assert_eq!(
+            crate::mint::mint(&database, &mint_keys, quote_id, batch(vec![output_eight]))
+                .await
+                .unwrap(),
+            crate::mint::MintOutcome::NotPaid
+        );
+
+        let invoice = database::queries::mint_quotes::Bolt11Invoice::new(
+            "lnbc100n1p0mintfeaturetest".to_owned(),
+        )
+        .unwrap();
+        let payment_hash = database::queries::mint_quotes::PaymentHash::new([0x33; 32]);
+        let recorded = crate::mint::record_invoice(
+            &database,
+            quote_id.digest(),
+            invoice.clone(),
+            payment_hash,
+        )
+        .await
+        .unwrap();
+        let crate::mint::RecordInvoiceOutcome::Recorded(with_invoice) = recorded else {
+            panic!("expected Recorded: {recorded:?}");
+        };
+        assert_eq!(with_invoice.request(), &invoice);
+        assert!(with_invoice.updated_at().unix_timestamp() > quote.updated_at().unix_timestamp());
+
+        let idempotent =
+            crate::mint::record_invoice(&database, quote_id.digest(), invoice, payment_hash)
+                .await
+                .unwrap();
+        assert!(matches!(idempotent, crate::mint::RecordInvoiceOutcome::AlreadyHasInvoice(_)));
+
+        let index_42 = database::types::PositiveBigint::try_from(42).unwrap();
+        let paid = crate::mint::paid(
+            &database,
+            vec![crate::mint::SettledInvoice {
+                payment_hash,
+                amount_paid_satoshis: 10,
+                settle_index: index_42,
+            }],
+        )
+        .await
+        .unwrap();
+        assert_eq!(paid, crate::mint::PaidOutcome { credited: 1, cursor: Some(42) });
+        assert_eq!(crate::mint::read_cursor(&database).await.unwrap(), 42);
+
+        let crate::mint::FindQuoteOutcome::Found(after_paid) =
+            crate::mint::find_quote(&database, quote_id).await.unwrap()
+        else {
+            panic!("expected quote");
+        };
+        assert_eq!(
+            crate::mint::MintQuoteState::from_quote(&after_paid),
+            crate::mint::MintQuoteState::Paid
+        );
+        assert!(!<crate::mint::MintQuoteWatch as crate::watch::Watch>::is_last(&after_paid));
+        assert!(
+            after_paid.updated_at().unix_timestamp() > with_invoice.updated_at().unix_timestamp()
+        );
+
+        let first_mint =
+            crate::mint::mint(&database, &mint_keys, quote_id, batch(vec![output_eight]))
+                .await
+                .unwrap();
+        let crate::mint::MintOutcome::Minted(first_signatures) = first_mint else {
+            panic!("expected Minted: {first_mint:?}");
+        };
+        assert_eq!(first_signatures.len(), 1);
+        let public_key_eight = public_key_for(&mint_keys, &keyset, 8);
+        cashu::verify_dleq_blind_signature(
+            cashu::BlindSignature {
+                mint_public_key: &public_key_eight,
+                blinded_message: &output_eight.blinded_message,
+                blinded_signature: &first_signatures[0].blinded_signature,
+            },
+            &first_signatures[0].dleq,
+        )
+        .unwrap();
+        assert!(
+            cashu::unblind(
+                &first_signatures[0].blinded_signature,
+                &blinding_eight,
+                &public_key_eight,
+            )
+            .is_ok()
+        );
+
+        assert_eq!(
+            crate::mint::mint(&database, &mint_keys, quote_id, batch(vec![output_eight]))
+                .await
+                .unwrap(),
+            crate::mint::MintOutcome::Unbalanced
+        );
+
+        let crate::mint::FindQuoteOutcome::Found(after_partial) =
+            crate::mint::find_quote(&database, quote_id).await.unwrap()
+        else {
+            panic!("expected quote");
+        };
+        assert_eq!(after_partial.amount_issued(), 8);
+        assert_eq!(
+            crate::mint::MintQuoteState::from_quote(&after_partial),
+            crate::mint::MintQuoteState::Paid
+        );
+        assert!(!<crate::mint::MintQuoteWatch as crate::watch::Watch>::is_last(&after_partial));
+        assert!(
+            after_partial.updated_at().unix_timestamp() > after_paid.updated_at().unix_timestamp()
+        );
+
+        let second_mint =
+            crate::mint::mint(&database, &mint_keys, quote_id, batch(vec![output_two]))
+                .await
+                .unwrap();
+        let crate::mint::MintOutcome::Minted(second_signatures) = second_mint else {
+            panic!("expected Minted: {second_mint:?}");
+        };
+        let public_key_two = public_key_for(&mint_keys, &keyset, 2);
+        assert!(
+            cashu::unblind(
+                &second_signatures[0].blinded_signature,
+                &blinding_two,
+                &public_key_two,
+            )
+            .is_ok()
+        );
+
+        let crate::mint::FindQuoteOutcome::Found(after_full) =
+            crate::mint::find_quote(&database, quote_id).await.unwrap()
+        else {
+            panic!("expected quote");
+        };
+        assert_eq!(after_full.amount_issued(), 10);
+        assert_eq!(
+            crate::mint::MintQuoteState::from_quote(&after_full),
+            crate::mint::MintQuoteState::Issued
+        );
+        assert!(<crate::mint::MintQuoteWatch as crate::watch::Watch>::is_last(&after_full));
+        assert!(
+            after_full.updated_at().unix_timestamp() > after_partial.updated_at().unix_timestamp()
+        );
+
+        let (extra, _, _) = make_output(keyset.keyset_id().get(), 1, "extra");
+        assert_eq!(
+            crate::mint::mint(&database, &mint_keys, quote_id, batch(vec![extra])).await.unwrap(),
+            crate::mint::MintOutcome::AlreadyIssued
+        );
+    }
+
+    #[tokio::test]
+    async fn expired_unpaid_quote_is_refused_but_paid_quote_mints_after_expiry() {
+        let current = std::sync::Arc::new(std::sync::atomic::AtomicI64::new(START_UNIX));
+        let clock_ref = std::sync::Arc::clone(&current);
+        let clock = std::sync::Arc::new(move || {
+            time::OffsetDateTime::from_unix_timestamp(
+                clock_ref.load(std::sync::atomic::Ordering::SeqCst),
+            )
+            .unwrap()
+        });
+        let (_test_database, database, mint_keys, keyset) = setup_with_clock(2, clock).await;
+
+        let crate::mint::QuoteOutcome::Quoted { quote_id: unpaid_id, .. } =
+            crate::mint::quote(&database, database::queries::keysets::MintUnit::Sat, 4, None)
+                .await
+                .unwrap()
+        else {
+            panic!("expected quoted");
+        };
+        let crate::mint::QuoteOutcome::Quoted { quote_id: paid_id, .. } =
+            crate::mint::quote(&database, database::queries::keysets::MintUnit::Sat, 4, None)
+                .await
+                .unwrap()
+        else {
+            panic!("expected quoted");
+        };
+        let invoice =
+            database::queries::mint_quotes::Bolt11Invoice::new("lnbc40n1p0late".to_owned())
+                .unwrap();
+        let payment_hash = database::queries::mint_quotes::PaymentHash::new([0x44; 32]);
+        assert!(matches!(
+            crate::mint::record_invoice(&database, paid_id.digest(), invoice, payment_hash)
+                .await
+                .unwrap(),
+            crate::mint::RecordInvoiceOutcome::Recorded(_)
+        ));
+        let index_one = database::types::PositiveBigint::try_from(1).unwrap();
+        let settled = crate::mint::paid(
+            &database,
+            vec![crate::mint::SettledInvoice {
+                payment_hash,
+                amount_paid_satoshis: 4,
+                settle_index: index_one,
+            }],
+        )
+        .await
+        .unwrap();
+        assert_eq!(settled.credited, 1);
+
+        current.store(START_UNIX + 3600, std::sync::atomic::Ordering::SeqCst);
+
+        let (output_unpaid, _, _) = make_output(keyset.keyset_id().get(), 4, "expired-unpaid");
+        assert_eq!(
+            crate::mint::mint(&database, &mint_keys, unpaid_id, batch(vec![output_unpaid]))
+                .await
+                .unwrap(),
+            crate::mint::MintOutcome::Expired
+        );
+
+        let (output_paid, _, _) = make_output(keyset.keyset_id().get(), 4, "expired-but-paid");
+        let minted = crate::mint::mint(&database, &mint_keys, paid_id, batch(vec![output_paid]))
+            .await
+            .unwrap();
+        let crate::mint::MintOutcome::Minted(signatures) = minted else {
+            panic!("expected Minted for expired-but-paid quote, got {minted:?}");
+        };
+        assert_eq!(signatures.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn paid_is_idempotent_caps_overpayments_and_mint_refuses_every_invalid_request() {
+        let (_test_database, database, mint_keys, keyset) = setup(2).await;
+        let crate::mint::QuoteOutcome::Quoted { quote_id, .. } =
+            crate::mint::quote(&database, database::queries::keysets::MintUnit::Sat, 8, None)
+                .await
+                .unwrap()
+        else {
+            panic!("expected quoted");
+        };
+        let invoice =
+            database::queries::mint_quotes::Bolt11Invoice::new("lnbc80n1p0errors".to_owned())
+                .unwrap();
+        let payment_hash = database::queries::mint_quotes::PaymentHash::new([0x66; 32]);
+        let unknown_hash = database::queries::mint_quotes::PaymentHash::new([0x77; 32]);
+        assert!(matches!(
+            crate::mint::record_invoice(&database, quote_id.digest(), invoice, payment_hash)
+                .await
+                .unwrap(),
+            crate::mint::RecordInvoiceOutcome::Recorded(_)
+        ));
+
+        let index_five = database::types::PositiveBigint::try_from(5).unwrap();
+        let index_six = database::types::PositiveBigint::try_from(6).unwrap();
+        let first_paid = crate::mint::paid(
+            &database,
+            vec![
+                crate::mint::SettledInvoice {
+                    payment_hash: unknown_hash,
+                    amount_paid_satoshis: 100,
+                    settle_index: index_five,
+                },
+                crate::mint::SettledInvoice {
+                    payment_hash,
+                    amount_paid_satoshis: 999,
+                    settle_index: index_six,
+                },
+            ],
+        )
+        .await
+        .unwrap();
+        assert_eq!(first_paid, crate::mint::PaidOutcome { credited: 1, cursor: Some(6) });
+
+        let crate::mint::FindQuoteOutcome::Found(capped) =
+            crate::mint::find_quote(&database, quote_id).await.unwrap()
+        else {
+            panic!("expected quote");
+        };
+        assert_eq!(capped.amount_paid(), 8);
+
+        let replayed = crate::mint::paid(
+            &database,
+            vec![crate::mint::SettledInvoice {
+                payment_hash,
+                amount_paid_satoshis: 8,
+                settle_index: index_six,
+            }],
+        )
+        .await
+        .unwrap();
+        assert_eq!(replayed, crate::mint::PaidOutcome { credited: 0, cursor: Some(6) });
+
+        let (duplicate, _, _) = make_output(keyset.keyset_id().get(), 4, "dup");
+        assert_eq!(
+            crate::mint::mint(&database, &mint_keys, quote_id, batch(vec![duplicate, duplicate]))
+                .await
+                .unwrap(),
+            crate::mint::MintOutcome::DuplicateOutputs
+        );
+
+        let unknown_quote =
+            crate::mint::QuoteId::parse("0190a1b2-c3d4-7e5f-8a6b-7c8d9e0f1a2b").unwrap();
+        assert_eq!(
+            crate::mint::mint(&database, &mint_keys, unknown_quote, batch(vec![duplicate]))
+                .await
+                .unwrap(),
+            crate::mint::MintOutcome::NotFound
+        );
+
+        let unknown_keyset_id = cashu::KeysetId::from_hex("00ffffffffffffff").unwrap();
+        let (unknown_keyset_output, _, _) = make_output(unknown_keyset_id, 4, "unknown-ks");
+        assert_eq!(
+            crate::mint::mint(&database, &mint_keys, quote_id, batch(vec![unknown_keyset_output]))
+                .await
+                .unwrap(),
+            crate::mint::MintOutcome::UnknownKeyset
+        );
+
+        let minted_half =
+            crate::mint::mint(&database, &mint_keys, quote_id, batch(vec![duplicate]))
+                .await
+                .unwrap();
+        assert!(matches!(minted_half, crate::mint::MintOutcome::Minted(_)));
+
+        assert_eq!(
+            crate::mint::mint(&database, &mint_keys, quote_id, batch(vec![duplicate]))
+                .await
+                .unwrap(),
+            crate::mint::MintOutcome::AlreadySigned
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_double_mint_on_one_quote_succeeds_once() {
+        let (_test_database, database, mint_keys, keyset) = setup(8).await;
+        let crate::mint::QuoteOutcome::Quoted { quote_id, .. } =
+            crate::mint::quote(&database, database::queries::keysets::MintUnit::Sat, 8, None)
+                .await
+                .unwrap()
+        else {
+            panic!("expected quoted");
+        };
+        let invoice =
+            database::queries::mint_quotes::Bolt11Invoice::new("lnbc80n1p0race".to_owned())
+                .unwrap();
+        let payment_hash = database::queries::mint_quotes::PaymentHash::new([0x55; 32]);
+        assert!(matches!(
+            crate::mint::record_invoice(&database, quote_id.digest(), invoice, payment_hash)
+                .await
+                .unwrap(),
+            crate::mint::RecordInvoiceOutcome::Recorded(_)
+        ));
+        let index_one = database::types::PositiveBigint::try_from(1).unwrap();
+        let settled = crate::mint::paid(
+            &database,
+            vec![crate::mint::SettledInvoice {
+                payment_hash,
+                amount_paid_satoshis: 8,
+                settle_index: index_one,
+            }],
+        )
+        .await
+        .unwrap();
+        assert_eq!(settled.credited, 1);
+
+        let workers = 8;
+        let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(workers));
+        let mut tasks = tokio::task::JoinSet::new();
+        for index in 0..workers {
+            let database = database.clone();
+            let mint_keys = std::sync::Arc::clone(&mint_keys);
+            let barrier = std::sync::Arc::clone(&barrier);
+            let (output, _, _) = make_output(keyset.keyset_id().get(), 8, &format!("race-{index}"));
+            tasks.spawn(async move {
+                barrier.wait().await;
+                crate::mint::mint(&database, &mint_keys, quote_id, batch(vec![output]))
+                    .await
+                    .unwrap()
+            });
+        }
+
+        let mut minted = 0_usize;
+        let mut already_issued = 0_usize;
+        while let Some(result) = tasks.join_next().await {
+            match result.unwrap() {
+                crate::mint::MintOutcome::Minted(_) => minted += 1,
+                crate::mint::MintOutcome::AlreadyIssued => already_issued += 1,
+                other => panic!("unexpected concurrent mint outcome: {other:?}"),
+            }
+        }
+        assert_eq!(minted, 1);
+        assert_eq!(already_issued, workers - 1);
+    }
+}

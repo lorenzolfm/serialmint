@@ -500,7 +500,8 @@ async fn swap_commit(
     }
 
     database::queries::proofs::insert_spent(connection, &signed.new_proofs).await?;
-    database::queries::blind_signatures::insert_batch(connection, &signed.new_signatures).await?;
+    database::queries::blind_signatures::insert_batch(connection, &signed.new_signatures, None)
+        .await?;
 
     Ok(CommitOutcome::Committed)
 }

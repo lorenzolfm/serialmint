@@ -2178,3 +2178,275 @@ async fn proofs_and_blind_signatures_enforce_amount_length_and_timestamp_bounds(
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
+
+#[tokio::test]
+async fn mint_quotes_and_lightning_cursor_refuse_every_illegal_state() {
+    let (_database, client) = setup().await.unwrap();
+    client
+        .batch_execute(
+            "INSERT INTO mint_quotes (
+               quote_sha256, unit, amount, description, created_at, expires_at, updated_at,
+               request, payment_hash, amount_paid, amount_issued, paid_at, issued_at
+             ) VALUES (
+               decode(repeat('11', 32), 'hex'),
+               'sat',
+               100,
+               'coffee',
+               '2026-11-29 12:00:00+00',
+               '2026-11-29 12:10:00+00',
+               '2026-11-29 12:00:00+00',
+               NULL,
+               NULL,
+               0,
+               0,
+               NULL,
+               NULL
+             );
+             INSERT INTO lightning_cursor (id, settle_index, moved_at)
+             VALUES (TRUE, 1, '2026-11-29 12:00:00+00');",
+        )
+        .await
+        .unwrap();
+
+    let refusals = [
+        (
+            "mint quote description past 512 bytes",
+            "UPDATE mint_quotes SET description = repeat('a', 513)",
+            tokio_postgres::error::SqlState::CHECK_VIOLATION,
+            Some("mint_quotes_description_length_max"),
+        ),
+        (
+            "mint quote expires at or before created_at",
+            "UPDATE mint_quotes SET expires_at = created_at",
+            tokio_postgres::error::SqlState::CHECK_VIOLATION,
+            Some("mint_quotes_timestamp_order"),
+        ),
+        (
+            "mint quote updated before created_at",
+            "UPDATE mint_quotes SET updated_at = created_at - INTERVAL '1 second'",
+            tokio_postgres::error::SqlState::CHECK_VIOLATION,
+            Some("mint_quotes_timestamp_order"),
+        ),
+        (
+            "mint quote with request but no payment_hash",
+            "UPDATE mint_quotes SET request = 'lnbc100n1p0test'",
+            tokio_postgres::error::SqlState::CHECK_VIOLATION,
+            Some("mint_quotes_request_and_payment_hash"),
+        ),
+        (
+            "mint quote with payment_hash but no request",
+            "UPDATE mint_quotes SET payment_hash = decode(repeat('22', 32), 'hex')",
+            tokio_postgres::error::SqlState::CHECK_VIOLATION,
+            Some("mint_quotes_request_and_payment_hash"),
+        ),
+        (
+            "mint quote paid without invoice",
+            "UPDATE mint_quotes SET amount_paid = 100, paid_at = created_at",
+            tokio_postgres::error::SqlState::CHECK_VIOLATION,
+            Some("mint_quotes_paid_state"),
+        ),
+        (
+            "mint quote with amount_paid > 0 and null paid_at",
+            "UPDATE mint_quotes
+               SET request = 'lnbc100n1p0test',
+                   payment_hash = decode(repeat('22', 32), 'hex'),
+                   amount_paid = 100",
+            tokio_postgres::error::SqlState::CHECK_VIOLATION,
+            Some("mint_quotes_paid_state"),
+        ),
+        (
+            "mint quote with amount_paid exceeding amount",
+            "UPDATE mint_quotes
+               SET request = 'lnbc100n1p0test',
+                   payment_hash = decode(repeat('22', 32), 'hex'),
+                   amount_paid = 101,
+                   paid_at = created_at",
+            tokio_postgres::error::SqlState::CHECK_VIOLATION,
+            Some("mint_quotes_amounts"),
+        ),
+        (
+            "mint quote with amount_issued exceeding amount_paid",
+            "UPDATE mint_quotes
+               SET request = 'lnbc100n1p0test',
+                   payment_hash = decode(repeat('22', 32), 'hex'),
+                   amount_paid = 100,
+                   amount_issued = 101,
+                   paid_at = created_at,
+                   issued_at = created_at",
+            tokio_postgres::error::SqlState::CHECK_VIOLATION,
+            Some("mint_quotes_amounts"),
+        ),
+        (
+            "mint quote fully issued without issued_at",
+            "UPDATE mint_quotes
+               SET request = 'lnbc100n1p0test',
+                   payment_hash = decode(repeat('22', 32), 'hex'),
+                   amount_paid = 100,
+                   amount_issued = 100,
+                   paid_at = created_at,
+                   issued_at = NULL",
+            tokio_postgres::error::SqlState::CHECK_VIOLATION,
+            Some("mint_quotes_issued_state"),
+        ),
+        (
+            "mint quote partially issued with issued_at set",
+            "UPDATE mint_quotes
+               SET request = 'lnbc100n1p0test',
+                   payment_hash = decode(repeat('22', 32), 'hex'),
+                   amount_paid = 100,
+                   amount_issued = 50,
+                   paid_at = created_at,
+                   issued_at = created_at",
+            tokio_postgres::error::SqlState::CHECK_VIOLATION,
+            Some("mint_quotes_issued_state"),
+        ),
+        (
+            "mint quote issued before paid",
+            "UPDATE mint_quotes
+               SET request = 'lnbc100n1p0test',
+                   payment_hash = decode(repeat('22', 32), 'hex'),
+                   amount_paid = 100,
+                   amount_issued = 100,
+                   paid_at = created_at + INTERVAL '5 seconds',
+                   issued_at = created_at + INTERVAL '4 seconds',
+                   updated_at = created_at + INTERVAL '5 seconds'",
+            tokio_postgres::error::SqlState::CHECK_VIOLATION,
+            Some("mint_quotes_issued_state"),
+        ),
+        (
+            "mint quote with infinite expires_at",
+            "UPDATE mint_quotes SET expires_at = 'infinity'",
+            tokio_postgres::error::SqlState::CHECK_VIOLATION,
+            Some("mint_quotes_timestamps_finite"),
+        ),
+        (
+            "lightning_cursor with zero settle_index",
+            "UPDATE lightning_cursor SET settle_index = 0",
+            tokio_postgres::error::SqlState::CHECK_VIOLATION,
+            Some("positive_bigint_positive"),
+        ),
+        (
+            "lightning_cursor with infinite moved_at",
+            "UPDATE lightning_cursor SET moved_at = 'infinity'",
+            tokio_postgres::error::SqlState::CHECK_VIOLATION,
+            Some("lightning_cursor_moved_at_finite"),
+        ),
+        (
+            "lightning_cursor second row",
+            "INSERT INTO lightning_cursor (id, settle_index, moved_at)
+             VALUES (TRUE, 1, '2026-11-29 12:01:00+00')",
+            tokio_postgres::error::SqlState::UNIQUE_VIOLATION,
+            Some("lightning_cursor_pkey"),
+        ),
+        (
+            "mint quote paid before created_at",
+            "UPDATE mint_quotes
+               SET request = 'lnbc100n1p0test',
+                   payment_hash = decode(repeat('22', 32), 'hex'),
+                   amount_paid = 100,
+                   paid_at = created_at - INTERVAL '1 second'",
+            tokio_postgres::error::SqlState::CHECK_VIOLATION,
+            Some("mint_quotes_paid_state"),
+        ),
+        (
+            "mint quote duplicate quote_sha256",
+            "INSERT INTO mint_quotes (
+               quote_sha256, unit, amount, description, created_at, expires_at, updated_at,
+               request, payment_hash, amount_paid, amount_issued, paid_at, issued_at
+             ) VALUES (
+               decode(repeat('11', 32), 'hex'),
+               'sat',
+               50,
+               NULL,
+               '2026-11-29 12:00:00+00',
+               '2026-11-29 12:10:00+00',
+               '2026-11-29 12:00:00+00',
+               NULL,
+               NULL,
+               0,
+               0,
+               NULL,
+               NULL
+             )",
+            tokio_postgres::error::SqlState::UNIQUE_VIOLATION,
+            Some("mint_quotes_quote_sha256_unique"),
+        ),
+        (
+            "mint quote duplicate payment_hash",
+            "UPDATE mint_quotes
+               SET request = 'lnbc100n1p0test',
+                   payment_hash = decode(repeat('22', 32), 'hex');
+             INSERT INTO mint_quotes (
+               quote_sha256, unit, amount, description, created_at, expires_at, updated_at,
+               request, payment_hash, amount_paid, amount_issued, paid_at, issued_at
+             ) VALUES (
+               decode(repeat('33', 32), 'hex'),
+               'sat',
+               50,
+               NULL,
+               '2026-11-29 12:00:00+00',
+               '2026-11-29 12:10:00+00',
+               '2026-11-29 12:00:00+00',
+               'lnbc50n1p0other',
+               decode(repeat('22', 32), 'hex'),
+               0,
+               0,
+               NULL,
+               NULL
+             )",
+            tokio_postgres::error::SqlState::UNIQUE_VIOLATION,
+            Some("mint_quotes_payment_hash_unique"),
+        ),
+        (
+            "blind signature referencing missing mint quote",
+            "INSERT INTO keysets (
+               keyset_id, unit, derivation_index, input_fee_parts_per_thousand,
+               created_at, deactivated_at, created_by_admin_user_id,
+               created_by_attempt_id, deactivated_by_admin_user_id, deactivated_by_attempt_id
+             ) VALUES (
+               decode('01' || repeat('aa', 32), 'hex'),
+               'sat',
+               0,
+               0,
+               '2026-11-29 12:00:00+00',
+               NULL,
+               NULL,
+               NULL,
+               NULL,
+               NULL
+             );
+             INSERT INTO blind_signatures (
+               blinded_message, keyset_id, amount, blinded_signature,
+               dleq_challenge, dleq_response, created_at, mint_quote_id
+             ) VALUES (
+               decode('02' || repeat('11', 32), 'hex'),
+               (SELECT id FROM keysets WHERE derivation_index = 0),
+               1,
+               decode('02' || repeat('22', 32), 'hex'),
+               decode(repeat('01', 32), 'hex'),
+               decode(repeat('02', 32), 'hex'),
+               '2026-11-29 12:00:00+00',
+               999999
+             )",
+            tokio_postgres::error::SqlState::FOREIGN_KEY_VIOLATION,
+            Some("blind_signatures_mint_quote_id_fkey"),
+        ),
+    ];
+
+    let mut wrong = Vec::new();
+    for (label, statement, expected_state, expected_constraint) in refusals {
+        let ran = client.batch_execute(&format!("BEGIN; {statement}; ROLLBACK")).await;
+        let refused = ran
+            .as_ref()
+            .err()
+            .and_then(|error| error.as_db_error())
+            .map(|error| (error.code(), error.constraint()));
+        if refused != Some((&expected_state, expected_constraint)) {
+            wrong.push(format!(
+                "{label}: expected ({expected_state:?}, {expected_constraint:?}), got {ran:?}"
+            ));
+        }
+        client.batch_execute("ROLLBACK").await.unwrap();
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}

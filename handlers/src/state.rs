@@ -6,4 +6,5 @@ pub struct AppState {
     pub mint_keys: std::sync::Arc<features::keysets::MintKeys>,
     pub mint_version: &'static str,
     pub sample_watch: features::watch::Hub<features::samples::Archival>,
+    pub mint_quote_watch: features::watch::Hub<features::mint::MintQuoteWatch>,
 }

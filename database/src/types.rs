@@ -20,6 +20,7 @@ pub use self::ids::AdminTotpEnrolmentId;
 pub use self::ids::AdminTotpId;
 pub use self::ids::AdminUserId;
 pub use self::ids::KeysetRowId;
+pub use self::ids::MintQuoteId;
 pub use self::ids::SampleId;
 pub use self::integer::Negative;
 pub use self::integer::NonNegativeBigint;

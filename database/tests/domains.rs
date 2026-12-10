@@ -1095,3 +1095,62 @@ fn a_cashu_proof_witness_is_in_bounds_exactly_when_the_domain_takes_it() {
     )
     .unwrap();
 }
+
+#[test]
+fn a_bolt11_invoice_agrees_with_the_domain() {
+    let prefix = proptest::prop_oneof![
+        proptest::strategy::Just("lnbc"),
+        proptest::strategy::Just("lntb"),
+        proptest::strategy::Just("lnbcrt"),
+        proptest::strategy::Just("lntbs"),
+        proptest::strategy::Just("lnsb"),
+    ];
+    let amount = proptest::prop_oneof![
+        proptest::strategy::Just(""),
+        proptest::strategy::Just("100"),
+        proptest::strategy::Just("10m"),
+        proptest::strategy::Just("50u"),
+        proptest::strategy::Just("100n"),
+        proptest::strategy::Just("250p"),
+    ];
+    let body = proptest::string::string_regex("[0-9a-z]{1,64}").unwrap();
+    let valid = (prefix, amount, body).prop_map(|(head, amt, tail)| format!("{head}{amt}1{tail}"));
+    let too_long = proptest::strategy::Just(format!(
+        "lnbc1{}",
+        "a".repeat(database::queries::mint_quotes::BOLT11_LENGTH_MAX - 4)
+    ));
+    let strategy = proptest::prop_oneof![
+        3 => valid,
+        1 => proptest::strategy::Just(String::new()),
+        1 => proptest::strategy::Just("lnbc".to_owned()),
+        1 => proptest::strategy::Just("lnbcrt".to_owned()),
+        1 => proptest::strategy::Just("lntbs".to_owned()),
+        1 => proptest::strategy::Just("lnbcrt1".to_owned()),
+        1 => proptest::strategy::Just("lntbs1".to_owned()),
+        1 => proptest::strategy::Just("lnbc1p0".to_owned()),
+        1 => proptest::strategy::Just("lnbcm1p0".to_owned()),
+        1 => proptest::strategy::Just("LNBC100N1P0".to_owned()),
+        1 => proptest::strategy::Just("lnbc100n1p0!".to_owned()),
+        1 => proptest::strategy::Just("bc1qxy2kgdygjrsqtzq2n0yrf2493p83kkfjhx0wlh".to_owned()),
+        1 => too_long,
+        1 => ".*",
+    ];
+
+    agrees(
+        &strategy,
+        "SELECT $1::text::bolt11",
+        Clone::clone,
+        |text| database::queries::mint_quotes::Bolt11Invoice::new(text).is_ok(),
+        |text| {
+            if text.len() > database::queries::mint_quotes::BOLT11_LENGTH_MAX {
+                "too long"
+            } else if database::queries::mint_quotes::Bolt11Invoice::new(text.clone()).is_ok() {
+                "valid"
+            } else {
+                "invalid format"
+            }
+        },
+        &["valid", "too long", "invalid format"],
+    )
+    .unwrap();
+}
