@@ -24,6 +24,7 @@ webauthn = { workspace = true }
 [dev-dependencies]
 argon2 = { workspace = true }
 blind_index = { workspace = true, features = ["testing"] }
+cashu = { workspace = true, features = ["testing"] }
 database = { path = ".", features = ["testing"] }
 database_runtime = { workspace = true, features = ["testing"] }
 deadpool = { workspace = true, features = ["managed"] }

@@ -1,10 +1,12 @@
 use axum::extract::FromRequest as _;
+use axum::handler::Handler as _;
 
 mod cashu;
 mod keysets;
 mod samples;
+mod swap;
 
-const BODY_MAX: usize = 64 * 1024;
+pub(crate) const BODY_MAX: std::num::NonZeroUsize = std::num::NonZeroUsize::new(64 * 1024).unwrap();
 
 pub trait InService: Send + Sync + 'static {
     type Guard: Send;
@@ -16,20 +18,47 @@ pub trait InService: Send + Sync + 'static {
 struct Tracked<C>(C);
 
 pub mod budgeted {
+    struct Group<S> {
+        budget: database::Budget,
+        body_max: std::num::NonZeroUsize,
+        routes: axum::Router<S>,
+    }
+
     #[must_use]
-    pub struct BudgetedRouter<S>(axum::Router<S>);
+    pub struct BudgetedRouter<S>(Vec<Group<S>>);
 
     impl<S: Clone + Send + Sync + 'static> BudgetedRouter<S> {
         pub fn new(budget: database::Budget, routes: axum::Router<S>) -> Self {
-            Self(routes.layer(axum::middleware::from_fn_with_state(budget, within_budget)))
+            Self::with_body_limit(budget, crate::rest::BODY_MAX, routes)
         }
 
-        pub fn merge(self, other: Self) -> Self {
-            Self(self.0.merge(other.0))
+        pub(crate) fn with_body_limit(
+            budget: database::Budget,
+            body_max: std::num::NonZeroUsize,
+            routes: axum::Router<S>,
+        ) -> Self {
+            Self(vec![Group { budget, body_max, routes }])
         }
 
-        pub(super) fn into_router(self) -> axum::Router<S> {
-            self.0
+        pub fn merge(mut self, mut other: Self) -> Self {
+            self.0.append(&mut other.0);
+            self
+        }
+
+        pub(super) fn into_router(
+            self,
+            wrap: fn(axum::Router<S>) -> axum::Router<S>,
+        ) -> axum::Router<S> {
+            let mut merged = axum::Router::new();
+            for group in self.0 {
+                let budgeted = group
+                    .routes
+                    .layer(axum::middleware::from_fn_with_state(group.budget, within_budget));
+                let bounded = wrap(budgeted)
+                    .layer(axum::extract::DefaultBodyLimit::max(group.body_max.get()));
+                merged = merged.merge(bounded);
+            }
+            merged
         }
     }
 
@@ -102,29 +131,59 @@ fn app_routes(draining: stop::Draining) -> budgeted::BudgetedRouter<crate::state
             .route("/healthz", axum::routing::get(healthz))
             .route("/readyz", axum::routing::get(readyz)),
     );
-    probes.merge(samples::routes()).merge(keysets::routes())
+    probes.merge(samples::routes()).merge(keysets::routes()).merge(swap::routes())
 }
 
-fn with_fallbacks<S: Clone + Send + Sync + 'static>(
+async fn fallback_no_route() -> Refusal {
+    database::within(database::Budget::of(0), std::future::ready(no_route())).await
+}
+
+async fn fallback_no_method() -> Refusal {
+    database::within(database::Budget::of(0), std::future::ready(no_method())).await
+}
+
+fn with_read_body<S: Clone + Send + Sync + 'static>(
     routes: budgeted::BudgetedRouter<S>,
 ) -> axum::Router<S> {
+    let body = axum::middleware::from_fn(read_body);
     routes
-        .into_router()
-        .fallback(|| database::within(database::Budget::of(0), std::future::ready(no_route())))
-        .method_not_allowed_fallback(|| {
-            database::within(database::Budget::of(0), std::future::ready(no_method()))
-        })
+        .into_router(|group| group.layer(axum::middleware::from_fn(read_body)))
+        .fallback(
+            fallback_no_route
+                .layer(body.clone())
+                .layer(axum::extract::DefaultBodyLimit::max(BODY_MAX.get())),
+        )
+        .method_not_allowed_fallback(
+            fallback_no_method
+                .layer(body)
+                .layer(axum::extract::DefaultBodyLimit::max(BODY_MAX.get())),
+        )
+}
+
+fn with_in_service<S: Clone + Send + Sync + 'static, C: InService + Clone>(
+    routes: budgeted::BudgetedRouter<S>,
+) -> axum::Router<S> {
+    let body = axum::middleware::from_fn(in_service::<C>);
+    routes
+        .into_router(|group| group.layer(axum::middleware::from_fn(in_service::<C>)))
+        .fallback(
+            fallback_no_route
+                .layer(body.clone())
+                .layer(axum::extract::DefaultBodyLimit::max(BODY_MAX.get())),
+        )
+        .method_not_allowed_fallback(
+            fallback_no_method
+                .layer(body)
+                .layer(axum::extract::DefaultBodyLimit::max(BODY_MAX.get())),
+        )
 }
 
 fn outer_layers<S: Clone + Send + Sync + 'static>(routes: axum::Router<S>) -> axum::Router<S> {
-    routes
-        .layer(axum::extract::DefaultBodyLimit::max(BODY_MAX))
-        .layer(telemetry::Requests::http(&telemetry::meter(), matched_route))
+    routes.layer(telemetry::Requests::http(&telemetry::meter(), matched_route))
 }
 
 pub fn router(state: crate::state::AppState, draining: stop::Draining) -> axum::Router {
-    let routes = with_fallbacks(app_routes(draining)).layer(axum::middleware::from_fn(read_body));
-    outer_layers(routes).with_state(state)
+    outer_layers(with_read_body(app_routes(draining))).with_state(state)
 }
 
 pub fn router_with<C: InService + Clone>(
@@ -137,8 +196,10 @@ pub fn router_with<C: InService + Clone>(
 pub fn served<S: Clone + Send + Sync + 'static, C: InService + Clone>(
     routes: budgeted::BudgetedRouter<S>,
 ) -> Served<C, S> {
-    let routes = with_fallbacks(routes).layer(axum::middleware::from_fn(in_service::<C>));
-    Served { router: outer_layers(routes), _connection: std::marker::PhantomData }
+    Served {
+        router: outer_layers(with_in_service::<S, C>(routes)),
+        _connection: std::marker::PhantomData,
+    }
 }
 
 fn matched_route(extensions: &axum::http::Extensions) -> Option<&str> {

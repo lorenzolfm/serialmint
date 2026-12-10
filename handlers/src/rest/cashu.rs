@@ -1,18 +1,57 @@
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CashuProtocolError {
+    ProofVerificationFailed,
+    ProofsAlreadySpent,
+    ProofsPending,
+    OutputsAlreadySigned,
+    TransactionUnbalanced,
+    AmountOutOfRange,
+    DuplicateInputs,
+    DuplicateOutputs,
+    MultipleUnits,
+    UnitMismatch,
+    MaxInputsExceeded,
+    MaxOutputsExceeded,
     UnknownKeyset,
+    InactiveKeyset,
 }
 
 impl CashuProtocolError {
     const fn code(self) -> u16 {
         match self {
+            Self::ProofVerificationFailed => 10001,
+            Self::ProofsAlreadySpent => 11001,
+            Self::ProofsPending => 11002,
+            Self::OutputsAlreadySigned => 11003,
+            Self::TransactionUnbalanced => 11005,
+            Self::AmountOutOfRange => 11006,
+            Self::DuplicateInputs => 11007,
+            Self::DuplicateOutputs => 11008,
+            Self::MultipleUnits => 11009,
+            Self::UnitMismatch => 11010,
+            Self::MaxInputsExceeded => 11014,
+            Self::MaxOutputsExceeded => 11015,
             Self::UnknownKeyset => 12001,
+            Self::InactiveKeyset => 12002,
         }
     }
 
     const fn detail(self) -> &'static str {
         match self {
+            Self::ProofVerificationFailed => "proof verification failed",
+            Self::ProofsAlreadySpent => "proofs already spent",
+            Self::ProofsPending => "proofs are pending",
+            Self::OutputsAlreadySigned => "outputs already signed",
+            Self::TransactionUnbalanced => "transaction is not balanced",
+            Self::AmountOutOfRange => "amount outside of limit range",
+            Self::DuplicateInputs => "duplicate inputs provided",
+            Self::DuplicateOutputs => "duplicate outputs provided",
+            Self::MultipleUnits => "inputs or outputs of multiple units",
+            Self::UnitMismatch => "inputs and outputs not of same unit",
+            Self::MaxInputsExceeded => "max inputs exceeded",
+            Self::MaxOutputsExceeded => "max outputs exceeded",
             Self::UnknownKeyset => "keyset is not known",
+            Self::InactiveKeyset => "keyset is inactive, cannot sign messages",
         }
     }
 }

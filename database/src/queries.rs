@@ -1,3 +1,11 @@
+pub use self::cashu_types::BatchTooLargeError;
+pub use self::cashu_types::BoundedBatch;
+pub use self::cashu_types::DENOMINATION_MAX;
+pub use self::cashu_types::Denomination;
+pub use self::cashu_types::DenominationError;
+pub use self::cashu_types::NonEmptyBatch;
+pub use self::cashu_types::NonEmptyBatchError;
+
 pub mod admin_logs;
 pub mod admin_passkey_challenges;
 pub mod admin_sessions;
@@ -7,11 +15,14 @@ pub mod admin_user_passwords;
 pub mod admin_user_permissions;
 pub mod admin_user_totps;
 pub mod admin_users;
+pub mod blind_signatures;
+mod cashu_types;
 pub mod cron_runs;
 pub mod crons;
 pub mod key_checks;
 pub mod keysets;
 pub mod outbox;
+pub mod proofs;
 pub mod samples;
 
 pub(crate) const fn is_words(text: &str, size_max: usize) -> bool {

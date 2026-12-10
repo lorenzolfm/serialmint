@@ -2,7 +2,7 @@ use seal::Open as _;
 
 const EMAIL: &str = "admin@example.com";
 const OPERATOR: &str = "operator@example.com";
-const NEW: &str = "correct horse battery staple";
+pub(crate) const NEW: &str = "correct horse battery staple";
 
 const NO_FACTOR_TO_SIGN_IN: Option<crate::proto::admin::sign_in_request::SecondFactor> =
     Some(crate::proto::admin::sign_in_request::SecondFactor::None(()));
@@ -11,7 +11,7 @@ const NO_FACTOR_TO_CHANGE: Option<crate::proto::admin::change_password_request::
 const NO_FACTOR_TO_STEP_UP: Option<crate::proto::admin::password_proof::SecondFactor> =
     Some(crate::proto::admin::password_proof::SecondFactor::None(()));
 
-type AdminClient =
+pub(crate) type AdminClient =
     crate::proto::admin::admin_service_client::AdminServiceClient<tonic::transport::Channel>;
 
 async fn create_admin(served: &crate::testing::Served, email: &str) -> String {
@@ -38,14 +38,14 @@ async fn create_admin(served: &crate::testing::Served, email: &str) -> String {
     password
 }
 
-fn with_token<T>(message: T, token: &str) -> tonic::Request<T> {
+pub(crate) fn with_token<T>(message: T, token: &str) -> tonic::Request<T> {
     let mut request = tonic::Request::new(message);
     let value = format!("{}{token}", handlers::grpc::admin::BEARER).parse().unwrap();
     request.metadata_mut().insert("authorization", value);
     request
 }
 
-fn password_proof(password: &str) -> crate::proto::admin::StepUpProof {
+pub(crate) fn password_proof(password: &str) -> crate::proto::admin::StepUpProof {
     crate::proto::admin::StepUpProof {
         by: Some(crate::proto::admin::step_up_proof::By::Password(
             crate::proto::admin::PasswordProof {
@@ -56,7 +56,7 @@ fn password_proof(password: &str) -> crate::proto::admin::StepUpProof {
     }
 }
 
-async fn sign_in_and_change_password(
+pub(crate) async fn sign_in_and_change_password(
     client: &mut AdminClient,
     served: &crate::testing::Served,
     email: &str,
@@ -91,7 +91,7 @@ async fn sign_in_and_change_password(
     (signed_in.session_token, public_id)
 }
 
-async fn get_json(
+pub(crate) async fn get_json(
     served: &crate::testing::Served,
     path: &str,
 ) -> (axum::http::StatusCode, serde_json::Value) {
@@ -112,7 +112,14 @@ async fn info_keys_keysets_and_rotate_keyset_follow_nut01_02_06() {
     assert_eq!(info["name"], "cashu-mint");
     assert_eq!(info["version"], format!("cashu-mint/{}", env!("CARGO_PKG_VERSION")));
     assert_eq!(info["max_array_length"], 100);
-    assert_eq!(info["nuts"], serde_json::json!({}));
+    assert_eq!(
+        info["nuts"],
+        serde_json::json!({
+            "7": { "supported": true },
+            "9": { "supported": true },
+            "12": { "supported": true },
+        })
+    );
     let expected_public_key = features::keysets::MintKeys::new(cashu::testing::seed())
         .unwrap()
         .mint_public_key()

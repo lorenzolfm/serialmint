@@ -50,8 +50,28 @@ pub mod sql_types {
     pub struct BlindIndex;
 
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "cashu_denomination"))]
+    pub struct CashuDenomination;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
     #[diesel(postgres_type(name = "cashu_keyset_id"))]
     pub struct CashuKeysetId;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "cashu_point"))]
+    pub struct CashuPoint;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "cashu_proof_secret"))]
+    pub struct CashuProofSecret;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "cashu_proof_witness"))]
+    pub struct CashuProofWitness;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "cashu_scalar"))]
+    pub struct CashuScalar;
 
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
     #[diesel(postgres_type(name = "client_address"))]
@@ -395,6 +415,23 @@ diesel::table! {
 
 diesel::table! {
     use diesel::sql_types::*;
+    use super::sql_types::CashuPoint;
+    use super::sql_types::CashuDenomination;
+    use super::sql_types::CashuScalar;
+
+    blind_signatures (blinded_message) {
+        blinded_message -> CashuPoint,
+        keyset_id -> Int4,
+        amount -> CashuDenomination,
+        blinded_signature -> CashuPoint,
+        dleq_challenge -> CashuScalar,
+        dleq_response -> CashuScalar,
+        created_at -> Timestamptz,
+    }
+}
+
+diesel::table! {
+    use diesel::sql_types::*;
     use super::sql_types::CronKey;
     use super::sql_types::PositiveInteger;
     use super::sql_types::CronOutcome;
@@ -507,6 +544,25 @@ diesel::table! {
 
 diesel::table! {
     use diesel::sql_types::*;
+    use super::sql_types::CashuPoint;
+    use super::sql_types::CashuDenomination;
+    use super::sql_types::CashuProofSecret;
+    use super::sql_types::CashuProofWitness;
+
+    proofs (hashed_secret) {
+        hashed_secret -> CashuPoint,
+        keyset_id -> Int4,
+        amount -> CashuDenomination,
+        secret -> CashuProofSecret,
+        signature -> CashuPoint,
+        witness -> Nullable<CashuProofWitness>,
+        seen_at -> Timestamptz,
+        spent_at -> Nullable<Timestamptz>,
+    }
+}
+
+diesel::table! {
+    use diesel::sql_types::*;
     use super::sql_types::Uuidv7;
     use super::sql_types::SealedSensitive;
     use super::sql_types::BlindIndex;
@@ -553,4 +609,6 @@ diesel::joinable!(admin_user_recovery_codes -> admin_user_totps (admin_user_totp
 diesel::joinable!(admin_user_totp_enrolments -> admin_users (admin_user_id));
 diesel::joinable!(admin_user_totps -> admin_user_totp_enrolments (enrolment_id));
 diesel::joinable!(admin_user_totps -> admin_users (admin_user_id));
+diesel::joinable!(blind_signatures -> keysets (keyset_id));
 diesel::joinable!(crons -> admin_users (changed_by_admin_user_id));
+diesel::joinable!(proofs -> keysets (keyset_id));
