@@ -91,7 +91,15 @@ pub async fn settle_mint_invoices_once(
     let pool = context.database.pool();
     let cursor = features::mint::read_cursor(&pool).await?;
     let settled = context.lightning.settled_invoices_after(cursor).await?;
+    assert!(
+        settled.len() <= features::mint::SETTLED_BATCH_MAX,
+        "lightning backend returned {} settled invoices, exceeding SETTLED_BATCH_MAX",
+        settled.len()
+    );
     let outcome = features::mint::paid(&pool, settled).await?;
+    if let Some(new_cursor) = outcome.cursor {
+        assert!(new_cursor >= cursor, "lightning cursor moved backwards");
+    }
     Ok(outcome)
 }
 

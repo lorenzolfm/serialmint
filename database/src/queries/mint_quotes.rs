@@ -196,6 +196,10 @@ impl Bolt11Invoice {
     }
 }
 
+const fn is_bech32_data_byte(byte: u8) -> bool {
+    matches!(byte, b'0' | b'2'..=b'9' | b'a' | b'c'..=b'h' | b'j'..=b'n' | b'p'..=b'z')
+}
+
 fn is_valid_bolt11(text: &str) -> bool {
     let after_prefix = text
         .strip_prefix("lnbcrt")
@@ -206,12 +210,10 @@ fn is_valid_bolt11(text: &str) -> bool {
     let Some(after_prefix) = after_prefix else {
         return false;
     };
-    let Some((amount_part, data_part)) = after_prefix.split_once('1') else {
+    let Some((amount_part, data_part)) = after_prefix.rsplit_once('1') else {
         return false;
     };
-    if data_part.is_empty()
-        || !data_part.bytes().all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
-    {
+    if data_part.is_empty() || !data_part.bytes().all(is_bech32_data_byte) {
         return false;
     }
     if amount_part.is_empty() {

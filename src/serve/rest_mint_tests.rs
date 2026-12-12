@@ -54,7 +54,7 @@ async fn mint_quote_outbox_watch_settle_mint_dleq_and_swap_end_to_end() {
     assert_eq!(status, axum::http::StatusCode::OK, "{quoted}");
     let quote_id = quoted["quote"].as_str().unwrap().to_owned();
     assert!(features::mint::QuoteId::parse(&quote_id).is_ok(), "{quote_id}");
-    assert_eq!(quoted["request"], "lnbcrt10n1p0fake1");
+    assert_eq!(quoted["request"], "lnbcrt10n1p0fakep");
     assert_eq!(quoted["amount"], 10);
     assert_eq!(quoted["unit"], "sat");
     assert_eq!(quoted["method"], "bolt11");

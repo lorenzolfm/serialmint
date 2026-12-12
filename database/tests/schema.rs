@@ -2387,7 +2387,7 @@ async fn mint_quotes_and_lightning_cursor_refuse_every_illegal_state() {
                '2026-11-29 12:00:00+00',
                '2026-11-29 12:10:00+00',
                '2026-11-29 12:00:00+00',
-               'lnbc50n1p0other',
+               'lnbc50n1p0next',
                decode(repeat('22', 32), 'hex'),
                0,
                0,

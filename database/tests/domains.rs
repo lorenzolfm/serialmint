@@ -1113,7 +1113,7 @@ fn a_bolt11_invoice_agrees_with_the_domain() {
         proptest::strategy::Just("100n"),
         proptest::strategy::Just("250p"),
     ];
-    let body = proptest::string::string_regex("[0-9a-z]{1,64}").unwrap();
+    let body = proptest::string::string_regex("[02-9ac-hj-np-z]{1,64}").unwrap();
     let valid = (prefix, amount, body).prop_map(|(head, amt, tail)| format!("{head}{amt}1{tail}"));
     let too_long = proptest::strategy::Just(format!(
         "lnbc1{}",
@@ -1129,6 +1129,12 @@ fn a_bolt11_invoice_agrees_with_the_domain() {
         1 => proptest::strategy::Just("lntbs1".to_owned()),
         1 => proptest::strategy::Just("lnbc1p0".to_owned()),
         1 => proptest::strategy::Just("lnbcm1p0".to_owned()),
+        1 => proptest::strategy::Just("lnbc10x1p0".to_owned()),
+        1 => proptest::strategy::Just("lnbc21x1p0".to_owned()),
+        1 => proptest::strategy::Just("lnbc100n1p01".to_owned()),
+        1 => proptest::strategy::Just("lnbc100n1p0b".to_owned()),
+        1 => proptest::strategy::Just("lnbc100n1p0i".to_owned()),
+        1 => proptest::strategy::Just("lnbc100n1p0o".to_owned()),
         1 => proptest::strategy::Just("LNBC100N1P0".to_owned()),
         1 => proptest::strategy::Just("lnbc100n1p0!".to_owned()),
         1 => proptest::strategy::Just("bc1qxy2kgdygjrsqtzq2n0yrf2493p83kkfjhx0wlh".to_owned()),
