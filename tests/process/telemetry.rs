@@ -960,7 +960,7 @@ const TEXT: &str = "the-text-of-a-sample";
 const PASSWORD: &str = "the-password-of-the-database-url";
 const HEADER: &str = "the-value-of-the-exporters-header";
 
-const SECRETS: [&str; 11] = [
+const SECRETS: [&str; 12] = [
     TEXT,
     crate::booted::SAMPLE_SECRET,
     crate::booted::SAMPLE_NOTE,
@@ -972,6 +972,7 @@ const SECRETS: [&str; 11] = [
     crate::ADMIN_LOG.1,
     crate::BLIND_INDEX.1,
     crate::MINT_SEED.1,
+    crate::LND_MACAROON.1,
 ];
 
 #[tokio::test]
@@ -1120,13 +1121,27 @@ async fn an_idle_server_exports_no_spans_or_logs() {
         .filter_map(|(_, span)| attribute(&span.attributes, "cron.key"))
         .collect();
     assert_eq!(claimed, std::collections::BTreeSet::from(keys.map(str::to_owned)));
-    let runs: std::collections::BTreeSet<_> = spans
+    let runs_on: std::collections::BTreeSet<_> = spans
         .iter()
-        .filter(|(_, span)| span.name == CRON_SLOT)
+        .filter(|(_, span)| {
+            span.name == CRON_SLOT
+                && attribute(&span.attributes, "cron.key").as_deref()
+                    != Some("settle-mint-invoices")
+        })
         .map(|(_, span)| attribute(&span.attributes, "cron.run"))
         .collect();
     let on = std::collections::BTreeSet::from(["claimed", "taken"].map(|run| Some(run.to_owned())));
-    assert!(runs.is_subset(&on), "{runs:?}");
+    assert!(runs_on.is_subset(&on), "{runs_on:?}");
+    let runs_off: std::collections::BTreeSet<_> = spans
+        .iter()
+        .filter(|(_, span)| {
+            span.name == CRON_SLOT
+                && attribute(&span.attributes, "cron.key").as_deref()
+                    == Some("settle-mint-invoices")
+        })
+        .map(|(_, span)| attribute(&span.attributes, "cron.run"))
+        .collect();
+    assert_eq!(runs_off, std::collections::BTreeSet::from([Some("switched-off".to_owned())]));
 
     let background = background_traces(&spans);
     let (of_background, others): (Vec<_>, Vec<_>) =

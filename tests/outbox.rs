@@ -66,7 +66,10 @@ impl Worker {
         let (stop, guard) = stop::new();
         let running = tokio::spawn(cashu_mint::outbox::run(
             outbox,
-            cashu_mint::outbox::Context { database },
+            cashu_mint::outbox::Context {
+                database,
+                lightning: std::sync::Arc::new(cashu_mint::lightning::FakeLightning::new()),
+            },
             sessions,
             stop,
         ));

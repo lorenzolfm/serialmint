@@ -150,7 +150,20 @@ async fn get_info(
     axum::extract::State(state): axum::extract::State<crate::state::AppState>,
 ) -> axum::Json<GetInfoResponse> {
     let supported = serde_json::json!({ "supported": true });
+    let nut04 = serde_json::json!({
+        "methods": [{
+            "method": "bolt11",
+            "unit": "sat",
+            "min_amount": features::mint::AMOUNT_MIN,
+            "max_amount": features::mint::AMOUNT_MAX,
+            "options": {
+                "description": true,
+            },
+        }],
+        "disabled": false,
+    });
     let nuts = std::collections::BTreeMap::from([
+        ("4", nut04),
         ("7", supported.clone()),
         ("9", supported.clone()),
         ("12", supported),

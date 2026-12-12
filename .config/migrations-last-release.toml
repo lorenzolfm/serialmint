@@ -20,4 +20,5 @@ migrations = [
   "2026-11-28-130000-0000_admin_session_relations",
   "2026-11-28-140000-0000_outbox_concurrency",
   "2026-11-29-120000-0000_keysets",
+  "2026-11-29-160000-0000_mint_quotes",
 ]

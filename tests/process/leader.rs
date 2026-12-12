@@ -168,6 +168,9 @@ async fn one_that_cant_take_the_migrations_lock_before_its_deadline_exits_1() {
         crate::ADMIN_LOG,
         crate::BLIND_INDEX,
         crate::MINT_SEED,
+        crate::LND_ENDPOINT,
+        crate::LND_TLS_CERT,
+        crate::LND_MACAROON,
         crate::LOG,
         crate::VERSION,
         ("DRAIN_SECONDS", "0"),
@@ -391,6 +394,7 @@ async fn the_gauges_come_from_the_leader_alone() {
         ("dead", "sample-created", 1),
         ("expired", "sample-created", 1),
         ("unhandled", "a-removed-message", 1),
+        ("waiting", "mint-invoice-requested", 0),
         ("waiting", "sample-created", 1),
     ];
     let each =

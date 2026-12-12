@@ -192,6 +192,9 @@ fn command(
         crate::ADMIN_LOG,
         crate::BLIND_INDEX,
         crate::MINT_SEED,
+        crate::LND_ENDPOINT,
+        crate::LND_TLS_CERT,
+        crate::LND_MACAROON,
         ("SERVICE_VERSION", VERSION),
     ];
     for default in [crate::LOG, crate::DRAIN, crate::MIGRATE_WAIT] {

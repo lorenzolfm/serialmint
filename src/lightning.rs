@@ -1,0 +1,1599 @@
+use base64::Engine as _;
+
+const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+
+const UNARY_RPC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+
+const STREAM_OPEN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
+const STREAM_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(150);
+
+const STREAM_TOTAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
+const STREAM_MESSAGES_MAX: usize = 1000;
+
+const LIST_PAGE_SIZE: u64 = 100;
+
+const LIST_PAGE_SIZE_USIZE: usize = 100;
+
+const LIST_PAGES_MAX: usize = 100;
+
+const LIST_PAGES_PER_DIRECTION_MAX: usize = LIST_PAGES_MAX / 2;
+
+const LIST_SCAN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(4);
+
+const LIST_SCAN_REVERSE_BUDGET: std::time::Duration = std::time::Duration::from_secs(2);
+
+pub const SETTLED_SYNC_TIMEOUT_MAX: std::time::Duration =
+    match LIST_SCAN_TIMEOUT.checked_add(STREAM_OPEN_TIMEOUT) {
+        Some(partial) => match partial.checked_add(STREAM_TOTAL_TIMEOUT) {
+            Some(total) => total,
+            None => panic!("settled sync timeout overflowed"),
+        },
+        None => panic!("settled sync timeout overflowed"),
+    };
+
+const TLS_CERTIFICATE_BYTES_MAX: usize = 32 * 1024;
+
+const TLS_CERTIFICATE_BASE64_BYTES_MAX: usize = TLS_CERTIFICATE_BYTES_MAX.div_ceil(3) * 4;
+
+const MACAROON_HEX_MAX: usize = 8192;
+
+const _: () = assert!(LIST_PAGE_SIZE == 100);
+const _: () = assert!(LIST_PAGE_SIZE_USIZE == 100);
+const _: () = assert!(LIST_PAGES_PER_DIRECTION_MAX >= 1);
+const _: () = assert!(LIST_PAGES_PER_DIRECTION_MAX * 2 == LIST_PAGES_MAX);
+const _: () = assert!(LIST_SCAN_REVERSE_BUDGET.as_nanos() < LIST_SCAN_TIMEOUT.as_nanos());
+const _: () = assert!(TLS_CERTIFICATE_BYTES_MAX == 32_768);
+const _: () = assert!(TLS_CERTIFICATE_BASE64_BYTES_MAX == 43_692);
+
+#[expect(
+    clippy::allow_attributes,
+    clippy::allow_attributes_without_reason,
+    clippy::as_conversions,
+    clippy::pedantic,
+    dead_code,
+    reason = "generated protobuf client and server for LND lnrpc"
+)]
+mod lnrpc {
+    tonic::include_proto!("lnrpc");
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LightningError {
+    InvalidConfiguration(String),
+    Rpc(String),
+    InvalidResponse(String),
+}
+
+impl std::fmt::Display for LightningError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidConfiguration(message) => {
+                write!(formatter, "invalid LND configuration: {message}")
+            },
+            Self::Rpc(message) => write!(formatter, "LND RPC error: {message}"),
+            Self::InvalidResponse(message) => write!(formatter, "invalid LND response: {message}"),
+        }
+    }
+}
+
+impl std::error::Error for LightningError {}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LndEndpointError {
+    InvalidUri,
+    SchemeNotHttps,
+    MissingHost,
+    ContainsCredentials,
+    ContainsPath,
+    ContainsQuery,
+}
+
+impl std::fmt::Display for LndEndpointError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidUri => formatter.write_str("is not a valid URI"),
+            Self::SchemeNotHttps => formatter.write_str("scheme must be https"),
+            Self::MissingHost => formatter.write_str("is missing a host"),
+            Self::ContainsCredentials => {
+                formatter.write_str("must not contain embedded credentials")
+            },
+            Self::ContainsPath => formatter.write_str("must not contain a path"),
+            Self::ContainsQuery => formatter.write_str("must not contain a query string"),
+        }
+    }
+}
+
+impl std::error::Error for LndEndpointError {}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LndEndpoint(tonic::transport::Uri);
+
+impl LndEndpoint {
+    #[must_use]
+    pub const fn uri(&self) -> &tonic::transport::Uri {
+        &self.0
+    }
+}
+
+impl std::str::FromStr for LndEndpoint {
+    type Err = LndEndpointError;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        let uri: tonic::transport::Uri = raw.parse().map_err(|_| LndEndpointError::InvalidUri)?;
+        if uri.scheme_str() != Some("https") {
+            return Err(LndEndpointError::SchemeNotHttps);
+        }
+        let Some(authority) = uri.authority() else {
+            return Err(LndEndpointError::MissingHost);
+        };
+        if authority.host().is_empty() {
+            return Err(LndEndpointError::MissingHost);
+        }
+        if authority.as_str().contains('@') {
+            return Err(LndEndpointError::ContainsCredentials);
+        }
+        if uri.path() != "/" {
+            return Err(LndEndpointError::ContainsPath);
+        }
+        if uri.query().is_some() {
+            return Err(LndEndpointError::ContainsQuery);
+        }
+        Ok(Self(uri))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LndTlsCertificateError {
+    NotBase64,
+    Empty,
+    TooLarge,
+    NotUtf8,
+    NotPemCertificate,
+}
+
+impl std::fmt::Display for LndTlsCertificateError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotBase64 => formatter.write_str("not base64 of the standard alphabet, padded"),
+            Self::Empty => formatter.write_str("decoded PEM certificate is empty"),
+            Self::TooLarge => {
+                write!(
+                    formatter,
+                    "decoded PEM certificate exceeds {TLS_CERTIFICATE_BYTES_MAX} bytes"
+                )
+            },
+            Self::NotUtf8 => formatter.write_str("decoded certificate is not UTF-8"),
+            Self::NotPemCertificate => {
+                formatter.write_str("decoded certificate is not a PEM CERTIFICATE block")
+            },
+        }
+    }
+}
+
+impl std::error::Error for LndTlsCertificateError {}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LndTlsCertificate(Vec<u8>);
+
+impl LndTlsCertificate {
+    #[must_use]
+    pub fn pem_bytes(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl std::str::FromStr for LndTlsCertificate {
+    type Err = LndTlsCertificateError;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        if raw.len() > TLS_CERTIFICATE_BASE64_BYTES_MAX {
+            return Err(LndTlsCertificateError::TooLarge);
+        }
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(raw)
+            .map_err(|_| LndTlsCertificateError::NotBase64)?;
+        if bytes.is_empty() {
+            return Err(LndTlsCertificateError::Empty);
+        }
+        if bytes.len() > TLS_CERTIFICATE_BYTES_MAX {
+            return Err(LndTlsCertificateError::TooLarge);
+        }
+        let pem = std::str::from_utf8(&bytes).map_err(|_| LndTlsCertificateError::NotUtf8)?;
+        let Some(begin) = pem.find("-----BEGIN CERTIFICATE-----") else {
+            return Err(LndTlsCertificateError::NotPemCertificate);
+        };
+        let Some(end) = pem.rfind("-----END CERTIFICATE-----") else {
+            return Err(LndTlsCertificateError::NotPemCertificate);
+        };
+        if begin >= end {
+            return Err(LndTlsCertificateError::NotPemCertificate);
+        }
+        Ok(Self(bytes))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LndMacaroonError {
+    Empty,
+    TooLong,
+    NotHexadecimal,
+}
+
+impl std::fmt::Display for LndMacaroonError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Empty => formatter.write_str("empty"),
+            Self::TooLong => write!(formatter, "exceeds {MACAROON_HEX_MAX} hex characters"),
+            Self::NotHexadecimal => formatter.write_str("not an even-length hexadecimal string"),
+        }
+    }
+}
+
+impl std::error::Error for LndMacaroonError {}
+
+pub struct LndMacaroon(zeroize::Zeroizing<String>);
+
+impl zeroize::ZeroizeOnDrop for LndMacaroon {}
+
+impl std::fmt::Debug for LndMacaroon {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("LndMacaroon(..)")
+    }
+}
+
+impl LndMacaroon {
+    fn metadata_value(&self) -> tonic::metadata::MetadataValue<tonic::metadata::Ascii> {
+        let mut value: tonic::metadata::MetadataValue<tonic::metadata::Ascii> = self
+            .0
+            .as_str()
+            .parse()
+            .unwrap_or_else(|_| unreachable!("hexadecimal ASCII is valid gRPC metadata"));
+        value.set_sensitive(true);
+        assert!(value.is_sensitive());
+        value
+    }
+}
+
+impl std::str::FromStr for LndMacaroon {
+    type Err = LndMacaroonError;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        if raw.is_empty() {
+            return Err(LndMacaroonError::Empty);
+        }
+        if raw.len() > MACAROON_HEX_MAX {
+            return Err(LndMacaroonError::TooLong);
+        }
+        if !raw.len().is_multiple_of(2) || !raw.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Err(LndMacaroonError::NotHexadecimal);
+        }
+        Ok(Self(zeroize::Zeroizing::new(raw.to_ascii_lowercase())))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct InvoiceRequest {
+    pub amount_satoshis: database::types::PositiveBigint,
+    pub memo: Option<database::queries::mint_quotes::QuoteDescription>,
+    pub expiry_seconds: database::types::PositiveBigint,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CreatedInvoice {
+    pub request: database::queries::mint_quotes::Bolt11Invoice,
+    pub payment_hash: database::queries::mint_quotes::PaymentHash,
+}
+
+pub trait Lightning: Send + Sync + 'static {
+    fn add_invoice<'client>(
+        &'client self,
+        request: InvoiceRequest,
+    ) -> std::pin::Pin<
+        Box<dyn Future<Output = Result<CreatedInvoice, LightningError>> + Send + 'client>,
+    >;
+
+    fn settled_invoices_after<'client>(
+        &'client self,
+        settle_index: u64,
+    ) -> std::pin::Pin<
+        Box<
+            dyn Future<Output = Result<Vec<features::mint::SettledInvoice>, LightningError>>
+                + Send
+                + 'client,
+        >,
+    >;
+}
+
+pub struct LndClient {
+    channel: tonic::transport::Channel,
+    macaroon: LndMacaroon,
+}
+
+impl LndClient {
+    pub fn connect_lazy(
+        endpoint: &LndEndpoint,
+        tls_certificate: &LndTlsCertificate,
+        macaroon: LndMacaroon,
+    ) -> Result<Self, LightningError> {
+        assert_eq!(endpoint.uri().scheme_str(), Some("https"));
+        let certificate_authority =
+            tonic::transport::Certificate::from_pem(tls_certificate.pem_bytes());
+        let tls = tonic::transport::ClientTlsConfig::new().ca_certificate(certificate_authority);
+        let builder = tonic::transport::Endpoint::from(endpoint.uri().clone())
+            .connect_timeout(CONNECT_TIMEOUT)
+            .tls_config(tls)
+            .map_err(|error| LightningError::InvalidConfiguration(error.to_string()))?;
+        let channel = builder.connect_lazy();
+        Ok(Self { channel, macaroon })
+    }
+
+    #[cfg(test)]
+    fn connect_insecure_for_test(address: std::net::SocketAddr, macaroon: LndMacaroon) -> Self {
+        let uri: tonic::transport::Uri = format!("http://{address}").parse().unwrap();
+        let channel = tonic::transport::Endpoint::from(uri)
+            .connect_timeout(CONNECT_TIMEOUT)
+            .tcp_nodelay(true)
+            .connect_lazy();
+        Self { channel, macaroon }
+    }
+
+    fn unary_request<T>(&self, message: T, timeout: std::time::Duration) -> tonic::Request<T> {
+        let mut request = tonic::Request::new(message);
+        request.set_timeout(timeout);
+        request.metadata_mut().insert("macaroon", self.macaroon.metadata_value());
+        request
+    }
+
+    fn streaming_request<T>(&self, message: T) -> tonic::Request<T> {
+        let mut request = tonic::Request::new(message);
+        request.metadata_mut().insert("macaroon", self.macaroon.metadata_value());
+        request
+    }
+
+    async fn list_invoices_page(
+        &self,
+        index_offset: u64,
+        reversed: bool,
+        timeout: std::time::Duration,
+    ) -> Result<lnrpc::ListInvoiceResponse, LightningError> {
+        assert!(!timeout.is_zero(), "ListInvoices timeout must be positive");
+        let mut client = lnrpc::lightning_client::LightningClient::new(self.channel.clone());
+        let request = self.unary_request(
+            lnrpc::ListInvoiceRequest {
+                pending_only: false,
+                index_offset,
+                num_max_invoices: LIST_PAGE_SIZE,
+                reversed,
+            },
+            timeout,
+        );
+        let response = client
+            .list_invoices(request)
+            .await
+            .map_err(|status| LightningError::Rpc(status.to_string()))?
+            .into_inner();
+        if response.invoices.len() > LIST_PAGE_SIZE_USIZE {
+            return Err(LightningError::InvalidResponse(format!(
+                "ListInvoices returned {} invoices, exceeding page size {LIST_PAGE_SIZE_USIZE}",
+                response.invoices.len()
+            )));
+        }
+        assert!(response.invoices.len() <= LIST_PAGE_SIZE_USIZE);
+        Ok(response)
+    }
+
+    async fn settled_from_start(
+        &self,
+    ) -> Result<Vec<features::mint::SettledInvoice>, LightningError> {
+        let started_at = tokio::time::Instant::now();
+        let scan_deadline = started_at + LIST_SCAN_TIMEOUT;
+        let reverse_deadline = started_at + LIST_SCAN_REVERSE_BUDGET;
+        let mut first_settled: Option<features::mint::SettledInvoice> = None;
+        let mut saw_higher_settled = false;
+        let mut exhausted = false;
+        let mut reverse_lowest_offset: Option<u64> = None;
+
+        let mut reverse_offset: u64 = 0;
+        for _ in 0..LIST_PAGES_PER_DIRECTION_MAX {
+            let now = tokio::time::Instant::now();
+            if now >= reverse_deadline {
+                break;
+            }
+            let wait = UNARY_RPC_TIMEOUT.min(reverse_deadline.saturating_duration_since(now));
+            let response = self.list_invoices_page(reverse_offset, true, wait).await?;
+            let page_len = response.invoices.len();
+            for invoice in &response.invoices {
+                if let Some(parsed) = parse_settled_invoice(invoice, 0)? {
+                    if *parsed.settle_index == 1 {
+                        first_settled = Some(parsed);
+                        break;
+                    }
+                    saw_higher_settled = true;
+                }
+            }
+            if first_settled.is_some() {
+                break;
+            }
+            if page_len == 0 {
+                exhausted = true;
+                break;
+            }
+            if response.first_index_offset == 0 {
+                return Err(LightningError::InvalidResponse(
+                    "ListInvoices non-empty reversed page returned first_index_offset 0".to_owned(),
+                ));
+            }
+            if reverse_offset > 0 && response.first_index_offset >= reverse_offset {
+                return Err(LightningError::InvalidResponse(format!(
+                    "ListInvoices reversed page did not decrease first_index_offset from \
+                     {reverse_offset}"
+                )));
+            }
+            reverse_lowest_offset = Some(response.first_index_offset);
+            if page_len < LIST_PAGE_SIZE_USIZE || response.first_index_offset <= 1 {
+                exhausted = true;
+                break;
+            }
+            reverse_offset = response.first_index_offset;
+        }
+
+        if first_settled.is_none() && !exhausted {
+            let mut forward_offset: u64 = 0;
+            for _ in 0..LIST_PAGES_PER_DIRECTION_MAX {
+                let now = tokio::time::Instant::now();
+                if now >= scan_deadline {
+                    break;
+                }
+                let wait = UNARY_RPC_TIMEOUT.min(scan_deadline.saturating_duration_since(now));
+                let response = self.list_invoices_page(forward_offset, false, wait).await?;
+                let page_len = response.invoices.len();
+                for invoice in &response.invoices {
+                    if let Some(parsed) = parse_settled_invoice(invoice, 0)? {
+                        if *parsed.settle_index == 1 {
+                            first_settled = Some(parsed);
+                            break;
+                        }
+                        saw_higher_settled = true;
+                    }
+                }
+                if first_settled.is_some() {
+                    break;
+                }
+                if page_len < LIST_PAGE_SIZE_USIZE {
+                    exhausted = true;
+                    break;
+                }
+                if response.last_index_offset <= forward_offset {
+                    return Err(LightningError::InvalidResponse(format!(
+                        "ListInvoices full page did not advance index_offset from {forward_offset}"
+                    )));
+                }
+                if let Some(lowest) = reverse_lowest_offset
+                    && response.last_index_offset >= lowest
+                {
+                    exhausted = true;
+                    break;
+                }
+                forward_offset = response.last_index_offset;
+            }
+        }
+
+        if let Some(first) = first_settled {
+            let tail_max = features::mint::SETTLED_BATCH_MAX - 1;
+            let tail = self.subscribe_settled_after(1, tail_max).await?;
+            let mut batch = Vec::with_capacity(1 + tail.len());
+            batch.push(first);
+            batch.extend(tail);
+            assert!(batch.len() <= features::mint::SETTLED_BATCH_MAX);
+            assert_eq!(*batch[0].settle_index, 1);
+            assert!(batch.windows(2).all(|pair| *pair[0].settle_index < *pair[1].settle_index));
+            return Ok(batch);
+        }
+
+        if exhausted && !saw_higher_settled {
+            return Ok(Vec::new());
+        }
+        if saw_higher_settled {
+            return Err(LightningError::Rpc(
+                "ListInvoices observed settled invoices without settle_index 1".to_owned(),
+            ));
+        }
+        Err(LightningError::Rpc(
+            "ListInvoices scan reached bound before locating settle_index 1".to_owned(),
+        ))
+    }
+
+    async fn subscribe_settled_after(
+        &self,
+        after_settle_index: u64,
+        batch_max: usize,
+    ) -> Result<Vec<features::mint::SettledInvoice>, LightningError> {
+        assert!(after_settle_index > 0);
+        assert!(batch_max >= 1);
+        assert!(batch_max <= features::mint::SETTLED_BATCH_MAX);
+        let mut client = lnrpc::lightning_client::LightningClient::new(self.channel.clone());
+        let request = self.streaming_request(lnrpc::InvoiceSubscription {
+            add_index: 0,
+            settle_index: after_settle_index,
+        });
+        let response =
+            tokio::time::timeout(STREAM_OPEN_TIMEOUT, client.subscribe_invoices(request))
+                .await
+                .map_err(|_| {
+                    LightningError::Rpc("SubscribeInvoices timed out opening stream".to_owned())
+                })?
+                .map_err(|status| LightningError::Rpc(status.to_string()))?;
+        let mut stream = response.into_inner();
+        let deadline = tokio::time::Instant::now() + STREAM_TOTAL_TIMEOUT;
+        let mut settled: Vec<features::mint::SettledInvoice> = Vec::with_capacity(batch_max);
+        for _ in 0..STREAM_MESSAGES_MAX {
+            if settled.len() >= batch_max {
+                break;
+            }
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let wait = STREAM_IDLE_TIMEOUT.min(deadline.saturating_duration_since(now));
+            match tokio::time::timeout(wait, stream.message()).await {
+                Ok(Ok(Some(invoice))) => {
+                    if let Some(parsed) = parse_settled_invoice(&invoice, after_settle_index)? {
+                        if let Some(previous) = settled.last()
+                            && *parsed.settle_index <= *previous.settle_index
+                        {
+                            return Err(LightningError::InvalidResponse(format!(
+                                "SubscribeInvoices delivered non-monotonic settle_index {} after \
+                                 {}",
+                                *parsed.settle_index, *previous.settle_index
+                            )));
+                        }
+                        settled.push(parsed);
+                    }
+                },
+                Ok(Ok(None)) | Err(_) => break,
+                Ok(Err(status)) => return Err(LightningError::Rpc(status.to_string())),
+            }
+        }
+        assert!(settled.len() <= batch_max);
+        assert!(settled.windows(2).all(|pair| *pair[0].settle_index < *pair[1].settle_index));
+        Ok(settled)
+    }
+}
+
+fn parse_settled_invoice(
+    invoice: &lnrpc::Invoice,
+    after_settle_index: u64,
+) -> Result<Option<features::mint::SettledInvoice>, LightningError> {
+    let state = lnrpc::invoice::InvoiceState::try_from(invoice.state).map_err(|_| {
+        LightningError::InvalidResponse(format!("unknown invoice state: {}", invoice.state))
+    })?;
+    if state != lnrpc::invoice::InvoiceState::Settled {
+        return Ok(None);
+    }
+    if invoice.settle_index == 0 {
+        return Err(LightningError::InvalidResponse(
+            "settled invoice has settle_index 0".to_owned(),
+        ));
+    }
+    if invoice.settle_index <= after_settle_index {
+        return Ok(None);
+    }
+    let hash_bytes: [u8; 32] = invoice.r_hash.as_slice().try_into().map_err(|_| {
+        LightningError::InvalidResponse(format!(
+            "settled invoice r_hash is {} bytes, expected 32",
+            invoice.r_hash.len()
+        ))
+    })?;
+    let amount_paid_satoshis = u64::try_from(invoice.amt_paid_sat).map_err(|_| {
+        LightningError::InvalidResponse(format!(
+            "settled invoice amt_paid_sat is negative: {}",
+            invoice.amt_paid_sat
+        ))
+    })?;
+    let settle_index_i64 = i64::try_from(invoice.settle_index).map_err(|_| {
+        LightningError::InvalidResponse(format!(
+            "settled invoice settle_index exceeds i64: {}",
+            invoice.settle_index
+        ))
+    })?;
+    let settle_index =
+        database::types::PositiveBigint::try_from(settle_index_i64).map_err(|_| {
+            LightningError::InvalidResponse(
+                "settled invoice settle_index is not positive".to_owned(),
+            )
+        })?;
+    Ok(Some(features::mint::SettledInvoice {
+        payment_hash: database::queries::mint_quotes::PaymentHash::new(hash_bytes),
+        amount_paid_satoshis,
+        settle_index,
+    }))
+}
+
+impl Lightning for LndClient {
+    fn add_invoice<'client>(
+        &'client self,
+        request: InvoiceRequest,
+    ) -> std::pin::Pin<
+        Box<dyn Future<Output = Result<CreatedInvoice, LightningError>> + Send + 'client>,
+    > {
+        Box::pin(async move {
+            let value = *request.amount_satoshis;
+            let expiry = *request.expiry_seconds;
+            assert!(value > 0);
+            assert!(expiry > 0);
+            let memo = request
+                .memo
+                .map_or_else(String::new, |description| description.as_str().to_owned());
+            let mut client = lnrpc::lightning_client::LightningClient::new(self.channel.clone());
+            let rpc_request = self.unary_request(
+                lnrpc::Invoice { memo, value, expiry, ..Default::default() },
+                UNARY_RPC_TIMEOUT,
+            );
+            let response = client
+                .add_invoice(rpc_request)
+                .await
+                .map_err(|status| LightningError::Rpc(status.to_string()))?
+                .into_inner();
+            let hash_bytes: [u8; 32] = response.r_hash.try_into().map_err(|raw: Vec<u8>| {
+                LightningError::InvalidResponse(format!(
+                    "AddInvoice r_hash is {} bytes, expected 32",
+                    raw.len()
+                ))
+            })?;
+            let bolt11 = database::queries::mint_quotes::Bolt11Invoice::new(
+                response.payment_request.to_ascii_lowercase(),
+            )
+            .map_err(|error| {
+                LightningError::InvalidResponse(format!("AddInvoice payment_request: {error}"))
+            })?;
+            Ok(CreatedInvoice {
+                request: bolt11,
+                payment_hash: database::queries::mint_quotes::PaymentHash::new(hash_bytes),
+            })
+        })
+    }
+
+    fn settled_invoices_after<'client>(
+        &'client self,
+        settle_index: u64,
+    ) -> std::pin::Pin<
+        Box<
+            dyn Future<Output = Result<Vec<features::mint::SettledInvoice>, LightningError>>
+                + Send
+                + 'client,
+        >,
+    > {
+        Box::pin(async move {
+            if settle_index == 0 {
+                self.settled_from_start().await
+            } else {
+                self.subscribe_settled_after(settle_index, features::mint::SETTLED_BATCH_MAX).await
+            }
+        })
+    }
+}
+
+#[derive(Default)]
+struct FakeState {
+    next_id: u64,
+    next_settle_index: i64,
+    fail_with: Option<String>,
+    invoices: Vec<FakeInvoice>,
+    settled: Vec<features::mint::SettledInvoice>,
+}
+
+struct FakeInvoice {
+    payment_hash: database::queries::mint_quotes::PaymentHash,
+    amount_satoshis: u64,
+    memo: String,
+}
+
+pub struct FakeLightning {
+    state: std::sync::Mutex<FakeState>,
+}
+
+impl Default for FakeLightning {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl FakeLightning {
+    #[must_use]
+    pub fn new() -> Self {
+        Self { state: std::sync::Mutex::new(FakeState::default()) }
+    }
+
+    #[must_use]
+    pub fn failing(message: impl Into<String>) -> Self {
+        let state = FakeState { fail_with: Some(message.into()), ..FakeState::default() };
+        Self { state: std::sync::Mutex::new(state) }
+    }
+
+    pub fn settle(&self, payment_hash: database::queries::mint_quotes::PaymentHash) -> u64 {
+        let state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let amount = state
+            .invoices
+            .iter()
+            .find(|invoice| invoice.payment_hash == payment_hash)
+            .map_or(0, |invoice| invoice.amount_satoshis);
+        drop(state);
+        self.settle_with_amount(payment_hash, amount)
+    }
+
+    pub fn settle_with_amount(
+        &self,
+        payment_hash: database::queries::mint_quotes::PaymentHash,
+        amount_paid_satoshis: u64,
+    ) -> u64 {
+        let mut state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.next_settle_index += 1;
+        let settle_index = database::types::PositiveBigint::try_from(state.next_settle_index)
+            .unwrap_or_else(|_| unreachable!("settle_index is positive"));
+        state.settled.push(features::mint::SettledInvoice {
+            payment_hash,
+            amount_paid_satoshis,
+            settle_index,
+        });
+        u64::try_from(*settle_index).unwrap_or_else(|_| unreachable!("positive i64 fits in u64"))
+    }
+
+    #[must_use]
+    pub fn last_invoice(
+        &self,
+    ) -> Option<(database::queries::mint_quotes::PaymentHash, u64, String)> {
+        let state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        state
+            .invoices
+            .last()
+            .map(|invoice| (invoice.payment_hash, invoice.amount_satoshis, invoice.memo.clone()))
+    }
+}
+
+impl Lightning for FakeLightning {
+    fn add_invoice<'client>(
+        &'client self,
+        request: InvoiceRequest,
+    ) -> std::pin::Pin<
+        Box<dyn Future<Output = Result<CreatedInvoice, LightningError>> + Send + 'client>,
+    > {
+        Box::pin(async move {
+            let mut state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(message) = &state.fail_with {
+                return Err(LightningError::Rpc(message.clone()));
+            }
+            state.next_id += 1;
+            let id = state.next_id;
+            let amount_satoshis = u64::try_from(*request.amount_satoshis)
+                .unwrap_or_else(|_| unreachable!("positive_bigint fits in u64"));
+            let memo = request
+                .memo
+                .map_or_else(String::new, |description| description.as_str().to_owned());
+            let mut hash_bytes = [0_u8; 32];
+            hash_bytes[24..32].copy_from_slice(&id.to_be_bytes());
+            let payment_hash = database::queries::mint_quotes::PaymentHash::new(hash_bytes);
+            let suffix = encode_bech32_u64(id);
+            let raw = format!("lnbcrt{amount_satoshis}n1p0fake{suffix}");
+            let bolt11 = database::queries::mint_quotes::Bolt11Invoice::new(raw)
+                .unwrap_or_else(|error| unreachable!("fake invoice is valid bolt11: {error}"));
+            state.invoices.push(FakeInvoice { payment_hash, amount_satoshis, memo });
+            Ok(CreatedInvoice { request: bolt11, payment_hash })
+        })
+    }
+
+    fn settled_invoices_after<'client>(
+        &'client self,
+        settle_index: u64,
+    ) -> std::pin::Pin<
+        Box<
+            dyn Future<Output = Result<Vec<features::mint::SettledInvoice>, LightningError>>
+                + Send
+                + 'client,
+        >,
+    > {
+        Box::pin(async move {
+            let state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(message) = &state.fail_with {
+                return Err(LightningError::Rpc(message.clone()));
+            }
+            let mut settled: Vec<_> = state
+                .settled
+                .iter()
+                .filter(|invoice| {
+                    let index_u64 = u64::try_from(*invoice.settle_index)
+                        .unwrap_or_else(|_| unreachable!("positive_bigint fits in u64"));
+                    index_u64 > settle_index
+                })
+                .copied()
+                .collect();
+            settled.sort_unstable_by_key(|invoice| *invoice.settle_index);
+            settled.truncate(features::mint::SETTLED_BATCH_MAX);
+            Ok(settled)
+        })
+    }
+}
+
+fn encode_bech32_u64(mut value: u64) -> String {
+    const ALPHABET: &[u8; 32] = b"qpzry9x8gf2tvdw0s3jn54khce6mua7l";
+    const DIGITS_MAX: usize = 13;
+    const _: () = assert!(DIGITS_MAX * 5 >= 64);
+    let mut digits = Vec::with_capacity(DIGITS_MAX);
+    for _ in 0..DIGITS_MAX {
+        let nibble = usize::try_from(value & 0x1f)
+            .unwrap_or_else(|_| unreachable!("5-bit value fits in usize"));
+        digits.push(ALPHABET[nibble]);
+        value >>= 5;
+        if value == 0 {
+            break;
+        }
+    }
+    assert_eq!(value, 0);
+    digits.reverse();
+    String::from_utf8(digits).unwrap_or_else(|_| unreachable!("bech32 alphabet is ASCII"))
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::lightning::Lightning as _;
+    use base64::Engine as _;
+
+    struct MockLnd {
+        expected_macaroon: String,
+        invoices: std::sync::Arc<std::sync::Mutex<Vec<crate::lightning::lnrpc::Invoice>>>,
+        list_calls: std::sync::Arc<std::sync::Mutex<Vec<(u64, bool)>>>,
+        base_add_index: u64,
+        forward_page_limit: Option<usize>,
+        stall_subscribe: bool,
+        stall_list_offset: bool,
+        out_of_order_subscribe: bool,
+    }
+
+    impl MockLnd {
+        fn new(
+            invoices: std::sync::Arc<std::sync::Mutex<Vec<crate::lightning::lnrpc::Invoice>>>,
+        ) -> Self {
+            Self {
+                expected_macaroon: "deadbeef".to_owned(),
+                invoices,
+                list_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                base_add_index: 0,
+                forward_page_limit: None,
+                stall_subscribe: false,
+                stall_list_offset: false,
+                out_of_order_subscribe: false,
+            }
+        }
+
+        fn check_macaroon<T>(&self, request: &tonic::Request<T>) -> Result<(), tonic::Status> {
+            let actual = request.metadata().get("macaroon").and_then(|value| value.to_str().ok());
+            if actual != Some(self.expected_macaroon.as_str()) {
+                return Err(tonic::Status::unauthenticated("wrong macaroon"));
+            }
+            Ok(())
+        }
+    }
+
+    #[tonic::async_trait]
+    impl crate::lightning::lnrpc::lightning_server::Lightning for MockLnd {
+        async fn add_invoice(
+            &self,
+            request: tonic::Request<crate::lightning::lnrpc::Invoice>,
+        ) -> Result<tonic::Response<crate::lightning::lnrpc::AddInvoiceResponse>, tonic::Status>
+        {
+            self.check_macaroon(&request)?;
+            let inner = request.into_inner();
+            let mut invoices =
+                self.invoices.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let add_index = u64::try_from(invoices.len()).unwrap() + 1;
+            let mut r_hash = vec![0_u8; 32];
+            r_hash[31] = u8::try_from(add_index).unwrap();
+            let suffix = crate::lightning::encode_bech32_u64(add_index);
+            let payment_request = format!("lnbcrt{}n1p0mck{suffix}", inner.value);
+            invoices.push(crate::lightning::lnrpc::Invoice {
+                memo: inner.memo,
+                r_hash: r_hash.clone(),
+                value: inner.value,
+                payment_request: payment_request.clone(),
+                expiry: inner.expiry,
+                settle_index: 0,
+                amt_paid_sat: 0,
+                state: crate::lightning::lnrpc::invoice::InvoiceState::Open.into(),
+            });
+            Ok(tonic::Response::new(crate::lightning::lnrpc::AddInvoiceResponse {
+                r_hash,
+                payment_request,
+                add_index,
+            }))
+        }
+
+        async fn list_invoices(
+            &self,
+            request: tonic::Request<crate::lightning::lnrpc::ListInvoiceRequest>,
+        ) -> Result<tonic::Response<crate::lightning::lnrpc::ListInvoiceResponse>, tonic::Status>
+        {
+            self.check_macaroon(&request)?;
+            let inner = request.into_inner();
+            self.list_calls
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push((inner.index_offset, inner.reversed));
+            let all = self.invoices.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let total = all.len();
+            let max_count = usize::try_from(inner.num_max_invoices).unwrap();
+            let (invoices, first_index_offset, last_index_offset) = if inner.reversed {
+                let end = if inner.index_offset == 0 {
+                    total
+                } else {
+                    usize::try_from(inner.index_offset.saturating_sub(self.base_add_index + 1))
+                        .unwrap()
+                        .min(total)
+                };
+                let start = end.saturating_sub(max_count);
+                let page = all[start..end].to_vec();
+                let first = if page.is_empty() {
+                    0
+                } else if self.stall_list_offset {
+                    if inner.index_offset == 0 { 2 } else { inner.index_offset }
+                } else {
+                    self.base_add_index + u64::try_from(start).unwrap() + 1
+                };
+                let last = if page.is_empty() {
+                    0
+                } else {
+                    self.base_add_index + u64::try_from(end).unwrap()
+                };
+                (page, first, last)
+            } else {
+                let effective_max =
+                    self.forward_page_limit.map_or(max_count, |limit| limit.min(max_count));
+                let start = usize::try_from(inner.index_offset.saturating_sub(self.base_add_index))
+                    .unwrap()
+                    .min(total);
+                let end = start.saturating_add(effective_max).min(total);
+                let page = all[start..end].to_vec();
+                let first = if page.is_empty() {
+                    0
+                } else {
+                    self.base_add_index + u64::try_from(start).unwrap() + 1
+                };
+                let last = if self.stall_list_offset || page.is_empty() {
+                    inner.index_offset
+                } else {
+                    self.base_add_index + u64::try_from(end).unwrap()
+                };
+                (page, first, last)
+            };
+            drop(all);
+            Ok(tonic::Response::new(crate::lightning::lnrpc::ListInvoiceResponse {
+                invoices,
+                last_index_offset,
+                first_index_offset,
+            }))
+        }
+
+        type SubscribeInvoicesStream = tokio_stream::wrappers::ReceiverStream<
+            Result<crate::lightning::lnrpc::Invoice, tonic::Status>,
+        >;
+
+        async fn subscribe_invoices(
+            &self,
+            request: tonic::Request<crate::lightning::lnrpc::InvoiceSubscription>,
+        ) -> Result<tonic::Response<Self::SubscribeInvoicesStream>, tonic::Status> {
+            self.check_macaroon(&request)?;
+            let after = request.into_inner().settle_index;
+            let mut snapshot: Vec<_> = self
+                .invoices
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .iter()
+                .filter(|invoice| invoice.settle_index > after)
+                .cloned()
+                .collect();
+            if self.out_of_order_subscribe {
+                snapshot.sort_unstable_by_key(|invoice| std::cmp::Reverse(invoice.settle_index));
+            } else {
+                snapshot.sort_unstable_by_key(|invoice| invoice.settle_index);
+            }
+            let stall = self.stall_subscribe;
+            let (sender, receiver) = tokio::sync::mpsc::channel(16);
+            tokio::spawn(async move {
+                if !stall {
+                    for invoice in snapshot {
+                        if sender.send(Ok(invoice)).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+                std::future::pending::<()>().await;
+            });
+            Ok(tonic::Response::new(tokio_stream::wrappers::ReceiverStream::new(receiver)))
+        }
+    }
+
+    #[test]
+    fn config_parsers_validate_endpoint_certificate_and_macaroon() {
+        assert_eq!(
+            "https://127.0.0.1:10009"
+                .parse::<crate::lightning::LndEndpoint>()
+                .unwrap()
+                .uri()
+                .scheme_str(),
+            Some("https")
+        );
+        assert_eq!(
+            "https://127.0.0.1:10009/"
+                .parse::<crate::lightning::LndEndpoint>()
+                .unwrap()
+                .uri()
+                .path(),
+            "/"
+        );
+        assert_eq!(
+            "http://127.0.0.1:10009".parse::<crate::lightning::LndEndpoint>(),
+            Err(crate::lightning::LndEndpointError::SchemeNotHttps)
+        );
+        assert_eq!(
+            "ftp://127.0.0.1:10009".parse::<crate::lightning::LndEndpoint>(),
+            Err(crate::lightning::LndEndpointError::SchemeNotHttps)
+        );
+        assert_eq!(
+            "https://user:pass@127.0.0.1:10009".parse::<crate::lightning::LndEndpoint>(),
+            Err(crate::lightning::LndEndpointError::ContainsCredentials)
+        );
+        assert_eq!(
+            "https://127.0.0.1:10009/v1".parse::<crate::lightning::LndEndpoint>(),
+            Err(crate::lightning::LndEndpointError::ContainsPath)
+        );
+        assert_eq!(
+            "https://127.0.0.1:10009?x=1".parse::<crate::lightning::LndEndpoint>(),
+            Err(crate::lightning::LndEndpointError::ContainsQuery)
+        );
+
+        let pem = "-----BEGIN CERTIFICATE-----\nZmFrZQ==\n-----END CERTIFICATE-----\n";
+        let encoded = base64::engine::general_purpose::STANDARD.encode(pem);
+        let parsed: crate::lightning::LndTlsCertificate = encoded.parse().unwrap();
+        assert_eq!(parsed.pem_bytes(), pem.as_bytes());
+        assert_eq!(
+            "not-base64!".parse::<crate::lightning::LndTlsCertificate>(),
+            Err(crate::lightning::LndTlsCertificateError::NotBase64)
+        );
+        let not_pem = base64::engine::general_purpose::STANDARD.encode("plain text");
+        assert_eq!(
+            not_pem.parse::<crate::lightning::LndTlsCertificate>(),
+            Err(crate::lightning::LndTlsCertificateError::NotPemCertificate)
+        );
+        let inverted_pem = base64::engine::general_purpose::STANDARD
+            .encode("-----END CERTIFICATE-----\n-----BEGIN CERTIFICATE-----\n");
+        assert_eq!(
+            inverted_pem.parse::<crate::lightning::LndTlsCertificate>(),
+            Err(crate::lightning::LndTlsCertificateError::NotPemCertificate)
+        );
+        let header = "-----BEGIN CERTIFICATE-----\n";
+        let footer = "\n-----END CERTIFICATE-----\n";
+        let max_body = "A".repeat(32_768 - header.len() - footer.len());
+        let max_pem = format!("{header}{max_body}{footer}");
+        assert_eq!(max_pem.len(), 32_768);
+        let max_encoded = base64::engine::general_purpose::STANDARD.encode(&max_pem);
+        assert_eq!(max_encoded.len(), 43_692);
+        assert_eq!(
+            max_encoded.parse::<crate::lightning::LndTlsCertificate>().unwrap().pem_bytes(),
+            max_pem.as_bytes()
+        );
+        let too_large_pem = format!("{header}{max_body}A{footer}");
+        let too_large_encoded = base64::engine::general_purpose::STANDARD.encode(&too_large_pem);
+        assert_eq!(
+            too_large_encoded.parse::<crate::lightning::LndTlsCertificate>(),
+            Err(crate::lightning::LndTlsCertificateError::TooLarge)
+        );
+        let oversized_raw = "!".repeat(43_693);
+        assert_eq!(
+            oversized_raw.parse::<crate::lightning::LndTlsCertificate>(),
+            Err(crate::lightning::LndTlsCertificateError::TooLarge)
+        );
+
+        let macaroon: crate::lightning::LndMacaroon = "020103AbCd".parse().unwrap();
+        assert_eq!(format!("{macaroon:?}"), "LndMacaroon(..)");
+        let metadata = macaroon.metadata_value();
+        assert!(metadata.is_sensitive());
+        assert!(!format!("{metadata:?}").contains("020103abcd"));
+        assert!("a".repeat(8192).parse::<crate::lightning::LndMacaroon>().is_ok());
+        assert_eq!(
+            "a".repeat(8194).parse::<crate::lightning::LndMacaroon>().unwrap_err(),
+            crate::lightning::LndMacaroonError::TooLong
+        );
+        assert_eq!(
+            "".parse::<crate::lightning::LndMacaroon>().unwrap_err(),
+            crate::lightning::LndMacaroonError::Empty
+        );
+        assert_eq!(
+            "abc".parse::<crate::lightning::LndMacaroon>().unwrap_err(),
+            crate::lightning::LndMacaroonError::NotHexadecimal
+        );
+        assert_eq!(
+            "zzzz".parse::<crate::lightning::LndMacaroon>().unwrap_err(),
+            crate::lightning::LndMacaroonError::NotHexadecimal
+        );
+
+        let overflow_invoice = crate::lightning::lnrpc::Invoice {
+            r_hash: vec![0xaa; 32],
+            settle_index: u64::MAX,
+            amt_paid_sat: 10,
+            state: crate::lightning::lnrpc::invoice::InvoiceState::Settled.into(),
+            ..Default::default()
+        };
+        assert!(matches!(
+            crate::lightning::parse_settled_invoice(&overflow_invoice, 0),
+            Err(crate::lightning::LightningError::InvalidResponse(_))
+        ));
+
+        let zero_index_invoice = crate::lightning::lnrpc::Invoice {
+            r_hash: vec![0xaa; 32],
+            settle_index: 0,
+            amt_paid_sat: 10,
+            state: crate::lightning::lnrpc::invoice::InvoiceState::Settled.into(),
+            ..Default::default()
+        };
+        assert!(matches!(
+            crate::lightning::parse_settled_invoice(&zero_index_invoice, 0),
+            Err(crate::lightning::LightningError::InvalidResponse(_))
+        ));
+
+        let unknown_state_invoice = crate::lightning::lnrpc::Invoice {
+            r_hash: vec![0xaa; 32],
+            settle_index: 1,
+            amt_paid_sat: 10,
+            state: 99,
+            ..Default::default()
+        };
+        assert!(matches!(
+            crate::lightning::parse_settled_invoice(&unknown_state_invoice, 0),
+            Err(crate::lightning::LightningError::InvalidResponse(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn lnd_client_speaks_add_list_and_subscribe_with_macaroon() {
+        let invoices = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mock = MockLnd::new(std::sync::Arc::clone(&invoices));
+        let (client, server) = start_mock_lnd(mock).await;
+
+        let first = client
+            .add_invoice(crate::lightning::InvoiceRequest {
+                amount_satoshis: database::types::PositiveBigint::try_from(50).unwrap(),
+                memo: Some(
+                    database::queries::mint_quotes::QuoteDescription::new("one".to_owned())
+                        .unwrap(),
+                ),
+                expiry_seconds: database::types::PositiveBigint::try_from(600).unwrap(),
+            })
+            .await
+            .unwrap();
+        let second = client
+            .add_invoice(crate::lightning::InvoiceRequest {
+                amount_satoshis: database::types::PositiveBigint::try_from(75).unwrap(),
+                memo: Some(
+                    database::queries::mint_quotes::QuoteDescription::new("two".to_owned())
+                        .unwrap(),
+                ),
+                expiry_seconds: database::types::PositiveBigint::try_from(600).unwrap(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(first.request.as_str(), "lnbcrt50n1p0mckp");
+        assert_eq!(second.request.as_str(), "lnbcrt75n1p0mckz");
+        {
+            let guard = invoices.lock().unwrap();
+            assert_eq!(guard[0].memo, "one");
+            assert_eq!(guard[0].value, 50);
+            assert_eq!(guard[0].expiry, 600);
+            assert_eq!(guard[1].memo, "two");
+            assert_eq!(guard[1].value, 75);
+            assert_eq!(guard[1].expiry, 600);
+        }
+
+        assert_eq!(client.settled_invoices_after(0).await.unwrap(), Vec::new());
+
+        {
+            let mut guard = invoices.lock().unwrap();
+            guard[0].state = crate::lightning::lnrpc::invoice::InvoiceState::Settled.into();
+            guard[0].settle_index = 1;
+            guard[0].amt_paid_sat = 50;
+        }
+        let batch_one = client.settled_invoices_after(0).await.unwrap();
+        assert_eq!(
+            batch_one,
+            vec![features::mint::SettledInvoice {
+                payment_hash: first.payment_hash,
+                amount_paid_satoshis: 50,
+                settle_index: database::types::PositiveBigint::try_from(1).unwrap(),
+            }]
+        );
+
+        {
+            let mut guard = invoices.lock().unwrap();
+            guard[1].state = crate::lightning::lnrpc::invoice::InvoiceState::Settled.into();
+            guard[1].settle_index = 2;
+            guard[1].amt_paid_sat = 75;
+        }
+        let batch_two = client.settled_invoices_after(1).await.unwrap();
+        assert_eq!(
+            batch_two,
+            vec![features::mint::SettledInvoice {
+                payment_hash: second.payment_hash,
+                amount_paid_satoshis: 75,
+                settle_index: database::types::PositiveBigint::try_from(2).unwrap(),
+            }]
+        );
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn settled_from_start_paginates_so_settle_index_one_in_middle_is_never_skipped() {
+        let mut seeded = Vec::with_capacity(250);
+        for index in 1_u32..=250 {
+            let mut r_hash = vec![0_u8; 32];
+            r_hash[28..32].copy_from_slice(&index.to_be_bytes());
+            let (state, settle_index, amt_paid_sat) = match index {
+                150 => (crate::lightning::lnrpc::invoice::InvoiceState::Settled.into(), 1, 21),
+                151 => (crate::lightning::lnrpc::invoice::InvoiceState::Settled.into(), 2, 42),
+                _ => (crate::lightning::lnrpc::invoice::InvoiceState::Open.into(), 0, 0),
+            };
+            let suffix = crate::lightning::encode_bech32_u64(u64::from(index));
+            seeded.push(crate::lightning::lnrpc::Invoice {
+                memo: String::new(),
+                r_hash,
+                value: 21,
+                payment_request: format!("lnbcrt210n1p0seed{suffix}"),
+                expiry: 600,
+                settle_index,
+                amt_paid_sat,
+                state,
+            });
+        }
+        let hash_150: [u8; 32] = seeded[149].r_hash.clone().try_into().unwrap();
+        let hash_151: [u8; 32] = seeded[150].r_hash.clone().try_into().unwrap();
+
+        let (client, server) =
+            start_mock_lnd(MockLnd::new(std::sync::Arc::new(std::sync::Mutex::new(seeded)))).await;
+
+        let batch = client.settled_invoices_after(0).await.unwrap();
+        assert_eq!(
+            batch,
+            vec![
+                features::mint::SettledInvoice {
+                    payment_hash: database::queries::mint_quotes::PaymentHash::new(hash_150),
+                    amount_paid_satoshis: 21,
+                    settle_index: database::types::PositiveBigint::try_from(1).unwrap(),
+                },
+                features::mint::SettledInvoice {
+                    payment_hash: database::queries::mint_quotes::PaymentHash::new(hash_151),
+                    amount_paid_satoshis: 42,
+                    settle_index: database::types::PositiveBigint::try_from(2).unwrap(),
+                },
+            ]
+        );
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn settled_from_start_finds_settle_index_one_past_ten_thousand_open_invoices() {
+        let count = 10_002_u32;
+        let mut seeded = Vec::with_capacity(usize::try_from(count).unwrap());
+        for index in 1_u32..=count {
+            let mut r_hash = vec![0_u8; 32];
+            r_hash[28..32].copy_from_slice(&index.to_be_bytes());
+            let (state, settle_index, amt_paid_sat) = if index == count {
+                (crate::lightning::lnrpc::invoice::InvoiceState::Settled.into(), 1, 55)
+            } else {
+                (crate::lightning::lnrpc::invoice::InvoiceState::Open.into(), 0, 0)
+            };
+            seeded.push(crate::lightning::lnrpc::Invoice {
+                memo: String::new(),
+                r_hash,
+                value: 55,
+                payment_request: "lnbcrt55n1p0spam".to_owned(),
+                expiry: 600,
+                settle_index,
+                amt_paid_sat,
+                state,
+            });
+        }
+        let expected_hash: [u8; 32] = seeded.last().unwrap().r_hash.clone().try_into().unwrap();
+        let (client, server) =
+            start_mock_lnd(MockLnd::new(std::sync::Arc::new(std::sync::Mutex::new(seeded)))).await;
+        let batch = client.settled_invoices_after(0).await.unwrap();
+        assert_eq!(
+            batch,
+            vec![features::mint::SettledInvoice {
+                payment_hash: database::queries::mint_quotes::PaymentHash::new(expected_hash),
+                amount_paid_satoshis: 55,
+                settle_index: database::types::PositiveBigint::try_from(1).unwrap(),
+            }]
+        );
+        server.abort();
+
+        let count_old = 5_200_u32;
+        let mut old_first = Vec::with_capacity(usize::try_from(count_old).unwrap());
+        for index in 1_u32..=count_old {
+            let mut r_hash = vec![0_u8; 32];
+            r_hash[28..32].copy_from_slice(&index.to_be_bytes());
+            let (state, settle_index, amt_paid_sat) = if index == 1 {
+                (crate::lightning::lnrpc::invoice::InvoiceState::Settled.into(), 1, 33)
+            } else {
+                (crate::lightning::lnrpc::invoice::InvoiceState::Open.into(), 0, 0)
+            };
+            old_first.push(crate::lightning::lnrpc::Invoice {
+                memo: String::new(),
+                r_hash,
+                value: 33,
+                payment_request: "lnbcrt33n1p0early".to_owned(),
+                expiry: 600,
+                settle_index,
+                amt_paid_sat,
+                state,
+            });
+        }
+        let first_hash: [u8; 32] = old_first[0].r_hash.clone().try_into().unwrap();
+        let (client, server) =
+            start_mock_lnd(MockLnd::new(std::sync::Arc::new(std::sync::Mutex::new(old_first))))
+                .await;
+        let batch = client.settled_invoices_after(0).await.unwrap();
+        assert_eq!(
+            batch,
+            vec![features::mint::SettledInvoice {
+                payment_hash: database::queries::mint_quotes::PaymentHash::new(first_hash),
+                amount_paid_satoshis: 33,
+                settle_index: database::types::PositiveBigint::try_from(1).unwrap(),
+            }]
+        );
+        server.abort();
+    }
+
+    async fn start_mock_lnd(
+        mock: MockLnd,
+    ) -> (crate::lightning::LndClient, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let incoming = tokio_stream::StreamExt::map(
+            tokio_stream::wrappers::TcpListenerStream::new(listener),
+            |accepted| {
+                accepted.inspect(|stream| {
+                    stream.set_nodelay(true).unwrap();
+                })
+            },
+        );
+        let server = tokio::spawn(async move {
+            tonic::transport::Server::builder()
+                .add_service(crate::lightning::lnrpc::lightning_server::LightningServer::new(mock))
+                .serve_with_incoming(incoming)
+                .await
+                .unwrap();
+        });
+        let macaroon: crate::lightning::LndMacaroon = "DEADBEEF".parse().unwrap();
+        let client = crate::lightning::LndClient::connect_insecure_for_test(address, macaroon);
+        (client, server)
+    }
+
+    #[tokio::test]
+    async fn settled_from_start_never_skips_gaps_when_subscribe_stalls_or_first_is_missing() {
+        let hash_one = [0x11_u8; 32];
+        let hash_high = [0x22_u8; 32];
+        let out_of_order = vec![
+            crate::lightning::lnrpc::Invoice {
+                r_hash: hash_high.to_vec(),
+                value: 100,
+                payment_request: "lnbcrt100n1p0hgh".to_owned(),
+                expiry: 600,
+                settle_index: 500,
+                amt_paid_sat: 100,
+                state: crate::lightning::lnrpc::invoice::InvoiceState::Settled.into(),
+                ..Default::default()
+            },
+            crate::lightning::lnrpc::Invoice {
+                r_hash: hash_one.to_vec(),
+                value: 21,
+                payment_request: "lnbcrt21n1p0frst".to_owned(),
+                expiry: 600,
+                settle_index: 1,
+                amt_paid_sat: 21,
+                state: crate::lightning::lnrpc::invoice::InvoiceState::Settled.into(),
+                ..Default::default()
+            },
+        ];
+        let mut mock = MockLnd::new(std::sync::Arc::new(std::sync::Mutex::new(out_of_order)));
+        mock.stall_subscribe = true;
+        let (client, server) = start_mock_lnd(mock).await;
+        let batch = client.settled_invoices_after(0).await.unwrap();
+        assert_eq!(
+            batch,
+            vec![features::mint::SettledInvoice {
+                payment_hash: database::queries::mint_quotes::PaymentHash::new(hash_one),
+                amount_paid_satoshis: 21,
+                settle_index: database::types::PositiveBigint::try_from(1).unwrap(),
+            }]
+        );
+        server.abort();
+
+        let missing_first = vec![crate::lightning::lnrpc::Invoice {
+            r_hash: hash_high.to_vec(),
+            value: 100,
+            payment_request: "lnbcrt100n1p0scnd".to_owned(),
+            expiry: 600,
+            settle_index: 2,
+            amt_paid_sat: 100,
+            state: crate::lightning::lnrpc::invoice::InvoiceState::Settled.into(),
+            ..Default::default()
+        }];
+        let (client, server) =
+            start_mock_lnd(MockLnd::new(std::sync::Arc::new(std::sync::Mutex::new(missing_first))))
+                .await;
+        let error = client.settled_invoices_after(0).await.unwrap_err();
+        assert!(matches!(error, crate::lightning::LightningError::Rpc(_)), "{error:?}");
+        server.abort();
+
+        let full_page: Vec<_> = (0_u32..100)
+            .map(|index| crate::lightning::lnrpc::Invoice {
+                r_hash: vec![0xaa; 32],
+                value: 10,
+                payment_request: format!(
+                    "lnbcrt10n1p0pen{}",
+                    crate::lightning::encode_bech32_u64(u64::from(index))
+                ),
+                expiry: 600,
+                settle_index: 0,
+                amt_paid_sat: 0,
+                state: crate::lightning::lnrpc::invoice::InvoiceState::Open.into(),
+                ..Default::default()
+            })
+            .collect();
+        let mut mock = MockLnd::new(std::sync::Arc::new(std::sync::Mutex::new(full_page)));
+        mock.stall_list_offset = true;
+        let (client, server) = start_mock_lnd(mock).await;
+        let error = client.settled_invoices_after(0).await.unwrap_err();
+        assert!(matches!(error, crate::lightning::LightningError::InvalidResponse(_)), "{error:?}");
+        server.abort();
+
+        let non_monotonic = vec![
+            crate::lightning::lnrpc::Invoice {
+                r_hash: hash_one.to_vec(),
+                value: 21,
+                payment_request: "lnbcrt21n1p0frst".to_owned(),
+                expiry: 600,
+                settle_index: 2,
+                amt_paid_sat: 21,
+                state: crate::lightning::lnrpc::invoice::InvoiceState::Settled.into(),
+                ..Default::default()
+            },
+            crate::lightning::lnrpc::Invoice {
+                r_hash: hash_high.to_vec(),
+                value: 100,
+                payment_request: "lnbcrt100n1p0hgh".to_owned(),
+                expiry: 600,
+                settle_index: 3,
+                amt_paid_sat: 100,
+                state: crate::lightning::lnrpc::invoice::InvoiceState::Settled.into(),
+                ..Default::default()
+            },
+        ];
+        let mut mock = MockLnd::new(std::sync::Arc::new(std::sync::Mutex::new(non_monotonic)));
+        mock.out_of_order_subscribe = true;
+        let (client, server) = start_mock_lnd(mock).await;
+        let error = client.settled_invoices_after(1).await.unwrap_err();
+        assert!(matches!(error, crate::lightning::LightningError::InvalidResponse(_)), "{error:?}");
+        server.abort();
+
+        let over_batch: Vec<_> = (1_u64..=101)
+            .map(|index| {
+                let mut r_hash = vec![0_u8; 32];
+                r_hash[24..32].copy_from_slice(&index.to_be_bytes());
+                crate::lightning::lnrpc::Invoice {
+                    r_hash,
+                    value: 10,
+                    payment_request: "lnbcrt10n1p0cap".to_owned(),
+                    expiry: 600,
+                    settle_index: index,
+                    amt_paid_sat: 10,
+                    state: crate::lightning::lnrpc::invoice::InvoiceState::Settled.into(),
+                    ..Default::default()
+                }
+            })
+            .collect();
+        let (client, server) =
+            start_mock_lnd(MockLnd::new(std::sync::Arc::new(std::sync::Mutex::new(over_batch))))
+                .await;
+        let capped = client.settled_invoices_after(0).await.unwrap();
+        assert_eq!(capped.len(), features::mint::SETTLED_BATCH_MAX);
+        assert_eq!(*capped[0].settle_index, 1);
+        assert_eq!(
+            *capped[features::mint::SETTLED_BATCH_MAX - 1].settle_index,
+            i64::try_from(features::mint::SETTLED_BATCH_MAX).unwrap()
+        );
+        server.abort();
+    }
+
+    fn make_open_invoices(count: u32) -> Vec<crate::lightning::lnrpc::Invoice> {
+        (1_u32..=count)
+            .map(|index| {
+                let mut r_hash = vec![0_u8; 32];
+                r_hash[28..32].copy_from_slice(&index.to_be_bytes());
+                crate::lightning::lnrpc::Invoice {
+                    r_hash,
+                    value: 10,
+                    payment_request: "lnbcrt10n1p0pen".to_owned(),
+                    expiry: 600,
+                    settle_index: 0,
+                    amt_paid_sat: 0,
+                    state: crate::lightning::lnrpc::invoice::InvoiceState::Open.into(),
+                    ..Default::default()
+                }
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn settled_from_start_stops_at_page_boundaries_and_paginates_forward() {
+        let exact_page = make_open_invoices(100);
+        let mock = MockLnd::new(std::sync::Arc::new(std::sync::Mutex::new(exact_page)));
+        let list_calls = std::sync::Arc::clone(&mock.list_calls);
+        let (client, server) = start_mock_lnd(mock).await;
+        assert_eq!(client.settled_invoices_after(0).await.unwrap(), Vec::new());
+        assert_eq!(*list_calls.lock().unwrap(), vec![(0, true)]);
+        server.abort();
+
+        let short_shifted = make_open_invoices(2);
+        let mut mock = MockLnd::new(std::sync::Arc::new(std::sync::Mutex::new(short_shifted)));
+        mock.base_add_index = 5;
+        let list_calls = std::sync::Arc::clone(&mock.list_calls);
+        let (client, server) = start_mock_lnd(mock).await;
+        assert_eq!(client.settled_invoices_after(0).await.unwrap(), Vec::new());
+        assert_eq!(*list_calls.lock().unwrap(), vec![(0, true)]);
+        server.abort();
+
+        let mut second_forward_page = make_open_invoices(5_200);
+        second_forward_page[149].state =
+            crate::lightning::lnrpc::invoice::InvoiceState::Settled.into();
+        second_forward_page[149].settle_index = 1;
+        second_forward_page[149].amt_paid_sat = 33;
+        let expected_hash: [u8; 32] = second_forward_page[149].r_hash.clone().try_into().unwrap();
+        let (client, server) = start_mock_lnd(MockLnd::new(std::sync::Arc::new(
+            std::sync::Mutex::new(second_forward_page),
+        )))
+        .await;
+        let batch = client.settled_invoices_after(0).await.unwrap();
+        assert_eq!(
+            batch,
+            vec![features::mint::SettledInvoice {
+                payment_hash: database::queries::mint_quotes::PaymentHash::new(expected_hash),
+                amount_paid_satoshis: 33,
+                settle_index: database::types::PositiveBigint::try_from(1).unwrap(),
+            }]
+        );
+        server.abort();
+
+        let empty_forward = make_open_invoices(5_200);
+        let mut mock = MockLnd::new(std::sync::Arc::new(std::sync::Mutex::new(empty_forward)));
+        mock.forward_page_limit = Some(0);
+        let list_calls = std::sync::Arc::clone(&mock.list_calls);
+        let (client, server) = start_mock_lnd(mock).await;
+        assert_eq!(client.settled_invoices_after(0).await.unwrap(), Vec::new());
+        let forward_calls: Vec<_> =
+            list_calls.lock().unwrap().iter().copied().filter(|(_, reversed)| !reversed).collect();
+        assert_eq!(forward_calls, vec![(0, false)]);
+        server.abort();
+
+        let all_open_overlap = make_open_invoices(5_200);
+        let mock = MockLnd::new(std::sync::Arc::new(std::sync::Mutex::new(all_open_overlap)));
+        let list_calls = std::sync::Arc::clone(&mock.list_calls);
+        let (client, server) = start_mock_lnd(mock).await;
+        assert_eq!(client.settled_invoices_after(0).await.unwrap(), Vec::new());
+        let forward_calls: Vec<_> =
+            list_calls.lock().unwrap().iter().copied().filter(|(_, reversed)| !reversed).collect();
+        assert!(forward_calls.starts_with(&[(0, false), (100, false), (200, false)]));
+        assert!(forward_calls.len() < crate::lightning::LIST_PAGES_PER_DIRECTION_MAX);
+        server.abort();
+    }
+}

@@ -152,6 +152,7 @@ pub async fn find_by_blinded_messages(
 pub async fn insert_batch(
     connection: &mut crate::WriteConnection<'_>,
     signatures: &crate::queries::NonEmptyBatch<NewBlindSignature, BATCH_MAX_USIZE>,
+    mint_quote_id: Option<crate::types::MintQuoteId>,
 ) -> Result<(), crate::Error> {
     let expected = signatures.len();
     assert!(expected >= 1);
@@ -172,6 +173,7 @@ pub async fn insert_batch(
                 crate::schema::blind_signatures::dleq_response
                     .eq(crate::queries::cashu_types::StoredScalar(signature.dleq.s)),
                 crate::schema::blind_signatures::created_at.eq(now),
+                crate::schema::blind_signatures::mint_quote_id.eq(mint_quote_id),
             )
         })
         .collect();

@@ -58,6 +58,12 @@ const MINT_SEED: (&str, &str) = (
     "MINT_SEED",
     "EBESExQVFhcYGRobHB0eHyAhIiMkJSYnKCkqKywtLi8wMTIzNDU2Nzg5Ojs8PT4/QEFCQ0RFRkdISUpLTE1OTw==",
 );
+const LND_ENDPOINT: (&str, &str) = ("LND_ENDPOINT", "https://127.0.0.1:10009");
+const LND_TLS_CERT: (&str, &str) = (
+    "LND_TLS_CERT",
+    "LS0tLS1CRUdJTiBDRVJUSUZJQ0FURS0tLS0tClptRnJaUT09Ci0tLS0tRU5EIENFUlRJRklDQVRFLS0tLS0K",
+);
+const LND_MACAROON: (&str, &str) = ("LND_MACAROON", "0102030405060708090a0b0c0d0e0f10");
 const ADMIN_SOCKET: (&str, &str) = ("ADMIN_GRPC_SOCKET", "127.0.0.1:0");
 const ADMIN_SLOTS: (&str, &str) = ("ADMIN_HASHER_SLOTS", "1");
 const ERROR_FLOOR: (&str, &str) = ("ADMIN_ERROR_FLOOR_MILLIS", "1");
@@ -101,6 +107,9 @@ async fn serves_on_each_socket_until_sigterm() {
             ADMIN_LOG,
             BLIND_INDEX,
             MINT_SEED,
+            LND_ENDPOINT,
+            LND_TLS_CERT,
+            LND_MACAROON,
             LOG,
             VERSION,
             DRAIN,
@@ -425,9 +434,23 @@ fn sockets() -> String {
 }
 
 fn others() -> String {
-    [SENSITIVE, REGULAR, TOTP, ADMIN_LOG, BLIND_INDEX, MINT_SEED, LOG, VERSION, DRAIN, MIGRATE_WAIT]
-        .map(|(key, value)| format!("{key}={value}\n"))
-        .concat()
+    [
+        SENSITIVE,
+        REGULAR,
+        TOTP,
+        ADMIN_LOG,
+        BLIND_INDEX,
+        MINT_SEED,
+        LND_ENDPOINT,
+        LND_TLS_CERT,
+        LND_MACAROON,
+        LOG,
+        VERSION,
+        DRAIN,
+        MIGRATE_WAIT,
+    ]
+    .map(|(key, value)| format!("{key}={value}\n"))
+    .concat()
 }
 
 fn settings() -> String {
@@ -582,6 +605,9 @@ async fn a_socket_that_cant_be_bound_stops_the_boot_and_is_logged() {
             ADMIN_LOG,
             BLIND_INDEX,
             MINT_SEED,
+            LND_ENDPOINT,
+            LND_TLS_CERT,
+            LND_MACAROON,
             LOG,
             VERSION,
             DRAIN,

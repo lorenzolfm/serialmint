@@ -50,4 +50,5 @@ diesel_ids!(
     AdminPermissionId(i64) as BigInt,
     AdminPasskeyId(i32) as Integer,
     KeysetRowId(i32) as Integer,
+    MintQuoteId(i64) as BigInt,
 );
