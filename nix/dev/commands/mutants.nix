@@ -305,7 +305,15 @@ in
     listed_count="$(
       cd "$OLDPWD" \
         && cargo mutants --dir "$root" --workspace --list --json "''${stage1_args[@]}" \
-        | jq -r 'length'
+        | jq -rs '
+          if length == 0 then
+            0
+          elif length == 1 and (.[0] | type == "array") then
+            .[0] | length
+          else
+            error("expected a JSON array")
+          end
+        '
     )"
     if [[ ! "$listed_count" =~ ^[0-9]+$ ]]; then
       echo "dev mutants: unexpected --list --json count: $listed_count" >&2
