@@ -218,8 +218,8 @@ async fn post_melt(
             crate::rest::cashu::CashuProtocolError::UnknownQuote,
         ));
     };
-    let max_items = usize::try_from(features::keysets::MAX_ARRAY_LENGTH)
-        .unwrap_or_else(|_| unreachable!("MAX_ARRAY_LENGTH fits in usize"));
+    let max_items = usize::try_from(features::keysets::ARRAY_LENGTH_MAX)
+        .unwrap_or_else(|_| unreachable!("ARRAY_LENGTH_MAX fits in usize"));
     if inputs.len() > max_items {
         return Err(crate::rest::cashu::CashuRefusal::protocol(
             crate::rest::cashu::CashuProtocolError::MaxInputsExceeded,

@@ -1575,28 +1575,58 @@ mod tests {
                 make_output(initial.keyset_id().get(), 8, &format!("{secret}-out"), 151);
 
             setup.client.batch_execute("BEGIN").await.unwrap();
-            let insert_sql = if is_spent {
-                "INSERT INTO proofs (
-                   hashed_secret, keyset_id, amount, secret, signature, seen_at, spent_at
-                 ) VALUES ($1::bytea, $2, 8, $3::text, $4::bytea, now(), now())"
+            if is_spent {
+                setup
+                    .client
+                    .execute(
+                        "INSERT INTO proofs (
+                           hashed_secret, keyset_id, amount, secret, signature, seen_at, spent_at
+                         ) VALUES ($1::bytea, $2, 8, $3::text, $4::bytea, now(), now())",
+                        &[
+                            &hashed_secret.to_compressed_bytes().as_slice(),
+                            &*initial.id(),
+                            &secret,
+                            &proof.signature.to_compressed_bytes().as_slice(),
+                        ],
+                    )
+                    .await
+                    .unwrap();
             } else {
-                "INSERT INTO proofs (
-                   hashed_secret, keyset_id, amount, secret, signature, seen_at, spent_at
-                 ) VALUES ($1::bytea, $2, 8, $3::text, $4::bytea, now(), NULL)"
-            };
-            setup
-                .client
-                .execute(
-                    insert_sql,
-                    &[
-                        &hashed_secret.to_compressed_bytes().as_slice(),
-                        &*initial.id(),
-                        &secret,
-                        &proof.signature.to_compressed_bytes().as_slice(),
-                    ],
-                )
-                .await
-                .unwrap();
+                let melt_quote_id: i64 = setup
+                    .client
+                    .query_one(
+                        "INSERT INTO melt_quotes (
+                           quote_sha256, unit, amount, fee_reserve, request, payment_hash,
+                           created_at, expires_at, pending_at, pay_message_id, state_version
+                         ) VALUES (
+                           decode(repeat('cc', 32), 'hex'), 'sat', 8, 2, 'lnbc80n1p0race',
+                           decode(repeat('dd', 32), 'hex'),
+                           now(), now() + INTERVAL '15 minutes', now(), 1, 1
+                         )
+                         RETURNING id",
+                        &[],
+                    )
+                    .await
+                    .unwrap()
+                    .get(0);
+                setup
+                    .client
+                    .execute(
+                        "INSERT INTO proofs (
+                           hashed_secret, keyset_id, amount, secret, signature, seen_at,
+                           spent_at, melt_quote_id
+                         ) VALUES ($1::bytea, $2, 8, $3::text, $4::bytea, now(), NULL, $5)",
+                        &[
+                            &hashed_secret.to_compressed_bytes().as_slice(),
+                            &*initial.id(),
+                            &secret,
+                            &proof.signature.to_compressed_bytes().as_slice(),
+                            &melt_quote_id,
+                        ],
+                    )
+                    .await
+                    .unwrap();
+            }
 
             let task = tokio::spawn({
                 let pool = pool.clone();
@@ -1626,6 +1656,14 @@ mod tests {
                 .unwrap();
 
         setup.client.batch_execute("BEGIN").await.unwrap();
+        setup
+            .client
+            .execute(
+                "INSERT INTO blinded_messages (blinded_message) VALUES ($1::bytea)",
+                &[&output.blinded_message.to_compressed_bytes().as_slice()],
+            )
+            .await
+            .unwrap();
         setup
             .client
             .execute(

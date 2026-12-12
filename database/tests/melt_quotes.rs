@@ -15,8 +15,11 @@ async fn melt_quotes_lifecycle_pagination_change_outputs_and_expiry_batches() {
 
     let keyset = pool
         .write(async |connection| {
-            let keyset_id = cashu::KeysetId::from_hex("0001020304050607").unwrap();
-            let fee = database::types::NonNegativeInteger::try_from(0).unwrap();
+            let keyset_id = database::queries::keysets::KeysetIdV2::try_from(
+                cashu::KeysetId::from_hex(&format!("01{}", "02".repeat(32))).unwrap(),
+            )
+            .unwrap();
+            let fee = database::queries::keysets::InputFeePartsPerThousand::ZERO;
             database::queries::keysets::create_initial(
                 connection,
                 keyset_id,

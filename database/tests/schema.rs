@@ -2467,7 +2467,7 @@ async fn melt_quotes_and_change_outputs_refuse_every_illegal_state() {
                created_at, deactivated_at, created_by_admin_user_id,
                created_by_attempt_id, deactivated_by_admin_user_id, deactivated_by_attempt_id
              ) VALUES (
-               decode('0001020304050607', 'hex'),
+               decode('01' || repeat('02', 32), 'hex'),
                'sat',
                0,
                0,

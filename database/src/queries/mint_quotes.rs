@@ -110,6 +110,16 @@ impl PaymentHash {
     pub const fn new(bytes: [u8; DIGEST_BYTES]) -> Self {
         Self(bytes)
     }
+
+    #[must_use]
+    pub const fn as_bytes(&self) -> &[u8; DIGEST_BYTES] {
+        &self.0
+    }
+
+    #[must_use]
+    pub fn to_hex(self) -> String {
+        encode_lower_hex(&self.0)
+    }
 }
 
 impl diesel::serialize::ToSql<crate::schema::sql_types::Sha256, diesel::pg::Pg> for PaymentHash {

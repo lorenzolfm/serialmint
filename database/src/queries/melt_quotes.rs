@@ -631,7 +631,7 @@ impl ChangeOutputRow {
         assert!(slot <= CHANGE_OUTPUTS_MAX, "SQL enforces slot <= 100");
         StoredChangeOutput {
             slot,
-            blinded_message: self.blinded_message.get(),
+            blinded_message: self.blinded_message.0,
             keyset_row_id: self.keyset_id,
         }
     }
@@ -649,11 +649,8 @@ pub async fn find_change_outputs_by_blinded_messages(
     if blinded_messages.is_empty() {
         return Ok(Vec::new());
     }
-    let stored: Vec<crate::queries::cashu_types::StoredPoint> = blinded_messages
-        .iter()
-        .copied()
-        .map(crate::queries::cashu_types::StoredPoint::new)
-        .collect();
+    let stored: Vec<crate::queries::cashu_types::StoredPoint> =
+        blinded_messages.iter().copied().map(crate::queries::cashu_types::StoredPoint).collect();
     let rows: Vec<ChangeOutputRow> = crate::schema::melt_change_outputs::table
         .filter(crate::schema::melt_change_outputs::blinded_message.eq_any(stored))
         .select(ChangeOutputRow::as_select())
@@ -700,7 +697,7 @@ pub async fn insert_change_outputs(
         .into_iter()
         .map(|blinded_message| {
             crate::schema::blinded_messages::blinded_message
-                .eq(crate::queries::cashu_types::StoredPoint::new(blinded_message))
+                .eq(crate::queries::cashu_types::StoredPoint(blinded_message))
         })
         .collect();
     diesel::insert_into(crate::schema::blinded_messages::table)
@@ -719,7 +716,7 @@ pub async fn insert_change_outputs(
                 crate::schema::melt_change_outputs::melt_quote_id.eq(melt_quote_id),
                 crate::schema::melt_change_outputs::slot.eq(slot),
                 crate::schema::melt_change_outputs::blinded_message
-                    .eq(crate::queries::cashu_types::StoredPoint::new(output.blinded_message)),
+                    .eq(crate::queries::cashu_types::StoredPoint(output.blinded_message)),
                 crate::schema::melt_change_outputs::keyset_id.eq(output.keyset_row_id),
             )
         })

@@ -181,6 +181,7 @@ pub struct StoredProof {
     hashed_secret: cashu::Point,
     keyset_row_id: crate::types::KeysetRowId,
     amount: crate::queries::Denomination,
+    seen_at: time::OffsetDateTime,
     melt_quote_id: Option<crate::types::MeltQuoteId>,
     state: ProofState,
 }
@@ -199,6 +200,11 @@ impl StoredProof {
     #[must_use]
     pub const fn amount(&self) -> crate::queries::Denomination {
         self.amount
+    }
+
+    #[must_use]
+    pub const fn seen_at(&self) -> time::OffsetDateTime {
+        self.seen_at
     }
 
     #[must_use]
@@ -234,17 +240,21 @@ impl Row {
             0x02,
             "SQL enforces proofs_hashed_secret_even_y"
         );
-        let state = match spent_at {
-            Some(at) => {
-                assert!(at >= seen_at, "SQL enforces spent_at >= seen_at");
-                ProofState::Spent { at, witness }
-            },
-            None => {
-                assert!(melt_quote_id.is_some(), "SQL enforces pending proof has melt_quote_id");
-                ProofState::Pending
-            },
+        let state = if let Some(at) = spent_at {
+            assert!(at >= seen_at, "SQL enforces spent_at >= seen_at");
+            ProofState::Spent { at, witness }
+        } else {
+            assert!(melt_quote_id.is_some(), "SQL enforces pending proof has melt_quote_id");
+            ProofState::Pending
         };
-        StoredProof { hashed_secret, keyset_row_id: keyset_id, amount, melt_quote_id, state }
+        StoredProof {
+            hashed_secret,
+            keyset_row_id: keyset_id,
+            amount,
+            seen_at,
+            melt_quote_id,
+            state,
+        }
     }
 }
 
@@ -296,15 +306,12 @@ impl AuditRow {
             0x02,
             "SQL enforces proofs_hashed_secret_even_y"
         );
-        let state = match spent_at {
-            Some(at) => {
-                assert!(at >= seen_at, "SQL enforces spent_at >= seen_at");
-                ProofState::Spent { at, witness }
-            },
-            None => {
-                assert!(melt_quote_id.is_some(), "SQL enforces pending proof has melt_quote_id");
-                ProofState::Pending
-            },
+        let state = if let Some(at) = spent_at {
+            assert!(at >= seen_at, "SQL enforces spent_at >= seen_at");
+            ProofState::Spent { at, witness }
+        } else {
+            assert!(melt_quote_id.is_some(), "SQL enforces pending proof has melt_quote_id");
+            ProofState::Pending
         };
         AuditProof {
             hashed_secret,

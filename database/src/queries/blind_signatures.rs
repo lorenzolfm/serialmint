@@ -141,6 +141,22 @@ impl NewBlindSignature {
     }
 
     #[must_use]
+    pub const fn for_melt_change(
+        keyset: &crate::queries::keysets::Keyset,
+        blinded_message: cashu::Point,
+        amount: crate::queries::Denomination,
+        signed: cashu::SignedBlindedMessage,
+    ) -> Self {
+        Self {
+            blinded_message,
+            keyset_row_id: keyset.id(),
+            amount,
+            blinded_signature: signed.blinded_signature,
+            dleq: signed.dleq,
+        }
+    }
+
+    #[must_use]
     pub const fn blinded_message(&self) -> cashu::Point {
         self.blinded_message
     }

@@ -738,7 +738,7 @@ impl Lightning for LndClient {
             let request = self.streaming_request(routerrpc::TrackPaymentRequest {
                 payment_hash: payment_hash.as_bytes().to_vec(),
                 no_inflight_updates: false,
-            })?;
+            });
             let opened =
                 tokio::time::timeout(STREAM_OPEN_TIMEOUT, client.track_payment_v2(request))
                     .await
@@ -792,7 +792,7 @@ impl Lightning for LndClient {
                 fee_limit_sat: 0,
                 fee_limit_msat: fee_limit_milli_satoshis,
                 no_inflight_updates: true,
-            })?;
+            });
             let deadline = tokio::time::Instant::now() + request.timeout;
             let opened =
                 match tokio::time::timeout(request.timeout, client.send_payment_v2(rpc_request))

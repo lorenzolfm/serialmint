@@ -1337,6 +1337,13 @@ mod tests {
         client.batch_execute("BEGIN").await.unwrap();
         client
             .execute(
+                "INSERT INTO blinded_messages (blinded_message) VALUES ($1::bytea)",
+                &[&output.blinded_message.to_compressed_bytes().as_slice()],
+            )
+            .await
+            .unwrap();
+        client
+            .execute(
                 "INSERT INTO blind_signatures (
                    blinded_message, keyset_id, amount, blinded_signature,
                    dleq_challenge, dleq_response, created_at

@@ -170,8 +170,15 @@ async fn melt_end_to_end_returns_nut08_change_with_dleq_that_swaps_cleanly() {
             s: cashu::Scalar::from_hex(entry["dleq"]["s"].as_str().unwrap()).unwrap(),
         };
         assert!(
-            cashu::verify_dleq_blind_signature(&public_key, &blinded, &blinded_signature, &dleq,)
-                .is_ok()
+            cashu::verify_dleq_blind_signature(
+                cashu::BlindSignature {
+                    mint_public_key: &public_key,
+                    blinded_message: &blinded,
+                    blinded_signature: &blinded_signature,
+                },
+                &dleq,
+            )
+            .is_ok()
         );
         let unblinded = cashu::unblind(&blinded_signature, &blinding, &public_key).unwrap();
         swap_inputs.push(serde_json::json!({
