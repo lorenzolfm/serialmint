@@ -252,21 +252,26 @@ async fn unknown_is_not_failed_and_only_definite_failure_frees_pending_proofs() 
     assert_eq!(status, axum::http::StatusCode::OK);
     let quote_id = quoted["quote"].as_str().unwrap().to_owned();
 
-    let (status, melted) = post_json(
-        &served,
-        "/v1/melt/bolt11",
-        &serde_json::json!({
-            "quote": quote_id,
-            "inputs": [{
-                "amount": 16,
-                "id": keyset_id,
-                "secret": secret_16,
-                "C": signature_16.to_hex(),
-            }],
-            "prefer_async": true,
-        }),
-    )
-    .await;
+    let request = axum::http::Request::post("/v1/melt/bolt11")
+        .header(axum::http::header::CONTENT_TYPE, "application/json")
+        .header("prefer", "respond-async")
+        .body(axum::body::Body::from(
+            serde_json::json!({
+                "quote": quote_id,
+                "inputs": [{
+                    "amount": 16,
+                    "id": keyset_id,
+                    "secret": secret_16,
+                    "C": signature_16.to_hex(),
+                }],
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    let response = served.rest(request).await;
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    let melted: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(status, axum::http::StatusCode::OK, "{melted}");
     assert_eq!(melted["state"], "PENDING");
 
@@ -298,9 +303,22 @@ async fn unknown_is_not_failed_and_only_definite_failure_frees_pending_proofs() 
     assert_eq!(status, axum::http::StatusCode::BAD_REQUEST);
     assert_eq!(swap_error["code"], 11002);
 
+    let look_client = served.look().await.unwrap();
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
-    while lightning.payment_attempts(payment_hash) == 0 {
-        assert!(tokio::time::Instant::now() < deadline, "outbox never attempted PayRequested");
+    loop {
+        let live_count: i64 = look_client
+            .query_one(
+                "SELECT count(*) FROM outbox
+                  WHERE address = 'melt-pay-requested' AND dead_at IS NULL AND expired_at IS NULL",
+                &[],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        if lightning.payment_attempts(payment_hash) > 0 && live_count == 0 {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "outbox never finished PayRequested");
         tokio::time::sleep(std::time::Duration::from_millis(25)).await;
     }
 

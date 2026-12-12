@@ -133,6 +133,7 @@ impl crate::watch::Watch for MeltQuoteWatch {
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PayRequested {
     pub quote_digest_hex: String,
+    pub state_version: u32,
 }
 
 impl crate::outbox::Message for PayRequested {
@@ -413,6 +414,7 @@ pub async fn melt(
     let quote_digest = quote_id.digest();
     let keys = std::sync::Arc::clone(mint_keys);
     let hashed_secrets_for_conflict = hashed_secrets.clone();
+    let blinded_messages_for_conflict = blinded_messages.clone();
     let written = database
         .write(async move |connection| {
             melt_in_transaction(
@@ -481,7 +483,23 @@ pub async fn melt(
                     .map_err(MeltError::Database)?;
                 return Ok(conflict);
             },
-            Some(database::queries::melt_quotes::CHANGE_OUTPUTS_BLINDED_MESSAGE_CONSTRAINT) => {
+            Some(
+                database::queries::melt_quotes::CHANGE_OUTPUTS_BLINDED_MESSAGE_CONSTRAINT
+                | database::queries::blind_signatures::BLINDED_MESSAGES_PRIMARY_KEY_CONSTRAINT,
+            ) => {
+                let existing_signatures = database
+                    .read(async move |connection| {
+                        database::queries::blind_signatures::find_by_blinded_messages(
+                            connection,
+                            &blinded_messages_for_conflict,
+                        )
+                        .await
+                    })
+                    .await
+                    .map_err(MeltError::Database)?;
+                if !existing_signatures.is_empty() {
+                    return Ok(MeltOutcome::OutputsAlreadySigned);
+                }
                 return Ok(MeltOutcome::OutputsPending);
             },
             _ => return Err(MeltError::Database(error)),
@@ -508,15 +526,18 @@ async fn melt_in_transaction(
     database::Error,
 > {
     let Some(quote) =
-        database::queries::melt_quotes::find_by_digest(connection, quote_digest).await?
+        database::queries::melt_quotes::find_by_digest_for_update(connection, quote_digest).await?
     else {
         return Ok(std::ops::ControlFlow::Continue(MeltOutcome::NotFound));
     };
-    if quote.paid_at().is_some() {
-        return Ok(std::ops::ControlFlow::Continue(MeltOutcome::AlreadyPaid));
-    }
-    if quote.pending_at().is_some() {
-        return Ok(std::ops::ControlFlow::Continue(MeltOutcome::QuotePending));
+    match quote.state() {
+        database::queries::melt_quotes::MeltQuoteState::Unpaid => {},
+        database::queries::melt_quotes::MeltQuoteState::Pending { .. } => {
+            return Ok(std::ops::ControlFlow::Continue(MeltOutcome::QuotePending));
+        },
+        database::queries::melt_quotes::MeltQuoteState::Paid { .. } => {
+            return Ok(std::ops::ControlFlow::Continue(MeltOutcome::AlreadyPaid));
+        },
     }
     if quote.expires_at() <= connection.now().get() {
         return Ok(std::ops::ControlFlow::Continue(MeltOutcome::Expired));
@@ -659,7 +680,21 @@ async fn melt_in_transaction(
         }
     }
 
-    let pending_quote = database::queries::melt_quotes::mark_pending(connection, &quote).await?;
+    let next_state_version = quote
+        .state_version()
+        .checked_add(1)
+        .unwrap_or_else(|| unreachable!("state_version fits in u32"));
+    let outgoing = crate::outbox::Outgoing::new(&PayRequested {
+        quote_digest_hex: quote_digest.to_hex(),
+        state_version: next_state_version,
+    })
+    .unwrap_or_else(|error| unreachable!("PayRequested is small valid JSON: {error}"));
+    let pay_message_id = crate::outbox::send(connection, &outgoing).await?;
+    let pending_quote =
+        database::queries::melt_quotes::mark_pending(connection, &quote, pay_message_id)
+            .await?
+            .unwrap_or_else(|| unreachable!("FOR UPDATE lock holds unpaid quote at state_version"));
+    assert_eq!(pending_quote.state_version(), next_state_version);
     new_pending_proofs.sort_unstable_by_key(|proof| proof.hashed_secret.to_compressed_bytes());
     database::queries::proofs::insert_pending(connection, pending_quote.id(), &new_pending_proofs)
         .await?;
@@ -673,10 +708,6 @@ async fn melt_in_transaction(
         )
         .await?;
     }
-    let outgoing =
-        crate::outbox::Outgoing::new(&PayRequested { quote_digest_hex: quote_digest.to_hex() })
-            .unwrap_or_else(|error| unreachable!("PayRequested is small valid JSON: {error}"));
-    crate::outbox::send(connection, &outgoing).await?;
 
     Ok(std::ops::ControlFlow::Continue(MeltOutcome::Sent { quote: Box::new(pending_quote) }))
 }
@@ -688,6 +719,7 @@ pub struct PendingPayment {
     pub payment_hash: database::queries::mint_quotes::PaymentHash,
     pub fee_reserve: u64,
     pub pending_at: time::OffsetDateTime,
+    pub state_version: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -701,6 +733,7 @@ pub enum PendingPaymentOutcome {
 pub async fn pending_payment(
     database: &database::Pool,
     quote_digest: database::queries::mint_quotes::QuoteDigest,
+    expected_state_version: u32,
 ) -> Result<PendingPaymentOutcome, database::Error> {
     database
         .read(async move |connection| {
@@ -709,10 +742,12 @@ pub async fn pending_payment(
             else {
                 return Ok(PendingPaymentOutcome::NotFound);
             };
-            let Some(pending_at) = quote.pending_at() else {
+            let database::queries::melt_quotes::MeltQuoteState::Pending { pending_at, .. } =
+                quote.state()
+            else {
                 return Ok(PendingPaymentOutcome::NotPending);
             };
-            if quote.paid_at().is_some() {
+            if quote.state_version() != expected_state_version {
                 return Ok(PendingPaymentOutcome::NotPending);
             }
             Ok(PendingPaymentOutcome::Pending(PendingPayment {
@@ -721,6 +756,7 @@ pub async fn pending_payment(
                 payment_hash: quote.payment_hash(),
                 fee_reserve: quote.fee_reserve(),
                 pending_at,
+                state_version: quote.state_version(),
             }))
         })
         .await
@@ -739,14 +775,21 @@ pub async fn stale_pending_melts(
                     .await?;
             Ok(quotes
                 .into_iter()
-                .map(|quote| PendingPayment {
-                    quote_digest: quote.quote_digest(),
-                    request: quote.request().to_owned(),
-                    payment_hash: quote.payment_hash(),
-                    fee_reserve: quote.fee_reserve(),
-                    pending_at: quote
-                        .pending_at()
-                        .unwrap_or_else(|| unreachable!("pending melts have pending_at")),
+                .map(|quote| {
+                    let database::queries::melt_quotes::MeltQuoteState::Pending {
+                        pending_at, ..
+                    } = quote.state()
+                    else {
+                        unreachable!("list_pending_older_than returns only pending melts");
+                    };
+                    PendingPayment {
+                        quote_digest: quote.quote_digest(),
+                        request: quote.request().to_owned(),
+                        payment_hash: quote.payment_hash(),
+                        fee_reserve: quote.fee_reserve(),
+                        pending_at,
+                        state_version: quote.state_version(),
+                    }
                 })
                 .collect())
         })
@@ -822,15 +865,18 @@ async fn settle_in_transaction(
     fee_paid_satoshis: u64,
 ) -> Result<std::ops::ControlFlow<SettleInternalError, SettleOutcome>, database::Error> {
     let Some(quote) =
-        database::queries::melt_quotes::find_by_digest(connection, quote_digest).await?
+        database::queries::melt_quotes::find_by_digest_for_update(connection, quote_digest).await?
     else {
         return Ok(std::ops::ControlFlow::Continue(SettleOutcome::NotFound));
     };
-    if quote.paid_at().is_some() {
-        return Ok(std::ops::ControlFlow::Continue(SettleOutcome::AlreadySettled));
-    }
-    if quote.pending_at().is_none() {
-        return Ok(std::ops::ControlFlow::Continue(SettleOutcome::NotPending));
+    match quote.state() {
+        database::queries::melt_quotes::MeltQuoteState::Pending { .. } => {},
+        database::queries::melt_quotes::MeltQuoteState::Paid { .. } => {
+            return Ok(std::ops::ControlFlow::Continue(SettleOutcome::AlreadySettled));
+        },
+        database::queries::melt_quotes::MeltQuoteState::Unpaid => {
+            return Ok(std::ops::ControlFlow::Continue(SettleOutcome::NotPending));
+        },
     }
     if !preimage.matches(quote.payment_hash()) {
         return Ok(std::ops::ControlFlow::Continue(SettleOutcome::PreimageMismatch));
@@ -959,7 +1005,8 @@ async fn settle_in_transaction(
         recorded_fee_non_negative,
         preimage,
     )
-    .await?;
+    .await?
+    .unwrap_or_else(|| unreachable!("FOR UPDATE lock holds pending quote at state_version"));
     crate::watch::changed::<MeltQuoteWatch>(connection, &quote_digest).await?;
 
     Ok(std::ops::ControlFlow::Continue(SettleOutcome::Settled {
@@ -972,6 +1019,7 @@ async fn settle_in_transaction(
 #[must_use]
 pub enum FailOutcome {
     Failed { quote: Box<database::queries::melt_quotes::MeltQuote> },
+    DispatchInProgress,
     AlreadyPaid,
     NotPending,
     NotFound,
@@ -980,19 +1028,51 @@ pub enum FailOutcome {
 pub async fn failed(
     database: &database::Pool,
     quote_digest: database::queries::mint_quotes::QuoteDigest,
+    expected_state_version: u32,
+) -> Result<FailOutcome, database::Error> {
+    fail_quote(database, quote_digest, expected_state_version, false).await
+}
+
+pub async fn reconcile_failed(
+    database: &database::Pool,
+    quote_digest: database::queries::mint_quotes::QuoteDigest,
+    expected_state_version: u32,
+) -> Result<FailOutcome, database::Error> {
+    fail_quote(database, quote_digest, expected_state_version, true).await
+}
+
+async fn fail_quote(
+    database: &database::Pool,
+    quote_digest: database::queries::mint_quotes::QuoteDigest,
+    expected_state_version: u32,
+    check_outbox_live: bool,
 ) -> Result<FailOutcome, database::Error> {
     database
         .write(async move |connection| {
             let Some(quote) =
-                database::queries::melt_quotes::find_by_digest(connection, quote_digest).await?
+                database::queries::melt_quotes::find_by_digest_for_update(connection, quote_digest)
+                    .await?
             else {
                 return Ok(FailOutcome::NotFound);
             };
-            if quote.paid_at().is_some() {
-                return Ok(FailOutcome::AlreadyPaid);
-            }
-            if quote.pending_at().is_none() {
+            let pay_message_id = match quote.state() {
+                database::queries::melt_quotes::MeltQuoteState::Paid { .. } => {
+                    return Ok(FailOutcome::AlreadyPaid);
+                },
+                database::queries::melt_quotes::MeltQuoteState::Unpaid => {
+                    return Ok(FailOutcome::NotPending);
+                },
+                database::queries::melt_quotes::MeltQuoteState::Pending {
+                    pay_message_id, ..
+                } => pay_message_id,
+            };
+            if quote.state_version() != expected_state_version {
                 return Ok(FailOutcome::NotPending);
+            }
+            if check_outbox_live
+                && database::queries::outbox::is_live(connection, pay_message_id).await?
+            {
+                return Ok(FailOutcome::DispatchInProgress);
             }
             let deleted_proofs =
                 database::queries::proofs::delete_pending_by_melt_quote(connection, quote.id())
@@ -1004,8 +1084,11 @@ pub async fn failed(
             assert!(
                 deleted_change <= usize::from(database::queries::melt_quotes::CHANGE_OUTPUTS_MAX)
             );
-            let unpaid_quote =
-                database::queries::melt_quotes::clear_pending(connection, &quote).await?;
+            let unpaid_quote = database::queries::melt_quotes::clear_pending(connection, &quote)
+                .await?
+                .unwrap_or_else(|| {
+                    unreachable!("FOR UPDATE lock holds pending quote at state_version")
+                });
             crate::watch::changed::<MeltQuoteWatch>(connection, &quote_digest).await?;
             Ok(FailOutcome::Failed { quote: Box::new(unpaid_quote) })
         })
@@ -1051,9 +1134,11 @@ pub async fn list_pending_melts(
             }
             let page = database::queries::melt_quotes::list_pending_page(connection, after).await?;
             let next_after = page.more_after().map(|quote| {
-                let pending_at = quote
-                    .pending_at()
-                    .unwrap_or_else(|| unreachable!("pending page only returns pending melts"));
+                let database::queries::melt_quotes::MeltQuoteState::Pending { pending_at, .. } =
+                    quote.state()
+                else {
+                    unreachable!("pending page only returns pending melts");
+                };
                 let id = database::types::PositiveBigint::try_from(*quote.id())
                     .unwrap_or_else(|_| unreachable!("identity id is positive"));
                 database::queries::melt_quotes::PendingMeltCursor { pending_at, id }
@@ -1309,7 +1394,7 @@ mod tests {
 
         let failed = database::within(
             database::Budget::of(1),
-            crate::melt::failed(&pool, quote_id.digest()),
+            crate::melt::failed(&pool, quote_id.digest(), pending_quote.state_version()),
         )
         .await
         .unwrap();
@@ -1336,6 +1421,14 @@ mod tests {
         };
         assert_eq!(pending_again.state_version(), 3);
 
+        let stale_fail = database::within(
+            database::Budget::of(1),
+            crate::melt::failed(&pool, quote_id.digest(), pending_quote.state_version()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(stale_fail, crate::melt::FailOutcome::NotPending);
+
         let settled = database::within(
             database::Budget::of(1),
             crate::melt::settled(&pool, &mint_keys, quote_id.digest(), preimage, 0),
@@ -1345,7 +1438,10 @@ mod tests {
         let crate::melt::SettleOutcome::Settled { quote: paid, change_count } = settled else {
             panic!("expected Settled, got {settled:?}");
         };
-        assert_eq!(paid.state(), database::queries::melt_quotes::MeltQuoteState::Paid);
+        assert!(matches!(
+            paid.state(),
+            database::queries::melt_quotes::MeltQuoteState::Paid { .. }
+        ));
         assert_eq!(paid.state_version(), 4);
         assert_eq!(change_count, 2);
 
@@ -1445,5 +1541,163 @@ mod tests {
         let parts = crate::melt::decompose_change(max_denomination * 2 + 5);
         assert_eq!(parts, vec![1, 4, max_denomination, max_denomination]);
         assert!(parts.iter().all(|part| *part <= max_denomination));
+    }
+
+    #[tokio::test]
+    async fn concurrent_melt_and_swap_with_same_blinded_message_allow_only_one_winner() {
+        let (_test_database, pool, mint_keys, keyset) = setup(4).await;
+        let future_seconds: u64 = 2_000_000_000;
+        let preimage = database::queries::melt_quotes::PaymentPreimage::new([0x31; 32]);
+        let invoice = signed_invoice(Some(10_000), preimage, future_seconds, 3600);
+        let crate::melt::QuoteOutcome::Quoted { quote_id, .. } = database::within(
+            database::Budget::of(1),
+            crate::melt::quote(&pool, database::queries::keysets::MintUnit::Sat, invoice),
+        )
+        .await
+        .unwrap() else {
+            panic!("expected Quoted");
+        };
+
+        let melt_proof = make_proof(&mint_keys, &keyset, 16, "cross-table-melt");
+        let swap_proof = make_proof(&mint_keys, &keyset, 4, "cross-table-swap");
+        let (shared_blank, _, _) = make_blank_output(keyset.keyset_id(), "cross-table-shared");
+        let shared_swap_out = crate::swap::BlindedMessageInput {
+            amount: 4,
+            keyset_id: keyset.keyset_id(),
+            blinded_message: shared_blank.blinded_message,
+        };
+
+        let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(2));
+        let melt_task = {
+            let pool = pool.clone();
+            let mint_keys = std::sync::Arc::clone(&mint_keys);
+            let barrier = std::sync::Arc::clone(&barrier);
+            tokio::spawn(async move {
+                barrier.wait().await;
+                database::within(
+                    database::Budget::of(2),
+                    crate::melt::melt(
+                        &pool,
+                        &mint_keys,
+                        quote_id,
+                        vec![melt_proof],
+                        vec![shared_blank],
+                    ),
+                )
+                .await
+                .unwrap()
+            })
+        };
+        let swap_task = {
+            let pool = pool.clone();
+            let mint_keys = std::sync::Arc::clone(&mint_keys);
+            let barrier = std::sync::Arc::clone(&barrier);
+            tokio::spawn(async move {
+                barrier.wait().await;
+                database::within(
+                    database::Budget::of(2),
+                    crate::swap::swap(&pool, &mint_keys, vec![swap_proof], vec![shared_swap_out]),
+                )
+                .await
+                .unwrap()
+            })
+        };
+
+        let melt_result = melt_task.await.unwrap();
+        let swap_result = swap_task.await.unwrap();
+        match (melt_result, swap_result) {
+            (crate::melt::MeltOutcome::Sent { .. }, crate::swap::SwapOutcome::OutputsPending) => {
+                let settled = database::within(
+                    database::Budget::of(1),
+                    crate::melt::settled(&pool, &mint_keys, quote_id.digest(), preimage, 0),
+                )
+                .await
+                .unwrap();
+                assert!(matches!(settled, crate::melt::SettleOutcome::Settled { .. }));
+            },
+            (
+                crate::melt::MeltOutcome::OutputsAlreadySigned,
+                crate::swap::SwapOutcome::Swapped(_),
+            ) => {},
+            other => panic!("unexpected cross-table race result: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn concurrent_same_quote_melts_concurrent_settles_and_fee_above_reserve_succeed_cleanly()
+    {
+        let (_test_database, pool, mint_keys, keyset) = setup(4).await;
+        let future_seconds: u64 = 2_000_000_000;
+        let preimage = database::queries::melt_quotes::PaymentPreimage::new([0x32; 32]);
+        let invoice = signed_invoice(Some(10_000), preimage, future_seconds, 3600);
+        let crate::melt::QuoteOutcome::Quoted { quote_id, .. } = database::within(
+            database::Budget::of(1),
+            crate::melt::quote(&pool, database::queries::keysets::MintUnit::Sat, invoice),
+        )
+        .await
+        .unwrap() else {
+            panic!("expected Quoted");
+        };
+
+        let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(2));
+        let mut melt_handles = Vec::new();
+        for index in 0..2 {
+            let pool = pool.clone();
+            let mint_keys = std::sync::Arc::clone(&mint_keys);
+            let proof = make_proof(&mint_keys, &keyset, 16, &format!("same-quote-{index}"));
+            let barrier = std::sync::Arc::clone(&barrier);
+            melt_handles.push(tokio::spawn(async move {
+                barrier.wait().await;
+                database::within(
+                    database::Budget::of(2),
+                    crate::melt::melt(&pool, &mint_keys, quote_id, vec![proof], Vec::new()),
+                )
+                .await
+                .unwrap()
+            }));
+        }
+        let mut sent = 0_usize;
+        let mut pending = 0_usize;
+        for handle in melt_handles {
+            match handle.await.unwrap() {
+                crate::melt::MeltOutcome::Sent { .. } => sent += 1,
+                crate::melt::MeltOutcome::QuotePending => pending += 1,
+                other => panic!("unexpected same-quote melt outcome: {other:?}"),
+            }
+        }
+        assert_eq!(sent, 1);
+        assert_eq!(pending, 1);
+
+        let settle_barrier = std::sync::Arc::new(tokio::sync::Barrier::new(2));
+        let mut settle_handles = Vec::new();
+        for _ in 0..2 {
+            let pool = pool.clone();
+            let mint_keys = std::sync::Arc::clone(&mint_keys);
+            let settle_barrier = std::sync::Arc::clone(&settle_barrier);
+            settle_handles.push(tokio::spawn(async move {
+                settle_barrier.wait().await;
+                database::within(
+                    database::Budget::of(1),
+                    crate::melt::settled(&pool, &mint_keys, quote_id.digest(), preimage, 10),
+                )
+                .await
+                .unwrap()
+            }));
+        }
+        let mut settled_count = 0_usize;
+        let mut already_settled = 0_usize;
+        for handle in settle_handles {
+            match handle.await.unwrap() {
+                crate::melt::SettleOutcome::Settled { quote, change_count } => {
+                    assert_eq!(quote.fee_paid(), Some(10));
+                    assert_eq!(change_count, 0);
+                    settled_count += 1;
+                },
+                crate::melt::SettleOutcome::AlreadySettled => already_settled += 1,
+                other => panic!("unexpected concurrent settle outcome: {other:?}"),
+            }
+        }
+        assert_eq!(settled_count, 1);
+        assert_eq!(already_settled, 1);
     }
 }

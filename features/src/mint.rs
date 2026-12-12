@@ -743,8 +743,9 @@ pub async fn mint(
     .await
     .map_err(|cancelled| MintError::CryptoCancelled(cancelled.0))??;
 
+    let staged_for_commit = std::sync::Arc::clone(&staged);
     let written = database
-        .write(async move |connection| mint_commit(connection, &staged, &commit).await)
+        .write(async move |connection| mint_commit(connection, &staged_for_commit, &commit).await)
         .await;
 
     match written {
@@ -753,13 +754,29 @@ pub async fn mint(
             Ok(MintOutcome::Minted(issued))
         },
         Ok(CommitOutcome::Refused(outcome)) => Ok(outcome),
-        Err(error) => {
-            if error.unique_violation_constraint()
-                == Some(database::queries::blind_signatures::PRIMARY_KEY_CONSTRAINT)
-            {
-                return Ok(MintOutcome::AlreadySigned);
-            }
-            Err(MintError::Database(error))
+        Err(error) => match error.unique_violation_constraint() {
+            Some(database::queries::blind_signatures::PRIMARY_KEY_CONSTRAINT) => {
+                Ok(MintOutcome::AlreadySigned)
+            },
+            Some(database::queries::blind_signatures::BLINDED_MESSAGES_PRIMARY_KEY_CONSTRAINT) => {
+                let blinded_messages = staged.blinded_messages.clone();
+                let existing = database
+                    .read(async move |connection| {
+                        database::queries::blind_signatures::find_by_blinded_messages(
+                            connection,
+                            &blinded_messages,
+                        )
+                        .await
+                    })
+                    .await
+                    .map_err(MintError::Database)?;
+                if existing.is_empty() {
+                    Ok(MintOutcome::OutputsPending)
+                } else {
+                    Ok(MintOutcome::AlreadySigned)
+                }
+            },
+            _ => Err(MintError::Database(error)),
         },
     }
 }

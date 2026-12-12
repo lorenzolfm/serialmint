@@ -66,9 +66,23 @@ struct PostMeltBolt11Body {
 fn format_melt_state(state: database::queries::melt_quotes::MeltQuoteState) -> &'static str {
     match state {
         database::queries::melt_quotes::MeltQuoteState::Unpaid => "UNPAID",
-        database::queries::melt_quotes::MeltQuoteState::Pending => "PENDING",
-        database::queries::melt_quotes::MeltQuoteState::Paid => "PAID",
+        database::queries::melt_quotes::MeltQuoteState::Pending { .. } => "PENDING",
+        database::queries::melt_quotes::MeltQuoteState::Paid { .. } => "PAID",
     }
+}
+
+fn prefers_respond_async(headers: &axum::http::HeaderMap) -> bool {
+    headers
+        .get_all("prefer")
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .any(|token| {
+            token
+                .split(';')
+                .next()
+                .is_some_and(|head| head.trim().eq_ignore_ascii_case("respond-async"))
+        })
 }
 
 fn format_quote_response(
@@ -192,12 +206,13 @@ fn parse_blank_output(
 
 async fn post_melt(
     axum::extract::State(state): axum::extract::State<crate::state::AppState>,
+    headers: axum::http::HeaderMap,
     body: Result<axum::Json<PostMeltBolt11Body>, axum::extract::rejection::JsonRejection>,
 ) -> Result<axum::Json<PostMeltQuoteBolt11Response>, crate::rest::cashu::CashuRefusal> {
     let axum::Json(PostMeltBolt11Body { quote: raw_quote_id, inputs, outputs, prefer_async }) =
         body.map_err(|rejection| crate::rest::cashu::CashuRefusal::Transport(rejection.into()))?;
     let outputs = outputs.unwrap_or_default();
-    let prefer_async = prefer_async.unwrap_or(false);
+    let prefer_async = prefer_async.unwrap_or(false) || prefers_respond_async(&headers);
     let Ok(quote_id) = raw_quote_id.parse::<features::melt::MeltQuoteId>() else {
         return Err(crate::rest::cashu::CashuRefusal::protocol(
             crate::rest::cashu::CashuProtocolError::UnknownQuote,

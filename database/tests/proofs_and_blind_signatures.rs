@@ -200,7 +200,7 @@ async fn proofs_and_blind_signatures_round_trip_and_reject_duplicate_primary_key
         .unwrap_err();
     assert_eq!(
         duplicate_signature.unique_violation_constraint(),
-        Some(database::queries::blind_signatures::PRIMARY_KEY_CONSTRAINT)
+        Some(database::queries::blind_signatures::BLINDED_MESSAGES_PRIMARY_KEY_CONSTRAINT)
     );
 
     let (client, connection) =
@@ -290,6 +290,13 @@ async fn proofs_and_blind_signatures_round_trip_and_reject_duplicate_primary_key
     );
 
     let valid_blinded = cashu::hash_to_curve(b"off-curve-blinded-signature").unwrap();
+    client
+        .execute(
+            "INSERT INTO blinded_messages (blinded_message) VALUES ($1::bytea)",
+            &[&valid_blinded.to_compressed_bytes().as_slice()],
+        )
+        .await
+        .unwrap();
     client
         .execute(
             "INSERT INTO blind_signatures (

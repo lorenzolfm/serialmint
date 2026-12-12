@@ -484,6 +484,11 @@ impl MessageId {
     }
 
     #[must_use]
+    pub const fn as_positive_bigint(self) -> crate::types::PositiveBigint {
+        self.0
+    }
+
+    #[must_use]
     pub fn parse(text: &str) -> Option<Self> {
         let digits = !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit());
         let id: i64 = text.parse().ok().filter(|_| digits)?;
@@ -1479,6 +1484,20 @@ struct DeadRow {
     last_error: OutboxError,
     expires_at: Option<time::OffsetDateTime>,
     kind: StoredKind,
+}
+
+pub async fn is_live(
+    connection: &mut crate::ReadConnection<'_>,
+    id: MessageId,
+) -> Result<bool, crate::Error> {
+    let found: Option<MessageId> = crate::schema::outbox::table
+        .find(id)
+        .filter(crate::schema::outbox::dead_at.is_null())
+        .filter(crate::schema::outbox::expired_at.is_null())
+        .select(crate::schema::outbox::id)
+        .load_at_most_one(connection)
+        .await?;
+    Ok(found.is_some())
 }
 
 pub async fn list_dead(

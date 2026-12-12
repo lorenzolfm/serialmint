@@ -114,8 +114,16 @@ impl diesel::deserialize::FromSql<crate::schema::sql_types::PaymentPreimage, die
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MeltQuoteState {
     Unpaid,
-    Pending,
-    Paid,
+    Pending {
+        pending_at: time::OffsetDateTime,
+        pay_message_id: crate::queries::outbox::MessageId,
+    },
+    Paid {
+        pending_at: time::OffsetDateTime,
+        paid_at: time::OffsetDateTime,
+        fee_paid: u64,
+        preimage: PaymentPreimage,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -135,10 +143,7 @@ pub struct MeltQuote {
     payment_hash: crate::queries::mint_quotes::PaymentHash,
     created_at: time::OffsetDateTime,
     expires_at: time::OffsetDateTime,
-    pending_at: Option<time::OffsetDateTime>,
-    paid_at: Option<time::OffsetDateTime>,
-    fee_paid: Option<u64>,
-    preimage: Option<PaymentPreimage>,
+    state: MeltQuoteState,
     state_version: u32,
 }
 
@@ -190,22 +195,43 @@ impl MeltQuote {
 
     #[must_use]
     pub const fn pending_at(&self) -> Option<time::OffsetDateTime> {
-        self.pending_at
+        match self.state {
+            MeltQuoteState::Unpaid => None,
+            MeltQuoteState::Pending { pending_at, .. }
+            | MeltQuoteState::Paid { pending_at, .. } => Some(pending_at),
+        }
+    }
+
+    #[must_use]
+    pub const fn pay_message_id(&self) -> Option<crate::queries::outbox::MessageId> {
+        match self.state {
+            MeltQuoteState::Pending { pay_message_id, .. } => Some(pay_message_id),
+            MeltQuoteState::Unpaid | MeltQuoteState::Paid { .. } => None,
+        }
     }
 
     #[must_use]
     pub const fn paid_at(&self) -> Option<time::OffsetDateTime> {
-        self.paid_at
+        match self.state {
+            MeltQuoteState::Paid { paid_at, .. } => Some(paid_at),
+            MeltQuoteState::Unpaid | MeltQuoteState::Pending { .. } => None,
+        }
     }
 
     #[must_use]
     pub const fn fee_paid(&self) -> Option<u64> {
-        self.fee_paid
+        match self.state {
+            MeltQuoteState::Paid { fee_paid, .. } => Some(fee_paid),
+            MeltQuoteState::Unpaid | MeltQuoteState::Pending { .. } => None,
+        }
     }
 
     #[must_use]
     pub const fn preimage(&self) -> Option<PaymentPreimage> {
-        self.preimage
+        match self.state {
+            MeltQuoteState::Paid { preimage, .. } => Some(preimage),
+            MeltQuoteState::Unpaid | MeltQuoteState::Pending { .. } => None,
+        }
     }
 
     #[must_use]
@@ -215,13 +241,7 @@ impl MeltQuote {
 
     #[must_use]
     pub const fn state(&self) -> MeltQuoteState {
-        if self.paid_at.is_some() {
-            MeltQuoteState::Paid
-        } else if self.pending_at.is_some() {
-            MeltQuoteState::Pending
-        } else {
-            MeltQuoteState::Unpaid
-        }
+        self.state
     }
 }
 
@@ -238,6 +258,7 @@ struct Row {
     created_at: time::OffsetDateTime,
     expires_at: time::OffsetDateTime,
     pending_at: Option<time::OffsetDateTime>,
+    pay_message_id: Option<crate::types::PositiveBigint>,
     paid_at: Option<time::OffsetDateTime>,
     fee_paid: Option<crate::types::NonNegativeBigint>,
     preimage: Option<PaymentPreimage>,
@@ -257,6 +278,7 @@ impl Row {
             created_at,
             expires_at,
             pending_at,
+            pay_message_id,
             paid_at,
             fee_paid,
             preimage,
@@ -266,30 +288,27 @@ impl Row {
             u64::try_from(*amount).unwrap_or_else(|_| unreachable!("positive_bigint fits in u64"));
         let fee_reserve = u64::try_from(*fee_reserve)
             .unwrap_or_else(|_| unreachable!("non_negative_bigint fits in u64"));
-        let fee_paid = fee_paid.map(|fee| {
-            u64::try_from(*fee).unwrap_or_else(|_| unreachable!("non_negative_bigint fits in u64"))
-        });
         let state_version = u32::try_from(*state_version)
             .unwrap_or_else(|_| unreachable!("non_negative_integer fits in u32"));
         assert!(expires_at > created_at, "SQL enforces expires_at > created_at");
-        assert!(
-            pending_at.is_none_or(|pending| pending >= created_at),
-            "SQL enforces pending_at >= created_at"
-        );
-        assert_eq!(paid_at.is_some(), fee_paid.is_some(), "SQL enforces paid_at paired with fee");
-        assert_eq!(
-            paid_at.is_some(),
-            preimage.is_some(),
-            "SQL enforces paid_at paired with preimage"
-        );
-        if let Some(paid) = paid_at {
-            let pending =
-                pending_at.unwrap_or_else(|| unreachable!("SQL enforces paid requires pending"));
-            assert!(paid >= pending, "SQL enforces paid_at >= pending_at");
-        }
-        if let Some(fee) = fee_paid {
-            assert!(fee <= fee_reserve, "SQL enforces fee_paid <= fee_reserve");
-        }
+        let state = match (pending_at, pay_message_id, paid_at, fee_paid, preimage) {
+            (None, None, None, None, None) => MeltQuoteState::Unpaid,
+            (Some(pending_at), Some(pay_message_id), None, None, None) => {
+                assert!(pending_at >= created_at, "SQL enforces pending_at >= created_at");
+                MeltQuoteState::Pending {
+                    pending_at,
+                    pay_message_id: crate::queries::outbox::MessageId::new(pay_message_id),
+                }
+            },
+            (Some(pending_at), None, Some(paid_at), Some(fee_paid), Some(preimage)) => {
+                assert!(pending_at >= created_at, "SQL enforces pending_at >= created_at");
+                assert!(paid_at >= pending_at, "SQL enforces paid_at >= pending_at");
+                let fee_paid = u64::try_from(*fee_paid)
+                    .unwrap_or_else(|_| unreachable!("non_negative_bigint fits in u64"));
+                MeltQuoteState::Paid { pending_at, paid_at, fee_paid, preimage }
+            },
+            _ => unreachable!("SQL enforces melt_quotes state constraints"),
+        };
         MeltQuote {
             id,
             quote_digest: quote_sha256,
@@ -300,10 +319,7 @@ impl Row {
             payment_hash,
             created_at,
             expires_at,
-            pending_at,
-            paid_at,
-            fee_paid,
-            preimage,
+            state,
             state_version,
         }
     }
@@ -334,6 +350,7 @@ pub async fn create(
             crate::schema::melt_quotes::created_at.eq(now),
             crate::schema::melt_quotes::expires_at.eq(expires_at),
             crate::schema::melt_quotes::pending_at.eq(None::<time::OffsetDateTime>),
+            crate::schema::melt_quotes::pay_message_id.eq(None::<crate::types::PositiveBigint>),
             crate::schema::melt_quotes::paid_at.eq(None::<time::OffsetDateTime>),
             crate::schema::melt_quotes::fee_paid.eq(None::<crate::types::NonNegativeBigint>),
             crate::schema::melt_quotes::preimage.eq(None::<PaymentPreimage>),
@@ -351,6 +368,19 @@ pub async fn find_by_digest(
 ) -> Result<Option<MeltQuote>, crate::Error> {
     let row: Option<Row> = crate::schema::melt_quotes::table
         .filter(crate::schema::melt_quotes::quote_sha256.eq(quote_digest))
+        .select(Row::as_select())
+        .load_at_most_one(connection)
+        .await?;
+    Ok(row.map(Row::into_melt_quote))
+}
+
+pub async fn find_by_digest_for_update(
+    connection: &mut crate::WriteConnection<'_>,
+    quote_digest: crate::queries::mint_quotes::QuoteDigest,
+) -> Result<Option<MeltQuote>, crate::Error> {
+    let row: Option<Row> = crate::schema::melt_quotes::table
+        .filter(crate::schema::melt_quotes::quote_sha256.eq(quote_digest))
+        .for_update()
         .select(Row::as_select())
         .load_at_most_one(connection)
         .await?;
@@ -390,36 +420,49 @@ pub async fn find_active_by_payment_hash(
     Ok(row.map(Row::into_melt_quote))
 }
 
-fn next_state_version(current: u32) -> crate::types::NonNegativeInteger {
-    current
-        .checked_add(1)
-        .and_then(|value| i32::try_from(value).ok())
+fn stored_state_version(version: u32) -> crate::types::NonNegativeInteger {
+    i32::try_from(version)
+        .ok()
         .and_then(|value| crate::types::NonNegativeInteger::try_from(value).ok())
         .unwrap_or_else(|| unreachable!("state_version fits in non_negative_integer"))
+}
+
+fn next_state_version(current: u32) -> crate::types::NonNegativeInteger {
+    let next = current
+        .checked_add(1)
+        .unwrap_or_else(|| unreachable!("state_version fits in non_negative_integer"));
+    stored_state_version(next)
 }
 
 pub async fn mark_pending(
     connection: &mut crate::WriteConnection<'_>,
     quote: &MeltQuote,
-) -> Result<MeltQuote, crate::Error> {
-    assert!(quote.pending_at().is_none(), "mark_pending requires an unpaid quote");
-    assert!(quote.paid_at().is_none(), "mark_pending requires an unpaid quote");
+    pay_message_id: crate::queries::outbox::MessageId,
+) -> Result<Option<MeltQuote>, crate::Error> {
+    assert!(
+        matches!(quote.state(), MeltQuoteState::Unpaid),
+        "mark_pending requires an unpaid quote"
+    );
     let now = connection.now().get();
     let pending_at = if now >= quote.created_at() { now } else { quote.created_at() };
+    let current_version = stored_state_version(quote.state_version());
     let next_version = next_state_version(quote.state_version());
     let target = crate::schema::melt_quotes::table
         .find(quote.id())
         .filter(crate::schema::melt_quotes::pending_at.is_null())
-        .filter(crate::schema::melt_quotes::paid_at.is_null());
-    let row: Row = diesel::update(target)
+        .filter(crate::schema::melt_quotes::paid_at.is_null())
+        .filter(crate::schema::melt_quotes::state_version.eq(current_version));
+    let row: Option<Row> = diesel::update(target)
         .set((
             crate::schema::melt_quotes::pending_at.eq(Some(pending_at)),
+            crate::schema::melt_quotes::pay_message_id
+                .eq(Some(pay_message_id.as_positive_bigint())),
             crate::schema::melt_quotes::state_version.eq(next_version),
         ))
         .returning(Row::as_select())
-        .get_one(connection)
+        .get_at_most_one(connection)
         .await?;
-    Ok(row.into_melt_quote())
+    Ok(row.map(Row::into_melt_quote))
 }
 
 pub async fn mark_paid(
@@ -427,54 +470,58 @@ pub async fn mark_paid(
     quote: &MeltQuote,
     fee_paid: crate::types::NonNegativeBigint,
     preimage: PaymentPreimage,
-) -> Result<MeltQuote, crate::Error> {
-    let pending_at = quote.pending_at().unwrap_or_else(|| {
+) -> Result<Option<MeltQuote>, crate::Error> {
+    let MeltQuoteState::Pending { pending_at, .. } = quote.state() else {
         unreachable!("mark_paid requires a pending quote");
-    });
-    assert!(quote.paid_at().is_none(), "mark_paid requires an unsettled pending quote");
-    let fee_u64 =
-        u64::try_from(*fee_paid).unwrap_or_else(|_| unreachable!("non_negative_bigint fits u64"));
-    assert!(fee_u64 <= quote.fee_reserve(), "fee_paid must not exceed fee_reserve");
+    };
     let now = connection.now().get();
     let paid_at = if now >= pending_at { now } else { pending_at };
+    let current_version = stored_state_version(quote.state_version());
     let next_version = next_state_version(quote.state_version());
     let target = crate::schema::melt_quotes::table
         .find(quote.id())
         .filter(crate::schema::melt_quotes::pending_at.is_not_null())
-        .filter(crate::schema::melt_quotes::paid_at.is_null());
-    let row: Row = diesel::update(target)
+        .filter(crate::schema::melt_quotes::paid_at.is_null())
+        .filter(crate::schema::melt_quotes::state_version.eq(current_version));
+    let row: Option<Row> = diesel::update(target)
         .set((
+            crate::schema::melt_quotes::pay_message_id.eq(None::<crate::types::PositiveBigint>),
             crate::schema::melt_quotes::paid_at.eq(Some(paid_at)),
             crate::schema::melt_quotes::fee_paid.eq(Some(fee_paid)),
             crate::schema::melt_quotes::preimage.eq(Some(preimage)),
             crate::schema::melt_quotes::state_version.eq(next_version),
         ))
         .returning(Row::as_select())
-        .get_one(connection)
+        .get_at_most_one(connection)
         .await?;
-    Ok(row.into_melt_quote())
+    Ok(row.map(Row::into_melt_quote))
 }
 
 pub async fn clear_pending(
     connection: &mut crate::WriteConnection<'_>,
     quote: &MeltQuote,
-) -> Result<MeltQuote, crate::Error> {
-    assert!(quote.pending_at().is_some(), "clear_pending requires a pending quote");
-    assert!(quote.paid_at().is_none(), "clear_pending requires an unpaid quote");
+) -> Result<Option<MeltQuote>, crate::Error> {
+    assert!(
+        matches!(quote.state(), MeltQuoteState::Pending { .. }),
+        "clear_pending requires a pending quote"
+    );
+    let current_version = stored_state_version(quote.state_version());
     let next_version = next_state_version(quote.state_version());
     let target = crate::schema::melt_quotes::table
         .find(quote.id())
         .filter(crate::schema::melt_quotes::pending_at.is_not_null())
-        .filter(crate::schema::melt_quotes::paid_at.is_null());
-    let row: Row = diesel::update(target)
+        .filter(crate::schema::melt_quotes::paid_at.is_null())
+        .filter(crate::schema::melt_quotes::state_version.eq(current_version));
+    let row: Option<Row> = diesel::update(target)
         .set((
             crate::schema::melt_quotes::pending_at.eq(None::<time::OffsetDateTime>),
+            crate::schema::melt_quotes::pay_message_id.eq(None::<crate::types::PositiveBigint>),
             crate::schema::melt_quotes::state_version.eq(next_version),
         ))
         .returning(Row::as_select())
-        .get_one(connection)
+        .get_at_most_one(connection)
         .await?;
-    Ok(row.into_melt_quote())
+    Ok(row.map(Row::into_melt_quote))
 }
 
 pub async fn list_pending_older_than(
@@ -531,8 +578,10 @@ pub async fn delete_unpaid_expired_before(
         .filter(expires_at.le(before))
         .order((expires_at, expired_quotes.field(crate::schema::melt_quotes::id)))
         .limit(i64::from(batch.get()));
-    let targets =
-        crate::schema::melt_quotes::table.filter(crate::schema::melt_quotes::id.eq_any(oldest));
+    let targets = crate::schema::melt_quotes::table
+        .filter(crate::schema::melt_quotes::id.eq_any(oldest))
+        .filter(crate::schema::melt_quotes::pending_at.is_null())
+        .filter(crate::schema::melt_quotes::expires_at.le(before));
     diesel::delete(targets).execute_at_most(connection, usize::from(batch.get())).await
 }
 
@@ -626,6 +675,12 @@ pub async fn find_change_outputs_by_melt_quote(
     Ok(rows.into_iter().map(ChangeOutputRow::into_stored).collect())
 }
 
+#[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
+#[diesel(table_name = crate::schema::melt_change_outputs, check_for_backend(diesel::pg::Pg))]
+struct DeletedChangeBlindedMessage {
+    blinded_message: crate::queries::cashu_types::StoredPoint,
+}
+
 pub async fn insert_change_outputs(
     connection: &mut crate::WriteConnection<'_>,
     melt_quote_id: crate::types::MeltQuoteId,
@@ -638,6 +693,20 @@ pub async fn insert_change_outputs(
         outputs.len()
     );
     let expected = outputs.len();
+    let mut reserved: Vec<cashu::Point> =
+        outputs.iter().map(|output| output.blinded_message).collect();
+    reserved.sort_unstable_by_key(cashu::Point::to_compressed_bytes);
+    let reserved_rows: Vec<_> = reserved
+        .into_iter()
+        .map(|blinded_message| {
+            crate::schema::blinded_messages::blinded_message
+                .eq(crate::queries::cashu_types::StoredPoint::new(blinded_message))
+        })
+        .collect();
+    diesel::insert_into(crate::schema::blinded_messages::table)
+        .values(reserved_rows)
+        .execute_exact(connection, expected)
+        .await?;
     let rows: Vec<_> = outputs
         .iter()
         .map(|output| {
@@ -667,7 +736,19 @@ pub async fn delete_change_outputs(
 ) -> Result<usize, crate::Error> {
     let target = crate::schema::melt_change_outputs::table
         .filter(crate::schema::melt_change_outputs::melt_quote_id.eq(melt_quote_id));
-    diesel::delete(target).execute_at_most(connection, usize::from(CHANGE_OUTPUTS_MAX)).await
+    let removed: Vec<DeletedChangeBlindedMessage> = diesel::delete(target)
+        .returning(DeletedChangeBlindedMessage::as_select())
+        .get_at_most(connection, CHANGE_OUTPUTS_MAX)
+        .await?;
+    let removed_count = removed.len();
+    if !removed.is_empty() {
+        let messages: Vec<crate::queries::cashu_types::StoredPoint> =
+            removed.into_iter().map(|row| row.blinded_message).collect();
+        let reserved = crate::schema::blinded_messages::table
+            .filter(crate::schema::blinded_messages::blinded_message.eq_any(messages));
+        diesel::delete(reserved).execute_exact(connection, removed_count).await?;
+    }
+    Ok(removed_count)
 }
 
 pub async fn delete_change_outputs_after_slot(
@@ -686,5 +767,17 @@ pub async fn delete_change_outputs_after_slot(
     let target = crate::schema::melt_change_outputs::table
         .filter(crate::schema::melt_change_outputs::melt_quote_id.eq(melt_quote_id))
         .filter(crate::schema::melt_change_outputs::slot.gt(keep));
-    diesel::delete(target).execute_at_most(connection, usize::from(CHANGE_OUTPUTS_MAX)).await
+    let removed: Vec<DeletedChangeBlindedMessage> = diesel::delete(target)
+        .returning(DeletedChangeBlindedMessage::as_select())
+        .get_at_most(connection, CHANGE_OUTPUTS_MAX)
+        .await?;
+    let removed_count = removed.len();
+    if !removed.is_empty() {
+        let messages: Vec<crate::queries::cashu_types::StoredPoint> =
+            removed.into_iter().map(|row| row.blinded_message).collect();
+        let reserved = crate::schema::blinded_messages::table
+            .filter(crate::schema::blinded_messages::blinded_message.eq_any(messages));
+        diesel::delete(reserved).execute_exact(connection, removed_count).await?;
+    }
+    Ok(removed_count)
 }

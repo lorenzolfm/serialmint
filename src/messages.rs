@@ -104,11 +104,14 @@ impl crate::outbox::Outside for features::melt::PayRequested {
         let quote_digest =
             database::queries::mint_quotes::QuoteDigest::from_hex(&requested.quote_digest_hex)?;
         let pool = context.database.pool();
-        let payment = match features::melt::pending_payment(&pool, quote_digest).await? {
-            features::melt::PendingPaymentOutcome::Pending(payment) => payment,
-            features::melt::PendingPaymentOutcome::NotPending
-            | features::melt::PendingPaymentOutcome::NotFound => return Ok(()),
-        };
+        let payment =
+            match features::melt::pending_payment(&pool, quote_digest, requested.state_version)
+                .await?
+            {
+                features::melt::PendingPaymentOutcome::Pending(payment) => payment,
+                features::melt::PendingPaymentOutcome::NotPending
+                | features::melt::PendingPaymentOutcome::NotFound => return Ok(()),
+            };
         match context.lightning.track_payment(payment.payment_hash).await? {
             crate::lightning::PaymentState::Succeeded { preimage, fee_paid_satoshis } => {
                 let outcome = features::melt::settled(
@@ -153,7 +156,8 @@ impl crate::outbox::Outside for features::melt::PayRequested {
                 handle_settle_outcome(id, &outcome)?;
             },
             crate::lightning::PaymentOutcome::Failed => {
-                let outcome = features::melt::failed(&pool, quote_digest).await?;
+                let outcome =
+                    features::melt::failed(&pool, quote_digest, payment.state_version).await?;
                 tracing::info!(
                     message.id = %*id,
                     failed = matches!(outcome, features::melt::FailOutcome::Failed { .. }),

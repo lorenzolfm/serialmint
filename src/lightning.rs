@@ -12,6 +12,8 @@ const STREAM_TOTAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs
 
 const STREAM_MESSAGES_MAX: usize = 1000;
 
+const LND_PAYMENT_TIMEOUT_SECONDS: i32 = 60;
+
 const LIST_PAGE_SIZE: u64 = 100;
 
 const LIST_PAGE_SIZE_USIZE: usize = 100;
@@ -770,6 +772,10 @@ impl Lightning for LndClient {
         Box<dyn Future<Output = Result<PaymentOutcome, LightningError>> + Send + 'client>,
     > {
         Box::pin(async move {
+            assert!(
+                request.fee_limit_satoshis > 0,
+                "fee_limit_satoshis must be positive so LND does not apply an unbounded default"
+            );
             let fee_limit_milli_satoshis = request
                 .fee_limit_satoshis
                 .checked_mul(1000)
@@ -779,12 +785,10 @@ impl Lightning for LndClient {
                         "fee_limit_satoshis exceeds i64 millisatoshis".to_owned(),
                     )
                 })?;
-            let timeout_seconds = i32::try_from(request.timeout.as_secs().clamp(1, 300))
-                .unwrap_or_else(|_| unreachable!("clamped timeout fits in i32"));
             let mut client = routerrpc::router_client::RouterClient::new(self.channel.clone());
             let rpc_request = self.streaming_request(routerrpc::SendPaymentRequest {
                 payment_request: request.request,
-                timeout_seconds,
+                timeout_seconds: LND_PAYMENT_TIMEOUT_SECONDS,
                 fee_limit_sat: 0,
                 fee_limit_msat: fee_limit_milli_satoshis,
                 no_inflight_updates: true,

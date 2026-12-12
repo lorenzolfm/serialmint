@@ -12,6 +12,7 @@ CREATE TABLE melt_quotes (
   created_at TIMESTAMPTZ NOT NULL,
   expires_at TIMESTAMPTZ NOT NULL,
   pending_at TIMESTAMPTZ,
+  pay_message_id positive_bigint,
   paid_at TIMESTAMPTZ,
   fee_paid non_negative_bigint,
   preimage payment_preimage,
@@ -31,6 +32,9 @@ CREATE TABLE melt_quotes (
     (paid_at IS NULL) = (fee_paid IS NULL)
     AND (paid_at IS NULL) = (preimage IS NULL)
     AND (paid_at IS NULL OR (pending_at IS NOT NULL AND paid_at >= pending_at))
+  ),
+  CONSTRAINT melt_quotes_pending_message CHECK (
+    (pending_at IS NOT NULL AND paid_at IS NULL) = (pay_message_id IS NOT NULL)
   )
 );
 
@@ -46,10 +50,18 @@ CREATE INDEX melt_quotes_unpaid_expires_at
   ON melt_quotes (expires_at, id)
   WHERE pending_at IS NULL;
 
+CREATE TABLE blinded_messages (
+  blinded_message cashu_point PRIMARY KEY
+);
+
+INSERT INTO blinded_messages (blinded_message)
+  SELECT blinded_message FROM blind_signatures;
+
 CREATE TABLE melt_change_outputs (
   melt_quote_id BIGINT NOT NULL REFERENCES melt_quotes (id) ON DELETE RESTRICT,
   slot positive_smallint NOT NULL,
   blinded_message cashu_point NOT NULL
+    REFERENCES blinded_messages (blinded_message) ON DELETE RESTRICT
     CONSTRAINT melt_change_outputs_blinded_message_unique UNIQUE,
   keyset_id INT NOT NULL REFERENCES keysets (id) ON DELETE RESTRICT,
   PRIMARY KEY (melt_quote_id, slot),
@@ -70,6 +82,8 @@ CREATE INDEX proofs_melt_quote_id
 
 ALTER TABLE blind_signatures
   ADD COLUMN melt_quote_id BIGINT REFERENCES melt_quotes (id) ON DELETE RESTRICT,
+  ADD CONSTRAINT blind_signatures_blinded_message_fkey
+    FOREIGN KEY (blinded_message) REFERENCES blinded_messages (blinded_message) ON DELETE RESTRICT,
   ADD CONSTRAINT blind_signatures_at_most_one_quote CHECK (
     num_nonnulls(mint_quote_id, melt_quote_id) <= 1
   );

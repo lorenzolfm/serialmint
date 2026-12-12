@@ -1,4 +1,5 @@
 use crate::Run as _;
+use diesel::NullableExpressionMethods as _;
 use diesel::expression::SelectableHelper as _;
 use diesel::expression_methods::ExpressionMethods as _;
 use diesel::query_dsl::JoinOnDsl as _;
@@ -39,6 +40,8 @@ pub const BATCH_MAX: std::num::NonZeroU16 = std::num::NonZeroU16::new(100).unwra
 pub const BATCH_MAX_USIZE: usize = 100;
 
 pub const PRIMARY_KEY_CONSTRAINT: &str = "blind_signatures_pkey";
+
+pub const BLINDED_MESSAGES_PRIMARY_KEY_CONSTRAINT: &str = "blinded_messages_pkey";
 
 const _: () = assert!(BATCH_MAX_USIZE == 100);
 const _: () = assert!(BATCH_MAX.get() == 100);
@@ -246,6 +249,10 @@ pub async fn find_by_melt_quotes_ordered(
                     .eq(crate::schema::blind_signatures::blinded_message)),
         )
         .filter(crate::schema::melt_change_outputs::melt_quote_id.eq_any(melt_quote_ids))
+        .filter(
+            crate::schema::blind_signatures::melt_quote_id
+                .eq(crate::schema::melt_change_outputs::melt_quote_id.nullable()),
+        )
         .order((
             crate::schema::melt_change_outputs::melt_quote_id.asc(),
             crate::schema::melt_change_outputs::slot.asc(),
@@ -270,6 +277,22 @@ pub async fn insert_batch(
         SignatureQuote::Mint(id) => (Some(id), None),
         SignatureQuote::Melt(id) => (None, Some(id)),
     };
+    if !matches!(quote, SignatureQuote::Melt(_)) {
+        let mut reserved: Vec<cashu::Point> =
+            signatures.iter().map(|signature| signature.blinded_message).collect();
+        reserved.sort_unstable_by_key(cashu::Point::to_compressed_bytes);
+        let reserved_rows: Vec<_> = reserved
+            .into_iter()
+            .map(|blinded_message| {
+                crate::schema::blinded_messages::blinded_message
+                    .eq(crate::queries::cashu_types::StoredPoint(blinded_message))
+            })
+            .collect();
+        diesel::insert_into(crate::schema::blinded_messages::table)
+            .values(reserved_rows)
+            .execute_exact(connection, expected)
+            .await?;
+    }
     let rows: Vec<_> = signatures
         .iter()
         .map(|signature| {

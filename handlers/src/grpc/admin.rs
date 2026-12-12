@@ -1659,9 +1659,11 @@ impl<S: features::cron::Schedule + 'static> AdminHandlers<S> for Handlers {
             .melts
             .into_iter()
             .map(|quote| {
-                let pending_at = quote
-                    .pending_at()
-                    .unwrap_or_else(|| unreachable!("pending page returns only pending melts"));
+                let database::queries::melt_quotes::MeltQuoteState::Pending { pending_at, .. } =
+                    quote.state()
+                else {
+                    unreachable!("pending page returns only pending melts");
+                };
                 crate::proto::admin::PendingMelt {
                     id: *quote.id(),
                     unit: quote.unit().to_string(),

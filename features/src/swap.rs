@@ -161,7 +161,6 @@ enum VerifyAndSignOutcome {
 enum CommitOutcome {
     Committed,
     InactiveKeyset,
-    OutputsPending,
 }
 
 pub fn stage(
@@ -780,20 +779,6 @@ async fn swap_commit(
         return Ok(CommitOutcome::InactiveKeyset);
     }
 
-    let blinded_messages: Vec<cashu::Point> = commit
-        .new_signatures
-        .iter()
-        .map(database::queries::blind_signatures::NewBlindSignature::blinded_message)
-        .collect();
-    let pending_change = database::queries::melt_quotes::find_change_outputs_by_blinded_messages(
-        connection,
-        &blinded_messages,
-    )
-    .await?;
-    if !pending_change.is_empty() {
-        return Ok(CommitOutcome::OutputsPending);
-    }
-
     database::queries::proofs::insert_spent(connection, &commit.new_proofs).await?;
     database::queries::blind_signatures::insert_batch(
         connection,
@@ -861,7 +846,6 @@ pub async fn swap_staged(
             mint_keys.mark_inactive_metadata(output_keyset_id);
             Ok(SwapOutcome::InactiveKeyset)
         },
-        Ok(CommitOutcome::OutputsPending) => Ok(SwapOutcome::OutputsPending),
         Err(error) => match error.unique_violation_constraint() {
             Some(database::queries::proofs::PRIMARY_KEY_CONSTRAINT) => {
                 swap_classify_proof_conflict(database, staged.hashed_secrets.clone()).await
@@ -869,9 +853,36 @@ pub async fn swap_staged(
             Some(database::queries::blind_signatures::PRIMARY_KEY_CONSTRAINT) => {
                 Ok(SwapOutcome::AlreadySigned)
             },
+            Some(database::queries::blind_signatures::BLINDED_MESSAGES_PRIMARY_KEY_CONSTRAINT) => {
+                let blinded_messages = QueryBatch::try_from_vec(
+                    staged.outputs.iter().map(|output| output.blinded_message).collect(),
+                )
+                .unwrap_or_else(|_| unreachable!("staged.outputs came from SwapBatch"));
+                swap_classify_output_conflict(database, blinded_messages).await
+            },
             _ => Err(SwapError::Database(error)),
         },
     }
+}
+
+async fn swap_classify_output_conflict(
+    database: &database::Pool,
+    blinded_messages: QueryBatch<cashu::Point>,
+) -> Result<SwapOutcome, SwapError> {
+    let existing = database
+        .read(async move |connection| {
+            database::queries::blind_signatures::find_by_blinded_messages(
+                connection,
+                &blinded_messages,
+            )
+            .await
+        })
+        .await
+        .map_err(SwapError::Database)?;
+    if !existing.is_empty() {
+        return Ok(SwapOutcome::AlreadySigned);
+    }
+    Ok(SwapOutcome::OutputsPending)
 }
 
 async fn swap_classify_proof_conflict(
@@ -1397,11 +1408,11 @@ mod tests {
             .query_one(
                 "INSERT INTO melt_quotes (
                    quote_sha256, unit, amount, fee_reserve, request, payment_hash,
-                   created_at, expires_at, pending_at, state_version
+                   created_at, expires_at, pending_at, pay_message_id, state_version
                  ) VALUES (
                    decode(repeat('aa', 32), 'hex'), 'sat', 8, 2, 'lnbc80n1swaptest',
                    decode(repeat('bb', 32), 'hex'),
-                   now(), now() + INTERVAL '15 minutes', now(), 1
+                   now(), now() + INTERVAL '15 minutes', now(), 1, 1
                  )
                  RETURNING id",
                 &[],

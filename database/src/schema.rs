@@ -442,6 +442,15 @@ diesel::table! {
 
 diesel::table! {
     use diesel::sql_types::*;
+    use super::sql_types::CashuPoint;
+
+    blinded_messages (blinded_message) {
+        blinded_message -> CashuPoint,
+    }
+}
+
+diesel::table! {
+    use diesel::sql_types::*;
     use super::sql_types::CronKey;
     use super::sql_types::PositiveInteger;
     use super::sql_types::CronOutcome;
@@ -565,6 +574,7 @@ diesel::table! {
         created_at -> Timestamptz,
         expires_at -> Timestamptz,
         pending_at -> Nullable<Timestamptz>,
+        pay_message_id -> Nullable<PositiveBigint>,
         paid_at -> Nullable<Timestamptz>,
         fee_paid -> Nullable<NonNegativeBigint>,
         preimage -> Nullable<PaymentPreimage>,
@@ -700,10 +710,12 @@ diesel::joinable!(admin_user_recovery_codes -> admin_user_totps (admin_user_totp
 diesel::joinable!(admin_user_totp_enrolments -> admin_users (admin_user_id));
 diesel::joinable!(admin_user_totps -> admin_user_totp_enrolments (enrolment_id));
 diesel::joinable!(admin_user_totps -> admin_users (admin_user_id));
+diesel::joinable!(blind_signatures -> blinded_messages (blinded_message));
 diesel::joinable!(blind_signatures -> keysets (keyset_id));
 diesel::joinable!(blind_signatures -> melt_quotes (melt_quote_id));
 diesel::joinable!(blind_signatures -> mint_quotes (mint_quote_id));
 diesel::joinable!(crons -> admin_users (changed_by_admin_user_id));
+diesel::joinable!(melt_change_outputs -> blinded_messages (blinded_message));
 diesel::joinable!(melt_change_outputs -> keysets (keyset_id));
 diesel::joinable!(melt_change_outputs -> melt_quotes (melt_quote_id));
 diesel::joinable!(proofs -> keysets (keyset_id));

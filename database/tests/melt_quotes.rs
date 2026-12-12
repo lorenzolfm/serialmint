@@ -104,13 +104,24 @@ async fn melt_quotes_lifecycle_pagination_change_outputs_and_expiry_batches() {
     assert_eq!(quote_a.state(), database::queries::melt_quotes::MeltQuoteState::Unpaid);
     assert_eq!(quote_a.state_version(), 0);
 
+    let pay_message_b = database::queries::outbox::MessageId::new(
+        database::types::PositiveBigint::try_from(10).unwrap(),
+    );
+    let pay_message_a = database::queries::outbox::MessageId::new(
+        database::types::PositiveBigint::try_from(11).unwrap(),
+    );
     let pending_b = pool
         .write(async move |connection| {
-            database::queries::melt_quotes::mark_pending(connection, &quote_b).await
+            database::queries::melt_quotes::mark_pending(connection, &quote_b, pay_message_b).await
         })
         .await
+        .unwrap()
         .unwrap();
-    assert_eq!(pending_b.state(), database::queries::melt_quotes::MeltQuoteState::Pending);
+    assert!(matches!(
+        pending_b.state(),
+        database::queries::melt_quotes::MeltQuoteState::Pending { pay_message_id, .. }
+            if pay_message_id == pay_message_b
+    ));
     assert_eq!(pending_b.state_version(), 1);
 
     let later_pool = database::testing::pool_with_clock(
@@ -122,9 +133,10 @@ async fn melt_quotes_lifecycle_pagination_change_outputs_and_expiry_batches() {
     .unwrap();
     let pending_a = later_pool
         .write(async move |connection| {
-            database::queries::melt_quotes::mark_pending(connection, &quote_a).await
+            database::queries::melt_quotes::mark_pending(connection, &quote_a, pay_message_a).await
         })
         .await
+        .unwrap()
         .unwrap();
     assert!(pending_a.pending_at().unwrap() > pending_b.pending_at().unwrap());
     assert!(*pending_a.id() < *pending_b.id());
@@ -190,26 +202,40 @@ async fn melt_quotes_lifecycle_pagination_change_outputs_and_expiry_batches() {
     assert_eq!(ordered_outputs[1].slot(), 2);
     assert_eq!(ordered_outputs[1].blinded_message(), point_two);
 
+    let pending_b_for_stale = pending_b.clone();
     let cleared_b = later_pool
         .write(async move |connection| {
             database::queries::melt_quotes::clear_pending(connection, &pending_b).await
         })
         .await
+        .unwrap()
         .unwrap();
     assert_eq!(cleared_b.state(), database::queries::melt_quotes::MeltQuoteState::Unpaid);
     assert_eq!(cleared_b.state_version(), 2);
 
+    let stale_clear = later_pool
+        .write(async move |connection| {
+            database::queries::melt_quotes::clear_pending(connection, &pending_b_for_stale).await
+        })
+        .await
+        .unwrap();
+    assert!(stale_clear.is_none());
+
     let paid_a = later_pool
         .write(async move |connection| {
-            let fee_paid = database::types::NonNegativeBigint::try_from(1).unwrap();
+            let fee_paid = database::types::NonNegativeBigint::try_from(5).unwrap();
             database::queries::melt_quotes::mark_paid(connection, &pending_a, fee_paid, preimage)
                 .await
         })
         .await
+        .unwrap()
         .unwrap();
-    assert_eq!(paid_a.state(), database::queries::melt_quotes::MeltQuoteState::Paid);
+    assert!(matches!(
+        paid_a.state(),
+        database::queries::melt_quotes::MeltQuoteState::Paid { fee_paid: 5, .. }
+    ));
     assert_eq!(paid_a.preimage(), Some(preimage));
-    assert_eq!(paid_a.fee_paid(), Some(1));
+    assert_eq!(paid_a.fee_paid(), Some(5));
     assert_eq!(paid_a.state_version(), 2);
 
     let future_pool = database::testing::pool_with_clock(

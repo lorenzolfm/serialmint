@@ -211,9 +211,18 @@ pub async fn settle_pending_melts_once(
                     );
                     still_pending += 1;
                 } else {
-                    let outcome = features::melt::failed(&pool, melt.quote_digest).await?;
-                    if matches!(outcome, features::melt::FailOutcome::Failed { .. }) {
-                        failed += 1;
+                    match features::melt::reconcile_failed(
+                        &pool,
+                        melt.quote_digest,
+                        melt.state_version,
+                    )
+                    .await?
+                    {
+                        features::melt::FailOutcome::Failed { .. } => failed += 1,
+                        features::melt::FailOutcome::DispatchInProgress => still_pending += 1,
+                        features::melt::FailOutcome::AlreadyPaid
+                        | features::melt::FailOutcome::NotPending
+                        | features::melt::FailOutcome::NotFound => {},
                     }
                 }
             },

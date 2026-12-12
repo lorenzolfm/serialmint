@@ -15,6 +15,7 @@ DROP INDEX blind_signatures_melt_quote_id;
 
 ALTER TABLE blind_signatures
   DROP CONSTRAINT blind_signatures_at_most_one_quote,
+  DROP CONSTRAINT blind_signatures_blinded_message_fkey,
   DROP COLUMN melt_quote_id;
 
 DROP INDEX proofs_melt_quote_id;
@@ -26,6 +27,8 @@ ALTER TABLE proofs
 DROP INDEX melt_change_outputs_keyset_id;
 
 DROP TABLE melt_change_outputs;
+
+DROP TABLE blinded_messages;
 
 DROP INDEX melt_quotes_unpaid_expires_at;
 

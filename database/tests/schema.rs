@@ -2076,6 +2076,9 @@ async fn proofs_and_blind_signatures_enforce_amount_length_and_timestamp_bounds(
                '2026-11-29 12:01:00+00',
                '2026-11-29 12:01:00+00'
              );
+             INSERT INTO blinded_messages (blinded_message) VALUES (
+               decode('02' || repeat('33', 32), 'hex')
+             );
              INSERT INTO blind_signatures (
                blinded_message, keyset_id, amount, blinded_signature,
                dleq_challenge, dleq_response, created_at
@@ -2415,6 +2418,9 @@ async fn mint_quotes_and_lightning_cursor_refuse_every_illegal_state() {
                NULL,
                NULL
              );
+             INSERT INTO blinded_messages (blinded_message) VALUES (
+               decode('02' || repeat('11', 32), 'hex')
+             );
              INSERT INTO blind_signatures (
                blinded_message, keyset_id, amount, blinded_signature,
                dleq_challenge, dleq_response, created_at, mint_quote_id
@@ -2492,7 +2498,8 @@ async fn melt_quotes_and_change_outputs_refuse_every_illegal_state() {
              );
              INSERT INTO melt_quotes (
                quote_sha256, unit, amount, fee_reserve, request, payment_hash,
-               created_at, expires_at, pending_at, paid_at, fee_paid, preimage, state_version
+               created_at, expires_at, pending_at, pay_message_id, paid_at, fee_paid,
+               preimage, state_version
              ) VALUES (
                decode(repeat('44', 32), 'hex'),
                'sat',
@@ -2502,6 +2509,7 @@ async fn melt_quotes_and_change_outputs_refuse_every_illegal_state() {
                decode(repeat('55', 32), 'hex'),
                '2026-11-29 12:00:00+00',
                '2026-11-29 12:10:00+00',
+               NULL,
                NULL,
                NULL,
                NULL,
@@ -2549,9 +2557,28 @@ async fn melt_quotes_and_change_outputs_refuse_every_illegal_state() {
         ),
         (
             "melt quote pending before created_at",
-            "UPDATE melt_quotes SET pending_at = created_at - INTERVAL '1 second'",
+            "UPDATE melt_quotes
+               SET pending_at = created_at - INTERVAL '1 second',
+                   pay_message_id = 1",
             tokio_postgres::error::SqlState::CHECK_VIOLATION,
             Some("melt_quotes_pending_after_created"),
+        ),
+        (
+            "melt quote pending without pay_message_id",
+            "UPDATE melt_quotes SET pending_at = created_at",
+            tokio_postgres::error::SqlState::CHECK_VIOLATION,
+            Some("melt_quotes_pending_message"),
+        ),
+        (
+            "melt quote paid with lingering pay_message_id",
+            "UPDATE melt_quotes
+               SET pending_at = created_at,
+                   pay_message_id = 1,
+                   paid_at = created_at,
+                   fee_paid = 1,
+                   preimage = decode(repeat('aa', 32), 'hex')",
+            tokio_postgres::error::SqlState::CHECK_VIOLATION,
+            Some("melt_quotes_pending_message"),
         ),
         (
             "melt quote paid before pending_at",
@@ -2565,10 +2592,11 @@ async fn melt_quotes_and_change_outputs_refuse_every_illegal_state() {
         ),
         (
             "two active melt quotes for same payment_hash",
-            "UPDATE melt_quotes SET pending_at = created_at;
+            "UPDATE melt_quotes SET pending_at = created_at, pay_message_id = 1;
              INSERT INTO melt_quotes (
                quote_sha256, unit, amount, fee_reserve, request, payment_hash,
-               created_at, expires_at, pending_at, paid_at, fee_paid, preimage, state_version
+               created_at, expires_at, pending_at, pay_message_id, paid_at, fee_paid,
+               preimage, state_version
              ) VALUES (
                decode(repeat('66', 32), 'hex'),
                'sat',
@@ -2579,6 +2607,7 @@ async fn melt_quotes_and_change_outputs_refuse_every_illegal_state() {
                '2026-11-29 12:00:00+00',
                '2026-11-29 12:10:00+00',
                '2026-11-29 12:00:01+00',
+               2,
                NULL,
                NULL,
                NULL,
@@ -2589,7 +2618,10 @@ async fn melt_quotes_and_change_outputs_refuse_every_illegal_state() {
         ),
         (
             "melt_change_outputs slot past 100",
-            "INSERT INTO melt_change_outputs (melt_quote_id, slot, blinded_message, keyset_id)
+            "INSERT INTO blinded_messages (blinded_message) VALUES (
+               decode('02' || repeat('11', 32), 'hex')
+             );
+             INSERT INTO melt_change_outputs (melt_quote_id, slot, blinded_message, keyset_id)
              VALUES (
                (SELECT id FROM melt_quotes LIMIT 1),
                101,
@@ -2598,6 +2630,18 @@ async fn melt_quotes_and_change_outputs_refuse_every_illegal_state() {
              )",
             tokio_postgres::error::SqlState::CHECK_VIOLATION,
             Some("melt_change_outputs_slot_bounds"),
+        ),
+        (
+            "melt_change_outputs without blinded_messages reservation",
+            "INSERT INTO melt_change_outputs (melt_quote_id, slot, blinded_message, keyset_id)
+             VALUES (
+               (SELECT id FROM melt_quotes LIMIT 1),
+               1,
+               decode('02' || repeat('11', 32), 'hex'),
+               (SELECT id FROM keysets LIMIT 1)
+             )",
+            tokio_postgres::error::SqlState::FOREIGN_KEY_VIOLATION,
+            Some("melt_change_outputs_blinded_message_fkey"),
         ),
         (
             "proof neither spent nor held by a melt quote",
@@ -2620,7 +2664,10 @@ async fn melt_quotes_and_change_outputs_refuse_every_illegal_state() {
         ),
         (
             "blind_signatures carrying both mint_quote_id and melt_quote_id",
-            "INSERT INTO blind_signatures (
+            "INSERT INTO blinded_messages (blinded_message) VALUES (
+               decode('02' || repeat('11', 32), 'hex')
+             );
+             INSERT INTO blind_signatures (
                blinded_message, keyset_id, amount, blinded_signature,
                dleq_challenge, dleq_response, created_at, mint_quote_id, melt_quote_id
              ) VALUES (

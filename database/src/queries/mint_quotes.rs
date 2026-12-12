@@ -965,8 +965,10 @@ pub async fn delete_unpaid_expired_before(
         .filter(expires_at.le(before))
         .order((expires_at, expired_quotes.field(crate::schema::mint_quotes::id)))
         .limit(i64::from(batch.get()));
-    let targets =
-        crate::schema::mint_quotes::table.filter(crate::schema::mint_quotes::id.eq_any(oldest));
+    let targets = crate::schema::mint_quotes::table
+        .filter(crate::schema::mint_quotes::id.eq_any(oldest))
+        .filter(crate::schema::mint_quotes::paid_at.is_null())
+        .filter(crate::schema::mint_quotes::expires_at.le(before));
     diesel::delete(targets).execute_at_most(connection, usize::from(batch.get())).await
 }
 
