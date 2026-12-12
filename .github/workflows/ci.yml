@@ -252,12 +252,15 @@ jobs:
     concurrency:
       group: publish
       queue: max
+    outputs:
+      pushed-main: ${{ steps.push.outputs.pushed-main }}
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
           name: image
 
       - name: Push
+        id: push
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -275,12 +278,15 @@ jobs:
           tip=$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)
           if [ "$tip" = "$GITHUB_SHA" ]; then
             push main
+            echo pushed-main=true >> "$GITHUB_OUTPUT"
           else
             echo "$GITHUB_SHA is no longer the tip of main, so main stays where it is"
+            echo pushed-main=false >> "$GITHUB_OUTPUT"
           fi
 
   deploy:
     if: >-
+      needs.publish.outputs.pushed-main == 'true' &&
       github.event_name == 'push' &&
       github.ref == 'refs/heads/main' &&
       github.repository == 'lorenzolfm/serialmint' &&
@@ -295,10 +301,14 @@ jobs:
       cancel-in-progress: false
     steps:
       - name: Rollout restart
-        run: kubectl -n default rollout restart deploy/serialmint
+        run: >-
+          kubectl --namespace=default --request-timeout=30s
+          rollout restart deployment/serialmint
 
       - name: Rollout status
-        run: kubectl -n default rollout status deploy/serialmint --timeout=5m
+        run: >-
+          kubectl --namespace=default
+          rollout status deployment/serialmint --watch=true --timeout=5m
 
   mutants:
     if: github.event_name == 'pull_request' && !github.event.pull_request.draft
