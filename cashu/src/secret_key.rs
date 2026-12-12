@@ -41,3 +41,30 @@ impl SecretKey {
         &self.0
     }
 }
+
+pub struct Keypair {
+    secret_key: SecretKey,
+    public_key: crate::Point,
+}
+
+impl zeroize::ZeroizeOnDrop for Keypair {}
+
+const _: fn(&Keypair) = |pair| wipes(&pair.secret_key);
+
+impl Keypair {
+    #[must_use]
+    pub fn from_secret_key(secret_key: SecretKey) -> Self {
+        let public_key = secret_key.public_key();
+        Self { secret_key, public_key }
+    }
+
+    #[must_use]
+    pub const fn secret_key(&self) -> &SecretKey {
+        &self.secret_key
+    }
+
+    #[must_use]
+    pub const fn public_key(&self) -> crate::Point {
+        self.public_key
+    }
+}

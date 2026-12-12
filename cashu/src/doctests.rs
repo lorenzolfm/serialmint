@@ -24,6 +24,9 @@ macro_rules! doctests {
 }
 
 doctests! {
+    keypair_built_by_hand: fails E0451,
+    keypair_displayed: fails E0277,
+    keypair_formatted_for_debugging: fails E0277,
     keyset_id_built_by_hand: fails E0423,
     keyset_keys_built_by_hand: fails E0423,
     secret_key_built_by_hand: fails E0423,

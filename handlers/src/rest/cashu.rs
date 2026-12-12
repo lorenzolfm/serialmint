@@ -162,6 +162,21 @@ pub(crate) fn format_signature(signature: features::swap::IssuedSignature) -> Bl
     }
 }
 
+pub(crate) async fn off_the_workers<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, CashuRefusal> {
+    match tokio::task::spawn_blocking(work).await {
+        Ok(done) => Ok(done),
+        Err(error) => match error.try_into_panic() {
+            Ok(panicked) => std::panic::resume_unwind(panicked),
+            Err(cancelled) => {
+                tracing::error!(error = %cancelled, "cashu decoding task was cancelled");
+                Err(CashuRefusal::internal())
+            },
+        },
+    }
+}
+
 pub(crate) fn parse_blinded_message(
     body: &BlindedMessageBody,
 ) -> Result<features::swap::BlindedMessageInput, CashuRefusal> {

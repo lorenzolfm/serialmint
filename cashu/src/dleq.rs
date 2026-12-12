@@ -128,12 +128,26 @@ pub fn sign_with_dleq(
     blinded_message: &crate::Point,
 ) -> Result<SignedBlindedMessage, DleqError> {
     let mint_public_key = secret_key.public_key();
+    sign_with_dleq_parts(secret_key, &mint_public_key, blinded_message)
+}
+
+pub fn sign_with_dleq_with_keypair(
+    keypair: &crate::Keypair,
+    blinded_message: &crate::Point,
+) -> Result<SignedBlindedMessage, DleqError> {
+    let mint_public_key = keypair.public_key();
+    sign_with_dleq_parts(keypair.secret_key(), &mint_public_key, blinded_message)
+}
+
+fn sign_with_dleq_parts(
+    secret_key: &crate::SecretKey,
+    mint_public_key: &crate::Point,
+    blinded_message: &crate::Point,
+) -> Result<SignedBlindedMessage, DleqError> {
+    debug_assert_eq!(*mint_public_key, secret_key.public_key());
     let blinded_signature = crate::sign(secret_key, blinded_message);
-    let statement = BlindSignature {
-        mint_public_key: &mint_public_key,
-        blinded_message,
-        blinded_signature: &blinded_signature,
-    };
+    let statement =
+        BlindSignature { mint_public_key, blinded_message, blinded_signature: &blinded_signature };
     let nonce = sign_with_dleq_derive_nonce(secret_key, statement)?;
     let nonce_scalar = nonce.non_zero_scalar();
     let r1 = nonce.public_key();
@@ -142,7 +156,7 @@ pub fn sign_with_dleq(
     let e_bytes = hash_e(HashEPoints {
         r1: &r1,
         r2: &r2,
-        mint_public_key: &mint_public_key,
+        mint_public_key,
         blinded_signature: &blinded_signature,
     });
     let e = crate::Scalar::from_array(e_bytes).ok_or(DleqError::DegenerateChallenge)?;
@@ -152,7 +166,7 @@ pub fn sign_with_dleq(
     let response: Option<k256::NonZeroScalar> = k256::NonZeroScalar::new(*sum).into();
     let response = response.ok_or(DleqError::DegenerateResponse)?;
     let dleq = DleqProof { e, s: crate::Scalar::from_non_zero(response) };
-    assert_eq!(verify_dleq_blind_signature(statement, &dleq), Ok(()));
+    debug_assert_eq!(verify_dleq_blind_signature(statement, &dleq), Ok(()));
     Ok(SignedBlindedMessage { blinded_signature, dleq })
 }
 

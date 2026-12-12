@@ -84,6 +84,20 @@ async fn swap_checkstate_and_restore_follow_nut03_07_09_12() {
     assert_eq!(status, axum::http::StatusCode::OK);
     assert_eq!(empty_restore, serde_json::json!({ "outputs": [], "signatures": [] }));
 
+    let (status, bad_check_point) =
+        post_json(&served, "/v1/checkstate", &serde_json::json!({ "Ys": ["not-a-point"] })).await;
+    assert_eq!(status, axum::http::StatusCode::BAD_REQUEST);
+    assert_eq!(bad_check_point["code"], 10001, "{bad_check_point}");
+
+    let (status, bad_restore_point) = post_json(
+        &served,
+        "/v1/restore",
+        &serde_json::json!({ "outputs": [{ "B_": "not-a-point" }] }),
+    )
+    .await;
+    assert_eq!(status, axum::http::StatusCode::BAD_REQUEST);
+    assert_eq!(bad_restore_point["code"], 10001, "{bad_restore_point}");
+
     let input_secret = "rest-swap-secret-8";
     let input_hashed_secret = cashu::hash_to_curve(input_secret.as_bytes()).unwrap();
     let input_proof = mint_seed_proof(keyset_id, 8, input_secret, 10);
@@ -146,6 +160,18 @@ async fn swap_checkstate_and_restore_follow_nut03_07_09_12() {
     .await;
     assert_eq!(status, axum::http::StatusCode::BAD_REQUEST);
     assert_eq!(invalid_output_amount["code"], 11006, "{invalid_output_amount}");
+
+    let (status, duplicate_outputs) = post_json(
+        &served,
+        "/v1/swap",
+        &serde_json::json!({
+            "inputs": [input_proof],
+            "outputs": [first_output_json, first_output_json],
+        }),
+    )
+    .await;
+    assert_eq!(status, axum::http::StatusCode::BAD_REQUEST);
+    assert_eq!(duplicate_outputs["code"], 11008, "{duplicate_outputs}");
 
     let (status, swapped) = post_json(
         &served,
