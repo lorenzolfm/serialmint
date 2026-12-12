@@ -330,8 +330,10 @@ impl LndClient {
     #[cfg(test)]
     fn connect_insecure_for_test(address: std::net::SocketAddr, macaroon: LndMacaroon) -> Self {
         let uri: tonic::transport::Uri = format!("http://{address}").parse().unwrap();
-        let channel =
-            tonic::transport::Endpoint::from(uri).connect_timeout(CONNECT_TIMEOUT).connect_lazy();
+        let channel = tonic::transport::Endpoint::from(uri)
+            .connect_timeout(CONNECT_TIMEOUT)
+            .tcp_nodelay(true)
+            .connect_lazy();
         Self { channel, macaroon }
     }
 
@@ -849,12 +851,30 @@ mod tests {
     struct MockLnd {
         expected_macaroon: String,
         invoices: std::sync::Arc<std::sync::Mutex<Vec<crate::lightning::lnrpc::Invoice>>>,
+        list_calls: std::sync::Arc<std::sync::Mutex<Vec<(u64, bool)>>>,
+        base_add_index: u64,
+        forward_page_limit: Option<usize>,
         stall_subscribe: bool,
         stall_list_offset: bool,
         out_of_order_subscribe: bool,
     }
 
     impl MockLnd {
+        fn new(
+            invoices: std::sync::Arc<std::sync::Mutex<Vec<crate::lightning::lnrpc::Invoice>>>,
+        ) -> Self {
+            Self {
+                expected_macaroon: "deadbeef".to_owned(),
+                invoices,
+                list_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                base_add_index: 0,
+                forward_page_limit: None,
+                stall_subscribe: false,
+                stall_list_offset: false,
+                out_of_order_subscribe: false,
+            }
+        }
+
         fn check_macaroon<T>(&self, request: &tonic::Request<T>) -> Result<(), tonic::Status> {
             let actual = request.metadata().get("macaroon").and_then(|value| value.to_str().ok());
             if actual != Some(self.expected_macaroon.as_str()) {
@@ -904,15 +924,20 @@ mod tests {
         {
             self.check_macaroon(&request)?;
             let inner = request.into_inner();
-            let all =
-                self.invoices.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+            self.list_calls
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push((inner.index_offset, inner.reversed));
+            let all = self.invoices.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             let total = all.len();
             let max_count = usize::try_from(inner.num_max_invoices).unwrap();
             let (invoices, first_index_offset, last_index_offset) = if inner.reversed {
                 let end = if inner.index_offset == 0 {
                     total
                 } else {
-                    usize::try_from(inner.index_offset - 1).unwrap().min(total)
+                    usize::try_from(inner.index_offset.saturating_sub(self.base_add_index + 1))
+                        .unwrap()
+                        .min(total)
                 };
                 let start = end.saturating_sub(max_count);
                 let page = all[start..end].to_vec();
@@ -921,22 +946,35 @@ mod tests {
                 } else if self.stall_list_offset {
                     if inner.index_offset == 0 { 2 } else { inner.index_offset }
                 } else {
-                    u64::try_from(start).unwrap() + 1
+                    self.base_add_index + u64::try_from(start).unwrap() + 1
                 };
-                let last = if page.is_empty() { 0 } else { u64::try_from(end).unwrap() };
+                let last = if page.is_empty() {
+                    0
+                } else {
+                    self.base_add_index + u64::try_from(end).unwrap()
+                };
                 (page, first, last)
             } else {
-                let start = usize::try_from(inner.index_offset).unwrap().min(total);
-                let end = start.saturating_add(max_count).min(total);
+                let effective_max =
+                    self.forward_page_limit.map_or(max_count, |limit| limit.min(max_count));
+                let start = usize::try_from(inner.index_offset.saturating_sub(self.base_add_index))
+                    .unwrap()
+                    .min(total);
+                let end = start.saturating_add(effective_max).min(total);
                 let page = all[start..end].to_vec();
-                let first = if page.is_empty() { 0 } else { u64::try_from(start).unwrap() + 1 };
+                let first = if page.is_empty() {
+                    0
+                } else {
+                    self.base_add_index + u64::try_from(start).unwrap() + 1
+                };
                 let last = if self.stall_list_offset || page.is_empty() {
                     inner.index_offset
                 } else {
-                    u64::try_from(end).unwrap()
+                    self.base_add_index + u64::try_from(end).unwrap()
                 };
                 (page, first, last)
             };
+            drop(all);
             Ok(tonic::Response::new(crate::lightning::lnrpc::ListInvoiceResponse {
                 invoices,
                 last_index_offset,
@@ -1105,13 +1143,7 @@ mod tests {
     #[tokio::test]
     async fn lnd_client_speaks_add_list_and_subscribe_with_macaroon() {
         let invoices = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let mock = MockLnd {
-            expected_macaroon: "deadbeef".to_owned(),
-            invoices: std::sync::Arc::clone(&invoices),
-            stall_subscribe: false,
-            stall_list_offset: false,
-            out_of_order_subscribe: false,
-        };
+        let mock = MockLnd::new(std::sync::Arc::clone(&invoices));
         let (client, server) = start_mock_lnd(mock).await;
 
         let first = client
@@ -1202,14 +1234,8 @@ mod tests {
         let hash_150: [u8; 32] = seeded[149].r_hash.clone().try_into().unwrap();
         let hash_151: [u8; 32] = seeded[150].r_hash.clone().try_into().unwrap();
 
-        let (client, server) = start_mock_lnd(MockLnd {
-            expected_macaroon: "deadbeef".to_owned(),
-            invoices: std::sync::Arc::new(std::sync::Mutex::new(seeded)),
-            stall_subscribe: false,
-            stall_list_offset: false,
-            out_of_order_subscribe: false,
-        })
-        .await;
+        let (client, server) =
+            start_mock_lnd(MockLnd::new(std::sync::Arc::new(std::sync::Mutex::new(seeded)))).await;
 
         let batch = client.settled_invoices_after(0).await.unwrap();
         assert_eq!(
@@ -1255,14 +1281,8 @@ mod tests {
             });
         }
         let expected_hash: [u8; 32] = seeded.last().unwrap().r_hash.clone().try_into().unwrap();
-        let (client, server) = start_mock_lnd(MockLnd {
-            expected_macaroon: "deadbeef".to_owned(),
-            invoices: std::sync::Arc::new(std::sync::Mutex::new(seeded)),
-            stall_subscribe: false,
-            stall_list_offset: false,
-            out_of_order_subscribe: false,
-        })
-        .await;
+        let (client, server) =
+            start_mock_lnd(MockLnd::new(std::sync::Arc::new(std::sync::Mutex::new(seeded)))).await;
         let batch = client.settled_invoices_after(0).await.unwrap();
         assert_eq!(
             batch,
@@ -1296,14 +1316,9 @@ mod tests {
             });
         }
         let first_hash: [u8; 32] = old_first[0].r_hash.clone().try_into().unwrap();
-        let (client, server) = start_mock_lnd(MockLnd {
-            expected_macaroon: "deadbeef".to_owned(),
-            invoices: std::sync::Arc::new(std::sync::Mutex::new(old_first)),
-            stall_subscribe: false,
-            stall_list_offset: false,
-            out_of_order_subscribe: false,
-        })
-        .await;
+        let (client, server) =
+            start_mock_lnd(MockLnd::new(std::sync::Arc::new(std::sync::Mutex::new(old_first))))
+                .await;
         let batch = client.settled_invoices_after(0).await.unwrap();
         assert_eq!(
             batch,
@@ -1321,7 +1336,14 @@ mod tests {
     ) -> (crate::lightning::LndClient, tokio::task::JoinHandle<()>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
-        let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
+        let incoming = tokio_stream::StreamExt::map(
+            tokio_stream::wrappers::TcpListenerStream::new(listener),
+            |accepted| {
+                accepted.inspect(|stream| {
+                    stream.set_nodelay(true).unwrap();
+                })
+            },
+        );
         let server = tokio::spawn(async move {
             tonic::transport::Server::builder()
                 .add_service(crate::lightning::lnrpc::lightning_server::LightningServer::new(mock))
@@ -1360,14 +1382,9 @@ mod tests {
                 ..Default::default()
             },
         ];
-        let (client, server) = start_mock_lnd(MockLnd {
-            expected_macaroon: "deadbeef".to_owned(),
-            invoices: std::sync::Arc::new(std::sync::Mutex::new(out_of_order)),
-            stall_subscribe: true,
-            stall_list_offset: false,
-            out_of_order_subscribe: false,
-        })
-        .await;
+        let mut mock = MockLnd::new(std::sync::Arc::new(std::sync::Mutex::new(out_of_order)));
+        mock.stall_subscribe = true;
+        let (client, server) = start_mock_lnd(mock).await;
         let batch = client.settled_invoices_after(0).await.unwrap();
         assert_eq!(
             batch,
@@ -1389,14 +1406,9 @@ mod tests {
             state: crate::lightning::lnrpc::invoice::InvoiceState::Settled.into(),
             ..Default::default()
         }];
-        let (client, server) = start_mock_lnd(MockLnd {
-            expected_macaroon: "deadbeef".to_owned(),
-            invoices: std::sync::Arc::new(std::sync::Mutex::new(missing_first)),
-            stall_subscribe: false,
-            stall_list_offset: false,
-            out_of_order_subscribe: false,
-        })
-        .await;
+        let (client, server) =
+            start_mock_lnd(MockLnd::new(std::sync::Arc::new(std::sync::Mutex::new(missing_first))))
+                .await;
         let error = client.settled_invoices_after(0).await.unwrap_err();
         assert!(matches!(error, crate::lightning::LightningError::Rpc(_)), "{error:?}");
         server.abort();
@@ -1416,14 +1428,9 @@ mod tests {
                 ..Default::default()
             })
             .collect();
-        let (client, server) = start_mock_lnd(MockLnd {
-            expected_macaroon: "deadbeef".to_owned(),
-            invoices: std::sync::Arc::new(std::sync::Mutex::new(full_page)),
-            stall_subscribe: false,
-            stall_list_offset: true,
-            out_of_order_subscribe: false,
-        })
-        .await;
+        let mut mock = MockLnd::new(std::sync::Arc::new(std::sync::Mutex::new(full_page)));
+        mock.stall_list_offset = true;
+        let (client, server) = start_mock_lnd(mock).await;
         let error = client.settled_invoices_after(0).await.unwrap_err();
         assert!(matches!(error, crate::lightning::LightningError::InvalidResponse(_)), "{error:?}");
         server.abort();
@@ -1450,16 +1457,93 @@ mod tests {
                 ..Default::default()
             },
         ];
-        let (client, server) = start_mock_lnd(MockLnd {
-            expected_macaroon: "deadbeef".to_owned(),
-            invoices: std::sync::Arc::new(std::sync::Mutex::new(non_monotonic)),
-            stall_subscribe: false,
-            stall_list_offset: false,
-            out_of_order_subscribe: true,
-        })
-        .await;
+        let mut mock = MockLnd::new(std::sync::Arc::new(std::sync::Mutex::new(non_monotonic)));
+        mock.out_of_order_subscribe = true;
+        let (client, server) = start_mock_lnd(mock).await;
         let error = client.settled_invoices_after(1).await.unwrap_err();
         assert!(matches!(error, crate::lightning::LightningError::InvalidResponse(_)), "{error:?}");
+        server.abort();
+    }
+
+    fn make_open_invoices(count: u32) -> Vec<crate::lightning::lnrpc::Invoice> {
+        (1_u32..=count)
+            .map(|index| {
+                let mut r_hash = vec![0_u8; 32];
+                r_hash[28..32].copy_from_slice(&index.to_be_bytes());
+                crate::lightning::lnrpc::Invoice {
+                    r_hash,
+                    value: 10,
+                    payment_request: "lnbcrt10n1p0pen".to_owned(),
+                    expiry: 600,
+                    settle_index: 0,
+                    amt_paid_sat: 0,
+                    state: crate::lightning::lnrpc::invoice::InvoiceState::Open.into(),
+                    ..Default::default()
+                }
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn settled_from_start_stops_at_page_boundaries_and_paginates_forward() {
+        let exact_page = make_open_invoices(100);
+        let mock = MockLnd::new(std::sync::Arc::new(std::sync::Mutex::new(exact_page)));
+        let list_calls = std::sync::Arc::clone(&mock.list_calls);
+        let (client, server) = start_mock_lnd(mock).await;
+        assert_eq!(client.settled_invoices_after(0).await.unwrap(), Vec::new());
+        assert_eq!(*list_calls.lock().unwrap(), vec![(0, true)]);
+        server.abort();
+
+        let short_shifted = make_open_invoices(2);
+        let mut mock = MockLnd::new(std::sync::Arc::new(std::sync::Mutex::new(short_shifted)));
+        mock.base_add_index = 5;
+        let list_calls = std::sync::Arc::clone(&mock.list_calls);
+        let (client, server) = start_mock_lnd(mock).await;
+        assert_eq!(client.settled_invoices_after(0).await.unwrap(), Vec::new());
+        assert_eq!(*list_calls.lock().unwrap(), vec![(0, true)]);
+        server.abort();
+
+        let mut second_forward_page = make_open_invoices(5_200);
+        second_forward_page[149].state =
+            crate::lightning::lnrpc::invoice::InvoiceState::Settled.into();
+        second_forward_page[149].settle_index = 1;
+        second_forward_page[149].amt_paid_sat = 33;
+        let expected_hash: [u8; 32] = second_forward_page[149].r_hash.clone().try_into().unwrap();
+        let (client, server) = start_mock_lnd(MockLnd::new(std::sync::Arc::new(
+            std::sync::Mutex::new(second_forward_page),
+        )))
+        .await;
+        let batch = client.settled_invoices_after(0).await.unwrap();
+        assert_eq!(
+            batch,
+            vec![features::mint::SettledInvoice {
+                payment_hash: database::queries::mint_quotes::PaymentHash::new(expected_hash),
+                amount_paid_satoshis: 33,
+                settle_index: database::types::PositiveBigint::try_from(1).unwrap(),
+            }]
+        );
+        server.abort();
+
+        let empty_forward = make_open_invoices(5_200);
+        let mut mock = MockLnd::new(std::sync::Arc::new(std::sync::Mutex::new(empty_forward)));
+        mock.forward_page_limit = Some(0);
+        let list_calls = std::sync::Arc::clone(&mock.list_calls);
+        let (client, server) = start_mock_lnd(mock).await;
+        assert_eq!(client.settled_invoices_after(0).await.unwrap(), Vec::new());
+        let forward_calls: Vec<_> =
+            list_calls.lock().unwrap().iter().copied().filter(|(_, reversed)| !reversed).collect();
+        assert_eq!(forward_calls, vec![(0, false)]);
+        server.abort();
+
+        let all_open_overlap = make_open_invoices(5_200);
+        let mock = MockLnd::new(std::sync::Arc::new(std::sync::Mutex::new(all_open_overlap)));
+        let list_calls = std::sync::Arc::clone(&mock.list_calls);
+        let (client, server) = start_mock_lnd(mock).await;
+        assert_eq!(client.settled_invoices_after(0).await.unwrap(), Vec::new());
+        let forward_calls: Vec<_> =
+            list_calls.lock().unwrap().iter().copied().filter(|(_, reversed)| !reversed).collect();
+        assert!(forward_calls.starts_with(&[(0, false), (100, false), (200, false)]));
+        assert!(forward_calls.len() < crate::lightning::LIST_PAGES_PER_DIRECTION_MAX);
         server.abort();
     }
 }
