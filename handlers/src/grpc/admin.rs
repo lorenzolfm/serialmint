@@ -367,6 +367,21 @@ fn timestamp(at: time::OffsetDateTime) -> prost_types::Timestamp {
     prost_types::Timestamp { seconds: at.unix_timestamp(), nanos: nanoseconds }
 }
 
+fn parse_timestamp(
+    field: &str,
+    timestamp: prost_types::Timestamp,
+) -> Result<time::OffsetDateTime, tonic::Status> {
+    let prost_types::Timestamp { seconds, nanos } = timestamp;
+    let nanos =
+        u32::try_from(nanos).ok().filter(|nanos| *nanos < NANOSECONDS_PER_SECOND).ok_or_else(
+            || tonic::Status::invalid_argument(format!("{field}: nanos is from 0 to 999999999")),
+        )?;
+    let nanos = nanos - nanos % NANOSECONDS_PER_MICROSECOND;
+    time::OffsetDateTime::from_unix_timestamp(seconds)
+        .and_then(|at| at.replace_nanosecond(nanos))
+        .map_err(|error| invalid(field, &error))
+}
+
 const _: () =
     assert!(database::queries::cron_runs::INTERVAL_MAX.as_secs() <= i64::MAX.unsigned_abs());
 
@@ -986,19 +1001,8 @@ impl<S: features::cron::Schedule + 'static> AdminHandlers<S> for Handlers {
             crate::grpc::whole::admin::grant_permission_request::Expiry::Never(()) => {
                 database::queries::admin_user_permissions::Expiry::Never
             },
-            crate::grpc::whole::admin::grant_permission_request::Expiry::ExpiresAt(
-                prost_types::Timestamp { seconds, nanos },
-            ) => {
-                let nanos = u32::try_from(nanos)
-                    .ok()
-                    .filter(|nanos| *nanos < NANOSECONDS_PER_SECOND)
-                    .ok_or_else(|| {
-                        tonic::Status::invalid_argument("expires_at: nanos is from 0 to 999999999")
-                    })?;
-                let nanos = nanos - nanos % NANOSECONDS_PER_MICROSECOND;
-                let at = time::OffsetDateTime::from_unix_timestamp(seconds)
-                    .and_then(|at| at.replace_nanosecond(nanos))
-                    .map_err(|error| invalid("expires_at", &error))?;
+            crate::grpc::whole::admin::grant_permission_request::Expiry::ExpiresAt(expires_at) => {
+                let at = parse_timestamp("expires_at", expires_at)?;
                 database::queries::admin_user_permissions::Expiry::At(at)
             },
         };
@@ -1618,19 +1622,7 @@ impl<S: features::cron::Schedule + 'static> AdminHandlers<S> for Handlers {
             .map(|cursor| {
                 let id = database::types::PositiveBigint::try_from(cursor.id)
                     .map_err(|error| invalid("after.id", &error))?;
-                let prost_types::Timestamp { seconds, nanos } = cursor.pending_at;
-                let nanos = u32::try_from(nanos)
-                    .ok()
-                    .filter(|nanos| *nanos < NANOSECONDS_PER_SECOND)
-                    .ok_or_else(|| {
-                        tonic::Status::invalid_argument(
-                            "after.pending_at: nanos is from 0 to 999999999",
-                        )
-                    })?;
-                let nanos = nanos - nanos % NANOSECONDS_PER_MICROSECOND;
-                let pending_at = time::OffsetDateTime::from_unix_timestamp(seconds)
-                    .and_then(|at| at.replace_nanosecond(nanos))
-                    .map_err(|error| invalid("after.pending_at", &error))?;
+                let pending_at = parse_timestamp("after.pending_at", cursor.pending_at)?;
                 if pending_at < time::OffsetDateTime::UNIX_EPOCH {
                     return Err(tonic::Status::invalid_argument(
                         "after.pending_at: must be at or after the Unix epoch",

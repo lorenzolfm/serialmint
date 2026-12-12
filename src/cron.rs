@@ -81,6 +81,12 @@ impl Cron {
     pub const fn timeout(&self) -> database::queries::cron_runs::Timeout {
         self.timeout
     }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) const fn transactions(&self) -> database::Budget {
+        self.transactions
+    }
 }
 
 static PRUNE: Cron = Cron::new(

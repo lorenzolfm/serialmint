@@ -1655,7 +1655,7 @@ mod tests {
             cashu::sign_with_dleq(secret_key.secret_key(denom(8)), &output.blinded_message)
                 .unwrap();
 
-        setup.client.batch_execute("BEGIN").await.unwrap();
+        setup.client.batch_execute("BEGIN ISOLATION LEVEL READ COMMITTED").await.unwrap();
         setup
             .client
             .execute(
@@ -1664,6 +1664,17 @@ mod tests {
             )
             .await
             .unwrap();
+
+        let task = tokio::spawn({
+            let pool = pool.clone();
+            let keys = std::sync::Arc::clone(&keys);
+            async move {
+                crate::swap::swap(&pool, &keys, swap_batch(vec![proof]), swap_batch(vec![output]))
+                    .await
+            }
+        });
+
+        wait_until_peer_blocked_on_lock(&setup.client).await;
         setup
             .client
             .execute(
@@ -1681,20 +1692,69 @@ mod tests {
             )
             .await
             .unwrap();
+        setup.client.batch_execute("COMMIT").await.unwrap();
 
-        let task = tokio::spawn({
+        assert_eq!(task.await.unwrap().unwrap(), crate::swap::SwapOutcome::AlreadySigned);
+
+        let pending_proof = mint_proof_directly(&keys, &initial, 8, "race-pending-out-proof", 154);
+        let (pending_output, _) =
+            make_output(initial.keyset_id().get(), 8, "race-pending-output", 155);
+        let melt_quote_id: i64 = setup
+            .client
+            .query_one(
+                "INSERT INTO melt_quotes (
+                   quote_sha256, unit, amount, fee_reserve, request, payment_hash,
+                   created_at, expires_at, state_version
+                 ) VALUES ($1::bytea, 'sat', 8, 2, 'lnbc80n1p0swaprace', $2::bytea,
+                   now(), now() + INTERVAL '10 minutes', 0)
+                 RETURNING id",
+                &[&[0x81_u8; 32].as_slice(), &[0x82_u8; 32].as_slice()],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        setup.client.batch_execute("BEGIN ISOLATION LEVEL READ COMMITTED").await.unwrap();
+        setup
+            .client
+            .execute(
+                "INSERT INTO blinded_messages (blinded_message) VALUES ($1::bytea)",
+                &[&pending_output.blinded_message.to_compressed_bytes().as_slice()],
+            )
+            .await
+            .unwrap();
+
+        let pending_task = tokio::spawn({
             let pool = pool.clone();
             let keys = std::sync::Arc::clone(&keys);
             async move {
-                crate::swap::swap(&pool, &keys, swap_batch(vec![proof]), swap_batch(vec![output]))
-                    .await
+                crate::swap::swap(
+                    &pool,
+                    &keys,
+                    swap_batch(vec![pending_proof]),
+                    swap_batch(vec![pending_output]),
+                )
+                .await
             }
         });
 
         wait_until_peer_blocked_on_lock(&setup.client).await;
+        setup
+            .client
+            .execute(
+                "INSERT INTO melt_change_outputs (
+                   melt_quote_id, slot, blinded_message, keyset_id
+                 ) VALUES ($1, 1, $2::bytea, $3)",
+                &[
+                    &melt_quote_id,
+                    &pending_output.blinded_message.to_compressed_bytes().as_slice(),
+                    &*initial.id(),
+                ],
+            )
+            .await
+            .unwrap();
         setup.client.batch_execute("COMMIT").await.unwrap();
 
-        assert_eq!(task.await.unwrap().unwrap(), crate::swap::SwapOutcome::AlreadySigned);
+        assert_eq!(pending_task.await.unwrap().unwrap(), crate::swap::SwapOutcome::OutputsPending);
     }
 
     #[tokio::test]

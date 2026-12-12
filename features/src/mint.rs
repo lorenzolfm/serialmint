@@ -755,9 +755,6 @@ pub async fn mint(
         },
         Ok(CommitOutcome::Refused(outcome)) => Ok(outcome),
         Err(error) => match error.unique_violation_constraint() {
-            Some(database::queries::blind_signatures::PRIMARY_KEY_CONSTRAINT) => {
-                Ok(MintOutcome::AlreadySigned)
-            },
             Some(database::queries::blind_signatures::BLINDED_MESSAGES_PRIMARY_KEY_CONSTRAINT) => {
                 let blinded_messages = staged.blinded_messages.clone();
                 let existing = database
@@ -1334,27 +1331,11 @@ mod tests {
         let connection_task = tokio::spawn(async move {
             connection.await.unwrap();
         });
-        client.batch_execute("BEGIN").await.unwrap();
+        client.batch_execute("BEGIN ISOLATION LEVEL READ COMMITTED").await.unwrap();
         client
             .execute(
                 "INSERT INTO blinded_messages (blinded_message) VALUES ($1::bytea)",
                 &[&output.blinded_message.to_compressed_bytes().as_slice()],
-            )
-            .await
-            .unwrap();
-        client
-            .execute(
-                "INSERT INTO blind_signatures (
-                   blinded_message, keyset_id, amount, blinded_signature,
-                   dleq_challenge, dleq_response, created_at
-                 ) VALUES ($1::bytea, $2, 8, $3::bytea, $4::bytea, $5::bytea, now())",
-                &[
-                    &output.blinded_message.to_compressed_bytes().as_slice(),
-                    &*keyset.id(),
-                    &signed.blinded_signature.to_compressed_bytes().as_slice(),
-                    &signed.dleq.e.to_bytes().as_slice(),
-                    &signed.dleq.s.to_bytes().as_slice(),
-                ],
             )
             .await
             .unwrap();
@@ -1388,10 +1369,92 @@ mod tests {
             );
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
+        client
+            .execute(
+                "INSERT INTO blind_signatures (
+                   blinded_message, keyset_id, amount, blinded_signature,
+                   dleq_challenge, dleq_response, created_at
+                 ) VALUES ($1::bytea, $2, 8, $3::bytea, $4::bytea, $5::bytea, now())",
+                &[
+                    &output.blinded_message.to_compressed_bytes().as_slice(),
+                    &*keyset.id(),
+                    &signed.blinded_signature.to_compressed_bytes().as_slice(),
+                    &signed.dleq.e.to_bytes().as_slice(),
+                    &signed.dleq.s.to_bytes().as_slice(),
+                ],
+            )
+            .await
+            .unwrap();
+        client.batch_execute("COMMIT").await.unwrap();
+        assert_eq!(task.await.unwrap().unwrap(), crate::mint::MintOutcome::AlreadySigned);
+
+        let (pending_output, _, _) = make_output(keyset.keyset_id().get(), 8, "dup-pending-race");
+        let melt_quote_id: i64 = client
+            .query_one(
+                "INSERT INTO melt_quotes (
+                   quote_sha256, unit, amount, fee_reserve, request, payment_hash,
+                   created_at, expires_at, state_version
+                 ) VALUES ($1::bytea, 'sat', 8, 2, 'lnbc80n1p0mrace', $2::bytea,
+                   now(), now() + INTERVAL '10 minutes', 0)
+                 RETURNING id",
+                &[&[0x91_u8; 32].as_slice(), &[0x92_u8; 32].as_slice()],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        client.batch_execute("BEGIN ISOLATION LEVEL READ COMMITTED").await.unwrap();
+        client
+            .execute(
+                "INSERT INTO blinded_messages (blinded_message) VALUES ($1::bytea)",
+                &[&pending_output.blinded_message.to_compressed_bytes().as_slice()],
+            )
+            .await
+            .unwrap();
+        let pending_task = tokio::spawn({
+            let database = database.clone();
+            let mint_keys = std::sync::Arc::clone(&mint_keys);
+            let outputs = batch(vec![pending_output]);
+            async move { crate::mint::mint(&database, &mint_keys, quote_id, outputs).await }
+        });
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let waiting: i64 = client
+                .query_one(
+                    "SELECT count(*) FROM pg_stat_activity
+                     WHERE datname = current_database()
+                       AND pid <> pg_backend_pid()
+                       AND wait_event_type = 'Lock'",
+                    &[],
+                )
+                .await
+                .unwrap()
+                .get(0);
+            if waiting > 0 {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for mint commit INSERT to block on pending output lock"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        client
+            .execute(
+                "INSERT INTO melt_change_outputs (
+                   melt_quote_id, slot, blinded_message, keyset_id
+                 ) VALUES ($1, 1, $2::bytea, $3)",
+                &[
+                    &melt_quote_id,
+                    &pending_output.blinded_message.to_compressed_bytes().as_slice(),
+                    &*keyset.id(),
+                ],
+            )
+            .await
+            .unwrap();
         client.batch_execute("COMMIT").await.unwrap();
         drop(client);
         connection_task.await.unwrap();
 
-        assert_eq!(task.await.unwrap().unwrap(), crate::mint::MintOutcome::AlreadySigned);
+        assert_eq!(pending_task.await.unwrap().unwrap(), crate::mint::MintOutcome::OutputsPending);
     }
 }

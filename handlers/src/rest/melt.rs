@@ -372,7 +372,8 @@ async fn post_melt(
     if first.quote.paid_at().is_some() {
         return Ok(axum::Json(format_quote_response(quote_id, &first.quote, first.change)));
     }
-    if first.quote.state_version() > pending_version {
+    assert!(first.quote.state_version() >= pending_version);
+    if first.quote.state_version() != pending_version {
         return Err(crate::rest::cashu::CashuRefusal::protocol(
             crate::rest::cashu::CashuProtocolError::LightningPaymentFailed,
         ));
@@ -389,7 +390,8 @@ async fn post_melt(
                         updated.change,
                     )));
                 }
-                if updated.quote.state_version() > pending_version {
+                assert!(updated.quote.state_version() >= pending_version);
+                if updated.quote.state_version() != pending_version {
                     return Err(crate::rest::cashu::CashuRefusal::protocol(
                         crate::rest::cashu::CashuProtocolError::LightningPaymentFailed,
                     ));

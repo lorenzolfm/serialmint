@@ -34,6 +34,14 @@ async fn melt_quotes_lifecycle_pagination_change_outputs_and_expiry_batches() {
 
     let preimage = database::queries::melt_quotes::PaymentPreimage::new([0x42; 32]);
     assert_eq!(format!("{preimage:?}"), "PaymentPreimage(..)");
+    assert_eq!(
+        database::queries::melt_quotes::InvalidPaymentPreimage.to_string(),
+        "is not 64 lowercase hexadecimal characters"
+    );
+    assert_eq!(
+        database::queries::mint_quotes::PaymentHash::new([0xab; 32]).to_hex(),
+        "ab".repeat(32)
+    );
     let payment_hash = preimage.payment_hash();
     assert!(preimage.matches(payment_hash));
     assert!(!preimage.matches(database::queries::mint_quotes::PaymentHash::new([0x11; 32])));
@@ -106,6 +114,15 @@ async fn melt_quotes_lifecycle_pagination_change_outputs_and_expiry_batches() {
         .unwrap();
     assert_eq!(quote_a.state(), database::queries::melt_quotes::MeltQuoteState::Unpaid);
     assert_eq!(quote_a.state_version(), 0);
+    assert_eq!(quote_a.request(), "lnbc100n1p0testmelt");
+    let active_while_unpaid = pool
+        .read(async move |connection| {
+            database::queries::melt_quotes::find_active_by_payment_hash(connection, payment_hash)
+                .await
+        })
+        .await
+        .unwrap();
+    assert_eq!(active_while_unpaid, None);
 
     let pay_message_b = database::queries::outbox::MessageId::new(
         database::types::PositiveBigint::try_from(10).unwrap(),
@@ -125,6 +142,7 @@ async fn melt_quotes_lifecycle_pagination_change_outputs_and_expiry_batches() {
         database::queries::melt_quotes::MeltQuoteState::Pending { pay_message_id, .. }
             if pay_message_id == pay_message_b
     ));
+    assert_eq!(pending_b.pay_message_id(), Some(pay_message_b));
     assert_eq!(pending_b.state_version(), 1);
 
     let later_pool = database::testing::pool_with_clock(
@@ -143,6 +161,17 @@ async fn melt_quotes_lifecycle_pagination_change_outputs_and_expiry_batches() {
         .unwrap();
     assert!(pending_a.pending_at().unwrap() > pending_b.pending_at().unwrap());
     assert!(*pending_a.id() < *pending_b.id());
+    let active_while_pending = later_pool
+        .read(async move |connection| {
+            database::queries::melt_quotes::find_active_by_payment_hash(connection, payment_hash)
+                .await
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        active_while_pending.as_ref().map(database::queries::melt_quotes::MeltQuote::id),
+        Some(pending_a.id())
+    );
 
     let cursor = database::queries::melt_quotes::PendingMeltCursor {
         pending_at: pending_b.pending_at().unwrap(),
@@ -205,6 +234,18 @@ async fn melt_quotes_lifecycle_pagination_change_outputs_and_expiry_batches() {
     assert_eq!(ordered_outputs[1].slot(), 2);
     assert_eq!(ordered_outputs[1].blinded_message(), point_two);
 
+    let matched_change = later_pool
+        .read(async move |connection| {
+            database::queries::melt_quotes::find_change_outputs_by_blinded_messages(
+                connection,
+                &[point_one, point_two],
+            )
+            .await
+        })
+        .await
+        .unwrap();
+    assert_eq!(matched_change.len(), 2);
+
     let pending_b_for_stale = pending_b.clone();
     let cleared_b = later_pool
         .write(async move |connection| {
@@ -224,7 +265,14 @@ async fn melt_quotes_lifecycle_pagination_change_outputs_and_expiry_batches() {
         .unwrap();
     assert!(stale_clear.is_none());
 
-    let paid_a = later_pool
+    let future_pool = database::testing::pool_with_clock(
+        test_database.url(),
+        std::num::NonZeroU16::MIN,
+        CONNECTION_WAIT_MAX,
+        std::sync::Arc::new(move || base + time::Duration::minutes(2)),
+    )
+    .unwrap();
+    let paid_a = future_pool
         .write(async move |connection| {
             let fee_paid = database::types::NonNegativeBigint::try_from(5).unwrap();
             database::queries::melt_quotes::mark_paid(connection, &pending_a, fee_paid, preimage)
@@ -237,17 +285,22 @@ async fn melt_quotes_lifecycle_pagination_change_outputs_and_expiry_batches() {
         paid_a.state(),
         database::queries::melt_quotes::MeltQuoteState::Paid { fee_paid: 5, .. }
     ));
+    assert!(paid_a.paid_at().unwrap() > paid_a.pending_at().unwrap());
     assert_eq!(paid_a.preimage(), Some(preimage));
     assert_eq!(paid_a.fee_paid(), Some(5));
     assert_eq!(paid_a.state_version(), 2);
 
-    let future_pool = database::testing::pool_with_clock(
-        test_database.url(),
-        std::num::NonZeroU16::MIN,
-        CONNECTION_WAIT_MAX,
-        std::sync::Arc::new(move || base + time::Duration::minutes(2)),
-    )
-    .unwrap();
+    let active_while_paid = future_pool
+        .read(async move |connection| {
+            database::queries::melt_quotes::find_active_by_payment_hash(connection, payment_hash)
+                .await
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        active_while_paid.as_ref().map(database::queries::melt_quotes::MeltQuote::id),
+        Some(paid_a.id())
+    );
     let deleted = future_pool
         .write(async move |connection| {
             let now = connection.now().get();

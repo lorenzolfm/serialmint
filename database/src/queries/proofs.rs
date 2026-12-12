@@ -182,7 +182,6 @@ pub struct StoredProof {
     keyset_row_id: crate::types::KeysetRowId,
     amount: crate::queries::Denomination,
     seen_at: time::OffsetDateTime,
-    melt_quote_id: Option<crate::types::MeltQuoteId>,
     state: ProofState,
 }
 
@@ -210,11 +209,6 @@ impl StoredProof {
     #[must_use]
     pub const fn state(&self) -> &ProofState {
         &self.state
-    }
-
-    #[must_use]
-    pub const fn melt_quote_id(&self) -> Option<crate::types::MeltQuoteId> {
-        self.melt_quote_id
     }
 }
 
@@ -247,14 +241,7 @@ impl Row {
             assert!(melt_quote_id.is_some(), "SQL enforces pending proof has melt_quote_id");
             ProofState::Pending
         };
-        StoredProof {
-            hashed_secret,
-            keyset_row_id: keyset_id,
-            amount,
-            seen_at,
-            melt_quote_id,
-            state,
-        }
+        StoredProof { hashed_secret, keyset_row_id: keyset_id, amount, seen_at, state }
     }
 }
 

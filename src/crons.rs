@@ -132,15 +132,18 @@ pub const SETTLE_PENDING_MELTS: crate::cron::Cron = crate::cron::Cron::new(
             let checked =
                 settle_pending_melts_once(&context, &stop, features::melt::PENDING_SETTLE_AGE)
                     .await?;
-            if checked.settled > 0 || checked.failed > 0 {
-                tracing::info!(
-                    settled = checked.settled,
-                    failed = checked.failed,
-                    still_pending = checked.still_pending,
-                    "reconciled pending melts"
-                );
-            } else {
-                tracing::debug!(still_pending = checked.still_pending, "checked pending melts");
+            match (checked.settled, checked.failed) {
+                (0, 0) => {
+                    tracing::debug!(still_pending = checked.still_pending, "checked pending melts");
+                },
+                (settled, failed) => {
+                    tracing::info!(
+                        settled,
+                        failed,
+                        still_pending = checked.still_pending,
+                        "reconciled pending melts"
+                    );
+                },
             }
             Ok(checked.end)
         })
@@ -260,14 +263,13 @@ pub const EXPIRE_QUOTES: crate::cron::Cron = crate::cron::Cron::new(
     |context, stop| {
         Box::pin(async move {
             let deleted = expire_quotes_once(&context, &stop).await?;
-            if deleted.mint_quotes > 0 || deleted.melt_quotes > 0 {
-                tracing::info!(
-                    mint_quotes = deleted.mint_quotes,
-                    melt_quotes = deleted.melt_quotes,
-                    "deleted expired unpaid quotes"
-                );
-            } else {
-                tracing::debug!("checked expired unpaid quotes");
+            match (deleted.mint_quotes, deleted.melt_quotes) {
+                (0, 0) => {
+                    tracing::debug!("checked expired unpaid quotes");
+                },
+                (mint_quotes, melt_quotes) => {
+                    tracing::info!(mint_quotes, melt_quotes, "deleted expired unpaid quotes");
+                },
             }
             Ok(deleted.end)
         })
@@ -359,11 +361,13 @@ mod tests {
             crate::crons::SETTLE_PENDING_MELTS.timeout().get(),
             std::time::Duration::from_secs(30)
         );
+        assert_eq!(crate::crons::SETTLE_PENDING_MELTS.transactions(), database::Budget::of(51));
         assert_eq!(crate::crons::EXPIRE_QUOTES.key().get(), "expire-quotes");
         assert_eq!(
             crate::crons::EXPIRE_QUOTES.interval().get(),
             std::time::Duration::from_hours(1)
         );
         assert_eq!(crate::crons::EXPIRE_QUOTES.timeout().get(), std::time::Duration::from_secs(60));
+        assert_eq!(crate::crons::EXPIRE_QUOTES.transactions(), database::Budget::of(50));
     }
 }

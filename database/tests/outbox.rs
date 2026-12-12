@@ -1869,7 +1869,18 @@ async fn the_dead_are_listed_in_order_a_hundred_at_a_time_with_their_last_error(
     let first = setup.dead_after_one_try(ADDRESS, "first refused").await.unwrap();
     setup.at(5);
     let other = setup.dead_after_one_try(OTHER, "other refused").await.unwrap();
-    setup.send(ADDRESS, serde_json::json!({})).await.unwrap();
+    let live = setup.send(ADDRESS, serde_json::json!({})).await.unwrap();
+    let (first_live, live_is_live) = setup
+        .database
+        .read(async move |connection| {
+            let dead_check = database::queries::outbox::is_live(connection, first).await?;
+            let live_check = database::queries::outbox::is_live(connection, live).await?;
+            Ok((dead_check, live_check))
+        })
+        .await
+        .unwrap();
+    assert!(!first_live);
+    assert!(live_is_live);
 
     let page = setup.dead(None, None).await.unwrap();
     let first_dead = database::queries::outbox::Dead {

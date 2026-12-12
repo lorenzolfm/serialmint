@@ -244,6 +244,9 @@ impl MeltChangeRow {
     }
 }
 
+const MELT_QUOTES_CHANGE_ROWS_MAX: u16 =
+    BATCH_MAX.get().checked_mul(crate::queries::melt_quotes::CHANGE_OUTPUTS_MAX).unwrap();
+
 pub async fn find_by_melt_quotes_ordered(
     connection: &mut crate::ReadConnection<'_>,
     melt_quote_ids: &[crate::types::MeltQuoteId],
@@ -256,7 +259,6 @@ pub async fn find_by_melt_quotes_ordered(
     if melt_quote_ids.is_empty() {
         return Ok(Vec::new());
     }
-    let max_rows = BATCH_MAX.get() * crate::queries::melt_quotes::CHANGE_OUTPUTS_MAX;
     let rows: Vec<MeltChangeRow> = crate::schema::blind_signatures::table
         .inner_join(crate::schema::keysets::table)
         .inner_join(
@@ -274,7 +276,7 @@ pub async fn find_by_melt_quotes_ordered(
             crate::schema::melt_change_outputs::slot.asc(),
         ))
         .select(MeltChangeRow::as_select())
-        .load_at_most(connection, max_rows)
+        .load_at_most(connection, MELT_QUOTES_CHANGE_ROWS_MAX)
         .await?;
     Ok(rows.into_iter().map(MeltChangeRow::into_pair).collect())
 }

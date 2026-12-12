@@ -15,9 +15,6 @@ pub const CHANGE_OUTPUTS_MAX: u16 = 100;
 
 pub const ACTIVE_PAYMENT_HASH_CONSTRAINT: &str = "melt_quotes_active_payment_hash";
 
-pub const CHANGE_OUTPUTS_BLINDED_MESSAGE_CONSTRAINT: &str =
-    "melt_change_outputs_blinded_message_unique";
-
 const _: () = assert!(size_of::<sha2::digest::Output<sha2::Sha256>>() == PREIMAGE_BYTES);
 
 #[derive(
@@ -444,7 +441,7 @@ pub async fn mark_pending(
         "mark_pending requires an unpaid quote"
     );
     let now = connection.now().get();
-    let pending_at = if now >= quote.created_at() { now } else { quote.created_at() };
+    let pending_at = now.max(quote.created_at());
     let current_version = stored_state_version(quote.state_version());
     let next_version = next_state_version(quote.state_version());
     let target = crate::schema::melt_quotes::table
@@ -475,7 +472,7 @@ pub async fn mark_paid(
         unreachable!("mark_paid requires a pending quote");
     };
     let now = connection.now().get();
-    let paid_at = if now >= pending_at { now } else { pending_at };
+    let paid_at = now.max(pending_at);
     let current_version = stored_state_version(quote.state_version());
     let next_version = next_state_version(quote.state_version());
     let target = crate::schema::melt_quotes::table

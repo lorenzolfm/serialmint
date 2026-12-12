@@ -1911,13 +1911,22 @@ mod tests {
         server.abort();
     }
 
-    type TrackResponses =
-        std::collections::HashMap<Vec<u8>, Result<crate::lightning::lnrpc::Payment, tonic::Status>>;
+    #[derive(Clone)]
+    enum MockTrackOutcome {
+        OpenErr(tonic::Status),
+        StreamItem(Result<crate::lightning::lnrpc::Payment, tonic::Status>),
+    }
 
-    type PayResponses = std::collections::HashMap<
-        String,
-        Result<Option<crate::lightning::lnrpc::Payment>, tonic::Status>,
-    >;
+    #[derive(Clone)]
+    enum MockPayOutcome {
+        OpenErr(tonic::Status),
+        StreamItem(Result<crate::lightning::lnrpc::Payment, tonic::Status>),
+        Stall,
+    }
+
+    type TrackResponses = std::collections::HashMap<Vec<u8>, MockTrackOutcome>;
+
+    type PayResponses = std::collections::HashMap<String, MockPayOutcome>;
 
     struct MockRouter {
         expected_macaroon: String,
@@ -1946,16 +1955,16 @@ mod tests {
             let outcome = self.pay_responses.lock().unwrap().get(&body.payment_request).cloned();
             let (sender, receiver) = tokio::sync::mpsc::channel(4);
             match outcome {
-                Some(Ok(Some(payment))) => {
-                    sender.send(Ok(payment)).await.unwrap();
+                Some(MockPayOutcome::StreamItem(item)) => {
+                    sender.send(item).await.unwrap();
                 },
-                Some(Ok(None)) => {
+                Some(MockPayOutcome::Stall) => {
                     tokio::spawn(async move {
                         tokio::time::sleep(std::time::Duration::from_secs(5)).await;
                         drop(sender);
                     });
                 },
-                Some(Err(status)) => return Err(status),
+                Some(MockPayOutcome::OpenErr(status)) => return Err(status),
                 None => return Err(tonic::Status::unavailable("unscripted payment")),
             }
             Ok(tonic::Response::new(tokio_stream::wrappers::ReceiverStream::new(receiver)))
@@ -1973,10 +1982,10 @@ mod tests {
             let outcome = self.track_responses.lock().unwrap().get(&body.payment_hash).cloned();
             let (sender, receiver) = tokio::sync::mpsc::channel(4);
             match outcome {
-                Some(Ok(payment)) => {
-                    sender.send(Ok(payment)).await.unwrap();
+                Some(MockTrackOutcome::StreamItem(item)) => {
+                    sender.send(item).await.unwrap();
                 },
-                Some(Err(status)) => return Err(status),
+                Some(MockTrackOutcome::OpenErr(status)) => return Err(status),
                 None => return Err(tonic::Status::not_found("payment isn't initiated")),
             }
             Ok(tonic::Response::new(tokio_stream::wrappers::ReceiverStream::new(receiver)))
@@ -1989,39 +1998,67 @@ mod tests {
         let preimage = database::queries::melt_quotes::PaymentPreimage::new([0x77; 32]);
         let hash_ok = preimage.payment_hash();
         let hash_fail = database::queries::mint_quotes::PaymentHash::new([0x22; 32]);
+        let hash_fail_timed = database::queries::mint_quotes::PaymentHash::new([0x23; 32]);
         let hash_flight = database::queries::mint_quotes::PaymentHash::new([0x33; 32]);
         let hash_unknown = database::queries::mint_quotes::PaymentHash::new([0x44; 32]);
+        let hash_open_err = database::queries::mint_quotes::PaymentHash::new([0x45; 32]);
+        let hash_stream_not_found = database::queries::mint_quotes::PaymentHash::new([0x46; 32]);
+        let hash_stream_err = database::queries::mint_quotes::PaymentHash::new([0x47; 32]);
+
+        let failed_created_ns: i64 = 1_900_000_000_000_000_000;
+        let expected_failed_at =
+            time::OffsetDateTime::from_unix_timestamp_nanos(i128::from(failed_created_ns)).unwrap();
 
         let mut track_map = std::collections::HashMap::new();
         drop(track_map.insert(
             hash_ok.as_bytes().to_vec(),
-            Ok(crate::lightning::lnrpc::Payment {
+            MockTrackOutcome::StreamItem(Ok(crate::lightning::lnrpc::Payment {
                 payment_preimage: preimage.to_hex(),
                 status: crate::lightning::lnrpc::payment::PaymentStatus::Succeeded.into(),
                 fee_sat: 1,
                 fee_msat: 1_500,
                 ..Default::default()
-            }),
+            })),
         ));
         drop(track_map.insert(
             hash_fail.as_bytes().to_vec(),
-            Ok(crate::lightning::lnrpc::Payment {
+            MockTrackOutcome::StreamItem(Ok(crate::lightning::lnrpc::Payment {
                 status: crate::lightning::lnrpc::payment::PaymentStatus::Failed.into(),
                 ..Default::default()
-            }),
+            })),
+        ));
+        drop(track_map.insert(
+            hash_fail_timed.as_bytes().to_vec(),
+            MockTrackOutcome::StreamItem(Ok(crate::lightning::lnrpc::Payment {
+                status: crate::lightning::lnrpc::payment::PaymentStatus::Failed.into(),
+                creation_time_ns: failed_created_ns,
+                ..Default::default()
+            })),
         ));
         drop(track_map.insert(
             hash_flight.as_bytes().to_vec(),
-            Ok(crate::lightning::lnrpc::Payment {
+            MockTrackOutcome::StreamItem(Ok(crate::lightning::lnrpc::Payment {
                 status: crate::lightning::lnrpc::payment::PaymentStatus::InFlight.into(),
                 ..Default::default()
-            }),
+            })),
+        ));
+        drop(track_map.insert(
+            hash_open_err.as_bytes().to_vec(),
+            MockTrackOutcome::OpenErr(tonic::Status::unavailable("router offline")),
+        ));
+        drop(track_map.insert(
+            hash_stream_not_found.as_bytes().to_vec(),
+            MockTrackOutcome::StreamItem(Err(tonic::Status::not_found("payment not found"))),
+        ));
+        drop(track_map.insert(
+            hash_stream_err.as_bytes().to_vec(),
+            MockTrackOutcome::StreamItem(Err(tonic::Status::unavailable("stream broke"))),
         ));
 
         let mut pay_map = std::collections::HashMap::new();
         drop(pay_map.insert(
             "lnbc100n1p0succeed".to_owned(),
-            Ok(Some(crate::lightning::lnrpc::Payment {
+            MockPayOutcome::StreamItem(Ok(crate::lightning::lnrpc::Payment {
                 payment_preimage: preimage.to_hex(),
                 status: crate::lightning::lnrpc::payment::PaymentStatus::Succeeded.into(),
                 fee_sat: 0,
@@ -2031,15 +2068,25 @@ mod tests {
         ));
         drop(pay_map.insert(
             "lnbc100n1p0fail".to_owned(),
-            Ok(Some(crate::lightning::lnrpc::Payment {
+            MockPayOutcome::StreamItem(Ok(crate::lightning::lnrpc::Payment {
                 status: crate::lightning::lnrpc::payment::PaymentStatus::Failed.into(),
                 ..Default::default()
             })),
         ));
-        drop(pay_map.insert("lnbc100n1p0slow".to_owned(), Ok(None)));
+        drop(pay_map.insert("lnbc100n1p0slow".to_owned(), MockPayOutcome::Stall));
         drop(pay_map.insert(
             "lnbc100n1p0dup".to_owned(),
-            Err(tonic::Status::already_exists("payment is in transition")),
+            MockPayOutcome::OpenErr(tonic::Status::already_exists("payment is in transition")),
+        ));
+        drop(pay_map.insert(
+            "lnbc100n1p0dupstream".to_owned(),
+            MockPayOutcome::StreamItem(Err(tonic::Status::already_exists(
+                "payment already in flight",
+            ))),
+        ));
+        drop(pay_map.insert(
+            "lnbc100n1p0errstream".to_owned(),
+            MockPayOutcome::StreamItem(Err(tonic::Status::unavailable("router stream failed"))),
         ));
 
         let mock = MockRouter {
@@ -2070,6 +2117,10 @@ mod tests {
             crate::lightning::PaymentState::Failed { created_at: None }
         );
         assert_eq!(
+            client.track_payment(hash_fail_timed).await.unwrap(),
+            crate::lightning::PaymentState::Failed { created_at: Some(expected_failed_at) }
+        );
+        assert_eq!(
             client.track_payment(hash_flight).await.unwrap(),
             crate::lightning::PaymentState::InFlight
         );
@@ -2077,6 +2128,12 @@ mod tests {
             client.track_payment(hash_unknown).await.unwrap(),
             crate::lightning::PaymentState::Unknown
         );
+        assert!(client.track_payment(hash_open_err).await.is_err());
+        assert_eq!(
+            client.track_payment(hash_stream_not_found).await.unwrap(),
+            crate::lightning::PaymentState::Unknown
+        );
+        assert!(client.track_payment(hash_stream_err).await.is_err());
 
         assert_eq!(
             client
@@ -2125,6 +2182,29 @@ mod tests {
                 .await
                 .unwrap(),
             crate::lightning::PaymentOutcome::InFlight
+        );
+        assert_eq!(
+            client
+                .pay_invoice(crate::lightning::PayInvoiceRequest {
+                    request: "lnbc100n1p0dupstream".to_owned(),
+                    payment_hash: hash_flight,
+                    fee_limit_satoshis: 2,
+                    timeout: std::time::Duration::from_secs(2),
+                })
+                .await
+                .unwrap(),
+            crate::lightning::PaymentOutcome::InFlight
+        );
+        assert!(
+            client
+                .pay_invoice(crate::lightning::PayInvoiceRequest {
+                    request: "lnbc100n1p0errstream".to_owned(),
+                    payment_hash: hash_unknown,
+                    fee_limit_satoshis: 2,
+                    timeout: std::time::Duration::from_secs(2),
+                })
+                .await
+                .is_err()
         );
         assert!(
             client

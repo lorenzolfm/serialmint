@@ -20,9 +20,8 @@ const _: () = assert!(
 );
 
 #[must_use]
-pub const fn fee_reserve(amount: u64) -> u64 {
-    let percent = amount.div_ceil(FEE_RESERVE_PERCENT_DIVISOR);
-    if percent > FEE_RESERVE_MIN { percent } else { FEE_RESERVE_MIN }
+pub fn fee_reserve(amount: u64) -> u64 {
+    amount.div_ceil(FEE_RESERVE_PERCENT_DIVISOR).max(FEE_RESERVE_MIN)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -104,14 +103,11 @@ impl crate::watch::Watch for MeltQuoteWatch {
             .collect();
         let mut change_by_quote: std::collections::HashMap<i64, Vec<crate::swap::IssuedSignature>> =
             std::collections::HashMap::with_capacity(paid_ids.len());
-        if !paid_ids.is_empty() {
-            let ordered = database::queries::blind_signatures::find_by_melt_quotes_ordered(
-                connection, &paid_ids,
-            )
-            .await?;
-            for (quote_id, signature) in ordered {
-                change_by_quote.entry(*quote_id).or_default().push(to_issued_signature(&signature));
-            }
+        let ordered =
+            database::queries::blind_signatures::find_by_melt_quotes_ordered(connection, &paid_ids)
+                .await?;
+        for (quote_id, signature) in ordered {
+            change_by_quote.entry(*quote_id).or_default().push(to_issued_signature(&signature));
         }
         let mut results = Vec::with_capacity(quotes.len());
         for quote in quotes {
@@ -167,11 +163,11 @@ pub async fn quote(
     unit: database::queries::keysets::MintUnit,
     raw_request: String,
 ) -> Result<QuoteOutcome, database::Error> {
-    let trimmed = raw_request.trim();
-    if trimmed.is_empty() || trimmed.len() > database::queries::mint_quotes::BOLT11_LENGTH_MAX {
+    let canonical = raw_request.trim().to_ascii_lowercase();
+    let Ok(stored_request) = database::queries::mint_quotes::Bolt11Invoice::new(canonical) else {
         return Ok(QuoteOutcome::InvoiceUnreadable);
-    }
-    let parsed: lightning_invoice::Bolt11Invoice = match trimmed.parse() {
+    };
+    let parsed: lightning_invoice::Bolt11Invoice = match stored_request.as_str().parse() {
         Ok(invoice) => invoice,
         Err(_) => return Ok(QuoteOutcome::InvoiceUnreadable),
     };
@@ -209,10 +205,6 @@ pub async fn quote(
         return Ok(QuoteOutcome::InvoiceUnreadable);
     };
     let payment_hash = database::queries::mint_quotes::PaymentHash::new(hash_bytes);
-    let canonical = trimmed.to_ascii_lowercase();
-    let Ok(stored_request) = database::queries::mint_quotes::Bolt11Invoice::new(canonical) else {
-        return Ok(QuoteOutcome::InvoiceUnreadable);
-    };
 
     database
         .write(async move |connection| {
@@ -233,11 +225,7 @@ pub async fn quote(
                 });
             }
             let quote_life_end = now + QUOTE_LIFE;
-            let expires_at = if invoice_expires_at < quote_life_end {
-                invoice_expires_at
-            } else {
-                quote_life_end
-            };
+            let expires_at = invoice_expires_at.min(quote_life_end);
             let quote_id = MeltQuoteId(database::types::Uuidv7::new(connection.now()));
             let digest = quote_id.digest();
             let stored = database::queries::melt_quotes::create(
@@ -502,10 +490,7 @@ pub async fn melt(
                     .map_err(MeltError::Database)?;
                 return Ok(conflict);
             },
-            Some(
-                database::queries::melt_quotes::CHANGE_OUTPUTS_BLINDED_MESSAGE_CONSTRAINT
-                | database::queries::blind_signatures::BLINDED_MESSAGES_PRIMARY_KEY_CONSTRAINT,
-            ) => {
+            Some(database::queries::blind_signatures::BLINDED_MESSAGES_PRIMARY_KEY_CONSTRAINT) => {
                 let existing_signatures = database
                     .read(async move |connection| {
                         database::queries::blind_signatures::find_by_blinded_messages(
@@ -689,24 +674,19 @@ async fn melt_in_transaction(
         }));
     }
 
-    if !blinded_messages.is_empty() {
-        let existing_signatures = database::queries::blind_signatures::find_by_blinded_messages(
-            connection,
-            blinded_messages,
-        )
-        .await?;
-        if !existing_signatures.is_empty() {
-            return Ok(std::ops::ControlFlow::Continue(MeltOutcome::OutputsAlreadySigned));
-        }
-        let existing_change =
-            database::queries::melt_quotes::find_change_outputs_by_blinded_messages(
-                connection,
-                blinded_messages,
-            )
+    let existing_signatures =
+        database::queries::blind_signatures::find_by_blinded_messages(connection, blinded_messages)
             .await?;
-        if !existing_change.is_empty() {
-            return Ok(std::ops::ControlFlow::Continue(MeltOutcome::OutputsPending));
-        }
+    if !existing_signatures.is_empty() {
+        return Ok(std::ops::ControlFlow::Continue(MeltOutcome::OutputsAlreadySigned));
+    }
+    let existing_change = database::queries::melt_quotes::find_change_outputs_by_blinded_messages(
+        connection,
+        blinded_messages,
+    )
+    .await?;
+    if !existing_change.is_empty() {
+        return Ok(std::ops::ControlFlow::Continue(MeltOutcome::OutputsPending));
     }
 
     let next_state_version = quote
@@ -930,9 +910,7 @@ async fn settle_in_transaction(
             .get(&*proof.keyset_row_id())
             .unwrap_or_else(|| unreachable!("FK enforces proof keyset exists"));
         input_fees.push(keyset.input_fee_parts_per_thousand().get());
-        if proof.seen_at() > latest_seen_at {
-            latest_seen_at = proof.seen_at();
-        }
+        latest_seen_at = latest_seen_at.max(proof.seen_at());
     }
     let input_fee = cashu::input_fee(&input_fees)
         .unwrap_or_else(|_| unreachable!("stored input fee sum fits in u64"));
@@ -946,40 +924,36 @@ async fn settle_in_transaction(
             .await?;
 
     let mut change_signatures = Vec::new();
-    if change_satoshis > 0 && !blank_outputs.is_empty() {
-        let parts = decompose_change(change_satoshis);
-        let skip = parts.len().saturating_sub(blank_outputs.len());
-        for (output, amount) in blank_outputs.iter().zip(parts.into_iter().skip(skip)) {
-            let keyset_row = by_row_id
-                .get(&*output.keyset_row_id())
-                .unwrap_or_else(|| unreachable!("FK enforces blank output keyset exists"));
-            let derived = match mint_keys.keyset_for(keyset_row) {
-                Ok(derived) => derived,
-                Err(error) => {
-                    return Ok(std::ops::ControlFlow::Break(SettleInternalError::Derivation(
-                        error,
-                    )));
-                },
-            };
-            let denomination = database::queries::Denomination::new(amount)
-                .unwrap_or_else(|_| unreachable!("decompose_change yields denominations"));
-            let secret_key = derived.secret_key(denomination);
-            let blinded_message = output.blinded_message();
-            let signed = match cashu::sign_with_dleq(secret_key, &blinded_message) {
-                Ok(signed) => signed,
-                Err(error) => {
-                    return Ok(std::ops::ControlFlow::Break(SettleInternalError::Dleq(error)));
-                },
-            };
-            change_signatures.push(
-                database::queries::blind_signatures::NewBlindSignature::for_melt_change(
-                    keyset_row,
-                    blinded_message,
-                    denomination,
-                    signed,
-                ),
-            );
-        }
+    let parts = decompose_change(change_satoshis);
+    let skip = parts.len().saturating_sub(blank_outputs.len());
+    for (output, amount) in blank_outputs.iter().zip(parts.into_iter().skip(skip)) {
+        let keyset_row = by_row_id
+            .get(&*output.keyset_row_id())
+            .unwrap_or_else(|| unreachable!("FK enforces blank output keyset exists"));
+        let derived = match mint_keys.keyset_for(keyset_row) {
+            Ok(derived) => derived,
+            Err(error) => {
+                return Ok(std::ops::ControlFlow::Break(SettleInternalError::Derivation(error)));
+            },
+        };
+        let denomination = database::queries::Denomination::new(amount)
+            .unwrap_or_else(|_| unreachable!("decompose_change yields denominations"));
+        let secret_key = derived.secret_key(denomination);
+        let blinded_message = output.blinded_message();
+        let signed = match cashu::sign_with_dleq(secret_key, &blinded_message) {
+            Ok(signed) => signed,
+            Err(error) => {
+                return Ok(std::ops::ControlFlow::Break(SettleInternalError::Dleq(error)));
+            },
+        };
+        change_signatures.push(
+            database::queries::blind_signatures::NewBlindSignature::for_melt_change(
+                keyset_row,
+                blinded_message,
+                denomination,
+                signed,
+            ),
+        );
     }
 
     let change_count = change_signatures.len();
@@ -1010,7 +984,7 @@ async fn settle_in_transaction(
     }
 
     let now = connection.now().get();
-    let spent_at = if now >= latest_seen_at { now } else { latest_seen_at };
+    let spent_at = now.max(latest_seen_at);
     database::queries::proofs::mark_spent_by_melt_quote(
         connection,
         quote.id(),
@@ -1019,13 +993,17 @@ async fn settle_in_transaction(
     )
     .await?;
 
-    if fee_paid_satoshis > quote.fee_reserve() {
-        tracing::error!(
-            melt_quote_id = *quote.id(),
-            fee_paid_satoshis,
-            fee_reserve = quote.fee_reserve(),
-            "lightning node reported fee_paid above fee_reserve"
-        );
+    match fee_paid_satoshis.saturating_sub(quote.fee_reserve()) {
+        0 => {},
+        excess => {
+            tracing::error!(
+                melt_quote_id = *quote.id(),
+                fee_paid_satoshis,
+                fee_reserve = quote.fee_reserve(),
+                excess,
+                "lightning node reported fee_paid above fee_reserve"
+            );
+        },
     }
     let recorded_fee_non_negative = i64::try_from(fee_paid_satoshis)
         .ok()
@@ -1206,16 +1184,12 @@ fn decompose_change(amount: u64) -> Vec<u64> {
         parts.push(max_denomination);
         remaining -= max_denomination;
     }
-    if remaining > 0 {
-        let mut tail: Vec<u64> = cashu::decompose_power_of_two(remaining)
-            .into_iter()
-            .map(std::num::NonZeroU64::get)
-            .collect();
-        tail.extend(parts);
-        tail
-    } else {
-        parts
-    }
+    let mut tail: Vec<u64> = cashu::decompose_power_of_two(remaining)
+        .into_iter()
+        .map(std::num::NonZeroU64::get)
+        .collect();
+    tail.extend(parts);
+    tail
 }
 
 #[cfg(test)]
@@ -1371,7 +1345,7 @@ mod tests {
         let valid = signed_invoice(Some(10_000), preimage, future_seconds, 3600);
         let crate::melt::QuoteOutcome::Quoted { quote_id, quote } = database::within(
             database::Budget::of(1),
-            crate::melt::quote(&pool, database::queries::keysets::MintUnit::Sat, valid),
+            crate::melt::quote(&pool, database::queries::keysets::MintUnit::Sat, valid.clone()),
         )
         .await
         .unwrap() else {
@@ -1379,6 +1353,19 @@ mod tests {
         };
         assert_eq!(quote.amount(), 10);
         assert_eq!(quote.fee_reserve(), 2);
+        assert_eq!(quote.expires_at(), quote.created_at() + crate::melt::QUOTE_LIFE);
+        assert_eq!(crate::melt::fee_reserve(1), 2);
+        assert_eq!(crate::melt::fee_reserve(200), 2);
+        assert_eq!(crate::melt::fee_reserve(201), 3);
+        assert_eq!(format!("{quote_id:?}"), "MeltQuoteId(..)");
+        assert_eq!(quote_id.to_string().parse::<crate::melt::MeltQuoteId>(), Ok(quote_id));
+        assert_eq!(
+            crate::melt::InvalidMeltQuoteId.to_string(),
+            "is not a UUIDv7 melt quote identifier"
+        );
+        assert!(!<crate::melt::MeltQuoteWatch as crate::watch::Watch>::is_last(
+            &crate::melt::MeltQuoteSnapshot { quote: (*quote).clone(), change: Vec::new() }
+        ));
 
         let proof_16 = make_proof(&mint_keys, &keyset, 16, "main-16");
         let (blank_a, secret_a, blinding_a) =
@@ -1403,9 +1390,39 @@ mod tests {
             panic!("expected Sent, got {sent:?}");
         };
         assert_eq!(pending_quote.state_version(), 1);
+        assert!(!<crate::melt::MeltQuoteWatch as crate::watch::Watch>::is_last(
+            &crate::melt::MeltQuoteSnapshot { quote: (*pending_quote).clone(), change: Vec::new() }
+        ));
+        assert!(matches!(
+            database::within(
+                database::Budget::of(1),
+                crate::melt::pending_payment(&pool, quote_id.digest(), 1),
+            )
+            .await
+            .unwrap(),
+            crate::melt::PendingPaymentOutcome::Pending(_)
+        ));
+        assert_eq!(
+            database::within(
+                database::Budget::of(1),
+                crate::melt::pending_payment(&pool, quote_id.digest(), 0),
+            )
+            .await
+            .unwrap(),
+            crate::melt::PendingPaymentOutcome::NotPending
+        );
+        assert_eq!(
+            database::within(
+                database::Budget::of(1),
+                crate::melt::quote(&pool, database::queries::keysets::MintUnit::Sat, valid.clone()),
+            )
+            .await
+            .unwrap(),
+            crate::melt::QuoteOutcome::AlreadyPending
+        );
 
         let swap_collision = database::within(
-            database::Budget::of(3),
+            database::Budget::of(1),
             crate::swap::swap(
                 &pool,
                 &mint_keys,
@@ -1494,6 +1511,39 @@ mod tests {
         else {
             panic!("expected Found");
         };
+        assert!(<crate::melt::MeltQuoteWatch as crate::watch::Watch>::is_last(&snapshot));
+        let watched = pool
+            .read(async move |connection| {
+                <crate::melt::MeltQuoteWatch as crate::watch::Watch>::read(
+                    connection,
+                    &[quote_id.digest()],
+                )
+                .await
+            })
+            .await
+            .unwrap();
+        assert_eq!(watched.len(), 1);
+        assert_eq!(watched[0].1.value.change.len(), 2);
+        let remaining_blank_c = pool
+            .read(async move |connection| {
+                database::queries::melt_quotes::find_change_outputs_by_blinded_messages(
+                    connection,
+                    &[blank_c.blinded_message],
+                )
+                .await
+            })
+            .await
+            .unwrap();
+        assert_eq!(remaining_blank_c, Vec::new());
+        assert_eq!(
+            database::within(
+                database::Budget::of(1),
+                crate::melt::quote(&pool, database::queries::keysets::MintUnit::Sat, valid),
+            )
+            .await
+            .unwrap(),
+            crate::melt::QuoteOutcome::AlreadyPaid
+        );
         assert_eq!(snapshot.change.len(), 2);
         assert_eq!(snapshot.change[0].amount.get() + snapshot.change[1].amount.get(), 6);
         let derived = mint_keys.active_keyset_for(&keyset).unwrap();
@@ -1585,6 +1635,415 @@ mod tests {
         let parts = crate::melt::decompose_change(max_denomination * 2 + 5);
         assert_eq!(parts, vec![1, 4, max_denomination, max_denomination]);
         assert!(parts.iter().all(|part| *part <= max_denomination));
+        assert_eq!(crate::melt::decompose_change(max_denomination), vec![max_denomination]);
+        assert_eq!(crate::melt::decompose_change(0), Vec::<u64>::new());
+    }
+
+    #[tokio::test]
+    async fn melt_bounds_balance_cold_cache_short_expiry_and_stale_age() {
+        let test_database = database::testing::test_database().await;
+        let now = std::sync::Arc::new(std::sync::atomic::AtomicI64::new(1_900_000_000));
+        let clock = {
+            let now = std::sync::Arc::clone(&now);
+            std::sync::Arc::new(move || {
+                time::OffsetDateTime::from_unix_timestamp(
+                    now.load(std::sync::atomic::Ordering::SeqCst),
+                )
+                .unwrap()
+            })
+        };
+        let wait = database::WaitTimeout::new(WAIT_MAX).unwrap();
+        let pool = database::testing::pool_with_clock(
+            test_database.url(),
+            std::num::NonZeroU16::new(2).unwrap(),
+            wait,
+            clock,
+        )
+        .unwrap();
+        let mint_keys =
+            std::sync::Arc::new(crate::keysets::MintKeys::new(cashu::testing::seed()).unwrap());
+        let crate::keysets::BootOutcome::CreatedInitial(keyset) =
+            database::within(database::Budget::of(1), crate::keysets::boot(&pool, &mint_keys))
+                .await
+                .unwrap()
+        else {
+            panic!("expected CreatedInitial");
+        };
+
+        let preimage = database::queries::melt_quotes::PaymentPreimage::new([0x41; 32]);
+        let short_invoice = signed_invoice(Some(10_000), preimage, 1_900_000_000, 120);
+        let crate::melt::QuoteOutcome::Quoted { quote_id, quote } = database::within(
+            database::Budget::of(1),
+            crate::melt::quote(&pool, database::queries::keysets::MintUnit::Sat, short_invoice),
+        )
+        .await
+        .unwrap() else {
+            panic!("expected Quoted");
+        };
+        assert_eq!(quote.expires_at(), quote.created_at() + time::Duration::seconds(120));
+
+        let proof_8 = make_proof(&mint_keys, &keyset, 8, "bounds-8");
+        let proof_4 = make_proof(&mint_keys, &keyset, 4, "bounds-4");
+        let (blank, _, _) = make_blank_output(keyset.keyset_id().get(), "bounds-blank");
+
+        assert_eq!(
+            crate::melt::melt(&pool, &mint_keys, quote_id, vec![proof_8.clone(); 102], Vec::new())
+                .await
+                .unwrap(),
+            crate::melt::MeltOutcome::MaxInputsExceeded
+        );
+        assert_eq!(
+            crate::melt::melt(&pool, &mint_keys, quote_id, vec![proof_8.clone(); 100], Vec::new())
+                .await
+                .unwrap(),
+            crate::melt::MeltOutcome::DuplicateInputs
+        );
+        assert_eq!(
+            crate::melt::melt(
+                &pool,
+                &mint_keys,
+                quote_id,
+                vec![proof_8.clone()],
+                vec![blank; 102],
+            )
+            .await
+            .unwrap(),
+            crate::melt::MeltOutcome::MaxOutputsExceeded
+        );
+        assert_eq!(
+            crate::melt::melt(
+                &pool,
+                &mint_keys,
+                quote_id,
+                vec![proof_8.clone()],
+                vec![blank; 100],
+            )
+            .await
+            .unwrap(),
+            crate::melt::MeltOutcome::DuplicateOutputs
+        );
+
+        let cold_keys =
+            std::sync::Arc::new(crate::keysets::MintKeys::new(cashu::testing::seed()).unwrap());
+        let mut forged = proof_8.clone();
+        forged.signature = cashu::hash_to_curve(b"forged-cold-signature").unwrap();
+        assert_eq!(
+            crate::melt::melt(&pool, &cold_keys, quote_id, vec![forged], Vec::new()).await.unwrap(),
+            crate::melt::MeltOutcome::ProofVerificationFailed
+        );
+
+        assert_eq!(
+            crate::melt::melt(&pool, &mint_keys, quote_id, vec![proof_8.clone()], Vec::new())
+                .await
+                .unwrap(),
+            crate::melt::MeltOutcome::Unbalanced
+        );
+
+        let sent =
+            crate::melt::melt(&pool, &mint_keys, quote_id, vec![proof_8, proof_4], vec![blank])
+                .await
+                .unwrap();
+        assert!(matches!(sent, crate::melt::MeltOutcome::Sent { .. }));
+
+        let limit = std::num::NonZeroU16::new(10).unwrap();
+        now.store(1_900_000_010, std::sync::atomic::Ordering::SeqCst);
+        let too_young =
+            crate::melt::stale_pending_melts(&pool, std::time::Duration::from_secs(15), limit)
+                .await
+                .unwrap();
+        assert_eq!(too_young, Vec::new());
+
+        now.store(1_900_000_020, std::sync::atomic::Ordering::SeqCst);
+        let stale =
+            crate::melt::stale_pending_melts(&pool, std::time::Duration::from_secs(15), limit)
+                .await
+                .unwrap();
+        assert_eq!(stale.len(), 1);
+        assert_eq!(stale[0].quote_digest, quote_id.digest());
+
+        let settled =
+            crate::melt::settled(&pool, &mint_keys, quote_id.digest(), preimage, 2).await.unwrap();
+        assert!(matches!(settled, crate::melt::SettleOutcome::Settled { change_count: 0, .. }));
+        let unused = pool
+            .read(async move |connection| {
+                database::queries::melt_quotes::find_change_outputs_by_blinded_messages(
+                    connection,
+                    &[blank.blinded_message],
+                )
+                .await
+            })
+            .await
+            .unwrap();
+        assert_eq!(unused, Vec::new());
+    }
+
+    async fn wait_for_peer_lock(client: &tokio_postgres::Client) {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let waiting: i64 = client
+                .query_one(
+                    "SELECT count(*) FROM pg_stat_activity
+                     WHERE datname = current_database()
+                       AND pid <> pg_backend_pid()
+                       AND wait_event_type = 'Lock'",
+                    &[],
+                )
+                .await
+                .unwrap()
+                .get(0);
+            if waiting > 0 {
+                return;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "peer never blocked on lock");
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn melt_unique_violation_races_classify_proofs_payment_hash_and_outputs() {
+        let (test_database, pool, mint_keys, keyset) = setup(4).await;
+        let (client, connection) =
+            tokio_postgres::connect(test_database.url(), tokio_postgres::NoTls).await.unwrap();
+        let connection_task = tokio::spawn(async move {
+            connection.await.unwrap();
+        });
+        let future_seconds: u64 = 2_000_000_000;
+
+        for (index, spent, expected) in [
+            (0_u8, true, crate::melt::MeltOutcome::AlreadySpent),
+            (1_u8, false, crate::melt::MeltOutcome::ProofsPending),
+        ] {
+            let preimage = database::queries::melt_quotes::PaymentPreimage::new([0x50 + index; 32]);
+            let invoice = signed_invoice(Some(10_000), preimage, future_seconds, 3600);
+            let crate::melt::QuoteOutcome::Quoted { quote_id, .. } =
+                crate::melt::quote(&pool, database::queries::keysets::MintUnit::Sat, invoice)
+                    .await
+                    .unwrap()
+            else {
+                panic!("expected Quoted");
+            };
+            let proof = make_proof(&mint_keys, &keyset, 16, &format!("race-proof-{index}"));
+            let secret_text = proof.secret.as_str().to_owned();
+            let hashed_secret =
+                database::queries::proofs::HashedProofSecret::new(proof.secret.clone())
+                    .unwrap()
+                    .hashed_secret();
+
+            client.batch_execute("BEGIN ISOLATION LEVEL READ COMMITTED").await.unwrap();
+            if spent {
+                client
+                    .execute(
+                        "INSERT INTO proofs (
+                           hashed_secret, keyset_id, amount, secret, signature, seen_at, spent_at
+                         ) VALUES ($1::bytea, $2, 16, $3::text, $4::bytea, now(), now())",
+                        &[
+                            &hashed_secret.to_compressed_bytes().as_slice(),
+                            &*keyset.id(),
+                            &secret_text,
+                            &proof.signature.to_compressed_bytes().as_slice(),
+                        ],
+                    )
+                    .await
+                    .unwrap();
+            } else {
+                let holder_quote_id: i64 = client
+                    .query_one(
+                        "INSERT INTO melt_quotes (
+                           quote_sha256, unit, amount, fee_reserve, request, payment_hash,
+                           created_at, expires_at, state_version
+                         ) VALUES ($1::bytea, 'sat', 10, 2, 'lnbc100n1p0held', $2::bytea,
+                           now(), now() + INTERVAL '10 minutes', 0)
+                         RETURNING id",
+                        &[&[0x60 + index; 32].as_slice(), &[0x70 + index; 32].as_slice()],
+                    )
+                    .await
+                    .unwrap()
+                    .get(0);
+                client
+                    .execute(
+                        "INSERT INTO proofs (
+                           hashed_secret, keyset_id, amount, secret, signature, seen_at,
+                           spent_at, melt_quote_id
+                         ) VALUES ($1::bytea, $2, 16, $3::text, $4::bytea, now(), NULL, $5)",
+                        &[
+                            &hashed_secret.to_compressed_bytes().as_slice(),
+                            &*keyset.id(),
+                            &secret_text,
+                            &proof.signature.to_compressed_bytes().as_slice(),
+                            &holder_quote_id,
+                        ],
+                    )
+                    .await
+                    .unwrap();
+            }
+            let task = tokio::spawn({
+                let pool = pool.clone();
+                let mint_keys = std::sync::Arc::clone(&mint_keys);
+                async move {
+                    crate::melt::melt(&pool, &mint_keys, quote_id, vec![proof], Vec::new()).await
+                }
+            });
+            wait_for_peer_lock(&client).await;
+            client.batch_execute("COMMIT").await.unwrap();
+            assert_eq!(task.await.unwrap().unwrap(), expected);
+        }
+
+        for (index, paid, expected) in [
+            (0_u8, false, crate::melt::MeltOutcome::QuotePending),
+            (1_u8, true, crate::melt::MeltOutcome::AlreadyPaid),
+        ] {
+            let preimage = database::queries::melt_quotes::PaymentPreimage::new([0x80 + index; 32]);
+            let invoice = signed_invoice(Some(10_000), preimage, future_seconds, 3600);
+            let crate::melt::QuoteOutcome::Quoted { quote_id: first_id, quote: first_quote } =
+                crate::melt::quote(
+                    &pool,
+                    database::queries::keysets::MintUnit::Sat,
+                    invoice.clone(),
+                )
+                .await
+                .unwrap()
+            else {
+                panic!("expected first Quoted");
+            };
+            let crate::melt::QuoteOutcome::Quoted { quote_id: second_id, .. } =
+                crate::melt::quote(&pool, database::queries::keysets::MintUnit::Sat, invoice)
+                    .await
+                    .unwrap()
+            else {
+                panic!("expected second Quoted");
+            };
+            assert_ne!(first_id, second_id);
+            let proof = make_proof(&mint_keys, &keyset, 16, &format!("race-hash-{index}"));
+
+            client.batch_execute("BEGIN ISOLATION LEVEL READ COMMITTED").await.unwrap();
+            if paid {
+                client
+                    .execute(
+                        "UPDATE melt_quotes
+                            SET pending_at = now(),
+                                paid_at = now(),
+                                fee_paid = 0,
+                                preimage = $1::bytea,
+                                state_version = 2
+                          WHERE id = $2",
+                        &[&preimage.as_bytes().as_slice(), &*first_quote.id()],
+                    )
+                    .await
+                    .unwrap();
+            } else {
+                client
+                    .execute(
+                        "UPDATE melt_quotes
+                            SET pending_at = now(),
+                                pay_message_id = 1,
+                                state_version = 1
+                          WHERE id = $1",
+                        &[&*first_quote.id()],
+                    )
+                    .await
+                    .unwrap();
+            }
+            let task = tokio::spawn({
+                let pool = pool.clone();
+                let mint_keys = std::sync::Arc::clone(&mint_keys);
+                async move {
+                    crate::melt::melt(&pool, &mint_keys, second_id, vec![proof], Vec::new()).await
+                }
+            });
+            wait_for_peer_lock(&client).await;
+            client.batch_execute("COMMIT").await.unwrap();
+            assert_eq!(task.await.unwrap().unwrap(), expected);
+        }
+
+        for (index, signed_output, expected) in [
+            (0_u8, true, crate::melt::MeltOutcome::OutputsAlreadySigned),
+            (1_u8, false, crate::melt::MeltOutcome::OutputsPending),
+        ] {
+            let preimage = database::queries::melt_quotes::PaymentPreimage::new([0xa0 + index; 32]);
+            let invoice = signed_invoice(Some(10_000), preimage, future_seconds, 3600);
+            let crate::melt::QuoteOutcome::Quoted { quote_id, .. } =
+                crate::melt::quote(&pool, database::queries::keysets::MintUnit::Sat, invoice)
+                    .await
+                    .unwrap()
+            else {
+                panic!("expected Quoted");
+            };
+            let proof = make_proof(&mint_keys, &keyset, 16, &format!("race-out-proof-{index}"));
+            let (blank, _, _) =
+                make_blank_output(keyset.keyset_id().get(), &format!("race-out-blank-{index}"));
+
+            client.batch_execute("BEGIN ISOLATION LEVEL READ COMMITTED").await.unwrap();
+            client
+                .execute(
+                    "INSERT INTO blinded_messages (blinded_message) VALUES ($1::bytea)",
+                    &[&blank.blinded_message.to_compressed_bytes().as_slice()],
+                )
+                .await
+                .unwrap();
+            let task = tokio::spawn({
+                let pool = pool.clone();
+                let mint_keys = std::sync::Arc::clone(&mint_keys);
+                async move {
+                    crate::melt::melt(&pool, &mint_keys, quote_id, vec![proof], vec![blank]).await
+                }
+            });
+            wait_for_peer_lock(&client).await;
+            if signed_output {
+                let derived = mint_keys.active_keyset_for(&keyset).unwrap();
+                let denomination = database::queries::Denomination::new(4).unwrap();
+                let signed =
+                    cashu::sign_with_dleq(derived.secret_key(denomination), &blank.blinded_message)
+                        .unwrap();
+                client
+                    .execute(
+                        "INSERT INTO blind_signatures (
+                           blinded_message, keyset_id, amount, blinded_signature,
+                           dleq_challenge, dleq_response, created_at
+                         ) VALUES ($1::bytea, $2, 4, $3::bytea, $4::bytea, $5::bytea, now())",
+                        &[
+                            &blank.blinded_message.to_compressed_bytes().as_slice(),
+                            &*keyset.id(),
+                            &signed.blinded_signature.to_compressed_bytes().as_slice(),
+                            &signed.dleq.e.to_bytes().as_slice(),
+                            &signed.dleq.s.to_bytes().as_slice(),
+                        ],
+                    )
+                    .await
+                    .unwrap();
+            } else {
+                let holder_quote_id: i64 = client
+                    .query_one(
+                        "INSERT INTO melt_quotes (
+                           quote_sha256, unit, amount, fee_reserve, request, payment_hash,
+                           created_at, expires_at, state_version
+                         ) VALUES ($1::bytea, 'sat', 10, 2, 'lnbc100n1p0uheld', $2::bytea,
+                           now(), now() + INTERVAL '10 minutes', 0)
+                         RETURNING id",
+                        &[&[0xb0 + index; 32].as_slice(), &[0xc0 + index; 32].as_slice()],
+                    )
+                    .await
+                    .unwrap()
+                    .get(0);
+                client
+                    .execute(
+                        "INSERT INTO melt_change_outputs (
+                           melt_quote_id, slot, blinded_message, keyset_id
+                         ) VALUES ($1, 1, $2::bytea, $3)",
+                        &[
+                            &holder_quote_id,
+                            &blank.blinded_message.to_compressed_bytes().as_slice(),
+                            &*keyset.id(),
+                        ],
+                    )
+                    .await
+                    .unwrap();
+            }
+            client.batch_execute("COMMIT").await.unwrap();
+            assert_eq!(task.await.unwrap().unwrap(), expected);
+        }
+
+        drop(client);
+        connection_task.await.unwrap();
     }
 
     #[tokio::test]

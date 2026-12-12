@@ -211,3 +211,26 @@ pub static ADDRESSES: &[crate::outbox::Address] = &[
     features::mint::InvoiceRequested::ADDRESS,
     features::melt::PayRequested::ADDRESS,
 ];
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn handle_settle_outcome_returns_error_only_on_preimage_mismatch() {
+        let id =
+            crate::outbox::MessageId::new(database::types::PositiveBigint::try_from(1).unwrap());
+        assert!(
+            crate::messages::handle_settle_outcome(
+                id,
+                &features::melt::SettleOutcome::PreimageMismatch
+            )
+            .is_err()
+        );
+        assert!(
+            crate::messages::handle_settle_outcome(
+                id,
+                &features::melt::SettleOutcome::AlreadySettled
+            )
+            .is_ok()
+        );
+    }
+}
