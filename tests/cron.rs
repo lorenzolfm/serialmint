@@ -835,20 +835,64 @@ async fn a_claim_that_fails_is_tried_again_after_a_pause() {
         .await
         .unwrap();
 
-    #[expect(clippy::disallowed_methods, reason = "when the scheduler started, by the wall")]
-    let started = time::OffsetDateTime::now_utc();
+    let now = || {
+        #[expect(clippy::disallowed_methods, reason = "when the claim was blocked, by the wall")]
+        time::OffsetDateTime::now_utc()
+    };
+    let blocked = || async {
+        client
+            .query_one(
+                "SELECT EXISTS (
+                   SELECT 1
+                   FROM pg_locks AS held
+                   JOIN pg_locks AS waiting
+                     ON waiting.locktype = 'transactionid'
+                    AND waiting.transactionid = held.transactionid
+                    AND NOT waiting.granted
+                   WHERE held.pid = pg_backend_pid()
+                     AND held.locktype = 'transactionid'
+                     AND held.granted
+                 )",
+                &[],
+            )
+            .await
+            .unwrap()
+            .get::<_, bool>(0)
+    };
     let scheduler = Scheduler::on(&RETRIES, test_database.url());
-    tokio::time::sleep(std::time::Duration::from_millis(2_500)).await;
+    let mut blocked_at = tokio::time::timeout(WAIT_MAX, async {
+        loop {
+            let at = now();
+            if blocked().await {
+                return at;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    tokio::time::timeout(WAIT_MAX, async {
+        loop {
+            let at = now();
+            if !blocked().await {
+                return;
+            }
+            blocked_at = at;
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
     client.batch_execute("ROLLBACK").await.unwrap();
-    let runs = until(&client, "retries", |runs| runs.len() == 2 && runs[1].finished_at.is_some());
-    let runs = runs.await;
+    let runs = until_finished(&client, "retries", 2).await;
     scheduler.stop().await;
 
     assert_eq!(runs[0].outcome.as_deref(), Some("abandoned"), "{runs:?}");
     assert!(success(&runs[1]), "{runs:?}");
-    let started =
-        i64::try_from((started - time::OffsetDateTime::UNIX_EPOCH).whole_microseconds()).unwrap();
-    let after = runs[1].started_at - started;
+    let blocked_at =
+        i64::try_from((blocked_at - time::OffsetDateTime::UNIX_EPOCH).whole_microseconds())
+            .unwrap();
+    let after = runs[1].started_at - blocked_at;
     assert!(
         (microseconds(std::time::Duration::from_millis(4_900))..microseconds(WAIT_MAX))
             .contains(&after),
