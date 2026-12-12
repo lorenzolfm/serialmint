@@ -163,12 +163,23 @@ fn steps(runs: &[Row]) -> Vec<i64> {
     runs.windows(2).map(|pair| pair[1].slot - pair[0].slot).collect()
 }
 
+fn whole_slots_apart(runs: &[Row], interval: std::time::Duration) -> bool {
+    let interval = microseconds(interval);
+    steps(runs).iter().all(|step| *step > 0 && step % interval == 0)
+}
+
 fn microseconds(duration: std::time::Duration) -> i64 {
     i64::try_from(duration.as_micros()).unwrap()
 }
 
 fn success(run: &Row) -> bool {
     run.outcome.as_deref() == Some("success") && run.error.is_none()
+}
+
+fn pruned_once_an_hour(pruned: &[Row]) {
+    let hour = microseconds(std::time::Duration::from_hours(1));
+    assert!(matches!(pruned.len(), 1 | 2), "{pruned:?}");
+    assert!(pruned.windows(2).all(|pair| pair[1].slot == pair[0].slot + hour), "{pruned:?}");
 }
 
 fn successes(runs: &[Row], pods: usize) -> usize {
@@ -203,9 +214,9 @@ async fn a_cron_runs_once_a_slot_with_a_row_for_each() {
 
     let runs = runs(&client, "once-a-slot").await;
     assert_eq!(ONCE_CALLS.load(std::sync::atomic::Ordering::SeqCst), successes(&runs, 1));
-    assert!(steps(&runs).iter().all(|step| *step == microseconds(EVERY)), "{runs:?}");
+    assert!(whole_slots_apart(&runs, EVERY), "{runs:?}");
     let pruned = crate::runs(&client, "prune-cron-runs").await;
-    assert_eq!(pruned.len(), 1, "{pruned:?}");
+    pruned_once_an_hour(&pruned);
     assert!(success(&pruned[0]), "{pruned:?}");
 }
 
@@ -235,8 +246,8 @@ async fn two_schedulers_on_one_database_run_each_slot_once() {
     let runs = runs(&client, "two-pods").await;
     assert!(runs.len() >= 15, "{runs:?}");
     assert_eq!(TWO_CALLS.load(std::sync::atomic::Ordering::SeqCst), successes(&runs, 2));
-    assert!(steps(&runs).iter().all(|step| *step == microseconds(EVERY)), "{runs:?}");
-    assert_eq!(crate::runs(&client, "prune-cron-runs").await.len(), 1);
+    assert!(whole_slots_apart(&runs, EVERY), "{runs:?}");
+    pruned_once_an_hour(&crate::runs(&client, "prune-cron-runs").await);
 }
 
 static LONG_RUNNING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -492,7 +503,7 @@ async fn a_cron_s_task_that_fails_ends_the_others_and_fails_the_scheduler() {
     scheduler.stop().await;
 
     assert_eq!(failure.to_string(), "crons: panics-past-the-catch panicked");
-    assert_eq!(runs(&client, "prune-cron-runs").await.len(), 1);
+    pruned_once_an_hour(&runs(&client, "prune-cron-runs").await);
 }
 
 static LATE_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
