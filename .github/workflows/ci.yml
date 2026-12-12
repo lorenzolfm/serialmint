@@ -312,4 +312,5 @@ jobs:
           nix run --no-update-lock-file .#dev -- mutants \
             --in-diff "$RUNNER_TEMP/pull-request.diff" \
             --shard "${{ matrix.shard }}/4" \
-            --sharding round-robin
+            --sharding round-robin \
+            --jobs 2
