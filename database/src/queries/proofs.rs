@@ -352,6 +352,18 @@ pub async fn list_for_audit(
     Ok(page.map(AuditRow::into_audit))
 }
 
+pub async fn any_spent(
+    connection: &mut crate::ReadConnection<'_>,
+    hashed_secrets: &crate::queries::NonEmptyBatch<cashu::Point, BATCH_MAX_USIZE>,
+) -> Result<bool, crate::Error> {
+    let stored: Vec<crate::queries::cashu_types::StoredPoint> =
+        hashed_secrets.iter().copied().map(crate::queries::cashu_types::StoredPoint).collect();
+    let spent = crate::schema::proofs::table
+        .filter(crate::schema::proofs::hashed_secret.eq_any(stored))
+        .filter(crate::schema::proofs::spent_at.is_not_null());
+    diesel::select(diesel::dsl::exists(spent)).load_one(connection).await
+}
+
 pub async fn insert_spent(
     connection: &mut crate::WriteConnection<'_>,
     proofs: &crate::queries::NonEmptyBatch<NewSpentProof, BATCH_MAX_USIZE>,

@@ -9,12 +9,21 @@ const _: () = assert!(
     (1_u64 << (crate::keysets::DENOMINATION_COUNT - 1)) == database::queries::DENOMINATION_MAX
 );
 const _: () = assert!(100_u64.checked_mul(database::queries::DENOMINATION_MAX).is_some());
+const _: () = assert!(
+    crate::keysets::ARRAY_LENGTH_MAX_USIZE * 2
+        <= database::queries::keysets::KEYSET_COUNT_MAX_USIZE
+);
 
 pub type SwapBatch<T> =
     database::queries::NonEmptyBatch<T, { crate::keysets::ARRAY_LENGTH_MAX_USIZE }>;
 
 pub type QueryBatch<T> =
     database::queries::BoundedBatch<T, { crate::keysets::ARRAY_LENGTH_MAX_USIZE }>;
+
+type KeysetLookupBatch = database::queries::NonEmptyBatch<
+    database::queries::keysets::KeysetIdV2,
+    { database::queries::keysets::KEYSET_COUNT_MAX_USIZE },
+>;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ProofInput {
@@ -100,8 +109,8 @@ struct StagedOutput {
 struct StagedSwap {
     inputs: SwapBatch<StagedInput>,
     outputs: SwapBatch<StagedOutput>,
-    hashed_secrets: QueryBatch<cashu::Point>,
-    blinded_messages: QueryBatch<cashu::Point>,
+    hashed_secrets: SwapBatch<cashu::Point>,
+    distinct_keyset_ids: KeysetLookupBatch,
     input_sum: u64,
     output_sum: u64,
 }
@@ -111,35 +120,14 @@ enum StageOutcome {
     Refused(SwapOutcome),
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum PreflightConflict {
-    AlreadySpent,
-    Pending,
-    AlreadySigned,
-}
-
-impl PreflightConflict {
-    const fn outcome(self) -> SwapOutcome {
-        match self {
-            Self::AlreadySpent => SwapOutcome::AlreadySpent,
-            Self::Pending => SwapOutcome::Pending,
-            Self::AlreadySigned => SwapOutcome::AlreadySigned,
-        }
-    }
-}
-
-enum PreflightPlan {
-    Sign { output_keysets: SwapBatch<database::queries::keysets::ActiveKeyset>, fee: u64 },
-    Refuse(PreflightConflict),
-}
-
-struct PreflightSwap {
+struct ResolvedSwap {
     input_keysets: SwapBatch<database::queries::keysets::Keyset>,
-    plan: PreflightPlan,
+    output_keysets: SwapBatch<database::queries::keysets::ActiveKeyset>,
+    fee: u64,
 }
 
-enum PreflightOutcome {
-    Ready(PreflightSwap),
+enum ResolveOutcome {
+    Ready(ResolvedSwap),
     Refused(SwapOutcome),
 }
 
@@ -147,9 +135,8 @@ struct SignedSwap {
     new_proofs: SwapBatch<database::queries::proofs::NewSpentProof>,
     new_signatures: SwapBatch<database::queries::blind_signatures::NewBlindSignature>,
     issued: Vec<IssuedSignature>,
-    hashed_secrets: QueryBatch<cashu::Point>,
-    blinded_messages: QueryBatch<cashu::Point>,
-    output_keyset_ids: Vec<database::queries::keysets::KeysetIdV2>,
+    hashed_secrets: SwapBatch<cashu::Point>,
+    output_keyset_ids: KeysetLookupBatch,
 }
 
 enum VerifyAndSignOutcome {
@@ -159,7 +146,7 @@ enum VerifyAndSignOutcome {
 
 enum CommitOutcome {
     Committed,
-    Refused(SwapOutcome),
+    InactiveKeysets(KeysetLookupBatch),
 }
 
 fn stage_swap(
@@ -184,7 +171,6 @@ fn stage_swap(
     }
 
     let mut raw_outputs = Vec::with_capacity(outputs.len());
-    let mut blinded_messages = Vec::with_capacity(outputs.len());
     let mut seen_outputs = std::collections::HashSet::with_capacity(outputs.len());
     let mut output_sum: u64 = 0;
     for output in outputs.into_vec() {
@@ -194,15 +180,20 @@ fn stage_swap(
         if !seen_outputs.insert(output.blinded_message.to_compressed_bytes()) {
             return Ok(StageOutcome::Refused(SwapOutcome::DuplicateOutputs));
         }
-        blinded_messages.push(output.blinded_message);
         raw_outputs.push(output);
     }
+
+    let mut distinct_keyset_ids = Vec::new();
+    let mut seen_keyset_ids = std::collections::HashSet::new();
 
     let mut staged_inputs = Vec::with_capacity(hashed_inputs.len());
     for (amount, keyset_id, secret, signature, witness) in hashed_inputs {
         let Ok(keyset_id) = database::queries::keysets::KeysetIdV2::try_from(keyset_id) else {
             return Ok(StageOutcome::Refused(SwapOutcome::UnknownKeyset));
         };
+        if seen_keyset_ids.insert(keyset_id) {
+            distinct_keyset_ids.push(keyset_id);
+        }
         staged_inputs.push(StagedInput { amount, keyset_id, secret, signature, witness });
     }
 
@@ -212,6 +203,9 @@ fn stage_swap(
         else {
             return Ok(StageOutcome::Refused(SwapOutcome::UnknownKeyset));
         };
+        if seen_keyset_ids.insert(keyset_id) {
+            distinct_keyset_ids.push(keyset_id);
+        }
         staged_outputs.push(StagedOutput {
             amount: output.amount,
             keyset_id,
@@ -222,48 +216,61 @@ fn stage_swap(
     assert_eq!(staged_inputs.len(), seen_inputs.len());
     assert_eq!(staged_outputs.len(), seen_outputs.len());
     assert_eq!(hashed_secrets.len(), staged_inputs.len());
-    assert_eq!(blinded_messages.len(), staged_outputs.len());
+    assert_eq!(distinct_keyset_ids.len(), seen_keyset_ids.len());
 
     let inputs = SwapBatch::try_from_vec(staged_inputs)
         .unwrap_or_else(|_| unreachable!("staged_inputs came from SwapBatch"));
     let outputs = SwapBatch::try_from_vec(staged_outputs)
         .unwrap_or_else(|_| unreachable!("staged_outputs came from SwapBatch"));
-    let hashed_secrets = QueryBatch::try_from_vec(hashed_secrets)
-        .unwrap_or_else(|_| unreachable!("staged_inputs are bounded by ARRAY_LENGTH_MAX"));
-    let blinded_messages = QueryBatch::try_from_vec(blinded_messages)
-        .unwrap_or_else(|_| unreachable!("staged_outputs are bounded by ARRAY_LENGTH_MAX"));
+    let hashed_secrets = SwapBatch::try_from_vec(hashed_secrets)
+        .unwrap_or_else(|_| unreachable!("hashed_secrets came from SwapBatch"));
+    let distinct_keyset_ids =
+        KeysetLookupBatch::try_from_vec(distinct_keyset_ids).unwrap_or_else(|_| {
+            unreachable!("distinct_keyset_ids is non-empty and bounded by 2 * ARRAY_LENGTH_MAX")
+        });
 
     Ok(StageOutcome::Staged(StagedSwap {
         inputs,
         outputs,
         hashed_secrets,
-        blinded_messages,
+        distinct_keyset_ids,
         input_sum,
         output_sum,
     }))
 }
 
-async fn swap_preflight(
-    connection: &mut database::ReadConnection<'_>,
+async fn resolve_keysets(
+    database: &database::Pool,
+    mint_keys: &crate::keysets::MintKeys,
     staged: &StagedSwap,
-) -> Result<PreflightOutcome, database::Error> {
-    let keysets_list = database::queries::keysets::list(connection).await?;
-    let keysets: std::collections::HashMap<
-        database::queries::keysets::KeysetIdV2,
-        database::queries::keysets::Keyset,
-    > = keysets_list.into_iter().map(|keyset| (keyset.keyset_id(), keyset)).collect();
+) -> Result<ResolveOutcome, database::Error> {
+    let (mut keysets, missing) = mint_keys.cached_metadata(&staged.distinct_keyset_ids);
+    if !missing.is_empty() {
+        let missing = KeysetLookupBatch::try_from_vec(missing).unwrap_or_else(|_| {
+            unreachable!("missing is a non-empty subset of distinct_keyset_ids")
+        });
+        let loaded = database
+            .read(async move |connection| {
+                database::queries::keysets::find_by_keyset_ids(connection, &missing).await
+            })
+            .await?;
+        mint_keys.cache_metadata(&loaded);
+        for keyset in loaded {
+            assert!(keysets.insert(keyset.keyset_id(), keyset).is_none());
+        }
+    }
 
     let mut input_fees = Vec::with_capacity(staged.inputs.len());
     let mut input_keysets: Vec<database::queries::keysets::Keyset> =
         Vec::with_capacity(staged.inputs.len());
     for staged_input in staged.inputs.iter() {
         let Some(keyset) = keysets.get(&staged_input.keyset_id).copied() else {
-            return Ok(PreflightOutcome::Refused(SwapOutcome::UnknownKeyset));
+            return Ok(ResolveOutcome::Refused(SwapOutcome::UnknownKeyset));
         };
         if let Some(first) = input_keysets.first()
             && first.unit() != keyset.unit()
         {
-            return Ok(PreflightOutcome::Refused(SwapOutcome::MultipleUnits));
+            return Ok(ResolveOutcome::Refused(SwapOutcome::MultipleUnits));
         }
         input_fees.push(keyset.input_fee_parts_per_thousand().get());
         input_keysets.push(keyset);
@@ -273,15 +280,15 @@ async fn swap_preflight(
         Vec::with_capacity(staged.outputs.len());
     for staged_output in staged.outputs.iter() {
         let Some(keyset) = keysets.get(&staged_output.keyset_id).copied() else {
-            return Ok(PreflightOutcome::Refused(SwapOutcome::UnknownKeyset));
+            return Ok(ResolveOutcome::Refused(SwapOutcome::UnknownKeyset));
         };
         let database::queries::keysets::Keyset::Active(active) = keyset else {
-            return Ok(PreflightOutcome::Refused(SwapOutcome::InactiveKeyset));
+            return Ok(ResolveOutcome::Refused(SwapOutcome::InactiveKeyset));
         };
         if let Some(first) = output_keysets.first()
             && first.unit() != active.unit()
         {
-            return Ok(PreflightOutcome::Refused(SwapOutcome::MultipleUnits));
+            return Ok(ResolveOutcome::Refused(SwapOutcome::MultipleUnits));
         }
         output_keysets.push(active);
     }
@@ -296,53 +303,31 @@ async fn swap_preflight(
     let input_unit = input_keysets.first().unit();
     let output_unit = output_keysets.first().unit();
     if input_unit != output_unit {
-        return Ok(PreflightOutcome::Refused(SwapOutcome::UnitMismatch));
+        return Ok(ResolveOutcome::Refused(SwapOutcome::UnitMismatch));
     }
 
     let fee = cashu::input_fee(&input_fees)
         .unwrap_or_else(|_| unreachable!("inputs bounded by ARRAY_LENGTH_MAX <= INPUT_FEES_MAX"));
     if staged.input_sum.checked_sub(fee) != Some(staged.output_sum) {
-        return Ok(PreflightOutcome::Refused(SwapOutcome::Unbalanced));
+        return Ok(ResolveOutcome::Refused(SwapOutcome::Unbalanced));
     }
 
-    let existing_proofs =
-        database::queries::proofs::find_by_hashed_secrets(connection, &staged.hashed_secrets)
-            .await?;
-    let plan = if existing_proofs
-        .iter()
-        .any(|proof| matches!(proof.state(), database::queries::proofs::ProofState::Spent { .. }))
-    {
-        PreflightPlan::Refuse(PreflightConflict::AlreadySpent)
-    } else if !existing_proofs.is_empty() {
-        PreflightPlan::Refuse(PreflightConflict::Pending)
-    } else {
-        let existing_signatures = database::queries::blind_signatures::find_by_blinded_messages(
-            connection,
-            &staged.blinded_messages,
-        )
-        .await?;
-        if existing_signatures.is_empty() {
-            PreflightPlan::Sign { output_keysets, fee }
-        } else {
-            PreflightPlan::Refuse(PreflightConflict::AlreadySigned)
-        }
-    };
-
-    Ok(PreflightOutcome::Ready(PreflightSwap { input_keysets, plan }))
+    Ok(ResolveOutcome::Ready(ResolvedSwap { input_keysets, output_keysets, fee }))
 }
 
 fn verify_and_sign(
     mint_keys: &crate::keysets::MintKeys,
     staged: &StagedSwap,
-    preflight: &PreflightSwap,
+    resolved: &ResolvedSwap,
 ) -> Result<VerifyAndSignOutcome, SwapError> {
-    assert_eq!(preflight.input_keysets.len(), staged.inputs.len());
+    assert_eq!(resolved.input_keysets.len(), staged.inputs.len());
+    assert_eq!(resolved.output_keysets.len(), staged.outputs.len());
 
     let mut derived_cache: std::collections::HashMap<
         database::queries::keysets::KeysetIdV2,
         std::sync::Arc<crate::keysets::DerivedKeyset>,
     > = std::collections::HashMap::new();
-    for keyset in preflight.input_keysets.iter() {
+    for keyset in resolved.input_keysets.iter() {
         if let std::collections::hash_map::Entry::Vacant(vacant) =
             derived_cache.entry(keyset.keyset_id())
         {
@@ -351,7 +336,7 @@ fn verify_and_sign(
         }
     }
 
-    for (staged_input, keyset) in staged.inputs.iter().zip(preflight.input_keysets.iter()) {
+    for (staged_input, keyset) in staged.inputs.iter().zip(resolved.input_keysets.iter()) {
         let derived = &derived_cache[&keyset.keyset_id()];
         let secret_key = derived.secret_key(staged_input.amount);
         let hashed_secret = staged_input.secret.hashed_secret();
@@ -368,18 +353,10 @@ fn verify_and_sign(
         }
     }
 
-    let (output_keysets, fee) = match &preflight.plan {
-        PreflightPlan::Refuse(conflict) => {
-            return Ok(VerifyAndSignOutcome::Refused(conflict.outcome()));
-        },
-        PreflightPlan::Sign { output_keysets, fee } => (output_keysets, *fee),
-    };
-    assert_eq!(output_keysets.len(), staged.outputs.len());
-
     let new_proofs: Vec<database::queries::proofs::NewSpentProof> = staged
         .inputs
         .iter()
-        .zip(preflight.input_keysets.iter())
+        .zip(resolved.input_keysets.iter())
         .map(|(staged_input, keyset)| database::queries::proofs::NewSpentProof {
             secret: staged_input.secret.clone(),
             keyset_row_id: keyset.id(),
@@ -389,9 +366,9 @@ fn verify_and_sign(
         })
         .collect();
 
-    let mut output_keyset_ids = Vec::with_capacity(output_keysets.len());
+    let mut output_keyset_ids = Vec::with_capacity(resolved.output_keysets.len());
     let mut seen_output_keyset_ids = std::collections::HashSet::new();
-    for active in output_keysets.iter() {
+    for active in resolved.output_keysets.iter() {
         if seen_output_keyset_ids.insert(active.keyset_id()) {
             output_keyset_ids.push(active.keyset_id());
         }
@@ -405,7 +382,7 @@ fn verify_and_sign(
 
     let mut new_signatures = Vec::with_capacity(staged.outputs.len());
     let mut issued = Vec::with_capacity(staged.outputs.len());
-    for (staged_output, active) in staged.outputs.iter().zip(output_keysets.iter()) {
+    for (staged_output, active) in staged.outputs.iter().zip(resolved.output_keysets.iter()) {
         let derived = &derived_cache[&active.keyset_id()];
         let secret_key = derived.secret_key(staged_output.amount);
         let signed = cashu::sign_with_dleq(secret_key, &staged_output.blinded_message)
@@ -428,6 +405,8 @@ fn verify_and_sign(
         .unwrap_or_else(|_| unreachable!("new_proofs came from SwapBatch"));
     let mut new_signatures = SwapBatch::try_from_vec(new_signatures)
         .unwrap_or_else(|_| unreachable!("new_signatures came from SwapBatch"));
+    let output_keyset_ids = KeysetLookupBatch::try_from_vec(output_keyset_ids)
+        .unwrap_or_else(|_| unreachable!("output_keyset_ids came from SwapBatch"));
 
     new_proofs.sort_unstable_by_key(|proof| proof.secret.hashed_secret().to_compressed_bytes());
     new_signatures
@@ -454,14 +433,13 @@ fn verify_and_sign(
         .unwrap_or_else(|| unreachable!("ARRAY_LENGTH_MAX * DENOMINATION_MAX fits in u64"));
     assert_eq!(proofs_sum, staged.input_sum);
     assert_eq!(signatures_sum, staged.output_sum);
-    assert_eq!(proofs_sum.checked_sub(fee), Some(signatures_sum));
+    assert_eq!(proofs_sum.checked_sub(resolved.fee), Some(signatures_sum));
 
     Ok(VerifyAndSignOutcome::Signed(SignedSwap {
         new_proofs,
         new_signatures,
         issued,
         hashed_secrets: staged.hashed_secrets.clone(),
-        blinded_messages: staged.blinded_messages.clone(),
         output_keyset_ids,
     }))
 }
@@ -470,33 +448,22 @@ async fn swap_commit(
     connection: &mut database::WriteConnection<'_>,
     signed: &SignedSwap,
 ) -> Result<CommitOutcome, database::Error> {
-    let active_keysets = database::queries::keysets::list_active(connection).await?;
-    for required_id in &signed.output_keyset_ids {
-        if !active_keysets.iter().any(|active| active.keyset_id() == *required_id) {
-            return Ok(CommitOutcome::Refused(SwapOutcome::InactiveKeyset));
-        }
-    }
-
-    let existing_proofs =
-        database::queries::proofs::find_by_hashed_secrets(connection, &signed.hashed_secrets)
-            .await?;
-    if existing_proofs
-        .iter()
-        .any(|proof| matches!(proof.state(), database::queries::proofs::ProofState::Spent { .. }))
-    {
-        return Ok(CommitOutcome::Refused(SwapOutcome::AlreadySpent));
-    }
-    if !existing_proofs.is_empty() {
-        return Ok(CommitOutcome::Refused(SwapOutcome::Pending));
-    }
-
-    let existing_signatures = database::queries::blind_signatures::find_by_blinded_messages(
+    let active_ids = database::queries::keysets::find_active_ids_by_keyset_ids(
         connection,
-        &signed.blinded_messages,
+        &signed.output_keyset_ids,
     )
     .await?;
-    if !existing_signatures.is_empty() {
-        return Ok(CommitOutcome::Refused(SwapOutcome::AlreadySigned));
+    if active_ids.len() != signed.output_keyset_ids.len() {
+        let inactive: Vec<database::queries::keysets::KeysetIdV2> = signed
+            .output_keyset_ids
+            .iter()
+            .copied()
+            .filter(|required_id| !active_ids.contains(required_id))
+            .collect();
+        let inactive = KeysetLookupBatch::try_from_vec(inactive).unwrap_or_else(|_| {
+            unreachable!("active_ids is a strict subset of distinct output_keyset_ids")
+        });
+        return Ok(CommitOutcome::InactiveKeysets(inactive));
     }
 
     database::queries::proofs::insert_spent(connection, &signed.new_proofs).await?;
@@ -522,19 +489,16 @@ pub async fn swap(
         StageOutcome::Refused(outcome) => return Ok(outcome),
     };
 
-    let staged_for_preflight = std::sync::Arc::clone(&staged);
-    let preflight = database
-        .read(async move |connection| swap_preflight(connection, &staged_for_preflight).await)
-        .await
-        .map_err(SwapError::Database)?;
-    let preflight = match preflight {
-        PreflightOutcome::Ready(preflight) => preflight,
-        PreflightOutcome::Refused(outcome) => return Ok(outcome),
+    let resolved =
+        resolve_keysets(database, mint_keys, &staged).await.map_err(SwapError::Database)?;
+    let resolved = match resolved {
+        ResolveOutcome::Ready(resolved) => resolved,
+        ResolveOutcome::Refused(outcome) => return Ok(outcome),
     };
 
     let owned_mint_keys = std::sync::Arc::clone(mint_keys);
     let signed = crate::admins::off_the_workers(move || {
-        verify_and_sign(&owned_mint_keys, &staged, &preflight)
+        verify_and_sign(&owned_mint_keys, &staged, &resolved)
     })
     .await
     .map_err(|cancelled| SwapError::CryptoCancelled(cancelled.0))??;
@@ -553,7 +517,10 @@ pub async fn swap(
             assert_eq!(signed.issued.len(), outputs_count);
             Ok(SwapOutcome::Swapped(signed.issued.clone()))
         },
-        Ok(CommitOutcome::Refused(outcome)) => Ok(outcome),
+        Ok(CommitOutcome::InactiveKeysets(inactive)) => {
+            mint_keys.evict_active_metadata(&inactive);
+            Ok(SwapOutcome::InactiveKeyset)
+        },
         Err(error) => match error.unique_violation_constraint() {
             Some(database::queries::proofs::PRIMARY_KEY_CONSTRAINT) => {
                 swap_classify_proof_conflict(database, signed.hashed_secrets.clone()).await
@@ -568,23 +535,15 @@ pub async fn swap(
 
 async fn swap_classify_proof_conflict(
     database: &database::Pool,
-    hashed_secrets: QueryBatch<cashu::Point>,
+    hashed_secrets: SwapBatch<cashu::Point>,
 ) -> Result<SwapOutcome, SwapError> {
-    let requested_count = hashed_secrets.len();
-    let existing = database
+    let has_spent = database
         .read(async move |connection| {
-            database::queries::proofs::find_by_hashed_secrets(connection, &hashed_secrets).await
+            database::queries::proofs::any_spent(connection, &hashed_secrets).await
         })
         .await
         .map_err(SwapError::Database)?;
-    assert!(existing.len() <= requested_count);
-    if existing
-        .iter()
-        .any(|proof| matches!(proof.state(), database::queries::proofs::ProofState::Spent { .. }))
-    {
-        return Ok(SwapOutcome::AlreadySpent);
-    }
-    Ok(SwapOutcome::Pending)
+    if has_spent { Ok(SwapOutcome::AlreadySpent) } else { Ok(SwapOutcome::Pending) }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1346,16 +1305,48 @@ mod tests {
 
         let outcome = crate::swap::swap_classify_proof_conflict(
             &setup.database,
-            query_batch(vec![hashed_secret]),
+            swap_batch(vec![hashed_secret]),
         )
         .await
         .unwrap();
         assert_eq!(outcome, crate::swap::SwapOutcome::Pending);
     }
 
+    fn serialization_failures_count(
+        meters: &opentelemetry_sdk::metrics::SdkMeterProvider,
+        metrics: &opentelemetry_sdk::metrics::InMemoryMetricExporter,
+    ) -> u64 {
+        meters.force_flush().unwrap();
+        let exported = metrics.get_finished_metrics().unwrap();
+        let Some(last) = exported.last() else {
+            return 0;
+        };
+        last.scope_metrics()
+            .flat_map(opentelemetry_sdk::metrics::data::ScopeMetrics::metrics)
+            .filter(|metric| metric.name() == "db.transaction.serialization_failures")
+            .flat_map(|metric| {
+                let opentelemetry_sdk::metrics::data::AggregatedMetrics::U64(
+                    opentelemetry_sdk::metrics::data::MetricData::Sum(sum),
+                ) = metric.data()
+                else {
+                    panic!("db.transaction.serialization_failures is a u64 sum");
+                };
+                sum.data_points()
+                    .map(opentelemetry_sdk::metrics::data::SumDataPoint::value)
+                    .collect::<Vec<_>>()
+            })
+            .sum()
+    }
+
     #[tokio::test]
     async fn concurrent_double_spend_behind_barrier_succeeds_exactly_once() {
         const RACERS: usize = 8;
+        let exporter = opentelemetry_sdk::metrics::InMemoryMetricExporter::default();
+        let reader = opentelemetry_sdk::metrics::PeriodicReader::builder(exporter.clone()).build();
+        let meters =
+            opentelemetry_sdk::metrics::SdkMeterProvider::builder().with_reader(reader).build();
+        opentelemetry::global::set_meter_provider(meters.clone());
+
         let setup = crate::admin_sessions::tests::setup().await;
         let pool = multi_connection_pool(&setup);
         let keys = mint_keys();
@@ -1381,11 +1372,14 @@ mod tests {
             let barrier = std::sync::Arc::clone(&barrier);
             tasks.spawn(async move {
                 barrier.wait().await;
-                crate::swap::swap(
-                    &database,
-                    &keys,
-                    swap_batch(vec![proof]),
-                    swap_batch(vec![output]),
+                database::within(
+                    database::Budget::of(2),
+                    crate::swap::swap(
+                        &database,
+                        &keys,
+                        swap_batch(vec![proof]),
+                        swap_batch(vec![output]),
+                    ),
                 )
                 .await
             });
@@ -1401,6 +1395,11 @@ mod tests {
             }
         }
         assert_eq!((swapped, already_spent), (1, RACERS - 1));
+        assert_eq!(
+            serialization_failures_count(&meters, &exporter),
+            0,
+            "concurrent double-spend must resolve via proofs_pkey without SSI 40001 retries"
+        );
         let signature_count: i64 = setup
             .client
             .query_one("SELECT count(*) FROM blind_signatures", &[])
@@ -1413,6 +1412,12 @@ mod tests {
     #[tokio::test]
     async fn concurrent_duplicate_output_behind_barrier_succeeds_exactly_once() {
         const RACERS: usize = 4;
+        let exporter = opentelemetry_sdk::metrics::InMemoryMetricExporter::default();
+        let reader = opentelemetry_sdk::metrics::PeriodicReader::builder(exporter.clone()).build();
+        let meters =
+            opentelemetry_sdk::metrics::SdkMeterProvider::builder().with_reader(reader).build();
+        opentelemetry::global::set_meter_provider(meters.clone());
+
         let setup = crate::admin_sessions::tests::setup().await;
         let pool = multi_connection_pool(&setup);
         let keys = mint_keys();
@@ -1436,11 +1441,14 @@ mod tests {
             let barrier = std::sync::Arc::clone(&barrier);
             tasks.spawn(async move {
                 barrier.wait().await;
-                crate::swap::swap(
-                    &database,
-                    &keys,
-                    swap_batch(vec![proof]),
-                    swap_batch(vec![shared_output]),
+                database::within(
+                    database::Budget::of(1),
+                    crate::swap::swap(
+                        &database,
+                        &keys,
+                        swap_batch(vec![proof]),
+                        swap_batch(vec![shared_output]),
+                    ),
                 )
                 .await
             });
@@ -1456,6 +1464,11 @@ mod tests {
             }
         }
         assert_eq!((swapped, already_signed), (1, RACERS - 1));
+        assert_eq!(
+            serialization_failures_count(&meters, &exporter),
+            0,
+            "concurrent duplicate output must resolve via blind_signatures_pkey without 40001"
+        );
 
         let states = crate::swap::check_state(&setup.database, query_batch(raced_hashed_secrets))
             .await
@@ -1471,6 +1484,12 @@ mod tests {
 
     #[tokio::test]
     async fn reversed_order_overlapping_swaps_never_deadlock() {
+        let exporter = opentelemetry_sdk::metrics::InMemoryMetricExporter::default();
+        let reader = opentelemetry_sdk::metrics::PeriodicReader::builder(exporter.clone()).build();
+        let meters =
+            opentelemetry_sdk::metrics::SdkMeterProvider::builder().with_reader(reader).build();
+        opentelemetry::global::set_meter_provider(meters.clone());
+
         let setup = crate::admin_sessions::tests::setup().await;
         let pool = multi_connection_pool(&setup);
         let keys = mint_keys();
@@ -1495,7 +1514,12 @@ mod tests {
                 let outputs = swap_batch(vec![first_output]);
                 async move {
                     barrier.wait().await;
-                    crate::swap::swap(&database, &keys, inputs, outputs).await.unwrap()
+                    database::within(
+                        database::Budget::of(2),
+                        crate::swap::swap(&database, &keys, inputs, outputs),
+                    )
+                    .await
+                    .unwrap()
                 }
             },
             {
@@ -1506,7 +1530,12 @@ mod tests {
                 let outputs = swap_batch(vec![second_output]);
                 async move {
                     barrier.wait().await;
-                    crate::swap::swap(&database, &keys, inputs, outputs).await.unwrap()
+                    database::within(
+                        database::Budget::of(2),
+                        crate::swap::swap(&database, &keys, inputs, outputs),
+                    )
+                    .await
+                    .unwrap()
                 }
             },
         );
@@ -1520,11 +1549,22 @@ mod tests {
             .filter(|outcome| matches!(outcome, crate::swap::SwapOutcome::AlreadySpent))
             .count();
         assert_eq!((swapped, spent), (1, 1), "{outcomes:?}");
+        assert_eq!(
+            serialization_failures_count(&meters, &exporter),
+            0,
+            "overlapping swaps must resolve via proofs_pkey without SSI 40001 retries"
+        );
     }
 
     #[tokio::test]
     async fn parallel_independent_swaps_on_small_table_behind_barrier_all_succeed() {
         const WORKERS: usize = 8;
+        let exporter = opentelemetry_sdk::metrics::InMemoryMetricExporter::default();
+        let reader = opentelemetry_sdk::metrics::PeriodicReader::builder(exporter.clone()).build();
+        let meters =
+            opentelemetry_sdk::metrics::SdkMeterProvider::builder().with_reader(reader).build();
+        opentelemetry::global::set_meter_provider(meters.clone());
+
         let setup = crate::admin_sessions::tests::setup().await;
         let pool = multi_connection_pool(&setup);
         let keys = mint_keys();
@@ -1555,11 +1595,14 @@ mod tests {
             let barrier = std::sync::Arc::clone(&barrier);
             tasks.spawn(async move {
                 barrier.wait().await;
-                crate::swap::swap(
-                    &database,
-                    &keys,
-                    swap_batch(vec![proof]),
-                    swap_batch(vec![output]),
+                database::within(
+                    database::Budget::of(1),
+                    crate::swap::swap(
+                        &database,
+                        &keys,
+                        swap_batch(vec![proof]),
+                        swap_batch(vec![output]),
+                    ),
                 )
                 .await
             });
@@ -1576,6 +1619,11 @@ mod tests {
             }
         }
         assert_eq!(succeeded, WORKERS);
+        assert_eq!(
+            serialization_failures_count(&meters, &exporter),
+            0,
+            "disjoint concurrent swaps must not trigger SSI 40001 retries"
+        );
     }
 
     #[tokio::test]
@@ -1628,7 +1676,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unknown_keyset_and_spent_replay_never_derive_output_keys_to_sign() {
+    async fn rejected_pre_commit_swaps_never_derive_output_keys_to_sign() {
         let setup = crate::admin_sessions::tests::setup().await;
         let boot_keys = mint_keys();
         let crate::keysets::BootOutcome::CreatedInitial(initial) =
@@ -1637,9 +1685,11 @@ mod tests {
             panic!("expected CreatedInitial");
         };
 
-        let unknown_id = cashu::KeysetId::from_bytes(&[0x00; cashu::KEYSET_ID_V1_BYTES]).unwrap();
-        let mut fake_input = mint_proof_directly(&boot_keys, &initial, 8, "fake-unknown-in", 51);
-        fake_input.keyset_id = unknown_id;
+        let unknown_v1_id =
+            cashu::KeysetId::from_bytes(&[0x00; cashu::KEYSET_ID_V1_BYTES]).unwrap();
+        let mut fake_v1_input =
+            mint_proof_directly(&boot_keys, &initial, 8, "fake-unknown-v1-in", 51);
+        fake_v1_input.keyset_id = unknown_v1_id;
         let (active_out, _) = make_output(initial.keyset_id().get(), 8, "never-signed-out", 52);
 
         let cold_keys = mint_keys();
@@ -1649,7 +1699,7 @@ mod tests {
             crate::swap::swap(
                 &setup.database,
                 &cold_keys,
-                swap_batch(vec![fake_input]),
+                swap_batch(vec![fake_v1_input]),
                 swap_batch(vec![active_out]),
             ),
         )
@@ -1661,19 +1711,29 @@ mod tests {
             "rejected unknown-keyset swap must not derive or sign outputs"
         );
 
-        let spent_proof = mint_proof_directly(&boot_keys, &initial, 8, "spent-before-replay", 53);
-        let (first_out, _) = make_output(initial.keyset_id().get(), 8, "first-spend-out", 54);
-        assert!(matches!(
+        let mut unknown_v2_bytes = [0xee; cashu::KEYSET_ID_V2_BYTES];
+        unknown_v2_bytes[0] = 0x01;
+        let unknown_v2_id = cashu::KeysetId::from_bytes(&unknown_v2_bytes).unwrap();
+        let mut fake_v2_input =
+            mint_proof_directly(&boot_keys, &initial, 8, "fake-unknown-v2-in", 53);
+        fake_v2_input.keyset_id = unknown_v2_id;
+        let cold_keys_v2 = mint_keys();
+        let outcome = database::within(
+            database::Budget::of(1),
             crate::swap::swap(
                 &setup.database,
-                &boot_keys,
-                swap_batch(vec![spent_proof.clone()]),
-                swap_batch(vec![first_out]),
-            )
-            .await
-            .unwrap(),
-            crate::swap::SwapOutcome::Swapped(_)
-        ));
+                &cold_keys_v2,
+                swap_batch(vec![fake_v2_input]),
+                swap_batch(vec![active_out]),
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(outcome, crate::swap::SwapOutcome::UnknownKeyset);
+        assert!(
+            cold_keys_v2.cached_keyset(initial.keyset_id().get()).is_none(),
+            "rejected unknown v2 keyset swap must not derive or sign outputs"
+        );
 
         let first_admin = crate::admin_permissions::tests::first(&setup).await;
         let operator = crate::admin_permissions::tests::other(&setup, "op2@example.com").await;
@@ -1719,21 +1779,272 @@ mod tests {
             panic!("expected Rotated");
         };
 
-        let (replay_out, _) = make_output(next_active.keyset_id().get(), 8, "replay-out", 55);
-        let replay_keys = mint_keys();
-        assert!(replay_keys.cached_keyset(next_active.keyset_id().get()).is_none());
-        let replay_outcome = crate::swap::swap(
-            &setup.database,
-            &replay_keys,
-            swap_batch(vec![spent_proof]),
-            swap_batch(vec![replay_out]),
+        let mut forged_input = mint_proof_directly(&boot_keys, &initial, 8, "forged-pre-sign", 54);
+        let (next_out, _) = make_output(next_active.keyset_id().get(), 8, "forged-out", 55);
+        forged_input.signature = next_out.blinded_message;
+        let cold_forged_keys = mint_keys();
+        assert!(cold_forged_keys.cached_keyset(next_active.keyset_id().get()).is_none());
+        let forged_outcome = database::within(
+            database::Budget::of(1),
+            crate::swap::swap(
+                &setup.database,
+                &cold_forged_keys,
+                swap_batch(vec![forged_input]),
+                swap_batch(vec![next_out]),
+            ),
         )
         .await
         .unwrap();
-        assert_eq!(replay_outcome, crate::swap::SwapOutcome::AlreadySpent);
+        assert_eq!(forged_outcome, crate::swap::SwapOutcome::ProofVerificationFailed);
         assert!(
-            replay_keys.cached_keyset(next_active.keyset_id().get()).is_none(),
-            "replayed spent proof must not derive output keyset or sign outputs"
+            cold_forged_keys.cached_keyset(next_active.keyset_id().get()).is_none(),
+            "forged proof must not derive output keyset or sign outputs"
         );
+    }
+
+    #[tokio::test]
+    async fn warm_swap_budgets_and_cross_pod_keyset_rotation_cache_coherence() {
+        let setup = crate::admin_sessions::tests::setup().await;
+        let leader_keys = mint_keys();
+        let crate::keysets::BootOutcome::CreatedInitial(initial) =
+            crate::keysets::boot(&setup.database, &leader_keys).await.unwrap()
+        else {
+            panic!("expected CreatedInitial");
+        };
+        let follower_keys = mint_keys();
+        assert_eq!(
+            crate::keysets::boot(&setup.database, &follower_keys).await.unwrap(),
+            crate::keysets::BootOutcome::Verified { count: 1 }
+        );
+
+        let proof_one = mint_proof_directly(&leader_keys, &initial, 8, "budget-happy-1", 61);
+        let (out_one, _) = make_output(initial.keyset_id().get(), 8, "budget-happy-out-1", 62);
+        let happy = database::within(
+            database::Budget::of(1),
+            crate::swap::swap(
+                &setup.database,
+                &leader_keys,
+                swap_batch(vec![proof_one.clone()]),
+                swap_batch(vec![out_one]),
+            ),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(happy, crate::swap::SwapOutcome::Swapped(sigs) if sigs.len() == 1));
+
+        let proof_two = mint_proof_directly(&leader_keys, &initial, 8, "budget-dup-out-2", 63);
+        let already_signed = database::within(
+            database::Budget::of(1),
+            crate::swap::swap(
+                &setup.database,
+                &leader_keys,
+                swap_batch(vec![proof_two.clone()]),
+                swap_batch(vec![out_one]),
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(already_signed, crate::swap::SwapOutcome::AlreadySigned);
+
+        let (out_two, _) = make_output(initial.keyset_id().get(), 8, "budget-spent-out-2", 64);
+        let already_spent = database::within(
+            database::Budget::of(2),
+            crate::swap::swap(
+                &setup.database,
+                &leader_keys,
+                swap_batch(vec![proof_one.clone()]),
+                swap_batch(vec![out_two]),
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(already_spent, crate::swap::SwapOutcome::AlreadySpent);
+
+        let pending_proof = mint_proof_directly(&leader_keys, &initial, 8, "budget-pending-1", 65);
+        let pending_hashed = cashu::hash_to_curve(b"budget-pending-1").unwrap();
+        setup
+            .client
+            .execute(
+                "INSERT INTO proofs (
+                   hashed_secret, keyset_id, amount, secret, signature, seen_at, spent_at
+                 ) VALUES ($1::bytea, $2, 8, 'budget-pending-1', $3::bytea, now(), NULL)",
+                &[
+                    &pending_hashed.to_compressed_bytes().as_slice(),
+                    &*initial.id(),
+                    &pending_proof.signature.to_compressed_bytes().as_slice(),
+                ],
+            )
+            .await
+            .unwrap();
+        let pending_outcome = database::within(
+            database::Budget::of(2),
+            crate::swap::swap(
+                &setup.database,
+                &leader_keys,
+                swap_batch(vec![pending_proof]),
+                swap_batch(vec![out_two]),
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(pending_outcome, crate::swap::SwapOutcome::Pending);
+
+        let (unbalanced_out, _) =
+            make_output(initial.keyset_id().get(), 16, "budget-unbalanced", 66);
+        let unbalanced = database::within(
+            database::Budget::of(0),
+            crate::swap::swap(
+                &setup.database,
+                &leader_keys,
+                swap_batch(vec![proof_two.clone()]),
+                swap_batch(vec![unbalanced_out]),
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(unbalanced, crate::swap::SwapOutcome::Unbalanced);
+
+        let first_admin = crate::admin_permissions::tests::first(&setup).await;
+        let operator = crate::admin_permissions::tests::other(&setup, "op-cache@example.com").await;
+        let (cipher, indexes) = (seal::testing::cipher(), blind_index::testing::indexes());
+        let relying_party = crate::admin_step_up::tests::relying_party();
+        let step_up_keys = crate::admin_step_up::Keys {
+            hasher: &setup.hasher,
+            cipher: &cipher,
+            indexes: &indexes,
+            relying_party: &relying_party,
+        };
+        assert_eq!(
+            crate::admin_permissions::grant(
+                &setup.database,
+                &step_up_keys,
+                &first_admin.token,
+                password_proof(crate::admin_sessions::tests::NEW),
+                crate::admin_permissions::Grant {
+                    admin: operator.public_id,
+                    permission: crate::admin_permissions::Permission::ROTATE_KEYSET,
+                    expiry: database::queries::admin_user_permissions::Expiry::Never,
+                },
+            )
+            .await
+            .unwrap(),
+            crate::admin_permissions::GrantOutcome::Granted
+        );
+        let crate::keysets::RotateOutcome::Rotated(rotated) = crate::keysets::rotate(
+            &setup.database,
+            &step_up_keys,
+            &leader_keys,
+            &operator.token,
+            password_proof(crate::admin_sessions::tests::NEW),
+            crate::keysets::Rotate {
+                unit: database::queries::keysets::MintUnit::Sat,
+                input_fee_parts_per_thousand:
+                    database::queries::keysets::InputFeePartsPerThousand::ZERO,
+                expected_active_keyset_id: initial.keyset_id(),
+            },
+        )
+        .await
+        .unwrap() else {
+            panic!("expected Rotated");
+        };
+
+        let leader_inactive = database::within(
+            database::Budget::of(0),
+            crate::swap::swap(
+                &setup.database,
+                &leader_keys,
+                swap_batch(vec![proof_two.clone()]),
+                swap_batch(vec![out_two]),
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(leader_inactive, crate::swap::SwapOutcome::InactiveKeyset);
+
+        let follower_stale_commit = database::within(
+            database::Budget::of(1),
+            crate::swap::swap(
+                &setup.database,
+                &follower_keys,
+                swap_batch(vec![proof_two.clone()]),
+                swap_batch(vec![out_two]),
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(follower_stale_commit, crate::swap::SwapOutcome::InactiveKeyset);
+
+        let follower_refreshes_deactivated = database::within(
+            database::Budget::of(1),
+            crate::swap::swap(
+                &setup.database,
+                &follower_keys,
+                swap_batch(vec![proof_two.clone()]),
+                swap_batch(vec![out_two]),
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(follower_refreshes_deactivated, crate::swap::SwapOutcome::InactiveKeyset);
+
+        let follower_cached_deactivated = database::within(
+            database::Budget::of(0),
+            crate::swap::swap(
+                &setup.database,
+                &follower_keys,
+                swap_batch(vec![proof_two.clone()]),
+                swap_batch(vec![out_two]),
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(follower_cached_deactivated, crate::swap::SwapOutcome::InactiveKeyset);
+
+        let (out_rotated_one, _) =
+            make_output(rotated.keyset_id().get(), 8, "budget-rotated-out-1", 67);
+        let follower_cold_new_keyset = database::within(
+            database::Budget::of(2),
+            crate::swap::swap(
+                &setup.database,
+                &follower_keys,
+                swap_batch(vec![proof_two]),
+                swap_batch(vec![out_rotated_one]),
+            ),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(follower_cold_new_keyset, crate::swap::SwapOutcome::Swapped(_)));
+
+        let proof_three = mint_proof_directly(&leader_keys, &initial, 8, "budget-warm-rotated", 68);
+        let (out_rotated_two, _) =
+            make_output(rotated.keyset_id().get(), 8, "budget-rotated-out-2", 69);
+        let follower_warm_new_keyset = database::within(
+            database::Budget::of(1),
+            crate::swap::swap(
+                &setup.database,
+                &follower_keys,
+                swap_batch(vec![proof_three]),
+                swap_batch(vec![out_rotated_two]),
+            ),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(follower_warm_new_keyset, crate::swap::SwapOutcome::Swapped(_)));
+
+        let cold_keys = mint_keys();
+        let (out_rotated_three, _) =
+            make_output(rotated.keyset_id().get(), 8, "budget-cold-spent-out", 70);
+        let cold_spent = database::within(
+            database::Budget::of(3),
+            crate::swap::swap(
+                &setup.database,
+                &cold_keys,
+                swap_batch(vec![proof_one]),
+                swap_batch(vec![out_rotated_three]),
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(cold_spent, crate::swap::SwapOutcome::AlreadySpent);
     }
 }

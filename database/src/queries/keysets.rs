@@ -10,6 +10,8 @@ pub const INPUT_FEE_PARTS_PER_THOUSAND_MAX: u32 = 100_000;
 
 pub const KEYSET_COUNT_MAX: std::num::NonZeroU16 = std::num::NonZeroU16::new(1000).unwrap();
 
+pub const KEYSET_COUNT_MAX_USIZE: usize = 1000;
+
 const _: () = assert!(DERIVATION_INDEX_MAX <= i32::MAX.unsigned_abs());
 const _: () = assert!(INPUT_FEE_PARTS_PER_THOUSAND_MAX <= i32::MAX.unsigned_abs());
 
@@ -21,6 +23,11 @@ const _: () = assert!(
     (DERIVATION_INDEX_MAX as u64 + 1) * (MintUnit::ALL.len() as u64)
         <= KEYSET_COUNT_MAX.get() as u64
 );
+#[expect(
+    clippy::as_conversions,
+    reason = "KEYSET_COUNT_MAX is 1000, which fits in usize on every target; `From` isn't const"
+)]
+const _: () = assert!(KEYSET_COUNT_MAX.get() as usize == KEYSET_COUNT_MAX_USIZE);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NotV2KeysetId;
@@ -555,6 +562,18 @@ impl Keyset {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RotatedKeyset {
+    pub deactivated: DeactivatedKeyset,
+    pub active: ActiveKeyset,
+}
+
+#[derive(Clone, Copy, diesel::deserialize::Queryable, diesel::expression::Selectable)]
+#[diesel(table_name = crate::schema::keysets, check_for_backend(diesel::pg::Pg))]
+struct KeysetIdRow {
+    keyset_id: KeysetIdV2,
+}
+
 #[derive(Clone, Copy, diesel::deserialize::Queryable, diesel::expression::Selectable)]
 #[diesel(table_name = crate::schema::keysets, check_for_backend(diesel::pg::Pg))]
 struct ActiveRow {
@@ -694,6 +713,44 @@ pub async fn find_by_keyset_id(
     Ok(keyset)
 }
 
+pub async fn find_by_keyset_ids(
+    connection: &mut crate::ReadConnection<'_>,
+    keyset_ids: &crate::queries::NonEmptyBatch<KeysetIdV2, KEYSET_COUNT_MAX_USIZE>,
+) -> Result<Vec<Keyset>, crate::Error> {
+    let limit = u16::try_from(keyset_ids.len())
+        .unwrap_or_else(|_| unreachable!("KEYSET_COUNT_MAX_USIZE fits in u16"));
+    let rows: Vec<Row> = crate::schema::keysets::table
+        .filter(crate::schema::keysets::keyset_id.eq_any(keyset_ids.iter().copied()))
+        .select(Row::as_select())
+        .load_at_most(connection, limit)
+        .await?;
+    assert!(
+        rows.len() <= keyset_ids.len(),
+        "keysets_keyset_id_unique guarantees at most one row per queried keyset_id"
+    );
+    Ok(rows.into_iter().map(Row::into_keyset).collect())
+}
+
+pub async fn find_active_ids_by_keyset_ids(
+    connection: &mut crate::ReadConnection<'_>,
+    keyset_ids: &crate::queries::NonEmptyBatch<KeysetIdV2, KEYSET_COUNT_MAX_USIZE>,
+) -> Result<Vec<KeysetIdV2>, crate::Error> {
+    let limit = u16::try_from(keyset_ids.len())
+        .unwrap_or_else(|_| unreachable!("KEYSET_COUNT_MAX_USIZE fits in u16"));
+    let rows: Vec<KeysetIdRow> = crate::schema::keysets::table
+        .filter(crate::schema::keysets::keyset_id.eq_any(keyset_ids.iter().copied()))
+        .filter(crate::schema::keysets::active.is_not_null())
+        .select(KeysetIdRow::as_select())
+        .load_at_most(connection, limit)
+        .await?;
+    assert!(
+        rows.len() <= keyset_ids.len(),
+        "keysets_keyset_id_unique guarantees at most one active row per queried keyset_id"
+    );
+    assert!(rows.len() <= MintUnit::ALL.len(), "keysets_one_active_per_unit");
+    Ok(rows.into_iter().map(|row| row.keyset_id).collect())
+}
+
 pub async fn find_active(
     connection: &mut crate::ReadConnection<'_>,
     unit: MintUnit,
@@ -756,7 +813,7 @@ pub async fn rotate(
     new_keyset_id: KeysetIdV2,
     input_fee_parts_per_thousand: InputFeePartsPerThousand,
     recorded: &crate::queries::admin_user_auth_attempts::RecordedRotation,
-) -> Result<ActiveKeyset, crate::Error> {
+) -> Result<RotatedKeyset, crate::Error> {
     assert_eq!(current.derivation_index.next(), Some(next_index));
     let now = connection.now();
     assert_eq!(recorded.at(), now);
@@ -765,14 +822,21 @@ pub async fn rotate(
     let target = crate::schema::keysets::table
         .find(current.id)
         .filter(crate::schema::keysets::deactivated_at.is_null());
-    diesel::update(target)
+    let deactivated_row: Row = diesel::update(target)
         .set((
             crate::schema::keysets::deactivated_at.eq(Some(now)),
             crate::schema::keysets::deactivated_by_admin_user_id.eq(Some(admin_user_id)),
             crate::schema::keysets::deactivated_by_attempt_id.eq(Some(attempt_id)),
         ))
-        .execute_one(connection)
+        .returning(Row::as_select())
+        .get_one(connection)
         .await?;
+    let Keyset::Deactivated(deactivated) = deactivated_row.into_keyset() else {
+        unreachable!("rotate sets deactivated_at = Some(now)");
+    };
+    assert_eq!(deactivated.id, current.id);
+    assert_eq!(deactivated.cashu_id, current.cashu_id);
+    assert_eq!(deactivated.deactivated_at, now.get());
     let next_index_stored = next_index.as_derivation_index();
     let row: ActiveRow = diesel::insert_into(crate::schema::keysets::table)
         .values((
@@ -792,11 +856,11 @@ pub async fn rotate(
         .returning(ActiveRow::as_select())
         .get_one(connection)
         .await?;
-    let keyset = row.into_active();
-    assert_eq!(keyset.cashu_id, new_keyset_id);
-    assert_eq!(keyset.unit, current.unit);
-    assert_eq!(keyset.derivation_index, next_index_stored);
-    assert_eq!(keyset.input_fee_parts_per_thousand, input_fee_parts_per_thousand);
-    assert_eq!(keyset.created_at, now.get());
-    Ok(keyset)
+    let active = row.into_active();
+    assert_eq!(active.cashu_id, new_keyset_id);
+    assert_eq!(active.unit, current.unit);
+    assert_eq!(active.derivation_index, next_index_stored);
+    assert_eq!(active.input_fee_parts_per_thousand, input_fee_parts_per_thousand);
+    assert_eq!(active.created_at, now.get());
+    Ok(RotatedKeyset { deactivated, active })
 }

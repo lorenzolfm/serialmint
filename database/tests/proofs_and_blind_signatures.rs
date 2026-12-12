@@ -198,6 +198,44 @@ async fn proofs_and_blind_signatures_round_trip_and_reject_duplicate_primary_key
     let (client, connection) =
         tokio_postgres::connect(test_database.url(), tokio_postgres::NoTls).await.unwrap();
     tokio::spawn(connection);
+
+    let unspent_hashed = cashu::hash_to_curve(b"unspent-secret-alpha").unwrap();
+    let pending_hashed = cashu::hash_to_curve(b"pending-secret-alpha").unwrap();
+    client
+        .execute(
+            "INSERT INTO proofs (
+               hashed_secret, keyset_id, amount, secret, signature, seen_at, spent_at
+             ) VALUES ($1::bytea, $2, 8, 'pending-secret-alpha', $3::bytea, now(), NULL)",
+            &[
+                &pending_hashed.to_compressed_bytes().as_slice(),
+                &*keyset.id(),
+                &signature.to_compressed_bytes().as_slice(),
+            ],
+        )
+        .await
+        .unwrap();
+    let unspent_batch =
+        database::queries::NonEmptyBatch::try_from_vec(vec![unspent_hashed]).unwrap();
+    let pending_batch =
+        database::queries::NonEmptyBatch::try_from_vec(vec![pending_hashed]).unwrap();
+    let mixed_batch =
+        database::queries::NonEmptyBatch::try_from_vec(vec![pending_hashed, hashed_secret])
+            .unwrap();
+    let (unspent_any, pending_any, mixed_any) = database
+        .read(async |connection| {
+            let unspent_any =
+                database::queries::proofs::any_spent(connection, &unspent_batch).await?;
+            let pending_any =
+                database::queries::proofs::any_spent(connection, &pending_batch).await?;
+            let mixed_any = database::queries::proofs::any_spent(connection, &mixed_batch).await?;
+            Ok((unspent_any, pending_any, mixed_any))
+        })
+        .await
+        .unwrap();
+    assert!(!unspent_any);
+    assert!(!pending_any);
+    assert!(mixed_any);
+
     let mut off_curve = [0_u8; cashu::POINT_COMPRESSED_BYTES];
     off_curve[0] = 0x02;
     assert!(cashu::Point::from_compressed_bytes(&off_curve).is_err());
