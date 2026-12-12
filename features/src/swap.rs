@@ -1,3 +1,8 @@
+const PARALLEL_ITEMS_PER_WORKER: usize = 16;
+const PARALLEL_WORKERS_MAX: usize = 4;
+
+const _: () = assert!(PARALLEL_ITEMS_PER_WORKER > 0);
+const _: () = assert!(PARALLEL_WORKERS_MAX >= 1);
 const _: () = assert!(crate::keysets::ARRAY_LENGTH_MAX == 100);
 const _: () = assert!(crate::keysets::ARRAY_LENGTH_MAX_USIZE == 100);
 const _: () = assert!(database::queries::proofs::BATCH_MAX.get() == 100);
@@ -106,7 +111,7 @@ struct StagedOutput {
     blinded_message: cashu::Point,
 }
 
-struct StagedSwap {
+pub struct StagedSwap {
     inputs: SwapBatch<StagedInput>,
     outputs: SwapBatch<StagedOutput>,
     hashed_secrets: SwapBatch<cashu::Point>,
@@ -115,7 +120,8 @@ struct StagedSwap {
     output_sum: u64,
 }
 
-enum StageOutcome {
+#[must_use]
+pub enum StageOutcome {
     Staged(StagedSwap),
     Refused(SwapOutcome),
 }
@@ -131,12 +137,15 @@ enum ResolveOutcome {
     Refused(SwapOutcome),
 }
 
-struct SignedSwap {
+struct SwapCommit {
     new_proofs: SwapBatch<database::queries::proofs::NewSpentProof>,
     new_signatures: SwapBatch<database::queries::blind_signatures::NewBlindSignature>,
-    issued: Vec<IssuedSignature>,
-    hashed_secrets: SwapBatch<cashu::Point>,
     output_keyset: database::queries::keysets::ActiveKeyset,
+}
+
+struct SignedSwap {
+    commit: SwapCommit,
+    issued: Vec<IssuedSignature>,
 }
 
 enum VerifyAndSignOutcome {
@@ -149,14 +158,17 @@ enum CommitOutcome {
     InactiveKeyset,
 }
 
-fn stage_swap(
+pub fn stage(
     inputs: SwapBatch<ProofInput>,
     outputs: SwapBatch<BlindedMessageInput>,
 ) -> Result<StageOutcome, cashu::HashToCurveError> {
-    let mut hashed_inputs = Vec::with_capacity(inputs.len());
+    let mut staged_inputs = Vec::with_capacity(inputs.len());
     let mut hashed_secrets = Vec::with_capacity(inputs.len());
     let mut seen_inputs = std::collections::HashSet::with_capacity(inputs.len());
+    let mut distinct_keyset_ids = Vec::new();
+    let mut seen_keyset_ids = std::collections::HashSet::new();
     let mut input_sum: u64 = 0;
+    let mut unknown_keyset = false;
     for input in inputs.into_vec() {
         input_sum = input_sum
             .checked_add(input.amount.get())
@@ -166,11 +178,24 @@ fn stage_swap(
         if !seen_inputs.insert(hashed_secret.to_compressed_bytes()) {
             return Ok(StageOutcome::Refused(SwapOutcome::DuplicateInputs));
         }
-        hashed_secrets.push(hashed_secret);
-        hashed_inputs.push((input.amount, input.keyset_id, hashed, input.signature, input.witness));
+        if let Ok(keyset_id) = database::queries::keysets::KeysetIdV2::try_from(input.keyset_id) {
+            if seen_keyset_ids.insert(keyset_id) {
+                distinct_keyset_ids.push(keyset_id);
+            }
+            hashed_secrets.push(hashed_secret);
+            staged_inputs.push(StagedInput {
+                amount: input.amount,
+                keyset_id,
+                secret: hashed,
+                signature: input.signature,
+                witness: input.witness,
+            });
+        } else {
+            unknown_keyset = true;
+        }
     }
 
-    let mut raw_outputs = Vec::with_capacity(outputs.len());
+    let mut staged_outputs = Vec::with_capacity(outputs.len());
     let mut seen_outputs = std::collections::HashSet::with_capacity(outputs.len());
     let mut output_sum: u64 = 0;
     for output in outputs.into_vec() {
@@ -180,37 +205,22 @@ fn stage_swap(
         if !seen_outputs.insert(output.blinded_message.to_compressed_bytes()) {
             return Ok(StageOutcome::Refused(SwapOutcome::DuplicateOutputs));
         }
-        raw_outputs.push(output);
+        if let Ok(keyset_id) = database::queries::keysets::KeysetIdV2::try_from(output.keyset_id) {
+            if seen_keyset_ids.insert(keyset_id) {
+                distinct_keyset_ids.push(keyset_id);
+            }
+            staged_outputs.push(StagedOutput {
+                amount: output.amount,
+                keyset_id,
+                blinded_message: output.blinded_message,
+            });
+        } else {
+            unknown_keyset = true;
+        }
     }
 
-    let mut distinct_keyset_ids = Vec::new();
-    let mut seen_keyset_ids = std::collections::HashSet::new();
-
-    let mut staged_inputs = Vec::with_capacity(hashed_inputs.len());
-    for (amount, keyset_id, secret, signature, witness) in hashed_inputs {
-        let Ok(keyset_id) = database::queries::keysets::KeysetIdV2::try_from(keyset_id) else {
-            return Ok(StageOutcome::Refused(SwapOutcome::UnknownKeyset));
-        };
-        if seen_keyset_ids.insert(keyset_id) {
-            distinct_keyset_ids.push(keyset_id);
-        }
-        staged_inputs.push(StagedInput { amount, keyset_id, secret, signature, witness });
-    }
-
-    let mut staged_outputs = Vec::with_capacity(raw_outputs.len());
-    for output in raw_outputs {
-        let Ok(keyset_id) = database::queries::keysets::KeysetIdV2::try_from(output.keyset_id)
-        else {
-            return Ok(StageOutcome::Refused(SwapOutcome::UnknownKeyset));
-        };
-        if seen_keyset_ids.insert(keyset_id) {
-            distinct_keyset_ids.push(keyset_id);
-        }
-        staged_outputs.push(StagedOutput {
-            amount: output.amount,
-            keyset_id,
-            blinded_message: output.blinded_message,
-        });
+    if unknown_keyset {
+        return Ok(StageOutcome::Refused(SwapOutcome::UnknownKeyset));
     }
 
     assert_eq!(staged_inputs.len(), seen_inputs.len());
@@ -315,6 +325,236 @@ async fn resolve_keysets(
     Ok(ResolveOutcome::Ready(ResolvedSwap { input_keysets, output_keyset, fee }))
 }
 
+type SignedOutputChunk =
+    (Vec<database::queries::blind_signatures::NewBlindSignature>, Vec<IssuedSignature>);
+
+pub(crate) fn batch_worker_count(item_count: usize, available_parallelism: usize) -> usize {
+    let needed = item_count / PARALLEL_ITEMS_PER_WORKER;
+    needed.clamp(1, available_parallelism.clamp(1, PARALLEL_WORKERS_MAX))
+}
+
+pub(crate) fn available_batch_workers(item_count: usize) -> usize {
+    let parallelism = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+    batch_worker_count(item_count, parallelism)
+}
+
+fn verify_input_chunk(
+    inputs: &[StagedInput],
+    input_keysets: &[crate::keysets::CachedKeyset],
+    derived_cache: &std::collections::HashMap<
+        database::queries::keysets::KeysetIdV2,
+        std::sync::Arc<crate::keysets::DerivedKeyset>,
+    >,
+) -> bool {
+    assert_eq!(inputs.len(), input_keysets.len());
+    for (staged_input, keyset) in inputs.iter().zip(input_keysets.iter()) {
+        let derived = &derived_cache[&keyset.keyset_id()];
+        let secret_key = derived.secret_key(staged_input.amount);
+        let hashed_secret = staged_input.secret.hashed_secret();
+        if cashu::verify_point(
+            secret_key,
+            cashu::PointSignature {
+                hashed_secret: &hashed_secret,
+                signature: &staged_input.signature,
+            },
+        )
+        .is_err()
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn verify_inputs(
+    inputs: &[StagedInput],
+    input_keysets: &[crate::keysets::CachedKeyset],
+    derived_cache: &std::collections::HashMap<
+        database::queries::keysets::KeysetIdV2,
+        std::sync::Arc<crate::keysets::DerivedKeyset>,
+    >,
+    workers: usize,
+) -> bool {
+    assert_eq!(inputs.len(), input_keysets.len());
+    assert!(workers >= 1);
+    let chunk_size = inputs.len().div_ceil(workers);
+    std::thread::scope(|scope| {
+        let mut input_chunks = inputs.chunks(chunk_size);
+        let mut keyset_chunks = input_keysets.chunks(chunk_size);
+        let first_inputs = input_chunks
+            .next()
+            .unwrap_or_else(|| unreachable!("inputs came from SwapBatch and is non-empty"));
+        let first_keysets = keyset_chunks
+            .next()
+            .unwrap_or_else(|| unreachable!("input_keysets came from SwapBatch and is non-empty"));
+
+        let handles: Vec<_> = input_chunks
+            .zip(keyset_chunks)
+            .map(|(inputs_chunk, keysets_chunk)| {
+                scope.spawn(move || verify_input_chunk(inputs_chunk, keysets_chunk, derived_cache))
+            })
+            .collect();
+
+        let mut all_valid = verify_input_chunk(first_inputs, first_keysets, derived_cache);
+        for handle in handles {
+            let chunk_valid =
+                handle.join().unwrap_or_else(|panicked| std::panic::resume_unwind(panicked));
+            all_valid = all_valid && chunk_valid;
+        }
+        all_valid
+    })
+}
+
+fn sign_output_chunk<T>(
+    outputs: &[T],
+    output_keysets: &[database::queries::keysets::ActiveKeyset],
+    derived_cache: &std::collections::HashMap<
+        database::queries::keysets::KeysetIdV2,
+        std::sync::Arc<crate::keysets::DerivedKeyset>,
+    >,
+    extract: &(impl Fn(&T) -> (database::queries::Denomination, cashu::Point) + Sync),
+) -> Result<SignedOutputChunk, cashu::DleqError> {
+    assert_eq!(outputs.len(), output_keysets.len());
+    let mut new_signatures = Vec::with_capacity(outputs.len());
+    let mut issued = Vec::with_capacity(outputs.len());
+    for (output, active) in outputs.iter().zip(output_keysets.iter()) {
+        let (amount, blinded_message) = extract(output);
+        let derived = &derived_cache[&active.keyset_id()];
+        let secret_key = derived.secret_key(amount);
+        let public_key = derived.public_key(amount);
+        let signed =
+            cashu::sign_with_dleq_with_public_key(secret_key, &public_key, &blinded_message)?;
+        new_signatures.push(database::queries::blind_signatures::NewBlindSignature::new(
+            active,
+            blinded_message,
+            amount,
+            signed,
+        ));
+        issued.push(IssuedSignature {
+            amount,
+            keyset_id: active.keyset_id(),
+            blinded_signature: signed.blinded_signature,
+            dleq: signed.dleq,
+        });
+    }
+    Ok((new_signatures, issued))
+}
+
+pub(crate) fn sign_outputs<T: Sync>(
+    outputs: &[T],
+    output_keysets: &[database::queries::keysets::ActiveKeyset],
+    derived_cache: &std::collections::HashMap<
+        database::queries::keysets::KeysetIdV2,
+        std::sync::Arc<crate::keysets::DerivedKeyset>,
+    >,
+    extract: impl Fn(&T) -> (database::queries::Denomination, cashu::Point) + Sync,
+    workers: usize,
+) -> Result<SignedOutputChunk, cashu::DleqError> {
+    assert_eq!(outputs.len(), output_keysets.len());
+    assert!(workers >= 1);
+    let chunk_size = outputs.len().div_ceil(workers);
+    let extract = &extract;
+    std::thread::scope(|scope| {
+        let mut output_chunks = outputs.chunks(chunk_size);
+        let mut keyset_chunks = output_keysets.chunks(chunk_size);
+        let first_outputs = output_chunks
+            .next()
+            .unwrap_or_else(|| unreachable!("outputs came from SwapBatch and is non-empty"));
+        let first_keysets = keyset_chunks
+            .next()
+            .unwrap_or_else(|| unreachable!("output_keysets came from SwapBatch and is non-empty"));
+
+        let handles: Vec<_> = output_chunks
+            .zip(keyset_chunks)
+            .map(|(outputs_chunk, keysets_chunk)| {
+                scope.spawn(move || {
+                    sign_output_chunk(outputs_chunk, keysets_chunk, derived_cache, extract)
+                })
+            })
+            .collect();
+
+        let (mut new_signatures, mut issued) =
+            sign_output_chunk(first_outputs, first_keysets, derived_cache, extract)?;
+        for handle in handles {
+            let (chunk_signatures, chunk_issued) =
+                handle.join().unwrap_or_else(|panicked| std::panic::resume_unwind(panicked))?;
+            new_signatures.extend(chunk_signatures);
+            issued.extend(chunk_issued);
+        }
+        assert_eq!(new_signatures.len(), outputs.len());
+        assert_eq!(issued.len(), outputs.len());
+        Ok((new_signatures, issued))
+    })
+}
+
+fn sign_single_keyset_output_chunk(
+    outputs: &[StagedOutput],
+    output_keyset: &database::queries::keysets::ActiveKeyset,
+    output_derived: &crate::keysets::DerivedKeyset,
+) -> Result<SignedOutputChunk, cashu::DleqError> {
+    let mut new_signatures = Vec::with_capacity(outputs.len());
+    let mut issued = Vec::with_capacity(outputs.len());
+    for staged_output in outputs {
+        assert_eq!(staged_output.keyset_id, output_keyset.keyset_id());
+        let secret_key = output_derived.secret_key(staged_output.amount);
+        let public_key = output_derived.public_key(staged_output.amount);
+        let signed = cashu::sign_with_dleq_with_public_key(
+            secret_key,
+            &public_key,
+            &staged_output.blinded_message,
+        )?;
+        new_signatures.push(database::queries::blind_signatures::NewBlindSignature::new(
+            output_keyset,
+            staged_output.blinded_message,
+            staged_output.amount,
+            signed,
+        ));
+        issued.push(IssuedSignature {
+            amount: staged_output.amount,
+            keyset_id: output_keyset.keyset_id(),
+            blinded_signature: signed.blinded_signature,
+            dleq: signed.dleq,
+        });
+    }
+    Ok((new_signatures, issued))
+}
+
+fn sign_outputs_for_keyset(
+    outputs: &[StagedOutput],
+    output_keyset: &database::queries::keysets::ActiveKeyset,
+    output_derived: &crate::keysets::DerivedKeyset,
+    workers: usize,
+) -> Result<SignedOutputChunk, cashu::DleqError> {
+    assert!(workers >= 1);
+    let chunk_size = outputs.len().div_ceil(workers);
+    std::thread::scope(|scope| {
+        let mut output_chunks = outputs.chunks(chunk_size);
+        let first_outputs = output_chunks
+            .next()
+            .unwrap_or_else(|| unreachable!("outputs came from SwapBatch and is non-empty"));
+
+        let handles: Vec<_> = output_chunks
+            .map(|outputs_chunk| {
+                scope.spawn(move || {
+                    sign_single_keyset_output_chunk(outputs_chunk, output_keyset, output_derived)
+                })
+            })
+            .collect();
+
+        let (mut new_signatures, mut issued) =
+            sign_single_keyset_output_chunk(first_outputs, output_keyset, output_derived)?;
+        for handle in handles {
+            let (chunk_signatures, chunk_issued) =
+                handle.join().unwrap_or_else(|panicked| std::panic::resume_unwind(panicked))?;
+            new_signatures.extend(chunk_signatures);
+            issued.extend(chunk_issued);
+        }
+        assert_eq!(new_signatures.len(), outputs.len());
+        assert_eq!(issued.len(), outputs.len());
+        Ok((new_signatures, issued))
+    })
+}
+
 fn verify_and_sign(
     mint_keys: &crate::keysets::MintKeys,
     staged: &StagedSwap,
@@ -335,21 +575,9 @@ fn verify_and_sign(
         }
     }
 
-    for (staged_input, keyset) in staged.inputs.iter().zip(resolved.input_keysets.iter()) {
-        let derived = &derived_cache[&keyset.keyset_id()];
-        let secret_key = derived.secret_key(staged_input.amount);
-        let hashed_secret = staged_input.secret.hashed_secret();
-        if cashu::verify_point(
-            secret_key,
-            cashu::PointSignature {
-                hashed_secret: &hashed_secret,
-                signature: &staged_input.signature,
-            },
-        )
-        .is_err()
-        {
-            return Ok(VerifyAndSignOutcome::Refused(SwapOutcome::ProofVerificationFailed));
-        }
+    let verify_workers = available_batch_workers(staged.inputs.len());
+    if !verify_inputs(&staged.inputs, &resolved.input_keysets, &derived_cache, verify_workers) {
+        return Ok(VerifyAndSignOutcome::Refused(SwapOutcome::ProofVerificationFailed));
     }
 
     let new_proofs: Vec<database::queries::proofs::NewSpentProof> = staged
@@ -371,26 +599,10 @@ fn verify_and_sign(
         None => mint_keys.active_keyset_for(&output_keyset).map_err(SwapError::Derivation)?,
     };
 
-    let mut new_signatures = Vec::with_capacity(staged.outputs.len());
-    let mut issued = Vec::with_capacity(staged.outputs.len());
-    for staged_output in staged.outputs.iter() {
-        assert_eq!(staged_output.keyset_id, output_keyset.keyset_id());
-        let secret_key = output_derived.secret_key(staged_output.amount);
-        let signed = cashu::sign_with_dleq(secret_key, &staged_output.blinded_message)
+    let sign_workers = available_batch_workers(staged.outputs.len());
+    let (new_signatures, issued) =
+        sign_outputs_for_keyset(&staged.outputs, &output_keyset, &output_derived, sign_workers)
             .map_err(SwapError::Dleq)?;
-        new_signatures.push(database::queries::blind_signatures::NewBlindSignature::new(
-            &output_keyset,
-            staged_output.blinded_message,
-            staged_output.amount,
-            signed,
-        ));
-        issued.push(IssuedSignature {
-            amount: staged_output.amount,
-            keyset_id: output_keyset.keyset_id(),
-            blinded_signature: signed.blinded_signature,
-            dleq: signed.dleq,
-        });
-    }
 
     let mut new_proofs = SwapBatch::try_from_vec(new_proofs)
         .unwrap_or_else(|_| unreachable!("new_proofs came from SwapBatch"));
@@ -425,24 +637,21 @@ fn verify_and_sign(
     assert_eq!(proofs_sum.checked_sub(resolved.fee), Some(signatures_sum));
 
     Ok(VerifyAndSignOutcome::Signed(SignedSwap {
-        new_proofs,
-        new_signatures,
+        commit: SwapCommit { new_proofs, new_signatures, output_keyset },
         issued,
-        hashed_secrets: staged.hashed_secrets.clone(),
-        output_keyset,
     }))
 }
 
 async fn swap_commit(
     connection: &mut database::WriteConnection<'_>,
-    signed: &SignedSwap,
+    commit: &SwapCommit,
 ) -> Result<CommitOutcome, database::Error> {
-    if !database::queries::keysets::is_active(connection, signed.output_keyset.id()).await? {
+    if !database::queries::keysets::is_active(connection, commit.output_keyset.id()).await? {
         return Ok(CommitOutcome::InactiveKeyset);
     }
 
-    database::queries::proofs::insert_spent(connection, &signed.new_proofs).await?;
-    database::queries::blind_signatures::insert_batch(connection, &signed.new_signatures, None)
+    database::queries::proofs::insert_spent(connection, &commit.new_proofs).await?;
+    database::queries::blind_signatures::insert_batch(connection, &commit.new_signatures, None)
         .await?;
 
     Ok(CommitOutcome::Committed)
@@ -454,15 +663,23 @@ pub async fn swap(
     inputs: SwapBatch<ProofInput>,
     outputs: SwapBatch<BlindedMessageInput>,
 ) -> Result<SwapOutcome, SwapError> {
-    let outputs_count = outputs.len();
-    let staged = crate::admins::off_the_workers(move || stage_swap(inputs, outputs))
+    let staged = crate::admins::off_the_workers(move || stage(inputs, outputs))
         .await
         .map_err(|cancelled| SwapError::CryptoCancelled(cancelled.0))?
         .map_err(SwapError::HashToCurve)?;
-    let staged = match staged {
-        StageOutcome::Staged(staged) => std::sync::Arc::new(staged),
-        StageOutcome::Refused(outcome) => return Ok(outcome),
-    };
+    match staged {
+        StageOutcome::Staged(staged) => swap_staged(database, mint_keys, staged).await,
+        StageOutcome::Refused(outcome) => Ok(outcome),
+    }
+}
+
+pub async fn swap_staged(
+    database: &database::Pool,
+    mint_keys: &std::sync::Arc<crate::keysets::MintKeys>,
+    staged: StagedSwap,
+) -> Result<SwapOutcome, SwapError> {
+    let outputs_count = staged.outputs.len();
+    let staged = std::sync::Arc::new(staged);
 
     let resolved =
         resolve_keysets(database, mint_keys, &staged).await.map_err(SwapError::Database)?;
@@ -472,33 +689,33 @@ pub async fn swap(
     };
 
     let owned_mint_keys = std::sync::Arc::clone(mint_keys);
+    let staged_for_sign = std::sync::Arc::clone(&staged);
     let signed = crate::admins::off_the_workers(move || {
-        verify_and_sign(&owned_mint_keys, &staged, &resolved)
+        verify_and_sign(&owned_mint_keys, &staged_for_sign, &resolved)
     })
     .await
     .map_err(|cancelled| SwapError::CryptoCancelled(cancelled.0))??;
-    let signed = match signed {
-        VerifyAndSignOutcome::Signed(signed) => std::sync::Arc::new(signed),
+    let SignedSwap { commit, issued } = match signed {
+        VerifyAndSignOutcome::Signed(signed) => signed,
         VerifyAndSignOutcome::Refused(outcome) => return Ok(outcome),
     };
 
-    let signed_for_commit = std::sync::Arc::clone(&signed);
-    let written = database
-        .write(async move |connection| swap_commit(connection, &signed_for_commit).await)
-        .await;
+    let output_keyset_id = commit.output_keyset.keyset_id();
+    let written =
+        database.write(async move |connection| swap_commit(connection, &commit).await).await;
 
     match written {
         Ok(CommitOutcome::Committed) => {
-            assert_eq!(signed.issued.len(), outputs_count);
-            Ok(SwapOutcome::Swapped(signed.issued.clone()))
+            assert_eq!(issued.len(), outputs_count);
+            Ok(SwapOutcome::Swapped(issued))
         },
         Ok(CommitOutcome::InactiveKeyset) => {
-            mint_keys.mark_inactive_metadata(signed.output_keyset.keyset_id());
+            mint_keys.mark_inactive_metadata(output_keyset_id);
             Ok(SwapOutcome::InactiveKeyset)
         },
         Err(error) => match error.unique_violation_constraint() {
             Some(database::queries::proofs::PRIMARY_KEY_CONSTRAINT) => {
-                swap_classify_proof_conflict(database, signed.hashed_secrets.clone()).await
+                swap_classify_proof_conflict(database, staged.hashed_secrets.clone()).await
             },
             Some(database::queries::blind_signatures::PRIMARY_KEY_CONSTRAINT) => {
                 Ok(SwapOutcome::AlreadySigned)
@@ -2047,5 +2264,156 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(cold_spent, crate::swap::SwapOutcome::AlreadySpent);
+    }
+
+    #[test]
+    fn batch_worker_count_bounds_parallelism_for_small_and_large_batches() {
+        assert_eq!(crate::swap::batch_worker_count(1, 16), 1);
+        assert_eq!(crate::swap::batch_worker_count(16, 16), 1);
+        assert_eq!(crate::swap::batch_worker_count(31, 16), 1);
+        assert_eq!(crate::swap::batch_worker_count(32, 16), 2);
+        assert_eq!(crate::swap::batch_worker_count(48, 16), 3);
+        assert_eq!(crate::swap::batch_worker_count(64, 16), 4);
+        assert_eq!(crate::swap::batch_worker_count(100, 16), 4);
+        assert_eq!(crate::swap::batch_worker_count(100, 1), 1);
+        assert_eq!(crate::swap::batch_worker_count(100, 2), 2);
+        assert_eq!(crate::swap::batch_worker_count(100, 0), 1);
+
+        assert_eq!(crate::swap::available_batch_workers(1), 1);
+        let host_parallelism = std::thread::available_parallelism().unwrap().get();
+        assert_eq!(
+            crate::swap::available_batch_workers(64),
+            crate::swap::batch_worker_count(64, host_parallelism),
+        );
+    }
+
+    #[tokio::test]
+    async fn stage_preserves_duplicate_precedence_over_unknown_keyset() {
+        let setup = crate::admin_sessions::tests::setup().await;
+        let keys = mint_keys();
+        let crate::keysets::BootOutcome::CreatedInitial(initial) =
+            crate::keysets::boot(&setup.database, &keys).await.unwrap()
+        else {
+            panic!("expected CreatedInitial");
+        };
+
+        let unknown_id = cashu::KeysetId::from_bytes(&[0x00; cashu::KEYSET_ID_V1_BYTES]).unwrap();
+        let mut unknown_input = mint_proof_directly(&keys, &initial, 8, "stage-prec-in", 61);
+        unknown_input.keyset_id = unknown_id;
+        let (valid_out, _) = make_output(initial.keyset_id().get(), 4, "stage-prec-out", 62);
+        let (unknown_out, _) = make_output(unknown_id, 8, "stage-prec-unknown-out", 63);
+
+        assert!(matches!(
+            crate::swap::stage(
+                swap_batch(vec![unknown_input.clone(), unknown_input.clone()]),
+                swap_batch(vec![valid_out]),
+            )
+            .unwrap(),
+            crate::swap::StageOutcome::Refused(crate::swap::SwapOutcome::DuplicateInputs)
+        ));
+        assert!(matches!(
+            crate::swap::stage(
+                swap_batch(vec![unknown_input.clone()]),
+                swap_batch(vec![valid_out, valid_out]),
+            )
+            .unwrap(),
+            crate::swap::StageOutcome::Refused(crate::swap::SwapOutcome::DuplicateOutputs)
+        ));
+        assert!(matches!(
+            crate::swap::stage(swap_batch(vec![unknown_input]), swap_batch(vec![valid_out]))
+                .unwrap(),
+            crate::swap::StageOutcome::Refused(crate::swap::SwapOutcome::UnknownKeyset)
+        ));
+        let valid_input = mint_proof_directly(&keys, &initial, 8, "stage-prec-valid-in", 64);
+        assert!(matches!(
+            crate::swap::stage(swap_batch(vec![valid_input]), swap_batch(vec![unknown_out]))
+                .unwrap(),
+            crate::swap::StageOutcome::Refused(crate::swap::SwapOutcome::UnknownKeyset)
+        ));
+    }
+
+    #[tokio::test]
+    async fn parallel_large_batch_swap_verifies_every_chunk_and_preserves_output_order() {
+        const COUNT: usize = 64;
+        let setup = crate::admin_sessions::tests::setup().await;
+        let keys = mint_keys();
+        let crate::keysets::BootOutcome::CreatedInitial(initial) =
+            crate::keysets::boot(&setup.database, &keys).await.unwrap()
+        else {
+            panic!("expected CreatedInitial");
+        };
+
+        let inputs: Vec<crate::swap::ProofInput> = (0..COUNT)
+            .map(|index| {
+                mint_proof_directly(
+                    &keys,
+                    &initial,
+                    1,
+                    &format!("par-batch-in-{index}"),
+                    u8::try_from(index + 1).unwrap(),
+                )
+            })
+            .collect();
+        let outputs_with_blinding: Vec<(crate::swap::BlindedMessageInput, cashu::Scalar)> = (0
+            ..COUNT)
+            .map(|index| {
+                make_output(
+                    initial.keyset_id().get(),
+                    1,
+                    &format!("par-batch-out-{index}"),
+                    u8::try_from(index + 100).unwrap(),
+                )
+            })
+            .collect();
+        let outputs: Vec<crate::swap::BlindedMessageInput> =
+            outputs_with_blinding.iter().map(|(output, _)| *output).collect();
+
+        for forged_index in [0_usize, COUNT - 1] {
+            let mut forged_inputs = inputs.clone();
+            forged_inputs[forged_index].signature = outputs[0].blinded_message;
+            let outcome = crate::swap::swap(
+                &setup.database,
+                &keys,
+                swap_batch(forged_inputs),
+                swap_batch(outputs.clone()),
+            )
+            .await
+            .unwrap();
+            assert_eq!(outcome, crate::swap::SwapOutcome::ProofVerificationFailed);
+        }
+
+        let crate::swap::SwapOutcome::Swapped(signatures) = crate::swap::swap(
+            &setup.database,
+            &keys,
+            swap_batch(inputs),
+            swap_batch(outputs.clone()),
+        )
+        .await
+        .unwrap() else {
+            panic!("expected Swapped");
+        };
+        assert_eq!(signatures.len(), COUNT);
+
+        let derived = keys.active_keyset_for(&initial).unwrap();
+        let mint_public_key = derived.public_key(denom(1));
+        for (index, ((output, blinding), signature)) in
+            outputs_with_blinding.iter().zip(&signatures).enumerate()
+        {
+            assert_eq!(signature.amount, denom(1));
+            assert_eq!(signature.keyset_id, initial.keyset_id());
+            cashu::verify_dleq_blind_signature(
+                cashu::BlindSignature {
+                    mint_public_key: &mint_public_key,
+                    blinded_message: &output.blinded_message,
+                    blinded_signature: &signature.blinded_signature,
+                },
+                &signature.dleq,
+            )
+            .unwrap();
+            let unblinded =
+                cashu::unblind(&signature.blinded_signature, blinding, &mint_public_key).unwrap();
+            let secret = format!("par-batch-out-{index}");
+            cashu::verify(derived.secret_key(denom(1)), secret.as_bytes(), &unblinded).unwrap();
+        }
     }
 }

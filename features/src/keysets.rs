@@ -74,6 +74,14 @@ impl DerivedKeyset {
         assert_eq!(amount_of(index).get(), amount.get());
         &denomination.secret_key
     }
+
+    #[must_use]
+    pub fn public_key(&self, amount: database::queries::Denomination) -> cashu::Point {
+        let index = amount.bit_index();
+        let denomination = &self.denominations[index];
+        assert_eq!(amount_of(index).get(), amount.get());
+        denomination.public_key
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -993,12 +1001,14 @@ mod tests {
         let one_sat = database::queries::Denomination::new(1).unwrap();
         let one_sat_secret = active[0].keys.secret_key(one_sat);
         assert_eq!(one_sat_secret.public_key(), public_keys[&1]);
+        assert_eq!(active[0].keys.public_key(one_sat), public_keys[&1]);
         let largest = 1_u64 << (crate::keysets::DENOMINATION_COUNT - 1);
         let largest_denomination = database::queries::Denomination::new(largest).unwrap();
         assert_eq!(
             active[0].keys.secret_key(largest_denomination).public_key(),
             public_keys[&largest]
         );
+        assert_eq!(active[0].keys.public_key(largest_denomination), public_keys[&largest]);
         assert!(database::queries::Denomination::new(3).is_err());
         assert!(database::queries::Denomination::new(0).is_err());
         assert!(database::queries::Denomination::new(largest << 1).is_err());

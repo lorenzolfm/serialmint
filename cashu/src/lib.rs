@@ -36,6 +36,7 @@ pub use self::dleq::NONCE_ATTEMPTS_MAX;
 pub use self::dleq::SignedBlindedMessage;
 pub use self::dleq::hash_e;
 pub use self::dleq::sign_with_dleq;
+pub use self::dleq::sign_with_dleq_with_public_key;
 pub use self::dleq::verify_dleq_blind_signature;
 pub use self::dleq::verify_dleq_proof;
 pub use self::fees::INPUT_FEES_MAX;

@@ -400,6 +400,11 @@ mod vectors {
             "0244eccfc7a348274458bb38044c7f3c389b3c2086c7ec18b5812d2877ab937787";
 
         let signed = cashu::sign_with_dleq(&secret_key, &blinded_message).unwrap();
+        let mint_public_key = secret_key.public_key();
+        let signed_precomputed =
+            cashu::sign_with_dleq_with_public_key(&secret_key, &mint_public_key, &blinded_message)
+                .unwrap();
+        assert_eq!(signed_precomputed, signed);
         let blinded_signature = signed.blinded_signature;
         let dleq = signed.dleq;
         assert_eq!(blinded_signature, cashu::sign(&secret_key, &blinded_message));
@@ -412,7 +417,6 @@ mod vectors {
             dleq.s.to_hex(),
             "9df27731238334718d120d4f74611a7c668233f988e687ac3fb188f0a34a2dab"
         );
-        let mint_public_key = secret_key.public_key();
         assert_eq!(
             cashu::verify_dleq_blind_signature(
                 cashu::BlindSignature {
@@ -682,6 +686,10 @@ mod vectors {
 
             let blinded = cashu::blind(&secret, &blinding_factor).unwrap();
             let signed = cashu::sign_with_dleq(&secret_key, &blinded).unwrap();
+            let signed_precomputed =
+                cashu::sign_with_dleq_with_public_key(&secret_key, &mint_public_key, &blinded)
+                    .unwrap();
+            proptest::prop_assert_eq!(signed_precomputed, signed);
             let blinded_signature = signed.blinded_signature;
             let dleq = signed.dleq;
             proptest::prop_assert_eq!(blinded_signature, cashu::sign(&secret_key, &blinded));

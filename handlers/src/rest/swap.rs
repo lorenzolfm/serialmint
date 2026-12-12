@@ -180,12 +180,25 @@ async fn post_swap(
             },
         })?;
     let outputs_count = outputs.len();
-    let inputs = inputs.try_map_into(parse_proof)?;
-    let outputs = outputs.try_map_into(|body| crate::rest::cashu::parse_blinded_message(&body))?;
+    let staged = crate::rest::cashu::off_the_workers(move || {
+        let inputs = inputs.try_map_into(parse_proof)?;
+        let outputs =
+            outputs.try_map_into(|body| crate::rest::cashu::parse_blinded_message(&body))?;
+        features::swap::stage(inputs, outputs).map_err(|error| {
+            tracing::error!(error = %error, "swap hash_to_curve failed");
+            crate::rest::cashu::CashuRefusal::internal()
+        })
+    })
+    .await??;
 
-    let outcome = features::swap::swap(&state.database, &state.mint_keys, inputs, outputs)
-        .await
-        .map_err(|error| swap_error_refusal(&error))?;
+    let outcome = match staged {
+        features::swap::StageOutcome::Staged(staged) => {
+            features::swap::swap_staged(&state.database, &state.mint_keys, staged)
+                .await
+                .map_err(|error| swap_error_refusal(&error))?
+        },
+        features::swap::StageOutcome::Refused(outcome) => outcome,
+    };
     match outcome {
         features::swap::SwapOutcome::Swapped(signatures) => {
             assert_eq!(signatures.len(), outputs_count);
@@ -263,13 +276,16 @@ async fn post_check_state(
             )
         })?;
     let requested_count = hashed_secrets.len();
-    let points = hashed_secrets.try_map_into(|raw| {
-        cashu::Point::from_hex(&raw).map_err(|_| {
-            crate::rest::cashu::CashuRefusal::protocol(
-                crate::rest::cashu::CashuProtocolError::ProofVerificationFailed,
-            )
+    let points = crate::rest::cashu::off_the_workers(move || {
+        hashed_secrets.try_map_into(|raw| {
+            cashu::Point::from_hex(&raw).map_err(|_| {
+                crate::rest::cashu::CashuRefusal::protocol(
+                    crate::rest::cashu::CashuProtocolError::ProofVerificationFailed,
+                )
+            })
         })
-    })?;
+    })
+    .await??;
 
     let states = features::swap::check_state(&state.database, points)
         .await
@@ -292,13 +308,16 @@ async fn post_restore(
         )
     })?;
     let requested_count = outputs.len();
-    let blinded_messages = outputs.try_map_into(|output| {
-        cashu::Point::from_hex(&output.blinded_message).map_err(|_| {
-            crate::rest::cashu::CashuRefusal::protocol(
-                crate::rest::cashu::CashuProtocolError::ProofVerificationFailed,
-            )
+    let blinded_messages = crate::rest::cashu::off_the_workers(move || {
+        outputs.try_map_into(|output| {
+            cashu::Point::from_hex(&output.blinded_message).map_err(|_| {
+                crate::rest::cashu::CashuRefusal::protocol(
+                    crate::rest::cashu::CashuProtocolError::ProofVerificationFailed,
+                )
+            })
         })
-    })?;
+    })
+    .await??;
 
     let entries = features::swap::restore(&state.database, blinded_messages)
         .await

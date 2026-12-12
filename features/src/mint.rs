@@ -470,10 +470,14 @@ enum PreflightOutcome {
     Refused(MintOutcome),
 }
 
-struct SignedMint {
+struct MintCommit {
     new_signatures: crate::swap::SwapBatch<database::queries::blind_signatures::NewBlindSignature>,
-    issued: Vec<crate::swap::IssuedSignature>,
     output_keyset_ids: Vec<database::queries::keysets::KeysetIdV2>,
+}
+
+struct SignedMint {
+    commit: MintCommit,
+    issued: Vec<crate::swap::IssuedSignature>,
 }
 
 enum CommitOutcome {
@@ -611,26 +615,15 @@ fn mint_sign(
         }
     }
 
-    let mut new_signatures = Vec::with_capacity(staged.outputs.len());
-    let mut issued = Vec::with_capacity(staged.outputs.len());
-    for (output, active) in staged.outputs.iter().zip(output_keysets.iter()) {
-        let derived = &derived_cache[&active.keyset_id()];
-        let secret_key = derived.secret_key(output.amount);
-        let signed =
-            cashu::sign_with_dleq(secret_key, &output.blinded_message).map_err(MintError::Dleq)?;
-        new_signatures.push(database::queries::blind_signatures::NewBlindSignature::new(
-            active,
-            output.blinded_message,
-            output.amount,
-            signed,
-        ));
-        issued.push(crate::swap::IssuedSignature {
-            amount: output.amount,
-            keyset_id: active.keyset_id(),
-            blinded_signature: signed.blinded_signature,
-            dleq: signed.dleq,
-        });
-    }
+    let sign_workers = crate::swap::available_batch_workers(staged.outputs.len());
+    let (new_signatures, issued) = crate::swap::sign_outputs(
+        &staged.outputs,
+        output_keysets,
+        &derived_cache,
+        |output| (output.amount, output.blinded_message),
+        sign_workers,
+    )
+    .map_err(MintError::Dleq)?;
 
     let mut new_signatures = crate::swap::SwapBatch::try_from_vec(new_signatures)
         .unwrap_or_else(|_| unreachable!("new_signatures came from SwapBatch"));
@@ -649,13 +642,13 @@ fn mint_sign(
         .unwrap_or_else(|| unreachable!("ARRAY_LENGTH_MAX * DENOMINATION_MAX fits in u64"));
     assert_eq!(signatures_sum, staged.output_sum);
 
-    Ok(SignedMint { new_signatures, issued, output_keyset_ids })
+    Ok(SignedMint { commit: MintCommit { new_signatures, output_keyset_ids }, issued })
 }
 
 async fn mint_commit(
     connection: &mut database::WriteConnection<'_>,
     staged: &StagedMint,
-    signed: &SignedMint,
+    commit: &MintCommit,
 ) -> Result<CommitOutcome, database::Error> {
     let Some(quote) =
         database::queries::mint_quotes::find_by_digest(connection, staged.quote_digest).await?
@@ -668,7 +661,7 @@ async fn mint_commit(
     };
 
     let active_keysets = database::queries::keysets::list_active(connection).await?;
-    for required_id in &signed.output_keyset_ids {
+    for required_id in &commit.output_keyset_ids {
         if !active_keysets.iter().any(|active| active.keyset_id() == *required_id) {
             return Ok(CommitOutcome::Refused(MintOutcome::InactiveKeyset));
         }
@@ -685,7 +678,7 @@ async fn mint_commit(
 
     database::queries::blind_signatures::insert_batch(
         connection,
-        &signed.new_signatures,
+        &commit.new_signatures,
         Some(paid.id()),
     )
     .await?;
@@ -732,22 +725,20 @@ pub async fn mint(
 
     let owned_mint_keys = std::sync::Arc::clone(mint_keys);
     let staged_for_sign = std::sync::Arc::clone(&staged);
-    let signed = crate::admins::off_the_workers(move || {
+    let SignedMint { commit, issued } = crate::admins::off_the_workers(move || {
         mint_sign(&owned_mint_keys, &staged_for_sign, &output_keysets)
     })
     .await
     .map_err(|cancelled| MintError::CryptoCancelled(cancelled.0))??;
-    let signed = std::sync::Arc::new(signed);
 
-    let signed_for_commit = std::sync::Arc::clone(&signed);
     let written = database
-        .write(async move |connection| mint_commit(connection, &staged, &signed_for_commit).await)
+        .write(async move |connection| mint_commit(connection, &staged, &commit).await)
         .await;
 
     match written {
         Ok(CommitOutcome::Committed) => {
-            assert_eq!(signed.issued.len(), outputs_count);
-            Ok(MintOutcome::Minted(signed.issued.clone()))
+            assert_eq!(issued.len(), outputs_count);
+            Ok(MintOutcome::Minted(issued))
         },
         Ok(CommitOutcome::Refused(outcome)) => Ok(outcome),
         Err(error) => {

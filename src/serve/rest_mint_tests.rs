@@ -274,4 +274,19 @@ async fn mint_routes_enforce_validation_errors_and_service_unavailable_on_lnd_fa
     )
     .await;
     assert_eq!(status, axum::http::StatusCode::SERVICE_UNAVAILABLE, "{unavailable}");
+
+    let (status, keys_body) = crate::serve::rest_keysets_tests::get_json(&served, "/v1/keys").await;
+    assert_eq!(status, axum::http::StatusCode::OK);
+    let keyset_id = keys_body["keysets"][0]["id"].as_str().unwrap();
+    let (status, bad_output_point) = post_json(
+        &served,
+        "/v1/mint/bolt11",
+        &serde_json::json!({
+            "quote": "01950000-0000-7000-8000-000000000001",
+            "outputs": [{ "amount": 2, "id": keyset_id, "B_": "not-a-point" }],
+        }),
+    )
+    .await;
+    assert_eq!(status, axum::http::StatusCode::BAD_REQUEST);
+    assert_eq!(bad_output_point["code"], 10001, "{bad_output_point}");
 }

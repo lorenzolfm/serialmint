@@ -217,7 +217,10 @@ async fn post_mint(
             },
         })?;
     let outputs_count = outputs.len();
-    let outputs = outputs.try_map_into(|body| crate::rest::cashu::parse_blinded_message(&body))?;
+    let outputs = crate::rest::cashu::off_the_workers(move || {
+        outputs.try_map_into(|body| crate::rest::cashu::parse_blinded_message(&body))
+    })
+    .await??;
 
     let outcome = features::mint::mint(&state.database, &state.mint_keys, quote_id, outputs)
         .await
