@@ -840,27 +840,35 @@ async fn a_claim_that_fails_is_tried_again_after_a_pause() {
         time::OffsetDateTime::now_utc()
     };
     let blocked = || async {
-        client
+        let row = client
             .query_one(
-                "SELECT EXISTS (
-                   SELECT 1
-                   FROM pg_locks AS held
-                   JOIN pg_locks AS waiting
-                     ON waiting.locktype = 'transactionid'
-                    AND waiting.transactionid = held.transactionid
-                    AND NOT waiting.granted
-                   WHERE held.pid = pg_backend_pid()
-                     AND held.locktype = 'transactionid'
-                     AND held.granted
-                 )",
+                "WITH held AS (
+                   SELECT transactionid
+                   FROM pg_locks
+                   WHERE pid = pg_backend_pid()
+                     AND locktype = 'transactionid'
+                     AND granted
+                 )
+                 SELECT
+                   EXISTS (SELECT 1 FROM held),
+                   EXISTS (
+                     SELECT 1
+                     FROM held
+                     JOIN pg_locks AS waiting
+                       ON waiting.locktype = 'transactionid'
+                      AND waiting.transactionid = held.transactionid
+                      AND NOT waiting.granted
+                   )",
                 &[],
             )
             .await
-            .unwrap()
-            .get::<_, bool>(0)
+            .unwrap();
+        let (holding, waiting): (bool, bool) = (row.get(0), row.get(1));
+        assert!(holding, "the test transaction still holds its transactionid lock");
+        waiting
     };
     let scheduler = Scheduler::on(&RETRIES, test_database.url());
-    let mut blocked_at = tokio::time::timeout(WAIT_MAX, async {
+    let first_blocked_at = tokio::time::timeout(WAIT_MAX, async {
         loop {
             let at = now();
             if blocked().await {
@@ -870,19 +878,21 @@ async fn a_claim_that_fails_is_tried_again_after_a_pause() {
         }
     })
     .await
-    .unwrap();
-    tokio::time::timeout(WAIT_MAX, async {
+    .expect("the claim blocked on the held lock");
+    let blocked_at = tokio::time::timeout(WAIT_MAX, async {
+        let mut last = first_blocked_at;
         loop {
             let at = now();
-            if !blocked().await {
-                return;
+            if blocked().await {
+                last = at;
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            } else {
+                return last;
             }
-            blocked_at = at;
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
     })
     .await
-    .unwrap();
+    .expect("the blocked claim cleared on lock_timeout");
     client.batch_execute("ROLLBACK").await.unwrap();
     let runs = until_finished(&client, "retries", 2).await;
     scheduler.stop().await;
