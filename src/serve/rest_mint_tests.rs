@@ -231,6 +231,19 @@ async fn mint_routes_enforce_validation_errors_and_service_unavailable_on_lnd_fa
     assert_eq!(status, axum::http::StatusCode::BAD_REQUEST);
     assert_eq!(bad_amount["code"], 11006);
 
+    let oversized = "a".repeat(database::queries::mint_quotes::DESCRIPTION_LENGTH_MAX + 1);
+    let (status, bad_description) = post_json(
+        &served,
+        "/v1/mint/quote/bolt11",
+        &serde_json::json!({ "amount": 10, "unit": "sat", "description": oversized }),
+    )
+    .await;
+    assert_eq!(status, axum::http::StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(
+        bad_description["message"].as_str().unwrap().starts_with("description "),
+        "{bad_description}"
+    );
+
     let (status, unknown_poll) =
         crate::serve::rest_keysets_tests::get_json(&served, "/v1/mint/quote/bolt11/not-a-uuid")
             .await;

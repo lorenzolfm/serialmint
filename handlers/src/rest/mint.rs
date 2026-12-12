@@ -101,7 +101,7 @@ async fn post_mint_quote(
         Some(raw) => {
             let parsed =
                 database::queries::mint_quotes::QuoteDescription::new(raw).map_err(|error| {
-                    crate::rest::cashu::CashuRefusal::unprocessable(error.to_string())
+                    crate::rest::cashu::CashuRefusal::unprocessable(format!("description {error}"))
                 })?;
             Some(parsed)
         },

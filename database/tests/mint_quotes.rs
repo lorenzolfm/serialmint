@@ -164,3 +164,43 @@ async fn mint_quote_lifecycle_and_lightning_cursor_advance_monotonically() {
         .unwrap();
     assert_eq!(advanced.settle_index().get(), 9);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_lightning_cursor_first_advances_all_succeed_monotonically() {
+    let test_database = database::testing::test_database().await;
+    let database = database::testing::pool(
+        test_database.url(),
+        std::num::NonZeroU16::new(8).unwrap(),
+        CONNECTION_WAIT_MAX,
+    )
+    .unwrap();
+
+    let workers = 8_i64;
+    let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(usize::try_from(workers).unwrap()));
+    let mut tasks = tokio::task::JoinSet::new();
+    for index in 1..=workers {
+        let database = database.clone();
+        let barrier = std::sync::Arc::clone(&barrier);
+        let settle_index = database::types::PositiveBigint::try_from(index).unwrap();
+        tasks.spawn(async move {
+            barrier.wait().await;
+            database
+                .write(async move |connection| {
+                    database::queries::lightning_cursor::advance(connection, settle_index).await
+                })
+                .await
+                .unwrap()
+        });
+    }
+    while let Some(result) = tasks.join_next().await {
+        let cursor = result.unwrap();
+        assert!(cursor.settle_index().get() >= 1);
+        assert!(cursor.settle_index().get() <= u64::try_from(workers).unwrap());
+    }
+    let final_cursor = database
+        .read(async |connection| database::queries::lightning_cursor::read(connection).await)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(final_cursor.settle_index().get(), u64::try_from(workers).unwrap());
+}

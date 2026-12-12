@@ -344,6 +344,11 @@ impl AwaitingInvoiceQuote {
     }
 
     #[must_use]
+    pub const fn description_text(&self) -> Option<&QuoteDescription> {
+        self.core.description.as_ref()
+    }
+
+    #[must_use]
     pub const fn created_at(&self) -> time::OffsetDateTime {
         self.core.created_at
     }
@@ -922,7 +927,10 @@ pub async fn create(
     description: Option<&QuoteDescription>,
     expires_in: std::time::Duration,
 ) -> Result<AwaitingInvoiceQuote, crate::Error> {
-    assert!(!expires_in.is_zero(), "mint quote expiry duration must be positive");
+    assert!(
+        expires_in >= std::time::Duration::from_micros(1),
+        "mint quote expiry duration must be at least one microsecond"
+    );
     let now = connection.now();
     let expires_at = now.get() + expires_in;
     let zero = crate::types::NonNegativeBigint::try_from(0)
@@ -946,8 +954,17 @@ pub async fn create(
         .returning(Row::as_select())
         .get_one(connection)
         .await?;
+    let expected_amount =
+        u64::try_from(*amount).unwrap_or_else(|_| unreachable!("positive_bigint fits in u64"));
     match row.into_mint_quote()? {
-        MintQuote::AwaitingInvoice(quote) => Ok(quote),
+        MintQuote::AwaitingInvoice(quote) => {
+            assert_eq!(quote.quote_digest(), quote_digest);
+            assert_eq!(quote.unit(), unit);
+            assert_eq!(quote.amount().get(), expected_amount);
+            assert_eq!(quote.created_at(), now.get());
+            assert!(quote.expires_at() > quote.created_at());
+            Ok(quote)
+        },
         _ => Err(deserialization_error("created mint_quote is not awaiting invoice")),
     }
 }
@@ -961,7 +978,11 @@ pub async fn find_by_digest(
         .select(Row::as_select())
         .load_at_most_one(connection)
         .await?;
-    row.map(Row::into_mint_quote).transpose()
+    let quote = row.map(Row::into_mint_quote).transpose()?;
+    if let Some(found) = &quote {
+        assert_eq!(found.quote_digest(), quote_digest);
+    }
+    Ok(quote)
 }
 
 pub async fn find_by_digests(
@@ -981,7 +1002,10 @@ pub async fn find_by_digests(
         .select(Row::as_select())
         .load_at_most(connection, BATCH_MAX.get())
         .await?;
-    rows.into_iter().map(Row::into_mint_quote).collect()
+    let quotes: Vec<MintQuote> =
+        rows.into_iter().map(Row::into_mint_quote).collect::<Result<_, _>>()?;
+    assert!(quotes.len() <= quote_digests.len());
+    Ok(quotes)
 }
 
 pub async fn find_by_payment_hashes(
@@ -1001,7 +1025,10 @@ pub async fn find_by_payment_hashes(
         .select(Row::as_select())
         .load_at_most(connection, BATCH_MAX.get())
         .await?;
-    rows.into_iter().map(Row::into_mint_quote).collect()
+    let quotes: Vec<MintQuote> =
+        rows.into_iter().map(Row::into_mint_quote).collect::<Result<_, _>>()?;
+    assert!(quotes.len() <= payment_hashes.len());
+    Ok(quotes)
 }
 
 pub async fn record_invoice(
@@ -1026,7 +1053,13 @@ pub async fn record_invoice(
         .get_one(connection)
         .await?;
     match row.into_mint_quote()? {
-        MintQuote::Unpaid(updated) => Ok(updated),
+        MintQuote::Unpaid(updated) => {
+            assert_eq!(updated.id(), quote.id());
+            assert_eq!(updated.request(), request);
+            assert_eq!(updated.payment_hash(), payment_hash);
+            assert!(updated.updated_at().unix_timestamp() > quote.updated_at().unix_timestamp());
+            Ok(updated)
+        },
         _ => Err(deserialization_error("mint_quote after record_invoice is not unpaid")),
     }
 }
@@ -1058,7 +1091,12 @@ pub async fn mark_paid(
         .get_one(connection)
         .await?;
     match row.into_mint_quote()? {
-        MintQuote::Paid(updated) => Ok(updated),
+        MintQuote::Paid(updated) => {
+            assert_eq!(updated.id(), quote.id());
+            assert_eq!(updated.amount_paid().get(), amount_paid_u64);
+            assert!(updated.updated_at().unix_timestamp() > quote.updated_at().unix_timestamp());
+            Ok(updated)
+        },
         _ => Err(deserialization_error("mint_quote after mark_paid is not paid")),
     }
 }
@@ -1100,8 +1138,20 @@ pub async fn record_issuance(
         .get_one(connection)
         .await?;
     match row.into_mint_quote()? {
-        MintQuote::Paid(updated) => Ok(RecordedIssuance::Partial(updated)),
-        MintQuote::Issued(updated) => Ok(RecordedIssuance::Full(updated)),
+        MintQuote::Paid(updated) => {
+            assert_eq!(updated.id(), quote.id());
+            assert_eq!(updated.amount_issued(), new_issued_u64);
+            assert!(new_issued_u64 < quote.amount_paid().get());
+            assert!(updated.updated_at().unix_timestamp() > quote.updated_at().unix_timestamp());
+            Ok(RecordedIssuance::Partial(updated))
+        },
+        MintQuote::Issued(updated) => {
+            assert_eq!(updated.id(), quote.id());
+            assert_eq!(updated.amount_issued().get(), new_issued_u64);
+            assert_eq!(new_issued_u64, quote.amount_paid().get());
+            assert!(updated.updated_at().unix_timestamp() > quote.updated_at().unix_timestamp());
+            Ok(RecordedIssuance::Full(updated))
+        },
         _ => Err(deserialization_error("mint_quote after record_issuance is not paid or issued")),
     }
 }

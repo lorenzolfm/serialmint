@@ -13,6 +13,7 @@ const _: () = assert!(crate::keysets::ARRAY_LENGTH_MAX_USIZE == 100);
 const _: () = assert!(database::queries::mint_quotes::BATCH_MAX.get() == 100);
 const _: () = assert!(database::queries::blind_signatures::BATCH_MAX_USIZE == 100);
 const _: () = assert!(SETTLED_BATCH_MAX == 100);
+const _: () = assert!(100_u64.checked_mul(database::queries::DENOMINATION_MAX).is_some());
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct QuoteId(database::types::Uuidv7);
@@ -232,9 +233,9 @@ pub async fn find_quote(
 #[must_use]
 pub enum PendingInvoiceOutcome {
     Pending {
-        amount: std::num::NonZeroU64,
-        description: Option<String>,
-        remaining_expiry_seconds: std::num::NonZeroU64,
+        amount: database::types::PositiveBigint,
+        description: Option<database::queries::mint_quotes::QuoteDescription>,
+        remaining_expiry_seconds: database::types::PositiveBigint,
     },
     AlreadyHasInvoice,
     Expired,
@@ -257,15 +258,18 @@ pub async fn pending_invoice(
             };
             let remaining_seconds =
                 (awaiting.expires_at() - connection.now().get()).whole_seconds();
-            let Ok(remaining_u64) = u64::try_from(remaining_seconds) else {
+            let Ok(remaining_expiry_seconds) =
+                database::types::PositiveBigint::try_from(remaining_seconds)
+            else {
                 return Ok(PendingInvoiceOutcome::Expired);
             };
-            let Some(remaining_expiry_seconds) = std::num::NonZeroU64::new(remaining_u64) else {
-                return Ok(PendingInvoiceOutcome::Expired);
-            };
+            let amount_i64 = i64::try_from(awaiting.amount().get())
+                .unwrap_or_else(|_| unreachable!("stored positive_bigint fits in i64"));
+            let amount = database::types::PositiveBigint::try_from(amount_i64)
+                .unwrap_or_else(|_| unreachable!("stored amount is positive"));
             Ok(PendingInvoiceOutcome::Pending {
-                amount: awaiting.amount(),
-                description: awaiting.description().map(str::to_owned),
+                amount,
+                description: awaiting.description_text().cloned(),
                 remaining_expiry_seconds,
             })
         })

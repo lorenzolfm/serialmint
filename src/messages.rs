@@ -32,7 +32,7 @@ impl crate::outbox::Outside for features::mint::InvoiceRequested {
                     amount,
                     description,
                     remaining_expiry_seconds,
-                } => (amount, description.unwrap_or_default(), remaining_expiry_seconds),
+                } => (amount, description, remaining_expiry_seconds),
                 features::mint::PendingInvoiceOutcome::AlreadyHasInvoice
                 | features::mint::PendingInvoiceOutcome::Expired
                 | features::mint::PendingInvoiceOutcome::NotFound => return Ok(()),
@@ -48,11 +48,29 @@ impl crate::outbox::Outside for features::mint::InvoiceRequested {
             created.payment_hash,
         )
         .await?;
-        tracing::info!(
-            message.id = %*id,
-            recorded = matches!(recorded, features::mint::RecordInvoiceOutcome::Recorded(_)),
-            "mint invoice requested"
-        );
+        match recorded {
+            features::mint::RecordInvoiceOutcome::Recorded(_) => {
+                tracing::info!(
+                    message.id = %*id,
+                    outcome = "recorded",
+                    "mint invoice requested"
+                );
+            },
+            features::mint::RecordInvoiceOutcome::AlreadyHasInvoice(_) => {
+                tracing::info!(
+                    message.id = %*id,
+                    outcome = "already_has_invoice",
+                    "mint invoice requested"
+                );
+            },
+            features::mint::RecordInvoiceOutcome::NotFound => {
+                tracing::warn!(
+                    message.id = %*id,
+                    outcome = "not_found",
+                    "mint invoice requested for unknown quote"
+                );
+            },
+        }
         Ok(())
     }
 }

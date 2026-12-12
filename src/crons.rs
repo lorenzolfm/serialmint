@@ -95,6 +95,11 @@ pub async fn settle_mint_invoices_once(
     Ok(outcome)
 }
 
+const _: () = assert!(
+    crate::lightning::SETTLED_SYNC_TIMEOUT_MAX.as_nanos()
+        < SETTLE_MINT_INVOICES.timeout().get().as_nanos()
+);
+
 pub static CRONS: &[crate::cron::Cron] =
     &[PURGE_ARCHIVED, EXPIRE_ENROLMENTS, EXPIRE_CHALLENGES, SETTLE_MINT_INVOICES];
 
