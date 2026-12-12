@@ -358,8 +358,13 @@ impl HelperThreadBudget {
         Self { in_use: std::sync::atomic::AtomicUsize::new(0) }
     }
 
-    fn try_acquire(&self, requested: usize, capacity: usize) -> HelperSlots<'_> {
-        let cap = capacity.min(PARALLEL_HELPER_THREADS_MAX);
+    fn try_acquire(
+        &self,
+        workers: BatchWorkers,
+        parallelism: std::num::NonZeroUsize,
+    ) -> HelperSlots<'_> {
+        let requested = workers.get() - 1;
+        let cap = (parallelism.get() - 1).min(PARALLEL_HELPER_THREADS_MAX);
         if requested == 0 {
             return HelperSlots { budget: self, count: 0 };
         }
@@ -421,12 +426,6 @@ fn host_parallelism() -> std::num::NonZeroUsize {
         .get_or_init(|| std::thread::available_parallelism().unwrap_or(std::num::NonZeroUsize::MIN))
 }
 
-fn acquire_helper_slots(workers: BatchWorkers) -> HelperSlots<'static> {
-    let requested = workers.get() - 1;
-    let capacity = host_parallelism().get().saturating_sub(1);
-    HELPER_THREAD_BUDGET.try_acquire(requested, capacity)
-}
-
 pub(crate) fn batch_worker_count(item_count: usize, available_parallelism: usize) -> BatchWorkers {
     let needed = item_count / PARALLEL_ITEMS_PER_WORKER;
     let count = needed.clamp(1, available_parallelism.clamp(1, PARALLEL_WORKERS_MAX));
@@ -478,44 +477,45 @@ enum ChunkOutcome<'scope, R> {
     Inline(R),
 }
 
-fn run_batch_chunks<A: Sync, R: Send>(
-    items: &SwapBatch<A>,
+fn run_batch_chunks<C: Copy + Send, I: Iterator<Item = C>, R: Send>(
+    item_count: usize,
     workers: BatchWorkers,
-    run_chunk: impl Fn(usize, &[A]) -> R + Sync,
+    make_chunks: impl FnOnce(usize) -> I,
+    run_chunk: impl Fn(C) -> R + Sync,
 ) -> Vec<R> {
+    assert!(item_count > 0);
+    assert!(item_count <= crate::keysets::ARRAY_LENGTH_MAX_USIZE);
     assert!(workers.get() <= PARALLEL_WORKERS_MAX);
-    let helper_slots = acquire_helper_slots(workers);
+    let helper_slots = HELPER_THREAD_BUDGET.try_acquire(workers, host_parallelism());
     let active_workers = 1 + helper_slots.count();
     assert!(active_workers >= 1);
+    assert!(active_workers <= workers.get());
     assert!(active_workers <= PARALLEL_WORKERS_MAX);
-    let chunk_size = items.len().div_ceil(active_workers);
+    let chunk_size = item_count.div_ceil(active_workers);
     let run_chunk = &run_chunk;
 
     let results = std::thread::scope(|scope| {
-        let mut chunks = items.chunks(chunk_size).enumerate();
-        let (first_index, first_chunk) =
-            chunks.next().unwrap_or_else(|| unreachable!("SwapBatch is never empty"));
+        let mut chunks = make_chunks(chunk_size);
+        let first_chunk = chunks.next().unwrap_or_else(|| unreachable!("SwapBatch is never empty"));
 
         let mut outcomes = Vec::with_capacity(helper_slots.count());
-        for (chunk_index, chunk) in chunks {
-            let offset = chunk_index * chunk_size;
-            let outcome = match std::thread::Builder::new()
-                .spawn_scoped(scope, move || run_chunk(offset, chunk))
-            {
-                Ok(handle) => ChunkOutcome::Spawned(handle),
-                Err(error) => {
-                    tracing::warn!(
-                        error = %error,
-                        "failed to spawn batch helper thread; running chunk inline"
-                    );
-                    ChunkOutcome::Inline(run_chunk(offset, chunk))
-                },
-            };
+        for chunk in chunks {
+            let outcome =
+                match std::thread::Builder::new().spawn_scoped(scope, move || run_chunk(chunk)) {
+                    Ok(handle) => ChunkOutcome::Spawned(handle),
+                    Err(error) => {
+                        tracing::warn!(
+                            error = %error,
+                            "failed to spawn batch helper thread; running chunk inline"
+                        );
+                        ChunkOutcome::Inline(run_chunk(chunk))
+                    },
+                };
             outcomes.push(outcome);
         }
 
         let mut results = Vec::with_capacity(active_workers);
-        results.push(run_chunk(first_index * chunk_size, first_chunk));
+        results.push(run_chunk(first_chunk));
         for outcome in outcomes {
             let result = match outcome {
                 ChunkOutcome::Spawned(handle) => {
@@ -540,10 +540,12 @@ fn run_chunks<A: Sync, B: Sync, R: Send>(
     run_chunk: impl Fn(&[A], &[B]) -> R + Sync,
 ) -> Vec<R> {
     assert_eq!(left.len(), right.len());
-    run_batch_chunks(left, workers, |offset, left_chunk| {
-        let right_chunk = &right[offset..offset + left_chunk.len()];
-        run_chunk(left_chunk, right_chunk)
-    })
+    run_batch_chunks(
+        left.len(),
+        workers,
+        |chunk_size| left.chunks(chunk_size).zip(right.chunks(chunk_size)),
+        |(left_chunk, right_chunk)| run_chunk(left_chunk, right_chunk),
+    )
 }
 
 fn verify_inputs(
@@ -672,9 +674,14 @@ fn sign_outputs_for_keyset(
     output_derived: &crate::keysets::DerivedKeyset,
     workers: BatchWorkers,
 ) -> Result<SignedOutputs, cashu::DleqError> {
-    let chunk_results = run_batch_chunks(outputs, workers, |_, outputs_chunk| {
-        sign_single_keyset_output_chunk(outputs_chunk, output_keyset, output_derived)
-    });
+    let chunk_results = run_batch_chunks(
+        outputs.len(),
+        workers,
+        |chunk_size| outputs.chunks(chunk_size),
+        |outputs_chunk| {
+            sign_single_keyset_output_chunk(outputs_chunk, output_keyset, output_derived)
+        },
+    );
     collect_signed_chunks(outputs.len(), chunk_results)
 }
 
@@ -2410,33 +2417,53 @@ mod tests {
 
     #[test]
     fn helper_thread_budget_caps_grants_and_releases_on_drop() {
-        let budget = crate::swap::HelperThreadBudget::new();
-        assert_eq!(budget.try_acquire(0, 4).count(), 0);
-        assert_eq!(budget.try_acquire(3, 0).count(), 0);
+        let workers_one = crate::swap::batch_worker_count(1, 16);
+        let workers_two = crate::swap::batch_worker_count(32, 16);
+        let workers_three = crate::swap::batch_worker_count(48, 16);
+        let workers_four = crate::swap::batch_worker_count(64, 16);
+        let parallelism_one = std::num::NonZeroUsize::MIN;
+        let parallelism_five = std::num::NonZeroUsize::new(5).unwrap();
+        let parallelism_huge =
+            std::num::NonZeroUsize::new(crate::swap::PARALLEL_HELPER_THREADS_MAX + 10).unwrap();
 
-        let first = budget.try_acquire(3, 4);
+        let budget = crate::swap::HelperThreadBudget::new();
+        assert_eq!(budget.try_acquire(workers_one, parallelism_five).count(), 0);
+        assert_eq!(budget.try_acquire(workers_four, parallelism_one).count(), 0);
+
+        let first = budget.try_acquire(workers_four, parallelism_five);
         assert_eq!(first.count(), 3);
-        let second = budget.try_acquire(3, 4);
+        let second = budget.try_acquire(workers_four, parallelism_five);
         assert_eq!(second.count(), 1);
-        let third = budget.try_acquire(2, 4);
+        let third = budget.try_acquire(workers_three, parallelism_five);
         assert_eq!(third.count(), 0);
 
         drop(second);
-        let fourth = budget.try_acquire(2, 4);
+        let fourth = budget.try_acquire(workers_three, parallelism_five);
         assert_eq!(fourth.count(), 1);
 
         drop(fourth);
         drop(first);
-        let after_drop = budget.try_acquire(4, 4);
-        assert_eq!(after_drop.count(), 4);
-        drop(after_drop);
+        let after_drop_a = budget.try_acquire(workers_four, parallelism_five);
+        let after_drop_b = budget.try_acquire(workers_two, parallelism_five);
+        assert_eq!(after_drop_a.count(), 3);
+        assert_eq!(after_drop_b.count(), 1);
+        drop(after_drop_b);
+        drop(after_drop_a);
 
-        let hard_capped = budget.try_acquire(
-            crate::swap::PARALLEL_HELPER_THREADS_MAX + 10,
-            crate::swap::PARALLEL_HELPER_THREADS_MAX + 10,
-        );
-        assert_eq!(hard_capped.count(), crate::swap::PARALLEL_HELPER_THREADS_MAX);
-        drop(hard_capped);
+        let mut held = Vec::new();
+        let mut total_granted = 0_usize;
+        for _ in 0..=crate::swap::PARALLEL_HELPER_THREADS_MAX {
+            let slots = budget.try_acquire(workers_four, parallelism_huge);
+            let granted = slots.count();
+            if granted == 0 {
+                break;
+            }
+            total_granted += granted;
+            held.push(slots);
+        }
+        assert_eq!(total_granted, crate::swap::PARALLEL_HELPER_THREADS_MAX);
+        assert_eq!(budget.try_acquire(workers_two, parallelism_huge).count(), 0);
+        drop(held);
         assert_eq!(budget.in_use.load(std::sync::atomic::Ordering::Acquire), 0);
     }
 
