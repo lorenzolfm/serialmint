@@ -44,6 +44,8 @@ const _: () = assert!(LIST_PAGE_SIZE_USIZE == 100);
 const _: () = assert!(LIST_PAGES_PER_DIRECTION_MAX >= 1);
 const _: () = assert!(LIST_PAGES_PER_DIRECTION_MAX * 2 == LIST_PAGES_MAX);
 const _: () = assert!(LIST_SCAN_REVERSE_BUDGET.as_nanos() < LIST_SCAN_TIMEOUT.as_nanos());
+const _: () = assert!(TLS_CERTIFICATE_BYTES_MAX == 32_768);
+const _: () = assert!(TLS_CERTIFICATE_BASE64_BYTES_MAX == 43_692);
 
 #[expect(
     clippy::allow_attributes,
@@ -679,13 +681,13 @@ struct FakeState {
     next_settle_index: i64,
     fail_with: Option<String>,
     invoices: Vec<FakeInvoice>,
+    settled: Vec<features::mint::SettledInvoice>,
 }
 
 struct FakeInvoice {
     payment_hash: database::queries::mint_quotes::PaymentHash,
     amount_satoshis: u64,
     memo: String,
-    settled: Option<(database::types::PositiveBigint, u64)>,
 }
 
 pub struct FakeLightning {
@@ -730,18 +732,11 @@ impl FakeLightning {
         state.next_settle_index += 1;
         let settle_index = database::types::PositiveBigint::try_from(state.next_settle_index)
             .unwrap_or_else(|_| unreachable!("settle_index is positive"));
-        let invoice =
-            state.invoices.iter_mut().find(|invoice| invoice.payment_hash == payment_hash);
-        if let Some(invoice) = invoice {
-            invoice.settled = Some((settle_index, amount_paid_satoshis));
-        } else {
-            state.invoices.push(FakeInvoice {
-                payment_hash,
-                amount_satoshis: amount_paid_satoshis,
-                memo: String::new(),
-                settled: Some((settle_index, amount_paid_satoshis)),
-            });
-        }
+        state.settled.push(features::mint::SettledInvoice {
+            payment_hash,
+            amount_paid_satoshis,
+            settle_index,
+        });
         u64::try_from(*settle_index).unwrap_or_else(|_| unreachable!("positive i64 fits in u64"))
     }
 
@@ -783,7 +778,7 @@ impl Lightning for FakeLightning {
             let raw = format!("lnbcrt{amount_satoshis}n1p0fake{suffix}");
             let bolt11 = database::queries::mint_quotes::Bolt11Invoice::new(raw)
                 .unwrap_or_else(|error| unreachable!("fake invoice is valid bolt11: {error}"));
-            state.invoices.push(FakeInvoice { payment_hash, amount_satoshis, memo, settled: None });
+            state.invoices.push(FakeInvoice { payment_hash, amount_satoshis, memo });
             Ok(CreatedInvoice { request: bolt11, payment_hash })
         })
     }
@@ -804,18 +799,14 @@ impl Lightning for FakeLightning {
                 return Err(LightningError::Rpc(message.clone()));
             }
             let mut settled: Vec<_> = state
-                .invoices
+                .settled
                 .iter()
-                .filter_map(|invoice| {
-                    let (index, amount_paid_satoshis) = invoice.settled?;
-                    let index_u64 = u64::try_from(*index)
-                        .unwrap_or_else(|_| unreachable!("non_negative_bigint fits in u64"));
-                    (index_u64 > settle_index).then_some(features::mint::SettledInvoice {
-                        payment_hash: invoice.payment_hash,
-                        amount_paid_satoshis,
-                        settle_index: index,
-                    })
+                .filter(|invoice| {
+                    let index_u64 = u64::try_from(*invoice.settle_index)
+                        .unwrap_or_else(|_| unreachable!("positive_bigint fits in u64"));
+                    index_u64 > settle_index
                 })
+                .copied()
                 .collect();
             settled.sort_unstable_by_key(|invoice| *invoice.settle_index);
             settled.truncate(features::mint::SETTLED_BATCH_MAX);
@@ -1079,9 +1070,26 @@ mod tests {
             inverted_pem.parse::<crate::lightning::LndTlsCertificate>(),
             Err(crate::lightning::LndTlsCertificateError::NotPemCertificate)
         );
-        let oversized = "A".repeat(crate::lightning::TLS_CERTIFICATE_BASE64_BYTES_MAX + 4);
+        let header = "-----BEGIN CERTIFICATE-----\n";
+        let footer = "\n-----END CERTIFICATE-----\n";
+        let max_body = "A".repeat(32_768 - header.len() - footer.len());
+        let max_pem = format!("{header}{max_body}{footer}");
+        assert_eq!(max_pem.len(), 32_768);
+        let max_encoded = base64::engine::general_purpose::STANDARD.encode(&max_pem);
+        assert_eq!(max_encoded.len(), 43_692);
         assert_eq!(
-            oversized.parse::<crate::lightning::LndTlsCertificate>(),
+            max_encoded.parse::<crate::lightning::LndTlsCertificate>().unwrap().pem_bytes(),
+            max_pem.as_bytes()
+        );
+        let too_large_pem = format!("{header}{max_body}A{footer}");
+        let too_large_encoded = base64::engine::general_purpose::STANDARD.encode(&too_large_pem);
+        assert_eq!(
+            too_large_encoded.parse::<crate::lightning::LndTlsCertificate>(),
+            Err(crate::lightning::LndTlsCertificateError::TooLarge)
+        );
+        let oversized_raw = "!".repeat(43_693);
+        assert_eq!(
+            oversized_raw.parse::<crate::lightning::LndTlsCertificate>(),
             Err(crate::lightning::LndTlsCertificateError::TooLarge)
         );
 
@@ -1090,6 +1098,11 @@ mod tests {
         let metadata = macaroon.metadata_value();
         assert!(metadata.is_sensitive());
         assert!(!format!("{metadata:?}").contains("020103abcd"));
+        assert!("a".repeat(8192).parse::<crate::lightning::LndMacaroon>().is_ok());
+        assert_eq!(
+            "a".repeat(8194).parse::<crate::lightning::LndMacaroon>().unwrap_err(),
+            crate::lightning::LndMacaroonError::TooLong
+        );
         assert_eq!(
             "".parse::<crate::lightning::LndMacaroon>().unwrap_err(),
             crate::lightning::LndMacaroonError::Empty
@@ -1170,6 +1183,15 @@ mod tests {
             .unwrap();
         assert_eq!(first.request.as_str(), "lnbcrt50n1p0mckp");
         assert_eq!(second.request.as_str(), "lnbcrt75n1p0mckz");
+        {
+            let guard = invoices.lock().unwrap();
+            assert_eq!(guard[0].memo, "one");
+            assert_eq!(guard[0].value, 50);
+            assert_eq!(guard[0].expiry, 600);
+            assert_eq!(guard[1].memo, "two");
+            assert_eq!(guard[1].value, 75);
+            assert_eq!(guard[1].expiry, 600);
+        }
 
         assert_eq!(client.settled_invoices_after(0).await.unwrap(), Vec::new());
 
@@ -1462,6 +1484,34 @@ mod tests {
         let (client, server) = start_mock_lnd(mock).await;
         let error = client.settled_invoices_after(1).await.unwrap_err();
         assert!(matches!(error, crate::lightning::LightningError::InvalidResponse(_)), "{error:?}");
+        server.abort();
+
+        let over_batch: Vec<_> = (1_u64..=101)
+            .map(|index| {
+                let mut r_hash = vec![0_u8; 32];
+                r_hash[24..32].copy_from_slice(&index.to_be_bytes());
+                crate::lightning::lnrpc::Invoice {
+                    r_hash,
+                    value: 10,
+                    payment_request: "lnbcrt10n1p0cap".to_owned(),
+                    expiry: 600,
+                    settle_index: index,
+                    amt_paid_sat: 10,
+                    state: crate::lightning::lnrpc::invoice::InvoiceState::Settled.into(),
+                    ..Default::default()
+                }
+            })
+            .collect();
+        let (client, server) =
+            start_mock_lnd(MockLnd::new(std::sync::Arc::new(std::sync::Mutex::new(over_batch))))
+                .await;
+        let capped = client.settled_invoices_after(0).await.unwrap();
+        assert_eq!(capped.len(), features::mint::SETTLED_BATCH_MAX);
+        assert_eq!(*capped[0].settle_index, 1);
+        assert_eq!(
+            *capped[features::mint::SETTLED_BATCH_MAX - 1].settle_index,
+            i64::try_from(features::mint::SETTLED_BATCH_MAX).unwrap()
+        );
         server.abort();
     }
 

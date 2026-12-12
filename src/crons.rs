@@ -71,14 +71,17 @@ pub const SETTLE_MINT_INVOICES: crate::cron::Cron = crate::cron::Cron::new(
                 return Ok(crate::cron::JobEnd::Interrupted);
             }
             let outcome = settle_mint_invoices_once(&context).await?;
-            if outcome.credited > 0 {
-                tracing::info!(
-                    credited = outcome.credited,
-                    cursor = ?outcome.cursor,
-                    "settled mint invoices"
-                );
-            } else {
-                tracing::debug!(cursor = ?outcome.cursor, "checked settled mint invoices");
+            match outcome.credited {
+                0 => {
+                    tracing::debug!(cursor = ?outcome.cursor, "checked settled mint invoices");
+                },
+                credited => {
+                    tracing::info!(
+                        credited,
+                        cursor = ?outcome.cursor,
+                        "settled mint invoices"
+                    );
+                },
             }
             Ok(crate::cron::JobEnd::Finished)
         })

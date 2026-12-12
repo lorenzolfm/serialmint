@@ -68,6 +68,21 @@ async fn mint_quote_outbox_watch_settle_mint_dleq_and_swap_end_to_end() {
     assert_eq!(invoice_amount, 10);
     assert_eq!(invoice_memo, "mint e2e");
 
+    let (status, empty_description_quote) = post_json(
+        &served,
+        "/v1/mint/quote/bolt11",
+        &serde_json::json!({
+            "amount": 4,
+            "unit": "sat",
+            "description": "",
+        }),
+    )
+    .await;
+    assert_eq!(status, axum::http::StatusCode::OK, "{empty_description_quote}");
+    let (_, empty_amount, empty_memo) = lightning.last_invoice().unwrap();
+    assert_eq!(empty_amount, 4);
+    assert_eq!(empty_memo, "");
+
     let quote_path = format!("/v1/mint/quote/bolt11/{quote_id}");
     let (status, polled) = crate::serve::rest_keysets_tests::get_json(&served, &quote_path).await;
     assert_eq!(status, axum::http::StatusCode::OK);
@@ -93,6 +108,8 @@ async fn mint_quote_outbox_watch_settle_mint_dleq_and_swap_end_to_end() {
     assert_eq!(settle_index, 1);
     let settled = served.settle_mint_invoices().await.unwrap();
     assert_eq!(settled, features::mint::PaidOutcome { credited: 1, cursor: Some(1) });
+    let repolled = served.settle_mint_invoices().await.unwrap();
+    assert_eq!(repolled, features::mint::PaidOutcome { credited: 0, cursor: None });
 
     let (status, paid_quote) =
         crate::serve::rest_keysets_tests::get_json(&served, &quote_path).await;

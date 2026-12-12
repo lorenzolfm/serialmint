@@ -34,15 +34,15 @@ impl std::fmt::Debug for QuoteDigest {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct InvalidQuoteDigest;
+pub struct InvalidQuoteDigestError;
 
-impl std::fmt::Display for InvalidQuoteDigest {
+impl std::fmt::Display for InvalidQuoteDigestError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str("is not 64 lowercase hexadecimal characters")
     }
 }
 
-impl std::error::Error for InvalidQuoteDigest {}
+impl std::error::Error for InvalidQuoteDigestError {}
 
 impl QuoteDigest {
     #[must_use]
@@ -55,8 +55,8 @@ impl QuoteDigest {
         encode_lower_hex(&self.0)
     }
 
-    pub fn from_hex(text: &str) -> Result<Self, InvalidQuoteDigest> {
-        decode_lower_hex_32(text).map(Self).ok_or(InvalidQuoteDigest)
+    pub fn from_hex(text: &str) -> Result<Self, InvalidQuoteDigestError> {
+        decode_lower_hex_32(text).map(Self).ok_or(InvalidQuoteDigestError)
     }
 }
 
@@ -109,16 +109,6 @@ impl PaymentHash {
     #[must_use]
     pub const fn new(bytes: [u8; DIGEST_BYTES]) -> Self {
         Self(bytes)
-    }
-
-    #[must_use]
-    pub const fn as_bytes(&self) -> &[u8; DIGEST_BYTES] {
-        &self.0
-    }
-
-    #[must_use]
-    pub fn to_hex(self) -> String {
-        encode_lower_hex(&self.0)
     }
 }
 
@@ -188,11 +178,6 @@ impl Bolt11Invoice {
     #[must_use]
     pub fn as_str(&self) -> &str {
         &self.0
-    }
-
-    #[must_use]
-    pub fn into_string(self) -> String {
-        self.0
     }
 }
 
@@ -285,19 +270,19 @@ impl QuoteDescription {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct MintQuoteInvoice {
+struct MintQuoteInvoice {
     request: Bolt11Invoice,
     payment_hash: PaymentHash,
 }
 
 impl MintQuoteInvoice {
     #[must_use]
-    pub const fn request(&self) -> &Bolt11Invoice {
+    const fn request(&self) -> &Bolt11Invoice {
         &self.request
     }
 
     #[must_use]
-    pub const fn payment_hash(&self) -> PaymentHash {
+    const fn payment_hash(&self) -> PaymentHash {
         self.payment_hash
     }
 }
@@ -394,28 +379,13 @@ impl UnpaidQuote {
     }
 
     #[must_use]
-    pub fn description(&self) -> Option<&str> {
-        self.core.description.as_ref().map(QuoteDescription::as_str)
-    }
-
-    #[must_use]
     pub const fn created_at(&self) -> time::OffsetDateTime {
         self.core.created_at
     }
 
     #[must_use]
-    pub const fn expires_at(&self) -> time::OffsetDateTime {
-        self.core.expires_at
-    }
-
-    #[must_use]
     pub const fn updated_at(&self) -> time::OffsetDateTime {
         self.core.updated_at
-    }
-
-    #[must_use]
-    pub const fn invoice(&self) -> &MintQuoteInvoice {
-        &self.invoice
     }
 
     #[must_use]
@@ -455,43 +425,13 @@ impl PaidQuote {
     }
 
     #[must_use]
-    pub const fn amount(&self) -> std::num::NonZeroU64 {
-        self.core.amount
-    }
-
-    #[must_use]
-    pub fn description(&self) -> Option<&str> {
-        self.core.description.as_ref().map(QuoteDescription::as_str)
-    }
-
-    #[must_use]
-    pub const fn created_at(&self) -> time::OffsetDateTime {
-        self.core.created_at
-    }
-
-    #[must_use]
-    pub const fn expires_at(&self) -> time::OffsetDateTime {
-        self.core.expires_at
-    }
-
-    #[must_use]
     pub const fn updated_at(&self) -> time::OffsetDateTime {
         self.core.updated_at
     }
 
     #[must_use]
-    pub const fn invoice(&self) -> &MintQuoteInvoice {
-        &self.invoice
-    }
-
-    #[must_use]
     pub const fn request(&self) -> &Bolt11Invoice {
         self.invoice.request()
-    }
-
-    #[must_use]
-    pub const fn payment_hash(&self) -> PaymentHash {
-        self.invoice.payment_hash()
     }
 
     #[must_use]
@@ -525,8 +465,6 @@ pub struct IssuedQuote {
     core: QuoteCore,
     invoice: MintQuoteInvoice,
     amount_paid: std::num::NonZeroU64,
-    paid_at: time::OffsetDateTime,
-    issued_at: time::OffsetDateTime,
 }
 
 impl IssuedQuote {
@@ -536,53 +474,13 @@ impl IssuedQuote {
     }
 
     #[must_use]
-    pub const fn quote_digest(&self) -> QuoteDigest {
-        self.core.quote_digest
-    }
-
-    #[must_use]
-    pub const fn unit(&self) -> crate::queries::keysets::MintUnit {
-        self.core.unit
-    }
-
-    #[must_use]
-    pub const fn amount(&self) -> std::num::NonZeroU64 {
-        self.core.amount
-    }
-
-    #[must_use]
-    pub fn description(&self) -> Option<&str> {
-        self.core.description.as_ref().map(QuoteDescription::as_str)
-    }
-
-    #[must_use]
-    pub const fn created_at(&self) -> time::OffsetDateTime {
-        self.core.created_at
-    }
-
-    #[must_use]
-    pub const fn expires_at(&self) -> time::OffsetDateTime {
-        self.core.expires_at
-    }
-
-    #[must_use]
     pub const fn updated_at(&self) -> time::OffsetDateTime {
         self.core.updated_at
     }
 
     #[must_use]
-    pub const fn invoice(&self) -> &MintQuoteInvoice {
-        &self.invoice
-    }
-
-    #[must_use]
     pub const fn request(&self) -> &Bolt11Invoice {
         self.invoice.request()
-    }
-
-    #[must_use]
-    pub const fn payment_hash(&self) -> PaymentHash {
-        self.invoice.payment_hash()
     }
 
     #[must_use]
@@ -593,16 +491,6 @@ impl IssuedQuote {
     #[must_use]
     pub const fn amount_issued(&self) -> std::num::NonZeroU64 {
         self.amount_paid
-    }
-
-    #[must_use]
-    pub const fn paid_at(&self) -> time::OffsetDateTime {
-        self.paid_at
-    }
-
-    #[must_use]
-    pub const fn issued_at(&self) -> time::OffsetDateTime {
-        self.issued_at
     }
 }
 
@@ -669,16 +557,6 @@ impl MintQuote {
     }
 
     #[must_use]
-    pub fn description(&self) -> Option<&str> {
-        self.core().description.as_ref().map(QuoteDescription::as_str)
-    }
-
-    #[must_use]
-    pub const fn created_at(&self) -> time::OffsetDateTime {
-        self.core().created_at
-    }
-
-    #[must_use]
     pub const fn expires_at(&self) -> time::OffsetDateTime {
         self.core().expires_at
     }
@@ -686,32 +564,6 @@ impl MintQuote {
     #[must_use]
     pub const fn updated_at(&self) -> time::OffsetDateTime {
         self.core().updated_at
-    }
-
-    #[must_use]
-    pub const fn invoice(&self) -> Option<&MintQuoteInvoice> {
-        match self {
-            Self::AwaitingInvoice(_) => None,
-            Self::Unpaid(quote) => Some(&quote.invoice),
-            Self::Paid(quote) => Some(&quote.invoice),
-            Self::Issued(quote) => Some(&quote.invoice),
-        }
-    }
-
-    #[must_use]
-    pub const fn request(&self) -> Option<&Bolt11Invoice> {
-        match self.invoice() {
-            Some(invoice) => Some(invoice.request()),
-            None => None,
-        }
-    }
-
-    #[must_use]
-    pub const fn payment_hash(&self) -> Option<PaymentHash> {
-        match self.invoice() {
-            Some(invoice) => Some(invoice.payment_hash()),
-            None => None,
-        }
     }
 
     #[must_use]
@@ -731,31 +583,6 @@ impl MintQuote {
             Self::Issued(quote) => quote.amount_paid.get(),
         }
     }
-
-    #[must_use]
-    pub const fn mintable_amount(&self) -> u64 {
-        match self {
-            Self::Paid(quote) => quote.mintable_amount().get(),
-            Self::AwaitingInvoice(_) | Self::Unpaid(_) | Self::Issued(_) => 0,
-        }
-    }
-
-    #[must_use]
-    pub const fn paid_at(&self) -> Option<time::OffsetDateTime> {
-        match self {
-            Self::AwaitingInvoice(_) | Self::Unpaid(_) => None,
-            Self::Paid(quote) => Some(quote.paid_at),
-            Self::Issued(quote) => Some(quote.paid_at),
-        }
-    }
-
-    #[must_use]
-    pub const fn issued_at(&self) -> Option<time::OffsetDateTime> {
-        match self {
-            Self::Issued(quote) => Some(quote.issued_at),
-            Self::AwaitingInvoice(_) | Self::Unpaid(_) | Self::Paid(_) => None,
-        }
-    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -770,14 +597,6 @@ impl RecordedIssuance {
         match self {
             Self::Partial(quote) => quote.amount_issued,
             Self::Full(quote) => quote.amount_paid.get(),
-        }
-    }
-
-    #[must_use]
-    pub fn into_quote(self) -> MintQuote {
-        match self {
-            Self::Partial(quote) => MintQuote::Paid(quote),
-            Self::Full(quote) => MintQuote::Issued(quote),
         }
     }
 }
@@ -802,7 +621,7 @@ struct Row {
 }
 
 impl Row {
-    fn into_mint_quote(self) -> Result<MintQuote, crate::Error> {
+    fn into_mint_quote(self) -> MintQuote {
         let Self {
             id,
             quote_sha256,
@@ -830,27 +649,20 @@ impl Row {
         let invoice = match (request, payment_hash) {
             (None, None) => None,
             (Some(request), Some(payment_hash)) => Some(MintQuoteInvoice { request, payment_hash }),
-            _ => {
-                return Err(deserialization_error(
-                    "mint_quote has mismatched request and payment_hash",
-                ));
+            (None, Some(_)) | (Some(_), None) => {
+                unreachable!("SQL enforces mint_quotes_request_and_payment_hash")
             },
         };
-        let description = description
-            .map(|text| {
-                QuoteDescription::new(text.into_string()).map_err(|error| {
-                    deserialization_error(&format!("mint_quote description is invalid: {error}"))
-                })
+        let description = description.map(|text| {
+            QuoteDescription::new(text.into_string()).unwrap_or_else(|error| {
+                unreachable!("SQL enforces mint_quotes_description_length_max: {error}")
             })
-            .transpose()?;
-        if created_at < time::OffsetDateTime::UNIX_EPOCH
-            || expires_at <= created_at
-            || updated_at < created_at
-            || amount_paid > amount.get()
-            || amount_issued > amount_paid
-        {
-            return Err(deserialization_error("mint_quote violates core invariants"));
-        }
+        });
+        assert!(created_at >= time::OffsetDateTime::UNIX_EPOCH, "mint_quotes_timestamp_order");
+        assert!(expires_at > created_at, "mint_quotes_timestamp_order");
+        assert!(updated_at >= created_at, "mint_quotes_timestamp_order");
+        assert!(amount_paid <= amount.get(), "mint_quotes_amounts");
+        assert!(amount_issued <= amount_paid, "mint_quotes_amounts");
         let core = QuoteCore {
             id,
             quote_digest: quote_sha256,
@@ -862,52 +674,36 @@ impl Row {
             updated_at,
         };
         match (invoice, paid_at, issued_at) {
-            (None, None, None) if amount_paid == 0 && amount_issued == 0 => {
-                Ok(MintQuote::AwaitingInvoice(AwaitingInvoiceQuote { core }))
+            (None, None, None) => {
+                assert_eq!(amount_paid, 0, "mint_quotes_paid_state");
+                assert_eq!(amount_issued, 0, "mint_quotes_amounts");
+                MintQuote::AwaitingInvoice(AwaitingInvoiceQuote { core })
             },
-            (Some(invoice), None, None) if amount_paid == 0 && amount_issued == 0 => {
-                Ok(MintQuote::Unpaid(UnpaidQuote { core, invoice }))
+            (Some(invoice), None, None) => {
+                assert_eq!(amount_paid, 0, "mint_quotes_paid_state");
+                assert_eq!(amount_issued, 0, "mint_quotes_amounts");
+                MintQuote::Unpaid(UnpaidQuote { core, invoice })
             },
-            (Some(invoice), Some(paid_at), None)
-                if amount_paid > 0
-                    && amount_issued < amount_paid
-                    && paid_at >= created_at
-                    && updated_at >= paid_at =>
-            {
+            (Some(invoice), Some(paid_at), None) => {
                 let amount_paid = std::num::NonZeroU64::new(amount_paid)
-                    .unwrap_or_else(|| unreachable!("guarded amount_paid > 0"));
-                Ok(MintQuote::Paid(PaidQuote {
-                    core,
-                    invoice,
-                    amount_paid,
-                    amount_issued,
-                    paid_at,
-                }))
+                    .unwrap_or_else(|| unreachable!("SQL enforces mint_quotes_paid_state"));
+                assert!(amount_issued < amount_paid.get(), "mint_quotes_issued_state");
+                assert!(paid_at >= created_at, "mint_quotes_paid_state");
+                assert!(updated_at >= paid_at, "mint_quotes_timestamp_order");
+                MintQuote::Paid(PaidQuote { core, invoice, amount_paid, amount_issued, paid_at })
             },
-            (Some(invoice), Some(paid_at), Some(issued_at))
-                if amount_paid > 0
-                    && amount_issued == amount_paid
-                    && paid_at >= created_at
-                    && issued_at >= paid_at
-                    && updated_at >= issued_at =>
-            {
+            (Some(invoice), Some(paid_at), Some(issued_at)) => {
                 let amount_paid = std::num::NonZeroU64::new(amount_paid)
-                    .unwrap_or_else(|| unreachable!("guarded amount_paid > 0"));
-                Ok(MintQuote::Issued(IssuedQuote {
-                    core,
-                    invoice,
-                    amount_paid,
-                    paid_at,
-                    issued_at,
-                }))
+                    .unwrap_or_else(|| unreachable!("SQL enforces mint_quotes_paid_state"));
+                assert_eq!(amount_issued, amount_paid.get(), "mint_quotes_issued_state");
+                assert!(paid_at >= created_at, "mint_quotes_paid_state");
+                assert!(issued_at >= paid_at, "mint_quotes_issued_state");
+                assert!(updated_at >= issued_at, "mint_quotes_timestamp_order");
+                MintQuote::Issued(IssuedQuote { core, invoice, amount_paid })
             },
-            _ => Err(deserialization_error("mint_quote violates state invariants")),
+            _ => unreachable!("SQL enforces mint_quotes_paid_state and mint_quotes_issued_state"),
         }
     }
-}
-
-fn deserialization_error(message: &str) -> crate::Error {
-    crate::Error::Query(diesel::result::Error::DeserializationError(message.to_owned().into()))
 }
 
 fn next_updated_at(
@@ -915,7 +711,7 @@ fn next_updated_at(
     minimum: time::OffsetDateTime,
 ) -> time::OffsetDateTime {
     let floor = previous + time::Duration::SECOND;
-    let next = if minimum >= floor { minimum } else { floor };
+    let next = minimum.max(floor);
     assert!(next.unix_timestamp() > previous.unix_timestamp());
     assert!(next >= minimum);
     next
@@ -958,7 +754,7 @@ pub async fn create(
         .await?;
     let expected_amount =
         u64::try_from(*amount).unwrap_or_else(|_| unreachable!("positive_bigint fits in u64"));
-    match row.into_mint_quote()? {
+    match row.into_mint_quote() {
         MintQuote::AwaitingInvoice(quote) => {
             assert_eq!(quote.quote_digest(), quote_digest);
             assert_eq!(quote.unit(), unit);
@@ -967,7 +763,7 @@ pub async fn create(
             assert!(quote.expires_at() > quote.created_at());
             Ok(quote)
         },
-        _ => Err(deserialization_error("created mint_quote is not awaiting invoice")),
+        _ => unreachable!("created mint_quote is not awaiting invoice"),
     }
 }
 
@@ -980,7 +776,7 @@ pub async fn find_by_digest(
         .select(Row::as_select())
         .load_at_most_one(connection)
         .await?;
-    let quote = row.map(Row::into_mint_quote).transpose()?;
+    let quote = row.map(Row::into_mint_quote);
     if let Some(found) = &quote {
         assert_eq!(found.quote_digest(), quote_digest);
     }
@@ -1004,8 +800,7 @@ pub async fn find_by_digests(
         .select(Row::as_select())
         .load_at_most(connection, BATCH_MAX.get())
         .await?;
-    let quotes: Vec<MintQuote> =
-        rows.into_iter().map(Row::into_mint_quote).collect::<Result<_, _>>()?;
+    let quotes: Vec<MintQuote> = rows.into_iter().map(Row::into_mint_quote).collect();
     assert!(quotes.len() <= quote_digests.len());
     Ok(quotes)
 }
@@ -1027,8 +822,7 @@ pub async fn find_by_payment_hashes(
         .select(Row::as_select())
         .load_at_most(connection, BATCH_MAX.get())
         .await?;
-    let quotes: Vec<MintQuote> =
-        rows.into_iter().map(Row::into_mint_quote).collect::<Result<_, _>>()?;
+    let quotes: Vec<MintQuote> = rows.into_iter().map(Row::into_mint_quote).collect();
     assert!(quotes.len() <= payment_hashes.len());
     Ok(quotes)
 }
@@ -1054,7 +848,7 @@ pub async fn record_invoice(
         .returning(Row::as_select())
         .get_one(connection)
         .await?;
-    match row.into_mint_quote()? {
+    match row.into_mint_quote() {
         MintQuote::Unpaid(updated) => {
             assert_eq!(updated.id(), quote.id());
             assert_eq!(updated.request(), request);
@@ -1062,7 +856,7 @@ pub async fn record_invoice(
             assert!(updated.updated_at().unix_timestamp() > quote.updated_at().unix_timestamp());
             Ok(updated)
         },
-        _ => Err(deserialization_error("mint_quote after record_invoice is not unpaid")),
+        _ => unreachable!("mint_quote after record_invoice is not unpaid"),
     }
 }
 
@@ -1075,7 +869,7 @@ pub async fn mark_paid(
         u64::try_from(*amount_paid).unwrap_or_else(|_| unreachable!("positive_bigint fits in u64"));
     assert!(amount_paid_u64 <= quote.amount().get(), "amount_paid exceeds quoted amount");
     let now = connection.now();
-    let paid_at = if now.get() >= quote.created_at() { now.get() } else { quote.created_at() };
+    let paid_at = now.get().max(quote.created_at());
     let updated_at = next_updated_at(quote.updated_at(), paid_at);
     let amount_paid_stored = crate::types::NonNegativeBigint::try_from(*amount_paid)
         .unwrap_or_else(|_| unreachable!("positive_bigint is non-negative"));
@@ -1092,14 +886,14 @@ pub async fn mark_paid(
         .returning(Row::as_select())
         .get_one(connection)
         .await?;
-    match row.into_mint_quote()? {
+    match row.into_mint_quote() {
         MintQuote::Paid(updated) => {
             assert_eq!(updated.id(), quote.id());
             assert_eq!(updated.amount_paid().get(), amount_paid_u64);
             assert!(updated.updated_at().unix_timestamp() > quote.updated_at().unix_timestamp());
             Ok(updated)
         },
-        _ => Err(deserialization_error("mint_quote after mark_paid is not paid")),
+        _ => unreachable!("mint_quote after mark_paid is not paid"),
     }
 }
 
@@ -1114,7 +908,7 @@ pub async fn record_issuance(
     assert!(new_issued_u64 > quote.amount_issued(), "new_amount_issued must strictly increase");
     assert!(new_issued_u64 <= quote.amount_paid().get(), "new_amount_issued exceeds amount_paid");
     let now = connection.now();
-    let clamped_now = if now.get() >= paid_at { now.get() } else { paid_at };
+    let clamped_now = now.get().max(paid_at);
     let updated_at = next_updated_at(quote.updated_at(), clamped_now);
     let previous_issued = crate::types::NonNegativeBigint::try_from(
         i64::try_from(quote.amount_issued())
@@ -1139,7 +933,7 @@ pub async fn record_issuance(
         .returning(Row::as_select())
         .get_one(connection)
         .await?;
-    match row.into_mint_quote()? {
+    match row.into_mint_quote() {
         MintQuote::Paid(updated) => {
             assert_eq!(updated.id(), quote.id());
             assert_eq!(updated.amount_issued(), new_issued_u64);
@@ -1154,7 +948,7 @@ pub async fn record_issuance(
             assert!(updated.updated_at().unix_timestamp() > quote.updated_at().unix_timestamp());
             Ok(RecordedIssuance::Full(updated))
         },
-        _ => Err(deserialization_error("mint_quote after record_issuance is not paid or issued")),
+        _ => unreachable!("mint_quote after record_issuance is not paid or issued"),
     }
 }
 
@@ -1179,7 +973,7 @@ fn decode_lower_hex_32(text: &str) -> Option<[u8; DIGEST_BYTES]> {
     for (slot, pair) in bytes.iter_mut().zip(pairs) {
         let high = decode_lower_hex_nibble(pair[0])?;
         let low = decode_lower_hex_nibble(pair[1])?;
-        *slot = (high << 4) | low;
+        *slot = (high << 4) + low;
     }
     Some(bytes)
 }

@@ -25,20 +25,20 @@ impl std::fmt::Debug for QuoteId {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct InvalidQuoteId;
+pub struct InvalidQuoteIdError;
 
-impl std::fmt::Display for InvalidQuoteId {
+impl std::fmt::Display for InvalidQuoteIdError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str("is not a valid UUIDv7 mint quote id")
     }
 }
 
-impl std::error::Error for InvalidQuoteId {}
+impl std::error::Error for InvalidQuoteIdError {}
 
 impl QuoteId {
-    pub fn parse(text: &str) -> Result<Self, InvalidQuoteId> {
-        let parsed = uuid::Uuid::try_parse(text).map_err(|_| InvalidQuoteId)?;
-        let uuidv7 = database::types::Uuidv7::try_from(parsed).map_err(|_| InvalidQuoteId)?;
+    pub fn parse(text: &str) -> Result<Self, InvalidQuoteIdError> {
+        let parsed = uuid::Uuid::try_parse(text).map_err(|_| InvalidQuoteIdError)?;
+        let uuidv7 = database::types::Uuidv7::try_from(parsed).map_err(|_| InvalidQuoteIdError)?;
         Ok(Self(uuidv7))
     }
 
@@ -363,11 +363,9 @@ pub async fn paid(
                 slot.insert(invoice.amount_paid_satoshis);
                 unique_hashes.push(invoice.payment_hash);
             },
-            std::collections::hash_map::Entry::Occupied(mut slot) => {
-                let current = *slot.get();
-                if invoice.amount_paid_satoshis > current {
-                    slot.insert(invoice.amount_paid_satoshis);
-                }
+            std::collections::hash_map::Entry::Occupied(slot) => {
+                let entry = slot.into_mut();
+                *entry = (*entry).max(invoice.amount_paid_satoshis);
             },
         }
     }
@@ -1267,5 +1265,106 @@ mod tests {
         }
         assert_eq!(minted, 1);
         assert_eq!(already_issued, workers - 1);
+    }
+
+    #[tokio::test]
+    async fn mint_maps_blind_signature_unique_violation_to_already_signed() {
+        let (test_database, database, mint_keys, keyset) = setup(4).await;
+        let crate::mint::QuoteOutcome::Quoted { quote_id, .. } =
+            crate::mint::quote(&database, database::queries::keysets::MintUnit::Sat, 8, None)
+                .await
+                .unwrap()
+        else {
+            panic!("expected quoted");
+        };
+        let invoice =
+            database::queries::mint_quotes::Bolt11Invoice::new("lnbc80n1p0dup".to_owned()).unwrap();
+        let payment_hash = database::queries::mint_quotes::PaymentHash::new([0x66; 32]);
+        assert!(matches!(
+            crate::mint::record_invoice(&database, quote_id.digest(), invoice, payment_hash)
+                .await
+                .unwrap(),
+            crate::mint::RecordInvoiceOutcome::Recorded(_)
+        ));
+        let index_one = database::types::PositiveBigint::try_from(1).unwrap();
+        assert_eq!(
+            crate::mint::paid(
+                &database,
+                vec![crate::mint::SettledInvoice {
+                    payment_hash,
+                    amount_paid_satoshis: 8,
+                    settle_index: index_one,
+                }],
+            )
+            .await
+            .unwrap()
+            .credited,
+            1
+        );
+
+        let (output, _, _) = make_output(keyset.keyset_id().get(), 8, "dup-pk-race");
+        let secret_key = mint_keys.active_keyset_for(&keyset).unwrap();
+        let denomination = database::queries::Denomination::new(8).unwrap();
+        let signed =
+            cashu::sign_with_dleq(secret_key.secret_key(denomination), &output.blinded_message)
+                .unwrap();
+
+        let (client, connection) =
+            tokio_postgres::connect(test_database.url(), tokio_postgres::NoTls).await.unwrap();
+        let connection_task = tokio::spawn(async move {
+            connection.await.unwrap();
+        });
+        client.batch_execute("BEGIN").await.unwrap();
+        client
+            .execute(
+                "INSERT INTO blind_signatures (
+                   blinded_message, keyset_id, amount, blinded_signature,
+                   dleq_challenge, dleq_response, created_at
+                 ) VALUES ($1::bytea, $2, 8, $3::bytea, $4::bytea, $5::bytea, now())",
+                &[
+                    &output.blinded_message.to_compressed_bytes().as_slice(),
+                    &*keyset.id(),
+                    &signed.blinded_signature.to_compressed_bytes().as_slice(),
+                    &signed.dleq.e.to_bytes().as_slice(),
+                    &signed.dleq.s.to_bytes().as_slice(),
+                ],
+            )
+            .await
+            .unwrap();
+
+        let task = tokio::spawn({
+            let database = database.clone();
+            let mint_keys = std::sync::Arc::clone(&mint_keys);
+            let outputs = batch(vec![output]);
+            async move { crate::mint::mint(&database, &mint_keys, quote_id, outputs).await }
+        });
+
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let waiting: i64 = client
+                .query_one(
+                    "SELECT count(*) FROM pg_stat_activity
+                     WHERE datname = current_database()
+                       AND pid <> pg_backend_pid()
+                       AND wait_event_type = 'Lock'",
+                    &[],
+                )
+                .await
+                .unwrap()
+                .get(0);
+            if waiting > 0 {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for mint commit INSERT to block on unique-index lock"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        client.batch_execute("COMMIT").await.unwrap();
+        drop(client);
+        connection_task.await.unwrap();
+
+        assert_eq!(task.await.unwrap().unwrap(), crate::mint::MintOutcome::AlreadySigned);
     }
 }
