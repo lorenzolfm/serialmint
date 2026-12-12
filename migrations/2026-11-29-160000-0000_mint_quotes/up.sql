@@ -1,6 +1,6 @@
 CREATE DOMAIN bolt11 AS TEXT
   CONSTRAINT bolt11_format CHECK (
-    VALUE ~ '^ln(bcrt|tbs|bc|tb|sb)([0-9]+[munp]?)?1[0-9a-z]+$'
+    VALUE ~ '^ln(bcrt|tbs|bc|tb|sb)([0-9]+[munp]?)?1[02-9ac-hj-np-z]+$'
     AND octet_length(VALUE) <= 4096
   );
 

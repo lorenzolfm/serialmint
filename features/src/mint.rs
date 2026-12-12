@@ -896,10 +896,9 @@ mod tests {
             crate::mint::MintOutcome::NotPaid
         );
 
-        let invoice = database::queries::mint_quotes::Bolt11Invoice::new(
-            "lnbc100n1p0mintfeaturetest".to_owned(),
-        )
-        .unwrap();
+        let invoice =
+            database::queries::mint_quotes::Bolt11Invoice::new("lnbc100n1p0featuretest".to_owned())
+                .unwrap();
         let payment_hash = database::queries::mint_quotes::PaymentHash::new([0x33; 32]);
         let recorded = crate::mint::record_invoice(
             &database,
@@ -1117,7 +1116,7 @@ mod tests {
             panic!("expected quoted");
         };
         let invoice =
-            database::queries::mint_quotes::Bolt11Invoice::new("lnbc80n1p0errors".to_owned())
+            database::queries::mint_quotes::Bolt11Invoice::new("lnbc80n1p0errs".to_owned())
                 .unwrap();
         let payment_hash = database::queries::mint_quotes::PaymentHash::new([0x66; 32]);
         let unknown_hash = database::queries::mint_quotes::PaymentHash::new([0x77; 32]);

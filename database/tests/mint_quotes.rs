@@ -44,8 +44,7 @@ async fn mint_quote_lifecycle_and_lightning_cursor_advance_monotonically() {
     assert_eq!(created.updated_at(), fixed);
 
     let invoice =
-        database::queries::mint_quotes::Bolt11Invoice::new("lnbc1000n1p0testinvoice".to_owned())
-            .unwrap();
+        database::queries::mint_quotes::Bolt11Invoice::new("lnbc1000n1p0testq".to_owned()).unwrap();
     let payment_hash = database::queries::mint_quotes::PaymentHash::new([0xab; 32]);
     let created_for_invoice = created.clone();
     let invoice_clone = invoice.clone();
