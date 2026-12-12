@@ -1,6 +1,6 @@
 test_tool = "nextest"
 
-test_workspace = false
+test_workspace = true
 
 minimum_test_timeout = 300
 
