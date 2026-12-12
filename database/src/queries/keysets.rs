@@ -570,12 +570,6 @@ pub struct RotatedKeyset {
 
 #[derive(Clone, Copy, diesel::deserialize::Queryable, diesel::expression::Selectable)]
 #[diesel(table_name = crate::schema::keysets, check_for_backend(diesel::pg::Pg))]
-struct KeysetIdRow {
-    keyset_id: KeysetIdV2,
-}
-
-#[derive(Clone, Copy, diesel::deserialize::Queryable, diesel::expression::Selectable)]
-#[diesel(table_name = crate::schema::keysets, check_for_backend(diesel::pg::Pg))]
 struct ActiveRow {
     id: crate::types::KeysetRowId,
     keyset_id: KeysetIdV2,
@@ -728,27 +722,32 @@ pub async fn find_by_keyset_ids(
         rows.len() <= keyset_ids.len(),
         "keysets_keyset_id_unique guarantees at most one row per queried keyset_id"
     );
-    Ok(rows.into_iter().map(Row::into_keyset).collect())
+    let keysets: Vec<Keyset> = rows.into_iter().map(Row::into_keyset).collect();
+    for keyset in &keysets {
+        assert!(
+            keyset_ids.contains(&keyset.keyset_id()),
+            "returned keyset {} was not in queried keyset_ids",
+            keyset.keyset_id()
+        );
+    }
+    for unit in MintUnit::ALL {
+        assert!(
+            keysets.iter().filter(|keyset| keyset.unit() == unit && keyset.is_active()).count()
+                <= 1,
+            "keysets_one_active_per_unit: {unit}"
+        );
+    }
+    Ok(keysets)
 }
 
-pub async fn find_active_ids_by_keyset_ids(
+pub async fn is_active(
     connection: &mut crate::ReadConnection<'_>,
-    keyset_ids: &crate::queries::NonEmptyBatch<KeysetIdV2, KEYSET_COUNT_MAX_USIZE>,
-) -> Result<Vec<KeysetIdV2>, crate::Error> {
-    let limit = u16::try_from(keyset_ids.len())
-        .unwrap_or_else(|_| unreachable!("KEYSET_COUNT_MAX_USIZE fits in u16"));
-    let rows: Vec<KeysetIdRow> = crate::schema::keysets::table
-        .filter(crate::schema::keysets::keyset_id.eq_any(keyset_ids.iter().copied()))
-        .filter(crate::schema::keysets::active.is_not_null())
-        .select(KeysetIdRow::as_select())
-        .load_at_most(connection, limit)
-        .await?;
-    assert!(
-        rows.len() <= keyset_ids.len(),
-        "keysets_keyset_id_unique guarantees at most one active row per queried keyset_id"
-    );
-    assert!(rows.len() <= MintUnit::ALL.len(), "keysets_one_active_per_unit");
-    Ok(rows.into_iter().map(|row| row.keyset_id).collect())
+    id: crate::types::KeysetRowId,
+) -> Result<bool, crate::Error> {
+    assert!(*id > 0, "keysets.id is GENERATED ALWAYS AS IDENTITY starting at 1");
+    let active =
+        crate::schema::keysets::table.find(id).filter(crate::schema::keysets::active.is_not_null());
+    diesel::select(diesel::dsl::exists(active)).load_one(connection).await
 }
 
 pub async fn find_active(

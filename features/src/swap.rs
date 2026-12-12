@@ -121,8 +121,8 @@ enum StageOutcome {
 }
 
 struct ResolvedSwap {
-    input_keysets: SwapBatch<database::queries::keysets::Keyset>,
-    output_keysets: SwapBatch<database::queries::keysets::ActiveKeyset>,
+    input_keysets: SwapBatch<crate::keysets::CachedKeyset>,
+    output_keyset: database::queries::keysets::ActiveKeyset,
     fee: u64,
 }
 
@@ -136,7 +136,7 @@ struct SignedSwap {
     new_signatures: SwapBatch<database::queries::blind_signatures::NewBlindSignature>,
     issued: Vec<IssuedSignature>,
     hashed_secrets: SwapBatch<cashu::Point>,
-    output_keyset_ids: KeysetLookupBatch,
+    output_keyset: database::queries::keysets::ActiveKeyset,
 }
 
 enum VerifyAndSignOutcome {
@@ -146,7 +146,7 @@ enum VerifyAndSignOutcome {
 
 enum CommitOutcome {
     Committed,
-    InactiveKeysets(KeysetLookupBatch),
+    InactiveKeyset,
 }
 
 fn stage_swap(
@@ -244,8 +244,10 @@ async fn resolve_keysets(
     mint_keys: &crate::keysets::MintKeys,
     staged: &StagedSwap,
 ) -> Result<ResolveOutcome, database::Error> {
-    let (mut keysets, missing) = mint_keys.cached_metadata(&staged.distinct_keyset_ids);
-    if !missing.is_empty() {
+    let (cached, missing) = mint_keys.cached_metadata(&staged.distinct_keyset_ids);
+    let keysets = if missing.is_empty() {
+        cached
+    } else {
         let missing = KeysetLookupBatch::try_from_vec(missing).unwrap_or_else(|_| {
             unreachable!("missing is a non-empty subset of distinct_keyset_ids")
         });
@@ -255,13 +257,12 @@ async fn resolve_keysets(
             })
             .await?;
         mint_keys.cache_metadata(&loaded);
-        for keyset in loaded {
-            assert!(keysets.insert(keyset.keyset_id(), keyset).is_none());
-        }
-    }
+        let (refreshed, _) = mint_keys.cached_metadata(&staged.distinct_keyset_ids);
+        refreshed
+    };
 
     let mut input_fees = Vec::with_capacity(staged.inputs.len());
-    let mut input_keysets: Vec<database::queries::keysets::Keyset> =
+    let mut input_keysets: Vec<crate::keysets::CachedKeyset> =
         Vec::with_capacity(staged.inputs.len());
     for staged_input in staged.inputs.iter() {
         let Some(keyset) = keysets.get(&staged_input.keyset_id).copied() else {
@@ -276,33 +277,32 @@ async fn resolve_keysets(
         input_keysets.push(keyset);
     }
 
-    let mut output_keysets: Vec<database::queries::keysets::ActiveKeyset> =
-        Vec::with_capacity(staged.outputs.len());
+    let mut output_keyset: Option<database::queries::keysets::ActiveKeyset> = None;
     for staged_output in staged.outputs.iter() {
         let Some(keyset) = keysets.get(&staged_output.keyset_id).copied() else {
             return Ok(ResolveOutcome::Refused(SwapOutcome::UnknownKeyset));
         };
-        let database::queries::keysets::Keyset::Active(active) = keyset else {
+        let crate::keysets::CachedKeyset::Active(active) = keyset else {
             return Ok(ResolveOutcome::Refused(SwapOutcome::InactiveKeyset));
         };
-        if let Some(first) = output_keysets.first()
-            && first.unit() != active.unit()
-        {
-            return Ok(ResolveOutcome::Refused(SwapOutcome::MultipleUnits));
+        if let Some(first) = output_keyset {
+            if first.unit() != active.unit() {
+                return Ok(ResolveOutcome::Refused(SwapOutcome::MultipleUnits));
+            }
+            assert_eq!(first.keyset_id(), active.keyset_id(), "at most one active keyset per unit");
+        } else {
+            output_keyset = Some(active);
         }
-        output_keysets.push(active);
     }
 
     let input_keysets = SwapBatch::try_from_vec(input_keysets)
         .unwrap_or_else(|_| unreachable!("input_keysets came from SwapBatch"));
-    let output_keysets = SwapBatch::try_from_vec(output_keysets)
-        .unwrap_or_else(|_| unreachable!("output_keysets came from SwapBatch"));
+    let output_keyset =
+        output_keyset.unwrap_or_else(|| unreachable!("staged.outputs is non-empty"));
     assert_eq!(input_keysets.len(), staged.inputs.len());
-    assert_eq!(output_keysets.len(), staged.outputs.len());
 
     let input_unit = input_keysets.first().unit();
-    let output_unit = output_keysets.first().unit();
-    if input_unit != output_unit {
+    if input_unit != output_keyset.unit() {
         return Ok(ResolveOutcome::Refused(SwapOutcome::UnitMismatch));
     }
 
@@ -312,7 +312,7 @@ async fn resolve_keysets(
         return Ok(ResolveOutcome::Refused(SwapOutcome::Unbalanced));
     }
 
-    Ok(ResolveOutcome::Ready(ResolvedSwap { input_keysets, output_keysets, fee }))
+    Ok(ResolveOutcome::Ready(ResolvedSwap { input_keysets, output_keyset, fee }))
 }
 
 fn verify_and_sign(
@@ -321,7 +321,6 @@ fn verify_and_sign(
     resolved: &ResolvedSwap,
 ) -> Result<VerifyAndSignOutcome, SwapError> {
     assert_eq!(resolved.input_keysets.len(), staged.inputs.len());
-    assert_eq!(resolved.output_keysets.len(), staged.outputs.len());
 
     let mut derived_cache: std::collections::HashMap<
         database::queries::keysets::KeysetIdV2,
@@ -331,7 +330,7 @@ fn verify_and_sign(
         if let std::collections::hash_map::Entry::Vacant(vacant) =
             derived_cache.entry(keyset.keyset_id())
         {
-            let derived = mint_keys.keyset_for(keyset).map_err(SwapError::Derivation)?;
+            let derived = mint_keys.cached_keyset_for(keyset).map_err(SwapError::Derivation)?;
             vacant.insert(derived);
         }
     }
@@ -366,36 +365,28 @@ fn verify_and_sign(
         })
         .collect();
 
-    let mut output_keyset_ids = Vec::with_capacity(resolved.output_keysets.len());
-    let mut seen_output_keyset_ids = std::collections::HashSet::new();
-    for active in resolved.output_keysets.iter() {
-        if seen_output_keyset_ids.insert(active.keyset_id()) {
-            output_keyset_ids.push(active.keyset_id());
-        }
-        if let std::collections::hash_map::Entry::Vacant(vacant) =
-            derived_cache.entry(active.keyset_id())
-        {
-            let derived = mint_keys.active_keyset_for(active).map_err(SwapError::Derivation)?;
-            vacant.insert(derived);
-        }
-    }
+    let output_keyset = resolved.output_keyset;
+    let output_derived = match derived_cache.get(&output_keyset.keyset_id()) {
+        Some(derived) => std::sync::Arc::clone(derived),
+        None => mint_keys.active_keyset_for(&output_keyset).map_err(SwapError::Derivation)?,
+    };
 
     let mut new_signatures = Vec::with_capacity(staged.outputs.len());
     let mut issued = Vec::with_capacity(staged.outputs.len());
-    for (staged_output, active) in staged.outputs.iter().zip(resolved.output_keysets.iter()) {
-        let derived = &derived_cache[&active.keyset_id()];
-        let secret_key = derived.secret_key(staged_output.amount);
+    for staged_output in staged.outputs.iter() {
+        assert_eq!(staged_output.keyset_id, output_keyset.keyset_id());
+        let secret_key = output_derived.secret_key(staged_output.amount);
         let signed = cashu::sign_with_dleq(secret_key, &staged_output.blinded_message)
             .map_err(SwapError::Dleq)?;
         new_signatures.push(database::queries::blind_signatures::NewBlindSignature::new(
-            active,
+            &output_keyset,
             staged_output.blinded_message,
             staged_output.amount,
             signed,
         ));
         issued.push(IssuedSignature {
             amount: staged_output.amount,
-            keyset_id: active.keyset_id(),
+            keyset_id: output_keyset.keyset_id(),
             blinded_signature: signed.blinded_signature,
             dleq: signed.dleq,
         });
@@ -405,8 +396,6 @@ fn verify_and_sign(
         .unwrap_or_else(|_| unreachable!("new_proofs came from SwapBatch"));
     let mut new_signatures = SwapBatch::try_from_vec(new_signatures)
         .unwrap_or_else(|_| unreachable!("new_signatures came from SwapBatch"));
-    let output_keyset_ids = KeysetLookupBatch::try_from_vec(output_keyset_ids)
-        .unwrap_or_else(|_| unreachable!("output_keyset_ids came from SwapBatch"));
 
     new_proofs.sort_unstable_by_key(|proof| proof.secret.hashed_secret().to_compressed_bytes());
     new_signatures
@@ -440,7 +429,7 @@ fn verify_and_sign(
         new_signatures,
         issued,
         hashed_secrets: staged.hashed_secrets.clone(),
-        output_keyset_ids,
+        output_keyset,
     }))
 }
 
@@ -448,22 +437,8 @@ async fn swap_commit(
     connection: &mut database::WriteConnection<'_>,
     signed: &SignedSwap,
 ) -> Result<CommitOutcome, database::Error> {
-    let active_ids = database::queries::keysets::find_active_ids_by_keyset_ids(
-        connection,
-        &signed.output_keyset_ids,
-    )
-    .await?;
-    if active_ids.len() != signed.output_keyset_ids.len() {
-        let inactive: Vec<database::queries::keysets::KeysetIdV2> = signed
-            .output_keyset_ids
-            .iter()
-            .copied()
-            .filter(|required_id| !active_ids.contains(required_id))
-            .collect();
-        let inactive = KeysetLookupBatch::try_from_vec(inactive).unwrap_or_else(|_| {
-            unreachable!("active_ids is a strict subset of distinct output_keyset_ids")
-        });
-        return Ok(CommitOutcome::InactiveKeysets(inactive));
+    if !database::queries::keysets::is_active(connection, signed.output_keyset.id()).await? {
+        return Ok(CommitOutcome::InactiveKeyset);
     }
 
     database::queries::proofs::insert_spent(connection, &signed.new_proofs).await?;
@@ -517,8 +492,8 @@ pub async fn swap(
             assert_eq!(signed.issued.len(), outputs_count);
             Ok(SwapOutcome::Swapped(signed.issued.clone()))
         },
-        Ok(CommitOutcome::InactiveKeysets(inactive)) => {
-            mint_keys.evict_active_metadata(&inactive);
+        Ok(CommitOutcome::InactiveKeyset) => {
+            mint_keys.mark_inactive_metadata(signed.output_keyset.keyset_id());
             Ok(SwapOutcome::InactiveKeyset)
         },
         Err(error) => match error.unique_violation_constraint() {
@@ -1312,40 +1287,60 @@ mod tests {
         assert_eq!(outcome, crate::swap::SwapOutcome::Pending);
     }
 
-    fn serialization_failures_count(
-        meters: &opentelemetry_sdk::metrics::SdkMeterProvider,
-        metrics: &opentelemetry_sdk::metrics::InMemoryMetricExporter,
-    ) -> u64 {
-        meters.force_flush().unwrap();
-        let exported = metrics.get_finished_metrics().unwrap();
-        let Some(last) = exported.last() else {
-            return 0;
-        };
-        last.scope_metrics()
-            .flat_map(opentelemetry_sdk::metrics::data::ScopeMetrics::metrics)
-            .filter(|metric| metric.name() == "db.transaction.serialization_failures")
-            .flat_map(|metric| {
-                let opentelemetry_sdk::metrics::data::AggregatedMetrics::U64(
-                    opentelemetry_sdk::metrics::data::MetricData::Sum(sum),
-                ) = metric.data()
-                else {
-                    panic!("db.transaction.serialization_failures is a u64 sum");
-                };
-                sum.data_points()
-                    .map(opentelemetry_sdk::metrics::data::SumDataPoint::value)
-                    .collect::<Vec<_>>()
-            })
-            .sum()
+    static METER_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    struct MeterScope {
+        _guard: tokio::sync::MutexGuard<'static, ()>,
+        exporter: opentelemetry_sdk::metrics::InMemoryMetricExporter,
+        meters: opentelemetry_sdk::metrics::SdkMeterProvider,
+    }
+
+    impl MeterScope {
+        async fn start() -> Self {
+            let guard = METER_LOCK.lock().await;
+            let exporter = opentelemetry_sdk::metrics::InMemoryMetricExporter::default();
+            let reader =
+                opentelemetry_sdk::metrics::PeriodicReader::builder(exporter.clone()).build();
+            let meters =
+                opentelemetry_sdk::metrics::SdkMeterProvider::builder().with_reader(reader).build();
+            opentelemetry::global::set_meter_provider(meters.clone());
+            Self { _guard: guard, exporter, meters }
+        }
+
+        fn finish_serialization_failures(self) -> u64 {
+            self.meters.force_flush().unwrap();
+            let exported = self.exporter.get_finished_metrics().unwrap();
+            let last = exported.last().expect("database pool must emit metrics to MeterScope");
+            let saw_operation = last
+                .scope_metrics()
+                .flat_map(opentelemetry_sdk::metrics::data::ScopeMetrics::metrics)
+                .any(|metric| metric.name() == "db.client.operation.duration");
+            assert!(saw_operation, "expected db.client.operation.duration metrics");
+            let failures = last
+                .scope_metrics()
+                .flat_map(opentelemetry_sdk::metrics::data::ScopeMetrics::metrics)
+                .filter(|metric| metric.name() == "db.transaction.serialization_failures")
+                .flat_map(|metric| {
+                    let opentelemetry_sdk::metrics::data::AggregatedMetrics::U64(
+                        opentelemetry_sdk::metrics::data::MetricData::Sum(sum),
+                    ) = metric.data()
+                    else {
+                        panic!("db.transaction.serialization_failures is a u64 sum");
+                    };
+                    sum.data_points()
+                        .map(opentelemetry_sdk::metrics::data::SumDataPoint::value)
+                        .collect::<Vec<_>>()
+                })
+                .sum();
+            self.meters.shutdown().unwrap();
+            failures
+        }
     }
 
     #[tokio::test]
     async fn concurrent_double_spend_behind_barrier_succeeds_exactly_once() {
         const RACERS: usize = 8;
-        let exporter = opentelemetry_sdk::metrics::InMemoryMetricExporter::default();
-        let reader = opentelemetry_sdk::metrics::PeriodicReader::builder(exporter.clone()).build();
-        let meters =
-            opentelemetry_sdk::metrics::SdkMeterProvider::builder().with_reader(reader).build();
-        opentelemetry::global::set_meter_provider(meters.clone());
+        let meter_scope = MeterScope::start().await;
 
         let setup = crate::admin_sessions::tests::setup().await;
         let pool = multi_connection_pool(&setup);
@@ -1396,7 +1391,7 @@ mod tests {
         }
         assert_eq!((swapped, already_spent), (1, RACERS - 1));
         assert_eq!(
-            serialization_failures_count(&meters, &exporter),
+            meter_scope.finish_serialization_failures(),
             0,
             "concurrent double-spend must resolve via proofs_pkey without SSI 40001 retries"
         );
@@ -1412,11 +1407,7 @@ mod tests {
     #[tokio::test]
     async fn concurrent_duplicate_output_behind_barrier_succeeds_exactly_once() {
         const RACERS: usize = 4;
-        let exporter = opentelemetry_sdk::metrics::InMemoryMetricExporter::default();
-        let reader = opentelemetry_sdk::metrics::PeriodicReader::builder(exporter.clone()).build();
-        let meters =
-            opentelemetry_sdk::metrics::SdkMeterProvider::builder().with_reader(reader).build();
-        opentelemetry::global::set_meter_provider(meters.clone());
+        let meter_scope = MeterScope::start().await;
 
         let setup = crate::admin_sessions::tests::setup().await;
         let pool = multi_connection_pool(&setup);
@@ -1465,7 +1456,7 @@ mod tests {
         }
         assert_eq!((swapped, already_signed), (1, RACERS - 1));
         assert_eq!(
-            serialization_failures_count(&meters, &exporter),
+            meter_scope.finish_serialization_failures(),
             0,
             "concurrent duplicate output must resolve via blind_signatures_pkey without 40001"
         );
@@ -1484,11 +1475,7 @@ mod tests {
 
     #[tokio::test]
     async fn reversed_order_overlapping_swaps_never_deadlock() {
-        let exporter = opentelemetry_sdk::metrics::InMemoryMetricExporter::default();
-        let reader = opentelemetry_sdk::metrics::PeriodicReader::builder(exporter.clone()).build();
-        let meters =
-            opentelemetry_sdk::metrics::SdkMeterProvider::builder().with_reader(reader).build();
-        opentelemetry::global::set_meter_provider(meters.clone());
+        let meter_scope = MeterScope::start().await;
 
         let setup = crate::admin_sessions::tests::setup().await;
         let pool = multi_connection_pool(&setup);
@@ -1550,7 +1537,7 @@ mod tests {
             .count();
         assert_eq!((swapped, spent), (1, 1), "{outcomes:?}");
         assert_eq!(
-            serialization_failures_count(&meters, &exporter),
+            meter_scope.finish_serialization_failures(),
             0,
             "overlapping swaps must resolve via proofs_pkey without SSI 40001 retries"
         );
@@ -1559,11 +1546,7 @@ mod tests {
     #[tokio::test]
     async fn parallel_independent_swaps_on_small_table_behind_barrier_all_succeed() {
         const WORKERS: usize = 8;
-        let exporter = opentelemetry_sdk::metrics::InMemoryMetricExporter::default();
-        let reader = opentelemetry_sdk::metrics::PeriodicReader::builder(exporter.clone()).build();
-        let meters =
-            opentelemetry_sdk::metrics::SdkMeterProvider::builder().with_reader(reader).build();
-        opentelemetry::global::set_meter_provider(meters.clone());
+        let meter_scope = MeterScope::start().await;
 
         let setup = crate::admin_sessions::tests::setup().await;
         let pool = multi_connection_pool(&setup);
@@ -1620,7 +1603,7 @@ mod tests {
         }
         assert_eq!(succeeded, WORKERS);
         assert_eq!(
-            serialization_failures_count(&meters, &exporter),
+            meter_scope.finish_serialization_failures(),
             0,
             "disjoint concurrent swaps must not trigger SSI 40001 retries"
         );
@@ -1974,19 +1957,6 @@ mod tests {
         .unwrap();
         assert_eq!(follower_stale_commit, crate::swap::SwapOutcome::InactiveKeyset);
 
-        let follower_refreshes_deactivated = database::within(
-            database::Budget::of(1),
-            crate::swap::swap(
-                &setup.database,
-                &follower_keys,
-                swap_batch(vec![proof_two.clone()]),
-                swap_batch(vec![out_two]),
-            ),
-        )
-        .await
-        .unwrap();
-        assert_eq!(follower_refreshes_deactivated, crate::swap::SwapOutcome::InactiveKeyset);
-
         let follower_cached_deactivated = database::within(
             database::Budget::of(0),
             crate::swap::swap(
@@ -1999,6 +1969,37 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(follower_cached_deactivated, crate::swap::SwapOutcome::InactiveKeyset);
+
+        let mixed_follower_keys = mint_keys();
+        mixed_follower_keys.cache_metadata(&[database::queries::keysets::Keyset::Active(initial)]);
+        let (out_mixed_old, _) =
+            make_output(initial.keyset_id().get(), 4, "budget-mixed-old-out", 71);
+        let (out_mixed_new, _) =
+            make_output(rotated.keyset_id().get(), 4, "budget-mixed-new-out", 72);
+        let mixed_rejected = database::within(
+            database::Budget::of(1),
+            crate::swap::swap(
+                &setup.database,
+                &mixed_follower_keys,
+                swap_batch(vec![proof_two.clone()]),
+                swap_batch(vec![out_mixed_old, out_mixed_new]),
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(mixed_rejected, crate::swap::SwapOutcome::InactiveKeyset);
+        let mixed_cached_deactivated = database::within(
+            database::Budget::of(0),
+            crate::swap::swap(
+                &setup.database,
+                &mixed_follower_keys,
+                swap_batch(vec![proof_two.clone()]),
+                swap_batch(vec![out_two]),
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(mixed_cached_deactivated, crate::swap::SwapOutcome::InactiveKeyset);
 
         let (out_rotated_one, _) =
             make_output(rotated.keyset_id().get(), 8, "budget-rotated-out-1", 67);
