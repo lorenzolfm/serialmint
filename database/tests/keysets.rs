@@ -109,22 +109,26 @@ async fn create_initial_returns_none_on_conflict_and_queries_round_trip() {
         .unwrap();
     assert_eq!(duplicate, None);
 
-    let (all, active, by_id, by_unknown_id, active_sat) = database
+    let unknown_id = sample_keyset_id(0xcc).unwrap();
+    let queried_ids =
+        database::queries::NonEmptyBatch::try_from_vec(vec![first_id, unknown_id]).unwrap();
+    let (all, active, by_id, by_unknown_id, active_sat, by_ids, created_is_active) = database
         .read(async |connection| {
             let all = database::queries::keysets::list(connection).await?;
             let active = database::queries::keysets::list_active(connection).await?;
             let by_id = database::queries::keysets::find_by_keyset_id(connection, first_id).await?;
-            let by_unknown_id = database::queries::keysets::find_by_keyset_id(
-                connection,
-                sample_keyset_id(0xcc).unwrap(),
-            )
-            .await?;
+            let by_unknown_id =
+                database::queries::keysets::find_by_keyset_id(connection, unknown_id).await?;
             let active_sat = database::queries::keysets::find_active(
                 connection,
                 database::queries::keysets::MintUnit::Sat,
             )
             .await?;
-            Ok((all, active, by_id, by_unknown_id, active_sat))
+            let by_ids =
+                database::queries::keysets::find_by_keyset_ids(connection, &queried_ids).await?;
+            let created_is_active =
+                database::queries::keysets::is_active(connection, created.id()).await?;
+            Ok((all, active, by_id, by_unknown_id, active_sat, by_ids, created_is_active))
         })
         .await
         .unwrap();
@@ -133,6 +137,8 @@ async fn create_initial_returns_none_on_conflict_and_queries_round_trip() {
     assert_eq!(by_id, Some(database::queries::keysets::Keyset::Active(created)));
     assert_eq!(by_unknown_id, None);
     assert_eq!(active_sat, Some(created));
+    assert_eq!(by_ids, [database::queries::keysets::Keyset::Active(created)]);
+    assert!(created_is_active);
 }
 
 #[tokio::test]
@@ -192,7 +198,7 @@ async fn rotate_transitions_atomically_and_refuses_an_already_deactivated_keyset
     .unwrap();
     let next_index = initial.derivation_index().next().unwrap();
 
-    let second = database
+    let rotated = database
         .write(async |connection| {
             let recorded = database::queries::admin_user_auth_attempts::record_rotation(
                 connection,
@@ -213,9 +219,33 @@ async fn rotate_transitions_atomically_and_refuses_an_already_deactivated_keyset
         })
         .await
         .unwrap();
-    assert_eq!(second.keyset_id(), second_id);
-    assert_eq!(second.derivation_index().get(), 1);
-    assert_eq!(second.input_fee_parts_per_thousand(), rotated_fee);
+    assert_eq!(rotated.deactivated.id(), initial.id());
+    assert_eq!(rotated.deactivated.keyset_id(), first_id);
+    assert_eq!(rotated.active.keyset_id(), second_id);
+    assert_eq!(rotated.active.derivation_index().get(), 1);
+    assert_eq!(rotated.active.input_fee_parts_per_thousand(), rotated_fee);
+
+    let both_ids =
+        database::queries::NonEmptyBatch::try_from_vec(vec![first_id, second_id]).unwrap();
+    let (found_both, first_is_active, second_is_active) = database
+        .read(async |connection| {
+            let found_both =
+                database::queries::keysets::find_by_keyset_ids(connection, &both_ids).await?;
+            let first_is_active =
+                database::queries::keysets::is_active(connection, rotated.deactivated.id()).await?;
+            let second_is_active =
+                database::queries::keysets::is_active(connection, rotated.active.id()).await?;
+            Ok((found_both, first_is_active, second_is_active))
+        })
+        .await
+        .unwrap();
+    assert_eq!(found_both.len(), 2);
+    assert!(
+        found_both.contains(&database::queries::keysets::Keyset::Deactivated(rotated.deactivated,))
+    );
+    assert!(found_both.contains(&database::queries::keysets::Keyset::Active(rotated.active)));
+    assert!(!first_is_active);
+    assert!(second_is_active);
 
     let second_attempt = database
         .write(async |connection| {

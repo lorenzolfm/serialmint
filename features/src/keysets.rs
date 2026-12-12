@@ -76,6 +76,155 @@ impl DerivedKeyset {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct InactiveKeysetMetadata {
+    id: database::types::KeysetRowId,
+    keyset_id: database::queries::keysets::KeysetIdV2,
+    unit: database::queries::keysets::MintUnit,
+    derivation_index: database::queries::keysets::DerivationIndex,
+    input_fee_parts_per_thousand: database::queries::keysets::InputFeePartsPerThousand,
+    created_at: time::OffsetDateTime,
+}
+
+impl InactiveKeysetMetadata {
+    const fn from_active(active: database::queries::keysets::ActiveKeyset) -> Self {
+        Self {
+            id: active.id(),
+            keyset_id: active.keyset_id(),
+            unit: active.unit(),
+            derivation_index: active.derivation_index(),
+            input_fee_parts_per_thousand: active.input_fee_parts_per_thousand(),
+            created_at: active.created_at(),
+        }
+    }
+
+    const fn from_deactivated(deactivated: database::queries::keysets::DeactivatedKeyset) -> Self {
+        Self {
+            id: deactivated.id(),
+            keyset_id: deactivated.keyset_id(),
+            unit: deactivated.unit(),
+            derivation_index: deactivated.derivation_index(),
+            input_fee_parts_per_thousand: deactivated.input_fee_parts_per_thousand(),
+            created_at: deactivated.created_at(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CachedKeyset {
+    Active(database::queries::keysets::ActiveKeyset),
+    Inactive(InactiveKeysetMetadata),
+}
+
+impl CachedKeyset {
+    const fn from_keyset(keyset: database::queries::keysets::Keyset) -> Self {
+        match keyset {
+            database::queries::keysets::Keyset::Active(active) => Self::Active(active),
+            database::queries::keysets::Keyset::Deactivated(deactivated) => {
+                Self::Inactive(InactiveKeysetMetadata::from_deactivated(deactivated))
+            },
+        }
+    }
+
+    const fn into_inactive(self) -> Self {
+        match self {
+            Self::Active(active) => Self::Inactive(InactiveKeysetMetadata::from_active(active)),
+            Self::Inactive(inactive) => Self::Inactive(inactive),
+        }
+    }
+
+    #[must_use]
+    pub(crate) const fn id(&self) -> database::types::KeysetRowId {
+        match self {
+            Self::Active(active) => active.id(),
+            Self::Inactive(inactive) => inactive.id,
+        }
+    }
+
+    #[must_use]
+    pub(crate) const fn keyset_id(&self) -> database::queries::keysets::KeysetIdV2 {
+        match self {
+            Self::Active(active) => active.keyset_id(),
+            Self::Inactive(inactive) => inactive.keyset_id,
+        }
+    }
+
+    #[must_use]
+    pub(crate) const fn unit(&self) -> database::queries::keysets::MintUnit {
+        match self {
+            Self::Active(active) => active.unit(),
+            Self::Inactive(inactive) => inactive.unit,
+        }
+    }
+
+    #[must_use]
+    pub(crate) const fn derivation_index(&self) -> database::queries::keysets::DerivationIndex {
+        match self {
+            Self::Active(active) => active.derivation_index(),
+            Self::Inactive(inactive) => inactive.derivation_index,
+        }
+    }
+
+    #[must_use]
+    pub(crate) const fn input_fee_parts_per_thousand(
+        &self,
+    ) -> database::queries::keysets::InputFeePartsPerThousand {
+        match self {
+            Self::Active(active) => active.input_fee_parts_per_thousand(),
+            Self::Inactive(inactive) => inactive.input_fee_parts_per_thousand,
+        }
+    }
+
+    #[must_use]
+    const fn created_at(&self) -> time::OffsetDateTime {
+        match self {
+            Self::Active(active) => active.created_at(),
+            Self::Inactive(inactive) => inactive.created_at,
+        }
+    }
+}
+
+macro_rules! assert_metadata_invariants {
+    ($metadata:expr) => {
+        assert!(
+            $metadata.len() <= database::queries::keysets::KEYSET_COUNT_MAX_USIZE,
+            "keyset metadata cache count {} exceeds KEYSET_COUNT_MAX",
+            $metadata.len()
+        );
+        for unit in database::queries::keysets::MintUnit::ALL {
+            assert!(
+                $metadata
+                    .values()
+                    .filter(|entry| {
+                        entry.unit() == unit && matches!(entry, CachedKeyset::Active(_))
+                    })
+                    .count()
+                    <= 1,
+                "keysets_one_active_per_unit: {unit}"
+            );
+            assert!(
+                $metadata
+                    .values()
+                    .filter(|entry| {
+                        entry.unit() == unit && matches!(entry, CachedKeyset::Active(_))
+                    })
+                    .all(|active| {
+                        $metadata
+                            .values()
+                            .filter(|entry| {
+                                entry.unit() == unit && matches!(entry, CachedKeyset::Inactive(_))
+                            })
+                            .all(|inactive| {
+                                inactive.derivation_index().get() < active.derivation_index().get()
+                            })
+                    }),
+                "every inactive keyset for {unit} must precede the active keyset's \
+                 derivation_index"
+            );
+        }
+    };
+}
+
 pub struct MintKeys {
     seed: cashu::Seed,
     mint_public_key: cashu::Point,
@@ -84,6 +233,9 @@ pub struct MintKeys {
             database::queries::keysets::KeysetIdV2,
             std::sync::Arc<DerivedKeyset>,
         >,
+    >,
+    metadata: std::sync::RwLock<
+        std::collections::HashMap<database::queries::keysets::KeysetIdV2, CachedKeyset>,
     >,
 }
 
@@ -109,6 +261,7 @@ impl MintKeys {
             seed,
             mint_public_key,
             cache: std::sync::RwLock::new(std::collections::HashMap::new()),
+            metadata: std::sync::RwLock::new(std::collections::HashMap::new()),
         })
     }
 
@@ -196,6 +349,18 @@ impl MintKeys {
         )
     }
 
+    pub(crate) fn cached_keyset_for(
+        &self,
+        keyset: &CachedKeyset,
+    ) -> Result<std::sync::Arc<DerivedKeyset>, KeysetDerivationError> {
+        self.derive_or_cached(
+            keyset.keyset_id(),
+            keyset.unit(),
+            keyset.derivation_index(),
+            keyset.input_fee_parts_per_thousand(),
+        )
+    }
+
     fn derive_or_cached(
         &self,
         stored_id: database::queries::keysets::KeysetIdV2,
@@ -219,6 +384,111 @@ impl MintKeys {
             });
         }
         Ok(self.cache_insert(stored_id, derived))
+    }
+
+    pub(crate) fn cached_metadata(
+        &self,
+        keyset_ids: &[database::queries::keysets::KeysetIdV2],
+    ) -> (
+        std::collections::HashMap<database::queries::keysets::KeysetIdV2, CachedKeyset>,
+        Vec<database::queries::keysets::KeysetIdV2>,
+    ) {
+        assert!(
+            keyset_ids.len() <= database::queries::keysets::KEYSET_COUNT_MAX_USIZE,
+            "keyset lookup count {} exceeds KEYSET_COUNT_MAX",
+            keyset_ids.len()
+        );
+        let metadata = self.metadata.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut seen = std::collections::HashSet::with_capacity(keyset_ids.len());
+        let mut found = std::collections::HashMap::with_capacity(keyset_ids.len());
+        let mut missing = Vec::new();
+        for &keyset_id in keyset_ids {
+            assert!(seen.insert(keyset_id), "duplicate keyset_id in cached_metadata lookup");
+            match metadata.get(&keyset_id).copied() {
+                Some(keyset) => {
+                    assert!(found.insert(keyset_id, keyset).is_none());
+                },
+                None => missing.push(keyset_id),
+            }
+        }
+        assert_eq!(found.len() + missing.len(), keyset_ids.len());
+        (found, missing)
+    }
+
+    pub(crate) fn cache_metadata(&self, keysets: &[database::queries::keysets::Keyset]) {
+        let count_max = database::queries::keysets::KEYSET_COUNT_MAX_USIZE;
+        assert!(
+            keysets.len() <= count_max,
+            "keysets batch {} exceeds KEYSET_COUNT_MAX",
+            keysets.len()
+        );
+        let mut metadata = self.metadata.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+        for &keyset in keysets {
+            let incoming = CachedKeyset::from_keyset(keyset);
+            let incoming_id = incoming.keyset_id();
+            let incoming_unit = incoming.unit();
+            let incoming_index = incoming.derivation_index().get();
+
+            let mut has_newer_for_unit = false;
+            for (&other_id, other) in &mut *metadata {
+                if other_id == incoming_id {
+                    continue;
+                }
+                assert_ne!(other.id(), incoming.id(), "distinct keyset_ids share primary key id");
+                if other.unit() == incoming_unit {
+                    let other_index = other.derivation_index().get();
+                    match other_index.cmp(&incoming_index) {
+                        std::cmp::Ordering::Less => *other = other.into_inactive(),
+                        std::cmp::Ordering::Greater => has_newer_for_unit = true,
+                        std::cmp::Ordering::Equal => {
+                            unreachable!(
+                                "keysets_derivation_index_unique: ({incoming_unit}, \
+                                 {incoming_index})"
+                            );
+                        },
+                    }
+                }
+            }
+
+            let effective = if has_newer_for_unit { incoming.into_inactive() } else { incoming };
+            let count = metadata.len();
+            assert!(
+                count <= count_max,
+                "keyset metadata cache count {count} exceeds KEYSET_COUNT_MAX"
+            );
+            match metadata.entry(incoming_id) {
+                std::collections::hash_map::Entry::Occupied(mut occupied) => {
+                    let existing = *occupied.get();
+                    assert_eq!(existing.id(), effective.id());
+                    assert_eq!(existing.unit(), effective.unit());
+                    assert_eq!(existing.derivation_index(), effective.derivation_index());
+                    assert_eq!(
+                        existing.input_fee_parts_per_thousand(),
+                        effective.input_fee_parts_per_thousand()
+                    );
+                    assert_eq!(existing.created_at(), effective.created_at());
+                    if matches!(
+                        (existing, effective),
+                        (CachedKeyset::Active(_), CachedKeyset::Inactive(_))
+                    ) {
+                        occupied.insert(effective);
+                    }
+                },
+                std::collections::hash_map::Entry::Vacant(vacant) => {
+                    assert!(count < count_max, "keyset metadata cache is full at KEYSET_COUNT_MAX");
+                    vacant.insert(effective);
+                },
+            }
+        }
+        assert_metadata_invariants!(metadata);
+    }
+
+    pub(crate) fn mark_inactive_metadata(&self, keyset_id: database::queries::keysets::KeysetIdV2) {
+        let mut metadata = self.metadata.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(entry) = metadata.get_mut(&keyset_id) {
+            *entry = entry.into_inactive();
+        }
+        assert_metadata_invariants!(metadata);
     }
 
     fn cache_insert(
@@ -329,6 +599,7 @@ pub async fn boot(
 
     let existing = match written {
         BootWrite::Created(created) => {
+            mint_keys.cache_metadata(&[database::queries::keysets::Keyset::Active(created)]);
             drop(mint_keys.cache_insert(initial_id, initial_derived));
             return Ok(BootOutcome::CreatedInitial(created));
         },
@@ -342,6 +613,7 @@ pub async fn boot(
     for keyset in &existing {
         drop(mint_keys.keyset_for(keyset).map_err(BootError::Derivation)?);
     }
+    mint_keys.cache_metadata(&existing);
     let has_active_sat = existing
         .iter()
         .filter(|keyset| keyset.unit() == database::queries::keysets::MintUnit::Sat)
@@ -384,10 +656,13 @@ pub async fn active_keys(
         .await
         .map_err(KeysError::Database)?;
     let mut keysets = Vec::with_capacity(rows.len());
+    let mut cached = Vec::with_capacity(rows.len());
     for keyset in rows {
         let keys = mint_keys.active_keyset_for(&keyset).map_err(KeysError::Derivation)?;
+        cached.push(database::queries::keysets::Keyset::Active(keyset));
         keysets.push(ActiveKeysetWithKeys { keyset, keys });
     }
+    mint_keys.cache_metadata(&cached);
     Ok(ActiveKeysOutcome::Found(keysets))
 }
 
@@ -415,6 +690,7 @@ pub async fn keys_by_id(
         return Ok(KeysByIdOutcome::NotFound);
     };
     let keys = mint_keys.keyset_for(&keyset).map_err(KeysError::Derivation)?;
+    mint_keys.cache_metadata(&[keyset]);
     Ok(KeysByIdOutcome::Found(KeysetWithKeys { keyset, keys }))
 }
 
@@ -487,7 +763,7 @@ impl NotRotated {
 }
 
 enum RotateWrite {
-    Rotated { keyset: database::queries::keysets::ActiveKeyset, derived: DerivedKeyset },
+    Rotated { rotated: database::queries::keysets::RotatedKeyset, derived: DerivedKeyset },
     NotRotated(NotRotated),
 }
 
@@ -518,9 +794,13 @@ pub async fn rotate(
         .map_err(RotateError::Database)?;
 
     match result {
-        std::ops::ControlFlow::Continue(RotateWrite::Rotated { keyset, derived }) => {
-            drop(mint_keys.cache_insert(keyset.keyset_id(), derived));
-            Ok(RotateOutcome::Rotated(keyset))
+        std::ops::ControlFlow::Continue(RotateWrite::Rotated { rotated, derived }) => {
+            mint_keys.cache_metadata(&[
+                database::queries::keysets::Keyset::Deactivated(rotated.deactivated),
+                database::queries::keysets::Keyset::Active(rotated.active),
+            ]);
+            drop(mint_keys.cache_insert(rotated.active.keyset_id(), derived));
+            Ok(RotateOutcome::Rotated(rotated.active))
         },
         std::ops::ControlFlow::Continue(RotateWrite::NotRotated(not_rotated)) => {
             Ok(not_rotated.outcome())
@@ -575,7 +855,7 @@ async fn record_rotate(
         Err(error) => return Ok(std::ops::ControlFlow::Break(error)),
     };
     let recorded = crate::admin_step_up::record_rotation(connection, passed).await?;
-    let created = database::queries::keysets::rotate(
+    let rotated = database::queries::keysets::rotate(
         connection,
         &current,
         next_index,
@@ -584,7 +864,7 @@ async fn record_rotate(
         &recorded,
     )
     .await?;
-    Ok(std::ops::ControlFlow::Continue(RotateWrite::Rotated { keyset: created, derived }))
+    Ok(std::ops::ControlFlow::Continue(RotateWrite::Rotated { rotated, derived }))
 }
 
 #[cfg(test)]
@@ -1371,6 +1651,140 @@ mod tests {
             crate::keysets::RotateOutcome::Refused(crate::admin_permissions::Refused::StepUp(
                 crate::admin_step_up::Refused::LockedOut,
             ))
+        );
+    }
+
+    #[tokio::test]
+    async fn metadata_cache_is_monotonic_and_supersedes_older_active_entries() {
+        let setup = crate::admin_sessions::tests::setup().await;
+        let keys = mint_keys();
+        let crate::keysets::BootOutcome::CreatedInitial(initial) =
+            crate::keysets::boot(&setup.database, &keys).await.unwrap()
+        else {
+            panic!("expected CreatedInitial");
+        };
+
+        let (found, missing) = keys.cached_metadata(&[initial.keyset_id()]);
+        assert_eq!(
+            found.get(&initial.keyset_id()),
+            Some(&crate::keysets::CachedKeyset::Active(initial))
+        );
+        assert_eq!(missing, Vec::new());
+
+        let cold_active = mint_keys();
+        let crate::keysets::ActiveKeysOutcome::Found(active) =
+            crate::keysets::active_keys(&setup.database, &cold_active).await.unwrap();
+        assert_eq!(active.len(), 1);
+        let (found_active, missing_active) = cold_active.cached_metadata(&[initial.keyset_id()]);
+        assert_eq!(
+            found_active.get(&initial.keyset_id()),
+            Some(&crate::keysets::CachedKeyset::Active(initial))
+        );
+        assert_eq!(missing_active, Vec::new());
+
+        let cold_by_id = mint_keys();
+        let crate::keysets::KeysByIdOutcome::Found(_) =
+            crate::keysets::keys_by_id(&setup.database, &cold_by_id, initial.keyset_id().get())
+                .await
+                .unwrap()
+        else {
+            panic!("expected Found");
+        };
+        let (found_by_id, missing_by_id) = cold_by_id.cached_metadata(&[initial.keyset_id()]);
+        assert_eq!(
+            found_by_id.get(&initial.keyset_id()),
+            Some(&crate::keysets::CachedKeyset::Active(initial))
+        );
+        assert_eq!(missing_by_id, Vec::new());
+
+        let first_admin = crate::admin_permissions::tests::first(&setup).await;
+        let operator = crate::admin_permissions::tests::other(&setup, "cache-op@example.com").await;
+        grant_rotate(&setup, &first_admin, operator.public_id).await;
+        let (cipher, indexes) = (seal::testing::cipher(), blind_index::testing::indexes());
+        let relying_party = crate::admin_step_up::tests::relying_party();
+        let step_up_keys = crate::admin_step_up::Keys {
+            hasher: &setup.hasher,
+            cipher: &cipher,
+            indexes: &indexes,
+            relying_party: &relying_party,
+        };
+        let crate::keysets::RotateOutcome::Rotated(second) = crate::keysets::rotate(
+            &setup.database,
+            &step_up_keys,
+            &keys,
+            &operator.token,
+            password_proof(crate::admin_sessions::tests::NEW),
+            crate::keysets::Rotate {
+                unit: database::queries::keysets::MintUnit::Sat,
+                input_fee_parts_per_thousand:
+                    database::queries::keysets::InputFeePartsPerThousand::ZERO,
+                expected_active_keyset_id: initial.keyset_id(),
+            },
+        )
+        .await
+        .unwrap() else {
+            panic!("expected Rotated");
+        };
+
+        let (after_rotate, missing_after) =
+            keys.cached_metadata(&[initial.keyset_id(), second.keyset_id()]);
+        assert_eq!(missing_after, Vec::new());
+        assert!(matches!(
+            after_rotate.get(&initial.keyset_id()),
+            Some(crate::keysets::CachedKeyset::Inactive(_))
+        ));
+        assert_eq!(
+            after_rotate.get(&second.keyset_id()),
+            Some(&crate::keysets::CachedKeyset::Active(second))
+        );
+
+        keys.cache_metadata(&[database::queries::keysets::Keyset::Active(initial)]);
+        let (still_inactive, _) = keys.cached_metadata(&[initial.keyset_id()]);
+        assert!(matches!(
+            still_inactive.get(&initial.keyset_id()),
+            Some(crate::keysets::CachedKeyset::Inactive(_))
+        ));
+
+        keys.mark_inactive_metadata(second.keyset_id());
+        keys.cache_metadata(&[database::queries::keysets::Keyset::Active(second)]);
+        let (after_mark, missing_mark) =
+            keys.cached_metadata(&[initial.keyset_id(), second.keyset_id()]);
+        assert_eq!(missing_mark, Vec::new());
+        assert!(matches!(
+            after_mark.get(&initial.keyset_id()),
+            Some(crate::keysets::CachedKeyset::Inactive(_))
+        ));
+        assert!(matches!(
+            after_mark.get(&second.keyset_id()),
+            Some(crate::keysets::CachedKeyset::Inactive(_))
+        ));
+
+        cold_active.cache_metadata(&[database::queries::keysets::Keyset::Active(second)]);
+        let (superseded, missing_superseded) =
+            cold_active.cached_metadata(&[initial.keyset_id(), second.keyset_id()]);
+        assert_eq!(missing_superseded, Vec::new());
+        assert!(matches!(
+            superseded.get(&initial.keyset_id()),
+            Some(crate::keysets::CachedKeyset::Inactive(_))
+        ));
+        assert_eq!(
+            superseded.get(&second.keyset_id()),
+            Some(&crate::keysets::CachedKeyset::Active(second))
+        );
+
+        let reverse_order = mint_keys();
+        reverse_order.cache_metadata(&[database::queries::keysets::Keyset::Active(second)]);
+        reverse_order.cache_metadata(&[database::queries::keysets::Keyset::Active(initial)]);
+        let (reconciled, missing_reconciled) =
+            reverse_order.cached_metadata(&[initial.keyset_id(), second.keyset_id()]);
+        assert_eq!(missing_reconciled, Vec::new());
+        assert!(matches!(
+            reconciled.get(&initial.keyset_id()),
+            Some(crate::keysets::CachedKeyset::Inactive(_))
+        ));
+        assert_eq!(
+            reconciled.get(&second.keyset_id()),
+            Some(&crate::keysets::CachedKeyset::Active(second))
         );
     }
 }
