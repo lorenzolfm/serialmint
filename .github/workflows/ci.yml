@@ -279,6 +279,27 @@ jobs:
             echo "$GITHUB_SHA is no longer the tip of main, so main stays where it is"
           fi
 
+  deploy:
+    if: >-
+      github.event_name == 'push' &&
+      github.ref == 'refs/heads/main' &&
+      github.repository == 'lorenzolfm/serialmint' &&
+      github.actor == 'lorenzolfm' &&
+      github.triggering_actor == 'lorenzolfm'
+    needs: publish
+    runs-on: [self-hosted, linux, x64, serialmint-deploy]
+    timeout-minutes: 10
+    permissions: {}
+    concurrency:
+      group: deploy-homelab
+      cancel-in-progress: false
+    steps:
+      - name: Rollout restart
+        run: kubectl -n default rollout restart deploy/serialmint
+
+      - name: Rollout status
+        run: kubectl -n default rollout status deploy/serialmint --timeout=5m
+
   mutants:
     if: github.event_name == 'pull_request' && !github.event.pull_request.draft
     runs-on: ubuntu-latest
