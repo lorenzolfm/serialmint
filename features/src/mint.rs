@@ -616,17 +616,14 @@ fn mint_sign(
     }
 
     let sign_workers = crate::swap::available_batch_workers(staged.outputs.len());
-    let (new_signatures, issued) = crate::swap::sign_outputs(
+    let crate::swap::SignedOutputs { mut new_signatures, issued } = crate::swap::sign_outputs(
         &staged.outputs,
         output_keysets,
         &derived_cache,
-        |output| (output.amount, output.blinded_message),
         sign_workers,
+        |output| (output.amount, output.blinded_message),
     )
     .map_err(MintError::Dleq)?;
-
-    let mut new_signatures = crate::swap::SwapBatch::try_from_vec(new_signatures)
-        .unwrap_or_else(|_| unreachable!("new_signatures came from SwapBatch"));
     new_signatures
         .sort_unstable_by_key(|signature| signature.blinded_message().to_compressed_bytes());
 

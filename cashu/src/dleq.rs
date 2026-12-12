@@ -128,10 +128,18 @@ pub fn sign_with_dleq(
     blinded_message: &crate::Point,
 ) -> Result<SignedBlindedMessage, DleqError> {
     let mint_public_key = secret_key.public_key();
-    sign_with_dleq_with_public_key(secret_key, &mint_public_key, blinded_message)
+    sign_with_dleq_parts(secret_key, &mint_public_key, blinded_message)
 }
 
-pub fn sign_with_dleq_with_public_key(
+pub fn sign_with_dleq_with_keypair(
+    keypair: &crate::Keypair,
+    blinded_message: &crate::Point,
+) -> Result<SignedBlindedMessage, DleqError> {
+    let mint_public_key = keypair.public_key();
+    sign_with_dleq_parts(keypair.secret_key(), &mint_public_key, blinded_message)
+}
+
+fn sign_with_dleq_parts(
     secret_key: &crate::SecretKey,
     mint_public_key: &crate::Point,
     blinded_message: &crate::Point,

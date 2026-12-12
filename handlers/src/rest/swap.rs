@@ -184,12 +184,10 @@ async fn post_swap(
         let inputs = inputs.try_map_into(parse_proof)?;
         let outputs =
             outputs.try_map_into(|body| crate::rest::cashu::parse_blinded_message(&body))?;
-        features::swap::stage(inputs, outputs).map_err(|error| {
-            tracing::error!(error = %error, "swap hash_to_curve failed");
-            crate::rest::cashu::CashuRefusal::internal()
-        })
+        Ok::<_, crate::rest::cashu::CashuRefusal>(features::swap::stage(inputs, outputs))
     })
-    .await??;
+    .await??
+    .map_err(|error| swap_error_refusal(&features::swap::SwapError::HashToCurve(error)))?;
 
     let outcome = match staged {
         features::swap::StageOutcome::Staged(staged) => {
@@ -276,16 +274,21 @@ async fn post_check_state(
             )
         })?;
     let requested_count = hashed_secrets.len();
-    let points = crate::rest::cashu::off_the_workers(move || {
-        hashed_secrets.try_map_into(|raw| {
-            cashu::Point::from_hex(&raw).map_err(|_| {
-                crate::rest::cashu::CashuRefusal::protocol(
-                    crate::rest::cashu::CashuProtocolError::ProofVerificationFailed,
-                )
+    let points = if requested_count == 0 {
+        features::swap::QueryBatch::try_from_vec(Vec::new())
+            .unwrap_or_else(|_| unreachable!("empty batch stays within ARRAY_LENGTH_MAX"))
+    } else {
+        crate::rest::cashu::off_the_workers(move || {
+            hashed_secrets.try_map_into(|raw| {
+                cashu::Point::from_hex(&raw).map_err(|_| {
+                    crate::rest::cashu::CashuRefusal::protocol(
+                        crate::rest::cashu::CashuProtocolError::ProofVerificationFailed,
+                    )
+                })
             })
         })
-    })
-    .await??;
+        .await??
+    };
 
     let states = features::swap::check_state(&state.database, points)
         .await
@@ -308,16 +311,21 @@ async fn post_restore(
         )
     })?;
     let requested_count = outputs.len();
-    let blinded_messages = crate::rest::cashu::off_the_workers(move || {
-        outputs.try_map_into(|output| {
-            cashu::Point::from_hex(&output.blinded_message).map_err(|_| {
-                crate::rest::cashu::CashuRefusal::protocol(
-                    crate::rest::cashu::CashuProtocolError::ProofVerificationFailed,
-                )
+    let blinded_messages = if requested_count == 0 {
+        features::swap::QueryBatch::try_from_vec(Vec::new())
+            .unwrap_or_else(|_| unreachable!("empty batch stays within ARRAY_LENGTH_MAX"))
+    } else {
+        crate::rest::cashu::off_the_workers(move || {
+            outputs.try_map_into(|output| {
+                cashu::Point::from_hex(&output.blinded_message).map_err(|_| {
+                    crate::rest::cashu::CashuRefusal::protocol(
+                        crate::rest::cashu::CashuProtocolError::ProofVerificationFailed,
+                    )
+                })
             })
         })
-    })
-    .await??;
+        .await??
+    };
 
     let entries = features::swap::restore(&state.database, blinded_messages)
         .await

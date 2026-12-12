@@ -48,13 +48,8 @@ fn amount_of(index: usize) -> std::num::NonZeroU64 {
         .unwrap_or_else(|| unreachable!("a power of two is non-zero"))
 }
 
-struct Denomination {
-    secret_key: cashu::SecretKey,
-    public_key: cashu::Point,
-}
-
 pub struct DerivedKeyset {
-    denominations: Box<[Denomination; DENOMINATION_COUNT]>,
+    denominations: Box<[cashu::Keypair; DENOMINATION_COUNT]>,
 }
 
 impl zeroize::ZeroizeOnDrop for DerivedKeyset {}
@@ -64,23 +59,25 @@ impl DerivedKeyset {
         self.denominations
             .iter()
             .enumerate()
-            .map(|(index, denomination)| (amount_of(index).get(), denomination.public_key))
+            .map(|(index, keypair)| (amount_of(index).get(), keypair.public_key()))
+    }
+
+    #[must_use]
+    pub fn keypair(&self, amount: database::queries::Denomination) -> &cashu::Keypair {
+        let index = amount.bit_index();
+        let keypair = &self.denominations[index];
+        assert_eq!(amount_of(index).get(), amount.get());
+        keypair
     }
 
     #[must_use]
     pub fn secret_key(&self, amount: database::queries::Denomination) -> &cashu::SecretKey {
-        let index = amount.bit_index();
-        let denomination = &self.denominations[index];
-        assert_eq!(amount_of(index).get(), amount.get());
-        &denomination.secret_key
+        self.keypair(amount).secret_key()
     }
 
     #[must_use]
     pub fn public_key(&self, amount: database::queries::Denomination) -> cashu::Point {
-        let index = amount.bit_index();
-        let denomination = &self.denominations[index];
-        assert_eq!(amount_of(index).get(), amount.get());
-        denomination.public_key
+        self.keypair(amount).public_key()
     }
 }
 
@@ -251,7 +248,7 @@ impl zeroize::ZeroizeOnDrop for MintKeys {}
 
 const fn wipes<T: zeroize::ZeroizeOnDrop>(_: &T) {}
 const _: fn(&MintKeys) = |keys| wipes(&keys.seed);
-const _: fn(&Denomination) = |denomination| wipes(&denomination.secret_key);
+const _: fn(&cashu::Keypair) = wipes;
 
 const _: () = assert!(database::queries::keysets::MintUnit::ALL.len() == 1);
 const _: () = assert!(
@@ -293,10 +290,9 @@ impl MintKeys {
                 .seed
                 .derive_secret_key(cashu_unit, derivation_index.get(), amount_of(index))
                 .map_err(KeysetDerivationError::Derive)?;
-            let public_key = secret_key.public_key();
-            denominations.push(Denomination { secret_key, public_key });
+            denominations.push(cashu::Keypair::from_secret_key(secret_key));
         }
-        let denominations: Box<[Denomination; DENOMINATION_COUNT]> = denominations
+        let denominations: Box<[cashu::Keypair; DENOMINATION_COUNT]> = denominations
             .into_boxed_slice()
             .try_into()
             .unwrap_or_else(|_| unreachable!("the loop derives DENOMINATION_COUNT keys"));
@@ -304,7 +300,7 @@ impl MintKeys {
             denominations
                 .iter()
                 .enumerate()
-                .map(|(index, denomination)| (amount_of(index), denomination.public_key))
+                .map(|(index, keypair)| (amount_of(index), keypair.public_key()))
                 .collect(),
         )
         .unwrap_or_else(|_| unreachable!("DENOMINATION_COUNT is within 1..=KEYSET_KEYS_MAX"));

@@ -401,13 +401,14 @@ mod vectors {
 
         let signed = cashu::sign_with_dleq(&secret_key, &blinded_message).unwrap();
         let mint_public_key = secret_key.public_key();
+        let keypair = cashu::Keypair::from_secret_key(secret_key);
+        assert_eq!(keypair.public_key(), mint_public_key);
         let signed_precomputed =
-            cashu::sign_with_dleq_with_public_key(&secret_key, &mint_public_key, &blinded_message)
-                .unwrap();
+            cashu::sign_with_dleq_with_keypair(&keypair, &blinded_message).unwrap();
         assert_eq!(signed_precomputed, signed);
         let blinded_signature = signed.blinded_signature;
         let dleq = signed.dleq;
-        assert_eq!(blinded_signature, cashu::sign(&secret_key, &blinded_message));
+        assert_eq!(blinded_signature, cashu::sign(keypair.secret_key(), &blinded_message));
         assert_eq!(blinded_signature.to_hex(), expected_blinded_signature);
         assert_eq!(
             dleq.e.to_hex(),
@@ -686,13 +687,17 @@ mod vectors {
 
             let blinded = cashu::blind(&secret, &blinding_factor).unwrap();
             let signed = cashu::sign_with_dleq(&secret_key, &blinded).unwrap();
+            let keypair = cashu::Keypair::from_secret_key(secret_key);
+            proptest::prop_assert_eq!(keypair.public_key(), mint_public_key);
             let signed_precomputed =
-                cashu::sign_with_dleq_with_public_key(&secret_key, &mint_public_key, &blinded)
-                    .unwrap();
+                cashu::sign_with_dleq_with_keypair(&keypair, &blinded).unwrap();
             proptest::prop_assert_eq!(signed_precomputed, signed);
             let blinded_signature = signed.blinded_signature;
             let dleq = signed.dleq;
-            proptest::prop_assert_eq!(blinded_signature, cashu::sign(&secret_key, &blinded));
+            proptest::prop_assert_eq!(
+                blinded_signature,
+                cashu::sign(keypair.secret_key(), &blinded)
+            );
             proptest::prop_assert_eq!(
                 cashu::verify_dleq_blind_signature(
                     cashu::BlindSignature {
@@ -710,7 +715,7 @@ mod vectors {
             let hashed_secret = cashu::hash_to_curve(&secret).unwrap();
             proptest::prop_assert_eq!(
                 cashu::verify_point(
-                    &secret_key,
+                    keypair.secret_key(),
                     cashu::PointSignature { hashed_secret: &hashed_secret, signature: &signature },
                 ),
                 Ok(())
@@ -722,7 +727,10 @@ mod vectors {
                 ),
                 Err(cashu::InvalidSignature)
             );
-            proptest::prop_assert_eq!(cashu::verify(&secret_key, &secret, &signature), Ok(()));
+            proptest::prop_assert_eq!(
+                cashu::verify(keypair.secret_key(), &secret, &signature),
+                Ok(())
+            );
             proptest::prop_assert_eq!(
                 cashu::verify(&other_key, &secret, &signature),
                 Err(cashu::VerifyError::InvalidSignature)
