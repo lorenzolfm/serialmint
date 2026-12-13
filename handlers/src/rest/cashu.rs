@@ -12,6 +12,7 @@ pub(crate) enum CashuProtocolError {
     MultipleUnits,
     UnitMismatch,
     AmountlessNotSupported,
+    InvoiceAmountMismatch,
     UnitUnsupported,
     MaxInputsExceeded,
     MaxOutputsExceeded,
@@ -43,6 +44,7 @@ impl CashuProtocolError {
             Self::MultipleUnits => 11009,
             Self::UnitMismatch => 11010,
             Self::AmountlessNotSupported => 11011,
+            Self::InvoiceAmountMismatch => 11012,
             Self::UnitUnsupported => 11013,
             Self::MaxInputsExceeded => 11014,
             Self::MaxOutputsExceeded => 11015,
@@ -74,6 +76,7 @@ impl CashuProtocolError {
             Self::MultipleUnits => "inputs or outputs of multiple units",
             Self::UnitMismatch => "inputs and outputs not of same unit",
             Self::AmountlessNotSupported => "amountless invoice is not supported",
+            Self::InvoiceAmountMismatch => "amount in request does not equal invoice",
             Self::UnitUnsupported => "unit in request is not supported",
             Self::MaxInputsExceeded => "max inputs exceeded",
             Self::MaxOutputsExceeded => "max outputs exceeded",
@@ -300,6 +303,11 @@ mod tests {
         assert_eq!(
             super::CashuProtocolError::InvalidMintPubkey.detail(),
             "invalid public key for mint quote"
+        );
+        assert_eq!(super::CashuProtocolError::InvoiceAmountMismatch.code(), 11012);
+        assert_eq!(
+            super::CashuProtocolError::InvoiceAmountMismatch.detail(),
+            "amount in request does not equal invoice"
         );
     }
 }

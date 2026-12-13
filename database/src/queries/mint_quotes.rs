@@ -197,23 +197,77 @@ impl Bolt11Invoice {
     pub fn as_str(&self) -> &str {
         &self.0
     }
+
+    #[must_use]
+    pub fn into_string(self) -> String {
+        self.0
+    }
+
+    #[must_use]
+    pub fn into_kind(self) -> Bolt11InvoiceKind {
+        let Some((amount_part, _)) = bolt11_parts(&self.0) else {
+            unreachable!("Bolt11Invoice is validated on construction");
+        };
+        if amount_part.is_empty() {
+            Bolt11InvoiceKind::Amountless(AmountlessBolt11Invoice(self))
+        } else {
+            Bolt11InvoiceKind::Fixed(FixedBolt11Invoice(self))
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FixedBolt11Invoice(Bolt11Invoice);
+
+impl FixedBolt11Invoice {
+    #[must_use]
+    pub const fn as_invoice(&self) -> &Bolt11Invoice {
+        &self.0
+    }
+
+    #[must_use]
+    pub fn into_string(self) -> String {
+        self.0.into_string()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AmountlessBolt11Invoice(Bolt11Invoice);
+
+impl AmountlessBolt11Invoice {
+    #[must_use]
+    pub const fn as_invoice(&self) -> &Bolt11Invoice {
+        &self.0
+    }
+
+    #[must_use]
+    pub fn into_string(self) -> String {
+        self.0.into_string()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Bolt11InvoiceKind {
+    Fixed(FixedBolt11Invoice),
+    Amountless(AmountlessBolt11Invoice),
 }
 
 const fn is_bech32_data_byte(byte: u8) -> bool {
     matches!(byte, b'0' | b'2'..=b'9' | b'a' | b'c'..=b'h' | b'j'..=b'n' | b'p'..=b'z')
 }
 
-fn is_valid_bolt11(text: &str) -> bool {
+fn bolt11_parts(text: &str) -> Option<(&str, &str)> {
     let after_prefix = text
         .strip_prefix("lnbcrt")
         .or_else(|| text.strip_prefix("lntbs"))
         .or_else(|| text.strip_prefix("lnbc"))
         .or_else(|| text.strip_prefix("lntb"))
-        .or_else(|| text.strip_prefix("lnsb"));
-    let Some(after_prefix) = after_prefix else {
-        return false;
-    };
-    let Some((amount_part, data_part)) = after_prefix.rsplit_once('1') else {
+        .or_else(|| text.strip_prefix("lnsb"))?;
+    after_prefix.rsplit_once('1')
+}
+
+fn is_valid_bolt11(text: &str) -> bool {
+    let Some((amount_part, data_part)) = bolt11_parts(text) else {
         return false;
     };
     if data_part.is_empty() || !data_part.bytes().all(is_bech32_data_byte) {

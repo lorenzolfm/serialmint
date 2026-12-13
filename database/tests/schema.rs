@@ -2440,6 +2440,63 @@ async fn melt_quotes_and_change_outputs_refuse_every_illegal_state() {
             Some("melt_quotes_active_payment_hash"),
         ),
         (
+            "amountless bolt11 without amountless_amount_msat",
+            "INSERT INTO melt_quotes (
+               quote_sha256, unit, amount, fee_reserve, request, payment_hash,
+               created_at, expires_at, state_version
+             ) VALUES (
+               decode(repeat('67', 32), 'hex'),
+               'sat',
+               100,
+               2,
+               'lnbc1p0testmelt',
+               decode(repeat('56', 32), 'hex'),
+               '2026-11-29 12:00:00+00',
+               '2026-11-29 12:10:00+00',
+               0
+             )",
+            tokio_postgres::error::SqlState::CHECK_VIOLATION,
+            Some("melt_quotes_amountless_invoice"),
+        ),
+        (
+            "fixed-amount bolt11 with amountless_amount_msat",
+            "UPDATE melt_quotes SET amountless_amount_msat = 100000",
+            tokio_postgres::error::SqlState::CHECK_VIOLATION,
+            Some("melt_quotes_amountless_invoice"),
+        ),
+        (
+            "fixed 1 BTC bolt11 starting with digit 1 with amountless_amount_msat",
+            "UPDATE melt_quotes
+               SET request = 'lnbc11p0testmelt',
+                   amountless_amount_msat = 100000",
+            tokio_postgres::error::SqlState::CHECK_VIOLATION,
+            Some("melt_quotes_amountless_invoice"),
+        ),
+        (
+            "amountless bolt11 with non-whole-sat amountless_amount_msat",
+            "UPDATE melt_quotes
+               SET request = 'lnbc1p0testmelt',
+                   amountless_amount_msat = 100500",
+            tokio_postgres::error::SqlState::CHECK_VIOLATION,
+            Some("melt_quotes_amountless_sat_unit"),
+        ),
+        (
+            "amountless bolt11 with mismatched amountless_amount_msat",
+            "UPDATE melt_quotes
+               SET request = 'lnbc1p0testmelt',
+                   amountless_amount_msat = 99000",
+            tokio_postgres::error::SqlState::CHECK_VIOLATION,
+            Some("melt_quotes_amountless_sat_unit"),
+        ),
+        (
+            "amountless bolt11 with zero amountless_amount_msat",
+            "UPDATE melt_quotes
+               SET request = 'lnbc1p0testmelt',
+                   amountless_amount_msat = 0",
+            tokio_postgres::error::SqlState::CHECK_VIOLATION,
+            Some("positive_bigint_positive"),
+        ),
+        (
             "melt_change_outputs slot past 100",
             "INSERT INTO blinded_messages (blinded_message) VALUES (
                decode('02' || repeat('11', 32), 'hex')

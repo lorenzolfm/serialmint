@@ -191,7 +191,7 @@ async fn get_info(
             "min_amount": features::melt::AMOUNT_MIN,
             "max_amount": features::melt::AMOUNT_MAX,
             "options": {
-                "amountless": false,
+                "amountless": true,
             },
         }],
         "disabled": false,

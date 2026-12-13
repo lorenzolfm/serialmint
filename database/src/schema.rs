@@ -578,6 +578,7 @@ diesel::table! {
         preimage -> Nullable<PaymentPreimage>,
         state_version -> NonNegativeInteger,
         request_digest -> Nullable<Sha256>,
+        amountless_amount_msat -> Nullable<PositiveBigint>,
     }
 }
 
