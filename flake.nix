@@ -844,6 +844,26 @@
             ];
 
             shellHook = ''
+              if top="$(git rev-parse --show-toplevel 2>/dev/null)" &&
+                [ -x "$top/.githooks/pre-commit" ]; then
+                shim="$(printf '%s\n' '#!/bin/sh' 'if [ -x .githooks/pre-commit ]; then' \
+                  '  exec .githooks/pre-commit "$@"' 'fi')"
+                hooks="$(git rev-parse --path-format=absolute --git-common-dir)/hooks"
+                if hooks_path="$(git config --get core.hooksPath)"; then
+                  if [ "$hooks_path" != .githooks ]; then
+                    echo "serialmint: core.hooksPath is $hooks_path, so .githooks/pre-commit" \
+                      "never runs" >&2
+                  fi
+                elif [ ! -e "$hooks/pre-commit" ]; then
+                  mkdir -p "$hooks"
+                  printf '%s\n' "$shim" >"$hooks/pre-commit.$$"
+                  chmod +x "$hooks/pre-commit.$$"
+                  mv -f "$hooks/pre-commit.$$" "$hooks/pre-commit"
+                elif [ "$(cat "$hooks/pre-commit")" != "$shim" ]; then
+                  echo "serialmint: $hooks/pre-commit is not the shim, so .githooks/pre-commit" \
+                    "never runs" >&2
+                fi
+              fi
               rust="$(rustc --version | cut -d' ' -f2)"
               echo "serialmint: rust $rust; run 'dev help' for the command set" >&2
             '';

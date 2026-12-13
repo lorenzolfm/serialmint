@@ -406,23 +406,57 @@ impl Pool {
         crate::TransactionAt::new((self.clock)())
     }
 
-    pub async fn read<T, Body>(&self, body: Body) -> Result<T, crate::error::Error>
-    where
-        Body: AsyncFn(&mut crate::connection::ReadConnection<'_>) -> Result<T, crate::error::Error>,
-    {
+    async fn run<M: transaction::Mode, T>(
+        &self,
+        body: impl AsyncFn(&mut M::Session<'_>) -> Result<T, crate::error::Error>,
+    ) -> Result<T, crate::error::Error> {
         let spent = crate::budget::spend(
             #[cfg(feature = "testing")]
             self.budgeting,
         );
         let mut connection = self.connection().await?;
-        transaction::run::<transaction::Read, T>(
-            spent,
-            &mut connection,
-            &*self.clock,
-            self.metrics.get(),
-            body,
-        )
-        .await
+        if transaction::begin::<M>(&mut connection).await.is_err() {
+            match self.reconnect().await {
+                Ok(reconnected) => *connection = reconnected,
+                Err(error) => {
+                    drop(diesel_async::pooled_connection::deadpool::Object::take(connection));
+                    return Err(error);
+                },
+            }
+            if let Err(error) = transaction::begin::<M>(&mut connection).await {
+                drop(diesel_async::pooled_connection::deadpool::Object::take(connection));
+                return Err(error);
+            }
+        }
+        transaction::run::<M, T>(spent, &mut connection, &*self.clock, self.metrics.get(), body)
+            .await
+    }
+
+    async fn reconnect(&self) -> Result<Connection, crate::error::Error> {
+        if self.connections.is_closed() {
+            return Err(crate::error::Error::Pool(deadpool::managed::PoolError::Closed));
+        }
+        let create_max = self.connections.timeouts().create;
+        let create_max =
+            create_max.unwrap_or_else(|| unreachable!("the pool is built with a create timeout"));
+        assert!(!create_max.is_zero());
+        let created = deadpool::managed::Manager::create(self.connections.manager());
+        match tokio::time::timeout(create_max, created).await {
+            Ok(Ok(connection)) => Ok(connection),
+            Ok(Err(error)) => {
+                Err(crate::error::Error::Pool(deadpool::managed::PoolError::Backend(error)))
+            },
+            Err(_) => Err(crate::error::Error::Pool(deadpool::managed::PoolError::Timeout(
+                deadpool::managed::TimeoutType::Create,
+            ))),
+        }
+    }
+
+    pub async fn read<T, Body>(&self, body: Body) -> Result<T, crate::error::Error>
+    where
+        Body: AsyncFn(&mut crate::connection::ReadConnection<'_>) -> Result<T, crate::error::Error>,
+    {
+        self.run::<transaction::Read, T>(body).await
     }
 
     pub async fn write<T, Body>(&self, body: Body) -> Result<T, crate::error::Error>
@@ -430,19 +464,7 @@ impl Pool {
         Body:
             AsyncFn(&mut crate::connection::WriteConnection<'_>) -> Result<T, crate::error::Error>,
     {
-        let spent = crate::budget::spend(
-            #[cfg(feature = "testing")]
-            self.budgeting,
-        );
-        let mut connection = self.connection().await?;
-        transaction::run::<transaction::Write, T>(
-            spent,
-            &mut connection,
-            &*self.clock,
-            self.metrics.get(),
-            body,
-        )
-        .await
+        self.run::<transaction::Write, T>(body).await
     }
 }
 
@@ -505,8 +527,7 @@ impl Database {
         let pool_config = std::sync::Arc::new(pool_config);
 
         let mut manager_config = diesel_async::pooled_connection::ManagerConfig::default();
-        manager_config.recycling_method =
-            diesel_async::pooled_connection::RecyclingMethod::Verified;
+        manager_config.recycling_method = diesel_async::pooled_connection::RecyclingMethod::Fast;
         manager_config.custom_setup = Box::new(move |_| {
             let config = std::sync::Arc::clone(&pool_config);
             Box::pin(connect(config))

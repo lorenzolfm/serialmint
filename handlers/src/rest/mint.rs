@@ -376,5 +376,11 @@ mod tests {
                 crate::rest::cashu::CashuProtocolError::InvalidMintSignature
             ))
         ));
+        assert!(matches!(
+            super::parse_optional_signature(Some("00".repeat(cashu::SCHNORR_SIGNATURE_BYTES))),
+            Err(crate::rest::cashu::CashuRefusal::Protocol(
+                crate::rest::cashu::CashuProtocolError::InvalidMintSignature
+            ))
+        ));
     }
 }

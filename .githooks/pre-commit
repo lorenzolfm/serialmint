@@ -1,0 +1,57 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+if ! command -v dev >/dev/null 2>&1; then
+  echo "pre-commit: 'dev' is not on PATH; enter 'nix develop' or pass --no-verify" >&2
+  exit 1
+fi
+
+if ! against="$(git merge-base HEAD origin/main 2>/dev/null)"; then
+  against="HEAD"
+fi
+
+dev fmt --check
+dev lint --against "$against"
+
+check_deny=0
+check_migrations=0
+while IFS= read -r -d "" file; do
+  case "$file" in
+    Cargo.toml | */Cargo.toml | Cargo.lock | deny.toml)
+      check_deny=1
+      ;;
+    migrations/*)
+      check_migrations=1
+      ;;
+  esac
+done < <(git diff --cached --no-renames --name-only -z)
+wait "$!"
+
+if [ "$check_deny" -eq 1 ]; then
+  dev deny
+fi
+
+if [ "$check_migrations" -eq 1 ]; then
+  export LC_ALL=C
+  changed="$(git diff --cached --no-renames --name-only --diff-filter=a "$against" -- migrations/ \
+    ':(exclude)migrations/2026-11-08-130256-0000_samples/' \
+    ':(exclude)migrations/2026-11-11-120000-0000_cron_runs/' \
+    ':(exclude)migrations/2026-11-11-190000-0000_cron_runs_deadline_and_delete/')"
+  if [ -n "$changed" ]; then
+    printf '%s\n' "$changed" >&2
+    echo "a database that ran these never sees the change: add a new migration" >&2
+    exit 1
+  fi
+
+  newest="$(git ls-tree --name-only "$against" migrations/ | sort | tail -n 1)"
+  while IFS= read -r added; do
+    if [ -n "$added" ] && [[ ! "$added" > "$newest" ]]; then
+      echo "$added has to sort after $newest, which main holds: rename it" >&2
+      exit 1
+    fi
+  done < <(
+    git diff --cached --name-only --diff-filter=A "$against" -- migrations/ |
+      cut -d / -f 1,2 | sort -u
+  )
+  wait "$!"
+fi
