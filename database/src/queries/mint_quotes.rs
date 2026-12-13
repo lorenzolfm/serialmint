@@ -16,6 +16,11 @@ pub const BOLT11_LENGTH_MAX: usize = 4096;
 
 pub const BATCH_MAX: std::num::NonZeroU16 = std::num::NonZeroU16::new(100).unwrap();
 
+pub const BATCH_MAX_USIZE: usize = 100;
+
+const _: () = assert!(BATCH_MAX_USIZE == 100);
+const _: () = assert!(BATCH_MAX.get() == 100);
+
 const _: () = assert!(size_of::<sha2::digest::Output<sha2::Sha256>>() == DIGEST_BYTES);
 
 #[derive(
@@ -865,16 +870,13 @@ pub async fn record_invoice(
 
 pub async fn mark_paid(
     connection: &mut crate::WriteConnection<'_>,
-    updates: &[(&UnpaidQuote, crate::types::PositiveBigint)],
+    updates: &crate::queries::NonEmptyBatch<
+        (&UnpaidQuote, crate::types::PositiveBigint),
+        BATCH_MAX_USIZE,
+    >,
 ) -> Result<Vec<PaidQuote>, crate::Error> {
-    assert!(
-        updates.len() <= usize::from(BATCH_MAX.get()),
-        "mark_paid length {} exceeded BATCH_MAX",
-        updates.len()
-    );
-    if updates.is_empty() {
-        return Ok(Vec::new());
-    }
+    assert!(!updates.is_empty());
+    assert!(updates.len() <= BATCH_MAX_USIZE);
     let now = connection.now();
     let mut ids = Vec::with_capacity(updates.len());
     let mut amounts = Vec::with_capacity(updates.len());

@@ -80,7 +80,11 @@ async fn mint_quote_lifecycle_and_lightning_cursor_advance_monotonically() {
     let with_invoice_for_paid = with_invoice.clone();
     let paid = database
         .write(async move |connection| {
-            let updates = [(&with_invoice_for_paid, amount)];
+            let updates = database::queries::NonEmptyBatch::try_from_vec(vec![(
+                &with_invoice_for_paid,
+                amount,
+            )])
+            .unwrap();
             database::queries::mint_quotes::mark_paid(connection, &updates).await
         })
         .await
@@ -225,12 +229,6 @@ async fn a_paid_batch_keeps_its_order_and_an_already_paid_quote_rolls_it_back() 
     )
     .unwrap();
 
-    let empty = database
-        .write(async |connection| database::queries::mint_quotes::mark_paid(connection, &[]).await)
-        .await
-        .unwrap();
-    assert_eq!(empty, []);
-
     let mut unpaid_quotes = Vec::new();
     for index in 0_u8..5 {
         let now = time::OffsetDateTime::from_unix_timestamp(
@@ -287,8 +285,10 @@ async fn a_paid_batch_keeps_its_order_and_an_already_paid_quote_rolls_it_back() 
     let batch_for_write = batch_quotes.clone();
     let batch_paid = database
         .write(async move |connection| {
-            let refs: Vec<_> =
-                batch_for_write.iter().map(|(quote, amount)| (quote, *amount)).collect();
+            let refs = database::queries::NonEmptyBatch::try_from_vec(
+                batch_for_write.iter().map(|(quote, amount)| (quote, *amount)).collect(),
+            )
+            .unwrap();
             database::queries::mint_quotes::mark_paid(connection, &refs).await
         })
         .await
@@ -305,11 +305,12 @@ async fn a_paid_batch_keeps_its_order_and_an_already_paid_quote_rolls_it_back() 
     let amount_ok = database::types::PositiveBigint::try_from(50).unwrap();
     let rollback_result = database
         .write(async move |connection| {
-            database::queries::mint_quotes::mark_paid(
-                connection,
-                &[(&stale_already_paid, amount_ok), (&still_unpaid, amount_ok)],
-            )
-            .await
+            let updates = database::queries::NonEmptyBatch::try_from_vec(vec![
+                (&stale_already_paid, amount_ok),
+                (&still_unpaid, amount_ok),
+            ])
+            .unwrap();
+            database::queries::mint_quotes::mark_paid(connection, &updates).await
         })
         .await;
     assert!(matches!(

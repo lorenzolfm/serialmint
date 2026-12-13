@@ -11,6 +11,8 @@ pub const SETTLED_BATCH_MAX: usize = 100;
 
 const _: () = assert!(crate::keysets::ARRAY_LENGTH_MAX_USIZE == 100);
 const _: () = assert!(database::queries::mint_quotes::BATCH_MAX.get() == 100);
+const _: () = assert!(database::queries::mint_quotes::BATCH_MAX_USIZE == 100);
+const _: () = assert!(database::listen::NOTIFY_BATCH_MAX == 100);
 const _: () = assert!(database::queries::blind_signatures::BATCH_MAX_USIZE == 100);
 const _: () = assert!(SETTLED_BATCH_MAX == 100);
 const _: () = assert!(100_u64.checked_mul(database::queries::DENOMINATION_MAX).is_some());
@@ -400,6 +402,10 @@ pub async fn paid(
             assert!(credited <= quotes.len());
 
             if !to_pay.is_empty() {
+                let to_pay =
+                    database::queries::NonEmptyBatch::try_from_vec(to_pay).unwrap_or_else(|_| {
+                        unreachable!("to_pay is non-empty and holds at most one per loaded quote")
+                    });
                 let updated =
                     database::queries::mint_quotes::mark_paid(connection, &to_pay).await?;
                 let digests: Vec<_> = updated
@@ -1581,6 +1587,7 @@ mod tests {
             })
             .sum();
         meters.shutdown().unwrap();
+        assert!(operations > 0, "measure_pool recorded no operations");
         operations
     }
 

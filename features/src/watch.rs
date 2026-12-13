@@ -82,9 +82,7 @@ pub async fn changed<W: Watch>(
     connection: &mut database::WriteConnection<'_>,
     key: &W::Key,
 ) -> Result<(), database::Error> {
-    let text = W::format_key(key);
-    assert_eq!(W::key(&text).as_ref(), Some(key), "{text}: a key of {:?}", W::TOPIC);
-    let payload = format!("{} {text}", W::TOPIC.get());
+    let payload = changed_payload::<W>(key);
     database::listen::notify(connection, database::listen::Channel::Watch, &payload).await
 }
 
@@ -92,17 +90,19 @@ pub async fn changed_many<W: Watch>(
     connection: &mut database::WriteConnection<'_>,
     keys: &[W::Key],
 ) -> Result<(), database::Error> {
+    assert!(keys.len() <= database::listen::NOTIFY_BATCH_MAX, "{} keys", keys.len());
     if keys.is_empty() {
         return Ok(());
     }
-    let mut payloads = Vec::with_capacity(keys.len());
-    for key in keys {
-        let text = W::format_key(key);
-        assert_eq!(W::key(&text).as_ref(), Some(key), "{text}: a key of {:?}", W::TOPIC);
-        payloads.push(format!("{} {text}", W::TOPIC.get()));
-    }
+    let payloads: Vec<String> = keys.iter().map(changed_payload::<W>).collect();
     let refs: Vec<&str> = payloads.iter().map(String::as_str).collect();
     database::listen::notify_many(connection, database::listen::Channel::Watch, &refs).await
+}
+
+fn changed_payload<W: Watch>(key: &W::Key) -> String {
+    let text = W::format_key(key);
+    assert_eq!(W::key(&text).as_ref(), Some(key), "{text}: a key of {:?}", W::TOPIC);
+    format!("{} {text}", W::TOPIC.get())
 }
 
 pub const STREAMS_PER_HUB_MAX: std::num::NonZeroUsize = std::num::NonZeroUsize::new(1024).unwrap();

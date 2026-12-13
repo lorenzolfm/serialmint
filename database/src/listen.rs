@@ -4,6 +4,8 @@ pub use database_runtime::listen::Channel;
 
 pub const PAYLOAD_SIZE_MAX: usize = 7999;
 
+pub const NOTIFY_BATCH_MAX: usize = 100;
+
 mod sql {
     #[derive(diesel::sql_types::SqlType, diesel::query_builder::QueryId)]
     #[diesel(postgres_type(oid = 2278, array_oid = 0))]
@@ -33,6 +35,7 @@ pub async fn notify_many(
     channel: database_runtime::listen::Channel,
     payloads: &[&str],
 ) -> Result<(), crate::Error> {
+    assert!(payloads.len() <= NOTIFY_BATCH_MAX, "{} payloads", payloads.len());
     for payload in payloads {
         assert!(payload.len() <= PAYLOAD_SIZE_MAX, "a payload of {} bytes", payload.len());
     }
