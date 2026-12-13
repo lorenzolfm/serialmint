@@ -37,6 +37,7 @@ let
   unscanned = {
     extensions = [
       "lock"
+      "md"
       "svg"
     ];
     names = [ ".gitkeep" ];
