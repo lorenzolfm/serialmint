@@ -192,17 +192,49 @@ async fn a_grant_with_no_granter_never_expires() {
         )
     };
 
-    let refusals = vec![check(
-        "with an expiry",
-        format!(
-            "INSERT INTO admin_user_permissions (admin_user_id, method, granted_at, expires_at)
+    let refusals = vec![
+        check(
+            "with an expiry",
+            format!(
+                "INSERT INTO admin_user_permissions (admin_user_id, method, granted_at, expires_at)
                  VALUES (1, '{}', {}, {})",
-            path("GrantPermission"),
-            at("0 seconds"),
-            at("1 hour")
+                path("GrantPermission"),
+                at("0 seconds"),
+                at("1 hour")
+            ),
+            "admin_user_permissions_at_creation_never_expires",
         ),
-        "admin_user_permissions_at_creation_never_expires",
-    )];
+        check(
+            "legacy non-grant method at creation",
+            format!(
+                "INSERT INTO admin_user_permissions (admin_user_id, method, granted_at)
+                 VALUES (1, '/cashu_mint.admin.v1.AdminService/ListPermissions', {})",
+                at("0 seconds")
+            ),
+            "admin_user_permissions_granted_by_an_admin_or_at_creation",
+        ),
+        check(
+            "legacy self-service method",
+            format!(
+                "INSERT INTO admin_user_permissions
+                   (admin_user_id, method, granted_at, granted_by_admin_user_id)
+                 VALUES (2, '/cashu_mint.admin.v1.AdminService/WhoAmI', {}, 1)",
+                at("0 seconds")
+            ),
+            "admin_permission_method_of_a_permissioned_rpc",
+        ),
+        check(
+            "current self-service method",
+            format!(
+                "INSERT INTO admin_user_permissions
+                   (admin_user_id, method, granted_at, granted_by_admin_user_id)
+                 VALUES (2, '{}', {}, 1)",
+                path("WhoAmI"),
+                at("0 seconds")
+            ),
+            "admin_permission_method_of_a_permissioned_rpc",
+        ),
+    ];
     let wrong = wrong_of(&client, refusals).await;
 
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));

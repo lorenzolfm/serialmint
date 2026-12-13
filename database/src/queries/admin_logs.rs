@@ -5,6 +5,8 @@ pub type BodyClass = seal::AdminLog;
 
 pub const SERVICE: &str = "serialmint.admin.v1.AdminService";
 
+pub const LEGACY_SERVICE: &str = "cashu_mint.admin.v1.AdminService";
+
 pub const METHOD_NAME_BYTES_MAX: usize = 64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, diesel::expression::AsExpression)]
@@ -33,6 +35,15 @@ impl std::fmt::Display for NotAMethod {
 impl std::error::Error for NotAMethod {}
 
 const SERVICE_BYTES: &[u8] = SERVICE.as_bytes();
+
+const LEGACY_SERVICE_BYTES: &[u8] = LEGACY_SERVICE.as_bytes();
+
+const _: () = assert!(!matches!(SERVICE_BYTES, []));
+const _: () = assert!(!matches!(LEGACY_SERVICE_BYTES, []));
+const _: () = assert!(
+    !matches!(SERVICE_BYTES, LEGACY_SERVICE_BYTES),
+    "current and legacy admin services are distinct"
+);
 
 impl Method {
     pub const fn new(service: &str, name: &'static str) -> Result<Self, NotAMethod> {
@@ -71,11 +82,19 @@ impl Method {
     }
 }
 
+fn strip_service_path<'path>(path: &'path str, service: &str) -> Option<&'path str> {
+    path.strip_prefix('/')?.strip_prefix(service)?.strip_prefix('/')
+}
+
 impl Method {
     #[must_use]
     pub fn name_of_path(path: &str) -> Option<&str> {
-        let name = path.strip_prefix('/').and_then(|path| path.strip_prefix(SERVICE));
-        name.and_then(|path| path.strip_prefix('/'))
+        strip_service_path(path, SERVICE)
+    }
+
+    #[must_use]
+    pub fn name_of_stored_path(path: &str) -> Option<&str> {
+        strip_service_path(path, SERVICE).or_else(|| strip_service_path(path, LEGACY_SERVICE))
     }
 }
 

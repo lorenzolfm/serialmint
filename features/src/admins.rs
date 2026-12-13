@@ -406,6 +406,40 @@ mod tests {
         assert_eq!(public_id, made.public_id.to_string());
     }
 
+    #[tokio::test]
+    async fn a_new_admin_gets_no_grant_when_an_active_admin_holds_a_legacy_grant() {
+        let (_test_database, database, client) = setup().await;
+        let hasher = hasher();
+        let first = prepared(prepare_with(&database, &hasher, "first@example.com").await.unwrap());
+        let crate::admins::CreateOutcome::Created(first) =
+            crate::admins::create(&database, first, &host()).await.unwrap()
+        else {
+            panic!("expected first admin to be created")
+        };
+        assert!(first.may_grant);
+        let legacy = format!("/{}/GrantPermission", database::queries::admin_logs::LEGACY_SERVICE);
+        client
+            .execute("UPDATE admin_user_permissions SET method = $1::text", &[&legacy])
+            .await
+            .unwrap();
+
+        let second =
+            prepared(prepare_with(&database, &hasher, "second@example.com").await.unwrap());
+        let crate::admins::CreateOutcome::Created(second) =
+            crate::admins::create(&database, second, &host()).await.unwrap()
+        else {
+            panic!("expected second admin to be created")
+        };
+
+        assert!(!second.may_grant);
+        let count: i64 = client
+            .query_one("SELECT count(*) FROM admin_user_permissions", &[])
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(count, 1);
+    }
+
     fn email(text: &str) -> Result<crate::admins::Email, crate::admins::EmailError> {
         crate::admins::Email::try_from(text.to_owned())
     }

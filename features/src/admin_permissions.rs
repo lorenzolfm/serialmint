@@ -1766,4 +1766,48 @@ pub(crate) mod tests {
             Some("admin_user_permissions_granted_by_an_admin_or_at_creation")
         );
     }
+
+    #[tokio::test]
+    async fn a_legacy_grant_permits_blocks_duplicate_grant_and_lists_under_current_service() {
+        let setup = crate::admin_sessions::tests::setup().await;
+        let first = first(&setup).await;
+        let other = other(&setup, OTHER).await;
+        let legacy_grant =
+            format!("/{}/GrantPermission", database::queries::admin_logs::LEGACY_SERVICE);
+        let legacy_list =
+            format!("/{}/ListPermissions", database::queries::admin_logs::LEGACY_SERVICE);
+        setup
+            .client
+            .execute("UPDATE admin_user_permissions SET method = $1::text", &[&legacy_grant])
+            .await
+            .unwrap();
+        let granted = grant(&setup, &first, other.public_id, "ListPermissions", NEVER).await;
+        assert_eq!(granted, crate::admin_permissions::GrantOutcome::Granted);
+        setup
+            .client
+            .execute(
+                "UPDATE admin_user_permissions SET method = $1::text
+                 WHERE method = $2::text",
+                &[&legacy_list, &path("ListPermissions")],
+            )
+            .await
+            .unwrap();
+
+        let permitted = check(&setup, &other.token, "ListPermissions").await;
+        let duplicate = grant(&setup, &first, other.public_id, "ListPermissions", NEVER).await;
+        let listed =
+            crate::admin_permissions::list(&setup.database, &other.token, other.public_id, None)
+                .await
+                .unwrap();
+
+        assert_eq!(permitted, crate::admin_permissions::Check::Permitted);
+        assert_eq!(duplicate, crate::admin_permissions::GrantOutcome::AlreadyGranted);
+        let crate::admin_permissions::ListOutcome::Listed(page) = listed else {
+            panic!("expected listed page, got {listed:?}")
+        };
+        let [row] = page.grants.as_slice() else {
+            panic!("expected 1 grant, got {}", page.grants.len())
+        };
+        assert_eq!(row.permission.path(), path("ListPermissions"));
+    }
 }
