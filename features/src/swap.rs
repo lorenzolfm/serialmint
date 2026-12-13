@@ -711,27 +711,27 @@ fn sign_outputs_for_keyset(
     collect_signed_chunks(outputs.len(), chunk_results)
 }
 
-fn verify_p2pk_for_swap(staged: &StagedSwap, now_unix: i64) -> bool {
-    let p2pk_inputs: Vec<cashu::P2pkProofInput<'_>> = staged
+fn verify_spending_conditions_for_swap(staged: &StagedSwap, now_unix: i64) -> bool {
+    let inputs: Vec<cashu::SpendingConditionProofInput<'_>> = staged
         .inputs
         .iter()
-        .map(|input| cashu::P2pkProofInput {
+        .map(|input| cashu::SpendingConditionProofInput {
             secret: input.secret.secret().as_str(),
             signature: input.signature,
             witness: input.witness.as_ref().map(database::queries::proofs::ProofWitness::as_str),
         })
         .collect();
-    let p2pk_outputs: Vec<cashu::P2pkOutputInput> = staged
+    let outputs: Vec<cashu::SpendingConditionOutputInput> = staged
         .outputs
         .iter()
-        .map(|output| cashu::P2pkOutputInput {
+        .map(|output| cashu::SpendingConditionOutputInput {
             amount: output.amount.get(),
             blinded_message: output.blinded_message,
         })
         .collect();
-    cashu::verify_p2pk_inputs(
-        &p2pk_inputs,
-        cashu::P2pkOperation::Swap { outputs: &p2pk_outputs },
+    cashu::verify_spending_conditions(
+        &inputs,
+        cashu::SpendingConditionOperation::Swap { outputs: &outputs },
         now_unix,
     )
     .is_ok()
@@ -764,7 +764,7 @@ fn verify_and_sign(
         return Ok(VerifyAndSignOutcome::Refused(SwapOutcome::ProofVerificationFailed));
     }
 
-    if !verify_p2pk_for_swap(staged, now_unix) {
+    if !verify_spending_conditions_for_swap(staged, now_unix) {
         return Ok(VerifyAndSignOutcome::Refused(SwapOutcome::ProofVerificationFailed));
     }
 
@@ -916,13 +916,13 @@ pub async fn swap_staged(
             let Some(replayed) = replayed else {
                 return Ok(SwapOutcome::InactiveKeyset);
             };
-            let staged_for_p2pk = std::sync::Arc::clone(&staged);
-            let p2pk_ok = crate::admins::off_the_workers(move || {
-                verify_p2pk_for_swap(&staged_for_p2pk, now_unix)
+            let staged_for_conditions = std::sync::Arc::clone(&staged);
+            let conditions_ok = crate::admins::off_the_workers(move || {
+                verify_spending_conditions_for_swap(&staged_for_conditions, now_unix)
             })
             .await
             .map_err(|cancelled| SwapError::CryptoCancelled(cancelled.0))?;
-            if !p2pk_ok {
+            if !conditions_ok {
                 return Ok(SwapOutcome::ProofVerificationFailed);
             }
             return Ok(SwapOutcome::Swapped(replayed));
