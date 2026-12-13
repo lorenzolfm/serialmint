@@ -122,7 +122,7 @@ code {
   border: 1px solid var(--border);
   border-radius: 4px;
   padding: 0.1em 0.35em;
-  overflow-wrap: anywhere;
+  overflow-wrap: break-word;
 }
 
 pre {
@@ -141,7 +141,6 @@ pre code {
   border: 0;
   padding: 0;
   font-size: inherit;
-  overflow-wrap: normal;
 }
 
 .sr-only {
@@ -225,7 +224,6 @@ pre code {
   align-items: center;
   gap: 0.4rem 1.15rem;
   font-size: 0.92rem;
-  order: 1;
 }
 
 .site-nav a {
@@ -250,10 +248,6 @@ pre code {
   padding: 0.3rem 0.65rem;
   cursor: pointer;
   flex-shrink: 0;
-}
-
-.theme-toggle {
-  order: 2;
 }
 
 .theme-toggle[hidden],
@@ -798,10 +792,6 @@ main,
     margin-right: 0;
   }
 
-  .theme-toggle {
-    order: 0;
-  }
-
   .theme-toggle,
   .copy-btn {
     min-height: 44px;
@@ -810,7 +800,8 @@ main,
   }
 
   .site-nav {
-    order: 0;
+    --scroll-cover: var(--bg);
+    order: 1;
     flex-basis: 100%;
     width: 100%;
     flex-wrap: nowrap;
@@ -819,6 +810,23 @@ main,
     overflow-x: auto;
     -webkit-overflow-scrolling: touch;
     scrollbar-width: none;
+  }
+
+  .table-wrap {
+    --scroll-cover: var(--surface);
+  }
+
+  .site-nav,
+  .table-wrap {
+    background:
+      linear-gradient(to left, var(--scroll-cover) 30%, transparent) right / 40px 100% no-repeat,
+      radial-gradient(
+        farthest-side at 100% 50%,
+        var(--scroll-shadow),
+        transparent
+      ) right / 14px 100% no-repeat,
+      var(--scroll-cover);
+    background-attachment: local, scroll, scroll;
   }
 
   .site-nav::-webkit-scrollbar {
@@ -852,20 +860,6 @@ main,
 
   .section {
     padding: 3rem 0;
-  }
-}
-
-@media (min-width: 641px) and (max-width: 900px) {
-  .table-wrap {
-    background:
-      linear-gradient(to left, var(--surface) 30%, transparent) right / 40px 100% no-repeat,
-      radial-gradient(
-        farthest-side at 100% 50%,
-        var(--scroll-shadow),
-        transparent
-      ) right / 14px 100% no-repeat,
-      var(--surface);
-    background-attachment: local, scroll, scroll;
   }
 }
 
@@ -921,7 +915,6 @@ main,
   .data-table td {
     padding: 0;
     border-bottom: 0;
-    display: block;
     white-space: normal;
     overflow-wrap: anywhere;
   }
