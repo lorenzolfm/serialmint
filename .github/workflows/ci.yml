@@ -358,8 +358,9 @@ jobs:
         with:
           path: ${{ runner.temp }}/sccache
           key: >-
-            mutants-sccache-${{ runner.os }}-${{ runner.arch }}-${{
-            hashFiles('rust-toolchain.toml', 'Cargo.lock', 'nix/dev/commands/mutants.nix') }}
+            mutants-sccache-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('flake.nix',
+            'flake.lock', 'rust-toolchain.toml', 'Cargo.lock', '**/Cargo.toml',
+            'nix/dev/commands/mutants.nix') }}
           restore-keys: |
             mutants-sccache-${{ runner.os }}-${{ runner.arch }}-
 
@@ -422,8 +423,9 @@ jobs:
         with:
           path: ${{ runner.temp }}/sccache
           key: >-
-            mutants-sccache-${{ runner.os }}-${{ runner.arch }}-${{
-            hashFiles('rust-toolchain.toml', 'Cargo.lock', 'nix/dev/commands/mutants.nix') }}
+            mutants-sccache-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('flake.nix',
+            'flake.lock', 'rust-toolchain.toml', 'Cargo.lock', '**/Cargo.toml',
+            'nix/dev/commands/mutants.nix') }}
           restore-keys: |
             mutants-sccache-${{ runner.os }}-${{ runner.arch }}-
 
@@ -431,6 +433,7 @@ jobs:
         env:
           RUSTC_WRAPPER: sccache
           SCCACHE_DIR: ${{ runner.temp }}/sccache
+          SCCACHE_CACHE_SIZE: 4G
           CARGO_INCREMENTAL: 0
         run: |
           git -c core.quotepath=off diff HEAD^1 HEAD > "$RUNNER_TEMP/pull-request.diff"

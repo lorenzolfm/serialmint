@@ -41,9 +41,14 @@ in
     ]
     ++ lib.optionals pkgs.stdenv.hostPlatform.isLinux [ pkgs.mold ];
   text = ''
-    if [ "$#" -eq 1 ] && [ "$1" = --warm-cache ]; then
+    export_build_env() {
       export CARGO_PROFILE_DEV_DEBUG="''${CARGO_PROFILE_DEV_DEBUG:-0}"
       ${linkerEnv}
+    }
+
+    if [ "$#" -eq 1 ] && [ "$1" = --warm-cache ]; then
+      export_build_env
+      unset CARGO_TARGET_DIR
       exec cargo test --no-run --workspace --locked
     fi
 
@@ -267,8 +272,7 @@ in
       exec cargo mutants --dir "$root" --workspace "$@"
     fi
 
-    export CARGO_PROFILE_DEV_DEBUG="''${CARGO_PROFILE_DEV_DEBUG:-0}"
-    ${linkerEnv}
+    export_build_env
     if [ "$in_place" = false ]; then
       unset CARGO_TARGET_DIR
     fi
