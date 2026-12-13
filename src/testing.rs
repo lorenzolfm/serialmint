@@ -41,6 +41,7 @@ impl Served {
             "1".parse()?,
             std::sync::Arc::new(cashu_mint::lightning::FakeLightning::new()),
             false,
+            false,
         )
         .await
     }
@@ -53,6 +54,7 @@ impl Served {
             error_floor,
             std::sync::Arc::new(cashu_mint::lightning::FakeLightning::new()),
             false,
+            false,
         )
         .await
     }
@@ -60,8 +62,27 @@ impl Served {
     pub(crate) async fn start_with_lightning(
         lightning: std::sync::Arc<cashu_mint::lightning::FakeLightning>,
     ) -> Result<Self, Box<dyn std::error::Error>> {
-        Self::start_with(features::forwarded::TrustedProxies::none(), "1".parse()?, lightning, true)
-            .await
+        Self::start_with(
+            features::forwarded::TrustedProxies::none(),
+            "1".parse()?,
+            lightning,
+            true,
+            false,
+        )
+        .await
+    }
+
+    pub(crate) async fn start_with_settlement(
+        lightning: std::sync::Arc<cashu_mint::lightning::FakeLightning>,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        Self::start_with(
+            features::forwarded::TrustedProxies::none(),
+            "1".parse()?,
+            lightning,
+            true,
+            true,
+        )
+        .await
     }
 
     async fn start_with(
@@ -69,6 +90,7 @@ impl Served {
         error_floor: handlers::grpc::admin::floor::ErrorFloor,
         lightning: std::sync::Arc<cashu_mint::lightning::FakeLightning>,
         run_outbox: bool,
+        run_settlement: bool,
     ) -> Result<Self, Box<dyn std::error::Error>> {
         let test_database = database::testing::test_database().await;
         let wait = database::WaitTimeout::new(WAIT_MAX).ok_or("a wait of zero")?;
@@ -149,6 +171,20 @@ impl Served {
                 cashu_mint::outbox::run(outbox, outbox_context, sessions, stop)
             });
         }
+        if run_settlement {
+            let settlement_database = database.clone();
+            let cloned_lightning = std::sync::Arc::clone(&lightning);
+            let settlement_lightning: std::sync::Arc<dyn cashu_mint::lightning::Lightning> =
+                cloned_lightning;
+            tasks.spawn("mint settlement", |stop| {
+                cashu_mint::settlement::run(
+                    cashu_mint::settlement::Subscriber::new(),
+                    settlement_database,
+                    settlement_lightning,
+                    stop,
+                )
+            });
+        }
         let (draining, drain) = stop::Draining::within(&tasks);
         let serve =
             crate::serve::grpc(listener, state.clone(), draining.clone(), std::future::pending());
@@ -178,6 +214,18 @@ impl Served {
             _drain: drain,
             _tasks: tasks,
         })
+    }
+
+    pub(crate) async fn watch_mint_quote(
+        &self,
+        quote_id: features::mint::QuoteId,
+    ) -> Result<cashu_mint::watch::Opened<features::mint::MintQuoteWatch>, database::Error> {
+        let pool = self.database.pool();
+        database::within(
+            database::Budget::of(1),
+            self.mint_quote_watch.open(&pool, quote_id.digest()),
+        )
+        .await
     }
 
     pub(crate) async fn settle_mint_invoices(

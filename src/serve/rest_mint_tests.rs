@@ -317,3 +317,69 @@ async fn a_quote_is_refused_before_it_is_written_while_the_mint_quote_watch_is_f
     assert_eq!(count("mint_quotes").await, 1);
     drop(held);
 }
+
+#[tokio::test]
+async fn mint_quote_turns_paid_via_settlement_subscriber_and_watch_hub_without_cron() {
+    let lightning = std::sync::Arc::new(cashu_mint::lightning::FakeLightning::new());
+    let served = crate::testing::Served::start_with_settlement(std::sync::Arc::clone(&lightning))
+        .await
+        .unwrap();
+
+    let (status, keys_body) = crate::serve::rest_keysets_tests::get_json(&served, "/v1/keys").await;
+    assert_eq!(status, axum::http::StatusCode::OK);
+    let keyset_id = keys_body["keysets"][0]["id"].as_str().unwrap().to_owned();
+
+    let (status, quoted) = post_json(
+        &served,
+        "/v1/mint/quote/bolt11",
+        &serde_json::json!({ "amount": 8, "unit": "sat", "description": "push e2e" }),
+    )
+    .await;
+    assert_eq!(status, axum::http::StatusCode::OK, "{quoted}");
+    let quote_id_text = quoted["quote"].as_str().unwrap().to_owned();
+    let quote_id = features::mint::QuoteId::parse(&quote_id_text).unwrap();
+    let (payment_hash, _, _) = lightning.last_invoice().unwrap();
+
+    let cashu_mint::watch::Opened::Watching { first, mut watcher } =
+        served.watch_mint_quote(quote_id).await.unwrap()
+    else {
+        panic!("expected watching mint quote");
+    };
+    assert!(matches!(first, database::queries::mint_quotes::MintQuote::Unpaid(_)));
+
+    let settled_at = tokio::time::Instant::now();
+    assert_eq!(lightning.settle(payment_hash), 1);
+    let next = tokio::time::timeout(std::time::Duration::from_secs(2), watcher.next())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        settled_at.elapsed() < cashu_mint::crons::SETTLE_MINT_INVOICES.interval().get(),
+        "elapsed {:?}",
+        settled_at.elapsed()
+    );
+    let database::queries::mint_quotes::MintQuote::Paid(paid) = next else {
+        panic!("expected Paid quote from MintQuoteWatch, got {next:?}");
+    };
+    assert_eq!(paid.amount_paid().get(), 8);
+
+    let quote_path = format!("/v1/mint/quote/bolt11/{quote_id_text}");
+    let (status, paid_quote) =
+        crate::serve::rest_keysets_tests::get_json(&served, &quote_path).await;
+    assert_eq!(status, axum::http::StatusCode::OK);
+    assert_eq!(paid_quote["state"], "PAID");
+    assert_eq!(paid_quote["amount_paid"], 8);
+
+    let (_, _, blinded_eight) = blind_output("push-eight");
+    let (status, minted) = post_json(
+        &served,
+        "/v1/mint/bolt11",
+        &serde_json::json!({
+            "quote": quote_id_text,
+            "outputs": [{ "amount": 8, "id": keyset_id, "B_": blinded_eight.to_hex() }],
+        }),
+    )
+    .await;
+    assert_eq!(status, axum::http::StatusCode::OK, "{minted}");
+    assert_eq!(minted["signatures"].as_array().unwrap().len(), 1);
+}

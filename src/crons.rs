@@ -64,7 +64,7 @@ pub const EXPIRE_CHALLENGES: crate::cron::Cron = crate::cron::Cron::new(
 
 pub const SETTLE_MINT_INVOICES: crate::cron::Cron = crate::cron::Cron::new(
     "settle-mint-invoices",
-    std::time::Duration::from_secs(2),
+    std::time::Duration::from_mins(1),
     std::time::Duration::from_secs(10),
     database::Budget::of(2),
     |context, stop| {
@@ -346,7 +346,7 @@ mod tests {
         assert_eq!(crate::crons::SETTLE_MINT_INVOICES.key().get(), "settle-mint-invoices");
         assert_eq!(
             crate::crons::SETTLE_MINT_INVOICES.interval().get(),
-            std::time::Duration::from_secs(2)
+            std::time::Duration::from_mins(1)
         );
         assert_eq!(
             crate::crons::SETTLE_MINT_INVOICES.timeout().get(),

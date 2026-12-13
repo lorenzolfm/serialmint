@@ -129,12 +129,13 @@
             <li class="layer-item layer-item-async">
               <div class="layer-label">
                 <span class="layer-step">04</span>
-                <strong>Outbox &amp; Cron &rarr; LND</strong>
+                <strong>Outbox &amp; Subscriber &rarr; LND</strong>
               </div>
               <p>
                 Transactional outbox requests Bolt11 invoices via
-                <code>LISTEN</code>/<code>NOTIFY</code>; a 2 s cron advances a persistent LND
-                <code>settle_index</code> cursor.
+                <code>LISTEN</code>/<code>NOTIFY</code>; a leader-only
+                <code>SubscribeInvoices</code> subscriber advances a persistent
+                <code>settle_index</code> cursor (with a 60 s backstop cron).
               </p>
             </li>
           </ol>
@@ -189,8 +190,9 @@
             <h3>Bolt11 Lightning minting</h3>
             <p>
               Creates 1 to 1,000,000 sat quotes with optional descriptions, requests LND invoices
-              through a transactional outbox, tracks settlement via a 2-second cursor cron, and
-              mints blinded outputs once paid.
+              through a transactional outbox, streams settlements in real time over LND
+              <code>SubscribeInvoices</code> into the watch hub (with a 60-second backstop cron),
+              and mints blinded outputs once paid.
             </p>
           </article>
 
@@ -352,8 +354,8 @@
                 <code>handlers</code> are separate workspace crates prevented from importing
                 network transports, LND clients, or filesystem APIs by <code>cargo-deny</code>,
                 crate-local <code>clippy.toml</code> bans, and <code>ast-grep</code> rules.
-                External LND RPCs live exclusively in the root crate's outbox and cron workers,
-                bridged by Postgres transactional outbox rows and
+                External LND RPCs live exclusively in the root crate's outbox, settlement
+                subscriber, and cron workers, bridged by Postgres transactional outbox rows and
                 <code>LISTEN</code>/<code>NOTIFY</code>.
               </p>
             </div>

@@ -27,6 +27,8 @@ const CRON_SLOT: &str = "cron slot";
 
 const OUTBOX_CLAIM: &str = "outbox claim";
 
+const MINT_SETTLEMENT: &str = "mint settlement";
+
 fn traces_of(
     spans: &[(
         opentelemetry_proto::tonic::resource::v1::Resource,
@@ -46,6 +48,7 @@ fn background_traces(
 ) -> std::collections::BTreeSet<Vec<u8>> {
     let mut background = traces_of(spans, CRON_SLOT);
     background.extend(traces_of(spans, OUTBOX_CLAIM));
+    background.extend(traces_of(spans, MINT_SETTLEMENT));
     background
 }
 

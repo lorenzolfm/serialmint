@@ -222,9 +222,18 @@ async fn serve(
         tasks.spawn("admin gRPC", |stop| {
             serve::admin_grpc(admin_grpc, admin, admin_draining, stop.closed())
         });
-        let (leader_samples, leader_outbox, leader_sessions, leader_draining) = (
+        let (
+            leader_samples,
+            leader_outbox,
+            leader_settlement,
+            leader_lightning,
+            leader_sessions,
+            leader_draining,
+        ) = (
             databases.public.clone(),
             databases.outbox.clone(),
+            databases.crons.clone(),
+            std::sync::Arc::clone(&lightning),
             databases.sessions.clone(),
             draining.clone(),
         );
@@ -259,6 +268,8 @@ async fn serve(
             leader::lead(
                 leader_samples,
                 leader_outbox,
+                leader_settlement,
+                leader_lightning,
                 leader_sessions,
                 outbox_addresses,
                 leader_draining,
