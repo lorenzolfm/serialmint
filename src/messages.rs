@@ -40,10 +40,10 @@ impl crate::outbox::Outside for features::mint::InvoiceRequested {
         let created = match context
             .lightning
             .add_invoice(crate::lightning::InvoiceRequest { amount_satoshis, memo, expires_at })
-            .await
+            .await?
         {
-            Ok(created) => created,
-            Err(crate::lightning::LightningError::Expired) => {
+            crate::lightning::AddInvoiceOutcome::Created(created) => created,
+            crate::lightning::AddInvoiceOutcome::Expired => {
                 tracing::info!(
                     message.id = %*id,
                     outcome = "expired",
@@ -51,7 +51,6 @@ impl crate::outbox::Outside for features::mint::InvoiceRequested {
                 );
                 return Ok(());
             },
-            Err(error) => return Err(Box::new(error)),
         };
         let recorded = features::mint::record_invoice(
             &pool,

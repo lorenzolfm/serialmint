@@ -110,11 +110,14 @@ pub async fn run(
                         NextEvent::Idle => {
                             match subscribing.record_sync(at, &stop).await {
                                 SyncRecorded::Recorded => {
-                                    if let Session::Listening { sync_pending, .. } =
+                                    let Session::Listening { sync_pending, .. } =
                                         &mut subscribing.session
-                                    {
-                                        *sync_pending = None;
-                                    }
+                                    else {
+                                        unreachable!(
+                                            "record_sync leaves the listening session active"
+                                        );
+                                    };
+                                    *sync_pending = None;
                                 },
                                 SyncRecorded::Failed => subscribing.pause(),
                                 SyncRecorded::Stopped => return Ok(()),
@@ -147,9 +150,11 @@ pub async fn run(
                     Credit::Credited { committed_at } => {
                         if let Some(ended) = ended {
                             subscribing.listen_again(&ended);
-                        } else if let Session::Listening { sync_pending, .. } =
-                            &mut subscribing.session
-                        {
+                        } else {
+                            let Session::Listening { sync_pending, .. } = &mut subscribing.session
+                            else {
+                                unreachable!("credit leaves the listening session active");
+                            };
                             *sync_pending = Some(committed_at);
                         }
                     },
@@ -197,8 +202,14 @@ impl SettledBatch {
         self.max_settle_index = settle_index;
     }
 
-    fn into_vec(self) -> Vec<features::mint::SettledInvoice> {
-        self.invoices
+    fn into_non_empty(
+        self,
+    ) -> database::queries::NonEmptyBatch<
+        features::mint::SettledInvoice,
+        { features::mint::SETTLED_BATCH_MAX },
+    > {
+        database::queries::NonEmptyBatch::try_from_vec(self.invoices)
+            .unwrap_or_else(|_| unreachable!("SettledBatch holds 1..=SETTLED_BATCH_MAX invoices"))
     }
 }
 
@@ -293,6 +304,7 @@ impl Subscribing {
         synced_at: time::OffsetDateTime,
         stop: &stop::Stop,
     ) -> SyncRecorded {
+        assert!(matches!(self.session, Session::Listening { .. }));
         let span = tracing::info_span!("mint settlement");
         async {
             let pool = self.database.pool();
@@ -305,7 +317,10 @@ impl Subscribing {
                 ) => recorded,
             };
             match recorded {
-                Ok(_) => SyncRecorded::Recorded,
+                Ok(recorded_at) => {
+                    assert!(recorded_at >= synced_at);
+                    SyncRecorded::Recorded
+                },
                 Err(error) => {
                     tracing::warn!(
                         %error,
@@ -333,17 +348,12 @@ impl Subscribing {
                 () = stop.closed() => return Credit::Stopped,
                 outcome = database::within(
                     database::Budget::of(1),
-                    features::mint::paid(&pool, batch.into_vec(), None),
+                    features::mint::paid_batch(&pool, batch.into_non_empty(), None),
                 ) => outcome,
             };
             match outcome {
                 Ok(outcome) => {
-                    let Some(new_cursor) = outcome.cursor else {
-                        unreachable!("non-empty settled batch always advances the cursor");
-                    };
-                    let Some(committed_at) = outcome.committed_at else {
-                        unreachable!("non-empty settled batch always commits at a timestamp");
-                    };
+                    let new_cursor = outcome.cursor.get();
                     assert!(new_cursor >= max_settle_index, "lightning cursor moved backwards");
                     assert!(
                         outcome.credited <= batch_len,
@@ -353,19 +363,15 @@ impl Subscribing {
                     match outcome.credited {
                         0 => {
                             tracing::debug!(
-                                cursor = ?outcome.cursor,
+                                cursor = new_cursor,
                                 "advanced lightning cursor with no matching unpaid quotes"
                             );
                         },
                         credited => {
-                            tracing::info!(
-                                credited,
-                                cursor = ?outcome.cursor,
-                                "settled mint invoices"
-                            );
+                            tracing::info!(credited, cursor = new_cursor, "settled mint invoices");
                         },
                     }
-                    Credit::Credited { committed_at }
+                    Credit::Credited { committed_at: outcome.committed_at }
                 },
                 Err(error) => {
                     tracing::warn!(

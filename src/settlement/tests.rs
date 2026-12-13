@@ -44,7 +44,7 @@ async fn create_unpaid_quote(
     .unwrap() else {
         panic!("expected quoted outcome");
     };
-    let created = lightning
+    let crate::lightning::AddInvoiceOutcome::Created(created) = lightning
         .add_invoice(crate::lightning::InvoiceRequest {
             amount_satoshis: database::types::PositiveBigint::try_from(
                 i64::try_from(amount).unwrap(),
@@ -54,7 +54,10 @@ async fn create_unpaid_quote(
             expires_at: quote.expires_at(),
         })
         .await
-        .unwrap();
+        .unwrap()
+    else {
+        panic!("expected created invoice");
+    };
     let recorded = database::within(
         database::Budget::of(1),
         features::mint::record_invoice(
@@ -182,7 +185,7 @@ fn subscriber_defaults_and_bounds_match_contract() {
     batch.push(second);
     assert_eq!(batch.len(), 2);
     assert_eq!(batch.max_settle_index(), 5);
-    assert_eq!(batch.into_vec(), vec![first, second]);
+    assert_eq!(batch.into_non_empty().into_vec(), vec![first, second]);
 }
 
 #[tokio::test]

@@ -501,7 +501,7 @@ mod tests {
             .unwrap() else {
                 panic!("expected quoted outcome");
             };
-            let created = lightning
+            let crate::lightning::AddInvoiceOutcome::Created(created) = lightning
                 .add_invoice(crate::lightning::InvoiceRequest {
                     amount_satoshis: database::types::PositiveBigint::try_from(
                         i64::try_from(amount).unwrap(),
@@ -511,7 +511,10 @@ mod tests {
                     expires_at: quote.expires_at(),
                 })
                 .await
-                .unwrap();
+                .unwrap()
+            else {
+                panic!("expected created invoice");
+            };
             let recorded = database::within(
                 database::Budget::of(1),
                 features::mint::record_invoice(

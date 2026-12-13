@@ -390,7 +390,10 @@ fn purge_cutoff(
 ) -> Option<time::OffsetDateTime> {
     let grace = time::Duration::try_from(QUOTE_PURGE_GRACE)
         .unwrap_or_else(|_| unreachable!("QUOTE_PURGE_GRACE fits in time::Duration"));
-    synced_at.min(now).checked_sub(grace)
+    let cutoff = synced_at.min(now).checked_sub(grace)?;
+    assert!(cutoff < now);
+    assert!(cutoff < synced_at);
+    Some(cutoff)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -406,7 +409,15 @@ pub struct PaidOutcome {
     pub credited: usize,
     pub unmatched: usize,
     pub cursor: Option<u64>,
-    pub committed_at: Option<time::OffsetDateTime>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[must_use]
+pub struct PaidBatchOutcome {
+    pub credited: usize,
+    pub unmatched: usize,
+    pub cursor: std::num::NonZeroU64,
+    pub committed_at: time::OffsetDateTime,
 }
 
 pub async fn paid(
@@ -419,27 +430,50 @@ pub async fn paid(
         "settled batch {} exceeds SETTLED_BATCH_MAX",
         settled.len()
     );
-    let Some(max_settle_index_raw) = settled.iter().map(|invoice| *invoice.settle_index).max()
-    else {
-        let Some(synced_at) = synced_at else {
-            return Ok(PaidOutcome { credited: 0, unmatched: 0, cursor: None, committed_at: None });
-        };
-        let committed_at = database
-            .write(async move |connection| {
-                let recorded =
-                    database::queries::lightning_cursor::record_synced_at(connection, synced_at)
-                        .await?;
-                assert!(recorded >= synced_at);
-                Ok(connection.now().get())
+    match database::queries::NonEmptyBatch::<SettledInvoice, SETTLED_BATCH_MAX>::try_from_vec(
+        settled,
+    ) {
+        Ok(batch) => {
+            let outcome = paid_batch(database, batch, synced_at).await?;
+            Ok(PaidOutcome {
+                credited: outcome.credited,
+                unmatched: outcome.unmatched,
+                cursor: Some(outcome.cursor.get()),
             })
-            .await?;
-        return Ok(PaidOutcome {
-            credited: 0,
-            unmatched: 0,
-            cursor: None,
-            committed_at: Some(committed_at),
-        });
-    };
+        },
+        Err(database::queries::NonEmptyBatchError::Empty) => {
+            if let Some(synced_at) = synced_at {
+                database
+                    .write(async move |connection| {
+                        let recorded = database::queries::lightning_cursor::record_synced_at(
+                            connection, synced_at,
+                        )
+                        .await?;
+                        assert!(recorded >= synced_at);
+                        Ok(())
+                    })
+                    .await?;
+            }
+            Ok(PaidOutcome { credited: 0, unmatched: 0, cursor: None })
+        },
+        Err(database::queries::NonEmptyBatchError::TooLarge { .. }) => {
+            unreachable!("settled batch length was checked against SETTLED_BATCH_MAX")
+        },
+    }
+}
+
+pub async fn paid_batch(
+    database: &database::Pool,
+    settled: database::queries::NonEmptyBatch<SettledInvoice, SETTLED_BATCH_MAX>,
+    synced_at: Option<time::OffsetDateTime>,
+) -> Result<PaidBatchOutcome, database::Error> {
+    assert!(!settled.is_empty());
+    assert!(settled.len() <= SETTLED_BATCH_MAX);
+    let max_settle_index_raw = settled
+        .iter()
+        .map(|invoice| *invoice.settle_index)
+        .max()
+        .unwrap_or_else(|| unreachable!("NonEmptyBatch has at least one settled invoice"));
     let max_settle_index_stored = database::types::PositiveBigint::try_from(max_settle_index_raw)
         .unwrap_or_else(|_| unreachable!("settle_index is positive"));
 
@@ -448,7 +482,7 @@ pub async fn paid(
         (u64, database::types::PositiveBigint),
     > = std::collections::HashMap::with_capacity(settled.len());
     let mut unique_hashes = Vec::with_capacity(settled.len());
-    for invoice in &settled {
+    for invoice in settled.iter() {
         if invoice.amount_paid_satoshis == 0 {
             continue;
         }
@@ -475,15 +509,15 @@ pub async fn paid(
 
             let mut found_hashes = std::collections::HashSet::with_capacity(quotes.len());
             for quote in &quotes {
-                if let Some(payment_hash) = quote.payment_hash() {
-                    assert!(
-                        found_hashes.insert(payment_hash),
-                        "duplicate payment_hash in mint_quotes"
-                    );
-                }
+                let Some(payment_hash) = quote.payment_hash() else {
+                    unreachable!("find_by_payment_hashes returns only quotes with a payment_hash");
+                };
+                assert!(found_hashes.insert(payment_hash), "duplicate payment_hash in mint_quotes");
             }
+            assert_eq!(found_hashes.len(), quotes.len());
 
-            let mut unmatched = Vec::new();
+            let mut unmatched =
+                Vec::with_capacity(unique_hashes.len().saturating_sub(found_hashes.len()));
             for &payment_hash in &unique_hashes {
                 if !found_hashes.contains(&payment_hash) {
                     let &(amount_paid_satoshis, settle_index) = settled_by_hash
@@ -496,6 +530,7 @@ pub async fn paid(
                     });
                 }
             }
+            assert_eq!(found_hashes.len() + unmatched.len(), unique_hashes.len());
 
             let mut to_pay = Vec::with_capacity(quotes.len());
             for quote in &quotes {
@@ -544,11 +579,11 @@ pub async fn paid(
                         .await?;
                 assert!(recorded >= synced_at);
             }
-            let outcome = PaidOutcome {
+            let outcome = PaidBatchOutcome {
                 credited,
                 unmatched: unmatched.len(),
-                cursor: Some(cursor.settle_index().get()),
-                committed_at: Some(connection.now().get()),
+                cursor: cursor.settle_index(),
+                committed_at: connection.now().get(),
             };
             Ok((outcome, unmatched))
         })

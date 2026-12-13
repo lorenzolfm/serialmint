@@ -58,6 +58,9 @@ const TLS_CERTIFICATE_BASE64_BYTES_MAX: usize = TLS_CERTIFICATE_BYTES_MAX.div_ce
 
 const MACAROON_HEX_MAX: usize = 8192;
 
+const _: () = assert!(!UNARY_RPC_TIMEOUT.is_zero());
+const _: () = assert!(!STREAM_IDLE_TIMEOUT.is_zero());
+const _: () = assert!(STREAM_IDLE_TIMEOUT.as_nanos() < STREAM_TOTAL_TIMEOUT.as_nanos());
 const _: () = assert!(LIST_PAGE_SIZE == 100);
 const _: () = assert!(LIST_PAGE_SIZE_USIZE == 100);
 const _: () = assert!(LIST_PAGES_PER_DIRECTION_MAX >= 1);
@@ -97,7 +100,6 @@ mod routerrpc {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LightningError {
     InvalidConfiguration(String),
-    Expired,
     Rpc(String),
     InvalidResponse(String),
 }
@@ -108,7 +110,6 @@ impl std::fmt::Display for LightningError {
             Self::InvalidConfiguration(message) => {
                 write!(formatter, "invalid LND configuration: {message}")
             },
-            Self::Expired => formatter.write_str("mint quote expired before AddInvoice"),
             Self::Rpc(message) => write!(formatter, "LND RPC error: {message}"),
             Self::InvalidResponse(message) => write!(formatter, "invalid LND response: {message}"),
         }
@@ -330,19 +331,26 @@ pub fn invoice_expiry_seconds(
     now: time::OffsetDateTime,
     rpc_timeout: std::time::Duration,
 ) -> Option<database::types::PositiveBigint> {
+    assert!(!rpc_timeout.is_zero(), "AddInvoice RPC timeout must be positive");
     let rpc_timeout = time::Duration::try_from(rpc_timeout).ok()?;
     let latest_lnd_creation = now.checked_add(rpc_timeout)?;
     let remaining = expires_at - latest_lnd_creation;
-    if !remaining.is_positive() {
-        return None;
-    }
-    database::types::PositiveBigint::try_from(remaining.whole_seconds()).ok()
+    let expiry = database::types::PositiveBigint::try_from(remaining.whole_seconds()).ok()?;
+    assert!(latest_lnd_creation + time::Duration::seconds(*expiry) <= expires_at);
+    Some(expiry)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CreatedInvoice {
     pub request: database::queries::mint_quotes::Bolt11Invoice,
     pub payment_hash: database::queries::mint_quotes::PaymentHash,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[must_use]
+pub enum AddInvoiceOutcome {
+    Created(CreatedInvoice),
+    Expired,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -575,7 +583,7 @@ pub trait Lightning: Send + Sync + 'static {
         &'client self,
         request: InvoiceRequest,
     ) -> std::pin::Pin<
-        Box<dyn Future<Output = Result<CreatedInvoice, LightningError>> + Send + 'client>,
+        Box<dyn Future<Output = Result<AddInvoiceOutcome, LightningError>> + Send + 'client>,
     >;
 
     fn settled_invoices_after<'client>(
@@ -854,7 +862,9 @@ impl LndClient {
         assert!(batch_max >= 1);
         assert!(batch_max <= features::mint::SETTLED_BATCH_MAX);
         let mut stream = self.open_subscribe_stream(after_settle_index).await?;
-        let deadline = tokio::time::Instant::now() + STREAM_TOTAL_TIMEOUT;
+        let start = tokio::time::Instant::now();
+        let deadline = start + STREAM_TOTAL_TIMEOUT;
+        let mut idle_deadline = start + STREAM_IDLE_TIMEOUT;
         let mut settled: Vec<features::mint::SettledInvoice> = Vec::with_capacity(batch_max);
         let mut caught_up = false;
         for _ in 0..STREAM_MESSAGES_MAX {
@@ -862,13 +872,16 @@ impl LndClient {
                 break;
             }
             let now = tokio::time::Instant::now();
+            if now >= idle_deadline && idle_deadline <= deadline {
+                caught_up = true;
+                break;
+            }
             if now >= deadline {
                 break;
             }
-            let remaining = deadline.saturating_duration_since(now);
-            let wait = STREAM_IDLE_TIMEOUT.min(remaining);
-            let waited_for_idle = remaining >= STREAM_IDLE_TIMEOUT;
-            match tokio::time::timeout(wait, stream.message()).await {
+            let wait_until = idle_deadline.min(deadline);
+            let waited_for_idle = idle_deadline <= deadline;
+            match tokio::time::timeout_at(wait_until, stream.message()).await {
                 Ok(Ok(Some(invoice))) => {
                     if let Some(parsed) = parse_settled_invoice(&invoice, after_settle_index)
                         .map_err(LightningError::InvalidResponse)?
@@ -883,6 +896,7 @@ impl LndClient {
                             )));
                         }
                         settled.push(parsed);
+                        idle_deadline = tokio::time::Instant::now() + STREAM_IDLE_TIMEOUT;
                     }
                 },
                 Ok(Ok(None)) => break,
@@ -895,6 +909,9 @@ impl LndClient {
         }
         assert!(settled.len() <= batch_max);
         assert!(settled.windows(2).all(|pair| *pair[0].settle_index < *pair[1].settle_index));
+        if caught_up {
+            assert!(settled.len() < batch_max);
+        }
         Ok(SettledInvoices { invoices: settled, caught_up })
     }
 }
@@ -937,7 +954,7 @@ impl Lightning for LndClient {
         &'client self,
         request: InvoiceRequest,
     ) -> std::pin::Pin<
-        Box<dyn Future<Output = Result<CreatedInvoice, LightningError>> + Send + 'client>,
+        Box<dyn Future<Output = Result<AddInvoiceOutcome, LightningError>> + Send + 'client>,
     > {
         Box::pin(async move {
             let value = *request.amount_satoshis;
@@ -946,7 +963,7 @@ impl Lightning for LndClient {
                 crate::clock::now_utc(),
                 UNARY_RPC_TIMEOUT,
             ) else {
-                return Err(LightningError::Expired);
+                return Ok(AddInvoiceOutcome::Expired);
             };
             let expiry = *expiry_seconds;
             assert!(value > 0);
@@ -976,10 +993,10 @@ impl Lightning for LndClient {
             .map_err(|error| {
                 LightningError::InvalidResponse(format!("AddInvoice payment_request: {error}"))
             })?;
-            Ok(CreatedInvoice {
+            Ok(AddInvoiceOutcome::Created(CreatedInvoice {
                 request: bolt11,
                 payment_hash: database::queries::mint_quotes::PaymentHash::new(hash_bytes),
-            })
+            }))
         })
     }
 
@@ -1447,7 +1464,7 @@ impl Lightning for FakeLightning {
         &'client self,
         request: InvoiceRequest,
     ) -> std::pin::Pin<
-        Box<dyn Future<Output = Result<CreatedInvoice, LightningError>> + Send + 'client>,
+        Box<dyn Future<Output = Result<AddInvoiceOutcome, LightningError>> + Send + 'client>,
     > {
         Box::pin(async move {
             let mut state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1458,7 +1475,7 @@ impl Lightning for FakeLightning {
             let Some(expiry_seconds) =
                 invoice_expiry_seconds(request.expires_at, now, UNARY_RPC_TIMEOUT)
             else {
-                return Err(LightningError::Expired);
+                return Ok(AddInvoiceOutcome::Expired);
             };
             state.next_id += 1;
             let id = state.next_id;
@@ -1480,7 +1497,7 @@ impl Lightning for FakeLightning {
                 memo,
                 expiry_seconds: *expiry_seconds,
             });
-            Ok(CreatedInvoice { request: bolt11, payment_hash })
+            Ok(AddInvoiceOutcome::Created(CreatedInvoice { request: bolt11, payment_hash }))
         })
     }
 
@@ -2030,7 +2047,7 @@ mod tests {
         let (client, server) = start_mock_lnd(mock).await;
 
         let expires_at = crate::clock::now_utc() + time::Duration::minutes(10);
-        let first = client
+        let crate::lightning::AddInvoiceOutcome::Created(first) = client
             .add_invoice(crate::lightning::InvoiceRequest {
                 amount_satoshis: database::types::PositiveBigint::try_from(50).unwrap(),
                 memo: Some(
@@ -2040,8 +2057,11 @@ mod tests {
                 expires_at,
             })
             .await
-            .unwrap();
-        let second = client
+            .unwrap()
+        else {
+            panic!("expected created invoice");
+        };
+        let crate::lightning::AddInvoiceOutcome::Created(second) = client
             .add_invoice(crate::lightning::InvoiceRequest {
                 amount_satoshis: database::types::PositiveBigint::try_from(75).unwrap(),
                 memo: Some(
@@ -2051,7 +2071,10 @@ mod tests {
                 expires_at,
             })
             .await
-            .unwrap();
+            .unwrap()
+        else {
+            panic!("expected created invoice");
+        };
         let lnd_now = crate::clock::now_utc().unix_timestamp();
         assert_eq!(first.request.as_str(), "lnbcrt50n1p0mckp");
         assert_eq!(second.request.as_str(), "lnbcrt75n1p0mckz");
@@ -3151,8 +3174,9 @@ mod tests {
                     memo: None,
                     expires_at: too_soon,
                 })
-                .await,
-            Err(crate::lightning::LightningError::Expired)
+                .await
+                .unwrap(),
+            crate::lightning::AddInvoiceOutcome::Expired
         );
         assert!(invoices.lock().unwrap().is_empty());
 
@@ -3164,20 +3188,24 @@ mod tests {
                     memo: None,
                     expires_at: already_past,
                 })
-                .await,
-            Err(crate::lightning::LightningError::Expired)
+                .await
+                .unwrap(),
+            crate::lightning::AddInvoiceOutcome::Expired
         );
         assert!(invoices.lock().unwrap().is_empty());
 
         let deadline = crate::clock::now_utc() + time::Duration::seconds(60);
-        let created = client
+        let crate::lightning::AddInvoiceOutcome::Created(created) = client
             .add_invoice(crate::lightning::InvoiceRequest {
                 amount_satoshis: amount,
                 memo: None,
                 expires_at: deadline,
             })
             .await
-            .unwrap();
+            .unwrap()
+        else {
+            panic!("expected created invoice");
+        };
         let after = crate::clock::now_utc();
         assert_ne!(created.request.as_str(), "");
         {
@@ -3208,5 +3236,47 @@ mod tests {
         assert_eq!(sync.invoices.len(), 1);
         assert!(!sync.caught_up);
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn continuous_open_invoices_do_not_starve_settled_sync_caught_up() {
+        let mock = MockLnd::new(std::sync::Arc::new(std::sync::Mutex::new(Vec::new())));
+        let live = mock.live.clone();
+        let (client, server) = start_mock_lnd(mock).await;
+
+        let spam = tokio::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_millis(25));
+            for index in 1_u64..=100 {
+                interval.tick().await;
+                let mut hash = vec![0_u8; 32];
+                hash[24..32].copy_from_slice(&index.to_be_bytes());
+                let _ = live.send(Ok(crate::lightning::lnrpc::Invoice {
+                    r_hash: hash,
+                    value: 10,
+                    payment_request: format!("lnbcrt10n1p0open{index}"),
+                    expiry: 600,
+                    settle_index: 0,
+                    amt_paid_sat: 0,
+                    state: crate::lightning::lnrpc::invoice::InvoiceState::Open.into(),
+                    ..Default::default()
+                }));
+            }
+        });
+
+        let started = tokio::time::Instant::now();
+        let sync = client.settled_invoices_after(1).await.unwrap();
+        let elapsed = started.elapsed();
+
+        spam.abort();
+        server.abort();
+
+        assert_eq!(
+            sync,
+            crate::lightning::SettledInvoices { invoices: Vec::new(), caught_up: true }
+        );
+        assert!(
+            elapsed < crate::lightning::STREAM_TOTAL_TIMEOUT,
+            "expected idle catch-up before STREAM_TOTAL_TIMEOUT, took {elapsed:?}"
+        );
     }
 }
