@@ -1562,3 +1562,351 @@ async fn a_closed_pool_ends_its_connections_and_takes_no_more() {
         "{read:?}"
     );
 }
+
+fn unix_socket_of(
+    test_database: &database::testing::TestDatabase,
+) -> Result<(String, String, std::path::PathBuf), String> {
+    let config: tokio_postgres::Config =
+        test_database.url().parse().map_err(|error| format!("{error}"))?;
+    let (Some(user), Some(dbname), [tokio_postgres::config::Host::Unix(directory)], [port]) =
+        (config.get_user(), config.get_dbname(), config.get_hosts(), config.get_ports())
+    else {
+        return Err(format!("not one socket: {}", test_database.url()));
+    };
+    Ok((user.to_owned(), dbname.to_owned(), directory.join(format!(".s.PGSQL.{port}"))))
+}
+
+fn parse_wire_round_trips(wire: &[u8]) -> (usize, bool) {
+    let mut index = 0;
+    let mut round_trips = 0;
+    let mut saw_select_one = false;
+    while index + 5 <= wire.len() {
+        let tag = wire[index];
+        let Ok(length) = usize::try_from(u32::from_be_bytes([
+            wire[index + 1],
+            wire[index + 2],
+            wire[index + 3],
+            wire[index + 4],
+        ])) else {
+            break;
+        };
+        if length < 4 || index + 1 + length > wire.len() {
+            break;
+        }
+        let body = &wire[index + 5..index + 1 + length];
+        if tag == b'Q' || tag == b'S' {
+            round_trips += 1;
+        }
+        if (tag == b'Q' || tag == b'P')
+            && (body.windows(b"SELECT $1".len()).any(|window| window == b"SELECT $1")
+                || body.windows(b"SELECT 1".len()).any(|window| window == b"SELECT 1"))
+        {
+            saw_select_one = true;
+        }
+        index += 1 + length;
+    }
+    (round_trips, saw_select_one)
+}
+
+#[tokio::test]
+async fn a_recycled_checkout_sends_no_select_one_and_uses_three_round_trips() {
+    let (test_database, _client) = setup().await.unwrap();
+    let (user, dbname, socket) = unix_socket_of(&test_database).unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url: database_runtime::Url =
+        format!("postgres://{user}@127.0.0.1:{}/{dbname}", listener.local_addr().unwrap().port())
+            .parse()
+            .unwrap();
+    let captured = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+    let proxy_captured = std::sync::Arc::clone(&captured);
+    std::thread::spawn(move || -> std::io::Result<()> {
+        let (client, _) = listener.accept()?;
+        let server = std::os::unix::net::UnixStream::connect(socket)?;
+        let (mut from_server, mut to_client) = (server.try_clone()?, client.try_clone()?);
+        std::thread::spawn(move || std::io::copy(&mut from_server, &mut to_client));
+
+        let (mut from_client, mut to_server) = (client, server);
+        let mut buffer = [0_u8; 8192];
+        loop {
+            let read = from_client.read(&mut buffer)?;
+            if read == 0 {
+                return Ok(());
+            }
+            proxy_captured.lock().unwrap().extend_from_slice(&buffer[..read]);
+            to_server.write_all(&buffer[..read])?;
+        }
+    });
+
+    let (database, close) = database_runtime::Database::build_with_budgeting(
+        &url,
+        database_runtime::PoolOptions::new("test", ONE, CONNECTION_WAIT_MAX),
+        database::Budgeting::WhenScoped,
+    );
+    let first: i32 = database
+        .read(async |connection| diesel::select(pg_backend_pid()).load_one(connection).await)
+        .await
+        .unwrap();
+    let second: i32 = database
+        .read(async |connection| diesel::select(pg_backend_pid()).load_one(connection).await)
+        .await
+        .unwrap();
+    assert_eq!(first, second);
+
+    captured.lock().unwrap().clear();
+    let third: i32 = database
+        .read(async |connection| diesel::select(pg_backend_pid()).load_one(connection).await)
+        .await
+        .unwrap();
+    assert_eq!(second, third);
+
+    let wire = captured.lock().unwrap().clone();
+    let (round_trips, saw_select_one) = parse_wire_round_trips(&wire);
+    assert!(!saw_select_one, "recycled checkout sent SELECT 1");
+    assert_eq!(round_trips, 3, "expected BEGIN + query + COMMIT round-trips");
+    close.close();
+}
+
+#[tokio::test]
+async fn an_idle_connection_terminated_before_checkout_recovers_for_read_and_write() {
+    let (test_database, client) = setup().await.unwrap();
+    let database = database_of(&test_database, ONE);
+
+    let first_pid: i32 = database
+        .read(async |connection| diesel::select(pg_backend_pid()).load_one(connection).await)
+        .await
+        .unwrap();
+    let ended = client.query_one("SELECT pg_terminate_backend($1, 10000)", &[&first_pid]).await;
+    assert!(ended.unwrap().get::<_, bool>(0), "{first_pid} didn't end");
+
+    let read_attempts = std::sync::atomic::AtomicU8::new(0);
+    let second_pid: i32 = database::within(
+        database::Budget::of(1),
+        database.read(async |connection| {
+            next(&read_attempts);
+            diesel::select(pg_backend_pid()).load_one(connection).await
+        }),
+    )
+    .await
+    .unwrap();
+    assert_ne!(first_pid, second_pid);
+    assert_eq!(read_attempts.into_inner(), 1);
+
+    let ended = client.query_one("SELECT pg_terminate_backend($1, 10000)", &[&second_pid]).await;
+    assert!(ended.unwrap().get::<_, bool>(0), "{second_pid} didn't end");
+
+    let write_attempts = std::sync::atomic::AtomicU8::new(0);
+    let third_pid: i32 = database::within(
+        database::Budget::of(1),
+        database.write(async |connection| {
+            next(&write_attempts);
+            insert(connection, 1).await?;
+            diesel::select(pg_backend_pid()).load_one(connection).await
+        }),
+    )
+    .await
+    .unwrap();
+    assert_ne!(second_pid, third_pid);
+    assert_eq!(write_attempts.into_inner(), 1);
+    assert_eq!(item_ids(&client).await.unwrap(), [1]);
+}
+
+#[tokio::test]
+async fn a_connection_dropped_on_begin_retries_once_without_rerunning_the_closure() {
+    let (test_database, client) = setup().await.unwrap();
+    let (user, dbname, socket) = unix_socket_of(&test_database).unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url: database_runtime::Url =
+        format!("postgres://{user}@127.0.0.1:{}/{dbname}", listener.local_addr().unwrap().port())
+            .parse()
+            .unwrap();
+
+    let drops_remaining = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let begins_seen = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let proxy_drops = std::sync::Arc::clone(&drops_remaining);
+    let proxy_begins = std::sync::Arc::clone(&begins_seen);
+    std::thread::spawn(move || {
+        while let Ok((client_stream, _)) = listener.accept() {
+            let Ok(server_stream) = std::os::unix::net::UnixStream::connect(&socket) else {
+                break;
+            };
+            let (Ok(mut from_server), Ok(mut to_client)) =
+                (server_stream.try_clone(), client_stream.try_clone())
+            else {
+                continue;
+            };
+            std::thread::spawn(move || std::io::copy(&mut from_server, &mut to_client));
+
+            let drops = std::sync::Arc::clone(&proxy_drops);
+            let begins = std::sync::Arc::clone(&proxy_begins);
+            std::thread::spawn(move || -> std::io::Result<()> {
+                let (mut from_client, mut to_server) = (client_stream, server_stream);
+                let mut buffer = [0_u8; 8192];
+                loop {
+                    let read = from_client.read(&mut buffer)?;
+                    if read == 0 {
+                        return Ok(());
+                    }
+                    let chunk = &buffer[..read];
+                    if chunk.windows(b"BEGIN TRANSACTION".len()).any(|w| w == b"BEGIN TRANSACTION")
+                    {
+                        begins.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        let should_drop = drops
+                            .try_update(
+                                std::sync::atomic::Ordering::SeqCst,
+                                std::sync::atomic::Ordering::SeqCst,
+                                |left| left.checked_sub(1),
+                            )
+                            .is_ok();
+                        if should_drop {
+                            let _ = from_client.shutdown(std::net::Shutdown::Both);
+                            let _ = to_server.shutdown(std::net::Shutdown::Both);
+                            return Ok(());
+                        }
+                    }
+                    to_server.write_all(chunk)?;
+                }
+            });
+        }
+    });
+
+    let (database, close) = database_runtime::Database::build_with_budgeting(
+        &url,
+        database_runtime::PoolOptions::new("test", ONE, CONNECTION_WAIT_MAX),
+        database::Budgeting::WhenScoped,
+    );
+
+    let first_pid: i32 = database
+        .read(async |connection| diesel::select(pg_backend_pid()).load_one(connection).await)
+        .await
+        .unwrap();
+
+    drops_remaining.store(1, std::sync::atomic::Ordering::SeqCst);
+    let read_attempts = std::sync::atomic::AtomicU8::new(0);
+    let second_pid: i32 = database::within(
+        database::Budget::of(1),
+        database.read(async |connection| {
+            next(&read_attempts);
+            diesel::select(pg_backend_pid()).load_one(connection).await
+        }),
+    )
+    .await
+    .unwrap();
+    assert_ne!(first_pid, second_pid);
+    assert_eq!(read_attempts.into_inner(), 1);
+
+    drops_remaining.store(1, std::sync::atomic::Ordering::SeqCst);
+    let write_attempts = std::sync::atomic::AtomicU8::new(0);
+    let third_pid: i32 = database::within(
+        database::Budget::of(1),
+        database.write(async |connection| {
+            next(&write_attempts);
+            insert(connection, 1).await?;
+            diesel::select(pg_backend_pid()).load_one(connection).await
+        }),
+    )
+    .await
+    .unwrap();
+    assert_ne!(second_pid, third_pid);
+    assert_eq!(write_attempts.into_inner(), 1);
+    assert_eq!(item_ids(&client).await.unwrap(), [1]);
+
+    begins_seen.store(0, std::sync::atomic::Ordering::SeqCst);
+    drops_remaining.store(10, std::sync::atomic::Ordering::SeqCst);
+    let failed_read_attempts = std::sync::atomic::AtomicU8::new(0);
+    let failed_read = database
+        .read(async |_connection| {
+            next(&failed_read_attempts);
+            Ok(())
+        })
+        .await;
+    assert!(matches!(failed_read, Err(database::Error::Query(_))), "{failed_read:?}");
+    assert_eq!(failed_read_attempts.into_inner(), 0);
+    assert_eq!(begins_seen.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+    begins_seen.store(0, std::sync::atomic::Ordering::SeqCst);
+    drops_remaining.store(10, std::sync::atomic::Ordering::SeqCst);
+    let failed_write_attempts = std::sync::atomic::AtomicU8::new(0);
+    let failed_write = database
+        .write(async |_connection| {
+            next(&failed_write_attempts);
+            Ok(())
+        })
+        .await;
+    assert!(matches!(failed_write, Err(database::Error::Query(_))), "{failed_write:?}");
+    assert_eq!(failed_write_attempts.into_inner(), 0);
+    assert_eq!(begins_seen.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+    close.close();
+}
+
+#[tokio::test]
+async fn read_and_write_return_within_checkout_bounds_when_all_connections_fail() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let closed_port = listener.local_addr().unwrap().port();
+    drop(listener);
+    let refused_url: database_runtime::Url =
+        format!("postgres://postgres@127.0.0.1:{closed_port}/serialmint").parse().unwrap();
+    let options = database_runtime::PoolOptions::new("test", ONE, WAIT_SHORT);
+    let (refused_db, close_refused) = database_runtime::Database::build_with_budgeting(
+        &refused_url,
+        options,
+        database::Budgeting::WhenScoped,
+    );
+
+    let read_attempts = std::sync::atomic::AtomicU8::new(0);
+    let started = std::time::Instant::now();
+    let read = refused_db
+        .read(async |_connection| {
+            next(&read_attempts);
+            Ok(())
+        })
+        .await;
+    let read_elapsed = started.elapsed();
+    assert!(
+        matches!(read, Err(database::Error::Pool(database::PoolError::Backend(_)))),
+        "{read:?}"
+    );
+    assert_eq!(read_attempts.into_inner(), 0);
+    assert!(read_elapsed < options.checkout_max(), "{read_elapsed:?}");
+
+    let write_attempts = std::sync::atomic::AtomicU8::new(0);
+    let started = std::time::Instant::now();
+    let write = refused_db
+        .write(async |_connection| {
+            next(&write_attempts);
+            Ok(())
+        })
+        .await;
+    let write_elapsed = started.elapsed();
+    assert!(
+        matches!(write, Err(database::Error::Pool(database::PoolError::Backend(_)))),
+        "{write:?}"
+    );
+    assert_eq!(write_attempts.into_inner(), 0);
+    assert!(write_elapsed < options.checkout_max(), "{write_elapsed:?}");
+    close_refused.close();
+
+    let silent_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let silent_port = silent_listener.local_addr().unwrap().port();
+    let silent_url: database_runtime::Url =
+        format!("postgres://postgres@127.0.0.1:{silent_port}/serialmint").parse().unwrap();
+    let (silent_db, close_silent) = database_runtime::Database::build_with_budgeting(
+        &silent_url,
+        options,
+        database::Budgeting::WhenScoped,
+    );
+
+    let started = std::time::Instant::now();
+    let silent_write = silent_db.write(async |_connection| Ok(())).await;
+    let silent_elapsed = started.elapsed();
+    let timed_out = matches!(
+        silent_write,
+        Err(database::Error::Pool(database::PoolError::Timeout(
+            deadpool::managed::TimeoutType::Create
+        )))
+    );
+    assert!(timed_out, "{silent_write:?}");
+    assert!(silent_elapsed <= options.checkout_max(), "{silent_elapsed:?}");
+    close_silent.close();
+    drop(silent_listener);
+}

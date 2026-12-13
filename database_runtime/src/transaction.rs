@@ -133,6 +133,14 @@ impl<T> Attempt<T> {
     }
 }
 
+pub(crate) async fn begin<M: Mode>(connection: &mut crate::Connection) -> Result<(), crate::Error> {
+    let depth = transaction_depth(connection);
+    assert!(matches!(depth, Ok(None)), "an attempt starts outside a transaction: {depth:?}");
+    diesel_async::AnsiTransactionManager::begin_transaction_sql(connection, M::BEGIN)
+        .await
+        .map_err(crate::Error::Query)
+}
+
 pub(crate) async fn run<M: Mode, T>(
     _spent: crate::budget::Spent,
     connection: &mut crate::Connection,
@@ -156,17 +164,10 @@ pub(crate) async fn run<M: Mode, T>(
         );
         let now = crate::TransactionAt::new(clock());
         let attempted = async {
-            let depth = transaction_depth(connection);
-            assert!(
-                matches!(depth, Ok(None)),
-                "an attempt starts outside a transaction: {depth:?}"
-            );
-
-            if let Err(error) =
-                diesel_async::AnsiTransactionManager::begin_transaction_sql(connection, M::BEGIN)
-                    .await
+            if attempt > 1
+                && let Err(error) = begin::<M>(connection).await
             {
-                return Attempt::Done(Err(crate::Error::Query(error)));
+                return Attempt::Done(Err(error));
             }
             let depth = transaction_depth(connection);
             let one_deep = matches!(depth, Ok(Some(level)) if level.get() == 1);

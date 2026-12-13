@@ -406,23 +406,32 @@ impl Pool {
         crate::TransactionAt::new((self.clock)())
     }
 
-    pub async fn read<T, Body>(&self, body: Body) -> Result<T, crate::error::Error>
-    where
-        Body: AsyncFn(&mut crate::connection::ReadConnection<'_>) -> Result<T, crate::error::Error>,
-    {
+    async fn run<M: transaction::Mode, T>(
+        &self,
+        body: impl AsyncFn(&mut M::Session<'_>) -> Result<T, crate::error::Error>,
+    ) -> Result<T, crate::error::Error> {
         let spent = crate::budget::spend(
             #[cfg(feature = "testing")]
             self.budgeting,
         );
         let mut connection = self.connection().await?;
-        transaction::run::<transaction::Read, T>(
-            spent,
-            &mut connection,
-            &*self.clock,
-            self.metrics.get(),
-            body,
-        )
-        .await
+        if transaction::begin::<M>(&mut connection).await.is_err() {
+            drop(diesel_async::pooled_connection::deadpool::Object::take(connection));
+            connection = self.connection().await?;
+            if let Err(error) = transaction::begin::<M>(&mut connection).await {
+                drop(diesel_async::pooled_connection::deadpool::Object::take(connection));
+                return Err(error);
+            }
+        }
+        transaction::run::<M, T>(spent, &mut connection, &*self.clock, self.metrics.get(), body)
+            .await
+    }
+
+    pub async fn read<T, Body>(&self, body: Body) -> Result<T, crate::error::Error>
+    where
+        Body: AsyncFn(&mut crate::connection::ReadConnection<'_>) -> Result<T, crate::error::Error>,
+    {
+        self.run::<transaction::Read, T>(body).await
     }
 
     pub async fn write<T, Body>(&self, body: Body) -> Result<T, crate::error::Error>
@@ -430,19 +439,7 @@ impl Pool {
         Body:
             AsyncFn(&mut crate::connection::WriteConnection<'_>) -> Result<T, crate::error::Error>,
     {
-        let spent = crate::budget::spend(
-            #[cfg(feature = "testing")]
-            self.budgeting,
-        );
-        let mut connection = self.connection().await?;
-        transaction::run::<transaction::Write, T>(
-            spent,
-            &mut connection,
-            &*self.clock,
-            self.metrics.get(),
-            body,
-        )
-        .await
+        self.run::<transaction::Write, T>(body).await
     }
 }
 
@@ -505,8 +502,7 @@ impl Database {
         let pool_config = std::sync::Arc::new(pool_config);
 
         let mut manager_config = diesel_async::pooled_connection::ManagerConfig::default();
-        manager_config.recycling_method =
-            diesel_async::pooled_connection::RecyclingMethod::Verified;
+        manager_config.recycling_method = diesel_async::pooled_connection::RecyclingMethod::Fast;
         manager_config.custom_setup = Box::new(move |_| {
             let config = std::sync::Arc::clone(&pool_config);
             Box::pin(connect(config))
