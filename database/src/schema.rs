@@ -540,6 +540,16 @@ diesel::table! {
 
 diesel::table! {
     use diesel::sql_types::*;
+    use super::sql_types::Tautology;
+
+    lightning_settlement_sync (id) {
+        id -> Tautology,
+        synced_at -> Timestamptz,
+    }
+}
+
+diesel::table! {
+    use diesel::sql_types::*;
     use super::sql_types::PositiveSmallint;
     use super::sql_types::CashuPoint;
 

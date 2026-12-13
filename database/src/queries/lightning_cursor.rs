@@ -38,6 +38,15 @@ impl Row {
     }
 }
 
+#[derive(Clone, Copy, diesel::deserialize::Queryable, diesel::expression::Selectable)]
+#[diesel(
+    table_name = crate::schema::lightning_settlement_sync,
+    check_for_backend(diesel::pg::Pg)
+)]
+struct SyncRow {
+    synced_at: time::OffsetDateTime,
+}
+
 pub async fn read(
     connection: &mut crate::ReadConnection<'_>,
 ) -> Result<Option<LightningCursor>, crate::Error> {
@@ -101,6 +110,39 @@ pub async fn advance(
     Ok(row.into_cursor())
 }
 
+pub async fn read_synced_at(
+    connection: &mut crate::ReadConnection<'_>,
+) -> Result<Option<time::OffsetDateTime>, crate::Error> {
+    let row = crate::schema::lightning_settlement_sync::table
+        .find(crate::types::Tautology)
+        .select(SyncRow::as_select())
+        .load_at_most_one(connection)
+        .await?;
+    Ok(row.map(|row| row.synced_at))
+}
+
+pub async fn record_synced_at(
+    connection: &mut crate::WriteConnection<'_>,
+    synced_at: time::OffsetDateTime,
+) -> Result<time::OffsetDateTime, crate::Error> {
+    let row: SyncRow = diesel::insert_into(crate::schema::lightning_settlement_sync::table)
+        .values((
+            crate::schema::lightning_settlement_sync::id.eq(crate::types::Tautology),
+            crate::schema::lightning_settlement_sync::synced_at.eq(synced_at),
+        ))
+        .on_conflict(crate::schema::lightning_settlement_sync::id)
+        .do_update()
+        .set(crate::schema::lightning_settlement_sync::synced_at.eq(greatest_timestamptz(
+            crate::schema::lightning_settlement_sync::synced_at,
+            diesel::upsert::excluded(crate::schema::lightning_settlement_sync::synced_at),
+        )))
+        .returning(SyncRow::as_select())
+        .get_one(connection)
+        .await?;
+    assert!(row.synced_at >= synced_at);
+    Ok(row.synced_at)
+}
+
 #[diesel::declare_sql_function]
 extern "SQL" {
     #[sql_name = "GREATEST"]
@@ -108,4 +150,10 @@ extern "SQL" {
         left: crate::schema::sql_types::PositiveBigint,
         right: crate::schema::sql_types::PositiveBigint,
     ) -> crate::schema::sql_types::PositiveBigint;
+
+    #[sql_name = "GREATEST"]
+    fn greatest_timestamptz(
+        left: diesel::sql_types::Timestamptz,
+        right: diesel::sql_types::Timestamptz,
+    ) -> diesel::sql_types::Timestamptz;
 }

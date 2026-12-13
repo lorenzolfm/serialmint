@@ -2029,7 +2029,9 @@ async fn mint_quotes_and_lightning_cursor_refuse_every_illegal_state() {
                NULL
              );
              INSERT INTO lightning_cursor (id, settle_index, moved_at)
-             VALUES (TRUE, 1, '2026-11-29 12:00:00+00');",
+             VALUES (TRUE, 1, '2026-11-29 12:00:00+00');
+             INSERT INTO lightning_settlement_sync (id, synced_at)
+             VALUES (TRUE, '2026-11-29 12:00:00+00');",
         )
         .await
         .unwrap();
@@ -2163,6 +2165,19 @@ async fn mint_quotes_and_lightning_cursor_refuse_every_illegal_state() {
              VALUES (TRUE, 1, '2026-11-29 12:01:00+00')",
             tokio_postgres::error::SqlState::UNIQUE_VIOLATION,
             Some("lightning_cursor_pkey"),
+        ),
+        (
+            "lightning_settlement_sync with infinite synced_at",
+            "UPDATE lightning_settlement_sync SET synced_at = 'infinity'",
+            tokio_postgres::error::SqlState::CHECK_VIOLATION,
+            Some("lightning_settlement_sync_synced_at_finite"),
+        ),
+        (
+            "lightning_settlement_sync second row",
+            "INSERT INTO lightning_settlement_sync (id, synced_at)
+             VALUES (TRUE, '2026-11-29 12:01:00+00')",
+            tokio_postgres::error::SqlState::UNIQUE_VIOLATION,
+            Some("lightning_settlement_sync_pkey"),
         ),
         (
             "mint quote paid before created_at",

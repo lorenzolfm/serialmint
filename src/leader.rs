@@ -156,14 +156,17 @@ mod tests {
         .unwrap() else {
             panic!("expected quoted outcome");
         };
-        let created = lightning_a
+        let serialmint::lightning::AddInvoiceOutcome::Created(created) = lightning_a
             .add_invoice(serialmint::lightning::InvoiceRequest {
                 amount_satoshis: database::types::PositiveBigint::try_from(21).unwrap(),
                 memo: None,
-                expiry_seconds: database::types::PositiveBigint::try_from(600).unwrap(),
+                expires_at: quote.expires_at(),
             })
             .await
-            .unwrap();
+            .unwrap()
+        else {
+            panic!("expected created invoice");
+        };
         let recorded = database::within(
             database::Budget::of(1),
             features::mint::record_invoice(
@@ -183,7 +186,8 @@ mod tests {
                 let cursor =
                     database::within(database::Budget::of(1), features::mint::read_cursor(&pool))
                         .await
-                        .unwrap();
+                        .unwrap()
+                        .settle_index;
                 if cursor >= 1 {
                     return cursor;
                 }
