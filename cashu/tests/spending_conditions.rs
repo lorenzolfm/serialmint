@@ -615,32 +615,108 @@ mod tests {
             Err(cashu::SpendingConditionError::MalformedSecret)
         );
 
-        let mut max_signatures = vec![valid_signature_a; cashu::SPENDING_CONDITION_SIGNATURES_MAX];
-        let max_witness = witness_json(&max_signatures);
+        let mut max_basic_signatures =
+            vec![valid_signature_a; cashu::SPENDING_CONDITION_WITNESS_SIGNATURE_MULTIPLIER];
+        let max_basic_witness = witness_json(&max_basic_signatures);
         cashu::verify_spending_conditions(
             &[cashu::SpendingConditionProofInput {
                 secret: &basic_secret,
                 signature: proof_c,
-                witness: Some(&max_witness),
+                witness: Some(&max_basic_witness),
             }],
             cashu::SpendingConditionOperation::Swap { outputs: &[] },
             now,
         )
         .unwrap();
 
-        max_signatures.push(valid_signature_a);
-        let over_max_witness = witness_json(&max_signatures);
+        max_basic_signatures.push(valid_signature_a);
+        let over_basic_witness = witness_json(&max_basic_signatures);
         assert_eq!(
             cashu::verify_spending_conditions(
                 &[cashu::SpendingConditionProofInput {
                     secret: &basic_secret,
                     signature: proof_c,
-                    witness: Some(&over_max_witness),
+                    witness: Some(&over_basic_witness),
                 }],
                 cashu::SpendingConditionOperation::Swap { outputs: &[] },
                 now,
             ),
-            Err(cashu::SpendingConditionError::MalformedWitness)
+            Err(cashu::SpendingConditionError::TooManySignatures)
+        );
+
+        let full_keypairs: Vec<(cashu::SecretKey, cashu::Point)> =
+            (1_u8..=u8::try_from(cashu::SPENDING_CONDITION_KEYS_MAX).unwrap())
+                .map(keypair)
+                .collect();
+        let mut full_pubkeys_tag = vec!["pubkeys".to_owned()];
+        full_pubkeys_tag.extend(full_keypairs[1..].iter().map(|(_, point)| point.to_hex()));
+        let full_multisig_secret = serde_json::json!([
+            "P2PK",
+            {
+                "nonce": "max-multisig-signatures",
+                "data": full_keypairs[0].1.to_hex(),
+                "tags": [
+                    full_pubkeys_tag.clone(),
+                    ["n_sigs", cashu::SPENDING_CONDITION_KEYS_MAX.to_string()],
+                ],
+            }
+        ])
+        .to_string();
+        let mut full_signatures: Vec<cashu::SchnorrSignature> = full_keypairs
+            .iter()
+            .map(|(secret, _)| cashu::sign_schnorr_message(secret, full_multisig_secret.as_bytes()))
+            .collect();
+        let full_witness = witness_json(&full_signatures);
+        cashu::verify_spending_conditions(
+            &[cashu::SpendingConditionProofInput {
+                secret: &full_multisig_secret,
+                signature: proof_c,
+                witness: Some(&full_witness),
+            }],
+            cashu::SpendingConditionOperation::Swap { outputs: &[] },
+            now,
+        )
+        .unwrap();
+
+        full_signatures.push(full_signatures[0]);
+        let over_full_witness = witness_json(&full_signatures);
+        assert_eq!(
+            cashu::verify_spending_conditions(
+                &[cashu::SpendingConditionProofInput {
+                    secret: &full_multisig_secret,
+                    signature: proof_c,
+                    witness: Some(&over_full_witness),
+                }],
+                cashu::SpendingConditionOperation::Swap { outputs: &[] },
+                now,
+            ),
+            Err(cashu::SpendingConditionError::TooManySignatures)
+        );
+
+        let mut over_p2pk_pubkeys_tag = full_pubkeys_tag;
+        over_p2pk_pubkeys_tag.push(
+            keypair(u8::try_from(cashu::SPENDING_CONDITION_KEYS_MAX + 1).unwrap()).1.to_hex(),
+        );
+        let over_p2pk_keys_secret = serde_json::json!([
+            "P2PK",
+            {
+                "nonce": "over-max-p2pk-keys",
+                "data": full_keypairs[0].1.to_hex(),
+                "tags": [over_p2pk_pubkeys_tag],
+            }
+        ])
+        .to_string();
+        assert_eq!(
+            cashu::verify_spending_conditions(
+                &[cashu::SpendingConditionProofInput {
+                    secret: &over_p2pk_keys_secret,
+                    signature: proof_c,
+                    witness: None,
+                }],
+                cashu::SpendingConditionOperation::Swap { outputs: &[] },
+                now,
+            ),
+            Err(cashu::SpendingConditionError::MalformedSecret)
         );
 
         let plus_locktime_secret = serde_json::json!([
@@ -880,6 +956,8 @@ mod tests {
             cashu::SpendingConditionError::UnsupportedKind,
             cashu::SpendingConditionError::MalformedSecret,
             cashu::SpendingConditionError::MalformedWitness,
+            cashu::SpendingConditionError::TooManySignatures,
+            cashu::SpendingConditionError::VerificationLimitExceeded,
             cashu::SpendingConditionError::SignatureFlagMismatch,
             cashu::SpendingConditionError::InvalidPreimage,
             cashu::SpendingConditionError::InsufficientSignatures,
@@ -1479,14 +1557,15 @@ mod tests {
         )
         .unwrap();
 
-        let sixty_four_keys: Vec<String> =
-            (1_u8..=64).map(|byte| keypair(byte).1.to_hex()).collect();
+        let max_key_count = u8::try_from(cashu::SPENDING_CONDITION_KEYS_MAX).unwrap();
+        let max_keys: Vec<String> =
+            (1_u8..=max_key_count).map(|byte| keypair(byte).1.to_hex()).collect();
         let mut max_pubkeys_tag = vec!["pubkeys".to_owned()];
-        max_pubkeys_tag.extend(sixty_four_keys.iter().cloned());
+        max_pubkeys_tag.extend(max_keys.iter().cloned());
         let max_pubkeys_htlc = serde_json::json!([
             "HTLC",
             {
-                "nonce": "htlc-64-keys",
+                "nonce": "htlc-max-keys",
                 "data": hash_hex,
                 "tags": [max_pubkeys_tag],
             }
@@ -1505,9 +1584,9 @@ mod tests {
         )
         .unwrap();
 
-        let mut sixty_five_pubkeys_tag = vec!["pubkeys".to_owned()];
-        sixty_five_pubkeys_tag.extend(sixty_four_keys);
-        sixty_five_pubkeys_tag.push(keypair(65).1.to_hex());
+        let mut over_max_pubkeys_tag = vec!["pubkeys".to_owned()];
+        over_max_pubkeys_tag.extend(max_keys);
+        over_max_pubkeys_tag.push(keypair(max_key_count + 1).1.to_hex());
 
         for malformed_htlc in [
             serde_json::json!(["HTLC", { "nonce": "bad-hash-short", "data": "abcd" }]).to_string(),
@@ -1546,9 +1625,9 @@ mod tests {
             serde_json::json!([
                 "HTLC",
                 {
-                    "nonce": "htlc-65-keys",
+                    "nonce": "htlc-over-max-keys",
                     "data": hash_hex,
-                    "tags": [sixty_five_pubkeys_tag],
+                    "tags": [over_max_pubkeys_tag],
                 }
             ])
             .to_string(),
@@ -1684,5 +1763,66 @@ mod tests {
             cashu::verify_mint_quote_signature(&public, "other-quote", &outputs, &signature),
             Err(cashu::SchnorrError::VerificationFailed)
         );
+    }
+
+    #[test]
+    fn parse_once_schnorr_types_and_verification_probe() {
+        let (secret, public) = keypair(0x88);
+        let mut flipped = public.to_compressed_bytes();
+        flipped[0] = if flipped[0] == 0x02 { 0x03 } else { 0x02 };
+        let flipped_public = cashu::Point::from_compressed_bytes(&flipped).unwrap();
+
+        let key = cashu::SchnorrVerifyingKey::from_point(&public);
+        let flipped_key = cashu::SchnorrVerifyingKey::from_point(&flipped_public);
+        assert_eq!(key, flipped_key);
+        assert_eq!(key.x_bytes(), flipped_key.x_bytes());
+        assert_eq!(key.x_bytes(), &public.to_compressed_bytes()[1..]);
+
+        let message = b"parse-once-schnorr-probe-message";
+        let other_message = b"parse-once-schnorr-other-message";
+        let digest: [u8; 32] = sha2::Sha256::digest(message).into();
+        let other_digest: [u8; 32] = sha2::Sha256::digest(other_message).into();
+
+        let signature = cashu::sign_schnorr_message(&secret, message);
+        let parsed = cashu::ParsedSchnorrSignature::from_signature(&signature).unwrap();
+        assert_eq!(parsed.to_bytes(), *signature.as_bytes());
+        assert_eq!(cashu::ParsedSchnorrSignature::from_hex(&signature.to_hex()).unwrap(), parsed);
+
+        assert_eq!(
+            cashu::ParsedSchnorrSignature::from_signature(&cashu::SchnorrSignature::from_bytes(
+                [0_u8; cashu::SCHNORR_SIGNATURE_BYTES]
+            )),
+            Err(cashu::SchnorrError::InvalidSignature)
+        );
+        assert_eq!(
+            cashu::ParsedSchnorrSignature::from_signature(&cashu::SchnorrSignature::from_bytes(
+                [0xff_u8; cashu::SCHNORR_SIGNATURE_BYTES]
+            )),
+            Err(cashu::SchnorrError::InvalidSignature)
+        );
+        assert_eq!(
+            cashu::ParsedSchnorrSignature::from_hex("not-hex"),
+            Err(cashu::SchnorrError::InvalidHex)
+        );
+
+        assert_eq!(cashu::testing::SchnorrVerificationProbe::watcher_count_for_message(message), 0);
+        let probe = cashu::testing::SchnorrVerificationProbe::for_message(message);
+        assert_eq!(cashu::testing::SchnorrVerificationProbe::watcher_count_for_message(message), 1);
+        assert_eq!(
+            cashu::testing::SchnorrVerificationProbe::watcher_count_for_message(other_message),
+            0
+        );
+        assert_eq!(probe.count(), 0);
+        key.verify_digest(&digest, &parsed).unwrap();
+        assert_eq!(probe.count(), 1);
+        flipped_key.verify_digest(&digest, &parsed).unwrap();
+        assert_eq!(probe.count(), 2);
+        assert_eq!(
+            key.verify_digest(&other_digest, &parsed),
+            Err(cashu::SchnorrError::VerificationFailed)
+        );
+        assert_eq!(probe.count(), 2);
+        drop(probe);
+        assert_eq!(cashu::testing::SchnorrVerificationProbe::watcher_count_for_message(message), 0);
     }
 }

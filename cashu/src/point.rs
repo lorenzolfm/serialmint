@@ -105,6 +105,10 @@ impl Point {
         Some(Self(public_key))
     }
 
+    pub(crate) fn affine(&self) -> k256::AffinePoint {
+        *self.0.as_affine()
+    }
+
     pub(crate) fn projective(&self) -> k256::ProjectivePoint {
         self.0.to_projective()
     }
