@@ -1,5 +1,5 @@
 pub use features::watch::{
-    Builder, End, Hub, IDLE_MAX, Opened, READ_KEYS_MAX, ReadOutcome, Refused, STREAMS_MAX,
+    Builder, End, Hub, IDLE_MAX, Opened, Permit, READ_KEYS_MAX, ReadOutcome, Refused, STREAMS_MAX,
     TOPIC_SIZE_MAX, Topic, Values, Version, Versioned, Watch, Watcher, Watches, changed,
 };
 

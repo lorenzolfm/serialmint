@@ -121,12 +121,10 @@ impl crate::watch::Watch for MintQuoteWatch {
     }
 }
 
-pub async fn watch(
-    database: &database::Pool,
+pub fn reserve_watch(
     hub: &crate::watch::Hub<MintQuoteWatch>,
-    quote_digest: database::queries::mint_quotes::QuoteDigest,
-) -> Result<crate::watch::Opened<MintQuoteWatch>, database::Error> {
-    hub.open(database, quote_digest).await
+) -> Result<crate::watch::Permit<MintQuoteWatch>, crate::watch::Refused> {
+    hub.reserve()
 }
 
 mod quote_digest_hex {

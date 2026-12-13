@@ -290,3 +290,30 @@ async fn mint_routes_enforce_validation_errors_and_service_unavailable_on_lnd_fa
     assert_eq!(status, axum::http::StatusCode::BAD_REQUEST);
     assert_eq!(bad_output_point["code"], 10001, "{bad_output_point}");
 }
+
+#[tokio::test]
+async fn a_quote_is_refused_before_it_is_written_while_the_mint_quote_watch_is_full() {
+    let lightning = std::sync::Arc::new(cashu_mint::lightning::FakeLightning::new());
+    let served = crate::testing::Served::start_with_lightning(lightning).await.unwrap();
+    let look = served.look().await.unwrap();
+    let count = async |table: &str| -> i64 {
+        let query = format!("SELECT count(*) FROM {table}");
+        look.query_one(&query, &[]).await.unwrap().get(0)
+    };
+    let mut held: Vec<_> = (0..crate::testing::STREAMS_MAX.get())
+        .map(|_| served.mint_quote_watch.reserve().unwrap())
+        .collect();
+
+    let body = serde_json::json!({ "amount": 10, "unit": "sat" });
+    let (status, refused) = post_json(&served, "/v1/mint/quote/bolt11", &body).await;
+    assert_eq!(status, axum::http::StatusCode::SERVICE_UNAVAILABLE, "{refused}");
+    assert_eq!(refused["message"], "invoice is not available, try again", "{refused}");
+    assert_eq!(count("mint_quotes").await, 0);
+    assert_eq!(count("outbox").await, 0);
+
+    drop(held.pop());
+    let (status, quoted) = post_json(&served, "/v1/mint/quote/bolt11", &body).await;
+    assert_eq!(status, axum::http::StatusCode::OK, "{quoted}");
+    assert_eq!(count("mint_quotes").await, 1);
+    drop(held);
+}

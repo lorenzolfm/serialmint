@@ -19,6 +19,7 @@ pub(crate) struct Served {
     pub(crate) grpc_url: String,
     pub(crate) admin_url: String,
     pub(crate) lightning: std::sync::Arc<cashu_mint::lightning::FakeLightning>,
+    pub(crate) mint_quote_watch: features::watch::Hub<features::mint::MintQuoteWatch>,
     database: database_runtime::Database,
     router: axum::Router,
     _drain: stop::Drain,
@@ -117,7 +118,7 @@ impl Served {
             mint_keys,
             mint_version: env!("CARGO_PKG_VERSION"),
             sample_watch,
-            mint_quote_watch,
+            mint_quote_watch: mint_quote_watch.clone(),
         };
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
@@ -164,6 +165,7 @@ impl Served {
             grpc_url,
             admin_url,
             lightning,
+            mint_quote_watch,
             database,
             router,
             _drain: drain,
