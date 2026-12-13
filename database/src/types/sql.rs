@@ -32,12 +32,15 @@ pub(crate) use enum_to_sql;
 macro_rules! enum_from_sql {
     (
         $ty:ty as $sql:ty,
-        [$($variant:expr),+ $(,)?],
+        [$($variant:path),+ $(,)?],
         $to_label:expr,
         $prefix:literal $(,)?
     ) => {
         impl diesel::deserialize::FromSql<$sql, diesel::pg::Pg> for $ty {
             fn from_sql(bytes: diesel::pg::PgValue<'_>) -> diesel::deserialize::Result<Self> {
+                let _: fn(&Self) = |value| match value {
+                    $($variant => {})+
+                };
                 let to_label: fn(&Self) -> &str = $to_label;
                 [$($variant),+]
                     .into_iter()
