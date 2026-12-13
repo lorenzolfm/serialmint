@@ -2,7 +2,8 @@ use tower::ServiceExt as _;
 
 const WAIT_MAX: std::time::Duration = std::time::Duration::from_secs(10);
 
-pub(crate) const STREAMS_MAX: std::num::NonZeroUsize = std::num::NonZeroUsize::new(4).unwrap();
+pub(crate) const STREAMS_PER_HUB_MAX: std::num::NonZeroUsize =
+    std::num::NonZeroUsize::new(4).unwrap();
 
 pub(crate) const IDLE_MAX: std::time::Duration = std::time::Duration::from_secs(2);
 
@@ -83,7 +84,7 @@ impl Served {
         let (sessions, _close_sessions) =
             database_runtime::Sessions::new(test_database.database_url());
         let cipher = std::sync::Arc::new(seal::testing::cipher());
-        let mut watches = cashu_mint::watch::Builder::bounded(STREAMS_MAX, IDLE_MAX);
+        let mut watches = cashu_mint::watch::Builder::bounded(STREAMS_PER_HUB_MAX, IDLE_MAX);
         let sample_watch = watches.hub();
         let mint_quote_watch = watches.hub();
         let watches = watches.build();

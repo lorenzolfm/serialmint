@@ -300,7 +300,7 @@ async fn a_quote_is_refused_before_it_is_written_while_the_mint_quote_watch_is_f
         let query = format!("SELECT count(*) FROM {table}");
         look.query_one(&query, &[]).await.unwrap().get(0)
     };
-    let mut held: Vec<_> = (0..crate::testing::STREAMS_MAX.get())
+    let mut held: Vec<_> = (0..crate::testing::STREAMS_PER_HUB_MAX.get())
         .map(|_| served.mint_quote_watch.reserve().unwrap())
         .collect();
 

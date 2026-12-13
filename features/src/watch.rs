@@ -88,7 +88,7 @@ pub async fn changed<W: Watch>(
     database::listen::notify(connection, database::listen::Channel::Watch, &payload).await
 }
 
-pub const STREAMS_MAX: std::num::NonZeroUsize = std::num::NonZeroUsize::new(1024).unwrap();
+pub const STREAMS_PER_HUB_MAX: std::num::NonZeroUsize = std::num::NonZeroUsize::new(1024).unwrap();
 
 pub const IDLE_MAX: std::time::Duration = std::time::Duration::from_mins(10);
 
@@ -111,7 +111,7 @@ pub enum ReadOutcome {
 pub struct Builder {
     hubs: Vec<std::sync::Arc<dyn Fanout>>,
     stop: stop::Stop,
-    streams_max: std::num::NonZeroUsize,
+    streams_per_hub_max: std::num::NonZeroUsize,
     idle_max: std::time::Duration,
     guard: stop::Guard,
 }
@@ -123,23 +123,27 @@ impl Builder {
     )]
     #[must_use]
     pub fn new() -> Self {
-        Self::bounded(STREAMS_MAX, IDLE_MAX)
+        Self::bounded(STREAMS_PER_HUB_MAX, IDLE_MAX)
     }
 
     #[must_use]
-    pub fn bounded(streams_max: std::num::NonZeroUsize, idle_max: std::time::Duration) -> Self {
+    pub fn bounded(
+        streams_per_hub_max: std::num::NonZeroUsize,
+        idle_max: std::time::Duration,
+    ) -> Self {
         assert!(!idle_max.is_zero(), "a watch idle for no time would end at once");
         let (stop, guard) = stop::new();
-        Self { hubs: Vec::new(), stop, streams_max, idle_max, guard }
+        Self { hubs: Vec::new(), stop, streams_per_hub_max, idle_max, guard }
     }
 
     pub fn hub<W: Watch>(&mut self) -> Hub<W> {
         let topic = W::TOPIC;
         assert!(self.hubs.iter().all(|hub| hub.topic() != topic), "{topic:?}: a hub already");
         let held = std::sync::Mutex::new(crate::watch::held::Held::new());
-        let streams = std::sync::Arc::new(tokio::sync::Semaphore::new(self.streams_max.get()));
-        let (stop, streams_max, idle_max) = (self.stop.clone(), self.streams_max, self.idle_max);
-        let bounds = Bounds { stop, streams, streams_max, idle_max };
+        let streams =
+            std::sync::Arc::new(tokio::sync::Semaphore::new(self.streams_per_hub_max.get()));
+        let (stop, idle_max) = (self.stop.clone(), self.idle_max);
+        let bounds = Bounds { stop, streams, streams_max: self.streams_per_hub_max, idle_max };
         let hub = std::sync::Arc::new(HubState::<W> { held, bounds });
         let fanout: std::sync::Arc<dyn Fanout> = hub.clone();
         self.hubs.push(fanout);
@@ -818,8 +822,8 @@ mod tests {
     }
 
     #[test]
-    fn the_bounds_are_a_thousand_and_twenty_four_watches_ten_minutes_and_a_hundred_keys() {
-        assert_eq!(crate::watch::STREAMS_MAX.get(), 1024);
+    fn the_bounds_are_a_thousand_and_twenty_four_watches_a_hub_ten_minutes_and_a_hundred_keys() {
+        assert_eq!(crate::watch::STREAMS_PER_HUB_MAX.get(), 1024);
         assert_eq!(crate::watch::IDLE_MAX, std::time::Duration::from_mins(10));
         assert_eq!(crate::watch::READ_KEYS_MAX, 100);
     }
