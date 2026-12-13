@@ -1,4 +1,5 @@
-const HTTP2_PREFACE_BYTES: usize = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".len();
+const HTTP2_PREFACE_BYTES: std::num::NonZeroUsize =
+    std::num::NonZeroUsize::new(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".len()).unwrap();
 
 pub(super) struct LimitedIncoming {
     inner: tonic::transport::server::TcpIncoming,
@@ -10,19 +11,18 @@ pub(super) struct LimitedIncoming {
 impl LimitedIncoming {
     pub(super) fn new(
         listener: tokio::net::TcpListener,
-        connections_max: usize,
+        connections_max: std::num::NonZeroUsize,
         handshake_timeout: std::time::Duration,
         tcp_keepalive: std::time::Duration,
     ) -> Self {
-        assert!(connections_max > 0);
-        assert!(connections_max <= tokio::sync::Semaphore::MAX_PERMITS);
+        assert!(connections_max.get() <= tokio::sync::Semaphore::MAX_PERMITS);
         assert!(!handshake_timeout.is_zero());
         assert!(!tcp_keepalive.is_zero());
         let inner = tonic::transport::server::TcpIncoming::from(listener)
             .with_nodelay(Some(true))
             .with_keepalive(Some(tcp_keepalive));
         let permits = tokio_util::sync::PollSemaphore::new(std::sync::Arc::new(
-            tokio::sync::Semaphore::new(connections_max),
+            tokio::sync::Semaphore::new(connections_max.get()),
         ));
         Self { inner, permits, pending_permit: None, handshake_timeout }
     }
@@ -36,44 +36,43 @@ impl tonic::codegen::tokio_stream::Stream for LimitedIncoming {
         context: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Option<Self::Item>> {
         let this = self.get_mut();
-        if this.pending_permit.is_none() {
-            match this.permits.poll_acquire(context) {
+        let permit = match this.pending_permit.take() {
+            Some(permit) => permit,
+            None => match this.permits.poll_acquire(context) {
                 std::task::Poll::Pending => return std::task::Poll::Pending,
-                std::task::Poll::Ready(Some(permit)) => {
-                    this.pending_permit = Some(permit);
-                },
+                std::task::Poll::Ready(Some(permit)) => permit,
                 std::task::Poll::Ready(None) => unreachable!("nothing closes the permits"),
-            }
-        }
+            },
+        };
 
         match std::pin::Pin::new(&mut this.inner).poll_next(context) {
-            std::task::Poll::Pending => std::task::Poll::Pending,
-            std::task::Poll::Ready(Some(Ok(stream))) => {
-                let Some(permit) = this.pending_permit.take() else {
-                    unreachable!("a permit was acquired before polling the listener");
-                };
-                std::task::Poll::Ready(Some(Ok(GrpcStream::new(
-                    stream,
-                    permit,
-                    this.handshake_timeout,
-                ))))
+            std::task::Poll::Pending => {
+                this.pending_permit = Some(permit);
+                std::task::Poll::Pending
             },
+            std::task::Poll::Ready(Some(Ok(stream))) => std::task::Poll::Ready(Some(Ok(
+                GrpcStream::new(stream, permit, this.handshake_timeout),
+            ))),
             std::task::Poll::Ready(Some(Err(error))) => {
-                this.pending_permit = None;
+                drop(permit);
                 std::task::Poll::Ready(Some(Err(error)))
             },
             std::task::Poll::Ready(None) => {
-                this.pending_permit = None;
+                drop(permit);
                 std::task::Poll::Ready(None)
             },
         }
     }
 }
 
+enum Handshake {
+    Waiting { remaining: std::num::NonZeroUsize, deadline: std::pin::Pin<Box<tokio::time::Sleep>> },
+    Done,
+}
+
 pub(super) struct GrpcStream {
     stream: tokio::net::TcpStream,
-    preface_remaining: usize,
-    handshake_deadline: Option<std::pin::Pin<Box<tokio::time::Sleep>>>,
+    handshake: Handshake,
     _permit: tokio::sync::OwnedSemaphorePermit,
 }
 
@@ -83,10 +82,13 @@ impl GrpcStream {
         permit: tokio::sync::OwnedSemaphorePermit,
         handshake_timeout: std::time::Duration,
     ) -> Self {
+        assert!(!handshake_timeout.is_zero());
         Self {
             stream,
-            preface_remaining: HTTP2_PREFACE_BYTES,
-            handshake_deadline: Some(Box::pin(tokio::time::sleep(handshake_timeout))),
+            handshake: Handshake::Waiting {
+                remaining: HTTP2_PREFACE_BYTES,
+                deadline: Box::pin(tokio::time::sleep(handshake_timeout)),
+            },
             _permit: permit,
         }
     }
@@ -114,22 +116,27 @@ impl tokio::io::AsyncRead for GrpcStream {
         buffer: &mut tokio::io::ReadBuf<'_>,
     ) -> std::task::Poll<std::io::Result<()>> {
         let this = self.get_mut();
-        if let Some(deadline) = this.handshake_deadline.as_mut() {
-            if deadline.as_mut().poll(context).is_ready() {
-                return std::task::Poll::Ready(Err(handshake_timed_out()));
-            }
-            let before = buffer.filled().len();
-            let read = std::pin::Pin::new(&mut this.stream).poll_read(context, buffer);
-            if let std::task::Poll::Ready(Ok(())) = &read {
-                let added = buffer.filled().len().saturating_sub(before);
-                this.preface_remaining = this.preface_remaining.saturating_sub(added);
-                if this.preface_remaining == 0 {
-                    this.handshake_deadline = None;
+        match &mut this.handshake {
+            Handshake::Done => std::pin::Pin::new(&mut this.stream).poll_read(context, buffer),
+            Handshake::Waiting { remaining, deadline } => {
+                assert!(remaining.get() <= HTTP2_PREFACE_BYTES.get());
+                if deadline.as_mut().poll(context).is_ready() {
+                    return std::task::Poll::Ready(Err(handshake_timed_out()));
                 }
-            }
-            return read;
+                let before = buffer.filled().len();
+                let read = std::pin::Pin::new(&mut this.stream).poll_read(context, buffer);
+                if let std::task::Poll::Ready(Ok(())) = &read {
+                    let after = buffer.filled().len();
+                    assert!(after >= before);
+                    let added = after - before;
+                    match remaining.get().checked_sub(added).and_then(std::num::NonZeroUsize::new) {
+                        Some(left) => *remaining = left,
+                        None => this.handshake = Handshake::Done,
+                    }
+                }
+                read
+            },
         }
-        std::pin::Pin::new(&mut this.stream).poll_read(context, buffer)
     }
 }
 
@@ -139,7 +146,13 @@ impl tokio::io::AsyncWrite for GrpcStream {
         context: &mut std::task::Context<'_>,
         buffer: &[u8],
     ) -> std::task::Poll<std::io::Result<usize>> {
-        std::pin::Pin::new(&mut self.get_mut().stream).poll_write(context, buffer)
+        let this = self.get_mut();
+        if let Handshake::Waiting { deadline, .. } = &mut this.handshake
+            && deadline.as_mut().poll(context).is_ready()
+        {
+            return std::task::Poll::Ready(Err(handshake_timed_out()));
+        }
+        std::pin::Pin::new(&mut this.stream).poll_write(context, buffer)
     }
 
     fn poll_flush(
@@ -179,7 +192,7 @@ mod tests {
         let address = listener.local_addr().unwrap();
         let incoming = crate::serve::grpc_limit::LimitedIncoming::new(
             listener,
-            permits,
+            std::num::NonZeroUsize::new(permits).unwrap(),
             HANDSHAKE_WAIT,
             TCP_KEEPALIVE,
         );
@@ -252,6 +265,63 @@ mod tests {
         held.read_exact(&mut buffer).await.unwrap();
 
         assert!(tokio::time::timeout(HANDSHAKE_WAIT * 2, held.read(&mut [0; 1])).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_client_that_completes_the_preface_in_chunks_is_not_cut_off_by_the_handshake_wait() {
+        let (mut client, mut held) = connected().await;
+        client.write_all(b"PRI * HTTP/2").await.unwrap();
+        let mut first = [0; 12];
+        held.read_exact(&mut first).await.unwrap();
+
+        client.write_all(b".0\r\n\r\nSM\r\n\r\n").await.unwrap();
+        let mut second = [0; 12];
+        held.read_exact(&mut second).await.unwrap();
+
+        assert!(tokio::time::timeout(HANDSHAKE_WAIT * 2, held.read(&mut [0; 1])).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn pre_filled_read_buffer_counts_only_bytes_read_from_the_stream() {
+        let (mut client, mut held) = connected().await;
+        client.write_all(b"P").await.unwrap();
+
+        let mut backing = [0_u8; 32];
+        let mut buffer = tokio::io::ReadBuf::new(&mut backing);
+        buffer.put_slice(&[0_u8; 24]);
+        std::future::poll_fn(|context| {
+            tokio::io::AsyncRead::poll_read(std::pin::Pin::new(&mut held), context, &mut buffer)
+        })
+        .await
+        .unwrap();
+        assert_eq!(buffer.filled().len(), 25);
+
+        let read = tokio::time::timeout(WAIT_MAX, held.read(&mut [0; 1])).await.unwrap();
+        assert_eq!(read.unwrap_err().kind(), std::io::ErrorKind::TimedOut);
+    }
+
+    #[tokio::test]
+    async fn writing_past_the_handshake_wait_before_the_preface_times_out() {
+        let (_client, mut held) = connected().await;
+        tokio::time::sleep(HANDSHAKE_WAIT + std::time::Duration::from_millis(50)).await;
+
+        let written = held.write(b"x").await;
+        assert_eq!(written.unwrap_err().kind(), std::io::ErrorKind::TimedOut);
+    }
+
+    #[tokio::test]
+    async fn writing_past_the_handshake_wait_after_the_preface_succeeds() {
+        let (mut client, mut held) = connected().await;
+        client.write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n").await.unwrap();
+        let mut buffer = [0; 24];
+        held.read_exact(&mut buffer).await.unwrap();
+
+        tokio::time::sleep(HANDSHAKE_WAIT + std::time::Duration::from_millis(50)).await;
+
+        held.write_all(b"ok").await.unwrap();
+        let mut reply = [0; 2];
+        client.read_exact(&mut reply).await.unwrap();
+        assert_eq!(&reply, b"ok");
     }
 
     #[tokio::test]

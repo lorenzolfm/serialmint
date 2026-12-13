@@ -20,7 +20,7 @@ const _: () = assert!(CLIENT_WAIT_MAX.as_nanos() < crate::shutdown::WAIT_MIN.as_
 
 #[derive(Clone, Copy)]
 struct GrpcLimits {
-    connections_max: usize,
+    connections_max: std::num::NonZeroUsize,
     handshake_timeout: std::time::Duration,
     http2_keepalive_interval: std::time::Duration,
     http2_keepalive_timeout: std::time::Duration,
@@ -29,23 +29,46 @@ struct GrpcLimits {
 }
 
 impl GrpcLimits {
-    const PUBLIC: Self = Self {
-        connections_max: CLIENT_CONNECTIONS_MAX,
-        handshake_timeout: CLIENT_WAIT_MAX,
-        http2_keepalive_interval: HTTP2_KEEPALIVE_INTERVAL,
-        http2_keepalive_timeout: HTTP2_KEEPALIVE_TIMEOUT,
-        tcp_keepalive: TCP_KEEPALIVE,
-        streams_per_connection_max: PUBLIC_STREAMS_PER_CONNECTION_MAX,
-    };
+    const fn new(
+        connections_max: std::num::NonZeroUsize,
+        handshake_timeout: std::time::Duration,
+        http2_keepalive_interval: std::time::Duration,
+        http2_keepalive_timeout: std::time::Duration,
+        tcp_keepalive: std::time::Duration,
+        streams_per_connection_max: std::num::NonZeroU32,
+    ) -> Self {
+        assert!(connections_max.get() <= tokio::sync::Semaphore::MAX_PERMITS);
+        assert!(!handshake_timeout.is_zero());
+        assert!(!http2_keepalive_interval.is_zero());
+        assert!(!http2_keepalive_timeout.is_zero());
+        assert!(!tcp_keepalive.is_zero());
+        Self {
+            connections_max,
+            handshake_timeout,
+            http2_keepalive_interval,
+            http2_keepalive_timeout,
+            tcp_keepalive,
+            streams_per_connection_max,
+        }
+    }
 
-    const ADMIN: Self = Self {
-        connections_max: CLIENT_CONNECTIONS_MAX,
-        handshake_timeout: CLIENT_WAIT_MAX,
-        http2_keepalive_interval: HTTP2_KEEPALIVE_INTERVAL,
-        http2_keepalive_timeout: HTTP2_KEEPALIVE_TIMEOUT,
-        tcp_keepalive: TCP_KEEPALIVE,
-        streams_per_connection_max: handlers::grpc::admin::STREAMS_PER_CONNECTION_MAX,
-    };
+    const PUBLIC: Self = Self::new(
+        std::num::NonZeroUsize::new(CLIENT_CONNECTIONS_MAX).unwrap(),
+        CLIENT_WAIT_MAX,
+        HTTP2_KEEPALIVE_INTERVAL,
+        HTTP2_KEEPALIVE_TIMEOUT,
+        TCP_KEEPALIVE,
+        PUBLIC_STREAMS_PER_CONNECTION_MAX,
+    );
+
+    const ADMIN: Self = Self::new(
+        std::num::NonZeroUsize::new(CLIENT_CONNECTIONS_MAX).unwrap(),
+        CLIENT_WAIT_MAX,
+        HTTP2_KEEPALIVE_INTERVAL,
+        HTTP2_KEEPALIVE_TIMEOUT,
+        TCP_KEEPALIVE,
+        handlers::grpc::admin::STREAMS_PER_CONNECTION_MAX,
+    );
 }
 
 fn methods(reflected: &[&'static [u8]]) -> Vec<String> {
@@ -148,6 +171,8 @@ async fn serve_routes(
     let reflection = reflection.build_v1()?;
     let routes = routes.add_service(health_service).add_service(reflection);
 
+    assert!(!limits.http2_keepalive_interval.is_zero());
+    assert!(!limits.http2_keepalive_timeout.is_zero());
     let incoming = crate::serve::grpc_limit::LimitedIncoming::new(
         listener,
         limits.connections_max,

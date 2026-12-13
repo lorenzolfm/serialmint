@@ -21,13 +21,29 @@ fn test_limits(
     handshake_timeout: std::time::Duration,
     streams_per_connection_max: u32,
 ) -> crate::serve::GrpcLimits {
-    crate::serve::GrpcLimits {
-        connections_max,
+    crate::serve::GrpcLimits::new(
+        std::num::NonZeroUsize::new(connections_max).unwrap(),
         handshake_timeout,
-        http2_keepalive_interval: KEEPALIVE_INTERVAL,
-        http2_keepalive_timeout: KEEPALIVE_TIMEOUT,
-        tcp_keepalive: std::time::Duration::from_secs(60),
-        streams_per_connection_max: std::num::NonZeroU32::new(streams_per_connection_max).unwrap(),
+        KEEPALIVE_INTERVAL,
+        KEEPALIVE_TIMEOUT,
+        std::time::Duration::from_secs(60),
+        std::num::NonZeroU32::new(streams_per_connection_max).unwrap(),
+    )
+}
+
+fn assert_disconnected(read: std::io::Result<usize>) {
+    match read {
+        Ok(_) => {},
+        Err(error) => assert!(
+            matches!(
+                error.kind(),
+                std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::ConnectionAborted
+                    | std::io::ErrorKind::BrokenPipe
+                    | std::io::ErrorKind::UnexpectedEof
+            ),
+            "{error}"
+        ),
     }
 }
 
@@ -35,6 +51,7 @@ struct GatedState {
     in_flight: std::sync::atomic::AtomicUsize,
     max_in_flight: std::sync::atomic::AtomicUsize,
     peer_matched: std::sync::atomic::AtomicUsize,
+    released: std::sync::atomic::AtomicBool,
     entered: tokio::sync::Notify,
     release: tokio::sync::Notify,
 }
@@ -45,6 +62,7 @@ impl GatedState {
             in_flight: std::sync::atomic::AtomicUsize::new(0),
             max_in_flight: std::sync::atomic::AtomicUsize::new(0),
             peer_matched: std::sync::atomic::AtomicUsize::new(0),
+            released: std::sync::atomic::AtomicBool::new(false),
             entered: tokio::sync::Notify::new(),
             release: tokio::sync::Notify::new(),
         })
@@ -84,7 +102,15 @@ impl tonic::server::UnaryService<()> for HoldUnary {
             state.max_in_flight.fetch_max(current, std::sync::atomic::Ordering::SeqCst);
             state.entered.notify_waiters();
 
-            state.release.notified().await;
+            loop {
+                let notified = state.release.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if state.released.load(std::sync::atomic::Ordering::SeqCst) {
+                    break;
+                }
+                notified.await;
+            }
 
             state.in_flight.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
             Ok(tonic::Response::new(()))
@@ -186,7 +212,7 @@ async fn stalled_pre_preface_client_is_disconnected_and_releases_its_permit() {
     let mut stalled = tokio::net::TcpStream::connect(address).await.unwrap();
     let mut buffer = Vec::new();
     let read = tokio::time::timeout(WAIT_MAX, stalled.read_to_end(&mut buffer)).await.unwrap();
-    assert!(matches!(read, Ok(_) | Err(_)));
+    assert_disconnected(read);
     assert!(started.elapsed() >= HANDSHAKE_WAIT, "{:?}", started.elapsed());
 
     let mut client = tokio::time::timeout(WAIT_MAX, health_client(address)).await.unwrap();
@@ -204,7 +230,7 @@ async fn stalled_post_preface_client_is_disconnected_by_keepalive_and_releases_i
     stalled.write_all(HTTP2_EMPTY_SETTINGS).await.unwrap();
     let mut buffer = Vec::new();
     let read = tokio::time::timeout(WAIT_MAX, stalled.read_to_end(&mut buffer)).await.unwrap();
-    assert!(matches!(read, Ok(_) | Err(_)));
+    assert_disconnected(read);
     let elapsed = started.elapsed();
     assert!(elapsed >= KEEPALIVE_INTERVAL + KEEPALIVE_TIMEOUT, "{elapsed:?}");
     assert!(elapsed < limits.handshake_timeout, "{elapsed:?}");
@@ -236,8 +262,14 @@ async fn single_client_cannot_exceed_max_concurrent_streams_and_peer_address_is_
     }
 
     tokio::time::timeout(WAIT_MAX, async {
-        while state.in_flight.load(std::sync::atomic::Ordering::SeqCst) < 2 {
-            state.entered.notified().await;
+        loop {
+            let notified = state.entered.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if state.in_flight.load(std::sync::atomic::Ordering::SeqCst) >= 2 {
+                break;
+            }
+            notified.await;
         }
     })
     .await
@@ -247,14 +279,10 @@ async fn single_client_cannot_exceed_max_concurrent_streams_and_peer_address_is_
     assert_eq!(state.in_flight.load(std::sync::atomic::Ordering::SeqCst), 2);
     assert_eq!(state.max_in_flight.load(std::sync::atomic::Ordering::SeqCst), 2);
 
-    while state.in_flight.load(std::sync::atomic::Ordering::SeqCst) > 0 || !calls.is_empty() {
-        state.release.notify_waiters();
-        if let Ok(Some(joined)) =
-            tokio::time::timeout(std::time::Duration::from_millis(50), calls.join_next()).await
-        {
-            joined.unwrap();
-        }
-    }
+    state.released.store(true, std::sync::atomic::Ordering::SeqCst);
+    state.release.notify_waiters();
+    tokio::time::timeout(WAIT_MAX, calls.join_all()).await.unwrap();
+    assert_eq!(state.in_flight.load(std::sync::atomic::Ordering::SeqCst), 0);
 
     assert_eq!(state.max_in_flight.load(std::sync::atomic::Ordering::SeqCst), 2);
     assert_eq!(state.peer_matched.load(std::sync::atomic::Ordering::SeqCst), 3);
