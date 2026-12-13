@@ -142,6 +142,44 @@ async fn melt_end_to_end_returns_nut08_change_with_dleq_that_swaps_cleanly() {
     let (change_secret_1, change_blinding_1, change_blinded_1) = blind_output("change-1");
     let (change_secret_2, change_blinding_2, change_blinded_2) = blind_output("change-2");
     let (_, _, change_blinded_3) = blind_output("change-3");
+    let (status, nonzero_blank) = post_json(
+        &served,
+        "/v1/melt/bolt11",
+        &serde_json::json!({
+            "quote": quote_id,
+            "inputs": [{
+                "amount": 16,
+                "id": keyset_id,
+                "secret": secret_16,
+                "C": signature_16.to_hex(),
+            }],
+            "outputs": [
+                { "amount": 0, "id": keyset_id, "B_": change_blinded_1.to_hex() },
+                { "amount": 1, "id": keyset_id, "B_": change_blinded_2.to_hex() },
+            ],
+        }),
+    )
+    .await;
+    assert_eq!(status, axum::http::StatusCode::BAD_REQUEST);
+    assert_eq!(nonzero_blank["code"], 11006);
+    assert_eq!(lightning.payment_attempts(payment_hash), 0);
+    let hashed_secret_16 = cashu::hash_to_curve(secret_16.as_bytes()).unwrap();
+    let (status, checked) = post_json(
+        &served,
+        "/v1/checkstate",
+        &serde_json::json!({ "Ys": [hashed_secret_16.to_hex()] }),
+    )
+    .await;
+    assert_eq!(status, axum::http::StatusCode::OK);
+    assert_eq!(checked["states"][0]["state"], "UNSPENT");
+    let (status, still_unpaid) = crate::serve::rest_keysets_tests::get_json(
+        &served,
+        &format!("/v1/melt/quote/bolt11/{quote_id}"),
+    )
+    .await;
+    assert_eq!(status, axum::http::StatusCode::OK);
+    assert_eq!(still_unpaid["state"], "UNPAID");
+
     let (status, melted) = post_json(
         &served,
         "/v1/melt/bolt11",
@@ -156,7 +194,7 @@ async fn melt_end_to_end_returns_nut08_change_with_dleq_that_swaps_cleanly() {
             "outputs": [
                 { "amount": 0, "id": keyset_id, "B_": change_blinded_1.to_hex() },
                 { "amount": 0, "id": keyset_id, "B_": change_blinded_2.to_hex() },
-                { "amount": 0, "id": keyset_id, "B_": change_blinded_3.to_hex() },
+                { "id": keyset_id, "B_": change_blinded_3.to_hex() },
             ],
         }),
     )
@@ -213,7 +251,6 @@ async fn melt_end_to_end_returns_nut08_change_with_dleq_that_swaps_cleanly() {
     assert_eq!(polled["payment_preimage"], preimage.to_hex());
     assert_eq!(polled["change"], melted["change"]);
 
-    let hashed_secret_16 = cashu::hash_to_curve(secret_16.as_bytes()).unwrap();
     let (status, checked) = post_json(
         &served,
         "/v1/checkstate",

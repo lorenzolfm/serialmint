@@ -206,6 +206,11 @@ fn parse_blank_output(
     body: BlankOutputBody,
 ) -> Result<features::melt::BlankOutputInput, crate::rest::cashu::CashuRefusal> {
     let BlankOutputBody { amount, keyset_id, blinded_message } = body;
+    if amount != features::melt::BLANK_OUTPUT_AMOUNT {
+        return Err(crate::rest::cashu::CashuRefusal::protocol(
+            crate::rest::cashu::CashuProtocolError::AmountOutOfRange,
+        ));
+    }
     let Ok(keyset_id) = cashu::KeysetId::from_hex(&keyset_id) else {
         return Err(crate::rest::cashu::CashuRefusal::protocol(
             crate::rest::cashu::CashuProtocolError::UnknownKeyset,
@@ -216,7 +221,7 @@ fn parse_blank_output(
             crate::rest::cashu::CashuProtocolError::ProofVerificationFailed,
         ));
     };
-    Ok(features::melt::BlankOutputInput { amount, keyset_id, blinded_message })
+    Ok(features::melt::BlankOutputInput { keyset_id, blinded_message })
 }
 
 async fn post_melt(
