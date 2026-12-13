@@ -1062,11 +1062,21 @@ async fn melt_amountless_bolt11_end_to_end_covers_quote_payment_change_failure_a
     .await;
     assert_eq!(status, axum::http::StatusCode::BAD_REQUEST, "{failed_melt}");
     assert_eq!(failed_melt["code"], 20004, "{failed_melt}");
+    let database::queries::mint_quotes::Bolt11InvoiceKind::Amountless(expected_invoice) =
+        database::queries::mint_quotes::Bolt11Invoice::new(amountless_invoice.clone())
+            .unwrap()
+            .into_kind()
+    else {
+        panic!("expected amountless invoice");
+    };
+    let expected_request = database::queries::melt_quotes::MeltRequest::Amountless {
+        invoice: expected_invoice,
+        amount_milli_satoshis: database::types::PositiveBigint::try_from(10_000).unwrap(),
+    };
     assert_eq!(
         lightning.last_payment(payment_hash),
         Some(serialmint::lightning::FakePaymentAttempt {
-            request: amountless_invoice.clone(),
-            amount_milli_satoshis: std::num::NonZeroU64::new(10_000),
+            request: expected_request.clone(),
             fee_limit_satoshis: 2,
         })
     );
@@ -1115,8 +1125,7 @@ async fn melt_amountless_bolt11_end_to_end_covers_quote_payment_change_failure_a
     assert_eq!(
         lightning.last_payment(payment_hash),
         Some(serialmint::lightning::FakePaymentAttempt {
-            request: amountless_invoice,
-            amount_milli_satoshis: std::num::NonZeroU64::new(10_000),
+            request: expected_request,
             fee_limit_satoshis: 2,
         })
     );

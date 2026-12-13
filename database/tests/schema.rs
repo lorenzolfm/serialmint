@@ -2465,6 +2465,14 @@ async fn melt_quotes_and_change_outputs_refuse_every_illegal_state() {
             Some("melt_quotes_amountless_invoice"),
         ),
         (
+            "fixed 1 BTC bolt11 starting with digit 1 with amountless_amount_msat",
+            "UPDATE melt_quotes
+               SET request = 'lnbc11p0testmelt',
+                   amountless_amount_msat = 100000",
+            tokio_postgres::error::SqlState::CHECK_VIOLATION,
+            Some("melt_quotes_amountless_invoice"),
+        ),
+        (
             "amountless bolt11 with non-whole-sat amountless_amount_msat",
             "UPDATE melt_quotes
                SET request = 'lnbc1p0testmelt',

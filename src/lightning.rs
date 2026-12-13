@@ -323,9 +323,8 @@ pub struct CreatedInvoice {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PayInvoiceRequest {
-    pub request: String,
+    pub request: database::queries::melt_quotes::MeltRequest,
     pub payment_hash: database::queries::mint_quotes::PaymentHash,
-    pub amount_milli_satoshis: Option<std::num::NonZeroU64>,
     pub fee_limit_satoshis: u64,
     pub timeout: std::time::Duration,
 }
@@ -1020,13 +1019,17 @@ impl Lightning for LndClient {
                 request.fee_limit_satoshis > 0,
                 "fee_limit_satoshis must be positive so LND does not apply an unbounded default"
             );
-            let amt_msat = match request.amount_milli_satoshis {
-                Some(amount) => i64::try_from(amount.get()).map_err(|_| {
-                    LightningError::InvalidConfiguration(
-                        "amount_milli_satoshis exceeds i64".to_owned(),
-                    )
-                })?,
-                None => 0,
+            let (payment_request, amt_msat) = match request.request {
+                database::queries::melt_quotes::MeltRequest::Fixed(invoice) => {
+                    (invoice.into_string(), 0_i64)
+                },
+                database::queries::melt_quotes::MeltRequest::Amountless {
+                    invoice,
+                    amount_milli_satoshis,
+                } => {
+                    assert!(*amount_milli_satoshis > 0);
+                    (invoice.into_string(), *amount_milli_satoshis)
+                },
             };
             let fee_limit_milli_satoshis = request
                 .fee_limit_satoshis
@@ -1037,9 +1040,10 @@ impl Lightning for LndClient {
                         "fee_limit_satoshis exceeds i64 millisatoshis".to_owned(),
                     )
                 })?;
+            assert!(fee_limit_milli_satoshis > 0);
             let mut client = routerrpc::router_client::RouterClient::new(self.channel.clone());
             let rpc_request = self.streaming_request(routerrpc::SendPaymentRequest {
-                payment_request: request.request,
+                payment_request,
                 timeout_seconds: LND_PAYMENT_TIMEOUT_SECONDS,
                 fee_limit_sat: 0,
                 amt_msat,
@@ -1201,8 +1205,7 @@ enum SubscribePlan {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FakePaymentAttempt {
-    pub request: String,
-    pub amount_milli_satoshis: Option<std::num::NonZeroU64>,
+    pub request: database::queries::melt_quotes::MeltRequest,
     pub fee_limit_satoshis: u64,
 }
 
@@ -1489,28 +1492,9 @@ impl Lightning for FakeLightning {
             if let Some(message) = &state.fail_with {
                 return Err(LightningError::Rpc(message.clone()));
             }
-            let invoice =
-                database::queries::mint_quotes::Bolt11Invoice::new(request.request.clone())
-                    .map_err(|error| {
-                        LightningError::Rpc(format!("invalid bolt11 payment_request: {error}"))
-                    })?;
-            match (invoice.is_amountless(), request.amount_milli_satoshis) {
-                (true, None) => {
-                    return Err(LightningError::Rpc(
-                        "zero-amount invoice requires amt_msat".to_owned(),
-                    ));
-                },
-                (false, Some(_)) => {
-                    return Err(LightningError::Rpc(
-                        "amt_msat must not be set for an invoice with an amount".to_owned(),
-                    ));
-                },
-                (true, Some(_)) | (false, None) => {},
-            }
             state.payment_records.entry(request.payment_hash).or_default().push(
                 FakePaymentAttempt {
                     request: request.request,
-                    amount_milli_satoshis: request.amount_milli_satoshis,
                     fee_limit_satoshis: request.fee_limit_satoshis,
                 },
             );
@@ -2602,13 +2586,13 @@ mod tests {
             })),
         ));
         drop(pay_map.insert(
-            "lnbc100n1p0fail".to_owned(),
+            "lnbc100n1p0faled".to_owned(),
             MockPayOutcome::StreamItem(Ok(crate::lightning::lnrpc::Payment {
                 status: crate::lightning::lnrpc::payment::PaymentStatus::Failed.into(),
                 ..Default::default()
             })),
         ));
-        drop(pay_map.insert("lnbc100n1p0slow".to_owned(), MockPayOutcome::Stall));
+        drop(pay_map.insert("lnbc100n1p0stall".to_owned(), MockPayOutcome::Stall));
         drop(pay_map.insert(
             "lnbc100n1p0dup".to_owned(),
             MockPayOutcome::OpenErr(tonic::Status::already_exists("payment is in transition")),
@@ -2682,12 +2666,38 @@ mod tests {
         );
         assert!(client.track_payment(hash_stream_err).await.is_err());
 
+        let fixed_request = |raw: &str| {
+            let database::queries::mint_quotes::Bolt11InvoiceKind::Fixed(invoice) =
+                database::queries::mint_quotes::Bolt11Invoice::new(raw.to_owned())
+                    .unwrap()
+                    .into_kind()
+            else {
+                panic!("expected fixed bolt11: {raw}");
+            };
+            database::queries::melt_quotes::MeltRequest::Fixed(invoice)
+        };
+        let amountless_request = |raw: &str, amount_milli_satoshis: i64| {
+            let database::queries::mint_quotes::Bolt11InvoiceKind::Amountless(invoice) =
+                database::queries::mint_quotes::Bolt11Invoice::new(raw.to_owned())
+                    .unwrap()
+                    .into_kind()
+            else {
+                panic!("expected amountless bolt11: {raw}");
+            };
+            database::queries::melt_quotes::MeltRequest::Amountless {
+                invoice,
+                amount_milli_satoshis: database::types::PositiveBigint::try_from(
+                    amount_milli_satoshis,
+                )
+                .unwrap(),
+            }
+        };
+
         assert_eq!(
             client
                 .pay_invoice(crate::lightning::PayInvoiceRequest {
-                    request: "lnbc100n1p0succeed".to_owned(),
+                    request: fixed_request("lnbc100n1p0succeed"),
                     payment_hash: hash_ok,
-                    amount_milli_satoshis: None,
                     fee_limit_satoshis: 2,
                     timeout: std::time::Duration::from_secs(2),
                 })
@@ -2698,9 +2708,8 @@ mod tests {
         assert_eq!(
             client
                 .pay_invoice(crate::lightning::PayInvoiceRequest {
-                    request: "lnbc1p0amtless".to_owned(),
+                    request: amountless_request("lnbc1p0amtless", 25_000),
                     payment_hash: hash_ok,
-                    amount_milli_satoshis: std::num::NonZeroU64::new(25_000),
                     fee_limit_satoshis: 2,
                     timeout: std::time::Duration::from_secs(2),
                 })
@@ -2715,24 +2724,11 @@ mod tests {
                 ("lnbc1p0amtless".to_owned(), 25_000, 2_000),
             ]
         );
-        assert!(matches!(
-            client
-                .pay_invoice(crate::lightning::PayInvoiceRequest {
-                    request: "lnbc1p0amtless".to_owned(),
-                    payment_hash: hash_ok,
-                    amount_milli_satoshis: std::num::NonZeroU64::new(u64::MAX),
-                    fee_limit_satoshis: 2,
-                    timeout: std::time::Duration::from_secs(2),
-                })
-                .await,
-            Err(crate::lightning::LightningError::InvalidConfiguration(_))
-        ));
         assert_eq!(
             client
                 .pay_invoice(crate::lightning::PayInvoiceRequest {
-                    request: "lnbc100n1p0fail".to_owned(),
+                    request: fixed_request("lnbc100n1p0faled"),
                     payment_hash: hash_fail,
-                    amount_milli_satoshis: None,
                     fee_limit_satoshis: 2,
                     timeout: std::time::Duration::from_secs(2),
                 })
@@ -2743,9 +2739,8 @@ mod tests {
         assert_eq!(
             client
                 .pay_invoice(crate::lightning::PayInvoiceRequest {
-                    request: "lnbc100n1p0slow".to_owned(),
+                    request: fixed_request("lnbc100n1p0stall"),
                     payment_hash: hash_flight,
-                    amount_milli_satoshis: None,
                     fee_limit_satoshis: 2,
                     timeout: std::time::Duration::from_millis(200),
                 })
@@ -2756,9 +2751,8 @@ mod tests {
         assert_eq!(
             client
                 .pay_invoice(crate::lightning::PayInvoiceRequest {
-                    request: "lnbc100n1p0dup".to_owned(),
+                    request: fixed_request("lnbc100n1p0dup"),
                     payment_hash: hash_flight,
-                    amount_milli_satoshis: None,
                     fee_limit_satoshis: 2,
                     timeout: std::time::Duration::from_secs(2),
                 })
@@ -2769,9 +2763,8 @@ mod tests {
         assert_eq!(
             client
                 .pay_invoice(crate::lightning::PayInvoiceRequest {
-                    request: "lnbc100n1p0dupstream".to_owned(),
+                    request: fixed_request("lnbc100n1p0dupstream"),
                     payment_hash: hash_flight,
-                    amount_milli_satoshis: None,
                     fee_limit_satoshis: 2,
                     timeout: std::time::Duration::from_secs(2),
                 })
@@ -2782,9 +2775,8 @@ mod tests {
         assert!(
             client
                 .pay_invoice(crate::lightning::PayInvoiceRequest {
-                    request: "lnbc100n1p0errstream".to_owned(),
+                    request: fixed_request("lnbc100n1p0errstream"),
                     payment_hash: hash_unknown,
-                    amount_milli_satoshis: None,
                     fee_limit_satoshis: 2,
                     timeout: std::time::Duration::from_secs(2),
                 })
@@ -2794,9 +2786,8 @@ mod tests {
         assert!(
             client
                 .pay_invoice(crate::lightning::PayInvoiceRequest {
-                    request: "lnbc100n1p0unscripted".to_owned(),
+                    request: fixed_request("lnbc100n1p0unscrpted"),
                     payment_hash: hash_unknown,
-                    amount_milli_satoshis: None,
                     fee_limit_satoshis: 2,
                     timeout: std::time::Duration::from_secs(2),
                 })
@@ -2809,46 +2800,13 @@ mod tests {
             hash_ok,
             crate::lightning::FakePaymentBehavior::Succeed { preimage, fee_paid_satoshis: 1 },
         );
-        assert!(matches!(
-            fake.pay_invoice(crate::lightning::PayInvoiceRequest {
-                request: "not-bolt11".to_owned(),
-                payment_hash: hash_ok,
-                amount_milli_satoshis: None,
-                fee_limit_satoshis: 2,
-                timeout: std::time::Duration::from_secs(1),
-            })
-            .await,
-            Err(crate::lightning::LightningError::Rpc(_))
-        ));
-        assert!(matches!(
-            fake.pay_invoice(crate::lightning::PayInvoiceRequest {
-                request: "lnbc1p0amtless".to_owned(),
-                payment_hash: hash_ok,
-                amount_milli_satoshis: None,
-                fee_limit_satoshis: 2,
-                timeout: std::time::Duration::from_secs(1),
-            })
-            .await,
-            Err(crate::lightning::LightningError::Rpc(_))
-        ));
-        assert!(matches!(
-            fake.pay_invoice(crate::lightning::PayInvoiceRequest {
-                request: "lnbc100n1p0fxed".to_owned(),
-                payment_hash: hash_ok,
-                amount_milli_satoshis: std::num::NonZeroU64::new(10_000),
-                fee_limit_satoshis: 2,
-                timeout: std::time::Duration::from_secs(1),
-            })
-            .await,
-            Err(crate::lightning::LightningError::Rpc(_))
-        ));
         assert_eq!(fake.payment_attempts(hash_ok), 0);
         assert_eq!(fake.last_payment(hash_ok), None);
+        let expected_request = amountless_request("lnbc1p0amtless", 10_000);
         assert_eq!(
             fake.pay_invoice(crate::lightning::PayInvoiceRequest {
-                request: "lnbc1p0amtless".to_owned(),
+                request: expected_request.clone(),
                 payment_hash: hash_ok,
-                amount_milli_satoshis: std::num::NonZeroU64::new(10_000),
                 fee_limit_satoshis: 2,
                 timeout: std::time::Duration::from_secs(1),
             })
@@ -2860,8 +2818,7 @@ mod tests {
         assert_eq!(
             fake.last_payment(hash_ok),
             Some(crate::lightning::FakePaymentAttempt {
-                request: "lnbc1p0amtless".to_owned(),
-                amount_milli_satoshis: std::num::NonZeroU64::new(10_000),
+                request: expected_request,
                 fee_limit_satoshis: 2,
             })
         );

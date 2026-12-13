@@ -5,7 +5,11 @@ ALTER TABLE melt_quotes
     = (amountless_amount_msat IS NOT NULL)
   ),
   ADD CONSTRAINT melt_quotes_amountless_sat_unit CHECK (
-    unit <> 'sat'
-    OR amountless_amount_msat IS NULL
-    OR (amountless_amount_msat % 1000 = 0 AND amountless_amount_msat / 1000 = amount)
+    amountless_amount_msat IS NULL
+    OR CASE unit
+      WHEN 'sat' THEN
+        amountless_amount_msat % 1000 = 0
+        AND amountless_amount_msat / 1000 = amount
+      ELSE FALSE
+    END
   );

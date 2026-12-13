@@ -199,12 +199,57 @@ impl Bolt11Invoice {
     }
 
     #[must_use]
-    pub fn is_amountless(&self) -> bool {
+    pub fn into_string(self) -> String {
+        self.0
+    }
+
+    #[must_use]
+    pub fn into_kind(self) -> Bolt11InvoiceKind {
         let Some((amount_part, _)) = bolt11_parts(&self.0) else {
             unreachable!("Bolt11Invoice is validated on construction");
         };
-        amount_part.is_empty()
+        if amount_part.is_empty() {
+            Bolt11InvoiceKind::Amountless(AmountlessBolt11Invoice(self))
+        } else {
+            Bolt11InvoiceKind::Fixed(FixedBolt11Invoice(self))
+        }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FixedBolt11Invoice(Bolt11Invoice);
+
+impl FixedBolt11Invoice {
+    #[must_use]
+    pub const fn as_invoice(&self) -> &Bolt11Invoice {
+        &self.0
+    }
+
+    #[must_use]
+    pub fn into_string(self) -> String {
+        self.0.into_string()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AmountlessBolt11Invoice(Bolt11Invoice);
+
+impl AmountlessBolt11Invoice {
+    #[must_use]
+    pub const fn as_invoice(&self) -> &Bolt11Invoice {
+        &self.0
+    }
+
+    #[must_use]
+    pub fn into_string(self) -> String {
+        self.0.into_string()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Bolt11InvoiceKind {
+    Fixed(FixedBolt11Invoice),
+    Amountless(AmountlessBolt11Invoice),
 }
 
 const fn is_bech32_data_byte(byte: u8) -> bool {
