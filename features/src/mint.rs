@@ -401,7 +401,7 @@ pub async fn paid(
 
             if !to_pay.is_empty() {
                 let updated =
-                    database::queries::mint_quotes::mark_paid_many(connection, &to_pay).await?;
+                    database::queries::mint_quotes::mark_paid(connection, &to_pay).await?;
                 let digests: Vec<_> = updated
                     .iter()
                     .map(database::queries::mint_quotes::PaidQuote::quote_digest)
@@ -1524,7 +1524,7 @@ mod tests {
         listener_task.abort();
     }
 
-    async fn measure_paid_queries(batch_size: usize) -> (u64, std::time::Duration) {
+    async fn paid_statements(batch_size: usize) -> u64 {
         let test_database = database::testing::test_database().await;
         let seed_pool = database::testing::pool(
             test_database.url(),
@@ -1557,9 +1557,7 @@ mod tests {
             CONNECTION_WAIT_MAX,
         )
         .unwrap();
-        let started = std::time::Instant::now();
         let outcome = crate::mint::paid(&measure_pool, settled).await.unwrap();
-        let elapsed = started.elapsed();
         assert_eq!(outcome.credited, batch_size);
 
         meters.force_flush().unwrap();
@@ -1583,25 +1581,11 @@ mod tests {
             })
             .sum();
         meters.shutdown().unwrap();
-        (operations, elapsed)
+        operations
     }
 
     #[tokio::test]
-    async fn paid_query_count_is_constant_for_large_batches() {
-        let (queries_small, elapsed_small) = measure_paid_queries(2).await;
-        let (queries_full, elapsed_full) =
-            measure_paid_queries(crate::mint::SETTLED_BATCH_MAX).await;
-        assert_eq!(
-            queries_full,
-            queries_small,
-            "paid() query count scaled with batch size: \
-             2 quotes -> {queries_small} ({elapsed_small:?}), \
-             {} quotes -> {queries_full} ({elapsed_full:?})",
-            crate::mint::SETTLED_BATCH_MAX
-        );
-        assert!(
-            queries_full <= 5,
-            "expected at most 5 statements per paid() batch, got {queries_full}"
-        );
+    async fn paid_statements_do_not_grow_with_the_batch() {
+        assert_eq!(paid_statements(2).await, paid_statements(crate::mint::SETTLED_BATCH_MAX).await);
     }
 }

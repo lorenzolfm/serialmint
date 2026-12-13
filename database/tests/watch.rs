@@ -111,7 +111,7 @@ async fn a_watch_listener_is_named_and_its_end_is_given() {
 }
 
 #[tokio::test]
-async fn notify_many_delivers_payloads_in_order_skips_empty_and_drops_on_rollback() {
+async fn many_notifications_come_in_order_and_none_after_a_rollback() {
     let (_database, _client, database, sessions) = setup().await.unwrap();
     let mut listener = sessions.listen(database::listen::Channel::Watch).await.unwrap();
 

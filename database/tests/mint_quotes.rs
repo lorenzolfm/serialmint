@@ -80,11 +80,12 @@ async fn mint_quote_lifecycle_and_lightning_cursor_advance_monotonically() {
     let with_invoice_for_paid = with_invoice.clone();
     let paid = database
         .write(async move |connection| {
-            database::queries::mint_quotes::mark_paid(connection, &with_invoice_for_paid, amount)
-                .await
+            let updates = [(&with_invoice_for_paid, amount)];
+            database::queries::mint_quotes::mark_paid(connection, &updates).await
         })
         .await
         .unwrap();
+    let [paid] = <[_; 1]>::try_from(paid).unwrap();
     assert_eq!(paid.amount_paid().get(), 100);
     assert_eq!(paid.mintable_amount().get(), 100);
     assert!(paid.updated_at().unix_timestamp() > with_invoice.updated_at().unix_timestamp());
@@ -206,7 +207,7 @@ async fn concurrent_lightning_cursor_first_advances_all_succeed_monotonically() 
 }
 
 #[tokio::test]
-async fn mark_paid_many_updates_batch_preserves_order_and_rolls_back_on_partial_match() {
+async fn a_paid_batch_keeps_its_order_and_an_already_paid_quote_rolls_it_back() {
     let test_database = database::testing::test_database().await;
     let clock_unix = std::sync::Arc::new(std::sync::atomic::AtomicI64::new(1_762_600_000));
     let clock_read = std::sync::Arc::clone(&clock_unix);
@@ -225,9 +226,7 @@ async fn mark_paid_many_updates_batch_preserves_order_and_rolls_back_on_partial_
     .unwrap();
 
     let empty = database
-        .write(async |connection| {
-            database::queries::mint_quotes::mark_paid_many(connection, &[]).await
-        })
+        .write(async |connection| database::queries::mint_quotes::mark_paid(connection, &[]).await)
         .await
         .unwrap();
     assert_eq!(empty, []);
@@ -279,28 +278,9 @@ async fn mark_paid_many_updates_batch_preserves_order_and_rolls_back_on_partial_
         clock_unix.fetch_add(2, std::sync::atomic::Ordering::SeqCst);
     }
 
-    let first_only = unpaid_quotes[0].clone();
-    let single_amount = database::types::PositiveBigint::try_from(75).unwrap();
-    let single_paid = database
-        .write(async move |connection| {
-            database::queries::mint_quotes::mark_paid_many(
-                connection,
-                &[(&first_only, single_amount)],
-            )
-            .await
-        })
-        .await
-        .unwrap();
-    assert_eq!(single_paid.len(), 1);
-    assert_eq!(single_paid[0].id(), unpaid_quotes[0].id());
-    assert_eq!(single_paid[0].amount_paid().get(), 75);
-    assert!(
-        single_paid[0].updated_at().unix_timestamp()
-            > unpaid_quotes[0].updated_at().unix_timestamp()
-    );
-
     let batch_quotes = vec![
         (unpaid_quotes[3].clone(), database::types::PositiveBigint::try_from(200).unwrap()),
+        (unpaid_quotes[0].clone(), database::types::PositiveBigint::try_from(75).unwrap()),
         (unpaid_quotes[1].clone(), database::types::PositiveBigint::try_from(150).unwrap()),
         (unpaid_quotes[2].clone(), database::types::PositiveBigint::try_from(120).unwrap()),
     ];
@@ -309,7 +289,7 @@ async fn mark_paid_many_updates_batch_preserves_order_and_rolls_back_on_partial_
         .write(async move |connection| {
             let refs: Vec<_> =
                 batch_for_write.iter().map(|(quote, amount)| (quote, *amount)).collect();
-            database::queries::mint_quotes::mark_paid_many(connection, &refs).await
+            database::queries::mint_quotes::mark_paid(connection, &refs).await
         })
         .await
         .unwrap();
@@ -325,7 +305,7 @@ async fn mark_paid_many_updates_batch_preserves_order_and_rolls_back_on_partial_
     let amount_ok = database::types::PositiveBigint::try_from(50).unwrap();
     let rollback_result = database
         .write(async move |connection| {
-            database::queries::mint_quotes::mark_paid_many(
+            database::queries::mint_quotes::mark_paid(
                 connection,
                 &[(&stale_already_paid, amount_ok), (&still_unpaid, amount_ok)],
             )

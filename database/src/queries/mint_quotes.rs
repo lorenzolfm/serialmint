@@ -865,57 +865,16 @@ pub async fn record_invoice(
 
 pub async fn mark_paid(
     connection: &mut crate::WriteConnection<'_>,
-    quote: &UnpaidQuote,
-    amount_paid: crate::types::PositiveBigint,
-) -> Result<PaidQuote, crate::Error> {
-    let amount_paid_u64 =
-        u64::try_from(*amount_paid).unwrap_or_else(|_| unreachable!("positive_bigint fits in u64"));
-    assert!(amount_paid_u64 <= quote.amount().get(), "amount_paid exceeds quoted amount");
-    let now = connection.now();
-    let paid_at = now.get().max(quote.created_at());
-    let updated_at = next_updated_at(quote.updated_at(), paid_at);
-    let amount_paid_stored = crate::types::NonNegativeBigint::try_from(*amount_paid)
-        .unwrap_or_else(|_| unreachable!("positive_bigint is non-negative"));
-    let target = crate::schema::mint_quotes::table
-        .find(quote.id())
-        .filter(crate::schema::mint_quotes::paid_at.is_null())
-        .filter(crate::schema::mint_quotes::request.is_not_null());
-    let row: Row = diesel::update(target)
-        .set((
-            crate::schema::mint_quotes::amount_paid.eq(amount_paid_stored),
-            crate::schema::mint_quotes::paid_at.eq(Some(paid_at)),
-            crate::schema::mint_quotes::updated_at.eq(updated_at),
-        ))
-        .returning(Row::as_select())
-        .get_one(connection)
-        .await?;
-    match row.into_mint_quote() {
-        MintQuote::Paid(updated) => {
-            assert_eq!(updated.id(), quote.id());
-            assert_eq!(updated.amount_paid().get(), amount_paid_u64);
-            assert!(updated.updated_at().unix_timestamp() > quote.updated_at().unix_timestamp());
-            Ok(updated)
-        },
-        _ => unreachable!("mint_quote after mark_paid is not paid"),
-    }
-}
-
-pub async fn mark_paid_many(
-    connection: &mut crate::WriteConnection<'_>,
     updates: &[(&UnpaidQuote, crate::types::PositiveBigint)],
 ) -> Result<Vec<PaidQuote>, crate::Error> {
     assert!(
         updates.len() <= usize::from(BATCH_MAX.get()),
-        "mark_paid_many length {} exceeded BATCH_MAX",
+        "mark_paid length {} exceeded BATCH_MAX",
         updates.len()
     );
     if updates.is_empty() {
         return Ok(Vec::new());
     }
-    if let [(quote, amount_paid)] = updates {
-        return Ok(vec![mark_paid(connection, quote, *amount_paid).await?]);
-    }
-
     let now = connection.now();
     let mut ids = Vec::with_capacity(updates.len());
     let mut amounts = Vec::with_capacity(updates.len());
@@ -927,7 +886,7 @@ pub async fn mark_paid_many(
             .unwrap_or_else(|_| unreachable!("positive_bigint fits in u64"));
         assert!(amount_paid_u64 <= quote.amount().get(), "amount_paid exceeds quoted amount");
         let inserted = index_by_id.insert(*quote.id(), index).is_none();
-        assert!(inserted, "duplicate mint quote id in mark_paid_many");
+        assert!(inserted, "duplicate mint quote id in mark_paid");
         let paid_at = now.get().max(quote.created_at());
         let updated_at = next_updated_at(quote.updated_at(), paid_at);
         let amount_paid_stored = crate::types::NonNegativeBigint::try_from(*amount_paid)
@@ -967,11 +926,11 @@ pub async fn mark_paid_many(
     let mut ordered: Vec<Option<PaidQuote>> = vec![None; updates.len()];
     for row in rows {
         let MintQuote::Paid(paid) = row.into_mint_quote() else {
-            unreachable!("mint_quote after mark_paid_many is not paid");
+            unreachable!("mint_quote after mark_paid is not paid");
         };
         let &index = index_by_id
             .get(&*paid.id())
-            .unwrap_or_else(|| unreachable!("mark_paid_many returned unexpected quote id"));
+            .unwrap_or_else(|| unreachable!("mark_paid returned unexpected quote id"));
         let (quote, amount_paid) = updates[index];
         let amount_paid_u64 = u64::try_from(*amount_paid)
             .unwrap_or_else(|_| unreachable!("positive_bigint fits in u64"));
@@ -979,7 +938,7 @@ pub async fn mark_paid_many(
         assert_eq!(paid.amount_paid().get(), amount_paid_u64);
         assert!(paid.updated_at().unix_timestamp() > quote.updated_at().unix_timestamp());
         let previous = ordered[index].replace(paid);
-        assert!(previous.is_none(), "duplicate row returned by mark_paid_many");
+        assert!(previous.is_none(), "duplicate row returned by mark_paid");
     }
     Ok(ordered
         .into_iter()
