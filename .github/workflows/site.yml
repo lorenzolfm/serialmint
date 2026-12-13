@@ -76,6 +76,8 @@ jobs:
     timeout-minutes: 15
     permissions:
       contents: read
+      id-token: write
+      attestations: write
     concurrency:
       group: site-deploy
       cancel-in-progress: false
@@ -137,9 +139,34 @@ jobs:
           file: site/Dockerfile
           platforms: linux/arm64
           push: true
+          provenance: mode=max
+          sbom: true
           tags: docker.io/lorenzolfm/serialmint-site:${{ github.sha }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+      - name: Attest build provenance
+        if: steps.fresh.outputs.stale != 'true'
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8
+        with:
+          subject-name: docker.io/lorenzolfm/serialmint-site
+          subject-digest: ${{ steps.build.outputs.digest }}
+          push-to-registry: true
+
+      - name: Publish image summary
+        if: steps.fresh.outputs.stale != 'true'
+        env:
+          IMAGE: docker.io/lorenzolfm/serialmint-site
+          DIGEST: ${{ steps.build.outputs.digest }}
+          REPO: ${{ github.repository }}
+        run: |
+          {
+            printf '%s\n\n' '### Published image'
+            printf -- "- Image: \`%s\`\n" "${IMAGE}@${DIGEST}"
+            printf -- "- Digest: \`%s\`\n" "${DIGEST}"
+            printf -- "- Verify: \`gh attestation verify oci://%s@%s --repo %s\`\n" \
+              "${IMAGE}" "${DIGEST}" "${REPO}"
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Checkout homelab
         if: steps.fresh.outputs.stale != 'true'
