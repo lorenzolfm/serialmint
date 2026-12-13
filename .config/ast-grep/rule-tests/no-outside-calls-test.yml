@@ -13,21 +13,21 @@ valid:
   - fn routed() -> axum::Router { axum::Router::new() }
   - 'fn layer<S: tower::Service<R>, R>(_: S) {}'
   - fn meter() { telemetry::meter(); }
-  - fn listed() { features::samples::list(); }
+  - fn listed() { features::mint::find_quote(); }
   - fn routed() { crate::grpc::whole::request(); }
   - fn sized() { assert!(size_of::<u64>() == 8); }
   - fn bounded() { assert!(u32::MAX > 0); }
   - fn widest() -> u64 { u64::MAX }
   - fn spawned() { tokio::select! { () = tokio::time::sleep(std::time::Duration::ZERO) => {} } }
   - fn joined() { tokio::join!(write(), std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)); }
-  - fn local() { samples::Samples::new(); } mod samples;
+  - fn local() { quotes::Quotes::new(); } mod quotes;
   - fn status() -> Self { Self::new() }
   - 'fn generic<Q: kept::Kept>() {} mod kept;'
   - use prost::Message as _;
   - 'macro_rules! parse { ($f:ident) => { $crate::parse::parse_field($f) }; } pub(crate) use parse;'
   - 'include!(concat!(env!("OUT_DIR"), "/whole.rs"));'
   - fn raw() { let r#type = 1; }
-  - '#[derive(serde::Serialize)] struct Sample { id: uuid::Uuid }'
+  - '#[derive(serde::Serialize)] struct Quote { id: uuid::Uuid }'
   - '#[expect(clippy::as_conversions, reason = "widens")] fn widened() {}'
   - '#[cfg_attr(test, derive(Debug))] struct Entry;'
   - |

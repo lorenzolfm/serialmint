@@ -2231,6 +2231,10 @@ const SERIAL_UP: &str =
 const RULES_UP: &str = include_str!("../../migrations/2026-11-27-120000-0000_rules_in_rust/up.sql");
 const RULES_DOWN: &str =
     include_str!("../../migrations/2026-11-27-120000-0000_rules_in_rust/down.sql");
+const NO_SAMPLES_UP: &str =
+    include_str!("../../migrations/2026-12-13-120000-0000_no_samples/up.sql");
+const NO_SAMPLES_DOWN: &str =
+    include_str!("../../migrations/2026-12-13-120000-0000_no_samples/down.sql");
 const CONCURRENCY_UP: &str =
     include_str!("../../migrations/2026-11-28-140000-0000_outbox_concurrency/up.sql");
 const CONCURRENCY_DOWN: &str =
@@ -2262,6 +2266,7 @@ const ROWS_BUT_THE_ID: &str = "SELECT (to_jsonb(outbox) - 'id')::text FROM outbo
 #[tokio::test]
 async fn the_migration_numbers_the_messages_already_sent_in_the_order_that_they_were_sent() {
     let setup = Setup::new().await.unwrap();
+    setup.client.batch_execute(NO_SAMPLES_DOWN).await.unwrap();
     setup.client.batch_execute(CONCURRENCY_DOWN).await.unwrap();
     setup.client.batch_execute(KIND_DOWN).await.unwrap();
     setup.client.batch_execute(RULES_DOWN).await.unwrap();
@@ -2306,10 +2311,12 @@ async fn the_migration_numbers_the_messages_already_sent_in_the_order_that_they_
     setup.client.batch_execute(RULES_UP).await.unwrap();
     setup.client.batch_execute(KIND_UP).await.unwrap();
     setup.client.batch_execute(CONCURRENCY_UP).await.unwrap();
+    setup.client.batch_execute(NO_SAMPLES_UP).await.unwrap();
     let next = setup.send(ADDRESS, serde_json::json!({"n": 5})).await.unwrap();
     assert_eq!(*next, 5);
 
     setup.client.batch_execute("DELETE FROM outbox WHERE id = 5").await.unwrap();
+    setup.client.batch_execute(NO_SAMPLES_DOWN).await.unwrap();
     setup.client.batch_execute(CONCURRENCY_DOWN).await.unwrap();
     setup.client.batch_execute(KIND_DOWN).await.unwrap();
     setup.client.batch_execute(RULES_DOWN).await.unwrap();
@@ -2343,6 +2350,7 @@ async fn the_expiry_s_down_deletes_the_expired_and_keeps_the_rest_and_its_up_exp
     let rows = |rows: Vec<tokio_postgres::Row>| -> Vec<serde_json::Value> {
         rows.iter().map(|row| serde_json::from_str(row.get(0)).unwrap()).collect()
     };
+    setup.client.batch_execute(NO_SAMPLES_DOWN).await.unwrap();
     setup.client.batch_execute(CONCURRENCY_DOWN).await.unwrap();
     setup.client.batch_execute(KIND_DOWN).await.unwrap();
     setup.client.batch_execute(RULES_DOWN).await.unwrap();
@@ -2361,6 +2369,7 @@ async fn the_expiry_s_down_deletes_the_expired_and_keeps_the_rest_and_its_up_exp
     setup.client.batch_execute(RULES_UP).await.unwrap();
     setup.client.batch_execute(KIND_UP).await.unwrap();
     setup.client.batch_execute(CONCURRENCY_UP).await.unwrap();
+    setup.client.batch_execute(NO_SAMPLES_UP).await.unwrap();
     setup.reconnect();
     let rows = setup.rows().await.unwrap();
     assert!(rows.iter().all(|row| row.expires_at.is_none() && row.expired_at.is_none()));
@@ -2392,6 +2401,7 @@ async fn the_policy_s_down_deletes_what_the_release_before_cannot_hold_and_its_u
                   ('a-message', '\"dead\"', now(), 12, now(), 'refused', now(),
                    12, 1000, 600000, 0, 'lasting', 'concurrent')";
     setup.client.batch_execute(past).await.unwrap();
+    setup.client.batch_execute(NO_SAMPLES_DOWN).await.unwrap();
     setup.client.batch_execute(CONCURRENCY_DOWN).await.unwrap();
     let all_but_the_policy = "SELECT (to_jsonb(outbox) - 'tries_max' - 'pause_first_ms'
                                 - 'pause_max_ms' - 'revivals' - 'kind')::text
@@ -2417,6 +2427,7 @@ async fn the_policy_s_down_deletes_what_the_release_before_cannot_hold_and_its_u
     setup.client.batch_execute(RULES_UP).await.unwrap();
     setup.client.batch_execute(KIND_UP).await.unwrap();
     setup.client.batch_execute(CONCURRENCY_UP).await.unwrap();
+    setup.client.batch_execute(NO_SAMPLES_UP).await.unwrap();
     setup.reconnect();
     let concurrencies =
         setup.client.query("SELECT DISTINCT concurrency::text FROM outbox", &[]).await.unwrap();

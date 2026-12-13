@@ -16,6 +16,9 @@ const ADMINS: &str = "
     SELECT id, '/cashu_mint.admin.v1.AdminService/GrantPermission', created_at
     FROM admin_users WHERE id = 1";
 
+const NO_SAMPLES_DOWN: &str =
+    include_str!("../../migrations/2026-12-13-120000-0000_no_samples/down.sql");
+
 const RULES_DOWN: &str =
     include_str!("../../migrations/2026-11-27-120000-0000_rules_in_rust/down.sql");
 
@@ -166,6 +169,7 @@ async fn the_migration_is_undone_and_done_again_while_no_admin_switched_a_cron()
         tokio_postgres::connect(test_database.url(), tokio_postgres::NoTls).await.unwrap();
     tokio::spawn(connection);
 
+    client.batch_execute(NO_SAMPLES_DOWN).await.unwrap();
     client.batch_execute(RULES_DOWN).await.unwrap();
     client.batch_execute(DOWN).await.unwrap();
 

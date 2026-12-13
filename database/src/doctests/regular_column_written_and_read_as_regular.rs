@@ -6,11 +6,12 @@ async fn write(
     connection: &mut database::WriteConnection<'_>,
     sealed: database::types::SealedBytea<seal::Regular>,
 ) {
-    let set = database::schema::samples::note.eq(sealed);
-    let _ = diesel::update(database::schema::samples::table).set(set).execute_one(connection).await;
+    let set = database::schema::key_checks::regular.eq(sealed);
+    let _ =
+        diesel::update(database::schema::key_checks::table).set(set).execute_one(connection).await;
 }
 
 async fn read(connection: &mut database::ReadConnection<'_>) {
-    let note = database::schema::samples::table.select(database::schema::samples::note);
-    let _ = note.load_one::<Option<database::types::SealedBytea<seal::Regular>>>(connection).await;
+    let regular = database::schema::key_checks::table.select(database::schema::key_checks::regular);
+    let _ = regular.load_one::<database::types::SealedBytea<seal::Regular>>(connection).await;
 }

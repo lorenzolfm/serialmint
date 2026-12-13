@@ -33,39 +33,3 @@ impl DatabaseFailure {
         }
     }
 }
-
-pub(crate) enum SampleFailure<'error> {
-    Database(&'error database::Error),
-    Internal,
-}
-
-impl SampleFailure<'_> {
-    pub(crate) const fn classify(error: &features::samples::Error) -> SampleFailure<'_> {
-        match error {
-            features::samples::Error::Database(error) => SampleFailure::Database(error),
-            features::samples::Error::Seal(_)
-            | features::samples::Error::Open(_)
-            | features::samples::Error::NotText(_)
-            | features::samples::Error::TagNotSecret
-            | features::samples::Error::PublicIdNotCreatedAt
-            | features::samples::Error::ArchivedBeforeCreated => SampleFailure::Internal,
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
-pub(crate) enum SampleRefusal {
-    NotFound,
-    ArchivedAlready,
-    SecretTaken,
-}
-
-impl SampleRefusal {
-    pub(crate) const fn message(self) -> &'static str {
-        match self {
-            Self::NotFound => "no sample has that public_id",
-            Self::ArchivedAlready => "the sample is archived already",
-            Self::SecretTaken => "another sample has that secret",
-        }
-    }
-}

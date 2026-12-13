@@ -16,24 +16,6 @@ impl std::fmt::Display for PreimageMismatchError {
 
 impl std::error::Error for PreimageMismatchError {}
 
-impl crate::outbox::Outside for features::samples::Created {
-    const TRANSACTIONS: database::Budget = database::Budget::of(0);
-
-    #[expect(
-        clippy::unused_async_trait_impl,
-        reason = "a stand-in for a call outside, which a copy's handler awaits"
-    )]
-    async fn handle(
-        _context: crate::outbox::Context,
-        id: crate::outbox::MessageId,
-        created: Self,
-    ) -> Result<(), crate::outbox::Error> {
-        let public_id = created.public_id;
-        tracing::info!(message.id = %*id, sample.public_id = %public_id, "a sample was created");
-        Ok(())
-    }
-}
-
 impl crate::outbox::Outside for features::mint::InvoiceRequested {
     const TRANSACTIONS: database::Budget = database::Budget::of(2);
 
@@ -201,16 +183,12 @@ fn handle_settle_outcome(
 }
 
 pub static HANDLERS: &[crate::outbox::Handler] = &[
-    crate::outbox::Handler::outside::<features::samples::Created>(),
     crate::outbox::Handler::outside::<features::mint::InvoiceRequested>(),
     crate::outbox::Handler::outside::<features::melt::PayRequested>(),
 ];
 
-pub static ADDRESSES: &[crate::outbox::Address] = &[
-    features::samples::Created::ADDRESS,
-    features::mint::InvoiceRequested::ADDRESS,
-    features::melt::PayRequested::ADDRESS,
-];
+pub static ADDRESSES: &[crate::outbox::Address] =
+    &[features::mint::InvoiceRequested::ADDRESS, features::melt::PayRequested::ADDRESS];
 
 #[cfg(test)]
 mod tests {

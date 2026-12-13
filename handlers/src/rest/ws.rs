@@ -879,7 +879,6 @@ mod tests {
             indexes,
             mint_keys,
             mint_version: env!("CARGO_PKG_VERSION"),
-            sample_watch: features::watch::Hub::stopped(),
             mint_quote_watch: features::watch::Hub::stopped(),
             melt_quote_watch: features::watch::Hub::stopped(),
             proof_state_watch: features::watch::Hub::stopped(),

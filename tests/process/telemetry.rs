@@ -3,7 +3,9 @@ const DURATION_BUCKETS: [f64; 14] =
 
 const OPERATION_BUCKETS: [f64; 9] = [0.001, 0.005, 0.01, 0.05, 0.1, 0.5, 1.0, 5.0, 10.0];
 
-const SAMPLES_QUERIES: &str = "database/src/queries/samples.rs";
+const MELT_QUOTES_QUERIES: &str = "database/src/queries/melt_quotes.rs";
+
+const MINT_QUOTES_QUERIES: &str = "database/src/queries/mint_quotes.rs";
 
 const CRON_RUNS_QUERIES: &str = "database/src/queries/cron_runs.rs";
 
@@ -161,8 +163,43 @@ fn histogram_counts(
         .collect()
 }
 
-fn line_of_call(call: &str) -> String {
-    line_in(include_str!("../../database/src/queries/samples.rs"), call)
+fn line_after(source: &str, after: &str, call: &str) -> String {
+    let lines: Vec<_> = source.lines().enumerate().collect();
+    let starts: Vec<_> = lines.iter().filter(|(_, line)| line.contains(after)).collect();
+    assert_eq!(starts.len(), 1, "{after}");
+    let start = starts[0].0;
+    let found = lines[start..].iter().find(|(_, line)| line.trim_start().starts_with(call));
+    let (index, _) = found.unwrap_or_else(|| panic!("{after}: {call}"));
+    (index + 1).to_string()
+}
+
+fn melt_quote_statement(
+    kind: &str,
+    function: &str,
+    call: &str,
+    failure: Option<&str>,
+) -> Statement {
+    let source = include_str!("../../database/src/queries/melt_quotes.rs");
+    let line = line_after(source, &format!("pub async fn {function}("), call);
+    statement(kind, MELT_QUOTES_QUERIES, &line, failure)
+}
+
+fn melt_quote_found_by_payment_hash() -> Statement {
+    melt_quote_statement("SELECT", "find_active_by_payment_hash", ".load_at_most_one", None)
+}
+
+fn melt_quote_inserted(failure: Option<&str>) -> Statement {
+    melt_quote_statement("INSERT", "create", ".get_one", failure)
+}
+
+fn melt_quote_found_by_digest() -> Statement {
+    melt_quote_statement("SELECT", "find_by_digest", ".load_at_most_one", None)
+}
+
+fn mint_quote_issued(failure: Option<&str>) -> Statement {
+    let source = include_str!("../../database/src/queries/mint_quotes.rs");
+    let line = line_after(source, "pub async fn record_issuance(", ".get_one");
+    statement("UPDATE", MINT_QUOTES_QUERIES, &line, failure)
 }
 
 fn line_in(source: &str, call: &str) -> String {
@@ -185,8 +222,8 @@ fn statements(span: &opentelemetry_proto::tonic::trace::v1::Span) -> Vec<Stateme
     statements.collect()
 }
 
-fn statement(kind: &str, line: &str, failure: Option<&str>) -> Statement {
-    let site = (Some(SAMPLES_QUERIES.to_owned()), Some(line.to_owned()));
+fn statement(kind: &str, file: &str, line: &str, failure: Option<&str>) -> Statement {
+    let site = (Some(file.to_owned()), Some(line.to_owned()));
     (kind.to_owned(), site.0, site.1, failure.map(str::to_owned))
 }
 
@@ -202,11 +239,6 @@ fn woken() -> Statement {
     let call = "diesel::select(sql::pg_notify(channel.name(), payload)).execute_one";
     let line = line_in(source, call);
     ("SELECT".to_owned(), Some("database/src/listen.rs".to_owned()), Some(line), None)
-}
-
-fn secret_gate() -> Statement {
-    let line = line_of_call("diesel::select(diesel::dsl::exists(find)).load_one");
-    statement("SELECT", &line, None)
 }
 
 fn statements_of(
@@ -228,7 +260,6 @@ fn operation_series(
     )],
 ) -> Vec<(Statement, u64)> {
     let points = histogram_counts(metrics, "db.client.operation.duration", &OPERATION_BUCKETS);
-    let purge = line_of_call("diesel::delete(archived).execute_at_most");
     let expire = line_in(
         include_str!("../../database/src/queries/admin_user_totps.rs"),
         ".execute_at_most(connection, usize::from(rows_max.get()))",
@@ -268,7 +299,6 @@ fn operation_series(
             let runs_in_the_background = match file.as_deref() {
                 Some(CRON_RUNS_QUERIES | KEY_CHECKS_QUERIES | KEYSETS_QUERIES) => true,
                 Some(CRONS_QUERIES) => line.as_deref() == Some(claimed.as_str()),
-                Some(SAMPLES_QUERIES) => line.as_deref() == Some(purge.as_str()),
                 Some(ADMIN_USER_TOTPS_QUERIES) => line.as_deref() == Some(expire.as_str()),
                 Some(ADMIN_PASSKEY_CHALLENGES_QUERIES) => {
                     line.as_deref() == Some(expire_challenges.as_str())
@@ -356,7 +386,7 @@ async fn each_request_arrives_as_a_span_a_log_record_and_metrics() {
     let response = crate::booted::rest(
         booted.rest_address,
         "GET",
-        "/samples",
+        "/v1/keysets",
         &[("traceparent", &traceparent)],
         "",
     )
@@ -391,7 +421,7 @@ async fn each_request_arrives_as_a_span_a_log_record_and_metrics() {
     );
     assert_eq!(attribute(&grpc.attributes, "rpc.response.status_code").as_deref(), Some("OK"));
 
-    let http = span_named(&spans, "GET /samples");
+    let http = span_named(&spans, "GET /v1/keysets");
     assert_eq!(http.kind(), opentelemetry_proto::tonic::trace::v1::span::SpanKind::Server);
     assert_eq!(
         (crate::collector::hex(&http.trace_id), crate::collector::hex(&http.parent_span_id)),
@@ -399,7 +429,7 @@ async fn each_request_arrives_as_a_span_a_log_record_and_metrics() {
     );
     for (key, value) in [
         ("http.request.method", "GET"),
-        ("http.route", "/samples"),
+        ("http.route", "/v1/keysets"),
         ("http.response.status_code", "200"),
         ("url.scheme", "http"),
     ] {
@@ -430,7 +460,7 @@ async fn each_request_arrives_as_a_span_a_log_record_and_metrics() {
     let http_points = histogram_points(&metrics, "http.server.request.duration");
     assert!(
         http_points.iter().any(|point| {
-            attribute(point, "http.route").as_deref() == Some("/samples")
+            attribute(point, "http.route").as_deref() == Some("/v1/keysets")
                 && attribute(point, "http.response.status_code").as_deref() == Some("200")
                 && attribute(point, "http.request.method").as_deref() == Some("GET")
         }),
@@ -583,32 +613,21 @@ async fn a_real_serialization_conflict_retries_and_is_counted() {
     )
     .await;
 
-    let created = crate::booted::rest(
-        booted.rest_address,
-        "POST",
-        "/samples",
-        &[],
-        &crate::booted::sample_json("a"),
-    )
-    .await;
-    assert!(created.starts_with("HTTP/1.1 201 Created\r\n"), "{created}");
-    let location = created.lines().find_map(|line| line.strip_prefix("location: ")).unwrap();
-    let public_id = location.strip_prefix("/samples/").unwrap().to_owned();
+    let keyset_id = crate::booted::active_keyset(booted.rest_address).await;
+    let quote = crate::booted::paid_quote(test_database.url(), 8).await;
 
     let (client, connection) =
         tokio_postgres::connect(test_database.url(), tokio_postgres::NoTls).await.unwrap();
     tokio::spawn(connection);
     client.batch_execute("BEGIN ISOLATION LEVEL READ COMMITTED").await.unwrap();
-    let archive =
-        format!("UPDATE samples SET archived_at = now() WHERE public_id = '{public_id}'::uuid");
-    assert_eq!(client.execute(archive.as_str(), &[]).await.unwrap(), 1);
+    let touched = "UPDATE mint_quotes SET updated_at = updated_at";
+    assert_eq!(client.execute(touched, &[]).await.unwrap(), 1);
 
     let rest_address = booted.rest_address;
-    let path = format!("{location}/archive");
-    let archived =
-        tokio::spawn(
-            async move { crate::booted::rest(rest_address, "POST", &path, &[], "").await },
-        );
+    let json = crate::booted::mint_json(&quote, &keyset_id, 8, "conflicted");
+    let minted = tokio::spawn(async move {
+        crate::booted::rest(rest_address, "POST", "/v1/mint/bolt11", &[], &json).await
+    });
     let waiting = "SELECT count(*) FROM pg_stat_activity \
                    WHERE wait_event_type = 'Lock' AND datname = current_database()";
     tokio::time::timeout(crate::WAIT_MAX, async {
@@ -620,8 +639,8 @@ async fn a_real_serialization_conflict_retries_and_is_counted() {
     .unwrap();
     client.batch_execute("COMMIT").await.unwrap();
 
-    let archived = archived.await.unwrap();
-    assert!(archived.starts_with("HTTP/1.1 409 Conflict\r\n"), "{archived}");
+    let minted = minted.await.unwrap();
+    assert!(minted.starts_with("HTTP/1.1 200 OK\r\n"), "{minted}");
     booted.terminate().await.well();
 
     let spans = collector.spans();
@@ -639,7 +658,7 @@ async fn a_real_serialization_conflict_retries_and_is_counted() {
     assert_eq!(counted, Some(u64::try_from(1 + of_background.len()).unwrap()));
     assert_eq!(counter(&metrics, "db.transaction.exhausted", "db.transaction.mode", "write"), None);
 
-    let request = span_named(&spans, "POST /samples/{public_id}/archive");
+    let request = span_named(&spans, "POST /v1/mint/bolt11");
     let attempts: Vec<_> = spans
         .iter()
         .map(|(_, span)| span)
@@ -660,10 +679,12 @@ async fn a_real_serialization_conflict_retries_and_is_counted() {
         .filter(|span| span.name == "write transaction" && span.parent_span_id == request.span_id)
         .map(statements)
         .collect();
-    let read = statement("SELECT", &line_of_call("find.load_at_most_one(connection)"), None);
-    let update = line_of_call("let sample: Sample = update.returning");
-    let refused = statement("UPDATE", &update, Some("serialization_failure"));
-    assert_eq!(attempts, [vec![read.clone(), refused], vec![read]]);
+    let [failed, retried] = attempts.as_slice() else { panic!("{attempts:?}") };
+    let (refused, before) = failed.split_last().unwrap();
+    assert_eq!(*refused, mint_quote_issued(Some("serialization_failure")));
+    let mut expected = before.to_vec();
+    expected.extend([mint_quote_issued(None), woken()]);
+    assert_eq!(*retried, expected);
 }
 
 const READS: u64 = 3;
@@ -675,43 +696,27 @@ async fn each_statement_is_an_event_on_its_attempt_and_a_series_by_its_call_site
     let endpoint = collector.endpoint();
     let environment = [("OTEL_EXPORTER_OTLP_ENDPOINT", endpoint.as_str()), ("RUST_LOG", "trace")];
     let _leader = leader_elsewhere(test_database.url()).await;
-    let mut booted = crate::booted::Booted::start(
+    let booted = crate::booted::Booted::start(
         "each_statement_is_an_event",
         test_database.url(),
         &environment,
     )
     .await;
 
-    let mut samples =
-        crate::proto::samples_service_client::SamplesServiceClient::new(booted.channel().await);
-    let request = crate::proto::CreateSampleRequest {
-        non_empty_text: "a".to_owned(),
-        non_empty_bytea: vec![0],
-        positive_smallint: 1,
-        positive_integer: 1,
-        positive_bigint: 1,
-        non_negative_smallint: 0,
-        non_negative_integer: 0,
-        non_negative_bigint: 0,
-        tautology: true,
-        uuidv7: "0190a1b2-c3d4-7e5f-8a6b-7c8d9e0f1a2b".to_owned(),
-        secret: "a".to_owned(),
-        note: Some("a".to_owned()),
-    };
-    let created = samples.create_sample(request).await.unwrap().into_inner().sample.unwrap();
+    let quote = crate::booted::melt_quote(booted.rest_address, 100, 0x11).await;
+    let path = format!("/v1/melt/quote/bolt11/{quote}");
     for _ in 0..READS {
-        let request = crate::proto::GetSampleRequest { public_id: created.public_id.clone() };
-        samples.get_sample(request).await.unwrap();
+        let read = crate::booted::rest(booted.rest_address, "GET", &path, &[], "").await;
+        assert!(read.starts_with("HTTP/1.1 200 OK\r\n"), "{read}");
     }
     let ended = booted.terminate().await;
     ended.well();
 
-    let insert = statement("INSERT", &line_of_call("let stored: Sample = insert.returning"), None);
-    let select = line_of_call("let found: Option<Sample> = find.load_at_most_one");
-    let select = statement("SELECT", &select, None);
+    let (found, inserted) = (melt_quote_found_by_payment_hash(), melt_quote_inserted(None));
+    let select = melt_quote_found_by_digest();
     let spans = collector.spans();
     let written = statements_of(&spans, "write transaction");
-    assert_eq!(written, [vec![secret_gate(), insert.clone(), sent(), woken()]]);
+    assert_eq!(written, [vec![found.clone(), inserted.clone()]]);
     let reads = statements_of(&spans, "read transaction");
     assert_eq!(reads, vec![vec![select.clone()]; usize::try_from(READS).unwrap()]);
     let outside_background = without_background(&spans);
@@ -732,15 +737,14 @@ async fn each_statement_is_an_event_on_its_attempt_and_a_series_by_its_call_site
     }
 
     let series = operation_series(&collector.metrics());
-    let mut expected =
-        [(sent(), 1), (woken(), 1), (insert, 1), (select, READS), (secret_gate(), 1)];
+    let mut expected = [(found, 1), (inserted, 1), (select, READS)];
     expected.sort();
     assert_eq!(series, expected);
 
-    assert_eq!(lines_with(&ended.stdout, &[SAMPLES_QUERIES]), [""; 0]);
+    assert_eq!(lines_with(&ended.stdout, &[MELT_QUOTES_QUERIES]), [""; 0]);
     for export in collector.exports().iter().filter(|export| export.path == "/v1/logs") {
         let bytes = String::from_utf8_lossy(&export.bytes);
-        assert!(!bytes.contains(SAMPLES_QUERIES), "{bytes}");
+        assert!(!bytes.contains(MELT_QUOTES_QUERIES), "{bytes}");
     }
     assert!(collector.logs().iter().all(|(_, record)| {
         !["INSERT", "SELECT"].contains(&crate::collector::body(record).as_str())
@@ -748,7 +752,7 @@ async fn each_statement_is_an_event_on_its_attempt_and_a_series_by_its_call_site
 }
 
 #[tokio::test]
-async fn a_sample_s_message_is_handled_after_its_write_in_a_trace_of_its_own() {
+async fn a_quote_s_invoice_request_is_tried_after_its_write_in_a_trace_of_its_own() {
     let collector = crate::collector::Collector::start().await;
     let test_database = database::testing::test_database().await;
     let (client, connection) =
@@ -756,42 +760,49 @@ async fn a_sample_s_message_is_handled_after_its_write_in_a_trace_of_its_own() {
     tokio::spawn(connection);
     let endpoint = collector.endpoint();
     let environment = [("OTEL_EXPORTER_OTLP_ENDPOINT", endpoint.as_str())];
-    let booted =
-        crate::booted::Booted::start("a_sample_s_message", test_database.url(), &environment).await;
-
-    let created = crate::booted::rest(
-        booted.rest_address,
-        "POST",
-        "/samples",
-        &[],
-        &crate::booted::sample_json("a"),
+    let booted = crate::booted::Booted::start(
+        "a_quote_s_invoice_request",
+        test_database.url(),
+        &environment,
     )
     .await;
-    assert!(created.starts_with("HTTP/1.1 201 Created\r\n"), "{created}");
-    let location = created.lines().find_map(|line| line.strip_prefix("location: ")).unwrap();
-    let public_id = location.strip_prefix("/samples/").unwrap().to_owned();
-    tokio::time::timeout(crate::WAIT_MAX, async {
-        let count = "SELECT count(*) FROM outbox";
-        while client.query_one(count, &[]).await.unwrap().get::<_, i64>(0) > 0 {
+
+    let rest_address = booted.rest_address;
+    let quoted = tokio::spawn(async move {
+        let quote = r#"{"amount":8,"unit":"sat"}"#;
+        crate::booted::rest(rest_address, "POST", "/v1/mint/quote/bolt11", &[], quote).await
+    });
+    let tried = tokio::time::timeout(crate::WAIT_MAX, async {
+        let tried = "SELECT payload->>'quote_digest' FROM outbox
+                     WHERE address = 'mint-invoice-requested' AND last_error IS NOT NULL";
+        loop {
+            if let Some(row) = client.query_opt(tried, &[]).await.unwrap() {
+                return row.get::<_, String>(0);
+            }
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
-    })
-    .await
-    .unwrap();
+    });
+    let digest = tried.await.unwrap();
+    crate::booted::record_invoice(test_database.url(), &digest, 1).await;
+    let quoted = quoted.await.unwrap();
+    assert!(quoted.starts_with("HTTP/1.1 200 OK\r\n"), "{quoted}");
     let ended = booted.terminate().await;
     ended.well();
 
-    let said = lines_with(&ended.stdout, &["a sample was created", &public_id]);
+    let said = lines_with(&ended.stdout, &["an outbox message failed, and goes back"]);
     assert_eq!(said.len(), 1, "{}", ended.stdout);
+    assert!(said[0].contains("mint-invoice-requested"), "{}", said[0]);
     let spans = collector.spans();
+    let request = span_named(&spans, "POST /v1/mint/quote/bolt11");
     let message = spans.iter().find(|(_, span)| span.name == "outbox message");
     let (_, message) = message.unwrap();
     let address = attribute(&message.attributes, "message.address");
-    assert_eq!(address.as_deref(), Some("sample-created"));
+    assert_eq!(address.as_deref(), Some("mint-invoice-requested"));
     assert_eq!(attribute(&message.attributes, "message.kind").as_deref(), Some("outside"));
     assert!(background_traces(&spans).contains(&message.trace_id));
+    assert_ne!(message.trace_id, request.trace_id);
     let logged = collector.logs().into_iter().find(|(_, record)| {
-        crate::collector::body(record) == "a sample was created"
+        crate::collector::body(record) == "an outbox message failed, and goes back"
             && record.trace_id == message.trace_id
     });
     assert!(logged.is_some());
@@ -807,7 +818,7 @@ async fn a_last_try_whose_claim_lapsed_is_buried_and_said_at_error() {
         .batch_execute(
             "INSERT INTO outbox (address, payload, created_at, attempts, available_at, claim,
                tries_max, pause_first_ms, pause_max_ms, revivals, kind, concurrency)
-             VALUES ('sample-created', '{}', now() - INTERVAL '1 second', 12,
+             VALUES ('melt-pay-requested', '{}', now() - INTERVAL '1 second', 12,
                now() - INTERVAL '1 second', uuidv7(), 12, 1000, 600000, 0, 'lasting',
                'concurrent')",
         )
@@ -837,16 +848,14 @@ async fn a_try_whose_claim_lapsed_is_released_and_said_at_warn() {
     let (client, connection) =
         tokio_postgres::connect(test_database.url(), tokio_postgres::NoTls).await.unwrap();
     tokio::spawn(connection);
-    client
-        .batch_execute(
-            "INSERT INTO outbox (address, payload, created_at, attempts, available_at, claim,
-               tries_max, pause_first_ms, pause_max_ms, revivals, kind, concurrency)
-             VALUES ('sample-created', '{\"public_id\": \"0190a1b2-c3d4-7e5f-8a6b-7c8d9e0f1a2b\"}',
-               now() - INTERVAL '1 second', 1, now() - INTERVAL '1 second', uuidv7(), 12, 1000,
-               600000, 0, 'lasting', 'concurrent')",
-        )
-        .await
-        .unwrap();
+    let payload = format!(r#"{{"quote_digest_hex": "{}", "state_version": 0}}"#, "ab".repeat(32));
+    let sent = format!(
+        "INSERT INTO outbox (address, payload, created_at, attempts, available_at, claim,
+           tries_max, pause_first_ms, pause_max_ms, revivals, kind, concurrency)
+         VALUES ('melt-pay-requested', '{payload}', now() - INTERVAL '1 second', 1,
+           now() - INTERVAL '1 second', uuidv7(), 12, 1000, 600000, 0, 'lasting', 'concurrent')"
+    );
+    client.batch_execute(&sent).await.unwrap();
     let booted =
         crate::booted::Booted::start("a_try_whose_claim_lapsed", test_database.url(), &[]).await;
     tokio::time::timeout(crate::WAIT_MAX, async {
@@ -876,7 +885,7 @@ async fn a_message_past_its_expiry_is_left_expired_and_said_at_warn() {
     let sent =
         "INSERT INTO outbox (address, payload, created_at, attempts, available_at, expires_at,
            tries_max, pause_first_ms, pause_max_ms, revivals, kind, concurrency)
-                VALUES ('sample-created', '{}', now() - INTERVAL '1 minute', 0,
+                VALUES ('mint-invoice-requested', '{}', now() - INTERVAL '1 minute', 0,
                   now() - INTERVAL '1 minute', now() - INTERVAL '1 second', 12, 1000, 600000, 0,
                   'expiring', 'concurrent')
                 RETURNING id";
@@ -897,7 +906,7 @@ async fn a_message_past_its_expiry_is_left_expired_and_said_at_warn() {
     let id = format!("message.id={id}");
     let said = lines_with(&ended.stdout, &[" WARN ", "an outbox message expired", &id]);
     assert_eq!(said.len(), 1, "{}", ended.stdout);
-    assert!(said[0].contains("sample-created"), "{}", said[0]);
+    assert!(said[0].contains("mint-invoice-requested"), "{}", said[0]);
 }
 
 #[tokio::test]
@@ -908,7 +917,7 @@ async fn a_statement_that_a_unique_key_refuses_says_so_on_its_event_and_its_poin
         tokio_postgres::connect(test_database.url(), tokio_postgres::NoTls).await.unwrap();
     tokio::spawn(connection);
     client
-        .batch_execute("CREATE UNIQUE INDEX samples_bytea ON samples (non_empty_bytea)")
+        .batch_execute("CREATE UNIQUE INDEX melt_quotes_amount ON melt_quotes (amount)")
         .await
         .unwrap();
     let endpoint = collector.endpoint();
@@ -921,52 +930,34 @@ async fn a_statement_that_a_unique_key_refuses_says_so_on_its_event_and_its_poin
     )
     .await;
 
-    let created = crate::booted::rest(
-        booted.rest_address,
-        "POST",
-        "/samples",
-        &[],
-        &crate::booted::sample_json("a"),
-    )
-    .await;
-    assert!(created.starts_with("HTTP/1.1 201 Created\r\n"), "{created}");
-    let taken = crate::booted::rest(
-        booted.rest_address,
-        "POST",
-        "/samples",
-        &[],
-        &crate::booted::sample_json("b"),
-    )
-    .await;
+    crate::booted::melt_quote(booted.rest_address, 100, 0x11).await;
+    let json = crate::booted::melt_quote_json(100, 0x22);
+    let taken =
+        crate::booted::rest(booted.rest_address, "POST", "/v1/melt/quote/bolt11", &[], &json).await;
     assert!(taken.starts_with("HTTP/1.1 500 Internal Server Error\r\n"), "{taken}");
     booted.terminate().await.well();
 
-    let create = line_of_call("let stored: Sample = insert.returning");
-    let inserted = statement("INSERT", &create, None);
-    let refused = statement("INSERT", &create, Some("unique_violation"));
+    let found = melt_quote_found_by_payment_hash();
+    let inserted = melt_quote_inserted(None);
+    let refused = melt_quote_inserted(Some("unique_violation"));
     let mut writes = statements_of(&collector.spans(), "write transaction");
     writes.sort();
     assert_eq!(
         writes,
-        [
-            vec![secret_gate(), inserted.clone(), sent(), woken()],
-            vec![secret_gate(), refused.clone()]
-        ]
+        [vec![found.clone(), inserted.clone()], vec![found.clone(), refused.clone()]]
     );
     let series = operation_series(&collector.metrics());
-    let mut expected = [(sent(), 1), (woken(), 1), (inserted, 1), (refused, 1), (secret_gate(), 2)];
+    let mut expected = [(found, 2), (inserted, 1), (refused, 1)];
     expected.sort();
     assert_eq!(series, expected);
 }
 
-const TEXT: &str = "the-text-of-a-sample";
+const PROOF_SECRET: &str = "the-secret-of-a-proof";
 const PASSWORD: &str = "the-password-of-the-database-url";
 const HEADER: &str = "the-value-of-the-exporters-header";
 
-const SECRETS: [&str; 12] = [
-    TEXT,
-    crate::booted::SAMPLE_SECRET,
-    crate::booted::SAMPLE_NOTE,
+const SECRETS: [&str; 10] = [
+    PROOF_SECRET,
     PASSWORD,
     HEADER,
     crate::SENSITIVE.1,
@@ -994,22 +985,31 @@ async fn no_secret_is_exported_or_written() {
     let reached = format!("{url}{separator}password={PASSWORD}");
     let mut booted =
         crate::booted::Booted::start("no_secret_reached", &reached, &environment).await;
-    let created = crate::booted::rest(
-        booted.rest_address,
-        "POST",
-        "/samples",
-        &[],
-        &crate::booted::sample_json(TEXT),
-    )
-    .await;
-    assert!(created.starts_with("HTTP/1.1 201 Created\r\n"), "{created}");
-    let location = created.lines().find_map(|line| line.strip_prefix("location: ")).unwrap();
-    let read = crate::booted::rest(booted.rest_address, "GET", location, &[], "").await;
-    assert!(read.starts_with("HTTP/1.1 200 OK\r\n") && read.contains(TEXT), "{read}");
-    assert!(
-        read.contains(crate::booted::SAMPLE_SECRET) && read.contains(crate::booted::SAMPLE_NOTE),
-        "{read}"
-    );
+    let address = booted.rest_address;
+    let keyset_id = crate::booted::active_keyset(address).await;
+    let keys = crate::booted::rest(address, "GET", &format!("/v1/keys/{keyset_id}"), &[], "").await;
+    let keys = crate::booted::body(&keys);
+    let public_key = cashu::Point::from_hex(keys["keysets"][0]["keys"]["8"].as_str().unwrap());
+    let quote = crate::booted::paid_quote(test_database.url(), 8).await;
+    let json = crate::booted::mint_json(&quote, &keyset_id, 8, PROOF_SECRET);
+    let minted = crate::booted::rest(address, "POST", "/v1/mint/bolt11", &[], &json).await;
+    assert!(minted.starts_with("HTTP/1.1 200 OK\r\n"), "{minted}");
+    let signed = crate::booted::body(&minted)["signatures"][0]["C_"].as_str().unwrap().to_owned();
+    let (blinding, _) = crate::booted::blinded(PROOF_SECRET);
+    let signed = cashu::Point::from_hex(&signed).unwrap();
+    let proof = cashu::unblind(&signed, &blinding, &public_key.unwrap()).unwrap();
+    let swap = |label: &str| {
+        let (_, output) = crate::booted::blinded(label);
+        let input = serde_json::json!({
+            "amount": 8, "id": keyset_id, "secret": PROOF_SECRET, "C": proof.to_hex(),
+        });
+        let output = serde_json::json!({ "amount": 8, "id": keyset_id, "B_": output.to_hex() });
+        serde_json::json!({ "inputs": [input], "outputs": [output] }).to_string()
+    };
+    let swapped = crate::booted::rest(address, "POST", "/v1/swap", &[], &swap("swapped")).await;
+    assert!(swapped.starts_with("HTTP/1.1 200 OK\r\n"), "{swapped}");
+    let spent = crate::booted::rest(address, "POST", "/v1/swap", &[], &swap("spent")).await;
+    assert!(spent.starts_with("HTTP/1.1 400 Bad Request\r\n"), "{spent}");
     health_check(booted.channel().await, None).await;
     let reached = booted.terminate().await;
 
@@ -1027,9 +1027,9 @@ async fn no_secret_is_exported_or_written() {
     let failed = [" ERROR ", "the migrations' lock: connecting: error connecting to server"];
     assert_eq!(lines_with(&unreached.stdout, &failed).len(), 1);
 
-    let create = line_of_call("let stored: Sample = insert.returning");
-    let written = statements_of(&collector.spans(), "write transaction");
-    assert_eq!(written, [vec![secret_gate(), statement("INSERT", &create, None), sent(), woken()]]);
+    let spans = collector.spans();
+    let swaps = spans.iter().filter(|(_, span)| span.name == "POST /v1/swap");
+    assert_eq!(swaps.count(), 2, "{:?}", names(&spans));
     let exports = collector.exports();
     assert!(exports.iter().any(|export| export.path == "/v1/logs"));
     for export in exports {
@@ -1098,12 +1098,7 @@ async fn an_idle_server_exports_no_spans_or_logs() {
     let environment = [("OTEL_EXPORTER_OTLP_ENDPOINT", endpoint.as_str()), ("RUST_LOG", "trace")];
     let test_database = database::testing::test_database().await;
     let switcher = database::testing::Switcher::new(test_database.url()).await.unwrap();
-    let keys = [
-        "expire-passkey-challenges",
-        "expire-totp-enrolments",
-        "prune-cron-runs",
-        "purge-archived-samples",
-    ];
+    let keys = ["expire-passkey-challenges", "expire-totp-enrolments", "prune-cron-runs"];
     switcher.on(&keys).await.unwrap();
     let booted =
         crate::booted::Booted::start("an_idle_server", test_database.url(), &environment).await;
@@ -1111,7 +1106,7 @@ async fn an_idle_server_exports_no_spans_or_logs() {
     booted.terminate().await.well();
 
     let spans = collector.spans();
-    assert_eq!(names(&without_background(&spans)), ["read transaction", "read transaction"]);
+    assert_eq!(names(&without_background(&spans)), ["read transaction"]);
     assert_eq!(traces_of(&spans, KEY_CHECK).len(), 1);
     assert_eq!(traces_of(&spans, KEYSET_BOOT).len(), 1);
     let passes = spans.iter().filter(|(_, span)| span.name == OUTBOX_CLAIM);
@@ -1342,15 +1337,7 @@ async fn each_served_pool_exports_its_own_metrics() {
     )
     .await;
 
-    let created = crate::booted::rest(
-        booted.rest_address,
-        "POST",
-        "/samples",
-        &[],
-        &crate::booted::sample_json("a"),
-    )
-    .await;
-    assert!(created.starts_with("HTTP/1.1 201 Created\r\n"), "{created}");
+    crate::booted::melt_quote(booted.rest_address, 100, 0x11).await;
     let mut admin = AdminClient::connect(format!("http://{}", booted.admin_address)).await.unwrap();
     let refused =
         sign_in(&mut admin, "missing@example.com", "wrong-password-1").await.err().unwrap();

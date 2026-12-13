@@ -2,7 +2,7 @@ id: no-option-or-bool-outcomes
 language: rust
 severity: error
 message: >-
-  A feature answers an outcome enum, as `Result<FindOutcome, Error>` with `Found(Sample)` and
+  A feature answers an outcome enum, as `Result<FindOutcome, Error>` with `Found(Quote)` and
   `NotFound`, and not an `Option` or a `bool` that the transport has to read a meaning into.
 note: |
   An `Err` is a hard failure: the database, the cipher, a corrupt row. What the caller asked

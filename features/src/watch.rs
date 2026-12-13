@@ -821,20 +821,20 @@ mod tests {
 
     #[test]
     fn a_topic_is_lowercase_words_joined_by_a_dash() {
-        for topic in ["sample", "a", "sample-2", "a-b-c", &"a".repeat(64)] {
+        for topic in ["quote", "a", "quote-2", "a-b-c", &"a".repeat(64)] {
             assert!(crate::watch::is_topic(topic), "{topic:?}");
         }
-        for topic in ["", "Sample", "-a", "a-", "a--b", "a b", "a_b", &"a".repeat(65)] {
+        for topic in ["", "Quote", "-a", "a-", "a--b", "a b", "a_b", &"a".repeat(65)] {
             assert!(!crate::watch::is_topic(topic), "{topic:?}");
         }
         assert_eq!(crate::watch::TOPIC_SIZE_MAX, 64);
-        assert_eq!(crate::watch::Topic::new("sample").get(), "sample");
+        assert_eq!(crate::watch::Topic::new("quote").get(), "quote");
     }
 
     #[test]
     #[should_panic = "a watch's topic is lowercase words joined by '-'"]
     fn a_topic_that_breaks_the_rule_is_refused() {
-        let topic = crate::watch::Topic::new("Samples");
+        let topic = crate::watch::Topic::new("Quotes");
         unreachable!("{topic:?} was taken");
     }
 

@@ -126,7 +126,6 @@ async fn serves_on_each_socket_until_sigterm() {
         services,
         [
             "cashu_mint.v1.CashuMintService",
-            "cashu_mint.v1.SamplesService",
             "grpc.health.v1.Health",
             "grpc.reflection.v1.ServerReflection",
         ],

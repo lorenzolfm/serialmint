@@ -1,3 +1,4 @@
+use bitcoin::hashes::Hash as _;
 use tokio::io::AsyncBufReadExt as _;
 use tokio::io::AsyncReadExt as _;
 use tokio::io::AsyncWriteExt as _;
@@ -8,9 +9,8 @@ pub const FINISHED_BY: std::time::Duration = std::time::Duration::from_secs(20);
 
 pub const VERSION: &str = "1.2.3-test";
 
-pub const SAMPLE_SECRET: &str = "the-secret-of-a-sample";
-
-pub const SAMPLE_NOTE: &str = "the-note-of-a-sample";
+const CONNECTION_WAIT_MAX: database::WaitTimeout =
+    database::WaitTimeout::new(std::time::Duration::from_secs(10)).unwrap();
 
 pub struct Booted {
     child: tokio::process::Child,
@@ -240,14 +240,117 @@ pub async fn rest(
     response
 }
 
-pub fn sample_json(text: &str) -> String {
-    let values = [
-        r#""non_empty_bytea":"AA==""#,
-        r#""positive_smallint":1,"positive_integer":1,"positive_bigint":"1""#,
-        r#""non_negative_smallint":0,"non_negative_integer":0,"non_negative_bigint":"0""#,
-        r#""tautology":true,"uuidv7":"0190a1b2-c3d4-7e5f-8a6b-7c8d9e0f1a2b""#,
-        &format!(r#""secret":"{SAMPLE_SECRET} of {text}""#),
-        &format!(r#""note":"{SAMPLE_NOTE}""#),
-    ];
-    format!(r#"{{"non_empty_text":"{text}",{}}}"#, values.join(","))
+pub fn body(response: &str) -> serde_json::Value {
+    let (_, body) = response.split_once("\r\n\r\n").unwrap();
+    serde_json::from_str(body).unwrap_or_else(|error| panic!("{error}: {response}"))
+}
+
+pub async fn active_keyset(address: std::net::SocketAddr) -> String {
+    let listed = rest(address, "GET", "/v1/keysets", &[], "").await;
+    assert!(listed.starts_with("HTTP/1.1 200 OK\r\n"), "{listed}");
+    let listed = body(&listed);
+    let keysets = listed["keysets"].as_array().unwrap();
+    let active = keysets.iter().find(|keyset| keyset["active"] == true).unwrap();
+    active["id"].as_str().unwrap().to_owned()
+}
+
+pub fn invoice(amount_satoshis: u64, hash: u8) -> String {
+    let secp = bitcoin::secp256k1::Secp256k1::new();
+    let secret_key = bitcoin::secp256k1::SecretKey::from_slice(&[0x44; 32]).unwrap();
+    let payment_hash = bitcoin::hashes::sha256::Hash::from_slice(&[hash; 32]).unwrap();
+    lightning_invoice::InvoiceBuilder::new(lightning_invoice::Currency::Regtest)
+        .description("a process test".to_owned())
+        .amount_milli_satoshis(amount_satoshis * 1000)
+        .payment_hash(payment_hash)
+        .payment_secret(lightning_invoice::PaymentSecret([0x66; 32]))
+        .duration_since_epoch(std::time::Duration::from_secs(2_000_000_000))
+        .expiry_time(std::time::Duration::from_secs(3600))
+        .min_final_cltv_expiry_delta(144)
+        .build_signed(|hash| secp.sign_ecdsa_recoverable(hash, &secret_key))
+        .unwrap()
+        .to_string()
+}
+
+pub fn melt_quote_json(amount_satoshis: u64, hash: u8) -> String {
+    let request = invoice(amount_satoshis, hash);
+    format!(r#"{{"request":"{request}","unit":"sat"}}"#)
+}
+
+pub async fn melt_quote(address: std::net::SocketAddr, amount_satoshis: u64, hash: u8) -> String {
+    let json = melt_quote_json(amount_satoshis, hash);
+    let quoted = rest(address, "POST", "/v1/melt/quote/bolt11", &[], &json).await;
+    assert!(quoted.starts_with("HTTP/1.1 200 OK\r\n"), "{quoted}");
+    body(&quoted)["quote"].as_str().unwrap().to_owned()
+}
+
+pub fn blinded(label: &str) -> (cashu::Scalar, cashu::Point) {
+    let mut bytes = [0_u8; 32];
+    for (slot, byte) in bytes.iter_mut().zip(label.as_bytes().iter().cycle()) {
+        *slot = byte.wrapping_add(31);
+    }
+    bytes[0] |= 1;
+    let blinding = cashu::Scalar::from_bytes(&bytes).unwrap();
+    let blinded = cashu::blind(label.as_bytes(), &blinding).unwrap();
+    (blinding, blinded)
+}
+
+pub fn mint_json(quote: &str, keyset_id: &str, amount: u64, label: &str) -> String {
+    let (_, blinded) = blinded(label);
+    let output = serde_json::json!({ "amount": amount, "id": keyset_id, "B_": blinded.to_hex() });
+    serde_json::json!({ "quote": quote, "outputs": [output] }).to_string()
+}
+
+pub fn pool(database_url: &str) -> (database::Pool, database_runtime::Closer) {
+    let url: database_runtime::Url = database_url.parse().unwrap();
+    let options =
+        database_runtime::PoolOptions::new("test", std::num::NonZeroU16::MIN, CONNECTION_WAIT_MAX);
+    let (database, close) = database_runtime::Database::build(&url, options);
+    (database.pool(), close)
+}
+
+pub async fn record_invoice(database_url: &str, quote_digest: &str, index: u8) {
+    let (pool, _close) = pool(database_url);
+    let digest = database::queries::mint_quotes::QuoteDigest::from_hex(quote_digest).unwrap();
+    let request = format!("lnbcrt8n1p0fake{}", char::from(b"qpzry9x8"[usize::from(index)]));
+    let request = database::queries::mint_quotes::Bolt11Invoice::new(request).unwrap();
+    let payment_hash = database::queries::mint_quotes::PaymentHash::new([index; 32]);
+    let recorded = database::within(
+        database::Budget::of(1),
+        features::mint::record_invoice(&pool, digest, request, payment_hash),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(recorded, features::mint::RecordInvoiceOutcome::Recorded(_)), "{recorded:?}");
+}
+
+pub async fn paid_quote(database_url: &str, amount_satoshis: u64) -> String {
+    let (pool, _close) = pool(database_url);
+    let quoted = database::within(
+        database::Budget::of(1),
+        features::mint::quote(
+            &pool,
+            database::queries::keysets::MintUnit::Sat,
+            amount_satoshis,
+            None,
+            None,
+        ),
+    )
+    .await
+    .unwrap();
+    let features::mint::QuoteOutcome::Quoted { quote_id, quote } = quoted else {
+        panic!("{quoted:?}");
+    };
+    let digest = quote.quote_digest().to_hex();
+    record_invoice(database_url, &digest, 1).await;
+    let settled = features::mint::SettledInvoice {
+        payment_hash: database::queries::mint_quotes::PaymentHash::new([1; 32]),
+        amount_paid_satoshis: amount_satoshis,
+        settle_index: database::types::PositiveBigint::try_from(1).unwrap(),
+    };
+    let paid =
+        database::within(database::Budget::of(1), features::mint::paid(&pool, vec![settled]))
+            .await
+            .unwrap();
+    assert_eq!(paid.credited, 1, "{paid:?}");
+    quote_id.to_hyphenated_string()
 }

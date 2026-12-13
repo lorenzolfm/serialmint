@@ -1402,10 +1402,9 @@ fn oneofs_of_each_method(descriptors: &[u8]) -> (Oneofs, Oneofs) {
 }
 
 #[test]
-fn the_oneofs_of_a_response_are_a_permission_s_a_cron_s_and_a_sample_s_archival() {
+fn the_oneofs_of_a_response_are_a_permission_s_a_cron_s_and_a_keyset_s_unit() {
     let (_, answered) = oneofs_of_each_method(handlers::proto::admin::FILE_DESCRIPTOR_SET);
     let (_, public) = oneofs_of_each_method(handlers::proto::FILE_DESCRIPTOR_SET);
-    let sample = |method: &str| format!("/cashu_mint.v1.SamplesService/{method}");
 
     assert_eq!(
         answered,
@@ -1416,16 +1415,7 @@ fn the_oneofs_of_a_response_are_a_permission_s_a_cron_s_and_a_sample_s_archival(
             (path("RotateKeyset"), "unit".to_owned()),
         ]
     );
-    assert_eq!(
-        public,
-        [
-            (sample("CreateSample"), "sample.archival".to_owned()),
-            (sample("GetSample"), "sample.archival".to_owned()),
-            (sample("ListSamples"), "samples.archival".to_owned()),
-            (sample("ArchiveSample"), "sample.archival".to_owned()),
-            (sample("WatchSample"), "archival".to_owned()),
-        ]
-    );
+    assert_eq!(public, []);
 }
 
 #[tokio::test]

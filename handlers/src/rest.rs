@@ -5,7 +5,6 @@ mod cashu;
 mod keysets;
 mod melt;
 mod mint;
-mod samples;
 mod swap;
 mod ws;
 
@@ -136,7 +135,6 @@ fn app_routes(draining: stop::Draining) -> budgeted::BudgetedRouter<crate::state
             .route("/readyz", axum::routing::get(readyz)),
     );
     probes
-        .merge(samples::routes())
         .merge(keysets::routes())
         .merge(swap::routes())
         .merge(mint::routes())
@@ -288,12 +286,6 @@ impl axum::response::IntoResponse for Refusal {
     }
 }
 
-impl From<crate::parse::FieldError> for Refusal {
-    fn from(error: crate::parse::FieldError) -> Self {
-        Self::new(axum::http::StatusCode::UNPROCESSABLE_ENTITY, error.to_string())
-    }
-}
-
 impl From<axum::extract::rejection::JsonRejection> for Refusal {
     fn from(rejection: axum::extract::rejection::JsonRejection) -> Self {
         Self::new(rejection.status(), rejection.body_text())
@@ -342,7 +334,7 @@ mod tests {
     const WAIT_MAX: std::time::Duration = std::time::Duration::from_secs(10);
 
     fn refused(kind: diesel::result::DatabaseErrorKind) -> diesel::result::Error {
-        diesel::result::Error::DatabaseError(kind, Box::new("refused on table samples".to_owned()))
+        diesel::result::Error::DatabaseError(kind, Box::new("refused on table proofs".to_owned()))
     }
 
     #[tokio::test]
@@ -425,7 +417,6 @@ mod tests {
         );
         let mint_keys =
             std::sync::Arc::new(features::keysets::MintKeys::new(cashu::testing::seed()).unwrap());
-        let sample_watch = features::watch::Hub::stopped();
         let mint_quote_watch = features::watch::Hub::stopped();
         let melt_quote_watch = features::watch::Hub::stopped();
         let proof_state_watch = features::watch::Hub::stopped();
@@ -435,7 +426,6 @@ mod tests {
             indexes,
             mint_keys,
             mint_version: env!("CARGO_PKG_VERSION"),
-            sample_watch,
             mint_quote_watch,
             melt_quote_watch,
             proof_state_watch,

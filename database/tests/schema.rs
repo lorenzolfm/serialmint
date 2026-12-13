@@ -1,15 +1,6 @@
 const LAST: i16 = database::queries::outbox::Policy::DEFAULT.tries_max().cast_signed();
 
 const FIXTURES: &str = "
-    INSERT INTO samples (
-      public_id, created_at, non_empty_text, non_empty_bytea, positive_smallint, positive_integer,
-      positive_bigint, non_negative_smallint, non_negative_integer, non_negative_bigint, tautology,
-      uuidv7, secret, secret_blind_index
-    ) VALUES (
-      '01a1bb07-9a00-7e5f-8a6b-000000000001', '2026-11-08 12:00:00+00', 'a', '\\x00', 1, 1, 1, 0,
-      0, 0, TRUE, '0190a1b2-c3d4-7e5f-8a6b-7c8d9e0f1a2b', decode(rpad('0001', 62, '0'), 'hex'),
-      decode(repeat('01', 32), 'hex')
-    );
     INSERT INTO cron_runs (key, interval_ms, slot, started_at, deadline) VALUES (
       'a-cron', 60000, '2026-11-08 12:00:00+00', '2026-11-08 12:00:01+00', '2026-11-08 12:01:01+00'
     );
@@ -56,160 +47,6 @@ const ATTEMPT: &str = "INSERT INTO admin_user_auth_attempts \
                        (admin_user_id, kind, method, outcome, client_address, at)";
 
 const REFUSALS: &[(&str, &str, tokio_postgres::error::SqlState)] = &[
-    (
-        "a sample with empty text",
-        "UPDATE samples SET non_empty_text = ''",
-        tokio_postgres::error::SqlState::CHECK_VIOLATION,
-    ),
-    (
-        "a sample with no bytes",
-        "UPDATE samples SET non_empty_bytea = ''",
-        tokio_postgres::error::SqlState::CHECK_VIOLATION,
-    ),
-    (
-        "a sample with no secret",
-        "UPDATE samples SET secret = ''",
-        tokio_postgres::error::SqlState::CHECK_VIOLATION,
-    ),
-    (
-        "a sample's secret no longer than an id, a nonce and a tag",
-        "UPDATE samples SET secret = decode(rpad('0001', 60, '0'), 'hex')",
-        tokio_postgres::error::SqlState::CHECK_VIOLATION,
-    ),
-    (
-        "a sample's secret in the clear",
-        "UPDATE samples SET secret = convert_to('123.456.789-09, of someone in São Paulo', 'UTF8')",
-        tokio_postgres::error::SqlState::CHECK_VIOLATION,
-    ),
-    (
-        "a sample's secret of a class other than Sensitive",
-        "UPDATE samples SET secret = decode(rpad('0002', 62, '0'), 'hex')",
-        tokio_postgres::error::SqlState::CHECK_VIOLATION,
-    ),
-    (
-        "a sample's note of no bytes",
-        "UPDATE samples SET note = ''",
-        tokio_postgres::error::SqlState::CHECK_VIOLATION,
-    ),
-    (
-        "a sample's note in the clear",
-        "UPDATE samples SET note = convert_to('a note in the clear, on someone in Recife', 'UTF8')",
-        tokio_postgres::error::SqlState::CHECK_VIOLATION,
-    ),
-    (
-        "a sample's note of a class other than Regular",
-        "UPDATE samples SET note = decode(rpad('0001', 62, '0'), 'hex')",
-        tokio_postgres::error::SqlState::CHECK_VIOLATION,
-    ),
-    (
-        "a sample's secret_blind_index of 31 bytes",
-        "UPDATE samples SET secret_blind_index = decode(repeat('01', 31), 'hex')",
-        tokio_postgres::error::SqlState::CHECK_VIOLATION,
-    ),
-    (
-        "a sample's secret_blind_index of 33 bytes",
-        "UPDATE samples SET secret_blind_index = decode(repeat('01', 33), 'hex')",
-        tokio_postgres::error::SqlState::CHECK_VIOLATION,
-    ),
-    (
-        "a sample's positive_smallint at zero",
-        "UPDATE samples SET positive_smallint = 0",
-        tokio_postgres::error::SqlState::CHECK_VIOLATION,
-    ),
-    (
-        "a sample's positive_integer at zero",
-        "UPDATE samples SET positive_integer = 0",
-        tokio_postgres::error::SqlState::CHECK_VIOLATION,
-    ),
-    (
-        "a sample's positive_bigint at zero",
-        "UPDATE samples SET positive_bigint = 0",
-        tokio_postgres::error::SqlState::CHECK_VIOLATION,
-    ),
-    (
-        "a sample's non_negative_smallint below zero",
-        "UPDATE samples SET non_negative_smallint = -1",
-        tokio_postgres::error::SqlState::CHECK_VIOLATION,
-    ),
-    (
-        "a sample's non_negative_integer below zero",
-        "UPDATE samples SET non_negative_integer = -1",
-        tokio_postgres::error::SqlState::CHECK_VIOLATION,
-    ),
-    (
-        "a sample's non_negative_bigint below zero",
-        "UPDATE samples SET non_negative_bigint = -1",
-        tokio_postgres::error::SqlState::CHECK_VIOLATION,
-    ),
-    (
-        "a sample's tautology false",
-        "UPDATE samples SET tautology = FALSE",
-        tokio_postgres::error::SqlState::CHECK_VIOLATION,
-    ),
-    (
-        "a sample's uuidv7 of version 4",
-        "UPDATE samples SET uuidv7 = '0190a1b2-c3d4-4e5f-8a6b-7c8d9e0f1a2b'",
-        tokio_postgres::error::SqlState::CHECK_VIOLATION,
-    ),
-    (
-        "a sample's uuidv7 of version 7 and Microsoft's variant",
-        "UPDATE samples SET uuidv7 = '0190a1b2-c3d4-7e5f-ca6b-7c8d9e0f1a2b'",
-        tokio_postgres::error::SqlState::CHECK_VIOLATION,
-    ),
-    (
-        "a sample whose id is written by hand",
-        "INSERT INTO samples (
-           id, public_id, created_at, non_empty_text, non_empty_bytea, positive_smallint,
-           positive_integer, positive_bigint, non_negative_smallint, non_negative_integer,
-           non_negative_bigint, tautology, uuidv7, secret, secret_blind_index
-         ) VALUES (
-           2, '01a1bb07-9a00-7e5f-8a6b-000000000002', '2026-11-08 12:00:00+00', 'a', '\\x00', 1, 1,
-           1, 0, 0, 0, TRUE, '0190a1b2-c3d4-7e5f-8a6b-7c8d9e0f1a2b',
-           decode(rpad('0001', 62, '0'), 'hex'), decode(repeat('02', 32), 'hex')
-         )",
-        tokio_postgres::error::SqlState::GENERATED_ALWAYS,
-    ),
-    (
-        "a sample's public_id of version 4",
-        "UPDATE samples SET public_id = '0190a1b2-c3d4-4e5f-8a6b-000000000001'",
-        tokio_postgres::error::SqlState::CHECK_VIOLATION,
-    ),
-    (
-        "a second sample with the first's public_id",
-        "INSERT INTO samples (
-           public_id, created_at, non_empty_text, non_empty_bytea, positive_smallint,
-           positive_integer, positive_bigint, non_negative_smallint, non_negative_integer,
-           non_negative_bigint, tautology, uuidv7, secret, secret_blind_index
-         ) VALUES (
-           '01a1bb07-9a00-7e5f-8a6b-000000000001', '2026-11-08 12:00:00+00', 'a', '\\x00', 1, 1,
-           1, 0, 0, 0, TRUE, '0190a1b2-c3d4-7e5f-8a6b-7c8d9e0f1a2b',
-           decode(rpad('0001', 62, '0'), 'hex'), decode(repeat('02', 32), 'hex')
-         )",
-        tokio_postgres::error::SqlState::UNIQUE_VIOLATION,
-    ),
-    (
-        "a second sample with the first's secret_blind_index",
-        "INSERT INTO samples (
-           public_id, created_at, non_empty_text, non_empty_bytea, positive_smallint,
-           positive_integer, positive_bigint, non_negative_smallint, non_negative_integer,
-           non_negative_bigint, tautology, uuidv7, secret, secret_blind_index
-         ) VALUES (
-           '01a1bb07-9a00-7e5f-8a6b-000000000002', '2026-11-08 12:00:00+00', 'a', '\\x00', 1, 1,
-           1, 0, 0, 0, TRUE, '0190a1b2-c3d4-7e5f-8a6b-7c8d9e0f1a2b',
-           decode(rpad('0001', 62, '0'), 'hex'), decode(repeat('01', 32), 'hex')
-         )",
-        tokio_postgres::error::SqlState::UNIQUE_VIOLATION,
-    ),
-    (
-        "a sample whose public_id is of another millisecond than its created_at",
-        "UPDATE samples SET created_at = created_at + INTERVAL '1 millisecond'",
-        tokio_postgres::error::SqlState::CHECK_VIOLATION,
-    ),
-    (
-        "a sample archived before it was created",
-        "UPDATE samples SET archived_at = created_at - INTERVAL '1 microsecond'",
-        tokio_postgres::error::SqlState::CHECK_VIOLATION,
-    ),
     (
         "a cron run's outcome without finished_at",
         "UPDATE cron_runs SET outcome = 'success'",
@@ -1174,20 +1011,6 @@ const SALT: &str = "BwcHBwcHBwcHBwcHBwcHBw";
 const OUTPUT: &str = "IxQ8XQNLJVfIQnKB3y93POS66vFs3QMdfISZvazHzuo";
 
 const NOT_NULL_COLUMNS: &[(&str, &str)] = &[
-    ("samples", "public_id"),
-    ("samples", "created_at"),
-    ("samples", "secret"),
-    ("samples", "secret_blind_index"),
-    ("samples", "non_empty_text"),
-    ("samples", "non_empty_bytea"),
-    ("samples", "positive_smallint"),
-    ("samples", "positive_integer"),
-    ("samples", "positive_bigint"),
-    ("samples", "non_negative_smallint"),
-    ("samples", "non_negative_integer"),
-    ("samples", "non_negative_bigint"),
-    ("samples", "tautology"),
-    ("samples", "uuidv7"),
     ("cron_runs", "key"),
     ("cron_runs", "interval_ms"),
     ("cron_runs", "slot"),
