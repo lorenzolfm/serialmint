@@ -816,7 +816,10 @@ fn routes(
         let name = service.name();
         let snake = name.to_snake_case();
         let server = format!("{proto}::{snake}_server::{name}Server");
-        let made = format!("{server}::new({HELPERS}::Adapted({snake}))");
+        let made = format!(
+            "{server}::new({HELPERS}::Adapted({snake}))\
+             .max_decoding_message_size(crate::grpc::MESSAGE_BYTES_MAX.get())"
+        );
         if index == 0 {
             writeln!(out, "    tonic::service::Routes::new({made})")?;
         } else {
