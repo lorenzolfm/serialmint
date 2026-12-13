@@ -106,37 +106,85 @@ enum ConditionKind {
     Htlc,
 }
 
-struct Multisig {
+struct DistinctKeySet {
     keys: Vec<crate::Point>,
-    required_signatures: usize,
+    x_coordinates: std::collections::HashSet<[u8; 32]>,
 }
 
-impl Multisig {
-    fn new(
-        keys: Vec<crate::Point>,
-        required: Option<usize>,
-    ) -> Result<Option<Self>, SpendingConditionError> {
-        assert!(keys.len() <= SPENDING_CONDITION_KEYS_MAX);
-        if keys.is_empty() {
-            if required.is_some() {
-                return Err(SpendingConditionError::MalformedSecret);
-            }
-            return Ok(None);
+impl DistinctKeySet {
+    fn new() -> Self {
+        Self { keys: Vec::new(), x_coordinates: std::collections::HashSet::new() }
+    }
+
+    fn push_point(&mut self, point: crate::Point) -> Result<(), SpendingConditionError> {
+        assert_eq!(self.keys.len(), self.x_coordinates.len());
+        if self.keys.len() >= SPENDING_CONDITION_KEYS_MAX {
+            return Err(SpendingConditionError::MalformedSecret);
         }
+        if !self.x_coordinates.insert(x_coordinate(&point)) {
+            return Err(SpendingConditionError::MalformedSecret);
+        }
+        self.keys.push(point);
+        assert_eq!(self.keys.len(), self.x_coordinates.len());
+        assert!(self.keys.len() <= SPENDING_CONDITION_KEYS_MAX);
+        Ok(())
+    }
+
+    fn push_hex_keys(&mut self, raw_keys: &[String]) -> Result<(), SpendingConditionError> {
+        assert_ne!(raw_keys.len(), 0);
+        for raw_key in raw_keys {
+            let point = crate::Point::from_hex(raw_key)
+                .map_err(|_| SpendingConditionError::MalformedSecret)?;
+            self.push_point(point)?;
+        }
+        assert_ne!(self.keys.len(), 0);
+        assert!(self.keys.len() <= SPENDING_CONDITION_KEYS_MAX);
+        Ok(())
+    }
+
+    fn into_multisig(
+        self,
+        required: Option<std::num::NonZeroUsize>,
+    ) -> Result<Multisig, SpendingConditionError> {
+        assert_ne!(self.keys.len(), 0);
+        assert_eq!(self.keys.len(), self.x_coordinates.len());
+        assert!(self.keys.len() <= SPENDING_CONDITION_KEYS_MAX);
         let required_signatures = match required {
             Some(required) => {
-                assert!(required > 0);
-                if required > keys.len() {
+                if required.get() > self.keys.len() {
                     return Err(SpendingConditionError::MalformedSecret);
                 }
                 required
             },
-            None => 1,
+            None => std::num::NonZeroUsize::MIN,
         };
-        assert!(required_signatures > 0);
-        assert!(required_signatures <= keys.len());
-        Ok(Some(Self { keys, required_signatures }))
+        assert!(required_signatures.get() <= self.keys.len());
+        Ok(Multisig { keys: self.keys, required_signatures })
     }
+
+    fn parse_optional_multisig(
+        raw_keys: Option<&[String]>,
+        required: Option<std::num::NonZeroUsize>,
+    ) -> Result<Option<Multisig>, SpendingConditionError> {
+        match raw_keys {
+            None => {
+                if required.is_some() {
+                    return Err(SpendingConditionError::MalformedSecret);
+                }
+                Ok(None)
+            },
+            Some(raw_keys) => {
+                let mut set = Self::new();
+                set.push_hex_keys(raw_keys)?;
+                set.into_multisig(required).map(Some)
+            },
+        }
+    }
+}
+
+struct Multisig {
+    keys: Vec<crate::Point>,
+    required_signatures: std::num::NonZeroUsize,
 }
 
 enum ConditionLock {
@@ -144,14 +192,32 @@ enum ConditionLock {
     Htlc { hash_lock: [u8; HTLC_HASH_BYTES], receiver: Option<Multisig> },
 }
 
+impl ConditionLock {
+    const fn kind(&self) -> ConditionKind {
+        match self {
+            Self::P2pk { .. } => ConditionKind::P2pk,
+            Self::Htlc { .. } => ConditionKind::Htlc,
+        }
+    }
+}
+
+enum Timelock {
+    Permanent,
+    Expires { locktime: i64, refund: Option<Multisig> },
+}
+
+enum LocktimeTag {
+    Absent,
+    Invalid,
+    Timestamp(i64),
+}
+
 struct ParsedCondition {
-    kind: ConditionKind,
     raw_data: String,
     raw_tags: Vec<Vec<String>>,
     signature_flag: SignatureFlag,
     lock: ConditionLock,
-    locktime: Option<i64>,
-    refund: Option<Multisig>,
+    timelock: Timelock,
 }
 
 enum ParsedSecret {
@@ -160,14 +226,28 @@ enum ParsedSecret {
 }
 
 #[derive(serde::Deserialize)]
-struct WitnessBody {
+struct SecretBody {
+    nonce: String,
+    data: String,
+    #[serde(default)]
+    tags: Option<serde_json::Value>,
+}
+
+#[derive(serde::Deserialize)]
+struct P2pkWitnessBody {
+    #[serde(default)]
+    signatures: Option<Vec<String>>,
+}
+
+#[derive(serde::Deserialize)]
+struct HtlcWitnessBody {
     #[serde(default)]
     preimage: Option<String>,
     #[serde(default)]
     signatures: Option<Vec<String>>,
 }
 
-struct ParsedWitness {
+struct ParsedHtlcWitness {
     preimage: Option<[u8; HTLC_PREIMAGE_BYTES]>,
     signatures: Vec<crate::SchnorrSignature>,
 }
@@ -191,8 +271,10 @@ pub fn verify_spending_conditions(
         }
         parsed.push(secret);
     }
+    assert_eq!(parsed.len(), inputs.len());
 
     if any_sig_all {
+        assert_ne!(inputs.len(), 0);
         let ParsedSecret::Condition(first) = &parsed[0] else {
             return Err(SpendingConditionError::SignatureFlagMismatch);
         };
@@ -203,12 +285,13 @@ pub fn verify_spending_conditions(
             let ParsedSecret::Condition(other) = other else {
                 return Err(SpendingConditionError::SignatureFlagMismatch);
             };
-            if other.kind != first.kind
+            if other.lock.kind() != first.lock.kind()
                 || other.raw_data != first.raw_data
                 || other.raw_tags != first.raw_tags
             {
                 return Err(SpendingConditionError::SignatureFlagMismatch);
             }
+            assert_eq!(other.signature_flag, SignatureFlag::All);
         }
         let message = aggregate_sig_all_message(inputs, operation);
         verify_condition(first, inputs[0].witness, message.as_bytes(), now_unix_seconds)?;
@@ -254,162 +337,135 @@ fn parse_secret(secret: &str) -> Result<ParsedSecret, SpendingConditionError> {
             return Ok(ParsedSecret::Plain);
         },
     };
-    let Some(object) = array[1].as_object() else {
-        return Err(SpendingConditionError::MalformedSecret);
-    };
-    let Some(nonce) = object.get("nonce").and_then(serde_json::Value::as_str) else {
-        return Err(SpendingConditionError::MalformedSecret);
-    };
-    if nonce.is_empty() || nonce.len() > NONCE_BYTES_MAX {
+    let (parsed_kind, body): (String, SecretBody) =
+        serde_json::from_str(secret).map_err(|_| SpendingConditionError::MalformedSecret)?;
+    assert_eq!(parsed_kind, kind);
+    if body.nonce.is_empty() || body.nonce.len() > NONCE_BYTES_MAX {
         return Err(SpendingConditionError::MalformedSecret);
     }
-    let Some(raw_data) = object.get("data").and_then(serde_json::Value::as_str) else {
-        return Err(SpendingConditionError::MalformedSecret);
-    };
-    let raw_tags = parse_raw_tags(object.get("tags"))?;
+    let raw_tags = parse_raw_tags(body.tags.as_ref())?;
+    assert!(raw_tags.len() <= SPENDING_CONDITION_TAGS_MAX);
 
-    let mut main_keys = Vec::new();
-    let mut main_x_coordinates = std::collections::HashSet::new();
-    let hash_lock = match condition_kind {
-        ConditionKind::P2pk => {
-            let primary_key = crate::Point::from_hex(raw_data)
-                .map_err(|_| SpendingConditionError::MalformedSecret)?;
-            assert!(main_x_coordinates.insert(x_coordinate(&primary_key)));
-            main_keys.push(primary_key);
-            None
-        },
-        ConditionKind::Htlc => {
-            let hash = crate::hex::decode_array::<HTLC_HASH_BYTES>(raw_data)
-                .map_err(|_| SpendingConditionError::MalformedSecret)?;
-            Some(hash)
-        },
-    };
-
-    let mut refund_keys = Vec::new();
-    let mut refund_x_coordinates = std::collections::HashSet::new();
-
-    let mut signature_flag = SignatureFlag::Inputs;
-    let mut seen_signature_flag = false;
-    let mut required_signatures: Option<usize> = None;
-    let mut locktime: Option<Option<i64>> = None;
-    let mut required_refund_signatures: Option<usize> = None;
-    let mut seen_pubkeys_tag = false;
-    let mut seen_refund_tag = false;
+    let mut signature_flag: Option<SignatureFlag> = None;
+    let mut pubkeys_tag: Option<&[String]> = None;
+    let mut required_signatures: Option<std::num::NonZeroUsize> = None;
+    let mut locktime_tag = LocktimeTag::Absent;
+    let mut refund_tag: Option<&[String]> = None;
+    let mut required_refund_signatures: Option<std::num::NonZeroUsize> = None;
 
     for tag in &raw_tags {
+        assert_ne!(tag.len(), 0);
         let key = tag[0].as_str();
         let values = &tag[1..];
         match key {
             "sigflag" => {
-                if seen_signature_flag || values.len() != 1 {
+                if signature_flag.is_some() || values.len() != 1 {
                     return Err(SpendingConditionError::MalformedSecret);
                 }
-                seen_signature_flag = true;
-                signature_flag = match values[0].as_str() {
+                signature_flag = Some(match values[0].as_str() {
                     "SIG_INPUTS" => SignatureFlag::Inputs,
                     "SIG_ALL" => SignatureFlag::All,
                     _ => return Err(SpendingConditionError::MalformedSecret),
-                };
+                });
             },
             "pubkeys" => {
-                if seen_pubkeys_tag || values.is_empty() {
+                if pubkeys_tag.is_some() || values.is_empty() {
                     return Err(SpendingConditionError::MalformedSecret);
                 }
-                seen_pubkeys_tag = true;
-                for raw_key in values {
-                    if main_keys.len() >= SPENDING_CONDITION_KEYS_MAX {
-                        return Err(SpendingConditionError::MalformedSecret);
-                    }
-                    let point = crate::Point::from_hex(raw_key)
-                        .map_err(|_| SpendingConditionError::MalformedSecret)?;
-                    if !main_x_coordinates.insert(x_coordinate(&point)) {
-                        return Err(SpendingConditionError::MalformedSecret);
-                    }
-                    main_keys.push(point);
-                }
+                pubkeys_tag = Some(values);
             },
             "n_sigs" => {
                 if required_signatures.is_some() || values.len() != 1 {
                     return Err(SpendingConditionError::MalformedSecret);
                 }
-                let parsed = parse_positive_usize(&values[0])?;
-                required_signatures = Some(parsed);
+                required_signatures = Some(parse_positive_count(&values[0])?);
             },
             "locktime" => {
-                if locktime.is_some() || values.is_empty() {
+                if !matches!(locktime_tag, LocktimeTag::Absent) || values.is_empty() {
                     return Err(SpendingConditionError::MalformedSecret);
                 }
-                let parsed =
-                    if values.len() == 1 { parse_unix_timestamp(&values[0]) } else { None };
-                locktime = Some(parsed);
+                locktime_tag = match values {
+                    [raw] => match parse_unix_timestamp(raw) {
+                        Some(timestamp) => LocktimeTag::Timestamp(timestamp),
+                        None => LocktimeTag::Invalid,
+                    },
+                    _ => LocktimeTag::Invalid,
+                };
             },
             "refund" => {
-                if seen_refund_tag || values.is_empty() {
+                if refund_tag.is_some() || values.is_empty() {
                     return Err(SpendingConditionError::MalformedSecret);
                 }
-                seen_refund_tag = true;
-                for raw_key in values {
-                    if refund_keys.len() >= SPENDING_CONDITION_KEYS_MAX {
-                        return Err(SpendingConditionError::MalformedSecret);
-                    }
-                    let point = crate::Point::from_hex(raw_key)
-                        .map_err(|_| SpendingConditionError::MalformedSecret)?;
-                    if !refund_x_coordinates.insert(x_coordinate(&point)) {
-                        return Err(SpendingConditionError::MalformedSecret);
-                    }
-                    refund_keys.push(point);
-                }
+                refund_tag = Some(values);
             },
             "n_sigs_refund" => {
                 if required_refund_signatures.is_some() || values.len() != 1 {
                     return Err(SpendingConditionError::MalformedSecret);
                 }
-                let parsed = parse_positive_usize(&values[0])?;
-                required_refund_signatures = Some(parsed);
+                required_refund_signatures = Some(parse_positive_count(&values[0])?);
             },
             _ => {},
         }
     }
 
-    let main_multisig = Multisig::new(main_keys, required_signatures)?;
-    let refund = Multisig::new(refund_keys, required_refund_signatures)?;
-    let lock = match (condition_kind, hash_lock, main_multisig) {
-        (ConditionKind::P2pk, None, Some(main)) => ConditionLock::P2pk { main },
-        (ConditionKind::Htlc, Some(hash_lock), receiver) => {
+    let lock = match condition_kind {
+        ConditionKind::P2pk => {
+            let primary_key = crate::Point::from_hex(&body.data)
+                .map_err(|_| SpendingConditionError::MalformedSecret)?;
+            let mut keys = DistinctKeySet::new();
+            keys.push_point(primary_key)?;
+            if let Some(extra_keys) = pubkeys_tag {
+                keys.push_hex_keys(extra_keys)?;
+            }
+            let main = keys.into_multisig(required_signatures)?;
+            ConditionLock::P2pk { main }
+        },
+        ConditionKind::Htlc => {
+            let hash_lock = crate::hex::decode_array::<HTLC_HASH_BYTES>(&body.data)
+                .map_err(|_| SpendingConditionError::MalformedSecret)?;
+            let receiver =
+                DistinctKeySet::parse_optional_multisig(pubkeys_tag, required_signatures)?;
             ConditionLock::Htlc { hash_lock, receiver }
         },
-        _ => unreachable!("P2PK always has a primary key; HTLC always has a hash lock"),
+    };
+    let refund = DistinctKeySet::parse_optional_multisig(refund_tag, required_refund_signatures)?;
+    let timelock = match locktime_tag {
+        LocktimeTag::Absent | LocktimeTag::Invalid => Timelock::Permanent,
+        LocktimeTag::Timestamp(locktime) => Timelock::Expires { locktime, refund },
+    };
+
+    let signature_flag = match signature_flag {
+        Some(flag) => flag,
+        None => SignatureFlag::Inputs,
     };
 
     Ok(ParsedSecret::Condition(ParsedCondition {
-        kind: condition_kind,
-        raw_data: raw_data.to_owned(),
+        raw_data: body.data,
         raw_tags,
         signature_flag,
         lock,
-        locktime: locktime.flatten(),
-        refund,
+        timelock,
     }))
 }
 
-fn parse_positive_usize(raw: &str) -> Result<usize, SpendingConditionError> {
-    if raw.is_empty() || !raw.bytes().all(|byte| byte.is_ascii_digit()) {
+fn parse_positive_count(raw: &str) -> Result<std::num::NonZeroUsize, SpendingConditionError> {
+    assert_ne!(raw.len(), 0);
+    if !raw.bytes().all(|byte| byte.is_ascii_digit()) {
         return Err(SpendingConditionError::MalformedSecret);
     }
     let parsed = raw.parse::<usize>().map_err(|_| SpendingConditionError::MalformedSecret)?;
-    if parsed == 0 {
-        return Err(SpendingConditionError::MalformedSecret);
-    }
-    Ok(parsed)
+    std::num::NonZeroUsize::new(parsed).ok_or(SpendingConditionError::MalformedSecret)
 }
 
 fn parse_unix_timestamp(raw: &str) -> Option<i64> {
+    assert_ne!(raw.len(), 0);
     if !raw.bytes().all(|byte| byte.is_ascii_digit()) {
         return None;
     }
     let Ok(timestamp) = raw.parse::<i64>() else {
         return None;
     };
+    assert!(timestamp >= 0);
     Some(timestamp)
 }
 
@@ -419,9 +475,6 @@ fn parse_raw_tags(
     let Some(value) = value else {
         return Ok(Vec::new());
     };
-    if value.is_null() {
-        return Ok(Vec::new());
-    }
     let Some(tags) = value.as_array() else {
         return Err(SpendingConditionError::MalformedSecret);
     };
@@ -446,8 +499,11 @@ fn parse_raw_tags(
             }
             tag.push(text.to_owned());
         }
+        assert_ne!(tag.len(), 0);
+        assert!(tag.len() <= TAG_VALUES_MAX);
         parsed.push(tag);
     }
+    assert!(parsed.len() <= SPENDING_CONDITION_TAGS_MAX);
     Ok(parsed)
 }
 
@@ -462,6 +518,7 @@ fn aggregate_sig_all_message(
     inputs: &[SpendingConditionProofInput<'_>],
     operation: SpendingConditionOperation<'_>,
 ) -> String {
+    assert_ne!(inputs.len(), 0);
     let mut message = String::new();
     for input in inputs {
         message.push_str(input.secret);
@@ -478,6 +535,7 @@ fn aggregate_sig_all_message(
     if let Some(quote_id) = quote_id {
         message.push_str(quote_id);
     }
+    assert_ne!(message.len(), 0);
     message
 }
 
@@ -487,29 +545,34 @@ fn verify_condition(
     message: &[u8],
     now_unix_seconds: i64,
 ) -> Result<(), SpendingConditionError> {
-    let expired = condition.locktime.is_some_and(|locktime| now_unix_seconds > locktime);
-    if expired && condition.refund.is_none() {
-        return Ok(());
-    }
+    assert_ne!(message.len(), 0);
+    let refund_if_expired = match &condition.timelock {
+        Timelock::Permanent => None,
+        Timelock::Expires { locktime, refund } => {
+            if now_unix_seconds > *locktime {
+                match refund {
+                    None => return Ok(()),
+                    Some(multisig) => Some(multisig),
+                }
+            } else {
+                None
+            }
+        },
+    };
 
     match &condition.lock {
         ConditionLock::P2pk { main } => {
-            let parsed_witness = parse_witness(witness, false)?;
+            let signatures = parse_p2pk_witness(witness)?;
             let digest: [u8; 32] = sha2::Sha256::digest(message).into();
-            if has_enough_valid_signers(
-                &main.keys,
-                &digest,
-                &parsed_witness.signatures,
-                main.required_signatures,
-            ) {
+            if has_enough_valid_signers(&main.keys, &digest, &signatures, main.required_signatures)
+            {
                 return Ok(());
             }
-            if expired
-                && let Some(refund) = &condition.refund
+            if let Some(refund) = refund_if_expired
                 && has_enough_valid_signers(
                     &refund.keys,
                     &digest,
-                    &parsed_witness.signatures,
+                    &signatures,
                     refund.required_signatures,
                 )
             {
@@ -518,7 +581,7 @@ fn verify_condition(
             Err(SpendingConditionError::InsufficientSignatures)
         },
         ConditionLock::Htlc { hash_lock, receiver } => {
-            let parsed_witness = parse_witness(witness, true)?;
+            let parsed_witness = parse_htlc_witness(witness)?;
             let preimage_matches = parsed_witness.preimage.is_some_and(|preimage| {
                 let preimage_digest: [u8; 32] = sha2::Sha256::digest(preimage).into();
                 bool::from(preimage_digest.ct_eq(hash_lock))
@@ -541,8 +604,7 @@ fn verify_condition(
                 }
             }
 
-            if expired
-                && let Some(refund) = &condition.refund
+            if let Some(refund) = refund_if_expired
                 && has_enough_valid_signers(
                     &refund.keys,
                     &digest,
@@ -553,7 +615,9 @@ fn verify_condition(
                 return Ok(());
             }
 
-            if preimage_matches || (expired && parsed_witness.preimage.is_none()) {
+            if preimage_matches
+                || (refund_if_expired.is_some() && parsed_witness.preimage.is_none())
+            {
                 Err(SpendingConditionError::InsufficientSignatures)
             } else {
                 Err(SpendingConditionError::InvalidPreimage)
@@ -562,54 +626,71 @@ fn verify_condition(
     }
 }
 
-fn parse_witness(
-    witness: Option<&str>,
-    decode_preimage: bool,
-) -> Result<ParsedWitness, SpendingConditionError> {
-    let Some(raw) = witness else {
-        return Ok(ParsedWitness { preimage: None, signatures: Vec::new() });
-    };
+fn parse_witness_json<T: serde::de::DeserializeOwned>(
+    raw: &str,
+) -> Result<T, SpendingConditionError> {
     if raw.len() > WITNESS_BYTES_MAX {
         return Err(SpendingConditionError::MalformedWitness);
     }
-    let parsed: WitnessBody =
-        serde_json::from_str(raw).map_err(|_| SpendingConditionError::MalformedWitness)?;
-    let preimage = if decode_preimage {
-        match parsed.preimage {
-            Some(hex) => Some(
-                crate::hex::decode_array::<HTLC_PREIMAGE_BYTES>(&hex)
-                    .map_err(|_| SpendingConditionError::MalformedWitness)?,
-            ),
-            None => None,
-        }
-    } else {
-        None
+    assert!(raw.len() <= WITNESS_BYTES_MAX);
+    serde_json::from_str(raw).map_err(|_| SpendingConditionError::MalformedWitness)
+}
+
+fn parse_p2pk_witness(
+    witness: Option<&str>,
+) -> Result<Vec<crate::SchnorrSignature>, SpendingConditionError> {
+    let Some(raw) = witness else {
+        return Ok(Vec::new());
     };
-    let mut signatures = Vec::new();
-    if let Some(raw_signatures) = parsed.signatures {
-        if raw_signatures.len() > SPENDING_CONDITION_SIGNATURES_MAX {
-            return Err(SpendingConditionError::MalformedWitness);
-        }
-        let mut seen = std::collections::HashSet::with_capacity(raw_signatures.len());
-        signatures.reserve(raw_signatures.len());
-        for hex in raw_signatures {
-            let signature = crate::SchnorrSignature::from_hex(&hex)
-                .map_err(|_| SpendingConditionError::MalformedWitness)?;
-            if seen.insert(*signature.as_bytes()) {
-                signatures.push(signature);
-            }
+    let parsed: P2pkWitnessBody = parse_witness_json(raw)?;
+    parse_witness_signatures(parsed.signatures)
+}
+
+fn parse_htlc_witness(witness: Option<&str>) -> Result<ParsedHtlcWitness, SpendingConditionError> {
+    let Some(raw) = witness else {
+        return Ok(ParsedHtlcWitness { preimage: None, signatures: Vec::new() });
+    };
+    let parsed: HtlcWitnessBody = parse_witness_json(raw)?;
+    let preimage = match parsed.preimage {
+        Some(hex) => Some(
+            crate::hex::decode_array::<HTLC_PREIMAGE_BYTES>(&hex)
+                .map_err(|_| SpendingConditionError::MalformedWitness)?,
+        ),
+        None => None,
+    };
+    let signatures = parse_witness_signatures(parsed.signatures)?;
+    Ok(ParsedHtlcWitness { preimage, signatures })
+}
+
+fn parse_witness_signatures(
+    raw_signatures: Option<Vec<String>>,
+) -> Result<Vec<crate::SchnorrSignature>, SpendingConditionError> {
+    let Some(raw_signatures) = raw_signatures else {
+        return Ok(Vec::new());
+    };
+    if raw_signatures.len() > SPENDING_CONDITION_SIGNATURES_MAX {
+        return Err(SpendingConditionError::MalformedWitness);
+    }
+    let mut seen = std::collections::HashSet::with_capacity(raw_signatures.len());
+    let mut signatures = Vec::with_capacity(raw_signatures.len());
+    for hex in raw_signatures {
+        let signature = crate::SchnorrSignature::from_hex(&hex)
+            .map_err(|_| SpendingConditionError::MalformedWitness)?;
+        if seen.insert(*signature.as_bytes()) {
+            signatures.push(signature);
         }
     }
-    Ok(ParsedWitness { preimage, signatures })
+    assert!(signatures.len() <= SPENDING_CONDITION_SIGNATURES_MAX);
+    Ok(signatures)
 }
 
 fn has_enough_valid_signers(
     keys: &[crate::Point],
     digest: &[u8; 32],
     signatures: &[crate::SchnorrSignature],
-    required: usize,
+    required: std::num::NonZeroUsize,
 ) -> bool {
-    assert!(required > 0);
+    let required = required.get();
     assert!(required <= keys.len());
     assert!(keys.len() <= SPENDING_CONDITION_KEYS_MAX);
     assert!(signatures.len() <= SPENDING_CONDITION_SIGNATURES_MAX);
@@ -628,7 +709,8 @@ fn has_enough_valid_signers(
             .any(|signature| crate::verify_schnorr_digest(key, digest, signature).is_ok())
         {
             matched += 1;
-            if matched >= required {
+            assert!(matched <= required);
+            if matched == required {
                 return true;
             }
         }

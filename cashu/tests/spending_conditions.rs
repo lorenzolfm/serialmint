@@ -1561,6 +1561,31 @@ mod tests {
                 }
             ])
             .to_string(),
+            serde_json::json!([
+                "HTLC",
+                {
+                    "nonce": "dup-locktime-after-invalid",
+                    "data": hash_hex,
+                    "tags": [["locktime", "not-a-timestamp"], ["locktime", "1"]],
+                }
+            ])
+            .to_string(),
+            format!(
+                r#"["P2PK",{{"nonce":"dup-data","data":"{}","data":"{}"}}]"#,
+                alice_public.to_hex(),
+                bob_public.to_hex(),
+            ),
+            format!(
+                concat!(
+                    r#"["HTLC",{{"nonce":"dup-tags","data":"{hash}","tags":"#,
+                    r#"[["pubkeys","{pk}"]],"tags":[]}}]"#,
+                ),
+                hash = hash_hex,
+                pk = alice_public.to_hex(),
+            ),
+            format!(
+                r#"["HTLC",{{"nonce":"dup-nonce-1","nonce":"dup-nonce-2","data":"{hash_hex}"}}]"#
+            ),
         ] {
             assert_eq!(
                 cashu::verify_spending_conditions(
@@ -1576,6 +1601,62 @@ mod tests {
                 "{malformed_htlc}"
             );
         }
+
+        let dup_unknown_kind = r#"["FUTURE",{"nonce":"n1","data":"d1","data":"d2"}]"#;
+        assert_eq!(
+            cashu::verify_spending_conditions(
+                &[cashu::SpendingConditionProofInput {
+                    secret: dup_unknown_kind,
+                    signature: proof_c1,
+                    witness: None,
+                }],
+                cashu::SpendingConditionOperation::Swap { outputs: &[] },
+                now,
+            ),
+            Err(cashu::SpendingConditionError::UnsupportedKind)
+        );
+
+        let p2pk_secret = serde_json::json!([
+            "P2PK",
+            {
+                "nonce": "p2pk-ignores-preimage-field",
+                "data": alice_public.to_hex(),
+                "tags": [["refund", sender_one_public.to_hex()]],
+            }
+        ])
+        .to_string();
+        let p2pk_sig = cashu::sign_schnorr_message(&alice_secret, p2pk_secret.as_bytes());
+        let p2pk_witness_with_unrelated_preimage = serde_json::json!({
+            "preimage": 123,
+            "signatures": [p2pk_sig.to_hex()],
+        })
+        .to_string();
+        cashu::verify_spending_conditions(
+            &[cashu::SpendingConditionProofInput {
+                secret: &p2pk_secret,
+                signature: proof_c1,
+                witness: Some(&p2pk_witness_with_unrelated_preimage),
+            }],
+            cashu::SpendingConditionOperation::Swap { outputs: &[] },
+            now,
+        )
+        .unwrap();
+        let p2pk_refund_without_locktime = witness_json(&[cashu::sign_schnorr_message(
+            &sender_one_secret,
+            p2pk_secret.as_bytes(),
+        )]);
+        assert_eq!(
+            cashu::verify_spending_conditions(
+                &[cashu::SpendingConditionProofInput {
+                    secret: &p2pk_secret,
+                    signature: proof_c1,
+                    witness: Some(&p2pk_refund_without_locktime),
+                }],
+                cashu::SpendingConditionOperation::Swap { outputs: &[] },
+                now,
+            ),
+            Err(cashu::SpendingConditionError::InsufficientSignatures)
+        );
     }
 
     #[test]
