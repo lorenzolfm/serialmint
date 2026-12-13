@@ -459,4 +459,13 @@ async fn an_expired_invoice_request_does_not_create_a_late_invoice_after_lnd_rec
     let poll_after_response = served.rest(poll_after).await;
     assert_eq!(poll_after_response.status(), axum::http::StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(poll_after_response.headers().get(axum::http::header::RETRY_AFTER).unwrap(), "5");
+
+    let (status, fresh_quote) = post_json(
+        &served,
+        "/v1/mint/quote/bolt11",
+        &serde_json::json!({ "amount": 10, "unit": "sat" }),
+    )
+    .await;
+    assert_eq!(status, axum::http::StatusCode::OK, "{fresh_quote}");
+    assert!(lightning.last_invoice().is_some());
 }
