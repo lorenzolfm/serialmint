@@ -97,7 +97,6 @@ async fn serve(
 
     let telemetry = telemetry::init(telemetry)?;
     let mut watches = cashu_mint::watch::Builder::new();
-    let sample_watch = watches.hub::<features::samples::Archival>();
     let mint_quote_watch = watches.hub::<features::mint::MintQuoteWatch>();
     let melt_quote_watch = watches.hub::<features::melt::MeltQuoteWatch>();
     let watches = watches.build();
@@ -119,7 +118,6 @@ async fn serve(
         indexes,
         mint_keys: std::sync::Arc::clone(&mint_keys),
         mint_version: env!("CARGO_PKG_VERSION"),
-        sample_watch,
         mint_quote_watch,
         melt_quote_watch,
     };
@@ -216,27 +214,16 @@ async fn serve(
 
         let mut tasks = stop::Tasks::new();
         let (draining, drain) = stop::Draining::within(&tasks);
-        let (grpc_state, grpc_draining) = (state.clone(), draining.clone());
-        tasks.spawn("gRPC", |stop| serve::grpc(grpc, grpc_state, grpc_draining, stop.closed()));
+        let grpc_draining = draining.clone();
+        tasks.spawn("gRPC", |stop| serve::grpc(grpc, grpc_draining, stop.closed()));
         let admin_draining = draining.clone();
         tasks.spawn("admin gRPC", |stop| {
             serve::admin_grpc(admin_grpc, admin, admin_draining, stop.closed())
         });
-        let (
-            leader_samples,
-            leader_outbox,
-            leader_settlement,
-            leader_lightning,
-            leader_sessions,
-            leader_draining,
-        ) = (
-            databases.public.clone(),
-            databases.outbox.clone(),
-            databases.crons.clone(),
-            std::sync::Arc::clone(&lightning),
-            databases.sessions.clone(),
-            draining.clone(),
-        );
+        let (leader_outbox, leader_settlement, leader_sessions) =
+            (databases.outbox.clone(), databases.crons.clone(), databases.sessions.clone());
+        let (leader_lightning, leader_draining) =
+            (std::sync::Arc::clone(&lightning), draining.clone());
         let (cron_context, crons_draining) = (
             cashu_mint::cron::Context {
                 database: databases.crons.clone(),
@@ -266,7 +253,6 @@ async fn serve(
         tasks.spawn("REST", |stop| serve::rest(rest, state, draining, stop.closed()));
         tasks.spawn("leader", |stop| {
             leader::lead(
-                leader_samples,
                 leader_outbox,
                 leader_settlement,
                 leader_lightning,

@@ -1,2 +1,2 @@
-let _: blind_index::SampleSecretLowerBlindIndex =
-    blind_index::SampleSecretLowerBlindIndex::generate(&blind_index::testing::indexes(), "a");
+let _: blind_index::AdminEmailLowerBlindIndex =
+    blind_index::AdminEmailLowerBlindIndex::generate(&blind_index::testing::indexes(), "a");

@@ -68,26 +68,9 @@ pub trait Tag: sealed::Sealed {
 mod sealed {
     pub trait Sealed {}
 
-    impl Sealed for crate::SampleSecretLowerBlindIndex {}
     impl Sealed for crate::KeyCheckBlindIndex {}
     impl Sealed for crate::AdminEmailLowerBlindIndex {}
     impl Sealed for crate::AdminRecoveryCodeBlindIndex {}
-}
-
-#[derive(Debug, PartialEq)]
-pub struct SampleSecretLowerBlindIndex([u8; TAG_BYTES]);
-
-impl SampleSecretLowerBlindIndex {
-    #[must_use]
-    pub fn generate(indexes: &Indexes, secret: &str) -> Self {
-        Self(indexes.tag(&[secret.to_lowercase().as_bytes()]))
-    }
-}
-
-impl Tag for SampleSecretLowerBlindIndex {
-    fn as_bytes(&self) -> &[u8; TAG_BYTES] {
-        &self.0
-    }
 }
 
 #[derive(Debug, PartialEq)]

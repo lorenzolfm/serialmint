@@ -1,11 +1,11 @@
 id: must-use-feature-outcomes
 snapshots:
-  "#[derive(Debug, PartialEq)]\npub enum CreateOutcome<S = Sample> { Created(S), Taken }\n":
+  "#[derive(Debug, PartialEq)]\npub enum CreateOutcome<S = Quote> { Created(S), Taken }\n":
     labels:
-    - source: pub enum CreateOutcome<S = Sample> { Created(S), Taken }
+    - source: pub enum CreateOutcome<S = Quote> { Created(S), Taken }
       style: primary
       start: 28
-      end: 84
+      end: 83
     - source: pub
       style: secondary
       start: 28

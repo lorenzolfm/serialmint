@@ -1,3 +1,3 @@
 use diesel::expression_methods::ExpressionMethods as _;
 
-let _ = database::schema::samples::positive_integer.eq(1_i32);
+let _ = database::schema::outbox::pause_first_ms.eq(1_i32);

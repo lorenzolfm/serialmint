@@ -118,10 +118,6 @@ pub mod sql_types {
     pub struct MintUnit;
 
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
-    #[diesel(postgres_type(name = "non_empty_bytea"))]
-    pub struct NonEmptyBytea;
-
-    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
     #[diesel(postgres_type(name = "non_empty_text"))]
     pub struct NonEmptyText;
 
@@ -659,43 +655,6 @@ diesel::table! {
         seen_at -> Timestamptz,
         spent_at -> Nullable<Timestamptz>,
         melt_quote_id -> Nullable<Int8>,
-    }
-}
-
-diesel::table! {
-    use diesel::sql_types::*;
-    use super::sql_types::Uuidv7;
-    use super::sql_types::SealedSensitive;
-    use super::sql_types::BlindIndex;
-    use super::sql_types::SealedRegular;
-    use super::sql_types::NonEmptyText;
-    use super::sql_types::NonEmptyBytea;
-    use super::sql_types::PositiveSmallint;
-    use super::sql_types::PositiveInteger;
-    use super::sql_types::PositiveBigint;
-    use super::sql_types::NonNegativeSmallint;
-    use super::sql_types::NonNegativeInteger;
-    use super::sql_types::NonNegativeBigint;
-    use super::sql_types::Tautology;
-
-    samples (id) {
-        id -> Int4,
-        public_id -> Uuidv7,
-        created_at -> Timestamptz,
-        archived_at -> Nullable<Timestamptz>,
-        secret -> SealedSensitive,
-        secret_blind_index -> BlindIndex,
-        note -> Nullable<SealedRegular>,
-        non_empty_text -> NonEmptyText,
-        non_empty_bytea -> NonEmptyBytea,
-        positive_smallint -> PositiveSmallint,
-        positive_integer -> PositiveInteger,
-        positive_bigint -> PositiveBigint,
-        non_negative_smallint -> NonNegativeSmallint,
-        non_negative_integer -> NonNegativeInteger,
-        non_negative_bigint -> NonNegativeBigint,
-        tautology -> Tautology,
-        uuidv7 -> Uuidv7,
     }
 }
 

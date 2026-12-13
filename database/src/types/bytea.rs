@@ -1,72 +1,3 @@
-#[derive(
-    Debug, Clone, PartialEq, diesel::expression::AsExpression, diesel::deserialize::FromSqlRow,
-)]
-#[diesel(sql_type = crate::schema::sql_types::NonEmptyBytea)]
-pub struct NonEmptyBytea(Vec<u8>);
-
-impl std::ops::Deref for NonEmptyBytea {
-    type Target = [u8];
-
-    fn deref(&self) -> &Self::Target {
-        &self.0
-    }
-}
-
-impl NonEmptyBytea {
-    #[must_use]
-    pub fn into_vec(self) -> Vec<u8> {
-        self.0
-    }
-}
-
-#[derive(Debug, PartialEq)]
-pub struct NonEmptyByteaError;
-
-impl std::fmt::Display for NonEmptyByteaError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str("is empty")
-    }
-}
-
-impl std::error::Error for NonEmptyByteaError {}
-
-impl TryFrom<Vec<u8>> for NonEmptyBytea {
-    type Error = NonEmptyByteaError;
-
-    fn try_from(bytes: Vec<u8>) -> Result<Self, Self::Error> {
-        if bytes.is_empty() {
-            return Err(NonEmptyByteaError);
-        }
-        Ok(Self(bytes))
-    }
-}
-
-impl diesel::serialize::ToSql<crate::schema::sql_types::NonEmptyBytea, diesel::pg::Pg>
-    for NonEmptyBytea
-{
-    fn to_sql<'bytes>(
-        &'bytes self,
-        out: &mut diesel::serialize::Output<'bytes, '_, diesel::pg::Pg>,
-    ) -> diesel::serialize::Result {
-        diesel::serialize::ToSql::<diesel::sql_types::Binary, diesel::pg::Pg>::to_sql(
-            self.0.as_slice(),
-            &mut out.reborrow(),
-        )
-    }
-}
-
-impl diesel::deserialize::FromSql<crate::schema::sql_types::NonEmptyBytea, diesel::pg::Pg>
-    for NonEmptyBytea
-{
-    fn from_sql(bytes: diesel::pg::PgValue<'_>) -> diesel::deserialize::Result<Self> {
-        let bytes: Vec<u8> = diesel::deserialize::FromSql::<
-            diesel::sql_types::Binary,
-            diesel::pg::Pg,
-        >::from_sql(bytes)?;
-        Self::try_from(bytes).map_err(|error| format!("a non_empty_bytea that {error}").into())
-    }
-}
-
 #[derive(diesel::expression::AsExpression, diesel::deserialize::FromSqlRow)]
 #[diesel(sql_type = crate::schema::sql_types::SealedSensitive)]
 #[diesel(sql_type = crate::schema::sql_types::SealedRegular)]
@@ -280,20 +211,6 @@ mod tests {
     use seal::Open as _;
     use seal::Seal as _;
     #[test]
-    fn takes_any_bytes_but_none() {
-        for bytes in [&[0][..], &[1], &[0, 0], &[0xff, 0, 0x7f]] {
-            let taken = crate::types::bytea::NonEmptyBytea::try_from(bytes.to_vec()).unwrap();
-
-            assert_eq!(&*taken, bytes);
-            assert_eq!(taken.into_vec(), bytes);
-        }
-        assert_eq!(
-            crate::types::bytea::NonEmptyBytea::try_from(Vec::new()),
-            Err(crate::types::bytea::NonEmptyByteaError)
-        );
-    }
-
-    #[test]
     fn takes_more_than_an_id_a_nonce_and_a_tag_with_its_class_id_first() {
         type Sealed = crate::types::bytea::SealedBytea<seal::Sensitive>;
 
@@ -374,10 +291,8 @@ mod tests {
 
     #[test]
     fn takes_a_tag_as_it_is() {
-        let tag = blind_index::SampleSecretLowerBlindIndex::generate(
-            &blind_index::testing::indexes(),
-            "a",
-        );
+        let tag =
+            blind_index::AdminEmailLowerBlindIndex::generate(&blind_index::testing::indexes(), "a");
         assert_eq!(&*crate::types::bytea::BlindIndex::from(&tag), tag.as_bytes());
     }
 }

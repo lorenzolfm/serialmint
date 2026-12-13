@@ -6,7 +6,6 @@ macro_rules! shapes_of_one_value {
 
 shapes_of_one_value!(
     crate::schema::sql_types::BlindIndex,
-    crate::schema::sql_types::NonEmptyBytea,
     crate::schema::sql_types::NonEmptyText,
     crate::schema::sql_types::NonNegativeBigint,
     crate::schema::sql_types::NonNegativeInteger,
