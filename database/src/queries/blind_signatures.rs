@@ -39,8 +39,6 @@ pub const BATCH_MAX: std::num::NonZeroU16 = std::num::NonZeroU16::new(100).unwra
 
 pub const BATCH_MAX_USIZE: usize = 100;
 
-pub const PRIMARY_KEY_CONSTRAINT: &str = "blind_signatures_pkey";
-
 pub const BLINDED_MESSAGES_PRIMARY_KEY_CONSTRAINT: &str = "blinded_messages_pkey";
 
 const _: () = assert!(BATCH_MAX_USIZE == 100);
