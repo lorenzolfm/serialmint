@@ -1,0 +1,6 @@
+id: no-html-comments
+valid:
+  - "<p>hello</p>"
+invalid:
+  - "<!-- a --><p>hello</p>"
+  - "<p><!-- a --></p>"

@@ -1,0 +1,5 @@
+id: no-dockerfile-comments
+valid:
+  - "FROM scratch\nCOPY a /b"
+invalid:
+  - "# a\nFROM scratch"

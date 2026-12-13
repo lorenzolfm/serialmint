@@ -9,6 +9,9 @@ let
   scanned = {
     extensions = [
       "awk"
+      "css"
+      "html"
+      "js"
       "nix"
       "proto"
       "rs"
@@ -18,10 +21,13 @@ let
       "yaml"
       "yml"
     ];
-    names = bashNames;
+    names = bashNames ++ [ "Dockerfile" ];
   };
   unscanned = {
-    extensions = [ "lock" ];
+    extensions = [
+      "lock"
+      "svg"
+    ];
     names = [ ".gitkeep" ];
   };
   patterns =
@@ -45,11 +51,14 @@ let
     builtins.toJSON {
       ruleDirs = [ "${comments}/rules" ];
       testConfigs = [ { testDir = "${comments}/rule-tests"; } ];
-      customLanguages = pkgs.lib.genAttrs [ "awk" "proto" "sql" "toml" ] (language: {
+      customLanguages = pkgs.lib.genAttrs [ "awk" "dockerfile" "proto" "sql" "toml" ] (language: {
         libraryPath = grammar language;
         extensions = [ language ];
       });
-      languageGlobs.bash = bashNames;
+      languageGlobs = {
+        bash = bashNames;
+        dockerfile = [ "Dockerfile" ];
+      };
       languageInjections = [
         {
           hostLanguage = "nix";
