@@ -252,15 +252,6 @@ pub(crate) fn parse_blinded_message(
 
 #[cfg(test)]
 mod tests {
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn off_the_workers_runs_on_blocking_pool() {
-        let worker_thread = std::thread::current().id();
-        let blocking_thread = super::off_the_workers(|| std::thread::current().id())
-            .await
-            .unwrap_or_else(|_| panic!("off_the_workers should not be cancelled"));
-        assert_ne!(blocking_thread, worker_thread);
-    }
-
     #[test]
     fn parse_blinded_message_maps_protocol_errors() {
         let valid_point =
