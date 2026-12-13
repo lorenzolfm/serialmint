@@ -60,11 +60,17 @@ unintentionally. In flake check references below, replace `<system>` with your h
   ```sh
   dev lint
   ```
-  Running `dev lint` without `--against` requires a merge base with `origin/main`. When there
-  is no merge base with `origin/main` (or to match CI), pass `--against HEAD^1`:
+  Without `--against`, `dev lint` compares with the merge base of `HEAD` and `origin/main`,
+  which is what CI compares with. CI runs `dev lint --against HEAD^1` because it checks out
+  the pull request's merge commit, whose first parent is `main`. On a local branch `HEAD^1` is
+  only the previous commit, so `buf breaking` and `one-migration` would miss earlier commits.
+  When there is no merge base with `origin/main`, name the base commit:
   ```sh
-  dev lint --against HEAD^1
+  dev lint --against origin/main
   ```
+- **Migrations only grow** (a CI-only step, with no `dev` subcommand): a change edits, deletes or
+  renames no existing file under `migrations/`, and each new migration directory sorts after
+  the newest one on `main`. Refer to [Repository Guardrails](#repository-guardrails).
 - **Migrations check**:
   ```sh
   nix build --no-update-lock-file .#checks.<system>.migrations
@@ -104,9 +110,11 @@ unintentionally. In flake check references below, replace `<system>` with your h
 
 - **Mutation testing on a diff**:
   ```sh
-  git -c core.quotepath=off diff HEAD^1 HEAD > /tmp/pull-request.diff
+  git -c core.quotepath=off diff "$(git merge-base HEAD origin/main)" HEAD \
+    > /tmp/pull-request.diff
   dev mutants --in-diff /tmp/pull-request.diff
   ```
+  CI diffs `HEAD^1 HEAD` on the pull request's merge commit, which also holds every branch change.
   CI shards across 4 workers with `--shard <n>/4 --sharding round-robin --jobs 2`.
 
 ## Site Checks (`.github/workflows/site.yml`)
@@ -119,9 +127,10 @@ unintentionally. In flake check references below, replace `<system>` with your h
   ```sh
   nix build --no-update-lock-file .#checks.<system>.lineWidth
   ```
-- **Repository lint**:
+- **Repository lint** (CI passes `--against HEAD^1` on the merge commit; locally the default
+  base matches it):
   ```sh
-  dev lint --against HEAD^1
+  dev lint
   ```
 
 ## Security Checks (`.github/workflows/security.yml`)
