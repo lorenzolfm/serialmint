@@ -1302,6 +1302,11 @@ impl FakeLightning {
         Self { state: std::sync::Mutex::new(state) }
     }
 
+    pub fn clear_failure(&self) {
+        let mut state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.fail_with = None;
+    }
+
     pub fn settle(&self, payment_hash: database::queries::mint_quotes::PaymentHash) -> u64 {
         let state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let amount = state

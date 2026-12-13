@@ -325,6 +325,10 @@ impl Served {
         }
     }
 
+    pub(crate) fn database_pool(&self) -> database::Pool {
+        self.database.pool()
+    }
+
     pub(crate) async fn look(&self) -> Result<tokio_postgres::Client, tokio_postgres::Error> {
         let (client, connection) =
             tokio_postgres::connect(self.test_database.url(), tokio_postgres::NoTls).await?;

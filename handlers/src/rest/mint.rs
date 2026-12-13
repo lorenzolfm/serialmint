@@ -1,4 +1,8 @@
-const INVOICE_WAIT_MAX: std::time::Duration = std::time::Duration::from_secs(5);
+const INVOICE_WAIT_MAX: std::time::Duration = std::time::Duration::from_secs(9);
+
+const _: () = assert!(
+    INVOICE_WAIT_MAX.as_secs() > features::mint::INVOICE_REQUEST_TIME_TO_LIVE.get().as_secs()
+);
 
 const WATCH_UPDATES_MAX: usize = 8;
 

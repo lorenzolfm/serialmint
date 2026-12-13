@@ -1,16 +1,26 @@
-async fn post_json(
+async fn post_json_response(
     served: &crate::testing::Served,
     path: &str,
     body: &serde_json::Value,
-) -> (axum::http::StatusCode, serde_json::Value) {
+) -> (axum::http::StatusCode, axum::http::HeaderMap, serde_json::Value) {
     let request = axum::http::Request::post(path)
         .header(axum::http::header::CONTENT_TYPE, "application/json")
         .body(axum::body::Body::from(body.to_string()))
         .unwrap();
     let response = served.rest(request).await;
     let status = response.status();
+    let headers = response.headers().clone();
     let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
     let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    (status, headers, json)
+}
+
+async fn post_json(
+    served: &crate::testing::Served,
+    path: &str,
+    body: &serde_json::Value,
+) -> (axum::http::StatusCode, serde_json::Value) {
+    let (status, _, json) = post_json_response(served, path, body).await;
     (status, json)
 }
 
@@ -267,13 +277,14 @@ async fn mint_routes_enforce_validation_errors_and_service_unavailable_on_lnd_fa
     assert_eq!(status, axum::http::StatusCode::BAD_REQUEST);
     assert_eq!(unknown_poll["code"], 50000);
 
-    let (status, unavailable) = post_json(
+    let (status, headers, unavailable) = post_json_response(
         &served,
         "/v1/mint/quote/bolt11",
         &serde_json::json!({ "amount": 10, "unit": "sat" }),
     )
     .await;
     assert_eq!(status, axum::http::StatusCode::SERVICE_UNAVAILABLE, "{unavailable}");
+    assert_eq!(headers.get(axum::http::header::RETRY_AFTER).unwrap(), "5");
 
     let (status, keys_body) = crate::serve::rest_keysets_tests::get_json(&served, "/v1/keys").await;
     assert_eq!(status, axum::http::StatusCode::OK);
@@ -317,8 +328,10 @@ async fn a_quote_is_refused_before_it_is_written_while_the_mint_quote_watch_is_f
         .collect();
 
     let body = serde_json::json!({ "amount": 10, "unit": "sat" });
-    let (status, refused) = post_json(&served, "/v1/mint/quote/bolt11", &body).await;
+    let (status, headers, refused) =
+        post_json_response(&served, "/v1/mint/quote/bolt11", &body).await;
     assert_eq!(status, axum::http::StatusCode::SERVICE_UNAVAILABLE, "{refused}");
+    assert_eq!(headers.get(axum::http::header::RETRY_AFTER).unwrap(), "5");
     assert_eq!(refused["message"], "invoice is not available, try again", "{refused}");
     assert_eq!(count("mint_quotes").await, 0);
     assert_eq!(count("outbox").await, 0);
@@ -394,4 +407,65 @@ async fn mint_quote_turns_paid_via_settlement_subscriber_and_watch_hub_without_c
     .await;
     assert_eq!(status, axum::http::StatusCode::OK, "{minted}");
     assert_eq!(minted["signatures"].as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn an_expired_invoice_request_does_not_create_a_late_invoice_after_lnd_recovers() {
+    let lightning = std::sync::Arc::new(serialmint::lightning::FakeLightning::failing("lnd down"));
+    let served = crate::testing::Served::start_with_lightning(std::sync::Arc::clone(&lightning))
+        .await
+        .unwrap();
+    let look = served.look().await.unwrap();
+    let pool = served.database_pool();
+
+    let features::mint::QuoteOutcome::Quoted { quote_id, .. } = database::within(
+        database::Budget::of(1),
+        features::mint::quote(&pool, database::queries::keysets::MintUnit::Sat, 10, None, None),
+    )
+    .await
+    .unwrap() else {
+        panic!("expected quote to be created");
+    };
+
+    let quote_path = format!("/v1/mint/quote/bolt11/{}", quote_id.to_hyphenated_string());
+    let poll_request =
+        axum::http::Request::get(&quote_path).body(axum::body::Body::empty()).unwrap();
+    let poll_response = served.rest(poll_request).await;
+    assert_eq!(poll_response.status(), axum::http::StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(poll_response.headers().get(axum::http::header::RETRY_AFTER).unwrap(), "5");
+
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(7);
+    loop {
+        let expired: i64 = look
+            .query_one("SELECT count(*) FROM outbox WHERE expired_at IS NOT NULL", &[])
+            .await
+            .unwrap()
+            .get(0);
+        if expired == 1 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "invoice request outbox message did not expire within TTL"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+
+    lightning.clear_failure();
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+
+    assert!(lightning.last_invoice().is_none());
+    let poll_after = axum::http::Request::get(&quote_path).body(axum::body::Body::empty()).unwrap();
+    let poll_after_response = served.rest(poll_after).await;
+    assert_eq!(poll_after_response.status(), axum::http::StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(poll_after_response.headers().get(axum::http::header::RETRY_AFTER).unwrap(), "5");
+
+    let (status, fresh_quote) = post_json(
+        &served,
+        "/v1/mint/quote/bolt11",
+        &serde_json::json!({ "amount": 10, "unit": "sat" }),
+    )
+    .await;
+    assert_eq!(status, axum::http::StatusCode::OK, "{fresh_quote}");
+    assert!(lightning.last_invoice().is_some());
 }
