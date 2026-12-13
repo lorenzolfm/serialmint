@@ -879,6 +879,8 @@ mod tests {
             indexes,
             mint_keys,
             mint_version: env!("CARGO_PKG_VERSION"),
+            operator_info: std::sync::Arc::default(),
+            unix_seconds_now: || 0,
             mint_quote_watch: features::watch::Hub::stopped(),
             melt_quote_watch: features::watch::Hub::stopped(),
             proof_state_watch: features::watch::Hub::stopped(),

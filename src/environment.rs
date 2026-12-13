@@ -27,6 +27,7 @@ pub(crate) struct Settings {
     pub(crate) lnd_macaroon: Secret<serialmint::lightning::LndMacaroon>,
     pub(crate) drain_window: crate::shutdown::DrainWindow,
     pub(crate) migrate_wait: crate::migrate::MigrateWait,
+    pub(crate) operator_info: features::info::OperatorInfo,
     pub(crate) telemetry: telemetry::Settings,
 }
 
@@ -70,6 +71,15 @@ impl Settings {
             lnd_macaroon: sources.key("LND_MACAROON")?,
             drain_window: sources.parse("DRAIN_SECONDS")?,
             migrate_wait: sources.parse("MIGRATE_WAIT_SECONDS")?,
+            operator_info: features::info::OperatorInfo {
+                description: sources.parse_if_set("MINT_DESCRIPTION")?,
+                description_long: sources.parse_if_set("MINT_DESCRIPTION_LONG")?,
+                contact: sources.parse_if_set("MINT_CONTACT")?,
+                motd: sources.parse_if_set("MINT_MOTD")?,
+                icon_url: sources.parse_if_set("MINT_ICON_URL")?,
+                urls: sources.parse_if_set("MINT_URLS")?,
+                tos_url: sources.parse_if_set("MINT_TOS_URL")?,
+            },
             telemetry: telemetry::Settings {
                 service_name: env!("CARGO_PKG_NAME").to_owned(),
                 service_version: sources.take("SERVICE_VERSION")?.as_str().to_owned(),
@@ -177,6 +187,7 @@ const _: fn(&Settings, &Entry) = |settings, entry| {
         lnd_macaroon,
         drain_window: _,
         migrate_wait: _,
+        operator_info: _,
         telemetry:
             telemetry::Settings {
                 service_name: _,
@@ -258,6 +269,17 @@ impl<P: Process> Sources<P> {
             return Ok(None);
         };
         value.parse().map(Some).map_err(|error| format!("{key}={}: {error}", value.as_str()))
+    }
+
+    fn parse_if_set<T: std::str::FromStr<Err: std::fmt::Display>>(
+        &mut self,
+        key: &str,
+    ) -> Result<Option<T>, String> {
+        match self.lookup(key)? {
+            None => Ok(None),
+            Some((value, _)) if value.is_empty() => Err(format!("{key}: empty")),
+            Some((value, _)) => value.parse().map(Some).map_err(|error| format!("{key}: {error}")),
+        }
     }
 
     fn optional_secret<T: std::str::FromStr<Err: std::fmt::Display>>(
@@ -492,6 +514,80 @@ mod tests {
         assert_eq!(settings.trusted_proxies, features::forwarded::TrustedProxies::none());
         assert_eq!(settings.relying_party.id(), "localhost");
         assert_eq!(settings.relying_party.origin(), "http://localhost");
+    }
+
+    #[test]
+    fn the_operator_info_is_unset_unless_set_and_read_whole_when_set() {
+        let read = |pairs: &[(&str, &str)]| {
+            let database = [("DATABASE_URL", "postgres://localhost/serialmint")];
+            let pairs: Vec<_> = database.iter().chain(pairs).copied().collect();
+            crate::environment::Settings::from_sources(crate::environment::Sources {
+                files: files(include_str!("../.env")),
+                process: process(&pairs),
+            })
+            .map(|settings| settings.operator_info)
+        };
+
+        assert_eq!(read(&[]).unwrap(), features::info::OperatorInfo::default());
+        let every = [
+            ("MINT_DESCRIPTION", "A Cashu mint"),
+            ("MINT_DESCRIPTION_LONG", "A Cashu mint, on Lightning, for sats"),
+            ("MINT_CONTACT", "email:operator@example.com,nostr:npub1operator"),
+            ("MINT_MOTD", "Maintenance at noon"),
+            ("MINT_ICON_URL", "https://mint.example.com/icon.svg"),
+            ("MINT_URLS", "https://mint.example.com,http://mintxyz.onion"),
+            ("MINT_TOS_URL", "https://mint.example.com/tos"),
+        ];
+        let expected = features::info::OperatorInfo {
+            description: Some("A Cashu mint".parse().unwrap()),
+            description_long: Some("A Cashu mint, on Lightning, for sats".parse().unwrap()),
+            contact: Some("email:operator@example.com,nostr:npub1operator".parse().unwrap()),
+            motd: Some("Maintenance at noon".parse().unwrap()),
+            icon_url: Some("https://mint.example.com/icon.svg".parse().unwrap()),
+            urls: Some("https://mint.example.com,http://mintxyz.onion".parse().unwrap()),
+            tos_url: Some("https://mint.example.com/tos".parse().unwrap()),
+        };
+        assert_eq!(read(&every).unwrap(), expected);
+
+        for (key, _) in every {
+            assert_eq!(read(&[(key, "")]).unwrap_err(), format!("{key}: empty"));
+        }
+    }
+
+    #[test]
+    fn an_operator_info_setting_past_its_bound_fails_the_boot() {
+        let over = |bytes_max: usize| "x".repeat(bytes_max + 1);
+        let long_url = format!("https://example.com/{}", over(features::info::URL_BYTES_MAX));
+        let many_urls = (0..=features::info::URLS_MAX)
+            .map(|index| format!("https://example.com/{index}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let many_contacts = (0..=features::info::CONTACTS_MAX)
+            .map(|index| format!("email:{index}@example.com"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let refused = [
+            ("MINT_DESCRIPTION", over(features::info::DESCRIPTION_BYTES_MAX)),
+            ("MINT_DESCRIPTION_LONG", over(features::info::DESCRIPTION_LONG_BYTES_MAX)),
+            ("MINT_MOTD", over(features::info::MOTD_BYTES_MAX)),
+            ("MINT_ICON_URL", long_url.clone()),
+            ("MINT_TOS_URL", long_url.clone()),
+            ("MINT_URLS", long_url),
+            ("MINT_URLS", many_urls),
+            ("MINT_CONTACT", many_contacts),
+            ("MINT_CONTACT", format!("email:{}", over(features::info::CONTACT_INFO_BYTES_MAX))),
+        ];
+        for (key, value) in refused {
+            let pairs = [("DATABASE_URL", "postgres://localhost/serialmint"), (key, &value)];
+            let error = crate::environment::Settings::from_sources(crate::environment::Sources {
+                files: files(include_str!("../.env")),
+                process: process(&pairs),
+            })
+            .err()
+            .unwrap();
+            assert!(error.starts_with(&format!("{key}: ")), "{error}");
+            assert!(error.contains(" at most "), "{error}");
+        }
     }
 
     #[test]
