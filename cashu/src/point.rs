@@ -144,6 +144,12 @@ impl Point {
     }
 }
 
+impl std::hash::Hash for Point {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.to_compressed_bytes().hash(state);
+    }
+}
+
 impl std::str::FromStr for Point {
     type Err = PointHexError;
 

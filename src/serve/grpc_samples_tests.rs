@@ -311,6 +311,28 @@ async fn names_the_first_field_that_breaks_its_rule() {
     );
 }
 
+const MESSAGE_BYTES_MAX: usize = 64 * 1024;
+
+#[tokio::test]
+async fn takes_a_message_up_to_the_limit_and_refuses_one_past_it() {
+    let served = crate::testing::Served::start().await.unwrap();
+    let mut client = client(&served).await.unwrap();
+    let look = served.look().await.unwrap();
+    let length = prost::Message::encoded_len(&taken());
+    let text = "a".repeat(MESSAGE_BYTES_MAX - length - 1);
+    let at_limit = crate::proto::CreateSampleRequest { non_empty_text: text.clone(), ..taken() };
+    assert_eq!(prost::Message::encoded_len(&at_limit), MESSAGE_BYTES_MAX);
+    let past = crate::proto::CreateSampleRequest { non_empty_text: format!("{text}a"), ..taken() };
+    assert_eq!(prost::Message::encoded_len(&past), MESSAGE_BYTES_MAX + 1);
+
+    let status = client.create_sample(past).await.unwrap_err();
+    assert_eq!(status.code(), tonic::Code::OutOfRange, "{status:?}");
+    assert_eq!(stored(&look).await.unwrap(), Vec::new());
+
+    let taken = client.create_sample(at_limit).await.unwrap().into_sample();
+    assert_eq!(stored(&look).await.unwrap(), [taken]);
+}
+
 const CASES: u32 = 256;
 
 const STORE_TAKES: &str = "SELECT ''::text, $1::text::non_empty_text::text,
@@ -662,7 +684,7 @@ async fn a_watch_past_the_most_is_refused_as_resource_exhausted_until_one_ends()
     let mut client = client(&served).await.unwrap();
     let created = client.create_sample(taken()).await.unwrap().into_sample();
     let mut open = Vec::new();
-    for _ in 0..crate::testing::STREAMS_MAX.get() {
+    for _ in 0..crate::testing::STREAMS_PER_HUB_MAX.get() {
         let mut watching = client.watch_sample(watch(&created.public_id)).await.unwrap();
         assert!(next_message(watching.get_mut()).await.unwrap().is_some());
         open.push(watching);

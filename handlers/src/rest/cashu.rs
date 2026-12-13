@@ -4,12 +4,14 @@ pub(crate) enum CashuProtocolError {
     ProofsAlreadySpent,
     ProofsPending,
     OutputsAlreadySigned,
+    OutputsPending,
     TransactionUnbalanced,
     AmountOutOfRange,
     DuplicateInputs,
     DuplicateOutputs,
     MultipleUnits,
     UnitMismatch,
+    AmountlessNotSupported,
     UnitUnsupported,
     MaxInputsExceeded,
     MaxOutputsExceeded,
@@ -17,7 +19,12 @@ pub(crate) enum CashuProtocolError {
     InactiveKeyset,
     QuoteNotPaid,
     QuoteAlreadyIssued,
+    LightningPaymentFailed,
+    QuotePending,
+    InvoiceAlreadyPaid,
     QuoteExpired,
+    InvalidMintSignature,
+    InvalidMintPubkey,
     UnknownQuote,
 }
 
@@ -28,12 +35,14 @@ impl CashuProtocolError {
             Self::ProofsAlreadySpent => 11001,
             Self::ProofsPending => 11002,
             Self::OutputsAlreadySigned => 11003,
+            Self::OutputsPending => 11004,
             Self::TransactionUnbalanced => 11005,
             Self::AmountOutOfRange => 11006,
             Self::DuplicateInputs => 11007,
             Self::DuplicateOutputs => 11008,
             Self::MultipleUnits => 11009,
             Self::UnitMismatch => 11010,
+            Self::AmountlessNotSupported => 11011,
             Self::UnitUnsupported => 11013,
             Self::MaxInputsExceeded => 11014,
             Self::MaxOutputsExceeded => 11015,
@@ -41,7 +50,12 @@ impl CashuProtocolError {
             Self::InactiveKeyset => 12002,
             Self::QuoteNotPaid => 20001,
             Self::QuoteAlreadyIssued => 20002,
+            Self::LightningPaymentFailed => 20004,
+            Self::QuotePending => 20005,
+            Self::InvoiceAlreadyPaid => 20006,
             Self::QuoteExpired => 20007,
+            Self::InvalidMintSignature => 20008,
+            Self::InvalidMintPubkey => 20009,
             Self::UnknownQuote => 50000,
         }
     }
@@ -52,12 +66,14 @@ impl CashuProtocolError {
             Self::ProofsAlreadySpent => "proofs already spent",
             Self::ProofsPending => "proofs are pending",
             Self::OutputsAlreadySigned => "outputs already signed",
+            Self::OutputsPending => "outputs are pending",
             Self::TransactionUnbalanced => "transaction is not balanced",
             Self::AmountOutOfRange => "amount outside of limit range",
             Self::DuplicateInputs => "duplicate inputs provided",
             Self::DuplicateOutputs => "duplicate outputs provided",
             Self::MultipleUnits => "inputs or outputs of multiple units",
             Self::UnitMismatch => "inputs and outputs not of same unit",
+            Self::AmountlessNotSupported => "amountless invoice is not supported",
             Self::UnitUnsupported => "unit in request is not supported",
             Self::MaxInputsExceeded => "max inputs exceeded",
             Self::MaxOutputsExceeded => "max outputs exceeded",
@@ -65,7 +81,12 @@ impl CashuProtocolError {
             Self::InactiveKeyset => "keyset is inactive, cannot sign messages",
             Self::QuoteNotPaid => "quote request is not paid",
             Self::QuoteAlreadyIssued => "quote has already been issued",
+            Self::LightningPaymentFailed => "lightning payment failed",
+            Self::QuotePending => "quote is pending",
+            Self::InvoiceAlreadyPaid => "invoice already paid",
             Self::QuoteExpired => "quote is expired",
+            Self::InvalidMintSignature => "signature for mint request invalid",
+            Self::InvalidMintPubkey => "invalid public key for mint quote",
             Self::UnknownQuote => "unknown quote",
         }
     }
@@ -121,6 +142,43 @@ impl axum::response::IntoResponse for CashuRefusal {
             Self::Transport(refusal) => refusal.into_response(),
         }
     }
+}
+
+#[derive(serde::Deserialize)]
+pub(crate) struct ProofBody {
+    pub(crate) amount: u64,
+    #[serde(rename = "id")]
+    pub(crate) keyset_id: String,
+    pub(crate) secret: String,
+    #[serde(rename = "C")]
+    pub(crate) signature: String,
+    #[serde(default)]
+    pub(crate) witness: Option<String>,
+}
+
+pub(crate) fn parse_proof(body: ProofBody) -> Result<features::swap::ProofInput, CashuRefusal> {
+    let Ok(amount) = database::queries::Denomination::new(body.amount) else {
+        return Err(CashuRefusal::protocol(CashuProtocolError::ProofVerificationFailed));
+    };
+    let Ok(keyset_id) = cashu::KeysetId::from_hex(&body.keyset_id) else {
+        return Err(CashuRefusal::protocol(CashuProtocolError::UnknownKeyset));
+    };
+    let Ok(secret) = database::queries::proofs::ProofSecret::try_from(body.secret) else {
+        return Err(CashuRefusal::protocol(CashuProtocolError::ProofVerificationFailed));
+    };
+    let Ok(signature) = cashu::Point::from_hex(&body.signature) else {
+        return Err(CashuRefusal::protocol(CashuProtocolError::ProofVerificationFailed));
+    };
+    let witness = match body.witness {
+        Some(text) => match database::queries::proofs::ProofWitness::try_from(text) {
+            Ok(witness) => Some(witness),
+            Err(_) => {
+                return Err(CashuRefusal::protocol(CashuProtocolError::ProofVerificationFailed));
+            },
+        },
+        None => None,
+    };
+    Ok(features::swap::ProofInput { amount, keyset_id, secret, signature, witness })
 }
 
 #[derive(serde::Deserialize, serde::Serialize)]
@@ -238,5 +296,19 @@ mod tests {
             super::parse_blinded_message(&bad_point),
             Err(super::CashuRefusal::Protocol(super::CashuProtocolError::ProofVerificationFailed))
         ));
+    }
+
+    #[test]
+    fn nut20_protocol_errors_report_expected_codes_and_details() {
+        assert_eq!(super::CashuProtocolError::InvalidMintSignature.code(), 20008);
+        assert_eq!(
+            super::CashuProtocolError::InvalidMintSignature.detail(),
+            "signature for mint request invalid"
+        );
+        assert_eq!(super::CashuProtocolError::InvalidMintPubkey.code(), 20009);
+        assert_eq!(
+            super::CashuProtocolError::InvalidMintPubkey.detail(),
+            "invalid public key for mint quote"
+        );
     }
 }

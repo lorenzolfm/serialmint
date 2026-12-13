@@ -5,18 +5,20 @@ const WATCH_UPDATES_MAX: usize = 8;
 const PAYMENT_METHOD_BOLT11: &str = "bolt11";
 
 pub(crate) fn routes() -> crate::rest::budgeted::BudgetedRouter<crate::state::AppState> {
-    let quote_creation_and_mint = crate::rest::budgeted::BudgetedRouter::new(
+    let mint_route = crate::rest::budgeted::BudgetedRouter::new(
+        database::Budget::of(3),
+        axum::Router::new().route("/v1/mint/bolt11", axum::routing::post(post_mint)),
+    );
+    let quote_creation = crate::rest::budgeted::BudgetedRouter::new(
         database::Budget::of(2),
-        axum::Router::new()
-            .route("/v1/mint/quote/bolt11", axum::routing::post(post_mint_quote))
-            .route("/v1/mint/bolt11", axum::routing::post(post_mint)),
+        axum::Router::new().route("/v1/mint/quote/bolt11", axum::routing::post(post_mint_quote)),
     );
     let quote_lookup = crate::rest::budgeted::BudgetedRouter::new(
         database::Budget::of(1),
         axum::Router::new()
             .route("/v1/mint/quote/bolt11/{quote}", axum::routing::get(get_mint_quote)),
     );
-    quote_creation_and_mint.merge(quote_lookup)
+    mint_route.merge(quote_creation).merge(quote_lookup)
 }
 
 #[derive(serde::Deserialize)]
@@ -25,10 +27,12 @@ struct PostMintQuoteBolt11Request {
     unit: String,
     #[serde(default)]
     description: Option<String>,
+    #[serde(default)]
+    pubkey: Option<String>,
 }
 
 #[derive(serde::Serialize)]
-struct PostMintQuoteBolt11Response {
+pub(crate) struct PostMintQuoteBolt11Response {
     quote: String,
     request: String,
     amount: u64,
@@ -39,12 +43,16 @@ struct PostMintQuoteBolt11Response {
     updated_at: i64,
     state: &'static str,
     expiry: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pubkey: Option<String>,
 }
 
 #[derive(serde::Deserialize)]
 struct PostMintBolt11Request {
     quote: String,
     outputs: Vec<crate::rest::cashu::BlindedMessageBody>,
+    #[serde(default)]
+    signature: Option<String>,
 }
 
 #[derive(serde::Serialize)]
@@ -52,7 +60,7 @@ struct PostMintBolt11Response {
     signatures: Vec<crate::rest::cashu::BlindSignatureBody>,
 }
 
-fn format_quote_response(
+pub(crate) fn format_quote_response(
     quote_id: features::mint::QuoteId,
     quote: &database::queries::mint_quotes::MintQuote,
 ) -> Option<PostMintQuoteBolt11Response> {
@@ -81,6 +89,7 @@ fn format_quote_response(
         updated_at: quote.updated_at().unix_timestamp(),
         state: features::mint::MintQuoteState::from_quote(quote).as_str(),
         expiry: quote.expires_at().unix_timestamp(),
+        pubkey: quote.pubkey().map(|point| point.to_hex()),
     })
 }
 
@@ -107,8 +116,26 @@ async fn post_mint_quote(
         },
     };
 
+    let pubkey = match body.pubkey {
+        None => None,
+        Some(raw) => {
+            let Ok(point) = cashu::Point::from_hex(&raw) else {
+                return Err(crate::rest::cashu::CashuRefusal::protocol(
+                    crate::rest::cashu::CashuProtocolError::InvalidMintPubkey,
+                ));
+            };
+            Some(point)
+        },
+    };
+
+    let Ok(permit) = features::mint::reserve_watch(&state.mint_quote_watch) else {
+        return Err(crate::rest::cashu::CashuRefusal::service_unavailable(
+            "invoice is not available, try again",
+        ));
+    };
+
     let (quote_id, created) =
-        match features::mint::quote(&state.database, unit, body.amount, description)
+        match features::mint::quote(&state.database, unit, body.amount, description, pubkey)
             .await
             .map_err(|error| crate::rest::cashu::CashuRefusal::database(&error))?
         {
@@ -120,10 +147,10 @@ async fn post_mint_quote(
             },
         };
 
-    let opened =
-        features::mint::watch(&state.database, &state.mint_quote_watch, created.quote_digest())
-            .await
-            .map_err(|error| crate::rest::cashu::CashuRefusal::database(&error))?;
+    let opened = permit
+        .open(&state.database, created.quote_digest())
+        .await
+        .map_err(|error| crate::rest::cashu::CashuRefusal::database(&error))?;
 
     let (first, mut watcher) = match opened {
         features::watch::Opened::Watching { first, watcher } => (first, watcher),
@@ -222,25 +249,28 @@ async fn post_mint(
     })
     .await??;
 
-    let outcome = features::mint::mint(&state.database, &state.mint_keys, quote_id, outputs)
-        .await
-        .map_err(|error| match error {
-            features::mint::MintError::Database(database_error) => {
-                crate::rest::cashu::CashuRefusal::database(&database_error)
-            },
-            features::mint::MintError::Derivation(derivation_error) => {
-                tracing::error!(error = %derivation_error, "mint keyset derivation failed");
-                crate::rest::cashu::CashuRefusal::internal()
-            },
-            features::mint::MintError::Dleq(dleq_error) => {
-                tracing::error!(error = %dleq_error, "mint DLEQ proving failed");
-                crate::rest::cashu::CashuRefusal::internal()
-            },
-            features::mint::MintError::CryptoCancelled(cancel_error) => {
-                tracing::error!(error = %cancel_error, "mint cryptography task was cancelled");
-                crate::rest::cashu::CashuRefusal::internal()
-            },
-        })?;
+    let signature = parse_optional_signature(body.signature)?;
+
+    let outcome =
+        features::mint::mint(&state.database, &state.mint_keys, quote_id, outputs, signature)
+            .await
+            .map_err(|error| match error {
+                features::mint::MintError::Database(database_error) => {
+                    crate::rest::cashu::CashuRefusal::database(&database_error)
+                },
+                features::mint::MintError::Derivation(derivation_error) => {
+                    tracing::error!(error = %derivation_error, "mint keyset derivation failed");
+                    crate::rest::cashu::CashuRefusal::internal()
+                },
+                features::mint::MintError::Dleq(dleq_error) => {
+                    tracing::error!(error = %dleq_error, "mint DLEQ proving failed");
+                    crate::rest::cashu::CashuRefusal::internal()
+                },
+                features::mint::MintError::CryptoCancelled(cancel_error) => {
+                    tracing::error!(error = %cancel_error, "mint cryptography task was cancelled");
+                    crate::rest::cashu::CashuRefusal::internal()
+                },
+            })?;
 
     match outcome {
         features::mint::MintOutcome::Minted(signatures) => {
@@ -274,6 +304,11 @@ async fn post_mint(
                 crate::rest::cashu::CashuProtocolError::QuoteAlreadyIssued,
             ))
         },
+        features::mint::MintOutcome::InvalidSignature => {
+            Err(crate::rest::cashu::CashuRefusal::protocol(
+                crate::rest::cashu::CashuProtocolError::InvalidMintSignature,
+            ))
+        },
         features::mint::MintOutcome::UnknownKeyset => {
             Err(crate::rest::cashu::CashuRefusal::protocol(
                 crate::rest::cashu::CashuProtocolError::UnknownKeyset,
@@ -299,5 +334,47 @@ async fn post_mint(
                 crate::rest::cashu::CashuProtocolError::OutputsAlreadySigned,
             ))
         },
+        features::mint::MintOutcome::OutputsPending => {
+            Err(crate::rest::cashu::CashuRefusal::protocol(
+                crate::rest::cashu::CashuProtocolError::OutputsPending,
+            ))
+        },
+    }
+}
+
+fn parse_optional_signature(
+    signature: Option<String>,
+) -> Result<Option<cashu::SchnorrSignature>, crate::rest::cashu::CashuRefusal> {
+    match signature {
+        None => Ok(None),
+        Some(raw) if raw.is_empty() => Ok(None),
+        Some(raw) => cashu::SchnorrSignature::from_hex(&raw).map(Some).map_err(|_| {
+            crate::rest::cashu::CashuRefusal::protocol(
+                crate::rest::cashu::CashuProtocolError::InvalidMintSignature,
+            )
+        }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn optional_mint_signature_treats_none_and_empty_as_absent_and_parses_hex() {
+        assert!(matches!(super::parse_optional_signature(None), Ok(None)));
+        assert!(matches!(super::parse_optional_signature(Some(String::new())), Ok(None)));
+
+        let secret = cashu::SecretKey::from_bytes(&[0x42; 32]).unwrap();
+        let signature = cashu::sign_schnorr_message(&secret, b"mint-signature");
+        assert!(matches!(
+            super::parse_optional_signature(Some(signature.to_hex())),
+            Ok(Some(parsed)) if parsed == signature
+        ));
+
+        assert!(matches!(
+            super::parse_optional_signature(Some("not-hex".to_owned())),
+            Err(crate::rest::cashu::CashuRefusal::Protocol(
+                crate::rest::cashu::CashuProtocolError::InvalidMintSignature
+            ))
+        ));
     }
 }

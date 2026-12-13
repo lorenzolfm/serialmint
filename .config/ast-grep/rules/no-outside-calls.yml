@@ -38,7 +38,8 @@ utils:
       - regex: ^(bool|char|f32|f64|i8|i16|i32|i64|i128|isize|str|u8|u16|u32|u64|u128|usize)$
       - regex: ^(clippy|rustfmt)$
       - regex: ^(aes_gcm|argon2|axum|base64|blind_index|cashu|ctutils|database|ed25519_dalek)$
-      - regex: ^(features|getrandom|hmac|indexmap|k256|keytext|opentelemetry|p256|password)$
+      - regex: ^(features|getrandom|hmac|indexmap|k256|keytext|lightning_invoice)$
+      - regex: ^(opentelemetry|p256|password)$
       - regex: ^(prost|prost_types|seal|serde|serde_json|sha1|sha2|stop|telemetry|time)$
       - regex: ^(tokio|tokio_util|tonic|tonic_prost|totp|tower|tracing|uuid|webauthn|zeroize)$
   std-forbidden-module:

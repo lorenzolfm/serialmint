@@ -5,6 +5,7 @@ pub use self::cashu_types::Denomination;
 pub use self::cashu_types::DenominationError;
 pub use self::cashu_types::NonEmptyBatch;
 pub use self::cashu_types::NonEmptyBatchError;
+pub use self::cashu_types::RequestDigest;
 
 pub mod admin_logs;
 pub mod admin_passkey_challenges;
@@ -22,6 +23,7 @@ pub mod crons;
 pub mod key_checks;
 pub mod keysets;
 pub mod lightning_cursor;
+pub mod melt_quotes;
 pub mod mint_quotes;
 pub mod outbox;
 pub mod proofs;

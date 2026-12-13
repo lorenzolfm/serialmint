@@ -1,12 +1,75 @@
 use prost::Message as _;
 
+mod grpc_limit;
 mod limit;
 
 const CLIENT_CONNECTIONS_MAX: usize = 512;
 
 const CLIENT_WAIT_MAX: std::time::Duration = std::time::Duration::from_secs(10);
 
+const HTTP2_KEEPALIVE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
+
+const HTTP2_KEEPALIVE_TIMEOUT: std::time::Duration = CLIENT_WAIT_MAX;
+
+const TCP_KEEPALIVE: std::time::Duration = std::time::Duration::from_secs(60);
+
+const PUBLIC_STREAMS_PER_CONNECTION_MAX: std::num::NonZeroU32 =
+    std::num::NonZeroU32::new(128).unwrap();
+
 const _: () = assert!(CLIENT_WAIT_MAX.as_nanos() < crate::shutdown::WAIT_MIN.as_nanos());
+
+#[derive(Clone, Copy)]
+struct GrpcLimits {
+    connections_max: std::num::NonZeroUsize,
+    handshake_timeout: std::time::Duration,
+    http2_keepalive_interval: std::time::Duration,
+    http2_keepalive_timeout: std::time::Duration,
+    tcp_keepalive: std::time::Duration,
+    streams_per_connection_max: std::num::NonZeroU32,
+}
+
+impl GrpcLimits {
+    const fn new(
+        connections_max: std::num::NonZeroUsize,
+        handshake_timeout: std::time::Duration,
+        http2_keepalive_interval: std::time::Duration,
+        http2_keepalive_timeout: std::time::Duration,
+        tcp_keepalive: std::time::Duration,
+        streams_per_connection_max: std::num::NonZeroU32,
+    ) -> Self {
+        assert!(connections_max.get() <= tokio::sync::Semaphore::MAX_PERMITS);
+        assert!(!handshake_timeout.is_zero());
+        assert!(!http2_keepalive_interval.is_zero());
+        assert!(!http2_keepalive_timeout.is_zero());
+        assert!(!tcp_keepalive.is_zero());
+        Self {
+            connections_max,
+            handshake_timeout,
+            http2_keepalive_interval,
+            http2_keepalive_timeout,
+            tcp_keepalive,
+            streams_per_connection_max,
+        }
+    }
+
+    const PUBLIC: Self = Self::new(
+        std::num::NonZeroUsize::new(CLIENT_CONNECTIONS_MAX).unwrap(),
+        CLIENT_WAIT_MAX,
+        HTTP2_KEEPALIVE_INTERVAL,
+        HTTP2_KEEPALIVE_TIMEOUT,
+        TCP_KEEPALIVE,
+        PUBLIC_STREAMS_PER_CONNECTION_MAX,
+    );
+
+    const ADMIN: Self = Self::new(
+        std::num::NonZeroUsize::new(CLIENT_CONNECTIONS_MAX).unwrap(),
+        CLIENT_WAIT_MAX,
+        HTTP2_KEEPALIVE_INTERVAL,
+        HTTP2_KEEPALIVE_TIMEOUT,
+        TCP_KEEPALIVE,
+        handlers::grpc::admin::STREAMS_PER_CONNECTION_MAX,
+    );
+}
 
 fn methods(reflected: &[&'static [u8]]) -> Vec<String> {
     let mut methods = Vec::new();
@@ -47,8 +110,15 @@ pub(crate) async fn grpc(
     shutdown: impl Future<Output = ()>,
 ) -> Result<(), stop::Error> {
     let routes = handlers::grpc::routes(state);
-    serve_routes(listener, handlers::proto::FILE_DESCRIPTOR_SET, routes, None, draining, shutdown)
-        .await
+    serve_routes(
+        listener,
+        handlers::proto::FILE_DESCRIPTOR_SET,
+        routes,
+        GrpcLimits::PUBLIC,
+        draining,
+        shutdown,
+    )
+    .await
 }
 
 pub(crate) async fn admin_grpc(
@@ -58,10 +128,9 @@ pub(crate) async fn admin_grpc(
     shutdown: impl Future<Output = ()>,
 ) -> Result<(), stop::Error> {
     let descriptors = handlers::proto::admin::FILE_DESCRIPTOR_SET;
-    let streams = Some(handlers::grpc::admin::STREAMS_PER_CONNECTION_MAX);
     handlers::grpc::admin::routes(state)
         .serve_with(|routes| {
-            serve_routes(listener, descriptors, routes, streams, draining, shutdown)
+            serve_routes(listener, descriptors, routes, GrpcLimits::ADMIN, draining, shutdown)
         })
         .await
 }
@@ -70,7 +139,7 @@ async fn serve_routes(
     listener: tokio::net::TcpListener,
     descriptors: &'static [u8],
     routes: tonic::service::Routes,
-    streams_per_connection_max: Option<std::num::NonZeroU32>,
+    limits: GrpcLimits,
     draining: stop::Draining,
     shutdown: impl Future<Output = ()>,
 ) -> Result<(), stop::Error> {
@@ -83,7 +152,8 @@ async fn serve_routes(
     }
     let health_service = tonic_health::pb::health_server::HealthServer::new(
         tonic_health::server::HealthService::from_health_reporter(reporter.clone()),
-    );
+    )
+    .max_decoding_message_size(handlers::grpc::MESSAGE_BYTES_MAX.get());
     let shutdown = async move {
         draining.begun().await;
         for name in names(&service_names) {
@@ -99,13 +169,23 @@ async fn serve_routes(
     for descriptors in reflected {
         reflection = reflection.register_encoded_file_descriptor_set(descriptors);
     }
-    let reflection = reflection.build_v1()?;
+    let reflection =
+        reflection.build_v1()?.max_decoding_message_size(handlers::grpc::MESSAGE_BYTES_MAX.get());
     let routes = routes.add_service(health_service).add_service(reflection);
 
-    let incoming = tonic::transport::server::TcpIncoming::from(listener).with_nodelay(Some(true));
+    assert!(!limits.http2_keepalive_interval.is_zero());
+    assert!(!limits.http2_keepalive_timeout.is_zero());
+    let incoming = crate::serve::grpc_limit::LimitedIncoming::new(
+        listener,
+        limits.connections_max,
+        limits.handshake_timeout,
+        limits.tcp_keepalive,
+    );
 
     tonic::transport::Server::builder()
-        .max_concurrent_streams(streams_per_connection_max.map(std::num::NonZeroU32::get))
+        .http2_keepalive_interval(Some(limits.http2_keepalive_interval))
+        .http2_keepalive_timeout(Some(limits.http2_keepalive_timeout))
+        .max_concurrent_streams(Some(limits.streams_per_connection_max.get()))
         .layer(telemetry::Requests::grpc(&telemetry::meter(), methods(&reflected)))
         .layer(AttachPeerAddress)
         .add_routes(routes)
@@ -208,9 +288,15 @@ async fn serve_on(
 #[cfg(test)]
 mod admin_tests;
 #[cfg(test)]
+mod grpc_limit_tests;
+#[cfg(test)]
 mod grpc_samples_tests;
 #[cfg(test)]
+mod rest_followups_tests;
+#[cfg(test)]
 mod rest_keysets_tests;
+#[cfg(test)]
+mod rest_melt_tests;
 #[cfg(test)]
 mod rest_mint_tests;
 #[cfg(test)]

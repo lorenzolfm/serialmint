@@ -277,7 +277,17 @@ async fn a_task_stuck_past_the_deadline_is_named_and_the_exit_is_non_zero() {
     let mut booted =
         crate::booted::Booted::start_on_its_own("a_task_stuck_past_the_deadline", &environment)
             .await;
-    let mut silent = tokio::net::TcpStream::connect(booted.grpc_address).await.unwrap();
+    let mut reflection =
+        tonic_reflection::pb::v1::server_reflection_client::ServerReflectionClient::new(
+            booted.channel().await,
+        );
+    let (hold, requests) =
+        tokio::sync::mpsc::channel::<tonic_reflection::pb::v1::ServerReflectionRequest>(1);
+    let mut stream = reflection
+        .server_reflection_info(tokio_stream::wrappers::ReceiverStream::new(requests))
+        .await
+        .unwrap()
+        .into_inner();
     let statuses = health(booted.channel().await).await;
     assert!(
         statuses.iter().all(
@@ -297,7 +307,8 @@ async fn a_task_stuck_past_the_deadline_is_named_and_the_exit_is_non_zero() {
     let logs = collector.logs();
     let stopped = logs.iter().filter(|(_, record)| crate::collector::body(record) == "stopped");
     assert_eq!(stopped.count(), 1, "{logs:?}");
-    silent.shutdown().await.unwrap();
+    drop(hold);
+    drop(stream.message().await);
 }
 
 async fn sessions(client: &tokio_postgres::Client) -> i64 {

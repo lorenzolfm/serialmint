@@ -24,6 +24,7 @@ async fn mint_quote_lifecycle_and_lightning_cursor_advance_monotonically() {
     let amount = database::types::PositiveBigint::try_from(100).unwrap();
     let description =
         database::queries::mint_quotes::QuoteDescription::new("espresso".to_owned()).unwrap();
+    let pubkey = cashu::SecretKey::from_bytes(&[0x33; 32]).unwrap().public_key();
     let created = database
         .write(async move |connection| {
             database::queries::mint_quotes::create(
@@ -32,6 +33,7 @@ async fn mint_quote_lifecycle_and_lightning_cursor_advance_monotonically() {
                 database::queries::keysets::MintUnit::Sat,
                 amount,
                 Some(&description),
+                Some(pubkey),
                 std::time::Duration::from_mins(10),
             )
             .await
@@ -41,6 +43,7 @@ async fn mint_quote_lifecycle_and_lightning_cursor_advance_monotonically() {
     assert_eq!(created.quote_digest(), digest);
     assert_eq!(created.amount().get(), 100);
     assert_eq!(created.description(), Some("espresso"));
+    assert_eq!(created.pubkey(), Some(pubkey));
     assert_eq!(created.updated_at(), fixed);
 
     let invoice =
@@ -76,15 +79,21 @@ async fn mint_quote_lifecycle_and_lightning_cursor_advance_monotonically() {
         found_by_hash,
         vec![database::queries::mint_quotes::MintQuote::from(with_invoice.clone())]
     );
+    assert_eq!(found_by_hash[0].pubkey(), Some(pubkey));
 
     let with_invoice_for_paid = with_invoice.clone();
     let paid = database
         .write(async move |connection| {
-            database::queries::mint_quotes::mark_paid(connection, &with_invoice_for_paid, amount)
-                .await
+            let updates = database::queries::NonEmptyBatch::try_from_vec(vec![(
+                &with_invoice_for_paid,
+                amount,
+            )])
+            .unwrap();
+            database::queries::mint_quotes::mark_paid(connection, &updates).await
         })
         .await
         .unwrap();
+    let [paid] = <[_; 1]>::try_from(paid).unwrap();
     assert_eq!(paid.amount_paid().get(), 100);
     assert_eq!(paid.mintable_amount().get(), 100);
     assert!(paid.updated_at().unix_timestamp() > with_invoice.updated_at().unix_timestamp());
@@ -203,4 +212,124 @@ async fn concurrent_lightning_cursor_first_advances_all_succeed_monotonically() 
         .unwrap()
         .unwrap();
     assert_eq!(final_cursor.settle_index().get(), u64::try_from(workers).unwrap());
+}
+
+#[tokio::test]
+async fn a_paid_batch_keeps_its_order_and_an_already_paid_quote_rolls_it_back() {
+    let test_database = database::testing::test_database().await;
+    let clock_unix = std::sync::Arc::new(std::sync::atomic::AtomicI64::new(1_762_600_000));
+    let clock_read = std::sync::Arc::clone(&clock_unix);
+    let clock = std::sync::Arc::new(move || {
+        time::OffsetDateTime::from_unix_timestamp(
+            clock_read.load(std::sync::atomic::Ordering::SeqCst),
+        )
+        .unwrap()
+    });
+    let database = database::testing::pool_with_clock(
+        test_database.url(),
+        std::num::NonZeroU16::new(2).unwrap(),
+        CONNECTION_WAIT_MAX,
+        clock,
+    )
+    .unwrap();
+
+    let mut unpaid_quotes = Vec::new();
+    for index in 0_u8..5 {
+        let now = time::OffsetDateTime::from_unix_timestamp(
+            clock_unix.load(std::sync::atomic::Ordering::SeqCst),
+        )
+        .unwrap();
+        let quote_uuid =
+            database::types::Uuidv7::new(database_runtime::testing::transaction_at(now));
+        let digest = database::queries::mint_quotes::QuoteDigest::from_uuidv7(quote_uuid);
+        let quoted_amount =
+            database::types::PositiveBigint::try_from(100 + i64::from(index) * 50).unwrap();
+        let created = database
+            .write(async move |connection| {
+                database::queries::mint_quotes::create(
+                    connection,
+                    digest,
+                    database::queries::keysets::MintUnit::Sat,
+                    quoted_amount,
+                    None,
+                    None,
+                    std::time::Duration::from_mins(10),
+                )
+                .await
+            })
+            .await
+            .unwrap();
+        let invoice = database::queries::mint_quotes::Bolt11Invoice::new(format!(
+            "lnbc100n1p0test{}",
+            "q".repeat(usize::from(index) + 1)
+        ))
+        .unwrap();
+        let payment_hash = database::queries::mint_quotes::PaymentHash::new([index + 1; 32]);
+        let unpaid = database
+            .write(async move |connection| {
+                database::queries::mint_quotes::record_invoice(
+                    connection,
+                    &created,
+                    &invoice,
+                    payment_hash,
+                )
+                .await
+            })
+            .await
+            .unwrap();
+        unpaid_quotes.push(unpaid);
+        clock_unix.fetch_add(2, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    let batch_quotes = vec![
+        (unpaid_quotes[3].clone(), database::types::PositiveBigint::try_from(200).unwrap()),
+        (unpaid_quotes[0].clone(), database::types::PositiveBigint::try_from(75).unwrap()),
+        (unpaid_quotes[1].clone(), database::types::PositiveBigint::try_from(150).unwrap()),
+        (unpaid_quotes[2].clone(), database::types::PositiveBigint::try_from(120).unwrap()),
+    ];
+    let batch_for_write = batch_quotes.clone();
+    let batch_paid = database
+        .write(async move |connection| {
+            let refs = database::queries::NonEmptyBatch::try_from_vec(
+                batch_for_write.iter().map(|(quote, amount)| (quote, *amount)).collect(),
+            )
+            .unwrap();
+            database::queries::mint_quotes::mark_paid(connection, &refs).await
+        })
+        .await
+        .unwrap();
+    assert_eq!(batch_paid.len(), batch_quotes.len());
+    for (paid, (original, expected_amount)) in batch_paid.iter().zip(&batch_quotes) {
+        assert_eq!(paid.id(), original.id());
+        assert_eq!(paid.amount_paid().get(), u64::try_from(**expected_amount).unwrap());
+        assert!(paid.updated_at().unix_timestamp() > original.updated_at().unix_timestamp());
+    }
+
+    let stale_already_paid = unpaid_quotes[0].clone();
+    let still_unpaid = unpaid_quotes[4].clone();
+    let amount_ok = database::types::PositiveBigint::try_from(50).unwrap();
+    let rollback_result = database
+        .write(async move |connection| {
+            let updates = database::queries::NonEmptyBatch::try_from_vec(vec![
+                (&stale_already_paid, amount_ok),
+                (&still_unpaid, amount_ok),
+            ])
+            .unwrap();
+            database::queries::mint_quotes::mark_paid(connection, &updates).await
+        })
+        .await;
+    assert!(matches!(
+        rollback_result,
+        Err(database::Error::RowCount { found: database::Found::Exactly(1), .. })
+    ));
+
+    let still_unpaid_digest = unpaid_quotes[4].quote_digest();
+    let reloaded = database
+        .read(async move |connection| {
+            database::queries::mint_quotes::find_by_digest(connection, still_unpaid_digest).await
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(reloaded, database::queries::mint_quotes::MintQuote::Unpaid(_)));
 }

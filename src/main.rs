@@ -99,6 +99,8 @@ async fn serve(
     let mut watches = cashu_mint::watch::Builder::new();
     let sample_watch = watches.hub::<features::samples::Archival>();
     let mint_quote_watch = watches.hub::<features::mint::MintQuoteWatch>();
+    let melt_quote_watch = watches.hub::<features::melt::MeltQuoteWatch>();
+    let proof_state_watch = watches.hub::<features::swap::ProofStateWatch>();
     let watches = watches.build();
     let admin = handlers::grpc::admin::AdminState {
         database: databases.admin.pool(),
@@ -110,15 +112,18 @@ async fn serve(
         trusted_proxies: std::sync::Arc::new(trusted_proxies),
         relying_party: std::sync::Arc::new(relying_party),
         schedule: std::sync::Arc::clone(&schedule),
+        outbox_addresses: cashu_mint::messages::ADDRESSES,
     };
     let state = handlers::state::AppState {
         database: databases.public.pool(),
         cipher,
         indexes,
-        mint_keys,
+        mint_keys: std::sync::Arc::clone(&mint_keys),
         mint_version: env!("CARGO_PKG_VERSION"),
         sample_watch,
         mint_quote_watch,
+        melt_quote_watch,
+        proof_state_watch,
     };
     let ran = 'ran: {
         let failed = |error: &dyn std::fmt::Display| {
@@ -219,9 +224,18 @@ async fn serve(
         tasks.spawn("admin gRPC", |stop| {
             serve::admin_grpc(admin_grpc, admin, admin_draining, stop.closed())
         });
-        let (leader_samples, leader_outbox, leader_sessions, leader_draining) = (
+        let (
+            leader_samples,
+            leader_outbox,
+            leader_settlement,
+            leader_lightning,
+            leader_sessions,
+            leader_draining,
+        ) = (
             databases.public.clone(),
             databases.outbox.clone(),
+            databases.crons.clone(),
+            std::sync::Arc::clone(&lightning),
             databases.sessions.clone(),
             draining.clone(),
         );
@@ -229,14 +243,18 @@ async fn serve(
             cashu_mint::cron::Context {
                 database: databases.crons.clone(),
                 lightning: std::sync::Arc::clone(&lightning),
+                mint_keys: std::sync::Arc::clone(&mint_keys),
             },
             draining.clone(),
         );
         tasks.spawn("crons", |stop| {
             cashu_mint::cron::run(schedule, cron_context, crons_draining, stop)
         });
-        let outbox_context =
-            cashu_mint::outbox::Context { database: databases.outbox.clone(), lightning };
+        let outbox_context = cashu_mint::outbox::Context {
+            database: databases.outbox.clone(),
+            lightning,
+            mint_keys,
+        };
         let outbox_sessions = databases.sessions.clone();
         let outbox_addresses = outbox.addresses();
         tasks.spawn("outbox", |stop| {
@@ -252,6 +270,8 @@ async fn serve(
             leader::lead(
                 leader_samples,
                 leader_outbox,
+                leader_settlement,
+                leader_lightning,
                 leader_sessions,
                 outbox_addresses,
                 leader_draining,

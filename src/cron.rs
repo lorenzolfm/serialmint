@@ -6,6 +6,7 @@ use tracing::Instrument as _;
 pub struct Context {
     pub database: database_runtime::Database,
     pub lightning: std::sync::Arc<dyn crate::lightning::Lightning>,
+    pub mint_keys: std::sync::Arc<features::keysets::MintKeys>,
 }
 
 pub type Error = Box<dyn std::error::Error + Send + Sync>;
@@ -79,6 +80,12 @@ impl Cron {
     #[must_use]
     pub const fn timeout(&self) -> database::queries::cron_runs::Timeout {
         self.timeout
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) const fn transactions(&self) -> database::Budget {
+        self.transactions
     }
 }
 
