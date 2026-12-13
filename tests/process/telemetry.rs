@@ -998,14 +998,17 @@ async fn no_secret_is_exported_or_written() {
     let (blinding, _) = crate::booted::blinded(PROOF_SECRET);
     let signed = cashu::Point::from_hex(&signed).unwrap();
     let proof = cashu::unblind(&signed, &blinding, &public_key.unwrap()).unwrap();
-    let (_, output) = crate::booted::blinded("swapped");
-    let swap = serde_json::json!({
-        "inputs": [{ "amount": 8, "id": keyset_id, "secret": PROOF_SECRET, "C": proof.to_hex() }],
-        "outputs": [{ "amount": 8, "id": keyset_id, "B_": output.to_hex() }],
-    });
-    let swapped = crate::booted::rest(address, "POST", "/v1/swap", &[], &swap.to_string()).await;
+    let swap = |label: &str| {
+        let (_, output) = crate::booted::blinded(label);
+        let input = serde_json::json!({
+            "amount": 8, "id": keyset_id, "secret": PROOF_SECRET, "C": proof.to_hex(),
+        });
+        let output = serde_json::json!({ "amount": 8, "id": keyset_id, "B_": output.to_hex() });
+        serde_json::json!({ "inputs": [input], "outputs": [output] }).to_string()
+    };
+    let swapped = crate::booted::rest(address, "POST", "/v1/swap", &[], &swap("swapped")).await;
     assert!(swapped.starts_with("HTTP/1.1 200 OK\r\n"), "{swapped}");
-    let spent = crate::booted::rest(address, "POST", "/v1/swap", &[], &swap.to_string()).await;
+    let spent = crate::booted::rest(address, "POST", "/v1/swap", &[], &swap("spent")).await;
     assert!(spent.starts_with("HTTP/1.1 400 Bad Request\r\n"), "{spent}");
     health_check(booted.channel().await, None).await;
     let reached = booted.terminate().await;
