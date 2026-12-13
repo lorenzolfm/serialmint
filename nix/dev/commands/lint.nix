@@ -91,12 +91,28 @@ let
       ];
     }
   );
+  haskellLib = pkgs.haskell.lib.compose;
+  hadolint = haskellLib.justStaticExecutables (
+    pkgs.haskellPackages.hadolint.override {
+      language-docker = haskellLib.doJailbreak pkgs.haskellPackages.language-docker;
+      spdx = haskellLib.doJailbreak pkgs.haskellPackages.spdx;
+    }
+  );
+  actionlintConfig = pkgs.writeText "actionlint.yml" (
+    builtins.toJSON {
+      self-hosted-runner.labels = [ "serialmint-deploy" ];
+      paths.".github/workflows/**".ignore = [
+        "^unexpected key \"queue\" for \"concurrency\" section\\."
+      ];
+    }
+  );
 in
 {
   name = "lint";
   usage = "[--against <commit>]";
   help = "the rules clippy can't check; --against is the commit they compare with";
   tools = [
+    pkgs.actionlint
     pkgs.ast-grep
     pkgs.buf
     pkgs.coreutils
@@ -105,7 +121,9 @@ in
     pkgs.git
     pkgs.gnugrep
     pkgs.gnutar
+    hadolint
     pkgs.jq
+    pkgs.shellcheck
     pkgs.statix
   ];
   text = ''
@@ -507,6 +525,24 @@ in
       return 1
     }
 
+    workflows() {
+      local found=()
+      files found '.github/workflows/*.yml' '.github/workflows/*.yaml'
+      if [ "''${#found[@]}" -eq 0 ]; then
+        return 0
+      fi
+      actionlint -config-file ${actionlintConfig} -- "''${found[@]}"
+    }
+
+    dockerfiles() {
+      local found=()
+      files found Dockerfile '*/Dockerfile'
+      if [ "''${#found[@]}" -eq 0 ]; then
+        return 0
+      fi
+      hadolint -- "''${found[@]}"
+    }
+
     rule nix nix_files
     rule proto proto
     rule breaking breaking
@@ -518,6 +554,8 @@ in
     rule doctests doctests
     rule migrations migrations
     rule one-migration one_migration
+    rule workflows workflows
+    rule dockerfiles dockerfiles
 
     if [ "''${#failed[@]}" -ne 0 ]; then
       echo "dev lint: these rules failed: ''${failed[*]}" >&2
