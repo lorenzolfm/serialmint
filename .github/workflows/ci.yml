@@ -394,7 +394,9 @@ jobs:
     steps:
       - name: Verify required jobs
         env:
+          EVENT_NAME: ${{ github.event_name }}
           CHANGES_RESULT: ${{ needs.changes.result }}
+          RUN_CI: ${{ needs.changes.outputs.run_ci }}
           CLIPPY_RESULT: ${{ needs.clippy.result }}
           CHECKS_RESULT: ${{ needs.checks.result }}
           PACKAGE_RESULT: ${{ needs.package.result }}
@@ -404,18 +406,29 @@ jobs:
             echo "changes job did not succeed: $CHANGES_RESULT" >&2
             exit 1
           fi
+
+          case "$RUN_CI" in
+            true) expected=success ;;
+            false) expected=skipped ;;
+            *)
+              echo "changes job set run_ci to '$RUN_CI', not 'true' or 'false'" >&2
+              exit 1
+              ;;
+          esac
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            mutants_expected="$expected"
+          else
+            mutants_expected=skipped
+          fi
+
           for job in \
-            "clippy:$CLIPPY_RESULT" \
-            "checks:$CHECKS_RESULT" \
-            "package:$PACKAGE_RESULT" \
-            "mutants:$MUTANTS_RESULT"; do
-            name="${job%%:*}"
-            result="${job#*:}"
-            case "$result" in
-              success | skipped) ;;
-              *)
-                echo "$name job did not succeed: $result" >&2
-                exit 1
-                ;;
-            esac
+            "clippy:$expected:$CLIPPY_RESULT" \
+            "checks:$expected:$CHECKS_RESULT" \
+            "package:$expected:$PACKAGE_RESULT" \
+            "mutants:$mutants_expected:$MUTANTS_RESULT"; do
+            IFS=: read -r name want result <<< "$job"
+            if [ "$result" != "$want" ]; then
+              echo "$name job is $result, expected $want (run_ci=$RUN_CI)" >&2
+              exit 1
+            fi
           done
