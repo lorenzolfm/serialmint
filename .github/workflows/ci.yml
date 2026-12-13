@@ -323,9 +323,9 @@ jobs:
         run: |
           {
             printf '%s\n\n' '### Published image'
-            printf -- '- Image: `%s`\n' "${IMAGE}@${DIGEST}"
-            printf -- '- Digest: `%s`\n' "${DIGEST}"
-            printf -- '- Verify: `gh attestation verify oci://%s@%s --repo %s`\n' \
+            printf -- "- Image: \`%s\`\n" "${IMAGE}@${DIGEST}"
+            printf -- "- Digest: \`%s\`\n" "${DIGEST}"
+            printf -- "- Verify: \`gh attestation verify oci://%s@%s --repo %s\`\n" \
               "${IMAGE}" "${DIGEST}" "${REPO}"
           } >> "$GITHUB_STEP_SUMMARY"
 
