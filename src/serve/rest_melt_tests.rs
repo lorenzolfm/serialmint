@@ -954,6 +954,8 @@ async fn admin_lists_pending_melts_revives_dead_pay_requested_and_expire_quotes_
         .await
         .unwrap();
 
+    let synced = served.settle_mint_invoices().await.unwrap();
+    assert_eq!((synced.credited, synced.unmatched, synced.cursor), (0, 0, None));
     let deleted = served.expire_quotes().await.unwrap();
     assert_eq!(deleted.mint_quotes, 1);
     assert_eq!(deleted.melt_quotes, 1);

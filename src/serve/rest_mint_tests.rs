@@ -107,9 +107,9 @@ async fn mint_quote_outbox_watch_settle_mint_dleq_and_swap_end_to_end() {
     let settle_index = lightning.settle(payment_hash);
     assert_eq!(settle_index, 1);
     let settled = served.settle_mint_invoices().await.unwrap();
-    assert_eq!(settled, features::mint::PaidOutcome { credited: 1, cursor: Some(1) });
+    assert_eq!((settled.credited, settled.unmatched, settled.cursor), (1, 0, Some(1)));
     let repolled = served.settle_mint_invoices().await.unwrap();
-    assert_eq!(repolled, features::mint::PaidOutcome { credited: 0, cursor: None });
+    assert_eq!((repolled.credited, repolled.unmatched, repolled.cursor), (0, 0, None));
 
     let (status, paid_quote) =
         crate::serve::rest_keysets_tests::get_json(&served, &quote_path).await;

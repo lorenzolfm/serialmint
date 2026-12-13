@@ -659,6 +659,16 @@ impl MintQuote {
     }
 
     #[must_use]
+    pub const fn payment_hash(&self) -> Option<PaymentHash> {
+        match self {
+            Self::AwaitingInvoice(_) => None,
+            Self::Unpaid(quote) => Some(quote.invoice.payment_hash()),
+            Self::Paid(quote) => Some(quote.invoice.payment_hash()),
+            Self::Issued(quote) => Some(quote.invoice.payment_hash()),
+        }
+    }
+
+    #[must_use]
     pub const fn amount_issued(&self) -> u64 {
         match self {
             Self::AwaitingInvoice(_) | Self::Unpaid(_) => 0,
