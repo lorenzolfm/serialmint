@@ -1174,22 +1174,20 @@ fn to_issued_signature(
 
 fn decompose_change(amount: u64) -> Vec<u64> {
     let max_denomination = 1_u64 << (crate::keysets::DENOMINATION_COUNT - 1);
+    let max_count = amount / max_denomination;
     assert!(
-        amount / max_denomination <= u64::from(crate::keysets::ARRAY_LENGTH_MAX),
+        max_count <= u64::from(crate::keysets::ARRAY_LENGTH_MAX),
         "change amount {amount} exceeds maximum possible melt input sum"
     );
-    let mut parts = Vec::new();
-    let mut remaining = amount;
-    while remaining >= max_denomination {
-        parts.push(max_denomination);
-        remaining -= max_denomination;
-    }
-    let mut tail: Vec<u64> = cashu::decompose_power_of_two(remaining)
+    let max_count = usize::try_from(max_count)
+        .unwrap_or_else(|_| unreachable!("max_count is bounded by ARRAY_LENGTH_MAX"));
+    let remaining = amount % max_denomination;
+    let mut parts: Vec<u64> = cashu::decompose_power_of_two(remaining)
         .into_iter()
         .map(std::num::NonZeroU64::get)
         .collect();
-    tail.extend(parts);
-    tail
+    parts.extend(std::iter::repeat_n(max_denomination, max_count));
+    parts
 }
 
 #[cfg(test)]
