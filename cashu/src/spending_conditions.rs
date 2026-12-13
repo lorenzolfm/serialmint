@@ -1,9 +1,13 @@
 use ctutils::CtEq as _;
 use sha2::Digest as _;
 
-pub const SPENDING_CONDITION_KEYS_MAX: usize = 64;
+pub const SPENDING_CONDITION_KEYS_MAX: usize = 16;
 
-pub const SPENDING_CONDITION_SIGNATURES_MAX: usize = 64;
+pub const SPENDING_CONDITION_WITNESS_SIGNATURE_MULTIPLIER: usize = 2;
+
+pub const SPENDING_CONDITION_SIGNATURES_MAX: usize = 16;
+
+pub const SPENDING_CONDITION_VERIFICATIONS_MAX: usize = 512;
 
 pub const SPENDING_CONDITION_TAGS_MAX: usize = 64;
 
@@ -24,7 +28,18 @@ const KIND_P2PK: &str = "P2PK";
 const KIND_HTLC: &str = "HTLC";
 
 const _: () = assert!(SPENDING_CONDITION_KEYS_MAX > 0);
-const _: () = assert!(SPENDING_CONDITION_SIGNATURES_MAX > 0);
+const _: () = assert!(SPENDING_CONDITION_WITNESS_SIGNATURE_MULTIPLIER >= 1);
+const _: () = assert!(
+    SPENDING_CONDITION_KEYS_MAX
+        .checked_mul(SPENDING_CONDITION_WITNESS_SIGNATURE_MULTIPLIER)
+        .is_some()
+);
+const _: () = assert!(SPENDING_CONDITION_SIGNATURES_MAX >= SPENDING_CONDITION_KEYS_MAX);
+const _: () = assert!(SPENDING_CONDITION_SIGNATURES_MAX <= 32);
+const _: () = assert!(
+    SPENDING_CONDITION_VERIFICATIONS_MAX
+        >= SPENDING_CONDITION_KEYS_MAX * SPENDING_CONDITION_SIGNATURES_MAX * 2
+);
 const _: () = assert!(SPENDING_CONDITION_TAGS_MAX > 0);
 const _: () = assert!(SPENDING_CONDITION_TAG_ITEM_BYTES_MAX >= 66);
 const _: () = assert!(TAG_VALUES_MAX == SPENDING_CONDITION_KEYS_MAX + 1);
@@ -73,6 +88,8 @@ pub enum SpendingConditionError {
     UnsupportedKind,
     MalformedSecret,
     MalformedWitness,
+    TooManySignatures,
+    VerificationLimitExceeded,
     SignatureFlagMismatch,
     InvalidPreimage,
     InsufficientSignatures,
@@ -86,6 +103,11 @@ impl std::fmt::Display for SpendingConditionError {
             },
             Self::MalformedSecret => formatter.write_str("malformed spending condition"),
             Self::MalformedWitness => formatter.write_str("malformed spending condition witness"),
+            Self::TooManySignatures => formatter
+                .write_str("witness exceeds maximum signature count for spending condition"),
+            Self::VerificationLimitExceeded => {
+                formatter.write_str("spending condition signature verification limit exceeded")
+            },
             Self::SignatureFlagMismatch => formatter
                 .write_str("SIG_ALL requires all inputs to share the same spending condition"),
             Self::InvalidPreimage => {
@@ -107,25 +129,24 @@ enum ConditionKind {
 }
 
 struct DistinctKeySet {
-    keys: Vec<crate::Point>,
-    x_coordinates: std::collections::HashSet<[u8; 32]>,
+    keys: Vec<crate::SchnorrVerifyingKey>,
 }
 
 impl DistinctKeySet {
     fn new() -> Self {
-        Self { keys: Vec::new(), x_coordinates: std::collections::HashSet::new() }
+        Self { keys: Vec::new() }
     }
 
     fn push_point(&mut self, point: crate::Point) -> Result<(), SpendingConditionError> {
-        assert_eq!(self.keys.len(), self.x_coordinates.len());
+        assert!(self.keys.len() <= SPENDING_CONDITION_KEYS_MAX);
         if self.keys.len() >= SPENDING_CONDITION_KEYS_MAX {
             return Err(SpendingConditionError::MalformedSecret);
         }
-        if !self.x_coordinates.insert(x_coordinate(&point)) {
+        let verifying_key = crate::SchnorrVerifyingKey::from_point(&point);
+        if self.keys.contains(&verifying_key) {
             return Err(SpendingConditionError::MalformedSecret);
         }
-        self.keys.push(point);
-        assert_eq!(self.keys.len(), self.x_coordinates.len());
+        self.keys.push(verifying_key);
         assert!(self.keys.len() <= SPENDING_CONDITION_KEYS_MAX);
         Ok(())
     }
@@ -147,7 +168,6 @@ impl DistinctKeySet {
         required: Option<std::num::NonZeroUsize>,
     ) -> Result<Multisig, SpendingConditionError> {
         assert_ne!(self.keys.len(), 0);
-        assert_eq!(self.keys.len(), self.x_coordinates.len());
         assert!(self.keys.len() <= SPENDING_CONDITION_KEYS_MAX);
         let required_signatures = match required {
             Some(required) => {
@@ -183,7 +203,7 @@ impl DistinctKeySet {
 }
 
 struct Multisig {
-    keys: Vec<crate::Point>,
+    keys: Vec<crate::SchnorrVerifyingKey>,
     required_signatures: std::num::NonZeroUsize,
 }
 
@@ -252,10 +272,53 @@ struct ParsedHtlcWitness {
     signatures: Vec<crate::SchnorrSignature>,
 }
 
+struct VerificationBudget {
+    remaining: usize,
+    #[cfg(test)]
+    limit: usize,
+}
+
+impl VerificationBudget {
+    const fn new(limit: usize) -> Self {
+        Self {
+            remaining: limit,
+            #[cfg(test)]
+            limit,
+        }
+    }
+
+    fn consume(&mut self) -> Result<(), SpendingConditionError> {
+        let Some(next) = self.remaining.checked_sub(1) else {
+            return Err(SpendingConditionError::VerificationLimitExceeded);
+        };
+        assert!(next < self.remaining);
+        self.remaining = next;
+        #[cfg(test)]
+        assert!(self.remaining < self.limit);
+        Ok(())
+    }
+
+    #[cfg(test)]
+    fn used(&self) -> usize {
+        assert!(self.remaining <= self.limit);
+        self.limit - self.remaining
+    }
+}
+
 pub fn verify_spending_conditions(
     inputs: &[SpendingConditionProofInput<'_>],
     operation: SpendingConditionOperation<'_>,
     now_unix_seconds: i64,
+) -> Result<(), SpendingConditionError> {
+    let mut budget = VerificationBudget::new(SPENDING_CONDITION_VERIFICATIONS_MAX);
+    verify_spending_conditions_with_budget(inputs, operation, now_unix_seconds, &mut budget)
+}
+
+fn verify_spending_conditions_with_budget(
+    inputs: &[SpendingConditionProofInput<'_>],
+    operation: SpendingConditionOperation<'_>,
+    now_unix_seconds: i64,
+    budget: &mut VerificationBudget,
 ) -> Result<(), SpendingConditionError> {
     if inputs.is_empty() {
         return Ok(());
@@ -294,13 +357,19 @@ pub fn verify_spending_conditions(
             assert_eq!(other.signature_flag, SignatureFlag::All);
         }
         let message = aggregate_sig_all_message(inputs, operation);
-        verify_condition(first, inputs[0].witness, message.as_bytes(), now_unix_seconds)?;
+        verify_condition(first, inputs[0].witness, message.as_bytes(), now_unix_seconds, budget)?;
         return Ok(());
     }
 
     for (input, secret) in inputs.iter().zip(&parsed) {
         if let ParsedSecret::Condition(condition) = secret {
-            verify_condition(condition, input.witness, input.secret.as_bytes(), now_unix_seconds)?;
+            verify_condition(
+                condition,
+                input.witness,
+                input.secret.as_bytes(),
+                now_unix_seconds,
+                budget,
+            )?;
         }
     }
     Ok(())
@@ -507,11 +576,30 @@ fn parse_raw_tags(
     Ok(parsed)
 }
 
-fn x_coordinate(point: &crate::Point) -> [u8; 32] {
-    let compressed = point.to_compressed_bytes();
-    let mut x = [0_u8; 32];
-    x.copy_from_slice(&compressed[1..]);
-    x
+fn witness_signatures_max(
+    condition: &ParsedCondition,
+    refund_if_expired: Option<&Multisig>,
+) -> usize {
+    let main_required = match &condition.lock {
+        ConditionLock::P2pk { main } => main.required_signatures.get(),
+        ConditionLock::Htlc { receiver, .. } => match receiver {
+            Some(multisig) => multisig.required_signatures.get(),
+            None => 0,
+        },
+    };
+    let refund_required = match refund_if_expired {
+        Some(refund) => refund.required_signatures.get(),
+        None => 0,
+    };
+    let needed = main_required.max(refund_required);
+    assert!(needed <= SPENDING_CONDITION_KEYS_MAX);
+    let allowed = needed
+        .checked_mul(SPENDING_CONDITION_WITNESS_SIGNATURE_MULTIPLIER)
+        .unwrap_or_else(|| unreachable!("needed <= SPENDING_CONDITION_KEYS_MAX fits in usize"))
+        .min(SPENDING_CONDITION_SIGNATURES_MAX);
+    assert!(allowed >= needed);
+    assert!(allowed <= SPENDING_CONDITION_SIGNATURES_MAX);
+    allowed
 }
 
 fn aggregate_sig_all_message(
@@ -544,6 +632,7 @@ fn verify_condition(
     witness: Option<&str>,
     message: &[u8],
     now_unix_seconds: i64,
+    budget: &mut VerificationBudget,
 ) -> Result<(), SpendingConditionError> {
     assert_ne!(message.len(), 0);
     let refund_if_expired = match &condition.timelock {
@@ -559,13 +648,19 @@ fn verify_condition(
             }
         },
     };
+    let signatures_max = witness_signatures_max(condition, refund_if_expired);
 
     match &condition.lock {
         ConditionLock::P2pk { main } => {
-            let signatures = parse_p2pk_witness(witness)?;
+            let signatures = parse_p2pk_witness(witness, signatures_max)?;
             let digest: [u8; 32] = sha2::Sha256::digest(message).into();
-            if has_enough_valid_signers(&main.keys, &digest, &signatures, main.required_signatures)
-            {
+            if has_enough_valid_signers(
+                &main.keys,
+                &digest,
+                &signatures,
+                main.required_signatures,
+                budget,
+            )? {
                 return Ok(());
             }
             if let Some(refund) = refund_if_expired
@@ -574,14 +669,15 @@ fn verify_condition(
                     &digest,
                     &signatures,
                     refund.required_signatures,
-                )
+                    budget,
+                )?
             {
                 return Ok(());
             }
             Err(SpendingConditionError::InsufficientSignatures)
         },
         ConditionLock::Htlc { hash_lock, receiver } => {
-            let parsed_witness = parse_htlc_witness(witness)?;
+            let parsed_witness = parse_htlc_witness(witness, signatures_max)?;
             let preimage_matches = parsed_witness.preimage.is_some_and(|preimage| {
                 let preimage_digest: [u8; 32] = sha2::Sha256::digest(preimage).into();
                 bool::from(preimage_digest.ct_eq(hash_lock))
@@ -597,7 +693,8 @@ fn verify_condition(
                             &digest,
                             &parsed_witness.signatures,
                             multisig.required_signatures,
-                        ) {
+                            budget,
+                        )? {
                             return Ok(());
                         }
                     },
@@ -610,7 +707,8 @@ fn verify_condition(
                     &digest,
                     &parsed_witness.signatures,
                     refund.required_signatures,
-                )
+                    budget,
+                )?
             {
                 return Ok(());
             }
@@ -638,15 +736,21 @@ fn parse_witness_json<T: serde::de::DeserializeOwned>(
 
 fn parse_p2pk_witness(
     witness: Option<&str>,
+    signatures_max: usize,
 ) -> Result<Vec<crate::SchnorrSignature>, SpendingConditionError> {
+    assert!(signatures_max <= SPENDING_CONDITION_SIGNATURES_MAX);
     let Some(raw) = witness else {
         return Ok(Vec::new());
     };
     let parsed: P2pkWitnessBody = parse_witness_json(raw)?;
-    parse_witness_signatures(parsed.signatures)
+    parse_witness_signatures(parsed.signatures, signatures_max)
 }
 
-fn parse_htlc_witness(witness: Option<&str>) -> Result<ParsedHtlcWitness, SpendingConditionError> {
+fn parse_htlc_witness(
+    witness: Option<&str>,
+    signatures_max: usize,
+) -> Result<ParsedHtlcWitness, SpendingConditionError> {
+    assert!(signatures_max <= SPENDING_CONDITION_SIGNATURES_MAX);
     let Some(raw) = witness else {
         return Ok(ParsedHtlcWitness { preimage: None, signatures: Vec::new() });
     };
@@ -658,62 +762,515 @@ fn parse_htlc_witness(witness: Option<&str>) -> Result<ParsedHtlcWitness, Spendi
         ),
         None => None,
     };
-    let signatures = parse_witness_signatures(parsed.signatures)?;
+    let signatures = parse_witness_signatures(parsed.signatures, signatures_max)?;
     Ok(ParsedHtlcWitness { preimage, signatures })
 }
 
 fn parse_witness_signatures(
     raw_signatures: Option<Vec<String>>,
+    signatures_max: usize,
 ) -> Result<Vec<crate::SchnorrSignature>, SpendingConditionError> {
+    assert!(signatures_max <= SPENDING_CONDITION_SIGNATURES_MAX);
     let Some(raw_signatures) = raw_signatures else {
         return Ok(Vec::new());
     };
-    if raw_signatures.len() > SPENDING_CONDITION_SIGNATURES_MAX {
-        return Err(SpendingConditionError::MalformedWitness);
+    if raw_signatures.len() > signatures_max {
+        return Err(SpendingConditionError::TooManySignatures);
     }
-    let mut seen = std::collections::HashSet::with_capacity(raw_signatures.len());
     let mut signatures = Vec::with_capacity(raw_signatures.len());
     for hex in raw_signatures {
         let signature = crate::SchnorrSignature::from_hex(&hex)
             .map_err(|_| SpendingConditionError::MalformedWitness)?;
-        if seen.insert(*signature.as_bytes()) {
+        if !signatures.contains(&signature) {
             signatures.push(signature);
         }
     }
+    assert!(signatures.len() <= signatures_max);
     assert!(signatures.len() <= SPENDING_CONDITION_SIGNATURES_MAX);
     Ok(signatures)
 }
 
 fn has_enough_valid_signers(
-    keys: &[crate::Point],
+    keys: &[crate::SchnorrVerifyingKey],
     digest: &[u8; 32],
     signatures: &[crate::SchnorrSignature],
     required: std::num::NonZeroUsize,
-) -> bool {
+    budget: &mut VerificationBudget,
+) -> Result<bool, SpendingConditionError> {
     let required = required.get();
     assert!(required <= keys.len());
     assert!(keys.len() <= SPENDING_CONDITION_KEYS_MAX);
     assert!(signatures.len() <= SPENDING_CONDITION_SIGNATURES_MAX);
     if signatures.len() < required {
-        return false;
+        return Ok(false);
     }
     let mut matched = 0_usize;
+    let mut used_signatures = 0_u32;
     let mut remaining = keys;
     while let Some((key, rest)) = remaining.split_first() {
         if matched + remaining.len() < required {
-            return false;
+            return Ok(false);
         }
         remaining = rest;
-        if signatures
-            .iter()
-            .any(|signature| crate::verify_schnorr_digest(key, digest, signature).is_ok())
-        {
-            matched += 1;
-            assert!(matched <= required);
-            if matched == required {
-                return true;
+        for (index, signature) in signatures.iter().enumerate() {
+            assert!(index < 32);
+            let bit = 1_u32 << index;
+            if (used_signatures & bit) != 0 {
+                continue;
+            }
+            budget.consume()?;
+            if key.verify_digest(digest, signature).is_ok() {
+                used_signatures |= bit;
+                matched += 1;
+                let used_count = usize::try_from(used_signatures.count_ones())
+                    .unwrap_or_else(|_| unreachable!("u32::BITS fits in usize"));
+                assert_eq!(used_count, matched);
+                assert!(matched <= required);
+                if matched == required {
+                    return Ok(true);
+                }
+                break;
             }
         }
     }
-    false
+    Ok(false)
+}
+
+#[cfg(test)]
+mod tests {
+    fn keypair(byte: u8) -> (crate::SecretKey, crate::Point) {
+        let secret = crate::SecretKey::from_bytes(&[byte; 32]).unwrap();
+        let public = secret.public_key();
+        (secret, public)
+    }
+
+    fn distinct_junk_signature(seed: u8) -> crate::SchnorrSignature {
+        let (secret, _) = keypair(seed);
+        crate::sign_schnorr_message(&secret, &[seed, 0xaa, 0xbb])
+    }
+
+    fn witness_json(signatures: &[crate::SchnorrSignature]) -> String {
+        let list: Vec<String> = signatures.iter().map(crate::SchnorrSignature::to_hex).collect();
+        serde_json::json!({ "signatures": list }).to_string()
+    }
+
+    #[test]
+    fn key_by_signature_work_is_bounded_per_input_and_per_request() {
+        let proof_c = crate::hash_to_curve(b"bound-test-proof").unwrap();
+        let now: i64 = 1_900_000_000;
+
+        let keys: Vec<(crate::SecretKey, crate::Point)> =
+            (1_u8..=u8::try_from(super::SPENDING_CONDITION_KEYS_MAX).unwrap())
+                .map(keypair)
+                .collect();
+        let extra_hex: Vec<String> = keys[1..].iter().map(|(_, point)| point.to_hex()).collect();
+
+        let one_of_max_secret = serde_json::json!([
+            "P2PK",
+            {
+                "nonce": "one-of-max",
+                "data": keys[0].1.to_hex(),
+                "tags": [["pubkeys", extra_hex[0], extra_hex[1], extra_hex[2], extra_hex[3],
+                    extra_hex[4], extra_hex[5], extra_hex[6], extra_hex[7], extra_hex[8],
+                    extra_hex[9], extra_hex[10], extra_hex[11], extra_hex[12], extra_hex[13],
+                    extra_hex[14]]],
+            }
+        ])
+        .to_string();
+        let two_junk = witness_json(&[distinct_junk_signature(101), distinct_junk_signature(102)]);
+        let mut budget =
+            super::VerificationBudget::new(super::SPENDING_CONDITION_VERIFICATIONS_MAX);
+        assert_eq!(
+            super::verify_spending_conditions_with_budget(
+                &[super::SpendingConditionProofInput {
+                    secret: &one_of_max_secret,
+                    signature: proof_c,
+                    witness: Some(&two_junk),
+                }],
+                super::SpendingConditionOperation::Swap { outputs: &[] },
+                now,
+                &mut budget,
+            ),
+            Err(super::SpendingConditionError::InsufficientSignatures)
+        );
+        assert_eq!(
+            budget.used(),
+            super::SPENDING_CONDITION_KEYS_MAX
+                * super::SPENDING_CONDITION_WITNESS_SIGNATURE_MULTIPLIER
+        );
+
+        let three_junk = witness_json(&[
+            distinct_junk_signature(101),
+            distinct_junk_signature(102),
+            distinct_junk_signature(103),
+        ]);
+        let mut over_cap_budget =
+            super::VerificationBudget::new(super::SPENDING_CONDITION_VERIFICATIONS_MAX);
+        assert_eq!(
+            super::verify_spending_conditions_with_budget(
+                &[super::SpendingConditionProofInput {
+                    secret: &one_of_max_secret,
+                    signature: proof_c,
+                    witness: Some(&three_junk),
+                }],
+                super::SpendingConditionOperation::Swap { outputs: &[] },
+                now,
+                &mut over_cap_budget,
+            ),
+            Err(super::SpendingConditionError::TooManySignatures)
+        );
+        assert_eq!(over_cap_budget.used(), 0);
+
+        let mut pubkeys_tag = vec!["pubkeys".to_owned()];
+        pubkeys_tag.extend(extra_hex.iter().cloned());
+        let eight_of_max_secret = serde_json::json!([
+            "P2PK",
+            {
+                "nonce": "eight-of-max",
+                "data": keys[0].1.to_hex(),
+                "tags": [pubkeys_tag.clone(), ["n_sigs", "8"]],
+            }
+        ])
+        .to_string();
+        let max_junk_sigs: Vec<crate::SchnorrSignature> = (0
+            ..super::SPENDING_CONDITION_SIGNATURES_MAX)
+            .map(|offset| distinct_junk_signature(u8::try_from(120 + offset).unwrap()))
+            .collect();
+        let max_junk_witness = witness_json(&max_junk_sigs);
+        let mut eight_budget =
+            super::VerificationBudget::new(super::SPENDING_CONDITION_VERIFICATIONS_MAX);
+        assert_eq!(
+            super::verify_spending_conditions_with_budget(
+                &[super::SpendingConditionProofInput {
+                    secret: &eight_of_max_secret,
+                    signature: proof_c,
+                    witness: Some(&max_junk_witness),
+                }],
+                super::SpendingConditionOperation::Swap { outputs: &[] },
+                now,
+                &mut eight_budget,
+            ),
+            Err(super::SpendingConditionError::InsufficientSignatures)
+        );
+        assert_eq!(
+            eight_budget.used(),
+            (super::SPENDING_CONDITION_KEYS_MAX - 8 + 1) * super::SPENDING_CONDITION_SIGNATURES_MAX
+        );
+        assert!(
+            eight_budget.used()
+                <= super::SPENDING_CONDITION_KEYS_MAX * super::SPENDING_CONDITION_SIGNATURES_MAX
+        );
+
+        let three_of_four_secret = serde_json::json!([
+            "P2PK",
+            {
+                "nonce": "three-of-four",
+                "data": keys[0].1.to_hex(),
+                "tags": [
+                    ["pubkeys", keys[1].1.to_hex(), keys[2].1.to_hex(), keys[3].1.to_hex()],
+                    ["n_sigs", "3"],
+                ],
+            }
+        ])
+        .to_string();
+        let mut early_exit_budget =
+            super::VerificationBudget::new(super::SPENDING_CONDITION_VERIFICATIONS_MAX);
+        assert_eq!(
+            super::verify_spending_conditions_with_budget(
+                &[super::SpendingConditionProofInput {
+                    secret: &three_of_four_secret,
+                    signature: proof_c,
+                    witness: Some(&three_junk),
+                }],
+                super::SpendingConditionOperation::Swap { outputs: &[] },
+                now,
+                &mut early_exit_budget,
+            ),
+            Err(super::SpendingConditionError::InsufficientSignatures)
+        );
+        assert_eq!(early_exit_budget.used(), 6);
+
+        let two_of_two_secret = serde_json::json!([
+            "P2PK",
+            {
+                "nonce": "two-of-two",
+                "data": keys[0].1.to_hex(),
+                "tags": [["pubkeys", keys[1].1.to_hex()], ["n_sigs", "2"]],
+            }
+        ])
+        .to_string();
+        let two_of_two_witness = witness_json(&[
+            crate::sign_schnorr_message(&keys[0].0, two_of_two_secret.as_bytes()),
+            crate::sign_schnorr_message(&keys[1].0, two_of_two_secret.as_bytes()),
+        ]);
+        let mut skip_matched_budget =
+            super::VerificationBudget::new(super::SPENDING_CONDITION_VERIFICATIONS_MAX);
+        super::verify_spending_conditions_with_budget(
+            &[super::SpendingConditionProofInput {
+                secret: &two_of_two_secret,
+                signature: proof_c,
+                witness: Some(&two_of_two_witness),
+            }],
+            super::SpendingConditionOperation::Swap { outputs: &[] },
+            now,
+            &mut skip_matched_budget,
+        )
+        .unwrap();
+        assert_eq!(skip_matched_budget.used(), 2);
+
+        let two_of_two_offset_witness = witness_json(&[
+            distinct_junk_signature(149),
+            crate::sign_schnorr_message(&keys[0].0, two_of_two_secret.as_bytes()),
+            crate::sign_schnorr_message(&keys[1].0, two_of_two_secret.as_bytes()),
+        ]);
+        let mut skip_nonzero_index_budget =
+            super::VerificationBudget::new(super::SPENDING_CONDITION_VERIFICATIONS_MAX);
+        super::verify_spending_conditions_with_budget(
+            &[super::SpendingConditionProofInput {
+                secret: &two_of_two_secret,
+                signature: proof_c,
+                witness: Some(&two_of_two_offset_witness),
+            }],
+            super::SpendingConditionOperation::Swap { outputs: &[] },
+            now,
+            &mut skip_nonzero_index_budget,
+        )
+        .unwrap();
+        assert_eq!(skip_nonzero_index_budget.used(), 4);
+
+        let two_of_three_secret = serde_json::json!([
+            "P2PK",
+            {
+                "nonce": "two-of-three",
+                "data": keys[0].1.to_hex(),
+                "tags": [
+                    ["pubkeys", keys[1].1.to_hex(), keys[2].1.to_hex()],
+                    ["n_sigs", "2"],
+                ],
+            }
+        ])
+        .to_string();
+        let two_of_three_witness = witness_json(&[
+            crate::sign_schnorr_message(&keys[0].0, two_of_three_secret.as_bytes()),
+            distinct_junk_signature(150),
+            crate::sign_schnorr_message(&keys[1].0, two_of_three_secret.as_bytes()),
+        ]);
+        let mut break_budget =
+            super::VerificationBudget::new(super::SPENDING_CONDITION_VERIFICATIONS_MAX);
+        super::verify_spending_conditions_with_budget(
+            &[super::SpendingConditionProofInput {
+                secret: &two_of_three_secret,
+                signature: proof_c,
+                witness: Some(&two_of_three_witness),
+            }],
+            super::SpendingConditionOperation::Swap { outputs: &[] },
+            now,
+            &mut break_budget,
+        )
+        .unwrap();
+        assert_eq!(break_budget.used(), 3);
+
+        let mut exact_limit_budget = super::VerificationBudget::new(3);
+        super::verify_spending_conditions_with_budget(
+            &[super::SpendingConditionProofInput {
+                secret: &two_of_three_secret,
+                signature: proof_c,
+                witness: Some(&two_of_three_witness),
+            }],
+            super::SpendingConditionOperation::Swap { outputs: &[] },
+            now,
+            &mut exact_limit_budget,
+        )
+        .unwrap();
+        assert_eq!(exact_limit_budget.used(), 3);
+
+        let mut under_limit_budget = super::VerificationBudget::new(2);
+        assert_eq!(
+            super::verify_spending_conditions_with_budget(
+                &[super::SpendingConditionProofInput {
+                    secret: &two_of_three_secret,
+                    signature: proof_c,
+                    witness: Some(&two_of_three_witness),
+                }],
+                super::SpendingConditionOperation::Swap { outputs: &[] },
+                now,
+                &mut under_limit_budget,
+            ),
+            Err(super::SpendingConditionError::VerificationLimitExceeded)
+        );
+        assert_eq!(under_limit_budget.used(), 2);
+
+        let refund_keys: Vec<String> = (40_u8
+            ..40_u8 + u8::try_from(super::SPENDING_CONDITION_KEYS_MAX).unwrap())
+            .map(|byte| keypair(byte).1.to_hex())
+            .collect();
+        let mut refund_tag = vec!["refund".to_owned()];
+        refund_tag.extend(refund_keys);
+        let expired_both_secret = serde_json::json!([
+            "P2PK",
+            {
+                "nonce": "expired-both",
+                "data": keys[0].1.to_hex(),
+                "tags": [
+                    pubkeys_tag.clone(),
+                    ["n_sigs", "8"],
+                    ["locktime", (now - 1).to_string()],
+                    refund_tag,
+                    ["n_sigs_refund", "8"],
+                ],
+            }
+        ])
+        .to_string();
+        let mut expired_budget =
+            super::VerificationBudget::new(super::SPENDING_CONDITION_VERIFICATIONS_MAX);
+        assert_eq!(
+            super::verify_spending_conditions_with_budget(
+                &[super::SpendingConditionProofInput {
+                    secret: &expired_both_secret,
+                    signature: proof_c,
+                    witness: Some(&max_junk_witness),
+                }],
+                super::SpendingConditionOperation::Swap { outputs: &[] },
+                now,
+                &mut expired_budget,
+            ),
+            Err(super::SpendingConditionError::InsufficientSignatures)
+        );
+        assert_eq!(expired_budget.used(), 288);
+        assert!(expired_budget.used() <= super::SPENDING_CONDITION_VERIFICATIONS_MAX);
+
+        let mut valid_heavy_inputs: Vec<(String, String)> = Vec::new();
+        for index in 0..5_u8 {
+            let secret = serde_json::json!([
+                "P2PK",
+                {
+                    "nonce": format!("heavy-valid-{index}"),
+                    "data": keys[0].1.to_hex(),
+                    "tags": [pubkeys_tag.clone(), ["n_sigs", "8"]],
+                }
+            ])
+            .to_string();
+            let mut sigs: Vec<crate::SchnorrSignature> =
+                (0..8_u8).map(|offset| distinct_junk_signature(180 + offset)).collect();
+            for (secret_key, _) in &keys[8..16] {
+                sigs.push(crate::sign_schnorr_message(secret_key, secret.as_bytes()));
+            }
+            valid_heavy_inputs.push((secret, witness_json(&sigs)));
+        }
+        let proof_inputs: Vec<super::SpendingConditionProofInput<'_>> = valid_heavy_inputs
+            .iter()
+            .map(|(secret, witness)| super::SpendingConditionProofInput {
+                secret,
+                signature: proof_c,
+                witness: Some(witness),
+            })
+            .collect();
+        let mut request_budget =
+            super::VerificationBudget::new(super::SPENDING_CONDITION_VERIFICATIONS_MAX);
+        assert_eq!(
+            super::verify_spending_conditions_with_budget(
+                &proof_inputs,
+                super::SpendingConditionOperation::Swap { outputs: &[] },
+                now,
+                &mut request_budget,
+            ),
+            Err(super::SpendingConditionError::VerificationLimitExceeded)
+        );
+        assert_eq!(request_budget.used(), super::SPENDING_CONDITION_VERIFICATIONS_MAX);
+
+        let locktime_future_secret = serde_json::json!([
+            "P2PK",
+            {
+                "nonce": "future-refund-cap",
+                "data": keys[0].1.to_hex(),
+                "tags": [
+                    ["locktime", (now + 60).to_string()],
+                    ["refund", keys[1].1.to_hex(), keys[2].1.to_hex(), keys[3].1.to_hex()],
+                    ["n_sigs_refund", "3"],
+                ],
+            }
+        ])
+        .to_string();
+        let mut future_refund_budget =
+            super::VerificationBudget::new(super::SPENDING_CONDITION_VERIFICATIONS_MAX);
+        assert_eq!(
+            super::verify_spending_conditions_with_budget(
+                &[super::SpendingConditionProofInput {
+                    secret: &locktime_future_secret,
+                    signature: proof_c,
+                    witness: Some(&three_junk),
+                }],
+                super::SpendingConditionOperation::Swap { outputs: &[] },
+                now,
+                &mut future_refund_budget,
+            ),
+            Err(super::SpendingConditionError::TooManySignatures)
+        );
+        assert_eq!(future_refund_budget.used(), 0);
+
+        let mut active_refund_budget =
+            super::VerificationBudget::new(super::SPENDING_CONDITION_VERIFICATIONS_MAX);
+        assert_eq!(
+            super::verify_spending_conditions_with_budget(
+                &[super::SpendingConditionProofInput {
+                    secret: &locktime_future_secret,
+                    signature: proof_c,
+                    witness: Some(&three_junk),
+                }],
+                super::SpendingConditionOperation::Swap { outputs: &[] },
+                now + 61,
+                &mut active_refund_budget,
+            ),
+            Err(super::SpendingConditionError::InsufficientSignatures)
+        );
+        assert!(active_refund_budget.used() > 0);
+
+        let zero_sig_witness = serde_json::json!({ "signatures": ["00".repeat(64)] }).to_string();
+        let mut malformed_sig_budget =
+            super::VerificationBudget::new(super::SPENDING_CONDITION_VERIFICATIONS_MAX);
+        assert_eq!(
+            super::verify_spending_conditions_with_budget(
+                &[super::SpendingConditionProofInput {
+                    secret: &one_of_max_secret,
+                    signature: proof_c,
+                    witness: Some(&zero_sig_witness),
+                }],
+                super::SpendingConditionOperation::Swap { outputs: &[] },
+                now,
+                &mut malformed_sig_budget,
+            ),
+            Err(super::SpendingConditionError::MalformedWitness)
+        );
+        assert_eq!(malformed_sig_budget.used(), 0);
+
+        let hash_only_htlc = serde_json::json!([
+            "HTLC",
+            {
+                "nonce": "hash-only-cap",
+                "data": "ec4916dd28fc4c10d78e287ca5d9cc51ee1ae73cbfde08c6b37324cbfaac8bc5",
+            }
+        ])
+        .to_string();
+        let htlc_extra_sig = serde_json::json!({
+            "preimage": "0000000000000000000000000000000000000000000000000000000000000001",
+            "signatures": [distinct_junk_signature(200).to_hex()],
+        })
+        .to_string();
+        let mut htlc_cap_budget =
+            super::VerificationBudget::new(super::SPENDING_CONDITION_VERIFICATIONS_MAX);
+        assert_eq!(
+            super::verify_spending_conditions_with_budget(
+                &[super::SpendingConditionProofInput {
+                    secret: &hash_only_htlc,
+                    signature: proof_c,
+                    witness: Some(&htlc_extra_sig),
+                }],
+                super::SpendingConditionOperation::Swap { outputs: &[] },
+                now,
+                &mut htlc_cap_budget,
+            ),
+            Err(super::SpendingConditionError::TooManySignatures)
+        );
+        assert_eq!(htlc_cap_budget.used(), 0);
+    }
 }

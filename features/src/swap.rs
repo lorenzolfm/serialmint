@@ -3263,4 +3263,201 @@ mod tests {
         .unwrap();
         assert_eq!(inactive, crate::swap::SwapOutcome::InactiveKeyset);
     }
+
+    #[tokio::test]
+    async fn swap_rejects_unknown_keyset_bad_c_and_over_cap_witness_without_schnorr() {
+        let setup = crate::admin_sessions::tests::setup().await;
+        let keys = mint_keys();
+        let crate::keysets::BootOutcome::CreatedInitial(initial) =
+            crate::keysets::boot(&setup.database, &keys).await.unwrap()
+        else {
+            panic!("expected CreatedInitial");
+        };
+
+        let max_keys = u8::try_from(cashu::SPENDING_CONDITION_KEYS_MAX).unwrap();
+        let p2pk_pubkeys: Vec<String> = (1_u8..=max_keys)
+            .map(|byte| cashu::SecretKey::from_bytes(&[byte; 32]).unwrap().public_key().to_hex())
+            .collect();
+        let mut pubkeys_tag = vec!["pubkeys".to_owned()];
+        pubkeys_tag.extend(p2pk_pubkeys[1..].iter().cloned());
+        let heavy_secret = serde_json::json!([
+            "P2PK",
+            {
+                "nonce": "swap-dos-heavy-p2pk-unique",
+                "data": p2pk_pubkeys[0],
+                "tags": [pubkeys_tag, ["n_sigs", "8"]],
+            }
+        ])
+        .to_string();
+
+        let make_junk_sig = |seed: u8| {
+            let sk = cashu::SecretKey::from_bytes(&[seed; 32]).unwrap();
+            cashu::sign_schnorr_message(&sk, &[seed, 0xde, 0xad]).to_hex()
+        };
+        let within_cap_sigs: Vec<String> = (0..cashu::SPENDING_CONDITION_SIGNATURES_MAX)
+            .map(|offset| make_junk_sig(u8::try_from(100 + offset).unwrap()))
+            .collect();
+        let within_cap_witness = database::queries::proofs::ProofWitness::try_from(
+            serde_json::json!({ "signatures": within_cap_sigs }).to_string(),
+        )
+        .unwrap();
+
+        let mut over_cap_sigs = within_cap_sigs;
+        over_cap_sigs.push(make_junk_sig(200));
+        let over_cap_witness = database::queries::proofs::ProofWitness::try_from(
+            serde_json::json!({ "signatures": over_cap_sigs }).to_string(),
+        )
+        .unwrap();
+
+        let mut valid_heavy_input = mint_proof_directly(&keys, &initial, 8, &heavy_secret, 41);
+        valid_heavy_input.witness = Some(within_cap_witness);
+        let (output_8, _) = make_output(initial.keyset_id().get(), 8, "swap-dos-out-8", 42);
+        let (output_16, _) = make_output(initial.keyset_id().get(), 16, "swap-dos-out-16", 43);
+
+        let probe = cashu::testing::SchnorrVerificationProbe::for_message(heavy_secret.as_bytes());
+
+        let mut unknown_v2_bytes = [0x99_u8; cashu::KEYSET_ID_V2_BYTES];
+        unknown_v2_bytes[0] = 0x01;
+        let unknown_v2_id = cashu::KeysetId::from_bytes(&unknown_v2_bytes).unwrap();
+        let mut unknown_v2_input = valid_heavy_input.clone();
+        unknown_v2_input.keyset_id = unknown_v2_id;
+        assert_eq!(
+            crate::swap::swap(
+                &setup.database,
+                &keys,
+                swap_batch(vec![unknown_v2_input]),
+                swap_batch(vec![output_8]),
+            )
+            .await
+            .unwrap(),
+            crate::swap::SwapOutcome::UnknownKeyset
+        );
+        assert_eq!(probe.count(), 0);
+
+        let unknown_v1_id =
+            cashu::KeysetId::from_bytes(&[0x00; cashu::KEYSET_ID_V1_BYTES]).unwrap();
+        let mut unknown_v1_input = valid_heavy_input.clone();
+        unknown_v1_input.keyset_id = unknown_v1_id;
+        assert_eq!(
+            crate::swap::swap(
+                &setup.database,
+                &keys,
+                swap_batch(vec![unknown_v1_input]),
+                swap_batch(vec![output_8]),
+            )
+            .await
+            .unwrap(),
+            crate::swap::SwapOutcome::UnknownKeyset
+        );
+        assert_eq!(probe.count(), 0);
+
+        let mut bad_c_input = valid_heavy_input.clone();
+        bad_c_input.signature = output_8.blinded_message;
+        assert_eq!(
+            crate::swap::swap(
+                &setup.database,
+                &keys,
+                swap_batch(vec![bad_c_input]),
+                swap_batch(vec![output_8]),
+            )
+            .await
+            .unwrap(),
+            crate::swap::SwapOutcome::ProofVerificationFailed
+        );
+        assert_eq!(probe.count(), 0);
+
+        let mut second_unknown_keyset =
+            mint_proof_directly(&keys, &initial, 8, "swap-dos-second-unknown", 44);
+        second_unknown_keyset.keyset_id = unknown_v2_id;
+        assert_eq!(
+            crate::swap::swap(
+                &setup.database,
+                &keys,
+                swap_batch(vec![valid_heavy_input.clone(), second_unknown_keyset]),
+                swap_batch(vec![output_16]),
+            )
+            .await
+            .unwrap(),
+            crate::swap::SwapOutcome::UnknownKeyset
+        );
+        assert_eq!(probe.count(), 0);
+
+        let mut second_bad_c = mint_proof_directly(&keys, &initial, 8, "swap-dos-second-bad-c", 45);
+        second_bad_c.signature = output_16.blinded_message;
+        assert_eq!(
+            crate::swap::swap(
+                &setup.database,
+                &keys,
+                swap_batch(vec![valid_heavy_input.clone(), second_bad_c]),
+                swap_batch(vec![output_16]),
+            )
+            .await
+            .unwrap(),
+            crate::swap::SwapOutcome::ProofVerificationFailed
+        );
+        assert_eq!(probe.count(), 0);
+
+        let mut over_cap_input = valid_heavy_input.clone();
+        over_cap_input.witness = Some(over_cap_witness);
+        assert_eq!(
+            crate::swap::swap(
+                &setup.database,
+                &keys,
+                swap_batch(vec![over_cap_input]),
+                swap_batch(vec![output_8]),
+            )
+            .await
+            .unwrap(),
+            crate::swap::SwapOutcome::ProofVerificationFailed
+        );
+        assert_eq!(probe.count(), 0);
+
+        let one_sig_secret = serde_json::json!([
+            "P2PK",
+            {
+                "nonce": "swap-dos-one-sig-cap",
+                "data": p2pk_pubkeys[0],
+            }
+        ])
+        .to_string();
+        let one_sig_probe =
+            cashu::testing::SchnorrVerificationProbe::for_message(one_sig_secret.as_bytes());
+        let mut one_sig_input = mint_proof_directly(&keys, &initial, 8, &one_sig_secret, 46);
+        let three_junk_witness = database::queries::proofs::ProofWitness::try_from(
+            serde_json::json!({
+                "signatures": [make_junk_sig(210), make_junk_sig(211), make_junk_sig(212)],
+            })
+            .to_string(),
+        )
+        .unwrap();
+        one_sig_input.witness = Some(three_junk_witness);
+        assert_eq!(
+            crate::swap::swap(
+                &setup.database,
+                &keys,
+                swap_batch(vec![one_sig_input]),
+                swap_batch(vec![output_8]),
+            )
+            .await
+            .unwrap(),
+            crate::swap::SwapOutcome::ProofVerificationFailed
+        );
+        assert_eq!(one_sig_probe.count(), 0);
+
+        assert_eq!(
+            crate::swap::swap(
+                &setup.database,
+                &keys,
+                swap_batch(vec![valid_heavy_input]),
+                swap_batch(vec![output_8]),
+            )
+            .await
+            .unwrap(),
+            crate::swap::SwapOutcome::ProofVerificationFailed
+        );
+        assert_eq!(
+            probe.count(),
+            (cashu::SPENDING_CONDITION_KEYS_MAX - 8 + 1) * cashu::SPENDING_CONDITION_SIGNATURES_MAX
+        );
+    }
 }
