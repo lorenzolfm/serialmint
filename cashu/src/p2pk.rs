@@ -442,20 +442,20 @@ fn has_enough_valid_signers(
     signatures: &[crate::SchnorrSignature],
     required: usize,
 ) -> bool {
+    assert!(required > 0);
+    assert!(required <= keys.len());
     assert!(keys.len() <= P2PK_KEYS_MAX);
     assert!(signatures.len() <= P2PK_SIGNATURES_MAX);
-    if required == 0 {
-        return true;
-    }
-    if keys.len() < required || signatures.len() < required {
+    if signatures.len() < required {
         return false;
     }
     let mut matched = 0_usize;
-    for (index, key) in keys.iter().enumerate() {
-        let remaining = keys.len() - index;
-        if matched + remaining < required {
+    let mut remaining = keys;
+    while let Some((key, rest)) = remaining.split_first() {
+        if matched + remaining.len() < required {
             return false;
         }
+        remaining = rest;
         if signatures
             .iter()
             .any(|signature| crate::verify_schnorr_digest(key, digest, signature).is_ok())

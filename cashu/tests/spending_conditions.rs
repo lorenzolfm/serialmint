@@ -75,8 +75,9 @@ mod tests {
         .to_string();
         let valid_signature_a = cashu::sign_schnorr_message(&secret_a, basic_secret.as_bytes());
         let valid_witness = witness_json(&[valid_signature_a]);
-        let wrong_witness =
-            witness_json(&[cashu::sign_schnorr_message(&secret_b, basic_secret.as_bytes())]);
+        let wrong_signature_b = cashu::sign_schnorr_message(&secret_b, basic_secret.as_bytes());
+        let wrong_witness = witness_json(&[wrong_signature_b]);
+        let extra_signatures_witness = witness_json(&[wrong_signature_b, valid_signature_a]);
 
         let proof_input = cashu::P2pkProofInput {
             secret: &basic_secret,
@@ -91,6 +92,16 @@ mod tests {
 
         cashu::verify_p2pk_inputs(&[proof_input], cashu::P2pkOperation::Swap { outputs: &[] }, now)
             .unwrap();
+        cashu::verify_p2pk_inputs(
+            &[cashu::P2pkProofInput {
+                secret: &basic_secret,
+                signature: proof_c,
+                witness: Some(&extra_signatures_witness),
+            }],
+            cashu::P2pkOperation::Swap { outputs: &[] },
+            now,
+        )
+        .unwrap();
         assert_eq!(
             cashu::verify_p2pk_inputs(
                 &[cashu::P2pkProofInput {
@@ -495,6 +506,32 @@ mod tests {
             ),
             Err(cashu::P2pkError::MalformedSecret)
         );
+
+        let mut max_tag_values = vec!["unknown"];
+        max_tag_values.extend(std::iter::repeat_n("v", cashu::P2PK_KEYS_MAX));
+        let max_tag_values_secret = serde_json::json!([
+            "P2PK",
+            {
+                "nonce": "max-tag-values",
+                "data": public_a.to_hex(),
+                "tags": [max_tag_values],
+            }
+        ])
+        .to_string();
+        let max_tag_values_witness = witness_json(&[cashu::sign_schnorr_message(
+            &secret_a,
+            max_tag_values_secret.as_bytes(),
+        )]);
+        cashu::verify_p2pk_inputs(
+            &[cashu::P2pkProofInput {
+                secret: &max_tag_values_secret,
+                signature: proof_c,
+                witness: Some(&max_tag_values_witness),
+            }],
+            cashu::P2pkOperation::Swap { outputs: &[] },
+            now,
+        )
+        .unwrap();
 
         let mut over_max_tag_values = vec!["unknown"];
         over_max_tag_values.extend(std::iter::repeat_n("v", cashu::P2PK_KEYS_MAX + 1));
