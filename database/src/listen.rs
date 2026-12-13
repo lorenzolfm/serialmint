@@ -12,6 +12,10 @@ mod sql {
     #[diesel::expression::functions::declare_sql_function]
     extern "SQL" {
         fn pg_notify(channel: diesel::sql_types::Text, payload: diesel::sql_types::Text) -> Void;
+
+        fn unnest(
+            payloads: diesel::sql_types::Array<diesel::sql_types::Text>,
+        ) -> diesel::sql_types::Text;
     }
 }
 
@@ -22,4 +26,20 @@ pub async fn notify(
 ) -> Result<(), crate::Error> {
     assert!(payload.len() <= PAYLOAD_SIZE_MAX, "a payload of {} bytes", payload.len());
     diesel::select(sql::pg_notify(channel.name(), payload)).execute_one(connection).await
+}
+
+pub async fn notify_many(
+    connection: &mut crate::WriteConnection<'_>,
+    channel: database_runtime::listen::Channel,
+    payloads: &[&str],
+) -> Result<(), crate::Error> {
+    for payload in payloads {
+        assert!(payload.len() <= PAYLOAD_SIZE_MAX, "a payload of {} bytes", payload.len());
+    }
+    if payloads.is_empty() {
+        return Ok(());
+    }
+    diesel::select(sql::pg_notify(channel.name(), sql::unnest(payloads)))
+        .execute_exact(connection, payloads.len())
+        .await
 }
