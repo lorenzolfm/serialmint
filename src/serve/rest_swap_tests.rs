@@ -149,6 +149,37 @@ async fn swap_checkstate_and_restore_follow_nut03_07_09_12() {
         "id": keyset_id_hex,
         "B_": first_blinded.to_hex(),
     });
+    let mut bad_input_point_proof = input_proof.clone();
+    bad_input_point_proof["C"] = serde_json::json!("not-a-point");
+    let (status, bad_input_point) = post_json(
+        &served,
+        "/v1/swap",
+        &serde_json::json!({
+            "inputs": [bad_input_point_proof],
+            "outputs": [invalid_amount_output],
+        }),
+    )
+    .await;
+    assert_eq!(status, axum::http::StatusCode::BAD_REQUEST);
+    assert_eq!(bad_input_point["code"], 10001, "{bad_input_point}");
+
+    let bad_output_point_json = serde_json::json!({
+        "amount": 4,
+        "id": keyset_id_hex,
+        "B_": "not-a-point",
+    });
+    let (status, bad_output_point) = post_json(
+        &served,
+        "/v1/swap",
+        &serde_json::json!({
+            "inputs": [input_proof],
+            "outputs": [bad_output_point_json],
+        }),
+    )
+    .await;
+    assert_eq!(status, axum::http::StatusCode::BAD_REQUEST);
+    assert_eq!(bad_output_point["code"], 10001, "{bad_output_point}");
+
     let (status, invalid_output_amount) = post_json(
         &served,
         "/v1/swap",

@@ -253,6 +253,43 @@ pub(crate) fn parse_blinded_message(
 #[cfg(test)]
 mod tests {
     #[test]
+    fn parse_blinded_message_maps_protocol_errors() {
+        let valid_point =
+            "02648eccfa4c026960966276fa5a4cae46ce0fd432211a4f449bf84f13aa5f8303".to_owned();
+        let valid_keyset = "00456a94ab4e1c46".to_owned();
+
+        let bad_amount = super::BlindedMessageBody {
+            amount: 3,
+            keyset_id: valid_keyset.clone(),
+            blinded_message: valid_point.clone(),
+        };
+        assert!(matches!(
+            super::parse_blinded_message(&bad_amount),
+            Err(super::CashuRefusal::Protocol(super::CashuProtocolError::AmountOutOfRange))
+        ));
+
+        let bad_keyset = super::BlindedMessageBody {
+            amount: 4,
+            keyset_id: "not-a-keyset".to_owned(),
+            blinded_message: valid_point,
+        };
+        assert!(matches!(
+            super::parse_blinded_message(&bad_keyset),
+            Err(super::CashuRefusal::Protocol(super::CashuProtocolError::UnknownKeyset))
+        ));
+
+        let bad_point = super::BlindedMessageBody {
+            amount: 4,
+            keyset_id: valid_keyset,
+            blinded_message: "not-a-point".to_owned(),
+        };
+        assert!(matches!(
+            super::parse_blinded_message(&bad_point),
+            Err(super::CashuRefusal::Protocol(super::CashuProtocolError::ProofVerificationFailed))
+        ));
+    }
+
+    #[test]
     fn nut20_protocol_errors_report_expected_codes_and_details() {
         assert_eq!(super::CashuProtocolError::InvalidMintSignature.code(), 20008);
         assert_eq!(
