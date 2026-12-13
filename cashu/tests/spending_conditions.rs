@@ -44,7 +44,7 @@ mod tests {
         let digest: [u8; 32] = sha2::Sha256::digest(message).into();
         let secp_message = bitcoin::secp256k1::Message::from_digest(digest);
         let secp_sig = secp.sign_schnorr_no_aux_rand(&secp_message, &secp_keypair);
-        let cashu_sig = cashu::SchnorrSignature::from_bytes(secp_sig.serialize());
+        let cashu_sig = cashu::SchnorrSignature::from_bytes(&secp_sig.serialize()).unwrap();
 
         cashu::verify_schnorr_message(&cashu_pubkey, message, &cashu_sig).unwrap();
         assert_eq!(
@@ -56,7 +56,7 @@ mod tests {
         let produced = cashu::sign_schnorr_message(&cashu_secret, message);
         cashu::verify_schnorr_message(&cashu_pubkey, message, &produced).unwrap();
         let secp_produced =
-            bitcoin::secp256k1::schnorr::Signature::from_slice(produced.as_bytes()).unwrap();
+            bitcoin::secp256k1::schnorr::Signature::from_slice(&produced.to_bytes()).unwrap();
         let (xonly, _) = secp_pubkey.x_only_public_key();
         secp.verify_schnorr(&secp_produced, &secp_message, &xonly).unwrap();
 
@@ -1784,24 +1784,24 @@ mod tests {
         let other_digest: [u8; 32] = sha2::Sha256::digest(other_message).into();
 
         let signature = cashu::sign_schnorr_message(&secret, message);
-        let parsed = cashu::ParsedSchnorrSignature::from_signature(&signature).unwrap();
-        assert_eq!(parsed.to_bytes(), *signature.as_bytes());
-        assert_eq!(cashu::ParsedSchnorrSignature::from_hex(&signature.to_hex()).unwrap(), parsed);
+        let round_tripped = cashu::SchnorrSignature::from_bytes(&signature.to_bytes()).unwrap();
+        assert_eq!(round_tripped, signature);
+        assert_eq!(cashu::SchnorrSignature::from_hex(&signature.to_hex()).unwrap(), signature);
 
         assert_eq!(
-            cashu::ParsedSchnorrSignature::from_signature(&cashu::SchnorrSignature::from_bytes(
-                [0_u8; cashu::SCHNORR_SIGNATURE_BYTES]
-            )),
+            cashu::SchnorrSignature::from_bytes(&[0_u8; cashu::SCHNORR_SIGNATURE_BYTES]),
             Err(cashu::SchnorrError::InvalidSignature)
         );
         assert_eq!(
-            cashu::ParsedSchnorrSignature::from_signature(&cashu::SchnorrSignature::from_bytes(
-                [0xff_u8; cashu::SCHNORR_SIGNATURE_BYTES]
-            )),
+            cashu::SchnorrSignature::from_bytes(&[0xff_u8; cashu::SCHNORR_SIGNATURE_BYTES]),
             Err(cashu::SchnorrError::InvalidSignature)
         );
         assert_eq!(
-            cashu::ParsedSchnorrSignature::from_hex("not-hex"),
+            cashu::SchnorrSignature::from_hex(&"00".repeat(cashu::SCHNORR_SIGNATURE_BYTES)),
+            Err(cashu::SchnorrError::InvalidSignature)
+        );
+        assert_eq!(
+            cashu::SchnorrSignature::from_hex("not-hex"),
             Err(cashu::SchnorrError::InvalidHex)
         );
 
@@ -1813,12 +1813,12 @@ mod tests {
             0
         );
         assert_eq!(probe.count(), 0);
-        key.verify_digest(&digest, &parsed).unwrap();
+        key.verify_digest(&digest, &signature).unwrap();
         assert_eq!(probe.count(), 1);
-        flipped_key.verify_digest(&digest, &parsed).unwrap();
+        flipped_key.verify_digest(&digest, &signature).unwrap();
         assert_eq!(probe.count(), 2);
         assert_eq!(
-            key.verify_digest(&other_digest, &parsed),
+            key.verify_digest(&other_digest, &signature),
             Err(cashu::SchnorrError::VerificationFailed)
         );
         assert_eq!(probe.count(), 2);

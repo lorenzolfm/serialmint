@@ -29,6 +29,11 @@ const KIND_HTLC: &str = "HTLC";
 
 const _: () = assert!(SPENDING_CONDITION_KEYS_MAX > 0);
 const _: () = assert!(SPENDING_CONDITION_WITNESS_SIGNATURE_MULTIPLIER >= 1);
+const _: () = assert!(
+    SPENDING_CONDITION_KEYS_MAX
+        .checked_mul(SPENDING_CONDITION_WITNESS_SIGNATURE_MULTIPLIER)
+        .is_some()
+);
 const _: () = assert!(SPENDING_CONDITION_SIGNATURES_MAX >= SPENDING_CONDITION_KEYS_MAX);
 const _: () = assert!(SPENDING_CONDITION_SIGNATURES_MAX <= 32);
 const _: () = assert!(
@@ -125,25 +130,23 @@ enum ConditionKind {
 
 struct DistinctKeySet {
     keys: Vec<crate::SchnorrVerifyingKey>,
-    x_coordinates: std::collections::HashSet<[u8; 32]>,
 }
 
 impl DistinctKeySet {
     fn new() -> Self {
-        Self { keys: Vec::new(), x_coordinates: std::collections::HashSet::new() }
+        Self { keys: Vec::new() }
     }
 
     fn push_point(&mut self, point: crate::Point) -> Result<(), SpendingConditionError> {
-        assert_eq!(self.keys.len(), self.x_coordinates.len());
+        assert!(self.keys.len() <= SPENDING_CONDITION_KEYS_MAX);
         if self.keys.len() >= SPENDING_CONDITION_KEYS_MAX {
             return Err(SpendingConditionError::MalformedSecret);
         }
         let verifying_key = crate::SchnorrVerifyingKey::from_point(&point);
-        if !self.x_coordinates.insert(verifying_key.x_bytes()) {
+        if self.keys.contains(&verifying_key) {
             return Err(SpendingConditionError::MalformedSecret);
         }
         self.keys.push(verifying_key);
-        assert_eq!(self.keys.len(), self.x_coordinates.len());
         assert!(self.keys.len() <= SPENDING_CONDITION_KEYS_MAX);
         Ok(())
     }
@@ -165,7 +168,6 @@ impl DistinctKeySet {
         required: Option<std::num::NonZeroUsize>,
     ) -> Result<Multisig, SpendingConditionError> {
         assert_ne!(self.keys.len(), 0);
-        assert_eq!(self.keys.len(), self.x_coordinates.len());
         assert!(self.keys.len() <= SPENDING_CONDITION_KEYS_MAX);
         let required_signatures = match required {
             Some(required) => {
@@ -267,31 +269,39 @@ struct HtlcWitnessBody {
 
 struct ParsedHtlcWitness {
     preimage: Option<[u8; HTLC_PREIMAGE_BYTES]>,
-    signatures: Vec<crate::ParsedSchnorrSignature>,
+    signatures: Vec<crate::SchnorrSignature>,
 }
 
 struct VerificationBudget {
-    used: usize,
+    remaining: usize,
+    #[cfg(test)]
     limit: usize,
 }
 
 impl VerificationBudget {
     const fn new(limit: usize) -> Self {
-        Self { used: 0, limit }
+        Self {
+            remaining: limit,
+            #[cfg(test)]
+            limit,
+        }
     }
 
     fn consume(&mut self) -> Result<(), SpendingConditionError> {
-        if self.used >= self.limit {
+        let Some(next) = self.remaining.checked_sub(1) else {
             return Err(SpendingConditionError::VerificationLimitExceeded);
-        }
-        self.used += 1;
-        assert!(self.used <= self.limit);
+        };
+        assert!(next < self.remaining);
+        self.remaining = next;
+        #[cfg(test)]
+        assert!(self.remaining < self.limit);
         Ok(())
     }
 
     #[cfg(test)]
-    const fn used(&self) -> usize {
-        self.used
+    fn used(&self) -> usize {
+        assert!(self.remaining <= self.limit);
+        self.limit - self.remaining
     }
 }
 
@@ -566,7 +576,7 @@ fn parse_raw_tags(
     Ok(parsed)
 }
 
-fn max_witness_signatures(
+fn witness_signatures_max(
     condition: &ParsedCondition,
     refund_if_expired: Option<&Multisig>,
 ) -> usize {
@@ -582,6 +592,7 @@ fn max_witness_signatures(
         None => 0,
     };
     let needed = main_required.max(refund_required);
+    assert!(needed <= SPENDING_CONDITION_KEYS_MAX);
     let allowed = needed
         .checked_mul(SPENDING_CONDITION_WITNESS_SIGNATURE_MULTIPLIER)
         .unwrap_or_else(|| unreachable!("needed <= SPENDING_CONDITION_KEYS_MAX fits in usize"))
@@ -637,11 +648,11 @@ fn verify_condition(
             }
         },
     };
-    let max_signatures = max_witness_signatures(condition, refund_if_expired);
+    let signatures_max = witness_signatures_max(condition, refund_if_expired);
 
     match &condition.lock {
         ConditionLock::P2pk { main } => {
-            let signatures = parse_p2pk_witness(witness, max_signatures)?;
+            let signatures = parse_p2pk_witness(witness, signatures_max)?;
             let digest: [u8; 32] = sha2::Sha256::digest(message).into();
             if has_enough_valid_signers(
                 &main.keys,
@@ -666,7 +677,7 @@ fn verify_condition(
             Err(SpendingConditionError::InsufficientSignatures)
         },
         ConditionLock::Htlc { hash_lock, receiver } => {
-            let parsed_witness = parse_htlc_witness(witness, max_signatures)?;
+            let parsed_witness = parse_htlc_witness(witness, signatures_max)?;
             let preimage_matches = parsed_witness.preimage.is_some_and(|preimage| {
                 let preimage_digest: [u8; 32] = sha2::Sha256::digest(preimage).into();
                 bool::from(preimage_digest.ct_eq(hash_lock))
@@ -725,19 +736,21 @@ fn parse_witness_json<T: serde::de::DeserializeOwned>(
 
 fn parse_p2pk_witness(
     witness: Option<&str>,
-    max_signatures: usize,
-) -> Result<Vec<crate::ParsedSchnorrSignature>, SpendingConditionError> {
+    signatures_max: usize,
+) -> Result<Vec<crate::SchnorrSignature>, SpendingConditionError> {
+    assert!(signatures_max <= SPENDING_CONDITION_SIGNATURES_MAX);
     let Some(raw) = witness else {
         return Ok(Vec::new());
     };
     let parsed: P2pkWitnessBody = parse_witness_json(raw)?;
-    parse_witness_signatures(parsed.signatures, max_signatures)
+    parse_witness_signatures(parsed.signatures, signatures_max)
 }
 
 fn parse_htlc_witness(
     witness: Option<&str>,
-    max_signatures: usize,
+    signatures_max: usize,
 ) -> Result<ParsedHtlcWitness, SpendingConditionError> {
+    assert!(signatures_max <= SPENDING_CONDITION_SIGNATURES_MAX);
     let Some(raw) = witness else {
         return Ok(ParsedHtlcWitness { preimage: None, signatures: Vec::new() });
     };
@@ -749,31 +762,30 @@ fn parse_htlc_witness(
         ),
         None => None,
     };
-    let signatures = parse_witness_signatures(parsed.signatures, max_signatures)?;
+    let signatures = parse_witness_signatures(parsed.signatures, signatures_max)?;
     Ok(ParsedHtlcWitness { preimage, signatures })
 }
 
 fn parse_witness_signatures(
     raw_signatures: Option<Vec<String>>,
-    max_signatures: usize,
-) -> Result<Vec<crate::ParsedSchnorrSignature>, SpendingConditionError> {
-    assert!(max_signatures <= SPENDING_CONDITION_SIGNATURES_MAX);
+    signatures_max: usize,
+) -> Result<Vec<crate::SchnorrSignature>, SpendingConditionError> {
+    assert!(signatures_max <= SPENDING_CONDITION_SIGNATURES_MAX);
     let Some(raw_signatures) = raw_signatures else {
         return Ok(Vec::new());
     };
-    if raw_signatures.len() > max_signatures {
+    if raw_signatures.len() > signatures_max {
         return Err(SpendingConditionError::TooManySignatures);
     }
-    let mut seen = std::collections::HashSet::with_capacity(raw_signatures.len());
     let mut signatures = Vec::with_capacity(raw_signatures.len());
     for hex in raw_signatures {
-        let signature = crate::ParsedSchnorrSignature::from_hex(&hex)
+        let signature = crate::SchnorrSignature::from_hex(&hex)
             .map_err(|_| SpendingConditionError::MalformedWitness)?;
-        if seen.insert(signature.to_bytes()) {
+        if !signatures.contains(&signature) {
             signatures.push(signature);
         }
     }
-    assert!(signatures.len() <= max_signatures);
+    assert!(signatures.len() <= signatures_max);
     assert!(signatures.len() <= SPENDING_CONDITION_SIGNATURES_MAX);
     Ok(signatures)
 }
@@ -781,7 +793,7 @@ fn parse_witness_signatures(
 fn has_enough_valid_signers(
     keys: &[crate::SchnorrVerifyingKey],
     digest: &[u8; 32],
-    signatures: &[crate::ParsedSchnorrSignature],
+    signatures: &[crate::SchnorrSignature],
     required: std::num::NonZeroUsize,
     budget: &mut VerificationBudget,
 ) -> Result<bool, SpendingConditionError> {
@@ -801,6 +813,7 @@ fn has_enough_valid_signers(
         }
         remaining = rest;
         for (index, signature) in signatures.iter().enumerate() {
+            assert!(index < 32);
             let bit = 1_u32 << index;
             if (used_signatures & bit) != 0 {
                 continue;
@@ -809,6 +822,9 @@ fn has_enough_valid_signers(
             if key.verify_digest(digest, signature).is_ok() {
                 used_signatures |= bit;
                 matched += 1;
+                let used_count = usize::try_from(used_signatures.count_ones())
+                    .unwrap_or_else(|_| unreachable!("u32::BITS fits in usize"));
+                assert_eq!(used_count, matched);
                 assert!(matched <= required);
                 if matched == required {
                     return Ok(true);

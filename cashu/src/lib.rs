@@ -69,7 +69,6 @@ pub use self::scalar::SCALAR_BYTES;
 pub use self::scalar::Scalar;
 pub use self::scalar::ScalarBytesError;
 pub use self::scalar::ScalarHexError;
-pub use self::schnorr::ParsedSchnorrSignature;
 pub use self::schnorr::SCHNORR_SIGNATURE_BYTES;
 pub use self::schnorr::SchnorrError;
 pub use self::schnorr::SchnorrSignature;
