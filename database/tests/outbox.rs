@@ -1026,6 +1026,8 @@ async fn the_address_indexes_serve_the_serial_and_due_claim_predicates() {
 
 #[tokio::test]
 async fn buried_claim_uses_the_claimed_of_address_index_with_a_seeded_backlog() {
+    const POLLS_MAX: usize = 1000;
+
     let mut setup = Setup::new().await.unwrap();
     let backlog = "INSERT INTO outbox (
                      address, payload, created_at, attempts, available_at, claim, tries_max,
@@ -1033,9 +1035,26 @@ async fn buried_claim_uses_the_claimed_of_address_index_with_a_seeded_backlog() 
                    ) SELECT 'a-message', '{}', due, 0, due, NULL, 12, 1000, 600000, 0,
                      'lasting', 'concurrent'
                    FROM generate_series(1, 2000),
-                     (SELECT TIMESTAMPTZ '2025-11-08 11:06:00+00') AS at(due);
-                   ANALYZE outbox;";
+                     (SELECT TIMESTAMPTZ '2025-11-08 11:06:00+00') AS at(due);";
     setup.client.batch_execute(backlog).await.unwrap();
+    let lapsed_id: i64 = setup
+        .client
+        .query_one(
+            "INSERT INTO outbox (
+               address, payload, created_at, attempts, available_at, claim, tries_max,
+               pause_first_ms, pause_max_ms, revivals, kind, concurrency
+             ) VALUES (
+               'a-message', '{}', TIMESTAMPTZ '2025-11-08 11:06:00+00', 12,
+               TIMESTAMPTZ '2025-11-08 11:06:00+00', uuidv7(), 12, 1000, 600000, 0,
+               'lasting', 'concurrent'
+             ) RETURNING id",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    let lapsed_id = database::queries::outbox::MessageId::parse(&lapsed_id.to_string()).unwrap();
+    setup.client.batch_execute("ANALYZE outbox;").await.unwrap();
 
     let buried_plan = setup
         .client
@@ -1069,31 +1088,51 @@ async fn buried_claim_uses_the_claimed_of_address_index_with_a_seeded_backlog() 
     let claim = setup.claim(&[ADDRESS]).await.unwrap();
     assert_eq!(
         (claim.messages.len(), claim.buried, claim.released),
-        (usize::from(BATCH.get()), 0, 0)
+        (usize::from(BATCH.get()), 1, 0)
     );
     setup.reconnect();
 
-    let claimed_scans = tokio::time::timeout(WAIT_MAX, async {
-        loop {
-            setup.client.batch_execute("SELECT pg_stat_clear_snapshot();").await.unwrap();
-            let scans: i64 = setup
+    let closed = tokio::time::timeout(WAIT_MAX, async {
+        for _ in 0..POLLS_MAX {
+            let active: i64 = setup
                 .client
                 .query_one(
-                    "SELECT idx_scan FROM pg_stat_user_indexes
-                     WHERE indexrelname = 'outbox_claimed_of_address'",
+                    "SELECT count(*) FROM pg_stat_activity
+                     WHERE datname = current_database()
+                       AND application_name = 'test'
+                       AND pid <> pg_backend_pid()",
                     &[],
                 )
                 .await
                 .unwrap()
                 .get(0);
-            if scans > 0 {
-                break scans;
+            if active == 0 {
+                return true;
             }
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
+        false
     })
     .await
     .unwrap();
+    assert!(closed, "expected the test pool backend to close and flush pg_stat");
+
+    setup.client.batch_execute("SELECT pg_stat_clear_snapshot();").await.unwrap();
+
+    let claimed_scans: i64 = setup
+        .client
+        .query_one(
+            "SELECT idx_scan FROM pg_stat_user_indexes
+             WHERE indexrelname = 'outbox_claimed_of_address'",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(
+        claimed_scans, 2,
+        "expected outbox_claimed_of_address to be scanned once for buried and once for released"
+    );
 
     let seq_scans: i64 = setup
         .client
@@ -1119,11 +1158,8 @@ async fn buried_claim_uses_the_claimed_of_address_index_with_a_seeded_backlog() 
          {available_read}"
     );
 
-    assert!(
-        claimed_scans >= 2,
-        "expected outbox_claimed_of_address to be scanned for both buried and released, got \
-         {claimed_scans}"
-    );
+    let buried = setup.row(lapsed_id).await.unwrap();
+    assert_eq!((buried.attempts, buried.claim, buried.dead_at), (LAST, None, Some(1_000_000)));
 }
 
 #[tokio::test]
