@@ -171,7 +171,8 @@
             <p>
               Derives 32 power-of-two denominations (<code>1</code> to <code>2<sup>31</sup></code>
               sat) from <code>MINT_SEED</code> at boot, exposes NUT-02 V2 keyset IDs and
-              <code>input_fee_ppk</code>, and advertises capabilities on <code>/v1/info</code>.
+              <code>input_fee_ppk</code>, and advertises capabilities, server time, and optional
+              operator contact and message of the day on <code>/v1/info</code>.
             </p>
           </article>
 
@@ -233,7 +234,10 @@
                 <td><code>GET /v1/info</code></td>
                 <td>NUT-06</td>
                 <td>0 tx</td>
-                <td>Mint identity pubkey, version, array cap (100), supported NUTs</td>
+                <td>
+                  Mint identity pubkey, version, server time, array cap (100), supported NUTs,
+                  optional operator fields
+                </td>
               </tr>
               <tr>
                 <td><code>GET /v1/keys</code>, <code>/v1/keys/{id}</code></td>
@@ -435,7 +439,7 @@
               </li>
               <li>
                 <strong>NUT-10</strong> &mdash; Lock proofs to a spending condition in their
-                secret.
+                secret; kinds the mint does not know are refused.
               </li>
               <li>
                 <strong>NUT-11</strong> &mdash; Pay to public key: proofs that need a signature to
@@ -444,6 +448,10 @@
               <li>
                 <strong>NUT-12</strong> &mdash; DLEQ proofs on every signature, checkable
                 offline.
+              </li>
+              <li>
+                <strong>NUT-14</strong> &mdash; Hash time-locked contracts: proofs that need a
+                hash preimage to spend, with locktime and refund keys.
               </li>
               <li>
                 <strong>NUT-17</strong> &mdash; WebSocket updates on mint quotes, melt quotes, and
@@ -478,7 +486,8 @@
               </li>
               <li>
                 <strong>NUT-06</strong> &mdash; Mint info at <code>/v1/info</code>, including this
-                list.
+                list, server time, and optional operator fields (description, contact, message
+                of the day, icon, URLs, terms of service).
               </li>
               <li>
                 <strong>NUT-23</strong> &mdash; The Bolt11 method that NUT-04 and NUT-05 name.
@@ -501,11 +510,6 @@
             </div>
             <ul class="status-list">
               <li>
-                <strong>NUT-14 HTLCs</strong> &mdash; Proofs locked to a hash preimage, and
-                unsupported NUT-10 kinds refused (tracked in
-                <a href="https://github.com/lorenzolfm/serialmint/issues/45">#45</a>).
-              </li>
-              <li>
                 <strong>Amountless melt</strong> &mdash; Paying Bolt11 invoices that carry no
                 amount (tracked in
                 <a href="https://github.com/lorenzolfm/serialmint/issues/47">#47</a>).
@@ -514,11 +518,6 @@
                 <strong>NUT-15 multi-path melt</strong> &mdash; Paying one invoice across
                 several melts (tracked in
                 <a href="https://github.com/lorenzolfm/serialmint/issues/46">#46</a>).
-              </li>
-              <li>
-                <strong>NUT-06 info fields</strong> &mdash; Operator contact, message of the day,
-                and server time in <code>/v1/info</code> (tracked in
-                <a href="https://github.com/lorenzolfm/serialmint/issues/48">#48</a>).
               </li>
               <li>
                 <strong>Single unit &amp; Lightning node</strong> &mdash; Supports <code>sat</code>
@@ -643,7 +642,7 @@ nix build .#image</code></pre>
           <li>
             <a class="link-card" href="https://github.com/lorenzolfm/serialmint/issues">
               <strong>Issues &amp; roadmap</strong>
-              <span>Tracking #1 and open NUT work #45 to #48</span>
+              <span>Tracking #1 and open NUT work #46 and #47</span>
             </a>
           </li>
           <li>
