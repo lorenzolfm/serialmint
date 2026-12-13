@@ -16,6 +16,7 @@ let
     ".env"
     ".envrc"
     ".gitignore"
+    "pre-commit"
   ];
   scanned = {
     extensions = [

@@ -844,6 +844,9 @@
             ];
 
             shellHook = ''
+              if git rev-parse --git-dir >/dev/null 2>&1; then
+                git config --local core.hooksPath .githooks
+              fi
               rust="$(rustc --version | cut -d' ' -f2)"
               echo "serialmint: rust $rust; run 'dev help' for the command set" >&2
             '';

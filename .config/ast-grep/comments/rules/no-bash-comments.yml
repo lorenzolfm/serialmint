@@ -7,9 +7,14 @@ rule:
   kind: comment
   not:
     regex: ^#!/
-    follows:
-      regex: ^''$
-      not:
-        follows:
-          stopBy: end
-          regex: '[\s\S]'
+    any:
+      - not:
+          follows:
+            stopBy: end
+            regex: '[\s\S]'
+      - follows:
+          regex: ^''$
+          not:
+            follows:
+              stopBy: end
+              regex: '[\s\S]'
