@@ -415,6 +415,7 @@ impl Payload {
         Ok(Self(value))
     }
 
+    #[cfg(test)]
     #[must_use]
     pub fn into_value(self) -> serde_json::Value {
         self.0

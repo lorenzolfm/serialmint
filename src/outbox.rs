@@ -192,7 +192,9 @@ pub const CLAIMS_APART_MIN: std::time::Duration = std::time::Duration::from_mill
 
 pub const POLL_EVERY: std::time::Duration = std::time::Duration::from_mins(1);
 
+#[cfg(feature = "testing")]
 pub const POLL_EVERY_MIN: std::time::Duration = std::time::Duration::from_millis(1);
+#[cfg(feature = "testing")]
 pub const POLL_EVERY_MAX: std::time::Duration = std::time::Duration::from_hours(24);
 
 pub const FINISHED_WITHIN: std::time::Duration =
@@ -271,6 +273,7 @@ impl Outbox {
         Ok(Self { handlers: handlers.iter().collect(), poll_every: POLL_EVERY })
     }
 
+    #[cfg(feature = "testing")]
     #[must_use]
     pub fn polling_every(self, every: std::time::Duration) -> Self {
         assert!(every >= POLL_EVERY_MIN, "a poll of 1ms at least: {every:?}");
