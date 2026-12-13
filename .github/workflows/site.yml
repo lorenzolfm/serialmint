@@ -1,6 +1,11 @@
 name: site
 
 on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+    paths:
+      - "site/**"
+      - ".github/workflows/site.yml"
   push:
     branches: [main]
     paths:
@@ -10,32 +15,121 @@ on:
 
 permissions: {}
 
-concurrency:
-  group: site
-  cancel-in-progress: false
-
 jobs:
-  deploy:
+  check:
+    if: ${{ !github.event.pull_request.draft }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
       contents: read
+    concurrency:
+      group: >-
+        site-check-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
     steps:
       - name: Checkout serialmint
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
+          fetch-depth: 2
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f
 
+      - name: Verify site image builds
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8
+        with:
+          context: site
+          file: site/Dockerfile
+          platforms: linux/arm64
+          push: false
+          cache-from: type=gha
+
+      - uses: cachix/install-nix-action@75c75c31ebece974e48ebc36b4ad125bd97bd97b
+        with:
+          extra_nix_config: keep-outputs = true
+
+      - uses: nix-community/cache-nix-action@7df957e333c1e5da7721f60227dbba6d06080569
+        with:
+          primary-key: >-
+            nix-checks-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('flake.nix',
+            'flake.lock', 'nix/**', 'rust-toolchain.toml') }}
+          restore-prefixes-first-match: nix-checks-${{ runner.os }}-${{ runner.arch }}-
+          save: false
+          gc-max-store-size: 0
+
+      - name: Line width
+        run: >-
+          nix build -L --no-update-lock-file --out-link result-line-width
+          .#checks.x86_64-linux.lineWidth
+
+      - name: Lint
+        run: nix run --no-update-lock-file .#dev -- lint --against HEAD^1
+
+  deploy:
+    needs: check
+    if: >-
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
+      github.ref == 'refs/heads/main' &&
+      github.repository == 'lorenzolfm/serialmint'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    concurrency:
+      group: site-deploy
+      cancel-in-progress: false
+    steps:
+      - name: Check main is not ahead on site
+        id: fresh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -o nounset
+          stale=false
+          for path in site .github/workflows/site.yml; do
+            latest=$(gh api \
+              "repos/${GITHUB_REPOSITORY}/commits?sha=main&path=${path}&per_page=1" \
+              --jq '.[0].sha // empty')
+            if [ -n "$latest" ] && [ "$latest" != "$GITHUB_SHA" ]; then
+              status=$(gh api \
+                "repos/${GITHUB_REPOSITORY}/compare/${GITHUB_SHA}...${latest}" \
+                --jq .status)
+              case "$status" in
+                behind | identical) ;;
+                ahead | diverged)
+                  echo "main already has newer ${path} commit ${latest}; skipping deploy"
+                  stale=true
+                  break
+                  ;;
+                *)
+                  echo "::error::unexpected compare status ${status} for ${path}"
+                  exit 1
+                  ;;
+              esac
+            fi
+          done
+          echo "stale=${stale}" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout serialmint
+        if: steps.fresh.outputs.stale != 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+
+      - name: Set up Docker Buildx
+        if: steps.fresh.outputs.stale != 'true'
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f
+
       - name: Login to Docker Hub
+        if: steps.fresh.outputs.stale != 'true'
         uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
       - name: Build and push site image
+        if: steps.fresh.outputs.stale != 'true'
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8
         with:
           context: site
@@ -47,6 +141,7 @@ jobs:
           cache-to: type=gha,mode=max
 
       - name: Checkout homelab
+        if: steps.fresh.outputs.stale != 'true'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: lorenzolfm/homelab
@@ -54,29 +149,72 @@ jobs:
           path: homelab
 
       - name: Update image tag in homelab
+        if: steps.fresh.outputs.stale != 'true'
         env:
           IMAGE: docker.io/lorenzolfm/serialmint-site
           TAG: ${{ github.sha }}
         run: |
+          set -o nounset
+          if [[ ! "$TAG" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::unexpected commit SHA: ${TAG}"
+            exit 1
+          fi
           cd homelab
           manifest=apps/serialmint-site/app.yaml
-          grep -q "image: ${IMAGE}:" "$manifest" || {
-            echo "::error::no serialmint-site image line in $manifest"
-            exit 1
-          }
-          sed -i "s|image: ${IMAGE}:.*|image: ${IMAGE}:${TAG}|" "$manifest"
+          tmp="$(mktemp "${manifest}.XXXXXX")"
+          trap 'rm --force -- "$tmp"' EXIT
+          awk -v image="$IMAGE" -v tag="$TAG" '
+            {
+              prefix = image ":"
+              pos = index($0, prefix)
+              if (pos > 0) {
+                before = substr($0, 1, pos - 1)
+                if (before ~ /^[ \t]*(-[ \t]+)?image:[ \t]*["\047]?$/) {
+                  quote = substr(before, length(before), 1)
+                  if (quote != "\"" && quote != "\047") {
+                    quote = ""
+                  }
+                  rest = substr($0, pos + length(prefix))
+                  if (match(rest, /^[A-Za-z0-9._-]+/)) {
+                    after = substr(rest, RLENGTH + 1)
+                    if (quote == "") {
+                      valid = (after ~ /^([ \t]|$)/)
+                    } else {
+                      valid = (substr(after, 1, 1) == quote && substr(after, 2) ~ /^([ \t]|$)/)
+                    }
+                    if (valid) {
+                      matches++
+                      print before prefix tag after
+                      next
+                    }
+                  }
+                }
+              }
+              print
+            }
+            END {
+              if (matches != 1) {
+                msg = sprintf("::error::expected 1 %s image line, found %d\n", image, matches + 0)
+                printf "%s", msg > "/dev/stderr"
+                exit 1
+              }
+            }
+          ' "$manifest" > "$tmp"
+          mv --force -- "$tmp" "$manifest"
 
       - name: Commit and push to homelab
+        if: steps.fresh.outputs.stale != 'true'
         env:
           TAG: ${{ github.sha }}
         run: |
+          set -o nounset
           cd homelab
           git diff --quiet && {
             echo "image tag already up to date"
             exit 0
           }
-          git config user.name "GitHub Actions"
-          git config user.email "actions@github.com"
-          git add apps/serialmint-site/app.yaml
-          git commit -m "Update serialmint-site image to ${TAG}"
+          bot='41898282+github-actions[bot]@users.noreply.github.com'
+          git add -- apps/serialmint-site/app.yaml
+          git -c user.name='github-actions[bot]' -c user.email="$bot" \
+            commit --message "Update serialmint-site image to ${TAG}"
           git push

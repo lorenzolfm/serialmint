@@ -1,4 +1,5 @@
 :root {
+  color-scheme: light;
   --bg: #f8f6f1;
   --bg-alt: #f0ede5;
   --surface: #ffffff;
@@ -25,6 +26,7 @@
 
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]) {
+    color-scheme: dark;
     --bg: #0d1113;
     --bg-alt: #11171a;
     --surface: #161d21;
@@ -45,6 +47,7 @@
 }
 
 :root[data-theme="dark"] {
+  color-scheme: dark;
   --bg: #0d1113;
   --bg-alt: #11171a;
   --surface: #161d21;
@@ -432,6 +435,11 @@ pre code {
   margin: 0;
   font-size: 0.88rem;
   color: var(--ink-muted);
+}
+
+main,
+.section {
+  scroll-margin-top: 4.5rem;
 }
 
 .section {

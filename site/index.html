@@ -315,7 +315,7 @@
               <h3>Every transaction is <code>SERIALIZABLE NOT DEFERRABLE</code></h3>
               <p>
                 Both read and write transactions open under PostgreSQL
-                <code>SERIALIZABLE</code> isolation with up to 10 jittered retries on
+                <code>SERIALIZABLE</code> isolation with up to 10 attempts (9 jittered retries) on
                 serialization failure. Every session enforces hard bounds:
                 <code>statement_timeout = 5s</code>, <code>lock_timeout = 2s</code>,
                 <code>idle_in_transaction_session_timeout = 1s</code>, and
