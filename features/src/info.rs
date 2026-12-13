@@ -112,15 +112,35 @@ impl std::str::FromStr for HttpUrl {
             return Err(InfoError::NotHttpUrl);
         };
         let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
-        let host = authority.rsplit_once(':').map_or(authority, |(host, _port)| host);
-        let authority_valid = authority.bytes().all(|byte| {
-            byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_' | b':' | b'[' | b']')
-        });
-        if !authority_valid || host.is_empty() {
+        if !authority_valid(authority) {
             return Err(InfoError::NotHttpUrl);
         }
         Ok(Self(value.to_owned()))
     }
+}
+
+fn authority_valid(authority: &str) -> bool {
+    let (host_valid, port) = if let Some(bracketed) = authority.strip_prefix('[') {
+        let Some((literal, port)) = bracketed.split_once(']') else {
+            return false;
+        };
+        let literal_valid = !literal.is_empty()
+            && literal.bytes().all(|byte| byte.is_ascii_hexdigit() || matches!(byte, b':' | b'.'));
+        (literal_valid, port)
+    } else {
+        let (host, port) =
+            authority.find(':').map_or((authority, ""), |colon| authority.split_at(colon));
+        let host_valid = !host.is_empty()
+            && host
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_'));
+        (host_valid, port)
+    };
+    let port_valid = port.is_empty()
+        || port.strip_prefix(':').is_some_and(|digits| {
+            digits.bytes().all(|byte| byte.is_ascii_digit()) && digits.parse::<u16>().is_ok()
+        });
+    host_valid && port_valid
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -145,7 +165,8 @@ impl std::str::FromStr for Urls {
             }
             urls.push(url);
         }
-        assert!(!urls.is_empty() && urls.len() <= URLS_MAX, "{} URLs", urls.len());
+        assert!(!urls.is_empty(), "no URLs");
+        assert!(urls.len() <= URLS_MAX, "{} URLs", urls.len());
         Ok(Self(urls))
     }
 }
@@ -209,11 +230,8 @@ impl std::str::FromStr for Contacts {
             }
             contacts.push(contact);
         }
-        assert!(
-            !contacts.is_empty() && contacts.len() <= CONTACTS_MAX,
-            "{} contacts",
-            contacts.len()
-        );
+        assert!(!contacts.is_empty(), "no contacts");
+        assert!(contacts.len() <= CONTACTS_MAX, "{} contacts", contacts.len());
         Ok(Self(contacts))
     }
 }
@@ -278,6 +296,8 @@ mod tests {
             "http://mintxyz.onion",
             "https://mint.example.com:3338/path?query#fragment",
             "https://[::1]:3338",
+            "https://[::1]",
+            "https://mint.example.com:65535",
             "https://mint.example.com?query",
         ] {
             assert_eq!(url.parse::<crate::info::HttpUrl>().unwrap().as_str(), url);
@@ -293,6 +313,16 @@ mod tests {
             "https:///path",
             "https://mint.example.com\u{a0}",
             "HTTPS://mint.example.com",
+            "https://mint.example.com:",
+            "https://mint.example.com:port",
+            "https://mint.example.com:65536",
+            "https://mint.example.com:+80",
+            "https://mint.example.com:80:80",
+            "https://[::1",
+            "https://[]:3338",
+            "https://[::1]x",
+            "https://[mint.example.com]",
+            "https://mint]example.com",
         ] {
             assert_eq!(
                 url.parse::<crate::info::HttpUrl>(),
