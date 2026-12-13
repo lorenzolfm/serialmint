@@ -902,6 +902,7 @@ pub async fn claim(
             .select(lapsed.field(crate::schema::outbox::id))
             .filter(lapsed.field(crate::schema::outbox::dead_at).is_null())
             .filter(lapsed.field(crate::schema::outbox::expired_at).is_null())
+            .filter(lapsed.field(crate::schema::outbox::claim).is_not_null())
             .filter(lapsed.field(crate::schema::outbox::available_at).le(now))
             .filter(
                 lapsed
