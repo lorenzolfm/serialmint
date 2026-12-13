@@ -109,3 +109,44 @@ async fn a_watch_listener_is_named_and_its_end_is_given() {
     assert!(ended.starts_with("the session that listened ended"), "{ended}");
     assert_eq!(database::listen::Channel::Watch.name(), "watch");
 }
+
+#[tokio::test]
+async fn many_notifications_come_in_order_and_none_after_a_rollback() {
+    let (_database, _client, database, sessions) = setup().await.unwrap();
+    let mut listener = sessions.listen(database::listen::Channel::Watch).await.unwrap();
+
+    database
+        .write(async |connection| {
+            database::listen::notify_many(connection, database::listen::Channel::Watch, &[]).await
+        })
+        .await
+        .unwrap();
+    assert!(tokio::time::timeout(QUIET, listener.next()).await.is_err());
+
+    let rolled_back = database.write(async |connection| {
+        database::listen::notify_many(
+            connection,
+            database::listen::Channel::Watch,
+            &["sample rollback-1", "sample rollback-2"],
+        )
+        .await?;
+        let found = database::Found::Exactly(0);
+        Err::<(), _>(database::Error::RowCount { expected: 1..=1, found })
+    });
+    assert!(matches!(rolled_back.await, Err(database::Error::RowCount { .. })));
+    assert!(tokio::time::timeout(QUIET, listener.next()).await.is_err());
+
+    let batch = ["sample first", "sample second", "sample third"];
+    database
+        .write(async |connection| {
+            database::listen::notify_many(connection, database::listen::Channel::Watch, &batch)
+                .await
+        })
+        .await
+        .unwrap();
+    let mut heard = Vec::new();
+    for _ in 0..batch.len() {
+        heard.push(tokio::time::timeout(WAIT_MAX, listener.next()).await.unwrap().unwrap());
+    }
+    assert_eq!(heard, batch);
+}

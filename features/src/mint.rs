@@ -11,6 +11,8 @@ pub const SETTLED_BATCH_MAX: usize = 100;
 
 const _: () = assert!(crate::keysets::ARRAY_LENGTH_MAX_USIZE == 100);
 const _: () = assert!(database::queries::mint_quotes::BATCH_MAX.get() == 100);
+const _: () = assert!(database::queries::mint_quotes::BATCH_MAX_USIZE == 100);
+const _: () = assert!(database::listen::NOTIFY_BATCH_MAX == 100);
 const _: () = assert!(database::queries::blind_signatures::BATCH_MAX_USIZE == 100);
 const _: () = assert!(SETTLED_BATCH_MAX == 100);
 const _: () = assert!(100_u64.checked_mul(database::queries::DENOMINATION_MAX).is_some());
@@ -376,7 +378,7 @@ pub async fn paid(
                     .await?;
             quotes.sort_unstable_by_key(|quote| *quote.id());
 
-            let mut credited = 0_usize;
+            let mut to_pay = Vec::with_capacity(quotes.len());
             for quote in &quotes {
                 let database::queries::mint_quotes::MintQuote::Unpaid(unpaid) = quote else {
                     continue;
@@ -394,14 +396,24 @@ pub async fn paid(
                     .unwrap_or_else(|_| unreachable!("quote amount fits in i64"));
                 let credit_positive = database::types::PositiveBigint::try_from(credit_i64)
                     .unwrap_or_else(|_| unreachable!("credit_amount is positive"));
-                let updated =
-                    database::queries::mint_quotes::mark_paid(connection, unpaid, credit_positive)
-                        .await?;
-                crate::watch::changed::<MintQuoteWatch>(connection, &updated.quote_digest())
-                    .await?;
-                credited += 1;
+                to_pay.push((unpaid, credit_positive));
             }
+            let credited = to_pay.len();
             assert!(credited <= quotes.len());
+
+            if !to_pay.is_empty() {
+                let to_pay =
+                    database::queries::NonEmptyBatch::try_from_vec(to_pay).unwrap_or_else(|_| {
+                        unreachable!("to_pay is non-empty and holds at most one per loaded quote")
+                    });
+                let updated =
+                    database::queries::mint_quotes::mark_paid(connection, &to_pay).await?;
+                let digests: Vec<_> = updated
+                    .iter()
+                    .map(database::queries::mint_quotes::PaidQuote::quote_digest)
+                    .collect();
+                crate::watch::changed_many::<MintQuoteWatch>(connection, &digests).await?;
+            }
 
             let cursor =
                 database::queries::lightning_cursor::advance(connection, max_settle_index_stored)
@@ -1456,5 +1468,235 @@ mod tests {
         connection_task.await.unwrap();
 
         assert_eq!(pending_task.await.unwrap().unwrap(), crate::mint::MintOutcome::OutputsPending);
+    }
+
+    async fn create_unpaid_quote(
+        database: &database::Pool,
+        amount: u64,
+        index: usize,
+    ) -> (crate::mint::QuoteId, database::queries::mint_quotes::PaymentHash) {
+        let crate::mint::QuoteOutcome::Quoted { quote_id, .. } =
+            crate::mint::quote(database, database::queries::keysets::MintUnit::Sat, amount, None)
+                .await
+                .unwrap()
+        else {
+            panic!("expected quoted");
+        };
+        let invoice = database::queries::mint_quotes::Bolt11Invoice::new(format!(
+            "lnbc100n1p0test{}",
+            "q".repeat(index + 1)
+        ))
+        .unwrap();
+        let mut hash_bytes = [0_u8; 32];
+        let index_bytes = u64::try_from(index + 1).unwrap().to_be_bytes();
+        hash_bytes[..8].copy_from_slice(&index_bytes);
+        let payment_hash = database::queries::mint_quotes::PaymentHash::new(hash_bytes);
+        assert!(matches!(
+            crate::mint::record_invoice(database, quote_id.digest(), invoice, payment_hash)
+                .await
+                .unwrap(),
+            crate::mint::RecordInvoiceOutcome::Recorded(_)
+        ));
+        (quote_id, payment_hash)
+    }
+
+    #[tokio::test]
+    async fn paid_batch_settles_multiple_quotes_caps_amounts_and_notifies_in_order() {
+        let (test_database, database, _mint_keys, _keyset) = setup(4).await;
+
+        let (_already_paid_id, already_paid_hash) = create_unpaid_quote(&database, 10, 0).await;
+        let index_one = database::types::PositiveBigint::try_from(1).unwrap();
+        let initial = crate::mint::paid(
+            &database,
+            vec![crate::mint::SettledInvoice {
+                payment_hash: already_paid_hash,
+                amount_paid_satoshis: 10,
+                settle_index: index_one,
+            }],
+        )
+        .await
+        .unwrap();
+        assert_eq!(initial, crate::mint::PaidOutcome { credited: 1, cursor: Some(1) });
+
+        let (q1_id, q1_hash) = create_unpaid_quote(&database, 100, 1).await;
+        let (q2_id, q2_hash) = create_unpaid_quote(&database, 50, 2).await;
+        let (q3_id, q3_hash) = create_unpaid_quote(&database, 80, 3).await;
+        let (q4_id, q4_hash) = create_unpaid_quote(&database, 40, 4).await;
+        let unknown_hash = database::queries::mint_quotes::PaymentHash::new([0xff; 32]);
+
+        let (client, mut connection) =
+            tokio_postgres::connect(test_database.url(), tokio_postgres::NoTls).await.unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let listener_task = tokio::spawn(async move {
+            let mut stream = std::future::poll_fn(|cx| connection.poll_message(cx));
+            while let Some(message) =
+                std::future::poll_fn(|cx| std::pin::Pin::new(&mut stream).poll(cx)).await
+            {
+                if let Ok(tokio_postgres::AsyncMessage::Notification(notification)) = message
+                    && tx.send(notification.payload().to_owned()).is_err()
+                {
+                    break;
+                }
+            }
+        });
+        client.batch_execute("LISTEN watch").await.unwrap();
+
+        let settled = crate::mint::paid(
+            &database,
+            vec![
+                crate::mint::SettledInvoice {
+                    payment_hash: already_paid_hash,
+                    amount_paid_satoshis: 10,
+                    settle_index: database::types::PositiveBigint::try_from(2).unwrap(),
+                },
+                crate::mint::SettledInvoice {
+                    payment_hash: unknown_hash,
+                    amount_paid_satoshis: 99,
+                    settle_index: database::types::PositiveBigint::try_from(3).unwrap(),
+                },
+                crate::mint::SettledInvoice {
+                    payment_hash: q3_hash,
+                    amount_paid_satoshis: 30,
+                    settle_index: database::types::PositiveBigint::try_from(4).unwrap(),
+                },
+                crate::mint::SettledInvoice {
+                    payment_hash: q3_hash,
+                    amount_paid_satoshis: 60,
+                    settle_index: database::types::PositiveBigint::try_from(5).unwrap(),
+                },
+                crate::mint::SettledInvoice {
+                    payment_hash: q1_hash,
+                    amount_paid_satoshis: 45,
+                    settle_index: database::types::PositiveBigint::try_from(6).unwrap(),
+                },
+                crate::mint::SettledInvoice {
+                    payment_hash: q2_hash,
+                    amount_paid_satoshis: 500,
+                    settle_index: database::types::PositiveBigint::try_from(7).unwrap(),
+                },
+                crate::mint::SettledInvoice {
+                    payment_hash: q4_hash,
+                    amount_paid_satoshis: 40,
+                    settle_index: database::types::PositiveBigint::try_from(8).unwrap(),
+                },
+            ],
+        )
+        .await
+        .unwrap();
+        assert_eq!(settled, crate::mint::PaidOutcome { credited: 4, cursor: Some(8) });
+
+        for (quote_id, expected_paid) in [(q1_id, 45), (q2_id, 50), (q3_id, 60), (q4_id, 40)] {
+            let crate::mint::FindQuoteOutcome::Found(found) =
+                crate::mint::find_quote(&database, quote_id).await.unwrap()
+            else {
+                panic!("expected quote");
+            };
+            assert_eq!(found.amount_paid(), expected_paid);
+        }
+
+        let mut received = Vec::new();
+        for _ in 0..4 {
+            let payload = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            received.push(payload);
+        }
+        let expected_payloads = [q1_id, q2_id, q3_id, q4_id]
+            .into_iter()
+            .map(|id| format!("mint-quote {}", id.digest().to_hex()))
+            .collect::<Vec<_>>();
+        assert_eq!(received, expected_payloads);
+
+        let empty_unpaid = crate::mint::paid(
+            &database,
+            vec![
+                crate::mint::SettledInvoice {
+                    payment_hash: q1_hash,
+                    amount_paid_satoshis: 45,
+                    settle_index: database::types::PositiveBigint::try_from(12).unwrap(),
+                },
+                crate::mint::SettledInvoice {
+                    payment_hash: unknown_hash,
+                    amount_paid_satoshis: 10,
+                    settle_index: database::types::PositiveBigint::try_from(15).unwrap(),
+                },
+            ],
+        )
+        .await
+        .unwrap();
+        assert_eq!(empty_unpaid, crate::mint::PaidOutcome { credited: 0, cursor: Some(15) });
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(300), rx.recv()).await.is_err()
+        );
+
+        drop(client);
+        listener_task.abort();
+    }
+
+    async fn paid_statements(batch_size: usize) -> u64 {
+        let test_database = database::testing::test_database().await;
+        let seed_pool = database::testing::pool(
+            test_database.url(),
+            std::num::NonZeroU16::new(2).unwrap(),
+            CONNECTION_WAIT_MAX,
+        )
+        .unwrap();
+        let mut settled = Vec::with_capacity(batch_size);
+        for index in 0..batch_size {
+            let (_, payment_hash) = create_unpaid_quote(&seed_pool, 100, index).await;
+            settled.push(crate::mint::SettledInvoice {
+                payment_hash,
+                amount_paid_satoshis: 100,
+                settle_index: database::types::PositiveBigint::try_from(
+                    i64::try_from(index + 1).unwrap(),
+                )
+                .unwrap(),
+            });
+        }
+
+        let exporter = opentelemetry_sdk::metrics::InMemoryMetricExporter::default();
+        let reader = opentelemetry_sdk::metrics::PeriodicReader::builder(exporter.clone()).build();
+        let meters =
+            opentelemetry_sdk::metrics::SdkMeterProvider::builder().with_reader(reader).build();
+        opentelemetry::global::set_meter_provider(meters.clone());
+
+        let measure_pool = database::testing::pool(
+            test_database.url(),
+            std::num::NonZeroU16::new(2).unwrap(),
+            CONNECTION_WAIT_MAX,
+        )
+        .unwrap();
+        let outcome = crate::mint::paid(&measure_pool, settled).await.unwrap();
+        assert_eq!(outcome.credited, batch_size);
+
+        meters.force_flush().unwrap();
+        let finished = exporter.get_finished_metrics().unwrap();
+        let last = finished.last().expect("measure_pool must emit metrics");
+        let operations: u64 = last
+            .scope_metrics()
+            .flat_map(opentelemetry_sdk::metrics::data::ScopeMetrics::metrics)
+            .filter(|metric| metric.name() == "db.client.operation.duration")
+            .flat_map(|metric| {
+                let opentelemetry_sdk::metrics::data::AggregatedMetrics::F64(
+                    opentelemetry_sdk::metrics::data::MetricData::Histogram(histogram),
+                ) = metric.data()
+                else {
+                    panic!("db.client.operation.duration is an f64 histogram");
+                };
+                histogram
+                    .data_points()
+                    .map(opentelemetry_sdk::metrics::data::HistogramDataPoint::count)
+                    .collect::<Vec<_>>()
+            })
+            .sum();
+        meters.shutdown().unwrap();
+        assert!(operations > 0, "measure_pool recorded no operations");
+        operations
+    }
+
+    #[tokio::test]
+    async fn paid_statements_do_not_grow_with_the_batch() {
+        assert_eq!(paid_statements(2).await, paid_statements(crate::mint::SETTLED_BATCH_MAX).await);
     }
 }

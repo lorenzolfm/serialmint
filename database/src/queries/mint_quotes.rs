@@ -1,6 +1,9 @@
 use crate::Run as _;
+use diesel::IntoSql as _;
+use diesel::PgArrayExpressionMethods as _;
 use diesel::expression::SelectableHelper as _;
 use diesel::expression_methods::ExpressionMethods as _;
+use diesel::expression_methods::NullableExpressionMethods as _;
 use diesel::query_dsl::QueryDsl as _;
 use sha2::Digest as _;
 use std::io::Write as _;
@@ -12,6 +15,11 @@ pub const DESCRIPTION_LENGTH_MAX: usize = 512;
 pub const BOLT11_LENGTH_MAX: usize = 4096;
 
 pub const BATCH_MAX: std::num::NonZeroU16 = std::num::NonZeroU16::new(100).unwrap();
+
+pub const BATCH_MAX_USIZE: usize = 100;
+
+const _: () = assert!(BATCH_MAX_USIZE == 100);
+const _: () = assert!(BATCH_MAX.get() == 100);
 
 const _: () = assert!(size_of::<sha2::digest::Output<sha2::Sha256>>() == DIGEST_BYTES);
 
@@ -872,39 +880,82 @@ pub async fn record_invoice(
 
 pub async fn mark_paid(
     connection: &mut crate::WriteConnection<'_>,
-    quote: &UnpaidQuote,
-    amount_paid: crate::types::PositiveBigint,
-) -> Result<PaidQuote, crate::Error> {
-    let amount_paid_u64 =
-        u64::try_from(*amount_paid).unwrap_or_else(|_| unreachable!("positive_bigint fits in u64"));
-    assert!(amount_paid_u64 <= quote.amount().get(), "amount_paid exceeds quoted amount");
+    updates: &crate::queries::NonEmptyBatch<
+        (&UnpaidQuote, crate::types::PositiveBigint),
+        BATCH_MAX_USIZE,
+    >,
+) -> Result<Vec<PaidQuote>, crate::Error> {
+    assert!(!updates.is_empty());
+    assert!(updates.len() <= BATCH_MAX_USIZE);
     let now = connection.now();
-    let paid_at = now.get().max(quote.created_at());
-    let updated_at = next_updated_at(quote.updated_at(), paid_at);
-    let amount_paid_stored = crate::types::NonNegativeBigint::try_from(*amount_paid)
-        .unwrap_or_else(|_| unreachable!("positive_bigint is non-negative"));
+    let mut ids = Vec::with_capacity(updates.len());
+    let mut amounts = Vec::with_capacity(updates.len());
+    let mut paid_ats = Vec::with_capacity(updates.len());
+    let mut updated_ats = Vec::with_capacity(updates.len());
+    let mut index_by_id = std::collections::HashMap::with_capacity(updates.len());
+    for (index, &(quote, amount_paid)) in updates.iter().enumerate() {
+        let amount_paid_u64 = u64::try_from(*amount_paid)
+            .unwrap_or_else(|_| unreachable!("positive_bigint fits in u64"));
+        assert!(amount_paid_u64 <= quote.amount().get(), "amount_paid exceeds quoted amount");
+        let inserted = index_by_id.insert(*quote.id(), index).is_none();
+        assert!(inserted, "duplicate mint quote id in mark_paid");
+        let paid_at = now.get().max(quote.created_at());
+        let updated_at = next_updated_at(quote.updated_at(), paid_at);
+        let amount_paid_stored = crate::types::NonNegativeBigint::try_from(*amount_paid)
+            .unwrap_or_else(|_| unreachable!("positive_bigint is non-negative"));
+        ids.push(quote.id());
+        amounts.push(amount_paid_stored);
+        paid_ats.push(paid_at);
+        updated_ats.push(updated_at);
+    }
+
+    let expected_count = u16::try_from(updates.len())
+        .unwrap_or_else(|_| unreachable!("updates.len() <= BATCH_MAX fits in u16"));
     let target = crate::schema::mint_quotes::table
-        .find(quote.id())
+        .filter(crate::schema::mint_quotes::id.eq_any(&ids))
         .filter(crate::schema::mint_quotes::paid_at.is_null())
         .filter(crate::schema::mint_quotes::request.is_not_null());
-    let row: Row = diesel::update(target)
+    let amount_paid_expr = (&amounts)
+        .into_sql::<diesel::sql_types::Array<crate::schema::sql_types::NonNegativeBigint>>()
+        .index(array_position(&ids, crate::schema::mint_quotes::id));
+    let paid_at_expr = (&paid_ats)
+        .into_sql::<diesel::sql_types::Array<diesel::sql_types::Timestamptz>>()
+        .index(array_position(&ids, crate::schema::mint_quotes::id))
+        .nullable();
+    let updated_at_expr = (&updated_ats)
+        .into_sql::<diesel::sql_types::Array<diesel::sql_types::Timestamptz>>()
+        .index(array_position(&ids, crate::schema::mint_quotes::id));
+    let rows: Vec<Row> = diesel::update(target)
         .set((
-            crate::schema::mint_quotes::amount_paid.eq(amount_paid_stored),
-            crate::schema::mint_quotes::paid_at.eq(Some(paid_at)),
-            crate::schema::mint_quotes::updated_at.eq(updated_at),
+            crate::schema::mint_quotes::amount_paid.eq(amount_paid_expr),
+            crate::schema::mint_quotes::paid_at.eq(paid_at_expr),
+            crate::schema::mint_quotes::updated_at.eq(updated_at_expr),
         ))
         .returning(Row::as_select())
-        .get_one(connection)
+        .get_exact(connection, expected_count)
         .await?;
-    match row.into_mint_quote() {
-        MintQuote::Paid(updated) => {
-            assert_eq!(updated.id(), quote.id());
-            assert_eq!(updated.amount_paid().get(), amount_paid_u64);
-            assert!(updated.updated_at().unix_timestamp() > quote.updated_at().unix_timestamp());
-            Ok(updated)
-        },
-        _ => unreachable!("mint_quote after mark_paid is not paid"),
+
+    let mut ordered: Vec<Option<PaidQuote>> = vec![None; updates.len()];
+    for row in rows {
+        let MintQuote::Paid(paid) = row.into_mint_quote() else {
+            unreachable!("mint_quote after mark_paid is not paid");
+        };
+        let &index = index_by_id
+            .get(&*paid.id())
+            .unwrap_or_else(|| unreachable!("mark_paid returned unexpected quote id"));
+        let (quote, amount_paid) = updates[index];
+        let amount_paid_u64 = u64::try_from(*amount_paid)
+            .unwrap_or_else(|_| unreachable!("positive_bigint fits in u64"));
+        assert_eq!(paid.id(), quote.id());
+        assert_eq!(paid.amount_paid().get(), amount_paid_u64);
+        assert!(paid.updated_at().unix_timestamp() > quote.updated_at().unix_timestamp());
+        let previous = ordered[index].replace(paid);
+        assert!(previous.is_none(), "duplicate row returned by mark_paid");
     }
+    Ok(ordered
+        .into_iter()
+        .map(|slot| slot.unwrap_or_else(|| unreachable!("get_exact returned one row per input")))
+        .collect())
 }
 
 pub async fn record_issuance(
@@ -1014,4 +1065,12 @@ const fn decode_lower_hex_nibble(byte: u8) -> Option<u8> {
         b'a'..=b'f' => Some(byte - b'a' + 10),
         _ => None,
     }
+}
+
+#[diesel::declare_sql_function]
+extern "SQL" {
+    fn array_position(
+        haystack: diesel::sql_types::Array<diesel::sql_types::BigInt>,
+        needle: diesel::sql_types::BigInt,
+    ) -> diesel::sql_types::Integer;
 }
