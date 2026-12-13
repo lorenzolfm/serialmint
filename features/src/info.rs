@@ -409,6 +409,13 @@ mod tests {
         for (value, error) in refused {
             assert_eq!(value.parse::<crate::info::Contacts>(), Err(error), "{value}");
         }
+        for method in ["x2", "x-y", "x_y"] {
+            let contacts: crate::info::Contacts = format!("{method}:info").parse().unwrap();
+            assert_eq!(
+                contacts.iter().map(crate::info::Contact::method).collect::<Vec<_>>(),
+                [method]
+            );
+        }
         let method = "m".repeat(crate::info::CONTACT_METHOD_BYTES_MAX);
         assert!(format!("{method}:info").parse::<crate::info::Contacts>().is_ok());
         assert_eq!(
