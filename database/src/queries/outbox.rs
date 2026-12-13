@@ -477,8 +477,17 @@ impl diesel::deserialize::FromSql<diesel::sql_types::Jsonb, diesel::pg::Pg> for 
 #[diesel(sql_type = diesel::sql_types::BigInt)]
 pub struct MessageId(crate::types::PositiveBigint);
 
-#[cfg(feature = "testing")]
 impl MessageId {
+    #[must_use]
+    pub const fn new(id: crate::types::PositiveBigint) -> Self {
+        Self(id)
+    }
+
+    #[must_use]
+    pub const fn as_positive_bigint(self) -> crate::types::PositiveBigint {
+        self.0
+    }
+
     #[must_use]
     pub fn parse(text: &str) -> Option<Self> {
         let digits = !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit());
@@ -574,7 +583,6 @@ diesel::infix_operator!(ShortOf, " < ", backend: diesel::pg::Pg);
 
 diesel::infix_operator!(NotShortOf, " >= ", backend: diesel::pg::Pg);
 
-#[cfg(feature = "testing")]
 diesel::infix_operator!(
     PlusInteger,
     " + ",
@@ -1335,7 +1343,6 @@ pub async fn fail(
     Ok(if put { ended } else { PutBack::Lost })
 }
 
-#[cfg(feature = "testing")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Revival {
     Revived,
@@ -1343,7 +1350,6 @@ pub enum Revival {
     NoneDead,
 }
 
-#[cfg(feature = "testing")]
 pub async fn revive(
     connection: &mut crate::WriteConnection<'_>,
     id: MessageId,
@@ -1405,7 +1411,6 @@ pub async fn revive_all(
     Ok(ids)
 }
 
-#[cfg(feature = "testing")]
 type Revived = (
     diesel::dsl::Eq<crate::schema::outbox::dead_at, Option<crate::TransactionAt>>,
     diesel::dsl::Eq<crate::schema::outbox::attempts, crate::types::NonNegativeSmallint>,
@@ -1422,7 +1427,6 @@ type Revived = (
     >,
 );
 
-#[cfg(feature = "testing")]
 fn revived(now: crate::TransactionAt) -> Revived {
     let none_yet =
         crate::types::NonNegativeSmallint::try_from(0).unwrap_or_else(|_| unreachable!());
@@ -1438,10 +1442,8 @@ fn revived(now: crate::TransactionAt) -> Revived {
     )
 }
 
-#[cfg(feature = "testing")]
 pub const DEAD_LISTED_MAX: std::num::NonZeroU16 = std::num::NonZeroU16::new(100).unwrap();
 
-#[cfg(feature = "testing")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Dead {
     pub id: MessageId,
@@ -1454,7 +1456,6 @@ pub struct Dead {
     pub expiry: Expiry,
 }
 
-#[cfg(feature = "testing")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeadPage {
     pub now: time::OffsetDateTime,
@@ -1462,7 +1463,6 @@ pub struct DeadPage {
     pub more: bool,
 }
 
-#[cfg(feature = "testing")]
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
 #[diesel(table_name = crate::schema::outbox, check_for_backend(diesel::pg::Pg))]
 struct DeadRow {
@@ -1486,7 +1486,20 @@ struct DeadRow {
     kind: StoredKind,
 }
 
-#[cfg(feature = "testing")]
+pub async fn is_live(
+    connection: &mut crate::ReadConnection<'_>,
+    id: MessageId,
+) -> Result<bool, crate::Error> {
+    let found: Option<MessageId> = crate::schema::outbox::table
+        .find(id)
+        .filter(crate::schema::outbox::dead_at.is_null())
+        .filter(crate::schema::outbox::expired_at.is_null())
+        .select(crate::schema::outbox::id)
+        .load_at_most_one(connection)
+        .await?;
+    Ok(found.is_some())
+}
+
 pub async fn list_dead(
     connection: &mut crate::ReadConnection<'_>,
     address: Option<Address>,

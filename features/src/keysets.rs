@@ -315,7 +315,6 @@ impl MintKeys {
         Ok((keyset_id, DerivedKeyset { denominations }))
     }
 
-    #[cfg(test)]
     #[must_use]
     pub(crate) fn cached_keyset(
         &self,

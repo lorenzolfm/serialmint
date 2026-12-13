@@ -154,6 +154,10 @@ pub mod sql_types {
     pub struct OutboxKind;
 
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "payment_preimage"))]
+    pub struct PaymentPreimage;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
     #[diesel(postgres_type(name = "positive_bigint"))]
     pub struct PositiveBigint;
 
@@ -432,6 +436,16 @@ diesel::table! {
         dleq_response -> CashuScalar,
         created_at -> Timestamptz,
         mint_quote_id -> Nullable<Int8>,
+        melt_quote_id -> Nullable<Int8>,
+    }
+}
+
+diesel::table! {
+    use diesel::sql_types::*;
+    use super::sql_types::CashuPoint;
+
+    blinded_messages (blinded_message) {
+        blinded_message -> CashuPoint,
     }
 }
 
@@ -528,6 +542,48 @@ diesel::table! {
 
 diesel::table! {
     use diesel::sql_types::*;
+    use super::sql_types::PositiveSmallint;
+    use super::sql_types::CashuPoint;
+
+    melt_change_outputs (melt_quote_id, slot) {
+        melt_quote_id -> Int8,
+        slot -> PositiveSmallint,
+        blinded_message -> CashuPoint,
+        keyset_id -> Int4,
+    }
+}
+
+diesel::table! {
+    use diesel::sql_types::*;
+    use super::sql_types::Sha256;
+    use super::sql_types::MintUnit;
+    use super::sql_types::PositiveBigint;
+    use super::sql_types::NonNegativeBigint;
+    use super::sql_types::Bolt11;
+    use super::sql_types::PaymentPreimage;
+    use super::sql_types::NonNegativeInteger;
+
+    melt_quotes (id) {
+        id -> Int8,
+        quote_sha256 -> Sha256,
+        unit -> MintUnit,
+        amount -> PositiveBigint,
+        fee_reserve -> NonNegativeBigint,
+        request -> Bolt11,
+        payment_hash -> Sha256,
+        created_at -> Timestamptz,
+        expires_at -> Timestamptz,
+        pending_at -> Nullable<Timestamptz>,
+        pay_message_id -> Nullable<PositiveBigint>,
+        paid_at -> Nullable<Timestamptz>,
+        fee_paid -> Nullable<NonNegativeBigint>,
+        preimage -> Nullable<PaymentPreimage>,
+        state_version -> NonNegativeInteger,
+    }
+}
+
+diesel::table! {
+    use diesel::sql_types::*;
     use super::sql_types::Sha256;
     use super::sql_types::MintUnit;
     use super::sql_types::PositiveBigint;
@@ -602,6 +658,7 @@ diesel::table! {
         witness -> Nullable<CashuProofWitness>,
         seen_at -> Timestamptz,
         spent_at -> Nullable<Timestamptz>,
+        melt_quote_id -> Nullable<Int8>,
     }
 }
 
@@ -653,7 +710,13 @@ diesel::joinable!(admin_user_recovery_codes -> admin_user_totps (admin_user_totp
 diesel::joinable!(admin_user_totp_enrolments -> admin_users (admin_user_id));
 diesel::joinable!(admin_user_totps -> admin_user_totp_enrolments (enrolment_id));
 diesel::joinable!(admin_user_totps -> admin_users (admin_user_id));
+diesel::joinable!(blind_signatures -> blinded_messages (blinded_message));
 diesel::joinable!(blind_signatures -> keysets (keyset_id));
+diesel::joinable!(blind_signatures -> melt_quotes (melt_quote_id));
 diesel::joinable!(blind_signatures -> mint_quotes (mint_quote_id));
 diesel::joinable!(crons -> admin_users (changed_by_admin_user_id));
+diesel::joinable!(melt_change_outputs -> blinded_messages (blinded_message));
+diesel::joinable!(melt_change_outputs -> keysets (keyset_id));
+diesel::joinable!(melt_change_outputs -> melt_quotes (melt_quote_id));
 diesel::joinable!(proofs -> keysets (keyset_id));
+diesel::joinable!(proofs -> melt_quotes (melt_quote_id));

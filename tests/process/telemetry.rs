@@ -1121,12 +1121,14 @@ async fn an_idle_server_exports_no_spans_or_logs() {
         .filter_map(|(_, span)| attribute(&span.attributes, "cron.key"))
         .collect();
     assert_eq!(claimed, std::collections::BTreeSet::from(keys.map(str::to_owned)));
+    let born_off = ["settle-mint-invoices", "settle-pending-melts", "expire-quotes"];
     let runs_on: std::collections::BTreeSet<_> = spans
         .iter()
         .filter(|(_, span)| {
             span.name == CRON_SLOT
-                && attribute(&span.attributes, "cron.key").as_deref()
-                    != Some("settle-mint-invoices")
+                && !attribute(&span.attributes, "cron.key")
+                    .as_deref()
+                    .is_some_and(|key| born_off.contains(&key))
         })
         .map(|(_, span)| attribute(&span.attributes, "cron.run"))
         .collect();
@@ -1136,8 +1138,9 @@ async fn an_idle_server_exports_no_spans_or_logs() {
         .iter()
         .filter(|(_, span)| {
             span.name == CRON_SLOT
-                && attribute(&span.attributes, "cron.key").as_deref()
-                    == Some("settle-mint-invoices")
+                && attribute(&span.attributes, "cron.key")
+                    .as_deref()
+                    .is_some_and(|key| born_off.contains(&key))
         })
         .map(|(_, span)| attribute(&span.attributes, "cron.run"))
         .collect();

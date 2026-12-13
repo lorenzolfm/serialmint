@@ -5,18 +5,20 @@ const WATCH_UPDATES_MAX: usize = 8;
 const PAYMENT_METHOD_BOLT11: &str = "bolt11";
 
 pub(crate) fn routes() -> crate::rest::budgeted::BudgetedRouter<crate::state::AppState> {
-    let quote_creation_and_mint = crate::rest::budgeted::BudgetedRouter::new(
+    let mint_route = crate::rest::budgeted::BudgetedRouter::new(
+        database::Budget::of(3),
+        axum::Router::new().route("/v1/mint/bolt11", axum::routing::post(post_mint)),
+    );
+    let quote_creation = crate::rest::budgeted::BudgetedRouter::new(
         database::Budget::of(2),
-        axum::Router::new()
-            .route("/v1/mint/quote/bolt11", axum::routing::post(post_mint_quote))
-            .route("/v1/mint/bolt11", axum::routing::post(post_mint)),
+        axum::Router::new().route("/v1/mint/quote/bolt11", axum::routing::post(post_mint_quote)),
     );
     let quote_lookup = crate::rest::budgeted::BudgetedRouter::new(
         database::Budget::of(1),
         axum::Router::new()
             .route("/v1/mint/quote/bolt11/{quote}", axum::routing::get(get_mint_quote)),
     );
-    quote_creation_and_mint.merge(quote_lookup)
+    mint_route.merge(quote_creation).merge(quote_lookup)
 }
 
 #[derive(serde::Deserialize)]
@@ -303,6 +305,11 @@ async fn post_mint(
         features::mint::MintOutcome::AlreadySigned => {
             Err(crate::rest::cashu::CashuRefusal::protocol(
                 crate::rest::cashu::CashuProtocolError::OutputsAlreadySigned,
+            ))
+        },
+        features::mint::MintOutcome::OutputsPending => {
+            Err(crate::rest::cashu::CashuRefusal::protocol(
+                crate::rest::cashu::CashuProtocolError::OutputsPending,
             ))
         },
     }

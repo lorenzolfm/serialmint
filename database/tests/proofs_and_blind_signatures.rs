@@ -120,8 +120,12 @@ async fn proofs_and_blind_signatures_round_trip_and_reject_duplicate_primary_key
     database
         .write(async |connection| {
             database::queries::proofs::insert_spent(connection, &proof_batch).await?;
-            database::queries::blind_signatures::insert_batch(connection, &signature_batch, None)
-                .await
+            database::queries::blind_signatures::insert_batch(
+                connection,
+                &signature_batch,
+                database::queries::blind_signatures::SignatureQuote::Swap,
+            )
+            .await
         })
         .await
         .unwrap();
@@ -185,14 +189,18 @@ async fn proofs_and_blind_signatures_round_trip_and_reject_duplicate_primary_key
 
     let duplicate_signature = database
         .write(async |connection| {
-            database::queries::blind_signatures::insert_batch(connection, &signature_batch, None)
-                .await
+            database::queries::blind_signatures::insert_batch(
+                connection,
+                &signature_batch,
+                database::queries::blind_signatures::SignatureQuote::Swap,
+            )
+            .await
         })
         .await
         .unwrap_err();
     assert_eq!(
         duplicate_signature.unique_violation_constraint(),
-        Some(database::queries::blind_signatures::PRIMARY_KEY_CONSTRAINT)
+        Some(database::queries::blind_signatures::BLINDED_MESSAGES_PRIMARY_KEY_CONSTRAINT)
     );
 
     let (client, connection) =
@@ -201,15 +209,33 @@ async fn proofs_and_blind_signatures_round_trip_and_reject_duplicate_primary_key
 
     let unspent_hashed = cashu::hash_to_curve(b"unspent-secret-alpha").unwrap();
     let pending_hashed = cashu::hash_to_curve(b"pending-secret-alpha").unwrap();
+    let melt_quote_id: i64 = client
+        .query_one(
+            "INSERT INTO melt_quotes (
+               quote_sha256, unit, amount, fee_reserve, request, payment_hash,
+               created_at, expires_at, pending_at, pay_message_id, state_version
+             ) VALUES (
+               decode(repeat('ee', 32), 'hex'), 'sat', 8, 2, 'lnbc80n1p0dtest',
+               decode(repeat('ef', 32), 'hex'),
+               now(), now() + INTERVAL '15 minutes', now(), 1, 1
+             )
+             RETURNING id",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
     client
         .execute(
             "INSERT INTO proofs (
-               hashed_secret, keyset_id, amount, secret, signature, seen_at, spent_at
-             ) VALUES ($1::bytea, $2, 8, 'pending-secret-alpha', $3::bytea, now(), NULL)",
+               hashed_secret, keyset_id, amount, secret, signature, seen_at, spent_at,
+               melt_quote_id
+             ) VALUES ($1::bytea, $2, 8, 'pending-secret-alpha', $3::bytea, now(), NULL, $4)",
             &[
                 &pending_hashed.to_compressed_bytes().as_slice(),
                 &*keyset.id(),
                 &signature.to_compressed_bytes().as_slice(),
+                &melt_quote_id,
             ],
         )
         .await
@@ -282,6 +308,13 @@ async fn proofs_and_blind_signatures_round_trip_and_reject_duplicate_primary_key
     );
 
     let valid_blinded = cashu::hash_to_curve(b"off-curve-blinded-signature").unwrap();
+    client
+        .execute(
+            "INSERT INTO blinded_messages (blinded_message) VALUES ($1::bytea)",
+            &[&valid_blinded.to_compressed_bytes().as_slice()],
+        )
+        .await
+        .unwrap();
     client
         .execute(
             "INSERT INTO blind_signatures (
