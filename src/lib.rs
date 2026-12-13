@@ -3,6 +3,7 @@ pub mod crons;
 pub mod lightning;
 pub mod messages;
 pub mod outbox;
+pub mod settlement;
 pub mod watch;
 
 #[cfg(doctest)]

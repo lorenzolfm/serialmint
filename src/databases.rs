@@ -18,7 +18,7 @@ const OUTBOX: database_runtime::PoolOptions = database_runtime::PoolOptions::new
 
 const CRONS: database_runtime::PoolOptions = database_runtime::PoolOptions::new(
     "crons",
-    std::num::NonZeroU16::new(8).unwrap(),
+    std::num::NonZeroU16::new(9).unwrap(),
     database::WaitTimeout::new(std::time::Duration::from_secs(5)).unwrap(),
 );
 
@@ -150,9 +150,13 @@ const _: () = assert!(all_checkouts_under(&ALL, crate::shutdown::WAIT_MIN));
 
 const _: () = assert!(cashu_mint::outbox::SLOTS_MAX * 2 <= OUTBOX.connections_max().get());
 
+const SETTLEMENT_SUBSCRIBER_CONNECTIONS: usize = 1;
+
 #[expect(clippy::as_conversions, reason = "a u16 to a usize, which widens, as `From` isn't const")]
 const _: () = assert!(
-    cashu_mint::crons::CRONS.len() + cashu_mint::cron::CONNECTIONS_EXTRA
+    cashu_mint::crons::CRONS.len()
+        + cashu_mint::cron::CONNECTIONS_EXTRA
+        + SETTLEMENT_SUBSCRIBER_CONNECTIONS
         <= CRONS.connections_max().get() as usize
 );
 
@@ -234,10 +238,10 @@ mod tests {
             ]),
             Some(12)
         );
-        assert_eq!(crate::databases::connections_total(&crate::databases::SERVED), Some(44));
+        assert_eq!(crate::databases::connections_total(&crate::databases::SERVED), Some(45));
         let overflow = [pool("a", database_runtime::CONNECTIONS_MAX, 1); 65];
         assert_eq!(crate::databases::connections_total(&overflow), None);
-        assert_eq!(crate::databases::CONNECTIONS_REQUIRED, 95);
+        assert_eq!(crate::databases::CONNECTIONS_REQUIRED, 97);
     }
 
     #[test]
