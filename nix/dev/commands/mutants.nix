@@ -37,9 +37,21 @@ in
       pkgs.cargo-mutants
       pkgs.git
       pkgs.jq
+      pkgs.sccache
     ]
     ++ lib.optionals pkgs.stdenv.hostPlatform.isLinux [ pkgs.mold ];
   text = ''
+    export_build_env() {
+      export CARGO_PROFILE_DEV_DEBUG="''${CARGO_PROFILE_DEV_DEBUG:-0}"
+      ${linkerEnv}
+    }
+
+    if [ "$#" -eq 1 ] && [ "$1" = --warm-cache ]; then
+      export_build_env
+      unset CARGO_TARGET_DIR
+      exec cargo test --no-run --workspace --locked
+    fi
+
     refuse() {
       echo "dev mutants: $1 is refused, as the flake checks .cargo/mutants.toml's timeout" >&2
       exit 2
@@ -260,8 +272,7 @@ in
       exec cargo mutants --dir "$root" --workspace "$@"
     fi
 
-    export CARGO_PROFILE_DEV_DEBUG="''${CARGO_PROFILE_DEV_DEBUG:-0}"
-    ${linkerEnv}
+    export_build_env
     if [ "$in_place" = false ]; then
       unset CARGO_TARGET_DIR
     fi
