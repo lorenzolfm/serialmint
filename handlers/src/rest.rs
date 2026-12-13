@@ -260,24 +260,25 @@ async fn healthz() -> axum::http::StatusCode {
     axum::http::StatusCode::NO_CONTENT
 }
 
-pub(crate) const RETRY_AFTER: std::time::Duration = std::time::Duration::from_secs(5);
+const RETRY_AFTER_SECONDS: std::num::NonZeroU64 = std::num::NonZeroU64::new(5).unwrap();
 
 pub(crate) struct Refusal {
     status: axum::http::StatusCode,
     message: String,
-    retry_after: Option<std::time::Duration>,
+    retry_after_seconds: Option<std::num::NonZeroU64>,
 }
 
 impl Refusal {
     fn new(status: axum::http::StatusCode, message: impl Into<String>) -> Self {
-        Self { status, message: message.into(), retry_after: None }
+        Self { status, message: message.into(), retry_after_seconds: None }
     }
 
-    pub(crate) fn with_retry_after(mut self, retry_after: std::time::Duration) -> Self {
-        assert!(!retry_after.is_zero(), "retry_after is positive");
-        assert!(retry_after.subsec_nanos() == 0, "retry_after is whole seconds");
-        self.retry_after = Some(retry_after);
-        self
+    pub(crate) fn unavailable(message: impl Into<String>) -> Self {
+        Self {
+            status: axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            message: message.into(),
+            retry_after_seconds: Some(RETRY_AFTER_SECONDS),
+        }
     }
 
     fn internal() -> Self {
@@ -294,8 +295,8 @@ impl axum::response::IntoResponse for Refusal {
     fn into_response(self) -> axum::response::Response {
         let mut response =
             (self.status, axum::Json(RefusalBody { message: self.message })).into_response();
-        if let Some(retry_after) = self.retry_after {
-            let value = axum::http::HeaderValue::from(retry_after.as_secs());
+        if let Some(retry_after_seconds) = self.retry_after_seconds {
+            let value = axum::http::HeaderValue::from(retry_after_seconds.get());
             drop(response.headers_mut().insert(axum::http::header::RETRY_AFTER, value));
         }
         response
@@ -331,10 +332,7 @@ fn database_refusal(error: &database::Error) -> Refusal {
     let failure = crate::failure::DatabaseFailure::classify(error);
     match failure {
         crate::failure::DatabaseFailure::Unavailable
-        | crate::failure::DatabaseFailure::Conflicted => {
-            Refusal::new(axum::http::StatusCode::SERVICE_UNAVAILABLE, failure.message())
-                .with_retry_after(RETRY_AFTER)
-        },
+        | crate::failure::DatabaseFailure::Conflicted => Refusal::unavailable(failure.message()),
         crate::failure::DatabaseFailure::CommitUnknown
         | crate::failure::DatabaseFailure::Internal => {
             Refusal::new(axum::http::StatusCode::INTERNAL_SERVER_ERROR, failure.message())

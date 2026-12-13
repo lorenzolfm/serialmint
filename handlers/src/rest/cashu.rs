@@ -114,10 +114,7 @@ impl CashuRefusal {
     }
 
     pub(crate) fn service_unavailable(message: &'static str) -> Self {
-        Self::Transport(
-            crate::rest::Refusal::new(axum::http::StatusCode::SERVICE_UNAVAILABLE, message)
-                .with_retry_after(crate::rest::RETRY_AFTER),
-        )
+        Self::Transport(crate::rest::Refusal::unavailable(message))
     }
 
     pub(crate) fn unprocessable(message: impl Into<String>) -> Self {
