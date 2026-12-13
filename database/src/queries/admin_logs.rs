@@ -3,7 +3,7 @@ use diesel::expression_methods::ExpressionMethods as _;
 
 pub type BodyClass = seal::AdminLog;
 
-pub const SERVICE: &str = "cashu_mint.admin.v1.AdminService";
+pub const SERVICE: &str = "serialmint.admin.v1.AdminService";
 
 pub const METHOD_NAME_BYTES_MAX: usize = 64;
 

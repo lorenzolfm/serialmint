@@ -28,7 +28,7 @@ fn blind_output(label: &str) -> (String, cashu::Scalar, cashu::Point) {
 
 #[tokio::test]
 async fn mint_quote_outbox_watch_settle_mint_dleq_and_swap_end_to_end() {
-    let lightning = std::sync::Arc::new(cashu_mint::lightning::FakeLightning::new());
+    let lightning = std::sync::Arc::new(serialmint::lightning::FakeLightning::new());
     let served = crate::testing::Served::start_with_lightning(std::sync::Arc::clone(&lightning))
         .await
         .unwrap();
@@ -225,7 +225,7 @@ async fn mint_quote_outbox_watch_settle_mint_dleq_and_swap_end_to_end() {
 
 #[tokio::test]
 async fn mint_routes_enforce_validation_errors_and_service_unavailable_on_lnd_failure() {
-    let lightning = std::sync::Arc::new(cashu_mint::lightning::FakeLightning::failing("lnd down"));
+    let lightning = std::sync::Arc::new(serialmint::lightning::FakeLightning::failing("lnd down"));
     let served = crate::testing::Served::start_with_lightning(std::sync::Arc::clone(&lightning))
         .await
         .unwrap();
@@ -293,7 +293,7 @@ async fn mint_routes_enforce_validation_errors_and_service_unavailable_on_lnd_fa
 
 #[tokio::test]
 async fn a_quote_is_refused_before_it_is_written_while_the_mint_quote_watch_is_full() {
-    let lightning = std::sync::Arc::new(cashu_mint::lightning::FakeLightning::new());
+    let lightning = std::sync::Arc::new(serialmint::lightning::FakeLightning::new());
     let served = crate::testing::Served::start_with_lightning(lightning).await.unwrap();
     let look = served.look().await.unwrap();
     let count = async |table: &str| -> i64 {
@@ -320,7 +320,7 @@ async fn a_quote_is_refused_before_it_is_written_while_the_mint_quote_watch_is_f
 
 #[tokio::test]
 async fn mint_quote_turns_paid_via_settlement_subscriber_and_watch_hub_without_cron() {
-    let lightning = std::sync::Arc::new(cashu_mint::lightning::FakeLightning::new());
+    let lightning = std::sync::Arc::new(serialmint::lightning::FakeLightning::new());
     let served = crate::testing::Served::start_with_settlement(std::sync::Arc::clone(&lightning))
         .await
         .unwrap();
@@ -340,7 +340,7 @@ async fn mint_quote_turns_paid_via_settlement_subscriber_and_watch_hub_without_c
     let quote_id = features::mint::QuoteId::parse(&quote_id_text).unwrap();
     let (payment_hash, _, _) = lightning.last_invoice().unwrap();
 
-    let cashu_mint::watch::Opened::Watching { first, mut watcher } =
+    let serialmint::watch::Opened::Watching { first, mut watcher } =
         served.watch_mint_quote(quote_id).await.unwrap()
     else {
         panic!("expected watching mint quote");
@@ -354,7 +354,7 @@ async fn mint_quote_turns_paid_via_settlement_subscriber_and_watch_hub_without_c
         .unwrap()
         .unwrap();
     assert!(
-        settled_at.elapsed() < cashu_mint::crons::SETTLE_MINT_INVOICES.interval().get(),
+        settled_at.elapsed() < serialmint::crons::SETTLE_MINT_INVOICES.interval().get(),
         "elapsed {:?}",
         settled_at.elapsed()
     );

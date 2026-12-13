@@ -634,7 +634,7 @@ pub(crate) mod tests {
         };
         let password = prepared.password().expose().to_owned();
         let host =
-            database::queries::admin_users::Host::try_from("cashu-mint-7d9f8b6c4-x2k8q".to_owned())
+            database::queries::admin_users::Host::try_from("serialmint-7d9f8b6c4-x2k8q".to_owned())
                 .unwrap();
         let created = crate::admins::create(&setup.database, prepared, &host);
         let crate::admins::CreateOutcome::Created(created) = created.await.unwrap() else {
@@ -899,14 +899,14 @@ pub(crate) mod tests {
             "/",
             "GrantPermission",
             "/GrantPermission",
-            "cashu_mint.admin.v1.AdminService/GrantPermission",
-            "/cashu_mint.admin.v1.AdminService/",
-            "/cashu_mint.admin.v1.AdminService/grantPermission",
-            "/cashu_mint.admin.v1.AdminService/GrantPermission/",
-            "/cashu_mint.admin.v1.AdminService//GrantPermission",
-            "/cashu_mint.v1.CashuMint/GrantPermission",
-            "/cashu_mint.admin.v1.AdminServiceX/GrantPermission",
-            "/cashu_mint.admin.v1.AdminService/Nothing",
+            "serialmint.admin.v1.AdminService/GrantPermission",
+            "/serialmint.admin.v1.AdminService/",
+            "/serialmint.admin.v1.AdminService/grantPermission",
+            "/serialmint.admin.v1.AdminService/GrantPermission/",
+            "/serialmint.admin.v1.AdminService//GrantPermission",
+            "/serialmint.v1.Serialmint/GrantPermission",
+            "/serialmint.admin.v1.AdminServiceX/GrantPermission",
+            "/serialmint.admin.v1.AdminService/Nothing",
         ] {
             let found = crate::admin_permissions::Permission::from_path(no_rpc);
             assert_eq!(found, Err(crate::admin_permissions::NotAPermission::NoRpc), "{no_rpc}");
@@ -1404,7 +1404,7 @@ pub(crate) mod tests {
               FOR n IN 1..100 LOOP
                 INSERT INTO admin_user_permissions
                   (admin_user_id, method, granted_at, granted_by_admin_user_id)
-                VALUES (2, '/cashu_mint.admin.v1.AdminService/ListPermissions', now(), 1);
+                VALUES (2, '/serialmint.admin.v1.AdminService/ListPermissions', now(), 1);
                 UPDATE admin_user_permissions SET revoked_at = now(), revoked_by_admin_user_id = 1
                 WHERE admin_user_id = 2 AND revoked_at IS NULL;
               END LOOP;
@@ -1662,7 +1662,7 @@ pub(crate) mod tests {
         let hasher = password::Hasher::new(std::num::NonZeroU8::MIN);
         let (cipher, indexes) = (seal::testing::cipher(), blind_index::testing::indexes());
         let host =
-            database::queries::admin_users::Host::try_from("cashu-mint-7d9f8b6c4-x2k8q".to_owned())
+            database::queries::admin_users::Host::try_from("serialmint-7d9f8b6c4-x2k8q".to_owned())
                 .unwrap();
         let mut prepared = Vec::new();
         for (pod, email) in pods.iter().zip([OTHER, THIRD]) {

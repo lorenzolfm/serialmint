@@ -58,7 +58,7 @@ async fn made(
         email,
     );
     let host =
-        database::queries::admin_users::Host::try_from("cashu-mint-7d9f8b6c4-x2k8q".to_owned())?;
+        database::queries::admin_users::Host::try_from("serialmint-7d9f8b6c4-x2k8q".to_owned())?;
     let created = setup.database.write(async move |connection| {
         let created =
             database::queries::admin_users::create(connection, &sealed, &tag, &hash, &host).await?;

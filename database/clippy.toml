@@ -15,39 +15,39 @@ reason = "use connection.now(), the transaction's one time"
 
 [[disallowed-types]]
 path = "database_runtime::Closer"
-reason = "only cashu-mint closes a pool or session handle"
+reason = "only serialmint closes a pool or session handle"
 
 [[disallowed-types]]
 path = "database_runtime::Database"
-reason = "only cashu-mint builds or holds Database"
+reason = "only serialmint builds or holds Database"
 
 [[disallowed-types]]
 path = "database_runtime::PoolName"
-reason = "only cashu-mint configures database pools"
+reason = "only serialmint configures database pools"
 
 [[disallowed-types]]
 path = "database_runtime::PoolOptions"
-reason = "only cashu-mint configures database pools"
+reason = "only serialmint configures database pools"
 
 [[disallowed-types]]
 path = "database_runtime::Sessions"
-reason = "only cashu-mint holds unpooled database sessions"
+reason = "only serialmint holds unpooled database sessions"
 
 [[disallowed-types]]
 path = "database_runtime::Url"
-reason = "only cashu-mint parses a database URL"
+reason = "only serialmint parses a database URL"
 
 [[disallowed-types]]
 path = "database_runtime::listen::Listener"
-reason = "only cashu-mint holds a LISTEN session"
+reason = "only serialmint holds a LISTEN session"
 
 [[disallowed-types]]
 path = "database_runtime::lock::Held"
-reason = "only cashu-mint holds an advisory lock"
+reason = "only serialmint holds an advisory lock"
 
 [[disallowed-types]]
 path = "database_runtime::lock::Lock"
-reason = "only cashu-mint acquires an advisory lock"
+reason = "only serialmint acquires an advisory lock"
 
 [[disallowed-types]]
 path = "std::fs::File"

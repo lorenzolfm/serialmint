@@ -6,13 +6,13 @@
     reason = "it is generated, so there is nothing here to change"
 )]
 
-tonic::include_proto!("cashu_mint.v1");
+tonic::include_proto!("serialmint.v1");
 
-pub const FILE_DESCRIPTOR_SET: &[u8] = tonic::include_file_descriptor_set!("cashu_mint.v1");
+pub const FILE_DESCRIPTOR_SET: &[u8] = tonic::include_file_descriptor_set!("serialmint.v1");
 
 pub mod admin {
-    tonic::include_proto!("cashu_mint.admin.v1");
+    tonic::include_proto!("serialmint.admin.v1");
 
     pub const FILE_DESCRIPTOR_SET: &[u8] =
-        tonic::include_file_descriptor_set!("cashu_mint.admin.v1");
+        tonic::include_file_descriptor_set!("serialmint.admin.v1");
 }

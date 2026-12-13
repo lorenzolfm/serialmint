@@ -22,9 +22,9 @@ pub(crate) struct Settings {
     pub(crate) cipher: seal::Cipher,
     pub(crate) indexes: blind_index::Indexes,
     pub(crate) mint_keys: features::keysets::MintKeys,
-    pub(crate) lnd_endpoint: cashu_mint::lightning::LndEndpoint,
-    pub(crate) lnd_tls_certificate: cashu_mint::lightning::LndTlsCertificate,
-    pub(crate) lnd_macaroon: Secret<cashu_mint::lightning::LndMacaroon>,
+    pub(crate) lnd_endpoint: serialmint::lightning::LndEndpoint,
+    pub(crate) lnd_tls_certificate: serialmint::lightning::LndTlsCertificate,
+    pub(crate) lnd_macaroon: Secret<serialmint::lightning::LndMacaroon>,
     pub(crate) drain_window: crate::shutdown::DrainWindow,
     pub(crate) migrate_wait: crate::migrate::MigrateWait,
     pub(crate) telemetry: telemetry::Settings,
@@ -64,7 +64,7 @@ impl Settings {
             mint_keys: features::keysets::MintKeys::new(sources.key("MINT_SEED")?.into_exposed())
                 .map_err(|error| format!("MINT_SEED: {error}"))?,
             lnd_endpoint: sources
-                .secret::<cashu_mint::lightning::LndEndpoint>("LND_ENDPOINT")?
+                .secret::<serialmint::lightning::LndEndpoint>("LND_ENDPOINT")?
                 .into_exposed(),
             lnd_tls_certificate: sources.parse("LND_TLS_CERT")?,
             lnd_macaroon: sources.key("LND_MACAROON")?,
@@ -153,7 +153,7 @@ impl Public for telemetry::LogsExporter {}
 impl Public for crate::shutdown::DrainWindow {}
 impl Public for crate::migrate::MigrateWait {}
 impl Public for handlers::grpc::admin::floor::ErrorFloor {}
-impl Public for cashu_mint::lightning::LndTlsCertificate {}
+impl Public for serialmint::lightning::LndTlsCertificate {}
 
 pub(crate) struct Secret<T>(T);
 
@@ -479,7 +479,7 @@ mod tests {
     #[test]
     fn the_tracked_file_and_a_database_url_are_every_setting() {
         let files = files(include_str!("../.env"));
-        let process = process(&[("DATABASE_URL", "postgres://localhost/cashu_mint")]);
+        let process = process(&[("DATABASE_URL", "postgres://localhost/serialmint")]);
 
         let settings = crate::environment::Settings::from_sources(crate::environment::Sources {
             files,
@@ -487,7 +487,7 @@ mod tests {
         })
         .unwrap();
         assert_eq!(format!("{:?}", settings.database_url), "Secret(..)");
-        assert_eq!(settings.telemetry.service_name, "cashu-mint");
+        assert_eq!(settings.telemetry.service_name, "serialmint");
         assert_eq!(settings.telemetry.endpoints, telemetry::Endpoints::default());
         assert_eq!(settings.trusted_proxies, features::forwarded::TrustedProxies::none());
         assert_eq!(settings.relying_party.id(), "localhost");
@@ -496,7 +496,7 @@ mod tests {
 
     #[test]
     fn an_invalid_database_url_is_refused_in_settings_without_printing_it() {
-        let bad_url = "postgres://postgres:hunter2@127.0.0.1:not-a-port/cashu_mint";
+        let bad_url = "postgres://postgres:hunter2@127.0.0.1:not-a-port/serialmint";
         let error = crate::environment::Settings::from_sources(crate::environment::Sources {
             files: files(include_str!("../.env")),
             process: process(&[("DATABASE_URL", bad_url)]),
@@ -589,7 +589,7 @@ mod tests {
             "OTEL_EXPORTER_OTLP_HEADERS=authorization=Basic%20hunter2\n",
         );
         let process =
-            process(&[("DATABASE_URL", "postgres://cashu_mint:hunter2@localhost/cashu_mint")]);
+            process(&[("DATABASE_URL", "postgres://serialmint:hunter2@localhost/serialmint")]);
         let settings = crate::environment::Settings::from_sources(crate::environment::Sources {
             files: files(&text),
             process,
@@ -602,7 +602,7 @@ mod tests {
 
     #[test]
     fn a_signals_own_headers_are_refused() {
-        let database = ("DATABASE_URL", "postgres://localhost/cashu_mint");
+        let database = ("DATABASE_URL", "postgres://localhost/serialmint");
         for key in crate::environment::SIGNAL_HEADERS {
             let pairs = [database, (key, "authorization=Basic%20hunter2")];
             let environment = process(&pairs);
@@ -923,7 +923,7 @@ D=postgres://host/db?options=-c%20x=y
             process: process(&pairs),
         };
         let error =
-            sources.secret::<cashu_mint::lightning::LndEndpoint>("LND_ENDPOINT").unwrap_err();
+            sources.secret::<serialmint::lightning::LndEndpoint>("LND_ENDPOINT").unwrap_err();
         assert_eq!(error, "LND_ENDPOINT: must not contain embedded credentials");
         assert!(!error.contains("supersecret"), "{error}");
     }

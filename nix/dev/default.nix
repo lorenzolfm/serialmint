@@ -21,7 +21,7 @@ let
   localTestPostgres = testPostgres {
     directory = ''"${
       if pkgs.stdenv.hostPlatform.isDarwin then "/tmp" else "/dev/shm"
-    }/cashu-mint-test-$(id -u)-$(printf '%s' "$PWD" | cksum | cut --delimiter=' ' --fields=1)"'';
+    }/serialmint-test-$(id -u)-$(printf '%s' "$PWD" | cksum | cut --delimiter=' ' --fields=1)"'';
   };
 
   records = map (
@@ -91,7 +91,7 @@ let
 in
 pkgs.writeShellApplication {
   name = "dev";
-  meta.description = "cashu-mint build recipes on the flake-pinned toolchain";
+  meta.description = "serialmint build recipes on the flake-pinned toolchain";
   text = ''
     paint() {
       if [ -t "$1" ] && [ -z "''${NO_COLOR:-}" ]; then
@@ -109,7 +109,7 @@ pkgs.writeShellApplication {
 
     usage() {
       paint "$1"
-      printf '%s%s%s\n\n' "$bold" 'dev: cashu-mint build recipes (pinned nix tooling)' "$reset"
+      printf '%s%s%s\n\n' "$bold" 'dev: serialmint build recipes (pinned nix tooling)' "$reset"
       ${helpLines}
     }
 
@@ -120,9 +120,9 @@ pkgs.writeShellApplication {
 
     enter_checkout() {
       root="$(${lib.getExe pkgs.git} rev-parse --show-toplevel 2>/dev/null)" || root=""
-      if ! ${lib.getExe pkgs.gnugrep} --quiet --line-regexp 'name = "cashu-mint"' \
+      if ! ${lib.getExe pkgs.gnugrep} --quiet --line-regexp 'name = "serialmint"' \
         "$root/Cargo.toml" 2>/dev/null; then
-        error "run this inside the cashu-mint checkout"
+        error "run this inside the serialmint checkout"
         exit 2
       fi
       cd "$root"

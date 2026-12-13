@@ -55,20 +55,20 @@ struct Worker {
 
 impl Worker {
     fn start(
-        handlers: &'static [cashu_mint::outbox::Handler],
+        handlers: &'static [serialmint::outbox::Handler],
         url: &str,
         database: database_runtime::Database,
         poll_every: std::time::Duration,
     ) -> Self {
-        let outbox = cashu_mint::outbox::Outbox::new(handlers).unwrap().polling_every(poll_every);
+        let outbox = serialmint::outbox::Outbox::new(handlers).unwrap().polling_every(poll_every);
         let url: database_runtime::Url = url.parse().unwrap();
         let (sessions, _close) = database_runtime::Sessions::new(&url);
         let (stop, guard) = stop::new();
-        let running = tokio::spawn(cashu_mint::outbox::run(
+        let running = tokio::spawn(serialmint::outbox::run(
             outbox,
-            cashu_mint::outbox::Context {
+            serialmint::outbox::Context {
                 database,
-                lightning: std::sync::Arc::new(cashu_mint::lightning::FakeLightning::new()),
+                lightning: std::sync::Arc::new(serialmint::lightning::FakeLightning::new()),
                 mint_keys: std::sync::Arc::new(
                     features::keysets::MintKeys::new(cashu::testing::seed()).unwrap(),
                 ),
@@ -86,14 +86,14 @@ impl Worker {
     }
 }
 
-async fn send<M: cashu_mint::outbox::Message>(
+async fn send<M: serialmint::outbox::Message>(
     database: &database_runtime::Database,
     message: &M,
-) -> cashu_mint::outbox::MessageId {
-    let outgoing = cashu_mint::outbox::Outgoing::new(message).unwrap();
+) -> serialmint::outbox::MessageId {
+    let outgoing = serialmint::outbox::Outgoing::new(message).unwrap();
     database::within(
         database::Budget::of(1),
-        database.write(async |connection| cashu_mint::outbox::send(connection, &outgoing).await),
+        database.write(async |connection| serialmint::outbox::send(connection, &outgoing).await),
     )
     .await
     .unwrap()
@@ -166,37 +166,37 @@ async fn until_listening(client: &tokio_postgres::Client, count: i64) {
     until("the workers listening", listening).await;
 }
 
-static PINGED: std::sync::Mutex<Vec<cashu_mint::outbox::MessageId>> =
+static PINGED: std::sync::Mutex<Vec<serialmint::outbox::MessageId>> =
     std::sync::Mutex::new(Vec::new());
 
-fn pinged() -> Vec<cashu_mint::outbox::MessageId> {
+fn pinged() -> Vec<serialmint::outbox::MessageId> {
     PINGED.lock().unwrap().clone()
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
 struct Ping;
 
-impl cashu_mint::outbox::Message for Ping {
-    const ADDRESS: cashu_mint::outbox::Address = cashu_mint::outbox::Address::new("ping");
-    const KIND: cashu_mint::outbox::Kind = cashu_mint::outbox::Kind::Lasting;
-    const CONCURRENCY: cashu_mint::outbox::Concurrency =
-        cashu_mint::outbox::Concurrency::concurrent(4);
+impl serialmint::outbox::Message for Ping {
+    const ADDRESS: serialmint::outbox::Address = serialmint::outbox::Address::new("ping");
+    const KIND: serialmint::outbox::Kind = serialmint::outbox::Kind::Lasting;
+    const CONCURRENCY: serialmint::outbox::Concurrency =
+        serialmint::outbox::Concurrency::concurrent(4);
 }
 
-impl cashu_mint::outbox::Outside for Ping {
+impl serialmint::outbox::Outside for Ping {
     const TRANSACTIONS: database::Budget = database::Budget::of(0);
 
     fn handle(
-        _: cashu_mint::outbox::Context,
-        id: cashu_mint::outbox::MessageId,
+        _: serialmint::outbox::Context,
+        id: serialmint::outbox::MessageId,
         _: Self,
-    ) -> impl Future<Output = Result<(), cashu_mint::outbox::Error>> {
+    ) -> impl Future<Output = Result<(), serialmint::outbox::Error>> {
         PINGED.lock().unwrap().push(id);
         std::future::ready(Ok(()))
     }
 }
 
-static PINGS: [cashu_mint::outbox::Handler; 1] = [cashu_mint::outbox::Handler::outside::<Ping>()];
+static PINGS: [serialmint::outbox::Handler; 1] = [serialmint::outbox::Handler::outside::<Ping>()];
 
 #[tokio::test]
 async fn a_committed_message_is_handled_within_a_second_of_its_notification() {
@@ -259,12 +259,12 @@ async fn a_rolled_back_send_is_never_handled_and_a_retried_one_once() {
     let database = database_on(test_database.url());
     let worker = Worker::start(&PINGS, test_database.url(), database.clone(), HOUR);
     until_listening(&client, 1).await;
-    let outgoing = cashu_mint::outbox::Outgoing::new(&Ping).unwrap();
+    let outgoing = serialmint::outbox::Outgoing::new(&Ping).unwrap();
 
     let rolled_back = database::within(
         database::Budget::of(1),
         database.write(async |connection| {
-            cashu_mint::outbox::send(connection, &outgoing).await?;
+            serialmint::outbox::send(connection, &outgoing).await?;
             Err::<(), _>(database::Error::RowCount {
                 expected: 1..=1,
                 found: database::Found::Exactly(0),
@@ -279,7 +279,7 @@ async fn a_rolled_back_send_is_never_handled_and_a_retried_one_once() {
     let retried = database::within(
         database::Budget::of(1),
         database.write(async |connection| {
-            let id = cashu_mint::outbox::send(connection, &outgoing).await?;
+            let id = serialmint::outbox::send(connection, &outgoing).await?;
             if attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
                 diesel::select(fail_with("40001")).load_one::<i32>(connection).await?;
             }
@@ -306,17 +306,17 @@ struct Applied {
     index: u32,
 }
 
-impl cashu_mint::outbox::Message for Applied {
-    const ADDRESS: cashu_mint::outbox::Address = cashu_mint::outbox::Address::new("applied");
-    const KIND: cashu_mint::outbox::Kind = cashu_mint::outbox::Kind::Lasting;
-    const CONCURRENCY: cashu_mint::outbox::Concurrency =
-        cashu_mint::outbox::Concurrency::concurrent(1);
+impl serialmint::outbox::Message for Applied {
+    const ADDRESS: serialmint::outbox::Address = serialmint::outbox::Address::new("applied");
+    const KIND: serialmint::outbox::Kind = serialmint::outbox::Kind::Lasting;
+    const CONCURRENCY: serialmint::outbox::Concurrency =
+        serialmint::outbox::Concurrency::concurrent(1);
 }
 
-impl cashu_mint::outbox::InDatabase for Applied {
+impl serialmint::outbox::InDatabase for Applied {
     async fn handle(
         connection: &mut database::WriteConnection<'_>,
-        id: cashu_mint::outbox::MessageId,
+        id: serialmint::outbox::MessageId,
         _: &Self,
     ) -> Result<(), database::Error> {
         let insert = diesel::insert_into(applied::table).values(applied::message.eq(*id));
@@ -324,10 +324,10 @@ impl cashu_mint::outbox::InDatabase for Applied {
     }
 }
 
-static TOUCHING: std::sync::Mutex<std::collections::BTreeSet<cashu_mint::outbox::MessageId>> =
+static TOUCHING: std::sync::Mutex<std::collections::BTreeSet<serialmint::outbox::MessageId>> =
     std::sync::Mutex::new(std::collections::BTreeSet::new());
 static OVERLAPS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-static TOUCHED: std::sync::Mutex<Vec<cashu_mint::outbox::MessageId>> =
+static TOUCHED: std::sync::Mutex<Vec<serialmint::outbox::MessageId>> =
     std::sync::Mutex::new(Vec::new());
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -335,14 +335,14 @@ struct Touched {
     index: u32,
 }
 
-impl cashu_mint::outbox::Message for Touched {
-    const ADDRESS: cashu_mint::outbox::Address = cashu_mint::outbox::Address::new("touched");
-    const KIND: cashu_mint::outbox::Kind = cashu_mint::outbox::Kind::Lasting;
-    const CONCURRENCY: cashu_mint::outbox::Concurrency =
-        cashu_mint::outbox::Concurrency::concurrent(4);
+impl serialmint::outbox::Message for Touched {
+    const ADDRESS: serialmint::outbox::Address = serialmint::outbox::Address::new("touched");
+    const KIND: serialmint::outbox::Kind = serialmint::outbox::Kind::Lasting;
+    const CONCURRENCY: serialmint::outbox::Concurrency =
+        serialmint::outbox::Concurrency::concurrent(4);
 }
 
-struct Touching(cashu_mint::outbox::MessageId);
+struct Touching(serialmint::outbox::MessageId);
 
 impl Drop for Touching {
     fn drop(&mut self) {
@@ -350,14 +350,14 @@ impl Drop for Touching {
     }
 }
 
-impl cashu_mint::outbox::Outside for Touched {
+impl serialmint::outbox::Outside for Touched {
     const TRANSACTIONS: database::Budget = database::Budget::of(0);
 
     async fn handle(
-        _: cashu_mint::outbox::Context,
-        id: cashu_mint::outbox::MessageId,
+        _: serialmint::outbox::Context,
+        id: serialmint::outbox::MessageId,
         _: Self,
-    ) -> Result<(), cashu_mint::outbox::Error> {
+    ) -> Result<(), serialmint::outbox::Error> {
         if !TOUCHING.lock().unwrap().insert(id) {
             OVERLAPS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         }
@@ -368,9 +368,9 @@ impl cashu_mint::outbox::Outside for Touched {
     }
 }
 
-static BOTH: [cashu_mint::outbox::Handler; 2] = [
-    cashu_mint::outbox::Handler::in_database::<Applied>(),
-    cashu_mint::outbox::Handler::outside::<Touched>(),
+static BOTH: [serialmint::outbox::Handler; 2] = [
+    serialmint::outbox::Handler::in_database::<Applied>(),
+    serialmint::outbox::Handler::outside::<Touched>(),
 ];
 
 #[tokio::test]
@@ -385,18 +385,18 @@ async fn two_workers_apply_each_message_once_and_never_claim_one_both() {
     until_listening(&client, 2).await;
 
     let applied: Vec<_> = (0..MESSAGES)
-        .map(|index| cashu_mint::outbox::Outgoing::new(&Applied { index }).unwrap())
+        .map(|index| serialmint::outbox::Outgoing::new(&Applied { index }).unwrap())
         .collect();
     let touched: Vec<_> = (0..MESSAGES)
-        .map(|index| cashu_mint::outbox::Outgoing::new(&Touched { index }).unwrap())
+        .map(|index| serialmint::outbox::Outgoing::new(&Touched { index }).unwrap())
         .collect();
     let sent = database::within(
         database::Budget::of(1),
         database.write(async |connection| {
             let (mut applied_ids, mut touched_ids) = (Vec::new(), Vec::new());
             for (applied, touched) in applied.iter().zip(&touched) {
-                applied_ids.push(cashu_mint::outbox::send(connection, applied).await?);
-                touched_ids.push(cashu_mint::outbox::send(connection, touched).await?);
+                applied_ids.push(serialmint::outbox::send(connection, applied).await?);
+                touched_ids.push(serialmint::outbox::send(connection, touched).await?);
             }
             Ok((applied_ids, touched_ids))
         }),
@@ -424,28 +424,28 @@ static REFUSALS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize
 #[derive(serde::Serialize, serde::Deserialize)]
 struct Refused;
 
-impl cashu_mint::outbox::Message for Refused {
-    const ADDRESS: cashu_mint::outbox::Address = cashu_mint::outbox::Address::new("refused");
-    const KIND: cashu_mint::outbox::Kind = cashu_mint::outbox::Kind::Lasting;
-    const CONCURRENCY: cashu_mint::outbox::Concurrency =
-        cashu_mint::outbox::Concurrency::concurrent(4);
+impl serialmint::outbox::Message for Refused {
+    const ADDRESS: serialmint::outbox::Address = serialmint::outbox::Address::new("refused");
+    const KIND: serialmint::outbox::Kind = serialmint::outbox::Kind::Lasting;
+    const CONCURRENCY: serialmint::outbox::Concurrency =
+        serialmint::outbox::Concurrency::concurrent(4);
 }
 
-impl cashu_mint::outbox::Outside for Refused {
+impl serialmint::outbox::Outside for Refused {
     const TRANSACTIONS: database::Budget = database::Budget::of(0);
 
     fn handle(
-        _: cashu_mint::outbox::Context,
-        _: cashu_mint::outbox::MessageId,
+        _: serialmint::outbox::Context,
+        _: serialmint::outbox::MessageId,
         _: Self,
-    ) -> impl Future<Output = Result<(), cashu_mint::outbox::Error>> {
+    ) -> impl Future<Output = Result<(), serialmint::outbox::Error>> {
         let call = REFUSALS.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
         std::future::ready(Err(format!("refused, call {call}").into()))
     }
 }
 
-static REFUSING: [cashu_mint::outbox::Handler; 1] =
-    [cashu_mint::outbox::Handler::outside::<Refused>()];
+static REFUSING: [serialmint::outbox::Handler; 1] =
+    [serialmint::outbox::Handler::outside::<Refused>()];
 
 async fn available_at(client: &tokio_postgres::Client) -> i64 {
     let select = "SELECT (EXTRACT(EPOCH FROM available_at) * 1000000)::bigint FROM outbox";
@@ -518,32 +518,32 @@ async fn a_failing_handler_is_tried_after_each_pause_and_after_the_last_its_mess
     assert_eq!(rows(&client).await, [row]);
 }
 
-static ONCE_CALLS: std::sync::Mutex<Vec<cashu_mint::outbox::MessageId>> =
+static ONCE_CALLS: std::sync::Mutex<Vec<serialmint::outbox::MessageId>> =
     std::sync::Mutex::new(Vec::new());
 
 #[derive(serde::Serialize, serde::Deserialize)]
 struct Once;
 
-impl cashu_mint::outbox::Message for Once {
-    const ADDRESS: cashu_mint::outbox::Address = cashu_mint::outbox::Address::new("once");
-    const KIND: cashu_mint::outbox::Kind = cashu_mint::outbox::Kind::Lasting;
-    const RETRY: cashu_mint::outbox::Policy = cashu_mint::outbox::Policy::new_or_panic(
+impl serialmint::outbox::Message for Once {
+    const ADDRESS: serialmint::outbox::Address = serialmint::outbox::Address::new("once");
+    const KIND: serialmint::outbox::Kind = serialmint::outbox::Kind::Lasting;
+    const RETRY: serialmint::outbox::Policy = serialmint::outbox::Policy::new_or_panic(
         1,
-        cashu_mint::outbox::Policy::DEFAULT.pause_first(),
-        cashu_mint::outbox::Policy::DEFAULT.pause_max(),
+        serialmint::outbox::Policy::DEFAULT.pause_first(),
+        serialmint::outbox::Policy::DEFAULT.pause_max(),
     );
-    const CONCURRENCY: cashu_mint::outbox::Concurrency =
-        cashu_mint::outbox::Concurrency::concurrent(4);
+    const CONCURRENCY: serialmint::outbox::Concurrency =
+        serialmint::outbox::Concurrency::concurrent(4);
 }
 
-impl cashu_mint::outbox::Outside for Once {
+impl serialmint::outbox::Outside for Once {
     const TRANSACTIONS: database::Budget = database::Budget::of(0);
 
     fn handle(
-        _: cashu_mint::outbox::Context,
-        id: cashu_mint::outbox::MessageId,
+        _: serialmint::outbox::Context,
+        id: serialmint::outbox::MessageId,
         _: Self,
-    ) -> impl Future<Output = Result<(), cashu_mint::outbox::Error>> {
+    ) -> impl Future<Output = Result<(), serialmint::outbox::Error>> {
         let mut calls = ONCE_CALLS.lock().unwrap();
         calls.push(id);
         let handled = if calls.len() == 1 { Err("refused, the first call".into()) } else { Ok(()) };
@@ -551,7 +551,7 @@ impl cashu_mint::outbox::Outside for Once {
     }
 }
 
-static ONCES: [cashu_mint::outbox::Handler; 1] = [cashu_mint::outbox::Handler::outside::<Once>()];
+static ONCES: [serialmint::outbox::Handler; 1] = [serialmint::outbox::Handler::outside::<Once>()];
 
 #[tokio::test]
 async fn a_message_of_one_try_dies_at_its_first_failure_and_revived_is_handled_under_its_id() {
@@ -577,7 +577,7 @@ async fn a_message_of_one_try_dies_at_its_first_failure_and_revived_is_handled_u
             database::queries::outbox::revive(
                 connection,
                 id,
-                &[<Once as cashu_mint::outbox::Message>::ADDRESS],
+                &[<Once as serialmint::outbox::Message>::ADDRESS],
             )
             .await
         }),
@@ -595,29 +595,29 @@ static STALE_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUs
 #[derive(serde::Serialize, serde::Deserialize)]
 struct Stale;
 
-impl cashu_mint::outbox::Message for Stale {
-    const ADDRESS: cashu_mint::outbox::Address = cashu_mint::outbox::Address::new("stale");
-    const KIND: cashu_mint::outbox::Kind = cashu_mint::outbox::Kind::Expiring(
-        cashu_mint::outbox::TimeToLive::new(std::time::Duration::from_secs(4)),
+impl serialmint::outbox::Message for Stale {
+    const ADDRESS: serialmint::outbox::Address = serialmint::outbox::Address::new("stale");
+    const KIND: serialmint::outbox::Kind = serialmint::outbox::Kind::Expiring(
+        serialmint::outbox::TimeToLive::new(std::time::Duration::from_secs(4)),
     );
-    const CONCURRENCY: cashu_mint::outbox::Concurrency =
-        cashu_mint::outbox::Concurrency::concurrent(4);
+    const CONCURRENCY: serialmint::outbox::Concurrency =
+        serialmint::outbox::Concurrency::concurrent(4);
 }
 
-impl cashu_mint::outbox::Outside for Stale {
+impl serialmint::outbox::Outside for Stale {
     const TRANSACTIONS: database::Budget = database::Budget::of(0);
 
     fn handle(
-        _: cashu_mint::outbox::Context,
-        _: cashu_mint::outbox::MessageId,
+        _: serialmint::outbox::Context,
+        _: serialmint::outbox::MessageId,
         _: Self,
-    ) -> impl Future<Output = Result<(), cashu_mint::outbox::Error>> {
+    ) -> impl Future<Output = Result<(), serialmint::outbox::Error>> {
         let call = STALE_CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
         std::future::ready(Err(format!("refused, call {call}").into()))
     }
 }
 
-static STALES: [cashu_mint::outbox::Handler; 1] = [cashu_mint::outbox::Handler::outside::<Stale>()];
+static STALES: [serialmint::outbox::Handler; 1] = [serialmint::outbox::Handler::outside::<Stale>()];
 
 fn set_clock() -> (std::sync::Arc<std::sync::atomic::AtomicI64>, std::sync::Arc<database::Clock>) {
     let microseconds =
@@ -723,21 +723,21 @@ static HANG_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsi
 #[derive(serde::Serialize, serde::Deserialize)]
 struct Hangs;
 
-impl cashu_mint::outbox::Message for Hangs {
-    const ADDRESS: cashu_mint::outbox::Address = cashu_mint::outbox::Address::new("hangs");
-    const KIND: cashu_mint::outbox::Kind = cashu_mint::outbox::Kind::Lasting;
-    const CONCURRENCY: cashu_mint::outbox::Concurrency =
-        cashu_mint::outbox::Concurrency::concurrent(4);
+impl serialmint::outbox::Message for Hangs {
+    const ADDRESS: serialmint::outbox::Address = serialmint::outbox::Address::new("hangs");
+    const KIND: serialmint::outbox::Kind = serialmint::outbox::Kind::Lasting;
+    const CONCURRENCY: serialmint::outbox::Concurrency =
+        serialmint::outbox::Concurrency::concurrent(4);
 }
 
-impl cashu_mint::outbox::Outside for Hangs {
+impl serialmint::outbox::Outside for Hangs {
     const TRANSACTIONS: database::Budget = database::Budget::of(0);
 
     async fn handle(
-        _: cashu_mint::outbox::Context,
-        _: cashu_mint::outbox::MessageId,
+        _: serialmint::outbox::Context,
+        _: serialmint::outbox::MessageId,
         _: Self,
-    ) -> Result<(), cashu_mint::outbox::Error> {
+    ) -> Result<(), serialmint::outbox::Error> {
         HANG_CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         #[expect(clippy::disallowed_methods, reason = "whether this runs as the child")]
         if std::env::var_os(CHILD_DATABASE_URL).is_some() {
@@ -747,8 +747,8 @@ impl cashu_mint::outbox::Outside for Hangs {
     }
 }
 
-static HANGING: [cashu_mint::outbox::Handler; 1] =
-    [cashu_mint::outbox::Handler::outside::<Hangs>()];
+static HANGING: [serialmint::outbox::Handler; 1] =
+    [serialmint::outbox::Handler::outside::<Hangs>()];
 
 #[tokio::test]
 #[ignore = "the child process of a test, which runs it with its database"]
@@ -809,28 +809,28 @@ static HELD_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsi
 #[derive(serde::Serialize, serde::Deserialize)]
 struct Held;
 
-impl cashu_mint::outbox::Message for Held {
-    const ADDRESS: cashu_mint::outbox::Address = cashu_mint::outbox::Address::new("held");
-    const KIND: cashu_mint::outbox::Kind = cashu_mint::outbox::Kind::Lasting;
-    const CONCURRENCY: cashu_mint::outbox::Concurrency =
-        cashu_mint::outbox::Concurrency::concurrent(4);
+impl serialmint::outbox::Message for Held {
+    const ADDRESS: serialmint::outbox::Address = serialmint::outbox::Address::new("held");
+    const KIND: serialmint::outbox::Kind = serialmint::outbox::Kind::Lasting;
+    const CONCURRENCY: serialmint::outbox::Concurrency =
+        serialmint::outbox::Concurrency::concurrent(4);
 }
 
-impl cashu_mint::outbox::Outside for Held {
+impl serialmint::outbox::Outside for Held {
     const TRANSACTIONS: database::Budget = database::Budget::of(0);
 
     async fn handle(
-        _: cashu_mint::outbox::Context,
-        _: cashu_mint::outbox::MessageId,
+        _: serialmint::outbox::Context,
+        _: serialmint::outbox::MessageId,
         _: Self,
-    ) -> Result<(), cashu_mint::outbox::Error> {
+    ) -> Result<(), serialmint::outbox::Error> {
         HELD_CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         GATE.acquire().await?.forget();
         Ok(())
     }
 }
 
-static HOLDING: [cashu_mint::outbox::Handler; 1] = [cashu_mint::outbox::Handler::outside::<Held>()];
+static HOLDING: [serialmint::outbox::Handler; 1] = [serialmint::outbox::Handler::outside::<Held>()];
 
 #[tokio::test]
 async fn at_the_stop_the_worker_takes_no_new_message_and_finishes_what_every_slot_holds() {
@@ -875,27 +875,27 @@ struct Large {
     text: String,
 }
 
-impl cashu_mint::outbox::Message for Large {
-    const ADDRESS: cashu_mint::outbox::Address = cashu_mint::outbox::Address::new("large");
-    const KIND: cashu_mint::outbox::Kind = cashu_mint::outbox::Kind::Lasting;
-    const CONCURRENCY: cashu_mint::outbox::Concurrency =
-        cashu_mint::outbox::Concurrency::concurrent(4);
+impl serialmint::outbox::Message for Large {
+    const ADDRESS: serialmint::outbox::Address = serialmint::outbox::Address::new("large");
+    const KIND: serialmint::outbox::Kind = serialmint::outbox::Kind::Lasting;
+    const CONCURRENCY: serialmint::outbox::Concurrency =
+        serialmint::outbox::Concurrency::concurrent(4);
 }
 
-impl cashu_mint::outbox::Outside for Large {
+impl serialmint::outbox::Outside for Large {
     const TRANSACTIONS: database::Budget = database::Budget::of(0);
 
     fn handle(
-        _: cashu_mint::outbox::Context,
-        _: cashu_mint::outbox::MessageId,
+        _: serialmint::outbox::Context,
+        _: serialmint::outbox::MessageId,
         large: Self,
-    ) -> impl Future<Output = Result<(), cashu_mint::outbox::Error>> {
+    ) -> impl Future<Output = Result<(), serialmint::outbox::Error>> {
         LARGE_SIZE.store(large.text.len(), std::sync::atomic::Ordering::SeqCst);
         std::future::ready(Ok(()))
     }
 }
 
-static LARGES: [cashu_mint::outbox::Handler; 1] = [cashu_mint::outbox::Handler::outside::<Large>()];
+static LARGES: [serialmint::outbox::Handler; 1] = [serialmint::outbox::Handler::outside::<Large>()];
 
 #[tokio::test]
 async fn a_payload_past_what_a_notification_holds_is_handled() {
@@ -920,21 +920,21 @@ enum Fault {
     Hangs,
 }
 
-impl cashu_mint::outbox::Message for Faulty {
-    const ADDRESS: cashu_mint::outbox::Address = cashu_mint::outbox::Address::new("faulty");
-    const KIND: cashu_mint::outbox::Kind = cashu_mint::outbox::Kind::Lasting;
-    const CONCURRENCY: cashu_mint::outbox::Concurrency =
-        cashu_mint::outbox::Concurrency::concurrent(4);
+impl serialmint::outbox::Message for Faulty {
+    const ADDRESS: serialmint::outbox::Address = serialmint::outbox::Address::new("faulty");
+    const KIND: serialmint::outbox::Kind = serialmint::outbox::Kind::Lasting;
+    const CONCURRENCY: serialmint::outbox::Concurrency =
+        serialmint::outbox::Concurrency::concurrent(4);
 }
 
-impl cashu_mint::outbox::Outside for Faulty {
+impl serialmint::outbox::Outside for Faulty {
     const TRANSACTIONS: database::Budget = database::Budget::of(0);
 
     async fn handle(
-        _: cashu_mint::outbox::Context,
-        _: cashu_mint::outbox::MessageId,
+        _: serialmint::outbox::Context,
+        _: serialmint::outbox::MessageId,
         faulty: Self,
-    ) -> Result<(), cashu_mint::outbox::Error> {
+    ) -> Result<(), serialmint::outbox::Error> {
         match faulty.fault {
             Fault::Panics => panic!("a handler's bug"),
             Fault::Hangs => std::future::pending().await,
@@ -942,8 +942,8 @@ impl cashu_mint::outbox::Outside for Faulty {
     }
 }
 
-static FAULTY: [cashu_mint::outbox::Handler; 1] =
-    [cashu_mint::outbox::Handler::outside::<Faulty>()];
+static FAULTY: [serialmint::outbox::Handler; 1] =
+    [serialmint::outbox::Handler::outside::<Faulty>()];
 
 async fn first_failure(client: &tokio_postgres::Client) -> String {
     let put_back = async || {
@@ -971,26 +971,26 @@ static OVER_BUDGET_SECOND: std::sync::atomic::AtomicUsize = std::sync::atomic::A
 #[derive(serde::Serialize, serde::Deserialize)]
 struct OverBudget;
 
-impl cashu_mint::outbox::Message for OverBudget {
-    const ADDRESS: cashu_mint::outbox::Address = cashu_mint::outbox::Address::new("over-budget");
-    const KIND: cashu_mint::outbox::Kind = cashu_mint::outbox::Kind::Lasting;
-    const RETRY: cashu_mint::outbox::Policy = cashu_mint::outbox::Policy::new_or_panic(
+impl serialmint::outbox::Message for OverBudget {
+    const ADDRESS: serialmint::outbox::Address = serialmint::outbox::Address::new("over-budget");
+    const KIND: serialmint::outbox::Kind = serialmint::outbox::Kind::Lasting;
+    const RETRY: serialmint::outbox::Policy = serialmint::outbox::Policy::new_or_panic(
         1,
-        cashu_mint::outbox::Policy::DEFAULT.pause_first(),
-        cashu_mint::outbox::Policy::DEFAULT.pause_max(),
+        serialmint::outbox::Policy::DEFAULT.pause_first(),
+        serialmint::outbox::Policy::DEFAULT.pause_max(),
     );
-    const CONCURRENCY: cashu_mint::outbox::Concurrency =
-        cashu_mint::outbox::Concurrency::concurrent(1);
+    const CONCURRENCY: serialmint::outbox::Concurrency =
+        serialmint::outbox::Concurrency::concurrent(1);
 }
 
-impl cashu_mint::outbox::Outside for OverBudget {
+impl serialmint::outbox::Outside for OverBudget {
     const TRANSACTIONS: database::Budget = database::Budget::of(1);
 
     async fn handle(
-        context: cashu_mint::outbox::Context,
-        _: cashu_mint::outbox::MessageId,
+        context: serialmint::outbox::Context,
+        _: serialmint::outbox::MessageId,
         _: Self,
-    ) -> Result<(), cashu_mint::outbox::Error> {
+    ) -> Result<(), serialmint::outbox::Error> {
         context
             .database
             .read(async |_| {
@@ -1009,8 +1009,8 @@ impl cashu_mint::outbox::Outside for OverBudget {
     }
 }
 
-static OVER_BUDGETS: [cashu_mint::outbox::Handler; 1] =
-    [cashu_mint::outbox::Handler::outside::<OverBudget>()];
+static OVER_BUDGETS: [serialmint::outbox::Handler; 1] =
+    [serialmint::outbox::Handler::outside::<OverBudget>()];
 
 #[tokio::test]
 async fn a_handler_past_its_transaction_budget_dies_without_running_the_extra_transaction() {
@@ -1093,17 +1093,17 @@ static SLOW_STARTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUs
 #[derive(serde::Serialize, serde::Deserialize)]
 struct Slow;
 
-impl cashu_mint::outbox::Message for Slow {
-    const ADDRESS: cashu_mint::outbox::Address = cashu_mint::outbox::Address::new("slow");
-    const KIND: cashu_mint::outbox::Kind = cashu_mint::outbox::Kind::Lasting;
-    const CONCURRENCY: cashu_mint::outbox::Concurrency =
-        cashu_mint::outbox::Concurrency::concurrent(1);
+impl serialmint::outbox::Message for Slow {
+    const ADDRESS: serialmint::outbox::Address = serialmint::outbox::Address::new("slow");
+    const KIND: serialmint::outbox::Kind = serialmint::outbox::Kind::Lasting;
+    const CONCURRENCY: serialmint::outbox::Concurrency =
+        serialmint::outbox::Concurrency::concurrent(1);
 }
 
-impl cashu_mint::outbox::InDatabase for Slow {
+impl serialmint::outbox::InDatabase for Slow {
     async fn handle(
         connection: &mut database::WriteConnection<'_>,
-        _: cashu_mint::outbox::MessageId,
+        _: serialmint::outbox::MessageId,
         _: &Self,
     ) -> Result<(), database::Error> {
         SLOW_STARTS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -1111,8 +1111,8 @@ impl cashu_mint::outbox::InDatabase for Slow {
     }
 }
 
-static SLOWS: [cashu_mint::outbox::Handler; 1] =
-    [cashu_mint::outbox::Handler::in_database::<Slow>()];
+static SLOWS: [serialmint::outbox::Handler; 1] =
+    [serialmint::outbox::Handler::in_database::<Slow>()];
 
 #[tokio::test]
 async fn in_database_messages_are_claimed_one_at_a_time_so_none_runs_out_another_s_deadline() {
@@ -1121,12 +1121,12 @@ async fn in_database_messages_are_claimed_one_at_a_time_so_none_runs_out_another
     let database = database_on(test_database.url());
     let worker = Worker::start(&SLOWS, test_database.url(), database.clone(), HOUR);
     until_listening(&client, 1).await;
-    let slows: Vec<_> = (0..3).map(|_| cashu_mint::outbox::Outgoing::new(&Slow).unwrap()).collect();
+    let slows: Vec<_> = (0..3).map(|_| serialmint::outbox::Outgoing::new(&Slow).unwrap()).collect();
     database::within(
         database::Budget::of(1),
         database.write(async |connection| {
             for slow in &slows {
-                cashu_mint::outbox::send(connection, slow).await?;
+                serialmint::outbox::send(connection, slow).await?;
             }
             Ok(())
         }),
@@ -1145,21 +1145,21 @@ static QUICK_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUs
 #[derive(serde::Serialize, serde::Deserialize)]
 struct Quick;
 
-impl cashu_mint::outbox::Message for Quick {
-    const ADDRESS: cashu_mint::outbox::Address = cashu_mint::outbox::Address::new("quick");
-    const KIND: cashu_mint::outbox::Kind = cashu_mint::outbox::Kind::Lasting;
-    const CONCURRENCY: cashu_mint::outbox::Concurrency =
-        cashu_mint::outbox::Concurrency::concurrent(4);
+impl serialmint::outbox::Message for Quick {
+    const ADDRESS: serialmint::outbox::Address = serialmint::outbox::Address::new("quick");
+    const KIND: serialmint::outbox::Kind = serialmint::outbox::Kind::Lasting;
+    const CONCURRENCY: serialmint::outbox::Concurrency =
+        serialmint::outbox::Concurrency::concurrent(4);
 }
 
-impl cashu_mint::outbox::Outside for Quick {
+impl serialmint::outbox::Outside for Quick {
     const TRANSACTIONS: database::Budget = database::Budget::of(0);
 
     async fn handle(
-        _: cashu_mint::outbox::Context,
-        _: cashu_mint::outbox::MessageId,
+        _: serialmint::outbox::Context,
+        _: serialmint::outbox::MessageId,
         _: Self,
-    ) -> Result<(), cashu_mint::outbox::Error> {
+    ) -> Result<(), serialmint::outbox::Error> {
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         QUICK_CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Ok(())
@@ -1169,17 +1169,17 @@ impl cashu_mint::outbox::Outside for Quick {
 #[derive(serde::Serialize, serde::Deserialize)]
 struct Stuck;
 
-impl cashu_mint::outbox::Message for Stuck {
-    const ADDRESS: cashu_mint::outbox::Address = cashu_mint::outbox::Address::new("stuck");
-    const KIND: cashu_mint::outbox::Kind = cashu_mint::outbox::Kind::Lasting;
-    const CONCURRENCY: cashu_mint::outbox::Concurrency =
-        cashu_mint::outbox::Concurrency::concurrent(1);
+impl serialmint::outbox::Message for Stuck {
+    const ADDRESS: serialmint::outbox::Address = serialmint::outbox::Address::new("stuck");
+    const KIND: serialmint::outbox::Kind = serialmint::outbox::Kind::Lasting;
+    const CONCURRENCY: serialmint::outbox::Concurrency =
+        serialmint::outbox::Concurrency::concurrent(1);
 }
 
-impl cashu_mint::outbox::InDatabase for Stuck {
+impl serialmint::outbox::InDatabase for Stuck {
     async fn handle(
         connection: &mut database::WriteConnection<'_>,
-        _: cashu_mint::outbox::MessageId,
+        _: serialmint::outbox::MessageId,
         _: &Self,
     ) -> Result<(), database::Error> {
         for _ in 0..3 {
@@ -1189,9 +1189,9 @@ impl cashu_mint::outbox::InDatabase for Stuck {
     }
 }
 
-static QUICK_AND_STUCK: [cashu_mint::outbox::Handler; 2] = [
-    cashu_mint::outbox::Handler::outside::<Quick>(),
-    cashu_mint::outbox::Handler::in_database::<Stuck>(),
+static QUICK_AND_STUCK: [serialmint::outbox::Handler; 2] = [
+    serialmint::outbox::Handler::outside::<Quick>(),
+    serialmint::outbox::Handler::in_database::<Stuck>(),
 ];
 
 #[tokio::test]
@@ -1202,15 +1202,15 @@ async fn an_outside_message_s_delete_waits_past_its_deadline_and_it_is_not_put_b
     let worker = Worker::start(&QUICK_AND_STUCK, test_database.url(), database.clone(), HOUR);
     until_listening(&client, 1).await;
     let (quick, stuck) = (
-        cashu_mint::outbox::Outgoing::new(&Quick).unwrap(),
-        cashu_mint::outbox::Outgoing::new(&Stuck).unwrap(),
+        serialmint::outbox::Outgoing::new(&Quick).unwrap(),
+        serialmint::outbox::Outgoing::new(&Stuck).unwrap(),
     );
     let sent = tokio::time::Instant::now();
     let quick = database::within(
         database::Budget::of(1),
         database.write(async |connection| {
-            let stuck = cashu_mint::outbox::send(connection, &stuck).await?;
-            let quick = cashu_mint::outbox::send(connection, &quick).await?;
+            let stuck = serialmint::outbox::send(connection, &stuck).await?;
+            let quick = serialmint::outbox::send(connection, &quick).await?;
             Ok((quick, stuck))
         }),
     )
@@ -1260,7 +1260,7 @@ impl Drop for RunningOne {
 
 static GATED_GATE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(0);
 static GATED_STARTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-static UNGATED: std::sync::Mutex<Vec<cashu_mint::outbox::MessageId>> =
+static UNGATED: std::sync::Mutex<Vec<serialmint::outbox::MessageId>> =
     std::sync::Mutex::new(Vec::new());
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -1268,21 +1268,21 @@ struct Gated {
     gated: bool,
 }
 
-impl cashu_mint::outbox::Message for Gated {
-    const ADDRESS: cashu_mint::outbox::Address = cashu_mint::outbox::Address::new("gated");
-    const KIND: cashu_mint::outbox::Kind = cashu_mint::outbox::Kind::Lasting;
-    const CONCURRENCY: cashu_mint::outbox::Concurrency =
-        cashu_mint::outbox::Concurrency::concurrent(2);
+impl serialmint::outbox::Message for Gated {
+    const ADDRESS: serialmint::outbox::Address = serialmint::outbox::Address::new("gated");
+    const KIND: serialmint::outbox::Kind = serialmint::outbox::Kind::Lasting;
+    const CONCURRENCY: serialmint::outbox::Concurrency =
+        serialmint::outbox::Concurrency::concurrent(2);
 }
 
-impl cashu_mint::outbox::Outside for Gated {
+impl serialmint::outbox::Outside for Gated {
     const TRANSACTIONS: database::Budget = database::Budget::of(0);
 
     async fn handle(
-        _: cashu_mint::outbox::Context,
-        id: cashu_mint::outbox::MessageId,
+        _: serialmint::outbox::Context,
+        id: serialmint::outbox::MessageId,
         message: Self,
-    ) -> Result<(), cashu_mint::outbox::Error> {
+    ) -> Result<(), serialmint::outbox::Error> {
         if message.gated {
             GATED_STARTS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             GATED_GATE.acquire().await?.forget();
@@ -1293,7 +1293,7 @@ impl cashu_mint::outbox::Outside for Gated {
     }
 }
 
-static GATING: [cashu_mint::outbox::Handler; 1] = [cashu_mint::outbox::Handler::outside::<Gated>()];
+static GATING: [serialmint::outbox::Handler; 1] = [serialmint::outbox::Handler::outside::<Gated>()];
 
 async fn until_gated(count: usize) {
     until("the gated handlers", async || {
@@ -1331,27 +1331,27 @@ async fn a_handler_held_to_its_deadline_holds_up_none_of_its_address_s_other_mes
 }
 
 static PACED_RUNNING: Running = Running::new();
-static PACED: std::sync::Mutex<Vec<cashu_mint::outbox::MessageId>> =
+static PACED: std::sync::Mutex<Vec<serialmint::outbox::MessageId>> =
     std::sync::Mutex::new(Vec::new());
 
 #[derive(serde::Serialize, serde::Deserialize)]
 struct Paced;
 
-impl cashu_mint::outbox::Message for Paced {
-    const ADDRESS: cashu_mint::outbox::Address = cashu_mint::outbox::Address::new("paced");
-    const KIND: cashu_mint::outbox::Kind = cashu_mint::outbox::Kind::Lasting;
-    const CONCURRENCY: cashu_mint::outbox::Concurrency =
-        cashu_mint::outbox::Concurrency::concurrent(2);
+impl serialmint::outbox::Message for Paced {
+    const ADDRESS: serialmint::outbox::Address = serialmint::outbox::Address::new("paced");
+    const KIND: serialmint::outbox::Kind = serialmint::outbox::Kind::Lasting;
+    const CONCURRENCY: serialmint::outbox::Concurrency =
+        serialmint::outbox::Concurrency::concurrent(2);
 }
 
-impl cashu_mint::outbox::Outside for Paced {
+impl serialmint::outbox::Outside for Paced {
     const TRANSACTIONS: database::Budget = database::Budget::of(0);
 
     async fn handle(
-        _: cashu_mint::outbox::Context,
-        id: cashu_mint::outbox::MessageId,
+        _: serialmint::outbox::Context,
+        id: serialmint::outbox::MessageId,
         _: Self,
-    ) -> Result<(), cashu_mint::outbox::Error> {
+    ) -> Result<(), serialmint::outbox::Error> {
         let _running = PACED_RUNNING.start();
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         PACED.lock().unwrap().push(id);
@@ -1359,22 +1359,22 @@ impl cashu_mint::outbox::Outside for Paced {
     }
 }
 
-static PACING: [cashu_mint::outbox::Handler; 1] = [cashu_mint::outbox::Handler::outside::<Paced>()];
+static PACING: [serialmint::outbox::Handler; 1] = [serialmint::outbox::Handler::outside::<Paced>()];
 
-async fn send_all<M: cashu_mint::outbox::Message>(
+async fn send_all<M: serialmint::outbox::Message>(
     database: &database_runtime::Database,
     messages: Vec<M>,
-) -> Vec<cashu_mint::outbox::MessageId> {
+) -> Vec<serialmint::outbox::MessageId> {
     let outgoing: Vec<_> = messages
         .iter()
-        .map(|message| cashu_mint::outbox::Outgoing::new(message).unwrap())
+        .map(|message| serialmint::outbox::Outgoing::new(message).unwrap())
         .collect();
     let sent = database::within(
         database::Budget::of(1),
         database.write(async |connection| {
             let mut ids = Vec::with_capacity(outgoing.len());
             for outgoing in &outgoing {
-                ids.push(cashu_mint::outbox::send(connection, outgoing).await?);
+                ids.push(serialmint::outbox::send(connection, outgoing).await?);
             }
             Ok(ids)
         }),
@@ -1397,9 +1397,9 @@ async fn an_address_that_runs_two_at_once_never_runs_more_under_a_backlog() {
     assert_eq!(handled, sent);
 }
 
-static GATED_AND_PACED: [cashu_mint::outbox::Handler; 2] = [
-    cashu_mint::outbox::Handler::outside::<Gated>(),
-    cashu_mint::outbox::Handler::outside::<Paced>(),
+static GATED_AND_PACED: [serialmint::outbox::Handler; 2] = [
+    serialmint::outbox::Handler::outside::<Gated>(),
+    serialmint::outbox::Handler::outside::<Paced>(),
 ];
 
 #[tokio::test]
@@ -1437,26 +1437,26 @@ async fn an_address_held_at_its_limit_holds_up_none_of_another_address_s_message
 }
 
 static SINGLE_RUNNING: Running = Running::new();
-static SINGLES: std::sync::Mutex<Vec<cashu_mint::outbox::MessageId>> =
+static SINGLES: std::sync::Mutex<Vec<serialmint::outbox::MessageId>> =
     std::sync::Mutex::new(Vec::new());
 
 #[derive(serde::Serialize, serde::Deserialize)]
 struct Single;
 
-impl cashu_mint::outbox::Message for Single {
-    const ADDRESS: cashu_mint::outbox::Address = cashu_mint::outbox::Address::new("single");
-    const KIND: cashu_mint::outbox::Kind = cashu_mint::outbox::Kind::Lasting;
-    const CONCURRENCY: cashu_mint::outbox::Concurrency = cashu_mint::outbox::Concurrency::Serial;
+impl serialmint::outbox::Message for Single {
+    const ADDRESS: serialmint::outbox::Address = serialmint::outbox::Address::new("single");
+    const KIND: serialmint::outbox::Kind = serialmint::outbox::Kind::Lasting;
+    const CONCURRENCY: serialmint::outbox::Concurrency = serialmint::outbox::Concurrency::Serial;
 }
 
-impl cashu_mint::outbox::Outside for Single {
+impl serialmint::outbox::Outside for Single {
     const TRANSACTIONS: database::Budget = database::Budget::of(0);
 
     async fn handle(
-        _: cashu_mint::outbox::Context,
-        id: cashu_mint::outbox::MessageId,
+        _: serialmint::outbox::Context,
+        id: serialmint::outbox::MessageId,
         _: Self,
-    ) -> Result<(), cashu_mint::outbox::Error> {
+    ) -> Result<(), serialmint::outbox::Error> {
         let _running = SINGLE_RUNNING.start();
         tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         SINGLES.lock().unwrap().push(id);
@@ -1464,8 +1464,8 @@ impl cashu_mint::outbox::Outside for Single {
     }
 }
 
-static SINGLE: [cashu_mint::outbox::Handler; 1] =
-    [cashu_mint::outbox::Handler::outside::<Single>()];
+static SINGLE: [serialmint::outbox::Handler; 1] =
+    [serialmint::outbox::Handler::outside::<Single>()];
 
 #[tokio::test]
 async fn a_serial_address_never_runs_two_at_once_across_two_workers_over_one_table() {
@@ -1495,27 +1495,27 @@ static BURST_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUs
 #[derive(serde::Serialize, serde::Deserialize)]
 struct Burst;
 
-impl cashu_mint::outbox::Message for Burst {
-    const ADDRESS: cashu_mint::outbox::Address = cashu_mint::outbox::Address::new("burst");
-    const KIND: cashu_mint::outbox::Kind = cashu_mint::outbox::Kind::Lasting;
-    const CONCURRENCY: cashu_mint::outbox::Concurrency =
-        cashu_mint::outbox::Concurrency::concurrent(4);
+impl serialmint::outbox::Message for Burst {
+    const ADDRESS: serialmint::outbox::Address = serialmint::outbox::Address::new("burst");
+    const KIND: serialmint::outbox::Kind = serialmint::outbox::Kind::Lasting;
+    const CONCURRENCY: serialmint::outbox::Concurrency =
+        serialmint::outbox::Concurrency::concurrent(4);
 }
 
-impl cashu_mint::outbox::Outside for Burst {
+impl serialmint::outbox::Outside for Burst {
     const TRANSACTIONS: database::Budget = database::Budget::of(0);
 
     fn handle(
-        _: cashu_mint::outbox::Context,
-        _: cashu_mint::outbox::MessageId,
+        _: serialmint::outbox::Context,
+        _: serialmint::outbox::MessageId,
         _: Self,
-    ) -> impl Future<Output = Result<(), cashu_mint::outbox::Error>> {
+    ) -> impl Future<Output = Result<(), serialmint::outbox::Error>> {
         BURST_CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         std::future::ready(Ok(()))
     }
 }
 
-static BURSTS: [cashu_mint::outbox::Handler; 1] = [cashu_mint::outbox::Handler::outside::<Burst>()];
+static BURSTS: [serialmint::outbox::Handler; 1] = [serialmint::outbox::Handler::outside::<Burst>()];
 
 #[tokio::test]
 async fn under_a_backlog_claims_come_a_gap_apart_and_each_takes_what_has_freed() {
@@ -1545,7 +1545,7 @@ async fn under_a_backlog_claims_come_a_gap_apart_and_each_takes_what_has_freed()
 
     let row = client.query_one("SELECT count(DISTINCT claim) FROM claims", &[]).await.unwrap();
     let claims = usize::try_from(row.get::<_, i64>(0)).unwrap();
-    let gaps = took.as_micros() / cashu_mint::outbox::CLAIMS_APART_MIN.as_micros();
+    let gaps = took.as_micros() / serialmint::outbox::CLAIMS_APART_MIN.as_micros();
     let most = usize::try_from(gaps).unwrap() + 1;
     assert!(claims <= most, "{claims} claims in {took:?}, past {most}");
     assert!(claims < MESSAGES, "{claims} claims of {MESSAGES} messages");
@@ -1554,7 +1554,7 @@ async fn under_a_backlog_claims_come_a_gap_apart_and_each_takes_what_has_freed()
 
 static FAILED_GATE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(0);
 static FAILED_STARTED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-static FAILED_DONE: std::sync::Mutex<Vec<cashu_mint::outbox::MessageId>> =
+static FAILED_DONE: std::sync::Mutex<Vec<serialmint::outbox::MessageId>> =
     std::sync::Mutex::new(Vec::new());
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -1562,21 +1562,21 @@ struct FullOnError {
     gated: bool,
 }
 
-impl cashu_mint::outbox::Message for FullOnError {
-    const ADDRESS: cashu_mint::outbox::Address = cashu_mint::outbox::Address::new("full-on-error");
-    const KIND: cashu_mint::outbox::Kind = cashu_mint::outbox::Kind::Lasting;
-    const CONCURRENCY: cashu_mint::outbox::Concurrency =
-        cashu_mint::outbox::Concurrency::concurrent(1);
+impl serialmint::outbox::Message for FullOnError {
+    const ADDRESS: serialmint::outbox::Address = serialmint::outbox::Address::new("full-on-error");
+    const KIND: serialmint::outbox::Kind = serialmint::outbox::Kind::Lasting;
+    const CONCURRENCY: serialmint::outbox::Concurrency =
+        serialmint::outbox::Concurrency::concurrent(1);
 }
 
-impl cashu_mint::outbox::Outside for FullOnError {
+impl serialmint::outbox::Outside for FullOnError {
     const TRANSACTIONS: database::Budget = database::Budget::of(0);
 
     async fn handle(
-        _: cashu_mint::outbox::Context,
-        id: cashu_mint::outbox::MessageId,
+        _: serialmint::outbox::Context,
+        id: serialmint::outbox::MessageId,
         message: Self,
-    ) -> Result<(), cashu_mint::outbox::Error> {
+    ) -> Result<(), serialmint::outbox::Error> {
         if message.gated {
             FAILED_STARTED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             FAILED_GATE.acquire().await?.forget();
@@ -1586,35 +1586,35 @@ impl cashu_mint::outbox::Outside for FullOnError {
     }
 }
 
-static PEER_DONE: std::sync::Mutex<Vec<cashu_mint::outbox::MessageId>> =
+static PEER_DONE: std::sync::Mutex<Vec<serialmint::outbox::MessageId>> =
     std::sync::Mutex::new(Vec::new());
 
 #[derive(serde::Serialize, serde::Deserialize)]
 struct PeerOnError;
 
-impl cashu_mint::outbox::Message for PeerOnError {
-    const ADDRESS: cashu_mint::outbox::Address = cashu_mint::outbox::Address::new("peer-on-error");
-    const KIND: cashu_mint::outbox::Kind = cashu_mint::outbox::Kind::Lasting;
-    const CONCURRENCY: cashu_mint::outbox::Concurrency =
-        cashu_mint::outbox::Concurrency::concurrent(1);
+impl serialmint::outbox::Message for PeerOnError {
+    const ADDRESS: serialmint::outbox::Address = serialmint::outbox::Address::new("peer-on-error");
+    const KIND: serialmint::outbox::Kind = serialmint::outbox::Kind::Lasting;
+    const CONCURRENCY: serialmint::outbox::Concurrency =
+        serialmint::outbox::Concurrency::concurrent(1);
 }
 
-impl cashu_mint::outbox::Outside for PeerOnError {
+impl serialmint::outbox::Outside for PeerOnError {
     const TRANSACTIONS: database::Budget = database::Budget::of(0);
 
     fn handle(
-        _: cashu_mint::outbox::Context,
-        id: cashu_mint::outbox::MessageId,
+        _: serialmint::outbox::Context,
+        id: serialmint::outbox::MessageId,
         _: Self,
-    ) -> impl Future<Output = Result<(), cashu_mint::outbox::Error>> {
+    ) -> impl Future<Output = Result<(), serialmint::outbox::Error>> {
         PEER_DONE.lock().unwrap().push(id);
         std::future::ready(Ok(()))
     }
 }
 
-static FULL_AND_PEER: [cashu_mint::outbox::Handler; 2] = [
-    cashu_mint::outbox::Handler::outside::<FullOnError>(),
-    cashu_mint::outbox::Handler::outside::<PeerOnError>(),
+static FULL_AND_PEER: [serialmint::outbox::Handler; 2] = [
+    serialmint::outbox::Handler::outside::<FullOnError>(),
+    serialmint::outbox::Handler::outside::<PeerOnError>(),
 ];
 
 #[tokio::test]
@@ -1668,17 +1668,17 @@ static MULTI_DB_STARTS: std::sync::atomic::AtomicUsize = std::sync::atomic::Atom
 #[derive(serde::Serialize, serde::Deserialize)]
 struct SlowOne;
 
-impl cashu_mint::outbox::Message for SlowOne {
-    const ADDRESS: cashu_mint::outbox::Address = cashu_mint::outbox::Address::new("slow-one");
-    const KIND: cashu_mint::outbox::Kind = cashu_mint::outbox::Kind::Lasting;
-    const CONCURRENCY: cashu_mint::outbox::Concurrency =
-        cashu_mint::outbox::Concurrency::concurrent(1);
+impl serialmint::outbox::Message for SlowOne {
+    const ADDRESS: serialmint::outbox::Address = serialmint::outbox::Address::new("slow-one");
+    const KIND: serialmint::outbox::Kind = serialmint::outbox::Kind::Lasting;
+    const CONCURRENCY: serialmint::outbox::Concurrency =
+        serialmint::outbox::Concurrency::concurrent(1);
 }
 
-impl cashu_mint::outbox::InDatabase for SlowOne {
+impl serialmint::outbox::InDatabase for SlowOne {
     async fn handle(
         connection: &mut database::WriteConnection<'_>,
-        _: cashu_mint::outbox::MessageId,
+        _: serialmint::outbox::MessageId,
         _: &Self,
     ) -> Result<(), database::Error> {
         MULTI_DB_STARTS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -1689,16 +1689,16 @@ impl cashu_mint::outbox::InDatabase for SlowOne {
 #[derive(serde::Serialize, serde::Deserialize)]
 struct SlowTwo;
 
-impl cashu_mint::outbox::Message for SlowTwo {
-    const ADDRESS: cashu_mint::outbox::Address = cashu_mint::outbox::Address::new("slow-two");
-    const KIND: cashu_mint::outbox::Kind = cashu_mint::outbox::Kind::Lasting;
-    const CONCURRENCY: cashu_mint::outbox::Concurrency = cashu_mint::outbox::Concurrency::Serial;
+impl serialmint::outbox::Message for SlowTwo {
+    const ADDRESS: serialmint::outbox::Address = serialmint::outbox::Address::new("slow-two");
+    const KIND: serialmint::outbox::Kind = serialmint::outbox::Kind::Lasting;
+    const CONCURRENCY: serialmint::outbox::Concurrency = serialmint::outbox::Concurrency::Serial;
 }
 
-impl cashu_mint::outbox::InDatabase for SlowTwo {
+impl serialmint::outbox::InDatabase for SlowTwo {
     async fn handle(
         connection: &mut database::WriteConnection<'_>,
-        _: cashu_mint::outbox::MessageId,
+        _: serialmint::outbox::MessageId,
         _: &Self,
     ) -> Result<(), database::Error> {
         MULTI_DB_STARTS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -1709,17 +1709,17 @@ impl cashu_mint::outbox::InDatabase for SlowTwo {
 #[derive(serde::Serialize, serde::Deserialize)]
 struct SlowThree;
 
-impl cashu_mint::outbox::Message for SlowThree {
-    const ADDRESS: cashu_mint::outbox::Address = cashu_mint::outbox::Address::new("slow-three");
-    const KIND: cashu_mint::outbox::Kind = cashu_mint::outbox::Kind::Lasting;
-    const CONCURRENCY: cashu_mint::outbox::Concurrency =
-        cashu_mint::outbox::Concurrency::concurrent(1);
+impl serialmint::outbox::Message for SlowThree {
+    const ADDRESS: serialmint::outbox::Address = serialmint::outbox::Address::new("slow-three");
+    const KIND: serialmint::outbox::Kind = serialmint::outbox::Kind::Lasting;
+    const CONCURRENCY: serialmint::outbox::Concurrency =
+        serialmint::outbox::Concurrency::concurrent(1);
 }
 
-impl cashu_mint::outbox::InDatabase for SlowThree {
+impl serialmint::outbox::InDatabase for SlowThree {
     async fn handle(
         connection: &mut database::WriteConnection<'_>,
-        _: cashu_mint::outbox::MessageId,
+        _: serialmint::outbox::MessageId,
         _: &Self,
     ) -> Result<(), database::Error> {
         MULTI_DB_STARTS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -1727,10 +1727,10 @@ impl cashu_mint::outbox::InDatabase for SlowThree {
     }
 }
 
-static MULTI_SLOW_IN_DATABASE: [cashu_mint::outbox::Handler; 3] = [
-    cashu_mint::outbox::Handler::in_database::<SlowOne>(),
-    cashu_mint::outbox::Handler::in_database::<SlowTwo>(),
-    cashu_mint::outbox::Handler::in_database::<SlowThree>(),
+static MULTI_SLOW_IN_DATABASE: [serialmint::outbox::Handler; 3] = [
+    serialmint::outbox::Handler::in_database::<SlowOne>(),
+    serialmint::outbox::Handler::in_database::<SlowTwo>(),
+    serialmint::outbox::Handler::in_database::<SlowThree>(),
 ];
 
 #[tokio::test]
@@ -1741,15 +1741,15 @@ async fn in_database_handlers_of_different_addresses_run_one_at_a_time_and_none_
     let worker =
         Worker::start(&MULTI_SLOW_IN_DATABASE, test_database.url(), database.clone(), HOUR);
     until_listening(&client, 1).await;
-    let one = cashu_mint::outbox::Outgoing::new(&SlowOne).unwrap();
-    let two = cashu_mint::outbox::Outgoing::new(&SlowTwo).unwrap();
-    let three = cashu_mint::outbox::Outgoing::new(&SlowThree).unwrap();
+    let one = serialmint::outbox::Outgoing::new(&SlowOne).unwrap();
+    let two = serialmint::outbox::Outgoing::new(&SlowTwo).unwrap();
+    let three = serialmint::outbox::Outgoing::new(&SlowThree).unwrap();
     database::within(
         database::Budget::of(1),
         database.write(async |connection| {
-            cashu_mint::outbox::send(connection, &one).await?;
-            cashu_mint::outbox::send(connection, &two).await?;
-            cashu_mint::outbox::send(connection, &three).await?;
+            serialmint::outbox::send(connection, &one).await?;
+            serialmint::outbox::send(connection, &two).await?;
+            serialmint::outbox::send(connection, &three).await?;
             Ok(())
         }),
     )
@@ -1768,17 +1768,17 @@ static AFTER_STOP_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::Ato
 #[derive(serde::Serialize, serde::Deserialize)]
 struct HoldTurn;
 
-impl cashu_mint::outbox::Message for HoldTurn {
-    const ADDRESS: cashu_mint::outbox::Address = cashu_mint::outbox::Address::new("hold-turn");
-    const KIND: cashu_mint::outbox::Kind = cashu_mint::outbox::Kind::Lasting;
-    const CONCURRENCY: cashu_mint::outbox::Concurrency =
-        cashu_mint::outbox::Concurrency::concurrent(1);
+impl serialmint::outbox::Message for HoldTurn {
+    const ADDRESS: serialmint::outbox::Address = serialmint::outbox::Address::new("hold-turn");
+    const KIND: serialmint::outbox::Kind = serialmint::outbox::Kind::Lasting;
+    const CONCURRENCY: serialmint::outbox::Concurrency =
+        serialmint::outbox::Concurrency::concurrent(1);
 }
 
-impl cashu_mint::outbox::InDatabase for HoldTurn {
+impl serialmint::outbox::InDatabase for HoldTurn {
     async fn handle(
         connection: &mut database::WriteConnection<'_>,
-        _: cashu_mint::outbox::MessageId,
+        _: serialmint::outbox::MessageId,
         _: &Self,
     ) -> Result<(), database::Error> {
         HOLD_TURN_STARTED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -1789,29 +1789,29 @@ impl cashu_mint::outbox::InDatabase for HoldTurn {
 #[derive(serde::Serialize, serde::Deserialize)]
 struct AfterStop;
 
-impl cashu_mint::outbox::Message for AfterStop {
-    const ADDRESS: cashu_mint::outbox::Address = cashu_mint::outbox::Address::new("after-stop");
-    const KIND: cashu_mint::outbox::Kind = cashu_mint::outbox::Kind::Lasting;
-    const CONCURRENCY: cashu_mint::outbox::Concurrency =
-        cashu_mint::outbox::Concurrency::concurrent(1);
+impl serialmint::outbox::Message for AfterStop {
+    const ADDRESS: serialmint::outbox::Address = serialmint::outbox::Address::new("after-stop");
+    const KIND: serialmint::outbox::Kind = serialmint::outbox::Kind::Lasting;
+    const CONCURRENCY: serialmint::outbox::Concurrency =
+        serialmint::outbox::Concurrency::concurrent(1);
 }
 
-impl cashu_mint::outbox::Outside for AfterStop {
+impl serialmint::outbox::Outside for AfterStop {
     const TRANSACTIONS: database::Budget = database::Budget::of(0);
 
     fn handle(
-        _: cashu_mint::outbox::Context,
-        _: cashu_mint::outbox::MessageId,
+        _: serialmint::outbox::Context,
+        _: serialmint::outbox::MessageId,
         _: Self,
-    ) -> impl Future<Output = Result<(), cashu_mint::outbox::Error>> {
+    ) -> impl Future<Output = Result<(), serialmint::outbox::Error>> {
         AFTER_STOP_CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         std::future::ready(Ok(()))
     }
 }
 
-static HOLD_AND_AFTER_STOP: [cashu_mint::outbox::Handler; 2] = [
-    cashu_mint::outbox::Handler::in_database::<HoldTurn>(),
-    cashu_mint::outbox::Handler::outside::<AfterStop>(),
+static HOLD_AND_AFTER_STOP: [serialmint::outbox::Handler; 2] = [
+    serialmint::outbox::Handler::in_database::<HoldTurn>(),
+    serialmint::outbox::Handler::outside::<AfterStop>(),
 ];
 
 #[tokio::test]
@@ -1844,29 +1844,29 @@ static LAPSED_GATE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(0
 #[derive(serde::Serialize, serde::Deserialize)]
 struct Lapsed;
 
-impl cashu_mint::outbox::Message for Lapsed {
-    const ADDRESS: cashu_mint::outbox::Address = cashu_mint::outbox::Address::new("lapsed");
-    const KIND: cashu_mint::outbox::Kind = cashu_mint::outbox::Kind::Lasting;
-    const CONCURRENCY: cashu_mint::outbox::Concurrency =
-        cashu_mint::outbox::Concurrency::concurrent(1);
+impl serialmint::outbox::Message for Lapsed {
+    const ADDRESS: serialmint::outbox::Address = serialmint::outbox::Address::new("lapsed");
+    const KIND: serialmint::outbox::Kind = serialmint::outbox::Kind::Lasting;
+    const CONCURRENCY: serialmint::outbox::Concurrency =
+        serialmint::outbox::Concurrency::concurrent(1);
 }
 
-impl cashu_mint::outbox::Outside for Lapsed {
+impl serialmint::outbox::Outside for Lapsed {
     const TRANSACTIONS: database::Budget = database::Budget::of(0);
 
     async fn handle(
-        _: cashu_mint::outbox::Context,
-        _: cashu_mint::outbox::MessageId,
+        _: serialmint::outbox::Context,
+        _: serialmint::outbox::MessageId,
         _: Self,
-    ) -> Result<(), cashu_mint::outbox::Error> {
+    ) -> Result<(), serialmint::outbox::Error> {
         LAPSED_GATE.acquire().await?.forget();
         Ok(())
     }
 }
 
-static LAPSED_AND_PING: [cashu_mint::outbox::Handler; 2] = [
-    cashu_mint::outbox::Handler::outside::<Lapsed>(),
-    cashu_mint::outbox::Handler::outside::<Ping>(),
+static LAPSED_AND_PING: [serialmint::outbox::Handler; 2] = [
+    serialmint::outbox::Handler::outside::<Lapsed>(),
+    serialmint::outbox::Handler::outside::<Ping>(),
 ];
 
 #[tokio::test]

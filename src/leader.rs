@@ -4,9 +4,9 @@ pub(crate) async fn lead(
     samples_database: database_runtime::Database,
     outbox_database: database_runtime::Database,
     settlement_database: database_runtime::Database,
-    lightning: std::sync::Arc<dyn cashu_mint::lightning::Lightning>,
+    lightning: std::sync::Arc<dyn serialmint::lightning::Lightning>,
     sessions: database_runtime::Sessions,
-    outbox_addresses: Vec<cashu_mint::outbox::Address>,
+    outbox_addresses: Vec<serialmint::outbox::Address>,
     draining: stop::Draining,
     stop: stop::Stop,
 ) -> Result<(), stop::Error> {
@@ -42,12 +42,12 @@ pub(crate) async fn lead(
         Ok(())
     });
     tasks.spawn("outbox gauge", |stop| async move {
-        cashu_mint::outbox::gauge(outbox_database, outbox_addresses, stop).await;
+        serialmint::outbox::gauge(outbox_database, outbox_addresses, stop).await;
         Ok(())
     });
     tasks.spawn("mint settlement", |stop| {
-        cashu_mint::settlement::run(
-            cashu_mint::settlement::Subscriber::new(),
+        serialmint::settlement::run(
+            serialmint::settlement::Subscriber::new(),
             settlement_database,
             lightning,
             stop,
@@ -78,7 +78,7 @@ pub(crate) async fn lead(
 
 async fn samples_gauge(database: database_runtime::Database, stop: stop::Stop) {
     let gauge = opentelemetry::global::meter(env!("CARGO_PKG_NAME"))
-        .u64_gauge("cashu_mint.samples")
+        .u64_gauge("serialmint.samples")
         .with_unit("{sample}")
         .with_description("The samples that the database holds, by state, from the leader alone")
         .build();
@@ -115,7 +115,7 @@ mod tests {
     const WAIT_MAX: std::time::Duration = std::time::Duration::from_secs(10);
 
     async fn wait_for_subscribers(
-        lightning: &cashu_mint::lightning::FakeLightning,
+        lightning: &serialmint::lightning::FakeLightning,
         expected: usize,
     ) {
         let waited = tokio::time::timeout(WAIT_MAX, async {
@@ -133,7 +133,7 @@ mod tests {
 
     #[tokio::test]
     async fn only_the_leader_runs_the_settlement_subscriber_and_shutdown_stops_it_promptly() {
-        use cashu_mint::lightning::Lightning as _;
+        use serialmint::lightning::Lightning as _;
 
         let test_database = database::testing::test_database().await;
         let (database, _close_pool) = database_runtime::Database::build(
@@ -146,14 +146,14 @@ mod tests {
         );
         let (sessions_a, _close_a) = database_runtime::Sessions::new(test_database.database_url());
         let (sessions_b, _close_b) = database_runtime::Sessions::new(test_database.database_url());
-        let lightning_a = std::sync::Arc::new(cashu_mint::lightning::FakeLightning::new());
-        let lightning_b = std::sync::Arc::new(cashu_mint::lightning::FakeLightning::new());
+        let lightning_a = std::sync::Arc::new(serialmint::lightning::FakeLightning::new());
+        let lightning_b = std::sync::Arc::new(serialmint::lightning::FakeLightning::new());
 
         let tasks_a = stop::Tasks::new();
         let (draining_a, drain_a) = stop::Draining::within(&tasks_a);
         let (stop_a, guard_a) = stop::new();
         let first_cloned = std::sync::Arc::clone(&lightning_a);
-        let first_lightning: std::sync::Arc<dyn cashu_mint::lightning::Lightning> = first_cloned;
+        let first_lightning: std::sync::Arc<dyn serialmint::lightning::Lightning> = first_cloned;
         let leader_a = tokio::spawn(crate::leader::lead(
             database.clone(),
             database.clone(),
@@ -170,7 +170,7 @@ mod tests {
         let (draining_b, drain_b) = stop::Draining::within(&tasks_b);
         let (stop_b, guard_b) = stop::new();
         let second_cloned = std::sync::Arc::clone(&lightning_b);
-        let second_lightning: std::sync::Arc<dyn cashu_mint::lightning::Lightning> = second_cloned;
+        let second_lightning: std::sync::Arc<dyn serialmint::lightning::Lightning> = second_cloned;
         let leader_b = tokio::spawn(crate::leader::lead(
             database.clone(),
             database.clone(),
@@ -195,7 +195,7 @@ mod tests {
             panic!("expected quoted outcome");
         };
         let created = lightning_a
-            .add_invoice(cashu_mint::lightning::InvoiceRequest {
+            .add_invoice(serialmint::lightning::InvoiceRequest {
                 amount_satoshis: database::types::PositiveBigint::try_from(21).unwrap(),
                 memo: None,
                 expiry_seconds: database::types::PositiveBigint::try_from(600).unwrap(),

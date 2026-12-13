@@ -626,9 +626,9 @@ snapshots:
       style: secondary
       start: 16
       end: 29
-  "fn delivers() { cashu_mint::outbox::Outside::handle(c, i, m); }":
+  "fn delivers() { serialmint::outbox::Outside::handle(c, i, m); }":
     labels:
-    - source: cashu_mint::outbox::Outside
+    - source: serialmint::outbox::Outside
       style: primary
       start: 16
       end: 41
@@ -640,7 +640,7 @@ snapshots:
       style: secondary
       start: 26
       end: 32
-    - source: cashu_mint::outbox
+    - source: serialmint::outbox
       style: secondary
       start: 16
       end: 32
@@ -720,23 +720,23 @@ snapshots:
       style: secondary
       start: 14
       end: 19
-  "fn helper() { cashu_mint::outbox::run(); }":
+  "fn helper() { serialmint::outbox::run(); }":
     labels:
-    - source: cashu_mint
+    - source: serialmint
       style: primary
       start: 14
       end: 24
-    - source: cashu_mint::outbox
+    - source: serialmint::outbox
       style: secondary
       start: 14
       end: 32
-  "fn helper() { cashu_mint::outside::send(); }":
+  "fn helper() { serialmint::outside::send(); }":
     labels:
-    - source: cashu_mint::outside
+    - source: serialmint::outside
       style: primary
       start: 14
       end: 31
-    - source: cashu_mint
+    - source: serialmint
       style: secondary
       start: 14
       end: 22
@@ -2000,13 +2000,13 @@ snapshots:
       style: secondary
       start: 0
       end: 16
-  pub use cashu_mint;:
+  pub use serialmint;:
     labels:
-    - source: cashu_mint
+    - source: serialmint
       style: primary
       start: 8
       end: 18
-    - source: pub use cashu_mint;
+    - source: pub use serialmint;
       style: secondary
       start: 0
       end: 19

@@ -4,7 +4,7 @@ const ADMINS: &str = "
     )
     SELECT ('01a1bb07-9a00-7e5f-8a6b-00000000000' || n)::uuid, '2026-11-08 12:00:00+00',
       decode(rpad('0001', 62, '0'), 'hex'), decode(repeat('0' || n, 32), 'hex'),
-      'cashu-mint-7d9f8b6c4-x2k8q'
+      'serialmint-7d9f8b6c4-x2k8q'
     FROM generate_series(1, 2) AS n ORDER BY n;
     INSERT INTO admin_user_passwords (admin_user_id, source, password_hash, set_at)
     SELECT id, 'issued',
@@ -376,7 +376,7 @@ async fn a_passkey_s_columns_hold_what_webauthn_and_its_name_allow() {
     client.batch_execute(&widest).await.unwrap();
 }
 
-const HOST: &str = "cashu-mint-7d9f8b6c4-x2k8q";
+const HOST: &str = "serialmint-7d9f8b6c4-x2k8q";
 
 fn signed_in(of: i32, offset: &str) -> String {
     format!(

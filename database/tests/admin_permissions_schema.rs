@@ -4,7 +4,7 @@ const ADMINS: &str = "
     )
     SELECT ('01a1bb07-9a00-7e5f-8a6b-00000000000' || n)::uuid, '2026-11-08 12:00:00+00',
       decode(rpad('0001', 62, '0'), 'hex'), decode(repeat('0' || n, 32), 'hex'),
-      'cashu-mint-7d9f8b6c4-x2k8q'
+      'serialmint-7d9f8b6c4-x2k8q'
     FROM generate_series(1, 3) AS n ORDER BY n;
     INSERT INTO admin_user_passwords (admin_user_id, source, password_hash, set_at)
     SELECT id, 'issued',
@@ -15,7 +15,7 @@ const ADMINS: &str = "
 
 const ROOT: &str = "
     INSERT INTO admin_user_permissions (admin_user_id, method, granted_at)
-    SELECT id, '/cashu_mint.admin.v1.AdminService/GrantPermission', created_at
+    SELECT id, '/serialmint.admin.v1.AdminService/GrantPermission', created_at
     FROM admin_users WHERE id = 1";
 
 fn at(offset: &str) -> String {
@@ -23,7 +23,7 @@ fn at(offset: &str) -> String {
 }
 
 fn path(name: &str) -> String {
-    format!("/cashu_mint.admin.v1.AdminService/{name}")
+    format!("/serialmint.admin.v1.AdminService/{name}")
 }
 
 fn attempt(by: i32, kind: &str, offset: &str) -> String {
@@ -216,4 +216,15 @@ async fn a_grant_with_no_granter_never_expires() {
         grants(&client).await.unwrap(),
         ["1 GrantPermission creation unrevoked", "2 GrantPermission creation unrevoked"]
     );
+    client
+        .batch_execute(
+            "INSERT INTO admin_user_permissions (admin_user_id, method, granted_at)
+             VALUES (
+               3,
+               '/cashu_mint.admin.v1.AdminService/GrantPermission',
+               (SELECT created_at FROM admin_users WHERE id = 3)
+             )",
+        )
+        .await
+        .unwrap();
 }

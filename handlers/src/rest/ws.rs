@@ -864,7 +864,7 @@ mod tests {
     fn test_app_state() -> crate::state::AppState {
         let wait = database::WaitTimeout::new(std::time::Duration::from_secs(10)).unwrap();
         let database = database::testing::pool(
-            "postgres://cashu_mint@127.0.0.1:1/cashu_mint",
+            "postgres://serialmint@127.0.0.1:1/serialmint",
             std::num::NonZeroU16::MIN,
             wait,
         )

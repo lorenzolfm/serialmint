@@ -1,1 +1,1 @@
-const ZERO: cashu_mint::outbox::Concurrency = cashu_mint::outbox::Concurrency::concurrent(0);
+const ZERO: serialmint::outbox::Concurrency = serialmint::outbox::Concurrency::concurrent(0);
