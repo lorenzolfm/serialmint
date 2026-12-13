@@ -7,7 +7,7 @@ pub const AMOUNT_MAX: u64 = 1_000_000;
 pub const QUOTE_LIFE: std::time::Duration = std::time::Duration::from_mins(10);
 
 pub const INVOICE_REQUEST_TIME_TO_LIVE: crate::outbox::TimeToLive =
-    crate::outbox::TimeToLive::new(std::time::Duration::from_secs(30));
+    crate::outbox::TimeToLive::new(std::time::Duration::from_secs(5));
 
 pub const SETTLED_BATCH_MAX: usize = 100;
 
