@@ -348,7 +348,7 @@ pub async fn paid_quote(database_url: &str, amount_satoshis: u64) -> String {
         settle_index: database::types::PositiveBigint::try_from(1).unwrap(),
     };
     let paid =
-        database::within(database::Budget::of(1), features::mint::paid(&pool, vec![settled]))
+        database::within(database::Budget::of(1), features::mint::paid(&pool, vec![settled], None))
             .await
             .unwrap();
     assert_eq!(paid.credited, 1, "{paid:?}");

@@ -10,11 +10,11 @@ const TCP_KEEPALIVE: std::time::Duration = std::time::Duration::from_secs(30);
 
 const LND_CLIENT_PING_MIN_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
-const UNARY_RPC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+pub const UNARY_RPC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 
 const STREAM_OPEN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
-const STREAM_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(150);
+pub const STREAM_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(150);
 
 const STREAM_TOTAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
@@ -97,6 +97,7 @@ mod routerrpc {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LightningError {
     InvalidConfiguration(String),
+    Expired,
     Rpc(String),
     InvalidResponse(String),
 }
@@ -107,6 +108,7 @@ impl std::fmt::Display for LightningError {
             Self::InvalidConfiguration(message) => {
                 write!(formatter, "invalid LND configuration: {message}")
             },
+            Self::Expired => formatter.write_str("mint quote expired before AddInvoice"),
             Self::Rpc(message) => write!(formatter, "LND RPC error: {message}"),
             Self::InvalidResponse(message) => write!(formatter, "invalid LND response: {message}"),
         }
@@ -312,7 +314,29 @@ impl std::str::FromStr for LndMacaroon {
 pub struct InvoiceRequest {
     pub amount_satoshis: database::types::PositiveBigint,
     pub memo: Option<database::queries::mint_quotes::QuoteDescription>,
-    pub expiry_seconds: database::types::PositiveBigint,
+    pub expires_at: time::OffsetDateTime,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[must_use]
+pub struct SettledInvoices {
+    pub invoices: Vec<features::mint::SettledInvoice>,
+    pub caught_up: bool,
+}
+
+#[must_use]
+pub fn invoice_expiry_seconds(
+    expires_at: time::OffsetDateTime,
+    now: time::OffsetDateTime,
+    rpc_timeout: std::time::Duration,
+) -> Option<database::types::PositiveBigint> {
+    let rpc_timeout = time::Duration::try_from(rpc_timeout).ok()?;
+    let latest_lnd_creation = now.checked_add(rpc_timeout)?;
+    let remaining = expires_at - latest_lnd_creation;
+    if !remaining.is_positive() {
+        return None;
+    }
+    database::types::PositiveBigint::try_from(remaining.whole_seconds()).ok()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -558,11 +582,7 @@ pub trait Lightning: Send + Sync + 'static {
         &'client self,
         settle_index: u64,
     ) -> std::pin::Pin<
-        Box<
-            dyn Future<Output = Result<Vec<features::mint::SettledInvoice>, LightningError>>
-                + Send
-                + 'client,
-        >,
+        Box<dyn Future<Output = Result<SettledInvoices, LightningError>> + Send + 'client>,
     >;
 
     fn track_payment<'client>(
@@ -810,34 +830,33 @@ impl LndClient {
         Ok(response.into_inner())
     }
 
-    async fn settled_from_start(
-        &self,
-    ) -> Result<Vec<features::mint::SettledInvoice>, LightningError> {
+    async fn settled_from_start(&self) -> Result<SettledInvoices, LightningError> {
         let Some(first) = self.find_first_settled().await? else {
-            return Ok(Vec::new());
+            return Ok(SettledInvoices { invoices: Vec::new(), caught_up: true });
         };
         let tail_max = features::mint::SETTLED_BATCH_MAX - 1;
         let tail = self.subscribe_settled_after(1, tail_max).await?;
-        let mut batch = Vec::with_capacity(1 + tail.len());
+        let mut batch = Vec::with_capacity(1 + tail.invoices.len());
         batch.push(first);
-        batch.extend(tail);
+        batch.extend(tail.invoices);
         assert!(batch.len() <= features::mint::SETTLED_BATCH_MAX);
         assert_eq!(*batch[0].settle_index, 1);
         assert!(batch.windows(2).all(|pair| *pair[0].settle_index < *pair[1].settle_index));
-        Ok(batch)
+        Ok(SettledInvoices { invoices: batch, caught_up: tail.caught_up })
     }
 
     async fn subscribe_settled_after(
         &self,
         after_settle_index: u64,
         batch_max: usize,
-    ) -> Result<Vec<features::mint::SettledInvoice>, LightningError> {
+    ) -> Result<SettledInvoices, LightningError> {
         assert!(after_settle_index > 0);
         assert!(batch_max >= 1);
         assert!(batch_max <= features::mint::SETTLED_BATCH_MAX);
         let mut stream = self.open_subscribe_stream(after_settle_index).await?;
         let deadline = tokio::time::Instant::now() + STREAM_TOTAL_TIMEOUT;
         let mut settled: Vec<features::mint::SettledInvoice> = Vec::with_capacity(batch_max);
+        let mut caught_up = false;
         for _ in 0..STREAM_MESSAGES_MAX {
             if settled.len() >= batch_max {
                 break;
@@ -846,7 +865,9 @@ impl LndClient {
             if now >= deadline {
                 break;
             }
-            let wait = STREAM_IDLE_TIMEOUT.min(deadline.saturating_duration_since(now));
+            let remaining = deadline.saturating_duration_since(now);
+            let wait = STREAM_IDLE_TIMEOUT.min(remaining);
+            let waited_for_idle = remaining >= STREAM_IDLE_TIMEOUT;
             match tokio::time::timeout(wait, stream.message()).await {
                 Ok(Ok(Some(invoice))) => {
                     if let Some(parsed) = parse_settled_invoice(&invoice, after_settle_index)
@@ -864,13 +885,17 @@ impl LndClient {
                         settled.push(parsed);
                     }
                 },
-                Ok(Ok(None)) | Err(_) => break,
+                Ok(Ok(None)) => break,
+                Err(_) => {
+                    caught_up = waited_for_idle;
+                    break;
+                },
                 Ok(Err(status)) => return Err(LightningError::Rpc(status.to_string())),
             }
         }
         assert!(settled.len() <= batch_max);
         assert!(settled.windows(2).all(|pair| *pair[0].settle_index < *pair[1].settle_index));
-        Ok(settled)
+        Ok(SettledInvoices { invoices: settled, caught_up })
     }
 }
 
@@ -916,7 +941,14 @@ impl Lightning for LndClient {
     > {
         Box::pin(async move {
             let value = *request.amount_satoshis;
-            let expiry = *request.expiry_seconds;
+            let Some(expiry_seconds) = invoice_expiry_seconds(
+                request.expires_at,
+                crate::clock::now_utc(),
+                UNARY_RPC_TIMEOUT,
+            ) else {
+                return Err(LightningError::Expired);
+            };
+            let expiry = *expiry_seconds;
             assert!(value > 0);
             assert!(expiry > 0);
             let memo = request
@@ -955,11 +987,7 @@ impl Lightning for LndClient {
         &'client self,
         settle_index: u64,
     ) -> std::pin::Pin<
-        Box<
-            dyn Future<Output = Result<Vec<features::mint::SettledInvoice>, LightningError>>
-                + Send
-                + 'client,
-        >,
+        Box<dyn Future<Output = Result<SettledInvoices, LightningError>> + Send + 'client>,
     > {
         Box::pin(async move {
             if settle_index == 0 {
@@ -1229,12 +1257,14 @@ struct FakeState {
     subscribe_cursors: Vec<u64>,
     next_subscribe: NextSubscribe,
     channel_balance_satoshis: u64,
+    now_override: Option<time::OffsetDateTime>,
 }
 
 struct FakeInvoice {
     payment_hash: database::queries::mint_quotes::PaymentHash,
     amount_satoshis: u64,
     memo: String,
+    expiry_seconds: i64,
 }
 
 pub struct FakeLightning {
@@ -1343,6 +1373,17 @@ impl FakeLightning {
             .map(|invoice| (invoice.payment_hash, invoice.amount_satoshis, invoice.memo.clone()))
     }
 
+    #[must_use]
+    pub fn last_invoice_expiry_seconds(&self) -> Option<i64> {
+        let state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.invoices.last().map(|invoice| invoice.expiry_seconds)
+    }
+
+    pub fn set_now(&self, now: Option<time::OffsetDateTime>) {
+        let mut state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.now_override = now;
+    }
+
     pub fn set_payment_behavior(
         &self,
         payment_hash: database::queries::mint_quotes::PaymentHash,
@@ -1413,6 +1454,12 @@ impl Lightning for FakeLightning {
             if let Some(message) = &state.fail_with {
                 return Err(LightningError::Rpc(message.clone()));
             }
+            let now = state.now_override.unwrap_or_else(crate::clock::now_utc);
+            let Some(expiry_seconds) =
+                invoice_expiry_seconds(request.expires_at, now, UNARY_RPC_TIMEOUT)
+            else {
+                return Err(LightningError::Expired);
+            };
             state.next_id += 1;
             let id = state.next_id;
             let amount_satoshis = u64::try_from(*request.amount_satoshis)
@@ -1427,7 +1474,12 @@ impl Lightning for FakeLightning {
             let raw = format!("lnbcrt{amount_satoshis}n1p0fake{suffix}");
             let bolt11 = database::queries::mint_quotes::Bolt11Invoice::new(raw)
                 .unwrap_or_else(|error| unreachable!("fake invoice is valid bolt11: {error}"));
-            state.invoices.push(FakeInvoice { payment_hash, amount_satoshis, memo });
+            state.invoices.push(FakeInvoice {
+                payment_hash,
+                amount_satoshis,
+                memo,
+                expiry_seconds: *expiry_seconds,
+            });
             Ok(CreatedInvoice { request: bolt11, payment_hash })
         })
     }
@@ -1436,11 +1488,7 @@ impl Lightning for FakeLightning {
         &'client self,
         settle_index: u64,
     ) -> std::pin::Pin<
-        Box<
-            dyn Future<Output = Result<Vec<features::mint::SettledInvoice>, LightningError>>
-                + Send
-                + 'client,
-        >,
+        Box<dyn Future<Output = Result<SettledInvoices, LightningError>> + Send + 'client>,
     > {
         Box::pin(async move {
             let state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1458,8 +1506,9 @@ impl Lightning for FakeLightning {
                 .copied()
                 .collect();
             settled.sort_unstable_by_key(|invoice| *invoice.settle_index);
+            let caught_up = settled.len() <= features::mint::SETTLED_BATCH_MAX;
             settled.truncate(features::mint::SETTLED_BATCH_MAX);
-            Ok(settled)
+            Ok(SettledInvoices { invoices: settled, caught_up })
         })
     }
 
@@ -1980,6 +2029,7 @@ mod tests {
         let channel_balance = std::sync::Arc::clone(&mock.channel_balance_satoshis);
         let (client, server) = start_mock_lnd(mock).await;
 
+        let expires_at = crate::clock::now_utc() + time::Duration::minutes(10);
         let first = client
             .add_invoice(crate::lightning::InvoiceRequest {
                 amount_satoshis: database::types::PositiveBigint::try_from(50).unwrap(),
@@ -1987,7 +2037,7 @@ mod tests {
                     database::queries::mint_quotes::QuoteDescription::new("one".to_owned())
                         .unwrap(),
                 ),
-                expiry_seconds: database::types::PositiveBigint::try_from(600).unwrap(),
+                expires_at,
             })
             .await
             .unwrap();
@@ -1998,23 +2048,29 @@ mod tests {
                     database::queries::mint_quotes::QuoteDescription::new("two".to_owned())
                         .unwrap(),
                 ),
-                expiry_seconds: database::types::PositiveBigint::try_from(600).unwrap(),
+                expires_at,
             })
             .await
             .unwrap();
+        let lnd_now = crate::clock::now_utc().unix_timestamp();
         assert_eq!(first.request.as_str(), "lnbcrt50n1p0mckp");
         assert_eq!(second.request.as_str(), "lnbcrt75n1p0mckz");
         {
             let guard = invoices.lock().unwrap();
             assert_eq!(guard[0].memo, "one");
             assert_eq!(guard[0].value, 50);
-            assert_eq!(guard[0].expiry, 600);
+            assert!(guard[0].expiry > 0);
+            assert!(lnd_now + guard[0].expiry <= expires_at.unix_timestamp());
             assert_eq!(guard[1].memo, "two");
             assert_eq!(guard[1].value, 75);
-            assert_eq!(guard[1].expiry, 600);
+            assert!(guard[1].expiry > 0);
+            assert!(lnd_now + guard[1].expiry <= expires_at.unix_timestamp());
         }
 
-        assert_eq!(client.settled_invoices_after(0).await.unwrap(), Vec::new());
+        assert_eq!(
+            client.settled_invoices_after(0).await.unwrap(),
+            crate::lightning::SettledInvoices { invoices: Vec::new(), caught_up: true }
+        );
 
         {
             let mut guard = invoices.lock().unwrap();
@@ -2025,11 +2081,14 @@ mod tests {
         let batch_one = client.settled_invoices_after(0).await.unwrap();
         assert_eq!(
             batch_one,
-            vec![features::mint::SettledInvoice {
-                payment_hash: first.payment_hash,
-                amount_paid_satoshis: 50,
-                settle_index: database::types::PositiveBigint::try_from(1).unwrap(),
-            }]
+            crate::lightning::SettledInvoices {
+                invoices: vec![features::mint::SettledInvoice {
+                    payment_hash: first.payment_hash,
+                    amount_paid_satoshis: 50,
+                    settle_index: database::types::PositiveBigint::try_from(1).unwrap(),
+                }],
+                caught_up: true,
+            }
         );
 
         {
@@ -2041,11 +2100,14 @@ mod tests {
         let batch_two = client.settled_invoices_after(1).await.unwrap();
         assert_eq!(
             batch_two,
-            vec![features::mint::SettledInvoice {
-                payment_hash: second.payment_hash,
-                amount_paid_satoshis: 75,
-                settle_index: database::types::PositiveBigint::try_from(2).unwrap(),
-            }]
+            crate::lightning::SettledInvoices {
+                invoices: vec![features::mint::SettledInvoice {
+                    payment_hash: second.payment_hash,
+                    amount_paid_satoshis: 75,
+                    settle_index: database::types::PositiveBigint::try_from(2).unwrap(),
+                }],
+                caught_up: true,
+            }
         );
 
         assert_eq!(client.channel_balance_satoshis().await.unwrap(), 123_456);
@@ -2087,8 +2149,9 @@ mod tests {
             start_mock_lnd(MockLnd::new(std::sync::Arc::new(std::sync::Mutex::new(seeded)))).await;
 
         let batch = client.settled_invoices_after(0).await.unwrap();
+        assert!(batch.caught_up);
         assert_eq!(
-            batch,
+            batch.invoices,
             vec![
                 features::mint::SettledInvoice {
                     payment_hash: database::queries::mint_quotes::PaymentHash::new(hash_150),
@@ -2133,8 +2196,9 @@ mod tests {
         let (client, server) =
             start_mock_lnd(MockLnd::new(std::sync::Arc::new(std::sync::Mutex::new(seeded)))).await;
         let batch = client.settled_invoices_after(0).await.unwrap();
+        assert!(batch.caught_up);
         assert_eq!(
-            batch,
+            batch.invoices,
             vec![features::mint::SettledInvoice {
                 payment_hash: database::queries::mint_quotes::PaymentHash::new(expected_hash),
                 amount_paid_satoshis: 55,
@@ -2169,8 +2233,9 @@ mod tests {
             start_mock_lnd(MockLnd::new(std::sync::Arc::new(std::sync::Mutex::new(old_first))))
                 .await;
         let batch = client.settled_invoices_after(0).await.unwrap();
+        assert!(batch.caught_up);
         assert_eq!(
-            batch,
+            batch.invoices,
             vec![features::mint::SettledInvoice {
                 payment_hash: database::queries::mint_quotes::PaymentHash::new(first_hash),
                 amount_paid_satoshis: 33,
@@ -2236,7 +2301,7 @@ mod tests {
         let (client, server) = start_mock_lnd(mock).await;
         let batch = client.settled_invoices_after(0).await.unwrap();
         assert_eq!(
-            batch,
+            batch.invoices,
             vec![features::mint::SettledInvoice {
                 payment_hash: database::queries::mint_quotes::PaymentHash::new(hash_one),
                 amount_paid_satoshis: 21,
@@ -2333,10 +2398,11 @@ mod tests {
             start_mock_lnd(MockLnd::new(std::sync::Arc::new(std::sync::Mutex::new(over_batch))))
                 .await;
         let capped = client.settled_invoices_after(0).await.unwrap();
-        assert_eq!(capped.len(), features::mint::SETTLED_BATCH_MAX);
-        assert_eq!(*capped[0].settle_index, 1);
+        assert!(!capped.caught_up);
+        assert_eq!(capped.invoices.len(), features::mint::SETTLED_BATCH_MAX);
+        assert_eq!(*capped.invoices[0].settle_index, 1);
         assert_eq!(
-            *capped[features::mint::SETTLED_BATCH_MAX - 1].settle_index,
+            *capped.invoices[features::mint::SETTLED_BATCH_MAX - 1].settle_index,
             i64::try_from(features::mint::SETTLED_BATCH_MAX).unwrap()
         );
         server.abort();
@@ -2367,7 +2433,10 @@ mod tests {
         let mock = MockLnd::new(std::sync::Arc::new(std::sync::Mutex::new(exact_page)));
         let list_calls = std::sync::Arc::clone(&mock.list_calls);
         let (client, server) = start_mock_lnd(mock).await;
-        assert_eq!(client.settled_invoices_after(0).await.unwrap(), Vec::new());
+        assert_eq!(
+            client.settled_invoices_after(0).await.unwrap(),
+            crate::lightning::SettledInvoices { invoices: Vec::new(), caught_up: true }
+        );
         assert_eq!(*list_calls.lock().unwrap(), vec![(0, true)]);
         server.abort();
 
@@ -2376,7 +2445,10 @@ mod tests {
         mock.base_add_index = 5;
         let list_calls = std::sync::Arc::clone(&mock.list_calls);
         let (client, server) = start_mock_lnd(mock).await;
-        assert_eq!(client.settled_invoices_after(0).await.unwrap(), Vec::new());
+        assert_eq!(
+            client.settled_invoices_after(0).await.unwrap(),
+            crate::lightning::SettledInvoices { invoices: Vec::new(), caught_up: true }
+        );
         assert_eq!(*list_calls.lock().unwrap(), vec![(0, true)]);
         server.abort();
 
@@ -2391,8 +2463,9 @@ mod tests {
         )))
         .await;
         let batch = client.settled_invoices_after(0).await.unwrap();
+        assert!(batch.caught_up);
         assert_eq!(
-            batch,
+            batch.invoices,
             vec![features::mint::SettledInvoice {
                 payment_hash: database::queries::mint_quotes::PaymentHash::new(expected_hash),
                 amount_paid_satoshis: 33,
@@ -2406,7 +2479,10 @@ mod tests {
         mock.forward_page_limit = Some(0);
         let list_calls = std::sync::Arc::clone(&mock.list_calls);
         let (client, server) = start_mock_lnd(mock).await;
-        assert_eq!(client.settled_invoices_after(0).await.unwrap(), Vec::new());
+        assert_eq!(
+            client.settled_invoices_after(0).await.unwrap(),
+            crate::lightning::SettledInvoices { invoices: Vec::new(), caught_up: true }
+        );
         let forward_calls: Vec<_> =
             list_calls.lock().unwrap().iter().copied().filter(|(_, reversed)| !reversed).collect();
         assert_eq!(forward_calls, vec![(0, false)]);
@@ -2416,7 +2492,10 @@ mod tests {
         let mock = MockLnd::new(std::sync::Arc::new(std::sync::Mutex::new(all_open_overlap)));
         let list_calls = std::sync::Arc::clone(&mock.list_calls);
         let (client, server) = start_mock_lnd(mock).await;
-        assert_eq!(client.settled_invoices_after(0).await.unwrap(), Vec::new());
+        assert_eq!(
+            client.settled_invoices_after(0).await.unwrap(),
+            crate::lightning::SettledInvoices { invoices: Vec::new(), caught_up: true }
+        );
         let forward_calls: Vec<_> =
             list_calls.lock().unwrap().iter().copied().filter(|(_, reversed)| !reversed).collect();
         assert!(forward_calls.starts_with(&[(0, false), (100, false), (200, false)]));
@@ -2997,5 +3076,137 @@ mod tests {
         drop(stream_two);
         drop(stream_three);
         assert_eq!(fake.subscriber_count(), 0);
+    }
+
+    #[test]
+    fn invoice_expiry_seconds_keeps_lnd_expiry_at_or_before_quote_deadline() {
+        let timeout = std::time::Duration::from_secs(3);
+        let expires_at = time::OffsetDateTime::from_unix_timestamp(1_000).unwrap();
+
+        let exact = crate::lightning::invoice_expiry_seconds(
+            expires_at,
+            time::OffsetDateTime::from_unix_timestamp(400).unwrap(),
+            timeout,
+        )
+        .unwrap();
+        assert_eq!(*exact, 597);
+
+        let subsecond = crate::lightning::invoice_expiry_seconds(
+            expires_at + time::Duration::milliseconds(200),
+            time::OffsetDateTime::from_unix_timestamp(400).unwrap()
+                + time::Duration::milliseconds(900),
+            timeout,
+        )
+        .unwrap();
+        assert_eq!(*subsecond, 596);
+        assert!(403 + *subsecond <= expires_at.unix_timestamp());
+
+        let one_second_left = crate::lightning::invoice_expiry_seconds(
+            expires_at,
+            time::OffsetDateTime::from_unix_timestamp(996).unwrap(),
+            timeout,
+        )
+        .unwrap();
+        assert_eq!(*one_second_left, 1);
+
+        assert!(
+            crate::lightning::invoice_expiry_seconds(
+                expires_at,
+                time::OffsetDateTime::from_unix_timestamp(996).unwrap()
+                    + time::Duration::milliseconds(100),
+                timeout,
+            )
+            .is_none()
+        );
+        assert!(
+            crate::lightning::invoice_expiry_seconds(
+                expires_at,
+                time::OffsetDateTime::from_unix_timestamp(997).unwrap(),
+                timeout,
+            )
+            .is_none()
+        );
+        assert!(
+            crate::lightning::invoice_expiry_seconds(
+                expires_at,
+                time::OffsetDateTime::from_unix_timestamp(1_005).unwrap(),
+                timeout,
+            )
+            .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn lnd_add_invoice_caps_expiry_and_refuses_expired_deadlines_without_calling_lnd() {
+        let invoices = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mock = MockLnd::new(std::sync::Arc::clone(&invoices));
+        let (client, server) = start_mock_lnd(mock).await;
+
+        let amount = database::types::PositiveBigint::try_from(21).unwrap();
+        let too_soon = crate::clock::now_utc() + time::Duration::seconds(2);
+        assert_eq!(
+            client
+                .add_invoice(crate::lightning::InvoiceRequest {
+                    amount_satoshis: amount,
+                    memo: None,
+                    expires_at: too_soon,
+                })
+                .await,
+            Err(crate::lightning::LightningError::Expired)
+        );
+        assert!(invoices.lock().unwrap().is_empty());
+
+        let already_past = crate::clock::now_utc() - time::Duration::seconds(10);
+        assert_eq!(
+            client
+                .add_invoice(crate::lightning::InvoiceRequest {
+                    amount_satoshis: amount,
+                    memo: None,
+                    expires_at: already_past,
+                })
+                .await,
+            Err(crate::lightning::LightningError::Expired)
+        );
+        assert!(invoices.lock().unwrap().is_empty());
+
+        let deadline = crate::clock::now_utc() + time::Duration::seconds(60);
+        let created = client
+            .add_invoice(crate::lightning::InvoiceRequest {
+                amount_satoshis: amount,
+                memo: None,
+                expires_at: deadline,
+            })
+            .await
+            .unwrap();
+        let after = crate::clock::now_utc();
+        assert_ne!(created.request.as_str(), "");
+        {
+            let recorded = invoices.lock().unwrap();
+            assert_eq!(recorded.len(), 1);
+            assert!(recorded[0].expiry > 0);
+            assert!(recorded[0].expiry <= 57, "got {}", recorded[0].expiry);
+            assert!(after.unix_timestamp() + recorded[0].expiry <= deadline.unix_timestamp());
+        }
+
+        server.abort();
+
+        let mut closing = MockLnd::new(std::sync::Arc::new(std::sync::Mutex::new(vec![
+            crate::lightning::lnrpc::Invoice {
+                r_hash: vec![0x44; 32],
+                value: 10,
+                payment_request: "lnbcrt10n1p0cls".to_owned(),
+                expiry: 600,
+                settle_index: 2,
+                amt_paid_sat: 10,
+                state: crate::lightning::lnrpc::invoice::InvoiceState::Settled.into(),
+                ..Default::default()
+            },
+        ])));
+        closing.subscribe_mode = SubscribeMode::CloseAfterSnapshot;
+        let (client, server) = start_mock_lnd(closing).await;
+        let sync = client.settled_invoices_after(1).await.unwrap();
+        assert_eq!(sync.invoices.len(), 1);
+        assert!(!sync.caught_up);
+        server.abort();
     }
 }

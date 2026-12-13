@@ -1,4 +1,14 @@
 #[must_use]
+pub fn now_utc() -> time::OffsetDateTime {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "wall-clock time outside a database transaction, for computing an LND invoice \
+                  expiry against a quote's expires_at right before AddInvoice"
+    )]
+    time::OffsetDateTime::now_utc()
+}
+
+#[must_use]
 pub fn unix_seconds() -> u64 {
     #[expect(
         clippy::disallowed_methods,

@@ -63,16 +63,17 @@ pub async fn settle_mint_invoices_once(
     context: &crate::cron::Context,
 ) -> Result<features::mint::PaidOutcome, crate::cron::Error> {
     let pool = context.database.pool();
-    let cursor = features::mint::read_cursor(&pool).await?;
-    let settled = context.lightning.settled_invoices_after(cursor).await?;
+    let snapshot = features::mint::read_cursor(&pool).await?;
+    let sync = context.lightning.settled_invoices_after(snapshot.settle_index).await?;
     assert!(
-        settled.len() <= features::mint::SETTLED_BATCH_MAX,
+        sync.invoices.len() <= features::mint::SETTLED_BATCH_MAX,
         "lightning backend returned {} settled invoices, exceeding SETTLED_BATCH_MAX",
-        settled.len()
+        sync.invoices.len()
     );
-    let outcome = features::mint::paid(&pool, settled).await?;
+    let synced_at = sync.caught_up.then_some(snapshot.read_at);
+    let outcome = features::mint::paid(&pool, sync.invoices, synced_at).await?;
     if let Some(new_cursor) = outcome.cursor {
-        assert!(new_cursor >= cursor, "lightning cursor moved backwards");
+        assert!(new_cursor >= snapshot.settle_index, "lightning cursor moved backwards");
     }
     Ok(outcome)
 }
@@ -250,15 +251,9 @@ pub async fn expire_quotes_once(
     stop: &stop::Stop,
 ) -> Result<ExpiredQuotesDeleted, crate::cron::Error> {
     let mint_batch = || {
-        context.database.write(async |connection| {
-            let now = connection.now().get();
-            database::queries::mint_quotes::delete_unpaid_expired_before(
-                connection,
-                now,
-                PURGE_BATCH_ROWS_MAX,
-            )
-            .await
-        })
+        let pool = context.database.pool();
+        let batch = PURGE_BATCH_ROWS_MAX;
+        async move { features::mint::delete_expired_unpaid_batch(&pool, batch).await }
     };
     let mint_deleted = crate::cron::delete_in_batches(
         stop,
@@ -451,5 +446,272 @@ mod tests {
             std::time::Duration::from_secs(30)
         );
         assert_eq!(crate::crons::CHECK_SOLVENCY.transactions(), database::Budget::of(1));
+    }
+
+    #[tokio::test]
+    async fn quote_paid_just_after_expiry_survives_purge_and_unpaid_purges_once_past_grace() {
+        use crate::lightning::Lightning as _;
+
+        const START_UNIX: i64 = 1_762_600_000;
+        let test_database = database::testing::test_database().await;
+        let current = std::sync::Arc::new(std::sync::atomic::AtomicI64::new(START_UNIX));
+        let current_for_clock = std::sync::Arc::clone(&current);
+        let clock = std::sync::Arc::new(move || {
+            time::OffsetDateTime::from_unix_timestamp(
+                current_for_clock.load(std::sync::atomic::Ordering::SeqCst),
+            )
+            .unwrap()
+        });
+        let (database, _close) = database_runtime::Database::build_with_clock(
+            test_database.database_url(),
+            database_runtime::PoolOptions::new(
+                "crons-test",
+                std::num::NonZeroU16::new(2).unwrap(),
+                database::WaitTimeout::new(std::time::Duration::from_secs(10)).unwrap(),
+            ),
+            clock,
+            database::Budgeting::Required,
+        );
+        let pool = database.pool();
+        let lightning = std::sync::Arc::new(crate::lightning::FakeLightning::new());
+        lightning.set_now(Some(time::OffsetDateTime::from_unix_timestamp(START_UNIX).unwrap()));
+        let cloned_lightning = std::sync::Arc::clone(&lightning);
+        let lightning_client: std::sync::Arc<dyn crate::lightning::Lightning> = cloned_lightning;
+        let context = crate::cron::Context {
+            database: database.clone(),
+            lightning: lightning_client,
+            mint_keys: std::sync::Arc::new(
+                features::keysets::MintKeys::new(cashu::testing::seed()).unwrap(),
+            ),
+        };
+        let (stop, _guard) = stop::new();
+
+        let create_quote = async |amount: u64| {
+            let features::mint::QuoteOutcome::Quoted { quote_id, quote } = database::within(
+                database::Budget::of(1),
+                features::mint::quote(
+                    &pool,
+                    database::queries::keysets::MintUnit::Sat,
+                    amount,
+                    None,
+                    None,
+                ),
+            )
+            .await
+            .unwrap() else {
+                panic!("expected quoted outcome");
+            };
+            let created = lightning
+                .add_invoice(crate::lightning::InvoiceRequest {
+                    amount_satoshis: database::types::PositiveBigint::try_from(
+                        i64::try_from(amount).unwrap(),
+                    )
+                    .unwrap(),
+                    memo: None,
+                    expires_at: quote.expires_at(),
+                })
+                .await
+                .unwrap();
+            let recorded = database::within(
+                database::Budget::of(1),
+                features::mint::record_invoice(
+                    &pool,
+                    quote.quote_digest(),
+                    created.request,
+                    created.payment_hash,
+                ),
+            )
+            .await
+            .unwrap();
+            assert!(matches!(recorded, features::mint::RecordInvoiceOutcome::Recorded(_)));
+            (quote_id, created.payment_hash)
+        };
+
+        let (paid_quote_id, paid_hash) = create_quote(21).await;
+        let (unpaid_quote_id, _unpaid_hash) = create_quote(42).await;
+
+        let quote_life_secs = i64::try_from(features::mint::QUOTE_LIFE.as_secs()).unwrap();
+        let grace_secs = i64::try_from(features::mint::QUOTE_PURGE_GRACE.as_secs()).unwrap();
+        let expires_unix = START_UNIX + quote_life_secs;
+
+        current.store(expires_unix + 5, std::sync::atomic::Ordering::SeqCst);
+        let pre_sync = database::within(
+            database::Budget::of(2),
+            crate::crons::settle_mint_invoices_once(&context),
+        )
+        .await
+        .unwrap();
+        assert_eq!((pre_sync.credited, pre_sync.unmatched, pre_sync.cursor), (0, 0, None));
+
+        assert_eq!(lightning.settle(paid_hash), 1);
+
+        current.store(expires_unix + 10, std::sync::atomic::Ordering::SeqCst);
+        let purge_within_grace = database::within(
+            database::Budget::of(crate::crons::EXPIRE_QUOTES_BATCHES_MAX.get() * 2),
+            crate::crons::expire_quotes_once(&context, &stop),
+        )
+        .await
+        .unwrap();
+        assert_eq!(purge_within_grace.mint_quotes, 0);
+
+        current.store(expires_unix + grace_secs + 300, std::sync::atomic::Ordering::SeqCst);
+        let purge_with_stale_sync = database::within(
+            database::Budget::of(crate::crons::EXPIRE_QUOTES_BATCHES_MAX.get() * 2),
+            crate::crons::expire_quotes_once(&context, &stop),
+        )
+        .await
+        .unwrap();
+        assert_eq!(purge_with_stale_sync.mint_quotes, 0);
+
+        let credited = database::within(
+            database::Budget::of(2),
+            crate::crons::settle_mint_invoices_once(&context),
+        )
+        .await
+        .unwrap();
+        assert_eq!((credited.credited, credited.unmatched, credited.cursor), (1, 0, Some(1)));
+
+        let found_paid = database::within(
+            database::Budget::of(1),
+            features::mint::find_quote(&pool, paid_quote_id),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            found_paid,
+            features::mint::FindQuoteOutcome::Found(quote)
+                if matches!(*quote, database::queries::mint_quotes::MintQuote::Paid(_))
+        ));
+
+        let purge_after_sync = database::within(
+            database::Budget::of(crate::crons::EXPIRE_QUOTES_BATCHES_MAX.get() * 2),
+            crate::crons::expire_quotes_once(&context, &stop),
+        )
+        .await
+        .unwrap();
+        assert_eq!(purge_after_sync.mint_quotes, 1);
+
+        assert!(matches!(
+            database::within(
+                database::Budget::of(1),
+                features::mint::find_quote(&pool, unpaid_quote_id),
+            )
+            .await
+            .unwrap(),
+            features::mint::FindQuoteOutcome::NotFound
+        ));
+        assert!(matches!(
+            database::within(
+                database::Budget::of(1),
+                features::mint::find_quote(&pool, paid_quote_id),
+            )
+            .await
+            .unwrap(),
+            features::mint::FindQuoteOutcome::Found(quote)
+                if matches!(*quote, database::queries::mint_quotes::MintQuote::Paid(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn partial_settle_backlog_does_not_advance_sync_watermark_for_purge() {
+        const START_UNIX: i64 = 1_762_600_000;
+        let test_database = database::testing::test_database().await;
+        let current = std::sync::Arc::new(std::sync::atomic::AtomicI64::new(START_UNIX));
+        let current_for_clock = std::sync::Arc::clone(&current);
+        let clock = std::sync::Arc::new(move || {
+            time::OffsetDateTime::from_unix_timestamp(
+                current_for_clock.load(std::sync::atomic::Ordering::SeqCst),
+            )
+            .unwrap()
+        });
+        let (database, _close) = database_runtime::Database::build_with_clock(
+            test_database.database_url(),
+            database_runtime::PoolOptions::new(
+                "crons-backlog-test",
+                std::num::NonZeroU16::new(2).unwrap(),
+                database::WaitTimeout::new(std::time::Duration::from_secs(10)).unwrap(),
+            ),
+            clock,
+            database::Budgeting::Required,
+        );
+        let pool = database.pool();
+        let lightning = std::sync::Arc::new(crate::lightning::FakeLightning::new());
+        let cloned_lightning = std::sync::Arc::clone(&lightning);
+        let lightning_client: std::sync::Arc<dyn crate::lightning::Lightning> = cloned_lightning;
+        let context = crate::cron::Context {
+            database: database.clone(),
+            lightning: lightning_client,
+            mint_keys: std::sync::Arc::new(
+                features::keysets::MintKeys::new(cashu::testing::seed()).unwrap(),
+            ),
+        };
+        let (stop, _guard) = stop::new();
+
+        let features::mint::QuoteOutcome::Quoted { quote_id, .. } = database::within(
+            database::Budget::of(1),
+            features::mint::quote(&pool, database::queries::keysets::MintUnit::Sat, 21, None, None),
+        )
+        .await
+        .unwrap() else {
+            panic!("expected quoted outcome");
+        };
+
+        for index in 1_u64..=u64::try_from(features::mint::SETTLED_BATCH_MAX + 5).unwrap() {
+            let mut hash_bytes = [0_u8; 32];
+            hash_bytes[24..32].copy_from_slice(&index.to_be_bytes());
+            let _ = lightning.settle_with_amount(
+                database::queries::mint_quotes::PaymentHash::new(hash_bytes),
+                0,
+            );
+        }
+
+        let past_grace = START_UNIX
+            + i64::try_from(
+                features::mint::QUOTE_LIFE.as_secs() + features::mint::QUOTE_PURGE_GRACE.as_secs(),
+            )
+            .unwrap()
+            + 60;
+        current.store(past_grace, std::sync::atomic::Ordering::SeqCst);
+
+        let first = database::within(
+            database::Budget::of(2),
+            crate::crons::settle_mint_invoices_once(&context),
+        )
+        .await
+        .unwrap();
+        assert_eq!(first.cursor, Some(u64::try_from(features::mint::SETTLED_BATCH_MAX).unwrap()));
+
+        let blocked_purge = database::within(
+            database::Budget::of(crate::crons::EXPIRE_QUOTES_BATCHES_MAX.get() * 2),
+            crate::crons::expire_quotes_once(&context, &stop),
+        )
+        .await
+        .unwrap();
+        assert_eq!(blocked_purge.mint_quotes, 0);
+
+        let second = database::within(
+            database::Budget::of(2),
+            crate::crons::settle_mint_invoices_once(&context),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            second.cursor,
+            Some(u64::try_from(features::mint::SETTLED_BATCH_MAX + 5).unwrap())
+        );
+
+        let allowed_purge = database::within(
+            database::Budget::of(crate::crons::EXPIRE_QUOTES_BATCHES_MAX.get() * 2),
+            crate::crons::expire_quotes_once(&context, &stop),
+        )
+        .await
+        .unwrap();
+        assert_eq!(allowed_purge.mint_quotes, 1);
+        assert!(matches!(
+            database::within(database::Budget::of(1), features::mint::find_quote(&pool, quote_id))
+                .await
+                .unwrap(),
+            features::mint::FindQuoteOutcome::NotFound
+        ));
     }
 }

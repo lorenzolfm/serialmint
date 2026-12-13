@@ -51,7 +51,7 @@ async fn create_unpaid_quote(
             )
             .unwrap(),
             memo: None,
-            expiry_seconds: database::types::PositiveBigint::try_from(600).unwrap(),
+            expires_at: quote.expires_at(),
         })
         .await
         .unwrap();
@@ -72,7 +72,10 @@ async fn create_unpaid_quote(
 
 async fn read_cursor(database: &database_runtime::Database) -> u64 {
     let pool = database.pool();
-    database::within(database::Budget::of(1), features::mint::read_cursor(&pool)).await.unwrap()
+    database::within(database::Budget::of(1), features::mint::read_cursor(&pool))
+        .await
+        .unwrap()
+        .settle_index
 }
 
 async fn find_quote(
@@ -500,7 +503,7 @@ async fn backstop_cron_credits_settlements_while_subscriber_is_down_and_reconnec
     )
     .await
     .unwrap();
-    assert_eq!(outcome, features::mint::PaidOutcome { credited: 2, cursor: Some(2) });
+    assert_eq!((outcome.credited, outcome.unmatched, outcome.cursor), (2, 0, Some(2)));
     assert!(matches!(
         find_quote(&database, quote_one).await,
         database::queries::mint_quotes::MintQuote::Paid(_)
@@ -528,6 +531,86 @@ async fn backstop_cron_credits_settlements_while_subscriber_is_down_and_reconnec
         panic!("expected Paid quote three");
     };
     assert_eq!(paid_three.amount_paid().get(), 39);
+
+    drop(guard);
+    tokio::time::timeout(WAIT_MAX, task).await.unwrap().unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn subscriber_records_sync_watermark_when_idle_allowing_purge_past_grace() {
+    let (test_database, database, _sessions) = setup().await;
+    let lightning = std::sync::Arc::new(crate::lightning::FakeLightning::new());
+    let (quote_id, _, _) = create_unpaid_quote(&database, &lightning, 13).await;
+
+    let (client, connection) =
+        tokio_postgres::connect(test_database.url(), tokio_postgres::NoTls).await.unwrap();
+    tokio::spawn(connection);
+    client
+        .batch_execute(
+            "UPDATE mint_quotes
+                SET created_at = now() - INTERVAL '2 hours',
+                    expires_at = now() - INTERVAL '1 hour',
+                    updated_at = now() - INTERVAL '2 hours'
+              WHERE paid_at IS NULL",
+        )
+        .await
+        .unwrap();
+
+    let cron_context = crate::cron::Context {
+        database: database.clone(),
+        lightning: as_lightning(&lightning),
+        mint_keys: std::sync::Arc::new(
+            features::keysets::MintKeys::new(cashu::testing::seed()).unwrap(),
+        ),
+    };
+    let (purge_stop, _purge_guard) = stop::new();
+    let before_subscriber = database::within(
+        database::Budget::of(crate::crons::EXPIRE_QUOTES_BATCHES_MAX.get() * 2),
+        crate::crons::expire_quotes_once(&cron_context, &purge_stop),
+    )
+    .await
+    .unwrap();
+    assert_eq!(before_subscriber.mint_quotes, 0);
+
+    let (stop, guard) = stop::new();
+    let task = tokio::spawn(crate::settlement::run(
+        crate::settlement::Subscriber::new().retry_after(FAST_RETRY).open_wait_max(FAST_OPEN_WAIT),
+        database.clone(),
+        as_lightning(&lightning),
+        stop,
+    ));
+    wait_for_subscribers(&lightning, 1).await;
+
+    let synced = tokio::time::timeout(WAIT_MAX, async {
+        loop {
+            let count: i64 = client
+                .query_one("SELECT count(*) FROM lightning_settlement_sync", &[])
+                .await
+                .unwrap()
+                .get(0);
+            if count == 1 {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    assert!(synced.is_ok(), "subscriber did not record sync watermark");
+
+    let after_subscriber = database::within(
+        database::Budget::of(crate::crons::EXPIRE_QUOTES_BATCHES_MAX.get() * 2),
+        crate::crons::expire_quotes_once(&cron_context, &purge_stop),
+    )
+    .await
+    .unwrap();
+    assert_eq!(after_subscriber.mint_quotes, 1);
+    let pool = database.pool();
+    assert!(matches!(
+        database::within(database::Budget::of(1), features::mint::find_quote(&pool, quote_id))
+            .await
+            .unwrap(),
+        features::mint::FindQuoteOutcome::NotFound
+    ));
 
     drop(guard);
     tokio::time::timeout(WAIT_MAX, task).await.unwrap().unwrap().unwrap();

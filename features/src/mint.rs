@@ -6,10 +6,17 @@ pub const AMOUNT_MAX: u64 = 1_000_000;
 
 pub const QUOTE_LIFE: std::time::Duration = std::time::Duration::from_mins(10);
 
+pub const QUOTE_PURGE_GRACE: std::time::Duration = std::time::Duration::from_mins(5);
+
 pub const INVOICE_REQUEST_TIME_TO_LIVE: crate::outbox::TimeToLive =
     crate::outbox::TimeToLive::new(std::time::Duration::from_secs(30));
 
 pub const SETTLED_BATCH_MAX: usize = 100;
+
+pub const SETTLED_WITHOUT_QUOTE_METRIC: &str = "serialmint.mint.settled_without_quote";
+
+const _: () = assert!(!QUOTE_PURGE_GRACE.is_zero());
+const _: () = assert!(QUOTE_PURGE_GRACE.as_secs() > INVOICE_REQUEST_TIME_TO_LIVE.get().as_secs());
 
 const _: () = assert!(crate::keysets::ARRAY_LENGTH_MAX_USIZE == 100);
 const _: () = assert!(database::queries::mint_quotes::BATCH_MAX.get() == 100);
@@ -247,7 +254,7 @@ pub enum PendingInvoiceOutcome {
     Pending {
         amount: database::types::PositiveBigint,
         description: Option<database::queries::mint_quotes::QuoteDescription>,
-        remaining_expiry_seconds: database::types::PositiveBigint,
+        expires_at: time::OffsetDateTime,
     },
     AlreadyHasInvoice,
     Expired,
@@ -268,13 +275,9 @@ pub async fn pending_invoice(
             let database::queries::mint_quotes::MintQuote::AwaitingInvoice(awaiting) = quote else {
                 return Ok(PendingInvoiceOutcome::AlreadyHasInvoice);
             };
-            let remaining_seconds =
-                (awaiting.expires_at() - connection.now().get()).whole_seconds();
-            let Ok(remaining_expiry_seconds) =
-                database::types::PositiveBigint::try_from(remaining_seconds)
-            else {
+            if awaiting.expires_at() <= connection.now().get() {
                 return Ok(PendingInvoiceOutcome::Expired);
-            };
+            }
             let amount_i64 = i64::try_from(awaiting.amount().get())
                 .unwrap_or_else(|_| unreachable!("stored positive_bigint fits in i64"));
             let amount = database::types::PositiveBigint::try_from(amount_i64)
@@ -282,7 +285,7 @@ pub async fn pending_invoice(
             Ok(PendingInvoiceOutcome::Pending {
                 amount,
                 description: awaiting.description_text().cloned(),
-                remaining_expiry_seconds,
+                expires_at: awaiting.expires_at(),
             })
         })
         .await
@@ -327,11 +330,67 @@ pub async fn record_invoice(
         .await
 }
 
-pub async fn read_cursor(database: &database::Pool) -> Result<u64, database::Error> {
-    let cursor = database
-        .read(async |connection| database::queries::lightning_cursor::read(connection).await)
-        .await?;
-    Ok(cursor.map_or(0, |cursor| cursor.settle_index().get()))
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[must_use]
+pub struct CursorSnapshot {
+    pub settle_index: u64,
+    pub read_at: time::OffsetDateTime,
+}
+
+pub async fn read_cursor(database: &database::Pool) -> Result<CursorSnapshot, database::Error> {
+    database
+        .read(async |connection| {
+            let cursor = database::queries::lightning_cursor::read(connection).await?;
+            Ok(CursorSnapshot {
+                settle_index: cursor.map_or(0, |cursor| cursor.settle_index().get()),
+                read_at: connection.now().get(),
+            })
+        })
+        .await
+}
+
+pub async fn record_settlement_sync(
+    database: &database::Pool,
+    synced_at: time::OffsetDateTime,
+) -> Result<time::OffsetDateTime, database::Error> {
+    database
+        .write(async move |connection| {
+            database::queries::lightning_cursor::record_synced_at(connection, synced_at).await
+        })
+        .await
+}
+
+pub async fn delete_expired_unpaid_batch(
+    database: &database::Pool,
+    batch: std::num::NonZeroU16,
+) -> Result<usize, database::Error> {
+    database
+        .write(async move |connection| {
+            let Some(synced_at) =
+                database::queries::lightning_cursor::read_synced_at(connection).await?
+            else {
+                return Ok(0);
+            };
+            let Some(purge_before) = purge_cutoff(connection.now().get(), synced_at) else {
+                return Ok(0);
+            };
+            database::queries::mint_quotes::delete_unpaid_expired_before(
+                connection,
+                purge_before,
+                batch,
+            )
+            .await
+        })
+        .await
+}
+
+fn purge_cutoff(
+    now: time::OffsetDateTime,
+    synced_at: time::OffsetDateTime,
+) -> Option<time::OffsetDateTime> {
+    let grace = time::Duration::try_from(QUOTE_PURGE_GRACE)
+        .unwrap_or_else(|_| unreachable!("QUOTE_PURGE_GRACE fits in time::Duration"));
+    synced_at.min(now).checked_sub(grace)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -345,12 +404,15 @@ pub struct SettledInvoice {
 #[must_use]
 pub struct PaidOutcome {
     pub credited: usize,
+    pub unmatched: usize,
     pub cursor: Option<u64>,
+    pub committed_at: Option<time::OffsetDateTime>,
 }
 
 pub async fn paid(
     database: &database::Pool,
     settled: Vec<SettledInvoice>,
+    synced_at: Option<time::OffsetDateTime>,
 ) -> Result<PaidOutcome, database::Error> {
     assert!(
         settled.len() <= SETTLED_BATCH_MAX,
@@ -359,36 +421,81 @@ pub async fn paid(
     );
     let Some(max_settle_index_raw) = settled.iter().map(|invoice| *invoice.settle_index).max()
     else {
-        return Ok(PaidOutcome { credited: 0, cursor: None });
+        let Some(synced_at) = synced_at else {
+            return Ok(PaidOutcome { credited: 0, unmatched: 0, cursor: None, committed_at: None });
+        };
+        let committed_at = database
+            .write(async move |connection| {
+                let recorded =
+                    database::queries::lightning_cursor::record_synced_at(connection, synced_at)
+                        .await?;
+                assert!(recorded >= synced_at);
+                Ok(connection.now().get())
+            })
+            .await?;
+        return Ok(PaidOutcome {
+            credited: 0,
+            unmatched: 0,
+            cursor: None,
+            committed_at: Some(committed_at),
+        });
     };
     let max_settle_index_stored = database::types::PositiveBigint::try_from(max_settle_index_raw)
         .unwrap_or_else(|_| unreachable!("settle_index is positive"));
 
-    let mut amount_by_hash = std::collections::HashMap::with_capacity(settled.len());
+    let mut settled_by_hash: std::collections::HashMap<
+        database::queries::mint_quotes::PaymentHash,
+        (u64, database::types::PositiveBigint),
+    > = std::collections::HashMap::with_capacity(settled.len());
     let mut unique_hashes = Vec::with_capacity(settled.len());
     for invoice in &settled {
         if invoice.amount_paid_satoshis == 0 {
             continue;
         }
-        match amount_by_hash.entry(invoice.payment_hash) {
+        match settled_by_hash.entry(invoice.payment_hash) {
             std::collections::hash_map::Entry::Vacant(slot) => {
-                slot.insert(invoice.amount_paid_satoshis);
+                slot.insert((invoice.amount_paid_satoshis, invoice.settle_index));
                 unique_hashes.push(invoice.payment_hash);
             },
             std::collections::hash_map::Entry::Occupied(slot) => {
-                let entry = slot.into_mut();
-                *entry = (*entry).max(invoice.amount_paid_satoshis);
+                let (amount, index) = slot.into_mut();
+                *amount = (*amount).max(invoice.amount_paid_satoshis);
+                *index = (*index).max(invoice.settle_index);
             },
         }
     }
     assert!(unique_hashes.len() <= settled.len());
 
-    database
+    let (outcome, unmatched) = database
         .write(async move |connection| {
             let mut quotes =
                 database::queries::mint_quotes::find_by_payment_hashes(connection, &unique_hashes)
                     .await?;
             quotes.sort_unstable_by_key(|quote| *quote.id());
+
+            let mut found_hashes = std::collections::HashSet::with_capacity(quotes.len());
+            for quote in &quotes {
+                if let Some(payment_hash) = quote.payment_hash() {
+                    assert!(
+                        found_hashes.insert(payment_hash),
+                        "duplicate payment_hash in mint_quotes"
+                    );
+                }
+            }
+
+            let mut unmatched = Vec::new();
+            for &payment_hash in &unique_hashes {
+                if !found_hashes.contains(&payment_hash) {
+                    let &(amount_paid_satoshis, settle_index) = settled_by_hash
+                        .get(&payment_hash)
+                        .unwrap_or_else(|| unreachable!("unique_hashes came from settled_by_hash"));
+                    unmatched.push(SettledInvoice {
+                        payment_hash,
+                        amount_paid_satoshis,
+                        settle_index,
+                    });
+                }
+            }
 
             let mut to_pay = Vec::with_capacity(quotes.len());
             for quote in &quotes {
@@ -400,7 +507,8 @@ pub async fn paid(
                     database::queries::keysets::MintUnit::Sat,
                     "satoshi payment credited only to sat quotes"
                 );
-                let Some(&amount_paid_satoshis) = amount_by_hash.get(&unpaid.payment_hash()) else {
+                let Some(&(amount_paid_satoshis, _)) = settled_by_hash.get(&unpaid.payment_hash())
+                else {
                     continue;
                 };
                 let credit_amount = amount_paid_satoshis.min(unpaid.amount().get());
@@ -430,9 +538,42 @@ pub async fn paid(
             let cursor =
                 database::queries::lightning_cursor::advance(connection, max_settle_index_stored)
                     .await?;
-            Ok(PaidOutcome { credited, cursor: Some(cursor.settle_index().get()) })
+            if let Some(synced_at) = synced_at {
+                let recorded =
+                    database::queries::lightning_cursor::record_synced_at(connection, synced_at)
+                        .await?;
+                assert!(recorded >= synced_at);
+            }
+            let outcome = PaidOutcome {
+                credited,
+                unmatched: unmatched.len(),
+                cursor: Some(cursor.settle_index().get()),
+                committed_at: Some(connection.now().get()),
+            };
+            Ok((outcome, unmatched))
         })
-        .await
+        .await?;
+
+    if !unmatched.is_empty() {
+        let counter = opentelemetry::global::meter(crate::SERVICE_NAME)
+            .u64_counter(SETTLED_WITHOUT_QUOTE_METRIC)
+            .with_description("Settled Lightning invoices whose payment hash matched no mint quote")
+            .with_unit("{invoice}")
+            .build();
+        for invoice in &unmatched {
+            tracing::error!(
+                payment_hash = %invoice.payment_hash.to_hex(),
+                amount_paid_satoshis = invoice.amount_paid_satoshis,
+                settle_index = *invoice.settle_index,
+                "settled Lightning invoice matched no mint quote"
+            );
+        }
+        let count = u64::try_from(unmatched.len())
+            .unwrap_or_else(|_| unreachable!("unmatched length <= SETTLED_BATCH_MAX fits in u64"));
+        counter.add(count, &[]);
+    }
+
+    Ok(outcome)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1103,11 +1244,12 @@ mod tests {
                 amount_paid_satoshis: 10,
                 settle_index: index_42,
             }],
+            None,
         )
         .await
         .unwrap();
-        assert_eq!(paid, crate::mint::PaidOutcome { credited: 1, cursor: Some(42) });
-        assert_eq!(crate::mint::read_cursor(&database).await.unwrap(), 42);
+        assert_eq!((paid.credited, paid.unmatched, paid.cursor), (1, 0, Some(42)));
+        assert_eq!(crate::mint::read_cursor(&database).await.unwrap().settle_index, 42);
 
         let crate::mint::FindQuoteOutcome::Found(after_paid) =
             crate::mint::find_quote(&database, quote_id).await.unwrap()
@@ -1270,6 +1412,7 @@ mod tests {
                 amount_paid_satoshis: 4,
                 settle_index: index_one,
             }],
+            None,
         )
         .await
         .unwrap();
@@ -1334,10 +1477,11 @@ mod tests {
                     settle_index: index_six,
                 },
             ],
+            None,
         )
         .await
         .unwrap();
-        assert_eq!(first_paid, crate::mint::PaidOutcome { credited: 1, cursor: Some(6) });
+        assert_eq!((first_paid.credited, first_paid.unmatched, first_paid.cursor), (1, 1, Some(6)));
 
         let crate::mint::FindQuoteOutcome::Found(capped) =
             crate::mint::find_quote(&database, quote_id).await.unwrap()
@@ -1353,10 +1497,11 @@ mod tests {
                 amount_paid_satoshis: 8,
                 settle_index: index_six,
             }],
+            None,
         )
         .await
         .unwrap();
-        assert_eq!(replayed, crate::mint::PaidOutcome { credited: 0, cursor: Some(6) });
+        assert_eq!((replayed.credited, replayed.unmatched, replayed.cursor), (0, 0, Some(6)));
 
         let (duplicate, _, _) = make_output(keyset.keyset_id().get(), 4, "dup");
         assert_eq!(
@@ -1453,6 +1598,7 @@ mod tests {
                 amount_paid_satoshis: 8,
                 settle_index: index_one,
             }],
+            None,
         )
         .await
         .unwrap();
@@ -1515,6 +1661,7 @@ mod tests {
                     amount_paid_satoshis: 8,
                     settle_index: index_one,
                 }],
+                None,
             )
             .await
             .unwrap()
@@ -1708,10 +1855,11 @@ mod tests {
                 amount_paid_satoshis: 10,
                 settle_index: index_one,
             }],
+            None,
         )
         .await
         .unwrap();
-        assert_eq!(initial, crate::mint::PaidOutcome { credited: 1, cursor: Some(1) });
+        assert_eq!((initial.credited, initial.unmatched, initial.cursor), (1, 0, Some(1)));
 
         let (q1_id, q1_hash) = create_unpaid_quote(&database, 100, 1).await;
         let (q2_id, q2_hash) = create_unpaid_quote(&database, 50, 2).await;
@@ -1775,10 +1923,11 @@ mod tests {
                     settle_index: database::types::PositiveBigint::try_from(8).unwrap(),
                 },
             ],
+            None,
         )
         .await
         .unwrap();
-        assert_eq!(settled, crate::mint::PaidOutcome { credited: 4, cursor: Some(8) });
+        assert_eq!((settled.credited, settled.unmatched, settled.cursor), (4, 1, Some(8)));
 
         for (quote_id, expected_paid) in [(q1_id, 45), (q2_id, 50), (q3_id, 60), (q4_id, 40)] {
             let crate::mint::FindQuoteOutcome::Found(found) =
@@ -1817,10 +1966,14 @@ mod tests {
                     settle_index: database::types::PositiveBigint::try_from(15).unwrap(),
                 },
             ],
+            None,
         )
         .await
         .unwrap();
-        assert_eq!(empty_unpaid, crate::mint::PaidOutcome { credited: 0, cursor: Some(15) });
+        assert_eq!(
+            (empty_unpaid.credited, empty_unpaid.unmatched, empty_unpaid.cursor),
+            (0, 1, Some(15))
+        );
         assert!(
             tokio::time::timeout(std::time::Duration::from_millis(300), rx.recv()).await.is_err()
         );
@@ -1862,7 +2015,7 @@ mod tests {
             CONNECTION_WAIT_MAX,
         )
         .unwrap();
-        let outcome = crate::mint::paid(&measure_pool, settled).await.unwrap();
+        let outcome = crate::mint::paid(&measure_pool, settled, None).await.unwrap();
         assert_eq!(outcome.credited, batch_size);
 
         meters.force_flush().unwrap();
@@ -1931,6 +2084,7 @@ mod tests {
                 amount_paid_satoshis: 8,
                 settle_index: index_one,
             }],
+            None,
         )
         .await
         .unwrap();
@@ -1998,5 +2152,306 @@ mod tests {
             .unwrap(),
             crate::mint::MintOutcome::AlreadyIssued
         );
+    }
+
+    #[tokio::test]
+    async fn purge_respects_grace_margin_and_settlement_sync_watermark() {
+        const START_UNIX: i64 = 1_762_600_000;
+        let test_database = database::testing::test_database().await;
+        let current = std::sync::Arc::new(std::sync::atomic::AtomicI64::new(START_UNIX));
+        let current_for_clock = std::sync::Arc::clone(&current);
+        let clock = std::sync::Arc::new(move || {
+            time::OffsetDateTime::from_unix_timestamp(
+                current_for_clock.load(std::sync::atomic::Ordering::SeqCst),
+            )
+            .unwrap()
+        });
+        let database = database::testing::pool_with_clock(
+            test_database.url(),
+            std::num::NonZeroU16::new(2).unwrap(),
+            CONNECTION_WAIT_MAX,
+            clock,
+        )
+        .unwrap();
+        let mint_keys =
+            std::sync::Arc::new(crate::keysets::MintKeys::new(cashu::testing::seed()).unwrap());
+        let crate::keysets::BootOutcome::CreatedInitial(keyset) =
+            crate::keysets::boot(&database, &mint_keys).await.unwrap()
+        else {
+            panic!("expected initial keyset");
+        };
+
+        let quote_life_secs = i64::try_from(crate::mint::QUOTE_LIFE.as_secs()).unwrap();
+        let grace_secs = i64::try_from(crate::mint::QUOTE_PURGE_GRACE.as_secs()).unwrap();
+        let expires_unix = START_UNIX + quote_life_secs;
+        let batch_max = std::num::NonZeroU16::new(100).unwrap();
+
+        let (paid_id, paid_hash) = create_unpaid_quote(&database, 8, 1).await;
+        let (unpaid_id, _unpaid_hash) = create_unpaid_quote(&database, 8, 2).await;
+
+        let crate::mint::QuoteOutcome::Quoted { quote_id: awaiting_id, quote: awaiting } =
+            crate::mint::quote(&database, database::queries::keysets::MintUnit::Sat, 8, None, None)
+                .await
+                .unwrap()
+        else {
+            panic!("expected quoted");
+        };
+        let pending = crate::mint::pending_invoice(&database, awaiting_id.digest()).await.unwrap();
+        assert!(matches!(
+            pending,
+            crate::mint::PendingInvoiceOutcome::Pending { expires_at, .. }
+                if expires_at == awaiting.expires_at()
+        ));
+
+        current.store(expires_unix, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(
+            crate::mint::pending_invoice(&database, awaiting_id.digest()).await.unwrap(),
+            crate::mint::PendingInvoiceOutcome::Expired
+        );
+
+        current.store(expires_unix + 10, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(
+            crate::mint::delete_expired_unpaid_batch(&database, batch_max).await.unwrap(),
+            0
+        );
+
+        let sync_just_after_expiry =
+            time::OffsetDateTime::from_unix_timestamp(expires_unix + 10).unwrap();
+        let empty_sync =
+            crate::mint::paid(&database, Vec::new(), Some(sync_just_after_expiry)).await.unwrap();
+        assert_eq!((empty_sync.credited, empty_sync.unmatched, empty_sync.cursor), (0, 0, None));
+        assert_eq!(
+            crate::mint::delete_expired_unpaid_batch(&database, batch_max).await.unwrap(),
+            0
+        );
+
+        current.store(expires_unix + grace_secs + 600, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(
+            crate::mint::delete_expired_unpaid_batch(&database, batch_max).await.unwrap(),
+            0
+        );
+
+        let one_second_before_grace =
+            time::OffsetDateTime::from_unix_timestamp(expires_unix + grace_secs - 1).unwrap();
+        assert_eq!(
+            crate::mint::record_settlement_sync(&database, one_second_before_grace).await.unwrap(),
+            one_second_before_grace
+        );
+        assert_eq!(
+            crate::mint::delete_expired_unpaid_batch(&database, batch_max).await.unwrap(),
+            0
+        );
+
+        let at_grace_boundary =
+            time::OffsetDateTime::from_unix_timestamp(expires_unix + grace_secs).unwrap();
+        let credited = crate::mint::paid(
+            &database,
+            vec![crate::mint::SettledInvoice {
+                payment_hash: paid_hash,
+                amount_paid_satoshis: 8,
+                settle_index: database::types::PositiveBigint::try_from(1).unwrap(),
+            }],
+            Some(at_grace_boundary),
+        )
+        .await
+        .unwrap();
+        assert_eq!((credited.credited, credited.unmatched, credited.cursor), (1, 0, Some(1)));
+
+        assert_eq!(
+            crate::mint::delete_expired_unpaid_batch(&database, batch_max).await.unwrap(),
+            2
+        );
+        assert!(matches!(
+            crate::mint::find_quote(&database, unpaid_id).await.unwrap(),
+            crate::mint::FindQuoteOutcome::NotFound
+        ));
+        assert!(matches!(
+            crate::mint::find_quote(&database, awaiting_id).await.unwrap(),
+            crate::mint::FindQuoteOutcome::NotFound
+        ));
+        assert!(matches!(
+            crate::mint::find_quote(&database, paid_id).await.unwrap(),
+            crate::mint::FindQuoteOutcome::Found(quote)
+                if matches!(*quote, database::queries::mint_quotes::MintQuote::Paid(_))
+        ));
+
+        let (output, _, _) = make_output(keyset.keyset_id().get(), 8, "after-purge-mint");
+        assert!(matches!(
+            crate::mint::mint(&database, &mint_keys, paid_id, batch(vec![output]), None)
+                .await
+                .unwrap(),
+            crate::mint::MintOutcome::Minted(_)
+        ));
+
+        let (future_sync_id, _) = create_unpaid_quote(&database, 8, 3).await;
+        let future_expires_unix =
+            current.load(std::sync::atomic::Ordering::SeqCst) + quote_life_secs;
+        let future_sync =
+            time::OffsetDateTime::from_unix_timestamp(future_expires_unix + grace_secs + 120)
+                .unwrap();
+        assert_eq!(
+            crate::mint::record_settlement_sync(&database, future_sync).await.unwrap(),
+            future_sync
+        );
+        current.store(future_expires_unix + 60, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(
+            crate::mint::delete_expired_unpaid_batch(&database, batch_max).await.unwrap(),
+            0
+        );
+        assert!(matches!(
+            crate::mint::find_quote(&database, future_sync_id).await.unwrap(),
+            crate::mint::FindQuoteOutcome::Found(_)
+        ));
+    }
+
+    struct CaptureErrors {
+        events: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    struct MessageVisitor {
+        fields: Vec<String>,
+    }
+
+    impl tracing::field::Visit for MessageVisitor {
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            self.fields.push(format!("{}={value:?}", field.name()));
+        }
+
+        fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
+            self.fields.push(format!("{}={value}", field.name()));
+        }
+
+        fn record_i64(&mut self, field: &tracing::field::Field, value: i64) {
+            self.fields.push(format!("{}={value}", field.name()));
+        }
+
+        fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+            self.fields.push(format!("{}={value}", field.name()));
+        }
+    }
+
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for CaptureErrors {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _context: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            if *event.metadata().level() != tracing::Level::ERROR {
+                return;
+            }
+            let mut visitor = MessageVisitor { fields: Vec::new() };
+            event.record(&mut visitor);
+            self.events.lock().unwrap().push(visitor.fields.join(" "));
+        }
+    }
+
+    #[tokio::test]
+    async fn settled_invoice_without_quote_logs_error_and_increments_metric() {
+        use tracing_subscriber::layer::SubscriberExt as _;
+
+        let (_test_database, database, _mint_keys, _keyset) = setup(2).await;
+        let (_quote_id, known_hash) = create_unpaid_quote(&database, 21, 1).await;
+        let unknown_one = database::queries::mint_quotes::PaymentHash::new([0xaa; 32]);
+        let unknown_two = database::queries::mint_quotes::PaymentHash::new([0xbb; 32]);
+        let zero_sat_unknown = database::queries::mint_quotes::PaymentHash::new([0xcc; 32]);
+
+        let exporter = opentelemetry_sdk::metrics::InMemoryMetricExporter::default();
+        let reader = opentelemetry_sdk::metrics::PeriodicReader::builder(exporter.clone()).build();
+        let meters =
+            opentelemetry_sdk::metrics::SdkMeterProvider::builder().with_reader(reader).build();
+        opentelemetry::global::set_meter_provider(meters.clone());
+
+        let captured = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let subscriber = tracing_subscriber::registry()
+            .with(CaptureErrors { events: std::sync::Arc::clone(&captured) });
+        let _guard = tracing::subscriber::set_default(subscriber);
+
+        let read_metric = || {
+            meters.force_flush().unwrap();
+            let finished = exporter.get_finished_metrics().unwrap();
+            finished
+                .last()
+                .into_iter()
+                .flat_map(opentelemetry_sdk::metrics::data::ResourceMetrics::scope_metrics)
+                .flat_map(opentelemetry_sdk::metrics::data::ScopeMetrics::metrics)
+                .filter(|metric| metric.name() == crate::mint::SETTLED_WITHOUT_QUOTE_METRIC)
+                .flat_map(|metric| {
+                    let opentelemetry_sdk::metrics::data::AggregatedMetrics::U64(
+                        opentelemetry_sdk::metrics::data::MetricData::Sum(sum),
+                    ) = metric.data()
+                    else {
+                        panic!("settled_without_quote is a u64 counter sum");
+                    };
+                    sum.data_points()
+                        .map(opentelemetry_sdk::metrics::data::SumDataPoint::value)
+                        .collect::<Vec<_>>()
+                })
+                .collect::<Vec<u64>>()
+        };
+
+        let matched = crate::mint::paid(
+            &database,
+            vec![crate::mint::SettledInvoice {
+                payment_hash: known_hash,
+                amount_paid_satoshis: 21,
+                settle_index: database::types::PositiveBigint::try_from(1).unwrap(),
+            }],
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!((matched.credited, matched.unmatched, matched.cursor), (1, 0, Some(1)));
+        assert!(captured.lock().unwrap().is_empty());
+        assert_eq!(read_metric(), Vec::<u64>::new());
+
+        let outcome = crate::mint::paid(
+            &database,
+            vec![
+                crate::mint::SettledInvoice {
+                    payment_hash: unknown_one,
+                    amount_paid_satoshis: 77,
+                    settle_index: database::types::PositiveBigint::try_from(2).unwrap(),
+                },
+                crate::mint::SettledInvoice {
+                    payment_hash: unknown_two,
+                    amount_paid_satoshis: 55,
+                    settle_index: database::types::PositiveBigint::try_from(3).unwrap(),
+                },
+                crate::mint::SettledInvoice {
+                    payment_hash: zero_sat_unknown,
+                    amount_paid_satoshis: 0,
+                    settle_index: database::types::PositiveBigint::try_from(4).unwrap(),
+                },
+            ],
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!((outcome.credited, outcome.unmatched, outcome.cursor), (0, 2, Some(4)));
+
+        let replay = crate::mint::paid(
+            &database,
+            vec![crate::mint::SettledInvoice {
+                payment_hash: known_hash,
+                amount_paid_satoshis: 21,
+                settle_index: database::types::PositiveBigint::try_from(5).unwrap(),
+            }],
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!((replay.credited, replay.unmatched, replay.cursor), (0, 0, Some(5)));
+
+        let events = captured.lock().unwrap().clone();
+        assert_eq!(events.len(), 2, "{events:?}");
+        assert!(events[0].contains(&unknown_one.to_hex()), "{events:?}");
+        assert!(events[0].contains("amount_paid_satoshis=77"), "{events:?}");
+        assert!(events[0].contains("settle_index=2"), "{events:?}");
+        assert!(events[1].contains(&unknown_two.to_hex()), "{events:?}");
+        assert!(events[1].contains("amount_paid_satoshis=55"), "{events:?}");
+        assert!(events[1].contains("settle_index=3"), "{events:?}");
+
+        assert_eq!(read_metric(), [2]);
+        meters.shutdown().unwrap();
     }
 }

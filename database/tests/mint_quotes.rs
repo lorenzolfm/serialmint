@@ -45,6 +45,10 @@ async fn mint_quote_lifecycle_and_lightning_cursor_advance_monotonically() {
     assert_eq!(created.description(), Some("espresso"));
     assert_eq!(created.pubkey(), Some(pubkey));
     assert_eq!(created.updated_at(), fixed);
+    assert_eq!(
+        database::queries::mint_quotes::MintQuote::from(created.clone()).payment_hash(),
+        None
+    );
 
     let invoice =
         database::queries::mint_quotes::Bolt11Invoice::new("lnbc1000n1p0testq".to_owned()).unwrap();
@@ -80,6 +84,7 @@ async fn mint_quote_lifecycle_and_lightning_cursor_advance_monotonically() {
         vec![database::queries::mint_quotes::MintQuote::from(with_invoice.clone())]
     );
     assert_eq!(found_by_hash[0].pubkey(), Some(pubkey));
+    assert_eq!(found_by_hash[0].payment_hash(), Some(payment_hash));
 
     let with_invoice_for_paid = with_invoice.clone();
     let paid = database
@@ -139,6 +144,7 @@ async fn mint_quote_lifecycle_and_lightning_cursor_advance_monotonically() {
         .await
         .unwrap();
     assert_eq!(found_by_digest, Some(database::queries::mint_quotes::MintQuote::from(full)));
+    assert_eq!(found_by_digest.as_ref().unwrap().payment_hash(), Some(payment_hash));
 
     let initial_cursor = database
         .read(async |connection| database::queries::lightning_cursor::read(connection).await)
@@ -172,6 +178,48 @@ async fn mint_quote_lifecycle_and_lightning_cursor_advance_monotonically() {
         .await
         .unwrap();
     assert_eq!(advanced.settle_index().get(), 9);
+
+    let initial_sync = database
+        .read(async |connection| {
+            database::queries::lightning_cursor::read_synced_at(connection).await
+        })
+        .await
+        .unwrap();
+    assert!(initial_sync.is_none());
+
+    let first_sync = database
+        .write(async move |connection| {
+            database::queries::lightning_cursor::record_synced_at(connection, fixed).await
+        })
+        .await
+        .unwrap();
+    assert_eq!(first_sync, fixed);
+
+    let earlier = fixed - time::Duration::seconds(30);
+    let unchanged_sync = database
+        .write(async move |connection| {
+            database::queries::lightning_cursor::record_synced_at(connection, earlier).await
+        })
+        .await
+        .unwrap();
+    assert_eq!(unchanged_sync, fixed);
+
+    let later = fixed + time::Duration::seconds(45);
+    let advanced_sync = database
+        .write(async move |connection| {
+            database::queries::lightning_cursor::record_synced_at(connection, later).await
+        })
+        .await
+        .unwrap();
+    assert_eq!(advanced_sync, later);
+
+    let stored_sync = database
+        .read(async |connection| {
+            database::queries::lightning_cursor::read_synced_at(connection).await
+        })
+        .await
+        .unwrap();
+    assert_eq!(stored_sync, Some(later));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

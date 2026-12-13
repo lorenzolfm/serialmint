@@ -10,6 +10,8 @@ pub const OPEN_WAIT_MAX: std::time::Duration = std::time::Duration::from_secs(10
 
 pub const OPEN_WAIT_MIN: std::time::Duration = std::time::Duration::from_millis(1);
 
+const IDLE_SYNC_DELAY: std::time::Duration = crate::lightning::STREAM_IDLE_TIMEOUT;
+
 const _: () = assert!(!RETRY_AFTER_MIN.is_zero());
 const _: () = assert!(!RETRY_AFTER.is_zero());
 const _: () = assert!(RETRY_AFTER_MIN.as_nanos() <= RETRY_AFTER.as_nanos());
@@ -88,11 +90,45 @@ pub async fn run(
                 }
                 subscribing.subscribe(&stop).await;
             },
-            Session::Listening(stream) => {
-                let first = tokio::select! {
-                    biased;
-                    () = stop.closed() => return Ok(()),
-                    first = stream.next() => first,
+            Session::Listening { stream, sync_pending } => {
+                let first = if let Some(at) = *sync_pending {
+                    enum NextEvent {
+                        Stopped,
+                        Idle,
+                        Message(
+                            Result<features::mint::SettledInvoice, crate::lightning::StreamEnded>,
+                        ),
+                    }
+                    let event = tokio::select! {
+                        biased;
+                        () = stop.closed() => NextEvent::Stopped,
+                        first = stream.next() => NextEvent::Message(first),
+                        () = tokio::time::sleep(IDLE_SYNC_DELAY) => NextEvent::Idle,
+                    };
+                    match event {
+                        NextEvent::Stopped => return Ok(()),
+                        NextEvent::Idle => {
+                            match subscribing.record_sync(at, &stop).await {
+                                SyncRecorded::Recorded => {
+                                    if let Session::Listening { sync_pending, .. } =
+                                        &mut subscribing.session
+                                    {
+                                        *sync_pending = None;
+                                    }
+                                },
+                                SyncRecorded::Failed => subscribing.pause(),
+                                SyncRecorded::Stopped => return Ok(()),
+                            }
+                            continue;
+                        },
+                        NextEvent::Message(first) => first,
+                    }
+                } else {
+                    tokio::select! {
+                        biased;
+                        () = stop.closed() => return Ok(()),
+                        first = stream.next() => first,
+                    }
                 };
                 let invoice = match first {
                     Ok(invoice) => invoice,
@@ -108,9 +144,13 @@ pub async fn run(
                     continue;
                 }
                 match subscribing.credit(batch, &stop).await {
-                    Credit::Credited => {
+                    Credit::Credited { committed_at } => {
                         if let Some(ended) = ended {
                             subscribing.listen_again(&ended);
+                        } else if let Session::Listening { sync_pending, .. } =
+                            &mut subscribing.session
+                        {
+                            *sync_pending = Some(committed_at);
                         }
                     },
                     Credit::Failed => match ended {
@@ -170,13 +210,25 @@ struct Subscribing {
 }
 
 enum Session {
-    Listening(crate::lightning::SettledStream),
-    Paused { until: tokio::time::Instant },
+    Listening {
+        stream: crate::lightning::SettledStream,
+        sync_pending: Option<time::OffsetDateTime>,
+    },
+    Paused {
+        until: tokio::time::Instant,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Credit {
-    Credited,
+    Credited { committed_at: time::OffsetDateTime },
+    Failed,
+    Stopped,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SyncRecorded {
+    Recorded,
     Failed,
     Stopped,
 }
@@ -187,16 +239,16 @@ impl Subscribing {
         let span = tracing::info_span!("mint settlement");
         async {
             let pool = self.database.pool();
-            let cursor = tokio::select! {
+            let snapshot = tokio::select! {
                 biased;
                 () = stop.closed() => return,
-                cursor = database::within(
+                snapshot = database::within(
                     database::Budget::of(1),
                     features::mint::read_cursor(&pool),
-                ) => cursor,
+                ) => snapshot,
             };
-            let cursor = match cursor {
-                Ok(cursor) => cursor,
+            let snapshot = match snapshot {
+                Ok(snapshot) => snapshot,
                 Err(error) => {
                     tracing::warn!(
                         %error,
@@ -206,6 +258,7 @@ impl Subscribing {
                     return;
                 },
             };
+            let cursor = snapshot.settle_index;
             let opened = tokio::select! {
                 biased;
                 () = stop.closed() => return,
@@ -217,7 +270,8 @@ impl Subscribing {
             let error = match opened {
                 Ok(Ok(stream)) => {
                     assert_eq!(stream.last_settle_index(), cursor);
-                    self.session = Session::Listening(stream);
+                    self.session =
+                        Session::Listening { stream, sync_pending: Some(snapshot.read_at) };
                     return;
                 },
                 Ok(Err(error)) => error.to_string(),
@@ -234,6 +288,38 @@ impl Subscribing {
         .await;
     }
 
+    async fn record_sync(
+        &self,
+        synced_at: time::OffsetDateTime,
+        stop: &stop::Stop,
+    ) -> SyncRecorded {
+        let span = tracing::info_span!("mint settlement");
+        async {
+            let pool = self.database.pool();
+            let recorded = tokio::select! {
+                biased;
+                () = stop.closed() => return SyncRecorded::Stopped,
+                recorded = database::within(
+                    database::Budget::of(1),
+                    features::mint::record_settlement_sync(&pool, synced_at),
+                ) => recorded,
+            };
+            match recorded {
+                Ok(_) => SyncRecorded::Recorded,
+                Err(error) => {
+                    tracing::warn!(
+                        %error,
+                        "the settlement subscriber couldn't record its sync watermark, and tries \
+                         again"
+                    );
+                    SyncRecorded::Failed
+                },
+            }
+        }
+        .instrument(span)
+        .await
+    }
+
     async fn credit(&self, batch: SettledBatch, stop: &stop::Stop) -> Credit {
         let batch_len = batch.len();
         let max_settle_index = batch.max_settle_index();
@@ -247,13 +333,16 @@ impl Subscribing {
                 () = stop.closed() => return Credit::Stopped,
                 outcome = database::within(
                     database::Budget::of(1),
-                    features::mint::paid(&pool, batch.into_vec()),
+                    features::mint::paid(&pool, batch.into_vec(), None),
                 ) => outcome,
             };
             match outcome {
                 Ok(outcome) => {
                     let Some(new_cursor) = outcome.cursor else {
                         unreachable!("non-empty settled batch always advances the cursor");
+                    };
+                    let Some(committed_at) = outcome.committed_at else {
+                        unreachable!("non-empty settled batch always commits at a timestamp");
                     };
                     assert!(new_cursor >= max_settle_index, "lightning cursor moved backwards");
                     assert!(
@@ -276,7 +365,7 @@ impl Subscribing {
                             );
                         },
                     }
-                    Credit::Credited
+                    Credit::Credited { committed_at }
                 },
                 Err(error) => {
                     tracing::warn!(

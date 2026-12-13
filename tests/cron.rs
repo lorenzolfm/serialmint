@@ -1015,6 +1015,21 @@ async fn expire_quotes_deletes_the_unpaid_quotes_past_their_life_and_no_other() 
         quoted.push(quote_id);
     }
 
+    let settle_context = serialmint::cron::Context {
+        database: at(35),
+        lightning: std::sync::Arc::new(serialmint::lightning::FakeLightning::new()),
+        mint_keys: std::sync::Arc::new(
+            features::keysets::MintKeys::new(cashu::testing::seed()).unwrap(),
+        ),
+    };
+    let synced = database::within(
+        database::Budget::of(2),
+        serialmint::crons::settle_mint_invoices_once(&settle_context),
+    )
+    .await
+    .unwrap();
+    assert_eq!((synced.credited, synced.unmatched, synced.cursor), (0, 0, None));
+
     let scheduler = Scheduler::start(serialmint::crons::CRONS, at(35));
     until_finished(&client, "expire-quotes", 1).await;
     scheduler.stop().await;
