@@ -1,0 +1,612 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>serialmint — SERIALIZABLE Cashu ecash mint in Rust</title>
+  <meta
+    name="description"
+    content="Self-hosted Bolt11 Cashu ecash mint in Rust on SERIALIZABLE PostgreSQL."
+  >
+  <meta name="color-scheme" content="light dark">
+  <meta name="theme-color" content="#f8f6f1" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#0d1113" media="(prefers-color-scheme: dark)">
+  <link rel="canonical" href="https://serialmint.lorenzo.sh/">
+  <link rel="icon" type="image/svg+xml" href="favicon.svg">
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="serialmint">
+  <meta property="og:url" content="https://serialmint.lorenzo.sh/">
+  <meta property="og:title" content="serialmint — SERIALIZABLE Cashu ecash mint in Rust">
+  <meta
+    property="og:description"
+    content="Self-hosted Bolt11 Cashu ecash mint in Rust with SERIALIZABLE PostgreSQL and DLEQ."
+  >
+  <meta name="twitter:card" content="summary">
+  <meta name="twitter:title" content="serialmint — SERIALIZABLE Cashu ecash mint in Rust">
+  <meta
+    name="twitter:description"
+    content="Self-hosted Bolt11 Cashu ecash mint in Rust with SERIALIZABLE PostgreSQL and DLEQ."
+  >
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body id="top">
+  <a class="skip-link" href="#main">Skip to main content</a>
+
+  <header class="site-header">
+    <div class="container header-inner">
+      <a class="brand" href="#top" aria-label="serialmint home">
+        <img src="favicon.svg" alt="" width="28" height="28">
+        <span class="brand-name">serialmint</span>
+      </a>
+      <nav class="site-nav" aria-label="Primary">
+        <a href="#what-it-does">What it does</a>
+        <a href="#design">Why</a>
+        <a href="#status">Status</a>
+        <a href="#getting-started">Start</a>
+        <a href="https://github.com/lorenzolfm/serialmint">GitHub</a>
+        <button
+          id="theme-toggle"
+          class="theme-toggle"
+          type="button"
+          hidden
+          aria-label="Switch color theme"
+        >Theme</button>
+      </nav>
+    </div>
+  </header>
+
+  <main id="main" tabindex="-1">
+    <section class="hero" aria-labelledby="hero-title">
+      <div class="container hero-grid">
+        <div class="hero-copy">
+          <p class="eyebrow">Cashu ecash mint &middot; Rust &middot; PostgreSQL &middot; LND</p>
+          <h1 id="hero-title">A Cashu mint where every transaction is SERIALIZABLE.</h1>
+          <p class="lead">
+            <strong>serialmint</strong> is a self-hosted Bolt11 Cashu ecash mint in Rust.
+            Every blind signature carries an offline-verifiable DLEQ proof, private keys never
+            touch the database, and PostgreSQL enforces protocol invariants at the schema layer.
+          </p>
+          <div class="hero-actions">
+            <a class="button button-primary" href="#getting-started">Run locally with Nix</a>
+            <a class="button button-secondary" href="https://github.com/lorenzolfm/serialmint">
+              Browse source on GitHub
+            </a>
+          </div>
+          <dl class="hero-facts" aria-label="Key technical facts">
+            <div>
+              <dt>Isolation</dt>
+              <dd><code>SERIALIZABLE</code></dd>
+            </div>
+            <div>
+              <dt>Safety</dt>
+              <dd><code>forbid(unsafe_code)</code></dd>
+            </div>
+            <div>
+              <dt>Unit &amp; backend</dt>
+              <dd><code>sat</code> &middot; LND</dd>
+            </div>
+          </dl>
+        </div>
+
+        <aside class="ledger-card" aria-label="Architecture boundary overview">
+          <div class="ledger-header">
+            <span class="ledger-title">Request &amp; Ledger Boundary</span>
+            <span class="ledger-badge">main</span>
+          </div>
+          <ol class="layer-stack">
+            <li class="layer-item">
+              <div class="layer-label">
+                <span class="layer-step">01</span>
+                <strong>REST &amp; Cashu NUTs</strong>
+              </div>
+              <p>
+                <code>/v1/info</code>, <code>/v1/keys</code>, <code>/v1/swap</code>,
+                <code>/v1/checkstate</code>, <code>/v1/restore</code>,
+                <code>/v1/mint/quote/bolt11</code>, <code>/v1/mint/bolt11</code>.
+              </p>
+            </li>
+            <li class="layer-item">
+              <div class="layer-label">
+                <span class="layer-step">02</span>
+                <strong>Isolated Rust Crates</strong>
+              </div>
+              <p>
+                <code>cashu</code> (BDHKE + DLEQ), <code>features</code>, <code>handlers</code>,
+                and <code>database</code> are lint-blocked from network, filesystem, or LND I/O.
+              </p>
+            </li>
+            <li class="layer-item">
+              <div class="layer-label">
+                <span class="layer-step">03</span>
+                <strong>PostgreSQL SERIALIZABLE</strong>
+              </div>
+              <p>
+                <code>cashu_point</code>, <code>cashu_scalar</code>, and
+                <code>cashu_denomination</code> domains; PK barriers on
+                <code>proofs</code> and <code>blind_signatures</code>.
+              </p>
+            </li>
+            <li class="layer-item layer-item-async">
+              <div class="layer-label">
+                <span class="layer-step">04</span>
+                <strong>Outbox &amp; Cron &rarr; LND</strong>
+              </div>
+              <p>
+                Transactional outbox requests Bolt11 invoices via
+                <code>LISTEN</code>/<code>NOTIFY</code>; a 2 s cron advances a persistent LND
+                <code>settle_index</code> cursor.
+              </p>
+            </li>
+          </ol>
+        </aside>
+      </div>
+    </section>
+
+    <section class="section" id="what-it-does" aria-labelledby="what-title">
+      <div class="container">
+        <div class="section-head">
+          <p class="eyebrow">Capabilities</p>
+          <h2 id="what-title">What it does</h2>
+          <p class="section-lead">
+            serialmint implements the core Chaumian ecash mint protocol for satoshis over
+            Lightning, paired with an authenticated gRPC surface for mint administration.
+          </p>
+        </div>
+
+        <div class="card-grid">
+          <article class="card">
+            <p class="card-tag">NUT-00 &middot; NUT-12</p>
+            <h3>Blind signatures with offline DLEQ</h3>
+            <p>
+              A pure-Rust <code>cashu</code> crate over <code>k256</code>, <code>sha2</code>, and
+              <code>hmac</code> implements BDHKE and deterministic DLEQ proofs
+              (<code>Cashu_DLEQ_R_v1</code>) on every signature issued by mint or swap.
+            </p>
+          </article>
+
+          <article class="card">
+            <p class="card-tag">NUT-01 &middot; NUT-02 &middot; NUT-06</p>
+            <h3>Deterministic V2 keysets</h3>
+            <p>
+              Derives 32 power-of-two denominations (<code>1</code> to <code>2<sup>31</sup></code>
+              sat) from <code>MINT_SEED</code> at boot, exposes NUT-02 V2 keyset IDs and
+              <code>input_fee_ppk</code>, and advertises capabilities on <code>/v1/info</code>.
+            </p>
+          </article>
+
+          <article class="card">
+            <p class="card-tag">NUT-03 &middot; NUT-07 &middot; NUT-09</p>
+            <h3>Atomic swaps, state checks &amp; restore</h3>
+            <p>
+              Verifies proofs and signs outputs off the DB transaction, then commits sorted inserts
+              for up to 100 inputs and outputs at once. Supports proof state lookup and wallet
+              restore from persisted blind signatures.
+            </p>
+          </article>
+
+          <article class="card">
+            <p class="card-tag">NUT-04 &middot; NUT-23</p>
+            <h3>Bolt11 Lightning minting</h3>
+            <p>
+              Creates 1 to 1,000,000 sat quotes with optional descriptions, requests LND invoices
+              through a transactional outbox, tracks settlement via a 2-second cursor cron, and
+              mints blinded outputs once paid.
+            </p>
+          </article>
+
+          <article class="card">
+            <p class="card-tag">Admin gRPC</p>
+            <h3>Hardened operator controls</h3>
+            <p>
+              A separate <code>ADMIN_GRPC_SOCKET</code> provides Argon2id passwords, TOTP, WebAuthn
+              passkeys, step-up verification, per-RPC permissions, encrypted audit logs, and
+              step-up-gated <code>RotateKeyset</code>.
+            </p>
+          </article>
+
+          <article class="card">
+            <p class="card-tag">Operations</p>
+            <h3>Observability &amp; graceful drain</h3>
+            <p>
+              Exports OpenTelemetry traces, metrics, and logs over OTLP, serves
+              <code>/healthz</code> and <code>/readyz</code> probes with configurable drain
+              windows, and packages as a rootless binary-only Nix image.
+            </p>
+          </article>
+        </div>
+
+        <div class="table-wrap" role="region" aria-labelledby="endpoints-caption" tabindex="0">
+          <table class="data-table">
+            <caption id="endpoints-caption">Public HTTP endpoints on main</caption>
+            <thead>
+              <tr>
+                <th scope="col">Route</th>
+                <th scope="col">NUT</th>
+                <th scope="col">DB budget</th>
+                <th scope="col">Purpose</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><code>GET /v1/info</code></td>
+                <td>NUT-06</td>
+                <td>0 tx</td>
+                <td>Mint identity pubkey, version, array cap (100), supported NUTs</td>
+              </tr>
+              <tr>
+                <td><code>GET /v1/keys</code>, <code>/v1/keys/{id}</code></td>
+                <td>NUT-01</td>
+                <td>1 tx</td>
+                <td>Active or historical keyset public keys (32 denominations)</td>
+              </tr>
+              <tr>
+                <td><code>GET /v1/keysets</code></td>
+                <td>NUT-02</td>
+                <td>1 tx</td>
+                <td>Keyset metadata, active flag, and <code>input_fee_ppk</code></td>
+              </tr>
+              <tr>
+                <td><code>POST /v1/mint/quote/bolt11</code></td>
+                <td>NUT-04 / 23</td>
+                <td>2 tx</td>
+                <td>Create quote, enqueue LND invoice via outbox, await ready</td>
+              </tr>
+              <tr>
+                <td><code>GET /v1/mint/quote/bolt11/{quote}</code></td>
+                <td>NUT-04 / 23</td>
+                <td>1 tx</td>
+                <td>
+                  Check quote state (<code>UNPAID</code>, <code>PAID</code>,
+                  <code>ISSUED</code>)
+                </td>
+              </tr>
+              <tr>
+                <td><code>POST /v1/mint/bolt11</code></td>
+                <td>NUT-04 / 12</td>
+                <td>2 tx</td>
+                <td>Issue blind signatures with DLEQ proofs for a paid quote</td>
+              </tr>
+              <tr>
+                <td><code>POST /v1/swap</code></td>
+                <td>NUT-03 / 12</td>
+                <td>3 tx</td>
+                <td>Spend verified proofs and issue fresh blind signatures</td>
+              </tr>
+              <tr>
+                <td><code>POST /v1/checkstate</code></td>
+                <td>NUT-07</td>
+                <td>1 tx</td>
+                <td>Report <code>UNSPENT</code>, <code>PENDING</code>, or <code>SPENT</code></td>
+              </tr>
+              <tr>
+                <td><code>POST /v1/restore</code></td>
+                <td>NUT-09 / 12</td>
+                <td>1 tx</td>
+                <td>Return previously signed outputs and their DLEQ proofs</td>
+              </tr>
+              <tr>
+                <td><code>GET /healthz</code>, <code>GET /readyz</code></td>
+                <td>&mdash;</td>
+                <td>0 tx</td>
+                <td>Liveness (204) and readiness (200 until shutdown drain, then 503)</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <section class="section section-alt" id="design" aria-labelledby="design-title">
+      <div class="container">
+        <div class="section-head">
+          <p class="eyebrow">Architecture</p>
+          <h2 id="design-title">Why it is built this way</h2>
+          <p class="section-lead">
+            An ecash mint is a double-spend ledger with bearer liabilities. serialmint pushes
+            correctness down into types, lint boundaries, and PostgreSQL constraints instead of
+            hoping handlers stay disciplined.
+          </p>
+        </div>
+
+        <ol class="principle-list">
+          <li class="principle">
+            <span class="principle-num" aria-hidden="true">01</span>
+            <div>
+              <h3>Every transaction is <code>SERIALIZABLE NOT DEFERRABLE</code></h3>
+              <p>
+                Both read and write transactions open under PostgreSQL
+                <code>SERIALIZABLE</code> isolation with up to 10 attempts (9 jittered retries) on
+                serialization failure. Every session enforces hard bounds:
+                <code>statement_timeout = 5s</code>, <code>lock_timeout = 2s</code>,
+                <code>idle_in_transaction_session_timeout = 1s</code>, and
+                <code>transaction_timeout = 10s</code>. Routes declare explicit transaction
+                budgets enforced at runtime.
+              </p>
+            </div>
+          </li>
+
+          <li class="principle">
+            <span class="principle-num" aria-hidden="true">02</span>
+            <div>
+              <h3>PostgreSQL enforces cryptographic &amp; ledger invariants</h3>
+              <p>
+                Custom SQL domains validate compressed secp256k1 points
+                (<code>cashu_point</code>: 33 bytes, <code>0x02</code>/<code>0x03</code>,
+                <code>x &lt; p</code>), non-zero scalars (<code>cashu_scalar</code>:
+                <code>0 &lt; s &lt; n</code>), power-of-two denominations up to
+                <code>2<sup>31</sup></code>, V1/V2 keyset IDs, and Bolt11 strings. Primary keys
+                on <code>proofs(hashed_secret)</code> and
+                <code>blind_signatures(blinded_message)</code> plus
+                <code>UNIQUE (unit, active)</code> on <code>keysets</code> block double-spends
+                and split-brain keysets in the database itself.
+              </p>
+            </div>
+          </li>
+
+          <li class="principle">
+            <span class="principle-num" aria-hidden="true">03</span>
+            <div>
+              <h3>Request handlers cannot make network calls</h3>
+              <p>
+                <code>cashu</code>, <code>database</code>, <code>features</code>, and
+                <code>handlers</code> are separate workspace crates prevented from importing
+                network transports, LND clients, or filesystem APIs by <code>cargo-deny</code>,
+                crate-local <code>clippy.toml</code> bans, and <code>ast-grep</code> rules.
+                External LND RPCs live exclusively in the root crate's outbox and cron workers,
+                bridged by Postgres transactional outbox rows and
+                <code>LISTEN</code>/<code>NOTIFY</code>.
+              </p>
+            </div>
+          </li>
+
+          <li class="principle">
+            <span class="principle-num" aria-hidden="true">04</span>
+            <div>
+              <h3>No private keys in the database</h3>
+              <p>
+                <code>MINT_SEED</code> stays in process memory behind
+                <code>ZeroizeOnDrop</code> wrappers and derives every keyset's 32 denomination
+                keypairs at boot. Startup recomputes every stored keyset's V2 ID and refuses to
+                bind any socket if a single keyset mismatches the seed.
+              </p>
+            </div>
+          </li>
+
+          <li class="principle">
+            <span class="principle-num" aria-hidden="true">05</span>
+            <div>
+              <h3>Strict Rust, mutation testing &amp; rootless packaging</h3>
+              <p>
+                The workspace sets <code>unsafe_code = "forbid"</code> and enables
+                <code>overflow-checks = true</code> in release builds. CI runs
+                <code>clippy -D warnings</code> on isolated crates, <code>cargo-deny</code>,
+                schema and migration revert checks, <code>cargo-mutants</code> on pull-request
+                diffs, and produces a rootless (<code>uid 65532</code>) binary-only container
+                image with Nix.
+              </p>
+            </div>
+          </li>
+        </ol>
+      </div>
+    </section>
+
+    <section class="section" id="status" aria-labelledby="status-title">
+      <div class="container">
+        <div class="section-head">
+          <p class="eyebrow">Project status</p>
+          <h2 id="status-title">Honest about what works today</h2>
+          <p class="section-lead">
+            serialmint is under active development. Everything below reflects what is merged on
+            <code>main</code> right now, and what is still open in pull requests.
+          </p>
+        </div>
+
+        <div class="status-grid">
+          <article class="status-card status-shipped">
+            <div class="status-head">
+              <span class="status-pill status-pill-ok">On main today</span>
+              <h3>Mint, swap, check &amp; restore</h3>
+            </div>
+            <ul class="status-list">
+              <li>
+                <strong>NUT-00, 01, 02, 06</strong> &mdash; Pure Rust BDHKE, V2 keysets from
+                <code>MINT_SEED</code>, input fees (<code>input_fee_ppk</code>), mint info.
+              </li>
+              <li>
+                <strong>NUT-03, 07, 09, 12</strong> &mdash; Atomic swaps, proof state queries,
+                blind signature restore, and deterministic offline DLEQ proofs on every signature.
+              </li>
+              <li>
+                <strong>NUT-04 &amp; NUT-23 (mint)</strong> &mdash; Bolt11 mint quotes and
+                minting for <code>sat</code> (1 to 1,000,000 sat) backed by LND.
+              </li>
+              <li>
+                <strong>Admin &amp; ops</strong> &mdash; Step-up-protected
+                <code>RotateKeyset</code>, passkeys/TOTP, audit log, OTLP telemetry, Nix image.
+              </li>
+            </ul>
+          </article>
+
+          <article class="status-card status-missing">
+            <div class="status-head">
+              <span class="status-pill status-pill-wip">Not on main yet</span>
+              <h3>In flight &amp; limitations</h3>
+            </div>
+            <ul class="status-list">
+              <li>
+                <strong>Lightning melting (NUT-05, 08, 23 melt)</strong> &mdash; You can mint and
+                swap ecash on <code>main</code>, but cannot yet melt tokens back out over
+                Lightning (tracked in
+                <a href="https://github.com/lorenzolfm/serialmint/issues/10">#10</a>).
+              </li>
+              <li>
+                <strong>Follow-up NUTs &amp; solvency cron</strong> &mdash; P2PK
+                (NUT-10/11), WebSockets (NUT-17), idempotent replays (NUT-19), mint quote
+                signatures (NUT-20), and LND channel solvency checks are open in
+                <a href="https://github.com/lorenzolfm/serialmint/issues/12">#12</a>.
+              </li>
+              <li>
+                <strong>Single unit &amp; Lightning node</strong> &mdash; Supports <code>sat</code>
+                and LND only today.
+              </li>
+              <li>
+                <strong>Crate &amp; binary name</strong> &mdash; The package on <code>main</code>
+                is still named <code>cashu-mint</code> while the rename PR
+                (<a href="https://github.com/lorenzolfm/serialmint/pull/14">#14</a>) lands.
+              </li>
+            </ul>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section class="section section-alt" id="getting-started" aria-labelledby="start-title">
+      <div class="container">
+        <div class="section-head">
+          <p class="eyebrow">Getting started</p>
+          <h2 id="start-title">Run it locally with Nix</h2>
+          <p class="section-lead">
+            The flake pins the Rust toolchain, PostgreSQL, and <code>dev</code> recipes. All
+            commands below run directly from a clean checkout of <code>main</code>.
+          </p>
+        </div>
+
+        <div class="steps-grid">
+          <div class="step-card">
+            <div class="step-head">
+              <h3>1. Clone &amp; start local Postgres</h3>
+              <button
+                class="copy-btn"
+                type="button"
+                data-copy="cmd-start"
+                hidden
+                aria-label="Copy clone and start commands"
+              >Copy</button>
+            </div>
+            <pre><code id="cmd-start">git clone https://github.com/lorenzolfm/serialmint.git
+cd serialmint
+nix run .#dev -- up</code></pre>
+            <p class="step-note">
+              Initializes and starts a checkout-local PostgreSQL cluster under
+              <code>.postgres/</code>.
+            </p>
+          </div>
+
+          <div class="step-card">
+            <div class="step-head">
+              <h3>2. Boot the mint</h3>
+              <button
+                class="copy-btn"
+                type="button"
+                data-copy="cmd-run"
+                hidden
+                aria-label="Copy boot command"
+              >Copy</button>
+            </div>
+            <pre><code id="cmd-run">DATABASE_URL="$(nix run .#dev -- database-url)" \
+  nix run .#dev -- run</code></pre>
+            <p class="step-note">
+              Runs migrations, derives the initial keyset from <code>.env</code>, and binds REST
+              on <code>127.0.0.1:8080</code>, gRPC on <code>:50051</code>, and admin gRPC on
+              <code>:50052</code>.
+            </p>
+          </div>
+
+          <div class="step-card">
+            <div class="step-head">
+              <h3>3. Query the Cashu API</h3>
+              <button
+                class="copy-btn"
+                type="button"
+                data-copy="cmd-curl"
+                hidden
+                aria-label="Copy curl commands"
+              >Copy</button>
+            </div>
+            <pre><code id="cmd-curl">curl -s http://127.0.0.1:8080/v1/info | jq
+curl -s http://127.0.0.1:8080/v1/keys | jq</code></pre>
+            <p class="step-note">
+              For live Bolt11 minting, override <code>LND_ENDPOINT</code>,
+              <code>LND_TLS_CERT</code>, and <code>LND_MACAROON</code> in
+              <code>.env.override</code>. Never reuse the tracked <code>.env</code> keys in
+              production; the server refuses tracked keys when passed via process environment.
+            </p>
+          </div>
+
+          <div class="step-card">
+            <div class="step-head">
+              <h3>4. Test &amp; build the container image</h3>
+              <button
+                class="copy-btn"
+                type="button"
+                data-copy="cmd-test"
+                hidden
+                aria-label="Copy test and image build commands"
+              >Copy</button>
+            </div>
+            <pre><code id="cmd-test">nix run .#dev -- test
+nix build .#image</code></pre>
+            <p class="step-note">
+              Runs the workspace nextest suite and doctests on an isolated test Postgres, or
+              builds the rootless (<code>uid 65532</code>) OCI image tarball.
+            </p>
+          </div>
+        </div>
+        <span id="copy-status" class="sr-only" role="status" aria-live="polite"></span>
+      </div>
+    </section>
+
+    <section class="section" id="links" aria-labelledby="links-title">
+      <div class="container">
+        <div class="section-head">
+          <p class="eyebrow">Explore</p>
+          <h2 id="links-title">Code, issues &amp; specifications</h2>
+        </div>
+
+        <ul class="link-grid">
+          <li>
+            <a class="link-card" href="https://github.com/lorenzolfm/serialmint">
+              <strong>GitHub repository</strong>
+              <span>Source tree, flake, migrations, and CI workflows</span>
+            </a>
+          </li>
+          <li>
+            <a class="link-card" href="https://github.com/lorenzolfm/serialmint/issues">
+              <strong>Issues &amp; roadmap</strong>
+              <span>Tracking #1, melt #10, and follow-up NUTs #12</span>
+            </a>
+          </li>
+          <li>
+            <a class="link-card" href="https://github.com/lorenzolfm/serialmint/tree/main/cashu">
+              <strong>Pure Rust <code>cashu</code> crate</strong>
+              <span>BDHKE, DLEQ, V2 keyset IDs, and NUT test vectors</span>
+            </a>
+          </li>
+          <li>
+            <a class="link-card" href="https://cashubtc.github.io/nuts/">
+              <strong>Cashu NUT specifications</strong>
+              <span>Upstream protocol standards implemented by serialmint</span>
+            </a>
+          </li>
+        </ul>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <p>
+        <strong>serialmint</strong> &mdash; built by
+        <a href="https://lorenzo.sh">Lorenzo Maturano</a>.
+      </p>
+      <p class="footer-links">
+        <a href="https://github.com/lorenzolfm/serialmint">GitHub</a>
+        <a href="https://github.com/lorenzolfm/serialmint/issues">Issues</a>
+        <a href="#top">Back to top</a>
+      </p>
+    </div>
+  </footer>
+
+  <script src="app.js" defer></script>
+</body>
+</html>

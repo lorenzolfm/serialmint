@@ -1,0 +1,8 @@
+id: no-dockerfile-comments
+snapshots:
+  "# a\nFROM scratch":
+    labels:
+    - source: "# a"
+      style: primary
+      start: 0
+      end: 3

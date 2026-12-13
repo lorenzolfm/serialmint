@@ -1,0 +1,6 @@
+id: no-css-comments
+valid:
+  - 'a::after { content: "/* a */"; }'
+invalid:
+  - "/* a */\nbody { margin: 0; }"
+  - "body { /* a */ margin: 0; }"

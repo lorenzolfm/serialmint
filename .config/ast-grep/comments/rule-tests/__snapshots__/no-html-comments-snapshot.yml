@@ -1,0 +1,14 @@
+id: no-html-comments
+snapshots:
+  "<!-- a --><p>hello</p>":
+    labels:
+    - source: <!-- a -->
+      style: primary
+      start: 0
+      end: 10
+  "<p><!-- a --></p>":
+    labels:
+    - source: <!-- a -->
+      style: primary
+      start: 3
+      end: 13

@@ -1,0 +1,8 @@
+id: no-js-comments
+valid:
+  - 'const s = "// a";'
+  - 'const t = "/* a */";'
+invalid:
+  - "// a\nconst x = 1;"
+  - "/* a */\nconst x = 1;"
+  - "const x = 1; // a"

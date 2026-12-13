@@ -1,0 +1,20 @@
+id: no-js-comments
+snapshots:
+  "// a\nconst x = 1;":
+    labels:
+    - source: // a
+      style: primary
+      start: 0
+      end: 4
+  "/* a */\nconst x = 1;":
+    labels:
+    - source: /* a */
+      style: primary
+      start: 0
+      end: 7
+  "const x = 1; // a":
+    labels:
+    - source: // a
+      style: primary
+      start: 13
+      end: 17

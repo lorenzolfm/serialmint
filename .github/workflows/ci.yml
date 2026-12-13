@@ -3,8 +3,14 @@ name: ci
 on:
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
+    paths-ignore:
+      - "site/**"
+      - ".github/workflows/site.yml"
   push:
     branches: [main]
+    paths-ignore:
+      - "site/**"
+      - ".github/workflows/site.yml"
 
 permissions:
   contents: read
