@@ -6,9 +6,7 @@ if ! command -v dev >/dev/null 2>&1; then
   exit 1
 fi
 
-if against="$(git merge-base HEAD origin/main 2>/dev/null)"; then
-  :
-else
+if ! against="$(git merge-base HEAD origin/main 2>/dev/null)"; then
   against="HEAD"
 fi
 
@@ -26,13 +24,15 @@ while IFS= read -r -d "" file; do
       check_migrations=1
       ;;
   esac
-done < <(git diff --cached --name-only -z)
+done < <(git diff --cached --no-renames --name-only -z)
+wait "$!"
 
 if [ "$check_deny" -eq 1 ]; then
   dev deny
 fi
 
 if [ "$check_migrations" -eq 1 ]; then
+  export LC_ALL=C
   changed="$(git diff --cached --no-renames --name-only --diff-filter=a "$against" -- migrations/ \
     ':(exclude)migrations/2026-11-08-130256-0000_samples/' \
     ':(exclude)migrations/2026-11-11-120000-0000_cron_runs/' \
@@ -53,4 +53,5 @@ if [ "$check_migrations" -eq 1 ]; then
     git diff --cached --name-only --diff-filter=A "$against" -- migrations/ |
       cut -d / -f 1,2 | sort -u
   )
+  wait "$!"
 fi
