@@ -98,18 +98,15 @@ pub struct Change {
 #[derive(Debug, diesel::deserialize::FromSqlRow)]
 struct StoredKey(String);
 
-impl diesel::deserialize::FromSql<crate::schema::sql_types::CronKey, diesel::pg::Pg> for StoredKey {
-    fn from_sql(bytes: diesel::pg::PgValue<'_>) -> diesel::deserialize::Result<Self> {
-        let key: String =
-            diesel::deserialize::FromSql::<diesel::sql_types::Text, diesel::pg::Pg>::from_sql(
-                bytes,
-            )?;
+crate::types::sql::delegate_from_sql!(
+    StoredKey as crate::schema::sql_types::CronKey => Text(String),
+    |key| {
         if !crate::queries::cron_runs::Key::is_valid(&key) {
             return Err(format!("{key}: a cron's key is lowercase words joined by '-'").into());
         }
         Ok(Self(key))
-    }
-}
+    },
+);
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
 #[diesel(table_name = crate::schema::crons, check_for_backend(diesel::pg::Pg))]

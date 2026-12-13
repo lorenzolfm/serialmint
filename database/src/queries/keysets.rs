@@ -2,7 +2,6 @@ use crate::Run as _;
 use diesel::expression::SelectableHelper as _;
 use diesel::expression_methods::ExpressionMethods as _;
 use diesel::query_dsl::QueryDsl as _;
-use std::io::Write as _;
 
 pub const DERIVATION_INDEX_MAX: u32 = 999;
 
@@ -88,34 +87,20 @@ impl std::fmt::Display for KeysetIdV2 {
     }
 }
 
-impl diesel::serialize::ToSql<crate::schema::sql_types::CashuKeysetId, diesel::pg::Pg>
-    for KeysetIdV2
-{
-    fn to_sql<'bytes>(
-        &'bytes self,
-        out: &mut diesel::serialize::Output<'bytes, '_, diesel::pg::Pg>,
-    ) -> diesel::serialize::Result {
-        diesel::serialize::ToSql::<diesel::sql_types::Binary, diesel::pg::Pg>::to_sql(
-            self.0.as_bytes(),
-            &mut out.reborrow(),
-        )
-    }
-}
+crate::types::sql::delegate_to_sql!(
+    KeysetIdV2 as crate::schema::sql_types::CashuKeysetId => Binary,
+    |value| value.0.as_bytes(),
+);
 
-impl diesel::deserialize::FromSql<crate::schema::sql_types::CashuKeysetId, diesel::pg::Pg>
-    for KeysetIdV2
-{
-    fn from_sql(bytes: diesel::pg::PgValue<'_>) -> diesel::deserialize::Result<Self> {
-        let raw: Vec<u8> =
-            diesel::deserialize::FromSql::<diesel::sql_types::Binary, diesel::pg::Pg>::from_sql(
-                bytes,
-            )?;
+crate::types::sql::delegate_from_sql!(
+    KeysetIdV2 as crate::schema::sql_types::CashuKeysetId => Binary(Vec<u8>),
+    |raw| {
         let keyset_id = cashu::KeysetId::from_bytes(&raw)
             .map_err(|error| format!("a cashu_keyset_id that is invalid: {error}"))?;
         Self::try_from(keyset_id)
             .map_err(|error| format!("a stored keyset id that is invalid: {error}").into())
-    }
-}
+    },
+);
 
 #[derive(
     Debug,
@@ -173,25 +158,13 @@ impl std::str::FromStr for MintUnit {
     }
 }
 
-impl diesel::serialize::ToSql<crate::schema::sql_types::MintUnit, diesel::pg::Pg> for MintUnit {
-    fn to_sql<'bytes>(
-        &'bytes self,
-        out: &mut diesel::serialize::Output<'bytes, '_, diesel::pg::Pg>,
-    ) -> diesel::serialize::Result {
-        out.write_all(self.as_str().as_bytes())?;
-        Ok(diesel::serialize::IsNull::No)
-    }
-}
+crate::types::sql::enum_to_sql!(MintUnit as crate::schema::sql_types::MintUnit, |unit| unit
+    .as_str(),);
 
-impl diesel::deserialize::FromSql<crate::schema::sql_types::MintUnit, diesel::pg::Pg> for MintUnit {
-    fn from_sql(bytes: diesel::pg::PgValue<'_>) -> diesel::deserialize::Result<Self> {
-        let text: String =
-            diesel::deserialize::FromSql::<diesel::sql_types::Text, diesel::pg::Pg>::from_sql(
-                bytes,
-            )?;
-        text.parse().map_err(|error| format!("a mint_unit that is invalid: {error}").into())
-    }
-}
+crate::types::sql::delegate_from_sql!(
+    MintUnit as crate::schema::sql_types::MintUnit => Text(String),
+    |text| text.parse().map_err(|error| format!("a mint_unit that is invalid: {error}").into()),
+);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DerivationIndexOutOfRange {
@@ -249,36 +222,21 @@ impl std::fmt::Display for DerivationIndex {
     }
 }
 
-impl diesel::serialize::ToSql<crate::schema::sql_types::KeysetDerivationIndex, diesel::pg::Pg>
-    for DerivationIndex
-{
-    fn to_sql<'bytes>(
-        &'bytes self,
-        out: &mut diesel::serialize::Output<'bytes, '_, diesel::pg::Pg>,
-    ) -> diesel::serialize::Result {
-        let value = i32::try_from(self.0)
-            .unwrap_or_else(|_| unreachable!("DERIVATION_INDEX_MAX fits in i32"));
-        diesel::serialize::ToSql::<diesel::sql_types::Integer, diesel::pg::Pg>::to_sql(
-            &value,
-            &mut out.reborrow(),
-        )
-    }
-}
+crate::types::sql::delegate_to_sql!(
+    DerivationIndex as crate::schema::sql_types::KeysetDerivationIndex => Integer,
+    |value| &i32::try_from(value.0)
+        .unwrap_or_else(|_| unreachable!("DERIVATION_INDEX_MAX fits in i32")),
+);
 
-impl diesel::deserialize::FromSql<crate::schema::sql_types::KeysetDerivationIndex, diesel::pg::Pg>
-    for DerivationIndex
-{
-    fn from_sql(bytes: diesel::pg::PgValue<'_>) -> diesel::deserialize::Result<Self> {
-        let raw: i32 =
-            diesel::deserialize::FromSql::<diesel::sql_types::Integer, diesel::pg::Pg>::from_sql(
-                bytes,
-            )?;
+crate::types::sql::delegate_from_sql!(
+    DerivationIndex as crate::schema::sql_types::KeysetDerivationIndex => Integer(i32),
+    |raw| {
         let value = u32::try_from(raw)
             .map_err(|_| format!("a keyset_derivation_index that is negative: {raw}"))?;
         Self::new(value)
             .map_err(|error| format!("a keyset_derivation_index that is invalid: {error}").into())
-    }
-}
+    },
+);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct RotatedDerivationIndex(u32);

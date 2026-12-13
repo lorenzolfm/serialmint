@@ -5,7 +5,6 @@ use diesel::expression_methods::BoolExpressionMethods as _;
 use diesel::expression_methods::ExpressionMethods as _;
 use diesel::expression_methods::NullableExpressionMethods as _;
 use diesel::query_dsl::QueryDsl as _;
-use std::io::Write as _;
 
 pub const ADDRESS_SIZE_MAX: usize = 64;
 
@@ -112,29 +111,15 @@ impl StoredKind {
     }
 }
 
-impl diesel::serialize::ToSql<crate::schema::sql_types::OutboxKind, diesel::pg::Pg> for StoredKind {
-    fn to_sql<'bytes>(
-        &'bytes self,
-        out: &mut diesel::serialize::Output<'bytes, '_, diesel::pg::Pg>,
-    ) -> diesel::serialize::Result {
-        out.write_all(self.label().as_bytes())?;
-        Ok(diesel::serialize::IsNull::No)
-    }
-}
+crate::types::sql::enum_to_sql!(StoredKind as crate::schema::sql_types::OutboxKind, |kind| kind
+    .label(),);
 
-impl diesel::deserialize::FromSql<crate::schema::sql_types::OutboxKind, diesel::pg::Pg>
-    for StoredKind
-{
-    fn from_sql(bytes: diesel::pg::PgValue<'_>) -> diesel::deserialize::Result<Self> {
-        [Self::Expiring, Self::Lasting]
-            .into_iter()
-            .find(|kind| kind.label().as_bytes() == bytes.as_bytes())
-            .ok_or_else(|| {
-                let text = String::from_utf8_lossy(bytes.as_bytes());
-                format!("an outbox_kind of {text:?}").into()
-            })
-    }
-}
+crate::types::sql::enum_from_sql!(
+    StoredKind as crate::schema::sql_types::OutboxKind,
+    [Self::Expiring, Self::Lasting],
+    |kind| kind.label(),
+    "an outbox_kind of",
+);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Expiry {
@@ -361,29 +346,17 @@ impl Address {
     }
 }
 
-impl diesel::serialize::ToSql<crate::schema::sql_types::OutboxAddress, diesel::pg::Pg> for Address {
-    fn to_sql<'bytes>(
-        &'bytes self,
-        out: &mut diesel::serialize::Output<'bytes, '_, diesel::pg::Pg>,
-    ) -> diesel::serialize::Result {
-        diesel::serialize::ToSql::<diesel::sql_types::Text, diesel::pg::Pg>::to_sql(
-            self.0,
-            &mut out.reborrow(),
-        )
-    }
-}
+crate::types::sql::delegate_to_sql!(
+    Address as crate::schema::sql_types::OutboxAddress => Text,
+    |value| value.0,
+);
 
 #[derive(Debug, diesel::deserialize::FromSqlRow)]
 struct AddressText(String);
 
-impl diesel::deserialize::FromSql<crate::schema::sql_types::OutboxAddress, diesel::pg::Pg>
-    for AddressText
-{
-    fn from_sql(bytes: diesel::pg::PgValue<'_>) -> diesel::deserialize::Result<Self> {
-        diesel::deserialize::FromSql::<diesel::sql_types::Text, diesel::pg::Pg>::from_sql(bytes)
-            .map(Self)
-    }
-}
+crate::types::sql::delegate_from_sql!(
+    AddressText as crate::schema::sql_types::OutboxAddress => Text,
+);
 
 #[derive(
     Debug, Clone, PartialEq, diesel::expression::AsExpression, diesel::deserialize::FromSqlRow,
@@ -444,24 +417,12 @@ impl std::ops::Deref for Payload {
     }
 }
 
-impl diesel::serialize::ToSql<diesel::sql_types::Jsonb, diesel::pg::Pg> for Payload {
-    fn to_sql<'bytes>(
-        &'bytes self,
-        out: &mut diesel::serialize::Output<'bytes, '_, diesel::pg::Pg>,
-    ) -> diesel::serialize::Result {
-        diesel::serialize::ToSql::<diesel::sql_types::Jsonb, diesel::pg::Pg>::to_sql(
-            &self.0,
-            &mut out.reborrow(),
-        )
-    }
-}
+crate::types::sql::delegate_to_sql!(
+    Payload as diesel::sql_types::Jsonb => Jsonb,
+    |value| &value.0,
+);
 
-impl diesel::deserialize::FromSql<diesel::sql_types::Jsonb, diesel::pg::Pg> for Payload {
-    fn from_sql(bytes: diesel::pg::PgValue<'_>) -> diesel::deserialize::Result<Self> {
-        diesel::deserialize::FromSql::<diesel::sql_types::Jsonb, diesel::pg::Pg>::from_sql(bytes)
-            .map(Self)
-    }
-}
+crate::types::sql::delegate_from_sql!(Payload as diesel::sql_types::Jsonb => Jsonb);
 
 #[derive(
     Debug,
@@ -504,29 +465,19 @@ impl std::ops::Deref for MessageId {
     }
 }
 
-impl diesel::deserialize::FromSql<diesel::sql_types::BigInt, diesel::pg::Pg> for MessageId {
-    fn from_sql(bytes: diesel::pg::PgValue<'_>) -> diesel::deserialize::Result<Self> {
-        let id: i64 =
-            diesel::deserialize::FromSql::<diesel::sql_types::BigInt, diesel::pg::Pg>::from_sql(
-                bytes,
-            )?;
+crate::types::sql::delegate_from_sql!(
+    MessageId as diesel::sql_types::BigInt => BigInt(i64),
+    |id| {
         crate::types::PositiveBigint::try_from(id)
             .map(Self)
             .map_err(|error| format!("an outbox id that {error}").into())
-    }
-}
+    },
+);
 
-impl diesel::serialize::ToSql<diesel::sql_types::BigInt, diesel::pg::Pg> for MessageId {
-    fn to_sql<'bytes>(
-        &'bytes self,
-        out: &mut diesel::serialize::Output<'bytes, '_, diesel::pg::Pg>,
-    ) -> diesel::serialize::Result {
-        diesel::serialize::ToSql::<diesel::sql_types::BigInt, diesel::pg::Pg>::to_sql(
-            &*self.0,
-            &mut out.reborrow(),
-        )
-    }
-}
+crate::types::sql::delegate_to_sql!(
+    MessageId as diesel::sql_types::BigInt => BigInt,
+    |value| &*value.0,
+);
 
 #[derive(
     Debug, Clone, PartialEq, Eq, diesel::expression::AsExpression, diesel::deserialize::FromSqlRow,
@@ -549,28 +500,14 @@ impl std::ops::Deref for OutboxError {
     }
 }
 
-impl diesel::serialize::ToSql<crate::schema::sql_types::OutboxError, diesel::pg::Pg>
-    for OutboxError
-{
-    fn to_sql<'bytes>(
-        &'bytes self,
-        out: &mut diesel::serialize::Output<'bytes, '_, diesel::pg::Pg>,
-    ) -> diesel::serialize::Result {
-        diesel::serialize::ToSql::<diesel::sql_types::Text, diesel::pg::Pg>::to_sql(
-            self.0.as_str(),
-            &mut out.reborrow(),
-        )
-    }
-}
+crate::types::sql::delegate_to_sql!(
+    OutboxError as crate::schema::sql_types::OutboxError => Text,
+    |value| value.0.as_str(),
+);
 
-impl diesel::deserialize::FromSql<crate::schema::sql_types::OutboxError, diesel::pg::Pg>
-    for OutboxError
-{
-    fn from_sql(bytes: diesel::pg::PgValue<'_>) -> diesel::deserialize::Result<Self> {
-        diesel::deserialize::FromSql::<diesel::sql_types::Text, diesel::pg::Pg>::from_sql(bytes)
-            .map(Self)
-    }
-}
+crate::types::sql::delegate_from_sql!(
+    OutboxError as crate::schema::sql_types::OutboxError => Text,
+);
 
 diesel::infix_operator!(
     PlusSmallint,
@@ -597,21 +534,13 @@ pub enum Concurrency {
     Serial,
 }
 
-impl diesel::serialize::ToSql<crate::schema::sql_types::OutboxConcurrency, diesel::pg::Pg>
-    for Concurrency
-{
-    fn to_sql<'bytes>(
-        &'bytes self,
-        out: &mut diesel::serialize::Output<'bytes, '_, diesel::pg::Pg>,
-    ) -> diesel::serialize::Result {
-        let label = match self {
-            Self::Concurrent => "concurrent",
-            Self::Serial => "serial",
-        };
-        out.write_all(label.as_bytes())?;
-        Ok(diesel::serialize::IsNull::No)
-    }
-}
+crate::types::sql::enum_to_sql!(
+    Concurrency as crate::schema::sql_types::OutboxConcurrency,
+    {
+        Self::Concurrent => "concurrent",
+        Self::Serial => "serial",
+    },
+);
 
 pub async fn send(
     connection: &mut crate::WriteConnection<'_>,

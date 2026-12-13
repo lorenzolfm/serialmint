@@ -3,7 +3,6 @@ use diesel::expression::SelectableHelper as _;
 use diesel::expression_methods::ExpressionMethods as _;
 use diesel::query_dsl::QueryDsl as _;
 use sha2::Digest as _;
-use std::io::Write as _;
 
 pub const IDLE_MAX: std::time::Duration = std::time::Duration::from_mins(30);
 
@@ -36,17 +35,10 @@ impl TokenDigest {
     }
 }
 
-impl diesel::serialize::ToSql<crate::schema::sql_types::Sha256, diesel::pg::Pg> for TokenDigest {
-    fn to_sql<'bytes>(
-        &'bytes self,
-        out: &mut diesel::serialize::Output<'bytes, '_, diesel::pg::Pg>,
-    ) -> diesel::serialize::Result {
-        diesel::serialize::ToSql::<diesel::sql_types::Binary, diesel::pg::Pg>::to_sql(
-            self.0.as_slice(),
-            &mut out.reborrow(),
-        )
-    }
-}
+crate::types::sql::delegate_to_sql!(
+    TokenDigest as crate::schema::sql_types::Sha256 => Binary,
+    |value| value.0.as_slice(),
+);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Timeout {
@@ -145,23 +137,17 @@ pub enum End {
     PasskeysRemoved,
 }
 
-impl diesel::serialize::ToSql<crate::schema::sql_types::AdminSessionEnd, diesel::pg::Pg> for End {
-    fn to_sql<'bytes>(
-        &'bytes self,
-        out: &mut diesel::serialize::Output<'bytes, '_, diesel::pg::Pg>,
-    ) -> diesel::serialize::Result {
-        let label = match self {
-            Self::SignedOut => "signed_out",
-            Self::Replaced => "replaced",
-            Self::Idle => "idle",
-            Self::Expired => "expired",
-            Self::Deactivated => "deactivated",
-            Self::PasskeysRemoved => "passkeys_removed",
-        };
-        out.write_all(label.as_bytes())?;
-        Ok(diesel::serialize::IsNull::No)
-    }
-}
+crate::types::sql::enum_to_sql!(
+    End as crate::schema::sql_types::AdminSessionEnd,
+    {
+        Self::SignedOut => "signed_out",
+        Self::Replaced => "replaced",
+        Self::Idle => "idle",
+        Self::Expired => "expired",
+        Self::Deactivated => "deactivated",
+        Self::PasskeysRemoved => "passkeys_removed",
+    },
+);
 
 pub async fn create(
     connection: &mut crate::WriteConnection<'_>,

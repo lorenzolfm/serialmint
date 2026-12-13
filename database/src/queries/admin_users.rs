@@ -66,17 +66,10 @@ impl TryFrom<String> for Host {
     }
 }
 
-impl diesel::serialize::ToSql<crate::schema::sql_types::Hostname, diesel::pg::Pg> for Host {
-    fn to_sql<'bytes>(
-        &'bytes self,
-        out: &mut diesel::serialize::Output<'bytes, '_, diesel::pg::Pg>,
-    ) -> diesel::serialize::Result {
-        diesel::serialize::ToSql::<diesel::sql_types::Text, diesel::pg::Pg>::to_sql(
-            self.0.as_str(),
-            &mut out.reborrow(),
-        )
-    }
-}
+crate::types::sql::delegate_to_sql!(
+    Host as crate::schema::sql_types::Hostname => Text,
+    |value| value.0.as_str(),
+);
 
 #[derive(
     Debug, Clone, PartialEq, diesel::deserialize::Queryable, diesel::expression::Selectable,

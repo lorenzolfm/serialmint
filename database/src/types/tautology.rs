@@ -30,29 +30,15 @@ impl TryFrom<bool> for Tautology {
     }
 }
 
-impl diesel::serialize::ToSql<crate::schema::sql_types::Tautology, diesel::pg::Pg> for Tautology {
-    fn to_sql<'bytes>(
-        &'bytes self,
-        out: &mut diesel::serialize::Output<'bytes, '_, diesel::pg::Pg>,
-    ) -> diesel::serialize::Result {
-        diesel::serialize::ToSql::<diesel::sql_types::Bool, diesel::pg::Pg>::to_sql(
-            &true,
-            &mut out.reborrow(),
-        )
-    }
-}
+crate::types::sql::delegate_to_sql!(
+    Tautology as crate::schema::sql_types::Tautology => Bool,
+    |value| &**value,
+);
 
-impl diesel::deserialize::FromSql<crate::schema::sql_types::Tautology, diesel::pg::Pg>
-    for Tautology
-{
-    fn from_sql(bytes: diesel::pg::PgValue<'_>) -> diesel::deserialize::Result<Self> {
-        let value: bool =
-            diesel::deserialize::FromSql::<diesel::sql_types::Bool, diesel::pg::Pg>::from_sql(
-                bytes,
-            )?;
-        Self::try_from(value).map_err(|error| format!("a tautology that {error}").into())
-    }
-}
+crate::types::sql::delegate_from_sql!(
+    Tautology as crate::schema::sql_types::Tautology => Bool(bool),
+    try_from "a tautology that",
+);
 
 #[cfg(test)]
 mod tests {

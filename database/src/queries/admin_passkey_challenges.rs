@@ -1,7 +1,6 @@
 use crate::Run as _;
 use diesel::expression_methods::ExpressionMethods as _;
 use diesel::query_dsl::QueryDsl as _;
-use std::io::Write as _;
 
 pub const LIFE: std::time::Duration = std::time::Duration::from_mins(5);
 
@@ -14,21 +13,13 @@ pub enum Ceremony {
 
 const CEREMONIES: [Ceremony; 2] = [Ceremony::AddPasskey, Ceremony::StepUp];
 
-impl diesel::serialize::ToSql<crate::schema::sql_types::AdminPasskeyCeremony, diesel::pg::Pg>
-    for Ceremony
-{
-    fn to_sql<'bytes>(
-        &'bytes self,
-        out: &mut diesel::serialize::Output<'bytes, '_, diesel::pg::Pg>,
-    ) -> diesel::serialize::Result {
-        let label = match self {
-            Self::AddPasskey => "add_passkey",
-            Self::StepUp => "step_up",
-        };
-        out.write_all(label.as_bytes())?;
-        Ok(diesel::serialize::IsNull::No)
-    }
-}
+crate::types::sql::enum_to_sql!(
+    Ceremony as crate::schema::sql_types::AdminPasskeyCeremony,
+    {
+        Self::AddPasskey => "add_passkey",
+        Self::StepUp => "step_up",
+    },
+);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, diesel::expression::AsExpression)]
 #[diesel(sql_type = crate::schema::sql_types::WebauthnChallenge)]
@@ -40,19 +31,10 @@ impl Stored {
     }
 }
 
-impl diesel::serialize::ToSql<crate::schema::sql_types::WebauthnChallenge, diesel::pg::Pg>
-    for Stored
-{
-    fn to_sql<'bytes>(
-        &'bytes self,
-        out: &mut diesel::serialize::Output<'bytes, '_, diesel::pg::Pg>,
-    ) -> diesel::serialize::Result {
-        diesel::serialize::ToSql::<diesel::sql_types::Binary, diesel::pg::Pg>::to_sql(
-            self.0.as_slice(),
-            &mut out.reborrow(),
-        )
-    }
-}
+crate::types::sql::delegate_to_sql!(
+    Stored as crate::schema::sql_types::WebauthnChallenge => Binary,
+    |value| value.0.as_slice(),
+);
 
 pub async fn begin(
     connection: &mut crate::WriteConnection<'_>,

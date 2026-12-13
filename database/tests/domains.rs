@@ -556,11 +556,19 @@ fn a_method_is_one_of_the_admin_service_exactly_when_the_domain_takes_its_path()
         proptest::strategy::Just(max + 1),
         0..max + 4
     ];
-    let names = length.prop_flat_map(move |length| {
+    let any_names = length.prop_flat_map(move |length| {
         proptest::collection::vec(character.clone(), length).prop_map(String::from_iter)
     });
+    let alphanumeric = proptest::prop_oneof![
+        proptest::char::range('A', 'Z'),
+        proptest::char::range('a', 'z'),
+        proptest::char::range('0', '9'),
+    ];
+    let method_names =
+        (proptest::char::range('A', 'Z'), proptest::collection::vec(alphanumeric, 0..max))
+            .prop_map(|(first, rest)| std::iter::once(first).chain(rest).collect::<String>());
     agrees(
-        &names,
+        &proptest::prop_oneof![any_names, method_names],
         "SELECT $1::text::admin_method",
         |name| format!("/{}/{name}", database::queries::admin_logs::SERVICE),
         |name| {

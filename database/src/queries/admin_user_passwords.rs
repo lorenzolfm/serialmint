@@ -2,7 +2,6 @@ use crate::Run as _;
 use diesel::expression::SelectableHelper as _;
 use diesel::expression_methods::ExpressionMethods as _;
 use diesel::query_dsl::QueryDsl as _;
-use std::io::Write as _;
 
 #[derive(Debug, diesel::expression::AsExpression)]
 #[diesel(sql_type = crate::schema::sql_types::Argon2idHash)]
@@ -14,19 +13,10 @@ impl<'hash> From<&'hash password::Hash> for PasswordHash<'hash> {
     }
 }
 
-impl diesel::serialize::ToSql<crate::schema::sql_types::Argon2idHash, diesel::pg::Pg>
-    for PasswordHash<'_>
-{
-    fn to_sql<'bytes>(
-        &'bytes self,
-        out: &mut diesel::serialize::Output<'bytes, '_, diesel::pg::Pg>,
-    ) -> diesel::serialize::Result {
-        diesel::serialize::ToSql::<diesel::sql_types::Text, diesel::pg::Pg>::to_sql(
-            self.0,
-            &mut out.reborrow(),
-        )
-    }
-}
+crate::types::sql::delegate_to_sql!(
+    PasswordHash<'_> as crate::schema::sql_types::Argon2idHash => Text,
+    |value| value.0,
+);
 
 #[derive(Clone, PartialEq, Eq, diesel::deserialize::FromSqlRow)]
 pub struct StoredHash(String);
@@ -44,14 +34,9 @@ impl StoredHash {
     }
 }
 
-impl diesel::deserialize::FromSql<crate::schema::sql_types::Argon2idHash, diesel::pg::Pg>
-    for StoredHash
-{
-    fn from_sql(bytes: diesel::pg::PgValue<'_>) -> diesel::deserialize::Result<Self> {
-        diesel::deserialize::FromSql::<diesel::sql_types::Text, diesel::pg::Pg>::from_sql(bytes)
-            .map(Self)
-    }
-}
+crate::types::sql::delegate_from_sql!(
+    StoredHash as crate::schema::sql_types::Argon2idHash => Text,
+);
 
 #[derive(
     Debug,
@@ -77,31 +62,17 @@ impl Source {
     }
 }
 
-impl diesel::serialize::ToSql<crate::schema::sql_types::AdminPasswordSource, diesel::pg::Pg>
-    for Source
-{
-    fn to_sql<'bytes>(
-        &'bytes self,
-        out: &mut diesel::serialize::Output<'bytes, '_, diesel::pg::Pg>,
-    ) -> diesel::serialize::Result {
-        out.write_all(self.label().as_bytes())?;
-        Ok(diesel::serialize::IsNull::No)
-    }
-}
+crate::types::sql::enum_to_sql!(
+    Source as crate::schema::sql_types::AdminPasswordSource,
+    |source| source.label(),
+);
 
-impl diesel::deserialize::FromSql<crate::schema::sql_types::AdminPasswordSource, diesel::pg::Pg>
-    for Source
-{
-    fn from_sql(bytes: diesel::pg::PgValue<'_>) -> diesel::deserialize::Result<Self> {
-        [Self::Issued, Self::Chosen]
-            .into_iter()
-            .find(|source| source.label().as_bytes() == bytes.as_bytes())
-            .ok_or_else(|| {
-                let text = String::from_utf8_lossy(bytes.as_bytes());
-                format!("an admin_password_source of {text:?}").into()
-            })
-    }
-}
+crate::types::sql::enum_from_sql!(
+    Source as crate::schema::sql_types::AdminPasswordSource,
+    [Self::Issued, Self::Chosen],
+    |source| source.label(),
+    "an admin_password_source of",
+);
 
 #[derive(Debug, diesel::deserialize::Queryable, diesel::expression::Selectable)]
 #[diesel(table_name = crate::schema::admin_user_passwords, check_for_backend(diesel::pg::Pg))]

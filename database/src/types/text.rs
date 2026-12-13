@@ -50,31 +50,15 @@ impl TryFrom<String> for NonEmptyText {
     }
 }
 
-impl diesel::serialize::ToSql<crate::schema::sql_types::NonEmptyText, diesel::pg::Pg>
-    for NonEmptyText
-{
-    fn to_sql<'bytes>(
-        &'bytes self,
-        out: &mut diesel::serialize::Output<'bytes, '_, diesel::pg::Pg>,
-    ) -> diesel::serialize::Result {
-        diesel::serialize::ToSql::<diesel::sql_types::Text, diesel::pg::Pg>::to_sql(
-            self.0.as_str(),
-            &mut out.reborrow(),
-        )
-    }
-}
+crate::types::sql::delegate_to_sql!(
+    NonEmptyText as crate::schema::sql_types::NonEmptyText => Text,
+    |value| value.0.as_str(),
+);
 
-impl diesel::deserialize::FromSql<crate::schema::sql_types::NonEmptyText, diesel::pg::Pg>
-    for NonEmptyText
-{
-    fn from_sql(bytes: diesel::pg::PgValue<'_>) -> diesel::deserialize::Result<Self> {
-        let text: String =
-            diesel::deserialize::FromSql::<diesel::sql_types::Text, diesel::pg::Pg>::from_sql(
-                bytes,
-            )?;
-        Self::try_from(text).map_err(|error| format!("a non_empty_text that {error}").into())
-    }
-}
+crate::types::sql::delegate_from_sql!(
+    NonEmptyText as crate::schema::sql_types::NonEmptyText => Text(String),
+    try_from "a non_empty_text that",
+);
 
 #[cfg(test)]
 mod tests {

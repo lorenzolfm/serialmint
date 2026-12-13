@@ -181,29 +181,15 @@ impl<T: blind_index::Tag> From<&T> for BlindIndex {
     }
 }
 
-impl diesel::serialize::ToSql<crate::schema::sql_types::BlindIndex, diesel::pg::Pg> for BlindIndex {
-    fn to_sql<'bytes>(
-        &'bytes self,
-        out: &mut diesel::serialize::Output<'bytes, '_, diesel::pg::Pg>,
-    ) -> diesel::serialize::Result {
-        diesel::serialize::ToSql::<diesel::sql_types::Binary, diesel::pg::Pg>::to_sql(
-            self.0.as_slice(),
-            &mut out.reborrow(),
-        )
-    }
-}
+crate::types::sql::delegate_to_sql!(
+    BlindIndex as crate::schema::sql_types::BlindIndex => Binary,
+    |value| value.0.as_slice(),
+);
 
-impl diesel::deserialize::FromSql<crate::schema::sql_types::BlindIndex, diesel::pg::Pg>
-    for BlindIndex
-{
-    fn from_sql(bytes: diesel::pg::PgValue<'_>) -> diesel::deserialize::Result<Self> {
-        let bytes: Vec<u8> = diesel::deserialize::FromSql::<
-            diesel::sql_types::Binary,
-            diesel::pg::Pg,
-        >::from_sql(bytes)?;
-        Self::try_from(bytes).map_err(|error| format!("a blind_index that {error}").into())
-    }
-}
+crate::types::sql::delegate_from_sql!(
+    BlindIndex as crate::schema::sql_types::BlindIndex => Binary(Vec<u8>),
+    try_from "a blind_index that",
+);
 
 #[cfg(test)]
 mod tests {

@@ -2,7 +2,6 @@ use crate::Run as _;
 use diesel::expression::SelectableHelper as _;
 use diesel::expression_methods::ExpressionMethods as _;
 use diesel::query_dsl::QueryDsl as _;
-use std::io::Write as _;
 
 pub type SecretClass = seal::Totp;
 
@@ -23,22 +22,14 @@ pub enum EnrolmentEnd {
     Expired,
 }
 
-impl diesel::serialize::ToSql<crate::schema::sql_types::AdminTotpEnrolmentEnd, diesel::pg::Pg>
-    for EnrolmentEnd
-{
-    fn to_sql<'bytes>(
-        &'bytes self,
-        out: &mut diesel::serialize::Output<'bytes, '_, diesel::pg::Pg>,
-    ) -> diesel::serialize::Result {
-        let label = match self {
-            Self::Confirmed => "confirmed",
-            Self::Replaced => "replaced",
-            Self::Expired => "expired",
-        };
-        out.write_all(label.as_bytes())?;
-        Ok(diesel::serialize::IsNull::No)
-    }
-}
+crate::types::sql::enum_to_sql!(
+    EnrolmentEnd as crate::schema::sql_types::AdminTotpEnrolmentEnd,
+    {
+        Self::Confirmed => "confirmed",
+        Self::Replaced => "replaced",
+        Self::Expired => "expired",
+    },
+);
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
 #[diesel(table_name = crate::schema::admin_user_totp_enrolments, check_for_backend(diesel::pg::Pg))]
