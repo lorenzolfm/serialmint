@@ -436,12 +436,12 @@ pub async fn melt(
     let now_unix = database.now().get().unix_timestamp();
     let prepared_inputs = std::sync::Arc::new(prepared_inputs);
     let outputs = std::sync::Arc::new(outputs);
-    let prepared_for_p2pk = std::sync::Arc::clone(&prepared_inputs);
-    let outputs_for_p2pk = std::sync::Arc::clone(&outputs);
-    let p2pk_ok = crate::admins::off_the_workers(move || {
-        let p2pk_inputs: Vec<cashu::P2pkProofInput<'_>> = prepared_for_p2pk
+    let prepared_for_conditions = std::sync::Arc::clone(&prepared_inputs);
+    let outputs_for_conditions = std::sync::Arc::clone(&outputs);
+    let conditions_ok = crate::admins::off_the_workers(move || {
+        let condition_inputs: Vec<cashu::SpendingConditionProofInput<'_>> = prepared_for_conditions
             .iter()
-            .map(|prepared| cashu::P2pkProofInput {
+            .map(|prepared| cashu::SpendingConditionProofInput {
                 secret: prepared.secret.secret().as_str(),
                 signature: prepared.signature,
                 witness: prepared
@@ -450,23 +450,26 @@ pub async fn melt(
                     .map(database::queries::proofs::ProofWitness::as_str),
             })
             .collect();
-        let p2pk_outputs: Vec<cashu::P2pkOutputInput> = outputs_for_p2pk
+        let condition_outputs: Vec<cashu::SpendingConditionOutputInput> = outputs_for_conditions
             .iter()
-            .map(|output| cashu::P2pkOutputInput {
+            .map(|output| cashu::SpendingConditionOutputInput {
                 amount: output.amount,
                 blinded_message: output.blinded_message,
             })
             .collect();
-        cashu::verify_p2pk_inputs(
-            &p2pk_inputs,
-            cashu::P2pkOperation::Melt { outputs: &p2pk_outputs, quote_id: &quote_id_string },
+        cashu::verify_spending_conditions(
+            &condition_inputs,
+            cashu::SpendingConditionOperation::Melt {
+                outputs: &condition_outputs,
+                quote_id: &quote_id_string,
+            },
             now_unix,
         )
         .is_ok()
     })
     .await
     .map_err(|cancelled| MeltError::CryptoCancelled(cancelled.0))?;
-    if !p2pk_ok {
+    if !conditions_ok {
         return Ok(MeltOutcome::ProofVerificationFailed);
     }
 

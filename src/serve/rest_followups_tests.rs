@@ -825,3 +825,381 @@ async fn check_solvency_cron_detects_solvent_and_insolvent_balances() {
     assert_eq!(after_melt.channel_balance_satoshis, 10);
     assert!(after_melt.solvent);
 }
+
+async fn mint_proof_for_secret(
+    served: &crate::testing::Served,
+    lightning: &serialmint::lightning::FakeLightning,
+    keyset_id: &str,
+    public_key_16: &cashu::Point,
+    secret: &str,
+) -> cashu::Point {
+    let (status, quoted) = post_json(
+        served,
+        "/v1/mint/quote/bolt11",
+        &serde_json::json!({ "amount": 16, "unit": "sat" }),
+    )
+    .await;
+    assert_eq!(status, axum::http::StatusCode::OK, "{quoted}");
+    let quote_id = quoted["quote"].as_str().unwrap().to_owned();
+    let (mint_hash, _, _) = lightning.last_invoice().unwrap();
+    assert!(lightning.settle(mint_hash) > 0);
+    assert_eq!(served.settle_mint_invoices().await.unwrap().credited, 1);
+
+    let (blinding, blinded) = blind_with_secret(secret);
+    let (status, minted) = post_json(
+        served,
+        "/v1/mint/bolt11",
+        &serde_json::json!({
+            "quote": quote_id,
+            "outputs": [{ "amount": 16, "id": keyset_id, "B_": blinded.to_hex() }],
+        }),
+    )
+    .await;
+    assert_eq!(status, axum::http::StatusCode::OK, "{minted}");
+    let blinded_signature =
+        cashu::Point::from_hex(minted["signatures"][0]["C_"].as_str().unwrap()).unwrap();
+    cashu::unblind(&blinded_signature, &blinding, public_key_16).unwrap()
+}
+
+#[tokio::test]
+async fn nut10_unknown_kind_rejected_and_nut14_htlc_swap_melt_refund_and_concurrent_double_spend() {
+    use sha2::Digest as _;
+
+    let lightning = std::sync::Arc::new(serialmint::lightning::FakeLightning::new());
+    let served = crate::testing::Served::start_with_lightning(std::sync::Arc::clone(&lightning))
+        .await
+        .unwrap();
+
+    let (status, keys_body) = crate::serve::rest_keysets_tests::get_json(&served, "/v1/keys").await;
+    assert_eq!(status, axum::http::StatusCode::OK);
+    let keyset_id = keys_body["keysets"][0]["id"].as_str().unwrap().to_owned();
+    let public_key_16 =
+        cashu::Point::from_hex(keys_body["keysets"][0]["keys"]["16"].as_str().unwrap()).unwrap();
+
+    let unknown_kind_secret = serde_json::json!([
+        "FUTURE_LOCK",
+        {
+            "nonce": "unknown-kind-nonce-1",
+            "data": "deadbeef",
+            "tags": [["sigflag", "SIG_INPUTS"]],
+        }
+    ])
+    .to_string();
+    let unknown_c = mint_proof_for_secret(
+        &served,
+        &lightning,
+        &keyset_id,
+        &public_key_16,
+        &unknown_kind_secret,
+    )
+    .await;
+
+    let (_, swap_out_unknown) = blind_with_secret("unknown-kind-swap-out");
+    let (status, rejected_swap) = post_json(
+        &served,
+        "/v1/swap",
+        &serde_json::json!({
+            "inputs": [{
+                "amount": 16,
+                "id": keyset_id,
+                "secret": unknown_kind_secret,
+                "C": unknown_c.to_hex(),
+            }],
+            "outputs": [{ "amount": 16, "id": keyset_id, "B_": swap_out_unknown.to_hex() }],
+        }),
+    )
+    .await;
+    assert_eq!(status, axum::http::StatusCode::BAD_REQUEST, "{rejected_swap}");
+    assert_eq!(rejected_swap["code"], 10001);
+
+    let melt_preimage_unknown = database::queries::melt_quotes::PaymentPreimage::new([0xa1; 32]);
+    let melt_invoice_unknown = signed_invoice(10, melt_preimage_unknown);
+    let (status, melt_quote_unknown) = post_json(
+        &served,
+        "/v1/melt/quote/bolt11",
+        &serde_json::json!({ "request": melt_invoice_unknown, "unit": "sat" }),
+    )
+    .await;
+    assert_eq!(status, axum::http::StatusCode::OK, "{melt_quote_unknown}");
+    let melt_quote_unknown_id = melt_quote_unknown["quote"].as_str().unwrap().to_owned();
+    let (status, rejected_melt) = post_json(
+        &served,
+        "/v1/melt/bolt11",
+        &serde_json::json!({
+            "quote": melt_quote_unknown_id,
+            "inputs": [{
+                "amount": 16,
+                "id": keyset_id,
+                "secret": unknown_kind_secret,
+                "C": unknown_c.to_hex(),
+            }],
+        }),
+    )
+    .await;
+    assert_eq!(status, axum::http::StatusCode::BAD_REQUEST, "{rejected_melt}");
+    assert_eq!(rejected_melt["code"], 10001);
+
+    let preimage_hex = "0000000000000000000000000000000000000000000000000000000000000001";
+    let wrong_preimage_hex = "0000000000000000000000000000000000000000000000000000000000000002";
+    let hash_hex = "ec4916dd28fc4c10d78e287ca5d9cc51ee1ae73cbfde08c6b37324cbfaac8bc5";
+    let mut expected_preimage = [0_u8; 32];
+    expected_preimage[31] = 1;
+    let computed_hash: [u8; 32] = sha2::Sha256::digest(expected_preimage).into();
+    assert_eq!(computed_hash[0], 0xec);
+
+    let receiver_secret = cashu::SecretKey::from_bytes(&[0x31; 32]).unwrap();
+    let receiver_pubkey = receiver_secret.public_key();
+    let refund_secret = cashu::SecretKey::from_bytes(&[0x32; 32]).unwrap();
+    let refund_pubkey = refund_secret.public_key();
+
+    let htlc_swap_secret = serde_json::json!([
+        "HTLC",
+        {
+            "nonce": "htlc-e2e-swap-1",
+            "data": hash_hex,
+            "tags": [
+                ["pubkeys", receiver_pubkey.to_hex()],
+                ["sigflag", "SIG_INPUTS"],
+            ],
+        }
+    ])
+    .to_string();
+    let htlc_swap_c =
+        mint_proof_for_secret(&served, &lightning, &keyset_id, &public_key_16, &htlc_swap_secret)
+            .await;
+
+    let (_, htlc_swap_out) = blind_with_secret("htlc-swap-out-1");
+    let preimage_only_witness = serde_json::json!({ "preimage": preimage_hex }).to_string();
+    let (status, missing_sig) = post_json(
+        &served,
+        "/v1/swap",
+        &serde_json::json!({
+            "inputs": [{
+                "amount": 16,
+                "id": keyset_id,
+                "secret": htlc_swap_secret,
+                "C": htlc_swap_c.to_hex(),
+                "witness": preimage_only_witness,
+            }],
+            "outputs": [{ "amount": 16, "id": keyset_id, "B_": htlc_swap_out.to_hex() }],
+        }),
+    )
+    .await;
+    assert_eq!(status, axum::http::StatusCode::BAD_REQUEST, "{missing_sig}");
+    assert_eq!(missing_sig["code"], 10001);
+
+    let swap_sig = cashu::sign_schnorr_message(&receiver_secret, htlc_swap_secret.as_bytes());
+    let wrong_preimage_witness = serde_json::json!({
+        "preimage": wrong_preimage_hex,
+        "signatures": [swap_sig.to_hex()],
+    })
+    .to_string();
+    let (status, wrong_preimage) = post_json(
+        &served,
+        "/v1/swap",
+        &serde_json::json!({
+            "inputs": [{
+                "amount": 16,
+                "id": keyset_id,
+                "secret": htlc_swap_secret,
+                "C": htlc_swap_c.to_hex(),
+                "witness": wrong_preimage_witness,
+            }],
+            "outputs": [{ "amount": 16, "id": keyset_id, "B_": htlc_swap_out.to_hex() }],
+        }),
+    )
+    .await;
+    assert_eq!(status, axum::http::StatusCode::BAD_REQUEST, "{wrong_preimage}");
+    assert_eq!(wrong_preimage["code"], 10001);
+
+    let valid_htlc_witness = serde_json::json!({
+        "preimage": preimage_hex,
+        "signatures": [swap_sig.to_hex()],
+    })
+    .to_string();
+    let (status, swapped_htlc) = post_json(
+        &served,
+        "/v1/swap",
+        &serde_json::json!({
+            "inputs": [{
+                "amount": 16,
+                "id": keyset_id,
+                "secret": htlc_swap_secret,
+                "C": htlc_swap_c.to_hex(),
+                "witness": valid_htlc_witness,
+            }],
+            "outputs": [{ "amount": 16, "id": keyset_id, "B_": htlc_swap_out.to_hex() }],
+        }),
+    )
+    .await;
+    assert_eq!(status, axum::http::StatusCode::OK, "{swapped_htlc}");
+
+    let htlc_y = cashu::hash_to_curve(htlc_swap_secret.as_bytes()).unwrap();
+    let (status, checked) =
+        post_json(&served, "/v1/checkstate", &serde_json::json!({ "Ys": [htlc_y.to_hex()] })).await;
+    assert_eq!(status, axum::http::StatusCode::OK, "{checked}");
+    assert_eq!(checked["states"][0]["state"], "SPENT");
+    assert_eq!(checked["states"][0]["witness"], valid_htlc_witness);
+
+    let htlc_refund_secret = serde_json::json!([
+        "HTLC",
+        {
+            "nonce": "htlc-e2e-refund-1",
+            "data": hash_hex,
+            "tags": [
+                ["pubkeys", receiver_pubkey.to_hex()],
+                ["locktime", "1"],
+                ["refund", refund_pubkey.to_hex()],
+            ],
+        }
+    ])
+    .to_string();
+    let htlc_refund_c =
+        mint_proof_for_secret(&served, &lightning, &keyset_id, &public_key_16, &htlc_refund_secret)
+            .await;
+    let refund_sig = cashu::sign_schnorr_message(&refund_secret, htlc_refund_secret.as_bytes());
+    let refund_witness = serde_json::json!({ "signatures": [refund_sig.to_hex()] }).to_string();
+    let (_, refund_out) = blind_with_secret("htlc-refund-out-1");
+    let (status, refunded) = post_json(
+        &served,
+        "/v1/swap",
+        &serde_json::json!({
+            "inputs": [{
+                "amount": 16,
+                "id": keyset_id,
+                "secret": htlc_refund_secret,
+                "C": htlc_refund_c.to_hex(),
+                "witness": refund_witness,
+            }],
+            "outputs": [{ "amount": 16, "id": keyset_id, "B_": refund_out.to_hex() }],
+        }),
+    )
+    .await;
+    assert_eq!(status, axum::http::StatusCode::OK, "{refunded}");
+
+    let htlc_melt_secret = serde_json::json!([
+        "HTLC",
+        {
+            "nonce": "htlc-e2e-melt-sig-all",
+            "data": hash_hex,
+            "tags": [
+                ["pubkeys", receiver_pubkey.to_hex()],
+                ["sigflag", "SIG_ALL"],
+            ],
+        }
+    ])
+    .to_string();
+    let htlc_melt_c =
+        mint_proof_for_secret(&served, &lightning, &keyset_id, &public_key_16, &htlc_melt_secret)
+            .await;
+    let melt_preimage = database::queries::melt_quotes::PaymentPreimage::new([0xa2; 32]);
+    let melt_pay_hash = melt_preimage.payment_hash();
+    let melt_invoice = signed_invoice(10, melt_preimage);
+    lightning.set_payment_behavior(
+        melt_pay_hash,
+        serialmint::lightning::FakePaymentBehavior::Succeed {
+            preimage: melt_preimage,
+            fee_paid_satoshis: 0,
+        },
+    );
+    let (status, melt_quoted) = post_json(
+        &served,
+        "/v1/melt/quote/bolt11",
+        &serde_json::json!({ "request": melt_invoice, "unit": "sat" }),
+    )
+    .await;
+    assert_eq!(status, axum::http::StatusCode::OK, "{melt_quoted}");
+    let melt_quote_id = melt_quoted["quote"].as_str().unwrap().to_owned();
+    let (_, change_b1) = blind_with_secret("htlc-melt-change-1");
+    let (_, change_b2) = blind_with_secret("htlc-melt-change-2");
+    let melt_sig_all_message = format!(
+        "{htlc_melt_secret}{}0{}0{}{melt_quote_id}",
+        htlc_melt_c.to_hex(),
+        change_b1.to_hex(),
+        change_b2.to_hex(),
+    );
+    let melt_sig = cashu::sign_schnorr_message(&receiver_secret, melt_sig_all_message.as_bytes());
+    let melt_witness = serde_json::json!({
+        "preimage": preimage_hex,
+        "signatures": [melt_sig.to_hex()],
+    })
+    .to_string();
+    let (status, melted_htlc) = post_json(
+        &served,
+        "/v1/melt/bolt11",
+        &serde_json::json!({
+            "quote": melt_quote_id,
+            "inputs": [{
+                "amount": 16,
+                "id": keyset_id,
+                "secret": htlc_melt_secret,
+                "C": htlc_melt_c.to_hex(),
+                "witness": melt_witness,
+            }],
+            "outputs": [
+                { "amount": 0, "id": keyset_id, "B_": change_b1.to_hex() },
+                { "amount": 0, "id": keyset_id, "B_": change_b2.to_hex() },
+            ],
+        }),
+    )
+    .await;
+    assert_eq!(status, axum::http::StatusCode::OK, "{melted_htlc}");
+    assert_eq!(melted_htlc["state"], "PAID");
+
+    let race_secret = serde_json::json!([
+        "HTLC",
+        {
+            "nonce": "htlc-e2e-concurrent-race",
+            "data": hash_hex,
+            "tags": [["pubkeys", receiver_pubkey.to_hex()]],
+        }
+    ])
+    .to_string();
+    let race_c =
+        mint_proof_for_secret(&served, &lightning, &keyset_id, &public_key_16, &race_secret).await;
+    let race_sig = cashu::sign_schnorr_message(&receiver_secret, race_secret.as_bytes());
+    let race_witness = serde_json::json!({
+        "preimage": preimage_hex,
+        "signatures": [race_sig.to_hex()],
+    })
+    .to_string();
+    let (_, race_out_a) = blind_with_secret("htlc-race-out-a");
+    let (_, race_out_b) = blind_with_secret("htlc-race-out-b");
+    let req_a = serde_json::json!({
+        "inputs": [{
+            "amount": 16,
+            "id": keyset_id,
+            "secret": race_secret,
+            "C": race_c.to_hex(),
+            "witness": race_witness,
+        }],
+        "outputs": [{ "amount": 16, "id": keyset_id, "B_": race_out_a.to_hex() }],
+    });
+    let req_b = serde_json::json!({
+        "inputs": [{
+            "amount": 16,
+            "id": keyset_id,
+            "secret": race_secret,
+            "C": race_c.to_hex(),
+            "witness": race_witness,
+        }],
+        "outputs": [{ "amount": 16, "id": keyset_id, "B_": race_out_b.to_hex() }],
+    });
+    let ((status_a, body_a), (status_b, body_b)) = tokio::join!(
+        post_json(&served, "/v1/swap", &req_a),
+        post_json(&served, "/v1/swap", &req_b),
+    );
+    let statuses = [status_a, status_b];
+    assert_eq!(
+        statuses.iter().filter(|&&code| code == axum::http::StatusCode::OK).count(),
+        1,
+        "a={status_a}:{body_a} b={status_b}:{body_b}"
+    );
+    assert_eq!(
+        statuses.iter().filter(|&&code| code == axum::http::StatusCode::BAD_REQUEST).count(),
+        1,
+        "a={status_a}:{body_a} b={status_b}:{body_b}"
+    );
+    let failed_body = if status_a == axum::http::StatusCode::BAD_REQUEST { body_a } else { body_b };
+    assert_eq!(failed_body["code"], 11001, "{failed_body}");
+}

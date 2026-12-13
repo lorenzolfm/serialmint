@@ -202,6 +202,7 @@ async fn get_info(
         ("10", supported.clone()),
         ("11", supported.clone()),
         ("12", supported.clone()),
+        ("14", supported.clone()),
         ("17", nut17),
         ("19", nut19),
         ("20", supported),

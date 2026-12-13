@@ -16,6 +16,21 @@ mod tests {
         serde_json::json!({ "signatures": list }).to_string()
     }
 
+    fn htlc_witness_json(preimage_hex: &str, signatures: &[cashu::SchnorrSignature]) -> String {
+        let list: Vec<String> = signatures.iter().map(cashu::SchnorrSignature::to_hex).collect();
+        serde_json::json!({ "preimage": preimage_hex, "signatures": list }).to_string()
+    }
+
+    fn hex_encode(bytes: &[u8]) -> String {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let mut out = String::with_capacity(bytes.len() * 2);
+        for &byte in bytes {
+            out.push(char::from(HEX[usize::from(byte >> 4)]));
+            out.push(char::from(HEX[usize::from(byte & 0x0f)]));
+        }
+        out
+    }
+
     #[test]
     fn schnorr_verification_matches_libsecp256k1_bip340() {
         let secp = bitcoin::secp256k1::Secp256k1::new();
@@ -79,52 +94,56 @@ mod tests {
         let wrong_witness = witness_json(&[wrong_signature_b]);
         let extra_signatures_witness = witness_json(&[wrong_signature_b, valid_signature_a]);
 
-        let proof_input = cashu::P2pkProofInput {
+        let proof_input = cashu::SpendingConditionProofInput {
             secret: &basic_secret,
             signature: proof_c,
             witness: Some(&valid_witness),
         };
         let formatted_debug = format!("{proof_input:?}");
-        assert!(formatted_debug.contains("P2pkProofInput"));
+        assert!(formatted_debug.contains("SpendingConditionProofInput"));
         assert!(formatted_debug.contains(".."));
         assert!(!formatted_debug.contains("nonce-1"));
         assert!(!formatted_debug.contains(&valid_signature_a.to_hex()));
 
-        cashu::verify_p2pk_inputs(&[proof_input], cashu::P2pkOperation::Swap { outputs: &[] }, now)
-            .unwrap();
-        cashu::verify_p2pk_inputs(
-            &[cashu::P2pkProofInput {
+        cashu::verify_spending_conditions(
+            &[proof_input],
+            cashu::SpendingConditionOperation::Swap { outputs: &[] },
+            now,
+        )
+        .unwrap();
+        cashu::verify_spending_conditions(
+            &[cashu::SpendingConditionProofInput {
                 secret: &basic_secret,
                 signature: proof_c,
                 witness: Some(&extra_signatures_witness),
             }],
-            cashu::P2pkOperation::Swap { outputs: &[] },
+            cashu::SpendingConditionOperation::Swap { outputs: &[] },
             now,
         )
         .unwrap();
         assert_eq!(
-            cashu::verify_p2pk_inputs(
-                &[cashu::P2pkProofInput {
+            cashu::verify_spending_conditions(
+                &[cashu::SpendingConditionProofInput {
                     secret: &basic_secret,
                     signature: proof_c,
                     witness: None
                 }],
-                cashu::P2pkOperation::Swap { outputs: &[] },
+                cashu::SpendingConditionOperation::Swap { outputs: &[] },
                 now,
             ),
-            Err(cashu::P2pkError::InsufficientSignatures)
+            Err(cashu::SpendingConditionError::InsufficientSignatures)
         );
         assert_eq!(
-            cashu::verify_p2pk_inputs(
-                &[cashu::P2pkProofInput {
+            cashu::verify_spending_conditions(
+                &[cashu::SpendingConditionProofInput {
                     secret: &basic_secret,
                     signature: proof_c,
                     witness: Some(&wrong_witness),
                 }],
-                cashu::P2pkOperation::Swap { outputs: &[] },
+                cashu::SpendingConditionOperation::Swap { outputs: &[] },
                 now,
             ),
-            Err(cashu::P2pkError::InsufficientSignatures)
+            Err(cashu::SpendingConditionError::InsufficientSignatures)
         );
 
         let multisig_secret = serde_json::json!([
@@ -148,50 +167,50 @@ mod tests {
 
         let duplicate_a_witness = witness_json(&[signature_a, signature_a]);
         assert_eq!(
-            cashu::verify_p2pk_inputs(
-                &[cashu::P2pkProofInput {
+            cashu::verify_spending_conditions(
+                &[cashu::SpendingConditionProofInput {
                     secret: &multisig_secret,
                     signature: proof_c,
                     witness: Some(&duplicate_a_witness),
                 }],
-                cashu::P2pkOperation::Swap { outputs: &[] },
+                cashu::SpendingConditionOperation::Swap { outputs: &[] },
                 now,
             ),
-            Err(cashu::P2pkError::InsufficientSignatures)
+            Err(cashu::SpendingConditionError::InsufficientSignatures)
         );
 
         let two_of_three = witness_json(&[signature_a, signature_b]);
-        cashu::verify_p2pk_inputs(
-            &[cashu::P2pkProofInput {
+        cashu::verify_spending_conditions(
+            &[cashu::SpendingConditionProofInput {
                 secret: &multisig_secret,
                 signature: proof_c,
                 witness: Some(&two_of_three),
             }],
-            cashu::P2pkOperation::Swap { outputs: &[] },
+            cashu::SpendingConditionOperation::Swap { outputs: &[] },
             now,
         )
         .unwrap();
 
         let refund_witness = witness_json(&[signature_refund]);
         assert_eq!(
-            cashu::verify_p2pk_inputs(
-                &[cashu::P2pkProofInput {
+            cashu::verify_spending_conditions(
+                &[cashu::SpendingConditionProofInput {
                     secret: &multisig_secret,
                     signature: proof_c,
                     witness: Some(&refund_witness),
                 }],
-                cashu::P2pkOperation::Swap { outputs: &[] },
+                cashu::SpendingConditionOperation::Swap { outputs: &[] },
                 now + 60,
             ),
-            Err(cashu::P2pkError::InsufficientSignatures)
+            Err(cashu::SpendingConditionError::InsufficientSignatures)
         );
-        cashu::verify_p2pk_inputs(
-            &[cashu::P2pkProofInput {
+        cashu::verify_spending_conditions(
+            &[cashu::SpendingConditionProofInput {
                 secret: &multisig_secret,
                 signature: proof_c,
                 witness: Some(&refund_witness),
             }],
-            cashu::P2pkOperation::Swap { outputs: &[] },
+            cashu::SpendingConditionOperation::Swap { outputs: &[] },
             now + 61,
         )
         .unwrap();
@@ -205,13 +224,13 @@ mod tests {
             }
         ])
         .to_string();
-        cashu::verify_p2pk_inputs(
-            &[cashu::P2pkProofInput {
+        cashu::verify_spending_conditions(
+            &[cashu::SpendingConditionProofInput {
                 secret: &expired_no_refund,
                 signature: proof_c,
                 witness: None,
             }],
-            cashu::P2pkOperation::Swap { outputs: &[] },
+            cashu::SpendingConditionOperation::Swap { outputs: &[] },
             now,
         )
         .unwrap();
@@ -229,16 +248,16 @@ mod tests {
         ])
         .to_string();
         assert_eq!(
-            cashu::verify_p2pk_inputs(
-                &[cashu::P2pkProofInput {
+            cashu::verify_spending_conditions(
+                &[cashu::SpendingConditionProofInput {
                     secret: &duplicate_x_secret,
                     signature: proof_c,
                     witness: None
                 }],
-                cashu::P2pkOperation::Swap { outputs: &[] },
+                cashu::SpendingConditionOperation::Swap { outputs: &[] },
                 now,
             ),
-            Err(cashu::P2pkError::MalformedSecret)
+            Err(cashu::SpendingConditionError::MalformedSecret)
         );
 
         let duplicate_tag_secret = serde_json::json!([
@@ -251,16 +270,16 @@ mod tests {
         ])
         .to_string();
         assert_eq!(
-            cashu::verify_p2pk_inputs(
-                &[cashu::P2pkProofInput {
+            cashu::verify_spending_conditions(
+                &[cashu::SpendingConditionProofInput {
                     secret: &duplicate_tag_secret,
                     signature: proof_c,
                     witness: None
                 }],
-                cashu::P2pkOperation::Swap { outputs: &[] },
+                cashu::SpendingConditionOperation::Swap { outputs: &[] },
                 now,
             ),
-            Err(cashu::P2pkError::MalformedSecret)
+            Err(cashu::SpendingConditionError::MalformedSecret)
         );
 
         let leading_plus_secret = serde_json::json!([
@@ -273,16 +292,16 @@ mod tests {
         ])
         .to_string();
         assert_eq!(
-            cashu::verify_p2pk_inputs(
-                &[cashu::P2pkProofInput {
+            cashu::verify_spending_conditions(
+                &[cashu::SpendingConditionProofInput {
                     secret: &leading_plus_secret,
                     signature: proof_c,
                     witness: None
                 }],
-                cashu::P2pkOperation::Swap { outputs: &[] },
+                cashu::SpendingConditionOperation::Swap { outputs: &[] },
                 now,
             ),
-            Err(cashu::P2pkError::MalformedSecret)
+            Err(cashu::SpendingConditionError::MalformedSecret)
         );
 
         let (secret_refund_b, public_refund_b) = keypair(0x45);
@@ -305,25 +324,25 @@ mod tests {
             cashu::sign_schnorr_message(&secret_refund_b, refund_two_of_two.as_bytes());
         let one_refund_witness = witness_json(&[refund_sig_1]);
         assert_eq!(
-            cashu::verify_p2pk_inputs(
-                &[cashu::P2pkProofInput {
+            cashu::verify_spending_conditions(
+                &[cashu::SpendingConditionProofInput {
                     secret: &refund_two_of_two,
                     signature: proof_c,
                     witness: Some(&one_refund_witness),
                 }],
-                cashu::P2pkOperation::Swap { outputs: &[] },
+                cashu::SpendingConditionOperation::Swap { outputs: &[] },
                 now,
             ),
-            Err(cashu::P2pkError::InsufficientSignatures)
+            Err(cashu::SpendingConditionError::InsufficientSignatures)
         );
         let two_refund_witness = witness_json(&[refund_sig_1, refund_sig_2]);
-        cashu::verify_p2pk_inputs(
-            &[cashu::P2pkProofInput {
+        cashu::verify_spending_conditions(
+            &[cashu::SpendingConditionProofInput {
                 secret: &refund_two_of_two,
                 signature: proof_c,
                 witness: Some(&two_refund_witness),
             }],
-            cashu::P2pkOperation::Swap { outputs: &[] },
+            cashu::SpendingConditionOperation::Swap { outputs: &[] },
             now,
         )
         .unwrap();
@@ -345,13 +364,13 @@ mod tests {
             &secret_refund,
             refund_one_of_two.as_bytes(),
         )]);
-        cashu::verify_p2pk_inputs(
-            &[cashu::P2pkProofInput {
+        cashu::verify_spending_conditions(
+            &[cashu::SpendingConditionProofInput {
                 secret: &refund_one_of_two,
                 signature: proof_c,
                 witness: Some(&refund_one_sig),
             }],
-            cashu::P2pkOperation::Swap { outputs: &[] },
+            cashu::SpendingConditionOperation::Swap { outputs: &[] },
             now,
         )
         .unwrap();
@@ -369,13 +388,13 @@ mod tests {
             cashu::sign_schnorr_message(&secret_a, exact_main_n_sigs.as_bytes()),
             cashu::sign_schnorr_message(&secret_b, exact_main_n_sigs.as_bytes()),
         ]);
-        cashu::verify_p2pk_inputs(
-            &[cashu::P2pkProofInput {
+        cashu::verify_spending_conditions(
+            &[cashu::SpendingConditionProofInput {
                 secret: &exact_main_n_sigs,
                 signature: proof_c,
                 witness: Some(&exact_main_witness),
             }],
-            cashu::P2pkOperation::Swap { outputs: &[] },
+            cashu::SpendingConditionOperation::Swap { outputs: &[] },
             now,
         )
         .unwrap();
@@ -396,6 +415,33 @@ mod tests {
                     "nonce": "arity-sigflag",
                     "data": public_a.to_hex(),
                     "tags": [["sigflag", "SIG_INPUTS", "extra"]],
+                }
+            ])
+            .to_string(),
+            serde_json::json!([
+                "P2PK",
+                {
+                    "nonce": "key-only-pubkeys",
+                    "data": public_a.to_hex(),
+                    "tags": [["pubkeys"]],
+                }
+            ])
+            .to_string(),
+            serde_json::json!([
+                "P2PK",
+                {
+                    "nonce": "key-only-refund",
+                    "data": public_a.to_hex(),
+                    "tags": [["refund"]],
+                }
+            ])
+            .to_string(),
+            serde_json::json!([
+                "P2PK",
+                {
+                    "nonce": "key-only-locktime",
+                    "data": public_a.to_hex(),
+                    "tags": [["locktime"]],
                 }
             ])
             .to_string(),
@@ -445,23 +491,33 @@ mod tests {
                 }
             ])
             .to_string(),
+            serde_json::json!([
+                "P2PK",
+                {
+                    "nonce": "n-sigs-refund-without-refund",
+                    "data": public_a.to_hex(),
+                    "tags": [["n_sigs_refund", "1"]],
+                }
+            ])
+            .to_string(),
         ] {
             assert_eq!(
-                cashu::verify_p2pk_inputs(
-                    &[cashu::P2pkProofInput {
+                cashu::verify_spending_conditions(
+                    &[cashu::SpendingConditionProofInput {
                         secret: &invalid_secret,
                         signature: proof_c,
                         witness: None,
                     }],
-                    cashu::P2pkOperation::Swap { outputs: &[] },
+                    cashu::SpendingConditionOperation::Swap { outputs: &[] },
                     now,
                 ),
-                Err(cashu::P2pkError::MalformedSecret),
+                Err(cashu::SpendingConditionError::MalformedSecret),
                 "{invalid_secret}"
             );
         }
 
-        let max_tags: Vec<Vec<&str>> = (0..64).map(|_| vec!["unknown", "v"]).collect();
+        let max_tags: Vec<Vec<&str>> =
+            (0..cashu::SPENDING_CONDITION_TAGS_MAX).map(|_| vec!["unknown", "v"]).collect();
         let max_tags_secret = serde_json::json!([
             "P2PK",
             {
@@ -473,18 +529,19 @@ mod tests {
         .to_string();
         let max_tags_witness =
             witness_json(&[cashu::sign_schnorr_message(&secret_a, max_tags_secret.as_bytes())]);
-        cashu::verify_p2pk_inputs(
-            &[cashu::P2pkProofInput {
+        cashu::verify_spending_conditions(
+            &[cashu::SpendingConditionProofInput {
                 secret: &max_tags_secret,
                 signature: proof_c,
                 witness: Some(&max_tags_witness),
             }],
-            cashu::P2pkOperation::Swap { outputs: &[] },
+            cashu::SpendingConditionOperation::Swap { outputs: &[] },
             now,
         )
         .unwrap();
 
-        let over_max_tags: Vec<Vec<&str>> = (0..65).map(|_| vec!["unknown", "v"]).collect();
+        let over_max_tags: Vec<Vec<&str>> =
+            (0..=cashu::SPENDING_CONDITION_TAGS_MAX).map(|_| vec!["unknown", "v"]).collect();
         let over_max_tags_secret = serde_json::json!([
             "P2PK",
             {
@@ -495,20 +552,20 @@ mod tests {
         ])
         .to_string();
         assert_eq!(
-            cashu::verify_p2pk_inputs(
-                &[cashu::P2pkProofInput {
+            cashu::verify_spending_conditions(
+                &[cashu::SpendingConditionProofInput {
                     secret: &over_max_tags_secret,
                     signature: proof_c,
                     witness: None,
                 }],
-                cashu::P2pkOperation::Swap { outputs: &[] },
+                cashu::SpendingConditionOperation::Swap { outputs: &[] },
                 now,
             ),
-            Err(cashu::P2pkError::MalformedSecret)
+            Err(cashu::SpendingConditionError::MalformedSecret)
         );
 
         let mut max_tag_values = vec!["unknown"];
-        max_tag_values.extend(std::iter::repeat_n("v", cashu::P2PK_KEYS_MAX));
+        max_tag_values.extend(std::iter::repeat_n("v", cashu::SPENDING_CONDITION_KEYS_MAX));
         let max_tag_values_secret = serde_json::json!([
             "P2PK",
             {
@@ -522,19 +579,20 @@ mod tests {
             &secret_a,
             max_tag_values_secret.as_bytes(),
         )]);
-        cashu::verify_p2pk_inputs(
-            &[cashu::P2pkProofInput {
+        cashu::verify_spending_conditions(
+            &[cashu::SpendingConditionProofInput {
                 secret: &max_tag_values_secret,
                 signature: proof_c,
                 witness: Some(&max_tag_values_witness),
             }],
-            cashu::P2pkOperation::Swap { outputs: &[] },
+            cashu::SpendingConditionOperation::Swap { outputs: &[] },
             now,
         )
         .unwrap();
 
         let mut over_max_tag_values = vec!["unknown"];
-        over_max_tag_values.extend(std::iter::repeat_n("v", cashu::P2PK_KEYS_MAX + 1));
+        over_max_tag_values
+            .extend(std::iter::repeat_n("v", cashu::SPENDING_CONDITION_KEYS_MAX + 1));
         let over_max_tag_values_secret = serde_json::json!([
             "P2PK",
             {
@@ -545,27 +603,27 @@ mod tests {
         ])
         .to_string();
         assert_eq!(
-            cashu::verify_p2pk_inputs(
-                &[cashu::P2pkProofInput {
+            cashu::verify_spending_conditions(
+                &[cashu::SpendingConditionProofInput {
                     secret: &over_max_tag_values_secret,
                     signature: proof_c,
                     witness: None,
                 }],
-                cashu::P2pkOperation::Swap { outputs: &[] },
+                cashu::SpendingConditionOperation::Swap { outputs: &[] },
                 now,
             ),
-            Err(cashu::P2pkError::MalformedSecret)
+            Err(cashu::SpendingConditionError::MalformedSecret)
         );
 
-        let mut max_signatures = vec![valid_signature_a; cashu::P2PK_SIGNATURES_MAX];
+        let mut max_signatures = vec![valid_signature_a; cashu::SPENDING_CONDITION_SIGNATURES_MAX];
         let max_witness = witness_json(&max_signatures);
-        cashu::verify_p2pk_inputs(
-            &[cashu::P2pkProofInput {
+        cashu::verify_spending_conditions(
+            &[cashu::SpendingConditionProofInput {
                 secret: &basic_secret,
                 signature: proof_c,
                 witness: Some(&max_witness),
             }],
-            cashu::P2pkOperation::Swap { outputs: &[] },
+            cashu::SpendingConditionOperation::Swap { outputs: &[] },
             now,
         )
         .unwrap();
@@ -573,16 +631,16 @@ mod tests {
         max_signatures.push(valid_signature_a);
         let over_max_witness = witness_json(&max_signatures);
         assert_eq!(
-            cashu::verify_p2pk_inputs(
-                &[cashu::P2pkProofInput {
+            cashu::verify_spending_conditions(
+                &[cashu::SpendingConditionProofInput {
                     secret: &basic_secret,
                     signature: proof_c,
                     witness: Some(&over_max_witness),
                 }],
-                cashu::P2pkOperation::Swap { outputs: &[] },
+                cashu::SpendingConditionOperation::Swap { outputs: &[] },
                 now,
             ),
-            Err(cashu::P2pkError::MalformedWitness)
+            Err(cashu::SpendingConditionError::MalformedWitness)
         );
 
         let plus_locktime_secret = serde_json::json!([
@@ -595,16 +653,16 @@ mod tests {
         ])
         .to_string();
         assert_eq!(
-            cashu::verify_p2pk_inputs(
-                &[cashu::P2pkProofInput {
+            cashu::verify_spending_conditions(
+                &[cashu::SpendingConditionProofInput {
                     secret: &plus_locktime_secret,
                     signature: proof_c,
                     witness: None,
                 }],
-                cashu::P2pkOperation::Swap { outputs: &[] },
+                cashu::SpendingConditionOperation::Swap { outputs: &[] },
                 now,
             ),
-            Err(cashu::P2pkError::InsufficientSignatures)
+            Err(cashu::SpendingConditionError::InsufficientSignatures)
         );
     }
 
@@ -635,7 +693,8 @@ mod tests {
         ])
         .to_string();
 
-        let outputs = [cashu::P2pkOutputInput { amount: 8, blinded_message: output_b1 }];
+        let outputs =
+            [cashu::SpendingConditionOutputInput { amount: 8, blinded_message: output_b1 }];
         let swap_message = format!(
             "{secret_1}{}{secret_2}{}8{}",
             proof_c1.to_hex(),
@@ -644,38 +703,42 @@ mod tests {
         );
         let swap_witness =
             witness_json(&[cashu::sign_schnorr_message(&secret_a, swap_message.as_bytes())]);
-        cashu::verify_p2pk_inputs(
+        cashu::verify_spending_conditions(
             &[
-                cashu::P2pkProofInput {
+                cashu::SpendingConditionProofInput {
                     secret: &secret_1,
                     signature: proof_c1,
                     witness: Some(&swap_witness),
                 },
-                cashu::P2pkProofInput { secret: &secret_2, signature: proof_c2, witness: None },
+                cashu::SpendingConditionProofInput {
+                    secret: &secret_2,
+                    signature: proof_c2,
+                    witness: None,
+                },
             ],
-            cashu::P2pkOperation::Swap { outputs: &outputs },
+            cashu::SpendingConditionOperation::Swap { outputs: &outputs },
             now,
         )
         .unwrap();
 
         assert_eq!(
-            cashu::verify_p2pk_inputs(
+            cashu::verify_spending_conditions(
                 &[
-                    cashu::P2pkProofInput {
+                    cashu::SpendingConditionProofInput {
                         secret: &secret_1,
                         signature: proof_c1,
                         witness: Some(&swap_witness),
                     },
-                    cashu::P2pkProofInput {
+                    cashu::SpendingConditionProofInput {
                         secret: "plain-secret",
                         signature: proof_c2,
                         witness: None
                     },
                 ],
-                cashu::P2pkOperation::Swap { outputs: &outputs },
+                cashu::SpendingConditionOperation::Swap { outputs: &outputs },
                 now,
             ),
-            Err(cashu::P2pkError::SignatureFlagMismatch)
+            Err(cashu::SpendingConditionError::SignatureFlagMismatch)
         );
 
         let (_, public_b) = keypair(0x56);
@@ -689,23 +752,23 @@ mod tests {
         ])
         .to_string();
         assert_eq!(
-            cashu::verify_p2pk_inputs(
+            cashu::verify_spending_conditions(
                 &[
-                    cashu::P2pkProofInput {
+                    cashu::SpendingConditionProofInput {
                         secret: &secret_1,
                         signature: proof_c1,
                         witness: Some(&swap_witness),
                     },
-                    cashu::P2pkProofInput {
+                    cashu::SpendingConditionProofInput {
                         secret: &different_data_sig_all,
                         signature: proof_c2,
                         witness: None,
                     },
                 ],
-                cashu::P2pkOperation::Swap { outputs: &outputs },
+                cashu::SpendingConditionOperation::Swap { outputs: &outputs },
                 now,
             ),
-            Err(cashu::P2pkError::SignatureFlagMismatch)
+            Err(cashu::SpendingConditionError::SignatureFlagMismatch)
         );
 
         let different_tags_sig_all = serde_json::json!([
@@ -718,41 +781,801 @@ mod tests {
         ])
         .to_string();
         assert_eq!(
-            cashu::verify_p2pk_inputs(
+            cashu::verify_spending_conditions(
                 &[
-                    cashu::P2pkProofInput {
+                    cashu::SpendingConditionProofInput {
                         secret: &secret_1,
                         signature: proof_c1,
                         witness: Some(&swap_witness),
                     },
-                    cashu::P2pkProofInput {
+                    cashu::SpendingConditionProofInput {
                         secret: &different_tags_sig_all,
                         signature: proof_c2,
                         witness: None,
                     },
                 ],
-                cashu::P2pkOperation::Swap { outputs: &outputs },
+                cashu::SpendingConditionOperation::Swap { outputs: &outputs },
                 now,
             ),
-            Err(cashu::P2pkError::SignatureFlagMismatch)
+            Err(cashu::SpendingConditionError::SignatureFlagMismatch)
         );
 
         let quote_id = "019e6d5a-2347-7000-8afa-051ae571f334";
-        let melt_outputs = [cashu::P2pkOutputInput { amount: 0, blinded_message: output_b1 }];
+        let melt_outputs =
+            [cashu::SpendingConditionOutputInput { amount: 0, blinded_message: output_b1 }];
         let melt_message =
             format!("{secret_1}{}0{}{quote_id}", proof_c1.to_hex(), output_b1.to_hex());
         let melt_witness =
             witness_json(&[cashu::sign_schnorr_message(&secret_a, melt_message.as_bytes())]);
-        cashu::verify_p2pk_inputs(
-            &[cashu::P2pkProofInput {
+        cashu::verify_spending_conditions(
+            &[cashu::SpendingConditionProofInput {
                 secret: &secret_1,
                 signature: proof_c1,
                 witness: Some(&melt_witness),
             }],
-            cashu::P2pkOperation::Melt { outputs: &melt_outputs, quote_id },
+            cashu::SpendingConditionOperation::Melt { outputs: &melt_outputs, quote_id },
             now,
         )
         .unwrap();
+    }
+
+    #[test]
+    fn nut10_unknown_kinds_fail_closed_and_non_nut10_secrets_stay_plain() {
+        let proof_c = cashu::hash_to_curve(b"nut10-proof-c").unwrap();
+        let now: i64 = 1_900_000_000;
+
+        for unknown_kind_secret in [
+            serde_json::json!(["UNKNOWN", { "nonce": "n1", "data": "d1" }]).to_string(),
+            serde_json::json!([
+                "P2SH",
+                { "nonce": "n2", "data": "d2", "tags": [["a", "b"]] }
+            ])
+            .to_string(),
+            serde_json::json!(["p2pk", { "nonce": "n3", "data": "d3" }]).to_string(),
+            serde_json::json!(["htlc", { "nonce": "n4", "data": "d4" }]).to_string(),
+            serde_json::json!(["", { "nonce": "n5", "data": "d5" }]).to_string(),
+            serde_json::json!(["FUTURE", { "nonce": "n6", "data": "d6", "tags": null }])
+                .to_string(),
+        ] {
+            assert_eq!(
+                cashu::verify_spending_conditions(
+                    &[cashu::SpendingConditionProofInput {
+                        secret: &unknown_kind_secret,
+                        signature: proof_c,
+                        witness: None,
+                    }],
+                    cashu::SpendingConditionOperation::Swap { outputs: &[] },
+                    now,
+                ),
+                Err(cashu::SpendingConditionError::UnsupportedKind),
+                "{unknown_kind_secret}"
+            );
+        }
+
+        for plain_secret in [
+            "plain-secret",
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            "42",
+            r#"{"nonce":"n","data":"d"}"#,
+            "[1, 2]",
+            r#"["only-one"]"#,
+            r#"["a", "b", "c"]"#,
+            r#"["hello", "world"]"#,
+            r#"["UNKNOWN", {"other": "value"}]"#,
+            r#"["UNKNOWN", {"nonce": "n", "data": 123}]"#,
+        ] {
+            cashu::verify_spending_conditions(
+                &[cashu::SpendingConditionProofInput {
+                    secret: plain_secret,
+                    signature: proof_c,
+                    witness: None,
+                }],
+                cashu::SpendingConditionOperation::Swap { outputs: &[] },
+                now,
+            )
+            .unwrap();
+        }
+
+        for error in [
+            cashu::SpendingConditionError::UnsupportedKind,
+            cashu::SpendingConditionError::MalformedSecret,
+            cashu::SpendingConditionError::MalformedWitness,
+            cashu::SpendingConditionError::SignatureFlagMismatch,
+            cashu::SpendingConditionError::InvalidPreimage,
+            cashu::SpendingConditionError::InsufficientSignatures,
+        ] {
+            assert_ne!(error.to_string(), "");
+        }
+    }
+
+    #[test]
+    fn nut14_spec_test_vectors() {
+        let now: i64 = 1_900_000_000;
+
+        let spec_preimage_hex = "0000000000000000000000000000000000000000000000000000000000000001";
+        let spec_hash_hex = "ec4916dd28fc4c10d78e287ca5d9cc51ee1ae73cbfde08c6b37324cbfaac8bc5";
+        let proof_c = cashu::hash_to_curve(b"spec-hash-pair").unwrap();
+        let hash_only_secret = serde_json::json!([
+            "HTLC",
+            {
+                "nonce": "da62796403af76c80cd6ce9153ed3746",
+                "data": spec_hash_hex,
+            }
+        ])
+        .to_string();
+        let hash_only_witness = serde_json::json!({ "preimage": spec_preimage_hex }).to_string();
+        cashu::verify_spending_conditions(
+            &[cashu::SpendingConditionProofInput {
+                secret: &hash_only_secret,
+                signature: proof_c,
+                witness: Some(&hash_only_witness),
+            }],
+            cashu::SpendingConditionOperation::Swap { outputs: &[] },
+            now,
+        )
+        .unwrap();
+
+        let vector_1_secret = concat!(
+            r#"["HTLC",{"nonce":"#,
+            r#""d730dd70cd7ec6e687829857de8e70aab2b970712f4dbe288343eca20e63c28c","#,
+            r#""data":"ec4916dd28fc4c10d78e287ca5d9cc51ee1ae73cbfde08c6b37324cbfaac8bc5","#,
+            r#""tags":[["pubkeys","#,
+            r#""0350cda8a1d5257dbd6ba8401a9a27384b9ab699e636e986101172167799469b14"],"#,
+            r#"["sigflag","SIG_ALL"]]}]"#,
+        );
+        let vector_1_c = cashu::Point::from_hex(
+            "03ff6567e2e6c31db5cb7189dab2b5121930086791c93899e4eff3dda61cb57273",
+        )
+        .unwrap();
+        let vector_1_b = cashu::Point::from_hex(
+            "038ec853d65ae1b79b5cdbc2774150b2cb288d6d26e12958a16fb33c32d9a86c39",
+        )
+        .unwrap();
+        let vector_1_witness = concat!(
+            r#"{"preimage":"0000000000000000000000000000000000000000000000000000000000000001","#,
+            r#""signatures":["a4c00a9ad07f9936e404494fda99a9b935c82d7c053173b304b8663124c81d4b"#,
+            r#"00f64a225f5acf41043ca52b06382722bd04ded0fbeb0fcc404eed3b24778b88"]}"#,
+        );
+        let vector_1_outputs =
+            [cashu::SpendingConditionOutputInput { amount: 2, blinded_message: vector_1_b }];
+        cashu::verify_spending_conditions(
+            &[cashu::SpendingConditionProofInput {
+                secret: vector_1_secret,
+                signature: vector_1_c,
+                witness: Some(vector_1_witness),
+            }],
+            cashu::SpendingConditionOperation::Swap { outputs: &vector_1_outputs },
+            now,
+        )
+        .unwrap();
+
+        let vector_2_secret = concat!(
+            r#"["HTLC",{"nonce":"#,
+            r#""512c4045f12fdfd6f55059669c189e040c37c1ce2f8be104ed6aec296acce4e9","#,
+            r#""data":"ec4916dd28fc4c10d78e287ca5d9cc51ee1ae73cbfde08c6b37324cbfaac8bc5","#,
+            r#""tags":[["pubkeys","#,
+            r#""03ba83defd31c63f8841d188f0d41b5bb3af1bb3c08d0ba46f8f1d26a4d45e8cad"],"#,
+            r#"["locktime","4854185133"],"#,
+            r#"["refund","#,
+            r#""032f1008a79c722e93a1b4b853f85f38283f9ef74ee4c5c91293eb1cc3c5e46e34"],"#,
+            r#"["sigflag","SIG_ALL"]]}]"#,
+        );
+        let vector_2_c = cashu::Point::from_hex(
+            "02207abeff828146f1fc3909c74613d5605bd057f16791994b3c91f045b39a6939",
+        )
+        .unwrap();
+        let vector_2_b1 = cashu::Point::from_hex(
+            "038ec853d65ae1b79b5cdbc2774150b2cb288d6d26e12958a16fb33c32d9a86c39",
+        )
+        .unwrap();
+        let vector_2_b2 = cashu::Point::from_hex(
+            "03afe7c87e32d436f0957f1d70a2bca025822a84a8623e3a33aed0a167016e0ca5",
+        )
+        .unwrap();
+        let vector_2_witness = concat!(
+            r#"{"preimage":"0000000000000000000000000000000000000000000000000000000000000001","#,
+            r#""signatures":["7816d57871bde5be2e4281065dbe5b15f641d8f1ed9437a3ae556464d6f9b8a0"#,
+            r#"a2e6660337a915f2c26dce1453a416daf682b8fb593b67a0750fce071e0759b9"]}"#,
+        );
+        let vector_2_outputs = [
+            cashu::SpendingConditionOutputInput { amount: 1, blinded_message: vector_2_b1 },
+            cashu::SpendingConditionOutputInput { amount: 1, blinded_message: vector_2_b2 },
+        ];
+        assert_eq!(
+            cashu::verify_spending_conditions(
+                &[cashu::SpendingConditionProofInput {
+                    secret: vector_2_secret,
+                    signature: vector_2_c,
+                    witness: Some(vector_2_witness),
+                }],
+                cashu::SpendingConditionOperation::Swap { outputs: &vector_2_outputs },
+                now,
+            ),
+            Err(cashu::SpendingConditionError::InsufficientSignatures)
+        );
+        assert_eq!(
+            cashu::verify_spending_conditions(
+                &[cashu::SpendingConditionProofInput {
+                    secret: vector_2_secret,
+                    signature: vector_2_c,
+                    witness: Some(vector_2_witness),
+                }],
+                cashu::SpendingConditionOperation::Swap { outputs: &vector_2_outputs },
+                4_854_185_133,
+            ),
+            Err(cashu::SpendingConditionError::InsufficientSignatures)
+        );
+        cashu::verify_spending_conditions(
+            &[cashu::SpendingConditionProofInput {
+                secret: vector_2_secret,
+                signature: vector_2_c,
+                witness: Some(vector_2_witness),
+            }],
+            cashu::SpendingConditionOperation::Swap { outputs: &vector_2_outputs },
+            4_854_185_134,
+        )
+        .unwrap();
+
+        let vector_3_secret = concat!(
+            r#"["HTLC",{"nonce":"#,
+            r#""c9b0fabb8007c0db4bef64d5d128cdcf3c79e8bb780c3294adf4c88e96c32647","#,
+            r#""data":"ec4916dd28fc4c10d78e287ca5d9cc51ee1ae73cbfde08c6b37324cbfaac8bc5","#,
+            r#""tags":[["pubkeys","#,
+            r#""039e6ec7e922abb4162235b3a42965eb11510b07b7461f6b1a17478b1c9c64d100"],"#,
+            r#"["locktime","1"],"#,
+            r#"["refund","#,
+            r#""02ce1bbd2c9a4be8029c9a6435ad601c45677f5cde81f8a7f0ed535e0039d0eb6c","#,
+            r#""03c43c00ff57f63cfa9e732f0520c342123e21331d0121139f1b636921eeec095f"],"#,
+            r#"["n_sigs_refund","2"],"#,
+            r#"["sigflag","SIG_ALL"]]}]"#,
+        );
+        let vector_3_c = cashu::Point::from_hex(
+            "0344b6f1471cf18a8cbae0e624018c816be5e3a9b04dcb7689f64173c1ae90a3a5",
+        )
+        .unwrap();
+        let vector_3_b = cashu::Point::from_hex(
+            "038ec853d65ae1b79b5cdbc2774150b2cb288d6d26e12958a16fb33c32d9a86c39",
+        )
+        .unwrap();
+        let vector_3_witness = concat!(
+            r#"{"preimage":"0000000000000000000000000000000000000000000000000000000000000001","#,
+            r#""signatures":["98e21672d409cc782c720f203d8284f0af0c8713f18167499f9f101b7050c3e6"#,
+            r#"57fb0e57478ebd8bd561c31aa6c30f4cd20ec38c73f5755b7b4ddee693bca5a5","#,
+            r#""693f40129dbf905ed9c8008081c694f72a36de354f9f4fa7a61b389cf781f62a"#,
+            r#"0ae0586612fb2eb504faaf897fefb6742309186117f4743bcebcb8e350e975e2"]}"#,
+        );
+        let vector_3_outputs =
+            [cashu::SpendingConditionOutputInput { amount: 2, blinded_message: vector_3_b }];
+        cashu::verify_spending_conditions(
+            &[cashu::SpendingConditionProofInput {
+                secret: vector_3_secret,
+                signature: vector_3_c,
+                witness: Some(vector_3_witness),
+            }],
+            cashu::SpendingConditionOperation::Swap { outputs: &vector_3_outputs },
+            now,
+        )
+        .unwrap();
+        assert_eq!(
+            cashu::verify_spending_conditions(
+                &[cashu::SpendingConditionProofInput {
+                    secret: vector_3_secret,
+                    signature: vector_3_c,
+                    witness: Some(vector_3_witness),
+                }],
+                cashu::SpendingConditionOperation::Swap { outputs: &vector_3_outputs },
+                1,
+            ),
+            Err(cashu::SpendingConditionError::InsufficientSignatures)
+        );
+    }
+
+    #[test]
+    fn htlc_pathways_sig_all_and_bounds() {
+        let (alice_secret, alice_public) = keypair(0x61);
+        let (bob_secret, bob_public) = keypair(0x62);
+        let (_carol_secret, carol_public) = keypair(0x63);
+        let (sender_one_secret, sender_one_public) = keypair(0x64);
+        let (sender_two_secret, sender_two_public) = keypair(0x65);
+        let proof_c1 = cashu::hash_to_curve(b"htlc-c1").unwrap();
+        let proof_c2 = cashu::hash_to_curve(b"htlc-c2").unwrap();
+        let output_b1 = cashu::hash_to_curve(b"htlc-b1").unwrap();
+        let now: i64 = 1_900_000_000;
+
+        let preimage_bytes = [0x42_u8; cashu::HTLC_PREIMAGE_BYTES];
+        let preimage_hex = hex_encode(&preimage_bytes);
+        let wrong_preimage_hex = hex_encode(&[0x43_u8; cashu::HTLC_PREIMAGE_BYTES]);
+        let hash_bytes: [u8; cashu::HTLC_HASH_BYTES] = sha2::Sha256::digest(preimage_bytes).into();
+        let hash_hex = hex_encode(&hash_bytes);
+
+        let preimage_only_secret = serde_json::json!([
+            "HTLC",
+            {
+                "nonce": "htlc-preimage-only",
+                "data": hash_hex,
+            }
+        ])
+        .to_string();
+        for accepted_witness in [
+            serde_json::json!({ "preimage": preimage_hex }).to_string(),
+            serde_json::json!({ "preimage": preimage_hex, "signatures": null }).to_string(),
+            serde_json::json!({ "preimage": preimage_hex, "signatures": [] }).to_string(),
+            serde_json::json!({ "preimage": preimage_hex.to_uppercase() }).to_string(),
+        ] {
+            cashu::verify_spending_conditions(
+                &[cashu::SpendingConditionProofInput {
+                    secret: &preimage_only_secret,
+                    signature: proof_c1,
+                    witness: Some(&accepted_witness),
+                }],
+                cashu::SpendingConditionOperation::Swap { outputs: &[] },
+                now,
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            cashu::verify_spending_conditions(
+                &[cashu::SpendingConditionProofInput {
+                    secret: &preimage_only_secret,
+                    signature: proof_c1,
+                    witness: None,
+                }],
+                cashu::SpendingConditionOperation::Swap { outputs: &[] },
+                now,
+            ),
+            Err(cashu::SpendingConditionError::InvalidPreimage)
+        );
+        let wrong_preimage_only_witness =
+            serde_json::json!({ "preimage": wrong_preimage_hex }).to_string();
+        assert_eq!(
+            cashu::verify_spending_conditions(
+                &[cashu::SpendingConditionProofInput {
+                    secret: &preimage_only_secret,
+                    signature: proof_c1,
+                    witness: Some(&wrong_preimage_only_witness),
+                }],
+                cashu::SpendingConditionOperation::Swap { outputs: &[] },
+                now,
+            ),
+            Err(cashu::SpendingConditionError::InvalidPreimage)
+        );
+        let max_witness_prefix = format!(r#"{{"preimage":"{preimage_hex}","pad":""#);
+        let max_witness_pad = 16_384 - max_witness_prefix.len() - 2;
+        let exact_max_witness =
+            format!(r#"{max_witness_prefix}{}"}}"#, "a".repeat(max_witness_pad));
+        assert_eq!(exact_max_witness.len(), 16_384);
+        cashu::verify_spending_conditions(
+            &[cashu::SpendingConditionProofInput {
+                secret: &preimage_only_secret,
+                signature: proof_c1,
+                witness: Some(&exact_max_witness),
+            }],
+            cashu::SpendingConditionOperation::Swap { outputs: &[] },
+            now,
+        )
+        .unwrap();
+
+        for malformed_witness in [
+            serde_json::json!({ "preimage": "" }).to_string(),
+            serde_json::json!({ "preimage": "0001" }).to_string(),
+            serde_json::json!({ "preimage": format!("{preimage_hex}00") }).to_string(),
+            serde_json::json!({ "preimage": "z".repeat(64) }).to_string(),
+            format!(r#"{max_witness_prefix}{}"}}"#, "a".repeat(max_witness_pad + 1)),
+        ] {
+            assert_eq!(
+                cashu::verify_spending_conditions(
+                    &[cashu::SpendingConditionProofInput {
+                        secret: &preimage_only_secret,
+                        signature: proof_c1,
+                        witness: Some(&malformed_witness),
+                    }],
+                    cashu::SpendingConditionOperation::Swap { outputs: &[] },
+                    now,
+                ),
+                Err(cashu::SpendingConditionError::MalformedWitness)
+            );
+        }
+
+        let locked_htlc_secret = serde_json::json!([
+            "HTLC",
+            {
+                "nonce": "htlc-locked",
+                "data": hash_hex,
+                "tags": [
+                    [
+                        "pubkeys",
+                        alice_public.to_hex(),
+                        bob_public.to_hex(),
+                        carol_public.to_hex(),
+                    ],
+                    ["n_sigs", "2"],
+                    ["locktime", (now + 60).to_string()],
+                    ["refund", sender_one_public.to_hex(), sender_two_public.to_hex()],
+                    ["n_sigs_refund", "2"],
+                ],
+            }
+        ])
+        .to_string();
+        let recv_sig_a = cashu::sign_schnorr_message(&alice_secret, locked_htlc_secret.as_bytes());
+        let recv_sig_b = cashu::sign_schnorr_message(&bob_secret, locked_htlc_secret.as_bytes());
+        let refund_sig_a =
+            cashu::sign_schnorr_message(&sender_one_secret, locked_htlc_secret.as_bytes());
+        let refund_sig_b =
+            cashu::sign_schnorr_message(&sender_two_secret, locked_htlc_secret.as_bytes());
+
+        let preimage_no_sig = serde_json::json!({ "preimage": preimage_hex }).to_string();
+        assert_eq!(
+            cashu::verify_spending_conditions(
+                &[cashu::SpendingConditionProofInput {
+                    secret: &locked_htlc_secret,
+                    signature: proof_c1,
+                    witness: Some(&preimage_no_sig),
+                }],
+                cashu::SpendingConditionOperation::Swap { outputs: &[] },
+                now,
+            ),
+            Err(cashu::SpendingConditionError::InsufficientSignatures)
+        );
+
+        let preimage_one_sig = htlc_witness_json(&preimage_hex, &[recv_sig_a]);
+        assert_eq!(
+            cashu::verify_spending_conditions(
+                &[cashu::SpendingConditionProofInput {
+                    secret: &locked_htlc_secret,
+                    signature: proof_c1,
+                    witness: Some(&preimage_one_sig),
+                }],
+                cashu::SpendingConditionOperation::Swap { outputs: &[] },
+                now,
+            ),
+            Err(cashu::SpendingConditionError::InsufficientSignatures)
+        );
+
+        let wrong_preimage_two_sigs =
+            htlc_witness_json(&wrong_preimage_hex, &[recv_sig_a, recv_sig_b]);
+        assert_eq!(
+            cashu::verify_spending_conditions(
+                &[cashu::SpendingConditionProofInput {
+                    secret: &locked_htlc_secret,
+                    signature: proof_c1,
+                    witness: Some(&wrong_preimage_two_sigs),
+                }],
+                cashu::SpendingConditionOperation::Swap { outputs: &[] },
+                now,
+            ),
+            Err(cashu::SpendingConditionError::InvalidPreimage)
+        );
+
+        let right_preimage_two_sigs = htlc_witness_json(&preimage_hex, &[recv_sig_a, recv_sig_b]);
+        cashu::verify_spending_conditions(
+            &[cashu::SpendingConditionProofInput {
+                secret: &locked_htlc_secret,
+                signature: proof_c1,
+                witness: Some(&right_preimage_two_sigs),
+            }],
+            cashu::SpendingConditionOperation::Swap { outputs: &[] },
+            now,
+        )
+        .unwrap();
+        cashu::verify_spending_conditions(
+            &[cashu::SpendingConditionProofInput {
+                secret: &locked_htlc_secret,
+                signature: proof_c1,
+                witness: Some(&right_preimage_two_sigs),
+            }],
+            cashu::SpendingConditionOperation::Swap { outputs: &[] },
+            now + 61,
+        )
+        .unwrap();
+
+        let refund_only_witness = witness_json(&[refund_sig_a, refund_sig_b]);
+        assert_eq!(
+            cashu::verify_spending_conditions(
+                &[cashu::SpendingConditionProofInput {
+                    secret: &locked_htlc_secret,
+                    signature: proof_c1,
+                    witness: Some(&refund_only_witness),
+                }],
+                cashu::SpendingConditionOperation::Swap { outputs: &[] },
+                now + 60,
+            ),
+            Err(cashu::SpendingConditionError::InvalidPreimage)
+        );
+        cashu::verify_spending_conditions(
+            &[cashu::SpendingConditionProofInput {
+                secret: &locked_htlc_secret,
+                signature: proof_c1,
+                witness: Some(&refund_only_witness),
+            }],
+            cashu::SpendingConditionOperation::Swap { outputs: &[] },
+            now + 61,
+        )
+        .unwrap();
+        let refund_null_preimage = serde_json::json!({
+            "preimage": null,
+            "signatures": [refund_sig_a.to_hex(), refund_sig_b.to_hex()],
+        })
+        .to_string();
+        cashu::verify_spending_conditions(
+            &[cashu::SpendingConditionProofInput {
+                secret: &locked_htlc_secret,
+                signature: proof_c1,
+                witness: Some(&refund_null_preimage),
+            }],
+            cashu::SpendingConditionOperation::Swap { outputs: &[] },
+            now + 61,
+        )
+        .unwrap();
+        let refund_one_sig = witness_json(&[refund_sig_a]);
+        assert_eq!(
+            cashu::verify_spending_conditions(
+                &[cashu::SpendingConditionProofInput {
+                    secret: &locked_htlc_secret,
+                    signature: proof_c1,
+                    witness: Some(&refund_one_sig),
+                }],
+                cashu::SpendingConditionOperation::Swap { outputs: &[] },
+                now + 61,
+            ),
+            Err(cashu::SpendingConditionError::InsufficientSignatures)
+        );
+
+        let expired_htlc_no_refund = serde_json::json!([
+            "HTLC",
+            {
+                "nonce": "htlc-expired-no-refund",
+                "data": hash_hex,
+                "tags": [
+                    ["pubkeys", alice_public.to_hex()],
+                    ["locktime", (now - 1).to_string()],
+                ],
+            }
+        ])
+        .to_string();
+        cashu::verify_spending_conditions(
+            &[cashu::SpendingConditionProofInput {
+                secret: &expired_htlc_no_refund,
+                signature: proof_c1,
+                witness: None,
+            }],
+            cashu::SpendingConditionOperation::Swap { outputs: &[] },
+            now,
+        )
+        .unwrap();
+
+        let htlc_all_1 = serde_json::json!([
+            "HTLC",
+            {
+                "nonce": "htlc-all-1",
+                "data": hash_hex,
+                "tags": [
+                    ["pubkeys", alice_public.to_hex()],
+                    ["sigflag", "SIG_ALL"],
+                ],
+            }
+        ])
+        .to_string();
+        let htlc_all_2 = serde_json::json!([
+            "HTLC",
+            {
+                "nonce": "htlc-all-2",
+                "data": hash_hex,
+                "tags": [
+                    ["pubkeys", alice_public.to_hex()],
+                    ["sigflag", "SIG_ALL"],
+                ],
+            }
+        ])
+        .to_string();
+        let swap_outputs =
+            [cashu::SpendingConditionOutputInput { amount: 8, blinded_message: output_b1 }];
+        let swap_message = format!(
+            "{htlc_all_1}{}{htlc_all_2}{}8{}",
+            proof_c1.to_hex(),
+            proof_c2.to_hex(),
+            output_b1.to_hex(),
+        );
+        let htlc_swap_sig = cashu::sign_schnorr_message(&alice_secret, swap_message.as_bytes());
+        let htlc_swap_witness = htlc_witness_json(&preimage_hex, &[htlc_swap_sig]);
+        cashu::verify_spending_conditions(
+            &[
+                cashu::SpendingConditionProofInput {
+                    secret: &htlc_all_1,
+                    signature: proof_c1,
+                    witness: Some(&htlc_swap_witness),
+                },
+                cashu::SpendingConditionProofInput {
+                    secret: &htlc_all_2,
+                    signature: proof_c2,
+                    witness: None,
+                },
+            ],
+            cashu::SpendingConditionOperation::Swap { outputs: &swap_outputs },
+            now,
+        )
+        .unwrap();
+
+        let p2pk_all = serde_json::json!([
+            "P2PK",
+            {
+                "nonce": "p2pk-all-mixed",
+                "data": alice_public.to_hex(),
+                "tags": [["sigflag", "SIG_ALL"]],
+            }
+        ])
+        .to_string();
+        assert_eq!(
+            cashu::verify_spending_conditions(
+                &[
+                    cashu::SpendingConditionProofInput {
+                        secret: &htlc_all_1,
+                        signature: proof_c1,
+                        witness: Some(&htlc_swap_witness),
+                    },
+                    cashu::SpendingConditionProofInput {
+                        secret: &p2pk_all,
+                        signature: proof_c2,
+                        witness: None,
+                    },
+                ],
+                cashu::SpendingConditionOperation::Swap { outputs: &swap_outputs },
+                now,
+            ),
+            Err(cashu::SpendingConditionError::SignatureFlagMismatch)
+        );
+
+        let quote_id = "019e6d5a-2347-7000-8afa-051ae571f334";
+        let melt_outputs =
+            [cashu::SpendingConditionOutputInput { amount: 0, blinded_message: output_b1 }];
+        let melt_message =
+            format!("{htlc_all_1}{}0{}{quote_id}", proof_c1.to_hex(), output_b1.to_hex());
+        let htlc_melt_sig = cashu::sign_schnorr_message(&alice_secret, melt_message.as_bytes());
+        let htlc_melt_witness = htlc_witness_json(&preimage_hex, &[htlc_melt_sig]);
+        cashu::verify_spending_conditions(
+            &[cashu::SpendingConditionProofInput {
+                secret: &htlc_all_1,
+                signature: proof_c1,
+                witness: Some(&htlc_melt_witness),
+            }],
+            cashu::SpendingConditionOperation::Melt { outputs: &melt_outputs, quote_id },
+            now,
+        )
+        .unwrap();
+        assert_eq!(
+            cashu::verify_spending_conditions(
+                &[cashu::SpendingConditionProofInput {
+                    secret: &htlc_all_1,
+                    signature: proof_c1,
+                    witness: Some(&htlc_melt_witness),
+                }],
+                cashu::SpendingConditionOperation::Melt {
+                    outputs: &melt_outputs,
+                    quote_id: "different-quote-id",
+                },
+                now,
+            ),
+            Err(cashu::SpendingConditionError::InsufficientSignatures)
+        );
+
+        let max_item_tag = "x".repeat(cashu::SPENDING_CONDITION_TAG_ITEM_BYTES_MAX);
+        let max_item_secret = serde_json::json!([
+            "HTLC",
+            {
+                "nonce": "a".repeat(256),
+                "data": hash_hex,
+                "tags": [["unknown", max_item_tag]],
+            }
+        ])
+        .to_string();
+        let valid_preimage_witness = serde_json::json!({ "preimage": preimage_hex }).to_string();
+        cashu::verify_spending_conditions(
+            &[cashu::SpendingConditionProofInput {
+                secret: &max_item_secret,
+                signature: proof_c1,
+                witness: Some(&valid_preimage_witness),
+            }],
+            cashu::SpendingConditionOperation::Swap { outputs: &[] },
+            now,
+        )
+        .unwrap();
+
+        let sixty_four_keys: Vec<String> =
+            (1_u8..=64).map(|byte| keypair(byte).1.to_hex()).collect();
+        let mut max_pubkeys_tag = vec!["pubkeys".to_owned()];
+        max_pubkeys_tag.extend(sixty_four_keys.iter().cloned());
+        let max_pubkeys_htlc = serde_json::json!([
+            "HTLC",
+            {
+                "nonce": "htlc-64-keys",
+                "data": hash_hex,
+                "tags": [max_pubkeys_tag],
+            }
+        ])
+        .to_string();
+        let first_key_sig = cashu::sign_schnorr_message(&keypair(1).0, max_pubkeys_htlc.as_bytes());
+        let first_key_witness = htlc_witness_json(&preimage_hex, &[first_key_sig]);
+        cashu::verify_spending_conditions(
+            &[cashu::SpendingConditionProofInput {
+                secret: &max_pubkeys_htlc,
+                signature: proof_c1,
+                witness: Some(&first_key_witness),
+            }],
+            cashu::SpendingConditionOperation::Swap { outputs: &[] },
+            now,
+        )
+        .unwrap();
+
+        let mut sixty_five_pubkeys_tag = vec!["pubkeys".to_owned()];
+        sixty_five_pubkeys_tag.extend(sixty_four_keys);
+        sixty_five_pubkeys_tag.push(keypair(65).1.to_hex());
+
+        for malformed_htlc in [
+            serde_json::json!(["HTLC", { "nonce": "bad-hash-short", "data": "abcd" }]).to_string(),
+            serde_json::json!([
+                "HTLC",
+                { "nonce": "bad-hash-pubkey", "data": alice_public.to_hex() }
+            ])
+            .to_string(),
+            serde_json::json!([
+                "HTLC",
+                { "nonce": "n-sigs-no-pubkeys", "data": hash_hex, "tags": [["n_sigs", "1"]] }
+            ])
+            .to_string(),
+            serde_json::json!([
+                "HTLC",
+                { "nonce": "key-only-pubkeys", "data": hash_hex, "tags": [["pubkeys"]] }
+            ])
+            .to_string(),
+            serde_json::json!([
+                "HTLC",
+                { "nonce": "a".repeat(257), "data": hash_hex }
+            ])
+            .to_string(),
+            serde_json::json!([
+                "HTLC",
+                {
+                    "nonce": "over-max-tag-item",
+                    "data": hash_hex,
+                    "tags": [[
+                        "unknown",
+                        "x".repeat(cashu::SPENDING_CONDITION_TAG_ITEM_BYTES_MAX + 1),
+                    ]],
+                }
+            ])
+            .to_string(),
+            serde_json::json!([
+                "HTLC",
+                {
+                    "nonce": "htlc-65-keys",
+                    "data": hash_hex,
+                    "tags": [sixty_five_pubkeys_tag],
+                }
+            ])
+            .to_string(),
+            serde_json::json!([
+                "HTLC",
+                {
+                    "nonce": "dup-htlc-pubkey",
+                    "data": hash_hex,
+                    "tags": [["pubkeys", alice_public.to_hex(), alice_public.to_hex()]],
+                }
+            ])
+            .to_string(),
+        ] {
+            assert_eq!(
+                cashu::verify_spending_conditions(
+                    &[cashu::SpendingConditionProofInput {
+                        secret: &malformed_htlc,
+                        signature: proof_c1,
+                        witness: None,
+                    }],
+                    cashu::SpendingConditionOperation::Swap { outputs: &[] },
+                    now,
+                ),
+                Err(cashu::SpendingConditionError::MalformedSecret),
+                "{malformed_htlc}"
+            );
+        }
     }
 
     #[test]
