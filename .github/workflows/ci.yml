@@ -261,7 +261,7 @@ jobs:
       group: publish
       queue: max
     outputs:
-      pushed-main: ${{ steps.push.outputs.pushed-main }}
+      pushed-main: ${{ steps.promote.outputs.pushed-main }}
       digest: ${{ steps.push.outputs.digest }}
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
@@ -277,12 +277,8 @@ jobs:
           target="ghcr.io/${GITHUB_REPOSITORY,,}"
           echo "$GH_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
 
-          push() {
-            docker tag "$image" "$target:$1"
-            docker push "$target:$1"
-          }
-
-          push "sha-$GITHUB_SHA"
+          docker tag "$image" "$target:sha-$GITHUB_SHA"
+          docker push "$target:sha-$GITHUB_SHA"
 
           digest=$(
             docker inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' \
@@ -296,21 +292,28 @@ jobs:
           echo "digest=${digest}" >> "$GITHUB_OUTPUT"
           echo "image=${target}" >> "$GITHUB_OUTPUT"
 
-          tip=$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)
-          if [ "$tip" = "$GITHUB_SHA" ]; then
-            push main
-            echo pushed-main=true >> "$GITHUB_OUTPUT"
-          else
-            echo "$GITHUB_SHA is no longer the tip of main, so main stays where it is"
-            echo pushed-main=false >> "$GITHUB_OUTPUT"
-          fi
-
       - name: Attest build provenance
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8
         with:
           subject-name: ${{ steps.push.outputs.image }}
           subject-digest: ${{ steps.push.outputs.digest }}
           push-to-registry: true
+
+      - name: Promote main
+        id: promote
+        env:
+          GH_TOKEN: ${{ github.token }}
+          IMAGE: ${{ steps.push.outputs.image }}
+        run: |
+          tip=$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)
+          if [ "$tip" = "$GITHUB_SHA" ]; then
+            docker tag "$IMAGE:sha-$GITHUB_SHA" "$IMAGE:main"
+            docker push "$IMAGE:main"
+            echo pushed-main=true >> "$GITHUB_OUTPUT"
+          else
+            echo "$GITHUB_SHA is no longer the tip of main, so main stays where it is"
+            echo pushed-main=false >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Publish image summary
         env:
