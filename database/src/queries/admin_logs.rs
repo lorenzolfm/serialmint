@@ -157,17 +157,10 @@ impl Commit {
     }
 }
 
-impl diesel::serialize::ToSql<crate::schema::sql_types::GitCommit, diesel::pg::Pg> for Commit {
-    fn to_sql<'bytes>(
-        &'bytes self,
-        out: &mut diesel::serialize::Output<'bytes, '_, diesel::pg::Pg>,
-    ) -> diesel::serialize::Result {
-        diesel::serialize::ToSql::<diesel::sql_types::Text, diesel::pg::Pg>::to_sql(
-            self.as_str(),
-            &mut out.reborrow(),
-        )
-    }
-}
+crate::types::sql::delegate_to_sql!(
+    Commit as crate::schema::sql_types::GitCommit => Text,
+    |value| value.as_str(),
+);
 
 pub const TRACE_ID_BYTES: usize = 16;
 
@@ -182,17 +175,10 @@ impl TraceId {
     }
 }
 
-impl diesel::serialize::ToSql<crate::schema::sql_types::TraceId, diesel::pg::Pg> for TraceId {
-    fn to_sql<'bytes>(
-        &'bytes self,
-        out: &mut diesel::serialize::Output<'bytes, '_, diesel::pg::Pg>,
-    ) -> diesel::serialize::Result {
-        diesel::serialize::ToSql::<diesel::sql_types::Binary, diesel::pg::Pg>::to_sql(
-            self.0.as_slice(),
-            &mut out.reborrow(),
-        )
-    }
-}
+crate::types::sql::delegate_to_sql!(
+    TraceId as crate::schema::sql_types::TraceId => Binary,
+    |value| value.0.as_slice(),
+);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, diesel::expression::AsExpression)]
 #[diesel(sql_type = crate::schema::sql_types::GrpcCode)]
@@ -240,17 +226,10 @@ impl From<Code> for i16 {
     }
 }
 
-impl diesel::serialize::ToSql<crate::schema::sql_types::GrpcCode, diesel::pg::Pg> for Code {
-    fn to_sql<'bytes>(
-        &'bytes self,
-        out: &mut diesel::serialize::Output<'bytes, '_, diesel::pg::Pg>,
-    ) -> diesel::serialize::Result {
-        diesel::serialize::ToSql::<diesel::sql_types::SmallInt, diesel::pg::Pg>::to_sql(
-            &i16::from(*self),
-            &mut out.reborrow(),
-        )
-    }
-}
+crate::types::sql::delegate_to_sql!(
+    Code as crate::schema::sql_types::GrpcCode => SmallInt,
+    |value| &i16::from(*value),
+);
 
 pub struct NewLog<'a> {
     pub admin_session_id: Option<crate::types::AdminSessionId>,

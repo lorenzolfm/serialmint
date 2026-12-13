@@ -71,27 +71,15 @@ impl TryFrom<uuid::Uuid> for Uuidv7 {
     }
 }
 
-impl diesel::serialize::ToSql<crate::schema::sql_types::Uuidv7, diesel::pg::Pg> for Uuidv7 {
-    fn to_sql<'bytes>(
-        &'bytes self,
-        out: &mut diesel::serialize::Output<'bytes, '_, diesel::pg::Pg>,
-    ) -> diesel::serialize::Result {
-        diesel::serialize::ToSql::<diesel::sql_types::Uuid, diesel::pg::Pg>::to_sql(
-            &self.0,
-            &mut out.reborrow(),
-        )
-    }
-}
+crate::types::sql::delegate_to_sql!(
+    Uuidv7 as crate::schema::sql_types::Uuidv7 => Uuid,
+    |value| &value.0,
+);
 
-impl diesel::deserialize::FromSql<crate::schema::sql_types::Uuidv7, diesel::pg::Pg> for Uuidv7 {
-    fn from_sql(bytes: diesel::pg::PgValue<'_>) -> diesel::deserialize::Result<Self> {
-        let uuid: uuid::Uuid = diesel::deserialize::FromSql::<
-            diesel::sql_types::Uuid,
-            diesel::pg::Pg,
-        >::from_sql(bytes)?;
-        Self::try_from(uuid).map_err(|error| format!("a uuidv7 that {error}").into())
-    }
-}
+crate::types::sql::delegate_from_sql!(
+    Uuidv7 as crate::schema::sql_types::Uuidv7 => Uuid(uuid::Uuid),
+    try_from "a uuidv7 that",
+);
 
 #[cfg(test)]
 mod tests {

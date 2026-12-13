@@ -72,32 +72,15 @@ impl TryFrom<String> for ProofSecret {
     }
 }
 
-impl diesel::serialize::ToSql<crate::schema::sql_types::CashuProofSecret, diesel::pg::Pg>
-    for ProofSecret
-{
-    fn to_sql<'bytes>(
-        &'bytes self,
-        out: &mut diesel::serialize::Output<'bytes, '_, diesel::pg::Pg>,
-    ) -> diesel::serialize::Result {
-        diesel::serialize::ToSql::<diesel::sql_types::Text, diesel::pg::Pg>::to_sql(
-            self.as_str(),
-            &mut out.reborrow(),
-        )
-    }
-}
+crate::types::sql::delegate_to_sql!(
+    ProofSecret as crate::schema::sql_types::CashuProofSecret => Text,
+    |value| value.as_str(),
+);
 
-impl diesel::deserialize::FromSql<crate::schema::sql_types::CashuProofSecret, diesel::pg::Pg>
-    for ProofSecret
-{
-    fn from_sql(bytes: diesel::pg::PgValue<'_>) -> diesel::deserialize::Result<Self> {
-        let text: String =
-            diesel::deserialize::FromSql::<diesel::sql_types::Text, diesel::pg::Pg>::from_sql(
-                bytes,
-            )?;
-        Self::try_from(text)
-            .map_err(|error| format!("a cashu_proof_secret that is invalid: {error}").into())
-    }
-}
+crate::types::sql::delegate_from_sql!(
+    ProofSecret as crate::schema::sql_types::CashuProofSecret => Text(String),
+    try_from "a cashu_proof_secret that is invalid:",
+);
 
 #[derive(
     Debug, Clone, PartialEq, diesel::expression::AsExpression, diesel::deserialize::FromSqlRow,
@@ -125,32 +108,15 @@ impl TryFrom<String> for ProofWitness {
     }
 }
 
-impl diesel::serialize::ToSql<crate::schema::sql_types::CashuProofWitness, diesel::pg::Pg>
-    for ProofWitness
-{
-    fn to_sql<'bytes>(
-        &'bytes self,
-        out: &mut diesel::serialize::Output<'bytes, '_, diesel::pg::Pg>,
-    ) -> diesel::serialize::Result {
-        diesel::serialize::ToSql::<diesel::sql_types::Text, diesel::pg::Pg>::to_sql(
-            &*self.0,
-            &mut out.reborrow(),
-        )
-    }
-}
+crate::types::sql::delegate_to_sql!(
+    ProofWitness as crate::schema::sql_types::CashuProofWitness => Text,
+    |value| &*value.0,
+);
 
-impl diesel::deserialize::FromSql<crate::schema::sql_types::CashuProofWitness, diesel::pg::Pg>
-    for ProofWitness
-{
-    fn from_sql(bytes: diesel::pg::PgValue<'_>) -> diesel::deserialize::Result<Self> {
-        let text: String =
-            diesel::deserialize::FromSql::<diesel::sql_types::Text, diesel::pg::Pg>::from_sql(
-                bytes,
-            )?;
-        Self::try_from(text)
-            .map_err(|error| format!("a cashu_proof_witness that is invalid: {error}").into())
-    }
-}
+crate::types::sql::delegate_from_sql!(
+    ProofWitness as crate::schema::sql_types::CashuProofWitness => Text(String),
+    try_from "a cashu_proof_witness that is invalid:",
+);
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct HashedProofSecret {

@@ -63,29 +63,15 @@ impl TryFrom<String> for Name {
     }
 }
 
-impl diesel::serialize::ToSql<crate::schema::sql_types::AdminPasskeyName, diesel::pg::Pg> for Name {
-    fn to_sql<'bytes>(
-        &'bytes self,
-        out: &mut diesel::serialize::Output<'bytes, '_, diesel::pg::Pg>,
-    ) -> diesel::serialize::Result {
-        diesel::serialize::ToSql::<diesel::sql_types::Text, diesel::pg::Pg>::to_sql(
-            self.0.as_str(),
-            &mut out.reborrow(),
-        )
-    }
-}
+crate::types::sql::delegate_to_sql!(
+    Name as crate::schema::sql_types::AdminPasskeyName => Text,
+    |value| value.0.as_str(),
+);
 
-impl diesel::deserialize::FromSql<crate::schema::sql_types::AdminPasskeyName, diesel::pg::Pg>
-    for Name
-{
-    fn from_sql(bytes: diesel::pg::PgValue<'_>) -> diesel::deserialize::Result<Self> {
-        let text: String =
-            diesel::deserialize::FromSql::<diesel::sql_types::Text, diesel::pg::Pg>::from_sql(
-                bytes,
-            )?;
-        Self::try_from(text).map_err(|error| format!("an admin_passkey_name: {error}").into())
-    }
-}
+crate::types::sql::delegate_from_sql!(
+    Name as crate::schema::sql_types::AdminPasskeyName => Text(String),
+    try_from "an admin_passkey_name:",
+);
 
 #[derive(
     Debug, Clone, PartialEq, Eq, diesel::expression::AsExpression, diesel::deserialize::FromSqlRow,
@@ -93,69 +79,41 @@ impl diesel::deserialize::FromSql<crate::schema::sql_types::AdminPasskeyName, di
 #[diesel(sql_type = crate::schema::sql_types::WebauthnCredentialId)]
 struct StoredCredentialId(webauthn::CredentialId);
 
-impl diesel::serialize::ToSql<crate::schema::sql_types::WebauthnCredentialId, diesel::pg::Pg>
-    for StoredCredentialId
-{
-    fn to_sql<'bytes>(
-        &'bytes self,
-        out: &mut diesel::serialize::Output<'bytes, '_, diesel::pg::Pg>,
-    ) -> diesel::serialize::Result {
-        diesel::serialize::ToSql::<diesel::sql_types::Binary, diesel::pg::Pg>::to_sql(
-            self.0.expose(),
-            &mut out.reborrow(),
-        )
-    }
-}
+crate::types::sql::delegate_to_sql!(
+    StoredCredentialId as crate::schema::sql_types::WebauthnCredentialId => Binary,
+    |value| value.0.expose(),
+);
 
-impl diesel::deserialize::FromSql<crate::schema::sql_types::WebauthnCredentialId, diesel::pg::Pg>
-    for StoredCredentialId
-{
-    fn from_sql(bytes: diesel::pg::PgValue<'_>) -> diesel::deserialize::Result<Self> {
-        let bytes: Vec<u8> = diesel::deserialize::FromSql::<
-            diesel::sql_types::Binary,
-            diesel::pg::Pg,
-        >::from_sql(bytes)?;
+crate::types::sql::delegate_from_sql!(
+    StoredCredentialId as crate::schema::sql_types::WebauthnCredentialId => Binary(Vec<u8>),
+    |bytes| {
         let id = webauthn::CredentialId::from_bytes(&bytes)
             .map_err(|error| format!("a webauthn_credential_id: {error}"))?;
         Ok(Self(id))
-    }
-}
+    },
+);
 
 #[derive(Debug, Clone, PartialEq, Eq, diesel::expression::AsExpression)]
 #[diesel(sql_type = crate::schema::sql_types::WebauthnPublicKey)]
 struct StoredPublicKey(Box<[u8]>);
 
-impl diesel::serialize::ToSql<crate::schema::sql_types::WebauthnPublicKey, diesel::pg::Pg>
-    for StoredPublicKey
-{
-    fn to_sql<'bytes>(
-        &'bytes self,
-        out: &mut diesel::serialize::Output<'bytes, '_, diesel::pg::Pg>,
-    ) -> diesel::serialize::Result {
-        diesel::serialize::ToSql::<diesel::sql_types::Binary, diesel::pg::Pg>::to_sql(
-            &*self.0,
-            &mut out.reborrow(),
-        )
-    }
-}
+crate::types::sql::delegate_to_sql!(
+    StoredPublicKey as crate::schema::sql_types::WebauthnPublicKey => Binary,
+    |value| &*value.0,
+);
 
 #[derive(diesel::deserialize::FromSqlRow)]
 #[diesel(sql_type = crate::schema::sql_types::WebauthnPublicKey)]
 struct ReadPublicKey(webauthn::PublicKey);
 
-impl diesel::deserialize::FromSql<crate::schema::sql_types::WebauthnPublicKey, diesel::pg::Pg>
-    for ReadPublicKey
-{
-    fn from_sql(bytes: diesel::pg::PgValue<'_>) -> diesel::deserialize::Result<Self> {
-        let bytes: Vec<u8> = diesel::deserialize::FromSql::<
-            diesel::sql_types::Binary,
-            diesel::pg::Pg,
-        >::from_sql(bytes)?;
+crate::types::sql::delegate_from_sql!(
+    ReadPublicKey as crate::schema::sql_types::WebauthnPublicKey => Binary(Vec<u8>),
+    |bytes| {
         let key = webauthn::PublicKey::from_cose(&bytes)
             .map_err(|error| format!("a webauthn_public_key: {error}"))?;
         Ok(Self(key))
-    }
-}
+    },
+);
 
 #[derive(
     Debug,
@@ -169,34 +127,19 @@ impl diesel::deserialize::FromSql<crate::schema::sql_types::WebauthnPublicKey, d
 #[diesel(sql_type = crate::schema::sql_types::WebauthnCounter)]
 struct StoredCounter(webauthn::Counter);
 
-impl diesel::deserialize::FromSql<crate::schema::sql_types::WebauthnCounter, diesel::pg::Pg>
-    for StoredCounter
-{
-    fn from_sql(bytes: diesel::pg::PgValue<'_>) -> diesel::deserialize::Result<Self> {
-        let counter: i64 =
-            diesel::deserialize::FromSql::<diesel::sql_types::BigInt, diesel::pg::Pg>::from_sql(
-                bytes,
-            )?;
+crate::types::sql::delegate_from_sql!(
+    StoredCounter as crate::schema::sql_types::WebauthnCounter => BigInt(i64),
+    |counter| {
         let counter =
             u32::try_from(counter).map_err(|_| format!("a webauthn_counter: {counter}"))?;
         Ok(Self(webauthn::Counter::from(counter)))
-    }
-}
+    },
+);
 
-impl diesel::serialize::ToSql<crate::schema::sql_types::WebauthnCounter, diesel::pg::Pg>
-    for StoredCounter
-{
-    fn to_sql<'bytes>(
-        &'bytes self,
-        out: &mut diesel::serialize::Output<'bytes, '_, diesel::pg::Pg>,
-    ) -> diesel::serialize::Result {
-        let counter = i64::from(u32::from(self.0));
-        diesel::serialize::ToSql::<diesel::sql_types::BigInt, diesel::pg::Pg>::to_sql(
-            &counter,
-            &mut out.reborrow(),
-        )
-    }
-}
+crate::types::sql::delegate_to_sql!(
+    StoredCounter as crate::schema::sql_types::WebauthnCounter => BigInt,
+    |value| &i64::from(u32::from(value.0)),
+);
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
 #[diesel(table_name = crate::schema::admin_user_passkeys, check_for_backend(diesel::pg::Pg))]

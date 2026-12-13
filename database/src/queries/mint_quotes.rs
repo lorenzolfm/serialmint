@@ -6,7 +6,6 @@ use diesel::expression_methods::ExpressionMethods as _;
 use diesel::expression_methods::NullableExpressionMethods as _;
 use diesel::query_dsl::QueryDsl as _;
 use sha2::Digest as _;
-use std::io::Write as _;
 
 pub const DIGEST_BYTES: usize = 32;
 
@@ -68,32 +67,20 @@ impl QuoteDigest {
     }
 }
 
-impl diesel::serialize::ToSql<crate::schema::sql_types::Sha256, diesel::pg::Pg> for QuoteDigest {
-    fn to_sql<'bytes>(
-        &'bytes self,
-        out: &mut diesel::serialize::Output<'bytes, '_, diesel::pg::Pg>,
-    ) -> diesel::serialize::Result {
-        diesel::serialize::ToSql::<diesel::sql_types::Binary, diesel::pg::Pg>::to_sql(
-            self.0.as_slice(),
-            &mut out.reborrow(),
-        )
-    }
-}
+crate::types::sql::delegate_to_sql!(
+    QuoteDigest as crate::schema::sql_types::Sha256 => Binary,
+    |value| value.0.as_slice(),
+);
 
-impl diesel::deserialize::FromSql<crate::schema::sql_types::Sha256, diesel::pg::Pg>
-    for QuoteDigest
-{
-    fn from_sql(bytes: diesel::pg::PgValue<'_>) -> diesel::deserialize::Result<Self> {
-        let raw: Vec<u8> =
-            diesel::deserialize::FromSql::<diesel::sql_types::Binary, diesel::pg::Pg>::from_sql(
-                bytes,
-            )?;
+crate::types::sql::delegate_from_sql!(
+    QuoteDigest as crate::schema::sql_types::Sha256 => Binary(Vec<u8>),
+    |raw| {
         let array: [u8; DIGEST_BYTES] = raw.try_into().map_err(|raw: Vec<u8>| {
             format!("a quote_sha256 of {} bytes, where sha256 is {DIGEST_BYTES}", raw.len())
         })?;
         Ok(Self(array))
-    }
-}
+    },
+);
 
 #[derive(
     Clone,
@@ -130,32 +117,20 @@ impl PaymentHash {
     }
 }
 
-impl diesel::serialize::ToSql<crate::schema::sql_types::Sha256, diesel::pg::Pg> for PaymentHash {
-    fn to_sql<'bytes>(
-        &'bytes self,
-        out: &mut diesel::serialize::Output<'bytes, '_, diesel::pg::Pg>,
-    ) -> diesel::serialize::Result {
-        diesel::serialize::ToSql::<diesel::sql_types::Binary, diesel::pg::Pg>::to_sql(
-            self.0.as_slice(),
-            &mut out.reborrow(),
-        )
-    }
-}
+crate::types::sql::delegate_to_sql!(
+    PaymentHash as crate::schema::sql_types::Sha256 => Binary,
+    |value| value.0.as_slice(),
+);
 
-impl diesel::deserialize::FromSql<crate::schema::sql_types::Sha256, diesel::pg::Pg>
-    for PaymentHash
-{
-    fn from_sql(bytes: diesel::pg::PgValue<'_>) -> diesel::deserialize::Result<Self> {
-        let raw: Vec<u8> =
-            diesel::deserialize::FromSql::<diesel::sql_types::Binary, diesel::pg::Pg>::from_sql(
-                bytes,
-            )?;
+crate::types::sql::delegate_from_sql!(
+    PaymentHash as crate::schema::sql_types::Sha256 => Binary(Vec<u8>),
+    |raw| {
         let array: [u8; DIGEST_BYTES] = raw.try_into().map_err(|raw: Vec<u8>| {
             format!("a payment_hash of {} bytes, where sha256 is {DIGEST_BYTES}", raw.len())
         })?;
         Ok(Self(array))
-    }
-}
+    },
+);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Bolt11InvoiceError {
@@ -283,27 +258,15 @@ fn is_valid_bolt11(text: &str) -> bool {
     !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit())
 }
 
-impl diesel::serialize::ToSql<crate::schema::sql_types::Bolt11, diesel::pg::Pg> for Bolt11Invoice {
-    fn to_sql<'bytes>(
-        &'bytes self,
-        out: &mut diesel::serialize::Output<'bytes, '_, diesel::pg::Pg>,
-    ) -> diesel::serialize::Result {
-        out.write_all(self.0.as_bytes())?;
-        Ok(diesel::serialize::IsNull::No)
-    }
-}
+crate::types::sql::delegate_to_sql!(
+    Bolt11Invoice as crate::schema::sql_types::Bolt11 => Text,
+    |value| value.0.as_str(),
+);
 
-impl diesel::deserialize::FromSql<crate::schema::sql_types::Bolt11, diesel::pg::Pg>
-    for Bolt11Invoice
-{
-    fn from_sql(bytes: diesel::pg::PgValue<'_>) -> diesel::deserialize::Result<Self> {
-        let raw: String =
-            diesel::deserialize::FromSql::<diesel::sql_types::Text, diesel::pg::Pg>::from_sql(
-                bytes,
-            )?;
-        Self::new(raw).map_err(|error| format!("a bolt11 that is invalid: {error}").into())
-    }
-}
+crate::types::sql::delegate_from_sql!(
+    Bolt11Invoice as crate::schema::sql_types::Bolt11 => Text(String),
+    |raw| Self::new(raw).map_err(|error| format!("a bolt11 that is invalid: {error}").into()),
+);
 
 #[derive(Debug, PartialEq)]
 pub enum QuoteDescriptionError {

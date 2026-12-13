@@ -82,34 +82,20 @@ impl PaymentPreimage {
     }
 }
 
-impl diesel::serialize::ToSql<crate::schema::sql_types::PaymentPreimage, diesel::pg::Pg>
-    for PaymentPreimage
-{
-    fn to_sql<'bytes>(
-        &'bytes self,
-        out: &mut diesel::serialize::Output<'bytes, '_, diesel::pg::Pg>,
-    ) -> diesel::serialize::Result {
-        diesel::serialize::ToSql::<diesel::sql_types::Binary, diesel::pg::Pg>::to_sql(
-            self.0.as_slice(),
-            &mut out.reborrow(),
-        )
-    }
-}
+crate::types::sql::delegate_to_sql!(
+    PaymentPreimage as crate::schema::sql_types::PaymentPreimage => Binary,
+    |value| value.0.as_slice(),
+);
 
-impl diesel::deserialize::FromSql<crate::schema::sql_types::PaymentPreimage, diesel::pg::Pg>
-    for PaymentPreimage
-{
-    fn from_sql(bytes: diesel::pg::PgValue<'_>) -> diesel::deserialize::Result<Self> {
-        let raw: Vec<u8> =
-            diesel::deserialize::FromSql::<diesel::sql_types::Binary, diesel::pg::Pg>::from_sql(
-                bytes,
-            )?;
+crate::types::sql::delegate_from_sql!(
+    PaymentPreimage as crate::schema::sql_types::PaymentPreimage => Binary(Vec<u8>),
+    |raw| {
         let array: [u8; PREIMAGE_BYTES] = raw.try_into().map_err(|raw: Vec<u8>| {
             format!("a preimage of {} bytes, where payment_preimage is {PREIMAGE_BYTES}", raw.len())
         })?;
         Ok(Self(array))
-    }
-}
+    },
+);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MeltQuoteState {

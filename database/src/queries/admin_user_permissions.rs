@@ -96,19 +96,14 @@ impl diesel::serialize::ToSql<crate::schema::sql_types::AdminPermissionMethod, d
     }
 }
 
-impl diesel::deserialize::FromSql<crate::schema::sql_types::AdminPermissionMethod, diesel::pg::Pg>
-    for PermissionMethod
-{
-    fn from_sql(bytes: diesel::pg::PgValue<'_>) -> diesel::deserialize::Result<Self> {
-        let path: String =
-            diesel::deserialize::FromSql::<diesel::sql_types::Text, diesel::pg::Pg>::from_sql(
-                bytes,
-            )?;
+crate::types::sql::delegate_from_sql!(
+    PermissionMethod as crate::schema::sql_types::AdminPermissionMethod => Text(String),
+    |path| {
         let name = crate::queries::admin_logs::Method::name_of_stored_path(&path);
         let found = name.and_then(Self::named);
         found.ok_or_else(|| format!("{path}: the path of a permissioned RPC").into())
-    }
-}
+    },
+);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, diesel::expression::AsExpression)]
 #[diesel(sql_type = crate::schema::sql_types::AdminPermissionMethod)]

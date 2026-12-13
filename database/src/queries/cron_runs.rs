@@ -1,6 +1,5 @@
 use crate::Run as _;
 use diesel::expression_methods::ExpressionMethods as _;
-use std::io::Write as _;
 
 use diesel::query_dsl::QueryDsl as _;
 
@@ -60,17 +59,10 @@ impl<'a> KeyName<'a> {
     }
 }
 
-impl diesel::serialize::ToSql<crate::schema::sql_types::CronKey, diesel::pg::Pg> for Key {
-    fn to_sql<'bytes>(
-        &'bytes self,
-        out: &mut diesel::serialize::Output<'bytes, '_, diesel::pg::Pg>,
-    ) -> diesel::serialize::Result {
-        diesel::serialize::ToSql::<diesel::sql_types::Text, diesel::pg::Pg>::to_sql(
-            self.0,
-            &mut out.reborrow(),
-        )
-    }
-}
+crate::types::sql::delegate_to_sql!(
+    Key as crate::schema::sql_types::CronKey => Text,
+    |value| value.0,
+);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Interval(std::time::Duration);
@@ -146,17 +138,10 @@ impl std::ops::Deref for CronError {
     }
 }
 
-impl diesel::serialize::ToSql<crate::schema::sql_types::CronError, diesel::pg::Pg> for CronError {
-    fn to_sql<'bytes>(
-        &'bytes self,
-        out: &mut diesel::serialize::Output<'bytes, '_, diesel::pg::Pg>,
-    ) -> diesel::serialize::Result {
-        diesel::serialize::ToSql::<diesel::sql_types::Text, diesel::pg::Pg>::to_sql(
-            self.0.as_str(),
-            &mut out.reborrow(),
-        )
-    }
-}
+crate::types::sql::delegate_to_sql!(
+    CronError as crate::schema::sql_types::CronError => Text,
+    |value| value.0.as_str(),
+);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, diesel::expression::AsExpression)]
 #[diesel(sql_type = crate::schema::sql_types::CronOutcome)]
@@ -179,15 +164,9 @@ impl Outcome {
     }
 }
 
-impl diesel::serialize::ToSql<crate::schema::sql_types::CronOutcome, diesel::pg::Pg> for Outcome {
-    fn to_sql<'bytes>(
-        &'bytes self,
-        out: &mut diesel::serialize::Output<'bytes, '_, diesel::pg::Pg>,
-    ) -> diesel::serialize::Result {
-        out.write_all(self.label().as_bytes())?;
-        Ok(diesel::serialize::IsNull::No)
-    }
-}
+crate::types::sql::enum_to_sql!(Outcome as crate::schema::sql_types::CronOutcome, |outcome| {
+    outcome.label()
+},);
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Ended {

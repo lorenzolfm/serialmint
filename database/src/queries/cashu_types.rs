@@ -61,36 +61,21 @@ impl Denomination {
     }
 }
 
-impl diesel::serialize::ToSql<crate::schema::sql_types::CashuDenomination, diesel::pg::Pg>
-    for Denomination
-{
-    fn to_sql<'bytes>(
-        &'bytes self,
-        out: &mut diesel::serialize::Output<'bytes, '_, diesel::pg::Pg>,
-    ) -> diesel::serialize::Result {
-        let value =
-            i64::try_from(self.0).unwrap_or_else(|_| unreachable!("DENOMINATION_MAX fits in i64"));
-        diesel::serialize::ToSql::<diesel::sql_types::BigInt, diesel::pg::Pg>::to_sql(
-            &value,
-            &mut out.reborrow(),
-        )
-    }
-}
+crate::types::sql::delegate_to_sql!(
+    Denomination as crate::schema::sql_types::CashuDenomination => BigInt,
+    |value| &i64::try_from(value.0)
+        .unwrap_or_else(|_| unreachable!("DENOMINATION_MAX fits in i64")),
+);
 
-impl diesel::deserialize::FromSql<crate::schema::sql_types::CashuDenomination, diesel::pg::Pg>
-    for Denomination
-{
-    fn from_sql(bytes: diesel::pg::PgValue<'_>) -> diesel::deserialize::Result<Self> {
-        let raw: i64 =
-            diesel::deserialize::FromSql::<diesel::sql_types::BigInt, diesel::pg::Pg>::from_sql(
-                bytes,
-            )?;
+crate::types::sql::delegate_from_sql!(
+    Denomination as crate::schema::sql_types::CashuDenomination => BigInt(i64),
+    |raw| {
         let value = u64::try_from(raw)
             .map_err(|_| format!("a cashu_denomination that is negative: {raw}"))?;
         Self::new(value)
             .map_err(|error| format!("a cashu_denomination that is invalid: {error}").into())
-    }
-}
+    },
+);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BatchTooLargeError {
@@ -233,19 +218,14 @@ impl diesel::serialize::ToSql<crate::schema::sql_types::CashuPoint, diesel::pg::
     }
 }
 
-impl diesel::deserialize::FromSql<crate::schema::sql_types::CashuPoint, diesel::pg::Pg>
-    for StoredPoint
-{
-    fn from_sql(bytes: diesel::pg::PgValue<'_>) -> diesel::deserialize::Result<Self> {
-        let raw: Vec<u8> =
-            diesel::deserialize::FromSql::<diesel::sql_types::Binary, diesel::pg::Pg>::from_sql(
-                bytes,
-            )?;
+crate::types::sql::delegate_from_sql!(
+    StoredPoint as crate::schema::sql_types::CashuPoint => Binary(Vec<u8>),
+    |raw| {
         cashu::Point::from_compressed_bytes(&raw)
             .map(Self)
             .map_err(|error| format!("a cashu_point that is invalid: {error}").into())
-    }
-}
+    },
+);
 
 #[derive(
     Debug,
@@ -271,19 +251,14 @@ impl diesel::serialize::ToSql<crate::schema::sql_types::CashuScalar, diesel::pg:
     }
 }
 
-impl diesel::deserialize::FromSql<crate::schema::sql_types::CashuScalar, diesel::pg::Pg>
-    for StoredScalar
-{
-    fn from_sql(bytes: diesel::pg::PgValue<'_>) -> diesel::deserialize::Result<Self> {
-        let raw: Vec<u8> =
-            diesel::deserialize::FromSql::<diesel::sql_types::Binary, diesel::pg::Pg>::from_sql(
-                bytes,
-            )?;
+crate::types::sql::delegate_from_sql!(
+    StoredScalar as crate::schema::sql_types::CashuScalar => Binary(Vec<u8>),
+    |raw| {
         cashu::Scalar::from_bytes(&raw)
             .map(Self)
             .map_err(|error| format!("a cashu_scalar that is invalid: {error}").into())
-    }
-}
+    },
+);
 
 pub const REQUEST_DIGEST_BYTES: usize = 32;
 
@@ -317,26 +292,14 @@ impl RequestDigest {
     }
 }
 
-impl diesel::serialize::ToSql<crate::schema::sql_types::Sha256, diesel::pg::Pg> for RequestDigest {
-    fn to_sql<'bytes>(
-        &'bytes self,
-        out: &mut diesel::serialize::Output<'bytes, '_, diesel::pg::Pg>,
-    ) -> diesel::serialize::Result {
-        diesel::serialize::ToSql::<diesel::sql_types::Binary, diesel::pg::Pg>::to_sql(
-            self.0.as_slice(),
-            &mut out.reborrow(),
-        )
-    }
-}
+crate::types::sql::delegate_to_sql!(
+    RequestDigest as crate::schema::sql_types::Sha256 => Binary,
+    |value| value.0.as_slice(),
+);
 
-impl diesel::deserialize::FromSql<crate::schema::sql_types::Sha256, diesel::pg::Pg>
-    for RequestDigest
-{
-    fn from_sql(bytes: diesel::pg::PgValue<'_>) -> diesel::deserialize::Result<Self> {
-        let raw: Vec<u8> =
-            diesel::deserialize::FromSql::<diesel::sql_types::Binary, diesel::pg::Pg>::from_sql(
-                bytes,
-            )?;
+crate::types::sql::delegate_from_sql!(
+    RequestDigest as crate::schema::sql_types::Sha256 => Binary(Vec<u8>),
+    |raw| {
         let array: [u8; REQUEST_DIGEST_BYTES] = raw.try_into().map_err(|raw: Vec<u8>| {
             format!(
                 "a request_digest of {} bytes, where sha256 is {REQUEST_DIGEST_BYTES}",
@@ -344,5 +307,5 @@ impl diesel::deserialize::FromSql<crate::schema::sql_types::Sha256, diesel::pg::
             )
         })?;
         Ok(Self(array))
-    }
-}
+    },
+);

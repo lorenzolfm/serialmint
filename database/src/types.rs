@@ -1,6 +1,7 @@
 mod bytea;
 mod ids;
 mod integer;
+pub(crate) mod sql;
 mod tautology;
 mod text;
 mod uuidv7;

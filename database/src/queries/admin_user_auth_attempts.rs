@@ -67,26 +67,20 @@ enum Kind {
     RotateKeyset,
 }
 
-impl diesel::serialize::ToSql<crate::schema::sql_types::AdminAuthKind, diesel::pg::Pg> for Kind {
-    fn to_sql<'bytes>(
-        &'bytes self,
-        out: &mut diesel::serialize::Output<'bytes, '_, diesel::pg::Pg>,
-    ) -> diesel::serialize::Result {
-        let label = match self {
-            Self::SignIn => "sign_in",
-            Self::ChangePassword => "change_password",
-            Self::ConfirmTotp => "confirm_totp",
-            Self::RemoveTotp => "remove_totp",
-            Self::GrantPermission => "grant_permission",
-            Self::RevokePermission => "revoke_permission",
-            Self::AddPasskey => "add_passkey",
-            Self::RemovePasskey => "remove_passkey",
-            Self::RotateKeyset => "rotate_keyset",
-        };
-        out.write_all(label.as_bytes())?;
-        Ok(diesel::serialize::IsNull::No)
-    }
-}
+crate::types::sql::enum_to_sql!(
+    Kind as crate::schema::sql_types::AdminAuthKind,
+    {
+        Self::SignIn => "sign_in",
+        Self::ChangePassword => "change_password",
+        Self::ConfirmTotp => "confirm_totp",
+        Self::RemoveTotp => "remove_totp",
+        Self::GrantPermission => "grant_permission",
+        Self::RevokePermission => "revoke_permission",
+        Self::AddPasskey => "add_passkey",
+        Self::RemovePasskey => "remove_passkey",
+        Self::RotateKeyset => "rotate_keyset",
+    },
+);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Method {
@@ -114,23 +108,15 @@ enum StoredMethod {
     Passkey,
 }
 
-impl diesel::serialize::ToSql<crate::schema::sql_types::AdminAuthMethod, diesel::pg::Pg>
-    for StoredMethod
-{
-    fn to_sql<'bytes>(
-        &'bytes self,
-        out: &mut diesel::serialize::Output<'bytes, '_, diesel::pg::Pg>,
-    ) -> diesel::serialize::Result {
-        let label = match self {
-            Self::Password => "password",
-            Self::PasswordAndTotp => "password_and_totp",
-            Self::PasswordAndRecoveryCode => "password_and_recovery_code",
-            Self::Passkey => "passkey",
-        };
-        out.write_all(label.as_bytes())?;
-        Ok(diesel::serialize::IsNull::No)
-    }
-}
+crate::types::sql::enum_to_sql!(
+    StoredMethod as crate::schema::sql_types::AdminAuthMethod,
+    {
+        Self::Password => "password",
+        Self::PasswordAndTotp => "password_and_totp",
+        Self::PasswordAndRecoveryCode => "password_and_recovery_code",
+        Self::Passkey => "passkey",
+    },
+);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Passed {
@@ -432,27 +418,19 @@ impl Attempt<Confirmation> {
     }
 }
 
-impl diesel::serialize::ToSql<crate::schema::sql_types::AdminAuthOutcome, diesel::pg::Pg>
-    for sealed::StoredOutcome
-{
-    fn to_sql<'bytes>(
-        &'bytes self,
-        out: &mut diesel::serialize::Output<'bytes, '_, diesel::pg::Pg>,
-    ) -> diesel::serialize::Result {
-        let label = match self {
-            Self::Succeeded => "succeeded",
-            Self::WrongPassword => "wrong_password",
-            Self::WrongSecondFactor => "wrong_second_factor",
-            Self::MissingSecondFactor => "missing_second_factor",
-            Self::WrongPasskey => "wrong_passkey",
-            Self::LockedOut => "locked_out",
-            Self::Deactivated => "deactivated",
-            Self::NoAdmin => "no_admin",
-        };
-        out.write_all(label.as_bytes())?;
-        Ok(diesel::serialize::IsNull::No)
-    }
-}
+crate::types::sql::enum_to_sql!(
+    sealed::StoredOutcome as crate::schema::sql_types::AdminAuthOutcome,
+    {
+        Self::Succeeded => "succeeded",
+        Self::WrongPassword => "wrong_password",
+        Self::WrongSecondFactor => "wrong_second_factor",
+        Self::MissingSecondFactor => "missing_second_factor",
+        Self::WrongPasskey => "wrong_passkey",
+        Self::LockedOut => "locked_out",
+        Self::Deactivated => "deactivated",
+        Self::NoAdmin => "no_admin",
+    },
+);
 
 pub const FAILURES_TO_LOCK_OUT: u16 = 5;
 
