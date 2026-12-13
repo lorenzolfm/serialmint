@@ -541,6 +541,67 @@ async fn proofs_and_blind_signatures_round_trip_and_reject_duplicate_primary_key
         }
     );
 
+    let mut odd_y_bytes = excess_hashed.to_compressed_bytes();
+    odd_y_bytes[0] = 0x03;
+    let odd_y_error = client
+        .execute(
+            "INSERT INTO proof_state_versions (hashed_secret, state_version)
+             VALUES ($1::bytea, 1)",
+            &[&odd_y_bytes.as_slice()],
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        odd_y_error.as_db_error().and_then(tokio_postgres::error::DbError::constraint),
+        Some("proof_state_versions_hashed_secret_even_y")
+    );
+
+    let pending_digest_hashed = cashu::hash_to_curve(b"pending-with-digest").unwrap();
+    let pending_digest_error = client
+        .execute(
+            "INSERT INTO proofs (
+               hashed_secret, keyset_id, amount, secret, signature, seen_at, melt_quote_id,
+               request_digest
+             ) VALUES ($1::bytea, $2, 1, 'pending-with-digest', $3::bytea, now(), $4, $5::bytea)",
+            &[
+                &pending_digest_hashed.to_compressed_bytes().as_slice(),
+                &*keyset.id(),
+                &signature.to_compressed_bytes().as_slice(),
+                &*melt_quote.id(),
+                &[0xaa_u8; 32].as_slice(),
+            ],
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        pending_digest_error.as_db_error().and_then(tokio_postgres::error::DbError::constraint),
+        Some("proofs_request_digest_swap_only")
+    );
+
+    let melt_sig_digest_error = client
+        .execute(
+            "UPDATE blind_signatures SET request_digest = $1::bytea WHERE melt_quote_id = $2",
+            &[&[0xbb_u8; 32].as_slice(), &*melt_quote.id()],
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        melt_sig_digest_error.as_db_error().and_then(tokio_postgres::error::DbError::constraint),
+        Some("blind_signatures_request_digest_not_melt")
+    );
+
+    let unpaid_melt_digest_error = client
+        .execute(
+            "UPDATE melt_quotes SET request_digest = $1::bytea WHERE id = $2",
+            &[&[0xcc_u8; 32].as_slice(), &*melt_quote.id()],
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        unpaid_melt_digest_error.as_db_error().and_then(tokio_postgres::error::DbError::constraint),
+        Some("melt_quotes_request_digest_pending_or_paid")
+    );
+
     client
         .batch_execute(
             "ALTER DOMAIN cashu_denomination DROP CONSTRAINT cashu_denomination_power_of_two;

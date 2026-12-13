@@ -6,6 +6,8 @@ pub const P2PK_SIGNATURES_MAX: usize = 64;
 
 const P2PK_TAGS_MAX: usize = 64;
 
+const P2PK_TAG_VALUES_MAX: usize = P2PK_KEYS_MAX + 1;
+
 const KIND_P2PK: &str = "P2PK";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -330,7 +332,7 @@ fn parse_raw_tags(value: Option<&serde_json::Value>) -> Result<Vec<Vec<String>>,
         let Some(items) = entry.as_array() else {
             return Err(P2pkError::MalformedSecret);
         };
-        if items.is_empty() {
+        if items.is_empty() || items.len() > P2PK_TAG_VALUES_MAX {
             return Err(P2pkError::MalformedSecret);
         }
         let mut tag = Vec::with_capacity(items.len());
@@ -440,11 +442,20 @@ fn has_enough_valid_signers(
     signatures: &[crate::SchnorrSignature],
     required: usize,
 ) -> bool {
+    assert!(keys.len() <= P2PK_KEYS_MAX);
+    assert!(signatures.len() <= P2PK_SIGNATURES_MAX);
     if required == 0 {
         return true;
     }
+    if keys.len() < required || signatures.len() < required {
+        return false;
+    }
     let mut matched = 0_usize;
-    for key in keys {
+    for (index, key) in keys.iter().enumerate() {
+        let remaining = keys.len() - index;
+        if matched + remaining < required {
+            return false;
+        }
         if signatures
             .iter()
             .any(|signature| crate::verify_schnorr_digest(key, digest, signature).is_ok())

@@ -1114,7 +1114,10 @@ impl Lightning for LndClient {
                 .await
                 .map_err(|status| LightningError::Rpc(status.to_string()))?
                 .into_inner();
-            Ok(response.local_balance.map_or(0, |amount| amount.sat))
+            let local_balance = response.local_balance.ok_or_else(|| {
+                LightningError::InvalidResponse("channel balance missing local_balance".to_owned())
+            })?;
+            Ok(local_balance.sat)
         })
     }
 }
@@ -1599,6 +1602,7 @@ mod tests {
         forward_page_limit: Option<usize>,
         subscribe_mode: SubscribeMode,
         stall_list_offset: bool,
+        channel_balance_satoshis: std::sync::Arc<std::sync::Mutex<Option<u64>>>,
     }
 
     impl MockLnd {
@@ -1615,6 +1619,7 @@ mod tests {
                 forward_page_limit: None,
                 subscribe_mode: SubscribeMode::Normal,
                 stall_list_offset: false,
+                channel_balance_satoshis: std::sync::Arc::new(std::sync::Mutex::new(Some(123_456))),
             }
         }
 
@@ -1785,11 +1790,14 @@ mod tests {
         ) -> Result<tonic::Response<crate::lightning::lnrpc::ChannelBalanceResponse>, tonic::Status>
         {
             self.check_macaroon(&request)?;
+            let sat = *self
+                .channel_balance_satoshis
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let local_balance = sat
+                .map(|sat| crate::lightning::lnrpc::Amount { sat, msat: sat.saturating_mul(1000) });
             Ok(tonic::Response::new(crate::lightning::lnrpc::ChannelBalanceResponse {
-                local_balance: Some(crate::lightning::lnrpc::Amount {
-                    sat: 123_456,
-                    msat: 123_456_000,
-                }),
+                local_balance,
             }))
         }
     }
@@ -1930,6 +1938,7 @@ mod tests {
     async fn lnd_client_speaks_add_list_and_subscribe_with_macaroon() {
         let invoices = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let mock = MockLnd::new(std::sync::Arc::clone(&invoices));
+        let channel_balance = std::sync::Arc::clone(&mock.channel_balance_satoshis);
         let (client, server) = start_mock_lnd(mock).await;
 
         let first = client
@@ -2001,6 +2010,11 @@ mod tests {
         );
 
         assert_eq!(client.channel_balance_satoshis().await.unwrap(), 123_456);
+        *channel_balance.lock().unwrap() = None;
+        assert!(matches!(
+            client.channel_balance_satoshis().await,
+            Err(crate::lightning::LightningError::InvalidResponse(_))
+        ));
         server.abort();
     }
 

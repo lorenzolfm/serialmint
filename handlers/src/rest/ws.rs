@@ -110,13 +110,32 @@ struct ProofStatePayload {
     witness: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SubscriptionKind {
+    Bolt11MintQuote,
+    Bolt11MeltQuote,
+    ProofState,
+}
+
+impl SubscriptionKind {
+    fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "bolt11_mint_quote" => Some(Self::Bolt11MintQuote),
+            "bolt11_melt_quote" => Some(Self::Bolt11MeltQuote),
+            "proof_state" => Some(Self::ProofState),
+            _ => None,
+        }
+    }
+}
+
 enum WatcherEvent {
-    Notification(String),
-    Finished { subscription_id: String },
+    Notification { subscription_id: String, generation: u64, text: String },
+    Finished { subscription_id: String, generation: u64 },
     CloseSocket,
 }
 
 struct SubscriptionEntry {
+    generation: u64,
     handles: Vec<tokio::task::AbortHandle>,
     active_watchers: usize,
 }
@@ -132,22 +151,43 @@ impl SubscriptionEntry {
 struct ActiveSubscriptions {
     entries: std::collections::HashMap<String, SubscriptionEntry>,
     watcher_count: usize,
+    next_generation: u64,
 }
 
 impl ActiveSubscriptions {
     fn new() -> Self {
-        Self { entries: std::collections::HashMap::new(), watcher_count: 0 }
+        Self { entries: std::collections::HashMap::new(), watcher_count: 0, next_generation: 1 }
     }
 
-    fn insert(&mut self, subscription_id: String, handles: Vec<tokio::task::AbortHandle>) {
+    fn allocate_generation(&mut self) -> u64 {
+        let generation = self.next_generation;
+        self.next_generation = self
+            .next_generation
+            .checked_add(1)
+            .unwrap_or_else(|| unreachable!("u64 subscription generation cannot wrap"));
+        generation
+    }
+
+    fn insert(
+        &mut self,
+        subscription_id: String,
+        generation: u64,
+        handles: Vec<tokio::task::AbortHandle>,
+    ) {
         let active_watchers = handles.len();
         self.watcher_count += active_watchers;
+        assert!(self.watcher_count <= WATCHERS_PER_CONNECTION_MAX);
         assert!(
             self.entries
-                .insert(subscription_id, SubscriptionEntry { handles, active_watchers })
+                .insert(subscription_id, SubscriptionEntry { generation, handles, active_watchers })
                 .is_none(),
             "duplicate subscription id passed to insert"
         );
+        assert!(self.entries.len() <= SUBSCRIPTIONS_PER_CONNECTION_MAX);
+    }
+
+    fn matches_generation(&self, subscription_id: &str, generation: u64) -> bool {
+        self.entries.get(subscription_id).is_some_and(|entry| entry.generation == generation)
     }
 
     fn remove(&mut self, subscription_id: &str) -> bool {
@@ -160,8 +200,9 @@ impl ActiveSubscriptions {
         }
     }
 
-    fn mark_watcher_finished(&mut self, subscription_id: &str) {
+    fn mark_watcher_finished(&mut self, subscription_id: &str, generation: u64) {
         if let Some(entry) = self.entries.get_mut(subscription_id)
+            && entry.generation == generation
             && entry.active_watchers > 0
         {
             entry.active_watchers -= 1;
@@ -232,11 +273,12 @@ async fn send_text(socket: &mut axum::extract::ws::WebSocket, text: String) -> b
 async fn send_watcher_end(
     sender: &tokio::sync::mpsc::Sender<WatcherEvent>,
     subscription_id: String,
+    generation: u64,
     end: features::watch::End,
 ) {
     let event = match end {
         features::watch::End::Last | features::watch::End::Gone => {
-            WatcherEvent::Finished { subscription_id }
+            WatcherEvent::Finished { subscription_id, generation }
         },
         features::watch::End::Idle | features::watch::End::Stopped => WatcherEvent::CloseSocket,
     };
@@ -274,14 +316,17 @@ async fn serve_socket(
                     return;
                 };
                 match event {
-                    WatcherEvent::Notification(text) => {
+                    WatcherEvent::Notification { subscription_id, generation, text } => {
+                        if !subscriptions.matches_generation(&subscription_id, generation) {
+                            continue;
+                        }
                         idle_deadline = tokio::time::Instant::now() + features::watch::IDLE_MAX;
                         if !send_text(&mut socket, text).await {
                             return;
                         }
                     },
-                    WatcherEvent::Finished { subscription_id } => {
-                        subscriptions.mark_watcher_finished(&subscription_id);
+                    WatcherEvent::Finished { subscription_id, generation } => {
+                        subscriptions.mark_watcher_finished(&subscription_id, generation);
                     },
                     WatcherEvent::CloseSocket => {
                         drop(socket.send(axum::extract::ws::Message::Close(None)).await);
@@ -443,8 +488,16 @@ async fn handle_subscribe(
         )];
     }
 
-    match kind.as_str() {
-        "bolt11_mint_quote" => {
+    let Some(kind) = SubscriptionKind::parse(&kind) else {
+        return vec![serialize_error(
+            Some(id),
+            JSONRPC_INVALID_PARAMS,
+            "unsupported subscription kind",
+        )];
+    };
+
+    match kind {
+        SubscriptionKind::Bolt11MintQuote => {
             subscribe_mint_quotes(
                 id,
                 subscription_id,
@@ -455,7 +508,7 @@ async fn handle_subscribe(
             )
             .await
         },
-        "bolt11_melt_quote" => {
+        SubscriptionKind::Bolt11MeltQuote => {
             subscribe_melt_quotes(
                 id,
                 subscription_id,
@@ -466,7 +519,7 @@ async fn handle_subscribe(
             )
             .await
         },
-        "proof_state" => {
+        SubscriptionKind::ProofState => {
             subscribe_proof_states(
                 id,
                 subscription_id,
@@ -476,9 +529,6 @@ async fn handle_subscribe(
                 notify_sender,
             )
             .await
-        },
-        _ => {
-            vec![serialize_error(Some(id), JSONRPC_INVALID_PARAMS, "unsupported subscription kind")]
         },
     }
 }
@@ -545,6 +595,7 @@ async fn subscribe_mint_quotes(
         }
     }
 
+    let generation = subscriptions.allocate_generation();
     let mut replies = Vec::with_capacity(1 + opened_watchers.len());
     replies.push(serialize_ok(id, subscription_id.clone()));
     let mut handles = Vec::with_capacity(opened_watchers.len());
@@ -570,17 +621,19 @@ async fn subscribe_mint_quotes(
                             let payload = serde_json::to_value(response).unwrap_or_else(|error| {
                                 unreachable!("mint quote response serializes: {error}")
                             });
-                            let notification = WatcherEvent::Notification(serialize_notification(
-                                &owned_subscription_id,
-                                payload,
-                            ));
+                            let text = serialize_notification(&owned_subscription_id, payload);
+                            let notification = WatcherEvent::Notification {
+                                subscription_id: owned_subscription_id.clone(),
+                                generation,
+                                text,
+                            };
                             if sender.send(notification).await.is_err() {
                                 break;
                             }
                         }
                     },
                     Err(end) => {
-                        send_watcher_end(&sender, owned_subscription_id, end).await;
+                        send_watcher_end(&sender, owned_subscription_id, generation, end).await;
                         break;
                     },
                 }
@@ -588,7 +641,7 @@ async fn subscribe_mint_quotes(
         });
         handles.push(handle.abort_handle());
     }
-    subscriptions.insert(subscription_id, handles);
+    subscriptions.insert(subscription_id, generation, handles);
     replies
 }
 
@@ -654,6 +707,7 @@ async fn subscribe_melt_quotes(
         }
     }
 
+    let generation = subscriptions.allocate_generation();
     let mut replies = Vec::with_capacity(1 + opened_watchers.len());
     replies.push(serialize_ok(id, subscription_id.clone()));
     let mut handles = Vec::with_capacity(opened_watchers.len());
@@ -681,16 +735,18 @@ async fn subscribe_melt_quotes(
                         let payload = serde_json::to_value(response).unwrap_or_else(|error| {
                             unreachable!("melt quote response serializes: {error}")
                         });
-                        let notification = WatcherEvent::Notification(serialize_notification(
-                            &owned_subscription_id,
-                            payload,
-                        ));
+                        let text = serialize_notification(&owned_subscription_id, payload);
+                        let notification = WatcherEvent::Notification {
+                            subscription_id: owned_subscription_id.clone(),
+                            generation,
+                            text,
+                        };
                         if sender.send(notification).await.is_err() {
                             break;
                         }
                     },
                     Err(end) => {
-                        send_watcher_end(&sender, owned_subscription_id, end).await;
+                        send_watcher_end(&sender, owned_subscription_id, generation, end).await;
                         break;
                     },
                 }
@@ -698,7 +754,7 @@ async fn subscribe_melt_quotes(
         });
         handles.push(handle.abort_handle());
     }
-    subscriptions.insert(subscription_id, handles);
+    subscriptions.insert(subscription_id, generation, handles);
     replies
 }
 
@@ -761,6 +817,7 @@ async fn subscribe_proof_states(
         }
     }
 
+    let generation = subscriptions.allocate_generation();
     let mut replies = Vec::with_capacity(1 + opened_watchers.len());
     replies.push(serialize_ok(id, subscription_id.clone()));
     let mut handles = Vec::with_capacity(opened_watchers.len());
@@ -776,16 +833,21 @@ async fn subscribe_proof_states(
             loop {
                 match watcher.next().await {
                     Ok(updated) => {
-                        let notification = WatcherEvent::Notification(serialize_notification(
+                        let text = serialize_notification(
                             &owned_subscription_id,
                             proof_state_json(&updated),
-                        ));
+                        );
+                        let notification = WatcherEvent::Notification {
+                            subscription_id: owned_subscription_id.clone(),
+                            generation,
+                            text,
+                        };
                         if sender.send(notification).await.is_err() {
                             break;
                         }
                     },
                     Err(end) => {
-                        send_watcher_end(&sender, owned_subscription_id, end).await;
+                        send_watcher_end(&sender, owned_subscription_id, generation, end).await;
                         break;
                     },
                 }
@@ -793,7 +855,7 @@ async fn subscribe_proof_states(
         });
         handles.push(handle.abort_handle());
     }
-    subscriptions.insert(subscription_id, handles);
+    subscriptions.insert(subscription_id, generation, handles);
     replies
 }
 
@@ -903,34 +965,55 @@ mod tests {
         let task_b = tokio::spawn(std::future::pending::<()>());
         let handle_a = task_a.abort_handle();
         let handle_b = task_b.abort_handle();
-        subscriptions.insert("sub-a".to_owned(), vec![handle_a, handle_b]);
+        let gen_a = subscriptions.allocate_generation();
+        subscriptions.insert("sub-a".to_owned(), gen_a, vec![handle_a, handle_b]);
         assert_eq!(subscriptions.watcher_count, 2);
+        assert!(subscriptions.matches_generation("sub-a", gen_a));
+        assert!(!subscriptions.matches_generation("sub-a", gen_a + 1));
 
         let task_c = tokio::spawn(std::future::pending::<()>());
         let task_d = tokio::spawn(std::future::pending::<()>());
         let task_e = tokio::spawn(std::future::pending::<()>());
+        let gen_b = subscriptions.allocate_generation();
         subscriptions.insert(
             "sub-b".to_owned(),
+            gen_b,
             vec![task_c.abort_handle(), task_d.abort_handle(), task_e.abort_handle()],
         );
         assert_eq!(subscriptions.watcher_count, 5);
 
-        subscriptions.mark_watcher_finished("sub-a");
+        subscriptions.mark_watcher_finished("sub-a", gen_a + 99);
+        assert_eq!(subscriptions.watcher_count, 5);
+        assert_eq!(subscriptions.entries["sub-a"].active_watchers, 2);
+
+        subscriptions.mark_watcher_finished("sub-a", gen_a);
         assert_eq!(subscriptions.watcher_count, 4);
         assert_eq!(subscriptions.entries["sub-a"].active_watchers, 1);
 
-        subscriptions.mark_watcher_finished("sub-a");
+        subscriptions.mark_watcher_finished("sub-a", gen_a);
         assert_eq!(subscriptions.watcher_count, 3);
         assert_eq!(subscriptions.entries["sub-a"].active_watchers, 0);
 
-        subscriptions.mark_watcher_finished("sub-a");
+        subscriptions.mark_watcher_finished("sub-a", gen_a);
         assert_eq!(subscriptions.watcher_count, 3);
         assert_eq!(subscriptions.entries["sub-a"].active_watchers, 0);
 
         assert!(subscriptions.remove("sub-a"));
         assert!(!subscriptions.remove("sub-a"));
+        assert!(!subscriptions.matches_generation("sub-a", gen_a));
         assert!(task_a.await.unwrap_err().is_cancelled());
         assert!(task_b.await.unwrap_err().is_cancelled());
+        assert_eq!(subscriptions.watcher_count, 3);
+
+        let task_reused = tokio::spawn(std::future::pending::<()>());
+        let gen_a_reused = subscriptions.allocate_generation();
+        subscriptions.insert("sub-a".to_owned(), gen_a_reused, vec![task_reused.abort_handle()]);
+        assert_eq!(subscriptions.watcher_count, 4);
+        subscriptions.mark_watcher_finished("sub-a", gen_a);
+        assert_eq!(subscriptions.watcher_count, 4);
+        assert_eq!(subscriptions.entries["sub-a"].active_watchers, 1);
+        assert!(subscriptions.remove("sub-a"));
+        assert!(task_reused.await.unwrap_err().is_cancelled());
         assert_eq!(subscriptions.watcher_count, 3);
 
         subscriptions.watcher_count = 50;
@@ -948,18 +1031,21 @@ mod tests {
     #[tokio::test]
     async fn send_watcher_end_maps_terminal_and_shutdown_reasons() {
         let (sender, mut receiver) = tokio::sync::mpsc::channel(4);
-        super::send_watcher_end(&sender, "sub-1".to_owned(), features::watch::End::Last).await;
-        super::send_watcher_end(&sender, "sub-2".to_owned(), features::watch::End::Gone).await;
-        super::send_watcher_end(&sender, "sub-3".to_owned(), features::watch::End::Idle).await;
-        super::send_watcher_end(&sender, "sub-4".to_owned(), features::watch::End::Stopped).await;
+        super::send_watcher_end(&sender, "sub-1".to_owned(), 1, features::watch::End::Last).await;
+        super::send_watcher_end(&sender, "sub-2".to_owned(), 2, features::watch::End::Gone).await;
+        super::send_watcher_end(&sender, "sub-3".to_owned(), 3, features::watch::End::Idle).await;
+        super::send_watcher_end(&sender, "sub-4".to_owned(), 4, features::watch::End::Stopped)
+            .await;
 
         assert!(matches!(
             receiver.recv().await,
-            Some(super::WatcherEvent::Finished { subscription_id }) if subscription_id == "sub-1"
+            Some(super::WatcherEvent::Finished { subscription_id, generation })
+                if subscription_id == "sub-1" && generation == 1
         ));
         assert!(matches!(
             receiver.recv().await,
-            Some(super::WatcherEvent::Finished { subscription_id }) if subscription_id == "sub-2"
+            Some(super::WatcherEvent::Finished { subscription_id, generation })
+                if subscription_id == "sub-2" && generation == 2
         ));
         assert!(matches!(receiver.recv().await, Some(super::WatcherEvent::CloseSocket)));
         assert!(matches!(receiver.recv().await, Some(super::WatcherEvent::CloseSocket)));
@@ -1030,7 +1116,8 @@ mod tests {
         .await;
         assert_eq!(parse_reply(&reply[0])["error"]["message"], "unknown subId");
 
-        subscriptions.insert("active-sub".to_owned(), Vec::new());
+        let active_gen = subscriptions.allocate_generation();
+        subscriptions.insert("active-sub".to_owned(), active_gen, Vec::new());
         let reply = super::handle_text_message(
             &serde_json::json!({
                 "jsonrpc": "2.0",
@@ -1112,7 +1199,8 @@ mod tests {
         .await;
         assert_eq!(parse_reply(&too_long_sub[0])["error"]["message"], "invalid or duplicate subId");
 
-        subscriptions.insert("dup-sub".to_owned(), Vec::new());
+        let dup_gen = subscriptions.allocate_generation();
+        subscriptions.insert("dup-sub".to_owned(), dup_gen, Vec::new());
         let duplicate_sub = super::handle_text_message(
             &serde_json::json!({
                 "jsonrpc": "2.0",
@@ -1240,7 +1328,8 @@ mod tests {
         subscriptions.watcher_count = 0;
 
         for index in 0..super::SUBSCRIPTIONS_PER_CONNECTION_MAX {
-            subscriptions.insert(format!("sub-{index}"), Vec::new());
+            let generation = subscriptions.allocate_generation();
+            subscriptions.insert(format!("sub-{index}"), generation, Vec::new());
         }
         let max_subs_reply = super::handle_text_message(
             &serde_json::json!({

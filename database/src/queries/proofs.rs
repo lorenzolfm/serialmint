@@ -606,6 +606,11 @@ pub async fn bump_state_versions(
     let rows: Vec<_> = unique
         .into_iter()
         .map(|hashed_secret| {
+            assert_eq!(
+                hashed_secret.to_compressed_bytes()[0],
+                0x02,
+                "proof_state_versions hashed_secret must have even Y"
+            );
             (
                 crate::schema::proof_state_versions::hashed_secret
                     .eq(crate::queries::cashu_types::StoredPoint(hashed_secret)),

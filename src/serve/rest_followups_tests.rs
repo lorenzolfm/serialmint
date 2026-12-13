@@ -277,6 +277,73 @@ async fn nut20_mint_quote_signature_nut11_p2pk_swap_and_melt_and_nut19_replays()
     assert_eq!(status, axum::http::StatusCode::OK, "{replayed_melt}");
     assert_eq!(replayed_melt, melted);
 
+    let (status, concurrent_quoted) = post_json(
+        &served,
+        "/v1/mint/quote/bolt11",
+        &serde_json::json!({ "amount": 16, "unit": "sat" }),
+    )
+    .await;
+    assert_eq!(status, axum::http::StatusCode::OK);
+    let concurrent_mint_quote_id = concurrent_quoted["quote"].as_str().unwrap().to_owned();
+    let (concurrent_mint_hash, _, _) = lightning.last_invoice().unwrap();
+    assert!(lightning.settle(concurrent_mint_hash) > 0);
+    assert_eq!(served.settle_mint_invoices().await.unwrap().credited, 1);
+
+    let concurrent_secret = "concurrent-sync-melt-replay-16";
+    let (concurrent_blinding, concurrent_blinded) = blind_with_secret(concurrent_secret);
+    let (status, concurrent_minted) = post_json(
+        &served,
+        "/v1/mint/bolt11",
+        &serde_json::json!({
+            "quote": concurrent_mint_quote_id,
+            "outputs": [{ "amount": 16, "id": keyset_id, "B_": concurrent_blinded.to_hex() }],
+        }),
+    )
+    .await;
+    assert_eq!(status, axum::http::StatusCode::OK);
+    let concurrent_c_ =
+        cashu::Point::from_hex(concurrent_minted["signatures"][0]["C_"].as_str().unwrap()).unwrap();
+    let concurrent_c =
+        cashu::unblind(&concurrent_c_, &concurrent_blinding, &public_key_16).unwrap();
+
+    let concurrent_preimage = database::queries::melt_quotes::PaymentPreimage::new([0x9b; 32]);
+    let concurrent_pay_hash = concurrent_preimage.payment_hash();
+    let concurrent_invoice = signed_invoice(10, concurrent_preimage);
+    lightning.set_payment_behavior(
+        concurrent_pay_hash,
+        cashu_mint::lightning::FakePaymentBehavior::Succeed {
+            preimage: concurrent_preimage,
+            fee_paid_satoshis: 0,
+        },
+    );
+    let (status, concurrent_melt_quoted) = post_json(
+        &served,
+        "/v1/melt/quote/bolt11",
+        &serde_json::json!({ "request": concurrent_invoice, "unit": "sat" }),
+    )
+    .await;
+    assert_eq!(status, axum::http::StatusCode::OK);
+    let concurrent_melt_id = concurrent_melt_quoted["quote"].as_str().unwrap().to_owned();
+    let concurrent_melt_body = serde_json::json!({
+        "quote": concurrent_melt_id,
+        "inputs": [{
+            "amount": 16,
+            "id": keyset_id,
+            "secret": concurrent_secret,
+            "C": concurrent_c.to_hex(),
+        }],
+    });
+    let ((status_a, body_a), (status_b, body_b)) = tokio::join!(
+        post_json(&served, "/v1/melt/bolt11", &concurrent_melt_body),
+        post_json(&served, "/v1/melt/bolt11", &concurrent_melt_body),
+    );
+    assert_eq!(status_a, axum::http::StatusCode::OK, "{body_a}");
+    assert_eq!(status_b, axum::http::StatusCode::OK, "{body_b}");
+    assert_eq!(body_a["state"], "PAID");
+    assert_eq!(body_b["state"], "PAID");
+    assert_eq!(body_a["payment_preimage"], concurrent_preimage.to_hex());
+    assert_eq!(body_b["payment_preimage"], concurrent_preimage.to_hex());
+
     let (_, extra_blank) = blind_with_secret("p2pk-melt-extra-blank");
     let mismatched_message = format!(
         "{p2pk_all_secret}{}0{}0{}0{}{melt_quote_id}",

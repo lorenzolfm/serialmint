@@ -746,10 +746,6 @@ fn verify_and_sign(
 ) -> Result<VerifyAndSignOutcome, SwapError> {
     assert_eq!(resolved.input_keysets.len(), staged.inputs.len());
 
-    if !verify_p2pk_for_swap(staged, now_unix) {
-        return Ok(VerifyAndSignOutcome::Refused(SwapOutcome::ProofVerificationFailed));
-    }
-
     let mut derived_cache: std::collections::HashMap<
         database::queries::keysets::KeysetIdV2,
         std::sync::Arc<crate::keysets::DerivedKeyset>,
@@ -765,6 +761,10 @@ fn verify_and_sign(
 
     let verify_workers = available_batch_workers(staged.inputs.len());
     if !verify_inputs(&staged.inputs, &resolved.input_keysets, &derived_cache, verify_workers) {
+        return Ok(VerifyAndSignOutcome::Refused(SwapOutcome::ProofVerificationFailed));
+    }
+
+    if !verify_p2pk_for_swap(staged, now_unix) {
         return Ok(VerifyAndSignOutcome::Refused(SwapOutcome::ProofVerificationFailed));
     }
 
@@ -900,15 +900,6 @@ pub async fn swap_staged(
     let resolved = match resolved {
         ResolveOutcome::Ready(resolved) => resolved,
         ResolveOutcome::InactiveOutputKeyset { input_keysets } => {
-            let staged_for_p2pk = std::sync::Arc::clone(&staged);
-            let p2pk_ok = crate::admins::off_the_workers(move || {
-                verify_p2pk_for_swap(&staged_for_p2pk, now_unix)
-            })
-            .await
-            .map_err(|cancelled| SwapError::CryptoCancelled(cancelled.0))?;
-            if !p2pk_ok {
-                return Ok(SwapOutcome::ProofVerificationFailed);
-            }
             let staged_for_replay = std::sync::Arc::clone(&staged);
             let replayed = database
                 .read(async move |connection| {
@@ -922,7 +913,19 @@ pub async fn swap_staged(
                 })
                 .await
                 .map_err(SwapError::Database)?;
-            return Ok(replayed.map_or(SwapOutcome::InactiveKeyset, SwapOutcome::Swapped));
+            let Some(replayed) = replayed else {
+                return Ok(SwapOutcome::InactiveKeyset);
+            };
+            let staged_for_p2pk = std::sync::Arc::clone(&staged);
+            let p2pk_ok = crate::admins::off_the_workers(move || {
+                verify_p2pk_for_swap(&staged_for_p2pk, now_unix)
+            })
+            .await
+            .map_err(|cancelled| SwapError::CryptoCancelled(cancelled.0))?;
+            if !p2pk_ok {
+                return Ok(SwapOutcome::ProofVerificationFailed);
+            }
+            return Ok(SwapOutcome::Swapped(replayed));
         },
         ResolveOutcome::Refused(outcome) => return Ok(outcome),
     };

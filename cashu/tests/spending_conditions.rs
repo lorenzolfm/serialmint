@@ -496,6 +496,30 @@ mod tests {
             Err(cashu::P2pkError::MalformedSecret)
         );
 
+        let mut over_max_tag_values = vec!["unknown"];
+        over_max_tag_values.extend(std::iter::repeat_n("v", cashu::P2PK_KEYS_MAX + 1));
+        let over_max_tag_values_secret = serde_json::json!([
+            "P2PK",
+            {
+                "nonce": "over-max-tag-values",
+                "data": public_a.to_hex(),
+                "tags": [over_max_tag_values],
+            }
+        ])
+        .to_string();
+        assert_eq!(
+            cashu::verify_p2pk_inputs(
+                &[cashu::P2pkProofInput {
+                    secret: &over_max_tag_values_secret,
+                    signature: proof_c,
+                    witness: None,
+                }],
+                cashu::P2pkOperation::Swap { outputs: &[] },
+                now,
+            ),
+            Err(cashu::P2pkError::MalformedSecret)
+        );
+
         let mut max_signatures = vec![valid_signature_a; cashu::P2PK_SIGNATURES_MAX];
         let max_witness = witness_json(&max_signatures);
         cashu::verify_p2pk_inputs(

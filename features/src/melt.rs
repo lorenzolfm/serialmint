@@ -327,6 +327,7 @@ pub enum MeltError {
     Database(database::Error),
     Derivation(crate::keysets::KeysetDerivationError),
     HashToCurve(cashu::HashToCurveError),
+    CryptoCancelled(tokio::task::JoinError),
 }
 
 impl std::fmt::Display for MeltError {
@@ -335,6 +336,9 @@ impl std::fmt::Display for MeltError {
             Self::Database(error) => write!(formatter, "melting proofs: {error}"),
             Self::Derivation(error) => std::fmt::Display::fmt(error, formatter),
             Self::HashToCurve(error) => std::fmt::Display::fmt(error, formatter),
+            Self::CryptoCancelled(error) => {
+                write!(formatter, "melt cryptography was cancelled: {error}")
+            },
         }
     }
 }
@@ -429,28 +433,40 @@ pub async fn melt(
 
     let quote_digest = quote_id.digest();
     let quote_id_string = quote_id.to_string();
-    let p2pk_inputs: Vec<cashu::P2pkProofInput<'_>> = prepared_inputs
-        .iter()
-        .map(|prepared| cashu::P2pkProofInput {
-            secret: prepared.secret.secret().as_str(),
-            signature: prepared.signature,
-            witness: prepared.witness.as_ref().map(database::queries::proofs::ProofWitness::as_str),
-        })
-        .collect();
-    let p2pk_outputs: Vec<cashu::P2pkOutputInput> = outputs
-        .iter()
-        .map(|output| cashu::P2pkOutputInput {
-            amount: output.amount,
-            blinded_message: output.blinded_message,
-        })
-        .collect();
-    if cashu::verify_p2pk_inputs(
-        &p2pk_inputs,
-        cashu::P2pkOperation::Melt { outputs: &p2pk_outputs, quote_id: &quote_id_string },
-        database.now().get().unix_timestamp(),
-    )
-    .is_err()
-    {
+    let now_unix = database.now().get().unix_timestamp();
+    let prepared_inputs = std::sync::Arc::new(prepared_inputs);
+    let outputs = std::sync::Arc::new(outputs);
+    let prepared_for_p2pk = std::sync::Arc::clone(&prepared_inputs);
+    let outputs_for_p2pk = std::sync::Arc::clone(&outputs);
+    let p2pk_ok = crate::admins::off_the_workers(move || {
+        let p2pk_inputs: Vec<cashu::P2pkProofInput<'_>> = prepared_for_p2pk
+            .iter()
+            .map(|prepared| cashu::P2pkProofInput {
+                secret: prepared.secret.secret().as_str(),
+                signature: prepared.signature,
+                witness: prepared
+                    .witness
+                    .as_ref()
+                    .map(database::queries::proofs::ProofWitness::as_str),
+            })
+            .collect();
+        let p2pk_outputs: Vec<cashu::P2pkOutputInput> = outputs_for_p2pk
+            .iter()
+            .map(|output| cashu::P2pkOutputInput {
+                amount: output.amount,
+                blinded_message: output.blinded_message,
+            })
+            .collect();
+        cashu::verify_p2pk_inputs(
+            &p2pk_inputs,
+            cashu::P2pkOperation::Melt { outputs: &p2pk_outputs, quote_id: &quote_id_string },
+            now_unix,
+        )
+        .is_ok()
+    })
+    .await
+    .map_err(|cancelled| MeltError::CryptoCancelled(cancelled.0))?;
+    if !p2pk_ok {
         return Ok(MeltOutcome::ProofVerificationFailed);
     }
 

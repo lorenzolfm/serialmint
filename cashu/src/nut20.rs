@@ -19,6 +19,7 @@ pub fn mint_quote_signature_message(quote_id: &str, outputs: &[MintQuoteOutput])
         let point_bytes = output.blinded_message.to_compressed_bytes();
         push_length_prefixed(&mut message, &point_bytes);
     }
+    assert!(message.starts_with(MINT_QUOTE_SIGNATURE_DOMAIN));
     message
 }
 
@@ -33,15 +34,20 @@ pub fn verify_mint_quote_signature(
 }
 
 fn push_length_prefixed(buffer: &mut Vec<u8>, bytes: &[u8]) {
+    let before_len = buffer.len();
     let length = u32::try_from(bytes.len())
         .unwrap_or_else(|_| unreachable!("NUT-20 message field length fits in u32"));
     buffer.extend_from_slice(&length.to_be_bytes());
     buffer.extend_from_slice(bytes);
+    assert_eq!(buffer.len(), before_len + 4 + bytes.len());
 }
 
 fn minimal_big_endian(bytes: &[u8; 8]) -> &[u8] {
     let Some(first_non_zero) = bytes.iter().position(|byte| *byte != 0) else {
         return &[];
     };
-    &bytes[first_non_zero..]
+    let slice = &bytes[first_non_zero..];
+    assert_ne!(slice.len(), 0);
+    assert_ne!(slice[0], 0);
+    slice
 }

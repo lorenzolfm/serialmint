@@ -10,7 +10,7 @@ pub(crate) fn routes() -> crate::rest::budgeted::BudgetedRouter<crate::state::Ap
             .route("/v1/melt/quote/bolt11/{quote}", axum::routing::get(get_melt_quote)),
     );
     let melt_route = crate::rest::budgeted::BudgetedRouter::new(
-        database::Budget::of(2),
+        database::Budget::of(3),
         axum::Router::new().route("/v1/melt/bolt11", axum::routing::post(post_melt)),
     );
     single_transaction.merge(melt_route)
@@ -250,6 +250,10 @@ async fn post_melt(
                 },
                 features::melt::MeltError::HashToCurve(hash_error) => {
                     tracing::error!(error = %hash_error, "melt hash_to_curve failed");
+                    crate::rest::cashu::CashuRefusal::internal()
+                },
+                features::melt::MeltError::CryptoCancelled(cancel_error) => {
+                    tracing::error!(error = %cancel_error, "melt cryptography task was cancelled");
                     crate::rest::cashu::CashuRefusal::internal()
                 },
             })?;
