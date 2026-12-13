@@ -871,16 +871,12 @@ impl LndClient {
             if settled.len() >= batch_max {
                 break;
             }
-            let now = tokio::time::Instant::now();
-            if now >= idle_deadline && idle_deadline <= deadline {
-                caught_up = true;
-                break;
-            }
-            if now >= deadline {
-                break;
-            }
             let wait_until = idle_deadline.min(deadline);
             let waited_for_idle = idle_deadline <= deadline;
+            if tokio::time::Instant::now() >= wait_until {
+                caught_up = waited_for_idle;
+                break;
+            }
             match tokio::time::timeout_at(wait_until, stream.message()).await {
                 Ok(Ok(Some(invoice))) => {
                     if let Some(parsed) = parse_settled_invoice(&invoice, after_settle_index)
