@@ -1710,20 +1710,35 @@ async fn an_idle_connection_terminated_before_checkout_recovers_for_read_and_wri
     assert_eq!(item_ids(&client).await.unwrap(), [1]);
 }
 
-#[tokio::test]
-async fn a_connection_dropped_on_begin_retries_once_without_rerunning_the_closure() {
-    let (test_database, client) = setup().await.unwrap();
-    let (user, dbname, socket) = unix_socket_of(&test_database).unwrap();
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let url: database_runtime::Url =
-        format!("postgres://{user}@127.0.0.1:{}/{dbname}", listener.local_addr().unwrap().port())
-            .parse()
-            .unwrap();
+struct BeginDropping {
+    url: database_runtime::Url,
+    drops_remaining: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    begins_seen: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    drop_held: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
 
-    let drops_remaining = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let begins_seen = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let proxy_drops = std::sync::Arc::clone(&drops_remaining);
-    let proxy_begins = std::sync::Arc::clone(&begins_seen);
+const DROP_HELD_MAX: std::time::Duration = std::time::Duration::from_secs(10);
+
+fn begin_dropping(
+    test_database: &database::testing::TestDatabase,
+) -> Result<BeginDropping, String> {
+    let (user, dbname, socket) = unix_socket_of(test_database)?;
+    let listener =
+        std::net::TcpListener::bind("127.0.0.1:0").map_err(|error| format!("{error}"))?;
+    let port = listener.local_addr().map_err(|error| format!("{error}"))?.port();
+    let url: database_runtime::Url = format!("postgres://{user}@127.0.0.1:{port}/{dbname}")
+        .parse()
+        .map_err(|error| format!("{error:?}"))?;
+    let dropping = BeginDropping {
+        url,
+        drops_remaining: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        begins_seen: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        drop_held: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+    };
+
+    let proxy_drops = std::sync::Arc::clone(&dropping.drops_remaining);
+    let proxy_begins = std::sync::Arc::clone(&dropping.begins_seen);
+    let proxy_held = std::sync::Arc::clone(&dropping.drop_held);
     std::thread::spawn(move || {
         while let Ok((client_stream, _)) = listener.accept() {
             let Ok(server_stream) = std::os::unix::net::UnixStream::connect(&socket) else {
@@ -1738,6 +1753,7 @@ async fn a_connection_dropped_on_begin_retries_once_without_rerunning_the_closur
 
             let drops = std::sync::Arc::clone(&proxy_drops);
             let begins = std::sync::Arc::clone(&proxy_begins);
+            let held = std::sync::Arc::clone(&proxy_held);
             std::thread::spawn(move || -> std::io::Result<()> {
                 let (mut from_client, mut to_server) = (client_stream, server_stream);
                 let mut buffer = [0_u8; 8192];
@@ -1758,6 +1774,11 @@ async fn a_connection_dropped_on_begin_retries_once_without_rerunning_the_closur
                             )
                             .is_ok();
                         if should_drop {
+                            let holding = std::time::Instant::now();
+                            while held.load(std::sync::atomic::Ordering::SeqCst) {
+                                assert!(holding.elapsed() < DROP_HELD_MAX, "held too long");
+                                std::thread::sleep(std::time::Duration::from_millis(1));
+                            }
                             let _ = from_client.shutdown(std::net::Shutdown::Both);
                             let _ = to_server.shutdown(std::net::Shutdown::Both);
                             return Ok(());
@@ -1768,6 +1789,14 @@ async fn a_connection_dropped_on_begin_retries_once_without_rerunning_the_closur
             });
         }
     });
+    Ok(dropping)
+}
+
+#[tokio::test]
+async fn a_connection_dropped_on_begin_retries_once_without_rerunning_the_closure() {
+    let (test_database, client) = setup().await.unwrap();
+    let BeginDropping { url, drops_remaining, begins_seen, drop_held: _ } =
+        begin_dropping(&test_database).unwrap();
 
     let (database, close) = database_runtime::Database::build_with_budgeting(
         &url,
@@ -1909,4 +1938,49 @@ async fn read_and_write_return_within_checkout_bounds_when_all_connections_fail(
     assert!(silent_elapsed <= options.checkout_max(), "{silent_elapsed:?}");
     close_silent.close();
     drop(silent_listener);
+}
+
+#[tokio::test]
+async fn a_begin_retry_keeps_its_place_in_the_pool_ahead_of_a_waiting_checkout() {
+    let (test_database, _client) = setup().await.unwrap();
+    let dropping = begin_dropping(&test_database).unwrap();
+    let (database, close) = database_runtime::Database::build_with_budgeting(
+        &dropping.url,
+        database_runtime::PoolOptions::new("test", ONE, CONNECTION_WAIT_MAX),
+        database::Budgeting::WhenScoped,
+    );
+    let _: i32 = database
+        .read(async |connection| diesel::select(pg_backend_pid()).load_one(connection).await)
+        .await
+        .unwrap();
+
+    dropping.drop_held.store(true, std::sync::atomic::Ordering::SeqCst);
+    dropping.drops_remaining.store(1, std::sync::atomic::Ordering::SeqCst);
+    let order = std::sync::Mutex::new(Vec::<&str>::new());
+    let retried = database.read(async |connection| {
+        order.lock().unwrap().push("retried");
+        diesel::select(pg_backend_pid()).load_one::<i32>(connection).await
+    });
+    let waiting = async {
+        let begun = std::time::Instant::now();
+        while dropping.begins_seen.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+            assert!(begun.elapsed() < DROP_HELD_MAX, "the first BEGIN never reached the proxy");
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+        let waiting = database.read(async |connection| {
+            order.lock().unwrap().push("waiting");
+            diesel::select(pg_backend_pid()).load_one::<i32>(connection).await
+        });
+        let releasing = async {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            dropping.drop_held.store(false, std::sync::atomic::Ordering::SeqCst);
+        };
+        tokio::join!(waiting, releasing).0
+    };
+    let (retried, waiting) = tokio::join!(retried, waiting);
+
+    retried.unwrap();
+    waiting.unwrap();
+    assert_eq!(*order.lock().unwrap(), ["retried", "waiting"]);
+    close.close();
 }

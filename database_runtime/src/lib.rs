@@ -416,8 +416,13 @@ impl Pool {
         );
         let mut connection = self.connection().await?;
         if transaction::begin::<M>(&mut connection).await.is_err() {
-            drop(diesel_async::pooled_connection::deadpool::Object::take(connection));
-            connection = self.connection().await?;
+            match self.reconnect().await {
+                Ok(reconnected) => *connection = reconnected,
+                Err(error) => {
+                    drop(diesel_async::pooled_connection::deadpool::Object::take(connection));
+                    return Err(error);
+                },
+            }
             if let Err(error) = transaction::begin::<M>(&mut connection).await {
                 drop(diesel_async::pooled_connection::deadpool::Object::take(connection));
                 return Err(error);
@@ -425,6 +430,26 @@ impl Pool {
         }
         transaction::run::<M, T>(spent, &mut connection, &*self.clock, self.metrics.get(), body)
             .await
+    }
+
+    async fn reconnect(&self) -> Result<Connection, crate::error::Error> {
+        if self.connections.is_closed() {
+            return Err(crate::error::Error::Pool(deadpool::managed::PoolError::Closed));
+        }
+        let create_max = self.connections.timeouts().create;
+        let create_max =
+            create_max.unwrap_or_else(|| unreachable!("the pool is built with a create timeout"));
+        assert!(!create_max.is_zero());
+        let created = deadpool::managed::Manager::create(self.connections.manager());
+        match tokio::time::timeout(create_max, created).await {
+            Ok(Ok(connection)) => Ok(connection),
+            Ok(Err(error)) => {
+                Err(crate::error::Error::Pool(deadpool::managed::PoolError::Backend(error)))
+            },
+            Err(_) => Err(crate::error::Error::Pool(deadpool::managed::PoolError::Timeout(
+                deadpool::managed::TimeoutType::Create,
+            ))),
+        }
     }
 
     pub async fn read<T, Body>(&self, body: Body) -> Result<T, crate::error::Error>
