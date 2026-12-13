@@ -1,1 +1,1 @@
-let _ = blind_index::SampleSecretLowerBlindIndex([0; 32]);
+let _ = blind_index::AdminEmailLowerBlindIndex([0; 32]);

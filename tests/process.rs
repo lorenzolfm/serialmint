@@ -127,7 +127,6 @@ async fn serves_on_each_socket_until_sigterm() {
         [
             "grpc.health.v1.Health",
             "grpc.reflection.v1.ServerReflection",
-            "serialmint.v1.SamplesService",
             "serialmint.v1.SerialmintService",
         ],
     );

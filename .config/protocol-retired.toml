@@ -1,0 +1,3 @@
+services = [
+  "cashu_mint.v1.SamplesService",
+]

@@ -1,3 +1,3 @@
 use diesel::expression_methods::ExpressionMethods as _;
 
-let _ = database::schema::samples::non_empty_text.eq("raw");
+let _ = database::schema::mint_quotes::description.eq("raw");

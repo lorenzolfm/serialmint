@@ -1,6 +1,17 @@
 { pkgs, ... }:
 let
   comments = ../../../.config/ast-grep/comments;
+  retired =
+    let
+      parsed = builtins.fromTOML (builtins.readFile ../../../.config/protocol-retired.toml);
+      services = parsed.services or null;
+    in
+    assert pkgs.lib.assertMsg (
+      builtins.attrNames parsed == [ "services" ]
+      && builtins.isList services
+      && pkgs.lib.all (service: builtins.isString service && service != "") services
+    ) ".config/protocol-retired.toml: expected services = [ \"package.Service\" ]";
+    services;
   bashNames = [
     ".env"
     ".envrc"
@@ -94,6 +105,7 @@ in
     pkgs.git
     pkgs.gnugrep
     pkgs.gnutar
+    pkgs.jq
     pkgs.statix
   ];
   text = ''
@@ -167,7 +179,18 @@ in
     }
 
     breaking() {
-      local tracked
+      local tracked served found unexcused status=0
+      local retired=${pkgs.lib.escapeShellArg (builtins.toJSON retired)}
+      served="$(buf build --exclude-source-info --output '-#format=json' |
+        jq --compact-output --argjson retired "$retired" \
+          '[.file[] | .package as $package | .service[]? | "\($package).\(.name)"
+            | select(IN($retired[]))]')"
+      if [ "$served" != "[]" ]; then
+        echo "$served" >&2
+        echo "each above is in .config/protocol-retired.toml and still served: take it off" \
+          "the list" >&2
+        return 1
+      fi
       tracked="$(git ls-tree --name-only "$against" -- buf.yaml)"
       if [ -z "$tracked" ]; then
         echo "dev lint: $against has no buf.yaml, so there is no protocol to break" >&2
@@ -176,7 +199,26 @@ in
       base="$(mktemp --directory)"
       trap 'rm -rf -- "$base"' EXIT
       git archive "$against" buf.yaml proto | tar --extract --directory "$base"
-      buf breaking --config "$base/buf.yaml" --against "$base"
+      found="$(buf breaking --config "$base/buf.yaml" --against "$base" --error-format json)" ||
+        status=$?
+      case "$status" in
+        0) return 0 ;;
+        100) ;;
+        *) return "$status" ;;
+      esac
+      unexcused="$(jq --raw-output --argjson retired "$retired" '
+        def deleted: [.message
+          | capture("service \"(?<service>.+)\" was deleted from package \"(?<package>.+)\"")
+          | "\(.package).\(.service)"];
+        def excused: .type == "PACKAGE_SERVICE_NO_DELETE"
+          and (deleted | length == 1 and (.[0] | IN($retired[])));
+        select(excused | not)
+        | "\(.path):\(.start_line):\(.start_column):\(.message)"' <<< "$found")"
+      if [ -z "$unexcused" ]; then
+        return 0
+      fi
+      echo "$unexcused" >&2
+      return 1
     }
 
     modules() {

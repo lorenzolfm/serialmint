@@ -49,25 +49,25 @@ async fn a_write_that_commits_notifies_its_payload_and_one_rolled_back_nothing()
     let (_database, _client, database, sessions) = setup().await.unwrap();
     let mut listener = sessions.listen(database::listen::Channel::Watch).await.unwrap();
 
-    notify(&database, &["sample first"]).await.unwrap();
+    notify(&database, &["quote first"]).await.unwrap();
     let heard = tokio::time::timeout(WAIT_MAX, listener.next()).await.unwrap().unwrap();
-    assert_eq!(heard, "sample first");
+    assert_eq!(heard, "quote first");
 
     let rolled_back = database.write(async |connection| {
         let channel = database::listen::Channel::Watch;
-        database::listen::notify(connection, channel, "sample rolled-back").await?;
+        database::listen::notify(connection, channel, "quote rolled-back").await?;
         let found = database::Found::Exactly(0);
         Err::<(), _>(database::Error::RowCount { expected: 1..=1, found })
     });
     assert!(matches!(rolled_back.await, Err(database::Error::RowCount { .. })));
     assert!(tokio::time::timeout(QUIET, listener.next()).await.is_err());
 
-    notify(&database, &["sample second", "sample third"]).await.unwrap();
+    notify(&database, &["quote second", "quote third"]).await.unwrap();
     let mut heard = Vec::new();
     for _ in 0..2 {
         heard.push(tokio::time::timeout(WAIT_MAX, listener.next()).await.unwrap().unwrap());
     }
-    assert_eq!(heard, ["sample second", "sample third"]);
+    assert_eq!(heard, ["quote second", "quote third"]);
 }
 
 #[tokio::test]
@@ -76,16 +76,16 @@ async fn a_notification_that_came_already_is_given_without_a_wait() {
     let mut listener = sessions.listen(database::listen::Channel::Watch).await.unwrap();
     assert!(listener.try_next().is_none());
 
-    notify(&database, &["sample first"]).await.unwrap();
-    notify(&database, &["sample second"]).await.unwrap();
+    notify(&database, &["quote first"]).await.unwrap();
+    notify(&database, &["quote second"]).await.unwrap();
     tokio::time::timeout(WAIT_MAX, listener.notified()).await.unwrap().unwrap();
     tokio::time::sleep(QUIET).await;
     let given = listener.try_next().unwrap().unwrap();
-    assert_eq!(given, "sample second");
+    assert_eq!(given, "quote second");
     assert!(listener.try_next().is_none());
 
-    notify(&database, &["sample third"]).await.unwrap();
-    notify(&database, &["sample fourth"]).await.unwrap();
+    notify(&database, &["quote third"]).await.unwrap();
+    notify(&database, &["quote fourth"]).await.unwrap();
     tokio::time::sleep(QUIET).await;
     assert_eq!(listener.drain().unwrap(), 2);
     assert_eq!(listener.drain().unwrap(), 0);
@@ -127,7 +127,7 @@ async fn many_notifications_come_in_order_and_none_after_a_rollback() {
         database::listen::notify_many(
             connection,
             database::listen::Channel::Watch,
-            &["sample rollback-1", "sample rollback-2"],
+            &["quote rollback-1", "quote rollback-2"],
         )
         .await?;
         let found = database::Found::Exactly(0);
@@ -136,7 +136,7 @@ async fn many_notifications_come_in_order_and_none_after_a_rollback() {
     assert!(matches!(rolled_back.await, Err(database::Error::RowCount { .. })));
     assert!(tokio::time::timeout(QUIET, listener.next()).await.is_err());
 
-    let batch = ["sample first", "sample second", "sample third"];
+    let batch = ["quote first", "quote second", "quote third"];
     database
         .write(async |connection| {
             database::listen::notify_many(connection, database::listen::Channel::Watch, &batch)

@@ -588,12 +588,12 @@ mod tests {
             };
             let traced =
                 crate::requests::Requests::http(meter, ROUTE_OF).layer(tower::service_fn(answer));
-            let mut request = http::Request::post("/samples/hunter2?after=hunter2")
+            let mut request = http::Request::post("/v1/mint/quote/bolt11/hunter2?after=hunter2")
                 .header("secret", "hunter2")
                 .header("traceparent", format!("00-{TRACE}-{PARENT}-01"))
                 .body(())
                 .unwrap();
-            request.extensions_mut().insert(Matched("/samples/{id}"));
+            request.extensions_mut().insert(Matched("/v1/mint/quote/bolt11/{quote}"));
 
             let response = traced.oneshot(request).await.unwrap();
             let mut body = response.into_body();
@@ -602,10 +602,11 @@ mod tests {
         });
 
         let line = format!(
-            " INFO HTTP request{{otel.name=POST /samples/{{id}} otel.kind=\"server\" \
-             http.request.method=\"POST\" http.route=\"/samples/{{id}}\" url.scheme=\"http\" \
+            " INFO HTTP request{{otel.name=POST /v1/mint/quote/bolt11/{{quote}} \
+             otel.kind=\"server\" http.request.method=\"POST\" \
+             http.route=\"/v1/mint/quote/bolt11/{{quote}}\" url.scheme=\"http\" \
              http.response.status_code=201}}: HTTP request method=\"POST\" \
-             route=\"/samples/{{id}}\" \
+             route=\"/v1/mint/quote/bolt11/{{quote}}\" \
              status=201 trace_id={TRACE}"
         );
         assert_eq!(recorded.lines.read(), [line]);
@@ -613,12 +614,12 @@ mod tests {
         let spans = recorded.spans();
         assert_eq!(spans.len(), 1);
         let span = &spans[0];
-        assert_eq!(span.name, "POST /samples/{id}");
+        assert_eq!(span.name, "POST /v1/mint/quote/bolt11/{quote}");
         assert_eq!(span.span_kind, opentelemetry::trace::SpanKind::Server);
         assert_eq!(span.span_context.trace_id().to_string(), TRACE);
         assert_eq!(span.parent_span_id.to_string(), PARENT);
         assert_eq!(span.status, opentelemetry::trace::Status::Unset);
-        assert_eq!(attribute(span, "http.route"), Some("/samples/{id}".into()));
+        assert_eq!(attribute(span, "http.route"), Some("/v1/mint/quote/bolt11/{quote}".into()));
         assert_eq!(attribute(span, "http.response.status_code"), Some(201_i64.into()));
         assert_eq!(attribute(span, "error.type"), None);
         assert!(!format!("{span:?}").contains("hunter2"), "{span:?}");
@@ -626,7 +627,7 @@ mod tests {
         let point = texts(&[
             "http.request.method=POST",
             "http.response.status_code=201",
-            "http.route=/samples/{id}",
+            "http.route=/v1/mint/quote/bolt11/{quote}",
             "url.scheme=http",
         ]);
         assert_eq!(recorded.points(), [(point, 1)]);
@@ -695,7 +696,7 @@ mod tests {
 
     #[test]
     fn a_grpc_request_is_recorded_by_its_method_and_the_status_that_ends_it() {
-        const METHOD: &str = "serialmint.v1.SamplesService/GetSample";
+        const METHOD: &str = "serialmint.v1.SerialmintService/Ping";
         let known = format!("/{METHOD}");
         let known = known.as_str();
         let cases = [
@@ -711,7 +712,7 @@ mod tests {
             (known, http::HeaderMap::new(), Some(grpc_status("42")), "UNKNOWN", Some("UNKNOWN")),
             (known, grpc_status("ok"), None, "UNKNOWN", Some("UNKNOWN")),
             (
-                "/serialmint.v1.SamplesService/Nope",
+                "/serialmint.v1.SerialmintService/Nope",
                 grpc_status("12"),
                 None,
                 "UNIMPLEMENTED",

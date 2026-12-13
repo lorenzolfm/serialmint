@@ -105,11 +105,10 @@ fn names(services: &[String]) -> impl Iterator<Item = &str> {
 
 pub(crate) async fn grpc(
     listener: tokio::net::TcpListener,
-    state: handlers::state::AppState,
     draining: stop::Draining,
     shutdown: impl Future<Output = ()>,
 ) -> Result<(), stop::Error> {
-    let routes = handlers::grpc::routes(state);
+    let routes = handlers::grpc::routes();
     serve_routes(
         listener,
         handlers::proto::FILE_DESCRIPTOR_SET,
@@ -290,8 +289,6 @@ mod admin_tests;
 #[cfg(test)]
 mod grpc_limit_tests;
 #[cfg(test)]
-mod grpc_samples_tests;
-#[cfg(test)]
 mod rest_followups_tests;
 #[cfg(test)]
 mod rest_keysets_tests;
@@ -299,8 +296,6 @@ mod rest_keysets_tests;
 mod rest_melt_tests;
 #[cfg(test)]
 mod rest_mint_tests;
-#[cfg(test)]
-mod rest_samples_tests;
 #[cfg(test)]
 mod rest_swap_tests;
 #[cfg(test)]

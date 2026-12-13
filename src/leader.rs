@@ -1,7 +1,6 @@
 const RETRY_AFTER: std::time::Duration = std::time::Duration::from_secs(5);
 
 pub(crate) async fn lead(
-    samples_database: database_runtime::Database,
     outbox_database: database_runtime::Database,
     settlement_database: database_runtime::Database,
     lightning: std::sync::Arc<dyn serialmint::lightning::Lightning>,
@@ -37,10 +36,6 @@ pub(crate) async fn lead(
     tracing::info!("leading");
 
     let mut tasks = stop::Tasks::new();
-    tasks.spawn("samples gauge", |stop| async move {
-        samples_gauge(samples_database, stop).await;
-        Ok(())
-    });
     tasks.spawn("outbox gauge", |stop| async move {
         serialmint::outbox::gauge(outbox_database, outbox_addresses, stop).await;
         Ok(())
@@ -74,37 +69,6 @@ pub(crate) async fn lead(
 
     let errors: Vec<String> = cut_short.into_iter().chain(failures).collect();
     if errors.is_empty() { Ok(()) } else { Err(errors.join("; ").into()) }
-}
-
-async fn samples_gauge(database: database_runtime::Database, stop: stop::Stop) {
-    let gauge = opentelemetry::global::meter(env!("CARGO_PKG_NAME"))
-        .u64_gauge("serialmint.samples")
-        .with_unit("{sample}")
-        .with_description("The samples that the database holds, by state, from the leader alone")
-        .build();
-    loop {
-        let read = database::within(
-            database::Budget::of(1),
-            database.read(async |connection| {
-                database::queries::samples::count_by_state(connection).await
-            }),
-        );
-        let counted = tokio::select! {
-            () = stop.closed() => return,
-            counted = read => counted,
-        };
-        match counted {
-            Ok(database::queries::samples::Counts { active, archived }) => {
-                gauge.record(active, &[opentelemetry::KeyValue::new("sample.state", "active")]);
-                gauge.record(archived, &[opentelemetry::KeyValue::new("sample.state", "archived")]);
-            },
-            Err(error) => tracing::warn!(%error, "the samples weren't counted"),
-        }
-        tokio::select! {
-            () = stop.closed() => return,
-            () = tokio::time::sleep(telemetry::METRICS_INTERVAL) => {},
-        }
-    }
 }
 
 #[cfg(test)]
@@ -157,7 +121,6 @@ mod tests {
         let leader_a = tokio::spawn(crate::leader::lead(
             database.clone(),
             database.clone(),
-            database.clone(),
             first_lightning,
             sessions_a,
             Vec::new(),
@@ -172,7 +135,6 @@ mod tests {
         let second_cloned = std::sync::Arc::clone(&lightning_b);
         let second_lightning: std::sync::Arc<dyn serialmint::lightning::Lightning> = second_cloned;
         let leader_b = tokio::spawn(crate::leader::lead(
-            database.clone(),
             database.clone(),
             database.clone(),
             second_lightning,

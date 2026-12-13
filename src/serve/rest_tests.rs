@@ -31,30 +31,25 @@ async fn answers_healthz_with_no_content() {
 #[tokio::test]
 async fn a_path_or_a_method_that_no_route_takes_is_a_refusal() {
     let served = crate::testing::Served::start().await.unwrap();
-    let public_id = "0190a1b2-c3d4-7e5f-8a6b-7c8d9e0f1a2b";
+    let quote = "0190a1b2-c3d4-7e5f-8a6b-7c8d9e0f1a2b";
     let no_route = (axum::http::StatusCode::NOT_FOUND, "no route has that path");
     let no_method =
         (axum::http::StatusCode::METHOD_NOT_ALLOWED, "the route doesn't take that method");
     let cases = [
         (axum::http::Method::GET, "/nope".to_owned(), no_route, None),
-        (axum::http::Method::GET, "/samples/".to_owned(), no_route, None),
+        (axum::http::Method::GET, "/v1/keysets/".to_owned(), no_route, None),
         (axum::http::Method::POST, "/healthz/".to_owned(), no_route, None),
         (axum::http::Method::POST, "/healthz".to_owned(), no_method, Some(vec!["GET", "HEAD"])),
-        (
-            axum::http::Method::PUT,
-            "/samples".to_owned(),
-            no_method,
-            Some(vec!["GET", "HEAD", "POST"]),
-        ),
+        (axum::http::Method::PUT, "/v1/keysets".to_owned(), no_method, Some(vec!["GET", "HEAD"])),
         (
             axum::http::Method::DELETE,
-            format!("/samples/{public_id}"),
+            format!("/v1/mint/quote/bolt11/{quote}"),
             no_method,
             Some(vec!["GET", "HEAD"]),
         ),
         (
             axum::http::Method::GET,
-            format!("/samples/{public_id}/archive"),
+            "/v1/mint/quote/bolt11".to_owned(),
             no_method,
             Some(vec!["POST"]),
         ),

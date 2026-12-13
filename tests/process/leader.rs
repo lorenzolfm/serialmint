@@ -308,20 +308,8 @@ async fn at_sigkill_to_the_leader_the_standby_takes_the_lock_once_the_server_see
 }
 
 #[tokio::test]
-async fn the_gauges_come_from_the_leader_alone() {
+async fn the_outbox_gauge_comes_from_the_leader_alone() {
     let test_database = database::testing::test_database().await;
-    let maker = crate::booted::Booted::start("gauge_maker", test_database.url(), &[]).await;
-    let created = crate::booted::rest(
-        maker.rest_address,
-        "POST",
-        "/samples",
-        &[],
-        &crate::booted::sample_json("a"),
-    )
-    .await;
-    assert!(created.starts_with("HTTP/1.1 201 Created\r\n"), "{created}");
-    maker.terminate().await.well();
-
     let collector = crate::collector::Collector::start().await;
     let endpoint = collector.endpoint();
     let environment = [("OTEL_EXPORTER_OTLP_ENDPOINT", endpoint.as_str())];
@@ -332,11 +320,11 @@ async fn the_gauges_come_from_the_leader_alone() {
                       expires_at, expired_at, tries_max, pause_first_ms, pause_max_ms, revivals,
                       kind, concurrency
                     ) VALUES
-                      ('sample-created', '{}', now(), 0, now() + INTERVAL '1 day', NULL, NULL, NULL,
-                       NULL, 12, 1000, 600000, 0, 'lasting', 'concurrent'),
-                      ('sample-created', '{}', now(), 12, now(), 'refused', now(), NULL, NULL, 12,
-                       1000, 600000, 0, 'lasting', 'concurrent'),
-                      ('sample-created', '{}', now(), 0, now(), NULL, NULL,
+                      ('melt-pay-requested', '{}', now(), 0, now() + INTERVAL '1 day', NULL, NULL,
+                       NULL, NULL, 12, 1000, 600000, 0, 'lasting', 'concurrent'),
+                      ('melt-pay-requested', '{}', now(), 12, now(), 'refused', now(), NULL, NULL,
+                       12, 1000, 600000, 0, 'lasting', 'concurrent'),
+                      ('mint-invoice-requested', '{}', now(), 0, now(), NULL, NULL,
                        now() + INTERVAL '1 second', now() + INTERVAL '1 second', 12, 1000, 600000,
                        0, 'expiring', 'concurrent'),
                       ('a-removed-message', '{}', now(), 0, now(), NULL, NULL, NULL, NULL, 12,
@@ -344,7 +332,7 @@ async fn the_gauges_come_from_the_leader_alone() {
     look.batch_execute(messages).await.unwrap();
     let (leader, standby) =
         leader_and_standby("gauge", test_database.url(), &environment, &look).await;
-    let listed = crate::booted::rest(standby.rest_address, "GET", "/samples", &[], "").await;
+    let listed = crate::booted::rest(standby.rest_address, "GET", "/v1/keysets", &[], "").await;
     assert!(listed.starts_with("HTTP/1.1 200 OK\r\n"), "{listed}");
     standby.terminate().await.well();
     leader.terminate().await.well();
@@ -387,16 +375,13 @@ async fn the_gauges_come_from_the_leader_alone() {
         points.sort();
         points
     };
-    let samples = last_points("serialmint.samples", &["sample.state"]);
-    assert_eq!(samples, [(vec!["active".to_owned()], 1), (vec!["archived".to_owned()], 0)]);
     let outbox = last_points("serialmint.outbox", &["message.state", "message.address"]);
     let each = [
-        ("dead", "sample-created", 1),
-        ("expired", "sample-created", 1),
+        ("dead", "melt-pay-requested", 1),
+        ("expired", "mint-invoice-requested", 1),
         ("unhandled", "a-removed-message", 1),
-        ("waiting", "melt-pay-requested", 0),
+        ("waiting", "melt-pay-requested", 1),
         ("waiting", "mint-invoice-requested", 0),
-        ("waiting", "sample-created", 1),
     ];
     let each =
         each.map(|(state, address, count)| (vec![state.to_owned(), address.to_owned()], count));

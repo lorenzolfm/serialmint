@@ -1,12 +1,7 @@
 pub mod admin;
-mod samples;
 mod whole;
 
-use tonic::codegen::tokio_stream::StreamExt as _;
-
 pub const MESSAGE_BYTES_MAX: std::num::NonZeroUsize = crate::rest::BODY_MAX;
-
-pub const WATCH_STOPPING: &str = "the server is stopping: open the watch again";
 
 struct Serialmint;
 
@@ -42,88 +37,15 @@ fn database_status(error: &database::Error) -> tonic::Status {
     }
 }
 
-fn watched<W: features::watch::Watch, M: Send + 'static>(
-    first: W::Value,
-    watcher: features::watch::Watcher<W>,
-    message: fn(W::Value) -> M,
-) -> tonic::codegen::BoxStream<M> {
-    let after = WatchStream { next: Some(Box::pin(watched_next(watcher))), message };
-    Box::pin(tonic::codegen::tokio_stream::once(Ok(message(first))).chain(after))
-}
-
-type Next<W> = std::pin::Pin<
-    Box<
-        dyn Future<
-                Output = (
-                    features::watch::Watcher<W>,
-                    Result<<W as features::watch::Watch>::Value, features::watch::End>,
-                ),
-            > + Send,
-    >,
->;
-
-async fn watched_next<W: features::watch::Watch>(
-    mut watcher: features::watch::Watcher<W>,
-) -> (features::watch::Watcher<W>, Result<W::Value, features::watch::End>) {
-    let next = watcher.next().await;
-    (watcher, next)
-}
-
-struct WatchStream<W: features::watch::Watch, M> {
-    next: Option<Next<W>>,
-    message: fn(W::Value) -> M,
-}
-
-impl<W: features::watch::Watch, M: Send + 'static> tonic::codegen::tokio_stream::Stream
-    for WatchStream<W, M>
-{
-    type Item = Result<M, tonic::Status>;
-
-    fn poll_next(
-        self: std::pin::Pin<&mut Self>,
-        context: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<Option<Self::Item>> {
-        let this = self.get_mut();
-        let Some(pending) = this.next.as_mut() else {
-            return std::task::Poll::Ready(None);
-        };
-        let std::task::Poll::Ready((watcher, next)) = pending.as_mut().poll(context) else {
-            return std::task::Poll::Pending;
-        };
-        match next {
-            Ok(value) => {
-                this.next = Some(Box::pin(watched_next(watcher)));
-                std::task::Poll::Ready(Some(Ok((this.message)(value))))
-            },
-            Err(end) => {
-                this.next = None;
-                let status = match end {
-                    features::watch::End::Last => None,
-                    features::watch::End::Idle => Some(tonic::Status::unavailable(
-                        "the watch went too long without a change: open it again",
-                    )),
-                    features::watch::End::Stopped => {
-                        Some(tonic::Status::unavailable(WATCH_STOPPING))
-                    },
-                    features::watch::End::Gone => {
-                        Some(tonic::Status::not_found("what the watch watched is gone"))
-                    },
-                };
-                std::task::Poll::Ready(status.map(Err))
-            },
-        }
-    }
-}
-
 #[must_use]
-pub fn routes(state: crate::state::AppState) -> tonic::service::Routes {
-    crate::grpc::whole::public::routes(Serialmint, samples::Samples::new(state))
+pub fn routes() -> tonic::service::Routes {
+    crate::grpc::whole::public::routes(Serialmint)
 }
 
 #[cfg(test)]
 mod tests {
     fn refused(kind: diesel::result::DatabaseErrorKind) -> diesel::result::Error {
-        diesel::result::Error::DatabaseError(kind, Box::new("refused on table samples".to_owned()))
+        diesel::result::Error::DatabaseError(kind, Box::new("refused on table proofs".to_owned()))
     }
 
     #[test]
@@ -173,7 +95,7 @@ mod tests {
             let status = crate::grpc::database_status(&error);
 
             assert_eq!(status.code(), code, "{error}");
-            assert!(!status.message().contains("samples"), "{error}: {}", status.message());
+            assert!(!status.message().contains("proofs"), "{error}: {}", status.message());
             assert!(status.details().is_empty(), "{error}");
         }
     }

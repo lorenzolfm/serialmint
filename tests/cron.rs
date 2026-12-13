@@ -9,7 +9,7 @@ const CHILD_DATABASE_URL: &str = "CRON_TEST_CHILD_DATABASE_URL";
 
 const SWITCHED_ON: [&str; 27] = [
     "prune-cron-runs",
-    "purge-archived-samples",
+    "expire-quotes",
     "expire-totp-enrolments",
     "expire-passkey-challenges",
     "once-a-slot",
@@ -996,68 +996,41 @@ async fn prune_cron_runs_closes_the_overdue_run_of_a_key_that_no_cron_claims() {
 }
 
 #[tokio::test]
-async fn purge_archived_samples_deletes_the_samples_archived_past_the_age_and_no_other() {
+async fn expire_quotes_deletes_the_unpaid_quotes_past_their_life_and_no_other() {
     let (test_database, client, _switcher) = setup().await;
-    let cipher = seal::testing::cipher();
-    let indexes = blind_index::testing::indexes();
-    let at = |days| database_ahead(test_database.url(), time::Duration::days(days));
-    let sample = || database::queries::samples::NewSample {
-        non_empty_text: database::types::NonEmptyText::try_from("a".to_owned()).unwrap(),
-        non_empty_bytea: database::types::NonEmptyBytea::try_from(vec![0]).unwrap(),
-        positive_smallint: database::types::PositiveSmallint::try_from(1).unwrap(),
-        positive_integer: database::types::PositiveInteger::try_from(1).unwrap(),
-        positive_bigint: database::types::PositiveBigint::try_from(1).unwrap(),
-        non_negative_smallint: database::types::NonNegativeSmallint::try_from(0).unwrap(),
-        non_negative_integer: database::types::NonNegativeInteger::try_from(0).unwrap(),
-        non_negative_bigint: database::types::NonNegativeBigint::try_from(0).unwrap(),
-        tautology: database::types::Tautology,
-        uuidv7: database::types::Uuidv7::try_from(uuid::Uuid::from_u128(
-            0x0190_0000_0000_7000_8000_0000_0000_0000,
-        ))
-        .unwrap(),
-    };
-    let mut created = Vec::new();
-    for secret in ["a secret", "another secret", "a third secret"] {
-        let secret = database::types::NonEmptyText::try_from(secret.to_owned()).unwrap();
-        let pool = at(0).pool();
+    let at = |minutes| database_ahead(test_database.url(), time::Duration::minutes(minutes));
+    let mut quoted = Vec::new();
+    for minutes in [0, 15, 30] {
+        let pool = at(minutes).pool();
+        let unit = database::queries::keysets::MintUnit::Sat;
         let outcome = database::within(
             database::Budget::of(1),
-            features::samples::create(&pool, &cipher, &indexes, sample(), secret, None),
+            features::mint::quote(&pool, unit, 21, None, None),
         )
-        .await;
-        let outcome = outcome.unwrap();
-        let features::samples::CreateOutcome::Created(stored) = outcome else {
+        .await
+        .unwrap();
+        let features::mint::QuoteOutcome::Quoted { quote_id, .. } = outcome else {
             panic!("{outcome:?}")
         };
-        created.push(stored);
+        quoted.push(quote_id);
     }
-    let pool = at(0).pool();
-    let archived = database::within(
-        database::Budget::of(1),
-        features::samples::archive(&pool, &cipher, &indexes, created[0].public_id),
-    )
-    .await
-    .unwrap();
-    assert!(matches!(archived, features::samples::ArchiveOutcome::Archived(_)), "{archived:?}");
-    let pool = at(10).pool();
-    let archived = database::within(
-        database::Budget::of(1),
-        features::samples::archive(&pool, &cipher, &indexes, created[1].public_id),
-    )
-    .await
-    .unwrap();
-    assert!(matches!(archived, features::samples::ArchiveOutcome::Archived(_)), "{archived:?}");
 
-    let scheduler = Scheduler::start(serialmint::crons::CRONS, at(31));
-    until_finished(&client, "purge-archived-samples", 1).await;
+    let scheduler = Scheduler::start(serialmint::crons::CRONS, at(35));
+    until_finished(&client, "expire-quotes", 1).await;
     scheduler.stop().await;
 
-    let left = client.query("SELECT public_id::text FROM samples ORDER BY id", &[]).await.unwrap();
-    let left: Vec<String> = left.iter().map(|row| row.get(0)).collect();
-    let expected: Vec<_> = created[1..].iter().map(|sample| sample.public_id.to_string()).collect();
-    assert_eq!(left, expected);
-    let purged = runs(&client, "purge-archived-samples").await;
-    assert!(purged.iter().all(success), "{purged:?}");
+    let pool = at(35).pool();
+    let mut left = Vec::new();
+    for quote_id in quoted {
+        let found =
+            database::within(database::Budget::of(1), features::mint::find_quote(&pool, quote_id))
+                .await
+                .unwrap();
+        left.push(matches!(found, features::mint::FindQuoteOutcome::Found(_)));
+    }
+    assert_eq!(left, [false, false, true]);
+    let expired = runs(&client, "expire-quotes").await;
+    assert!(expired.iter().all(success), "{expired:?}");
 }
 
 static SWITCHED_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);

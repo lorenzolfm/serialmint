@@ -11,6 +11,41 @@ const CONNECTION_WAIT_MAX: database::WaitTimeout =
 
 const CASES: u32 = 512;
 
+diesel::table! {
+    stored (id) {
+        id -> Int4,
+        non_empty_text -> database::schema::sql_types::NonEmptyText,
+        positive_smallint -> database::schema::sql_types::PositiveSmallint,
+        positive_integer -> database::schema::sql_types::PositiveInteger,
+        positive_bigint -> database::schema::sql_types::PositiveBigint,
+        non_negative_smallint -> database::schema::sql_types::NonNegativeSmallint,
+        non_negative_integer -> database::schema::sql_types::NonNegativeInteger,
+        non_negative_bigint -> database::schema::sql_types::NonNegativeBigint,
+        tautology -> database::schema::sql_types::Tautology,
+        uuidv7 -> database::schema::sql_types::Uuidv7,
+        sealed_sensitive -> database::schema::sql_types::SealedSensitive,
+        sealed_regular -> database::schema::sql_types::SealedRegular,
+        blind_index -> database::schema::sql_types::BlindIndex,
+    }
+}
+
+const STORED: &str = "
+    CREATE TABLE stored (
+      id INT PRIMARY KEY,
+      non_empty_text non_empty_text,
+      positive_smallint positive_smallint,
+      positive_integer positive_integer,
+      positive_bigint positive_bigint,
+      non_negative_smallint non_negative_smallint,
+      non_negative_integer non_negative_integer,
+      non_negative_bigint non_negative_bigint,
+      tautology tautology,
+      uuidv7 uuidv7,
+      sealed_sensitive sealed_sensitive,
+      sealed_regular sealed_regular,
+      blind_index blind_index
+    );";
+
 async fn setup()
 -> Result<(database::testing::TestDatabase, tokio_postgres::Client), tokio_postgres::Error> {
     let test_database = database::testing::test_database().await;
@@ -81,23 +116,6 @@ fn non_empty_text_takes_a_text_exactly_when_the_domain_does() {
         Clone::clone,
         |text| database::types::NonEmptyText::try_from(text).is_ok(),
         |text| match (text.is_empty(), text.contains('\0')) {
-            (true, _) => "empty",
-            (false, true) => "with a NUL",
-            (false, false) => "neither",
-        },
-        &["empty", "with a NUL", "neither"],
-    )
-    .unwrap();
-}
-
-#[test]
-fn non_empty_bytea_takes_bytes_exactly_when_the_domain_does() {
-    agrees(
-        &proptest::collection::vec(proptest::arbitrary::any::<u8>(), 0..8),
-        "SELECT $1::bytea::non_empty_bytea",
-        Clone::clone,
-        |bytes| database::types::NonEmptyBytea::try_from(bytes).is_ok(),
-        |bytes| match (bytes.is_empty(), bytes.contains(&0)) {
             (true, _) => "empty",
             (false, true) => "with a NUL",
             (false, false) => "neither",
@@ -364,7 +382,6 @@ fn uuidv7_takes_a_uuid_exactly_when_the_domain_does() {
 
 const BROKEN_ROW: &str = "
     ALTER DOMAIN non_empty_text DROP CONSTRAINT non_empty_text_not_empty;
-    ALTER DOMAIN non_empty_bytea DROP CONSTRAINT non_empty_bytea_not_empty;
     ALTER DOMAIN positive_smallint DROP CONSTRAINT positive_smallint_positive;
     ALTER DOMAIN positive_integer DROP CONSTRAINT positive_integer_positive;
     ALTER DOMAIN positive_bigint DROP CONSTRAINT positive_bigint_positive;
@@ -377,14 +394,13 @@ const BROKEN_ROW: &str = "
     ALTER DOMAIN sealed_sensitive DROP CONSTRAINT sealed_sensitive_class;
     ALTER DOMAIN sealed_regular DROP CONSTRAINT sealed_regular_class;
     ALTER DOMAIN blind_index DROP CONSTRAINT blind_index_32_bytes;
-    INSERT INTO samples (
-      public_id, created_at, non_empty_text, non_empty_bytea, positive_smallint, positive_integer,
-      positive_bigint, non_negative_smallint, non_negative_integer, non_negative_bigint, tautology,
-      uuidv7, secret, secret_blind_index, note
+    INSERT INTO stored (
+      id, non_empty_text, positive_smallint, positive_integer, positive_bigint,
+      non_negative_smallint, non_negative_integer, non_negative_bigint, tautology, uuidv7,
+      sealed_sensitive, sealed_regular, blind_index
     ) VALUES (
-      '0190a1b2-c3d4-4e5f-8a6b-7c8d9e0f1a2b', '2026-11-08 12:00:00+00', '', '', 0, 0, 0, -1, -1,
-      -1, FALSE, '0190a1b2-c3d4-4e5f-8a6b-7c8d9e0f1a2b', '\\x01', '\\x01',
-      decode(rpad('0001', 62, '0'), 'hex')
+      1, '', 0, 0, 0, -1, -1, -1, FALSE, '0190a1b2-c3d4-4e5f-8a6b-7c8d9e0f1a2b', '\\x01',
+      decode(rpad('0001', 62, '0'), 'hex'), '\\x01'
     )";
 
 fn decode_failure<T: std::fmt::Debug>(
@@ -402,6 +418,7 @@ fn decode_failure<T: std::fmt::Debug>(
 #[tokio::test]
 async fn a_stored_row_that_breaks_each_rule_is_an_error_on_read() {
     let (test_database, client) = setup().await.unwrap();
+    client.batch_execute(STORED).await.unwrap();
     client.batch_execute(BROKEN_ROW).await.unwrap();
     let (database, _close) = database_runtime::Database::build_with_budgeting(
         test_database.database_url(),
@@ -414,10 +431,7 @@ async fn a_stored_row_that_breaks_each_rule_is_an_error_on_read() {
             decode_failure(
                 database
                     .read(async |connection| {
-                        database::schema::samples::table
-                            .select(database::schema::samples::$column)
-                            .load_one::<$type>(connection)
-                            .await
+                        stored::table.select(stored::$column).load_one::<$type>(connection).await
                     })
                     .await,
             )
@@ -426,7 +440,6 @@ async fn a_stored_row_that_breaks_each_rule_is_an_error_on_read() {
     }
     let failures = [
         read!(non_empty_text as database::types::NonEmptyText),
-        read!(non_empty_bytea as database::types::NonEmptyBytea),
         read!(positive_smallint as database::types::PositiveSmallint),
         read!(positive_integer as database::types::PositiveInteger),
         read!(positive_bigint as database::types::PositiveBigint),
@@ -435,14 +448,13 @@ async fn a_stored_row_that_breaks_each_rule_is_an_error_on_read() {
         read!(non_negative_bigint as database::types::NonNegativeBigint),
         read!(tautology as database::types::Tautology),
         read!(uuidv7 as database::types::Uuidv7),
-        read!(secret as database::types::SealedBytea<database::queries::samples::SecretClass>),
-        read!(secret_blind_index as database::types::BlindIndex),
-        read!(note as Option<database::types::SealedBytea<database::queries::samples::NoteClass>>),
+        read!(sealed_sensitive as database::types::SealedBytea<seal::Sensitive>),
+        read!(sealed_regular as database::types::SealedBytea<seal::Regular>),
+        read!(blind_index as database::types::BlindIndex),
     ];
 
     let expected = [
         ("non_empty_text", "a non_empty_text that is empty"),
-        ("non_empty_bytea", "a non_empty_bytea that is empty"),
         ("positive_smallint", "a positive_smallint that is not positive"),
         ("positive_integer", "a positive_integer that is not positive"),
         ("positive_bigint", "a positive_bigint that is not positive"),
@@ -451,34 +463,26 @@ async fn a_stored_row_that_breaks_each_rule_is_an_error_on_read() {
         ("non_negative_bigint", "a non_negative_bigint that is negative"),
         ("tautology", "a tautology that is not true"),
         ("uuidv7", "a uuidv7 that is not a version 7 uuid"),
-        ("secret", "a sealed_sensitive that is 1 bytes, where a ciphertext is more than 30"),
-        ("secret_blind_index", "a blind_index that is 1 bytes, where a tag is 32"),
-        ("note", "a sealed_regular that is of key id 1, where its class is Regular"),
+        (
+            "sealed_sensitive",
+            "a sealed_sensitive that is 1 bytes, where a ciphertext is more than 30",
+        ),
+        ("sealed_regular", "a sealed_regular that is of key id 1, where its class is Regular"),
+        ("blind_index", "a blind_index that is 1 bytes, where a tag is 32"),
     ];
     let expected = expected.map(|(field, error)| (Some(field.to_owned()), error.to_owned()));
     assert_eq!(failures, expected);
 }
 
-const THIRD_ROW_BROKEN: &str = r"
+const THIRD_ROW_BROKEN: &str = "
     ALTER DOMAIN positive_integer DROP CONSTRAINT positive_integer_positive;
-    INSERT INTO samples (
-      public_id, created_at, non_empty_text, non_empty_bytea, positive_smallint, positive_integer,
-      positive_bigint, non_negative_smallint, non_negative_integer, non_negative_bigint, tautology,
-      uuidv7, secret, secret_blind_index
-    ) VALUES
-      ('01a1bb07-9a00-7e5f-8a6b-000000000001', '2026-11-08 12:00:00+00', 'a', '\x00', 1, 1, 1, 0,
-       0, 0, TRUE, '0190a1b2-c3d4-7e5f-8a6b-7c8d9e0f1a2b', decode(rpad('0001', 62, '0'), 'hex'),
-       decode(repeat('01', 32), 'hex')),
-      ('01a1bb07-9a00-7e5f-8a6b-000000000002', '2026-11-08 12:00:00+00', 'a', '\x00', 1, 2, 1, 0,
-       0, 0, TRUE, '0190a1b2-c3d4-7e5f-8a6b-7c8d9e0f1a2b', decode(rpad('0001', 62, '0'), 'hex'),
-       decode(repeat('02', 32), 'hex')),
-      ('01a1bb07-9a00-7e5f-8a6b-000000000003', '2026-11-08 12:00:00+00', 'a', '\x00', 1, 0, 1, 0,
-       0, 0, TRUE, '0190a1b2-c3d4-7e5f-8a6b-7c8d9e0f1a2b', decode(rpad('0001', 62, '0'), 'hex'),
-       decode(repeat('03', 32), 'hex'))";
+    INSERT INTO stored (id, positive_integer, non_negative_integer)
+    VALUES (1, 1, 0), (2, 2, 0), (3, 0, 0)";
 
 #[tokio::test]
 async fn each_get_with_a_count_reads_no_row_past_the_one_after_it() {
     let (test_database, client) = setup().await.unwrap();
+    client.batch_execute(STORED).await.unwrap();
     client.batch_execute(THIRD_ROW_BROKEN).await.unwrap();
     let (database, _close) = database_runtime::Database::build_with_budgeting(
         test_database.database_url(),
@@ -491,9 +495,9 @@ async fn each_get_with_a_count_reads_no_row_past_the_one_after_it() {
     let written = database
         .write(async |connection| {
             let update = || {
-                let update = diesel::update(database::schema::samples::table)
-                    .set(database::schema::samples::non_negative_integer.eq(seven));
-                update.returning(database::schema::samples::positive_integer)
+                let update =
+                    diesel::update(stored::table).set(stored::non_negative_integer.eq(seven));
+                update.returning(stored::positive_integer)
             };
             let one =
                 update().get_one::<database::types::PositiveInteger>(connection).await.map(|_| ());
@@ -532,7 +536,7 @@ async fn each_get_with_a_count_reads_no_row_past_the_one_after_it() {
     let first =
         matches!(written, Err(database::Error::RowCount { found: database::Found::PastMax, .. }));
     assert!(first, "{written:?}");
-    let updated = "SELECT count(*) FROM samples WHERE non_negative_integer = 7";
+    let updated = "SELECT count(*) FROM stored WHERE non_negative_integer = 7";
     let updated: i64 = client.query_one(updated, &[]).await.unwrap().get(0);
     assert_eq!(updated, 0);
 }

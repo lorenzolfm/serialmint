@@ -109,7 +109,6 @@ impl Served {
             database_runtime::Sessions::new(test_database.database_url());
         let cipher = std::sync::Arc::new(seal::testing::cipher());
         let mut watches = serialmint::watch::Builder::bounded(STREAMS_PER_HUB_MAX, IDLE_MAX);
-        let sample_watch = watches.hub();
         let mint_quote_watch = watches.hub();
         let melt_quote_watch = watches.hub();
         let proof_state_watch = watches.hub();
@@ -145,7 +144,6 @@ impl Served {
             indexes,
             mint_keys: std::sync::Arc::clone(&mint_keys),
             mint_version: env!("CARGO_PKG_VERSION"),
-            sample_watch,
             mint_quote_watch: mint_quote_watch.clone(),
             melt_quote_watch,
             proof_state_watch,
@@ -189,8 +187,7 @@ impl Served {
             });
         }
         let (draining, drain) = stop::Draining::within(&tasks);
-        let serve =
-            crate::serve::grpc(listener, state.clone(), draining.clone(), std::future::pending());
+        let serve = crate::serve::grpc(listener, draining.clone(), std::future::pending());
         tokio::spawn(serve);
         let admin_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let admin_address: std::net::SocketAddr = admin_listener.local_addr()?;

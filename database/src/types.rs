@@ -7,8 +7,6 @@ mod uuidv7;
 
 pub use self::bytea::BlindIndex;
 pub use self::bytea::BlindIndexError;
-pub use self::bytea::NonEmptyBytea;
-pub use self::bytea::NonEmptyByteaError;
 pub use self::bytea::SealedBytea;
 pub use self::bytea::SealedByteaError;
 pub use self::ids::AdminAuthAttemptId;
@@ -22,7 +20,6 @@ pub use self::ids::AdminUserId;
 pub use self::ids::KeysetRowId;
 pub use self::ids::MeltQuoteId;
 pub use self::ids::MintQuoteId;
-pub use self::ids::SampleId;
 pub use self::integer::Negative;
 pub use self::integer::NonNegativeBigint;
 pub use self::integer::NonNegativeInteger;

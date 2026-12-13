@@ -82,14 +82,14 @@ async fn after_the_signal_health_and_readyz_say_not_ready_before_the_listeners_c
     let channel = booted.channel().await;
     assert_eq!(
         health(channel.clone()).await,
-        [tonic_health::pb::health_check_response::ServingStatus::Serving; 3]
+        [tonic_health::pb::health_check_response::ServingStatus::Serving; 2]
     );
     assert_eq!(readyz(rest_address).await, "HTTP/1.1 200 OK");
 
     let signalled = booted.signal("TERM").await;
     let not_serving = async || {
         health(channel.clone()).await
-            == [tonic_health::pb::health_check_response::ServingStatus::NotServing; 3]
+            == [tonic_health::pb::health_check_response::ServingStatus::NotServing; 2]
     };
     until("gRPC's health not serving", not_serving).await;
     let not_ready = async || readyz(rest_address).await == "HTTP/1.1 503 Service Unavailable";
@@ -128,7 +128,7 @@ async fn each_watch_of_the_health_ends_at_the_stop_and_the_exit_is_0() {
         );
         watches.push((service, watch));
     }
-    assert_eq!(watches.len(), 3);
+    assert_eq!(watches.len(), 2);
 
     let signalled = booted.signal("TERM").await;
     for (service, watch) in &mut watches {
@@ -209,63 +209,53 @@ async fn waiting(client: &tokio_postgres::Client) -> i64 {
     client.query_one(waiting, &[]).await.unwrap().get(0)
 }
 
-async fn create(rest_address: std::net::SocketAddr, text: &str) -> String {
-    let created = crate::booted::rest(
-        rest_address,
-        "POST",
-        "/samples",
-        &[],
-        &crate::booted::sample_json(text),
-    )
-    .await;
-    assert!(created.starts_with("HTTP/1.1 201 Created\r\n"), "{created}");
-    let location = created.lines().find_map(|line| line.strip_prefix("location: ")).unwrap();
-    location.strip_prefix("/samples/").unwrap().to_owned()
-}
-
 #[tokio::test]
 async fn requests_in_flight_at_sigterm_finish_and_the_exit_is_0() {
     let test_database = database::testing::test_database().await;
-    let mut booted =
+    let booted =
         crate::booted::Booted::start("requests_in_flight_at_sigterm", test_database.url(), &[])
             .await;
-    let (grpc_address, rest_address) = (booted.grpc_address, booted.rest_address);
-    let by_rest = create(rest_address, "by-rest").await;
-    let by_grpc = create(rest_address, "by-grpc").await;
+    let (admin_address, grpc_address, rest_address) =
+        (booted.admin_address, booted.grpc_address, booted.rest_address);
+    let mut admin = crate::admin_proto::admin_service_client::AdminServiceClient::connect(format!(
+        "http://{admin_address}"
+    ))
+    .await
+    .unwrap();
     let (held, connection) =
         tokio_postgres::connect(test_database.url(), tokio_postgres::NoTls).await.unwrap();
     tokio::spawn(connection);
-    held.batch_execute("BEGIN ISOLATION LEVEL READ COMMITTED").await.unwrap();
-    for public_id in [&by_rest, &by_grpc] {
-        let select =
-            format!("SELECT FROM samples WHERE public_id = '{public_id}'::uuid FOR UPDATE");
-        assert_eq!(held.execute(select.as_str(), &[]).await.unwrap(), 1);
-    }
+    held.batch_execute(
+        "BEGIN ISOLATION LEVEL READ COMMITTED;
+         LOCK TABLE keysets, admin_users IN ACCESS EXCLUSIVE MODE",
+    )
+    .await
+    .unwrap();
     let look = look(test_database.url()).await;
 
-    let path = format!("/samples/{by_rest}/archive");
-    let archived_by_rest =
-        tokio::spawn(
-            async move { crate::booted::rest(rest_address, "POST", &path, &[], "").await },
-        );
-    let mut samples =
-        crate::proto::samples_service_client::SamplesServiceClient::new(booted.channel().await);
-    let request = crate::proto::ArchiveSampleRequest { public_id: by_grpc.clone() };
-    let archived_by_grpc = tokio::spawn(async move { samples.archive_sample(request).await });
+    let listed_by_rest = tokio::spawn(async move {
+        crate::booted::rest(rest_address, "GET", "/v1/keysets", &[], "").await
+    });
+    let request = crate::admin_proto::SignInRequest {
+        email: "missing@example.com".to_owned(),
+        password: "the-wrong-password".to_owned(),
+        second_factor: Some(crate::admin_proto::sign_in_request::SecondFactor::None(())),
+    };
+    let signed_in_by_grpc = tokio::spawn(async move { admin.sign_in(request).await });
     until("both in flight", async || waiting(&look).await == 2).await;
 
     let signalled = booted.signal("TERM").await;
     until("gRPC's listener closed", async || refuses(grpc_address).await).await;
+    until("admin gRPC's listener closed", async || refuses(admin_address).await).await;
     until("REST's listener closed", async || refuses(rest_address).await).await;
     assert_eq!(waiting(&look).await, 2, "both are still in flight at the stop");
     held.batch_execute("ROLLBACK").await.unwrap();
 
-    let archived = archived_by_rest.await.unwrap();
-    assert!(archived.starts_with("HTTP/1.1 200 OK\r\n"), "{archived}");
-    assert!(archived.contains(&format!("\"public_id\":\"{by_rest}\"")), "{archived}");
-    let archived = archived_by_grpc.await.unwrap().unwrap().into_inner().sample.unwrap();
-    assert_eq!(archived.public_id, by_grpc);
-    assert!(matches!(archived.archival, Some(crate::proto::sample::Archival::Archived(_))));
+    let listed = listed_by_rest.await.unwrap();
+    assert!(listed.starts_with("HTTP/1.1 200 OK\r\n"), "{listed}");
+    assert!(listed.contains("\"keysets\":[{"), "{listed}");
+    let refused = signed_in_by_grpc.await.unwrap().err().unwrap();
+    assert_eq!(refused.code(), tonic::Code::Unauthenticated, "{refused:?}");
     booted.ended(signalled).await.well();
 }
 
@@ -326,7 +316,7 @@ async fn the_pool_closes_before_the_telemetry_is_flushed() {
     let mut booted =
         crate::booted::Booted::start("the_pool_closes_before", test_database.url(), &environment)
             .await;
-    create(booted.rest_address, "a").await;
+    crate::booted::melt_quote(booted.rest_address, 100, 0x11).await;
     let client = look(test_database.url()).await;
     assert_ne!(sessions(&client).await, 0);
 
