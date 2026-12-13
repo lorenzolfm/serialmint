@@ -107,6 +107,12 @@ async fn post_mint_quote(
         },
     };
 
+    let Ok(permit) = features::mint::reserve_watch(&state.mint_quote_watch) else {
+        return Err(crate::rest::cashu::CashuRefusal::service_unavailable(
+            "invoice is not available, try again",
+        ));
+    };
+
     let (quote_id, created) =
         match features::mint::quote(&state.database, unit, body.amount, description)
             .await
@@ -120,10 +126,10 @@ async fn post_mint_quote(
             },
         };
 
-    let opened =
-        features::mint::watch(&state.database, &state.mint_quote_watch, created.quote_digest())
-            .await
-            .map_err(|error| crate::rest::cashu::CashuRefusal::database(&error))?;
+    let opened = permit
+        .open(&state.database, created.quote_digest())
+        .await
+        .map_err(|error| crate::rest::cashu::CashuRefusal::database(&error))?;
 
     let (first, mut watcher) = match opened {
         features::watch::Opened::Watching { first, watcher } => (first, watcher),

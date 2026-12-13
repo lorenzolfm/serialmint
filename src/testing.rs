@@ -2,7 +2,8 @@ use tower::ServiceExt as _;
 
 const WAIT_MAX: std::time::Duration = std::time::Duration::from_secs(10);
 
-pub(crate) const STREAMS_MAX: std::num::NonZeroUsize = std::num::NonZeroUsize::new(4).unwrap();
+pub(crate) const STREAMS_PER_HUB_MAX: std::num::NonZeroUsize =
+    std::num::NonZeroUsize::new(4).unwrap();
 
 pub(crate) const IDLE_MAX: std::time::Duration = std::time::Duration::from_secs(2);
 
@@ -19,6 +20,7 @@ pub(crate) struct Served {
     pub(crate) grpc_url: String,
     pub(crate) admin_url: String,
     pub(crate) lightning: std::sync::Arc<cashu_mint::lightning::FakeLightning>,
+    pub(crate) mint_quote_watch: features::watch::Hub<features::mint::MintQuoteWatch>,
     database: database_runtime::Database,
     router: axum::Router,
     _drain: stop::Drain,
@@ -82,7 +84,7 @@ impl Served {
         let (sessions, _close_sessions) =
             database_runtime::Sessions::new(test_database.database_url());
         let cipher = std::sync::Arc::new(seal::testing::cipher());
-        let mut watches = cashu_mint::watch::Builder::bounded(STREAMS_MAX, IDLE_MAX);
+        let mut watches = cashu_mint::watch::Builder::bounded(STREAMS_PER_HUB_MAX, IDLE_MAX);
         let sample_watch = watches.hub();
         let mint_quote_watch = watches.hub();
         let watches = watches.build();
@@ -117,7 +119,7 @@ impl Served {
             mint_keys,
             mint_version: env!("CARGO_PKG_VERSION"),
             sample_watch,
-            mint_quote_watch,
+            mint_quote_watch: mint_quote_watch.clone(),
         };
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
@@ -164,6 +166,7 @@ impl Served {
             grpc_url,
             admin_url,
             lightning,
+            mint_quote_watch,
             database,
             router,
             _drain: drain,

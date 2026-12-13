@@ -88,7 +88,7 @@ pub async fn changed<W: Watch>(
     database::listen::notify(connection, database::listen::Channel::Watch, &payload).await
 }
 
-pub const STREAMS_MAX: std::num::NonZeroUsize = std::num::NonZeroUsize::new(1024).unwrap();
+pub const STREAMS_PER_HUB_MAX: std::num::NonZeroUsize = std::num::NonZeroUsize::new(1024).unwrap();
 
 pub const IDLE_MAX: std::time::Duration = std::time::Duration::from_mins(10);
 
@@ -110,7 +110,9 @@ pub enum ReadOutcome {
 
 pub struct Builder {
     hubs: Vec<std::sync::Arc<dyn Fanout>>,
-    bounds: std::sync::Arc<Bounds>,
+    stop: stop::Stop,
+    streams_per_hub_max: std::num::NonZeroUsize,
+    idle_max: std::time::Duration,
     guard: stop::Guard,
 }
 
@@ -121,26 +123,28 @@ impl Builder {
     )]
     #[must_use]
     pub fn new() -> Self {
-        Self::bounded(STREAMS_MAX, IDLE_MAX)
+        Self::bounded(STREAMS_PER_HUB_MAX, IDLE_MAX)
     }
 
     #[must_use]
-    pub fn bounded(streams_max: std::num::NonZeroUsize, idle_max: std::time::Duration) -> Self {
+    pub fn bounded(
+        streams_per_hub_max: std::num::NonZeroUsize,
+        idle_max: std::time::Duration,
+    ) -> Self {
         assert!(!idle_max.is_zero(), "a watch idle for no time would end at once");
         let (stop, guard) = stop::new();
-        let streams = std::sync::Arc::new(tokio::sync::Semaphore::new(streams_max.get()));
-        let bounds = std::sync::Arc::new(Bounds { stop, streams, streams_max, idle_max });
-        Self { hubs: Vec::new(), bounds, guard }
+        Self { hubs: Vec::new(), stop, streams_per_hub_max, idle_max, guard }
     }
 
     pub fn hub<W: Watch>(&mut self) -> Hub<W> {
         let topic = W::TOPIC;
         assert!(self.hubs.iter().all(|hub| hub.topic() != topic), "{topic:?}: a hub already");
         let held = std::sync::Mutex::new(crate::watch::held::Held::new());
-        let hub = std::sync::Arc::new(HubState::<W> {
-            held,
-            bounds: std::sync::Arc::clone(&self.bounds),
-        });
+        let streams =
+            std::sync::Arc::new(tokio::sync::Semaphore::new(self.streams_per_hub_max.get()));
+        let (stop, idle_max) = (self.stop.clone(), self.idle_max);
+        let bounds = Bounds { stop, streams, streams_max: self.streams_per_hub_max, idle_max };
+        let hub = std::sync::Arc::new(HubState::<W> { held, bounds });
         let fanout: std::sync::Arc<dyn Fanout> = hub.clone();
         self.hubs.push(fanout);
         Hub(hub)
@@ -215,27 +219,23 @@ pub enum Opened<W: Watch> {
     Refused(Refused),
 }
 
-impl<W: Watch> Hub<W> {
-    #[cfg(feature = "testing")]
-    #[must_use]
-    pub fn stopped() -> Self {
-        let mut builder = Builder::new();
-        builder.hub()
-    }
+#[must_use]
+pub struct Permit<W: Watch> {
+    hub: Hub<W>,
+    permit: tokio::sync::OwnedSemaphorePermit,
+}
 
+impl<W: Watch> Permit<W> {
     pub async fn open(
-        &self,
+        self,
         database: &database::Pool,
         key: W::Key,
     ) -> Result<Opened<W>, database::Error> {
-        let bounds = &self.0.bounds;
-        if bounds.stop.is_closed() {
+        let Self { hub, permit } = self;
+        if hub.0.bounds.stop.is_closed() {
             return Ok(Opened::Refused(Refused::Stopping));
         }
-        let Ok(permit) = std::sync::Arc::clone(&bounds.streams).try_acquire_owned() else {
-            return Ok(Opened::Refused(Refused::Full));
-        };
-        let mut subscription = self.subscribe(key.clone(), permit);
+        let mut subscription = hub.subscribe(key.clone(), permit);
         let read_key = key.clone();
         let read = database.read(async move |connection| {
             W::read(connection, std::slice::from_ref(&read_key)).await
@@ -246,7 +246,7 @@ impl<W: Watch> Hub<W> {
             return Ok(Opened::NotFound);
         };
         assert_eq!(read_key, key, "a read of one key gave another");
-        let held = self.0.lock();
+        let held = hub.0.lock();
         let Some(sender) = held.sender(&key) else {
             unreachable!("a key is held while it has a watcher: {key:?}");
         };
@@ -257,8 +257,39 @@ impl<W: Watch> Hub<W> {
             Slot::Gone => return Ok(Opened::NotFound),
             Slot::Unread => unreachable!("an offer of a value leaves one held"),
         };
-        let sent = Sent::after_sending::<W>(&first, self.0.bounds.idle_max);
+        let sent = Sent::after_sending::<W>(&first, hub.0.bounds.idle_max);
         Ok(Opened::Watching { first: first.value, watcher: Watcher { subscription, sent } })
+    }
+}
+
+impl<W: Watch> Hub<W> {
+    #[cfg(feature = "testing")]
+    #[must_use]
+    pub fn stopped() -> Self {
+        let mut builder = Builder::new();
+        builder.hub()
+    }
+
+    pub fn reserve(&self) -> Result<Permit<W>, Refused> {
+        let bounds = &self.0.bounds;
+        if bounds.stop.is_closed() {
+            return Err(Refused::Stopping);
+        }
+        let Ok(permit) = std::sync::Arc::clone(&bounds.streams).try_acquire_owned() else {
+            return Err(Refused::Full);
+        };
+        Ok(Permit { hub: self.clone(), permit })
+    }
+
+    pub async fn open(
+        &self,
+        database: &database::Pool,
+        key: W::Key,
+    ) -> Result<Opened<W>, database::Error> {
+        match self.reserve() {
+            Ok(permit) => permit.open(database, key).await,
+            Err(refused) => Ok(Opened::Refused(refused)),
+        }
     }
 
     fn subscribe(&self, key: W::Key, permit: tokio::sync::OwnedSemaphorePermit) -> Subscription<W> {
@@ -295,7 +326,7 @@ fn offer<V>(sender: &tokio::sync::watch::Sender<Slot<V>>, found: Option<Versione
 
 struct HubState<W: Watch> {
     held: std::sync::Mutex<crate::watch::held::Held<W>>,
-    bounds: std::sync::Arc<Bounds>,
+    bounds: Bounds,
 }
 
 impl<W: Watch> HubState<W> {
@@ -573,6 +604,36 @@ mod tests {
         }
     }
 
+    struct OtherCounted;
+
+    impl crate::watch::Watch for OtherCounted {
+        const TOPIC: crate::watch::Topic = crate::watch::Topic::new("other-counter");
+
+        type Key = i32;
+
+        type Value = i32;
+
+        fn key(text: &str) -> Option<i32> {
+            text.parse().ok()
+        }
+
+        fn format_key(key: &i32) -> String {
+            key.to_string()
+        }
+
+        fn read(
+            _: &mut database::ReadConnection<'_>,
+            _: &[i32],
+        ) -> impl Future<Output = Result<crate::watch::Values<Self>, database::Error>> + Send
+        {
+            std::future::ready(Ok(Vec::new()))
+        }
+
+        fn is_last(_: &i32) -> bool {
+            false
+        }
+    }
+
     async fn setup(count: i32) -> (database::testing::TestDatabase, database::Pool) {
         let test_database = database::testing::test_database().await;
         let (client, connection) =
@@ -761,9 +822,30 @@ mod tests {
     }
 
     #[test]
-    fn the_bounds_are_a_thousand_and_twenty_four_watches_ten_minutes_and_a_hundred_keys() {
-        assert_eq!(crate::watch::STREAMS_MAX.get(), 1024);
+    fn the_bounds_are_a_thousand_and_twenty_four_watches_a_hub_ten_minutes_and_a_hundred_keys() {
+        assert_eq!(crate::watch::STREAMS_PER_HUB_MAX.get(), 1024);
         assert_eq!(crate::watch::IDLE_MAX, std::time::Duration::from_mins(10));
         assert_eq!(crate::watch::READ_KEYS_MAX, 100);
+    }
+
+    #[test]
+    fn a_full_hub_leaves_the_others_their_streams_and_all_stop_together() {
+        let one = std::num::NonZeroUsize::new(1).unwrap();
+        let mut builder = crate::watch::Builder::bounded(one, crate::watch::IDLE_MAX);
+        let full = builder.hub::<Counted>();
+        let other = builder.hub::<OtherCounted>();
+        let watches = builder.build();
+
+        let held = full.reserve().unwrap();
+        assert!(matches!(full.reserve(), Err(crate::watch::Refused::Full)));
+        let other_held = other.reserve().unwrap();
+        assert!(matches!(other.reserve(), Err(crate::watch::Refused::Full)));
+
+        drop(held);
+        drop(full.reserve().unwrap());
+        drop(watches);
+        assert!(matches!(full.reserve(), Err(crate::watch::Refused::Stopping)));
+        assert!(matches!(other.reserve(), Err(crate::watch::Refused::Stopping)));
+        drop(other_held);
     }
 }

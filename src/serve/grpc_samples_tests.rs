@@ -662,7 +662,7 @@ async fn a_watch_past_the_most_is_refused_as_resource_exhausted_until_one_ends()
     let mut client = client(&served).await.unwrap();
     let created = client.create_sample(taken()).await.unwrap().into_sample();
     let mut open = Vec::new();
-    for _ in 0..crate::testing::STREAMS_MAX.get() {
+    for _ in 0..crate::testing::STREAMS_PER_HUB_MAX.get() {
         let mut watching = client.watch_sample(watch(&created.public_id)).await.unwrap();
         assert!(next_message(watching.get_mut()).await.unwrap().is_some());
         open.push(watching);
