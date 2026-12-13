@@ -316,3 +316,24 @@ async fn active_streaming_rpc_stays_open_past_handshake_and_keepalive_waits() {
         i32::from(tonic_health::pb::health_check_response::ServingStatus::NotServing)
     );
 }
+
+const MESSAGE_BYTES_MAX: usize = 64 * 1024;
+
+#[tokio::test]
+async fn health_takes_a_message_up_to_the_limit_and_refuses_one_past_it() {
+    let limits = test_limits(4, std::time::Duration::from_secs(5), 8);
+    let (address, _drain, _tasks) = start_server(tonic::service::Routes::default(), limits).await;
+    let mut client = health_client(address).await;
+    let tag_and_length_bytes = 1 + 3;
+    let service = "a".repeat(MESSAGE_BYTES_MAX - tag_and_length_bytes);
+    let at_limit = tonic_health::pb::HealthCheckRequest { service: service.clone() };
+    assert_eq!(prost::Message::encoded_len(&at_limit), MESSAGE_BYTES_MAX);
+    let past = tonic_health::pb::HealthCheckRequest { service: format!("{service}a") };
+    assert_eq!(prost::Message::encoded_len(&past), MESSAGE_BYTES_MAX + 1);
+
+    let status = client.check(past).await.unwrap_err();
+    assert_eq!(status.code(), tonic::Code::OutOfRange, "{status:?}");
+
+    let status = client.check(at_limit).await.unwrap_err();
+    assert_eq!(status.code(), tonic::Code::NotFound, "{status:?}");
+}

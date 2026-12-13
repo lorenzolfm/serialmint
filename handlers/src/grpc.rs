@@ -4,7 +4,7 @@ mod whole;
 
 use tonic::codegen::tokio_stream::StreamExt as _;
 
-const MESSAGE_BYTES_MAX: std::num::NonZeroUsize = crate::rest::BODY_MAX;
+pub const MESSAGE_BYTES_MAX: std::num::NonZeroUsize = crate::rest::BODY_MAX;
 
 pub const WATCH_STOPPING: &str = "the server is stopping: open the watch again";
 

@@ -152,7 +152,8 @@ async fn serve_routes(
     }
     let health_service = tonic_health::pb::health_server::HealthServer::new(
         tonic_health::server::HealthService::from_health_reporter(reporter.clone()),
-    );
+    )
+    .max_decoding_message_size(handlers::grpc::MESSAGE_BYTES_MAX.get());
     let shutdown = async move {
         draining.begun().await;
         for name in names(&service_names) {
@@ -168,7 +169,8 @@ async fn serve_routes(
     for descriptors in reflected {
         reflection = reflection.register_encoded_file_descriptor_set(descriptors);
     }
-    let reflection = reflection.build_v1()?;
+    let reflection =
+        reflection.build_v1()?.max_decoding_message_size(handlers::grpc::MESSAGE_BYTES_MAX.get());
     let routes = routes.add_service(health_service).add_service(reflection);
 
     assert!(!limits.http2_keepalive_interval.is_zero());
