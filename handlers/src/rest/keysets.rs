@@ -43,11 +43,33 @@ struct GetKeysetsResponse {
 }
 
 #[derive(serde::Serialize)]
+struct ContactResponse {
+    method: String,
+    info: String,
+}
+
+#[derive(serde::Serialize)]
 struct GetInfoResponse {
     name: &'static str,
     #[serde(rename = "pubkey")]
     public_key: String,
     version: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    description: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    description_long: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    contact: Option<Vec<ContactResponse>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    motd: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    icon_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    urls: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tos_url: Option<String>,
+    #[serde(rename = "time")]
+    unix_seconds: u64,
     max_array_length: u32,
     nuts: std::collections::BTreeMap<&'static str, serde_json::Value>,
 }
@@ -207,11 +229,147 @@ async fn get_info(
         ("19", nut19),
         ("20", supported),
     ]);
+    let operator = &*state.operator_info;
     axum::Json(GetInfoResponse {
         name: features::SERVICE_NAME,
         public_key: state.mint_keys.mint_public_key().to_hex(),
         version: format!("{}/{}", features::SERVICE_NAME, state.mint_version),
+        description: operator
+            .description
+            .as_ref()
+            .map(|description| description.as_str().to_owned()),
+        description_long: operator
+            .description_long
+            .as_ref()
+            .map(|description_long| description_long.as_str().to_owned()),
+        contact: operator.contact.as_ref().map(|contacts| {
+            contacts
+                .iter()
+                .map(|contact| ContactResponse {
+                    method: contact.method().to_owned(),
+                    info: contact.info().to_owned(),
+                })
+                .collect()
+        }),
+        motd: operator.motd.as_ref().map(|motd| motd.as_str().to_owned()),
+        icon_url: operator.icon_url.as_ref().map(|icon_url| icon_url.as_str().to_owned()),
+        urls: operator
+            .urls
+            .as_ref()
+            .map(|urls| urls.iter().map(|url| url.as_str().to_owned()).collect()),
+        tos_url: operator.tos_url.as_ref().map(|tos_url| tos_url.as_str().to_owned()),
+        unix_seconds: (state.unix_seconds_now)(),
         max_array_length: features::keysets::ARRAY_LENGTH_MAX,
         nuts,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use tower::ServiceExt as _;
+
+    const UNIX_SECONDS: u64 = 1_765_584_000;
+
+    async fn info(operator_info: features::info::OperatorInfo) -> serde_json::Value {
+        let wait = database::WaitTimeout::new(std::time::Duration::from_secs(10)).unwrap();
+        let database = database::testing::pool(
+            "postgres://serialmint@127.0.0.1:1/serialmint",
+            std::num::NonZeroU16::MIN,
+            wait,
+        )
+        .unwrap();
+        let tasks = stop::Tasks::new();
+        let (draining, _drain) = stop::Draining::within(&tasks);
+        let state = crate::state::AppState {
+            database,
+            cipher: std::sync::Arc::new(seal::testing::cipher()),
+            indexes: std::sync::Arc::new(blind_index::testing::indexes()),
+            mint_keys: std::sync::Arc::new(
+                features::keysets::MintKeys::new(cashu::testing::seed()).unwrap(),
+            ),
+            mint_version: env!("CARGO_PKG_VERSION"),
+            operator_info: std::sync::Arc::new(operator_info),
+            unix_seconds_now: || UNIX_SECONDS,
+            mint_quote_watch: features::watch::Hub::stopped(),
+            melt_quote_watch: features::watch::Hub::stopped(),
+            proof_state_watch: features::watch::Hub::stopped(),
+        };
+        let request = axum::http::Request::get("/v1/info").body(axum::body::Body::empty()).unwrap();
+        let response = crate::rest::router(state, draining).oneshot(request).await.unwrap();
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        serde_json::from_slice(&body).unwrap()
+    }
+
+    fn keys(info: &serde_json::Value) -> std::collections::BTreeSet<&str> {
+        info.as_object().unwrap().keys().map(String::as_str).collect()
+    }
+
+    #[tokio::test]
+    async fn info_without_operator_settings_adds_only_the_time() {
+        let info = info(features::info::OperatorInfo::default()).await;
+
+        assert_eq!(
+            keys(&info),
+            std::collections::BTreeSet::from([
+                "name",
+                "pubkey",
+                "version",
+                "time",
+                "max_array_length",
+                "nuts",
+            ])
+        );
+        assert_eq!(info["time"], UNIX_SECONDS);
+    }
+
+    #[tokio::test]
+    async fn info_with_every_operator_setting_shows_them_in_nut06_shape() {
+        let operator_info = features::info::OperatorInfo {
+            description: Some("A Cashu mint".parse().unwrap()),
+            description_long: Some("A Cashu mint, on Lightning, for sats".parse().unwrap()),
+            contact: Some("email:operator@example.com,nostr:npub1operator".parse().unwrap()),
+            motd: Some("Maintenance at noon".parse().unwrap()),
+            icon_url: Some("https://mint.example.com/icon.svg".parse().unwrap()),
+            urls: Some("https://mint.example.com,http://mintxyz.onion".parse().unwrap()),
+            tos_url: Some("https://mint.example.com/tos".parse().unwrap()),
+        };
+        let info = info(operator_info).await;
+
+        assert_eq!(
+            keys(&info),
+            std::collections::BTreeSet::from([
+                "name",
+                "pubkey",
+                "version",
+                "description",
+                "description_long",
+                "contact",
+                "motd",
+                "icon_url",
+                "urls",
+                "tos_url",
+                "time",
+                "max_array_length",
+                "nuts",
+            ])
+        );
+        assert_eq!(info["description"], "A Cashu mint");
+        assert_eq!(info["description_long"], "A Cashu mint, on Lightning, for sats");
+        assert_eq!(
+            info["contact"],
+            serde_json::json!([
+                { "method": "email", "info": "operator@example.com" },
+                { "method": "nostr", "info": "npub1operator" },
+            ])
+        );
+        assert_eq!(info["motd"], "Maintenance at noon");
+        assert_eq!(info["icon_url"], "https://mint.example.com/icon.svg");
+        assert_eq!(
+            info["urls"],
+            serde_json::json!(["https://mint.example.com", "http://mintxyz.onion"])
+        );
+        assert_eq!(info["tos_url"], "https://mint.example.com/tos");
+        assert_eq!(info["time"], UNIX_SECONDS);
+    }
 }

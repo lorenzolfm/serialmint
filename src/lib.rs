@@ -1,3 +1,4 @@
+pub mod clock;
 pub mod cron;
 pub mod crons;
 pub mod lightning;

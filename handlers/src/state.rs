@@ -5,6 +5,8 @@ pub struct AppState {
     pub indexes: std::sync::Arc<blind_index::Indexes>,
     pub mint_keys: std::sync::Arc<features::keysets::MintKeys>,
     pub mint_version: &'static str,
+    pub operator_info: std::sync::Arc<features::info::OperatorInfo>,
+    pub unix_seconds_now: fn() -> u64,
     pub mint_quote_watch: features::watch::Hub<features::mint::MintQuoteWatch>,
     pub melt_quote_watch: features::watch::Hub<features::melt::MeltQuoteWatch>,
     pub proof_state_watch: features::watch::Hub<features::swap::ProofStateWatch>,

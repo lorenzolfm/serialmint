@@ -144,6 +144,8 @@ impl Served {
             indexes,
             mint_keys: std::sync::Arc::clone(&mint_keys),
             mint_version: env!("CARGO_PKG_VERSION"),
+            operator_info: std::sync::Arc::default(),
+            unix_seconds_now: serialmint::clock::unix_seconds,
             mint_quote_watch: mint_quote_watch.clone(),
             melt_quote_watch,
             proof_state_watch,

@@ -74,6 +74,7 @@ async fn serve(
         lnd_macaroon,
         drain_window,
         migrate_wait,
+        operator_info,
         telemetry,
     } = settings;
     let lightning: std::sync::Arc<dyn serialmint::lightning::Lightning> = std::sync::Arc::new(
@@ -119,6 +120,8 @@ async fn serve(
         indexes,
         mint_keys: std::sync::Arc::clone(&mint_keys),
         mint_version: env!("CARGO_PKG_VERSION"),
+        operator_info: std::sync::Arc::new(operator_info),
+        unix_seconds_now: serialmint::clock::unix_seconds,
         mint_quote_watch,
         melt_quote_watch,
         proof_state_watch,

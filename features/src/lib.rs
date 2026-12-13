@@ -12,6 +12,7 @@ pub mod admins;
 pub mod cron;
 pub mod crons;
 pub mod forwarded;
+pub mod info;
 pub mod keysets;
 pub mod melt;
 pub mod mint;
