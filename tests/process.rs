@@ -140,7 +140,7 @@ async fn serves_on_each_socket_until_sigterm() {
         .into_inner();
     assert_eq!(health.status(), tonic_health::pb::health_check_response::ServingStatus::Serving);
 
-    let response = get_healthz(rest_address).await;
+    let response = get_healthz(&mut server, rest_address).await;
     assert!(response.starts_with("HTTP/1.1 204 No Content\r\n"), "{response}");
 
     let admin = connect(&mut server, admin_address).await;
@@ -185,7 +185,7 @@ async fn reads_the_settings_files_in_its_working_directory() {
     let mut server = binary(&directory, &[("DATABASE_URL", test_database.url())]).spawn().unwrap();
 
     connect(&mut server, grpc_address).await;
-    let response = get_healthz(rest_address).await;
+    let response = get_healthz(&mut server, rest_address).await;
     assert!(response.starts_with("HTTP/1.1 204 No Content\r\n"), "{response}");
 
     terminate(&mut server).await;
@@ -695,8 +695,22 @@ async fn list_services(channel: tonic::transport::Channel) -> Vec<String> {
     list.service.into_iter().map(|service| service.name).collect()
 }
 
-async fn get_healthz(rest_address: std::net::SocketAddr) -> String {
-    let mut stream = tokio::net::TcpStream::connect(rest_address).await.unwrap();
+async fn get_healthz(
+    server: &mut tokio::process::Child,
+    rest_address: std::net::SocketAddr,
+) -> String {
+    let connected = tokio::time::timeout(WAIT_MAX, async {
+        loop {
+            if let Ok(stream) = tokio::net::TcpStream::connect(rest_address).await {
+                return stream;
+            }
+            if let Some(status) = server.try_wait().unwrap() {
+                panic!("the server exited before it served, {status}");
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    });
+    let mut stream = connected.await.unwrap();
     let request = b"GET /healthz HTTP/1.1\r\nHost: serialmint\r\nConnection: close\r\n\r\n";
     stream.write_all(request).await.unwrap();
     let mut response = String::new();
