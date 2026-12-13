@@ -850,9 +850,6 @@ pub async fn swap_staged(
             Some(database::queries::proofs::PRIMARY_KEY_CONSTRAINT) => {
                 swap_classify_proof_conflict(database, staged.hashed_secrets.clone()).await
             },
-            Some(database::queries::blind_signatures::PRIMARY_KEY_CONSTRAINT) => {
-                Ok(SwapOutcome::AlreadySigned)
-            },
             Some(database::queries::blind_signatures::BLINDED_MESSAGES_PRIMARY_KEY_CONSTRAINT) => {
                 let blinded_messages = QueryBatch::try_from_vec(
                     staged.outputs.iter().map(|output| output.blinded_message).collect(),
@@ -1927,7 +1924,7 @@ mod tests {
             tasks.spawn(async move {
                 barrier.wait().await;
                 database::within(
-                    database::Budget::of(1),
+                    database::Budget::of(2),
                     crate::swap::swap(
                         &database,
                         &keys,
@@ -1952,7 +1949,7 @@ mod tests {
         assert_eq!(
             meter_scope.finish_serialization_failures(),
             0,
-            "concurrent duplicate output must resolve via blind_signatures_pkey without 40001"
+            "concurrent duplicate output must resolve via blinded_messages_pkey without 40001"
         );
 
         let states = crate::swap::check_state(&setup.database, query_batch(raced_hashed_secrets))
@@ -2311,7 +2308,7 @@ mod tests {
 
         let proof_two = mint_proof_directly(&leader_keys, &initial, 8, "budget-dup-out-2", 63);
         let already_signed = database::within(
-            database::Budget::of(1),
+            database::Budget::of(2),
             crate::swap::swap(
                 &setup.database,
                 &leader_keys,
@@ -2339,16 +2336,35 @@ mod tests {
 
         let pending_proof = mint_proof_directly(&leader_keys, &initial, 8, "budget-pending-1", 65);
         let pending_hashed = cashu::hash_to_curve(b"budget-pending-1").unwrap();
+        let melt_quote_id: i64 = setup
+            .client
+            .query_one(
+                "INSERT INTO melt_quotes (
+                   quote_sha256, unit, amount, fee_reserve, request, payment_hash,
+                   created_at, expires_at, pending_at, pay_message_id, state_version
+                 ) VALUES (
+                   decode(repeat('ab', 32), 'hex'), 'sat', 8, 2, 'lnbc80n1p0udget',
+                   decode(repeat('cd', 32), 'hex'),
+                   now(), now() + INTERVAL '15 minutes', now(), 1, 1
+                 )
+                 RETURNING id",
+                &[],
+            )
+            .await
+            .unwrap()
+            .get(0);
         setup
             .client
             .execute(
                 "INSERT INTO proofs (
-                   hashed_secret, keyset_id, amount, secret, signature, seen_at, spent_at
-                 ) VALUES ($1::bytea, $2, 8, 'budget-pending-1', $3::bytea, now(), NULL)",
+                   hashed_secret, keyset_id, amount, secret, signature, seen_at, spent_at,
+                   melt_quote_id
+                 ) VALUES ($1::bytea, $2, 8, 'budget-pending-1', $3::bytea, now(), NULL, $4)",
                 &[
                     &pending_hashed.to_compressed_bytes().as_slice(),
                     &*initial.id(),
                     &pending_proof.signature.to_compressed_bytes().as_slice(),
+                    &melt_quote_id,
                 ],
             )
             .await

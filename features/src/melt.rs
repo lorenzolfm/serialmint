@@ -1422,7 +1422,7 @@ mod tests {
         );
 
         let swap_collision = database::within(
-            database::Budget::of(1),
+            database::Budget::of(2),
             crate::swap::swap(
                 &pool,
                 &mint_keys,
