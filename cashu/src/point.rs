@@ -71,7 +71,7 @@ impl Point {
         }
         let public_key =
             k256::PublicKey::from_sec1_bytes(bytes).map_err(|_| PointBytesError::NotOnCurve)?;
-        assert_eq!(public_key.to_sec1_point(true).as_bytes(), bytes);
+        debug_assert_eq!(public_key.to_sec1_point(true).as_bytes(), bytes);
         Ok(Self(public_key))
     }
 

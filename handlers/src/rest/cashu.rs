@@ -191,3 +191,52 @@ pub(crate) fn parse_blinded_message(
     };
     Ok(features::swap::BlindedMessageInput { amount, keyset_id, blinded_message })
 }
+
+#[cfg(test)]
+mod tests {
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn off_the_workers_runs_on_blocking_pool() {
+        let worker_thread = std::thread::current().id();
+        let blocking_thread = super::off_the_workers(|| std::thread::current().id())
+            .await
+            .unwrap_or_else(|_| panic!("off_the_workers should not be cancelled"));
+        assert_ne!(blocking_thread, worker_thread);
+    }
+
+    #[test]
+    fn parse_blinded_message_maps_protocol_errors() {
+        let valid_point =
+            "02648eccfa4c026960966276fa5a4cae46ce0fd432211a4f449bf84f13aa5f8303".to_owned();
+        let valid_keyset = "00456a94ab4e1c46".to_owned();
+
+        let bad_amount = super::BlindedMessageBody {
+            amount: 3,
+            keyset_id: valid_keyset.clone(),
+            blinded_message: valid_point.clone(),
+        };
+        assert!(matches!(
+            super::parse_blinded_message(&bad_amount),
+            Err(super::CashuRefusal::Protocol(super::CashuProtocolError::AmountOutOfRange))
+        ));
+
+        let bad_keyset = super::BlindedMessageBody {
+            amount: 4,
+            keyset_id: "not-a-keyset".to_owned(),
+            blinded_message: valid_point,
+        };
+        assert!(matches!(
+            super::parse_blinded_message(&bad_keyset),
+            Err(super::CashuRefusal::Protocol(super::CashuProtocolError::UnknownKeyset))
+        ));
+
+        let bad_point = super::BlindedMessageBody {
+            amount: 4,
+            keyset_id: valid_keyset,
+            blinded_message: "not-a-point".to_owned(),
+        };
+        assert!(matches!(
+            super::parse_blinded_message(&bad_point),
+            Err(super::CashuRefusal::Protocol(super::CashuProtocolError::ProofVerificationFailed))
+        ));
+    }
+}

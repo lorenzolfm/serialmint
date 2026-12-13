@@ -267,9 +267,36 @@ mod vectors {
         let off_curve = "020000000000000000000000000000000000000000000000000000000000000005";
         assert_eq!(cashu::Point::from_hex(off_curve), Err(cashu::PointHexError::NotOnCurve));
 
+        let x_out_of_field = "02ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff";
+        assert_eq!(cashu::Point::from_hex(x_out_of_field), Err(cashu::PointHexError::NotOnCurve));
+
+        assert_eq!(
+            cashu::Point::from_compressed_bytes(&[0x02_u8; cashu::POINT_COMPRESSED_BYTES - 1]),
+            Err(cashu::PointBytesError::NotCompressed)
+        );
+        assert_eq!(
+            cashu::Point::from_compressed_bytes(&[0x02_u8; cashu::POINT_COMPRESSED_BYTES + 1]),
+            Err(cashu::PointBytesError::NotCompressed)
+        );
+        for invalid_prefix in [0x00_u8, 0x01, 0x05] {
+            let mut bytes = [0_u8; cashu::POINT_COMPRESSED_BYTES];
+            bytes[0] = invalid_prefix;
+            bytes[cashu::POINT_COMPRESSED_BYTES - 1] = 1;
+            assert_eq!(
+                cashu::Point::from_compressed_bytes(&bytes),
+                Err(cashu::PointBytesError::NotCompressed)
+            );
+        }
+
+        let even_valid = "02648eccfa4c026960966276fa5a4cae46ce0fd432211a4f449bf84f13aa5f8303";
+        let even_bytes = decode_hex(even_valid);
+        let parsed_even = cashu::Point::from_compressed_bytes(&even_bytes).unwrap();
+        assert_eq!(parsed_even.to_compressed_bytes().as_slice(), even_bytes.as_slice());
+
         let uppercase_valid = "03A40F20667ED53513075DC51E715FF2046CAD64EB68960632269BA7F0210E38BC";
         let parsed: cashu::Point = uppercase_valid.parse().unwrap();
         assert_eq!(parsed.to_hex(), uppercase_valid.to_ascii_lowercase());
+        assert_eq!(parsed.to_compressed_bytes().as_slice(), decode_hex(uppercase_valid).as_slice());
     }
 
     #[test]
