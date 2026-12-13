@@ -316,6 +316,67 @@ jobs:
           kubectl --namespace=default
           rollout status deployment/serialmint --watch=true --timeout=5m
 
+  mutants-cache:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+
+      - uses: cachix/install-nix-action@75c75c31ebece974e48ebc36b4ad125bd97bd97b
+        with:
+          extra_nix_config: keep-outputs = true
+
+      - uses: nix-community/cache-nix-action@7df957e333c1e5da7721f60227dbba6d06080569
+        with:
+          primary-key: >-
+            nix-checks-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('flake.nix',
+            'flake.lock', 'nix/**', 'rust-toolchain.toml') }}
+          restore-prefixes-first-match: nix-checks-${{ runner.os }}-${{ runner.arch }}-
+          save: false
+          gc-max-store-size: 0
+
+      - name: Cargo registry cache
+        id: cargo-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git
+          key: >-
+            cargo-registry-${{ runner.os }}-${{ runner.arch }}-${{
+            hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+          restore-keys: |
+            cargo-registry-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Mutants sccache cache
+        id: sccache-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ${{ runner.temp }}/sccache
+          key: >-
+            mutants-sccache-${{ runner.os }}-${{ runner.arch }}-${{
+            hashFiles('rust-toolchain.toml', 'Cargo.lock', 'nix/dev/commands/mutants.nix') }}
+          restore-keys: |
+            mutants-sccache-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Warm mutants cache
+        if: >-
+          steps.cargo-cache.outputs.cache-hit != 'true' ||
+          steps.sccache-cache.outputs.cache-hit != 'true'
+        env:
+          RUSTC_WRAPPER: sccache
+          SCCACHE_DIR: ${{ runner.temp }}/sccache
+          SCCACHE_CACHE_SIZE: 4G
+          CARGO_INCREMENTAL: 0
+        run: |
+          nix run --no-update-lock-file .#dev -- mutants --warm-cache
+          nix run --no-update-lock-file --inputs-from . nixpkgs#sccache -- --show-stats || true
+          nix run --no-update-lock-file --inputs-from . nixpkgs#sccache -- --stop-server || true
+
   mutants:
     if: github.event_name == 'pull_request' && !github.event.pull_request.draft
     runs-on: ubuntu-latest
@@ -343,11 +404,41 @@ jobs:
           save: false
           gc-max-store-size: 0
 
+      - name: Restore Cargo registry cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git
+          key: >-
+            cargo-registry-${{ runner.os }}-${{ runner.arch }}-${{
+            hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+          restore-keys: |
+            cargo-registry-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Restore mutants sccache cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ${{ runner.temp }}/sccache
+          key: >-
+            mutants-sccache-${{ runner.os }}-${{ runner.arch }}-${{
+            hashFiles('rust-toolchain.toml', 'Cargo.lock', 'nix/dev/commands/mutants.nix') }}
+          restore-keys: |
+            mutants-sccache-${{ runner.os }}-${{ runner.arch }}-
+
       - name: Mutants
+        env:
+          RUSTC_WRAPPER: sccache
+          SCCACHE_DIR: ${{ runner.temp }}/sccache
+          CARGO_INCREMENTAL: 0
         run: |
           git -c core.quotepath=off diff HEAD^1 HEAD > "$RUNNER_TEMP/pull-request.diff"
+          status=0
           nix run --no-update-lock-file .#dev -- mutants \
             --in-diff "$RUNNER_TEMP/pull-request.diff" \
             --shard "${{ matrix.shard }}/4" \
             --sharding round-robin \
-            --jobs 2
+            --jobs 2 || status=$?
+          nix run --no-update-lock-file --inputs-from . nixpkgs#sccache -- --show-stats || true
+          exit "$status"
