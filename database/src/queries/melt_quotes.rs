@@ -143,6 +143,7 @@ pub struct MeltQuote {
     state: MeltQuoteState,
     state_version: u32,
     request_digest: Option<crate::queries::RequestDigest>,
+    amountless_amount_msat: Option<std::num::NonZeroU64>,
 }
 
 impl MeltQuote {
@@ -246,6 +247,11 @@ impl MeltQuote {
     pub const fn request_digest(&self) -> Option<crate::queries::RequestDigest> {
         self.request_digest
     }
+
+    #[must_use]
+    pub const fn amountless_amount_msat(&self) -> Option<std::num::NonZeroU64> {
+        self.amountless_amount_msat
+    }
 }
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
@@ -267,6 +273,7 @@ struct Row {
     preimage: Option<PaymentPreimage>,
     state_version: crate::types::NonNegativeInteger,
     request_digest: Option<crate::queries::RequestDigest>,
+    amountless_amount_msat: Option<crate::types::PositiveBigint>,
 }
 
 impl Row {
@@ -288,6 +295,7 @@ impl Row {
             preimage,
             state_version,
             request_digest,
+            amountless_amount_msat,
         } = self;
         let amount =
             u64::try_from(*amount).unwrap_or_else(|_| unreachable!("positive_bigint fits in u64"));
@@ -295,6 +303,33 @@ impl Row {
             .unwrap_or_else(|_| unreachable!("non_negative_bigint fits in u64"));
         let state_version = u32::try_from(*state_version)
             .unwrap_or_else(|_| unreachable!("non_negative_integer fits in u32"));
+        let amountless_amount_msat = amountless_amount_msat.map(|value| {
+            let raw = u64::try_from(*value)
+                .unwrap_or_else(|_| unreachable!("positive_bigint fits in u64"));
+            std::num::NonZeroU64::new(raw)
+                .unwrap_or_else(|| unreachable!("positive_bigint is positive"))
+        });
+        assert_eq!(
+            request.is_amountless(),
+            amountless_amount_msat.is_some(),
+            "SQL enforces melt_quotes_amountless_invoice"
+        );
+        if let Some(msat) = amountless_amount_msat {
+            match unit {
+                crate::queries::keysets::MintUnit::Sat => {
+                    assert_eq!(
+                        msat.get() % 1000,
+                        0,
+                        "SQL enforces melt_quotes_amountless_sat_unit"
+                    );
+                    assert_eq!(
+                        msat.get() / 1000,
+                        amount,
+                        "SQL enforces melt_quotes_amountless_sat_unit"
+                    );
+                },
+            }
+        }
         assert!(expires_at > created_at, "SQL enforces expires_at > created_at");
         let state = match (pending_at, pay_message_id, paid_at, fee_paid, preimage) {
             (None, None, None, None, None) => MeltQuoteState::Unpaid,
@@ -327,6 +362,7 @@ impl Row {
             state,
             state_version,
             request_digest,
+            amountless_amount_msat,
         }
     }
 }
@@ -338,11 +374,25 @@ pub async fn create(
     amount: crate::types::PositiveBigint,
     fee_reserve: crate::types::NonNegativeBigint,
     request: &crate::queries::mint_quotes::Bolt11Invoice,
+    amountless_amount_msat: Option<crate::types::PositiveBigint>,
     payment_hash: crate::queries::mint_quotes::PaymentHash,
     expires_at: time::OffsetDateTime,
 ) -> Result<MeltQuote, crate::Error> {
     let now = connection.now();
     assert!(expires_at > now.get(), "melt quote expiry must be after created_at");
+    assert_eq!(
+        request.is_amountless(),
+        amountless_amount_msat.is_some(),
+        "amountless_amount_msat must be set if and only if request is amountless"
+    );
+    if let Some(msat) = amountless_amount_msat {
+        match unit {
+            crate::queries::keysets::MintUnit::Sat => {
+                assert_eq!(*msat % 1000, 0, "amountless_amount_msat must be a whole satoshi");
+                assert_eq!(*msat / 1000, *amount, "amountless_amount_msat must match amount");
+            },
+        }
+    }
     let zero_version =
         crate::types::NonNegativeInteger::try_from(0).unwrap_or_else(|_| unreachable!());
     let row: Row = diesel::insert_into(crate::schema::melt_quotes::table)
@@ -361,6 +411,7 @@ pub async fn create(
             crate::schema::melt_quotes::fee_paid.eq(None::<crate::types::NonNegativeBigint>),
             crate::schema::melt_quotes::preimage.eq(None::<PaymentPreimage>),
             crate::schema::melt_quotes::state_version.eq(zero_version),
+            crate::schema::melt_quotes::amountless_amount_msat.eq(amountless_amount_msat),
         ))
         .returning(Row::as_select())
         .get_one(connection)

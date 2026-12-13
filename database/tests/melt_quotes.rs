@@ -53,6 +53,7 @@ async fn melt_quotes_lifecycle_pagination_change_outputs_and_expiry_batches() {
     let invoice =
         database::queries::mint_quotes::Bolt11Invoice::new("lnbc100n1p0testmelt".to_owned())
             .unwrap();
+    assert!(!invoice.is_amountless());
     let digest_a = database::queries::mint_quotes::QuoteDigest::from_hex(&"11".repeat(32)).unwrap();
     let digest_b = database::queries::mint_quotes::QuoteDigest::from_hex(&"22".repeat(32)).unwrap();
     let digest_c = database::queries::mint_quotes::QuoteDigest::from_hex(&"33".repeat(32)).unwrap();
@@ -70,6 +71,7 @@ async fn melt_quotes_lifecycle_pagination_change_outputs_and_expiry_batches() {
                 amount,
                 fee_reserve,
                 &invoice_a,
+                None,
                 payment_hash,
                 now + time::Duration::minutes(10),
             )
@@ -88,6 +90,7 @@ async fn melt_quotes_lifecycle_pagination_change_outputs_and_expiry_batches() {
                 amount,
                 fee_reserve,
                 &invoice_b,
+                None,
                 database::queries::mint_quotes::PaymentHash::new([0x77; 32]),
                 now + time::Duration::minutes(10),
             )
@@ -105,6 +108,7 @@ async fn melt_quotes_lifecycle_pagination_change_outputs_and_expiry_batches() {
                 amount,
                 fee_reserve,
                 &invoice,
+                None,
                 database::queries::mint_quotes::PaymentHash::new([0x88; 32]),
                 now + time::Duration::seconds(30),
             )
@@ -337,4 +341,44 @@ async fn melt_quotes_lifecycle_pagination_change_outputs_and_expiry_batches() {
         .unwrap();
     assert_eq!(remaining.len(), 2);
     assert!(remaining.iter().all(|quote| quote.id() != quote_c.id()));
+    assert_eq!(paid_a.amountless_amount_msat(), None);
+
+    let amountless_invoice =
+        database::queries::mint_quotes::Bolt11Invoice::new("lnbcrt1p0amtless".to_owned()).unwrap();
+    assert!(amountless_invoice.is_amountless());
+    assert!(
+        !database::queries::mint_quotes::Bolt11Invoice::new("lnbc1n1p0testmelt".to_owned())
+            .unwrap()
+            .is_amountless()
+    );
+    let digest_d = database::queries::mint_quotes::QuoteDigest::from_hex(&"44".repeat(32)).unwrap();
+    let amount_msat = database::types::PositiveBigint::try_from(100_000).unwrap();
+    let quote_d = future_pool
+        .write(async move |connection| {
+            let now = connection.now().get();
+            database::queries::melt_quotes::create(
+                connection,
+                digest_d,
+                database::queries::keysets::MintUnit::Sat,
+                amount,
+                fee_reserve,
+                &amountless_invoice,
+                Some(amount_msat),
+                database::queries::mint_quotes::PaymentHash::new([0x99; 32]),
+                now + time::Duration::minutes(10),
+            )
+            .await
+        })
+        .await
+        .unwrap();
+    assert_eq!(quote_d.amount(), 100);
+    assert_eq!(quote_d.amountless_amount_msat(), std::num::NonZeroU64::new(100_000));
+    let reloaded_d = future_pool
+        .read(async move |connection| {
+            database::queries::melt_quotes::find_by_digest(connection, digest_d).await
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(reloaded_d.amountless_amount_msat(), std::num::NonZeroU64::new(100_000));
 }

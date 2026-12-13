@@ -25,4 +25,5 @@ migrations = [
   "2026-11-29-200000-0000_mint_quote_pubkey",
   "2026-12-13-120000-0000_no_samples",
   "2026-12-13-130000-0000_serialmint_admin_methods",
+  "2026-12-13-140000-0000_melt_quote_amountless",
 ]

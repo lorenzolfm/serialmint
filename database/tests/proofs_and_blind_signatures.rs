@@ -326,6 +326,7 @@ async fn proofs_and_blind_signatures_round_trip_and_reject_duplicate_primary_key
                 database::types::NonNegativeBigint::try_from(0).unwrap(),
                 &database::queries::mint_quotes::Bolt11Invoice::new("lnbc80n1p0meltq".to_owned())
                     .unwrap(),
+                None,
                 database::queries::mint_quotes::PaymentHash::new([0xcd; 32]),
                 connection.now().get() + std::time::Duration::from_mins(10),
             )

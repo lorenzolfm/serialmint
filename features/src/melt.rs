@@ -4,6 +4,12 @@ pub const AMOUNT_MIN: u64 = 1;
 
 pub const AMOUNT_MAX: u64 = 1_000_000;
 
+pub const MILLISATOSHIS_PER_SATOSHI: u64 = 1_000;
+
+const AMOUNT_MIN_MILLI_SATOSHIS: u64 = AMOUNT_MIN * MILLISATOSHIS_PER_SATOSHI;
+
+const AMOUNT_MAX_MILLI_SATOSHIS: u64 = AMOUNT_MAX * MILLISATOSHIS_PER_SATOSHI;
+
 pub const QUOTE_LIFE: std::time::Duration = std::time::Duration::from_secs(600);
 
 pub const PENDING_SETTLE_AGE: std::time::Duration = std::time::Duration::from_secs(15);
@@ -15,6 +21,8 @@ pub const FEE_RESERVE_MIN: u64 = 2;
 pub const FEE_RESERVE_PERCENT_DIVISOR: u64 = 100;
 
 const _: () = assert!(AMOUNT_MIN >= 1 && AMOUNT_MIN <= AMOUNT_MAX);
+const _: () = assert!(AMOUNT_MIN_MILLI_SATOSHIS == 1_000);
+const _: () = assert!(AMOUNT_MAX_MILLI_SATOSHIS == 1_000_000_000);
 const _: () = assert!(
     crate::keysets::ARRAY_LENGTH_MAX == 100
         && database::queries::proofs::BATCH_MAX.get() == 100
@@ -149,12 +157,19 @@ pub struct BlankOutputInput {
     pub blinded_message: cashu::Point,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuoteOption {
+    Amountless { amount_milli_satoshis: u64 },
+}
+
 #[derive(Debug, Clone, PartialEq)]
 #[must_use]
 pub enum QuoteOutcome {
     Quoted { quote_id: MeltQuoteId, quote: Box<database::queries::melt_quotes::MeltQuote> },
     InvoiceUnreadable,
     AmountlessNotSupported,
+    InvoiceAmountMismatch,
+    AmountNotRepresentable,
     AmountOutOfRange,
     Expired,
     AlreadyPending,
@@ -165,6 +180,7 @@ pub async fn quote(
     database: &database::Pool,
     unit: database::queries::keysets::MintUnit,
     raw_request: String,
+    option: Option<QuoteOption>,
 ) -> Result<QuoteOutcome, database::Error> {
     let canonical = raw_request.trim().to_ascii_lowercase();
     let Ok(stored_request) = database::queries::mint_quotes::Bolt11Invoice::new(canonical) else {
@@ -174,19 +190,45 @@ pub async fn quote(
         Ok(invoice) => invoice,
         Err(_) => return Ok(QuoteOutcome::InvoiceUnreadable),
     };
-    let Some(amount_milli_satoshis) = parsed.amount_milli_satoshis() else {
-        return Ok(QuoteOutcome::AmountlessNotSupported);
+    let (amount_satoshis, amountless_amount_msat) = match (parsed.amount_milli_satoshis(), option) {
+        (Some(amount_milli_satoshis), None) => {
+            let amount_satoshis = amount_milli_satoshis.div_ceil(MILLISATOSHIS_PER_SATOSHI);
+            if !(AMOUNT_MIN..=AMOUNT_MAX).contains(&amount_satoshis) {
+                return Ok(QuoteOutcome::AmountOutOfRange);
+            }
+            (amount_satoshis, None)
+        },
+        (None, None) => return Ok(QuoteOutcome::AmountlessNotSupported),
+        (Some(_), Some(QuoteOption::Amountless { .. })) => {
+            return Ok(QuoteOutcome::InvoiceAmountMismatch);
+        },
+        (None, Some(QuoteOption::Amountless { amount_milli_satoshis })) => match unit {
+            database::queries::keysets::MintUnit::Sat => {
+                if !(AMOUNT_MIN_MILLI_SATOSHIS..=AMOUNT_MAX_MILLI_SATOSHIS)
+                    .contains(&amount_milli_satoshis)
+                {
+                    return Ok(QuoteOutcome::AmountOutOfRange);
+                }
+                if !amount_milli_satoshis.is_multiple_of(MILLISATOSHIS_PER_SATOSHI) {
+                    return Ok(QuoteOutcome::AmountNotRepresentable);
+                }
+                let amount_satoshis = amount_milli_satoshis / MILLISATOSHIS_PER_SATOSHI;
+                let amount_msat_positive = i64::try_from(amount_milli_satoshis)
+                    .ok()
+                    .and_then(|value| database::types::PositiveBigint::try_from(value).ok())
+                    .unwrap_or_else(|| {
+                        unreachable!("AMOUNT_MAX_MILLI_SATOSHIS fits in PositiveBigint")
+                    });
+                assert!((AMOUNT_MIN..=AMOUNT_MAX).contains(&amount_satoshis));
+                (amount_satoshis, Some(amount_msat_positive))
+            },
+        },
     };
-    let amount_satoshis = amount_milli_satoshis.div_ceil(1000);
-    if !(AMOUNT_MIN..=AMOUNT_MAX).contains(&amount_satoshis) {
-        return Ok(QuoteOutcome::AmountOutOfRange);
-    }
-    let Some(amount_positive) = i64::try_from(amount_satoshis)
+    assert_eq!(stored_request.is_amountless(), amountless_amount_msat.is_some());
+    let amount_positive = i64::try_from(amount_satoshis)
         .ok()
         .and_then(|value| database::types::PositiveBigint::try_from(value).ok())
-    else {
-        return Ok(QuoteOutcome::AmountOutOfRange);
-    };
+        .unwrap_or_else(|| unreachable!("AMOUNT_MIN..=AMOUNT_MAX fits in PositiveBigint"));
     let reserve_satoshis = fee_reserve(amount_satoshis);
     let reserve_non_negative = i64::try_from(reserve_satoshis)
         .ok()
@@ -238,6 +280,7 @@ pub async fn quote(
                 amount_positive,
                 reserve_non_negative,
                 &stored_request,
+                amountless_amount_msat,
                 payment_hash,
                 expires_at,
             )
@@ -855,6 +898,7 @@ pub struct PendingPayment {
     pub quote_digest: database::queries::mint_quotes::QuoteDigest,
     pub request: String,
     pub payment_hash: database::queries::mint_quotes::PaymentHash,
+    pub amount_milli_satoshis: Option<std::num::NonZeroU64>,
     pub fee_reserve: u64,
     pub pending_at: time::OffsetDateTime,
     pub state_version: u32,
@@ -892,6 +936,7 @@ pub async fn pending_payment(
                 quote_digest: quote.quote_digest(),
                 request: quote.request().to_owned(),
                 payment_hash: quote.payment_hash(),
+                amount_milli_satoshis: quote.amountless_amount_msat(),
                 fee_reserve: quote.fee_reserve(),
                 pending_at,
                 state_version: quote.state_version(),
@@ -924,6 +969,7 @@ pub async fn stale_pending_melts(
                         quote_digest: quote.quote_digest(),
                         request: quote.request().to_owned(),
                         payment_hash: quote.payment_hash(),
+                        amount_milli_satoshis: quote.amountless_amount_msat(),
                         fee_reserve: quote.fee_reserve(),
                         pending_at,
                         state_version: quote.state_version(),
@@ -1490,6 +1536,7 @@ mod tests {
                     &pool,
                     database::queries::keysets::MintUnit::Sat,
                     "not-an-invoice".to_owned(),
+                    None,
                 ),
             )
             .await
@@ -1499,7 +1546,12 @@ mod tests {
         assert_eq!(
             database::within(
                 database::Budget::of(1),
-                crate::melt::quote(&pool, database::queries::keysets::MintUnit::Sat, amountless),
+                crate::melt::quote(
+                    &pool,
+                    database::queries::keysets::MintUnit::Sat,
+                    amountless,
+                    None,
+                ),
             )
             .await
             .unwrap(),
@@ -1508,7 +1560,12 @@ mod tests {
         assert_eq!(
             database::within(
                 database::Budget::of(1),
-                crate::melt::quote(&pool, database::queries::keysets::MintUnit::Sat, expired),
+                crate::melt::quote(
+                    &pool,
+                    database::queries::keysets::MintUnit::Sat,
+                    expired,
+                    None,
+                ),
             )
             .await
             .unwrap(),
@@ -1517,7 +1574,12 @@ mod tests {
         assert_eq!(
             database::within(
                 database::Budget::of(1),
-                crate::melt::quote(&pool, database::queries::keysets::MintUnit::Sat, too_large),
+                crate::melt::quote(
+                    &pool,
+                    database::queries::keysets::MintUnit::Sat,
+                    too_large,
+                    None,
+                ),
             )
             .await
             .unwrap(),
@@ -1527,7 +1589,12 @@ mod tests {
         let valid = signed_invoice(Some(10_000), preimage, future_seconds, 3600);
         let crate::melt::QuoteOutcome::Quoted { quote_id, quote } = database::within(
             database::Budget::of(1),
-            crate::melt::quote(&pool, database::queries::keysets::MintUnit::Sat, valid.clone()),
+            crate::melt::quote(
+                &pool,
+                database::queries::keysets::MintUnit::Sat,
+                valid.clone(),
+                None,
+            ),
         )
         .await
         .unwrap() else {
@@ -1596,7 +1663,12 @@ mod tests {
         assert_eq!(
             database::within(
                 database::Budget::of(1),
-                crate::melt::quote(&pool, database::queries::keysets::MintUnit::Sat, valid.clone()),
+                crate::melt::quote(
+                    &pool,
+                    database::queries::keysets::MintUnit::Sat,
+                    valid.clone(),
+                    None
+                ),
             )
             .await
             .unwrap(),
@@ -1720,7 +1792,7 @@ mod tests {
         assert_eq!(
             database::within(
                 database::Budget::of(1),
-                crate::melt::quote(&pool, database::queries::keysets::MintUnit::Sat, valid),
+                crate::melt::quote(&pool, database::queries::keysets::MintUnit::Sat, valid, None),
             )
             .await
             .unwrap(),
@@ -1768,7 +1840,7 @@ mod tests {
             let invoice = signed_invoice(Some(10_000), preimage, future_seconds, 3600);
             let crate::melt::QuoteOutcome::Quoted { quote_id, .. } = database::within(
                 database::Budget::of(1),
-                crate::melt::quote(&pool, database::queries::keysets::MintUnit::Sat, invoice),
+                crate::melt::quote(&pool, database::queries::keysets::MintUnit::Sat, invoice, None),
             )
             .await
             .unwrap() else {
@@ -1856,7 +1928,12 @@ mod tests {
         let short_invoice = signed_invoice(Some(10_000), preimage, 1_900_000_000, 120);
         let crate::melt::QuoteOutcome::Quoted { quote_id, quote } = database::within(
             database::Budget::of(1),
-            crate::melt::quote(&pool, database::queries::keysets::MintUnit::Sat, short_invoice),
+            crate::melt::quote(
+                &pool,
+                database::queries::keysets::MintUnit::Sat,
+                short_invoice,
+                None,
+            ),
         )
         .await
         .unwrap() else {
@@ -1998,7 +2075,7 @@ mod tests {
             let preimage = database::queries::melt_quotes::PaymentPreimage::new([0x50 + index; 32]);
             let invoice = signed_invoice(Some(10_000), preimage, future_seconds, 3600);
             let crate::melt::QuoteOutcome::Quoted { quote_id, .. } =
-                crate::melt::quote(&pool, database::queries::keysets::MintUnit::Sat, invoice)
+                crate::melt::quote(&pool, database::queries::keysets::MintUnit::Sat, invoice, None)
                     .await
                     .unwrap()
             else {
@@ -2081,6 +2158,7 @@ mod tests {
                     &pool,
                     database::queries::keysets::MintUnit::Sat,
                     invoice.clone(),
+                    None,
                 )
                 .await
                 .unwrap()
@@ -2088,7 +2166,7 @@ mod tests {
                 panic!("expected first Quoted");
             };
             let crate::melt::QuoteOutcome::Quoted { quote_id: second_id, .. } =
-                crate::melt::quote(&pool, database::queries::keysets::MintUnit::Sat, invoice)
+                crate::melt::quote(&pool, database::queries::keysets::MintUnit::Sat, invoice, None)
                     .await
                     .unwrap()
             else {
@@ -2144,7 +2222,7 @@ mod tests {
             let preimage = database::queries::melt_quotes::PaymentPreimage::new([0xa0 + index; 32]);
             let invoice = signed_invoice(Some(10_000), preimage, future_seconds, 3600);
             let crate::melt::QuoteOutcome::Quoted { quote_id, .. } =
-                crate::melt::quote(&pool, database::queries::keysets::MintUnit::Sat, invoice)
+                crate::melt::quote(&pool, database::queries::keysets::MintUnit::Sat, invoice, None)
                     .await
                     .unwrap()
             else {
@@ -2236,7 +2314,7 @@ mod tests {
         let invoice = signed_invoice(Some(10_000), preimage, future_seconds, 3600);
         let crate::melt::QuoteOutcome::Quoted { quote_id, .. } = database::within(
             database::Budget::of(1),
-            crate::melt::quote(&pool, database::queries::keysets::MintUnit::Sat, invoice),
+            crate::melt::quote(&pool, database::queries::keysets::MintUnit::Sat, invoice, None),
         )
         .await
         .unwrap() else {
@@ -2323,7 +2401,7 @@ mod tests {
         let invoice = signed_invoice(Some(10_000), preimage, future_seconds, 3600);
         let crate::melt::QuoteOutcome::Quoted { quote_id, .. } = database::within(
             database::Budget::of(1),
-            crate::melt::quote(&pool, database::queries::keysets::MintUnit::Sat, invoice),
+            crate::melt::quote(&pool, database::queries::keysets::MintUnit::Sat, invoice, None),
         )
         .await
         .unwrap() else {
@@ -2400,7 +2478,7 @@ mod tests {
         let invoice = signed_invoice(Some(8_000), preimage, future_seconds, 3600);
         let crate::melt::QuoteOutcome::Quoted { quote_id, .. } = database::within(
             database::Budget::of(1),
-            crate::melt::quote(&pool, database::queries::keysets::MintUnit::Sat, invoice),
+            crate::melt::quote(&pool, database::queries::keysets::MintUnit::Sat, invoice, None),
         )
         .await
         .unwrap() else {
@@ -2499,5 +2577,172 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(mismatched_paid, crate::melt::MeltOutcome::AlreadyPaid);
+    }
+
+    #[tokio::test]
+    async fn amountless_quote_validates_bounds_divisibility_conflicts_and_propagates_msat() {
+        let (_test_database, pool, mint_keys, keyset) = setup(2).await;
+        let future_seconds: u64 = 2_000_000_000;
+
+        let preimage_fixed = database::queries::melt_quotes::PaymentPreimage::new([0x71; 32]);
+        let fixed_invoice = signed_invoice(Some(10_000), preimage_fixed, future_seconds, 3600);
+        for amount_milli_satoshis in [5_000, 10_000] {
+            assert_eq!(
+                database::within(
+                    database::Budget::of(1),
+                    crate::melt::quote(
+                        &pool,
+                        database::queries::keysets::MintUnit::Sat,
+                        fixed_invoice.clone(),
+                        Some(crate::melt::QuoteOption::Amountless { amount_milli_satoshis }),
+                    ),
+                )
+                .await
+                .unwrap(),
+                crate::melt::QuoteOutcome::InvoiceAmountMismatch
+            );
+        }
+
+        let preimage_amountless = database::queries::melt_quotes::PaymentPreimage::new([0x72; 32]);
+        let amountless_invoice = signed_invoice(None, preimage_amountless, future_seconds, 3600);
+        assert_eq!(
+            database::within(
+                database::Budget::of(1),
+                crate::melt::quote(
+                    &pool,
+                    database::queries::keysets::MintUnit::Sat,
+                    amountless_invoice.clone(),
+                    None,
+                ),
+            )
+            .await
+            .unwrap(),
+            crate::melt::QuoteOutcome::AmountlessNotSupported
+        );
+
+        for out_of_range in [0, 999, 1_000_000_001, 1_000_001_000] {
+            assert_eq!(
+                database::within(
+                    database::Budget::of(1),
+                    crate::melt::quote(
+                        &pool,
+                        database::queries::keysets::MintUnit::Sat,
+                        amountless_invoice.clone(),
+                        Some(crate::melt::QuoteOption::Amountless {
+                            amount_milli_satoshis: out_of_range,
+                        }),
+                    ),
+                )
+                .await
+                .unwrap(),
+                crate::melt::QuoteOutcome::AmountOutOfRange,
+                "expected AmountOutOfRange for {out_of_range} msat"
+            );
+        }
+
+        for fractional in [1_001, 1_500, 999_999_999] {
+            assert_eq!(
+                database::within(
+                    database::Budget::of(1),
+                    crate::melt::quote(
+                        &pool,
+                        database::queries::keysets::MintUnit::Sat,
+                        amountless_invoice.clone(),
+                        Some(crate::melt::QuoteOption::Amountless {
+                            amount_milli_satoshis: fractional,
+                        }),
+                    ),
+                )
+                .await
+                .unwrap(),
+                crate::melt::QuoteOutcome::AmountNotRepresentable,
+                "expected AmountNotRepresentable for {fractional} msat"
+            );
+        }
+
+        let crate::melt::QuoteOutcome::Quoted { quote: min_quote, .. } = database::within(
+            database::Budget::of(1),
+            crate::melt::quote(
+                &pool,
+                database::queries::keysets::MintUnit::Sat,
+                amountless_invoice.clone(),
+                Some(crate::melt::QuoteOption::Amountless { amount_milli_satoshis: 1_000 }),
+            ),
+        )
+        .await
+        .unwrap() else {
+            panic!("expected Quoted at minimum amount");
+        };
+        assert_eq!(min_quote.amount(), 1);
+        assert_eq!(min_quote.fee_reserve(), 2);
+        assert_eq!(min_quote.amountless_amount_msat(), std::num::NonZeroU64::new(1_000));
+
+        let crate::melt::QuoteOutcome::Quoted { quote: max_quote, .. } = database::within(
+            database::Budget::of(1),
+            crate::melt::quote(
+                &pool,
+                database::queries::keysets::MintUnit::Sat,
+                amountless_invoice.clone(),
+                Some(crate::melt::QuoteOption::Amountless { amount_milli_satoshis: 1_000_000_000 }),
+            ),
+        )
+        .await
+        .unwrap() else {
+            panic!("expected Quoted at maximum amount");
+        };
+        assert_eq!(max_quote.amount(), 1_000_000);
+        assert_eq!(max_quote.fee_reserve(), 10_000);
+        assert_eq!(max_quote.amountless_amount_msat(), std::num::NonZeroU64::new(1_000_000_000));
+
+        let crate::melt::QuoteOutcome::Quoted { quote_id, quote } = database::within(
+            database::Budget::of(1),
+            crate::melt::quote(
+                &pool,
+                database::queries::keysets::MintUnit::Sat,
+                amountless_invoice,
+                Some(crate::melt::QuoteOption::Amountless { amount_milli_satoshis: 250_000 }),
+            ),
+        )
+        .await
+        .unwrap() else {
+            panic!("expected Quoted at 250_000 msat");
+        };
+        assert_eq!(quote.amount(), 250);
+        assert_eq!(quote.fee_reserve(), 3);
+        assert_eq!(quote.amountless_amount_msat(), std::num::NonZeroU64::new(250_000));
+
+        let proof_256 = make_proof(&mint_keys, &keyset, 256, "amountless-256");
+        let sent = database::within(
+            database::Budget::of(1),
+            crate::melt::melt(&pool, &mint_keys, quote_id, vec![proof_256], Vec::new()),
+        )
+        .await
+        .unwrap();
+        let crate::melt::MeltOutcome::Sent { quote: pending } = sent else {
+            panic!("expected Sent, got {sent:?}");
+        };
+        let crate::melt::PendingPaymentOutcome::Pending(pending_payment) = database::within(
+            database::Budget::of(1),
+            crate::melt::pending_payment(&pool, quote_id.digest(), pending.state_version()),
+        )
+        .await
+        .unwrap() else {
+            panic!("expected PendingPayment");
+        };
+        assert_eq!(pending_payment.amount_milli_satoshis, std::num::NonZeroU64::new(250_000));
+        assert_eq!(pending_payment.fee_reserve, 3);
+
+        let stale = database::within(
+            database::Budget::of(1),
+            crate::melt::stale_pending_melts(
+                &pool,
+                std::time::Duration::ZERO,
+                std::num::NonZeroU16::new(10).unwrap(),
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(stale.len(), 1);
+        assert_eq!(stale[0].amount_milli_satoshis, std::num::NonZeroU64::new(250_000));
     }
 }

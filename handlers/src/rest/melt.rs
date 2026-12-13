@@ -17,9 +17,14 @@ pub(crate) fn routes() -> crate::rest::budgeted::BudgetedRouter<crate::state::Ap
 }
 
 #[derive(serde::Deserialize)]
+struct AmountlessOptionBody {
+    amount_msat: u64,
+}
+
+#[derive(serde::Deserialize)]
 struct PostMeltQuoteOptionsBody {
     #[serde(default)]
-    amountless: Option<serde_json::Value>,
+    amountless: Option<AmountlessOptionBody>,
 }
 
 #[derive(serde::Deserialize)]
@@ -119,12 +124,10 @@ async fn post_melt_quote(
             crate::rest::cashu::CashuProtocolError::UnitUnsupported,
         ));
     };
-    if options.and_then(|value| value.amountless).is_some() {
-        return Err(crate::rest::cashu::CashuRefusal::protocol(
-            crate::rest::cashu::CashuProtocolError::AmountlessNotSupported,
-        ));
-    }
-    match features::melt::quote(&state.database, unit, request)
+    let option = options.and_then(|value| value.amountless).map(|amountless| {
+        features::melt::QuoteOption::Amountless { amount_milli_satoshis: amountless.amount_msat }
+    });
+    match features::melt::quote(&state.database, unit, request, option)
         .await
         .map_err(|error| crate::rest::cashu::CashuRefusal::database(&error))?
     {
@@ -137,6 +140,16 @@ async fn post_melt_quote(
         features::melt::QuoteOutcome::AmountlessNotSupported => {
             Err(crate::rest::cashu::CashuRefusal::protocol(
                 crate::rest::cashu::CashuProtocolError::AmountlessNotSupported,
+            ))
+        },
+        features::melt::QuoteOutcome::InvoiceAmountMismatch => {
+            Err(crate::rest::cashu::CashuRefusal::protocol(
+                crate::rest::cashu::CashuProtocolError::InvoiceAmountMismatch,
+            ))
+        },
+        features::melt::QuoteOutcome::AmountNotRepresentable => {
+            Err(crate::rest::cashu::CashuRefusal::unprocessable(
+                "options.amountless.amount_msat: must be a whole multiple of 1000 for unit sat",
             ))
         },
         features::melt::QuoteOutcome::AmountOutOfRange => {

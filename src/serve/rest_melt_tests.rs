@@ -28,25 +28,36 @@ fn blind_output(label: &str) -> (String, cashu::Scalar, cashu::Point) {
     (secret, blinding, blinded)
 }
 
-fn signed_invoice(
-    amount_satoshis: u64,
+fn signed_invoice_with_optional_amount(
+    amount_satoshis: Option<u64>,
     preimage: database::queries::melt_quotes::PaymentPreimage,
 ) -> String {
     let secp = bitcoin::secp256k1::Secp256k1::new();
     let secret_key = bitcoin::secp256k1::SecretKey::from_slice(&[0x44; 32]).unwrap();
     let payment_hash =
         bitcoin::hashes::sha256::Hash::from_slice(preimage.payment_hash().as_bytes()).unwrap();
-    lightning_invoice::InvoiceBuilder::new(lightning_invoice::Currency::Regtest)
+    let mut builder = lightning_invoice::InvoiceBuilder::new(lightning_invoice::Currency::Regtest)
         .description("rest melt e2e".to_owned())
-        .amount_milli_satoshis(amount_satoshis * 1000)
         .payment_hash(payment_hash)
         .payment_secret(lightning_invoice::PaymentSecret([0x66; 32]))
         .duration_since_epoch(std::time::Duration::from_secs(2_000_000_000))
         .expiry_time(std::time::Duration::from_secs(3600))
-        .min_final_cltv_expiry_delta(144)
-        .build_signed(|hash| secp.sign_ecdsa_recoverable(hash, &secret_key))
-        .unwrap()
-        .to_string()
+        .min_final_cltv_expiry_delta(144);
+    if let Some(amount) = amount_satoshis {
+        builder = builder.amount_milli_satoshis(amount * 1000);
+    }
+    builder.build_signed(|hash| secp.sign_ecdsa_recoverable(hash, &secret_key)).unwrap().to_string()
+}
+
+fn signed_invoice(
+    amount_satoshis: u64,
+    preimage: database::queries::melt_quotes::PaymentPreimage,
+) -> String {
+    signed_invoice_with_optional_amount(Some(amount_satoshis), preimage)
+}
+
+fn signed_amountless_invoice(preimage: database::queries::melt_quotes::PaymentPreimage) -> String {
+    signed_invoice_with_optional_amount(None, preimage)
 }
 
 async fn mint_proof(
@@ -922,4 +933,257 @@ async fn admin_lists_pending_melts_revives_dead_pay_requested_and_expire_quotes_
     )
     .await;
     assert_eq!(status, axum::http::StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn melt_amountless_bolt11_end_to_end_covers_quote_payment_change_failure_and_validation() {
+    let lightning = std::sync::Arc::new(serialmint::lightning::FakeLightning::new());
+    let served = crate::testing::Served::start_with_lightning(std::sync::Arc::clone(&lightning))
+        .await
+        .unwrap();
+
+    let (status, keys_body) = crate::serve::rest_keysets_tests::get_json(&served, "/v1/keys").await;
+    assert_eq!(status, axum::http::StatusCode::OK);
+    let keyset_id = keys_body["keysets"][0]["id"].as_str().unwrap().to_owned();
+    let keys_map = &keys_body["keysets"][0]["keys"];
+    let public_key_16 = cashu::Point::from_hex(keys_map["16"].as_str().unwrap()).unwrap();
+
+    let (secret_16, signature_16) =
+        mint_proof(&served, &lightning, &keyset_id, &public_key_16, 16, "amountless-16").await;
+
+    let preimage = database::queries::melt_quotes::PaymentPreimage::new([0xe1; 32]);
+    let payment_hash = preimage.payment_hash();
+    let amountless_invoice = signed_amountless_invoice(preimage);
+    let fixed_invoice = signed_invoice(10, preimage);
+
+    for body in [
+        serde_json::json!({ "request": amountless_invoice, "unit": "sat" }),
+        serde_json::json!({ "request": amountless_invoice, "unit": "sat", "options": null }),
+        serde_json::json!({ "request": amountless_invoice, "unit": "sat", "options": {} }),
+        serde_json::json!({
+            "request": amountless_invoice,
+            "unit": "sat",
+            "options": { "amountless": null },
+        }),
+    ] {
+        let (status, refused) = post_json(&served, "/v1/melt/quote/bolt11", &body).await;
+        assert_eq!(status, axum::http::StatusCode::BAD_REQUEST, "{refused}");
+        assert_eq!(refused["code"], 11011, "{refused}");
+    }
+
+    for amount_msat in [5_000_u64, 10_000_u64] {
+        let (status, refused) = post_json(
+            &served,
+            "/v1/melt/quote/bolt11",
+            &serde_json::json!({
+                "request": fixed_invoice,
+                "unit": "sat",
+                "options": { "amountless": { "amount_msat": amount_msat } },
+            }),
+        )
+        .await;
+        assert_eq!(status, axum::http::StatusCode::BAD_REQUEST, "{refused}");
+        assert_eq!(refused["code"], 11012, "{refused}");
+    }
+
+    for out_of_range in [0_u64, 999_u64, 1_000_001_000_u64] {
+        let (status, refused) = post_json(
+            &served,
+            "/v1/melt/quote/bolt11",
+            &serde_json::json!({
+                "request": amountless_invoice,
+                "unit": "sat",
+                "options": { "amountless": { "amount_msat": out_of_range } },
+            }),
+        )
+        .await;
+        assert_eq!(status, axum::http::StatusCode::BAD_REQUEST, "{refused}");
+        assert_eq!(refused["code"], 11006, "{refused}");
+    }
+
+    let (status, non_whole_sat) = post_json(
+        &served,
+        "/v1/melt/quote/bolt11",
+        &serde_json::json!({
+            "request": amountless_invoice,
+            "unit": "sat",
+            "options": { "amountless": { "amount_msat": 1_500 } },
+        }),
+    )
+    .await;
+    assert_eq!(status, axum::http::StatusCode::UNPROCESSABLE_ENTITY, "{non_whole_sat}");
+
+    let (status, fee_quote) = post_json(
+        &served,
+        "/v1/melt/quote/bolt11",
+        &serde_json::json!({
+            "request": amountless_invoice,
+            "unit": "sat",
+            "options": { "amountless": { "amount_msat": 250_000 } },
+        }),
+    )
+    .await;
+    assert_eq!(status, axum::http::StatusCode::OK, "{fee_quote}");
+    assert_eq!(fee_quote["amount"], 250);
+    assert_eq!(fee_quote["fee_reserve"], 3);
+    assert_eq!(fee_quote["state"], "UNPAID");
+
+    let (status, quoted) = post_json(
+        &served,
+        "/v1/melt/quote/bolt11",
+        &serde_json::json!({
+            "request": amountless_invoice,
+            "unit": "sat",
+            "options": { "amountless": { "amount_msat": 10_000 } },
+        }),
+    )
+    .await;
+    assert_eq!(status, axum::http::StatusCode::OK, "{quoted}");
+    let quote_id = quoted["quote"].as_str().unwrap().to_owned();
+    assert_eq!(quoted["request"], amountless_invoice);
+    assert_eq!(quoted["amount"], 10);
+    assert_eq!(quoted["fee_reserve"], 2);
+    assert_eq!(quoted["state"], "UNPAID");
+
+    lightning.set_payment_behavior(payment_hash, serialmint::lightning::FakePaymentBehavior::Fail);
+    let (status, failed_melt) = post_json(
+        &served,
+        "/v1/melt/bolt11",
+        &serde_json::json!({
+            "quote": quote_id,
+            "inputs": [{
+                "amount": 16,
+                "id": keyset_id,
+                "secret": secret_16,
+                "C": signature_16.to_hex(),
+            }],
+        }),
+    )
+    .await;
+    assert_eq!(status, axum::http::StatusCode::BAD_REQUEST, "{failed_melt}");
+    assert_eq!(failed_melt["code"], 20004, "{failed_melt}");
+    assert_eq!(
+        lightning.last_payment(payment_hash),
+        Some(serialmint::lightning::FakePaymentAttempt {
+            request: amountless_invoice.clone(),
+            amount_milli_satoshis: std::num::NonZeroU64::new(10_000),
+            fee_limit_satoshis: 2,
+        })
+    );
+
+    let hashed_secret_16 = cashu::hash_to_curve(secret_16.as_bytes()).unwrap();
+    let (status, after_fail_state) = post_json(
+        &served,
+        "/v1/checkstate",
+        &serde_json::json!({ "Ys": [hashed_secret_16.to_hex()] }),
+    )
+    .await;
+    assert_eq!(status, axum::http::StatusCode::OK);
+    assert_eq!(after_fail_state["states"][0]["state"], "UNSPENT");
+
+    lightning.set_payment_behavior(
+        payment_hash,
+        serialmint::lightning::FakePaymentBehavior::Succeed { preimage, fee_paid_satoshis: 1 },
+    );
+    let (change_secret_1, change_blinding_1, change_blinded_1) = blind_output("amtless-chg-1");
+    let (change_secret_2, change_blinding_2, change_blinded_2) = blind_output("amtless-chg-2");
+    let (_, _, change_blinded_3) = blind_output("amtless-chg-3");
+    let (status, melted) = post_json(
+        &served,
+        "/v1/melt/bolt11",
+        &serde_json::json!({
+            "quote": quote_id,
+            "inputs": [{
+                "amount": 16,
+                "id": keyset_id,
+                "secret": secret_16,
+                "C": signature_16.to_hex(),
+            }],
+            "outputs": [
+                { "amount": 0, "id": keyset_id, "B_": change_blinded_1.to_hex() },
+                { "amount": 0, "id": keyset_id, "B_": change_blinded_2.to_hex() },
+                { "amount": 0, "id": keyset_id, "B_": change_blinded_3.to_hex() },
+            ],
+        }),
+    )
+    .await;
+    assert_eq!(status, axum::http::StatusCode::OK, "{melted}");
+    assert_eq!(melted["state"], "PAID");
+    assert_eq!(melted["amount"], 10);
+    assert_eq!(melted["payment_preimage"], preimage.to_hex());
+    assert_eq!(lightning.payment_attempts(payment_hash), 2);
+    assert_eq!(
+        lightning.last_payment(payment_hash),
+        Some(serialmint::lightning::FakePaymentAttempt {
+            request: amountless_invoice,
+            amount_milli_satoshis: std::num::NonZeroU64::new(10_000),
+            fee_limit_satoshis: 2,
+        })
+    );
+
+    let change_array = melted["change"].as_array().unwrap();
+    assert_eq!(change_array.len(), 2);
+    let mut swap_inputs = Vec::new();
+    let mut change_total: u64 = 0;
+    for (entry, (secret, blinding, blinded)) in change_array.iter().zip([
+        (change_secret_1, change_blinding_1, change_blinded_1),
+        (change_secret_2, change_blinding_2, change_blinded_2),
+    ]) {
+        let amount = entry["amount"].as_u64().unwrap();
+        change_total += amount;
+        let public_key =
+            cashu::Point::from_hex(keys_map[amount.to_string()].as_str().unwrap()).unwrap();
+        let blinded_signature = cashu::Point::from_hex(entry["C_"].as_str().unwrap()).unwrap();
+        let dleq = cashu::DleqProof {
+            e: cashu::Scalar::from_hex(entry["dleq"]["e"].as_str().unwrap()).unwrap(),
+            s: cashu::Scalar::from_hex(entry["dleq"]["s"].as_str().unwrap()).unwrap(),
+        };
+        assert!(
+            cashu::verify_dleq_blind_signature(
+                cashu::BlindSignature {
+                    mint_public_key: &public_key,
+                    blinded_message: &blinded,
+                    blinded_signature: &blinded_signature,
+                },
+                &dleq,
+            )
+            .is_ok()
+        );
+        let unblinded = cashu::unblind(&blinded_signature, &blinding, &public_key).unwrap();
+        swap_inputs.push(serde_json::json!({
+            "amount": amount,
+            "id": keyset_id,
+            "secret": secret,
+            "C": unblinded.to_hex(),
+        }));
+    }
+    assert_eq!(change_total, 5);
+
+    let (status, polled) = crate::serve::rest_keysets_tests::get_json(
+        &served,
+        &format!("/v1/melt/quote/bolt11/{quote_id}"),
+    )
+    .await;
+    assert_eq!(status, axum::http::StatusCode::OK);
+    assert_eq!(polled["state"], "PAID");
+    assert_eq!(polled["amount"], 10);
+    assert_eq!(polled["payment_preimage"], preimage.to_hex());
+    assert_eq!(polled["change"], melted["change"]);
+
+    let (_, _, swapped_4) = blind_output("amtless-swapped-4");
+    let (_, _, swapped_1) = blind_output("amtless-swapped-1");
+    let (status, swapped) = post_json(
+        &served,
+        "/v1/swap",
+        &serde_json::json!({
+            "inputs": swap_inputs,
+            "outputs": [
+                { "amount": 4, "id": keyset_id, "B_": swapped_4.to_hex() },
+                { "amount": 1, "id": keyset_id, "B_": swapped_1.to_hex() },
+            ],
+        }),
+    )
+    .await;
+    assert_eq!(status, axum::http::StatusCode::OK, "{swapped}");
+    assert_eq!(swapped["signatures"].as_array().unwrap().len(), 2);
 }

@@ -13,6 +13,7 @@ message SendPaymentRequest {
   string payment_request = 5;
   int32 timeout_seconds = 6;
   int64 fee_limit_sat = 7;
+  int64 amt_msat = 12;
   int64 fee_limit_msat = 13;
   bool no_inflight_updates = 18;
 }

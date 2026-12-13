@@ -121,6 +121,7 @@ impl crate::outbox::Outside for features::melt::PayRequested {
             .pay_invoice(crate::lightning::PayInvoiceRequest {
                 request: payment.request,
                 payment_hash: payment.payment_hash,
+                amount_milli_satoshis: payment.amount_milli_satoshis,
                 fee_limit_satoshis: payment.fee_reserve,
                 timeout: PAY_REQUEST_CAP,
             })
