@@ -152,9 +152,10 @@ impl crate::outbox::Message for PayRequested {
     const CONCURRENCY: crate::outbox::Concurrency = crate::outbox::Concurrency::concurrent(4);
 }
 
+pub const BLANK_OUTPUT_AMOUNT: u64 = 0;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BlankOutputInput {
-    pub amount: u64,
     pub keyset_id: cashu::KeysetId,
     pub blinded_message: cashu::Point,
 }
@@ -524,7 +525,7 @@ pub async fn melt(
         let condition_outputs: Vec<cashu::SpendingConditionOutputInput> = outputs_for_conditions
             .iter()
             .map(|output| cashu::SpendingConditionOutputInput {
-                amount: output.amount,
+                amount: BLANK_OUTPUT_AMOUNT,
                 blinded_message: output.blinded_message,
             })
             .collect();
@@ -1413,7 +1414,7 @@ fn melt_request_digest(
             .unwrap_or_else(|_| unreachable!("keyset id length fits in u32"));
         hasher.update(keyset_length.to_be_bytes());
         hasher.update(keyset_bytes);
-        hasher.update(output.amount.to_be_bytes());
+        hasher.update(BLANK_OUTPUT_AMOUNT.to_be_bytes());
         hasher.update(output.blinded_message.to_compressed_bytes());
     }
     database::queries::RequestDigest::new(hasher.finalize().into())
@@ -1543,7 +1544,7 @@ mod tests {
         bytes[0] |= 1;
         let blinding = cashu::Scalar::from_bytes(&bytes).unwrap();
         let blinded_message = cashu::blind(secret.as_bytes(), &blinding).unwrap();
-        (crate::melt::BlankOutputInput { amount: 0, keyset_id, blinded_message }, secret, blinding)
+        (crate::melt::BlankOutputInput { keyset_id, blinded_message }, secret, blinding)
     }
 
     #[tokio::test]
