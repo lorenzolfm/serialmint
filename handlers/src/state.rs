@@ -8,4 +8,5 @@ pub struct AppState {
     pub sample_watch: features::watch::Hub<features::samples::Archival>,
     pub mint_quote_watch: features::watch::Hub<features::mint::MintQuoteWatch>,
     pub melt_quote_watch: features::watch::Hub<features::melt::MeltQuoteWatch>,
+    pub proof_state_watch: features::watch::Hub<features::swap::ProofStateWatch>,
 }

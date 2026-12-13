@@ -51,6 +51,9 @@ pub struct StoredBlindSignature {
     amount: crate::queries::Denomination,
     blinded_signature: cashu::Point,
     dleq: cashu::DleqProof,
+    mint_quote_id: Option<crate::types::MintQuoteId>,
+    melt_quote_id: Option<crate::types::MeltQuoteId>,
+    request_digest: Option<crate::queries::RequestDigest>,
 }
 
 impl StoredBlindSignature {
@@ -78,6 +81,20 @@ impl StoredBlindSignature {
     pub const fn dleq(&self) -> cashu::DleqProof {
         self.dleq
     }
+    #[must_use]
+    pub const fn mint_quote_id(&self) -> Option<crate::types::MintQuoteId> {
+        self.mint_quote_id
+    }
+
+    #[must_use]
+    pub const fn melt_quote_id(&self) -> Option<crate::types::MeltQuoteId> {
+        self.melt_quote_id
+    }
+
+    #[must_use]
+    pub const fn request_digest(&self) -> Option<crate::queries::RequestDigest> {
+        self.request_digest
+    }
 }
 
 #[derive(Clone, Copy, diesel::deserialize::Queryable, diesel::expression::Selectable)]
@@ -90,6 +107,9 @@ struct Row {
     blinded_signature: crate::queries::cashu_types::StoredPoint,
     dleq_challenge: crate::queries::cashu_types::StoredScalar,
     dleq_response: crate::queries::cashu_types::StoredScalar,
+    mint_quote_id: Option<crate::types::MintQuoteId>,
+    melt_quote_id: Option<crate::types::MeltQuoteId>,
+    request_digest: Option<crate::queries::RequestDigest>,
 }
 
 impl Row {
@@ -101,6 +121,9 @@ impl Row {
             blinded_signature,
             dleq_challenge,
             dleq_response,
+            mint_quote_id,
+            melt_quote_id,
+            request_digest,
         } = self;
         StoredBlindSignature {
             blinded_message: blinded_message.0,
@@ -108,6 +131,9 @@ impl Row {
             amount,
             blinded_signature: blinded_signature.0,
             dleq: cashu::DleqProof { e: dleq_challenge.0, s: dleq_response.0 },
+            mint_quote_id,
+            melt_quote_id,
+            request_digest,
         }
     }
 }
@@ -237,6 +263,9 @@ impl MeltChangeRow {
             blinded_signature: self.blinded_signature,
             dleq_challenge: self.dleq_challenge,
             dleq_response: self.dleq_response,
+            mint_quote_id: None,
+            melt_quote_id: Some(self.melt_quote_id),
+            request_digest: None,
         };
         (self.melt_quote_id, row.into_stored())
     }
@@ -283,6 +312,7 @@ pub async fn insert_batch(
     connection: &mut crate::WriteConnection<'_>,
     signatures: &crate::queries::NonEmptyBatch<NewBlindSignature, BATCH_MAX_USIZE>,
     quote: SignatureQuote,
+    request_digest: Option<crate::queries::RequestDigest>,
 ) -> Result<(), crate::Error> {
     let expected = signatures.len();
     assert!(expected >= 1);
@@ -326,6 +356,7 @@ pub async fn insert_batch(
                 crate::schema::blind_signatures::created_at.eq(now),
                 crate::schema::blind_signatures::mint_quote_id.eq(mint_quote_id),
                 crate::schema::blind_signatures::melt_quote_id.eq(melt_quote_id),
+                crate::schema::blind_signatures::request_digest.eq(request_digest),
             )
         })
         .collect();
@@ -334,4 +365,105 @@ pub async fn insert_batch(
         .values(rows)
         .execute_exact(connection, expected)
         .await
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OutstandingBalance {
+    Solvent(u64),
+    SpentExceedsIssued { excess_satoshis: u64 },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeysetBalance {
+    keyset_id: crate::queries::keysets::KeysetIdV2,
+    unit: crate::queries::keysets::MintUnit,
+    issued_satoshis: u64,
+    spent_satoshis: u64,
+}
+
+impl KeysetBalance {
+    #[must_use]
+    pub const fn keyset_id(&self) -> crate::queries::keysets::KeysetIdV2 {
+        self.keyset_id
+    }
+
+    #[must_use]
+    pub const fn unit(&self) -> crate::queries::keysets::MintUnit {
+        self.unit
+    }
+
+    #[must_use]
+    pub const fn issued_satoshis(&self) -> u64 {
+        self.issued_satoshis
+    }
+
+    #[must_use]
+    pub const fn spent_satoshis(&self) -> u64 {
+        self.spent_satoshis
+    }
+
+    #[must_use]
+    pub const fn outstanding(&self) -> OutstandingBalance {
+        match self.issued_satoshis.checked_sub(self.spent_satoshis) {
+            Some(amount) => OutstandingBalance::Solvent(amount),
+            None => OutstandingBalance::SpentExceedsIssued {
+                excess_satoshis: self.spent_satoshis - self.issued_satoshis,
+            },
+        }
+    }
+}
+
+mod solvency_sql {
+    #[diesel::expression::functions::declare_sql_function]
+    extern "SQL" {
+        fn keyset_issued_satoshis(
+            target_keyset_id: diesel::sql_types::Integer,
+        ) -> diesel::sql_types::BigInt;
+
+        fn keyset_spent_satoshis(
+            target_keyset_id: diesel::sql_types::Integer,
+        ) -> diesel::sql_types::BigInt;
+    }
+}
+
+type KeysetIssued = solvency_sql::keyset_issued_satoshis<crate::schema::keysets::id>;
+
+type KeysetSpent = solvency_sql::keyset_spent_satoshis<crate::schema::keysets::id>;
+
+#[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
+#[diesel(table_name = crate::schema::keysets, check_for_backend(diesel::pg::Pg))]
+struct KeysetBalanceRow {
+    keyset_id: crate::queries::keysets::KeysetIdV2,
+    unit: crate::queries::keysets::MintUnit,
+    #[diesel(select_expression = solvency_sql::keyset_issued_satoshis(crate::schema::keysets::id))]
+    #[diesel(select_expression_type = KeysetIssued)]
+    issued: i64,
+    #[diesel(select_expression = solvency_sql::keyset_spent_satoshis(crate::schema::keysets::id))]
+    #[diesel(select_expression_type = KeysetSpent)]
+    spent: i64,
+}
+
+pub async fn outstanding_by_keyset(
+    connection: &mut crate::ReadConnection<'_>,
+) -> Result<Vec<KeysetBalance>, crate::Error> {
+    let rows: Vec<KeysetBalanceRow> = crate::schema::keysets::table
+        .order(crate::schema::keysets::id.asc())
+        .select(KeysetBalanceRow::as_select())
+        .load_at_most(connection, crate::queries::keysets::KEYSET_COUNT_MAX.get())
+        .await?;
+    Ok(rows
+        .into_iter()
+        .map(|row| {
+            let issued_satoshis = u64::try_from(row.issued)
+                .unwrap_or_else(|_| unreachable!("SUM of positive_bigint is non-negative"));
+            let spent_satoshis = u64::try_from(row.spent)
+                .unwrap_or_else(|_| unreachable!("SUM of positive_bigint is non-negative"));
+            KeysetBalance {
+                keyset_id: row.keyset_id,
+                unit: row.unit,
+                issued_satoshis,
+                spent_satoshis,
+            }
+        })
+        .collect())
 }

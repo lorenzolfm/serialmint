@@ -24,6 +24,7 @@ async fn mint_quote_lifecycle_and_lightning_cursor_advance_monotonically() {
     let amount = database::types::PositiveBigint::try_from(100).unwrap();
     let description =
         database::queries::mint_quotes::QuoteDescription::new("espresso".to_owned()).unwrap();
+    let pubkey = cashu::SecretKey::from_bytes(&[0x33; 32]).unwrap().public_key();
     let created = database
         .write(async move |connection| {
             database::queries::mint_quotes::create(
@@ -32,6 +33,7 @@ async fn mint_quote_lifecycle_and_lightning_cursor_advance_monotonically() {
                 database::queries::keysets::MintUnit::Sat,
                 amount,
                 Some(&description),
+                Some(pubkey),
                 std::time::Duration::from_mins(10),
             )
             .await
@@ -41,6 +43,7 @@ async fn mint_quote_lifecycle_and_lightning_cursor_advance_monotonically() {
     assert_eq!(created.quote_digest(), digest);
     assert_eq!(created.amount().get(), 100);
     assert_eq!(created.description(), Some("espresso"));
+    assert_eq!(created.pubkey(), Some(pubkey));
     assert_eq!(created.updated_at(), fixed);
 
     let invoice =
@@ -76,6 +79,7 @@ async fn mint_quote_lifecycle_and_lightning_cursor_advance_monotonically() {
         found_by_hash,
         vec![database::queries::mint_quotes::MintQuote::from(with_invoice.clone())]
     );
+    assert_eq!(found_by_hash[0].pubkey(), Some(pubkey));
 
     let with_invoice_for_paid = with_invoice.clone();
     let paid = database
@@ -247,6 +251,7 @@ async fn a_paid_batch_keeps_its_order_and_an_already_paid_quote_rolls_it_back() 
                     digest,
                     database::queries::keysets::MintUnit::Sat,
                     quoted_amount,
+                    None,
                     None,
                     std::time::Duration::from_mins(10),
                 )
