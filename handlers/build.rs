@@ -9,11 +9,11 @@ use heck::ToUpperCamelCase as _;
 use prost::Message as _;
 use std::fmt::Write as _;
 
-const ADMIN_PACKAGE: &str = "cashu_mint.admin.v1";
+const ADMIN_PACKAGE: &str = "serialmint.admin.v1";
 
 const ADMIN_SERVICE: &str = "AdminService";
 
-const ADMIN_STEP_UP_PROOF: &str = ".cashu_mint.admin.v1.StepUpProof";
+const ADMIN_STEP_UP_PROOF: &str = ".serialmint.admin.v1.StepUpProof";
 
 const PROTO_ROOT: &str = "../proto";
 
@@ -29,15 +29,15 @@ struct Package {
 
 const PACKAGES: [Package; 2] = [
     Package {
-        name: "cashu_mint.v1",
-        file: "../proto/cashu_mint/v1/cashu_mint.proto",
+        name: "serialmint.v1",
+        file: "../proto/serialmint/v1/serialmint.proto",
         proto: "crate::proto",
         module: "public",
         debug: true,
     },
     Package {
         name: ADMIN_PACKAGE,
-        file: "../proto/cashu_mint/admin/v1/admin.proto",
+        file: "../proto/serialmint/admin/v1/admin.proto",
         proto: "crate::proto::admin",
         module: "admin",
         debug: false,

@@ -375,7 +375,7 @@ async fn the_outbox_gauge_comes_from_the_leader_alone() {
         points.sort();
         points
     };
-    let outbox = last_points("cashu_mint.outbox", &["message.state", "message.address"]);
+    let outbox = last_points("serialmint.outbox", &["message.state", "message.address"]);
     let each = [
         ("dead", "melt-pay-requested", 1),
         ("expired", "mint-invoice-requested", 1),

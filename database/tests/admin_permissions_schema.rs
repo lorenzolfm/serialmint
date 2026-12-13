@@ -4,7 +4,7 @@ const ADMINS: &str = "
     )
     SELECT ('01a1bb07-9a00-7e5f-8a6b-00000000000' || n)::uuid, '2026-11-08 12:00:00+00',
       decode(rpad('0001', 62, '0'), 'hex'), decode(repeat('0' || n, 32), 'hex'),
-      'cashu-mint-7d9f8b6c4-x2k8q'
+      'serialmint-7d9f8b6c4-x2k8q'
     FROM generate_series(1, 3) AS n ORDER BY n;
     INSERT INTO admin_user_passwords (admin_user_id, source, password_hash, set_at)
     SELECT id, 'issued',
@@ -15,7 +15,7 @@ const ADMINS: &str = "
 
 const ROOT: &str = "
     INSERT INTO admin_user_permissions (admin_user_id, method, granted_at)
-    SELECT id, '/cashu_mint.admin.v1.AdminService/GrantPermission', created_at
+    SELECT id, '/serialmint.admin.v1.AdminService/GrantPermission', created_at
     FROM admin_users WHERE id = 1";
 
 fn at(offset: &str) -> String {
@@ -23,7 +23,7 @@ fn at(offset: &str) -> String {
 }
 
 fn path(name: &str) -> String {
-    format!("/cashu_mint.admin.v1.AdminService/{name}")
+    format!("/serialmint.admin.v1.AdminService/{name}")
 }
 
 fn attempt(by: i32, kind: &str, offset: &str) -> String {
@@ -192,17 +192,49 @@ async fn a_grant_with_no_granter_never_expires() {
         )
     };
 
-    let refusals = vec![check(
-        "with an expiry",
-        format!(
-            "INSERT INTO admin_user_permissions (admin_user_id, method, granted_at, expires_at)
+    let refusals = vec![
+        check(
+            "with an expiry",
+            format!(
+                "INSERT INTO admin_user_permissions (admin_user_id, method, granted_at, expires_at)
                  VALUES (1, '{}', {}, {})",
-            path("GrantPermission"),
-            at("0 seconds"),
-            at("1 hour")
+                path("GrantPermission"),
+                at("0 seconds"),
+                at("1 hour")
+            ),
+            "admin_user_permissions_at_creation_never_expires",
         ),
-        "admin_user_permissions_at_creation_never_expires",
-    )];
+        check(
+            "legacy non-grant method at creation",
+            format!(
+                "INSERT INTO admin_user_permissions (admin_user_id, method, granted_at)
+                 VALUES (1, '/cashu_mint.admin.v1.AdminService/ListPermissions', {})",
+                at("0 seconds")
+            ),
+            "admin_user_permissions_granted_by_an_admin_or_at_creation",
+        ),
+        check(
+            "legacy self-service method",
+            format!(
+                "INSERT INTO admin_user_permissions
+                   (admin_user_id, method, granted_at, granted_by_admin_user_id)
+                 VALUES (2, '/cashu_mint.admin.v1.AdminService/WhoAmI', {}, 1)",
+                at("0 seconds")
+            ),
+            "admin_permission_method_of_a_permissioned_rpc",
+        ),
+        check(
+            "current self-service method",
+            format!(
+                "INSERT INTO admin_user_permissions
+                   (admin_user_id, method, granted_at, granted_by_admin_user_id)
+                 VALUES (2, '{}', {}, 1)",
+                path("WhoAmI"),
+                at("0 seconds")
+            ),
+            "admin_permission_method_of_a_permissioned_rpc",
+        ),
+    ];
     let wrong = wrong_of(&client, refusals).await;
 
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
@@ -216,4 +248,15 @@ async fn a_grant_with_no_granter_never_expires() {
         grants(&client).await.unwrap(),
         ["1 GrantPermission creation unrevoked", "2 GrantPermission creation unrevoked"]
     );
+    client
+        .batch_execute(
+            "INSERT INTO admin_user_permissions (admin_user_id, method, granted_at)
+             VALUES (
+               3,
+               '/cashu_mint.admin.v1.AdminService/GrantPermission',
+               (SELECT created_at FROM admin_users WHERE id = 3)
+             )",
+        )
+        .await
+        .unwrap();
 }

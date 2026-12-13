@@ -1,4 +1,4 @@
-pub const SERVICE_NAME: &str = "cashu-mint";
+pub const SERVICE_NAME: &str = "serialmint";
 
 pub mod admin_logs;
 pub mod admin_outbox;

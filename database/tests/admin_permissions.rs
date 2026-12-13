@@ -11,7 +11,7 @@ fn start() -> time::OffsetDateTime {
 }
 
 struct Setup {
-    _test_database: database::testing::TestDatabase,
+    test_database: database::testing::TestDatabase,
     database: database_runtime::Database,
     clock: std::sync::Arc<std::sync::Mutex<time::OffsetDateTime>>,
 }
@@ -39,7 +39,7 @@ async fn setup() -> Result<Setup, database::BuildError> {
         }),
         database::Budgeting::WhenScoped,
     );
-    Ok(Setup { _test_database: test_database, database, clock })
+    Ok(Setup { test_database, database, clock })
 }
 
 async fn made(
@@ -58,7 +58,7 @@ async fn made(
         email,
     );
     let host =
-        database::queries::admin_users::Host::try_from("cashu-mint-7d9f8b6c4-x2k8q".to_owned())?;
+        database::queries::admin_users::Host::try_from("serialmint-7d9f8b6c4-x2k8q".to_owned())?;
     let created = setup.database.write(async move |connection| {
         let created =
             database::queries::admin_users::create(connection, &sealed, &tag, &hash, &host).await?;
@@ -395,4 +395,128 @@ fn a_permission_method_is_named_by_one_of_its_names_and_by_nothing_else() {
         let named = database::queries::admin_user_permissions::PermissionMethod::named(name);
         assert_eq!(named, None, "{name}");
     }
+}
+
+#[test]
+fn a_stored_path_takes_current_or_legacy_service_while_name_of_path_takes_current_alone() {
+    let current = format!("/{}/WhoAmI", database::queries::admin_logs::SERVICE);
+    let legacy = format!("/{}/WhoAmI", database::queries::admin_logs::LEGACY_SERVICE);
+
+    assert_eq!(database::queries::admin_logs::Method::name_of_path(&current), Some("WhoAmI"));
+    assert_eq!(database::queries::admin_logs::Method::name_of_path(&legacy), None);
+    assert_eq!(
+        database::queries::admin_logs::Method::name_of_stored_path(&current),
+        Some("WhoAmI")
+    );
+    assert_eq!(database::queries::admin_logs::Method::name_of_stored_path(&legacy), Some("WhoAmI"));
+    for invalid in [
+        "serialmint.admin.v1.AdminService/WhoAmI",
+        "cashu_mint.admin.v1.AdminService/WhoAmI",
+        "/serialmint.admin.v1.AdminService",
+        "/cashu_mint.admin.v1.AdminService",
+        "/other.admin.v1.AdminService/WhoAmI",
+    ] {
+        assert_eq!(database::queries::admin_logs::Method::name_of_path(invalid), None, "{invalid}");
+        assert_eq!(
+            database::queries::admin_logs::Method::name_of_stored_path(invalid),
+            None,
+            "{invalid}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_legacy_cashu_mint_grant_is_live_held_listed_and_revocable() {
+    let setup = setup().await.unwrap();
+    let (client, connection) =
+        tokio_postgres::connect(setup.test_database.url(), tokio_postgres::NoTls).await.unwrap();
+    tokio::spawn(connection);
+    let first = admin(&setup, "first@example.com").await.unwrap();
+    let other = admin(&setup, "other@example.com").await.unwrap();
+    let legacy_grant =
+        format!("/{}/GrantPermission", database::queries::admin_logs::LEGACY_SERVICE);
+    let legacy_list = format!("/{}/ListPermissions", database::queries::admin_logs::LEGACY_SERVICE);
+    let granted_at = std::time::SystemTime::from(setup.now());
+    let first_id: i64 = client
+        .query_one(
+            "INSERT INTO admin_user_permissions (admin_user_id, method, granted_at)
+             VALUES ($1, $2::text, $3)
+             RETURNING id",
+            &[&*first.id, &legacy_grant, &granted_at],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    let other_id: i64 = client
+        .query_one(
+            "INSERT INTO admin_user_permissions
+               (admin_user_id, method, granted_at, granted_by_admin_user_id)
+             VALUES ($1, $2::text, $3, $4)
+             RETURNING id",
+            &[&*other.id, &legacy_list, &granted_at, &*first.id],
+        )
+        .await
+        .unwrap()
+        .get(0);
+
+    assert_eq!(live(&setup, first.id, GRANT).await.unwrap().map(|id| *id), Some(first_id));
+    assert_eq!(granted(&setup, first.id, GRANT).await.unwrap().map(|id| *id), Some(first_id));
+    assert_eq!(live(&setup, first.id, LIST).await.unwrap(), None);
+    assert!(held(&setup, GRANT).await.unwrap());
+    assert!(!held(&setup, REVOKE).await.unwrap());
+
+    let other_live = live(&setup, other.id, LIST).await.unwrap().unwrap();
+    assert_eq!(*other_live, other_id);
+    assert_eq!(granted(&setup, other.id, LIST).await.unwrap(), Some(other_live));
+
+    let listed = setup
+        .database
+        .read(async move |connection| {
+            let first_page = database::queries::admin_user_permissions::list_granted_to(
+                connection, first.id, None,
+            )
+            .await?;
+            let other_page = database::queries::admin_user_permissions::list_granted_to(
+                connection, other.id, None,
+            )
+            .await?;
+            Ok((first_page, other_page))
+        })
+        .await
+        .unwrap();
+    let (first_page, other_page) = listed;
+    let [first_row] = first_page.rows() else {
+        panic!("expected 1 grant for first, got {}", first_page.rows().len());
+    };
+    assert_eq!(first_row.method, GRANT);
+    assert_eq!(first_row.granter, database::queries::admin_user_permissions::Granter::AtCreation);
+    let [other_row] = other_page.rows() else {
+        panic!("expected 1 grant for other, got {}", other_page.rows().len());
+    };
+    assert_eq!(other_row.method, LIST);
+    assert_eq!(
+        other_row.granter,
+        database::queries::admin_user_permissions::Granter::Admin {
+            by: first.id,
+            expiry: database::queries::admin_user_permissions::Expiry::Never,
+        }
+    );
+
+    revoke(&setup, other_live, first.id).await.unwrap();
+    assert_eq!(live(&setup, other.id, LIST).await.unwrap(), None);
+    assert_eq!(granted(&setup, other.id, LIST).await.unwrap(), None);
+    assert!(!held(&setup, LIST).await.unwrap());
+    let after_revoke = setup
+        .database
+        .read(async move |connection| {
+            database::queries::admin_user_permissions::list_granted_to(connection, other.id, None)
+                .await
+        })
+        .await
+        .unwrap();
+    let [revoked_row] = after_revoke.rows() else {
+        panic!("expected 1 grant after revoke, got {}", after_revoke.rows().len());
+    };
+    assert_eq!(revoked_row.method, LIST);
+    assert_eq!(revoked_row.revocation.map(|revocation| revocation.by), Some(first.id));
 }

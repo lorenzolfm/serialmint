@@ -86,7 +86,7 @@ let
     {
       directory,
       reach ? loopback,
-      database ? "cashu_mint",
+      database ? "serialmint",
       settings ? { },
     }:
     let

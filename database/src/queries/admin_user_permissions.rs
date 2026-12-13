@@ -104,10 +104,40 @@ impl diesel::deserialize::FromSql<crate::schema::sql_types::AdminPermissionMetho
             diesel::deserialize::FromSql::<diesel::sql_types::Text, diesel::pg::Pg>::from_sql(
                 bytes,
             )?;
-        let name = crate::queries::admin_logs::Method::name_of_path(&path);
+        let name = crate::queries::admin_logs::Method::name_of_stored_path(&path);
         let found = name.and_then(Self::named);
         found.ok_or_else(|| format!("{path}: the path of a permissioned RPC").into())
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, diesel::expression::AsExpression)]
+#[diesel(sql_type = crate::schema::sql_types::AdminPermissionMethod)]
+struct LegacyMethod(PermissionMethod);
+
+impl diesel::serialize::ToSql<crate::schema::sql_types::AdminPermissionMethod, diesel::pg::Pg>
+    for LegacyMethod
+{
+    fn to_sql<'bytes>(
+        &'bytes self,
+        out: &mut diesel::serialize::Output<'bytes, '_, diesel::pg::Pg>,
+    ) -> diesel::serialize::Result {
+        std::io::Write::write_fmt(
+            out,
+            format_args!("/{}/{}", crate::queries::admin_logs::LEGACY_SERVICE, self.0.name()),
+        )?;
+        Ok(diesel::serialize::IsNull::No)
+    }
+}
+
+type MatchesMethod = diesel::dsl::Or<
+    diesel::dsl::Eq<crate::schema::admin_user_permissions::method, PermissionMethod>,
+    diesel::dsl::Eq<crate::schema::admin_user_permissions::method, LegacyMethod>,
+>;
+
+fn matches_method(method: PermissionMethod) -> MatchesMethod {
+    crate::schema::admin_user_permissions::method
+        .eq(method)
+        .or(crate::schema::admin_user_permissions::method.eq(LegacyMethod(method)))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -226,7 +256,7 @@ fn held_of(
 > {
     crate::schema::admin_user_permissions::table
         .filter(crate::schema::admin_user_permissions::admin_user_id.eq(admin_user_id))
-        .filter(crate::schema::admin_user_permissions::method.eq(method))
+        .filter(matches_method(method))
         .filter(held(now))
         .select(crate::schema::admin_user_permissions::id)
         .into_boxed()
@@ -276,7 +306,7 @@ pub async fn held_by_an_active_admin(
     let now = connection.now();
     let held = crate::schema::admin_user_permissions::table
         .inner_join(crate::schema::admin_users::table)
-        .filter(crate::schema::admin_user_permissions::method.eq(method))
+        .filter(matches_method(method))
         .filter(held(now))
         .filter(crate::queries::admin_users::active());
     diesel::select(diesel::dsl::exists(held)).load_one(connection).await

@@ -1,5 +1,5 @@
 {
-  description = "cashu-mint: bolt11 Cashu mint";
+  description = "serialmint: bolt11 Cashu mint";
 
   inputs = {
     nixpkgs.url = "github:nixos/nixpkgs/nixos-unstable";
@@ -102,7 +102,7 @@
           '';
 
           common = {
-            pname = "cashu-mint";
+            pname = "serialmint";
             inherit version src;
             strictDeps = true;
             cargoExtraArgs = "--locked --workspace";
@@ -139,7 +139,7 @@
             }
           );
 
-          cashu-mint = craneLib.buildPackage (
+          serialmint = craneLib.buildPackage (
             common
             // {
               cargoArtifacts = tested;
@@ -147,15 +147,15 @@
 
               meta = {
                 description = "Bolt11 Cashu mint";
-                homepage = "https://github.com/lorenzolfm/cashu-mint";
-                mainProgram = "cashu-mint";
+                homepage = "https://github.com/lorenzolfm/serialmint";
+                mainProgram = "serialmint";
                 platforms = systems;
               };
             }
-            // pkgs.lib.optionalAttrs (self ? rev) { CASHU_MINT_COMMIT = self.rev; }
+            // pkgs.lib.optionalAttrs (self ? rev) { SERIALMINT_COMMIT = self.rev; }
           );
 
-          binary = pkgs.lib.getExe cashu-mint;
+          binary = pkgs.lib.getExe serialmint;
 
           revision = self.rev or "dirty";
           uncheckedImage = pkgs.dockerTools.buildLayeredImage {
@@ -175,12 +175,12 @@
               User = "65532:65532";
               Labels = {
                 "org.opencontainers.image.revision" = revision;
-                "org.opencontainers.image.source" = cashu-mint.meta.homepage;
+                "org.opencontainers.image.source" = serialmint.meta.homepage;
               };
             };
           };
 
-          image = pkgs.runCommand "cashu-mint-image.tar.gz" { nativeBuildInputs = [ pkgs.jq ]; } ''
+          image = pkgs.runCommand "serialmint-image.tar.gz" { nativeBuildInputs = [ pkgs.jq ]; } ''
             tar -xzf ${uncheckedImage}
 
             config=$(jq -r '.[0].Config' manifest.json)
@@ -278,7 +278,7 @@
           };
 
           fmtNix =
-            pkgs.runCommand "cashu-mint-fmt-nix"
+            pkgs.runCommand "serialmint-fmt-nix"
               {
                 nativeBuildInputs = [ pkgs.nixfmt ];
                 src = pkgs.lib.fileset.toSource {
@@ -292,7 +292,7 @@
               '';
 
           fmtProto =
-            pkgs.runCommand "cashu-mint-fmt-proto"
+            pkgs.runCommand "serialmint-fmt-proto"
               {
                 nativeBuildInputs = [ pkgs.buf ];
                 src = pkgs.lib.fileset.toSource {
@@ -417,7 +417,7 @@
           lineWidth = import ./nix/line-width.nix { inherit pkgs width; };
 
           lineWidthCheck =
-            pkgs.runCommand "cashu-mint-line-width"
+            pkgs.runCommand "serialmint-line-width"
               {
                 nativeBuildInputs = [
                   lineWidth
@@ -463,7 +463,7 @@
               + "and nothing else: "
               + toString (builtins.attrNames wrong)
             );
-            pkgs.runCommand "cashu-mint-vulnix-whitelist" { } ''
+            pkgs.runCommand "serialmint-vulnix-whitelist" { } ''
               latest=$(date --utc --date 'today + 6 months' +%F)
               check_until() {
                 if [ "$(date --utc --date "$2" +%F 2>/dev/null)" != "$2" ]; then
@@ -484,7 +484,7 @@
             '';
 
           selectExpressionsAreOneValue =
-            pkgs.runCommand "cashu-mint-select-expressions"
+            pkgs.runCommand "serialmint-select-expressions"
               {
                 nativeBuildInputs = [ pkgs.gnugrep ];
                 src = pkgs.lib.fileset.toSource {
@@ -522,7 +522,7 @@
             names;
 
           migrations =
-            pkgs.runCommand "cashu-mint-migrations"
+            pkgs.runCommand "serialmint-migrations"
               {
                 nativeBuildInputs = [
                   (postgres.cluster { directory = ''"$NIX_BUILD_TOP/postgres"''; })
@@ -793,8 +793,8 @@
         in
         {
           packages = {
-            inherit dev cashu-mint;
-            default = cashu-mint;
+            inherit dev serialmint;
+            default = serialmint;
           }
           // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux { inherit image; };
 
@@ -816,7 +816,7 @@
             };
 
           formatter = pkgs.writeShellApplication {
-            name = "cashu-mint-fmt";
+            name = "serialmint-fmt";
             text = ''
               args=()
               for arg in "$@"; do
@@ -845,7 +845,7 @@
 
             shellHook = ''
               rust="$(rustc --version | cut -d' ' -f2)"
-              echo "cashu-mint: rust $rust; run 'dev help' for the command set" >&2
+              echo "serialmint: rust $rust; run 'dev help' for the command set" >&2
             '';
           };
         };

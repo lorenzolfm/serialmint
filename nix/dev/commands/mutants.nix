@@ -283,7 +283,7 @@ in
 
     ensure_scratch() {
       if [ -z "$scratch" ]; then
-        scratch="$(mktemp -d "''${TMPDIR:-/tmp}/cashu-mint-mutants.XXXXXX")"
+        scratch="$(mktemp -d "''${TMPDIR:-/tmp}/serialmint-mutants.XXXXXX")"
       fi
     }
 

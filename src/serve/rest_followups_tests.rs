@@ -49,7 +49,7 @@ fn signed_invoice(
 
 #[tokio::test]
 async fn nut20_mint_quote_signature_nut11_p2pk_swap_and_melt_and_nut19_replays() {
-    let lightning = std::sync::Arc::new(cashu_mint::lightning::FakeLightning::new());
+    let lightning = std::sync::Arc::new(serialmint::lightning::FakeLightning::new());
     let served = crate::testing::Served::start_with_lightning(std::sync::Arc::clone(&lightning))
         .await
         .unwrap();
@@ -210,7 +210,7 @@ async fn nut20_mint_quote_signature_nut11_p2pk_swap_and_melt_and_nut19_replays()
     let invoice = signed_invoice(10, preimage);
     lightning.set_payment_behavior(
         payment_hash,
-        cashu_mint::lightning::FakePaymentBehavior::Succeed { preimage, fee_paid_satoshis: 0 },
+        serialmint::lightning::FakePaymentBehavior::Succeed { preimage, fee_paid_satoshis: 0 },
     );
     let (status, melt_quoted) = post_json(
         &served,
@@ -311,7 +311,7 @@ async fn nut20_mint_quote_signature_nut11_p2pk_swap_and_melt_and_nut19_replays()
     let concurrent_invoice = signed_invoice(10, concurrent_preimage);
     lightning.set_payment_behavior(
         concurrent_pay_hash,
-        cashu_mint::lightning::FakePaymentBehavior::Succeed {
+        serialmint::lightning::FakePaymentBehavior::Succeed {
             preimage: concurrent_preimage,
             fee_paid_satoshis: 0,
         },
@@ -382,7 +382,7 @@ async fn nut20_mint_quote_signature_nut11_p2pk_swap_and_melt_and_nut19_replays()
 
 async fn wait_for_pay_outbox_idle(
     served: &crate::testing::Served,
-    lightning: &cashu_mint::lightning::FakeLightning,
+    lightning: &serialmint::lightning::FakeLightning,
     payment_hash: database::queries::mint_quotes::PaymentHash,
     min_attempts: u32,
 ) {
@@ -426,7 +426,7 @@ async fn next_ws_json(
 
 #[tokio::test]
 async fn nut17_websocket_streams_mint_quote_melt_quote_and_proof_state_updates() {
-    let lightning = std::sync::Arc::new(cashu_mint::lightning::FakeLightning::new());
+    let lightning = std::sync::Arc::new(serialmint::lightning::FakeLightning::new());
     let served = crate::testing::Served::start_with_lightning(std::sync::Arc::clone(&lightning))
         .await
         .unwrap();
@@ -561,7 +561,7 @@ async fn nut17_websocket_streams_mint_quote_melt_quote_and_proof_state_updates()
     let melt_hash = melt_preimage.payment_hash();
     let melt_invoice = signed_invoice(10, melt_preimage);
     lightning
-        .set_payment_behavior(melt_hash, cashu_mint::lightning::FakePaymentBehavior::HangInFlight);
+        .set_payment_behavior(melt_hash, serialmint::lightning::FakePaymentBehavior::HangInFlight);
     let (status, melt_quoted) = post_json(
         &served,
         "/v1/melt/quote/bolt11",
@@ -631,7 +631,7 @@ async fn nut17_websocket_streams_mint_quote_melt_quote_and_proof_state_updates()
     wait_for_pay_outbox_idle(&served, &lightning, melt_hash, 1).await;
     lightning.set_tracked_payment(
         melt_hash,
-        cashu_mint::lightning::PaymentState::Failed { created_at: None },
+        serialmint::lightning::PaymentState::Failed { created_at: None },
     );
     assert_eq!(served.settle_pending_melts(std::time::Duration::ZERO).await.unwrap().failed, 1);
 
@@ -680,7 +680,7 @@ async fn nut17_websocket_streams_mint_quote_melt_quote_and_proof_state_updates()
     wait_for_pay_outbox_idle(&served, &lightning, melt_hash, 2).await;
     lightning.set_tracked_payment(
         melt_hash,
-        cashu_mint::lightning::PaymentState::Succeeded {
+        serialmint::lightning::PaymentState::Succeeded {
             preimage: melt_preimage,
             fee_paid_satoshis: 1,
         },
@@ -731,7 +731,7 @@ async fn nut17_websocket_streams_mint_quote_melt_quote_and_proof_state_updates()
 
 #[tokio::test]
 async fn check_solvency_cron_detects_solvent_and_insolvent_balances() {
-    let lightning = std::sync::Arc::new(cashu_mint::lightning::FakeLightning::new());
+    let lightning = std::sync::Arc::new(serialmint::lightning::FakeLightning::new());
     let served = crate::testing::Served::start_with_lightning(std::sync::Arc::clone(&lightning))
         .await
         .unwrap();
@@ -787,7 +787,7 @@ async fn check_solvency_cron_detects_solvent_and_insolvent_balances() {
     let invoice = signed_invoice(10, preimage);
     lightning.set_payment_behavior(
         payment_hash,
-        cashu_mint::lightning::FakePaymentBehavior::Succeed { preimage, fee_paid_satoshis: 0 },
+        serialmint::lightning::FakePaymentBehavior::Succeed { preimage, fee_paid_satoshis: 0 },
     );
     let (status, melt_quoted) = post_json(
         &served,

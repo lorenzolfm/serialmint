@@ -235,7 +235,7 @@ mod tests {
     }
 
     fn host() -> database::queries::admin_users::Host {
-        database::queries::admin_users::Host::try_from("cashu-mint-7d9f8b6c4-x2k8q".to_owned())
+        database::queries::admin_users::Host::try_from("serialmint-7d9f8b6c4-x2k8q".to_owned())
             .unwrap()
     }
 
@@ -315,7 +315,7 @@ mod tests {
         let [(public_id, email, email_blind_index, password_hash, created_on_host)] =
             <[_; 1]>::try_from(rows(&client).await).unwrap();
         assert_eq!(public_id, admin.created.public_id.to_string());
-        assert_eq!(created_on_host, "cashu-mint-7d9f8b6c4-x2k8q");
+        assert_eq!(created_on_host, "serialmint-7d9f8b6c4-x2k8q");
         for clear in
             [&b"Admin@Example.com"[..], b"admin@example.com", admin.password.expose().as_bytes()]
         {
@@ -404,6 +404,40 @@ mod tests {
         };
         let [(public_id, ..)] = <[_; 1]>::try_from(rows(&client).await).unwrap();
         assert_eq!(public_id, made.public_id.to_string());
+    }
+
+    #[tokio::test]
+    async fn a_new_admin_gets_no_grant_when_an_active_admin_holds_a_legacy_grant() {
+        let (_test_database, database, client) = setup().await;
+        let hasher = hasher();
+        let first = prepared(prepare_with(&database, &hasher, "first@example.com").await.unwrap());
+        let crate::admins::CreateOutcome::Created(first) =
+            crate::admins::create(&database, first, &host()).await.unwrap()
+        else {
+            panic!("expected first admin to be created")
+        };
+        assert!(first.may_grant);
+        let legacy = format!("/{}/GrantPermission", database::queries::admin_logs::LEGACY_SERVICE);
+        client
+            .execute("UPDATE admin_user_permissions SET method = $1::text", &[&legacy])
+            .await
+            .unwrap();
+
+        let second =
+            prepared(prepare_with(&database, &hasher, "second@example.com").await.unwrap());
+        let crate::admins::CreateOutcome::Created(second) =
+            crate::admins::create(&database, second, &host()).await.unwrap()
+        else {
+            panic!("expected second admin to be created")
+        };
+
+        assert!(!second.may_grant);
+        let count: i64 = client
+            .query_one("SELECT count(*) FROM admin_user_permissions", &[])
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(count, 1);
     }
 
     fn email(text: &str) -> Result<crate::admins::Email, crate::admins::EmailError> {

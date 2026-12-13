@@ -3,10 +3,10 @@ mod whole;
 
 pub const MESSAGE_BYTES_MAX: std::num::NonZeroUsize = crate::rest::BODY_MAX;
 
-struct CashuMint;
+struct Serialmint;
 
 #[tonic::async_trait]
-impl crate::grpc::whole::public::CashuMintService for CashuMint {
+impl crate::grpc::whole::public::SerialmintService for Serialmint {
     const PING_TRANSACTIONS: database::Budget = database::Budget::of(0);
 
     async fn ping(
@@ -39,7 +39,7 @@ fn database_status(error: &database::Error) -> tonic::Status {
 
 #[must_use]
 pub fn routes() -> tonic::service::Routes {
-    crate::grpc::whole::public::routes(CashuMint)
+    crate::grpc::whole::public::routes(Serialmint)
 }
 
 #[cfg(test)]
