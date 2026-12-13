@@ -10,9 +10,12 @@ pub const OPEN_WAIT_MAX: std::time::Duration = std::time::Duration::from_secs(10
 
 pub const OPEN_WAIT_MIN: std::time::Duration = std::time::Duration::from_millis(1);
 
+const _: () = assert!(!RETRY_AFTER_MIN.is_zero());
 const _: () = assert!(!RETRY_AFTER.is_zero());
 const _: () = assert!(RETRY_AFTER_MIN.as_nanos() <= RETRY_AFTER.as_nanos());
 const _: () = assert!(RETRY_AFTER.as_nanos() <= RETRY_AFTER_MAX.as_nanos());
+const _: () = assert!(!OPEN_WAIT_MIN.is_zero());
+const _: () = assert!(OPEN_WAIT_MIN.as_nanos() <= OPEN_WAIT_MAX.as_nanos());
 const _: () =
     assert!(crate::lightning::SUBSCRIBE_OPEN_TIMEOUT_MAX.as_nanos() < OPEN_WAIT_MAX.as_nanos());
 
@@ -70,66 +73,92 @@ pub async fn run(
         if stop.is_closed() {
             return Ok(());
         }
-        subscribing.subscribe(&stop).await;
-        if stop.is_closed() {
-            return Ok(());
-        }
-        let wake = match subscribing.session {
-            Session::Paused { until } => Some(until),
-            Session::Listening(_) => None,
-        };
-        let next = async {
-            match &mut subscribing.session {
-                Session::Listening(stream) => stream.next().await,
-                Session::Paused { .. } => std::future::pending().await,
-            }
-        };
-        let woken = async {
-            match wake {
-                Some(until) => tokio::time::sleep_until(until).await,
-                None => std::future::pending().await,
-            }
-        };
-        let first = tokio::select! {
-            biased;
-            () = stop.closed() => return Ok(()),
-            first = next => first,
-            () = woken => continue,
-        };
-        let invoice = match first {
-            Ok(invoice) => invoice,
-            Err(ended) => {
-                subscribing.listen_again(&ended);
-                continue;
+        match &mut subscribing.session {
+            Session::Paused { until } => {
+                let until = *until;
+                if !pause_ended(until, tokio::time::Instant::now()) {
+                    tokio::select! {
+                        biased;
+                        () = stop.closed() => return Ok(()),
+                        () = tokio::time::sleep_until(until) => {},
+                    }
+                }
+                if stop.is_closed() {
+                    return Ok(());
+                }
+                subscribing.subscribe(&stop).await;
             },
-        };
-        let mut batch = Vec::with_capacity(features::mint::SETTLED_BATCH_MAX);
-        batch.push(invoice);
-        let ended = match &mut subscribing.session {
-            Session::Listening(stream) => drain(stream, &mut batch),
-            Session::Paused { .. } => None,
-        };
-        assert_ne!(batch.len(), 0);
-        assert!(batch.len() <= features::mint::SETTLED_BATCH_MAX);
-        assert!(batch.windows(2).all(|pair| *pair[0].settle_index < *pair[1].settle_index));
-        if let Some(
-            ended @ crate::lightning::StreamEnded::Error(
-                crate::lightning::LightningError::InvalidResponse(_),
-            ),
-        ) = ended
-        {
-            subscribing.listen_again(&ended);
-            continue;
-        }
-        match subscribing.credit(batch, &stop).await {
-            Credit::Credited => {
-                if let Some(ended) = ended {
+            Session::Listening(stream) => {
+                let first = tokio::select! {
+                    biased;
+                    () = stop.closed() => return Ok(()),
+                    first = stream.next() => first,
+                };
+                let invoice = match first {
+                    Ok(invoice) => invoice,
+                    Err(ended) => {
+                        subscribing.listen_again(&ended);
+                        continue;
+                    },
+                };
+                let mut batch = SettledBatch::new(invoice);
+                let ended = drain(stream, &mut batch);
+                if let Some(ended @ crate::lightning::StreamEnded::InvalidResponse(_)) = ended {
                     subscribing.listen_again(&ended);
+                    continue;
+                }
+                match subscribing.credit(batch, &stop).await {
+                    Credit::Credited => {
+                        if let Some(ended) = ended {
+                            subscribing.listen_again(&ended);
+                        }
+                    },
+                    Credit::Failed => match ended {
+                        Some(ended) => subscribing.listen_again(&ended),
+                        None => subscribing.pause(),
+                    },
+                    Credit::Stopped => return Ok(()),
                 }
             },
-            Credit::Failed => subscribing.pause(),
-            Credit::Stopped => return Ok(()),
         }
+    }
+}
+
+struct SettledBatch {
+    invoices: Vec<features::mint::SettledInvoice>,
+    max_settle_index: u64,
+}
+
+impl SettledBatch {
+    fn new(first: features::mint::SettledInvoice) -> Self {
+        let max_settle_index = u64::try_from(*first.settle_index)
+            .unwrap_or_else(|_| unreachable!("positive_bigint fits in u64"));
+        let mut invoices = Vec::with_capacity(features::mint::SETTLED_BATCH_MAX);
+        invoices.push(first);
+        assert_eq!(invoices.len(), 1);
+        assert!(max_settle_index > 0);
+        Self { invoices, max_settle_index }
+    }
+
+    const fn len(&self) -> usize {
+        self.invoices.len()
+    }
+
+    const fn max_settle_index(&self) -> u64 {
+        self.max_settle_index
+    }
+
+    fn push(&mut self, invoice: features::mint::SettledInvoice) {
+        assert!(self.invoices.len() < features::mint::SETTLED_BATCH_MAX);
+        let settle_index = u64::try_from(*invoice.settle_index)
+            .unwrap_or_else(|_| unreachable!("positive_bigint fits in u64"));
+        assert!(settle_index > self.max_settle_index);
+        self.invoices.push(invoice);
+        self.max_settle_index = settle_index;
+    }
+
+    fn into_vec(self) -> Vec<features::mint::SettledInvoice> {
+        self.invoices
     }
 }
 
@@ -154,12 +183,7 @@ enum Credit {
 
 impl Subscribing {
     async fn subscribe(&mut self, stop: &stop::Stop) {
-        let Session::Paused { until } = self.session else {
-            return;
-        };
-        if !pause_ended(until, tokio::time::Instant::now()) {
-            return;
-        }
+        assert!(matches!(self.session, Session::Paused { .. }));
         let span = tracing::info_span!("mint settlement");
         async {
             let pool = self.database.pool();
@@ -192,6 +216,7 @@ impl Subscribing {
             };
             let error = match opened {
                 Ok(Ok(stream)) => {
+                    assert_eq!(stream.last_settle_index(), cursor);
                     self.session = Session::Listening(stream);
                     return;
                 },
@@ -209,18 +234,11 @@ impl Subscribing {
         .await;
     }
 
-    async fn credit(
-        &self,
-        batch: Vec<features::mint::SettledInvoice>,
-        stop: &stop::Stop,
-    ) -> Credit {
-        let max_settle_index = batch.last().map_or_else(
-            || unreachable!("credit batch is non-empty"),
-            |invoice| {
-                u64::try_from(*invoice.settle_index)
-                    .unwrap_or_else(|_| unreachable!("positive_bigint fits in u64"))
-            },
-        );
+    async fn credit(&self, batch: SettledBatch, stop: &stop::Stop) -> Credit {
+        let batch_len = batch.len();
+        let max_settle_index = batch.max_settle_index();
+        assert!(batch_len >= 1);
+        assert!(batch_len <= features::mint::SETTLED_BATCH_MAX);
         let span = tracing::info_span!("mint settlement");
         async {
             let pool = self.database.pool();
@@ -229,14 +247,20 @@ impl Subscribing {
                 () = stop.closed() => return Credit::Stopped,
                 outcome = database::within(
                     database::Budget::of(1),
-                    features::mint::paid(&pool, batch),
+                    features::mint::paid(&pool, batch.into_vec()),
                 ) => outcome,
             };
             match outcome {
                 Ok(outcome) => {
-                    if let Some(new_cursor) = outcome.cursor {
-                        assert!(new_cursor >= max_settle_index, "lightning cursor moved backwards");
-                    }
+                    let Some(new_cursor) = outcome.cursor else {
+                        unreachable!("non-empty settled batch always advances the cursor");
+                    };
+                    assert!(new_cursor >= max_settle_index, "lightning cursor moved backwards");
+                    assert!(
+                        outcome.credited <= batch_len,
+                        "credited {} quotes from a batch of {batch_len} invoices",
+                        outcome.credited
+                    );
                     match outcome.credited {
                         0 => {
                             tracing::debug!(
@@ -288,8 +312,9 @@ fn pause_ended(until: tokio::time::Instant, now: tokio::time::Instant) -> bool {
 
 fn drain(
     stream: &mut crate::lightning::SettledStream,
-    batch: &mut Vec<features::mint::SettledInvoice>,
+    batch: &mut SettledBatch,
 ) -> Option<crate::lightning::StreamEnded> {
+    assert!(batch.len() >= 1);
     while batch.len() < features::mint::SETTLED_BATCH_MAX {
         let next = stream.try_next()?;
         match next {
@@ -297,6 +322,7 @@ fn drain(
             Err(ended) => return Some(ended),
         }
     }
+    assert_eq!(batch.len(), features::mint::SETTLED_BATCH_MAX);
     None
 }
 

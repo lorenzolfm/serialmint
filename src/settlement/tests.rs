@@ -162,6 +162,24 @@ fn subscriber_defaults_and_bounds_match_contract() {
     assert!(crate::settlement::pause_ended(now, now));
     assert!(crate::settlement::pause_ended(now, now + std::time::Duration::from_millis(1)));
     assert!(!crate::settlement::pause_ended(now + std::time::Duration::from_millis(1), now));
+
+    let first = features::mint::SettledInvoice {
+        payment_hash: database::queries::mint_quotes::PaymentHash::new([0x11; 32]),
+        amount_paid_satoshis: 10,
+        settle_index: database::types::PositiveBigint::try_from(2).unwrap(),
+    };
+    let second = features::mint::SettledInvoice {
+        payment_hash: database::queries::mint_quotes::PaymentHash::new([0x22; 32]),
+        amount_paid_satoshis: 20,
+        settle_index: database::types::PositiveBigint::try_from(5).unwrap(),
+    };
+    let mut batch = crate::settlement::SettledBatch::new(first);
+    assert_eq!(batch.len(), 1);
+    assert_eq!(batch.max_settle_index(), 2);
+    batch.push(second);
+    assert_eq!(batch.len(), 2);
+    assert_eq!(batch.max_settle_index(), 5);
+    assert_eq!(batch.into_vec(), vec![first, second]);
 }
 
 #[tokio::test]
