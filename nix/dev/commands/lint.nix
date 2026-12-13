@@ -207,9 +207,12 @@ in
         *) return "$status" ;;
       esac
       unexcused="$(jq --raw-output --argjson retired "$retired" '
-        select(.type != "PACKAGE_SERVICE_NO_DELETE" or ((.message
+        def deleted: [.message
           | capture("service \"(?<service>.+)\" was deleted from package \"(?<package>.+)\"")
-          | "\(.package).\(.service)") | IN($retired[]) | not))
+          | "\(.package).\(.service)"];
+        def excused: .type == "PACKAGE_SERVICE_NO_DELETE"
+          and (deleted | length == 1 and (.[0] | IN($retired[])));
+        select(excused | not)
         | "\(.path):\(.start_line):\(.start_column):\(.message)"' <<< "$found")"
       if [ -z "$unexcused" ]; then
         return 0
