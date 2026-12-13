@@ -150,7 +150,7 @@ mod tests {
         let pool = database.pool();
         let features::mint::QuoteOutcome::Quoted { quote_id, quote } = database::within(
             database::Budget::of(1),
-            features::mint::quote(&pool, database::queries::keysets::MintUnit::Sat, 21, None),
+            features::mint::quote(&pool, database::queries::keysets::MintUnit::Sat, 21, None, None),
         )
         .await
         .unwrap() else {

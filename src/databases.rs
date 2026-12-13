@@ -1,6 +1,6 @@
 const PUBLIC: database_runtime::PoolOptions = database_runtime::PoolOptions::new(
     "public",
-    std::num::NonZeroU16::new(10).unwrap(),
+    std::num::NonZeroU16::new(9).unwrap(),
     database::WaitTimeout::new(std::time::Duration::from_secs(5)).unwrap(),
 );
 
@@ -18,7 +18,7 @@ const OUTBOX: database_runtime::PoolOptions = database_runtime::PoolOptions::new
 
 const CRONS: database_runtime::PoolOptions = database_runtime::PoolOptions::new(
     "crons",
-    std::num::NonZeroU16::new(9).unwrap(),
+    std::num::NonZeroU16::new(10).unwrap(),
     database::WaitTimeout::new(std::time::Duration::from_secs(5)).unwrap(),
 );
 

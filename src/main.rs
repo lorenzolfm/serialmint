@@ -99,6 +99,7 @@ async fn serve(
     let mut watches = cashu_mint::watch::Builder::new();
     let mint_quote_watch = watches.hub::<features::mint::MintQuoteWatch>();
     let melt_quote_watch = watches.hub::<features::melt::MeltQuoteWatch>();
+    let proof_state_watch = watches.hub::<features::swap::ProofStateWatch>();
     let watches = watches.build();
     let admin = handlers::grpc::admin::AdminState {
         database: databases.admin.pool(),
@@ -120,6 +121,7 @@ async fn serve(
         mint_version: env!("CARGO_PKG_VERSION"),
         mint_quote_watch,
         melt_quote_watch,
+        proof_state_watch,
     };
     let ran = 'ran: {
         let failed = |error: &dyn std::fmt::Display| {

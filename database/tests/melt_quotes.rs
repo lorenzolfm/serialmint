@@ -130,9 +130,16 @@ async fn melt_quotes_lifecycle_pagination_change_outputs_and_expiry_batches() {
     let pay_message_a = database::queries::outbox::MessageId::new(
         database::types::PositiveBigint::try_from(11).unwrap(),
     );
+    let request_digest = database::queries::RequestDigest::new([0xcd; 32]);
     let pending_b = pool
         .write(async move |connection| {
-            database::queries::melt_quotes::mark_pending(connection, &quote_b, pay_message_b).await
+            database::queries::melt_quotes::mark_pending(
+                connection,
+                &quote_b,
+                pay_message_b,
+                Some(request_digest),
+            )
+            .await
         })
         .await
         .unwrap()
@@ -144,6 +151,7 @@ async fn melt_quotes_lifecycle_pagination_change_outputs_and_expiry_batches() {
     ));
     assert_eq!(pending_b.pay_message_id(), Some(pay_message_b));
     assert_eq!(pending_b.state_version(), 1);
+    assert_eq!(pending_b.request_digest(), Some(request_digest));
 
     let later_pool = database::testing::pool_with_clock(
         test_database.url(),
@@ -154,7 +162,8 @@ async fn melt_quotes_lifecycle_pagination_change_outputs_and_expiry_batches() {
     .unwrap();
     let pending_a = later_pool
         .write(async move |connection| {
-            database::queries::melt_quotes::mark_pending(connection, &quote_a, pay_message_a).await
+            database::queries::melt_quotes::mark_pending(connection, &quote_a, pay_message_a, None)
+                .await
         })
         .await
         .unwrap()
@@ -256,6 +265,7 @@ async fn melt_quotes_lifecycle_pagination_change_outputs_and_expiry_batches() {
         .unwrap();
     assert_eq!(cleared_b.state(), database::queries::melt_quotes::MeltQuoteState::Unpaid);
     assert_eq!(cleared_b.state_version(), 2);
+    assert_eq!(cleared_b.request_digest(), None);
 
     let stale_clear = later_pool
         .write(async move |connection| {

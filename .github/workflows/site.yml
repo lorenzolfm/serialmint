@@ -129,6 +129,7 @@ jobs:
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
       - name: Build and push site image
+        id: build
         if: steps.fresh.outputs.stale != 'true'
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8
         with:
@@ -148,64 +149,50 @@ jobs:
           token: ${{ secrets.HOMELAB_REPO_TOKEN }}
           path: homelab
 
-      - name: Update image tag in homelab
+      - name: Pin site image in homelab by tag and digest
         if: steps.fresh.outputs.stale != 'true'
         env:
-          IMAGE: docker.io/lorenzolfm/serialmint-site
           TAG: ${{ github.sha }}
+          DIGEST: ${{ steps.build.outputs.digest }}
         run: |
           set -o nounset
           if [[ ! "$TAG" =~ ^[0-9a-f]{40}$ ]]; then
             echo "::error::unexpected commit SHA: ${TAG}"
             exit 1
           fi
+          if [[ ! "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::unexpected image digest: ${DIGEST}"
+            exit 1
+          fi
           cd homelab
           manifest=apps/serialmint-site/app.yaml
-          tmp="$(mktemp "${manifest}.XXXXXX")"
-          trap 'rm --force -- "$tmp"' EXIT
-          awk -v image="$IMAGE" -v tag="$TAG" '
-            {
-              prefix = image ":"
-              pos = index($0, prefix)
-              if (pos > 0) {
-                before = substr($0, 1, pos - 1)
-                if (before ~ /^[ \t]*(-[ \t]+)?image:[ \t]*["\047]?$/) {
-                  quote = substr(before, length(before), 1)
-                  if (quote != "\"" && quote != "\047") {
-                    quote = ""
-                  }
-                  rest = substr($0, pos + length(prefix))
-                  if (match(rest, /^[A-Za-z0-9._-]+/)) {
-                    after = substr(rest, RLENGTH + 1)
-                    if (quote == "") {
-                      valid = (after ~ /^([ \t]|$)/)
-                    } else {
-                      valid = (substr(after, 1, 1) == quote && substr(after, 2) ~ /^([ \t]|$)/)
-                    }
-                    if (valid) {
-                      matches++
-                      print before prefix tag after
-                      next
-                    }
-                  }
-                }
-              }
-              print
-            }
-            END {
-              if (matches != 1) {
-                msg = sprintf("::error::expected 1 %s image line, found %d\n", image, matches + 0)
-                printf "%s", msg > "/dev/stderr"
-                exit 1
-              }
-            }
-          ' "$manifest" > "$tmp"
-          mv --force -- "$tmp" "$manifest"
+          if [ ! -f "$manifest" ]; then
+            echo "::error::missing homelab manifest ${manifest}"
+            exit 1
+          fi
+          image=docker.io/lorenzolfm/serialmint-site
+          image_regex="${image//./\\.}"
+          any_pin="^([[:space:]]*)image:[[:space:]]+${image_regex}:[^[:space:]]+[[:space:]]*$"
+          found=$(grep --count --extended-regexp -- "$any_pin" "$manifest" || true)
+          if [ "$found" != 1 ]; then
+            echo "::error::expected 1 ${image} image line in ${manifest}, found ${found}"
+            exit 1
+          fi
+          pin="${TAG}@${DIGEST}"
+          sed --in-place --regexp-extended \
+            "s|${any_pin}|\\1image: ${image}:${pin}|" "$manifest"
+          this_pin="^[[:space:]]*image: ${image_regex}:${pin}$"
+          written=$(grep --count --extended-regexp -- "$this_pin" "$manifest" || true)
+          if [ "$written" != 1 ]; then
+            echo "::error::expected 1 image line pinned to ${pin}, found ${written}"
+            exit 1
+          fi
 
       - name: Commit and push to homelab
         if: steps.fresh.outputs.stale != 'true'
         env:
           TAG: ${{ github.sha }}
+          DIGEST: ${{ steps.build.outputs.digest }}
         run: |
           set -o nounset
           cd homelab
@@ -216,5 +203,5 @@ jobs:
           bot='41898282+github-actions[bot]@users.noreply.github.com'
           git add -- apps/serialmint-site/app.yaml
           git -c user.name='github-actions[bot]' -c user.email="$bot" \
-            commit --message "Update serialmint-site image to ${TAG}"
+            commit --message "Update serialmint-site image to ${TAG}@${DIGEST}"
           git push

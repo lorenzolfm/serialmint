@@ -1003,10 +1003,12 @@ async fn expire_quotes_deletes_the_unpaid_quotes_past_their_life_and_no_other() 
     for minutes in [0, 15, 30] {
         let pool = at(minutes).pool();
         let unit = database::queries::keysets::MintUnit::Sat;
-        let outcome =
-            database::within(database::Budget::of(1), features::mint::quote(&pool, unit, 21, None))
-                .await
-                .unwrap();
+        let outcome = database::within(
+            database::Budget::of(1),
+            features::mint::quote(&pool, unit, 21, None, None),
+        )
+        .await
+        .unwrap();
         let features::mint::QuoteOutcome::Quoted { quote_id, .. } = outcome else {
             panic!("{outcome:?}")
         };

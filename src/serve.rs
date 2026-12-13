@@ -289,6 +289,8 @@ mod admin_tests;
 #[cfg(test)]
 mod grpc_limit_tests;
 #[cfg(test)]
+mod rest_followups_tests;
+#[cfg(test)]
 mod rest_keysets_tests;
 #[cfg(test)]
 mod rest_melt_tests;

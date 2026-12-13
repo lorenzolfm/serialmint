@@ -332,6 +332,7 @@ pub async fn paid_quote(database_url: &str, amount_satoshis: u64) -> String {
             database::queries::keysets::MintUnit::Sat,
             amount_satoshis,
             None,
+            None,
         ),
     )
     .await

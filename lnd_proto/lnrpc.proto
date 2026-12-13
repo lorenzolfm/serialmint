@@ -6,6 +6,7 @@ service Lightning {
   rpc AddInvoice(Invoice) returns (AddInvoiceResponse);
   rpc ListInvoices(ListInvoiceRequest) returns (ListInvoiceResponse);
   rpc SubscribeInvoices(InvoiceSubscription) returns (stream Invoice);
+  rpc ChannelBalance(ChannelBalanceRequest) returns (ChannelBalanceResponse);
 }
 
 message Invoice {
@@ -79,4 +80,15 @@ message Payment {
   int64 fee_msat = 12;
   int64 creation_time_ns = 15;
   PaymentFailureReason failure_reason = 16;
+}
+
+message Amount {
+  uint64 sat = 1;
+  uint64 msat = 2;
+}
+
+message ChannelBalanceRequest {}
+
+message ChannelBalanceResponse {
+  Amount local_balance = 3;
 }

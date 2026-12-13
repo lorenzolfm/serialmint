@@ -142,6 +142,7 @@ pub struct MeltQuote {
     expires_at: time::OffsetDateTime,
     state: MeltQuoteState,
     state_version: u32,
+    request_digest: Option<crate::queries::RequestDigest>,
 }
 
 impl MeltQuote {
@@ -240,6 +241,11 @@ impl MeltQuote {
     pub const fn state(&self) -> MeltQuoteState {
         self.state
     }
+
+    #[must_use]
+    pub const fn request_digest(&self) -> Option<crate::queries::RequestDigest> {
+        self.request_digest
+    }
 }
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
@@ -260,6 +266,7 @@ struct Row {
     fee_paid: Option<crate::types::NonNegativeBigint>,
     preimage: Option<PaymentPreimage>,
     state_version: crate::types::NonNegativeInteger,
+    request_digest: Option<crate::queries::RequestDigest>,
 }
 
 impl Row {
@@ -280,6 +287,7 @@ impl Row {
             fee_paid,
             preimage,
             state_version,
+            request_digest,
         } = self;
         let amount =
             u64::try_from(*amount).unwrap_or_else(|_| unreachable!("positive_bigint fits in u64"));
@@ -318,6 +326,7 @@ impl Row {
             expires_at,
             state,
             state_version,
+            request_digest,
         }
     }
 }
@@ -435,6 +444,7 @@ pub async fn mark_pending(
     connection: &mut crate::WriteConnection<'_>,
     quote: &MeltQuote,
     pay_message_id: crate::queries::outbox::MessageId,
+    request_digest: Option<crate::queries::RequestDigest>,
 ) -> Result<Option<MeltQuote>, crate::Error> {
     assert!(
         matches!(quote.state(), MeltQuoteState::Unpaid),
@@ -455,6 +465,7 @@ pub async fn mark_pending(
             crate::schema::melt_quotes::pay_message_id
                 .eq(Some(pay_message_id.as_positive_bigint())),
             crate::schema::melt_quotes::state_version.eq(next_version),
+            crate::schema::melt_quotes::request_digest.eq(request_digest),
         ))
         .returning(Row::as_select())
         .get_at_most_one(connection)
@@ -514,6 +525,7 @@ pub async fn clear_pending(
             crate::schema::melt_quotes::pending_at.eq(None::<time::OffsetDateTime>),
             crate::schema::melt_quotes::pay_message_id.eq(None::<crate::types::PositiveBigint>),
             crate::schema::melt_quotes::state_version.eq(next_version),
+            crate::schema::melt_quotes::request_digest.eq(None::<crate::queries::RequestDigest>),
         ))
         .returning(Row::as_select())
         .get_at_most_one(connection)

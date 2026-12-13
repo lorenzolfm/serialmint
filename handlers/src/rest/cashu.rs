@@ -23,6 +23,8 @@ pub(crate) enum CashuProtocolError {
     QuotePending,
     InvoiceAlreadyPaid,
     QuoteExpired,
+    InvalidMintSignature,
+    InvalidMintPubkey,
     UnknownQuote,
 }
 
@@ -52,6 +54,8 @@ impl CashuProtocolError {
             Self::QuotePending => 20005,
             Self::InvoiceAlreadyPaid => 20006,
             Self::QuoteExpired => 20007,
+            Self::InvalidMintSignature => 20008,
+            Self::InvalidMintPubkey => 20009,
             Self::UnknownQuote => 50000,
         }
     }
@@ -81,6 +85,8 @@ impl CashuProtocolError {
             Self::QuotePending => "quote is pending",
             Self::InvoiceAlreadyPaid => "invoice already paid",
             Self::QuoteExpired => "quote is expired",
+            Self::InvalidMintSignature => "signature for mint request invalid",
+            Self::InvalidMintPubkey => "invalid public key for mint quote",
             Self::UnknownQuote => "unknown quote",
         }
     }
@@ -242,4 +248,21 @@ pub(crate) fn parse_blinded_message(
         return Err(CashuRefusal::protocol(CashuProtocolError::ProofVerificationFailed));
     };
     Ok(features::swap::BlindedMessageInput { amount, keyset_id, blinded_message })
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn nut20_protocol_errors_report_expected_codes_and_details() {
+        assert_eq!(super::CashuProtocolError::InvalidMintSignature.code(), 20008);
+        assert_eq!(
+            super::CashuProtocolError::InvalidMintSignature.detail(),
+            "signature for mint request invalid"
+        );
+        assert_eq!(super::CashuProtocolError::InvalidMintPubkey.code(), 20009);
+        assert_eq!(
+            super::CashuProtocolError::InvalidMintPubkey.detail(),
+            "invalid public key for mint quote"
+        );
+    }
 }

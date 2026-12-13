@@ -38,7 +38,7 @@ async fn create_unpaid_quote(
     let pool = database.pool();
     let features::mint::QuoteOutcome::Quoted { quote_id, quote } = database::within(
         database::Budget::of(1),
-        features::mint::quote(&pool, database::queries::keysets::MintUnit::Sat, amount, None),
+        features::mint::quote(&pool, database::queries::keysets::MintUnit::Sat, amount, None, None),
     )
     .await
     .unwrap() else {
