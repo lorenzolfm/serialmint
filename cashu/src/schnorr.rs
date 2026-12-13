@@ -243,3 +243,35 @@ impl Drop for SchnorrVerificationProbe {
         assert_eq!(previous, before);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    #[cfg(feature = "testing")]
+    #[test]
+    fn probe_enforces_watcher_cap_without_poisoning_registry() {
+        let message = b"probe-watcher-cap-message";
+        let probes: Vec<super::SchnorrVerificationProbe> = (0..super::PROBE_WATCHERS_MAX)
+            .map(|_| super::SchnorrVerificationProbe::for_message(message))
+            .collect();
+        assert_eq!(
+            super::SchnorrVerificationProbe::watcher_count_for_message(message),
+            super::PROBE_WATCHERS_MAX
+        );
+
+        let overflow =
+            std::panic::catch_unwind(|| super::SchnorrVerificationProbe::for_message(message));
+        assert!(overflow.is_err());
+        assert_eq!(
+            super::SchnorrVerificationProbe::watcher_count_for_message(message),
+            super::PROBE_WATCHERS_MAX
+        );
+
+        drop(probes);
+        assert_eq!(super::SchnorrVerificationProbe::watcher_count_for_message(message), 0);
+
+        let after_drop = super::SchnorrVerificationProbe::for_message(message);
+        assert_eq!(super::SchnorrVerificationProbe::watcher_count_for_message(message), 1);
+        drop(after_drop);
+        assert_eq!(super::SchnorrVerificationProbe::watcher_count_for_message(message), 0);
+    }
+}
