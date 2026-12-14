@@ -563,6 +563,8 @@ mod tests {
         };
         assert_eq!(page_one.logs.len(), 2);
         assert!(page_one.next_after.is_some());
+        assert_eq!(page_one.logs[0].method.as_str(), "/serialmint.admin.v1.AdminService/WhoAmI");
+        assert_eq!(page_one.logs[0].trace_id.map(|trace| *trace.as_bytes()), Some([1; 16]));
         assert_eq!(page_one.logs[0].body, [b'x', 0]);
         assert_eq!(page_one.logs[0].code, Some(database::queries::admin_logs::Code::Ok));
         assert!(page_one.logs[0].admin_public_id.is_some());

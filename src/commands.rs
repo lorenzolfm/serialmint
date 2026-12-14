@@ -473,12 +473,54 @@ mod tests {
         let email = features::admins::Email::try_from("solo@example.com".to_owned()).unwrap();
 
         let mut out = Writes(Vec::new());
+        let latest = "DELETE FROM __diesel_schema_migrations
+                      WHERE version = (SELECT max(version) FROM __diesel_schema_migrations)
+                      RETURNING version";
+        let version: String = client.query_one(latest, &[]).await.unwrap().get(0);
+        let pending_err = crate::commands::create_solo(
+            &database, &sessions, &hasher, &cipher, &indexes, &email, &host, &mut out,
+        )
+        .await
+        .unwrap_err();
+        assert!(pending_err.contains("the database has migrations to run"), "{pending_err}");
+        assert!(pending_err.contains(&version), "{pending_err}");
+        assert_eq!(admins(&client).await, 0);
+        client
+            .execute("INSERT INTO __diesel_schema_migrations (version) VALUES ($1)", &[&version])
+            .await
+            .unwrap();
+
+        let closed_err = crate::commands::create_solo(
+            &database,
+            &sessions,
+            &hasher,
+            &cipher,
+            &indexes,
+            &email,
+            &host,
+            &mut Closed,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            closed_err.contains("no admin was made, as its password wasn't shown"),
+            "{closed_err}"
+        );
+        assert_eq!(admins(&client).await, 0);
+
         crate::commands::create_solo(
             &database, &sessions, &hasher, &cipher, &indexes, &email, &host, &mut out,
         )
         .await
         .unwrap();
         let text = String::from_utf8(out.0.concat()).unwrap();
+        let labels: Vec<_> =
+            text.lines().filter_map(|line| line.split_once(": ")).map(|(label, _)| label).collect();
+        assert_eq!(
+            labels,
+            ["password", "public id", "created at", "created on", "granted"],
+            "{text}"
+        );
         assert!(text.contains("/serialmint.admin.v1.AdminService/ListKeysets"), "{text}");
         assert!(text.contains("/serialmint.admin.v1.AdminService/ListAdminLogs"), "{text}");
         assert!(text.contains("/serialmint.admin.v1.AdminService/RotateKeyset"), "{text}");

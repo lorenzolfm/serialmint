@@ -474,6 +474,17 @@ fn layer(
 pub(crate) fn read_admin_grpc_socket() -> Result<std::net::SocketAddr, String> {
     #[expect(clippy::disallowed_methods, reason = "this is the one reader of the environment")]
     let process = std::env::var("ADMIN_GRPC_SOCKET");
+    read_admin_grpc_socket_with(process, || {
+        let base = read_entries(SettingsFile::Base)?;
+        let over = read_entries(SettingsFile::Override)?;
+        layer(base, over)
+    })
+}
+
+fn read_admin_grpc_socket_with(
+    process: Result<String, std::env::VarError>,
+    load_files: impl FnOnce() -> Result<std::collections::BTreeMap<String, Entry>, String>,
+) -> Result<std::net::SocketAddr, String> {
     match process {
         Ok(value) => {
             if value.is_empty() {
@@ -486,9 +497,7 @@ pub(crate) fn read_admin_grpc_socket() -> Result<std::net::SocketAddr, String> {
             return Err("ADMIN_GRPC_SOCKET: not UTF-8".to_owned());
         },
     }
-    let base = read_entries(SettingsFile::Base)?;
-    let over = read_entries(SettingsFile::Override)?;
-    let files = layer(base, over)?;
+    let files = load_files()?;
     let Some(entry) = files.get("ADMIN_GRPC_SOCKET") else {
         return Err("ADMIN_GRPC_SOCKET: not set".to_owned());
     };
@@ -502,23 +511,26 @@ pub(crate) fn read_admin_grpc_socket() -> Result<std::net::SocketAddr, String> {
 }
 
 pub(crate) fn default_admin_session_path() -> Result<std::path::PathBuf, String> {
-    #[expect(clippy::disallowed_methods, reason = "this is the one reader of the environment")]
-    let explicit = std::env::var_os("SERIALMINT_ADMIN_SESSION");
-    if let Some(path) = explicit
+    default_admin_session_path_with(|key| {
+        #[expect(clippy::disallowed_methods, reason = "this is the one reader of the environment")]
+        std::env::var_os(key)
+    })
+}
+
+fn default_admin_session_path_with(
+    read: impl Fn(&str) -> Option<std::ffi::OsString>,
+) -> Result<std::path::PathBuf, String> {
+    if let Some(path) = read("SERIALMINT_ADMIN_SESSION")
         && !path.is_empty()
     {
         return Ok(std::path::PathBuf::from(path));
     }
-    #[expect(clippy::disallowed_methods, reason = "this is the one reader of the environment")]
-    let runtime = std::env::var_os("XDG_RUNTIME_DIR");
-    if let Some(dir) = runtime
+    if let Some(dir) = read("XDG_RUNTIME_DIR")
         && !dir.is_empty()
     {
         return Ok(std::path::PathBuf::from(dir).join("serialmint-admin.token"));
     }
-    #[expect(clippy::disallowed_methods, reason = "this is the one reader of the environment")]
-    let home = std::env::var_os("HOME");
-    if let Some(dir) = home
+    if let Some(dir) = read("HOME")
         && !dir.is_empty()
     {
         return Ok(std::path::PathBuf::from(dir).join(".config/serialmint/admin.token"));
@@ -1077,5 +1089,92 @@ D=postgres://host/db?options=-c%20x=y
             sources.secret::<serialmint::lightning::LndEndpoint>("LND_ENDPOINT").unwrap_err();
         assert_eq!(error, "LND_ENDPOINT: must not contain embedded credentials");
         assert!(!error.contains("supersecret"), "{error}");
+    }
+
+    #[test]
+    fn read_admin_grpc_socket_prefers_process_env_and_falls_back_to_files() {
+        let addr: std::net::SocketAddr = "127.0.0.1:50052".parse().unwrap();
+        let from_env = crate::environment::read_admin_grpc_socket_with(
+            Ok("127.0.0.1:50052".to_owned()),
+            || panic!("files should not be read when env is set"),
+        );
+        assert_eq!(from_env, Ok(addr));
+        assert_eq!(
+            crate::environment::read_admin_grpc_socket_with(Ok(String::new()), || Ok(
+                std::collections::BTreeMap::new()
+            )),
+            Err("ADMIN_GRPC_SOCKET: empty".to_owned()),
+        );
+        assert!(
+            crate::environment::read_admin_grpc_socket_with(Ok("not-a-socket".to_owned()), || {
+                Ok(std::collections::BTreeMap::new())
+            })
+            .is_err()
+        );
+        assert_eq!(
+            crate::environment::read_admin_grpc_socket_with(
+                Err(std::env::VarError::NotUnicode(std::ffi::OsString::from("bad"))),
+                || Ok(std::collections::BTreeMap::new()),
+            ),
+            Err("ADMIN_GRPC_SOCKET: not UTF-8".to_owned()),
+        );
+        assert_eq!(
+            crate::environment::read_admin_grpc_socket_with(
+                Err(std::env::VarError::NotPresent),
+                || Ok(files("ADMIN_GRPC_SOCKET=127.0.0.1:50052")),
+            ),
+            Ok(addr),
+        );
+        assert_eq!(
+            crate::environment::read_admin_grpc_socket_with(
+                Err(std::env::VarError::NotPresent),
+                || Ok(files("ADMIN_GRPC_SOCKET=")),
+            ),
+            Err("ADMIN_GRPC_SOCKET: empty".to_owned()),
+        );
+        assert_eq!(
+            crate::environment::read_admin_grpc_socket_with(
+                Err(std::env::VarError::NotPresent),
+                || Ok(std::collections::BTreeMap::new()),
+            ),
+            Err("ADMIN_GRPC_SOCKET: not set".to_owned()),
+        );
+    }
+
+    #[test]
+    fn default_admin_session_path_checks_explicit_then_xdg_then_home() {
+        let read = |pairs: &'static [(&'static str, &'static str)]| {
+            move |key: &str| {
+                pairs.iter().find_map(|(k, v)| (*k == key).then(|| std::ffi::OsString::from(*v)))
+            }
+        };
+        assert_eq!(
+            crate::environment::default_admin_session_path_with(read(&[
+                ("SERIALMINT_ADMIN_SESSION", "/custom/tok"),
+                ("XDG_RUNTIME_DIR", "/run/user/1000"),
+                ("HOME", "/home/op"),
+            ])),
+            Ok(std::path::PathBuf::from("/custom/tok")),
+        );
+        assert_eq!(
+            crate::environment::default_admin_session_path_with(read(&[
+                ("SERIALMINT_ADMIN_SESSION", ""),
+                ("XDG_RUNTIME_DIR", "/run/user/1000"),
+                ("HOME", "/home/op"),
+            ])),
+            Ok(std::path::PathBuf::from("/run/user/1000/serialmint-admin.token")),
+        );
+        assert_eq!(
+            crate::environment::default_admin_session_path_with(read(&[
+                ("XDG_RUNTIME_DIR", ""),
+                ("HOME", "/home/op"),
+            ])),
+            Ok(std::path::PathBuf::from("/home/op/.config/serialmint/admin.token")),
+        );
+        assert!(
+            crate::environment::default_admin_session_path_with(read(&[("HOME", "")])).is_err()
+        );
+        let resolved = crate::environment::default_admin_session_path().unwrap();
+        assert!(!resolved.as_os_str().is_empty());
     }
 }

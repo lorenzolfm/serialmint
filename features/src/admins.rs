@@ -610,6 +610,15 @@ mod tests {
                 crate::admins::PrepareSoloOutcome::Prepared(prepared) => prepared,
                 other => panic!("expected Prepared, got {:?}", std::mem::discriminant(&other)),
             };
+        let second = crate::admins::Email::try_from("second@example.com".to_owned()).unwrap();
+        let racing =
+            match crate::admins::prepare_solo(&database, &hasher, &cipher, &indexes, &second)
+                .await
+                .unwrap()
+            {
+                crate::admins::PrepareSoloOutcome::Prepared(prepared) => prepared,
+                other => panic!("expected Prepared, got {:?}", std::mem::discriminant(&other)),
+            };
         let created = match crate::admins::create_solo(&database, prepared, &host()).await.unwrap()
         {
             crate::admins::CreateSoloOutcome::Created(created) => created,
@@ -628,10 +637,41 @@ mod tests {
             database::queries::admin_user_permissions::PermissionMethod::ALL.len()
         );
 
-        let second = crate::admins::Email::try_from("second@example.com".to_owned()).unwrap();
+        let raced = crate::admins::create_solo(&database, racing, &host()).await.unwrap();
+        assert!(matches!(raced, crate::admins::CreateSoloOutcome::GranterAlreadyExists));
+
         let refused = crate::admins::prepare_solo(&database, &hasher, &cipher, &indexes, &second)
             .await
             .unwrap();
         assert!(matches!(refused, crate::admins::PrepareSoloOutcome::GranterAlreadyExists));
+
+        client.execute("UPDATE admin_users SET deactivated_at = now()", &[]).await.unwrap();
+        let taken = crate::admins::prepare_solo(&database, &hasher, &cipher, &indexes, &email)
+            .await
+            .unwrap();
+        assert!(matches!(taken, crate::admins::PrepareSoloOutcome::EmailTaken));
+
+        let dup_email = crate::admins::Email::try_from("dup@example.com".to_owned()).unwrap();
+        let first_dup =
+            match crate::admins::prepare_solo(&database, &hasher, &cipher, &indexes, &dup_email)
+                .await
+                .unwrap()
+            {
+                crate::admins::PrepareSoloOutcome::Prepared(prepared) => prepared,
+                other => panic!("expected Prepared, got {:?}", std::mem::discriminant(&other)),
+            };
+        let second_dup =
+            match crate::admins::prepare_solo(&database, &hasher, &cipher, &indexes, &dup_email)
+                .await
+                .unwrap()
+            {
+                crate::admins::PrepareSoloOutcome::Prepared(prepared) => prepared,
+                other => panic!("expected Prepared, got {:?}", std::mem::discriminant(&other)),
+            };
+        let made_dup = crate::admins::create_solo(&database, first_dup, &host()).await.unwrap();
+        assert!(matches!(made_dup, crate::admins::CreateSoloOutcome::Created(_)));
+        client.execute("UPDATE admin_users SET deactivated_at = now()", &[]).await.unwrap();
+        let dup_taken = crate::admins::create_solo(&database, second_dup, &host()).await.unwrap();
+        assert!(matches!(dup_taken, crate::admins::CreateSoloOutcome::EmailTaken));
     }
 }

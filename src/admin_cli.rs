@@ -1220,6 +1220,157 @@ mod tests {
             }
         );
 
+        assert!(crate::admin_cli::parse(&words(&["--endpoint"])).unwrap().is_err());
+        assert!(crate::admin_cli::parse(&words(&["--endpoint", "bad"])).unwrap().is_err());
+        assert!(crate::admin_cli::parse(&words(&["--session-file"])).unwrap().is_err());
+        assert!(crate::admin_cli::parse(&words(&["unknown"])).is_none());
+        assert!(crate::admin_cli::parse(&words(&[])).is_none());
+
+        assert_eq!(
+            crate::admin_cli::parse(&words(&["sign-in", "a@b.c"])).unwrap().unwrap().action,
+            crate::admin_cli::Action::SignIn { email: "a@b.c".to_owned() }
+        );
+        assert!(crate::admin_cli::parse(&words(&["sign-in", "-x"])).unwrap().is_err());
+        assert!(crate::admin_cli::parse(&words(&["sign-in"])).unwrap().is_err());
+
+        for (cmd, expected) in [
+            ("sign-out", crate::admin_cli::Action::SignOut),
+            ("change-password", crate::admin_cli::Action::ChangePassword),
+            ("whoami", crate::admin_cli::Action::WhoAmI),
+        ] {
+            assert_eq!(crate::admin_cli::parse(&words(&[cmd])).unwrap().unwrap().action, expected);
+            assert!(crate::admin_cli::parse(&words(&[cmd, "extra"])).unwrap().is_err());
+        }
+
+        assert_eq!(
+            crate::admin_cli::parse(&words(&["totp", "enrol"])).unwrap().unwrap().action,
+            crate::admin_cli::Action::TotpEnrol
+        );
+        assert_eq!(
+            crate::admin_cli::parse(&words(&["totp", "confirm"])).unwrap().unwrap().action,
+            crate::admin_cli::Action::TotpConfirm
+        );
+        assert_eq!(
+            crate::admin_cli::parse(&words(&["totp", "remove"])).unwrap().unwrap().action,
+            crate::admin_cli::Action::TotpRemove
+        );
+        assert!(crate::admin_cli::parse(&words(&["totp", "bad"])).unwrap().is_err());
+
+        let uid = "01955555-5555-7555-8555-555555555555";
+        let method = "/serialmint.admin.v1.AdminService/ListKeysets";
+        assert_eq!(
+            crate::admin_cli::parse(&words(&["permissions", "list", uid])).unwrap().unwrap().action,
+            crate::admin_cli::Action::PermissionsList { public_id: uid.to_owned(), after: None }
+        );
+        assert_eq!(
+            crate::admin_cli::parse(&words(&["permissions", "list", uid, "--after", "9"]))
+                .unwrap()
+                .unwrap()
+                .action,
+            crate::admin_cli::Action::PermissionsList { public_id: uid.to_owned(), after: Some(9) }
+        );
+        assert!(crate::admin_cli::parse(&words(&["permissions"])).unwrap().is_err());
+        assert!(crate::admin_cli::parse(&words(&["permissions", "list"])).unwrap().is_err());
+        assert!(
+            crate::admin_cli::parse(&words(&["permissions", "list", uid, "--bad", "1"]))
+                .unwrap()
+                .is_err()
+        );
+        assert_eq!(
+            crate::admin_cli::parse(&words(&["permissions", "grant", uid, method]))
+                .unwrap()
+                .unwrap()
+                .action,
+            crate::admin_cli::Action::PermissionsGrant {
+                public_id: uid.to_owned(),
+                method: method.to_owned(),
+                expires_at: None,
+            }
+        );
+        assert_eq!(
+            crate::admin_cli::parse(&words(&["permissions", "grant", uid, method, "--never"]))
+                .unwrap()
+                .unwrap()
+                .action,
+            crate::admin_cli::Action::PermissionsGrant {
+                public_id: uid.to_owned(),
+                method: method.to_owned(),
+                expires_at: None,
+            }
+        );
+        let grant = crate::admin_cli::parse(&words(&[
+            "permissions",
+            "grant",
+            uid,
+            method,
+            "--expires-at",
+            "2027-01-01T00:00:00Z",
+        ]))
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            grant.action,
+            crate::admin_cli::Action::PermissionsGrant {
+                public_id: uid.to_owned(),
+                method: method.to_owned(),
+                expires_at: Some(prost_types::Timestamp { seconds: 1_798_761_600, nanos: 0 }),
+            }
+        );
+        let grant_unix = crate::admin_cli::parse(&words(&[
+            "permissions",
+            "grant",
+            uid,
+            method,
+            "--expires-at",
+            "1800000000",
+        ]))
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            grant_unix.action,
+            crate::admin_cli::Action::PermissionsGrant {
+                public_id: uid.to_owned(),
+                method: method.to_owned(),
+                expires_at: Some(prost_types::Timestamp { seconds: 1_800_000_000, nanos: 0 }),
+            }
+        );
+        assert!(crate::admin_cli::parse(&words(&["permissions", "grant", uid])).unwrap().is_err());
+        assert!(
+            crate::admin_cli::parse(&words(&["permissions", "grant", uid, method, "--bad"]))
+                .unwrap()
+                .is_err()
+        );
+        assert_eq!(
+            crate::admin_cli::parse(&words(&["permissions", "revoke", uid, method]))
+                .unwrap()
+                .unwrap()
+                .action,
+            crate::admin_cli::Action::PermissionsRevoke {
+                public_id: uid.to_owned(),
+                method: method.to_owned(),
+            }
+        );
+        assert!(crate::admin_cli::parse(&words(&["permissions", "revoke", uid])).unwrap().is_err());
+        assert!(crate::admin_cli::parse(&words(&["permissions", "bad"])).unwrap().is_err());
+
+        assert_eq!(
+            crate::admin_cli::parse(&words(&["crons", "list"])).unwrap().unwrap().action,
+            crate::admin_cli::Action::CronsList
+        );
+        assert_eq!(
+            crate::admin_cli::parse(&words(&["crons", "enable", "k"])).unwrap().unwrap().action,
+            crate::admin_cli::Action::CronsEnable { key: "k".to_owned() }
+        );
+        assert_eq!(
+            crate::admin_cli::parse(&words(&["crons", "disable", "k"])).unwrap().unwrap().action,
+            crate::admin_cli::Action::CronsDisable { key: "k".to_owned() }
+        );
+        assert!(crate::admin_cli::parse(&words(&["crons", "bad"])).unwrap().is_err());
+
+        assert_eq!(
+            crate::admin_cli::parse(&words(&["keysets", "list"])).unwrap().unwrap().action,
+            crate::admin_cli::Action::KeysetsList
+        );
         let rotate = crate::admin_cli::parse(&words(&[
             "keysets",
             "rotate",
@@ -1234,20 +1385,205 @@ mod tests {
             rotate.action,
             crate::admin_cli::Action::KeysetsRotate { input_fee_ppk: Some(100) }
         );
+        assert!(crate::admin_cli::parse(&words(&["keysets"])).unwrap().is_err());
+        assert!(crate::admin_cli::parse(&words(&["keysets", "bad"])).unwrap().is_err());
+        assert!(
+            crate::admin_cli::parse(&words(&["keysets", "rotate", "--unit", "usd"]))
+                .unwrap()
+                .is_err()
+        );
+        assert!(
+            crate::admin_cli::parse(&words(&["keysets", "rotate", "--unit"])).unwrap().is_err()
+        );
+        assert!(
+            crate::admin_cli::parse(&words(&["keysets", "rotate", "--input-fee"]))
+                .unwrap()
+                .is_err()
+        );
+        assert!(
+            crate::admin_cli::parse(&words(&["keysets", "rotate", "--extra"])).unwrap().is_err()
+        );
 
-        let grant = crate::admin_cli::parse(&words(&[
-            "permissions",
-            "grant",
-            "01955555-5555-7555-8555-555555555555",
-            "/serialmint.admin.v1.AdminService/ListKeysets",
-            "--expires-at",
-            "2027-01-01T00:00:00Z",
-        ]))
-        .unwrap()
-        .unwrap();
+        assert!(crate::admin_cli::parse(&words(&["logs"])).unwrap().is_err());
+        assert!(crate::admin_cli::parse(&words(&["logs", "bad"])).unwrap().is_err());
+        assert!(crate::admin_cli::parse(&words(&["logs", "list", "--after"])).unwrap().is_err());
+        assert!(
+            crate::admin_cli::parse(&words(&["logs", "list", "--page-size"])).unwrap().is_err()
+        );
+        assert!(crate::admin_cli::parse(&words(&["logs", "list", "--bad"])).unwrap().is_err());
+
+        assert_eq!(
+            crate::admin_cli::parse(&words(&["melts", "list-pending"])).unwrap().unwrap().action,
+            crate::admin_cli::Action::MeltsListPending { after: None }
+        );
+        assert_eq!(
+            crate::admin_cli::parse(&words(&[
+                "melts",
+                "list-pending",
+                "--after-seconds",
+                "10",
+                "--after-nanos",
+                "5",
+                "--after-id",
+                "3",
+            ]))
+            .unwrap()
+            .unwrap()
+            .action,
+            crate::admin_cli::Action::MeltsListPending {
+                after: Some(crate::admin_cli::MeltCursor { seconds: 10, nanos: 5, id: 3 }),
+            }
+        );
+        assert!(crate::admin_cli::parse(&words(&["melts"])).unwrap().is_err());
+        assert!(crate::admin_cli::parse(&words(&["melts", "bad"])).unwrap().is_err());
+        assert!(
+            crate::admin_cli::parse(&words(&["melts", "list-pending", "--after-seconds", "10"]))
+                .unwrap()
+                .is_err()
+        );
+        assert!(
+            crate::admin_cli::parse(&words(&["melts", "list-pending", "--after-seconds"]))
+                .unwrap()
+                .is_err()
+        );
+        assert!(
+            crate::admin_cli::parse(&words(&["melts", "list-pending", "--after-nanos"]))
+                .unwrap()
+                .is_err()
+        );
+        assert!(
+            crate::admin_cli::parse(&words(&["melts", "list-pending", "--after-id"]))
+                .unwrap()
+                .is_err()
+        );
+        assert!(
+            crate::admin_cli::parse(&words(&["melts", "list-pending", "--extra"]))
+                .unwrap()
+                .is_err()
+        );
+
+        assert_eq!(
+            crate::admin_cli::parse(&words(&[
+                "messages",
+                "list-dead",
+                "--address",
+                "melt",
+                "--after",
+                "7",
+            ]))
+            .unwrap()
+            .unwrap()
+            .action,
+            crate::admin_cli::Action::MessagesListDead {
+                address: Some("melt".to_owned()),
+                after: Some(7),
+            }
+        );
+        assert_eq!(
+            crate::admin_cli::parse(&words(&["messages", "revive", "9"])).unwrap().unwrap().action,
+            crate::admin_cli::Action::MessagesRevive { id: 9 }
+        );
+        assert!(crate::admin_cli::parse(&words(&["messages"])).unwrap().is_err());
+        assert!(crate::admin_cli::parse(&words(&["messages", "bad"])).unwrap().is_err());
+        assert!(
+            crate::admin_cli::parse(&words(&["messages", "list-dead", "--address"]))
+                .unwrap()
+                .is_err()
+        );
+        assert!(
+            crate::admin_cli::parse(&words(&["messages", "list-dead", "--after"]))
+                .unwrap()
+                .is_err()
+        );
+        assert!(
+            crate::admin_cli::parse(&words(&["messages", "list-dead", "--extra"]))
+                .unwrap()
+                .is_err()
+        );
+        assert!(crate::admin_cli::parse(&words(&["messages", "revive"])).unwrap().is_err());
+    }
+
+    #[test]
+    fn helpers_format_parse_and_handle_tokens_correctly() {
+        assert!(crate::admin_cli::parse_timestamp("2027-01-01T00:00:00").is_err());
+        assert!(crate::admin_cli::parse_timestamp("2027-01-01 00:00:00Z").is_err());
+        assert!(crate::admin_cli::parse_timestamp("2027-01T00:00:00Z").is_err());
+        assert!(crate::admin_cli::parse_timestamp("2027-01-01T00:00Z").is_err());
+        assert!(crate::admin_cli::parse_timestamp("2027-13-01T00:00:00Z").is_err());
+
+        let mut crlf = "hello\r\n".to_owned();
+        crate::admin_cli::trim_line_ending(&mut crlf);
+        assert_eq!(crlf, "hello");
+        let mut lf = "world\n".to_owned();
+        crate::admin_cli::trim_line_ending(&mut lf);
+        assert_eq!(lf, "world");
+
+        assert_eq!(crate::admin_cli::encode_hex(&[]), "");
+        assert_eq!(crate::admin_cli::encode_hex(&[0x00, 0x0a, 0xfe, 0xff]), "000afeff");
+
+        assert_eq!(crate::admin_cli::format_timestamp(None), "-");
+        assert_eq!(
+            crate::admin_cli::format_timestamp(Some(&prost_types::Timestamp {
+                seconds: 1_700_000_000,
+                nanos: 500_000_000,
+            })),
+            "2023-11-14T22:13:20.5Z"
+        );
+        assert_eq!(crate::admin_cli::format_duration(None), "-");
+        assert_eq!(
+            crate::admin_cli::format_duration(Some(&prost_types::Duration {
+                seconds: 5,
+                nanos: 0,
+            })),
+            "5s"
+        );
+        assert_eq!(
+            crate::admin_cli::format_duration(Some(&prost_types::Duration {
+                seconds: 5,
+                nanos: 123,
+            })),
+            "5.000000123s"
+        );
+        assert_eq!(
+            crate::admin_cli::format_status(&tonic::Status::invalid_argument("bad")),
+            "Client specified an invalid argument: bad"
+        );
+
+        let dir = std::env::temp_dir().join("serialmint-cli-helpers-test");
+        let token_file = dir.join("nested").join("session.token");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(crate::admin_cli::read_session_token(&token_file).is_err());
+        crate::admin_cli::remove_session_token(&token_file).unwrap();
+        crate::admin_cli::write_session_token(&token_file, "tok-123").unwrap();
+        assert_eq!(crate::admin_cli::read_session_token(&token_file).unwrap().as_str(), "tok-123");
+        crate::admin_cli::write_session_token(&token_file, "").unwrap();
+        assert!(crate::admin_cli::read_session_token(&token_file).is_err());
+        crate::admin_cli::remove_session_token(&token_file).unwrap();
+        assert!(!token_file.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let mut empty_in = std::io::Cursor::new(b"".as_slice());
+        let mut out = Vec::new();
+        let mut prompt = Vec::new();
+        let mut io = crate::admin_cli::Io {
+            input: &mut empty_in,
+            out: &mut out,
+            prompt: &mut prompt,
+            tty: false,
+        };
+        assert!(io.prompt_secret("Password").is_err());
+        assert!(io.prompt_line("Confirm").is_err());
+
+        let mut rec_in = std::io::Cursor::new(b"ABCD-EFGH\n".as_slice());
+        let mut io_rec = crate::admin_cli::Io {
+            input: &mut rec_in,
+            out: &mut out,
+            prompt: &mut prompt,
+            tty: false,
+        };
         assert!(matches!(
-            grant.action,
-            crate::admin_cli::Action::PermissionsGrant { expires_at: Some(_), .. }
+            crate::admin_cli::prompt_second_factor(&mut io_rec).unwrap(),
+            crate::admin_cli::SecondFactor::Recovery(code) if code.as_str() == "ABCD-EFGH"
         ));
     }
 
@@ -1334,6 +1670,16 @@ mod tests {
         }
 
         let new_password = "correct horse battery staple 42!";
+        let mismatch = run_cli(
+            endpoint,
+            &session_path,
+            &["change-password"],
+            &format!("{initial_password}\n{new_password}\ndifferent\n"),
+        )
+        .await
+        .unwrap_err();
+        assert!(mismatch.contains("did not match"), "{mismatch}");
+
         let (out, _) = run_cli(
             endpoint,
             &session_path,
@@ -1348,6 +1694,14 @@ mod tests {
 
         let (out, _) = run_cli(endpoint, &session_path, &["whoami"], "").await.unwrap();
         assert!(out.contains(&expected_public_id), "{out}");
+
+        let (out, _) =
+            run_cli(endpoint, &session_path, &["permissions", "list", &expected_public_id], "")
+                .await
+                .unwrap();
+        assert!(out.contains("ListKeysets"), "{out}");
+        assert!(out.contains("ListAdminLogs"), "{out}");
+        assert!(out.contains(" at_creation"), "{out}");
 
         let (out, _) = run_cli(endpoint, &session_path, &["totp", "enrol"], "").await.unwrap();
         let uri = out.trim().strip_prefix("otpauth_uri: ").unwrap().to_owned();
@@ -1379,12 +1733,18 @@ mod tests {
             .await
             .unwrap();
         assert!(out.contains("enabled"), "{out}");
+        let (out, _) = run_cli(endpoint, &session_path, &["crons", "list"], "").await.unwrap();
+        assert!(out.contains("enabled at="), "{out}");
 
         let (out, _) = run_cli(endpoint, &session_path, &["keysets", "list"], "").await.unwrap();
         assert!(out.contains("unit=sat"), "{out}");
         assert!(out.contains("state=active"), "{out}");
         let initial_keyset_id =
             out.lines().next().unwrap().split_whitespace().next().unwrap().to_owned();
+
+        let aborted =
+            run_cli(endpoint, &session_path, &["keysets", "rotate"], "no\n").await.unwrap_err();
+        assert!(aborted.contains("aborted"), "{aborted}");
 
         let next_step = totp::Step::new(now_step.get() + 1);
         let rotate_code = totp::testing::code_text(&totp_secret, next_step);
@@ -1401,6 +1761,40 @@ mod tests {
         assert!(out.contains("index=1 fee_ppk=50"), "{out}");
         assert!(!out.contains(new_password), "{out}");
         assert!(!out.contains(&rotate_code), "{out}");
+
+        let (out, _) = run_cli(endpoint, &session_path, &["keysets", "list"], "").await.unwrap();
+        assert!(out.contains("state=active"), "{out}");
+        assert!(out.contains("state=inactive"), "{out}");
+        assert!(out.contains("deactivated_at="), "{out}");
+
+        let zero_page = run_cli(endpoint, &session_path, &["logs", "list", "--page-size", "0"], "")
+            .await
+            .unwrap_err();
+        assert!(zero_page.contains("page_size"), "{zero_page}");
+        let over_page =
+            run_cli(endpoint, &session_path, &["logs", "list", "--page-size", "101"], "")
+                .await
+                .unwrap_err();
+        assert!(over_page.contains("page_size"), "{over_page}");
+        let zero_after = run_cli(endpoint, &session_path, &["logs", "list", "--after", "0"], "")
+            .await
+            .unwrap_err();
+        assert!(zero_after.contains("after"), "{zero_after}");
+        let neg_after = run_cli(endpoint, &session_path, &["logs", "list", "--after", "-1"], "")
+            .await
+            .unwrap_err();
+        assert!(neg_after.contains("after"), "{neg_after}");
+        let (max_page, _) =
+            run_cli(endpoint, &session_path, &["logs", "list", "--page-size", "100"], "")
+                .await
+                .unwrap();
+        assert!(max_page.contains("method=/serialmint.admin.v1.AdminService/"), "{max_page}");
+        let (default_page, _) =
+            run_cli(endpoint, &session_path, &["logs", "list"], "").await.unwrap();
+        assert!(
+            default_page.contains("method=/serialmint.admin.v1.AdminService/"),
+            "{default_page}"
+        );
 
         let (out, _) = run_cli(endpoint, &session_path, &["logs", "list", "--page-size", "3"], "")
             .await
@@ -1421,11 +1815,23 @@ mod tests {
         .unwrap();
         assert!(page_two.contains("method=/serialmint.admin.v1.AdminService/"), "{page_two}");
 
+        let (out, _) =
+            run_cli(endpoint, &session_path, &["melts", "list-pending"], "").await.unwrap();
+        assert_eq!(out, "");
+        let (out, _) =
+            run_cli(endpoint, &session_path, &["messages", "list-dead"], "").await.unwrap();
+        assert_eq!(out, "");
+        assert!(
+            run_cli(endpoint, &session_path, &["messages", "revive", "999999"], "").await.is_err()
+        );
+
         let (out, _) = run_cli(endpoint, &session_path, &["sign-out"], "").await.unwrap();
         assert!(out.contains("signed out"), "{out}");
         assert!(!session_path.exists());
 
         let after_sign_out = run_cli(endpoint, &session_path, &["whoami"], "").await;
         assert!(after_sign_out.is_err());
+        assert!(run_cli(endpoint, &session_path, &["keysets", "list"], "").await.is_err());
+        assert!(run_cli(endpoint, &session_path, &["logs", "list"], "").await.is_err());
     }
 }

@@ -487,3 +487,24 @@ pub async fn list(
     }
     Ok(page)
 }
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn stored_method_exposes_exact_path_and_parses_known_prefixes() {
+        let canonical = "/serialmint.admin.v1.AdminService/ListAdminLogs";
+        let legacy = format!("/{}/ListAdminLogs", crate::queries::admin_logs::LEGACY_SERVICE);
+        assert_eq!(
+            crate::queries::admin_logs::Method::name_of_stored_path(canonical),
+            Some("ListAdminLogs"),
+        );
+        assert_eq!(
+            crate::queries::admin_logs::Method::name_of_stored_path(&legacy),
+            Some("ListAdminLogs"),
+        );
+        assert_eq!(crate::queries::admin_logs::Method::name_of_stored_path("/other/Method"), None);
+        let stored = crate::queries::admin_logs::StoredMethod(canonical.to_owned());
+        assert_eq!(stored.as_str(), canonical);
+        assert_eq!(stored.to_string(), canonical);
+    }
+}

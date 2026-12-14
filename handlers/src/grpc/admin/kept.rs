@@ -271,35 +271,21 @@ pub(crate) fn redact_logged_body(method: &str, body: &[u8]) -> Vec<u8> {
     };
     let redacted = match name {
         "SignIn" => redact_message::<crate::proto::admin::SignInRequest>(body),
-        "SignOut" => redact_message::<crate::proto::admin::SignOutRequest>(body),
         "ChangePassword" => redact_message::<crate::proto::admin::ChangePasswordRequest>(body),
-        "WhoAmI" => redact_message::<crate::proto::admin::WhoAmIRequest>(body),
-        "EnrolTotp" => redact_message::<crate::proto::admin::EnrolTotpRequest>(body),
-        "ConfirmTotp" => redact_message::<crate::proto::admin::ConfirmTotpRequest>(body),
         "RemoveTotp" => redact_message::<crate::proto::admin::RemoveTotpRequest>(body),
-        "BeginAddPasskey" => redact_message::<crate::proto::admin::BeginAddPasskeyRequest>(body),
         "FinishAddPasskey" => redact_message::<crate::proto::admin::FinishAddPasskeyRequest>(body),
-        "ListPasskeys" => redact_message::<crate::proto::admin::ListPasskeysRequest>(body),
         "RemovePasskey" => redact_message::<crate::proto::admin::RemovePasskeyRequest>(body),
-        "BeginPasskeySignIn" => {
-            redact_message::<crate::proto::admin::BeginPasskeySignInRequest>(body)
-        },
         "FinishPasskeySignIn" => {
             redact_message::<crate::proto::admin::FinishPasskeySignInRequest>(body)
-        },
-        "BeginPasskeyStepUp" => {
-            redact_message::<crate::proto::admin::BeginPasskeyStepUpRequest>(body)
         },
         "GrantPermission" => redact_message::<crate::proto::admin::GrantPermissionRequest>(body),
         "RevokePermission" => redact_message::<crate::proto::admin::RevokePermissionRequest>(body),
         "ListPermissions" => redact_message::<crate::proto::admin::ListPermissionsRequest>(body),
         "SetCronEnabled" => redact_message::<crate::proto::admin::SetCronEnabledRequest>(body),
-        "ListCrons" => redact_message::<crate::proto::admin::ListCronsRequest>(body),
         "RotateKeyset" => redact_message::<crate::proto::admin::RotateKeysetRequest>(body),
         "ListPendingMelts" => redact_message::<crate::proto::admin::ListPendingMeltsRequest>(body),
         "ListDeadMessages" => redact_message::<crate::proto::admin::ListDeadMessagesRequest>(body),
         "ReviveMessage" => redact_message::<crate::proto::admin::ReviveMessageRequest>(body),
-        "ListKeysets" => redact_message::<crate::proto::admin::ListKeysetsRequest>(body),
         "ListAdminLogs" => redact_message::<crate::proto::admin::ListAdminLogsRequest>(body),
         _ => None,
     };
@@ -864,63 +850,183 @@ mod tests {
     }
 
     #[test]
-    fn read_time_redaction_strips_secrets_from_logged_bodies() {
-        let sign_in = crate::proto::admin::SignInRequest {
-            email: "admin@example.com".to_owned(),
-            password: "hunter2!".to_owned(),
-            second_factor: Some(crate::proto::admin::sign_in_request::SecondFactor::TotpCode(
-                "123456".to_owned(),
-            )),
-        };
-        let redacted = crate::grpc::admin::kept::redact_logged_body(
-            "/serialmint.admin.v1.AdminService/SignIn",
-            &sign_in.encode_to_vec(),
-        );
-        holds_no_secret("SignIn", &redacted);
+    fn read_time_redaction_strips_secrets_and_preserves_kept_fields_for_all_methods() {
+        fn check<M: crate::grpc::admin::kept::Kept + Default + PartialEq>(name: &str, message: &M) {
+            let method = format!("/serialmint.admin.v1.AdminService/{name}");
+            let redacted =
+                crate::grpc::admin::kept::redact_logged_body(&method, &message.encode_to_vec());
+            let expected = message.kept().encode_to_vec();
+            assert!(!expected.is_empty(), "{name}: test fixture must encode non-empty kept body");
+            assert_eq!(redacted, expected, "{name}");
+            holds_no_secret(name, &redacted);
+        }
 
-        let change = crate::proto::admin::ChangePasswordRequest {
-            current_password: "hunter2!".to_owned(),
-            new_password: "correct horse battery staple".to_owned(),
-            second_factor: Some(
-                crate::proto::admin::change_password_request::SecondFactor::RecoveryCode(
-                    "ABCD-EFGH-IJKL-MNOP".to_owned(),
-                ),
-            ),
-        };
-        let redacted = crate::grpc::admin::kept::redact_logged_body(
-            "/serialmint.admin.v1.AdminService/ChangePassword",
-            &change.encode_to_vec(),
-        );
-        holds_no_secret("ChangePassword", &redacted);
-
-        let rotate = crate::proto::admin::RotateKeysetRequest {
-            unit: Some(crate::proto::admin::rotate_keyset_request::Unit::Sat(())),
-            input_fee: Some(crate::proto::admin::rotate_keyset_request::InputFee::Zero(())),
-            expected_active_keyset_id: "01aa".to_owned(),
-            proof: Some(crate::proto::admin::StepUpProof {
-                by: Some(crate::proto::admin::step_up_proof::By::Password(
-                    crate::proto::admin::PasswordProof {
-                        password: "hunter2!".to_owned(),
-                        second_factor: Some(
-                            crate::proto::admin::password_proof::SecondFactor::TotpCode(
-                                "654321".to_owned(),
-                            ),
+        let proof = Some(crate::proto::admin::StepUpProof {
+            by: Some(crate::proto::admin::step_up_proof::By::Password(
+                crate::proto::admin::PasswordProof {
+                    password: "hunter2!".to_owned(),
+                    second_factor: Some(
+                        crate::proto::admin::password_proof::SecondFactor::TotpCode(
+                            "654321".to_owned(),
                         ),
-                    },
-                )),
-            }),
+                    ),
+                },
+            )),
+        });
+        let assertion = crate::proto::admin::PasskeyAssertion {
+            challenge: vec![7; 32],
+            credential_id: vec![9; 16],
+            client_data_json: b"{\"type\":\"webauthn.get\"}".to_vec(),
+            authenticator_data: vec![1; 37],
+            signature: vec![2; 70],
+            user_handle: Some(vec![3; 16]),
         };
-        let redacted = crate::grpc::admin::kept::redact_logged_body(
-            "/serialmint.admin.v1.AdminService/RotateKeyset",
-            &rotate.encode_to_vec(),
-        );
-        holds_no_secret("RotateKeyset", &redacted);
 
-        let raw_with_bearer = b"authorization: Bearer secret-session-token-value";
-        let redacted = crate::grpc::admin::kept::redact_logged_body(
-            "/serialmint.admin.v1.AdminService/UnknownLegacy",
-            raw_with_bearer,
+        check(
+            "SignIn",
+            &crate::proto::admin::SignInRequest {
+                email: "admin@example.com".to_owned(),
+                password: "hunter2!".to_owned(),
+                second_factor: Some(crate::proto::admin::sign_in_request::SecondFactor::TotpCode(
+                    "123456".to_owned(),
+                )),
+            },
         );
-        assert_eq!(redacted, Vec::<u8>::new());
+        check(
+            "ChangePassword",
+            &crate::proto::admin::ChangePasswordRequest {
+                current_password: "hunter2!".to_owned(),
+                new_password: "correct horse battery staple".to_owned(),
+                second_factor: Some(
+                    crate::proto::admin::change_password_request::SecondFactor::RecoveryCode(
+                        "ABCD-EFGH-IJKL-MNOP".to_owned(),
+                    ),
+                ),
+            },
+        );
+        check("RemoveTotp", &crate::proto::admin::RemoveTotpRequest { proof: proof.clone() });
+        check(
+            "FinishAddPasskey",
+            &crate::proto::admin::FinishAddPasskeyRequest {
+                name: "Phone".to_owned(),
+                challenge: vec![8; 32],
+                client_data_json: b"{\"type\":\"webauthn.create\"}".to_vec(),
+                attestation_object: vec![0xa3],
+                proof: proof.clone(),
+            },
+        );
+        check(
+            "RemovePasskey",
+            &crate::proto::admin::RemovePasskeyRequest {
+                credential_id: vec![9; 16],
+                proof: proof.clone(),
+            },
+        );
+        check(
+            "FinishPasskeySignIn",
+            &crate::proto::admin::FinishPasskeySignInRequest { assertion: Some(assertion) },
+        );
+        check(
+            "GrantPermission",
+            &crate::proto::admin::GrantPermissionRequest {
+                public_id: "01900000-0000-7000-8000-000000000000".to_owned(),
+                method: "/serialmint.admin.v1.AdminService/ListKeysets".to_owned(),
+                expiry: None,
+                proof: proof.clone(),
+            },
+        );
+        check(
+            "RevokePermission",
+            &crate::proto::admin::RevokePermissionRequest {
+                public_id: "01900000-0000-7000-8000-000000000000".to_owned(),
+                method: "/serialmint.admin.v1.AdminService/ListKeysets".to_owned(),
+                proof: proof.clone(),
+            },
+        );
+        check(
+            "ListPermissions",
+            &crate::proto::admin::ListPermissionsRequest {
+                public_id: "01900000-0000-7000-8000-000000000000".to_owned(),
+                after: Some(3),
+            },
+        );
+        check(
+            "SetCronEnabled",
+            &crate::proto::admin::SetCronEnabledRequest {
+                key: "melt_reaper".to_owned(),
+                switch: Some(crate::proto::admin::set_cron_enabled_request::Switch::On(())),
+            },
+        );
+        check(
+            "RotateKeyset",
+            &crate::proto::admin::RotateKeysetRequest {
+                unit: Some(crate::proto::admin::rotate_keyset_request::Unit::Sat(())),
+                input_fee: Some(crate::proto::admin::rotate_keyset_request::InputFee::Zero(())),
+                expected_active_keyset_id: "01aa".to_owned(),
+                proof,
+            },
+        );
+        check(
+            "ListPendingMelts",
+            &crate::proto::admin::ListPendingMeltsRequest {
+                after: Some(crate::proto::admin::PendingMeltCursor {
+                    pending_at: Some(prost_types::Timestamp { seconds: 1_900_000_000, nanos: 0 }),
+                    id: 7,
+                }),
+            },
+        );
+        check(
+            "ListDeadMessages",
+            &crate::proto::admin::ListDeadMessagesRequest {
+                address: Some("melt-pay-requested".to_owned()),
+                after: Some(12),
+            },
+        );
+        check("ReviveMessage", &crate::proto::admin::ReviveMessageRequest { id: 12 });
+        check(
+            "ListAdminLogs",
+            &crate::proto::admin::ListAdminLogsRequest { after: Some(5), page_size: Some(25) },
+        );
+
+        assert_eq!(
+            crate::grpc::admin::kept::redact_logged_body(
+                "/serialmint.admin.v1.AdminService/SignIn",
+                &[],
+            ),
+            Vec::<u8>::new(),
+        );
+        assert_eq!(
+            crate::grpc::admin::kept::redact_logged_body(
+                "/serialmint.admin.v1.AdminService/SignIn",
+                &[0xff, 0xff, 0xff],
+            ),
+            Vec::<u8>::new(),
+        );
+        assert_eq!(
+            crate::grpc::admin::kept::redact_logged_body(
+                "/serialmint.admin.v1.AdminService/UnknownLegacy",
+                b"payload",
+            ),
+            Vec::<u8>::new(),
+        );
+        assert_eq!(
+            crate::grpc::admin::kept::redact_logged_body(
+                "/serialmint.admin.v1.AdminService/EnrolTotp",
+                b"unexpected-bytes",
+            ),
+            Vec::<u8>::new(),
+        );
+        let bearer_email = crate::proto::admin::SignInRequest {
+            email: "Bearer secret-session-token-value".to_owned(),
+            password: "hunter2!".to_owned(),
+            second_factor: None,
+        };
+        assert_eq!(
+            crate::grpc::admin::kept::redact_logged_body(
+                "/serialmint.admin.v1.AdminService/SignIn",
+                &bearer_email.encode_to_vec(),
+            ),
+            Vec::<u8>::new(),
+        );
     }
 }
