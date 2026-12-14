@@ -150,6 +150,143 @@ pub async fn answer(
     answered
 }
 
+#[derive(Debug)]
+pub enum ListError {
+    Database(database::Error),
+    Open(seal::OpenError),
+}
+
+impl std::fmt::Display for ListError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Database(error) => error.fmt(formatter),
+            Self::Open(error) => write!(formatter, "an admin log's body didn't open: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for ListError {}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecryptedLog {
+    pub id: database::types::AdminLogId,
+    pub admin_session_id: Option<database::types::AdminSessionId>,
+    pub admin_public_id: Option<database::types::Uuidv7>,
+    pub method: database::queries::admin_logs::StoredMethod,
+    pub body: Vec<u8>,
+    pub commit: Option<database::queries::admin_logs::Commit>,
+    pub trace_id: Option<database::queries::admin_logs::TraceId>,
+    pub at: time::OffsetDateTime,
+    pub code: Option<database::queries::admin_logs::Code>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Page {
+    pub logs: Vec<DecryptedLog>,
+    pub next_after: Option<database::types::AdminLogId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[must_use]
+pub enum ListOutcome {
+    Listed(Page),
+    NoSession,
+    MustChangePassword,
+    Forbidden,
+}
+
+enum ReadOutcome {
+    Listed {
+        rows: Vec<database::queries::admin_logs::LoggedRow>,
+        public_ids: std::collections::BTreeMap<i32, database::types::Uuidv7>,
+        next_after: Option<database::types::AdminLogId>,
+    },
+    NoSession,
+    MustChangePassword,
+    Forbidden,
+}
+
+pub async fn list(
+    database: &database::Pool,
+    cipher: &impl seal::Open,
+    token: &crate::admin_sessions::Token,
+    after: Option<database::types::AdminLogId>,
+    page_size: std::num::NonZeroU16,
+) -> Result<ListOutcome, ListError> {
+    assert!(
+        page_size <= database::queries::admin_logs::PAGE_ROWS_MAX,
+        "{page_size} exceeds {}",
+        database::queries::admin_logs::PAGE_ROWS_MAX
+    );
+    let digest = token.digest();
+    let read = database
+        .write(async move |connection| {
+            let Some(admin) = crate::admin_sessions::authenticated(connection, &digest).await?
+            else {
+                return Ok(ReadOutcome::NoSession);
+            };
+            let permission = crate::admin_permissions::Permission::LIST_ADMIN_LOGS;
+            match crate::admin_permissions::checked(connection, &admin, permission).await? {
+                crate::admin_permissions::Checked::Permitted => {},
+                crate::admin_permissions::Checked::Forbidden => {
+                    return Ok(ReadOutcome::Forbidden);
+                },
+                crate::admin_permissions::Checked::MustChangePassword => {
+                    return Ok(ReadOutcome::MustChangePassword);
+                },
+            }
+            let page = database::queries::admin_logs::list(connection, after, page_size).await?;
+            let next_after = page.more_after().map(|row| row.id);
+            let rows = page.into_rows();
+            let mut admin_user_ids: Vec<database::types::AdminUserId> =
+                rows.iter().filter_map(|row| row.admin_user_id).collect();
+            admin_user_ids.sort_unstable_by_key(|id| **id);
+            admin_user_ids.dedup();
+            let mut public_ids = std::collections::BTreeMap::new();
+            if !admin_user_ids.is_empty() {
+                for named in
+                    database::queries::admin_users::public_ids(connection, &admin_user_ids).await?
+                {
+                    public_ids.insert(*named.id, named.public_id);
+                }
+            }
+            Ok(ReadOutcome::Listed { rows, public_ids, next_after })
+        })
+        .await
+        .map_err(ListError::Database)?;
+    let ReadOutcome::Listed { rows, public_ids, next_after } = read else {
+        return Ok(match read {
+            ReadOutcome::NoSession => ListOutcome::NoSession,
+            ReadOutcome::MustChangePassword => ListOutcome::MustChangePassword,
+            ReadOutcome::Forbidden => ListOutcome::Forbidden,
+            ReadOutcome::Listed { .. } => unreachable!(),
+        });
+    };
+    let mut logs = Vec::with_capacity(rows.len());
+    for row in rows {
+        let body = match row.body {
+            Some(sealed) => {
+                cipher.open::<seal::AdminLog, Vec<u8>, _>(&sealed).map_err(ListError::Open)?
+            },
+            None => Vec::new(),
+        };
+        let admin_public_id =
+            row.admin_user_id.and_then(|user_id| public_ids.get(&*user_id).copied());
+        logs.push(DecryptedLog {
+            id: row.id,
+            admin_session_id: row.admin_session_id,
+            admin_public_id,
+            method: row.method,
+            body,
+            commit: row.commit,
+            trace_id: row.trace_id,
+            at: row.at,
+            code: row.code,
+        });
+    }
+    Ok(ListOutcome::Listed(Page { logs, next_after }))
+}
+
 #[cfg(test)]
 mod tests {
     use seal::Open as _;
@@ -329,5 +466,122 @@ mod tests {
         assert_eq!(logs.len(), 2 * ROUNDS);
         assert_eq!(logs.iter().filter(|log| log.starts_with("none ")).count(), ROUNDS);
         assert!(logs.iter().all(|log| log.ends_with(" 0")), "{logs:?}");
+    }
+
+    #[tokio::test]
+    async fn list_decrypts_paginates_joins_answers_and_enforces_permission() {
+        let setup = crate::admin_sessions::tests::setup().await;
+        let cipher = seal::testing::cipher();
+        let unauthed = crate::admin_sessions::Token::generate().unwrap();
+        let outcome = crate::admin_logs::list(
+            &setup.database,
+            &cipher,
+            &unauthed,
+            None,
+            std::num::NonZeroU16::new(10).unwrap(),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(outcome, crate::admin_logs::ListOutcome::NoSession));
+
+        let token = setup.signed_in(setup.password.expose()).await.token;
+        let must_change = crate::admin_logs::list(
+            &setup.database,
+            &cipher,
+            &token,
+            None,
+            std::num::NonZeroU16::new(10).unwrap(),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(must_change, crate::admin_logs::ListOutcome::MustChangePassword));
+
+        *setup.clock.lock().unwrap() += time::Duration::seconds(1);
+        let changed = setup
+            .change_with(
+                &token,
+                setup.password.expose(),
+                crate::admin_totp::Offered::Nothing,
+                "correct horse battery staple",
+            )
+            .await;
+        assert!(matches!(changed, crate::admin_sessions::ChangePasswordOutcome::Changed));
+
+        let forbidden = crate::admin_logs::list(
+            &setup.database,
+            &cipher,
+            &token,
+            None,
+            std::num::NonZeroU16::new(10).unwrap(),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(forbidden, crate::admin_logs::ListOutcome::Forbidden));
+
+        setup
+            .client
+            .execute(
+                "INSERT INTO admin_user_permissions (admin_user_id, method, granted_at) \
+                 SELECT id, '/serialmint.admin.v1.AdminService/ListAdminLogs', \
+                        '2020-01-01T00:00:00Z'::timestamptz \
+                 FROM admin_users",
+                &[],
+            )
+            .await
+            .unwrap();
+
+        for index in 0_u8..3 {
+            let body = [b'x', index];
+            let trace_id = database::queries::admin_logs::TraceId::new([index + 1; 16]).unwrap();
+            let call = crate::admin_logs::Call {
+                token: Some(&token),
+                method: method("WhoAmI"),
+                body: &body,
+                trace_id: Some(trace_id),
+            };
+            let opened = crate::admin_logs::open(&setup.database, &cipher, call).await.unwrap();
+            crate::admin_logs::answer(
+                &setup.database,
+                opened,
+                database::queries::admin_logs::Code::Ok,
+            )
+            .await
+            .unwrap();
+        }
+
+        let first = crate::admin_logs::list(
+            &setup.database,
+            &cipher,
+            &token,
+            None,
+            std::num::NonZeroU16::new(2).unwrap(),
+        )
+        .await
+        .unwrap();
+        let crate::admin_logs::ListOutcome::Listed(page_one) = first else {
+            panic!("expected Listed, got {first:?}");
+        };
+        assert_eq!(page_one.logs.len(), 2);
+        assert!(page_one.next_after.is_some());
+        assert_eq!(page_one.logs[0].body, [b'x', 0]);
+        assert_eq!(page_one.logs[0].code, Some(database::queries::admin_logs::Code::Ok));
+        assert!(page_one.logs[0].admin_public_id.is_some());
+        assert!(page_one.logs[0].admin_session_id.is_some());
+
+        let second = crate::admin_logs::list(
+            &setup.database,
+            &cipher,
+            &token,
+            page_one.next_after,
+            std::num::NonZeroU16::new(2).unwrap(),
+        )
+        .await
+        .unwrap();
+        let crate::admin_logs::ListOutcome::Listed(page_two) = second else {
+            panic!("expected Listed");
+        };
+        assert_eq!(page_two.logs.len(), 1);
+        assert!(page_two.next_after.is_none());
+        assert_eq!(page_two.logs[0].body, [b'x', 2]);
     }
 }

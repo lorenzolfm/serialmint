@@ -239,6 +239,76 @@ impl Kept for crate::proto::admin::ReviveMessageRequest {
     }
 }
 
+impl Kept for crate::proto::admin::ListKeysetsRequest {
+    fn kept(&self) -> Self {
+        let Self {} = self;
+        Self {}
+    }
+}
+
+impl Kept for crate::proto::admin::ListAdminLogsRequest {
+    fn kept(&self) -> Self {
+        let Self { after, page_size } = self;
+        Self { after: *after, page_size: *page_size }
+    }
+}
+
+fn redact_message<M: Kept + Default>(body: &[u8]) -> Option<Vec<u8>> {
+    M::decode(body).ok().map(|message| message.kept().encode_to_vec())
+}
+
+fn contains_bearer_token(body: &[u8]) -> bool {
+    let needle = crate::grpc::admin::BEARER.as_bytes();
+    body.windows(needle.len()).any(|window| window == needle)
+}
+
+pub(crate) fn redact_logged_body(method: &str, body: &[u8]) -> Vec<u8> {
+    if body.is_empty() {
+        return Vec::new();
+    }
+    let Some(name) = database::queries::admin_logs::Method::name_of_stored_path(method) else {
+        return Vec::new();
+    };
+    let redacted = match name {
+        "SignIn" => redact_message::<crate::proto::admin::SignInRequest>(body),
+        "SignOut" => redact_message::<crate::proto::admin::SignOutRequest>(body),
+        "ChangePassword" => redact_message::<crate::proto::admin::ChangePasswordRequest>(body),
+        "WhoAmI" => redact_message::<crate::proto::admin::WhoAmIRequest>(body),
+        "EnrolTotp" => redact_message::<crate::proto::admin::EnrolTotpRequest>(body),
+        "ConfirmTotp" => redact_message::<crate::proto::admin::ConfirmTotpRequest>(body),
+        "RemoveTotp" => redact_message::<crate::proto::admin::RemoveTotpRequest>(body),
+        "BeginAddPasskey" => redact_message::<crate::proto::admin::BeginAddPasskeyRequest>(body),
+        "FinishAddPasskey" => redact_message::<crate::proto::admin::FinishAddPasskeyRequest>(body),
+        "ListPasskeys" => redact_message::<crate::proto::admin::ListPasskeysRequest>(body),
+        "RemovePasskey" => redact_message::<crate::proto::admin::RemovePasskeyRequest>(body),
+        "BeginPasskeySignIn" => {
+            redact_message::<crate::proto::admin::BeginPasskeySignInRequest>(body)
+        },
+        "FinishPasskeySignIn" => {
+            redact_message::<crate::proto::admin::FinishPasskeySignInRequest>(body)
+        },
+        "BeginPasskeyStepUp" => {
+            redact_message::<crate::proto::admin::BeginPasskeyStepUpRequest>(body)
+        },
+        "GrantPermission" => redact_message::<crate::proto::admin::GrantPermissionRequest>(body),
+        "RevokePermission" => redact_message::<crate::proto::admin::RevokePermissionRequest>(body),
+        "ListPermissions" => redact_message::<crate::proto::admin::ListPermissionsRequest>(body),
+        "SetCronEnabled" => redact_message::<crate::proto::admin::SetCronEnabledRequest>(body),
+        "ListCrons" => redact_message::<crate::proto::admin::ListCronsRequest>(body),
+        "RotateKeyset" => redact_message::<crate::proto::admin::RotateKeysetRequest>(body),
+        "ListPendingMelts" => redact_message::<crate::proto::admin::ListPendingMeltsRequest>(body),
+        "ListDeadMessages" => redact_message::<crate::proto::admin::ListDeadMessagesRequest>(body),
+        "ReviveMessage" => redact_message::<crate::proto::admin::ReviveMessageRequest>(body),
+        "ListKeysets" => redact_message::<crate::proto::admin::ListKeysetsRequest>(body),
+        "ListAdminLogs" => redact_message::<crate::proto::admin::ListAdminLogsRequest>(body),
+        _ => None,
+    };
+    match redacted {
+        Some(bytes) if !contains_bearer_token(&bytes) => bytes,
+        Some(_) | None => Vec::new(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use crate::grpc::admin::kept::Kept as _;
@@ -782,5 +852,75 @@ mod tests {
         let revive_request = crate::proto::admin::ReviveMessageRequest { id: 12 };
         assert!(revive_request.kept() == revive_request);
         holds_no_secret("ReviveMessage", &revive_request.kept().encode_to_vec());
+
+        let list_keysets = crate::proto::admin::ListKeysetsRequest {};
+        assert!(list_keysets.kept() == list_keysets);
+        holds_no_secret("ListKeysets", &list_keysets.kept().encode_to_vec());
+
+        let list_logs =
+            crate::proto::admin::ListAdminLogsRequest { after: Some(5), page_size: Some(25) };
+        assert!(list_logs.kept() == list_logs);
+        holds_no_secret("ListAdminLogs", &list_logs.kept().encode_to_vec());
+    }
+
+    #[test]
+    fn read_time_redaction_strips_secrets_from_logged_bodies() {
+        let sign_in = crate::proto::admin::SignInRequest {
+            email: "admin@example.com".to_owned(),
+            password: "hunter2!".to_owned(),
+            second_factor: Some(crate::proto::admin::sign_in_request::SecondFactor::TotpCode(
+                "123456".to_owned(),
+            )),
+        };
+        let redacted = crate::grpc::admin::kept::redact_logged_body(
+            "/serialmint.admin.v1.AdminService/SignIn",
+            &sign_in.encode_to_vec(),
+        );
+        holds_no_secret("SignIn", &redacted);
+
+        let change = crate::proto::admin::ChangePasswordRequest {
+            current_password: "hunter2!".to_owned(),
+            new_password: "correct horse battery staple".to_owned(),
+            second_factor: Some(
+                crate::proto::admin::change_password_request::SecondFactor::RecoveryCode(
+                    "ABCD-EFGH-IJKL-MNOP".to_owned(),
+                ),
+            ),
+        };
+        let redacted = crate::grpc::admin::kept::redact_logged_body(
+            "/serialmint.admin.v1.AdminService/ChangePassword",
+            &change.encode_to_vec(),
+        );
+        holds_no_secret("ChangePassword", &redacted);
+
+        let rotate = crate::proto::admin::RotateKeysetRequest {
+            unit: Some(crate::proto::admin::rotate_keyset_request::Unit::Sat(())),
+            input_fee: Some(crate::proto::admin::rotate_keyset_request::InputFee::Zero(())),
+            expected_active_keyset_id: "01aa".to_owned(),
+            proof: Some(crate::proto::admin::StepUpProof {
+                by: Some(crate::proto::admin::step_up_proof::By::Password(
+                    crate::proto::admin::PasswordProof {
+                        password: "hunter2!".to_owned(),
+                        second_factor: Some(
+                            crate::proto::admin::password_proof::SecondFactor::TotpCode(
+                                "654321".to_owned(),
+                            ),
+                        ),
+                    },
+                )),
+            }),
+        };
+        let redacted = crate::grpc::admin::kept::redact_logged_body(
+            "/serialmint.admin.v1.AdminService/RotateKeyset",
+            &rotate.encode_to_vec(),
+        );
+        holds_no_secret("RotateKeyset", &redacted);
+
+        let raw_with_bearer = b"authorization: Bearer secret-session-token-value";
+        let redacted = crate::grpc::admin::kept::redact_logged_body(
+            "/serialmint.admin.v1.AdminService/UnknownLegacy",
+            raw_with_bearer,
+        );
+        assert_eq!(redacted, Vec::<u8>::new());
     }
 }

@@ -1,7 +1,23 @@
 use crate::Run as _;
+use diesel::expression::SelectableHelper as _;
 use diesel::expression_methods::ExpressionMethods as _;
+use diesel::query_dsl::QueryDsl as _;
+
+impl diesel::query_source::TableNotEqual<crate::schema::admin_log_answers::table>
+    for crate::schema::admin_logs::table
+{
+}
+
+impl diesel::query_source::TableNotEqual<crate::schema::admin_logs::table>
+    for crate::schema::admin_log_answers::table
+{
+}
 
 pub type BodyClass = seal::AdminLog;
+
+pub const PAGE_ROWS_MAX: std::num::NonZeroU16 = std::num::NonZeroU16::new(100).unwrap();
+
+pub const PAGE_ROWS_DEFAULT: std::num::NonZeroU16 = std::num::NonZeroU16::new(50).unwrap();
 
 pub const SERVICE: &str = "serialmint.admin.v1.AdminService";
 
@@ -115,9 +131,45 @@ impl diesel::serialize::ToSql<crate::schema::sql_types::AdminMethod, diesel::pg:
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, diesel::deserialize::FromSqlRow)]
+#[diesel(sql_type = crate::schema::sql_types::AdminMethod)]
+pub struct StoredMethod(String);
+
+impl StoredMethod {
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Display for StoredMethod {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+crate::types::sql::delegate_from_sql!(
+    StoredMethod as crate::schema::sql_types::AdminMethod => Text(String),
+    |path| {
+        let name = Method::name_of_stored_path(&path);
+        match name {
+            Some(name) if Method::check(SERVICE, name).is_ok() => Ok(Self(path)),
+            _ => Err(format!("{path}: not a valid admin_method").into()),
+        }
+    },
+);
+
 pub const COMMIT_DIGITS: usize = 40;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, diesel::expression::AsExpression)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    diesel::expression::AsExpression,
+    diesel::deserialize::FromSqlRow,
+)]
 #[diesel(sql_type = crate::schema::sql_types::GitCommit)]
 pub struct Commit([u8; COMMIT_DIGITS]);
 
@@ -162,9 +214,22 @@ crate::types::sql::delegate_to_sql!(
     |value| value.as_str(),
 );
 
+crate::types::sql::delegate_from_sql!(
+    Commit as crate::schema::sql_types::GitCommit => Text(String),
+    |text| Self::new(&text).map_err(|error| format!("{text}: {error}").into()),
+);
+
 pub const TRACE_ID_BYTES: usize = 16;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, diesel::expression::AsExpression)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    diesel::expression::AsExpression,
+    diesel::deserialize::FromSqlRow,
+)]
 #[diesel(sql_type = crate::schema::sql_types::TraceId)]
 pub struct TraceId([u8; TRACE_ID_BYTES]);
 
@@ -173,6 +238,11 @@ impl TraceId {
     pub fn new(bytes: [u8; TRACE_ID_BYTES]) -> Option<Self> {
         (bytes != [0; TRACE_ID_BYTES]).then_some(Self(bytes))
     }
+
+    #[must_use]
+    pub const fn as_bytes(&self) -> &[u8; TRACE_ID_BYTES] {
+        &self.0
+    }
 }
 
 crate::types::sql::delegate_to_sql!(
@@ -180,7 +250,25 @@ crate::types::sql::delegate_to_sql!(
     |value| value.0.as_slice(),
 );
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, diesel::expression::AsExpression)]
+crate::types::sql::delegate_from_sql!(
+    TraceId as crate::schema::sql_types::TraceId => Binary(Vec<u8>),
+    |raw| {
+        let bytes: [u8; TRACE_ID_BYTES] = raw
+            .try_into()
+            .map_err(|_| format!("a trace_id is {TRACE_ID_BYTES} bytes"))?;
+        Self::new(bytes).ok_or_else(|| "a trace_id is not all zero".into())
+    },
+);
+
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    diesel::expression::AsExpression,
+    diesel::deserialize::FromSqlRow,
+)]
 #[diesel(sql_type = crate::schema::sql_types::GrpcCode)]
 pub enum Code {
     Ok,
@@ -231,6 +319,38 @@ crate::types::sql::delegate_to_sql!(
     |value| &i16::from(*value),
 );
 
+impl TryFrom<i16> for Code {
+    type Error = i16;
+
+    fn try_from(value: i16) -> Result<Self, Self::Error> {
+        match value {
+            0 => Ok(Self::Ok),
+            1 => Ok(Self::Cancelled),
+            2 => Ok(Self::Unknown),
+            3 => Ok(Self::InvalidArgument),
+            4 => Ok(Self::DeadlineExceeded),
+            5 => Ok(Self::NotFound),
+            6 => Ok(Self::AlreadyExists),
+            7 => Ok(Self::PermissionDenied),
+            8 => Ok(Self::ResourceExhausted),
+            9 => Ok(Self::FailedPrecondition),
+            10 => Ok(Self::Aborted),
+            11 => Ok(Self::OutOfRange),
+            12 => Ok(Self::Unimplemented),
+            13 => Ok(Self::Internal),
+            14 => Ok(Self::Unavailable),
+            15 => Ok(Self::DataLoss),
+            16 => Ok(Self::Unauthenticated),
+            other => Err(other),
+        }
+    }
+}
+
+crate::types::sql::delegate_from_sql!(
+    Code as crate::schema::sql_types::GrpcCode => SmallInt(i16),
+    |value| Self::try_from(value).map_err(|raw| format!("{raw}: unknown grpc_code").into()),
+);
+
 pub struct NewLog<'a> {
     pub admin_session_id: Option<crate::types::AdminSessionId>,
     pub method: Method,
@@ -271,4 +391,99 @@ pub async fn answer(
         ))
         .execute_one(connection)
         .await
+}
+
+#[derive(Debug, Clone)]
+pub struct LoggedRow {
+    pub id: crate::types::AdminLogId,
+    pub admin_session_id: Option<crate::types::AdminSessionId>,
+    pub admin_user_id: Option<crate::types::AdminUserId>,
+    pub method: StoredMethod,
+    pub body: Option<crate::types::SealedBytea<BodyClass>>,
+    pub commit: Option<Commit>,
+    pub trace_id: Option<TraceId>,
+    pub at: time::OffsetDateTime,
+    pub code: Option<Code>,
+}
+
+#[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
+#[diesel(table_name = crate::schema::admin_logs, check_for_backend(diesel::pg::Pg))]
+struct LogRow {
+    id: crate::types::AdminLogId,
+    admin_session_id: Option<crate::types::AdminSessionId>,
+    method: StoredMethod,
+    body: Option<crate::types::SealedBytea<BodyClass>>,
+    commit: Option<Commit>,
+    trace_id: Option<TraceId>,
+    at: time::OffsetDateTime,
+    #[diesel(embed)]
+    answer: Option<AnswerRow>,
+}
+
+#[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
+#[diesel(table_name = crate::schema::admin_log_answers, check_for_backend(diesel::pg::Pg))]
+struct AnswerRow {
+    code: Code,
+}
+
+#[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
+#[diesel(table_name = crate::schema::admin_sessions, check_for_backend(diesel::pg::Pg))]
+struct SessionRow {
+    id: crate::types::AdminSessionId,
+    admin_user_id: crate::types::AdminUserId,
+}
+
+pub async fn list(
+    connection: &mut crate::ReadConnection<'_>,
+    after: Option<crate::types::AdminLogId>,
+    page_size: std::num::NonZeroU16,
+) -> Result<crate::Page<LoggedRow>, crate::Error> {
+    assert!(page_size <= PAGE_ROWS_MAX, "{page_size} exceeds {PAGE_ROWS_MAX}");
+    let mut query = crate::schema::admin_logs::table
+        .left_join(crate::schema::admin_log_answers::table)
+        .select(LogRow::as_select())
+        .order(crate::schema::admin_logs::id.asc())
+        .into_boxed();
+    if let Some(after) = after {
+        query = query.filter(crate::schema::admin_logs::id.gt(after));
+    }
+    let page: crate::Page<LogRow> = query.load_page(connection, page_size).await?;
+    let mut session_ids: Vec<crate::types::AdminSessionId> =
+        page.rows().iter().filter_map(|log| log.admin_session_id).collect();
+    session_ids.sort_unstable_by_key(|id| **id);
+    session_ids.dedup();
+    let mut session_users = std::collections::BTreeMap::new();
+    if !session_ids.is_empty() {
+        let sessions: Vec<SessionRow> = crate::schema::admin_sessions::table
+            .filter(crate::schema::admin_sessions::id.eq_any(&session_ids))
+            .select(SessionRow::as_select())
+            .load_at_most(connection, PAGE_ROWS_MAX.get())
+            .await?;
+        for session in sessions {
+            session_users.insert(*session.id, session.admin_user_id);
+        }
+    }
+    let page = page.map(|log| {
+        let admin_user_id = log.admin_session_id.and_then(|id| session_users.get(&*id).copied());
+        LoggedRow {
+            id: log.id,
+            admin_session_id: log.admin_session_id,
+            admin_user_id,
+            method: log.method,
+            body: log.body,
+            commit: log.commit,
+            trace_id: log.trace_id,
+            at: log.at,
+            code: log.answer.map(|answer| answer.code),
+        }
+    });
+    for pair in page.rows().windows(2) {
+        assert!(*pair[0].id < *pair[1].id, "{} {}", *pair[0].id, *pair[1].id);
+    }
+    if let Some(after) = after {
+        for row in page.rows() {
+            assert!(*row.id > *after, "{} after {}", *row.id, *after);
+        }
+    }
+    Ok(page)
 }

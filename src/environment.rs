@@ -471,6 +471,61 @@ fn layer(
     Ok(layered)
 }
 
+pub(crate) fn read_admin_grpc_socket() -> Result<std::net::SocketAddr, String> {
+    #[expect(clippy::disallowed_methods, reason = "this is the one reader of the environment")]
+    let process = std::env::var("ADMIN_GRPC_SOCKET");
+    match process {
+        Ok(value) => {
+            if value.is_empty() {
+                return Err("ADMIN_GRPC_SOCKET: empty".to_owned());
+            }
+            return value.parse().map_err(|error| format!("ADMIN_GRPC_SOCKET={value}: {error}"));
+        },
+        Err(std::env::VarError::NotPresent) => {},
+        Err(std::env::VarError::NotUnicode(_)) => {
+            return Err("ADMIN_GRPC_SOCKET: not UTF-8".to_owned());
+        },
+    }
+    let base = read_entries(SettingsFile::Base)?;
+    let over = read_entries(SettingsFile::Override)?;
+    let files = layer(base, over)?;
+    let Some(entry) = files.get("ADMIN_GRPC_SOCKET") else {
+        return Err("ADMIN_GRPC_SOCKET: not set".to_owned());
+    };
+    if entry.value.is_empty() {
+        return Err("ADMIN_GRPC_SOCKET: empty".to_owned());
+    }
+    entry
+        .value
+        .parse()
+        .map_err(|error| format!("ADMIN_GRPC_SOCKET={}: {error}", entry.value.as_str()))
+}
+
+pub(crate) fn default_admin_session_path() -> Result<std::path::PathBuf, String> {
+    #[expect(clippy::disallowed_methods, reason = "this is the one reader of the environment")]
+    let explicit = std::env::var_os("SERIALMINT_ADMIN_SESSION");
+    if let Some(path) = explicit
+        && !path.is_empty()
+    {
+        return Ok(std::path::PathBuf::from(path));
+    }
+    #[expect(clippy::disallowed_methods, reason = "this is the one reader of the environment")]
+    let runtime = std::env::var_os("XDG_RUNTIME_DIR");
+    if let Some(dir) = runtime
+        && !dir.is_empty()
+    {
+        return Ok(std::path::PathBuf::from(dir).join("serialmint-admin.token"));
+    }
+    #[expect(clippy::disallowed_methods, reason = "this is the one reader of the environment")]
+    let home = std::env::var_os("HOME");
+    if let Some(dir) = home
+        && !dir.is_empty()
+    {
+        return Ok(std::path::PathBuf::from(dir).join(".config/serialmint/admin.token"));
+    }
+    Err("set --session-file, SERIALMINT_ADMIN_SESSION, XDG_RUNTIME_DIR, or HOME".to_owned())
+}
+
 #[cfg(test)]
 mod tests {
     fn process(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Result<String, std::env::VarError> {

@@ -1,14 +1,17 @@
 use std::io::BufRead as _;
 
-const USAGE: &str = "usage: serialmint, to serve, or serialmint admin create, serialmint admin \
-                     deactivate or serialmint admin remove-passkeys, with the email on stdin";
+const USAGE: &str = "usage: serialmint, to serve, serialmint admin create [--solo], \
+                     serialmint admin deactivate, serialmint admin remove-passkeys, or \
+                     serialmint admin <sign-in|sign-out|change-password|whoami|totp|permissions|\
+                     crons|keysets|logs|melts|messages>";
 
 #[derive(Debug, PartialEq)]
 pub(crate) enum Command {
     Serve,
-    AdminCreate,
+    AdminCreate { solo: bool },
     AdminDeactivate,
     AdminRemovePasskeys,
+    AdminClient(crate::admin_cli::Request),
 }
 
 impl Command {
@@ -23,19 +26,33 @@ impl Command {
         }
         match words.as_slice() {
             [] => Ok(Self::Serve),
-            [admin, create] if admin == "admin" && create == "create" => Ok(Self::AdminCreate),
+            [admin, create] if admin == "admin" && create == "create" => {
+                Ok(Self::AdminCreate { solo: false })
+            },
+            [admin, create, solo] if admin == "admin" && create == "create" && solo == "--solo" => {
+                Ok(Self::AdminCreate { solo: true })
+            },
             [admin, deactivate] if admin == "admin" && deactivate == "deactivate" => {
                 Ok(Self::AdminDeactivate)
             },
             [admin, remove] if admin == "admin" && remove == "remove-passkeys" => {
                 Ok(Self::AdminRemovePasskeys)
             },
+            [admin, rest @ ..] if admin == "admin" && !rest.is_empty() => {
+                match crate::admin_cli::parse(rest) {
+                    Some(parsed) => parsed.map(Self::AdminClient),
+                    None => Err(USAGE.to_owned()),
+                }
+            },
             _ => Err(USAGE.to_owned()),
         }
     }
 }
 
-pub(crate) async fn admin_create(settings: crate::environment::Settings) -> Result<(), String> {
+pub(crate) async fn admin_create(
+    settings: crate::environment::Settings,
+    solo: bool,
+) -> Result<(), String> {
     let email =
         read_email(std::io::stdin().lock()).map_err(|error| format!("admin create: {error}"))?;
     let crate::environment::Settings { database_url, cipher, indexes, .. } = settings;
@@ -46,8 +63,11 @@ pub(crate) async fn admin_create(settings: crate::environment::Settings) -> Resu
     let (sessions, close_sessions) = database_runtime::Sessions::new(database_url.expose());
     drop(database_url);
     let mut out = std::io::stdout().lock();
-    let made =
-        create(&database, &sessions, &hasher, &cipher, &indexes, &email, &host, &mut out).await;
+    let made = if solo {
+        create_solo(&database, &sessions, &hasher, &cipher, &indexes, &email, &host, &mut out).await
+    } else {
+        create(&database, &sessions, &hasher, &cipher, &indexes, &email, &host, &mut out).await
+    };
     close_pool.close();
     close_sessions.close();
     made
@@ -262,7 +282,89 @@ async fn create(
 
 const EMAIL_TAKEN: &str = "admin create: an admin has that email already";
 
+const SOLO_GRANTER_EXISTS: &str =
+    "admin create --solo: an active admin already holds GrantPermission";
+
 const PASSWORD_LABEL: &str = "password: ";
+
+async fn create_solo(
+    database: &database_runtime::Database,
+    sessions: &database_runtime::Sessions,
+    hasher: &password::Hasher,
+    cipher: &seal::Cipher,
+    indexes: &blind_index::Indexes,
+    email: &features::admins::Email,
+    host: &database::queries::admin_users::Host,
+    out: &mut impl std::io::Write,
+) -> Result<(), String> {
+    let pending = sessions.pending_migrations().await.map_err(|error| error.to_string())?;
+    if !pending.is_empty() {
+        return Err(format!(
+            "the database has migrations to run, which the service's boot runs: {}",
+            pending.join(", ")
+        ));
+    }
+    crate::keys::check(database, cipher, indexes).await.map_err(|error| error.to_string())?;
+    let pool = database.pool();
+    let outcome = database::within(
+        database::Budget::of(1),
+        features::admins::prepare_solo(&pool, hasher, cipher, indexes, email),
+    )
+    .await;
+    let prepared = match outcome.map_err(|error| format!("admin create --solo: {error}"))? {
+        features::admins::PrepareSoloOutcome::Prepared(prepared) => prepared,
+        features::admins::PrepareSoloOutcome::EmailTaken => {
+            return Err(EMAIL_TAKEN.to_owned());
+        },
+        features::admins::PrepareSoloOutcome::GranterAlreadyExists => {
+            return Err(SOLO_GRANTER_EXISTS.to_owned());
+        },
+    };
+    let password = prepared.password().expose();
+    let length = PASSWORD_LABEL.len() + password.len() + 1;
+    let mut line = zeroize::Zeroizing::new(String::with_capacity(length));
+    line.push_str(PASSWORD_LABEL);
+    line.push_str(password);
+    line.push('\n');
+    assert_eq!(line.len(), length);
+    assert_eq!(line.capacity(), length);
+    let shown =
+        out.flush().and_then(|()| out.write_all(line.as_bytes())).and_then(|()| out.flush());
+    drop(line);
+    shown.map_err(|error| {
+        format!("admin create --solo: no admin was made, as its password wasn't shown: {error}")
+    })?;
+    let outcome = database::within(
+        database::Budget::of(1),
+        features::admins::create_solo(&pool, prepared, host),
+    )
+    .await;
+    let shown = "and the password shown is of no admin, unless a run again says the email is taken";
+    match outcome.map_err(|error| format!("admin create --solo: {error}, {shown}"))? {
+        features::admins::CreateSoloOutcome::Created(created) => {
+            let features::admins::CreatedSolo { public_id, created_at, granted } = created;
+            let granted = granted
+                .iter()
+                .map(|method| method.method().to_string())
+                .collect::<Vec<_>>()
+                .join(", ");
+            writeln!(out, "public id: {}", *public_id)
+                .and_then(|()| writeln!(out, "created at: {created_at}"))
+                .and_then(|()| writeln!(out, "created on: {host}"))
+                .and_then(|()| writeln!(out, "granted: {granted}"))
+                .and_then(|()| out.flush())
+                .map_err(|error| {
+                    format!("the admin was made, and its public id not shown: {error}")
+                })
+        },
+        features::admins::CreateSoloOutcome::EmailTaken => {
+            Err(format!("{EMAIL_TAKEN}, and the password shown is of no admin"))
+        },
+        features::admins::CreateSoloOutcome::GranterAlreadyExists => {
+            Err(format!("{SOLO_GRANTER_EXISTS}, and the password shown is of no admin"))
+        },
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -358,6 +460,52 @@ mod tests {
             out.ends_with("\ngranted: /serialmint.admin.v1.AdminService/GrantPermission\n"),
             "{out}"
         );
+        assert_eq!(admins(&client).await, 1);
+    }
+
+    #[tokio::test]
+    async fn admin_create_solo_grants_all_permissions_and_rejects_when_granter_exists() {
+        let (_test_database, database, sessions, client) = setup().await;
+        let (cipher, indexes) = (seal::testing::cipher(), blind_index::testing::indexes());
+        let hasher = password::Hasher::new(std::num::NonZeroU8::MIN);
+        let host =
+            database::queries::admin_users::Host::try_from("serialmint-solo-0".to_owned()).unwrap();
+        let email = features::admins::Email::try_from("solo@example.com".to_owned()).unwrap();
+
+        let mut out = Writes(Vec::new());
+        crate::commands::create_solo(
+            &database, &sessions, &hasher, &cipher, &indexes, &email, &host, &mut out,
+        )
+        .await
+        .unwrap();
+        let text = String::from_utf8(out.0.concat()).unwrap();
+        assert!(text.contains("/serialmint.admin.v1.AdminService/ListKeysets"), "{text}");
+        assert!(text.contains("/serialmint.admin.v1.AdminService/ListAdminLogs"), "{text}");
+        assert!(text.contains("/serialmint.admin.v1.AdminService/RotateKeyset"), "{text}");
+        let perm_count: i64 = client
+            .query_one("SELECT count(*) FROM admin_user_permissions", &[])
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(
+            usize::try_from(perm_count).unwrap(),
+            database::queries::admin_user_permissions::PermissionMethod::ALL.len()
+        );
+
+        let second = features::admins::Email::try_from("second@example.com".to_owned()).unwrap();
+        let err = crate::commands::create_solo(
+            &database,
+            &sessions,
+            &hasher,
+            &cipher,
+            &indexes,
+            &second,
+            &host,
+            &mut Writes(Vec::new()),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err, crate::commands::SOLO_GRANTER_EXISTS);
         assert_eq!(admins(&client).await, 1);
     }
 
@@ -467,7 +615,14 @@ mod tests {
     #[test]
     fn no_arguments_serve_and_each_admin_command_takes_none() {
         assert_eq!(parse(&[]), Ok(crate::commands::Command::Serve));
-        assert_eq!(parse(&["admin", "create"]), Ok(crate::commands::Command::AdminCreate));
+        assert_eq!(
+            parse(&["admin", "create"]),
+            Ok(crate::commands::Command::AdminCreate { solo: false })
+        );
+        assert_eq!(
+            parse(&["admin", "create", "--solo"]),
+            Ok(crate::commands::Command::AdminCreate { solo: true })
+        );
         assert_eq!(parse(&["admin", "deactivate"]), Ok(crate::commands::Command::AdminDeactivate));
         assert_eq!(
             parse(&["admin", "remove-passkeys"]),

@@ -52,3 +52,10 @@ diesel_ids!(
     MintQuoteId(i64) as BigInt,
     MeltQuoteId(i64) as BigInt,
 );
+
+impl AdminLogId {
+    #[must_use]
+    pub const fn from_positive(id: i64) -> Option<Self> {
+        if id > 0 { Some(Self(id)) } else { None }
+    }
+}

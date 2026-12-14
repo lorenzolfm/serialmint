@@ -559,6 +559,42 @@ impl std::fmt::Display for BootError {
 
 impl std::error::Error for BootError {}
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[must_use]
+pub enum AdminListOutcome {
+    Listed(Vec<database::queries::keysets::Keyset>),
+    NoSession,
+    MustChangePassword,
+    Forbidden,
+}
+
+pub async fn list_for_admin(
+    database: &database::Pool,
+    token: &crate::admin_sessions::Token,
+) -> Result<AdminListOutcome, database::Error> {
+    let digest = token.digest();
+    database
+        .write(async move |connection| {
+            let Some(admin) = crate::admin_sessions::authenticated(connection, &digest).await?
+            else {
+                return Ok(AdminListOutcome::NoSession);
+            };
+            let permission = crate::admin_permissions::Permission::LIST_KEYSETS;
+            match crate::admin_permissions::checked(connection, &admin, permission).await? {
+                crate::admin_permissions::Checked::Permitted => {},
+                crate::admin_permissions::Checked::Forbidden => {
+                    return Ok(AdminListOutcome::Forbidden);
+                },
+                crate::admin_permissions::Checked::MustChangePassword => {
+                    return Ok(AdminListOutcome::MustChangePassword);
+                },
+            }
+            let keysets = database::queries::keysets::list(connection).await?;
+            Ok(AdminListOutcome::Listed(keysets))
+        })
+        .await
+}
+
 enum BootWrite {
     Created(database::queries::keysets::ActiveKeyset),
     Existing(Vec<database::queries::keysets::Keyset>),

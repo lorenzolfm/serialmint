@@ -28,6 +28,7 @@ mod proto {
 #[expect(
     clippy::allow_attributes,
     clippy::allow_attributes_without_reason,
+    clippy::struct_field_names,
     dead_code,
     reason = "it is generated, and this calls the methods of it that a test needs"
 )]

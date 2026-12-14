@@ -1,17 +1,18 @@
 use tracing::Instrument as _;
 
+mod admin_cli;
 mod commands;
 mod databases;
 mod environment;
 mod keys;
 mod leader;
 mod migrate;
-#[cfg(test)]
 #[expect(
     clippy::allow_attributes,
     clippy::allow_attributes_without_reason,
+    clippy::struct_field_names,
     dead_code,
-    reason = "it is generated, and the tests call the clients"
+    reason = "it is generated, and the CLI and tests call the clients"
 )]
 mod proto {
     tonic::include_proto!("serialmint.v1");
@@ -36,11 +37,15 @@ const _: () = assert!(telemetry::EXPORT_TIMEOUT.as_nanos() < crate::shutdown::FL
 #[tokio::main]
 async fn main() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
     let command = crate::commands::Command::parse(std::env::args_os().skip(1))?;
+    if let crate::commands::Command::AdminClient(request) = command {
+        crate::admin_cli::run(request).await?;
+        return Ok(std::process::ExitCode::SUCCESS);
+    }
     let settings = crate::environment::Settings::read()?;
     match command {
         crate::commands::Command::Serve => serve(settings).await,
-        crate::commands::Command::AdminCreate => {
-            crate::commands::admin_create(settings).await?;
+        crate::commands::Command::AdminCreate { solo } => {
+            crate::commands::admin_create(settings, solo).await?;
             Ok(std::process::ExitCode::SUCCESS)
         },
         crate::commands::Command::AdminDeactivate => {
@@ -51,6 +56,7 @@ async fn main() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
             crate::commands::admin_remove_passkeys(settings).await?;
             Ok(std::process::ExitCode::SUCCESS)
         },
+        crate::commands::Command::AdminClient(_) => unreachable!(),
     }
 }
 
