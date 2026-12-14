@@ -128,15 +128,12 @@ const _: () =
 const _: () = {
     let waves =
         features::melt::PENDING_SETTLE_BATCH_MAX.get().div_ceil(PENDING_TRACK_CONCURRENCY_MAX);
-    let mut total = std::time::Duration::ZERO;
-    let mut wave = 0_u16;
-    while wave < waves {
-        total = match total.checked_add(crate::lightning::TRACK_PAYMENT_TIMEOUT_MAX) {
-            Some(sum) => sum,
-            None => panic!("pending melt tracking timeout overflowed"),
-        };
-        wave += 1;
-    }
+    let [lo, hi] = waves.to_le_bytes();
+    let Some(total) =
+        crate::lightning::TRACK_PAYMENT_TIMEOUT_MAX.checked_mul(u32::from_le_bytes([lo, hi, 0, 0]))
+    else {
+        panic!("pending melt tracking timeout overflowed");
+    };
     assert!(total.as_nanos() < SETTLE_PENDING_MELTS.timeout().get().as_nanos());
 };
 
