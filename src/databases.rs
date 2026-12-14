@@ -153,16 +153,17 @@ const fn all_checkouts_under(
     true
 }
 
-const _: () = {
+const TWO_PODS_CONNECTIONS: u16 = {
     let pooled = connections_total(&SERVED);
     assert!(pooled.is_some(), "the pools' connections overflow a u16");
     let pooled = match pooled {
         Some(total) => total,
         None => 0,
     };
-    let two_pods = (pooled + SESSIONS_OUTSIDE_POOLS) * 2 + COMMAND.connections_max().get();
-    assert!(two_pods <= SERVER_CONNECTIONS_MAX);
+    (pooled + SESSIONS_OUTSIDE_POOLS) * 2 + COMMAND.connections_max().get()
 };
+
+const _: () = assert!(TWO_PODS_CONNECTIONS <= SERVER_CONNECTIONS_MAX);
 
 const _: () = assert!(all_names_distinct(&ALL));
 
@@ -303,6 +304,7 @@ mod tests {
         assert_eq!(crate::databases::connections_total(&crate::databases::SERVED), Some(45));
         let overflow = [pool("a", database_runtime::CONNECTIONS_MAX, 1); 65];
         assert_eq!(crate::databases::connections_total(&overflow), None);
+        assert_eq!(crate::databases::TWO_PODS_CONNECTIONS, 97);
         assert_eq!(crate::databases::PoolSizes::default().connections_required(), 49);
         let two_pods = crate::databases::PoolSizes {
             pods_max: std::num::NonZeroU16::new(2).unwrap(),

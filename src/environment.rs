@@ -1404,6 +1404,35 @@ D=postgres://host/db?options=-c%20x=y
         assert_eq!(custom.database_pools.admin.get(), 1);
         assert_eq!(custom.database_pools.outbox.get(), 24);
         assert_eq!(custom.database_pools.crons.get(), 9);
+
+        let max = database_runtime::CONNECTIONS_MAX.to_string();
+        let at_max = crate::environment::Settings::from_sources(crate::environment::Sources {
+            files: files(include_str!("../.env")),
+            process: process(&[
+                ("DATABASE_URL", "postgres://localhost/serialmint"),
+                ("DB_POOL_PUBLIC_MAX", &max),
+            ]),
+        })
+        .unwrap();
+        assert_eq!(at_max.database_pools.public.get(), database_runtime::CONNECTIONS_MAX);
+
+        let over = (database_runtime::CONNECTIONS_MAX + 1).to_string();
+        let error = crate::environment::Settings::from_sources(crate::environment::Sources {
+            files: files(include_str!("../.env")),
+            process: process(&[
+                ("DATABASE_URL", "postgres://localhost/serialmint"),
+                ("DB_POOL_PUBLIC_MAX", &over),
+            ]),
+        })
+        .err()
+        .unwrap();
+        assert!(
+            error.contains(&format!(
+                "DB_POOL_PUBLIC_MAX={over}: at most {}",
+                database_runtime::CONNECTIONS_MAX
+            )),
+            "{error}"
+        );
     }
 
     #[test]
