@@ -293,6 +293,7 @@ jobs:
     outputs:
       pushed-main: ${{ steps.promote.outputs.pushed-main }}
       digest: ${{ steps.push.outputs.digest }}
+      image-ref: ${{ steps.push.outputs.image-ref }}
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
@@ -319,8 +320,11 @@ jobs:
             echo "failed to capture pushed digest for ${target}:sha-${GITHUB_SHA}" >&2
             exit 1
           fi
-          echo "digest=${digest}" >> "$GITHUB_OUTPUT"
-          echo "image=${target}" >> "$GITHUB_OUTPUT"
+          {
+            echo "digest=${digest}"
+            echo "image=${target}"
+            echo "image-ref=${target}@${digest}"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Attest build provenance
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8
@@ -368,22 +372,40 @@ jobs:
       github.actor == 'lorenzolfm' &&
       github.triggering_actor == 'lorenzolfm'
     needs: publish
-    runs-on: [self-hosted, linux, x64, serialmint-deploy]
-    timeout-minutes: 10
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions: {}
     concurrency:
       group: deploy-homelab
       cancel-in-progress: false
     steps:
-      - name: Rollout restart
-        run: >-
-          kubectl --namespace=default --request-timeout=30s
-          rollout restart deployment/serialmint
+      - name: Checkout homelab
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: lorenzolfm/homelab
+          token: ${{ secrets.HOMELAB_REPO_TOKEN }}
+          path: homelab
 
-      - name: Rollout status
-        run: >-
-          kubectl --namespace=default
-          rollout status deployment/serialmint --watch=true --timeout=5m
+      - name: Deploy through a homelab pull request
+        working-directory: homelab
+        env:
+          GH_TOKEN: ${{ secrets.HOMELAB_REPO_TOKEN }}
+          SHA: ${{ github.sha }}
+          DIGEST: ${{ needs.publish.outputs.digest }}
+          IMAGE_REF: ${{ needs.publish.outputs.image-ref }}
+        run: |
+          set -o nounset
+          if [[ ! "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::unexpected image digest: ${DIGEST}"
+            exit 1
+          fi
+          if [[ "$IMAGE_REF" != "ghcr.io/lorenzolfm/serialmint@${DIGEST}" ]]; then
+            echo "::error::unexpected image ref: ${IMAGE_REF}"
+            exit 1
+          fi
+          python3 .github/scripts/image_deploy.py \
+            --app serialmint --source lorenzolfm/serialmint --sha "$SHA" \
+            --pin "apps/serialmint/app.yaml=${IMAGE_REF}"
 
   mutants-cache:
     if: github.ref == 'refs/heads/main'
