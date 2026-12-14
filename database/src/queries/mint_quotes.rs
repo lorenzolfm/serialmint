@@ -357,12 +357,7 @@ impl QuoteCore {
     }
 
     #[must_use]
-    pub fn description(&self) -> Option<&str> {
-        self.description.as_ref().map(QuoteDescription::as_str)
-    }
-
-    #[must_use]
-    pub const fn description_text(&self) -> Option<&QuoteDescription> {
+    pub const fn description(&self) -> Option<&QuoteDescription> {
         self.description.as_ref()
     }
 
@@ -920,6 +915,7 @@ pub async fn mark_paid(
         let amount_paid_u64 = u64::try_from(*amount_paid)
             .unwrap_or_else(|_| unreachable!("positive_bigint fits in u64"));
         assert_eq!(paid.core().id(), quote.core().id());
+        assert_eq!(paid.invoice(), quote.invoice());
         assert_eq!(paid.amount_paid().get(), amount_paid_u64);
         assert!(
             paid.core().updated_at().unix_timestamp() > quote.core().updated_at().unix_timestamp()
@@ -972,6 +968,7 @@ pub async fn record_issuance(
     match row.into_mint_quote() {
         MintQuote::Paid(updated) => {
             assert_eq!(updated.core().id(), quote.core().id());
+            assert_eq!(updated.invoice(), quote.invoice());
             assert_eq!(updated.amount_issued(), new_issued_u64);
             assert!(new_issued_u64 < quote.amount_paid().get());
             assert!(
@@ -982,6 +979,7 @@ pub async fn record_issuance(
         },
         MintQuote::Issued(updated) => {
             assert_eq!(updated.core().id(), quote.core().id());
+            assert_eq!(updated.invoice(), quote.invoice());
             assert_eq!(updated.amount_issued().get(), new_issued_u64);
             assert_eq!(new_issued_u64, quote.amount_paid().get());
             assert!(

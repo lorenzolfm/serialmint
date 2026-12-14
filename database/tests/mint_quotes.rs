@@ -42,7 +42,10 @@ async fn mint_quote_lifecycle_and_lightning_cursor_advance_monotonically() {
         .unwrap();
     assert_eq!(created.core().quote_digest(), digest);
     assert_eq!(created.core().amount().get(), 100);
-    assert_eq!(created.core().description(), Some("espresso"));
+    assert_eq!(
+        created.core().description().map(database::queries::mint_quotes::QuoteDescription::as_str),
+        Some("espresso")
+    );
     assert_eq!(created.core().pubkey(), Some(pubkey));
     assert_eq!(created.core().updated_at(), fixed);
     assert_eq!(database::queries::mint_quotes::MintQuote::from(created.clone()).invoice(), None);
@@ -104,6 +107,7 @@ async fn mint_quote_lifecycle_and_lightning_cursor_advance_monotonically() {
         .await
         .unwrap();
     let [paid] = <[_; 1]>::try_from(paid).unwrap();
+    assert_eq!(paid.invoice(), with_invoice.invoice());
     assert_eq!(paid.amount_paid().get(), 100);
     assert_eq!(paid.mintable_amount().get(), 100);
     assert!(
@@ -144,6 +148,7 @@ async fn mint_quote_lifecycle_and_lightning_cursor_advance_monotonically() {
     let database::queries::mint_quotes::RecordedIssuance::Full(full) = full_outcome else {
         panic!("expected full issuance: {full_outcome:?}");
     };
+    assert_eq!(full.invoice(), with_invoice.invoice());
     assert_eq!(full.amount_issued().get(), 100);
     assert!(
         full.core().updated_at().unix_timestamp() > partial.core().updated_at().unix_timestamp()

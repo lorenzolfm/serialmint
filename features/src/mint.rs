@@ -284,7 +284,7 @@ pub async fn pending_invoice(
                 .unwrap_or_else(|_| unreachable!("stored amount is positive"));
             Ok(PendingInvoiceOutcome::Pending {
                 amount,
-                description: awaiting.core().description_text().cloned(),
+                description: awaiting.core().description().cloned(),
                 expires_at: awaiting.core().expires_at(),
             })
         })
@@ -1235,7 +1235,13 @@ mod tests {
         };
         assert_eq!(format!("{quote_id:?}"), "QuoteId(..)");
         assert_eq!(quote.core().amount().get(), 10);
-        assert_eq!(quote.core().description(), Some("latte"));
+        assert_eq!(
+            quote
+                .core()
+                .description()
+                .map(database::queries::mint_quotes::QuoteDescription::as_str),
+            Some("latte")
+        );
         assert_eq!(
             crate::mint::MintQuoteState::from_quote(
                 &database::queries::mint_quotes::MintQuote::from((*quote).clone())

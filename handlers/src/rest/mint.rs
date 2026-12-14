@@ -68,16 +68,21 @@ pub(crate) fn format_quote_response(
     quote_id: features::mint::QuoteId,
     quote: &database::queries::mint_quotes::MintQuote,
 ) -> Option<PostMintQuoteBolt11Response> {
-    let invoice = quote.invoice()?;
     let core = quote.core();
+    assert_eq!(core.quote_digest(), quote_id.digest());
+    let invoice = quote.invoice()?;
+    let amount_paid = quote.amount_paid();
+    let amount_issued = quote.amount_issued();
+    assert!(amount_issued <= amount_paid);
+    assert!(amount_paid <= core.amount().get());
     Some(PostMintQuoteBolt11Response {
         quote: quote_id.to_hyphenated_string(),
         request: invoice.request().as_str().to_owned(),
         amount: core.amount().get(),
         unit: core.unit().to_string(),
         method: PAYMENT_METHOD_BOLT11,
-        amount_paid: quote.amount_paid(),
-        amount_issued: quote.amount_issued(),
+        amount_paid,
+        amount_issued,
         updated_at: core.updated_at().unix_timestamp(),
         state: features::mint::MintQuoteState::from_quote(quote).as_str(),
         expiry: core.expires_at().unix_timestamp(),
