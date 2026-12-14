@@ -4,24 +4,83 @@
     LIGHT: "light",
   });
   const THEME_META = Object.freeze({
-    [THEMES.DARK]: Object.freeze({ color: "#0d1113", switchLabel: "Use dark" }),
-    [THEMES.LIGHT]: Object.freeze({ color: "#f8f6f1", switchLabel: "Use light" }),
+    [THEMES.DARK]: Object.freeze({ color: "#070706", buttonLabel: "Paper" }),
+    [THEMES.LIGHT]: Object.freeze({ color: "#f6f1e7", buttonLabel: "Obsidian" }),
   });
   const THEME_STORAGE_KEY = "serialmint-theme";
-  const THEME_COLOR_METAS_MAX = 4;
-  const COPY_RESET_DELAY_MS = 1800;
-  const COPY_BUTTONS_MAX = 32;
-  const TABLE_WRAPS_MAX = 16;
-  const SCROLLABLE_OVERFLOW_X = Object.freeze({
-    AUTO: "auto",
-    SCROLL: "scroll",
-    OVERLAY: "overlay",
-  });
-  const COPY_STATES = Object.freeze({
-    IDLE: Object.freeze({ label: "Copy", announcement: "" }),
-    COPIED: Object.freeze({ label: "Copied", announcement: "Command copied to clipboard." }),
-    FAILED: Object.freeze({ label: "Failed", announcement: "Failed to copy command." }),
-  });
+  const COPY_RESET_MS = 1800;
+  const CHAPTER_COUNT = 5;
+  const VAULT_COUNT = 4;
+
+  const CHAPTER_META = Object.freeze([
+    Object.freeze({
+      code: "CH.01 // MINT",
+      nut: "NUT-04 · NUT-23",
+      endpoint: "POST /v1/mint/quote/bolt11",
+      detail: "OUTBOX LISTEN/NOTIFY · QUOTE UNPAID -> PAID",
+      dotColor: "var(--brass)",
+      anchorProgress: 0.13,
+    }),
+    Object.freeze({
+      code: "CH.02 // BLIND",
+      nut: "NUT-00 · BDHKE",
+      endpoint: "WALLET: B_ = Y + r·G",
+      detail: "SECRET x STAYS PRIVATE · MINT SEES 02a9f4…",
+      dotColor: "var(--brass-bright)",
+      anchorProgress: 0.33,
+    }),
+    Object.freeze({
+      code: "CH.03 // SIGN & UNBLIND",
+      nut: "NUT-04 · NUT-12 DLEQ",
+      endpoint: "POST /v1/mint/bolt11",
+      detail: "C_ = k·B_ + DLEQ(e,s) -> C = C_ - r·K (UNLINKABLE)",
+      dotColor: "var(--mint)",
+      anchorProgress: 0.56,
+    }),
+    Object.freeze({
+      code: "CH.04 // SERIALIZABLE SWAP",
+      nut: "NUT-03 · PG 18 SSI",
+      endpoint: "POST /v1/swap",
+      detail: "TX1 COMMIT (SPENT) · TX2 RACE -> SQLSTATE 40001 ABORT",
+      dotColor: "var(--vermilion)",
+      anchorProgress: 0.72,
+    }),
+    Object.freeze({
+      code: "CH.05 // MELT & CHANGE",
+      nut: "NUT-05 · NUT-08",
+      endpoint: "POST /v1/melt/bolt11",
+      detail: "LND PREIMAGE 9c4e… · 18 SAT FEE RESERVE RETURNED",
+      dotColor: "var(--mint)",
+      anchorProgress: 0.93,
+    }),
+  ]);
+
+  const VAULT_META = Object.freeze([
+    Object.freeze({
+      code: "STRATUM 01 // SERIALIZABLE SSI",
+      badge: "POSTGRESQL 18",
+      short: "SERIALIZABLE SSI",
+      sub: "5s stmt · 10x retry · 0–4 tx",
+    }),
+    Object.freeze({
+      code: "STRATUM 02 // SQL DOMAINS",
+      badge: "SCHEMA LAYER",
+      short: "SECP256K1 DOMAINS",
+      sub: "cashu_point · cashu_scalar · PK",
+    }),
+    Object.freeze({
+      code: "STRATUM 03 // CRATE FIREWALL",
+      badge: "LINT-ENFORCED",
+      short: "ZERO NETWORK CRATES",
+      sub: "cashu · db · features · handlers",
+    }),
+    Object.freeze({
+      code: "STRATUM 04 // CUSTODY & OCI",
+      badge: "ROOTLESS UID 65532",
+      short: "RAM ENCLAVE & OCI",
+      sub: "MINT_SEED · forbid(unsafe) · 65532",
+    }),
+  ]);
 
   function assert(condition, message) {
     if (!condition) {
@@ -29,419 +88,2356 @@
     }
   }
 
-  function assertThemeConfig() {
-    const themeValues = Object.values(THEMES);
-    assert(themeValues.length === 2, "expected exactly two themes");
-    for (let index = 0; index < themeValues.length; index += 1) {
-      const theme = themeValues[index];
-      const meta = THEME_META[theme];
-      assert(meta !== undefined, `missing theme metadata for ${theme}`);
-      assert(typeof meta.color === "string", `theme color must be a string for ${theme}`);
-      assert(meta.color.length > 0, `theme color must not be empty for ${theme}`);
-      assert(
-        typeof meta.switchLabel === "string",
-        `theme switch label must be a string for ${theme}`,
-      );
-      assert(meta.switchLabel.length > 0, `theme switch label must not be empty for ${theme}`);
+  function clamp(value, min, max) {
+    if (value < min) {
+      return min;
+    }
+    if (value > max) {
+      return max;
+    }
+    return value;
+  }
+
+  function lerp(start, end, amount) {
+    return start + (end - start) * amount;
+  }
+
+  function rangeProgress(value, start, end) {
+    assert(end > start, "range end must exceed range start");
+    return clamp((value - start) / (end - start), 0, 1);
+  }
+
+  function easeOutCubic(t) {
+    const inv = 1 - clamp(t, 0, 1);
+    return 1 - inv * inv * inv;
+  }
+
+  function easeInOutCubic(t) {
+    const c = clamp(t, 0, 1);
+    if (c < 0.5) {
+      return 4 * c * c * c;
+    }
+    const f = -2 * c + 2;
+    return 1 - (f * f * f) / 2;
+  }
+
+  function getPalette() {
+    const light = document.documentElement.getAttribute("data-theme") === THEMES.LIGHT;
+    if (light) {
+      return {
+        light: true,
+        bg: "#f6f1e7",
+        elev: "#ede6d7",
+        plate: "#fcf9f2",
+        code: "#e7dfd0",
+        ink: "#151310",
+        ink2: "#474239",
+        ink3: "#5e574c",
+        line: "rgba(21, 19, 16, 0.14)",
+        lineStrong: "rgba(21, 19, 16, 0.28)",
+        brass: "#8b570c",
+        brassBright: "#a36812",
+        brassGlow: "rgba(139, 87, 12, 0.15)",
+        brassSoft: "rgba(139, 87, 12, 0.12)",
+        mint: "#0d6c51",
+        mintGlow: "rgba(13, 108, 81, 0.18)",
+        mintSoft: "rgba(13, 108, 81, 0.12)",
+        vermilion: "#b63125",
+        vermilionSoft: "rgba(182, 49, 37, 0.12)",
+      };
+    }
+    return {
+      light: false,
+      bg: "#070706",
+      elev: "#0e0d0b",
+      plate: "#151411",
+      code: "#0a0a08",
+      ink: "#f4eee3",
+      ink2: "#b6ad9f",
+      ink3: "#9a9183",
+      line: "rgba(244, 238, 227, 0.11)",
+      lineStrong: "rgba(244, 238, 227, 0.24)",
+      brass: "#e2b25c",
+      brassBright: "#f3cc82",
+      brassGlow: "rgba(226, 178, 92, 0.18)",
+      brassSoft: "rgba(226, 178, 92, 0.14)",
+      mint: "#5fd4ae",
+      mintGlow: "rgba(95, 212, 174, 0.22)",
+      mintSoft: "rgba(95, 212, 174, 0.14)",
+      vermilion: "#f07167",
+      vermilionSoft: "rgba(240, 113, 103, 0.16)",
+    };
+  }
+
+  function roundRectPath(ctx, x, y, w, h, r) {
+    const rad = Math.min(r, w / 2, h / 2);
+    ctx.beginPath();
+    ctx.moveTo(x + rad, y);
+    ctx.arcTo(x + w, y, x + w, y + h, rad);
+    ctx.arcTo(x + w, y + h, x, y + h, rad);
+    ctx.arcTo(x, y + h, x, y, rad);
+    ctx.arcTo(x, y, x + w, y, rad);
+    ctx.closePath();
+  }
+
+  function cubicPoint(p0, p1, p2, p3, t) {
+    const u = 1 - t;
+    const tt = t * t;
+    const uu = u * u;
+    const uuu = uu * u;
+    const ttt = tt * t;
+    return {
+      x: uuu * p0.x + 3 * uu * t * p1.x + 3 * u * tt * p2.x + ttt * p3.x,
+      y: uuu * p0.y + 3 * uu * t * p1.y + 3 * u * tt * p2.y + ttt * p3.y,
+    };
+  }
+
+  function drawPartialBezier(ctx, p0, p1, p2, p3, progress) {
+    const steps = 40;
+    const maxStep = Math.max(1, Math.floor(steps * clamp(progress, 0, 1)));
+    ctx.beginPath();
+    ctx.moveTo(p0.x, p0.y);
+    for (let i = 1; i <= maxStep; i += 1) {
+      const t = Math.min(1, (i / steps) * (progress / (maxStep / steps)));
+      const pt = cubicPoint(p0, p1, p2, p3, t);
+      ctx.lineTo(pt.x, pt.y);
+    }
+    ctx.stroke();
+  }
+
+  function drawGuilloche(ctx, radius, petals, amplitude, phase, strokeStyle, lineWidth) {
+    const steps = 220;
+    ctx.beginPath();
+    for (let i = 0; i <= steps; i += 1) {
+      const a = (i / steps) * Math.PI * 2;
+      const r = radius + Math.sin(a * petals + phase) * amplitude;
+      const x = Math.cos(a) * r;
+      const y = Math.sin(a) * r;
+      if (i === 0) {
+        ctx.moveTo(x, y);
+      } else {
+        ctx.lineTo(x, y);
+      }
+    }
+    ctx.closePath();
+    ctx.strokeStyle = strokeStyle;
+    ctx.lineWidth = lineWidth;
+    ctx.stroke();
+  }
+
+  function drawIrisBlades(ctx, radius, closure, pal) {
+    if (closure <= 0.01) {
+      return;
+    }
+    const blades = 12;
+    ctx.save();
+    ctx.beginPath();
+    ctx.arc(0, 0, radius, 0, Math.PI * 2);
+    ctx.clip();
+
+    const innerHole = lerp(radius * 0.98, 0, easeInOutCubic(closure));
+    for (let i = 0; i < blades; i += 1) {
+      const baseAngle = (i / blades) * Math.PI * 2 + closure * 0.72;
+      ctx.save();
+      ctx.rotate(baseAngle);
+      ctx.beginPath();
+      ctx.moveTo(innerHole, 0);
+      ctx.lineTo(radius * 1.15, -radius * 0.42);
+      ctx.lineTo(radius * 1.15, radius * 0.48);
+      ctx.closePath();
+      ctx.fillStyle = i % 2 === 0 ? pal.code : pal.plate;
+      ctx.fill();
+      ctx.strokeStyle = pal.brass;
+      ctx.globalAlpha = 0.48 * closure;
+      ctx.lineWidth = 1.1;
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    ctx.beginPath();
+    ctx.arc(0, 0, radius - 1, 0, Math.PI * 2);
+    ctx.strokeStyle = pal.brassBright;
+    ctx.lineWidth = 1.8;
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  function resolveTheme(root) {
+    const explicit = root.getAttribute("data-theme");
+    return explicit === THEMES.LIGHT ? THEMES.LIGHT : THEMES.DARK;
+  }
+
+  function syncThemeMeta(theme) {
+    const meta = document.querySelector('meta[name="theme-color"]');
+    if (meta instanceof HTMLMetaElement) {
+      meta.setAttribute("content", THEME_META[theme].color);
     }
   }
 
-  function isTheme(value) {
-    return value === THEMES.DARK || value === THEMES.LIGHT;
-  }
-
-  function parseTheme(value) {
-    if (isTheme(value)) {
-      return value;
+  function initTheme(root, onThemeChange) {
+    const toggle = document.getElementById("theme-toggle");
+    function refresh() {
+      const current = resolveTheme(root);
+      syncThemeMeta(current);
+      if (toggle instanceof HTMLButtonElement) {
+        toggle.hidden = false;
+        const label = THEME_META[current].buttonLabel;
+        toggle.textContent = label;
+        const target = current === THEMES.DARK ? THEMES.LIGHT : THEMES.DARK;
+        toggle.setAttribute("aria-label", `${label} — switch to ${target} theme`);
+      }
+      if (typeof onThemeChange === "function") {
+        onThemeChange(current);
+      }
     }
-    return null;
-  }
 
-  function oppositeTheme(theme) {
-    assert(isTheme(theme), `expected valid theme, got ${String(theme)}`);
-    const next = theme === THEMES.DARK ? THEMES.LIGHT : THEMES.DARK;
-    assert(isTheme(next), "opposite theme must be valid");
-    assert(next !== theme, "opposite theme must differ");
-    return next;
-  }
+    refresh();
 
-  function createDarkSchemeQuery() {
-    if (typeof window.matchMedia === "function") {
-      const query = window.matchMedia("(prefers-color-scheme: dark)");
-      assert(typeof query.matches === "boolean", "media query must expose matches");
-      return query;
-    }
-    return Object.freeze({ matches: false });
-  }
-
-  function readStoredTheme() {
-    try {
-      const stored = parseTheme(window.localStorage.getItem(THEME_STORAGE_KEY));
-      assert(stored === null || isTheme(stored), "parsed stored theme must be valid or null");
-      return stored;
-    } catch {
-      return null;
-    }
-  }
-
-  function writeStoredTheme(theme) {
-    assert(isTheme(theme), `cannot store invalid theme ${String(theme)}`);
-    try {
-      window.localStorage.setItem(THEME_STORAGE_KEY, theme);
-      return true;
-    } catch {
-      return false;
-    }
-  }
-
-  function resolveTheme(root, darkSchemeQuery) {
-    assert(root instanceof HTMLElement, "root element must exist");
-    assert(typeof darkSchemeQuery.matches === "boolean", "media query must expose matches");
-    const explicit = parseTheme(root.getAttribute("data-theme"));
-    const resolved = explicit !== null
-      ? explicit
-      : (darkSchemeQuery.matches ? THEMES.DARK : THEMES.LIGHT);
-    assert(isTheme(resolved), "resolved theme must be valid");
-    return resolved;
-  }
-
-  function syncThemeColor(theme) {
-    assert(isTheme(theme), `cannot sync theme color for invalid theme ${String(theme)}`);
-    const color = THEME_META[theme].color;
-    const metas = document.querySelectorAll('meta[name="theme-color"]');
-    assert(
-      metas.length <= THEME_COLOR_METAS_MAX,
-      `theme-color meta count ${metas.length} exceeds ${THEME_COLOR_METAS_MAX}`,
-    );
-    for (let index = 0; index < metas.length; index += 1) {
-      const meta = metas[index];
-      assert(meta instanceof HTMLMetaElement, "theme-color node must be a meta element");
-      meta.setAttribute("content", color);
-    }
-  }
-
-  function applyInitialTheme(root, darkSchemeQuery) {
-    assert(root instanceof HTMLElement, "document root must be an element");
-    assert(typeof darkSchemeQuery.matches === "boolean", "media query must expose matches");
-    const stored = readStoredTheme();
-    if (stored !== null) {
-      root.setAttribute("data-theme", stored);
-    }
-    syncThemeColor(resolveTheme(root, darkSchemeQuery));
-  }
-
-  function syncThemeToggle(themeToggle, root, darkSchemeQuery) {
-    assert(themeToggle instanceof HTMLButtonElement, "theme toggle must be a button");
-    const current = resolveTheme(root, darkSchemeQuery);
-    const next = oppositeTheme(current);
-    syncThemeColor(current);
-    const nextMeta = THEME_META[next];
-    assert(nextMeta !== undefined, `missing theme metadata for ${next}`);
-    themeToggle.textContent = nextMeta.switchLabel;
-    themeToggle.setAttribute("aria-label", `Switch to ${next} theme`);
-  }
-
-  function initThemeToggle(root, darkSchemeQuery) {
-    assert(root instanceof HTMLElement, "document root must be an element");
-    assert(typeof darkSchemeQuery.matches === "boolean", "media query must expose matches");
-
-    const themeToggle = document.getElementById("theme-toggle");
-    if (themeToggle instanceof HTMLButtonElement) {
-      themeToggle.hidden = false;
-      syncThemeToggle(themeToggle, root, darkSchemeQuery);
-      themeToggle.addEventListener("click", () => {
-        const next = oppositeTheme(resolveTheme(root, darkSchemeQuery));
+    if (toggle instanceof HTMLButtonElement) {
+      toggle.addEventListener("click", () => {
+        const next = resolveTheme(root) === THEMES.DARK ? THEMES.LIGHT : THEMES.DARK;
         root.setAttribute("data-theme", next);
-        writeStoredTheme(next);
-        syncThemeToggle(themeToggle, root, darkSchemeQuery);
+        try {
+          window.localStorage.setItem(THEME_STORAGE_KEY, next);
+        } catch {}
+        refresh();
       });
-    } else {
-      syncThemeColor(resolveTheme(root, darkSchemeQuery));
+    }
+  }
+
+  function initMobileMenu() {
+    const toggle = document.getElementById("menu-toggle");
+    const drawer = document.getElementById("mobile-drawer");
+    if (!(toggle instanceof HTMLButtonElement) || !(drawer instanceof HTMLElement)) {
+      return;
     }
 
-    if (typeof darkSchemeQuery.addEventListener === "function") {
-      darkSchemeQuery.addEventListener("change", () => {
-        if (themeToggle instanceof HTMLButtonElement) {
-          syncThemeToggle(themeToggle, root, darkSchemeQuery);
+    function setOpen(open) {
+      drawer.hidden = !open;
+      toggle.setAttribute("aria-expanded", open ? "true" : "false");
+      toggle.setAttribute("aria-label", open ? "Close navigation menu" : "Open navigation menu");
+      toggle.textContent = open ? "Close" : "Menu";
+    }
+
+    toggle.addEventListener("click", () => {
+      setOpen(drawer.hidden);
+    });
+
+    const links = drawer.querySelectorAll("a");
+    for (let i = 0; i < links.length; i += 1) {
+      links[i].addEventListener("click", () => {
+        setOpen(false);
+      });
+    }
+
+    document.addEventListener("keydown", (event) => {
+      if (event.key === "Escape" && !drawer.hidden) {
+        setOpen(false);
+        toggle.focus();
+      }
+    });
+  }
+
+  function initHeroMedallion(reducedMotionQuery) {
+    const canvas = document.getElementById("hero-canvas");
+    const readout = document.getElementById("hero-iris-readout");
+    if (!(canvas instanceof HTMLCanvasElement)) {
+      return { redraw: () => {}, setScrollRatio: () => {} };
+    }
+    const ctx = canvas.getContext("2d");
+    if (ctx === null) {
+      return { redraw: () => {}, setScrollRatio: () => {} };
+    }
+
+    let size = 480;
+    let time = 0.8;
+    let scrollRatio = 0;
+    let pointerX = 0;
+    let pointerY = 0;
+    let rafId = 0;
+    let visible = true;
+
+    function resize() {
+      const rect = canvas.getBoundingClientRect();
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      size = Math.max(240, Math.round(rect.width || 440));
+      canvas.width = Math.round(size * dpr);
+      canvas.height = Math.round(size * dpr);
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    }
+
+    function drawFrame() {
+      const pal = getPalette();
+      const cx = size * 0.5;
+      const cy = size * 0.5;
+      const r = size * 0.39;
+
+      ctx.clearRect(0, 0, size, size);
+
+      const glow = ctx.createRadialGradient(
+        cx + pointerX * 22,
+        cy + pointerY * 22,
+        r * 0.08,
+        cx,
+        cy,
+        r * 1.24,
+      );
+      glow.addColorStop(0, pal.brassGlow);
+      glow.addColorStop(0.6, "rgba(0,0,0,0)");
+      ctx.fillStyle = glow;
+      ctx.fillRect(0, 0, size, size);
+
+      ctx.save();
+      ctx.translate(cx, cy);
+
+      ctx.beginPath();
+      ctx.arc(0, 0, r * 1.12, 0, Math.PI * 2);
+      ctx.strokeStyle = pal.line;
+      ctx.lineWidth = 1;
+      ctx.stroke();
+
+      const ticks = 32;
+      for (let i = 0; i < ticks; i += 1) {
+        const angle = (i / ticks) * Math.PI * 2 + time * 0.06 + scrollRatio * 0.45;
+        const major = i % 4 === 0;
+        const inner = major ? r * 0.96 : r * 1.01;
+        const outer = major ? r * 1.10 : r * 1.06;
+        ctx.beginPath();
+        ctx.moveTo(Math.cos(angle) * inner, Math.sin(angle) * inner);
+        ctx.lineTo(Math.cos(angle) * outer, Math.sin(angle) * outer);
+        ctx.strokeStyle = major ? pal.brass : pal.lineStrong;
+        ctx.lineWidth = major ? 1.5 : 0.9;
+        ctx.stroke();
+      }
+
+      const rimGrad = ctx.createLinearGradient(-r, -r, r, r);
+      rimGrad.addColorStop(0, pal.brassBright);
+      rimGrad.addColorStop(0.5, pal.brass);
+      rimGrad.addColorStop(1, pal.lineStrong);
+
+      ctx.beginPath();
+      ctx.arc(0, 0, r * 0.92, 0, Math.PI * 2);
+      ctx.fillStyle = pal.plate;
+      ctx.fill();
+      ctx.strokeStyle = rimGrad;
+      ctx.lineWidth = 2;
+      ctx.stroke();
+
+      ctx.save();
+      ctx.rotate(time * 0.05);
+      drawGuilloche(ctx, r * 0.78, 16, r * 0.055, 0, pal.brassSoft, 1.15);
+      drawGuilloche(ctx, r * 0.78, 16, r * 0.055, Math.PI, pal.line, 0.95);
+      drawGuilloche(ctx, r * 0.62, 12, r * 0.036, time * 0.2, pal.mintSoft, 1);
+      ctx.restore();
+
+      ctx.beginPath();
+      ctx.arc(0, 0, r * 0.56, 0, Math.PI * 2);
+      ctx.fillStyle = pal.bg;
+      ctx.fill();
+      ctx.strokeStyle = pal.lineStrong;
+      ctx.lineWidth = 1.2;
+      ctx.stroke();
+
+      const irisClosure = clamp(
+        reducedMotionQuery.matches
+          ? 0.22
+          : 0.14 + Math.sin(time * 0.55) * 0.06 + scrollRatio * 0.84,
+        0,
+        0.98,
+      );
+
+      const faceAlpha = clamp(1 - irisClosure * 1.5, 0, 1);
+      if (faceAlpha > 0.02) {
+        ctx.save();
+        ctx.globalAlpha = faceAlpha;
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+
+        ctx.fillStyle = pal.brassBright;
+        ctx.font = `400 ${Math.round(r * 0.34)}px "Instrument Serif", Georgia, serif`;
+        ctx.fillText("1,024", 0, -r * 0.08);
+
+        ctx.fillStyle = pal.ink2;
+        ctx.font = `600 ${Math.round(r * 0.085)}px "Geist Mono", monospace`;
+        ctx.fillText("SAT · Y = H(x)", 0, r * 0.15);
+
+        ctx.fillStyle = pal.mint;
+        ctx.font = `600 ${Math.round(r * 0.072)}px "Geist Mono", monospace`;
+        ctx.fillText("DLEQ · NUT-12", 0, r * 0.30);
+        ctx.restore();
+      }
+
+      drawIrisBlades(ctx, r * 0.56, irisClosure, pal);
+
+      const sealedAlpha = clamp((irisClosure - 0.58) / 0.32, 0, 1);
+      if (sealedAlpha > 0.02) {
+        ctx.save();
+        ctx.globalAlpha = sealedAlpha;
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        ctx.fillStyle = pal.brassBright;
+        ctx.font = `600 ${Math.round(r * 0.12)}px "Geist Mono", monospace`;
+        ctx.fillText("B_ = Y + r·G", 0, -r * 0.05);
+        ctx.fillStyle = pal.mint;
+        ctx.font = `600 ${Math.round(r * 0.075)}px "Geist Mono", monospace`;
+        ctx.fillText("BLINDED · 0 BITS LEAKED", 0, r * 0.13);
+        ctx.restore();
+      }
+
+      ctx.save();
+      ctx.rotate(-time * 0.14);
+      ctx.setLineDash([10, 8]);
+      ctx.beginPath();
+      ctx.arc(0, 0, r * 0.99, 0, Math.PI * 1.2);
+      ctx.strokeStyle = pal.brass;
+      ctx.lineWidth = 1.25;
+      ctx.stroke();
+
+      ctx.setLineDash([4, 7]);
+      ctx.beginPath();
+      ctx.arc(0, 0, r * 0.99, Math.PI * 1.32, Math.PI * 1.9);
+      ctx.strokeStyle = pal.mint;
+      ctx.stroke();
+      ctx.restore();
+
+      ctx.restore();
+
+      if (readout) {
+        readout.textContent = irisClosure > 0.52
+          ? "IRIS: SEALED · B_ = Y + r·G"
+          : "IRIS: OPEN · Y = H(x)";
+      }
+    }
+
+    function tick() {
+      rafId = 0;
+      if (!visible || reducedMotionQuery.matches) {
+        return;
+      }
+      time += 0.012;
+      drawFrame();
+      rafId = window.requestAnimationFrame(tick);
+    }
+
+    function start() {
+      if (reducedMotionQuery.matches) {
+        drawFrame();
+        return;
+      }
+      if (visible && rafId === 0) {
+        rafId = window.requestAnimationFrame(tick);
+      }
+    }
+
+    function stop() {
+      if (rafId !== 0) {
+        window.cancelAnimationFrame(rafId);
+        rafId = 0;
+      }
+    }
+
+    resize();
+    drawFrame();
+
+    if (typeof IntersectionObserver === "function") {
+      const obs = new IntersectionObserver((entries) => {
+        visible = entries[0] ? entries[0].isIntersecting : true;
+        if (visible) {
+          start();
         } else {
-          syncThemeColor(resolveTheme(root, darkSchemeQuery));
+          stop();
+        }
+      });
+      obs.observe(canvas);
+    } else {
+      start();
+    }
+
+    const heroEl = document.getElementById("hero");
+    if (heroEl instanceof HTMLElement) {
+      heroEl.addEventListener("pointermove", (ev) => {
+        if (reducedMotionQuery.matches) {
+          return;
+        }
+        const rect = heroEl.getBoundingClientRect();
+        pointerX = clamp(((ev.clientX - rect.left) / Math.max(1, rect.width) - 0.5) * 2, -1, 1);
+        pointerY = clamp(((ev.clientY - rect.top) / Math.max(1, rect.height) - 0.5) * 2, -1, 1);
+      }, { passive: true });
+    }
+
+    window.addEventListener("resize", () => {
+      resize();
+      drawFrame();
+    }, { passive: true });
+
+    if (typeof reducedMotionQuery.addEventListener === "function") {
+      reducedMotionQuery.addEventListener("change", () => {
+        stop();
+        start();
+      });
+    }
+
+    return {
+      redraw: drawFrame,
+      setScrollRatio: (ratio) => {
+        scrollRatio = clamp(ratio, 0, 1);
+        if (reducedMotionQuery.matches) {
+          drawFrame();
+        }
+      },
+    };
+  }
+
+  function createChamberRenderer(canvas) {
+    const ctx = canvas.getContext("2d");
+    const W = 960;
+    const H = 600;
+    let dpr = 1;
+
+    function syncSize() {
+      dpr = Math.min(window.devicePixelRatio || 1, 2);
+      canvas.width = Math.round(W * dpr);
+      canvas.height = Math.round(H * dpr);
+    }
+    syncSize();
+
+    function drawBox(x, y, w, h, title, value, accent, pal) {
+      ctx.save();
+      roundRectPath(ctx, x, y, w, h, 10);
+      ctx.fillStyle = pal.plate;
+      ctx.fill();
+      ctx.strokeStyle = accent || pal.lineStrong;
+      ctx.lineWidth = 1.4;
+      ctx.stroke();
+
+      ctx.fillStyle = pal.ink3;
+      ctx.font = '600 12px "Geist Mono", monospace';
+      ctx.textAlign = "left";
+      ctx.textBaseline = "middle";
+      ctx.fillText(title, x + 16, y + 23);
+
+      ctx.fillStyle = accent || pal.ink;
+      ctx.font = '600 15px "Geist Mono", monospace';
+      ctx.fillText(value, x + 16, y + 48);
+      ctx.restore();
+    }
+
+    function drawCoin(x, y, scale, alpha, opts, pal) {
+      if (alpha <= 0.01) {
+        return;
+      }
+      ctx.save();
+      ctx.globalAlpha = alpha;
+      ctx.translate(x, y);
+      ctx.scale(scale, scale);
+
+      if (opts.dleqGlow > 0.01) {
+        const g = ctx.createRadialGradient(0, 0, 28, 0, 0, 112);
+        g.addColorStop(0, pal.mintGlow);
+        g.addColorStop(1, "rgba(0,0,0,0)");
+        ctx.fillStyle = g;
+        ctx.beginPath();
+        ctx.arc(0, 0, 112, 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      const r = 74;
+      ctx.beginPath();
+      ctx.arc(0, 0, r, 0, Math.PI * 2);
+      ctx.fillStyle = pal.elev;
+      ctx.fill();
+      ctx.strokeStyle = opts.mintRim ? pal.mint : pal.brass;
+      ctx.lineWidth = 2.4;
+      ctx.stroke();
+
+      drawGuilloche(ctx, r * 0.84, 16, 4, opts.spin || 0, pal.brassSoft, 1.1);
+
+      ctx.beginPath();
+      ctx.arc(0, 0, r * 0.72, 0, Math.PI * 2);
+      ctx.fillStyle = pal.bg;
+      ctx.fill();
+      ctx.strokeStyle = pal.lineStrong;
+      ctx.lineWidth = 1;
+      ctx.stroke();
+
+      const innerAlpha = clamp(1 - opts.shroud * 2.2, 0, 1);
+      if (innerAlpha > 0.02) {
+        ctx.save();
+        ctx.globalAlpha = alpha * innerAlpha;
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        ctx.fillStyle = pal.brassBright;
+        ctx.font = '400 24px "Instrument Serif", Georgia, serif';
+        ctx.fillText("1,024 sat", 0, -16);
+        ctx.fillStyle = pal.ink;
+        ctx.font = '600 15px "Geist Mono", monospace';
+        ctx.fillText(opts.eq, 0, 8);
+        ctx.fillStyle = opts.mintRim ? pal.mint : pal.ink3;
+        ctx.font = '600 10.5px "Geist Mono", monospace';
+        ctx.fillText(opts.sub, 0, 27);
+        ctx.restore();
+      }
+
+      drawIrisBlades(ctx, r * 0.78, opts.shroud, pal);
+
+      const shroudLabelAlpha = clamp((opts.shroud - 0.65) / 0.3, 0, 1);
+      if (shroudLabelAlpha > 0.02) {
+        ctx.save();
+        ctx.globalAlpha = alpha * shroudLabelAlpha;
+        ctx.beginPath();
+        ctx.arc(0, 0, r * 0.71, 0, Math.PI * 2);
+        ctx.fillStyle = pal.bg;
+        ctx.fill();
+        ctx.strokeStyle = pal.brass;
+        ctx.lineWidth = 1.2;
+        ctx.stroke();
+
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        ctx.fillStyle = pal.brassBright;
+        ctx.font = '600 12px "Geist Mono", monospace';
+        ctx.fillText(opts.shroudEq, 0, -7);
+        ctx.fillStyle = opts.signed ? pal.mint : pal.ink2;
+        ctx.font = '600 9px "Geist Mono", monospace';
+        ctx.fillText(opts.shroudSub, 0, 12);
+        ctx.restore();
+      }
+
+      if (opts.dleqGlow > 0.02) {
+        ctx.save();
+        ctx.globalAlpha = alpha * opts.dleqGlow;
+        ctx.setLineDash([8, 6]);
+        ctx.beginPath();
+        ctx.arc(0, 0, r + 12, 0, Math.PI * 2);
+        ctx.strokeStyle = pal.mint;
+        ctx.lineWidth = 2;
+        ctx.stroke();
+        ctx.setLineDash([]);
+
+        roundRectPath(ctx, -98, -r - 44, 196, 28, 14);
+        ctx.fillStyle = pal.plate;
+        ctx.fill();
+        ctx.strokeStyle = pal.mint;
+        ctx.lineWidth = 1.4;
+        ctx.stroke();
+        ctx.fillStyle = pal.mint;
+        ctx.font = '600 11.5px "Geist Mono", monospace';
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        ctx.fillText("DLEQ VERIFIED OFFLINE", 0, -r - 30);
+        ctx.restore();
+      }
+
+      ctx.restore();
+    }
+
+    function render(p) {
+      if (ctx === null) {
+        return;
+      }
+      const pal = getPalette();
+      const clamped = clamp(p, 0, 1);
+
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      ctx.clearRect(0, 0, W, H);
+      ctx.fillStyle = pal.bg;
+      ctx.fillRect(0, 0, W, H);
+
+      ctx.fillStyle = pal.line;
+      for (let gx = 24; gx < W; gx += 32) {
+        for (let gy = 24; gy < H; gy += 32) {
+          ctx.fillRect(gx, gy, 1.5, 1.5);
+        }
+      }
+
+      ctx.save();
+      ctx.strokeStyle = pal.lineStrong;
+      ctx.lineWidth = 1.4;
+      ctx.setLineDash([5, 7]);
+      ctx.beginPath();
+      ctx.moveTo(W * 0.5, 32);
+      ctx.lineTo(W * 0.5, H - 54);
+      ctx.stroke();
+      ctx.setLineDash([]);
+
+      ctx.font = '600 12px "Geist Mono", monospace';
+      ctx.fillStyle = pal.ink3;
+      ctx.textAlign = "left";
+      ctx.fillText("WALLET ENCLAVE (PRIVATE)", 32, 38);
+      ctx.textAlign = "right";
+      ctx.fillText("SERIALMINT · POSTGRESQL 18", W - 32, 38);
+
+      const boundaryText = clamped >= 0.60 && clamped < 0.80
+        ? "SERIALIZABLE BARRIER"
+        : clamped >= 0.24 && clamped < 0.58
+          ? "ONLY B_ & C_ CROSS"
+          : "TRUST BOUNDARY";
+      roundRectPath(ctx, W * 0.5 - 102, H - 46, 204, 28, 6);
+      ctx.fillStyle = pal.plate;
+      ctx.fill();
+      ctx.strokeStyle = pal.lineStrong;
+      ctx.lineWidth = 1.1;
+      ctx.stroke();
+      ctx.fillStyle = pal.ink2;
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.font = '600 11px "Geist Mono", monospace';
+      ctx.fillText(boundaryText, W * 0.5, H - 32);
+      ctx.restore();
+
+      const mintOp = 1 - easeInOutCubic(rangeProgress(clamped, 0.17, 0.22));
+      if (mintOp > 0.01) {
+        const flow = easeOutCubic(rangeProgress(clamped, 0.01, 0.14));
+        ctx.save();
+        ctx.globalAlpha = mintOp;
+
+        const p0 = { x: 140, y: 170 };
+        const p1 = { x: 300, y: 170 };
+        const p2 = { x: 420, y: 170 };
+        const p3 = { x: 540, y: 170 };
+        ctx.strokeStyle = pal.lineStrong;
+        ctx.lineWidth = 2.4;
+        ctx.beginPath();
+        ctx.moveTo(p0.x, p0.y);
+        ctx.lineTo(p3.x, p3.y);
+        ctx.stroke();
+
+        ctx.strokeStyle = pal.brass;
+        ctx.lineWidth = 3.2;
+        drawPartialBezier(ctx, p0, p1, p2, p3, flow);
+
+        const q0 = { x: 740, y: 170 };
+        const q1 = { x: 785, y: 170 };
+        const q2 = { x: 790, y: 215 };
+        const q3 = { x: 790, y: 280 };
+        ctx.strokeStyle = pal.lineStrong;
+        ctx.lineWidth = 2.4;
+        ctx.beginPath();
+        ctx.moveTo(q0.x, q0.y);
+        ctx.bezierCurveTo(q1.x, q1.y, q2.x, q2.y, q3.x, q3.y);
+        ctx.stroke();
+
+        const flow2 = easeOutCubic(rangeProgress(clamped, 0.08, 0.16));
+        ctx.strokeStyle = pal.brass;
+        ctx.lineWidth = 3.2;
+        drawPartialBezier(ctx, q0, q1, q2, q3, flow2);
+
+        if (flow > 0.05 && flow < 0.98) {
+          const pkt = cubicPoint(p0, p1, p2, p3, flow);
+          ctx.beginPath();
+          ctx.arc(pkt.x, pkt.y, 7, 0, Math.PI * 2);
+          ctx.fillStyle = pal.brassBright;
+          ctx.fill();
+        }
+
+        ctx.beginPath();
+        ctx.arc(110, 170, 34, 0, Math.PI * 2);
+        ctx.fillStyle = pal.elev;
+        ctx.fill();
+        ctx.strokeStyle = pal.brass;
+        ctx.lineWidth = 2;
+        ctx.stroke();
+        ctx.fillStyle = pal.brassBright;
+        ctx.beginPath();
+        ctx.moveTo(114, 152);
+        ctx.lineTo(99, 172);
+        ctx.lineTo(110, 172);
+        ctx.lineTo(106, 189);
+        ctx.lineTo(121, 168);
+        ctx.lineTo(110, 168);
+        ctx.closePath();
+        ctx.fill();
+        ctx.fillStyle = pal.ink3;
+        ctx.font = '600 11px "Geist Mono", monospace';
+        ctx.textAlign = "center";
+        ctx.fillText("LND BOLT11", 110, 224);
+
+        const isPaid = flow > 0.62;
+        drawBox(
+          540,
+          134,
+          204,
+          72,
+          "OUTBOX + LISTEN/NOTIFY",
+          isPaid ? "QUOTE: PAID" : "QUOTE: UNPAID",
+          isPaid ? pal.mint : pal.brass,
+          pal,
+        );
+
+        ctx.beginPath();
+        ctx.arc(790, 348, 66, 0, Math.PI * 2);
+        ctx.fillStyle = pal.elev;
+        ctx.fill();
+        ctx.strokeStyle = pal.line;
+        ctx.lineWidth = 3;
+        ctx.stroke();
+
+        ctx.beginPath();
+        ctx.arc(790, 348, 66, -Math.PI * 0.5, -Math.PI * 0.5 + Math.PI * 2 * flow2);
+        ctx.strokeStyle = pal.brass;
+        ctx.lineWidth = 3.5;
+        ctx.stroke();
+
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        ctx.fillStyle = pal.ink;
+        ctx.font = '600 22px "Geist Mono", monospace';
+        ctx.fillText("1,024", 790, 340);
+        ctx.fillStyle = pal.ink3;
+        ctx.font = '600 11px "Geist Mono", monospace';
+        ctx.fillText("SAT SETTLED", 790, 364);
+        ctx.restore();
+      }
+
+      const blindIn = easeInOutCubic(rangeProgress(clamped, 0.20, 0.25));
+      const blindOut = 1 - easeInOutCubic(rangeProgress(clamped, 0.36, 0.41));
+      const blindOp = Math.min(blindIn, blindOut);
+      if (blindOp > 0.01) {
+        ctx.save();
+        ctx.globalAlpha = blindOp;
+        drawBox(
+          56,
+          444,
+          360,
+          72,
+          "WALLET KEEPS PRIVATE BLINDING KEY",
+          "r = 0x7c4e… (never leaves device)",
+          pal.mint,
+          pal,
+        );
+        drawBox(
+          544,
+          444,
+          360,
+          72,
+          "MINT SEES ONLY BLINDED POINT B_",
+          "02a9f4c8… (0 bits about secret x)",
+          pal.brass,
+          pal,
+        );
+
+        const trail = easeInOutCubic(rangeProgress(clamped, 0.29, 0.39));
+        if (trail > 0.02) {
+          ctx.setLineDash([6, 6]);
+          ctx.strokeStyle = pal.brass;
+          ctx.lineWidth = 1.8;
+          ctx.beginPath();
+          ctx.moveTo(240, 290);
+          ctx.lineTo(lerp(240, 720, trail), 290);
+          ctx.stroke();
+          ctx.setLineDash([]);
+        }
+        ctx.restore();
+      }
+
+      const pressIn = easeInOutCubic(rangeProgress(clamped, 0.37, 0.43));
+      const pressOut = 1 - easeInOutCubic(rangeProgress(clamped, 0.56, 0.62));
+      const pressOp = Math.min(pressIn, pressOut);
+      if (pressOp > 0.01) {
+        const strike = Math.sin(rangeProgress(clamped, 0.42, 0.50) * Math.PI);
+        ctx.save();
+        ctx.globalAlpha = pressOp;
+
+        roundRectPath(ctx, 540, 72, 360, 444, 14);
+        ctx.fillStyle = pal.elev;
+        ctx.fill();
+        ctx.strokeStyle = pal.lineStrong;
+        ctx.lineWidth = 1.5;
+        ctx.stroke();
+
+        ctx.fillStyle = pal.ink2;
+        ctx.font = '600 12px "Geist Mono", monospace';
+        ctx.textAlign = "left";
+        ctx.fillText("ZEROIZE-ON-DROP RAM ENCLAVE", 564, 102);
+        ctx.fillStyle = pal.ink3;
+        ctx.font = '500 12px "Geist Mono", monospace';
+        ctx.fillText("k = derive(MINT_SEED, 1024)", 564, 124);
+
+        const topY = 148 + strike * 34;
+        roundRectPath(ctx, 594, topY, 252, 46, 8);
+        ctx.fillStyle = pal.plate;
+        ctx.fill();
+        ctx.strokeStyle = pal.brass;
+        ctx.lineWidth = 1.8;
+        ctx.stroke();
+        ctx.fillStyle = pal.brassBright;
+        ctx.font = '600 13px "Geist Mono", monospace';
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        ctx.fillText("SIGNING DIE · k·B_", 720, topY + 23);
+
+        const botY = 414 - strike * 34;
+        roundRectPath(ctx, 594, botY, 252, 46, 8);
+        ctx.fillStyle = pal.plate;
+        ctx.fill();
+        ctx.strokeStyle = pal.mint;
+        ctx.lineWidth = 1.8;
+        ctx.stroke();
+        ctx.fillStyle = pal.mint;
+        ctx.fillText("NUT-12 DLEQ(e, s)", 720, botY + 23);
+
+        if (strike > 0.25) {
+          ctx.beginPath();
+          ctx.arc(720, 290, 74 + strike * 46, 0, Math.PI * 2);
+          ctx.strokeStyle = pal.brassBright;
+          ctx.globalAlpha = pressOp * (1 - strike) * 0.85;
+          ctx.lineWidth = 2.4;
+          ctx.stroke();
+        }
+        ctx.restore();
+      }
+
+      const pgIn = easeInOutCubic(rangeProgress(clamped, 0.59, 0.64));
+      const pgOut = 1 - easeInOutCubic(rangeProgress(clamped, 0.77, 0.82));
+      const pgOp = Math.min(pgIn, pgOut);
+      if (pgOp > 0.01) {
+        const race = easeOutCubic(rangeProgress(clamped, 0.62, 0.74));
+        const atkFwd = easeOutCubic(rangeProgress(clamped, 0.62, 0.70));
+        const atkBnc = easeOutCubic(rangeProgress(clamped, 0.70, 0.77));
+        const shock = Math.sin(rangeProgress(clamped, 0.69, 0.75) * Math.PI);
+
+        ctx.save();
+        ctx.globalAlpha = pgOp;
+
+        roundRectPath(ctx, 520, 86, 396, 424, 14);
+        ctx.fillStyle = pal.elev;
+        ctx.fill();
+        ctx.strokeStyle = pal.lineStrong;
+        ctx.lineWidth = 1.5;
+        ctx.stroke();
+
+        ctx.fillStyle = pal.ink;
+        ctx.font = '600 13px "Geist Mono", monospace';
+        ctx.textAlign = "left";
+        ctx.fillText("BEGIN ISOLATION LEVEL SERIALIZABLE", 544, 118);
+        ctx.fillStyle = pal.ink3;
+        ctx.font = '500 12px "Geist Mono", monospace';
+        ctx.fillText("NOT DEFERRABLE · stmt_timeout = 5s", 544, 140);
+
+        ctx.strokeStyle = pal.mint;
+        ctx.lineWidth = 4;
+        ctx.beginPath();
+        ctx.moveTo(548, 166);
+        ctx.lineTo(548, 480);
+        ctx.stroke();
+
+        const tx1Alpha = lerp(0.32, 1, rangeProgress(clamped, 0.66, 0.72));
+        ctx.save();
+        ctx.globalAlpha = pgOp * tx1Alpha;
+        roundRectPath(ctx, 574, 174, 316, 84, 8);
+        ctx.fillStyle = pal.mintSoft;
+        ctx.fill();
+        ctx.strokeStyle = pal.mint;
+        ctx.lineWidth = 1.5;
+        ctx.stroke();
+        ctx.fillStyle = pal.mint;
+        ctx.font = '600 13px "Geist Mono", monospace';
+        ctx.fillText("TX1 · BOB SWAP (COMMIT)", 592, 204);
+        ctx.fillStyle = pal.ink;
+        ctx.font = '500 13px "Geist Mono", monospace';
+        ctx.fillText("INSERT proofs(Y) -> SPENT", 592, 234);
+        ctx.restore();
+
+        const tx2Alpha = lerp(0.32, 1, rangeProgress(clamped, 0.69, 0.74));
+        ctx.save();
+        ctx.globalAlpha = pgOp * tx2Alpha;
+        roundRectPath(ctx, 574, 286, 316, 84, 8);
+        ctx.fillStyle = pal.vermilionSoft;
+        ctx.fill();
+        ctx.strokeStyle = pal.vermilion;
+        ctx.lineWidth = 1.5;
+        ctx.stroke();
+        ctx.fillStyle = pal.vermilion;
+        ctx.font = '600 13px "Geist Mono", monospace';
+        ctx.fillText("TX2 · DOUBLE-SPEND RACE", 592, 316);
+        ctx.fillStyle = pal.vermilion;
+        ctx.font = '500 13px "Geist Mono", monospace';
+        ctx.fillText("SQLSTATE 40001 / PK ABORT", 592, 346);
+        ctx.restore();
+
+        drawBox(
+          574,
+          398,
+          316,
+          76,
+          "PRIMARY KEY BARRIER",
+          "proofs(hashed_secret) UNIQUE",
+          pal.lineStrong,
+          pal,
+        );
+
+        const bobX = lerp(164, 444, race);
+        roundRectPath(ctx, bobX - 88, 186, 176, 58, 29);
+        ctx.fillStyle = pal.plate;
+        ctx.fill();
+        ctx.strokeStyle = pal.mint;
+        ctx.lineWidth = 2;
+        ctx.stroke();
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        ctx.fillStyle = pal.ink;
+        ctx.font = '600 14px "Geist Mono", monospace';
+        ctx.fillText("BOB (x, C)", bobX, 206);
+        ctx.fillStyle = pal.mint;
+        ctx.font = '600 11.5px "Geist Mono", monospace';
+        ctx.fillText("SWAP -> FRESH C2", bobX, 226);
+
+        const atkX = lerp(164, 448, atkFwd) - atkBnc * 110;
+        roundRectPath(ctx, atkX - 88, 298, 176, 58, 29);
+        ctx.fillStyle = pal.plate;
+        ctx.fill();
+        ctx.strokeStyle = pal.vermilion;
+        ctx.lineWidth = 2;
+        ctx.stroke();
+        ctx.fillStyle = pal.vermilion;
+        ctx.font = '600 14px "Geist Mono", monospace';
+        ctx.fillText("CLONE (x, C)", atkX, 318);
+        ctx.fillStyle = pal.ink2;
+        ctx.font = '600 11.5px "Geist Mono", monospace';
+        ctx.fillText("RACE ATTEMPT", atkX, 338);
+
+        if (shock > 0.04) {
+          ctx.beginPath();
+          ctx.arc(548, 327, 16 + shock * 32, 0, Math.PI * 2);
+          ctx.strokeStyle = pal.vermilion;
+          ctx.globalAlpha = pgOp * shock * 0.9;
+          ctx.lineWidth = 2.6;
+          ctx.stroke();
+
+          for (let s = 0; s < 8; s += 1) {
+            const ang = Math.PI * 0.65 + (s / 7) * Math.PI * 0.7;
+            const d1 = 18 + shock * 20;
+            const d2 = 28 + shock * 46;
+            ctx.beginPath();
+            ctx.moveTo(548 + Math.cos(ang) * d1, 327 + Math.sin(ang) * d1);
+            ctx.lineTo(548 + Math.cos(ang) * d2, 327 + Math.sin(ang) * d2);
+            ctx.stroke();
+          }
+        }
+        ctx.restore();
+      }
+
+      const meltOp = easeInOutCubic(rangeProgress(clamped, 0.79, 0.84));
+      if (meltOp > 0.01) {
+        const pay = easeOutCubic(rangeProgress(clamped, 0.82, 0.93));
+        const chg = easeOutCubic(rangeProgress(clamped, 0.88, 0.97));
+        ctx.save();
+        ctx.globalAlpha = meltOp;
+
+        const m0 = { x: 240, y: 290 };
+        const m1 = { x: 470, y: 290 };
+        const m2 = { x: 560, y: 205 };
+        const m3 = { x: 700, y: 205 };
+        ctx.strokeStyle = pal.lineStrong;
+        ctx.lineWidth = 2.4;
+        ctx.beginPath();
+        ctx.moveTo(m0.x, m0.y);
+        ctx.bezierCurveTo(m1.x, m1.y, m2.x, m2.y, m3.x, m3.y);
+        ctx.stroke();
+
+        ctx.strokeStyle = pal.brass;
+        ctx.lineWidth = 3.2;
+        drawPartialBezier(ctx, m0, m1, m2, m3, pay);
+
+        const c0 = { x: 530, y: 290 };
+        const c1 = { x: 485, y: 410 };
+        const c2 = { x: 350, y: 432 };
+        const c3 = { x: 240, y: 432 };
+        ctx.strokeStyle = pal.lineStrong;
+        ctx.lineWidth = 2.4;
+        ctx.beginPath();
+        ctx.moveTo(c0.x, c0.y);
+        ctx.bezierCurveTo(c1.x, c1.y, c2.x, c2.y, c3.x, c3.y);
+        ctx.stroke();
+
+        ctx.strokeStyle = pal.mint;
+        ctx.lineWidth = 3;
+        drawPartialBezier(ctx, c0, c1, c2, c3, chg);
+
+        roundRectPath(ctx, 700, 152, 206, 106, 12);
+        ctx.fillStyle = pal.plate;
+        ctx.fill();
+        ctx.strokeStyle = pal.brass;
+        ctx.lineWidth = 1.6;
+        ctx.stroke();
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        ctx.fillStyle = pal.ink3;
+        ctx.font = '600 12px "Geist Mono", monospace';
+        ctx.fillText("BOLT11 SETTLED", 803, 180);
+        ctx.fillStyle = pal.ink;
+        ctx.font = '600 22px "Geist Mono", monospace';
+        ctx.fillText("1,000 sat", 803, 208);
+        ctx.fillStyle = pal.brassBright;
+        ctx.font = '500 12px "Geist Mono", monospace';
+        ctx.fillText("preimage 9c4e…", 803, 236);
+
+        if (chg > 0.04) {
+          ctx.save();
+          ctx.globalAlpha = meltOp * chg;
+          ctx.translate(240, 432);
+          ctx.scale(lerp(0.7, 1, chg), lerp(0.7, 1, chg));
+          ctx.beginPath();
+          ctx.arc(0, 0, 44, 0, Math.PI * 2);
+          ctx.fillStyle = pal.elev;
+          ctx.fill();
+          ctx.strokeStyle = pal.mint;
+          ctx.lineWidth = 2.2;
+          ctx.stroke();
+          ctx.fillStyle = pal.mint;
+          ctx.font = '600 16px "Geist Mono", monospace';
+          ctx.fillText("18 sat", 0, -4);
+          ctx.fillStyle = pal.ink3;
+          ctx.font = '600 10px "Geist Mono", monospace';
+          ctx.fillText("NUT-08 CHANGE", 0, 16);
+          ctx.restore();
+        }
+        ctx.restore();
+      }
+
+      let coinX = 240;
+      let coinY = 290;
+      let coinScale = 1;
+      let coinAlpha = 1;
+
+      if (clamped < 0.20) {
+        const rise = easeOutCubic(rangeProgress(clamped, 0.04, 0.16));
+        coinX = 240;
+        coinY = 338;
+        coinScale = lerp(0.84, 1, rise);
+        coinAlpha = lerp(0.35, 1, rise);
+      } else if (clamped < 0.40) {
+        const lift = easeInOutCubic(rangeProgress(clamped, 0.20, 0.27));
+        const cross = easeInOutCubic(rangeProgress(clamped, 0.29, 0.39));
+        coinX = lerp(240, 720, cross);
+        coinY = lerp(338, 290, lift);
+      } else if (clamped < 0.60) {
+        const back = easeInOutCubic(rangeProgress(clamped, 0.50, 0.56));
+        coinX = lerp(720, 240, back);
+        coinY = 290;
+      } else if (clamped < 0.80) {
+        const out = 1 - easeInOutCubic(rangeProgress(clamped, 0.60, 0.63));
+        const backIn = easeInOutCubic(rangeProgress(clamped, 0.77, 0.80));
+        coinAlpha = Math.max(out, backIn);
+        coinX = 240;
+        coinY = 290;
+      } else {
+        const toMelt = easeInOutCubic(rangeProgress(clamped, 0.82, 0.92));
+        coinX = lerp(240, 520, toMelt);
+        coinY = 290;
+        coinScale = lerp(1, 0.88, toMelt);
+      }
+
+      const shroudIn = easeInOutCubic(rangeProgress(clamped, 0.21, 0.27));
+      const shroudOut = 1 - easeInOutCubic(rangeProgress(clamped, 0.525, 0.56));
+      const shroud = clamped < 0.57 ? Math.min(shroudIn, shroudOut) : 0;
+
+      const dleqIn = easeOutCubic(rangeProgress(clamped, 0.555, 0.58));
+      const dleqOut = 1 - easeInOutCubic(rangeProgress(clamped, 0.60, 0.63));
+      const dleqGlow = clamped >= 0.555 && clamped < 0.64 ? Math.min(dleqIn, dleqOut) : 0;
+
+      const isSigned = clamped >= 0.46;
+      const isUnblinded = clamped >= 0.55;
+      const isSpent = clamped >= 0.87;
+
+      drawCoin(
+        coinX,
+        coinY,
+        coinScale,
+        coinAlpha,
+        {
+          shroud,
+          signed: isSigned,
+          shroudEq: isSigned ? "C_ = k·B_" : "B_ = Y + r·G",
+          shroudSub: isSigned ? "SIGNED · DLEQ" : "BLINDED · 02a9f4",
+          eq: isSpent ? "SPENT" : isUnblinded ? "C = k·Y" : "Y = H(x)",
+          sub: isSpent ? "BOLT11 MELT" : isUnblinded ? "UNLINKABLE" : "WALLET SECRET",
+          mintRim: isUnblinded && !isSpent,
+          dleqGlow,
+          spin: clamped * Math.PI * 2,
+        },
+        pal,
+      );
+    }
+
+    return { render, syncSize };
+  }
+
+  function initScrollChoreography(reducedMotionQuery, heroMedallion) {
+    const meterFill = document.getElementById("scroll-meter-fill");
+    const hero = document.getElementById("hero");
+    const heroStage = document.getElementById("hero-stage");
+    const track = document.getElementById("lifecycle-track");
+    const chamberCanvas = document.getElementById("chamber-canvas");
+
+    const elPhaseCode = document.getElementById("chamber-phase-code");
+    const elNut = document.getElementById("chamber-nut");
+    const elProgress = document.getElementById("chamber-progress-num");
+    const elProgressBar = document.getElementById("chamber-progress-bar");
+    const elDot = document.getElementById("chamber-dot");
+    const elWireEndpoint = document.getElementById("wire-endpoint");
+    const elWireDetail = document.getElementById("wire-detail");
+
+    const tabs = document.querySelectorAll(".chapter-tab");
+    const cards = document.querySelectorAll(".chapter-card");
+
+    assert(tabs.length === CHAPTER_COUNT, "expected five chapter tabs");
+    assert(cards.length === CHAPTER_COUNT, "expected five chapter cards");
+
+    const chamber = chamberCanvas instanceof HTMLCanvasElement
+      ? createChamberRenderer(chamberCanvas)
+      : { render: () => {}, syncSize: () => {} };
+
+    let activeChapter = -1;
+    let currentProgress = 0;
+    let targetProgress = 0;
+    let manualReducedChapter = 0;
+    let rafPending = false;
+
+    function setActiveChapter(index) {
+      const clamped = clamp(index, 0, CHAPTER_COUNT - 1);
+      if (clamped === activeChapter) {
+        return;
+      }
+      activeChapter = clamped;
+      const meta = CHAPTER_META[clamped];
+
+      if (elPhaseCode) {
+        elPhaseCode.textContent = meta.code;
+      }
+      if (elNut) {
+        elNut.textContent = meta.nut;
+      }
+      if (elWireEndpoint) {
+        elWireEndpoint.textContent = meta.endpoint;
+      }
+      if (elWireDetail) {
+        elWireDetail.textContent = meta.detail;
+      }
+      if (elDot) {
+        elDot.style.background = meta.dotColor;
+        elDot.style.boxShadow = `0 0 10px ${meta.dotColor}`;
+      }
+
+      for (let i = 0; i < CHAPTER_COUNT; i += 1) {
+        const active = i === clamped;
+        tabs[i].classList.toggle("is-active", active);
+        tabs[i].setAttribute("aria-selected", active ? "true" : "false");
+        cards[i].classList.toggle("is-active", active);
+      }
+    }
+
+    function renderChamber(p) {
+      const clamped = clamp(p, 0, 1);
+      const chapterIndex = Math.min(CHAPTER_COUNT - 1, Math.floor(clamped * CHAPTER_COUNT));
+      setActiveChapter(chapterIndex);
+
+      if (elProgress) {
+        elProgress.textContent = `${String(Math.round(clamped * 100)).padStart(2, "0")}%`;
+      }
+      if (elProgressBar) {
+        elProgressBar.style.transform = `scaleX(${clamped.toFixed(4)})`;
+      }
+      chamber.render(clamped);
+    }
+
+    function computeScrollTargets() {
+      const maxScroll = Math.max(1, document.documentElement.scrollHeight - window.innerHeight);
+      const docProgress = clamp(window.scrollY / maxScroll, 0, 1);
+      if (meterFill) {
+        meterFill.style.transform = `scaleX(${docProgress.toFixed(4)})`;
+      }
+
+      if (hero instanceof HTMLElement && heroStage instanceof HTMLElement) {
+        const heroRect = hero.getBoundingClientRect();
+        const heroFade = clamp(-heroRect.top / Math.max(1, heroRect.height * 0.8), 0, 1);
+        heroMedallion.setScrollRatio(heroFade);
+        if (reducedMotionQuery.matches) {
+          heroStage.style.transform = "";
+          heroStage.style.opacity = "";
+        } else {
+          const scale = lerp(1, 0.95, heroFade);
+          const ty = lerp(0, -28, heroFade);
+          const tyStr = ty.toFixed(1);
+          const scStr = scale.toFixed(4);
+          heroStage.style.transform = `translate3d(0, ${tyStr}px, 0) scale(${scStr})`;
+          heroStage.style.opacity = String(lerp(1, 0.35, heroFade));
+        }
+      }
+
+      if (track instanceof HTMLElement && !reducedMotionQuery.matches) {
+        const rect = track.getBoundingClientRect();
+        const scrollable = Math.max(1, rect.height - window.innerHeight);
+        targetProgress = clamp(-rect.top / scrollable, 0, 1);
+      }
+    }
+
+    function stepAnimation() {
+      rafPending = false;
+      computeScrollTargets();
+
+      if (reducedMotionQuery.matches) {
+        renderChamber(CHAPTER_META[manualReducedChapter].anchorProgress);
+        return;
+      }
+
+      const diff = targetProgress - currentProgress;
+      if (Math.abs(diff) < 0.0008) {
+        currentProgress = targetProgress;
+        renderChamber(currentProgress);
+        return;
+      }
+
+      currentProgress += diff * 0.25;
+      renderChamber(currentProgress);
+      rafPending = true;
+      window.requestAnimationFrame(stepAnimation);
+    }
+
+    function scheduleUpdate() {
+      if (!rafPending) {
+        rafPending = true;
+        window.requestAnimationFrame(stepAnimation);
+      }
+    }
+
+    function jumpToChapter(index) {
+      const clamped = clamp(index, 0, CHAPTER_COUNT - 1);
+      if (reducedMotionQuery.matches) {
+        manualReducedChapter = clamped;
+        renderChamber(CHAPTER_META[clamped].anchorProgress);
+        return;
+      }
+      if (!(track instanceof HTMLElement)) {
+        return;
+      }
+      const rect = track.getBoundingClientRect();
+      const trackTop = rect.top + window.scrollY;
+      const scrollable = Math.max(1, rect.height - window.innerHeight);
+      const destination = trackTop + CHAPTER_META[clamped].anchorProgress * scrollable;
+      window.scrollTo({ top: destination, behavior: "smooth" });
+    }
+
+    for (let i = 0; i < CHAPTER_COUNT; i += 1) {
+      tabs[i].addEventListener("click", () => {
+        jumpToChapter(i);
+      });
+      cards[i].addEventListener("click", () => {
+        if (reducedMotionQuery.matches) {
+          jumpToChapter(i);
+        }
+      });
+    }
+
+    window.addEventListener("scroll", scheduleUpdate, { passive: true });
+    window.addEventListener("resize", () => {
+      chamber.syncSize();
+      scheduleUpdate();
+    }, { passive: true });
+
+    if (typeof reducedMotionQuery.addEventListener === "function") {
+      reducedMotionQuery.addEventListener("change", () => {
+        scheduleUpdate();
+      });
+    }
+
+    computeScrollTargets();
+    currentProgress = reducedMotionQuery.matches
+      ? CHAPTER_META[manualReducedChapter].anchorProgress
+      : targetProgress;
+    renderChamber(currentProgress);
+
+    return {
+      redraw: () => {
+        renderChamber(
+          reducedMotionQuery.matches
+            ? CHAPTER_META[manualReducedChapter].anchorProgress
+            : currentProgress,
+        );
+      },
+    };
+  }
+
+  function initBlindfoldLab() {
+    const secretInput = document.getElementById("lab-secret");
+    const rSlider = document.getElementById("lab-r");
+    const rValEl = document.getElementById("lab-r-val");
+    const btnRandSecret = document.getElementById("lab-random-secret");
+    const btnRandR = document.getElementById("lab-random-r");
+    const btnAudit = document.getElementById("lab-audit-btn");
+    const auditLog = document.getElementById("lab-audit-log");
+    const auditRows = document.getElementById("lab-audit-rows");
+    const labCanvas = document.getElementById("lab-canvas");
+    const avalancheEl = document.getElementById("lab-avalanche");
+
+    const outB = document.getElementById("lab-b-blind");
+    const outCBlind = document.getElementById("lab-c-blind");
+    const outDleqE = document.getElementById("lab-dleq-e");
+    const outY = document.getElementById("lab-y");
+    const outCUnblind = document.getElementById("lab-c-unblind");
+    const outCDirect = document.getElementById("lab-c-direct");
+    const verdictBadge = document.getElementById("lab-verdict-badge");
+    const verdictCopy = document.getElementById("lab-verdict-copy");
+
+    if (!(secretInput instanceof HTMLInputElement) || !(rSlider instanceof HTMLInputElement)) {
+      return { redraw: () => {} };
+    }
+
+    const FIELD_P = (1n << 256n) - (1n << 32n) - 977n;
+    const GROUP_N = BigInt(
+      "0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141",
+    );
+    const GEN_X = BigInt(
+      "0x79BE667EF9DCBBAC55A06295CE870B07029BFCDB2DCE28D959F2815B16F81798",
+    );
+    const GEN_Y = BigInt(
+      "0x483ADA7726A3C4655DA4FBFC0E1108A8FD17B448A68554199C47D08FFB10D4B8",
+    );
+    const GEN = Object.freeze({ x: GEN_X, y: GEN_Y });
+    const MINT_PRIV_K = BigInt(
+      "0x3a91c4e07f12854d6b2093a477d5c1e8b04296f3a81e72c5d49102b7e63a5c19",
+    );
+    const SQRT_EXP = (FIELD_P + 1n) >> 2n;
+
+    function mod(a, m) {
+      const r = a % m;
+      return r >= 0n ? r : r + m;
+    }
+
+    function modPow(base, exp, m) {
+      let result = 1n;
+      let b = mod(base, m);
+      let e = exp;
+      while (e > 0n) {
+        if ((e & 1n) === 1n) {
+          result = (result * b) % m;
+        }
+        b = (b * b) % m;
+        e >>= 1n;
+      }
+      return result;
+    }
+
+    function modInv(a, m) {
+      return modPow(a, m - 2n, m);
+    }
+
+    function pointAdd(p1, p2) {
+      if (p1 === null) {
+        return p2;
+      }
+      if (p2 === null) {
+        return p1;
+      }
+      if (p1.x === p2.x) {
+        if (p1.y !== p2.y) {
+          return null;
+        }
+        const lam = mod(3n * p1.x * p1.x * modInv(2n * p1.y, FIELD_P), FIELD_P);
+        const rx = mod(lam * lam - 2n * p1.x, FIELD_P);
+        const ry = mod(lam * (p1.x - rx) - p1.y, FIELD_P);
+        return { x: rx, y: ry };
+      }
+      const lam = mod((p2.y - p1.y) * modInv(p2.x - p1.x, FIELD_P), FIELD_P);
+      const rx = mod(lam * lam - p1.x - p2.x, FIELD_P);
+      const ry = mod(lam * (p1.x - rx) - p1.y, FIELD_P);
+      return { x: rx, y: ry };
+    }
+
+    function pointNeg(pt) {
+      if (pt === null) {
+        return null;
+      }
+      return { x: pt.x, y: mod(-pt.y, FIELD_P) };
+    }
+
+    function pointMul(scalar, pt) {
+      let k = mod(scalar, GROUP_N);
+      let acc = null;
+      let addend = pt;
+      while (k > 0n) {
+        if ((k & 1n) === 1n) {
+          acc = pointAdd(acc, addend);
+        }
+        addend = pointAdd(addend, addend);
+        k >>= 1n;
+      }
+      return acc;
+    }
+
+    function compressPoint(pt) {
+      assert(pt !== null, "cannot compress point at infinity");
+      const prefix = (pt.y & 1n) === 0n ? "02" : "03";
+      return prefix + pt.x.toString(16).padStart(64, "0");
+    }
+
+    function hexFromBytes(bytes) {
+      let out = "";
+      for (let i = 0; i < bytes.length; i += 1) {
+        out += bytes[i].toString(16).padStart(2, "0");
+      }
+      return out;
+    }
+
+    function fallbackHashHex(text) {
+      let h1 = 0x811c9dc5n;
+      let h2 = 0x6c62272e07bb0142n;
+      for (let i = 0; i < text.length; i += 1) {
+        const ch = BigInt(text.charCodeAt(i));
+        h1 = mod((h1 ^ ch) * 0x01000193n, 1n << 128n);
+        h2 = mod((h2 ^ (ch + BigInt(i) * 17n)) * 0x100000001b3n, 1n << 128n);
+      }
+      return h1.toString(16).padStart(32, "0") + h2.toString(16).padStart(32, "0");
+    }
+
+    async function sha256Hex(text) {
+      if (window.crypto && window.crypto.subtle) {
+        const encoded = new TextEncoder().encode(text);
+        const digest = await window.crypto.subtle.digest("SHA-256", encoded);
+        return hexFromBytes(new Uint8Array(digest));
+      }
+      return fallbackHashHex(text);
+    }
+
+    async function hashToCurve(secret) {
+      for (let counter = 0; counter < 64; counter += 1) {
+        const hex = await sha256Hex(`Secp256k1_HashToCurve_Cashu_:${secret}:${counter}`);
+        const x = BigInt(`0x${hex}`);
+        if (x >= FIELD_P) {
+          continue;
+        }
+        const rhs = mod(modPow(x, 3n, FIELD_P) + 7n, FIELD_P);
+        const y = modPow(rhs, SQRT_EXP, FIELD_P);
+        if (mod(y * y, FIELD_P) === rhs) {
+          const evenY = (y & 1n) === 0n ? y : FIELD_P - y;
+          return { x, y: evenY };
+        }
+      }
+      return GEN;
+    }
+
+    function hexAngle(hex) {
+      const top = parseInt(hex.slice(2, 10), 16) || 0;
+      return (top / 0xffffffff) * Math.PI * 2;
+    }
+
+    function hexRadius(hex) {
+      const mid = parseInt(hex.slice(10, 18), 16) || 0;
+      return 0.42 + (mid / 0xffffffff) * 0.46;
+    }
+
+    function bitDiff(hexA, hexB) {
+      if (!hexA || !hexB) {
+        return 0;
+      }
+      let x = BigInt(`0x${hexA.slice(2)}`) ^ BigInt(`0x${hexB.slice(2)}`);
+      let count = 0;
+      while (x > 0n) {
+        count += Number(x & 1n);
+        x >>= 1n;
+      }
+      return count;
+    }
+
+    let mintPubK = null;
+    function getMintPubK() {
+      if (mintPubK === null) {
+        mintPubK = pointMul(MINT_PRIV_K, GEN);
+      }
+      return mintPubK;
+    }
+
+    let lastState = null;
+    let prevBHex = "";
+    const trailB = [];
+
+    function drawLabCanvas() {
+      if (!(labCanvas instanceof HTMLCanvasElement)) {
+        return;
+      }
+      const ctx = labCanvas.getContext("2d");
+      if (ctx === null) {
+        return;
+      }
+      const pal = getPalette();
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      const W = 600;
+      const H = 340;
+      labCanvas.width = Math.round(W * dpr);
+      labCanvas.height = Math.round(H * dpr);
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+      ctx.fillStyle = pal.bg;
+      ctx.fillRect(0, 0, W, H);
+
+      const leftX = 160;
+      const rightX = 440;
+      const cy = 172;
+      const rad = 112;
+
+      ctx.strokeStyle = pal.lineStrong;
+      ctx.lineWidth = 1.2;
+      ctx.setLineDash([4, 6]);
+      ctx.beginPath();
+      ctx.moveTo(W * 0.5, 22);
+      ctx.lineTo(W * 0.5, H - 22);
+      ctx.stroke();
+      ctx.setLineDash([]);
+
+      for (const [cx, label, accent] of [
+        [leftX, "WALLET · INVARIANT", pal.mint],
+        [rightX, "MINT · SCATTERS WITH r", pal.brassBright],
+      ]) {
+        ctx.strokeStyle = pal.line;
+        ctx.lineWidth = 1;
+        for (const mult of [0.36, 0.68, 1]) {
+          ctx.beginPath();
+          ctx.arc(cx, cy, rad * mult, 0, Math.PI * 2);
+          ctx.stroke();
+        }
+        ctx.beginPath();
+        ctx.moveTo(cx - rad - 10, cy);
+        ctx.lineTo(cx + rad + 10, cy);
+        ctx.moveTo(cx, cy - rad - 10);
+        ctx.lineTo(cx, cy + rad + 10);
+        ctx.stroke();
+
+        ctx.fillStyle = accent;
+        ctx.font = '600 10.5px "Geist Mono", monospace';
+        ctx.textAlign = "center";
+        ctx.fillText(label, cx, 26);
+      }
+
+      if (!lastState) {
+        return;
+      }
+
+      const yAng = hexAngle(lastState.hexY);
+      const yRad = rad * 0.44;
+      const yPt = { x: leftX + Math.cos(yAng) * yRad, y: cy + Math.sin(yAng) * yRad };
+
+      const cAng = hexAngle(lastState.hexC);
+      const sepAng = Math.abs(Math.atan2(Math.sin(cAng - yAng), Math.cos(cAng - yAng))) < 0.55
+        ? yAng + 1.15
+        : cAng;
+      const cRad = rad * 0.82;
+      const cPt = { x: leftX + Math.cos(sepAng) * cRad, y: cy + Math.sin(sepAng) * cRad };
+
+      const bAng = hexAngle(lastState.hexB);
+      const bRad = rad * 0.78;
+      const bPt = { x: rightX + Math.cos(bAng) * bRad, y: cy + Math.sin(bAng) * bRad };
+
+      const cbAng = hexAngle(lastState.hexCBlind);
+      const cbSep = Math.abs(Math.atan2(Math.sin(cbAng - bAng), Math.cos(cbAng - bAng))) < 0.55
+        ? bAng + 1.25
+        : cbAng;
+      const cbRad = rad * 0.44;
+      const cbPt = { x: rightX + Math.cos(cbSep) * cbRad, y: cy + Math.sin(cbSep) * cbRad };
+
+      for (let i = 0; i < trailB.length; i += 1) {
+        const item = trailB[i];
+        const a = hexAngle(item);
+        const d = hexRadius(item) * rad;
+        const tx = rightX + Math.cos(a) * d;
+        const ty = cy + Math.sin(a) * d;
+        ctx.beginPath();
+        ctx.arc(tx, ty, 3.2, 0, Math.PI * 2);
+        ctx.fillStyle = pal.brass;
+        ctx.globalAlpha = 0.16 + (i / Math.max(1, trailB.length)) * 0.4;
+        ctx.fill();
+      }
+      ctx.globalAlpha = 1;
+
+      ctx.strokeStyle = pal.brassSoft;
+      ctx.lineWidth = 1.6;
+      ctx.beginPath();
+      ctx.moveTo(yPt.x, yPt.y);
+      ctx.quadraticCurveTo(W * 0.5, cy - 86, bPt.x, bPt.y);
+      ctx.stroke();
+
+      ctx.strokeStyle = pal.mintSoft;
+      ctx.lineWidth = 1.6;
+      ctx.beginPath();
+      ctx.moveTo(cbPt.x, cbPt.y);
+      ctx.quadraticCurveTo(W * 0.5, cy + 86, cPt.x, cPt.y);
+      ctx.stroke();
+
+      function plotNode(pt, label, color, ring) {
+        if (ring) {
+          ctx.beginPath();
+          ctx.arc(pt.x, pt.y, 13, 0, Math.PI * 2);
+          ctx.strokeStyle = color;
+          ctx.globalAlpha = 0.45;
+          ctx.lineWidth = 1.4;
+          ctx.stroke();
+          ctx.globalAlpha = 1;
+        }
+        ctx.beginPath();
+        ctx.arc(pt.x, pt.y, 5.5, 0, Math.PI * 2);
+        ctx.fillStyle = color;
+        ctx.fill();
+        ctx.fillStyle = pal.ink;
+        ctx.font = '600 11px "Geist Mono", monospace';
+        ctx.textAlign = "left";
+        ctx.fillText(label, pt.x + 10, pt.y + 4);
+      }
+
+      plotNode(yPt, "Y", pal.mint, false);
+      plotNode(cPt, "C = k·Y", pal.mint, true);
+      plotNode(bPt, "B_", pal.brassBright, true);
+      plotNode(cbPt, "C_", pal.brass, false);
+    }
+
+    const SAMPLE_SECRETS = Object.freeze([
+      "satoshi-1024-blind-note",
+      "chaum-1982-unlinkable",
+      "serializable-pg18-proof",
+      "bolt11-lnd-preimage-7f",
+      "dleq-offline-verified",
+    ]);
+
+    let runGeneration = 0;
+
+    async function computeTuple(secret, rSeed) {
+      const pubK = getMintPubK();
+      const rHex = await sha256Hex(`serialmint-blind-r:${rSeed}`);
+      const rScalar = mod(BigInt(`0x${rHex}`), GROUP_N - 1n) + 1n;
+
+      const yPoint = await hashToCurve(secret);
+      const rG = pointMul(rScalar, GEN);
+      const bBlind = pointAdd(yPoint, rG);
+      const cBlind = pointMul(MINT_PRIV_K, bBlind);
+
+      const rK = pointMul(rScalar, pubK);
+      const cUnblind = pointAdd(cBlind, pointNeg(rK));
+      const cDirect = pointMul(MINT_PRIV_K, yPoint);
+
+      const nonceHex = await sha256Hex(`Cashu_DLEQ_R_v1:${compressPoint(bBlind)}`);
+      const dleqNonce = mod(BigInt(`0x${nonceHex}`), GROUP_N - 1n) + 1n;
+      const r1 = pointMul(dleqNonce, GEN);
+      const r2 = pointMul(dleqNonce, bBlind);
+      const eHex = await sha256Hex(
+        compressPoint(r1)
+          + compressPoint(r2)
+          + compressPoint(pubK)
+          + compressPoint(cBlind),
+      );
+      const eScalar = mod(BigInt(`0x${eHex}`), GROUP_N);
+      const sScalar = mod(dleqNonce + eScalar * MINT_PRIV_K, GROUP_N);
+
+      const vR1 = pointAdd(pointMul(sScalar, GEN), pointNeg(pointMul(eScalar, pubK)));
+      const vR2 = pointAdd(pointMul(sScalar, bBlind), pointNeg(pointMul(eScalar, cBlind)));
+      const checkE = await sha256Hex(
+        compressPoint(vR1)
+          + compressPoint(vR2)
+          + compressPoint(pubK)
+          + compressPoint(cBlind),
+      );
+
+      return {
+        rScalar,
+        hexY: compressPoint(yPoint),
+        hexB: compressPoint(bBlind),
+        hexCBlind: compressPoint(cBlind),
+        hexC: compressPoint(cUnblind),
+        hexCDirect: compressPoint(cDirect),
+        eHex,
+        matches: compressPoint(cUnblind) === compressPoint(cDirect) && checkE === eHex,
+      };
+    }
+
+    async function recompute() {
+      runGeneration += 1;
+      const gen = runGeneration;
+      const secret = (secretInput.value || "serialmint").trim() || "serialmint";
+      const sliderVal = String(rSlider.value || "317");
+      const result = await computeTuple(secret, sliderVal);
+
+      if (gen !== runGeneration) {
+        return;
+      }
+
+      const flipped = prevBHex ? bitDiff(prevBHex, result.hexB) : 0;
+      prevBHex = result.hexB;
+      trailB.push(result.hexB);
+      if (trailB.length > 10) {
+        trailB.shift();
+      }
+      lastState = result;
+      drawLabCanvas();
+
+      if (avalancheEl) {
+        avalancheEl.textContent = flipped > 0
+          ? `${flipped}/256 BITS FLIPPED (${((flipped / 256) * 100).toFixed(1)}%)`
+          : "SECP256K1 ACTIVE · DRAG r";
+      }
+      if (rValEl) {
+        rValEl.textContent = `r = 0x${result.rScalar.toString(16).slice(0, 12)}…`;
+      }
+      if (outY) {
+        outY.textContent = result.hexY;
+      }
+      if (outB) {
+        outB.textContent = result.hexB;
+      }
+      if (outCBlind) {
+        outCBlind.textContent = result.hexCBlind;
+      }
+      if (outDleqE) {
+        outDleqE.textContent = result.eHex;
+      }
+      if (outCUnblind) {
+        outCUnblind.textContent = result.hexC;
+      }
+      if (outCDirect) {
+        outCDirect.textContent = result.hexCDirect;
+      }
+      if (verdictBadge) {
+        verdictBadge.textContent = result.matches
+          ? "VERIFIED ON SECP256K1"
+          : "VERIFICATION MISMATCH";
+      }
+      if (verdictCopy) {
+        verdictCopy.textContent = result.matches
+          ? "C === k·Y bit-for-bit identical · DLEQ (e, s) verified offline"
+          : "Check failed";
+      }
+    }
+
+    secretInput.addEventListener("input", () => {
+      prevBHex = "";
+      trailB.length = 0;
+      recompute();
+    });
+    rSlider.addEventListener("input", () => {
+      recompute();
+    });
+
+    if (btnRandSecret instanceof HTMLButtonElement) {
+      let secretIdx = 1;
+      btnRandSecret.addEventListener("click", () => {
+        const suffix = Math.floor(Math.random() * 900 + 100);
+        secretInput.value = `${SAMPLE_SECRETS[secretIdx % SAMPLE_SECRETS.length]}-${suffix}`;
+        secretIdx += 1;
+        prevBHex = "";
+        trailB.length = 0;
+        recompute();
+      });
+    }
+
+    if (btnRandR instanceof HTMLButtonElement) {
+      btnRandR.addEventListener("click", () => {
+        rSlider.value = String(Math.floor(Math.random() * 998) + 1);
+        recompute();
+      });
+    }
+
+    if (
+      btnAudit instanceof HTMLButtonElement
+      && auditLog instanceof HTMLElement
+      && auditRows instanceof HTMLElement
+    ) {
+      btnAudit.addEventListener("click", async () => {
+        const secret = (secretInput.value || "serialmint").trim() || "serialmint";
+        auditRows.textContent = "";
+        trailB.length = 0;
+        let last = null;
+        for (let i = 0; i < 5; i += 1) {
+          const seed = String(Math.floor(Math.random() * 900000) + 10000);
+          const item = await computeTuple(secret, seed);
+          trailB.push(item.hexB);
+          last = item;
+          const li = document.createElement("li");
+          const sR = document.createElement("span");
+          sR.className = "audit-r";
+          sR.textContent = `r#${i + 1}`;
+          const sB = document.createElement("span");
+          sB.className = "audit-b";
+          sB.textContent = `B_: ${item.hexB.slice(0, 26)}…`;
+          const sC = document.createElement("span");
+          sC.className = "audit-c";
+          sC.textContent = `C: ${item.hexC.slice(0, 26)}…`;
+          li.append(sR, sB, sC);
+          auditRows.appendChild(li);
+        }
+        if (last) {
+          lastState = last;
+          drawLabCanvas();
+        }
+        auditLog.hidden = false;
+      });
+    }
+
+    const labSection = document.getElementById("blindfold-lab");
+    let booted = false;
+    function bootLabOnce() {
+      if (booted) {
+        return;
+      }
+      booted = true;
+      recompute();
+    }
+
+    if (labSection instanceof HTMLElement && typeof IntersectionObserver === "function") {
+      const obs = new IntersectionObserver(
+        (entries) => {
+          if (entries[0] && entries[0].isIntersecting) {
+            obs.disconnect();
+            bootLabOnce();
+          }
+        },
+        { rootMargin: "350px 0px" },
+      );
+      obs.observe(labSection);
+    } else {
+      bootLabOnce();
+    }
+
+    return { redraw: drawLabCanvas };
+  }
+
+  function initVaultCutaway(reducedMotionQuery) {
+    const canvas = document.getElementById("vault-canvas");
+    const codeEl = document.getElementById("vault-layer-code");
+    const badgeEl = document.getElementById("vault-layer-badge");
+    const pills = document.querySelectorAll(".vault-pill");
+    const strata = document.querySelectorAll(".stratum");
+
+    if (!(canvas instanceof HTMLCanvasElement) || pills.length !== VAULT_COUNT) {
+      return { redraw: () => {} };
+    }
+    const ctx = canvas.getContext("2d");
+    if (ctx === null) {
+      return { redraw: () => {} };
+    }
+
+    let active = 0;
+    let displayIndex = 0;
+    let animRaf = 0;
+
+    function drawIsoSlab(cx, cy, w, d, h, isActive, pal, meta, idx) {
+      ctx.save();
+      ctx.translate(cx, cy);
+
+      const topPts = [
+        { x: 0, y: -d },
+        { x: w, y: 0 },
+        { x: 0, y: d },
+        { x: -w, y: 0 },
+      ];
+
+      ctx.beginPath();
+      ctx.moveTo(topPts[3].x, topPts[3].y);
+      ctx.lineTo(topPts[2].x, topPts[2].y);
+      ctx.lineTo(topPts[2].x, topPts[2].y + h);
+      ctx.lineTo(topPts[3].x, topPts[3].y + h);
+      ctx.closePath();
+      ctx.fillStyle = isActive ? pal.code : pal.elev;
+      ctx.fill();
+      ctx.strokeStyle = isActive ? pal.brass : pal.lineStrong;
+      ctx.lineWidth = isActive ? 1.5 : 1;
+      ctx.stroke();
+
+      ctx.beginPath();
+      ctx.moveTo(topPts[2].x, topPts[2].y);
+      ctx.lineTo(topPts[1].x, topPts[1].y);
+      ctx.lineTo(topPts[1].x, topPts[1].y + h);
+      ctx.lineTo(topPts[2].x, topPts[2].y + h);
+      ctx.closePath();
+      ctx.fillStyle = pal.bg;
+      ctx.fill();
+      ctx.strokeStyle = isActive ? pal.brass : pal.line;
+      ctx.stroke();
+
+      ctx.beginPath();
+      ctx.moveTo(topPts[0].x, topPts[0].y);
+      ctx.lineTo(topPts[1].x, topPts[1].y);
+      ctx.lineTo(topPts[2].x, topPts[2].y);
+      ctx.lineTo(topPts[3].x, topPts[3].y);
+      ctx.closePath();
+      ctx.fillStyle = isActive ? pal.plate : pal.elev;
+      ctx.fill();
+      ctx.strokeStyle = isActive ? pal.brassBright : pal.lineStrong;
+      ctx.lineWidth = isActive ? 2 : 1.1;
+      ctx.stroke();
+
+      if (isActive) {
+        const grad = ctx.createRadialGradient(0, 0, 8, 0, 0, w * 0.85);
+        grad.addColorStop(0, idx % 2 === 0 ? pal.brassGlow : pal.mintGlow);
+        grad.addColorStop(1, "rgba(0,0,0,0)");
+        ctx.fillStyle = grad;
+        ctx.fill();
+      }
+
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.fillStyle = isActive ? pal.brassBright : pal.ink3;
+      ctx.font = '600 10.5px "Geist Mono", monospace';
+      ctx.fillText(`0${idx + 1}`, 0, isActive ? -25 : -14);
+
+      ctx.fillStyle = isActive ? pal.ink : pal.ink2;
+      ctx.font = '600 13px "Geist Mono", monospace';
+      ctx.fillText(meta.short, 0, isActive ? -4 : 6);
+
+      if (isActive) {
+        ctx.fillStyle = pal.mint;
+        ctx.font = '500 10.5px "Geist Mono", monospace';
+        ctx.fillText(meta.sub, 0, 19);
+      }
+
+      ctx.restore();
+    }
+
+    function draw() {
+      const pal = getPalette();
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      const W = 680;
+      const H = 560;
+      canvas.width = Math.round(W * dpr);
+      canvas.height = Math.round(H * dpr);
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+      ctx.fillStyle = pal.bg;
+      ctx.fillRect(0, 0, W, H);
+
+      ctx.fillStyle = pal.line;
+      for (let gx = 20; gx < W; gx += 28) {
+        for (let gy = 20; gy < H; gy += 28) {
+          ctx.fillRect(gx, gy, 1.3, 1.3);
+        }
+      }
+
+      ctx.strokeStyle = pal.line;
+      ctx.lineWidth = 1;
+      ctx.setLineDash([4, 6]);
+      ctx.beginPath();
+      ctx.moveTo(W * 0.5, 42);
+      ctx.lineTo(W * 0.5, H - 42);
+      ctx.stroke();
+      ctx.setLineDash([]);
+
+      for (let idx = VAULT_COUNT - 1; idx >= 0; idx -= 1) {
+        const baseY = 114 + idx * 104;
+        const dist = idx - displayIndex;
+        const spread = Math.abs(dist) < 0.5 ? -8 : dist > 0 ? 18 : -16;
+        const isActive = idx === active;
+        drawIsoSlab(
+          W * 0.5,
+          baseY + spread,
+          isActive ? 270 : 228,
+          isActive ? 74 : 56,
+          isActive ? 18 : 13,
+          isActive,
+          pal,
+          VAULT_META[idx],
+          idx,
+        );
+      }
+    }
+
+    function animateToActive() {
+      animRaf = 0;
+      if (reducedMotionQuery.matches) {
+        displayIndex = active;
+        draw();
+        return;
+      }
+      const diff = active - displayIndex;
+      if (Math.abs(diff) < 0.008) {
+        displayIndex = active;
+        draw();
+        return;
+      }
+      displayIndex += diff * 0.18;
+      draw();
+      animRaf = window.requestAnimationFrame(animateToActive);
+    }
+
+    function setActive(index) {
+      const next = clamp(index, 0, VAULT_COUNT - 1);
+      if (next === active && codeEl && codeEl.textContent === VAULT_META[next].code) {
+        return;
+      }
+      active = next;
+      const meta = VAULT_META[next];
+      if (codeEl) {
+        codeEl.textContent = meta.code;
+      }
+      if (badgeEl) {
+        badgeEl.textContent = meta.badge;
+      }
+      for (let i = 0; i < VAULT_COUNT; i += 1) {
+        const on = i === next;
+        pills[i].classList.toggle("is-active", on);
+        pills[i].setAttribute("aria-selected", on ? "true" : "false");
+        if (strata[i]) {
+          strata[i].classList.toggle("is-active", on);
+        }
+      }
+      if (animRaf === 0) {
+        animRaf = window.requestAnimationFrame(animateToActive);
+      }
+    }
+
+    for (let i = 0; i < VAULT_COUNT; i += 1) {
+      pills[i].addEventListener("click", () => {
+        setActive(i);
+        if (strata[i]) {
+          strata[i].scrollIntoView({
+            behavior: reducedMotionQuery.matches ? "auto" : "smooth",
+            block: "center",
+          });
+        }
+      });
+      if (strata[i]) {
+        strata[i].addEventListener("click", () => {
+          setActive(i);
+        });
+      }
+    }
+
+    if (typeof IntersectionObserver === "function") {
+      const obs = new IntersectionObserver(
+        (entries) => {
+          for (let i = 0; i < entries.length; i += 1) {
+            if (entries[i].isIntersecting) {
+              const step = Number(entries[i].target.getAttribute("data-vault-step"));
+              if (!Number.isNaN(step)) {
+                setActive(step);
+              }
+            }
+          }
+        },
+        { rootMargin: "-35% 0px -45% 0px", threshold: 0 },
+      );
+      for (let i = 0; i < strata.length; i += 1) {
+        obs.observe(strata[i]);
+      }
+    }
+
+    draw();
+    return { redraw: draw };
+  }
+
+  function initNutFilters() {
+    const buttons = document.querySelectorAll("[data-nut-filter]");
+    const items = document.querySelectorAll("#nut-grid > div");
+    if (buttons.length === 0 || items.length === 0) {
+      return;
+    }
+    for (let i = 0; i < buttons.length; i += 1) {
+      buttons[i].addEventListener("click", () => {
+        const filter = buttons[i].getAttribute("data-nut-filter") || "all";
+        for (let b = 0; b < buttons.length; b += 1) {
+          const active = buttons[b] === buttons[i];
+          buttons[b].classList.toggle("is-active", active);
+          buttons[b].setAttribute("aria-pressed", active ? "true" : "false");
+        }
+        for (let k = 0; k < items.length; k += 1) {
+          const cat = items[k].getAttribute("data-nut-cat");
+          items[k].hidden = filter !== "all" && cat !== filter;
         }
       });
     }
   }
 
-  function resolveCopySource(button) {
-    assert(button instanceof HTMLButtonElement, "copy control must be a button");
-    const targetId = button.getAttribute("data-copy");
-    assert(targetId !== null, "copy button missing data-copy");
-    assert(targetId.length > 0, "copy button has empty data-copy");
-    const source = document.getElementById(targetId);
-    assert(source instanceof HTMLElement, `copy target #${targetId} does not exist`);
-    assert(source.textContent !== null, `copy target #${targetId} has no text`);
-    assert(source.textContent.trim().length > 0, `copy target #${targetId} is empty`);
-    return source;
-  }
-
-  function hasAsyncClipboard() {
-    return Boolean(
-      navigator.clipboard && typeof navigator.clipboard.writeText === "function",
-    );
-  }
-
-  function hasExecCommandCopy() {
-    return typeof document.execCommand === "function";
-  }
-
-  function copyTextWithExecCommand(payload) {
-    assert(typeof payload === "string", "copy payload must be a string");
-    assert(payload.length > 0, "copy payload must not be empty");
-    if (!hasExecCommandCopy()) {
-      return false;
+  function initSectionObserver() {
+    const sectionIds = ["hero", "lifecycle", "blindfold-lab", "architecture", "protocol", "deploy"];
+    const sections = [];
+    for (let i = 0; i < sectionIds.length; i += 1) {
+      const el = document.getElementById(sectionIds[i]);
+      if (el instanceof HTMLElement) {
+        sections.push(el);
+      }
     }
-    if (!(document.body instanceof HTMLElement)) {
-      return false;
+    if (sections.length === 0 || typeof IntersectionObserver !== "function") {
+      return;
     }
 
-    const activeElement = document.activeElement;
-    const textarea = document.createElement("textarea");
-    textarea.value = payload;
-    textarea.setAttribute("readonly", "");
-    textarea.setAttribute("aria-hidden", "true");
-    textarea.setAttribute("tabindex", "-1");
-    textarea.style.position = "fixed";
-    textarea.style.top = "0";
-    textarea.style.left = "0";
-    textarea.style.width = "1px";
-    textarea.style.height = "1px";
-    textarea.style.padding = "0";
-    textarea.style.border = "0";
-    textarea.style.opacity = "0";
-    textarea.style.pointerEvents = "none";
+    const navLinks = document.querySelectorAll("a[data-nav]");
+    const railLinks = document.querySelectorAll(".chapter-rail a[data-rail]");
 
-    let copied = false;
-
-    document.body.appendChild(textarea);
-    try {
-      textarea.focus({ preventScroll: true });
-      textarea.select();
-      textarea.setSelectionRange(0, textarea.value.length);
-      copied = document.execCommand("copy") === true;
-    } catch {
-      copied = false;
-    } finally {
-      textarea.remove();
-      if (
-        activeElement instanceof HTMLElement
-        && activeElement !== document.body
-        && activeElement.isConnected
-      ) {
-        activeElement.focus({ preventScroll: true });
+    function highlight(id) {
+      for (let i = 0; i < navLinks.length; i += 1) {
+        navLinks[i].classList.toggle("is-current", navLinks[i].getAttribute("data-nav") === id);
+      }
+      for (let i = 0; i < railLinks.length; i += 1) {
+        railLinks[i].classList.toggle("is-current", railLinks[i].getAttribute("data-rail") === id);
       }
     }
 
-    assert(!textarea.isConnected, "temporary copy textarea must be removed");
-    assert(typeof copied === "boolean", "copy outcome must be a boolean");
-    return copied;
+    highlight("hero");
+
+    const observer = new IntersectionObserver(
+      (entries) => {
+        for (let i = 0; i < entries.length; i += 1) {
+          if (entries[i].isIntersecting) {
+            highlight(entries[i].target.id);
+          }
+        }
+      },
+      { rootMargin: "-35% 0px -55% 0px", threshold: 0 },
+    );
+
+    for (let i = 0; i < sections.length; i += 1) {
+      observer.observe(sections[i]);
+    }
   }
 
-  async function copyToClipboard(payload) {
-    assert(typeof payload === "string", "copy payload must be a string");
-    assert(payload.length > 0, "copy payload must not be empty");
-    if (hasAsyncClipboard()) {
+  function copyWithTextarea(payload) {
+    if (typeof document.execCommand !== "function" || !(document.body instanceof HTMLElement)) {
+      return false;
+    }
+    const prev = document.activeElement;
+    const area = document.createElement("textarea");
+    area.value = payload;
+    area.setAttribute("readonly", "");
+    area.setAttribute("aria-hidden", "true");
+    area.setAttribute("tabindex", "-1");
+    area.style.position = "fixed";
+    area.style.opacity = "0";
+    document.body.appendChild(area);
+    let ok = false;
+    try {
+      area.focus({ preventScroll: true });
+      area.select();
+      ok = document.execCommand("copy") === true;
+    } catch {
+      ok = false;
+    } finally {
+      area.remove();
+      if (prev instanceof HTMLElement && prev !== document.body && prev.isConnected) {
+        prev.focus({ preventScroll: true });
+      }
+    }
+    return ok;
+  }
+
+  async function copyPayload(payload) {
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
       try {
         await navigator.clipboard.writeText(payload);
         return true;
       } catch {
-        const fallbackCopied = copyTextWithExecCommand(payload);
-        assert(typeof fallbackCopied === "boolean", "fallback copy outcome must be a boolean");
-        return fallbackCopied;
+        return copyWithTextarea(payload);
       }
     }
-    const copied = copyTextWithExecCommand(payload);
-    assert(typeof copied === "boolean", "copy outcome must be a boolean");
-    return copied;
+    return copyWithTextarea(payload);
   }
 
   function initCopyButtons() {
-    assert(Number.isInteger(COPY_RESET_DELAY_MS), "copy reset delay must be an integer");
-    assert(COPY_RESET_DELAY_MS > 0, "copy reset delay must be positive");
-    if (!hasAsyncClipboard() && !hasExecCommandCopy()) {
-      return;
-    }
-
-    const copyStatus = document.getElementById("copy-status");
-    const copyButtons = document.querySelectorAll(".copy-btn");
-    assert(
-      copyButtons.length <= COPY_BUTTONS_MAX,
-      `copy button count ${copyButtons.length} exceeds ${COPY_BUTTONS_MAX}`,
-    );
-
-    let statusGeneration = 0;
-
-    function announceStatus(message) {
-      assert(typeof message === "string", "copy status message must be a string");
-      if (!(copyStatus instanceof HTMLElement)) {
-        return 0;
+    const status = document.getElementById("copy-status");
+    const buttons = document.querySelectorAll(".copy-btn");
+    for (let i = 0; i < buttons.length; i += 1) {
+      const btn = buttons[i];
+      if (!(btn instanceof HTMLButtonElement)) {
+        continue;
       }
-      statusGeneration += 1;
-      const generation = statusGeneration;
-      copyStatus.textContent = message;
-      return generation;
-    }
-
-    function clearStatusIfCurrent(generation) {
-      if (copyStatus instanceof HTMLElement && generation === statusGeneration) {
-        copyStatus.textContent = "";
+      const targetId = btn.getAttribute("data-copy");
+      if (!targetId) {
+        continue;
       }
-    }
-
-    for (let index = 0; index < copyButtons.length; index += 1) {
-      const button = copyButtons[index];
-      const source = resolveCopySource(button);
-      let resetTimerId = null;
-      let clickGeneration = 0;
-
-      button.hidden = false;
-      button.addEventListener("click", async () => {
-        clickGeneration += 1;
-        const attempt = clickGeneration;
-        const payload = source.textContent || "";
-        assert(payload.length > 0, "copy payload must not be empty");
-
-        const copied = await copyToClipboard(payload);
-        const outcome = copied ? COPY_STATES.COPIED : COPY_STATES.FAILED;
-
-        if (attempt !== clickGeneration) {
+      const source = document.getElementById(targetId);
+      if (!(source instanceof HTMLElement)) {
+        continue;
+      }
+      btn.hidden = false;
+      let timerId = 0;
+      btn.addEventListener("click", async () => {
+        const text = source.textContent || "";
+        if (!text) {
           return;
         }
-
-        if (resetTimerId !== null) {
-          window.clearTimeout(resetTimerId);
-          resetTimerId = null;
+        const ok = await copyPayload(text);
+        if (timerId !== 0) {
+          window.clearTimeout(timerId);
         }
-
-        button.textContent = outcome.label;
-        const announcedGeneration = announceStatus(outcome.announcement);
-        resetTimerId = window.setTimeout(() => {
-          resetTimerId = null;
-          button.textContent = COPY_STATES.IDLE.label;
-          clearStatusIfCurrent(announcedGeneration);
-        }, COPY_RESET_DELAY_MS);
+        btn.textContent = ok ? "Copied" : "Failed";
+        if (status instanceof HTMLElement) {
+          status.textContent = ok
+            ? "Command copied to clipboard."
+            : "Failed to copy command.";
+        }
+        timerId = window.setTimeout(() => {
+          timerId = 0;
+          btn.textContent = "Copy";
+          if (status instanceof HTMLElement) {
+            status.textContent = "";
+          }
+        }, COPY_RESET_MS);
       });
     }
   }
 
-  function isScrollableOverflowX(value) {
-    assert(typeof value === "string", "computed overflow-x must be a string");
-    return (
-      value === SCROLLABLE_OVERFLOW_X.AUTO
-      || value === SCROLLABLE_OVERFLOW_X.SCROLL
-      || value === SCROLLABLE_OVERFLOW_X.OVERLAY
-    );
-  }
-
-  function resolveTableElement(tableWrap) {
-    assert(tableWrap instanceof HTMLElement, "table wrapper must be an element");
-    const table = tableWrap.querySelector("table");
-    assert(table instanceof HTMLTableElement, "table wrapper must contain a table");
-    return table;
-  }
-
-  function syncScrollableTable(tableWrap) {
-    assert(tableWrap instanceof HTMLElement, "table wrapper must be an element");
-    assert(tableWrap.clientWidth >= 0, "table wrapper clientWidth must be non-negative");
-    assert(tableWrap.scrollWidth >= 0, "table wrapper scrollWidth must be non-negative");
-
-    const overflowX = window.getComputedStyle(tableWrap).overflowX;
-    let isScrollable = false;
-    if (isScrollableOverflowX(overflowX)) {
-      if (tableWrap.scrollWidth > tableWrap.clientWidth) {
-        isScrollable = true;
-      }
-    }
-
-    if (isScrollable) {
-      if (tableWrap.getAttribute("tabindex") !== "0") {
-        tableWrap.setAttribute("tabindex", "0");
-      }
-      assert(
-        tableWrap.getAttribute("tabindex") === "0",
-        "scrollable table wrapper must have tabindex 0",
-      );
-    } else {
-      if (tableWrap.hasAttribute("tabindex")) {
-        tableWrap.removeAttribute("tabindex");
-      }
-      assert(
-        !tableWrap.hasAttribute("tabindex"),
-        "non-scrollable table wrapper must not have tabindex",
-      );
-    }
-  }
-
   function initScrollableTables() {
-    assert(Number.isInteger(TABLE_WRAPS_MAX), "table wrapper cap must be an integer");
-    assert(TABLE_WRAPS_MAX > 0, "table wrapper cap must be positive");
-    const tableWraps = document.querySelectorAll(".table-wrap");
-    assert(
-      tableWraps.length <= TABLE_WRAPS_MAX,
-      `table wrapper count ${tableWraps.length} exceeds ${TABLE_WRAPS_MAX}`,
-    );
-    if (tableWraps.length === 0) {
+    const wraps = document.querySelectorAll(".table-wrap");
+    if (wraps.length === 0) {
       return;
     }
 
-    const tables = [];
-    for (let index = 0; index < tableWraps.length; index += 1) {
-      tables.push(resolveTableElement(tableWraps[index]));
-    }
-    assert(tables.length === tableWraps.length, "each table wrapper must resolve one table");
-
-    function syncAllTableWraps() {
-      assert(
-        tableWraps.length <= TABLE_WRAPS_MAX,
-        `table wrapper count ${tableWraps.length} exceeds ${TABLE_WRAPS_MAX}`,
-      );
-      for (let index = 0; index < tableWraps.length; index += 1) {
-        syncScrollableTable(tableWraps[index]);
+    function syncOne(wrap) {
+      const overflowX = window.getComputedStyle(wrap).overflowX;
+      const canScroll = (overflowX === "auto" || overflowX === "scroll" || overflowX === "overlay")
+        && wrap.scrollWidth > wrap.clientWidth;
+      if (canScroll) {
+        if (wrap.getAttribute("tabindex") !== "0") {
+          wrap.setAttribute("tabindex", "0");
+        }
+      } else if (wrap.hasAttribute("tabindex")) {
+        wrap.removeAttribute("tabindex");
       }
     }
 
-    syncAllTableWraps();
-
-    if (document.readyState !== "complete") {
-      window.addEventListener("load", syncAllTableWraps, { once: true });
+    function syncAll() {
+      for (let i = 0; i < wraps.length; i += 1) {
+        syncOne(wraps[i]);
+      }
     }
+
+    syncAll();
+    window.addEventListener("load", syncAll, { once: true });
 
     if (typeof ResizeObserver === "function") {
-      const observer = new ResizeObserver(syncAllTableWraps);
-      for (let index = 0; index < tableWraps.length; index += 1) {
-        observer.observe(tableWraps[index]);
-        observer.observe(tables[index]);
+      const observer = new ResizeObserver(syncAll);
+      for (let i = 0; i < wraps.length; i += 1) {
+        observer.observe(wraps[i]);
+        const table = wraps[i].querySelector("table");
+        if (table instanceof HTMLElement) {
+          observer.observe(table);
+        }
       }
     } else {
-      window.addEventListener("resize", syncAllTableWraps, { passive: true });
+      window.addEventListener("resize", syncAll, { passive: true });
     }
   }
 
-  function initPage(root, darkSchemeQuery) {
-    assert(root instanceof HTMLElement, "document root must be an element");
-    assert(typeof darkSchemeQuery.matches === "boolean", "media query must expose matches");
-    initThemeToggle(root, darkSchemeQuery);
+  function boot() {
+    const root = document.documentElement;
+    const reducedMotionQuery = typeof window.matchMedia === "function"
+      ? window.matchMedia("(prefers-reduced-motion: reduce)")
+      : Object.freeze({ matches: false });
+
+    const heroMedallion = initHeroMedallion(reducedMotionQuery);
+    const choreography = initScrollChoreography(reducedMotionQuery, heroMedallion);
+    const lab = initBlindfoldLab();
+    const vault = initVaultCutaway(reducedMotionQuery);
+
+    initTheme(root, () => {
+      heroMedallion.redraw();
+      choreography.redraw();
+      lab.redraw();
+      vault.redraw();
+    });
+    initMobileMenu();
+    initNutFilters();
+    initSectionObserver();
     initCopyButtons();
     initScrollableTables();
   }
 
-  assertThemeConfig();
-  const root = document.documentElement;
-  const darkSchemeQuery = createDarkSchemeQuery();
-  applyInitialTheme(root, darkSchemeQuery);
-
   if (document.readyState === "loading") {
-    document.addEventListener("DOMContentLoaded", () => {
-      initPage(root, darkSchemeQuery);
-    }, { once: true });
+    document.addEventListener("DOMContentLoaded", boot, { once: true });
   } else {
-    initPage(root, darkSchemeQuery);
+    boot();
   }
 })();
