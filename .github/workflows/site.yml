@@ -71,9 +71,12 @@ jobs:
     if: >-
       (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
       github.ref == 'refs/heads/main' &&
-      github.repository == 'lorenzolfm/serialmint'
+      github.repository == 'lorenzolfm/serialmint' &&
+      github.actor == 'lorenzolfm' &&
+      github.triggering_actor == 'lorenzolfm'
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    environment: site-production
     permissions:
       contents: read
       id-token: write
