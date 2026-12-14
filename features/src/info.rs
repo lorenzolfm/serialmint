@@ -1,3 +1,4 @@
+pub const NAME_BYTES_MAX: usize = 64;
 pub const DESCRIPTION_BYTES_MAX: usize = 256;
 pub const DESCRIPTION_LONG_BYTES_MAX: usize = 4096;
 pub const MOTD_BYTES_MAX: usize = 1024;
@@ -46,14 +47,15 @@ impl std::fmt::Display for InfoError {
 
 impl std::error::Error for InfoError {}
 
-fn text(value: &str, bytes_max: usize) -> Result<&str, InfoError> {
+fn text(value: &str, bytes_max: usize, multiline: bool) -> Result<&str, InfoError> {
     if value.is_empty() {
         return Err(InfoError::Empty);
     }
     if value.len() > bytes_max {
         return Err(InfoError::Long { bytes: value.len(), bytes_max });
     }
-    if value.chars().any(char::is_control) {
+    let disallowed = |character: char| character.is_control() && (!multiline || character != '\n');
+    if value.chars().any(disallowed) {
         return Err(InfoError::Control);
     }
     Ok(value)
@@ -68,24 +70,27 @@ fn entries(value: &str, count_max: usize) -> Result<std::str::Split<'_, char>, I
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Text<const BYTES_MAX: usize>(String);
+pub struct Text<const BYTES_MAX: usize, const MULTILINE: bool = false>(String);
 
+pub type Name = Text<NAME_BYTES_MAX>;
 pub type Description = Text<DESCRIPTION_BYTES_MAX>;
-pub type DescriptionLong = Text<DESCRIPTION_LONG_BYTES_MAX>;
-pub type Motd = Text<MOTD_BYTES_MAX>;
+pub type DescriptionLong = Text<DESCRIPTION_LONG_BYTES_MAX, true>;
+pub type Motd = Text<MOTD_BYTES_MAX, true>;
 
-impl<const BYTES_MAX: usize> Text<BYTES_MAX> {
+impl<const BYTES_MAX: usize, const MULTILINE: bool> Text<BYTES_MAX, MULTILINE> {
     #[must_use]
     pub fn as_str(&self) -> &str {
         &self.0
     }
 }
 
-impl<const BYTES_MAX: usize> std::str::FromStr for Text<BYTES_MAX> {
+impl<const BYTES_MAX: usize, const MULTILINE: bool> std::str::FromStr
+    for Text<BYTES_MAX, MULTILINE>
+{
     type Err = InfoError;
 
     fn from_str(value: &str) -> Result<Self, Self::Err> {
-        text(value, BYTES_MAX).map(|value| Self(value.to_owned()))
+        text(value, BYTES_MAX, MULTILINE).map(|value| Self(value.to_owned()))
     }
 }
 
@@ -103,7 +108,7 @@ impl std::str::FromStr for HttpUrl {
     type Err = InfoError;
 
     fn from_str(value: &str) -> Result<Self, Self::Err> {
-        let value = text(value, URL_BYTES_MAX)?;
+        let value = text(value, URL_BYTES_MAX, false)?;
         if !value.bytes().all(|byte| byte.is_ascii_graphic()) {
             return Err(InfoError::NotHttpUrl);
         }
@@ -203,7 +208,7 @@ impl std::str::FromStr for Contact {
         if !method_valid {
             return Err(InfoError::Method);
         }
-        let info = text(info, CONTACT_INFO_BYTES_MAX)?;
+        let info = text(info, CONTACT_INFO_BYTES_MAX, false)?;
         Ok(Self { method: method.to_owned(), info: info.to_owned() })
     }
 }
@@ -238,6 +243,7 @@ impl std::str::FromStr for Contacts {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct OperatorInfo {
+    pub name: Option<Name>,
     pub description: Option<Description>,
     pub description_long: Option<DescriptionLong>,
     pub contact: Option<Contacts>,
@@ -251,6 +257,18 @@ pub struct OperatorInfo {
 mod tests {
     #[test]
     fn a_text_is_shown_up_to_its_bound_and_without_control_characters() {
+        let name_at_bound = "é".repeat(crate::info::NAME_BYTES_MAX / 2);
+        let read_name: crate::info::Name = name_at_bound.parse().unwrap();
+        assert_eq!(read_name.as_str(), name_at_bound);
+        assert_eq!(
+            format!("{name_at_bound}x").parse::<crate::info::Name>(),
+            Err(crate::info::InfoError::Long {
+                bytes: crate::info::NAME_BYTES_MAX + 1,
+                bytes_max: crate::info::NAME_BYTES_MAX,
+            })
+        );
+        assert_eq!("".parse::<crate::info::Name>(), Err(crate::info::InfoError::Empty));
+
         let at_bound = "é".repeat(crate::info::DESCRIPTION_BYTES_MAX / 2);
         let read: crate::info::Description = at_bound.parse().unwrap();
         assert_eq!(read.as_str(), at_bound);
@@ -278,7 +296,38 @@ mod tests {
             Err(crate::info::InfoError::Long { bytes_max: crate::info::MOTD_BYTES_MAX, .. })
         ));
 
-        for control in ["line\nfeed", "tab\there", "nul\0", "escape\u{1b}[31m", "del\u{7f}"] {
+        let multiline = "first line\nsecond line";
+        assert_eq!(multiline.parse::<crate::info::DescriptionLong>().unwrap().as_str(), multiline);
+        assert_eq!(multiline.parse::<crate::info::Motd>().unwrap().as_str(), multiline);
+        assert_eq!(multiline.parse::<crate::info::Name>(), Err(crate::info::InfoError::Control));
+        assert_eq!(
+            multiline.parse::<crate::info::Description>(),
+            Err(crate::info::InfoError::Control)
+        );
+
+        for control in [
+            "carriage\rreturn",
+            "line\r\nfeed",
+            "tab\there",
+            "nul\0",
+            "escape\u{1b}[31m",
+            "del\u{7f}",
+        ] {
+            assert_eq!(
+                control.parse::<crate::info::Name>(),
+                Err(crate::info::InfoError::Control),
+                "{control:?}"
+            );
+            assert_eq!(
+                control.parse::<crate::info::Description>(),
+                Err(crate::info::InfoError::Control),
+                "{control:?}"
+            );
+            assert_eq!(
+                control.parse::<crate::info::DescriptionLong>(),
+                Err(crate::info::InfoError::Control),
+                "{control:?}"
+            );
             assert_eq!(
                 control.parse::<crate::info::Motd>(),
                 Err(crate::info::InfoError::Control),
@@ -335,6 +384,10 @@ mod tests {
             format!("https://example.com/{path}").parse::<crate::info::HttpUrl>(),
             Err(crate::info::InfoError::Long { bytes_max: crate::info::URL_BYTES_MAX, .. })
         ));
+        assert_eq!(
+            "https://mint.example.com/\n".parse::<crate::info::HttpUrl>(),
+            Err(crate::info::InfoError::Control)
+        );
     }
 
     #[test]
@@ -405,6 +458,7 @@ mod tests {
             ("email:a,,nostr:b", crate::info::InfoError::NotMethodAndInfo),
             ("email:a,email:a", crate::info::InfoError::Repeated),
             ("email:a\tb", crate::info::InfoError::Control),
+            ("email:a\nb", crate::info::InfoError::Control),
         ];
         for (value, error) in refused {
             assert_eq!(value.parse::<crate::info::Contacts>(), Err(error), "{value}");
