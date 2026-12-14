@@ -944,7 +944,7 @@ async fn run_with_io<R: std::io::BufRead, W: std::io::Write, E: std::io::Write>(
             for cron in response.crons {
                 let state = match cron.switch {
                     Some(crate::proto::admin::cron::Switch::NeverChanged(())) | None => {
-                        "enabled (default)".to_owned()
+                        "disabled (default)".to_owned()
                     },
                     Some(crate::proto::admin::cron::Switch::Changed(change)) => {
                         let status = if change.enabled { "enabled" } else { "disabled" };
@@ -1219,6 +1219,21 @@ mod tests {
                 action: crate::admin_cli::Action::LogsList { after: Some(42), page_size: Some(25) },
             }
         );
+        let swapped = crate::admin_cli::parse(&words(&[
+            "--session-file",
+            "/tmp/tok",
+            "--endpoint",
+            "127.0.0.1:50052",
+            "logs",
+            "list",
+            "--page-size",
+            "25",
+            "--after",
+            "42",
+        ]))
+        .unwrap()
+        .unwrap();
+        assert_eq!(swapped, parsed);
 
         assert!(crate::admin_cli::parse(&words(&["--endpoint"])).unwrap().is_err());
         assert!(crate::admin_cli::parse(&words(&["--endpoint", "bad"])).unwrap().is_err());
@@ -1340,6 +1355,18 @@ mod tests {
                 .unwrap()
                 .is_err()
         );
+        assert!(
+            crate::admin_cli::parse(&words(&[
+                "permissions",
+                "grant",
+                uid,
+                method,
+                "--bad",
+                "1800000000",
+            ]))
+            .unwrap()
+            .is_err()
+        );
         assert_eq!(
             crate::admin_cli::parse(&words(&["permissions", "revoke", uid, method]))
                 .unwrap()
@@ -1366,6 +1393,7 @@ mod tests {
             crate::admin_cli::Action::CronsDisable { key: "k".to_owned() }
         );
         assert!(crate::admin_cli::parse(&words(&["crons", "bad"])).unwrap().is_err());
+        assert!(crate::admin_cli::parse(&words(&["crons", "bad", "k"])).unwrap().is_err());
 
         assert_eq!(
             crate::admin_cli::parse(&words(&["keysets", "list"])).unwrap().unwrap().action,
@@ -1385,6 +1413,17 @@ mod tests {
             rotate.action,
             crate::admin_cli::Action::KeysetsRotate { input_fee_ppk: Some(100) }
         );
+        let rotate_swapped = crate::admin_cli::parse(&words(&[
+            "keysets",
+            "rotate",
+            "--input-fee",
+            "100",
+            "--unit",
+            "sat",
+        ]))
+        .unwrap()
+        .unwrap();
+        assert_eq!(rotate_swapped.action, rotate.action);
         assert!(crate::admin_cli::parse(&words(&["keysets"])).unwrap().is_err());
         assert!(crate::admin_cli::parse(&words(&["keysets", "bad"])).unwrap().is_err());
         assert!(
@@ -1434,6 +1473,40 @@ mod tests {
                 after: Some(crate::admin_cli::MeltCursor { seconds: 10, nanos: 5, id: 3 }),
             }
         );
+        assert_eq!(
+            crate::admin_cli::parse(&words(&[
+                "melts",
+                "list-pending",
+                "--after-nanos",
+                "5",
+                "--after-id",
+                "3",
+                "--after-seconds",
+                "10",
+            ]))
+            .unwrap()
+            .unwrap()
+            .action,
+            crate::admin_cli::Action::MeltsListPending {
+                after: Some(crate::admin_cli::MeltCursor { seconds: 10, nanos: 5, id: 3 }),
+            }
+        );
+        assert_eq!(
+            crate::admin_cli::parse(&words(&[
+                "melts",
+                "list-pending",
+                "--after-id",
+                "3",
+                "--after-seconds",
+                "10",
+            ]))
+            .unwrap()
+            .unwrap()
+            .action,
+            crate::admin_cli::Action::MeltsListPending {
+                after: Some(crate::admin_cli::MeltCursor { seconds: 10, nanos: 0, id: 3 }),
+            }
+        );
         assert!(crate::admin_cli::parse(&words(&["melts"])).unwrap().is_err());
         assert!(crate::admin_cli::parse(&words(&["melts", "bad"])).unwrap().is_err());
         assert!(
@@ -1470,6 +1543,23 @@ mod tests {
                 "melt",
                 "--after",
                 "7",
+            ]))
+            .unwrap()
+            .unwrap()
+            .action,
+            crate::admin_cli::Action::MessagesListDead {
+                address: Some("melt".to_owned()),
+                after: Some(7),
+            }
+        );
+        assert_eq!(
+            crate::admin_cli::parse(&words(&[
+                "messages",
+                "list-dead",
+                "--after",
+                "7",
+                "--address",
+                "melt",
             ]))
             .unwrap()
             .unwrap()
@@ -1560,7 +1650,14 @@ mod tests {
         assert!(crate::admin_cli::read_session_token(&token_file).is_err());
         crate::admin_cli::remove_session_token(&token_file).unwrap();
         assert!(!token_file.exists());
+        assert!(crate::admin_cli::remove_session_token(&dir).is_err());
         let _ = std::fs::remove_dir_all(&dir);
+
+        let guard = crate::admin_cli::EchoGuard::disable(false).unwrap();
+        assert!(!guard.active);
+        if !std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+            assert!(crate::admin_cli::EchoGuard::disable(true).is_err());
+        }
 
         let mut empty_in = std::io::Cursor::new(b"".as_slice());
         let mut out = Vec::new();
@@ -1574,17 +1671,38 @@ mod tests {
         assert!(io.prompt_secret("Password").is_err());
         assert!(io.prompt_line("Confirm").is_err());
 
-        let mut rec_in = std::io::Cursor::new(b"ABCD-EFGH\n".as_slice());
-        let mut io_rec = crate::admin_cli::Io {
-            input: &mut rec_in,
-            out: &mut out,
-            prompt: &mut prompt,
-            tty: false,
+        for (raw, expect_totp) in [
+            (&b"123456\n"[..], true),
+            (&b"ABCDEF\n"[..], false),
+            (&b"12345\n"[..], false),
+            (&b"ABCD-EFGH\n"[..], false),
+        ] {
+            let mut input = std::io::Cursor::new(raw);
+            let mut io_factor = crate::admin_cli::Io {
+                input: &mut input,
+                out: &mut out,
+                prompt: &mut prompt,
+                tty: false,
+            };
+            let factor = crate::admin_cli::prompt_second_factor(&mut io_factor).unwrap();
+            if expect_totp {
+                assert!(matches!(factor, crate::admin_cli::SecondFactor::Totp(_)));
+            } else {
+                assert!(matches!(factor, crate::admin_cli::SecondFactor::Recovery(_)));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn run_fails_when_endpoint_is_unreachable() {
+        let missing = std::env::temp_dir().join("serialmint-cli-run-missing.token");
+        let _ = std::fs::remove_file(&missing);
+        let request = crate::admin_cli::Request {
+            endpoint: Some("127.0.0.1:1".parse().unwrap()),
+            session_file: Some(missing),
+            action: crate::admin_cli::Action::WhoAmI,
         };
-        assert!(matches!(
-            crate::admin_cli::prompt_second_factor(&mut io_rec).unwrap(),
-            crate::admin_cli::SecondFactor::Recovery(code) if code.as_str() == "ABCD-EFGH"
-        ));
+        assert!(crate::admin_cli::run(request).await.is_err());
     }
 
     async fn run_cli(
@@ -1725,16 +1843,18 @@ mod tests {
         let (out, _) = run_cli(endpoint, &session_path, &["crons", "list"], "").await.unwrap();
         let first_cron_key =
             out.lines().next().unwrap().split_whitespace().next().unwrap().to_owned();
-        let (out, _) = run_cli(endpoint, &session_path, &["crons", "disable", &first_cron_key], "")
-            .await
-            .unwrap();
-        assert!(out.contains("disabled"), "{out}");
         let (out, _) = run_cli(endpoint, &session_path, &["crons", "enable", &first_cron_key], "")
             .await
             .unwrap();
         assert!(out.contains("enabled"), "{out}");
         let (out, _) = run_cli(endpoint, &session_path, &["crons", "list"], "").await.unwrap();
         assert!(out.contains("enabled at="), "{out}");
+        let (out, _) = run_cli(endpoint, &session_path, &["crons", "disable", &first_cron_key], "")
+            .await
+            .unwrap();
+        assert!(out.contains("disabled"), "{out}");
+        let (out, _) = run_cli(endpoint, &session_path, &["crons", "list"], "").await.unwrap();
+        assert!(out.contains("disabled at="), "{out}");
 
         let (out, _) = run_cli(endpoint, &session_path, &["keysets", "list"], "").await.unwrap();
         assert!(out.contains("unit=sat"), "{out}");
@@ -1766,6 +1886,32 @@ mod tests {
         assert!(out.contains("state=active"), "{out}");
         assert!(out.contains("state=inactive"), "{out}");
         assert!(out.contains("deactivated_at="), "{out}");
+        let rotated_keyset_id = out
+            .lines()
+            .find(|line| line.contains("state=active"))
+            .unwrap()
+            .split_whitespace()
+            .next()
+            .unwrap()
+            .to_owned();
+        assert_ne!(rotated_keyset_id, initial_keyset_id);
+        let parsed = crate::admin_cli::parse(&words(&["keysets", "rotate"])).unwrap().unwrap();
+        let mut abort_stdin = std::io::Cursor::new(b"no\n".as_slice());
+        let mut abort_out = Vec::new();
+        let mut abort_prompt = Vec::new();
+        let mut abort_io = crate::admin_cli::Io {
+            input: &mut abort_stdin,
+            out: &mut abort_out,
+            prompt: &mut abort_prompt,
+            tty: false,
+        };
+        assert!(
+            crate::admin_cli::run_with_io(endpoint, &session_path, parsed.action, &mut abort_io)
+                .await
+                .is_err()
+        );
+        let abort_prompt = String::from_utf8(abort_prompt).unwrap();
+        assert!(abort_prompt.contains(&rotated_keyset_id), "{abort_prompt}");
 
         let zero_page = run_cli(endpoint, &session_path, &["logs", "list", "--page-size", "0"], "")
             .await

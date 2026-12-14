@@ -38,11 +38,9 @@ impl Command {
             [admin, remove] if admin == "admin" && remove == "remove-passkeys" => {
                 Ok(Self::AdminRemovePasskeys)
             },
-            [admin, rest @ ..] if admin == "admin" && !rest.is_empty() => {
-                match crate::admin_cli::parse(rest) {
-                    Some(parsed) => parsed.map(Self::AdminClient),
-                    None => Err(USAGE.to_owned()),
-                }
+            [admin, rest @ ..] if admin == "admin" => match crate::admin_cli::parse(rest) {
+                Some(parsed) => parsed.map(Self::AdminClient),
+                None => Err(USAGE.to_owned()),
             },
             _ => Err(USAGE.to_owned()),
         }
@@ -670,6 +668,10 @@ mod tests {
             parse(&["admin", "remove-passkeys"]),
             Ok(crate::commands::Command::AdminRemovePasskeys)
         );
+        assert!(matches!(
+            parse(&["admin", "whoami"]),
+            Ok(crate::commands::Command::AdminClient(_))
+        ));
     }
 
     #[test]
@@ -677,6 +679,7 @@ mod tests {
         let refused = [
             &["serve"][..],
             &["admin"],
+            &["other", "whoami"],
             &["admin", "create", "admin@example.com"],
             &["admin", "create", "a@b", "c@d"],
             &["admin", "delete"],

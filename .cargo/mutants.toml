@@ -13,4 +13,5 @@ exclude_re = [
     '<impl Kept for crate::proto::admin::(BeginAddPasskey|ListPasskeys|ListCrons)Request>::kept',
     '<impl Kept for crate::proto::admin::ListKeysetsRequest>::kept',
     '<impl Kept for crate::proto::admin::BeginPasskey(SignIn|StepUp)Request>::kept',
+    '<impl Drop for EchoGuard>::drop',
 ]

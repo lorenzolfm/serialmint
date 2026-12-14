@@ -1139,6 +1139,8 @@ D=postgres://host/db?options=-c%20x=y
             ),
             Err("ADMIN_GRPC_SOCKET: not set".to_owned()),
         );
+        let socket = crate::environment::read_admin_grpc_socket().unwrap();
+        assert_ne!(socket.port(), 0);
     }
 
     #[test]
