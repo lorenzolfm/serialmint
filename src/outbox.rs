@@ -202,8 +202,6 @@ pub const FINISHED_WITHIN: std::time::Duration =
 
 const RETRY_AFTER: std::time::Duration = std::time::Duration::from_secs(5);
 
-const WAIT_MAX: std::time::Duration = std::time::Duration::from_secs(5);
-
 const _: () = assert!(!CLAIMS_APART_MIN.is_zero());
 const _: () = assert!(CLAIMS_APART_MIN.as_nanos() < RETRY_AFTER.as_nanos());
 const _: () = assert!(CLAIMS_APART_MIN.as_nanos() < POLL_EVERY.as_nanos());
@@ -755,7 +753,7 @@ pub async fn run(
     };
     let mut loads = outbox.loads();
     let mut deliveries = tokio::task::JoinSet::new();
-    let mut session = Session::Paused { until: tokio::time::Instant::now() };
+    let mut session = crate::listen::ListenSession::new(database::listen::Channel::Outbox);
     let mut wanted = true;
     let mut due: Option<tokio::time::Instant> = None;
     let mut claim_after: Option<tokio::time::Instant> = None;
@@ -772,33 +770,8 @@ pub async fn run(
         if stop.is_closed() {
             break 'running;
         }
-        if let Session::Paused { until } = session
-            && pause_ended(until, tokio::time::Instant::now())
-        {
-            let made = tokio::select! {
-                biased;
-                () = stop.closed() => break 'running,
-                made = tokio::time::timeout(
-                    WAIT_MAX,
-                    sessions.listen(database::listen::Channel::Outbox),
-                ) => made,
-            };
-            match made {
-                Ok(Ok(listener)) => {
-                    session = Session::Listening(listener);
-                    wanted = true;
-                },
-                Ok(Err(error)) => {
-                    tracing::warn!(%error, "the outbox's worker isn't listening, and polls");
-                    let until = retry_after(tokio::time::Instant::now());
-                    session = Session::Paused { until };
-                },
-                Err(_elapsed) => {
-                    tracing::warn!("the outbox's worker didn't listen in time, and polls");
-                    let until = retry_after(tokio::time::Instant::now());
-                    session = Session::Paused { until };
-                },
-            }
+        if session.ensure_listening(&sessions, &stop).await {
+            wanted = true;
         }
         if stop.is_closed() {
             break 'running;
@@ -944,16 +917,16 @@ pub async fn run(
         };
 
         let mut wake = due.map_or(poll_at, |due| due.min(poll_at));
-        if let Session::Paused { until } = session {
+        if let Some(until) = session.paused_until() {
             wake = wake.min(until);
         }
         if let Some(next_claim) = claim_wait {
             wake = wake.min(next_claim);
         }
         let notified = async {
-            match &mut session {
-                Session::Listening(listener) => listener.notified().await,
-                Session::Paused { .. } => std::future::pending().await,
+            match session.listener_mut() {
+                Some(listener) => listener.notified().await,
+                None => std::future::pending().await,
             }
         };
         tokio::select! {
@@ -967,14 +940,11 @@ pub async fn run(
             notified = notified => {
                 wanted = true;
                 let ended = match notified {
-                    Ok(()) => match &mut session {
-                        Session::Listening(listener) => listener.drain().err(),
-                        Session::Paused { .. } => None,
-                    },
+                    Ok(()) => session.listener_mut().and_then(|listener| listener.drain().err()),
                     Err(ended) => Some(ended),
                 };
                 if let Some(ended) = ended {
-                    listen_again(&mut session, &ended);
+                    session.listen_again(&ended);
                 }
             },
             () = tokio::time::sleep_until(wake) => {
@@ -1013,24 +983,6 @@ pub async fn run(
     assert!(deliveries.is_empty());
     assert_eq!(loads.in_flight(), 0);
     Ok(())
-}
-
-#[expect(
-    clippy::large_enum_variant,
-    reason = "one for the process, so what a paused one leaves unused is held once, and not boxed"
-)]
-enum Session {
-    Listening(database_runtime::listen::Listener),
-    Paused { until: tokio::time::Instant },
-}
-
-fn listen_again(session: &mut Session, ended: &database_runtime::listen::Ended) {
-    *session = Session::Paused { until: tokio::time::Instant::now() };
-    tracing::warn!(error = %ended, "the outbox's worker listens again");
-}
-
-fn pause_ended(until: tokio::time::Instant, now: tokio::time::Instant) -> bool {
-    until <= now
 }
 
 fn retry_after(answered: tokio::time::Instant) -> tokio::time::Instant {
@@ -1753,15 +1705,6 @@ mod tests {
         let (recorded, logged) = crate::outbox::undecoded("Count", &error);
         assert_eq!(recorded, format!("the payload isn't a Count: {error}"));
         assert_eq!(logged, "the payload isn't a Count");
-    }
-
-    #[test]
-    fn a_pause_ends_at_its_instant() {
-        let now = tokio::time::Instant::now();
-        let later = now + std::time::Duration::from_nanos(1);
-        assert!(crate::outbox::pause_ended(now, now));
-        assert!(crate::outbox::pause_ended(now, later));
-        assert!(!crate::outbox::pause_ended(later, now));
     }
 
     #[test]
