@@ -785,11 +785,11 @@ fn service_adapter(
             answered(&rpc)
         )?;
         writeln!(out, "        let Self(service) = self;")?;
-        let made = format!("{HELPERS}::request(request)?");
+        writeln!(out, "        let request = {HELPERS}::request(request)?;")?;
         let transactions = format!("{}_TRANSACTIONS", rpc.function.to_uppercase());
         let budget = format!("<T as {whole}::{name}>::{transactions}");
-        let call = format!("{whole}::{name}::{}(service, {made})", rpc.function);
-        writeln!(out, "        database::within({budget}, {call}).await")?;
+        let call = format!("{whole}::{name}::{}(service, request)", rpc.function);
+        writeln!(out, "        database::within({budget}, async move {{ {call}.await }}).await")?;
         writeln!(out, "    }}")?;
     }
     writeln!(out, "}}")?;
