@@ -9,7 +9,8 @@
     content="Self-hosted Bolt11 Cashu ecash mint in Rust on SERIALIZABLE PostgreSQL."
   >
   <meta name="color-scheme" content="light dark">
-  <meta name="theme-color" content="#f8f6f1">
+  <meta name="theme-color" content="#f8f6f1" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#0d1113" media="(prefers-color-scheme: dark)">
   <link rel="canonical" href="https://serialmint.lorenzo.sh/">
   <link rel="icon" type="image/svg+xml" href="favicon.svg">
   <meta property="og:type" content="website">
@@ -26,25 +27,7 @@
     name="twitter:description"
     content="Self-hosted Bolt11 Cashu ecash mint in Rust with SERIALIZABLE PostgreSQL and DLEQ."
   >
-  <script>
-    (() => {
-      let stored = null;
-      try {
-        const value = window.localStorage.getItem("serialmint-theme");
-        if (value === "dark" || value === "light") {
-          stored = value;
-          document.documentElement.setAttribute("data-theme", stored);
-        }
-      } catch {}
-      const prefersDark = typeof window.matchMedia === "function"
-        && window.matchMedia("(prefers-color-scheme: dark)").matches;
-      const isDark = stored !== null ? stored === "dark" : prefersDark;
-      const meta = document.querySelector('meta[name="theme-color"]');
-      if (meta) {
-        meta.setAttribute("content", isDark ? "#0d1113" : "#f8f6f1");
-      }
-    })();
-  </script>
+  <script src="app.js"></script>
   <link rel="stylesheet" href="styles.css">
 </head>
 <body id="top">
@@ -641,7 +624,7 @@ curl -s http://127.0.0.1:8080/v1/keys | jq</code></pre>
             <div class="step-head">
               <h3>4. Test &amp; build the container image</h3>
               <div class="step-actions">
-                <span class="step-badge">Linux only</span>
+                <span class="step-badge">Image: Linux only</span>
                 <button
                   class="copy-btn"
                   type="button"
@@ -715,7 +698,5 @@ nix build .#image</code></pre>
       </p>
     </div>
   </footer>
-
-  <script src="app.js" defer></script>
 </body>
 </html>
