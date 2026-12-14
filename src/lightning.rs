@@ -65,6 +65,7 @@ const TLS_CERTIFICATE_BASE64_BYTES_MAX: usize = TLS_CERTIFICATE_BYTES_MAX.div_ce
 const MACAROON_HEX_MAX: usize = 8192;
 
 const _: () = assert!(!UNARY_RPC_TIMEOUT.is_zero());
+const _: () = assert!(!TRACK_PAYMENT_TIMEOUT_MAX.is_zero());
 const _: () = assert!(!STREAM_IDLE_TIMEOUT.is_zero());
 const _: () = assert!(STREAM_IDLE_TIMEOUT.as_nanos() < STREAM_TOTAL_TIMEOUT.as_nanos());
 const _: () = assert!(LIST_PAGE_SIZE == 100);

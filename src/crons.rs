@@ -92,7 +92,8 @@ pub struct PendingMeltsChecked {
     pub end: crate::cron::JobEnd,
 }
 
-pub const PENDING_TRACK_CONCURRENCY_MAX: u16 = 16;
+pub const PENDING_TRACK_CONCURRENCY_MAX: std::num::NonZeroU16 =
+    std::num::NonZeroU16::new(16).unwrap();
 
 pub const SETTLE_PENDING_MELTS: crate::cron::Cron = crate::cron::Cron::new(
     "settle-pending-melts",
@@ -122,20 +123,43 @@ pub const SETTLE_PENDING_MELTS: crate::cron::Cron = crate::cron::Cron::new(
     },
 );
 
-const _: () = assert!(PENDING_TRACK_CONCURRENCY_MAX > 0);
 const _: () =
-    assert!(PENDING_TRACK_CONCURRENCY_MAX <= features::melt::PENDING_SETTLE_BATCH_MAX.get());
+    assert!(PENDING_TRACK_CONCURRENCY_MAX.get() <= features::melt::PENDING_SETTLE_BATCH_MAX.get());
 const _: () = {
-    let waves =
-        features::melt::PENDING_SETTLE_BATCH_MAX.get().div_ceil(PENDING_TRACK_CONCURRENCY_MAX);
-    let [lo, hi] = waves.to_le_bytes();
-    let Some(total) =
-        crate::lightning::TRACK_PAYMENT_TIMEOUT_MAX.checked_mul(u32::from_le_bytes([lo, hi, 0, 0]))
+    let waves = features::melt::PENDING_SETTLE_BATCH_MAX
+        .get()
+        .div_ceil(PENDING_TRACK_CONCURRENCY_MAX.get());
+    let [low, high] = waves.to_le_bytes();
+    let Some(total) = crate::lightning::TRACK_PAYMENT_TIMEOUT_MAX
+        .checked_mul(u32::from_le_bytes([low, high, 0, 0]))
     else {
         panic!("pending melt tracking timeout overflowed");
     };
     assert!(total.as_nanos() < SETTLE_PENDING_MELTS.timeout().get().as_nanos());
 };
+
+fn settle_pending_melts_spawn(
+    in_flight: &mut tokio::task::JoinSet<(
+        features::melt::PendingPayment,
+        Result<crate::lightning::PaymentState, crate::lightning::LightningError>,
+    )>,
+    lightning: &std::sync::Arc<dyn crate::lightning::Lightning>,
+    melt: features::melt::PendingPayment,
+) {
+    use tracing::Instrument as _;
+
+    assert!(in_flight.len() < usize::from(PENDING_TRACK_CONCURRENCY_MAX.get()));
+    let lightning = std::sync::Arc::clone(lightning);
+    let span = tracing::Span::current();
+    in_flight.spawn(
+        async move {
+            let tracked = lightning.track_payment(melt.payment_hash).await;
+            (melt, tracked)
+        }
+        .instrument(span),
+    );
+    assert!(in_flight.len() <= usize::from(PENDING_TRACK_CONCURRENCY_MAX.get()));
+}
 
 pub async fn settle_pending_melts_once(
     context: &crate::cron::Context,
@@ -157,6 +181,8 @@ pub async fn settle_pending_melts_once(
         features::melt::PENDING_SETTLE_BATCH_MAX,
     )
     .await?;
+    let pending_count = pending.len();
+    assert!(pending_count <= usize::from(features::melt::PENDING_SETTLE_BATCH_MAX.get()));
     if stop.is_closed() {
         return Ok(PendingMeltsChecked {
             settled: 0,
@@ -167,21 +193,19 @@ pub async fn settle_pending_melts_once(
     }
     let mut pending = pending.into_iter();
     let mut in_flight = tokio::task::JoinSet::new();
-    for melt in pending.by_ref().take(usize::from(PENDING_TRACK_CONCURRENCY_MAX)) {
-        let lightning = std::sync::Arc::clone(&context.lightning);
-        in_flight.spawn(async move {
-            let tracked = lightning.track_payment(melt.payment_hash).await;
-            (melt, tracked)
-        });
+    for melt in pending.by_ref().take(usize::from(PENDING_TRACK_CONCURRENCY_MAX.get())) {
+        settle_pending_melts_spawn(&mut in_flight, &context.lightning, melt);
     }
     let mut settled = 0_usize;
     let mut failed = 0_usize;
     let mut still_pending = 0_usize;
-    while !in_flight.is_empty() {
+    for _ in 0..pending_count {
+        assert!(stop.is_closed() || !in_flight.is_empty());
+        assert!(in_flight.len() <= usize::from(PENDING_TRACK_CONCURRENCY_MAX.get()));
         let joined = tokio::select! {
             biased;
             () = stop.closed() => {
-                in_flight.abort_all();
+                in_flight.shutdown().await;
                 return Ok(PendingMeltsChecked {
                     settled,
                     failed,
@@ -192,19 +216,20 @@ pub async fn settle_pending_melts_once(
             joined = in_flight.join_next() => joined,
         };
         let Some(joined) = joined else {
-            break;
+            unreachable!("in_flight was non-empty before join_next");
         };
-        if let Some(next_melt) = pending.next() {
-            let lightning = std::sync::Arc::clone(&context.lightning);
-            in_flight.spawn(async move {
-                let tracked = lightning.track_payment(next_melt.payment_hash).await;
-                (next_melt, tracked)
-            });
-        }
-        let (melt, tracked) = match joined {
+        let (melt, tracked) = match joined.map_err(tokio::task::JoinError::try_into_panic) {
             Ok(outcome) => outcome,
-            Err(error) => return Err(error.into()),
+            Err(Ok(panicked)) => std::panic::resume_unwind(panicked),
+            Err(Err(cancelled)) => {
+                unreachable!("pending melt tracking task cancelled: {cancelled}")
+            },
         };
+        if !stop.is_closed()
+            && let Some(next_melt) = pending.next()
+        {
+            settle_pending_melts_spawn(&mut in_flight, &context.lightning, next_melt);
+        }
         match tracked {
             Ok(crate::lightning::PaymentState::Succeeded { preimage, fee_paid_satoshis }) => {
                 match features::melt::settled(
@@ -267,6 +292,9 @@ pub async fn settle_pending_melts_once(
             },
         }
     }
+    assert!(in_flight.is_empty());
+    assert!(pending.next().is_none());
+    assert!(settled + failed + still_pending <= pending_count);
     Ok(PendingMeltsChecked { settled, failed, still_pending, end: crate::cron::JobEnd::Finished })
 }
 
@@ -777,16 +805,15 @@ mod tests {
         Delayed { delay: std::time::Duration, state: crate::lightning::PaymentState },
         Gated { gate: tokio::sync::watch::Receiver<bool>, state: crate::lightning::PaymentState },
         Hang,
+        GatedPanic { gate: tokio::sync::watch::Receiver<bool>, message: &'static str },
     }
 
     struct StubLightning {
         plans: std::collections::HashMap<database::queries::mint_quotes::PaymentHash, TrackPlan>,
         in_flight: std::sync::atomic::AtomicUsize,
         peak_in_flight: std::sync::atomic::AtomicUsize,
-        started: std::sync::atomic::AtomicUsize,
-        cancelled: std::sync::atomic::AtomicUsize,
-        on_start: tokio::sync::Notify,
-        on_cancel: tokio::sync::Notify,
+        started: tokio::sync::watch::Sender<usize>,
+        cancelled: tokio::sync::watch::Sender<usize>,
     }
 
     impl StubLightning {
@@ -796,14 +823,14 @@ mod tests {
                 TrackPlan,
             >,
         ) -> Self {
+            let (started, _started_rx) = tokio::sync::watch::channel(0);
+            let (cancelled, _cancelled_rx) = tokio::sync::watch::channel(0);
             Self {
                 plans,
                 in_flight: std::sync::atomic::AtomicUsize::new(0),
                 peak_in_flight: std::sync::atomic::AtomicUsize::new(0),
-                started: std::sync::atomic::AtomicUsize::new(0),
-                cancelled: std::sync::atomic::AtomicUsize::new(0),
-                on_start: tokio::sync::Notify::new(),
-                on_cancel: tokio::sync::Notify::new(),
+                started,
+                cancelled,
             }
         }
 
@@ -811,24 +838,22 @@ mod tests {
             self.peak_in_flight.load(std::sync::atomic::Ordering::SeqCst)
         }
 
+        fn started(&self) -> usize {
+            *self.started.borrow()
+        }
+
+        fn cancelled(&self) -> usize {
+            *self.cancelled.borrow()
+        }
+
         async fn wait_started(&self, target: usize) {
-            loop {
-                let notified = self.on_start.notified();
-                if self.started.load(std::sync::atomic::Ordering::SeqCst) >= target {
-                    return;
-                }
-                notified.await;
-            }
+            let mut receiver = self.started.subscribe();
+            receiver.wait_for(|count| *count >= target).await.unwrap();
         }
 
         async fn wait_cancelled(&self, target: usize) {
-            loop {
-                let notified = self.on_cancel.notified();
-                if self.cancelled.load(std::sync::atomic::Ordering::SeqCst) >= target {
-                    return;
-                }
-                notified.await;
-            }
+            let mut receiver = self.cancelled.subscribe();
+            receiver.wait_for(|count| *count >= target).await.unwrap();
         }
     }
 
@@ -841,8 +866,7 @@ mod tests {
         fn drop(&mut self) {
             self.lightning.in_flight.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
             if !self.completed {
-                self.lightning.cancelled.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                self.lightning.on_cancel.notify_waiters();
+                self.lightning.cancelled.send_modify(|count| *count += 1);
             }
         }
     }
@@ -902,10 +926,9 @@ mod tests {
         > {
             Box::pin(async move {
                 let active = self.in_flight.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
-                self.peak_in_flight.fetch_max(active, std::sync::atomic::Ordering::SeqCst);
-                self.started.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                self.on_start.notify_waiters();
                 let mut guard = TrackGuard { lightning: self, completed: false };
+                self.peak_in_flight.fetch_max(active, std::sync::atomic::Ordering::SeqCst);
+                self.started.send_modify(|count| *count += 1);
                 let outcome = match self.plans.get(&payment_hash).cloned() {
                     Some(TrackPlan::Immediate(state)) => Ok(state),
                     Some(TrackPlan::Delayed { delay, state }) => {
@@ -920,6 +943,10 @@ mod tests {
                         }
                     },
                     Some(TrackPlan::Hang) => std::future::pending().await,
+                    Some(TrackPlan::GatedPanic { mut gate, message }) => {
+                        gate.wait_for(|released| *released).await.unwrap();
+                        panic!("{message}");
+                    },
                     None => Ok(crate::lightning::PaymentState::Unknown),
                 };
                 guard.completed = true;
@@ -1206,7 +1233,7 @@ mod tests {
         let peak = lightning.peak_in_flight();
         assert!(peak > 1, "expected concurrent tracking, observed peak {peak}");
         assert!(
-            peak <= usize::from(crate::crons::PENDING_TRACK_CONCURRENCY_MAX),
+            peak <= usize::from(crate::crons::PENDING_TRACK_CONCURRENCY_MAX.get()),
             "peak concurrency {peak} exceeded cap {}",
             crate::crons::PENDING_TRACK_CONCURRENCY_MAX
         );
@@ -1298,10 +1325,89 @@ mod tests {
                 end: crate::cron::JobEnd::Interrupted,
             }
         );
+        assert_eq!(lightning.cancelled(), STALLED_COUNT);
+    }
+
+    #[tokio::test]
+    async fn panicking_pending_melt_tracker_unwinds_and_cancels_siblings() {
+        const START_UNIX: i64 = 1_762_715_000;
+        let concurrency_max = usize::from(crate::crons::PENDING_TRACK_CONCURRENCY_MAX.get());
+        let total_melts = concurrency_max + 2;
+        let test_database = database::testing::test_database().await;
+        let current = std::sync::Arc::new(std::sync::atomic::AtomicI64::new(START_UNIX));
+        let current_for_clock = std::sync::Arc::clone(&current);
+        let clock = std::sync::Arc::new(move || {
+            time::OffsetDateTime::from_unix_timestamp(
+                current_for_clock.load(std::sync::atomic::Ordering::SeqCst),
+            )
+            .unwrap()
+        });
+        let (database, _close) = database_runtime::Database::build_with_clock(
+            test_database.database_url(),
+            database_runtime::PoolOptions::new(
+                "crons-melt-panic-test",
+                std::num::NonZeroU16::new(2).unwrap(),
+                database::WaitTimeout::new(std::time::Duration::from_secs(10)).unwrap(),
+            ),
+            clock,
+            database::Budgeting::Required,
+        );
+        let pool = database.pool();
+        let mint_keys =
+            std::sync::Arc::new(features::keysets::MintKeys::new(cashu::testing::seed()).unwrap());
+        let melts = seed_pending_melts(&pool, &mint_keys, &current, START_UNIX, total_melts).await;
+
+        let (panic_tx, panic_rx) = tokio::sync::watch::channel(false);
+        let mut plans = std::collections::HashMap::new();
+        for (index, melt) in melts.iter().enumerate() {
+            if index == 0 {
+                plans.insert(
+                    melt.payment_hash,
+                    TrackPlan::GatedPanic { gate: panic_rx.clone(), message: "tracker exploded" },
+                );
+            } else {
+                plans.insert(melt.payment_hash, TrackPlan::Hang);
+            }
+        }
+        let lightning = std::sync::Arc::new(StubLightning::new(plans));
+        let cloned_lightning = std::sync::Arc::clone(&lightning);
+        let lightning_client: std::sync::Arc<dyn crate::lightning::Lightning> = cloned_lightning;
+        let context = crate::cron::Context {
+            database: database.clone(),
+            lightning: lightning_client,
+            mint_keys: std::sync::Arc::clone(&mint_keys),
+        };
+        let (stop, _guard) = stop::new();
+
+        let task = tokio::spawn(async move {
+            database::within(
+                database::Budget::of(1 + features::melt::PENDING_SETTLE_BATCH_MAX.get()),
+                crate::crons::settle_pending_melts_once(
+                    &context,
+                    &stop,
+                    features::melt::PENDING_SETTLE_AGE,
+                ),
+            )
+            .await
+        });
 
         tokio::time::timeout(
             std::time::Duration::from_secs(2),
-            lightning.wait_cancelled(STALLED_COUNT),
+            lightning.wait_started(concurrency_max),
+        )
+        .await
+        .unwrap();
+
+        panic_tx.send(true).unwrap();
+        let join_error = tokio::time::timeout(std::time::Duration::from_secs(2), task)
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert!(join_error.is_panic());
+        assert_eq!(lightning.started(), concurrency_max);
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            lightning.wait_cancelled(concurrency_max),
         )
         .await
         .unwrap();
