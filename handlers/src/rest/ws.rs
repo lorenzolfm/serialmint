@@ -16,6 +16,14 @@ const PING_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
 
 const MISSED_PONGS_MAX: u8 = 2;
 
+const SUBSCRIPTION_CHURN_BURST_MAX: u32 = 64;
+
+const SUBSCRIPTION_CHURN_REFILL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
+
+const _: () = assert!(features::keysets::ARRAY_LENGTH_MAX_USIZE <= features::watch::READ_KEYS_MAX);
+const _: () = assert!(SUBSCRIPTION_CHURN_BURST_MAX > 0);
+const _: () = assert!(SUBSCRIPTION_CHURN_REFILL_INTERVAL.as_millis() > 0);
+
 const JSONRPC_PARSE_ERROR: i32 = -32700;
 const JSONRPC_INVALID_REQUEST: i32 = -32600;
 const JSONRPC_METHOD_NOT_FOUND: i32 = -32601;
@@ -139,6 +147,22 @@ struct ProofStatePayload {
     hashed_secret: String,
     state: &'static str,
     witness: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RequestMethod {
+    Subscribe,
+    Unsubscribe,
+}
+
+impl RequestMethod {
+    fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "subscribe" => Some(Self::Subscribe),
+            "unsubscribe" => Some(Self::Unsubscribe),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -289,6 +313,55 @@ impl ActiveSubscriptions {
     }
 }
 
+enum SubscriptionThrottle {
+    Full,
+    Draining { tokens: u32, last_refill: tokio::time::Instant },
+}
+
+impl SubscriptionThrottle {
+    const fn new() -> Self {
+        Self::Full
+    }
+
+    fn try_take(&mut self, now: tokio::time::Instant) -> bool {
+        match *self {
+            Self::Full => {
+                *self =
+                    Self::Draining { tokens: SUBSCRIPTION_CHURN_BURST_MAX - 1, last_refill: now };
+                true
+            },
+            Self::Draining { mut tokens, mut last_refill } => {
+                assert!(tokens < SUBSCRIPTION_CHURN_BURST_MAX);
+                let elapsed = now.saturating_duration_since(last_refill);
+                let refill_millis = SUBSCRIPTION_CHURN_REFILL_INTERVAL.as_millis();
+                let gained = elapsed.as_millis() / refill_millis;
+                let missing = u128::from(SUBSCRIPTION_CHURN_BURST_MAX - tokens);
+                if gained >= missing {
+                    *self = Self::Draining {
+                        tokens: SUBSCRIPTION_CHURN_BURST_MAX - 1,
+                        last_refill: now,
+                    };
+                    return true;
+                }
+                let gained_u32 = u32::try_from(gained)
+                    .unwrap_or_else(|_| unreachable!("gained < BURST_MAX fits in u32"));
+                let consumed = SUBSCRIPTION_CHURN_REFILL_INTERVAL
+                    .checked_mul(gained_u32)
+                    .unwrap_or_else(|| unreachable!("gained < BURST_MAX fits in Duration"));
+                assert!(consumed <= elapsed);
+                tokens += gained_u32;
+                last_refill += consumed;
+                assert!(tokens < SUBSCRIPTION_CHURN_BURST_MAX);
+                if tokens == 0 {
+                    return false;
+                }
+                *self = Self::Draining { tokens: tokens - 1, last_refill };
+                true
+            },
+        }
+    }
+}
+
 fn serialize_ok(id: RequestId, subscription_id: String) -> String {
     serde_json::to_string(&WsOkResponse {
         jsonrpc: "2.0",
@@ -369,6 +442,7 @@ async fn serve_socket(
     ping_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let first_tick = ping_interval.tick().await;
     let mut idle_deadline = first_tick + features::watch::IDLE_MAX;
+    let mut throttle = SubscriptionThrottle::new();
     let mut missed_pongs: u8 = 0;
 
     loop {
@@ -426,11 +500,14 @@ async fn serve_socket(
                 };
                 match message {
                     axum::extract::ws::Message::Text(text) => {
-                        idle_deadline = tokio::time::Instant::now() + features::watch::IDLE_MAX;
+                        let now = tokio::time::Instant::now();
+                        idle_deadline = now + features::watch::IDLE_MAX;
                         let replies = handle_text_message(
                             text.as_str(),
+                            now,
                             &state,
                             &mut subscriptions,
+                            &mut throttle,
                             &notify_sender,
                         )
                         .await;
@@ -467,8 +544,10 @@ async fn serve_socket(
 
 async fn handle_text_message(
     raw: &str,
+    now: tokio::time::Instant,
     state: &crate::state::AppState,
     subscriptions: &mut ActiveSubscriptions,
+    throttle: &mut SubscriptionThrottle,
     notify_sender: &tokio::sync::mpsc::Sender<WatcherEvent>,
 ) -> Vec<String> {
     let Ok(value) = serde_json::from_str::<serde_json::Value>(raw) else {
@@ -492,21 +571,33 @@ async fn handle_text_message(
             "jsonrpc must be 2.0",
         )];
     }
-    let Some(method) = object.get("method").and_then(serde_json::Value::as_str).map(str::to_owned)
-    else {
+    let Some(raw_method) = object.get("method").and_then(serde_json::Value::as_str) else {
         return vec![serialize_error(
             Some(request_id),
             JSONRPC_INVALID_REQUEST,
             "method must be a string",
         )];
     };
+    let Some(method) = RequestMethod::parse(raw_method) else {
+        return vec![serialize_error(
+            Some(request_id),
+            JSONRPC_METHOD_NOT_FOUND,
+            "method not found",
+        )];
+    };
+    if !throttle.try_take(now) {
+        return vec![serialize_error(
+            Some(request_id),
+            JSONRPC_INTERNAL_ERROR,
+            "rate limit exceeded",
+        )];
+    }
     let params = object.remove("params").unwrap_or(serde_json::Value::Null);
-    match method.as_str() {
-        "subscribe" => {
+    match method {
+        RequestMethod::Subscribe => {
             handle_subscribe(request_id, params, state, subscriptions, notify_sender).await
         },
-        "unsubscribe" => handle_unsubscribe(request_id, params, subscriptions),
-        _ => vec![serialize_error(Some(request_id), JSONRPC_METHOD_NOT_FOUND, "method not found")],
+        RequestMethod::Unsubscribe => handle_unsubscribe(request_id, params, subscriptions),
     }
 }
 
@@ -617,6 +708,8 @@ enum NotFoundPolicy {
     Impossible,
 }
 
+type OpenedManyResult<W> = Result<features::watch::OpenedMany<W>, database::Error>;
+
 trait Subscription {
     type Watch: features::watch::Watch;
     type Filter: Copy + Send + 'static;
@@ -629,10 +722,10 @@ trait Subscription {
 
     fn watch_key(filter: Self::Filter) -> <Self::Watch as features::watch::Watch>::Key;
 
-    fn open(
+    fn open_many(
         state: &crate::state::AppState,
-        key: <Self::Watch as features::watch::Watch>::Key,
-    ) -> impl Future<Output = Result<features::watch::Opened<Self::Watch>, database::Error>> + Send;
+        keys: features::watch::KeyBatch<<Self::Watch as features::watch::Watch>::Key>,
+    ) -> impl Future<Output = OpenedManyResult<Self::Watch>> + Send;
 
     fn format_payload(
         filter: Self::Filter,
@@ -658,11 +751,11 @@ impl Subscription for MintQuoteSubscription {
         filter.digest()
     }
 
-    async fn open(
+    async fn open_many(
         state: &crate::state::AppState,
-        key: <Self::Watch as features::watch::Watch>::Key,
-    ) -> Result<features::watch::Opened<Self::Watch>, database::Error> {
-        features::mint::watch(&state.database, &state.mint_quote_watch, key).await
+        keys: features::watch::KeyBatch<<Self::Watch as features::watch::Watch>::Key>,
+    ) -> Result<features::watch::OpenedMany<Self::Watch>, database::Error> {
+        features::mint::watch_many(&state.database, &state.mint_quote_watch, keys).await
     }
 
     fn format_payload(
@@ -694,11 +787,11 @@ impl Subscription for MeltQuoteSubscription {
         filter.digest()
     }
 
-    async fn open(
+    async fn open_many(
         state: &crate::state::AppState,
-        key: <Self::Watch as features::watch::Watch>::Key,
-    ) -> Result<features::watch::Opened<Self::Watch>, database::Error> {
-        features::melt::watch(&state.database, &state.melt_quote_watch, key).await
+        keys: features::watch::KeyBatch<<Self::Watch as features::watch::Watch>::Key>,
+    ) -> Result<features::watch::OpenedMany<Self::Watch>, database::Error> {
+        features::melt::watch_many(&state.database, &state.melt_quote_watch, keys).await
     }
 
     fn format_payload(
@@ -732,11 +825,11 @@ impl Subscription for ProofStateSubscription {
         filter
     }
 
-    async fn open(
+    async fn open_many(
         state: &crate::state::AppState,
-        key: <Self::Watch as features::watch::Watch>::Key,
-    ) -> Result<features::watch::Opened<Self::Watch>, database::Error> {
-        features::swap::watch_proof_state(&state.database, &state.proof_state_watch, key).await
+        keys: features::watch::KeyBatch<<Self::Watch as features::watch::Watch>::Key>,
+    ) -> Result<features::watch::OpenedMany<Self::Watch>, database::Error> {
+        features::swap::watch_proof_states(&state.database, &state.proof_state_watch, keys).await
     }
 
     fn format_payload(
@@ -786,35 +879,41 @@ async fn subscribe<S: Subscription>(
         )];
     }
 
-    let parsed_count = parsed.len();
-    let mut opened_watchers = Vec::with_capacity(parsed_count);
-    for (filter, key) in parsed {
-        let opened = database::within(database::Budget::of(1), S::open(state, key)).await;
-        match opened {
-            Ok(features::watch::Opened::Watching { first, watcher }) => {
-                opened_watchers.push((filter, first, watcher));
+    let (parsed_filters, keys): (Vec<_>, Vec<_>) = parsed.into_iter().unzip();
+    let parsed_count = parsed_filters.len();
+    let keys = features::watch::KeyBatch::try_from_vec(keys).unwrap_or_else(|_| {
+        unreachable!("parsed keys are non-empty, unique, and within READ_KEYS_MAX")
+    });
+    let opened = database::within(database::Budget::of(1), S::open_many(state, keys)).await;
+    let opened_watchers = match opened {
+        Ok(features::watch::OpenedMany::Watching(watchers)) => {
+            assert_eq!(watchers.len(), parsed_count);
+            parsed_filters
+                .into_iter()
+                .zip(watchers)
+                .map(|(filter, (first, watcher))| (filter, first, watcher))
+                .collect::<Vec<_>>()
+        },
+        Ok(features::watch::OpenedMany::NotFound) => match S::NOT_FOUND {
+            NotFoundPolicy::InvalidParams(message) => {
+                return vec![serialize_error(Some(id), JSONRPC_INVALID_PARAMS, message)];
             },
-            Ok(features::watch::Opened::NotFound) => match S::NOT_FOUND {
-                NotFoundPolicy::InvalidParams(message) => {
-                    return vec![serialize_error(Some(id), JSONRPC_INVALID_PARAMS, message)];
-                },
-                NotFoundPolicy::Impossible => {
-                    unreachable!("subscription watch without NotFound returned Opened::NotFound")
-                },
+            NotFoundPolicy::Impossible => {
+                unreachable!("subscription watch without NotFound returned OpenedMany::NotFound")
             },
-            Ok(features::watch::Opened::Refused(_)) => {
-                return vec![serialize_error(
-                    Some(id),
-                    JSONRPC_INTERNAL_ERROR,
-                    "watch capacity unavailable",
-                )];
-            },
-            Err(error) => {
-                tracing::warn!(%error, "{}", S::SUBSCRIBE_FAILED_LOG);
-                return vec![serialize_error(Some(id), JSONRPC_INTERNAL_ERROR, "internal error")];
-            },
-        }
-    }
+        },
+        Ok(features::watch::OpenedMany::Refused(_)) => {
+            return vec![serialize_error(
+                Some(id),
+                JSONRPC_INTERNAL_ERROR,
+                "watch capacity unavailable",
+            )];
+        },
+        Err(error) => {
+            tracing::warn!(%error, "{}", S::SUBSCRIBE_FAILED_LOG);
+            return vec![serialize_error(Some(id), JSONRPC_INTERNAL_ERROR, "internal error")];
+        },
+    };
     assert_eq!(opened_watchers.len(), parsed_count);
 
     let generation = subscriptions.allocate_generation();
@@ -1141,16 +1240,41 @@ mod tests {
     async fn handle_text_message_validates_jsonrpc_subscribe_and_unsubscribe() {
         let state = test_app_state();
         let mut subscriptions = super::ActiveSubscriptions::new();
+        let mut throttle = super::SubscriptionThrottle::new();
+        let now = tokio::time::Instant::now();
         let (sender, _receiver) = tokio::sync::mpsc::channel(8);
 
-        let reply =
-            super::handle_text_message("{not-json", &state, &mut subscriptions, &sender).await;
+        let reply = super::handle_text_message(
+            "{not-json",
+            now,
+            &state,
+            &mut subscriptions,
+            &mut throttle,
+            &sender,
+        )
+        .await;
         assert_eq!(parse_reply(&reply[0])["error"]["code"], super::JSONRPC_PARSE_ERROR);
 
-        let reply = super::handle_text_message("[]", &state, &mut subscriptions, &sender).await;
+        let reply = super::handle_text_message(
+            "[]",
+            now,
+            &state,
+            &mut subscriptions,
+            &mut throttle,
+            &sender,
+        )
+        .await;
         assert_eq!(parse_reply(&reply[0])["error"]["code"], super::JSONRPC_INVALID_REQUEST);
 
-        let reply = super::handle_text_message("{}", &state, &mut subscriptions, &sender).await;
+        let reply = super::handle_text_message(
+            "{}",
+            now,
+            &state,
+            &mut subscriptions,
+            &mut throttle,
+            &sender,
+        )
+        .await;
         assert_eq!(parse_reply(&reply[0])["error"]["code"], super::JSONRPC_INVALID_REQUEST);
         assert!(parse_reply(&reply[0])["id"].is_null());
 
@@ -1166,8 +1290,10 @@ mod tests {
             let reply = super::handle_text_message(
                 &serde_json::json!({ "jsonrpc": "2.0", "method": "ping", "id": bad_id })
                     .to_string(),
+                now,
                 &state,
                 &mut subscriptions,
+                &mut throttle,
                 &sender,
             )
             .await;
@@ -1180,8 +1306,10 @@ mod tests {
         let reply = super::handle_text_message(
             &serde_json::json!({ "jsonrpc": "2.0", "method": "ping", "id": max_len_id })
                 .to_string(),
+            now,
             &state,
             &mut subscriptions,
+            &mut throttle,
             &sender,
         )
         .await;
@@ -1191,8 +1319,10 @@ mod tests {
 
         let reply = super::handle_text_message(
             &serde_json::json!({ "jsonrpc": "1.0", "method": "subscribe", "id": 1 }).to_string(),
+            now,
             &state,
             &mut subscriptions,
+            &mut throttle,
             &sender,
         )
         .await;
@@ -1201,8 +1331,10 @@ mod tests {
 
         let reply = super::handle_text_message(
             &serde_json::json!({ "jsonrpc": "2.0", "method": "ping", "id": 2 }).to_string(),
+            now,
             &state,
             &mut subscriptions,
+            &mut throttle,
             &sender,
         )
         .await;
@@ -1216,8 +1348,10 @@ mod tests {
                 "id": 3,
             })
             .to_string(),
+            now,
             &state,
             &mut subscriptions,
+            &mut throttle,
             &sender,
         )
         .await;
@@ -1231,8 +1365,10 @@ mod tests {
                 "id": 4,
             })
             .to_string(),
+            now,
             &state,
             &mut subscriptions,
+            &mut throttle,
             &sender,
         )
         .await;
@@ -1252,8 +1388,10 @@ mod tests {
                 "id": 5,
             })
             .to_string(),
+            now,
             &state,
             &mut subscriptions,
+            &mut throttle,
             &sender,
         )
         .await;
@@ -1268,8 +1406,10 @@ mod tests {
                 "id": 6,
             })
             .to_string(),
+            now,
             &state,
             &mut subscriptions,
+            &mut throttle,
             &sender,
         )
         .await;
@@ -1283,8 +1423,10 @@ mod tests {
                 "id": 7,
             })
             .to_string(),
+            now,
             &state,
             &mut subscriptions,
+            &mut throttle,
             &sender,
         )
         .await;
@@ -1299,8 +1441,10 @@ mod tests {
                 "id": 8,
             })
             .to_string(),
+            now,
             &state,
             &mut subscriptions,
+            &mut throttle,
             &sender,
         )
         .await;
@@ -1318,8 +1462,10 @@ mod tests {
                 "id": 9,
             })
             .to_string(),
+            now,
             &state,
             &mut subscriptions,
+            &mut throttle,
             &sender,
         )
         .await;
@@ -1339,8 +1485,10 @@ mod tests {
                 "id": 10,
             })
             .to_string(),
+            now,
             &state,
             &mut subscriptions,
+            &mut throttle,
             &sender,
         )
         .await;
@@ -1358,8 +1506,10 @@ mod tests {
                 "id": 11,
             })
             .to_string(),
+            now,
             &state,
             &mut subscriptions,
+            &mut throttle,
             &sender,
         )
         .await;
@@ -1377,8 +1527,10 @@ mod tests {
                 "id": 12,
             })
             .to_string(),
+            now,
             &state,
             &mut subscriptions,
+            &mut throttle,
             &sender,
         )
         .await;
@@ -1396,8 +1548,10 @@ mod tests {
                 "id": 13,
             })
             .to_string(),
+            now,
             &state,
             &mut subscriptions,
+            &mut throttle,
             &sender,
         )
         .await;
@@ -1419,8 +1573,10 @@ mod tests {
                     "id": 14,
                 })
                 .to_string(),
+                now,
                 &state,
                 &mut subscriptions,
+                &mut throttle,
                 &sender,
             )
             .await;
@@ -1444,8 +1600,10 @@ mod tests {
                     "id": 15,
                 })
                 .to_string(),
+                now,
                 &state,
                 &mut subscriptions,
+                &mut throttle,
                 &sender,
             )
             .await;
@@ -1473,8 +1631,10 @@ mod tests {
                 "id": 16,
             })
             .to_string(),
+            now,
             &state,
             &mut subscriptions,
+            &mut throttle,
             &sender,
         )
         .await;
@@ -1485,10 +1645,155 @@ mod tests {
         );
     }
 
+    #[test]
+    fn subscription_throttle_bounds_burst_and_refills_over_time() {
+        let start = tokio::time::Instant::now();
+        let half = super::SUBSCRIPTION_CHURN_REFILL_INTERVAL / 2;
+        let mut throttle = super::SubscriptionThrottle::new();
+
+        let initial_burst_at = start + half;
+        for _ in 0..super::SUBSCRIPTION_CHURN_BURST_MAX {
+            assert!(throttle.try_take(initial_burst_at));
+        }
+        assert!(!throttle.try_take(initial_burst_at));
+        assert!(!throttle.try_take(initial_burst_at + half));
+
+        let one_step = initial_burst_at + super::SUBSCRIPTION_CHURN_REFILL_INTERVAL;
+        assert!(throttle.try_take(one_step));
+        assert!(!throttle.try_take(one_step));
+
+        let one_and_half = one_step + super::SUBSCRIPTION_CHURN_REFILL_INTERVAL + half;
+        assert!(throttle.try_take(one_and_half));
+        assert!(!throttle.try_take(one_and_half));
+
+        let two_steps = one_step + super::SUBSCRIPTION_CHURN_REFILL_INTERVAL * 2;
+        assert!(throttle.try_take(two_steps));
+        assert!(!throttle.try_take(two_steps));
+
+        let exact_full = two_steps
+            + super::SUBSCRIPTION_CHURN_REFILL_INTERVAL * super::SUBSCRIPTION_CHURN_BURST_MAX
+            + half;
+        for _ in 0..super::SUBSCRIPTION_CHURN_BURST_MAX {
+            assert!(throttle.try_take(exact_full));
+        }
+        assert!(!throttle.try_take(exact_full));
+        assert!(!throttle.try_take(exact_full + half));
+
+        let long_after = exact_full
+            + super::SUBSCRIPTION_CHURN_REFILL_INTERVAL * (super::SUBSCRIPTION_CHURN_BURST_MAX + 5)
+            + half;
+        for _ in 0..super::SUBSCRIPTION_CHURN_BURST_MAX {
+            assert!(throttle.try_take(long_after));
+        }
+        assert!(!throttle.try_take(long_after));
+        assert!(!throttle.try_take(long_after + half));
+
+        let mut partial_to_full = super::SubscriptionThrottle::new();
+        assert!(partial_to_full.try_take(start));
+        let refilled_from_partial = start + super::SUBSCRIPTION_CHURN_REFILL_INTERVAL + half;
+        for _ in 0..super::SUBSCRIPTION_CHURN_BURST_MAX {
+            assert!(partial_to_full.try_take(refilled_from_partial));
+        }
+        assert!(!partial_to_full.try_take(refilled_from_partial));
+        assert!(!partial_to_full.try_take(refilled_from_partial + half));
+    }
+
+    #[tokio::test]
+    async fn handle_text_message_rejects_excessive_subscribe_and_unsubscribe_churn() {
+        let state = test_app_state();
+        let mut subscriptions = super::ActiveSubscriptions::new();
+        let mut throttle = super::SubscriptionThrottle::new();
+        let now = tokio::time::Instant::now();
+        let (sender, _receiver) = tokio::sync::mpsc::channel(8);
+
+        for index in 0..super::SUBSCRIPTION_CHURN_BURST_MAX {
+            let reply = super::handle_text_message(
+                &serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "method": "subscribe",
+                    "params": {
+                        "kind": "unknown",
+                        "subId": format!("churn-{index}"),
+                        "filters": ["x"],
+                    },
+                    "id": i64::from(index),
+                })
+                .to_string(),
+                now,
+                &state,
+                &mut subscriptions,
+                &mut throttle,
+                &sender,
+            )
+            .await;
+            assert_eq!(parse_reply(&reply[0])["error"]["message"], "unsupported subscription kind");
+        }
+
+        let throttled_sub = super::handle_text_message(
+            &serde_json::json!({
+                "jsonrpc": "2.0",
+                "method": "subscribe",
+                "params": { "kind": "unknown", "subId": "churn-over", "filters": ["x"] },
+                "id": 100,
+            })
+            .to_string(),
+            now,
+            &state,
+            &mut subscriptions,
+            &mut throttle,
+            &sender,
+        )
+        .await;
+        assert_eq!(parse_reply(&throttled_sub[0])["error"]["code"], super::JSONRPC_INTERNAL_ERROR);
+        assert_eq!(parse_reply(&throttled_sub[0])["error"]["message"], "rate limit exceeded");
+
+        let throttled_unsub = super::handle_text_message(
+            &serde_json::json!({
+                "jsonrpc": "2.0",
+                "method": "unsubscribe",
+                "params": { "subId": "missing" },
+                "id": 101,
+            })
+            .to_string(),
+            now,
+            &state,
+            &mut subscriptions,
+            &mut throttle,
+            &sender,
+        )
+        .await;
+        assert_eq!(
+            parse_reply(&throttled_unsub[0])["error"]["code"],
+            super::JSONRPC_INTERNAL_ERROR
+        );
+        assert_eq!(parse_reply(&throttled_unsub[0])["error"]["message"], "rate limit exceeded");
+
+        let unknown_while_throttled = super::handle_text_message(
+            &serde_json::json!({
+                "jsonrpc": "2.0",
+                "method": "ping",
+                "id": 102,
+            })
+            .to_string(),
+            now,
+            &state,
+            &mut subscriptions,
+            &mut throttle,
+            &sender,
+        )
+        .await;
+        assert_eq!(
+            parse_reply(&unknown_while_throttled[0])["error"]["code"],
+            super::JSONRPC_METHOD_NOT_FOUND
+        );
+    }
+
     #[tokio::test]
     async fn subscribe_deduplicates_before_watcher_limit_and_reports_refused_watch() {
         let state = test_app_state();
         let mut subscriptions = super::ActiveSubscriptions::new();
+        let mut throttle = super::SubscriptionThrottle::new();
+        let now = tokio::time::Instant::now();
         let (sender, _receiver) = tokio::sync::mpsc::channel(8);
 
         let uuid_a = "019e6d5a-2347-7000-8afa-051ae571f334";
@@ -1514,8 +1819,10 @@ mod tests {
                     "id": 1,
                 })
                 .to_string(),
+                now,
                 &state,
                 &mut subscriptions,
+                &mut throttle,
                 &sender,
             )
             .await;
@@ -1540,8 +1847,10 @@ mod tests {
                     "id": 2,
                 })
                 .to_string(),
+                now,
                 &state,
                 &mut subscriptions,
+                &mut throttle,
                 &sender,
             )
             .await;
@@ -1555,6 +1864,116 @@ mod tests {
             );
         }
         assert!(subscriptions.entries.is_empty());
+    }
+
+    #[tokio::test]
+    async fn subscribe_proof_states_batches_hundred_filters_and_missing_quote_releases_permits() {
+        let test_database = database::testing::test_database().await;
+        let wait = database::WaitTimeout::new(std::time::Duration::from_secs(10)).unwrap();
+        let pool = database::testing::pool(
+            test_database.url(),
+            std::num::NonZeroU16::new(4).unwrap(),
+            wait,
+        )
+        .unwrap();
+        let capacity = std::num::NonZeroUsize::new(100).unwrap();
+        let mut builder = features::watch::Builder::bounded(capacity, features::watch::IDLE_MAX);
+        let mint_quote_watch = builder.hub::<features::mint::MintQuoteWatch>();
+        let melt_quote_watch = builder.hub::<features::melt::MeltQuoteWatch>();
+        let proof_state_watch = builder.hub::<features::swap::ProofStateWatch>();
+        let watches = builder.build();
+
+        let state = crate::state::AppState {
+            database: pool,
+            cipher: std::sync::Arc::new(seal::testing::cipher()),
+            indexes: std::sync::Arc::new(blind_index::testing::indexes()),
+            mint_keys: std::sync::Arc::new(
+                features::keysets::MintKeys::new(cashu::testing::seed()).unwrap(),
+            ),
+            mint_version: env!("CARGO_PKG_VERSION"),
+            operator_info: std::sync::Arc::default(),
+            unix_seconds_now: || 0,
+            mint_quote_watch: mint_quote_watch.clone(),
+            melt_quote_watch,
+            proof_state_watch: proof_state_watch.clone(),
+            lightning_node_info: crate::state::test_node_info(),
+        };
+
+        let mut subscriptions = super::ActiveSubscriptions::new();
+        let mut throttle = super::SubscriptionThrottle::new();
+        let now = tokio::time::Instant::now();
+        let (sender, _receiver) = tokio::sync::mpsc::channel(8);
+
+        let filters: Vec<String> = (0_u32..100)
+            .map(|index| {
+                let secret = format!("ws-batch-proof-{index}");
+                cashu::hash_to_curve(secret.as_bytes()).unwrap().to_hex()
+            })
+            .collect();
+        let replies = super::handle_text_message(
+            &serde_json::json!({
+                "jsonrpc": "2.0",
+                "method": "subscribe",
+                "params": {
+                    "kind": "proof_state",
+                    "subId": "batch-100",
+                    "filters": filters,
+                },
+                "id": 1,
+            })
+            .to_string(),
+            now,
+            &state,
+            &mut subscriptions,
+            &mut throttle,
+            &sender,
+        )
+        .await;
+        assert_eq!(replies.len(), 101);
+        assert_eq!(parse_reply(&replies[0])["result"]["status"], "OK");
+        assert_eq!(parse_reply(&replies[0])["result"]["subId"], "batch-100");
+        for reply in &replies[1..] {
+            let parsed = parse_reply(reply);
+            assert_eq!(parsed["params"]["subId"], "batch-100");
+            assert_eq!(parsed["params"]["payload"]["state"], "UNSPENT");
+        }
+        let one = std::num::NonZeroUsize::new(1).unwrap();
+        assert!(matches!(proof_state_watch.reserve_many(one), Err(features::watch::Refused::Full)));
+
+        assert!(subscriptions.remove("batch-100"));
+
+        let missing_quote_reply = super::handle_text_message(
+            &serde_json::json!({
+                "jsonrpc": "2.0",
+                "method": "subscribe",
+                "params": {
+                    "kind": "bolt11_mint_quote",
+                    "subId": "missing-mint",
+                    "filters": [
+                        "019e6d5a-2347-7000-8afa-051ae571f334",
+                        "019e6d5a-2347-7000-8afa-051ae571f335",
+                    ],
+                },
+                "id": 2,
+            })
+            .to_string(),
+            now,
+            &state,
+            &mut subscriptions,
+            &mut throttle,
+            &sender,
+        )
+        .await;
+        assert_eq!(
+            parse_reply(&missing_quote_reply[0])["error"]["code"],
+            super::JSONRPC_INVALID_PARAMS
+        );
+        assert_eq!(
+            parse_reply(&missing_quote_reply[0])["error"]["message"],
+            "mint quote not found"
+        );
+        drop(mint_quote_watch.reserve_many(capacity).unwrap());
+        drop(watches);
     }
 
     #[tokio::test]

@@ -501,6 +501,53 @@ impl MintKeys {
         (found, missing)
     }
 
+    pub(crate) fn cached_metadata_by_row_ids(
+        &self,
+        row_ids: &[database::types::KeysetRowId],
+    ) -> (
+        std::collections::HashMap<database::types::KeysetRowId, CachedKeyset>,
+        Vec<database::types::KeysetRowId>,
+    ) {
+        assert!(
+            row_ids.len() <= database::queries::keysets::KEYSET_COUNT_MAX_USIZE,
+            "keyset row lookup count {} exceeds KEYSET_COUNT_MAX",
+            row_ids.len()
+        );
+        let mut seen = std::collections::HashSet::with_capacity(row_ids.len());
+        for &row_id in row_ids {
+            assert!(*row_id > 0, "keysets.id is GENERATED ALWAYS AS IDENTITY starting at 1");
+            assert!(seen.insert(row_id), "duplicate row_id in cached_metadata_by_row_ids lookup");
+        }
+        if row_ids.is_empty() {
+            return (std::collections::HashMap::new(), Vec::new());
+        }
+        let mut found = std::collections::HashMap::with_capacity(row_ids.len());
+        {
+            let metadata = self.metadata.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+            assert!(
+                metadata.entries.len() <= database::queries::keysets::KEYSET_COUNT_MAX_USIZE,
+                "keyset metadata cache count {} exceeds KEYSET_COUNT_MAX",
+                metadata.entries.len()
+            );
+            for &entry in metadata.entries.values() {
+                if seen.contains(&entry.id()) {
+                    assert!(
+                        found.insert(entry.id(), entry).is_none(),
+                        "distinct keyset_ids share primary key id"
+                    );
+                }
+            }
+        }
+        let mut missing = Vec::new();
+        for &row_id in row_ids {
+            if !found.contains_key(&row_id) {
+                missing.push(row_id);
+            }
+        }
+        assert_eq!(found.len() + missing.len(), row_ids.len());
+        (found, missing)
+    }
+
     fn begin_active_read(&self) -> ActiveMetadataRead {
         let metadata = self.metadata.read().unwrap_or_else(std::sync::PoisonError::into_inner);
         ActiveMetadataRead {
@@ -772,6 +819,42 @@ impl std::fmt::Display for BootError {
 }
 
 impl std::error::Error for BootError {}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[must_use]
+pub enum AdminListOutcome {
+    Listed(Vec<database::queries::keysets::Keyset>),
+    NoSession,
+    MustChangePassword,
+    Forbidden,
+}
+
+pub async fn list_for_admin(
+    database: &database::Pool,
+    token: &crate::admin_sessions::Token,
+) -> Result<AdminListOutcome, database::Error> {
+    let digest = token.digest();
+    database
+        .write(async move |connection| {
+            let Some(admin) = crate::admin_sessions::authenticated(connection, &digest).await?
+            else {
+                return Ok(AdminListOutcome::NoSession);
+            };
+            let permission = crate::admin_permissions::Permission::LIST_KEYSETS;
+            match crate::admin_permissions::checked(connection, &admin, permission).await? {
+                crate::admin_permissions::Checked::Permitted => {},
+                crate::admin_permissions::Checked::Forbidden => {
+                    return Ok(AdminListOutcome::Forbidden);
+                },
+                crate::admin_permissions::Checked::MustChangePassword => {
+                    return Ok(AdminListOutcome::MustChangePassword);
+                },
+            }
+            let keysets = database::queries::keysets::list(connection).await?;
+            Ok(AdminListOutcome::Listed(keysets))
+        })
+        .await
+}
 
 enum BootWrite {
     Created(database::queries::keysets::ActiveKeyset),
@@ -1926,6 +2009,23 @@ mod tests {
         );
         assert_eq!(missing, Vec::new());
 
+        let (empty_rows, empty_missing_rows) = keys.cached_metadata_by_row_ids(&[]);
+        assert!(empty_rows.is_empty());
+        assert_eq!(empty_missing_rows, Vec::new());
+
+        let (found_rows, missing_rows) = keys.cached_metadata_by_row_ids(&[initial.id()]);
+        assert_eq!(
+            found_rows.get(&initial.id()),
+            Some(&crate::keysets::CachedKeyset::Active(initial))
+        );
+        assert_eq!(missing_rows, Vec::new());
+
+        let cold_rows = mint_keys();
+        let (cold_found_rows, cold_missing_rows) =
+            cold_rows.cached_metadata_by_row_ids(&[initial.id()]);
+        assert!(cold_found_rows.is_empty());
+        assert_eq!(cold_missing_rows, vec![initial.id()]);
+
         let cold_active = mint_keys();
         let crate::keysets::ActiveKeysOutcome::Found(active) =
             crate::keysets::active_keys(&setup.database, &cold_active).await.unwrap();
@@ -2041,6 +2141,62 @@ mod tests {
             reconciled.get(&second.keyset_id()),
             Some(&crate::keysets::CachedKeyset::Active(second))
         );
+    }
+
+    #[tokio::test]
+    async fn list_for_admin_enforces_session_and_permission() {
+        let setup = crate::admin_sessions::tests::setup().await;
+        let keys = mint_keys();
+        let boot = crate::keysets::boot(&setup.database, &keys).await.unwrap();
+        assert!(matches!(boot, crate::keysets::BootOutcome::CreatedInitial(_)));
+
+        let unauthed = crate::admin_sessions::Token::generate().unwrap();
+        assert_eq!(
+            crate::keysets::list_for_admin(&setup.database, &unauthed).await.unwrap(),
+            crate::keysets::AdminListOutcome::NoSession,
+        );
+
+        let token = setup.signed_in(setup.password.expose()).await.token;
+        assert_eq!(
+            crate::keysets::list_for_admin(&setup.database, &token).await.unwrap(),
+            crate::keysets::AdminListOutcome::MustChangePassword,
+        );
+
+        *setup.clock.lock().unwrap() += time::Duration::seconds(1);
+        let changed = setup
+            .change_with(
+                &token,
+                setup.password.expose(),
+                crate::admin_totp::Offered::Nothing,
+                crate::admin_sessions::tests::NEW,
+            )
+            .await;
+        assert!(matches!(changed, crate::admin_sessions::ChangePasswordOutcome::Changed));
+
+        assert_eq!(
+            crate::keysets::list_for_admin(&setup.database, &token).await.unwrap(),
+            crate::keysets::AdminListOutcome::Forbidden,
+        );
+
+        setup
+            .client
+            .execute(
+                "INSERT INTO admin_user_permissions (admin_user_id, method, granted_at) \
+                 SELECT id, '/serialmint.admin.v1.AdminService/ListKeysets', \
+                        '2020-01-01T00:00:00Z'::timestamptz \
+                 FROM admin_users",
+                &[],
+            )
+            .await
+            .unwrap();
+
+        let crate::keysets::AdminListOutcome::Listed(listed) =
+            crate::keysets::list_for_admin(&setup.database, &token).await.unwrap()
+        else {
+            panic!("expected Listed");
+        };
+        assert_eq!(listed.len(), 1);
+        assert!(listed[0].is_active());
     }
 
     #[tokio::test]

@@ -724,6 +724,7 @@ impl ChangeOutputRow {
     }
 }
 
+#[cfg(feature = "testing")]
 pub async fn find_change_outputs_by_blinded_messages(
     connection: &mut crate::ReadConnection<'_>,
     blinded_messages: &[cashu::Point],
