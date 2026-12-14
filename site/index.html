@@ -593,7 +593,7 @@
         <div class="steps-grid">
           <div class="step-card">
             <div class="step-head">
-              <h3>1. Clone &amp; start local Postgres</h3>
+              <h3 id="step-start-title">1. Clone &amp; start local Postgres</h3>
               <button
                 class="copy-btn"
                 type="button"
@@ -602,7 +602,11 @@
                 aria-label="Copy clone and start commands"
               >Copy</button>
             </div>
-            <pre><code id="cmd-start">git clone https://github.com/lorenzolfm/serialmint.git
+            <pre
+              tabindex="0"
+              role="region"
+              aria-labelledby="step-start-title"
+            ><code id="cmd-start">git clone https://github.com/lorenzolfm/serialmint.git
 cd serialmint
 nix run .#dev -- up</code></pre>
             <p class="step-note">
@@ -613,7 +617,7 @@ nix run .#dev -- up</code></pre>
 
           <div class="step-card">
             <div class="step-head">
-              <h3>2. Boot the mint</h3>
+              <h3 id="step-run-title">2. Boot the mint</h3>
               <button
                 class="copy-btn"
                 type="button"
@@ -622,7 +626,11 @@ nix run .#dev -- up</code></pre>
                 aria-label="Copy boot command"
               >Copy</button>
             </div>
-            <pre><code id="cmd-run">DATABASE_URL="$(nix run .#dev -- database-url)" \
+            <pre
+              tabindex="0"
+              role="region"
+              aria-labelledby="step-run-title"
+            ><code id="cmd-run">DATABASE_URL="$(nix run .#dev -- database-url)" \
   nix run .#dev -- run</code></pre>
             <p class="step-note">
               Runs migrations, derives the initial keyset from <code>.env</code>, and binds REST
@@ -633,7 +641,7 @@ nix run .#dev -- up</code></pre>
 
           <div class="step-card">
             <div class="step-head">
-              <h3>3. Query the Cashu API</h3>
+              <h3 id="step-curl-title">3. Query the Cashu API</h3>
               <button
                 class="copy-btn"
                 type="button"
@@ -642,7 +650,11 @@ nix run .#dev -- up</code></pre>
                 aria-label="Copy curl commands"
               >Copy</button>
             </div>
-            <pre><code id="cmd-curl">curl -s http://127.0.0.1:8080/v1/info | jq
+            <pre
+              tabindex="0"
+              role="region"
+              aria-labelledby="step-curl-title"
+            ><code id="cmd-curl">curl -s http://127.0.0.1:8080/v1/info | jq
 curl -s http://127.0.0.1:8080/v1/keys | jq</code></pre>
             <p class="step-note">
               For live Bolt11 minting, override <code>LND_ENDPOINT</code>,
@@ -654,7 +666,7 @@ curl -s http://127.0.0.1:8080/v1/keys | jq</code></pre>
 
           <div class="step-card">
             <div class="step-head">
-              <h3>4. Test &amp; build the container image</h3>
+              <h3 id="step-test-title">4. Test &amp; build the container image</h3>
               <div class="step-actions">
                 <span class="step-badge">Image: Linux only</span>
                 <button
@@ -666,7 +678,11 @@ curl -s http://127.0.0.1:8080/v1/keys | jq</code></pre>
                 >Copy</button>
               </div>
             </div>
-            <pre><code id="cmd-test">nix run .#dev -- test
+            <pre
+              tabindex="0"
+              role="region"
+              aria-labelledby="step-test-title"
+            ><code id="cmd-test">nix run .#dev -- test
 nix build .#image</code></pre>
             <p class="step-note">
               Runs the workspace nextest suite and doctests on an isolated test Postgres, or
