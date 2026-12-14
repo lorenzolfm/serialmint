@@ -35,7 +35,6 @@ proptest = { workspace = true }
 seal = { workspace = true, features = ["testing"] }
 tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
 tokio-postgres = { workspace = true }
-totp = { workspace = true }
 tracing = { workspace = true }
 tracing-opentelemetry = { workspace = true }
 tracing-subscriber = { workspace = true }
