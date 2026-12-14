@@ -222,131 +222,139 @@
         </div>
 
         <div class="table-wrap" role="region" aria-labelledby="endpoints-caption" tabindex="0">
-          <table class="data-table">
+          <table class="data-table" role="table" aria-labelledby="endpoints-caption">
             <caption id="endpoints-caption">Public HTTP endpoints on main</caption>
-            <thead>
-              <tr>
-                <th scope="col">Route</th>
-                <th scope="col">NUT</th>
-                <th scope="col">DB budget</th>
-                <th scope="col">Purpose</th>
+            <thead role="rowgroup">
+              <tr role="row">
+                <th scope="col" role="columnheader">Route</th>
+                <th scope="col" role="columnheader">NUT</th>
+                <th scope="col" role="columnheader">DB budget</th>
+                <th scope="col" role="columnheader">Purpose</th>
               </tr>
             </thead>
-            <tbody>
-              <tr>
-                <td data-label="Route"><code>GET /v1/info</code></td>
-                <td data-label="NUT">NUT-06</td>
-                <td data-label="DB budget">0 tx</td>
-                <td data-label="Purpose">
+            <tbody role="rowgroup">
+              <tr role="row">
+                <td role="cell" data-label="Route"><code>GET /v1/info</code></td>
+                <td role="cell" data-label="NUT">NUT-06</td>
+                <td role="cell" data-label="DB budget">0 tx</td>
+                <td role="cell" data-label="Purpose">
                   Mint identity pubkey, version, server time, array cap (100), supported NUTs,
                   optional operator fields
                 </td>
               </tr>
-              <tr>
-                <td data-label="Route"><code>GET /v1/keys</code>, <code>/v1/keys/{id}</code></td>
-                <td data-label="NUT">NUT-01</td>
-                <td data-label="DB budget">1 tx</td>
-                <td data-label="Purpose">
+              <tr role="row">
+                <td role="cell" data-label="Route">
+                  <code>GET /v1/keys</code>, <code>/v1/keys/{id}</code>
+                </td>
+                <td role="cell" data-label="NUT">NUT-01</td>
+                <td role="cell" data-label="DB budget">1 tx</td>
+                <td role="cell" data-label="Purpose">
                   Active or historical keyset public keys (32 denominations)
                 </td>
               </tr>
-              <tr>
-                <td data-label="Route"><code>GET /v1/keysets</code></td>
-                <td data-label="NUT">NUT-02</td>
-                <td data-label="DB budget">1 tx</td>
-                <td data-label="Purpose">
+              <tr role="row">
+                <td role="cell" data-label="Route"><code>GET /v1/keysets</code></td>
+                <td role="cell" data-label="NUT">NUT-02</td>
+                <td role="cell" data-label="DB budget">1 tx</td>
+                <td role="cell" data-label="Purpose">
                   Keyset metadata, active flag, and <code>input_fee_ppk</code>
                 </td>
               </tr>
-              <tr>
-                <td data-label="Route"><code>POST /v1/mint/quote/bolt11</code></td>
-                <td data-label="NUT">NUT-04 / 23</td>
-                <td data-label="DB budget">2 tx</td>
-                <td data-label="Purpose">
+              <tr role="row">
+                <td role="cell" data-label="Route"><code>POST /v1/mint/quote/bolt11</code></td>
+                <td role="cell" data-label="NUT">NUT-04 / 23</td>
+                <td role="cell" data-label="DB budget">2 tx</td>
+                <td role="cell" data-label="Purpose">
                   Create quote, enqueue LND invoice via outbox, await ready
                 </td>
               </tr>
-              <tr>
-                <td data-label="Route"><code>GET /v1/mint/quote/bolt11/{quote}</code></td>
-                <td data-label="NUT">NUT-04 / 23</td>
-                <td data-label="DB budget">1 tx</td>
-                <td data-label="Purpose">
+              <tr role="row">
+                <td role="cell" data-label="Route">
+                  <code>GET /v1/mint/quote/bolt11/{quote}</code>
+                </td>
+                <td role="cell" data-label="NUT">NUT-04 / 23</td>
+                <td role="cell" data-label="DB budget">1 tx</td>
+                <td role="cell" data-label="Purpose">
                   Check quote state (<code>UNPAID</code>, <code>PAID</code>,
                   <code>ISSUED</code>)
                 </td>
               </tr>
-              <tr>
-                <td data-label="Route"><code>POST /v1/mint/bolt11</code></td>
-                <td data-label="NUT">NUT-04 / 12</td>
-                <td data-label="DB budget">3 tx</td>
-                <td data-label="Purpose">
+              <tr role="row">
+                <td role="cell" data-label="Route"><code>POST /v1/mint/bolt11</code></td>
+                <td role="cell" data-label="NUT">NUT-04 / 12</td>
+                <td role="cell" data-label="DB budget">3 tx</td>
+                <td role="cell" data-label="Purpose">
                   Issue blind signatures with DLEQ proofs for a paid quote
                 </td>
               </tr>
-              <tr>
-                <td data-label="Route"><code>POST /v1/melt/quote/bolt11</code></td>
-                <td data-label="NUT">NUT-05 / 23</td>
-                <td data-label="DB budget">1 tx</td>
-                <td data-label="Purpose">
+              <tr role="row">
+                <td role="cell" data-label="Route"><code>POST /v1/melt/quote/bolt11</code></td>
+                <td role="cell" data-label="NUT">NUT-05 / 23</td>
+                <td role="cell" data-label="DB budget">1 tx</td>
+                <td role="cell" data-label="Purpose">
                   Create melt quote for fixed or amountless Bolt11 invoice with fee reserve
                 </td>
               </tr>
-              <tr>
-                <td data-label="Route"><code>GET /v1/melt/quote/bolt11/{quote}</code></td>
-                <td data-label="NUT">NUT-05 / 23</td>
-                <td data-label="DB budget">1 tx</td>
-                <td data-label="Purpose">
+              <tr role="row">
+                <td role="cell" data-label="Route">
+                  <code>GET /v1/melt/quote/bolt11/{quote}</code>
+                </td>
+                <td role="cell" data-label="NUT">NUT-05 / 23</td>
+                <td role="cell" data-label="DB budget">1 tx</td>
+                <td role="cell" data-label="Purpose">
                   Check melt quote state (<code>UNPAID</code>, <code>PENDING</code>,
                   <code>PAID</code>), preimage, and change
                 </td>
               </tr>
-              <tr>
-                <td data-label="Route"><code>POST /v1/melt/bolt11</code></td>
-                <td data-label="NUT">NUT-05 / 08 / 12</td>
-                <td data-label="DB budget">3 tx</td>
-                <td data-label="Purpose">
+              <tr role="row">
+                <td role="cell" data-label="Route"><code>POST /v1/melt/bolt11</code></td>
+                <td role="cell" data-label="NUT">NUT-05 / 08 / 12</td>
+                <td role="cell" data-label="DB budget">3 tx</td>
+                <td role="cell" data-label="Purpose">
                   Spend proofs to pay Bolt11 invoice and return unused fee reserve change
                 </td>
               </tr>
-              <tr>
-                <td data-label="Route"><code>POST /v1/swap</code></td>
-                <td data-label="NUT">NUT-03 / 12</td>
-                <td data-label="DB budget">3 tx</td>
-                <td data-label="Purpose">
+              <tr role="row">
+                <td role="cell" data-label="Route"><code>POST /v1/swap</code></td>
+                <td role="cell" data-label="NUT">NUT-03 / 12</td>
+                <td role="cell" data-label="DB budget">3 tx</td>
+                <td role="cell" data-label="Purpose">
                   Spend verified proofs and issue fresh blind signatures
                 </td>
               </tr>
-              <tr>
-                <td data-label="Route"><code>POST /v1/checkstate</code></td>
-                <td data-label="NUT">NUT-07</td>
-                <td data-label="DB budget">1 tx</td>
-                <td data-label="Purpose">
+              <tr role="row">
+                <td role="cell" data-label="Route"><code>POST /v1/checkstate</code></td>
+                <td role="cell" data-label="NUT">NUT-07</td>
+                <td role="cell" data-label="DB budget">1 tx</td>
+                <td role="cell" data-label="Purpose">
                   Report <code>UNSPENT</code>, <code>PENDING</code>, or <code>SPENT</code>
                 </td>
               </tr>
-              <tr>
-                <td data-label="Route"><code>POST /v1/restore</code></td>
-                <td data-label="NUT">NUT-09 / 12</td>
-                <td data-label="DB budget">1 tx</td>
-                <td data-label="Purpose">
+              <tr role="row">
+                <td role="cell" data-label="Route"><code>POST /v1/restore</code></td>
+                <td role="cell" data-label="NUT">NUT-09 / 12</td>
+                <td role="cell" data-label="DB budget">1 tx</td>
+                <td role="cell" data-label="Purpose">
                   Return previously signed outputs and their DLEQ proofs
                 </td>
               </tr>
-              <tr>
-                <td data-label="Route"><code>GET /v1/ws</code></td>
-                <td data-label="NUT">NUT-17</td>
-                <td data-label="DB budget">0 tx</td>
-                <td data-label="Purpose">
+              <tr role="row">
+                <td role="cell" data-label="Route"><code>GET /v1/ws</code></td>
+                <td role="cell" data-label="NUT">NUT-17</td>
+                <td role="cell" data-label="DB budget">0 tx</td>
+                <td role="cell" data-label="Purpose">
                   WebSocket upgrade (0 tx); active subscriptions watch
                   <code>bolt11_mint_quote</code>, <code>bolt11_melt_quote</code>, and
                   <code>proof_state</code> updates
                 </td>
               </tr>
-              <tr>
-                <td data-label="Route"><code>GET /healthz</code>, <code>GET /readyz</code></td>
-                <td data-label="NUT">&mdash;</td>
-                <td data-label="DB budget">0 tx</td>
-                <td data-label="Purpose">
+              <tr role="row">
+                <td role="cell" data-label="Route">
+                  <code>GET /healthz</code>, <code>GET /readyz</code>
+                </td>
+                <td role="cell" data-label="NUT">&mdash;</td>
+                <td role="cell" data-label="DB budget">0 tx</td>
+                <td role="cell" data-label="Purpose">
                   Liveness (204) and readiness (200 until shutdown drain, then 503)
                 </td>
               </tr>
@@ -593,7 +601,7 @@
         <div class="steps-grid">
           <div class="step-card">
             <div class="step-head">
-              <h3>1. Clone &amp; start local Postgres</h3>
+              <h3 id="step-start-title">1. Clone &amp; start local Postgres</h3>
               <button
                 class="copy-btn"
                 type="button"
@@ -602,7 +610,11 @@
                 aria-label="Copy clone and start commands"
               >Copy</button>
             </div>
-            <pre><code id="cmd-start">git clone https://github.com/lorenzolfm/serialmint.git
+            <pre
+              tabindex="0"
+              role="region"
+              aria-labelledby="step-start-title"
+            ><code id="cmd-start">git clone https://github.com/lorenzolfm/serialmint.git
 cd serialmint
 nix run .#dev -- up</code></pre>
             <p class="step-note">
@@ -613,7 +625,7 @@ nix run .#dev -- up</code></pre>
 
           <div class="step-card">
             <div class="step-head">
-              <h3>2. Boot the mint</h3>
+              <h3 id="step-run-title">2. Boot the mint</h3>
               <button
                 class="copy-btn"
                 type="button"
@@ -622,7 +634,11 @@ nix run .#dev -- up</code></pre>
                 aria-label="Copy boot command"
               >Copy</button>
             </div>
-            <pre><code id="cmd-run">DATABASE_URL="$(nix run .#dev -- database-url)" \
+            <pre
+              tabindex="0"
+              role="region"
+              aria-labelledby="step-run-title"
+            ><code id="cmd-run">DATABASE_URL="$(nix run .#dev -- database-url)" \
   nix run .#dev -- run</code></pre>
             <p class="step-note">
               Runs migrations, derives the initial keyset from <code>.env</code>, and binds REST
@@ -633,7 +649,7 @@ nix run .#dev -- up</code></pre>
 
           <div class="step-card">
             <div class="step-head">
-              <h3>3. Query the Cashu API</h3>
+              <h3 id="step-curl-title">3. Query the Cashu API</h3>
               <button
                 class="copy-btn"
                 type="button"
@@ -642,7 +658,11 @@ nix run .#dev -- up</code></pre>
                 aria-label="Copy curl commands"
               >Copy</button>
             </div>
-            <pre><code id="cmd-curl">curl -s http://127.0.0.1:8080/v1/info | jq
+            <pre
+              tabindex="0"
+              role="region"
+              aria-labelledby="step-curl-title"
+            ><code id="cmd-curl">curl -s http://127.0.0.1:8080/v1/info | jq
 curl -s http://127.0.0.1:8080/v1/keys | jq</code></pre>
             <p class="step-note">
               For live Bolt11 minting, override <code>LND_ENDPOINT</code>,
@@ -654,7 +674,7 @@ curl -s http://127.0.0.1:8080/v1/keys | jq</code></pre>
 
           <div class="step-card">
             <div class="step-head">
-              <h3>4. Test &amp; build the container image</h3>
+              <h3 id="step-test-title">4. Test &amp; build the container image</h3>
               <div class="step-actions">
                 <span class="step-badge">Image: Linux only</span>
                 <button
@@ -666,7 +686,11 @@ curl -s http://127.0.0.1:8080/v1/keys | jq</code></pre>
                 >Copy</button>
               </div>
             </div>
-            <pre><code id="cmd-test">nix run .#dev -- test
+            <pre
+              tabindex="0"
+              role="region"
+              aria-labelledby="step-test-title"
+            ><code id="cmd-test">nix run .#dev -- test
 nix build .#image</code></pre>
             <p class="step-note">
               Runs the workspace nextest suite and doctests on an isolated test Postgres, or

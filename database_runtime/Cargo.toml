@@ -25,10 +25,7 @@ zeroize = { workspace = true }
 database_runtime = { path = ".", features = ["testing"] }
 deadpool = { workspace = true, features = ["managed"] }
 opentelemetry = { workspace = true, features = ["metrics", "trace"] }
-opentelemetry_sdk = { workspace = true, features = ["testing"] }
 tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
-tracing-opentelemetry = { workspace = true }
-tracing-subscriber = { workspace = true }
 
 [lints]
 workspace = true

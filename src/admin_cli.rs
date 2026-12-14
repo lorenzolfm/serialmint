@@ -1,0 +1,2497 @@
+use std::io::BufRead as _;
+use std::io::IsTerminal as _;
+use std::io::Read as _;
+use std::io::Write as _;
+
+const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+const PROMPT_LINE_BYTES_MAX: usize = 4096;
+
+const SESSION_TOKEN_FILE_BYTES_MAX: usize = 4096;
+
+const NANOS_PER_SECOND: i32 = 1_000_000_000;
+
+const TEMP_FILE_ATTEMPTS_MAX: u32 = 16;
+
+const _: () = assert!(CONNECT_TIMEOUT.as_secs() <= REQUEST_TIMEOUT.as_secs());
+
+static TEMP_FILE_SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[derive(Debug, PartialEq)]
+pub(crate) struct MeltCursor {
+    pub(crate) seconds: i64,
+    pub(crate) nanos: i32,
+    pub(crate) id: i64,
+}
+
+#[derive(Debug, PartialEq)]
+pub(crate) struct Request {
+    pub(crate) endpoint: Option<std::net::SocketAddr>,
+    pub(crate) session_file: Option<std::path::PathBuf>,
+    pub(crate) action: Action,
+}
+
+#[derive(Debug, PartialEq)]
+pub(crate) enum Action {
+    SignIn {
+        email: String,
+    },
+    SignOut,
+    ChangePassword,
+    WhoAmI,
+    TotpEnrol,
+    TotpConfirm,
+    TotpRemove,
+    PermissionsList {
+        public_id: String,
+        after: Option<i64>,
+    },
+    PermissionsGrant {
+        public_id: String,
+        method: String,
+        expires_at: Option<prost_types::Timestamp>,
+    },
+    PermissionsRevoke {
+        public_id: String,
+        method: String,
+    },
+    CronsList,
+    CronsEnable {
+        key: String,
+    },
+    CronsDisable {
+        key: String,
+    },
+    KeysetsList,
+    KeysetsRotate {
+        input_fee_ppk: Option<database::queries::keysets::InputFeePartsPerThousand>,
+    },
+    LogsList {
+        after: Option<database::types::AdminLogId>,
+        page_size: Option<database::queries::admin_logs::PageSize>,
+    },
+    MeltsListPending {
+        after: Option<MeltCursor>,
+    },
+    MessagesListDead {
+        address: Option<String>,
+        after: Option<i64>,
+    },
+    MessagesRevive {
+        id: i64,
+    },
+}
+
+pub(crate) fn parse(words: &[String]) -> Option<Result<Request, String>> {
+    let mut index = 0;
+    let mut endpoint = None;
+    let mut session_file = None;
+    while index < words.len() {
+        match words[index].as_str() {
+            "--endpoint" => {
+                if endpoint.is_some() {
+                    return Some(Err("--endpoint specified more than once".to_owned()));
+                }
+                let Some(value) = words.get(index + 1) else {
+                    return Some(Err("--endpoint requires a socket address".to_owned()));
+                };
+                match value.parse::<std::net::SocketAddr>() {
+                    Ok(address) => endpoint = Some(address),
+                    Err(error) => {
+                        return Some(Err(format!("--endpoint {value}: {error}")));
+                    },
+                }
+                index += 2;
+            },
+            "--session-file" => {
+                if session_file.is_some() {
+                    return Some(Err("--session-file specified more than once".to_owned()));
+                }
+                let Some(value) = words.get(index + 1) else {
+                    return Some(Err("--session-file requires a path".to_owned()));
+                };
+                if value.is_empty() {
+                    return Some(Err("--session-file must not be empty".to_owned()));
+                }
+                session_file = Some(std::path::PathBuf::from(value));
+                index += 2;
+            },
+            _ => break,
+        }
+    }
+    let rest = words.get(index..)?;
+    let action = parse_action(rest)?;
+    Some(action.map(|action| Request { endpoint, session_file, action }))
+}
+
+fn parse_action(words: &[String]) -> Option<Result<Action, String>> {
+    let first = words.first()?.as_str();
+    let tail = words.get(1..).unwrap_or_default();
+    match first {
+        "sign-in" => Some(parse_sign_in(tail)),
+        "sign-out" => Some(expect_empty("sign-out", tail, Action::SignOut)),
+        "change-password" => Some(expect_empty("change-password", tail, Action::ChangePassword)),
+        "whoami" => Some(expect_empty("whoami", tail, Action::WhoAmI)),
+        "totp" => Some(parse_totp(tail)),
+        "permissions" => Some(parse_permissions(tail)),
+        "crons" => Some(parse_crons(tail)),
+        "keysets" => Some(parse_keysets(tail)),
+        "logs" => Some(parse_logs(tail)),
+        "melts" => Some(parse_melts(tail)),
+        "messages" => Some(parse_messages(tail)),
+        _ => None,
+    }
+}
+
+fn expect_empty(name: &str, tail: &[String], action: Action) -> Result<Action, String> {
+    if tail.is_empty() {
+        Ok(action)
+    } else {
+        Err(format!("admin {name}: takes no extra arguments"))
+    }
+}
+
+fn parse_sign_in(tail: &[String]) -> Result<Action, String> {
+    match tail {
+        [email] if !email.starts_with('-') => Ok(Action::SignIn { email: email.clone() }),
+        _ => Err("usage: serialmint admin sign-in <email>".to_owned()),
+    }
+}
+
+fn parse_totp(tail: &[String]) -> Result<Action, String> {
+    match tail {
+        [sub] if sub == "enrol" => Ok(Action::TotpEnrol),
+        [sub] if sub == "confirm" => Ok(Action::TotpConfirm),
+        [sub] if sub == "remove" => Ok(Action::TotpRemove),
+        _ => Err("usage: serialmint admin totp <enrol|confirm|remove>".to_owned()),
+    }
+}
+
+fn parse_permissions(tail: &[String]) -> Result<Action, String> {
+    let Some((sub, args)) = tail.split_first() else {
+        return Err("usage: serialmint admin permissions <list|grant|revoke> ...".to_owned());
+    };
+    match sub.as_str() {
+        "list" => {
+            let Some((public_id, rest)) = args.split_first() else {
+                return Err("usage: serialmint admin permissions list <public_id> [--after <id>]"
+                    .to_owned());
+            };
+            let after = match rest {
+                [] => None,
+                [flag, value] if flag == "--after" => Some(parse_i64("--after", value)?),
+                _ => {
+                    return Err(
+                        "usage: serialmint admin permissions list <public_id> [--after <id>]"
+                            .to_owned(),
+                    );
+                },
+            };
+            Ok(Action::PermissionsList { public_id: public_id.clone(), after })
+        },
+        "grant" => {
+            let [public_id, method, rest @ ..] = args else {
+                return Err("usage: serialmint admin permissions grant <public_id> <method> \
+                     [--expires-at <rfc3339-utc|unix-seconds> | --never]"
+                    .to_owned());
+            };
+            let expires_at = match rest {
+                [] => None,
+                [flag] if flag == "--never" => None,
+                [flag, value] if flag == "--expires-at" => Some(parse_timestamp(value)?),
+                _ => {
+                    return Err("usage: serialmint admin permissions grant <public_id> <method> \
+                         [--expires-at <rfc3339-utc|unix-seconds> | --never]"
+                        .to_owned());
+                },
+            };
+            Ok(Action::PermissionsGrant {
+                public_id: public_id.clone(),
+                method: method.clone(),
+                expires_at,
+            })
+        },
+        "revoke" => match args {
+            [public_id, method] => Ok(Action::PermissionsRevoke {
+                public_id: public_id.clone(),
+                method: method.clone(),
+            }),
+            _ => Err("usage: serialmint admin permissions revoke <public_id> <method>".to_owned()),
+        },
+        _ => Err("usage: serialmint admin permissions <list|grant|revoke> ...".to_owned()),
+    }
+}
+
+fn parse_crons(tail: &[String]) -> Result<Action, String> {
+    match tail {
+        [sub] if sub == "list" => Ok(Action::CronsList),
+        [sub, key] if sub == "enable" => Ok(Action::CronsEnable { key: key.clone() }),
+        [sub, key] if sub == "disable" => Ok(Action::CronsDisable { key: key.clone() }),
+        _ => Err("usage: serialmint admin crons <list|enable <key>|disable <key>>".to_owned()),
+    }
+}
+
+fn parse_keysets(tail: &[String]) -> Result<Action, String> {
+    let Some((sub, args)) = tail.split_first() else {
+        return Err("usage: serialmint admin keysets <list|rotate>".to_owned());
+    };
+    match sub.as_str() {
+        "list" => expect_empty("keysets list", args, Action::KeysetsList),
+        "rotate" => {
+            let mut index = 0;
+            let mut unit_seen = false;
+            let mut input_fee_ppk = None;
+            while index < args.len() {
+                match args[index].as_str() {
+                    "--unit" => {
+                        if unit_seen {
+                            return Err("--unit specified more than once".to_owned());
+                        }
+                        let Some(value) = args.get(index + 1) else {
+                            return Err("--unit requires a unit (sat)".to_owned());
+                        };
+                        if value != "sat" {
+                            return Err(format!("--unit {value}: only sat is supported"));
+                        }
+                        unit_seen = true;
+                        index += 2;
+                    },
+                    "--input-fee" => {
+                        if input_fee_ppk.is_some() {
+                            return Err("--input-fee specified more than once".to_owned());
+                        }
+                        let Some(value) = args.get(index + 1) else {
+                            return Err("--input-fee requires parts per thousand".to_owned());
+                        };
+                        let raw = value
+                            .parse::<u32>()
+                            .map_err(|error| format!("--input-fee {value}: {error}"))?;
+                        let fee = database::queries::keysets::InputFeePartsPerThousand::new(raw)
+                            .map_err(|error| format!("--input-fee {value}: {error}"))?;
+                        input_fee_ppk = Some(fee);
+                        index += 2;
+                    },
+                    other => {
+                        return Err(format!("admin keysets rotate: unexpected argument {other}"));
+                    },
+                }
+            }
+            Ok(Action::KeysetsRotate { input_fee_ppk })
+        },
+        _ => Err("usage: serialmint admin keysets <list|rotate>".to_owned()),
+    }
+}
+
+fn parse_logs(tail: &[String]) -> Result<Action, String> {
+    let Some((sub, args)) = tail.split_first() else {
+        return Err("usage: serialmint admin logs list [--after <id>] [--page-size <n>]".to_owned());
+    };
+    if sub != "list" {
+        return Err("usage: serialmint admin logs list [--after <id>] [--page-size <n>]".to_owned());
+    }
+    let mut index = 0;
+    let mut after = None;
+    let mut page_size = None;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--after" => {
+                if after.is_some() {
+                    return Err("--after specified more than once".to_owned());
+                }
+                let Some(value) = args.get(index + 1) else {
+                    return Err("--after requires a positive log id".to_owned());
+                };
+                let raw = parse_i64("--after", value)?;
+                let id = database::types::AdminLogId::from_positive(raw)
+                    .ok_or_else(|| format!("after: {raw} must be positive"))?;
+                after = Some(id);
+                index += 2;
+            },
+            "--page-size" => {
+                if page_size.is_some() {
+                    return Err("--page-size specified more than once".to_owned());
+                }
+                let Some(value) = args.get(index + 1) else {
+                    return Err("--page-size requires a number between 1 and 100".to_owned());
+                };
+                let raw = value
+                    .parse::<u32>()
+                    .map_err(|error| format!("--page-size {value}: {error}"))?;
+                let bounded = database::queries::admin_logs::PageSize::new(raw)
+                    .map_err(|error| format!("page_size: {error}"))?;
+                page_size = Some(bounded);
+                index += 2;
+            },
+            other => {
+                return Err(format!("admin logs list: unexpected argument {other}"));
+            },
+        }
+    }
+    Ok(Action::LogsList { after, page_size })
+}
+
+fn parse_melts(tail: &[String]) -> Result<Action, String> {
+    let Some((sub, args)) = tail.split_first() else {
+        return Err("usage: serialmint admin melts list-pending".to_owned());
+    };
+    if sub != "list-pending" {
+        return Err("usage: serialmint admin melts list-pending".to_owned());
+    }
+    let mut index = 0;
+    let mut seconds = None;
+    let mut nanos = None;
+    let mut id = None;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--after-seconds" => {
+                if seconds.is_some() {
+                    return Err("--after-seconds specified more than once".to_owned());
+                }
+                let Some(value) = args.get(index + 1) else {
+                    return Err("--after-seconds requires seconds".to_owned());
+                };
+                let parsed = parse_i64("--after-seconds", value)?;
+                if parsed < 0 {
+                    return Err(format!("--after-seconds {value}: must be non-negative"));
+                }
+                seconds = Some(parsed);
+                index += 2;
+            },
+            "--after-nanos" => {
+                if nanos.is_some() {
+                    return Err("--after-nanos specified more than once".to_owned());
+                }
+                let Some(value) = args.get(index + 1) else {
+                    return Err("--after-nanos requires nanoseconds".to_owned());
+                };
+                let parsed = value
+                    .parse::<i32>()
+                    .map_err(|error| format!("--after-nanos {value}: {error}"))?;
+                if !(0..NANOS_PER_SECOND).contains(&parsed) {
+                    return Err(format!("--after-nanos {value}: must be between 0 and 999999999"));
+                }
+                nanos = Some(parsed);
+                index += 2;
+            },
+            "--after-id" => {
+                if id.is_some() {
+                    return Err("--after-id specified more than once".to_owned());
+                }
+                let Some(value) = args.get(index + 1) else {
+                    return Err("--after-id requires an id".to_owned());
+                };
+                let parsed = parse_i64("--after-id", value)?;
+                if parsed <= 0 {
+                    return Err(format!("--after-id {value}: must be positive"));
+                }
+                id = Some(parsed);
+                index += 2;
+            },
+            other => {
+                return Err(format!("admin melts list-pending: unexpected argument {other}"));
+            },
+        }
+    }
+    let after = match (seconds, nanos, id) {
+        (None, None, None) => None,
+        (Some(seconds), nanos, Some(id)) => {
+            Some(MeltCursor { seconds, nanos: nanos.unwrap_or(0), id })
+        },
+        _ => {
+            return Err(
+                "admin melts list-pending: --after-seconds and --after-id must be given together"
+                    .to_owned(),
+            );
+        },
+    };
+    Ok(Action::MeltsListPending { after })
+}
+
+fn parse_messages(tail: &[String]) -> Result<Action, String> {
+    let Some((sub, args)) = tail.split_first() else {
+        return Err("usage: serialmint admin messages <list-dead|revive <id>>".to_owned());
+    };
+    match sub.as_str() {
+        "list-dead" => {
+            let mut index = 0;
+            let mut address = None;
+            let mut after = None;
+            while index < args.len() {
+                match args[index].as_str() {
+                    "--address" => {
+                        if address.is_some() {
+                            return Err("--address specified more than once".to_owned());
+                        }
+                        let Some(value) = args.get(index + 1) else {
+                            return Err("--address requires a queue address".to_owned());
+                        };
+                        address = Some(value.clone());
+                        index += 2;
+                    },
+                    "--after" => {
+                        if after.is_some() {
+                            return Err("--after specified more than once".to_owned());
+                        }
+                        let Some(value) = args.get(index + 1) else {
+                            return Err("--after requires a message id".to_owned());
+                        };
+                        let parsed = parse_i64("--after", value)?;
+                        if parsed <= 0 {
+                            return Err(format!("--after {value}: must be positive"));
+                        }
+                        after = Some(parsed);
+                        index += 2;
+                    },
+                    other => {
+                        return Err(format!(
+                            "admin messages list-dead: unexpected argument {other}"
+                        ));
+                    },
+                }
+            }
+            Ok(Action::MessagesListDead { address, after })
+        },
+        "revive" => match args {
+            [id] => {
+                let parsed = parse_i64("id", id)?;
+                if parsed <= 0 {
+                    return Err(format!("id {id}: must be positive"));
+                }
+                Ok(Action::MessagesRevive { id: parsed })
+            },
+            _ => Err("usage: serialmint admin messages revive <id>".to_owned()),
+        },
+        _ => Err("usage: serialmint admin messages <list-dead|revive <id>>".to_owned()),
+    }
+}
+
+fn parse_i64(flag: &str, value: &str) -> Result<i64, String> {
+    value.parse::<i64>().map_err(|error| format!("{flag} {value}: {error}"))
+}
+
+fn parse_fixed_digits<T: std::str::FromStr>(
+    segment: &str,
+    width: usize,
+    value: &str,
+    label: &str,
+) -> Result<T, String> {
+    if segment.len() != width || !segment.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(format!("--expires-at {value}: invalid {label}"));
+    }
+    segment.parse::<T>().map_err(|_| format!("--expires-at {value}: invalid {label}"))
+}
+
+fn parse_timestamp(value: &str) -> Result<prost_types::Timestamp, String> {
+    if let Ok(seconds) = value.parse::<i64>() {
+        let datetime = time::OffsetDateTime::from_unix_timestamp(seconds)
+            .map_err(|error| format!("--expires-at {value}: {error}"))?;
+        return Ok(prost_types::Timestamp { seconds: datetime.unix_timestamp(), nanos: 0 });
+    }
+    let trimmed = value.strip_suffix('Z').ok_or_else(|| {
+        format!("--expires-at {value}: expected YYYY-MM-DDTHH:MM:SSZ or unix seconds")
+    })?;
+    let Some((date, clock)) = trimmed.split_once('T') else {
+        return Err(format!("--expires-at {value}: expected YYYY-MM-DDTHH:MM:SSZ or unix seconds"));
+    };
+    let date_parts: Vec<&str> = date.split('-').collect();
+    let time_parts: Vec<&str> = clock.split(':').collect();
+    if date_parts.len() != 3 || time_parts.len() != 3 {
+        return Err(format!("--expires-at {value}: expected YYYY-MM-DDTHH:MM:SSZ or unix seconds"));
+    }
+    let year: i32 = parse_fixed_digits(date_parts[0], 4, value, "year")?;
+    let month_number: u8 = parse_fixed_digits(date_parts[1], 2, value, "month")?;
+    let month = time::Month::try_from(month_number)
+        .map_err(|_| format!("--expires-at {value}: invalid month"))?;
+    let day: u8 = parse_fixed_digits(date_parts[2], 2, value, "day")?;
+    let hour: u8 = parse_fixed_digits(time_parts[0], 2, value, "hour")?;
+    let minute: u8 = parse_fixed_digits(time_parts[1], 2, value, "minute")?;
+    let second: u8 = parse_fixed_digits(time_parts[2], 2, value, "second")?;
+    let date = time::Date::from_calendar_date(year, month, day)
+        .map_err(|error| format!("--expires-at {value}: {error}"))?;
+    let clock = time::Time::from_hms(hour, minute, second)
+        .map_err(|error| format!("--expires-at {value}: {error}"))?;
+    let datetime = date.with_time(clock).assume_utc();
+    Ok(prost_types::Timestamp { seconds: datetime.unix_timestamp(), nanos: 0 })
+}
+
+pub(crate) async fn run(request: Request) -> Result<(), String> {
+    let endpoint = match request.endpoint {
+        Some(address) => address,
+        None => crate::environment::read_admin_grpc_socket()?,
+    };
+    let session_file = match request.session_file {
+        Some(path) => path,
+        None => crate::environment::default_admin_session_path()?,
+    };
+    let stdin = std::io::stdin();
+    let tty = stdin.is_terminal();
+    let mut input = stdin.lock();
+    let mut out = std::io::stdout().lock();
+    let mut prompt = std::io::stderr().lock();
+    let mut io = Io { input: &mut input, out: &mut out, prompt: &mut prompt, tty };
+    run_with_io(endpoint, &session_file, request.action, &mut io).await
+}
+
+struct Io<'io, R, W, E> {
+    input: &'io mut R,
+    out: &'io mut W,
+    prompt: &'io mut E,
+    tty: bool,
+}
+
+struct EchoGuard {
+    active: bool,
+}
+
+impl EchoGuard {
+    fn disable(tty: bool) -> Result<Self, String> {
+        if !tty {
+            return Ok(Self { active: false });
+        }
+        let status = std::process::Command::new("stty")
+            .arg("-echo")
+            .status()
+            .map_err(|error| format!("stty -echo: {error}"))?;
+        if !status.success() {
+            return Err("stty -echo failed; refusing to echo secret".to_owned());
+        }
+        Ok(Self { active: true })
+    }
+}
+
+impl Drop for EchoGuard {
+    fn drop(&mut self) {
+        if self.active {
+            let mut stderr = std::io::stderr();
+            match std::process::Command::new("stty").arg("echo").status() {
+                Ok(status) if status.success() => {},
+                Ok(status) => {
+                    drop(writeln!(
+                        stderr,
+                        "warning: stty echo exited with {status}; run `stty echo` to restore \
+                         terminal echo"
+                    ));
+                },
+                Err(error) => {
+                    drop(writeln!(
+                        stderr,
+                        "warning: stty echo failed ({error}); run `stty echo` to restore terminal \
+                         echo"
+                    ));
+                },
+            }
+        }
+    }
+}
+
+fn read_bounded_line(
+    input: &mut impl std::io::BufRead,
+    label: &str,
+) -> Result<zeroize::Zeroizing<String>, String> {
+    let limit = u64::try_from(PROMPT_LINE_BYTES_MAX + 1)
+        .unwrap_or_else(|_| unreachable!("PROMPT_LINE_BYTES_MAX fits in u64"));
+    let mut bytes = zeroize::Zeroizing::new(Vec::new());
+    let read = input
+        .take(limit)
+        .read_until(b'\n', &mut bytes)
+        .map_err(|error| format!("stdin: {error}"))?;
+    if read == 0 {
+        return Err(format!("{label}: unexpected EOF"));
+    }
+    if bytes.len() > PROMPT_LINE_BYTES_MAX {
+        return Err(format!("{label}: input exceeds {PROMPT_LINE_BYTES_MAX} bytes"));
+    }
+    let raw = std::mem::take(&mut *bytes);
+    let mut line = zeroize::Zeroizing::new(
+        String::from_utf8(raw).map_err(|_| format!("{label}: input is not UTF-8"))?,
+    );
+    trim_line_ending(&mut line);
+    Ok(line)
+}
+
+impl<R: std::io::BufRead, W: std::io::Write, E: std::io::Write> Io<'_, R, W, E> {
+    fn prompt_secret(&mut self, label: &str) -> Result<zeroize::Zeroizing<String>, String> {
+        write!(self.prompt, "{label}: ")
+            .and_then(|()| self.prompt.flush())
+            .map_err(|error| format!("prompt: {error}"))?;
+        let guard = EchoGuard::disable(self.tty)?;
+        let result = read_bounded_line(self.input, label);
+        drop(guard);
+        if self.tty {
+            writeln!(self.prompt)
+                .and_then(|()| self.prompt.flush())
+                .map_err(|error| format!("prompt: {error}"))?;
+        }
+        result
+    }
+
+    fn prompt_optional_secret(
+        &mut self,
+        label: &str,
+    ) -> Result<Option<zeroize::Zeroizing<String>>, String> {
+        let value = self.prompt_secret(label)?;
+        if value.is_empty() { Ok(None) } else { Ok(Some(value)) }
+    }
+
+    fn prompt_line(&mut self, label: &str) -> Result<String, String> {
+        write!(self.prompt, "{label}: ")
+            .and_then(|()| self.prompt.flush())
+            .map_err(|error| format!("prompt: {error}"))?;
+        let line = read_bounded_line(self.input, label)?;
+        Ok((*line).clone())
+    }
+}
+
+fn trim_line_ending(line: &mut String) {
+    if line.ends_with('\n') {
+        line.pop();
+    }
+    if line.ends_with('\r') {
+        line.pop();
+    }
+}
+
+enum SecondFactor {
+    Totp(zeroize::Zeroizing<String>),
+    Recovery(zeroize::Zeroizing<String>),
+    None,
+}
+
+fn prompt_second_factor<R: std::io::BufRead, W: std::io::Write, E: std::io::Write>(
+    io: &mut Io<'_, R, W, E>,
+) -> Result<SecondFactor, String> {
+    let Some(code) =
+        io.prompt_optional_secret("TOTP or recovery code (leave blank if not enrolled)")?
+    else {
+        return Ok(SecondFactor::None);
+    };
+    if code.len() == 6 && code.bytes().all(|byte| byte.is_ascii_digit()) {
+        Ok(SecondFactor::Totp(code))
+    } else {
+        Ok(SecondFactor::Recovery(code))
+    }
+}
+
+fn prompt_step_up<R: std::io::BufRead, W: std::io::Write, E: std::io::Write>(
+    io: &mut Io<'_, R, W, E>,
+) -> Result<crate::proto::admin::StepUpProof, String> {
+    let password = io.prompt_secret("Password")?;
+    let second_factor = match prompt_second_factor(io)? {
+        SecondFactor::Totp(code) => {
+            crate::proto::admin::password_proof::SecondFactor::TotpCode((*code).clone())
+        },
+        SecondFactor::Recovery(code) => {
+            crate::proto::admin::password_proof::SecondFactor::RecoveryCode((*code).clone())
+        },
+        SecondFactor::None => crate::proto::admin::password_proof::SecondFactor::None(()),
+    };
+    Ok(crate::proto::admin::StepUpProof {
+        by: Some(crate::proto::admin::step_up_proof::By::Password(
+            crate::proto::admin::PasswordProof {
+                password: (*password).clone(),
+                second_factor: Some(second_factor),
+            },
+        )),
+    })
+}
+
+fn read_session_token(path: &std::path::Path) -> Result<zeroize::Zeroizing<String>, String> {
+    let file = std::fs::File::open(path).map_err(|error| {
+        format!(
+            "session file {}: {error} (run `serialmint admin sign-in <email>` first)",
+            path.display()
+        )
+    })?;
+    let limit = u64::try_from(SESSION_TOKEN_FILE_BYTES_MAX + 1)
+        .unwrap_or_else(|_| unreachable!("SESSION_TOKEN_FILE_BYTES_MAX fits in u64"));
+    let mut bytes = zeroize::Zeroizing::new(Vec::new());
+    file.take(limit)
+        .read_to_end(&mut bytes)
+        .map_err(|error| format!("session file {}: {error}", path.display()))?;
+    if bytes.len() > SESSION_TOKEN_FILE_BYTES_MAX {
+        return Err(format!(
+            "session file {} exceeds {SESSION_TOKEN_FILE_BYTES_MAX} bytes",
+            path.display()
+        ));
+    }
+    let raw = std::mem::take(&mut *bytes);
+    let mut token = zeroize::Zeroizing::new(
+        String::from_utf8(raw)
+            .map_err(|_| format!("session file {} is not UTF-8", path.display()))?,
+    );
+    trim_line_ending(&mut token);
+    if token.is_empty() {
+        return Err(format!("session file {} is empty", path.display()));
+    }
+    Ok(token)
+}
+
+fn create_temp_session_file(
+    dir: &std::path::Path,
+) -> Result<(std::path::PathBuf, std::fs::File), String> {
+    let pid = std::process::id();
+    for _ in 0..TEMP_FILE_ATTEMPTS_MAX {
+        let sequence = TEMP_FILE_SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let temp_path = dir.join(format!(".serialmint-admin-session.{pid}.{sequence}.tmp"));
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        match options.open(&temp_path) {
+            Ok(file) => return Ok((temp_path, file)),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {},
+            Err(error) => return Err(format!("open {}: {error}", temp_path.display())),
+        }
+    }
+    Err(format!("create temporary session file in {}: too many collisions", dir.display()))
+}
+
+fn session_parent_dir(path: &std::path::Path) -> Option<&std::path::Path> {
+    path.parent().filter(|parent| !parent.as_os_str().is_empty())
+}
+
+fn write_session_token(path: &std::path::Path, token: &str) -> Result<(), String> {
+    if token.is_empty() {
+        return Err("session token is empty".to_owned());
+    }
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) => {
+            if metadata.file_type().is_symlink() {
+                return Err(format!(
+                    "refusing to write session token to symlink {}",
+                    path.display()
+                ));
+            }
+            if metadata.is_dir() {
+                return Err(format!("session file {} is a directory", path.display()));
+            }
+        },
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {},
+        Err(error) => return Err(format!("stat {}: {error}", path.display())),
+    }
+    let dir = match session_parent_dir(path) {
+        Some(parent) => {
+            let mut builder = std::fs::DirBuilder::new();
+            builder.recursive(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt as _;
+                builder.mode(0o700);
+            }
+            builder
+                .create(parent)
+                .map_err(|error| format!("create {}: {error}", parent.display()))?;
+            parent
+        },
+        None => std::path::Path::new("."),
+    };
+    let (temp_path, mut file) = create_temp_session_file(dir)?;
+    let write_outcome = file
+        .write_all(token.as_bytes())
+        .and_then(|()| file.write_all(b"\n"))
+        .and_then(|()| file.sync_all())
+        .map_err(|error| format!("write {}: {error}", path.display()));
+    drop(file);
+    if let Err(error) = write_outcome {
+        return match std::fs::remove_file(&temp_path) {
+            Ok(()) => Err(error),
+            Err(cleanup) => {
+                Err(format!("{error} (failed to remove {}: {cleanup})", temp_path.display()))
+            },
+        };
+    }
+    if let Err(error) = std::fs::rename(&temp_path, path) {
+        let base = format!("rename {} to {}: {error}", temp_path.display(), path.display());
+        return match std::fs::remove_file(&temp_path) {
+            Ok(()) => Err(base),
+            Err(cleanup) => {
+                Err(format!("{base} (failed to remove {}: {cleanup})", temp_path.display()))
+            },
+        };
+    }
+    Ok(())
+}
+
+fn remove_session_token(path: &std::path::Path) -> Result<(), String> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!("remove {}: {error}", path.display())),
+    }
+}
+
+fn authorized<T>(
+    message: T,
+    token: &zeroize::Zeroizing<String>,
+) -> Result<tonic::Request<T>, String> {
+    let mut request = tonic::Request::new(message);
+    let header = zeroize::Zeroizing::new(format!("Bearer {}", token.as_str()));
+    let value = tonic::metadata::MetadataValue::try_from(header.as_str())
+        .map_err(|_| "stored session token is not valid ASCII metadata".to_owned())?;
+    request.metadata_mut().insert("authorization", value);
+    Ok(request)
+}
+
+fn format_status(status: &tonic::Status) -> String {
+    format!("{}: {}", status.code(), status.message())
+}
+
+fn format_timestamp(timestamp: Option<&prost_types::Timestamp>) -> String {
+    let Some(timestamp) = timestamp else {
+        return "-".to_owned();
+    };
+    let nanos = i128::from(timestamp.seconds) * 1_000_000_000 + i128::from(timestamp.nanos);
+    match time::OffsetDateTime::from_unix_timestamp_nanos(nanos) {
+        Ok(datetime) => datetime
+            .format(&time::format_description::well_known::Rfc3339)
+            .unwrap_or_else(|_| format!("{}s", timestamp.seconds)),
+        Err(_) => format!("{}s", timestamp.seconds),
+    }
+}
+
+fn format_duration(duration: Option<&prost_types::Duration>) -> String {
+    let Some(duration) = duration else {
+        return "-".to_owned();
+    };
+    let sign = if duration.seconds < 0 || duration.nanos < 0 { "-" } else { "" };
+    let seconds = duration.seconds.unsigned_abs();
+    let nanos = duration.nanos.unsigned_abs();
+    if nanos == 0 { format!("{sign}{seconds}s") } else { format!("{sign}{seconds}.{nanos:09}s") }
+}
+
+fn encode_hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &byte in bytes {
+        out.push(char::from(HEX[usize::from(byte >> 4)]));
+        out.push(char::from(HEX[usize::from(byte & 0x0f)]));
+    }
+    out
+}
+
+async fn run_with_io<R: std::io::BufRead, W: std::io::Write, E: std::io::Write>(
+    endpoint: std::net::SocketAddr,
+    session_file: &std::path::Path,
+    action: Action,
+    io: &mut Io<'_, R, W, E>,
+) -> Result<(), String> {
+    let uri = format!("http://{endpoint}");
+    let channel = tonic::transport::Endpoint::from_shared(uri)
+        .map_err(|error| format!("endpoint {endpoint}: {error}"))?
+        .connect_timeout(CONNECT_TIMEOUT)
+        .timeout(REQUEST_TIMEOUT)
+        .connect()
+        .await
+        .map_err(|error| format!("connect {endpoint}: {error}"))?;
+    let mut client = crate::proto::admin::admin_service_client::AdminServiceClient::new(channel);
+    match action {
+        Action::SignIn { email } => {
+            let password = io.prompt_secret("Password")?;
+            let second_factor = match prompt_second_factor(io)? {
+                SecondFactor::Totp(code) => {
+                    crate::proto::admin::sign_in_request::SecondFactor::TotpCode((*code).clone())
+                },
+                SecondFactor::Recovery(code) => {
+                    crate::proto::admin::sign_in_request::SecondFactor::RecoveryCode(
+                        (*code).clone(),
+                    )
+                },
+                SecondFactor::None => crate::proto::admin::sign_in_request::SecondFactor::None(()),
+            };
+            let response = client
+                .sign_in(crate::proto::admin::SignInRequest {
+                    email,
+                    password: (*password).clone(),
+                    second_factor: Some(second_factor),
+                })
+                .await
+                .map_err(|status| format_status(&status))?
+                .into_inner();
+            let token = zeroize::Zeroizing::new(response.session_token);
+            write_session_token(session_file, &token)?;
+            writeln!(io.out, "signed in; session saved to {}", session_file.display())
+                .map_err(|error| format!("stdout: {error}"))?;
+            if response.password_must_change {
+                writeln!(
+                    io.out,
+                    "password_must_change: true (run `serialmint admin change-password`)"
+                )
+                .map_err(|error| format!("stdout: {error}"))?;
+            }
+            io.out.flush().map_err(|error| format!("stdout: {error}"))
+        },
+        Action::SignOut => {
+            let token = read_session_token(session_file)?;
+            client
+                .sign_out(authorized(crate::proto::admin::SignOutRequest {}, &token)?)
+                .await
+                .map_err(|status| format_status(&status))?;
+            remove_session_token(session_file)?;
+            writeln!(io.out, "signed out")
+                .and_then(|()| io.out.flush())
+                .map_err(|error| format!("stdout: {error}"))
+        },
+        Action::ChangePassword => {
+            let token = read_session_token(session_file)?;
+            let current_password = io.prompt_secret("Current password")?;
+            let new_password = io.prompt_secret("New password")?;
+            let confirm_password = io.prompt_secret("Confirm new password")?;
+            if *new_password != *confirm_password {
+                return Err("new password confirmation did not match".to_owned());
+            }
+            let second_factor = match prompt_second_factor(io)? {
+                SecondFactor::Totp(code) => {
+                    crate::proto::admin::change_password_request::SecondFactor::TotpCode(
+                        (*code).clone(),
+                    )
+                },
+                SecondFactor::Recovery(code) => {
+                    crate::proto::admin::change_password_request::SecondFactor::RecoveryCode(
+                        (*code).clone(),
+                    )
+                },
+                SecondFactor::None => {
+                    crate::proto::admin::change_password_request::SecondFactor::None(())
+                },
+            };
+            let request = authorized(
+                crate::proto::admin::ChangePasswordRequest {
+                    current_password: (*current_password).clone(),
+                    new_password: (*new_password).clone(),
+                    second_factor: Some(second_factor),
+                },
+                &token,
+            )?;
+            client.change_password(request).await.map_err(|status| format_status(&status))?;
+            writeln!(io.out, "password changed")
+                .and_then(|()| io.out.flush())
+                .map_err(|error| format!("stdout: {error}"))
+        },
+        Action::WhoAmI => {
+            let token = read_session_token(session_file)?;
+            let response = client
+                .who_am_i(authorized(crate::proto::admin::WhoAmIRequest {}, &token)?)
+                .await
+                .map_err(|status| format_status(&status))?
+                .into_inner();
+            writeln!(io.out, "public_id: {}", response.public_id)
+                .and_then(|()| io.out.flush())
+                .map_err(|error| format!("stdout: {error}"))
+        },
+        Action::TotpEnrol => {
+            let token = read_session_token(session_file)?;
+            let response = client
+                .enrol_totp(authorized(crate::proto::admin::EnrolTotpRequest {}, &token)?)
+                .await
+                .map_err(|status| format_status(&status))?
+                .into_inner();
+            let otpauth_uri = zeroize::Zeroizing::new(response.otpauth_uri);
+            writeln!(io.out, "otpauth_uri: {}", otpauth_uri.as_str())
+                .and_then(|()| io.out.flush())
+                .map_err(|error| format!("stdout: {error}"))
+        },
+        Action::TotpConfirm => {
+            let token = read_session_token(session_file)?;
+            let password = io.prompt_secret("Password")?;
+            let totp_code = io.prompt_secret("TOTP code")?;
+            let request = authorized(
+                crate::proto::admin::ConfirmTotpRequest {
+                    password: (*password).clone(),
+                    totp_code: (*totp_code).clone(),
+                },
+                &token,
+            )?;
+            let response = client
+                .confirm_totp(request)
+                .await
+                .map_err(|status| format_status(&status))?
+                .into_inner();
+            let recovery_codes = zeroize::Zeroizing::new(response.recovery_codes);
+            writeln!(io.out, "totp confirmed; recovery codes:")
+                .map_err(|error| format!("stdout: {error}"))?;
+            for code in recovery_codes.iter() {
+                writeln!(io.out, "  {code}").map_err(|error| format!("stdout: {error}"))?;
+            }
+            io.out.flush().map_err(|error| format!("stdout: {error}"))
+        },
+        Action::TotpRemove => {
+            let token = read_session_token(session_file)?;
+            let proof = prompt_step_up(io)?;
+            let request =
+                authorized(crate::proto::admin::RemoveTotpRequest { proof: Some(proof) }, &token)?;
+            client.remove_totp(request).await.map_err(|status| format_status(&status))?;
+            writeln!(io.out, "totp removed")
+                .and_then(|()| io.out.flush())
+                .map_err(|error| format!("stdout: {error}"))
+        },
+        Action::PermissionsList { public_id, after } => {
+            let token = read_session_token(session_file)?;
+            let request = authorized(
+                crate::proto::admin::ListPermissionsRequest { public_id, after },
+                &token,
+            )?;
+            let response = client
+                .list_permissions(request)
+                .await
+                .map_err(|status| format_status(&status))?
+                .into_inner();
+            for permission in response.permissions {
+                let granted_at = format_timestamp(permission.granted_at.as_ref());
+                let granter = match permission.granter {
+                    Some(crate::proto::admin::permission::Granter::AtCreation(())) => {
+                        "at_creation".to_owned()
+                    },
+                    Some(crate::proto::admin::permission::Granter::GrantedBy(by)) => {
+                        let expiry = match by.expiry {
+                            Some(crate::proto::admin::granted_by::Expiry::ExpiresAt(ts)) => {
+                                format!("expires_at={}", format_timestamp(Some(&ts)))
+                            },
+                            Some(crate::proto::admin::granted_by::Expiry::Never(())) => {
+                                "never".to_owned()
+                            },
+                            None => "unknown".to_owned(),
+                        };
+                        format!("by={} ({expiry})", by.by)
+                    },
+                    None => "-".to_owned(),
+                };
+                let revocation = match permission.revocation {
+                    Some(revoked) => format!(
+                        " revoked_at={} revoked_by={}",
+                        format_timestamp(revoked.at.as_ref()),
+                        revoked.by
+                    ),
+                    None => String::new(),
+                };
+                writeln!(
+                    io.out,
+                    "{} granted_at={granted_at} {granter}{revocation}",
+                    permission.method
+                )
+                .map_err(|error| format!("stdout: {error}"))?;
+            }
+            if let Some(next_after) = response.next_after {
+                writeln!(io.out, "next_after: {next_after}")
+                    .map_err(|error| format!("stdout: {error}"))?;
+            }
+            io.out.flush().map_err(|error| format!("stdout: {error}"))
+        },
+        Action::PermissionsGrant { public_id, method, expires_at } => {
+            let token = read_session_token(session_file)?;
+            let proof = prompt_step_up(io)?;
+            let expiry = match expires_at {
+                Some(ts) => crate::proto::admin::grant_permission_request::Expiry::ExpiresAt(ts),
+                None => crate::proto::admin::grant_permission_request::Expiry::Never(()),
+            };
+            let request = authorized(
+                crate::proto::admin::GrantPermissionRequest {
+                    public_id,
+                    method,
+                    expiry: Some(expiry),
+                    proof: Some(proof),
+                },
+                &token,
+            )?;
+            client.grant_permission(request).await.map_err(|status| format_status(&status))?;
+            writeln!(io.out, "permission granted")
+                .and_then(|()| io.out.flush())
+                .map_err(|error| format!("stdout: {error}"))
+        },
+        Action::PermissionsRevoke { public_id, method } => {
+            let token = read_session_token(session_file)?;
+            let proof = prompt_step_up(io)?;
+            let request = authorized(
+                crate::proto::admin::RevokePermissionRequest {
+                    public_id,
+                    method,
+                    proof: Some(proof),
+                },
+                &token,
+            )?;
+            client.revoke_permission(request).await.map_err(|status| format_status(&status))?;
+            writeln!(io.out, "permission revoked")
+                .and_then(|()| io.out.flush())
+                .map_err(|error| format!("stdout: {error}"))
+        },
+        Action::CronsList => {
+            let token = read_session_token(session_file)?;
+            let response = client
+                .list_crons(authorized(crate::proto::admin::ListCronsRequest {}, &token)?)
+                .await
+                .map_err(|status| format_status(&status))?
+                .into_inner();
+            for cron in response.crons {
+                let state = match cron.switch {
+                    Some(crate::proto::admin::cron::Switch::NeverChanged(())) => {
+                        "disabled (default)".to_owned()
+                    },
+                    Some(crate::proto::admin::cron::Switch::Changed(change)) => {
+                        let status = if change.enabled { "enabled" } else { "disabled" };
+                        format!(
+                            "{status} at={} by={}",
+                            format_timestamp(change.at.as_ref()),
+                            change.by
+                        )
+                    },
+                    None => "unknown".to_owned(),
+                };
+                writeln!(
+                    io.out,
+                    "{} interval={} timeout={} {state}",
+                    cron.key,
+                    format_duration(cron.interval.as_ref()),
+                    format_duration(cron.timeout.as_ref()),
+                )
+                .map_err(|error| format!("stdout: {error}"))?;
+            }
+            io.out.flush().map_err(|error| format!("stdout: {error}"))
+        },
+        Action::CronsEnable { key } => {
+            let token = read_session_token(session_file)?;
+            let request = authorized(
+                crate::proto::admin::SetCronEnabledRequest {
+                    key: key.clone(),
+                    switch: Some(crate::proto::admin::set_cron_enabled_request::Switch::On(())),
+                },
+                &token,
+            )?;
+            client.set_cron_enabled(request).await.map_err(|status| format_status(&status))?;
+            writeln!(io.out, "cron {key}: enabled")
+                .and_then(|()| io.out.flush())
+                .map_err(|error| format!("stdout: {error}"))
+        },
+        Action::CronsDisable { key } => {
+            let token = read_session_token(session_file)?;
+            let request = authorized(
+                crate::proto::admin::SetCronEnabledRequest {
+                    key: key.clone(),
+                    switch: Some(crate::proto::admin::set_cron_enabled_request::Switch::Off(())),
+                },
+                &token,
+            )?;
+            client.set_cron_enabled(request).await.map_err(|status| format_status(&status))?;
+            writeln!(io.out, "cron {key}: disabled")
+                .and_then(|()| io.out.flush())
+                .map_err(|error| format!("stdout: {error}"))
+        },
+        Action::KeysetsList => {
+            let token = read_session_token(session_file)?;
+            let response = client
+                .list_keysets(authorized(crate::proto::admin::ListKeysetsRequest {}, &token)?)
+                .await
+                .map_err(|status| format_status(&status))?
+                .into_inner();
+            for keyset in response.keysets {
+                let unit = match keyset.unit {
+                    Some(crate::proto::admin::keyset::Unit::Sat(())) => "sat",
+                    None => "unknown",
+                };
+                let (state, deactivated) = match keyset.status {
+                    Some(crate::proto::admin::keyset::Status::Active(())) => {
+                        ("active", String::new())
+                    },
+                    Some(crate::proto::admin::keyset::Status::DeactivatedAt(ts)) => {
+                        ("inactive", format!(" deactivated_at={}", format_timestamp(Some(&ts))))
+                    },
+                    None => ("unknown", String::new()),
+                };
+                let created_at = format_timestamp(keyset.created_at.as_ref());
+                writeln!(
+                    io.out,
+                    "{} unit={unit} index={} fee_ppk={} state={state} \
+                     created_at={created_at}{deactivated}",
+                    keyset.keyset_id, keyset.derivation_index, keyset.input_fee_parts_per_thousand,
+                )
+                .map_err(|error| format!("stdout: {error}"))?;
+            }
+            io.out.flush().map_err(|error| format!("stdout: {error}"))
+        },
+        Action::KeysetsRotate { input_fee_ppk } => {
+            let token = read_session_token(session_file)?;
+            let listed = client
+                .list_keysets(authorized(crate::proto::admin::ListKeysetsRequest {}, &token)?)
+                .await
+                .map_err(|status| format_status(&status))?
+                .into_inner();
+            let mut active_sat = listed.keysets.into_iter().filter(|keyset| {
+                matches!(keyset.status, Some(crate::proto::admin::keyset::Status::Active(())))
+                    && matches!(keyset.unit, Some(crate::proto::admin::keyset::Unit::Sat(())))
+            });
+            let Some(active) = active_sat.next() else {
+                return Err("no active sat keyset found".to_owned());
+            };
+            if active_sat.next().is_some() {
+                return Err("server returned more than one active sat keyset".to_owned());
+            }
+            let target_fee =
+                input_fee_ppk.unwrap_or(database::queries::keysets::InputFeePartsPerThousand::ZERO);
+            let confirmation = io.prompt_line(&format!(
+                "Rotate active sat keyset {} (index {}, fee_ppk={}) to new fee_ppk={}? Type yes \
+                 to confirm",
+                active.keyset_id,
+                active.derivation_index,
+                active.input_fee_parts_per_thousand,
+                target_fee.get(),
+            ))?;
+            if confirmation != "yes" {
+                return Err("keyset rotation aborted".to_owned());
+            }
+            let proof = prompt_step_up(io)?;
+            let input_fee = if target_fee.get() == 0 {
+                crate::proto::admin::rotate_keyset_request::InputFee::Zero(())
+            } else {
+                crate::proto::admin::rotate_keyset_request::InputFee::PartsPerThousand(
+                    target_fee.get(),
+                )
+            };
+            let request = authorized(
+                crate::proto::admin::RotateKeysetRequest {
+                    unit: Some(crate::proto::admin::rotate_keyset_request::Unit::Sat(())),
+                    input_fee: Some(input_fee),
+                    expected_active_keyset_id: active.keyset_id,
+                    proof: Some(proof),
+                },
+                &token,
+            )?;
+            let rotated = client
+                .rotate_keyset(request)
+                .await
+                .map_err(|status| format_status(&status))?
+                .into_inner();
+            writeln!(
+                io.out,
+                "rotated to {} index={} fee_ppk={}",
+                rotated.keyset_id, rotated.derivation_index, rotated.input_fee_parts_per_thousand
+            )
+            .and_then(|()| io.out.flush())
+            .map_err(|error| format!("stdout: {error}"))
+        },
+        Action::LogsList { after, page_size } => {
+            let token = read_session_token(session_file)?;
+            let request = authorized(
+                crate::proto::admin::ListAdminLogsRequest {
+                    after: after.map(|id| *id),
+                    page_size: page_size.map(|size| u32::from(size.get().get())),
+                },
+                &token,
+            )?;
+            let response = client
+                .list_admin_logs(request)
+                .await
+                .map_err(|status| format_status(&status))?
+                .into_inner();
+            for log in response.logs {
+                let at = format_timestamp(log.at.as_ref());
+                let code =
+                    log.response_code.map_or_else(|| "-".to_owned(), |code| code.to_string());
+                let (admin, session) = match log.session.as_ref() {
+                    Some(session) => (session.admin_public_id.as_str(), session.id.to_string()),
+                    None => ("-", "-".to_owned()),
+                };
+                let commit = log.commit.as_deref().unwrap_or("-");
+                let trace = log.trace_id.as_deref().map_or_else(|| "-".to_owned(), encode_hex);
+                writeln!(
+                    io.out,
+                    "id={} at={at} method={} code={code} admin={admin} session={session} \
+                     commit={commit} trace={trace} body_bytes={}",
+                    log.id,
+                    log.method,
+                    log.request_body.len()
+                )
+                .map_err(|error| format!("stdout: {error}"))?;
+            }
+            if let Some(next_after) = response.next_after {
+                writeln!(io.out, "next_after: {next_after}")
+                    .map_err(|error| format!("stdout: {error}"))?;
+            }
+            io.out.flush().map_err(|error| format!("stdout: {error}"))
+        },
+        Action::MeltsListPending { after } => {
+            let token = read_session_token(session_file)?;
+            let after = after.map(|cursor| crate::proto::admin::PendingMeltCursor {
+                pending_at: Some(prost_types::Timestamp {
+                    seconds: cursor.seconds,
+                    nanos: cursor.nanos,
+                }),
+                id: cursor.id,
+            });
+            let request =
+                authorized(crate::proto::admin::ListPendingMeltsRequest { after }, &token)?;
+            let response = client
+                .list_pending_melts(request)
+                .await
+                .map_err(|status| format_status(&status))?
+                .into_inner();
+            for melt in response.melts {
+                writeln!(
+                    io.out,
+                    "id={} unit={} amount={} fee_reserve={} hash={} pending_at={} expires_at={}",
+                    melt.id,
+                    melt.unit,
+                    melt.amount,
+                    melt.fee_reserve,
+                    melt.payment_hash,
+                    format_timestamp(melt.pending_at.as_ref()),
+                    format_timestamp(melt.expires_at.as_ref()),
+                )
+                .map_err(|error| format!("stdout: {error}"))?;
+            }
+            if let Some(next) = response.next_after {
+                let Some(pending_at) = next.pending_at else {
+                    return Err("server returned next_after without pending_at".to_owned());
+                };
+                writeln!(
+                    io.out,
+                    "next_after: seconds={} nanos={} id={}",
+                    pending_at.seconds, pending_at.nanos, next.id
+                )
+                .map_err(|error| format!("stdout: {error}"))?;
+            }
+            io.out.flush().map_err(|error| format!("stdout: {error}"))
+        },
+        Action::MessagesListDead { address, after } => {
+            let token = read_session_token(session_file)?;
+            let request = authorized(
+                crate::proto::admin::ListDeadMessagesRequest { address, after },
+                &token,
+            )?;
+            let response = client
+                .list_dead_messages(request)
+                .await
+                .map_err(|status| format_status(&status))?
+                .into_inner();
+            for message in response.messages {
+                writeln!(
+                    io.out,
+                    "id={} address={} attempts={} revivals={} dead_at={} error={}",
+                    message.id,
+                    message.address,
+                    message.attempts,
+                    message.revivals,
+                    format_timestamp(message.dead_at.as_ref()),
+                    message.last_error,
+                )
+                .map_err(|error| format!("stdout: {error}"))?;
+            }
+            if let Some(next_after) = response.next_after {
+                writeln!(io.out, "next_after: {next_after}")
+                    .map_err(|error| format!("stdout: {error}"))?;
+            }
+            io.out.flush().map_err(|error| format!("stdout: {error}"))
+        },
+        Action::MessagesRevive { id } => {
+            let token = read_session_token(session_file)?;
+            let request = authorized(crate::proto::admin::ReviveMessageRequest { id }, &token)?;
+            client.revive_message(request).await.map_err(|status| format_status(&status))?;
+            writeln!(io.out, "message {id} revived")
+                .and_then(|()| io.out.flush())
+                .map_err(|error| format!("stdout: {error}"))
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    fn words(items: &[&str]) -> Vec<String> {
+        items.iter().map(|item| (*item).to_owned()).collect()
+    }
+
+    #[test]
+    fn parses_operator_subcommands_and_global_flags() {
+        let parsed = crate::admin_cli::parse(&words(&[
+            "--endpoint",
+            "127.0.0.1:50052",
+            "--session-file",
+            "/tmp/tok",
+            "logs",
+            "list",
+            "--after",
+            "42",
+            "--page-size",
+            "25",
+        ]))
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            parsed,
+            crate::admin_cli::Request {
+                endpoint: Some("127.0.0.1:50052".parse().unwrap()),
+                session_file: Some(std::path::PathBuf::from("/tmp/tok")),
+                action: crate::admin_cli::Action::LogsList {
+                    after: Some(database::types::AdminLogId::from_positive(42).unwrap()),
+                    page_size: Some(database::queries::admin_logs::PageSize::new(25).unwrap()),
+                },
+            }
+        );
+        let swapped = crate::admin_cli::parse(&words(&[
+            "--session-file",
+            "/tmp/tok",
+            "--endpoint",
+            "127.0.0.1:50052",
+            "logs",
+            "list",
+            "--page-size",
+            "25",
+            "--after",
+            "42",
+        ]))
+        .unwrap()
+        .unwrap();
+        assert_eq!(swapped, parsed);
+
+        assert!(crate::admin_cli::parse(&words(&["--endpoint"])).unwrap().is_err());
+        assert!(crate::admin_cli::parse(&words(&["--endpoint", "bad"])).unwrap().is_err());
+        assert!(
+            crate::admin_cli::parse(&words(&[
+                "--endpoint",
+                "127.0.0.1:50052",
+                "--endpoint",
+                "127.0.0.1:50053",
+                "whoami",
+            ]))
+            .unwrap()
+            .is_err()
+        );
+        assert!(crate::admin_cli::parse(&words(&["--session-file"])).unwrap().is_err());
+        assert!(
+            crate::admin_cli::parse(&words(&["--session-file", "", "whoami"])).unwrap().is_err()
+        );
+        assert!(
+            crate::admin_cli::parse(&words(&[
+                "--session-file",
+                "/tmp/a",
+                "--session-file",
+                "/tmp/b",
+                "whoami",
+            ]))
+            .unwrap()
+            .is_err()
+        );
+        assert!(crate::admin_cli::parse(&words(&["unknown"])).is_none());
+        assert!(crate::admin_cli::parse(&words(&[])).is_none());
+
+        assert_eq!(
+            crate::admin_cli::parse(&words(&["sign-in", "a@b.c"])).unwrap().unwrap().action,
+            crate::admin_cli::Action::SignIn { email: "a@b.c".to_owned() }
+        );
+        assert!(crate::admin_cli::parse(&words(&["sign-in", "-x"])).unwrap().is_err());
+        assert!(crate::admin_cli::parse(&words(&["sign-in"])).unwrap().is_err());
+
+        for (cmd, expected) in [
+            ("sign-out", crate::admin_cli::Action::SignOut),
+            ("change-password", crate::admin_cli::Action::ChangePassword),
+            ("whoami", crate::admin_cli::Action::WhoAmI),
+        ] {
+            assert_eq!(crate::admin_cli::parse(&words(&[cmd])).unwrap().unwrap().action, expected);
+            assert!(crate::admin_cli::parse(&words(&[cmd, "extra"])).unwrap().is_err());
+        }
+
+        assert_eq!(
+            crate::admin_cli::parse(&words(&["totp", "enrol"])).unwrap().unwrap().action,
+            crate::admin_cli::Action::TotpEnrol
+        );
+        assert_eq!(
+            crate::admin_cli::parse(&words(&["totp", "confirm"])).unwrap().unwrap().action,
+            crate::admin_cli::Action::TotpConfirm
+        );
+        assert_eq!(
+            crate::admin_cli::parse(&words(&["totp", "remove"])).unwrap().unwrap().action,
+            crate::admin_cli::Action::TotpRemove
+        );
+        assert!(crate::admin_cli::parse(&words(&["totp", "bad"])).unwrap().is_err());
+
+        let uid = "01955555-5555-7555-8555-555555555555";
+        let method = "/serialmint.admin.v1.AdminService/ListKeysets";
+        assert_eq!(
+            crate::admin_cli::parse(&words(&["permissions", "list", uid])).unwrap().unwrap().action,
+            crate::admin_cli::Action::PermissionsList { public_id: uid.to_owned(), after: None }
+        );
+        assert_eq!(
+            crate::admin_cli::parse(&words(&["permissions", "list", uid, "--after", "9"]))
+                .unwrap()
+                .unwrap()
+                .action,
+            crate::admin_cli::Action::PermissionsList { public_id: uid.to_owned(), after: Some(9) }
+        );
+        assert!(crate::admin_cli::parse(&words(&["permissions"])).unwrap().is_err());
+        assert!(crate::admin_cli::parse(&words(&["permissions", "list"])).unwrap().is_err());
+        assert!(
+            crate::admin_cli::parse(&words(&["permissions", "list", uid, "--bad", "1"]))
+                .unwrap()
+                .is_err()
+        );
+        assert_eq!(
+            crate::admin_cli::parse(&words(&["permissions", "grant", uid, method]))
+                .unwrap()
+                .unwrap()
+                .action,
+            crate::admin_cli::Action::PermissionsGrant {
+                public_id: uid.to_owned(),
+                method: method.to_owned(),
+                expires_at: None,
+            }
+        );
+        assert_eq!(
+            crate::admin_cli::parse(&words(&["permissions", "grant", uid, method, "--never"]))
+                .unwrap()
+                .unwrap()
+                .action,
+            crate::admin_cli::Action::PermissionsGrant {
+                public_id: uid.to_owned(),
+                method: method.to_owned(),
+                expires_at: None,
+            }
+        );
+        let grant = crate::admin_cli::parse(&words(&[
+            "permissions",
+            "grant",
+            uid,
+            method,
+            "--expires-at",
+            "2027-01-01T00:00:00Z",
+        ]))
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            grant.action,
+            crate::admin_cli::Action::PermissionsGrant {
+                public_id: uid.to_owned(),
+                method: method.to_owned(),
+                expires_at: Some(prost_types::Timestamp { seconds: 1_798_761_600, nanos: 0 }),
+            }
+        );
+        let grant_unix = crate::admin_cli::parse(&words(&[
+            "permissions",
+            "grant",
+            uid,
+            method,
+            "--expires-at",
+            "1800000000",
+        ]))
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            grant_unix.action,
+            crate::admin_cli::Action::PermissionsGrant {
+                public_id: uid.to_owned(),
+                method: method.to_owned(),
+                expires_at: Some(prost_types::Timestamp { seconds: 1_800_000_000, nanos: 0 }),
+            }
+        );
+        assert!(crate::admin_cli::parse(&words(&["permissions", "grant", uid])).unwrap().is_err());
+        assert!(
+            crate::admin_cli::parse(&words(&["permissions", "grant", uid, method, "--bad"]))
+                .unwrap()
+                .is_err()
+        );
+        assert!(
+            crate::admin_cli::parse(&words(&[
+                "permissions",
+                "grant",
+                uid,
+                method,
+                "--bad",
+                "1800000000",
+            ]))
+            .unwrap()
+            .is_err()
+        );
+        assert_eq!(
+            crate::admin_cli::parse(&words(&["permissions", "revoke", uid, method]))
+                .unwrap()
+                .unwrap()
+                .action,
+            crate::admin_cli::Action::PermissionsRevoke {
+                public_id: uid.to_owned(),
+                method: method.to_owned(),
+            }
+        );
+        assert!(crate::admin_cli::parse(&words(&["permissions", "revoke", uid])).unwrap().is_err());
+        assert!(crate::admin_cli::parse(&words(&["permissions", "bad"])).unwrap().is_err());
+
+        assert_eq!(
+            crate::admin_cli::parse(&words(&["crons", "list"])).unwrap().unwrap().action,
+            crate::admin_cli::Action::CronsList
+        );
+        assert_eq!(
+            crate::admin_cli::parse(&words(&["crons", "enable", "k"])).unwrap().unwrap().action,
+            crate::admin_cli::Action::CronsEnable { key: "k".to_owned() }
+        );
+        assert_eq!(
+            crate::admin_cli::parse(&words(&["crons", "disable", "k"])).unwrap().unwrap().action,
+            crate::admin_cli::Action::CronsDisable { key: "k".to_owned() }
+        );
+        assert!(crate::admin_cli::parse(&words(&["crons", "bad"])).unwrap().is_err());
+        assert!(crate::admin_cli::parse(&words(&["crons", "bad", "k"])).unwrap().is_err());
+
+        assert_eq!(
+            crate::admin_cli::parse(&words(&["keysets", "list"])).unwrap().unwrap().action,
+            crate::admin_cli::Action::KeysetsList
+        );
+        let rotate = crate::admin_cli::parse(&words(&[
+            "keysets",
+            "rotate",
+            "--unit",
+            "sat",
+            "--input-fee",
+            "100",
+        ]))
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            rotate.action,
+            crate::admin_cli::Action::KeysetsRotate {
+                input_fee_ppk: Some(
+                    database::queries::keysets::InputFeePartsPerThousand::new(100).unwrap()
+                ),
+            }
+        );
+        let rotate_swapped = crate::admin_cli::parse(&words(&[
+            "keysets",
+            "rotate",
+            "--input-fee",
+            "100",
+            "--unit",
+            "sat",
+        ]))
+        .unwrap()
+        .unwrap();
+        assert_eq!(rotate_swapped.action, rotate.action);
+        assert!(crate::admin_cli::parse(&words(&["keysets"])).unwrap().is_err());
+        assert!(crate::admin_cli::parse(&words(&["keysets", "bad"])).unwrap().is_err());
+        assert!(
+            crate::admin_cli::parse(&words(&["keysets", "rotate", "--unit", "usd"]))
+                .unwrap()
+                .is_err()
+        );
+        assert!(
+            crate::admin_cli::parse(&words(&[
+                "keysets", "rotate", "--unit", "sat", "--unit", "sat",
+            ]))
+            .unwrap()
+            .is_err()
+        );
+        assert!(
+            crate::admin_cli::parse(&words(&["keysets", "rotate", "--unit"])).unwrap().is_err()
+        );
+        assert!(
+            crate::admin_cli::parse(&words(&["keysets", "rotate", "--input-fee"]))
+                .unwrap()
+                .is_err()
+        );
+        assert!(
+            crate::admin_cli::parse(&words(&["keysets", "rotate", "--input-fee", "100001"]))
+                .unwrap()
+                .is_err()
+        );
+        assert!(
+            crate::admin_cli::parse(&words(&[
+                "keysets",
+                "rotate",
+                "--input-fee",
+                "10",
+                "--input-fee",
+                "20",
+            ]))
+            .unwrap()
+            .is_err()
+        );
+        assert!(
+            crate::admin_cli::parse(&words(&["keysets", "rotate", "--extra"])).unwrap().is_err()
+        );
+
+        assert!(crate::admin_cli::parse(&words(&["logs"])).unwrap().is_err());
+        assert!(crate::admin_cli::parse(&words(&["logs", "bad"])).unwrap().is_err());
+        assert!(crate::admin_cli::parse(&words(&["logs", "list", "--after"])).unwrap().is_err());
+        assert!(
+            crate::admin_cli::parse(&words(&["logs", "list", "--after", "1", "--after", "2"]))
+                .unwrap()
+                .is_err()
+        );
+        assert!(
+            crate::admin_cli::parse(&words(&["logs", "list", "--page-size"])).unwrap().is_err()
+        );
+        assert!(
+            crate::admin_cli::parse(&words(&[
+                "logs",
+                "list",
+                "--page-size",
+                "5",
+                "--page-size",
+                "6",
+            ]))
+            .unwrap()
+            .is_err()
+        );
+        assert!(crate::admin_cli::parse(&words(&["logs", "list", "--bad"])).unwrap().is_err());
+
+        assert_eq!(
+            crate::admin_cli::parse(&words(&["melts", "list-pending"])).unwrap().unwrap().action,
+            crate::admin_cli::Action::MeltsListPending { after: None }
+        );
+        assert_eq!(
+            crate::admin_cli::parse(&words(&[
+                "melts",
+                "list-pending",
+                "--after-seconds",
+                "10",
+                "--after-nanos",
+                "5",
+                "--after-id",
+                "3",
+            ]))
+            .unwrap()
+            .unwrap()
+            .action,
+            crate::admin_cli::Action::MeltsListPending {
+                after: Some(crate::admin_cli::MeltCursor { seconds: 10, nanos: 5, id: 3 }),
+            }
+        );
+        assert_eq!(
+            crate::admin_cli::parse(&words(&[
+                "melts",
+                "list-pending",
+                "--after-nanos",
+                "5",
+                "--after-id",
+                "3",
+                "--after-seconds",
+                "10",
+            ]))
+            .unwrap()
+            .unwrap()
+            .action,
+            crate::admin_cli::Action::MeltsListPending {
+                after: Some(crate::admin_cli::MeltCursor { seconds: 10, nanos: 5, id: 3 }),
+            }
+        );
+        assert_eq!(
+            crate::admin_cli::parse(&words(&[
+                "melts",
+                "list-pending",
+                "--after-id",
+                "3",
+                "--after-seconds",
+                "10",
+            ]))
+            .unwrap()
+            .unwrap()
+            .action,
+            crate::admin_cli::Action::MeltsListPending {
+                after: Some(crate::admin_cli::MeltCursor { seconds: 10, nanos: 0, id: 3 }),
+            }
+        );
+        assert_eq!(
+            crate::admin_cli::parse(&words(&[
+                "melts",
+                "list-pending",
+                "--after-id",
+                "3",
+                "--after-seconds",
+                "0",
+            ]))
+            .unwrap()
+            .unwrap()
+            .action,
+            crate::admin_cli::Action::MeltsListPending {
+                after: Some(crate::admin_cli::MeltCursor { seconds: 0, nanos: 0, id: 3 }),
+            }
+        );
+        assert!(crate::admin_cli::parse(&words(&["melts"])).unwrap().is_err());
+        assert!(crate::admin_cli::parse(&words(&["melts", "bad"])).unwrap().is_err());
+        assert!(
+            crate::admin_cli::parse(&words(&["melts", "list-pending", "--after-seconds", "-1"]))
+                .unwrap()
+                .is_err()
+        );
+        assert!(
+            crate::admin_cli::parse(&words(&[
+                "melts",
+                "list-pending",
+                "--after-seconds",
+                "1",
+                "--after-seconds",
+                "2",
+                "--after-id",
+                "3",
+            ]))
+            .unwrap()
+            .is_err()
+        );
+        assert!(
+            crate::admin_cli::parse(&words(&["melts", "list-pending", "--after-nanos", "-1"]))
+                .unwrap()
+                .is_err()
+        );
+        assert!(
+            crate::admin_cli::parse(&words(&[
+                "melts",
+                "list-pending",
+                "--after-nanos",
+                "1000000000",
+            ]))
+            .unwrap()
+            .is_err()
+        );
+        assert!(
+            crate::admin_cli::parse(&words(&[
+                "melts",
+                "list-pending",
+                "--after-seconds",
+                "1",
+                "--after-nanos",
+                "1",
+                "--after-nanos",
+                "2",
+                "--after-id",
+                "3",
+            ]))
+            .unwrap()
+            .is_err()
+        );
+        assert!(
+            crate::admin_cli::parse(&words(&["melts", "list-pending", "--after-id", "0"]))
+                .unwrap()
+                .is_err()
+        );
+        assert!(
+            crate::admin_cli::parse(&words(&[
+                "melts",
+                "list-pending",
+                "--after-seconds",
+                "1",
+                "--after-id",
+                "2",
+                "--after-id",
+                "3",
+            ]))
+            .unwrap()
+            .is_err()
+        );
+        assert!(
+            crate::admin_cli::parse(&words(&["melts", "list-pending", "--after-seconds", "10"]))
+                .unwrap()
+                .is_err()
+        );
+        assert!(
+            crate::admin_cli::parse(&words(&["melts", "list-pending", "--after-seconds"]))
+                .unwrap()
+                .is_err()
+        );
+        assert!(
+            crate::admin_cli::parse(&words(&["melts", "list-pending", "--after-nanos"]))
+                .unwrap()
+                .is_err()
+        );
+        assert!(
+            crate::admin_cli::parse(&words(&["melts", "list-pending", "--after-id"]))
+                .unwrap()
+                .is_err()
+        );
+        assert!(
+            crate::admin_cli::parse(&words(&["melts", "list-pending", "--extra"]))
+                .unwrap()
+                .is_err()
+        );
+
+        assert_eq!(
+            crate::admin_cli::parse(&words(&[
+                "messages",
+                "list-dead",
+                "--address",
+                "melt",
+                "--after",
+                "7",
+            ]))
+            .unwrap()
+            .unwrap()
+            .action,
+            crate::admin_cli::Action::MessagesListDead {
+                address: Some("melt".to_owned()),
+                after: Some(7),
+            }
+        );
+        assert_eq!(
+            crate::admin_cli::parse(&words(&[
+                "messages",
+                "list-dead",
+                "--after",
+                "7",
+                "--address",
+                "melt",
+            ]))
+            .unwrap()
+            .unwrap()
+            .action,
+            crate::admin_cli::Action::MessagesListDead {
+                address: Some("melt".to_owned()),
+                after: Some(7),
+            }
+        );
+        assert_eq!(
+            crate::admin_cli::parse(&words(&["messages", "revive", "9"])).unwrap().unwrap().action,
+            crate::admin_cli::Action::MessagesRevive { id: 9 }
+        );
+        assert!(crate::admin_cli::parse(&words(&["messages"])).unwrap().is_err());
+        assert!(crate::admin_cli::parse(&words(&["messages", "bad"])).unwrap().is_err());
+        assert!(
+            crate::admin_cli::parse(&words(&["messages", "list-dead", "--address"]))
+                .unwrap()
+                .is_err()
+        );
+        assert!(
+            crate::admin_cli::parse(&words(&["messages", "list-dead", "--after"]))
+                .unwrap()
+                .is_err()
+        );
+        assert!(
+            crate::admin_cli::parse(&words(&["messages", "list-dead", "--extra"]))
+                .unwrap()
+                .is_err()
+        );
+        assert!(
+            crate::admin_cli::parse(&words(&[
+                "messages",
+                "list-dead",
+                "--address",
+                "a",
+                "--address",
+                "b",
+            ]))
+            .unwrap()
+            .is_err()
+        );
+        assert!(
+            crate::admin_cli::parse(&words(&["messages", "list-dead", "--after", "0"]))
+                .unwrap()
+                .is_err()
+        );
+        assert!(
+            crate::admin_cli::parse(&words(&[
+                "messages",
+                "list-dead",
+                "--after",
+                "1",
+                "--after",
+                "2",
+            ]))
+            .unwrap()
+            .is_err()
+        );
+        assert!(crate::admin_cli::parse(&words(&["messages", "revive"])).unwrap().is_err());
+        assert!(crate::admin_cli::parse(&words(&["messages", "revive", "0"])).unwrap().is_err());
+        assert!(crate::admin_cli::parse(&words(&["messages", "revive", "-1"])).unwrap().is_err());
+    }
+
+    #[test]
+    fn helpers_format_parse_and_handle_tokens_correctly() {
+        assert!(crate::admin_cli::parse_timestamp("2027-01-01T00:00:00").is_err());
+        assert!(crate::admin_cli::parse_timestamp("2027-01-01 00:00:00Z").is_err());
+        assert!(crate::admin_cli::parse_timestamp("2027-01T00:00:00Z").is_err());
+        assert!(crate::admin_cli::parse_timestamp("2027-01-01T00:00Z").is_err());
+        assert!(crate::admin_cli::parse_timestamp("2027-13-01T00:00:00Z").is_err());
+        assert!(crate::admin_cli::parse_timestamp("2027-1-1T00:00:00Z").is_err());
+        assert!(crate::admin_cli::parse_timestamp("+2027-01-01T00:00:00Z").is_err());
+        assert!(crate::admin_cli::parse_timestamp("999999999999999999").is_err());
+
+        let mut crlf = "hello\r\n".to_owned();
+        crate::admin_cli::trim_line_ending(&mut crlf);
+        assert_eq!(crlf, "hello");
+        let mut lf = "world\n".to_owned();
+        crate::admin_cli::trim_line_ending(&mut lf);
+        assert_eq!(lf, "world");
+
+        assert_eq!(crate::admin_cli::encode_hex(&[]), "");
+        assert_eq!(crate::admin_cli::encode_hex(&[0x00, 0x0a, 0xfe, 0xff]), "000afeff");
+
+        assert_eq!(crate::admin_cli::format_timestamp(None), "-");
+        assert_eq!(
+            crate::admin_cli::format_timestamp(Some(&prost_types::Timestamp {
+                seconds: 1_700_000_000,
+                nanos: 500_000_000,
+            })),
+            "2023-11-14T22:13:20.5Z"
+        );
+        assert_eq!(crate::admin_cli::format_duration(None), "-");
+        assert_eq!(
+            crate::admin_cli::format_duration(Some(&prost_types::Duration {
+                seconds: 5,
+                nanos: 0,
+            })),
+            "5s"
+        );
+        assert_eq!(
+            crate::admin_cli::format_duration(Some(&prost_types::Duration {
+                seconds: 5,
+                nanos: 123,
+            })),
+            "5.000000123s"
+        );
+        assert_eq!(
+            crate::admin_cli::format_duration(Some(&prost_types::Duration {
+                seconds: -1,
+                nanos: -500_000_000,
+            })),
+            "-1.500000000s"
+        );
+        assert_eq!(
+            crate::admin_cli::format_duration(Some(&prost_types::Duration {
+                seconds: 0,
+                nanos: 0,
+            })),
+            "0s"
+        );
+        assert_eq!(
+            crate::admin_cli::format_duration(Some(&prost_types::Duration {
+                seconds: -2,
+                nanos: 0,
+            })),
+            "-2s"
+        );
+        assert_eq!(
+            crate::admin_cli::format_duration(Some(&prost_types::Duration {
+                seconds: 0,
+                nanos: -500_000_000,
+            })),
+            "-0.500000000s"
+        );
+        assert_eq!(
+            crate::admin_cli::session_parent_dir(std::path::Path::new("session.token")),
+            None
+        );
+        assert_eq!(
+            crate::admin_cli::session_parent_dir(std::path::Path::new("/a/session.token")),
+            Some(std::path::Path::new("/a"))
+        );
+        assert_eq!(
+            crate::admin_cli::format_status(&tonic::Status::invalid_argument("bad")),
+            "Client specified an invalid argument: bad"
+        );
+
+        let dir = std::env::temp_dir().join("serialmint-cli-helpers-test");
+        let nested = dir.join("nested");
+        let token_file = nested.join("session.token");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(crate::admin_cli::read_session_token(&token_file).is_err());
+        crate::admin_cli::remove_session_token(&token_file).unwrap();
+        assert!(crate::admin_cli::write_session_token(&token_file, "").is_err());
+        crate::admin_cli::write_session_token(&token_file, "tok-123").unwrap();
+        assert_eq!(crate::admin_cli::read_session_token(&token_file).unwrap().as_str(), "tok-123");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let nested_mode = std::fs::metadata(&nested).unwrap().permissions().mode() & 0o777;
+            assert_eq!(nested_mode, 0o700);
+            let existing = dir.join("existing");
+            std::fs::create_dir_all(&existing).unwrap();
+            std::fs::set_permissions(&existing, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let existing_token = existing.join("session.token");
+            crate::admin_cli::write_session_token(&existing_token, "tok-456").unwrap();
+            let existing_mode = std::fs::metadata(&existing).unwrap().permissions().mode() & 0o777;
+            assert_eq!(existing_mode, 0o755);
+            let file_mode =
+                std::fs::metadata(&existing_token).unwrap().permissions().mode() & 0o777;
+            assert_eq!(file_mode, 0o600);
+            let target = existing.join("victim.txt");
+            std::fs::write(&target, "keep").unwrap();
+            let link = existing.join("link.token");
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            assert!(crate::admin_cli::write_session_token(&link, "tok-789").is_err());
+            assert_eq!(std::fs::read_to_string(&target).unwrap(), "keep");
+        }
+        std::fs::write(&token_file, "").unwrap();
+        assert!(crate::admin_cli::read_session_token(&token_file).is_err());
+        let max_token = "a".repeat(crate::admin_cli::SESSION_TOKEN_FILE_BYTES_MAX);
+        std::fs::write(&token_file, &max_token).unwrap();
+        assert_eq!(crate::admin_cli::read_session_token(&token_file).unwrap().as_str(), max_token);
+        std::fs::write(&token_file, vec![b'a'; crate::admin_cli::SESSION_TOKEN_FILE_BYTES_MAX + 1])
+            .unwrap();
+        assert!(crate::admin_cli::read_session_token(&token_file).is_err());
+        let stat_err =
+            crate::admin_cli::write_session_token(&token_file.join("child"), "tok").unwrap_err();
+        assert!(stat_err.starts_with("stat "), "{stat_err}");
+        let pid = std::process::id();
+        let next_seq =
+            crate::admin_cli::TEMP_FILE_SEQUENCE.load(std::sync::atomic::Ordering::Relaxed);
+        let collider = dir.join(format!(".serialmint-admin-session.{pid}.{next_seq}.tmp"));
+        std::fs::write(&collider, "taken").unwrap();
+        let (created_tmp, tmp_file) = crate::admin_cli::create_temp_session_file(&dir).unwrap();
+        assert_ne!(created_tmp, collider);
+        drop(tmp_file);
+        let missing_err =
+            crate::admin_cli::create_temp_session_file(&dir.join("missing-dir")).unwrap_err();
+        assert!(missing_err.starts_with("open "), "{missing_err}");
+        assert!(crate::admin_cli::write_session_token(&dir, "tok-dir").is_err());
+        crate::admin_cli::remove_session_token(&token_file).unwrap();
+        assert!(!token_file.exists());
+        assert!(crate::admin_cli::remove_session_token(&dir).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let exact_line = vec![b'x'; crate::admin_cli::PROMPT_LINE_BYTES_MAX];
+        let mut exact_in = std::io::Cursor::new(exact_line.as_slice());
+        assert_eq!(
+            crate::admin_cli::read_bounded_line(&mut exact_in, "Password").unwrap().len(),
+            crate::admin_cli::PROMPT_LINE_BYTES_MAX
+        );
+        let oversized = vec![b'x'; crate::admin_cli::PROMPT_LINE_BYTES_MAX + 1];
+        let mut oversized_in = std::io::Cursor::new(oversized.as_slice());
+        assert!(crate::admin_cli::read_bounded_line(&mut oversized_in, "Password").is_err());
+
+        let guard = crate::admin_cli::EchoGuard::disable(false).unwrap();
+        assert!(!guard.active);
+        if !std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+            assert!(crate::admin_cli::EchoGuard::disable(true).is_err());
+        }
+
+        let mut empty_in = std::io::Cursor::new(b"".as_slice());
+        let mut out = Vec::new();
+        let mut prompt = Vec::new();
+        let mut io = crate::admin_cli::Io {
+            input: &mut empty_in,
+            out: &mut out,
+            prompt: &mut prompt,
+            tty: false,
+        };
+        assert!(io.prompt_secret("Password").is_err());
+        assert!(io.prompt_line("Confirm").is_err());
+
+        for (raw, expect_totp) in [
+            (&b"123456\n"[..], true),
+            (&b"ABCDEF\n"[..], false),
+            (&b"12345\n"[..], false),
+            (&b"ABCD-EFGH\n"[..], false),
+        ] {
+            let mut input = std::io::Cursor::new(raw);
+            let mut io_factor = crate::admin_cli::Io {
+                input: &mut input,
+                out: &mut out,
+                prompt: &mut prompt,
+                tty: false,
+            };
+            let factor = crate::admin_cli::prompt_second_factor(&mut io_factor).unwrap();
+            if expect_totp {
+                assert!(matches!(factor, crate::admin_cli::SecondFactor::Totp(_)));
+            } else {
+                assert!(matches!(factor, crate::admin_cli::SecondFactor::Recovery(_)));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn run_fails_when_endpoint_is_unreachable() {
+        let missing = std::env::temp_dir().join("serialmint-cli-run-missing.token");
+        let _ = std::fs::remove_file(&missing);
+        let request = crate::admin_cli::Request {
+            endpoint: Some("127.0.0.1:1".parse().unwrap()),
+            session_file: Some(missing),
+            action: crate::admin_cli::Action::WhoAmI,
+        };
+        assert!(crate::admin_cli::run(request).await.is_err());
+    }
+
+    async fn run_cli(
+        endpoint: std::net::SocketAddr,
+        session_file: &std::path::Path,
+        args: &[&str],
+        stdin_text: &str,
+    ) -> Result<(String, String), String> {
+        let parsed = crate::admin_cli::parse(&words(args)).unwrap()?;
+        let mut input = std::io::Cursor::new(stdin_text.as_bytes());
+        let mut out = Vec::new();
+        let mut prompt = Vec::new();
+        let mut io = crate::admin_cli::Io {
+            input: &mut input,
+            out: &mut out,
+            prompt: &mut prompt,
+            tty: false,
+        };
+        crate::admin_cli::run_with_io(endpoint, session_file, parsed.action, &mut io).await?;
+        Ok((String::from_utf8(out).unwrap(), String::from_utf8(prompt).unwrap()))
+    }
+
+    #[tokio::test]
+    async fn end_to_end_solo_bootstrap_cli_workflow_and_secret_safety() {
+        let served = crate::testing::Served::start().await.unwrap();
+        let endpoint: std::net::SocketAddr =
+            served.admin_url.strip_prefix("http://").unwrap().parse().unwrap();
+        let (database, close_pool) = database_runtime::Database::build(
+            served.test_database.database_url(),
+            crate::databases::COMMAND,
+        );
+        let pool = database.pool();
+        let cipher = seal::testing::cipher();
+        let indexes = blind_index::testing::indexes();
+        let hasher = password::Hasher::new(std::num::NonZeroU8::MIN);
+        let host =
+            database::queries::admin_users::Host::try_from("serialmint-e2e-0".to_owned()).unwrap();
+        let email = features::admins::Email::try_from("solo@example.com".to_owned()).unwrap();
+
+        let features::admins::PrepareSoloOutcome::Prepared(prepared) = database::within(
+            database::Budget::of(1),
+            features::admins::prepare_solo(&pool, &hasher, &cipher, &indexes, &email),
+        )
+        .await
+        .unwrap() else {
+            panic!("expected Prepared");
+        };
+        let initial_password = prepared.password().expose().to_owned();
+        let features::admins::CreateSoloOutcome::Created(created) = database::within(
+            database::Budget::of(1),
+            features::admins::create_solo(&pool, prepared, &host),
+        )
+        .await
+        .unwrap() else {
+            panic!("expected Created");
+        };
+        let expected_public_id = (*created.public_id).to_string();
+        close_pool.close();
+
+        let session_path =
+            std::env::temp_dir().join(format!("serialmint-cli-e2e-{}.token", *created.public_id));
+        let _ = std::fs::remove_file(&session_path);
+
+        let (out, _) = run_cli(
+            endpoint,
+            &session_path,
+            &["sign-in", "solo@example.com"],
+            &format!("{initial_password}\n\n"),
+        )
+        .await
+        .unwrap();
+        assert!(out.contains("signed in"), "{out}");
+        assert!(out.contains("password_must_change: true"), "{out}");
+        assert!(!out.contains(&initial_password), "{out}");
+        let saved_token = std::fs::read_to_string(&session_path).unwrap().trim().to_owned();
+        assert_ne!(saved_token, "");
+        assert!(!out.contains(&saved_token), "{out}");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&session_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        let new_password = "correct horse battery staple 42!";
+        let mismatch = run_cli(
+            endpoint,
+            &session_path,
+            &["change-password"],
+            &format!("{initial_password}\n{new_password}\ndifferent\n"),
+        )
+        .await
+        .unwrap_err();
+        assert!(mismatch.contains("did not match"), "{mismatch}");
+
+        let (out, _) = run_cli(
+            endpoint,
+            &session_path,
+            &["change-password"],
+            &format!("{initial_password}\n{new_password}\n{new_password}\n\n"),
+        )
+        .await
+        .unwrap();
+        assert!(out.contains("password changed"), "{out}");
+        assert!(!out.contains(&initial_password), "{out}");
+        assert!(!out.contains(new_password), "{out}");
+
+        let (out, _) = run_cli(endpoint, &session_path, &["whoami"], "").await.unwrap();
+        assert!(out.contains(&expected_public_id), "{out}");
+
+        let (out, _) =
+            run_cli(endpoint, &session_path, &["permissions", "list", &expected_public_id], "")
+                .await
+                .unwrap();
+        assert!(out.contains("ListKeysets"), "{out}");
+        assert!(out.contains("ListAdminLogs"), "{out}");
+        assert!(out.contains(" at_creation"), "{out}");
+
+        let (out, _) = run_cli(endpoint, &session_path, &["totp", "enrol"], "").await.unwrap();
+        let uri = out.trim().strip_prefix("otpauth_uri: ").unwrap().to_owned();
+        let totp_secret = totp::testing::secret_of_uri(&uri);
+        let now_step =
+            totp::Step::at(i64::try_from(serialmint::clock::unix_seconds()).unwrap()).unwrap();
+        let confirm_code = totp::testing::code_text(&totp_secret, now_step);
+
+        let (out, _) = run_cli(
+            endpoint,
+            &session_path,
+            &["totp", "confirm"],
+            &format!("{new_password}\n{confirm_code}\n"),
+        )
+        .await
+        .unwrap();
+        assert!(out.contains("totp confirmed"), "{out}");
+        assert!(!out.contains(new_password), "{out}");
+        assert!(!out.contains(&confirm_code), "{out}");
+
+        let (out, _) = run_cli(endpoint, &session_path, &["crons", "list"], "").await.unwrap();
+        let first_cron_key =
+            out.lines().next().unwrap().split_whitespace().next().unwrap().to_owned();
+        let (out, _) = run_cli(endpoint, &session_path, &["crons", "enable", &first_cron_key], "")
+            .await
+            .unwrap();
+        assert!(out.contains("enabled"), "{out}");
+        let (out, _) = run_cli(endpoint, &session_path, &["crons", "list"], "").await.unwrap();
+        assert!(out.contains("enabled at="), "{out}");
+        let (out, _) = run_cli(endpoint, &session_path, &["crons", "disable", &first_cron_key], "")
+            .await
+            .unwrap();
+        assert!(out.contains("disabled"), "{out}");
+        let (out, _) = run_cli(endpoint, &session_path, &["crons", "list"], "").await.unwrap();
+        assert!(out.contains("disabled at="), "{out}");
+
+        let (out, _) = run_cli(endpoint, &session_path, &["keysets", "list"], "").await.unwrap();
+        assert!(out.contains("unit=sat"), "{out}");
+        assert!(out.contains("state=active"), "{out}");
+        let initial_keyset_id =
+            out.lines().next().unwrap().split_whitespace().next().unwrap().to_owned();
+
+        let aborted =
+            run_cli(endpoint, &session_path, &["keysets", "rotate"], "no\n").await.unwrap_err();
+        assert!(aborted.contains("aborted"), "{aborted}");
+
+        let next_step = totp::Step::new(now_step.get() + 1);
+        let rotate_code = totp::testing::code_text(&totp_secret, next_step);
+        let (out, prompt) = run_cli(
+            endpoint,
+            &session_path,
+            &["keysets", "rotate", "--input-fee", "50"],
+            &format!("yes\n{new_password}\n{rotate_code}\n"),
+        )
+        .await
+        .unwrap();
+        assert!(prompt.contains(&initial_keyset_id), "{prompt}");
+        assert!(out.contains("rotated to "), "{out}");
+        assert!(out.contains("index=1 fee_ppk=50"), "{out}");
+        assert!(!out.contains(new_password), "{out}");
+        assert!(!out.contains(&rotate_code), "{out}");
+
+        let (out, _) = run_cli(endpoint, &session_path, &["keysets", "list"], "").await.unwrap();
+        assert!(out.contains("state=active"), "{out}");
+        assert!(out.contains("state=inactive"), "{out}");
+        assert!(out.contains("deactivated_at="), "{out}");
+        let rotated_keyset_id = out
+            .lines()
+            .find(|line| line.contains("state=active"))
+            .unwrap()
+            .split_whitespace()
+            .next()
+            .unwrap()
+            .to_owned();
+        assert_ne!(rotated_keyset_id, initial_keyset_id);
+        let parsed = crate::admin_cli::parse(&words(&["keysets", "rotate"])).unwrap().unwrap();
+        let mut abort_stdin = std::io::Cursor::new(b"no\n".as_slice());
+        let mut abort_out = Vec::new();
+        let mut abort_prompt = Vec::new();
+        let mut abort_io = crate::admin_cli::Io {
+            input: &mut abort_stdin,
+            out: &mut abort_out,
+            prompt: &mut abort_prompt,
+            tty: false,
+        };
+        assert!(
+            crate::admin_cli::run_with_io(endpoint, &session_path, parsed.action, &mut abort_io)
+                .await
+                .is_err()
+        );
+        let abort_prompt = String::from_utf8(abort_prompt).unwrap();
+        assert!(abort_prompt.contains(&rotated_keyset_id), "{abort_prompt}");
+
+        let zero_page = run_cli(endpoint, &session_path, &["logs", "list", "--page-size", "0"], "")
+            .await
+            .unwrap_err();
+        assert!(zero_page.contains("page_size"), "{zero_page}");
+        let over_page =
+            run_cli(endpoint, &session_path, &["logs", "list", "--page-size", "101"], "")
+                .await
+                .unwrap_err();
+        assert!(over_page.contains("page_size"), "{over_page}");
+        let zero_after = run_cli(endpoint, &session_path, &["logs", "list", "--after", "0"], "")
+            .await
+            .unwrap_err();
+        assert!(zero_after.contains("after"), "{zero_after}");
+        let neg_after = run_cli(endpoint, &session_path, &["logs", "list", "--after", "-1"], "")
+            .await
+            .unwrap_err();
+        assert!(neg_after.contains("after"), "{neg_after}");
+
+        let raw_channel = tonic::transport::Endpoint::from_shared(format!("http://{endpoint}"))
+            .unwrap()
+            .connect()
+            .await
+            .unwrap();
+        let mut raw_client =
+            crate::proto::admin::admin_service_client::AdminServiceClient::new(raw_channel);
+        let raw_token = zeroize::Zeroizing::new(saved_token.clone());
+        for (after, page_size, expected_field) in [
+            (None, Some(0), "page_size"),
+            (None, Some(101), "page_size"),
+            (Some(0), None, "after"),
+            (Some(-1), None, "after"),
+        ] {
+            let req = crate::admin_cli::authorized(
+                crate::proto::admin::ListAdminLogsRequest { after, page_size },
+                &raw_token,
+            )
+            .unwrap();
+            let err = raw_client.list_admin_logs(req).await.map(drop).unwrap_err();
+            assert_eq!(err.code(), tonic::Code::InvalidArgument);
+            assert!(err.message().contains(expected_field), "{}", err.message());
+        }
+
+        let (max_page, _) =
+            run_cli(endpoint, &session_path, &["logs", "list", "--page-size", "100"], "")
+                .await
+                .unwrap();
+        assert!(max_page.contains("method=/serialmint.admin.v1.AdminService/"), "{max_page}");
+        let (default_page, _) =
+            run_cli(endpoint, &session_path, &["logs", "list"], "").await.unwrap();
+        assert!(
+            default_page.contains("method=/serialmint.admin.v1.AdminService/"),
+            "{default_page}"
+        );
+
+        let (out, _) = run_cli(endpoint, &session_path, &["logs", "list", "--page-size", "3"], "")
+            .await
+            .unwrap();
+        assert!(out.contains("method=/serialmint.admin.v1.AdminService/"), "{out}");
+        let next_after =
+            out.lines().find_map(|line| line.strip_prefix("next_after: ")).unwrap().to_owned();
+        assert!(!out.contains(new_password), "{out}");
+        assert!(!out.contains(&saved_token), "{out}");
+
+        let (page_two, _) = run_cli(
+            endpoint,
+            &session_path,
+            &["logs", "list", "--after", &next_after, "--page-size", "10"],
+            "",
+        )
+        .await
+        .unwrap();
+        assert!(page_two.contains("method=/serialmint.admin.v1.AdminService/"), "{page_two}");
+
+        let (out, _) =
+            run_cli(endpoint, &session_path, &["melts", "list-pending"], "").await.unwrap();
+        assert_eq!(out, "");
+        let (out, _) =
+            run_cli(endpoint, &session_path, &["messages", "list-dead"], "").await.unwrap();
+        assert_eq!(out, "");
+        assert!(
+            run_cli(endpoint, &session_path, &["messages", "revive", "999999"], "").await.is_err()
+        );
+
+        let (out, _) = run_cli(endpoint, &session_path, &["sign-out"], "").await.unwrap();
+        assert!(out.contains("signed out"), "{out}");
+        assert!(!session_path.exists());
+
+        let after_sign_out = run_cli(endpoint, &session_path, &["whoami"], "").await;
+        assert!(after_sign_out.is_err());
+        assert!(run_cli(endpoint, &session_path, &["keysets", "list"], "").await.is_err());
+        assert!(run_cli(endpoint, &session_path, &["logs", "list"], "").await.is_err());
+    }
+}

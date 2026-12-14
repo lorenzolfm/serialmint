@@ -1,0 +1,217 @@
+# serialmint
+
+`serialmint` is a Bolt11 Cashu mint backed by PostgreSQL and LND.
+
+## Quickstart (Single-Node Deployment)
+
+### Prerequisites
+
+- PostgreSQL 18 (with `max_connections` sized for your pod count; see
+  [Single-Node Database Sizing](#single-node-database-sizing)).
+- An LND node reachable over HTTPS gRPC with its TLS certificate (`tls.cert`) and a macaroon
+  that has invoice permissions (`invoices:read`, `invoices:write`, `offchain:read`,
+  `offchain:write`).
+- Either the `serialmint` binary (built via `cargo build --release` or `nix build .#default`)
+  or the OCI image.
+
+### Configuration Precedence
+
+`serialmint` loads configuration from three layers in order of precedence:
+
+```text
+process environment  >  .env.override  >  .env
+```
+
+- `.env` provides local development defaults.
+- `.env.override` overrides keys in `.env` and may also define keys absent from `.env` (such as
+  `DATABASE_URL`).
+- Process environment variables override both files.
+- Secret keys passed via process environment are checked against the public placeholder values
+  in `.env` and rejected if they match.
+
+### Generate Secrets and Boot
+
+Create a `.env.override` file next to the tracked `.env` (when running without `.env`, such as the
+OCI image or a standalone binary, also set any required network, WebAuthn, and lifecycle variables
+not already provided by the image):
+
+```sh
+cat > .env.override <<EOF
+DATABASE_URL=postgres://serialmint:change-me@127.0.0.1:5432/serialmint
+CIPHER_KEY_SENSITIVE=$(openssl rand -base64 32)
+CIPHER_KEY_REGULAR=$(openssl rand -base64 32)
+CIPHER_KEY_TOTP=$(openssl rand -base64 32)
+CIPHER_KEY_ADMIN_LOG=$(openssl rand -base64 32)
+BLIND_INDEX_KEY=$(openssl rand -base64 64 | tr -d '\n')
+MINT_SEED=$(openssl rand -base64 64 | tr -d '\n')
+LND_ENDPOINT=https://127.0.0.1:10009
+LND_TLS_CERT=$(base64 < /path/to/lnd/tls.cert | tr -d '\n')
+LND_MACAROON=$(xxd -p -c 0 /path/to/lnd/mint.macaroon)
+EOF
+```
+
+Start the mint:
+
+```sh
+serialmint
+```
+
+On startup, `serialmint` validates all configuration variables at once, checks PostgreSQL
+connection capacity, runs pending database migrations, verifies encryption keys and mint
+keysets, probes LND (`ListInvoices` with `num_max_invoices=1`) to confirm TLS and macaroon
+validity, and only then binds the REST, gRPC, and admin gRPC sockets.
+
+## CLI Reference
+
+Run `serialmint --help` or `serialmint --version` without setting any environment variables:
+
+```sh
+serialmint --help
+serialmint --version
+serialmint admin --help
+serialmint admin create --help
+serialmint admin deactivate --help
+serialmint admin remove-passkeys --help
+```
+
+### Subcommands
+
+| Command | Stdin | Required Environment Variables |
+| --- | --- | --- |
+| `serialmint` | None | Full server configuration (see below) |
+| `serialmint admin create` | Admin email | `DATABASE_URL`, `BLIND_INDEX_KEY`, `CIPHER_KEY_*` |
+| `serialmint admin deactivate` | Admin email | `DATABASE_URL`, `BLIND_INDEX_KEY` |
+| `serialmint admin remove-passkeys` | Admin email | `DATABASE_URL`, `BLIND_INDEX_KEY` |
+
+Admin subcommands load only their scoped environment variables and do not require `MINT_SEED`,
+`LND_*`, socket bindings, or telemetry settings. They work on both Linux and macOS.
+
+Example:
+
+```sh
+printf 'admin@example.com\n' | serialmint admin create
+printf 'admin@example.com\n' | serialmint admin remove-passkeys
+printf 'admin@example.com\n' | serialmint admin deactivate
+```
+
+## Single-Node Database Sizing
+
+Each pod opens four connection pools (`public`, `admin`, `outbox`, `crons`) plus 3 non-pooled
+sessions (2 `LISTEN` channels + 1 leader advisory lock). One additional connection is reserved
+for admin CLI commands:
+
+```text
+required_connections = (public + admin + outbox + crons + 3) * PODS_MAX + 1
+```
+
+Defaults:
+
+- `PODS_MAX=1` (single-node default)
+- `DB_POOL_PUBLIC_MAX=9` (minimum `1`)
+- `DB_POOL_ADMIN_MAX=2` (minimum `1`)
+- `DB_POOL_OUTBOX_MAX=24` (minimum `24`)
+- `DB_POOL_CRONS_MAX=10` (minimum `9`)
+
+With defaults and `PODS_MAX=1`, startup requires `49` usable PostgreSQL connections (compared to
+`97` with `PODS_MAX=2`). For tighter single-node databases (for example, a 40-connection limit),
+set the optional pool overrides down to their minimums (`39` required connections):
+
+```sh
+PODS_MAX=1
+DB_POOL_PUBLIC_MAX=1
+DB_POOL_ADMIN_MAX=1
+DB_POOL_OUTBOX_MAX=24
+DB_POOL_CRONS_MAX=9
+```
+
+## Environment Variables
+
+### Network & Admin Server
+
+| Variable | Required | Default (`.env`) | Description |
+| --- | --- | --- | --- |
+| `GRPC_SOCKET` | Yes | `127.0.0.1:50051` | Public gRPC bind address (`ip:port`). |
+| `REST_SOCKET` | Yes | `127.0.0.1:8080` | Cashu REST/WebSocket bind address (`ip:port`). |
+| `ADMIN_GRPC_SOCKET` | Yes | `127.0.0.1:50052` | Admin gRPC bind address (`ip:port`). |
+| `ADMIN_HASHER_SLOTS` | Yes | `2` | Concurrent Argon2 password hashing slots (`1..=255`). |
+| `ADMIN_ERROR_FLOOR_MILLIS` | Yes | `1000` | Min auth error delay in ms (`0..=5000`). |
+| `TRUSTED_PROXIES` | Yes | `none` | Comma-separated CIDRs of trusted proxies, or `none`. |
+| `WEBAUTHN_RELYING_PARTY_ID` | Yes | `localhost` | WebAuthn relying party domain ID. |
+| `WEBAUTHN_ORIGIN` | Yes | `http://localhost` | WebAuthn expected origin URL. |
+
+### Database & Pool Sizing
+
+| Variable | Required | Default | Description |
+| --- | --- | --- | --- |
+| `DATABASE_URL` | Yes | *(none)* | PostgreSQL connection URL (secret). |
+| `PODS_MAX` | No | `1` | Maximum concurrent mint pods (`1..=65535`). |
+| `DB_POOL_PUBLIC_MAX` | No | `9` | Public pool max connections (`1..=1024`). |
+| `DB_POOL_ADMIN_MAX` | No | `2` | Admin pool max connections (`1..=1024`). |
+| `DB_POOL_OUTBOX_MAX` | No | `24` | Outbox pool max connections (`24..=1024`). |
+| `DB_POOL_CRONS_MAX` | No | `10` | Crons pool max connections (`9..=1024`). |
+
+### Cryptographic Secrets
+
+All keys are standard padded base64 (except `LND_MACAROON`, which is hex). All four
+`CIPHER_KEY_*` values must be distinct.
+
+| Variable | Required | Size / Format | Description |
+| --- | --- | --- | --- |
+| `CIPHER_KEY_SENSITIVE` | Yes | 32 bytes (base64) | AES-256-GCM key for sensitive fields. |
+| `CIPHER_KEY_REGULAR` | Yes | 32 bytes (base64) | AES-256-GCM key for regular fields. |
+| `CIPHER_KEY_TOTP` | Yes | 32 bytes (base64) | AES-256-GCM key for TOTP secrets. |
+| `CIPHER_KEY_ADMIN_LOG` | Yes | 32 bytes (base64) | AES-256-GCM key for admin audit logs. |
+| `BLIND_INDEX_KEY` | Yes | 64 bytes (base64) | HMAC key for blind indexes (e.g., emails). |
+| `MINT_SEED` | Yes | 64 bytes (base64) | Master seed for Cashu keyset derivation. |
+
+### Lightning (LND)
+
+| Variable | Required | Default (`.env`) | Description |
+| --- | --- | --- | --- |
+| `LND_ENDPOINT` | Yes | `https://127.0.0.1:10009` | LND gRPC HTTPS URI (no creds/path/query). |
+| `LND_TLS_CERT` | Yes | *(dev placeholder)* | Base64-encoded PEM CA cert for LND TLS. |
+| `LND_MACAROON` | Yes | *(dev placeholder)* | Even-length hex LND macaroon (secret). |
+
+### Lifecycle
+
+| Variable | Required | Default (`.env`) | Description |
+| --- | --- | --- | --- |
+| `DRAIN_SECONDS` | Yes | `0` | Graceful shutdown drain window in seconds (`0..=4`). |
+| `MIGRATE_WAIT_SECONDS` | Yes | `60` | Max seconds to wait for migrations lock (`1..=600`). |
+
+### Mint Operator Info (Cashu NUT-06 `/v1/info`)
+
+All operator info variables are optional. When set, they must be non-empty.
+
+| Variable | Required | Description |
+| --- | --- | --- |
+| `MINT_NAME` | No | Mint display name (defaults to package name). |
+| `MINT_DESCRIPTION` | No | Short mint description. |
+| `MINT_DESCRIPTION_LONG` | No | Extended mint description. |
+| `MINT_CONTACT` | No | Comma-separated `method:info` entries (e.g., `email:a@b`). |
+| `MINT_MOTD` | No | Message of the day displayed to wallets. |
+| `MINT_ICON_URL` | No | HTTP/HTTPS URL to mint icon image. |
+| `MINT_URLS` | No | Comma-separated list of public mint URLs. |
+| `MINT_TOS_URL` | No | HTTP/HTTPS URL to terms of service. |
+
+### Logging & OpenTelemetry
+
+| Variable | Required | Default (`.env`) | Description |
+| --- | --- | --- | --- |
+| `SERVICE_VERSION` | Yes | `local` | Service version reported in telemetry. |
+| `RUST_LOG` | Yes | `info` | `tracing-subscriber` log level filter. |
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | No | *(empty)* | Base OTLP HTTP/protobuf collector URL. |
+| `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` | No | *(empty)* | Override OTLP traces endpoint URL. |
+| `OTEL_EXPORTER_OTLP_LOGS_ENDPOINT` | No | *(empty)* | Override OTLP logs endpoint URL. |
+| `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT` | No | *(empty)* | Override OTLP metrics endpoint URL. |
+| `OTEL_EXPORTER_OTLP_HEADERS` | No | *(empty)* | Comma-separated `k=v` OTLP headers (secret). |
+| `OTEL_EXPORTER_OTLP_PROTOCOL` | No | `http/protobuf` | OTLP transport (`http/protobuf` only). |
+| `OTEL_RESOURCE_ATTRIBUTES` | No | *(empty)* | Comma-separated OTel resource attributes. |
+| `OTEL_LOGS_EXPORTER` | No | `otlp` | Log export mode: `otlp` or `none`. |
+
+Per-signal header variables (`OTEL_EXPORTER_OTLP_{TRACES,LOGS,METRICS}_HEADERS`) are rejected;
+use `OTEL_EXPORTER_OTLP_HEADERS` instead.
+
+## License
+
+MIT. See [LICENSE](LICENSE).

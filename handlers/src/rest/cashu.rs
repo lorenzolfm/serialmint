@@ -1,5 +1,12 @@
+pub(crate) const GENERIC_ERROR_CODE: u16 = 0;
+
+const _: () = assert!(GENERIC_ERROR_CODE == 0);
+
+const RETRY_AFTER_SECONDS: std::num::NonZeroU64 = std::num::NonZeroU64::new(5).unwrap();
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CashuProtocolError {
+    InvalidPoint,
     ProofVerificationFailed,
     ProofsAlreadySpent,
     ProofsPending,
@@ -32,6 +39,7 @@ pub(crate) enum CashuProtocolError {
 impl CashuProtocolError {
     const fn code(self) -> u16 {
         match self {
+            Self::InvalidPoint => 10000,
             Self::ProofVerificationFailed => 10001,
             Self::ProofsAlreadySpent => 11001,
             Self::ProofsPending => 11002,
@@ -64,6 +72,7 @@ impl CashuProtocolError {
 
     const fn detail(self) -> &'static str {
         match self {
+            Self::InvalidPoint => "invalid cryptographic point",
             Self::ProofVerificationFailed => "proof verification failed",
             Self::ProofsAlreadySpent => "proofs already spent",
             Self::ProofsPending => "proofs are pending",
@@ -97,7 +106,14 @@ impl CashuProtocolError {
 
 pub(crate) enum CashuRefusal {
     Protocol(CashuProtocolError),
-    Transport(crate::rest::Refusal),
+    Operational(OperationalRefusal),
+}
+
+pub(crate) struct OperationalRefusal(OperationalKind);
+
+enum OperationalKind {
+    Failed { status: axum::http::StatusCode, detail: &'static str },
+    ServiceUnavailable { detail: &'static str },
 }
 
 impl CashuRefusal {
@@ -105,23 +121,108 @@ impl CashuRefusal {
         Self::Protocol(error)
     }
 
+    fn operational(status: axum::http::StatusCode, detail: &'static str) -> Self {
+        assert!(status.is_client_error() || status.is_server_error());
+        assert_ne!(status, axum::http::StatusCode::SERVICE_UNAVAILABLE);
+        assert_ne!(detail, "");
+        Self::Operational(OperationalRefusal(OperationalKind::Failed { status, detail }))
+    }
+
     pub(crate) fn database(error: &database::Error) -> Self {
-        Self::Transport(crate::rest::database_refusal(error))
+        tracing::error!(%error, "database error");
+        let failure = crate::failure::DatabaseFailure::classify(error);
+        match failure {
+            crate::failure::DatabaseFailure::Unavailable => {
+                Self::service_unavailable("service is temporarily unavailable, try again")
+            },
+            crate::failure::DatabaseFailure::Conflicted => {
+                Self::service_unavailable(failure.message())
+            },
+            crate::failure::DatabaseFailure::CommitUnknown => {
+                Self::operational(axum::http::StatusCode::INTERNAL_SERVER_ERROR, failure.message())
+            },
+            crate::failure::DatabaseFailure::Internal => Self::internal(),
+        }
     }
 
     pub(crate) fn internal() -> Self {
-        Self::Transport(crate::rest::Refusal::internal())
+        Self::operational(axum::http::StatusCode::INTERNAL_SERVER_ERROR, crate::failure::INTERNAL)
     }
 
-    pub(crate) fn service_unavailable(message: &'static str) -> Self {
-        Self::Transport(crate::rest::Refusal::unavailable(message))
+    pub(crate) fn service_unavailable(detail: &'static str) -> Self {
+        assert_ne!(detail, "");
+        Self::Operational(OperationalRefusal(OperationalKind::ServiceUnavailable { detail }))
     }
 
-    pub(crate) fn unprocessable(message: impl Into<String>) -> Self {
-        Self::Transport(crate::rest::Refusal::new(
-            axum::http::StatusCode::UNPROCESSABLE_ENTITY,
-            message,
-        ))
+    pub(crate) fn unprocessable(detail: &'static str) -> Self {
+        Self::operational(axum::http::StatusCode::UNPROCESSABLE_ENTITY, detail)
+    }
+
+    pub(crate) fn not_found() -> Self {
+        Self::operational(axum::http::StatusCode::NOT_FOUND, crate::rest::NO_ROUTE_MESSAGE)
+    }
+
+    pub(crate) fn method_not_allowed() -> Self {
+        Self::operational(
+            axum::http::StatusCode::METHOD_NOT_ALLOWED,
+            crate::rest::NO_METHOD_MESSAGE,
+        )
+    }
+}
+
+impl From<axum::extract::rejection::BytesRejection> for CashuRefusal {
+    fn from(rejection: axum::extract::rejection::BytesRejection) -> Self {
+        let status = rejection.status();
+        let detail = if status == axum::http::StatusCode::PAYLOAD_TOO_LARGE {
+            "request body is too large"
+        } else {
+            "failed to read request body"
+        };
+        tracing::warn!(%status, reason = detail, "rejected Cashu request body");
+        Self::operational(status, detail)
+    }
+}
+
+impl From<axum::extract::rejection::JsonRejection> for CashuRefusal {
+    fn from(rejection: axum::extract::rejection::JsonRejection) -> Self {
+        match rejection {
+            axum::extract::rejection::JsonRejection::BytesRejection(bytes) => Self::from(bytes),
+            other => {
+                let status = other.status();
+                let detail = match other {
+                    axum::extract::rejection::JsonRejection::JsonDataError(_) => {
+                        "request body has invalid JSON fields"
+                    },
+                    axum::extract::rejection::JsonRejection::JsonSyntaxError(_) => {
+                        "request body is not valid JSON"
+                    },
+                    axum::extract::rejection::JsonRejection::MissingJsonContentType(_) => {
+                        "content type must be application/json"
+                    },
+                    _ => "invalid request body",
+                };
+                tracing::warn!(%status, reason = detail, "rejected Cashu JSON request");
+                Self::operational(status, detail)
+            },
+        }
+    }
+}
+
+impl From<axum::extract::ws::rejection::WebSocketUpgradeRejection> for CashuRefusal {
+    fn from(rejection: axum::extract::ws::rejection::WebSocketUpgradeRejection) -> Self {
+        let status = rejection.status();
+        let detail = match rejection {
+            axum::extract::ws::rejection::WebSocketUpgradeRejection::MethodNotGet(_)
+            | axum::extract::ws::rejection::WebSocketUpgradeRejection::MethodNotConnect(_) => {
+                crate::rest::NO_METHOD_MESSAGE
+            },
+            axum::extract::ws::rejection::WebSocketUpgradeRejection::ConnectionNotUpgradable(_) => {
+                "websocket upgrade required"
+            },
+            _ => "invalid websocket upgrade request",
+        };
+        tracing::warn!(%status, reason = detail, "rejected Cashu WebSocket upgrade");
+        Self::operational(status, detail)
     }
 }
 
@@ -134,12 +235,36 @@ struct CashuErrorBody {
 impl axum::response::IntoResponse for CashuRefusal {
     fn into_response(self) -> axum::response::Response {
         match self {
-            Self::Protocol(error) => (
-                axum::http::StatusCode::BAD_REQUEST,
-                axum::Json(CashuErrorBody { detail: error.detail(), code: error.code() }),
-            )
-                .into_response(),
-            Self::Transport(refusal) => refusal.into_response(),
+            Self::Protocol(error) => {
+                let code = error.code();
+                let detail = error.detail();
+                assert_ne!(code, GENERIC_ERROR_CODE);
+                assert_ne!(detail, "");
+                (axum::http::StatusCode::BAD_REQUEST, axum::Json(CashuErrorBody { detail, code }))
+                    .into_response()
+            },
+            Self::Operational(OperationalRefusal(OperationalKind::Failed { status, detail })) => {
+                assert!(status.is_client_error() || status.is_server_error());
+                assert_ne!(status, axum::http::StatusCode::SERVICE_UNAVAILABLE);
+                assert_ne!(detail, "");
+                (status, axum::Json(CashuErrorBody { detail, code: GENERIC_ERROR_CODE }))
+                    .into_response()
+            },
+            Self::Operational(OperationalRefusal(OperationalKind::ServiceUnavailable {
+                detail,
+            })) => {
+                assert_ne!(detail, "");
+                let mut response = (
+                    axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                    axum::Json(CashuErrorBody { detail, code: GENERIC_ERROR_CODE }),
+                )
+                    .into_response();
+                let value = axum::http::HeaderValue::from(RETRY_AFTER_SECONDS.get());
+                assert!(
+                    response.headers_mut().insert(axum::http::header::RETRY_AFTER, value).is_none()
+                );
+                response
+            },
         }
     }
 }
@@ -245,13 +370,16 @@ pub(crate) fn parse_blinded_message(
         return Err(CashuRefusal::protocol(CashuProtocolError::UnknownKeyset));
     };
     let Ok(blinded_message) = cashu::Point::from_hex(&body.blinded_message) else {
-        return Err(CashuRefusal::protocol(CashuProtocolError::ProofVerificationFailed));
+        return Err(CashuRefusal::protocol(CashuProtocolError::InvalidPoint));
     };
     Ok(features::swap::BlindedMessageInput { amount, keyset_id, blinded_message })
 }
 
 #[cfg(test)]
 mod tests {
+    use axum::extract::FromRequest as _;
+    use axum::response::IntoResponse as _;
+
     #[test]
     fn parse_blinded_message_maps_protocol_errors() {
         let valid_point =
@@ -285,12 +413,14 @@ mod tests {
         };
         assert!(matches!(
             super::parse_blinded_message(&bad_point),
-            Err(super::CashuRefusal::Protocol(super::CashuProtocolError::ProofVerificationFailed))
+            Err(super::CashuRefusal::Protocol(super::CashuProtocolError::InvalidPoint))
         ));
     }
 
     #[test]
-    fn nut20_protocol_errors_report_expected_codes_and_details() {
+    fn invalid_point_and_nut20_protocol_errors_report_expected_codes_and_details() {
+        assert_eq!(super::CashuProtocolError::InvalidPoint.code(), 10000);
+        assert_eq!(super::CashuProtocolError::InvalidPoint.detail(), "invalid cryptographic point");
         assert_eq!(super::CashuProtocolError::InvalidMintSignature.code(), 20008);
         assert_eq!(
             super::CashuProtocolError::InvalidMintSignature.detail(),
@@ -306,5 +436,179 @@ mod tests {
             super::CashuProtocolError::InvoiceAmountMismatch.detail(),
             "amount in request does not equal invoice"
         );
+    }
+
+    #[test]
+    fn protocol_errors_have_unique_nonzero_codes_and_nonempty_details() {
+        let all = [
+            super::CashuProtocolError::InvalidPoint,
+            super::CashuProtocolError::ProofVerificationFailed,
+            super::CashuProtocolError::ProofsAlreadySpent,
+            super::CashuProtocolError::ProofsPending,
+            super::CashuProtocolError::OutputsAlreadySigned,
+            super::CashuProtocolError::OutputsPending,
+            super::CashuProtocolError::TransactionUnbalanced,
+            super::CashuProtocolError::AmountOutOfRange,
+            super::CashuProtocolError::DuplicateInputs,
+            super::CashuProtocolError::DuplicateOutputs,
+            super::CashuProtocolError::MultipleUnits,
+            super::CashuProtocolError::UnitMismatch,
+            super::CashuProtocolError::AmountlessNotSupported,
+            super::CashuProtocolError::InvoiceAmountMismatch,
+            super::CashuProtocolError::UnitUnsupported,
+            super::CashuProtocolError::MaxInputsExceeded,
+            super::CashuProtocolError::MaxOutputsExceeded,
+            super::CashuProtocolError::UnknownKeyset,
+            super::CashuProtocolError::InactiveKeyset,
+            super::CashuProtocolError::QuoteNotPaid,
+            super::CashuProtocolError::QuoteAlreadyIssued,
+            super::CashuProtocolError::LightningPaymentFailed,
+            super::CashuProtocolError::QuotePending,
+            super::CashuProtocolError::InvoiceAlreadyPaid,
+            super::CashuProtocolError::QuoteExpired,
+            super::CashuProtocolError::InvalidMintSignature,
+            super::CashuProtocolError::InvalidMintPubkey,
+            super::CashuProtocolError::UnknownQuote,
+        ];
+        let mut codes = std::collections::BTreeSet::new();
+        for error in all {
+            assert_ne!(error.code(), super::GENERIC_ERROR_CODE, "{error:?}");
+            assert_ne!(error.detail(), "", "{error:?}");
+            assert!(codes.insert(error.code()), "duplicate code for {error:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn json_rejections_map_to_sanitized_nut00_responses() {
+        use tower::ServiceExt as _;
+
+        #[derive(serde::Deserialize)]
+        struct SampleBody {
+            _amount: u64,
+        }
+
+        let cases = [
+            (
+                axum::http::Request::post("/v1/mint/quote/bolt11")
+                    .header(axum::http::header::CONTENT_TYPE, "application/json")
+                    .body(axum::body::Body::from("{not-json"))
+                    .unwrap(),
+                axum::http::StatusCode::BAD_REQUEST,
+                "request body is not valid JSON",
+            ),
+            (
+                axum::http::Request::post("/v1/mint/quote/bolt11")
+                    .body(axum::body::Body::from("{}"))
+                    .unwrap(),
+                axum::http::StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "content type must be application/json",
+            ),
+            (
+                axum::http::Request::post("/v1/mint/quote/bolt11")
+                    .header(axum::http::header::CONTENT_TYPE, "application/json")
+                    .body(axum::body::Body::from(r#"{"_amount":"oops"}"#))
+                    .unwrap(),
+                axum::http::StatusCode::UNPROCESSABLE_ENTITY,
+                "request body has invalid JSON fields",
+            ),
+        ];
+
+        for (request, expected_status, expected_detail) in cases {
+            let rejection =
+                axum::Json::<SampleBody>::from_request(request, &()).await.err().unwrap();
+            let raw = rejection.body_text();
+            let response = super::CashuRefusal::from(rejection).into_response();
+            assert_eq!(response.status(), expected_status);
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(
+                body,
+                serde_json::json!({
+                    "detail": expected_detail,
+                    "code": super::GENERIC_ERROR_CODE,
+                })
+            );
+            assert_ne!(body["detail"].as_str().unwrap(), raw);
+        }
+
+        let oversized_router = axum::Router::new()
+            .route(
+                "/v1/sample",
+                axum::routing::post(
+                    |body: Result<
+                        axum::Json<SampleBody>,
+                        axum::extract::rejection::JsonRejection,
+                    >| async move {
+                        let _ = body.map_err(super::CashuRefusal::from)?;
+                        Ok::<_, super::CashuRefusal>(axum::http::StatusCode::OK)
+                    },
+                ),
+            )
+            .layer(axum::extract::DefaultBodyLimit::max(4));
+        let oversized_request = axum::http::Request::post("/v1/sample")
+            .header(axum::http::header::CONTENT_TYPE, "application/json")
+            .body(axum::body::Body::from(r#"{"_amount":12345}"#))
+            .unwrap();
+        let response = oversized_router.oneshot(oversized_request).await.unwrap();
+        assert_eq!(response.status(), axum::http::StatusCode::PAYLOAD_TOO_LARGE);
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            body,
+            serde_json::json!({
+                "detail": "request body is too large",
+                "code": super::GENERIC_ERROR_CODE,
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn websocket_upgrade_rejections_map_to_sanitized_nut00_responses() {
+        use axum::extract::FromRequestParts as _;
+
+        let cases = [
+            (
+                axum::http::Request::get("/v1/ws").body(()).unwrap(),
+                axum::http::StatusCode::BAD_REQUEST,
+                "invalid websocket upgrade request",
+            ),
+            (
+                axum::http::Request::head("/v1/ws").body(()).unwrap(),
+                axum::http::StatusCode::METHOD_NOT_ALLOWED,
+                crate::rest::NO_METHOD_MESSAGE,
+            ),
+            (
+                axum::http::Request::get("/v1/ws")
+                    .version(axum::http::Version::HTTP_10)
+                    .header(axum::http::header::CONNECTION, "upgrade")
+                    .header(axum::http::header::UPGRADE, "websocket")
+                    .header(axum::http::header::SEC_WEBSOCKET_VERSION, "13")
+                    .header(axum::http::header::SEC_WEBSOCKET_KEY, "dGhlIHNhbXBsZSBub25jZQ==")
+                    .body(())
+                    .unwrap(),
+                axum::http::StatusCode::UPGRADE_REQUIRED,
+                "websocket upgrade required",
+            ),
+        ];
+
+        for (request, expected_status, expected_detail) in cases {
+            let (mut parts, ()) = request.into_parts();
+            let rejection =
+                axum::extract::ws::WebSocketUpgrade::from_request_parts(&mut parts, &())
+                    .await
+                    .err()
+                    .unwrap();
+            let response = super::CashuRefusal::from(rejection).into_response();
+            assert_eq!(response.status(), expected_status);
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(
+                body,
+                serde_json::json!({
+                    "detail": expected_detail,
+                    "code": super::GENERIC_ERROR_CODE,
+                })
+            );
+        }
     }
 }

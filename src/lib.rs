@@ -9,6 +9,7 @@ pub mod watch;
 
 #[cfg(doctest)]
 mod doctests;
+mod listen;
 mod panics;
 
 #[cfg(test)]

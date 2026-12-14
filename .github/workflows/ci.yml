@@ -254,16 +254,20 @@ jobs:
           echo "$logs"
           state=$(docker inspect \
             --format '{{if .State.Running}}running{{else}}{{.State.ExitCode}}{{end}}' "$container")
-          if [ "$state" != running ]; then
-            echo "the image exited with $state" >&2
+          if [ "$state" != 1 ]; then
+            echo "the image exited with $state, expected 1 when LND is unreachable" >&2
             exit 1
           fi
-          for line in ' migration run version=' ' migrated count=' ' leading'; do
+          for line in ' migration run version=' ' migrated count=' ' stopped error=LND: '; do
             if ! grep --quiet --fixed-strings -- "$line" <<< "$logs"; then
               echo "the image's logs have no line with '$line'" >&2
               exit 1
             fi
           done
+          if grep --quiet --fixed-strings -- ' listening ' <<< "$logs"; then
+            echo "the image opened listening sockets despite LND probe failure" >&2
+            exit 1
+          fi
 
       - if: github.ref == 'refs/heads/main'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
@@ -290,6 +294,7 @@ jobs:
     outputs:
       pushed-main: ${{ steps.promote.outputs.pushed-main }}
       digest: ${{ steps.push.outputs.digest }}
+      image-ref: ${{ steps.push.outputs.image-ref }}
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
@@ -306,18 +311,23 @@ jobs:
 
           docker tag "$image" "$target:sha-$GITHUB_SHA"
           docker push "$target:sha-$GITHUB_SHA"
+          docker tag "$image" "$target:$GITHUB_SHA"
+          docker push "$target:$GITHUB_SHA"
 
           digest=$(
             docker inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' \
-              "$target:sha-$GITHUB_SHA" \
+              "$target:$GITHUB_SHA" \
               | awk -v p="${target}@" 'index($0, p) == 1 { print substr($0, length(p) + 1); exit }'
           )
           if [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
-            echo "failed to capture pushed digest for ${target}:sha-${GITHUB_SHA}" >&2
+            echo "failed to capture pushed digest for ${target}:${GITHUB_SHA}" >&2
             exit 1
           fi
-          echo "digest=${digest}" >> "$GITHUB_OUTPUT"
-          echo "image=${target}" >> "$GITHUB_OUTPUT"
+          {
+            echo "digest=${digest}"
+            echo "image=${target}"
+            echo "image-ref=${target}@${digest}"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Attest build provenance
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8
@@ -365,22 +375,95 @@ jobs:
       github.actor == 'lorenzolfm' &&
       github.triggering_actor == 'lorenzolfm'
     needs: publish
-    runs-on: [self-hosted, linux, x64, serialmint-deploy]
-    timeout-minutes: 10
-    permissions: {}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
     concurrency:
       group: deploy-homelab
       cancel-in-progress: false
     steps:
-      - name: Rollout restart
-        run: >-
-          kubectl --namespace=default --request-timeout=30s
-          rollout restart deployment/serialmint
+      - name: Check main is not ahead
+        id: fresh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ github.sha }}
+        run: |
+          set -o errexit -o nounset -o pipefail
+          if [[ ! "$SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::unexpected commit sha: ${SHA}" >&2
+            exit 1
+          fi
+          compare=$(gh api "repos/${GITHUB_REPOSITORY}/compare/${SHA}...main")
+          status=$(jq --raw-output '.status // empty' <<< "$compare")
+          case "$status" in
+            identical)
+              fresh=true
+              ;;
+            ahead)
+              site_only=$(
+                jq --raw-output '
+                  (.files | type == "array") and
+                  (.files | length) > 0 and (.files | length) < 300 and
+                  all(.files[];
+                    (.filename | startswith("site/")) or
+                    .filename == ".github/workflows/site.yml"
+                  )
+                ' <<< "$compare"
+              )
+              if [ "$site_only" = "true" ]; then
+                fresh=true
+              else
+                echo "main has newer non-site commits ahead of ${SHA}; skipping deploy"
+                fresh=false
+              fi
+              ;;
+            behind | diverged)
+              echo "main is ${status} relative to ${SHA}; skipping deploy"
+              fresh=false
+              ;;
+            *)
+              echo "::error::unexpected compare status ${status} for ${SHA}...main" >&2
+              exit 1
+              ;;
+          esac
+          echo "fresh=${fresh}" >> "$GITHUB_OUTPUT"
 
-      - name: Rollout status
-        run: >-
-          kubectl --namespace=default
-          rollout status deployment/serialmint --watch=true --timeout=5m
+      - name: Checkout homelab
+        if: steps.fresh.outputs.fresh == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: lorenzolfm/homelab
+          ref: main
+          token: ${{ secrets.HOMELAB_REPO_TOKEN }}
+          persist-credentials: true
+          path: homelab
+
+      - name: Deploy through a homelab pull request
+        if: steps.fresh.outputs.fresh == 'true'
+        working-directory: homelab
+        env:
+          GH_TOKEN: ${{ secrets.HOMELAB_REPO_TOKEN }}
+          SHA: ${{ github.sha }}
+          DIGEST: ${{ needs.publish.outputs.digest }}
+          IMAGE_REF: ${{ needs.publish.outputs.image-ref }}
+        run: |
+          set -o errexit -o nounset -o pipefail
+          if [[ ! "$SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::unexpected commit sha: ${SHA}" >&2
+            exit 1
+          fi
+          if [[ ! "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::unexpected image digest: ${DIGEST}" >&2
+            exit 1
+          fi
+          if [[ "$IMAGE_REF" != "ghcr.io/lorenzolfm/serialmint@${DIGEST}" ]]; then
+            echo "::error::unexpected image ref: ${IMAGE_REF}" >&2
+            exit 1
+          fi
+          python3 .github/scripts/image_deploy.py \
+            --app serialmint --source lorenzolfm/serialmint --sha "$SHA" \
+            --pin "apps/serialmint/app.yaml=${IMAGE_REF}"
 
   mutants-cache:
     if: github.ref == 'refs/heads/main'

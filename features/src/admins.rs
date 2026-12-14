@@ -101,6 +101,12 @@ pub struct Created {
     pub may_grant: bool,
 }
 
+pub struct CreatedSolo {
+    pub public_id: database::types::Uuidv7,
+    pub created_at: time::OffsetDateTime,
+    pub granted: Vec<crate::admin_permissions::Permission>,
+}
+
 pub struct Prepared {
     password: password::Password,
     hash: password::Hash,
@@ -122,9 +128,23 @@ pub enum PrepareOutcome {
 }
 
 #[must_use]
+pub enum PrepareSoloOutcome {
+    Prepared(Prepared),
+    EmailTaken,
+    GranterAlreadyExists,
+}
+
+#[must_use]
 pub enum CreateOutcome {
     Created(Created),
     EmailTaken,
+}
+
+#[must_use]
+pub enum CreateSoloOutcome {
+    Created(CreatedSolo),
+    EmailTaken,
+    GranterAlreadyExists,
 }
 
 pub async fn prepare(
@@ -190,6 +210,102 @@ pub async fn create(
     };
     let database::queries::admin_users::Created { id: _, public_id, created_at } = created;
     Ok(CreateOutcome::Created(Created { public_id, created_at, may_grant }))
+}
+
+pub async fn prepare_solo(
+    database: &database::Pool,
+    hasher: &password::Hasher,
+    cipher: &impl seal::Seal,
+    indexes: &blind_index::Indexes,
+    email: &Email,
+) -> Result<PrepareSoloOutcome, Error> {
+    let slot = hasher.slot().map_err(Error::Busy)?;
+    let tag = database::queries::admin_users::EmailBlindIndex::generate(indexes, email.as_str());
+    let grant = crate::admin_permissions::Permission::GRANT.method();
+    let (taken, granter_exists) = database
+        .read(async |connection| {
+            let taken =
+                database::queries::admin_users::exists_by_email_blind_index(connection, &tag)
+                    .await?;
+            let granter_exists =
+                database::queries::admin_user_permissions::held_by_an_active_admin(
+                    connection, grant,
+                )
+                .await?;
+            Ok((taken, granter_exists))
+        })
+        .await?;
+    if granter_exists {
+        return Ok(PrepareSoloOutcome::GranterAlreadyExists);
+    }
+    if taken {
+        return Ok(PrepareSoloOutcome::EmailTaken);
+    }
+    let password = password::Password::generate().map_err(Error::NoRandomness)?;
+    let (password, hash) = off_the_workers(move || {
+        let hash = slot.hash(&password);
+        (password, hash)
+    })
+    .await
+    .map_err(|Cancelled(error)| Error::HashCancelled(error))?;
+    let hash = hash.map_err(Error::Hash)?;
+    let sealed = cipher.seal(email.as_str()).map_err(Error::Seal)?;
+    Ok(PrepareSoloOutcome::Prepared(Prepared { password, hash, sealed, tag }))
+}
+
+enum SoloWrite {
+    Created(database::queries::admin_users::Created),
+    EmailTaken,
+    GranterAlreadyExists,
+}
+
+pub async fn create_solo(
+    database: &database::Pool,
+    prepared: Prepared,
+    host: &database::queries::admin_users::Host,
+) -> Result<CreateSoloOutcome, Error> {
+    let Prepared { password: _, hash, sealed, tag } = prepared;
+    let outcome = database.write(async move |connection| {
+        let grant = crate::admin_permissions::Permission::GRANT.method();
+        let granter_exists =
+            database::queries::admin_user_permissions::held_by_an_active_admin(connection, grant)
+                .await?;
+        if granter_exists {
+            return Ok(SoloWrite::GranterAlreadyExists);
+        }
+        let taken =
+            database::queries::admin_users::exists_by_email_blind_index(connection, &tag).await?;
+        if taken {
+            return Ok(SoloWrite::EmailTaken);
+        }
+        let created =
+            database::queries::admin_users::create(connection, &sealed, &tag, &hash, host).await?;
+        let granted_ids = database::queries::admin_user_permissions::grant_all_at_creation(
+            connection, created.id,
+        )
+        .await?;
+        assert_eq!(
+            granted_ids.len(),
+            database::queries::admin_user_permissions::PermissionMethod::ALL.len(),
+        );
+        Ok(SoloWrite::Created(created))
+    });
+    match outcome.await? {
+        SoloWrite::Created(created) => {
+            let database::queries::admin_users::Created { id: _, public_id, created_at } = created;
+            let granted: Vec<_> = crate::admin_permissions::Rpc::ALL
+                .into_iter()
+                .filter_map(crate::admin_permissions::Permission::from_rpc)
+                .collect();
+            assert_eq!(
+                granted.len(),
+                database::queries::admin_user_permissions::PermissionMethod::ALL.len(),
+            );
+            Ok(CreateSoloOutcome::Created(CreatedSolo { public_id, created_at, granted }))
+        },
+        SoloWrite::EmailTaken => Ok(CreateSoloOutcome::EmailTaken),
+        SoloWrite::GranterAlreadyExists => Ok(CreateSoloOutcome::GranterAlreadyExists),
+    }
 }
 
 pub(crate) struct Cancelled(pub(crate) tokio::task::JoinError);
@@ -483,5 +599,85 @@ mod tests {
         for (text, error) in refused {
             assert_eq!(email(text), Err(error), "{text:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn solo_bootstrap_grants_all_permissions_once_and_rejects_second_granter() {
+        let (_test_database, database, client) = setup().await;
+        let (cipher, indexes) = (seal::testing::cipher(), blind_index::testing::indexes());
+        let hasher = hasher();
+        let email = crate::admins::Email::try_from("solo@example.com".to_owned()).unwrap();
+
+        let prepared =
+            match crate::admins::prepare_solo(&database, &hasher, &cipher, &indexes, &email)
+                .await
+                .unwrap()
+            {
+                crate::admins::PrepareSoloOutcome::Prepared(prepared) => prepared,
+                other => panic!("expected Prepared, got {:?}", std::mem::discriminant(&other)),
+            };
+        let second = crate::admins::Email::try_from("second@example.com".to_owned()).unwrap();
+        let racing =
+            match crate::admins::prepare_solo(&database, &hasher, &cipher, &indexes, &second)
+                .await
+                .unwrap()
+            {
+                crate::admins::PrepareSoloOutcome::Prepared(prepared) => prepared,
+                other => panic!("expected Prepared, got {:?}", std::mem::discriminant(&other)),
+            };
+        let created = match crate::admins::create_solo(&database, prepared, &host()).await.unwrap()
+        {
+            crate::admins::CreateSoloOutcome::Created(created) => created,
+            other => panic!("expected Created, got {:?}", std::mem::discriminant(&other)),
+        };
+        let methods: Vec<_> =
+            created.granted.iter().map(|permission| permission.method()).collect();
+        assert_eq!(methods, database::queries::admin_user_permissions::PermissionMethod::ALL);
+        let count: i64 = client
+            .query_one("SELECT count(*) FROM admin_user_permissions", &[])
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(
+            usize::try_from(count).unwrap(),
+            database::queries::admin_user_permissions::PermissionMethod::ALL.len()
+        );
+
+        let raced = crate::admins::create_solo(&database, racing, &host()).await.unwrap();
+        assert!(matches!(raced, crate::admins::CreateSoloOutcome::GranterAlreadyExists));
+
+        let refused = crate::admins::prepare_solo(&database, &hasher, &cipher, &indexes, &second)
+            .await
+            .unwrap();
+        assert!(matches!(refused, crate::admins::PrepareSoloOutcome::GranterAlreadyExists));
+
+        client.execute("UPDATE admin_users SET deactivated_at = now()", &[]).await.unwrap();
+        let taken = crate::admins::prepare_solo(&database, &hasher, &cipher, &indexes, &email)
+            .await
+            .unwrap();
+        assert!(matches!(taken, crate::admins::PrepareSoloOutcome::EmailTaken));
+
+        let dup_email = crate::admins::Email::try_from("dup@example.com".to_owned()).unwrap();
+        let first_dup =
+            match crate::admins::prepare_solo(&database, &hasher, &cipher, &indexes, &dup_email)
+                .await
+                .unwrap()
+            {
+                crate::admins::PrepareSoloOutcome::Prepared(prepared) => prepared,
+                other => panic!("expected Prepared, got {:?}", std::mem::discriminant(&other)),
+            };
+        let second_dup =
+            match crate::admins::prepare_solo(&database, &hasher, &cipher, &indexes, &dup_email)
+                .await
+                .unwrap()
+            {
+                crate::admins::PrepareSoloOutcome::Prepared(prepared) => prepared,
+                other => panic!("expected Prepared, got {:?}", std::mem::discriminant(&other)),
+            };
+        let made_dup = crate::admins::create_solo(&database, first_dup, &host()).await.unwrap();
+        assert!(matches!(made_dup, crate::admins::CreateSoloOutcome::Created(_)));
+        client.execute("UPDATE admin_users SET deactivated_at = now()", &[]).await.unwrap();
+        let dup_taken = crate::admins::create_solo(&database, second_dup, &host()).await.unwrap();
+        assert!(matches!(dup_taken, crate::admins::CreateSoloOutcome::EmailTaken));
     }
 }
