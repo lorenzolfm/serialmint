@@ -952,6 +952,7 @@ pre code {
 
   .data-table td::before {
     content: attr(data-label);
+    content: attr(data-label) / "";
     display: block;
     margin-bottom: 0.15rem;
     font-family: var(--font-mono);
