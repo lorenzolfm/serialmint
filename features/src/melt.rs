@@ -30,6 +30,14 @@ const _: () = assert!(
         && database::queries::proofs::BATCH_MAX.get() == 100
         && database::queries::melt_quotes::CHANGE_OUTPUTS_MAX == 100
 );
+const _: () = assert!(
+    crate::keysets::ARRAY_LENGTH_MAX_USIZE <= database::queries::keysets::KEYSET_COUNT_MAX_USIZE
+);
+
+type KeysetLookupBatch = database::queries::NonEmptyBatch<
+    database::queries::keysets::KeysetIdV2,
+    { database::queries::keysets::KEYSET_COUNT_MAX_USIZE },
+>;
 
 #[must_use]
 pub fn fee_reserve(amount: u64) -> u64 {
@@ -423,7 +431,178 @@ struct PreparedInput {
     secret: database::queries::proofs::HashedProofSecret,
     signature: cashu::Point,
     witness: Option<database::queries::proofs::ProofWitness>,
-    verified_before_transaction: bool,
+}
+
+struct PreparedMelt {
+    prepared_inputs: Vec<PreparedInput>,
+    hashed_secrets: crate::swap::QueryBatch<cashu::Point>,
+    outputs: Vec<BlankOutputInput>,
+    blinded_messages: crate::swap::QueryBatch<cashu::Point>,
+    input_sum: u64,
+    request_digest: database::queries::RequestDigest,
+}
+
+enum PrepareMeltOutcome {
+    Prepared(PreparedMelt),
+    Refused(MeltOutcome),
+}
+
+async fn resolve_input_keysets(
+    database: &database::Pool,
+    mint_keys: &crate::keysets::MintKeys,
+    inputs: &[crate::swap::ProofInput],
+) -> Result<
+    std::collections::HashMap<database::queries::keysets::KeysetIdV2, crate::keysets::CachedKeyset>,
+    database::Error,
+> {
+    let mut distinct_keyset_ids = Vec::new();
+    let mut seen_keyset_ids = std::collections::HashSet::new();
+    for input in inputs {
+        if let Ok(keyset_id) = database::queries::keysets::KeysetIdV2::try_from(input.keyset_id)
+            && seen_keyset_ids.insert(keyset_id)
+        {
+            distinct_keyset_ids.push(keyset_id);
+        }
+    }
+    if distinct_keyset_ids.is_empty() {
+        return Ok(std::collections::HashMap::new());
+    }
+    let (cached, missing) = mint_keys.cached_metadata(&distinct_keyset_ids);
+    if missing.is_empty() {
+        return Ok(cached);
+    }
+    let missing = KeysetLookupBatch::try_from_vec(missing)
+        .unwrap_or_else(|_| unreachable!("missing is a non-empty subset of distinct_keyset_ids"));
+    let loaded = database
+        .read(async move |connection| {
+            database::queries::keysets::find_by_keyset_ids(connection, &missing).await
+        })
+        .await?;
+    mint_keys.cache_metadata(&loaded);
+    let (refreshed, _) = mint_keys.cached_metadata(&distinct_keyset_ids);
+    Ok(refreshed)
+}
+
+fn prepare_and_verify_melt(
+    mint_keys: &crate::keysets::MintKeys,
+    input_keysets: &std::collections::HashMap<
+        database::queries::keysets::KeysetIdV2,
+        crate::keysets::CachedKeyset,
+    >,
+    quote_digest: database::queries::mint_quotes::QuoteDigest,
+    quote_id_string: &str,
+    inputs: Vec<crate::swap::ProofInput>,
+    outputs: Vec<BlankOutputInput>,
+    now_unix: i64,
+) -> Result<PrepareMeltOutcome, MeltError> {
+    let mut prepared_inputs = Vec::with_capacity(inputs.len());
+    let mut hashed_secrets = Vec::with_capacity(inputs.len());
+    let mut seen_inputs = std::collections::HashSet::with_capacity(inputs.len());
+    let mut input_sum: u64 = 0;
+    for input in inputs {
+        let Some(next_sum) = input_sum.checked_add(input.amount.get()) else {
+            return Ok(PrepareMeltOutcome::Refused(MeltOutcome::Unbalanced));
+        };
+        input_sum = next_sum;
+        let hashed = database::queries::proofs::HashedProofSecret::new(input.secret)
+            .map_err(MeltError::HashToCurve)?;
+        let hashed_secret = hashed.hashed_secret();
+        if !seen_inputs.insert(hashed_secret.to_compressed_bytes()) {
+            return Ok(PrepareMeltOutcome::Refused(MeltOutcome::DuplicateInputs));
+        }
+        hashed_secrets.push(hashed_secret);
+        prepared_inputs.push(PreparedInput {
+            amount: input.amount,
+            keyset_id: input.keyset_id,
+            secret: hashed,
+            signature: input.signature,
+            witness: input.witness,
+        });
+    }
+
+    let mut seen_outputs = std::collections::HashSet::with_capacity(outputs.len());
+    let mut blinded_messages = Vec::with_capacity(outputs.len());
+    for output in &outputs {
+        if !seen_outputs.insert(output.blinded_message.to_compressed_bytes()) {
+            return Ok(PrepareMeltOutcome::Refused(MeltOutcome::DuplicateOutputs));
+        }
+        blinded_messages.push(output.blinded_message);
+    }
+
+    let mut derived_cache: std::collections::HashMap<
+        database::queries::keysets::KeysetIdV2,
+        std::sync::Arc<crate::keysets::DerivedKeyset>,
+    > = std::collections::HashMap::new();
+    for prepared in &prepared_inputs {
+        let Ok(keyset_id) = database::queries::keysets::KeysetIdV2::try_from(prepared.keyset_id)
+        else {
+            return Ok(PrepareMeltOutcome::Refused(MeltOutcome::UnknownKeyset));
+        };
+        let Some(cached_keyset) = input_keysets.get(&keyset_id) else {
+            return Ok(PrepareMeltOutcome::Refused(MeltOutcome::UnknownKeyset));
+        };
+        let derived = match derived_cache.entry(keyset_id) {
+            std::collections::hash_map::Entry::Occupied(occupied) => occupied.into_mut(),
+            std::collections::hash_map::Entry::Vacant(vacant) => {
+                let derived =
+                    mint_keys.cached_keyset_for(cached_keyset).map_err(MeltError::Derivation)?;
+                vacant.insert(derived)
+            },
+        };
+        let secret_key = derived.secret_key(prepared.amount);
+        let hashed_secret = prepared.secret.hashed_secret();
+        if cashu::verify_point(
+            secret_key,
+            cashu::PointSignature { hashed_secret: &hashed_secret, signature: &prepared.signature },
+        )
+        .is_err()
+        {
+            return Ok(PrepareMeltOutcome::Refused(MeltOutcome::ProofVerificationFailed));
+        }
+    }
+
+    let condition_inputs: Vec<cashu::SpendingConditionProofInput<'_>> = prepared_inputs
+        .iter()
+        .map(|prepared| cashu::SpendingConditionProofInput {
+            secret: prepared.secret.secret().as_str(),
+            signature: prepared.signature,
+            witness: prepared.witness.as_ref().map(database::queries::proofs::ProofWitness::as_str),
+        })
+        .collect();
+    let condition_outputs: Vec<cashu::SpendingConditionOutputInput> = outputs
+        .iter()
+        .map(|output| cashu::SpendingConditionOutputInput {
+            amount: BLANK_OUTPUT_AMOUNT,
+            blinded_message: output.blinded_message,
+        })
+        .collect();
+    if cashu::verify_spending_conditions(
+        &condition_inputs,
+        cashu::SpendingConditionOperation::Melt {
+            outputs: &condition_outputs,
+            quote_id: quote_id_string,
+        },
+        now_unix,
+    )
+    .is_err()
+    {
+        return Ok(PrepareMeltOutcome::Refused(MeltOutcome::ProofVerificationFailed));
+    }
+
+    let hashed_secrets = crate::swap::QueryBatch::try_from_vec(hashed_secrets)
+        .unwrap_or_else(|_| unreachable!("inputs length bounded by ARRAY_LENGTH_MAX"));
+    let blinded_messages = crate::swap::QueryBatch::try_from_vec(blinded_messages)
+        .unwrap_or_else(|_| unreachable!("outputs length bounded by ARRAY_LENGTH_MAX"));
+    let request_digest = melt_request_digest(quote_digest, &prepared_inputs, &outputs);
+
+    Ok(PrepareMeltOutcome::Prepared(PreparedMelt {
+        prepared_inputs,
+        hashed_secrets,
+        outputs,
+        blinded_messages,
+        input_sum,
+        request_digest,
+    }))
 }
 
 pub async fn melt(
@@ -445,115 +624,45 @@ pub async fn melt(
         return Ok(MeltOutcome::MaxOutputsExceeded);
     }
 
-    let mut prepared_inputs = Vec::with_capacity(inputs.len());
-    let mut hashed_secrets = Vec::with_capacity(inputs.len());
-    let mut seen_inputs = std::collections::HashSet::with_capacity(inputs.len());
-    let mut input_sum: u64 = 0;
-    for input in inputs {
-        let Some(next_sum) = input_sum.checked_add(input.amount.get()) else {
-            return Ok(MeltOutcome::Unbalanced);
-        };
-        input_sum = next_sum;
-        let hashed = database::queries::proofs::HashedProofSecret::new(input.secret)
-            .map_err(MeltError::HashToCurve)?;
-        let hashed_secret = hashed.hashed_secret();
-        if !seen_inputs.insert(hashed_secret.to_compressed_bytes()) {
-            return Ok(MeltOutcome::DuplicateInputs);
-        }
-        hashed_secrets.push(hashed_secret);
-        let verified_before_transaction =
-            if let Some(derived) = mint_keys.cached_keyset(input.keyset_id) {
-                let secret_key = derived.secret_key(input.amount);
-                if cashu::verify_point(
-                    secret_key,
-                    cashu::PointSignature {
-                        hashed_secret: &hashed_secret,
-                        signature: &input.signature,
-                    },
-                )
-                .is_err()
-                {
-                    return Ok(MeltOutcome::ProofVerificationFailed);
-                }
-                true
-            } else {
-                false
-            };
-        prepared_inputs.push(PreparedInput {
-            amount: input.amount,
-            keyset_id: input.keyset_id,
-            secret: hashed,
-            signature: input.signature,
-            witness: input.witness,
-            verified_before_transaction,
-        });
-    }
-
-    let mut seen_outputs = std::collections::HashSet::with_capacity(outputs.len());
-    let mut blinded_messages = Vec::with_capacity(outputs.len());
-    for output in &outputs {
-        if !seen_outputs.insert(output.blinded_message.to_compressed_bytes()) {
-            return Ok(MeltOutcome::DuplicateOutputs);
-        }
-        blinded_messages.push(output.blinded_message);
-    }
-
-    let hashed_secrets = crate::swap::QueryBatch::try_from_vec(hashed_secrets)
-        .unwrap_or_else(|_| unreachable!("inputs length bounded by ARRAY_LENGTH_MAX"));
-    let blinded_messages = crate::swap::QueryBatch::try_from_vec(blinded_messages)
-        .unwrap_or_else(|_| unreachable!("outputs length bounded by ARRAY_LENGTH_MAX"));
+    let input_keysets =
+        resolve_input_keysets(database, mint_keys, &inputs).await.map_err(MeltError::Database)?;
 
     let quote_digest = quote_id.digest();
     let quote_id_string = quote_id.to_string();
     let now_unix = database.now().get().unix_timestamp();
-    let prepared_inputs = std::sync::Arc::new(prepared_inputs);
-    let outputs = std::sync::Arc::new(outputs);
-    let prepared_for_conditions = std::sync::Arc::clone(&prepared_inputs);
-    let outputs_for_conditions = std::sync::Arc::clone(&outputs);
-    let conditions_ok = crate::admins::off_the_workers(move || {
-        let condition_inputs: Vec<cashu::SpendingConditionProofInput<'_>> = prepared_for_conditions
-            .iter()
-            .map(|prepared| cashu::SpendingConditionProofInput {
-                secret: prepared.secret.secret().as_str(),
-                signature: prepared.signature,
-                witness: prepared
-                    .witness
-                    .as_ref()
-                    .map(database::queries::proofs::ProofWitness::as_str),
-            })
-            .collect();
-        let condition_outputs: Vec<cashu::SpendingConditionOutputInput> = outputs_for_conditions
-            .iter()
-            .map(|output| cashu::SpendingConditionOutputInput {
-                amount: BLANK_OUTPUT_AMOUNT,
-                blinded_message: output.blinded_message,
-            })
-            .collect();
-        cashu::verify_spending_conditions(
-            &condition_inputs,
-            cashu::SpendingConditionOperation::Melt {
-                outputs: &condition_outputs,
-                quote_id: &quote_id_string,
-            },
+    let keys = std::sync::Arc::clone(mint_keys);
+    let prepared = crate::admins::off_the_workers(move || {
+        prepare_and_verify_melt(
+            &keys,
+            &input_keysets,
+            quote_digest,
+            &quote_id_string,
+            inputs,
+            outputs,
             now_unix,
         )
-        .is_ok()
     })
     .await
-    .map_err(|cancelled| MeltError::CryptoCancelled(cancelled.0))?;
-    if !conditions_ok {
-        return Ok(MeltOutcome::ProofVerificationFailed);
-    }
+    .map_err(|cancelled| MeltError::CryptoCancelled(cancelled.0))??;
 
-    let request_digest = melt_request_digest(quote_digest, &prepared_inputs, &outputs);
-    let keys = std::sync::Arc::clone(mint_keys);
+    let PreparedMelt {
+        prepared_inputs,
+        hashed_secrets,
+        outputs,
+        blinded_messages,
+        input_sum,
+        request_digest,
+    } = match prepared {
+        PrepareMeltOutcome::Prepared(prepared) => prepared,
+        PrepareMeltOutcome::Refused(outcome) => return Ok(outcome),
+    };
+
     let hashed_secrets_for_conflict = hashed_secrets.clone();
     let blinded_messages_for_conflict = blinded_messages.clone();
     let written = database
         .write(async move |connection| {
             melt_in_transaction(
                 connection,
-                &keys,
                 quote_digest,
                 request_digest,
                 &prepared_inputs,
@@ -661,10 +770,7 @@ pub async fn melt(
         },
     };
 
-    match outcome {
-        std::ops::ControlFlow::Continue(result) => Ok(result),
-        std::ops::ControlFlow::Break(error) => Err(MeltError::Derivation(error)),
-    }
+    Ok(outcome)
 }
 
 async fn try_melt_replay(
@@ -697,7 +803,6 @@ async fn try_melt_replay(
 
 async fn melt_in_transaction(
     connection: &mut database::WriteConnection<'_>,
-    mint_keys: &crate::keysets::MintKeys,
     quote_digest: database::queries::mint_quotes::QuoteDigest,
     request_digest: database::queries::RequestDigest,
     prepared_inputs: &[PreparedInput],
@@ -705,24 +810,19 @@ async fn melt_in_transaction(
     outputs: &[BlankOutputInput],
     blinded_messages: &crate::swap::QueryBatch<cashu::Point>,
     input_sum: u64,
-) -> Result<
-    std::ops::ControlFlow<crate::keysets::KeysetDerivationError, MeltOutcome>,
-    database::Error,
-> {
+) -> Result<MeltOutcome, database::Error> {
     let Some(quote) =
         database::queries::melt_quotes::find_by_digest_for_update(connection, quote_digest).await?
     else {
-        return Ok(std::ops::ControlFlow::Continue(MeltOutcome::NotFound));
+        return Ok(MeltOutcome::NotFound);
     };
     match quote.state() {
         database::queries::melt_quotes::MeltQuoteState::Unpaid => {},
         database::queries::melt_quotes::MeltQuoteState::Pending { .. } => {
             if quote.request_digest() == Some(request_digest) {
-                return Ok(std::ops::ControlFlow::Continue(MeltOutcome::Sent {
-                    quote: Box::new(quote),
-                }));
+                return Ok(MeltOutcome::Sent { quote: Box::new(quote) });
             }
-            return Ok(std::ops::ControlFlow::Continue(MeltOutcome::QuotePending));
+            return Ok(MeltOutcome::QuotePending);
         },
         database::queries::melt_quotes::MeltQuoteState::Paid { .. } => {
             if quote.request_digest() == Some(request_digest) {
@@ -731,16 +831,16 @@ async fn melt_in_transaction(
                     quote.id(),
                 )
                 .await?;
-                return Ok(std::ops::ControlFlow::Continue(MeltOutcome::Replayed {
+                return Ok(MeltOutcome::Replayed {
                     quote: Box::new(quote),
                     change: change.iter().map(to_issued_signature).collect(),
-                }));
+                });
             }
-            return Ok(std::ops::ControlFlow::Continue(MeltOutcome::AlreadyPaid));
+            return Ok(MeltOutcome::AlreadyPaid);
         },
     }
     if quote.expires_at() <= connection.now().get() {
-        return Ok(std::ops::ControlFlow::Continue(MeltOutcome::Expired));
+        return Ok(MeltOutcome::Expired);
     }
     if let Some(active) = database::queries::melt_quotes::find_active_by_payment_hash(
         connection,
@@ -748,11 +848,11 @@ async fn melt_in_transaction(
     )
     .await?
     {
-        return Ok(std::ops::ControlFlow::Continue(if active.paid_at().is_some() {
+        return Ok(if active.paid_at().is_some() {
             MeltOutcome::AlreadyPaid
         } else {
             MeltOutcome::QuotePending
-        }));
+        });
     }
 
     let keyset_rows = database::queries::keysets::list(connection).await?;
@@ -765,36 +865,17 @@ async fn melt_in_transaction(
     for prepared in prepared_inputs {
         let Ok(keyset_id) = database::queries::keysets::KeysetIdV2::try_from(prepared.keyset_id)
         else {
-            return Ok(std::ops::ControlFlow::Continue(MeltOutcome::UnknownKeyset));
+            return Ok(MeltOutcome::UnknownKeyset);
         };
         let Some(&keyset_row) = by_keyset_id.get(&keyset_id) else {
-            return Ok(std::ops::ControlFlow::Continue(MeltOutcome::UnknownKeyset));
+            return Ok(MeltOutcome::UnknownKeyset);
         };
         if let Some(first_unit) = input_unit {
             if keyset_row.unit() != first_unit {
-                return Ok(std::ops::ControlFlow::Continue(MeltOutcome::MultipleUnits));
+                return Ok(MeltOutcome::MultipleUnits);
             }
         } else {
             input_unit = Some(keyset_row.unit());
-        }
-        if !prepared.verified_before_transaction {
-            let derived = match mint_keys.keyset_for(keyset_row) {
-                Ok(derived) => derived,
-                Err(error) => return Ok(std::ops::ControlFlow::Break(error)),
-            };
-            let secret_key = derived.secret_key(prepared.amount);
-            let hashed_secret = prepared.secret.hashed_secret();
-            if cashu::verify_point(
-                secret_key,
-                cashu::PointSignature {
-                    hashed_secret: &hashed_secret,
-                    signature: &prepared.signature,
-                },
-            )
-            .is_err()
-            {
-                return Ok(std::ops::ControlFlow::Continue(MeltOutcome::ProofVerificationFailed));
-            }
         }
         input_fees.push(keyset_row.input_fee_parts_per_thousand().get());
         new_pending_proofs.push(database::queries::proofs::NewSpentProof {
@@ -806,7 +887,7 @@ async fn melt_in_transaction(
         });
     }
     if input_unit != Some(quote.unit()) {
-        return Ok(std::ops::ControlFlow::Continue(MeltOutcome::UnitMismatch));
+        return Ok(MeltOutcome::UnitMismatch);
     }
 
     let mut output_unit: Option<database::queries::keysets::MintUnit> = None;
@@ -814,17 +895,17 @@ async fn melt_in_transaction(
     for (index, output) in outputs.iter().enumerate() {
         let Ok(keyset_id) = database::queries::keysets::KeysetIdV2::try_from(output.keyset_id)
         else {
-            return Ok(std::ops::ControlFlow::Continue(MeltOutcome::UnknownKeyset));
+            return Ok(MeltOutcome::UnknownKeyset);
         };
         let Some(&keyset_row) = by_keyset_id.get(&keyset_id) else {
-            return Ok(std::ops::ControlFlow::Continue(MeltOutcome::UnknownKeyset));
+            return Ok(MeltOutcome::UnknownKeyset);
         };
         if !keyset_row.is_active() {
-            return Ok(std::ops::ControlFlow::Continue(MeltOutcome::InactiveKeyset));
+            return Ok(MeltOutcome::InactiveKeyset);
         }
         if let Some(first_unit) = output_unit {
             if keyset_row.unit() != first_unit {
-                return Ok(std::ops::ControlFlow::Continue(MeltOutcome::MultipleUnits));
+                return Ok(MeltOutcome::MultipleUnits);
             }
         } else {
             output_unit = Some(keyset_row.unit());
@@ -840,21 +921,21 @@ async fn melt_in_transaction(
     if let Some(unit) = output_unit
         && unit != quote.unit()
     {
-        return Ok(std::ops::ControlFlow::Continue(MeltOutcome::UnitMismatch));
+        return Ok(MeltOutcome::UnitMismatch);
     }
 
     let Ok(input_fee) = cashu::input_fee(&input_fees) else {
-        return Ok(std::ops::ControlFlow::Continue(MeltOutcome::Unbalanced));
+        return Ok(MeltOutcome::Unbalanced);
     };
     let Some(required) = quote
         .amount()
         .checked_add(quote.fee_reserve())
         .and_then(|subtotal| subtotal.checked_add(input_fee))
     else {
-        return Ok(std::ops::ControlFlow::Continue(MeltOutcome::Unbalanced));
+        return Ok(MeltOutcome::Unbalanced);
     };
     if input_sum < required {
-        return Ok(std::ops::ControlFlow::Continue(MeltOutcome::Unbalanced));
+        return Ok(MeltOutcome::Unbalanced);
     }
 
     let existing_proofs =
@@ -863,18 +944,14 @@ async fn melt_in_transaction(
         let any_spent = existing_proofs.iter().any(|proof| {
             matches!(proof.state(), database::queries::proofs::ProofState::Spent { .. })
         });
-        return Ok(std::ops::ControlFlow::Continue(if any_spent {
-            MeltOutcome::AlreadySpent
-        } else {
-            MeltOutcome::ProofsPending
-        }));
+        return Ok(if any_spent { MeltOutcome::AlreadySpent } else { MeltOutcome::ProofsPending });
     }
 
     let existing_signatures =
         database::queries::blind_signatures::find_by_blinded_messages(connection, blinded_messages)
             .await?;
     if !existing_signatures.is_empty() {
-        return Ok(std::ops::ControlFlow::Continue(MeltOutcome::OutputsAlreadySigned));
+        return Ok(MeltOutcome::OutputsAlreadySigned);
     }
     let existing_change = database::queries::melt_quotes::find_change_outputs_by_blinded_messages(
         connection,
@@ -882,7 +959,7 @@ async fn melt_in_transaction(
     )
     .await?;
     if !existing_change.is_empty() {
-        return Ok(std::ops::ControlFlow::Continue(MeltOutcome::OutputsPending));
+        return Ok(MeltOutcome::OutputsPending);
     }
 
     let next_state_version = quote
@@ -922,7 +999,7 @@ async fn melt_in_transaction(
     }
     crate::watch::changed::<MeltQuoteWatch>(connection, &quote_digest).await?;
 
-    Ok(std::ops::ControlFlow::Continue(MeltOutcome::Sent { quote: Box::new(pending_quote) }))
+    Ok(MeltOutcome::Sent { quote: Box::new(pending_quote) })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1024,6 +1101,7 @@ pub enum SettleError {
     Database(database::Error),
     Derivation(crate::keysets::KeysetDerivationError),
     Dleq(cashu::DleqError),
+    CryptoCancelled(tokio::task::JoinError),
 }
 
 impl std::fmt::Display for SettleError {
@@ -1032,15 +1110,33 @@ impl std::fmt::Display for SettleError {
             Self::Database(error) => write!(formatter, "settling melt quote: {error}"),
             Self::Derivation(error) => std::fmt::Display::fmt(error, formatter),
             Self::Dleq(error) => std::fmt::Display::fmt(error, formatter),
+            Self::CryptoCancelled(error) => {
+                write!(formatter, "melt settlement cryptography was cancelled: {error}")
+            },
         }
     }
 }
 
 impl std::error::Error for SettleError {}
 
-enum SettleInternalError {
-    Derivation(crate::keysets::KeysetDerivationError),
-    Dleq(cashu::DleqError),
+struct ChangeOutputToSign {
+    keyset: database::queries::keysets::Keyset,
+    blinded_message: cashu::Point,
+    denomination: database::queries::Denomination,
+}
+
+struct SettlePlan {
+    expected_state_version: u32,
+    pending_proofs_count: usize,
+    blank_outputs_count: usize,
+    latest_seen_at: time::OffsetDateTime,
+    spent_hashed_secrets: Vec<cashu::Point>,
+    change_to_sign: Vec<ChangeOutputToSign>,
+}
+
+enum SettlePreflight {
+    Ready(SettlePlan),
+    Early(SettleOutcome),
 }
 
 pub async fn settled(
@@ -1050,61 +1146,95 @@ pub async fn settled(
     preimage: database::queries::melt_quotes::PaymentPreimage,
     fee_paid_satoshis: u64,
 ) -> Result<SettleOutcome, SettleError> {
-    let keys = std::sync::Arc::clone(mint_keys);
-    let outcome = database
-        .write(async move |connection| {
-            settle_in_transaction(connection, &keys, quote_digest, preimage, fee_paid_satoshis)
-                .await
+    let preflight = database
+        .read(async move |connection| {
+            settle_preflight(connection, quote_digest, preimage, fee_paid_satoshis).await
         })
         .await
         .map_err(SettleError::Database)?;
 
-    match outcome {
-        std::ops::ControlFlow::Continue(result) => Ok(result),
-        std::ops::ControlFlow::Break(SettleInternalError::Derivation(error)) => {
-            Err(SettleError::Derivation(error))
-        },
-        std::ops::ControlFlow::Break(SettleInternalError::Dleq(error)) => {
-            Err(SettleError::Dleq(error))
-        },
-    }
+    let SettlePlan {
+        expected_state_version,
+        pending_proofs_count,
+        blank_outputs_count,
+        latest_seen_at,
+        spent_hashed_secrets,
+        change_to_sign,
+    } = match preflight {
+        SettlePreflight::Ready(plan) => plan,
+        SettlePreflight::Early(outcome) => return Ok(outcome),
+    };
+
+    let change_batch = if change_to_sign.is_empty() {
+        None
+    } else {
+        let keys = std::sync::Arc::clone(mint_keys);
+        let change_signatures =
+            crate::admins::off_the_workers(move || sign_change_outputs(&keys, change_to_sign))
+                .await
+                .map_err(|cancelled| SettleError::CryptoCancelled(cancelled.0))??;
+        let batch = database::queries::NonEmptyBatch::try_from_vec(change_signatures)
+            .unwrap_or_else(|_| {
+                unreachable!("change_signatures is non-empty and <= CHANGE_OUTPUTS_MAX")
+            });
+        Some(batch)
+    };
+
+    database
+        .write(async move |connection| {
+            settle_commit(
+                connection,
+                quote_digest,
+                preimage,
+                fee_paid_satoshis,
+                expected_state_version,
+                pending_proofs_count,
+                blank_outputs_count,
+                latest_seen_at,
+                &spent_hashed_secrets,
+                change_batch.as_ref(),
+            )
+            .await
+        })
+        .await
+        .map_err(SettleError::Database)
 }
 
-async fn settle_in_transaction(
-    connection: &mut database::WriteConnection<'_>,
-    mint_keys: &crate::keysets::MintKeys,
+async fn settle_preflight(
+    connection: &mut database::ReadConnection<'_>,
     quote_digest: database::queries::mint_quotes::QuoteDigest,
     preimage: database::queries::melt_quotes::PaymentPreimage,
     fee_paid_satoshis: u64,
-) -> Result<std::ops::ControlFlow<SettleInternalError, SettleOutcome>, database::Error> {
+) -> Result<SettlePreflight, database::Error> {
     let Some(quote) =
-        database::queries::melt_quotes::find_by_digest_for_update(connection, quote_digest).await?
+        database::queries::melt_quotes::find_by_digest(connection, quote_digest).await?
     else {
-        return Ok(std::ops::ControlFlow::Continue(SettleOutcome::NotFound));
+        return Ok(SettlePreflight::Early(SettleOutcome::NotFound));
     };
     match quote.state() {
         database::queries::melt_quotes::MeltQuoteState::Pending { .. } => {},
         database::queries::melt_quotes::MeltQuoteState::Paid { .. } => {
-            return Ok(std::ops::ControlFlow::Continue(SettleOutcome::AlreadySettled));
+            return Ok(SettlePreflight::Early(SettleOutcome::AlreadySettled));
         },
         database::queries::melt_quotes::MeltQuoteState::Unpaid => {
-            return Ok(std::ops::ControlFlow::Continue(SettleOutcome::NotPending));
+            return Ok(SettlePreflight::Early(SettleOutcome::NotPending));
         },
     }
     if !preimage.matches(quote.payment_hash()) {
-        return Ok(std::ops::ControlFlow::Continue(SettleOutcome::PreimageMismatch));
+        return Ok(SettlePreflight::Early(SettleOutcome::PreimageMismatch));
     }
 
     let pending_proofs =
         database::queries::proofs::find_by_melt_quote(connection, quote.id()).await?;
     assert!(!pending_proofs.is_empty(), "a pending melt quote always holds its pending proofs");
     let keyset_rows = database::queries::keysets::list(connection).await?;
-    let by_row_id: std::collections::HashMap<i32, _> =
-        keyset_rows.iter().map(|row| (*row.id(), row)).collect();
+    let by_row_id: std::collections::HashMap<i32, database::queries::keysets::Keyset> =
+        keyset_rows.into_iter().map(|row| (*row.id(), row)).collect();
 
     let mut input_total: u64 = 0;
     let mut input_fees = Vec::with_capacity(pending_proofs.len());
     let mut latest_seen_at = pending_proofs[0].seen_at();
+    let mut spent_hashed_secrets = Vec::with_capacity(pending_proofs.len());
     for proof in &pending_proofs {
         input_total = input_total
             .checked_add(proof.amount().get())
@@ -1114,6 +1244,7 @@ async fn settle_in_transaction(
             .unwrap_or_else(|| unreachable!("FK enforces proof keyset exists"));
         input_fees.push(keyset.input_fee_parts_per_thousand().get());
         latest_seen_at = latest_seen_at.max(proof.seen_at());
+        spent_hashed_secrets.push(proof.hashed_secret());
     }
     let input_fee = cashu::input_fee(&input_fees)
         .unwrap_or_else(|_| unreachable!("stored input fee sum fits in u64"));
@@ -1126,56 +1257,113 @@ async fn settle_in_transaction(
         database::queries::melt_quotes::find_change_outputs_by_melt_quote(connection, quote.id())
             .await?;
 
-    let mut change_signatures = Vec::new();
     let parts = decompose_change(change_satoshis);
     let skip = parts.len().saturating_sub(blank_outputs.len());
+    let mut change_to_sign = Vec::with_capacity(blank_outputs.len().min(parts.len()));
     for (output, amount) in blank_outputs.iter().zip(parts.into_iter().skip(skip)) {
-        let keyset_row = by_row_id
+        let keyset = *by_row_id
             .get(&*output.keyset_row_id())
             .unwrap_or_else(|| unreachable!("FK enforces blank output keyset exists"));
-        let derived = match mint_keys.keyset_for(keyset_row) {
-            Ok(derived) => derived,
-            Err(error) => {
-                return Ok(std::ops::ControlFlow::Break(SettleInternalError::Derivation(error)));
-            },
-        };
         let denomination = database::queries::Denomination::new(amount)
             .unwrap_or_else(|_| unreachable!("decompose_change yields denominations"));
-        let secret_key = derived.secret_key(denomination);
-        let blinded_message = output.blinded_message();
-        let signed = match cashu::sign_with_dleq(secret_key, &blinded_message) {
-            Ok(signed) => signed,
-            Err(error) => {
-                return Ok(std::ops::ControlFlow::Break(SettleInternalError::Dleq(error)));
+        change_to_sign.push(ChangeOutputToSign {
+            keyset,
+            blinded_message: output.blinded_message(),
+            denomination,
+        });
+    }
+
+    Ok(SettlePreflight::Ready(SettlePlan {
+        expected_state_version: quote.state_version(),
+        pending_proofs_count: pending_proofs.len(),
+        blank_outputs_count: blank_outputs.len(),
+        latest_seen_at,
+        spent_hashed_secrets,
+        change_to_sign,
+    }))
+}
+
+fn sign_change_outputs(
+    mint_keys: &crate::keysets::MintKeys,
+    change_to_sign: Vec<ChangeOutputToSign>,
+) -> Result<Vec<database::queries::blind_signatures::NewBlindSignature>, SettleError> {
+    let mut derived_cache: std::collections::HashMap<
+        database::queries::keysets::KeysetIdV2,
+        std::sync::Arc<crate::keysets::DerivedKeyset>,
+    > = std::collections::HashMap::new();
+    let mut change_signatures = Vec::with_capacity(change_to_sign.len());
+    for item in change_to_sign {
+        let derived = match derived_cache.entry(item.keyset.keyset_id()) {
+            std::collections::hash_map::Entry::Occupied(occupied) => occupied.into_mut(),
+            std::collections::hash_map::Entry::Vacant(vacant) => {
+                let derived =
+                    mint_keys.keyset_for(&item.keyset).map_err(SettleError::Derivation)?;
+                vacant.insert(derived)
             },
         };
+        let signed = cashu::sign_with_dleq_with_keypair(
+            derived.keypair(item.denomination),
+            &item.blinded_message,
+        )
+        .map_err(SettleError::Dleq)?;
         change_signatures.push(
             database::queries::blind_signatures::NewBlindSignature::for_melt_change(
-                keyset_row,
-                blinded_message,
-                denomination,
+                &item.keyset,
+                item.blinded_message,
+                item.denomination,
                 signed,
             ),
         );
     }
+    change_signatures
+        .sort_unstable_by_key(|signature| signature.blinded_message().to_compressed_bytes());
+    Ok(change_signatures)
+}
 
-    let change_count = change_signatures.len();
-    if !change_signatures.is_empty() {
-        change_signatures
-            .sort_unstable_by_key(|signature| signature.blinded_message().to_compressed_bytes());
-        let change_batch = database::queries::NonEmptyBatch::try_from_vec(change_signatures)
-            .unwrap_or_else(|_| {
-                unreachable!("change_signatures is non-empty and <= CHANGE_OUTPUTS_MAX")
-            });
+async fn settle_commit(
+    connection: &mut database::WriteConnection<'_>,
+    quote_digest: database::queries::mint_quotes::QuoteDigest,
+    preimage: database::queries::melt_quotes::PaymentPreimage,
+    fee_paid_satoshis: u64,
+    expected_state_version: u32,
+    pending_proofs_count: usize,
+    blank_outputs_count: usize,
+    latest_seen_at: time::OffsetDateTime,
+    spent_hashed_secrets: &[cashu::Point],
+    change_batch: Option<
+        &crate::swap::SwapBatch<database::queries::blind_signatures::NewBlindSignature>,
+    >,
+) -> Result<SettleOutcome, database::Error> {
+    let Some(quote) =
+        database::queries::melt_quotes::find_by_digest_for_update(connection, quote_digest).await?
+    else {
+        return Ok(SettleOutcome::NotFound);
+    };
+    match quote.state() {
+        database::queries::melt_quotes::MeltQuoteState::Pending { .. } => {
+            if quote.state_version() != expected_state_version {
+                return Ok(SettleOutcome::NotPending);
+            }
+        },
+        database::queries::melt_quotes::MeltQuoteState::Paid { .. } => {
+            return Ok(SettleOutcome::AlreadySettled);
+        },
+        database::queries::melt_quotes::MeltQuoteState::Unpaid => {
+            return Ok(SettleOutcome::NotPending);
+        },
+    }
+
+    let change_count = change_batch.map_or(0, |batch| batch.len());
+    if let Some(change_batch) = change_batch {
         database::queries::blind_signatures::insert_batch(
             connection,
-            &change_batch,
+            change_batch,
             database::queries::blind_signatures::SignatureQuote::Melt(quote.id()),
             None,
         )
         .await?;
     }
-    if !blank_outputs.is_empty() {
+    if blank_outputs_count > 0 {
         let keep_slots = u16::try_from(change_count)
             .unwrap_or_else(|_| unreachable!("change_count <= CHANGE_OUTPUTS_MAX"));
         let deleted_unused = database::queries::melt_quotes::delete_change_outputs_after_slot(
@@ -1184,7 +1372,7 @@ async fn settle_in_transaction(
             keep_slots,
         )
         .await?;
-        assert!(deleted_unused <= blank_outputs.len());
+        assert!(deleted_unused <= blank_outputs_count);
     }
 
     let now = connection.now().get();
@@ -1193,13 +1381,11 @@ async fn settle_in_transaction(
         connection,
         quote.id(),
         spent_at,
-        pending_proofs.len(),
+        pending_proofs_count,
     )
     .await?;
-    let spent_hashed_secrets: Vec<cashu::Point> =
-        pending_proofs.iter().map(database::queries::proofs::StoredProof::hashed_secret).collect();
-    database::queries::proofs::bump_state_versions(connection, &spent_hashed_secrets).await?;
-    crate::watch::changed_many::<crate::swap::ProofStateWatch>(connection, &spent_hashed_secrets)
+    database::queries::proofs::bump_state_versions(connection, spent_hashed_secrets).await?;
+    crate::watch::changed_many::<crate::swap::ProofStateWatch>(connection, spent_hashed_secrets)
         .await?;
 
     match fee_paid_satoshis.saturating_sub(quote.fee_reserve()) {
@@ -1228,10 +1414,7 @@ async fn settle_in_transaction(
     .unwrap_or_else(|| unreachable!("FOR UPDATE lock holds pending quote at state_version"));
     crate::watch::changed::<MeltQuoteWatch>(connection, &quote_digest).await?;
 
-    Ok(std::ops::ControlFlow::Continue(SettleOutcome::Settled {
-        quote: Box::new(paid_quote),
-        change_count,
-    }))
+    Ok(SettleOutcome::Settled { quote: Box::new(paid_quote), change_count })
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1772,7 +1955,7 @@ mod tests {
         assert_eq!(stale_fail, crate::melt::FailOutcome::NotPending);
 
         let settled = database::within(
-            database::Budget::of(1),
+            database::Budget::of(2),
             crate::melt::settled(&pool, &mint_keys, quote_id.digest(), preimage, 0),
         )
         .await
@@ -2406,7 +2589,7 @@ mod tests {
         match (melt_result, swap_result) {
             (crate::melt::MeltOutcome::Sent { .. }, crate::swap::SwapOutcome::OutputsPending) => {
                 let settled = database::within(
-                    database::Budget::of(1),
+                    database::Budget::of(2),
                     crate::melt::settled(&pool, &mint_keys, quote_id.digest(), preimage, 0),
                 )
                 .await
@@ -2475,7 +2658,7 @@ mod tests {
             settle_handles.push(tokio::spawn(async move {
                 settle_barrier.wait().await;
                 database::within(
-                    database::Budget::of(1),
+                    database::Budget::of(2),
                     crate::melt::settled(&pool, &mint_keys, quote_id.digest(), preimage, 10),
                 )
                 .await
@@ -2565,7 +2748,7 @@ mod tests {
         assert!(matches!(replayed_pending, crate::melt::MeltOutcome::Sent { .. }));
 
         let settled = database::within(
-            database::Budget::of(1),
+            database::Budget::of(2),
             crate::melt::settled(&pool, &mint_keys, quote_id.digest(), preimage, 2),
         )
         .await
@@ -2780,5 +2963,195 @@ mod tests {
         .unwrap();
         assert_eq!(stale.len(), 1);
         assert_eq!(stale[0].request.amountless_amount_milli_satoshis(), Some(expected_250k));
+    }
+
+    #[tokio::test]
+    async fn concurrent_settles_with_change_return_one_settled_and_one_already_settled() {
+        let (_test_database, pool, mint_keys, keyset) = setup(4).await;
+        let future_seconds: u64 = 2_000_000_000;
+        let preimage = database::queries::melt_quotes::PaymentPreimage::new([0x7a; 32]);
+        let invoice = signed_invoice(Some(10_000), preimage, future_seconds, 3600);
+        let crate::melt::QuoteOutcome::Quoted { quote_id, .. } = database::within(
+            database::Budget::of(1),
+            crate::melt::quote(&pool, database::queries::keysets::MintUnit::Sat, invoice, None),
+        )
+        .await
+        .unwrap() else {
+            panic!("expected Quoted");
+        };
+
+        let proof = make_proof(&mint_keys, &keyset, 16, "conc-settle-change-16");
+        let (blank_a, secret_a, blinding_a) =
+            make_blank_output(keyset.keyset_id().get(), "conc-settle-change-a");
+        let (blank_b, secret_b, blinding_b) =
+            make_blank_output(keyset.keyset_id().get(), "conc-settle-change-b");
+        let sent = database::within(
+            database::Budget::of(2),
+            crate::melt::melt(&pool, &mint_keys, quote_id, vec![proof], vec![blank_a, blank_b]),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(sent, crate::melt::MeltOutcome::Sent { .. }));
+
+        let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(2));
+        let mut handles = Vec::new();
+        for _ in 0..2 {
+            let pool = pool.clone();
+            let mint_keys = std::sync::Arc::clone(&mint_keys);
+            let barrier = std::sync::Arc::clone(&barrier);
+            handles.push(tokio::spawn(async move {
+                barrier.wait().await;
+                database::within(
+                    database::Budget::of(2),
+                    crate::melt::settled(&pool, &mint_keys, quote_id.digest(), preimage, 0),
+                )
+                .await
+                .unwrap()
+            }));
+        }
+
+        let mut settled_count = 0_usize;
+        let mut already_settled = 0_usize;
+        for handle in handles {
+            match handle.await.unwrap() {
+                crate::melt::SettleOutcome::Settled { change_count, .. } => {
+                    assert_eq!(change_count, 2);
+                    settled_count += 1;
+                },
+                crate::melt::SettleOutcome::AlreadySettled => already_settled += 1,
+                other => panic!("unexpected concurrent settle outcome: {other:?}"),
+            }
+        }
+        assert_eq!(settled_count, 1);
+        assert_eq!(already_settled, 1);
+
+        let crate::melt::FindQuoteOutcome::Found(snapshot) =
+            database::within(database::Budget::of(1), crate::melt::find_quote(&pool, quote_id))
+                .await
+                .unwrap()
+        else {
+            panic!("expected Found");
+        };
+        assert_eq!(snapshot.change.len(), 2);
+        assert_eq!(snapshot.change[0].amount.get() + snapshot.change[1].amount.get(), 6);
+        let derived = mint_keys.active_keyset_for(&keyset).unwrap();
+        for (signature, (blank, secret, blinding)) in snapshot
+            .change
+            .iter()
+            .zip([(blank_a, secret_a, blinding_a), (blank_b, secret_b, blinding_b)])
+        {
+            let keypair = derived.keypair(signature.amount);
+            let public_key = keypair.public_key();
+            assert!(
+                cashu::verify_dleq_blind_signature(
+                    cashu::BlindSignature {
+                        mint_public_key: &public_key,
+                        blinded_message: &blank.blinded_message,
+                        blinded_signature: &signature.blinded_signature,
+                    },
+                    &signature.dleq,
+                )
+                .is_ok()
+            );
+            let unblinded =
+                cashu::unblind(&signature.blinded_signature, &blinding, &public_key).unwrap();
+            assert!(cashu::verify(keypair.secret_key(), secret.as_bytes(), &unblinded).is_ok());
+        }
+    }
+
+    #[tokio::test]
+    async fn settle_returns_not_pending_without_persisting_signatures_when_unpaid_before_commit() {
+        let (test_database, pool, mint_keys, keyset) = setup(4).await;
+        let future_seconds: u64 = 2_000_000_000;
+        let preimage = database::queries::melt_quotes::PaymentPreimage::new([0x7b; 32]);
+        let invoice = signed_invoice(Some(10_000), preimage, future_seconds, 3600);
+        let crate::melt::QuoteOutcome::Quoted { quote_id, quote } = database::within(
+            database::Budget::of(1),
+            crate::melt::quote(&pool, database::queries::keysets::MintUnit::Sat, invoice, None),
+        )
+        .await
+        .unwrap() else {
+            panic!("expected Quoted");
+        };
+
+        let proof = make_proof(&mint_keys, &keyset, 16, "unpaid-race-16");
+        let (blank_a, _, _) = make_blank_output(keyset.keyset_id().get(), "unpaid-race-a");
+        let (blank_b, _, _) = make_blank_output(keyset.keyset_id().get(), "unpaid-race-b");
+        let sent = database::within(
+            database::Budget::of(2),
+            crate::melt::melt(&pool, &mint_keys, quote_id, vec![proof], vec![blank_a, blank_b]),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(sent, crate::melt::MeltOutcome::Sent { .. }));
+
+        let (client, connection) =
+            tokio_postgres::connect(test_database.url(), tokio_postgres::NoTls).await.unwrap();
+        let connection_task = tokio::spawn(async move {
+            connection.await.unwrap();
+        });
+
+        client.batch_execute("BEGIN ISOLATION LEVEL READ COMMITTED").await.unwrap();
+        let locked_id: i64 = client
+            .query_one("SELECT id FROM melt_quotes WHERE id = $1 FOR UPDATE", &[&*quote.id()])
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(locked_id, *quote.id());
+
+        let settle_task = tokio::spawn({
+            let pool = pool.clone();
+            let mint_keys = std::sync::Arc::clone(&mint_keys);
+            async move {
+                database::within(
+                    database::Budget::of(2),
+                    crate::melt::settled(&pool, &mint_keys, quote_id.digest(), preimage, 0),
+                )
+                .await
+                .unwrap()
+            }
+        });
+
+        wait_for_peer_lock(&client).await;
+
+        client
+            .execute("DELETE FROM proofs WHERE melt_quote_id = $1", &[&*quote.id()])
+            .await
+            .unwrap();
+        client
+            .execute("DELETE FROM melt_change_outputs WHERE melt_quote_id = $1", &[&*quote.id()])
+            .await
+            .unwrap();
+        client
+            .execute(
+                "UPDATE melt_quotes
+                    SET pending_at = NULL,
+                        pay_message_id = NULL,
+                        request_digest = NULL,
+                        state_version = state_version + 1
+                  WHERE id = $1",
+                &[&*quote.id()],
+            )
+            .await
+            .unwrap();
+        client.batch_execute("COMMIT").await.unwrap();
+
+        let outcome = settle_task.await.unwrap();
+        assert_eq!(outcome, crate::melt::SettleOutcome::NotPending);
+
+        let persisted = pool
+            .read(async move |connection| {
+                database::queries::blind_signatures::find_by_melt_quote_ordered(
+                    connection,
+                    quote.id(),
+                )
+                .await
+            })
+            .await
+            .unwrap();
+        assert_eq!(persisted, Vec::new());
+
+        drop(client);
+        connection_task.await.unwrap();
     }
 }
