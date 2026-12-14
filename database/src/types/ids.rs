@@ -1,7 +1,7 @@
 macro_rules! diesel_ids {
     ($($id:ident($integer:ty) as $sql:ident),+ $(,)?) => {
         $(
-            #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+            #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
             #[derive(diesel::expression::AsExpression, diesel::deserialize::FromSqlRow)]
             #[diesel(sql_type = diesel::sql_types::$sql)]
             pub struct $id($integer);

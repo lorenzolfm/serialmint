@@ -501,6 +501,53 @@ impl MintKeys {
         (found, missing)
     }
 
+    pub(crate) fn cached_metadata_by_row_ids(
+        &self,
+        row_ids: &[database::types::KeysetRowId],
+    ) -> (
+        std::collections::HashMap<database::types::KeysetRowId, CachedKeyset>,
+        Vec<database::types::KeysetRowId>,
+    ) {
+        assert!(
+            row_ids.len() <= database::queries::keysets::KEYSET_COUNT_MAX_USIZE,
+            "keyset row lookup count {} exceeds KEYSET_COUNT_MAX",
+            row_ids.len()
+        );
+        let mut seen = std::collections::HashSet::with_capacity(row_ids.len());
+        for &row_id in row_ids {
+            assert!(*row_id > 0, "keysets.id is GENERATED ALWAYS AS IDENTITY starting at 1");
+            assert!(seen.insert(row_id), "duplicate row_id in cached_metadata_by_row_ids lookup");
+        }
+        if row_ids.is_empty() {
+            return (std::collections::HashMap::new(), Vec::new());
+        }
+        let mut found = std::collections::HashMap::with_capacity(row_ids.len());
+        {
+            let metadata = self.metadata.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+            assert!(
+                metadata.entries.len() <= database::queries::keysets::KEYSET_COUNT_MAX_USIZE,
+                "keyset metadata cache count {} exceeds KEYSET_COUNT_MAX",
+                metadata.entries.len()
+            );
+            for &entry in metadata.entries.values() {
+                if seen.contains(&entry.id()) {
+                    assert!(
+                        found.insert(entry.id(), entry).is_none(),
+                        "distinct keyset_ids share primary key id"
+                    );
+                }
+            }
+        }
+        let mut missing = Vec::new();
+        for &row_id in row_ids {
+            if !found.contains_key(&row_id) {
+                missing.push(row_id);
+            }
+        }
+        assert_eq!(found.len() + missing.len(), row_ids.len());
+        (found, missing)
+    }
+
     fn begin_active_read(&self) -> ActiveMetadataRead {
         let metadata = self.metadata.read().unwrap_or_else(std::sync::PoisonError::into_inner);
         ActiveMetadataRead {
@@ -1961,6 +2008,23 @@ mod tests {
             Some(&crate::keysets::CachedKeyset::Active(initial))
         );
         assert_eq!(missing, Vec::new());
+
+        let (empty_rows, empty_missing_rows) = keys.cached_metadata_by_row_ids(&[]);
+        assert!(empty_rows.is_empty());
+        assert_eq!(empty_missing_rows, Vec::new());
+
+        let (found_rows, missing_rows) = keys.cached_metadata_by_row_ids(&[initial.id()]);
+        assert_eq!(
+            found_rows.get(&initial.id()),
+            Some(&crate::keysets::CachedKeyset::Active(initial))
+        );
+        assert_eq!(missing_rows, Vec::new());
+
+        let cold_rows = mint_keys();
+        let (cold_found_rows, cold_missing_rows) =
+            cold_rows.cached_metadata_by_row_ids(&[initial.id()]);
+        assert!(cold_found_rows.is_empty());
+        assert_eq!(cold_missing_rows, vec![initial.id()]);
 
         let cold_active = mint_keys();
         let crate::keysets::ActiveKeysOutcome::Found(active) =
