@@ -6,6 +6,7 @@
   const THEME_STORAGE_KEY = "serialmint-theme";
   const COPY_RESET_DELAY_MS = 1800;
   const COPY_BUTTONS_MAX = 32;
+  const TABLE_WRAPS_MAX = 16;
   const COPY_STATES = Object.freeze({
     IDLE: Object.freeze({ label: "Copy", announcement: "" }),
     COPIED: Object.freeze({ label: "Copied", announcement: "Command copied to clipboard." }),
@@ -188,6 +189,50 @@
     }
   }
 
+  function syncScrollableTable(wrap) {
+    assert(wrap instanceof HTMLElement, "table wrapper must be an element");
+    const overflowX = window.getComputedStyle(wrap).overflowX;
+    const isScrollable = overflowX !== "visible" && wrap.scrollWidth > wrap.clientWidth;
+    if (isScrollable) {
+      wrap.setAttribute("tabindex", "0");
+    } else {
+      wrap.removeAttribute("tabindex");
+    }
+  }
+
+  function initScrollableTables() {
+    const tableWraps = document.querySelectorAll(".table-wrap");
+    assert(
+      tableWraps.length <= TABLE_WRAPS_MAX,
+      `table wrapper count ${tableWraps.length} exceeds ${TABLE_WRAPS_MAX}`,
+    );
+    if (tableWraps.length === 0) {
+      return;
+    }
+
+    function syncAll() {
+      for (let index = 0; index < tableWraps.length; index += 1) {
+        syncScrollableTable(tableWraps[index]);
+      }
+    }
+
+    syncAll();
+
+    if (typeof ResizeObserver === "function") {
+      const observer = new ResizeObserver(syncAll);
+      for (let index = 0; index < tableWraps.length; index += 1) {
+        const wrap = tableWraps[index];
+        observer.observe(wrap);
+        if (wrap.firstElementChild instanceof HTMLElement) {
+          observer.observe(wrap.firstElementChild);
+        }
+      }
+    } else {
+      window.addEventListener("resize", syncAll);
+    }
+  }
+
   initThemeToggle(document.documentElement);
   initCopyButtons();
+  initScrollableTables();
 })();
