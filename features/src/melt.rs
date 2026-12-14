@@ -224,15 +224,14 @@ impl NodePubkey {
 
     pub fn from_hex(text: &str) -> Result<Self, InvalidNodePubkey> {
         let raw = text.as_bytes();
-        if raw.len() != NODE_PUBKEY_BYTES * 2 {
+        if raw.len() != NODE_PUBKEY_BYTES * 2 || !raw.iter().all(u8::is_ascii_hexdigit) {
             return Err(InvalidNodePubkey);
         }
         let mut bytes = [0_u8; NODE_PUBKEY_BYTES];
         let (pairs, _) = raw.as_chunks::<2>();
         for (slot, pair) in bytes.iter_mut().zip(pairs) {
-            let high = hex_nibble(pair[0]).ok_or(InvalidNodePubkey)?;
-            let low = hex_nibble(pair[1]).ok_or(InvalidNodePubkey)?;
-            *slot = (high << 4) | low;
+            let pair = std::str::from_utf8(pair).map_err(|_| InvalidNodePubkey)?;
+            *slot = u8::from_str_radix(pair, 16).map_err(|_| InvalidNodePubkey)?;
         }
         Self::from_bytes(bytes)
     }
@@ -240,15 +239,6 @@ impl NodePubkey {
     #[must_use]
     pub const fn as_bytes(&self) -> &[u8; NODE_PUBKEY_BYTES] {
         &self.0
-    }
-}
-
-const fn hex_nibble(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        b'A'..=b'F' => Some(byte - b'A' + 10),
-        _ => None,
     }
 }
 
@@ -2271,6 +2261,35 @@ mod tests {
                 .unwrap();
         assert_eq!(stale.len(), 1);
         assert_eq!(stale[0].quote_digest, quote_id.digest());
+        assert!(!stale[0].invoice_expired);
+
+        let crate::melt::PendingPaymentOutcome::Pending(not_expired_payment) =
+            crate::melt::pending_payment(&pool, quote_id.digest(), stale[0].state_version)
+                .await
+                .unwrap()
+        else {
+            panic!("expected PendingPayment");
+        };
+        assert!(!not_expired_payment.invoice_expired);
+
+        now.store(1_900_001_000, std::sync::atomic::Ordering::SeqCst);
+        let expired_stale =
+            crate::melt::stale_pending_melts(&pool, std::time::Duration::from_secs(15), limit)
+                .await
+                .unwrap();
+        assert_eq!(expired_stale.len(), 1);
+        assert!(expired_stale[0].invoice_expired);
+
+        let crate::melt::PendingPaymentOutcome::Pending(expired_payment) =
+            crate::melt::pending_payment(&pool, quote_id.digest(), stale[0].state_version)
+                .await
+                .unwrap()
+        else {
+            panic!("expected PendingPayment");
+        };
+        assert!(expired_payment.invoice_expired);
+
+        now.store(1_900_000_020, std::sync::atomic::Ordering::SeqCst);
 
         let settled =
             crate::melt::settled(&pool, &mint_keys, quote_id.digest(), preimage, 2).await.unwrap();
@@ -3041,5 +3060,92 @@ mod tests {
         .unwrap();
         assert_eq!(stale.len(), 1);
         assert_eq!(stale[0].request.amountless_amount_milli_satoshis(), Some(expected_250k));
+    }
+
+    #[test]
+    fn node_info_types_parse_and_validate() {
+        for (chain, network, expected) in [
+            ("bitcoin", "mainnet", Some(crate::melt::LightningNetwork::Mainnet)),
+            ("BITCOIN", "testnet", Some(crate::melt::LightningNetwork::Testnet)),
+            ("bitcoin", "testnet4", Some(crate::melt::LightningNetwork::Testnet)),
+            ("bitcoin", "regtest", Some(crate::melt::LightningNetwork::Regtest)),
+            ("bitcoin", "simnet", Some(crate::melt::LightningNetwork::Simnet)),
+            ("bitcoin", "signet", Some(crate::melt::LightningNetwork::Signet)),
+            ("bitcoin", "unknown", None),
+            ("litecoin", "mainnet", None),
+        ] {
+            assert_eq!(
+                crate::melt::LightningNetwork::from_lnd_chain(chain, network),
+                expected,
+                "{chain}/{network}"
+            );
+        }
+
+        assert_eq!(
+            crate::melt::LightningNetwork::from(lightning_invoice::Currency::Bitcoin),
+            crate::melt::LightningNetwork::Mainnet
+        );
+        assert_eq!(
+            crate::melt::LightningNetwork::from(lightning_invoice::Currency::BitcoinTestnet),
+            crate::melt::LightningNetwork::Testnet
+        );
+        assert_eq!(
+            crate::melt::LightningNetwork::from(lightning_invoice::Currency::Regtest),
+            crate::melt::LightningNetwork::Regtest
+        );
+        assert_eq!(
+            crate::melt::LightningNetwork::from(lightning_invoice::Currency::Simnet),
+            crate::melt::LightningNetwork::Simnet
+        );
+        assert_eq!(
+            crate::melt::LightningNetwork::from(lightning_invoice::Currency::Signet),
+            crate::melt::LightningNetwork::Signet
+        );
+
+        assert_eq!(
+            crate::melt::InvalidNodePubkey.to_string(),
+            "is not a 33-byte compressed secp256k1 public key"
+        );
+
+        let mut expected_bytes = [0_u8; crate::melt::NODE_PUBKEY_BYTES];
+        expected_bytes[0] = 0x02;
+        for (index, slot) in expected_bytes.iter_mut().enumerate().skip(1) {
+            *slot = u8::try_from(index).unwrap();
+        }
+        let hex_lower = "020102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20";
+        let parsed_lower = crate::melt::NodePubkey::from_hex(hex_lower).unwrap();
+        assert_eq!(parsed_lower.as_bytes(), &expected_bytes);
+
+        let mut expected_upper = expected_bytes;
+        expected_upper[0] = 0x03;
+        let hex_upper = "030102030405060708090A0B0C0D0E0F101112131415161718191A1B1C1D1E1F20";
+        let parsed_upper = crate::melt::NodePubkey::from_hex(hex_upper).unwrap();
+        assert_eq!(parsed_upper.as_bytes(), &expected_upper);
+
+        assert!(crate::melt::NodePubkey::from_bytes([0x02; 33]).is_ok());
+        assert!(crate::melt::NodePubkey::from_bytes([0x03; 33]).is_ok());
+        assert!(crate::melt::NodePubkey::from_bytes([0x04; 33]).is_err());
+        assert!(crate::melt::NodePubkey::from_bytes([0x00; 33]).is_err());
+
+        assert!(crate::melt::NodePubkey::from_hex("02").is_err());
+        assert!(crate::melt::NodePubkey::from_hex(&format!("{hex_lower}00")).is_err());
+        assert!(
+            crate::melt::NodePubkey::from_hex(
+                "02zz02030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
+            )
+            .is_err()
+        );
+        assert!(
+            crate::melt::NodePubkey::from_hex(
+                "02+102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
+            )
+            .is_err()
+        );
+        assert!(
+            crate::melt::NodePubkey::from_hex(
+                "040102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
+            )
+            .is_err()
+        );
     }
 }

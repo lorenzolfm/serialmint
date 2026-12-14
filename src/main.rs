@@ -381,6 +381,7 @@ async fn fetch_lightning_node_info(
                     tracing::debug!("LND node info receiver dropped before publish");
                 }
                 tracing::info!(network = ?info.network, "fetched LND node info");
+                stop.closed().await;
                 return Ok(());
             },
             Err(error) => {
@@ -429,5 +430,25 @@ mod tests {
                 "{window:?}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn fetch_lightning_node_info_publishes_node_info_to_watch_channel() {
+        let lightning = std::sync::Arc::new(serialmint::lightning::FakeLightning::new());
+        let expected = features::melt::LightningNodeInfo {
+            network: features::melt::LightningNetwork::Signet,
+            identity_pubkey: features::melt::NodePubkey::from_bytes([0x03; 33]).unwrap(),
+        };
+        lightning.set_node_info(expected);
+        let (sender, mut receiver) = tokio::sync::watch::channel(None);
+        let mut tasks = stop::Tasks::new();
+        let lightning_for_task: std::sync::Arc<dyn serialmint::lightning::Lightning> = lightning;
+        tasks.spawn("lnd-node-info", move |stop| async move {
+            crate::fetch_lightning_node_info(lightning_for_task, sender, stop).await
+        });
+        receiver.changed().await.unwrap();
+        assert_eq!(*receiver.borrow(), Some(expected));
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        tasks.stop().wait(deadline).await.unwrap();
     }
 }

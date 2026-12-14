@@ -2673,6 +2673,7 @@ mod tests {
     enum MockPayOutcome {
         OpenErr(tonic::Status),
         StreamItem(Result<crate::lightning::lnrpc::Payment, tonic::Status>),
+        StreamItems(Vec<Result<crate::lightning::lnrpc::Payment, tonic::Status>>),
         Stall,
     }
 
@@ -2715,6 +2716,11 @@ mod tests {
             match outcome {
                 Some(MockPayOutcome::StreamItem(item)) => {
                     sender.send(item).await.unwrap();
+                },
+                Some(MockPayOutcome::StreamItems(items)) => {
+                    for item in items {
+                        sender.send(item).await.unwrap();
+                    }
                 },
                 Some(MockPayOutcome::Stall) => {
                     tokio::spawn(async move {
@@ -3500,6 +3506,20 @@ mod tests {
             "lnbc100n1p0qqqqqq08".to_owned(),
             MockPayOutcome::OpenErr(tonic::Status::internal("db busy")),
         ));
+        drop(pay_map.insert(
+            "lnbc100n1p0qqqqqq09".to_owned(),
+            MockPayOutcome::StreamItem(Err(tonic::Status::unavailable("stream reset"))),
+        ));
+        drop(pay_map.insert(
+            "lnbc100n1p0qqqqqq0a".to_owned(),
+            MockPayOutcome::StreamItems(vec![
+                Ok(crate::lightning::lnrpc::Payment {
+                    status: crate::lightning::lnrpc::payment::PaymentStatus::InFlight.into(),
+                    ..Default::default()
+                }),
+                Err(tonic::Status::invalid_argument("late error after payment update")),
+            ]),
+        ));
 
         let mock_router = MockRouter {
             expected_macaroon: macaroon_hex.clone(),
@@ -3553,7 +3573,13 @@ mod tests {
                 "expected Failed for {permanent}"
             );
         }
-        for transient in ["lnbc100n1p0qqqqqq06", "lnbc100n1p0qqqqqq07", "lnbc100n1p0qqqqqq08"] {
+        for transient in [
+            "lnbc100n1p0qqqqqq06",
+            "lnbc100n1p0qqqqqq07",
+            "lnbc100n1p0qqqqqq08",
+            "lnbc100n1p0qqqqqq09",
+            "lnbc100n1p0qqqqqq0a",
+        ] {
             assert!(
                 matches!(
                     client.pay_invoice(make_req(transient)).await,
