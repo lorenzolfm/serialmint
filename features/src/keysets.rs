@@ -773,6 +773,42 @@ impl std::fmt::Display for BootError {
 
 impl std::error::Error for BootError {}
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[must_use]
+pub enum AdminListOutcome {
+    Listed(Vec<database::queries::keysets::Keyset>),
+    NoSession,
+    MustChangePassword,
+    Forbidden,
+}
+
+pub async fn list_for_admin(
+    database: &database::Pool,
+    token: &crate::admin_sessions::Token,
+) -> Result<AdminListOutcome, database::Error> {
+    let digest = token.digest();
+    database
+        .write(async move |connection| {
+            let Some(admin) = crate::admin_sessions::authenticated(connection, &digest).await?
+            else {
+                return Ok(AdminListOutcome::NoSession);
+            };
+            let permission = crate::admin_permissions::Permission::LIST_KEYSETS;
+            match crate::admin_permissions::checked(connection, &admin, permission).await? {
+                crate::admin_permissions::Checked::Permitted => {},
+                crate::admin_permissions::Checked::Forbidden => {
+                    return Ok(AdminListOutcome::Forbidden);
+                },
+                crate::admin_permissions::Checked::MustChangePassword => {
+                    return Ok(AdminListOutcome::MustChangePassword);
+                },
+            }
+            let keysets = database::queries::keysets::list(connection).await?;
+            Ok(AdminListOutcome::Listed(keysets))
+        })
+        .await
+}
+
 enum BootWrite {
     Created(database::queries::keysets::ActiveKeyset),
     Existing(Vec<database::queries::keysets::Keyset>),
@@ -2041,6 +2077,62 @@ mod tests {
             reconciled.get(&second.keyset_id()),
             Some(&crate::keysets::CachedKeyset::Active(second))
         );
+    }
+
+    #[tokio::test]
+    async fn list_for_admin_enforces_session_and_permission() {
+        let setup = crate::admin_sessions::tests::setup().await;
+        let keys = mint_keys();
+        let boot = crate::keysets::boot(&setup.database, &keys).await.unwrap();
+        assert!(matches!(boot, crate::keysets::BootOutcome::CreatedInitial(_)));
+
+        let unauthed = crate::admin_sessions::Token::generate().unwrap();
+        assert_eq!(
+            crate::keysets::list_for_admin(&setup.database, &unauthed).await.unwrap(),
+            crate::keysets::AdminListOutcome::NoSession,
+        );
+
+        let token = setup.signed_in(setup.password.expose()).await.token;
+        assert_eq!(
+            crate::keysets::list_for_admin(&setup.database, &token).await.unwrap(),
+            crate::keysets::AdminListOutcome::MustChangePassword,
+        );
+
+        *setup.clock.lock().unwrap() += time::Duration::seconds(1);
+        let changed = setup
+            .change_with(
+                &token,
+                setup.password.expose(),
+                crate::admin_totp::Offered::Nothing,
+                crate::admin_sessions::tests::NEW,
+            )
+            .await;
+        assert!(matches!(changed, crate::admin_sessions::ChangePasswordOutcome::Changed));
+
+        assert_eq!(
+            crate::keysets::list_for_admin(&setup.database, &token).await.unwrap(),
+            crate::keysets::AdminListOutcome::Forbidden,
+        );
+
+        setup
+            .client
+            .execute(
+                "INSERT INTO admin_user_permissions (admin_user_id, method, granted_at) \
+                 SELECT id, '/serialmint.admin.v1.AdminService/ListKeysets', \
+                        '2020-01-01T00:00:00Z'::timestamptz \
+                 FROM admin_users",
+                &[],
+            )
+            .await
+            .unwrap();
+
+        let crate::keysets::AdminListOutcome::Listed(listed) =
+            crate::keysets::list_for_admin(&setup.database, &token).await.unwrap()
+        else {
+            panic!("expected Listed");
+        };
+        assert_eq!(listed.len(), 1);
+        assert!(listed[0].is_active());
     }
 
     #[tokio::test]

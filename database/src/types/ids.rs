@@ -1,7 +1,7 @@
 macro_rules! diesel_ids {
     ($($id:ident($integer:ty) as $sql:ident),+ $(,)?) => {
         $(
-            #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+            #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
             #[derive(diesel::expression::AsExpression, diesel::deserialize::FromSqlRow)]
             #[diesel(sql_type = diesel::sql_types::$sql)]
             pub struct $id($integer);
@@ -52,3 +52,21 @@ diesel_ids!(
     MintQuoteId(i64) as BigInt,
     MeltQuoteId(i64) as BigInt,
 );
+
+impl AdminLogId {
+    #[must_use]
+    pub const fn from_positive(id: i64) -> Option<Self> {
+        if id > 0 { Some(Self(id)) } else { None }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn admin_log_id_from_positive_accepts_only_positive_values() {
+        assert_eq!(crate::types::AdminLogId::from_positive(-1), None);
+        assert_eq!(crate::types::AdminLogId::from_positive(0), None);
+        assert_eq!(crate::types::AdminLogId::from_positive(1).map(|id| *id), Some(1),);
+        assert_eq!(crate::types::AdminLogId::from_positive(42).map(|id| *id), Some(42),);
+    }
+}
