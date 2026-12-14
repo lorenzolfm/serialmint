@@ -3,6 +3,7 @@ syntax = "proto3";
 package lnrpc;
 
 service Lightning {
+  rpc GetInfo(GetInfoRequest) returns (GetInfoResponse);
   rpc AddInvoice(Invoice) returns (AddInvoiceResponse);
   rpc ListInvoices(ListInvoiceRequest) returns (ListInvoiceResponse);
   rpc SubscribeInvoices(InvoiceSubscription) returns (stream Invoice);
@@ -91,4 +92,16 @@ message ChannelBalanceRequest {}
 
 message ChannelBalanceResponse {
   Amount local_balance = 3;
+}
+
+message GetInfoRequest {}
+
+message Chain {
+  string chain = 1;
+  string network = 2;
+}
+
+message GetInfoResponse {
+  string identity_pubkey = 1;
+  repeated Chain chains = 16;
 }

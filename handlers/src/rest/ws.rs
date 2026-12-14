@@ -884,6 +884,7 @@ mod tests {
             mint_quote_watch: features::watch::Hub::stopped(),
             melt_quote_watch: features::watch::Hub::stopped(),
             proof_state_watch: features::watch::Hub::stopped(),
+            lightning_node_info: tokio::sync::watch::channel(None).1,
         }
     }
 

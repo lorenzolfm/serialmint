@@ -127,7 +127,8 @@ async fn post_melt_quote(
     let option = options.and_then(|value| value.amountless).map(|amountless| {
         features::melt::QuoteOption::Amountless { amount_milli_satoshis: amountless.amount_msat }
     });
-    match features::melt::quote(&state.database, unit, request, option)
+    let node_info = *state.lightning_node_info.borrow();
+    match features::melt::quote(&state.database, unit, request, option, node_info.as_ref())
         .await
         .map_err(|error| crate::rest::cashu::CashuRefusal::database(&error))?
     {
@@ -136,6 +137,16 @@ async fn post_melt_quote(
         },
         features::melt::QuoteOutcome::InvoiceUnreadable => {
             Err(crate::rest::cashu::CashuRefusal::unprocessable("request: unreadable bolt11"))
+        },
+        features::melt::QuoteOutcome::WrongNetwork => {
+            Err(crate::rest::cashu::CashuRefusal::unprocessable(
+                "request: bolt11 invoice network does not match mint",
+            ))
+        },
+        features::melt::QuoteOutcome::SelfPayment => {
+            Err(crate::rest::cashu::CashuRefusal::unprocessable(
+                "request: cannot pay invoice issued by this mint",
+            ))
         },
         features::melt::QuoteOutcome::AmountlessNotSupported => {
             Err(crate::rest::cashu::CashuRefusal::protocol(

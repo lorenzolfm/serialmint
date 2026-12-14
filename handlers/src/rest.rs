@@ -452,6 +452,7 @@ mod tests {
             mint_quote_watch,
             melt_quote_watch,
             proof_state_watch,
+            lightning_node_info: tokio::sync::watch::channel(None).1,
         };
         let router = crate::rest::router(state, draining);
         let readyz =

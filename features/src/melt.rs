@@ -161,6 +161,104 @@ pub struct BlankOutputInput {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LightningNetwork {
+    Mainnet,
+    Testnet,
+    Regtest,
+    Simnet,
+    Signet,
+}
+
+impl LightningNetwork {
+    #[must_use]
+    pub fn from_lnd_chain(chain: &str, network: &str) -> Option<Self> {
+        if !chain.eq_ignore_ascii_case("bitcoin") {
+            return None;
+        }
+        match network {
+            "mainnet" => Some(Self::Mainnet),
+            "testnet" | "testnet4" => Some(Self::Testnet),
+            "regtest" => Some(Self::Regtest),
+            "simnet" => Some(Self::Simnet),
+            "signet" => Some(Self::Signet),
+            _ => None,
+        }
+    }
+}
+
+impl From<lightning_invoice::Currency> for LightningNetwork {
+    fn from(currency: lightning_invoice::Currency) -> Self {
+        match currency {
+            lightning_invoice::Currency::Bitcoin => Self::Mainnet,
+            lightning_invoice::Currency::BitcoinTestnet => Self::Testnet,
+            lightning_invoice::Currency::Regtest => Self::Regtest,
+            lightning_invoice::Currency::Simnet => Self::Simnet,
+            lightning_invoice::Currency::Signet => Self::Signet,
+        }
+    }
+}
+
+pub const NODE_PUBKEY_BYTES: usize = 33;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct NodePubkey([u8; NODE_PUBKEY_BYTES]);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InvalidNodePubkey;
+
+impl std::fmt::Display for InvalidNodePubkey {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("is not a 33-byte compressed secp256k1 public key")
+    }
+}
+
+impl std::error::Error for InvalidNodePubkey {}
+
+impl NodePubkey {
+    pub fn from_bytes(bytes: [u8; NODE_PUBKEY_BYTES]) -> Result<Self, InvalidNodePubkey> {
+        if !matches!(bytes[0], 0x02 | 0x03) {
+            return Err(InvalidNodePubkey);
+        }
+        Ok(Self(bytes))
+    }
+
+    pub fn from_hex(text: &str) -> Result<Self, InvalidNodePubkey> {
+        let raw = text.as_bytes();
+        if raw.len() != NODE_PUBKEY_BYTES * 2 {
+            return Err(InvalidNodePubkey);
+        }
+        let mut bytes = [0_u8; NODE_PUBKEY_BYTES];
+        let (pairs, _) = raw.as_chunks::<2>();
+        for (slot, pair) in bytes.iter_mut().zip(pairs) {
+            let high = hex_nibble(pair[0]).ok_or(InvalidNodePubkey)?;
+            let low = hex_nibble(pair[1]).ok_or(InvalidNodePubkey)?;
+            *slot = (high << 4) | low;
+        }
+        Self::from_bytes(bytes)
+    }
+
+    #[must_use]
+    pub const fn as_bytes(&self) -> &[u8; NODE_PUBKEY_BYTES] {
+        &self.0
+    }
+}
+
+const fn hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LightningNodeInfo {
+    pub network: LightningNetwork,
+    pub identity_pubkey: NodePubkey,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum QuoteOption {
     Amountless { amount_milli_satoshis: u64 },
 }
@@ -170,6 +268,8 @@ pub enum QuoteOption {
 pub enum QuoteOutcome {
     Quoted { quote_id: MeltQuoteId, quote: Box<database::queries::melt_quotes::MeltQuote> },
     InvoiceUnreadable,
+    WrongNetwork,
+    SelfPayment,
     AmountlessNotSupported,
     InvoiceAmountMismatch,
     AmountNotRepresentable,
@@ -184,6 +284,7 @@ pub async fn quote(
     unit: database::queries::keysets::MintUnit,
     raw_request: String,
     option: Option<QuoteOption>,
+    node_info: Option<&LightningNodeInfo>,
 ) -> Result<QuoteOutcome, database::Error> {
     let canonical = raw_request.trim().to_ascii_lowercase();
     let Ok(stored_request) = database::queries::mint_quotes::Bolt11Invoice::new(canonical) else {
@@ -193,6 +294,16 @@ pub async fn quote(
         Ok(invoice) => invoice,
         Err(_) => return Ok(QuoteOutcome::InvoiceUnreadable),
     };
+    if let Some(node_info) = node_info {
+        if LightningNetwork::from(parsed.currency()) != node_info.network {
+            return Ok(QuoteOutcome::WrongNetwork);
+        }
+        let payee =
+            parsed.payee_pub_key().copied().unwrap_or_else(|| parsed.recover_payee_pub_key());
+        if payee.serialize() == *node_info.identity_pubkey.as_bytes() {
+            return Ok(QuoteOutcome::SelfPayment);
+        }
+    }
     let (amount_satoshis, melt_request) =
         match (stored_request.into_kind(), parsed.amount_milli_satoshis(), option) {
             (
@@ -933,6 +1044,16 @@ pub struct PendingPayment {
     pub fee_reserve: u64,
     pub pending_at: time::OffsetDateTime,
     pub state_version: u32,
+    pub invoice_expired: bool,
+}
+
+fn invoice_expires_at(
+    request: &database::queries::melt_quotes::MeltRequest,
+) -> Option<time::OffsetDateTime> {
+    let parsed: lightning_invoice::Bolt11Invoice = request.as_str().parse().ok()?;
+    let expires_since_epoch = parsed.expires_at()?;
+    let expiry_seconds = i64::try_from(expires_since_epoch.as_secs()).ok()?;
+    time::OffsetDateTime::from_unix_timestamp(expiry_seconds).ok()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -950,6 +1071,7 @@ pub async fn pending_payment(
 ) -> Result<PendingPaymentOutcome, database::Error> {
     database
         .read(async move |connection| {
+            let now = connection.now().get();
             let Some(quote) =
                 database::queries::melt_quotes::find_by_digest(connection, quote_digest).await?
             else {
@@ -963,6 +1085,8 @@ pub async fn pending_payment(
             if quote.state_version() != expected_state_version {
                 return Ok(PendingPaymentOutcome::NotPending);
             }
+            let invoice_expired = invoice_expires_at(quote.melt_request())
+                .is_some_and(|expires_at| expires_at <= now);
             Ok(PendingPaymentOutcome::Pending(PendingPayment {
                 quote_digest: quote.quote_digest(),
                 request: quote.melt_request().clone(),
@@ -970,6 +1094,7 @@ pub async fn pending_payment(
                 fee_reserve: quote.fee_reserve(),
                 pending_at,
                 state_version: quote.state_version(),
+                invoice_expired,
             }))
         })
         .await
@@ -982,7 +1107,8 @@ pub async fn stale_pending_melts(
 ) -> Result<Vec<PendingPayment>, database::Error> {
     database
         .read(async move |connection| {
-            let before = connection.now().get() - minimum_age;
+            let now = connection.now().get();
+            let before = now - minimum_age;
             let quotes =
                 database::queries::melt_quotes::list_pending_older_than(connection, before, limit)
                     .await?;
@@ -995,6 +1121,8 @@ pub async fn stale_pending_melts(
                     else {
                         unreachable!("list_pending_older_than returns only pending melts");
                     };
+                    let invoice_expired = invoice_expires_at(quote.melt_request())
+                        .is_some_and(|expires_at| expires_at <= now);
                     PendingPayment {
                         quote_digest: quote.quote_digest(),
                         request: quote.melt_request().clone(),
@@ -1002,6 +1130,7 @@ pub async fn stale_pending_melts(
                         fee_reserve: quote.fee_reserve(),
                         pending_at,
                         state_version: quote.state_version(),
+                        invoice_expired,
                     }
                 })
                 .collect())
@@ -1483,24 +1612,35 @@ mod tests {
         (test_database, pool, mint_keys, keyset)
     }
 
-    fn signed_invoice(
+    fn test_node_info() -> crate::melt::LightningNodeInfo {
+        let secp = bitcoin::secp256k1::Secp256k1::new();
+        let mint_secret = bitcoin::secp256k1::SecretKey::from_slice(&[0x99; 32]).unwrap();
+        let mint_pubkey = bitcoin::secp256k1::PublicKey::from_secret_key(&secp, &mint_secret);
+        crate::melt::LightningNodeInfo {
+            network: crate::melt::LightningNetwork::Regtest,
+            identity_pubkey: crate::melt::NodePubkey::from_bytes(mint_pubkey.serialize()).unwrap(),
+        }
+    }
+
+    fn signed_invoice_for(
+        currency: lightning_invoice::Currency,
+        signer_key: [u8; 32],
         amount_milli_satoshis: Option<u64>,
         preimage: database::queries::melt_quotes::PaymentPreimage,
         timestamp_seconds: u64,
         expiry_seconds: u64,
     ) -> String {
         let secp = bitcoin::secp256k1::Secp256k1::new();
-        let secret_key = bitcoin::secp256k1::SecretKey::from_slice(&[0x33; 32]).unwrap();
+        let secret_key = bitcoin::secp256k1::SecretKey::from_slice(&signer_key).unwrap();
         let payment_hash =
             bitcoin::hashes::sha256::Hash::from_slice(preimage.payment_hash().as_bytes()).unwrap();
-        let mut builder =
-            lightning_invoice::InvoiceBuilder::new(lightning_invoice::Currency::Regtest)
-                .description("melt test".to_owned())
-                .payment_hash(payment_hash)
-                .payment_secret(lightning_invoice::PaymentSecret([0x55; 32]))
-                .duration_since_epoch(std::time::Duration::from_secs(timestamp_seconds))
-                .expiry_time(std::time::Duration::from_secs(expiry_seconds))
-                .min_final_cltv_expiry_delta(144);
+        let mut builder = lightning_invoice::InvoiceBuilder::new(currency)
+            .description("melt test".to_owned())
+            .payment_hash(payment_hash)
+            .payment_secret(lightning_invoice::PaymentSecret([0x55; 32]))
+            .duration_since_epoch(std::time::Duration::from_secs(timestamp_seconds))
+            .expiry_time(std::time::Duration::from_secs(expiry_seconds))
+            .min_final_cltv_expiry_delta(144);
         if let Some(amount) = amount_milli_satoshis {
             builder = builder.amount_milli_satoshis(amount);
         }
@@ -1508,6 +1648,22 @@ mod tests {
             .build_signed(|hash| secp.sign_ecdsa_recoverable(hash, &secret_key))
             .unwrap()
             .to_string()
+    }
+
+    fn signed_invoice(
+        amount_milli_satoshis: Option<u64>,
+        preimage: database::queries::melt_quotes::PaymentPreimage,
+        timestamp_seconds: u64,
+        expiry_seconds: u64,
+    ) -> String {
+        signed_invoice_for(
+            lightning_invoice::Currency::Regtest,
+            [0x33; 32],
+            amount_milli_satoshis,
+            preimage,
+            timestamp_seconds,
+            expiry_seconds,
+        )
     }
 
     fn make_proof(
@@ -1558,6 +1714,24 @@ mod tests {
         let expired = signed_invoice(Some(10_000), preimage, past_seconds, 60);
         let too_large = signed_invoice(Some(2_000_000_000), preimage, future_seconds, 3600);
 
+        let node_info = test_node_info();
+        let wrong_network = signed_invoice_for(
+            lightning_invoice::Currency::Bitcoin,
+            [0x33; 32],
+            Some(10_000),
+            preimage,
+            future_seconds,
+            3600,
+        );
+        let self_payment = signed_invoice_for(
+            lightning_invoice::Currency::Regtest,
+            [0x99; 32],
+            Some(10_000),
+            preimage,
+            future_seconds,
+            3600,
+        );
+
         assert_eq!(
             database::within(
                 database::Budget::of(1),
@@ -1566,6 +1740,7 @@ mod tests {
                     database::queries::keysets::MintUnit::Sat,
                     "not-an-invoice".to_owned(),
                     None,
+                    Some(&node_info),
                 ),
             )
             .await
@@ -1578,8 +1753,39 @@ mod tests {
                 crate::melt::quote(
                     &pool,
                     database::queries::keysets::MintUnit::Sat,
+                    wrong_network,
+                    None,
+                    Some(&node_info),
+                ),
+            )
+            .await
+            .unwrap(),
+            crate::melt::QuoteOutcome::WrongNetwork
+        );
+        assert_eq!(
+            database::within(
+                database::Budget::of(1),
+                crate::melt::quote(
+                    &pool,
+                    database::queries::keysets::MintUnit::Sat,
+                    self_payment,
+                    None,
+                    Some(&node_info),
+                ),
+            )
+            .await
+            .unwrap(),
+            crate::melt::QuoteOutcome::SelfPayment
+        );
+        assert_eq!(
+            database::within(
+                database::Budget::of(1),
+                crate::melt::quote(
+                    &pool,
+                    database::queries::keysets::MintUnit::Sat,
                     amountless,
                     None,
+                    Some(&node_info),
                 ),
             )
             .await
@@ -1594,6 +1800,7 @@ mod tests {
                     database::queries::keysets::MintUnit::Sat,
                     expired,
                     None,
+                    Some(&node_info),
                 ),
             )
             .await
@@ -1608,6 +1815,7 @@ mod tests {
                     database::queries::keysets::MintUnit::Sat,
                     too_large,
                     None,
+                    Some(&node_info),
                 ),
             )
             .await
@@ -1623,6 +1831,7 @@ mod tests {
                 database::queries::keysets::MintUnit::Sat,
                 valid.clone(),
                 None,
+                Some(&node_info),
             ),
         )
         .await
@@ -1696,7 +1905,8 @@ mod tests {
                     &pool,
                     database::queries::keysets::MintUnit::Sat,
                     valid.clone(),
-                    None
+                    None,
+                    Some(&node_info),
                 ),
             )
             .await
@@ -1821,7 +2031,13 @@ mod tests {
         assert_eq!(
             database::within(
                 database::Budget::of(1),
-                crate::melt::quote(&pool, database::queries::keysets::MintUnit::Sat, valid, None),
+                crate::melt::quote(
+                    &pool,
+                    database::queries::keysets::MintUnit::Sat,
+                    valid,
+                    None,
+                    Some(&node_info),
+                ),
             )
             .await
             .unwrap(),
@@ -1869,7 +2085,13 @@ mod tests {
             let invoice = signed_invoice(Some(10_000), preimage, future_seconds, 3600);
             let crate::melt::QuoteOutcome::Quoted { quote_id, .. } = database::within(
                 database::Budget::of(1),
-                crate::melt::quote(&pool, database::queries::keysets::MintUnit::Sat, invoice, None),
+                crate::melt::quote(
+                    &pool,
+                    database::queries::keysets::MintUnit::Sat,
+                    invoice,
+                    None,
+                    None,
+                ),
             )
             .await
             .unwrap() else {
@@ -1961,6 +2183,7 @@ mod tests {
                 &pool,
                 database::queries::keysets::MintUnit::Sat,
                 short_invoice,
+                None,
                 None,
             ),
         )
@@ -2103,11 +2326,15 @@ mod tests {
         ] {
             let preimage = database::queries::melt_quotes::PaymentPreimage::new([0x50 + index; 32]);
             let invoice = signed_invoice(Some(10_000), preimage, future_seconds, 3600);
-            let crate::melt::QuoteOutcome::Quoted { quote_id, .. } =
-                crate::melt::quote(&pool, database::queries::keysets::MintUnit::Sat, invoice, None)
-                    .await
-                    .unwrap()
-            else {
+            let crate::melt::QuoteOutcome::Quoted { quote_id, .. } = crate::melt::quote(
+                &pool,
+                database::queries::keysets::MintUnit::Sat,
+                invoice,
+                None,
+                None,
+            )
+            .await
+            .unwrap() else {
                 panic!("expected Quoted");
             };
             let proof = make_proof(&mint_keys, &keyset, 16, &format!("race-proof-{index}"));
@@ -2188,17 +2415,22 @@ mod tests {
                     database::queries::keysets::MintUnit::Sat,
                     invoice.clone(),
                     None,
+                    None,
                 )
                 .await
                 .unwrap()
             else {
                 panic!("expected first Quoted");
             };
-            let crate::melt::QuoteOutcome::Quoted { quote_id: second_id, .. } =
-                crate::melt::quote(&pool, database::queries::keysets::MintUnit::Sat, invoice, None)
-                    .await
-                    .unwrap()
-            else {
+            let crate::melt::QuoteOutcome::Quoted { quote_id: second_id, .. } = crate::melt::quote(
+                &pool,
+                database::queries::keysets::MintUnit::Sat,
+                invoice,
+                None,
+                None,
+            )
+            .await
+            .unwrap() else {
                 panic!("expected second Quoted");
             };
             assert_ne!(first_id, second_id);
@@ -2250,11 +2482,15 @@ mod tests {
         ] {
             let preimage = database::queries::melt_quotes::PaymentPreimage::new([0xa0 + index; 32]);
             let invoice = signed_invoice(Some(10_000), preimage, future_seconds, 3600);
-            let crate::melt::QuoteOutcome::Quoted { quote_id, .. } =
-                crate::melt::quote(&pool, database::queries::keysets::MintUnit::Sat, invoice, None)
-                    .await
-                    .unwrap()
-            else {
+            let crate::melt::QuoteOutcome::Quoted { quote_id, .. } = crate::melt::quote(
+                &pool,
+                database::queries::keysets::MintUnit::Sat,
+                invoice,
+                None,
+                None,
+            )
+            .await
+            .unwrap() else {
                 panic!("expected Quoted");
             };
             let proof = make_proof(&mint_keys, &keyset, 16, &format!("race-out-proof-{index}"));
@@ -2343,7 +2579,13 @@ mod tests {
         let invoice = signed_invoice(Some(10_000), preimage, future_seconds, 3600);
         let crate::melt::QuoteOutcome::Quoted { quote_id, .. } = database::within(
             database::Budget::of(1),
-            crate::melt::quote(&pool, database::queries::keysets::MintUnit::Sat, invoice, None),
+            crate::melt::quote(
+                &pool,
+                database::queries::keysets::MintUnit::Sat,
+                invoice,
+                None,
+                None,
+            ),
         )
         .await
         .unwrap() else {
@@ -2430,7 +2672,13 @@ mod tests {
         let invoice = signed_invoice(Some(10_000), preimage, future_seconds, 3600);
         let crate::melt::QuoteOutcome::Quoted { quote_id, .. } = database::within(
             database::Budget::of(1),
-            crate::melt::quote(&pool, database::queries::keysets::MintUnit::Sat, invoice, None),
+            crate::melt::quote(
+                &pool,
+                database::queries::keysets::MintUnit::Sat,
+                invoice,
+                None,
+                None,
+            ),
         )
         .await
         .unwrap() else {
@@ -2507,7 +2755,13 @@ mod tests {
         let invoice = signed_invoice(Some(8_000), preimage, future_seconds, 3600);
         let crate::melt::QuoteOutcome::Quoted { quote_id, .. } = database::within(
             database::Budget::of(1),
-            crate::melt::quote(&pool, database::queries::keysets::MintUnit::Sat, invoice, None),
+            crate::melt::quote(
+                &pool,
+                database::queries::keysets::MintUnit::Sat,
+                invoice,
+                None,
+                None,
+            ),
         )
         .await
         .unwrap() else {
@@ -2624,6 +2878,7 @@ mod tests {
                         database::queries::keysets::MintUnit::Sat,
                         fixed_invoice.clone(),
                         Some(crate::melt::QuoteOption::Amountless { amount_milli_satoshis }),
+                        None,
                     ),
                 )
                 .await
@@ -2641,6 +2896,7 @@ mod tests {
                     &pool,
                     database::queries::keysets::MintUnit::Sat,
                     amountless_invoice.clone(),
+                    None,
                     None,
                 ),
             )
@@ -2660,6 +2916,7 @@ mod tests {
                         Some(crate::melt::QuoteOption::Amountless {
                             amount_milli_satoshis: out_of_range,
                         }),
+                        None,
                     ),
                 )
                 .await
@@ -2680,6 +2937,7 @@ mod tests {
                         Some(crate::melt::QuoteOption::Amountless {
                             amount_milli_satoshis: fractional,
                         }),
+                        None,
                     ),
                 )
                 .await
@@ -2696,6 +2954,7 @@ mod tests {
                 database::queries::keysets::MintUnit::Sat,
                 amountless_invoice.to_ascii_uppercase(),
                 Some(crate::melt::QuoteOption::Amountless { amount_milli_satoshis: 1_000 }),
+                None,
             ),
         )
         .await
@@ -2716,6 +2975,7 @@ mod tests {
                 database::queries::keysets::MintUnit::Sat,
                 amountless_invoice.clone(),
                 Some(crate::melt::QuoteOption::Amountless { amount_milli_satoshis: 1_000_000_000 }),
+                None,
             ),
         )
         .await
@@ -2736,6 +2996,7 @@ mod tests {
                 database::queries::keysets::MintUnit::Sat,
                 amountless_invoice,
                 Some(crate::melt::QuoteOption::Amountless { amount_milli_satoshis: 250_000 }),
+                None,
             ),
         )
         .await

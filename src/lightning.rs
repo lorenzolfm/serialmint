@@ -617,6 +617,16 @@ pub trait Lightning: Send + Sync + 'static {
     fn channel_balance_satoshis<'client>(
         &'client self,
     ) -> std::pin::Pin<Box<dyn Future<Output = Result<u64, LightningError>> + Send + 'client>>;
+
+    fn node_info<'client>(
+        &'client self,
+    ) -> std::pin::Pin<
+        Box<
+            dyn Future<Output = Result<features::melt::LightningNodeInfo, LightningError>>
+                + Send
+                + 'client,
+        >,
+    >;
 }
 
 pub struct LndClient {
@@ -1100,10 +1110,20 @@ impl Lightning for LndClient {
                     Ok(Err(status)) if status.code() == tonic::Code::AlreadyExists => {
                         return Ok(PaymentOutcome::InFlight);
                     },
+                    Ok(Err(status)) if is_permanent_pay_rejection(status.code()) => {
+                        tracing::warn!(
+                            payment_hash = %request.payment_hash.to_hex(),
+                            code = ?status.code(),
+                            error = %status,
+                            "LND permanently rejected SendPaymentV2"
+                        );
+                        return Ok(PaymentOutcome::Failed);
+                    },
                     Ok(Err(status)) => return Err(LightningError::Rpc(status.to_string())),
                     Err(_) => return Ok(PaymentOutcome::InFlight),
                 };
             let mut stream = opened;
+            let mut saw_payment = false;
             for _ in 0..STREAM_MESSAGES_MAX {
                 let now = tokio::time::Instant::now();
                 if now >= deadline {
@@ -1111,16 +1131,33 @@ impl Lightning for LndClient {
                 }
                 let remaining = deadline.saturating_duration_since(now);
                 match tokio::time::timeout(remaining, stream.message()).await {
-                    Ok(Ok(Some(payment))) => match parse_payment_state(&payment)? {
-                        PaymentState::Succeeded { preimage, fee_paid_satoshis } => {
-                            return Ok(PaymentOutcome::Succeeded { preimage, fee_paid_satoshis });
-                        },
-                        PaymentState::Failed { .. } => return Ok(PaymentOutcome::Failed),
-                        PaymentState::InFlight | PaymentState::Unknown => {},
+                    Ok(Ok(Some(payment))) => {
+                        saw_payment = true;
+                        match parse_payment_state(&payment)? {
+                            PaymentState::Succeeded { preimage, fee_paid_satoshis } => {
+                                return Ok(PaymentOutcome::Succeeded {
+                                    preimage,
+                                    fee_paid_satoshis,
+                                });
+                            },
+                            PaymentState::Failed { .. } => return Ok(PaymentOutcome::Failed),
+                            PaymentState::InFlight | PaymentState::Unknown => {},
+                        }
                     },
                     Ok(Ok(None)) | Err(_) => return Ok(PaymentOutcome::InFlight),
                     Ok(Err(status)) if status.code() == tonic::Code::AlreadyExists => {
                         return Ok(PaymentOutcome::InFlight);
+                    },
+                    Ok(Err(status))
+                        if !saw_payment && is_permanent_pay_rejection(status.code()) =>
+                    {
+                        tracing::warn!(
+                            payment_hash = %request.payment_hash.to_hex(),
+                            code = ?status.code(),
+                            error = %status,
+                            "LND permanently rejected SendPaymentV2 stream"
+                        );
+                        return Ok(PaymentOutcome::Failed);
                     },
                     Ok(Err(status)) => return Err(LightningError::Rpc(status.to_string())),
                 }
@@ -1175,6 +1212,48 @@ impl Lightning for LndClient {
             Ok(local_balance.sat)
         })
     }
+
+    fn node_info<'client>(
+        &'client self,
+    ) -> std::pin::Pin<
+        Box<
+            dyn Future<Output = Result<features::melt::LightningNodeInfo, LightningError>>
+                + Send
+                + 'client,
+        >,
+    > {
+        Box::pin(async move {
+            let mut client = lnrpc::lightning_client::LightningClient::new(self.channel.clone());
+            let request = self.unary_request(lnrpc::GetInfoRequest {}, UNARY_RPC_TIMEOUT);
+            let response = client
+                .get_info(request)
+                .await
+                .map_err(|status| LightningError::Rpc(status.to_string()))?
+                .into_inner();
+            parse_node_info(&response)
+        })
+    }
+}
+
+const fn is_permanent_pay_rejection(code: tonic::Code) -> bool {
+    matches!(code, tonic::Code::InvalidArgument | tonic::Code::FailedPrecondition)
+}
+
+fn parse_node_info(
+    info: &lnrpc::GetInfoResponse,
+) -> Result<features::melt::LightningNodeInfo, LightningError> {
+    let identity_pubkey = features::melt::NodePubkey::from_hex(&info.identity_pubkey)
+        .map_err(|_| LightningError::InvalidResponse("GetInfo invalid identity_pubkey".into()))?;
+    let network = info
+        .chains
+        .iter()
+        .find_map(|chain| {
+            features::melt::LightningNetwork::from_lnd_chain(&chain.chain, &chain.network)
+        })
+        .ok_or_else(|| {
+            LightningError::InvalidResponse("GetInfo missing supported bitcoin chain".into())
+        })?;
+    Ok(features::melt::LightningNodeInfo { network, identity_pubkey })
 }
 
 fn parse_payment_state(payment: &lnrpc::Payment) -> Result<PaymentState, LightningError> {
@@ -1271,6 +1350,18 @@ struct FakeState {
     next_subscribe: NextSubscribe,
     channel_balance_satoshis: u64,
     now_override: Option<time::OffsetDateTime>,
+    node_info: Option<features::melt::LightningNodeInfo>,
+}
+
+fn default_fake_node_info() -> features::melt::LightningNodeInfo {
+    let mut bytes = [0x02_u8; features::melt::NODE_PUBKEY_BYTES];
+    bytes[1] = 0xfa;
+    let identity_pubkey = features::melt::NodePubkey::from_bytes(bytes)
+        .unwrap_or_else(|_| unreachable!("0x02 prefix is valid compressed pubkey"));
+    features::melt::LightningNodeInfo {
+        network: features::melt::LightningNetwork::Regtest,
+        identity_pubkey,
+    }
 }
 
 struct FakeInvoice {
@@ -1400,6 +1491,17 @@ impl FakeLightning {
     pub fn set_now(&self, now: Option<time::OffsetDateTime>) {
         let mut state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         state.now_override = now;
+    }
+
+    pub fn set_node_info(&self, info: features::melt::LightningNodeInfo) {
+        let mut state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.node_info = Some(info);
+    }
+
+    #[must_use]
+    pub fn node_info_snapshot(&self) -> features::melt::LightningNodeInfo {
+        let state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.node_info.unwrap_or_else(default_fake_node_info)
     }
 
     pub fn set_payment_behavior(
@@ -1665,6 +1767,24 @@ impl Lightning for FakeLightning {
             Ok(state.channel_balance_satoshis)
         })
     }
+
+    fn node_info<'client>(
+        &'client self,
+    ) -> std::pin::Pin<
+        Box<
+            dyn Future<Output = Result<features::melt::LightningNodeInfo, LightningError>>
+                + Send
+                + 'client,
+        >,
+    > {
+        Box::pin(async move {
+            let state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(message) = &state.fail_with {
+                return Err(LightningError::Rpc(message.clone()));
+            }
+            Ok(state.node_info.unwrap_or_else(default_fake_node_info))
+        })
+    }
 }
 
 fn encode_bech32_u64(mut value: u64) -> String {
@@ -1740,6 +1860,22 @@ mod tests {
 
     #[tonic::async_trait]
     impl crate::lightning::lnrpc::lightning_server::Lightning for MockLnd {
+        async fn get_info(
+            &self,
+            request: tonic::Request<crate::lightning::lnrpc::GetInfoRequest>,
+        ) -> Result<tonic::Response<crate::lightning::lnrpc::GetInfoResponse>, tonic::Status>
+        {
+            self.check_macaroon(&request)?;
+            Ok(tonic::Response::new(crate::lightning::lnrpc::GetInfoResponse {
+                identity_pubkey:
+                    "02aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
+                chains: vec![crate::lightning::lnrpc::Chain {
+                    chain: "bitcoin".to_owned(),
+                    network: "regtest".to_owned(),
+                }],
+            }))
+        }
+
         async fn add_invoice(
             &self,
             request: tonic::Request<crate::lightning::lnrpc::Invoice>,
@@ -3279,5 +3415,154 @@ mod tests {
             elapsed < crate::lightning::STREAM_TOTAL_TIMEOUT,
             "expected idle catch-up before STREAM_TOTAL_TIMEOUT, took {elapsed:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn node_info_parses_get_info_and_pay_invoice_classifies_permanent_rejections() {
+        let mock = MockLnd::new(std::sync::Arc::new(std::sync::Mutex::new(Vec::new())));
+        let (lnd_client, lnd_server) = start_mock_lnd(mock).await;
+        let info = lnd_client.node_info().await.unwrap();
+        assert_eq!(info.network, features::melt::LightningNetwork::Regtest);
+        assert_eq!(
+            info.identity_pubkey,
+            features::melt::NodePubkey::from_hex(
+                "02aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            )
+            .unwrap()
+        );
+        lnd_server.abort();
+
+        let bad_pubkey = crate::lightning::lnrpc::GetInfoResponse {
+            identity_pubkey: "not-a-pubkey".to_owned(),
+            chains: vec![crate::lightning::lnrpc::Chain {
+                chain: "bitcoin".to_owned(),
+                network: "regtest".to_owned(),
+            }],
+        };
+        assert!(crate::lightning::parse_node_info(&bad_pubkey).is_err());
+
+        let missing_chain = crate::lightning::lnrpc::GetInfoResponse {
+            identity_pubkey: "02aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                .to_owned(),
+            chains: Vec::new(),
+        };
+        assert!(crate::lightning::parse_node_info(&missing_chain).is_err());
+
+        for (network_name, expected) in [
+            ("mainnet", features::melt::LightningNetwork::Mainnet),
+            ("testnet", features::melt::LightningNetwork::Testnet),
+            ("testnet4", features::melt::LightningNetwork::Testnet),
+            ("regtest", features::melt::LightningNetwork::Regtest),
+            ("simnet", features::melt::LightningNetwork::Simnet),
+            ("signet", features::melt::LightningNetwork::Signet),
+        ] {
+            let parsed =
+                crate::lightning::parse_node_info(&crate::lightning::lnrpc::GetInfoResponse {
+                    identity_pubkey:
+                        "03bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+                            .to_owned(),
+                    chains: vec![crate::lightning::lnrpc::Chain {
+                        chain: "bitcoin".to_owned(),
+                        network: network_name.to_owned(),
+                    }],
+                })
+                .unwrap();
+            assert_eq!(parsed.network, expected);
+        }
+
+        let macaroon_hex = "0102030405060708".to_owned();
+        let mut pay_map: PayResponses = std::collections::HashMap::new();
+        drop(pay_map.insert(
+            "lnbc100n1p0qqqqqq02".to_owned(),
+            MockPayOutcome::OpenErr(tonic::Status::invalid_argument("wrong network")),
+        ));
+        drop(pay_map.insert(
+            "lnbc100n1p0qqqqqq03".to_owned(),
+            MockPayOutcome::OpenErr(tonic::Status::failed_precondition("self payment")),
+        ));
+        drop(pay_map.insert(
+            "lnbc100n1p0qqqqqq04".to_owned(),
+            MockPayOutcome::StreamItem(Err(tonic::Status::invalid_argument("invoice expired"))),
+        ));
+        drop(pay_map.insert(
+            "lnbc100n1p0qqqqqq05".to_owned(),
+            MockPayOutcome::StreamItem(Err(tonic::Status::failed_precondition("precondition"))),
+        ));
+        drop(pay_map.insert(
+            "lnbc100n1p0qqqqqq06".to_owned(),
+            MockPayOutcome::OpenErr(tonic::Status::unavailable("lnd restarting")),
+        ));
+        drop(pay_map.insert(
+            "lnbc100n1p0qqqqqq07".to_owned(),
+            MockPayOutcome::OpenErr(tonic::Status::deadline_exceeded("timeout")),
+        ));
+        drop(pay_map.insert(
+            "lnbc100n1p0qqqqqq08".to_owned(),
+            MockPayOutcome::OpenErr(tonic::Status::internal("db busy")),
+        ));
+
+        let mock_router = MockRouter {
+            expected_macaroon: macaroon_hex.clone(),
+            track_responses: std::sync::Arc::new(std::sync::Mutex::new(
+                std::collections::HashMap::new(),
+            )),
+            pay_responses: std::sync::Arc::new(std::sync::Mutex::new(pay_map)),
+            pay_requests: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
+        let router_server = tokio::spawn(async move {
+            tonic::transport::Server::builder()
+                .add_service(crate::lightning::routerrpc::router_server::RouterServer::new(
+                    mock_router,
+                ))
+                .serve_with_incoming(incoming)
+                .await
+                .unwrap();
+        });
+
+        let macaroon: crate::lightning::LndMacaroon = macaroon_hex.parse().unwrap();
+        let client = crate::lightning::LndClient::connect_insecure_for_test(address, macaroon);
+        let hash = database::queries::mint_quotes::PaymentHash::new([0x5a; 32]);
+        let make_req = |raw: &str| {
+            let database::queries::mint_quotes::Bolt11InvoiceKind::Fixed(invoice) =
+                database::queries::mint_quotes::Bolt11Invoice::new(raw.to_owned())
+                    .unwrap()
+                    .into_kind()
+            else {
+                panic!("expected fixed bolt11");
+            };
+            crate::lightning::PayInvoiceRequest {
+                request: database::queries::melt_quotes::MeltRequest::Fixed(invoice),
+                payment_hash: hash,
+                fee_limit_satoshis: 2,
+                timeout: std::time::Duration::from_secs(2),
+            }
+        };
+
+        for permanent in [
+            "lnbc100n1p0qqqqqq02",
+            "lnbc100n1p0qqqqqq03",
+            "lnbc100n1p0qqqqqq04",
+            "lnbc100n1p0qqqqqq05",
+        ] {
+            assert_eq!(
+                client.pay_invoice(make_req(permanent)).await.unwrap(),
+                crate::lightning::PaymentOutcome::Failed,
+                "expected Failed for {permanent}"
+            );
+        }
+        for transient in ["lnbc100n1p0qqqqqq06", "lnbc100n1p0qqqqqq07", "lnbc100n1p0qqqqqq08"] {
+            assert!(
+                matches!(
+                    client.pay_invoice(make_req(transient)).await,
+                    Err(crate::lightning::LightningError::Rpc(_))
+                ),
+                "expected Rpc error for {transient}"
+            );
+        }
+
+        router_server.abort();
     }
 }

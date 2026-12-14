@@ -10,4 +10,6 @@ pub struct AppState {
     pub mint_quote_watch: features::watch::Hub<features::mint::MintQuoteWatch>,
     pub melt_quote_watch: features::watch::Hub<features::melt::MeltQuoteWatch>,
     pub proof_state_watch: features::watch::Hub<features::swap::ProofStateWatch>,
+    pub lightning_node_info:
+        tokio::sync::watch::Receiver<Option<features::melt::LightningNodeInfo>>,
 }

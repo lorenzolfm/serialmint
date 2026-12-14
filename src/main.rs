@@ -114,6 +114,7 @@ async fn serve(
         schedule: std::sync::Arc::clone(&schedule),
         outbox_addresses: serialmint::messages::ADDRESSES,
     };
+    let (node_info_sender, node_info_receiver) = tokio::sync::watch::channel(None);
     let state = handlers::state::AppState {
         database: databases.public.pool(),
         cipher,
@@ -125,6 +126,7 @@ async fn serve(
         mint_quote_watch,
         melt_quote_watch,
         proof_state_watch,
+        lightning_node_info: node_info_receiver,
     };
     let ran = 'ran: {
         let failed = |error: &dyn std::fmt::Display| {
@@ -229,6 +231,10 @@ async fn serve(
             (databases.outbox.clone(), databases.crons.clone(), databases.sessions.clone());
         let (leader_lightning, leader_draining) =
             (std::sync::Arc::clone(&lightning), draining.clone());
+        let node_info_lightning = std::sync::Arc::clone(&lightning);
+        tasks.spawn("lnd-node-info", |stop| {
+            fetch_lightning_node_info(node_info_lightning, node_info_sender, stop)
+        });
         let (cron_context, crons_draining) = (
             serialmint::cron::Context {
                 database: databases.crons.clone(),
@@ -355,6 +361,38 @@ fn ended(
 
 fn stopped(error: &dyn std::fmt::Display) {
     tracing::error!(%error, "stopped");
+}
+
+async fn fetch_lightning_node_info(
+    lightning: std::sync::Arc<dyn serialmint::lightning::Lightning>,
+    sender: tokio::sync::watch::Sender<Option<features::melt::LightningNodeInfo>>,
+    stop: stop::Stop,
+) -> Result<(), stop::Error> {
+    const RETRY_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
+    loop {
+        let fetched = tokio::select! {
+            biased;
+            () = stop.closed() => return Ok(()),
+            fetched = lightning.node_info() => fetched,
+        };
+        match fetched {
+            Ok(info) => {
+                if sender.send(Some(info)).is_err() {
+                    tracing::debug!("LND node info receiver dropped before publish");
+                }
+                tracing::info!(network = ?info.network, "fetched LND node info");
+                return Ok(());
+            },
+            Err(error) => {
+                tracing::debug!(%error, "LND GetInfo not ready yet; retrying");
+            },
+        }
+        tokio::select! {
+            biased;
+            () = stop.closed() => return Ok(()),
+            () = tokio::time::sleep(RETRY_INTERVAL) => {},
+        }
+    }
 }
 
 async fn bind(
