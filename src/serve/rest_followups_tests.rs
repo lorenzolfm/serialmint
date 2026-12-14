@@ -993,6 +993,96 @@ async fn nut17_websocket_handles_string_ids_terminal_slots_quiet_watchers_and_cl
         assert_eq!(terminal_notification["params"]["payload"]["state"], "ISSUED");
     }
 
+    let (status, first_quote_body) = post_json(
+        &served,
+        "/v1/mint/quote/bolt11",
+        &serde_json::json!({ "amount": 16, "unit": "sat" }),
+    )
+    .await;
+    assert_eq!(status, axum::http::StatusCode::OK);
+    let first_quote_id = first_quote_body["quote"].as_str().unwrap().to_owned();
+    let (first_payment_hash, _, _) = lightning.last_invoice().unwrap();
+
+    let (status, second_quote_body) = post_json(
+        &served,
+        "/v1/mint/quote/bolt11",
+        &serde_json::json!({ "amount": 16, "unit": "sat" }),
+    )
+    .await;
+    assert_eq!(status, axum::http::StatusCode::OK);
+    let second_quote_id = second_quote_body["quote"].as_str().unwrap().to_owned();
+    let (second_payment_hash, _, _) = lightning.last_invoice().unwrap();
+
+    socket
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "method": "subscribe",
+                "params": {
+                    "kind": "bolt11_mint_quote",
+                    "subId": "sub-multi",
+                    "filters": [first_quote_id, second_quote_id],
+                },
+                "id": "req-multi",
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let multi_ok = next_ws_json(&mut socket).await;
+    assert_eq!(multi_ok["result"]["status"], "OK");
+    assert_eq!(multi_ok["result"]["subId"], "sub-multi");
+    assert_eq!(next_ws_json(&mut socket).await["params"]["payload"]["state"], "UNPAID");
+    assert_eq!(next_ws_json(&mut socket).await["params"]["payload"]["state"], "UNPAID");
+
+    assert!(lightning.settle(first_payment_hash) > 0);
+    assert_eq!(served.settle_mint_invoices().await.unwrap().credited, 1);
+    let first_paid = next_ws_json(&mut socket).await;
+    assert_eq!(first_paid["params"]["subId"], "sub-multi");
+    assert_eq!(first_paid["params"]["payload"]["quote"], first_quote_id);
+    assert_eq!(first_paid["params"]["payload"]["state"], "PAID");
+
+    let (_, first_blinded) = blind_with_secret("ws-multi-terminal-a");
+    let (status, _) = post_json(
+        &served,
+        "/v1/mint/bolt11",
+        &serde_json::json!({
+            "quote": first_quote_id,
+            "outputs": [{ "amount": 16, "id": keyset_id, "B_": first_blinded.to_hex() }],
+        }),
+    )
+    .await;
+    assert_eq!(status, axum::http::StatusCode::OK);
+    let first_issued = next_ws_json(&mut socket).await;
+    assert_eq!(first_issued["params"]["subId"], "sub-multi");
+    assert_eq!(first_issued["params"]["payload"]["quote"], first_quote_id);
+    assert_eq!(first_issued["params"]["payload"]["state"], "ISSUED");
+
+    assert!(lightning.settle(second_payment_hash) > 0);
+    assert_eq!(served.settle_mint_invoices().await.unwrap().credited, 1);
+    let second_paid = next_ws_json(&mut socket).await;
+    assert_eq!(second_paid["params"]["subId"], "sub-multi");
+    assert_eq!(second_paid["params"]["payload"]["quote"], second_quote_id);
+    assert_eq!(second_paid["params"]["payload"]["state"], "PAID");
+
+    socket
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "method": "unsubscribe",
+                "params": { "subId": "sub-multi" },
+                "id": "req-unsub-multi",
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let multi_unsub_ok = next_ws_json(&mut socket).await;
+    assert_eq!(multi_unsub_ok["result"]["status"], "OK");
+    assert_eq!(multi_unsub_ok["result"]["subId"], "sub-multi");
+
     drop(served);
     let close_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
     let close_frame = loop {

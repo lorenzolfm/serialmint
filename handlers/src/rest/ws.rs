@@ -90,13 +90,6 @@ impl RequestId {
             _ => None,
         }
     }
-
-    fn assert_valid(&self) {
-        if let Self::String(text) = self {
-            assert!(!text.is_empty(), "RequestId string must not be empty");
-            assert!(text.len() <= REQUEST_ID_BYTES_MAX, "RequestId string exceeds max bytes");
-        }
-    }
 }
 
 #[derive(serde::Serialize)]
@@ -297,7 +290,6 @@ impl ActiveSubscriptions {
 }
 
 fn serialize_ok(id: RequestId, subscription_id: String) -> String {
-    id.assert_valid();
     serde_json::to_string(&WsOkResponse {
         jsonrpc: "2.0",
         result: WsOkResult { status: "OK", subscription_id },
@@ -307,9 +299,6 @@ fn serialize_ok(id: RequestId, subscription_id: String) -> String {
 }
 
 fn serialize_error(id: Option<RequestId>, code: i32, message: &'static str) -> String {
-    if let Some(ref request_id) = id {
-        request_id.assert_valid();
-    }
     serde_json::to_string(&WsErrorResponse {
         jsonrpc: "2.0",
         error: WsErrorDetail { code, message },
