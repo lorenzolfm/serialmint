@@ -976,7 +976,11 @@ mod tests {
     #[tokio::test]
     async fn open_many_opens_up_to_read_keys_max_in_one_transaction() {
         let count = i32::try_from(crate::watch::READ_KEYS_MAX).unwrap();
-        let (_test_database, database) = setup(count).await;
+        let (test_database, database) = setup(count).await;
+        let (client, connection) =
+            tokio_postgres::connect(test_database.url(), tokio_postgres::NoTls).await.unwrap();
+        tokio::spawn(connection);
+        client.execute("UPDATE counters SET value = id", &[]).await.unwrap();
         let capacity = std::num::NonZeroUsize::new(crate::watch::READ_KEYS_MAX).unwrap();
         let mut builder = crate::watch::Builder::bounded(capacity, crate::watch::IDLE_MAX);
         let hub = builder.hub::<Counted>();
@@ -991,7 +995,8 @@ mod tests {
             panic!("expected OpenedMany::Watching");
         };
         assert_eq!(streams.len(), crate::watch::READ_KEYS_MAX);
-        assert!(streams.iter().all(|(value, _)| *value == 0));
+        let returned: Vec<i32> = streams.iter().map(|(value, _)| *value).collect();
+        assert_eq!(returned, requested);
         assert_eq!(keys(&hub), crate::watch::READ_KEYS_MAX);
         assert!(matches!(hub.reserve_many(1), Err(crate::watch::Refused::Full)));
 

@@ -1432,25 +1432,38 @@ mod tests {
     #[test]
     fn subscription_throttle_bounds_burst_and_refills_over_time() {
         let start = tokio::time::Instant::now();
+        let half = super::SUBSCRIPTION_CHURN_REFILL_INTERVAL / 2;
         let mut throttle = super::SubscriptionThrottle::new(start);
-        for _ in 0..super::SUBSCRIPTION_CHURN_BURST_MAX {
-            assert!(throttle.try_take(start));
-        }
-        assert!(!throttle.try_take(start));
 
-        let half_step = start + super::SUBSCRIPTION_CHURN_REFILL_INTERVAL / 2;
-        assert!(!throttle.try_take(half_step));
+        let initial_burst_at = start + half;
+        for _ in 0..super::SUBSCRIPTION_CHURN_BURST_MAX {
+            assert!(throttle.try_take(initial_burst_at));
+        }
+        assert!(!throttle.try_take(initial_burst_at));
+
+        let three_quarters = initial_burst_at + half / 2;
+        assert!(!throttle.try_take(three_quarters));
 
         let one_step = start + super::SUBSCRIPTION_CHURN_REFILL_INTERVAL;
         assert!(throttle.try_take(one_step));
         assert!(!throttle.try_take(one_step));
 
-        let long_after = one_step
-            + super::SUBSCRIPTION_CHURN_REFILL_INTERVAL * (super::SUBSCRIPTION_CHURN_BURST_MAX + 5);
+        let one_and_half = one_step + super::SUBSCRIPTION_CHURN_REFILL_INTERVAL + half;
+        assert!(throttle.try_take(one_and_half));
+        assert!(!throttle.try_take(one_and_half));
+
+        let two_steps = one_step + super::SUBSCRIPTION_CHURN_REFILL_INTERVAL * 2;
+        assert!(throttle.try_take(two_steps));
+        assert!(!throttle.try_take(two_steps));
+
+        let long_after = two_steps
+            + super::SUBSCRIPTION_CHURN_REFILL_INTERVAL * (super::SUBSCRIPTION_CHURN_BURST_MAX + 5)
+            + half;
         for _ in 0..super::SUBSCRIPTION_CHURN_BURST_MAX {
             assert!(throttle.try_take(long_after));
         }
         assert!(!throttle.try_take(long_after));
+        assert!(!throttle.try_take(long_after + half));
     }
 
     #[tokio::test]
