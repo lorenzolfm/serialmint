@@ -19,6 +19,7 @@ pub(crate) struct Settings {
     pub(crate) trusted_proxies: features::forwarded::TrustedProxies,
     pub(crate) relying_party: webauthn::RelyingParty,
     pub(crate) database_url: Secret<database_runtime::Url>,
+    pub(crate) database_pools: crate::databases::PoolSizes,
     pub(crate) cipher: seal::Cipher,
     pub(crate) indexes: blind_index::Indexes,
     pub(crate) mint_keys: features::keysets::MintKeys,
@@ -31,81 +32,283 @@ pub(crate) struct Settings {
     pub(crate) telemetry: telemetry::Settings,
 }
 
+pub(crate) struct AdminCreateSettings {
+    pub(crate) database_url: Secret<database_runtime::Url>,
+    pub(crate) cipher: seal::Cipher,
+    pub(crate) indexes: blind_index::Indexes,
+}
+
+pub(crate) struct AdminSettings {
+    pub(crate) database_url: Secret<database_runtime::Url>,
+    pub(crate) indexes: blind_index::Indexes,
+}
+
+fn read_files() -> Result<std::collections::BTreeMap<String, Entry>, String> {
+    let base = read_entries(SettingsFile::Base)?;
+    let over = read_entries(SettingsFile::Override)?;
+    Ok(layer(base, over))
+}
+
+#[expect(clippy::disallowed_methods, reason = "this is the one reader of the environment")]
+fn process_var(key: &str) -> Result<String, std::env::VarError> {
+    std::env::var(key)
+}
+
+#[derive(Default)]
+struct Errors(Vec<String>);
+
+impl Errors {
+    fn collect<T>(&mut self, result: Result<T, String>) -> Option<T> {
+        match result {
+            Ok(value) => Some(value),
+            Err(error) => {
+                self.0.push(error);
+                None
+            },
+        }
+    }
+
+    fn push(&mut self, error: String) {
+        self.0.push(error);
+    }
+
+    fn finish(self) -> Result<(), String> {
+        if self.0.is_empty() { Ok(()) } else { Err(self.0.join("\n")) }
+    }
+}
+
 impl Settings {
     pub(crate) fn read() -> Result<Self, String> {
-        let base = read_entries(SettingsFile::Base)?;
-        let over = read_entries(SettingsFile::Override)?;
-        let files = layer(base, over)?;
-
-        #[expect(clippy::disallowed_methods, reason = "this is the one reader of the environment")]
-        let process = |key: &str| std::env::var(key);
-        Self::from_sources(Sources { files, process })
+        let files = read_files()?;
+        Self::from_sources(Sources { files, process: process_var })
     }
 
     fn from_sources<P: Process>(mut sources: Sources<P>) -> Result<Self, String> {
-        let settings = Self {
-            grpc_socket: sources.parse("GRPC_SOCKET")?,
-            rest_socket: sources.parse("REST_SOCKET")?,
-            admin_grpc_socket: sources.parse("ADMIN_GRPC_SOCKET")?,
-            admin_hasher_slots: sources.parse("ADMIN_HASHER_SLOTS")?,
-            admin_error_floor: sources.parse("ADMIN_ERROR_FLOOR_MILLIS")?,
-            trusted_proxies: sources.parse("TRUSTED_PROXIES")?,
-            relying_party: sources.relying_party()?,
-            database_url: sources.secret("DATABASE_URL")?,
-            cipher: seal::Cipher::new(seal::Keys {
-                sensitive: sources.key(key_setting(seal::KeyId::Sensitive))?.into_exposed(),
-                regular: sources.key(key_setting(seal::KeyId::Regular))?.into_exposed(),
-                totp: sources.key(key_setting(seal::KeyId::Totp))?.into_exposed(),
-                admin_log: sources.key(key_setting(seal::KeyId::AdminLog))?.into_exposed(),
-            })
-            .map_err(|error @ seal::SameKeys(first, second)| {
-                format!("{}, {}: {error}", key_setting(first), key_setting(second))
-            })?,
-            indexes: blind_index::Indexes::new(sources.key("BLIND_INDEX_KEY")?.expose()),
-            mint_keys: features::keysets::MintKeys::new(sources.key("MINT_SEED")?.into_exposed())
-                .map_err(|error| format!("MINT_SEED: {error}"))?,
-            lnd_endpoint: sources
-                .secret::<serialmint::lightning::LndEndpoint>("LND_ENDPOINT")?
-                .into_exposed(),
-            lnd_tls_certificate: sources.parse("LND_TLS_CERT")?,
-            lnd_macaroon: sources.key("LND_MACAROON")?,
-            drain_window: sources.parse("DRAIN_SECONDS")?,
-            migrate_wait: sources.parse("MIGRATE_WAIT_SECONDS")?,
+        let mut errors = Errors::default();
+        let grpc_socket = errors.collect(sources.parse("GRPC_SOCKET"));
+        let rest_socket = errors.collect(sources.parse("REST_SOCKET"));
+        let admin_grpc_socket = errors.collect(sources.parse("ADMIN_GRPC_SOCKET"));
+        let admin_hasher_slots = errors.collect(sources.parse("ADMIN_HASHER_SLOTS"));
+        let admin_error_floor = errors.collect(sources.parse("ADMIN_ERROR_FLOOR_MILLIS"));
+        let trusted_proxies = errors.collect(sources.parse("TRUSTED_PROXIES"));
+        let relying_party = sources.relying_party(&mut errors);
+        let database_url = errors.collect(sources.secret("DATABASE_URL"));
+        let database_pools = sources.database_pools(&mut errors);
+        let cipher = sources.cipher(&mut errors);
+        let indexes = errors
+            .collect(sources.key("BLIND_INDEX_KEY"))
+            .map(|key| blind_index::Indexes::new(key.expose()));
+        let mint_keys = errors.collect(sources.key("MINT_SEED")).and_then(|seed| {
+            errors.collect(
+                features::keysets::MintKeys::new(seed.into_exposed())
+                    .map_err(|error| format!("MINT_SEED: {error}")),
+            )
+        });
+        let lnd_endpoint = errors
+            .collect(sources.secret::<serialmint::lightning::LndEndpoint>("LND_ENDPOINT"))
+            .map(Secret::into_exposed);
+        let lnd_tls_certificate = errors.collect(sources.parse("LND_TLS_CERT"));
+        let lnd_macaroon = errors.collect(sources.key("LND_MACAROON"));
+        let drain_window = errors.collect(sources.parse("DRAIN_SECONDS"));
+        let migrate_wait = errors.collect(sources.parse("MIGRATE_WAIT_SECONDS"));
+        let description = errors.collect(sources.parse_if_set("MINT_DESCRIPTION"));
+        let description_long = errors.collect(sources.parse_if_set("MINT_DESCRIPTION_LONG"));
+        let contact = errors.collect(sources.parse_if_set("MINT_CONTACT"));
+        let motd = errors.collect(sources.parse_if_set("MINT_MOTD"));
+        let icon_url = errors.collect(sources.parse_if_set("MINT_ICON_URL"));
+        let urls = errors.collect(sources.parse_if_set("MINT_URLS"));
+        let tos_url = errors.collect(sources.parse_if_set("MINT_TOS_URL"));
+        let service_version =
+            errors.collect(sources.take("SERVICE_VERSION")).map(|value| value.as_str().to_owned());
+        let stdout = errors.collect(sources.parse("RUST_LOG"));
+        let protocol = errors
+            .collect(sources.optional("OTEL_EXPORTER_OTLP_PROTOCOL"))
+            .map(Option::unwrap_or_default);
+        let otlp_endpoint =
+            errors.collect(sources.optional_endpoint("OTEL_EXPORTER_OTLP_ENDPOINT"));
+        let traces_endpoint =
+            errors.collect(sources.optional_endpoint("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT"));
+        let logs = sources.logs(&mut errors);
+        let metrics_endpoint =
+            errors.collect(sources.optional_endpoint("OTEL_EXPORTER_OTLP_METRICS_ENDPOINT"));
+        let headers = errors
+            .collect(sources.optional_secret("OTEL_EXPORTER_OTLP_HEADERS"))
+            .map(|headers| headers.map_or_else(telemetry::Headers::default, Secret::into_exposed));
+        let resource = errors
+            .collect(sources.optional("OTEL_RESOURCE_ATTRIBUTES"))
+            .map(Option::unwrap_or_default);
+        for key in SIGNAL_HEADERS {
+            if let Some(Some(_)) = errors.collect(sources.optional_text(key)) {
+                errors
+                    .push(format!("{key}: every signal's headers are OTEL_EXPORTER_OTLP_HEADERS"));
+            }
+        }
+        sources.finish(&mut errors);
+        errors.finish()?;
+
+        let (
+            Some(grpc_socket),
+            Some(rest_socket),
+            Some(admin_grpc_socket),
+            Some(admin_hasher_slots),
+            Some(admin_error_floor),
+            Some(trusted_proxies),
+            Some(relying_party),
+            Some(database_url),
+            Some(database_pools),
+            Some(cipher),
+            Some(indexes),
+            Some(mint_keys),
+            Some(lnd_endpoint),
+            Some(lnd_tls_certificate),
+            Some(lnd_macaroon),
+            Some(drain_window),
+            Some(migrate_wait),
+        ) = (
+            grpc_socket,
+            rest_socket,
+            admin_grpc_socket,
+            admin_hasher_slots,
+            admin_error_floor,
+            trusted_proxies,
+            relying_party,
+            database_url,
+            database_pools,
+            cipher,
+            indexes,
+            mint_keys,
+            lnd_endpoint,
+            lnd_tls_certificate,
+            lnd_macaroon,
+            drain_window,
+            migrate_wait,
+        )
+        else {
+            unreachable!("errors was empty, so every setting parsed");
+        };
+        let (
+            Some(description),
+            Some(description_long),
+            Some(contact),
+            Some(motd),
+            Some(icon_url),
+            Some(urls),
+            Some(tos_url),
+            Some(service_version),
+            Some(stdout),
+            Some(protocol),
+            Some(otlp_endpoint),
+            Some(traces_endpoint),
+            Some(logs),
+            Some(metrics_endpoint),
+            Some(headers),
+            Some(resource),
+        ) = (
+            description,
+            description_long,
+            contact,
+            motd,
+            icon_url,
+            urls,
+            tos_url,
+            service_version,
+            stdout,
+            protocol,
+            otlp_endpoint,
+            traces_endpoint,
+            logs,
+            metrics_endpoint,
+            headers,
+            resource,
+        )
+        else {
+            unreachable!("errors was empty, so every optional and telemetry setting parsed");
+        };
+
+        Ok(Self {
+            grpc_socket,
+            rest_socket,
+            admin_grpc_socket,
+            admin_hasher_slots,
+            admin_error_floor,
+            trusted_proxies,
+            relying_party,
+            database_url,
+            database_pools,
+            cipher,
+            indexes,
+            mint_keys,
+            lnd_endpoint,
+            lnd_tls_certificate,
+            lnd_macaroon,
+            drain_window,
+            migrate_wait,
             operator_info: features::info::OperatorInfo {
-                description: sources.parse_if_set("MINT_DESCRIPTION")?,
-                description_long: sources.parse_if_set("MINT_DESCRIPTION_LONG")?,
-                contact: sources.parse_if_set("MINT_CONTACT")?,
-                motd: sources.parse_if_set("MINT_MOTD")?,
-                icon_url: sources.parse_if_set("MINT_ICON_URL")?,
-                urls: sources.parse_if_set("MINT_URLS")?,
-                tos_url: sources.parse_if_set("MINT_TOS_URL")?,
+                description,
+                description_long,
+                contact,
+                motd,
+                icon_url,
+                urls,
+                tos_url,
             },
             telemetry: telemetry::Settings {
                 service_name: env!("CARGO_PKG_NAME").to_owned(),
-                service_version: sources.take("SERVICE_VERSION")?.as_str().to_owned(),
-                stdout: sources.parse("RUST_LOG")?,
-                protocol: sources.optional("OTEL_EXPORTER_OTLP_PROTOCOL")?.unwrap_or_default(),
+                service_version,
+                stdout,
+                protocol,
                 endpoints: telemetry::Endpoints::new(
-                    sources.optional_endpoint("OTEL_EXPORTER_OTLP_ENDPOINT")?.as_ref(),
-                    sources.optional_endpoint("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT")?,
-                    sources.logs()?,
-                    sources.optional_endpoint("OTEL_EXPORTER_OTLP_METRICS_ENDPOINT")?,
+                    otlp_endpoint.as_ref(),
+                    traces_endpoint,
+                    logs,
+                    metrics_endpoint,
                 ),
-                headers: sources
-                    .optional_secret("OTEL_EXPORTER_OTLP_HEADERS")?
-                    .map_or_else(telemetry::Headers::default, Secret::into_exposed),
-                resource: sources.optional("OTEL_RESOURCE_ATTRIBUTES")?.unwrap_or_default(),
+                headers,
+                resource,
             },
+        })
+    }
+}
+
+impl AdminCreateSettings {
+    pub(crate) fn read() -> Result<Self, String> {
+        let files = read_files()?;
+        Self::from_sources(Sources { files, process: process_var })
+    }
+
+    fn from_sources<P: Process>(mut sources: Sources<P>) -> Result<Self, String> {
+        let mut errors = Errors::default();
+        let database_url = errors.collect(sources.secret("DATABASE_URL"));
+        let cipher = sources.cipher(&mut errors);
+        let indexes = errors
+            .collect(sources.key("BLIND_INDEX_KEY"))
+            .map(|key| blind_index::Indexes::new(key.expose()));
+        errors.finish()?;
+        let (Some(database_url), Some(cipher), Some(indexes)) = (database_url, cipher, indexes)
+        else {
+            unreachable!("errors was empty, so every admin create setting parsed");
         };
-        for key in SIGNAL_HEADERS {
-            if sources.optional_text(key)?.is_some() {
-                return Err(format!(
-                    "{key}: every signal's headers are OTEL_EXPORTER_OTLP_HEADERS"
-                ));
-            }
-        }
-        sources.finish()?;
-        Ok(settings)
+        Ok(Self { database_url, cipher, indexes })
+    }
+}
+
+impl AdminSettings {
+    pub(crate) fn read() -> Result<Self, String> {
+        let files = read_files()?;
+        Self::from_sources(Sources { files, process: process_var })
+    }
+
+    fn from_sources<P: Process>(mut sources: Sources<P>) -> Result<Self, String> {
+        let mut errors = Errors::default();
+        let database_url = errors.collect(sources.secret("DATABASE_URL"));
+        let indexes = errors
+            .collect(sources.key("BLIND_INDEX_KEY"))
+            .map(|key| blind_index::Indexes::new(key.expose()));
+        errors.finish()?;
+        let (Some(database_url), Some(indexes)) = (database_url, indexes) else {
+            unreachable!("errors was empty, so every admin setting parsed");
+        };
+        Ok(Self { database_url, indexes })
     }
 }
 
@@ -169,44 +372,57 @@ pub(crate) struct Secret<T>(T);
 
 impl<T: zeroize::ZeroizeOnDrop> zeroize::ZeroizeOnDrop for Secret<T> {}
 
-const _: fn(&Settings, &Entry) = |settings, entry| {
-    let Settings {
-        grpc_socket: _,
-        rest_socket: _,
-        admin_grpc_socket: _,
-        admin_hasher_slots: _,
-        admin_error_floor: _,
-        trusted_proxies: _,
-        relying_party: _,
-        database_url,
-        cipher,
-        indexes,
-        mint_keys,
-        lnd_endpoint: _,
-        lnd_tls_certificate: _,
-        lnd_macaroon,
-        drain_window: _,
-        migrate_wait: _,
-        operator_info: _,
-        telemetry:
-            telemetry::Settings {
-                service_name: _,
-                service_version: _,
-                stdout: _,
-                protocol: _,
-                endpoints: _,
-                headers: _,
-                resource: _,
-            },
-    } = settings;
-    let Entry { value, file: _ } = entry;
-    wipes(database_url);
-    wipes(cipher);
-    wipes(indexes);
-    wipes(mint_keys);
-    wipes(lnd_macaroon);
-    wipes(value);
-};
+const _: fn(&Settings, &AdminCreateSettings, &AdminSettings, &Entry) =
+    |settings, admin_create, admin, entry| {
+        let Settings {
+            grpc_socket: _,
+            rest_socket: _,
+            admin_grpc_socket: _,
+            admin_hasher_slots: _,
+            admin_error_floor: _,
+            trusted_proxies: _,
+            relying_party: _,
+            database_url,
+            database_pools: _,
+            cipher,
+            indexes,
+            mint_keys,
+            lnd_endpoint: _,
+            lnd_tls_certificate: _,
+            lnd_macaroon,
+            drain_window: _,
+            migrate_wait: _,
+            operator_info: _,
+            telemetry:
+                telemetry::Settings {
+                    service_name: _,
+                    service_version: _,
+                    stdout: _,
+                    protocol: _,
+                    endpoints: _,
+                    headers: _,
+                    resource: _,
+                },
+        } = settings;
+        let AdminCreateSettings {
+            database_url: admin_create_database_url,
+            cipher: admin_create_cipher,
+            indexes: admin_create_indexes,
+        } = admin_create;
+        let AdminSettings { database_url: admin_database_url, indexes: admin_indexes } = admin;
+        let Entry { value, file: _ } = entry;
+        wipes(database_url);
+        wipes(cipher);
+        wipes(indexes);
+        wipes(mint_keys);
+        wipes(lnd_macaroon);
+        wipes(admin_create_database_url);
+        wipes(admin_create_cipher);
+        wipes(admin_create_indexes);
+        wipes(admin_database_url);
+        wipes(admin_indexes);
+        wipes(value);
+    };
 
 const fn wipes<T: zeroize::ZeroizeOnDrop>(_: &T) {}
 
@@ -297,29 +513,110 @@ impl<P: Process> Sources<P> {
         Ok(endpoint.map(Secret::into_exposed))
     }
 
-    fn logs(&mut self) -> Result<telemetry::Logs, String> {
-        let exporter = self.optional("OTEL_LOGS_EXPORTER")?.unwrap_or_default();
-        let endpoint = self.optional_endpoint("OTEL_EXPORTER_OTLP_LOGS_ENDPOINT")?;
-        match (exporter, endpoint) {
-            (telemetry::LogsExporter::Otlp, endpoint) => Ok(telemetry::Logs::Otlp(endpoint)),
-            (telemetry::LogsExporter::None, None) => Ok(telemetry::Logs::Off),
-            (telemetry::LogsExporter::None, Some(_)) => Err(
-                "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT: set, and OTEL_LOGS_EXPORTER=none sends no logs"
-                    .to_owned(),
-            ),
+    fn logs(&mut self, errors: &mut Errors) -> Option<telemetry::Logs> {
+        let exporter = errors.collect(self.optional("OTEL_LOGS_EXPORTER"));
+        let endpoint = errors.collect(self.optional_endpoint("OTEL_EXPORTER_OTLP_LOGS_ENDPOINT"));
+        let (Some(exporter), Some(endpoint)) = (exporter, endpoint) else {
+            return None;
+        };
+        match (exporter.unwrap_or_default(), endpoint) {
+            (telemetry::LogsExporter::Otlp, endpoint) => Some(telemetry::Logs::Otlp(endpoint)),
+            (telemetry::LogsExporter::None, None) => Some(telemetry::Logs::Off),
+            (telemetry::LogsExporter::None, Some(_)) => {
+                errors.push(
+                    "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT: set, and OTEL_LOGS_EXPORTER=none sends no \
+                     logs"
+                        .to_owned(),
+                );
+                None
+            },
         }
     }
 
-    fn relying_party(&mut self) -> Result<webauthn::RelyingParty, String> {
-        let id = self.take("WEBAUTHN_RELYING_PARTY_ID")?;
-        let origin = self.take("WEBAUTHN_ORIGIN")?;
-        webauthn::RelyingParty::new(&id, &origin).map_err(|error| {
+    fn relying_party(&mut self, errors: &mut Errors) -> Option<webauthn::RelyingParty> {
+        let id = errors.collect(self.take("WEBAUTHN_RELYING_PARTY_ID"));
+        let origin = errors.collect(self.take("WEBAUTHN_ORIGIN"));
+        let (Some(id), Some(origin)) = (id, origin) else {
+            return None;
+        };
+        errors.collect(webauthn::RelyingParty::new(&id, &origin).map_err(|error| {
             format!(
                 "WEBAUTHN_RELYING_PARTY_ID={}, WEBAUTHN_ORIGIN={}: {error}",
                 id.as_str(),
                 origin.as_str()
             )
+        }))
+    }
+
+    fn cipher(&mut self, errors: &mut Errors) -> Option<seal::Cipher> {
+        let sensitive = errors.collect(self.key(key_setting(seal::KeyId::Sensitive)));
+        let regular = errors.collect(self.key(key_setting(seal::KeyId::Regular)));
+        let totp = errors.collect(self.key(key_setting(seal::KeyId::Totp)));
+        let admin_log = errors.collect(self.key(key_setting(seal::KeyId::AdminLog)));
+        let (Some(sensitive), Some(regular), Some(totp), Some(admin_log)) =
+            (sensitive, regular, totp, admin_log)
+        else {
+            return None;
+        };
+        errors.collect(
+            seal::Cipher::new(seal::Keys {
+                sensitive: sensitive.into_exposed(),
+                regular: regular.into_exposed(),
+                totp: totp.into_exposed(),
+                admin_log: admin_log.into_exposed(),
+            })
+            .map_err(|error @ seal::SameKeys(first, second)| {
+                format!("{}, {}: {error}", key_setting(first), key_setting(second))
+            }),
+        )
+    }
+
+    fn database_pools(&mut self, errors: &mut Errors) -> Option<crate::databases::PoolSizes> {
+        let pods_max = errors
+            .collect(self.parse_if_set::<std::num::NonZeroU16>("PODS_MAX"))
+            .map(|value| value.unwrap_or(crate::databases::DEFAULT_PODS_MAX));
+        let public = errors.collect(self.pool_size(
+            "DB_POOL_PUBLIC_MAX",
+            crate::databases::PUBLIC_DEFAULT,
+            1,
+        ));
+        let admin =
+            errors.collect(self.pool_size("DB_POOL_ADMIN_MAX", crate::databases::ADMIN_DEFAULT, 1));
+        let outbox = errors.collect(self.pool_size(
+            "DB_POOL_OUTBOX_MAX",
+            crate::databases::OUTBOX_DEFAULT,
+            crate::databases::OUTBOX_MIN,
+        ));
+        let crons = errors.collect(self.pool_size(
+            "DB_POOL_CRONS_MAX",
+            crate::databases::CRONS_DEFAULT,
+            crate::databases::CRONS_MIN,
+        ));
+        Some(crate::databases::PoolSizes {
+            pods_max: pods_max?,
+            public: public?,
+            admin: admin?,
+            outbox: outbox?,
+            crons: crons?,
         })
+    }
+
+    fn pool_size(
+        &mut self,
+        key: &str,
+        default: std::num::NonZeroU16,
+        min: u16,
+    ) -> Result<std::num::NonZeroU16, String> {
+        let Some(value) = self.parse_if_set::<std::num::NonZeroU16>(key)? else {
+            return Ok(default);
+        };
+        if value.get() < min {
+            return Err(format!("{key}={value}: at least {min}"));
+        }
+        if value.get() > database_runtime::CONNECTIONS_MAX {
+            return Err(format!("{key}={value}: at most {}", database_runtime::CONNECTIONS_MAX));
+        }
+        Ok(value)
     }
 
     fn take(&mut self, key: &str) -> Result<zeroize::Zeroizing<String>, String> {
@@ -352,19 +649,15 @@ impl<P: Process> Sources<P> {
             },
         };
         match (self.files.remove(key), process) {
+            (_, Some(value)) => Ok(Some((value, Source::Process))),
             (Some(Entry { value, file }), None) => Ok(Some((value, Source::File(file)))),
-            (None, Some(value)) => Ok(Some((value, Source::Process))),
-            (Some(Entry { file, .. }), Some(_)) => {
-                Err(format!("{key}: set in {file} and in the process environment"))
-            },
             (None, None) => Ok(None),
         }
     }
 
-    fn finish(self) -> Result<(), String> {
-        match self.files.first_key_value() {
-            None => Ok(()),
-            Some((key, Entry { file, .. })) => Err(format!("{file}: {key}: read by nothing")),
+    fn finish(self, errors: &mut Errors) {
+        for (key, Entry { file, .. }) in self.files {
+            errors.push(format!("{file}: {key}: read by nothing"));
         }
     }
 }
@@ -451,24 +744,15 @@ const VALUE_RULE: &str =
 fn layer(
     base: std::collections::BTreeMap<String, zeroize::Zeroizing<String>>,
     over: std::collections::BTreeMap<String, zeroize::Zeroizing<String>>,
-) -> Result<std::collections::BTreeMap<String, Entry>, String> {
-    let count = base.len();
+) -> std::collections::BTreeMap<String, Entry> {
     let mut layered: std::collections::BTreeMap<_, _> = base
         .into_iter()
         .map(|(key, value)| (key, Entry { value, file: SettingsFile::Base }))
         .collect();
     for (key, value) in over {
-        let Some(slot) = layered.get_mut(&key) else {
-            return Err(format!(
-                "{}: {key}: not in {}",
-                SettingsFile::Override,
-                SettingsFile::Base
-            ));
-        };
-        *slot = Entry { value, file: SettingsFile::Override };
+        layered.insert(key, Entry { value, file: SettingsFile::Override });
     }
-    assert_eq!(layered.len(), count);
-    Ok(layered)
+    layered
 }
 
 #[cfg(test)]
@@ -488,7 +772,6 @@ mod tests {
             crate::environment::parse(crate::environment::SettingsFile::Base, text).unwrap(),
             std::collections::BTreeMap::new(),
         )
-        .unwrap()
     }
 
     fn secret<P: crate::environment::Process>(
@@ -608,7 +891,9 @@ mod tests {
         let relying_party = |text: &str| {
             let mut sources =
                 crate::environment::Sources { files: files(text), process: process(&[]) };
-            sources.relying_party()
+            let mut errors = crate::environment::Errors::default();
+            let value = sources.relying_party(&mut errors);
+            errors.finish().map(|()| value.unwrap())
         };
 
         let read = relying_party(
@@ -629,6 +914,8 @@ mod tests {
         );
         let missing = relying_party("WEBAUTHN_RELYING_PARTY_ID=example.com").unwrap_err();
         assert_eq!(missing, "WEBAUTHN_ORIGIN: not set");
+        let both_missing = relying_party("").unwrap_err();
+        assert_eq!(both_missing, "WEBAUTHN_RELYING_PARTY_ID: not set\nWEBAUTHN_ORIGIN: not set");
     }
 
     #[test]
@@ -643,20 +930,16 @@ mod tests {
         for unset in ["OTEL_EMPTY_IN_FILE", "OTEL_EMPTY_IN_PROCESS", "OTEL_IN_NEITHER"] {
             assert_eq!(sources.optional::<telemetry::LogsExporter>(unset), Ok(None), "{unset}");
         }
-        sources.finish().unwrap();
+        let mut errors = crate::environment::Errors::default();
+        sources.finish(&mut errors);
+        errors.finish().unwrap();
 
         let mut sources = crate::environment::Sources {
             files: files(),
-            process: process(&[("OTEL_EMPTY_IN_FILE", "")]),
+            process: process(&[("OTEL_IN_FILE", "none"), ("OTEL_EMPTY_IN_FILE", "")]),
         };
-        let error = sources.optional::<telemetry::LogsExporter>("OTEL_EMPTY_IN_FILE").unwrap_err();
-        assert_eq!(
-            error,
-            format!(
-                "OTEL_EMPTY_IN_FILE: set in {} and in the process environment",
-                crate::environment::SettingsFile::Base
-            )
-        );
+        assert_eq!(sources.optional("OTEL_IN_FILE"), Ok(Some(telemetry::LogsExporter::None)));
+        assert_eq!(sources.optional::<telemetry::LogsExporter>("OTEL_EMPTY_IN_FILE"), Ok(None));
 
         let mut sources = crate::environment::Sources {
             files: files(),
@@ -735,7 +1018,9 @@ mod tests {
                 );
             let mut sources =
                 crate::environment::Sources { files: files(&text), process: process(&[]) };
-            sources.logs()
+            let mut errors = crate::environment::Errors::default();
+            let value = sources.logs(&mut errors);
+            errors.finish().map(|()| value.unwrap())
         };
         let loki: telemetry::Endpoint = "http://loki/otlp".parse().unwrap();
         assert_eq!(logs("otlp", ""), Ok(telemetry::Logs::Otlp(None)));
@@ -839,61 +1124,62 @@ D=postgres://host/db?options=-c%20x=y
     }
 
     #[test]
-    fn an_override_changes_a_key_that_the_tracked_file_has() {
+    fn an_override_changes_base_keys_and_can_define_new_keys() {
         let base =
             crate::environment::parse(crate::environment::SettingsFile::Base, "A=1\nB=2").unwrap();
-        let over =
-            crate::environment::parse(crate::environment::SettingsFile::Override, "B=3").unwrap();
+        let over = crate::environment::parse(
+            crate::environment::SettingsFile::Override,
+            "B=3\nDATABASE_URL=postgres://localhost/serialmint",
+        )
+        .unwrap();
 
-        let layered = crate::environment::layer(base, over).unwrap();
+        let layered = crate::environment::layer(base, over);
         assert_eq!(
             layered.into_iter().collect::<Vec<_>>(),
             [
                 ("A".to_owned(), entry("1", crate::environment::SettingsFile::Base)),
-                ("B".to_owned(), entry("3", crate::environment::SettingsFile::Override))
+                ("B".to_owned(), entry("3", crate::environment::SettingsFile::Override)),
+                (
+                    "DATABASE_URL".to_owned(),
+                    entry(
+                        "postgres://localhost/serialmint",
+                        crate::environment::SettingsFile::Override,
+                    ),
+                ),
             ],
-        );
-
-        let base =
-            crate::environment::parse(crate::environment::SettingsFile::Base, "A=1").unwrap();
-        let over =
-            crate::environment::parse(crate::environment::SettingsFile::Override, "A=2\nB=3")
-                .unwrap();
-        assert_eq!(
-            crate::environment::layer(base, over).unwrap_err(),
-            format!(
-                "{}: B: not in {}",
-                crate::environment::SettingsFile::Override,
-                crate::environment::SettingsFile::Base
-            )
         );
     }
 
     #[test]
-    fn a_setting_comes_from_one_source() {
-        let files = || files("IN_FILE=1");
-
+    fn process_environment_overrides_override_file_and_base_file() {
+        let base = crate::environment::parse(
+            crate::environment::SettingsFile::Base,
+            "ONLY_BASE=1\nOVERRIDDEN=2\nALL_THREE=3",
+        )
+        .unwrap();
+        let over = crate::environment::parse(
+            crate::environment::SettingsFile::Override,
+            "OVERRIDDEN=20\nALL_THREE=30\nONLY_OVER=40",
+        )
+        .unwrap();
         let mut sources = crate::environment::Sources {
-            files: files(),
-            process: process(&[("IN_PROCESS", "2")]),
+            files: crate::environment::layer(base, over),
+            process: process(&[("ALL_THREE", "300"), ("ONLY_PROCESS", "500")]),
         };
-        assert_eq!(secret(&mut sources, "IN_FILE").unwrap(), "1");
-        assert_eq!(secret(&mut sources, "IN_PROCESS").unwrap(), "2");
-        assert_eq!(secret(&mut sources, "IN_NEITHER").unwrap_err(), "IN_NEITHER: not set");
 
-        let mut sources =
-            crate::environment::Sources { files: files(), process: process(&[("IN_FILE", "2")]) };
-        let error = secret(&mut sources, "IN_FILE").unwrap_err();
-        assert_eq!(
-            error,
-            format!(
-                "IN_FILE: set in {} and in the process environment",
-                crate::environment::SettingsFile::Base
-            )
-        );
+        assert_eq!(secret(&mut sources, "ONLY_BASE").unwrap(), "1");
+        assert_eq!(secret(&mut sources, "OVERRIDDEN").unwrap(), "20");
+        assert_eq!(secret(&mut sources, "ALL_THREE").unwrap(), "300");
+        assert_eq!(secret(&mut sources, "ONLY_OVER").unwrap(), "40");
+        assert_eq!(secret(&mut sources, "ONLY_PROCESS").unwrap(), "500");
+        assert_eq!(secret(&mut sources, "IN_NEITHER").unwrap_err(), "IN_NEITHER: not set");
+        let mut errors = crate::environment::Errors::default();
+        sources.finish(&mut errors);
+        errors.finish().unwrap();
 
         let not_unicode = |_: &str| Err(std::env::VarError::NotUnicode("\u{FFFD}".into()));
-        let mut sources = crate::environment::Sources { files: files(), process: not_unicode };
+        let mut sources =
+            crate::environment::Sources { files: files("IN_FILE=1"), process: not_unicode };
         assert_eq!(secret(&mut sources, "IN_FILE").unwrap_err(), "IN_FILE: not UTF-8");
     }
 
@@ -993,22 +1279,131 @@ D=postgres://host/db?options=-c%20x=y
         )
         .unwrap();
         let mut sources = crate::environment::Sources {
-            files: crate::environment::layer(base, over).unwrap(),
+            files: crate::environment::layer(base, over),
             process: process(&[]),
         };
 
         secret(&mut sources, "READ").unwrap();
         assert_eq!(secret(&mut sources, "READ").unwrap_err(), "READ: not set");
-        let error = sources.finish().unwrap_err();
+        let mut errors = crate::environment::Errors::default();
+        sources.finish(&mut errors);
+        let error = errors.finish().unwrap_err();
         assert_eq!(
             error,
-            format!("{}: UNREAD_BASE: read by nothing", crate::environment::SettingsFile::Base)
+            format!(
+                "{}: UNREAD_BASE: read by nothing\n{}: UNREAD_OVERRIDE: read by nothing",
+                crate::environment::SettingsFile::Base,
+                crate::environment::SettingsFile::Override
+            )
         );
 
         let mut sources =
             crate::environment::Sources { files: files("READ=1"), process: process(&[]) };
         secret(&mut sources, "READ").unwrap();
-        sources.finish().unwrap();
+        let mut errors = crate::environment::Errors::default();
+        sources.finish(&mut errors);
+        errors.finish().unwrap();
+    }
+
+    #[test]
+    fn all_missing_and_invalid_settings_are_reported_together_without_leaking_secrets() {
+        let sources = crate::environment::Sources {
+            files: std::collections::BTreeMap::new(),
+            process: process(&[
+                ("GRPC_SOCKET", "not-a-socket"),
+                ("DATABASE_URL", "postgres://user:supersecret@127.0.0.1:badport/db"),
+                ("BLIND_INDEX_KEY", "alsosecret"),
+                ("PODS_MAX", "0"),
+                ("DB_POOL_OUTBOX_MAX", "1"),
+                ("DB_POOL_CRONS_MAX", "1"),
+            ]),
+        };
+
+        let error = crate::environment::Settings::from_sources(sources).err().unwrap();
+        assert!(error.contains("GRPC_SOCKET=not-a-socket:"), "{error}");
+        assert!(error.contains("REST_SOCKET: not set"), "{error}");
+        assert!(error.contains("DATABASE_URL: "), "{error}");
+        assert!(error.contains("BLIND_INDEX_KEY: "), "{error}");
+        assert!(error.contains("PODS_MAX: "), "{error}");
+        assert!(error.contains("DB_POOL_OUTBOX_MAX=1: at least "), "{error}");
+        assert!(error.contains("DB_POOL_CRONS_MAX=1: at least "), "{error}");
+        assert!(error.contains("MINT_SEED: not set"), "{error}");
+        assert!(!error.contains("supersecret"), "{error}");
+        assert!(!error.contains("alsosecret"), "{error}");
+    }
+
+    #[test]
+    fn admin_loaders_read_only_their_scoped_variables() {
+        let blind_index_key = concat!(
+            "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
+            "gISIjJCUmJygpKissLS4vMDEyMzQ1Njc4OTo7PD0+Pw=="
+        );
+        let base_pairs = [
+            ("DATABASE_URL", "postgres://localhost/serialmint"),
+            ("BLIND_INDEX_KEY", blind_index_key),
+        ];
+        let admin = crate::environment::AdminSettings::from_sources(crate::environment::Sources {
+            files: std::collections::BTreeMap::new(),
+            process: process(&base_pairs),
+        })
+        .unwrap();
+        assert_eq!(format!("{:?}", admin.database_url), "Secret(..)");
+
+        let create_pairs = [
+            base_pairs[0],
+            base_pairs[1],
+            ("CIPHER_KEY_SENSITIVE", "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8="),
+            ("CIPHER_KEY_REGULAR", "HxwdHB0bGhkYFxYVFBMSERAPDg0MCwoJCAcGBQQDAgE="),
+            ("CIPHER_KEY_TOTP", "VFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFQ="),
+            ("CIPHER_KEY_ADMIN_LOG", "TExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTEw="),
+        ];
+        let created =
+            crate::environment::AdminCreateSettings::from_sources(crate::environment::Sources {
+                files: std::collections::BTreeMap::new(),
+                process: process(&create_pairs),
+            })
+            .unwrap();
+        assert_eq!(format!("{:?}", created.database_url), "Secret(..)");
+
+        let missing =
+            crate::environment::AdminCreateSettings::from_sources(crate::environment::Sources {
+                files: std::collections::BTreeMap::new(),
+                process: process(&[]),
+            })
+            .err()
+            .unwrap();
+        assert!(missing.contains("DATABASE_URL: not set"), "{missing}");
+        assert!(missing.contains("CIPHER_KEY_SENSITIVE: not set"), "{missing}");
+        assert!(missing.contains("BLIND_INDEX_KEY: not set"), "{missing}");
+    }
+
+    #[test]
+    fn database_pool_sizes_default_and_accept_valid_overrides() {
+        let default_settings =
+            crate::environment::Settings::from_sources(crate::environment::Sources {
+                files: files(include_str!("../.env")),
+                process: process(&[("DATABASE_URL", "postgres://localhost/serialmint")]),
+            })
+            .unwrap();
+        assert_eq!(default_settings.database_pools, crate::databases::PoolSizes::default());
+
+        let custom = crate::environment::Settings::from_sources(crate::environment::Sources {
+            files: files(include_str!("../.env")),
+            process: process(&[
+                ("DATABASE_URL", "postgres://localhost/serialmint"),
+                ("PODS_MAX", "2"),
+                ("DB_POOL_PUBLIC_MAX", "1"),
+                ("DB_POOL_ADMIN_MAX", "1"),
+                ("DB_POOL_OUTBOX_MAX", "24"),
+                ("DB_POOL_CRONS_MAX", "9"),
+            ]),
+        })
+        .unwrap();
+        assert_eq!(custom.database_pools.pods_max.get(), 2);
+        assert_eq!(custom.database_pools.public.get(), 1);
+        assert_eq!(custom.database_pools.admin.get(), 1);
+        assert_eq!(custom.database_pools.outbox.get(), 24);
+        assert_eq!(custom.database_pools.crons.get(), 9);
     }
 
     #[test]

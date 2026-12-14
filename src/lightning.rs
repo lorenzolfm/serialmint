@@ -646,6 +646,26 @@ impl LndClient {
         Ok(Self { channel, macaroon })
     }
 
+    pub async fn probe(&self) -> Result<(), LightningError> {
+        let mut client = lnrpc::lightning_client::LightningClient::new(self.channel.clone());
+        let request = self.unary_request(
+            lnrpc::ListInvoiceRequest {
+                pending_only: false,
+                index_offset: 0,
+                num_max_invoices: 1,
+                reversed: false,
+            },
+            UNARY_RPC_TIMEOUT,
+        );
+        drop(
+            client
+                .list_invoices(request)
+                .await
+                .map_err(|status| LightningError::Rpc(status.to_string()))?,
+        );
+        Ok(())
+    }
+
     #[cfg(test)]
     fn connect_insecure_for_test(address: std::net::SocketAddr, macaroon: LndMacaroon) -> Self {
         let uri: tonic::transport::Uri = format!("http://{address}").parse().unwrap();
@@ -3279,5 +3299,30 @@ mod tests {
             elapsed < crate::lightning::STREAM_TOTAL_TIMEOUT,
             "expected idle catch-up before STREAM_TOTAL_TIMEOUT, took {elapsed:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn probe_succeeds_with_valid_macaroon_and_fails_on_auth_or_unreachable() {
+        let mock = MockLnd::new(std::sync::Arc::new(std::sync::Mutex::new(Vec::new())));
+        let calls = std::sync::Arc::clone(&mock.list_calls);
+        let (client, server) = start_mock_lnd(mock).await;
+        client.probe().await.unwrap();
+        assert_eq!(calls.lock().unwrap().as_slice(), &[(0, false)]);
+        server.abort();
+
+        let mut mock = MockLnd::new(std::sync::Arc::new(std::sync::Mutex::new(Vec::new())));
+        mock.expected_macaroon = "cafebabe".to_owned();
+        let (client, server) = start_mock_lnd(mock).await;
+        let error = client.probe().await.unwrap_err();
+        assert!(matches!(error, crate::lightning::LightningError::Rpc(_)), "{error}");
+        server.abort();
+
+        let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = closed.local_addr().unwrap();
+        drop(closed);
+        let macaroon: crate::lightning::LndMacaroon = "deadbeef".parse().unwrap();
+        let unreachable = crate::lightning::LndClient::connect_insecure_for_test(address, macaroon);
+        let error = unreachable.probe().await.unwrap_err();
+        assert!(matches!(error, crate::lightning::LightningError::Rpc(_)), "{error}");
     }
 }

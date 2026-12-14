@@ -86,7 +86,28 @@ const LEADER_LOCK_SESSIONS: u16 = 1;
 
 const SESSIONS_OUTSIDE_POOLS: u16 = database::listen::Channel::COUNT + LEADER_LOCK_SESSIONS;
 
-const PODS_MAX: u16 = 2;
+pub(crate) const DEFAULT_PODS_MAX: std::num::NonZeroU16 = std::num::NonZeroU16::MIN;
+
+pub(crate) const PUBLIC_DEFAULT: std::num::NonZeroU16 = PUBLIC.connections_max();
+
+pub(crate) const ADMIN_DEFAULT: std::num::NonZeroU16 = ADMIN.connections_max();
+
+pub(crate) const OUTBOX_DEFAULT: std::num::NonZeroU16 = OUTBOX.connections_max();
+
+pub(crate) const CRONS_DEFAULT: std::num::NonZeroU16 = CRONS.connections_max();
+
+pub(crate) const OUTBOX_MIN: u16 = serialmint::outbox::SLOTS_MAX * 2;
+
+const SETTLEMENT_SUBSCRIBER_CONNECTIONS: usize = 1;
+
+#[expect(
+    clippy::as_conversions,
+    clippy::cast_possible_truncation,
+    reason = "cron count fits in u16, and `TryFrom` isn't const"
+)]
+pub(crate) const CRONS_MIN: u16 = (serialmint::crons::CRONS.len()
+    + serialmint::cron::CONNECTIONS_EXTRA
+    + SETTLEMENT_SUBSCRIBER_CONNECTIONS) as u16;
 
 const SERVER_CONNECTIONS_MAX: u16 = 97;
 
@@ -132,37 +153,79 @@ const fn all_checkouts_under(
     true
 }
 
-pub(crate) const CONNECTIONS_REQUIRED: u16 = {
+const _: () = {
     let pooled = connections_total(&SERVED);
     assert!(pooled.is_some(), "the pools' connections overflow a u16");
     let pooled = match pooled {
         Some(total) => total,
         None => 0,
     };
-    (pooled + SESSIONS_OUTSIDE_POOLS) * PODS_MAX + COMMAND.connections_max().get()
+    let two_pods = (pooled + SESSIONS_OUTSIDE_POOLS) * 2 + COMMAND.connections_max().get();
+    assert!(two_pods <= SERVER_CONNECTIONS_MAX);
 };
-
-const _: () = assert!(CONNECTIONS_REQUIRED <= SERVER_CONNECTIONS_MAX);
 
 const _: () = assert!(all_names_distinct(&ALL));
 
 const _: () = assert!(all_checkouts_under(&ALL, crate::shutdown::WAIT_MIN));
 
-const _: () = assert!(serialmint::outbox::SLOTS_MAX * 2 <= OUTBOX.connections_max().get());
+const _: () = assert!(OUTBOX_MIN <= OUTBOX.connections_max().get());
 
-const SETTLEMENT_SUBSCRIBER_CONNECTIONS: usize = 1;
+const _: () = assert!(CRONS_MIN <= CRONS.connections_max().get());
 
-#[expect(clippy::as_conversions, reason = "a u16 to a usize, which widens, as `From` isn't const")]
-const _: () = assert!(
-    serialmint::crons::CRONS.len()
-        + serialmint::cron::CONNECTIONS_EXTRA
-        + SETTLEMENT_SUBSCRIBER_CONNECTIONS
-        <= CRONS.connections_max().get() as usize
-);
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PoolSizes {
+    pub(crate) pods_max: std::num::NonZeroU16,
+    pub(crate) public: std::num::NonZeroU16,
+    pub(crate) admin: std::num::NonZeroU16,
+    pub(crate) outbox: std::num::NonZeroU16,
+    pub(crate) crons: std::num::NonZeroU16,
+}
+
+impl Default for PoolSizes {
+    fn default() -> Self {
+        Self {
+            pods_max: DEFAULT_PODS_MAX,
+            public: PUBLIC_DEFAULT,
+            admin: ADMIN_DEFAULT,
+            outbox: OUTBOX_DEFAULT,
+            crons: CRONS_DEFAULT,
+        }
+    }
+}
+
+impl PoolSizes {
+    pub(crate) fn connections_required(&self) -> u32 {
+        let pooled = u32::from(self.public.get())
+            + u32::from(self.admin.get())
+            + u32::from(self.outbox.get())
+            + u32::from(self.crons.get());
+        let per_pod = pooled + u32::from(SESSIONS_OUTSIDE_POOLS);
+        per_pod * u32::from(self.pods_max.get()) + u32::from(COMMAND.connections_max().get())
+    }
+
+    fn public_options(&self) -> database_runtime::PoolOptions {
+        database_runtime::PoolOptions::new("public", self.public, PUBLIC.wait_max())
+    }
+
+    fn admin_options(&self) -> database_runtime::PoolOptions {
+        database_runtime::PoolOptions::new("admin", self.admin, ADMIN.wait_max())
+    }
+
+    fn outbox_options(&self) -> database_runtime::PoolOptions {
+        database_runtime::PoolOptions::new("outbox", self.outbox, OUTBOX.wait_max())
+    }
+
+    fn crons_options(&self) -> database_runtime::PoolOptions {
+        database_runtime::PoolOptions::new("crons", self.crons, CRONS.wait_max())
+    }
+}
 
 const CAPACITY_WAIT_MAX: std::time::Duration = PUBLIC.wait_max().get();
 
-pub(crate) async fn check_capacity(sessions: &database_runtime::Sessions) -> Result<(), String> {
+pub(crate) async fn check_capacity(
+    sessions: &database_runtime::Sessions,
+    sizes: &PoolSizes,
+) -> Result<(), String> {
     let usable = tokio::time::timeout(CAPACITY_WAIT_MAX, sessions.usable_connections()).await;
     let Ok(usable) = usable else {
         return Err(format!(
@@ -170,10 +233,13 @@ pub(crate) async fn check_capacity(sessions: &database_runtime::Sessions) -> Res
         ));
     };
     let usable = usable.map_err(|error| format!("the database's connection limit: {error}"))?;
-    if usable < u32::from(CONNECTIONS_REQUIRED) {
+    let required = sizes.connections_required();
+    if usable < required {
+        let pods = sizes.pods_max.get();
+        let noun = if pods == 1 { "pod" } else { "pods" };
         return Err(format!(
-            "the database allows {usable} connections, under the {CONNECTIONS_REQUIRED} that \
-             {PODS_MAX} pods and a command need"
+            "the database allows {usable} connections, under the {required} that \
+             {pods} {noun} and a command need"
         ));
     }
     Ok(())
@@ -189,15 +255,11 @@ pub(crate) struct Databases {
 }
 
 impl Databases {
-    pub(crate) fn build(url: &database_runtime::Url) -> Self {
-        let (public, close_public) =
-            database_runtime::Database::build(url, ServedPool::Public.options());
-        let (admin, close_admin) =
-            database_runtime::Database::build(url, ServedPool::Admin.options());
-        let (outbox, close_outbox) =
-            database_runtime::Database::build(url, ServedPool::Outbox.options());
-        let (crons, close_crons) =
-            database_runtime::Database::build(url, ServedPool::Crons.options());
+    pub(crate) fn build(url: &database_runtime::Url, sizes: &PoolSizes) -> Self {
+        let (public, close_public) = database_runtime::Database::build(url, sizes.public_options());
+        let (admin, close_admin) = database_runtime::Database::build(url, sizes.admin_options());
+        let (outbox, close_outbox) = database_runtime::Database::build(url, sizes.outbox_options());
+        let (crons, close_crons) = database_runtime::Database::build(url, sizes.crons_options());
         let (sessions, close_sessions) = database_runtime::Sessions::new(url);
         Self {
             public,
@@ -241,7 +303,20 @@ mod tests {
         assert_eq!(crate::databases::connections_total(&crate::databases::SERVED), Some(45));
         let overflow = [pool("a", database_runtime::CONNECTIONS_MAX, 1); 65];
         assert_eq!(crate::databases::connections_total(&overflow), None);
-        assert_eq!(crate::databases::CONNECTIONS_REQUIRED, 97);
+        assert_eq!(crate::databases::PoolSizes::default().connections_required(), 49);
+        let two_pods = crate::databases::PoolSizes {
+            pods_max: std::num::NonZeroU16::new(2).unwrap(),
+            ..crate::databases::PoolSizes::default()
+        };
+        assert_eq!(two_pods.connections_required(), 97);
+        let minimal = crate::databases::PoolSizes {
+            pods_max: std::num::NonZeroU16::MIN,
+            public: std::num::NonZeroU16::MIN,
+            admin: std::num::NonZeroU16::MIN,
+            outbox: std::num::NonZeroU16::new(crate::databases::OUTBOX_MIN).unwrap(),
+            crons: std::num::NonZeroU16::new(crate::databases::CRONS_MIN).unwrap(),
+        };
+        assert_eq!(minimal.connections_required(), 39);
     }
 
     #[test]
@@ -281,7 +356,8 @@ mod tests {
     async fn check_capacity_passes_when_the_database_fits_and_refuses_when_it_doesnt() {
         let test_database = database::testing::test_database().await;
         let (sessions, closer) = database_runtime::Sessions::new(test_database.database_url());
-        crate::databases::check_capacity(&sessions).await.unwrap();
+        let default_sizes = crate::databases::PoolSizes::default();
+        crate::databases::check_capacity(&sessions, &default_sizes).await.unwrap();
 
         let (client, connection) =
             tokio_postgres::connect(test_database.url(), tokio_postgres::NoTls).await.unwrap();
@@ -294,20 +370,40 @@ mod tests {
             )
             .await
             .unwrap();
-        let error = crate::databases::check_capacity(&sessions).await.unwrap_err();
+        let error = crate::databases::check_capacity(&sessions, &default_sizes).await.unwrap_err();
         assert!(error.contains("10 connections"), "{error}");
-        assert!(error.contains(&crate::databases::CONNECTIONS_REQUIRED.to_string()), "{error}");
+        assert!(error.contains(&default_sizes.connections_required().to_string()), "{error}");
+        assert!(error.contains("1 pod and a command"), "{error}");
+
+        let minimal = crate::databases::PoolSizes {
+            pods_max: std::num::NonZeroU16::MIN,
+            public: std::num::NonZeroU16::MIN,
+            admin: std::num::NonZeroU16::MIN,
+            outbox: std::num::NonZeroU16::new(crate::databases::OUTBOX_MIN).unwrap(),
+            crons: std::num::NonZeroU16::new(crate::databases::CRONS_MIN).unwrap(),
+        };
+        client
+            .batch_execute(
+                "DO $$ BEGIN
+                   EXECUTE format('ALTER DATABASE %I CONNECTION LIMIT 40', current_database());
+                 END $$",
+            )
+            .await
+            .unwrap();
+        crate::databases::check_capacity(&sessions, &minimal).await.unwrap();
+        let error = crate::databases::check_capacity(&sessions, &default_sizes).await.unwrap_err();
+        assert!(error.contains("40 connections"), "{error}");
 
         client
             .batch_execute(&format!(
                 "DO $$ BEGIN
                    EXECUTE format('ALTER DATABASE %I CONNECTION LIMIT {}', current_database());
                  END $$",
-                crate::databases::CONNECTIONS_REQUIRED,
+                default_sizes.connections_required(),
             ))
             .await
             .unwrap();
-        crate::databases::check_capacity(&sessions).await.unwrap();
+        crate::databases::check_capacity(&sessions, &default_sizes).await.unwrap();
         closer.close();
     }
 
@@ -320,7 +416,10 @@ mod tests {
         let (sessions, closer) = database_runtime::Sessions::new(&url);
         let began = tokio::time::Instant::now();
 
-        let error = crate::databases::check_capacity(&sessions).await.unwrap_err();
+        let error =
+            crate::databases::check_capacity(&sessions, &crate::databases::PoolSizes::default())
+                .await
+                .unwrap_err();
         let took = began.elapsed();
 
         let expected = format!(
@@ -339,7 +438,8 @@ mod tests {
     #[tokio::test]
     async fn a_full_public_pool_leaves_the_admin_the_outbox_and_the_crons_their_own() {
         let test_database = database::testing::test_database().await;
-        let databases = crate::databases::Databases::build(test_database.database_url());
+        let sizes = crate::databases::PoolSizes::default();
+        let databases = crate::databases::Databases::build(test_database.database_url(), &sizes);
         let holders = usize::from(crate::databases::PUBLIC.connections_max().get());
         let held = std::sync::Arc::new(tokio::sync::Barrier::new(holders + 1));
         let gate = std::sync::Arc::new(tokio::sync::RwLock::new(()));

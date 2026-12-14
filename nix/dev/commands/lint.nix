@@ -41,7 +41,10 @@ let
       "md"
       "svg"
     ];
-    names = [ ".gitkeep" ];
+    names = [
+      ".gitkeep"
+      "LICENSE"
+    ];
   };
   patterns =
     types:
