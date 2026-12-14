@@ -475,6 +475,24 @@ enum PreflightOutcome {
     Finished(MeltOutcome),
 }
 
+struct ReservedChangeOutputs {
+    keyset: database::queries::keysets::ActiveKeyset,
+    outputs: crate::swap::SwapBatch<database::queries::melt_quotes::NewChangeOutput>,
+}
+
+struct MeltCommit {
+    quote_unit: database::queries::keysets::MintUnit,
+    quote_amount: u64,
+    quote_fee_reserve: u64,
+    new_pending_proofs: crate::swap::SwapBatch<database::queries::proofs::NewSpentProof>,
+    change_outputs: Option<ReservedChangeOutputs>,
+}
+
+enum VerifyOutcome {
+    Verified(MeltCommit),
+    Refused(MeltOutcome),
+}
+
 enum CommitOutcome {
     Outcome(MeltOutcome),
     InactiveOutputKeyset(database::queries::keysets::KeysetIdV2),
@@ -550,7 +568,12 @@ async fn check_quote_for_melt(
     request_digest: database::queries::RequestDigest,
 ) -> Result<QuoteCheck, database::Error> {
     match quote.state() {
-        database::queries::melt_quotes::MeltQuoteState::Unpaid => {},
+        database::queries::melt_quotes::MeltQuoteState::Unpaid => {
+            assert!(
+                quote.request_digest().is_none(),
+                "SQL enforces melt_quotes_request_digest_pending_or_paid"
+            );
+        },
         database::queries::melt_quotes::MeltQuoteState::Pending { .. } => {
             if quote.request_digest() == Some(request_digest) {
                 return Ok(QuoteCheck::Finished(MeltOutcome::Sent { quote: Box::new(quote) }));
@@ -581,6 +604,8 @@ async fn check_quote_for_melt(
     )
     .await?
     {
+        assert_eq!(active.payment_hash(), quote.payment_hash());
+        assert_ne!(active.id(), quote.id(), "unpaid quote cannot match pending_at IS NOT NULL");
         return Ok(QuoteCheck::Finished(if active.paid_at().is_some() {
             MeltOutcome::AlreadyPaid
         } else {
@@ -593,39 +618,26 @@ async fn check_quote_for_melt(
 async fn resolve_keyset_metadata(
     connection: &mut database::ReadConnection<'_>,
     mint_keys: &crate::keysets::MintKeys,
-    staged: &StagedMelt,
+    distinct_keyset_ids: &KeysetLookupBatch,
 ) -> Result<
     std::collections::HashMap<database::queries::keysets::KeysetIdV2, crate::keysets::CachedKeyset>,
     database::Error,
 > {
-    let mut distinct_keyset_ids = Vec::new();
-    let mut seen_keyset_ids = std::collections::HashSet::new();
-    for input in staged.inputs.iter() {
-        if let Ok(keyset_id) = database::queries::keysets::KeysetIdV2::try_from(input.keyset_id)
-            && seen_keyset_ids.insert(keyset_id)
-        {
-            distinct_keyset_ids.push(keyset_id);
-        }
-    }
-    for output in staged.outputs.iter() {
-        if let Ok(keyset_id) = database::queries::keysets::KeysetIdV2::try_from(output.keyset_id)
-            && seen_keyset_ids.insert(keyset_id)
-        {
-            distinct_keyset_ids.push(keyset_id);
-        }
-    }
-    if distinct_keyset_ids.is_empty() {
-        return Ok(std::collections::HashMap::new());
-    }
-    let (cached, missing) = mint_keys.cached_metadata(&distinct_keyset_ids);
-    if missing.is_empty() {
+    assert!(distinct_keyset_ids.len() <= crate::keysets::ARRAY_LENGTH_MAX_USIZE * 2);
+    let (cached, missing) = mint_keys.cached_metadata(distinct_keyset_ids);
+    let Ok(missing) = KeysetLookupBatch::try_from_vec(missing) else {
+        assert_eq!(cached.len(), distinct_keyset_ids.len());
+        return Ok(cached);
+    };
+    let loaded = database::queries::keysets::find_by_keyset_ids(connection, &missing).await?;
+    assert!(loaded.len() <= missing.len());
+    if loaded.is_empty() {
         return Ok(cached);
     }
-    let missing = KeysetLookupBatch::try_from_vec(missing)
-        .unwrap_or_else(|_| unreachable!("missing is a non-empty subset of distinct_keyset_ids"));
-    let loaded = database::queries::keysets::find_by_keyset_ids(connection, &missing).await?;
     mint_keys.cache_metadata(&loaded);
-    let (refreshed, _) = mint_keys.cached_metadata(&distinct_keyset_ids);
+    let (refreshed, _) = mint_keys.cached_metadata(distinct_keyset_ids);
+    assert!(refreshed.len() >= cached.len());
+    assert!(refreshed.len() <= distinct_keyset_ids.len());
     Ok(refreshed)
 }
 
@@ -639,21 +651,50 @@ async fn melt_preflight(
     else {
         return Ok(PreflightOutcome::Finished(MeltOutcome::NotFound));
     };
+    assert_eq!(quote.quote_digest(), staged.quote_digest);
     let quote = match check_quote_for_melt(connection, quote, staged.request_digest).await? {
         QuoteCheck::Unpaid(quote) => quote,
         QuoteCheck::Finished(outcome) => return Ok(PreflightOutcome::Finished(outcome)),
     };
 
-    let keysets = resolve_keyset_metadata(connection, mint_keys, staged).await?;
-
-    let mut input_fees = Vec::with_capacity(staged.inputs.len());
-    let mut input_keysets: Vec<crate::keysets::CachedKeyset> =
-        Vec::with_capacity(staged.inputs.len());
+    let mut input_keyset_ids = Vec::with_capacity(staged.inputs.len());
+    let mut output_keyset_ids = Vec::with_capacity(staged.outputs.len());
+    let mut distinct_keyset_ids = Vec::new();
+    let mut seen_keyset_ids = std::collections::HashSet::new();
     for input in staged.inputs.iter() {
         let Ok(keyset_id) = database::queries::keysets::KeysetIdV2::try_from(input.keyset_id)
         else {
             return Ok(PreflightOutcome::Finished(MeltOutcome::UnknownKeyset));
         };
+        if seen_keyset_ids.insert(keyset_id) {
+            distinct_keyset_ids.push(keyset_id);
+        }
+        input_keyset_ids.push(keyset_id);
+    }
+    for output in staged.outputs.iter() {
+        let Ok(keyset_id) = database::queries::keysets::KeysetIdV2::try_from(output.keyset_id)
+        else {
+            return Ok(PreflightOutcome::Finished(MeltOutcome::UnknownKeyset));
+        };
+        if seen_keyset_ids.insert(keyset_id) {
+            distinct_keyset_ids.push(keyset_id);
+        }
+        output_keyset_ids.push(keyset_id);
+    }
+    assert_eq!(input_keyset_ids.len(), staged.inputs.len());
+    assert_eq!(output_keyset_ids.len(), staged.outputs.len());
+    assert_eq!(distinct_keyset_ids.len(), seen_keyset_ids.len());
+    let distinct_keyset_ids =
+        KeysetLookupBatch::try_from_vec(distinct_keyset_ids).unwrap_or_else(|_| {
+            unreachable!("distinct_keyset_ids is non-empty and bounded by 2 * ARRAY_LENGTH_MAX")
+        });
+
+    let keysets = resolve_keyset_metadata(connection, mint_keys, &distinct_keyset_ids).await?;
+
+    let mut input_fees = Vec::with_capacity(staged.inputs.len());
+    let mut input_keysets: Vec<crate::keysets::CachedKeyset> =
+        Vec::with_capacity(staged.inputs.len());
+    for keyset_id in input_keyset_ids {
         let Some(&keyset) = keysets.get(&keyset_id) else {
             return Ok(PreflightOutcome::Finished(MeltOutcome::UnknownKeyset));
         };
@@ -668,16 +709,13 @@ async fn melt_preflight(
     let input_keysets = crate::swap::SwapBatch::try_from_vec(input_keysets)
         .unwrap_or_else(|_| unreachable!("input_keysets came from SwapBatch"));
     assert_eq!(input_keysets.len(), staged.inputs.len());
+    assert_eq!(input_fees.len(), staged.inputs.len());
     if input_keysets.first().unit() != quote.unit() {
         return Ok(PreflightOutcome::Finished(MeltOutcome::UnitMismatch));
     }
 
     let mut output_keyset: Option<database::queries::keysets::ActiveKeyset> = None;
-    for output in staged.outputs.iter() {
-        let Ok(keyset_id) = database::queries::keysets::KeysetIdV2::try_from(output.keyset_id)
-        else {
-            return Ok(PreflightOutcome::Finished(MeltOutcome::UnknownKeyset));
-        };
+    for keyset_id in output_keyset_ids {
         let Some(&keyset) = keysets.get(&keyset_id) else {
             return Ok(PreflightOutcome::Finished(MeltOutcome::UnknownKeyset));
         };
@@ -697,6 +735,7 @@ async fn melt_preflight(
             output_keyset = Some(active);
         }
     }
+    assert_eq!(output_keyset.is_some(), !staged.outputs.is_empty());
     if let Some(active) = output_keyset
         && active.unit() != quote.unit()
     {
@@ -722,6 +761,7 @@ async fn melt_preflight(
 }
 
 fn verify_spending_conditions_for_melt(staged: &StagedMelt, now_unix: i64) -> bool {
+    assert_ne!(staged.quote_id_string, "");
     let condition_inputs: Vec<cashu::SpendingConditionProofInput<'_>> = staged
         .inputs
         .iter()
@@ -739,6 +779,8 @@ fn verify_spending_conditions_for_melt(staged: &StagedMelt, now_unix: i64) -> bo
             blinded_message: output.blinded_message,
         })
         .collect();
+    assert_eq!(condition_inputs.len(), staged.inputs.len());
+    assert_eq!(condition_outputs.len(), staged.outputs.len());
     cashu::verify_spending_conditions(
         &condition_inputs,
         cashu::SpendingConditionOperation::Melt {
@@ -755,8 +797,9 @@ fn verify_melt(
     staged: &StagedMelt,
     resolved: &ResolvedMelt,
     now_unix: i64,
-) -> Result<Option<MeltOutcome>, MeltError> {
+) -> Result<VerifyOutcome, MeltError> {
     assert_eq!(resolved.input_keysets.len(), staged.inputs.len());
+    assert_eq!(resolved.output_keyset.is_some(), !staged.outputs.is_empty());
 
     let mut derived_cache: std::collections::HashMap<
         database::queries::keysets::KeysetIdV2,
@@ -770,6 +813,8 @@ fn verify_melt(
             vacant.insert(derived);
         }
     }
+    assert!(!derived_cache.is_empty());
+    assert!(derived_cache.len() <= resolved.input_keysets.len());
 
     for (staged_input, keyset) in staged.inputs.iter().zip(resolved.input_keysets.iter()) {
         let derived = &derived_cache[&keyset.keyset_id()];
@@ -784,19 +829,75 @@ fn verify_melt(
         )
         .is_err()
         {
-            return Ok(Some(MeltOutcome::ProofVerificationFailed));
+            return Ok(VerifyOutcome::Refused(MeltOutcome::ProofVerificationFailed));
         }
     }
 
     if !resolved.balanced {
-        return Ok(Some(MeltOutcome::Unbalanced));
+        return Ok(VerifyOutcome::Refused(MeltOutcome::Unbalanced));
     }
 
     if !verify_spending_conditions_for_melt(staged, now_unix) {
-        return Ok(Some(MeltOutcome::ProofVerificationFailed));
+        return Ok(VerifyOutcome::Refused(MeltOutcome::ProofVerificationFailed));
     }
 
-    Ok(None)
+    let new_pending_proofs: Vec<database::queries::proofs::NewSpentProof> = staged
+        .inputs
+        .iter()
+        .zip(resolved.input_keysets.iter())
+        .map(|(staged_input, keyset)| database::queries::proofs::NewSpentProof {
+            secret: staged_input.secret.clone(),
+            keyset_row_id: keyset.id(),
+            amount: staged_input.amount,
+            signature: staged_input.signature,
+            witness: staged_input.witness.clone(),
+        })
+        .collect();
+    let mut new_pending_proofs = crate::swap::SwapBatch::try_from_vec(new_pending_proofs)
+        .unwrap_or_else(|_| unreachable!("new_pending_proofs came from SwapBatch"));
+    new_pending_proofs
+        .sort_unstable_by_key(|proof| proof.secret.hashed_secret().to_compressed_bytes());
+    assert_eq!(new_pending_proofs.len(), staged.inputs.len());
+    assert!(new_pending_proofs.windows(2).all(|pair| {
+        pair[0].secret.hashed_secret().to_compressed_bytes()
+            < pair[1].secret.hashed_secret().to_compressed_bytes()
+    }));
+    let proofs_sum: u64 = new_pending_proofs
+        .iter()
+        .try_fold(0_u64, |total, proof| total.checked_add(proof.amount.get()))
+        .unwrap_or_else(|| unreachable!("ARRAY_LENGTH_MAX * DENOMINATION_MAX fits in u64"));
+    assert_eq!(proofs_sum, staged.input_sum);
+
+    let change_outputs = resolved.output_keyset.map(|keyset| {
+        let mut outputs = Vec::with_capacity(staged.outputs.len());
+        for (index, output) in staged.outputs.iter().enumerate() {
+            let slot = u16::try_from(index + 1)
+                .unwrap_or_else(|_| unreachable!("outputs length <= 100 fits in u16"));
+            outputs.push(database::queries::melt_quotes::NewChangeOutput {
+                slot,
+                blinded_message: output.blinded_message,
+                keyset_row_id: keyset.id(),
+            });
+        }
+        let mut outputs = crate::swap::SwapBatch::try_from_vec(outputs).unwrap_or_else(|_| {
+            unreachable!("output_keyset is Some iff staged.outputs is non-empty")
+        });
+        outputs.sort_unstable_by_key(|output| output.blinded_message.to_compressed_bytes());
+        assert_eq!(outputs.len(), staged.outputs.len());
+        assert!(outputs.windows(2).all(|pair| {
+            pair[0].blinded_message.to_compressed_bytes()
+                < pair[1].blinded_message.to_compressed_bytes()
+        }));
+        ReservedChangeOutputs { keyset, outputs }
+    });
+
+    Ok(VerifyOutcome::Verified(MeltCommit {
+        quote_unit: resolved.quote_unit,
+        quote_amount: resolved.quote_amount,
+        quote_fee_reserve: resolved.quote_fee_reserve,
+        new_pending_proofs,
+        change_outputs,
+    }))
 }
 
 pub async fn melt(
@@ -834,31 +935,28 @@ pub async fn melt(
         .await
         .map_err(MeltError::Database)?;
     let resolved = match preflight {
-        PreflightOutcome::Ready(resolved) => std::sync::Arc::new(resolved),
+        PreflightOutcome::Ready(resolved) => resolved,
         PreflightOutcome::Finished(outcome) => return Ok(outcome),
     };
 
     let now_unix = database.now().get().unix_timestamp();
     let keys_for_verify = std::sync::Arc::clone(mint_keys);
     let staged_for_verify = std::sync::Arc::clone(&staged);
-    let resolved_for_verify = std::sync::Arc::clone(&resolved);
-    if let Some(refused) = crate::admins::off_the_workers(move || {
-        verify_melt(&keys_for_verify, &staged_for_verify, &resolved_for_verify, now_unix)
+    let verified = crate::admins::off_the_workers(move || {
+        verify_melt(&keys_for_verify, &staged_for_verify, &resolved, now_unix)
     })
     .await
-    .map_err(|cancelled| MeltError::CryptoCancelled(cancelled.0))??
-    {
-        return Ok(refused);
-    }
+    .map_err(|cancelled| MeltError::CryptoCancelled(cancelled.0))??;
+    let commit = match verified {
+        VerifyOutcome::Verified(commit) => commit,
+        VerifyOutcome::Refused(refused) => return Ok(refused),
+    };
 
     let quote_digest = staged.quote_digest;
     let request_digest = staged.request_digest;
     let staged_for_commit = std::sync::Arc::clone(&staged);
-    let resolved_for_commit = std::sync::Arc::clone(&resolved);
     let written = database
-        .write(async move |connection| {
-            melt_commit(connection, &staged_for_commit, &resolved_for_commit).await
-        })
+        .write(async move |connection| melt_commit(connection, &staged_for_commit, &commit).await)
         .await;
 
     let outcome = match written {
@@ -998,27 +1096,28 @@ async fn try_melt_replay(
 async fn melt_commit(
     connection: &mut database::WriteConnection<'_>,
     staged: &StagedMelt,
-    resolved: &ResolvedMelt,
+    commit: &MeltCommit,
 ) -> Result<CommitOutcome, database::Error> {
+    assert_eq!(commit.new_pending_proofs.len(), staged.inputs.len());
     let Some(quote) =
         database::queries::melt_quotes::find_by_digest_for_update(connection, staged.quote_digest)
             .await?
     else {
         return Ok(CommitOutcome::Outcome(MeltOutcome::NotFound));
     };
+    assert_eq!(quote.quote_digest(), staged.quote_digest);
     let quote = match check_quote_for_melt(connection, quote, staged.request_digest).await? {
         QuoteCheck::Unpaid(quote) => quote,
         QuoteCheck::Finished(outcome) => return Ok(CommitOutcome::Outcome(outcome)),
     };
-    assert_eq!(quote.unit(), resolved.quote_unit);
-    assert_eq!(quote.amount(), resolved.quote_amount);
-    assert_eq!(quote.fee_reserve(), resolved.quote_fee_reserve);
-    assert!(resolved.balanced);
+    assert_eq!(quote.unit(), commit.quote_unit);
+    assert_eq!(quote.amount(), commit.quote_amount);
+    assert_eq!(quote.fee_reserve(), commit.quote_fee_reserve);
 
-    if let Some(output_keyset) = resolved.output_keyset
-        && !database::queries::keysets::is_active(connection, output_keyset.id()).await?
+    if let Some(change) = &commit.change_outputs
+        && !database::queries::keysets::is_active(connection, change.keyset.id()).await?
     {
-        return Ok(CommitOutcome::InactiveOutputKeyset(output_keyset.keyset_id()));
+        return Ok(CommitOutcome::InactiveOutputKeyset(change.keyset.keyset_id()));
     }
 
     let existing_proofs =
@@ -1035,50 +1134,28 @@ async fn melt_commit(
         }));
     }
 
-    let existing_signatures = database::queries::blind_signatures::find_by_blinded_messages(
-        connection,
-        &staged.blinded_messages,
-    )
-    .await?;
-    if !existing_signatures.is_empty() {
-        return Ok(CommitOutcome::Outcome(MeltOutcome::OutputsAlreadySigned));
-    }
-    let existing_change = database::queries::melt_quotes::find_change_outputs_by_blinded_messages(
-        connection,
-        &staged.blinded_messages,
-    )
-    .await?;
-    if !existing_change.is_empty() {
-        return Ok(CommitOutcome::Outcome(MeltOutcome::OutputsPending));
-    }
-
-    let mut new_pending_proofs: Vec<database::queries::proofs::NewSpentProof> = staged
-        .inputs
-        .iter()
-        .zip(resolved.input_keysets.iter())
-        .map(|(staged_input, keyset)| database::queries::proofs::NewSpentProof {
-            secret: staged_input.secret.clone(),
-            keyset_row_id: keyset.id(),
-            amount: staged_input.amount,
-            signature: staged_input.signature,
-            witness: staged_input.witness.clone(),
-        })
-        .collect();
-    let mut new_change_outputs = Vec::with_capacity(staged.outputs.len());
-    if let Some(output_keyset) = resolved.output_keyset {
-        for (index, output) in staged.outputs.iter().enumerate() {
-            let slot = u16::try_from(index + 1)
-                .unwrap_or_else(|_| unreachable!("outputs length <= 100 fits in u16"));
-            new_change_outputs.push(database::queries::melt_quotes::NewChangeOutput {
-                slot,
-                blinded_message: output.blinded_message,
-                keyset_row_id: output_keyset.id(),
-            });
+    if let Some(change) = &commit.change_outputs {
+        assert_eq!(change.outputs.len(), staged.blinded_messages.len());
+        let existing_signatures = database::queries::blind_signatures::find_by_blinded_messages(
+            connection,
+            &staged.blinded_messages,
+        )
+        .await?;
+        if !existing_signatures.is_empty() {
+            return Ok(CommitOutcome::Outcome(MeltOutcome::OutputsAlreadySigned));
+        }
+        let existing_change =
+            database::queries::melt_quotes::find_change_outputs_by_blinded_messages(
+                connection,
+                &staged.blinded_messages,
+            )
+            .await?;
+        if !existing_change.is_empty() {
+            return Ok(CommitOutcome::Outcome(MeltOutcome::OutputsPending));
         }
     } else {
-        assert!(staged.outputs.is_empty());
+        assert!(staged.blinded_messages.is_empty());
     }
-    assert_eq!(new_change_outputs.len(), staged.outputs.len());
 
     let next_state_version = quote
         .state_version()
@@ -1099,20 +1176,20 @@ async fn melt_commit(
     .await?
     .unwrap_or_else(|| unreachable!("FOR UPDATE lock holds unpaid quote at state_version"));
     assert_eq!(pending_quote.state_version(), next_state_version);
-    new_pending_proofs
-        .sort_unstable_by_key(|proof| proof.secret.hashed_secret().to_compressed_bytes());
-    database::queries::proofs::insert_pending(connection, pending_quote.id(), &new_pending_proofs)
-        .await?;
+    database::queries::proofs::insert_pending(
+        connection,
+        pending_quote.id(),
+        &commit.new_pending_proofs,
+    )
+    .await?;
     database::queries::proofs::bump_state_versions(connection, &staged.hashed_secrets).await?;
     crate::watch::changed_many::<crate::swap::ProofStateWatch>(connection, &staged.hashed_secrets)
         .await?;
-    if !new_change_outputs.is_empty() {
-        new_change_outputs
-            .sort_unstable_by_key(|output| output.blinded_message.to_compressed_bytes());
+    if let Some(change) = &commit.change_outputs {
         database::queries::melt_quotes::insert_change_outputs(
             connection,
             pending_quote.id(),
-            &new_change_outputs,
+            &change.outputs,
         )
         .await?;
     }
@@ -1585,6 +1662,9 @@ fn melt_request_digest(
     staged_inputs: &[StagedInput],
     outputs: &[BlankOutputInput],
 ) -> database::queries::RequestDigest {
+    assert!(!staged_inputs.is_empty());
+    assert!(staged_inputs.len() <= crate::keysets::ARRAY_LENGTH_MAX_USIZE);
+    assert!(outputs.len() <= crate::keysets::ARRAY_LENGTH_MAX_USIZE);
     let mut hasher = sha2::Sha256::new();
     hasher.update(b"cashu-mint:nut19:melt:v1");
     hasher.update(quote_digest.to_hex().as_bytes());
