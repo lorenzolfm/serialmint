@@ -5,17 +5,17 @@ pub const MESSAGE_BYTES_MAX: std::num::NonZeroUsize = crate::rest::BODY_MAX;
 
 struct Serialmint;
 
-#[tonic::async_trait]
 impl crate::grpc::whole::public::SerialmintService for Serialmint {
     const PING_TRANSACTIONS: database::Budget = database::Budget::of(0);
 
-    async fn ping(
+    fn ping(
         &self,
         _: tonic::Request<crate::grpc::whole::public::PingRequest>,
-    ) -> Result<tonic::Response<crate::proto::PingResponse>, tonic::Status> {
-        Ok(tonic::Response::new(crate::proto::PingResponse {
+    ) -> impl Future<Output = Result<tonic::Response<crate::proto::PingResponse>, tonic::Status>>
+    {
+        std::future::ready(Ok(tonic::Response::new(crate::proto::PingResponse {
             message: features::ping::ping().to_owned(),
-        }))
+        })))
     }
 }
 
