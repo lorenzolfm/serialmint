@@ -10,7 +10,7 @@ pub(crate) fn routes() -> crate::rest::budgeted::BudgetedRouter<crate::state::Ap
             .route("/v1/melt/quote/bolt11/{quote}", axum::routing::get(get_melt_quote)),
     );
     let melt_route = crate::rest::budgeted::BudgetedRouter::new(
-        database::Budget::of(3),
+        database::Budget::of(4),
         axum::Router::new().route("/v1/melt/bolt11", axum::routing::post(post_melt)),
     );
     single_transaction.merge(melt_route)
