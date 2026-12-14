@@ -691,12 +691,14 @@ impl NewActiveKeyset {
         )
     }
 
-    fn assert_matches(self, active: &ActiveKeyset) {
+    fn into_active(self, row: ActiveRow) -> ActiveKeyset {
+        let active = row.into_active();
         assert_eq!(active.core.cashu_id, self.keyset_id);
         assert_eq!(active.core.unit, self.unit);
         assert_eq!(active.core.derivation_index, self.derivation_index);
         assert_eq!(active.core.input_fee_parts_per_thousand, self.input_fee_parts_per_thousand);
         assert_eq!(active.core.created_at, self.created_at.get());
+        active
     }
 }
 
@@ -721,11 +723,7 @@ pub async fn create_initial(
         .returning(ActiveRow::as_select())
         .get_at_most_one(connection)
         .await?;
-    let keyset = row.map(ActiveRow::into_active);
-    if let Some(keyset) = &keyset {
-        new_keyset.assert_matches(keyset);
-    }
-    Ok(keyset)
+    Ok(row.map(|row| new_keyset.into_active(row)))
 }
 
 pub async fn rotate(
@@ -772,7 +770,6 @@ pub async fn rotate(
         .returning(ActiveRow::as_select())
         .get_one(connection)
         .await?;
-    let active = row.into_active();
-    new_keyset.assert_matches(&active);
+    let active = new_keyset.into_active(row);
     Ok(RotatedKeyset { deactivated, active })
 }
