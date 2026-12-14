@@ -192,7 +192,9 @@ pub const CLAIMS_APART_MIN: std::time::Duration = std::time::Duration::from_mill
 
 pub const POLL_EVERY: std::time::Duration = std::time::Duration::from_mins(1);
 
+#[cfg(feature = "testing")]
 pub const POLL_EVERY_MIN: std::time::Duration = std::time::Duration::from_millis(1);
+#[cfg(feature = "testing")]
 pub const POLL_EVERY_MAX: std::time::Duration = std::time::Duration::from_hours(24);
 
 pub const FINISHED_WITHIN: std::time::Duration =
@@ -200,14 +202,17 @@ pub const FINISHED_WITHIN: std::time::Duration =
 
 const RETRY_AFTER: std::time::Duration = std::time::Duration::from_secs(5);
 
-const WAIT_MAX: std::time::Duration = std::time::Duration::from_secs(5);
-
 const _: () = assert!(!CLAIMS_APART_MIN.is_zero());
 const _: () = assert!(CLAIMS_APART_MIN.as_nanos() < RETRY_AFTER.as_nanos());
 const _: () = assert!(CLAIMS_APART_MIN.as_nanos() < POLL_EVERY.as_nanos());
+#[cfg(feature = "testing")]
+const _: () = assert!(POLL_EVERY_MIN.as_nanos() <= POLL_EVERY.as_nanos());
+#[cfg(feature = "testing")]
+const _: () = assert!(POLL_EVERY.as_nanos() <= POLL_EVERY_MAX.as_nanos());
 
 pub struct Outbox {
     handlers: Vec<&'static Handler>,
+    #[cfg(feature = "testing")]
     poll_every: std::time::Duration,
 }
 
@@ -268,14 +273,30 @@ impl Outbox {
         }
         assert!(slots_total <= features::outbox::SLOTS_MAX);
         assert!(handlers.len() <= database::queries::outbox::ADDRESSES_MAX);
-        Ok(Self { handlers: handlers.iter().collect(), poll_every: POLL_EVERY })
+        Ok(Self {
+            handlers: handlers.iter().collect(),
+            #[cfg(feature = "testing")]
+            poll_every: POLL_EVERY,
+        })
     }
 
+    #[cfg(feature = "testing")]
     #[must_use]
     pub fn polling_every(self, every: std::time::Duration) -> Self {
         assert!(every >= POLL_EVERY_MIN, "a poll of 1ms at least: {every:?}");
         assert!(every <= POLL_EVERY_MAX, "a poll of a day at most: {every:?}");
         Self { poll_every: every, ..self }
+    }
+
+    #[cfg(feature = "testing")]
+    const fn poll_every(&self) -> std::time::Duration {
+        self.poll_every
+    }
+
+    #[cfg(not(feature = "testing"))]
+    #[expect(clippy::unused_self, reason = "reads self.poll_every under the testing feature")]
+    const fn poll_every(&self) -> std::time::Duration {
+        POLL_EVERY
     }
 
     #[must_use]
@@ -732,7 +753,7 @@ pub async fn run(
     };
     let mut loads = outbox.loads();
     let mut deliveries = tokio::task::JoinSet::new();
-    let mut session = Session::Paused { until: tokio::time::Instant::now() };
+    let mut session = crate::listen::ListenSession::new(database::listen::Channel::Outbox);
     let mut wanted = true;
     let mut due: Option<tokio::time::Instant> = None;
     let mut claim_after: Option<tokio::time::Instant> = None;
@@ -749,33 +770,8 @@ pub async fn run(
         if stop.is_closed() {
             break 'running;
         }
-        if let Session::Paused { until } = session
-            && pause_ended(until, tokio::time::Instant::now())
-        {
-            let made = tokio::select! {
-                biased;
-                () = stop.closed() => break 'running,
-                made = tokio::time::timeout(
-                    WAIT_MAX,
-                    sessions.listen(database::listen::Channel::Outbox),
-                ) => made,
-            };
-            match made {
-                Ok(Ok(listener)) => {
-                    session = Session::Listening(listener);
-                    wanted = true;
-                },
-                Ok(Err(error)) => {
-                    tracing::warn!(%error, "the outbox's worker isn't listening, and polls");
-                    let until = retry_after(tokio::time::Instant::now());
-                    session = Session::Paused { until };
-                },
-                Err(_elapsed) => {
-                    tracing::warn!("the outbox's worker didn't listen in time, and polls");
-                    let until = retry_after(tokio::time::Instant::now());
-                    session = Session::Paused { until };
-                },
-            }
+        if session.ensure_listening(&sessions, &stop).await {
+            wanted = true;
         }
         if stop.is_closed() {
             break 'running;
@@ -817,7 +813,7 @@ pub async fn run(
                     claimed = claimed.instrument(span.clone()) => claimed,
                 };
                 let answered = tokio::time::Instant::now();
-                poll_at = answered + outbox.poll_every;
+                poll_at = answered + outbox.poll_every();
                 let (claim, began) = match claimed {
                     Ok(claimed) => claimed,
                     Err(error) => {
@@ -921,16 +917,16 @@ pub async fn run(
         };
 
         let mut wake = due.map_or(poll_at, |due| due.min(poll_at));
-        if let Session::Paused { until } = session {
+        if let Some(until) = session.paused_until() {
             wake = wake.min(until);
         }
         if let Some(next_claim) = claim_wait {
             wake = wake.min(next_claim);
         }
         let notified = async {
-            match &mut session {
-                Session::Listening(listener) => listener.notified().await,
-                Session::Paused { .. } => std::future::pending().await,
+            match session.listener_mut() {
+                Some(listener) => listener.notified().await,
+                None => std::future::pending().await,
             }
         };
         tokio::select! {
@@ -944,21 +940,18 @@ pub async fn run(
             notified = notified => {
                 wanted = true;
                 let ended = match notified {
-                    Ok(()) => match &mut session {
-                        Session::Listening(listener) => listener.drain().err(),
-                        Session::Paused { .. } => None,
-                    },
+                    Ok(()) => session.listener_mut().and_then(|listener| listener.drain().err()),
                     Err(ended) => Some(ended),
                 };
                 if let Some(ended) = ended {
-                    listen_again(&mut session, &ended);
+                    session.listen_again(&ended);
                 }
             },
             () = tokio::time::sleep_until(wake) => {
                 let now = tokio::time::Instant::now();
                 if poll_at <= now {
                     wanted = true;
-                    poll_at = now + outbox.poll_every;
+                    poll_at = now + outbox.poll_every();
                 }
                 if due.is_some_and(|due| due <= now) {
                     wanted = true;
@@ -990,24 +983,6 @@ pub async fn run(
     assert!(deliveries.is_empty());
     assert_eq!(loads.in_flight(), 0);
     Ok(())
-}
-
-#[expect(
-    clippy::large_enum_variant,
-    reason = "one for the process, so what a paused one leaves unused is held once, and not boxed"
-)]
-enum Session {
-    Listening(database_runtime::listen::Listener),
-    Paused { until: tokio::time::Instant },
-}
-
-fn listen_again(session: &mut Session, ended: &database_runtime::listen::Ended) {
-    *session = Session::Paused { until: tokio::time::Instant::now() };
-    tracing::warn!(error = %ended, "the outbox's worker listens again");
-}
-
-fn pause_ended(until: tokio::time::Instant, now: tokio::time::Instant) -> bool {
-    until <= now
 }
 
 fn retry_after(answered: tokio::time::Instant) -> tokio::time::Instant {
@@ -1651,15 +1626,15 @@ mod tests {
     #[test]
     fn a_poll_is_of_a_millisecond_to_a_day() {
         let outbox = crate::outbox::Outbox::new(&UNIQUE).unwrap();
-        assert_eq!(outbox.poll_every, std::time::Duration::from_mins(1));
+        assert_eq!(outbox.poll_every(), std::time::Duration::from_mins(1));
         let least = crate::outbox::Outbox::new(&UNIQUE)
             .unwrap()
             .polling_every(std::time::Duration::from_millis(1));
-        assert_eq!(least.poll_every, std::time::Duration::from_millis(1));
+        assert_eq!(least.poll_every(), std::time::Duration::from_millis(1));
         let most = crate::outbox::Outbox::new(&UNIQUE)
             .unwrap()
             .polling_every(std::time::Duration::from_hours(24));
-        assert_eq!(most.poll_every, std::time::Duration::from_hours(24));
+        assert_eq!(most.poll_every(), std::time::Duration::from_hours(24));
     }
 
     #[test]
@@ -1730,15 +1705,6 @@ mod tests {
         let (recorded, logged) = crate::outbox::undecoded("Count", &error);
         assert_eq!(recorded, format!("the payload isn't a Count: {error}"));
         assert_eq!(logged, "the payload isn't a Count");
-    }
-
-    #[test]
-    fn a_pause_ends_at_its_instant() {
-        let now = tokio::time::Instant::now();
-        let later = now + std::time::Duration::from_nanos(1);
-        assert!(crate::outbox::pause_ended(now, now));
-        assert!(crate::outbox::pause_ended(now, later));
-        assert!(!crate::outbox::pause_ended(later, now));
     }
 
     #[test]

@@ -340,7 +340,7 @@ pub async fn paid_quote(database_url: &str, amount_satoshis: u64) -> String {
     let features::mint::QuoteOutcome::Quoted { quote_id, quote } = quoted else {
         panic!("{quoted:?}");
     };
-    let digest = quote.quote_digest().to_hex();
+    let digest = quote.core().quote_digest().to_hex();
     record_invoice(database_url, &digest, 1).await;
     let settled = features::mint::SettledInvoice {
         payment_hash: database::queries::mint_quotes::PaymentHash::new([1; 32]),

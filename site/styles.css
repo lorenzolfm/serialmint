@@ -8,6 +8,7 @@
   --ink-muted: #4b535c;
   --border: #d8d4ca;
   --border-strong: #b8b2a4;
+  --border-control: #7e786c;
   --accent: #0c6b58;
   --accent-hover: #095445;
   --accent-soft: #e3f2ee;
@@ -37,6 +38,7 @@
     --ink-muted: #9aa7ae;
     --border: #263138;
     --border-strong: #394851;
+    --border-control: #687e8c;
     --accent: #4dd4b0;
     --accent-hover: #6de0c1;
     --accent-soft: rgba(77, 212, 176, 0.13);
@@ -59,6 +61,7 @@
   --ink-muted: #9aa7ae;
   --border: #263138;
   --border-strong: #394851;
+  --border-control: #687e8c;
   --accent: #4dd4b0;
   --accent-hover: #6de0c1;
   --accent-soft: rgba(77, 212, 176, 0.13);
@@ -78,6 +81,7 @@
 
 html {
   scroll-behavior: smooth;
+  scroll-padding-top: var(--header-offset);
   -webkit-text-size-adjust: 100%;
 }
 
@@ -108,6 +112,9 @@ a:hover {
 :focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 3px;
+}
+
+:where(:focus-visible) {
   border-radius: 3px;
 }
 
@@ -243,7 +250,7 @@ pre code {
   font-weight: 600;
   color: var(--ink);
   background: var(--surface);
-  border: 1px solid var(--border-strong);
+  border: 1px solid var(--border-control);
   border-radius: var(--radius-sm);
   padding: 0.3rem 0.65rem;
   cursor: pointer;
@@ -337,7 +344,7 @@ pre code {
 .button-secondary {
   background: var(--surface);
   color: var(--ink);
-  border-color: var(--border-strong);
+  border-color: var(--border-control);
 }
 
 .button-secondary:hover {
@@ -447,11 +454,6 @@ pre code {
   margin: 0;
   font-size: 0.88rem;
   color: var(--ink-muted);
-}
-
-main,
-.section {
-  scroll-margin-top: var(--header-offset);
 }
 
 .section {
@@ -702,14 +704,37 @@ main,
 
 .step-head {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 0.75rem;
+  gap: 0.5rem 0.75rem;
 }
 
 .step-head h3 {
   margin: 0;
   font-size: 1rem;
+}
+
+.step-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+  flex-shrink: 0;
+}
+
+.step-badge {
+  display: inline-flex;
+  align-items: center;
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+  font-weight: 700;
+  line-height: 1.2;
+  color: var(--amber);
+  background: var(--amber-soft);
+  border: 1px solid color-mix(in srgb, var(--amber) 28%, transparent);
+  border-radius: 999px;
+  padding: 0.22rem 0.55rem;
+  white-space: nowrap;
 }
 
 .step-note {
@@ -733,7 +758,7 @@ main,
   gap: 0.25rem;
   padding: 1.2rem 1.35rem;
   background: var(--surface);
-  border: 1px solid var(--border);
+  border: 1px solid var(--border-control);
   border-radius: var(--radius);
   text-decoration: none;
   color: var(--ink);

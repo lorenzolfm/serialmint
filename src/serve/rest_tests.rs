@@ -37,6 +37,8 @@ async fn a_path_or_a_method_that_no_route_takes_is_a_refusal() {
         (axum::http::StatusCode::METHOD_NOT_ALLOWED, "the route doesn't take that method");
     let cases = [
         (axum::http::Method::GET, "/nope".to_owned(), no_route, None),
+        (axum::http::Method::GET, "/v1".to_owned(), no_route, None),
+        (axum::http::Method::GET, "/v10".to_owned(), no_route, None),
         (axum::http::Method::GET, "/v1/keysets/".to_owned(), no_route, None),
         (axum::http::Method::POST, "/healthz/".to_owned(), no_route, None),
         (axum::http::Method::POST, "/healthz".to_owned(), no_method, Some(vec!["GET", "HEAD"])),
@@ -73,8 +75,25 @@ async fn a_path_or_a_method_that_no_route_takes_is_a_refusal() {
         assert_eq!(allow, allowed, "{method} {uri}");
         let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
         let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(body, serde_json::json!({ "message": message }), "{method} {uri}");
+        let expected = if uri == "/v1" || uri.starts_with("/v1/") {
+            serde_json::json!({ "detail": message, "code": 0 })
+        } else {
+            serde_json::json!({ "message": message })
+        };
+        assert_eq!(body, expected, "{method} {uri}");
     }
+
+    let plain_ws_request =
+        axum::http::Request::get("/v1/ws").body(axum::body::Body::empty()).unwrap();
+    let plain_ws_response = served.rest(plain_ws_request).await;
+    assert_eq!(plain_ws_response.status(), axum::http::StatusCode::BAD_REQUEST);
+    let plain_ws_bytes =
+        axum::body::to_bytes(plain_ws_response.into_body(), usize::MAX).await.unwrap();
+    let plain_ws_body: serde_json::Value = serde_json::from_slice(&plain_ws_bytes).unwrap();
+    assert_eq!(
+        plain_ws_body,
+        serde_json::json!({ "detail": "invalid websocket upgrade request", "code": 0 })
+    );
 }
 
 #[tokio::test]

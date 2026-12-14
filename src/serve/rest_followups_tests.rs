@@ -778,6 +778,64 @@ async fn nut17_websocket_streams_mint_quote_melt_quote_and_proof_state_updates()
     assert_eq!(unsubscribe_ok["result"]["status"], "OK");
     assert_eq!(unsubscribe_ok["result"]["subId"], "sub-active-1");
     assert_eq!(unsubscribe_ok["id"], "req-unsub-active-1");
+
+    let missing_quote_id = "019e6d5a-2347-7000-8afa-051ae571f334";
+    for (request_id, kind, sub_id, expected_message) in [
+        (6, "bolt11_mint_quote", "sub-missing-mint", "mint quote not found"),
+        (7, "bolt11_melt_quote", "sub-missing-melt", "melt quote not found"),
+    ] {
+        socket
+            .send(tokio_tungstenite::tungstenite::Message::Text(
+                serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "method": "subscribe",
+                    "params": {
+                        "kind": kind,
+                        "subId": sub_id,
+                        "filters": [missing_quote_id],
+                    },
+                    "id": request_id,
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+        let error_reply = next_ws_json(&mut socket).await;
+        assert_eq!(error_reply["id"], request_id);
+        assert_eq!(error_reply["error"]["code"], -32602);
+        assert_eq!(error_reply["error"]["message"], expected_message);
+    }
+
+    for (request_id, kind, sub_id, filter, expected_state) in [
+        (8, "bolt11_mint_quote", "sub-term-mint", mint_quote_id.as_str(), "ISSUED"),
+        (9, "bolt11_melt_quote", "sub-term-melt", melt_quote_id.as_str(), "PAID"),
+        (10, "proof_state", "sub-term-proof", hashed_secret.to_hex().as_str(), "SPENT"),
+    ] {
+        socket
+            .send(tokio_tungstenite::tungstenite::Message::Text(
+                serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "method": "subscribe",
+                    "params": {
+                        "kind": kind,
+                        "subId": sub_id,
+                        "filters": [filter],
+                    },
+                    "id": request_id,
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+        let ok_reply = next_ws_json(&mut socket).await;
+        assert_eq!(ok_reply["id"], request_id);
+        assert_eq!(ok_reply["result"]["status"], "OK");
+        let terminal_notification = next_ws_json(&mut socket).await;
+        assert_eq!(terminal_notification["params"]["subId"], sub_id);
+        assert_eq!(terminal_notification["params"]["payload"]["state"], expected_state);
+    }
 }
 
 #[tokio::test]

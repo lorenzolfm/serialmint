@@ -1,4 +1,9 @@
-{ pkgs, toolchain, ... }:
+{
+  pkgs,
+  toolchain,
+  denyRun,
+  ...
+}:
 {
   name = "deny";
   usage = "[args...]";
@@ -9,6 +14,6 @@
     pkgs.git
   ];
   text = ''
-    cargo deny --locked --workspace check advisories bans sources "$@"
+    cargo deny ${denyRun} "$@"
   '';
 }
