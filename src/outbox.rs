@@ -207,9 +207,14 @@ const WAIT_MAX: std::time::Duration = std::time::Duration::from_secs(5);
 const _: () = assert!(!CLAIMS_APART_MIN.is_zero());
 const _: () = assert!(CLAIMS_APART_MIN.as_nanos() < RETRY_AFTER.as_nanos());
 const _: () = assert!(CLAIMS_APART_MIN.as_nanos() < POLL_EVERY.as_nanos());
+#[cfg(feature = "testing")]
+const _: () = assert!(POLL_EVERY_MIN.as_nanos() <= POLL_EVERY.as_nanos());
+#[cfg(feature = "testing")]
+const _: () = assert!(POLL_EVERY.as_nanos() <= POLL_EVERY_MAX.as_nanos());
 
 pub struct Outbox {
     handlers: Vec<&'static Handler>,
+    #[cfg(feature = "testing")]
     poll_every: std::time::Duration,
 }
 
@@ -270,7 +275,11 @@ impl Outbox {
         }
         assert!(slots_total <= features::outbox::SLOTS_MAX);
         assert!(handlers.len() <= database::queries::outbox::ADDRESSES_MAX);
-        Ok(Self { handlers: handlers.iter().collect(), poll_every: POLL_EVERY })
+        Ok(Self {
+            handlers: handlers.iter().collect(),
+            #[cfg(feature = "testing")]
+            poll_every: POLL_EVERY,
+        })
     }
 
     #[cfg(feature = "testing")]
@@ -279,6 +288,17 @@ impl Outbox {
         assert!(every >= POLL_EVERY_MIN, "a poll of 1ms at least: {every:?}");
         assert!(every <= POLL_EVERY_MAX, "a poll of a day at most: {every:?}");
         Self { poll_every: every, ..self }
+    }
+
+    #[cfg(feature = "testing")]
+    const fn poll_every(&self) -> std::time::Duration {
+        self.poll_every
+    }
+
+    #[cfg(not(feature = "testing"))]
+    #[expect(clippy::unused_self, reason = "reads self.poll_every under the testing feature")]
+    const fn poll_every(&self) -> std::time::Duration {
+        POLL_EVERY
     }
 
     #[must_use]
@@ -820,7 +840,7 @@ pub async fn run(
                     claimed = claimed.instrument(span.clone()) => claimed,
                 };
                 let answered = tokio::time::Instant::now();
-                poll_at = answered + outbox.poll_every;
+                poll_at = answered + outbox.poll_every();
                 let (claim, began) = match claimed {
                     Ok(claimed) => claimed,
                     Err(error) => {
@@ -961,7 +981,7 @@ pub async fn run(
                 let now = tokio::time::Instant::now();
                 if poll_at <= now {
                     wanted = true;
-                    poll_at = now + outbox.poll_every;
+                    poll_at = now + outbox.poll_every();
                 }
                 if due.is_some_and(|due| due <= now) {
                     wanted = true;
@@ -1654,15 +1674,15 @@ mod tests {
     #[test]
     fn a_poll_is_of_a_millisecond_to_a_day() {
         let outbox = crate::outbox::Outbox::new(&UNIQUE).unwrap();
-        assert_eq!(outbox.poll_every, std::time::Duration::from_mins(1));
+        assert_eq!(outbox.poll_every(), std::time::Duration::from_mins(1));
         let least = crate::outbox::Outbox::new(&UNIQUE)
             .unwrap()
             .polling_every(std::time::Duration::from_millis(1));
-        assert_eq!(least.poll_every, std::time::Duration::from_millis(1));
+        assert_eq!(least.poll_every(), std::time::Duration::from_millis(1));
         let most = crate::outbox::Outbox::new(&UNIQUE)
             .unwrap()
             .polling_every(std::time::Duration::from_hours(24));
-        assert_eq!(most.poll_every, std::time::Duration::from_hours(24));
+        assert_eq!(most.poll_every(), std::time::Duration::from_hours(24));
     }
 
     #[test]
