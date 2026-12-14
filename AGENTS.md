@@ -166,6 +166,13 @@ Aggregator job that runs (`always()`, except on draft pull requests) after `chan
 
 ## Site Checks (`.github/workflows/site.yml`)
 
+Pull requests run a `changes` job that inspects `site/` and `.github/workflows/site.yml` to
+decide whether to run `check`. The `site-gate` job is the required status check on every
+non-draft pull request: it requires `check` to succeed when site files changed and to be
+skipped when no site files changed.
+
+### `check` job
+
 - **Verify site container image builds**:
   ```sh
   docker buildx build --platform linux/arm64 -f site/Dockerfile site
