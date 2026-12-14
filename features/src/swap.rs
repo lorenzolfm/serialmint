@@ -1200,7 +1200,7 @@ pub async fn watch_proof_state(
 pub async fn watch_proof_states(
     database: &database::Pool,
     hub: &crate::watch::Hub<ProofStateWatch>,
-    hashed_secrets: Vec<cashu::Point>,
+    hashed_secrets: crate::watch::KeyBatch<cashu::Point>,
 ) -> Result<crate::watch::OpenedMany<ProofStateWatch>, database::Error> {
     hub.open_many(database, hashed_secrets).await
 }

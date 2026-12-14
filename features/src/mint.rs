@@ -157,7 +157,7 @@ pub async fn watch(
 pub async fn watch_many(
     database: &database::Pool,
     hub: &crate::watch::Hub<MintQuoteWatch>,
-    quote_digests: Vec<database::queries::mint_quotes::QuoteDigest>,
+    quote_digests: crate::watch::KeyBatch<database::queries::mint_quotes::QuoteDigest>,
 ) -> Result<crate::watch::OpenedMany<MintQuoteWatch>, database::Error> {
     hub.open_many(database, quote_digests).await
 }
