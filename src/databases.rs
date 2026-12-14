@@ -86,28 +86,40 @@ const LEADER_LOCK_SESSIONS: u16 = 1;
 
 const SESSIONS_OUTSIDE_POOLS: u16 = database::listen::Channel::COUNT + LEADER_LOCK_SESSIONS;
 
-pub(crate) const DEFAULT_PODS_MAX: std::num::NonZeroU16 = std::num::NonZeroU16::MIN;
+pub(crate) const PODS_MAX_DEFAULT: std::num::NonZeroU16 = std::num::NonZeroU16::MIN;
 
-pub(crate) const PUBLIC_DEFAULT: std::num::NonZeroU16 = PUBLIC.connections_max();
+pub(crate) const PUBLIC_MIN: u16 = 1;
 
-pub(crate) const ADMIN_DEFAULT: std::num::NonZeroU16 = ADMIN.connections_max();
-
-pub(crate) const OUTBOX_DEFAULT: std::num::NonZeroU16 = OUTBOX.connections_max();
-
-pub(crate) const CRONS_DEFAULT: std::num::NonZeroU16 = CRONS.connections_max();
+pub(crate) const ADMIN_MIN: u16 = 1;
 
 pub(crate) const OUTBOX_MIN: u16 = serialmint::outbox::SLOTS_MAX * 2;
 
 const SETTLEMENT_SUBSCRIBER_CONNECTIONS: usize = 1;
 
+const CRONS_MIN_USIZE: usize = serialmint::crons::CRONS.len()
+    + serialmint::cron::CONNECTIONS_EXTRA
+    + SETTLEMENT_SUBSCRIBER_CONNECTIONS;
+
+#[expect(clippy::as_conversions, reason = "u16 widens to usize, and `From` isn't const")]
+const _: () = {
+    assert!(CRONS_MIN_USIZE >= 1);
+    assert!(CRONS_MIN_USIZE <= database_runtime::CONNECTIONS_MAX as usize);
+};
+
 #[expect(
     clippy::as_conversions,
     clippy::cast_possible_truncation,
-    reason = "cron count fits in u16, and `TryFrom` isn't const"
+    reason = "CRONS_MIN_USIZE is asserted <= CONNECTIONS_MAX above, and `TryFrom` isn't const"
 )]
-pub(crate) const CRONS_MIN: u16 = (serialmint::crons::CRONS.len()
-    + serialmint::cron::CONNECTIONS_EXTRA
-    + SETTLEMENT_SUBSCRIBER_CONNECTIONS) as u16;
+pub(crate) const CRONS_MIN: u16 = CRONS_MIN_USIZE as u16;
+
+pub(crate) const PUBLIC_DEFAULT: PoolSize<PUBLIC_MIN> = PoolSize::new(PUBLIC.connections_max());
+
+pub(crate) const ADMIN_DEFAULT: PoolSize<ADMIN_MIN> = PoolSize::new(ADMIN.connections_max());
+
+pub(crate) const OUTBOX_DEFAULT: PoolSize<OUTBOX_MIN> = PoolSize::new(OUTBOX.connections_max());
+
+pub(crate) const CRONS_DEFAULT: PoolSize<CRONS_MIN> = PoolSize::new(CRONS.connections_max());
 
 const SERVER_CONNECTIONS_MAX: u16 = 97;
 
@@ -173,19 +185,92 @@ const _: () = assert!(OUTBOX_MIN <= OUTBOX.connections_max().get());
 
 const _: () = assert!(CRONS_MIN <= CRONS.connections_max().get());
 
+#[expect(clippy::as_conversions, reason = "u16 widens to u32, and `From` isn't const")]
+const _: () = {
+    assert!(ServedPool::COUNT == 4);
+    let max_pool = database_runtime::CONNECTIONS_MAX as u32;
+    let Some(pooled) = max_pool.checked_mul(4) else {
+        unreachable!();
+    };
+    let Some(per_pod) = pooled.checked_add(SESSIONS_OUTSIDE_POOLS as u32) else {
+        unreachable!();
+    };
+    let Some(all_pods) = per_pod.checked_mul(u16::MAX as u32) else {
+        unreachable!();
+    };
+    assert!(all_pods.checked_add(COMMAND.connections_max().get() as u32).is_some());
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PoolSizeError {
+    BelowMin { min: u16 },
+    AboveMax,
+}
+
+impl std::fmt::Display for PoolSizeError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::BelowMin { min } => write!(formatter, "at least {min}"),
+            Self::AboveMax => write!(formatter, "at most {}", database_runtime::CONNECTIONS_MAX),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PoolSize<const MIN: u16>(std::num::NonZeroU16);
+
+impl<const MIN: u16> PoolSize<MIN> {
+    pub(crate) const fn new(value: std::num::NonZeroU16) -> Self {
+        const {
+            assert!(MIN >= 1, "a pool needs at least one connection");
+            assert!(
+                MIN <= database_runtime::CONNECTIONS_MAX,
+                "a pool's minimum exceeds CONNECTIONS_MAX",
+            );
+        }
+        assert!(value.get() >= MIN, "pool size below minimum");
+        assert!(
+            value.get() <= database_runtime::CONNECTIONS_MAX,
+            "pool size exceeds CONNECTIONS_MAX",
+        );
+        Self(value)
+    }
+
+    pub(crate) const fn try_new(value: std::num::NonZeroU16) -> Result<Self, PoolSizeError> {
+        const {
+            assert!(MIN >= 1, "a pool needs at least one connection");
+            assert!(
+                MIN <= database_runtime::CONNECTIONS_MAX,
+                "a pool's minimum exceeds CONNECTIONS_MAX",
+            );
+        }
+        if value.get() < MIN {
+            return Err(PoolSizeError::BelowMin { min: MIN });
+        }
+        if value.get() > database_runtime::CONNECTIONS_MAX {
+            return Err(PoolSizeError::AboveMax);
+        }
+        Ok(Self(value))
+    }
+
+    pub(crate) const fn get(self) -> std::num::NonZeroU16 {
+        self.0
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct PoolSizes {
     pub(crate) pods_max: std::num::NonZeroU16,
-    pub(crate) public: std::num::NonZeroU16,
-    pub(crate) admin: std::num::NonZeroU16,
-    pub(crate) outbox: std::num::NonZeroU16,
-    pub(crate) crons: std::num::NonZeroU16,
+    pub(crate) public: PoolSize<PUBLIC_MIN>,
+    pub(crate) admin: PoolSize<ADMIN_MIN>,
+    pub(crate) outbox: PoolSize<OUTBOX_MIN>,
+    pub(crate) crons: PoolSize<CRONS_MIN>,
 }
 
 impl Default for PoolSizes {
     fn default() -> Self {
         Self {
-            pods_max: DEFAULT_PODS_MAX,
+            pods_max: PODS_MAX_DEFAULT,
             public: PUBLIC_DEFAULT,
             admin: ADMIN_DEFAULT,
             outbox: OUTBOX_DEFAULT,
@@ -196,28 +281,36 @@ impl Default for PoolSizes {
 
 impl PoolSizes {
     pub(crate) fn connections_required(&self) -> u32 {
-        let pooled = u32::from(self.public.get())
-            + u32::from(self.admin.get())
-            + u32::from(self.outbox.get())
-            + u32::from(self.crons.get());
+        let pooled = u32::from(self.public.get().get())
+            + u32::from(self.admin.get().get())
+            + u32::from(self.outbox.get().get())
+            + u32::from(self.crons.get().get());
         let per_pod = pooled + u32::from(SESSIONS_OUTSIDE_POOLS);
         per_pod * u32::from(self.pods_max.get()) + u32::from(COMMAND.connections_max().get())
     }
 
     fn public_options(&self) -> database_runtime::PoolOptions {
-        database_runtime::PoolOptions::new("public", self.public, PUBLIC.wait_max())
+        database_runtime::PoolOptions::new(
+            PUBLIC.name().get(),
+            self.public.get(),
+            PUBLIC.wait_max(),
+        )
     }
 
     fn admin_options(&self) -> database_runtime::PoolOptions {
-        database_runtime::PoolOptions::new("admin", self.admin, ADMIN.wait_max())
+        database_runtime::PoolOptions::new(ADMIN.name().get(), self.admin.get(), ADMIN.wait_max())
     }
 
     fn outbox_options(&self) -> database_runtime::PoolOptions {
-        database_runtime::PoolOptions::new("outbox", self.outbox, OUTBOX.wait_max())
+        database_runtime::PoolOptions::new(
+            OUTBOX.name().get(),
+            self.outbox.get(),
+            OUTBOX.wait_max(),
+        )
     }
 
     fn crons_options(&self) -> database_runtime::PoolOptions {
-        database_runtime::PoolOptions::new("crons", self.crons, CRONS.wait_max())
+        database_runtime::PoolOptions::new(CRONS.name().get(), self.crons.get(), CRONS.wait_max())
     }
 }
 
@@ -313,12 +406,46 @@ mod tests {
         assert_eq!(two_pods.connections_required(), 97);
         let minimal = crate::databases::PoolSizes {
             pods_max: std::num::NonZeroU16::MIN,
-            public: std::num::NonZeroU16::MIN,
-            admin: std::num::NonZeroU16::MIN,
-            outbox: std::num::NonZeroU16::new(crate::databases::OUTBOX_MIN).unwrap(),
-            crons: std::num::NonZeroU16::new(crate::databases::CRONS_MIN).unwrap(),
+            public: crate::databases::PoolSize::new(std::num::NonZeroU16::MIN),
+            admin: crate::databases::PoolSize::new(std::num::NonZeroU16::MIN),
+            outbox: crate::databases::PoolSize::new(
+                std::num::NonZeroU16::new(crate::databases::OUTBOX_MIN).unwrap(),
+            ),
+            crons: crate::databases::PoolSize::new(
+                std::num::NonZeroU16::new(crate::databases::CRONS_MIN).unwrap(),
+            ),
         };
         assert_eq!(minimal.connections_required(), 39);
+        assert_eq!(
+            crate::databases::PoolSize::<{ crate::databases::OUTBOX_MIN }>::try_new(
+                std::num::NonZeroU16::new(crate::databases::OUTBOX_MIN - 1).unwrap(),
+            ),
+            Err(crate::databases::PoolSizeError::BelowMin { min: crate::databases::OUTBOX_MIN })
+        );
+        assert_eq!(
+            crate::databases::PoolSize::<{ crate::databases::OUTBOX_MIN }>::try_new(
+                std::num::NonZeroU16::new(crate::databases::OUTBOX_MIN).unwrap(),
+            )
+            .unwrap()
+            .get()
+            .get(),
+            crate::databases::OUTBOX_MIN
+        );
+        assert_eq!(
+            crate::databases::PoolSize::<{ crate::databases::PUBLIC_MIN }>::try_new(
+                std::num::NonZeroU16::new(database_runtime::CONNECTIONS_MAX).unwrap(),
+            )
+            .unwrap()
+            .get()
+            .get(),
+            database_runtime::CONNECTIONS_MAX
+        );
+        assert_eq!(
+            crate::databases::PoolSize::<{ crate::databases::PUBLIC_MIN }>::try_new(
+                std::num::NonZeroU16::new(database_runtime::CONNECTIONS_MAX + 1).unwrap(),
+            ),
+            Err(crate::databases::PoolSizeError::AboveMax)
+        );
     }
 
     #[test]
@@ -379,10 +506,14 @@ mod tests {
 
         let minimal = crate::databases::PoolSizes {
             pods_max: std::num::NonZeroU16::MIN,
-            public: std::num::NonZeroU16::MIN,
-            admin: std::num::NonZeroU16::MIN,
-            outbox: std::num::NonZeroU16::new(crate::databases::OUTBOX_MIN).unwrap(),
-            crons: std::num::NonZeroU16::new(crate::databases::CRONS_MIN).unwrap(),
+            public: crate::databases::PoolSize::new(std::num::NonZeroU16::MIN),
+            admin: crate::databases::PoolSize::new(std::num::NonZeroU16::MIN),
+            outbox: crate::databases::PoolSize::new(
+                std::num::NonZeroU16::new(crate::databases::OUTBOX_MIN).unwrap(),
+            ),
+            crons: crate::databases::PoolSize::new(
+                std::num::NonZeroU16::new(crate::databases::CRONS_MIN).unwrap(),
+            ),
         };
         client
             .batch_execute(

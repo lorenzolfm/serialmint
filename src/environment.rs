@@ -578,24 +578,15 @@ impl<P: Process> Sources<P> {
     fn database_pools(&mut self, errors: &mut Errors) -> Option<crate::databases::PoolSizes> {
         let pods_max = errors
             .collect(self.parse_if_set::<std::num::NonZeroU16>("PODS_MAX"))
-            .map(|value| value.unwrap_or(crate::databases::DEFAULT_PODS_MAX));
-        let public = errors.collect(self.pool_size(
-            "DB_POOL_PUBLIC_MAX",
-            crate::databases::PUBLIC_DEFAULT,
-            1,
-        ));
+            .map(|value| value.unwrap_or(crate::databases::PODS_MAX_DEFAULT));
+        let public =
+            errors.collect(self.pool_size("DB_POOL_PUBLIC_MAX", crate::databases::PUBLIC_DEFAULT));
         let admin =
-            errors.collect(self.pool_size("DB_POOL_ADMIN_MAX", crate::databases::ADMIN_DEFAULT, 1));
-        let outbox = errors.collect(self.pool_size(
-            "DB_POOL_OUTBOX_MAX",
-            crate::databases::OUTBOX_DEFAULT,
-            crate::databases::OUTBOX_MIN,
-        ));
-        let crons = errors.collect(self.pool_size(
-            "DB_POOL_CRONS_MAX",
-            crate::databases::CRONS_DEFAULT,
-            crate::databases::CRONS_MIN,
-        ));
+            errors.collect(self.pool_size("DB_POOL_ADMIN_MAX", crate::databases::ADMIN_DEFAULT));
+        let outbox =
+            errors.collect(self.pool_size("DB_POOL_OUTBOX_MAX", crate::databases::OUTBOX_DEFAULT));
+        let crons =
+            errors.collect(self.pool_size("DB_POOL_CRONS_MAX", crate::databases::CRONS_DEFAULT));
         Some(crate::databases::PoolSizes {
             pods_max: pods_max?,
             public: public?,
@@ -605,22 +596,16 @@ impl<P: Process> Sources<P> {
         })
     }
 
-    fn pool_size(
+    fn pool_size<const MIN: u16>(
         &mut self,
         key: &str,
-        default: std::num::NonZeroU16,
-        min: u16,
-    ) -> Result<std::num::NonZeroU16, String> {
+        default: crate::databases::PoolSize<MIN>,
+    ) -> Result<crate::databases::PoolSize<MIN>, String> {
         let Some(value) = self.parse_if_set::<std::num::NonZeroU16>(key)? else {
             return Ok(default);
         };
-        if value.get() < min {
-            return Err(format!("{key}={value}: at least {min}"));
-        }
-        if value.get() > database_runtime::CONNECTIONS_MAX {
-            return Err(format!("{key}={value}: at most {}", database_runtime::CONNECTIONS_MAX));
-        }
-        Ok(value)
+        crate::databases::PoolSize::try_new(value)
+            .map_err(|error| format!("{key}={value}: {error}"))
     }
 
     fn take(&mut self, key: &str) -> Result<zeroize::Zeroizing<String>, String> {
@@ -644,6 +629,7 @@ impl<P: Process> Sources<P> {
         &mut self,
         key: &str,
     ) -> Result<Option<(zeroize::Zeroizing<String>, Source)>, String> {
+        let file = self.files.remove(key);
         let process = match (self.process)(key) {
             Ok(value) => Some(zeroize::Zeroizing::new(value)),
             Err(std::env::VarError::NotPresent) => None,
@@ -652,7 +638,7 @@ impl<P: Process> Sources<P> {
                 return Err(format!("{key}: not UTF-8"));
             },
         };
-        match (self.files.remove(key), process) {
+        match (file, process) {
             (_, Some(value)) => Ok(Some((value, Source::Process))),
             (Some(Entry { value, file }), None) => Ok(Some((value, Source::File(file)))),
             (None, None) => Ok(None),
@@ -749,6 +735,8 @@ fn layer(
     base: std::collections::BTreeMap<String, zeroize::Zeroizing<String>>,
     over: std::collections::BTreeMap<String, zeroize::Zeroizing<String>>,
 ) -> std::collections::BTreeMap<String, Entry> {
+    let base_count = base.len();
+    let over_count = over.len();
     let mut layered: std::collections::BTreeMap<_, _> = base
         .into_iter()
         .map(|(key, value)| (key, Entry { value, file: SettingsFile::Base }))
@@ -756,6 +744,8 @@ fn layer(
     for (key, value) in over {
         layered.insert(key, Entry { value, file: SettingsFile::Override });
     }
+    assert!(layered.len() >= base_count);
+    assert!(layered.len() <= base_count + over_count);
     layered
 }
 
@@ -1202,6 +1192,9 @@ D=postgres://host/db?options=-c%20x=y
         let mut sources =
             crate::environment::Sources { files: files("IN_FILE=1"), process: not_unicode };
         assert_eq!(secret(&mut sources, "IN_FILE").unwrap_err(), "IN_FILE: not UTF-8");
+        let mut errors = crate::environment::Errors::default();
+        sources.finish(&mut errors);
+        errors.finish().unwrap();
     }
 
     #[test]
@@ -1421,10 +1414,10 @@ D=postgres://host/db?options=-c%20x=y
         })
         .unwrap();
         assert_eq!(custom.database_pools.pods_max.get(), 2);
-        assert_eq!(custom.database_pools.public.get(), 1);
-        assert_eq!(custom.database_pools.admin.get(), 1);
-        assert_eq!(custom.database_pools.outbox.get(), 24);
-        assert_eq!(custom.database_pools.crons.get(), 9);
+        assert_eq!(custom.database_pools.public.get().get(), 1);
+        assert_eq!(custom.database_pools.admin.get().get(), 1);
+        assert_eq!(custom.database_pools.outbox.get().get(), 24);
+        assert_eq!(custom.database_pools.crons.get().get(), 9);
 
         let max = database_runtime::CONNECTIONS_MAX.to_string();
         let at_max = crate::environment::Settings::from_sources(crate::environment::Sources {
@@ -1435,7 +1428,7 @@ D=postgres://host/db?options=-c%20x=y
             ]),
         })
         .unwrap();
-        assert_eq!(at_max.database_pools.public.get(), database_runtime::CONNECTIONS_MAX);
+        assert_eq!(at_max.database_pools.public.get().get(), database_runtime::CONNECTIONS_MAX);
 
         let over = (database_runtime::CONNECTIONS_MAX + 1).to_string();
         let error = crate::environment::Settings::from_sources(crate::environment::Sources {

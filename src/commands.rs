@@ -154,8 +154,8 @@ pub(crate) fn help_text(topic: HelpTopic) -> &'static str {
     }
 }
 
-pub(crate) fn version_text() -> String {
-    format!("{} {}\n", env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"))
+pub(crate) const fn version_text() -> &'static str {
+    concat!(env!("CARGO_PKG_NAME"), " ", env!("CARGO_PKG_VERSION"), "\n")
 }
 
 pub(crate) fn print_help(topic: HelpTopic) -> Result<(), String> {

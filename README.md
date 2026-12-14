@@ -31,7 +31,9 @@ process environment  >  .env.override  >  .env
 
 ### Generate Secrets and Boot
 
-Create a `.env.override` file (or export the variables in the process environment):
+Create a `.env.override` file next to the tracked `.env` (when running without `.env`, such as the
+OCI image or a standalone binary, also set any required network, WebAuthn, and lifecycle variables
+not already provided by the image):
 
 ```sh
 cat > .env.override <<EOF
@@ -175,7 +177,7 @@ All keys are standard padded base64 (except `LND_MACAROON`, which is hex). All f
 | Variable | Required | Default (`.env`) | Description |
 | --- | --- | --- | --- |
 | `DRAIN_SECONDS` | Yes | `0` | Graceful shutdown drain window in seconds (`0..=4`). |
-| `MIGRATE_WAIT_SECONDS` | Yes | `60` | Max seconds to wait for migrations lock (`>= 1`). |
+| `MIGRATE_WAIT_SECONDS` | Yes | `60` | Max seconds to wait for migrations lock (`1..=600`). |
 
 ### Mint Operator Info (Cashu NUT-06 `/v1/info`)
 
@@ -188,9 +190,9 @@ All operator info variables are optional. When set, they must be non-empty.
 | `MINT_DESCRIPTION_LONG` | No | Extended mint description. |
 | `MINT_CONTACT` | No | Comma-separated `method:info` entries (e.g., `email:a@b`). |
 | `MINT_MOTD` | No | Message of the day displayed to wallets. |
-| `MINT_ICON_URL` | No | HTTPS URL to mint icon image. |
+| `MINT_ICON_URL` | No | HTTP/HTTPS URL to mint icon image. |
 | `MINT_URLS` | No | Comma-separated list of public mint URLs. |
-| `MINT_TOS_URL` | No | HTTPS URL to terms of service. |
+| `MINT_TOS_URL` | No | HTTP/HTTPS URL to terms of service. |
 
 ### Logging & OpenTelemetry
 
