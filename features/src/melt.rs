@@ -30,6 +30,20 @@ const _: () = assert!(
         && database::queries::proofs::BATCH_MAX.get() == 100
         && database::queries::melt_quotes::CHANGE_OUTPUTS_MAX == 100
 );
+const _: () = assert!(
+    crate::keysets::ARRAY_LENGTH_MAX_USIZE * 2
+        <= database::queries::keysets::KEYSET_COUNT_MAX_USIZE
+);
+
+type KeysetLookupBatch = database::queries::NonEmptyBatch<
+    database::queries::keysets::KeysetIdV2,
+    { database::queries::keysets::KEYSET_COUNT_MAX_USIZE },
+>;
+
+type KeysetRowLookupBatch = database::queries::NonEmptyBatch<
+    database::types::KeysetRowId,
+    { database::queries::keysets::KEYSET_COUNT_MAX_USIZE },
+>;
 
 #[must_use]
 pub fn fee_reserve(amount: u64) -> u64 {
@@ -448,12 +462,20 @@ pub async fn melt(
     let mut prepared_inputs = Vec::with_capacity(inputs.len());
     let mut hashed_secrets = Vec::with_capacity(inputs.len());
     let mut seen_inputs = std::collections::HashSet::with_capacity(inputs.len());
+    let mut seen_keyset_ids =
+        std::collections::HashSet::with_capacity(inputs.len() + outputs.len());
+    let mut distinct_keyset_ids = Vec::with_capacity(inputs.len() + outputs.len());
     let mut input_sum: u64 = 0;
     for input in inputs {
         let Some(next_sum) = input_sum.checked_add(input.amount.get()) else {
             return Ok(MeltOutcome::Unbalanced);
         };
         input_sum = next_sum;
+        if let Ok(keyset_id) = database::queries::keysets::KeysetIdV2::try_from(input.keyset_id)
+            && seen_keyset_ids.insert(keyset_id)
+        {
+            distinct_keyset_ids.push(keyset_id);
+        }
         let hashed = database::queries::proofs::HashedProofSecret::new(input.secret)
             .map_err(MeltError::HashToCurve)?;
         let hashed_secret = hashed.hashed_secret();
@@ -494,6 +516,11 @@ pub async fn melt(
     for output in &outputs {
         if !seen_outputs.insert(output.blinded_message.to_compressed_bytes()) {
             return Ok(MeltOutcome::DuplicateOutputs);
+        }
+        if let Ok(keyset_id) = database::queries::keysets::KeysetIdV2::try_from(output.keyset_id)
+            && seen_keyset_ids.insert(keyset_id)
+        {
+            distinct_keyset_ids.push(keyset_id);
         }
         blinded_messages.push(output.blinded_message);
     }
@@ -545,21 +572,43 @@ pub async fn melt(
         return Ok(MeltOutcome::ProofVerificationFailed);
     }
 
+    let resolved_keysets = if distinct_keyset_ids.is_empty() {
+        std::collections::HashMap::new()
+    } else {
+        let (cached, missing) = mint_keys.cached_metadata(&distinct_keyset_ids);
+        if missing.is_empty() {
+            cached
+        } else {
+            let missing = KeysetLookupBatch::try_from_vec(missing).unwrap_or_else(|_| {
+                unreachable!("missing is a non-empty subset of distinct_keyset_ids")
+            });
+            let loaded = database
+                .read(async move |connection| {
+                    database::queries::keysets::find_by_keyset_ids(connection, &missing).await
+                })
+                .await
+                .map_err(MeltError::Database)?;
+            mint_keys.cache_metadata(&loaded);
+            let (refreshed, _) = mint_keys.cached_metadata(&distinct_keyset_ids);
+            refreshed
+        }
+    };
+
     let request_digest = melt_request_digest(quote_digest, &prepared_inputs, &outputs);
     let keys = std::sync::Arc::clone(mint_keys);
     let hashed_secrets_for_conflict = hashed_secrets.clone();
-    let blinded_messages_for_conflict = blinded_messages.clone();
+    let blinded_messages_for_conflict = blinded_messages;
     let written = database
         .write(async move |connection| {
             melt_in_transaction(
                 connection,
                 &keys,
+                &resolved_keysets,
                 quote_digest,
                 request_digest,
                 &prepared_inputs,
                 &hashed_secrets,
                 &outputs,
-                &blinded_messages,
                 input_sum,
             )
             .await
@@ -698,12 +747,15 @@ async fn try_melt_replay(
 async fn melt_in_transaction(
     connection: &mut database::WriteConnection<'_>,
     mint_keys: &crate::keysets::MintKeys,
+    resolved_keysets: &std::collections::HashMap<
+        database::queries::keysets::KeysetIdV2,
+        crate::keysets::CachedKeyset,
+    >,
     quote_digest: database::queries::mint_quotes::QuoteDigest,
     request_digest: database::queries::RequestDigest,
     prepared_inputs: &[PreparedInput],
     hashed_secrets: &crate::swap::QueryBatch<cashu::Point>,
     outputs: &[BlankOutputInput],
-    blinded_messages: &crate::swap::QueryBatch<cashu::Point>,
     input_sum: u64,
 ) -> Result<
     std::ops::ControlFlow<crate::keysets::KeysetDerivationError, MeltOutcome>,
@@ -742,22 +794,6 @@ async fn melt_in_transaction(
     if quote.expires_at() <= connection.now().get() {
         return Ok(std::ops::ControlFlow::Continue(MeltOutcome::Expired));
     }
-    if let Some(active) = database::queries::melt_quotes::find_active_by_payment_hash(
-        connection,
-        quote.payment_hash(),
-    )
-    .await?
-    {
-        return Ok(std::ops::ControlFlow::Continue(if active.paid_at().is_some() {
-            MeltOutcome::AlreadyPaid
-        } else {
-            MeltOutcome::QuotePending
-        }));
-    }
-
-    let keyset_rows = database::queries::keysets::list(connection).await?;
-    let by_keyset_id: std::collections::HashMap<_, _> =
-        keyset_rows.iter().map(|row| (row.keyset_id(), row)).collect();
 
     let mut input_fees = Vec::with_capacity(prepared_inputs.len());
     let mut input_unit: Option<database::queries::keysets::MintUnit> = None;
@@ -767,18 +803,18 @@ async fn melt_in_transaction(
         else {
             return Ok(std::ops::ControlFlow::Continue(MeltOutcome::UnknownKeyset));
         };
-        let Some(&keyset_row) = by_keyset_id.get(&keyset_id) else {
+        let Some(keyset) = resolved_keysets.get(&keyset_id) else {
             return Ok(std::ops::ControlFlow::Continue(MeltOutcome::UnknownKeyset));
         };
         if let Some(first_unit) = input_unit {
-            if keyset_row.unit() != first_unit {
+            if keyset.unit() != first_unit {
                 return Ok(std::ops::ControlFlow::Continue(MeltOutcome::MultipleUnits));
             }
         } else {
-            input_unit = Some(keyset_row.unit());
+            input_unit = Some(keyset.unit());
         }
         if !prepared.verified_before_transaction {
-            let derived = match mint_keys.keyset_for(keyset_row) {
+            let derived = match mint_keys.cached_keyset_for(keyset) {
                 Ok(derived) => derived,
                 Err(error) => return Ok(std::ops::ControlFlow::Break(error)),
             };
@@ -796,10 +832,10 @@ async fn melt_in_transaction(
                 return Ok(std::ops::ControlFlow::Continue(MeltOutcome::ProofVerificationFailed));
             }
         }
-        input_fees.push(keyset_row.input_fee_parts_per_thousand().get());
+        input_fees.push(keyset.input_fee_parts_per_thousand().get());
         new_pending_proofs.push(database::queries::proofs::NewSpentProof {
             secret: prepared.secret.clone(),
-            keyset_row_id: keyset_row.id(),
+            keyset_row_id: keyset.id(),
             amount: prepared.amount,
             signature: prepared.signature,
             witness: prepared.witness.clone(),
@@ -810,37 +846,52 @@ async fn melt_in_transaction(
     }
 
     let mut output_unit: Option<database::queries::keysets::MintUnit> = None;
+    let mut active_output_keyset: Option<(
+        database::types::KeysetRowId,
+        database::queries::keysets::KeysetIdV2,
+    )> = None;
     let mut new_change_outputs = Vec::with_capacity(outputs.len());
     for (index, output) in outputs.iter().enumerate() {
         let Ok(keyset_id) = database::queries::keysets::KeysetIdV2::try_from(output.keyset_id)
         else {
             return Ok(std::ops::ControlFlow::Continue(MeltOutcome::UnknownKeyset));
         };
-        let Some(&keyset_row) = by_keyset_id.get(&keyset_id) else {
+        let Some(keyset) = resolved_keysets.get(&keyset_id) else {
             return Ok(std::ops::ControlFlow::Continue(MeltOutcome::UnknownKeyset));
         };
-        if !keyset_row.is_active() {
+        let crate::keysets::CachedKeyset::Active(active) = *keyset else {
             return Ok(std::ops::ControlFlow::Continue(MeltOutcome::InactiveKeyset));
-        }
+        };
         if let Some(first_unit) = output_unit {
-            if keyset_row.unit() != first_unit {
+            if active.unit() != first_unit {
                 return Ok(std::ops::ControlFlow::Continue(MeltOutcome::MultipleUnits));
             }
         } else {
-            output_unit = Some(keyset_row.unit());
+            output_unit = Some(active.unit());
+        }
+        if let Some((first_row_id, _)) = active_output_keyset {
+            assert_eq!(first_row_id, active.id(), "at most one active keyset per unit");
+        } else {
+            active_output_keyset = Some((active.id(), active.keyset_id()));
         }
         let slot = u16::try_from(index + 1)
             .unwrap_or_else(|_| unreachable!("outputs length <= 100 fits in u16"));
         new_change_outputs.push(database::queries::melt_quotes::NewChangeOutput {
             slot,
             blinded_message: output.blinded_message,
-            keyset_row_id: keyset_row.id(),
+            keyset_row_id: active.id(),
         });
     }
     if let Some(unit) = output_unit
         && unit != quote.unit()
     {
         return Ok(std::ops::ControlFlow::Continue(MeltOutcome::UnitMismatch));
+    }
+    if let Some((output_row_id, output_keyset_id)) = active_output_keyset
+        && !database::queries::keysets::is_active(connection, output_row_id).await?
+    {
+        mint_keys.mark_inactive_metadata(output_keyset_id);
+        return Ok(std::ops::ControlFlow::Continue(MeltOutcome::InactiveKeyset));
     }
 
     let Ok(input_fee) = cashu::input_fee(&input_fees) else {
@@ -855,34 +906,6 @@ async fn melt_in_transaction(
     };
     if input_sum < required {
         return Ok(std::ops::ControlFlow::Continue(MeltOutcome::Unbalanced));
-    }
-
-    let existing_proofs =
-        database::queries::proofs::find_by_hashed_secrets(connection, hashed_secrets).await?;
-    if !existing_proofs.is_empty() {
-        let any_spent = existing_proofs.iter().any(|proof| {
-            matches!(proof.state(), database::queries::proofs::ProofState::Spent { .. })
-        });
-        return Ok(std::ops::ControlFlow::Continue(if any_spent {
-            MeltOutcome::AlreadySpent
-        } else {
-            MeltOutcome::ProofsPending
-        }));
-    }
-
-    let existing_signatures =
-        database::queries::blind_signatures::find_by_blinded_messages(connection, blinded_messages)
-            .await?;
-    if !existing_signatures.is_empty() {
-        return Ok(std::ops::ControlFlow::Continue(MeltOutcome::OutputsAlreadySigned));
-    }
-    let existing_change = database::queries::melt_quotes::find_change_outputs_by_blinded_messages(
-        connection,
-        blinded_messages,
-    )
-    .await?;
-    if !existing_change.is_empty() {
-        return Ok(std::ops::ControlFlow::Continue(MeltOutcome::OutputsPending));
     }
 
     let next_state_version = quote
@@ -1098,9 +1121,38 @@ async fn settle_in_transaction(
     let pending_proofs =
         database::queries::proofs::find_by_melt_quote(connection, quote.id()).await?;
     assert!(!pending_proofs.is_empty(), "a pending melt quote always holds its pending proofs");
-    let keyset_rows = database::queries::keysets::list(connection).await?;
-    let by_row_id: std::collections::HashMap<i32, _> =
-        keyset_rows.iter().map(|row| (*row.id(), row)).collect();
+    let blank_outputs =
+        database::queries::melt_quotes::find_change_outputs_by_melt_quote(connection, quote.id())
+            .await?;
+
+    let mut seen_row_ids =
+        std::collections::HashSet::with_capacity(pending_proofs.len() + blank_outputs.len());
+    let mut needed_row_ids = Vec::with_capacity(pending_proofs.len() + blank_outputs.len());
+    for proof in &pending_proofs {
+        let row_id = proof.keyset_row_id();
+        if seen_row_ids.insert(row_id) {
+            needed_row_ids.push(row_id);
+        }
+    }
+    for output in &blank_outputs {
+        let row_id = output.keyset_row_id();
+        if seen_row_ids.insert(row_id) {
+            needed_row_ids.push(row_id);
+        }
+    }
+    let (cached_by_row_id, missing_row_ids) = mint_keys.cached_metadata_by_row_ids(&needed_row_ids);
+    let by_row_id = if missing_row_ids.is_empty() {
+        cached_by_row_id
+    } else {
+        let missing = KeysetRowLookupBatch::try_from_vec(missing_row_ids).unwrap_or_else(|_| {
+            unreachable!("missing_row_ids is a non-empty subset of needed_row_ids")
+        });
+        let loaded = database::queries::keysets::find_by_ids(connection, &missing).await?;
+        mint_keys.cache_metadata(&loaded);
+        let (refreshed, remaining) = mint_keys.cached_metadata_by_row_ids(&needed_row_ids);
+        assert!(remaining.is_empty(), "FK enforces every proof and blank output keyset exists");
+        refreshed
+    };
 
     let mut input_total: u64 = 0;
     let mut input_fees = Vec::with_capacity(pending_proofs.len());
@@ -1110,7 +1162,7 @@ async fn settle_in_transaction(
             .checked_add(proof.amount().get())
             .unwrap_or_else(|| unreachable!("stored pending proof sum fits in u64"));
         let keyset = by_row_id
-            .get(&*proof.keyset_row_id())
+            .get(&proof.keyset_row_id())
             .unwrap_or_else(|| unreachable!("FK enforces proof keyset exists"));
         input_fees.push(keyset.input_fee_parts_per_thousand().get());
         latest_seen_at = latest_seen_at.max(proof.seen_at());
@@ -1122,18 +1174,15 @@ async fn settle_in_transaction(
         .saturating_sub(input_fee)
         .saturating_sub(quote.amount())
         .saturating_sub(fee_paid_satoshis);
-    let blank_outputs =
-        database::queries::melt_quotes::find_change_outputs_by_melt_quote(connection, quote.id())
-            .await?;
 
     let mut change_signatures = Vec::new();
     let parts = decompose_change(change_satoshis);
     let skip = parts.len().saturating_sub(blank_outputs.len());
     for (output, amount) in blank_outputs.iter().zip(parts.into_iter().skip(skip)) {
-        let keyset_row = by_row_id
-            .get(&*output.keyset_row_id())
+        let keyset = by_row_id
+            .get(&output.keyset_row_id())
             .unwrap_or_else(|| unreachable!("FK enforces blank output keyset exists"));
-        let derived = match mint_keys.keyset_for(keyset_row) {
+        let derived = match mint_keys.cached_keyset_for(keyset) {
             Ok(derived) => derived,
             Err(error) => {
                 return Ok(std::ops::ControlFlow::Break(SettleInternalError::Derivation(error)));
@@ -1151,7 +1200,7 @@ async fn settle_in_transaction(
         };
         change_signatures.push(
             database::queries::blind_signatures::NewBlindSignature::for_melt_change(
-                keyset_row,
+                keyset.id(),
                 blinded_message,
                 denomination,
                 signed,
@@ -2780,5 +2829,593 @@ mod tests {
         .unwrap();
         assert_eq!(stale.len(), 1);
         assert_eq!(stale[0].request.amountless_amount_milli_satoshis(), Some(expected_250k));
+    }
+
+    async fn measure_statements<T, Fut>(
+        test_database: &database::testing::TestDatabase,
+        run: impl FnOnce(database::Pool) -> Fut,
+    ) -> (T, u64)
+    where
+        Fut: std::future::Future<Output = T>,
+    {
+        let exporter = opentelemetry_sdk::metrics::InMemoryMetricExporter::default();
+        let reader = opentelemetry_sdk::metrics::PeriodicReader::builder(exporter.clone()).build();
+        let meters =
+            opentelemetry_sdk::metrics::SdkMeterProvider::builder().with_reader(reader).build();
+        opentelemetry::global::set_meter_provider(meters.clone());
+
+        let wait = database::WaitTimeout::new(WAIT_MAX).unwrap();
+        let measure_pool = database::testing::pool(
+            test_database.url(),
+            std::num::NonZeroU16::new(2).unwrap(),
+            wait,
+        )
+        .unwrap();
+        let value = run(measure_pool).await;
+
+        meters.force_flush().unwrap();
+        let finished = exporter.get_finished_metrics().unwrap();
+        let last = finished.last().expect("measure_pool must emit metrics");
+        let operations: u64 = last
+            .scope_metrics()
+            .flat_map(opentelemetry_sdk::metrics::data::ScopeMetrics::metrics)
+            .filter(|metric| metric.name() == "db.client.operation.duration")
+            .flat_map(|metric| {
+                let opentelemetry_sdk::metrics::data::AggregatedMetrics::F64(
+                    opentelemetry_sdk::metrics::data::MetricData::Histogram(histogram),
+                ) = metric.data()
+                else {
+                    panic!("db.client.operation.duration is an f64 histogram");
+                };
+                histogram
+                    .data_points()
+                    .map(opentelemetry_sdk::metrics::data::HistogramDataPoint::count)
+                    .collect::<Vec<_>>()
+            })
+            .sum();
+        meters.shutdown().unwrap();
+        (value, operations)
+    }
+
+    #[tokio::test]
+    async fn warm_and_cold_melt_and_settle_statement_counts_and_cache_behavior() {
+        let (test_database, pool, mint_keys, keyset) = setup(2).await;
+        let future_seconds: u64 = 2_000_000_000;
+
+        let preimage_with_change = database::queries::melt_quotes::PaymentPreimage::new([0x91; 32]);
+        let invoice_with_change =
+            signed_invoice(Some(8_000), preimage_with_change, future_seconds, 3600);
+        let crate::melt::QuoteOutcome::Quoted { quote_id: quote_with_change, .. } =
+            crate::melt::quote(
+                &pool,
+                database::queries::keysets::MintUnit::Sat,
+                invoice_with_change,
+                None,
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("expected Quoted");
+        };
+        let proof_with_change = make_proof(&mint_keys, &keyset, 16, "count-with-change");
+        let (blank_with_change, _, _) =
+            make_blank_output(keyset.keyset_id().get(), "count-blank-with-change");
+
+        let (sent_with_change, melt_with_change_statements) =
+            measure_statements(&test_database, |measure_pool| {
+                let keys = std::sync::Arc::clone(&mint_keys);
+                async move {
+                    database::within(
+                        database::Budget::of(1),
+                        crate::melt::melt(
+                            &measure_pool,
+                            &keys,
+                            quote_with_change,
+                            vec![proof_with_change],
+                            vec![blank_with_change],
+                        ),
+                    )
+                    .await
+                    .unwrap()
+                }
+            })
+            .await;
+        assert!(matches!(sent_with_change, crate::melt::MeltOutcome::Sent { .. }));
+        assert_eq!(melt_with_change_statements, 11);
+
+        let (warm_settled, warm_settle_statements) =
+            measure_statements(&test_database, |measure_pool| {
+                let keys = std::sync::Arc::clone(&mint_keys);
+                async move {
+                    database::within(
+                        database::Budget::of(1),
+                        crate::melt::settled(
+                            &measure_pool,
+                            &keys,
+                            quote_with_change.digest(),
+                            preimage_with_change,
+                            2,
+                        ),
+                    )
+                    .await
+                    .unwrap()
+                }
+            })
+            .await;
+        assert!(matches!(
+            warm_settled,
+            crate::melt::SettleOutcome::Settled { change_count: 1, .. }
+        ));
+
+        let preimage_no_change = database::queries::melt_quotes::PaymentPreimage::new([0x92; 32]);
+        let invoice_no_change =
+            signed_invoice(Some(8_000), preimage_no_change, future_seconds, 3600);
+        let crate::melt::QuoteOutcome::Quoted { quote_id: quote_no_change, .. } =
+            crate::melt::quote(
+                &pool,
+                database::queries::keysets::MintUnit::Sat,
+                invoice_no_change,
+                None,
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("expected Quoted");
+        };
+        let proof_no_change = make_proof(&mint_keys, &keyset, 16, "count-no-change");
+
+        let (sent_no_change, melt_no_change_statements) =
+            measure_statements(&test_database, |measure_pool| {
+                let keys = std::sync::Arc::clone(&mint_keys);
+                async move {
+                    database::within(
+                        database::Budget::of(1),
+                        crate::melt::melt(
+                            &measure_pool,
+                            &keys,
+                            quote_no_change,
+                            vec![proof_no_change],
+                            Vec::new(),
+                        ),
+                    )
+                    .await
+                    .unwrap()
+                }
+            })
+            .await;
+        assert!(matches!(sent_no_change, crate::melt::MeltOutcome::Sent { .. }));
+        assert_eq!(melt_no_change_statements, 8);
+
+        let preimage_cold = database::queries::melt_quotes::PaymentPreimage::new([0x93; 32]);
+        let invoice_cold = signed_invoice(Some(8_000), preimage_cold, future_seconds, 3600);
+        let crate::melt::QuoteOutcome::Quoted { quote_id: quote_cold, .. } = crate::melt::quote(
+            &pool,
+            database::queries::keysets::MintUnit::Sat,
+            invoice_cold,
+            None,
+        )
+        .await
+        .unwrap() else {
+            panic!("expected Quoted");
+        };
+        let proof_cold = make_proof(&mint_keys, &keyset, 16, "count-cold");
+        let (blank_cold, _, _) = make_blank_output(keyset.keyset_id().get(), "count-blank-cold");
+
+        let cold_melt_keys =
+            std::sync::Arc::new(crate::keysets::MintKeys::new(cashu::testing::seed()).unwrap());
+        let (sent_cold, cold_melt_statements) =
+            measure_statements(&test_database, |measure_pool| {
+                let keys = std::sync::Arc::clone(&cold_melt_keys);
+                async move {
+                    database::within(
+                        database::Budget::of(2),
+                        crate::melt::melt(
+                            &measure_pool,
+                            &keys,
+                            quote_cold,
+                            vec![proof_cold],
+                            vec![blank_cold],
+                        ),
+                    )
+                    .await
+                    .unwrap()
+                }
+            })
+            .await;
+        assert!(matches!(sent_cold, crate::melt::MeltOutcome::Sent { .. }));
+        assert_eq!(cold_melt_statements, 12);
+        let (cached_after_melt, missing_after_melt) =
+            cold_melt_keys.cached_metadata(&[keyset.keyset_id()]);
+        assert_eq!(missing_after_melt, Vec::new());
+        assert_eq!(
+            cached_after_melt.get(&keyset.keyset_id()),
+            Some(&crate::keysets::CachedKeyset::Active(keyset))
+        );
+
+        let cold_settle_keys =
+            std::sync::Arc::new(crate::keysets::MintKeys::new(cashu::testing::seed()).unwrap());
+        let (cold_settled, cold_settle_statements) =
+            measure_statements(&test_database, |measure_pool| {
+                let keys = std::sync::Arc::clone(&cold_settle_keys);
+                async move {
+                    database::within(
+                        database::Budget::of(1),
+                        crate::melt::settled(
+                            &measure_pool,
+                            &keys,
+                            quote_cold.digest(),
+                            preimage_cold,
+                            2,
+                        ),
+                    )
+                    .await
+                    .unwrap()
+                }
+            })
+            .await;
+        assert!(matches!(
+            cold_settled,
+            crate::melt::SettleOutcome::Settled { change_count: 1, .. }
+        ));
+        assert_eq!(cold_settle_statements, warm_settle_statements + 1);
+        let (cached_after_settle, missing_after_settle) =
+            cold_settle_keys.cached_metadata_by_row_ids(&[keyset.id()]);
+        assert_eq!(missing_after_settle, Vec::new());
+        assert_eq!(
+            cached_after_settle.get(&keyset.id()),
+            Some(&crate::keysets::CachedKeyset::Active(keyset))
+        );
+    }
+
+    #[tokio::test]
+    async fn melt_nut19_replay_succeeds_after_rotation_and_stale_cache_rejects_inactive_output() {
+        let admin_setup = crate::admin_sessions::tests::setup().await;
+        let mint_keys =
+            std::sync::Arc::new(crate::keysets::MintKeys::new(cashu::testing::seed()).unwrap());
+        let crate::keysets::BootOutcome::CreatedInitial(initial) =
+            crate::keysets::boot(&admin_setup.database, &mint_keys).await.unwrap()
+        else {
+            panic!("expected CreatedInitial");
+        };
+
+        let stale_keys =
+            std::sync::Arc::new(crate::keysets::MintKeys::new(cashu::testing::seed()).unwrap());
+        stale_keys.cache_metadata(&[database::queries::keysets::Keyset::Active(initial)]);
+
+        let future_seconds: u64 = 2_000_000_000;
+        let preimage = database::queries::melt_quotes::PaymentPreimage::new([0x94; 32]);
+        let invoice = signed_invoice(Some(8_000), preimage, future_seconds, 3600);
+        let crate::melt::QuoteOutcome::Quoted { quote_id, .. } = crate::melt::quote(
+            &admin_setup.database,
+            database::queries::keysets::MintUnit::Sat,
+            invoice,
+            None,
+        )
+        .await
+        .unwrap() else {
+            panic!("expected Quoted");
+        };
+
+        let proof_paid = make_proof(&mint_keys, &initial, 16, "rotate-replay-paid");
+        let (blank_paid, _, _) =
+            make_blank_output(initial.keyset_id().get(), "rotate-replay-blank");
+
+        let sent = crate::melt::melt(
+            &admin_setup.database,
+            &mint_keys,
+            quote_id,
+            vec![proof_paid.clone()],
+            vec![blank_paid],
+        )
+        .await
+        .unwrap();
+        assert!(matches!(sent, crate::melt::MeltOutcome::Sent { .. }));
+
+        let settled =
+            crate::melt::settled(&admin_setup.database, &mint_keys, quote_id.digest(), preimage, 2)
+                .await
+                .unwrap();
+        assert!(matches!(settled, crate::melt::SettleOutcome::Settled { change_count: 1, .. }));
+
+        let first_admin = crate::admin_permissions::tests::first(&admin_setup).await;
+        let operator =
+            crate::admin_permissions::tests::other(&admin_setup, "melt-rot@example.com").await;
+        let (cipher, indexes) = (seal::testing::cipher(), blind_index::testing::indexes());
+        let relying_party = crate::admin_step_up::tests::relying_party();
+        let step_up_keys = crate::admin_step_up::Keys {
+            hasher: &admin_setup.hasher,
+            cipher: &cipher,
+            indexes: &indexes,
+            relying_party: &relying_party,
+        };
+        let password_proof = |plain: &str| {
+            crate::admin_step_up::Proof::Password(crate::admin_step_up::Credentials {
+                password: password::Password::try_from(plain.to_owned()).unwrap(),
+                offered: crate::admin_totp::Offered::Nothing,
+                client_address: crate::admin_sessions::tests::client_address(),
+            })
+        };
+        assert_eq!(
+            crate::admin_permissions::grant(
+                &admin_setup.database,
+                &step_up_keys,
+                &first_admin.token,
+                password_proof(crate::admin_sessions::tests::NEW),
+                crate::admin_permissions::Grant {
+                    admin: operator.public_id,
+                    permission: crate::admin_permissions::Permission::ROTATE_KEYSET,
+                    expiry: database::queries::admin_user_permissions::Expiry::Never,
+                },
+            )
+            .await
+            .unwrap(),
+            crate::admin_permissions::GrantOutcome::Granted
+        );
+        let crate::keysets::RotateOutcome::Rotated(second) = crate::keysets::rotate(
+            &admin_setup.database,
+            &step_up_keys,
+            &mint_keys,
+            &operator.token,
+            password_proof(crate::admin_sessions::tests::NEW),
+            crate::keysets::Rotate {
+                unit: database::queries::keysets::MintUnit::Sat,
+                input_fee_parts_per_thousand:
+                    database::queries::keysets::InputFeePartsPerThousand::ZERO,
+                expected_active_keyset_id: initial.keyset_id(),
+            },
+        )
+        .await
+        .unwrap() else {
+            panic!("expected Rotated");
+        };
+
+        let replayed_warm = crate::melt::melt(
+            &admin_setup.database,
+            &mint_keys,
+            quote_id,
+            vec![proof_paid.clone()],
+            vec![blank_paid],
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            replayed_warm,
+            crate::melt::MeltOutcome::Replayed { ref change, .. } if change.len() == 1
+        ));
+
+        let cold_keys =
+            std::sync::Arc::new(crate::keysets::MintKeys::new(cashu::testing::seed()).unwrap());
+        let replayed_cold = crate::melt::melt(
+            &admin_setup.database,
+            &cold_keys,
+            quote_id,
+            vec![proof_paid],
+            vec![blank_paid],
+        )
+        .await
+        .unwrap();
+        assert_eq!(replayed_cold, replayed_warm);
+
+        let preimage_fresh = database::queries::melt_quotes::PaymentPreimage::new([0x95; 32]);
+        let invoice_fresh = signed_invoice(Some(8_000), preimage_fresh, future_seconds, 3600);
+        let crate::melt::QuoteOutcome::Quoted { quote_id: fresh_quote, .. } = crate::melt::quote(
+            &admin_setup.database,
+            database::queries::keysets::MintUnit::Sat,
+            invoice_fresh,
+            None,
+        )
+        .await
+        .unwrap() else {
+            panic!("expected Quoted");
+        };
+        let proof_from_initial = make_proof(&mint_keys, &initial, 16, "rotate-fresh-input");
+        let (inactive_blank, _, _) =
+            make_blank_output(initial.keyset_id().get(), "rotate-inactive-blank");
+        let (active_blank, _, _) =
+            make_blank_output(second.keyset_id().get(), "rotate-active-blank");
+
+        let refused_warm = crate::melt::melt(
+            &admin_setup.database,
+            &mint_keys,
+            fresh_quote,
+            vec![proof_from_initial.clone()],
+            vec![inactive_blank],
+        )
+        .await
+        .unwrap();
+        assert_eq!(refused_warm, crate::melt::MeltOutcome::InactiveKeyset);
+
+        let refused_stale = crate::melt::melt(
+            &admin_setup.database,
+            &stale_keys,
+            fresh_quote,
+            vec![proof_from_initial.clone()],
+            vec![inactive_blank],
+        )
+        .await
+        .unwrap();
+        assert_eq!(refused_stale, crate::melt::MeltOutcome::InactiveKeyset);
+        let (stale_after, _) = stale_keys.cached_metadata(&[initial.keyset_id()]);
+        assert!(matches!(
+            stale_after.get(&initial.keyset_id()),
+            Some(crate::keysets::CachedKeyset::Inactive(_))
+        ));
+
+        let sent_rotated = crate::melt::melt(
+            &admin_setup.database,
+            &mint_keys,
+            fresh_quote,
+            vec![proof_from_initial],
+            vec![active_blank],
+        )
+        .await
+        .unwrap();
+        assert!(matches!(sent_rotated, crate::melt::MeltOutcome::Sent { .. }));
+    }
+
+    #[tokio::test]
+    async fn melt_committed_conflicts_classify_quote_proofs_and_outputs() {
+        let (_test_database, pool, mint_keys, keyset) = setup(4).await;
+        let future_seconds: u64 = 2_000_000_000;
+
+        let hash_preimage = database::queries::melt_quotes::PaymentPreimage::new([0x96; 32]);
+        let shared_invoice = signed_invoice(Some(8_000), hash_preimage, future_seconds, 3600);
+        let crate::melt::QuoteOutcome::Quoted { quote_id: quote_a, .. } = crate::melt::quote(
+            &pool,
+            database::queries::keysets::MintUnit::Sat,
+            shared_invoice.clone(),
+            None,
+        )
+        .await
+        .unwrap() else {
+            panic!("expected quote A");
+        };
+        let crate::melt::QuoteOutcome::Quoted { quote_id: quote_b, .. } = crate::melt::quote(
+            &pool,
+            database::queries::keysets::MintUnit::Sat,
+            shared_invoice,
+            None,
+        )
+        .await
+        .unwrap() else {
+            panic!("expected quote B");
+        };
+
+        let proof_a = make_proof(&mint_keys, &keyset, 16, "conflict-hash-a");
+        let proof_b = make_proof(&mint_keys, &keyset, 16, "conflict-hash-b");
+        assert!(matches!(
+            crate::melt::melt(&pool, &mint_keys, quote_a, vec![proof_a], Vec::new()).await.unwrap(),
+            crate::melt::MeltOutcome::Sent { .. }
+        ));
+        assert_eq!(
+            crate::melt::melt(&pool, &mint_keys, quote_b, vec![proof_b.clone()], Vec::new())
+                .await
+                .unwrap(),
+            crate::melt::MeltOutcome::QuotePending
+        );
+        assert!(matches!(
+            crate::melt::settled(&pool, &mint_keys, quote_a.digest(), hash_preimage, 0)
+                .await
+                .unwrap(),
+            crate::melt::SettleOutcome::Settled { .. }
+        ));
+        assert_eq!(
+            crate::melt::melt(&pool, &mint_keys, quote_b, vec![proof_b], Vec::new()).await.unwrap(),
+            crate::melt::MeltOutcome::AlreadyPaid
+        );
+
+        let proof_preimage_c = database::queries::melt_quotes::PaymentPreimage::new([0x97; 32]);
+        let proof_preimage_d = database::queries::melt_quotes::PaymentPreimage::new([0x98; 32]);
+        let crate::melt::QuoteOutcome::Quoted { quote_id: quote_c, .. } = crate::melt::quote(
+            &pool,
+            database::queries::keysets::MintUnit::Sat,
+            signed_invoice(Some(8_000), proof_preimage_c, future_seconds, 3600),
+            None,
+        )
+        .await
+        .unwrap() else {
+            panic!("expected quote C");
+        };
+        let crate::melt::QuoteOutcome::Quoted { quote_id: quote_d, .. } = crate::melt::quote(
+            &pool,
+            database::queries::keysets::MintUnit::Sat,
+            signed_invoice(Some(8_000), proof_preimage_d, future_seconds, 3600),
+            None,
+        )
+        .await
+        .unwrap() else {
+            panic!("expected quote D");
+        };
+        let shared_proof = make_proof(&mint_keys, &keyset, 16, "conflict-proof-shared");
+        assert!(matches!(
+            crate::melt::melt(&pool, &mint_keys, quote_c, vec![shared_proof.clone()], Vec::new())
+                .await
+                .unwrap(),
+            crate::melt::MeltOutcome::Sent { .. }
+        ));
+        assert_eq!(
+            crate::melt::melt(&pool, &mint_keys, quote_d, vec![shared_proof.clone()], Vec::new())
+                .await
+                .unwrap(),
+            crate::melt::MeltOutcome::ProofsPending
+        );
+        assert!(matches!(
+            crate::melt::settled(&pool, &mint_keys, quote_c.digest(), proof_preimage_c, 0)
+                .await
+                .unwrap(),
+            crate::melt::SettleOutcome::Settled { .. }
+        ));
+        assert_eq!(
+            crate::melt::melt(&pool, &mint_keys, quote_d, vec![shared_proof], Vec::new())
+                .await
+                .unwrap(),
+            crate::melt::MeltOutcome::AlreadySpent
+        );
+
+        let out_preimage_e = database::queries::melt_quotes::PaymentPreimage::new([0x99; 32]);
+        let out_preimage_f = database::queries::melt_quotes::PaymentPreimage::new([0x9a; 32]);
+        let crate::melt::QuoteOutcome::Quoted { quote_id: quote_e, .. } = crate::melt::quote(
+            &pool,
+            database::queries::keysets::MintUnit::Sat,
+            signed_invoice(Some(8_000), out_preimage_e, future_seconds, 3600),
+            None,
+        )
+        .await
+        .unwrap() else {
+            panic!("expected quote E");
+        };
+        let crate::melt::QuoteOutcome::Quoted { quote_id: quote_f, .. } = crate::melt::quote(
+            &pool,
+            database::queries::keysets::MintUnit::Sat,
+            signed_invoice(Some(8_000), out_preimage_f, future_seconds, 3600),
+            None,
+        )
+        .await
+        .unwrap() else {
+            panic!("expected quote F");
+        };
+        let proof_e = make_proof(&mint_keys, &keyset, 16, "conflict-out-e");
+        let proof_f = make_proof(&mint_keys, &keyset, 16, "conflict-out-f");
+        let (shared_blank, _, _) =
+            make_blank_output(keyset.keyset_id().get(), "conflict-out-shared");
+        assert!(matches!(
+            crate::melt::melt(&pool, &mint_keys, quote_e, vec![proof_e], vec![shared_blank])
+                .await
+                .unwrap(),
+            crate::melt::MeltOutcome::Sent { .. }
+        ));
+        assert_eq!(
+            crate::melt::melt(
+                &pool,
+                &mint_keys,
+                quote_f,
+                vec![proof_f.clone()],
+                vec![shared_blank],
+            )
+            .await
+            .unwrap(),
+            crate::melt::MeltOutcome::OutputsPending
+        );
+        assert!(matches!(
+            crate::melt::settled(&pool, &mint_keys, quote_e.digest(), out_preimage_e, 2)
+                .await
+                .unwrap(),
+            crate::melt::SettleOutcome::Settled { change_count: 1, .. }
+        ));
+        assert_eq!(
+            crate::melt::melt(&pool, &mint_keys, quote_f, vec![proof_f], vec![shared_blank])
+                .await
+                .unwrap(),
+            crate::melt::MeltOutcome::OutputsAlreadySigned
+        );
+        let crate::melt::FindQuoteOutcome::Found(quote_f_snapshot) =
+            crate::melt::find_quote(&pool, quote_f).await.unwrap()
+        else {
+            panic!("expected quote F");
+        };
+        assert_eq!(
+            quote_f_snapshot.quote.state(),
+            database::queries::melt_quotes::MeltQuoteState::Unpaid
+        );
     }
 }
