@@ -472,7 +472,15 @@ impl EchoGuard {
 impl Drop for EchoGuard {
     fn drop(&mut self) {
         if self.active {
-            let _restored = std::process::Command::new("stty").arg("echo").status();
+            match std::process::Command::new("stty").arg("echo").status() {
+                Ok(status) if status.success() => {},
+                Ok(status) => {
+                    tracing::warn!(?status, "stty echo exited non-zero while restoring echo");
+                },
+                Err(error) => {
+                    tracing::warn!(%error, "stty echo failed while restoring terminal echo");
+                },
+            }
         }
     }
 }
@@ -487,8 +495,9 @@ impl<R: std::io::BufRead, W: std::io::Write, E: std::io::Write> Io<'_, R, W, E> 
         let read = self.input.read_line(&mut line).map_err(|error| format!("stdin: {error}"))?;
         drop(guard);
         if self.tty {
-            let _ = writeln!(self.prompt);
-            let _ = self.prompt.flush();
+            writeln!(self.prompt)
+                .and_then(|()| self.prompt.flush())
+                .map_err(|error| format!("prompt: {error}"))?;
         }
         if read == 0 {
             return Err(format!("{label}: unexpected EOF"));
@@ -596,7 +605,15 @@ fn write_session_token(path: &std::path::Path, token: &str) -> Result<(), String
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;
-            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+            if let Err(error) =
+                std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))
+            {
+                tracing::warn!(
+                    %error,
+                    path = %parent.display(),
+                    "chmod 0700 failed on session parent directory"
+                );
+            }
         }
     }
     let mut options = std::fs::OpenOptions::new();
@@ -669,10 +686,11 @@ fn format_duration(duration: Option<&prost_types::Duration>) -> String {
 }
 
 fn encode_hex(bytes: &[u8]) -> String {
-    use std::fmt::Write as _;
+    const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        let _ = write!(out, "{byte:02x}");
+    for &byte in bytes {
+        out.push(char::from(HEX[usize::from(byte >> 4)]));
+        out.push(char::from(HEX[usize::from(byte & 0x0f)]));
     }
     out
 }

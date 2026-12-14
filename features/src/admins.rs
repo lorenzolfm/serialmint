@@ -280,10 +280,12 @@ pub async fn create_solo(
         }
         let created =
             database::queries::admin_users::create(connection, &sealed, &tag, &hash, host).await?;
-        let _ids = database::queries::admin_user_permissions::grant_all_at_creation(
-            connection, created.id,
-        )
-        .await?;
+        drop(
+            database::queries::admin_user_permissions::grant_all_at_creation(
+                connection, created.id,
+            )
+            .await?,
+        );
         Ok(SoloWrite::Created(created))
     });
     match outcome.await? {
