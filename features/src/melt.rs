@@ -1128,7 +1128,7 @@ struct ChangeOutputToSign {
 struct SettlePlan {
     expected_state_version: u32,
     pending_proofs_count: usize,
-    blank_outputs_count: usize,
+    blank_outputs_count: Option<std::num::NonZeroUsize>,
     latest_seen_at: time::OffsetDateTime,
     spent_hashed_secrets: Vec<cashu::Point>,
     change_to_sign: Vec<ChangeOutputToSign>,
@@ -1276,7 +1276,7 @@ async fn settle_preflight(
     Ok(SettlePreflight::Ready(SettlePlan {
         expected_state_version: quote.state_version(),
         pending_proofs_count: pending_proofs.len(),
-        blank_outputs_count: blank_outputs.len(),
+        blank_outputs_count: std::num::NonZeroUsize::new(blank_outputs.len()),
         latest_seen_at,
         spent_hashed_secrets,
         change_to_sign,
@@ -1327,7 +1327,7 @@ async fn settle_commit(
     fee_paid_satoshis: u64,
     expected_state_version: u32,
     pending_proofs_count: usize,
-    blank_outputs_count: usize,
+    blank_outputs_count: Option<std::num::NonZeroUsize>,
     latest_seen_at: time::OffsetDateTime,
     spent_hashed_secrets: &[cashu::Point],
     change_batch: Option<
@@ -1363,7 +1363,7 @@ async fn settle_commit(
         )
         .await?;
     }
-    if blank_outputs_count > 0 {
+    if let Some(blank_outputs_count) = blank_outputs_count {
         let keep_slots = u16::try_from(change_count)
             .unwrap_or_else(|_| unreachable!("change_count <= CHANGE_OUTPUTS_MAX"));
         let deleted_unused = database::queries::melt_quotes::delete_change_outputs_after_slot(
@@ -1372,7 +1372,7 @@ async fn settle_commit(
             keep_slots,
         )
         .await?;
-        assert!(deleted_unused <= blank_outputs_count);
+        assert!(deleted_unused <= blank_outputs_count.get());
     }
 
     let now = connection.now().get();
