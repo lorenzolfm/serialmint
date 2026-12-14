@@ -3563,17 +3563,46 @@ mod tests {
         };
         assert!(crate::lightning::parse_node_info(&multiple_bitcoin_chains).is_err());
 
+        let mut at_max_chains = vec![
+            crate::lightning::lnrpc::Chain {
+                chain: "litecoin".to_owned(),
+                network: "mainnet".to_owned(),
+            };
+            crate::lightning::NODE_CHAINS_MAX - 1
+        ];
+        at_max_chains.push(crate::lightning::lnrpc::Chain {
+            chain: "bitcoin".to_owned(),
+            network: "regtest".to_owned(),
+        });
+        let at_max_chains = crate::lightning::lnrpc::GetInfoResponse {
+            identity_pubkey: VALID_PUBKEY_EVEN.to_owned(),
+            chains: at_max_chains,
+        };
+        assert_eq!(
+            crate::lightning::parse_node_info(&at_max_chains).unwrap().network,
+            features::melt::LightningNetwork::Regtest
+        );
+
+        let mut too_many_chains = vec![
+            crate::lightning::lnrpc::Chain {
+                chain: "litecoin".to_owned(),
+                network: "mainnet".to_owned(),
+            };
+            crate::lightning::NODE_CHAINS_MAX
+        ];
+        too_many_chains.push(crate::lightning::lnrpc::Chain {
+            chain: "bitcoin".to_owned(),
+            network: "regtest".to_owned(),
+        });
         let too_many_chains = crate::lightning::lnrpc::GetInfoResponse {
             identity_pubkey: VALID_PUBKEY_EVEN.to_owned(),
-            chains: vec![
-                crate::lightning::lnrpc::Chain {
-                    chain: "litecoin".to_owned(),
-                    network: "mainnet".to_owned(),
-                };
-                crate::lightning::NODE_CHAINS_MAX + 1
-            ],
+            chains: too_many_chains,
         };
-        assert!(crate::lightning::parse_node_info(&too_many_chains).is_err());
+        assert!(matches!(
+            crate::lightning::parse_node_info(&too_many_chains),
+            Err(crate::lightning::LightningError::InvalidResponse(message))
+                if message.contains("exceeding limit")
+        ));
 
         let with_non_bitcoin_chain = crate::lightning::lnrpc::GetInfoResponse {
             identity_pubkey: VALID_PUBKEY_EVEN.to_owned(),
