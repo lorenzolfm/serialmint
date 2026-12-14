@@ -154,6 +154,14 @@ pub async fn watch(
     hub.open(database, quote_digest).await
 }
 
+pub async fn watch_many(
+    database: &database::Pool,
+    hub: &crate::watch::Hub<MintQuoteWatch>,
+    quote_digests: crate::watch::KeyBatch<database::queries::mint_quotes::QuoteDigest>,
+) -> Result<crate::watch::OpenedMany<MintQuoteWatch>, database::Error> {
+    hub.open_many(database, quote_digests).await
+}
+
 mod quote_digest_hex {
     pub(super) fn serialize<S: serde::Serializer>(
         digest: &database::queries::mint_quotes::QuoteDigest,

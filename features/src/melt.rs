@@ -378,6 +378,14 @@ pub async fn watch(
     hub.open(database, quote_digest).await
 }
 
+pub async fn watch_many(
+    database: &database::Pool,
+    hub: &crate::watch::Hub<MeltQuoteWatch>,
+    quote_digests: crate::watch::KeyBatch<database::queries::mint_quotes::QuoteDigest>,
+) -> Result<crate::watch::OpenedMany<MeltQuoteWatch>, database::Error> {
+    hub.open_many(database, quote_digests).await
+}
+
 #[derive(Debug, Clone, PartialEq)]
 #[must_use]
 pub enum MeltOutcome {
