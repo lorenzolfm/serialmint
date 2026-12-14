@@ -477,15 +477,13 @@ async fn handle_subscribe(
             "invalid or duplicate subId",
         )];
     }
-    let max_filters = usize::try_from(features::keysets::ARRAY_LENGTH_MAX)
-        .unwrap_or_else(|_| unreachable!("ARRAY_LENGTH_MAX fits in usize"));
-    if filters.is_empty() || filters.len() > max_filters {
+    let Ok(filters) = SubscribeFilters::try_from_vec(filters) else {
         return vec![serialize_error(
             Some(id),
             JSONRPC_INVALID_PARAMS,
             "filters must contain 1 to 100 entries",
         )];
-    }
+    };
     if subscriptions.entries.len() >= SUBSCRIPTIONS_PER_CONNECTION_MAX {
         return vec![serialize_error(
             Some(id),
@@ -504,7 +502,7 @@ async fn handle_subscribe(
 
     match kind {
         SubscriptionKind::Bolt11MintQuote => {
-            subscribe_mint_quotes(
+            subscribe::<MintQuoteSubscription>(
                 id,
                 subscription_id,
                 &filters,
@@ -515,7 +513,7 @@ async fn handle_subscribe(
             .await
         },
         SubscriptionKind::Bolt11MeltQuote => {
-            subscribe_melt_quotes(
+            subscribe::<MeltQuoteSubscription>(
                 id,
                 subscription_id,
                 &filters,
@@ -526,7 +524,7 @@ async fn handle_subscribe(
             .await
         },
         SubscriptionKind::ProofState => {
-            subscribe_proof_states(
+            subscribe::<ProofStateSubscription>(
                 id,
                 subscription_id,
                 &filters,
@@ -539,29 +537,176 @@ async fn handle_subscribe(
     }
 }
 
-async fn subscribe_mint_quotes(
+type SubscribeFilters =
+    database::queries::NonEmptyBatch<String, { features::keysets::ARRAY_LENGTH_MAX_USIZE }>;
+
+enum NotFoundPolicy {
+    InvalidParams(&'static str),
+    Impossible,
+}
+
+trait Subscription {
+    type Watch: features::watch::Watch;
+    type Filter: Copy + Send + 'static;
+
+    const INVALID_FILTER_MESSAGE: &'static str;
+    const NOT_FOUND: NotFoundPolicy;
+    const SUBSCRIBE_FAILED_LOG: &'static str;
+
+    fn parse_filter(raw: &str) -> Option<Self::Filter>;
+
+    fn watch_key(filter: Self::Filter) -> <Self::Watch as features::watch::Watch>::Key;
+
+    fn open(
+        state: &crate::state::AppState,
+        key: <Self::Watch as features::watch::Watch>::Key,
+    ) -> impl Future<Output = Result<features::watch::Opened<Self::Watch>, database::Error>> + Send;
+
+    fn format_payload(
+        filter: Self::Filter,
+        value: <Self::Watch as features::watch::Watch>::Value,
+    ) -> Option<serde_json::Value>;
+}
+
+struct MintQuoteSubscription;
+
+impl Subscription for MintQuoteSubscription {
+    type Watch = features::mint::MintQuoteWatch;
+    type Filter = features::mint::QuoteId;
+
+    const INVALID_FILTER_MESSAGE: &'static str = "invalid mint quote id";
+    const NOT_FOUND: NotFoundPolicy = NotFoundPolicy::InvalidParams("mint quote not found");
+    const SUBSCRIBE_FAILED_LOG: &'static str = "websocket mint quote subscribe failed";
+
+    fn parse_filter(raw: &str) -> Option<Self::Filter> {
+        features::mint::QuoteId::parse(raw).ok()
+    }
+
+    fn watch_key(filter: Self::Filter) -> <Self::Watch as features::watch::Watch>::Key {
+        filter.digest()
+    }
+
+    async fn open(
+        state: &crate::state::AppState,
+        key: <Self::Watch as features::watch::Watch>::Key,
+    ) -> Result<features::watch::Opened<Self::Watch>, database::Error> {
+        features::mint::watch(&state.database, &state.mint_quote_watch, key).await
+    }
+
+    fn format_payload(
+        filter: Self::Filter,
+        value: <Self::Watch as features::watch::Watch>::Value,
+    ) -> Option<serde_json::Value> {
+        crate::rest::mint::format_quote_response(filter, &value).map(|response| {
+            serde_json::to_value(response)
+                .unwrap_or_else(|error| unreachable!("mint quote response serializes: {error}"))
+        })
+    }
+}
+
+struct MeltQuoteSubscription;
+
+impl Subscription for MeltQuoteSubscription {
+    type Watch = features::melt::MeltQuoteWatch;
+    type Filter = features::melt::MeltQuoteId;
+
+    const INVALID_FILTER_MESSAGE: &'static str = "invalid melt quote id";
+    const NOT_FOUND: NotFoundPolicy = NotFoundPolicy::InvalidParams("melt quote not found");
+    const SUBSCRIBE_FAILED_LOG: &'static str = "websocket melt quote subscribe failed";
+
+    fn parse_filter(raw: &str) -> Option<Self::Filter> {
+        raw.parse::<features::melt::MeltQuoteId>().ok()
+    }
+
+    fn watch_key(filter: Self::Filter) -> <Self::Watch as features::watch::Watch>::Key {
+        filter.digest()
+    }
+
+    async fn open(
+        state: &crate::state::AppState,
+        key: <Self::Watch as features::watch::Watch>::Key,
+    ) -> Result<features::watch::Opened<Self::Watch>, database::Error> {
+        features::melt::watch(&state.database, &state.melt_quote_watch, key).await
+    }
+
+    fn format_payload(
+        filter: Self::Filter,
+        value: <Self::Watch as features::watch::Watch>::Value,
+    ) -> Option<serde_json::Value> {
+        assert_eq!(value.quote.quote_digest(), filter.digest());
+        let response = crate::rest::melt::format_quote_response(filter, &value.quote, value.change);
+        Some(
+            serde_json::to_value(response)
+                .unwrap_or_else(|error| unreachable!("melt quote response serializes: {error}")),
+        )
+    }
+}
+
+struct ProofStateSubscription;
+
+impl Subscription for ProofStateSubscription {
+    type Watch = features::swap::ProofStateWatch;
+    type Filter = cashu::Point;
+
+    const INVALID_FILTER_MESSAGE: &'static str = "invalid proof Y point";
+    const NOT_FOUND: NotFoundPolicy = NotFoundPolicy::Impossible;
+    const SUBSCRIBE_FAILED_LOG: &'static str = "websocket proof state subscribe failed";
+
+    fn parse_filter(raw: &str) -> Option<Self::Filter> {
+        cashu::Point::from_hex(raw).ok()
+    }
+
+    fn watch_key(filter: Self::Filter) -> <Self::Watch as features::watch::Watch>::Key {
+        filter
+    }
+
+    async fn open(
+        state: &crate::state::AppState,
+        key: <Self::Watch as features::watch::Watch>::Key,
+    ) -> Result<features::watch::Opened<Self::Watch>, database::Error> {
+        features::swap::watch_proof_state(&state.database, &state.proof_state_watch, key).await
+    }
+
+    fn format_payload(
+        filter: Self::Filter,
+        value: <Self::Watch as features::watch::Watch>::Value,
+    ) -> Option<serde_json::Value> {
+        assert_eq!(value.hashed_secret, filter);
+        Some(proof_state_json(&value))
+    }
+}
+
+async fn subscribe<S: Subscription>(
     id: i64,
     subscription_id: String,
-    filters: &[String],
+    filters: &SubscribeFilters,
     state: &crate::state::AppState,
     subscriptions: &mut ActiveSubscriptions,
     notify_sender: &tokio::sync::mpsc::Sender<WatcherEvent>,
 ) -> Vec<String> {
-    let mut quote_ids = Vec::with_capacity(filters.len());
+    assert_ne!(subscription_id, "");
+    assert!(subscription_id.len() <= SUBSCRIPTION_ID_BYTES_MAX);
+    assert!(!subscriptions.entries.contains_key(&subscription_id));
+    assert!(subscriptions.entries.len() < SUBSCRIPTIONS_PER_CONNECTION_MAX);
+
+    let mut parsed = Vec::with_capacity(filters.len());
     let mut seen = std::collections::HashSet::with_capacity(filters.len());
-    for raw in filters {
-        let Ok(quote_id) = features::mint::QuoteId::parse(raw) else {
+    for raw in filters.iter() {
+        let Some(filter) = S::parse_filter(raw) else {
             return vec![serialize_error(
                 Some(id),
                 JSONRPC_INVALID_PARAMS,
-                "invalid mint quote id",
+                S::INVALID_FILTER_MESSAGE,
             )];
         };
-        if seen.insert(quote_id.digest()) {
-            quote_ids.push(quote_id);
+        let key = S::watch_key(filter);
+        if seen.insert(key.clone()) {
+            parsed.push((filter, key));
         }
     }
-    if subscriptions.exceeds_watcher_limit(quote_ids.len()) {
+    assert!(!parsed.is_empty());
+    assert!(parsed.len() <= filters.len());
+    if subscriptions.exceeds_watcher_limit(parsed.len()) {
         return vec![serialize_error(
             Some(id),
             JSONRPC_INTERNAL_ERROR,
@@ -569,23 +714,21 @@ async fn subscribe_mint_quotes(
         )];
     }
 
-    let mut opened_watchers = Vec::with_capacity(quote_ids.len());
-    for quote_id in quote_ids {
-        let opened = database::within(
-            database::Budget::of(1),
-            features::mint::watch(&state.database, &state.mint_quote_watch, quote_id.digest()),
-        )
-        .await;
+    let parsed_count = parsed.len();
+    let mut opened_watchers = Vec::with_capacity(parsed_count);
+    for (filter, key) in parsed {
+        let opened = database::within(database::Budget::of(1), S::open(state, key)).await;
         match opened {
             Ok(features::watch::Opened::Watching { first, watcher }) => {
-                opened_watchers.push((quote_id, first, watcher));
+                opened_watchers.push((filter, first, watcher));
             },
-            Ok(features::watch::Opened::NotFound) => {
-                return vec![serialize_error(
-                    Some(id),
-                    JSONRPC_INVALID_PARAMS,
-                    "mint quote not found",
-                )];
+            Ok(features::watch::Opened::NotFound) => match S::NOT_FOUND {
+                NotFoundPolicy::InvalidParams(message) => {
+                    return vec![serialize_error(Some(id), JSONRPC_INVALID_PARAMS, message)];
+                },
+                NotFoundPolicy::Impossible => {
+                    unreachable!("subscription watch without NotFound returned Opened::NotFound")
+                },
             },
             Ok(features::watch::Opened::Refused(_)) => {
                 return vec![serialize_error(
@@ -595,21 +738,22 @@ async fn subscribe_mint_quotes(
                 )];
             },
             Err(error) => {
-                tracing::warn!(%error, "websocket mint quote subscribe failed");
+                tracing::warn!(%error, "{}", S::SUBSCRIBE_FAILED_LOG);
                 return vec![serialize_error(Some(id), JSONRPC_INTERNAL_ERROR, "internal error")];
             },
         }
     }
+    assert_eq!(opened_watchers.len(), parsed_count);
 
     let generation = subscriptions.allocate_generation();
     let mut replies = Vec::with_capacity(1 + opened_watchers.len());
     replies.push(serialize_ok(id, subscription_id.clone()));
     let mut handles = Vec::with_capacity(opened_watchers.len());
-    for (quote_id, first, mut watcher) in opened_watchers {
-        let is_terminal = matches!(first, database::queries::mint_quotes::MintQuote::Issued(_));
-        if let Some(response) = crate::rest::mint::format_quote_response(quote_id, &first) {
-            let payload = serde_json::to_value(response)
-                .unwrap_or_else(|error| unreachable!("mint quote response serializes: {error}"));
+    for (filter, first, mut watcher) in opened_watchers {
+        let is_terminal = <S::Watch as features::watch::Watch>::is_last(&first);
+        let payload = S::format_payload(filter, first);
+        assert!(!is_terminal || payload.is_some());
+        if let Some(payload) = payload {
             replies.push(serialize_notification(&subscription_id, payload));
         }
         if is_terminal {
@@ -621,12 +765,10 @@ async fn subscribe_mint_quotes(
             loop {
                 match watcher.next().await {
                     Ok(updated) => {
-                        if let Some(response) =
-                            crate::rest::mint::format_quote_response(quote_id, &updated)
-                        {
-                            let payload = serde_json::to_value(response).unwrap_or_else(|error| {
-                                unreachable!("mint quote response serializes: {error}")
-                            });
+                        let is_terminal = <S::Watch as features::watch::Watch>::is_last(&updated);
+                        let payload = S::format_payload(filter, updated);
+                        assert!(!is_terminal || payload.is_some());
+                        if let Some(payload) = payload {
                             let text = serialize_notification(&owned_subscription_id, payload);
                             let notification = WatcherEvent::Notification {
                                 subscription_id: owned_subscription_id.clone(),
@@ -647,220 +789,9 @@ async fn subscribe_mint_quotes(
         });
         handles.push(handle.abort_handle());
     }
-    subscriptions.insert(subscription_id, generation, handles);
-    replies
-}
-
-async fn subscribe_melt_quotes(
-    id: i64,
-    subscription_id: String,
-    filters: &[String],
-    state: &crate::state::AppState,
-    subscriptions: &mut ActiveSubscriptions,
-    notify_sender: &tokio::sync::mpsc::Sender<WatcherEvent>,
-) -> Vec<String> {
-    let mut quote_ids = Vec::with_capacity(filters.len());
-    let mut seen = std::collections::HashSet::with_capacity(filters.len());
-    for raw in filters {
-        let Ok(quote_id) = raw.parse::<features::melt::MeltQuoteId>() else {
-            return vec![serialize_error(
-                Some(id),
-                JSONRPC_INVALID_PARAMS,
-                "invalid melt quote id",
-            )];
-        };
-        if seen.insert(quote_id.digest()) {
-            quote_ids.push(quote_id);
-        }
-    }
-    if subscriptions.exceeds_watcher_limit(quote_ids.len()) {
-        return vec![serialize_error(
-            Some(id),
-            JSONRPC_INTERNAL_ERROR,
-            "subscription limit exceeded for connection",
-        )];
-    }
-
-    let mut opened_watchers = Vec::with_capacity(quote_ids.len());
-    for quote_id in quote_ids {
-        let opened = database::within(
-            database::Budget::of(1),
-            features::melt::watch(&state.database, &state.melt_quote_watch, quote_id.digest()),
-        )
-        .await;
-        match opened {
-            Ok(features::watch::Opened::Watching { first, watcher }) => {
-                opened_watchers.push((quote_id, first, watcher));
-            },
-            Ok(features::watch::Opened::NotFound) => {
-                return vec![serialize_error(
-                    Some(id),
-                    JSONRPC_INVALID_PARAMS,
-                    "melt quote not found",
-                )];
-            },
-            Ok(features::watch::Opened::Refused(_)) => {
-                return vec![serialize_error(
-                    Some(id),
-                    JSONRPC_INTERNAL_ERROR,
-                    "watch capacity unavailable",
-                )];
-            },
-            Err(error) => {
-                tracing::warn!(%error, "websocket melt quote subscribe failed");
-                return vec![serialize_error(Some(id), JSONRPC_INTERNAL_ERROR, "internal error")];
-            },
-        }
-    }
-
-    let generation = subscriptions.allocate_generation();
-    let mut replies = Vec::with_capacity(1 + opened_watchers.len());
-    replies.push(serialize_ok(id, subscription_id.clone()));
-    let mut handles = Vec::with_capacity(opened_watchers.len());
-    for (quote_id, first, mut watcher) in opened_watchers {
-        let is_terminal = first.quote.paid_at().is_some();
-        let response =
-            crate::rest::melt::format_quote_response(quote_id, &first.quote, first.change);
-        let payload = serde_json::to_value(response)
-            .unwrap_or_else(|error| unreachable!("melt quote response serializes: {error}"));
-        replies.push(serialize_notification(&subscription_id, payload));
-        if is_terminal {
-            continue;
-        }
-        let sender = notify_sender.clone();
-        let owned_subscription_id = subscription_id.clone();
-        let handle = tokio::spawn(async move {
-            loop {
-                match watcher.next().await {
-                    Ok(updated) => {
-                        let response = crate::rest::melt::format_quote_response(
-                            quote_id,
-                            &updated.quote,
-                            updated.change,
-                        );
-                        let payload = serde_json::to_value(response).unwrap_or_else(|error| {
-                            unreachable!("melt quote response serializes: {error}")
-                        });
-                        let text = serialize_notification(&owned_subscription_id, payload);
-                        let notification = WatcherEvent::Notification {
-                            subscription_id: owned_subscription_id.clone(),
-                            generation,
-                            text,
-                        };
-                        if sender.send(notification).await.is_err() {
-                            break;
-                        }
-                    },
-                    Err(end) => {
-                        send_watcher_end(&sender, owned_subscription_id, generation, end).await;
-                        break;
-                    },
-                }
-            }
-        });
-        handles.push(handle.abort_handle());
-    }
-    subscriptions.insert(subscription_id, generation, handles);
-    replies
-}
-
-async fn subscribe_proof_states(
-    id: i64,
-    subscription_id: String,
-    filters: &[String],
-    state: &crate::state::AppState,
-    subscriptions: &mut ActiveSubscriptions,
-    notify_sender: &tokio::sync::mpsc::Sender<WatcherEvent>,
-) -> Vec<String> {
-    let mut hashed_secrets = Vec::with_capacity(filters.len());
-    let mut seen = std::collections::HashSet::with_capacity(filters.len());
-    for raw in filters {
-        let Ok(point) = cashu::Point::from_hex(raw) else {
-            return vec![serialize_error(
-                Some(id),
-                JSONRPC_INVALID_PARAMS,
-                "invalid proof Y point",
-            )];
-        };
-        if seen.insert(point) {
-            hashed_secrets.push(point);
-        }
-    }
-    if subscriptions.exceeds_watcher_limit(hashed_secrets.len()) {
-        return vec![serialize_error(
-            Some(id),
-            JSONRPC_INTERNAL_ERROR,
-            "subscription limit exceeded for connection",
-        )];
-    }
-
-    let mut opened_watchers = Vec::with_capacity(hashed_secrets.len());
-    for hashed_secret in hashed_secrets {
-        let opened = database::within(
-            database::Budget::of(1),
-            features::swap::watch_proof_state(
-                &state.database,
-                &state.proof_state_watch,
-                hashed_secret,
-            ),
-        )
-        .await;
-        match opened {
-            Ok(features::watch::Opened::Watching { first, watcher }) => {
-                opened_watchers.push((first, watcher));
-            },
-            Ok(features::watch::Opened::NotFound | features::watch::Opened::Refused(_)) => {
-                return vec![serialize_error(
-                    Some(id),
-                    JSONRPC_INTERNAL_ERROR,
-                    "watch capacity unavailable",
-                )];
-            },
-            Err(error) => {
-                tracing::warn!(%error, "websocket proof state subscribe failed");
-                return vec![serialize_error(Some(id), JSONRPC_INTERNAL_ERROR, "internal error")];
-            },
-        }
-    }
-
-    let generation = subscriptions.allocate_generation();
-    let mut replies = Vec::with_capacity(1 + opened_watchers.len());
-    replies.push(serialize_ok(id, subscription_id.clone()));
-    let mut handles = Vec::with_capacity(opened_watchers.len());
-    for (first, mut watcher) in opened_watchers {
-        let is_terminal = matches!(first.state, features::swap::TokenState::Spent { .. });
-        replies.push(serialize_notification(&subscription_id, proof_state_json(&first)));
-        if is_terminal {
-            continue;
-        }
-        let sender = notify_sender.clone();
-        let owned_subscription_id = subscription_id.clone();
-        let handle = tokio::spawn(async move {
-            loop {
-                match watcher.next().await {
-                    Ok(updated) => {
-                        let text = serialize_notification(
-                            &owned_subscription_id,
-                            proof_state_json(&updated),
-                        );
-                        let notification = WatcherEvent::Notification {
-                            subscription_id: owned_subscription_id.clone(),
-                            generation,
-                            text,
-                        };
-                        if sender.send(notification).await.is_err() {
-                            break;
-                        }
-                    },
-                    Err(end) => {
-                        send_watcher_end(&sender, owned_subscription_id, generation, end).await;
-                        break;
-                    },
-                }
-            }
-        });
-        handles.push(handle.abort_handle());
-    }
+    assert!(handles.len() <= parsed_count);
+    assert_ne!(replies.len(), 0);
+    assert!(replies.len() <= 1 + parsed_count);
     subscriptions.insert(subscription_id, generation, handles);
     replies
 }
@@ -1356,5 +1287,180 @@ mod tests {
             parse_reply(&max_subs_reply[0])["error"]["message"],
             "subscription limit exceeded for connection"
         );
+    }
+
+    #[tokio::test]
+    async fn subscribe_deduplicates_before_watcher_limit_and_reports_refused_watch() {
+        let state = test_app_state();
+        let mut subscriptions = super::ActiveSubscriptions::new();
+        let (sender, _receiver) = tokio::sync::mpsc::channel(8);
+
+        let uuid_a = "019e6d5a-2347-7000-8afa-051ae571f334";
+        let uuid_b = "019e6d5a-2347-7000-8afa-051ae571f335";
+        let point_a = cashu::hash_to_curve(b"ws-dedup-point-a").unwrap().to_hex();
+        let point_b = cashu::hash_to_curve(b"ws-dedup-point-b").unwrap().to_hex();
+
+        subscriptions.watcher_count = super::WATCHERS_PER_CONNECTION_MAX - 1;
+        for (kind, first, second) in [
+            ("bolt11_mint_quote", uuid_a, uuid_b),
+            ("bolt11_melt_quote", uuid_a, uuid_b),
+            ("proof_state", point_a.as_str(), point_b.as_str()),
+        ] {
+            let two_distinct = super::handle_text_message(
+                &serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "method": "subscribe",
+                    "params": {
+                        "kind": kind,
+                        "subId": format!("distinct-{kind}"),
+                        "filters": [first, second],
+                    },
+                    "id": 1,
+                })
+                .to_string(),
+                &state,
+                &mut subscriptions,
+                &sender,
+            )
+            .await;
+            assert_eq!(
+                parse_reply(&two_distinct[0])["error"]["code"],
+                super::JSONRPC_INTERNAL_ERROR
+            );
+            assert_eq!(
+                parse_reply(&two_distinct[0])["error"]["message"],
+                "subscription limit exceeded for connection"
+            );
+
+            let two_identical = super::handle_text_message(
+                &serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "method": "subscribe",
+                    "params": {
+                        "kind": kind,
+                        "subId": format!("dedup-{kind}"),
+                        "filters": [first, first],
+                    },
+                    "id": 2,
+                })
+                .to_string(),
+                &state,
+                &mut subscriptions,
+                &sender,
+            )
+            .await;
+            assert_eq!(
+                parse_reply(&two_identical[0])["error"]["code"],
+                super::JSONRPC_INTERNAL_ERROR
+            );
+            assert_eq!(
+                parse_reply(&two_identical[0])["error"]["message"],
+                "watch capacity unavailable"
+            );
+        }
+        assert!(subscriptions.entries.is_empty());
+    }
+
+    #[tokio::test]
+    async fn subscriptions_format_mint_melt_and_proof_payloads() {
+        let test_database = database::testing::test_database().await;
+        let wait = database::WaitTimeout::new(std::time::Duration::from_secs(10)).unwrap();
+        let pool = database::testing::pool(
+            test_database.url(),
+            std::num::NonZeroU16::new(2).unwrap(),
+            wait,
+        )
+        .unwrap();
+
+        let mint_quote_id =
+            features::mint::QuoteId::parse("019e6d5a-2347-7000-8afa-051ae571f334").unwrap();
+        let melt_quote_id =
+            "019e6d5a-2347-7000-8afa-051ae571f335".parse::<features::melt::MeltQuoteId>().unwrap();
+        let invoice =
+            database::queries::mint_quotes::Bolt11Invoice::new("lnbc160n1qqqqqq".to_owned())
+                .unwrap();
+        let database::queries::mint_quotes::Bolt11InvoiceKind::Fixed(fixed_invoice) =
+            invoice.clone().into_kind()
+        else {
+            unreachable!("lnbc160n1qqqqqq has a fixed amount");
+        };
+        let melt_request = database::queries::melt_quotes::MeltRequest::Fixed(fixed_invoice);
+        let mint_payment_hash = database::queries::mint_quotes::PaymentHash::new([0x11; 32]);
+        let melt_payment_hash = database::queries::mint_quotes::PaymentHash::new([0x22; 32]);
+        let amount = database::types::PositiveBigint::try_from(16).unwrap();
+        let fee_reserve = database::types::NonNegativeBigint::try_from(1).unwrap();
+
+        let (awaiting, unpaid, melt_quote) = pool
+            .write(async |connection| {
+                let awaiting = database::queries::mint_quotes::create(
+                    connection,
+                    mint_quote_id.digest(),
+                    database::queries::keysets::MintUnit::Sat,
+                    amount,
+                    None,
+                    None,
+                    std::time::Duration::from_secs(600),
+                )
+                .await?;
+                let unpaid = database::queries::mint_quotes::record_invoice(
+                    connection,
+                    &awaiting,
+                    &invoice,
+                    mint_payment_hash,
+                )
+                .await?;
+                let expires_at = connection.now().get() + std::time::Duration::from_secs(600);
+                let melt_quote = database::queries::melt_quotes::create(
+                    connection,
+                    melt_quote_id.digest(),
+                    database::queries::keysets::MintUnit::Sat,
+                    amount,
+                    fee_reserve,
+                    &melt_request,
+                    melt_payment_hash,
+                    expires_at,
+                )
+                .await?;
+                Ok((awaiting, unpaid, melt_quote))
+            })
+            .await
+            .unwrap();
+
+        assert!(
+            <super::MintQuoteSubscription as super::Subscription>::format_payload(
+                mint_quote_id,
+                database::queries::mint_quotes::MintQuote::AwaitingInvoice(awaiting),
+            )
+            .is_none()
+        );
+        let mint_payload = <super::MintQuoteSubscription as super::Subscription>::format_payload(
+            mint_quote_id,
+            database::queries::mint_quotes::MintQuote::Unpaid(unpaid),
+        )
+        .unwrap();
+        assert_eq!(mint_payload["quote"], mint_quote_id.to_hyphenated_string());
+        assert_eq!(mint_payload["request"], "lnbc160n1qqqqqq");
+        assert_eq!(mint_payload["state"], "UNPAID");
+
+        let melt_payload = <super::MeltQuoteSubscription as super::Subscription>::format_payload(
+            melt_quote_id,
+            features::melt::MeltQuoteSnapshot { quote: melt_quote, change: Vec::new() },
+        )
+        .unwrap();
+        assert_eq!(melt_payload["quote"], melt_quote_id.to_string());
+        assert_eq!(melt_payload["request"], "lnbc160n1qqqqqq");
+        assert_eq!(melt_payload["state"], "UNPAID");
+
+        let point = cashu::hash_to_curve(b"ws-proof-spec-point").unwrap();
+        let proof_payload = <super::ProofStateSubscription as super::Subscription>::format_payload(
+            point,
+            features::swap::CheckedProofState {
+                hashed_secret: point,
+                state: features::swap::TokenState::Pending,
+            },
+        )
+        .unwrap();
+        assert_eq!(proof_payload["Y"], point.to_hex());
+        assert_eq!(proof_payload["state"], "PENDING");
     }
 }
