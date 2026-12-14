@@ -723,10 +723,61 @@ async fn nut17_websocket_streams_mint_quote_melt_quote_and_proof_state_updates()
         ))
         .await
         .unwrap();
+    let evicted_unsubscribe = next_ws_json(&mut socket).await;
+    assert_eq!(evicted_unsubscribe["error"]["code"], -32602);
+    assert_eq!(evicted_unsubscribe["error"]["message"], "unknown subId");
+    assert_eq!(evicted_unsubscribe["id"], 5);
+
+    let (status, active_quoted) = post_json(
+        &served,
+        "/v1/mint/quote/bolt11",
+        &serde_json::json!({ "amount": 8, "unit": "sat" }),
+    )
+    .await;
+    assert_eq!(status, axum::http::StatusCode::OK);
+    let active_quote_id = active_quoted["quote"].as_str().unwrap().to_owned();
+
+    socket
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "method": "subscribe",
+                "params": {
+                    "kind": "bolt11_mint_quote",
+                    "subId": "sub-active-1",
+                    "filters": [active_quote_id],
+                },
+                "id": "req-sub-active-1",
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let active_sub_ok = next_ws_json(&mut socket).await;
+    assert_eq!(active_sub_ok["result"]["status"], "OK");
+    assert_eq!(active_sub_ok["result"]["subId"], "sub-active-1");
+    assert_eq!(active_sub_ok["id"], "req-sub-active-1");
+    let active_initial = next_ws_json(&mut socket).await;
+    assert_eq!(active_initial["params"]["payload"]["state"], "UNPAID");
+
+    socket
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "method": "unsubscribe",
+                "params": { "subId": "sub-active-1" },
+                "id": "req-unsub-active-1",
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
     let unsubscribe_ok = next_ws_json(&mut socket).await;
     assert_eq!(unsubscribe_ok["result"]["status"], "OK");
-    assert_eq!(unsubscribe_ok["result"]["subId"], "sub-mint-1");
-    assert_eq!(unsubscribe_ok["id"], 5);
+    assert_eq!(unsubscribe_ok["result"]["subId"], "sub-active-1");
+    assert_eq!(unsubscribe_ok["id"], "req-unsub-active-1");
 
     let missing_quote_id = "019e6d5a-2347-7000-8afa-051ae571f334";
     for (request_id, kind, sub_id, expected_message) in [
@@ -785,6 +836,270 @@ async fn nut17_websocket_streams_mint_quote_melt_quote_and_proof_state_updates()
         assert_eq!(terminal_notification["params"]["subId"], sub_id);
         assert_eq!(terminal_notification["params"]["payload"]["state"], expected_state);
     }
+}
+
+#[tokio::test]
+async fn nut17_websocket_handles_string_ids_terminal_slots_quiet_watchers_and_close_frames() {
+    let lightning = std::sync::Arc::new(serialmint::lightning::FakeLightning::new());
+    let served = crate::testing::Served::start_with_lightning(std::sync::Arc::clone(&lightning))
+        .await
+        .unwrap();
+
+    let (mut socket, _) = tokio_tungstenite::connect_async(&served.ws_url).await.unwrap();
+
+    socket
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "method": "bogus",
+                "id": "uuid-req-1",
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let string_id_error = next_ws_json(&mut socket).await;
+    assert_eq!(string_id_error["error"]["code"], -32601);
+    assert_eq!(string_id_error["id"], "uuid-req-1");
+
+    socket
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "method": "bogus",
+                "id": "",
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let empty_id_error = next_ws_json(&mut socket).await;
+    assert_eq!(empty_id_error["error"]["code"], -32600);
+    assert!(empty_id_error["id"].is_null());
+
+    let (status, keys_body) = crate::serve::rest_keysets_tests::get_json(&served, "/v1/keys").await;
+    assert_eq!(status, axum::http::StatusCode::OK);
+    let keyset_id = keys_body["keysets"][0]["id"].as_str().unwrap().to_owned();
+
+    let (status, quoted) = post_json(
+        &served,
+        "/v1/mint/quote/bolt11",
+        &serde_json::json!({ "amount": 16, "unit": "sat" }),
+    )
+    .await;
+    assert_eq!(status, axum::http::StatusCode::OK);
+    let quiet_quote_id = quoted["quote"].as_str().unwrap().to_owned();
+
+    socket
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "method": "subscribe",
+                "params": {
+                    "kind": "bolt11_mint_quote",
+                    "subId": "sub-quiet",
+                    "filters": [quiet_quote_id],
+                },
+                "id": "req-quiet",
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let quiet_ok = next_ws_json(&mut socket).await;
+    assert_eq!(quiet_ok["result"]["status"], "OK");
+    assert_eq!(quiet_ok["id"], "req-quiet");
+    assert_eq!(next_ws_json(&mut socket).await["params"]["payload"]["state"], "UNPAID");
+
+    tokio::time::sleep(crate::testing::IDLE_MAX + std::time::Duration::from_millis(300)).await;
+
+    let (mint_hash, _, _) = lightning.last_invoice().unwrap();
+    assert!(lightning.settle(mint_hash) > 0);
+    assert_eq!(served.settle_mint_invoices().await.unwrap().credited, 1);
+
+    let paid_after_idle = next_ws_json(&mut socket).await;
+    assert_eq!(paid_after_idle["params"]["subId"], "sub-quiet");
+    assert_eq!(paid_after_idle["params"]["payload"]["state"], "PAID");
+
+    let (_, blinded) = blind_with_secret("ws-terminal-secret");
+    let (status, _) = post_json(
+        &served,
+        "/v1/mint/bolt11",
+        &serde_json::json!({
+            "quote": quiet_quote_id,
+            "outputs": [{ "amount": 16, "id": keyset_id, "B_": blinded.to_hex() }],
+        }),
+    )
+    .await;
+    assert_eq!(status, axum::http::StatusCode::OK);
+    let issued_after_idle = next_ws_json(&mut socket).await;
+    assert_eq!(issued_after_idle["params"]["subId"], "sub-quiet");
+    assert_eq!(issued_after_idle["params"]["payload"]["state"], "ISSUED");
+
+    socket
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "method": "subscribe",
+                "params": {
+                    "kind": "bolt11_mint_quote",
+                    "subId": "sub-quiet",
+                    "filters": [quiet_quote_id],
+                },
+                "id": "req-quiet-reuse",
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let reused_ok = next_ws_json(&mut socket).await;
+    assert_eq!(reused_ok["result"]["status"], "OK");
+    assert_eq!(reused_ok["result"]["subId"], "sub-quiet");
+    assert_eq!(reused_ok["id"], "req-quiet-reuse");
+    let reused_terminal = next_ws_json(&mut socket).await;
+    assert_eq!(reused_terminal["params"]["subId"], "sub-quiet");
+    assert_eq!(reused_terminal["params"]["payload"]["state"], "ISSUED");
+
+    for index in 0..34 {
+        let req_id = format!("req-terminal-{index}");
+        let sub_id = format!("sub-terminal-{index}");
+        socket
+            .send(tokio_tungstenite::tungstenite::Message::Text(
+                serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "method": "subscribe",
+                    "params": {
+                        "kind": "bolt11_mint_quote",
+                        "subId": sub_id,
+                        "filters": [quiet_quote_id],
+                    },
+                    "id": req_id,
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+        let ok_reply = next_ws_json(&mut socket).await;
+        assert_eq!(ok_reply["result"]["status"], "OK");
+        assert_eq!(ok_reply["result"]["subId"], sub_id);
+        assert_eq!(ok_reply["id"], req_id);
+        let terminal_notification = next_ws_json(&mut socket).await;
+        assert_eq!(terminal_notification["params"]["subId"], sub_id);
+        assert_eq!(terminal_notification["params"]["payload"]["state"], "ISSUED");
+    }
+
+    let (status, first_quote_body) = post_json(
+        &served,
+        "/v1/mint/quote/bolt11",
+        &serde_json::json!({ "amount": 16, "unit": "sat" }),
+    )
+    .await;
+    assert_eq!(status, axum::http::StatusCode::OK);
+    let first_quote_id = first_quote_body["quote"].as_str().unwrap().to_owned();
+    let (first_payment_hash, _, _) = lightning.last_invoice().unwrap();
+
+    let (status, second_quote_body) = post_json(
+        &served,
+        "/v1/mint/quote/bolt11",
+        &serde_json::json!({ "amount": 16, "unit": "sat" }),
+    )
+    .await;
+    assert_eq!(status, axum::http::StatusCode::OK);
+    let second_quote_id = second_quote_body["quote"].as_str().unwrap().to_owned();
+    let (second_payment_hash, _, _) = lightning.last_invoice().unwrap();
+
+    socket
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "method": "subscribe",
+                "params": {
+                    "kind": "bolt11_mint_quote",
+                    "subId": "sub-multi",
+                    "filters": [first_quote_id, second_quote_id],
+                },
+                "id": "req-multi",
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let multi_ok = next_ws_json(&mut socket).await;
+    assert_eq!(multi_ok["result"]["status"], "OK");
+    assert_eq!(multi_ok["result"]["subId"], "sub-multi");
+    assert_eq!(next_ws_json(&mut socket).await["params"]["payload"]["state"], "UNPAID");
+    assert_eq!(next_ws_json(&mut socket).await["params"]["payload"]["state"], "UNPAID");
+
+    assert!(lightning.settle(first_payment_hash) > 0);
+    assert_eq!(served.settle_mint_invoices().await.unwrap().credited, 1);
+    let first_paid = next_ws_json(&mut socket).await;
+    assert_eq!(first_paid["params"]["subId"], "sub-multi");
+    assert_eq!(first_paid["params"]["payload"]["quote"], first_quote_id);
+    assert_eq!(first_paid["params"]["payload"]["state"], "PAID");
+
+    let (_, first_blinded) = blind_with_secret("ws-multi-terminal-a");
+    let (status, _) = post_json(
+        &served,
+        "/v1/mint/bolt11",
+        &serde_json::json!({
+            "quote": first_quote_id,
+            "outputs": [{ "amount": 16, "id": keyset_id, "B_": first_blinded.to_hex() }],
+        }),
+    )
+    .await;
+    assert_eq!(status, axum::http::StatusCode::OK);
+    let first_issued = next_ws_json(&mut socket).await;
+    assert_eq!(first_issued["params"]["subId"], "sub-multi");
+    assert_eq!(first_issued["params"]["payload"]["quote"], first_quote_id);
+    assert_eq!(first_issued["params"]["payload"]["state"], "ISSUED");
+
+    assert!(lightning.settle(second_payment_hash) > 0);
+    assert_eq!(served.settle_mint_invoices().await.unwrap().credited, 1);
+    let second_paid = next_ws_json(&mut socket).await;
+    assert_eq!(second_paid["params"]["subId"], "sub-multi");
+    assert_eq!(second_paid["params"]["payload"]["quote"], second_quote_id);
+    assert_eq!(second_paid["params"]["payload"]["state"], "PAID");
+
+    socket
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "method": "unsubscribe",
+                "params": { "subId": "sub-multi" },
+                "id": "req-unsub-multi",
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let multi_unsub_ok = next_ws_json(&mut socket).await;
+    assert_eq!(multi_unsub_ok["result"]["status"], "OK");
+    assert_eq!(multi_unsub_ok["result"]["subId"], "sub-multi");
+
+    drop(served);
+    let close_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    let close_frame = loop {
+        let frame = tokio::time::timeout_at(close_deadline, socket.next())
+            .await
+            .expect("close frame arrived in time")
+            .expect("websocket stream yielded close frame")
+            .expect("websocket close frame decoded");
+        if let tokio_tungstenite::tungstenite::Message::Close(close) = frame {
+            break close.expect("server close frame must carry code and reason");
+        }
+    };
+    assert_eq!(
+        close_frame.code,
+        tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode::Away
+    );
+    assert!(!close_frame.reason.is_empty());
 }
 
 #[tokio::test]

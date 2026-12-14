@@ -25,6 +25,14 @@ const _: () = assert!(database::listen::NOTIFY_BATCH_MAX == 100);
 const _: () = assert!(database::queries::blind_signatures::BATCH_MAX_USIZE == 100);
 const _: () = assert!(SETTLED_BATCH_MAX == 100);
 const _: () = assert!(100_u64.checked_mul(database::queries::DENOMINATION_MAX).is_some());
+const _: () = assert!(
+    crate::keysets::ARRAY_LENGTH_MAX_USIZE <= database::queries::keysets::KEYSET_COUNT_MAX_USIZE
+);
+
+type KeysetLookupBatch = database::queries::NonEmptyBatch<
+    database::queries::keysets::KeysetIdV2,
+    { database::queries::keysets::KEYSET_COUNT_MAX_USIZE },
+>;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct QuoteId(database::types::Uuidv7);
@@ -679,14 +687,14 @@ enum StageOutcome {
 }
 
 enum PreflightOutcome {
-    Ready(crate::swap::SwapBatch<database::queries::keysets::ActiveKeyset>),
+    Ready(database::queries::keysets::ActiveKeyset),
     Replayed(Vec<crate::swap::IssuedSignature>),
     Refused(MintOutcome),
 }
 
 struct MintCommit {
     new_signatures: crate::swap::SwapBatch<database::queries::blind_signatures::NewBlindSignature>,
-    output_keyset_ids: Vec<database::queries::keysets::KeysetIdV2>,
+    output_keyset: database::queries::keysets::ActiveKeyset,
 }
 
 struct SignedMint {
@@ -694,10 +702,46 @@ struct SignedMint {
     issued: Vec<crate::swap::IssuedSignature>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MintableRefusal {
+    NotPaid,
+    Expired,
+    AlreadyIssued,
+    Unbalanced,
+}
+
+impl MintableRefusal {
+    const fn into_outcome(self) -> MintOutcome {
+        match self {
+            Self::NotPaid => MintOutcome::NotPaid,
+            Self::Expired => MintOutcome::Expired,
+            Self::AlreadyIssued => MintOutcome::AlreadyIssued,
+            Self::Unbalanced => MintOutcome::Unbalanced,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CommitRefusal {
+    NotFound,
+    Mintable(MintableRefusal),
+}
+
+impl CommitRefusal {
+    const fn into_outcome(self) -> MintOutcome {
+        match self {
+            Self::NotFound => MintOutcome::NotFound,
+            Self::Mintable(refusal) => refusal.into_outcome(),
+        }
+    }
+}
+
 enum CommitOutcome {
     Committed,
     Replayed(Vec<crate::swap::IssuedSignature>),
-    Refused(MintOutcome),
+    ReplayedAfterRotation(Vec<crate::swap::IssuedSignature>),
+    InactiveKeyset,
+    Refused(CommitRefusal),
 }
 
 fn stage_mint(
@@ -819,21 +863,21 @@ fn check_mintable(
     quote: &database::queries::mint_quotes::MintQuote,
     now: time::OffsetDateTime,
     output_sum: u64,
-) -> Result<&database::queries::mint_quotes::PaidQuote, MintOutcome> {
+) -> Result<&database::queries::mint_quotes::PaidQuote, MintableRefusal> {
     assert!(output_sum > 0);
     match quote {
-        database::queries::mint_quotes::MintQuote::Issued(_) => Err(MintOutcome::AlreadyIssued),
+        database::queries::mint_quotes::MintQuote::Issued(_) => Err(MintableRefusal::AlreadyIssued),
         database::queries::mint_quotes::MintQuote::AwaitingInvoice(_)
         | database::queries::mint_quotes::MintQuote::Unpaid(_) => {
             if now >= quote.core().expires_at() {
-                Err(MintOutcome::Expired)
+                Err(MintableRefusal::Expired)
             } else {
-                Err(MintOutcome::NotPaid)
+                Err(MintableRefusal::NotPaid)
             }
         },
         database::queries::mint_quotes::MintQuote::Paid(paid) => {
             if output_sum > paid.mintable_amount().get() {
-                Err(MintOutcome::Unbalanced)
+                Err(MintableRefusal::Unbalanced)
             } else {
                 Ok(paid)
             }
@@ -841,8 +885,48 @@ fn check_mintable(
     }
 }
 
+async fn resolve_keyset_metadata(
+    connection: &mut database::ReadConnection<'_>,
+    mint_keys: &crate::keysets::MintKeys,
+    distinct_keyset_ids: &KeysetLookupBatch,
+) -> Result<
+    std::collections::HashMap<database::queries::keysets::KeysetIdV2, crate::keysets::CachedKeyset>,
+    database::Error,
+> {
+    assert!(distinct_keyset_ids.len() <= crate::keysets::ARRAY_LENGTH_MAX_USIZE);
+    let (cached, missing) = mint_keys.cached_metadata(distinct_keyset_ids);
+    let Ok(missing) = KeysetLookupBatch::try_from_vec(missing) else {
+        assert_eq!(cached.len(), distinct_keyset_ids.len());
+        return Ok(cached);
+    };
+    let loaded = database::queries::keysets::find_by_keyset_ids(connection, &missing).await?;
+    assert!(loaded.len() <= missing.len());
+    if loaded.is_empty() {
+        return Ok(cached);
+    }
+    mint_keys.cache_metadata(&loaded);
+    let (refreshed, _) = mint_keys.cached_metadata(distinct_keyset_ids);
+    assert!(refreshed.len() >= cached.len());
+    assert!(refreshed.len() <= distinct_keyset_ids.len());
+    Ok(refreshed)
+}
+
+async fn try_mint_replay_on_connection(
+    connection: &mut database::ReadConnection<'_>,
+    quote_id: database::types::MintQuoteId,
+    staged: &StagedMint,
+) -> Result<Option<Vec<crate::swap::IssuedSignature>>, database::Error> {
+    let existing_signatures = database::queries::blind_signatures::find_by_blinded_messages(
+        connection,
+        &staged.blinded_messages,
+    )
+    .await?;
+    Ok(match_mint_replay(quote_id, staged.request_digest, &staged.outputs, &existing_signatures))
+}
+
 async fn mint_preflight(
     connection: &mut database::ReadConnection<'_>,
+    mint_keys: &crate::keysets::MintKeys,
     staged: &StagedMint,
 ) -> Result<PreflightOutcome, database::Error> {
     let Some(quote) =
@@ -850,108 +934,105 @@ async fn mint_preflight(
     else {
         return Ok(PreflightOutcome::Refused(MintOutcome::NotFound));
     };
+    assert_eq!(quote.core().quote_digest(), staged.quote_digest);
     if verify_quote_pubkey(&quote, &staged.quote_id_string, &staged.outputs, staged.signature)
         .is_err()
     {
         return Ok(PreflightOutcome::Refused(MintOutcome::InvalidSignature));
     }
-    let existing_signatures = database::queries::blind_signatures::find_by_blinded_messages(
-        connection,
-        &staged.blinded_messages,
-    )
-    .await?;
-    if let Some(replayed) = match_mint_replay(
-        quote.core().id(),
-        staged.request_digest,
-        &staged.outputs,
-        &existing_signatures,
-    ) {
-        return Ok(PreflightOutcome::Replayed(replayed));
-    }
+    let existing_signatures = if quote.amount_issued() > 0 {
+        let signatures = database::queries::blind_signatures::find_by_blinded_messages(
+            connection,
+            &staged.blinded_messages,
+        )
+        .await?;
+        if let Some(replayed) = match_mint_replay(
+            quote.core().id(),
+            staged.request_digest,
+            &staged.outputs,
+            &signatures,
+        ) {
+            return Ok(PreflightOutcome::Replayed(replayed));
+        }
+        signatures
+    } else {
+        Vec::new()
+    };
     let paid = match check_mintable(&quote, connection.now().get(), staged.output_sum) {
         Ok(paid) => paid,
-        Err(refused) => return Ok(PreflightOutcome::Refused(refused)),
+        Err(refused) => return Ok(PreflightOutcome::Refused(refused.into_outcome())),
     };
 
-    let keysets_list = database::queries::keysets::list(connection).await?;
-    let keysets: std::collections::HashMap<
-        database::queries::keysets::KeysetIdV2,
-        database::queries::keysets::Keyset,
-    > = keysets_list.into_iter().map(|keyset| (keyset.keyset_id(), keyset)).collect();
-
-    let mut output_keysets: Vec<database::queries::keysets::ActiveKeyset> =
-        Vec::with_capacity(staged.outputs.len());
+    let mut distinct_keyset_ids = Vec::new();
+    let mut seen_keyset_ids = std::collections::HashSet::new();
     for output in staged.outputs.iter() {
         let Ok(keyset_id) = database::queries::keysets::KeysetIdV2::try_from(output.keyset_id)
         else {
             return Ok(PreflightOutcome::Refused(MintOutcome::UnknownKeyset));
         };
+        if seen_keyset_ids.insert(keyset_id) {
+            distinct_keyset_ids.push(keyset_id);
+        }
+    }
+    assert_eq!(distinct_keyset_ids.len(), seen_keyset_ids.len());
+    let distinct_keyset_ids = KeysetLookupBatch::try_from_vec(distinct_keyset_ids)
+        .unwrap_or_else(|_| unreachable!("staged.outputs is non-empty and bounded"));
+    let keysets = resolve_keyset_metadata(connection, mint_keys, &distinct_keyset_ids).await?;
+
+    let mut output_keyset: Option<database::queries::keysets::ActiveKeyset> = None;
+    for &keyset_id in distinct_keyset_ids.iter() {
         let Some(keyset) = keysets.get(&keyset_id).copied() else {
             return Ok(PreflightOutcome::Refused(MintOutcome::UnknownKeyset));
         };
-        let database::queries::keysets::Keyset::Active(active) = keyset else {
+        let crate::keysets::CachedKeyset::Active(active) = keyset else {
             return Ok(PreflightOutcome::Refused(MintOutcome::InactiveKeyset));
         };
-        if let Some(first) = output_keysets.first()
-            && first.unit() != active.unit()
-        {
+        if let Some(first) = output_keyset {
+            assert_ne!(
+                first.unit(),
+                active.unit(),
+                "keysets_one_active_per_unit: two active keysets share unit {}",
+                active.unit()
+            );
             return Ok(PreflightOutcome::Refused(MintOutcome::MultipleUnits));
         }
-        output_keysets.push(active);
+        output_keyset = Some(active);
     }
-    let output_keysets = crate::swap::SwapBatch::try_from_vec(output_keysets)
-        .unwrap_or_else(|_| unreachable!("output_keysets came from SwapBatch"));
-    assert_eq!(output_keysets.len(), staged.outputs.len());
-    if output_keysets.first().unit() != paid.core().unit() {
+    let output_keyset =
+        output_keyset.unwrap_or_else(|| unreachable!("distinct_keyset_ids is non-empty"));
+    if output_keyset.unit() != paid.core().unit() {
         return Ok(PreflightOutcome::Refused(MintOutcome::UnitMismatch));
     }
 
     if !existing_signatures.is_empty() {
         return Ok(PreflightOutcome::Refused(MintOutcome::AlreadySigned));
     }
-    let pending_change = database::queries::melt_quotes::find_change_outputs_by_blinded_messages(
-        connection,
-        &staged.blinded_messages,
-    )
-    .await?;
-    if !pending_change.is_empty() {
-        return Ok(PreflightOutcome::Refused(MintOutcome::OutputsPending));
-    }
 
-    Ok(PreflightOutcome::Ready(output_keysets))
+    Ok(PreflightOutcome::Ready(output_keyset))
 }
 
 fn mint_sign(
     mint_keys: &crate::keysets::MintKeys,
     staged: &StagedMint,
-    output_keysets: &crate::swap::SwapBatch<database::queries::keysets::ActiveKeyset>,
+    output_keyset: database::queries::keysets::ActiveKeyset,
 ) -> Result<SignedMint, MintError> {
-    assert_eq!(output_keysets.len(), staged.outputs.len());
-
-    let mut derived_cache: std::collections::HashMap<
-        database::queries::keysets::KeysetIdV2,
-        std::sync::Arc<crate::keysets::DerivedKeyset>,
-    > = std::collections::HashMap::new();
-    let mut output_keyset_ids = Vec::with_capacity(output_keysets.len());
-    for active in output_keysets.iter() {
-        if let std::collections::hash_map::Entry::Vacant(vacant) =
-            derived_cache.entry(active.keyset_id())
-        {
-            let derived = mint_keys.active_keyset_for(active).map_err(MintError::Derivation)?;
-            vacant.insert(derived);
-            output_keyset_ids.push(active.keyset_id());
-        }
-    }
+    let output_derived =
+        mint_keys.active_keyset_for(&output_keyset).map_err(MintError::Derivation)?;
 
     let sign_workers = crate::swap::available_batch_workers(staged.outputs.len());
-    let crate::swap::SignedOutputs { mut new_signatures, issued } = crate::swap::sign_outputs(
-        &staged.outputs,
-        output_keysets,
-        &derived_cache,
-        sign_workers,
-        |output| (output.amount, output.blinded_message),
-    )
-    .map_err(MintError::Dleq)?;
+    let crate::swap::SignedOutputs { mut new_signatures, issued } =
+        crate::swap::sign_outputs_for_keyset(
+            &staged.outputs,
+            &output_keyset,
+            &output_derived,
+            sign_workers,
+            |output| crate::swap::OutputToSign {
+                amount: output.amount,
+                keyset_id: output.keyset_id,
+                blinded_message: output.blinded_message,
+            },
+        )
+        .map_err(MintError::Dleq)?;
     new_signatures
         .sort_unstable_by_key(|signature| signature.blinded_message().to_compressed_bytes());
 
@@ -967,7 +1048,7 @@ fn mint_sign(
         .unwrap_or_else(|| unreachable!("ARRAY_LENGTH_MAX * DENOMINATION_MAX fits in u64"));
     assert_eq!(signatures_sum, staged.output_sum);
 
-    Ok(SignedMint { commit: MintCommit { new_signatures, output_keyset_ids }, issued })
+    Ok(SignedMint { commit: MintCommit { new_signatures, output_keyset }, issued })
 }
 
 async fn mint_commit(
@@ -975,46 +1056,33 @@ async fn mint_commit(
     staged: &StagedMint,
     commit: &MintCommit,
 ) -> Result<CommitOutcome, database::Error> {
+    assert_eq!(commit.new_signatures.len(), staged.outputs.len());
     let Some(quote) =
         database::queries::mint_quotes::find_by_digest(connection, staged.quote_digest).await?
     else {
-        return Ok(CommitOutcome::Refused(MintOutcome::NotFound));
+        return Ok(CommitOutcome::Refused(CommitRefusal::NotFound));
     };
-    let existing_signatures = database::queries::blind_signatures::find_by_blinded_messages(
-        connection,
-        &staged.blinded_messages,
-    )
-    .await?;
-    if let Some(replayed) = match_mint_replay(
-        quote.core().id(),
-        staged.request_digest,
-        &staged.outputs,
-        &existing_signatures,
-    ) {
-        return Ok(CommitOutcome::Replayed(replayed));
-    }
+    assert_eq!(quote.core().quote_digest(), staged.quote_digest);
     let paid = match check_mintable(&quote, connection.now().get(), staged.output_sum) {
         Ok(paid) => paid,
-        Err(refused) => return Ok(CommitOutcome::Refused(refused)),
+        Err(refused) => {
+            if let Some(replayed) =
+                try_mint_replay_on_connection(connection, quote.core().id(), staged).await?
+            {
+                return Ok(CommitOutcome::Replayed(replayed));
+            }
+            return Ok(CommitOutcome::Refused(CommitRefusal::Mintable(refused)));
+        },
     };
+    assert_eq!(paid.core().unit(), commit.output_keyset.unit());
 
-    let active_keysets = database::queries::keysets::list_active(connection).await?;
-    for required_id in &commit.output_keyset_ids {
-        if !active_keysets.iter().any(|active| active.keyset_id() == *required_id) {
-            return Ok(CommitOutcome::Refused(MintOutcome::InactiveKeyset));
+    if !database::queries::keysets::is_active(connection, commit.output_keyset.id()).await? {
+        if let Some(replayed) =
+            try_mint_replay_on_connection(connection, quote.core().id(), staged).await?
+        {
+            return Ok(CommitOutcome::ReplayedAfterRotation(replayed));
         }
-    }
-
-    if !existing_signatures.is_empty() {
-        return Ok(CommitOutcome::Refused(MintOutcome::AlreadySigned));
-    }
-    let pending_change = database::queries::melt_quotes::find_change_outputs_by_blinded_messages(
-        connection,
-        &staged.blinded_messages,
-    )
-    .await?;
-    if !pending_change.is_empty() {
-        return Ok(CommitOutcome::Refused(MintOutcome::OutputsPending));
+        return Ok(CommitOutcome::InactiveKeyset);
     }
 
     database::queries::blind_signatures::insert_batch(
@@ -1057,24 +1125,31 @@ pub async fn mint(
     };
 
     let staged_for_preflight = std::sync::Arc::clone(&staged);
+    let mint_keys_for_preflight = std::sync::Arc::clone(mint_keys);
     let preflight = database
-        .read(async move |connection| mint_preflight(connection, &staged_for_preflight).await)
+        .read(async move |connection| {
+            mint_preflight(connection, &mint_keys_for_preflight, &staged_for_preflight).await
+        })
         .await
         .map_err(MintError::Database)?;
-    let output_keysets = match preflight {
-        PreflightOutcome::Ready(output_keysets) => output_keysets,
-        PreflightOutcome::Replayed(signatures) => return Ok(MintOutcome::Minted(signatures)),
+    let output_keyset = match preflight {
+        PreflightOutcome::Ready(output_keyset) => output_keyset,
+        PreflightOutcome::Replayed(signatures) => {
+            assert_eq!(signatures.len(), outputs_count);
+            return Ok(MintOutcome::Minted(signatures));
+        },
         PreflightOutcome::Refused(outcome) => return Ok(outcome),
     };
 
     let owned_mint_keys = std::sync::Arc::clone(mint_keys);
     let staged_for_sign = std::sync::Arc::clone(&staged);
     let SignedMint { commit, issued } = crate::admins::off_the_workers(move || {
-        mint_sign(&owned_mint_keys, &staged_for_sign, &output_keysets)
+        mint_sign(&owned_mint_keys, &staged_for_sign, output_keyset)
     })
     .await
     .map_err(|cancelled| MintError::CryptoCancelled(cancelled.0))??;
 
+    let output_keyset_id = commit.output_keyset.keyset_id();
     let staged_for_commit = std::sync::Arc::clone(&staged);
     let written = database
         .write(async move |connection| mint_commit(connection, &staged_for_commit, &commit).await)
@@ -1085,8 +1160,20 @@ pub async fn mint(
             assert_eq!(issued.len(), outputs_count);
             Ok(MintOutcome::Minted(issued))
         },
-        Ok(CommitOutcome::Replayed(signatures)) => Ok(MintOutcome::Minted(signatures)),
-        Ok(CommitOutcome::Refused(outcome)) => Ok(outcome),
+        Ok(CommitOutcome::Replayed(signatures)) => {
+            assert_eq!(signatures.len(), outputs_count);
+            Ok(MintOutcome::Minted(signatures))
+        },
+        Ok(CommitOutcome::ReplayedAfterRotation(signatures)) => {
+            assert_eq!(signatures.len(), outputs_count);
+            mint_keys.mark_inactive_metadata(output_keyset_id);
+            Ok(MintOutcome::Minted(signatures))
+        },
+        Ok(CommitOutcome::InactiveKeyset) => {
+            mint_keys.mark_inactive_metadata(output_keyset_id);
+            Ok(MintOutcome::InactiveKeyset)
+        },
+        Ok(CommitOutcome::Refused(refusal)) => Ok(refusal.into_outcome()),
         Err(error) => match error.unique_violation_constraint() {
             Some(database::queries::blind_signatures::BLINDED_MESSAGES_PRIMARY_KEY_CONSTRAINT) => {
                 let staged_for_conflict = std::sync::Arc::clone(&staged);
@@ -1597,6 +1684,22 @@ mod tests {
                 &mint_keys,
                 quote_id,
                 batch(vec![unknown_keyset_output]),
+                None,
+            )
+            .await
+            .unwrap(),
+            crate::mint::MintOutcome::UnknownKeyset
+        );
+
+        let unknown_v2_keyset_id =
+            cashu::KeysetId::from_hex(&format!("01{}", "ff".repeat(32))).unwrap();
+        let (unknown_v2_output, _, _) = make_output(unknown_v2_keyset_id, 4, "unknown-v2-ks");
+        assert_eq!(
+            crate::mint::mint(
+                &database,
+                &mint_keys,
+                quote_id,
+                batch(vec![unknown_v2_output]),
                 None,
             )
             .await
@@ -2516,5 +2619,522 @@ mod tests {
 
         assert_eq!(read_metric(), [2]);
         meters.shutdown().unwrap();
+    }
+
+    async fn create_paid_quote(
+        database: &database::Pool,
+        amount: u64,
+        index: usize,
+    ) -> crate::mint::QuoteId {
+        let (quote_id, payment_hash) = create_unpaid_quote(database, amount, index).await;
+        let settle_index =
+            database::types::PositiveBigint::try_from(i64::try_from(index + 1).unwrap()).unwrap();
+        let settled = crate::mint::paid(
+            database,
+            vec![crate::mint::SettledInvoice {
+                payment_hash,
+                amount_paid_satoshis: amount,
+                settle_index,
+            }],
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(settled.credited, 1);
+        quote_id
+    }
+
+    async fn count_mint_statements(
+        database_url: &str,
+        mint_keys: &std::sync::Arc<crate::keysets::MintKeys>,
+        quote_id: crate::mint::QuoteId,
+        output: crate::swap::BlindedMessageInput,
+    ) -> (crate::mint::MintOutcome, u64) {
+        let exporter = opentelemetry_sdk::metrics::InMemoryMetricExporter::default();
+        let reader = opentelemetry_sdk::metrics::PeriodicReader::builder(exporter.clone()).build();
+        let meters =
+            opentelemetry_sdk::metrics::SdkMeterProvider::builder().with_reader(reader).build();
+        opentelemetry::global::set_meter_provider(meters.clone());
+
+        let measure_pool = database::testing::pool(
+            database_url,
+            std::num::NonZeroU16::new(2).unwrap(),
+            CONNECTION_WAIT_MAX,
+        )
+        .unwrap();
+        let outcome =
+            crate::mint::mint(&measure_pool, mint_keys, quote_id, batch(vec![output]), None)
+                .await
+                .unwrap();
+
+        meters.force_flush().unwrap();
+        let finished = exporter.get_finished_metrics().unwrap();
+        let last = finished.last().expect("measure_pool must emit metrics");
+        let operations: u64 = last
+            .scope_metrics()
+            .flat_map(opentelemetry_sdk::metrics::data::ScopeMetrics::metrics)
+            .filter(|metric| metric.name() == "db.client.operation.duration")
+            .flat_map(|metric| {
+                let opentelemetry_sdk::metrics::data::AggregatedMetrics::F64(
+                    opentelemetry_sdk::metrics::data::MetricData::Histogram(histogram),
+                ) = metric.data()
+                else {
+                    panic!("db.client.operation.duration is an f64 histogram");
+                };
+                histogram
+                    .data_points()
+                    .map(opentelemetry_sdk::metrics::data::HistogramDataPoint::count)
+                    .collect::<Vec<_>>()
+            })
+            .sum();
+        meters.shutdown().unwrap();
+        (outcome, operations)
+    }
+
+    #[tokio::test]
+    async fn warm_cache_mint_runs_seven_statements_and_cold_cache_falls_back_to_lookup() {
+        let (test_database, seed_pool, warm_keys, keyset) = setup(2).await;
+        let quote_warm = create_paid_quote(&seed_pool, 8, 1).await;
+        let quote_cold_first = create_paid_quote(&seed_pool, 8, 2).await;
+        let quote_cold_second = create_paid_quote(&seed_pool, 8, 3).await;
+
+        let (warm_out, _, _) = make_output(keyset.keyset_id().get(), 8, "warm-stmt");
+        let (warm_outcome, warm_ops) =
+            count_mint_statements(test_database.url(), &warm_keys, quote_warm, warm_out).await;
+        assert!(matches!(warm_outcome, crate::mint::MintOutcome::Minted(_)));
+        assert_eq!(warm_ops, 7);
+
+        let cold_keys =
+            std::sync::Arc::new(crate::keysets::MintKeys::new(cashu::testing::seed()).unwrap());
+        let (_, missing_before) = cold_keys.cached_metadata(&[keyset.keyset_id()]);
+        assert_eq!(missing_before, vec![keyset.keyset_id()]);
+
+        let (cold_out_first, _, _) = make_output(keyset.keyset_id().get(), 8, "cold-stmt-1");
+        let (cold_outcome_first, cold_ops_first) = count_mint_statements(
+            test_database.url(),
+            &cold_keys,
+            quote_cold_first,
+            cold_out_first,
+        )
+        .await;
+        assert!(matches!(cold_outcome_first, crate::mint::MintOutcome::Minted(_)));
+        assert_eq!(cold_ops_first, 8);
+
+        let (cached_after, missing_after) = cold_keys.cached_metadata(&[keyset.keyset_id()]);
+        assert_eq!(missing_after, Vec::new());
+        assert!(matches!(
+            cached_after.get(&keyset.keyset_id()),
+            Some(crate::keysets::CachedKeyset::Active(_))
+        ));
+
+        let (cold_out_second, _, _) = make_output(keyset.keyset_id().get(), 8, "cold-stmt-2");
+        let (cold_outcome_second, cold_ops_second) = count_mint_statements(
+            test_database.url(),
+            &cold_keys,
+            quote_cold_second,
+            cold_out_second,
+        )
+        .await;
+        assert!(matches!(cold_outcome_second, crate::mint::MintOutcome::Minted(_)));
+        assert_eq!(cold_ops_second, 7);
+    }
+
+    #[tokio::test]
+    async fn cross_instance_keyset_deactivation_invalidates_cache_and_preserves_replay() {
+        let setup = crate::admin_sessions::tests::setup().await;
+        let database = setup.database.clone();
+        let mint_keys =
+            std::sync::Arc::new(crate::keysets::MintKeys::new(cashu::testing::seed()).unwrap());
+        let crate::keysets::BootOutcome::CreatedInitial(keyset) =
+            crate::keysets::boot(&database, &mint_keys).await.unwrap()
+        else {
+            panic!("expected initial keyset");
+        };
+
+        let quote_partial = create_paid_quote(&database, 8, 1).await;
+        let quote_stale = create_paid_quote(&database, 8, 2).await;
+        let quote_after_invalidation = create_paid_quote(&database, 8, 3).await;
+
+        let (partial_out, _, _) = make_output(keyset.keyset_id().get(), 4, "rot-partial");
+        let crate::mint::MintOutcome::Minted(partial_sigs) =
+            crate::mint::mint(&database, &mint_keys, quote_partial, batch(vec![partial_out]), None)
+                .await
+                .unwrap()
+        else {
+            panic!("expected Minted");
+        };
+
+        let first_admin = crate::admin_permissions::tests::first(&setup).await;
+        let operator =
+            crate::admin_permissions::tests::other(&setup, "op-mint-rot@example.com").await;
+        let (cipher, indexes) = (seal::testing::cipher(), blind_index::testing::indexes());
+        let relying_party = crate::admin_step_up::tests::relying_party();
+        let step_up_keys = crate::admin_step_up::Keys {
+            hasher: &setup.hasher,
+            cipher: &cipher,
+            indexes: &indexes,
+            relying_party: &relying_party,
+        };
+        let proof = || {
+            crate::admin_step_up::Proof::Password(crate::admin_step_up::Credentials {
+                password: password::Password::try_from(
+                    crate::admin_sessions::tests::NEW.to_owned(),
+                )
+                .unwrap(),
+                offered: crate::admin_totp::Offered::Nothing,
+                client_address: crate::admin_sessions::tests::client_address(),
+            })
+        };
+        assert_eq!(
+            crate::admin_permissions::grant(
+                &database,
+                &step_up_keys,
+                &first_admin.token,
+                proof(),
+                crate::admin_permissions::Grant {
+                    admin: operator.public_id,
+                    permission: crate::admin_permissions::Permission::ROTATE_KEYSET,
+                    expiry: database::queries::admin_user_permissions::Expiry::Never,
+                },
+            )
+            .await
+            .unwrap(),
+            crate::admin_permissions::GrantOutcome::Granted
+        );
+        let replica_keys =
+            std::sync::Arc::new(crate::keysets::MintKeys::new(cashu::testing::seed()).unwrap());
+        let crate::keysets::RotateOutcome::Rotated(_) = crate::keysets::rotate(
+            &database,
+            &step_up_keys,
+            &replica_keys,
+            &operator.token,
+            proof(),
+            crate::keysets::Rotate {
+                unit: database::queries::keysets::MintUnit::Sat,
+                input_fee_parts_per_thousand:
+                    database::queries::keysets::InputFeePartsPerThousand::ZERO,
+                expected_active_keyset_id: keyset.keyset_id(),
+            },
+        )
+        .await
+        .unwrap() else {
+            panic!("expected Rotated");
+        };
+
+        let (cached_before, _) = mint_keys.cached_metadata(&[keyset.keyset_id()]);
+        assert!(matches!(
+            cached_before.get(&keyset.keyset_id()),
+            Some(crate::keysets::CachedKeyset::Active(_))
+        ));
+
+        let (stale_out, _, _) = make_output(keyset.keyset_id().get(), 8, "rot-stale");
+        assert_eq!(
+            crate::mint::mint(&database, &mint_keys, quote_stale, batch(vec![stale_out]), None)
+                .await
+                .unwrap(),
+            crate::mint::MintOutcome::InactiveKeyset
+        );
+
+        let (cached_after, missing_after) = mint_keys.cached_metadata(&[keyset.keyset_id()]);
+        assert_eq!(missing_after, Vec::new());
+        assert!(matches!(
+            cached_after.get(&keyset.keyset_id()),
+            Some(crate::keysets::CachedKeyset::Inactive(_))
+        ));
+
+        let (after_out, _, _) = make_output(keyset.keyset_id().get(), 8, "rot-after-inv");
+        assert_eq!(
+            crate::mint::mint(
+                &database,
+                &mint_keys,
+                quote_after_invalidation,
+                batch(vec![after_out]),
+                None,
+            )
+            .await
+            .unwrap(),
+            crate::mint::MintOutcome::InactiveKeyset
+        );
+
+        assert_eq!(
+            crate::mint::mint(
+                &database,
+                &mint_keys,
+                quote_partial,
+                batch(vec![partial_out]),
+                None,
+            )
+            .await
+            .unwrap(),
+            crate::mint::MintOutcome::Minted(partial_sigs.clone())
+        );
+
+        let crate::mint::StageOutcome::Staged(staged_replay) =
+            crate::mint::stage_mint(quote_partial, batch(vec![partial_out]), None)
+        else {
+            panic!("expected Staged");
+        };
+        let signed_replay = crate::mint::mint_sign(&mint_keys, &staged_replay, keyset).unwrap();
+        let commit_replay = database
+            .write(async move |connection| {
+                crate::mint::mint_commit(connection, &staged_replay, &signed_replay.commit).await
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            commit_replay,
+            crate::mint::CommitOutcome::ReplayedAfterRotation(signatures)
+                if signatures == partial_sigs
+        ));
+
+        let (oversized_out, _, _) = make_output(keyset.keyset_id().get(), 8, "commit-unbalanced");
+        let crate::mint::StageOutcome::Staged(staged_unbalanced) =
+            crate::mint::stage_mint(quote_partial, batch(vec![oversized_out]), None)
+        else {
+            panic!("expected Staged");
+        };
+        let signed_unbalanced =
+            crate::mint::mint_sign(&mint_keys, &staged_unbalanced, keyset).unwrap();
+        let commit_unbalanced = database
+            .write(async move |connection| {
+                crate::mint::mint_commit(connection, &staged_unbalanced, &signed_unbalanced.commit)
+                    .await
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            commit_unbalanced,
+            crate::mint::CommitOutcome::Refused(crate::mint::CommitRefusal::Mintable(
+                crate::mint::MintableRefusal::Unbalanced
+            ))
+        ));
+        assert_eq!(
+            crate::mint::CommitRefusal::Mintable(crate::mint::MintableRefusal::Unbalanced)
+                .into_outcome(),
+            crate::mint::MintOutcome::Unbalanced
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn nut19_replays_concurrent_races_and_nut08_conflicts_on_unissued_quotes() {
+        let (test_database, database, mint_keys, keyset) = setup(8).await;
+
+        let quote_full_race = create_paid_quote(&database, 8, 1).await;
+        let (full_race_out, _, _) = make_output(keyset.keyset_id().get(), 8, "full-race-replay");
+        let workers = 4;
+        let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(workers));
+        let mut full_tasks = tokio::task::JoinSet::new();
+        for _ in 0..workers {
+            let database = database.clone();
+            let mint_keys = std::sync::Arc::clone(&mint_keys);
+            let barrier = std::sync::Arc::clone(&barrier);
+            full_tasks.spawn(async move {
+                barrier.wait().await;
+                crate::mint::mint(
+                    &database,
+                    &mint_keys,
+                    quote_full_race,
+                    batch(vec![full_race_out]),
+                    None,
+                )
+                .await
+                .unwrap()
+            });
+        }
+        let mut full_results = Vec::with_capacity(workers);
+        while let Some(result) = full_tasks.join_next().await {
+            let crate::mint::MintOutcome::Minted(sigs) = result.unwrap() else {
+                panic!("expected Minted for concurrent full-quote replay");
+            };
+            full_results.push(sigs);
+        }
+        for sigs in &full_results[1..] {
+            assert_eq!(sigs, &full_results[0]);
+        }
+        let crate::mint::FindQuoteOutcome::Found(full_quote) =
+            crate::mint::find_quote(&database, quote_full_race).await.unwrap()
+        else {
+            panic!("expected quote");
+        };
+        assert_eq!(full_quote.amount_issued(), 8);
+
+        let quote_partial_race = create_paid_quote(&database, 10, 2).await;
+        let (partial_race_out, _, _) =
+            make_output(keyset.keyset_id().get(), 4, "partial-race-replay");
+        let partial_barrier = std::sync::Arc::new(tokio::sync::Barrier::new(workers));
+        let mut partial_tasks = tokio::task::JoinSet::new();
+        for _ in 0..workers {
+            let database = database.clone();
+            let mint_keys = std::sync::Arc::clone(&mint_keys);
+            let barrier = std::sync::Arc::clone(&partial_barrier);
+            partial_tasks.spawn(async move {
+                barrier.wait().await;
+                crate::mint::mint(
+                    &database,
+                    &mint_keys,
+                    quote_partial_race,
+                    batch(vec![partial_race_out]),
+                    None,
+                )
+                .await
+                .unwrap()
+            });
+        }
+        let mut partial_results = Vec::with_capacity(workers);
+        while let Some(result) = partial_tasks.join_next().await {
+            let crate::mint::MintOutcome::Minted(sigs) = result.unwrap() else {
+                panic!("expected Minted for concurrent partial-quote replay");
+            };
+            partial_results.push(sigs);
+        }
+        for sigs in &partial_results[1..] {
+            assert_eq!(sigs, &partial_results[0]);
+        }
+        let crate::mint::FindQuoteOutcome::Found(partial_quote) =
+            crate::mint::find_quote(&database, quote_partial_race).await.unwrap()
+        else {
+            panic!("expected quote");
+        };
+        assert_eq!(partial_quote.amount_issued(), 4);
+
+        let (rest_out, _, _) = make_output(keyset.keyset_id().get(), 4, "partial-race-rest");
+        let crate::mint::MintOutcome::Minted(rest_sigs) = crate::mint::mint(
+            &database,
+            &mint_keys,
+            quote_partial_race,
+            batch(vec![rest_out]),
+            None,
+        )
+        .await
+        .unwrap() else {
+            panic!("expected Minted");
+        };
+        assert_eq!(
+            crate::mint::mint(
+                &database,
+                &mint_keys,
+                quote_partial_race,
+                batch(vec![partial_race_out]),
+                None,
+            )
+            .await
+            .unwrap(),
+            crate::mint::MintOutcome::Minted(partial_results[0].clone())
+        );
+        assert_eq!(
+            crate::mint::mint(
+                &database,
+                &mint_keys,
+                quote_partial_race,
+                batch(vec![rest_out]),
+                None,
+            )
+            .await
+            .unwrap(),
+            crate::mint::MintOutcome::Minted(rest_sigs)
+        );
+
+        let quote_unissued = create_paid_quote(&database, 8, 3).await;
+        assert_eq!(
+            crate::mint::mint(
+                &database,
+                &mint_keys,
+                quote_unissued,
+                batch(vec![full_race_out]),
+                None,
+            )
+            .await
+            .unwrap(),
+            crate::mint::MintOutcome::AlreadySigned
+        );
+        let crate::mint::FindQuoteOutcome::Found(still_unissued) =
+            crate::mint::find_quote(&database, quote_unissued).await.unwrap()
+        else {
+            panic!("expected quote");
+        };
+        assert_eq!(still_unissued.amount_issued(), 0);
+
+        let (pending_change_out, _, _) =
+            make_output(keyset.keyset_id().get(), 4, "unissued-pending-change");
+        let (client, connection) =
+            tokio_postgres::connect(test_database.url(), tokio_postgres::NoTls).await.unwrap();
+        let connection_task = tokio::spawn(async move {
+            connection.await.unwrap();
+        });
+        let melt_quote_id: i64 = client
+            .query_one(
+                "INSERT INTO melt_quotes (
+                   quote_sha256, unit, amount, fee_reserve, request, payment_hash,
+                   created_at, expires_at, state_version
+                 ) VALUES ($1::bytea, 'sat', 8, 2, 'lnbc80n1p0pend', $2::bytea,
+                   now(), now() + INTERVAL '10 minutes', 0)
+                 RETURNING id",
+                &[&[0xaa_u8; 32].as_slice(), &[0xbb_u8; 32].as_slice()],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        client
+            .execute(
+                "INSERT INTO blinded_messages (blinded_message) VALUES ($1::bytea)",
+                &[&pending_change_out.blinded_message.to_compressed_bytes().as_slice()],
+            )
+            .await
+            .unwrap();
+        client
+            .execute(
+                "INSERT INTO melt_change_outputs (
+                   melt_quote_id, slot, blinded_message, keyset_id
+                 ) VALUES ($1, 1, $2::bytea, $3)",
+                &[
+                    &melt_quote_id,
+                    &pending_change_out.blinded_message.to_compressed_bytes().as_slice(),
+                    &*keyset.id(),
+                ],
+            )
+            .await
+            .unwrap();
+        drop(client);
+        connection_task.await.unwrap();
+
+        assert_eq!(
+            crate::mint::mint(
+                &database,
+                &mint_keys,
+                quote_unissued,
+                batch(vec![pending_change_out]),
+                None,
+            )
+            .await
+            .unwrap(),
+            crate::mint::MintOutcome::OutputsPending
+        );
+
+        let (signed_four, _, _) = make_output(keyset.keyset_id().get(), 4, "already-signed-4");
+        let quote_seed = create_paid_quote(&database, 4, 4).await;
+        assert!(matches!(
+            crate::mint::mint(&database, &mint_keys, quote_seed, batch(vec![signed_four]), None)
+                .await
+                .unwrap(),
+            crate::mint::MintOutcome::Minted(_)
+        ));
+        assert_eq!(
+            crate::mint::mint(
+                &database,
+                &mint_keys,
+                quote_unissued,
+                batch(vec![pending_change_out, signed_four]),
+                None,
+            )
+            .await
+            .unwrap(),
+            crate::mint::MintOutcome::AlreadySigned
+        );
+        let crate::mint::FindQuoteOutcome::Found(still_unissued_after) =
+            crate::mint::find_quote(&database, quote_unissued).await.unwrap()
+        else {
+            panic!("expected quote");
+        };
+        assert_eq!(still_unissued_after.amount_issued(), 0);
     }
 }

@@ -594,8 +594,33 @@ pub enum End {
     Gone,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EndWithoutIdle {
+    Last,
+    Stopped,
+    Gone,
+}
+
 impl<W: Watch> Watcher<W> {
+    #[must_use]
+    pub fn is_last(&self) -> bool {
+        matches!(self.sent, Sent::Last)
+    }
+
     pub async fn next(&mut self) -> Result<W::Value, End> {
+        self.next_with_idle(true).await
+    }
+
+    pub async fn next_without_idle(&mut self) -> Result<W::Value, EndWithoutIdle> {
+        self.next_with_idle(false).await.map_err(|end| match end {
+            End::Last => EndWithoutIdle::Last,
+            End::Stopped => EndWithoutIdle::Stopped,
+            End::Gone => EndWithoutIdle::Gone,
+            End::Idle => unreachable!("next_without_idle does not enforce an idle deadline"),
+        })
+    }
+
+    async fn next_with_idle(&mut self, enforce_idle: bool) -> Result<W::Value, End> {
         let Sent::Upto { version: sent, idle_until } = self.sent else {
             return Err(End::Last);
         };
@@ -618,14 +643,25 @@ impl<W: Watch> Watcher<W> {
                 return Ok(newer.value);
             }
             assert!(!woken, "a watcher woke with no newer value");
-            tokio::select! {
-                biased;
-                () = stop.closed() => return Err(End::Stopped),
-                () = tokio::time::sleep_until(idle_until) => return Err(End::Idle),
-                changed = receiver.changed() => {
-                    changed.unwrap_or_else(|_| unreachable!("a sender outlives its watchers"));
-                    woken = true;
-                },
+            if enforce_idle {
+                tokio::select! {
+                    biased;
+                    () = stop.closed() => return Err(End::Stopped),
+                    () = tokio::time::sleep_until(idle_until) => return Err(End::Idle),
+                    changed = receiver.changed() => {
+                        changed.unwrap_or_else(|_| unreachable!("a sender outlives its watchers"));
+                        woken = true;
+                    },
+                }
+            } else {
+                tokio::select! {
+                    biased;
+                    () = stop.closed() => return Err(End::Stopped),
+                    changed = receiver.changed() => {
+                        changed.unwrap_or_else(|_| unreachable!("a sender outlives its watchers"));
+                        woken = true;
+                    },
+                }
             }
         }
     }
