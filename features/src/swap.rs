@@ -590,33 +590,36 @@ fn verify_inputs(
     .all(std::convert::identity)
 }
 
-fn sign_output_chunk<T>(
+pub(crate) struct OutputToSign {
+    pub(crate) amount: database::queries::Denomination,
+    pub(crate) keyset_id: cashu::KeysetId,
+    pub(crate) blinded_message: cashu::Point,
+}
+
+fn sign_keyset_output_chunk<T>(
     outputs: &[T],
-    output_keysets: &[database::queries::keysets::ActiveKeyset],
-    derived_cache: &std::collections::HashMap<
-        database::queries::keysets::KeysetIdV2,
-        std::sync::Arc<crate::keysets::DerivedKeyset>,
-    >,
-    extract: &(impl Fn(&T) -> (database::queries::Denomination, cashu::Point) + Sync),
+    output_keyset: &database::queries::keysets::ActiveKeyset,
+    output_derived: &crate::keysets::DerivedKeyset,
+    extract: &(impl Fn(&T) -> OutputToSign + Sync),
 ) -> Result<SignedOutputChunk, cashu::DleqError> {
     assert!(!outputs.is_empty());
     assert!(outputs.len() <= crate::keysets::ARRAY_LENGTH_MAX_USIZE);
-    assert_eq!(outputs.len(), output_keysets.len());
     let mut new_signatures = Vec::with_capacity(outputs.len());
     let mut issued = Vec::with_capacity(outputs.len());
-    for (output, active) in outputs.iter().zip(output_keysets.iter()) {
-        let (amount, blinded_message) = extract(output);
-        let derived = &derived_cache[&active.keyset_id()];
-        let signed = cashu::sign_with_dleq_with_keypair(derived.keypair(amount), &blinded_message)?;
+    for output in outputs {
+        let OutputToSign { amount, keyset_id, blinded_message } = extract(output);
+        assert_eq!(keyset_id, output_keyset.keyset_id().get());
+        let signed =
+            cashu::sign_with_dleq_with_keypair(output_derived.keypair(amount), &blinded_message)?;
         new_signatures.push(database::queries::blind_signatures::NewBlindSignature::new(
-            active,
+            output_keyset,
             blinded_message,
             amount,
             signed,
         ));
         issued.push(IssuedSignature {
             amount,
-            keyset_id: active.keyset_id(),
+            keyset_id: output_keyset.keyset_id(),
             blinded_signature: signed.blinded_signature,
             dleq: signed.dleq,
         });
@@ -644,68 +647,19 @@ fn collect_signed_chunks(
     Ok(SignedOutputs { new_signatures, issued })
 }
 
-pub(crate) fn sign_outputs<T: Sync>(
+pub(crate) fn sign_outputs_for_keyset<T: Sync>(
     outputs: &SwapBatch<T>,
-    output_keysets: &SwapBatch<database::queries::keysets::ActiveKeyset>,
-    derived_cache: &std::collections::HashMap<
-        database::queries::keysets::KeysetIdV2,
-        std::sync::Arc<crate::keysets::DerivedKeyset>,
-    >,
-    workers: BatchWorkers,
-    extract: impl Fn(&T) -> (database::queries::Denomination, cashu::Point) + Sync,
-) -> Result<SignedOutputs, cashu::DleqError> {
-    let chunk_results =
-        run_chunks(outputs, output_keysets, workers, |outputs_chunk, keysets_chunk| {
-            sign_output_chunk(outputs_chunk, keysets_chunk, derived_cache, &extract)
-        });
-    collect_signed_chunks(outputs.len(), chunk_results)
-}
-
-fn sign_single_keyset_output_chunk(
-    outputs: &[StagedOutput],
-    output_keyset: &database::queries::keysets::ActiveKeyset,
-    output_derived: &crate::keysets::DerivedKeyset,
-) -> Result<SignedOutputChunk, cashu::DleqError> {
-    assert!(!outputs.is_empty());
-    assert!(outputs.len() <= crate::keysets::ARRAY_LENGTH_MAX_USIZE);
-    let mut new_signatures = Vec::with_capacity(outputs.len());
-    let mut issued = Vec::with_capacity(outputs.len());
-    for staged_output in outputs {
-        assert_eq!(staged_output.keyset_id, output_keyset.keyset_id());
-        let signed = cashu::sign_with_dleq_with_keypair(
-            output_derived.keypair(staged_output.amount),
-            &staged_output.blinded_message,
-        )?;
-        new_signatures.push(database::queries::blind_signatures::NewBlindSignature::new(
-            output_keyset,
-            staged_output.blinded_message,
-            staged_output.amount,
-            signed,
-        ));
-        issued.push(IssuedSignature {
-            amount: staged_output.amount,
-            keyset_id: output_keyset.keyset_id(),
-            blinded_signature: signed.blinded_signature,
-            dleq: signed.dleq,
-        });
-    }
-    assert_eq!(new_signatures.len(), outputs.len());
-    assert_eq!(issued.len(), outputs.len());
-    Ok((new_signatures, issued))
-}
-
-fn sign_outputs_for_keyset(
-    outputs: &SwapBatch<StagedOutput>,
     output_keyset: &database::queries::keysets::ActiveKeyset,
     output_derived: &crate::keysets::DerivedKeyset,
     workers: BatchWorkers,
+    extract: impl Fn(&T) -> OutputToSign + Sync,
 ) -> Result<SignedOutputs, cashu::DleqError> {
     let chunk_results = run_batch_chunks(
         outputs.len(),
         workers,
         |chunk_size| outputs.chunks(chunk_size),
         |outputs_chunk| {
-            sign_single_keyset_output_chunk(outputs_chunk, output_keyset, output_derived)
+            sign_keyset_output_chunk(outputs_chunk, output_keyset, output_derived, &extract)
         },
     );
     collect_signed_chunks(outputs.len(), chunk_results)
@@ -788,9 +742,18 @@ fn verify_and_sign(
     };
 
     let sign_workers = available_batch_workers(staged.outputs.len());
-    let SignedOutputs { mut new_signatures, issued } =
-        sign_outputs_for_keyset(&staged.outputs, &output_keyset, &output_derived, sign_workers)
-            .map_err(SwapError::Dleq)?;
+    let SignedOutputs { mut new_signatures, issued } = sign_outputs_for_keyset(
+        &staged.outputs,
+        &output_keyset,
+        &output_derived,
+        sign_workers,
+        |output| OutputToSign {
+            amount: output.amount,
+            keyset_id: output.keyset_id.get(),
+            blinded_message: output.blinded_message,
+        },
+    )
+    .map_err(SwapError::Dleq)?;
 
     let mut new_proofs = SwapBatch::try_from_vec(new_proofs)
         .unwrap_or_else(|_| unreachable!("new_proofs came from SwapBatch"));
@@ -1237,7 +1200,7 @@ pub async fn watch_proof_state(
 pub async fn watch_proof_states(
     database: &database::Pool,
     hub: &crate::watch::Hub<ProofStateWatch>,
-    hashed_secrets: Vec<cashu::Point>,
+    hashed_secrets: crate::watch::KeyBatch<cashu::Point>,
 ) -> Result<crate::watch::OpenedMany<ProofStateWatch>, database::Error> {
     hub.open_many(database, hashed_secrets).await
 }

@@ -17,34 +17,13 @@ async fn run_command(
     stdin: &str,
 ) -> std::process::Output {
     let directory = crate::directory(name);
-    let [sensitive, regular, totp, admin_log, blind_index, mint_seed] = keys;
-    let mut command = crate::binary(
-        &directory,
-        &[
-            ("GRPC_SOCKET", "127.0.0.1:0"),
-            ("REST_SOCKET", "127.0.0.1:0"),
-            crate::ADMIN_SOCKET,
-            crate::ADMIN_SLOTS,
-            crate::ERROR_FLOOR,
-            crate::TRUSTED,
-            crate::RELYING_PARTY_ID,
-            crate::ORIGIN,
-            ("DATABASE_URL", database_url),
-            sensitive,
-            regular,
-            totp,
-            admin_log,
-            blind_index,
-            mint_seed,
-            crate::LND_ENDPOINT,
-            crate::LND_TLS_CERT,
-            crate::LND_MACAROON,
-            crate::LOG,
-            crate::VERSION,
-            crate::DRAIN,
-            crate::MIGRATE_WAIT,
-        ],
-    );
+    let [sensitive, regular, totp, admin_log, blind_index, _mint_seed] = keys;
+    let env: Vec<(&str, &str)> = if command_name == "create" {
+        vec![("DATABASE_URL", database_url), sensitive, regular, totp, admin_log, blind_index]
+    } else {
+        vec![("DATABASE_URL", database_url), blind_index]
+    };
+    let mut command = crate::binary(&directory, &env);
     command.args(["admin", command_name]);
     command
         .stdin(std::process::Stdio::piped())
@@ -107,8 +86,8 @@ async fn admin_create_makes_an_admin_and_shows_its_password_once() {
     let [(stored_id, hash, stored_host)] = <[_; 1]>::try_from(admins(&client).await).unwrap();
     assert_eq!(stored_id, public_id);
     assert_eq!(stored_host, host);
-    let kernel = std::fs::read_to_string("/proc/sys/kernel/hostname").unwrap();
-    assert_eq!(format!("{host}\n"), kernel);
+    let expected_host = gethostname::gethostname().into_string().unwrap();
+    assert_eq!(host, expected_host);
     assert_eq!(password.len(), password::GENERATED_CHARACTERS);
     assert!(!hash.contains(password));
 

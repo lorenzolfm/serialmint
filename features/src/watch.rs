@@ -111,6 +111,66 @@ pub const IDLE_MAX: std::time::Duration = std::time::Duration::from_mins(10);
 
 pub const READ_KEYS_MAX: usize = 100;
 
+const _: () = assert!(READ_KEYS_MAX > 0);
+const _: () = assert!(READ_KEYS_MAX <= 0xFFFF_FFFF);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyBatchError {
+    Empty,
+    TooMany { count: usize, max: usize },
+    Duplicate,
+}
+
+impl std::fmt::Display for KeyBatchError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Empty => formatter.write_str("watch key batch must not be empty"),
+            Self::TooMany { count, max } => {
+                write!(formatter, "watch key batch length {count} exceeds maximum {max}")
+            },
+            Self::Duplicate => formatter.write_str("watch key batch must contain unique keys"),
+        }
+    }
+}
+
+impl std::error::Error for KeyBatchError {}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyBatch<K>(Vec<K>);
+
+impl<K> KeyBatch<K> {
+    pub fn try_from_vec(keys: Vec<K>) -> Result<Self, KeyBatchError>
+    where
+        K: Eq + std::hash::Hash,
+    {
+        if keys.is_empty() {
+            return Err(KeyBatchError::Empty);
+        }
+        if keys.len() > READ_KEYS_MAX {
+            return Err(KeyBatchError::TooMany { count: keys.len(), max: READ_KEYS_MAX });
+        }
+        let mut seen = std::collections::HashSet::with_capacity(keys.len());
+        if !keys.iter().all(|key| seen.insert(key)) {
+            return Err(KeyBatchError::Duplicate);
+        }
+        Ok(Self(keys))
+    }
+
+    #[must_use]
+    pub fn len(&self) -> std::num::NonZeroUsize {
+        assert!(self.0.len() <= READ_KEYS_MAX);
+        std::num::NonZeroUsize::new(self.0.len())
+            .unwrap_or_else(|| unreachable!("KeyBatch is never empty"))
+    }
+
+    #[must_use]
+    pub fn into_vec(self) -> Vec<K> {
+        assert!(!self.0.is_empty());
+        assert!(self.0.len() <= READ_KEYS_MAX);
+        self.0
+    }
+}
+
 struct Bounds {
     stop: stop::Stop,
     streams: std::sync::Arc<tokio::sync::Semaphore>,
@@ -250,7 +310,7 @@ pub struct Permit<W: Watch> {
 }
 
 #[must_use]
-pub struct PermitBatch<W: Watch> {
+pub struct Permits<W: Watch> {
     hub: Hub<W>,
     permits: tokio::sync::OwnedSemaphorePermit,
 }
@@ -292,37 +352,32 @@ impl<W: Watch> Permit<W> {
     }
 }
 
-impl<W: Watch> PermitBatch<W> {
+impl<W: Watch> Permits<W> {
     pub async fn open_many(
         self,
         database: &database::Pool,
-        keys: Vec<W::Key>,
+        keys: KeyBatch<W::Key>,
     ) -> Result<OpenedMany<W>, database::Error> {
-        assert!(keys.len() <= READ_KEYS_MAX, "{} keys", keys.len());
         let Self { hub, mut permits } = self;
+        let asked = keys.len().get();
+        let keys = keys.into_vec();
+        assert_eq!(asked, keys.len());
         assert_eq!(
+            asked,
             permits.num_permits(),
-            keys.len(),
-            "{} permits for {} keys",
-            permits.num_permits(),
-            keys.len()
+            "{asked} keys for {} permits",
+            permits.num_permits()
         );
-        let mut unique = std::collections::HashSet::with_capacity(keys.len());
-        assert!(keys.iter().all(|key| unique.insert(key)), "duplicate key in open_many");
-        drop(unique);
         if hub.0.bounds.stop.is_closed() {
             return Ok(OpenedMany::Refused(Refused::Stopping));
         }
-        if keys.is_empty() {
-            return Ok(OpenedMany::Watching(Vec::new()));
-        }
-        let mut subscriptions = Vec::with_capacity(keys.len());
+        let mut subscriptions = Vec::with_capacity(asked);
         {
             let mut held = hub.0.lock();
             for key in &keys {
                 let permit = permits
                     .split(1)
-                    .unwrap_or_else(|| unreachable!("permit batch holds one permit per key"));
+                    .unwrap_or_else(|| unreachable!("acquired asked permits from semaphore"));
                 let receiver = held.subscribe(key.clone(), hub.0.bounds.streams_max);
                 subscriptions.push(Subscription {
                     hub: std::sync::Arc::clone(&hub.0),
@@ -332,40 +387,34 @@ impl<W: Watch> PermitBatch<W> {
                 });
             }
         }
+        assert_eq!(permits.num_permits(), 0);
+        drop(permits);
         let read_keys = keys.clone();
-        let read =
+        let mut values =
             database.read(async move |connection| W::read(connection, &read_keys).await).await?;
-        let mut found = std::collections::HashMap::with_capacity(read.len());
-        for (read_key, versioned) in read {
-            let previous = found.insert(read_key, versioned);
-            assert!(previous.is_none(), "a read gave the same key twice");
-        }
+        assert!(values.len() <= asked, "{} values of {asked} keys", values.len());
         let mut missing = false;
-        let mut ordered = Vec::with_capacity(keys.len());
+        let mut matched = Vec::with_capacity(asked);
         for key in &keys {
-            if let Some(versioned) = found.remove(key) {
-                ordered.push((key, versioned));
-            } else {
-                missing = true;
+            let found = values.iter().position(|(found, _)| found == key);
+            match found.map(|index| values.swap_remove(index).1) {
+                Some(versioned) => matched.push(versioned),
+                None => missing = true,
             }
         }
-        assert!(
-            found.is_empty(),
-            "a read of {} keys gave one that it wasn't asked for",
-            keys.len()
-        );
+        assert!(values.is_empty(), "a read of {asked} keys gave one that it wasn't asked for");
         if missing {
             return Ok(OpenedMany::NotFound);
         }
-        {
-            let held = hub.0.lock();
-            for (key, versioned) in ordered {
-                let Some(sender) = held.sender(key) else {
-                    unreachable!("a key is held while it has a watcher: {key:?}");
-                };
-                offer(sender, Some(versioned));
-            }
+        assert_eq!(matched.len(), asked);
+        let held = hub.0.lock();
+        for (key, versioned) in keys.iter().zip(matched) {
+            let Some(sender) = held.sender(key) else {
+                unreachable!("a key is held while it has a watcher: {key:?}");
+            };
+            offer(sender, Some(versioned));
         }
+        drop(held);
         let mut opened = Vec::with_capacity(subscriptions.len());
         for mut subscription in subscriptions {
             let first = match &*subscription.receiver().borrow_and_update() {
@@ -376,6 +425,7 @@ impl<W: Watch> PermitBatch<W> {
             let sent = Sent::after_sending::<W>(&first, hub.0.bounds.idle_max);
             opened.push((first.value, Watcher { subscription, sent }));
         }
+        assert_eq!(opened.len(), asked);
         Ok(OpenedMany::Watching(opened))
     }
 }
@@ -399,19 +449,21 @@ impl<W: Watch> Hub<W> {
         Ok(Permit { hub: self.clone(), permit })
     }
 
-    pub fn reserve_many(&self, count: usize) -> Result<PermitBatch<W>, Refused> {
-        assert!(count <= READ_KEYS_MAX, "{count} keys");
+    pub fn reserve_many(&self, count: std::num::NonZeroUsize) -> Result<Permits<W>, Refused> {
+        let count_usize = count.get();
+        assert!(count_usize <= READ_KEYS_MAX, "{count_usize} keys");
         let bounds = &self.0.bounds;
         if bounds.stop.is_closed() {
             return Err(Refused::Stopping);
         }
-        let permits =
-            u32::try_from(count).unwrap_or_else(|_| unreachable!("READ_KEYS_MAX fits in u32"));
-        let Ok(permits) = std::sync::Arc::clone(&bounds.streams).try_acquire_many_owned(permits)
+        let count_u32 = u32::try_from(count_usize)
+            .unwrap_or_else(|_| unreachable!("READ_KEYS_MAX fits in u32"));
+        let Ok(permits) = std::sync::Arc::clone(&bounds.streams).try_acquire_many_owned(count_u32)
         else {
             return Err(Refused::Full);
         };
-        Ok(PermitBatch { hub: self.clone(), permits })
+        assert_eq!(permits.num_permits(), count_usize);
+        Ok(Permits { hub: self.clone(), permits })
     }
 
     pub async fn open(
@@ -428,9 +480,8 @@ impl<W: Watch> Hub<W> {
     pub async fn open_many(
         &self,
         database: &database::Pool,
-        keys: Vec<W::Key>,
+        keys: KeyBatch<W::Key>,
     ) -> Result<OpenedMany<W>, database::Error> {
-        assert!(keys.len() <= READ_KEYS_MAX, "{} keys", keys.len());
         match self.reserve_many(keys.len()) {
             Ok(permits) => permits.open_many(database, keys).await,
             Err(refused) => Ok(OpenedMany::Refused(refused)),
@@ -615,8 +666,33 @@ pub enum End {
     Gone,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EndWithoutIdle {
+    Last,
+    Stopped,
+    Gone,
+}
+
 impl<W: Watch> Watcher<W> {
+    #[must_use]
+    pub fn is_last(&self) -> bool {
+        matches!(self.sent, Sent::Last)
+    }
+
     pub async fn next(&mut self) -> Result<W::Value, End> {
+        self.next_with_idle(true).await
+    }
+
+    pub async fn next_without_idle(&mut self) -> Result<W::Value, EndWithoutIdle> {
+        self.next_with_idle(false).await.map_err(|end| match end {
+            End::Last => EndWithoutIdle::Last,
+            End::Stopped => EndWithoutIdle::Stopped,
+            End::Gone => EndWithoutIdle::Gone,
+            End::Idle => unreachable!("next_without_idle does not enforce an idle deadline"),
+        })
+    }
+
+    async fn next_with_idle(&mut self, enforce_idle: bool) -> Result<W::Value, End> {
         let Sent::Upto { version: sent, idle_until } = self.sent else {
             return Err(End::Last);
         };
@@ -639,14 +715,25 @@ impl<W: Watch> Watcher<W> {
                 return Ok(newer.value);
             }
             assert!(!woken, "a watcher woke with no newer value");
-            tokio::select! {
-                biased;
-                () = stop.closed() => return Err(End::Stopped),
-                () = tokio::time::sleep_until(idle_until) => return Err(End::Idle),
-                changed = receiver.changed() => {
-                    changed.unwrap_or_else(|_| unreachable!("a sender outlives its watchers"));
-                    woken = true;
-                },
+            if enforce_idle {
+                tokio::select! {
+                    biased;
+                    () = stop.closed() => return Err(End::Stopped),
+                    () = tokio::time::sleep_until(idle_until) => return Err(End::Idle),
+                    changed = receiver.changed() => {
+                        changed.unwrap_or_else(|_| unreachable!("a sender outlives its watchers"));
+                        woken = true;
+                    },
+                }
+            } else {
+                tokio::select! {
+                    biased;
+                    () = stop.closed() => return Err(End::Stopped),
+                    changed = receiver.changed() => {
+                        changed.unwrap_or_else(|_| unreachable!("a sender outlives its watchers"));
+                        woken = true;
+                    },
+                }
             }
         }
     }
@@ -994,44 +1081,62 @@ mod tests {
         drop(other_held);
     }
 
+    #[test]
+    fn key_batch_rejects_empty_oversized_and_duplicate_keys() {
+        let empty = crate::watch::KeyBatch::<i32>::try_from_vec(Vec::new()).unwrap_err();
+        assert_eq!(empty, crate::watch::KeyBatchError::Empty);
+        assert_eq!(empty.to_string(), "watch key batch must not be empty");
+
+        let oversized_count = crate::watch::READ_KEYS_MAX + 1;
+        let oversized_keys: Vec<i32> = (0..i32::try_from(oversized_count).unwrap()).collect();
+        let too_many = crate::watch::KeyBatch::try_from_vec(oversized_keys).unwrap_err();
+        assert_eq!(
+            too_many,
+            crate::watch::KeyBatchError::TooMany {
+                count: oversized_count,
+                max: crate::watch::READ_KEYS_MAX,
+            }
+        );
+        assert!(too_many.to_string().contains(&oversized_count.to_string()));
+
+        let duplicate = crate::watch::KeyBatch::try_from_vec(vec![1, 2, 1]).unwrap_err();
+        assert_eq!(duplicate, crate::watch::KeyBatchError::Duplicate);
+        assert_eq!(duplicate.to_string(), "watch key batch must contain unique keys");
+
+        let exact_max: Vec<i32> =
+            (0..i32::try_from(crate::watch::READ_KEYS_MAX).unwrap()).collect();
+        let batch = crate::watch::KeyBatch::try_from_vec(exact_max.clone()).unwrap();
+        assert_eq!(batch.len().get(), crate::watch::READ_KEYS_MAX);
+        assert_eq!(batch.into_vec(), exact_max);
+    }
+
     #[tokio::test]
-    async fn open_many_preserves_key_order_within_one_transaction_and_delivers_updates() {
-        let (test_database, database) = setup(100).await;
+    async fn open_many_opens_up_to_read_keys_max_in_one_transaction() {
+        let count = i32::try_from(crate::watch::READ_KEYS_MAX).unwrap();
+        let (test_database, database) = setup(count).await;
         let (client, connection) =
             tokio_postgres::connect(test_database.url(), tokio_postgres::NoTls).await.unwrap();
         tokio::spawn(connection);
-        client
-            .batch_execute(
-                "SET default_transaction_isolation = 'read committed';
-                 UPDATE counters SET value = id * 10;",
-            )
-            .await
-            .unwrap();
-
-        let limit = std::num::NonZeroUsize::new(128).unwrap();
-        let mut builder = crate::watch::Builder::bounded(limit, crate::watch::IDLE_MAX);
+        client.execute("UPDATE counters SET value = id", &[]).await.unwrap();
+        let capacity = std::num::NonZeroUsize::new(crate::watch::READ_KEYS_MAX).unwrap();
+        let mut builder = crate::watch::Builder::bounded(capacity, crate::watch::IDLE_MAX);
         let hub = builder.hub::<Counted>();
         let watches = builder.build();
 
-        let empty = database::within(database::Budget::of(0), hub.open_many(&database, Vec::new()))
+        let requested: Vec<i32> = (1..=count).rev().collect();
+        let batch = crate::watch::KeyBatch::try_from_vec(requested.clone()).unwrap();
+        let opened = database::within(database::Budget::of(1), hub.open_many(&database, batch))
             .await
             .unwrap();
-        assert!(matches!(empty, crate::watch::OpenedMany::Watching(items) if items.is_empty()));
-
-        let requested: Vec<i32> = (1..=100).rev().collect();
-        let opened =
-            database::within(database::Budget::of(1), hub.open_many(&database, requested.clone()))
-                .await
-                .unwrap();
         let crate::watch::OpenedMany::Watching(mut streams) = opened else {
             panic!("expected OpenedMany::Watching");
         };
-        assert_eq!(streams.len(), 100);
-        assert_eq!(hub.0.bounds.streams.available_permits(), limit.get() - 100);
-        assert_eq!(keys(&hub), 100);
-        for (expected_id, (first, _)) in requested.iter().zip(&streams) {
-            assert_eq!(*first, expected_id * 10);
-        }
+        assert_eq!(streams.len(), crate::watch::READ_KEYS_MAX);
+        let returned: Vec<i32> = streams.iter().map(|(value, _)| *value).collect();
+        assert_eq!(returned, requested);
+        assert_eq!(keys(&hub), crate::watch::READ_KEYS_MAX);
+        let one = std::num::NonZeroUsize::new(1).unwrap();
+        assert!(matches!(hub.reserve_many(one), Err(crate::watch::Refused::Full)));
 
         client
             .execute("UPDATE counters SET value = 7777, version = 2 WHERE id = 42", &[])
@@ -1042,14 +1147,13 @@ mod tests {
         let index_42 = requested.iter().position(|&id| id == 42).unwrap();
         assert_eq!(streams[index_42].1.next().await, Ok(7777));
 
-        let dropped_one = streams.pop().unwrap();
-        drop(dropped_one);
-        assert_eq!(hub.0.bounds.streams.available_permits(), limit.get() - 99);
-        assert_eq!(keys(&hub), 99);
+        drop(streams.pop());
+        assert_eq!(keys(&hub), crate::watch::READ_KEYS_MAX - 1);
+        drop(hub.reserve_many(one).unwrap());
 
         drop(streams);
-        assert_eq!(hub.0.bounds.streams.available_permits(), limit.get());
         assert_eq!(keys(&hub), 0);
+        drop(hub.reserve_many(capacity).unwrap());
         drop(watches);
     }
 
@@ -1073,7 +1177,8 @@ mod tests {
             );
         }
 
-        let opened = hub.open_many(&database, vec![2, 1, 3]).await.unwrap();
+        let batch = crate::watch::KeyBatch::try_from_vec(vec![2, 1, 3]).unwrap();
+        let opened = hub.open_many(&database, batch.clone()).await.unwrap();
         let crate::watch::OpenedMany::Watching(streams) = opened else {
             panic!("expected OpenedMany::Watching");
         };
@@ -1088,7 +1193,7 @@ mod tests {
             let sender = held.sender(&1).unwrap();
             crate::watch::offer(sender, None);
         }
-        let gone = hub.open_many(&database, vec![2, 1, 3]).await.unwrap();
+        let gone = hub.open_many(&database, batch).await.unwrap();
         assert!(matches!(gone, crate::watch::OpenedMany::NotFound));
         assert_eq!(hub.0.bounds.streams.available_permits(), STREAMS.get() - 1);
         assert_eq!(keys(&hub), 1);
@@ -1100,62 +1205,62 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn open_many_not_found_leaks_zero_keys_and_permits() {
-        let (_test_database, database) = setup(3).await;
-        let mut builder = crate::watch::Builder::bounded(STREAMS, crate::watch::IDLE_MAX);
+    async fn open_many_drops_all_permits_and_keys_when_any_key_is_missing() {
+        let (_test_database, database) = setup(2).await;
+        let capacity = std::num::NonZeroUsize::new(3).unwrap();
+        let mut builder = crate::watch::Builder::bounded(capacity, crate::watch::IDLE_MAX);
         let hub = builder.hub::<Counted>();
         let watches = builder.build();
 
-        let result = hub.open_many(&database, vec![1, 999, 2]).await.unwrap();
-        assert!(matches!(result, crate::watch::OpenedMany::NotFound));
+        let batch = crate::watch::KeyBatch::try_from_vec(vec![1, 999, 2]).unwrap();
+        let opened = database::within(database::Budget::of(1), hub.open_many(&database, batch))
+            .await
+            .unwrap();
+        assert!(matches!(opened, crate::watch::OpenedMany::NotFound));
         assert_eq!(keys(&hub), 0);
-        assert_eq!(hub.0.bounds.streams.available_permits(), STREAMS.get());
+        drop(hub.reserve_many(capacity).unwrap());
         drop(watches);
     }
 
     #[tokio::test]
-    async fn open_many_refuses_when_full_or_stopping_without_leaking_permits() {
-        let (_test_database, database) = setup(4).await;
-        let three = std::num::NonZeroUsize::new(3).unwrap();
-        let mut builder = crate::watch::Builder::bounded(three, crate::watch::IDLE_MAX);
+    async fn reserve_many_refuses_full_and_stopping_without_touching_database() {
+        let one = std::num::NonZeroUsize::new(1).unwrap();
+        let two = std::num::NonZeroUsize::new(2).unwrap();
+        let mut builder = crate::watch::Builder::bounded(two, crate::watch::IDLE_MAX);
         let hub = builder.hub::<Counted>();
         let watches = builder.build();
+        let unreachable_database = database::testing::pool(
+            "postgres://serialmint@127.0.0.1:1/serialmint",
+            std::num::NonZeroU16::MIN,
+            CONNECTION_WAIT_MAX,
+        )
+        .unwrap();
 
-        let opened = hub.open_many(&database, vec![1, 2]).await.unwrap();
-        let crate::watch::OpenedMany::Watching(mut streams) = opened else {
-            panic!("expected OpenedMany::Watching");
-        };
-        assert_eq!(hub.0.bounds.streams.available_permits(), 1);
+        let held = hub.reserve().unwrap();
+        assert!(matches!(hub.reserve_many(two), Err(crate::watch::Refused::Full)));
+        let two_keys = crate::watch::KeyBatch::try_from_vec(vec![1, 2]).unwrap();
+        let refused = hub.open_many(&unreachable_database, two_keys).await.unwrap();
+        assert!(matches!(refused, crate::watch::OpenedMany::Refused(crate::watch::Refused::Full)));
 
-        let full = hub.open_many(&database, vec![3, 4]).await.unwrap();
-        assert!(matches!(full, crate::watch::OpenedMany::Refused(crate::watch::Refused::Full)));
-        assert_eq!(hub.0.bounds.streams.available_permits(), 1);
-        assert_eq!(keys(&hub), 2);
+        drop(held);
+        let permits = hub.reserve_many(two).unwrap();
+        assert!(matches!(hub.reserve_many(one), Err(crate::watch::Refused::Full)));
+        drop(permits);
 
-        drop(streams.pop());
-        assert_eq!(hub.0.bounds.streams.available_permits(), 2);
-        assert_eq!(keys(&hub), 1);
-
-        let reserved = hub.reserve_many(2).unwrap();
-        assert_eq!(hub.0.bounds.streams.available_permits(), 0);
+        let reserved_before_stop = hub.reserve_many(one).unwrap();
         drop(watches);
-
-        let stopping = reserved.open_many(&database, vec![3, 4]).await.unwrap();
+        let one_key = crate::watch::KeyBatch::try_from_vec(vec![1]).unwrap();
+        let stopping_after_reserve =
+            reserved_before_stop.open_many(&unreachable_database, one_key.clone()).await.unwrap();
+        assert!(matches!(
+            stopping_after_reserve,
+            crate::watch::OpenedMany::Refused(crate::watch::Refused::Stopping)
+        ));
+        assert!(matches!(hub.reserve_many(one), Err(crate::watch::Refused::Stopping)));
+        let stopping = hub.open_many(&unreachable_database, one_key).await.unwrap();
         assert!(matches!(
             stopping,
             crate::watch::OpenedMany::Refused(crate::watch::Refused::Stopping)
         ));
-        assert_eq!(hub.0.bounds.streams.available_permits(), 2);
-        assert_eq!(keys(&hub), 1);
-
-        let stopped = hub.open_many(&database, vec![1]).await.unwrap();
-        assert!(matches!(
-            stopped,
-            crate::watch::OpenedMany::Refused(crate::watch::Refused::Stopping)
-        ));
-
-        drop(streams);
-        assert_eq!(hub.0.bounds.streams.available_permits(), 3);
-        assert_eq!(keys(&hub), 0);
     }
 }

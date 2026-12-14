@@ -1167,6 +1167,7 @@ async fn an_idle_server_exports_no_spans_or_logs() {
         "migrated",
         "the keys are the database's",
         "the keysets are ready",
+        "LND is reachable",
         "gRPC listening",
         "REST listening",
         "admin gRPC listening",
