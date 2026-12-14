@@ -73,7 +73,12 @@ async fn a_path_or_a_method_that_no_route_takes_is_a_refusal() {
         assert_eq!(allow, allowed, "{method} {uri}");
         let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
         let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(body, serde_json::json!({ "message": message }), "{method} {uri}");
+        let expected = if uri == "/v1" || uri.starts_with("/v1/") {
+            serde_json::json!({ "detail": message, "code": 0 })
+        } else {
+            serde_json::json!({ "message": message })
+        };
+        assert_eq!(body, expected, "{method} {uri}");
     }
 }
 

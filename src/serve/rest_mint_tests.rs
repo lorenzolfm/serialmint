@@ -266,9 +266,37 @@ async fn mint_routes_enforce_validation_errors_and_service_unavailable_on_lnd_fa
     )
     .await;
     assert_eq!(status, axum::http::StatusCode::UNPROCESSABLE_ENTITY);
-    assert!(
-        bad_description["message"].as_str().unwrap().starts_with("description "),
+    assert_eq!(
+        bad_description,
+        serde_json::json!({ "detail": "description is too long", "code": 0 }),
         "{bad_description}"
+    );
+
+    let malformed_json_request = axum::http::Request::post("/v1/mint/quote/bolt11")
+        .header(axum::http::header::CONTENT_TYPE, "application/json")
+        .body(axum::body::Body::from("{invalid"))
+        .unwrap();
+    let malformed_json_response = served.rest(malformed_json_request).await;
+    assert_eq!(malformed_json_response.status(), axum::http::StatusCode::BAD_REQUEST);
+    let malformed_json_bytes =
+        axum::body::to_bytes(malformed_json_response.into_body(), usize::MAX).await.unwrap();
+    let malformed_json: serde_json::Value = serde_json::from_slice(&malformed_json_bytes).unwrap();
+    assert_eq!(
+        malformed_json,
+        serde_json::json!({ "detail": "request body is not valid JSON", "code": 0 })
+    );
+
+    let missing_ct_request = axum::http::Request::post("/v1/mint/quote/bolt11")
+        .body(axum::body::Body::from(r#"{"amount":10,"unit":"sat"}"#))
+        .unwrap();
+    let missing_ct_response = served.rest(missing_ct_request).await;
+    assert_eq!(missing_ct_response.status(), axum::http::StatusCode::UNSUPPORTED_MEDIA_TYPE);
+    let missing_ct_bytes =
+        axum::body::to_bytes(missing_ct_response.into_body(), usize::MAX).await.unwrap();
+    let missing_ct: serde_json::Value = serde_json::from_slice(&missing_ct_bytes).unwrap();
+    assert_eq!(
+        missing_ct,
+        serde_json::json!({ "detail": "content type must be application/json", "code": 0 })
     );
 
     let (status, unknown_poll) =
@@ -285,6 +313,10 @@ async fn mint_routes_enforce_validation_errors_and_service_unavailable_on_lnd_fa
     .await;
     assert_eq!(status, axum::http::StatusCode::SERVICE_UNAVAILABLE, "{unavailable}");
     assert_eq!(headers.get(axum::http::header::RETRY_AFTER).unwrap(), "5");
+    assert_eq!(
+        unavailable,
+        serde_json::json!({ "detail": "invoice was not created in time, try again", "code": 0 })
+    );
 
     let (status, keys_body) = crate::serve::rest_keysets_tests::get_json(&served, "/v1/keys").await;
     assert_eq!(status, axum::http::StatusCode::OK);
@@ -311,7 +343,11 @@ async fn mint_routes_enforce_validation_errors_and_service_unavailable_on_lnd_fa
     )
     .await;
     assert_eq!(status, axum::http::StatusCode::BAD_REQUEST);
-    assert_eq!(bad_output_point["code"], 10001, "{bad_output_point}");
+    assert_eq!(
+        bad_output_point,
+        serde_json::json!({ "detail": "invalid cryptographic point", "code": 10000 }),
+        "{bad_output_point}"
+    );
 }
 
 #[tokio::test]
@@ -332,7 +368,11 @@ async fn a_quote_is_refused_before_it_is_written_while_the_mint_quote_watch_is_f
         post_json_response(&served, "/v1/mint/quote/bolt11", &body).await;
     assert_eq!(status, axum::http::StatusCode::SERVICE_UNAVAILABLE, "{refused}");
     assert_eq!(headers.get(axum::http::header::RETRY_AFTER).unwrap(), "5");
-    assert_eq!(refused["message"], "invoice is not available, try again", "{refused}");
+    assert_eq!(
+        refused,
+        serde_json::json!({ "detail": "invoice is not available, try again", "code": 0 }),
+        "{refused}"
+    );
     assert_eq!(count("mint_quotes").await, 0);
     assert_eq!(count("outbox").await, 0);
 
