@@ -581,13 +581,11 @@ dependencies = [
  "diesel_migrations",
  "futures-core",
  "opentelemetry",
- "opentelemetry_sdk",
  "time",
  "tokio",
  "tokio-postgres",
  "tracing",
  "tracing-opentelemetry",
- "tracing-subscriber",
  "zeroize",
 ]
 
@@ -838,7 +836,6 @@ dependencies = [
  "opentelemetry",
  "opentelemetry_sdk",
  "password",
- "proptest",
  "prost",
  "prost-types",
  "seal",
@@ -1072,7 +1069,6 @@ name = "handlers"
 version = "0.1.0"
 dependencies = [
  "axum",
- "base64",
  "blind_index",
  "cashu",
  "database",
@@ -2258,7 +2254,6 @@ dependencies = [
 name = "serialmint"
 version = "0.1.0"
 dependencies = [
- "argon2",
  "axum",
  "base64",
  "bitcoin",
@@ -2277,7 +2272,6 @@ dependencies = [
  "opentelemetry-proto",
  "opentelemetry_sdk",
  "password",
- "proptest",
  "prost",
  "prost-types",
  "seal",
