@@ -12,6 +12,11 @@
   const COPY_RESET_DELAY_MS = 1800;
   const COPY_BUTTONS_MAX = 32;
   const TABLE_WRAPS_MAX = 16;
+  const SCROLLABLE_OVERFLOW_X = Object.freeze({
+    AUTO: "auto",
+    SCROLL: "scroll",
+    OVERLAY: "overlay",
+  });
   const COPY_STATES = Object.freeze({
     IDLE: Object.freeze({ label: "Copy", announcement: "" }),
     COPIED: Object.freeze({ label: "Copied", announcement: "Command copied to clipboard." }),
@@ -326,18 +331,57 @@
     }
   }
 
-  function syncScrollableTable(wrap) {
-    assert(wrap instanceof HTMLElement, "table wrapper must be an element");
-    const overflowX = window.getComputedStyle(wrap).overflowX;
-    const isScrollable = overflowX !== "visible" && wrap.scrollWidth > wrap.clientWidth;
+  function isScrollableOverflowX(value) {
+    assert(typeof value === "string", "computed overflow-x must be a string");
+    return (
+      value === SCROLLABLE_OVERFLOW_X.AUTO
+      || value === SCROLLABLE_OVERFLOW_X.SCROLL
+      || value === SCROLLABLE_OVERFLOW_X.OVERLAY
+    );
+  }
+
+  function resolveTableElement(tableWrap) {
+    assert(tableWrap instanceof HTMLElement, "table wrapper must be an element");
+    const table = tableWrap.querySelector("table");
+    assert(table instanceof HTMLTableElement, "table wrapper must contain a table");
+    return table;
+  }
+
+  function syncScrollableTable(tableWrap) {
+    assert(tableWrap instanceof HTMLElement, "table wrapper must be an element");
+    assert(tableWrap.clientWidth >= 0, "table wrapper clientWidth must be non-negative");
+    assert(tableWrap.scrollWidth >= 0, "table wrapper scrollWidth must be non-negative");
+
+    const overflowX = window.getComputedStyle(tableWrap).overflowX;
+    let isScrollable = false;
+    if (isScrollableOverflowX(overflowX)) {
+      if (tableWrap.scrollWidth > tableWrap.clientWidth) {
+        isScrollable = true;
+      }
+    }
+
     if (isScrollable) {
-      wrap.setAttribute("tabindex", "0");
+      if (tableWrap.getAttribute("tabindex") !== "0") {
+        tableWrap.setAttribute("tabindex", "0");
+      }
+      assert(
+        tableWrap.getAttribute("tabindex") === "0",
+        "scrollable table wrapper must have tabindex 0",
+      );
     } else {
-      wrap.removeAttribute("tabindex");
+      if (tableWrap.hasAttribute("tabindex")) {
+        tableWrap.removeAttribute("tabindex");
+      }
+      assert(
+        !tableWrap.hasAttribute("tabindex"),
+        "non-scrollable table wrapper must not have tabindex",
+      );
     }
   }
 
   function initScrollableTables() {
+    assert(Number.isInteger(TABLE_WRAPS_MAX), "table wrapper cap must be an integer");
+    assert(TABLE_WRAPS_MAX > 0, "table wrapper cap must be positive");
     const tableWraps = document.querySelectorAll(".table-wrap");
     assert(
       tableWraps.length <= TABLE_WRAPS_MAX,
@@ -347,25 +391,36 @@
       return;
     }
 
-    function syncAll() {
+    const tables = [];
+    for (let index = 0; index < tableWraps.length; index += 1) {
+      tables.push(resolveTableElement(tableWraps[index]));
+    }
+    assert(tables.length === tableWraps.length, "each table wrapper must resolve one table");
+
+    function syncAllTableWraps() {
+      assert(
+        tableWraps.length <= TABLE_WRAPS_MAX,
+        `table wrapper count ${tableWraps.length} exceeds ${TABLE_WRAPS_MAX}`,
+      );
       for (let index = 0; index < tableWraps.length; index += 1) {
         syncScrollableTable(tableWraps[index]);
       }
     }
 
-    syncAll();
+    syncAllTableWraps();
+
+    if (document.readyState !== "complete") {
+      window.addEventListener("load", syncAllTableWraps, { once: true });
+    }
 
     if (typeof ResizeObserver === "function") {
-      const observer = new ResizeObserver(syncAll);
+      const observer = new ResizeObserver(syncAllTableWraps);
       for (let index = 0; index < tableWraps.length; index += 1) {
-        const wrap = tableWraps[index];
-        observer.observe(wrap);
-        if (wrap.firstElementChild instanceof HTMLElement) {
-          observer.observe(wrap.firstElementChild);
-        }
+        observer.observe(tableWraps[index]);
+        observer.observe(tables[index]);
       }
     } else {
-      window.addEventListener("resize", syncAll);
+      window.addEventListener("resize", syncAllTableWraps, { passive: true });
     }
   }
 
