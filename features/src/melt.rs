@@ -4230,4 +4230,71 @@ mod tests {
             crate::melt::MeltOutcome::Sent { .. }
         ));
     }
+
+    #[tokio::test]
+    async fn reconcile_failed_guards_live_outbox_and_unlocks_when_not_live() {
+        let (test_database, pool, mint_keys, keyset) = setup(2).await;
+        let node_info = test_node_info();
+        let future_seconds: u64 = 2_000_000_000;
+        let preimage = database::queries::melt_quotes::PaymentPreimage::new([0x8a; 32]);
+        let invoice = signed_invoice(Some(10_000), preimage, future_seconds, 3600);
+        let crate::melt::QuoteOutcome::Quoted { quote_id, .. } = database::within(
+            database::Budget::of(1),
+            crate::melt::quote(
+                &pool,
+                database::queries::keysets::MintUnit::Sat,
+                invoice,
+                None,
+                &node_info,
+            ),
+        )
+        .await
+        .unwrap() else {
+            panic!("expected Quoted");
+        };
+        let input = make_proof(&mint_keys, &keyset, 16, "reconcile-failed-guard");
+        let crate::melt::MeltOutcome::Sent { quote } = database::within(
+            database::Budget::of(2),
+            crate::melt::melt(&pool, &mint_keys, quote_id, vec![input], Vec::new()),
+        )
+        .await
+        .unwrap() else {
+            panic!("expected Sent");
+        };
+        let database::queries::melt_quotes::MeltQuoteState::Pending { pay_message_id, .. } =
+            quote.state()
+        else {
+            panic!("expected Pending");
+        };
+        let version = quote.state_version();
+
+        assert_eq!(
+            database::within(
+                database::Budget::of(1),
+                crate::melt::reconcile_failed(&pool, quote_id.digest(), version),
+            )
+            .await
+            .unwrap(),
+            crate::melt::FailOutcome::DispatchInProgress
+        );
+
+        let (pg, connection) =
+            tokio_postgres::connect(test_database.url(), tokio_postgres::NoTls).await.unwrap();
+        let pg_task = tokio::spawn(async move {
+            let _ = connection.await;
+        });
+        pg.execute("DELETE FROM outbox WHERE id = $1", &[&*pay_message_id]).await.unwrap();
+        drop(pg);
+        pg_task.abort();
+
+        assert!(matches!(
+            database::within(
+                database::Budget::of(1),
+                crate::melt::reconcile_failed(&pool, quote_id.digest(), version),
+            )
+            .await
+            .unwrap(),
+            crate::melt::FailOutcome::Failed { .. }
+        ));
+    }
 }
