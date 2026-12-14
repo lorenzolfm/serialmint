@@ -8,6 +8,8 @@ mod booted;
 mod collector;
 #[path = "process/leader.rs"]
 mod leader;
+#[path = "process/lnd.rs"]
+mod lnd;
 #[path = "process/shutdown.rs"]
 mod shutdown;
 #[path = "process/telemetry.rs"]
@@ -87,6 +89,7 @@ async fn serves_on_each_socket_until_sigterm() {
     let (grpc_address, rest_address) = free_addresses();
     let (admin_address, _) = free_addresses();
     let test_database = database::testing::test_database().await;
+    let mock_lnd = lnd::MockLnd::start(LND_MACAROON.1).await;
 
     let directory = directory("serves_on_each_socket_until_sigterm");
     let mut server = binary(
@@ -107,8 +110,8 @@ async fn serves_on_each_socket_until_sigterm() {
             ADMIN_LOG,
             BLIND_INDEX,
             MINT_SEED,
-            LND_ENDPOINT,
-            LND_TLS_CERT,
+            ("LND_ENDPOINT", mock_lnd.endpoint()),
+            ("LND_TLS_CERT", mock_lnd.tls_cert_base64()),
             LND_MACAROON,
             LOG,
             VERSION,
@@ -170,19 +173,30 @@ async fn serves_on_each_socket_until_sigterm() {
 async fn reads_the_settings_files_in_its_working_directory() {
     let (grpc_address, rest_address) = free_addresses();
     let directory = directory("reads_the_settings_files_in_its_working_directory");
+    let mock_lnd = lnd::MockLnd::start(LND_MACAROON.1).await;
     let base = format!(
-        "GRPC_SOCKET={grpc_address}\nREST_SOCKET=127.0.0.1:1\nADMIN_GRPC_SOCKET=127.0.0.1:0\n\
+        "GRPC_SOCKET=127.0.0.1:1\nREST_SOCKET=127.0.0.1:2\nADMIN_GRPC_SOCKET=127.0.0.1:0\n\
          ADMIN_HASHER_SLOTS=1\nADMIN_ERROR_FLOOR_MILLIS=1\nTRUSTED_PROXIES=none\n\
          WEBAUTHN_RELYING_PARTY_ID=localhost\n\
          WEBAUTHN_ORIGIN=http://localhost\n{}",
         others()
     );
-    std::fs::write(directory.join(".env"), base).unwrap();
-    std::fs::write(directory.join(".env.override"), format!("REST_SOCKET={rest_address}\n"))
-        .unwrap();
-
     let test_database = database::testing::test_database().await;
-    let mut server = binary(&directory, &[("DATABASE_URL", test_database.url())]).spawn().unwrap();
+    std::fs::write(directory.join(".env"), base).unwrap();
+    std::fs::write(
+        directory.join(".env.override"),
+        format!(
+            "GRPC_SOCKET=127.0.0.1:3\nREST_SOCKET={rest_address}\nDATABASE_URL={}\n\
+             LND_ENDPOINT={}\nLND_TLS_CERT={}\n",
+            test_database.url(),
+            mock_lnd.endpoint(),
+            mock_lnd.tls_cert_base64()
+        ),
+    )
+    .unwrap();
+
+    let mut server =
+        binary(&directory, &[("GRPC_SOCKET", &grpc_address.to_string())]).spawn().unwrap();
 
     connect(&mut server, grpc_address).await;
     let response = get_healthz(&mut server, rest_address).await;
@@ -203,7 +217,7 @@ const DATABASE: &[(&str, &str)] = &[("DATABASE_URL", NO_DATABASE)];
 
 #[tokio::test]
 async fn a_wrong_setting_stops_the_boot_and_is_named() {
-    let refusals: [Refused; 26] = [
+    let refusals: [Refused; 25] = [
         Refused {
             name: "missing",
             base: Some(settings()),
@@ -274,7 +288,7 @@ async fn a_wrong_setting_stops_the_boot_and_is_named() {
         },
         Refused {
             name: "bad",
-            base: Some("GRPC_SOCKET=localhost\n".to_owned()),
+            base: Some(settings().replace("GRPC_SOCKET=127.0.0.1:1\n", "GRPC_SOCKET=localhost\n")),
             over: None,
             environment: DATABASE,
             error: "GRPC_SOCKET=localhost: invalid socket address syntax",
@@ -284,7 +298,7 @@ async fn a_wrong_setting_stops_the_boot_and_is_named() {
             base: Some(settings()),
             over: Some("GRPC_SOKCET=127.0.0.1:3\n"),
             environment: DATABASE,
-            error: ".env.override: GRPC_SOKCET: not in .env",
+            error: ".env.override: GRPC_SOKCET: read by nothing",
         },
         Refused {
             name: "read_by_nothing",
@@ -292,13 +306,6 @@ async fn a_wrong_setting_stops_the_boot_and_is_named() {
             over: None,
             environment: DATABASE,
             error: ".env: DB_POOL: read by nothing",
-        },
-        Refused {
-            name: "set_twice",
-            base: Some(settings()),
-            over: None,
-            environment: &[("REST_SOCKET", "127.0.0.1:3"), ("DATABASE_URL", NO_DATABASE)],
-            error: "REST_SOCKET: set in .env and in the process environment",
         },
         Refused {
             name: "unparsed",
@@ -457,9 +464,9 @@ fn settings() -> String {
 }
 
 fn padded(bytes: usize) -> String {
-    let sockets = sockets();
-    let comment = "x".repeat(bytes - sockets.len() - "#\n".len());
-    let text = format!("{sockets}#{comment}\n");
+    let all = settings();
+    let comment = "x".repeat(bytes - all.len() - "#\n".len());
+    let text = format!("{all}#{comment}\n");
     assert_eq!(text.len(), bytes);
     text
 }
@@ -586,6 +593,7 @@ async fn a_socket_that_cant_be_bound_stops_the_boot_and_is_logged() {
         let address = |of: &str| if of == variable { held_address.clone() } else { free() };
         let directory = directory(&format!("a_socket_that_cant_be_bound_{variable}"));
         let test_database = database::testing::test_database().await;
+        let mock_lnd = lnd::MockLnd::start(LND_MACAROON.1).await;
         let (grpc, rest, admin) =
             (address("GRPC_SOCKET"), address("REST_SOCKET"), address("ADMIN_GRPC_SOCKET"));
         let environment = [
@@ -604,8 +612,8 @@ async fn a_socket_that_cant_be_bound_stops_the_boot_and_is_logged() {
             ADMIN_LOG,
             BLIND_INDEX,
             MINT_SEED,
-            LND_ENDPOINT,
-            LND_TLS_CERT,
+            ("LND_ENDPOINT", mock_lnd.endpoint()),
+            ("LND_TLS_CERT", mock_lnd.tls_cert_base64()),
             LND_MACAROON,
             LOG,
             VERSION,
@@ -627,6 +635,111 @@ async fn a_socket_that_cant_be_bound_stops_the_boot_and_is_logged() {
         assert_eq!(stopped.count(), 1, "{variable}: {logs:?}");
         drop(held);
     }
+}
+
+#[tokio::test]
+async fn help_and_version_succeed_without_any_environment_variables() {
+    let directory = directory("help_and_version_succeed_without_env");
+    for arguments in [
+        &["-h"][..],
+        &["--help"],
+        &["admin", "--help"],
+        &["admin", "create", "--help"],
+        &["admin", "deactivate", "--help"],
+        &["admin", "remove-passkeys", "--help"],
+    ] {
+        let output = binary(&directory, &[]).args(arguments).output().await.unwrap();
+        assert!(output.status.success(), "{arguments:?}: {}", output.status);
+        assert_eq!(String::from_utf8(output.stderr).unwrap(), "");
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        assert!(stdout.contains("Usage:"), "{arguments:?}: {stdout}");
+    }
+    for flag in ["-V", "--version"] {
+        let output = binary(&directory, &[]).arg(flag).output().await.unwrap();
+        assert!(output.status.success(), "{flag}: {}", output.status);
+        assert_eq!(String::from_utf8(output.stderr).unwrap(), "");
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        assert_eq!(stdout, format!("serialmint {}\n", env!("CARGO_PKG_VERSION")));
+    }
+}
+
+#[tokio::test]
+async fn lnd_probe_fails_before_binding_sockets_when_unreachable_untrusted_or_unauthorized() {
+    let test_database = database::testing::test_database().await;
+
+    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let unreachable_endpoint = format!("https://{}", closed.local_addr().unwrap());
+    drop(closed);
+    let ended = booted::Booted::refused(
+        "lnd_probe_unreachable",
+        test_database.url(),
+        &[("LND_ENDPOINT", &unreachable_endpoint), LND_TLS_CERT],
+    )
+    .await;
+    assert_eq!(ended.stderr, "");
+    assert!(ended.stdout.contains("stopped error=LND: "), "{}", ended.stdout);
+
+    let mock_lnd = lnd::MockLnd::start(LND_MACAROON.1).await;
+    let untrusted = lnd::MockLnd::untrusted_cert_base64();
+    let ended = booted::Booted::refused(
+        "lnd_probe_untrusted",
+        test_database.url(),
+        &[("LND_ENDPOINT", mock_lnd.endpoint()), ("LND_TLS_CERT", &untrusted)],
+    )
+    .await;
+    assert_eq!(ended.stderr, "");
+    assert!(ended.stdout.contains("stopped error=LND: "), "{}", ended.stdout);
+
+    let ended = booted::Booted::refused(
+        "lnd_probe_bad_macaroon",
+        test_database.url(),
+        &[
+            ("LND_ENDPOINT", mock_lnd.endpoint()),
+            ("LND_TLS_CERT", mock_lnd.tls_cert_base64()),
+            ("LND_MACAROON", "ffffffffffffffffffffffffffffffff"),
+        ],
+    )
+    .await;
+    assert_eq!(ended.stderr, "");
+    assert!(ended.stdout.contains("stopped error=LND: "), "{}", ended.stdout);
+}
+
+#[tokio::test]
+async fn single_node_starts_with_forty_usable_connections_and_rejects_fewer() {
+    let test_database = database::testing::test_database().await;
+    let (client, connection) =
+        tokio_postgres::connect(test_database.url(), tokio_postgres::NoTls).await.unwrap();
+    tokio::spawn(connection);
+    client
+        .batch_execute(
+            "DO $$ BEGIN
+               EXECUTE format('ALTER DATABASE %I CONNECTION LIMIT 40', current_database());
+             END $$",
+        )
+        .await
+        .unwrap();
+    let minimal = [
+        ("PODS_MAX", "1"),
+        ("DB_POOL_PUBLIC_MAX", "1"),
+        ("DB_POOL_ADMIN_MAX", "1"),
+        ("DB_POOL_OUTBOX_MAX", "24"),
+        ("DB_POOL_CRONS_MAX", "9"),
+    ];
+    let started = booted::Booted::start("single_node_40_ok", test_database.url(), &minimal).await;
+    started.terminate().await.well();
+
+    client
+        .batch_execute(
+            "DO $$ BEGIN
+               EXECUTE format('ALTER DATABASE %I CONNECTION LIMIT 38', current_database());
+             END $$",
+        )
+        .await
+        .unwrap();
+    let ended =
+        booted::Booted::refused("single_node_38_refused", test_database.url(), &minimal).await;
+    assert_eq!(ended.stderr, "");
+    assert!(ended.stdout.contains("the database allows 38 connections"), "{}", ended.stdout);
 }
 
 fn line_of<'text>(text: &'text str, part: &str) -> &'text str {

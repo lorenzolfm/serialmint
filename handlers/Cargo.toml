@@ -9,7 +9,6 @@ testing = []
 
 [dependencies]
 axum = { workspace = true }
-base64 = { workspace = true }
 blind_index = { workspace = true }
 cashu = { workspace = true }
 database = { workspace = true }

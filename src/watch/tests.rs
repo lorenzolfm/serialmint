@@ -290,13 +290,14 @@ async fn a_listen_marks_each_watched_key_as_changed() {
     let watches = builder.build();
     let (_, open_one) = open(&hub, &database, 1).await;
     let sessions = sessions_on(test_database.url());
-    let session = crate::watch::Session::Paused { until: tokio::time::Instant::now() };
+    let session = crate::listen::ListenSession::new(database::listen::Channel::Watch);
     let mut listening = crate::watch::Listening { watches, database, sessions, session };
     assert!(!listening.watches.has_changed());
 
     let (stop, guard) = stop::new();
     listening.listen(&stop).await;
-    assert!(matches!(listening.session, crate::watch::Session::Listening(_)));
+    assert!(listening.session.listener_mut().is_some());
+    assert!(listening.session.paused_until().is_none());
     assert!(listening.watches.has_changed());
     assert_eq!(listeners(&client).await, 1);
     drop((open_one, guard));
@@ -313,28 +314,19 @@ async fn a_listen_that_fails_is_tried_again_after_a_pause() {
     );
     let (sessions, _close_sessions) = database_runtime::Sessions::new(&nowhere);
     let watches = crate::watch::Builder::bounded(STREAMS, crate::watch::IDLE_MAX).build();
-    let session = crate::watch::Session::Paused { until: tokio::time::Instant::now() };
+    let session = crate::listen::ListenSession::new(database::listen::Channel::Watch);
     let mut listening = crate::watch::Listening { watches, database, sessions, session };
 
     let (stop, guard) = stop::new();
     let tried = tokio::time::Instant::now();
     listening.listen(&stop).await;
-    let crate::watch::Session::Paused { until } = listening.session else {
+    let Some(until) = listening.session.paused_until() else {
         panic!("a listen that failed listens");
     };
     let pause = until - tried;
     assert!(pause >= std::time::Duration::from_secs(5), "{pause:?}");
-    assert!(pause < std::time::Duration::from_secs(5) + crate::watch::LISTEN_WAIT_MAX, "{pause:?}");
+    assert!(pause < std::time::Duration::from_secs(5) + crate::listen::WAIT_MAX, "{pause:?}");
     drop(guard);
-}
-
-#[test]
-fn a_pause_ends_at_its_instant() {
-    let now = tokio::time::Instant::now();
-    let later = now + std::time::Duration::from_nanos(1);
-    assert!(crate::watch::pause_ended(now, now));
-    assert!(crate::watch::pause_ended(now, later));
-    assert!(!crate::watch::pause_ended(later, now));
 }
 
 #[tokio::test]
@@ -549,6 +541,42 @@ async fn a_watch_ends_once_it_has_gone_its_idle_limit_without_a_value() {
     assert_eq!(next(&mut watcher).await, Err(crate::watch::End::Idle));
     assert!(last.elapsed() >= idle * 9 / 10, "{:?}", last.elapsed());
     running.stop().await;
+}
+
+#[tokio::test]
+async fn a_watch_without_idle_stays_open_past_the_idle_limit() {
+    let (test_database, client) = setup(2).await;
+    let database = database_on(test_database.url());
+    let idle = std::time::Duration::from_millis(200);
+    let running = Running::start(
+        crate::watch::Builder::bounded(STREAMS, idle),
+        test_database.url(),
+        database.clone(),
+        &client,
+    )
+    .await;
+    let (first, mut watcher) = open(&running.hub, &database, 1).await;
+    let (_, mut stopped_watcher) = open(&running.hub, &database, 2).await;
+    assert_eq!(first, 0);
+    assert!(!watcher.is_last());
+
+    tokio::time::sleep(idle * 2).await;
+    set(&client, 1, 9).await;
+    assert_eq!(tokio::time::timeout(WAIT_MAX, watcher.next_without_idle()).await.unwrap(), Ok(9));
+    assert!(!watcher.is_last());
+
+    set(&client, 1, -1).await;
+    assert_eq!(tokio::time::timeout(WAIT_MAX, watcher.next_without_idle()).await.unwrap(), Ok(-1));
+    assert!(watcher.is_last());
+    assert_eq!(
+        tokio::time::timeout(WAIT_MAX, watcher.next_without_idle()).await.unwrap(),
+        Err(crate::watch::EndWithoutIdle::Last)
+    );
+    running.stop().await;
+    assert_eq!(
+        tokio::time::timeout(WAIT_MAX, stopped_watcher.next_without_idle()).await.unwrap(),
+        Err(crate::watch::EndWithoutIdle::Stopped)
+    );
 }
 
 #[tokio::test]

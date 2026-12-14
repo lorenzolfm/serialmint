@@ -51,7 +51,7 @@ async fn create_unpaid_quote(
             )
             .unwrap(),
             memo: None,
-            expires_at: quote.expires_at(),
+            expires_at: quote.core().expires_at(),
         })
         .await
         .unwrap()
@@ -62,7 +62,7 @@ async fn create_unpaid_quote(
         database::Budget::of(1),
         features::mint::record_invoice(
             &pool,
-            quote.quote_digest(),
+            quote.core().quote_digest(),
             created.request,
             created.payment_hash,
         ),
@@ -70,7 +70,7 @@ async fn create_unpaid_quote(
     .await
     .unwrap();
     assert!(matches!(recorded, features::mint::RecordInvoiceOutcome::Recorded(_)));
-    (quote_id, quote.quote_digest(), created.payment_hash)
+    (quote_id, quote.core().quote_digest(), created.payment_hash)
 }
 
 async fn read_cursor(database: &database_runtime::Database) -> u64 {

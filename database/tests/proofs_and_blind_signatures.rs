@@ -368,7 +368,7 @@ async fn proofs_and_blind_signatures_round_trip_and_reject_duplicate_primary_key
             database::queries::blind_signatures::insert_batch(
                 connection,
                 &mint_sig_batch,
-                database::queries::blind_signatures::SignatureQuote::Mint(mint_quote.id()),
+                database::queries::blind_signatures::SignatureQuote::Mint(mint_quote.core().id()),
                 None,
             )
             .await?;
@@ -396,7 +396,7 @@ async fn proofs_and_blind_signatures_round_trip_and_reject_duplicate_primary_key
         .unwrap();
     let found_mint_sig =
         mint_melt_sigs.iter().find(|sig| sig.blinded_message() == mint_blinded).unwrap();
-    assert_eq!(found_mint_sig.mint_quote_id(), Some(mint_quote.id()));
+    assert_eq!(found_mint_sig.mint_quote_id(), Some(mint_quote.core().id()));
     assert_eq!(found_mint_sig.melt_quote_id(), None);
     let found_melt_sig =
         mint_melt_sigs.iter().find(|sig| sig.blinded_message() == melt_blinded).unwrap();
