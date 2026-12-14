@@ -79,6 +79,7 @@ deny = [
     "serialmint",
   ], reason = "only handlers and serialmint reach features" },
   { crate = "handlers", wrappers = [
+    "handlers",
     "serialmint",
   ], reason = "only serialmint wires handlers to a listener" },
   { crate = "axum", wrappers = [
