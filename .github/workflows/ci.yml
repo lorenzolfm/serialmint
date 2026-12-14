@@ -310,14 +310,16 @@ jobs:
 
           docker tag "$image" "$target:sha-$GITHUB_SHA"
           docker push "$target:sha-$GITHUB_SHA"
+          docker tag "$image" "$target:$GITHUB_SHA"
+          docker push "$target:$GITHUB_SHA"
 
           digest=$(
             docker inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' \
-              "$target:sha-$GITHUB_SHA" \
+              "$target:$GITHUB_SHA" \
               | awk -v p="${target}@" 'index($0, p) == 1 { print substr($0, length(p) + 1); exit }'
           )
           if [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
-            echo "failed to capture pushed digest for ${target}:sha-${GITHUB_SHA}" >&2
+            echo "failed to capture pushed digest for ${target}:${GITHUB_SHA}" >&2
             exit 1
           fi
           {
@@ -374,19 +376,70 @@ jobs:
     needs: publish
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    permissions: {}
+    permissions:
+      contents: read
     concurrency:
       group: deploy-homelab
       cancel-in-progress: false
     steps:
+      - name: Check main is not ahead
+        id: fresh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ github.sha }}
+        run: |
+          set -o errexit -o nounset -o pipefail
+          if [[ ! "$SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::unexpected commit sha: ${SHA}" >&2
+            exit 1
+          fi
+          compare=$(gh api "repos/${GITHUB_REPOSITORY}/compare/${SHA}...main")
+          status=$(jq --raw-output '.status // empty' <<< "$compare")
+          case "$status" in
+            identical)
+              fresh=true
+              ;;
+            ahead)
+              site_only=$(
+                jq --raw-output '
+                  (.files | type == "array") and
+                  (.files | length) > 0 and (.files | length) < 300 and
+                  all(.files[];
+                    (.filename | startswith("site/")) or
+                    .filename == ".github/workflows/site.yml"
+                  )
+                ' <<< "$compare"
+              )
+              if [ "$site_only" = "true" ]; then
+                fresh=true
+              else
+                echo "main has newer non-site commits ahead of ${SHA}; skipping deploy"
+                fresh=false
+              fi
+              ;;
+            behind | diverged)
+              echo "main is ${status} relative to ${SHA}; skipping deploy"
+              fresh=false
+              ;;
+            *)
+              echo "::error::unexpected compare status ${status} for ${SHA}...main" >&2
+              exit 1
+              ;;
+          esac
+          echo "fresh=${fresh}" >> "$GITHUB_OUTPUT"
+
       - name: Checkout homelab
+        if: steps.fresh.outputs.fresh == 'true'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: lorenzolfm/homelab
+          ref: main
           token: ${{ secrets.HOMELAB_REPO_TOKEN }}
+          persist-credentials: true
           path: homelab
 
       - name: Deploy through a homelab pull request
+        if: steps.fresh.outputs.fresh == 'true'
         working-directory: homelab
         env:
           GH_TOKEN: ${{ secrets.HOMELAB_REPO_TOKEN }}
@@ -394,13 +447,17 @@ jobs:
           DIGEST: ${{ needs.publish.outputs.digest }}
           IMAGE_REF: ${{ needs.publish.outputs.image-ref }}
         run: |
-          set -o nounset
+          set -o errexit -o nounset -o pipefail
+          if [[ ! "$SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::unexpected commit sha: ${SHA}" >&2
+            exit 1
+          fi
           if [[ ! "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]; then
-            echo "::error::unexpected image digest: ${DIGEST}"
+            echo "::error::unexpected image digest: ${DIGEST}" >&2
             exit 1
           fi
           if [[ "$IMAGE_REF" != "ghcr.io/lorenzolfm/serialmint@${DIGEST}" ]]; then
-            echo "::error::unexpected image ref: ${IMAGE_REF}"
+            echo "::error::unexpected image ref: ${IMAGE_REF}" >&2
             exit 1
           fi
           python3 .github/scripts/image_deploy.py \
