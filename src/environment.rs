@@ -72,6 +72,7 @@ impl Settings {
             drain_window: sources.parse("DRAIN_SECONDS")?,
             migrate_wait: sources.parse("MIGRATE_WAIT_SECONDS")?,
             operator_info: features::info::OperatorInfo {
+                name: sources.parse_if_set("MINT_NAME")?,
                 description: sources.parse_if_set("MINT_DESCRIPTION")?,
                 description_long: sources.parse_if_set("MINT_DESCRIPTION_LONG")?,
                 contact: sources.parse_if_set("MINT_CONTACT")?,
@@ -530,19 +531,23 @@ mod tests {
 
         assert_eq!(read(&[]).unwrap(), features::info::OperatorInfo::default());
         let every = [
+            ("MINT_NAME", "Example Mint"),
             ("MINT_DESCRIPTION", "A Cashu mint"),
-            ("MINT_DESCRIPTION_LONG", "A Cashu mint, on Lightning, for sats"),
+            ("MINT_DESCRIPTION_LONG", "A Cashu mint, on Lightning, for sats\nSecond line"),
             ("MINT_CONTACT", "email:operator@example.com,nostr:npub1operator"),
-            ("MINT_MOTD", "Maintenance at noon"),
+            ("MINT_MOTD", "Maintenance at noon\nBack at 13:00 UTC"),
             ("MINT_ICON_URL", "https://mint.example.com/icon.svg"),
             ("MINT_URLS", "https://mint.example.com,http://mintxyz.onion"),
             ("MINT_TOS_URL", "https://mint.example.com/tos"),
         ];
         let expected = features::info::OperatorInfo {
+            name: Some("Example Mint".parse().unwrap()),
             description: Some("A Cashu mint".parse().unwrap()),
-            description_long: Some("A Cashu mint, on Lightning, for sats".parse().unwrap()),
+            description_long: Some(
+                "A Cashu mint, on Lightning, for sats\nSecond line".parse().unwrap(),
+            ),
             contact: Some("email:operator@example.com,nostr:npub1operator".parse().unwrap()),
-            motd: Some("Maintenance at noon".parse().unwrap()),
+            motd: Some("Maintenance at noon\nBack at 13:00 UTC".parse().unwrap()),
             icon_url: Some("https://mint.example.com/icon.svg".parse().unwrap()),
             urls: Some("https://mint.example.com,http://mintxyz.onion".parse().unwrap()),
             tos_url: Some("https://mint.example.com/tos".parse().unwrap()),
@@ -551,6 +556,18 @@ mod tests {
 
         for (key, _) in every {
             assert_eq!(read(&[(key, "")]).unwrap_err(), format!("{key}: empty"));
+        }
+        for (key, value) in [
+            ("MINT_NAME", "line\nfeed"),
+            ("MINT_DESCRIPTION", "line\nfeed"),
+            ("MINT_DESCRIPTION_LONG", "line\r\nfeed"),
+            ("MINT_MOTD", "line\r\nfeed"),
+        ] {
+            assert_eq!(
+                read(&[(key, value)]).unwrap_err(),
+                format!("{key}: {}", features::info::InfoError::Control),
+                "{key}"
+            );
         }
     }
 
@@ -567,6 +584,7 @@ mod tests {
             .collect::<Vec<_>>()
             .join(",");
         let refused = [
+            ("MINT_NAME", over(features::info::NAME_BYTES_MAX)),
             ("MINT_DESCRIPTION", over(features::info::DESCRIPTION_BYTES_MAX)),
             ("MINT_DESCRIPTION_LONG", over(features::info::DESCRIPTION_LONG_BYTES_MAX)),
             ("MINT_MOTD", over(features::info::MOTD_BYTES_MAX)),

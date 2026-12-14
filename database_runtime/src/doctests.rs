@@ -7,7 +7,10 @@ macro_rules! doctests {
     };
     ($($name:ident: $kind:ident $($code:ident)?,)+) => {
         $(
-            #[allow(non_camel_case_types)]
+            #[expect(
+                non_camel_case_types,
+                reason = "doctest struct names match snake_case doctest filenames"
+            )]
             #[doc = concat!(
                 "```",
                 doctests!(@kind $kind $($code)?),

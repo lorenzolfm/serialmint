@@ -102,7 +102,6 @@ let
   );
   actionlintConfig = pkgs.writeText "actionlint.yml" (
     builtins.toJSON {
-      self-hosted-runner.labels = [ "serialmint-deploy" ];
       paths.".github/workflows/**".ignore = [
         "^unexpected key \"queue\" for \"concurrency\" section\\."
       ];
