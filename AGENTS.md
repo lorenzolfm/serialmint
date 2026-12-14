@@ -164,6 +164,27 @@ Aggregator job that runs (`always()`, except on draft pull requests) after `chan
 `checks`, and `package` matched `run_ci` (`success` when `true`, `skipped` when `false`), and
 `mutants` matched on pull requests (`skipped` on pushes to `main`).
 
+## Flake Checks (`nix flake check`)
+
+garimpo, the homelab CI, runs `nix flake check` on every push and pull request, in shadow mode
+next to GitHub Actions. It builds every check in `checks.<system>`: the `clippy` and `checks`
+jobs' builds above, plus these, which stand in for the other gates of a pull request:
+
+- `package`: `.#default`, so the build, the tests and the doctests.
+- `image` (Linux): `.#image`, its revision label, and its entrypoint run with the image's `Env`
+  against a sandbox Postgres, alive after 10 seconds and logging the migrations and leadership.
+- `deny`: `dev deny`'s checks offline, on the RustSec database pinned as the `advisory-db`
+  flake input. Yanked crates need the live crates.io index, so only `dev deny` checks them.
+  Offline, cargo-deny never calls the pinned database stale: refresh it with
+  `nix flake update advisory-db`.
+- `lint`: `dev lint --against HEAD` in a throwaway git repository of the source tree.
+- `dev` and `formatter`: the builds of `.#dev` and `.#formatter.<system>`.
+
+A flake check sees one commit and no base, so what compares with the base stays on GitHub only:
+Migrations only grow, `dev lint`'s `breaking` and `one-migration` rules (which pass against
+`HEAD`), and `dev mutants --in-diff`. So do the image's start under Docker as a non-root user,
+the site's container build, and the scheduled `security` workflow.
+
 ## Site Checks (`.github/workflows/site.yml`)
 
 Pull requests run a `changes` job that inspects `site/` and `.github/workflows/site.yml` to

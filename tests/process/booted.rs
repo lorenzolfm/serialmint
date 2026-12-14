@@ -15,6 +15,7 @@ const CONNECTION_WAIT_MAX: database::WaitTimeout =
 pub struct Booted {
     child: tokio::process::Child,
     _test_database: Option<database::testing::TestDatabase>,
+    _lnd: Option<crate::lnd::MockLnd>,
     pub grpc_address: std::net::SocketAddr,
     pub rest_address: std::net::SocketAddr,
     pub admin_address: std::net::SocketAddr,
@@ -32,7 +33,12 @@ pub struct Ended {
 
 impl Booted {
     pub async fn start(name: &str, database_url: &str, environment: &[(&str, &str)]) -> Self {
-        let mut command = command(name, database_url, environment);
+        let lnd = if environment.iter().any(|(key, _)| *key == "LND_ENDPOINT") {
+            None
+        } else {
+            Some(crate::lnd::MockLnd::start(crate::LND_MACAROON.1).await)
+        };
+        let mut command = command(name, database_url, lnd.as_ref(), environment);
         let mut child = command
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
@@ -83,6 +89,7 @@ impl Booted {
         Self {
             child,
             _test_database: None,
+            _lnd: lnd,
             grpc_address,
             rest_address,
             admin_address,
@@ -93,10 +100,15 @@ impl Booted {
     }
 
     pub async fn refused(name: &str, database_url: &str, environment: &[(&str, &str)]) -> Ended {
+        let lnd = if environment.iter().any(|(key, _)| *key == "LND_ENDPOINT") {
+            None
+        } else {
+            Some(crate::lnd::MockLnd::start(crate::LND_MACAROON.1).await)
+        };
         let started = tokio::time::Instant::now();
         let output = tokio::time::timeout(
             crate::WAIT_MAX,
-            command(name, database_url, environment).output(),
+            command(name, database_url, lnd.as_ref(), environment).output(),
         )
         .await;
         let output = output.unwrap().unwrap();
@@ -174,8 +186,11 @@ impl Ended {
 fn command(
     name: &str,
     database_url: &str,
+    lnd: Option<&crate::lnd::MockLnd>,
     environment: &[(&str, &str)],
 ) -> tokio::process::Command {
+    let lnd_endpoint = lnd.map_or(crate::LND_ENDPOINT.1, crate::lnd::MockLnd::endpoint);
+    let lnd_tls_cert = lnd.map_or(crate::LND_TLS_CERT.1, crate::lnd::MockLnd::tls_cert_base64);
     let mut all = vec![
         ("GRPC_SOCKET", "127.0.0.1:0"),
         ("REST_SOCKET", "127.0.0.1:0"),
@@ -192,8 +207,8 @@ fn command(
         crate::ADMIN_LOG,
         crate::BLIND_INDEX,
         crate::MINT_SEED,
-        crate::LND_ENDPOINT,
-        crate::LND_TLS_CERT,
+        ("LND_ENDPOINT", lnd_endpoint),
+        ("LND_TLS_CERT", lnd_tls_cert),
         crate::LND_MACAROON,
         ("SERVICE_VERSION", VERSION),
     ];
@@ -340,7 +355,7 @@ pub async fn paid_quote(database_url: &str, amount_satoshis: u64) -> String {
     let features::mint::QuoteOutcome::Quoted { quote_id, quote } = quoted else {
         panic!("{quoted:?}");
     };
-    let digest = quote.quote_digest().to_hex();
+    let digest = quote.core().quote_digest().to_hex();
     record_invoice(database_url, &digest, 1).await;
     let settled = features::mint::SettledInvoice {
         payment_hash: database::queries::mint_quotes::PaymentHash::new([1; 32]),

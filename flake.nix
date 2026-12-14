@@ -6,6 +6,10 @@
     rust-overlay.url = "github:oxalica/rust-overlay";
     rust-overlay.inputs.nixpkgs.follows = "nixpkgs";
     crane.url = "github:ipetkov/crane";
+    advisory-db = {
+      url = "github:rustsec/advisory-db";
+      flake = false;
+    };
   };
 
   outputs =
@@ -14,6 +18,7 @@
       nixpkgs,
       rust-overlay,
       crane,
+      advisory-db,
       ...
     }:
     let
@@ -259,6 +264,47 @@
                 (import ./nix/test-only-queries.nix { inherit pkgs; })
               ];
               buildPhaseCargoCommand = "test-only-queries";
+              doCheck = false;
+              doInstallCargoArtifacts = false;
+            }
+          );
+
+          denyRun = "--locked --workspace check advisories bans sources";
+
+          advisoryDbs = "$NIX_BUILD_TOP/advisory-dbs";
+
+          deny = craneLib.mkCargoDerivation (
+            common
+            // {
+              pnameSuffix = "-deny";
+              src = pkgs.lib.fileset.toSource {
+                root = ./.;
+                fileset = pkgs.lib.fileset.unions [
+                  cargoFiles
+                  ./deny.toml
+                ];
+              };
+              cargoArtifacts = null;
+              nativeBuildInputs = [
+                pkgs.cargo-deny
+                pkgs.git
+              ];
+              buildPhaseCargoCommand = ''
+                database="${advisoryDbs}/advisory-db-3157b0e258782691"
+                mkdir --parents "${advisoryDbs}"
+                cp --recursive --no-preserve=mode ${advisory-db} "$database"
+                export GIT_AUTHOR_DATE="@${toString advisory-db.lastModified}"
+                export GIT_COMMITTER_DATE="$GIT_AUTHOR_DATE"
+                git -C "$database" -c init.defaultBranch=main init --quiet
+                git -C "$database" add --all
+                git -C "$database" -c user.name=nix -c user.email=nix@localhost \
+                  commit --quiet --message ${advisory-db.rev}
+
+                sed --expression '/^\[advisories\]$/a db-path = "${advisoryDbs}"' \
+                  --expression 's/^yanked = .*$/yanked = "allow"/' \
+                  deny.toml > "$NIX_BUILD_TOP/deny.toml"
+                cargo deny --offline --config "$NIX_BUILD_TOP/deny.toml" ${denyRun}
+              '';
               doCheck = false;
               doInstallCargoArtifacts = false;
             }
@@ -781,6 +827,7 @@
               clippyRun
               clippyGated
               isolatedCrates
+              denyRun
               testRun
               doctestLimit
               onTestPostgres
@@ -790,6 +837,139 @@
               ;
             testTools = common.nativeCheckInputs;
           };
+          formatter = pkgs.writeShellApplication {
+            name = "serialmint-fmt";
+            text = ''
+              args=()
+              for arg in "$@"; do
+                case "$arg" in
+                  --check) args=(--check) ;;
+                  .) ;;
+                  -*)
+                    echo "nix fmt: unknown option '$arg'" >&2
+                    exit 2
+                    ;;
+                  *) echo "nix fmt: ignored '$arg', as dev fmt formats the whole tree" >&2 ;;
+                esac
+              done
+              exec ${pkgs.lib.getExe dev} fmt "''${args[@]}"
+            '';
+          };
+
+          lint =
+            pkgs.runCommand "serialmint-lint"
+              {
+                nativeBuildInputs = [
+                  dev
+                  pkgs.git
+                ];
+                src = pkgs.lib.fileset.toSource {
+                  root = ./.;
+                  fileset = ./.;
+                };
+              }
+              ''
+                checkout="$NIX_BUILD_TOP/checkout"
+                cp --recursive "$src" "$checkout"
+                chmod --recursive u+w "$checkout"
+                cd "$checkout"
+                export HOME="$NIX_BUILD_TOP" BUF_CACHE_DIR="$NIX_BUILD_TOP/buf"
+                git -c init.defaultBranch=main init --quiet
+                git add --all --force
+                git -c user.name=nix -c user.email=nix@localhost commit --quiet --message tree
+                dev lint --against HEAD
+                touch "$out"
+              '';
+
+          imageStarts =
+            pkgs.runCommand "serialmint-image-starts"
+              {
+                nativeBuildInputs = [
+                  (postgres.cluster { directory = ''"$NIX_BUILD_TOP/postgres"''; })
+                  pkgs.jq
+                  pkgs.openssl
+                ];
+              }
+              ''
+                tar -xzf ${image}
+                config=$(jq -r '.[0].Config' manifest.json)
+
+                label=$(jq -r '.config.Labels["org.opencontainers.image.revision"]' "$config")
+                if [ "$label" != ${pkgs.lib.escapeShellArg revision} ]; then
+                  echo "the image's label says $label and this build is of ${revision}" >&2
+                  exit 1
+                fi
+
+                if ! jq --exit-status --arg binary ${binary} '.config.Entrypoint == [$binary]' \
+                  "$config" > /dev/null; then
+                  echo "the image's entrypoint is $(jq -c '.config.Entrypoint' "$config")," \
+                    "not ${binary}" >&2
+                  exit 1
+                fi
+                mapfile -t environment < <(jq -r '.config.Env[]' "$config")
+
+                pid=""
+                stop() {
+                  if [ -n "$pid" ]; then
+                    kill "$pid" 2> /dev/null || true
+                    wait "$pid" || true
+                  fi
+                  postgres-cluster stop
+                }
+                trap stop EXIT
+                postgres-cluster start
+
+                blind_index_key=$(openssl rand -base64 64)
+                mint_seed=$(openssl rand -base64 64)
+                lnd_tls_cert=$(
+                  printf -- '-----BEGIN CERTIFICATE-----\nZmFrZQ==\n-----END CERTIFICATE-----\n' \
+                    | base64 | tr -d '\n'
+                )
+                env --ignore-environment "''${environment[@]}" \
+                  GRPC_SOCKET=127.0.0.1:50051 \
+                  REST_SOCKET=127.0.0.1:8080 \
+                  ADMIN_GRPC_SOCKET=127.0.0.1:50052 \
+                  WEBAUTHN_RELYING_PARTY_ID=localhost \
+                  WEBAUTHN_ORIGIN=http://localhost \
+                  DATABASE_URL="$(postgres-cluster url)" \
+                  CIPHER_KEY_SENSITIVE="$(openssl rand -base64 32)" \
+                  CIPHER_KEY_REGULAR="$(openssl rand -base64 32)" \
+                  CIPHER_KEY_TOTP="$(openssl rand -base64 32)" \
+                  CIPHER_KEY_ADMIN_LOG="$(openssl rand -base64 32)" \
+                  BLIND_INDEX_KEY="''${blind_index_key//$'\n'/}" \
+                  MINT_SEED="''${mint_seed//$'\n'/}" \
+                  LND_ENDPOINT=https://127.0.0.1:10009 \
+                  LND_TLS_CERT="$lnd_tls_cert" \
+                  LND_MACAROON="$(openssl rand -hex 32)" \
+                  ${binary} > logs 2>&1 &
+                pid=$!
+
+                timeout 10 tail --pid="$pid" --follow /dev/null || true
+                cat logs
+                if kill -0 "$pid" 2> /dev/null; then
+                  echo "the image stayed running despite unreachable LND" >&2
+                  exit 1
+                fi
+                status=0
+                wait "$pid" || status=$?
+                pid=""
+                if [ "$status" != 1 ]; then
+                  echo "the image exited with $status, expected 1 when LND is unreachable" >&2
+                  exit 1
+                fi
+                for line in ' migration run version=' ' migrated count=' ' stopped error=LND: '; do
+                  if ! grep --quiet --fixed-strings -- "$line" logs; then
+                    echo "the image's logs have no line with '$line'" >&2
+                    exit 1
+                  fi
+                done
+                if grep --quiet --fixed-strings -- ' listening ' logs; then
+                  echo "the image opened listening sockets despite LND probe failure" >&2
+                  exit 1
+                fi
+
+                touch "$out"
+              '';
         in
         {
           packages = {
@@ -813,26 +993,17 @@
               lineWidth = lineWidthCheck;
               inherit selectExpressionsAreOneValue testOnlyQueries vulnixWhitelist;
               testPostgres = testPostgresCheck;
-            };
+              inherit
+                deny
+                dev
+                formatter
+                lint
+                ;
+              package = serialmint;
+            }
+            // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux { image = imageStarts; };
 
-          formatter = pkgs.writeShellApplication {
-            name = "serialmint-fmt";
-            text = ''
-              args=()
-              for arg in "$@"; do
-                case "$arg" in
-                  --check) args=(--check) ;;
-                  .) ;;
-                  -*)
-                    echo "nix fmt: unknown option '$arg'" >&2
-                    exit 2
-                    ;;
-                  *) echo "nix fmt: ignored '$arg', as dev fmt formats the whole tree" >&2 ;;
-                esac
-              done
-              exec ${pkgs.lib.getExe dev} fmt "''${args[@]}"
-            '';
-          };
+          inherit formatter;
 
           shell = pkgs.mkShell {
             packages = buildTools ++ [

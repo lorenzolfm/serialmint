@@ -162,6 +162,29 @@ async fn melt_end_to_end_returns_nut08_change_with_dleq_that_swaps_cleanly() {
     .await;
     assert_eq!(status, axum::http::StatusCode::BAD_REQUEST);
     assert_eq!(nonzero_blank["code"], 11006);
+
+    let (status, bad_blank_point) = post_json(
+        &served,
+        "/v1/melt/bolt11",
+        &serde_json::json!({
+            "quote": quote_id,
+            "inputs": [{
+                "amount": 16,
+                "id": keyset_id,
+                "secret": secret_16,
+                "C": signature_16.to_hex(),
+            }],
+            "outputs": [
+                { "amount": 0, "id": keyset_id, "B_": "not-a-point" },
+            ],
+        }),
+    )
+    .await;
+    assert_eq!(status, axum::http::StatusCode::BAD_REQUEST);
+    assert_eq!(
+        bad_blank_point,
+        serde_json::json!({ "detail": "invalid cryptographic point", "code": 10000 })
+    );
     assert_eq!(lightning.payment_attempts(payment_hash), 0);
     let hashed_secret_16 = cashu::hash_to_curve(secret_16.as_bytes()).unwrap();
     let (status, checked) = post_json(
@@ -1046,6 +1069,25 @@ async fn melt_amountless_bolt11_end_to_end_covers_quote_payment_change_failure_a
     )
     .await;
     assert_eq!(status, axum::http::StatusCode::UNPROCESSABLE_ENTITY, "{non_whole_sat}");
+    assert_eq!(
+        non_whole_sat,
+        serde_json::json!({
+            "detail": "amount must be a whole multiple of 1000 msat for unit sat",
+            "code": 0,
+        })
+    );
+
+    let (status, unreadable_invoice) = post_json(
+        &served,
+        "/v1/melt/quote/bolt11",
+        &serde_json::json!({ "request": "not-a-bolt11", "unit": "sat" }),
+    )
+    .await;
+    assert_eq!(status, axum::http::StatusCode::UNPROCESSABLE_ENTITY, "{unreadable_invoice}");
+    assert_eq!(
+        unreadable_invoice,
+        serde_json::json!({ "detail": "invalid bolt11 invoice", "code": 0 })
+    );
 
     let (status, fee_quote) = post_json(
         &served,

@@ -50,7 +50,7 @@ struct ContactResponse {
 
 #[derive(serde::Serialize)]
 struct GetInfoResponse {
-    name: &'static str,
+    name: String,
     #[serde(rename = "pubkey")]
     public_key: String,
     version: String,
@@ -231,7 +231,7 @@ async fn get_info(
     ]);
     let operator = &*state.operator_info;
     axum::Json(GetInfoResponse {
-        name: features::SERVICE_NAME,
+        name: operator.mint_name().to_owned(),
         public_key: state.mint_keys.mint_public_key().to_hex(),
         version: format!("{}/{}", features::SERVICE_NAME, state.mint_version),
         description: operator
@@ -321,16 +321,24 @@ mod tests {
                 "nuts",
             ])
         );
+        assert_eq!(info["name"], features::SERVICE_NAME);
+        assert_eq!(
+            info["version"],
+            format!("{}/{}", features::SERVICE_NAME, env!("CARGO_PKG_VERSION"))
+        );
         assert_eq!(info["time"], UNIX_SECONDS);
     }
 
     #[tokio::test]
     async fn info_with_every_operator_setting_shows_them_in_nut06_shape() {
         let operator_info = features::info::OperatorInfo {
+            name: Some("Example Mint".parse().unwrap()),
             description: Some("A Cashu mint".parse().unwrap()),
-            description_long: Some("A Cashu mint, on Lightning, for sats".parse().unwrap()),
+            description_long: Some(
+                "A Cashu mint, on Lightning, for sats\nSecond line".parse().unwrap(),
+            ),
             contact: Some("email:operator@example.com,nostr:npub1operator".parse().unwrap()),
-            motd: Some("Maintenance at noon".parse().unwrap()),
+            motd: Some("Maintenance at noon\nBack at 13:00 UTC".parse().unwrap()),
             icon_url: Some("https://mint.example.com/icon.svg".parse().unwrap()),
             urls: Some("https://mint.example.com,http://mintxyz.onion".parse().unwrap()),
             tos_url: Some("https://mint.example.com/tos".parse().unwrap()),
@@ -355,8 +363,13 @@ mod tests {
                 "nuts",
             ])
         );
+        assert_eq!(info["name"], "Example Mint");
+        assert_eq!(
+            info["version"],
+            format!("{}/{}", features::SERVICE_NAME, env!("CARGO_PKG_VERSION"))
+        );
         assert_eq!(info["description"], "A Cashu mint");
-        assert_eq!(info["description_long"], "A Cashu mint, on Lightning, for sats");
+        assert_eq!(info["description_long"], "A Cashu mint, on Lightning, for sats\nSecond line");
         assert_eq!(
             info["contact"],
             serde_json::json!([
@@ -364,7 +377,7 @@ mod tests {
                 { "method": "nostr", "info": "npub1operator" },
             ])
         );
-        assert_eq!(info["motd"], "Maintenance at noon");
+        assert_eq!(info["motd"], "Maintenance at noon\nBack at 13:00 UTC");
         assert_eq!(info["icon_url"], "https://mint.example.com/icon.svg");
         assert_eq!(
             info["urls"],

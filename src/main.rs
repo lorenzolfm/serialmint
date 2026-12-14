@@ -36,18 +36,31 @@ const _: () = assert!(telemetry::EXPORT_TIMEOUT.as_nanos() < crate::shutdown::FL
 #[tokio::main]
 async fn main() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
     let command = crate::commands::Command::parse(std::env::args_os().skip(1))?;
-    let settings = crate::environment::Settings::read()?;
     match command {
-        crate::commands::Command::Serve => serve(settings).await,
+        crate::commands::Command::Help(topic) => {
+            crate::commands::print_help(topic)?;
+            Ok(std::process::ExitCode::SUCCESS)
+        },
+        crate::commands::Command::Version => {
+            crate::commands::print_version()?;
+            Ok(std::process::ExitCode::SUCCESS)
+        },
+        crate::commands::Command::Serve => {
+            let settings = crate::environment::Settings::read()?;
+            serve(settings).await
+        },
         crate::commands::Command::AdminCreate => {
+            let settings = crate::environment::AdminCreateSettings::read()?;
             crate::commands::admin_create(settings).await?;
             Ok(std::process::ExitCode::SUCCESS)
         },
         crate::commands::Command::AdminDeactivate => {
+            let settings = crate::environment::AdminSettings::read()?;
             crate::commands::admin_deactivate(settings).await?;
             Ok(std::process::ExitCode::SUCCESS)
         },
         crate::commands::Command::AdminRemovePasskeys => {
+            let settings = crate::environment::AdminSettings::read()?;
             crate::commands::admin_remove_passkeys(settings).await?;
             Ok(std::process::ExitCode::SUCCESS)
         },
@@ -66,6 +79,7 @@ async fn serve(
         trusted_proxies,
         relying_party,
         database_url,
+        database_pools,
         cipher,
         indexes,
         mint_keys,
@@ -77,14 +91,12 @@ async fn serve(
         operator_info,
         telemetry,
     } = settings;
-    let lightning: std::sync::Arc<dyn serialmint::lightning::Lightning> = std::sync::Arc::new(
-        serialmint::lightning::LndClient::connect_lazy(
-            &lnd_endpoint,
-            &lnd_tls_certificate,
-            lnd_macaroon.into_exposed(),
-        )
-        .map_err(|error| format!("LND: {error}"))?,
-    );
+    let lnd = serialmint::lightning::LndClient::connect_lazy(
+        &lnd_endpoint,
+        &lnd_tls_certificate,
+        lnd_macaroon.into_exposed(),
+    )
+    .map_err(|error| format!("LND: {error}"))?;
     let (cipher, indexes, mint_keys) =
         (std::sync::Arc::new(cipher), std::sync::Arc::new(indexes), std::sync::Arc::new(mint_keys));
     let schedule = serialmint::cron::Schedule::new(serialmint::crons::CRONS)
@@ -93,7 +105,7 @@ async fn serve(
     let outbox = serialmint::outbox::Outbox::new(serialmint::messages::HANDLERS)
         .map_err(|error| format!("outbox: {error}"))?;
 
-    let databases = crate::databases::Databases::build(database_url.expose());
+    let databases = crate::databases::Databases::build(database_url.expose(), &database_pools);
     drop(database_url);
 
     let telemetry = telemetry::init(telemetry)?;
@@ -162,7 +174,9 @@ async fn serve(
             signal = signals.next() => {
                 break 'ran failed(&format!("{} during the boot", signal.name()))
             },
-            capacity = crate::databases::check_capacity(&databases.sessions) => capacity,
+            capacity = crate::databases::check_capacity(&databases.sessions, &database_pools) => {
+                capacity
+            },
         };
         if let Err(error) = capacity {
             break 'ran failed(&error);
@@ -201,6 +215,19 @@ async fn serve(
             Ok(booted) => tracing::info!(?booted, "the keysets are ready"),
             Err(error) => break 'ran failed(&error),
         }
+        let lnd_probed = tokio::select! {
+            biased;
+            signal = signals.next() => {
+                break 'ran failed(&format!("{} during the boot", signal.name()))
+            },
+            probed = lnd.probe() => probed,
+        };
+        if let Err(error) = lnd_probed {
+            break 'ran failed(&format!("LND: {error}"));
+        }
+        tracing::info!("LND is reachable");
+        let lightning: std::sync::Arc<dyn serialmint::lightning::Lightning> =
+            std::sync::Arc::new(lnd);
         let bind_all = async {
             let grpc = bind("gRPC", "GRPC_SOCKET", grpc_socket).await?;
             let rest = bind("REST", "REST_SOCKET", rest_socket).await?;

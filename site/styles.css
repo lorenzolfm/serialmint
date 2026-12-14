@@ -81,6 +81,7 @@
 
 html {
   scroll-behavior: smooth;
+  scroll-padding-top: var(--header-offset);
   -webkit-text-size-adjust: 100%;
 }
 
@@ -111,6 +112,9 @@ a:hover {
 :focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 3px;
+}
+
+:where(:focus-visible) {
   border-radius: 3px;
 }
 
@@ -295,6 +299,7 @@ pre code {
   font-size: clamp(2rem, 4.2vw, 3.1rem);
   line-height: 1.12;
   letter-spacing: -0.03em;
+  overflow-wrap: break-word;
 }
 
 .lead {
@@ -450,11 +455,6 @@ pre code {
   margin: 0;
   font-size: 0.88rem;
   color: var(--ink-muted);
-}
-
-main,
-.section {
-  scroll-margin-top: var(--header-offset);
 }
 
 .section {
@@ -826,37 +826,22 @@ main,
   }
 
   .site-nav {
-    --scroll-cover: var(--bg);
     order: 1;
     flex-basis: 100%;
     width: 100%;
-    flex-wrap: nowrap;
-    justify-content: space-between;
-    gap: 0.75rem;
-    overflow-x: auto;
-    -webkit-overflow-scrolling: touch;
-    scrollbar-width: none;
+    gap: 0.25rem 1.15rem;
   }
 
-  .table-wrap {
-    --scroll-cover: var(--surface);
-  }
-
-  .site-nav,
   .table-wrap {
     background:
-      linear-gradient(to left, var(--scroll-cover) 30%, transparent) right / 40px 100% no-repeat,
+      linear-gradient(to left, var(--surface) 30%, transparent) right / 40px 100% no-repeat,
       radial-gradient(
         farthest-side at 100% 50%,
         var(--scroll-shadow),
         transparent
       ) right / 14px 100% no-repeat,
-      var(--scroll-cover);
+      var(--surface);
     background-attachment: local, scroll, scroll;
-  }
-
-  .site-nav::-webkit-scrollbar {
-    display: none;
   }
 
   .site-nav a {
@@ -864,8 +849,7 @@ main,
     align-items: center;
     min-height: 44px;
     padding: 0 0.2rem;
-    white-space: nowrap;
-    flex-shrink: 0;
+    overflow-wrap: anywhere;
   }
 
   .site-nav a:focus-visible {
@@ -890,6 +874,14 @@ main,
 }
 
 @media (max-width: 640px) {
+  :root {
+    --header-offset: 1rem;
+  }
+
+  .site-header {
+    position: static;
+  }
+
   .table-wrap {
     overflow-x: visible;
     background: transparent;
@@ -926,6 +918,7 @@ main,
 
   .data-table tbody {
     display: grid;
+    grid-template-columns: minmax(0, 1fr);
     gap: 0.75rem;
   }
 
@@ -935,13 +928,20 @@ main,
     border-radius: var(--radius);
     padding: 0.9rem 1rem;
     display: grid;
+    grid-template-columns: minmax(0, 1fr);
     gap: 0.55rem;
+    min-width: 0;
   }
 
   .data-table td {
     padding: 0;
     border-bottom: 0;
+    min-width: 0;
     white-space: normal;
+    overflow-wrap: anywhere;
+  }
+
+  .data-table td code {
     overflow-wrap: anywhere;
   }
 
