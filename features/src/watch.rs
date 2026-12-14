@@ -237,9 +237,22 @@ pub enum Opened<W: Watch> {
 }
 
 #[must_use]
+pub enum OpenedMany<W: Watch> {
+    Watching(Vec<(W::Value, Watcher<W>)>),
+    NotFound,
+    Refused(Refused),
+}
+
+#[must_use]
 pub struct Permit<W: Watch> {
     hub: Hub<W>,
     permit: tokio::sync::OwnedSemaphorePermit,
+}
+
+#[must_use]
+pub struct PermitBatch<W: Watch> {
+    hub: Hub<W>,
+    permits: tokio::sync::OwnedSemaphorePermit,
 }
 
 impl<W: Watch> Permit<W> {
@@ -279,6 +292,94 @@ impl<W: Watch> Permit<W> {
     }
 }
 
+impl<W: Watch> PermitBatch<W> {
+    pub async fn open_many(
+        self,
+        database: &database::Pool,
+        keys: Vec<W::Key>,
+    ) -> Result<OpenedMany<W>, database::Error> {
+        assert!(keys.len() <= READ_KEYS_MAX, "{} keys", keys.len());
+        let Self { hub, mut permits } = self;
+        assert_eq!(
+            permits.num_permits(),
+            keys.len(),
+            "{} permits for {} keys",
+            permits.num_permits(),
+            keys.len()
+        );
+        let mut unique = std::collections::HashSet::with_capacity(keys.len());
+        assert!(keys.iter().all(|key| unique.insert(key)), "duplicate key in open_many");
+        drop(unique);
+        if hub.0.bounds.stop.is_closed() {
+            return Ok(OpenedMany::Refused(Refused::Stopping));
+        }
+        if keys.is_empty() {
+            return Ok(OpenedMany::Watching(Vec::new()));
+        }
+        let mut subscriptions = Vec::with_capacity(keys.len());
+        {
+            let mut held = hub.0.lock();
+            for key in &keys {
+                let permit = permits
+                    .split(1)
+                    .unwrap_or_else(|| unreachable!("permit batch holds one permit per key"));
+                let receiver = held.subscribe(key.clone(), hub.0.bounds.streams_max);
+                subscriptions.push(Subscription {
+                    hub: std::sync::Arc::clone(&hub.0),
+                    key: key.clone(),
+                    receiver: Some(receiver),
+                    _permit: permit,
+                });
+            }
+        }
+        let read_keys = keys.clone();
+        let read =
+            database.read(async move |connection| W::read(connection, &read_keys).await).await?;
+        let mut found = std::collections::HashMap::with_capacity(read.len());
+        for (read_key, versioned) in read {
+            let previous = found.insert(read_key, versioned);
+            assert!(previous.is_none(), "a read gave the same key twice");
+        }
+        let mut missing = false;
+        let mut ordered = Vec::with_capacity(keys.len());
+        for key in &keys {
+            if let Some(versioned) = found.remove(key) {
+                ordered.push((key, versioned));
+            } else {
+                missing = true;
+            }
+        }
+        assert!(
+            found.is_empty(),
+            "a read of {} keys gave one that it wasn't asked for",
+            keys.len()
+        );
+        if missing {
+            return Ok(OpenedMany::NotFound);
+        }
+        {
+            let held = hub.0.lock();
+            for (key, versioned) in ordered {
+                let Some(sender) = held.sender(key) else {
+                    unreachable!("a key is held while it has a watcher: {key:?}");
+                };
+                offer(sender, Some(versioned));
+            }
+        }
+        let mut opened = Vec::with_capacity(subscriptions.len());
+        for mut subscription in subscriptions {
+            let first = match &*subscription.receiver().borrow_and_update() {
+                Slot::Present(first) => first.clone(),
+                Slot::Gone => return Ok(OpenedMany::NotFound),
+                Slot::Unread => unreachable!("an offer of a value leaves one held"),
+            };
+            let sent = Sent::after_sending::<W>(&first, hub.0.bounds.idle_max);
+            opened.push((first.value, Watcher { subscription, sent }));
+        }
+        Ok(OpenedMany::Watching(opened))
+    }
+}
+
 impl<W: Watch> Hub<W> {
     #[cfg(feature = "testing")]
     #[must_use]
@@ -298,6 +399,21 @@ impl<W: Watch> Hub<W> {
         Ok(Permit { hub: self.clone(), permit })
     }
 
+    pub fn reserve_many(&self, count: usize) -> Result<PermitBatch<W>, Refused> {
+        assert!(count <= READ_KEYS_MAX, "{count} keys");
+        let bounds = &self.0.bounds;
+        if bounds.stop.is_closed() {
+            return Err(Refused::Stopping);
+        }
+        let permits =
+            u32::try_from(count).unwrap_or_else(|_| unreachable!("READ_KEYS_MAX fits in u32"));
+        let Ok(permits) = std::sync::Arc::clone(&bounds.streams).try_acquire_many_owned(permits)
+        else {
+            return Err(Refused::Full);
+        };
+        Ok(PermitBatch { hub: self.clone(), permits })
+    }
+
     pub async fn open(
         &self,
         database: &database::Pool,
@@ -306,6 +422,18 @@ impl<W: Watch> Hub<W> {
         match self.reserve() {
             Ok(permit) => permit.open(database, key).await,
             Err(refused) => Ok(Opened::Refused(refused)),
+        }
+    }
+
+    pub async fn open_many(
+        &self,
+        database: &database::Pool,
+        keys: Vec<W::Key>,
+    ) -> Result<OpenedMany<W>, database::Error> {
+        assert!(keys.len() <= READ_KEYS_MAX, "{} keys", keys.len());
+        match self.reserve_many(keys.len()) {
+            Ok(permits) => permits.open_many(database, keys).await,
+            Err(refused) => Ok(OpenedMany::Refused(refused)),
         }
     }
 
@@ -864,5 +992,170 @@ mod tests {
         assert!(matches!(full.reserve(), Err(crate::watch::Refused::Stopping)));
         assert!(matches!(other.reserve(), Err(crate::watch::Refused::Stopping)));
         drop(other_held);
+    }
+
+    #[tokio::test]
+    async fn open_many_preserves_key_order_within_one_transaction_and_delivers_updates() {
+        let (test_database, database) = setup(100).await;
+        let (client, connection) =
+            tokio_postgres::connect(test_database.url(), tokio_postgres::NoTls).await.unwrap();
+        tokio::spawn(connection);
+        client
+            .batch_execute(
+                "SET default_transaction_isolation = 'read committed';
+                 UPDATE counters SET value = id * 10;",
+            )
+            .await
+            .unwrap();
+
+        let limit = std::num::NonZeroUsize::new(128).unwrap();
+        let mut builder = crate::watch::Builder::bounded(limit, crate::watch::IDLE_MAX);
+        let hub = builder.hub::<Counted>();
+        let watches = builder.build();
+
+        let empty = database::within(database::Budget::of(0), hub.open_many(&database, Vec::new()))
+            .await
+            .unwrap();
+        assert!(matches!(empty, crate::watch::OpenedMany::Watching(items) if items.is_empty()));
+
+        let requested: Vec<i32> = (1..=100).rev().collect();
+        let opened =
+            database::within(database::Budget::of(1), hub.open_many(&database, requested.clone()))
+                .await
+                .unwrap();
+        let crate::watch::OpenedMany::Watching(mut streams) = opened else {
+            panic!("expected OpenedMany::Watching");
+        };
+        assert_eq!(streams.len(), 100);
+        assert_eq!(hub.0.bounds.streams.available_permits(), limit.get() - 100);
+        assert_eq!(keys(&hub), 100);
+        for (expected_id, (first, _)) in requested.iter().zip(&streams) {
+            assert_eq!(*first, expected_id * 10);
+        }
+
+        client
+            .execute("UPDATE counters SET value = 7777, version = 2 WHERE id = 42", &[])
+            .await
+            .unwrap();
+        watches.heard("counter 42");
+        assert_eq!(watches.read_changed(&database).await, crate::watch::ReadOutcome::Succeeded);
+        let index_42 = requested.iter().position(|&id| id == 42).unwrap();
+        assert_eq!(streams[index_42].1.next().await, Ok(7777));
+
+        let dropped_one = streams.pop().unwrap();
+        drop(dropped_one);
+        assert_eq!(hub.0.bounds.streams.available_permits(), limit.get() - 99);
+        assert_eq!(keys(&hub), 99);
+
+        drop(streams);
+        assert_eq!(hub.0.bounds.streams.available_permits(), limit.get());
+        assert_eq!(keys(&hub), 0);
+        drop(watches);
+    }
+
+    #[tokio::test]
+    async fn open_many_handles_concurrent_offer_updates_and_gone_slot() {
+        let (_test_database, database) = setup(3).await;
+        let mut builder = crate::watch::Builder::bounded(STREAMS, crate::watch::IDLE_MAX);
+        let hub = builder.hub::<Counted>();
+        let watches = builder.build();
+
+        let (_, existing_one) = open(&hub, &database, 1).await;
+        {
+            let held = hub.0.lock();
+            let sender = held.sender(&1).unwrap();
+            crate::watch::offer(
+                sender,
+                Some(crate::watch::Versioned {
+                    version: crate::watch::Version::new(10),
+                    value: 999,
+                }),
+            );
+        }
+
+        let opened = hub.open_many(&database, vec![2, 1, 3]).await.unwrap();
+        let crate::watch::OpenedMany::Watching(streams) = opened else {
+            panic!("expected OpenedMany::Watching");
+        };
+        let first_values: Vec<i32> = streams.iter().map(|(first, _)| *first).collect();
+        assert_eq!(first_values, vec![0, 999, 0]);
+        drop(streams);
+        assert_eq!(hub.0.bounds.streams.available_permits(), STREAMS.get() - 1);
+        assert_eq!(keys(&hub), 1);
+
+        {
+            let held = hub.0.lock();
+            let sender = held.sender(&1).unwrap();
+            crate::watch::offer(sender, None);
+        }
+        let gone = hub.open_many(&database, vec![2, 1, 3]).await.unwrap();
+        assert!(matches!(gone, crate::watch::OpenedMany::NotFound));
+        assert_eq!(hub.0.bounds.streams.available_permits(), STREAMS.get() - 1);
+        assert_eq!(keys(&hub), 1);
+
+        drop(existing_one);
+        assert_eq!(hub.0.bounds.streams.available_permits(), STREAMS.get());
+        assert_eq!(keys(&hub), 0);
+        drop(watches);
+    }
+
+    #[tokio::test]
+    async fn open_many_not_found_leaks_zero_keys_and_permits() {
+        let (_test_database, database) = setup(3).await;
+        let mut builder = crate::watch::Builder::bounded(STREAMS, crate::watch::IDLE_MAX);
+        let hub = builder.hub::<Counted>();
+        let watches = builder.build();
+
+        let result = hub.open_many(&database, vec![1, 999, 2]).await.unwrap();
+        assert!(matches!(result, crate::watch::OpenedMany::NotFound));
+        assert_eq!(keys(&hub), 0);
+        assert_eq!(hub.0.bounds.streams.available_permits(), STREAMS.get());
+        drop(watches);
+    }
+
+    #[tokio::test]
+    async fn open_many_refuses_when_full_or_stopping_without_leaking_permits() {
+        let (_test_database, database) = setup(4).await;
+        let three = std::num::NonZeroUsize::new(3).unwrap();
+        let mut builder = crate::watch::Builder::bounded(three, crate::watch::IDLE_MAX);
+        let hub = builder.hub::<Counted>();
+        let watches = builder.build();
+
+        let opened = hub.open_many(&database, vec![1, 2]).await.unwrap();
+        let crate::watch::OpenedMany::Watching(mut streams) = opened else {
+            panic!("expected OpenedMany::Watching");
+        };
+        assert_eq!(hub.0.bounds.streams.available_permits(), 1);
+
+        let full = hub.open_many(&database, vec![3, 4]).await.unwrap();
+        assert!(matches!(full, crate::watch::OpenedMany::Refused(crate::watch::Refused::Full)));
+        assert_eq!(hub.0.bounds.streams.available_permits(), 1);
+        assert_eq!(keys(&hub), 2);
+
+        drop(streams.pop());
+        assert_eq!(hub.0.bounds.streams.available_permits(), 2);
+        assert_eq!(keys(&hub), 1);
+
+        let reserved = hub.reserve_many(2).unwrap();
+        assert_eq!(hub.0.bounds.streams.available_permits(), 0);
+        drop(watches);
+
+        let stopping = reserved.open_many(&database, vec![3, 4]).await.unwrap();
+        assert!(matches!(
+            stopping,
+            crate::watch::OpenedMany::Refused(crate::watch::Refused::Stopping)
+        ));
+        assert_eq!(hub.0.bounds.streams.available_permits(), 2);
+        assert_eq!(keys(&hub), 1);
+
+        let stopped = hub.open_many(&database, vec![1]).await.unwrap();
+        assert!(matches!(
+            stopped,
+            crate::watch::OpenedMany::Refused(crate::watch::Refused::Stopping)
+        ));
+
+        drop(streams);
+        assert_eq!(hub.0.bounds.streams.available_permits(), 3);
+        assert_eq!(keys(&hub), 0);
     }
 }

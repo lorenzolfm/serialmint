@@ -563,37 +563,36 @@ async fn subscribe_mint_quotes(
         )];
     }
 
-    let mut opened_watchers = Vec::with_capacity(quote_ids.len());
-    for quote_id in quote_ids {
-        let opened = database::within(
-            database::Budget::of(1),
-            features::mint::watch(&state.database, &state.mint_quote_watch, quote_id.digest()),
-        )
-        .await;
-        match opened {
-            Ok(features::watch::Opened::Watching { first, watcher }) => {
-                opened_watchers.push((quote_id, first, watcher));
-            },
-            Ok(features::watch::Opened::NotFound) => {
-                return vec![serialize_error(
-                    Some(id),
-                    JSONRPC_INVALID_PARAMS,
-                    "mint quote not found",
-                )];
-            },
-            Ok(features::watch::Opened::Refused(_)) => {
-                return vec![serialize_error(
-                    Some(id),
-                    JSONRPC_INTERNAL_ERROR,
-                    "watch capacity unavailable",
-                )];
-            },
-            Err(error) => {
-                tracing::warn!(%error, "websocket mint quote subscribe failed");
-                return vec![serialize_error(Some(id), JSONRPC_INTERNAL_ERROR, "internal error")];
-            },
-        }
-    }
+    let digests: Vec<_> = quote_ids.iter().copied().map(features::mint::QuoteId::digest).collect();
+    let opened = database::within(
+        database::Budget::of(1),
+        features::mint::watch_many(&state.database, &state.mint_quote_watch, digests),
+    )
+    .await;
+    let opened_watchers = match opened {
+        Ok(features::watch::OpenedMany::Watching(watchers)) => {
+            assert_eq!(watchers.len(), quote_ids.len());
+            quote_ids
+                .into_iter()
+                .zip(watchers)
+                .map(|(quote_id, (first, watcher))| (quote_id, first, watcher))
+                .collect::<Vec<_>>()
+        },
+        Ok(features::watch::OpenedMany::NotFound) => {
+            return vec![serialize_error(Some(id), JSONRPC_INVALID_PARAMS, "mint quote not found")];
+        },
+        Ok(features::watch::OpenedMany::Refused(_)) => {
+            return vec![serialize_error(
+                Some(id),
+                JSONRPC_INTERNAL_ERROR,
+                "watch capacity unavailable",
+            )];
+        },
+        Err(error) => {
+            tracing::warn!(%error, "websocket mint quote subscribe failed");
+            return vec![serialize_error(Some(id), JSONRPC_INTERNAL_ERROR, "internal error")];
+        },
+    };
 
     let generation = subscriptions.allocate_generation();
     let mut replies = Vec::with_capacity(1 + opened_watchers.len());
@@ -675,37 +674,37 @@ async fn subscribe_melt_quotes(
         )];
     }
 
-    let mut opened_watchers = Vec::with_capacity(quote_ids.len());
-    for quote_id in quote_ids {
-        let opened = database::within(
-            database::Budget::of(1),
-            features::melt::watch(&state.database, &state.melt_quote_watch, quote_id.digest()),
-        )
-        .await;
-        match opened {
-            Ok(features::watch::Opened::Watching { first, watcher }) => {
-                opened_watchers.push((quote_id, first, watcher));
-            },
-            Ok(features::watch::Opened::NotFound) => {
-                return vec![serialize_error(
-                    Some(id),
-                    JSONRPC_INVALID_PARAMS,
-                    "melt quote not found",
-                )];
-            },
-            Ok(features::watch::Opened::Refused(_)) => {
-                return vec![serialize_error(
-                    Some(id),
-                    JSONRPC_INTERNAL_ERROR,
-                    "watch capacity unavailable",
-                )];
-            },
-            Err(error) => {
-                tracing::warn!(%error, "websocket melt quote subscribe failed");
-                return vec![serialize_error(Some(id), JSONRPC_INTERNAL_ERROR, "internal error")];
-            },
-        }
-    }
+    let digests: Vec<_> =
+        quote_ids.iter().copied().map(features::melt::MeltQuoteId::digest).collect();
+    let opened = database::within(
+        database::Budget::of(1),
+        features::melt::watch_many(&state.database, &state.melt_quote_watch, digests),
+    )
+    .await;
+    let opened_watchers = match opened {
+        Ok(features::watch::OpenedMany::Watching(watchers)) => {
+            assert_eq!(watchers.len(), quote_ids.len());
+            quote_ids
+                .into_iter()
+                .zip(watchers)
+                .map(|(quote_id, (first, watcher))| (quote_id, first, watcher))
+                .collect::<Vec<_>>()
+        },
+        Ok(features::watch::OpenedMany::NotFound) => {
+            return vec![serialize_error(Some(id), JSONRPC_INVALID_PARAMS, "melt quote not found")];
+        },
+        Ok(features::watch::OpenedMany::Refused(_)) => {
+            return vec![serialize_error(
+                Some(id),
+                JSONRPC_INTERNAL_ERROR,
+                "watch capacity unavailable",
+            )];
+        },
+        Err(error) => {
+            tracing::warn!(%error, "websocket melt quote subscribe failed");
+            return vec![serialize_error(Some(id), JSONRPC_INTERNAL_ERROR, "internal error")];
+        },
+    };
 
     let generation = subscriptions.allocate_generation();
     let mut replies = Vec::with_capacity(1 + opened_watchers.len());
@@ -788,34 +787,33 @@ async fn subscribe_proof_states(
         )];
     }
 
-    let mut opened_watchers = Vec::with_capacity(hashed_secrets.len());
-    for hashed_secret in hashed_secrets {
-        let opened = database::within(
-            database::Budget::of(1),
-            features::swap::watch_proof_state(
-                &state.database,
-                &state.proof_state_watch,
-                hashed_secret,
-            ),
-        )
-        .await;
-        match opened {
-            Ok(features::watch::Opened::Watching { first, watcher }) => {
-                opened_watchers.push((first, watcher));
-            },
-            Ok(features::watch::Opened::NotFound | features::watch::Opened::Refused(_)) => {
-                return vec![serialize_error(
-                    Some(id),
-                    JSONRPC_INTERNAL_ERROR,
-                    "watch capacity unavailable",
-                )];
-            },
-            Err(error) => {
-                tracing::warn!(%error, "websocket proof state subscribe failed");
-                return vec![serialize_error(Some(id), JSONRPC_INTERNAL_ERROR, "internal error")];
-            },
-        }
-    }
+    let expected_count = hashed_secrets.len();
+    let opened = database::within(
+        database::Budget::of(1),
+        features::swap::watch_proof_states(
+            &state.database,
+            &state.proof_state_watch,
+            hashed_secrets,
+        ),
+    )
+    .await;
+    let opened_watchers = match opened {
+        Ok(features::watch::OpenedMany::Watching(watchers)) => {
+            assert_eq!(watchers.len(), expected_count);
+            watchers
+        },
+        Ok(features::watch::OpenedMany::NotFound | features::watch::OpenedMany::Refused(_)) => {
+            return vec![serialize_error(
+                Some(id),
+                JSONRPC_INTERNAL_ERROR,
+                "watch capacity unavailable",
+            )];
+        },
+        Err(error) => {
+            tracing::warn!(%error, "websocket proof state subscribe failed");
+            return vec![serialize_error(Some(id), JSONRPC_INTERNAL_ERROR, "internal error")];
+        },
+    };
 
     let generation = subscriptions.allocate_generation();
     let mut replies = Vec::with_capacity(1 + opened_watchers.len());
@@ -1350,5 +1348,390 @@ mod tests {
             parse_reply(&max_subs_reply[0])["error"]["message"],
             "subscription limit exceeded for connection"
         );
+    }
+
+    fn live_app_state(
+        database: database::Pool,
+        streams_per_hub_max: usize,
+    ) -> (crate::state::AppState, features::watch::Watches) {
+        let limit = std::num::NonZeroUsize::new(streams_per_hub_max).unwrap();
+        let mut builder = features::watch::Builder::bounded(limit, features::watch::IDLE_MAX);
+        let mint_quote_watch = builder.hub::<features::mint::MintQuoteWatch>();
+        let melt_quote_watch = builder.hub::<features::melt::MeltQuoteWatch>();
+        let proof_state_watch = builder.hub::<features::swap::ProofStateWatch>();
+        let watches = builder.build();
+        let state = crate::state::AppState {
+            database,
+            cipher: std::sync::Arc::new(seal::testing::cipher()),
+            indexes: std::sync::Arc::new(blind_index::testing::indexes()),
+            mint_keys: std::sync::Arc::new(
+                features::keysets::MintKeys::new(cashu::testing::seed()).unwrap(),
+            ),
+            mint_version: env!("CARGO_PKG_VERSION"),
+            operator_info: std::sync::Arc::default(),
+            unix_seconds_now: || 1_700_000_000,
+            mint_quote_watch,
+            melt_quote_watch,
+            proof_state_watch,
+        };
+        (state, watches)
+    }
+
+    async fn wait_for_permits<W: features::watch::Watch>(
+        hub: &features::watch::Hub<W>,
+        count: usize,
+    ) {
+        for _ in 0..50 {
+            if hub.reserve_many(count).is_ok() {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(hub.reserve_many(count).is_ok(), "hub did not release {count} permits");
+    }
+
+    #[tokio::test]
+    async fn batch_subscribe_orders_notifications_releases_permits_and_rejects_atomically() {
+        let test_database = database::testing::test_database().await;
+        let wait = database::WaitTimeout::new(std::time::Duration::from_secs(10)).unwrap();
+        let database = database::testing::pool(
+            test_database.url(),
+            std::num::NonZeroU16::new(4).unwrap(),
+            wait,
+        )
+        .unwrap();
+        let (state, _watches) = live_app_state(database.clone(), 100);
+
+        let (mint_quote_ids, melt_quote_ids, issued_mint_quote_id) = database
+            .write(async |connection| {
+                let mut mint_quote_ids = Vec::with_capacity(100);
+                let mut melt_quote_ids = Vec::with_capacity(100);
+                let mut issued_mint_quote_id = None;
+                let amount = database::types::PositiveBigint::try_from(16_i64).unwrap();
+                let fee_reserve = database::types::NonNegativeBigint::try_from(1_i64).unwrap();
+                let expires_in = std::time::Duration::from_secs(3600);
+                let expires_at = connection.now().get() + time::Duration::hours(1);
+                for index in 0..100_u8 {
+                    let bech32 = b"qpzry9x8gf2tvdw0";
+                    let tag = format!(
+                        "{}{}",
+                        char::from(bech32[usize::from(index >> 4)]),
+                        char::from(bech32[usize::from(index & 0x0f)])
+                    );
+                    let mint_uuid = database::types::Uuidv7::new(connection.now());
+                    let mint_id = features::mint::QuoteId::parse(&mint_uuid.to_string()).unwrap();
+                    let awaiting = database::queries::mint_quotes::create(
+                        connection,
+                        mint_id.digest(),
+                        database::queries::keysets::MintUnit::Sat,
+                        amount,
+                        None,
+                        None,
+                        expires_in,
+                    )
+                    .await?;
+                    let invoice = database::queries::mint_quotes::Bolt11Invoice::new(format!(
+                        "lnbc160n1p0qqqqqq{tag}"
+                    ))
+                    .unwrap();
+                    let payment_hash =
+                        database::queries::mint_quotes::PaymentHash::new([index; 32]);
+                    let unpaid = database::queries::mint_quotes::record_invoice(
+                        connection,
+                        &awaiting,
+                        &invoice,
+                        payment_hash,
+                    )
+                    .await?;
+                    if index == 0 {
+                        let batch =
+                            database::queries::NonEmptyBatch::try_from_vec(vec![(&unpaid, amount)])
+                                .unwrap();
+                        let paid = database::queries::mint_quotes::mark_paid(connection, &batch)
+                            .await?
+                            .pop()
+                            .unwrap();
+                        database::queries::mint_quotes::record_issuance(connection, &paid, amount)
+                            .await?;
+                        issued_mint_quote_id = Some(mint_id);
+                    }
+                    mint_quote_ids.push(mint_id);
+
+                    let melt_uuid = database::types::Uuidv7::new(connection.now());
+                    let melt_id: features::melt::MeltQuoteId =
+                        melt_uuid.to_string().parse().unwrap();
+                    let melt_invoice = database::queries::mint_quotes::Bolt11Invoice::new(format!(
+                        "lnbc160n1p0pppppp{tag}"
+                    ))
+                    .unwrap();
+                    let database::queries::mint_quotes::Bolt11InvoiceKind::Fixed(melt_invoice) =
+                        melt_invoice.into_kind()
+                    else {
+                        panic!("expected fixed bolt11 invoice");
+                    };
+                    let melt_hash = database::queries::mint_quotes::PaymentHash::new(
+                        [index.wrapping_add(128); 32],
+                    );
+                    database::queries::melt_quotes::create(
+                        connection,
+                        melt_id.digest(),
+                        database::queries::keysets::MintUnit::Sat,
+                        amount,
+                        fee_reserve,
+                        &database::queries::melt_quotes::MeltRequest::Fixed(melt_invoice),
+                        melt_hash,
+                        expires_at,
+                    )
+                    .await?;
+                    melt_quote_ids.push(melt_id);
+                }
+                Ok((mint_quote_ids, melt_quote_ids, issued_mint_quote_id))
+            })
+            .await
+            .unwrap();
+
+        let proof_points: Vec<cashu::Point> = (0..100_u32)
+            .map(|index| {
+                cashu::hash_to_curve(format!("ws-batch-proof-{index}").as_bytes()).unwrap()
+            })
+            .collect();
+
+        let mint_digests: Vec<_> =
+            mint_quote_ids.iter().copied().map(features::mint::QuoteId::digest).collect();
+        let opened_mints = database::within(
+            database::Budget::of(1),
+            features::mint::watch_many(&state.database, &state.mint_quote_watch, mint_digests),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            opened_mints,
+            features::watch::OpenedMany::Watching(watchers) if watchers.len() == 100
+        ));
+
+        let melt_digests: Vec<_> =
+            melt_quote_ids.iter().copied().map(features::melt::MeltQuoteId::digest).collect();
+        let opened_melts = database::within(
+            database::Budget::of(1),
+            features::melt::watch_many(&state.database, &state.melt_quote_watch, melt_digests),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            opened_melts,
+            features::watch::OpenedMany::Watching(watchers) if watchers.len() == 100
+        ));
+
+        let opened_proofs = database::within(
+            database::Budget::of(1),
+            features::swap::watch_proof_states(
+                &state.database,
+                &state.proof_state_watch,
+                proof_points.clone(),
+            ),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            opened_proofs,
+            features::watch::OpenedMany::Watching(watchers) if watchers.len() == 100
+        ));
+
+        let mut subscriptions = super::ActiveSubscriptions::new();
+        let (sender, _receiver) = tokio::sync::mpsc::channel(256);
+
+        let missing_mint = "019e6d5a-2347-7000-8afa-051ae571f334".to_owned();
+        let missing_mint_reply = super::handle_text_message(
+            &serde_json::json!({
+                "jsonrpc": "2.0",
+                "method": "subscribe",
+                "params": {
+                    "kind": "bolt11_mint_quote",
+                    "subId": "mint-missing",
+                    "filters": [
+                        mint_quote_ids[1].to_hyphenated_string(),
+                        missing_mint,
+                        mint_quote_ids[2].to_hyphenated_string(),
+                    ],
+                },
+                "id": 100,
+            })
+            .to_string(),
+            &state,
+            &mut subscriptions,
+            &sender,
+        )
+        .await;
+        assert_eq!(
+            parse_reply(&missing_mint_reply[0])["error"]["code"],
+            super::JSONRPC_INVALID_PARAMS
+        );
+        assert_eq!(parse_reply(&missing_mint_reply[0])["error"]["message"], "mint quote not found");
+        assert!(subscriptions.entries.is_empty());
+        wait_for_permits(&state.mint_quote_watch, 100).await;
+
+        let held_one = state.mint_quote_watch.reserve().unwrap();
+        let mint_filters_reversed: Vec<String> = mint_quote_ids
+            .iter()
+            .rev()
+            .copied()
+            .map(features::mint::QuoteId::to_hyphenated_string)
+            .collect();
+        let full_reply = super::handle_text_message(
+            &serde_json::json!({
+                "jsonrpc": "2.0",
+                "method": "subscribe",
+                "params": {
+                    "kind": "bolt11_mint_quote",
+                    "subId": "mint-full",
+                    "filters": mint_filters_reversed,
+                },
+                "id": 101,
+            })
+            .to_string(),
+            &state,
+            &mut subscriptions,
+            &sender,
+        )
+        .await;
+        assert_eq!(parse_reply(&full_reply[0])["error"]["code"], super::JSONRPC_INTERNAL_ERROR);
+        assert_eq!(parse_reply(&full_reply[0])["error"]["message"], "watch capacity unavailable");
+        assert!(subscriptions.entries.is_empty());
+        drop(held_one);
+        wait_for_permits(&state.mint_quote_watch, 100).await;
+
+        let mint_replies = super::handle_text_message(
+            &serde_json::json!({
+                "jsonrpc": "2.0",
+                "method": "subscribe",
+                "params": {
+                    "kind": "bolt11_mint_quote",
+                    "subId": "mint-100",
+                    "filters": mint_filters_reversed,
+                },
+                "id": 102,
+            })
+            .to_string(),
+            &state,
+            &mut subscriptions,
+            &sender,
+        )
+        .await;
+        assert_eq!(mint_replies.len(), 101);
+        assert_eq!(parse_reply(&mint_replies[0])["result"]["status"], "OK");
+        for (expected_id, reply) in mint_quote_ids.iter().rev().zip(&mint_replies[1..]) {
+            let parsed = parse_reply(reply);
+            assert_eq!(parsed["params"]["subId"], "mint-100");
+            assert_eq!(parsed["params"]["payload"]["quote"], expected_id.to_hyphenated_string());
+            let expected_state =
+                if Some(*expected_id) == issued_mint_quote_id { "ISSUED" } else { "UNPAID" };
+            assert_eq!(parsed["params"]["payload"]["state"], expected_state);
+        }
+        assert_eq!(subscriptions.watcher_count, 99);
+        assert!(state.mint_quote_watch.reserve().is_ok());
+
+        let unsub_mint = super::handle_text_message(
+            &serde_json::json!({
+                "jsonrpc": "2.0",
+                "method": "unsubscribe",
+                "params": { "subId": "mint-100" },
+                "id": 103,
+            })
+            .to_string(),
+            &state,
+            &mut subscriptions,
+            &sender,
+        )
+        .await;
+        assert_eq!(parse_reply(&unsub_mint[0])["result"]["status"], "OK");
+        assert_eq!(subscriptions.watcher_count, 0);
+        wait_for_permits(&state.mint_quote_watch, 100).await;
+
+        let missing_melt = "019e6d5a-2347-7000-8afa-051ae571f335".to_owned();
+        let missing_melt_reply = super::handle_text_message(
+            &serde_json::json!({
+                "jsonrpc": "2.0",
+                "method": "subscribe",
+                "params": {
+                    "kind": "bolt11_melt_quote",
+                    "subId": "melt-missing",
+                    "filters": [melt_quote_ids[0].to_string(), missing_melt],
+                },
+                "id": 104,
+            })
+            .to_string(),
+            &state,
+            &mut subscriptions,
+            &sender,
+        )
+        .await;
+        assert_eq!(
+            parse_reply(&missing_melt_reply[0])["error"]["code"],
+            super::JSONRPC_INVALID_PARAMS
+        );
+        assert_eq!(parse_reply(&missing_melt_reply[0])["error"]["message"], "melt quote not found");
+        wait_for_permits(&state.melt_quote_watch, 100).await;
+
+        let melt_filters_reversed: Vec<String> =
+            melt_quote_ids.iter().rev().map(ToString::to_string).collect();
+        let melt_replies = super::handle_text_message(
+            &serde_json::json!({
+                "jsonrpc": "2.0",
+                "method": "subscribe",
+                "params": {
+                    "kind": "bolt11_melt_quote",
+                    "subId": "melt-100",
+                    "filters": melt_filters_reversed,
+                },
+                "id": 105,
+            })
+            .to_string(),
+            &state,
+            &mut subscriptions,
+            &sender,
+        )
+        .await;
+        assert_eq!(melt_replies.len(), 101);
+        assert_eq!(parse_reply(&melt_replies[0])["result"]["status"], "OK");
+        for (expected_id, reply) in melt_quote_ids.iter().rev().zip(&melt_replies[1..]) {
+            let parsed = parse_reply(reply);
+            assert_eq!(parsed["params"]["subId"], "melt-100");
+            assert_eq!(parsed["params"]["payload"]["quote"], expected_id.to_string());
+            assert_eq!(parsed["params"]["payload"]["state"], "UNPAID");
+        }
+        assert_eq!(subscriptions.watcher_count, 100);
+        assert!(subscriptions.remove("melt-100"));
+        wait_for_permits(&state.melt_quote_watch, 100).await;
+
+        let proof_filters_reversed: Vec<String> =
+            proof_points.iter().rev().map(cashu::Point::to_hex).collect();
+        let proof_replies = super::handle_text_message(
+            &serde_json::json!({
+                "jsonrpc": "2.0",
+                "method": "subscribe",
+                "params": {
+                    "kind": "proof_state",
+                    "subId": "proof-100",
+                    "filters": proof_filters_reversed,
+                },
+                "id": 106,
+            })
+            .to_string(),
+            &state,
+            &mut subscriptions,
+            &sender,
+        )
+        .await;
+        assert_eq!(proof_replies.len(), 101);
+        assert_eq!(parse_reply(&proof_replies[0])["result"]["status"], "OK");
+        for (expected_point, reply) in proof_points.iter().rev().zip(&proof_replies[1..]) {
+            let parsed = parse_reply(reply);
+            assert_eq!(parsed["params"]["subId"], "proof-100");
+            assert_eq!(parsed["params"]["payload"]["Y"], expected_point.to_hex());
+            assert_eq!(parsed["params"]["payload"]["state"], "UNSPENT");
+        }
+        assert_eq!(subscriptions.watcher_count, 100);
+        assert!(subscriptions.remove("proof-100"));
+        wait_for_permits(&state.proof_state_watch, 100).await;
     }
 }

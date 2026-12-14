@@ -43,6 +43,7 @@ impl Served {
             std::sync::Arc::new(serialmint::lightning::FakeLightning::new()),
             false,
             false,
+            STREAMS_PER_HUB_MAX,
         )
         .await
     }
@@ -56,6 +57,7 @@ impl Served {
             std::sync::Arc::new(serialmint::lightning::FakeLightning::new()),
             false,
             false,
+            STREAMS_PER_HUB_MAX,
         )
         .await
     }
@@ -63,12 +65,20 @@ impl Served {
     pub(crate) async fn start_with_lightning(
         lightning: std::sync::Arc<serialmint::lightning::FakeLightning>,
     ) -> Result<Self, Box<dyn std::error::Error>> {
+        Self::start_with_lightning_and_streams(lightning, STREAMS_PER_HUB_MAX).await
+    }
+
+    pub(crate) async fn start_with_lightning_and_streams(
+        lightning: std::sync::Arc<serialmint::lightning::FakeLightning>,
+        streams_per_hub_max: std::num::NonZeroUsize,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
         Self::start_with(
             features::forwarded::TrustedProxies::none(),
             "1".parse()?,
             lightning,
             true,
             false,
+            streams_per_hub_max,
         )
         .await
     }
@@ -82,6 +92,7 @@ impl Served {
             lightning,
             true,
             true,
+            STREAMS_PER_HUB_MAX,
         )
         .await
     }
@@ -92,6 +103,7 @@ impl Served {
         lightning: std::sync::Arc<serialmint::lightning::FakeLightning>,
         run_outbox: bool,
         run_settlement: bool,
+        streams_per_hub_max: std::num::NonZeroUsize,
     ) -> Result<Self, Box<dyn std::error::Error>> {
         let test_database = database::testing::test_database().await;
         let wait = database::WaitTimeout::new(WAIT_MAX).ok_or("a wait of zero")?;
@@ -108,7 +120,7 @@ impl Served {
         let (sessions, _close_sessions) =
             database_runtime::Sessions::new(test_database.database_url());
         let cipher = std::sync::Arc::new(seal::testing::cipher());
-        let mut watches = serialmint::watch::Builder::bounded(STREAMS_PER_HUB_MAX, IDLE_MAX);
+        let mut watches = serialmint::watch::Builder::bounded(streams_per_hub_max, IDLE_MAX);
         let mint_quote_watch = watches.hub();
         let melt_quote_watch = watches.hub();
         let proof_state_watch = watches.hub();
