@@ -54,6 +54,12 @@ pub const SUBSCRIBE_OPEN_TIMEOUT_MAX: std::time::Duration =
         None => panic!("subscribe open timeout overflowed"),
     };
 
+pub const TRACK_PAYMENT_TIMEOUT_MAX: std::time::Duration =
+    match STREAM_OPEN_TIMEOUT.checked_add(STREAM_TOTAL_TIMEOUT) {
+        Some(total) => total,
+        None => panic!("track payment timeout overflowed"),
+    };
+
 const TLS_CERTIFICATE_BYTES_MAX: usize = 32 * 1024;
 
 const TLS_CERTIFICATE_BASE64_BYTES_MAX: usize = TLS_CERTIFICATE_BYTES_MAX.div_ceil(3) * 4;
@@ -64,6 +70,7 @@ const _: () = assert!(!UNARY_RPC_TIMEOUT.is_zero());
 const _: () = assert!(!PROBE_TIMEOUT.is_zero());
 const _: () =
     assert!(PROBE_TIMEOUT.as_nanos() == CONNECT_TIMEOUT.as_nanos() + UNARY_RPC_TIMEOUT.as_nanos());
+const _: () = assert!(!TRACK_PAYMENT_TIMEOUT_MAX.is_zero());
 const _: () = assert!(!STREAM_IDLE_TIMEOUT.is_zero());
 const _: () = assert!(STREAM_IDLE_TIMEOUT.as_nanos() < STREAM_TOTAL_TIMEOUT.as_nanos());
 const _: () = assert!(LIST_PAGE_SIZE == 100);
