@@ -2,6 +2,7 @@ use axum::extract::FromRequest as _;
 use axum::handler::Handler as _;
 
 mod cashu;
+mod cors;
 mod keysets;
 mod melt;
 mod mint;
@@ -187,7 +188,7 @@ fn with_in_service<S: Clone + Send + Sync + 'static, C: InService + Clone>(
 }
 
 fn outer_layers<S: Clone + Send + Sync + 'static>(routes: axum::Router<S>) -> axum::Router<S> {
-    routes.layer(telemetry::Requests::http(&telemetry::meter(), matched_route))
+    routes.layer(cors::Cors).layer(telemetry::Requests::http(&telemetry::meter(), matched_route))
 }
 
 pub fn router(state: crate::state::AppState, draining: stop::Draining) -> axum::Router {
