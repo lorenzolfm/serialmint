@@ -290,13 +290,17 @@ async fn a_listen_marks_each_watched_key_as_changed() {
     let watches = builder.build();
     let (_, open_one) = open(&hub, &database, 1).await;
     let sessions = sessions_on(test_database.url());
-    let session = crate::watch::Session::Paused { until: tokio::time::Instant::now() };
+    let session = crate::listen::ListenSession::new(
+        database::listen::Channel::Watch,
+        "the watches' listener",
+    );
     let mut listening = crate::watch::Listening { watches, database, sessions, session };
     assert!(!listening.watches.has_changed());
 
     let (stop, guard) = stop::new();
     listening.listen(&stop).await;
-    assert!(matches!(listening.session, crate::watch::Session::Listening(_)));
+    assert!(listening.session.listener_mut().is_some());
+    assert!(listening.session.paused_until().is_none());
     assert!(listening.watches.has_changed());
     assert_eq!(listeners(&client).await, 1);
     drop((open_one, guard));
@@ -313,28 +317,22 @@ async fn a_listen_that_fails_is_tried_again_after_a_pause() {
     );
     let (sessions, _close_sessions) = database_runtime::Sessions::new(&nowhere);
     let watches = crate::watch::Builder::bounded(STREAMS, crate::watch::IDLE_MAX).build();
-    let session = crate::watch::Session::Paused { until: tokio::time::Instant::now() };
+    let session = crate::listen::ListenSession::new(
+        database::listen::Channel::Watch,
+        "the watches' listener",
+    );
     let mut listening = crate::watch::Listening { watches, database, sessions, session };
 
     let (stop, guard) = stop::new();
     let tried = tokio::time::Instant::now();
     listening.listen(&stop).await;
-    let crate::watch::Session::Paused { until } = listening.session else {
+    let Some(until) = listening.session.paused_until() else {
         panic!("a listen that failed listens");
     };
     let pause = until - tried;
     assert!(pause >= std::time::Duration::from_secs(5), "{pause:?}");
-    assert!(pause < std::time::Duration::from_secs(5) + crate::watch::LISTEN_WAIT_MAX, "{pause:?}");
+    assert!(pause < std::time::Duration::from_secs(5) + crate::listen::WAIT_MAX, "{pause:?}");
     drop(guard);
-}
-
-#[test]
-fn a_pause_ends_at_its_instant() {
-    let now = tokio::time::Instant::now();
-    let later = now + std::time::Duration::from_nanos(1);
-    assert!(crate::watch::pause_ended(now, now));
-    assert!(crate::watch::pause_ended(now, later));
-    assert!(!crate::watch::pause_ended(later, now));
 }
 
 #[tokio::test]
