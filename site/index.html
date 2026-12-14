@@ -9,8 +9,7 @@
     content="Self-hosted Bolt11 Cashu ecash mint in Rust on SERIALIZABLE PostgreSQL."
   >
   <meta name="color-scheme" content="light dark">
-  <meta name="theme-color" content="#f8f6f1" media="(prefers-color-scheme: light)">
-  <meta name="theme-color" content="#0d1113" media="(prefers-color-scheme: dark)">
+  <meta name="theme-color" content="#f8f6f1">
   <link rel="canonical" href="https://serialmint.lorenzo.sh/">
   <link rel="icon" type="image/svg+xml" href="favicon.svg">
   <meta property="og:type" content="website">
@@ -27,6 +26,25 @@
     name="twitter:description"
     content="Self-hosted Bolt11 Cashu ecash mint in Rust with SERIALIZABLE PostgreSQL and DLEQ."
   >
+  <script>
+    (() => {
+      let stored = null;
+      try {
+        const value = window.localStorage.getItem("serialmint-theme");
+        if (value === "dark" || value === "light") {
+          stored = value;
+          document.documentElement.setAttribute("data-theme", stored);
+        }
+      } catch {}
+      const prefersDark = typeof window.matchMedia === "function"
+        && window.matchMedia("(prefers-color-scheme: dark)").matches;
+      const isDark = stored !== null ? stored === "dark" : prefersDark;
+      const meta = document.querySelector('meta[name="theme-color"]');
+      if (meta) {
+        meta.setAttribute("content", isDark ? "#0d1113" : "#f8f6f1");
+      }
+    })();
+  </script>
   <link rel="stylesheet" href="styles.css">
 </head>
 <body id="top">
@@ -551,8 +569,9 @@
           <p class="eyebrow">Getting started</p>
           <h2 id="start-title">Run it locally with Nix</h2>
           <p class="section-lead">
-            The flake pins the Rust toolchain, PostgreSQL, and <code>dev</code> recipes. All
-            commands below run directly from a clean checkout of <code>main</code>.
+            The flake pins the Rust toolchain, PostgreSQL, and <code>dev</code> recipes. Steps 1 to
+            3 and tests run from a clean checkout of <code>main</code>; the container image builds
+            on Linux.
           </p>
         </div>
 
@@ -621,19 +640,24 @@ curl -s http://127.0.0.1:8080/v1/keys | jq</code></pre>
           <div class="step-card">
             <div class="step-head">
               <h3>4. Test &amp; build the container image</h3>
-              <button
-                class="copy-btn"
-                type="button"
-                data-copy="cmd-test"
-                hidden
-                aria-label="Copy test and image build commands"
-              >Copy</button>
+              <div class="step-actions">
+                <span class="step-badge">Linux only</span>
+                <button
+                  class="copy-btn"
+                  type="button"
+                  data-copy="cmd-test"
+                  hidden
+                  aria-label="Copy test and image build commands"
+                >Copy</button>
+              </div>
             </div>
             <pre><code id="cmd-test">nix run .#dev -- test
 nix build .#image</code></pre>
             <p class="step-note">
               Runs the workspace nextest suite and doctests on an isolated test Postgres, or
               builds the rootless (<code>uid 65532</code>) OCI image tarball.
+              <code>nix build .#image</code> requires a Linux host (<code>x86_64-linux</code> or
+              <code>aarch64-linux</code>).
             </p>
           </div>
         </div>

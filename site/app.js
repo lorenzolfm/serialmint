@@ -3,6 +3,10 @@
     DARK: "dark",
     LIGHT: "light",
   });
+  const THEME_COLORS = Object.freeze({
+    [THEMES.DARK]: "#0d1113",
+    [THEMES.LIGHT]: "#f8f6f1",
+  });
   const THEME_STORAGE_KEY = "serialmint-theme";
   const COPY_RESET_DELAY_MS = 1800;
   const COPY_BUTTONS_MAX = 32;
@@ -72,7 +76,11 @@
     assert(themeToggle instanceof HTMLButtonElement, "theme toggle must be a button");
     const current = resolveTheme(root, darkSchemeQuery);
     const next = oppositeTheme(current);
-    themeToggle.textContent = next === THEMES.LIGHT ? "Light" : "Dark";
+    const themeColorMeta = document.querySelector('meta[name="theme-color"]');
+    if (themeColorMeta instanceof HTMLMetaElement) {
+      themeColorMeta.setAttribute("content", THEME_COLORS[current]);
+    }
+    themeToggle.textContent = next === THEMES.LIGHT ? "Use light" : "Use dark";
     themeToggle.setAttribute("aria-label", `Switch to ${next} theme`);
   }
 
@@ -114,12 +122,55 @@
     return source;
   }
 
+  function copyTextWithExecCommand(payload) {
+    assert(typeof payload === "string", "copy payload must be a string");
+    if (typeof document.execCommand !== "function" || !(document.body instanceof HTMLElement)) {
+      return false;
+    }
+    const activeElement = document.activeElement;
+    const textarea = document.createElement("textarea");
+    textarea.value = payload;
+    textarea.setAttribute("readonly", "");
+    textarea.setAttribute("aria-hidden", "true");
+    textarea.style.position = "fixed";
+    textarea.style.top = "0";
+    textarea.style.left = "-9999px";
+    textarea.style.opacity = "0";
+    document.body.appendChild(textarea);
+    let copied = false;
+    try {
+      textarea.focus();
+      textarea.select();
+      textarea.setSelectionRange(0, payload.length);
+      copied = document.execCommand("copy");
+    } catch {
+      copied = false;
+    } finally {
+      textarea.remove();
+      if (activeElement instanceof HTMLElement) {
+        activeElement.focus({ preventScroll: true });
+      }
+    }
+    return Boolean(copied);
+  }
+
+  async function copyToClipboard(payload) {
+    assert(typeof payload === "string", "copy payload must be a string");
+    assert(payload.length > 0, "copy payload must not be empty");
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+      try {
+        await navigator.clipboard.writeText(payload);
+        return true;
+      } catch {
+        return copyTextWithExecCommand(payload);
+      }
+    }
+    return copyTextWithExecCommand(payload);
+  }
+
   function initCopyButtons() {
     assert(Number.isInteger(COPY_RESET_DELAY_MS), "copy reset delay must be an integer");
     assert(COPY_RESET_DELAY_MS > 0, "copy reset delay must be positive");
-    if (!navigator.clipboard || typeof navigator.clipboard.writeText !== "function") {
-      return;
-    }
 
     const copyStatus = document.getElementById("copy-status");
     const copyButtons = document.querySelectorAll(".copy-btn");
@@ -160,13 +211,8 @@
         const payload = source.textContent || "";
         assert(payload.length > 0, "copy payload must not be empty");
 
-        let outcome = COPY_STATES.FAILED;
-        try {
-          await navigator.clipboard.writeText(payload);
-          outcome = COPY_STATES.COPIED;
-        } catch {
-          outcome = COPY_STATES.FAILED;
-        }
+        const copied = await copyToClipboard(payload);
+        const outcome = copied ? COPY_STATES.COPIED : COPY_STATES.FAILED;
 
         if (attempt !== clickGeneration) {
           return;
