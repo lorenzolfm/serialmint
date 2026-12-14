@@ -19,6 +19,46 @@ pub const PAGE_ROWS_MAX: std::num::NonZeroU16 = std::num::NonZeroU16::new(100).u
 
 pub const PAGE_ROWS_DEFAULT: std::num::NonZeroU16 = std::num::NonZeroU16::new(50).unwrap();
 
+const _: () = assert!(PAGE_ROWS_DEFAULT.get() <= PAGE_ROWS_MAX.get());
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PageSizeOutOfRange;
+
+impl std::fmt::Display for PageSizeOutOfRange {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "must be between 1 and {PAGE_ROWS_MAX}")
+    }
+}
+
+impl std::error::Error for PageSizeOutOfRange {}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct PageSize(std::num::NonZeroU16);
+
+impl PageSize {
+    pub const DEFAULT: Self = Self(PAGE_ROWS_DEFAULT);
+
+    pub const MAX: Self = Self(PAGE_ROWS_MAX);
+
+    pub fn new(value: u32) -> Result<Self, PageSizeOutOfRange> {
+        let Ok(narrow) = u16::try_from(value) else {
+            return Err(PageSizeOutOfRange);
+        };
+        let Some(non_zero) = std::num::NonZeroU16::new(narrow) else {
+            return Err(PageSizeOutOfRange);
+        };
+        if non_zero > PAGE_ROWS_MAX {
+            return Err(PageSizeOutOfRange);
+        }
+        Ok(Self(non_zero))
+    }
+
+    #[must_use]
+    pub const fn get(self) -> std::num::NonZeroU16 {
+        self.0
+    }
+}
+
 pub const SERVICE: &str = "serialmint.admin.v1.AdminService";
 
 pub const LEGACY_SERVICE: &str = "cashu_mint.admin.v1.AdminService";
@@ -131,32 +171,56 @@ impl diesel::serialize::ToSql<crate::schema::sql_types::AdminMethod, diesel::pg:
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StoredService {
+    Current,
+    Legacy,
+}
+
+impl StoredService {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Current => SERVICE,
+            Self::Legacy => LEGACY_SERVICE,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, diesel::deserialize::FromSqlRow)]
 #[diesel(sql_type = crate::schema::sql_types::AdminMethod)]
-pub struct StoredMethod(String);
+pub struct StoredMethod {
+    service: StoredService,
+    name: String,
+}
 
 impl StoredMethod {
+    pub fn parse(path: &str) -> Result<Self, NotAMethod> {
+        let (service, name) = if let Some(name) = strip_service_path(path, SERVICE) {
+            (StoredService::Current, name)
+        } else if let Some(name) = strip_service_path(path, LEGACY_SERVICE) {
+            (StoredService::Legacy, name)
+        } else {
+            return Err(NotAMethod::OtherService);
+        };
+        Method::check(SERVICE, name)?;
+        Ok(Self { service, name: name.to_owned() })
+    }
+
     #[must_use]
-    pub fn as_str(&self) -> &str {
-        &self.0
+    pub fn name(&self) -> &str {
+        &self.name
     }
 }
 
 impl std::fmt::Display for StoredMethod {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(&self.0)
+        write!(formatter, "/{}/{}", self.service.as_str(), self.name)
     }
 }
 
 crate::types::sql::delegate_from_sql!(
     StoredMethod as crate::schema::sql_types::AdminMethod => Text(String),
-    |path| {
-        let name = Method::name_of_stored_path(&path);
-        match name {
-            Some(name) if Method::check(SERVICE, name).is_ok() => Ok(Self(path)),
-            _ => Err(format!("{path}: not a valid admin_method").into()),
-        }
-    },
+    |path| Self::parse(&path).map_err(|error| format!("{path}: {error}").into()),
 );
 
 pub const COMMIT_DIGITS: usize = 40;
@@ -393,11 +457,16 @@ pub async fn answer(
         .await
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LoggedSession {
+    pub id: crate::types::AdminSessionId,
+    pub admin_user_id: crate::types::AdminUserId,
+}
+
 #[derive(Debug, Clone)]
 pub struct LoggedRow {
     pub id: crate::types::AdminLogId,
-    pub admin_session_id: Option<crate::types::AdminSessionId>,
-    pub admin_user_id: Option<crate::types::AdminUserId>,
+    pub session: Option<LoggedSession>,
     pub method: StoredMethod,
     pub body: Option<crate::types::SealedBytea<BodyClass>>,
     pub commit: Option<Commit>,
@@ -436,9 +505,8 @@ struct SessionRow {
 pub async fn list(
     connection: &mut crate::ReadConnection<'_>,
     after: Option<crate::types::AdminLogId>,
-    page_size: std::num::NonZeroU16,
+    page_size: PageSize,
 ) -> Result<crate::Page<LoggedRow>, crate::Error> {
-    assert!(page_size <= PAGE_ROWS_MAX, "{page_size} exceeds {PAGE_ROWS_MAX}");
     let mut query = crate::schema::admin_logs::table
         .left_join(crate::schema::admin_log_answers::table)
         .select(LogRow::as_select())
@@ -447,28 +515,37 @@ pub async fn list(
     if let Some(after) = after {
         query = query.filter(crate::schema::admin_logs::id.gt(after));
     }
-    let page: crate::Page<LogRow> = query.load_page(connection, page_size).await?;
+    let page: crate::Page<LogRow> = query.load_page(connection, page_size.get()).await?;
+    assert!(page.rows().len() <= usize::from(page_size.get().get()));
     let mut session_ids: Vec<crate::types::AdminSessionId> =
         page.rows().iter().filter_map(|log| log.admin_session_id).collect();
-    session_ids.sort_unstable_by_key(|id| **id);
+    session_ids.sort_unstable();
     session_ids.dedup();
     let mut session_users = std::collections::BTreeMap::new();
     if !session_ids.is_empty() {
+        let count = u16::try_from(session_ids.len())
+            .unwrap_or_else(|_| unreachable!("bounded by PAGE_ROWS_MAX"));
         let sessions: Vec<SessionRow> = crate::schema::admin_sessions::table
             .filter(crate::schema::admin_sessions::id.eq_any(&session_ids))
             .select(SessionRow::as_select())
-            .load_at_most(connection, PAGE_ROWS_MAX.get())
+            .load_at_most(connection, count)
             .await?;
+        assert_eq!(sessions.len(), session_ids.len(), "every logged session exists");
         for session in sessions {
-            session_users.insert(*session.id, session.admin_user_id);
+            session_users.insert(session.id, session.admin_user_id);
         }
+        assert_eq!(session_users.len(), session_ids.len(), "session ids are distinct");
     }
     let page = page.map(|log| {
-        let admin_user_id = log.admin_session_id.and_then(|id| session_users.get(&*id).copied());
+        let session = log.admin_session_id.map(|id| {
+            let Some(&admin_user_id) = session_users.get(&id) else {
+                unreachable!("every logged session id was fetched above");
+            };
+            LoggedSession { id, admin_user_id }
+        });
         LoggedRow {
             id: log.id,
-            admin_session_id: log.admin_session_id,
-            admin_user_id,
+            session,
             method: log.method,
             body: log.body,
             commit: log.commit,
@@ -491,20 +568,51 @@ pub async fn list(
 #[cfg(test)]
 mod tests {
     #[test]
-    fn stored_method_exposes_exact_path_and_parses_known_prefixes() {
+    fn stored_method_parses_canonical_and_legacy_paths_and_rejects_others() {
         let canonical = "/serialmint.admin.v1.AdminService/ListAdminLogs";
         let legacy = format!("/{}/ListAdminLogs", crate::queries::admin_logs::LEGACY_SERVICE);
+        let parsed_canonical = crate::queries::admin_logs::StoredMethod::parse(canonical).unwrap();
+        assert_eq!(parsed_canonical.name(), "ListAdminLogs");
+        assert_eq!(parsed_canonical.to_string(), canonical);
+
+        let parsed_legacy = crate::queries::admin_logs::StoredMethod::parse(&legacy).unwrap();
+        assert_eq!(parsed_legacy.name(), "ListAdminLogs");
+        assert_eq!(parsed_legacy.to_string(), legacy);
+
         assert_eq!(
-            crate::queries::admin_logs::Method::name_of_stored_path(canonical),
-            Some("ListAdminLogs"),
+            crate::queries::admin_logs::StoredMethod::parse("/other/Method"),
+            Err(crate::queries::admin_logs::NotAMethod::OtherService),
         );
         assert_eq!(
-            crate::queries::admin_logs::Method::name_of_stored_path(&legacy),
-            Some("ListAdminLogs"),
+            crate::queries::admin_logs::StoredMethod::parse(
+                "/serialmint.admin.v1.AdminService/lowercase"
+            ),
+            Err(crate::queries::admin_logs::NotAMethod::Name),
         );
-        assert_eq!(crate::queries::admin_logs::Method::name_of_stored_path("/other/Method"), None);
-        let stored = crate::queries::admin_logs::StoredMethod(canonical.to_owned());
-        assert_eq!(stored.as_str(), canonical);
-        assert_eq!(stored.to_string(), canonical);
+    }
+
+    #[test]
+    fn page_size_accepts_only_values_within_bounds() {
+        assert_eq!(
+            crate::queries::admin_logs::PageSize::new(0),
+            Err(crate::queries::admin_logs::PageSizeOutOfRange),
+        );
+        assert_eq!(crate::queries::admin_logs::PageSize::new(1).unwrap().get().get(), 1,);
+        assert_eq!(
+            crate::queries::admin_logs::PageSize::new(100).unwrap(),
+            crate::queries::admin_logs::PageSize::MAX,
+        );
+        assert_eq!(
+            crate::queries::admin_logs::PageSize::new(101),
+            Err(crate::queries::admin_logs::PageSizeOutOfRange),
+        );
+        assert_eq!(
+            crate::queries::admin_logs::PageSize::new(u32::from(u16::MAX) + 1),
+            Err(crate::queries::admin_logs::PageSizeOutOfRange),
+        );
+        assert_eq!(
+            crate::queries::admin_logs::PageSizeOutOfRange.to_string(),
+            "must be between 1 and 100",
+        );
     }
 }

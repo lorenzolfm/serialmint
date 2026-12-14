@@ -1414,6 +1414,7 @@ fn the_oneofs_of_a_response_are_a_permission_s_a_cron_s_and_a_keyset_s_unit() {
             (path("ListCrons"), "crons.switch".to_owned()),
             (path("RotateKeyset"), "unit".to_owned()),
             (path("ListKeysets"), "keysets.unit".to_owned()),
+            (path("ListKeysets"), "keysets.status".to_owned()),
         ]
     );
     assert_eq!(public, []);

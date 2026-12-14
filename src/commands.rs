@@ -189,9 +189,10 @@ pub(crate) async fn admin_create(
     settings: crate::environment::AdminCreateSettings,
     solo: bool,
 ) -> Result<(), String> {
-    let email = read_stdin_email("admin create")?;
+    let command = if solo { "admin create --solo" } else { "admin create" };
+    let email = read_stdin_email(command)?;
     let crate::environment::AdminCreateSettings { database_url, cipher, indexes } = settings;
-    let host = current_host("admin create")?;
+    let host = current_host(command)?;
     let hasher = password::Hasher::new(std::num::NonZeroU8::MIN);
     with_database(database_url, async |database, sessions, out| {
         if solo {
@@ -429,13 +430,7 @@ async fn create_solo(
     host: &database::queries::admin_users::Host,
     out: &mut impl std::io::Write,
 ) -> Result<(), String> {
-    let pending = sessions.pending_migrations().await.map_err(|error| error.to_string())?;
-    if !pending.is_empty() {
-        return Err(format!(
-            "the database has migrations to run, which the service's boot runs: {}",
-            pending.join(", ")
-        ));
-    }
+    check_migrations(sessions).await?;
     crate::keys::check(database, cipher, indexes).await.map_err(|error| error.to_string())?;
     let pool = database.pool();
     let outcome = database::within(

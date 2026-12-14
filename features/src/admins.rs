@@ -280,21 +280,27 @@ pub async fn create_solo(
         }
         let created =
             database::queries::admin_users::create(connection, &sealed, &tag, &hash, host).await?;
-        drop(
-            database::queries::admin_user_permissions::grant_all_at_creation(
-                connection, created.id,
-            )
-            .await?,
+        let granted_ids = database::queries::admin_user_permissions::grant_all_at_creation(
+            connection, created.id,
+        )
+        .await?;
+        assert_eq!(
+            granted_ids.len(),
+            database::queries::admin_user_permissions::PermissionMethod::ALL.len(),
         );
         Ok(SoloWrite::Created(created))
     });
     match outcome.await? {
         SoloWrite::Created(created) => {
             let database::queries::admin_users::Created { id: _, public_id, created_at } = created;
-            let granted = crate::admin_permissions::Rpc::ALL
+            let granted: Vec<_> = crate::admin_permissions::Rpc::ALL
                 .into_iter()
                 .filter_map(crate::admin_permissions::Permission::from_rpc)
                 .collect();
+            assert_eq!(
+                granted.len(),
+                database::queries::admin_user_permissions::PermissionMethod::ALL.len(),
+            );
             Ok(CreateSoloOutcome::Created(CreatedSolo { public_id, created_at, granted }))
         },
         SoloWrite::EmailTaken => Ok(CreateSoloOutcome::EmailTaken),

@@ -1,5 +1,23 @@
+use std::io::BufRead as _;
 use std::io::IsTerminal as _;
+use std::io::Read as _;
 use std::io::Write as _;
+
+const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+const PROMPT_LINE_BYTES_MAX: usize = 4096;
+
+const SESSION_TOKEN_FILE_BYTES_MAX: usize = 4096;
+
+const NANOS_PER_SECOND: i32 = 1_000_000_000;
+
+const TEMP_FILE_ATTEMPTS_MAX: u32 = 16;
+
+const _: () = assert!(CONNECT_TIMEOUT.as_secs() <= REQUEST_TIMEOUT.as_secs());
+
+static TEMP_FILE_SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 #[derive(Debug, PartialEq)]
 pub(crate) struct MeltCursor {
@@ -48,11 +66,11 @@ pub(crate) enum Action {
     },
     KeysetsList,
     KeysetsRotate {
-        input_fee_ppk: Option<u32>,
+        input_fee_ppk: Option<database::queries::keysets::InputFeePartsPerThousand>,
     },
     LogsList {
-        after: Option<i64>,
-        page_size: Option<u32>,
+        after: Option<database::types::AdminLogId>,
+        page_size: Option<database::queries::admin_logs::PageSize>,
     },
     MeltsListPending {
         after: Option<MeltCursor>,
@@ -73,6 +91,9 @@ pub(crate) fn parse(words: &[String]) -> Option<Result<Request, String>> {
     while index < words.len() {
         match words[index].as_str() {
             "--endpoint" => {
+                if endpoint.is_some() {
+                    return Some(Err("--endpoint specified more than once".to_owned()));
+                }
                 let Some(value) = words.get(index + 1) else {
                     return Some(Err("--endpoint requires a socket address".to_owned()));
                 };
@@ -85,9 +106,15 @@ pub(crate) fn parse(words: &[String]) -> Option<Result<Request, String>> {
                 index += 2;
             },
             "--session-file" => {
+                if session_file.is_some() {
+                    return Some(Err("--session-file specified more than once".to_owned()));
+                }
                 let Some(value) = words.get(index + 1) else {
                     return Some(Err("--session-file requires a path".to_owned()));
                 };
+                if value.is_empty() {
+                    return Some(Err("--session-file must not be empty".to_owned()));
+                }
                 session_file = Some(std::path::PathBuf::from(value));
                 index += 2;
             },
@@ -214,24 +241,34 @@ fn parse_keysets(tail: &[String]) -> Result<Action, String> {
         "list" => expect_empty("keysets list", args, Action::KeysetsList),
         "rotate" => {
             let mut index = 0;
+            let mut unit_seen = false;
             let mut input_fee_ppk = None;
             while index < args.len() {
                 match args[index].as_str() {
                     "--unit" => {
+                        if unit_seen {
+                            return Err("--unit specified more than once".to_owned());
+                        }
                         let Some(value) = args.get(index + 1) else {
                             return Err("--unit requires a unit (sat)".to_owned());
                         };
                         if value != "sat" {
                             return Err(format!("--unit {value}: only sat is supported"));
                         }
+                        unit_seen = true;
                         index += 2;
                     },
                     "--input-fee" => {
+                        if input_fee_ppk.is_some() {
+                            return Err("--input-fee specified more than once".to_owned());
+                        }
                         let Some(value) = args.get(index + 1) else {
                             return Err("--input-fee requires parts per thousand".to_owned());
                         };
-                        let fee = value
+                        let raw = value
                             .parse::<u32>()
+                            .map_err(|error| format!("--input-fee {value}: {error}"))?;
+                        let fee = database::queries::keysets::InputFeePartsPerThousand::new(raw)
                             .map_err(|error| format!("--input-fee {value}: {error}"))?;
                         input_fee_ppk = Some(fee);
                         index += 2;
@@ -260,20 +297,31 @@ fn parse_logs(tail: &[String]) -> Result<Action, String> {
     while index < args.len() {
         match args[index].as_str() {
             "--after" => {
+                if after.is_some() {
+                    return Err("--after specified more than once".to_owned());
+                }
                 let Some(value) = args.get(index + 1) else {
                     return Err("--after requires a positive log id".to_owned());
                 };
-                after = Some(parse_i64("--after", value)?);
+                let raw = parse_i64("--after", value)?;
+                let id = database::types::AdminLogId::from_positive(raw)
+                    .ok_or_else(|| format!("after: {raw} must be positive"))?;
+                after = Some(id);
                 index += 2;
             },
             "--page-size" => {
+                if page_size.is_some() {
+                    return Err("--page-size specified more than once".to_owned());
+                }
                 let Some(value) = args.get(index + 1) else {
                     return Err("--page-size requires a number between 1 and 100".to_owned());
                 };
-                let parsed = value
+                let raw = value
                     .parse::<u32>()
                     .map_err(|error| format!("--page-size {value}: {error}"))?;
-                page_size = Some(parsed);
+                let bounded = database::queries::admin_logs::PageSize::new(raw)
+                    .map_err(|error| format!("page_size: {error}"))?;
+                page_size = Some(bounded);
                 index += 2;
             },
             other => {
@@ -298,27 +346,47 @@ fn parse_melts(tail: &[String]) -> Result<Action, String> {
     while index < args.len() {
         match args[index].as_str() {
             "--after-seconds" => {
+                if seconds.is_some() {
+                    return Err("--after-seconds specified more than once".to_owned());
+                }
                 let Some(value) = args.get(index + 1) else {
                     return Err("--after-seconds requires seconds".to_owned());
                 };
-                seconds = Some(parse_i64("--after-seconds", value)?);
+                let parsed = parse_i64("--after-seconds", value)?;
+                if parsed < 0 {
+                    return Err(format!("--after-seconds {value}: must be non-negative"));
+                }
+                seconds = Some(parsed);
                 index += 2;
             },
             "--after-nanos" => {
+                if nanos.is_some() {
+                    return Err("--after-nanos specified more than once".to_owned());
+                }
                 let Some(value) = args.get(index + 1) else {
                     return Err("--after-nanos requires nanoseconds".to_owned());
                 };
                 let parsed = value
                     .parse::<i32>()
                     .map_err(|error| format!("--after-nanos {value}: {error}"))?;
+                if !(0..NANOS_PER_SECOND).contains(&parsed) {
+                    return Err(format!("--after-nanos {value}: must be between 0 and 999999999"));
+                }
                 nanos = Some(parsed);
                 index += 2;
             },
             "--after-id" => {
+                if id.is_some() {
+                    return Err("--after-id specified more than once".to_owned());
+                }
                 let Some(value) = args.get(index + 1) else {
                     return Err("--after-id requires an id".to_owned());
                 };
-                id = Some(parse_i64("--after-id", value)?);
+                let parsed = parse_i64("--after-id", value)?;
+                if parsed <= 0 {
+                    return Err(format!("--after-id {value}: must be positive"));
+                }
+                id = Some(parsed);
                 index += 2;
             },
             other => {
@@ -353,6 +421,9 @@ fn parse_messages(tail: &[String]) -> Result<Action, String> {
             while index < args.len() {
                 match args[index].as_str() {
                     "--address" => {
+                        if address.is_some() {
+                            return Err("--address specified more than once".to_owned());
+                        }
                         let Some(value) = args.get(index + 1) else {
                             return Err("--address requires a queue address".to_owned());
                         };
@@ -360,10 +431,17 @@ fn parse_messages(tail: &[String]) -> Result<Action, String> {
                         index += 2;
                     },
                     "--after" => {
+                        if after.is_some() {
+                            return Err("--after specified more than once".to_owned());
+                        }
                         let Some(value) = args.get(index + 1) else {
                             return Err("--after requires a message id".to_owned());
                         };
-                        after = Some(parse_i64("--after", value)?);
+                        let parsed = parse_i64("--after", value)?;
+                        if parsed <= 0 {
+                            return Err(format!("--after {value}: must be positive"));
+                        }
+                        after = Some(parsed);
                         index += 2;
                     },
                     other => {
@@ -376,7 +454,13 @@ fn parse_messages(tail: &[String]) -> Result<Action, String> {
             Ok(Action::MessagesListDead { address, after })
         },
         "revive" => match args {
-            [id] => Ok(Action::MessagesRevive { id: parse_i64("id", id)? }),
+            [id] => {
+                let parsed = parse_i64("id", id)?;
+                if parsed <= 0 {
+                    return Err(format!("id {id}: must be positive"));
+                }
+                Ok(Action::MessagesRevive { id: parsed })
+            },
             _ => Err("usage: serialmint admin messages revive <id>".to_owned()),
         },
         _ => Err("usage: serialmint admin messages <list-dead|revive <id>>".to_owned()),
@@ -387,9 +471,23 @@ fn parse_i64(flag: &str, value: &str) -> Result<i64, String> {
     value.parse::<i64>().map_err(|error| format!("{flag} {value}: {error}"))
 }
 
+fn parse_fixed_digits<T: std::str::FromStr>(
+    segment: &str,
+    width: usize,
+    value: &str,
+    label: &str,
+) -> Result<T, String> {
+    if segment.len() != width || !segment.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(format!("--expires-at {value}: invalid {label}"));
+    }
+    segment.parse::<T>().map_err(|_| format!("--expires-at {value}: invalid {label}"))
+}
+
 fn parse_timestamp(value: &str) -> Result<prost_types::Timestamp, String> {
     if let Ok(seconds) = value.parse::<i64>() {
-        return Ok(prost_types::Timestamp { seconds, nanos: 0 });
+        let datetime = time::OffsetDateTime::from_unix_timestamp(seconds)
+            .map_err(|error| format!("--expires-at {value}: {error}"))?;
+        return Ok(prost_types::Timestamp { seconds: datetime.unix_timestamp(), nanos: 0 });
     }
     let trimmed = value.strip_suffix('Z').ok_or_else(|| {
         format!("--expires-at {value}: expected YYYY-MM-DDTHH:MM:SSZ or unix seconds")
@@ -402,20 +500,14 @@ fn parse_timestamp(value: &str) -> Result<prost_types::Timestamp, String> {
     if date_parts.len() != 3 || time_parts.len() != 3 {
         return Err(format!("--expires-at {value}: expected YYYY-MM-DDTHH:MM:SSZ or unix seconds"));
     }
-    let year =
-        date_parts[0].parse::<i32>().map_err(|_| format!("--expires-at {value}: invalid year"))?;
-    let month_number =
-        date_parts[1].parse::<u8>().map_err(|_| format!("--expires-at {value}: invalid month"))?;
+    let year: i32 = parse_fixed_digits(date_parts[0], 4, value, "year")?;
+    let month_number: u8 = parse_fixed_digits(date_parts[1], 2, value, "month")?;
     let month = time::Month::try_from(month_number)
         .map_err(|_| format!("--expires-at {value}: invalid month"))?;
-    let day =
-        date_parts[2].parse::<u8>().map_err(|_| format!("--expires-at {value}: invalid day"))?;
-    let hour =
-        time_parts[0].parse::<u8>().map_err(|_| format!("--expires-at {value}: invalid hour"))?;
-    let minute =
-        time_parts[1].parse::<u8>().map_err(|_| format!("--expires-at {value}: invalid minute"))?;
-    let second =
-        time_parts[2].parse::<u8>().map_err(|_| format!("--expires-at {value}: invalid second"))?;
+    let day: u8 = parse_fixed_digits(date_parts[2], 2, value, "day")?;
+    let hour: u8 = parse_fixed_digits(time_parts[0], 2, value, "hour")?;
+    let minute: u8 = parse_fixed_digits(time_parts[1], 2, value, "minute")?;
+    let second: u8 = parse_fixed_digits(time_parts[2], 2, value, "second")?;
     let date = time::Date::from_calendar_date(year, month, day)
         .map_err(|error| format!("--expires-at {value}: {error}"))?;
     let clock = time::Time::from_hms(hour, minute, second)
@@ -472,17 +564,51 @@ impl EchoGuard {
 impl Drop for EchoGuard {
     fn drop(&mut self) {
         if self.active {
+            let mut stderr = std::io::stderr();
             match std::process::Command::new("stty").arg("echo").status() {
                 Ok(status) if status.success() => {},
                 Ok(status) => {
-                    tracing::warn!(?status, "stty echo exited non-zero while restoring echo");
+                    drop(writeln!(
+                        stderr,
+                        "warning: stty echo exited with {status}; run `stty echo` to restore \
+                         terminal echo"
+                    ));
                 },
                 Err(error) => {
-                    tracing::warn!(%error, "stty echo failed while restoring terminal echo");
+                    drop(writeln!(
+                        stderr,
+                        "warning: stty echo failed ({error}); run `stty echo` to restore terminal \
+                         echo"
+                    ));
                 },
             }
         }
     }
+}
+
+fn read_bounded_line(
+    input: &mut impl std::io::BufRead,
+    label: &str,
+) -> Result<zeroize::Zeroizing<String>, String> {
+    let limit = u64::try_from(PROMPT_LINE_BYTES_MAX + 1)
+        .unwrap_or_else(|_| unreachable!("PROMPT_LINE_BYTES_MAX fits in u64"));
+    let mut bytes = zeroize::Zeroizing::new(Vec::new());
+    let read = input
+        .take(limit)
+        .read_until(b'\n', &mut bytes)
+        .map_err(|error| format!("stdin: {error}"))?;
+    if read == 0 {
+        return Err(format!("{label}: unexpected EOF"));
+    }
+    if bytes.len() > PROMPT_LINE_BYTES_MAX {
+        return Err(format!("{label}: input exceeds {PROMPT_LINE_BYTES_MAX} bytes"));
+    }
+    let raw = std::mem::take(&mut *bytes);
+    let mut line = zeroize::Zeroizing::new(
+        String::from_utf8(raw).map_err(|_| format!("{label}: input is not UTF-8"))?,
+    );
+    trim_line_ending(&mut line);
+    Ok(line)
 }
 
 impl<R: std::io::BufRead, W: std::io::Write, E: std::io::Write> Io<'_, R, W, E> {
@@ -491,19 +617,14 @@ impl<R: std::io::BufRead, W: std::io::Write, E: std::io::Write> Io<'_, R, W, E> 
             .and_then(|()| self.prompt.flush())
             .map_err(|error| format!("prompt: {error}"))?;
         let guard = EchoGuard::disable(self.tty)?;
-        let mut line = zeroize::Zeroizing::new(String::new());
-        let read = self.input.read_line(&mut line).map_err(|error| format!("stdin: {error}"))?;
+        let result = read_bounded_line(self.input, label);
         drop(guard);
         if self.tty {
             writeln!(self.prompt)
                 .and_then(|()| self.prompt.flush())
                 .map_err(|error| format!("prompt: {error}"))?;
         }
-        if read == 0 {
-            return Err(format!("{label}: unexpected EOF"));
-        }
-        trim_line_ending(&mut line);
-        Ok(line)
+        result
     }
 
     fn prompt_optional_secret(
@@ -518,13 +639,8 @@ impl<R: std::io::BufRead, W: std::io::Write, E: std::io::Write> Io<'_, R, W, E> 
         write!(self.prompt, "{label}: ")
             .and_then(|()| self.prompt.flush())
             .map_err(|error| format!("prompt: {error}"))?;
-        let mut line = String::new();
-        let read = self.input.read_line(&mut line).map_err(|error| format!("stdin: {error}"))?;
-        if read == 0 {
-            return Err(format!("{label}: unexpected EOF"));
-        }
-        trim_line_ending(&mut line);
-        Ok(line)
+        let line = read_bounded_line(self.input, label)?;
+        Ok((*line).clone())
     }
 }
 
@@ -582,13 +698,29 @@ fn prompt_step_up<R: std::io::BufRead, W: std::io::Write, E: std::io::Write>(
 }
 
 fn read_session_token(path: &std::path::Path) -> Result<zeroize::Zeroizing<String>, String> {
-    let contents = std::fs::read_to_string(path).map_err(|error| {
+    let file = std::fs::File::open(path).map_err(|error| {
         format!(
             "session file {}: {error} (run `serialmint admin sign-in <email>` first)",
             path.display()
         )
     })?;
-    let mut token = zeroize::Zeroizing::new(contents);
+    let limit = u64::try_from(SESSION_TOKEN_FILE_BYTES_MAX + 1)
+        .unwrap_or_else(|_| unreachable!("SESSION_TOKEN_FILE_BYTES_MAX fits in u64"));
+    let mut bytes = zeroize::Zeroizing::new(Vec::new());
+    file.take(limit)
+        .read_to_end(&mut bytes)
+        .map_err(|error| format!("session file {}: {error}", path.display()))?;
+    if bytes.len() > SESSION_TOKEN_FILE_BYTES_MAX {
+        return Err(format!(
+            "session file {} exceeds {SESSION_TOKEN_FILE_BYTES_MAX} bytes",
+            path.display()
+        ));
+    }
+    let raw = std::mem::take(&mut *bytes);
+    let mut token = zeroize::Zeroizing::new(
+        String::from_utf8(raw)
+            .map_err(|_| format!("session file {} is not UTF-8", path.display()))?,
+    );
     trim_line_ending(&mut token);
     if token.is_empty() {
         return Err(format!("session file {} is empty", path.display()));
@@ -596,45 +728,93 @@ fn read_session_token(path: &std::path::Path) -> Result<zeroize::Zeroizing<Strin
     Ok(token)
 }
 
-fn write_session_token(path: &std::path::Path, token: &str) -> Result<(), String> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent)
-            .map_err(|error| format!("create {}: {error}", parent.display()))?;
+fn create_temp_session_file(
+    dir: &std::path::Path,
+) -> Result<(std::path::PathBuf, std::fs::File), String> {
+    let pid = std::process::id();
+    for _ in 0..TEMP_FILE_ATTEMPTS_MAX {
+        let sequence = TEMP_FILE_SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let temp_path = dir.join(format!(".serialmint-admin-session.{pid}.{sequence}.tmp"));
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt as _;
-            if let Err(error) =
-                std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))
-            {
-                tracing::warn!(
-                    %error,
-                    path = %parent.display(),
-                    "chmod 0700 failed on session parent directory"
-                );
-            }
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        match options.open(&temp_path) {
+            Ok(file) => return Ok((temp_path, file)),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {},
+            Err(error) => return Err(format!("open {}: {error}", temp_path.display())),
         }
     }
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        options.mode(0o600);
+    Err(format!("create temporary session file in {}: too many collisions", dir.display()))
+}
+
+fn session_parent_dir(path: &std::path::Path) -> Option<&std::path::Path> {
+    path.parent().filter(|parent| !parent.as_os_str().is_empty())
+}
+
+fn write_session_token(path: &std::path::Path, token: &str) -> Result<(), String> {
+    if token.is_empty() {
+        return Err("session token is empty".to_owned());
     }
-    let mut file =
-        options.open(path).map_err(|error| format!("open {}: {error}", path.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        file.set_permissions(std::fs::Permissions::from_mode(0o600))
-            .map_err(|error| format!("chmod {}: {error}", path.display()))?;
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) => {
+            if metadata.file_type().is_symlink() {
+                return Err(format!(
+                    "refusing to write session token to symlink {}",
+                    path.display()
+                ));
+            }
+            if metadata.is_dir() {
+                return Err(format!("session file {} is a directory", path.display()));
+            }
+        },
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {},
+        Err(error) => return Err(format!("stat {}: {error}", path.display())),
     }
-    file.write_all(token.as_bytes())
+    let dir = match session_parent_dir(path) {
+        Some(parent) => {
+            let mut builder = std::fs::DirBuilder::new();
+            builder.recursive(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt as _;
+                builder.mode(0o700);
+            }
+            builder
+                .create(parent)
+                .map_err(|error| format!("create {}: {error}", parent.display()))?;
+            parent
+        },
+        None => std::path::Path::new("."),
+    };
+    let (temp_path, mut file) = create_temp_session_file(dir)?;
+    let write_outcome = file
+        .write_all(token.as_bytes())
         .and_then(|()| file.write_all(b"\n"))
         .and_then(|()| file.sync_all())
-        .map_err(|error| format!("write {}: {error}", path.display()))
+        .map_err(|error| format!("write {}: {error}", path.display()));
+    drop(file);
+    if let Err(error) = write_outcome {
+        return match std::fs::remove_file(&temp_path) {
+            Ok(()) => Err(error),
+            Err(cleanup) => {
+                Err(format!("{error} (failed to remove {}: {cleanup})", temp_path.display()))
+            },
+        };
+    }
+    if let Err(error) = std::fs::rename(&temp_path, path) {
+        let base = format!("rename {} to {}: {error}", temp_path.display(), path.display());
+        return match std::fs::remove_file(&temp_path) {
+            Ok(()) => Err(base),
+            Err(cleanup) => {
+                Err(format!("{base} (failed to remove {}: {cleanup})", temp_path.display()))
+            },
+        };
+    }
+    Ok(())
 }
 
 fn remove_session_token(path: &std::path::Path) -> Result<(), String> {
@@ -678,11 +858,10 @@ fn format_duration(duration: Option<&prost_types::Duration>) -> String {
     let Some(duration) = duration else {
         return "-".to_owned();
     };
-    if duration.nanos == 0 {
-        format!("{}s", duration.seconds)
-    } else {
-        format!("{}.{:09}s", duration.seconds, duration.nanos)
-    }
+    let sign = if duration.seconds < 0 || duration.nanos < 0 { "-" } else { "" };
+    let seconds = duration.seconds.unsigned_abs();
+    let nanos = duration.nanos.unsigned_abs();
+    if nanos == 0 { format!("{sign}{seconds}s") } else { format!("{sign}{seconds}.{nanos:09}s") }
 }
 
 fn encode_hex(bytes: &[u8]) -> String {
@@ -704,6 +883,8 @@ async fn run_with_io<R: std::io::BufRead, W: std::io::Write, E: std::io::Write>(
     let uri = format!("http://{endpoint}");
     let channel = tonic::transport::Endpoint::from_shared(uri)
         .map_err(|error| format!("endpoint {endpoint}: {error}"))?
+        .connect_timeout(CONNECT_TIMEOUT)
+        .timeout(REQUEST_TIMEOUT)
         .connect()
         .await
         .map_err(|error| format!("connect {endpoint}: {error}"))?;
@@ -809,7 +990,8 @@ async fn run_with_io<R: std::io::BufRead, W: std::io::Write, E: std::io::Write>(
                 .await
                 .map_err(|status| format_status(&status))?
                 .into_inner();
-            writeln!(io.out, "otpauth_uri: {}", response.otpauth_uri)
+            let otpauth_uri = zeroize::Zeroizing::new(response.otpauth_uri);
+            writeln!(io.out, "otpauth_uri: {}", otpauth_uri.as_str())
                 .and_then(|()| io.out.flush())
                 .map_err(|error| format!("stdout: {error}"))
         },
@@ -829,9 +1011,10 @@ async fn run_with_io<R: std::io::BufRead, W: std::io::Write, E: std::io::Write>(
                 .await
                 .map_err(|status| format_status(&status))?
                 .into_inner();
+            let recovery_codes = zeroize::Zeroizing::new(response.recovery_codes);
             writeln!(io.out, "totp confirmed; recovery codes:")
                 .map_err(|error| format!("stdout: {error}"))?;
-            for code in response.recovery_codes {
+            for code in recovery_codes.iter() {
                 writeln!(io.out, "  {code}").map_err(|error| format!("stdout: {error}"))?;
             }
             io.out.flush().map_err(|error| format!("stdout: {error}"))
@@ -868,9 +1051,10 @@ async fn run_with_io<R: std::io::BufRead, W: std::io::Write, E: std::io::Write>(
                             Some(crate::proto::admin::granted_by::Expiry::ExpiresAt(ts)) => {
                                 format!("expires_at={}", format_timestamp(Some(&ts)))
                             },
-                            Some(crate::proto::admin::granted_by::Expiry::Never(())) | None => {
+                            Some(crate::proto::admin::granted_by::Expiry::Never(())) => {
                                 "never".to_owned()
                             },
+                            None => "unknown".to_owned(),
                         };
                         format!("by={} ({expiry})", by.by)
                     },
@@ -943,7 +1127,7 @@ async fn run_with_io<R: std::io::BufRead, W: std::io::Write, E: std::io::Write>(
                 .into_inner();
             for cron in response.crons {
                 let state = match cron.switch {
-                    Some(crate::proto::admin::cron::Switch::NeverChanged(())) | None => {
+                    Some(crate::proto::admin::cron::Switch::NeverChanged(())) => {
                         "disabled (default)".to_owned()
                     },
                     Some(crate::proto::admin::cron::Switch::Changed(change)) => {
@@ -954,6 +1138,7 @@ async fn run_with_io<R: std::io::BufRead, W: std::io::Write, E: std::io::Write>(
                             change.by
                         )
                     },
+                    None => "unknown".to_owned(),
                 };
                 writeln!(
                     io.out,
@@ -1006,12 +1191,16 @@ async fn run_with_io<R: std::io::BufRead, W: std::io::Write, E: std::io::Write>(
                     Some(crate::proto::admin::keyset::Unit::Sat(())) => "sat",
                     None => "unknown",
                 };
-                let state = if keyset.active { "active" } else { "inactive" };
-                let created_at = format_timestamp(keyset.created_at.as_ref());
-                let deactivated = match keyset.deactivated_at.as_ref() {
-                    Some(ts) => format!(" deactivated_at={}", format_timestamp(Some(ts))),
-                    None => String::new(),
+                let (state, deactivated) = match keyset.status {
+                    Some(crate::proto::admin::keyset::Status::Active(())) => {
+                        ("active", String::new())
+                    },
+                    Some(crate::proto::admin::keyset::Status::DeactivatedAt(ts)) => {
+                        ("inactive", format!(" deactivated_at={}", format_timestamp(Some(&ts))))
+                    },
+                    None => ("unknown", String::new()),
                 };
+                let created_at = format_timestamp(keyset.created_at.as_ref());
                 writeln!(
                     io.out,
                     "{} unit={unit} index={} fee_ppk={} state={state} \
@@ -1029,27 +1218,36 @@ async fn run_with_io<R: std::io::BufRead, W: std::io::Write, E: std::io::Write>(
                 .await
                 .map_err(|status| format_status(&status))?
                 .into_inner();
-            let active = listed
-                .keysets
-                .into_iter()
-                .find(|keyset| {
-                    keyset.active
-                        && matches!(keyset.unit, Some(crate::proto::admin::keyset::Unit::Sat(())))
-                })
-                .ok_or_else(|| "no active sat keyset found".to_owned())?;
+            let mut active_sat = listed.keysets.into_iter().filter(|keyset| {
+                matches!(keyset.status, Some(crate::proto::admin::keyset::Status::Active(())))
+                    && matches!(keyset.unit, Some(crate::proto::admin::keyset::Unit::Sat(())))
+            });
+            let Some(active) = active_sat.next() else {
+                return Err("no active sat keyset found".to_owned());
+            };
+            if active_sat.next().is_some() {
+                return Err("server returned more than one active sat keyset".to_owned());
+            }
+            let target_fee =
+                input_fee_ppk.unwrap_or(database::queries::keysets::InputFeePartsPerThousand::ZERO);
             let confirmation = io.prompt_line(&format!(
-                "Rotate active sat keyset {} (index {})? Type yes to confirm",
-                active.keyset_id, active.derivation_index
+                "Rotate active sat keyset {} (index {}, fee_ppk={}) to new fee_ppk={}? Type yes \
+                 to confirm",
+                active.keyset_id,
+                active.derivation_index,
+                active.input_fee_parts_per_thousand,
+                target_fee.get(),
             ))?;
             if confirmation != "yes" {
                 return Err("keyset rotation aborted".to_owned());
             }
             let proof = prompt_step_up(io)?;
-            let input_fee = match input_fee_ppk {
-                None | Some(0) => crate::proto::admin::rotate_keyset_request::InputFee::Zero(()),
-                Some(ppk) => {
-                    crate::proto::admin::rotate_keyset_request::InputFee::PartsPerThousand(ppk)
-                },
+            let input_fee = if target_fee.get() == 0 {
+                crate::proto::admin::rotate_keyset_request::InputFee::Zero(())
+            } else {
+                crate::proto::admin::rotate_keyset_request::InputFee::PartsPerThousand(
+                    target_fee.get(),
+                )
             };
             let request = authorized(
                 crate::proto::admin::RotateKeysetRequest {
@@ -1075,8 +1273,13 @@ async fn run_with_io<R: std::io::BufRead, W: std::io::Write, E: std::io::Write>(
         },
         Action::LogsList { after, page_size } => {
             let token = read_session_token(session_file)?;
-            let request =
-                authorized(crate::proto::admin::ListAdminLogsRequest { after, page_size }, &token)?;
+            let request = authorized(
+                crate::proto::admin::ListAdminLogsRequest {
+                    after: after.map(|id| *id),
+                    page_size: page_size.map(|size| u32::from(size.get().get())),
+                },
+                &token,
+            )?;
             let response = client
                 .list_admin_logs(request)
                 .await
@@ -1086,9 +1289,10 @@ async fn run_with_io<R: std::io::BufRead, W: std::io::Write, E: std::io::Write>(
                 let at = format_timestamp(log.at.as_ref());
                 let code =
                     log.response_code.map_or_else(|| "-".to_owned(), |code| code.to_string());
-                let admin = log.admin_public_id.as_deref().unwrap_or("-");
-                let session =
-                    log.admin_session_id.map_or_else(|| "-".to_owned(), |id| id.to_string());
+                let (admin, session) = match log.session.as_ref() {
+                    Some(session) => (session.admin_public_id.as_str(), session.id.to_string()),
+                    None => ("-", "-".to_owned()),
+                };
                 let commit = log.commit.as_deref().unwrap_or("-");
                 let trace = log.trace_id.as_deref().map_or_else(|| "-".to_owned(), encode_hex);
                 writeln!(
@@ -1138,7 +1342,9 @@ async fn run_with_io<R: std::io::BufRead, W: std::io::Write, E: std::io::Write>(
                 .map_err(|error| format!("stdout: {error}"))?;
             }
             if let Some(next) = response.next_after {
-                let pending_at = next.pending_at.unwrap_or_default();
+                let Some(pending_at) = next.pending_at else {
+                    return Err("server returned next_after without pending_at".to_owned());
+                };
                 writeln!(
                     io.out,
                     "next_after: seconds={} nanos={} id={}",
@@ -1216,7 +1422,10 @@ mod tests {
             crate::admin_cli::Request {
                 endpoint: Some("127.0.0.1:50052".parse().unwrap()),
                 session_file: Some(std::path::PathBuf::from("/tmp/tok")),
-                action: crate::admin_cli::Action::LogsList { after: Some(42), page_size: Some(25) },
+                action: crate::admin_cli::Action::LogsList {
+                    after: Some(database::types::AdminLogId::from_positive(42).unwrap()),
+                    page_size: Some(database::queries::admin_logs::PageSize::new(25).unwrap()),
+                },
             }
         );
         let swapped = crate::admin_cli::parse(&words(&[
@@ -1237,7 +1446,32 @@ mod tests {
 
         assert!(crate::admin_cli::parse(&words(&["--endpoint"])).unwrap().is_err());
         assert!(crate::admin_cli::parse(&words(&["--endpoint", "bad"])).unwrap().is_err());
+        assert!(
+            crate::admin_cli::parse(&words(&[
+                "--endpoint",
+                "127.0.0.1:50052",
+                "--endpoint",
+                "127.0.0.1:50053",
+                "whoami",
+            ]))
+            .unwrap()
+            .is_err()
+        );
         assert!(crate::admin_cli::parse(&words(&["--session-file"])).unwrap().is_err());
+        assert!(
+            crate::admin_cli::parse(&words(&["--session-file", "", "whoami"])).unwrap().is_err()
+        );
+        assert!(
+            crate::admin_cli::parse(&words(&[
+                "--session-file",
+                "/tmp/a",
+                "--session-file",
+                "/tmp/b",
+                "whoami",
+            ]))
+            .unwrap()
+            .is_err()
+        );
         assert!(crate::admin_cli::parse(&words(&["unknown"])).is_none());
         assert!(crate::admin_cli::parse(&words(&[])).is_none());
 
@@ -1411,7 +1645,11 @@ mod tests {
         .unwrap();
         assert_eq!(
             rotate.action,
-            crate::admin_cli::Action::KeysetsRotate { input_fee_ppk: Some(100) }
+            crate::admin_cli::Action::KeysetsRotate {
+                input_fee_ppk: Some(
+                    database::queries::keysets::InputFeePartsPerThousand::new(100).unwrap()
+                ),
+            }
         );
         let rotate_swapped = crate::admin_cli::parse(&words(&[
             "keysets",
@@ -1432,12 +1670,36 @@ mod tests {
                 .is_err()
         );
         assert!(
+            crate::admin_cli::parse(&words(&[
+                "keysets", "rotate", "--unit", "sat", "--unit", "sat",
+            ]))
+            .unwrap()
+            .is_err()
+        );
+        assert!(
             crate::admin_cli::parse(&words(&["keysets", "rotate", "--unit"])).unwrap().is_err()
         );
         assert!(
             crate::admin_cli::parse(&words(&["keysets", "rotate", "--input-fee"]))
                 .unwrap()
                 .is_err()
+        );
+        assert!(
+            crate::admin_cli::parse(&words(&["keysets", "rotate", "--input-fee", "100001"]))
+                .unwrap()
+                .is_err()
+        );
+        assert!(
+            crate::admin_cli::parse(&words(&[
+                "keysets",
+                "rotate",
+                "--input-fee",
+                "10",
+                "--input-fee",
+                "20",
+            ]))
+            .unwrap()
+            .is_err()
         );
         assert!(
             crate::admin_cli::parse(&words(&["keysets", "rotate", "--extra"])).unwrap().is_err()
@@ -1447,7 +1709,24 @@ mod tests {
         assert!(crate::admin_cli::parse(&words(&["logs", "bad"])).unwrap().is_err());
         assert!(crate::admin_cli::parse(&words(&["logs", "list", "--after"])).unwrap().is_err());
         assert!(
+            crate::admin_cli::parse(&words(&["logs", "list", "--after", "1", "--after", "2"]))
+                .unwrap()
+                .is_err()
+        );
+        assert!(
             crate::admin_cli::parse(&words(&["logs", "list", "--page-size"])).unwrap().is_err()
+        );
+        assert!(
+            crate::admin_cli::parse(&words(&[
+                "logs",
+                "list",
+                "--page-size",
+                "5",
+                "--page-size",
+                "6",
+            ]))
+            .unwrap()
+            .is_err()
         );
         assert!(crate::admin_cli::parse(&words(&["logs", "list", "--bad"])).unwrap().is_err());
 
@@ -1507,8 +1786,93 @@ mod tests {
                 after: Some(crate::admin_cli::MeltCursor { seconds: 10, nanos: 0, id: 3 }),
             }
         );
+        assert_eq!(
+            crate::admin_cli::parse(&words(&[
+                "melts",
+                "list-pending",
+                "--after-id",
+                "3",
+                "--after-seconds",
+                "0",
+            ]))
+            .unwrap()
+            .unwrap()
+            .action,
+            crate::admin_cli::Action::MeltsListPending {
+                after: Some(crate::admin_cli::MeltCursor { seconds: 0, nanos: 0, id: 3 }),
+            }
+        );
         assert!(crate::admin_cli::parse(&words(&["melts"])).unwrap().is_err());
         assert!(crate::admin_cli::parse(&words(&["melts", "bad"])).unwrap().is_err());
+        assert!(
+            crate::admin_cli::parse(&words(&["melts", "list-pending", "--after-seconds", "-1"]))
+                .unwrap()
+                .is_err()
+        );
+        assert!(
+            crate::admin_cli::parse(&words(&[
+                "melts",
+                "list-pending",
+                "--after-seconds",
+                "1",
+                "--after-seconds",
+                "2",
+                "--after-id",
+                "3",
+            ]))
+            .unwrap()
+            .is_err()
+        );
+        assert!(
+            crate::admin_cli::parse(&words(&["melts", "list-pending", "--after-nanos", "-1"]))
+                .unwrap()
+                .is_err()
+        );
+        assert!(
+            crate::admin_cli::parse(&words(&[
+                "melts",
+                "list-pending",
+                "--after-nanos",
+                "1000000000",
+            ]))
+            .unwrap()
+            .is_err()
+        );
+        assert!(
+            crate::admin_cli::parse(&words(&[
+                "melts",
+                "list-pending",
+                "--after-seconds",
+                "1",
+                "--after-nanos",
+                "1",
+                "--after-nanos",
+                "2",
+                "--after-id",
+                "3",
+            ]))
+            .unwrap()
+            .is_err()
+        );
+        assert!(
+            crate::admin_cli::parse(&words(&["melts", "list-pending", "--after-id", "0"]))
+                .unwrap()
+                .is_err()
+        );
+        assert!(
+            crate::admin_cli::parse(&words(&[
+                "melts",
+                "list-pending",
+                "--after-seconds",
+                "1",
+                "--after-id",
+                "2",
+                "--after-id",
+                "3",
+            ]))
+            .unwrap()
+            .is_err()
+        );
         assert!(
             crate::admin_cli::parse(&words(&["melts", "list-pending", "--after-seconds", "10"]))
                 .unwrap()
@@ -1590,7 +1954,38 @@ mod tests {
                 .unwrap()
                 .is_err()
         );
+        assert!(
+            crate::admin_cli::parse(&words(&[
+                "messages",
+                "list-dead",
+                "--address",
+                "a",
+                "--address",
+                "b",
+            ]))
+            .unwrap()
+            .is_err()
+        );
+        assert!(
+            crate::admin_cli::parse(&words(&["messages", "list-dead", "--after", "0"]))
+                .unwrap()
+                .is_err()
+        );
+        assert!(
+            crate::admin_cli::parse(&words(&[
+                "messages",
+                "list-dead",
+                "--after",
+                "1",
+                "--after",
+                "2",
+            ]))
+            .unwrap()
+            .is_err()
+        );
         assert!(crate::admin_cli::parse(&words(&["messages", "revive"])).unwrap().is_err());
+        assert!(crate::admin_cli::parse(&words(&["messages", "revive", "0"])).unwrap().is_err());
+        assert!(crate::admin_cli::parse(&words(&["messages", "revive", "-1"])).unwrap().is_err());
     }
 
     #[test]
@@ -1600,6 +1995,9 @@ mod tests {
         assert!(crate::admin_cli::parse_timestamp("2027-01T00:00:00Z").is_err());
         assert!(crate::admin_cli::parse_timestamp("2027-01-01T00:00Z").is_err());
         assert!(crate::admin_cli::parse_timestamp("2027-13-01T00:00:00Z").is_err());
+        assert!(crate::admin_cli::parse_timestamp("2027-1-1T00:00:00Z").is_err());
+        assert!(crate::admin_cli::parse_timestamp("+2027-01-01T00:00:00Z").is_err());
+        assert!(crate::admin_cli::parse_timestamp("999999999999999999").is_err());
 
         let mut crlf = "hello\r\n".to_owned();
         crate::admin_cli::trim_line_ending(&mut crlf);
@@ -1635,23 +2033,114 @@ mod tests {
             "5.000000123s"
         );
         assert_eq!(
+            crate::admin_cli::format_duration(Some(&prost_types::Duration {
+                seconds: -1,
+                nanos: -500_000_000,
+            })),
+            "-1.500000000s"
+        );
+        assert_eq!(
+            crate::admin_cli::format_duration(Some(&prost_types::Duration {
+                seconds: 0,
+                nanos: 0,
+            })),
+            "0s"
+        );
+        assert_eq!(
+            crate::admin_cli::format_duration(Some(&prost_types::Duration {
+                seconds: -2,
+                nanos: 0,
+            })),
+            "-2s"
+        );
+        assert_eq!(
+            crate::admin_cli::format_duration(Some(&prost_types::Duration {
+                seconds: 0,
+                nanos: -500_000_000,
+            })),
+            "-0.500000000s"
+        );
+        assert_eq!(
+            crate::admin_cli::session_parent_dir(std::path::Path::new("session.token")),
+            None
+        );
+        assert_eq!(
+            crate::admin_cli::session_parent_dir(std::path::Path::new("/a/session.token")),
+            Some(std::path::Path::new("/a"))
+        );
+        assert_eq!(
             crate::admin_cli::format_status(&tonic::Status::invalid_argument("bad")),
             "Client specified an invalid argument: bad"
         );
 
         let dir = std::env::temp_dir().join("serialmint-cli-helpers-test");
-        let token_file = dir.join("nested").join("session.token");
+        let nested = dir.join("nested");
+        let token_file = nested.join("session.token");
         let _ = std::fs::remove_dir_all(&dir);
         assert!(crate::admin_cli::read_session_token(&token_file).is_err());
         crate::admin_cli::remove_session_token(&token_file).unwrap();
+        assert!(crate::admin_cli::write_session_token(&token_file, "").is_err());
         crate::admin_cli::write_session_token(&token_file, "tok-123").unwrap();
         assert_eq!(crate::admin_cli::read_session_token(&token_file).unwrap().as_str(), "tok-123");
-        crate::admin_cli::write_session_token(&token_file, "").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let nested_mode = std::fs::metadata(&nested).unwrap().permissions().mode() & 0o777;
+            assert_eq!(nested_mode, 0o700);
+            let existing = dir.join("existing");
+            std::fs::create_dir_all(&existing).unwrap();
+            std::fs::set_permissions(&existing, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let existing_token = existing.join("session.token");
+            crate::admin_cli::write_session_token(&existing_token, "tok-456").unwrap();
+            let existing_mode = std::fs::metadata(&existing).unwrap().permissions().mode() & 0o777;
+            assert_eq!(existing_mode, 0o755);
+            let file_mode =
+                std::fs::metadata(&existing_token).unwrap().permissions().mode() & 0o777;
+            assert_eq!(file_mode, 0o600);
+            let target = existing.join("victim.txt");
+            std::fs::write(&target, "keep").unwrap();
+            let link = existing.join("link.token");
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            assert!(crate::admin_cli::write_session_token(&link, "tok-789").is_err());
+            assert_eq!(std::fs::read_to_string(&target).unwrap(), "keep");
+        }
+        std::fs::write(&token_file, "").unwrap();
         assert!(crate::admin_cli::read_session_token(&token_file).is_err());
+        let max_token = "a".repeat(crate::admin_cli::SESSION_TOKEN_FILE_BYTES_MAX);
+        std::fs::write(&token_file, &max_token).unwrap();
+        assert_eq!(crate::admin_cli::read_session_token(&token_file).unwrap().as_str(), max_token);
+        std::fs::write(&token_file, vec![b'a'; crate::admin_cli::SESSION_TOKEN_FILE_BYTES_MAX + 1])
+            .unwrap();
+        assert!(crate::admin_cli::read_session_token(&token_file).is_err());
+        let stat_err =
+            crate::admin_cli::write_session_token(&token_file.join("child"), "tok").unwrap_err();
+        assert!(stat_err.starts_with("stat "), "{stat_err}");
+        let pid = std::process::id();
+        let next_seq =
+            crate::admin_cli::TEMP_FILE_SEQUENCE.load(std::sync::atomic::Ordering::Relaxed);
+        let collider = dir.join(format!(".serialmint-admin-session.{pid}.{next_seq}.tmp"));
+        std::fs::write(&collider, "taken").unwrap();
+        let (created_tmp, tmp_file) = crate::admin_cli::create_temp_session_file(&dir).unwrap();
+        assert_ne!(created_tmp, collider);
+        drop(tmp_file);
+        let missing_err =
+            crate::admin_cli::create_temp_session_file(&dir.join("missing-dir")).unwrap_err();
+        assert!(missing_err.starts_with("open "), "{missing_err}");
+        assert!(crate::admin_cli::write_session_token(&dir, "tok-dir").is_err());
         crate::admin_cli::remove_session_token(&token_file).unwrap();
         assert!(!token_file.exists());
         assert!(crate::admin_cli::remove_session_token(&dir).is_err());
         let _ = std::fs::remove_dir_all(&dir);
+
+        let exact_line = vec![b'x'; crate::admin_cli::PROMPT_LINE_BYTES_MAX];
+        let mut exact_in = std::io::Cursor::new(exact_line.as_slice());
+        assert_eq!(
+            crate::admin_cli::read_bounded_line(&mut exact_in, "Password").unwrap().len(),
+            crate::admin_cli::PROMPT_LINE_BYTES_MAX
+        );
+        let oversized = vec![b'x'; crate::admin_cli::PROMPT_LINE_BYTES_MAX + 1];
+        let mut oversized_in = std::io::Cursor::new(oversized.as_slice());
+        assert!(crate::admin_cli::read_bounded_line(&mut oversized_in, "Password").is_err());
 
         let guard = crate::admin_cli::EchoGuard::disable(false).unwrap();
         assert!(!guard.active);
@@ -1930,6 +2419,31 @@ mod tests {
             .await
             .unwrap_err();
         assert!(neg_after.contains("after"), "{neg_after}");
+
+        let raw_channel = tonic::transport::Endpoint::from_shared(format!("http://{endpoint}"))
+            .unwrap()
+            .connect()
+            .await
+            .unwrap();
+        let mut raw_client =
+            crate::proto::admin::admin_service_client::AdminServiceClient::new(raw_channel);
+        let raw_token = zeroize::Zeroizing::new(saved_token.clone());
+        for (after, page_size, expected_field) in [
+            (None, Some(0), "page_size"),
+            (None, Some(101), "page_size"),
+            (Some(0), None, "after"),
+            (Some(-1), None, "after"),
+        ] {
+            let req = crate::admin_cli::authorized(
+                crate::proto::admin::ListAdminLogsRequest { after, page_size },
+                &raw_token,
+            )
+            .unwrap();
+            let err = raw_client.list_admin_logs(req).await.map(drop).unwrap_err();
+            assert_eq!(err.code(), tonic::Code::InvalidArgument);
+            assert!(err.message().contains(expected_field), "{}", err.message());
+        }
+
         let (max_page, _) =
             run_cli(endpoint, &session_path, &["logs", "list", "--page-size", "100"], "")
                 .await

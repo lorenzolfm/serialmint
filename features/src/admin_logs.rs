@@ -167,11 +167,16 @@ impl std::fmt::Display for ListError {
 
 impl std::error::Error for ListError {}
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LoggedSession {
+    pub id: database::types::AdminSessionId,
+    pub admin_public_id: database::types::Uuidv7,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DecryptedLog {
     pub id: database::types::AdminLogId,
-    pub admin_session_id: Option<database::types::AdminSessionId>,
-    pub admin_public_id: Option<database::types::Uuidv7>,
+    pub session: Option<LoggedSession>,
     pub method: database::queries::admin_logs::StoredMethod,
     pub body: Vec<u8>,
     pub commit: Option<database::queries::admin_logs::Commit>,
@@ -198,7 +203,8 @@ pub enum ListOutcome {
 enum ReadOutcome {
     Listed {
         rows: Vec<database::queries::admin_logs::LoggedRow>,
-        public_ids: std::collections::BTreeMap<i32, database::types::Uuidv7>,
+        public_ids:
+            std::collections::BTreeMap<database::types::AdminUserId, database::types::Uuidv7>,
         next_after: Option<database::types::AdminLogId>,
     },
     NoSession,
@@ -211,13 +217,8 @@ pub async fn list(
     cipher: &impl seal::Open,
     token: &crate::admin_sessions::Token,
     after: Option<database::types::AdminLogId>,
-    page_size: std::num::NonZeroU16,
+    page_size: database::queries::admin_logs::PageSize,
 ) -> Result<ListOutcome, ListError> {
-    assert!(
-        page_size <= database::queries::admin_logs::PAGE_ROWS_MAX,
-        "{page_size} exceeds {}",
-        database::queries::admin_logs::PAGE_ROWS_MAX
-    );
     let digest = token.digest();
     let read = database
         .write(async move |connection| {
@@ -238,29 +239,30 @@ pub async fn list(
             let page = database::queries::admin_logs::list(connection, after, page_size).await?;
             let next_after = page.more_after().map(|row| row.id);
             let rows = page.into_rows();
-            let mut admin_user_ids: Vec<database::types::AdminUserId> =
-                rows.iter().filter_map(|row| row.admin_user_id).collect();
-            admin_user_ids.sort_unstable_by_key(|id| **id);
+            let mut admin_user_ids: Vec<database::types::AdminUserId> = rows
+                .iter()
+                .filter_map(|row| row.session.map(|session| session.admin_user_id))
+                .collect();
+            admin_user_ids.sort_unstable();
             admin_user_ids.dedup();
             let mut public_ids = std::collections::BTreeMap::new();
             if !admin_user_ids.is_empty() {
                 for named in
                     database::queries::admin_users::public_ids(connection, &admin_user_ids).await?
                 {
-                    public_ids.insert(*named.id, named.public_id);
+                    public_ids.insert(named.id, named.public_id);
                 }
+                assert_eq!(public_ids.len(), admin_user_ids.len());
             }
             Ok(ReadOutcome::Listed { rows, public_ids, next_after })
         })
         .await
         .map_err(ListError::Database)?;
-    let ReadOutcome::Listed { rows, public_ids, next_after } = read else {
-        return Ok(match read {
-            ReadOutcome::NoSession => ListOutcome::NoSession,
-            ReadOutcome::MustChangePassword => ListOutcome::MustChangePassword,
-            ReadOutcome::Forbidden => ListOutcome::Forbidden,
-            ReadOutcome::Listed { .. } => unreachable!(),
-        });
+    let (rows, public_ids, next_after) = match read {
+        ReadOutcome::Listed { rows, public_ids, next_after } => (rows, public_ids, next_after),
+        ReadOutcome::NoSession => return Ok(ListOutcome::NoSession),
+        ReadOutcome::MustChangePassword => return Ok(ListOutcome::MustChangePassword),
+        ReadOutcome::Forbidden => return Ok(ListOutcome::Forbidden),
     };
     let mut logs = Vec::with_capacity(rows.len());
     for row in rows {
@@ -270,12 +272,15 @@ pub async fn list(
             },
             None => Vec::new(),
         };
-        let admin_public_id =
-            row.admin_user_id.and_then(|user_id| public_ids.get(&*user_id).copied());
+        let session = row.session.map(|session| {
+            let Some(&admin_public_id) = public_ids.get(&session.admin_user_id) else {
+                unreachable!("every admin user id in rows was loaded above");
+            };
+            LoggedSession { id: session.id, admin_public_id }
+        });
         logs.push(DecryptedLog {
             id: row.id,
-            admin_session_id: row.admin_session_id,
-            admin_public_id,
+            session,
             method: row.method,
             body,
             commit: row.commit,
@@ -478,7 +483,7 @@ mod tests {
             &cipher,
             &unauthed,
             None,
-            std::num::NonZeroU16::new(10).unwrap(),
+            database::queries::admin_logs::PageSize::new(10).unwrap(),
         )
         .await
         .unwrap();
@@ -490,7 +495,7 @@ mod tests {
             &cipher,
             &token,
             None,
-            std::num::NonZeroU16::new(10).unwrap(),
+            database::queries::admin_logs::PageSize::new(10).unwrap(),
         )
         .await
         .unwrap();
@@ -512,7 +517,7 @@ mod tests {
             &cipher,
             &token,
             None,
-            std::num::NonZeroU16::new(10).unwrap(),
+            database::queries::admin_logs::PageSize::new(10).unwrap(),
         )
         .await
         .unwrap();
@@ -554,7 +559,7 @@ mod tests {
             &cipher,
             &token,
             None,
-            std::num::NonZeroU16::new(2).unwrap(),
+            database::queries::admin_logs::PageSize::new(2).unwrap(),
         )
         .await
         .unwrap();
@@ -563,19 +568,19 @@ mod tests {
         };
         assert_eq!(page_one.logs.len(), 2);
         assert!(page_one.next_after.is_some());
-        assert_eq!(page_one.logs[0].method.as_str(), "/serialmint.admin.v1.AdminService/WhoAmI");
+        assert_eq!(page_one.logs[0].method.to_string(), "/serialmint.admin.v1.AdminService/WhoAmI");
+        assert_eq!(page_one.logs[0].method.name(), "WhoAmI");
         assert_eq!(page_one.logs[0].trace_id.map(|trace| *trace.as_bytes()), Some([1; 16]));
         assert_eq!(page_one.logs[0].body, [b'x', 0]);
         assert_eq!(page_one.logs[0].code, Some(database::queries::admin_logs::Code::Ok));
-        assert!(page_one.logs[0].admin_public_id.is_some());
-        assert!(page_one.logs[0].admin_session_id.is_some());
+        assert!(page_one.logs[0].session.is_some());
 
         let second = crate::admin_logs::list(
             &setup.database,
             &cipher,
             &token,
             page_one.next_after,
-            std::num::NonZeroU16::new(2).unwrap(),
+            database::queries::admin_logs::PageSize::new(2).unwrap(),
         )
         .await
         .unwrap();

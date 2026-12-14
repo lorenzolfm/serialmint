@@ -1813,14 +1813,23 @@ impl<S: features::cron::Schedule + 'static> AdminHandlers<S> for Handlers {
                         crate::proto::admin::keyset::Unit::Sat(())
                     },
                 };
+                let status = match keyset {
+                    database::queries::keysets::Keyset::Active(_) => {
+                        crate::proto::admin::keyset::Status::Active(())
+                    },
+                    database::queries::keysets::Keyset::Deactivated(deactivated) => {
+                        crate::proto::admin::keyset::Status::DeactivatedAt(timestamp(
+                            deactivated.deactivated_at(),
+                        ))
+                    },
+                };
                 crate::proto::admin::Keyset {
                     keyset_id: keyset.keyset_id().to_hex(),
                     unit: Some(unit),
                     derivation_index: keyset.derivation_index().get(),
                     input_fee_parts_per_thousand: keyset.input_fee_parts_per_thousand().get(),
-                    active: keyset.is_active(),
                     created_at: Some(timestamp(keyset.created_at())),
-                    deactivated_at: keyset.deactivated_at().map(timestamp),
+                    status: Some(status),
                 }
             })
             .collect();
@@ -1844,19 +1853,9 @@ impl<S: features::cron::Schedule + 'static> AdminHandlers<S> for Handlers {
             })
             .transpose()?;
         let page_size = match page_size {
-            None => database::queries::admin_logs::PAGE_ROWS_DEFAULT,
-            Some(value) => {
-                let max = u32::from(database::queries::admin_logs::PAGE_ROWS_MAX.get());
-                if value == 0 || value > max {
-                    return Err(tonic::Status::invalid_argument(format!(
-                        "page_size: must be between 1 and {max}"
-                    )));
-                }
-                let narrow = u16::try_from(value)
-                    .unwrap_or_else(|_| unreachable!("bounded by PAGE_ROWS_MAX"));
-                std::num::NonZeroU16::new(narrow)
-                    .unwrap_or_else(|| unreachable!("checked non-zero above"))
-            },
+            None => database::queries::admin_logs::PageSize::DEFAULT,
+            Some(value) => database::queries::admin_logs::PageSize::new(value)
+                .map_err(|error| invalid("page_size", &error))?,
         };
         let outcome = features::admin_logs::list(database, &**cipher, &token, after, page_size)
             .await
@@ -1883,11 +1882,14 @@ impl<S: features::cron::Schedule + 'static> AdminHandlers<S> for Handlers {
             .logs
             .into_iter()
             .map(|entry| {
-                let request_body = kept::redact_logged_body(entry.method.as_str(), &entry.body);
+                let request_body = kept::redact_logged_body(&entry.method, &entry.body);
+                let session = entry.session.map(|session| crate::proto::admin::AdminLogSession {
+                    id: *session.id,
+                    admin_public_id: session.admin_public_id.to_string(),
+                });
                 crate::proto::admin::AdminLog {
                     id: *entry.id,
-                    admin_session_id: entry.admin_session_id.map(|id| *id),
-                    admin_public_id: entry.admin_public_id.map(|id| id.to_string()),
+                    session,
                     method: entry.method.to_string(),
                     request_body,
                     commit: entry.commit.map(|commit| commit.as_str().to_owned()),
