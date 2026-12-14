@@ -293,7 +293,7 @@ mod tests {
             mint_quote_watch: features::watch::Hub::stopped(),
             melt_quote_watch: features::watch::Hub::stopped(),
             proof_state_watch: features::watch::Hub::stopped(),
-            lightning_node_info: tokio::sync::watch::channel(None).1,
+            lightning_node_info: crate::state::test_node_info(),
         };
         let request = axum::http::Request::get("/v1/info").body(axum::body::Body::empty()).unwrap();
         let response = crate::rest::router(state, draining).oneshot(request).await.unwrap();

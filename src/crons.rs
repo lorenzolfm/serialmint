@@ -270,7 +270,8 @@ pub async fn settle_pending_melts_once(
                     .await?
                     {
                         features::melt::FailOutcome::Failed { .. } => failed += 1,
-                        features::melt::FailOutcome::DispatchInProgress => still_pending += 1,
+                        features::melt::FailOutcome::DispatchInProgress
+                        | features::melt::FailOutcome::AlreadyDispatched => still_pending += 1,
                         features::melt::FailOutcome::AlreadyPaid
                         | features::melt::FailOutcome::NotPending
                         | features::melt::FailOutcome::NotFound => {},
@@ -278,8 +279,12 @@ pub async fn settle_pending_melts_once(
                 }
             },
             Ok(crate::lightning::PaymentState::Unknown) => {
-                match features::melt::reconcile_failed(&pool, melt.quote_digest, melt.state_version)
-                    .await?
+                match features::melt::reconcile_dead_outbox(
+                    &pool,
+                    melt.quote_digest,
+                    melt.state_version,
+                )
+                .await?
                 {
                     features::melt::FailOutcome::Failed { .. } => {
                         tracing::warn!(
@@ -289,7 +294,8 @@ pub async fn settle_pending_melts_once(
                         );
                         failed += 1;
                     },
-                    features::melt::FailOutcome::DispatchInProgress => still_pending += 1,
+                    features::melt::FailOutcome::DispatchInProgress
+                    | features::melt::FailOutcome::AlreadyDispatched => still_pending += 1,
                     features::melt::FailOutcome::AlreadyPaid
                     | features::melt::FailOutcome::NotPending
                     | features::melt::FailOutcome::NotFound => {},
@@ -1104,6 +1110,7 @@ mod tests {
         let features::keysets::BootOutcome::CreatedInitial(keyset) = booted else {
             panic!("expected CreatedInitial keyset");
         };
+        let node_info = crate::lightning::FakeLightning::new().node_info_snapshot();
         let mut seeded = Vec::with_capacity(count);
         for index in 0..count {
             let offset = i64::try_from(index).unwrap();
@@ -1122,7 +1129,7 @@ mod tests {
                     database::queries::keysets::MintUnit::Sat,
                     invoice,
                     None,
-                    None,
+                    &node_info,
                 ),
             )
             .await
@@ -1595,6 +1602,7 @@ mod tests {
         };
         let (stop, _guard) = stop::new();
 
+        let node_info = lightning.node_info_snapshot();
         let create_pending = |seed_byte: u8, label: &'static str| {
             let pool = pool.clone();
             let mint_keys = std::sync::Arc::clone(&mint_keys);
@@ -1609,7 +1617,7 @@ mod tests {
                         database::queries::keysets::MintUnit::Sat,
                         invoice,
                         None,
-                        None,
+                        &node_info,
                     ),
                 )
                 .await
@@ -1642,6 +1650,8 @@ mod tests {
             create_pending(0x62, "live-unknown").await;
         let (dead_inflight_id, dead_inflight_hash, dead_inflight_msg, dead_inflight_y) =
             create_pending(0x63, "dead-inflight").await;
+        let (finished_unknown_id, _, finished_unknown_msg, finished_unknown_y) =
+            create_pending(0x64, "finished-unknown").await;
 
         lightning.set_tracked_payment(dead_inflight_hash, crate::lightning::PaymentState::InFlight);
 
@@ -1659,6 +1669,7 @@ mod tests {
             .await
             .unwrap();
         }
+        pg.execute("DELETE FROM outbox WHERE id = $1", &[&*finished_unknown_msg]).await.unwrap();
         drop(pg);
         pg_task.abort();
 
@@ -1679,7 +1690,7 @@ mod tests {
         .unwrap();
         assert_eq!(checked.settled, 0);
         assert_eq!(checked.failed, 1);
-        assert_eq!(checked.still_pending, 2);
+        assert_eq!(checked.still_pending, 3);
 
         let features::melt::FindQuoteOutcome::Found(dead_unknown) = database::within(
             database::Budget::of(1),
@@ -1720,6 +1731,19 @@ mod tests {
             database::queries::melt_quotes::MeltQuoteState::Pending { .. }
         ));
 
+        let features::melt::FindQuoteOutcome::Found(finished_unknown) = database::within(
+            database::Budget::of(1),
+            features::melt::find_quote(&pool, finished_unknown_id),
+        )
+        .await
+        .unwrap() else {
+            panic!("expected finished_unknown Found");
+        };
+        assert!(matches!(
+            finished_unknown.quote.state(),
+            database::queries::melt_quotes::MeltQuoteState::Pending { .. }
+        ));
+
         let states = database::within(
             database::Budget::of(1),
             features::swap::check_state(
@@ -1728,6 +1752,7 @@ mod tests {
                     dead_unknown_y,
                     live_unknown_y,
                     dead_inflight_y,
+                    finished_unknown_y,
                 ])
                 .unwrap(),
             ),
@@ -1737,5 +1762,6 @@ mod tests {
         assert_eq!(states[0].state, features::swap::TokenState::Unspent);
         assert_eq!(states[1].state, features::swap::TokenState::Pending);
         assert_eq!(states[2].state, features::swap::TokenState::Pending);
+        assert_eq!(states[3].state, features::swap::TokenState::Pending);
     }
 }

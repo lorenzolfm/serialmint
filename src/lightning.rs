@@ -66,6 +66,10 @@ const TLS_CERTIFICATE_BASE64_BYTES_MAX: usize = TLS_CERTIFICATE_BYTES_MAX.div_ce
 
 const MACAROON_HEX_MAX: usize = 8192;
 
+const NODE_CHAINS_MAX: usize = 16;
+
+const _: () = assert!(NODE_CHAINS_MAX >= 1);
+
 const _: () = assert!(!UNARY_RPC_TIMEOUT.is_zero());
 const _: () = assert!(!PROBE_TIMEOUT.is_zero());
 const _: () =
@@ -1267,9 +1271,9 @@ impl Lightning for LndClient {
         Box::pin(async move {
             let mut client = lnrpc::lightning_client::LightningClient::new(self.channel.clone());
             let request = self.unary_request(lnrpc::GetInfoRequest {}, UNARY_RPC_TIMEOUT);
-            let response = client
-                .get_info(request)
+            let response = tokio::time::timeout(PROBE_TIMEOUT, client.get_info(request))
                 .await
+                .map_err(|_| LightningError::Rpc("GetInfo timed out".to_owned()))?
                 .map_err(|status| LightningError::Rpc(status.to_string()))?
                 .into_inner();
             parse_node_info(&response)
@@ -1278,23 +1282,43 @@ impl Lightning for LndClient {
 }
 
 const fn is_permanent_pay_rejection(code: tonic::Code) -> bool {
-    matches!(code, tonic::Code::InvalidArgument | tonic::Code::FailedPrecondition)
+    matches!(code, tonic::Code::InvalidArgument)
 }
 
 fn parse_node_info(
     info: &lnrpc::GetInfoResponse,
 ) -> Result<features::melt::LightningNodeInfo, LightningError> {
-    let identity_pubkey = features::melt::NodePubkey::from_hex(&info.identity_pubkey)
-        .map_err(|_| LightningError::InvalidResponse("GetInfo invalid identity_pubkey".into()))?;
-    let network = info
-        .chains
-        .iter()
-        .find_map(|chain| {
-            features::melt::LightningNetwork::from_lnd_chain(&chain.chain, &chain.network)
-        })
-        .ok_or_else(|| {
-            LightningError::InvalidResponse("GetInfo missing supported bitcoin chain".into())
+    if info.chains.len() > NODE_CHAINS_MAX {
+        return Err(LightningError::InvalidResponse(format!(
+            "GetInfo returned {} chains, exceeding limit {NODE_CHAINS_MAX}",
+            info.chains.len()
+        )));
+    }
+    let identity_pubkey =
+        features::melt::NodePubkey::from_hex(&info.identity_pubkey).map_err(|_| {
+            LightningError::InvalidResponse("GetInfo invalid identity_pubkey".to_owned())
         })?;
+    let mut network = None;
+    for chain in &info.chains {
+        if !chain.chain.eq_ignore_ascii_case("bitcoin") {
+            continue;
+        }
+        let parsed = features::melt::LightningNetwork::from_lnd_chain(&chain.chain, &chain.network)
+            .ok_or_else(|| {
+                LightningError::InvalidResponse(format!(
+                    "GetInfo unsupported bitcoin network: {}",
+                    chain.network
+                ))
+            })?;
+        if network.replace(parsed).is_some() {
+            return Err(LightningError::InvalidResponse(
+                "GetInfo returned multiple bitcoin chains".to_owned(),
+            ));
+        }
+    }
+    let network = network.ok_or_else(|| {
+        LightningError::InvalidResponse("GetInfo missing supported bitcoin chain".to_owned())
+    })?;
     Ok(features::melt::LightningNodeInfo { network, identity_pubkey })
 }
 
@@ -1403,10 +1427,10 @@ struct FakeState {
 
 #[cfg(feature = "testing")]
 fn default_fake_node_info() -> features::melt::LightningNodeInfo {
-    let mut bytes = [0x02_u8; features::melt::NODE_PUBKEY_BYTES];
-    bytes[1] = 0xfa;
-    let identity_pubkey = features::melt::NodePubkey::from_bytes(bytes)
-        .unwrap_or_else(|_| unreachable!("0x02 prefix is valid compressed pubkey"));
+    let identity_pubkey = features::melt::NodePubkey::from_hex(
+        "02c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5",
+    )
+    .unwrap_or_else(|_| unreachable!("2*G is a valid compressed secp256k1 public key"));
     features::melt::LightningNodeInfo {
         network: features::melt::LightningNetwork::Regtest,
         identity_pubkey,
@@ -1925,7 +1949,7 @@ mod tests {
             self.check_macaroon(&request)?;
             Ok(tonic::Response::new(crate::lightning::lnrpc::GetInfoResponse {
                 identity_pubkey:
-                    "02aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
+                    "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798".to_owned(),
                 chains: vec![crate::lightning::lnrpc::Chain {
                     chain: "bitcoin".to_owned(),
                     network: "regtest".to_owned(),
@@ -3485,16 +3509,18 @@ mod tests {
 
     #[tokio::test]
     async fn node_info_parses_get_info_and_pay_invoice_classifies_permanent_rejections() {
+        const VALID_PUBKEY_EVEN: &str =
+            "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798";
+        const VALID_PUBKEY_ODD: &str =
+            "0379be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798";
+
         let mock = MockLnd::new(std::sync::Arc::new(std::sync::Mutex::new(Vec::new())));
         let (lnd_client, lnd_server) = start_mock_lnd(mock).await;
         let info = lnd_client.node_info().await.unwrap();
         assert_eq!(info.network, features::melt::LightningNetwork::Regtest);
         assert_eq!(
             info.identity_pubkey,
-            features::melt::NodePubkey::from_hex(
-                "02aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-            )
-            .unwrap()
+            features::melt::NodePubkey::from_hex(VALID_PUBKEY_EVEN).unwrap()
         );
         lnd_server.abort();
 
@@ -3508,11 +3534,64 @@ mod tests {
         assert!(crate::lightning::parse_node_info(&bad_pubkey).is_err());
 
         let missing_chain = crate::lightning::lnrpc::GetInfoResponse {
-            identity_pubkey: "02aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-                .to_owned(),
+            identity_pubkey: VALID_PUBKEY_EVEN.to_owned(),
             chains: Vec::new(),
         };
         assert!(crate::lightning::parse_node_info(&missing_chain).is_err());
+
+        let unknown_network = crate::lightning::lnrpc::GetInfoResponse {
+            identity_pubkey: VALID_PUBKEY_EVEN.to_owned(),
+            chains: vec![crate::lightning::lnrpc::Chain {
+                chain: "bitcoin".to_owned(),
+                network: "mutinynet".to_owned(),
+            }],
+        };
+        assert!(crate::lightning::parse_node_info(&unknown_network).is_err());
+
+        let multiple_bitcoin_chains = crate::lightning::lnrpc::GetInfoResponse {
+            identity_pubkey: VALID_PUBKEY_EVEN.to_owned(),
+            chains: vec![
+                crate::lightning::lnrpc::Chain {
+                    chain: "bitcoin".to_owned(),
+                    network: "mainnet".to_owned(),
+                },
+                crate::lightning::lnrpc::Chain {
+                    chain: "bitcoin".to_owned(),
+                    network: "testnet".to_owned(),
+                },
+            ],
+        };
+        assert!(crate::lightning::parse_node_info(&multiple_bitcoin_chains).is_err());
+
+        let too_many_chains = crate::lightning::lnrpc::GetInfoResponse {
+            identity_pubkey: VALID_PUBKEY_EVEN.to_owned(),
+            chains: vec![
+                crate::lightning::lnrpc::Chain {
+                    chain: "litecoin".to_owned(),
+                    network: "mainnet".to_owned(),
+                };
+                crate::lightning::NODE_CHAINS_MAX + 1
+            ],
+        };
+        assert!(crate::lightning::parse_node_info(&too_many_chains).is_err());
+
+        let with_non_bitcoin_chain = crate::lightning::lnrpc::GetInfoResponse {
+            identity_pubkey: VALID_PUBKEY_EVEN.to_owned(),
+            chains: vec![
+                crate::lightning::lnrpc::Chain {
+                    chain: "litecoin".to_owned(),
+                    network: "mainnet".to_owned(),
+                },
+                crate::lightning::lnrpc::Chain {
+                    chain: "bitcoin".to_owned(),
+                    network: "regtest".to_owned(),
+                },
+            ],
+        };
+        assert_eq!(
+            crate::lightning::parse_node_info(&with_non_bitcoin_chain).unwrap().network,
+            features::melt::LightningNetwork::Regtest
+        );
 
         for (network_name, expected) in [
             ("mainnet", features::melt::LightningNetwork::Mainnet),
@@ -3524,9 +3603,7 @@ mod tests {
         ] {
             let parsed =
                 crate::lightning::parse_node_info(&crate::lightning::lnrpc::GetInfoResponse {
-                    identity_pubkey:
-                        "03bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
-                            .to_owned(),
+                    identity_pubkey: VALID_PUBKEY_ODD.to_owned(),
                     chains: vec![crate::lightning::lnrpc::Chain {
                         chain: "bitcoin".to_owned(),
                         network: network_name.to_owned(),
@@ -3544,7 +3621,7 @@ mod tests {
         ));
         drop(pay_map.insert(
             "lnbc100n1p0qqqqqq03".to_owned(),
-            MockPayOutcome::OpenErr(tonic::Status::failed_precondition("self payment")),
+            MockPayOutcome::OpenErr(tonic::Status::failed_precondition("wallet locked")),
         ));
         drop(pay_map.insert(
             "lnbc100n1p0qqqqqq04".to_owned(),
@@ -3552,7 +3629,7 @@ mod tests {
         ));
         drop(pay_map.insert(
             "lnbc100n1p0qqqqqq05".to_owned(),
-            MockPayOutcome::StreamItem(Err(tonic::Status::failed_precondition("precondition"))),
+            MockPayOutcome::StreamItem(Err(tonic::Status::failed_precondition("not synced"))),
         ));
         drop(pay_map.insert(
             "lnbc100n1p0qqqqqq06".to_owned(),
@@ -3621,12 +3698,7 @@ mod tests {
             }
         };
 
-        for permanent in [
-            "lnbc100n1p0qqqqqq02",
-            "lnbc100n1p0qqqqqq03",
-            "lnbc100n1p0qqqqqq04",
-            "lnbc100n1p0qqqqqq05",
-        ] {
+        for permanent in ["lnbc100n1p0qqqqqq02", "lnbc100n1p0qqqqqq04"] {
             assert_eq!(
                 client.pay_invoice(make_req(permanent)).await.unwrap(),
                 crate::lightning::PaymentOutcome::Failed,
@@ -3634,6 +3706,8 @@ mod tests {
             );
         }
         for transient in [
+            "lnbc100n1p0qqqqqq03",
+            "lnbc100n1p0qqqqqq05",
             "lnbc100n1p0qqqqqq06",
             "lnbc100n1p0qqqqqq07",
             "lnbc100n1p0qqqqqq08",

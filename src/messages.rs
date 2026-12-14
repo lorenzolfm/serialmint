@@ -97,11 +97,13 @@ impl crate::outbox::Outside for features::melt::PayRequested {
         let quote_digest =
             database::queries::mint_quotes::QuoteDigest::from_hex(&requested.quote_digest_hex)?;
         let pool = context.database.pool();
-        let payment =
+        let (payment, invoice_expired) =
             match features::melt::pending_payment(&pool, quote_digest, requested.state_version)
                 .await?
             {
-                features::melt::PendingPaymentOutcome::Pending(payment) => payment,
+                features::melt::PendingPaymentOutcome::Pending { payment, invoice_expired } => {
+                    (payment, invoice_expired)
+                },
                 features::melt::PendingPaymentOutcome::NotPending
                 | features::melt::PendingPaymentOutcome::NotFound => return Ok(()),
             };
@@ -124,8 +126,9 @@ impl crate::outbox::Outside for features::melt::PayRequested {
                 );
                 return Ok(());
             },
-            crate::lightning::PaymentState::Unknown => {
-                if payment.invoice_expired {
+            crate::lightning::PaymentState::Unknown
+            | crate::lightning::PaymentState::Failed { .. } => {
+                if invoice_expired {
                     let outcome =
                         features::melt::failed(&pool, quote_digest, payment.state_version).await?;
                     tracing::info!(
@@ -138,7 +141,6 @@ impl crate::outbox::Outside for features::melt::PayRequested {
                     return Ok(());
                 }
             },
-            crate::lightning::PaymentState::Failed { .. } => {},
         }
         match context
             .lightning
@@ -459,76 +461,91 @@ mod tests {
             mint_keys: std::sync::Arc::clone(&mint_keys),
         };
 
-        let preimage = database::queries::melt_quotes::PaymentPreimage::new([0x71; 32]);
-        let invoice = signed_melt_invoice(preimage, u64::try_from(START_UNIX).unwrap(), 120);
-        let features::melt::QuoteOutcome::Quoted { quote_id, quote } = database::within(
-            database::Budget::of(1),
-            features::melt::quote(
-                &pool,
-                database::queries::keysets::MintUnit::Sat,
-                invoice,
-                None,
-                None,
-            ),
-        )
-        .await
-        .unwrap() else {
-            panic!("expected Quoted");
-        };
+        let node_info = lightning.node_info_snapshot();
+        for (index, tracked_state) in [
+            (0_u8, crate::lightning::PaymentState::Unknown),
+            (1_u8, crate::lightning::PaymentState::Failed { created_at: None }),
+        ] {
+            current.store(START_UNIX, std::sync::atomic::Ordering::SeqCst);
+            let preimage = database::queries::melt_quotes::PaymentPreimage::new([0x71 + index; 32]);
+            let invoice = signed_melt_invoice(preimage, u64::try_from(START_UNIX).unwrap(), 120);
+            let features::melt::QuoteOutcome::Quoted { quote_id, quote } = database::within(
+                database::Budget::of(1),
+                features::melt::quote(
+                    &pool,
+                    database::queries::keysets::MintUnit::Sat,
+                    invoice,
+                    None,
+                    &node_info,
+                ),
+            )
+            .await
+            .unwrap() else {
+                panic!("expected Quoted");
+            };
 
-        let proof = make_melt_proof(&mint_keys, &keyset, 16, "expired-before-dispatch");
-        let hashed_secret = cashu::hash_to_curve(proof.secret.as_str().as_bytes()).unwrap();
-        let features::melt::MeltOutcome::Sent { quote: pending } = database::within(
-            database::Budget::of(2),
-            features::melt::melt(&pool, &mint_keys, quote_id, vec![proof], Vec::new()),
-        )
-        .await
-        .unwrap() else {
-            panic!("expected Sent");
-        };
-        assert_eq!(pending.state_version(), 1);
+            let proof = make_melt_proof(
+                &mint_keys,
+                &keyset,
+                16,
+                &format!("expired-before-dispatch-{index}"),
+            );
+            let hashed_secret = cashu::hash_to_curve(proof.secret.as_str().as_bytes()).unwrap();
+            let features::melt::MeltOutcome::Sent { quote: pending } = database::within(
+                database::Budget::of(2),
+                features::melt::melt(&pool, &mint_keys, quote_id, vec![proof], Vec::new()),
+            )
+            .await
+            .unwrap() else {
+                panic!("expected Sent");
+            };
+            assert_eq!(pending.state_version(), 1);
+            lightning.set_tracked_payment(preimage.payment_hash(), tracked_state);
 
-        current.store(START_UNIX + 121, std::sync::atomic::Ordering::SeqCst);
-        let id =
-            crate::outbox::MessageId::new(database::types::PositiveBigint::try_from(1).unwrap());
-        database::within(
-            features::melt::PayRequested::TRANSACTIONS,
-            features::melt::PayRequested::handle(
-                context,
-                id,
-                features::melt::PayRequested {
-                    quote_digest_hex: quote.quote_digest().to_hex(),
-                    state_version: pending.state_version(),
-                },
-            ),
-        )
-        .await
-        .unwrap();
+            current.store(START_UNIX + 121, std::sync::atomic::Ordering::SeqCst);
+            let id = crate::outbox::MessageId::new(
+                database::types::PositiveBigint::try_from(i64::from(index) + 1).unwrap(),
+            );
+            database::within(
+                features::melt::PayRequested::TRANSACTIONS,
+                features::melt::PayRequested::handle(
+                    context.clone(),
+                    id,
+                    features::melt::PayRequested {
+                        quote_digest_hex: quote.quote_digest().to_hex(),
+                        state_version: pending.state_version(),
+                    },
+                ),
+            )
+            .await
+            .unwrap();
 
-        assert_eq!(lightning.payment_attempts(preimage.payment_hash()), 0);
-        let features::melt::FindQuoteOutcome::Found(found) =
-            database::within(database::Budget::of(1), features::melt::find_quote(&pool, quote_id))
-                .await
-                .unwrap()
-        else {
-            panic!("expected Found");
-        };
-        assert!(matches!(
-            found.quote.state(),
-            database::queries::melt_quotes::MeltQuoteState::Unpaid
-        ));
-        assert_eq!(found.quote.state_version(), 2);
+            assert_eq!(lightning.payment_attempts(preimage.payment_hash()), 0);
+            let features::melt::FindQuoteOutcome::Found(found) = database::within(
+                database::Budget::of(1),
+                features::melt::find_quote(&pool, quote_id),
+            )
+            .await
+            .unwrap() else {
+                panic!("expected Found");
+            };
+            assert!(matches!(
+                found.quote.state(),
+                database::queries::melt_quotes::MeltQuoteState::Unpaid
+            ));
+            assert_eq!(found.quote.state_version(), 2);
 
-        let states = database::within(
-            database::Budget::of(1),
-            features::swap::check_state(
-                &pool,
-                features::swap::QueryBatch::try_from_vec(vec![hashed_secret]).unwrap(),
-            ),
-        )
-        .await
-        .unwrap();
-        assert_eq!(states.len(), 1);
-        assert_eq!(states[0].state, features::swap::TokenState::Unspent);
+            let states = database::within(
+                database::Budget::of(1),
+                features::swap::check_state(
+                    &pool,
+                    features::swap::QueryBatch::try_from_vec(vec![hashed_secret]).unwrap(),
+                ),
+            )
+            .await
+            .unwrap();
+            assert_eq!(states.len(), 1);
+            assert_eq!(states[0].state, features::swap::TokenState::Unspent);
+        }
     }
 }

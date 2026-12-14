@@ -126,20 +126,6 @@ async fn serve(
         schedule: std::sync::Arc::clone(&schedule),
         outbox_addresses: serialmint::messages::ADDRESSES,
     };
-    let (node_info_sender, node_info_receiver) = tokio::sync::watch::channel(None);
-    let state = handlers::state::AppState {
-        database: databases.public.pool(),
-        cipher,
-        indexes,
-        mint_keys: std::sync::Arc::clone(&mint_keys),
-        mint_version: env!("CARGO_PKG_VERSION"),
-        operator_info: std::sync::Arc::new(operator_info),
-        unix_seconds_now: serialmint::clock::unix_seconds,
-        mint_quote_watch,
-        melt_quote_watch,
-        proof_state_watch,
-        lightning_node_info: node_info_receiver,
-    };
     let ran = 'ran: {
         let failed = |error: &dyn std::fmt::Display| {
             stopped(error);
@@ -194,12 +180,13 @@ async fn serve(
             signal = signals.next() => {
                 break 'ran failed(&format!("{} during the boot", signal.name()))
             },
-            checked = keys::check(&databases.public, &*state.cipher, &state.indexes) => checked,
+            checked = keys::check(&databases.public, &*cipher, &indexes) => checked,
         };
         match checked {
             Ok(checked) => tracing::info!(?checked, "the keys are the database's"),
             Err(error) => break 'ran failed(&error),
         }
+        let public_pool = databases.public.pool();
         let keysets_booted = tokio::select! {
             biased;
             signal = signals.next() => {
@@ -207,7 +194,7 @@ async fn serve(
             },
             booted = database::within(
                 database::Budget::of(2),
-                features::keysets::boot(&state.database, &state.mint_keys),
+                features::keysets::boot(&public_pool, &mint_keys),
             )
             .instrument(tracing::info_span!("keyset boot")) => booted,
         };
@@ -225,9 +212,33 @@ async fn serve(
         if let Err(error) = lnd_probed {
             break 'ran failed(&format!("LND: {error}"));
         }
-        tracing::info!("LND is reachable");
         let lightning: std::sync::Arc<dyn serialmint::lightning::Lightning> =
             std::sync::Arc::new(lnd);
+        let lnd_node_info = tokio::select! {
+            biased;
+            signal = signals.next() => {
+                break 'ran failed(&format!("{} during the boot", signal.name()))
+            },
+            info = lightning.node_info() => info,
+        };
+        let lightning_node_info = match lnd_node_info {
+            Ok(info) => info,
+            Err(error) => break 'ran failed(&format!("LND: {error}")),
+        };
+        tracing::info!(network = ?lightning_node_info.network, "LND is reachable");
+        let state = handlers::state::AppState {
+            database: public_pool,
+            cipher,
+            indexes,
+            mint_keys: std::sync::Arc::clone(&mint_keys),
+            mint_version: env!("CARGO_PKG_VERSION"),
+            operator_info: std::sync::Arc::new(operator_info),
+            unix_seconds_now: serialmint::clock::unix_seconds,
+            mint_quote_watch,
+            melt_quote_watch,
+            proof_state_watch,
+            lightning_node_info,
+        };
         let bind_all = async {
             let grpc = bind("gRPC", "GRPC_SOCKET", grpc_socket).await?;
             let rest = bind("REST", "REST_SOCKET", rest_socket).await?;
@@ -258,10 +269,6 @@ async fn serve(
             (databases.outbox.clone(), databases.crons.clone(), databases.sessions.clone());
         let (leader_lightning, leader_draining) =
             (std::sync::Arc::clone(&lightning), draining.clone());
-        let node_info_lightning = std::sync::Arc::clone(&lightning);
-        tasks.spawn("lnd-node-info", |stop| {
-            fetch_lightning_node_info(node_info_lightning, node_info_sender, stop)
-        });
         let (cron_context, crons_draining) = (
             serialmint::cron::Context {
                 database: databases.crons.clone(),
@@ -390,39 +397,6 @@ fn stopped(error: &dyn std::fmt::Display) {
     tracing::error!(%error, "stopped");
 }
 
-async fn fetch_lightning_node_info(
-    lightning: std::sync::Arc<dyn serialmint::lightning::Lightning>,
-    sender: tokio::sync::watch::Sender<Option<features::melt::LightningNodeInfo>>,
-    stop: stop::Stop,
-) -> Result<(), stop::Error> {
-    const RETRY_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
-    loop {
-        let fetched = tokio::select! {
-            biased;
-            () = stop.closed() => return Ok(()),
-            fetched = lightning.node_info() => fetched,
-        };
-        match fetched {
-            Ok(info) => {
-                if sender.send(Some(info)).is_err() {
-                    tracing::debug!("LND node info receiver dropped before publish");
-                }
-                tracing::info!(network = ?info.network, "fetched LND node info");
-                stop.closed().await;
-                return Ok(());
-            },
-            Err(error) => {
-                tracing::debug!(%error, "LND GetInfo not ready yet; retrying");
-            },
-        }
-        tokio::select! {
-            biased;
-            () = stop.closed() => return Ok(()),
-            () = tokio::time::sleep(RETRY_INTERVAL) => {},
-        }
-    }
-}
-
 async fn bind(
     server: &str,
     variable: &str,
@@ -457,25 +431,5 @@ mod tests {
                 "{window:?}"
             );
         }
-    }
-
-    #[tokio::test]
-    async fn fetch_lightning_node_info_publishes_node_info_to_watch_channel() {
-        let lightning = std::sync::Arc::new(serialmint::lightning::FakeLightning::new());
-        let expected = features::melt::LightningNodeInfo {
-            network: features::melt::LightningNetwork::Signet,
-            identity_pubkey: features::melt::NodePubkey::from_bytes([0x03; 33]).unwrap(),
-        };
-        lightning.set_node_info(expected);
-        let (sender, mut receiver) = tokio::sync::watch::channel(None);
-        let mut tasks = stop::Tasks::new();
-        let lightning_for_task: std::sync::Arc<dyn serialmint::lightning::Lightning> = lightning;
-        tasks.spawn("lnd-node-info", move |stop| async move {
-            crate::fetch_lightning_node_info(lightning_for_task, sender, stop).await
-        });
-        receiver.changed().await.unwrap();
-        assert_eq!(*receiver.borrow(), Some(expected));
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
-        tasks.stop().wait(deadline).await.unwrap();
     }
 }

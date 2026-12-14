@@ -190,13 +190,20 @@ impl LightningNetwork {
         if !chain.eq_ignore_ascii_case("bitcoin") {
             return None;
         }
-        match network {
-            "mainnet" => Some(Self::Mainnet),
-            "testnet" | "testnet4" => Some(Self::Testnet),
-            "regtest" => Some(Self::Regtest),
-            "simnet" => Some(Self::Simnet),
-            "signet" => Some(Self::Signet),
-            _ => None,
+        if network.eq_ignore_ascii_case("mainnet") {
+            Some(Self::Mainnet)
+        } else if network.eq_ignore_ascii_case("testnet")
+            || network.eq_ignore_ascii_case("testnet4")
+        {
+            Some(Self::Testnet)
+        } else if network.eq_ignore_ascii_case("regtest") {
+            Some(Self::Regtest)
+        } else if network.eq_ignore_ascii_case("simnet") {
+            Some(Self::Simnet)
+        } else if network.eq_ignore_ascii_case("signet") {
+            Some(Self::Signet)
+        } else {
+            None
         }
     }
 }
@@ -213,10 +220,10 @@ impl From<lightning_invoice::Currency> for LightningNetwork {
     }
 }
 
-pub const NODE_PUBKEY_BYTES: usize = 33;
+pub const NODE_PUBKEY_BYTES: usize = cashu::POINT_COMPRESSED_BYTES;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct NodePubkey([u8; NODE_PUBKEY_BYTES]);
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NodePubkey(cashu::Point);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct InvalidNodePubkey;
@@ -231,29 +238,16 @@ impl std::error::Error for InvalidNodePubkey {}
 
 impl NodePubkey {
     pub fn from_bytes(bytes: [u8; NODE_PUBKEY_BYTES]) -> Result<Self, InvalidNodePubkey> {
-        if !matches!(bytes[0], 0x02 | 0x03) {
-            return Err(InvalidNodePubkey);
-        }
-        Ok(Self(bytes))
+        cashu::Point::from_compressed_bytes(&bytes).map(Self).map_err(|_| InvalidNodePubkey)
     }
 
     pub fn from_hex(text: &str) -> Result<Self, InvalidNodePubkey> {
-        let raw = text.as_bytes();
-        if raw.len() != NODE_PUBKEY_BYTES * 2 || !raw.iter().all(u8::is_ascii_hexdigit) {
-            return Err(InvalidNodePubkey);
-        }
-        let mut bytes = [0_u8; NODE_PUBKEY_BYTES];
-        let (pairs, _) = raw.as_chunks::<2>();
-        for (slot, pair) in bytes.iter_mut().zip(pairs) {
-            let pair = std::str::from_utf8(pair).map_err(|_| InvalidNodePubkey)?;
-            *slot = u8::from_str_radix(pair, 16).map_err(|_| InvalidNodePubkey)?;
-        }
-        Self::from_bytes(bytes)
+        cashu::Point::from_hex(text).map(Self).map_err(|_| InvalidNodePubkey)
     }
 
     #[must_use]
-    pub const fn as_bytes(&self) -> &[u8; NODE_PUBKEY_BYTES] {
-        &self.0
+    pub fn to_compressed_bytes(self) -> [u8; NODE_PUBKEY_BYTES] {
+        self.0.to_compressed_bytes()
     }
 }
 
@@ -289,7 +283,7 @@ pub async fn quote(
     unit: database::queries::keysets::MintUnit,
     raw_request: String,
     option: Option<QuoteOption>,
-    node_info: Option<&LightningNodeInfo>,
+    node_info: &LightningNodeInfo,
 ) -> Result<QuoteOutcome, database::Error> {
     let canonical = raw_request.trim().to_ascii_lowercase();
     let Ok(stored_request) = database::queries::mint_quotes::Bolt11Invoice::new(canonical) else {
@@ -299,15 +293,12 @@ pub async fn quote(
         Ok(invoice) => invoice,
         Err(_) => return Ok(QuoteOutcome::InvoiceUnreadable),
     };
-    if let Some(node_info) = node_info {
-        if LightningNetwork::from(parsed.currency()) != node_info.network {
-            return Ok(QuoteOutcome::WrongNetwork);
-        }
-        let payee =
-            parsed.payee_pub_key().copied().unwrap_or_else(|| parsed.recover_payee_pub_key());
-        if payee.serialize() == *node_info.identity_pubkey.as_bytes() {
-            return Ok(QuoteOutcome::SelfPayment);
-        }
+    if LightningNetwork::from(parsed.currency()) != node_info.network {
+        return Ok(QuoteOutcome::WrongNetwork);
+    }
+    let payee = parsed.payee_pub_key().copied().unwrap_or_else(|| parsed.recover_payee_pub_key());
+    if payee.serialize() == node_info.identity_pubkey.to_compressed_bytes() {
+        return Ok(QuoteOutcome::SelfPayment);
     }
     let (amount_satoshis, melt_request) =
         match (stored_request.into_kind(), parsed.amount_milli_satoshis(), option) {
@@ -380,14 +371,7 @@ pub async fn quote(
         .ok()
         .and_then(|value| database::types::NonNegativeBigint::try_from(value).ok())
         .unwrap_or_else(|| unreachable!("fee_reserve for AMOUNT_MAX fits in NonNegativeBigint"));
-    let Some(expires_since_epoch) = parsed.expires_at() else {
-        return Ok(QuoteOutcome::InvoiceUnreadable);
-    };
-    let Ok(invoice_expiry_seconds) = i64::try_from(expires_since_epoch.as_secs()) else {
-        return Ok(QuoteOutcome::InvoiceUnreadable);
-    };
-    let Ok(invoice_expires_at) = time::OffsetDateTime::from_unix_timestamp(invoice_expiry_seconds)
-    else {
+    let Some(invoice_expires_at) = parse_invoice_expires_at(&parsed) else {
         return Ok(QuoteOutcome::InvoiceUnreadable);
     };
     let hash_slice: &[u8] = parsed.payment_hash().as_ref();
@@ -1307,22 +1291,33 @@ pub struct PendingPayment {
     pub fee_reserve: u64,
     pub pending_at: time::OffsetDateTime,
     pub state_version: u32,
-    pub invoice_expired: bool,
+}
+
+fn parse_invoice_expires_at(
+    parsed: &lightning_invoice::Bolt11Invoice,
+) -> Option<time::OffsetDateTime> {
+    let expires_since_epoch = parsed.expires_at()?;
+    let expiry_seconds = i64::try_from(expires_since_epoch.as_secs()).ok()?;
+    time::OffsetDateTime::from_unix_timestamp(expiry_seconds).ok()
 }
 
 fn invoice_expires_at(
     request: &database::queries::melt_quotes::MeltRequest,
 ) -> Option<time::OffsetDateTime> {
     let parsed: lightning_invoice::Bolt11Invoice = request.as_str().parse().ok()?;
-    let expires_since_epoch = parsed.expires_at()?;
-    let expiry_seconds = i64::try_from(expires_since_epoch.as_secs()).ok()?;
-    time::OffsetDateTime::from_unix_timestamp(expiry_seconds).ok()
+    parse_invoice_expires_at(&parsed)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[must_use]
 pub enum PendingPaymentOutcome {
-    Pending(PendingPayment),
+    Pending { payment: PendingPayment, invoice_expired: bool },
+    NotPending,
+    NotFound,
+}
+
+enum PendingPaymentLookup {
+    Pending { payment: PendingPayment, now: time::OffsetDateTime },
     NotPending,
     NotFound,
 }
@@ -1332,35 +1327,44 @@ pub async fn pending_payment(
     quote_digest: database::queries::mint_quotes::QuoteDigest,
     expected_state_version: u32,
 ) -> Result<PendingPaymentOutcome, database::Error> {
-    database
+    let lookup = database
         .read(async move |connection| {
             let now = connection.now().get();
             let Some(quote) =
                 database::queries::melt_quotes::find_by_digest(connection, quote_digest).await?
             else {
-                return Ok(PendingPaymentOutcome::NotFound);
+                return Ok(PendingPaymentLookup::NotFound);
             };
             let database::queries::melt_quotes::MeltQuoteState::Pending { pending_at, .. } =
                 quote.state()
             else {
-                return Ok(PendingPaymentOutcome::NotPending);
+                return Ok(PendingPaymentLookup::NotPending);
             };
             if quote.state_version() != expected_state_version {
-                return Ok(PendingPaymentOutcome::NotPending);
+                return Ok(PendingPaymentLookup::NotPending);
             }
-            let invoice_expired = invoice_expires_at(quote.melt_request())
-                .is_some_and(|expires_at| expires_at <= now);
-            Ok(PendingPaymentOutcome::Pending(PendingPayment {
-                quote_digest: quote.quote_digest(),
-                request: quote.melt_request().clone(),
-                payment_hash: quote.payment_hash(),
-                fee_reserve: quote.fee_reserve(),
-                pending_at,
-                state_version: quote.state_version(),
-                invoice_expired,
-            }))
+            Ok(PendingPaymentLookup::Pending {
+                payment: PendingPayment {
+                    quote_digest: quote.quote_digest(),
+                    request: quote.melt_request().clone(),
+                    payment_hash: quote.payment_hash(),
+                    fee_reserve: quote.fee_reserve(),
+                    pending_at,
+                    state_version: quote.state_version(),
+                },
+                now,
+            })
         })
-        .await
+        .await?;
+    Ok(match lookup {
+        PendingPaymentLookup::Pending { payment, now } => {
+            let invoice_expired =
+                invoice_expires_at(&payment.request).is_some_and(|expires_at| expires_at <= now);
+            PendingPaymentOutcome::Pending { payment, invoice_expired }
+        },
+        PendingPaymentLookup::NotPending => PendingPaymentOutcome::NotPending,
+        PendingPaymentLookup::NotFound => PendingPaymentOutcome::NotFound,
+    })
 }
 
 pub async fn stale_pending_melts(
@@ -1370,8 +1374,7 @@ pub async fn stale_pending_melts(
 ) -> Result<Vec<PendingPayment>, database::Error> {
     database
         .read(async move |connection| {
-            let now = connection.now().get();
-            let before = now - minimum_age;
+            let before = connection.now().get() - minimum_age;
             let quotes =
                 database::queries::melt_quotes::list_pending_older_than(connection, before, limit)
                     .await?;
@@ -1384,8 +1387,6 @@ pub async fn stale_pending_melts(
                     else {
                         unreachable!("list_pending_older_than returns only pending melts");
                     };
-                    let invoice_expired = invoice_expires_at(quote.melt_request())
-                        .is_some_and(|expires_at| expires_at <= now);
                     PendingPayment {
                         quote_digest: quote.quote_digest(),
                         request: quote.melt_request().clone(),
@@ -1393,7 +1394,6 @@ pub async fn stale_pending_melts(
                         fee_reserve: quote.fee_reserve(),
                         pending_at,
                         state_version: quote.state_version(),
-                        invoice_expired,
                     }
                 })
                 .collect())
@@ -1631,9 +1631,17 @@ async fn settle_in_transaction(
 pub enum FailOutcome {
     Failed { quote: Box<database::queries::melt_quotes::MeltQuote> },
     DispatchInProgress,
+    AlreadyDispatched,
     AlreadyPaid,
     NotPending,
     NotFound,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OutboxGuard {
+    None,
+    NotLive,
+    DeadOrExpired,
 }
 
 pub async fn failed(
@@ -1641,7 +1649,7 @@ pub async fn failed(
     quote_digest: database::queries::mint_quotes::QuoteDigest,
     expected_state_version: u32,
 ) -> Result<FailOutcome, database::Error> {
-    fail_quote(database, quote_digest, expected_state_version, false).await
+    fail_quote(database, quote_digest, expected_state_version, OutboxGuard::None).await
 }
 
 pub async fn reconcile_failed(
@@ -1649,14 +1657,22 @@ pub async fn reconcile_failed(
     quote_digest: database::queries::mint_quotes::QuoteDigest,
     expected_state_version: u32,
 ) -> Result<FailOutcome, database::Error> {
-    fail_quote(database, quote_digest, expected_state_version, true).await
+    fail_quote(database, quote_digest, expected_state_version, OutboxGuard::NotLive).await
+}
+
+pub async fn reconcile_dead_outbox(
+    database: &database::Pool,
+    quote_digest: database::queries::mint_quotes::QuoteDigest,
+    expected_state_version: u32,
+) -> Result<FailOutcome, database::Error> {
+    fail_quote(database, quote_digest, expected_state_version, OutboxGuard::DeadOrExpired).await
 }
 
 async fn fail_quote(
     database: &database::Pool,
     quote_digest: database::queries::mint_quotes::QuoteDigest,
     expected_state_version: u32,
-    check_outbox_live: bool,
+    outbox_guard: OutboxGuard,
 ) -> Result<FailOutcome, database::Error> {
     database
         .write(async move |connection| {
@@ -1680,10 +1696,29 @@ async fn fail_quote(
             if quote.state_version() != expected_state_version {
                 return Ok(FailOutcome::NotPending);
             }
-            if check_outbox_live
-                && database::queries::outbox::is_live(connection, pay_message_id).await?
-            {
-                return Ok(FailOutcome::DispatchInProgress);
+            match outbox_guard {
+                OutboxGuard::None => {},
+                OutboxGuard::NotLive => {
+                    if database::queries::outbox::message_state(connection, pay_message_id).await?
+                        == database::queries::outbox::MessageState::Live
+                    {
+                        return Ok(FailOutcome::DispatchInProgress);
+                    }
+                },
+                OutboxGuard::DeadOrExpired => {
+                    match database::queries::outbox::message_state(connection, pay_message_id)
+                        .await?
+                    {
+                        database::queries::outbox::MessageState::Live => {
+                            return Ok(FailOutcome::DispatchInProgress);
+                        },
+                        database::queries::outbox::MessageState::Finished => {
+                            return Ok(FailOutcome::AlreadyDispatched);
+                        },
+                        database::queries::outbox::MessageState::Dead
+                        | database::queries::outbox::MessageState::Expired => {},
+                    }
+                },
             }
             let pending_proofs =
                 database::queries::proofs::find_by_melt_quote(connection, quote.id()).await?;
@@ -2006,7 +2041,7 @@ mod tests {
                     database::queries::keysets::MintUnit::Sat,
                     "not-an-invoice".to_owned(),
                     None,
-                    Some(&node_info),
+                    &node_info,
                 ),
             )
             .await
@@ -2021,7 +2056,7 @@ mod tests {
                     database::queries::keysets::MintUnit::Sat,
                     wrong_network,
                     None,
-                    Some(&node_info),
+                    &node_info,
                 ),
             )
             .await
@@ -2036,7 +2071,7 @@ mod tests {
                     database::queries::keysets::MintUnit::Sat,
                     self_payment,
                     None,
-                    Some(&node_info),
+                    &node_info,
                 ),
             )
             .await
@@ -2051,7 +2086,7 @@ mod tests {
                     database::queries::keysets::MintUnit::Sat,
                     amountless,
                     None,
-                    Some(&node_info),
+                    &node_info,
                 ),
             )
             .await
@@ -2066,7 +2101,7 @@ mod tests {
                     database::queries::keysets::MintUnit::Sat,
                     expired,
                     None,
-                    Some(&node_info),
+                    &node_info,
                 ),
             )
             .await
@@ -2081,7 +2116,7 @@ mod tests {
                     database::queries::keysets::MintUnit::Sat,
                     too_large,
                     None,
-                    Some(&node_info),
+                    &node_info,
                 ),
             )
             .await
@@ -2097,7 +2132,7 @@ mod tests {
                 database::queries::keysets::MintUnit::Sat,
                 valid.clone(),
                 None,
-                Some(&node_info),
+                &node_info,
             ),
         )
         .await
@@ -2153,7 +2188,7 @@ mod tests {
             )
             .await
             .unwrap(),
-            crate::melt::PendingPaymentOutcome::Pending(_)
+            crate::melt::PendingPaymentOutcome::Pending { .. }
         ));
         assert_eq!(
             database::within(
@@ -2172,7 +2207,7 @@ mod tests {
                     database::queries::keysets::MintUnit::Sat,
                     valid.clone(),
                     None,
-                    Some(&node_info),
+                    &node_info,
                 ),
             )
             .await
@@ -2302,7 +2337,7 @@ mod tests {
                     database::queries::keysets::MintUnit::Sat,
                     valid,
                     None,
-                    Some(&node_info),
+                    &node_info,
                 ),
             )
             .await
@@ -2356,7 +2391,7 @@ mod tests {
                     database::queries::keysets::MintUnit::Sat,
                     invoice,
                     None,
-                    None,
+                    &test_node_info(),
                 ),
             )
             .await
@@ -2450,7 +2485,7 @@ mod tests {
                 database::queries::keysets::MintUnit::Sat,
                 short_invoice,
                 None,
-                None,
+                &test_node_info(),
             ),
         )
         .await
@@ -2537,33 +2572,25 @@ mod tests {
                 .unwrap();
         assert_eq!(stale.len(), 1);
         assert_eq!(stale[0].quote_digest, quote_id.digest());
-        assert!(!stale[0].invoice_expired);
 
-        let crate::melt::PendingPaymentOutcome::Pending(not_expired_payment) =
+        let crate::melt::PendingPaymentOutcome::Pending { invoice_expired: not_expired, .. } =
             crate::melt::pending_payment(&pool, quote_id.digest(), stale[0].state_version)
                 .await
                 .unwrap()
         else {
             panic!("expected PendingPayment");
         };
-        assert!(!not_expired_payment.invoice_expired);
+        assert!(!not_expired);
 
         now.store(1_900_001_000, std::sync::atomic::Ordering::SeqCst);
-        let expired_stale =
-            crate::melt::stale_pending_melts(&pool, std::time::Duration::from_secs(15), limit)
-                .await
-                .unwrap();
-        assert_eq!(expired_stale.len(), 1);
-        assert!(expired_stale[0].invoice_expired);
-
-        let crate::melt::PendingPaymentOutcome::Pending(expired_payment) =
+        let crate::melt::PendingPaymentOutcome::Pending { invoice_expired: expired, .. } =
             crate::melt::pending_payment(&pool, quote_id.digest(), stale[0].state_version)
                 .await
                 .unwrap()
         else {
             panic!("expected PendingPayment");
         };
-        assert!(expired_payment.invoice_expired);
+        assert!(expired);
 
         now.store(1_900_000_020, std::sync::atomic::Ordering::SeqCst);
 
@@ -2626,7 +2653,7 @@ mod tests {
                 database::queries::keysets::MintUnit::Sat,
                 invoice,
                 None,
-                None,
+                &test_node_info(),
             )
             .await
             .unwrap() else {
@@ -2710,7 +2737,7 @@ mod tests {
                     database::queries::keysets::MintUnit::Sat,
                     invoice.clone(),
                     None,
-                    None,
+                    &test_node_info(),
                 )
                 .await
                 .unwrap()
@@ -2722,7 +2749,7 @@ mod tests {
                 database::queries::keysets::MintUnit::Sat,
                 invoice,
                 None,
-                None,
+                &test_node_info(),
             )
             .await
             .unwrap() else {
@@ -2782,7 +2809,7 @@ mod tests {
                 database::queries::keysets::MintUnit::Sat,
                 invoice,
                 None,
-                None,
+                &test_node_info(),
             )
             .await
             .unwrap() else {
@@ -2879,7 +2906,7 @@ mod tests {
                 database::queries::keysets::MintUnit::Sat,
                 invoice,
                 None,
-                None,
+                &test_node_info(),
             ),
         )
         .await
@@ -2972,7 +2999,7 @@ mod tests {
                 database::queries::keysets::MintUnit::Sat,
                 invoice,
                 None,
-                None,
+                &test_node_info(),
             ),
         )
         .await
@@ -3055,7 +3082,7 @@ mod tests {
                 database::queries::keysets::MintUnit::Sat,
                 invoice,
                 None,
-                None,
+                &test_node_info(),
             ),
         )
         .await
@@ -3173,7 +3200,7 @@ mod tests {
                         database::queries::keysets::MintUnit::Sat,
                         fixed_invoice.clone(),
                         Some(crate::melt::QuoteOption::Amountless { amount_milli_satoshis }),
-                        None,
+                        &test_node_info(),
                     ),
                 )
                 .await
@@ -3192,7 +3219,7 @@ mod tests {
                     database::queries::keysets::MintUnit::Sat,
                     amountless_invoice.clone(),
                     None,
-                    None,
+                    &test_node_info(),
                 ),
             )
             .await
@@ -3211,7 +3238,7 @@ mod tests {
                         Some(crate::melt::QuoteOption::Amountless {
                             amount_milli_satoshis: out_of_range,
                         }),
-                        None,
+                        &test_node_info(),
                     ),
                 )
                 .await
@@ -3232,7 +3259,7 @@ mod tests {
                         Some(crate::melt::QuoteOption::Amountless {
                             amount_milli_satoshis: fractional,
                         }),
-                        None,
+                        &test_node_info(),
                     ),
                 )
                 .await
@@ -3249,7 +3276,7 @@ mod tests {
                 database::queries::keysets::MintUnit::Sat,
                 amountless_invoice.to_ascii_uppercase(),
                 Some(crate::melt::QuoteOption::Amountless { amount_milli_satoshis: 1_000 }),
-                None,
+                &test_node_info(),
             ),
         )
         .await
@@ -3270,7 +3297,7 @@ mod tests {
                 database::queries::keysets::MintUnit::Sat,
                 amountless_invoice.clone(),
                 Some(crate::melt::QuoteOption::Amountless { amount_milli_satoshis: 1_000_000_000 }),
-                None,
+                &test_node_info(),
             ),
         )
         .await
@@ -3291,7 +3318,7 @@ mod tests {
                 database::queries::keysets::MintUnit::Sat,
                 amountless_invoice,
                 Some(crate::melt::QuoteOption::Amountless { amount_milli_satoshis: 250_000 }),
-                None,
+                &test_node_info(),
             ),
         )
         .await
@@ -3313,12 +3340,14 @@ mod tests {
         let crate::melt::MeltOutcome::Sent { quote: pending } = sent else {
             panic!("expected Sent, got {sent:?}");
         };
-        let crate::melt::PendingPaymentOutcome::Pending(pending_payment) = database::within(
-            database::Budget::of(1),
-            crate::melt::pending_payment(&pool, quote_id.digest(), pending.state_version()),
-        )
-        .await
-        .unwrap() else {
+        let crate::melt::PendingPaymentOutcome::Pending { payment: pending_payment, .. } =
+            database::within(
+                database::Budget::of(1),
+                crate::melt::pending_payment(&pool, quote_id.digest(), pending.state_version()),
+            )
+            .await
+            .unwrap()
+        else {
             panic!("expected PendingPayment");
         };
         assert_eq!(pending_payment.request.amountless_amount_milli_satoshis(), Some(expected_250k));
@@ -3342,10 +3371,10 @@ mod tests {
     fn node_info_types_parse_and_validate() {
         for (chain, network, expected) in [
             ("bitcoin", "mainnet", Some(crate::melt::LightningNetwork::Mainnet)),
-            ("BITCOIN", "testnet", Some(crate::melt::LightningNetwork::Testnet)),
+            ("BITCOIN", "TESTNET", Some(crate::melt::LightningNetwork::Testnet)),
             ("bitcoin", "testnet4", Some(crate::melt::LightningNetwork::Testnet)),
             ("bitcoin", "regtest", Some(crate::melt::LightningNetwork::Regtest)),
-            ("bitcoin", "simnet", Some(crate::melt::LightningNetwork::Simnet)),
+            ("bitcoin", "SIMNET", Some(crate::melt::LightningNetwork::Simnet)),
             ("bitcoin", "signet", Some(crate::melt::LightningNetwork::Signet)),
             ("bitcoin", "unknown", None),
             ("litecoin", "mainnet", None),
@@ -3383,43 +3412,52 @@ mod tests {
             "is not a 33-byte compressed secp256k1 public key"
         );
 
-        let mut expected_bytes = [0_u8; crate::melt::NODE_PUBKEY_BYTES];
-        expected_bytes[0] = 0x02;
-        for (index, slot) in expected_bytes.iter_mut().enumerate().skip(1) {
-            *slot = u8::try_from(index).unwrap();
-        }
-        let hex_lower = "020102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20";
+        let hex_lower = "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798";
         let parsed_lower = crate::melt::NodePubkey::from_hex(hex_lower).unwrap();
-        assert_eq!(parsed_lower.as_bytes(), &expected_bytes);
+        let expected_bytes = parsed_lower.to_compressed_bytes();
+        assert_eq!(expected_bytes[0], 0x02);
+        assert_eq!(crate::melt::NodePubkey::from_bytes(expected_bytes).unwrap(), parsed_lower);
 
+        let hex_upper = "0379BE667EF9DCBBAC55A06295CE870B07029BFCDB2DCE28D959F2815B16F81798";
+        let parsed_upper = crate::melt::NodePubkey::from_hex(hex_upper).unwrap();
         let mut expected_upper = expected_bytes;
         expected_upper[0] = 0x03;
-        let hex_upper = "030102030405060708090A0B0C0D0E0F101112131415161718191A1B1C1D1E1F20";
-        let parsed_upper = crate::melt::NodePubkey::from_hex(hex_upper).unwrap();
-        assert_eq!(parsed_upper.as_bytes(), &expected_upper);
+        assert_eq!(parsed_upper.to_compressed_bytes(), expected_upper);
+        assert_eq!(crate::melt::NodePubkey::from_bytes(expected_upper).unwrap(), parsed_upper);
 
-        assert!(crate::melt::NodePubkey::from_bytes([0x02; 33]).is_ok());
-        assert!(crate::melt::NodePubkey::from_bytes([0x03; 33]).is_ok());
         assert!(crate::melt::NodePubkey::from_bytes([0x04; 33]).is_err());
         assert!(crate::melt::NodePubkey::from_bytes([0x00; 33]).is_err());
+        let mut off_curve = [0xff_u8; crate::melt::NODE_PUBKEY_BYTES];
+        off_curve[0] = 0x02;
+        assert!(crate::melt::NodePubkey::from_bytes(off_curve).is_err());
+        let mut not_on_curve = [0_u8; crate::melt::NODE_PUBKEY_BYTES];
+        not_on_curve[0] = 0x02;
+        not_on_curve[32] = 0x05;
+        assert!(crate::melt::NodePubkey::from_bytes(not_on_curve).is_err());
 
         assert!(crate::melt::NodePubkey::from_hex("02").is_err());
         assert!(crate::melt::NodePubkey::from_hex(&format!("{hex_lower}00")).is_err());
         assert!(
             crate::melt::NodePubkey::from_hex(
-                "02zz02030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
+                "02zzbe667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"
             )
             .is_err()
         );
         assert!(
             crate::melt::NodePubkey::from_hex(
-                "02+102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
+                "02+1be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"
             )
             .is_err()
         );
         assert!(
             crate::melt::NodePubkey::from_hex(
-                "040102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
+                "0479be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"
+            )
+            .is_err()
+        );
+        assert!(
+            crate::melt::NodePubkey::from_hex(
+                "02ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
             )
             .is_err()
         );
@@ -3579,7 +3617,7 @@ mod tests {
                 database::queries::keysets::MintUnit::Sat,
                 invoice.clone(),
                 None,
-                None,
+                &test_node_info(),
             ),
         )
         .await
@@ -3594,7 +3632,7 @@ mod tests {
                     database::queries::keysets::MintUnit::Sat,
                     invoice,
                     None,
-                    None,
+                    &test_node_info(),
                 ),
             )
             .await
@@ -3825,7 +3863,7 @@ mod tests {
                     database::queries::keysets::MintUnit::Sat,
                     short_invoice,
                     None,
-                    None,
+                    &test_node_info(),
                 ),
             )
             .await
@@ -4024,7 +4062,7 @@ mod tests {
                 database::queries::keysets::MintUnit::Sat,
                 invoice_warm,
                 None,
-                None,
+                &test_node_info(),
             ),
         )
         .await
@@ -4114,7 +4152,7 @@ mod tests {
                 database::queries::keysets::MintUnit::Sat,
                 invoice_after,
                 None,
-                None,
+                &test_node_info(),
             ),
         )
         .await

@@ -78,7 +78,7 @@ impl lnrpc::lightning_server::Lightning for Service {
             return Err(tonic::Status::unauthenticated("invalid macaroon"));
         }
         Ok(tonic::Response::new(lnrpc::GetInfoResponse {
-            identity_pubkey: "02aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            identity_pubkey: "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"
                 .to_owned(),
             chains: vec![lnrpc::Chain {
                 chain: "bitcoin".to_owned(),

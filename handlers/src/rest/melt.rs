@@ -127,8 +127,7 @@ async fn post_melt_quote(
     let option = options.and_then(|value| value.amountless).map(|amountless| {
         features::melt::QuoteOption::Amountless { amount_milli_satoshis: amountless.amount_msat }
     });
-    let node_info = *state.lightning_node_info.borrow();
-    match features::melt::quote(&state.database, unit, request, option, node_info.as_ref())
+    match features::melt::quote(&state.database, unit, request, option, &state.lightning_node_info)
         .await
         .map_err(|error| crate::rest::cashu::CashuRefusal::database(&error))?
     {

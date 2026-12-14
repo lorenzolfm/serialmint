@@ -149,8 +149,7 @@ impl Served {
             mint_quote_watch: mint_quote_watch.clone(),
             melt_quote_watch,
             proof_state_watch,
-            lightning_node_info: tokio::sync::watch::channel(Some(lightning.node_info_snapshot()))
-                .1,
+            lightning_node_info: lightning.node_info_snapshot(),
         };
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;

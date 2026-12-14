@@ -10,6 +10,16 @@ pub struct AppState {
     pub mint_quote_watch: features::watch::Hub<features::mint::MintQuoteWatch>,
     pub melt_quote_watch: features::watch::Hub<features::melt::MeltQuoteWatch>,
     pub proof_state_watch: features::watch::Hub<features::swap::ProofStateWatch>,
-    pub lightning_node_info:
-        tokio::sync::watch::Receiver<Option<features::melt::LightningNodeInfo>>,
+    pub lightning_node_info: features::melt::LightningNodeInfo,
+}
+
+#[cfg(test)]
+pub(crate) fn test_node_info() -> features::melt::LightningNodeInfo {
+    features::melt::LightningNodeInfo {
+        network: features::melt::LightningNetwork::Regtest,
+        identity_pubkey: features::melt::NodePubkey::from_hex(
+            "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
+        )
+        .unwrap(),
+    }
 }

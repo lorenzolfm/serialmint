@@ -564,6 +564,11 @@ async fn unknown_is_not_failed_and_only_definite_failure_frees_pending_proofs() 
     assert_eq!(check_error.failed, 0);
     assert_eq!(check_error.still_pending, 1);
 
+    lightning.set_tracked_payment(payment_hash, serialmint::lightning::PaymentState::Unknown);
+    let check_unknown = served.settle_pending_melts(std::time::Duration::ZERO).await.unwrap();
+    assert_eq!(check_unknown.failed, 0);
+    assert_eq!(check_unknown.still_pending, 1);
+
     let wrong_preimage = database::queries::melt_quotes::PaymentPreimage::new([0xfe; 32]);
     lightning.set_tracked_payment(
         payment_hash,
