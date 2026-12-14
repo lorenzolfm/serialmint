@@ -12,6 +12,8 @@ const LND_CLIENT_PING_MIN_WAIT: std::time::Duration = std::time::Duration::from_
 
 pub const UNARY_RPC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 
+const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(6);
+
 const STREAM_OPEN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
 pub const STREAM_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(150);
@@ -65,6 +67,9 @@ const TLS_CERTIFICATE_BASE64_BYTES_MAX: usize = TLS_CERTIFICATE_BYTES_MAX.div_ce
 const MACAROON_HEX_MAX: usize = 8192;
 
 const _: () = assert!(!UNARY_RPC_TIMEOUT.is_zero());
+const _: () = assert!(!PROBE_TIMEOUT.is_zero());
+const _: () =
+    assert!(PROBE_TIMEOUT.as_nanos() == CONNECT_TIMEOUT.as_nanos() + UNARY_RPC_TIMEOUT.as_nanos());
 const _: () = assert!(!TRACK_PAYMENT_TIMEOUT_MAX.is_zero());
 const _: () = assert!(!STREAM_IDLE_TIMEOUT.is_zero());
 const _: () = assert!(STREAM_IDLE_TIMEOUT.as_nanos() < STREAM_TOTAL_TIMEOUT.as_nanos());
@@ -413,6 +418,7 @@ enum SettledStreamInner {
         stream: Box<tonic::Streaming<lnrpc::Invoice>>,
         after_settle_index: u64,
     },
+    #[cfg(feature = "testing")]
     Channel {
         receiver: tokio::sync::mpsc::Receiver<Result<features::mint::SettledInvoice, StreamEnded>>,
     },
@@ -443,6 +449,7 @@ impl SettledStream {
         }
     }
 
+    #[cfg(feature = "testing")]
     const fn channel(
         receiver: tokio::sync::mpsc::Receiver<Result<features::mint::SettledInvoice, StreamEnded>>,
         last_settle_index: u64,
@@ -496,6 +503,7 @@ impl SettledStream {
                     }
                 }
             },
+            #[cfg(feature = "testing")]
             SettledStreamInner::Channel { receiver } => match receiver.recv().await {
                 Some(Ok(invoice)) => accept_monotonic(&mut self.last_settle_index, invoice),
                 Some(Err(ended)) => Err(ended),
@@ -551,6 +559,7 @@ impl SettledStream {
                 }
                 ready
             },
+            #[cfg(feature = "testing")]
             SettledStreamInner::Channel { receiver } => match receiver.try_recv() {
                 Ok(Ok(invoice)) => Some(accept_monotonic(&mut self.last_settle_index, invoice)),
                 Ok(Err(ended)) => Some(Err(ended)),
@@ -651,6 +660,32 @@ impl LndClient {
             .map_err(|error| LightningError::InvalidConfiguration(error.to_string()))?;
         let channel = builder.connect_lazy();
         Ok(Self { channel, macaroon })
+    }
+
+    pub async fn probe(&self) -> Result<(), LightningError> {
+        let mut client = lnrpc::lightning_client::LightningClient::new(self.channel.clone());
+        let request = self.unary_request(
+            lnrpc::ListInvoiceRequest {
+                pending_only: false,
+                index_offset: 0,
+                num_max_invoices: 1,
+                reversed: false,
+            },
+            UNARY_RPC_TIMEOUT,
+        );
+        let response = tokio::time::timeout(PROBE_TIMEOUT, client.list_invoices(request))
+            .await
+            .map_err(|_| LightningError::Rpc("ListInvoices probe timed out".to_owned()))?
+            .map_err(|status| LightningError::Rpc(status.to_string()))?
+            .into_inner();
+        if response.invoices.len() > 1 {
+            return Err(LightningError::InvalidResponse(format!(
+                "ListInvoices probe returned {} invoices, exceeding limit 1",
+                response.invoices.len()
+            )));
+        }
+        assert!(response.invoices.len() <= 1);
+        Ok(())
     }
 
     #[cfg(test)]
@@ -1227,6 +1262,7 @@ fn parse_payment_state(payment: &lnrpc::Payment) -> Result<PaymentState, Lightni
     }
 }
 
+#[cfg(feature = "testing")]
 #[derive(Clone)]
 pub enum FakePaymentBehavior {
     Succeed { preimage: database::queries::melt_quotes::PaymentPreimage, fee_paid_satoshis: u64 },
@@ -1235,8 +1271,10 @@ pub enum FakePaymentBehavior {
     Error(String),
 }
 
+#[cfg(feature = "testing")]
 type FakeSender = tokio::sync::mpsc::Sender<Result<features::mint::SettledInvoice, StreamEnded>>;
 
+#[cfg(feature = "testing")]
 #[derive(Default)]
 enum NextSubscribe {
     #[default]
@@ -1246,17 +1284,20 @@ enum NextSubscribe {
     OutOfOrder,
 }
 
+#[cfg(feature = "testing")]
 enum SubscribePlan {
     Stall,
     Ready(Result<SettledStream, LightningError>),
 }
 
+#[cfg(feature = "testing")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FakePaymentAttempt {
     pub request: database::queries::melt_quotes::MeltRequest,
     pub fee_limit_satoshis: u64,
 }
 
+#[cfg(feature = "testing")]
 #[derive(Default)]
 struct FakeState {
     next_id: u64,
@@ -1280,6 +1321,7 @@ struct FakeState {
     now_override: Option<time::OffsetDateTime>,
 }
 
+#[cfg(feature = "testing")]
 struct FakeInvoice {
     payment_hash: database::queries::mint_quotes::PaymentHash,
     amount_satoshis: u64,
@@ -1287,16 +1329,19 @@ struct FakeInvoice {
     expiry_seconds: i64,
 }
 
+#[cfg(feature = "testing")]
 pub struct FakeLightning {
     state: std::sync::Mutex<FakeState>,
 }
 
+#[cfg(feature = "testing")]
 impl Default for FakeLightning {
     fn default() -> Self {
         Self::new()
     }
 }
 
+#[cfg(feature = "testing")]
 impl FakeLightning {
     #[must_use]
     pub fn new() -> Self {
@@ -1467,6 +1512,7 @@ impl FakeLightning {
     }
 }
 
+#[cfg(feature = "testing")]
 impl Lightning for FakeLightning {
     fn add_invoice<'client>(
         &'client self,
@@ -1674,6 +1720,7 @@ impl Lightning for FakeLightning {
     }
 }
 
+#[cfg(feature = "testing")]
 fn encode_bech32_u64(mut value: u64) -> String {
     const ALPHABET: &[u8; 32] = b"qpzry9x8gf2tvdw0s3jn54khce6mua7l";
     const DIGITS_MAX: usize = 13;
@@ -1715,6 +1762,7 @@ mod tests {
         forward_page_limit: Option<usize>,
         subscribe_mode: SubscribeMode,
         stall_list_offset: bool,
+        ignore_max_invoices: bool,
         channel_balance_satoshis: std::sync::Arc<std::sync::Mutex<Option<u64>>>,
     }
 
@@ -1732,6 +1780,7 @@ mod tests {
                 forward_page_limit: None,
                 subscribe_mode: SubscribeMode::Normal,
                 stall_list_offset: false,
+                ignore_max_invoices: false,
                 channel_balance_satoshis: std::sync::Arc::new(std::sync::Mutex::new(Some(123_456))),
             }
         }
@@ -1816,8 +1865,11 @@ mod tests {
                 };
                 (page, first, last)
             } else {
-                let effective_max =
-                    self.forward_page_limit.map_or(max_count, |limit| limit.min(max_count));
+                let effective_max = if self.ignore_max_invoices {
+                    total
+                } else {
+                    self.forward_page_limit.map_or(max_count, |limit| limit.min(max_count))
+                };
                 let start = usize::try_from(inner.index_offset.saturating_sub(self.base_add_index))
                     .unwrap()
                     .min(total);
@@ -3286,5 +3338,48 @@ mod tests {
             elapsed < crate::lightning::STREAM_TOTAL_TIMEOUT,
             "expected idle catch-up before STREAM_TOTAL_TIMEOUT, took {elapsed:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn probe_succeeds_with_valid_macaroon_and_fails_on_auth_or_unreachable() {
+        let mock = MockLnd::new(std::sync::Arc::new(std::sync::Mutex::new(Vec::new())));
+        let calls = std::sync::Arc::clone(&mock.list_calls);
+        let (client, server) = start_mock_lnd(mock).await;
+        client.probe().await.unwrap();
+        assert_eq!(calls.lock().unwrap().as_slice(), &[(0, false)]);
+        server.abort();
+
+        let one_invoice = std::sync::Arc::new(std::sync::Mutex::new(vec![
+            crate::lightning::lnrpc::Invoice::default(),
+        ]));
+        let (client, server) = start_mock_lnd(MockLnd::new(one_invoice)).await;
+        client.probe().await.unwrap();
+        server.abort();
+
+        let two_invoices = std::sync::Arc::new(std::sync::Mutex::new(vec![
+            crate::lightning::lnrpc::Invoice::default(),
+            crate::lightning::lnrpc::Invoice::default(),
+        ]));
+        let mut oversized_mock = MockLnd::new(two_invoices);
+        oversized_mock.ignore_max_invoices = true;
+        let (client, server) = start_mock_lnd(oversized_mock).await;
+        let error = client.probe().await.unwrap_err();
+        assert!(matches!(error, crate::lightning::LightningError::InvalidResponse(_)), "{error}");
+        server.abort();
+
+        let mut mock = MockLnd::new(std::sync::Arc::new(std::sync::Mutex::new(Vec::new())));
+        mock.expected_macaroon = "cafebabe".to_owned();
+        let (client, server) = start_mock_lnd(mock).await;
+        let error = client.probe().await.unwrap_err();
+        assert!(matches!(error, crate::lightning::LightningError::Rpc(_)), "{error}");
+        server.abort();
+
+        let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = closed.local_addr().unwrap();
+        drop(closed);
+        let macaroon: crate::lightning::LndMacaroon = "deadbeef".parse().unwrap();
+        let unreachable = crate::lightning::LndClient::connect_insecure_for_test(address, macaroon);
+        let error = unreachable.probe().await.unwrap_err();
+        assert!(matches!(error, crate::lightning::LightningError::Rpc(_)), "{error}");
     }
 }

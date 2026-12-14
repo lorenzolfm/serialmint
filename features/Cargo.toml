@@ -38,7 +38,6 @@ cashu = { workspace = true, features = ["testing"] }
 database = { workspace = true, features = ["testing"] }
 diesel = { workspace = true }
 opentelemetry_sdk = { workspace = true, features = ["testing"] }
-proptest = { workspace = true }
 seal = { workspace = true, features = ["testing"] }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util", "time"] }
 tokio-postgres = { workspace = true }

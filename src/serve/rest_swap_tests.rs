@@ -87,7 +87,11 @@ async fn swap_checkstate_and_restore_follow_nut03_07_09_12() {
     let (status, bad_check_point) =
         post_json(&served, "/v1/checkstate", &serde_json::json!({ "Ys": ["not-a-point"] })).await;
     assert_eq!(status, axum::http::StatusCode::BAD_REQUEST);
-    assert_eq!(bad_check_point["code"], 10001, "{bad_check_point}");
+    assert_eq!(
+        bad_check_point,
+        serde_json::json!({ "detail": "invalid cryptographic point", "code": 10000 }),
+        "{bad_check_point}"
+    );
 
     let (status, bad_restore_point) = post_json(
         &served,
@@ -96,7 +100,11 @@ async fn swap_checkstate_and_restore_follow_nut03_07_09_12() {
     )
     .await;
     assert_eq!(status, axum::http::StatusCode::BAD_REQUEST);
-    assert_eq!(bad_restore_point["code"], 10001, "{bad_restore_point}");
+    assert_eq!(
+        bad_restore_point,
+        serde_json::json!({ "detail": "invalid cryptographic point", "code": 10000 }),
+        "{bad_restore_point}"
+    );
 
     let input_secret = "rest-swap-secret-8";
     let input_hashed_secret = cashu::hash_to_curve(input_secret.as_bytes()).unwrap();
@@ -178,7 +186,11 @@ async fn swap_checkstate_and_restore_follow_nut03_07_09_12() {
     )
     .await;
     assert_eq!(status, axum::http::StatusCode::BAD_REQUEST);
-    assert_eq!(bad_output_point["code"], 10001, "{bad_output_point}");
+    assert_eq!(
+        bad_output_point,
+        serde_json::json!({ "detail": "invalid cryptographic point", "code": 10000 }),
+        "{bad_output_point}"
+    );
 
     let (status, invalid_output_amount) = post_json(
         &served,
@@ -508,6 +520,9 @@ async fn swap_accepts_large_witness_payloads_past_default_body_limit_and_refuses
         .unwrap();
     let response = served.rest(request).await;
     assert_eq!(response.status(), axum::http::StatusCode::PAYLOAD_TOO_LARGE);
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(body, serde_json::json!({ "detail": "request body is too large", "code": 0 }));
 
     let past_default = vec![b' '; DEFAULT_BODY_MAX + 1];
     for path in ["/v1/checkstate", "/v1/restore"] {
@@ -517,15 +532,31 @@ async fn swap_accepts_large_witness_payloads_past_default_body_limit_and_refuses
             .unwrap();
         let response = served.rest(request).await;
         assert_eq!(response.status(), axum::http::StatusCode::PAYLOAD_TOO_LARGE, "{path}");
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            body,
+            serde_json::json!({ "detail": "request body is too large", "code": 0 }),
+            "{path}"
+        );
     }
 
     let wrong_method =
         axum::http::Request::get("/v1/swap").body(axum::body::Body::empty()).unwrap();
     let response = served.rest(wrong_method).await;
     assert_eq!(response.status(), axum::http::StatusCode::METHOD_NOT_ALLOWED);
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(
+        body,
+        serde_json::json!({ "detail": "the route doesn't take that method", "code": 0 })
+    );
 
     let wrong_method_oversized =
         axum::http::Request::get("/v1/swap").body(axum::body::Body::from(past_default)).unwrap();
     let response = served.rest(wrong_method_oversized).await;
     assert_eq!(response.status(), axum::http::StatusCode::PAYLOAD_TOO_LARGE);
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(body, serde_json::json!({ "detail": "request body is too large", "code": 0 }));
 }
