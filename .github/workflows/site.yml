@@ -3,9 +3,6 @@ name: site
 on:
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
-    paths:
-      - "site/**"
-      - ".github/workflows/site.yml"
   push:
     branches: [main]
     paths:
@@ -15,17 +12,58 @@ on:
 
 permissions: {}
 
+concurrency:
+  group: site-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
-  check:
+  changes:
     if: ${{ !github.event.pull_request.draft }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      run_site: ${{ steps.filter.outputs.run_site }}
+    steps:
+      - if: ${{ github.event_name == 'pull_request' }}
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+
+      - name: Detect site changes
+        id: filter
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -o nounset
+          case "$EVENT_NAME" in
+            pull_request)
+              changed="$(git diff --no-renames --name-only HEAD^1 HEAD \
+                -- site/ .github/workflows/site.yml)"
+              if [ -n "$changed" ]; then
+                echo "run_site=true" >> "$GITHUB_OUTPUT"
+              else
+                echo "run_site=false" >> "$GITHUB_OUTPUT"
+              fi
+              ;;
+            push | workflow_dispatch)
+              echo "run_site=true" >> "$GITHUB_OUTPUT"
+              ;;
+            *)
+              echo "unexpected event_name: '$EVENT_NAME'" >&2
+              exit 1
+              ;;
+          esac
+
+  check:
+    needs: changes
+    if: ${{ !github.event.pull_request.draft && needs.changes.outputs.run_site == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
       contents: read
-    concurrency:
-      group: >-
-        site-check-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
-      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
     steps:
       - name: Checkout serialmint
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -65,6 +103,39 @@ jobs:
 
       - name: Lint
         run: nix run --no-update-lock-file .#dev -- lint --against HEAD^1
+
+  site-gate:
+    if: ${{ always() && !github.event.pull_request.draft }}
+    needs: [changes, check]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Verify required jobs
+        env:
+          CHANGES_RESULT: ${{ needs.changes.result }}
+          RUN_SITE: ${{ needs.changes.outputs.run_site }}
+          CHECK_RESULT: ${{ needs.check.result }}
+        run: |
+          set -o nounset
+          if [ "$CHANGES_RESULT" != "success" ]; then
+            echo "changes job did not succeed: $CHANGES_RESULT" >&2
+            exit 1
+          fi
+
+          case "$RUN_SITE" in
+            true) expected=success ;;
+            false) expected=skipped ;;
+            *)
+              echo "changes job set run_site to '$RUN_SITE', not 'true' or 'false'" >&2
+              exit 1
+              ;;
+          esac
+
+          if [ "$CHECK_RESULT" != "$expected" ]; then
+            echo "check job is $CHECK_RESULT, expected $expected (run_site=$RUN_SITE)" >&2
+            exit 1
+          fi
 
   deploy:
     needs: check

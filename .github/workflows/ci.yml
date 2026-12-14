@@ -95,10 +95,7 @@ jobs:
 
       - name: Migrations only grow
         run: |
-          changed="$(git diff --no-renames --name-only --diff-filter=a HEAD^1 HEAD -- migrations/ \
-            ':(exclude)migrations/2026-11-08-130256-0000_samples/' \
-            ':(exclude)migrations/2026-11-11-120000-0000_cron_runs/' \
-            ':(exclude)migrations/2026-11-11-190000-0000_cron_runs_deadline_and_delete/')"
+          changed="$(git diff --no-renames --name-only --diff-filter=a HEAD^1 HEAD -- migrations/)"
           if [ -n "$changed" ]; then
             printf '%s\n' "$changed" >&2
             echo "a database that ran these never sees the change: add a new migration" >&2

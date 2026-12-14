@@ -183,6 +183,7 @@ All operator info variables are optional. When set, they must be non-empty.
 
 | Variable | Required | Description |
 | --- | --- | --- |
+| `MINT_NAME` | No | Mint display name (defaults to package name). |
 | `MINT_DESCRIPTION` | No | Short mint description. |
 | `MINT_DESCRIPTION_LONG` | No | Extended mint description. |
 | `MINT_CONTACT` | No | Comma-separated `method:info` entries (e.g., `email:a@b`). |

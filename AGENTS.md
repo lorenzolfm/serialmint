@@ -23,7 +23,34 @@ Always pass `--no-update-lock-file` to Nix commands so `flake.lock` is never mod
 unintentionally. In flake check references below, replace `<system>` with your host system
 (for example `x86_64-linux` on CI or Linux hosts).
 
+Entering `nix develop --no-update-lock-file` also installs a `pre-commit` shim at
+`<git-common-dir>/hooks/pre-commit` that delegates to `.githooks/pre-commit` (configured in
+`flake.nix`). If `core.hooksPath` is set to a path other than `.githooks`, or if a different
+`pre-commit` hook already exists, the shell hook leaves it untouched and prints a warning on
+stderr that `.githooks/pre-commit` will not run.
+
+## Pre-commit Hook (`.githooks/pre-commit`)
+
+The pre-commit hook requires `dev` on `PATH` (enter `nix develop --no-update-lock-file` or
+pass `--no-verify` to bypass it). It compares against `git merge-base HEAD origin/main`
+(falling back to `HEAD` when no merge base exists) and runs:
+
+- `dev fmt --check` and `dev lint --against <base>` on every commit.
+- `dev deny` when staged changes touch `Cargo.toml`, `*/Cargo.toml`, `Cargo.lock`, or
+  `deny.toml`.
+- The migration growth check when staged changes touch `migrations/*`: rejects edits,
+  deletions, or renames of existing files under `migrations/` (excluding the three historical
+  migration directories also excluded in CI) and checks that each newly added migration
+  directory sorts lexicographically after the newest one on the base commit.
+
 ## CI Checks (`.github/workflows/ci.yml`)
+
+### `changes` job
+
+Skips draft pull requests. On pull requests, diffs `HEAD^1 HEAD` excluding `site/**` and
+`.github/workflows/site.yml` to set `run_ci` (`true` when any other file changed, `false` for
+site-only pull requests; always `true` on pushes to `main`). Downstream `clippy`, `checks`,
+`package`, and `mutants` jobs only run when `run_ci == 'true'`.
 
 ### `clippy` job
 
@@ -56,7 +83,8 @@ unintentionally. In flake check references below, replace `<system>` with your h
   dev deny
   ```
 - **Repository lint** (`statix`, `deadnix`, `buf lint`, `buf breaking`, `ast-grep`, comments,
-  doctests, migrations, module layout, layer boundaries, `clippy.toml` parity):
+  doctests, migrations, module layout, layer boundaries, `clippy.toml` parity, `actionlint`
+  with `shellcheck` for workflows, `hadolint` for Dockerfiles):
   ```sh
   dev lint
   ```
@@ -68,9 +96,10 @@ unintentionally. In flake check references below, replace `<system>` with your h
   ```sh
   dev lint --against origin/main
   ```
-- **Migrations only grow** (a CI-only step, with no `dev` subcommand): a change edits, deletes or
-  renames no existing file under `migrations/`, and each new migration directory sorts after
-  the newest one on `main`. Refer to [Repository Guardrails](#repository-guardrails).
+- **Migrations only grow** (no `dev` subcommand; runs locally in `.githooks/pre-commit` on
+  staged `migrations/*` changes and in CI): a change edits, deletes or renames no existing
+  file under `migrations/`, and each new migration directory sorts after the newest one on
+  `main`. Refer to [Repository Guardrails](#repository-guardrails).
 - **Migrations check**:
   ```sh
   nix build --no-update-lock-file .#checks.<system>.migrations
@@ -106,18 +135,64 @@ unintentionally. In flake check references below, replace `<system>` with your h
   nix build --no-update-lock-file .#image
   ```
 
-### `mutants` job
+### `mutants-cache` and `mutants` jobs
 
+- **Warm mutation test caches** (runs in `mutants-cache` on pushes to `main` when the Cargo
+  registry or `sccache` cache misses):
+  ```sh
+  dev mutants --warm-cache
+  ```
+  Pre-compiles workspace test binaries (`cargo test --no-run --workspace --locked`) with the
+  mutants build environment (`CARGO_PROFILE_DEV_DEBUG=0`, `mold` on Linux, unset
+  `CARGO_TARGET_DIR`) to populate `sccache` and Cargo registry caches.
 - **Mutation testing on a diff**:
   ```sh
   git -c core.quotepath=off diff "$(git merge-base HEAD origin/main)" HEAD \
     > /tmp/pull-request.diff
   dev mutants --in-diff /tmp/pull-request.diff
   ```
-  CI diffs `HEAD^1 HEAD` on the pull request's merge commit, which also holds every branch change.
-  CI shards across 4 workers with `--shard <n>/4 --sharding round-robin --jobs 2`.
+  CI diffs `HEAD^1 HEAD` on the pull request's merge commit, which also holds every branch
+  change, and shards across 4 workers with `--shard <n>/4 --sharding round-robin --jobs 2`.
+  Both `mutants-cache` and `mutants` use `RUSTC_WRAPPER=sccache`,
+  `SCCACHE_DIR=$RUNNER_TEMP/sccache`, `SCCACHE_CACHE_SIZE=4G`, and `CARGO_INCREMENTAL=0`, and
+  `mutants` restores the Cargo registry and `sccache` caches before running.
+
+### `ci-gate` job
+
+Aggregator job that runs (`always()`, except on draft pull requests) after `changes`,
+`clippy`, `checks`, `package`, and `mutants`. Verifies `changes` succeeded, `clippy`,
+`checks`, and `package` matched `run_ci` (`success` when `true`, `skipped` when `false`), and
+`mutants` matched on pull requests (`skipped` on pushes to `main`).
+
+## Flake Checks (`nix flake check`)
+
+garimpo, the homelab CI, runs `nix flake check` on every push and pull request, in shadow mode
+next to GitHub Actions. It builds every check in `checks.<system>`: the `clippy` and `checks`
+jobs' builds above, plus these, which stand in for the other gates of a pull request:
+
+- `package`: `.#default`, so the build, the tests and the doctests.
+- `image` (Linux): `.#image`, its revision label, and its entrypoint run with the image's `Env`
+  against a sandbox Postgres, alive after 10 seconds and logging the migrations and leadership.
+- `deny`: `dev deny`'s checks offline, on the RustSec database pinned as the `advisory-db`
+  flake input. Yanked crates need the live crates.io index, so only `dev deny` checks them.
+  Offline, cargo-deny never calls the pinned database stale: refresh it with
+  `nix flake update advisory-db`.
+- `lint`: `dev lint --against HEAD` in a throwaway git repository of the source tree.
+- `dev` and `formatter`: the builds of `.#dev` and `.#formatter.<system>`.
+
+A flake check sees one commit and no base, so what compares with the base stays on GitHub only:
+Migrations only grow, `dev lint`'s `breaking` and `one-migration` rules (which pass against
+`HEAD`), and `dev mutants --in-diff`. So do the image's start under Docker as a non-root user,
+the site's container build, and the scheduled `security` workflow.
 
 ## Site Checks (`.github/workflows/site.yml`)
+
+Pull requests run a `changes` job that inspects `site/` and `.github/workflows/site.yml` to
+decide whether to run `check`. The `site-gate` job is the required status check on every
+non-draft pull request: it requires `check` to succeed when site files changed and to be
+skipped when no site files changed.
+
+### `check` job
 
 - **Verify site container image builds**:
   ```sh
@@ -153,9 +228,9 @@ unintentionally. In flake check references below, replace `<system>` with your h
 - **Zero comments in scanned files**: `dev lint` runs `ast-grep` rules from
   `.config/ast-grep/comments/rules/` and rejects comments (and Rust `#[doc = ...]`) in all
   scanned extensions (`awk`, `css`, `html`, `js`, `nix`, `proto`, `rs`, `sh`, `sql`, `toml`,
-  `yaml`, `yml`, plus `.env`, `.envrc`, `.gitignore`, `Dockerfile`). Only files in
-  `unscanned` (`*.lock`, `*.md`, `*.svg`, `.gitkeep`) are skipped; any other unrecognized file
-  fails `dev lint`.
+  `yaml`, `yml`, plus `.env`, `.envrc`, `.gitignore`, `pre-commit`, `Dockerfile`). Only files
+  in `unscanned` (`*.lock`, `*.md`, `*.svg`, `.gitkeep`) are skipped; any other unrecognized
+  file fails `dev lint`.
 - **100-character maximum line width**: Every non-binary file in the repository is checked by
   `nix/line-width.nix` (and `rustfmt.toml` sets `max_width = 100` with
   `error_on_line_overflow = true`). Break long lines and commands with `\` or place long
