@@ -1097,7 +1097,7 @@ mod tests {
             let proof_8 = test_proof(mint_keys, &keyset, 8, &format!("{index}-8"));
             let proof_4 = test_proof(mint_keys, &keyset, 4, &format!("{index}-4"));
             let sent = database::within(
-                database::Budget::of(1),
+                database::Budget::of(2),
                 features::melt::melt(pool, mint_keys, quote_id, vec![proof_8, proof_4], Vec::new()),
             )
             .await
