@@ -36,26 +36,21 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link
     rel="stylesheet"
+    referrerpolicy="no-referrer"
     href="https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&display=swap"
   >
   <link
     rel="stylesheet"
+    referrerpolicy="no-referrer"
     href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&display=swap"
   >
   <link
     rel="stylesheet"
+    referrerpolicy="no-referrer"
     href="https://fonts.googleapis.com/css2?family=Geist+Mono:wght@400;500;600&display=swap"
   >
-  <script>
-    try {
-      const saved = window.localStorage.getItem("serialmint-theme");
-      if (saved === "light" || saved === "dark") {
-        document.documentElement.setAttribute("data-theme", saved);
-      }
-    } catch {}
-  </script>
+  <script src="app.js"></script>
   <link rel="stylesheet" href="styles.css">
-  <script src="app.js" defer></script>
 </head>
 <body id="top">
   <a class="skip-link" href="#main">Skip to main content</a>
@@ -248,7 +243,7 @@
                   <span class="chamber-progress-bar" id="chamber-progress-bar"></span>
                 </div>
 
-                <div class="chamber-wire" aria-live="polite">
+                <div class="chamber-wire">
                   <span class="wire-tag" id="wire-endpoint">POST /v1/mint/quote/bolt11</span>
                   <span class="wire-sep" aria-hidden="true">/</span>
                   <span class="wire-detail" id="wire-detail">
@@ -259,12 +254,11 @@
             </div>
 
             <div class="narrative-column">
-              <div class="chapter-tabs" role="tablist" aria-label="Lifecycle chapters">
+              <div class="chapter-tabs" role="group" aria-label="Lifecycle chapters">
                 <button
                   type="button"
                   class="chapter-tab is-active"
-                  role="tab"
-                  aria-selected="true"
+                  aria-pressed="true"
                   data-chapter="0"
                 >
                   <span class="tab-num">01</span>
@@ -273,8 +267,7 @@
                 <button
                   type="button"
                   class="chapter-tab"
-                  role="tab"
-                  aria-selected="false"
+                  aria-pressed="false"
                   data-chapter="1"
                 >
                   <span class="tab-num">02</span>
@@ -283,8 +276,7 @@
                 <button
                   type="button"
                   class="chapter-tab"
-                  role="tab"
-                  aria-selected="false"
+                  aria-pressed="false"
                   data-chapter="2"
                 >
                   <span class="tab-num">03</span>
@@ -293,8 +285,7 @@
                 <button
                   type="button"
                   class="chapter-tab"
-                  role="tab"
-                  aria-selected="false"
+                  aria-pressed="false"
                   data-chapter="3"
                 >
                   <span class="tab-num">04</span>
@@ -303,8 +294,7 @@
                 <button
                   type="button"
                   class="chapter-tab"
-                  role="tab"
-                  aria-selected="false"
+                  aria-pressed="false"
                   data-chapter="4"
                 >
                   <span class="tab-num">05</span>
@@ -524,7 +514,7 @@
           <div class="lab-audit-log" id="lab-audit-log" hidden aria-live="polite">
             <div class="audit-log-head">
               <span>MINT AUDIT LOG (5 INDEPENDENT BLINDINGS OF THE SAME SECRET)</span>
-              <span class="audit-log-ok">ALL 5 UNBLIND TO IDENTICAL C</span>
+              <span class="audit-log-ok" id="lab-audit-status">PENDING AUDIT</span>
             </div>
             <ol class="audit-rows" id="lab-audit-rows"></ol>
           </div>
@@ -609,33 +599,29 @@
                 role="img"
                 aria-label="Exploded four-layer isometric diagram of serialmint vault architecture"
               ></canvas>
-              <div class="vault-layer-nav" role="tablist" aria-label="Architecture layers">
+              <div class="vault-layer-nav" role="group" aria-label="Architecture layers">
                 <button
                   type="button"
                   class="vault-pill is-active"
-                  role="tab"
-                  aria-selected="true"
+                  aria-pressed="true"
                   data-vault="0"
                 >01 Isolation</button>
                 <button
                   type="button"
                   class="vault-pill"
-                  role="tab"
-                  aria-selected="false"
+                  aria-pressed="false"
                   data-vault="1"
                 >02 Schema</button>
                 <button
                   type="button"
                   class="vault-pill"
-                  role="tab"
-                  aria-selected="false"
+                  aria-pressed="false"
                   data-vault="2"
                 >03 Firewall</button>
                 <button
                   type="button"
                   class="vault-pill"
-                  role="tab"
-                  aria-selected="false"
+                  aria-pressed="false"
                   data-vault="3"
                 >04 Custody</button>
               </div>
@@ -958,7 +944,7 @@ UNIQUE keysets(unit, active)</code></pre>
           </aside>
         </div>
 
-        <div class="table-wrap" role="region" aria-labelledby="endpoints-caption">
+        <div class="table-wrap" role="region" aria-labelledby="endpoints-caption" tabindex="0">
           <table class="data-table" role="table" aria-labelledby="endpoints-caption">
             <caption id="endpoints-caption">
               Public HTTP &amp; WebSocket endpoints on main

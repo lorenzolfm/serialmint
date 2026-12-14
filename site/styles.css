@@ -1067,12 +1067,22 @@ pre code {
   border: 1px solid color-mix(in srgb, var(--mint) 42%, transparent);
 }
 
+.lab-verdict.is-error {
+  background: var(--vermilion-soft);
+  border-color: color-mix(in srgb, var(--vermilion) 50%, transparent);
+}
+
 .verdict-badge {
   font-family: var(--font-mono);
   font-size: 0.71rem;
   font-weight: 600;
   letter-spacing: 0.08em;
   color: var(--mint);
+}
+
+.lab-verdict.is-error .verdict-badge,
+.audit-log-ok.is-error {
+  color: var(--vermilion);
 }
 
 .verdict-copy {
@@ -1824,6 +1834,7 @@ pre code {
   .lifecycle-sticky {
     align-items: stretch;
     padding: 0.55rem 0;
+    overflow-y: auto;
   }
 
   .lifecycle-shell {
@@ -1833,8 +1844,10 @@ pre code {
   }
 
   .chamber-canvas {
-    max-height: 30svh;
-    object-fit: contain;
+    max-height: 36svh;
+    width: auto;
+    max-width: 100%;
+    margin: 0 auto;
   }
 
   .narrative-column {
@@ -2121,5 +2134,6 @@ pre code {
 
   .chamber-canvas {
     max-height: none;
+    width: 100%;
   }
 }

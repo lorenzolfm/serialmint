@@ -8,9 +8,24 @@
     [THEMES.LIGHT]: Object.freeze({ color: "#f6f1e7", buttonLabel: "Obsidian" }),
   });
   const THEME_STORAGE_KEY = "serialmint-theme";
+  const THEME_COLOR_METAS_MAX = 4;
   const COPY_RESET_MS = 1800;
+  const COPY_BUTTONS_MAX = 32;
+  const TABLE_WRAPS_MAX = 16;
+  const NAV_LINKS_MAX = 32;
+  const NUT_ITEMS_MAX = 64;
   const CHAPTER_COUNT = 5;
   const VAULT_COUNT = 4;
+  const NUT_FILTERS = Object.freeze({
+    ALL: "all",
+    INFO: "info",
+    CORE: "core",
+  });
+  const COPY_STATES = Object.freeze({
+    IDLE: Object.freeze({ label: "Copy", announcement: "" }),
+    COPIED: Object.freeze({ label: "Copied", announcement: "Command copied to clipboard." }),
+    FAILED: Object.freeze({ label: "Failed", announcement: "Failed to copy command." }),
+  });
 
   const CHAPTER_META = Object.freeze([
     Object.freeze({
@@ -35,7 +50,7 @@
       endpoint: "POST /v1/mint/bolt11",
       detail: "C_ = k·B_ + DLEQ(e,s) -> C = C_ - r·K (UNLINKABLE)",
       dotColor: "var(--mint)",
-      anchorProgress: 0.56,
+      anchorProgress: 0.57,
     }),
     Object.freeze({
       code: "CH.04 // SERIALIZABLE SWAP",
@@ -88,7 +103,27 @@
     }
   }
 
+  function assertConfig() {
+    const themeValues = Object.values(THEMES);
+    assert(themeValues.length === 2, "expected exactly two themes");
+    for (let i = 0; i < themeValues.length; i += 1) {
+      const meta = THEME_META[themeValues[i]];
+      assert(meta !== undefined, "missing theme metadata");
+      assert(typeof meta.color === "string" && meta.color.length > 0, "invalid theme color");
+      assert(
+        typeof meta.buttonLabel === "string" && meta.buttonLabel.length > 0,
+        "invalid theme button label",
+      );
+    }
+    assert(CHAPTER_META.length === CHAPTER_COUNT, "chapter metadata count mismatch");
+    assert(VAULT_META.length === VAULT_COUNT, "vault metadata count mismatch");
+    assert(Object.values(NUT_FILTERS).length === 3, "expected three NUT filter values");
+  }
+
   function clamp(value, min, max) {
+    assert(Number.isFinite(value), "clamp value must be finite");
+    assert(Number.isFinite(min) && Number.isFinite(max), "clamp bounds must be finite");
+    assert(min <= max, "clamp min must not exceed max");
     if (value < min) {
       return min;
     }
@@ -99,6 +134,10 @@
   }
 
   function lerp(start, end, amount) {
+    assert(
+      Number.isFinite(start) && Number.isFinite(end) && Number.isFinite(amount),
+      "lerp arguments must be finite",
+    );
     return start + (end - start) * amount;
   }
 
@@ -193,12 +232,16 @@
   }
 
   function drawPartialBezier(ctx, p0, p1, p2, p3, progress) {
+    const clamped = clamp(progress, 0, 1);
+    if (clamped <= 0.001) {
+      return;
+    }
     const steps = 40;
-    const maxStep = Math.max(1, Math.floor(steps * clamp(progress, 0, 1)));
+    const maxStep = Math.max(1, Math.floor(steps * clamped));
     ctx.beginPath();
     ctx.moveTo(p0.x, p0.y);
     for (let i = 1; i <= maxStep; i += 1) {
-      const t = Math.min(1, (i / steps) * (progress / (maxStep / steps)));
+      const t = (i / maxStep) * clamped;
       const pt = cubicPoint(p0, p1, p2, p3, t);
       ctx.lineTo(pt.x, pt.y);
     }
@@ -262,19 +305,74 @@
     ctx.restore();
   }
 
-  function resolveTheme(root) {
-    const explicit = root.getAttribute("data-theme");
-    return explicit === THEMES.LIGHT ? THEMES.LIGHT : THEMES.DARK;
+  function isTheme(value) {
+    return value === THEMES.DARK || value === THEMES.LIGHT;
   }
 
-  function syncThemeMeta(theme) {
-    const meta = document.querySelector('meta[name="theme-color"]');
-    if (meta instanceof HTMLMetaElement) {
-      meta.setAttribute("content", THEME_META[theme].color);
+  function parseTheme(value) {
+    if (isTheme(value)) {
+      return value;
+    }
+    return null;
+  }
+
+  function oppositeTheme(theme) {
+    assert(isTheme(theme), `expected valid theme, got ${String(theme)}`);
+    const next = theme === THEMES.DARK ? THEMES.LIGHT : THEMES.DARK;
+    assert(isTheme(next) && next !== theme, "opposite theme must be distinct and valid");
+    return next;
+  }
+
+  function readStoredTheme() {
+    try {
+      return parseTheme(window.localStorage.getItem(THEME_STORAGE_KEY));
+    } catch {
+      return null;
     }
   }
 
+  function writeStoredTheme(theme) {
+    assert(isTheme(theme), `cannot store invalid theme ${String(theme)}`);
+    try {
+      window.localStorage.setItem(THEME_STORAGE_KEY, theme);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  function resolveTheme(root) {
+    assert(root instanceof HTMLElement, "document root must be an element");
+    const explicit = parseTheme(root.getAttribute("data-theme"));
+    return explicit !== null ? explicit : THEMES.DARK;
+  }
+
+  function syncThemeMeta(theme) {
+    assert(isTheme(theme), `cannot sync theme color for invalid theme ${String(theme)}`);
+    const metas = document.querySelectorAll('meta[name="theme-color"]');
+    assert(
+      metas.length <= THEME_COLOR_METAS_MAX,
+      `theme-color meta count ${metas.length} exceeds ${THEME_COLOR_METAS_MAX}`,
+    );
+    const color = THEME_META[theme].color;
+    for (let i = 0; i < metas.length; i += 1) {
+      if (metas[i] instanceof HTMLMetaElement) {
+        metas[i].setAttribute("content", color);
+      }
+    }
+  }
+
+  function applyInitialTheme(root) {
+    assert(root instanceof HTMLElement, "document root must be an element");
+    const stored = readStoredTheme();
+    if (stored !== null) {
+      root.setAttribute("data-theme", stored);
+    }
+    syncThemeMeta(resolveTheme(root));
+  }
+
   function initTheme(root, onThemeChange) {
+    assert(root instanceof HTMLElement, "document root must be an element");
     const toggle = document.getElementById("theme-toggle");
     function refresh() {
       const current = resolveTheme(root);
@@ -283,7 +381,7 @@
         toggle.hidden = false;
         const label = THEME_META[current].buttonLabel;
         toggle.textContent = label;
-        const target = current === THEMES.DARK ? THEMES.LIGHT : THEMES.DARK;
+        const target = oppositeTheme(current);
         toggle.setAttribute("aria-label", `${label} — switch to ${target} theme`);
       }
       if (typeof onThemeChange === "function") {
@@ -295,11 +393,9 @@
 
     if (toggle instanceof HTMLButtonElement) {
       toggle.addEventListener("click", () => {
-        const next = resolveTheme(root) === THEMES.DARK ? THEMES.LIGHT : THEMES.DARK;
+        const next = oppositeTheme(resolveTheme(root));
         root.setAttribute("data-theme", next);
-        try {
-          window.localStorage.setItem(THEME_STORAGE_KEY, next);
-        } catch {}
+        writeStoredTheme(next);
         refresh();
       });
     }
@@ -313,6 +409,7 @@
     }
 
     function setOpen(open) {
+      assert(typeof open === "boolean", "mobile drawer state must be boolean");
       drawer.hidden = !open;
       toggle.setAttribute("aria-expanded", open ? "true" : "false");
       toggle.setAttribute("aria-label", open ? "Close navigation menu" : "Open navigation menu");
@@ -324,6 +421,7 @@
     });
 
     const links = drawer.querySelectorAll("a");
+    assert(links.length <= NAV_LINKS_MAX, "mobile drawer link count exceeded cap");
     for (let i = 0; i < links.length; i += 1) {
       links[i].addEventListener("click", () => {
         setOpen(false);
@@ -336,6 +434,17 @@
         toggle.focus();
       }
     });
+
+    if (typeof window.matchMedia === "function") {
+      const desktopQuery = window.matchMedia("(min-width: 769px)");
+      if (typeof desktopQuery.addEventListener === "function") {
+        desktopQuery.addEventListener("change", (event) => {
+          if (event.matches && !drawer.hidden) {
+            setOpen(false);
+          }
+        });
+      }
+    }
   }
 
   function initHeroMedallion(reducedMotionQuery) {
@@ -360,9 +469,13 @@
     function resize() {
       const rect = canvas.getBoundingClientRect();
       const dpr = Math.min(window.devicePixelRatio || 1, 2);
-      size = Math.max(240, Math.round(rect.width || 440));
-      canvas.width = Math.round(size * dpr);
-      canvas.height = Math.round(size * dpr);
+      const nextSize = Math.max(240, Math.round(rect.width || 440));
+      const nextPx = Math.round(nextSize * dpr);
+      size = nextSize;
+      if (canvas.width !== nextPx || canvas.height !== nextPx) {
+        canvas.width = nextPx;
+        canvas.height = nextPx;
+      }
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     }
 
@@ -581,9 +694,6 @@
       redraw: drawFrame,
       setScrollRatio: (ratio) => {
         scrollRatio = clamp(ratio, 0, 1);
-        if (reducedMotionQuery.matches) {
-          drawFrame();
-        }
       },
     };
   }
@@ -596,8 +706,12 @@
 
     function syncSize() {
       dpr = Math.min(window.devicePixelRatio || 1, 2);
-      canvas.width = Math.round(W * dpr);
-      canvas.height = Math.round(H * dpr);
+      const nextW = Math.round(W * dpr);
+      const nextH = Math.round(H * dpr);
+      if (canvas.width !== nextW || canvas.height !== nextH) {
+        canvas.width = nextW;
+        canvas.height = nextH;
+      }
     }
     syncSize();
 
@@ -1288,13 +1402,25 @@
       ? createChamberRenderer(chamberCanvas)
       : { render: () => {}, syncSize: () => {} };
 
-    let activeChapter = -1;
+    let activeChapter = null;
     let currentProgress = 0;
     let targetProgress = 0;
     let manualReducedChapter = 0;
     let rafPending = false;
 
+    function syncCardAccessibility() {
+      const stacked = !reducedMotionQuery.matches;
+      for (let i = 0; i < CHAPTER_COUNT; i += 1) {
+        if (stacked && i !== activeChapter) {
+          cards[i].setAttribute("aria-hidden", "true");
+        } else {
+          cards[i].removeAttribute("aria-hidden");
+        }
+      }
+    }
+
     function setActiveChapter(index) {
+      assert(Number.isInteger(index), "chapter index must be an integer");
       const clamped = clamp(index, 0, CHAPTER_COUNT - 1);
       if (clamped === activeChapter) {
         return;
@@ -1322,9 +1448,10 @@
       for (let i = 0; i < CHAPTER_COUNT; i += 1) {
         const active = i === clamped;
         tabs[i].classList.toggle("is-active", active);
-        tabs[i].setAttribute("aria-selected", active ? "true" : "false");
+        tabs[i].setAttribute("aria-pressed", active ? "true" : "false");
         cards[i].classList.toggle("is-active", active);
       }
+      syncCardAccessibility();
     }
 
     function renderChamber(p) {
@@ -1437,6 +1564,7 @@
 
     if (typeof reducedMotionQuery.addEventListener === "function") {
       reducedMotionQuery.addEventListener("change", () => {
+        syncCardAccessibility();
         scheduleUpdate();
       });
     }
@@ -1466,6 +1594,7 @@
     const btnRandR = document.getElementById("lab-random-r");
     const btnAudit = document.getElementById("lab-audit-btn");
     const auditLog = document.getElementById("lab-audit-log");
+    const auditStatus = document.getElementById("lab-audit-status");
     const auditRows = document.getElementById("lab-audit-rows");
     const labCanvas = document.getElementById("lab-canvas");
     const avalancheEl = document.getElementById("lab-avalanche");
@@ -1476,6 +1605,7 @@
     const outY = document.getElementById("lab-y");
     const outCUnblind = document.getElementById("lab-c-unblind");
     const outCDirect = document.getElementById("lab-c-direct");
+    const verdictBox = document.getElementById("lab-verdict");
     const verdictBadge = document.getElementById("lab-verdict-badge");
     const verdictCopy = document.getElementById("lab-verdict-copy");
 
@@ -1498,29 +1628,68 @@
       "0x3a91c4e07f12854d6b2093a477d5c1e8b04296f3a81e72c5d49102b7e63a5c19",
     );
     const SQRT_EXP = (FIELD_P + 1n) >> 2n;
+    const SCALAR_BITS_MAX = 256;
+    const HASH_TO_CURVE_ATTEMPTS_MAX = 256;
+    const DLEQ_NONCE_ATTEMPTS_MAX = 256;
+    const SHA256_INPUT_BYTES_MAX = 4096;
+    const SHA256_BLOCK_BYTES = 64;
+    const AUDIT_RUNS_COUNT = 5;
+    const TRAIL_POINTS_MAX = 10;
+    const R_SLIDER_MIN = 1;
+    const R_SLIDER_MAX = 999;
+    const HASH_TO_CURVE_DOMAIN = "Secp256k1_HashToCurve_Cashu_";
+    const DLEQ_NONCE_DOMAIN = "Cashu_DLEQ_R_v1";
+    const TEXT_ENCODER = new TextEncoder();
+
+    assert(MINT_PRIV_K > 0n && MINT_PRIV_K < GROUP_N, "mint private scalar out of range");
 
     function mod(a, m) {
+      assert(m > 0n, "modulus must be positive");
       const r = a % m;
       return r >= 0n ? r : r + m;
     }
 
     function modPow(base, exp, m) {
+      assert(m > 0n, "modPow modulus must be positive");
+      assert(exp >= 0n, "modPow exponent must be non-negative");
       let result = 1n;
       let b = mod(base, m);
       let e = exp;
+      let steps = 0;
       while (e > 0n) {
+        assert(steps < SCALAR_BITS_MAX, "modPow exponent exceeded 256 bits");
         if ((e & 1n) === 1n) {
           result = (result * b) % m;
         }
         b = (b * b) % m;
         e >>= 1n;
+        steps += 1;
       }
       return result;
     }
 
     function modInv(a, m) {
-      return modPow(a, m - 2n, m);
+      assert(m > 2n, "modInv modulus must exceed 2");
+      const norm = mod(a, m);
+      assert(norm !== 0n, "cannot invert zero modulo prime");
+      const inv = modPow(norm, m - 2n, m);
+      assert((norm * inv) % m === 1n, "modular inverse verification failed");
+      return inv;
     }
+
+    function isPointOnCurve(pt) {
+      if (pt === null) {
+        return false;
+      }
+      if (pt.x < 0n || pt.x >= FIELD_P || pt.y < 0n || pt.y >= FIELD_P) {
+        return false;
+      }
+      const lhs = mod(pt.y * pt.y, FIELD_P);
+      const rhs = mod(modPow(pt.x, 3n, FIELD_P) + 7n, FIELD_P);
+      return lhs === rhs;
+    }
+
+    assert(isPointOnCurve(GEN), "secp256k1 generator must lie on curve");
 
     function pointAdd(p1, p2) {
       if (p1 === null) {
@@ -1530,7 +1699,7 @@
         return p1;
       }
       if (p1.x === p2.x) {
-        if (p1.y !== p2.y) {
+        if (p1.y !== p2.y || p1.y === 0n) {
           return null;
         }
         const lam = mod(3n * p1.x * p1.x * modInv(2n * p1.y, FIELD_P), FIELD_P);
@@ -1552,15 +1721,19 @@
     }
 
     function pointMul(scalar, pt) {
+      assert(pt !== null, "cannot multiply point at infinity");
       let k = mod(scalar, GROUP_N);
       let acc = null;
       let addend = pt;
+      let steps = 0;
       while (k > 0n) {
+        assert(steps < SCALAR_BITS_MAX, "scalar multiplication exceeded 256 bits");
         if ((k & 1n) === 1n) {
           acc = pointAdd(acc, addend);
         }
         addend = pointAdd(addend, addend);
         k >>= 1n;
+        steps += 1;
       }
       return acc;
     }
@@ -1571,6 +1744,32 @@
       return prefix + pt.x.toString(16).padStart(64, "0");
     }
 
+    function uncompressPointBytes(pt) {
+      assert(pt !== null, "cannot uncompress point at infinity");
+      const out = new Uint8Array(65);
+      out[0] = 0x04;
+      let x = pt.x;
+      let y = pt.y;
+      for (let i = 31; i >= 0; i -= 1) {
+        out[1 + i] = Number(x & 0xffn);
+        out[33 + i] = Number(y & 0xffn);
+        x >>= 8n;
+        y >>= 8n;
+      }
+      return out;
+    }
+
+    function scalarToBytes(scalar) {
+      assert(scalar > 0n && scalar < GROUP_N, "scalar out of secp256k1 order range");
+      const out = new Uint8Array(32);
+      let v = scalar;
+      for (let i = 31; i >= 0; i -= 1) {
+        out[i] = Number(v & 0xffn);
+        v >>= 8n;
+      }
+      return out;
+    }
+
     function hexFromBytes(bytes) {
       let out = "";
       for (let i = 0; i < bytes.length; i += 1) {
@@ -1579,30 +1778,181 @@
       return out;
     }
 
-    function fallbackHashHex(text) {
-      let h1 = 0x811c9dc5n;
-      let h2 = 0x6c62272e07bb0142n;
-      for (let i = 0; i < text.length; i += 1) {
-        const ch = BigInt(text.charCodeAt(i));
-        h1 = mod((h1 ^ ch) * 0x01000193n, 1n << 128n);
-        h2 = mod((h2 ^ (ch + BigInt(i) * 17n)) * 0x100000001b3n, 1n << 128n);
-      }
-      return h1.toString(16).padStart(32, "0") + h2.toString(16).padStart(32, "0");
+    function bytesToBigInt(bytes) {
+      assert(bytes.length === 32, "expected 32-byte big-endian scalar");
+      return BigInt(`0x${hexFromBytes(bytes)}`);
     }
 
-    async function sha256Hex(text) {
-      if (window.crypto && window.crypto.subtle) {
-        const encoded = new TextEncoder().encode(text);
-        const digest = await window.crypto.subtle.digest("SHA-256", encoded);
-        return hexFromBytes(new Uint8Array(digest));
+    function concatBytes(parts) {
+      let total = 0;
+      for (let i = 0; i < parts.length; i += 1) {
+        total += parts[i].length;
       }
-      return fallbackHashHex(text);
+      assert(total <= SHA256_INPUT_BYTES_MAX, "byte concatenation exceeded cap");
+      const out = new Uint8Array(total);
+      let offset = 0;
+      for (let i = 0; i < parts.length; i += 1) {
+        out.set(parts[i], offset);
+        offset += parts[i].length;
+      }
+      return out;
+    }
+
+    function buildSha256Tables() {
+      const primes = [];
+      for (let candidate = 2; primes.length < 64 && candidate < 400; candidate += 1) {
+        let isPrime = true;
+        for (let d = 2; d * d <= candidate; d += 1) {
+          if (candidate % d === 0) {
+            isPrime = false;
+            break;
+          }
+        }
+        if (isPrime) {
+          primes.push(candidate);
+        }
+      }
+      assert(primes.length === 64, "expected 64 primes for SHA-256 constants");
+      const k = new Uint32Array(64);
+      const h0 = new Uint32Array(8);
+      for (let i = 0; i < 64; i += 1) {
+        const fracCube = Math.cbrt(primes[i]) % 1;
+        k[i] = Math.floor(fracCube * 0x100000000) >>> 0;
+        if (i < 8) {
+          const fracSq = Math.sqrt(primes[i]) % 1;
+          h0[i] = Math.floor(fracSq * 0x100000000) >>> 0;
+        }
+      }
+      return { k, h0 };
+    }
+
+    let sha256Tables = null;
+
+    function rotr32(value, bits) {
+      return ((value >>> bits) | (value << (32 - bits))) >>> 0;
+    }
+
+    function sha256BytesSync(input) {
+      assert(input instanceof Uint8Array, "sha256 input must be Uint8Array");
+      assert(input.length <= SHA256_INPUT_BYTES_MAX, "sha256 input exceeded cap");
+      if (sha256Tables === null) {
+        sha256Tables = buildSha256Tables();
+      }
+      const paddedLen = Math.ceil((input.length + 9) / SHA256_BLOCK_BYTES) * SHA256_BLOCK_BYTES;
+      const buf = new Uint8Array(paddedLen);
+      buf.set(input, 0);
+      buf[input.length] = 0x80;
+      const view = new DataView(buf.buffer);
+      view.setUint32(paddedLen - 4, (input.length * 8) >>> 0, false);
+
+      let h0 = sha256Tables.h0[0];
+      let h1 = sha256Tables.h0[1];
+      let h2 = sha256Tables.h0[2];
+      let h3 = sha256Tables.h0[3];
+      let h4 = sha256Tables.h0[4];
+      let h5 = sha256Tables.h0[5];
+      let h6 = sha256Tables.h0[6];
+      let h7 = sha256Tables.h0[7];
+      const w = new Uint32Array(64);
+      const kTable = sha256Tables.k;
+
+      for (let offset = 0; offset < paddedLen; offset += SHA256_BLOCK_BYTES) {
+        for (let i = 0; i < 16; i += 1) {
+          w[i] = view.getUint32(offset + i * 4, false);
+        }
+        for (let i = 16; i < 64; i += 1) {
+          const s0 = rotr32(w[i - 15], 7) ^ rotr32(w[i - 15], 18) ^ (w[i - 15] >>> 3);
+          const s1 = rotr32(w[i - 2], 17) ^ rotr32(w[i - 2], 19) ^ (w[i - 2] >>> 10);
+          w[i] = (w[i - 16] + s0 + w[i - 7] + s1) >>> 0;
+        }
+        let a = h0;
+        let b = h1;
+        let c = h2;
+        let d = h3;
+        let e = h4;
+        let f = h5;
+        let g = h6;
+        let h = h7;
+        for (let i = 0; i < 64; i += 1) {
+          const s1 = rotr32(e, 6) ^ rotr32(e, 11) ^ rotr32(e, 25);
+          const ch = (e & f) ^ (~e & g);
+          const temp1 = (h + s1 + ch + kTable[i] + w[i]) >>> 0;
+          const s0 = rotr32(a, 2) ^ rotr32(a, 13) ^ rotr32(a, 22);
+          const maj = (a & b) ^ (a & c) ^ (b & c);
+          const temp2 = (s0 + maj) >>> 0;
+          h = g;
+          g = f;
+          f = e;
+          e = (d + temp1) >>> 0;
+          d = c;
+          c = b;
+          b = a;
+          a = (temp1 + temp2) >>> 0;
+        }
+        h0 = (h0 + a) >>> 0;
+        h1 = (h1 + b) >>> 0;
+        h2 = (h2 + c) >>> 0;
+        h3 = (h3 + d) >>> 0;
+        h4 = (h4 + e) >>> 0;
+        h5 = (h5 + f) >>> 0;
+        h6 = (h6 + g) >>> 0;
+        h7 = (h7 + h) >>> 0;
+      }
+
+      const out = new Uint8Array(32);
+      const outView = new DataView(out.buffer);
+      outView.setUint32(0, h0, false);
+      outView.setUint32(4, h1, false);
+      outView.setUint32(8, h2, false);
+      outView.setUint32(12, h3, false);
+      outView.setUint32(16, h4, false);
+      outView.setUint32(20, h5, false);
+      outView.setUint32(24, h6, false);
+      outView.setUint32(28, h7, false);
+      return out;
+    }
+
+    async function sha256Bytes(bytes) {
+      assert(bytes instanceof Uint8Array, "sha256Bytes expects Uint8Array");
+      assert(bytes.length <= SHA256_INPUT_BYTES_MAX, "sha256Bytes input exceeded cap");
+      if (window.crypto && window.crypto.subtle) {
+        const digest = await window.crypto.subtle.digest("SHA-256", bytes);
+        return new Uint8Array(digest);
+      }
+      return sha256BytesSync(bytes);
+    }
+
+    async function hmacSha256Bytes(keyBytes, messageBytes) {
+      assert(keyBytes.length <= SHA256_BLOCK_BYTES, "HMAC key must fit one SHA-256 block");
+      const iPad = new Uint8Array(SHA256_BLOCK_BYTES);
+      const oPad = new Uint8Array(SHA256_BLOCK_BYTES);
+      iPad.fill(0x36);
+      oPad.fill(0x5c);
+      for (let i = 0; i < keyBytes.length; i += 1) {
+        iPad[i] ^= keyBytes[i];
+        oPad[i] ^= keyBytes[i];
+      }
+      const inner = await sha256Bytes(concatBytes([iPad, messageBytes]));
+      return sha256Bytes(concatBytes([oPad, inner]));
+    }
+
+    async function sha256HexText(text) {
+      const digest = await sha256Bytes(TEXT_ENCODER.encode(text));
+      return hexFromBytes(digest);
     }
 
     async function hashToCurve(secret) {
-      for (let counter = 0; counter < 64; counter += 1) {
-        const hex = await sha256Hex(`Secp256k1_HashToCurve_Cashu_:${secret}:${counter}`);
-        const x = BigInt(`0x${hex}`);
+      const domainBytes = TEXT_ENCODER.encode(HASH_TO_CURVE_DOMAIN);
+      const secretBytes = TEXT_ENCODER.encode(secret);
+      const msgHash = await sha256Bytes(concatBytes([domainBytes, secretBytes]));
+      const roundInput = new Uint8Array(36);
+      roundInput.set(msgHash, 0);
+      const roundView = new DataView(roundInput.buffer);
+
+      for (let counter = 0; counter < HASH_TO_CURVE_ATTEMPTS_MAX; counter += 1) {
+        roundView.setUint32(32, counter, true);
+        const digest = await sha256Bytes(roundInput);
+        const x = bytesToBigInt(digest);
         if (x >= FIELD_P) {
           continue;
         }
@@ -1610,39 +1960,77 @@
         const y = modPow(rhs, SQRT_EXP, FIELD_P);
         if (mod(y * y, FIELD_P) === rhs) {
           const evenY = (y & 1n) === 0n ? y : FIELD_P - y;
-          return { x, y: evenY };
+          const pt = { x, y: evenY };
+          assert((pt.y & 1n) === 0n, "hash_to_curve point must have even y");
+          return pt;
         }
       }
-      return GEN;
+      return null;
+    }
+
+    async function hashDleqChallenge(r1, r2, pubK, cBlind) {
+      const hex = hexFromBytes(uncompressPointBytes(r1))
+        + hexFromBytes(uncompressPointBytes(r2))
+        + hexFromBytes(uncompressPointBytes(pubK))
+        + hexFromBytes(uncompressPointBytes(cBlind));
+      assert(hex.length === 520, "NUT-12 hash_e input must be 520 lowercase hex chars");
+      return sha256Bytes(TEXT_ENCODER.encode(hex));
+    }
+
+    async function deriveDleqNonce(secretKeyBytes, pubK, bBlind, cBlind) {
+      const domainBytes = TEXT_ENCODER.encode(DLEQ_NONCE_DOMAIN);
+      const msg = new Uint8Array(domainBytes.length + 65 * 3 + 1);
+      msg.set(domainBytes, 0);
+      msg.set(uncompressPointBytes(pubK), domainBytes.length);
+      msg.set(uncompressPointBytes(bBlind), domainBytes.length + 65);
+      msg.set(uncompressPointBytes(cBlind), domainBytes.length + 130);
+
+      for (let counter = 0; counter < DLEQ_NONCE_ATTEMPTS_MAX; counter += 1) {
+        msg[msg.length - 1] = counter;
+        const digest = await hmacSha256Bytes(secretKeyBytes, msg);
+        const candidate = bytesToBigInt(digest);
+        if (candidate > 0n && candidate < GROUP_N) {
+          return candidate;
+        }
+      }
+      return null;
     }
 
     function hexAngle(hex) {
-      const top = parseInt(hex.slice(2, 10), 16) || 0;
+      assert(hex.length === 66, "compressed point hex must be 66 chars");
+      const top = parseInt(hex.slice(2, 10), 16);
+      assert(Number.isFinite(top), "invalid hex angle slice");
       return (top / 0xffffffff) * Math.PI * 2;
     }
 
     function hexRadius(hex) {
-      const mid = parseInt(hex.slice(10, 18), 16) || 0;
+      assert(hex.length === 66, "compressed point hex must be 66 chars");
+      const mid = parseInt(hex.slice(10, 18), 16);
+      assert(Number.isFinite(mid), "invalid hex radius slice");
       return 0.42 + (mid / 0xffffffff) * 0.46;
     }
 
     function bitDiff(hexA, hexB) {
-      if (!hexA || !hexB) {
-        return 0;
-      }
+      assert(hexA.length === 66 && hexB.length === 66, "bitDiff expects 66-char compressed hex");
       let x = BigInt(`0x${hexA.slice(2)}`) ^ BigInt(`0x${hexB.slice(2)}`);
       let count = 0;
+      let steps = 0;
       while (x > 0n) {
+        assert(steps < SCALAR_BITS_MAX, "bitDiff exceeded 256 bits");
         count += Number(x & 1n);
         x >>= 1n;
+        steps += 1;
       }
+      assert(count >= 0 && count <= SCALAR_BITS_MAX, "bitDiff count out of bounds");
       return count;
     }
 
+    const mintKeyBytes = scalarToBytes(MINT_PRIV_K);
     let mintPubK = null;
     function getMintPubK() {
       if (mintPubK === null) {
         mintPubK = pointMul(MINT_PRIV_K, GEN);
+        assert(isPointOnCurve(mintPubK), "mint public key must lie on curve");
       }
       return mintPubK;
     }
@@ -1663,8 +2051,12 @@
       const dpr = Math.min(window.devicePixelRatio || 1, 2);
       const W = 600;
       const H = 340;
-      labCanvas.width = Math.round(W * dpr);
-      labCanvas.height = Math.round(H * dpr);
+      const targetW = Math.round(W * dpr);
+      const targetH = Math.round(H * dpr);
+      if (labCanvas.width !== targetW || labCanvas.height !== targetH) {
+        labCanvas.width = targetW;
+        labCanvas.height = targetH;
+      }
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
 
       ctx.fillStyle = pal.bg;
@@ -1705,10 +2097,11 @@
         ctx.fillStyle = accent;
         ctx.font = '600 10.5px "Geist Mono", monospace';
         ctx.textAlign = "center";
+        ctx.textBaseline = "alphabetic";
         ctx.fillText(label, cx, 26);
       }
 
-      if (!lastState) {
+      if (!lastState || !lastState.ok) {
         return;
       }
 
@@ -1762,7 +2155,7 @@
       ctx.quadraticCurveTo(W * 0.5, cy + 86, cPt.x, cPt.y);
       ctx.stroke();
 
-      function plotNode(pt, label, color, ring) {
+      function plotNode(pt, label, color, ring, centerX) {
         if (ring) {
           ctx.beginPath();
           ctx.arc(pt.x, pt.y, 13, 0, Math.PI * 2);
@@ -1778,14 +2171,16 @@
         ctx.fill();
         ctx.fillStyle = pal.ink;
         ctx.font = '600 11px "Geist Mono", monospace';
-        ctx.textAlign = "left";
-        ctx.fillText(label, pt.x + 10, pt.y + 4);
+        const alignRight = pt.x > centerX;
+        ctx.textAlign = alignRight ? "right" : "left";
+        ctx.textBaseline = "middle";
+        ctx.fillText(label, alignRight ? pt.x - 10 : pt.x + 10, pt.y);
       }
 
-      plotNode(yPt, "Y", pal.mint, false);
-      plotNode(cPt, "C = k·Y", pal.mint, true);
-      plotNode(bPt, "B_", pal.brassBright, true);
-      plotNode(cbPt, "C_", pal.brass, false);
+      plotNode(yPt, "Y", pal.mint, false, leftX);
+      plotNode(cPt, "C = k·Y", pal.mint, true, leftX);
+      plotNode(bPt, "B_", pal.brassBright, true, rightX);
+      plotNode(cbPt, "C_", pal.brass, false, rightX);
     }
 
     const SAMPLE_SECRETS = Object.freeze([
@@ -1800,68 +2195,98 @@
 
     async function computeTuple(secret, rSeed) {
       const pubK = getMintPubK();
-      const rHex = await sha256Hex(`serialmint-blind-r:${rSeed}`);
+      const rHex = await sha256HexText(`serialmint-blind-r:${rSeed}`);
       const rScalar = mod(BigInt(`0x${rHex}`), GROUP_N - 1n) + 1n;
 
       const yPoint = await hashToCurve(secret);
+      if (yPoint === null) {
+        return Object.freeze({ ok: false, reason: "hash_to_curve exhausted attempts" });
+      }
       const rG = pointMul(rScalar, GEN);
       const bBlind = pointAdd(yPoint, rG);
+      if (bBlind === null) {
+        return Object.freeze({ ok: false, reason: "blinding produced point at infinity" });
+      }
       const cBlind = pointMul(MINT_PRIV_K, bBlind);
+      if (cBlind === null) {
+        return Object.freeze({ ok: false, reason: "blind signing produced point at infinity" });
+      }
 
       const rK = pointMul(rScalar, pubK);
       const cUnblind = pointAdd(cBlind, pointNeg(rK));
       const cDirect = pointMul(MINT_PRIV_K, yPoint);
+      if (cUnblind === null || cDirect === null) {
+        return Object.freeze({ ok: false, reason: "unblinding produced point at infinity" });
+      }
 
-      const nonceHex = await sha256Hex(`Cashu_DLEQ_R_v1:${compressPoint(bBlind)}`);
-      const dleqNonce = mod(BigInt(`0x${nonceHex}`), GROUP_N - 1n) + 1n;
+      const dleqNonce = await deriveDleqNonce(mintKeyBytes, pubK, bBlind, cBlind);
+      if (dleqNonce === null) {
+        return Object.freeze({ ok: false, reason: "DLEQ nonce derivation exhausted" });
+      }
       const r1 = pointMul(dleqNonce, GEN);
       const r2 = pointMul(dleqNonce, bBlind);
-      const eHex = await sha256Hex(
-        compressPoint(r1)
-          + compressPoint(r2)
-          + compressPoint(pubK)
-          + compressPoint(cBlind),
-      );
-      const eScalar = mod(BigInt(`0x${eHex}`), GROUP_N);
+      if (r1 === null || r2 === null) {
+        return Object.freeze({ ok: false, reason: "DLEQ nonce point at infinity" });
+      }
+      const eBytes = await hashDleqChallenge(r1, r2, pubK, cBlind);
+      const eScalar = bytesToBigInt(eBytes);
+      if (eScalar === 0n || eScalar >= GROUP_N) {
+        return Object.freeze({ ok: false, reason: "DLEQ challenge outside scalar field" });
+      }
       const sScalar = mod(dleqNonce + eScalar * MINT_PRIV_K, GROUP_N);
+      if (sScalar === 0n) {
+        return Object.freeze({ ok: false, reason: "DLEQ response scalar is zero" });
+      }
 
       const vR1 = pointAdd(pointMul(sScalar, GEN), pointNeg(pointMul(eScalar, pubK)));
       const vR2 = pointAdd(pointMul(sScalar, bBlind), pointNeg(pointMul(eScalar, cBlind)));
-      const checkE = await sha256Hex(
-        compressPoint(vR1)
-          + compressPoint(vR2)
-          + compressPoint(pubK)
-          + compressPoint(cBlind),
-      );
+      if (vR1 === null || vR2 === null) {
+        return Object.freeze({ ok: false, reason: "DLEQ verification produced infinity" });
+      }
+      const checkEBytes = await hashDleqChallenge(vR1, vR2, pubK, cBlind);
+      const eHex = hexFromBytes(eBytes);
+      const checkEHex = hexFromBytes(checkEBytes);
+      const hexY = compressPoint(yPoint);
+      const hexB = compressPoint(bBlind);
+      const hexCBlind = compressPoint(cBlind);
+      const hexC = compressPoint(cUnblind);
+      const hexCDirect = compressPoint(cDirect);
+      const matches = hexC === hexCDirect && checkEHex === eHex;
 
-      return {
+      return Object.freeze({
+        ok: true,
         rScalar,
-        hexY: compressPoint(yPoint),
-        hexB: compressPoint(bBlind),
-        hexCBlind: compressPoint(cBlind),
-        hexC: compressPoint(cUnblind),
-        hexCDirect: compressPoint(cDirect),
+        hexY,
+        hexB,
+        hexCBlind,
+        hexC,
+        hexCDirect,
         eHex,
-        matches: compressPoint(cUnblind) === compressPoint(cDirect) && checkE === eHex,
-      };
+        matches,
+      });
     }
 
-    async function recompute() {
-      runGeneration += 1;
-      const gen = runGeneration;
-      const secret = (secretInput.value || "serialmint").trim() || "serialmint";
-      const sliderVal = String(rSlider.value || "317");
-      const result = await computeTuple(secret, sliderVal);
-
-      if (gen !== runGeneration) {
-        return;
+    function applyLabFailure(reason) {
+      lastState = Object.freeze({ ok: false, reason });
+      drawLabCanvas();
+      if (avalancheEl) {
+        avalancheEl.textContent = "VERIFICATION HALTED";
       }
+      if (verdictBox) {
+        verdictBox.classList.add("is-error");
+      }
+      if (verdictBadge) {
+        verdictBadge.textContent = "COMPUTATION FAILED";
+      }
+      if (verdictCopy) {
+        verdictCopy.textContent = reason;
+      }
+    }
 
-      const flipped = prevBHex ? bitDiff(prevBHex, result.hexB) : 0;
-      prevBHex = result.hexB;
-      trailB.push(result.hexB);
-      if (trailB.length > 10) {
-        trailB.shift();
+    function applyLabResult(result, flipped) {
+      if (!result.ok) {
+        applyLabFailure(result.reason);
+        return;
       }
       lastState = result;
       drawLabCanvas();
@@ -1892,6 +2317,9 @@
       if (outCDirect) {
         outCDirect.textContent = result.hexCDirect;
       }
+      if (verdictBox) {
+        verdictBox.classList.toggle("is-error", !result.matches);
+      }
       if (verdictBadge) {
         verdictBadge.textContent = result.matches
           ? "VERIFIED ON SECP256K1"
@@ -1900,17 +2328,49 @@
       if (verdictCopy) {
         verdictCopy.textContent = result.matches
           ? "C === k·Y bit-for-bit identical · DLEQ (e, s) verified offline"
-          : "Check failed";
+          : "Signature or DLEQ verification failed";
       }
+    }
+
+    function readLabSecret() {
+      const trimmed = (secretInput.value || "").trim();
+      return trimmed.length > 0 ? trimmed : "serialmint";
+    }
+
+    function runRecompute() {
+      runGeneration += 1;
+      const gen = runGeneration;
+      const secret = readLabSecret();
+      const sliderVal = String(rSlider.value || "317");
+      computeTuple(secret, sliderVal).then((result) => {
+        if (gen !== runGeneration) {
+          return;
+        }
+        if (!result.ok) {
+          applyLabFailure(result.reason);
+          return;
+        }
+        const flipped = prevBHex ? bitDiff(prevBHex, result.hexB) : 0;
+        prevBHex = result.hexB;
+        trailB.push(result.hexB);
+        if (trailB.length > TRAIL_POINTS_MAX) {
+          trailB.shift();
+        }
+        applyLabResult(result, flipped);
+      }).catch(() => {
+        if (gen === runGeneration) {
+          applyLabFailure("Unexpected cryptographic prover error");
+        }
+      });
     }
 
     secretInput.addEventListener("input", () => {
       prevBHex = "";
       trailB.length = 0;
-      recompute();
+      runRecompute();
     });
     rSlider.addEventListener("input", () => {
-      recompute();
+      runRecompute();
     });
 
     if (btnRandSecret instanceof HTMLButtonElement) {
@@ -1921,14 +2381,21 @@
         secretIdx += 1;
         prevBHex = "";
         trailB.length = 0;
-        recompute();
+        runRecompute();
       });
     }
 
     if (btnRandR instanceof HTMLButtonElement) {
       btnRandR.addEventListener("click", () => {
-        rSlider.value = String(Math.floor(Math.random() * 998) + 1);
-        recompute();
+        const current = Number(rSlider.value);
+        const span = R_SLIDER_MAX - R_SLIDER_MIN + 1;
+        let next = Math.floor(Math.random() * span) + R_SLIDER_MIN;
+        if (next === current) {
+          next = current < R_SLIDER_MAX ? current + 1 : R_SLIDER_MIN;
+        }
+        assert(next >= R_SLIDER_MIN && next <= R_SLIDER_MAX, "random r out of slider bounds");
+        rSlider.value = String(next);
+        runRecompute();
       });
     }
 
@@ -1937,34 +2404,82 @@
       && auditLog instanceof HTMLElement
       && auditRows instanceof HTMLElement
     ) {
-      btnAudit.addEventListener("click", async () => {
-        const secret = (secretInput.value || "serialmint").trim() || "serialmint";
-        auditRows.textContent = "";
-        trailB.length = 0;
-        let last = null;
-        for (let i = 0; i < 5; i += 1) {
-          const seed = String(Math.floor(Math.random() * 900000) + 10000);
-          const item = await computeTuple(secret, seed);
-          trailB.push(item.hexB);
-          last = item;
-          const li = document.createElement("li");
-          const sR = document.createElement("span");
-          sR.className = "audit-r";
-          sR.textContent = `r#${i + 1}`;
-          const sB = document.createElement("span");
-          sB.className = "audit-b";
-          sB.textContent = `B_: ${item.hexB.slice(0, 26)}…`;
-          const sC = document.createElement("span");
-          sC.className = "audit-c";
-          sC.textContent = `C: ${item.hexC.slice(0, 26)}…`;
-          li.append(sR, sB, sC);
-          auditRows.appendChild(li);
-        }
-        if (last) {
-          lastState = last;
-          drawLabCanvas();
-        }
-        auditLog.hidden = false;
+      btnAudit.addEventListener("click", () => {
+        runGeneration += 1;
+        const gen = runGeneration;
+        const secret = readLabSecret();
+        const baseSeed = Math.floor(Math.random() * 900000) + 10000;
+
+        (async () => {
+          const results = [];
+          for (let i = 0; i < AUDIT_RUNS_COUNT; i += 1) {
+            const seed = `${baseSeed}-${i}`;
+            const item = await computeTuple(secret, seed);
+            if (gen !== runGeneration) {
+              return;
+            }
+            if (!item.ok) {
+              applyLabFailure(item.reason);
+              return;
+            }
+            results.push(item);
+          }
+
+          const uniqueB = new Set();
+          let allIdenticalC = true;
+          let allVerified = true;
+          const expectedC = results[0].hexC;
+          const fragment = document.createDocumentFragment();
+          const nextTrail = [];
+
+          for (let i = 0; i < results.length; i += 1) {
+            const item = results[i];
+            uniqueB.add(item.hexB);
+            nextTrail.push(item.hexB);
+            if (item.hexC !== expectedC) {
+              allIdenticalC = false;
+            }
+            if (!item.matches) {
+              allVerified = false;
+            }
+            const li = document.createElement("li");
+            const sR = document.createElement("span");
+            sR.className = "audit-r";
+            sR.textContent = `r#${i + 1}`;
+            const sB = document.createElement("span");
+            sB.className = "audit-b";
+            sB.textContent = `B_: ${item.hexB.slice(0, 26)}…`;
+            const sC = document.createElement("span");
+            sC.className = "audit-c";
+            sC.textContent = `C: ${item.hexC.slice(0, 26)}…`;
+            li.append(sR, sB, sC);
+            fragment.appendChild(li);
+          }
+
+          const auditPassed = uniqueB.size === AUDIT_RUNS_COUNT && allIdenticalC && allVerified;
+          auditRows.textContent = "";
+          auditRows.appendChild(fragment);
+          if (auditStatus instanceof HTMLElement) {
+            auditStatus.classList.toggle("is-error", !auditPassed);
+            auditStatus.textContent = auditPassed
+              ? "5 DISTINCT B_ · ALL 5 UNBLIND TO IDENTICAL C"
+              : "AUDIT VERIFICATION FAILED";
+          }
+          auditLog.hidden = false;
+
+          trailB.length = 0;
+          for (let i = 0; i < nextTrail.length; i += 1) {
+            trailB.push(nextTrail[i]);
+          }
+          const last = results[results.length - 1];
+          const flipped = prevBHex ? bitDiff(prevBHex, last.hexB) : 0;
+          prevBHex = last.hexB;
+          applyLabResult(last, flipped);
+        })().catch(() => {
+          if (gen === runGeneration) {
+            applyLabFailure("Unexpected audit computation error");
+          }
+        });
       });
     }
 
@@ -1975,7 +2490,7 @@
         return;
       }
       booted = true;
-      recompute();
+      runRecompute();
     }
 
     if (labSection instanceof HTMLElement && typeof IntersectionObserver === "function") {
@@ -2093,8 +2608,12 @@
       const dpr = Math.min(window.devicePixelRatio || 1, 2);
       const W = 680;
       const H = 560;
-      canvas.width = Math.round(W * dpr);
-      canvas.height = Math.round(H * dpr);
+      const targetW = Math.round(W * dpr);
+      const targetH = Math.round(H * dpr);
+      if (canvas.width !== targetW || canvas.height !== targetH) {
+        canvas.width = targetW;
+        canvas.height = targetH;
+      }
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
 
       ctx.fillStyle = pal.bg;
@@ -2154,6 +2673,7 @@
     }
 
     function setActive(index) {
+      assert(Number.isInteger(index), "vault stratum index must be an integer");
       const next = clamp(index, 0, VAULT_COUNT - 1);
       if (next === active && codeEl && codeEl.textContent === VAULT_META[next].code) {
         return;
@@ -2169,7 +2689,7 @@
       for (let i = 0; i < VAULT_COUNT; i += 1) {
         const on = i === next;
         pills[i].classList.toggle("is-active", on);
-        pills[i].setAttribute("aria-selected", on ? "true" : "false");
+        pills[i].setAttribute("aria-pressed", on ? "true" : "false");
         if (strata[i]) {
           strata[i].classList.toggle("is-active", on);
         }
@@ -2201,8 +2721,9 @@
         (entries) => {
           for (let i = 0; i < entries.length; i += 1) {
             if (entries[i].isIntersecting) {
-              const step = Number(entries[i].target.getAttribute("data-vault-step"));
-              if (!Number.isNaN(step)) {
+              const rawStep = entries[i].target.getAttribute("data-vault-step");
+              const step = Number(rawStep);
+              if (Number.isInteger(step) && step >= 0 && step < VAULT_COUNT) {
                 setActive(step);
               }
             }
@@ -2219,15 +2740,26 @@
     return { redraw: draw };
   }
 
+  function isNutFilter(value) {
+    return (
+      value === NUT_FILTERS.ALL
+      || value === NUT_FILTERS.INFO
+      || value === NUT_FILTERS.CORE
+    );
+  }
+
   function initNutFilters() {
     const buttons = document.querySelectorAll("[data-nut-filter]");
     const items = document.querySelectorAll("#nut-grid > div");
+    assert(buttons.length <= NUT_ITEMS_MAX, "NUT filter button count exceeded cap");
+    assert(items.length <= NUT_ITEMS_MAX, "NUT grid item count exceeded cap");
     if (buttons.length === 0 || items.length === 0) {
       return;
     }
     for (let i = 0; i < buttons.length; i += 1) {
+      const filter = buttons[i].getAttribute("data-nut-filter");
+      assert(isNutFilter(filter), `invalid NUT filter attribute: ${String(filter)}`);
       buttons[i].addEventListener("click", () => {
-        const filter = buttons[i].getAttribute("data-nut-filter") || "all";
         for (let b = 0; b < buttons.length; b += 1) {
           const active = buttons[b] === buttons[i];
           buttons[b].classList.toggle("is-active", active);
@@ -2235,7 +2767,7 @@
         }
         for (let k = 0; k < items.length; k += 1) {
           const cat = items[k].getAttribute("data-nut-cat");
-          items[k].hidden = filter !== "all" && cat !== filter;
+          items[k].hidden = filter !== NUT_FILTERS.ALL && cat !== filter;
         }
       });
     }
@@ -2256,13 +2788,27 @@
 
     const navLinks = document.querySelectorAll("a[data-nav]");
     const railLinks = document.querySelectorAll(".chapter-rail a[data-rail]");
+    assert(navLinks.length <= NAV_LINKS_MAX, "nav link count exceeded cap");
+    assert(railLinks.length <= NAV_LINKS_MAX, "rail link count exceeded cap");
 
     function highlight(id) {
       for (let i = 0; i < navLinks.length; i += 1) {
-        navLinks[i].classList.toggle("is-current", navLinks[i].getAttribute("data-nav") === id);
+        const current = navLinks[i].getAttribute("data-nav") === id;
+        navLinks[i].classList.toggle("is-current", current);
+        if (current) {
+          navLinks[i].setAttribute("aria-current", "location");
+        } else {
+          navLinks[i].removeAttribute("aria-current");
+        }
       }
       for (let i = 0; i < railLinks.length; i += 1) {
-        railLinks[i].classList.toggle("is-current", railLinks[i].getAttribute("data-rail") === id);
+        const current = railLinks[i].getAttribute("data-rail") === id;
+        railLinks[i].classList.toggle("is-current", current);
+        if (current) {
+          railLinks[i].setAttribute("aria-current", "location");
+        } else {
+          railLinks[i].removeAttribute("aria-current");
+        }
       }
     }
 
@@ -2285,6 +2831,7 @@
   }
 
   function copyWithTextarea(payload) {
+    assert(typeof payload === "string" && payload.length > 0, "copy payload must be non-empty");
     if (typeof document.execCommand !== "function" || !(document.body instanceof HTMLElement)) {
       return false;
     }
@@ -2314,6 +2861,7 @@
   }
 
   async function copyPayload(payload) {
+    assert(typeof payload === "string" && payload.length > 0, "copy payload must be non-empty");
     if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
       try {
         await navigator.clipboard.writeText(payload);
@@ -2328,54 +2876,75 @@
   function initCopyButtons() {
     const status = document.getElementById("copy-status");
     const buttons = document.querySelectorAll(".copy-btn");
+    assert(buttons.length <= COPY_BUTTONS_MAX, "copy button count exceeded cap");
+    let statusGeneration = 0;
+
+    function announceStatus(message) {
+      statusGeneration += 1;
+      const gen = statusGeneration;
+      if (status instanceof HTMLElement) {
+        status.textContent = message;
+      }
+      return gen;
+    }
+
+    function clearStatusIfCurrent(gen) {
+      if (gen === statusGeneration && status instanceof HTMLElement) {
+        status.textContent = "";
+      }
+    }
+
     for (let i = 0; i < buttons.length; i += 1) {
       const btn = buttons[i];
-      if (!(btn instanceof HTMLButtonElement)) {
-        continue;
-      }
+      assert(btn instanceof HTMLButtonElement, "copy control must be a button");
       const targetId = btn.getAttribute("data-copy");
-      if (!targetId) {
-        continue;
-      }
+      assert(targetId !== null && targetId.length > 0, "copy button missing data-copy");
       const source = document.getElementById(targetId);
-      if (!(source instanceof HTMLElement)) {
-        continue;
-      }
+      assert(source instanceof HTMLElement, `copy target #${targetId} does not exist`);
       btn.hidden = false;
       let timerId = 0;
-      btn.addEventListener("click", async () => {
+      let clickGeneration = 0;
+
+      btn.addEventListener("click", () => {
+        clickGeneration += 1;
+        const attempt = clickGeneration;
         const text = source.textContent || "";
-        if (!text) {
-          return;
-        }
-        const ok = await copyPayload(text);
-        if (timerId !== 0) {
-          window.clearTimeout(timerId);
-        }
-        btn.textContent = ok ? "Copied" : "Failed";
-        if (status instanceof HTMLElement) {
-          status.textContent = ok
-            ? "Command copied to clipboard."
-            : "Failed to copy command.";
-        }
-        timerId = window.setTimeout(() => {
-          timerId = 0;
-          btn.textContent = "Copy";
-          if (status instanceof HTMLElement) {
-            status.textContent = "";
+        assert(text.length > 0, "copy target must not be empty");
+        copyPayload(text).then((ok) => {
+          if (attempt !== clickGeneration) {
+            return;
           }
-        }, COPY_RESET_MS);
+          if (timerId !== 0) {
+            window.clearTimeout(timerId);
+            timerId = 0;
+          }
+          const outcome = ok ? COPY_STATES.COPIED : COPY_STATES.FAILED;
+          btn.textContent = outcome.label;
+          const announcedGen = announceStatus(outcome.announcement);
+          timerId = window.setTimeout(() => {
+            timerId = 0;
+            btn.textContent = COPY_STATES.IDLE.label;
+            clearStatusIfCurrent(announcedGen);
+          }, COPY_RESET_MS);
+        }).catch(() => {
+          if (attempt === clickGeneration) {
+            btn.textContent = COPY_STATES.FAILED.label;
+            announceStatus(COPY_STATES.FAILED.announcement);
+          }
+        });
       });
     }
   }
 
   function initScrollableTables() {
     const wraps = document.querySelectorAll(".table-wrap");
+    assert(wraps.length <= TABLE_WRAPS_MAX, "table wrapper count exceeded cap");
     if (wraps.length === 0) {
       return;
     }
 
     function syncOne(wrap) {
+      assert(wrap instanceof HTMLElement, "table wrapper must be an element");
       const overflowX = window.getComputedStyle(wrap).overflowX;
       const canScroll = (overflowX === "auto" || overflowX === "scroll" || overflowX === "overlay")
         && wrap.scrollWidth > wrap.clientWidth;
@@ -2395,7 +2964,9 @@
     }
 
     syncAll();
-    window.addEventListener("load", syncAll, { once: true });
+    if (document.readyState !== "complete") {
+      window.addEventListener("load", syncAll, { once: true });
+    }
 
     if (typeof ResizeObserver === "function") {
       const observer = new ResizeObserver(syncAll);
@@ -2422,18 +2993,27 @@
     const lab = initBlindfoldLab();
     const vault = initVaultCutaway(reducedMotionQuery);
 
-    initTheme(root, () => {
+    function redrawAllCanvases() {
       heroMedallion.redraw();
       choreography.redraw();
       lab.redraw();
       vault.redraw();
-    });
+    }
+
+    initTheme(root, redrawAllCanvases);
     initMobileMenu();
     initNutFilters();
     initSectionObserver();
     initCopyButtons();
     initScrollableTables();
+
+    if (document.fonts && document.fonts.ready && typeof document.fonts.ready.then === "function") {
+      document.fonts.ready.then(redrawAllCanvases).catch(() => {});
+    }
   }
+
+  assertConfig();
+  applyInitialTheme(document.documentElement);
 
   if (document.readyState === "loading") {
     document.addEventListener("DOMContentLoaded", boot, { once: true });
