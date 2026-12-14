@@ -32,7 +32,7 @@ fn signed_invoice(
     let secret_key = bitcoin::secp256k1::SecretKey::from_slice(&[0x42; 32]).unwrap();
     let payment_hash =
         bitcoin::hashes::sha256::Hash::from_byte_array(*preimage.payment_hash().as_bytes());
-    let raw = lightning_invoice::InvoiceBuilder::new(lightning_invoice::Currency::Bitcoin)
+    let raw = lightning_invoice::InvoiceBuilder::new(lightning_invoice::Currency::Regtest)
         .description("followups e2e".to_owned())
         .payment_hash(payment_hash)
         .payment_secret(lightning_invoice::PaymentSecret([0x55; 32]))

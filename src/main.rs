@@ -131,18 +131,6 @@ async fn serve(
         schedule: std::sync::Arc::clone(&schedule),
         outbox_addresses: serialmint::messages::ADDRESSES,
     };
-    let state = handlers::state::AppState {
-        database: databases.public.pool(),
-        cipher,
-        indexes,
-        mint_keys: std::sync::Arc::clone(&mint_keys),
-        mint_version: env!("CARGO_PKG_VERSION"),
-        operator_info: std::sync::Arc::new(operator_info),
-        unix_seconds_now: serialmint::clock::unix_seconds,
-        mint_quote_watch,
-        melt_quote_watch,
-        proof_state_watch,
-    };
     let ran = 'ran: {
         let failed = |error: &dyn std::fmt::Display| {
             stopped(error);
@@ -197,12 +185,13 @@ async fn serve(
             signal = signals.next() => {
                 break 'ran failed(&format!("{} during the boot", signal.name()))
             },
-            checked = keys::check(&databases.public, &*state.cipher, &state.indexes) => checked,
+            checked = keys::check(&databases.public, &*cipher, &indexes) => checked,
         };
         match checked {
             Ok(checked) => tracing::info!(?checked, "the keys are the database's"),
             Err(error) => break 'ran failed(&error),
         }
+        let public_pool = databases.public.pool();
         let keysets_booted = tokio::select! {
             biased;
             signal = signals.next() => {
@@ -210,7 +199,7 @@ async fn serve(
             },
             booted = database::within(
                 database::Budget::of(2),
-                features::keysets::boot(&state.database, &state.mint_keys),
+                features::keysets::boot(&public_pool, &mint_keys),
             )
             .instrument(tracing::info_span!("keyset boot")) => booted,
         };
@@ -228,9 +217,33 @@ async fn serve(
         if let Err(error) = lnd_probed {
             break 'ran failed(&format!("LND: {error}"));
         }
-        tracing::info!("LND is reachable");
         let lightning: std::sync::Arc<dyn serialmint::lightning::Lightning> =
             std::sync::Arc::new(lnd);
+        let lnd_node_info = tokio::select! {
+            biased;
+            signal = signals.next() => {
+                break 'ran failed(&format!("{} during the boot", signal.name()))
+            },
+            info = lightning.node_info() => info,
+        };
+        let lightning_node_info = match lnd_node_info {
+            Ok(info) => info,
+            Err(error) => break 'ran failed(&format!("LND: {error}")),
+        };
+        tracing::info!(network = ?lightning_node_info.network, "LND is reachable");
+        let state = handlers::state::AppState {
+            database: public_pool,
+            cipher,
+            indexes,
+            mint_keys: std::sync::Arc::clone(&mint_keys),
+            mint_version: env!("CARGO_PKG_VERSION"),
+            operator_info: std::sync::Arc::new(operator_info),
+            unix_seconds_now: serialmint::clock::unix_seconds,
+            mint_quote_watch,
+            melt_quote_watch,
+            proof_state_watch,
+            lightning_node_info,
+        };
         let bind_all = async {
             let grpc = bind("gRPC", "GRPC_SOCKET", grpc_socket).await?;
             let rest = bind("REST", "REST_SOCKET", rest_socket).await?;

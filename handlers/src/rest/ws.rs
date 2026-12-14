@@ -995,6 +995,7 @@ mod tests {
             mint_quote_watch: features::watch::Hub::stopped(),
             melt_quote_watch: features::watch::Hub::stopped(),
             proof_state_watch: features::watch::Hub::stopped(),
+            lightning_node_info: crate::state::test_node_info(),
         }
     }
 
@@ -1895,6 +1896,7 @@ mod tests {
             mint_quote_watch: mint_quote_watch.clone(),
             melt_quote_watch,
             proof_state_watch: proof_state_watch.clone(),
+            lightning_node_info: crate::state::test_node_info(),
         };
 
         let mut subscriptions = super::ActiveSubscriptions::new();

@@ -9,8 +9,8 @@
 - PostgreSQL 18 (with `max_connections` sized for your pod count; see
   [Single-Node Database Sizing](#single-node-database-sizing)).
 - An LND node reachable over HTTPS gRPC with its TLS certificate (`tls.cert`) and a macaroon
-  that has invoice permissions (`invoices:read`, `invoices:write`, `offchain:read`,
-  `offchain:write`).
+  that has invoice, offchain, and info permissions (`info:read`, `invoices:read`,
+  `invoices:write`, `offchain:read`, `offchain:write`).
 - Either the `serialmint` binary (built via `cargo build --release` or `nix build .#default`)
   or the OCI image.
 
@@ -58,8 +58,9 @@ serialmint
 
 On startup, `serialmint` validates all configuration variables at once, checks PostgreSQL
 connection capacity, runs pending database migrations, verifies encryption keys and mint
-keysets, probes LND (`ListInvoices` with `num_max_invoices=1`) to confirm TLS and macaroon
-validity, and only then binds the REST, gRPC, and admin gRPC sockets.
+keysets, probes LND (`ListInvoices` with `num_max_invoices=1` and `GetInfo`) to confirm TLS,
+macaroon validity, and node identity/network, and only then binds the REST, gRPC, and admin gRPC
+sockets.
 
 ## CLI Reference
 
