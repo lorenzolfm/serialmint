@@ -993,26 +993,22 @@ async fn mint_commit(
     let paid = match check_mintable(&quote, connection.now().get(), staged.output_sum) {
         Ok(paid) => paid,
         Err(refused) => {
-            if matches!(refused, MintOutcome::AlreadyIssued | MintOutcome::Unbalanced)
-                && quote.amount_issued() > 0
-            {
-                let existing_signatures =
-                    database::queries::blind_signatures::find_by_blinded_messages(
-                        connection,
-                        &staged.blinded_messages,
-                    )
-                    .await?;
-                if let Some(replayed) = match_mint_replay(
-                    quote.id(),
-                    staged.request_digest,
-                    &staged.outputs,
-                    &existing_signatures,
-                ) {
-                    return Ok(CommitOutcome::Replayed {
-                        signatures: replayed,
-                        deactivated_keysets: Vec::new(),
-                    });
-                }
+            let existing_signatures =
+                database::queries::blind_signatures::find_by_blinded_messages(
+                    connection,
+                    &staged.blinded_messages,
+                )
+                .await?;
+            if let Some(replayed) = match_mint_replay(
+                quote.id(),
+                staged.request_digest,
+                &staged.outputs,
+                &existing_signatures,
+            ) {
+                return Ok(CommitOutcome::Replayed {
+                    signatures: replayed,
+                    deactivated_keysets: Vec::new(),
+                });
             }
             return Ok(CommitOutcome::Refused(refused));
         },
@@ -1028,21 +1024,18 @@ async fn mint_commit(
         })
         .collect();
     if !deactivated_keysets.is_empty() {
-        if quote.amount_issued() > 0 {
-            let existing_signatures =
-                database::queries::blind_signatures::find_by_blinded_messages(
-                    connection,
-                    &staged.blinded_messages,
-                )
-                .await?;
-            if let Some(replayed) = match_mint_replay(
-                quote.id(),
-                staged.request_digest,
-                &staged.outputs,
-                &existing_signatures,
-            ) {
-                return Ok(CommitOutcome::Replayed { signatures: replayed, deactivated_keysets });
-            }
+        let existing_signatures = database::queries::blind_signatures::find_by_blinded_messages(
+            connection,
+            &staged.blinded_messages,
+        )
+        .await?;
+        if let Some(replayed) = match_mint_replay(
+            quote.id(),
+            staged.request_digest,
+            &staged.outputs,
+            &existing_signatures,
+        ) {
+            return Ok(CommitOutcome::Replayed { signatures: replayed, deactivated_keysets });
         }
         return Ok(CommitOutcome::InactiveKeyset { deactivated_keysets });
     }
