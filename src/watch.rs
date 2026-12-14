@@ -1,7 +1,7 @@
 pub use features::watch::{
-    Builder, End, Hub, IDLE_MAX, Opened, Permit, READ_KEYS_MAX, ReadOutcome, Refused,
-    STREAMS_PER_HUB_MAX, TOPIC_SIZE_MAX, Topic, Values, Version, Versioned, Watch, Watcher,
-    Watches, changed,
+    Builder, End, EndWithoutIdle, Hub, IDLE_MAX, Opened, Permit, READ_KEYS_MAX, ReadOutcome,
+    Refused, STREAMS_PER_HUB_MAX, TOPIC_SIZE_MAX, Topic, Values, Version, Versioned, Watch,
+    Watcher, Watches, changed,
 };
 
 const RETRY_AFTER: std::time::Duration = std::time::Duration::from_secs(5);

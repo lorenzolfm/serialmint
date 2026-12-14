@@ -881,6 +881,31 @@ async fn nut17_websocket_handles_string_ids_terminal_slots_quiet_watchers_and_cl
     assert_eq!(issued_after_idle["params"]["subId"], "sub-quiet");
     assert_eq!(issued_after_idle["params"]["payload"]["state"], "ISSUED");
 
+    socket
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "method": "subscribe",
+                "params": {
+                    "kind": "bolt11_mint_quote",
+                    "subId": "sub-quiet",
+                    "filters": [quiet_quote_id],
+                },
+                "id": "req-quiet-reuse",
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let reused_ok = next_ws_json(&mut socket).await;
+    assert_eq!(reused_ok["result"]["status"], "OK");
+    assert_eq!(reused_ok["result"]["subId"], "sub-quiet");
+    assert_eq!(reused_ok["id"], "req-quiet-reuse");
+    let reused_terminal = next_ws_json(&mut socket).await;
+    assert_eq!(reused_terminal["params"]["subId"], "sub-quiet");
+    assert_eq!(reused_terminal["params"]["payload"]["state"], "ISSUED");
+
     for index in 0..34 {
         let req_id = format!("req-terminal-{index}");
         let sub_id = format!("sub-terminal-{index}");
