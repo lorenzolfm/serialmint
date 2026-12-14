@@ -3,7 +3,12 @@
     DARK: "dark",
     LIGHT: "light",
   });
+  const THEME_META = Object.freeze({
+    [THEMES.DARK]: Object.freeze({ color: "#0d1113", switchLabel: "Use dark" }),
+    [THEMES.LIGHT]: Object.freeze({ color: "#f8f6f1", switchLabel: "Use light" }),
+  });
   const THEME_STORAGE_KEY = "serialmint-theme";
+  const THEME_COLOR_METAS_MAX = 4;
   const COPY_RESET_DELAY_MS = 1800;
   const COPY_BUTTONS_MAX = 32;
   const TABLE_WRAPS_MAX = 16;
@@ -16,6 +21,23 @@
   function assert(condition, message) {
     if (!condition) {
       throw new Error(`serialmint site invariant violated: ${message}`);
+    }
+  }
+
+  function assertThemeConfig() {
+    const themeValues = Object.values(THEMES);
+    assert(themeValues.length === 2, "expected exactly two themes");
+    for (let index = 0; index < themeValues.length; index += 1) {
+      const theme = themeValues[index];
+      const meta = THEME_META[theme];
+      assert(meta !== undefined, `missing theme metadata for ${theme}`);
+      assert(typeof meta.color === "string", `theme color must be a string for ${theme}`);
+      assert(meta.color.length > 0, `theme color must not be empty for ${theme}`);
+      assert(
+        typeof meta.switchLabel === "string",
+        `theme switch label must be a string for ${theme}`,
+      );
+      assert(meta.switchLabel.length > 0, `theme switch label must not be empty for ${theme}`);
     }
   }
 
@@ -36,6 +58,15 @@
     assert(isTheme(next), "opposite theme must be valid");
     assert(next !== theme, "opposite theme must differ");
     return next;
+  }
+
+  function createDarkSchemeQuery() {
+    if (typeof window.matchMedia === "function") {
+      const query = window.matchMedia("(prefers-color-scheme: dark)");
+      assert(typeof query.matches === "boolean", "media query must expose matches");
+      return query;
+    }
+    return Object.freeze({ matches: false });
   }
 
   function readStoredTheme() {
@@ -69,38 +100,69 @@
     return resolved;
   }
 
-  function syncThemeToggle(themeToggle, root, darkSchemeQuery) {
-    assert(themeToggle instanceof HTMLButtonElement, "theme toggle must be a button");
-    const current = resolveTheme(root, darkSchemeQuery);
-    const next = oppositeTheme(current);
-    themeToggle.textContent = next === THEMES.LIGHT ? "Light" : "Dark";
-    themeToggle.setAttribute("aria-label", `Switch to ${next} theme`);
+  function syncThemeColor(theme) {
+    assert(isTheme(theme), `cannot sync theme color for invalid theme ${String(theme)}`);
+    const color = THEME_META[theme].color;
+    const metas = document.querySelectorAll('meta[name="theme-color"]');
+    assert(
+      metas.length <= THEME_COLOR_METAS_MAX,
+      `theme-color meta count ${metas.length} exceeds ${THEME_COLOR_METAS_MAX}`,
+    );
+    for (let index = 0; index < metas.length; index += 1) {
+      const meta = metas[index];
+      assert(meta instanceof HTMLMetaElement, "theme-color node must be a meta element");
+      meta.setAttribute("content", color);
+    }
   }
 
-  function initThemeToggle(root) {
+  function applyInitialTheme(root, darkSchemeQuery) {
     assert(root instanceof HTMLElement, "document root must be an element");
-    const darkSchemeQuery = window.matchMedia("(prefers-color-scheme: dark)");
+    assert(typeof darkSchemeQuery.matches === "boolean", "media query must expose matches");
     const stored = readStoredTheme();
     if (stored !== null) {
       root.setAttribute("data-theme", stored);
     }
+    syncThemeColor(resolveTheme(root, darkSchemeQuery));
+  }
+
+  function syncThemeToggle(themeToggle, root, darkSchemeQuery) {
+    assert(themeToggle instanceof HTMLButtonElement, "theme toggle must be a button");
+    const current = resolveTheme(root, darkSchemeQuery);
+    const next = oppositeTheme(current);
+    syncThemeColor(current);
+    const nextMeta = THEME_META[next];
+    assert(nextMeta !== undefined, `missing theme metadata for ${next}`);
+    themeToggle.textContent = nextMeta.switchLabel;
+    themeToggle.setAttribute("aria-label", `Switch to ${next} theme`);
+  }
+
+  function initThemeToggle(root, darkSchemeQuery) {
+    assert(root instanceof HTMLElement, "document root must be an element");
+    assert(typeof darkSchemeQuery.matches === "boolean", "media query must expose matches");
 
     const themeToggle = document.getElementById("theme-toggle");
-    if (!(themeToggle instanceof HTMLButtonElement)) {
-      return;
+    if (themeToggle instanceof HTMLButtonElement) {
+      themeToggle.hidden = false;
+      syncThemeToggle(themeToggle, root, darkSchemeQuery);
+      themeToggle.addEventListener("click", () => {
+        const next = oppositeTheme(resolveTheme(root, darkSchemeQuery));
+        root.setAttribute("data-theme", next);
+        writeStoredTheme(next);
+        syncThemeToggle(themeToggle, root, darkSchemeQuery);
+      });
+    } else {
+      syncThemeColor(resolveTheme(root, darkSchemeQuery));
     }
 
-    themeToggle.hidden = false;
-    syncThemeToggle(themeToggle, root, darkSchemeQuery);
-    themeToggle.addEventListener("click", () => {
-      const next = oppositeTheme(resolveTheme(root, darkSchemeQuery));
-      root.setAttribute("data-theme", next);
-      writeStoredTheme(next);
-      syncThemeToggle(themeToggle, root, darkSchemeQuery);
-    });
-    darkSchemeQuery.addEventListener("change", () => {
-      syncThemeToggle(themeToggle, root, darkSchemeQuery);
-    });
+    if (typeof darkSchemeQuery.addEventListener === "function") {
+      darkSchemeQuery.addEventListener("change", () => {
+        if (themeToggle instanceof HTMLButtonElement) {
+          syncThemeToggle(themeToggle, root, darkSchemeQuery);
+        } else {
+          syncThemeColor(resolveTheme(root, darkSchemeQuery));
+        }
+      });
+    }
   }
 
   function resolveCopySource(button) {
@@ -115,10 +177,90 @@
     return source;
   }
 
+  function hasAsyncClipboard() {
+    return Boolean(
+      navigator.clipboard && typeof navigator.clipboard.writeText === "function",
+    );
+  }
+
+  function hasExecCommandCopy() {
+    return typeof document.execCommand === "function";
+  }
+
+  function copyTextWithExecCommand(payload) {
+    assert(typeof payload === "string", "copy payload must be a string");
+    assert(payload.length > 0, "copy payload must not be empty");
+    if (!hasExecCommandCopy()) {
+      return false;
+    }
+    if (!(document.body instanceof HTMLElement)) {
+      return false;
+    }
+
+    const activeElement = document.activeElement;
+    const textarea = document.createElement("textarea");
+    textarea.value = payload;
+    textarea.setAttribute("readonly", "");
+    textarea.setAttribute("aria-hidden", "true");
+    textarea.setAttribute("tabindex", "-1");
+    textarea.style.position = "fixed";
+    textarea.style.top = "0";
+    textarea.style.left = "0";
+    textarea.style.width = "1px";
+    textarea.style.height = "1px";
+    textarea.style.padding = "0";
+    textarea.style.border = "0";
+    textarea.style.opacity = "0";
+    textarea.style.pointerEvents = "none";
+
+    let copied = false;
+
+    document.body.appendChild(textarea);
+    try {
+      textarea.focus({ preventScroll: true });
+      textarea.select();
+      textarea.setSelectionRange(0, textarea.value.length);
+      copied = document.execCommand("copy") === true;
+    } catch {
+      copied = false;
+    } finally {
+      textarea.remove();
+      if (
+        activeElement instanceof HTMLElement
+        && activeElement !== document.body
+        && activeElement.isConnected
+      ) {
+        activeElement.focus({ preventScroll: true });
+      }
+    }
+
+    assert(!textarea.isConnected, "temporary copy textarea must be removed");
+    assert(typeof copied === "boolean", "copy outcome must be a boolean");
+    return copied;
+  }
+
+  async function copyToClipboard(payload) {
+    assert(typeof payload === "string", "copy payload must be a string");
+    assert(payload.length > 0, "copy payload must not be empty");
+    if (hasAsyncClipboard()) {
+      try {
+        await navigator.clipboard.writeText(payload);
+        return true;
+      } catch {
+        const fallbackCopied = copyTextWithExecCommand(payload);
+        assert(typeof fallbackCopied === "boolean", "fallback copy outcome must be a boolean");
+        return fallbackCopied;
+      }
+    }
+    const copied = copyTextWithExecCommand(payload);
+    assert(typeof copied === "boolean", "copy outcome must be a boolean");
+    return copied;
+  }
+
   function initCopyButtons() {
     assert(Number.isInteger(COPY_RESET_DELAY_MS), "copy reset delay must be an integer");
     assert(COPY_RESET_DELAY_MS > 0, "copy reset delay must be positive");
-    if (!navigator.clipboard || typeof navigator.clipboard.writeText !== "function") {
+    if (!hasAsyncClipboard() && !hasExecCommandCopy()) {
       return;
     }
 
@@ -161,13 +303,8 @@
         const payload = source.textContent || "";
         assert(payload.length > 0, "copy payload must not be empty");
 
-        let outcome = COPY_STATES.FAILED;
-        try {
-          await navigator.clipboard.writeText(payload);
-          outcome = COPY_STATES.COPIED;
-        } catch {
-          outcome = COPY_STATES.FAILED;
-        }
+        const copied = await copyToClipboard(payload);
+        const outcome = copied ? COPY_STATES.COPIED : COPY_STATES.FAILED;
 
         if (attempt !== clickGeneration) {
           return;
@@ -232,7 +369,24 @@
     }
   }
 
-  initThemeToggle(document.documentElement);
-  initCopyButtons();
-  initScrollableTables();
+  function initPage(root, darkSchemeQuery) {
+    assert(root instanceof HTMLElement, "document root must be an element");
+    assert(typeof darkSchemeQuery.matches === "boolean", "media query must expose matches");
+    initThemeToggle(root, darkSchemeQuery);
+    initCopyButtons();
+    initScrollableTables();
+  }
+
+  assertThemeConfig();
+  const root = document.documentElement;
+  const darkSchemeQuery = createDarkSchemeQuery();
+  applyInitialTheme(root, darkSchemeQuery);
+
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", () => {
+      initPage(root, darkSchemeQuery);
+    }, { once: true });
+  } else {
+    initPage(root, darkSchemeQuery);
+  }
 })();
