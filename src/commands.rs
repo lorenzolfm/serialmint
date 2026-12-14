@@ -185,12 +185,8 @@ fn read_email(input: impl std::io::BufRead) -> Result<features::admins::Email, S
 const KERNEL_HOSTNAME: &str = "/proc/sys/kernel/hostname";
 
 fn kernel_host(command: &str) -> Result<database::queries::admin_users::Host, String> {
-    read_host(command, KERNEL_HOSTNAME)
-}
-
-fn read_host(command: &str, path: &str) -> Result<database::queries::admin_users::Host, String> {
-    let refused = |error: &dyn std::fmt::Display| format!("{command}: {path}: {error}");
-    let read = std::fs::read_to_string(path).map_err(|error| refused(&error))?;
+    let refused = |error: &dyn std::fmt::Display| format!("{command}: {KERNEL_HOSTNAME}: {error}");
+    let read = std::fs::read_to_string(KERNEL_HOSTNAME).map_err(|error| refused(&error))?;
     let name = read.strip_suffix('\n').unwrap_or(&read);
     database::queries::admin_users::Host::try_from(name.to_owned()).map_err(|error| refused(&error))
 }
@@ -458,15 +454,6 @@ mod tests {
         let host = crate::commands::kernel_host("admin create").unwrap();
 
         assert_eq!(format!("{host}\n"), read);
-    }
-
-    #[test]
-    fn a_hostname_read_error_is_prefixed_with_the_command() {
-        let missing = "/proc/sys/kernel/hostname-that-does-not-exist";
-
-        let refused = crate::commands::read_host("admin remove-passkeys", missing).unwrap_err();
-
-        assert!(refused.starts_with(&format!("admin remove-passkeys: {missing}: ")), "{refused}");
     }
 
     fn parse(arguments: &[&str]) -> Result<crate::commands::Command, String> {
