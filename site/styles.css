@@ -804,21 +804,18 @@ main,
     order: 1;
     flex-basis: 100%;
     width: 100%;
-    flex-wrap: wrap;
-    justify-content: flex-start;
     gap: 0.25rem 1.15rem;
   }
 
   .table-wrap {
-    --scroll-cover: var(--surface);
     background:
-      linear-gradient(to left, var(--scroll-cover) 30%, transparent) right / 40px 100% no-repeat,
+      linear-gradient(to left, var(--surface) 30%, transparent) right / 40px 100% no-repeat,
       radial-gradient(
         farthest-side at 100% 50%,
         var(--scroll-shadow),
         transparent
       ) right / 14px 100% no-repeat,
-      var(--scroll-cover);
+      var(--surface);
     background-attachment: local, scroll, scroll;
   }
 
@@ -827,7 +824,6 @@ main,
     align-items: center;
     min-height: 44px;
     padding: 0 0.2rem;
-    white-space: normal;
     overflow-wrap: anywhere;
   }
 
@@ -899,7 +895,6 @@ main,
     display: grid;
     grid-template-columns: minmax(0, 1fr);
     gap: 0.75rem;
-    min-width: 0;
   }
 
   .data-table tbody tr {
@@ -922,7 +917,6 @@ main,
   }
 
   .data-table td code {
-    min-width: 0;
     overflow-wrap: anywhere;
   }
 
