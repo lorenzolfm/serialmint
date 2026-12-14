@@ -239,6 +239,102 @@ impl Kept for crate::proto::admin::ReviveMessageRequest {
     }
 }
 
+impl Kept for crate::proto::admin::ListKeysetsRequest {
+    fn kept(&self) -> Self {
+        let Self {} = self;
+        Self {}
+    }
+}
+
+impl Kept for crate::proto::admin::ListAdminLogsRequest {
+    fn kept(&self) -> Self {
+        let Self { after, page_size } = self;
+        Self { after: *after, page_size: *page_size }
+    }
+}
+
+fn redact_message<M: Kept + Default>(body: &[u8]) -> Option<Vec<u8>> {
+    M::decode(body).ok().map(|message| message.kept().encode_to_vec())
+}
+
+fn contains_bearer_token(body: &[u8]) -> bool {
+    let needle = crate::grpc::admin::BEARER.as_bytes();
+    body.windows(needle.len()).any(|window| window.eq_ignore_ascii_case(needle))
+}
+
+pub(crate) fn redact_logged_body(
+    method: &database::queries::admin_logs::StoredMethod,
+    body: &[u8],
+) -> Vec<u8> {
+    if body.is_empty() {
+        return Vec::new();
+    }
+    let Some(rpc) = features::admin_permissions::Rpc::named(method.name()) else {
+        return Vec::new();
+    };
+    let redacted = match rpc {
+        features::admin_permissions::Rpc::SignIn => {
+            redact_message::<crate::proto::admin::SignInRequest>(body)
+        },
+        features::admin_permissions::Rpc::ChangePassword => {
+            redact_message::<crate::proto::admin::ChangePasswordRequest>(body)
+        },
+        features::admin_permissions::Rpc::RemoveTotp => {
+            redact_message::<crate::proto::admin::RemoveTotpRequest>(body)
+        },
+        features::admin_permissions::Rpc::FinishAddPasskey => {
+            redact_message::<crate::proto::admin::FinishAddPasskeyRequest>(body)
+        },
+        features::admin_permissions::Rpc::RemovePasskey => {
+            redact_message::<crate::proto::admin::RemovePasskeyRequest>(body)
+        },
+        features::admin_permissions::Rpc::FinishPasskeySignIn => {
+            redact_message::<crate::proto::admin::FinishPasskeySignInRequest>(body)
+        },
+        features::admin_permissions::Rpc::GrantPermission => {
+            redact_message::<crate::proto::admin::GrantPermissionRequest>(body)
+        },
+        features::admin_permissions::Rpc::RevokePermission => {
+            redact_message::<crate::proto::admin::RevokePermissionRequest>(body)
+        },
+        features::admin_permissions::Rpc::ListPermissions => {
+            redact_message::<crate::proto::admin::ListPermissionsRequest>(body)
+        },
+        features::admin_permissions::Rpc::SetCronEnabled => {
+            redact_message::<crate::proto::admin::SetCronEnabledRequest>(body)
+        },
+        features::admin_permissions::Rpc::RotateKeyset => {
+            redact_message::<crate::proto::admin::RotateKeysetRequest>(body)
+        },
+        features::admin_permissions::Rpc::ListPendingMelts => {
+            redact_message::<crate::proto::admin::ListPendingMeltsRequest>(body)
+        },
+        features::admin_permissions::Rpc::ListDeadMessages => {
+            redact_message::<crate::proto::admin::ListDeadMessagesRequest>(body)
+        },
+        features::admin_permissions::Rpc::ReviveMessage => {
+            redact_message::<crate::proto::admin::ReviveMessageRequest>(body)
+        },
+        features::admin_permissions::Rpc::ListAdminLogs => {
+            redact_message::<crate::proto::admin::ListAdminLogsRequest>(body)
+        },
+        features::admin_permissions::Rpc::SignOut
+        | features::admin_permissions::Rpc::WhoAmI
+        | features::admin_permissions::Rpc::EnrolTotp
+        | features::admin_permissions::Rpc::ConfirmTotp
+        | features::admin_permissions::Rpc::ListCrons
+        | features::admin_permissions::Rpc::BeginAddPasskey
+        | features::admin_permissions::Rpc::ListPasskeys
+        | features::admin_permissions::Rpc::BeginPasskeySignIn
+        | features::admin_permissions::Rpc::BeginPasskeyStepUp
+        | features::admin_permissions::Rpc::ListKeysets => None,
+    };
+    match redacted {
+        Some(bytes) if !contains_bearer_token(&bytes) => bytes,
+        Some(_) | None => Vec::new(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use crate::grpc::admin::kept::Kept as _;
@@ -782,5 +878,199 @@ mod tests {
         let revive_request = crate::proto::admin::ReviveMessageRequest { id: 12 };
         assert!(revive_request.kept() == revive_request);
         holds_no_secret("ReviveMessage", &revive_request.kept().encode_to_vec());
+
+        let list_keysets = crate::proto::admin::ListKeysetsRequest {};
+        assert!(list_keysets.kept() == list_keysets);
+        holds_no_secret("ListKeysets", &list_keysets.kept().encode_to_vec());
+
+        let list_logs =
+            crate::proto::admin::ListAdminLogsRequest { after: Some(5), page_size: Some(25) };
+        assert!(list_logs.kept() == list_logs);
+        holds_no_secret("ListAdminLogs", &list_logs.kept().encode_to_vec());
+    }
+
+    #[test]
+    fn read_time_redaction_strips_secrets_and_preserves_kept_fields_for_all_methods() {
+        fn parsed_method(name: &str) -> database::queries::admin_logs::StoredMethod {
+            let path = format!("/serialmint.admin.v1.AdminService/{name}");
+            database::queries::admin_logs::StoredMethod::parse(&path).unwrap()
+        }
+
+        fn check<M: crate::grpc::admin::kept::Kept + Default + PartialEq>(name: &str, message: &M) {
+            let method = parsed_method(name);
+            let redacted =
+                crate::grpc::admin::kept::redact_logged_body(&method, &message.encode_to_vec());
+            let expected = message.kept().encode_to_vec();
+            assert!(!expected.is_empty(), "{name}: test fixture must encode non-empty kept body");
+            assert_eq!(redacted, expected, "{name}");
+            holds_no_secret(name, &redacted);
+        }
+
+        let proof = Some(crate::proto::admin::StepUpProof {
+            by: Some(crate::proto::admin::step_up_proof::By::Password(
+                crate::proto::admin::PasswordProof {
+                    password: "hunter2!".to_owned(),
+                    second_factor: Some(
+                        crate::proto::admin::password_proof::SecondFactor::TotpCode(
+                            "654321".to_owned(),
+                        ),
+                    ),
+                },
+            )),
+        });
+        let assertion = crate::proto::admin::PasskeyAssertion {
+            challenge: vec![7; 32],
+            credential_id: vec![9; 16],
+            client_data_json: b"{\"type\":\"webauthn.get\"}".to_vec(),
+            authenticator_data: vec![1; 37],
+            signature: vec![2; 70],
+            user_handle: Some(vec![3; 16]),
+        };
+
+        check(
+            "SignIn",
+            &crate::proto::admin::SignInRequest {
+                email: "admin@example.com".to_owned(),
+                password: "hunter2!".to_owned(),
+                second_factor: Some(crate::proto::admin::sign_in_request::SecondFactor::TotpCode(
+                    "123456".to_owned(),
+                )),
+            },
+        );
+        check(
+            "ChangePassword",
+            &crate::proto::admin::ChangePasswordRequest {
+                current_password: "hunter2!".to_owned(),
+                new_password: "correct horse battery staple".to_owned(),
+                second_factor: Some(
+                    crate::proto::admin::change_password_request::SecondFactor::RecoveryCode(
+                        "ABCD-EFGH-IJKL-MNOP".to_owned(),
+                    ),
+                ),
+            },
+        );
+        check("RemoveTotp", &crate::proto::admin::RemoveTotpRequest { proof: proof.clone() });
+        check(
+            "FinishAddPasskey",
+            &crate::proto::admin::FinishAddPasskeyRequest {
+                name: "Phone".to_owned(),
+                challenge: vec![8; 32],
+                client_data_json: b"{\"type\":\"webauthn.create\"}".to_vec(),
+                attestation_object: vec![0xa3],
+                proof: proof.clone(),
+            },
+        );
+        check(
+            "RemovePasskey",
+            &crate::proto::admin::RemovePasskeyRequest {
+                credential_id: vec![9; 16],
+                proof: proof.clone(),
+            },
+        );
+        check(
+            "FinishPasskeySignIn",
+            &crate::proto::admin::FinishPasskeySignInRequest { assertion: Some(assertion) },
+        );
+        check(
+            "GrantPermission",
+            &crate::proto::admin::GrantPermissionRequest {
+                public_id: "01900000-0000-7000-8000-000000000000".to_owned(),
+                method: "/serialmint.admin.v1.AdminService/ListKeysets".to_owned(),
+                expiry: None,
+                proof: proof.clone(),
+            },
+        );
+        check(
+            "RevokePermission",
+            &crate::proto::admin::RevokePermissionRequest {
+                public_id: "01900000-0000-7000-8000-000000000000".to_owned(),
+                method: "/serialmint.admin.v1.AdminService/ListKeysets".to_owned(),
+                proof: proof.clone(),
+            },
+        );
+        check(
+            "ListPermissions",
+            &crate::proto::admin::ListPermissionsRequest {
+                public_id: "01900000-0000-7000-8000-000000000000".to_owned(),
+                after: Some(3),
+            },
+        );
+        check(
+            "SetCronEnabled",
+            &crate::proto::admin::SetCronEnabledRequest {
+                key: "melt_reaper".to_owned(),
+                switch: Some(crate::proto::admin::set_cron_enabled_request::Switch::On(())),
+            },
+        );
+        check(
+            "RotateKeyset",
+            &crate::proto::admin::RotateKeysetRequest {
+                unit: Some(crate::proto::admin::rotate_keyset_request::Unit::Sat(())),
+                input_fee: Some(crate::proto::admin::rotate_keyset_request::InputFee::Zero(())),
+                expected_active_keyset_id: "01aa".to_owned(),
+                proof,
+            },
+        );
+        check(
+            "ListPendingMelts",
+            &crate::proto::admin::ListPendingMeltsRequest {
+                after: Some(crate::proto::admin::PendingMeltCursor {
+                    pending_at: Some(prost_types::Timestamp { seconds: 1_900_000_000, nanos: 0 }),
+                    id: 7,
+                }),
+            },
+        );
+        check(
+            "ListDeadMessages",
+            &crate::proto::admin::ListDeadMessagesRequest {
+                address: Some("melt-pay-requested".to_owned()),
+                after: Some(12),
+            },
+        );
+        check("ReviveMessage", &crate::proto::admin::ReviveMessageRequest { id: 12 });
+        check(
+            "ListAdminLogs",
+            &crate::proto::admin::ListAdminLogsRequest { after: Some(5), page_size: Some(25) },
+        );
+
+        assert_eq!(
+            crate::grpc::admin::kept::redact_logged_body(&parsed_method("SignIn"), &[]),
+            Vec::<u8>::new(),
+        );
+        assert_eq!(
+            crate::grpc::admin::kept::redact_logged_body(
+                &parsed_method("SignIn"),
+                &[0xff, 0xff, 0xff],
+            ),
+            Vec::<u8>::new(),
+        );
+        assert_eq!(
+            crate::grpc::admin::kept::redact_logged_body(
+                &parsed_method("UnknownLegacy"),
+                b"payload",
+            ),
+            Vec::<u8>::new(),
+        );
+        assert_eq!(
+            crate::grpc::admin::kept::redact_logged_body(
+                &parsed_method("EnrolTotp"),
+                b"unexpected-bytes",
+            ),
+            Vec::<u8>::new(),
+        );
+        for bearer in ["Bearer secret-session-token-value", "bearer secret-session-token-value"] {
+            let bearer_email = crate::proto::admin::SignInRequest {
+                email: bearer.to_owned(),
+                password: "hunter2!".to_owned(),
+                second_factor: None,
+            };
+            assert_eq!(
+                crate::grpc::admin::kept::redact_logged_body(
+                    &parsed_method("SignIn"),
+                    &bearer_email.encode_to_vec(),
+                ),
+                Vec::<u8>::new(),
+            );
+        }
     }
 }

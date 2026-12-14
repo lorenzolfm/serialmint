@@ -59,6 +59,12 @@ impl Rpc {
             Self::ReviveMessage => {
                 Some(database::queries::admin_user_permissions::PermissionMethod::ReviveMessage)
             },
+            Self::ListKeysets => {
+                Some(database::queries::admin_user_permissions::PermissionMethod::ListKeysets)
+            },
+            Self::ListAdminLogs => {
+                Some(database::queries::admin_user_permissions::PermissionMethod::ListAdminLogs)
+            },
         }
     }
 
@@ -93,7 +99,9 @@ impl Rpc {
             | Self::RotateKeyset
             | Self::ListPendingMelts
             | Self::ListDeadMessages
-            | Self::ReviveMessage => Session::Required,
+            | Self::ReviveMessage
+            | Self::ListKeysets
+            | Self::ListAdminLogs => Session::Required,
         }
     }
 
@@ -168,6 +176,12 @@ impl Permission {
 
     pub const REVIVE_MESSAGE: Self =
         Self(database::queries::admin_user_permissions::PermissionMethod::ReviveMessage);
+
+    pub const LIST_KEYSETS: Self =
+        Self(database::queries::admin_user_permissions::PermissionMethod::ListKeysets);
+
+    pub const LIST_ADMIN_LOGS: Self =
+        Self(database::queries::admin_user_permissions::PermissionMethod::ListAdminLogs);
 
     #[must_use]
     pub const fn from_rpc(rpc: Rpc) -> Option<Self> {
@@ -829,6 +843,8 @@ pub(crate) mod tests {
             "ListPendingMelts",
             "ListDeadMessages",
             "ReviveMessage",
+            "ListKeysets",
+            "ListAdminLogs",
         ];
 
         let names: Vec<&str> =
@@ -1752,7 +1768,15 @@ pub(crate) mod tests {
         };
 
         let to_oneself = insert(Some(1), "ListPermissions").await.unwrap_err();
-        let no_granter = insert(None, "ListPermissions").await.unwrap_err();
+        let legacy_no_granter = client
+            .execute(
+                "INSERT INTO admin_user_permissions
+                   (admin_user_id, method, granted_at, granted_by_admin_user_id)
+                 VALUES (1, $1::text, now(), NULL)",
+                &[&format!("/{}/ListPermissions", database::queries::admin_logs::LEGACY_SERVICE)],
+            )
+            .await
+            .unwrap_err();
 
         let constraint = |error: &tokio_postgres::Error| {
             error.as_db_error().and_then(|error| error.constraint()).map(str::to_owned)
@@ -1762,7 +1786,7 @@ pub(crate) mod tests {
             Some("admin_user_permissions_not_granted_to_oneself")
         );
         assert_eq!(
-            constraint(&no_granter).as_deref(),
+            constraint(&legacy_no_granter).as_deref(),
             Some("admin_user_permissions_granted_by_an_admin_or_at_creation")
         );
     }

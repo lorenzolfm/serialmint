@@ -1783,6 +1783,125 @@ impl<S: features::cron::Schedule + 'static> AdminHandlers<S> for Handlers {
             },
         }
     }
+
+    type ListKeysetsMode = SignedIn<{ logged_transactions(1) }>;
+
+    async fn list_keysets(
+        admin: std::sync::Arc<Admin<S>>,
+        token: features::admin_sessions::Token,
+        _: tonic::Request<crate::grpc::whole::admin::ListKeysetsRequest>,
+    ) -> Result<tonic::Response<crate::proto::admin::ListKeysetsResponse>, tonic::Status> {
+        let AdminState { database, .. } = &admin.0;
+        let outcome = features::keysets::list_for_admin(database, &token)
+            .await
+            .map_err(|error| crate::grpc::database_status(&error))?;
+        let keysets = match outcome {
+            features::keysets::AdminListOutcome::Listed(keysets) => keysets,
+            features::keysets::AdminListOutcome::NoSession => return Err(no_session()),
+            features::keysets::AdminListOutcome::MustChangePassword => {
+                return Err(tonic::Status::permission_denied(MUST_CHANGE));
+            },
+            features::keysets::AdminListOutcome::Forbidden => {
+                return Err(tonic::Status::permission_denied(FORBIDDEN));
+            },
+        };
+        let keysets = keysets
+            .into_iter()
+            .map(|keyset| {
+                let unit = match keyset.unit() {
+                    database::queries::keysets::MintUnit::Sat => {
+                        crate::proto::admin::keyset::Unit::Sat(())
+                    },
+                };
+                let status = match keyset {
+                    database::queries::keysets::Keyset::Active(_) => {
+                        crate::proto::admin::keyset::Status::Active(())
+                    },
+                    database::queries::keysets::Keyset::Deactivated(deactivated) => {
+                        crate::proto::admin::keyset::Status::DeactivatedAt(timestamp(
+                            deactivated.deactivated_at(),
+                        ))
+                    },
+                };
+                crate::proto::admin::Keyset {
+                    keyset_id: keyset.keyset_id().to_hex(),
+                    unit: Some(unit),
+                    derivation_index: keyset.derivation_index().get(),
+                    input_fee_parts_per_thousand: keyset.input_fee_parts_per_thousand().get(),
+                    created_at: Some(timestamp(keyset.created_at())),
+                    status: Some(status),
+                }
+            })
+            .collect();
+        Ok(tonic::Response::new(crate::proto::admin::ListKeysetsResponse { keysets }))
+    }
+
+    type ListAdminLogsMode = SignedIn<{ logged_transactions(1) }>;
+
+    async fn list_admin_logs(
+        admin: std::sync::Arc<Admin<S>>,
+        token: features::admin_sessions::Token,
+        request: tonic::Request<crate::grpc::whole::admin::ListAdminLogsRequest>,
+    ) -> Result<tonic::Response<crate::proto::admin::ListAdminLogsResponse>, tonic::Status> {
+        let AdminState { database, cipher, .. } = &admin.0;
+        let crate::grpc::whole::admin::ListAdminLogsRequest { after, page_size } =
+            request.into_inner();
+        let after = after
+            .map(|id| {
+                database::types::AdminLogId::from_positive(id)
+                    .ok_or_else(|| invalid("after", &"must be positive"))
+            })
+            .transpose()?;
+        let page_size = match page_size {
+            None => database::queries::admin_logs::PageSize::DEFAULT,
+            Some(value) => database::queries::admin_logs::PageSize::new(value)
+                .map_err(|error| invalid("page_size", &error))?,
+        };
+        let outcome = features::admin_logs::list(database, &**cipher, &token, after, page_size)
+            .await
+            .map_err(|error| match error {
+                features::admin_logs::ListError::Database(error) => {
+                    crate::grpc::database_status(&error)
+                },
+                features::admin_logs::ListError::Open(error) => {
+                    tracing::error!(%error, "an admin log's body didn't open");
+                    tonic::Status::internal("the request failed")
+                },
+            })?;
+        let page = match outcome {
+            features::admin_logs::ListOutcome::Listed(page) => page,
+            features::admin_logs::ListOutcome::NoSession => return Err(no_session()),
+            features::admin_logs::ListOutcome::MustChangePassword => {
+                return Err(tonic::Status::permission_denied(MUST_CHANGE));
+            },
+            features::admin_logs::ListOutcome::Forbidden => {
+                return Err(tonic::Status::permission_denied(FORBIDDEN));
+            },
+        };
+        let logs = page
+            .logs
+            .into_iter()
+            .map(|entry| {
+                let request_body = kept::redact_logged_body(&entry.method, &entry.body);
+                let session = entry.session.map(|session| crate::proto::admin::AdminLogSession {
+                    id: *session.id,
+                    admin_public_id: session.admin_public_id.to_string(),
+                });
+                crate::proto::admin::AdminLog {
+                    id: *entry.id,
+                    session,
+                    method: entry.method.to_string(),
+                    request_body,
+                    commit: entry.commit.map(|commit| commit.as_str().to_owned()),
+                    trace_id: entry.trace_id.map(|trace| trace.as_bytes().to_vec()),
+                    at: Some(timestamp(entry.at)),
+                    response_code: entry.code.map(|code| i32::from(i16::from(code))),
+                }
+            })
+            .collect();
+        let next_after = page.next_after.map(|id| *id);
+        Ok(tonic::Response::new(crate::proto::admin::ListAdminLogsResponse { logs, next_after }))
+    }
 }
 
 #[must_use = "serve the admin routes with serve_with so in-flight audit logs finish"]

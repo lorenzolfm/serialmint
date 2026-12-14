@@ -42,10 +42,12 @@ pub enum PermissionMethod {
     ListPendingMelts,
     ListDeadMessages,
     ReviveMessage,
+    ListKeysets,
+    ListAdminLogs,
 }
 
 impl PermissionMethod {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 11] = [
         Self::GrantPermission,
         Self::RevokePermission,
         Self::ListPermissions,
@@ -55,6 +57,8 @@ impl PermissionMethod {
         Self::ListPendingMelts,
         Self::ListDeadMessages,
         Self::ReviveMessage,
+        Self::ListKeysets,
+        Self::ListAdminLogs,
     ];
 
     #[must_use]
@@ -69,6 +73,8 @@ impl PermissionMethod {
             Self::ListPendingMelts => "ListPendingMelts",
             Self::ListDeadMessages => "ListDeadMessages",
             Self::ReviveMessage => "ReviveMessage",
+            Self::ListKeysets => "ListKeysets",
+            Self::ListAdminLogs => "ListAdminLogs",
         }
     }
 
@@ -222,6 +228,33 @@ pub async fn grant_at_creation(
         ))
         .returning(crate::schema::admin_user_permissions::id)
         .get_one(connection)
+        .await
+}
+
+pub async fn grant_all_at_creation(
+    connection: &mut crate::WriteConnection<'_>,
+    admin_user_id: crate::types::AdminUserId,
+) -> Result<Vec<crate::types::AdminPermissionId>, crate::Error> {
+    let now = connection.now();
+    let rows: Vec<_> = PermissionMethod::ALL
+        .into_iter()
+        .map(|method| {
+            (
+                crate::schema::admin_user_permissions::admin_user_id.eq(admin_user_id),
+                crate::schema::admin_user_permissions::method.eq(method),
+                crate::schema::admin_user_permissions::granted_at.eq(now),
+                crate::schema::admin_user_permissions::granted_by_admin_user_id
+                    .eq(None::<crate::types::AdminUserId>),
+                crate::schema::admin_user_permissions::expires_at.eq(None::<time::OffsetDateTime>),
+            )
+        })
+        .collect();
+    let expected = u16::try_from(PermissionMethod::ALL.len())
+        .unwrap_or_else(|_| unreachable!("PermissionMethod::ALL fits in u16"));
+    diesel::insert_into(crate::schema::admin_user_permissions::table)
+        .values(rows)
+        .returning(crate::schema::admin_user_permissions::id)
+        .get_exact(connection, expected)
         .await
 }
 
