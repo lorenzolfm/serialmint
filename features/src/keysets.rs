@@ -199,19 +199,26 @@ impl CachedKeyset {
     }
 }
 
-fn assert_matching_immutable_fields(existing: CachedKeyset, incoming: CachedKeyset) {
-    assert_eq!(existing.id(), incoming.id());
-    assert_eq!(existing.unit(), incoming.unit());
-    assert_eq!(existing.derivation_index(), incoming.derivation_index());
-    assert_eq!(existing.input_fee_parts_per_thousand(), incoming.input_fee_parts_per_thousand());
-    assert_eq!(existing.created_at(), incoming.created_at());
-    if let (CachedKeyset::Inactive(existing_inactive), CachedKeyset::Inactive(incoming_inactive)) =
-        (existing, incoming)
-        && let (Some(existing_deactivated), Some(incoming_deactivated)) =
-            (existing_inactive.deactivated(), incoming_inactive.deactivated())
-    {
-        assert_eq!(existing_deactivated, incoming_deactivated);
-    }
+macro_rules! assert_matching_immutable_fields {
+    ($existing:expr, $incoming:expr) => {
+        assert_eq!($existing.id(), $incoming.id());
+        assert_eq!($existing.unit(), $incoming.unit());
+        assert_eq!($existing.derivation_index(), $incoming.derivation_index());
+        assert_eq!(
+            $existing.input_fee_parts_per_thousand(),
+            $incoming.input_fee_parts_per_thousand()
+        );
+        assert_eq!($existing.created_at(), $incoming.created_at());
+        if let (
+            CachedKeyset::Inactive(existing_inactive),
+            CachedKeyset::Inactive(incoming_inactive),
+        ) = ($existing, $incoming)
+            && let (Some(existing_deactivated), Some(incoming_deactivated)) =
+                (existing_inactive.deactivated(), incoming_inactive.deactivated())
+        {
+            assert_eq!(existing_deactivated, incoming_deactivated);
+        }
+    };
 }
 
 const fn needs_cache_update(existing: CachedKeyset, incoming: CachedKeyset) -> bool {
@@ -471,7 +478,7 @@ impl MintKeys {
             for &keyset in keysets {
                 let incoming = CachedKeyset::from_keyset(keyset);
                 if let Some(&existing) = metadata.get(&incoming.keyset_id()) {
-                    assert_matching_immutable_fields(existing, incoming);
+                    assert_matching_immutable_fields!(existing, incoming);
                     if needs_cache_update(existing, incoming) {
                         needs_write = true;
                         break;
@@ -522,7 +529,7 @@ impl MintKeys {
             match metadata.entry(incoming_id) {
                 std::collections::hash_map::Entry::Occupied(mut occupied) => {
                     let existing = *occupied.get();
-                    assert_matching_immutable_fields(existing, effective);
+                    assert_matching_immutable_fields!(existing, effective);
                     if needs_cache_update(existing, effective) {
                         occupied.insert(effective);
                     }
@@ -549,7 +556,7 @@ impl MintKeys {
         u64::try_from(
             tokio::time::Instant::now().saturating_duration_since(self.created_at).as_nanos(),
         )
-        .unwrap_or(u64::MAX - 1)
+        .unwrap_or(u64::MAX)
     }
 
     fn mark_active_metadata_fresh(&self) {
@@ -830,7 +837,7 @@ pub async fn keys_by_id(
     };
     let keys = mint_keys.keyset_for(&keyset).map_err(KeysError::Derivation)?;
     mint_keys.cache_metadata(&[keyset]);
-    if keyset.is_active() && mint_keys.is_cached_active(v2_id) {
+    if mint_keys.is_cached_active(v2_id) {
         mint_keys.mark_active_metadata_fresh();
     }
     Ok(KeysByIdOutcome::Found(KeysetWithKeys { keyset, keys }))
@@ -2039,6 +2046,7 @@ mod tests {
         };
 
         follower.mark_inactive_metadata(second.keyset_id());
+        assert!(!follower.active_metadata_is_fresh());
 
         let crate::keysets::KeysByIdOutcome::Found(demoted_loaded) = database::within(
             database::Budget::of(1),
@@ -2050,6 +2058,7 @@ mod tests {
         };
         assert!(!demoted_loaded.keyset.is_active());
         assert!(demoted_loaded.keyset.deactivated_at().is_some());
+        assert!(!follower.active_metadata_is_fresh());
 
         let crate::keysets::KeysByIdOutcome::Found(demoted_cached) = database::within(
             database::Budget::of(0),
