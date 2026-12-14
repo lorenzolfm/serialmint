@@ -1327,10 +1327,10 @@ async fn resolve_keyset_metadata_by_row_ids(
     database::Error,
 > {
     assert!(!pending_proofs.is_empty(), "a pending melt quote always holds its pending proofs");
-    let capacity = pending_proofs.len() + blank_outputs.len();
-    assert!(capacity <= crate::keysets::ARRAY_LENGTH_MAX_USIZE * 2);
-    let mut seen_row_ids = std::collections::HashSet::with_capacity(capacity);
-    let mut needed_row_ids = Vec::with_capacity(capacity);
+    assert!(pending_proofs.len() <= crate::keysets::ARRAY_LENGTH_MAX_USIZE);
+    assert!(blank_outputs.len() <= crate::keysets::ARRAY_LENGTH_MAX_USIZE);
+    let mut seen_row_ids = std::collections::HashSet::new();
+    let mut needed_row_ids = Vec::new();
     for proof in pending_proofs {
         let row_id = proof.keyset_row_id();
         if seen_row_ids.insert(row_id) {
