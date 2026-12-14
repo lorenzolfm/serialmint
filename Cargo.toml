@@ -6,6 +6,9 @@ description = "Bolt11 Cashu mint"
 repository = "https://github.com/lorenzolfm/serialmint"
 publish = false
 
+[features]
+testing = []
+
 [dependencies]
 axum = { workspace = true, features = ["tokio"] }
 base64 = { workspace = true }
@@ -56,12 +59,14 @@ deadpool = { workspace = true, features = ["managed"] }
 diesel = { workspace = true }
 flate2 = { workspace = true }
 futures-util = { workspace = true }
+handlers = { workspace = true, features = ["testing"] }
 lightning-invoice = { workspace = true }
 opentelemetry = { workspace = true, features = ["trace"] }
 opentelemetry-proto = { workspace = true }
 opentelemetry_sdk = { workspace = true, features = ["testing"] }
 proptest = { workspace = true }
 seal = { workspace = true, features = ["testing"] }
+serialmint = { path = ".", features = ["testing"] }
 sha2 = { workspace = true }
 tokio = { workspace = true, features = ["io-util", "process", "test-util", "time"] }
 tokio-postgres = { workspace = true }
