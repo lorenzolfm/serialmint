@@ -237,9 +237,22 @@ pub enum Opened<W: Watch> {
 }
 
 #[must_use]
+pub enum OpenedMany<W: Watch> {
+    Watching(Vec<(W::Value, Watcher<W>)>),
+    NotFound,
+    Refused(Refused),
+}
+
+#[must_use]
 pub struct Permit<W: Watch> {
     hub: Hub<W>,
     permit: tokio::sync::OwnedSemaphorePermit,
+}
+
+#[must_use]
+pub struct Permits<W: Watch> {
+    hub: Hub<W>,
+    permits: Vec<tokio::sync::OwnedSemaphorePermit>,
 }
 
 impl<W: Watch> Permit<W> {
@@ -279,6 +292,66 @@ impl<W: Watch> Permit<W> {
     }
 }
 
+impl<W: Watch> Permits<W> {
+    pub async fn open_many(
+        self,
+        database: &database::Pool,
+        keys: Vec<W::Key>,
+    ) -> Result<OpenedMany<W>, database::Error> {
+        let Self { hub, permits } = self;
+        assert_eq!(keys.len(), permits.len(), "{} keys for {} permits", keys.len(), permits.len());
+        assert!(keys.len() <= READ_KEYS_MAX, "{} keys", keys.len());
+        let mut seen = std::collections::HashSet::with_capacity(keys.len());
+        assert!(keys.iter().all(|key| seen.insert(key)), "open_many requires unique keys");
+        if hub.0.bounds.stop.is_closed() {
+            return Ok(OpenedMany::Refused(Refused::Stopping));
+        }
+        if keys.is_empty() {
+            return Ok(OpenedMany::Watching(Vec::new()));
+        }
+        let mut subscriptions = Vec::with_capacity(keys.len());
+        for (key, permit) in keys.iter().cloned().zip(permits) {
+            subscriptions.push(hub.subscribe(key, permit));
+        }
+        let read_keys = keys.clone();
+        let mut values =
+            database.read(async move |connection| W::read(connection, &read_keys).await).await?;
+        let mut missing = false;
+        let mut matched = Vec::with_capacity(keys.len());
+        for key in &keys {
+            let found = values.iter().position(|(found, _)| found == key);
+            match found.map(|index| values.swap_remove(index).1) {
+                Some(versioned) => matched.push(versioned),
+                None => missing = true,
+            }
+        }
+        let asked = keys.len();
+        assert!(values.is_empty(), "a read of {asked} keys gave one that it wasn't asked for");
+        if missing {
+            return Ok(OpenedMany::NotFound);
+        }
+        let held = hub.0.lock();
+        for (key, versioned) in keys.iter().zip(matched) {
+            let Some(sender) = held.sender(key) else {
+                unreachable!("a key is held while it has a watcher: {key:?}");
+            };
+            offer(sender, Some(versioned));
+        }
+        drop(held);
+        let mut opened = Vec::with_capacity(subscriptions.len());
+        for mut subscription in subscriptions {
+            let first = match &*subscription.receiver().borrow_and_update() {
+                Slot::Present(first) => first.clone(),
+                Slot::Gone => return Ok(OpenedMany::NotFound),
+                Slot::Unread => unreachable!("an offer of a value leaves one held"),
+            };
+            let sent = Sent::after_sending::<W>(&first, hub.0.bounds.idle_max);
+            opened.push((first.value, Watcher { subscription, sent }));
+        }
+        Ok(OpenedMany::Watching(opened))
+    }
+}
+
 impl<W: Watch> Hub<W> {
     #[cfg(feature = "testing")]
     #[must_use]
@@ -298,6 +371,29 @@ impl<W: Watch> Hub<W> {
         Ok(Permit { hub: self.clone(), permit })
     }
 
+    pub fn reserve_many(&self, count: usize) -> Result<Permits<W>, Refused> {
+        assert!(count <= READ_KEYS_MAX, "{count} keys");
+        let bounds = &self.0.bounds;
+        if bounds.stop.is_closed() {
+            return Err(Refused::Stopping);
+        }
+        let count_u32 =
+            u32::try_from(count).unwrap_or_else(|_| unreachable!("READ_KEYS_MAX fits in u32"));
+        let Ok(mut batch) =
+            std::sync::Arc::clone(&bounds.streams).try_acquire_many_owned(count_u32)
+        else {
+            return Err(Refused::Full);
+        };
+        let mut permits = Vec::with_capacity(count);
+        for _ in 0..count {
+            let permit = batch
+                .split(1)
+                .unwrap_or_else(|| unreachable!("acquired count permits from semaphore"));
+            permits.push(permit);
+        }
+        Ok(Permits { hub: self.clone(), permits })
+    }
+
     pub async fn open(
         &self,
         database: &database::Pool,
@@ -306,6 +402,17 @@ impl<W: Watch> Hub<W> {
         match self.reserve() {
             Ok(permit) => permit.open(database, key).await,
             Err(refused) => Ok(Opened::Refused(refused)),
+        }
+    }
+
+    pub async fn open_many(
+        &self,
+        database: &database::Pool,
+        keys: Vec<W::Key>,
+    ) -> Result<OpenedMany<W>, database::Error> {
+        match self.reserve_many(keys.len()) {
+            Ok(permits) => permits.open_many(database, keys).await,
+            Err(refused) => Ok(OpenedMany::Refused(refused)),
         }
     }
 
@@ -864,5 +971,83 @@ mod tests {
         assert!(matches!(full.reserve(), Err(crate::watch::Refused::Stopping)));
         assert!(matches!(other.reserve(), Err(crate::watch::Refused::Stopping)));
         drop(other_held);
+    }
+
+    #[tokio::test]
+    async fn open_many_opens_up_to_read_keys_max_in_one_transaction() {
+        let count = i32::try_from(crate::watch::READ_KEYS_MAX).unwrap();
+        let (_test_database, database) = setup(count).await;
+        let capacity = std::num::NonZeroUsize::new(crate::watch::READ_KEYS_MAX).unwrap();
+        let mut builder = crate::watch::Builder::bounded(capacity, crate::watch::IDLE_MAX);
+        let hub = builder.hub::<Counted>();
+        let watches = builder.build();
+
+        let requested: Vec<i32> = (1..=count).rev().collect();
+        let opened =
+            database::within(database::Budget::of(1), hub.open_many(&database, requested.clone()))
+                .await
+                .unwrap();
+        let crate::watch::OpenedMany::Watching(streams) = opened else {
+            panic!("expected OpenedMany::Watching");
+        };
+        assert_eq!(streams.len(), crate::watch::READ_KEYS_MAX);
+        assert!(streams.iter().all(|(value, _)| *value == 0));
+        assert_eq!(keys(&hub), crate::watch::READ_KEYS_MAX);
+        assert!(matches!(hub.reserve_many(1), Err(crate::watch::Refused::Full)));
+
+        drop(streams);
+        assert_eq!(keys(&hub), 0);
+        drop(hub.reserve_many(crate::watch::READ_KEYS_MAX).unwrap());
+        drop(watches);
+    }
+
+    #[tokio::test]
+    async fn open_many_drops_all_permits_and_keys_when_any_key_is_missing() {
+        let (_test_database, database) = setup(2).await;
+        let capacity = std::num::NonZeroUsize::new(3).unwrap();
+        let mut builder = crate::watch::Builder::bounded(capacity, crate::watch::IDLE_MAX);
+        let hub = builder.hub::<Counted>();
+        let watches = builder.build();
+
+        let opened =
+            database::within(database::Budget::of(1), hub.open_many(&database, vec![1, 999, 2]))
+                .await
+                .unwrap();
+        assert!(matches!(opened, crate::watch::OpenedMany::NotFound));
+        assert_eq!(keys(&hub), 0);
+        drop(hub.reserve_many(3).unwrap());
+        drop(watches);
+    }
+
+    #[tokio::test]
+    async fn reserve_many_refuses_full_and_stopping_without_touching_database() {
+        let capacity = std::num::NonZeroUsize::new(2).unwrap();
+        let mut builder = crate::watch::Builder::bounded(capacity, crate::watch::IDLE_MAX);
+        let hub = builder.hub::<Counted>();
+        let watches = builder.build();
+        let unreachable_database = database::testing::pool(
+            "postgres://serialmint@127.0.0.1:1/serialmint",
+            std::num::NonZeroU16::MIN,
+            CONNECTION_WAIT_MAX,
+        )
+        .unwrap();
+
+        let held = hub.reserve().unwrap();
+        assert!(matches!(hub.reserve_many(2), Err(crate::watch::Refused::Full)));
+        let refused = hub.open_many(&unreachable_database, vec![1, 2]).await.unwrap();
+        assert!(matches!(refused, crate::watch::OpenedMany::Refused(crate::watch::Refused::Full)));
+
+        drop(held);
+        let permits = hub.reserve_many(2).unwrap();
+        assert!(matches!(hub.reserve_many(1), Err(crate::watch::Refused::Full)));
+        drop(permits);
+
+        drop(watches);
+        assert!(matches!(hub.reserve_many(1), Err(crate::watch::Refused::Stopping)));
+        let stopping = hub.open_many(&unreachable_database, vec![1]).await.unwrap();
+        assert!(matches!(
+            stopping,
+            crate::watch::OpenedMany::Refused(crate::watch::Refused::Stopping)
+        ));
     }
 }

@@ -1234,6 +1234,14 @@ pub async fn watch_proof_state(
     hub.open(database, hashed_secret).await
 }
 
+pub async fn watch_proof_states(
+    database: &database::Pool,
+    hub: &crate::watch::Hub<ProofStateWatch>,
+    hashed_secrets: Vec<cashu::Point>,
+) -> Result<crate::watch::OpenedMany<ProofStateWatch>, database::Error> {
+    hub.open_many(database, hashed_secrets).await
+}
+
 pub async fn check_state(
     database: &database::Pool,
     hashed_secrets: QueryBatch<cashu::Point>,
