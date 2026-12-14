@@ -92,6 +92,8 @@ pub struct PendingMeltsChecked {
     pub end: crate::cron::JobEnd,
 }
 
+pub const PENDING_TRACK_CONCURRENCY_MAX: u16 = 16;
+
 pub const SETTLE_PENDING_MELTS: crate::cron::Cron = crate::cron::Cron::new(
     "settle-pending-melts",
     std::time::Duration::from_secs(10),
@@ -120,6 +122,24 @@ pub const SETTLE_PENDING_MELTS: crate::cron::Cron = crate::cron::Cron::new(
     },
 );
 
+const _: () = assert!(PENDING_TRACK_CONCURRENCY_MAX > 0);
+const _: () =
+    assert!(PENDING_TRACK_CONCURRENCY_MAX <= features::melt::PENDING_SETTLE_BATCH_MAX.get());
+const _: () = {
+    let waves =
+        features::melt::PENDING_SETTLE_BATCH_MAX.get().div_ceil(PENDING_TRACK_CONCURRENCY_MAX);
+    let mut total = std::time::Duration::ZERO;
+    let mut wave = 0_u16;
+    while wave < waves {
+        total = match total.checked_add(crate::lightning::TRACK_PAYMENT_TIMEOUT_MAX) {
+            Some(sum) => sum,
+            None => panic!("pending melt tracking timeout overflowed"),
+        };
+        wave += 1;
+    }
+    assert!(total.as_nanos() < SETTLE_PENDING_MELTS.timeout().get().as_nanos());
+};
+
 pub async fn settle_pending_melts_once(
     context: &crate::cron::Context,
     stop: &stop::Stop,
@@ -140,19 +160,55 @@ pub async fn settle_pending_melts_once(
         features::melt::PENDING_SETTLE_BATCH_MAX,
     )
     .await?;
+    if stop.is_closed() {
+        return Ok(PendingMeltsChecked {
+            settled: 0,
+            failed: 0,
+            still_pending: 0,
+            end: crate::cron::JobEnd::Interrupted,
+        });
+    }
+    let mut pending = pending.into_iter();
+    let mut in_flight = tokio::task::JoinSet::new();
+    for melt in pending.by_ref().take(usize::from(PENDING_TRACK_CONCURRENCY_MAX)) {
+        let lightning = std::sync::Arc::clone(&context.lightning);
+        in_flight.spawn(async move {
+            let tracked = lightning.track_payment(melt.payment_hash).await;
+            (melt, tracked)
+        });
+    }
     let mut settled = 0_usize;
     let mut failed = 0_usize;
     let mut still_pending = 0_usize;
-    for melt in pending {
-        if stop.is_closed() {
-            return Ok(PendingMeltsChecked {
-                settled,
-                failed,
-                still_pending,
-                end: crate::cron::JobEnd::Interrupted,
+    while !in_flight.is_empty() {
+        let joined = tokio::select! {
+            biased;
+            () = stop.closed() => {
+                in_flight.abort_all();
+                return Ok(PendingMeltsChecked {
+                    settled,
+                    failed,
+                    still_pending,
+                    end: crate::cron::JobEnd::Interrupted,
+                });
+            },
+            joined = in_flight.join_next() => joined,
+        };
+        let Some(joined) = joined else {
+            break;
+        };
+        if let Some(next_melt) = pending.next() {
+            let lightning = std::sync::Arc::clone(&context.lightning);
+            in_flight.spawn(async move {
+                let tracked = lightning.track_payment(next_melt.payment_hash).await;
+                (next_melt, tracked)
             });
         }
-        match context.lightning.track_payment(melt.payment_hash).await {
+        let (melt, tracked) = match joined {
+            Ok(outcome) => outcome,
+            Err(error) => return Err(error.into()),
+        };
+        match tracked {
             Ok(crate::lightning::PaymentState::Succeeded { preimage, fee_paid_satoshis }) => {
                 match features::melt::settled(
                     &pool,
@@ -716,5 +772,647 @@ mod tests {
                 .unwrap(),
             features::mint::FindQuoteOutcome::NotFound
         ));
+    }
+
+    #[derive(Clone)]
+    enum TrackPlan {
+        Immediate(crate::lightning::PaymentState),
+        Delayed { delay: std::time::Duration, state: crate::lightning::PaymentState },
+        Gated { gate: tokio::sync::watch::Receiver<bool>, state: crate::lightning::PaymentState },
+        Hang,
+    }
+
+    struct StubLightning {
+        plans: std::collections::HashMap<database::queries::mint_quotes::PaymentHash, TrackPlan>,
+        in_flight: std::sync::atomic::AtomicUsize,
+        peak_in_flight: std::sync::atomic::AtomicUsize,
+        started: std::sync::atomic::AtomicUsize,
+        cancelled: std::sync::atomic::AtomicUsize,
+        on_start: tokio::sync::Notify,
+        on_cancel: tokio::sync::Notify,
+    }
+
+    impl StubLightning {
+        fn new(
+            plans: std::collections::HashMap<
+                database::queries::mint_quotes::PaymentHash,
+                TrackPlan,
+            >,
+        ) -> Self {
+            Self {
+                plans,
+                in_flight: std::sync::atomic::AtomicUsize::new(0),
+                peak_in_flight: std::sync::atomic::AtomicUsize::new(0),
+                started: std::sync::atomic::AtomicUsize::new(0),
+                cancelled: std::sync::atomic::AtomicUsize::new(0),
+                on_start: tokio::sync::Notify::new(),
+                on_cancel: tokio::sync::Notify::new(),
+            }
+        }
+
+        fn peak_in_flight(&self) -> usize {
+            self.peak_in_flight.load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        async fn wait_started(&self, target: usize) {
+            loop {
+                let notified = self.on_start.notified();
+                if self.started.load(std::sync::atomic::Ordering::SeqCst) >= target {
+                    return;
+                }
+                notified.await;
+            }
+        }
+
+        async fn wait_cancelled(&self, target: usize) {
+            loop {
+                let notified = self.on_cancel.notified();
+                if self.cancelled.load(std::sync::atomic::Ordering::SeqCst) >= target {
+                    return;
+                }
+                notified.await;
+            }
+        }
+    }
+
+    struct TrackGuard<'client> {
+        lightning: &'client StubLightning,
+        completed: bool,
+    }
+
+    impl Drop for TrackGuard<'_> {
+        fn drop(&mut self) {
+            self.lightning.in_flight.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            if !self.completed {
+                self.lightning.cancelled.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                self.lightning.on_cancel.notify_waiters();
+            }
+        }
+    }
+
+    impl crate::lightning::Lightning for StubLightning {
+        fn add_invoice<'client>(
+            &'client self,
+            _request: crate::lightning::InvoiceRequest,
+        ) -> std::pin::Pin<
+            Box<
+                dyn Future<
+                        Output = Result<
+                            crate::lightning::AddInvoiceOutcome,
+                            crate::lightning::LightningError,
+                        >,
+                    > + Send
+                    + 'client,
+            >,
+        > {
+            Box::pin(async {
+                Err(crate::lightning::LightningError::Rpc("unused in melt test".to_owned()))
+            })
+        }
+
+        fn settled_invoices_after<'client>(
+            &'client self,
+            _settle_index: u64,
+        ) -> std::pin::Pin<
+            Box<
+                dyn Future<
+                        Output = Result<
+                            crate::lightning::SettledInvoices,
+                            crate::lightning::LightningError,
+                        >,
+                    > + Send
+                    + 'client,
+            >,
+        > {
+            Box::pin(async {
+                Err(crate::lightning::LightningError::Rpc("unused in melt test".to_owned()))
+            })
+        }
+
+        fn track_payment<'client>(
+            &'client self,
+            payment_hash: database::queries::mint_quotes::PaymentHash,
+        ) -> std::pin::Pin<
+            Box<
+                dyn Future<
+                        Output = Result<
+                            crate::lightning::PaymentState,
+                            crate::lightning::LightningError,
+                        >,
+                    > + Send
+                    + 'client,
+            >,
+        > {
+            Box::pin(async move {
+                let active = self.in_flight.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                self.peak_in_flight.fetch_max(active, std::sync::atomic::Ordering::SeqCst);
+                self.started.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                self.on_start.notify_waiters();
+                let mut guard = TrackGuard { lightning: self, completed: false };
+                let outcome = match self.plans.get(&payment_hash).cloned() {
+                    Some(TrackPlan::Immediate(state)) => Ok(state),
+                    Some(TrackPlan::Delayed { delay, state }) => {
+                        tokio::time::sleep(delay).await;
+                        Ok(state)
+                    },
+                    Some(TrackPlan::Gated { mut gate, state }) => {
+                        if gate.wait_for(|released| *released).await.is_ok() {
+                            Ok(state)
+                        } else {
+                            Ok(crate::lightning::PaymentState::Unknown)
+                        }
+                    },
+                    Some(TrackPlan::Hang) => std::future::pending().await,
+                    None => Ok(crate::lightning::PaymentState::Unknown),
+                };
+                guard.completed = true;
+                outcome
+            })
+        }
+
+        fn pay_invoice<'client>(
+            &'client self,
+            _request: crate::lightning::PayInvoiceRequest,
+        ) -> std::pin::Pin<
+            Box<
+                dyn Future<
+                        Output = Result<
+                            crate::lightning::PaymentOutcome,
+                            crate::lightning::LightningError,
+                        >,
+                    > + Send
+                    + 'client,
+            >,
+        > {
+            Box::pin(async {
+                Err(crate::lightning::LightningError::Rpc("unused in melt test".to_owned()))
+            })
+        }
+
+        fn subscribe_settled<'client>(
+            &'client self,
+            _settle_index: u64,
+        ) -> std::pin::Pin<
+            Box<
+                dyn Future<
+                        Output = Result<
+                            crate::lightning::SettledStream,
+                            crate::lightning::LightningError,
+                        >,
+                    > + Send
+                    + 'client,
+            >,
+        > {
+            Box::pin(async {
+                Err(crate::lightning::LightningError::Rpc("unused in melt test".to_owned()))
+            })
+        }
+
+        fn channel_balance_satoshis<'client>(
+            &'client self,
+        ) -> std::pin::Pin<
+            Box<
+                dyn Future<Output = Result<u64, crate::lightning::LightningError>> + Send + 'client,
+            >,
+        > {
+            Box::pin(async {
+                Err(crate::lightning::LightningError::Rpc("unused in melt test".to_owned()))
+            })
+        }
+    }
+
+    fn test_melt_invoice(
+        preimage: database::queries::melt_quotes::PaymentPreimage,
+        timestamp_seconds: u64,
+    ) -> String {
+        use bitcoin::hashes::Hash as _;
+
+        let secp = bitcoin::secp256k1::Secp256k1::new();
+        let secret_key = bitcoin::secp256k1::SecretKey::from_slice(&[0x33; 32]).unwrap();
+        let payment_hash =
+            bitcoin::hashes::sha256::Hash::from_slice(preimage.payment_hash().as_bytes()).unwrap();
+        lightning_invoice::InvoiceBuilder::new(lightning_invoice::Currency::Regtest)
+            .description("pending melt test".to_owned())
+            .payment_hash(payment_hash)
+            .payment_secret(lightning_invoice::PaymentSecret([0x55; 32]))
+            .duration_since_epoch(std::time::Duration::from_secs(timestamp_seconds))
+            .expiry_time(std::time::Duration::from_secs(3600))
+            .min_final_cltv_expiry_delta(144)
+            .amount_milli_satoshis(10_000)
+            .build_signed(|hash| secp.sign_ecdsa_recoverable(hash, &secret_key))
+            .unwrap()
+            .to_string()
+    }
+
+    fn test_proof(
+        mint_keys: &features::keysets::MintKeys,
+        keyset: &database::queries::keysets::ActiveKeyset,
+        amount: u64,
+        label: &str,
+    ) -> features::swap::ProofInput {
+        let derived = mint_keys.active_keyset_for(keyset).unwrap();
+        let amount = database::queries::Denomination::new(amount).unwrap();
+        let secret_key = derived.secret_key(amount);
+        let secret_text = format!("cron-melt-proof-{label}");
+        let secret = database::queries::proofs::ProofSecret::try_from(secret_text.clone()).unwrap();
+        let hashed_secret = cashu::hash_to_curve(secret_text.as_bytes()).unwrap();
+        let signature = cashu::sign(secret_key, &hashed_secret);
+        features::swap::ProofInput {
+            amount,
+            keyset_id: keyset.keyset_id().get(),
+            secret,
+            signature,
+            witness: None,
+        }
+    }
+
+    struct SeededMelt {
+        quote_id: features::melt::MeltQuoteId,
+        payment_hash: database::queries::mint_quotes::PaymentHash,
+        preimage: database::queries::melt_quotes::PaymentPreimage,
+    }
+
+    async fn seed_pending_melts(
+        pool: &database::Pool,
+        mint_keys: &std::sync::Arc<features::keysets::MintKeys>,
+        current: &std::sync::atomic::AtomicI64,
+        start_unix: i64,
+        count: usize,
+    ) -> Vec<SeededMelt> {
+        let booted =
+            database::within(database::Budget::of(1), features::keysets::boot(pool, mint_keys))
+                .await
+                .unwrap();
+        let features::keysets::BootOutcome::CreatedInitial(keyset) = booted else {
+            panic!("expected CreatedInitial keyset");
+        };
+        let mut seeded = Vec::with_capacity(count);
+        for index in 0..count {
+            let offset = i64::try_from(index).unwrap();
+            let now = start_unix + offset;
+            current.store(now, std::sync::atomic::Ordering::SeqCst);
+            let mut preimage_bytes = [0x40_u8; 32];
+            let index_u64 = u64::try_from(index + 1).unwrap();
+            preimage_bytes[24..32].copy_from_slice(&index_u64.to_be_bytes());
+            let preimage = database::queries::melt_quotes::PaymentPreimage::new(preimage_bytes);
+            let payment_hash = preimage.payment_hash();
+            let invoice = test_melt_invoice(preimage, u64::try_from(now).unwrap());
+            let features::melt::QuoteOutcome::Quoted { quote_id, .. } = database::within(
+                database::Budget::of(1),
+                features::melt::quote(
+                    pool,
+                    database::queries::keysets::MintUnit::Sat,
+                    invoice,
+                    None,
+                ),
+            )
+            .await
+            .unwrap() else {
+                panic!("expected quoted melt outcome");
+            };
+            let proof_8 = test_proof(mint_keys, &keyset, 8, &format!("{index}-8"));
+            let proof_4 = test_proof(mint_keys, &keyset, 4, &format!("{index}-4"));
+            let sent = database::within(
+                database::Budget::of(1),
+                features::melt::melt(pool, mint_keys, quote_id, vec![proof_8, proof_4], Vec::new()),
+            )
+            .await
+            .unwrap();
+            assert!(matches!(sent, features::melt::MeltOutcome::Sent { .. }));
+            seeded.push(SeededMelt { quote_id, payment_hash, preimage });
+        }
+        let stale_unix = start_unix
+            + i64::try_from(count).unwrap()
+            + i64::try_from(features::melt::PENDING_SETTLE_AGE.as_secs()).unwrap()
+            + 30;
+        current.store(stale_unix, std::sync::atomic::Ordering::SeqCst);
+        seeded
+    }
+
+    #[tokio::test]
+    async fn pending_melts_settle_behind_stalled_payments_within_concurrency_cap() {
+        const START_UNIX: i64 = 1_762_700_000;
+        const STALLED_COUNT: usize = 4;
+        const HEALTHY_COUNT: usize = 16;
+        let test_database = database::testing::test_database().await;
+        let current = std::sync::Arc::new(std::sync::atomic::AtomicI64::new(START_UNIX));
+        let current_for_clock = std::sync::Arc::clone(&current);
+        let clock = std::sync::Arc::new(move || {
+            time::OffsetDateTime::from_unix_timestamp(
+                current_for_clock.load(std::sync::atomic::Ordering::SeqCst),
+            )
+            .unwrap()
+        });
+        let (database, _close) = database_runtime::Database::build_with_clock(
+            test_database.database_url(),
+            database_runtime::PoolOptions::new(
+                "crons-melt-fanout-test",
+                std::num::NonZeroU16::new(4).unwrap(),
+                database::WaitTimeout::new(std::time::Duration::from_secs(10)).unwrap(),
+            ),
+            clock,
+            database::Budgeting::Required,
+        );
+        let pool = database.pool();
+        let mint_keys =
+            std::sync::Arc::new(features::keysets::MintKeys::new(cashu::testing::seed()).unwrap());
+        let melts = seed_pending_melts(
+            &pool,
+            &mint_keys,
+            &current,
+            START_UNIX,
+            STALLED_COUNT + HEALTHY_COUNT,
+        )
+        .await;
+
+        let (release_tx, release_rx) = tokio::sync::watch::channel(false);
+        let mut plans = std::collections::HashMap::new();
+        for (index, melt) in melts.iter().enumerate() {
+            if index < STALLED_COUNT {
+                plans.insert(
+                    melt.payment_hash,
+                    TrackPlan::Gated {
+                        gate: release_rx.clone(),
+                        state: crate::lightning::PaymentState::InFlight,
+                    },
+                );
+            } else {
+                plans.insert(
+                    melt.payment_hash,
+                    TrackPlan::Delayed {
+                        delay: std::time::Duration::from_millis(25),
+                        state: crate::lightning::PaymentState::Succeeded {
+                            preimage: melt.preimage,
+                            fee_paid_satoshis: 1,
+                        },
+                    },
+                );
+            }
+        }
+        let lightning = std::sync::Arc::new(StubLightning::new(plans));
+        let cloned_lightning = std::sync::Arc::clone(&lightning);
+        let lightning_client: std::sync::Arc<dyn crate::lightning::Lightning> = cloned_lightning;
+        let context = crate::cron::Context {
+            database: database.clone(),
+            lightning: lightning_client,
+            mint_keys: std::sync::Arc::clone(&mint_keys),
+        };
+        let (stop, _guard) = stop::new();
+
+        let task = tokio::spawn(async move {
+            database::within(
+                database::Budget::of(1 + features::melt::PENDING_SETTLE_BATCH_MAX.get()),
+                crate::crons::settle_pending_melts_once(
+                    &context,
+                    &stop,
+                    features::melt::PENDING_SETTLE_AGE,
+                ),
+            )
+            .await
+        });
+
+        let healthy_ids: Vec<features::melt::MeltQuoteId> =
+            melts[STALLED_COUNT..].iter().map(|melt| melt.quote_id).collect();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let mut all_paid = true;
+                for quote_id in &healthy_ids {
+                    let found = database::within(
+                        database::Budget::of(1),
+                        features::melt::find_quote(&pool, *quote_id),
+                    )
+                    .await
+                    .unwrap();
+                    let is_paid = matches!(
+                        found,
+                        features::melt::FindQuoteOutcome::Found(snapshot)
+                            if matches!(
+                                snapshot.quote.state(),
+                                database::queries::melt_quotes::MeltQuoteState::Paid { .. }
+                            )
+                    );
+                    if !is_paid {
+                        all_paid = false;
+                        break;
+                    }
+                }
+                if all_paid {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        assert!(!task.is_finished());
+        let peak = lightning.peak_in_flight();
+        assert!(peak > 1, "expected concurrent tracking, observed peak {peak}");
+        assert!(
+            peak <= usize::from(crate::crons::PENDING_TRACK_CONCURRENCY_MAX),
+            "peak concurrency {peak} exceeded cap {}",
+            crate::crons::PENDING_TRACK_CONCURRENCY_MAX
+        );
+
+        release_tx.send(true).unwrap();
+        let checked = task.await.unwrap().unwrap();
+        assert_eq!(
+            checked,
+            crate::crons::PendingMeltsChecked {
+                settled: HEALTHY_COUNT,
+                failed: 0,
+                still_pending: STALLED_COUNT,
+                end: crate::cron::JobEnd::Finished,
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn stop_cancels_in_flight_pending_melt_tracking_tasks() {
+        const START_UNIX: i64 = 1_762_710_000;
+        const STALLED_COUNT: usize = 4;
+        let test_database = database::testing::test_database().await;
+        let current = std::sync::Arc::new(std::sync::atomic::AtomicI64::new(START_UNIX));
+        let current_for_clock = std::sync::Arc::clone(&current);
+        let clock = std::sync::Arc::new(move || {
+            time::OffsetDateTime::from_unix_timestamp(
+                current_for_clock.load(std::sync::atomic::Ordering::SeqCst),
+            )
+            .unwrap()
+        });
+        let (database, _close) = database_runtime::Database::build_with_clock(
+            test_database.database_url(),
+            database_runtime::PoolOptions::new(
+                "crons-melt-cancel-test",
+                std::num::NonZeroU16::new(2).unwrap(),
+                database::WaitTimeout::new(std::time::Duration::from_secs(10)).unwrap(),
+            ),
+            clock,
+            database::Budgeting::Required,
+        );
+        let pool = database.pool();
+        let mint_keys =
+            std::sync::Arc::new(features::keysets::MintKeys::new(cashu::testing::seed()).unwrap());
+        let melts =
+            seed_pending_melts(&pool, &mint_keys, &current, START_UNIX, STALLED_COUNT).await;
+
+        let plans = melts.iter().map(|melt| (melt.payment_hash, TrackPlan::Hang)).collect();
+        let lightning = std::sync::Arc::new(StubLightning::new(plans));
+        let cloned_lightning = std::sync::Arc::clone(&lightning);
+        let lightning_client: std::sync::Arc<dyn crate::lightning::Lightning> = cloned_lightning;
+        let context = crate::cron::Context {
+            database: database.clone(),
+            lightning: lightning_client,
+            mint_keys: std::sync::Arc::clone(&mint_keys),
+        };
+        let (stop, guard) = stop::new();
+
+        let task = tokio::spawn(async move {
+            database::within(
+                database::Budget::of(1 + features::melt::PENDING_SETTLE_BATCH_MAX.get()),
+                crate::crons::settle_pending_melts_once(
+                    &context,
+                    &stop,
+                    features::melt::PENDING_SETTLE_AGE,
+                ),
+            )
+            .await
+        });
+
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            lightning.wait_started(STALLED_COUNT),
+        )
+        .await
+        .unwrap();
+
+        drop(guard);
+        let checked = tokio::time::timeout(std::time::Duration::from_secs(2), task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            checked,
+            crate::crons::PendingMeltsChecked {
+                settled: 0,
+                failed: 0,
+                still_pending: 0,
+                end: crate::cron::JobEnd::Interrupted,
+            }
+        );
+
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            lightning.wait_cancelled(STALLED_COUNT),
+        )
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn concurrent_pending_melt_tracking_outperforms_sequential_baseline() {
+        use crate::lightning::Lightning as _;
+
+        const START_UNIX: i64 = 1_762_720_000;
+        const STALLED_COUNT: usize = 8;
+        const HEALTHY_COUNT: usize = 4;
+        const STALL_DELAY: std::time::Duration = std::time::Duration::from_millis(120);
+        let test_database = database::testing::test_database().await;
+        let current = std::sync::Arc::new(std::sync::atomic::AtomicI64::new(START_UNIX));
+        let current_for_clock = std::sync::Arc::clone(&current);
+        let clock = std::sync::Arc::new(move || {
+            time::OffsetDateTime::from_unix_timestamp(
+                current_for_clock.load(std::sync::atomic::Ordering::SeqCst),
+            )
+            .unwrap()
+        });
+        let (database, _close) = database_runtime::Database::build_with_clock(
+            test_database.database_url(),
+            database_runtime::PoolOptions::new(
+                "crons-melt-latency-test",
+                std::num::NonZeroU16::new(2).unwrap(),
+                database::WaitTimeout::new(std::time::Duration::from_secs(10)).unwrap(),
+            ),
+            clock,
+            database::Budgeting::Required,
+        );
+        let pool = database.pool();
+        let mint_keys =
+            std::sync::Arc::new(features::keysets::MintKeys::new(cashu::testing::seed()).unwrap());
+        let melts = seed_pending_melts(
+            &pool,
+            &mint_keys,
+            &current,
+            START_UNIX,
+            STALLED_COUNT + HEALTHY_COUNT,
+        )
+        .await;
+
+        let mut plans = std::collections::HashMap::new();
+        for (index, melt) in melts.iter().enumerate() {
+            if index < STALLED_COUNT {
+                plans.insert(
+                    melt.payment_hash,
+                    TrackPlan::Delayed {
+                        delay: STALL_DELAY,
+                        state: crate::lightning::PaymentState::InFlight,
+                    },
+                );
+            } else {
+                plans.insert(
+                    melt.payment_hash,
+                    TrackPlan::Immediate(crate::lightning::PaymentState::Succeeded {
+                        preimage: melt.preimage,
+                        fee_paid_satoshis: 1,
+                    }),
+                );
+            }
+        }
+        let lightning = std::sync::Arc::new(StubLightning::new(plans));
+
+        let baseline_start = tokio::time::Instant::now();
+        for melt in &melts {
+            let state = lightning.track_payment(melt.payment_hash).await.unwrap();
+            assert!(!matches!(state, crate::lightning::PaymentState::Unknown));
+        }
+        let sequential_elapsed = baseline_start.elapsed();
+
+        let cloned_lightning = std::sync::Arc::clone(&lightning);
+        let lightning_client: std::sync::Arc<dyn crate::lightning::Lightning> = cloned_lightning;
+        let context = crate::cron::Context {
+            database: database.clone(),
+            lightning: lightning_client,
+            mint_keys: std::sync::Arc::clone(&mint_keys),
+        };
+        let (stop, _guard) = stop::new();
+
+        let concurrent_start = tokio::time::Instant::now();
+        let checked = database::within(
+            database::Budget::of(1 + features::melt::PENDING_SETTLE_BATCH_MAX.get()),
+            crate::crons::settle_pending_melts_once(
+                &context,
+                &stop,
+                features::melt::PENDING_SETTLE_AGE,
+            ),
+        )
+        .await
+        .unwrap();
+        let concurrent_elapsed = concurrent_start.elapsed();
+
+        assert_eq!(
+            checked,
+            crate::crons::PendingMeltsChecked {
+                settled: HEALTHY_COUNT,
+                failed: 0,
+                still_pending: STALLED_COUNT,
+                end: crate::cron::JobEnd::Finished,
+            }
+        );
+        assert!(
+            concurrent_elapsed * 2 < sequential_elapsed,
+            "expected concurrent tracking ({concurrent_elapsed:?}) to beat sequential baseline \
+             ({sequential_elapsed:?}) by more than 2x"
+        );
     }
 }

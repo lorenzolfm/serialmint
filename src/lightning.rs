@@ -52,6 +52,12 @@ pub const SUBSCRIBE_OPEN_TIMEOUT_MAX: std::time::Duration =
         None => panic!("subscribe open timeout overflowed"),
     };
 
+pub const TRACK_PAYMENT_TIMEOUT_MAX: std::time::Duration =
+    match STREAM_OPEN_TIMEOUT.checked_add(STREAM_TOTAL_TIMEOUT) {
+        Some(total) => total,
+        None => panic!("track payment timeout overflowed"),
+    };
+
 const TLS_CERTIFICATE_BYTES_MAX: usize = 32 * 1024;
 
 const TLS_CERTIFICATE_BASE64_BYTES_MAX: usize = TLS_CERTIFICATE_BYTES_MAX.div_ceil(3) * 4;
