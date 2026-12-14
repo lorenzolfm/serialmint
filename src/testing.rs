@@ -62,15 +62,22 @@ impl Served {
         .await
     }
 
-    pub(crate) async fn start_with_lightning(
-        lightning: std::sync::Arc<serialmint::lightning::FakeLightning>,
+    pub(crate) async fn start_with_streams(
+        streams_per_hub_max: std::num::NonZeroUsize,
     ) -> Result<Self, Box<dyn std::error::Error>> {
-        Self::start_with_lightning_and_streams(lightning, STREAMS_PER_HUB_MAX).await
+        Self::start_with(
+            features::forwarded::TrustedProxies::none(),
+            "1".parse()?,
+            std::sync::Arc::new(serialmint::lightning::FakeLightning::new()),
+            false,
+            false,
+            streams_per_hub_max,
+        )
+        .await
     }
 
-    pub(crate) async fn start_with_lightning_and_streams(
+    pub(crate) async fn start_with_lightning(
         lightning: std::sync::Arc<serialmint::lightning::FakeLightning>,
-        streams_per_hub_max: std::num::NonZeroUsize,
     ) -> Result<Self, Box<dyn std::error::Error>> {
         Self::start_with(
             features::forwarded::TrustedProxies::none(),
@@ -78,7 +85,7 @@ impl Served {
             lightning,
             true,
             false,
-            streams_per_hub_max,
+            STREAMS_PER_HUB_MAX,
         )
         .await
     }

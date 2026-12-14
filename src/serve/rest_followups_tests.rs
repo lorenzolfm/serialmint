@@ -1591,13 +1591,9 @@ async fn xact_commits(client: &tokio_postgres::Client) -> i64 {
 
 #[tokio::test]
 async fn nut17_websocket_100_filter_subscribe_uses_single_read_transaction_across_all_kinds() {
-    let lightning = std::sync::Arc::new(serialmint::lightning::FakeLightning::new());
-    let served = crate::testing::Served::start_with_lightning_and_streams(
-        std::sync::Arc::clone(&lightning),
-        features::watch::STREAMS_PER_HUB_MAX,
-    )
-    .await
-    .unwrap();
+    let served = crate::testing::Served::start_with_streams(features::watch::STREAMS_PER_HUB_MAX)
+        .await
+        .unwrap();
 
     let wait = database::WaitTimeout::new(std::time::Duration::from_secs(10)).unwrap();
     let pool = database::testing::pool(
@@ -1677,6 +1673,7 @@ async fn nut17_websocket_100_filter_subscribe_uses_single_read_transaction_acros
         })
         .await
         .unwrap();
+    drop(pool);
 
     let proof_filters: Vec<String> = (0..100_u32)
         .map(|index| {
@@ -1696,11 +1693,12 @@ async fn nut17_websocket_100_filter_subscribe_uses_single_read_transaction_acros
         ("proof_state", "batch-proof", proof_filters, "Y", "UNSPENT"),
     ];
 
+    let before = xact_commits(&client).await;
+
     for (request_index, (kind, sub_id, filters, key_field, expected_state)) in
         cases.into_iter().enumerate()
     {
         let id = i64::try_from(request_index + 1).unwrap();
-        let before = xact_commits(&client).await;
 
         socket
             .send(tokio_tungstenite::tungstenite::Message::Text(
@@ -1732,13 +1730,6 @@ async fn nut17_websocket_100_filter_subscribe_uses_single_read_transaction_acros
             assert_eq!(notification["params"]["payload"]["state"], expected_state);
         }
 
-        let after = xact_commits(&client).await;
-        let committed = after - before;
-        assert!(
-            committed < 10,
-            "{kind}: expected single batched read transaction, observed {committed} commits"
-        );
-
         socket
             .send(tokio_tungstenite::tungstenite::Message::Text(
                 serde_json::json!({
@@ -1756,6 +1747,23 @@ async fn nut17_websocket_100_filter_subscribe_uses_single_read_transaction_acros
         assert_eq!(unsub["result"]["status"], "OK");
         assert_eq!(unsub["result"]["subId"], sub_id);
     }
+
+    let mut committed = 0;
+    for _ in 0..4 {
+        tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+        committed = xact_commits(&client).await - before;
+        if committed >= 3 {
+            break;
+        }
+    }
+    assert!(
+        committed >= 3,
+        "expected Postgres stats to report at least 3 subscribe commits, observed {committed}"
+    );
+    assert!(
+        committed < 20,
+        "expected 3 batched read transactions across 300 filters, observed {committed} commits"
+    );
 
     socket.send(tokio_tungstenite::tungstenite::Message::Ping(vec![1, 2, 3].into())).await.unwrap();
     let pong = tokio::time::timeout(std::time::Duration::from_secs(2), socket.next())

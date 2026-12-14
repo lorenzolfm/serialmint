@@ -1646,10 +1646,10 @@ mod tests {
 
     fn live_app_state(
         database: database::Pool,
-        streams_per_hub_max: usize,
+        streams_per_hub_max: std::num::NonZeroUsize,
     ) -> (crate::state::AppState, features::watch::Watches) {
-        let limit = std::num::NonZeroUsize::new(streams_per_hub_max).unwrap();
-        let mut builder = features::watch::Builder::bounded(limit, features::watch::IDLE_MAX);
+        let mut builder =
+            features::watch::Builder::bounded(streams_per_hub_max, features::watch::IDLE_MAX);
         let mint_quote_watch = builder.hub::<features::mint::MintQuoteWatch>();
         let melt_quote_watch = builder.hub::<features::melt::MeltQuoteWatch>();
         let proof_state_watch = builder.hub::<features::swap::ProofStateWatch>();
@@ -1694,8 +1694,8 @@ mod tests {
             wait,
         )
         .unwrap();
-        let (state, _watches) = live_app_state(database.clone(), 100);
         let hundred = std::num::NonZeroUsize::new(100).unwrap();
+        let (state, _watches) = live_app_state(database.clone(), hundred);
 
         let (mint_quote_ids, melt_quote_ids, issued_mint_quote_id) = database
             .write(async |connection| {
