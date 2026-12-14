@@ -118,10 +118,10 @@ impl crate::watch::Watch for MintQuoteWatch {
         let versioned = quotes
             .into_iter()
             .map(|quote| {
-                let seconds = u64::try_from(quote.updated_at().unix_timestamp())
+                let seconds = u64::try_from(quote.core().updated_at().unix_timestamp())
                     .unwrap_or_else(|_| unreachable!("mint quote updated_at is past UNIX epoch"));
                 let version = crate::watch::Version::new(seconds);
-                (quote.quote_digest(), crate::watch::Versioned { version, value: quote })
+                (quote.core().quote_digest(), crate::watch::Versioned { version, value: quote })
             })
             .collect();
         Ok(versioned)
@@ -211,8 +211,8 @@ pub async fn quote(
                 QUOTE_LIFE,
             )
             .await?;
-            assert_eq!(stored.amount().get(), amount);
-            assert_eq!(stored.unit(), unit);
+            assert_eq!(stored.core().amount().get(), amount);
+            assert_eq!(stored.core().unit(), unit);
             let outgoing = crate::outbox::Outgoing::new(&InvoiceRequested { quote_digest: digest })
                 .unwrap_or_else(|error| {
                     unreachable!("InvoiceRequested is small valid JSON: {error}")
@@ -275,17 +275,17 @@ pub async fn pending_invoice(
             let database::queries::mint_quotes::MintQuote::AwaitingInvoice(awaiting) = quote else {
                 return Ok(PendingInvoiceOutcome::AlreadyHasInvoice);
             };
-            if awaiting.expires_at() <= connection.now().get() {
+            if awaiting.core().expires_at() <= connection.now().get() {
                 return Ok(PendingInvoiceOutcome::Expired);
             }
-            let amount_i64 = i64::try_from(awaiting.amount().get())
+            let amount_i64 = i64::try_from(awaiting.core().amount().get())
                 .unwrap_or_else(|_| unreachable!("stored positive_bigint fits in i64"));
             let amount = database::types::PositiveBigint::try_from(amount_i64)
                 .unwrap_or_else(|_| unreachable!("stored amount is positive"));
             Ok(PendingInvoiceOutcome::Pending {
                 amount,
-                description: awaiting.description_text().cloned(),
-                expires_at: awaiting.expires_at(),
+                description: awaiting.core().description().cloned(),
+                expires_at: awaiting.core().expires_at(),
             })
         })
         .await
@@ -322,8 +322,8 @@ pub async fn record_invoice(
                 payment_hash,
             )
             .await?;
-            assert_eq!(updated.quote_digest(), quote_digest);
-            assert_eq!(updated.payment_hash(), payment_hash);
+            assert_eq!(updated.core().quote_digest(), quote_digest);
+            assert_eq!(updated.invoice().payment_hash(), payment_hash);
             crate::watch::changed::<MintQuoteWatch>(connection, &quote_digest).await?;
             Ok(RecordInvoiceOutcome::Recorded(Box::new(updated)))
         })
@@ -505,11 +505,14 @@ pub async fn paid_batch(
             let mut quotes =
                 database::queries::mint_quotes::find_by_payment_hashes(connection, &unique_hashes)
                     .await?;
-            quotes.sort_unstable_by_key(|quote| *quote.id());
+            quotes.sort_unstable_by_key(|quote| *quote.core().id());
 
             let mut found_hashes = std::collections::HashSet::with_capacity(quotes.len());
             for quote in &quotes {
-                let Some(payment_hash) = quote.payment_hash() else {
+                let Some(payment_hash) = quote
+                    .invoice()
+                    .map(database::queries::mint_quotes::MintQuoteInvoice::payment_hash)
+                else {
                     unreachable!("find_by_payment_hashes returns only quotes with a payment_hash");
                 };
                 assert!(found_hashes.insert(payment_hash), "duplicate payment_hash in mint_quotes");
@@ -538,15 +541,16 @@ pub async fn paid_batch(
                     continue;
                 };
                 assert_eq!(
-                    unpaid.unit(),
+                    unpaid.core().unit(),
                     database::queries::keysets::MintUnit::Sat,
                     "satoshi payment credited only to sat quotes"
                 );
-                let Some(&(amount_paid_satoshis, _)) = settled_by_hash.get(&unpaid.payment_hash())
+                let Some(&(amount_paid_satoshis, _)) =
+                    settled_by_hash.get(&unpaid.invoice().payment_hash())
                 else {
                     continue;
                 };
-                let credit_amount = amount_paid_satoshis.min(unpaid.amount().get());
+                let credit_amount = amount_paid_satoshis.min(unpaid.core().amount().get());
                 let credit_i64 = i64::try_from(credit_amount)
                     .unwrap_or_else(|_| unreachable!("quote amount fits in i64"));
                 let credit_positive = database::types::PositiveBigint::try_from(credit_i64)
@@ -563,10 +567,8 @@ pub async fn paid_batch(
                     });
                 let updated =
                     database::queries::mint_quotes::mark_paid(connection, &to_pay).await?;
-                let digests: Vec<_> = updated
-                    .iter()
-                    .map(database::queries::mint_quotes::PaidQuote::quote_digest)
-                    .collect();
+                let digests: Vec<_> =
+                    updated.iter().map(|quote| quote.core().quote_digest()).collect();
                 crate::watch::changed_many::<MintQuoteWatch>(connection, &digests).await?;
             }
 
@@ -737,7 +739,7 @@ fn verify_quote_pubkey(
     outputs: &crate::swap::SwapBatch<crate::swap::BlindedMessageInput>,
     signature: Option<cashu::SchnorrSignature>,
 ) -> Result<(), ()> {
-    let Some(pubkey) = quote.pubkey() else {
+    let Some(pubkey) = quote.core().pubkey() else {
         return Ok(());
     };
     let Some(signature) = signature else {
@@ -821,7 +823,7 @@ fn check_mintable(
         database::queries::mint_quotes::MintQuote::Issued(_) => Err(MintOutcome::AlreadyIssued),
         database::queries::mint_quotes::MintQuote::AwaitingInvoice(_)
         | database::queries::mint_quotes::MintQuote::Unpaid(_) => {
-            if now >= quote.expires_at() {
+            if now >= quote.core().expires_at() {
                 Err(MintOutcome::Expired)
             } else {
                 Err(MintOutcome::NotPaid)
@@ -858,9 +860,12 @@ async fn mint_preflight(
             &staged.blinded_messages,
         )
         .await?;
-        if let Some(replayed) =
-            match_mint_replay(quote.id(), staged.request_digest, &staged.outputs, &signatures)
-        {
+        if let Some(replayed) = match_mint_replay(
+            quote.core().id(),
+            staged.request_digest,
+            &staged.outputs,
+            &signatures,
+        ) {
             return Ok(PreflightOutcome::Replayed(replayed));
         }
         signatures
@@ -920,7 +925,7 @@ async fn mint_preflight(
     let output_keysets = crate::swap::SwapBatch::try_from_vec(output_keysets)
         .unwrap_or_else(|_| unreachable!("output_keysets came from SwapBatch"));
     assert_eq!(output_keysets.len(), staged.outputs.len());
-    if output_keysets.first().unit() != paid.unit() {
+    if output_keysets.first().unit() != paid.core().unit() {
         return Ok(PreflightOutcome::Refused(MintOutcome::UnitMismatch));
     }
 
@@ -1000,7 +1005,7 @@ async fn mint_commit(
                 )
                 .await?;
             if let Some(replayed) = match_mint_replay(
-                quote.id(),
+                quote.core().id(),
                 staged.request_digest,
                 &staged.outputs,
                 &existing_signatures,
@@ -1030,7 +1035,7 @@ async fn mint_commit(
         )
         .await?;
         if let Some(replayed) = match_mint_replay(
-            quote.id(),
+            quote.core().id(),
             staged.request_digest,
             &staged.outputs,
             &existing_signatures,
@@ -1043,7 +1048,7 @@ async fn mint_commit(
     database::queries::blind_signatures::insert_batch(
         connection,
         &commit.new_signatures,
-        database::queries::blind_signatures::SignatureQuote::Mint(paid.id()),
+        database::queries::blind_signatures::SignatureQuote::Mint(paid.core().id()),
         Some(staged.request_digest),
     )
     .await?;
@@ -1142,7 +1147,7 @@ pub async fn mint(
                             .await?;
                         if let Some(quote) = quote
                             && let Some(replayed) = match_mint_replay(
-                                quote.id(),
+                                quote.core().id(),
                                 staged_for_conflict.request_digest,
                                 &staged_for_conflict.outputs,
                                 &existing,
@@ -1279,8 +1284,14 @@ mod tests {
             panic!("expected quoted");
         };
         assert_eq!(format!("{quote_id:?}"), "QuoteId(..)");
-        assert_eq!(quote.amount().get(), 10);
-        assert_eq!(quote.description(), Some("latte"));
+        assert_eq!(quote.core().amount().get(), 10);
+        assert_eq!(
+            quote
+                .core()
+                .description()
+                .map(database::queries::mint_quotes::QuoteDescription::as_str),
+            Some("latte")
+        );
         assert_eq!(
             crate::mint::MintQuoteState::from_quote(
                 &database::queries::mint_quotes::MintQuote::from((*quote).clone())
@@ -1315,8 +1326,11 @@ mod tests {
         let crate::mint::RecordInvoiceOutcome::Recorded(with_invoice) = recorded else {
             panic!("expected Recorded: {recorded:?}");
         };
-        assert_eq!(with_invoice.request(), &invoice);
-        assert!(with_invoice.updated_at().unix_timestamp() > quote.updated_at().unix_timestamp());
+        assert_eq!(with_invoice.invoice().request(), &invoice);
+        assert!(
+            with_invoice.core().updated_at().unix_timestamp()
+                > quote.core().updated_at().unix_timestamp()
+        );
 
         let idempotent =
             crate::mint::record_invoice(&database, quote_id.digest(), invoice, payment_hash)
@@ -1350,7 +1364,8 @@ mod tests {
         );
         assert!(!<crate::mint::MintQuoteWatch as crate::watch::Watch>::is_last(&after_paid));
         assert!(
-            after_paid.updated_at().unix_timestamp() > with_invoice.updated_at().unix_timestamp()
+            after_paid.core().updated_at().unix_timestamp()
+                > with_invoice.core().updated_at().unix_timestamp()
         );
 
         let first_mint =
@@ -1412,7 +1427,8 @@ mod tests {
         );
         assert!(!<crate::mint::MintQuoteWatch as crate::watch::Watch>::is_last(&after_partial));
         assert!(
-            after_partial.updated_at().unix_timestamp() > after_paid.updated_at().unix_timestamp()
+            after_partial.core().updated_at().unix_timestamp()
+                > after_paid.core().updated_at().unix_timestamp()
         );
 
         let second_mint =
@@ -1444,7 +1460,8 @@ mod tests {
         );
         assert!(<crate::mint::MintQuoteWatch as crate::watch::Watch>::is_last(&after_full));
         assert!(
-            after_full.updated_at().unix_timestamp() > after_partial.updated_at().unix_timestamp()
+            after_full.core().updated_at().unix_timestamp()
+                > after_partial.core().updated_at().unix_timestamp()
         );
 
         let (extra, _, _) = make_output(keyset.keyset_id().get(), 1, "extra");
@@ -2152,7 +2169,7 @@ mod tests {
         .unwrap() else {
             panic!("expected quoted");
         };
-        assert_eq!(quote.pubkey(), Some(wallet_pubkey));
+        assert_eq!(quote.core().pubkey(), Some(wallet_pubkey));
 
         let invoice =
             database::queries::mint_quotes::Bolt11Invoice::new("lnbc80n1p0nut20".to_owned())
@@ -2288,7 +2305,7 @@ mod tests {
         assert!(matches!(
             pending,
             crate::mint::PendingInvoiceOutcome::Pending { expires_at, .. }
-                if expires_at == awaiting.expires_at()
+                if expires_at == awaiting.core().expires_at()
         ));
 
         current.store(expires_unix, std::sync::atomic::Ordering::SeqCst);

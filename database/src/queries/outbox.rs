@@ -387,11 +387,6 @@ impl Payload {
         }
         Ok(Self(value))
     }
-
-    #[must_use]
-    pub fn into_value(self) -> serde_json::Value {
-        self.0
-    }
 }
 
 struct Counted {
@@ -2009,7 +2004,7 @@ mod tests {
     fn a_payload_is_64_kib_of_json_at_most() {
         assert_eq!(crate::queries::outbox::PAYLOAD_SIZE_MAX, 65_536);
         let most = serde_json::Value::String("x".repeat(65_534));
-        assert_eq!(crate::queries::outbox::Payload::new(most.clone()).unwrap().into_value(), most);
+        assert_eq!(&*crate::queries::outbox::Payload::new(most.clone()).unwrap(), &most);
         let past = serde_json::Value::String("x".repeat(65_535));
         let past = crate::queries::outbox::Payload::new(past).unwrap_err();
         assert_eq!(past, crate::queries::outbox::PayloadTooLarge(65_537));

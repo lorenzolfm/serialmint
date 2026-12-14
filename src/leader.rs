@@ -160,7 +160,7 @@ mod tests {
             .add_invoice(serialmint::lightning::InvoiceRequest {
                 amount_satoshis: database::types::PositiveBigint::try_from(21).unwrap(),
                 memo: None,
-                expires_at: quote.expires_at(),
+                expires_at: quote.core().expires_at(),
             })
             .await
             .unwrap()
@@ -171,7 +171,7 @@ mod tests {
             database::Budget::of(1),
             features::mint::record_invoice(
                 &pool,
-                quote.quote_digest(),
+                quote.core().quote_digest(),
                 created.request,
                 created.payment_hash,
             ),
