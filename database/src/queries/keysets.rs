@@ -11,9 +11,6 @@ pub const KEYSET_COUNT_MAX: std::num::NonZeroU16 = std::num::NonZeroU16::new(100
 
 pub const KEYSET_COUNT_MAX_USIZE: usize = 1000;
 
-const _: () = assert!(DERIVATION_INDEX_MAX <= i32::MAX.unsigned_abs());
-const _: () = assert!(INPUT_FEE_PARTS_PER_THOUSAND_MAX <= i32::MAX.unsigned_abs());
-
 #[expect(
     clippy::as_conversions,
     reason = "a u32, a usize and a u16 to a u64, which widen, as `From` isn't const"
@@ -175,6 +172,8 @@ macro_rules! bounded_u32 {
         sql_type: $sql_type:path,
         domain: $domain:literal $(,)?
     ) => {
+        const _: () = assert!($max <= i32::MAX.unsigned_abs());
+
         #[derive(Debug, Clone, Copy, PartialEq, Eq)]
         pub struct $error {
             pub value: u32,
@@ -461,17 +460,19 @@ pub struct RotatedKeyset {
 
 #[derive(Clone, Copy, diesel::deserialize::Queryable, diesel::expression::Selectable)]
 #[diesel(table_name = crate::schema::keysets, check_for_backend(diesel::pg::Pg))]
-struct ActiveRow {
+struct Row {
     id: crate::types::KeysetRowId,
     keyset_id: KeysetIdV2,
     unit: MintUnit,
     derivation_index: DerivationIndex,
     input_fee_parts_per_thousand: InputFeePartsPerThousand,
     created_at: time::OffsetDateTime,
+    deactivated_at: Option<time::OffsetDateTime>,
+    active: Option<crate::types::Tautology>,
 }
 
-impl ActiveRow {
-    const fn into_core(self) -> KeysetCore {
+impl Row {
+    fn into_keyset(self) -> Keyset {
         let Self {
             id,
             keyset_id,
@@ -479,35 +480,17 @@ impl ActiveRow {
             derivation_index,
             input_fee_parts_per_thousand,
             created_at,
+            deactivated_at,
+            active,
         } = self;
-        KeysetCore {
+        let core = KeysetCore {
             id,
             cashu_id: keyset_id,
             unit,
             derivation_index,
             input_fee_parts_per_thousand,
             created_at,
-        }
-    }
-
-    const fn into_active(self) -> ActiveKeyset {
-        ActiveKeyset { core: self.into_core() }
-    }
-}
-
-#[derive(Clone, Copy, diesel::deserialize::Queryable, diesel::expression::Selectable)]
-#[diesel(table_name = crate::schema::keysets, check_for_backend(diesel::pg::Pg))]
-struct Row {
-    #[diesel(embed)]
-    core: ActiveRow,
-    deactivated_at: Option<time::OffsetDateTime>,
-    active: Option<crate::types::Tautology>,
-}
-
-impl Row {
-    fn into_keyset(self) -> Keyset {
-        let Self { core, deactivated_at, active } = self;
-        let core = core.into_core();
+        };
         match (deactivated_at, active) {
             (None, Some(_)) => Keyset::Active(ActiveKeyset { core }),
             (Some(deactivated_at), None) => {
@@ -518,6 +501,13 @@ impl Row {
                 unreachable!("active is generated from deactivated_at IS NULL")
             },
         }
+    }
+
+    fn into_active(self) -> ActiveKeyset {
+        let Keyset::Active(active) = self.into_keyset() else {
+            unreachable!("active keyset query returns active rows");
+        };
+        active
     }
 }
 
@@ -541,13 +531,13 @@ pub async fn list(connection: &mut crate::ReadConnection<'_>) -> Result<Vec<Keys
 pub async fn list_active(
     connection: &mut crate::ReadConnection<'_>,
 ) -> Result<Vec<ActiveKeyset>, crate::Error> {
-    let rows: Vec<ActiveRow> = crate::schema::keysets::table
+    let rows: Vec<Row> = crate::schema::keysets::table
         .filter(crate::schema::keysets::active.is_not_null())
         .order(crate::schema::keysets::id.asc())
-        .select(ActiveRow::as_select())
+        .select(Row::as_select())
         .load_at_most(connection, KEYSET_COUNT_MAX.get())
         .await?;
-    let keysets: Vec<ActiveKeyset> = rows.into_iter().map(ActiveRow::into_active).collect();
+    let keysets: Vec<ActiveKeyset> = rows.into_iter().map(Row::into_active).collect();
     assert!(keysets.len() <= MintUnit::ALL.len(), "keysets_one_active_per_unit");
     for (index, keyset) in keysets.iter().enumerate() {
         assert!(
@@ -622,13 +612,13 @@ pub async fn find_active(
     connection: &mut crate::ReadConnection<'_>,
     unit: MintUnit,
 ) -> Result<Option<ActiveKeyset>, crate::Error> {
-    let row: Option<ActiveRow> = crate::schema::keysets::table
+    let row: Option<Row> = crate::schema::keysets::table
         .filter(crate::schema::keysets::unit.eq(unit))
         .filter(crate::schema::keysets::active.is_not_null())
-        .select(ActiveRow::as_select())
+        .select(Row::as_select())
         .load_at_most_one(connection)
         .await?;
-    let keyset = row.map(ActiveRow::into_active);
+    let keyset = row.map(Row::into_active);
     if let Some(keyset) = &keyset {
         assert_eq!(keyset.core.unit, unit);
     }
@@ -661,25 +651,46 @@ type ActiveInsertValues = (
 );
 
 #[derive(Clone, Copy)]
+enum NewActiveKeysetOrigin {
+    Initial,
+    Rotated {
+        derivation_index: RotatedDerivationIndex,
+        admin_user_id: crate::types::AdminUserId,
+        attempt_id: crate::types::AdminAuthAttemptId,
+    },
+}
+
+impl NewActiveKeysetOrigin {
+    const fn derivation_index(self) -> DerivationIndex {
+        match self {
+            Self::Initial => DerivationIndex::INITIAL,
+            Self::Rotated { derivation_index, .. } => derivation_index.as_derivation_index(),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
 struct NewActiveKeyset {
     keyset_id: KeysetIdV2,
     unit: MintUnit,
-    derivation_index: DerivationIndex,
+    origin: NewActiveKeysetOrigin,
     input_fee_parts_per_thousand: InputFeePartsPerThousand,
     created_at: crate::TransactionAt,
-    created_by: Option<(crate::types::AdminUserId, crate::types::AdminAuthAttemptId)>,
 }
 
 impl NewActiveKeyset {
     fn values(self) -> ActiveInsertValues {
-        let (created_by_admin_user_id, created_by_attempt_id) = match self.created_by {
-            Some((admin_user_id, attempt_id)) => (Some(admin_user_id), Some(attempt_id)),
-            None => (None, None),
+        let derivation_index = self.origin.derivation_index();
+        let (created_by_admin_user_id, created_by_attempt_id) = match self.origin {
+            NewActiveKeysetOrigin::Initial => (None, None),
+            NewActiveKeysetOrigin::Rotated { admin_user_id, attempt_id, .. } => {
+                (Some(admin_user_id), Some(attempt_id))
+            },
         };
         (
             crate::schema::keysets::keyset_id.eq(self.keyset_id),
             crate::schema::keysets::unit.eq(self.unit),
-            crate::schema::keysets::derivation_index.eq(self.derivation_index),
+            crate::schema::keysets::derivation_index.eq(derivation_index),
             crate::schema::keysets::input_fee_parts_per_thousand
                 .eq(self.input_fee_parts_per_thousand),
             crate::schema::keysets::created_at.eq(self.created_at),
@@ -691,11 +702,11 @@ impl NewActiveKeyset {
         )
     }
 
-    fn into_active(self, row: ActiveRow) -> ActiveKeyset {
+    fn into_active(self, row: Row) -> ActiveKeyset {
         let active = row.into_active();
         assert_eq!(active.core.cashu_id, self.keyset_id);
         assert_eq!(active.core.unit, self.unit);
-        assert_eq!(active.core.derivation_index, self.derivation_index);
+        assert_eq!(active.core.derivation_index, self.origin.derivation_index());
         assert_eq!(active.core.input_fee_parts_per_thousand, self.input_fee_parts_per_thousand);
         assert_eq!(active.core.created_at, self.created_at.get());
         active
@@ -712,15 +723,14 @@ pub async fn create_initial(
     let new_keyset = NewActiveKeyset {
         keyset_id,
         unit,
-        derivation_index: DerivationIndex::INITIAL,
+        origin: NewActiveKeysetOrigin::Initial,
         input_fee_parts_per_thousand,
         created_at: now,
-        created_by: None,
     };
-    let row: Option<ActiveRow> = diesel::insert_into(crate::schema::keysets::table)
+    let row: Option<Row> = diesel::insert_into(crate::schema::keysets::table)
         .values(new_keyset.values())
         .on_conflict_do_nothing()
-        .returning(ActiveRow::as_select())
+        .returning(Row::as_select())
         .get_at_most_one(connection)
         .await?;
     Ok(row.map(|row| new_keyset.into_active(row)))
@@ -760,14 +770,17 @@ pub async fn rotate(
     let new_keyset = NewActiveKeyset {
         keyset_id: new_keyset_id,
         unit: current.core.unit,
-        derivation_index: next_index.as_derivation_index(),
+        origin: NewActiveKeysetOrigin::Rotated {
+            derivation_index: next_index,
+            admin_user_id,
+            attempt_id,
+        },
         input_fee_parts_per_thousand,
         created_at: now,
-        created_by: Some((admin_user_id, attempt_id)),
     };
-    let row: ActiveRow = diesel::insert_into(crate::schema::keysets::table)
+    let row: Row = diesel::insert_into(crate::schema::keysets::table)
         .values(new_keyset.values())
-        .returning(ActiveRow::as_select())
+        .returning(Row::as_select())
         .get_one(connection)
         .await?;
     let active = new_keyset.into_active(row);
