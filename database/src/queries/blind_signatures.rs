@@ -166,14 +166,13 @@ impl NewBlindSignature {
 
     #[must_use]
     pub const fn for_melt_change(
-        keyset_row_id: crate::types::KeysetRowId,
-        blinded_message: cashu::Point,
+        output: &crate::queries::melt_quotes::StoredChangeOutput,
         amount: crate::queries::Denomination,
         signed: cashu::SignedBlindedMessage,
     ) -> Self {
         Self {
-            blinded_message,
-            keyset_row_id,
+            blinded_message: output.blinded_message(),
+            keyset_row_id: output.keyset_row_id(),
             amount,
             blinded_signature: signed.blinded_signature,
             dleq: signed.dleq,

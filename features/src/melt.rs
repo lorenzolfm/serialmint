@@ -655,10 +655,14 @@ async fn melt_preflight(
     {
         assert_eq!(active.payment_hash(), quote.payment_hash());
         assert_ne!(active.id(), quote.id(), "unpaid quote cannot match pending_at IS NOT NULL");
-        return Ok(PreflightOutcome::Finished(if active.paid_at().is_some() {
-            MeltOutcome::AlreadyPaid
-        } else {
-            MeltOutcome::QuotePending
+        return Ok(PreflightOutcome::Finished(match active.state() {
+            database::queries::melt_quotes::MeltQuoteState::Paid { .. } => MeltOutcome::AlreadyPaid,
+            database::queries::melt_quotes::MeltQuoteState::Pending { .. } => {
+                MeltOutcome::QuotePending
+            },
+            database::queries::melt_quotes::MeltQuoteState::Unpaid => {
+                unreachable!("find_active_by_payment_hash filters pending_at IS NOT NULL");
+            },
         }));
     }
 
@@ -1313,6 +1317,52 @@ pub async fn settled(
     }
 }
 
+async fn resolve_keyset_metadata_by_row_ids(
+    connection: &mut database::ReadConnection<'_>,
+    mint_keys: &crate::keysets::MintKeys,
+    pending_proofs: &[database::queries::proofs::StoredProof],
+    blank_outputs: &[database::queries::melt_quotes::StoredChangeOutput],
+) -> Result<
+    std::collections::HashMap<database::types::KeysetRowId, crate::keysets::CachedKeyset>,
+    database::Error,
+> {
+    assert!(!pending_proofs.is_empty(), "a pending melt quote always holds its pending proofs");
+    let capacity = pending_proofs.len() + blank_outputs.len();
+    assert!(capacity <= crate::keysets::ARRAY_LENGTH_MAX_USIZE * 2);
+    let mut seen_row_ids = std::collections::HashSet::with_capacity(capacity);
+    let mut needed_row_ids = Vec::with_capacity(capacity);
+    for proof in pending_proofs {
+        let row_id = proof.keyset_row_id();
+        if seen_row_ids.insert(row_id) {
+            needed_row_ids.push(row_id);
+        }
+    }
+    for output in blank_outputs {
+        let row_id = output.keyset_row_id();
+        if seen_row_ids.insert(row_id) {
+            needed_row_ids.push(row_id);
+        }
+    }
+    assert_ne!(needed_row_ids, Vec::new());
+    assert_eq!(needed_row_ids.len(), seen_row_ids.len());
+    let (cached_by_row_id, missing_row_ids) = mint_keys.cached_metadata_by_row_ids(&needed_row_ids);
+    let Ok(missing) = KeysetRowLookupBatch::try_from_vec(missing_row_ids) else {
+        assert_eq!(cached_by_row_id.len(), needed_row_ids.len());
+        return Ok(cached_by_row_id);
+    };
+    let loaded = database::queries::keysets::find_by_ids(connection, &missing).await?;
+    assert_eq!(
+        loaded.len(),
+        missing.len(),
+        "FK enforces every proof and blank output keyset exists"
+    );
+    mint_keys.cache_metadata(&loaded);
+    let (refreshed, remaining) = mint_keys.cached_metadata_by_row_ids(&needed_row_ids);
+    assert!(remaining.is_empty(), "FK enforces every proof and blank output keyset exists");
+    assert_eq!(refreshed.len(), needed_row_ids.len());
+    Ok(refreshed)
+}
+
 async fn settle_in_transaction(
     connection: &mut database::WriteConnection<'_>,
     mint_keys: &crate::keysets::MintKeys,
@@ -1344,35 +1394,9 @@ async fn settle_in_transaction(
     let blank_outputs =
         database::queries::melt_quotes::find_change_outputs_by_melt_quote(connection, quote.id())
             .await?;
-
-    let mut seen_row_ids =
-        std::collections::HashSet::with_capacity(pending_proofs.len() + blank_outputs.len());
-    let mut needed_row_ids = Vec::with_capacity(pending_proofs.len() + blank_outputs.len());
-    for proof in &pending_proofs {
-        let row_id = proof.keyset_row_id();
-        if seen_row_ids.insert(row_id) {
-            needed_row_ids.push(row_id);
-        }
-    }
-    for output in &blank_outputs {
-        let row_id = output.keyset_row_id();
-        if seen_row_ids.insert(row_id) {
-            needed_row_ids.push(row_id);
-        }
-    }
-    let (cached_by_row_id, missing_row_ids) = mint_keys.cached_metadata_by_row_ids(&needed_row_ids);
-    let by_row_id = if missing_row_ids.is_empty() {
-        cached_by_row_id
-    } else {
-        let missing = KeysetRowLookupBatch::try_from_vec(missing_row_ids).unwrap_or_else(|_| {
-            unreachable!("missing_row_ids is a non-empty subset of needed_row_ids")
-        });
-        let loaded = database::queries::keysets::find_by_ids(connection, &missing).await?;
-        mint_keys.cache_metadata(&loaded);
-        let (refreshed, remaining) = mint_keys.cached_metadata_by_row_ids(&needed_row_ids);
-        assert!(remaining.is_empty(), "FK enforces every proof and blank output keyset exists");
-        refreshed
-    };
+    let by_row_id =
+        resolve_keyset_metadata_by_row_ids(connection, mint_keys, &pending_proofs, &blank_outputs)
+            .await?;
 
     let mut input_total: u64 = 0;
     let mut input_fees = Vec::with_capacity(pending_proofs.len());
@@ -1384,6 +1408,7 @@ async fn settle_in_transaction(
         let keyset = by_row_id
             .get(&proof.keyset_row_id())
             .unwrap_or_else(|| unreachable!("FK enforces proof keyset exists"));
+        assert_eq!(keyset.id(), proof.keyset_row_id());
         input_fees.push(keyset.input_fee_parts_per_thousand().get());
         latest_seen_at = latest_seen_at.max(proof.seen_at());
     }
@@ -1402,6 +1427,7 @@ async fn settle_in_transaction(
         let keyset = by_row_id
             .get(&output.keyset_row_id())
             .unwrap_or_else(|| unreachable!("FK enforces blank output keyset exists"));
+        assert_eq!(keyset.id(), output.keyset_row_id());
         let derived = match mint_keys.cached_keyset_for(keyset) {
             Ok(derived) => derived,
             Err(error) => {
@@ -1420,8 +1446,7 @@ async fn settle_in_transaction(
         };
         change_signatures.push(
             database::queries::blind_signatures::NewBlindSignature::for_melt_change(
-                keyset.id(),
-                blinded_message,
+                output,
                 denomination,
                 signed,
             ),
@@ -3926,6 +3951,7 @@ mod tests {
             warm_settled,
             crate::melt::SettleOutcome::Settled { change_count: 1, .. }
         ));
+        assert_eq!(warm_settle_statements, 10);
 
         let preimage_no_change = database::queries::melt_quotes::PaymentPreimage::new([0x92; 32]);
         let invoice_no_change =
@@ -4383,19 +4409,38 @@ mod tests {
             crate::melt::SettleOutcome::Settled { change_count: 1, .. }
         ));
         assert_eq!(
-            crate::melt::melt(&pool, &mint_keys, quote_f, vec![proof_f], vec![shared_blank])
-                .await
-                .unwrap(),
+            crate::melt::melt(
+                &pool,
+                &mint_keys,
+                quote_f,
+                vec![proof_f.clone()],
+                vec![shared_blank]
+            )
+            .await
+            .unwrap(),
             crate::melt::MeltOutcome::OutputsAlreadySigned
         );
-        let crate::melt::FindQuoteOutcome::Found(quote_f_snapshot) =
-            crate::melt::find_quote(&pool, quote_f).await.unwrap()
-        else {
-            panic!("expected quote F");
-        };
-        assert_eq!(
-            quote_f_snapshot.quote.state(),
-            database::queries::melt_quotes::MeltQuoteState::Unpaid
-        );
+        for quote_id in [quote_b, quote_d, quote_f] {
+            let crate::melt::FindQuoteOutcome::Found(snapshot) =
+                crate::melt::find_quote(&pool, quote_id).await.unwrap()
+            else {
+                panic!("expected unpaid quote");
+            };
+            assert_eq!(
+                snapshot.quote.state(),
+                database::queries::melt_quotes::MeltQuoteState::Unpaid
+            );
+        }
+        let proof_f_hashed =
+            database::queries::proofs::HashedProofSecret::new(proof_f.secret).unwrap();
+        let proof_f_query =
+            crate::swap::QueryBatch::try_from_vec(vec![proof_f_hashed.hashed_secret()]).unwrap();
+        let stored_proof_f = pool
+            .read(async move |connection| {
+                database::queries::proofs::find_by_hashed_secrets(connection, &proof_f_query).await
+            })
+            .await
+            .unwrap();
+        assert_eq!(stored_proof_f, Vec::new());
     }
 }

@@ -602,10 +602,12 @@ pub async fn find_by_ids(
     connection: &mut crate::ReadConnection<'_>,
     ids: &crate::queries::NonEmptyBatch<crate::types::KeysetRowId, KEYSET_COUNT_MAX_USIZE>,
 ) -> Result<Vec<Keyset>, crate::Error> {
+    let mut queried = std::collections::HashSet::with_capacity(ids.len());
     for &id in ids.iter() {
         assert!(*id > 0, "keysets.id is GENERATED ALWAYS AS IDENTITY starting at 1");
+        queried.insert(id);
     }
-    let limit = u16::try_from(ids.len())
+    let limit = u16::try_from(queried.len())
         .unwrap_or_else(|_| unreachable!("KEYSET_COUNT_MAX_USIZE fits in u16"));
     let rows: Vec<Row> = crate::schema::keysets::table
         .filter(crate::schema::keysets::id.eq_any(ids.iter().copied()))
@@ -613,13 +615,13 @@ pub async fn find_by_ids(
         .load_at_most(connection, limit)
         .await?;
     assert!(
-        rows.len() <= ids.len(),
+        rows.len() <= queried.len(),
         "keysets primary key guarantees at most one row per queried id"
     );
     let keysets: Vec<Keyset> = rows.into_iter().map(Row::into_keyset).collect();
     for keyset in &keysets {
         assert!(
-            ids.contains(&keyset.id()),
+            queried.contains(&keyset.id()),
             "returned keyset id {} was not in queried ids",
             *keyset.id()
         );
