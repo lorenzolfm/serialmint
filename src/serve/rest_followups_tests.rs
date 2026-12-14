@@ -32,7 +32,7 @@ fn signed_invoice(
     let secret_key = bitcoin::secp256k1::SecretKey::from_slice(&[0x42; 32]).unwrap();
     let payment_hash =
         bitcoin::hashes::sha256::Hash::from_byte_array(*preimage.payment_hash().as_bytes());
-    let raw = lightning_invoice::InvoiceBuilder::new(lightning_invoice::Currency::Bitcoin)
+    let raw = lightning_invoice::InvoiceBuilder::new(lightning_invoice::Currency::Regtest)
         .description("followups e2e".to_owned())
         .payment_hash(payment_hash)
         .payment_secret(lightning_invoice::PaymentSecret([0x55; 32]))
@@ -1575,4 +1575,204 @@ async fn nut10_unknown_kind_rejected_and_nut14_htlc_swap_melt_refund_and_concurr
     );
     let failed_body = if status_a == axum::http::StatusCode::BAD_REQUEST { body_a } else { body_b };
     assert_eq!(failed_body["code"], 11001, "{failed_body}");
+}
+
+async fn xact_commits(client: &tokio_postgres::Client) -> i64 {
+    client.batch_execute("SELECT pg_stat_clear_snapshot()").await.unwrap();
+    let row = client
+        .query_one(
+            "SELECT xact_commit FROM pg_stat_database WHERE datname = current_database()",
+            &[],
+        )
+        .await
+        .unwrap();
+    row.get(0)
+}
+
+#[tokio::test]
+async fn nut17_websocket_100_filter_subscribe_uses_single_read_transaction_across_all_kinds() {
+    let served = crate::testing::Served::start_with_streams(features::watch::STREAMS_PER_HUB_MAX)
+        .await
+        .unwrap();
+
+    let wait = database::WaitTimeout::new(std::time::Duration::from_secs(10)).unwrap();
+    let pool = database::testing::pool(
+        served.test_database.url(),
+        std::num::NonZeroU16::new(4).unwrap(),
+        wait,
+    )
+    .unwrap();
+    let (mint_quote_ids, melt_quote_ids) = pool
+        .write(async |connection| {
+            let mut mint_quote_ids = Vec::with_capacity(100);
+            let mut melt_quote_ids = Vec::with_capacity(100);
+            let amount = database::types::PositiveBigint::try_from(16_i64).unwrap();
+            let fee_reserve = database::types::NonNegativeBigint::try_from(1_i64).unwrap();
+            let expires_in = std::time::Duration::from_secs(3600);
+            let expires_at = connection.now().get() + time::Duration::hours(1);
+            let bech32 = b"qpzry9x8gf2tvdw0";
+            for index in 0..100_u8 {
+                let tag = format!(
+                    "{}{}",
+                    char::from(bech32[usize::from(index >> 4)]),
+                    char::from(bech32[usize::from(index & 0x0f)])
+                );
+                let mint_uuid = database::types::Uuidv7::new(connection.now());
+                let mint_id = features::mint::QuoteId::parse(&mint_uuid.to_string()).unwrap();
+                let awaiting = database::queries::mint_quotes::create(
+                    connection,
+                    mint_id.digest(),
+                    database::queries::keysets::MintUnit::Sat,
+                    amount,
+                    None,
+                    None,
+                    expires_in,
+                )
+                .await?;
+                let invoice = database::queries::mint_quotes::Bolt11Invoice::new(format!(
+                    "lnbc160n1p0qqqqqq{tag}"
+                ))
+                .unwrap();
+                let payment_hash = database::queries::mint_quotes::PaymentHash::new([index; 32]);
+                database::queries::mint_quotes::record_invoice(
+                    connection,
+                    &awaiting,
+                    &invoice,
+                    payment_hash,
+                )
+                .await?;
+                mint_quote_ids.push(mint_id.to_hyphenated_string());
+
+                let melt_uuid = database::types::Uuidv7::new(connection.now());
+                let melt_id: features::melt::MeltQuoteId = melt_uuid.to_string().parse().unwrap();
+                let melt_invoice = database::queries::mint_quotes::Bolt11Invoice::new(format!(
+                    "lnbc160n1p0pppppp{tag}"
+                ))
+                .unwrap();
+                let database::queries::mint_quotes::Bolt11InvoiceKind::Fixed(melt_invoice) =
+                    melt_invoice.into_kind()
+                else {
+                    panic!("expected fixed bolt11 invoice");
+                };
+                let melt_hash =
+                    database::queries::mint_quotes::PaymentHash::new([index.wrapping_add(128); 32]);
+                database::queries::melt_quotes::create(
+                    connection,
+                    melt_id.digest(),
+                    database::queries::keysets::MintUnit::Sat,
+                    amount,
+                    fee_reserve,
+                    &database::queries::melt_quotes::MeltRequest::Fixed(melt_invoice),
+                    melt_hash,
+                    expires_at,
+                )
+                .await?;
+                melt_quote_ids.push(melt_id.to_string());
+            }
+            Ok((mint_quote_ids, melt_quote_ids))
+        })
+        .await
+        .unwrap();
+    drop(pool);
+
+    let proof_filters: Vec<String> = (0..100_u32)
+        .map(|index| {
+            cashu::hash_to_curve(format!("e2e-ws-batch-proof-{index}").as_bytes()).unwrap().to_hex()
+        })
+        .collect();
+
+    let (client, connection) =
+        tokio_postgres::connect(served.test_database.url(), tokio_postgres::NoTls).await.unwrap();
+    tokio::spawn(connection);
+
+    let (mut socket, _) = tokio_tungstenite::connect_async(&served.ws_url).await.unwrap();
+
+    let cases = [
+        ("bolt11_mint_quote", "batch-mint", mint_quote_ids, "quote", "UNPAID"),
+        ("bolt11_melt_quote", "batch-melt", melt_quote_ids, "quote", "UNPAID"),
+        ("proof_state", "batch-proof", proof_filters, "Y", "UNSPENT"),
+    ];
+
+    let before = xact_commits(&client).await;
+
+    for (request_index, (kind, sub_id, filters, key_field, expected_state)) in
+        cases.into_iter().enumerate()
+    {
+        let id = i64::try_from(request_index + 1).unwrap();
+
+        socket
+            .send(tokio_tungstenite::tungstenite::Message::Text(
+                serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "method": "subscribe",
+                    "params": {
+                        "kind": kind,
+                        "subId": sub_id,
+                        "filters": filters,
+                    },
+                    "id": id,
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+
+        let ok = next_ws_json(&mut socket).await;
+        assert_eq!(ok["result"]["status"], "OK", "{kind}: {ok}");
+        assert_eq!(ok["result"]["subId"], sub_id);
+        assert_eq!(ok["id"], id);
+
+        for expected_key in &filters {
+            let notification = next_ws_json(&mut socket).await;
+            assert_eq!(notification["params"]["subId"], sub_id);
+            assert_eq!(notification["params"]["payload"][key_field], expected_key.as_str());
+            assert_eq!(notification["params"]["payload"]["state"], expected_state);
+        }
+
+        socket
+            .send(tokio_tungstenite::tungstenite::Message::Text(
+                serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "method": "unsubscribe",
+                    "params": { "subId": sub_id },
+                    "id": id + 100,
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+        let unsub = next_ws_json(&mut socket).await;
+        assert_eq!(unsub["result"]["status"], "OK");
+        assert_eq!(unsub["result"]["subId"], sub_id);
+    }
+
+    let mut committed = 0;
+    for _ in 0..4 {
+        tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+        committed = xact_commits(&client).await - before;
+        if committed >= 3 {
+            break;
+        }
+    }
+    assert!(
+        committed >= 3,
+        "expected Postgres stats to report at least 3 subscribe commits, observed {committed}"
+    );
+    assert!(
+        committed < 20,
+        "expected 3 batched read transactions across 300 filters, observed {committed} commits"
+    );
+
+    socket.send(tokio_tungstenite::tungstenite::Message::Ping(vec![1, 2, 3].into())).await.unwrap();
+    let pong = tokio::time::timeout(std::time::Duration::from_secs(2), socket.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        pong,
+        tokio_tungstenite::tungstenite::Message::Pong(data) if *data == [1, 2, 3]
+    ));
 }

@@ -1397,18 +1397,39 @@ struct DeadRow {
     kind: StoredKind,
 }
 
-pub async fn is_live(
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MessageState {
+    Live,
+    Dead,
+    Expired,
+    Finished,
+}
+
+#[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
+#[diesel(table_name = crate::schema::outbox, check_for_backend(diesel::pg::Pg))]
+struct MessageStateRow {
+    dead_at: Option<time::OffsetDateTime>,
+    expired_at: Option<time::OffsetDateTime>,
+}
+
+pub async fn message_state(
     connection: &mut crate::ReadConnection<'_>,
     id: MessageId,
-) -> Result<bool, crate::Error> {
-    let found: Option<MessageId> = crate::schema::outbox::table
+) -> Result<MessageState, crate::Error> {
+    let found: Option<MessageStateRow> = crate::schema::outbox::table
         .find(id)
-        .filter(crate::schema::outbox::dead_at.is_null())
-        .filter(crate::schema::outbox::expired_at.is_null())
-        .select(crate::schema::outbox::id)
+        .select(MessageStateRow::as_select())
         .load_at_most_one(connection)
         .await?;
-    Ok(found.is_some())
+    Ok(match found {
+        None => MessageState::Finished,
+        Some(MessageStateRow { dead_at: None, expired_at: None }) => MessageState::Live,
+        Some(MessageStateRow { dead_at: Some(_), expired_at: None }) => MessageState::Dead,
+        Some(MessageStateRow { dead_at: None, expired_at: Some(_) }) => MessageState::Expired,
+        Some(MessageStateRow { dead_at: Some(_), expired_at: Some(_) }) => {
+            unreachable!("{id:?}: outbox_state CHECK forbids dead_at and expired_at together")
+        },
+    })
 }
 
 pub async fn list_dead(

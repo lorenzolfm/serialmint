@@ -1128,7 +1128,7 @@ mod tests {
         let opened = database::within(database::Budget::of(1), hub.open_many(&database, batch))
             .await
             .unwrap();
-        let crate::watch::OpenedMany::Watching(streams) = opened else {
+        let crate::watch::OpenedMany::Watching(mut streams) = opened else {
             panic!("expected OpenedMany::Watching");
         };
         assert_eq!(streams.len(), crate::watch::READ_KEYS_MAX);
@@ -1138,9 +1138,69 @@ mod tests {
         let one = std::num::NonZeroUsize::new(1).unwrap();
         assert!(matches!(hub.reserve_many(one), Err(crate::watch::Refused::Full)));
 
+        client
+            .execute("UPDATE counters SET value = 7777, version = 2 WHERE id = 42", &[])
+            .await
+            .unwrap();
+        watches.heard("counter 42");
+        assert_eq!(watches.read_changed(&database).await, crate::watch::ReadOutcome::Succeeded);
+        let index_42 = requested.iter().position(|&id| id == 42).unwrap();
+        assert_eq!(streams[index_42].1.next().await, Ok(7777));
+
+        drop(streams.pop());
+        assert_eq!(keys(&hub), crate::watch::READ_KEYS_MAX - 1);
+        drop(hub.reserve_many(one).unwrap());
+
         drop(streams);
         assert_eq!(keys(&hub), 0);
         drop(hub.reserve_many(capacity).unwrap());
+        drop(watches);
+    }
+
+    #[tokio::test]
+    async fn open_many_handles_concurrent_offer_updates_and_gone_slot() {
+        let (_test_database, database) = setup(3).await;
+        let mut builder = crate::watch::Builder::bounded(STREAMS, crate::watch::IDLE_MAX);
+        let hub = builder.hub::<Counted>();
+        let watches = builder.build();
+
+        let (_, existing_one) = open(&hub, &database, 1).await;
+        {
+            let held = hub.0.lock();
+            let sender = held.sender(&1).unwrap();
+            crate::watch::offer(
+                sender,
+                Some(crate::watch::Versioned {
+                    version: crate::watch::Version::new(10),
+                    value: 999,
+                }),
+            );
+        }
+
+        let batch = crate::watch::KeyBatch::try_from_vec(vec![2, 1, 3]).unwrap();
+        let opened = hub.open_many(&database, batch.clone()).await.unwrap();
+        let crate::watch::OpenedMany::Watching(streams) = opened else {
+            panic!("expected OpenedMany::Watching");
+        };
+        let first_values: Vec<i32> = streams.iter().map(|(first, _)| *first).collect();
+        assert_eq!(first_values, vec![0, 999, 0]);
+        drop(streams);
+        assert_eq!(hub.0.bounds.streams.available_permits(), STREAMS.get() - 1);
+        assert_eq!(keys(&hub), 1);
+
+        {
+            let held = hub.0.lock();
+            let sender = held.sender(&1).unwrap();
+            crate::watch::offer(sender, None);
+        }
+        let gone = hub.open_many(&database, batch).await.unwrap();
+        assert!(matches!(gone, crate::watch::OpenedMany::NotFound));
+        assert_eq!(hub.0.bounds.streams.available_permits(), STREAMS.get() - 1);
+        assert_eq!(keys(&hub), 1);
+
+        drop(existing_one);
+        assert_eq!(hub.0.bounds.streams.available_permits(), STREAMS.get());
+        assert_eq!(keys(&hub), 0);
         drop(watches);
     }
 

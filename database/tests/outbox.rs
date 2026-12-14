@@ -1870,17 +1870,46 @@ async fn the_dead_are_listed_in_order_a_hundred_at_a_time_with_their_last_error(
     setup.at(5);
     let other = setup.dead_after_one_try(OTHER, "other refused").await.unwrap();
     let live = setup.send(ADDRESS, serde_json::json!({})).await.unwrap();
-    let (first_live, live_is_live) = setup
+    let finished = setup.send(OTHER, serde_json::json!({})).await.unwrap();
+    let finished_claim = setup.claim(&[OTHER]).await.unwrap();
+    let finished_hold =
+        finished_claim.messages.into_iter().find(|claimed| claimed.id() == finished).unwrap();
+    assert!(setup.finish(finished_hold.hold()).await.unwrap());
+    let expiring = setup
+        .send_under(
+            OTHER,
+            serde_json::json!({}),
+            database::queries::outbox::Kind::Expiring(database::queries::outbox::TimeToLive::new(
+                std::time::Duration::from_secs(1),
+            )),
+            policy(2, 2_000, 2_000),
+        )
+        .await
+        .unwrap();
+    let expiring_claim = setup.claim(&[OTHER]).await.unwrap();
+    let expiring_hold =
+        expiring_claim.messages.into_iter().find(|claimed| claimed.id() == expiring).unwrap();
+    assert_eq!(
+        setup.fail(expiring_hold.hold(), "expired").await.unwrap(),
+        database::queries::outbox::PutBack::Expired
+    );
+    let (first_state, live_state, finished_state, expired_state) = setup
         .database
         .read(async move |connection| {
-            let dead_check = database::queries::outbox::is_live(connection, first).await?;
-            let live_check = database::queries::outbox::is_live(connection, live).await?;
-            Ok((dead_check, live_check))
+            let dead_state = database::queries::outbox::message_state(connection, first).await?;
+            let live_state = database::queries::outbox::message_state(connection, live).await?;
+            let finished_state =
+                database::queries::outbox::message_state(connection, finished).await?;
+            let expired_state =
+                database::queries::outbox::message_state(connection, expiring).await?;
+            Ok((dead_state, live_state, finished_state, expired_state))
         })
         .await
         .unwrap();
-    assert!(!first_live);
-    assert!(live_is_live);
+    assert_eq!(first_state, database::queries::outbox::MessageState::Dead);
+    assert_eq!(live_state, database::queries::outbox::MessageState::Live);
+    assert_eq!(finished_state, database::queries::outbox::MessageState::Finished);
+    assert_eq!(expired_state, database::queries::outbox::MessageState::Expired);
 
     let page = setup.dead(None, None).await.unwrap();
     let first_dead = database::queries::outbox::Dead {

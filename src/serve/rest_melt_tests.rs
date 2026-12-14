@@ -1277,3 +1277,64 @@ async fn melt_amountless_bolt11_end_to_end_covers_quote_payment_change_failure_a
     assert_eq!(status, axum::http::StatusCode::OK, "{swapped}");
     assert_eq!(swapped["signatures"].as_array().unwrap().len(), 2);
 }
+
+#[tokio::test]
+async fn melt_quote_rejects_wrong_network_and_self_payment_at_intake() {
+    let secp = bitcoin::secp256k1::Secp256k1::new();
+    let mint_secret = bitcoin::secp256k1::SecretKey::from_slice(&[0x77; 32]).unwrap();
+    let mint_pubkey = bitcoin::secp256k1::PublicKey::from_secret_key(&secp, &mint_secret);
+    let lightning = std::sync::Arc::new(serialmint::lightning::FakeLightning::new());
+    lightning.set_node_info(features::melt::LightningNodeInfo {
+        network: features::melt::LightningNetwork::Regtest,
+        identity_pubkey: features::melt::NodePubkey::from_bytes(mint_pubkey.serialize()).unwrap(),
+    });
+    let served = crate::testing::Served::start_with_lightning(std::sync::Arc::clone(&lightning))
+        .await
+        .unwrap();
+
+    let preimage = database::queries::melt_quotes::PaymentPreimage::new([0x88; 32]);
+    let payment_hash =
+        bitcoin::hashes::sha256::Hash::from_slice(preimage.payment_hash().as_bytes()).unwrap();
+    let other_secret = bitcoin::secp256k1::SecretKey::from_slice(&[0x44; 32]).unwrap();
+
+    let wrong_network =
+        lightning_invoice::InvoiceBuilder::new(lightning_invoice::Currency::Bitcoin)
+            .description("wrong network".to_owned())
+            .amount_milli_satoshis(10_000)
+            .payment_hash(payment_hash)
+            .payment_secret(lightning_invoice::PaymentSecret([0x66; 32]))
+            .duration_since_epoch(std::time::Duration::from_secs(2_000_000_000))
+            .expiry_time(std::time::Duration::from_secs(3600))
+            .min_final_cltv_expiry_delta(144)
+            .build_signed(|hash| secp.sign_ecdsa_recoverable(hash, &other_secret))
+            .unwrap()
+            .to_string();
+
+    let (status, body) = post_json(
+        &served,
+        "/v1/melt/quote/bolt11",
+        &serde_json::json!({ "request": wrong_network, "unit": "sat" }),
+    )
+    .await;
+    assert_eq!(status, axum::http::StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+
+    let self_payment = lightning_invoice::InvoiceBuilder::new(lightning_invoice::Currency::Regtest)
+        .description("self payment".to_owned())
+        .amount_milli_satoshis(10_000)
+        .payment_hash(payment_hash)
+        .payment_secret(lightning_invoice::PaymentSecret([0x66; 32]))
+        .duration_since_epoch(std::time::Duration::from_secs(2_000_000_000))
+        .expiry_time(std::time::Duration::from_secs(3600))
+        .min_final_cltv_expiry_delta(144)
+        .build_signed(|hash| secp.sign_ecdsa_recoverable(hash, &mint_secret))
+        .unwrap()
+        .to_string();
+
+    let (status, body) = post_json(
+        &served,
+        "/v1/melt/quote/bolt11",
+        &serde_json::json!({ "request": self_payment, "unit": "sat" }),
+    )
+    .await;
+    assert_eq!(status, axum::http::StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+}

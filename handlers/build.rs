@@ -740,7 +740,6 @@ fn service_trait(
     service: &prost_types::ServiceDescriptorProto,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let whole = &paths.whole;
-    writeln!(out, "#[tonic::async_trait]")?;
     writeln!(out, "pub(crate) trait {}: Send + Sync + 'static {{", service.name())?;
     for rpc in served(paths, service)? {
         let transactions = format!("{}_TRANSACTIONS", rpc.function.to_uppercase());
@@ -753,7 +752,7 @@ fn service_trait(
         let request = format!("tonic::Request<{whole}::{}>", rpc.request);
         writeln!(
             out,
-            "    async fn {}(&self, request: {request}) -> {};",
+            "    fn {}(&self, request: {request}) -> impl Future<Output = {}> + Send;",
             rpc.function,
             answered(&rpc)
         )?;
@@ -786,11 +785,11 @@ fn service_adapter(
             answered(&rpc)
         )?;
         writeln!(out, "        let Self(service) = self;")?;
-        let made = format!("{HELPERS}::request(request)?");
+        writeln!(out, "        let request = {HELPERS}::request(request)?;")?;
         let transactions = format!("{}_TRANSACTIONS", rpc.function.to_uppercase());
         let budget = format!("<T as {whole}::{name}>::{transactions}");
-        let call = format!("{whole}::{name}::{}(service, {made})", rpc.function);
-        writeln!(out, "        database::within({budget}, {call}).await")?;
+        let call = format!("{whole}::{name}::{}(service, request)", rpc.function);
+        writeln!(out, "        database::within({budget}, async move {{ {call}.await }}).await")?;
         writeln!(out, "    }}")?;
     }
     writeln!(out, "}}")?;

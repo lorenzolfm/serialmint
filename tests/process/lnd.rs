@@ -69,6 +69,24 @@ struct Service {
 
 #[tonic::async_trait]
 impl lnrpc::lightning_server::Lightning for Service {
+    async fn get_info(
+        &self,
+        request: tonic::Request<lnrpc::GetInfoRequest>,
+    ) -> Result<tonic::Response<lnrpc::GetInfoResponse>, tonic::Status> {
+        let actual = request.metadata().get("macaroon").and_then(|value| value.to_str().ok());
+        if actual != Some(self.expected_macaroon.as_str()) {
+            return Err(tonic::Status::unauthenticated("invalid macaroon"));
+        }
+        Ok(tonic::Response::new(lnrpc::GetInfoResponse {
+            identity_pubkey: "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"
+                .to_owned(),
+            chains: vec![lnrpc::Chain {
+                chain: "bitcoin".to_owned(),
+                network: "regtest".to_owned(),
+            }],
+        }))
+    }
+
     async fn add_invoice(
         &self,
         _request: tonic::Request<lnrpc::Invoice>,
