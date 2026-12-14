@@ -4,6 +4,9 @@ version = "0.1.0"
 edition = "2024"
 publish = false
 
+[features]
+testing = []
+
 [dependencies]
 axum = { workspace = true }
 base64 = { workspace = true }
@@ -38,6 +41,7 @@ database = { workspace = true, features = ["testing"] }
 deadpool = { workspace = true, features = ["managed"] }
 diesel = { workspace = true }
 features = { workspace = true, features = ["testing"] }
+handlers = { path = ".", features = ["testing"] }
 seal = { workspace = true, features = ["testing"] }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
 tower = { workspace = true, features = ["util"] }

@@ -406,6 +406,7 @@ enum SettledStreamInner {
         stream: Box<tonic::Streaming<lnrpc::Invoice>>,
         after_settle_index: u64,
     },
+    #[cfg(feature = "testing")]
     Channel {
         receiver: tokio::sync::mpsc::Receiver<Result<features::mint::SettledInvoice, StreamEnded>>,
     },
@@ -436,6 +437,7 @@ impl SettledStream {
         }
     }
 
+    #[cfg(feature = "testing")]
     const fn channel(
         receiver: tokio::sync::mpsc::Receiver<Result<features::mint::SettledInvoice, StreamEnded>>,
         last_settle_index: u64,
@@ -489,6 +491,7 @@ impl SettledStream {
                     }
                 }
             },
+            #[cfg(feature = "testing")]
             SettledStreamInner::Channel { receiver } => match receiver.recv().await {
                 Some(Ok(invoice)) => accept_monotonic(&mut self.last_settle_index, invoice),
                 Some(Err(ended)) => Err(ended),
@@ -544,6 +547,7 @@ impl SettledStream {
                 }
                 ready
             },
+            #[cfg(feature = "testing")]
             SettledStreamInner::Channel { receiver } => match receiver.try_recv() {
                 Ok(Ok(invoice)) => Some(accept_monotonic(&mut self.last_settle_index, invoice)),
                 Ok(Err(ended)) => Some(Err(ended)),
@@ -1220,6 +1224,7 @@ fn parse_payment_state(payment: &lnrpc::Payment) -> Result<PaymentState, Lightni
     }
 }
 
+#[cfg(feature = "testing")]
 #[derive(Clone)]
 pub enum FakePaymentBehavior {
     Succeed { preimage: database::queries::melt_quotes::PaymentPreimage, fee_paid_satoshis: u64 },
@@ -1228,8 +1233,10 @@ pub enum FakePaymentBehavior {
     Error(String),
 }
 
+#[cfg(feature = "testing")]
 type FakeSender = tokio::sync::mpsc::Sender<Result<features::mint::SettledInvoice, StreamEnded>>;
 
+#[cfg(feature = "testing")]
 #[derive(Default)]
 enum NextSubscribe {
     #[default]
@@ -1239,17 +1246,20 @@ enum NextSubscribe {
     OutOfOrder,
 }
 
+#[cfg(feature = "testing")]
 enum SubscribePlan {
     Stall,
     Ready(Result<SettledStream, LightningError>),
 }
 
+#[cfg(feature = "testing")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FakePaymentAttempt {
     pub request: database::queries::melt_quotes::MeltRequest,
     pub fee_limit_satoshis: u64,
 }
 
+#[cfg(feature = "testing")]
 #[derive(Default)]
 struct FakeState {
     next_id: u64,
@@ -1273,6 +1283,7 @@ struct FakeState {
     now_override: Option<time::OffsetDateTime>,
 }
 
+#[cfg(feature = "testing")]
 struct FakeInvoice {
     payment_hash: database::queries::mint_quotes::PaymentHash,
     amount_satoshis: u64,
@@ -1280,16 +1291,19 @@ struct FakeInvoice {
     expiry_seconds: i64,
 }
 
+#[cfg(feature = "testing")]
 pub struct FakeLightning {
     state: std::sync::Mutex<FakeState>,
 }
 
+#[cfg(feature = "testing")]
 impl Default for FakeLightning {
     fn default() -> Self {
         Self::new()
     }
 }
 
+#[cfg(feature = "testing")]
 impl FakeLightning {
     #[must_use]
     pub fn new() -> Self {
@@ -1460,6 +1474,7 @@ impl FakeLightning {
     }
 }
 
+#[cfg(feature = "testing")]
 impl Lightning for FakeLightning {
     fn add_invoice<'client>(
         &'client self,
@@ -1667,6 +1682,7 @@ impl Lightning for FakeLightning {
     }
 }
 
+#[cfg(feature = "testing")]
 fn encode_bech32_u64(mut value: u64) -> String {
     const ALPHABET: &[u8; 32] = b"qpzry9x8gf2tvdw0s3jn54khce6mua7l";
     const DIGITS_MAX: usize = 13;
