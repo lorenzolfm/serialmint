@@ -8,6 +8,19 @@ pub const CONTACTS_MAX: usize = 8;
 pub const CONTACT_METHOD_BYTES_MAX: usize = 32;
 pub const CONTACT_INFO_BYTES_MAX: usize = 256;
 
+const _: () = {
+    let bytes = crate::SERVICE_NAME.as_bytes();
+    assert!(!bytes.is_empty(), "empty service name");
+    assert!(bytes.len() <= NAME_BYTES_MAX, "service name past bound");
+    assert!(crate::SERVICE_NAME.is_ascii(), "non-ASCII service name");
+    let mut index = 0;
+    while index < bytes.len() {
+        assert!(!bytes[index].is_ascii_control(), "control character in service name");
+        index += 1;
+    }
+    assert!(index == bytes.len(), "unchecked bytes in service name");
+};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InfoError {
     Empty,
@@ -47,17 +60,35 @@ impl std::fmt::Display for InfoError {
 
 impl std::error::Error for InfoError {}
 
-fn text(value: &str, bytes_max: usize, multiline: bool) -> Result<&str, InfoError> {
+#[derive(Clone, Copy)]
+enum LineBreaks {
+    Forbidden,
+    LineFeedOnly,
+}
+
+fn character_allowed(character: char, line_breaks: LineBreaks) -> bool {
+    if !character.is_control() {
+        return true;
+    }
+    match line_breaks {
+        LineBreaks::Forbidden => false,
+        LineBreaks::LineFeedOnly => character == '\n',
+    }
+}
+
+fn text(value: &str, bytes_max: usize, line_breaks: LineBreaks) -> Result<&str, InfoError> {
+    assert!(bytes_max > 0, "text bound is zero");
     if value.is_empty() {
         return Err(InfoError::Empty);
     }
     if value.len() > bytes_max {
         return Err(InfoError::Long { bytes: value.len(), bytes_max });
     }
-    let disallowed = |character: char| character.is_control() && (!multiline || character != '\n');
-    if value.chars().any(disallowed) {
+    if !value.chars().all(|character| character_allowed(character, line_breaks)) {
         return Err(InfoError::Control);
     }
+    assert!(!value.is_empty(), "empty text");
+    assert!(value.len() <= bytes_max, "{} bytes, past {bytes_max}", value.len());
     Ok(value)
 }
 
@@ -80,6 +111,11 @@ pub type Motd = Text<MOTD_BYTES_MAX, true>;
 impl<const BYTES_MAX: usize, const MULTILINE: bool> Text<BYTES_MAX, MULTILINE> {
     #[must_use]
     pub fn as_str(&self) -> &str {
+        const {
+            assert!(BYTES_MAX > 0, "text bound is zero");
+        }
+        assert!(!self.0.is_empty(), "empty text");
+        assert!(self.0.len() <= BYTES_MAX, "{} bytes, past {BYTES_MAX}", self.0.len());
         &self.0
     }
 }
@@ -90,7 +126,11 @@ impl<const BYTES_MAX: usize, const MULTILINE: bool> std::str::FromStr
     type Err = InfoError;
 
     fn from_str(value: &str) -> Result<Self, Self::Err> {
-        text(value, BYTES_MAX, MULTILINE).map(|value| Self(value.to_owned()))
+        const {
+            assert!(BYTES_MAX > 0, "text bound is zero");
+        }
+        let line_breaks = if MULTILINE { LineBreaks::LineFeedOnly } else { LineBreaks::Forbidden };
+        text(value, BYTES_MAX, line_breaks).map(|value| Self(value.to_owned()))
     }
 }
 
@@ -108,7 +148,7 @@ impl std::str::FromStr for HttpUrl {
     type Err = InfoError;
 
     fn from_str(value: &str) -> Result<Self, Self::Err> {
-        let value = text(value, URL_BYTES_MAX, false)?;
+        let value = text(value, URL_BYTES_MAX, LineBreaks::Forbidden)?;
         if !value.bytes().all(|byte| byte.is_ascii_graphic()) {
             return Err(InfoError::NotHttpUrl);
         }
@@ -208,7 +248,7 @@ impl std::str::FromStr for Contact {
         if !method_valid {
             return Err(InfoError::Method);
         }
-        let info = text(info, CONTACT_INFO_BYTES_MAX, false)?;
+        let info = text(info, CONTACT_INFO_BYTES_MAX, LineBreaks::Forbidden)?;
         Ok(Self { method: method.to_owned(), info: info.to_owned() })
     }
 }
@@ -253,6 +293,16 @@ pub struct OperatorInfo {
     pub tos_url: Option<HttpUrl>,
 }
 
+impl OperatorInfo {
+    #[must_use]
+    pub fn mint_name(&self) -> &str {
+        let name = self.name.as_ref().map_or(crate::SERVICE_NAME, Name::as_str);
+        assert!(!name.is_empty(), "empty mint name");
+        assert!(name.len() <= NAME_BYTES_MAX, "{} bytes, past {NAME_BYTES_MAX}", name.len());
+        name
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -290,7 +340,9 @@ mod tests {
                 bytes_max: crate::info::DESCRIPTION_LONG_BYTES_MAX,
             })
         );
-        let motd = "x".repeat(crate::info::MOTD_BYTES_MAX + 1);
+        let motd_at_bound = "x".repeat(crate::info::MOTD_BYTES_MAX);
+        assert_eq!(motd_at_bound.parse::<crate::info::Motd>().unwrap().as_str(), motd_at_bound);
+        let motd = format!("{motd_at_bound}x");
         assert!(matches!(
             motd.parse::<crate::info::Motd>(),
             Err(crate::info::InfoError::Long { bytes_max: crate::info::MOTD_BYTES_MAX, .. })
@@ -312,6 +364,7 @@ mod tests {
             "nul\0",
             "escape\u{1b}[31m",
             "del\u{7f}",
+            "next\u{85}line",
         ] {
             assert_eq!(
                 control.parse::<crate::info::Name>(),
@@ -335,6 +388,16 @@ mod tests {
             );
         }
         assert_eq!("".parse::<crate::info::Motd>(), Err(crate::info::InfoError::Empty));
+        assert_eq!(
+            crate::SERVICE_NAME.parse::<crate::info::Name>().unwrap().as_str(),
+            crate::SERVICE_NAME
+        );
+        assert_eq!(crate::info::OperatorInfo::default().mint_name(), crate::SERVICE_NAME);
+        let named = crate::info::OperatorInfo {
+            name: Some("Example Mint".parse().unwrap()),
+            ..crate::info::OperatorInfo::default()
+        };
+        assert_eq!(named.mint_name(), "Example Mint");
     }
 
     #[test]

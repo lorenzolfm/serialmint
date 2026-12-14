@@ -557,14 +557,18 @@ mod tests {
         for (key, _) in every {
             assert_eq!(read(&[(key, "")]).unwrap_err(), format!("{key}: empty"));
         }
-        assert_eq!(
-            read(&[("MINT_NAME", "line\nfeed")]).unwrap_err(),
-            format!("MINT_NAME: {}", features::info::InfoError::Control)
-        );
-        assert_eq!(
-            read(&[("MINT_MOTD", "line\r\nfeed")]).unwrap_err(),
-            format!("MINT_MOTD: {}", features::info::InfoError::Control)
-        );
+        for (key, value) in [
+            ("MINT_NAME", "line\nfeed"),
+            ("MINT_DESCRIPTION", "line\nfeed"),
+            ("MINT_DESCRIPTION_LONG", "line\r\nfeed"),
+            ("MINT_MOTD", "line\r\nfeed"),
+        ] {
+            assert_eq!(
+                read(&[(key, value)]).unwrap_err(),
+                format!("{key}: {}", features::info::InfoError::Control),
+                "{key}"
+            );
+        }
     }
 
     #[test]

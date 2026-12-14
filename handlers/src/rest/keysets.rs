@@ -231,10 +231,7 @@ async fn get_info(
     ]);
     let operator = &*state.operator_info;
     axum::Json(GetInfoResponse {
-        name: operator
-            .name
-            .as_ref()
-            .map_or_else(|| features::SERVICE_NAME.to_owned(), |name| name.as_str().to_owned()),
+        name: operator.mint_name().to_owned(),
         public_key: state.mint_keys.mint_public_key().to_hex(),
         version: format!("{}/{}", features::SERVICE_NAME, state.mint_version),
         description: operator
