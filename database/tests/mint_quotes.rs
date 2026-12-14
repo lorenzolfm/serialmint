@@ -40,15 +40,12 @@ async fn mint_quote_lifecycle_and_lightning_cursor_advance_monotonically() {
         })
         .await
         .unwrap();
-    assert_eq!(created.quote_digest(), digest);
-    assert_eq!(created.amount().get(), 100);
-    assert_eq!(created.description(), Some("espresso"));
-    assert_eq!(created.pubkey(), Some(pubkey));
-    assert_eq!(created.updated_at(), fixed);
-    assert_eq!(
-        database::queries::mint_quotes::MintQuote::from(created.clone()).payment_hash(),
-        None
-    );
+    assert_eq!(created.core().quote_digest(), digest);
+    assert_eq!(created.core().amount().get(), 100);
+    assert_eq!(created.core().description(), Some("espresso"));
+    assert_eq!(created.core().pubkey(), Some(pubkey));
+    assert_eq!(created.core().updated_at(), fixed);
+    assert_eq!(database::queries::mint_quotes::MintQuote::from(created.clone()).invoice(), None);
 
     let invoice =
         database::queries::mint_quotes::Bolt11Invoice::new("lnbc1000n1p0testq".to_owned()).unwrap();
@@ -68,9 +65,12 @@ async fn mint_quote_lifecycle_and_lightning_cursor_advance_monotonically() {
         })
         .await
         .unwrap();
-    assert_eq!(with_invoice.request(), &invoice);
-    assert_eq!(with_invoice.payment_hash(), payment_hash);
-    assert!(with_invoice.updated_at().unix_timestamp() > created.updated_at().unix_timestamp());
+    assert_eq!(with_invoice.invoice().request(), &invoice);
+    assert_eq!(with_invoice.invoice().payment_hash(), payment_hash);
+    assert!(
+        with_invoice.core().updated_at().unix_timestamp()
+            > created.core().updated_at().unix_timestamp()
+    );
 
     let found_by_hash = database
         .read(async move |connection| {
@@ -83,8 +83,13 @@ async fn mint_quote_lifecycle_and_lightning_cursor_advance_monotonically() {
         found_by_hash,
         vec![database::queries::mint_quotes::MintQuote::from(with_invoice.clone())]
     );
-    assert_eq!(found_by_hash[0].pubkey(), Some(pubkey));
-    assert_eq!(found_by_hash[0].payment_hash(), Some(payment_hash));
+    assert_eq!(found_by_hash[0].core().pubkey(), Some(pubkey));
+    assert_eq!(
+        found_by_hash[0]
+            .invoice()
+            .map(database::queries::mint_quotes::MintQuoteInvoice::payment_hash),
+        Some(payment_hash)
+    );
 
     let with_invoice_for_paid = with_invoice.clone();
     let paid = database
@@ -101,7 +106,10 @@ async fn mint_quote_lifecycle_and_lightning_cursor_advance_monotonically() {
     let [paid] = <[_; 1]>::try_from(paid).unwrap();
     assert_eq!(paid.amount_paid().get(), 100);
     assert_eq!(paid.mintable_amount().get(), 100);
-    assert!(paid.updated_at().unix_timestamp() > with_invoice.updated_at().unix_timestamp());
+    assert!(
+        paid.core().updated_at().unix_timestamp()
+            > with_invoice.core().updated_at().unix_timestamp()
+    );
 
     let partial_amount = database::types::PositiveBigint::try_from(40).unwrap();
     let paid_for_partial = paid.clone();
@@ -121,7 +129,9 @@ async fn mint_quote_lifecycle_and_lightning_cursor_advance_monotonically() {
     };
     assert_eq!(partial.amount_issued(), 40);
     assert_eq!(partial.mintable_amount().get(), 60);
-    assert!(partial.updated_at().unix_timestamp() > paid.updated_at().unix_timestamp());
+    assert!(
+        partial.core().updated_at().unix_timestamp() > paid.core().updated_at().unix_timestamp()
+    );
 
     let partial_for_full = partial.clone();
     let full_outcome = database
@@ -135,7 +145,9 @@ async fn mint_quote_lifecycle_and_lightning_cursor_advance_monotonically() {
         panic!("expected full issuance: {full_outcome:?}");
     };
     assert_eq!(full.amount_issued().get(), 100);
-    assert!(full.updated_at().unix_timestamp() > partial.updated_at().unix_timestamp());
+    assert!(
+        full.core().updated_at().unix_timestamp() > partial.core().updated_at().unix_timestamp()
+    );
 
     let found_by_digest = database
         .read(async move |connection| {
@@ -144,7 +156,14 @@ async fn mint_quote_lifecycle_and_lightning_cursor_advance_monotonically() {
         .await
         .unwrap();
     assert_eq!(found_by_digest, Some(database::queries::mint_quotes::MintQuote::from(full)));
-    assert_eq!(found_by_digest.as_ref().unwrap().payment_hash(), Some(payment_hash));
+    assert_eq!(
+        found_by_digest
+            .as_ref()
+            .unwrap()
+            .invoice()
+            .map(database::queries::mint_quotes::MintQuoteInvoice::payment_hash),
+        Some(payment_hash)
+    );
 
     let initial_cursor = database
         .read(async |connection| database::queries::lightning_cursor::read(connection).await)
@@ -348,9 +367,12 @@ async fn a_paid_batch_keeps_its_order_and_an_already_paid_quote_rolls_it_back() 
         .unwrap();
     assert_eq!(batch_paid.len(), batch_quotes.len());
     for (paid, (original, expected_amount)) in batch_paid.iter().zip(&batch_quotes) {
-        assert_eq!(paid.id(), original.id());
+        assert_eq!(paid.core().id(), original.core().id());
         assert_eq!(paid.amount_paid().get(), u64::try_from(**expected_amount).unwrap());
-        assert!(paid.updated_at().unix_timestamp() > original.updated_at().unix_timestamp());
+        assert!(
+            paid.core().updated_at().unix_timestamp()
+                > original.core().updated_at().unix_timestamp()
+        );
     }
 
     let stale_already_paid = unpaid_quotes[0].clone();
@@ -371,7 +393,7 @@ async fn a_paid_batch_keeps_its_order_and_an_already_paid_quote_rolls_it_back() 
         Err(database::Error::RowCount { found: database::Found::Exactly(1), .. })
     ));
 
-    let still_unpaid_digest = unpaid_quotes[4].quote_digest();
+    let still_unpaid_digest = unpaid_quotes[4].core().quote_digest();
     let reloaded = database
         .read(async move |connection| {
             database::queries::mint_quotes::find_by_digest(connection, still_unpaid_digest).await
