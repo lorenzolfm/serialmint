@@ -8,6 +8,7 @@
   --ink-muted: #4b535c;
   --border: #d8d4ca;
   --border-strong: #b8b2a4;
+  --border-control: #7e786c;
   --accent: #0c6b58;
   --accent-hover: #095445;
   --accent-soft: #e3f2ee;
@@ -37,6 +38,7 @@
     --ink-muted: #9aa7ae;
     --border: #263138;
     --border-strong: #394851;
+    --border-control: #687e8c;
     --accent: #4dd4b0;
     --accent-hover: #6de0c1;
     --accent-soft: rgba(77, 212, 176, 0.13);
@@ -59,6 +61,7 @@
   --ink-muted: #9aa7ae;
   --border: #263138;
   --border-strong: #394851;
+  --border-control: #687e8c;
   --accent: #4dd4b0;
   --accent-hover: #6de0c1;
   --accent-soft: rgba(77, 212, 176, 0.13);
@@ -243,7 +246,7 @@ pre code {
   font-weight: 600;
   color: var(--ink);
   background: var(--surface);
-  border: 1px solid var(--border-strong);
+  border: 1px solid var(--border-control);
   border-radius: var(--radius-sm);
   padding: 0.3rem 0.65rem;
   cursor: pointer;
@@ -337,7 +340,7 @@ pre code {
 .button-secondary {
   background: var(--surface);
   color: var(--ink);
-  border-color: var(--border-strong);
+  border-color: var(--border-control);
 }
 
 .button-secondary:hover {
@@ -756,7 +759,7 @@ main,
   gap: 0.25rem;
   padding: 1.2rem 1.35rem;
   background: var(--surface);
-  border: 1px solid var(--border);
+  border: 1px solid var(--border-control);
   border-radius: var(--radius);
   text-decoration: none;
   color: var(--ink);
