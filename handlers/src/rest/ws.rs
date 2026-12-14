@@ -26,10 +26,16 @@ pub(crate) fn routes(
         axum::Router::new().route(
             "/v1/ws",
             axum::routing::get(
-                move |upgrade: axum::extract::ws::WebSocketUpgrade,
+                move |upgrade: Result<
+                    axum::extract::ws::WebSocketUpgrade,
+                    axum::extract::ws::rejection::WebSocketUpgradeRejection,
+                >,
                       axum::extract::State(state): axum::extract::State<crate::state::AppState>| {
                     let draining = draining.clone();
-                    async move { get_ws(upgrade, state, draining) }
+                    async move {
+                        let upgrade = upgrade.map_err(crate::rest::cashu::CashuRefusal::from)?;
+                        Ok::<_, crate::rest::cashu::CashuRefusal>(get_ws(upgrade, state, draining))
+                    }
                 },
             ),
         ),

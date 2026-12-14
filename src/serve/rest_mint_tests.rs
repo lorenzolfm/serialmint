@@ -272,6 +272,19 @@ async fn mint_routes_enforce_validation_errors_and_service_unavailable_on_lnd_fa
         "{bad_description}"
     );
 
+    let (status, nul_description) = post_json(
+        &served,
+        "/v1/mint/quote/bolt11",
+        &serde_json::json!({ "amount": 10, "unit": "sat", "description": "bad\0description" }),
+    )
+    .await;
+    assert_eq!(status, axum::http::StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(
+        nul_description,
+        serde_json::json!({ "detail": "description is invalid", "code": 0 }),
+        "{nul_description}"
+    );
+
     let malformed_json_request = axum::http::Request::post("/v1/mint/quote/bolt11")
         .header(axum::http::header::CONTENT_TYPE, "application/json")
         .body(axum::body::Body::from("{invalid"))
@@ -286,16 +299,20 @@ async fn mint_routes_enforce_validation_errors_and_service_unavailable_on_lnd_fa
         serde_json::json!({ "detail": "request body is not valid JSON", "code": 0 })
     );
 
-    let missing_ct_request = axum::http::Request::post("/v1/mint/quote/bolt11")
+    let missing_content_type_request = axum::http::Request::post("/v1/mint/quote/bolt11")
         .body(axum::body::Body::from(r#"{"amount":10,"unit":"sat"}"#))
         .unwrap();
-    let missing_ct_response = served.rest(missing_ct_request).await;
-    assert_eq!(missing_ct_response.status(), axum::http::StatusCode::UNSUPPORTED_MEDIA_TYPE);
-    let missing_ct_bytes =
-        axum::body::to_bytes(missing_ct_response.into_body(), usize::MAX).await.unwrap();
-    let missing_ct: serde_json::Value = serde_json::from_slice(&missing_ct_bytes).unwrap();
+    let missing_content_type_response = served.rest(missing_content_type_request).await;
     assert_eq!(
-        missing_ct,
+        missing_content_type_response.status(),
+        axum::http::StatusCode::UNSUPPORTED_MEDIA_TYPE
+    );
+    let missing_content_type_bytes =
+        axum::body::to_bytes(missing_content_type_response.into_body(), usize::MAX).await.unwrap();
+    let missing_content_type: serde_json::Value =
+        serde_json::from_slice(&missing_content_type_bytes).unwrap();
+    assert_eq!(
+        missing_content_type,
         serde_json::json!({ "detail": "content type must be application/json", "code": 0 })
     );
 
