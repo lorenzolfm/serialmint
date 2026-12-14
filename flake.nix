@@ -946,19 +946,27 @@
 
                 timeout 10 tail --pid="$pid" --follow /dev/null || true
                 cat logs
-                if ! kill -0 "$pid" 2> /dev/null; then
-                  status=0
-                  wait "$pid" || status=$?
-                  pid=""
-                  echo "the image exited with $status" >&2
+                if kill -0 "$pid" 2> /dev/null; then
+                  echo "the image stayed running despite unreachable LND" >&2
                   exit 1
                 fi
-                for line in ' migration run version=' ' migrated count=' ' leading'; do
+                status=0
+                wait "$pid" || status=$?
+                pid=""
+                if [ "$status" != 1 ]; then
+                  echo "the image exited with $status, expected 1 when LND is unreachable" >&2
+                  exit 1
+                fi
+                for line in ' migration run version=' ' migrated count=' ' stopped error=LND: '; do
                   if ! grep --quiet --fixed-strings -- "$line" logs; then
                     echo "the image's logs have no line with '$line'" >&2
                     exit 1
                   fi
                 done
+                if grep --quiet --fixed-strings -- ' listening ' logs; then
+                  echo "the image opened listening sockets despite LND probe failure" >&2
+                  exit 1
+                fi
 
                 touch "$out"
               '';

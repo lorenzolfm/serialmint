@@ -94,8 +94,7 @@ async fn post_mint_quote(
     axum::extract::State(state): axum::extract::State<crate::state::AppState>,
     body: Result<axum::Json<PostMintQuoteBolt11Request>, axum::extract::rejection::JsonRejection>,
 ) -> Result<axum::Json<PostMintQuoteBolt11Response>, crate::rest::cashu::CashuRefusal> {
-    let axum::Json(body) =
-        body.map_err(|rejection| crate::rest::cashu::CashuRefusal::Transport(rejection.into()))?;
+    let axum::Json(body) = body.map_err(crate::rest::cashu::CashuRefusal::from)?;
     let Ok(unit) = body.unit.parse::<database::queries::keysets::MintUnit>() else {
         return Err(crate::rest::cashu::CashuRefusal::protocol(
             crate::rest::cashu::CashuProtocolError::UnitUnsupported,
@@ -107,7 +106,18 @@ async fn post_mint_quote(
         Some(raw) => {
             let parsed =
                 database::queries::mint_quotes::QuoteDescription::new(raw).map_err(|error| {
-                    crate::rest::cashu::CashuRefusal::unprocessable(format!("description {error}"))
+                    match error {
+                        database::queries::mint_quotes::QuoteDescriptionError::TooLong => {
+                            crate::rest::cashu::CashuRefusal::unprocessable(
+                                "description is too long",
+                            )
+                        },
+                        database::queries::mint_quotes::QuoteDescriptionError::Text(_) => {
+                            crate::rest::cashu::CashuRefusal::unprocessable(
+                                "description is invalid",
+                            )
+                        },
+                    }
                 })?;
             Some(parsed)
         },
@@ -220,8 +230,7 @@ async fn post_mint(
     axum::extract::State(state): axum::extract::State<crate::state::AppState>,
     body: Result<axum::Json<PostMintBolt11Request>, axum::extract::rejection::JsonRejection>,
 ) -> Result<axum::Json<PostMintBolt11Response>, crate::rest::cashu::CashuRefusal> {
-    let axum::Json(body) =
-        body.map_err(|rejection| crate::rest::cashu::CashuRefusal::Transport(rejection.into()))?;
+    let axum::Json(body) = body.map_err(crate::rest::cashu::CashuRefusal::from)?;
     let Ok(quote_id) = features::mint::QuoteId::parse(&body.quote) else {
         return Err(crate::rest::cashu::CashuRefusal::protocol(
             crate::rest::cashu::CashuProtocolError::UnknownQuote,

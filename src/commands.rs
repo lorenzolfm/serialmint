@@ -1,17 +1,111 @@
 use std::io::BufRead as _;
+use std::io::Write as _;
 
 const USAGE: &str = "usage: serialmint, to serve, serialmint admin create [--solo], \
                      serialmint admin deactivate, serialmint admin remove-passkeys, or \
                      serialmint admin <sign-in|sign-out|change-password|whoami|totp|permissions|\
                      crons|keysets|logs|melts|messages>";
 
+const ROOT_HELP: &str = "\
+serialmint - Bolt11 Cashu mint
+
+Usage:
+  serialmint
+  serialmint [OPTIONS]
+  serialmint admin <SUBCOMMAND>
+
+Commands:
+  admin create           Create an admin user (reads email from stdin)
+  admin deactivate       Deactivate an admin user (reads email from stdin)
+  admin remove-passkeys  Remove live passkeys for an admin (reads email from stdin)
+
+Options:
+  -h, --help             Print help
+  -V, --version          Print version
+";
+
+const ADMIN_HELP: &str = "\
+Manage serialmint admin users
+
+Usage:
+  serialmint admin <SUBCOMMAND>
+
+Commands:
+  create           Create an admin user (requires DATABASE_URL, BLIND_INDEX_KEY, CIPHER_KEY_*)
+  deactivate       Deactivate an admin user (requires DATABASE_URL, BLIND_INDEX_KEY)
+  remove-passkeys  Remove live passkeys (requires DATABASE_URL, BLIND_INDEX_KEY)
+
+Options:
+  -h, --help       Print help
+";
+
+const ADMIN_CREATE_HELP: &str = "\
+Create an admin user and print its generated password once
+
+Usage:
+  serialmint admin create [--solo]
+
+Reads the admin email from the first line of stdin.
+Required environment variables: DATABASE_URL, BLIND_INDEX_KEY, CIPHER_KEY_SENSITIVE,
+CIPHER_KEY_REGULAR, CIPHER_KEY_TOTP, CIPHER_KEY_ADMIN_LOG.
+
+Options:
+  --solo      Grant all admin permissions at creation (only when no active granter exists)
+  -h, --help  Print help
+";
+
+const ADMIN_DEACTIVATE_HELP: &str = "\
+Deactivate an admin user and end all active sessions
+
+Usage:
+  serialmint admin deactivate
+
+Reads the admin email from the first line of stdin.
+Required environment variables: DATABASE_URL, BLIND_INDEX_KEY.
+
+Options:
+  -h, --help  Print help
+";
+
+const ADMIN_REMOVE_PASSKEYS_HELP: &str = "\
+Remove all live passkeys for an admin user and end active sessions
+
+Usage:
+  serialmint admin remove-passkeys
+
+Reads the admin email from the first line of stdin.
+Required environment variables: DATABASE_URL, BLIND_INDEX_KEY.
+
+Options:
+  -h, --help  Print help
+";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HelpTopic {
+    Root,
+    Admin,
+    AdminCreate,
+    AdminDeactivate,
+    AdminRemovePasskeys,
+}
+
 #[derive(Debug, PartialEq)]
 pub(crate) enum Command {
     Serve,
+    Help(HelpTopic),
+    Version,
     AdminCreate { solo: bool },
     AdminDeactivate,
     AdminRemovePasskeys,
     AdminClient(crate::admin_cli::Request),
+}
+
+fn is_help(flag: &str) -> bool {
+    matches!(flag, "-h" | "--help")
+}
+
+fn is_version(flag: &str) -> bool {
+    matches!(flag, "-V" | "--version")
 }
 
 impl Command {
@@ -26,17 +120,33 @@ impl Command {
         }
         match words.as_slice() {
             [] => Ok(Self::Serve),
+            [flag] if is_help(flag) => Ok(Self::Help(HelpTopic::Root)),
+            [flag] if is_version(flag) => Ok(Self::Version),
+            [admin, flag] if admin == "admin" && is_help(flag) => Ok(Self::Help(HelpTopic::Admin)),
             [admin, create] if admin == "admin" && create == "create" => {
                 Ok(Self::AdminCreate { solo: false })
             },
             [admin, create, solo] if admin == "admin" && create == "create" && solo == "--solo" => {
                 Ok(Self::AdminCreate { solo: true })
             },
+            [admin, create, flag] if admin == "admin" && create == "create" && is_help(flag) => {
+                Ok(Self::Help(HelpTopic::AdminCreate))
+            },
             [admin, deactivate] if admin == "admin" && deactivate == "deactivate" => {
                 Ok(Self::AdminDeactivate)
             },
+            [admin, deactivate, flag]
+                if admin == "admin" && deactivate == "deactivate" && is_help(flag) =>
+            {
+                Ok(Self::Help(HelpTopic::AdminDeactivate))
+            },
             [admin, remove] if admin == "admin" && remove == "remove-passkeys" => {
                 Ok(Self::AdminRemovePasskeys)
+            },
+            [admin, remove, flag]
+                if admin == "admin" && remove == "remove-passkeys" && is_help(flag) =>
+            {
+                Ok(Self::Help(HelpTopic::AdminRemovePasskeys))
             },
             [admin, rest @ ..] if admin == "admin" => match crate::admin_cli::parse(rest) {
                 Some(parsed) => parsed.map(Self::AdminClient),
@@ -47,13 +157,41 @@ impl Command {
     }
 }
 
+pub(crate) fn help_text(topic: HelpTopic) -> &'static str {
+    match topic {
+        HelpTopic::Root => ROOT_HELP,
+        HelpTopic::Admin => ADMIN_HELP,
+        HelpTopic::AdminCreate => ADMIN_CREATE_HELP,
+        HelpTopic::AdminDeactivate => ADMIN_DEACTIVATE_HELP,
+        HelpTopic::AdminRemovePasskeys => ADMIN_REMOVE_PASSKEYS_HELP,
+    }
+}
+
+pub(crate) const fn version_text() -> &'static str {
+    concat!(env!("CARGO_PKG_NAME"), " ", env!("CARGO_PKG_VERSION"), "\n")
+}
+
+pub(crate) fn print_help(topic: HelpTopic) -> Result<(), String> {
+    let mut out = std::io::stdout().lock();
+    out.write_all(help_text(topic).as_bytes())
+        .and_then(|()| out.flush())
+        .map_err(|error| format!("stdout: {error}"))
+}
+
+pub(crate) fn print_version() -> Result<(), String> {
+    let mut out = std::io::stdout().lock();
+    out.write_all(version_text().as_bytes())
+        .and_then(|()| out.flush())
+        .map_err(|error| format!("stdout: {error}"))
+}
+
 pub(crate) async fn admin_create(
-    settings: crate::environment::Settings,
+    settings: crate::environment::AdminCreateSettings,
     solo: bool,
 ) -> Result<(), String> {
     let email = read_stdin_email("admin create")?;
-    let crate::environment::Settings { database_url, cipher, indexes, .. } = settings;
-    let host = kernel_host("admin create")?;
+    let crate::environment::AdminCreateSettings { database_url, cipher, indexes } = settings;
+    let host = current_host("admin create")?;
     let hasher = password::Hasher::new(std::num::NonZeroU8::MIN);
     with_database(database_url, async |database, sessions, out| {
         if solo {
@@ -65,9 +203,11 @@ pub(crate) async fn admin_create(
     .await
 }
 
-pub(crate) async fn admin_deactivate(settings: crate::environment::Settings) -> Result<(), String> {
+pub(crate) async fn admin_deactivate(
+    settings: crate::environment::AdminSettings,
+) -> Result<(), String> {
     let email = read_stdin_email("admin deactivate")?;
-    let crate::environment::Settings { database_url, indexes, .. } = settings;
+    let crate::environment::AdminSettings { database_url, indexes } = settings;
     with_database(database_url, async |database, sessions, out| {
         deactivate(database, sessions, &indexes, &email, out).await
     })
@@ -104,11 +244,11 @@ async fn deactivate(
 }
 
 pub(crate) async fn admin_remove_passkeys(
-    settings: crate::environment::Settings,
+    settings: crate::environment::AdminSettings,
 ) -> Result<(), String> {
     let email = read_stdin_email("admin remove-passkeys")?;
-    let crate::environment::Settings { database_url, indexes, .. } = settings;
-    let host = kernel_host("admin remove-passkeys")?;
+    let crate::environment::AdminSettings { database_url, indexes } = settings;
+    let host = current_host("admin remove-passkeys")?;
     with_database(database_url, async |database, sessions, out| {
         remove_passkeys(database, sessions, &indexes, &email, &host, out).await
     })
@@ -201,13 +341,10 @@ fn read_email(input: impl std::io::BufRead) -> Result<features::admins::Email, S
     features::admins::Email::try_from(text).map_err(refused)
 }
 
-const KERNEL_HOSTNAME: &str = "/proc/sys/kernel/hostname";
-
-fn kernel_host(command: &str) -> Result<database::queries::admin_users::Host, String> {
-    let refused = |error: &dyn std::fmt::Display| format!("{command}: {KERNEL_HOSTNAME}: {error}");
-    let read = std::fs::read_to_string(KERNEL_HOSTNAME).map_err(|error| refused(&error))?;
-    let name = read.strip_suffix('\n').unwrap_or(&read);
-    database::queries::admin_users::Host::try_from(name.to_owned()).map_err(|error| refused(&error))
+fn current_host(command: &str) -> Result<database::queries::admin_users::Host, String> {
+    let refused = |error: &dyn std::fmt::Display| format!("{command}: hostname: {error}");
+    let name = gethostname::gethostname().into_string().map_err(|_| refused(&"not UTF-8"))?;
+    database::queries::admin_users::Host::try_from(name).map_err(|error| refused(&error))
 }
 
 async fn create(
@@ -637,12 +774,12 @@ mod tests {
     }
 
     #[test]
-    fn the_kernel_s_hostname_is_read_without_its_line_ending() {
-        let read = std::fs::read_to_string(crate::commands::KERNEL_HOSTNAME).unwrap();
+    fn the_system_hostname_is_read_cross_platform() {
+        let expected = gethostname::gethostname().into_string().unwrap();
 
-        let host = crate::commands::kernel_host("admin create").unwrap();
+        let host = crate::commands::current_host("admin create").unwrap();
 
-        assert_eq!(format!("{host}\n"), read);
+        assert_eq!(host.to_string(), expected);
     }
 
     fn parse(arguments: &[&str]) -> Result<crate::commands::Command, String> {
@@ -672,6 +809,48 @@ mod tests {
     }
 
     #[test]
+    fn help_and_version_flags_are_accepted_globally_and_per_subcommand() {
+        for flag in ["-h", "--help"] {
+            assert_eq!(
+                parse(&[flag]),
+                Ok(crate::commands::Command::Help(crate::commands::HelpTopic::Root))
+            );
+            assert_eq!(
+                parse(&["admin", flag]),
+                Ok(crate::commands::Command::Help(crate::commands::HelpTopic::Admin))
+            );
+            assert_eq!(
+                parse(&["admin", "create", flag]),
+                Ok(crate::commands::Command::Help(crate::commands::HelpTopic::AdminCreate))
+            );
+            assert_eq!(
+                parse(&["admin", "deactivate", flag]),
+                Ok(crate::commands::Command::Help(crate::commands::HelpTopic::AdminDeactivate))
+            );
+            assert_eq!(
+                parse(&["admin", "remove-passkeys", flag]),
+                Ok(crate::commands::Command::Help(crate::commands::HelpTopic::AdminRemovePasskeys))
+            );
+        }
+        for flag in ["-V", "--version"] {
+            assert_eq!(parse(&[flag]), Ok(crate::commands::Command::Version));
+        }
+        assert_eq!(
+            crate::commands::version_text(),
+            format!("serialmint {}\n", env!("CARGO_PKG_VERSION"))
+        );
+        for topic in [
+            crate::commands::HelpTopic::Root,
+            crate::commands::HelpTopic::Admin,
+            crate::commands::HelpTopic::AdminCreate,
+            crate::commands::HelpTopic::AdminDeactivate,
+            crate::commands::HelpTopic::AdminRemovePasskeys,
+        ] {
+            assert!(crate::commands::help_text(topic).contains("Usage:"), "{topic:?}");
+        }
+    }
+
+    #[test]
     fn any_other_arguments_are_refused_with_the_usage() {
         let refused = [
             &["serve"][..],
@@ -685,7 +864,8 @@ mod tests {
             &["admin", "remove_passkeys"],
             &["Admin", "create"],
             &["admin", "Deactivate"],
-            &["--help"],
+            &["admin", "--version"],
+            &["admin", "create", "--version"],
         ];
         for arguments in refused {
             assert_eq!(parse(arguments), Err(crate::commands::USAGE.to_owned()), "{arguments:?}");

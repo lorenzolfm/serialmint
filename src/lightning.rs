@@ -12,6 +12,8 @@ const LND_CLIENT_PING_MIN_WAIT: std::time::Duration = std::time::Duration::from_
 
 pub const UNARY_RPC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 
+const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(6);
+
 const STREAM_OPEN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
 pub const STREAM_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(150);
@@ -59,6 +61,9 @@ const TLS_CERTIFICATE_BASE64_BYTES_MAX: usize = TLS_CERTIFICATE_BYTES_MAX.div_ce
 const MACAROON_HEX_MAX: usize = 8192;
 
 const _: () = assert!(!UNARY_RPC_TIMEOUT.is_zero());
+const _: () = assert!(!PROBE_TIMEOUT.is_zero());
+const _: () =
+    assert!(PROBE_TIMEOUT.as_nanos() == CONNECT_TIMEOUT.as_nanos() + UNARY_RPC_TIMEOUT.as_nanos());
 const _: () = assert!(!STREAM_IDLE_TIMEOUT.is_zero());
 const _: () = assert!(STREAM_IDLE_TIMEOUT.as_nanos() < STREAM_TOTAL_TIMEOUT.as_nanos());
 const _: () = assert!(LIST_PAGE_SIZE == 100);
@@ -648,6 +653,32 @@ impl LndClient {
             .map_err(|error| LightningError::InvalidConfiguration(error.to_string()))?;
         let channel = builder.connect_lazy();
         Ok(Self { channel, macaroon })
+    }
+
+    pub async fn probe(&self) -> Result<(), LightningError> {
+        let mut client = lnrpc::lightning_client::LightningClient::new(self.channel.clone());
+        let request = self.unary_request(
+            lnrpc::ListInvoiceRequest {
+                pending_only: false,
+                index_offset: 0,
+                num_max_invoices: 1,
+                reversed: false,
+            },
+            UNARY_RPC_TIMEOUT,
+        );
+        let response = tokio::time::timeout(PROBE_TIMEOUT, client.list_invoices(request))
+            .await
+            .map_err(|_| LightningError::Rpc("ListInvoices probe timed out".to_owned()))?
+            .map_err(|status| LightningError::Rpc(status.to_string()))?
+            .into_inner();
+        if response.invoices.len() > 1 {
+            return Err(LightningError::InvalidResponse(format!(
+                "ListInvoices probe returned {} invoices, exceeding limit 1",
+                response.invoices.len()
+            )));
+        }
+        assert!(response.invoices.len() <= 1);
+        Ok(())
     }
 
     #[cfg(test)]
@@ -1724,6 +1755,7 @@ mod tests {
         forward_page_limit: Option<usize>,
         subscribe_mode: SubscribeMode,
         stall_list_offset: bool,
+        ignore_max_invoices: bool,
         channel_balance_satoshis: std::sync::Arc<std::sync::Mutex<Option<u64>>>,
     }
 
@@ -1741,6 +1773,7 @@ mod tests {
                 forward_page_limit: None,
                 subscribe_mode: SubscribeMode::Normal,
                 stall_list_offset: false,
+                ignore_max_invoices: false,
                 channel_balance_satoshis: std::sync::Arc::new(std::sync::Mutex::new(Some(123_456))),
             }
         }
@@ -1825,8 +1858,11 @@ mod tests {
                 };
                 (page, first, last)
             } else {
-                let effective_max =
-                    self.forward_page_limit.map_or(max_count, |limit| limit.min(max_count));
+                let effective_max = if self.ignore_max_invoices {
+                    total
+                } else {
+                    self.forward_page_limit.map_or(max_count, |limit| limit.min(max_count))
+                };
                 let start = usize::try_from(inner.index_offset.saturating_sub(self.base_add_index))
                     .unwrap()
                     .min(total);
@@ -3295,5 +3331,48 @@ mod tests {
             elapsed < crate::lightning::STREAM_TOTAL_TIMEOUT,
             "expected idle catch-up before STREAM_TOTAL_TIMEOUT, took {elapsed:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn probe_succeeds_with_valid_macaroon_and_fails_on_auth_or_unreachable() {
+        let mock = MockLnd::new(std::sync::Arc::new(std::sync::Mutex::new(Vec::new())));
+        let calls = std::sync::Arc::clone(&mock.list_calls);
+        let (client, server) = start_mock_lnd(mock).await;
+        client.probe().await.unwrap();
+        assert_eq!(calls.lock().unwrap().as_slice(), &[(0, false)]);
+        server.abort();
+
+        let one_invoice = std::sync::Arc::new(std::sync::Mutex::new(vec![
+            crate::lightning::lnrpc::Invoice::default(),
+        ]));
+        let (client, server) = start_mock_lnd(MockLnd::new(one_invoice)).await;
+        client.probe().await.unwrap();
+        server.abort();
+
+        let two_invoices = std::sync::Arc::new(std::sync::Mutex::new(vec![
+            crate::lightning::lnrpc::Invoice::default(),
+            crate::lightning::lnrpc::Invoice::default(),
+        ]));
+        let mut oversized_mock = MockLnd::new(two_invoices);
+        oversized_mock.ignore_max_invoices = true;
+        let (client, server) = start_mock_lnd(oversized_mock).await;
+        let error = client.probe().await.unwrap_err();
+        assert!(matches!(error, crate::lightning::LightningError::InvalidResponse(_)), "{error}");
+        server.abort();
+
+        let mut mock = MockLnd::new(std::sync::Arc::new(std::sync::Mutex::new(Vec::new())));
+        mock.expected_macaroon = "cafebabe".to_owned();
+        let (client, server) = start_mock_lnd(mock).await;
+        let error = client.probe().await.unwrap_err();
+        assert!(matches!(error, crate::lightning::LightningError::Rpc(_)), "{error}");
+        server.abort();
+
+        let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = closed.local_addr().unwrap();
+        drop(closed);
+        let macaroon: crate::lightning::LndMacaroon = "deadbeef".parse().unwrap();
+        let unreachable = crate::lightning::LndClient::connect_insecure_for_test(address, macaroon);
+        let error = unreachable.probe().await.unwrap_err();
+        assert!(matches!(error, crate::lightning::LightningError::Rpc(_)), "{error}");
     }
 }
