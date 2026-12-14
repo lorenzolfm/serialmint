@@ -81,6 +81,7 @@
 
 html {
   scroll-behavior: smooth;
+  scroll-padding-top: var(--header-offset);
   -webkit-text-size-adjust: 100%;
 }
 
@@ -450,11 +451,6 @@ pre code {
   margin: 0;
   font-size: 0.88rem;
   color: var(--ink-muted);
-}
-
-main,
-.section {
-  scroll-margin-top: var(--header-offset);
 }
 
 .section {
