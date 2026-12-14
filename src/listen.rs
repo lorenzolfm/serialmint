@@ -2,9 +2,11 @@ pub(crate) const RETRY_AFTER: std::time::Duration = std::time::Duration::from_se
 
 pub(crate) const WAIT_MAX: std::time::Duration = std::time::Duration::from_secs(5);
 
+const _: () = assert!(!RETRY_AFTER.is_zero());
+const _: () = assert!(!WAIT_MAX.is_zero());
+
 pub(crate) struct ListenSession {
     channel: database::listen::Channel,
-    worker: &'static str,
     state: State,
 }
 
@@ -18,8 +20,8 @@ enum State {
 }
 
 impl ListenSession {
-    pub(crate) fn new(channel: database::listen::Channel, worker: &'static str) -> Self {
-        Self { channel, worker, state: State::Paused { until: tokio::time::Instant::now() } }
+    pub(crate) fn new(channel: database::listen::Channel) -> Self {
+        Self { channel, state: State::Paused { until: tokio::time::Instant::now() } }
     }
 
     pub(crate) async fn ensure_listening(
@@ -46,7 +48,7 @@ impl ListenSession {
             Ok(Err(error)) => error.to_string(),
             Err(_elapsed) => format!("no session within {WAIT_MAX:?}"),
         };
-        tracing::warn!(error, "{} isn't listening, and tries again", self.worker);
+        tracing::warn!(error, "{} isn't listening, and tries again", worker(self.channel));
         self.state = State::Paused { until: tokio::time::Instant::now() + RETRY_AFTER };
         false
     }
@@ -66,8 +68,16 @@ impl ListenSession {
     }
 
     pub(crate) fn listen_again(&mut self, ended: &database_runtime::listen::Ended) {
+        assert!(matches!(self.state, State::Listening(_)), "only a listener ends");
         self.state = State::Paused { until: tokio::time::Instant::now() };
-        tracing::warn!(error = %ended, "{} listens again", self.worker);
+        tracing::warn!(error = %ended, "{} listens again", worker(self.channel));
+    }
+}
+
+const fn worker(channel: database::listen::Channel) -> &'static str {
+    match channel {
+        database::listen::Channel::Outbox => "the outbox's worker",
+        database::listen::Channel::Watch => "the watches' listener",
     }
 }
 
@@ -84,5 +94,13 @@ mod tests {
         assert!(crate::listen::pause_ended(now, now));
         assert!(crate::listen::pause_ended(now, later));
         assert!(!crate::listen::pause_ended(later, now));
+    }
+
+    #[test]
+    fn each_channel_logs_under_the_name_of_its_own_worker() {
+        let outbox = crate::listen::worker(database::listen::Channel::Outbox);
+        let watch = crate::listen::worker(database::listen::Channel::Watch);
+        assert_eq!(outbox, "the outbox's worker");
+        assert_eq!(watch, "the watches' listener");
     }
 }

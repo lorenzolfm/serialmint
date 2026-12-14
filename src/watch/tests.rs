@@ -290,10 +290,7 @@ async fn a_listen_marks_each_watched_key_as_changed() {
     let watches = builder.build();
     let (_, open_one) = open(&hub, &database, 1).await;
     let sessions = sessions_on(test_database.url());
-    let session = crate::listen::ListenSession::new(
-        database::listen::Channel::Watch,
-        "the watches' listener",
-    );
+    let session = crate::listen::ListenSession::new(database::listen::Channel::Watch);
     let mut listening = crate::watch::Listening { watches, database, sessions, session };
     assert!(!listening.watches.has_changed());
 
@@ -317,10 +314,7 @@ async fn a_listen_that_fails_is_tried_again_after_a_pause() {
     );
     let (sessions, _close_sessions) = database_runtime::Sessions::new(&nowhere);
     let watches = crate::watch::Builder::bounded(STREAMS, crate::watch::IDLE_MAX).build();
-    let session = crate::listen::ListenSession::new(
-        database::listen::Channel::Watch,
-        "the watches' listener",
-    );
+    let session = crate::listen::ListenSession::new(database::listen::Channel::Watch);
     let mut listening = crate::watch::Listening { watches, database, sessions, session };
 
     let (stop, guard) = stop::new();

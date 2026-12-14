@@ -12,10 +12,7 @@ pub async fn run(
     sessions: database_runtime::Sessions,
     stop: stop::Stop,
 ) -> Result<(), stop::Error> {
-    let session = crate::listen::ListenSession::new(
-        database::listen::Channel::Watch,
-        "the watches' listener",
-    );
+    let session = crate::listen::ListenSession::new(database::listen::Channel::Watch);
     let mut listening = Listening { watches, database, sessions, session };
     let mut read_at = tokio::time::Instant::now();
     loop {

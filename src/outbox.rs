@@ -730,8 +730,7 @@ pub async fn run(
     };
     let mut loads = outbox.loads();
     let mut deliveries = tokio::task::JoinSet::new();
-    let mut session =
-        crate::listen::ListenSession::new(database::listen::Channel::Outbox, "the outbox's worker");
+    let mut session = crate::listen::ListenSession::new(database::listen::Channel::Outbox);
     let mut wanted = true;
     let mut due: Option<tokio::time::Instant> = None;
     let mut claim_after: Option<tokio::time::Instant> = None;
