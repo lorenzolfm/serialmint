@@ -1,5 +1,6 @@
 use axum::extract::FromRequest as _;
 use axum::handler::Handler as _;
+use axum::response::IntoResponse as _;
 
 mod cashu;
 mod cors;
@@ -10,6 +11,10 @@ mod swap;
 mod ws;
 
 pub(crate) const BODY_MAX: std::num::NonZeroUsize = std::num::NonZeroUsize::new(64 * 1024).unwrap();
+
+pub(crate) const NO_ROUTE_MESSAGE: &str = "no route has that path";
+
+pub(crate) const NO_METHOD_MESSAGE: &str = "the route doesn't take that method";
 
 pub trait InService: Send + Sync + 'static {
     type Guard: Send;
@@ -143,12 +148,58 @@ fn app_routes(draining: stop::Draining) -> budgeted::BudgetedRouter<crate::state
         .merge(ws::routes(ws_draining))
 }
 
-async fn fallback_no_route() -> Refusal {
-    database::within(database::Budget::of(0), std::future::ready(no_route())).await
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ErrorBoundary {
+    Cashu,
+    Plain,
 }
 
-async fn fallback_no_method() -> Refusal {
-    database::within(database::Budget::of(0), std::future::ready(no_method())).await
+impl ErrorBoundary {
+    fn for_path(path: &str) -> Self {
+        if path == "/v1" || path.starts_with("/v1/") { Self::Cashu } else { Self::Plain }
+    }
+
+    fn not_found(self) -> axum::response::Response {
+        match self {
+            Self::Cashu => cashu::CashuRefusal::not_found().into_response(),
+            Self::Plain => no_route().into_response(),
+        }
+    }
+
+    fn method_not_allowed(self) -> axum::response::Response {
+        match self {
+            Self::Cashu => cashu::CashuRefusal::method_not_allowed().into_response(),
+            Self::Plain => no_method().into_response(),
+        }
+    }
+
+    fn internal(self) -> axum::response::Response {
+        match self {
+            Self::Cashu => cashu::CashuRefusal::internal().into_response(),
+            Self::Plain => Refusal::internal().into_response(),
+        }
+    }
+
+    fn bytes_rejection(
+        self,
+        rejection: axum::extract::rejection::BytesRejection,
+    ) -> axum::response::Response {
+        match self {
+            Self::Cashu => cashu::CashuRefusal::from(rejection).into_response(),
+            Self::Plain => Refusal::from(rejection).into_response(),
+        }
+    }
+}
+
+async fn fallback_no_route(uri: axum::http::Uri) -> axum::response::Response {
+    let boundary = ErrorBoundary::for_path(uri.path());
+    database::within(database::Budget::of(0), std::future::ready(boundary.not_found())).await
+}
+
+async fn fallback_no_method(uri: axum::http::Uri) -> axum::response::Response {
+    let boundary = ErrorBoundary::for_path(uri.path());
+    database::within(database::Budget::of(0), std::future::ready(boundary.method_not_allowed()))
+        .await
 }
 
 #[cfg(feature = "testing")]
@@ -217,72 +268,74 @@ fn matched_route(extensions: &axum::http::Extensions) -> Option<&str> {
     extensions.get::<axum::extract::MatchedPath>().map(axum::extract::MatchedPath::as_str)
 }
 
+async fn buffer_body(
+    parts: &axum::http::request::Parts,
+    body: axum::body::Body,
+    boundary: ErrorBoundary,
+) -> Result<axum::body::Bytes, axum::response::Response> {
+    axum::body::Bytes::from_request(axum::extract::Request::from_parts(parts.clone(), body), &())
+        .await
+        .map_err(|rejection| boundary.bytes_rejection(rejection))
+}
+
 #[cfg(feature = "testing")]
 async fn read_body(
     request: axum::extract::Request,
     next: axum::middleware::Next,
-) -> Result<axum::response::Response, Refusal> {
+) -> axum::response::Response {
     let (parts, body) = request.into_parts();
-    let whole = axum::body::Bytes::from_request(
-        axum::extract::Request::from_parts(parts.clone(), body),
-        &(),
-    )
-    .await?;
-    Ok(next.run(axum::extract::Request::from_parts(parts, axum::body::Body::from(whole))).await)
+    let boundary = ErrorBoundary::for_path(parts.uri.path());
+    let whole = match buffer_body(&parts, body, boundary).await {
+        Ok(whole) => whole,
+        Err(response) => return response,
+    };
+    next.run(axum::extract::Request::from_parts(parts, axum::body::Body::from(whole))).await
 }
 
 async fn in_service<C: InService + Clone>(
     request: axum::extract::Request,
     next: axum::middleware::Next,
-) -> Result<axum::response::Response, Refusal> {
+) -> axum::response::Response {
     let (parts, body) = request.into_parts();
-    let whole = axum::body::Bytes::from_request(
-        axum::extract::Request::from_parts(parts.clone(), body),
-        &(),
-    )
-    .await?;
+    let boundary = ErrorBoundary::for_path(parts.uri.path());
+    let whole = match buffer_body(&parts, body, boundary).await {
+        Ok(whole) => whole,
+        Err(response) => return response,
+    };
     let Some(Tracked(serving)) = parts.extensions.get::<Tracked<C>>() else {
         tracing::error!("a REST request arrived with no InService tracker");
-        return Err(Refusal::internal());
+        return boundary.internal();
     };
     let in_service = serving.enter();
     let response =
         next.run(axum::extract::Request::from_parts(parts, axum::body::Body::from(whole))).await;
     drop(in_service);
-    Ok(response)
+    response
 }
 
 fn no_route() -> Refusal {
-    Refusal::new(axum::http::StatusCode::NOT_FOUND, "no route has that path")
+    Refusal::new(axum::http::StatusCode::NOT_FOUND, NO_ROUTE_MESSAGE)
 }
 
 fn no_method() -> Refusal {
-    Refusal::new(axum::http::StatusCode::METHOD_NOT_ALLOWED, "the route doesn't take that method")
+    Refusal::new(axum::http::StatusCode::METHOD_NOT_ALLOWED, NO_METHOD_MESSAGE)
 }
 
 async fn healthz() -> axum::http::StatusCode {
     axum::http::StatusCode::NO_CONTENT
 }
 
-const RETRY_AFTER_SECONDS: std::num::NonZeroU64 = std::num::NonZeroU64::new(5).unwrap();
-
-pub(crate) struct Refusal {
+struct Refusal {
     status: axum::http::StatusCode,
     message: String,
-    retry_after_seconds: Option<std::num::NonZeroU64>,
 }
 
 impl Refusal {
     fn new(status: axum::http::StatusCode, message: impl Into<String>) -> Self {
-        Self { status, message: message.into(), retry_after_seconds: None }
-    }
-
-    pub(crate) fn unavailable(message: impl Into<String>) -> Self {
-        Self {
-            status: axum::http::StatusCode::SERVICE_UNAVAILABLE,
-            message: message.into(),
-            retry_after_seconds: Some(RETRY_AFTER_SECONDS),
-        }
+        let message = message.into();
+        assert!(status.is_client_error() || status.is_server_error());
+        assert_ne!(message, "");
+        Self { status, message }
     }
 
     fn internal() -> Self {
@@ -297,50 +350,13 @@ struct RefusalBody {
 
 impl axum::response::IntoResponse for Refusal {
     fn into_response(self) -> axum::response::Response {
-        let mut response =
-            (self.status, axum::Json(RefusalBody { message: self.message })).into_response();
-        if let Some(retry_after_seconds) = self.retry_after_seconds {
-            let value = axum::http::HeaderValue::from(retry_after_seconds.get());
-            drop(response.headers_mut().insert(axum::http::header::RETRY_AFTER, value));
-        }
-        response
-    }
-}
-
-impl From<axum::extract::rejection::JsonRejection> for Refusal {
-    fn from(rejection: axum::extract::rejection::JsonRejection) -> Self {
-        Self::new(rejection.status(), rejection.body_text())
+        (self.status, axum::Json(RefusalBody { message: self.message })).into_response()
     }
 }
 
 impl From<axum::extract::rejection::BytesRejection> for Refusal {
     fn from(rejection: axum::extract::rejection::BytesRejection) -> Self {
         Self::new(rejection.status(), rejection.body_text())
-    }
-}
-
-impl From<axum::extract::rejection::QueryRejection> for Refusal {
-    fn from(rejection: axum::extract::rejection::QueryRejection) -> Self {
-        Self::new(axum::http::StatusCode::UNPROCESSABLE_ENTITY, rejection.body_text())
-    }
-}
-
-impl From<axum::extract::rejection::PathRejection> for Refusal {
-    fn from(rejection: axum::extract::rejection::PathRejection) -> Self {
-        Self::new(rejection.status(), rejection.body_text())
-    }
-}
-
-fn database_refusal(error: &database::Error) -> Refusal {
-    tracing::error!(%error, "database error");
-    let failure = crate::failure::DatabaseFailure::classify(error);
-    match failure {
-        crate::failure::DatabaseFailure::Unavailable
-        | crate::failure::DatabaseFailure::Conflicted => Refusal::unavailable(failure.message()),
-        crate::failure::DatabaseFailure::CommitUnknown
-        | crate::failure::DatabaseFailure::Internal => {
-            Refusal::new(axum::http::StatusCode::INTERNAL_SERVER_ERROR, failure.message())
-        },
     }
 }
 
@@ -356,9 +372,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_database_error_is_a_status_for_what_the_client_can_do_and_says_no_more() {
-        let unavailable =
-            (axum::http::StatusCode::SERVICE_UNAVAILABLE, "the database is unavailable, try again");
+    async fn a_database_error_on_cashu_is_a_nut00_status_and_says_no_more() {
+        let unavailable = (
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            "service is temporarily unavailable, try again",
+        );
         let conflicted = (
             axum::http::StatusCode::SERVICE_UNAVAILABLE,
             "the request conflicted with others, try again",
@@ -409,8 +427,8 @@ mod tests {
             ),
         ];
 
-        for (error, (status, message)) in cases {
-            let response = crate::rest::database_refusal(&error).into_response();
+        for (error, (status, detail)) in cases {
+            let response = crate::rest::cashu::CashuRefusal::database(&error).into_response();
 
             assert_eq!(response.status(), status, "{error}");
             let expected_retry_after = (status == axum::http::StatusCode::SERVICE_UNAVAILABLE)
@@ -422,7 +440,18 @@ mod tests {
             );
             let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
             let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
-            assert_eq!(body, serde_json::json!({ "message": message }), "{error}");
+            assert_eq!(
+                body,
+                serde_json::json!({
+                    "detail": detail,
+                    "code": crate::rest::cashu::GENERIC_ERROR_CODE,
+                }),
+                "{error}"
+            );
+            assert!(
+                !body["detail"].as_str().unwrap().to_ascii_lowercase().contains("database"),
+                "{error}: {body}"
+            );
         }
     }
 
@@ -486,7 +515,9 @@ mod tests {
     async fn served_without_tracker_fails_loudly_with_internal_error() {
         let served = crate::rest::served::<(), Dummy>(crate::rest::budgeted::BudgetedRouter::new(
             database::Budget::of(0),
-            axum::Router::new().route("/ping", axum::routing::get(|| async { "ok" })),
+            axum::Router::new()
+                .route("/ping", axum::routing::get(|| async { "ok" }))
+                .route("/v1/ping", axum::routing::get(|| async { "ok" })),
         ));
         let request = || axum::http::Request::get("/ping").body(axum::body::Body::empty()).unwrap();
 
@@ -496,7 +527,64 @@ mod tests {
         let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(body, serde_json::json!({ "message": "internal error" }));
 
+        let cashu_request =
+            || axum::http::Request::get("/v1/ping").body(axum::body::Body::empty()).unwrap();
+        let response = served.router.clone().oneshot(cashu_request()).await.unwrap();
+        assert_eq!(response.status(), axum::http::StatusCode::INTERNAL_SERVER_ERROR);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            body,
+            serde_json::json!({
+                "detail": "internal error",
+                "code": crate::rest::cashu::GENERIC_ERROR_CODE,
+            })
+        );
+
         let response = served.for_connection(Dummy).oneshot(request()).await.unwrap();
         assert_eq!(response.status(), axum::http::StatusCode::OK);
+
+        let oversized = vec![b'a'; crate::rest::BODY_MAX.get() + 1];
+        let oversized_plain = axum::http::Request::post("/ping")
+            .body(axum::body::Body::from(oversized.clone()))
+            .unwrap();
+        let response = served.for_connection(Dummy).oneshot(oversized_plain).await.unwrap();
+        assert_eq!(response.status(), axum::http::StatusCode::PAYLOAD_TOO_LARGE);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert!(body.get("message").is_some(), "{body}");
+        assert!(body.get("detail").is_none(), "{body}");
+
+        let oversized_cashu =
+            axum::http::Request::post("/v1/ping").body(axum::body::Body::from(oversized)).unwrap();
+        let response = served.for_connection(Dummy).oneshot(oversized_cashu).await.unwrap();
+        assert_eq!(response.status(), axum::http::StatusCode::PAYLOAD_TOO_LARGE);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            body,
+            serde_json::json!({
+                "detail": "request body is too large",
+                "code": crate::rest::cashu::GENERIC_ERROR_CODE,
+            })
+        );
+    }
+
+    #[test]
+    fn error_boundary_classifies_only_v1_segment_as_cashu() {
+        for cashu_path in ["/v1", "/v1/", "/v1/info", "/v1/keys/abc"] {
+            assert_eq!(
+                super::ErrorBoundary::for_path(cashu_path),
+                super::ErrorBoundary::Cashu,
+                "{cashu_path}"
+            );
+        }
+        for plain_path in ["/", "/healthz", "/readyz", "/v10", "/v10/info", "/v1foo", "/v2/info"] {
+            assert_eq!(
+                super::ErrorBoundary::for_path(plain_path),
+                super::ErrorBoundary::Plain,
+                "{plain_path}"
+            );
+        }
     }
 }

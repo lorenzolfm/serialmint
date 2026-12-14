@@ -106,7 +106,7 @@ async fn post_swap(
     body: Result<axum::Json<PostSwapBody>, axum::extract::rejection::JsonRejection>,
 ) -> Result<axum::Json<PostSwapResponse>, crate::rest::cashu::CashuRefusal> {
     let axum::Json(PostSwapBody { inputs, outputs }) =
-        body.map_err(|rejection| crate::rest::cashu::CashuRefusal::Transport(rejection.into()))?;
+        body.map_err(crate::rest::cashu::CashuRefusal::from)?;
     let inputs = features::swap::SwapBatch::try_from_vec(inputs).map_err(|error| match error {
         database::queries::NonEmptyBatchError::Empty => crate::rest::cashu::CashuRefusal::protocol(
             crate::rest::cashu::CashuProtocolError::TransactionUnbalanced,
@@ -222,7 +222,7 @@ async fn post_check_state(
     body: Result<axum::Json<PostCheckStateBody>, axum::extract::rejection::JsonRejection>,
 ) -> Result<axum::Json<PostCheckStateResponse>, crate::rest::cashu::CashuRefusal> {
     let axum::Json(PostCheckStateBody { hashed_secrets }) =
-        body.map_err(|rejection| crate::rest::cashu::CashuRefusal::Transport(rejection.into()))?;
+        body.map_err(crate::rest::cashu::CashuRefusal::from)?;
     let hashed_secrets =
         features::swap::QueryBatch::try_from_vec(hashed_secrets).map_err(|_| {
             crate::rest::cashu::CashuRefusal::protocol(
@@ -238,7 +238,7 @@ async fn post_check_state(
             hashed_secrets.try_map_into(|raw| {
                 cashu::Point::from_hex(&raw).map_err(|_| {
                     crate::rest::cashu::CashuRefusal::protocol(
-                        crate::rest::cashu::CashuProtocolError::ProofVerificationFailed,
+                        crate::rest::cashu::CashuProtocolError::InvalidPoint,
                     )
                 })
             })
@@ -260,7 +260,7 @@ async fn post_restore(
     body: Result<axum::Json<PostRestoreBody>, axum::extract::rejection::JsonRejection>,
 ) -> Result<axum::Json<PostRestoreResponse>, crate::rest::cashu::CashuRefusal> {
     let axum::Json(PostRestoreBody { outputs }) =
-        body.map_err(|rejection| crate::rest::cashu::CashuRefusal::Transport(rejection.into()))?;
+        body.map_err(crate::rest::cashu::CashuRefusal::from)?;
     let outputs = features::swap::QueryBatch::try_from_vec(outputs).map_err(|_| {
         crate::rest::cashu::CashuRefusal::protocol(
             crate::rest::cashu::CashuProtocolError::MaxOutputsExceeded,
@@ -275,7 +275,7 @@ async fn post_restore(
             outputs.try_map_into(|output| {
                 cashu::Point::from_hex(&output.blinded_message).map_err(|_| {
                     crate::rest::cashu::CashuRefusal::protocol(
-                        crate::rest::cashu::CashuProtocolError::ProofVerificationFailed,
+                        crate::rest::cashu::CashuProtocolError::InvalidPoint,
                     )
                 })
             })

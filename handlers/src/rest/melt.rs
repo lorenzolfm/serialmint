@@ -118,7 +118,7 @@ async fn post_melt_quote(
     body: Result<axum::Json<PostMeltQuoteBolt11Body>, axum::extract::rejection::JsonRejection>,
 ) -> Result<axum::Json<PostMeltQuoteBolt11Response>, crate::rest::cashu::CashuRefusal> {
     let axum::Json(PostMeltQuoteBolt11Body { request, unit, options }) =
-        body.map_err(|rejection| crate::rest::cashu::CashuRefusal::Transport(rejection.into()))?;
+        body.map_err(crate::rest::cashu::CashuRefusal::from)?;
     let Ok(unit) = unit.parse::<database::queries::keysets::MintUnit>() else {
         return Err(crate::rest::cashu::CashuRefusal::protocol(
             crate::rest::cashu::CashuProtocolError::UnitUnsupported,
@@ -135,7 +135,7 @@ async fn post_melt_quote(
             Ok(axum::Json(format_quote_response(quote_id, &quote, Vec::new())))
         },
         features::melt::QuoteOutcome::InvoiceUnreadable => {
-            Err(crate::rest::cashu::CashuRefusal::unprocessable("request: unreadable bolt11"))
+            Err(crate::rest::cashu::CashuRefusal::unprocessable("invalid bolt11 invoice"))
         },
         features::melt::QuoteOutcome::AmountlessNotSupported => {
             Err(crate::rest::cashu::CashuRefusal::protocol(
@@ -149,7 +149,7 @@ async fn post_melt_quote(
         },
         features::melt::QuoteOutcome::AmountNotRepresentable => {
             Err(crate::rest::cashu::CashuRefusal::unprocessable(
-                "options.amountless.amount_msat: must be a whole multiple of 1000 for unit sat",
+                "amount must be a whole multiple of 1000 msat for unit sat",
             ))
         },
         features::melt::QuoteOutcome::AmountOutOfRange => {
@@ -218,7 +218,7 @@ fn parse_blank_output(
     };
     let Ok(blinded_message) = cashu::Point::from_hex(&blinded_message) else {
         return Err(crate::rest::cashu::CashuRefusal::protocol(
-            crate::rest::cashu::CashuProtocolError::ProofVerificationFailed,
+            crate::rest::cashu::CashuProtocolError::InvalidPoint,
         ));
     };
     Ok(features::melt::BlankOutputInput { keyset_id, blinded_message })
@@ -230,7 +230,7 @@ async fn post_melt(
     body: Result<axum::Json<PostMeltBolt11Body>, axum::extract::rejection::JsonRejection>,
 ) -> Result<axum::Json<PostMeltQuoteBolt11Response>, crate::rest::cashu::CashuRefusal> {
     let axum::Json(PostMeltBolt11Body { quote: raw_quote_id, inputs, outputs, prefer_async }) =
-        body.map_err(|rejection| crate::rest::cashu::CashuRefusal::Transport(rejection.into()))?;
+        body.map_err(crate::rest::cashu::CashuRefusal::from)?;
     let outputs = outputs.unwrap_or_default();
     let prefer_async = prefer_async.unwrap_or(false) || prefers_respond_async(&headers);
     let Ok(quote_id) = raw_quote_id.parse::<features::melt::MeltQuoteId>() else {
