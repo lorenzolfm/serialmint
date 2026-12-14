@@ -2,6 +2,7 @@ use axum::extract::FromRequest as _;
 use axum::handler::Handler as _;
 
 mod cashu;
+mod cors;
 mod keysets;
 mod melt;
 mod mint;
@@ -150,6 +151,7 @@ async fn fallback_no_method() -> Refusal {
     database::within(database::Budget::of(0), std::future::ready(no_method())).await
 }
 
+#[cfg(feature = "testing")]
 fn with_read_body<S: Clone + Send + Sync + 'static>(
     routes: budgeted::BudgetedRouter<S>,
 ) -> axum::Router<S> {
@@ -187,9 +189,10 @@ fn with_in_service<S: Clone + Send + Sync + 'static, C: InService + Clone>(
 }
 
 fn outer_layers<S: Clone + Send + Sync + 'static>(routes: axum::Router<S>) -> axum::Router<S> {
-    routes.layer(telemetry::Requests::http(&telemetry::meter(), matched_route))
+    routes.layer(cors::Cors).layer(telemetry::Requests::http(&telemetry::meter(), matched_route))
 }
 
+#[cfg(feature = "testing")]
 pub fn router(state: crate::state::AppState, draining: stop::Draining) -> axum::Router {
     outer_layers(with_read_body(app_routes(draining))).with_state(state)
 }
@@ -214,6 +217,7 @@ fn matched_route(extensions: &axum::http::Extensions) -> Option<&str> {
     extensions.get::<axum::extract::MatchedPath>().map(axum::extract::MatchedPath::as_str)
 }
 
+#[cfg(feature = "testing")]
 async fn read_body(
     request: axum::extract::Request,
     next: axum::middleware::Next,

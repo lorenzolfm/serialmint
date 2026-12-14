@@ -51,39 +51,27 @@ pub(crate) async fn admin_create(
     settings: crate::environment::Settings,
     solo: bool,
 ) -> Result<(), String> {
-    let email =
-        read_email(std::io::stdin().lock()).map_err(|error| format!("admin create: {error}"))?;
+    let email = read_stdin_email("admin create")?;
     let crate::environment::Settings { database_url, cipher, indexes, .. } = settings;
-    let host = kernel_host()?;
+    let host = kernel_host("admin create")?;
     let hasher = password::Hasher::new(std::num::NonZeroU8::MIN);
-    let (database, close_pool) =
-        database_runtime::Database::build(database_url.expose(), crate::databases::COMMAND);
-    let (sessions, close_sessions) = database_runtime::Sessions::new(database_url.expose());
-    drop(database_url);
-    let mut out = std::io::stdout().lock();
-    let made = if solo {
-        create_solo(&database, &sessions, &hasher, &cipher, &indexes, &email, &host, &mut out).await
-    } else {
-        create(&database, &sessions, &hasher, &cipher, &indexes, &email, &host, &mut out).await
-    };
-    close_pool.close();
-    close_sessions.close();
-    made
+    with_database(database_url, async |database, sessions, out| {
+        if solo {
+            create_solo(database, sessions, &hasher, &cipher, &indexes, &email, &host, out).await
+        } else {
+            create(database, sessions, &hasher, &cipher, &indexes, &email, &host, out).await
+        }
+    })
+    .await
 }
 
 pub(crate) async fn admin_deactivate(settings: crate::environment::Settings) -> Result<(), String> {
-    let email = read_email(std::io::stdin().lock())
-        .map_err(|error| format!("admin deactivate: {error}"))?;
+    let email = read_stdin_email("admin deactivate")?;
     let crate::environment::Settings { database_url, indexes, .. } = settings;
-    let (database, close_pool) =
-        database_runtime::Database::build(database_url.expose(), crate::databases::COMMAND);
-    let (sessions, close_sessions) = database_runtime::Sessions::new(database_url.expose());
-    drop(database_url);
-    let mut out = std::io::stdout().lock();
-    let deactivated = deactivate(&database, &sessions, &indexes, &email, &mut out).await;
-    close_pool.close();
-    close_sessions.close();
-    deactivated
+    with_database(database_url, async |database, sessions, out| {
+        deactivate(database, sessions, &indexes, &email, out).await
+    })
+    .await
 }
 
 async fn deactivate(
@@ -93,13 +81,7 @@ async fn deactivate(
     email: &features::admins::Email,
     out: &mut impl std::io::Write,
 ) -> Result<(), String> {
-    let pending = sessions.pending_migrations().await.map_err(|error| error.to_string())?;
-    if !pending.is_empty() {
-        return Err(format!(
-            "the database has migrations to run, which the service's boot runs: {}",
-            pending.join(", ")
-        ));
-    }
+    check_migrations(sessions).await?;
     let pool = database.pool();
     let outcome = database::within(
         database::Budget::of(1),
@@ -124,19 +106,13 @@ async fn deactivate(
 pub(crate) async fn admin_remove_passkeys(
     settings: crate::environment::Settings,
 ) -> Result<(), String> {
-    let email = read_email(std::io::stdin().lock())
-        .map_err(|error| format!("admin remove-passkeys: {error}"))?;
+    let email = read_stdin_email("admin remove-passkeys")?;
     let crate::environment::Settings { database_url, indexes, .. } = settings;
-    let host = kernel_host()?;
-    let (database, close_pool) =
-        database_runtime::Database::build(database_url.expose(), crate::databases::COMMAND);
-    let (sessions, close_sessions) = database_runtime::Sessions::new(database_url.expose());
-    drop(database_url);
-    let mut out = std::io::stdout().lock();
-    let removed = remove_passkeys(&database, &sessions, &indexes, &email, &host, &mut out).await;
-    close_pool.close();
-    close_sessions.close();
-    removed
+    let host = kernel_host("admin remove-passkeys")?;
+    with_database(database_url, async |database, sessions, out| {
+        remove_passkeys(database, sessions, &indexes, &email, &host, out).await
+    })
+    .await
 }
 
 async fn remove_passkeys(
@@ -147,13 +123,7 @@ async fn remove_passkeys(
     host: &database::queries::admin_users::Host,
     out: &mut impl std::io::Write,
 ) -> Result<(), String> {
-    let pending = sessions.pending_migrations().await.map_err(|error| error.to_string())?;
-    if !pending.is_empty() {
-        return Err(format!(
-            "the database has migrations to run, which the service's boot runs: {}",
-            pending.join(", ")
-        ));
-    }
+    check_migrations(sessions).await?;
     let pool = database.pool();
     let outcome = database::within(
         database::Budget::of(1),
@@ -175,6 +145,40 @@ async fn remove_passkeys(
             Err("admin remove-passkeys: the admin of that email has no live passkey".to_owned())
         },
     }
+}
+
+fn read_stdin_email(command: &str) -> Result<features::admins::Email, String> {
+    read_email(std::io::stdin().lock()).map_err(|error| format!("{command}: {error}"))
+}
+
+async fn with_database(
+    database_url: crate::environment::Secret<database_runtime::Url>,
+    run: impl AsyncFnOnce(
+        &database_runtime::Database,
+        &database_runtime::Sessions,
+        &mut std::io::StdoutLock<'static>,
+    ) -> Result<(), String>,
+) -> Result<(), String> {
+    let (database, close_pool) =
+        database_runtime::Database::build(database_url.expose(), crate::databases::COMMAND);
+    let (sessions, close_sessions) = database_runtime::Sessions::new(database_url.expose());
+    drop(database_url);
+    let mut out = std::io::stdout().lock();
+    let outcome = run(&database, &sessions, &mut out).await;
+    close_pool.close();
+    close_sessions.close();
+    outcome
+}
+
+async fn check_migrations(sessions: &database_runtime::Sessions) -> Result<(), String> {
+    let pending = sessions.pending_migrations().await.map_err(|error| error.to_string())?;
+    if !pending.is_empty() {
+        return Err(format!(
+            "the database has migrations to run, which the service's boot runs: {}",
+            pending.join(", ")
+        ));
+    }
+    Ok(())
 }
 
 const NO_EMAIL: &str = "read no email from stdin";
@@ -199,9 +203,8 @@ fn read_email(input: impl std::io::BufRead) -> Result<features::admins::Email, S
 
 const KERNEL_HOSTNAME: &str = "/proc/sys/kernel/hostname";
 
-fn kernel_host() -> Result<database::queries::admin_users::Host, String> {
-    let refused =
-        |error: &dyn std::fmt::Display| format!("admin create: {KERNEL_HOSTNAME}: {error}");
+fn kernel_host(command: &str) -> Result<database::queries::admin_users::Host, String> {
+    let refused = |error: &dyn std::fmt::Display| format!("{command}: {KERNEL_HOSTNAME}: {error}");
     let read = std::fs::read_to_string(KERNEL_HOSTNAME).map_err(|error| refused(&error))?;
     let name = read.strip_suffix('\n').unwrap_or(&read);
     database::queries::admin_users::Host::try_from(name.to_owned()).map_err(|error| refused(&error))
@@ -217,13 +220,7 @@ async fn create(
     host: &database::queries::admin_users::Host,
     out: &mut impl std::io::Write,
 ) -> Result<(), String> {
-    let pending = sessions.pending_migrations().await.map_err(|error| error.to_string())?;
-    if !pending.is_empty() {
-        return Err(format!(
-            "the database has migrations to run, which the service's boot runs: {}",
-            pending.join(", ")
-        ));
-    }
+    check_migrations(sessions).await?;
     crate::keys::check(database, cipher, indexes).await.map_err(|error| error.to_string())?;
     let pool = database.pool();
     let outcome = database::within(
@@ -643,7 +640,7 @@ mod tests {
     fn the_kernel_s_hostname_is_read_without_its_line_ending() {
         let read = std::fs::read_to_string(crate::commands::KERNEL_HOSTNAME).unwrap();
 
-        let host = crate::commands::kernel_host().unwrap();
+        let host = crate::commands::kernel_host("admin create").unwrap();
 
         assert_eq!(format!("{host}\n"), read);
     }
