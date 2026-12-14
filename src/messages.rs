@@ -278,7 +278,7 @@ mod tests {
             features::mint::InvoiceRequested::handle(
                 context.clone(),
                 id,
-                features::mint::InvoiceRequested { quote_digest: quote.quote_digest() },
+                features::mint::InvoiceRequested { quote_digest: quote.core().quote_digest() },
             ),
         )
         .await
@@ -296,7 +296,7 @@ mod tests {
             delayed_now.unix_timestamp()
                 + i64::try_from(crate::lightning::UNARY_RPC_TIMEOUT.as_secs()).unwrap()
                 + expiry
-                <= quote.expires_at().unix_timestamp()
+                <= quote.core().expires_at().unix_timestamp()
         );
         let found =
             database::within(database::Budget::of(1), features::mint::find_quote(&pool, quote_id))
@@ -324,7 +324,8 @@ mod tests {
         else {
             panic!("expected quoted outcome");
         };
-        let two_seconds_before_expiry = near_expiry.expires_at() - time::Duration::seconds(2);
+        let two_seconds_before_expiry =
+            near_expiry.core().expires_at() - time::Duration::seconds(2);
         current
             .store(two_seconds_before_expiry.unix_timestamp(), std::sync::atomic::Ordering::SeqCst);
         lightning.set_now(Some(two_seconds_before_expiry));
@@ -335,7 +336,9 @@ mod tests {
             features::mint::InvoiceRequested::handle(
                 context,
                 id_two,
-                features::mint::InvoiceRequested { quote_digest: near_expiry.quote_digest() },
+                features::mint::InvoiceRequested {
+                    quote_digest: near_expiry.core().quote_digest(),
+                },
             ),
         )
         .await
