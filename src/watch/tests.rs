@@ -552,6 +552,34 @@ async fn a_watch_ends_once_it_has_gone_its_idle_limit_without_a_value() {
 }
 
 #[tokio::test]
+async fn a_watch_without_idle_stays_open_past_the_idle_limit() {
+    let (test_database, client) = setup(1).await;
+    let database = database_on(test_database.url());
+    let idle = std::time::Duration::from_millis(200);
+    let running = Running::start(
+        crate::watch::Builder::bounded(STREAMS, idle),
+        test_database.url(),
+        database.clone(),
+        &client,
+    )
+    .await;
+    let (first, mut watcher) = open(&running.hub, &database, 1).await;
+    assert_eq!(first, 0);
+
+    tokio::time::sleep(idle * 2).await;
+    set(&client, 1, 9).await;
+    assert_eq!(tokio::time::timeout(WAIT_MAX, watcher.next_without_idle()).await.unwrap(), Ok(9));
+
+    set(&client, 1, -1).await;
+    assert_eq!(tokio::time::timeout(WAIT_MAX, watcher.next_without_idle()).await.unwrap(), Ok(-1));
+    assert_eq!(
+        tokio::time::timeout(WAIT_MAX, watcher.next_without_idle()).await.unwrap(),
+        Err(crate::watch::End::Last)
+    );
+    running.stop().await;
+}
+
+#[tokio::test]
 async fn a_read_that_fails_is_made_again_after_a_pause() {
     let (test_database, client) = setup(1).await;
     let database = database_on(test_database.url());

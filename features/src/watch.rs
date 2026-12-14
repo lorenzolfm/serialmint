@@ -489,6 +489,14 @@ pub enum End {
 
 impl<W: Watch> Watcher<W> {
     pub async fn next(&mut self) -> Result<W::Value, End> {
+        self.next_with_idle(true).await
+    }
+
+    pub async fn next_without_idle(&mut self) -> Result<W::Value, End> {
+        self.next_with_idle(false).await
+    }
+
+    async fn next_with_idle(&mut self, enforce_idle: bool) -> Result<W::Value, End> {
         let Sent::Upto { version: sent, idle_until } = self.sent else {
             return Err(End::Last);
         };
@@ -514,7 +522,9 @@ impl<W: Watch> Watcher<W> {
             tokio::select! {
                 biased;
                 () = stop.closed() => return Err(End::Stopped),
-                () = tokio::time::sleep_until(idle_until) => return Err(End::Idle),
+                () = tokio::time::sleep_until(idle_until), if enforce_idle => {
+                    return Err(End::Idle);
+                },
                 changed = receiver.changed() => {
                     changed.unwrap_or_else(|_| unreachable!("a sender outlives its watchers"));
                     woken = true;

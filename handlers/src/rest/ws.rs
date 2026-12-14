@@ -4,6 +4,8 @@ const WATCHERS_PER_CONNECTION_MAX: usize = 100;
 
 const SUBSCRIPTION_ID_BYTES_MAX: usize = 128;
 
+const REQUEST_ID_BYTES_MAX: usize = 128;
+
 const NOTIFICATION_QUEUE_CAPACITY: usize = 256;
 
 const MESSAGE_BYTES_MAX: usize = 64 * 1024;
@@ -61,11 +63,32 @@ struct UnsubscribeParams {
     subscription_id: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(untagged)]
+enum RequestId {
+    Integer(i64),
+    String(String),
+}
+
+impl RequestId {
+    fn parse(value: Option<&serde_json::Value>) -> Option<Self> {
+        match value? {
+            serde_json::Value::Number(number) => number.as_i64().map(Self::Integer),
+            serde_json::Value::String(text)
+                if !text.is_empty() && text.len() <= REQUEST_ID_BYTES_MAX =>
+            {
+                Some(Self::String(text.clone()))
+            },
+            _ => None,
+        }
+    }
+}
+
 #[derive(serde::Serialize)]
 struct WsOkResponse {
     jsonrpc: &'static str,
     result: WsOkResult,
-    id: i64,
+    id: RequestId,
 }
 
 #[derive(serde::Serialize)]
@@ -79,7 +102,7 @@ struct WsOkResult {
 struct WsErrorResponse {
     jsonrpc: &'static str,
     error: WsErrorDetail,
-    id: Option<i64>,
+    id: Option<RequestId>,
 }
 
 #[derive(serde::Serialize)]
@@ -128,10 +151,33 @@ impl SubscriptionKind {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CloseReason {
+    ServerDraining,
+    WatchStopped,
+    HeartbeatTimeout,
+    IdleTimeout,
+}
+
+impl CloseReason {
+    fn into_frame(self) -> axum::extract::ws::CloseFrame {
+        let (code, reason) = match self {
+            Self::ServerDraining => (axum::extract::ws::close_code::AWAY, "server shutting down"),
+            Self::WatchStopped => (axum::extract::ws::close_code::AWAY, "watch stream stopped"),
+            Self::HeartbeatTimeout => (axum::extract::ws::close_code::AWAY, "heartbeat timeout"),
+            Self::IdleTimeout => (axum::extract::ws::close_code::NORMAL, "connection idle timeout"),
+        };
+        axum::extract::ws::CloseFrame {
+            code,
+            reason: axum::extract::ws::Utf8Bytes::from_static(reason),
+        }
+    }
+}
+
 enum WatcherEvent {
     Notification { subscription_id: String, generation: u64, text: String },
     Finished { subscription_id: String, generation: u64 },
-    CloseSocket,
+    CloseSocket(CloseReason),
 }
 
 struct SubscriptionEntry {
@@ -201,12 +247,18 @@ impl ActiveSubscriptions {
     }
 
     fn mark_watcher_finished(&mut self, subscription_id: &str, generation: u64) {
-        if let Some(entry) = self.entries.get_mut(subscription_id)
+        let should_remove = if let Some(entry) = self.entries.get_mut(subscription_id)
             && entry.generation == generation
             && entry.active_watchers > 0
         {
             entry.active_watchers -= 1;
             self.watcher_count = self.watcher_count.saturating_sub(1);
+            entry.active_watchers == 0
+        } else {
+            false
+        };
+        if should_remove {
+            drop(self.entries.remove(subscription_id));
         }
     }
 
@@ -223,7 +275,7 @@ impl Drop for ActiveSubscriptions {
     }
 }
 
-fn serialize_ok(id: i64, subscription_id: String) -> String {
+fn serialize_ok(id: RequestId, subscription_id: String) -> String {
     serde_json::to_string(&WsOkResponse {
         jsonrpc: "2.0",
         result: WsOkResult { status: "OK", subscription_id },
@@ -232,7 +284,7 @@ fn serialize_ok(id: i64, subscription_id: String) -> String {
     .unwrap_or_else(|error| unreachable!("WsOkResponse serialization cannot fail: {error}"))
 }
 
-fn serialize_error(id: Option<i64>, code: i32, message: &'static str) -> String {
+fn serialize_error(id: Option<RequestId>, code: i32, message: &'static str) -> String {
     serde_json::to_string(&WsErrorResponse {
         jsonrpc: "2.0",
         error: WsErrorDetail { code, message },
@@ -270,6 +322,10 @@ async fn send_text(socket: &mut axum::extract::ws::WebSocket, text: String) -> b
     socket.send(axum::extract::ws::Message::Text(text.into())).await.is_ok()
 }
 
+async fn send_close(socket: &mut axum::extract::ws::WebSocket, reason: CloseReason) {
+    drop(socket.send(axum::extract::ws::Message::Close(Some(reason.into_frame()))).await);
+}
+
 async fn send_watcher_end(
     sender: &tokio::sync::mpsc::Sender<WatcherEvent>,
     subscription_id: String,
@@ -277,10 +333,10 @@ async fn send_watcher_end(
     end: features::watch::End,
 ) {
     let event = match end {
-        features::watch::End::Last | features::watch::End::Gone => {
+        features::watch::End::Last | features::watch::End::Gone | features::watch::End::Idle => {
             WatcherEvent::Finished { subscription_id, generation }
         },
-        features::watch::End::Idle | features::watch::End::Stopped => WatcherEvent::CloseSocket,
+        features::watch::End::Stopped => WatcherEvent::CloseSocket(CloseReason::WatchStopped),
     };
     drop(sender.send(event).await);
 }
@@ -304,11 +360,11 @@ async fn serve_socket(
         tokio::select! {
             biased;
             () = draining.begun() => {
-                drop(socket.send(axum::extract::ws::Message::Close(None)).await);
+                send_close(&mut socket, CloseReason::ServerDraining).await;
                 return;
             },
             () = idle_sleep => {
-                drop(socket.send(axum::extract::ws::Message::Close(None)).await);
+                send_close(&mut socket, CloseReason::IdleTimeout).await;
                 return;
             },
             event = notify_receiver.recv() => {
@@ -328,15 +384,15 @@ async fn serve_socket(
                     WatcherEvent::Finished { subscription_id, generation } => {
                         subscriptions.mark_watcher_finished(&subscription_id, generation);
                     },
-                    WatcherEvent::CloseSocket => {
-                        drop(socket.send(axum::extract::ws::Message::Close(None)).await);
+                    WatcherEvent::CloseSocket(reason) => {
+                        send_close(&mut socket, reason).await;
                         return;
                     },
                 }
             },
             _ = ping_interval.tick() => {
                 if missed_pongs >= MISSED_PONGS_MAX {
-                    drop(socket.send(axum::extract::ws::Message::Close(None)).await);
+                    send_close(&mut socket, CloseReason::HeartbeatTimeout).await;
                     return;
                 }
                 missed_pongs += 1;
@@ -402,9 +458,12 @@ async fn handle_text_message(
     let Some(mut object) = value.as_object().cloned() else {
         return vec![serialize_error(None, JSONRPC_INVALID_REQUEST, "request must be an object")];
     };
-    let id = object.get("id").and_then(serde_json::Value::as_i64);
-    let Some(request_id) = id else {
-        return vec![serialize_error(None, JSONRPC_INVALID_REQUEST, "id must be an integer")];
+    let Some(request_id) = RequestId::parse(object.get("id")) else {
+        return vec![serialize_error(
+            None,
+            JSONRPC_INVALID_REQUEST,
+            "id must be an integer or non-empty string",
+        )];
     };
     let jsonrpc = object.get("jsonrpc").and_then(serde_json::Value::as_str);
     if jsonrpc != Some("2.0") {
@@ -433,7 +492,7 @@ async fn handle_text_message(
 }
 
 fn handle_unsubscribe(
-    id: i64,
+    id: RequestId,
     params: serde_json::Value,
     subscriptions: &mut ActiveSubscriptions,
 ) -> Vec<String> {
@@ -451,7 +510,7 @@ fn handle_unsubscribe(
 }
 
 async fn handle_subscribe(
-    id: i64,
+    id: RequestId,
     params: serde_json::Value,
     state: &crate::state::AppState,
     subscriptions: &mut ActiveSubscriptions,
@@ -534,7 +593,7 @@ async fn handle_subscribe(
 }
 
 async fn subscribe_mint_quotes(
-    id: i64,
+    id: RequestId,
     subscription_id: String,
     filters: &[String],
     state: &crate::state::AppState,
@@ -613,7 +672,7 @@ async fn subscribe_mint_quotes(
         let owned_subscription_id = subscription_id.clone();
         let handle = tokio::spawn(async move {
             loop {
-                match watcher.next().await {
+                match watcher.next_without_idle().await {
                     Ok(updated) => {
                         if let Some(response) =
                             crate::rest::mint::format_quote_response(quote_id, &updated)
@@ -641,12 +700,14 @@ async fn subscribe_mint_quotes(
         });
         handles.push(handle.abort_handle());
     }
-    subscriptions.insert(subscription_id, generation, handles);
+    if !handles.is_empty() {
+        subscriptions.insert(subscription_id, generation, handles);
+    }
     replies
 }
 
 async fn subscribe_melt_quotes(
-    id: i64,
+    id: RequestId,
     subscription_id: String,
     filters: &[String],
     state: &crate::state::AppState,
@@ -725,7 +786,7 @@ async fn subscribe_melt_quotes(
         let owned_subscription_id = subscription_id.clone();
         let handle = tokio::spawn(async move {
             loop {
-                match watcher.next().await {
+                match watcher.next_without_idle().await {
                     Ok(updated) => {
                         let response = crate::rest::melt::format_quote_response(
                             quote_id,
@@ -754,12 +815,14 @@ async fn subscribe_melt_quotes(
         });
         handles.push(handle.abort_handle());
     }
-    subscriptions.insert(subscription_id, generation, handles);
+    if !handles.is_empty() {
+        subscriptions.insert(subscription_id, generation, handles);
+    }
     replies
 }
 
 async fn subscribe_proof_states(
-    id: i64,
+    id: RequestId,
     subscription_id: String,
     filters: &[String],
     state: &crate::state::AppState,
@@ -831,7 +894,7 @@ async fn subscribe_proof_states(
         let owned_subscription_id = subscription_id.clone();
         let handle = tokio::spawn(async move {
             loop {
-                match watcher.next().await {
+                match watcher.next_without_idle().await {
                     Ok(updated) => {
                         let text = serialize_notification(
                             &owned_subscription_id,
@@ -855,7 +918,9 @@ async fn subscribe_proof_states(
         });
         handles.push(handle.abort_handle());
     }
-    subscriptions.insert(subscription_id, generation, handles);
+    if !handles.is_empty() {
+        subscriptions.insert(subscription_id, generation, handles);
+    }
     replies
 }
 
@@ -901,7 +966,7 @@ mod tests {
         assert_eq!(super::JSONRPC_INTERNAL_ERROR, -32603);
 
         assert_eq!(
-            parse_reply(&super::serialize_ok(7, "sub-1".to_owned())),
+            parse_reply(&super::serialize_ok(super::RequestId::Integer(7), "sub-1".to_owned())),
             serde_json::json!({
                 "jsonrpc": "2.0",
                 "result": { "status": "OK", "subId": "sub-1" },
@@ -909,13 +974,60 @@ mod tests {
             })
         );
         assert_eq!(
-            parse_reply(&super::serialize_error(Some(9), -32602, "bad params")),
+            parse_reply(&super::serialize_ok(
+                super::RequestId::String("req-uuid-1".to_owned()),
+                "sub-1".to_owned(),
+            )),
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "result": { "status": "OK", "subId": "sub-1" },
+                "id": "req-uuid-1"
+            })
+        );
+        assert_eq!(
+            parse_reply(&super::serialize_error(
+                Some(super::RequestId::Integer(9)),
+                -32602,
+                "bad params",
+            )),
             serde_json::json!({
                 "jsonrpc": "2.0",
                 "error": { "code": -32602, "message": "bad params" },
                 "id": 9
             })
         );
+        assert_eq!(
+            parse_reply(&super::serialize_error(
+                Some(super::RequestId::String("req-err".to_owned())),
+                -32602,
+                "bad params",
+            )),
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "error": { "code": -32602, "message": "bad params" },
+                "id": "req-err"
+            })
+        );
+        assert_eq!(
+            parse_reply(&super::serialize_error(None, -32600, "bad id")),
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "error": { "code": -32600, "message": "bad id" },
+                "id": null
+            })
+        );
+        let draining_frame = super::CloseReason::ServerDraining.into_frame();
+        assert_eq!(draining_frame.code, 1001);
+        assert!(!draining_frame.reason.is_empty());
+        let stopped_frame = super::CloseReason::WatchStopped.into_frame();
+        assert_eq!(stopped_frame.code, 1001);
+        assert!(!stopped_frame.reason.is_empty());
+        let heartbeat_frame = super::CloseReason::HeartbeatTimeout.into_frame();
+        assert_eq!(heartbeat_frame.code, 1001);
+        assert!(!heartbeat_frame.reason.is_empty());
+        let idle_frame = super::CloseReason::IdleTimeout.into_frame();
+        assert_eq!(idle_frame.code, 1000);
+        assert!(!idle_frame.reason.is_empty());
         assert_eq!(
             parse_reply(&super::serialize_notification("sub-1", serde_json::json!({"k": 1}))),
             serde_json::json!({
@@ -993,18 +1105,12 @@ mod tests {
 
         subscriptions.mark_watcher_finished("sub-a", gen_a);
         assert_eq!(subscriptions.watcher_count, 3);
-        assert_eq!(subscriptions.entries["sub-a"].active_watchers, 0);
+        assert!(!subscriptions.entries.contains_key("sub-a"));
+        assert!(!subscriptions.matches_generation("sub-a", gen_a));
 
         subscriptions.mark_watcher_finished("sub-a", gen_a);
         assert_eq!(subscriptions.watcher_count, 3);
-        assert_eq!(subscriptions.entries["sub-a"].active_watchers, 0);
-
-        assert!(subscriptions.remove("sub-a"));
         assert!(!subscriptions.remove("sub-a"));
-        assert!(!subscriptions.matches_generation("sub-a", gen_a));
-        assert!(task_a.await.unwrap_err().is_cancelled());
-        assert!(task_b.await.unwrap_err().is_cancelled());
-        assert_eq!(subscriptions.watcher_count, 3);
 
         let task_reused = tokio::spawn(std::future::pending::<()>());
         let gen_a_reused = subscriptions.allocate_generation();
@@ -1015,6 +1121,22 @@ mod tests {
         assert_eq!(subscriptions.entries["sub-a"].active_watchers, 1);
         assert!(subscriptions.remove("sub-a"));
         assert!(task_reused.await.unwrap_err().is_cancelled());
+        assert_eq!(subscriptions.watcher_count, 3);
+        task_a.abort();
+        task_b.abort();
+        assert!(task_a.await.unwrap_err().is_cancelled());
+        assert!(task_b.await.unwrap_err().is_cancelled());
+
+        for index in 0..=super::SUBSCRIPTIONS_PER_CONNECTION_MAX {
+            let task = tokio::spawn(std::future::pending::<()>());
+            let generation = subscriptions.allocate_generation();
+            let sub_id = format!("seq-{index}");
+            subscriptions.insert(sub_id.clone(), generation, vec![task.abort_handle()]);
+            subscriptions.mark_watcher_finished(&sub_id, generation);
+            assert!(!subscriptions.entries.contains_key(&sub_id));
+            task.abort();
+            assert!(task.await.unwrap_err().is_cancelled());
+        }
         assert_eq!(subscriptions.watcher_count, 3);
 
         subscriptions.watcher_count = 50;
@@ -1048,8 +1170,15 @@ mod tests {
             Some(super::WatcherEvent::Finished { subscription_id, generation })
                 if subscription_id == "sub-2" && generation == 2
         ));
-        assert!(matches!(receiver.recv().await, Some(super::WatcherEvent::CloseSocket)));
-        assert!(matches!(receiver.recv().await, Some(super::WatcherEvent::CloseSocket)));
+        assert!(matches!(
+            receiver.recv().await,
+            Some(super::WatcherEvent::Finished { subscription_id, generation })
+                if subscription_id == "sub-3" && generation == 3
+        ));
+        assert!(matches!(
+            receiver.recv().await,
+            Some(super::WatcherEvent::CloseSocket(super::CloseReason::WatchStopped))
+        ));
     }
 
     #[tokio::test]
@@ -1067,6 +1196,42 @@ mod tests {
 
         let reply = super::handle_text_message("{}", &state, &mut subscriptions, &sender).await;
         assert_eq!(parse_reply(&reply[0])["error"]["code"], super::JSONRPC_INVALID_REQUEST);
+        assert!(parse_reply(&reply[0])["id"].is_null());
+
+        for bad_id in [
+            serde_json::json!(""),
+            serde_json::json!("x".repeat(super::REQUEST_ID_BYTES_MAX + 1)),
+            serde_json::json!(null),
+            serde_json::json!(true),
+            serde_json::json!(1.5),
+            serde_json::json!([]),
+            serde_json::json!({}),
+        ] {
+            let reply = super::handle_text_message(
+                &serde_json::json!({ "jsonrpc": "2.0", "method": "ping", "id": bad_id })
+                    .to_string(),
+                &state,
+                &mut subscriptions,
+                &sender,
+            )
+            .await;
+            let parsed = parse_reply(&reply[0]);
+            assert_eq!(parsed["error"]["code"], super::JSONRPC_INVALID_REQUEST);
+            assert!(parsed["id"].is_null());
+        }
+
+        let max_len_id = "r".repeat(super::REQUEST_ID_BYTES_MAX);
+        let reply = super::handle_text_message(
+            &serde_json::json!({ "jsonrpc": "2.0", "method": "ping", "id": max_len_id })
+                .to_string(),
+            &state,
+            &mut subscriptions,
+            &sender,
+        )
+        .await;
+        let parsed = parse_reply(&reply[0]);
+        assert_eq!(parsed["error"]["code"], super::JSONRPC_METHOD_NOT_FOUND);
+        assert_eq!(parsed["id"], max_len_id);
 
         let reply = super::handle_text_message(
             &serde_json::json!({ "jsonrpc": "1.0", "method": "subscribe", "id": 1 }).to_string(),
