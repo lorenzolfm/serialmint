@@ -1,4 +1,5 @@
 use base64::Engine as _;
+use rustls::pki_types::pem::PemObject as _;
 
 const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 
@@ -205,6 +206,7 @@ pub enum LndTlsCertificateError {
     TooLarge,
     NotUtf8,
     NotPemCertificate,
+    MultipleCertificates,
 }
 
 impl std::fmt::Display for LndTlsCertificateError {
@@ -220,7 +222,10 @@ impl std::fmt::Display for LndTlsCertificateError {
             },
             Self::NotUtf8 => formatter.write_str("decoded certificate is not UTF-8"),
             Self::NotPemCertificate => {
-                formatter.write_str("decoded certificate is not a PEM CERTIFICATE block")
+                formatter.write_str("decoded certificate is not a valid PEM CERTIFICATE block")
+            },
+            Self::MultipleCertificates => {
+                formatter.write_str("decoded PEM must contain exactly one CERTIFICATE block")
             },
         }
     }
@@ -229,12 +234,14 @@ impl std::fmt::Display for LndTlsCertificateError {
 impl std::error::Error for LndTlsCertificateError {}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LndTlsCertificate(Vec<u8>);
+pub struct LndTlsCertificate {
+    der: rustls::pki_types::CertificateDer<'static>,
+}
 
 impl LndTlsCertificate {
     #[must_use]
-    pub fn pem_bytes(&self) -> &[u8] {
-        &self.0
+    pub const fn der(&self) -> &rustls::pki_types::CertificateDer<'static> {
+        &self.der
     }
 }
 
@@ -255,16 +262,19 @@ impl std::str::FromStr for LndTlsCertificate {
             return Err(LndTlsCertificateError::TooLarge);
         }
         let pem = std::str::from_utf8(&bytes).map_err(|_| LndTlsCertificateError::NotUtf8)?;
-        let Some(begin) = pem.find("-----BEGIN CERTIFICATE-----") else {
+        let mut certificates = rustls::pki_types::CertificateDer::pem_slice_iter(pem.as_bytes());
+        let Some(first) = certificates.next() else {
             return Err(LndTlsCertificateError::NotPemCertificate);
         };
-        let Some(end) = pem.rfind("-----END CERTIFICATE-----") else {
-            return Err(LndTlsCertificateError::NotPemCertificate);
-        };
-        if begin >= end {
+        let der = first.map_err(|_| LndTlsCertificateError::NotPemCertificate)?;
+        if der.is_empty() {
             return Err(LndTlsCertificateError::NotPemCertificate);
         }
-        Ok(Self(bytes))
+        match certificates.next() {
+            None => Ok(Self { der }),
+            Some(Ok(_)) => Err(LndTlsCertificateError::MultipleCertificates),
+            Some(Err(_)) => Err(LndTlsCertificateError::NotPemCertificate),
+        }
     }
 }
 
@@ -649,6 +659,62 @@ pub trait Lightning: Send + Sync + 'static {
     >;
 }
 
+#[derive(Debug)]
+struct PinnedCertificateVerifier {
+    pinned: rustls::pki_types::CertificateDer<'static>,
+    supported_algorithms: rustls::crypto::WebPkiSupportedAlgorithms,
+}
+
+impl PinnedCertificateVerifier {
+    fn new(pinned: rustls::pki_types::CertificateDer<'static>) -> Self {
+        assert!(!pinned.is_empty(), "pinned LND TLS certificate DER must not be empty");
+        Self {
+            pinned,
+            supported_algorithms: rustls::crypto::ring::default_provider()
+                .signature_verification_algorithms,
+        }
+    }
+}
+
+impl rustls::client::danger::ServerCertVerifier for PinnedCertificateVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &rustls::pki_types::CertificateDer<'_>,
+        _intermediates: &[rustls::pki_types::CertificateDer<'_>],
+        _server_name: &rustls::pki_types::ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: rustls::pki_types::UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        if end_entity.as_ref() == self.pinned.as_ref() {
+            Ok(rustls::client::danger::ServerCertVerified::assertion())
+        } else {
+            Err(rustls::Error::InvalidCertificate(rustls::CertificateError::UnknownIssuer))
+        }
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(message, cert, dss, &self.supported_algorithms)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(message, cert, dss, &self.supported_algorithms)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.supported_algorithms.supported_schemes()
+    }
+}
+
 pub struct LndClient {
     channel: tonic::transport::Channel,
     macaroon: LndMacaroon,
@@ -661,16 +727,15 @@ impl LndClient {
         macaroon: LndMacaroon,
     ) -> Result<Self, LightningError> {
         assert_eq!(endpoint.uri().scheme_str(), Some("https"));
-        let certificate_authority =
-            tonic::transport::Certificate::from_pem(tls_certificate.pem_bytes());
-        let tls = tonic::transport::ClientTlsConfig::new().ca_certificate(certificate_authority);
+        let verifier =
+            std::sync::Arc::new(PinnedCertificateVerifier::new(tls_certificate.der().clone()));
         let builder = tonic::transport::Endpoint::from(endpoint.uri().clone())
             .connect_timeout(CONNECT_TIMEOUT)
             .http2_keep_alive_interval(HTTP2_KEEP_ALIVE_INTERVAL)
             .keep_alive_timeout(HTTP2_KEEP_ALIVE_TIMEOUT)
             .keep_alive_while_idle(false)
             .tcp_keepalive(Some(TCP_KEEPALIVE))
-            .tls_config(tls)
+            .tls_config_with_verifier(tonic::transport::ClientTlsConfig::new(), verifier)
             .map_err(|error| LightningError::InvalidConfiguration(error.to_string()))?;
         let channel = builder.connect_lazy();
         Ok(Self { channel, macaroon })
@@ -1889,6 +1954,7 @@ fn encode_bech32_u64(mut value: u64) -> String {
 mod tests {
     use crate::lightning::Lightning as _;
     use base64::Engine as _;
+    use rustls::pki_types::pem::PemObject as _;
 
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum SubscribeMode {
@@ -2170,10 +2236,19 @@ mod tests {
         let pem = "-----BEGIN CERTIFICATE-----\nZmFrZQ==\n-----END CERTIFICATE-----\n";
         let encoded = base64::engine::general_purpose::STANDARD.encode(pem);
         let parsed: crate::lightning::LndTlsCertificate = encoded.parse().unwrap();
-        assert_eq!(parsed.pem_bytes(), pem.as_bytes());
+        assert_eq!(parsed.der().as_ref(), b"fake");
         assert_eq!(
             "not-base64!".parse::<crate::lightning::LndTlsCertificate>(),
             Err(crate::lightning::LndTlsCertificateError::NotBase64)
+        );
+        assert_eq!(
+            "".parse::<crate::lightning::LndTlsCertificate>(),
+            Err(crate::lightning::LndTlsCertificateError::Empty)
+        );
+        let not_utf8 = base64::engine::general_purpose::STANDARD.encode([0xff_u8, 0xfe]);
+        assert_eq!(
+            not_utf8.parse::<crate::lightning::LndTlsCertificate>(),
+            Err(crate::lightning::LndTlsCertificateError::NotUtf8)
         );
         let not_pem = base64::engine::general_purpose::STANDARD.encode("plain text");
         assert_eq!(
@@ -2186,16 +2261,39 @@ mod tests {
             inverted_pem.parse::<crate::lightning::LndTlsCertificate>(),
             Err(crate::lightning::LndTlsCertificateError::NotPemCertificate)
         );
+        let empty_pem_body = base64::engine::general_purpose::STANDARD
+            .encode("-----BEGIN CERTIFICATE-----\n\n-----END CERTIFICATE-----\n");
+        assert_eq!(
+            empty_pem_body.parse::<crate::lightning::LndTlsCertificate>(),
+            Err(crate::lightning::LndTlsCertificateError::NotPemCertificate)
+        );
+        let bad_pem_body = base64::engine::general_purpose::STANDARD
+            .encode("-----BEGIN CERTIFICATE-----\n!!!\n-----END CERTIFICATE-----\n");
+        assert_eq!(
+            bad_pem_body.parse::<crate::lightning::LndTlsCertificate>(),
+            Err(crate::lightning::LndTlsCertificateError::NotPemCertificate)
+        );
+        let multiple_pem = base64::engine::general_purpose::STANDARD.encode(format!("{pem}{pem}"));
+        assert_eq!(
+            multiple_pem.parse::<crate::lightning::LndTlsCertificate>(),
+            Err(crate::lightning::LndTlsCertificateError::MultipleCertificates)
+        );
+        let trailing_bad_pem = base64::engine::general_purpose::STANDARD
+            .encode(format!("{pem}-----BEGIN CERTIFICATE-----\n"));
+        assert_eq!(
+            trailing_bad_pem.parse::<crate::lightning::LndTlsCertificate>(),
+            Err(crate::lightning::LndTlsCertificateError::NotPemCertificate)
+        );
         let header = "-----BEGIN CERTIFICATE-----\n";
         let footer = "\n-----END CERTIFICATE-----\n";
-        let max_body = "A".repeat(32_768 - header.len() - footer.len());
+        let max_body = format!("{}\n", "A".repeat(32_768 - header.len() - footer.len() - 1));
         let max_pem = format!("{header}{max_body}{footer}");
         assert_eq!(max_pem.len(), 32_768);
         let max_encoded = base64::engine::general_purpose::STANDARD.encode(&max_pem);
         assert_eq!(max_encoded.len(), 43_692);
         assert_eq!(
-            max_encoded.parse::<crate::lightning::LndTlsCertificate>().unwrap().pem_bytes(),
-            max_pem.as_bytes()
+            max_encoded.parse::<crate::lightning::LndTlsCertificate>().unwrap().der().len(),
+            24_534
         );
         let too_large_pem = format!("{header}{max_body}A{footer}");
         let too_large_encoded = base64::engine::general_purpose::STANDARD.encode(&too_large_pem);
@@ -3796,5 +3894,215 @@ mod tests {
         let unreachable = crate::lightning::LndClient::connect_insecure_for_test(address, macaroon);
         let error = unreachable.probe().await.unwrap_err();
         assert!(matches!(error, crate::lightning::LightningError::Rpc(_)), "{error}");
+    }
+
+    fn run_tls_handshake(
+        version: &'static rustls::SupportedProtocolVersion,
+        server_cert_der: rustls::pki_types::CertificateDer<'static>,
+        server_key_pem: &str,
+        pinned_cert_der: rustls::pki_types::CertificateDer<'static>,
+    ) -> Result<(), rustls::Error> {
+        #[derive(Debug)]
+        struct FixedResolver(std::sync::Arc<rustls::sign::CertifiedKey>);
+
+        impl rustls::server::ResolvesServerCert for FixedResolver {
+            fn resolve(
+                &self,
+                _client_hello: rustls::server::ClientHello<'_>,
+            ) -> Option<std::sync::Arc<rustls::sign::CertifiedKey>> {
+                Some(std::sync::Arc::clone(&self.0))
+            }
+        }
+
+        let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
+        let private_key =
+            rustls::pki_types::PrivateKeyDer::from_pem_slice(server_key_pem.as_bytes()).unwrap();
+        let signing_key = provider.key_provider.load_private_key(private_key).unwrap();
+        let certified = std::sync::Arc::new(rustls::sign::CertifiedKey::new(
+            vec![server_cert_der],
+            signing_key,
+        ));
+        let server_config = std::sync::Arc::new(
+            rustls::ServerConfig::builder_with_provider(std::sync::Arc::clone(&provider))
+                .with_protocol_versions(&[version])
+                .unwrap()
+                .with_no_client_auth()
+                .with_cert_resolver(std::sync::Arc::new(FixedResolver(certified))),
+        );
+        let verifier =
+            std::sync::Arc::new(crate::lightning::PinnedCertificateVerifier::new(pinned_cert_der));
+        let client_config = std::sync::Arc::new(
+            rustls::ClientConfig::builder_with_provider(provider)
+                .with_protocol_versions(&[version])
+                .unwrap()
+                .dangerous()
+                .with_custom_certificate_verifier(verifier)
+                .with_no_client_auth(),
+        );
+        let server_name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+        let mut client = rustls::ClientConnection::new(client_config, server_name).unwrap();
+        let mut server = rustls::ServerConnection::new(server_config).unwrap();
+        let mut client_to_server = Vec::new();
+        let mut server_to_client = Vec::new();
+        for _ in 0..16 {
+            client.write_tls(&mut client_to_server).unwrap();
+            if !client_to_server.is_empty() {
+                let mut slice = client_to_server.as_slice();
+                server.read_tls(&mut slice).unwrap();
+                client_to_server.clear();
+                drop(server.process_new_packets());
+            }
+            server.write_tls(&mut server_to_client).unwrap();
+            if !server_to_client.is_empty() {
+                let mut slice = server_to_client.as_slice();
+                client.read_tls(&mut slice).unwrap();
+                server_to_client.clear();
+                client.process_new_packets()?;
+            }
+            if !client.is_handshaking() && !server.is_handshaking() {
+                return Ok(());
+            }
+        }
+        panic!("TLS handshake did not complete within 16 rounds");
+    }
+
+    #[tokio::test]
+    async fn connect_lazy_pins_ca_self_signed_cert_and_verifies_handshake_signatures() {
+        const PINNED_CERT_PEM: &str = "\
+-----BEGIN CERTIFICATE-----
+MIIB2jCCAYCgAwIBAgICEAEwCgYIKoZIzj0EAwIwRjEfMB0GA1UECgwWbG5kIGF1
+dG9nZW5lcmF0ZWQgY2VydDEjMCEGA1UEAwwac2VyaWFsbWludC10ZXN0LWxuZC1w
+aW5uZWQwHhcNMjAwMTAxMDAwMDAwWhcNNDkxMjMxMjM1OTU5WjBGMR8wHQYDVQQK
+DBZsbmQgYXV0b2dlbmVyYXRlZCBjZXJ0MSMwIQYDVQQDDBpzZXJpYWxtaW50LXRl
+c3QtbG5kLXBpbm5lZDBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IABBIqqQU6jLpB
+2YSueBNRjDE+Q7XV1DNIjtkT3pFRXjU96sKix4aJfCY+xE9i+nfs2gqbV4mIkcxt
+reTXqEoeMSGjXjBcMA8GA1UdEwEB/wQFMAMBAf8wDgYDVR0PAQH/BAQDAgKkMBoG
+A1UdEQQTMBGCCWxvY2FsaG9zdIcEfwAAATAdBgNVHQ4EFgQU/Ii7IkCg+TJDZHvo
+Btzl19Pa8F8wCgYIKoZIzj0EAwIDSAAwRQIgOhkh5637I01w0UDiw8lElwsqvbgi
+olkbfWkBjr3YAr4CIQD0rAqMtNNuA77AXRtPtbWz1IBQtBs9ihqjzFU6P0vIVg==
+-----END CERTIFICATE-----
+";
+
+        const PINNED_KEY_PEM: &str = "\
+-----BEGIN EC PRIVATE KEY-----
+MHcCAQEEIKLlG/moMBNvNGitjljORnm7WJlyjB5RCcEkw2HaFWgDoAoGCCqGSM49
+AwEHoUQDQgAEEiqpBTqMukHZhK54E1GMMT5DtdXUM0iO2RPekVFeNT3qwqLHhol8
+Jj7ET2L6d+zaCptXiYiRzG2t5NeoSh4xIQ==
+-----END EC PRIVATE KEY-----
+";
+
+        const OTHER_CERT_PEM: &str = "\
+-----BEGIN CERTIFICATE-----
+MIIB2DCCAX6gAwIBAgICEAIwCgYIKoZIzj0EAwIwRTEfMB0GA1UECgwWbG5kIGF1
+dG9nZW5lcmF0ZWQgY2VydDEiMCAGA1UEAwwZc2VyaWFsbWludC10ZXN0LWxuZC1v
+dGhlcjAeFw0yMDAxMDEwMDAwMDBaFw00OTEyMzEyMzU5NTlaMEUxHzAdBgNVBAoM
+FmxuZCBhdXRvZ2VuZXJhdGVkIGNlcnQxIjAgBgNVBAMMGXNlcmlhbG1pbnQtdGVz
+dC1sbmQtb3RoZXIwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAAR2iI0kg7DIHUkr
+bD+Fzhbvk+/1V/lhYSYkzaN47DirUvA/yJ8JA1rTsjEHEqDymVoUGmMplE6hvHyU
+h058ZxkUo14wXDAPBgNVHRMBAf8EBTADAQH/MA4GA1UdDwEB/wQEAwICpDAaBgNV
+HREEEzARgglsb2NhbGhvc3SHBH8AAAEwHQYDVR0OBBYEFNVaJLBaYCokP7Ou9fMz
+tuEGZ6r1MAoGCCqGSM49BAMCA0gAMEUCIHqE0BJaWTYJNbNU/1wJUcH26HWzacCG
+oEMSXSq2FTBnAiEAhgeJK/RCQiQ7K9rS3erCVhah3n8W1KvsLtfbNQY//Yo=
+-----END CERTIFICATE-----
+";
+
+        const OTHER_KEY_PEM: &str = "\
+-----BEGIN EC PRIVATE KEY-----
+MHcCAQEEIDeS29uPv6ThByEsBssrx8d7G7uMLS/fCzmrrIx4ebvaoAoGCCqGSM49
+AwEHoUQDQgAEdoiNJIOwyB1JK2w/hc4W75Pv9Vf5YWEmJM2jeOw4q1LwP8ifCQNa
+07IxBxKg8plaFBpjKZROobx8lIdOfGcZFA==
+-----END EC PRIVATE KEY-----
+";
+
+        let pinned_cert: crate::lightning::LndTlsCertificate =
+            base64::engine::general_purpose::STANDARD.encode(PINNED_CERT_PEM).parse().unwrap();
+        let other_cert: crate::lightning::LndTlsCertificate =
+            base64::engine::general_purpose::STANDARD.encode(OTHER_CERT_PEM).parse().unwrap();
+
+        for version in [&rustls::version::TLS13, &rustls::version::TLS12] {
+            run_tls_handshake(
+                version,
+                pinned_cert.der().clone(),
+                PINNED_KEY_PEM,
+                pinned_cert.der().clone(),
+            )
+            .unwrap();
+
+            let wrong_cert = run_tls_handshake(
+                version,
+                other_cert.der().clone(),
+                OTHER_KEY_PEM,
+                pinned_cert.der().clone(),
+            )
+            .unwrap_err();
+            assert_eq!(
+                wrong_cert,
+                rustls::Error::InvalidCertificate(rustls::CertificateError::UnknownIssuer)
+            );
+
+            let forged_sig = run_tls_handshake(
+                version,
+                pinned_cert.der().clone(),
+                OTHER_KEY_PEM,
+                pinned_cert.der().clone(),
+            )
+            .unwrap_err();
+            assert_eq!(
+                forged_sig,
+                rustls::Error::InvalidCertificate(rustls::CertificateError::BadSignature)
+            );
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
+        let identity = tonic::transport::Identity::from_pem(PINNED_CERT_PEM, PINNED_KEY_PEM);
+        let server_tls = tonic::transport::ServerTlsConfig::new().identity(identity);
+        let mock = MockLnd::new(std::sync::Arc::new(std::sync::Mutex::new(Vec::new())));
+        let server = tokio::spawn(async move {
+            let _served = tonic::transport::Server::builder()
+                .tls_config(server_tls)
+                .unwrap()
+                .add_service(crate::lightning::lnrpc::lightning_server::LightningServer::new(mock))
+                .serve_with_incoming(incoming)
+                .await;
+        });
+
+        let endpoint: crate::lightning::LndEndpoint = format!("https://{address}").parse().unwrap();
+
+        let ca_only_tls = tonic::transport::ClientTlsConfig::new()
+            .ca_certificate(tonic::transport::Certificate::from_pem(PINNED_CERT_PEM));
+        let ca_only_channel = tonic::transport::Endpoint::from(endpoint.uri().clone())
+            .connect_timeout(crate::lightning::CONNECT_TIMEOUT)
+            .tls_config(ca_only_tls)
+            .unwrap()
+            .connect_lazy();
+        let mut ca_only_client =
+            crate::lightning::lnrpc::lightning_client::LightningClient::new(ca_only_channel);
+        let ca_only_error = ca_only_client
+            .list_invoices(crate::lightning::lnrpc::ListInvoiceRequest {
+                pending_only: false,
+                index_offset: 0,
+                num_max_invoices: 1,
+                reversed: false,
+            })
+            .await
+            .unwrap_err();
+        let ca_only_debug = format!("{ca_only_error:?}");
+        assert!(ca_only_debug.contains("CaUsedAsEndEntity"), "{ca_only_debug}");
+
+        let macaroon: crate::lightning::LndMacaroon = "deadbeef".parse().unwrap();
+        let pinned_client =
+            crate::lightning::LndClient::connect_lazy(&endpoint, &pinned_cert, macaroon).unwrap();
+        pinned_client.probe().await.unwrap();
+
+        let other_macaroon: crate::lightning::LndMacaroon = "deadbeef".parse().unwrap();
+        let wrong_client =
+            crate::lightning::LndClient::connect_lazy(&endpoint, &other_cert, other_macaroon)
+                .unwrap();
+        let error = wrong_client.probe().await.unwrap_err();
+        assert!(matches!(error, crate::lightning::LightningError::Rpc(_)), "{error}");
+
+        server.abort();
     }
 }
