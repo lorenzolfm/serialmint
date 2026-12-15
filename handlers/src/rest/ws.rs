@@ -1668,6 +1668,7 @@ mod tests {
             mint_quote_watch,
             melt_quote_watch,
             proof_state_watch,
+            lightning_node_info: crate::state::test_node_info(),
         };
         (state, watches)
     }
