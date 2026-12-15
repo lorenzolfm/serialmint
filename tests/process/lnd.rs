@@ -12,54 +12,41 @@ mod lnrpc {
     tonic::include_proto!("lnrpc");
 }
 
-const CA_CERT_PEM: &str = "\
+const SELF_SIGNED_CERT_PEM: &str = "\
 -----BEGIN CERTIFICATE-----
-MIIBgDCCASWgAwIBAgICEAAwCgYIKoZIzj0EAwIwJTEjMCEGA1UEAwwac2VyaWFs
-bWludC10ZXN0LXRydXN0ZWQtY2EwHhcNMjAwMTAxMDAwMDAwWhcNNDkxMjMxMjM1
-OTU5WjAlMSMwIQYDVQQDDBpzZXJpYWxtaW50LXRlc3QtdHJ1c3RlZC1jYTBZMBMG
-ByqGSM49AgEGCCqGSM49AwEHA0IABKZgYCxbFa45BzOVbqj7pf+ZNwQDjcF4tAKd
-18+WaWWxZIy+mtKER9SddxM2qyTcvS4A8TtbwpwdiFJaOyiYpuajRTBDMBIGA1Ud
-EwEB/wQIMAYBAf8CAQAwDgYDVR0PAQH/BAQDAgEGMB0GA1UdDgQWBBRZ0uBQyyuh
-rZ+JhMxbKkhh/c3Q7zAKBggqhkjOPQQDAgNJADBGAiEAu6gnjR4ayzzwfeDxW6AK
-91AyZ1aYhNhmYhj/+FDXPSwCIQCVqN22tmbbQY4q4KIl8VXbNzQt7YSJplLYUC1E
-GYK/LQ==
+MIIB2jCCAYCgAwIBAgICEAEwCgYIKoZIzj0EAwIwRjEfMB0GA1UECgwWbG5kIGF1
+dG9nZW5lcmF0ZWQgY2VydDEjMCEGA1UEAwwac2VyaWFsbWludC10ZXN0LWxuZC1w
+aW5uZWQwHhcNMjAwMTAxMDAwMDAwWhcNNDkxMjMxMjM1OTU5WjBGMR8wHQYDVQQK
+DBZsbmQgYXV0b2dlbmVyYXRlZCBjZXJ0MSMwIQYDVQQDDBpzZXJpYWxtaW50LXRl
+c3QtbG5kLXBpbm5lZDBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IABBIqqQU6jLpB
+2YSueBNRjDE+Q7XV1DNIjtkT3pFRXjU96sKix4aJfCY+xE9i+nfs2gqbV4mIkcxt
+reTXqEoeMSGjXjBcMA8GA1UdEwEB/wQFMAMBAf8wDgYDVR0PAQH/BAQDAgKkMBoG
+A1UdEQQTMBGCCWxvY2FsaG9zdIcEfwAAATAdBgNVHQ4EFgQU/Ii7IkCg+TJDZHvo
+Btzl19Pa8F8wCgYIKoZIzj0EAwIDSAAwRQIgOhkh5637I01w0UDiw8lElwsqvbgi
+olkbfWkBjr3YAr4CIQD0rAqMtNNuA77AXRtPtbWz1IBQtBs9ihqjzFU6P0vIVg==
 -----END CERTIFICATE-----
 ";
 
-const SERVER_CERT_PEM: &str = "\
------BEGIN CERTIFICATE-----
-MIIBvDCCAWKgAwIBAgICEAEwCgYIKoZIzj0EAwIwJTEjMCEGA1UEAwwac2VyaWFs
-bWludC10ZXN0LXRydXN0ZWQtY2EwHhcNMjAwMTAxMDAwMDAwWhcNNDkxMjMxMjM1
-OTU5WjAUMRIwEAYDVQQDDAlsb2NhbGhvc3QwWTATBgcqhkjOPQIBBggqhkjOPQMB
-BwNCAAQ9IHnZof7mA0f+ZuCpYMiTJuUP9P8/ovjO/+Ki3ubxFkiNWUAHbT/g1RI4
-upP5b8jdMfLfTqLM34RbD4S79wGro4GSMIGPMAwGA1UdEwEB/wQCMAAwDgYDVR0P
-AQH/BAQDAgeAMBMGA1UdJQQMMAoGCCsGAQUFBwMBMBoGA1UdEQQTMBGHBH8AAAGC
-CWxvY2FsaG9zdDAdBgNVHQ4EFgQUSTlLsz+i2csafw9jQPlJHUQS5m4wHwYDVR0j
-BBgwFoAUWdLgUMsroa2fiYTMWypIYf3N0O8wCgYIKoZIzj0EAwIDSAAwRQIgK9dT
-aqcPJW7hAumcUMG9fcIdG2GbgUPv5VjEBbQnZccCIQCxF5FvPDeClkT2D8ZmvryJ
-JRT4qVyOit23tcK+YN/OOw==
------END CERTIFICATE-----
-";
-
-const SERVER_KEY_PEM: &str = "\
+const SELF_SIGNED_KEY_PEM: &str = "\
 -----BEGIN EC PRIVATE KEY-----
-MHcCAQEEIGzJjjGiO0YVNU/vEIFvTWeom5coEG2oIRkB1EWzumO2oAoGCCqGSM49
-AwEHoUQDQgAEPSB52aH+5gNH/mbgqWDIkyblD/T/P6L4zv/iot7m8RZIjVlAB20/
-4NUSOLqT+W/I3THy306izN+EWw+Eu/cBqw==
+MHcCAQEEIKLlG/moMBNvNGitjljORnm7WJlyjB5RCcEkw2HaFWgDoAoGCCqGSM49
+AwEHoUQDQgAEEiqpBTqMukHZhK54E1GMMT5DtdXUM0iO2RPekVFeNT3qwqLHhol8
+Jj7ET2L6d+zaCptXiYiRzG2t5NeoSh4xIQ==
 -----END EC PRIVATE KEY-----
 ";
 
-const UNTRUSTED_CA_CERT_PEM: &str = "\
+const UNTRUSTED_CERT_PEM: &str = "\
 -----BEGIN CERTIFICATE-----
-MIIBgzCCASmgAwIBAgICEAAwCgYIKoZIzj0EAwIwJzElMCMGA1UEAwwcc2VyaWFs
-bWludC10ZXN0LXVudHJ1c3RlZC1jYTAeFw0yMDAxMDEwMDAwMDBaFw00OTEyMzEy
-MzU5NTlaMCcxJTAjBgNVBAMMHHNlcmlhbG1pbnQtdGVzdC11bnRydXN0ZWQtY2Ew
-WTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAARFEYSFo0Ud7CCaJtE6/j2tw7v2mN1c
-yeTCTv1sTU89N/ZERDMAg5Zs6t9ke1uUYVpVcee4uVtnYXuTelj0k84Ko0UwQzAS
-BgNVHRMBAf8ECDAGAQH/AgEAMA4GA1UdDwEB/wQEAwIBBjAdBgNVHQ4EFgQUmiLe
-/2paRBtui7nvcAH75ScMwzowCgYIKoZIzj0EAwIDSAAwRQIgGbN5sF5a0ygIr2Ru
-F+y2jK8gqf5JJTpVVDdQ/tMcvdACIQCPg3sBE/+PeFg6UJ6j+zQXU6J47elnrnEI
-TIj02CqOcg==
+MIIB2DCCAX6gAwIBAgICEAIwCgYIKoZIzj0EAwIwRTEfMB0GA1UECgwWbG5kIGF1
+dG9nZW5lcmF0ZWQgY2VydDEiMCAGA1UEAwwZc2VyaWFsbWludC10ZXN0LWxuZC1v
+dGhlcjAeFw0yMDAxMDEwMDAwMDBaFw00OTEyMzEyMzU5NTlaMEUxHzAdBgNVBAoM
+FmxuZCBhdXRvZ2VuZXJhdGVkIGNlcnQxIjAgBgNVBAMMGXNlcmlhbG1pbnQtdGVz
+dC1sbmQtb3RoZXIwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAAR2iI0kg7DIHUkr
+bD+Fzhbvk+/1V/lhYSYkzaN47DirUvA/yJ8JA1rTsjEHEqDymVoUGmMplE6hvHyU
+h058ZxkUo14wXDAPBgNVHRMBAf8EBTADAQH/MA4GA1UdDwEB/wQEAwICpDAaBgNV
+HREEEzARgglsb2NhbGhvc3SHBH8AAAEwHQYDVR0OBBYEFNVaJLBaYCokP7Ou9fMz
+tuEGZ6r1MAoGCCqGSM49BAMCA0gAMEUCIHqE0BJaWTYJNbNU/1wJUcH26HWzacCG
+oEMSXSq2FTBnAiEAhgeJK/RCQiQ7K9rS3erCVhah3n8W1KvsLtfbNQY//Yo=
 -----END CERTIFICATE-----
 ";
 
@@ -145,7 +132,8 @@ impl MockLnd {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
-        let identity = tonic::transport::Identity::from_pem(SERVER_CERT_PEM, SERVER_KEY_PEM);
+        let identity =
+            tonic::transport::Identity::from_pem(SELF_SIGNED_CERT_PEM, SELF_SIGNED_KEY_PEM);
         let tls = tonic::transport::ServerTlsConfig::new().identity(identity);
         let service = Service { expected_macaroon: expected_macaroon.to_owned() };
         let task = tokio::spawn(async move {
@@ -158,7 +146,7 @@ impl MockLnd {
         });
         Self {
             endpoint: format!("https://{address}"),
-            tls_cert_base64: base64::engine::general_purpose::STANDARD.encode(CA_CERT_PEM),
+            tls_cert_base64: base64::engine::general_purpose::STANDARD.encode(SELF_SIGNED_CERT_PEM),
             task,
         }
     }
@@ -172,7 +160,7 @@ impl MockLnd {
     }
 
     pub fn untrusted_cert_base64() -> String {
-        base64::engine::general_purpose::STANDARD.encode(UNTRUSTED_CA_CERT_PEM)
+        base64::engine::general_purpose::STANDARD.encode(UNTRUSTED_CERT_PEM)
     }
 }
 

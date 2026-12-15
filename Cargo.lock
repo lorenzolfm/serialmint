@@ -2285,6 +2285,7 @@ dependencies = [
  "password",
  "prost",
  "prost-types",
+ "rustls",
  "seal",
  "serde",
  "serde_json",

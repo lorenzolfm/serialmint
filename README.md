@@ -170,7 +170,7 @@ All keys are standard padded base64 (except `LND_MACAROON`, which is hex). All f
 | Variable | Required | Default (`.env`) | Description |
 | --- | --- | --- | --- |
 | `LND_ENDPOINT` | Yes | `https://127.0.0.1:10009` | LND gRPC HTTPS URI (no creds/path/query). |
-| `LND_TLS_CERT` | Yes | *(dev placeholder)* | Base64-encoded PEM CA cert for LND TLS. |
+| `LND_TLS_CERT` | Yes | *(dev placeholder)* | Base64-encoded pinned PEM cert for LND TLS. |
 | `LND_MACAROON` | Yes | *(dev placeholder)* | Even-length hex LND macaroon (secret). |
 
 ### Lifecycle
