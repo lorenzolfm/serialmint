@@ -20,6 +20,19 @@ async fn mint_quote_lifecycle_and_lightning_cursor_advance_monotonically() {
     let parsed_digest =
         database::queries::mint_quotes::QuoteDigest::from_hex(&digest.to_hex()).unwrap();
     assert_eq!(parsed_digest, digest);
+    let sample_hash = database::queries::mint_quotes::PaymentHash::new([0xab; 32]);
+    assert_eq!(
+        database::queries::mint_quotes::PaymentHash::from_hex(&sample_hash.to_hex()),
+        Ok(sample_hash)
+    );
+    assert_eq!(
+        database::queries::mint_quotes::PaymentHash::from_hex("not-hex"),
+        Err(database::queries::mint_quotes::InvalidPaymentHash)
+    );
+    assert_eq!(
+        database::queries::mint_quotes::InvalidPaymentHash.to_string(),
+        "is not 64 lowercase hexadecimal characters"
+    );
 
     let amount = database::types::PositiveBigint::try_from(100).unwrap();
     let description =

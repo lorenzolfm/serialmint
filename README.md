@@ -145,8 +145,9 @@ following `serialmint admin` subcommands (each supports `-h` / `--help`):
 | `crons` | `serialmint admin crons <list\|enable <key>\|disable <key>>` |
 | `keysets` | `serialmint admin keysets <list\|rotate --input-fee <ppk> [--unit sat]>` |
 | `logs` | `serialmint admin logs list [--after <id>] [--page-size <n>] [--show-body]` |
-| `melts` | `serialmint admin melts list-pending [--after-seconds <s> --after-id <id>]` |
+| `melts` | `serialmint admin melts <list-pending\|reconcile\|resolve> ...` |
 | `messages` | `serialmint admin messages <list-dead [--address <a>] [--after <id>]\|revive <id>>` |
+| `solvency` | `serialmint admin solvency` |
 
 Global options may appear before, between, or after subcommand arguments:
 
@@ -161,12 +162,32 @@ Global options may appear before, between, or after subcommand arguments:
 Every keyset rotation requires `--input-fee`, including rotations that keep the current fee.
 Update scripts to pass the intended value explicitly. See the runbooks before rotating.
 
+### Operator Recovery Commands (Admin gRPC)
+
+After signing in (`serialmint admin sign-in <email>`), operators can inspect and recover stuck
+melts and dead outbox messages over the admin gRPC API:
+
+| Command | Purpose |
+| --- | --- |
+| `serialmint admin melts list-pending` | List pending melts with outbox ID and state. |
+| `serialmint admin melts reconcile` | Settle or unlock a verified attempt with step-up. |
+| `serialmint admin melts resolve` | Resolve by quote digest and state version with step-up. |
+| `serialmint admin solvency` | Show keyset liabilities, anomalies and local channel balance. |
+| `serialmint admin messages list-dead` | List dead outbox messages (`--address` filter). |
+| `serialmint admin messages revive <id>` | Revive a dead outbox message for retry. |
+
+The `GetSolvency` permission grants access to `admin solvency`. The ledger snapshot and the
+Lightning balance are sampled separately. If LND is unavailable, the report still shows the
+ledger. Treat an unavailable balance or a ledger anomaly as a reason to investigate.
+
 ### Day-2 Runbooks
 
 - [Keyset Rotation](docs/runbooks/keyset-rotation.md) covers step-up authentication and
   verification across pods.
 - [Fee Updates](docs/runbooks/fee-updates.md) explains how to set or change `input_fee_ppk`
   (`0..=100000`) after first boot.
+- [Stuck-Melt Recovery](docs/runbooks/stuck-melts.md) covers step-by-step triage, dead outbox
+  revival, LND payment verification, and step-up reconciliation.
 
 ## Single-Node Database Sizing
 

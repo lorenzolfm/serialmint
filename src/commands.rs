@@ -5,7 +5,7 @@ const USAGE: &str = "usage: serialmint, to serve, serialmint admin create [--sol
                      serialmint admin deactivate, serialmint admin remove-passkeys, \
                      serialmint admin sync-permissions, or \
                      serialmint admin <sign-in|sign-out|change-password|whoami|list|totp|\
-                     permissions|crons|keysets|logs|melts|messages>";
+                     permissions|crons|keysets|logs|melts|messages|solvency>";
 
 const ROOT_HELP: &str = "\
 serialmint - Bolt11 Cashu mint
@@ -30,8 +30,9 @@ Commands:
   admin crons             List, enable, or disable scheduled crons
   admin keysets           List or rotate Cashu keysets
   admin logs              List admin audit logs
-  admin melts             List pending melt quotes
+  admin melts             List pending melts, reconcile by ID, or resolve by digest
   admin messages          List or revive dead outbox messages
+  admin solvency          Show keyset liabilities and channel balance (requires GetSolvency)
 
 Admin Client Options:
   --endpoint <host:port>  Admin gRPC endpoint (defaults to ADMIN_GRPC_SOCKET)
@@ -66,8 +67,9 @@ gRPC Operator Commands:
   crons             Manage scheduled crons (list, enable, disable)
   keysets           Manage Cashu keysets (list, rotate)
   logs              List admin audit logs (list)
-  melts             Inspect pending melts (list-pending)
+  melts             List pending melts or reconcile by ID or resolve by digest
   messages          Manage dead outbox messages (list-dead, revive)
+  solvency          Show keyset liabilities and channel balance (requires GetSolvency)
 
 Options (gRPC Operator Commands):
   --endpoint <host:port>  Admin gRPC endpoint (defaults to ADMIN_GRPC_SOCKET)
@@ -279,10 +281,14 @@ Options:
 ";
 
 const ADMIN_MELTS_HELP: &str = "\
-List pending melt quotes
+List pending melt quotes, reconcile by ID, or resolve by quote digest
 
 Usage:
   serialmint admin melts list-pending [--after-seconds <s> [--after-nanos <ns>] --after-id <id>]
+  serialmint admin melts reconcile --id <id> --pay-message-id <id> --payment-hash <hex> \\
+    --reason <text> (--settle --fee-paid <sat> | --fail <dead:<n>|expired|finished>) [OPTIONS]
+  serialmint admin melts resolve <quote_digest> --state-version <n> --reason <text> \\
+    (--settle --fee-paid <sat> | --fail <dead:<n>|expired|finished>) [OPTIONS]
 
 Options:
   --after-seconds <s>     Cursor pending_at unix seconds (must pair with --after-id)
@@ -308,6 +314,20 @@ Options:
   -h, --help              Print help
 ";
 
+const ADMIN_SOLVENCY_HELP: &str = "\
+Show keyset liabilities, anomalies, and local channel balance
+
+Usage:
+  serialmint admin solvency [OPTIONS]
+
+Requires a signed-in session with the GetSolvency permission.
+
+Options:
+  --endpoint <host:port>  Admin gRPC endpoint (defaults to ADMIN_GRPC_SOCKET)
+  --session-file <path>   Path to the session token file
+  -h, --help              Print help
+";
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum HelpTopic {
     Root,
@@ -328,6 +348,7 @@ pub(crate) enum HelpTopic {
     AdminLogs,
     AdminMelts,
     AdminMessages,
+    AdminSolvency,
 }
 
 #[derive(Debug, PartialEq)]
@@ -431,6 +452,7 @@ pub(crate) fn help_text(topic: HelpTopic) -> &'static str {
         HelpTopic::AdminLogs => ADMIN_LOGS_HELP,
         HelpTopic::AdminMelts => ADMIN_MELTS_HELP,
         HelpTopic::AdminMessages => ADMIN_MESSAGES_HELP,
+        HelpTopic::AdminSolvency => ADMIN_SOLVENCY_HELP,
     }
 }
 
@@ -1266,6 +1288,7 @@ mod tests {
                 ("logs", crate::commands::HelpTopic::AdminLogs),
                 ("melts", crate::commands::HelpTopic::AdminMelts),
                 ("messages", crate::commands::HelpTopic::AdminMessages),
+                ("solvency", crate::commands::HelpTopic::AdminSolvency),
             ] {
                 assert_eq!(
                     parse(&["admin", subcommand, flag]),
@@ -1312,6 +1335,7 @@ mod tests {
             crate::commands::HelpTopic::AdminLogs,
             crate::commands::HelpTopic::AdminMelts,
             crate::commands::HelpTopic::AdminMessages,
+            crate::commands::HelpTopic::AdminSolvency,
         ] {
             assert!(crate::commands::help_text(topic).contains("Usage:"), "{topic:?}");
         }
@@ -1336,6 +1360,7 @@ mod tests {
                 "logs",
                 "melts",
                 "messages",
+                "solvency",
             ] {
                 assert!(help.contains(token), "missing {token} in:\n{help}");
             }

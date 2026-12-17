@@ -359,7 +359,7 @@ crate::types::sql::delegate_from_sql!(
 );
 
 #[derive(
-    Debug, Clone, PartialEq, diesel::expression::AsExpression, diesel::deserialize::FromSqlRow,
+    Debug, Clone, PartialEq, Eq, diesel::expression::AsExpression, diesel::deserialize::FromSqlRow,
 )]
 #[diesel(sql_type = diesel::sql_types::Jsonb)]
 pub struct Payload(serde_json::Value);
@@ -1359,6 +1359,7 @@ pub const DEAD_LISTED_MAX: std::num::NonZeroU16 = std::num::NonZeroU16::new(100)
 pub struct Dead {
     pub id: MessageId,
     pub address: String,
+    pub payload: Payload,
     pub created_at: time::OffsetDateTime,
     pub dead_at: time::OffsetDateTime,
     pub attempts: u16,
@@ -1379,6 +1380,7 @@ pub struct DeadPage {
 struct DeadRow {
     id: MessageId,
     address: AddressText,
+    payload: Payload,
     created_at: time::OffsetDateTime,
     #[diesel(
         select_expression = crate::schema::outbox::dead_at.assume_not_null(),
@@ -1400,36 +1402,73 @@ struct DeadRow {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MessageState {
     Live,
-    Dead,
+    Dead { revivals: u32 },
     Expired,
     Finished,
 }
 
+pub const MESSAGE_STATES_MAX: std::num::NonZeroU16 = std::num::NonZeroU16::new(100).unwrap();
+
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
 #[diesel(table_name = crate::schema::outbox, check_for_backend(diesel::pg::Pg))]
 struct MessageStateRow {
+    id: MessageId,
     dead_at: Option<time::OffsetDateTime>,
     expired_at: Option<time::OffsetDateTime>,
+    revivals: crate::types::NonNegativeInteger,
 }
 
-pub async fn message_state(
-    connection: &mut crate::ReadConnection<'_>,
+impl MessageStateRow {
+    fn state(&self) -> MessageState {
+        match (self.dead_at, self.expired_at) {
+            (None, None) => MessageState::Live,
+            (Some(_), None) => MessageState::Dead { revivals: (*self.revivals).unsigned_abs() },
+            (None, Some(_)) => MessageState::Expired,
+            (Some(_), Some(_)) => {
+                unreachable!("{:?}: outbox_state forbids dead_at and expired_at together", self.id)
+            },
+        }
+    }
+}
+
+pub async fn message_state_for_update(
+    connection: &mut crate::WriteConnection<'_>,
     id: MessageId,
 ) -> Result<MessageState, crate::Error> {
     let found: Option<MessageStateRow> = crate::schema::outbox::table
         .find(id)
+        .for_update()
         .select(MessageStateRow::as_select())
         .load_at_most_one(connection)
         .await?;
-    Ok(match found {
-        None => MessageState::Finished,
-        Some(MessageStateRow { dead_at: None, expired_at: None }) => MessageState::Live,
-        Some(MessageStateRow { dead_at: Some(_), expired_at: None }) => MessageState::Dead,
-        Some(MessageStateRow { dead_at: None, expired_at: Some(_) }) => MessageState::Expired,
-        Some(MessageStateRow { dead_at: Some(_), expired_at: Some(_) }) => {
-            unreachable!("{id:?}: outbox_state CHECK forbids dead_at and expired_at together")
-        },
-    })
+    Ok(found.as_ref().map_or(MessageState::Finished, MessageStateRow::state))
+}
+
+pub async fn message_states(
+    connection: &mut crate::ReadConnection<'_>,
+    ids: &[MessageId],
+) -> Result<std::collections::BTreeMap<MessageId, MessageState>, crate::Error> {
+    assert!(
+        ids.len() <= usize::from(MESSAGE_STATES_MAX.get()),
+        "ids length {} exceeded MESSAGE_STATES_MAX",
+        ids.len()
+    );
+    if ids.is_empty() {
+        return Ok(std::collections::BTreeMap::new());
+    }
+    let mut states: std::collections::BTreeMap<MessageId, MessageState> =
+        ids.iter().copied().map(|id| (id, MessageState::Finished)).collect();
+    let rows: Vec<MessageStateRow> = crate::schema::outbox::table
+        .filter(crate::schema::outbox::id.eq_any(ids))
+        .select(MessageStateRow::as_select())
+        .load_at_most(connection, MESSAGE_STATES_MAX.get())
+        .await?;
+    for row in rows {
+        let state = row.state();
+        let previous = states.insert(row.id, state);
+        assert!(previous.is_some(), "{:?}: returned row was not requested", row.id);
+    }
+    Ok(states)
 }
 
 pub async fn list_dead(
@@ -1460,6 +1499,7 @@ pub async fn list_dead(
             let DeadRow {
                 id,
                 address,
+                payload,
                 created_at,
                 dead_at,
                 attempts,
@@ -1474,6 +1514,7 @@ pub async fn list_dead(
             Dead {
                 id,
                 address: address.0,
+                payload,
                 created_at,
                 dead_at,
                 attempts: (*attempts).unsigned_abs(),

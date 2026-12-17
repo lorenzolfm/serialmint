@@ -53,6 +53,9 @@ impl Rpc {
             Self::ListPendingMelts => {
                 Some(database::queries::admin_user_permissions::PermissionMethod::ListPendingMelts)
             },
+            Self::ReconcileStuckMelt => Some(
+                database::queries::admin_user_permissions::PermissionMethod::ReconcileStuckMelt,
+            ),
             Self::ListDeadMessages => {
                 Some(database::queries::admin_user_permissions::PermissionMethod::ListDeadMessages)
             },
@@ -67,6 +70,12 @@ impl Rpc {
             },
             Self::ListAdmins => {
                 Some(database::queries::admin_user_permissions::PermissionMethod::ListAdmins)
+            },
+            Self::ResolvePendingMelt => Some(
+                database::queries::admin_user_permissions::PermissionMethod::ResolvePendingMelt,
+            ),
+            Self::GetSolvency => {
+                Some(database::queries::admin_user_permissions::PermissionMethod::GetSolvency)
             },
         }
     }
@@ -101,11 +110,14 @@ impl Rpc {
             | Self::ListCrons
             | Self::RotateKeyset
             | Self::ListPendingMelts
+            | Self::ReconcileStuckMelt
             | Self::ListDeadMessages
             | Self::ReviveMessage
             | Self::ListKeysets
             | Self::ListAdminLogs
-            | Self::ListAdmins => Session::Required,
+            | Self::ListAdmins
+            | Self::ResolvePendingMelt
+            | Self::GetSolvency => Session::Required,
         }
     }
 
@@ -181,6 +193,9 @@ impl Permission {
     pub const LIST_PENDING_MELTS: Self =
         Self(database::queries::admin_user_permissions::PermissionMethod::ListPendingMelts);
 
+    pub const RECONCILE_STUCK_MELT: Self =
+        Self(database::queries::admin_user_permissions::PermissionMethod::ReconcileStuckMelt);
+
     pub const LIST_DEAD_MESSAGES: Self =
         Self(database::queries::admin_user_permissions::PermissionMethod::ListDeadMessages);
 
@@ -195,6 +210,12 @@ impl Permission {
 
     pub const LIST_ADMINS: Self =
         Self(database::queries::admin_user_permissions::PermissionMethod::ListAdmins);
+
+    pub const RESOLVE_PENDING_MELT: Self =
+        Self(database::queries::admin_user_permissions::PermissionMethod::ResolvePendingMelt);
+
+    pub const GET_SOLVENCY: Self =
+        Self(database::queries::admin_user_permissions::PermissionMethod::GetSolvency);
 
     #[must_use]
     pub const fn from_rpc(rpc: Rpc) -> Option<Self> {
@@ -862,11 +883,14 @@ pub(crate) mod tests {
             "ListCrons",
             "RotateKeyset",
             "ListPendingMelts",
+            "ReconcileStuckMelt",
             "ListDeadMessages",
             "ReviveMessage",
             "ListKeysets",
             "ListAdminLogs",
             "ListAdmins",
+            "ResolvePendingMelt",
+            "GetSolvency",
         ];
 
         let names: Vec<&str> =
@@ -902,6 +926,10 @@ pub(crate) mod tests {
             permission("ListPendingMelts")
         );
         assert_eq!(
+            crate::admin_permissions::Permission::RECONCILE_STUCK_MELT,
+            permission("ReconcileStuckMelt")
+        );
+        assert_eq!(
             crate::admin_permissions::Permission::LIST_DEAD_MESSAGES,
             permission("ListDeadMessages")
         );
@@ -909,6 +937,11 @@ pub(crate) mod tests {
             crate::admin_permissions::Permission::REVIVE_MESSAGE,
             permission("ReviveMessage")
         );
+        assert_eq!(
+            crate::admin_permissions::Permission::RESOLVE_PENDING_MELT,
+            permission("ResolvePendingMelt")
+        );
+        assert_eq!(crate::admin_permissions::Permission::GET_SOLVENCY, permission("GetSolvency"));
     }
 
     #[test]
@@ -921,8 +954,13 @@ pub(crate) mod tests {
             "ListCrons",
             "RotateKeyset",
             "ListPendingMelts",
+            "ReconcileStuckMelt",
             "ListDeadMessages",
             "ReviveMessage",
+            "ListKeysets",
+            "ListAdminLogs",
+            "ResolvePendingMelt",
+            "GetSolvency",
         ] {
             let found = crate::admin_permissions::Permission::from_path(&path(name));
             assert_eq!(found, Ok(permission(name)), "{name}");

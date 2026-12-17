@@ -84,6 +84,25 @@ pub const NO_DEAD_MESSAGE: &str = "id: no dead message of a handled address has 
 
 pub const DEAD_MESSAGE_EXPIRED: &str = "id: the dead message is past its expiry";
 
+pub const NO_MELT_QUOTE: &str = "no matching melt quote";
+
+pub const MELT_PAYMENT_HASH_MISMATCH: &str =
+    "expected_payment_hash: does not match the melt quote's payment hash";
+
+pub const MELT_ALREADY_PAID: &str = "the melt quote is already paid";
+
+pub const MELT_NOT_PENDING: &str = "the melt quote is not pending";
+
+pub const MELT_PREIMAGE_MISMATCH: &str = "preimage: SHA-256 does not match the quote payment hash";
+
+pub const MELT_DISPATCH_IN_PROGRESS: &str =
+    "id: outbox payment delivery is still live; wait or inspect before failing";
+
+pub const MELT_ATTEMPT_CHANGED: &str =
+    "payment attempt changed; list pending melts and verify the payment again";
+
+pub const RECONCILE_REASON_BYTES_MAX: usize = 1024;
+
 #[expect(
     clippy::as_conversions,
     clippy::cast_possible_truncation,
@@ -135,6 +154,7 @@ pub struct AdminState<S: features::cron::Schedule> {
     pub relying_party: std::sync::Arc<webauthn::RelyingParty>,
     pub schedule: std::sync::Arc<S>,
     pub outbox_addresses: &'static [features::outbox::Address],
+    pub channel_balance: std::sync::Arc<dyn features::solvency::ChannelBalance>,
 }
 
 impl<S: features::cron::Schedule> Clone for AdminState<S> {
@@ -150,6 +170,7 @@ impl<S: features::cron::Schedule> Clone for AdminState<S> {
             relying_party: std::sync::Arc::clone(&self.relying_party),
             schedule: std::sync::Arc::clone(&self.schedule),
             outbox_addresses: self.outbox_addresses,
+            channel_balance: std::sync::Arc::clone(&self.channel_balance),
         }
     }
 }
@@ -407,6 +428,148 @@ impl LogCall {
     }
 }
 
+const DEAD_RESPONSE_BYTES_MAX: usize = 4 * 1024 * 1024;
+
+fn dead_messages_response(
+    rows: impl ExactSizeIterator<Item = crate::proto::admin::DeadMessage>,
+    mut next_after: Option<i64>,
+) -> Result<crate::proto::admin::ListDeadMessagesResponse, tonic::Status> {
+    assert!(rows.len() <= usize::from(database::queries::outbox::DEAD_LISTED_MAX.get()));
+    let mut messages: Vec<crate::proto::admin::DeadMessage> = Vec::with_capacity(rows.len());
+    let cursor_bytes = prost::encoding::int64::encoded_len(2, &i64::MAX);
+    let mut remaining = DEAD_RESPONSE_BYTES_MAX - cursor_bytes;
+    for row in rows {
+        let bytes = prost::encoding::message::encoded_len(1, &row);
+        let Some(left) = remaining.checked_sub(bytes) else {
+            let last = messages.last().ok_or_else(|| {
+                tonic::Status::resource_exhausted("dead message exceeds the response size limit")
+            })?;
+            next_after = Some(last.id);
+            break;
+        };
+        remaining = left;
+        messages.push(row);
+    }
+    let response = crate::proto::admin::ListDeadMessagesResponse { messages, next_after };
+    assert!(prost::Message::encoded_len(&response) <= DEAD_RESPONSE_BYTES_MAX);
+    Ok(response)
+}
+
+fn parse_reconciliation(
+    request: crate::grpc::whole::admin::ReconcileStuckMeltRequest,
+) -> Result<
+    (features::melt::ReconcileStuckMelt, crate::grpc::whole::admin::StepUpProof),
+    tonic::Status,
+> {
+    let crate::grpc::whole::admin::ReconcileStuckMeltRequest {
+        id,
+        expected_pay_message_id,
+        expected_payment_hash,
+        reason,
+        resolution,
+        proof,
+    } = request;
+    let id = database::types::MeltQuoteId::from_positive(id)
+        .ok_or_else(|| tonic::Status::invalid_argument("id: must be positive"))?;
+    let expected_pay_message_id =
+        database::types::PositiveBigint::try_from(expected_pay_message_id)
+            .map(database::queries::outbox::MessageId::new)
+            .map_err(|error| invalid("expected_pay_message_id", &error))?;
+    let expected_payment_hash =
+        database::queries::mint_quotes::PaymentHash::from_hex(&expected_payment_hash)
+            .map_err(|error| invalid("expected_payment_hash", &error))?;
+    check_melt_reason(&reason)?;
+    let resolution = match resolution {
+        crate::grpc::whole::admin::reconcile_stuck_melt_request::Resolution::Settle(settle) => {
+            parse_settlement(settle)?
+        },
+        crate::grpc::whole::admin::reconcile_stuck_melt_request::Resolution::FailDeadRevivals(
+            revivals,
+        ) => features::melt::ReconcileResolution::Fail(features::melt::InactiveDispatch::Dead {
+            revivals,
+        }),
+        crate::grpc::whole::admin::reconcile_stuck_melt_request::Resolution::FailExpired(()) => {
+            features::melt::ReconcileResolution::Fail(features::melt::InactiveDispatch::Expired)
+        },
+        crate::grpc::whole::admin::reconcile_stuck_melt_request::Resolution::FailFinished(()) => {
+            features::melt::ReconcileResolution::Fail(features::melt::InactiveDispatch::Finished)
+        },
+    };
+    let attempt =
+        features::melt::MeltAttempt::ById { id, expected_pay_message_id, expected_payment_hash };
+    Ok((features::melt::ReconcileStuckMelt { attempt, resolution }, proof))
+}
+
+fn check_melt_reason(reason: &str) -> Result<(), tonic::Status> {
+    if reason.trim().is_empty() {
+        return Err(tonic::Status::invalid_argument("reason: must not be empty"));
+    }
+    if reason.len() > RECONCILE_REASON_BYTES_MAX {
+        return Err(tonic::Status::invalid_argument(format!(
+            "reason: must be at most {RECONCILE_REASON_BYTES_MAX} bytes"
+        )));
+    }
+    Ok(())
+}
+
+fn parse_settlement(
+    settle: crate::grpc::whole::admin::SettleStuckMelt,
+) -> Result<features::melt::ReconcileResolution, tonic::Status> {
+    let crate::grpc::whole::admin::SettleStuckMelt { preimage, fee_paid_satoshis } = settle;
+    let preimage = database::queries::melt_quotes::PaymentPreimage::from_hex(&preimage)
+        .map_err(|error| invalid("resolution.settle.preimage", &error))?;
+    let fee = fee_paid_satoshis.ok_or_else(|| {
+        tonic::Status::invalid_argument(
+            "resolution.settle.fee_paid_satoshis: required even when zero",
+        )
+    })?;
+    let fee = i64::try_from(fee)
+        .map_err(|error| invalid("resolution.settle.fee_paid_satoshis", &error))?;
+    let fee_paid_satoshis = database::types::NonNegativeBigint::try_from(fee)
+        .map_err(|error| invalid("resolution.settle.fee_paid_satoshis", &error))?;
+    Ok(features::melt::ReconcileResolution::Settle { preimage, fee_paid_satoshis })
+}
+
+fn parse_melt_resolution(
+    request: crate::grpc::whole::admin::ResolvePendingMeltRequest,
+) -> Result<
+    (features::melt::ReconcileStuckMelt, crate::grpc::whole::admin::StepUpProof),
+    tonic::Status,
+> {
+    let crate::grpc::whole::admin::ResolvePendingMeltRequest {
+        quote_digest,
+        expected_state_version,
+        reason,
+        resolution,
+        proof,
+    } = request;
+    let quote_digest = database::queries::mint_quotes::QuoteDigest::from_hex(&quote_digest)
+        .map_err(|error| invalid("quote_digest", &error))?;
+    let version = i32::try_from(expected_state_version)
+        .map_err(|error| invalid("expected_state_version", &error))?;
+    let expected_state_version = database::types::PositiveInteger::try_from(version)
+        .map_err(|error| invalid("expected_state_version", &error))?;
+    check_melt_reason(&reason)?;
+    let resolution = match resolution {
+        crate::grpc::whole::admin::resolve_pending_melt_request::Resolution::Settle(settle) => {
+            parse_settlement(settle)?
+        },
+        crate::grpc::whole::admin::resolve_pending_melt_request::Resolution::FailDeadRevivals(
+            revivals,
+        ) => features::melt::ReconcileResolution::Fail(features::melt::InactiveDispatch::Dead {
+            revivals,
+        }),
+        crate::grpc::whole::admin::resolve_pending_melt_request::Resolution::FailExpired(()) => {
+            features::melt::ReconcileResolution::Fail(features::melt::InactiveDispatch::Expired)
+        },
+        crate::grpc::whole::admin::resolve_pending_melt_request::Resolution::FailFinished(()) => {
+            features::melt::ReconcileResolution::Fail(features::melt::InactiveDispatch::Finished)
+        },
+    };
+    let attempt = features::melt::MeltAttempt::ByDigest { quote_digest, expected_state_version };
+    Ok((features::melt::ReconcileStuckMelt { attempt, resolution }, proof))
+}
+
 struct PreparedStepUp<'a, T> {
     database: &'a database::Pool,
     keys: features::admin_step_up::Keys<'a, seal::Cipher>,
@@ -429,6 +592,79 @@ impl<S: features::cron::Schedule> Admin<S> {
         let keys =
             features::admin_step_up::Keys { hasher, cipher: &**cipher, indexes, relying_party };
         Ok(PreparedStepUp { database, keys, proof, payload })
+    }
+
+    async fn reconcile_melt(
+        &self,
+        token: &features::admin_sessions::Token,
+        prepared: PreparedStepUp<'_, features::melt::ReconcileStuckMelt>,
+    ) -> Result<crate::proto::admin::resolve_pending_melt_response::Outcome, tonic::Status> {
+        let PreparedStepUp { database, keys, proof, payload: reconcile } = prepared;
+        let outcome = features::melt::reconcile_stuck_melt(
+            database,
+            &keys,
+            &self.0.mint_keys,
+            token,
+            proof,
+            reconcile,
+        )
+        .await
+        .map_err(|error| match error {
+            features::melt::ReconcileStuckMeltError::Session(session_error) => {
+                session_status(&session_error)
+            },
+            features::melt::ReconcileStuckMeltError::Database(database_error) => {
+                crate::grpc::database_status(&database_error)
+            },
+            features::melt::ReconcileStuckMeltError::CryptoCancelled(error) => {
+                tracing::error!(%error, "stuck melt reconciliation cancelled");
+                tonic::Status::internal("the request failed")
+            },
+            features::melt::ReconcileStuckMeltError::Derivation(derivation_error) => {
+                tracing::error!(error = %derivation_error, "stuck melt reconciliation failed");
+                tonic::Status::internal("the request failed")
+            },
+            features::melt::ReconcileStuckMeltError::Dleq(dleq_error) => {
+                tracing::error!(error = %dleq_error, "stuck melt reconciliation failed");
+                tonic::Status::internal("the request failed")
+            },
+        })?;
+        match outcome {
+            features::melt::ReconcileStuckMeltOutcome::Settled { change_count, .. } => {
+                let change_count = u32::try_from(change_count)
+                    .unwrap_or_else(|_| unreachable!("change_count fits in u32"));
+                Ok(crate::proto::admin::resolve_pending_melt_response::Outcome::Settled(
+                    crate::proto::admin::ResolvePendingMeltSettled { change_count },
+                ))
+            },
+            features::melt::ReconcileStuckMeltOutcome::Failed { .. } => {
+                Ok(crate::proto::admin::resolve_pending_melt_response::Outcome::Failed(()))
+            },
+            features::melt::ReconcileStuckMeltOutcome::Refused(refused) => {
+                Err(permission_refused_status(refused))
+            },
+            features::melt::ReconcileStuckMeltOutcome::NotFound => {
+                Err(tonic::Status::not_found(NO_MELT_QUOTE))
+            },
+            features::melt::ReconcileStuckMeltOutcome::PaymentHashMismatch => {
+                Err(tonic::Status::failed_precondition(MELT_PAYMENT_HASH_MISMATCH))
+            },
+            features::melt::ReconcileStuckMeltOutcome::AttemptChanged => {
+                Err(tonic::Status::failed_precondition(MELT_ATTEMPT_CHANGED))
+            },
+            features::melt::ReconcileStuckMeltOutcome::AlreadyPaid => {
+                Err(tonic::Status::failed_precondition(MELT_ALREADY_PAID))
+            },
+            features::melt::ReconcileStuckMeltOutcome::NotPending => {
+                Err(tonic::Status::failed_precondition(MELT_NOT_PENDING))
+            },
+            features::melt::ReconcileStuckMeltOutcome::PreimageMismatch => {
+                Err(tonic::Status::invalid_argument(MELT_PREIMAGE_MISMATCH))
+            },
+            features::melt::ReconcileStuckMeltOutcome::DispatchInProgress => {
+                Err(tonic::Status::failed_precondition(MELT_DISPATCH_IN_PROGRESS))
+            },
+        }
     }
 
     async fn open_log<Q: kept::Kept>(
@@ -1669,11 +1905,28 @@ impl<S: features::cron::Schedule + 'static> AdminHandlers<S> for Handlers {
         let melts = page
             .melts
             .into_iter()
-            .map(|quote| {
-                let database::queries::melt_quotes::MeltQuoteState::Pending { pending_at, .. } =
-                    quote.state()
+            .map(|pending| {
+                let features::melt::PendingMelt { quote, outbox_state } = pending;
+                let database::queries::melt_quotes::MeltQuoteState::Pending {
+                    pending_at,
+                    pay_message_id,
+                } = quote.state()
                 else {
                     unreachable!("pending page returns only pending melts");
+                };
+                let (outbox_state, dead_revivals) = match outbox_state {
+                    database::queries::outbox::MessageState::Live => {
+                        (crate::proto::admin::OutboxState::Live, None)
+                    },
+                    database::queries::outbox::MessageState::Dead { revivals } => {
+                        (crate::proto::admin::OutboxState::Dead, Some(revivals))
+                    },
+                    database::queries::outbox::MessageState::Expired => {
+                        (crate::proto::admin::OutboxState::Expired, None)
+                    },
+                    database::queries::outbox::MessageState::Finished => {
+                        (crate::proto::admin::OutboxState::Finished, None)
+                    },
                 };
                 crate::proto::admin::PendingMelt {
                     id: *quote.id(),
@@ -1684,6 +1937,11 @@ impl<S: features::cron::Schedule + 'static> AdminHandlers<S> for Handlers {
                     created_at: Some(timestamp(quote.created_at())),
                     pending_at: Some(timestamp(pending_at)),
                     expires_at: Some(timestamp(quote.expires_at())),
+                    pay_message_id: *pay_message_id,
+                    outbox_state: outbox_state.into(),
+                    dead_revivals,
+                    quote_digest: quote.quote_digest().to_hex(),
+                    state_version: quote.state_version(),
                 }
             })
             .collect();
@@ -1695,6 +1953,19 @@ impl<S: features::cron::Schedule + 'static> AdminHandlers<S> for Handlers {
             melts,
             next_after,
         }))
+    }
+
+    type ReconcileStuckMeltMode = StepUp;
+
+    async fn reconcile_stuck_melt(
+        admin: std::sync::Arc<Admin<S>>,
+        token: features::admin_sessions::Token,
+        request: tonic::Request<crate::grpc::whole::admin::ReconcileStuckMeltRequest>,
+    ) -> Result<tonic::Response<crate::proto::admin::ReconcileStuckMeltResponse>, tonic::Status>
+    {
+        let prepared = admin.prepare_step_up(request, parse_reconciliation)?;
+        admin.reconcile_melt(&token, prepared).await?;
+        Ok(tonic::Response::new(crate::proto::admin::ReconcileStuckMeltResponse {}))
     }
 
     type ListDeadMessagesMode = SignedIn<{ logged_transactions(1) }>;
@@ -1737,33 +2008,28 @@ impl<S: features::cron::Schedule + 'static> AdminHandlers<S> for Handlers {
                 return Err(tonic::Status::permission_denied(FORBIDDEN));
             },
         };
-        let messages = page
-            .messages
-            .into_iter()
-            .map(|dead| {
-                let expires_at = match dead.expiry {
-                    database::queries::outbox::Expiry::Lasting => None,
-                    database::queries::outbox::Expiry::Expiring(expires_at) => {
-                        Some(timestamp(expires_at))
-                    },
-                };
-                crate::proto::admin::DeadMessage {
-                    id: *dead.id,
-                    address: dead.address,
-                    created_at: Some(timestamp(dead.created_at)),
-                    dead_at: Some(timestamp(dead.dead_at)),
-                    attempts: u32::from(dead.attempts),
-                    revivals: dead.revivals,
-                    last_error: (*dead.last_error).to_owned(),
-                    expires_at,
-                }
-            })
-            .collect();
+        let messages = page.messages.into_iter().map(|dead| {
+            let expires_at = match dead.expiry {
+                database::queries::outbox::Expiry::Lasting => None,
+                database::queries::outbox::Expiry::Expiring(expires_at) => {
+                    Some(timestamp(expires_at))
+                },
+            };
+            crate::proto::admin::DeadMessage {
+                id: *dead.id,
+                address: dead.address,
+                created_at: Some(timestamp(dead.created_at)),
+                dead_at: Some(timestamp(dead.dead_at)),
+                attempts: u32::from(dead.attempts),
+                revivals: dead.revivals,
+                last_error: (*dead.last_error).to_owned(),
+                expires_at,
+                payload: dead.payload.to_string(),
+            }
+        });
         let next_after = page.next_after.map(|id| *id);
-        Ok(tonic::Response::new(crate::proto::admin::ListDeadMessagesResponse {
-            messages,
-            next_after,
-        }))
+        let response = dead_messages_response(messages, next_after)?;
+        Ok(tonic::Response::new(response))
     }
 
     type ReviveMessageMode = SignedIn<{ logged_transactions(1) }>;
@@ -1975,6 +2241,82 @@ impl<S: features::cron::Schedule + 'static> AdminHandlers<S> for Handlers {
         let next_after = page.next_after.map(|id| i64::from(*id));
         Ok(tonic::Response::new(crate::proto::admin::ListAdminsResponse { admins, next_after }))
     }
+
+    type ResolvePendingMeltMode = StepUp;
+
+    async fn resolve_pending_melt(
+        admin: std::sync::Arc<Admin<S>>,
+        token: features::admin_sessions::Token,
+        request: tonic::Request<crate::grpc::whole::admin::ResolvePendingMeltRequest>,
+    ) -> Result<tonic::Response<crate::proto::admin::ResolvePendingMeltResponse>, tonic::Status>
+    {
+        let prepared = admin.prepare_step_up(request, parse_melt_resolution)?;
+        let outcome = admin.reconcile_melt(&token, prepared).await?;
+        Ok(tonic::Response::new(crate::proto::admin::ResolvePendingMeltResponse {
+            outcome: Some(outcome),
+        }))
+    }
+
+    type GetSolvencyMode = SignedIn<{ logged_transactions(1) }>;
+
+    async fn get_solvency(
+        admin: std::sync::Arc<Admin<S>>,
+        token: features::admin_sessions::Token,
+        _: tonic::Request<crate::grpc::whole::admin::GetSolvencyRequest>,
+    ) -> Result<tonic::Response<crate::proto::admin::GetSolvencyResponse>, tonic::Status> {
+        let AdminState { database, channel_balance, .. } = &admin.0;
+        let outcome = features::solvency::get_solvency(database, channel_balance.as_ref(), &token)
+            .await
+            .map_err(|error| crate::grpc::database_status(&error))?;
+        let reported = match outcome {
+            features::solvency::GetSolvencyOutcome::Reported(reported) => reported,
+            features::solvency::GetSolvencyOutcome::NoSession => return Err(no_session()),
+            features::solvency::GetSolvencyOutcome::MustChangePassword => {
+                return Err(tonic::Status::permission_denied(MUST_CHANGE));
+            },
+            features::solvency::GetSolvencyOutcome::Forbidden => {
+                return Err(tonic::Status::permission_denied(FORBIDDEN));
+            },
+        };
+        let keysets = reported
+            .report
+            .keysets
+            .into_iter()
+            .map(|keyset| crate::proto::admin::KeysetSolvency {
+                keyset_id: keyset.keyset_id.to_hex(),
+                unit: keyset.unit.to_string(),
+                issued_satoshis: keyset.issued_satoshis,
+                spent_satoshis: keyset.spent_satoshis,
+                outstanding_satoshis: keyset.outstanding_satoshis,
+            })
+            .collect();
+        let ledger_anomalies = reported
+            .report
+            .ledger_anomalies
+            .into_iter()
+            .map(|anomaly| crate::proto::admin::KeysetLedgerAnomaly {
+                keyset_id: anomaly.keyset_id.to_hex(),
+                unit: anomaly.unit.to_string(),
+                issued_satoshis: anomaly.issued_satoshis,
+                spent_satoshis: anomaly.spent_satoshis,
+                excess_spent_satoshis: anomaly.excess_spent_satoshis,
+            })
+            .collect();
+        let channel_balance = match reported.channel_balance {
+            features::solvency::ChannelBalanceStatus::Available(satoshis) => {
+                crate::proto::admin::get_solvency_response::ChannelBalance::Satoshis(satoshis)
+            },
+            features::solvency::ChannelBalanceStatus::Unavailable => {
+                crate::proto::admin::get_solvency_response::ChannelBalance::Unavailable(())
+            },
+        };
+        Ok(tonic::Response::new(crate::proto::admin::GetSolvencyResponse {
+            keysets,
+            total_outstanding_satoshis: reported.report.total_outstanding_satoshis,
+            ledger_anomalies,
+            channel_balance: Some(channel_balance),
+        }))
+    }
 }
 
 #[must_use = "serve the admin routes with serve_with so in-flight audit logs finish"]
@@ -2006,6 +2348,33 @@ pub fn routes<S: features::cron::Schedule + 'static>(state: AdminState<S>) -> Ad
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn dead_messages_resume_after_the_last_payload_that_fits() {
+        let mut message = crate::proto::admin::DeadMessage {
+            id: 1,
+            payload: "a".repeat(database::queries::outbox::PAYLOAD_SIZE_MAX),
+            ..Default::default()
+        };
+        let row_bytes = crate::grpc::admin::DEAD_RESPONSE_BYTES_MAX / 64;
+        let excess = prost::encoding::message::encoded_len(1, &message) - row_bytes;
+        message.payload.truncate(message.payload.len() - excess);
+        assert_eq!(prost::encoding::message::encoded_len(1, &message), row_bytes);
+        let row = |id| crate::proto::admin::DeadMessage { id, ..message.clone() };
+        let page = crate::grpc::admin::dead_messages_response(
+            (1..=100_u16).map(i64::from).map(row),
+            Some(100),
+        )
+        .unwrap();
+        assert_eq!(page.messages.len(), 63);
+        assert_eq!(page.next_after, Some(63));
+        assert!(prost::Message::encoded_len(&page) < 4 * 1024 * 1024);
+        let next =
+            crate::grpc::admin::dead_messages_response([row(64)].into_iter(), Some(64)).unwrap();
+        assert_eq!(next.messages.len(), 1);
+        assert_eq!(next.messages[0].id, 64);
+        assert_eq!(next.next_after, Some(64));
+    }
+
     #[test]
     fn a_handler_s_code_is_logged_as_its_wire_number() {
         for number in 0..17 {

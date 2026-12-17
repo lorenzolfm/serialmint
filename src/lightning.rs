@@ -681,6 +681,44 @@ pub trait Lightning: Send + Sync + 'static {
     >;
 }
 
+async fn admin_channel_balance(
+    request: impl Future<Output = Result<u64, LightningError>>,
+) -> Result<u64, features::solvency::ChannelBalanceError> {
+    tokio::time::timeout(PROBE_TIMEOUT, request)
+        .await
+        .map_err(|_| features::solvency::ChannelBalanceError::new("channel balance timed out"))?
+        .map_err(|error| features::solvency::ChannelBalanceError::new(error.to_string()))
+}
+
+impl features::solvency::ChannelBalance for LndClient {
+    fn channel_balance_satoshis<'client>(
+        &'client self,
+    ) -> std::pin::Pin<
+        Box<
+            dyn Future<Output = Result<u64, features::solvency::ChannelBalanceError>>
+                + Send
+                + 'client,
+        >,
+    > {
+        Box::pin(admin_channel_balance(Lightning::channel_balance_satoshis(self)))
+    }
+}
+
+#[cfg(feature = "testing")]
+impl features::solvency::ChannelBalance for FakeLightning {
+    fn channel_balance_satoshis<'client>(
+        &'client self,
+    ) -> std::pin::Pin<
+        Box<
+            dyn Future<Output = Result<u64, features::solvency::ChannelBalanceError>>
+                + Send
+                + 'client,
+        >,
+    > {
+        Box::pin(admin_channel_balance(Lightning::channel_balance_satoshis(self)))
+    }
+}
+
 #[derive(Debug)]
 struct PinnedCertificateVerifier {
     pinned: LndTlsCertificate,
@@ -1626,6 +1664,11 @@ impl FakeLightning {
         state.fail_with = None;
     }
 
+    pub fn set_failure(&self, message: impl Into<String>) {
+        let mut state = self.lock_state();
+        state.fail_with = Some(message.into());
+    }
+
     pub fn settle(&self, payment_hash: database::queries::mint_quotes::PaymentHash) -> u64 {
         let state = self.lock_state();
         let amount = state
@@ -2009,6 +2052,15 @@ mod tests {
     use base64::Engine as _;
     use rustls::client::danger::ServerCertVerifier as _;
     use rustls::pki_types::pem::PemObject as _;
+
+    #[tokio::test(start_paused = true)]
+    async fn admin_channel_balance_bounds_a_stalled_request() {
+        let start = tokio::time::Instant::now();
+        let request = std::future::pending();
+        let result = crate::lightning::admin_channel_balance(request).await;
+        assert_eq!(start.elapsed(), crate::lightning::PROBE_TIMEOUT);
+        assert_eq!(result.unwrap_err().to_string(), "channel balance timed out");
+    }
 
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum SubscribeMode {

@@ -40,15 +40,18 @@ pub enum PermissionMethod {
     ListCrons,
     RotateKeyset,
     ListPendingMelts,
+    ReconcileStuckMelt,
     ListDeadMessages,
     ReviveMessage,
     ListKeysets,
     ListAdminLogs,
     ListAdmins,
+    ResolvePendingMelt,
+    GetSolvency,
 }
 
 impl PermissionMethod {
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 15] = [
         Self::GrantPermission,
         Self::RevokePermission,
         Self::ListPermissions,
@@ -56,11 +59,14 @@ impl PermissionMethod {
         Self::ListCrons,
         Self::RotateKeyset,
         Self::ListPendingMelts,
+        Self::ReconcileStuckMelt,
         Self::ListDeadMessages,
         Self::ReviveMessage,
         Self::ListKeysets,
         Self::ListAdminLogs,
         Self::ListAdmins,
+        Self::ResolvePendingMelt,
+        Self::GetSolvency,
     ];
 
     #[must_use]
@@ -73,11 +79,14 @@ impl PermissionMethod {
             Self::ListCrons => "ListCrons",
             Self::RotateKeyset => "RotateKeyset",
             Self::ListPendingMelts => "ListPendingMelts",
+            Self::ReconcileStuckMelt => "ReconcileStuckMelt",
             Self::ListDeadMessages => "ListDeadMessages",
             Self::ReviveMessage => "ReviveMessage",
             Self::ListKeysets => "ListKeysets",
             Self::ListAdminLogs => "ListAdminLogs",
             Self::ListAdmins => "ListAdmins",
+            Self::ResolvePendingMelt => "ResolvePendingMelt",
+            Self::GetSolvency => "GetSolvency",
         }
     }
 
