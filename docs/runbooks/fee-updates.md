@@ -1,83 +1,68 @@
 # Fee Updates Runbook
 
-Use this runbook to configure an initial non-zero input fee after first boot or to change the
-input fee on a running `serialmint` deployment. For full rotation mechanics and failure modes,
-see [Keyset Rotation](keyset-rotation.md).
+Use this runbook to configure a non-zero input fee after first boot or to change the fee on a
+running `serialmint` deployment.
 
 ## Why Fee Changes Require Keyset Rotation
 
-- **First boot defaults to zero fees**: When `serialmint` boots against an empty `keysets` table,
-  `boot()` derives and inserts the initial `sat` keyset at derivation index `0` with
-  `input_fee_ppk = 0` (`InputFeePartsPerThousand::ZERO`). A newly booted mint always charges zero
-  input fees until an operator rotates the keyset.
-- **NUT-02 v2 keyset IDs are immutable**: `serialmint` uses NUT-02 v2 keyset IDs (33 bytes,
-  version byte `0x01`). `derive_v2` hashes the unit, denomination public keys, and
-  `input_fee_parts_per_thousand` directly into the keyset ID. Because the fee is cryptographically
-  bound to the keyset ID, fees cannot be edited in place.
-- **Valid fee bounds**: `input_fee_ppk` must be an integer in `0..=100000` parts per thousand
-  (`ppk`), enforced by both the CLI and PostgreSQL:
-  - `0`: zero input fee.
-  - `100`: `0.1` sat per input proof (rounded up per Cashu NUT-02 fee calculation).
-  - `1000`: `1` sat per input proof.
-  - `100000`: `100` sat per input proof (maximum allowed).
+When the `keysets` table is empty, `boot()` creates the first `sat` keyset at derivation index
+0 with `input_fee_ppk = 0` (`InputFeePartsPerThousand::ZERO`). Restarting the mint preserves
+existing keysets and their fees.
 
-## Prerequisites
+The NUT-02 v2 keyset ID is 33 bytes with version byte `0x01`. `derive_v2` hashes the
+denomination public keys and unit, including the fee field only when the fee is non-zero.
+Changing the fee changes the ID. Always rotate to change fees. Editing a stored fee in
+place would leave an ID that fails verification at startup.
 
-- Admin account with `/serialmint.admin.v1.AdminService/ListKeysets` (`ListKeysets`) and
-  `/serialmint.admin.v1.AdminService/RotateKeyset` (`RotateKeyset`) permissions.
-- Active admin session (`serialmint admin sign-in <email>`) and reachable admin gRPC endpoint
-  (`--endpoint <ip:port>` or `ADMIN_GRPC_SOCKET`).
-- Step-up authentication credentials (admin password and TOTP/recovery code if enrolled).
+## Choose the Fee
+
+The CLI and PostgreSQL accept integers in `0..=100000` parts per thousand (ppk). Each input
+proof contributes its original keyset's `input_fee_ppk`. For a swap or melt, the mint adds
+these contributions, divides by 1,000 and rounds up once to whole sats.
+
+| Fee in ppk | Total for 1 input | Total for 10 inputs at that rate |
+| --- | --- | --- |
+| 0 | 0 sat | 0 sat |
+| 100 | 1 sat | 1 sat |
+| 1000 | 1 sat | 10 sat |
+| 100000 | 100 sat | 1000 sat |
+
+A change affects proofs issued under the new keyset. Returning to zero leaves the original
+fee on existing proofs. Each change uses one derivation index, even when restoring an earlier
+rate. Index 999 is the last available index.
 
 ## Procedure
 
-1. Inspect the active keyset and its current `fee_ppk` and derivation `index`:
+1. Follow the [rotation prerequisites](keyset-rotation.md#prerequisites). Use a trusted local
+   connection or an encrypted tunnel for the plaintext admin gRPC endpoint. Sign in with
+   `ListKeysets` and `RotateKeyset` permissions and complete any required password change.
+2. Inspect the active keyset ID, `fee_ppk` and derivation `index`.
 
    ```sh
    serialmint admin keysets list
    ```
 
-   On a newly booted mint, the initial keyset appears at `index=0 fee_ppk=0 state=active`.
+   On first boot, expect `index=0 fee_ppk=0 state=active`. Stop if the active index is 999.
+3. Choose **one** command for the intended fee. Every rotation requires `--input-fee`.
 
-2. Rotate to a new keyset with the desired `--input-fee <ppk>` (`0..=100000`). The `--input-fee`
-   flag is required on every rotation to prevent accidental zero-fee resets.
-
-   Example setting a 50 ppk input fee:
+   This example sets the fee to 50 ppk.
 
    ```sh
    serialmint admin keysets rotate --input-fee 50
    ```
 
-   Example explicitly returning to zero fees:
+   This example returns the fee to zero.
 
    ```sh
    serialmint admin keysets rotate --input-fee 0
    ```
 
-3. Review the confirmation prompt showing the current keyset ID, index, old `fee_ppk`, and new
-   `fee_ppk`, then type `yes` to proceed.
-4. Complete step-up authentication (password and TOTP or recovery code if enrolled).
-5. Wait at least 5 seconds for sibling pods to refresh their active keyset metadata cache
-   (`ACTIVE_METADATA_AGE_MAX = 5s`). Only the pod that handled the `RotateKeyset` RPC refreshes
-   immediately.
-6. Verify the new active keyset and fee:
-
-   ```sh
-   serialmint admin keysets list
-   curl -fsS http://<pod-rest-socket>/v1/keysets
-   curl -fsS http://<pod-rest-socket>/v1/keys
-   ```
-
-   Confirm the new keyset is `active` with the updated `fee_ppk` / `input_fee_ppk` across all
-   pods.
-
-## Operational Notes
-
-- **Existing proofs**: Proofs already issued under the deactivated keyset remain valid to spend
-  and are charged according to that keyset's original `input_fee_ppk`. New proofs are issued under
-  the new active keyset.
-- **Derivation index budget**: Each fee change consumes one derivation index out of the `0..=999`
-  range per unit. Plan fee changes deliberately rather than rotating frequently.
-- **Audit trail**: The rotation executes inside a `SERIALIZABLE NOT DEFERRABLE` transaction,
-  records a `rotate_keyset` auth attempt, and writes an encrypted entry to the admin audit log
-  (`CIPHER_KEY_ADMIN_LOG`).
+4. Check the current ID, index, old fee and target fee in the prompt. If they match your
+   plan, type `yes` and complete
+   [step-up authentication](keyset-rotation.md#confirmation-and-step-up-auth).
+   If the result is unclear, [check the active ID](keyset-rotation.md#concurrency-and-failure-modes)
+   before retrying.
+5. Record the new ID, index and fee. Follow the
+   [multi-pod checks](keyset-rotation.md#multi-pod-verification-5-second-cache-ttl) to verify
+   the new `fee_ppk` in the admin list and `input_fee_ppk` on each pod after the 5-second
+   cache lifetime.
