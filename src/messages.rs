@@ -87,7 +87,7 @@ impl crate::outbox::Outside for features::mint::InvoiceRequested {
 }
 
 impl crate::outbox::Outside for features::melt::PayRequested {
-    const TRANSACTIONS: database::Budget = database::Budget::of(2);
+    const TRANSACTIONS: database::Budget = database::Budget::of(3);
 
     async fn handle(
         context: crate::outbox::Context,
