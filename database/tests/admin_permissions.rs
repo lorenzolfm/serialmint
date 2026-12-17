@@ -520,3 +520,36 @@ async fn a_legacy_cashu_mint_grant_is_live_held_listed_and_revocable() {
     assert_eq!(revoked_row.method, LIST);
     assert_eq!(revoked_row.revocation.map(|revocation| revocation.by), Some(first.id));
 }
+
+#[tokio::test]
+async fn grant_missing_at_creation_inserts_only_unheld_methods_idempotently() {
+    let setup = setup().await.unwrap();
+    let (first, _) = root(&setup, "first@example.com").await.unwrap();
+    let missing = setup
+        .database
+        .write(async move |connection| {
+            database::queries::admin_user_permissions::grant_missing_at_creation(
+                connection, first.id,
+            )
+            .await
+        })
+        .await
+        .unwrap();
+    let expected: Vec<_> = database::queries::admin_user_permissions::PermissionMethod::ALL
+        .into_iter()
+        .filter(|method| *method != GRANT)
+        .collect();
+    assert_eq!(missing, expected);
+
+    let rerun = setup
+        .database
+        .write(async move |connection| {
+            database::queries::admin_user_permissions::grant_missing_at_creation(
+                connection, first.id,
+            )
+            .await
+        })
+        .await
+        .unwrap();
+    assert_eq!(rerun, Vec::new());
+}

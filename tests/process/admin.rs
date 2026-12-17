@@ -297,3 +297,42 @@ async fn admin_remove_passkeys_clears_the_admin_s_live_passkeys_on_this_host() {
         assert!(!stderr.contains("example.com"), "{stdin:?}: {stderr}");
     }
 }
+
+#[tokio::test]
+async fn admin_sync_permissions_grants_missing_permissions_on_this_host() {
+    let test_database = database::testing::test_database().await;
+    let name = "admin_sync_permissions_grants";
+    let made = run(name, test_database.url(), KEYS, "admin@example.com\n").await;
+    assert!(made.status.success(), "{made:?}");
+
+    let synced =
+        run_command(name, "sync-permissions", test_database.url(), KEYS, "Admin@Example.com\n")
+            .await;
+
+    assert_eq!(String::from_utf8(synced.stderr).unwrap(), "");
+    assert!(synced.status.success(), "{:?}", synced.status);
+    let stdout = String::from_utf8(synced.stdout).unwrap();
+    assert!(stdout.contains("public id: "), "{stdout}");
+    assert!(stdout.contains("ListAdmins"), "{stdout}");
+
+    let rerun =
+        run_command(name, "sync-permissions", test_database.url(), KEYS, "admin@example.com\n")
+            .await;
+    assert_eq!(String::from_utf8(rerun.stderr).unwrap(), "");
+    assert!(rerun.status.success(), "{:?}", rerun.status);
+    let rerun_stdout = String::from_utf8(rerun.stdout).unwrap();
+    assert!(rerun_stdout.contains("granted: nothing\n"), "{rerun_stdout}");
+
+    for (stdin, said) in [
+        ("other@example.com\n", "no admin has that email"),
+        ("", "admin sync-permissions: read no email from stdin"),
+    ] {
+        let refused = run_command(name, "sync-permissions", test_database.url(), KEYS, stdin).await;
+
+        assert_eq!(refused.status.code(), Some(1), "{stdin:?}");
+        assert_eq!(String::from_utf8(refused.stdout).unwrap(), "", "{stdin:?}");
+        let stderr = String::from_utf8(refused.stderr).unwrap();
+        assert!(stderr.contains(said), "{stdin:?}: {stderr}");
+        assert!(!stderr.contains("example.com"), "{stdin:?}: {stderr}");
+    }
+}

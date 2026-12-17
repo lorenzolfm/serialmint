@@ -843,9 +843,15 @@ mod tests {
             panic!("expected Synced, got {synced:?}");
         };
         assert_eq!(public_id, first.created.public_id);
-        let expected_missing =
-            database::queries::admin_user_permissions::PermissionMethod::ALL.len() - 1;
-        assert_eq!(granted.len(), expected_missing);
+        let grant_permission =
+            database::queries::admin_user_permissions::PermissionMethod::GrantPermission;
+        let expected_missing: Vec<_> =
+            database::queries::admin_user_permissions::PermissionMethod::ALL
+                .into_iter()
+                .filter(|method| *method != grant_permission)
+                .collect();
+        let methods: Vec<_> = granted.iter().map(|permission| permission.method()).collect();
+        assert_eq!(methods, expected_missing);
 
         let rerun = crate::admins::sync_permissions(&database, &indexes, &email).await.unwrap();
         assert_eq!(

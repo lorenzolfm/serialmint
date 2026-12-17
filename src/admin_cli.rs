@@ -166,30 +166,28 @@ fn parse_sign_in(tail: &[String]) -> Result<Action, String> {
 }
 
 fn parse_list_admins(tail: &[String]) -> Result<Action, String> {
-    let mut index = 0;
+    let mut args = tail.iter();
     let mut after = None;
     let mut active_only = false;
-    while index < tail.len() {
-        match tail[index].as_str() {
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
             "--after" => {
                 if after.is_some() {
                     return Err("--after specified more than once".to_owned());
                 }
-                let Some(value) = tail.get(index + 1) else {
+                let Some(value) = args.next() else {
                     return Err("--after requires a positive admin id".to_owned());
                 };
                 let raw = parse_i64("--after", value)?;
                 let id = database::types::AdminUserId::from_positive(raw)
                     .ok_or_else(|| format!("after: {raw} must be positive"))?;
                 after = Some(id);
-                index += 2;
             },
             "--active-only" => {
                 if active_only {
                     return Err("--active-only specified more than once".to_owned());
                 }
                 active_only = true;
-                index += 1;
             },
             other => {
                 return Err(format!("admin list: unexpected argument {other}"));
@@ -1558,6 +1556,38 @@ mod tests {
             crate::admin_cli::parse(&words(&["sign-in", "a@b.c"])).unwrap().unwrap().action,
             crate::admin_cli::Action::SignIn { email: "a@b.c".to_owned() }
         );
+        assert_eq!(
+            crate::admin_cli::parse(&words(&["list", "--after", "42", "--active-only"]))
+                .unwrap()
+                .unwrap()
+                .action,
+            crate::admin_cli::Action::AdminsList {
+                after: Some(database::types::AdminUserId::from_positive(42).unwrap()),
+                active_only: true,
+            }
+        );
+        assert_eq!(
+            crate::admin_cli::parse(&words(&["list", "--active-only", "--after", "42"]))
+                .unwrap()
+                .unwrap()
+                .action,
+            crate::admin_cli::Action::AdminsList {
+                after: Some(database::types::AdminUserId::from_positive(42).unwrap()),
+                active_only: true,
+            }
+        );
+        assert!(crate::admin_cli::parse(&words(&["list", "--after"])).unwrap().is_err());
+        assert!(
+            crate::admin_cli::parse(&words(&["list", "--after", "1", "--after", "2"]))
+                .unwrap()
+                .is_err()
+        );
+        assert!(
+            crate::admin_cli::parse(&words(&["list", "--active-only", "--active-only"]))
+                .unwrap()
+                .is_err()
+        );
+        assert!(crate::admin_cli::parse(&words(&["list", "extra"])).unwrap().is_err());
         assert!(crate::admin_cli::parse(&words(&["sign-in", "-x"])).unwrap().is_err());
         assert!(crate::admin_cli::parse(&words(&["sign-in"])).unwrap().is_err());
 

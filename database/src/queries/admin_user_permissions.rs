@@ -272,13 +272,11 @@ pub async fn grant_missing_at_creation(
     admin_user_id: crate::types::AdminUserId,
 ) -> Result<Vec<PermissionMethod>, crate::Error> {
     let now = connection.now();
-    let max_held = u16::try_from(PermissionMethod::ALL.len() * 2)
-        .unwrap_or_else(|_| unreachable!("PermissionMethod::ALL * 2 fits in u16"));
     let held_methods: Vec<HeldMethod> = crate::schema::admin_user_permissions::table
         .filter(crate::schema::admin_user_permissions::admin_user_id.eq(admin_user_id))
         .filter(held(now))
         .select(HeldMethod::as_select())
-        .load_at_most(connection, max_held)
+        .load_at_most(connection, PAGE_ROWS.get())
         .await?;
     let missing: Vec<PermissionMethod> = PermissionMethod::ALL
         .into_iter()

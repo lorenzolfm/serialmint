@@ -1698,7 +1698,7 @@ pub(crate) mod tests {
         let crate::admin_sessions::IdentifyOutcome::Identified(early) = early else {
             panic!("expected Identified, got {early:?}");
         };
-        assert!(early.password_must_change);
+        assert!(early.password_must_change());
         assert!(matches!(
             setup.authenticated(&token).await,
             crate::admin_sessions::AuthenticateOutcome::MustChangePassword,
@@ -1709,13 +1709,11 @@ pub(crate) mod tests {
         assert!(matches!(changed, crate::admin_sessions::ChangePasswordOutcome::Changed));
 
         let after = crate::admin_sessions::identify(&setup.database, &token).await.unwrap();
-        assert_eq!(
-            after,
-            crate::admin_sessions::IdentifyOutcome::Identified(crate::admin_sessions::Identified {
-                public_id: early.public_id,
-                password_must_change: false,
-            },),
-        );
+        let crate::admin_sessions::IdentifyOutcome::Identified(after) = after else {
+            panic!("expected Identified, got {after:?}");
+        };
+        assert_eq!(after.public_id(), early.public_id());
+        assert!(!after.password_must_change());
 
         let signed_out = crate::admin_sessions::sign_out(&setup.database, &token).await.unwrap();
         assert_eq!(signed_out, crate::admin_sessions::SignOutOutcome::SignedOut);
