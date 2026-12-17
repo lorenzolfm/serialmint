@@ -291,6 +291,41 @@ pub(crate) async fn checked(
     Ok(if live.await?.is_some() { Checked::Permitted } else { Checked::Forbidden })
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum PermissionRefused {
+    NoSession,
+    MustChangePassword,
+    Forbidden,
+}
+
+pub(crate) async fn permitted(
+    connection: &mut database::WriteConnection<'_>,
+    digest: &database::queries::admin_sessions::TokenDigest,
+    permission: Permission,
+) -> Result<
+    std::ops::ControlFlow<PermissionRefused, database::queries::admin_users::ActiveAdmin>,
+    database::Error,
+> {
+    let admin = match crate::admin_sessions::fresh_session(connection, digest).await? {
+        std::ops::ControlFlow::Continue(admin) => admin,
+        std::ops::ControlFlow::Break(crate::admin_sessions::FreshRefused::NoSession) => {
+            return Ok(std::ops::ControlFlow::Break(PermissionRefused::NoSession));
+        },
+        std::ops::ControlFlow::Break(crate::admin_sessions::FreshRefused::MustChangePassword) => {
+            return Ok(std::ops::ControlFlow::Break(PermissionRefused::MustChangePassword));
+        },
+    };
+    let live = database::queries::admin_user_permissions::live(
+        connection,
+        admin.id(),
+        permission.method(),
+    );
+    if live.await?.is_none() {
+        return Ok(std::ops::ControlFlow::Break(PermissionRefused::Forbidden));
+    }
+    Ok(std::ops::ControlFlow::Continue(admin))
+}
+
 type Rechecked<'fresh> = std::ops::ControlFlow<Refused, crate::admin_step_up::Rechecked<'fresh>>;
 
 pub(crate) async fn fresh_admin<'fresh>(
@@ -504,6 +539,16 @@ pub enum ListOutcome {
     NoAdmin,
 }
 
+impl From<PermissionRefused> for ListOutcome {
+    fn from(refused: PermissionRefused) -> Self {
+        match refused {
+            PermissionRefused::NoSession => Self::NoSession,
+            PermissionRefused::MustChangePassword => Self::MustChangePassword,
+            PermissionRefused::Forbidden => Self::Forbidden,
+        }
+    }
+}
+
 pub async fn list(
     database: &database::Pool,
     token: &crate::admin_sessions::Token,
@@ -512,13 +557,10 @@ pub async fn list(
 ) -> Result<ListOutcome, database::Error> {
     let digest = token.digest();
     let listed = database.write(async move |connection| {
-        let Some(reader) = crate::admin_sessions::authenticated(connection, &digest).await? else {
-            return Ok(ListOutcome::NoSession);
-        };
-        match checked(connection, &reader, Permission::LIST).await? {
-            Checked::Permitted => {},
-            Checked::Forbidden => return Ok(ListOutcome::Forbidden),
-            Checked::MustChangePassword => return Ok(ListOutcome::MustChangePassword),
+        if let std::ops::ControlFlow::Break(refused) =
+            permitted(connection, &digest, Permission::LIST).await?
+        {
+            return Ok(refused.into());
         }
         let found = database::queries::admin_users::find_by_public_id(connection, admin).await?;
         let Some(holder) = found else {
