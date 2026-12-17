@@ -144,7 +144,7 @@ following `serialmint admin` subcommands (each supports `-h` / `--help`):
 | `permissions` | `serialmint admin permissions <list\|grant\|revoke> ...` |
 | `crons` | `serialmint admin crons <list\|enable <key>\|disable <key>>` |
 | `keysets` | `serialmint admin keysets <list\|rotate --input-fee <ppk> [--unit sat]>` |
-| `logs` | `serialmint admin logs list [--after <id>] [--page-size <n>] [--show-body]` |
+| `logs` | `serialmint admin logs list [--before <id>\|--after <id>] [--order <asc\|desc>] ...` |
 | `melts` | `serialmint admin melts <list-pending\|reconcile\|resolve> ...` |
 | `messages` | `serialmint admin messages <list-dead [--address <a>] [--after <id>]\|revive <id>>` |
 | `solvency` | `serialmint admin solvency` |

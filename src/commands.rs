@@ -269,12 +269,21 @@ const ADMIN_LOGS_HELP: &str = "\
 List admin audit logs
 
 Usage:
-  serialmint admin logs list [--after <id>] [--page-size <n>] [--show-body] [OPTIONS]
+  serialmint admin logs list [--before <id> | --after <id>] [--order <asc|desc>] \\
+    [--page-size <n>] [--method <name>] [--admin <public_id>] [--code <status>] \\
+    [--since <ts>] [--until <ts>] [--mutations-only] [OPTIONS]
 
 Options:
-  --after <id>            Return logs after this positive log id
+  --before <id>           Return logs before this positive log id (desc order)
+  --after <id>            Return logs after this positive log id (asc order)
+  --order <asc|desc>      Log sort order (default: desc, or asc with --after)
   --page-size <n>         Number of logs per page (1..=100)
-  --show-body             Decode and display redacted request payloads
+  --method <name>         Filter by RPC name or path (repeatable)
+  --admin <public_id>     Filter by admin public UUIDv7
+  --code <status>         Filter by gRPC status name or 0..=16 (repeatable)
+  --since <ts>            Lower bound UTC timestamp or unix seconds
+  --until <ts>            Upper bound UTC timestamp or unix seconds
+  --mutations-only        Exclude read-only RPCs
   --endpoint <host:port>  Admin gRPC endpoint (defaults to ADMIN_GRPC_SOCKET)
   --session-file <path>   Path to the session token file
   -h, --help              Print help
@@ -1365,10 +1374,10 @@ mod tests {
                 assert!(help.contains(token), "missing {token} in:\n{help}");
             }
         }
-        assert!(
-            crate::commands::help_text(crate::commands::HelpTopic::AdminLogs)
-                .contains("--show-body")
-        );
+        let logs_help = crate::commands::help_text(crate::commands::HelpTopic::AdminLogs);
+        for token in ["--before", "--order", "--method", "--mutations-only"] {
+            assert!(logs_help.contains(token), "missing {token} in:\n{logs_help}");
+        }
     }
 
     #[test]
