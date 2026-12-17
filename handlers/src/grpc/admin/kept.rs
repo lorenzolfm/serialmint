@@ -225,6 +225,44 @@ impl Kept for crate::proto::admin::ListPendingMeltsRequest {
     }
 }
 
+fn kept_settlement(
+    settle: &crate::proto::admin::SettleStuckMelt,
+) -> crate::proto::admin::SettleStuckMelt {
+    let crate::proto::admin::SettleStuckMelt { preimage, fee_paid_satoshis } = settle;
+    crate::proto::admin::SettleStuckMelt {
+        preimage: blank(preimage),
+        fee_paid_satoshis: *fee_paid_satoshis,
+    }
+}
+
+impl Kept for crate::proto::admin::ReconcileStuckMeltRequest {
+    fn kept(&self) -> Self {
+        let Self { id, expected_pay_message_id, expected_payment_hash, reason, resolution, proof } =
+            self;
+        let resolution = resolution.as_ref().map(|choice| match choice {
+            crate::proto::admin::reconcile_stuck_melt_request::Resolution::Settle(settle) => {
+                crate::proto::admin::reconcile_stuck_melt_request::Resolution::Settle(
+                    kept_settlement(settle),
+                )
+            },
+            crate::proto::admin::reconcile_stuck_melt_request::Resolution::FailDeadRevivals(_)
+            | crate::proto::admin::reconcile_stuck_melt_request::Resolution::FailExpired(())
+            | crate::proto::admin::reconcile_stuck_melt_request::Resolution::FailFinished(()) => {
+                choice.clone()
+            },
+        });
+        let proof = proof.as_ref().map(kept_proof);
+        Self {
+            id: *id,
+            expected_pay_message_id: *expected_pay_message_id,
+            expected_payment_hash: expected_payment_hash.clone(),
+            reason: reason.clone(),
+            resolution,
+            proof,
+        }
+    }
+}
+
 impl Kept for crate::proto::admin::ListDeadMessagesRequest {
     fn kept(&self) -> Self {
         let Self { address, after } = self;
@@ -272,6 +310,46 @@ impl Kept for crate::proto::admin::ListAdminLogsRequest {
             to: *to,
             mutations_only: *mutations_only,
         }
+    }
+}
+
+impl Kept for crate::proto::admin::ListAdminsRequest {
+    fn kept(&self) -> Self {
+        let Self { after, active_only } = self;
+        Self { after: *after, active_only: *active_only }
+    }
+}
+
+impl Kept for crate::proto::admin::ResolvePendingMeltRequest {
+    fn kept(&self) -> Self {
+        let Self { quote_digest, expected_state_version, reason, resolution, proof } = self;
+        let resolution = resolution.as_ref().map(|choice| match choice {
+            crate::proto::admin::resolve_pending_melt_request::Resolution::Settle(settle) => {
+                crate::proto::admin::resolve_pending_melt_request::Resolution::Settle(
+                    kept_settlement(settle),
+                )
+            },
+            crate::proto::admin::resolve_pending_melt_request::Resolution::FailDeadRevivals(_)
+            | crate::proto::admin::resolve_pending_melt_request::Resolution::FailExpired(())
+            | crate::proto::admin::resolve_pending_melt_request::Resolution::FailFinished(()) => {
+                choice.clone()
+            },
+        });
+        let proof = proof.as_ref().map(kept_proof);
+        Self {
+            quote_digest: quote_digest.clone(),
+            expected_state_version: *expected_state_version,
+            reason: reason.clone(),
+            resolution,
+            proof,
+        }
+    }
+}
+
+impl Kept for crate::proto::admin::GetSolvencyRequest {
+    fn kept(&self) -> Self {
+        let Self {} = self;
+        Self {}
     }
 }
 
@@ -331,6 +409,9 @@ pub(crate) fn redact_logged_body(
         features::admin_permissions::Rpc::ListPendingMelts => {
             redact_message::<crate::proto::admin::ListPendingMeltsRequest>(body)
         },
+        features::admin_permissions::Rpc::ReconcileStuckMelt => {
+            redact_message::<crate::proto::admin::ReconcileStuckMeltRequest>(body)
+        },
         features::admin_permissions::Rpc::ListDeadMessages => {
             redact_message::<crate::proto::admin::ListDeadMessagesRequest>(body)
         },
@@ -339,6 +420,12 @@ pub(crate) fn redact_logged_body(
         },
         features::admin_permissions::Rpc::ListAdminLogs => {
             redact_message::<crate::proto::admin::ListAdminLogsRequest>(body)
+        },
+        features::admin_permissions::Rpc::ListAdmins => {
+            redact_message::<crate::proto::admin::ListAdminsRequest>(body)
+        },
+        features::admin_permissions::Rpc::ResolvePendingMelt => {
+            redact_message::<crate::proto::admin::ResolvePendingMeltRequest>(body)
         },
         features::admin_permissions::Rpc::SignOut
         | features::admin_permissions::Rpc::WhoAmI
@@ -349,7 +436,8 @@ pub(crate) fn redact_logged_body(
         | features::admin_permissions::Rpc::ListPasskeys
         | features::admin_permissions::Rpc::BeginPasskeySignIn
         | features::admin_permissions::Rpc::BeginPasskeyStepUp
-        | features::admin_permissions::Rpc::ListKeysets => None,
+        | features::admin_permissions::Rpc::ListKeysets
+        | features::admin_permissions::Rpc::GetSolvency => None,
     };
     match redacted {
         Some(bytes) if !contains_bearer_token(&bytes) => bytes,
@@ -426,9 +514,30 @@ mod tests {
             ),
             expected_active_keyset_id:
                 "01aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
-            proof,
+            proof: proof.clone(),
         };
         assert!(rotate.kept() == rotate, "RotateKeyset keeps the assertion");
+        let reconcile = crate::proto::admin::ReconcileStuckMeltRequest {
+            expected_pay_message_id: 17,
+            id: 42,
+            expected_payment_hash: "aa".repeat(32),
+            reason: "verified on LND".to_owned(),
+            resolution: Some(
+                crate::proto::admin::reconcile_stuck_melt_request::Resolution::FailFinished(()),
+            ),
+            proof: proof.clone(),
+        };
+        assert!(reconcile.kept() == reconcile, "ReconcileStuckMelt keeps the assertion");
+        let resolve = crate::proto::admin::ResolvePendingMeltRequest {
+            reason: "verified on LND".to_owned(),
+            quote_digest: "aa".repeat(32),
+            expected_state_version: 2,
+            resolution: Some(
+                crate::proto::admin::resolve_pending_melt_request::Resolution::FailFinished(()),
+            ),
+            proof,
+        };
+        assert!(resolve.kept() == resolve, "ResolvePendingMelt keeps the assertion");
     }
 
     #[test]
@@ -921,6 +1030,167 @@ mod tests {
         };
         assert!(list_logs.kept() == list_logs);
         holds_no_secret("ListAdminLogs", &list_logs.kept().encode_to_vec());
+
+        let solvency = crate::proto::admin::GetSolvencyRequest {};
+        assert!(solvency.kept() == solvency);
+        holds_no_secret("GetSolvency", &solvency.kept().encode_to_vec());
+    }
+
+    #[test]
+    fn a_kept_resolve_pending_melt_holds_resolution_and_no_password_or_code() {
+        for (second_factor, kept_factor) in [
+            (None, None),
+            (
+                Some(crate::proto::admin::password_proof::SecondFactor::None(())),
+                Some(crate::proto::admin::password_proof::SecondFactor::None(())),
+            ),
+            (
+                Some(crate::proto::admin::password_proof::SecondFactor::TotpCode(
+                    "123456".to_owned(),
+                )),
+                Some(crate::proto::admin::password_proof::SecondFactor::TotpCode(String::new())),
+            ),
+            (
+                Some(crate::proto::admin::password_proof::SecondFactor::RecoveryCode(
+                    "ABCD-EFGH-IJKL-MNOP".to_owned(),
+                )),
+                Some(
+                    crate::proto::admin::password_proof::SecondFactor::RecoveryCode(String::new()),
+                ),
+            ),
+        ] {
+            let resolution =
+                Some(crate::proto::admin::resolve_pending_melt_request::Resolution::Settle(
+                    crate::proto::admin::SettleStuckMelt {
+                        preimage: "11".repeat(32),
+                        fee_paid_satoshis: Some(3),
+                    },
+                ));
+            let resolve = crate::proto::admin::ResolvePendingMeltRequest {
+                reason: "verified on LND".to_owned(),
+                quote_digest: "22".repeat(32),
+                expected_state_version: 4,
+                resolution,
+                proof: Some(crate::proto::admin::StepUpProof {
+                    by: Some(crate::proto::admin::step_up_proof::By::Password(
+                        crate::proto::admin::PasswordProof {
+                            password: "hunter2!".to_owned(),
+                            second_factor,
+                        },
+                    )),
+                }),
+            };
+            let kept = resolve.kept();
+            let resolution =
+                Some(crate::proto::admin::resolve_pending_melt_request::Resolution::Settle(
+                    crate::proto::admin::SettleStuckMelt {
+                        preimage: String::new(),
+                        fee_paid_satoshis: Some(3),
+                    },
+                ));
+            let expected = crate::proto::admin::ResolvePendingMeltRequest {
+                reason: "verified on LND".to_owned(),
+                quote_digest: "22".repeat(32),
+                expected_state_version: 4,
+                resolution,
+                proof: Some(crate::proto::admin::StepUpProof {
+                    by: Some(crate::proto::admin::step_up_proof::By::Password(
+                        crate::proto::admin::PasswordProof {
+                            password: String::new(),
+                            second_factor: kept_factor,
+                        },
+                    )),
+                }),
+            };
+            assert!(kept == expected, "the kept request is the one expected");
+            holds_no_secret("ResolvePendingMelt", &kept.encode_to_vec());
+        }
+    }
+
+    #[test]
+    fn a_kept_stuck_melt_reconciliation_holds_its_fields_and_no_password_or_code() {
+        let resolutions = [
+            None,
+            Some(crate::proto::admin::reconcile_stuck_melt_request::Resolution::FailFinished(())),
+            Some(crate::proto::admin::reconcile_stuck_melt_request::Resolution::Settle(
+                crate::proto::admin::SettleStuckMelt {
+                    preimage: "cc".repeat(32),
+                    fee_paid_satoshis: Some(3),
+                },
+            )),
+        ];
+        for resolution in resolutions {
+            for (second_factor, kept_factor) in [
+                (None, None),
+                (
+                    Some(crate::proto::admin::password_proof::SecondFactor::None(())),
+                    Some(crate::proto::admin::password_proof::SecondFactor::None(())),
+                ),
+                (
+                    Some(crate::proto::admin::password_proof::SecondFactor::TotpCode(
+                        "123456".to_owned(),
+                    )),
+                    Some(
+                        crate::proto::admin::password_proof::SecondFactor::TotpCode(String::new()),
+                    ),
+                ),
+                (
+                    Some(crate::proto::admin::password_proof::SecondFactor::RecoveryCode(
+                        "ABCD-EFGH-IJKL-MNOP".to_owned(),
+                    )),
+                    Some(crate::proto::admin::password_proof::SecondFactor::RecoveryCode(
+                        String::new(),
+                    )),
+                ),
+            ] {
+                let reconcile = crate::proto::admin::ReconcileStuckMeltRequest {
+                    expected_pay_message_id: 17,
+                    id: 99,
+                    expected_payment_hash: "aa".repeat(32),
+                    reason: "checked LND lookup".to_owned(),
+                    resolution: resolution.clone(),
+                    proof: Some(crate::proto::admin::StepUpProof {
+                        by: Some(crate::proto::admin::step_up_proof::By::Password(
+                            crate::proto::admin::PasswordProof {
+                                password: "hunter2!".to_owned(),
+                                second_factor,
+                            },
+                        )),
+                    }),
+                };
+                let kept = reconcile.kept();
+                let expected_resolution = match &resolution {
+                    Some(
+                        crate::proto::admin::reconcile_stuck_melt_request::Resolution::Settle(_),
+                    ) => {
+                        Some(crate::proto::admin::reconcile_stuck_melt_request::Resolution::Settle(
+                            crate::proto::admin::SettleStuckMelt {
+                                preimage: String::new(),
+                                fee_paid_satoshis: Some(3),
+                            },
+                        ))
+                    },
+                    other => other.clone(),
+                };
+                let expected = crate::proto::admin::ReconcileStuckMeltRequest {
+                    expected_pay_message_id: 17,
+                    id: 99,
+                    expected_payment_hash: "aa".repeat(32),
+                    reason: "checked LND lookup".to_owned(),
+                    resolution: expected_resolution,
+                    proof: Some(crate::proto::admin::StepUpProof {
+                        by: Some(crate::proto::admin::step_up_proof::By::Password(
+                            crate::proto::admin::PasswordProof {
+                                password: String::new(),
+                                second_factor: kept_factor,
+                            },
+                        )),
+                    }),
+                };
+                assert!(kept == expected, "the kept request is the one expected");
+                holds_no_secret("ReconcileStuckMelt", &kept.encode_to_vec());
+            }
+        }
     }
 
     #[test]
@@ -1042,6 +1312,18 @@ mod tests {
                 unit: Some(crate::proto::admin::rotate_keyset_request::Unit::Sat(())),
                 input_fee: Some(crate::proto::admin::rotate_keyset_request::InputFee::Zero(())),
                 expected_active_keyset_id: "01aa".to_owned(),
+                proof: proof.clone(),
+            },
+        );
+        check(
+            "ResolvePendingMelt",
+            &crate::proto::admin::ResolvePendingMeltRequest {
+                reason: "verified on LND".to_owned(),
+                quote_digest: "aa".repeat(32),
+                expected_state_version: 2,
+                resolution: Some(
+                    crate::proto::admin::resolve_pending_melt_request::Resolution::FailFinished(()),
+                ),
                 proof,
             },
         );
@@ -1051,6 +1333,57 @@ mod tests {
                 after: Some(crate::proto::admin::PendingMeltCursor {
                     pending_at: Some(prost_types::Timestamp { seconds: 1_900_000_000, nanos: 0 }),
                     id: 7,
+                }),
+            },
+        );
+        check(
+            "ReconcileStuckMelt",
+            &crate::proto::admin::ReconcileStuckMeltRequest {
+                expected_pay_message_id: 17,
+                id: 7,
+                expected_payment_hash: "aa".repeat(32),
+                reason: "verified failed on LND".to_owned(),
+                resolution: Some(
+                    crate::proto::admin::reconcile_stuck_melt_request::Resolution::FailFinished(()),
+                ),
+                proof: Some(crate::proto::admin::StepUpProof {
+                    by: Some(crate::proto::admin::step_up_proof::By::Password(
+                        crate::proto::admin::PasswordProof {
+                            password: "hunter2!".to_owned(),
+                            second_factor: Some(
+                                crate::proto::admin::password_proof::SecondFactor::TotpCode(
+                                    "123456".to_owned(),
+                                ),
+                            ),
+                        },
+                    )),
+                }),
+            },
+        );
+        check(
+            "ReconcileStuckMelt",
+            &crate::proto::admin::ReconcileStuckMeltRequest {
+                expected_pay_message_id: 17,
+                id: 8,
+                expected_payment_hash: "bb".repeat(32),
+                reason: "verified paid on LND".to_owned(),
+                resolution: Some(
+                    crate::proto::admin::reconcile_stuck_melt_request::Resolution::Settle(
+                        crate::proto::admin::SettleStuckMelt {
+                            preimage: "cc".repeat(32),
+                            fee_paid_satoshis: Some(3),
+                        },
+                    ),
+                ),
+                proof: Some(crate::proto::admin::StepUpProof {
+                    by: Some(crate::proto::admin::step_up_proof::By::Password(
+                        crate::proto::admin::PasswordProof {
+                            password: "hunter2!".to_owned(),
+                            second_factor: Some(
+                                crate::proto::admin::password_proof::SecondFactor::None(()),
+                            ),
+                        },
+                    )),
                 }),
             },
         );
@@ -1078,6 +1411,10 @@ mod tests {
                 to: Some(prost_types::Timestamp { seconds: 1_800_000_000, nanos: 0 }),
                 mutations_only: Some(true),
             },
+        );
+        check(
+            "ListAdmins",
+            &crate::proto::admin::ListAdminsRequest { after: Some(4), active_only: Some(true) },
         );
 
         assert_eq!(

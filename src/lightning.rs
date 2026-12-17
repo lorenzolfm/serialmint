@@ -506,6 +506,16 @@ impl SettledStream {
         Some(accepted)
     }
 
+    fn finish_outcome(
+        &mut self,
+        outcome: Result<features::mint::SettledInvoice, StreamEnded>,
+    ) -> Result<features::mint::SettledInvoice, StreamEnded> {
+        if outcome.is_err() {
+            self.inner = SettledStreamInner::Ended;
+        }
+        outcome
+    }
+
     pub async fn next(&mut self) -> Result<features::mint::SettledInvoice, StreamEnded> {
         if let Some(first) = self.take_first() {
             return first;
@@ -518,30 +528,22 @@ impl SettledStream {
             SettledStreamInner::LndTail { stream, after_settle_index } => {
                 let after = *after_settle_index;
                 loop {
-                    match stream.message().await {
-                        Ok(Some(invoice)) => match parse_settled_invoice(&invoice, after) {
-                            Ok(Some(parsed)) => {
-                                break accept_monotonic(&mut self.last_settle_index, parsed);
-                            },
-                            Ok(None) => {},
-                            Err(message) => break Err(StreamEnded::InvalidResponse(message)),
-                        },
-                        Ok(None) => break Err(StreamEnded::Closed),
-                        Err(status) => break Err(StreamEnded::Rpc(status.to_string())),
+                    if let Some(outcome) = decode_lnd_tail_message(
+                        &mut self.last_settle_index,
+                        after,
+                        stream.message().await,
+                    ) {
+                        break outcome;
                     }
                 }
             },
             #[cfg(feature = "testing")]
             SettledStreamInner::Channel { receiver } => match receiver.recv().await {
-                Some(Ok(invoice)) => accept_monotonic(&mut self.last_settle_index, invoice),
-                Some(Err(ended)) => Err(ended),
+                Some(item) => accept_channel_item(&mut self.last_settle_index, item),
                 None => Err(StreamEnded::Closed),
             },
         };
-        if outcome.is_err() {
-            self.inner = SettledStreamInner::Ended;
-        }
-        outcome
+        self.finish_outcome(outcome)
     }
 
     pub fn try_next(&mut self) -> Option<Result<features::mint::SettledInvoice, StreamEnded>> {
@@ -559,49 +561,55 @@ impl SettledStream {
                 let mut ready = None;
                 for _ in 0..STREAM_MESSAGES_MAX {
                     let mut message = std::pin::pin!(stream.message());
-                    match std::future::Future::poll(message.as_mut(), &mut context) {
-                        std::task::Poll::Pending => break,
-                        std::task::Poll::Ready(Ok(Some(invoice))) => {
-                            match parse_settled_invoice(&invoice, after) {
-                                Ok(Some(parsed)) => {
-                                    ready =
-                                        Some(accept_monotonic(&mut self.last_settle_index, parsed));
-                                    break;
-                                },
-                                Ok(None) => {},
-                                Err(message) => {
-                                    ready = Some(Err(StreamEnded::InvalidResponse(message)));
-                                    break;
-                                },
-                            }
-                        },
-                        std::task::Poll::Ready(Ok(None)) => {
-                            ready = Some(Err(StreamEnded::Closed));
-                            break;
-                        },
-                        std::task::Poll::Ready(Err(status)) => {
-                            ready = Some(Err(StreamEnded::Rpc(status.to_string())));
-                            break;
-                        },
+                    let std::task::Poll::Ready(item) =
+                        std::future::Future::poll(message.as_mut(), &mut context)
+                    else {
+                        break;
+                    };
+                    if let Some(outcome) =
+                        decode_lnd_tail_message(&mut self.last_settle_index, after, item)
+                    {
+                        ready = Some(outcome);
+                        break;
                     }
                 }
                 ready
             },
             #[cfg(feature = "testing")]
             SettledStreamInner::Channel { receiver } => match receiver.try_recv() {
-                Ok(Ok(invoice)) => Some(accept_monotonic(&mut self.last_settle_index, invoice)),
-                Ok(Err(ended)) => Some(Err(ended)),
+                Ok(item) => Some(accept_channel_item(&mut self.last_settle_index, item)),
                 Err(tokio::sync::mpsc::error::TryRecvError::Empty) => None,
                 Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
                     Some(Err(StreamEnded::Closed))
                 },
             },
         };
-        if matches!(outcome, Some(Err(_))) {
-            self.inner = SettledStreamInner::Ended;
-        }
-        outcome
+        outcome.map(|result| self.finish_outcome(result))
     }
+}
+
+fn decode_lnd_tail_message(
+    last_settle_index: &mut u64,
+    after_settle_index: u64,
+    message: Result<Option<lnrpc::Invoice>, tonic::Status>,
+) -> Option<Result<features::mint::SettledInvoice, StreamEnded>> {
+    match message {
+        Ok(Some(invoice)) => match parse_settled_invoice(&invoice, after_settle_index) {
+            Ok(Some(parsed)) => Some(accept_monotonic(last_settle_index, parsed)),
+            Ok(None) => None,
+            Err(error) => Some(Err(StreamEnded::InvalidResponse(error))),
+        },
+        Ok(None) => Some(Err(StreamEnded::Closed)),
+        Err(status) => Some(Err(StreamEnded::Rpc(status.to_string()))),
+    }
+}
+
+#[cfg(feature = "testing")]
+fn accept_channel_item(
+    last_settle_index: &mut u64,
+    item: Result<features::mint::SettledInvoice, StreamEnded>,
+) -> Result<features::mint::SettledInvoice, StreamEnded> {
+    item.and_then(|invoice| accept_monotonic(last_settle_index, invoice))
 }
 
 fn accept_monotonic(
@@ -671,6 +679,44 @@ pub trait Lightning: Send + Sync + 'static {
                 + 'client,
         >,
     >;
+}
+
+async fn admin_channel_balance(
+    request: impl Future<Output = Result<u64, LightningError>>,
+) -> Result<u64, features::solvency::ChannelBalanceError> {
+    tokio::time::timeout(PROBE_TIMEOUT, request)
+        .await
+        .map_err(|_| features::solvency::ChannelBalanceError::new("channel balance timed out"))?
+        .map_err(|error| features::solvency::ChannelBalanceError::new(error.to_string()))
+}
+
+impl features::solvency::ChannelBalance for LndClient {
+    fn channel_balance_satoshis<'client>(
+        &'client self,
+    ) -> std::pin::Pin<
+        Box<
+            dyn Future<Output = Result<u64, features::solvency::ChannelBalanceError>>
+                + Send
+                + 'client,
+        >,
+    > {
+        Box::pin(admin_channel_balance(Lightning::channel_balance_satoshis(self)))
+    }
+}
+
+#[cfg(feature = "testing")]
+impl features::solvency::ChannelBalance for FakeLightning {
+    fn channel_balance_satoshis<'client>(
+        &'client self,
+    ) -> std::pin::Pin<
+        Box<
+            dyn Future<Output = Result<u64, features::solvency::ChannelBalanceError>>
+                + Send
+                + 'client,
+        >,
+    > {
+        Box::pin(admin_channel_balance(Lightning::channel_balance_satoshis(self)))
+    }
 }
 
 #[derive(Debug)]
@@ -859,6 +905,20 @@ impl LndClient {
         Ok(response)
     }
 
+    async fn list_invoices_page_before_deadline(
+        &self,
+        index_offset: u64,
+        reversed: bool,
+        deadline: tokio::time::Instant,
+    ) -> Result<Option<lnrpc::ListInvoiceResponse>, LightningError> {
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return Ok(None);
+        }
+        let wait = UNARY_RPC_TIMEOUT.min(deadline.saturating_duration_since(now));
+        self.list_invoices_page(index_offset, reversed, wait).await.map(Some)
+    }
+
     async fn find_first_settled(
         &self,
     ) -> Result<Option<features::mint::SettledInvoice>, LightningError> {
@@ -872,27 +932,19 @@ impl LndClient {
 
         let mut reverse_offset: u64 = 0;
         for _ in 0..LIST_PAGES_PER_DIRECTION_MAX {
-            let now = tokio::time::Instant::now();
-            if now >= reverse_deadline {
+            let Some(response) = self
+                .list_invoices_page_before_deadline(reverse_offset, true, reverse_deadline)
+                .await?
+            else {
+                break;
+            };
+            if let Some(found) =
+                scan_page_for_first_settled(&response.invoices, &mut saw_higher_settled)?
+            {
+                first_settled = Some(found);
                 break;
             }
-            let wait = UNARY_RPC_TIMEOUT.min(reverse_deadline.saturating_duration_since(now));
-            let response = self.list_invoices_page(reverse_offset, true, wait).await?;
             let page_len = response.invoices.len();
-            for invoice in &response.invoices {
-                if let Some(parsed) =
-                    parse_settled_invoice(invoice, 0).map_err(LightningError::InvalidResponse)?
-                {
-                    if *parsed.settle_index == 1 {
-                        first_settled = Some(parsed);
-                        break;
-                    }
-                    saw_higher_settled = true;
-                }
-            }
-            if first_settled.is_some() {
-                break;
-            }
             if page_len == 0 {
                 exhausted = true;
                 break;
@@ -919,27 +971,19 @@ impl LndClient {
         if first_settled.is_none() && !exhausted {
             let mut forward_offset: u64 = 0;
             for _ in 0..LIST_PAGES_PER_DIRECTION_MAX {
-                let now = tokio::time::Instant::now();
-                if now >= scan_deadline {
+                let Some(response) = self
+                    .list_invoices_page_before_deadline(forward_offset, false, scan_deadline)
+                    .await?
+                else {
+                    break;
+                };
+                if let Some(found) =
+                    scan_page_for_first_settled(&response.invoices, &mut saw_higher_settled)?
+                {
+                    first_settled = Some(found);
                     break;
                 }
-                let wait = UNARY_RPC_TIMEOUT.min(scan_deadline.saturating_duration_since(now));
-                let response = self.list_invoices_page(forward_offset, false, wait).await?;
                 let page_len = response.invoices.len();
-                for invoice in &response.invoices {
-                    if let Some(parsed) = parse_settled_invoice(invoice, 0)
-                        .map_err(LightningError::InvalidResponse)?
-                    {
-                        if *parsed.settle_index == 1 {
-                            first_settled = Some(parsed);
-                            break;
-                        }
-                        saw_higher_settled = true;
-                    }
-                }
-                if first_settled.is_some() {
-                    break;
-                }
                 if page_len < LIST_PAGE_SIZE_USIZE {
                     exhausted = true;
                     break;
@@ -1101,6 +1145,23 @@ fn parse_settled_invoice(
         amount_paid_satoshis,
         settle_index,
     }))
+}
+
+fn scan_page_for_first_settled(
+    invoices: &[lnrpc::Invoice],
+    saw_higher_settled: &mut bool,
+) -> Result<Option<features::mint::SettledInvoice>, LightningError> {
+    for invoice in invoices {
+        if let Some(parsed) =
+            parse_settled_invoice(invoice, 0).map_err(LightningError::InvalidResponse)?
+        {
+            if *parsed.settle_index == 1 {
+                return Ok(Some(parsed));
+            }
+            *saw_higher_settled = true;
+        }
+    }
+    Ok(None)
 }
 
 impl Lightning for LndClient {
@@ -1528,6 +1589,28 @@ struct FakeState {
 }
 
 #[cfg(feature = "testing")]
+impl FakeState {
+    fn check_failure(&self) -> Result<(), LightningError> {
+        if let Some(message) = &self.fail_with {
+            return Err(LightningError::Rpc(message.clone()));
+        }
+        Ok(())
+    }
+
+    fn settled_after(&self, settle_index: u64) -> Vec<features::mint::SettledInvoice> {
+        self.settled
+            .iter()
+            .filter(|invoice| {
+                let index_u64 = u64::try_from(*invoice.settle_index)
+                    .unwrap_or_else(|_| unreachable!("positive_bigint fits in u64"));
+                index_u64 > settle_index
+            })
+            .copied()
+            .collect()
+    }
+}
+
+#[cfg(feature = "testing")]
 fn default_fake_node_info() -> features::melt::LightningNodeInfo {
     let identity_pubkey = features::melt::NodePubkey::from_hex(
         "02c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5",
@@ -1572,13 +1655,22 @@ impl FakeLightning {
         Self { state: std::sync::Mutex::new(state) }
     }
 
+    fn lock_state(&self) -> std::sync::MutexGuard<'_, FakeState> {
+        self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     pub fn clear_failure(&self) {
-        let mut state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut state = self.lock_state();
         state.fail_with = None;
     }
 
+    pub fn set_failure(&self, message: impl Into<String>) {
+        let mut state = self.lock_state();
+        state.fail_with = Some(message.into());
+    }
+
     pub fn settle(&self, payment_hash: database::queries::mint_quotes::PaymentHash) -> u64 {
-        let state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let state = self.lock_state();
         let amount = state
             .invoices
             .iter()
@@ -1593,7 +1685,7 @@ impl FakeLightning {
         payment_hash: database::queries::mint_quotes::PaymentHash,
         amount_paid_satoshis: u64,
     ) -> u64 {
-        let mut state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut state = self.lock_state();
         state.next_settle_index += 1;
         let settle_index = database::types::PositiveBigint::try_from(state.next_settle_index)
             .unwrap_or_else(|_| unreachable!("settle_index is positive"));
@@ -1605,47 +1697,47 @@ impl FakeLightning {
     }
 
     pub fn fail_next_subscribe(&self, message: impl Into<String>) {
-        let mut state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut state = self.lock_state();
         state.next_subscribe = NextSubscribe::Fail(message.into());
     }
 
     pub fn stall_next_subscribe(&self) {
-        let mut state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut state = self.lock_state();
         state.next_subscribe = NextSubscribe::Stall;
     }
 
     pub fn out_of_order_next_subscribe(&self) {
-        let mut state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut state = self.lock_state();
         state.next_subscribe = NextSubscribe::OutOfOrder;
     }
 
     pub fn drop_streams(&self) {
-        let mut state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut state = self.lock_state();
         state.subscribers.clear();
     }
 
     pub fn fail_streams(&self, message: impl Into<String>) {
         let message = message.into();
-        let mut state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut state = self.lock_state();
         for sender in state.subscribers.drain(..) {
             drop(sender.try_send(Err(StreamEnded::Rpc(message.clone()))));
         }
     }
 
     pub fn push_raw_invoice(&self, invoice: features::mint::SettledInvoice) {
-        let mut state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut state = self.lock_state();
         state.subscribers.retain(|sender| sender.try_send(Ok(invoice)).is_ok());
     }
 
     #[must_use]
     pub fn subscribe_cursors(&self) -> Vec<u64> {
-        let state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let state = self.lock_state();
         state.subscribe_cursors.clone()
     }
 
     #[must_use]
     pub fn subscriber_count(&self) -> usize {
-        let mut state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut state = self.lock_state();
         state.subscribers.retain(|sender| !sender.is_closed());
         state.subscribers.len()
     }
@@ -1654,7 +1746,7 @@ impl FakeLightning {
     pub fn last_invoice(
         &self,
     ) -> Option<(database::queries::mint_quotes::PaymentHash, u64, String)> {
-        let state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let state = self.lock_state();
         state
             .invoices
             .last()
@@ -1663,23 +1755,23 @@ impl FakeLightning {
 
     #[must_use]
     pub fn last_invoice_expiry_seconds(&self) -> Option<i64> {
-        let state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let state = self.lock_state();
         state.invoices.last().map(|invoice| invoice.expiry_seconds)
     }
 
     pub fn set_now(&self, now: Option<time::OffsetDateTime>) {
-        let mut state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut state = self.lock_state();
         state.now_override = now;
     }
 
     pub fn set_node_info(&self, info: features::melt::LightningNodeInfo) {
-        let mut state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut state = self.lock_state();
         state.node_info = Some(info);
     }
 
     #[must_use]
     pub fn node_info_snapshot(&self) -> features::melt::LightningNodeInfo {
-        let state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let state = self.lock_state();
         state.node_info.unwrap_or_else(default_fake_node_info)
     }
 
@@ -1688,12 +1780,12 @@ impl FakeLightning {
         payment_hash: database::queries::mint_quotes::PaymentHash,
         behavior: FakePaymentBehavior,
     ) {
-        let mut state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut state = self.lock_state();
         drop(state.payment_behaviors.insert(payment_hash, behavior));
     }
 
     pub fn set_channel_balance_satoshis(&self, satoshis: u64) {
-        let mut state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut state = self.lock_state();
         state.channel_balance_satoshis = satoshis;
     }
 
@@ -1702,7 +1794,7 @@ impl FakeLightning {
         payment_hash: database::queries::mint_quotes::PaymentHash,
         payment_state: PaymentState,
     ) {
-        let mut state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut state = self.lock_state();
         drop(state.track_errors.remove(&payment_hash));
         state.tracked_payments.extend([(payment_hash, payment_state)]);
     }
@@ -1712,7 +1804,7 @@ impl FakeLightning {
         payment_hash: database::queries::mint_quotes::PaymentHash,
         error: Option<String>,
     ) {
-        let mut state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut state = self.lock_state();
         match error {
             Some(message) => drop(state.track_errors.insert(payment_hash, message)),
             None => drop(state.track_errors.remove(&payment_hash)),
@@ -1724,7 +1816,7 @@ impl FakeLightning {
         &self,
         payment_hash: database::queries::mint_quotes::PaymentHash,
     ) -> u32 {
-        let state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let state = self.lock_state();
         state.payment_records.get(&payment_hash).map_or(0, |entries| {
             u32::try_from(entries.len())
                 .unwrap_or_else(|_| unreachable!("payment attempt count fits in u32"))
@@ -1736,7 +1828,7 @@ impl FakeLightning {
         &self,
         payment_hash: database::queries::mint_quotes::PaymentHash,
     ) -> Option<FakePaymentAttempt> {
-        let state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let state = self.lock_state();
         state.payment_records.get(&payment_hash).and_then(|entries| entries.last().cloned())
     }
 }
@@ -1750,10 +1842,8 @@ impl Lightning for FakeLightning {
         Box<dyn Future<Output = Result<AddInvoiceOutcome, LightningError>> + Send + 'client>,
     > {
         Box::pin(async move {
-            let mut state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(message) = &state.fail_with {
-                return Err(LightningError::Rpc(message.clone()));
-            }
+            let mut state = self.lock_state();
+            state.check_failure()?;
             let now = state.now_override.unwrap_or_else(crate::clock::now_utc);
             let Some(expiry_seconds) =
                 invoice_expiry_seconds(request.expires_at, now, UNARY_RPC_TIMEOUT)
@@ -1791,20 +1881,9 @@ impl Lightning for FakeLightning {
         Box<dyn Future<Output = Result<SettledInvoices, LightningError>> + Send + 'client>,
     > {
         Box::pin(async move {
-            let state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(message) = &state.fail_with {
-                return Err(LightningError::Rpc(message.clone()));
-            }
-            let mut settled: Vec<_> = state
-                .settled
-                .iter()
-                .filter(|invoice| {
-                    let index_u64 = u64::try_from(*invoice.settle_index)
-                        .unwrap_or_else(|_| unreachable!("positive_bigint fits in u64"));
-                    index_u64 > settle_index
-                })
-                .copied()
-                .collect();
+            let state = self.lock_state();
+            state.check_failure()?;
+            let mut settled = state.settled_after(settle_index);
             settled.sort_unstable_by_key(|invoice| *invoice.settle_index);
             let caught_up = settled.len() <= features::mint::SETTLED_BATCH_MAX;
             settled.truncate(features::mint::SETTLED_BATCH_MAX);
@@ -1819,10 +1898,8 @@ impl Lightning for FakeLightning {
         Box<dyn Future<Output = Result<PaymentState, LightningError>> + Send + 'client>,
     > {
         Box::pin(async move {
-            let state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(message) = &state.fail_with {
-                return Err(LightningError::Rpc(message.clone()));
-            }
+            let state = self.lock_state();
+            state.check_failure()?;
             if let Some(message) = state.track_errors.get(&payment_hash) {
                 return Err(LightningError::Rpc(message.clone()));
             }
@@ -1837,10 +1914,8 @@ impl Lightning for FakeLightning {
         Box<dyn Future<Output = Result<PaymentOutcome, LightningError>> + Send + 'client>,
     > {
         Box::pin(async move {
-            let mut state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(message) = &state.fail_with {
-                return Err(LightningError::Rpc(message.clone()));
-            }
+            let mut state = self.lock_state();
+            state.check_failure()?;
             state.payment_records.entry(request.payment_hash).or_default().push(
                 FakePaymentAttempt {
                     request: request.request,
@@ -1884,8 +1959,7 @@ impl Lightning for FakeLightning {
     > {
         Box::pin(async move {
             let plan = {
-                let mut state =
-                    self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                let mut state = self.lock_state();
                 state.subscribe_cursors.push(settle_index);
                 let next_mode = std::mem::take(&mut state.next_subscribe);
                 match next_mode {
@@ -1894,21 +1968,10 @@ impl Lightning for FakeLightning {
                         SubscribePlan::Ready(Err(LightningError::Rpc(message)))
                     },
                     NextSubscribe::Normal | NextSubscribe::OutOfOrder => {
-                        if let Some(message) = &state.fail_with {
-                            SubscribePlan::Ready(Err(LightningError::Rpc(message.clone())))
+                        if let Err(error) = state.check_failure() {
+                            SubscribePlan::Ready(Err(error))
                         } else {
-                            let mut backlog: Vec<_> = state
-                                .settled
-                                .iter()
-                                .filter(|invoice| {
-                                    let index_u64 = u64::try_from(*invoice.settle_index)
-                                        .unwrap_or_else(|_| {
-                                            unreachable!("positive_bigint fits in u64")
-                                        });
-                                    index_u64 > settle_index
-                                })
-                                .copied()
-                                .collect();
+                            let mut backlog = state.settled_after(settle_index);
                             if matches!(next_mode, NextSubscribe::OutOfOrder) {
                                 backlog.sort_unstable_by_key(|invoice| {
                                     std::cmp::Reverse(*invoice.settle_index)
@@ -1940,10 +2003,8 @@ impl Lightning for FakeLightning {
         &'client self,
     ) -> std::pin::Pin<Box<dyn Future<Output = Result<u64, LightningError>> + Send + 'client>> {
         Box::pin(async move {
-            let state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(message) = &state.fail_with {
-                return Err(LightningError::Rpc(message.clone()));
-            }
+            let state = self.lock_state();
+            state.check_failure()?;
             Ok(state.channel_balance_satoshis)
         })
     }
@@ -1958,10 +2019,8 @@ impl Lightning for FakeLightning {
         >,
     > {
         Box::pin(async move {
-            let state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(message) = &state.fail_with {
-                return Err(LightningError::Rpc(message.clone()));
-            }
+            let state = self.lock_state();
+            state.check_failure()?;
             Ok(state.node_info.unwrap_or_else(default_fake_node_info))
         })
     }
@@ -1993,6 +2052,15 @@ mod tests {
     use base64::Engine as _;
     use rustls::client::danger::ServerCertVerifier as _;
     use rustls::pki_types::pem::PemObject as _;
+
+    #[tokio::test(start_paused = true)]
+    async fn admin_channel_balance_bounds_a_stalled_request() {
+        let start = tokio::time::Instant::now();
+        let request = std::future::pending();
+        let result = crate::lightning::admin_channel_balance(request).await;
+        assert_eq!(start.elapsed(), crate::lightning::PROBE_TIMEOUT);
+        assert_eq!(result.unwrap_err().to_string(), "channel balance timed out");
+    }
 
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum SubscribeMode {
@@ -2845,6 +2913,18 @@ mod tests {
             .collect()
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn list_invoices_stops_at_the_deadline_without_requesting_a_page() {
+        let mock = MockLnd::new(std::sync::Arc::new(std::sync::Mutex::new(Vec::new())));
+        let list_calls = std::sync::Arc::clone(&mock.list_calls);
+        let (client, server) = start_mock_lnd(mock).await;
+        let deadline = tokio::time::Instant::now();
+        let page = client.list_invoices_page_before_deadline(0, true, deadline).await.unwrap();
+        assert!(page.is_none());
+        assert!(list_calls.lock().unwrap().is_empty());
+        server.abort();
+    }
+
     #[tokio::test]
     async fn settled_from_start_stops_at_page_boundaries_and_paginates_forward() {
         let exact_page = make_open_invoices(100);
@@ -3327,6 +3407,52 @@ mod tests {
         );
 
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn try_next_bounds_ready_lnd_messages_and_ends_on_a_duplicate() {
+        let open = std::iter::repeat_n(
+            crate::lightning::lnrpc::Invoice::default(),
+            crate::lightning::STREAM_MESSAGES_MAX,
+        );
+        let settled = [2, 1, 3, 3, 4].map(|index| crate::lightning::lnrpc::Invoice {
+            state: crate::lightning::lnrpc::invoice::InvoiceState::Settled.into(),
+            settle_index: u64::from(index),
+            r_hash: vec![index; 32],
+            amt_paid_sat: 50,
+            ..Default::default()
+        });
+        let body = tonic::codec::EncodeBody::new_server(
+            tonic_prost::ProstEncoder::default(),
+            futures_util::stream::iter(open.chain(settled).map(Ok)),
+            None,
+            tonic::codec::SingleMessageCompressionOverride::Inherit,
+            None,
+        );
+        let tail = tonic::Streaming::new_response(
+            tonic_prost::ProstDecoder::default(),
+            body,
+            axum::http::StatusCode::OK,
+            None,
+            None,
+        );
+        let mut stream = crate::lightning::SettledStream::lnd_after(tail, 1);
+
+        assert!(stream.try_next().is_none());
+        assert_eq!(stream.last_settle_index(), 1);
+        for expected in [2_u8, 3] {
+            let invoice = stream.try_next().unwrap().unwrap();
+            assert_eq!(*invoice.settle_index, i64::from(expected));
+            assert_eq!(invoice.payment_hash.as_bytes(), &[expected; 32]);
+            assert_eq!(stream.last_settle_index(), u64::from(expected));
+        }
+        assert!(matches!(
+            stream.try_next(),
+            Some(Err(crate::lightning::StreamEnded::InvalidResponse(_)))
+        ));
+        assert_eq!(stream.last_settle_index(), 3);
+        assert_eq!(stream.try_next(), Some(Err(crate::lightning::StreamEnded::Closed)));
+        assert_eq!(stream.next().await, Err(crate::lightning::StreamEnded::Closed));
     }
 
     #[tokio::test]

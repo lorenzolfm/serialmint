@@ -412,6 +412,13 @@ impl KeysetBalance {
     }
 }
 
+pub const COMPACT_BATCH_ROWS_MIN: u16 = 2;
+
+pub const COMPACT_BATCH_ROWS_MAX: u16 = 10_000;
+
+const _: () = assert!(COMPACT_BATCH_ROWS_MIN == 2);
+const _: () = assert!(COMPACT_BATCH_ROWS_MAX >= COMPACT_BATCH_ROWS_MIN);
+
 mod solvency_sql {
     #[diesel::expression::functions::declare_sql_function]
     extern "SQL" {
@@ -422,7 +429,38 @@ mod solvency_sql {
         fn keyset_spent_satoshis(
             target_keyset_id: diesel::sql_types::Integer,
         ) -> diesel::sql_types::BigInt;
+
+        fn compact_keyset_balance_deltas(
+            batch_limit: diesel::sql_types::Integer,
+        ) -> crate::schema::sql_types::NonNegativeBigint;
     }
+}
+
+pub async fn compact_balance_deltas(
+    connection: &mut crate::WriteConnection<'_>,
+    batch_rows_max: u16,
+) -> Result<u64, crate::Error> {
+    assert!(
+        batch_rows_max >= COMPACT_BATCH_ROWS_MIN,
+        "batch_rows_max {batch_rows_max} is below COMPACT_BATCH_ROWS_MIN \
+         {COMPACT_BATCH_ROWS_MIN}"
+    );
+    assert!(
+        batch_rows_max <= COMPACT_BATCH_ROWS_MAX,
+        "batch_rows_max {batch_rows_max} exceeds COMPACT_BATCH_ROWS_MAX \
+         {COMPACT_BATCH_ROWS_MAX}"
+    );
+    let compacted_keysets: crate::types::NonNegativeBigint =
+        diesel::select(solvency_sql::compact_keyset_balance_deltas(i32::from(batch_rows_max)))
+            .load_one(connection)
+            .await?;
+    let compacted_keysets = u64::try_from(*compacted_keysets)
+        .unwrap_or_else(|_| unreachable!("NonNegativeBigint is non-negative"));
+    assert!(
+        compacted_keysets <= u64::from(crate::queries::keysets::KEYSET_COUNT_MAX.get()),
+        "compacted keysets {compacted_keysets} exceeded KEYSET_COUNT_MAX"
+    );
+    Ok(compacted_keysets)
 }
 
 type KeysetIssued = solvency_sql::keyset_issued_satoshis<crate::schema::keysets::id>;
