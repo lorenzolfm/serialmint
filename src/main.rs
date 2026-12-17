@@ -10,7 +10,9 @@ mod migrate;
 #[expect(
     clippy::allow_attributes,
     clippy::allow_attributes_without_reason,
+    clippy::doc_markdown,
     clippy::struct_field_names,
+    clippy::trivially_copy_pass_by_ref,
     dead_code,
     reason = "it is generated, and the CLI and tests call the clients"
 )]
@@ -63,6 +65,11 @@ async fn main() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
         crate::commands::Command::AdminRemovePasskeys => {
             let settings = crate::environment::AdminSettings::read()?;
             crate::commands::admin_remove_passkeys(settings).await?;
+            Ok(std::process::ExitCode::SUCCESS)
+        },
+        crate::commands::Command::AdminSyncPermissions => {
+            let settings = crate::environment::AdminSettings::read()?;
+            crate::commands::admin_sync_permissions(settings).await?;
             Ok(std::process::ExitCode::SUCCESS)
         },
         crate::commands::Command::AdminClient(request) => {

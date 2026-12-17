@@ -27,10 +27,12 @@ service AdminService {
   rpc ListCrons(ListCronsRequest) returns (ListCronsResponse);
   rpc RotateKeyset(RotateKeysetRequest) returns (RotateKeysetResponse);
   rpc ListPendingMelts(ListPendingMeltsRequest) returns (ListPendingMeltsResponse);
+  rpc ReconcileStuckMelt(ReconcileStuckMeltRequest) returns (ReconcileStuckMeltResponse);
   rpc ListDeadMessages(ListDeadMessagesRequest) returns (ListDeadMessagesResponse);
   rpc ReviveMessage(ReviveMessageRequest) returns (ReviveMessageResponse);
   rpc ListKeysets(ListKeysetsRequest) returns (ListKeysetsResponse);
   rpc ListAdminLogs(ListAdminLogsRequest) returns (ListAdminLogsResponse);
+  rpc ListAdmins(ListAdminsRequest) returns (ListAdminsResponse);
 }
 
 message SignInRequest {
@@ -68,6 +70,7 @@ message WhoAmIRequest {}
 
 message WhoAmIResponse {
   string public_id = 1;
+  bool password_must_change = 2;
 }
 
 message EnrolTotpRequest {}
@@ -130,6 +133,7 @@ message Permission {
   oneof granter {
     google.protobuf.Empty at_creation = 3;
     GrantedBy granted_by = 7;
+    google.protobuf.Empty host = 8;
   }
   reserved 4, 5;
   Revocation revocation = 6;
@@ -305,6 +309,14 @@ message ListPendingMeltsRequest {
   optional PendingMeltCursor after = 1;
 }
 
+enum OutboxState {
+  OUTBOX_STATE_UNSPECIFIED = 0;
+  OUTBOX_STATE_LIVE = 1;
+  OUTBOX_STATE_DEAD = 2;
+  OUTBOX_STATE_EXPIRED = 3;
+  OUTBOX_STATE_FINISHED = 4;
+}
+
 message PendingMelt {
   int64 id = 1;
   string unit = 2;
@@ -314,12 +326,37 @@ message PendingMelt {
   google.protobuf.Timestamp created_at = 6;
   google.protobuf.Timestamp pending_at = 7;
   google.protobuf.Timestamp expires_at = 8;
+  int64 pay_message_id = 9;
+  OutboxState outbox_state = 10;
+  optional uint32 dead_revivals = 11;
 }
 
 message ListPendingMeltsResponse {
   repeated PendingMelt melts = 1;
   optional PendingMeltCursor next_after = 2;
 }
+
+message SettleStuckMelt {
+  string preimage = 1;
+  optional uint64 fee_paid_satoshis = 2;
+}
+
+message ReconcileStuckMeltRequest {
+  reserved 5;
+  int64 id = 1;
+  string expected_payment_hash = 2;
+  string reason = 3;
+  oneof resolution {
+    SettleStuckMelt settle = 4;
+    uint32 fail_dead_revivals = 8;
+    google.protobuf.Empty fail_expired = 9;
+    google.protobuf.Empty fail_finished = 10;
+  }
+  StepUpProof proof = 6;
+  int64 expected_pay_message_id = 7;
+}
+
+message ReconcileStuckMeltResponse {}
 
 message ListDeadMessagesRequest {
   optional string address = 1;
@@ -391,5 +428,22 @@ message AdminLog {
 
 message ListAdminLogsResponse {
   repeated AdminLog logs = 1;
+  optional int64 next_after = 2;
+}
+
+message ListAdminsRequest {
+  optional int64 after = 1;
+  optional bool active_only = 2;
+}
+
+message Admin {
+  string public_id = 1;
+  string email = 2;
+  google.protobuf.Timestamp created_at = 3;
+  optional google.protobuf.Timestamp deactivated_at = 4;
+}
+
+message ListAdminsResponse {
+  repeated Admin admins = 1;
   optional int64 next_after = 2;
 }

@@ -34,6 +34,12 @@ pub(crate) struct Request {
 }
 
 #[derive(Debug, PartialEq)]
+pub(crate) enum MeltReconcileResolution {
+    Settle { fee_paid_satoshis: database::types::NonNegativeBigint },
+    Fail(features::melt::InactiveDispatch),
+}
+
+#[derive(Debug, PartialEq)]
 pub(crate) enum Action {
     SignIn {
         email: String,
@@ -41,6 +47,10 @@ pub(crate) enum Action {
     SignOut,
     ChangePassword,
     WhoAmI,
+    AdminsList {
+        after: Option<database::types::AdminUserId>,
+        active_only: bool,
+    },
     TotpEnrol,
     TotpConfirm,
     TotpRemove,
@@ -66,7 +76,7 @@ pub(crate) enum Action {
     },
     KeysetsList,
     KeysetsRotate {
-        input_fee_ppk: Option<database::queries::keysets::InputFeePartsPerThousand>,
+        input_fee_ppk: database::queries::keysets::InputFeePartsPerThousand,
     },
     LogsList {
         after: Option<database::types::AdminLogId>,
@@ -74,6 +84,13 @@ pub(crate) enum Action {
     },
     MeltsListPending {
         after: Option<MeltCursor>,
+    },
+    MeltsReconcile {
+        id: database::types::MeltQuoteId,
+        expected_pay_message_id: database::queries::outbox::MessageId,
+        expected_payment_hash: database::queries::mint_quotes::PaymentHash,
+        reason: String,
+        resolution: MeltReconcileResolution,
     },
     MessagesListDead {
         address: Option<String>,
@@ -134,6 +151,7 @@ fn parse_action(words: &[String]) -> Option<Result<Action, String>> {
         "sign-out" => Some(expect_empty("sign-out", tail, Action::SignOut)),
         "change-password" => Some(expect_empty("change-password", tail, Action::ChangePassword)),
         "whoami" => Some(expect_empty("whoami", tail, Action::WhoAmI)),
+        "list" => Some(parse_list_admins(tail)),
         "totp" => Some(parse_totp(tail)),
         "permissions" => Some(parse_permissions(tail)),
         "crons" => Some(parse_crons(tail)),
@@ -158,6 +176,38 @@ fn parse_sign_in(tail: &[String]) -> Result<Action, String> {
         [email] if !email.starts_with('-') => Ok(Action::SignIn { email: email.clone() }),
         _ => Err("usage: serialmint admin sign-in <email>".to_owned()),
     }
+}
+
+fn parse_list_admins(tail: &[String]) -> Result<Action, String> {
+    let mut args = tail.iter();
+    let mut after = None;
+    let mut active_only = false;
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--after" => {
+                if after.is_some() {
+                    return Err("--after specified more than once".to_owned());
+                }
+                let Some(value) = args.next() else {
+                    return Err("--after requires a positive admin id".to_owned());
+                };
+                let raw = parse_i64("--after", value)?;
+                let id = database::types::AdminUserId::from_positive(raw)
+                    .ok_or_else(|| format!("--after {raw}: must be between 1 and {}", i32::MAX))?;
+                after = Some(id);
+            },
+            "--active-only" => {
+                if active_only {
+                    return Err("--active-only specified more than once".to_owned());
+                }
+                active_only = true;
+            },
+            other => {
+                return Err(format!("admin list: unexpected argument {other}"));
+            },
+        }
+    }
+    Ok(Action::AdminsList { after, active_only })
 }
 
 fn parse_totp(tail: &[String]) -> Result<Action, String> {
@@ -278,6 +328,13 @@ fn parse_keysets(tail: &[String]) -> Result<Action, String> {
                     },
                 }
             }
+            let Some(input_fee_ppk) = input_fee_ppk else {
+                return Err(format!(
+                    "--input-fee is required (0..={}); usage: serialmint admin keysets rotate \
+                     --input-fee <ppk> [--unit sat]",
+                    database::queries::keysets::INPUT_FEE_PARTS_PER_THOUSAND_MAX,
+                ));
+            };
             Ok(Action::KeysetsRotate { input_fee_ppk })
         },
         _ => Err("usage: serialmint admin keysets <list|rotate>".to_owned()),
@@ -334,11 +391,16 @@ fn parse_logs(tail: &[String]) -> Result<Action, String> {
 
 fn parse_melts(tail: &[String]) -> Result<Action, String> {
     let Some((sub, args)) = tail.split_first() else {
-        return Err("usage: serialmint admin melts list-pending".to_owned());
+        return Err("usage: serialmint admin melts <list-pending|reconcile> ...".to_owned());
     };
-    if sub != "list-pending" {
-        return Err("usage: serialmint admin melts list-pending".to_owned());
+    match sub.as_str() {
+        "list-pending" => parse_melts_list_pending(args),
+        "reconcile" => parse_melts_reconcile(args),
+        _ => Err("usage: serialmint admin melts <list-pending|reconcile> ...".to_owned()),
     }
+}
+
+fn parse_melts_list_pending(args: &[String]) -> Result<Action, String> {
     let mut index = 0;
     let mut seconds = None;
     let mut nanos = None;
@@ -407,6 +469,169 @@ fn parse_melts(tail: &[String]) -> Result<Action, String> {
         },
     };
     Ok(Action::MeltsListPending { after })
+}
+
+fn parse_melts_reconcile(args: &[String]) -> Result<Action, String> {
+    let mut iter = args.iter();
+    let mut id = None;
+    let mut pay_message_id = None;
+    let mut payment_hash = None;
+    let mut reason = None;
+    let mut settle = false;
+    let mut fail = None;
+    let mut fee_paid = None;
+    while let Some(flag) = iter.next() {
+        match flag.as_str() {
+            "--id" => {
+                if id.is_some() {
+                    return Err("--id specified more than once".to_owned());
+                }
+                let Some(value) = iter.next() else {
+                    return Err("--id requires a melt quote id".to_owned());
+                };
+                let parsed = parse_i64("--id", value)?;
+                id = Some(
+                    database::types::MeltQuoteId::from_positive(parsed)
+                        .ok_or_else(|| format!("--id {value}: must be positive"))?,
+                );
+            },
+            "--pay-message-id" => {
+                if pay_message_id.is_some() {
+                    return Err("--pay-message-id specified more than once".to_owned());
+                }
+                pay_message_id = Some(
+                    iter.next()
+                        .and_then(|value| database::queries::outbox::MessageId::parse(value))
+                        .ok_or_else(|| "--pay-message-id requires a positive id".to_owned())?,
+                );
+            },
+            "--payment-hash" => {
+                if payment_hash.is_some() {
+                    return Err("--payment-hash specified more than once".to_owned());
+                }
+                let Some(value) = iter.next() else {
+                    return Err("--payment-hash requires a 64-character hex hash".to_owned());
+                };
+                payment_hash = Some(
+                    database::queries::mint_quotes::PaymentHash::from_hex(value)
+                        .map_err(|error| format!("--payment-hash {value}: {error}"))?,
+                );
+            },
+            "--reason" => {
+                if reason.is_some() {
+                    return Err("--reason specified more than once".to_owned());
+                }
+                let Some(value) = iter.next() else {
+                    return Err("--reason requires a non-empty explanation".to_owned());
+                };
+                if value.trim().is_empty() {
+                    return Err("--reason must not be empty".to_owned());
+                }
+                let limit = handlers::grpc::admin::RECONCILE_REASON_BYTES_MAX;
+                if value.len() > limit {
+                    return Err(format!("--reason must be at most {limit} bytes"));
+                }
+                reason = Some(value.clone());
+            },
+            "--settle" => {
+                if settle {
+                    return Err("--settle specified more than once".to_owned());
+                }
+                settle = true;
+            },
+            "--fail" => {
+                if fail.is_some() {
+                    return Err("--fail specified more than once".to_owned());
+                }
+                let usage = || "--fail requires dead:<revivals>, expired or finished".to_owned();
+                fail = Some(match iter.next().ok_or_else(usage)?.as_str() {
+                    "finished" => features::melt::InactiveDispatch::Finished,
+                    "expired" => features::melt::InactiveDispatch::Expired,
+                    value => {
+                        let revivals = value
+                            .strip_prefix("dead:")
+                            .ok_or_else(usage)?
+                            .parse::<u32>()
+                            .map_err(|_| usage())?;
+                        features::melt::InactiveDispatch::Dead { revivals }
+                    },
+                });
+            },
+            "--preimage" => {
+                return Err("enter the payment preimage at the secret prompt".to_owned());
+            },
+            "--fee-paid" => {
+                if fee_paid.is_some() {
+                    return Err("--fee-paid specified more than once".to_owned());
+                }
+                let Some(value) = iter.next() else {
+                    return Err("--fee-paid requires a satoshi amount".to_owned());
+                };
+                let parsed = parse_i64("--fee-paid", value)?;
+                fee_paid = Some(
+                    database::types::NonNegativeBigint::try_from(parsed)
+                        .map_err(|error| format!("--fee-paid {value}: {error}"))?,
+                );
+            },
+            other => {
+                return Err(format!("admin melts reconcile: unexpected argument {other}"));
+            },
+        }
+    }
+    let Some(id) = id else {
+        return Err("admin melts reconcile: --id is required".to_owned());
+    };
+    let Some(expected_pay_message_id) = pay_message_id else {
+        return Err("admin melts reconcile: --pay-message-id is required".to_owned());
+    };
+    let Some(expected_payment_hash) = payment_hash else {
+        return Err("admin melts reconcile: --payment-hash is required".to_owned());
+    };
+    let Some(reason) = reason else {
+        return Err("admin melts reconcile: --reason is required".to_owned());
+    };
+    let resolution = match (settle, fail, fee_paid) {
+        (true, None, Some(fee_paid_satoshis)) => {
+            MeltReconcileResolution::Settle { fee_paid_satoshis }
+        },
+        (true, None, None) => {
+            return Err("admin melts reconcile --settle: --fee-paid is required".to_owned());
+        },
+        (false, Some(state), None) => MeltReconcileResolution::Fail(state),
+        (false, Some(_), Some(_)) => {
+            return Err("--fee-paid cannot be used with --fail".to_owned());
+        },
+        (true, Some(_), _) | (false, None, _) => {
+            return Err(
+                "admin melts reconcile: specify exactly one of --settle or --fail".to_owned()
+            );
+        },
+    };
+    Ok(Action::MeltsReconcile {
+        id,
+        expected_pay_message_id,
+        expected_payment_hash,
+        reason,
+        resolution,
+    })
+}
+
+fn fail_resolution(
+    state: features::melt::InactiveDispatch,
+) -> crate::proto::admin::reconcile_stuck_melt_request::Resolution {
+    match state {
+        features::melt::InactiveDispatch::Dead { revivals } => {
+            crate::proto::admin::reconcile_stuck_melt_request::Resolution::FailDeadRevivals(
+                revivals,
+            )
+        },
+        features::melt::InactiveDispatch::Expired => {
+            crate::proto::admin::reconcile_stuck_melt_request::Resolution::FailExpired(())
+        },
+        features::melt::InactiveDispatch::Finished => {
+            crate::proto::admin::reconcile_stuck_melt_request::Resolution::FailFinished(())
+        },
+    }
 }
 
 fn parse_messages(tail: &[String]) -> Result<Action, String> {
@@ -980,8 +1205,48 @@ async fn run_with_io<R: std::io::BufRead, W: std::io::Write, E: std::io::Write>(
                 .map_err(|status| format_status(&status))?
                 .into_inner();
             writeln!(io.out, "public_id: {}", response.public_id)
-                .and_then(|()| io.out.flush())
-                .map_err(|error| format!("stdout: {error}"))
+                .map_err(|error| format!("stdout: {error}"))?;
+            if response.password_must_change {
+                writeln!(
+                    io.out,
+                    "password_must_change: true (run `serialmint admin change-password`)"
+                )
+                .map_err(|error| format!("stdout: {error}"))?;
+            }
+            io.out.flush().map_err(|error| format!("stdout: {error}"))
+        },
+        Action::AdminsList { after, active_only } => {
+            let token = read_session_token(session_file)?;
+            let request = authorized(
+                crate::proto::admin::ListAdminsRequest {
+                    after: after.map(|id| i64::from(*id)),
+                    active_only: active_only.then_some(true),
+                },
+                &token,
+            )?;
+            let response = client
+                .list_admins(request)
+                .await
+                .map_err(|status| format_status(&status))?
+                .into_inner();
+            for admin in response.admins {
+                let created_at = format_timestamp(admin.created_at.as_ref());
+                let status = match admin.deactivated_at.as_ref() {
+                    Some(ts) => format!("deactivated at={}", format_timestamp(Some(ts))),
+                    None => "active".to_owned(),
+                };
+                writeln!(
+                    io.out,
+                    "{} email={} created_at={created_at} {status}",
+                    admin.public_id, admin.email
+                )
+                .map_err(|error| format!("stdout: {error}"))?;
+            }
+            if let Some(next_after) = response.next_after {
+                writeln!(io.out, "next_after: {next_after}")
+                    .map_err(|error| format!("stdout: {error}"))?;
+            }
+            io.out.flush().map_err(|error| format!("stdout: {error}"))
         },
         Action::TotpEnrol => {
             let token = read_session_token(session_file)?;
@@ -1046,6 +1311,7 @@ async fn run_with_io<R: std::io::BufRead, W: std::io::Write, E: std::io::Write>(
                     Some(crate::proto::admin::permission::Granter::AtCreation(())) => {
                         "at_creation".to_owned()
                     },
+                    Some(crate::proto::admin::permission::Granter::Host(())) => "host".to_owned(),
                     Some(crate::proto::admin::permission::Granter::GrantedBy(by)) => {
                         let expiry = match by.expiry {
                             Some(crate::proto::admin::granted_by::Expiry::ExpiresAt(ts)) => {
@@ -1228,25 +1494,23 @@ async fn run_with_io<R: std::io::BufRead, W: std::io::Write, E: std::io::Write>(
             if active_sat.next().is_some() {
                 return Err("server returned more than one active sat keyset".to_owned());
             }
-            let target_fee =
-                input_fee_ppk.unwrap_or(database::queries::keysets::InputFeePartsPerThousand::ZERO);
             let confirmation = io.prompt_line(&format!(
                 "Rotate active sat keyset {} (index {}, fee_ppk={}) to new fee_ppk={}? Type yes \
                  to confirm",
                 active.keyset_id,
                 active.derivation_index,
                 active.input_fee_parts_per_thousand,
-                target_fee.get(),
+                input_fee_ppk.get(),
             ))?;
             if confirmation != "yes" {
                 return Err("keyset rotation aborted".to_owned());
             }
             let proof = prompt_step_up(io)?;
-            let input_fee = if target_fee.get() == 0 {
+            let input_fee = if input_fee_ppk.get() == 0 {
                 crate::proto::admin::rotate_keyset_request::InputFee::Zero(())
             } else {
                 crate::proto::admin::rotate_keyset_request::InputFee::PartsPerThousand(
-                    target_fee.get(),
+                    input_fee_ppk.get(),
                 )
             };
             let request = authorized(
@@ -1328,14 +1592,27 @@ async fn run_with_io<R: std::io::BufRead, W: std::io::Write, E: std::io::Write>(
                 .map_err(|status| format_status(&status))?
                 .into_inner();
             for melt in response.melts {
+                let outbox_state =
+                    match crate::proto::admin::OutboxState::try_from(melt.outbox_state) {
+                        Ok(crate::proto::admin::OutboxState::Live) => "live",
+                        Ok(crate::proto::admin::OutboxState::Dead) => "dead",
+                        Ok(crate::proto::admin::OutboxState::Expired) => "expired",
+                        Ok(crate::proto::admin::OutboxState::Finished) => "finished",
+                        Ok(crate::proto::admin::OutboxState::Unspecified) | Err(_) => "unspecified",
+                    };
+                let revivals = melt
+                    .dead_revivals
+                    .map_or_else(String::new, |count| format!(" dead_revivals={count}"));
                 writeln!(
                     io.out,
-                    "id={} unit={} amount={} fee_reserve={} hash={} pending_at={} expires_at={}",
+                    "id={} unit={} amount={} fee_reserve={} hash={} pay_message_id={} \
+                     outbox_state={outbox_state}{revivals} pending_at={} expires_at={}",
                     melt.id,
                     melt.unit,
                     melt.amount,
                     melt.fee_reserve,
                     melt.payment_hash,
+                    melt.pay_message_id,
                     format_timestamp(melt.pending_at.as_ref()),
                     format_timestamp(melt.expires_at.as_ref()),
                 )
@@ -1353,6 +1630,69 @@ async fn run_with_io<R: std::io::BufRead, W: std::io::Write, E: std::io::Write>(
                 .map_err(|error| format!("stdout: {error}"))?;
             }
             io.out.flush().map_err(|error| format!("stdout: {error}"))
+        },
+        Action::MeltsReconcile {
+            id,
+            expected_pay_message_id,
+            expected_payment_hash,
+            reason,
+            resolution,
+        } => {
+            let token = read_session_token(session_file)?;
+            let summary = match &resolution {
+                MeltReconcileResolution::Settle { fee_paid_satoshis } => {
+                    format!("SETTLE (fee_paid={} sats)", **fee_paid_satoshis)
+                },
+                MeltReconcileResolution::Fail(state) => format!("FAIL (unlock proofs, {state:?})"),
+            };
+            let id = *id;
+            let expected_pay_message_id = *expected_pay_message_id;
+            let hash = expected_payment_hash.to_hex();
+            let confirmation = io.prompt_line(&format!(
+                "Reconcile stuck melt id={id} pay_message_id={expected_pay_message_id} \
+                 payment_hash={hash} as {summary} with reason {reason:?}? Type yes to confirm",
+            ))?;
+            if confirmation != "yes" {
+                return Err("melt reconciliation aborted".to_owned());
+            }
+            let (proto_resolution, verb) = match resolution {
+                MeltReconcileResolution::Settle { fee_paid_satoshis } => {
+                    let secret = io.prompt_secret("Payment preimage (64 lowercase hex digits)")?;
+                    let preimage =
+                        database::queries::melt_quotes::PaymentPreimage::from_hex(&secret)
+                            .map_err(|error| format!("payment preimage: {error}"))?;
+                    if !preimage.matches(expected_payment_hash) {
+                        return Err("payment preimage does not match --payment-hash".to_owned());
+                    }
+                    let settle = crate::proto::admin::SettleStuckMelt {
+                        preimage: preimage.to_hex(),
+                        fee_paid_satoshis: Some((*fee_paid_satoshis).unsigned_abs()),
+                    };
+                    (
+                        crate::proto::admin::reconcile_stuck_melt_request::Resolution::Settle(
+                            settle,
+                        ),
+                        "settled",
+                    )
+                },
+                MeltReconcileResolution::Fail(state) => (fail_resolution(state), "failed"),
+            };
+            let proof = prompt_step_up(io)?;
+            let request = authorized(
+                crate::proto::admin::ReconcileStuckMeltRequest {
+                    id,
+                    expected_pay_message_id,
+                    expected_payment_hash: hash,
+                    reason,
+                    resolution: Some(proto_resolution),
+                    proof: Some(proof),
+                },
+                &token,
+            )?;
+            client.reconcile_stuck_melt(request).await.map_err(|status| format_status(&status))?;
+            writeln!(io.out, "melt {id} {verb}")
+                .and_then(|()| io.out.flush())
+                .map_err(|error| format!("stdout: {error}"))
         },
         Action::MessagesListDead { address, after } => {
             let token = read_session_token(session_file)?;
@@ -1399,6 +1739,97 @@ async fn run_with_io<R: std::io::BufRead, W: std::io::Write, E: std::io::Write>(
 mod tests {
     fn words(items: &[&str]) -> Vec<String> {
         items.iter().map(|item| (*item).to_owned()).collect()
+    }
+
+    #[test]
+    fn reconcile_requires_an_attempt_and_an_explicit_fee_or_inactive_dispatch() {
+        let hash = database::queries::mint_quotes::PaymentHash::new([0xaa; 32]);
+        let hash_hex = hash.to_hex();
+        let args = [
+            "melts",
+            "reconcile",
+            "--id",
+            "42",
+            "--pay-message-id",
+            "17",
+            "--payment-hash",
+            &hash_hex,
+            "--reason",
+            "verified on LND",
+        ];
+        let parse = |args: &[&str]| crate::admin_cli::parse(&words(args)).unwrap();
+        for (tail, resolution) in [
+            (
+                &["--fail", "dead:2"][..],
+                crate::admin_cli::MeltReconcileResolution::Fail(
+                    features::melt::InactiveDispatch::Dead { revivals: 2 },
+                ),
+            ),
+            (
+                &["--fail", "finished"],
+                crate::admin_cli::MeltReconcileResolution::Fail(
+                    features::melt::InactiveDispatch::Finished,
+                ),
+            ),
+            (
+                &["--fail", "expired"],
+                crate::admin_cli::MeltReconcileResolution::Fail(
+                    features::melt::InactiveDispatch::Expired,
+                ),
+            ),
+            (
+                &["--settle", "--fee-paid", "0"],
+                crate::admin_cli::MeltReconcileResolution::Settle {
+                    fee_paid_satoshis: database::types::NonNegativeBigint::try_from(0).unwrap(),
+                },
+            ),
+        ] {
+            assert_eq!(
+                parse(&[&args[..], tail].concat()).unwrap().action,
+                crate::admin_cli::Action::MeltsReconcile {
+                    id: database::types::MeltQuoteId::from_positive(42).unwrap(),
+                    expected_pay_message_id: database::queries::outbox::MessageId::parse("17")
+                        .unwrap(),
+                    expected_payment_hash: hash,
+                    reason: "verified on LND".to_owned(),
+                    resolution,
+                }
+            );
+        }
+        for bad in [
+            &[][..],
+            &["--settle"],
+            &["--fail"],
+            &["--fail", "live"],
+            &["--fail", "dead"],
+            &["--fail", "dead:-1"],
+            &["--fail", "unknown"],
+            &["--settle", "--fail", "finished"],
+            &["--fail", "finished", "--fee-paid", "1"],
+            &["--settle", "--fee-paid", "-1"],
+            &["--settle", "--fee-paid", "9223372036854775808"],
+            &["--settle", "--fee-paid", "1", "--preimage", "secret"],
+            &["--fail", "finished", "--extra"],
+        ] {
+            assert!(parse(&[&args[..], bad].concat()).is_err(), "{bad:?}");
+        }
+        let fail = ["--fail", "finished"];
+        for index in [2, 4, 6, 8] {
+            let mut missing = args.to_vec();
+            drop(missing.drain(index..index + 2));
+            assert!(parse(&[&missing[..], &fail].concat()).is_err());
+        }
+        for (index, value) in
+            [(3, "0"), (5, "0"), (7, "not-hex"), (9, "  "), (9, &"a".repeat(1025))]
+        {
+            let mut invalid = args;
+            invalid[index] = value;
+            assert!(parse(&[&invalid[..], &fail].concat()).is_err());
+        }
+        let mut max = args;
+        let reason = "a".repeat(1024);
+        max[9] = &reason;
+        assert!(parse(&[&max[..], &fail].concat()).is_ok());
     }
 
     #[test]
@@ -1479,6 +1910,38 @@ mod tests {
             crate::admin_cli::parse(&words(&["sign-in", "a@b.c"])).unwrap().unwrap().action,
             crate::admin_cli::Action::SignIn { email: "a@b.c".to_owned() }
         );
+        assert_eq!(
+            crate::admin_cli::parse(&words(&["list", "--after", "42", "--active-only"]))
+                .unwrap()
+                .unwrap()
+                .action,
+            crate::admin_cli::Action::AdminsList {
+                after: Some(database::types::AdminUserId::from_positive(42).unwrap()),
+                active_only: true,
+            }
+        );
+        assert_eq!(
+            crate::admin_cli::parse(&words(&["list", "--active-only", "--after", "42"]))
+                .unwrap()
+                .unwrap()
+                .action,
+            crate::admin_cli::Action::AdminsList {
+                after: Some(database::types::AdminUserId::from_positive(42).unwrap()),
+                active_only: true,
+            }
+        );
+        assert!(crate::admin_cli::parse(&words(&["list", "--after"])).unwrap().is_err());
+        assert!(
+            crate::admin_cli::parse(&words(&["list", "--after", "1", "--after", "2"]))
+                .unwrap()
+                .is_err()
+        );
+        assert!(
+            crate::admin_cli::parse(&words(&["list", "--active-only", "--active-only"]))
+                .unwrap()
+                .is_err()
+        );
+        assert!(crate::admin_cli::parse(&words(&["list", "extra"])).unwrap().is_err());
         assert!(crate::admin_cli::parse(&words(&["sign-in", "-x"])).unwrap().is_err());
         assert!(crate::admin_cli::parse(&words(&["sign-in"])).unwrap().is_err());
 
@@ -1639,71 +2102,67 @@ mod tests {
             "--unit",
             "sat",
             "--input-fee",
-            "100",
+            "100000",
         ]))
         .unwrap()
         .unwrap();
         assert_eq!(
             rotate.action,
             crate::admin_cli::Action::KeysetsRotate {
-                input_fee_ppk: Some(
-                    database::queries::keysets::InputFeePartsPerThousand::new(100).unwrap()
-                ),
+                input_fee_ppk: database::queries::keysets::InputFeePartsPerThousand::new(100_000)
+                    .unwrap(),
+            }
+        );
+        let rotate_zero =
+            crate::admin_cli::parse(&words(&["keysets", "rotate", "--input-fee", "0"]))
+                .unwrap()
+                .unwrap();
+        assert_eq!(
+            rotate_zero.action,
+            crate::admin_cli::Action::KeysetsRotate {
+                input_fee_ppk: database::queries::keysets::InputFeePartsPerThousand::ZERO,
             }
         );
         let rotate_swapped = crate::admin_cli::parse(&words(&[
             "keysets",
             "rotate",
             "--input-fee",
-            "100",
+            "100000",
             "--unit",
             "sat",
         ]))
         .unwrap()
         .unwrap();
         assert_eq!(rotate_swapped.action, rotate.action);
+        let missing_fee =
+            crate::admin_cli::parse(&words(&["keysets", "rotate"])).unwrap().unwrap_err();
+        assert!(missing_fee.contains("--input-fee"), "{missing_fee}");
+        assert!(missing_fee.contains("0..=100000"), "{missing_fee}");
+        let missing_fee_with_unit =
+            crate::admin_cli::parse(&words(&["keysets", "rotate", "--unit", "sat"]))
+                .unwrap()
+                .unwrap_err();
+        assert!(missing_fee_with_unit.contains("--input-fee"), "{missing_fee_with_unit}");
+        assert!(missing_fee_with_unit.contains("0..=100000"), "{missing_fee_with_unit}");
         assert!(crate::admin_cli::parse(&words(&["keysets"])).unwrap().is_err());
         assert!(crate::admin_cli::parse(&words(&["keysets", "bad"])).unwrap().is_err());
-        assert!(
-            crate::admin_cli::parse(&words(&["keysets", "rotate", "--unit", "usd"]))
-                .unwrap()
-                .is_err()
-        );
-        assert!(
-            crate::admin_cli::parse(&words(&[
-                "keysets", "rotate", "--unit", "sat", "--unit", "sat",
-            ]))
-            .unwrap()
-            .is_err()
-        );
-        assert!(
-            crate::admin_cli::parse(&words(&["keysets", "rotate", "--unit"])).unwrap().is_err()
-        );
-        assert!(
-            crate::admin_cli::parse(&words(&["keysets", "rotate", "--input-fee"]))
-                .unwrap()
-                .is_err()
-        );
-        assert!(
-            crate::admin_cli::parse(&words(&["keysets", "rotate", "--input-fee", "100001"]))
-                .unwrap()
-                .is_err()
-        );
-        assert!(
-            crate::admin_cli::parse(&words(&[
-                "keysets",
-                "rotate",
-                "--input-fee",
-                "10",
-                "--input-fee",
-                "20",
-            ]))
-            .unwrap()
-            .is_err()
-        );
-        assert!(
-            crate::admin_cli::parse(&words(&["keysets", "rotate", "--extra"])).unwrap().is_err()
-        );
+        for (args, expected) in [
+            (&["--input-fee", "0", "--unit", "usd"][..], "only sat is supported"),
+            (
+                &["--input-fee", "0", "--unit", "sat", "--unit", "sat"],
+                "--unit specified more than once",
+            ),
+            (&["--input-fee", "0", "--unit"], "--unit requires a unit"),
+            (&["--input-fee", "0", "--extra"], "unexpected argument --extra"),
+            (&["--input-fee"], "--input-fee requires parts per thousand"),
+            (&["--input-fee", "-1"], "--input-fee -1"),
+            (&["--input-fee", "100001"], "exceeds maximum 100000"),
+            (&["--input-fee", "10", "--input-fee", "20"], "--input-fee specified more than once"),
+        ] {
+            let args = [&["keysets", "rotate"][..], args].concat();
+            let error = crate::admin_cli::parse(&words(&args)).unwrap().unwrap_err();
+            assert!(error.contains(expected), "{args:?}: {error}");
+        }
 
         assert!(crate::admin_cli::parse(&words(&["logs"])).unwrap().is_err());
         assert!(crate::admin_cli::parse(&words(&["logs", "bad"])).unwrap().is_err());
@@ -1898,7 +2357,6 @@ mod tests {
                 .unwrap()
                 .is_err()
         );
-
         assert_eq!(
             crate::admin_cli::parse(&words(&[
                 "messages",
@@ -2214,6 +2672,32 @@ mod tests {
         Ok((String::from_utf8(out).unwrap(), String::from_utf8(prompt).unwrap()))
     }
 
+    async fn add_admin_page(pool: &database::Pool) {
+        use seal::Seal as _;
+
+        let cipher = seal::testing::cipher();
+        let indexes = blind_index::testing::indexes();
+        let hasher = password::Hasher::new(std::num::NonZeroU8::MIN);
+        let hash = hasher.slot().unwrap().hash(&password::Password::generate().unwrap()).unwrap();
+        let host = database::queries::admin_users::Host::try_from("test".to_owned()).unwrap();
+        let page = pool.write(async move |connection| {
+            for index in 1..=database::queries::admin_users::PAGE_ROWS.get() {
+                let email = format!("admin{index}@example.com");
+                let tag =
+                    database::queries::admin_users::EmailBlindIndex::generate(&indexes, &email);
+                let sealed = cipher.seal(email.as_str()).unwrap();
+                let made =
+                    database::queries::admin_users::create(connection, &sealed, &tag, &hash, &host)
+                        .await?;
+                if index == 1 {
+                    database::queries::admin_users::deactivate(connection, made.id).await?;
+                }
+            }
+            Ok(())
+        });
+        database::within(database::Budget::of(1), page).await.unwrap();
+    }
+
     #[tokio::test]
     async fn end_to_end_solo_bootstrap_cli_workflow_and_secret_safety() {
         let served = crate::testing::Served::start().await.unwrap();
@@ -2249,6 +2733,7 @@ mod tests {
             panic!("expected Created");
         };
         let expected_public_id = (*created.public_id).to_string();
+        add_admin_page(&pool).await;
         close_pool.close();
 
         let session_path =
@@ -2266,6 +2751,12 @@ mod tests {
         assert!(out.contains("signed in"), "{out}");
         assert!(out.contains("password_must_change: true"), "{out}");
         assert!(!out.contains(&initial_password), "{out}");
+        let (early_whoami, _) = run_cli(endpoint, &session_path, &["whoami"], "").await.unwrap();
+        assert!(
+            early_whoami.contains(&format!("public_id: {expected_public_id}")),
+            "{early_whoami}"
+        );
+        assert!(early_whoami.contains("password_must_change: true"), "{early_whoami}");
         let saved_token = std::fs::read_to_string(&session_path).unwrap().trim().to_owned();
         assert_ne!(saved_token, "");
         assert!(!out.contains(&saved_token), "{out}");
@@ -2310,6 +2801,39 @@ mod tests {
         assert!(out.contains("ListAdminLogs"), "{out}");
         assert!(out.contains(" at_creation"), "{out}");
 
+        let preimage = database::queries::melt_quotes::PaymentPreimage::new([0x42; 32]);
+        let hash = preimage.payment_hash().to_hex();
+        let settle = [
+            "melts",
+            "reconcile",
+            "--id",
+            "7",
+            "--pay-message-id",
+            "17",
+            "--payment-hash",
+            &hash,
+            "--reason",
+            "verified on LND",
+            "--settle",
+            "--fee-paid",
+            "0",
+        ];
+        let wrong = "ab".repeat(32);
+        let mismatch = run_cli(endpoint, &session_path, &settle, &format!("yes\n{wrong}\n"))
+            .await
+            .unwrap_err();
+        assert!(mismatch.contains("does not match --payment-hash"), "{mismatch}");
+        assert!(!mismatch.contains(&wrong));
+        let missing = run_cli(
+            endpoint,
+            &session_path,
+            &settle,
+            &format!("yes\n{}\n{new_password}\n\n", preimage.to_hex()),
+        )
+        .await
+        .unwrap_err();
+        assert!(missing.contains(handlers::grpc::admin::NO_MELT_QUOTE), "{missing}");
+        assert!(!missing.contains(&preimage.to_hex()));
         let (out, _) = run_cli(endpoint, &session_path, &["totp", "enrol"], "").await.unwrap();
         let uri = out.trim().strip_prefix("otpauth_uri: ").unwrap().to_owned();
         let totp_secret = totp::testing::secret_of_uri(&uri);
@@ -2328,6 +2852,8 @@ mod tests {
         assert!(out.contains("totp confirmed"), "{out}");
         assert!(!out.contains(new_password), "{out}");
         assert!(!out.contains(&confirm_code), "{out}");
+        let recovery_code =
+            out.lines().skip(1).find_map(|line| line.strip_prefix("  ")).unwrap().to_owned();
 
         let (out, _) = run_cli(endpoint, &session_path, &["crons", "list"], "").await.unwrap();
         let first_cron_key =
@@ -2351,8 +2877,15 @@ mod tests {
         let initial_keyset_id =
             out.lines().next().unwrap().split_whitespace().next().unwrap().to_owned();
 
-        let aborted =
+        let missing_fee =
             run_cli(endpoint, &session_path, &["keysets", "rotate"], "no\n").await.unwrap_err();
+        assert!(missing_fee.contains("--input-fee"), "{missing_fee}");
+        assert!(missing_fee.contains("0..=100000"), "{missing_fee}");
+
+        let aborted =
+            run_cli(endpoint, &session_path, &["keysets", "rotate", "--input-fee", "0"], "no\n")
+                .await
+                .unwrap_err();
         assert!(aborted.contains("aborted"), "{aborted}");
 
         let next_step = totp::Step::new(now_step.get() + 1);
@@ -2366,14 +2899,29 @@ mod tests {
         .await
         .unwrap();
         assert!(prompt.contains(&initial_keyset_id), "{prompt}");
+        assert!(prompt.contains("(index 0, fee_ppk=0) to new fee_ppk=50?"), "{prompt}");
         assert!(out.contains("rotated to "), "{out}");
         assert!(out.contains("index=1 fee_ppk=50"), "{out}");
         assert!(!out.contains(new_password), "{out}");
         assert!(!out.contains(&rotate_code), "{out}");
 
+        let (out, prompt) = run_cli(
+            endpoint,
+            &session_path,
+            &["keysets", "rotate", "--input-fee", "0"],
+            &format!("yes\n{new_password}\n{recovery_code}\n"),
+        )
+        .await
+        .unwrap();
+        assert!(prompt.contains("(index 1, fee_ppk=50) to new fee_ppk=0?"), "{prompt}");
+        assert!(out.contains("rotated to "), "{out}");
+        assert!(out.contains("index=2 fee_ppk=0"), "{out}");
+        assert!(!out.contains(new_password), "{out}");
+        assert!(!out.contains(&recovery_code), "{out}");
+
         let (out, _) = run_cli(endpoint, &session_path, &["keysets", "list"], "").await.unwrap();
-        assert!(out.contains("state=active"), "{out}");
-        assert!(out.contains("state=inactive"), "{out}");
+        assert!(out.contains("index=2 fee_ppk=0 state=active"), "{out}");
+        assert!(out.contains("index=1 fee_ppk=50 state=inactive"), "{out}");
         assert!(out.contains("deactivated_at="), "{out}");
         let rotated_keyset_id = out
             .lines()
@@ -2384,7 +2932,9 @@ mod tests {
             .unwrap()
             .to_owned();
         assert_ne!(rotated_keyset_id, initial_keyset_id);
-        let parsed = crate::admin_cli::parse(&words(&["keysets", "rotate"])).unwrap().unwrap();
+        let parsed = crate::admin_cli::parse(&words(&["keysets", "rotate", "--input-fee", "0"]))
+            .unwrap()
+            .unwrap();
         let mut abort_stdin = std::io::Cursor::new(b"no\n".as_slice());
         let mut abort_out = Vec::new();
         let mut abort_prompt = Vec::new();
@@ -2478,12 +3028,59 @@ mod tests {
         let (out, _) =
             run_cli(endpoint, &session_path, &["melts", "list-pending"], "").await.unwrap();
         assert_eq!(out, "");
+        let aborted_reconcile = run_cli(
+            endpoint,
+            &session_path,
+            &[
+                "melts",
+                "reconcile",
+                "--id",
+                "7",
+                "--pay-message-id",
+                "17",
+                "--payment-hash",
+                &"aa".repeat(32),
+                "--reason",
+                "verified on LND",
+                "--fail",
+                "finished",
+            ],
+            "no\n",
+        )
+        .await
+        .unwrap_err();
+        assert!(aborted_reconcile.contains("aborted"), "{aborted_reconcile}");
         let (out, _) =
             run_cli(endpoint, &session_path, &["messages", "list-dead"], "").await.unwrap();
         assert_eq!(out, "");
         assert!(
             run_cli(endpoint, &session_path, &["messages", "revive", "999999"], "").await.is_err()
         );
+
+        let (out, _) = run_cli(endpoint, &session_path, &["list"], "").await.unwrap();
+        assert!(out.contains(&expected_public_id), "{out}");
+        assert!(out.contains("email=solo@example.com"), "{out}");
+        assert!(out.contains("email=admin1@example.com"), "{out}");
+        assert!(out.contains("deactivated at="), "{out}");
+        let page_size = database::queries::admin_users::PAGE_ROWS.get();
+        assert_eq!(out.lines().count(), usize::from(page_size) + 1);
+        let cursor = out.lines().last().unwrap().strip_prefix("next_after: ").unwrap();
+        let (last, _) =
+            run_cli(endpoint, &session_path, &["list", "--after", cursor], "").await.unwrap();
+        assert_eq!(last.lines().count(), 1);
+        let last_email = format!("email=admin{page_size}@example.com");
+        assert!(last.contains(&last_email));
+        assert!(!out.contains(&last_email));
+        let (active_out, _) =
+            run_cli(endpoint, &session_path, &["list", "--active-only"], "").await.unwrap();
+        assert!(active_out.contains("email=solo@example.com"), "{active_out}");
+        assert_eq!(active_out.lines().count(), usize::from(page_size));
+        assert!(active_out.contains(&last_email));
+        assert!(!active_out.contains("deactivated"));
+        assert!(!active_out.contains("next_after:"));
+        let bad_after =
+            run_cli(endpoint, &session_path, &["list", "--after", "0"], "").await.unwrap_err();
+        assert!(bad_after.contains("after"), "{bad_after}");
 
         let (out, _) = run_cli(endpoint, &session_path, &["sign-out"], "").await.unwrap();
         assert!(out.contains("signed out"), "{out}");
