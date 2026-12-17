@@ -33,6 +33,7 @@ service AdminService {
   rpc ListKeysets(ListKeysetsRequest) returns (ListKeysetsResponse);
   rpc ListAdminLogs(ListAdminLogsRequest) returns (ListAdminLogsResponse);
   rpc ListAdmins(ListAdminsRequest) returns (ListAdminsResponse);
+  rpc ResolvePendingMelt(ResolvePendingMeltRequest) returns (ResolvePendingMeltResponse);
   rpc GetSolvency(GetSolvencyRequest) returns (GetSolvencyResponse);
 }
 
@@ -330,6 +331,8 @@ message PendingMelt {
   int64 pay_message_id = 9;
   OutboxState outbox_state = 10;
   optional uint32 dead_revivals = 11;
+  string quote_digest = 12;
+  uint32 state_version = 13;
 }
 
 message ListPendingMeltsResponse {
@@ -373,6 +376,7 @@ message DeadMessage {
   uint32 revivals = 6;
   string last_error = 7;
   optional google.protobuf.Timestamp expires_at = 8;
+  string payload = 9;
 }
 
 message ListDeadMessagesResponse {
@@ -449,6 +453,31 @@ message ListAdminsResponse {
   optional int64 next_after = 2;
 }
 
+message ResolvePendingMeltRequest {
+  reserved 4;
+  string quote_digest = 1;
+  uint32 expected_state_version = 2;
+  oneof resolution {
+    SettleStuckMelt settle = 3;
+    uint32 fail_dead_revivals = 6;
+    google.protobuf.Empty fail_expired = 7;
+    google.protobuf.Empty fail_finished = 8;
+  }
+  StepUpProof proof = 5;
+  string reason = 9;
+}
+
+message ResolvePendingMeltSettled {
+  uint32 change_count = 1;
+}
+
+message ResolvePendingMeltResponse {
+  oneof outcome {
+    ResolvePendingMeltSettled settled = 1;
+    google.protobuf.Empty failed = 2;
+  }
+}
+
 message GetSolvencyRequest {}
 
 message KeysetSolvency {
@@ -477,14 +506,18 @@ message LndBalances {
 
 message GetSolvencyResponse {
   repeated KeysetSolvency keysets = 1;
-  repeated KeysetLedgerAnomaly ledger_anomalies = 2;
-  uint64 total_outstanding_satoshis = 3;
-  uint64 paid_unminted_satoshis = 4;
-  uint64 pending_melt_amount_satoshis = 5;
-  uint64 pending_melt_fee_reserve_satoshis = 6;
-  uint64 total_liabilities_satoshis = 7;
-  LndBalances lnd_balances = 8;
-  uint64 total_reserves_satoshis = 9;
-  bool solvent = 10;
-  uint64 deficit_satoshis = 11;
+  uint64 total_outstanding_satoshis = 2;
+  repeated KeysetLedgerAnomaly ledger_anomalies = 3;
+  oneof channel_balance {
+    uint64 satoshis = 4;
+    google.protobuf.Empty unavailable = 5;
+  }
+  uint64 paid_unminted_satoshis = 6;
+  uint64 pending_melt_amount_satoshis = 7;
+  uint64 pending_melt_fee_reserve_satoshis = 8;
+  uint64 total_liabilities_satoshis = 9;
+  LndBalances lnd_balances = 10;
+  uint64 total_reserves_satoshis = 11;
+  bool solvent = 12;
+  uint64 deficit_satoshis = 13;
 }

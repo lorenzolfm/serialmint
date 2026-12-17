@@ -691,6 +691,15 @@ pub trait Lightning: Send + Sync + 'static {
     >;
 }
 
+async fn admin_reserve_balances(
+    request: impl Future<Output = Result<features::solvency::LndBalances, LightningError>>,
+) -> Result<features::solvency::LndBalances, features::solvency::ReserveBalanceError> {
+    tokio::time::timeout(PROBE_TIMEOUT, request)
+        .await
+        .map_err(|_| features::solvency::ReserveBalanceError::new("reserve balances timed out"))?
+        .map_err(|error| features::solvency::ReserveBalanceError::new(error.to_string()))
+}
+
 #[derive(Debug)]
 struct PinnedCertificateVerifier {
     pinned: LndTlsCertificate,
@@ -1472,11 +1481,7 @@ impl Lightning for LndClient {
 
 impl features::solvency::ReserveBalance for LndClient {
     fn reserve_balances(&self) -> features::solvency::ReserveBalanceFuture<'_> {
-        Box::pin(async move {
-            Lightning::reserve_balances(self)
-                .await
-                .map_err(|error| features::solvency::ReserveBalanceError::new(error.to_string()))
-        })
+        Box::pin(admin_reserve_balances(Lightning::reserve_balances(self)))
     }
 }
 
@@ -2086,11 +2091,7 @@ impl Lightning for FakeLightning {
 #[cfg(feature = "testing")]
 impl features::solvency::ReserveBalance for FakeLightning {
     fn reserve_balances(&self) -> features::solvency::ReserveBalanceFuture<'_> {
-        Box::pin(async move {
-            Lightning::reserve_balances(self)
-                .await
-                .map_err(|error| features::solvency::ReserveBalanceError::new(error.to_string()))
-        })
+        Box::pin(admin_reserve_balances(Lightning::reserve_balances(self)))
     }
 }
 
@@ -2120,6 +2121,15 @@ mod tests {
     use base64::Engine as _;
     use rustls::client::danger::ServerCertVerifier as _;
     use rustls::pki_types::pem::PemObject as _;
+
+    #[tokio::test(start_paused = true)]
+    async fn admin_reserve_balances_bounds_a_stalled_request() {
+        let start = tokio::time::Instant::now();
+        let request = std::future::pending();
+        let result = crate::lightning::admin_reserve_balances(request).await;
+        assert_eq!(start.elapsed(), crate::lightning::PROBE_TIMEOUT);
+        assert_eq!(result.unwrap_err().to_string(), "reserve balances timed out");
+    }
 
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum SubscribeMode {

@@ -2092,10 +2092,21 @@ pub enum ReconcileResolution {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MeltAttempt {
+    ById {
+        id: database::types::MeltQuoteId,
+        expected_pay_message_id: database::queries::outbox::MessageId,
+        expected_payment_hash: database::queries::mint_quotes::PaymentHash,
+    },
+    ByDigest {
+        quote_digest: database::queries::mint_quotes::QuoteDigest,
+        expected_state_version: database::types::PositiveInteger,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ReconcileStuckMelt {
-    pub id: database::types::MeltQuoteId,
-    pub expected_pay_message_id: database::queries::outbox::MessageId,
-    pub expected_payment_hash: database::queries::mint_quotes::PaymentHash,
+    pub attempt: MeltAttempt,
     pub resolution: ReconcileResolution,
 }
 
@@ -2188,7 +2199,16 @@ async fn reconcile_stuck_melt_in_transaction(
     fresh: &crate::admin_step_up::Fresh,
     reconcile: ReconcileStuckMelt,
 ) -> Result<std::ops::ControlFlow<SignChangeError, ReconcileStuckMeltOutcome>, database::Error> {
-    let permission = crate::admin_permissions::Permission::RECONCILE_STUCK_MELT;
+    let (permission, step_up) = match reconcile.attempt {
+        MeltAttempt::ById { .. } => (
+            crate::admin_permissions::Permission::RECONCILE_STUCK_MELT,
+            database::queries::admin_user_auth_attempts::StepUp::ReconcileStuckMelt,
+        ),
+        MeltAttempt::ByDigest { .. } => (
+            crate::admin_permissions::Permission::RESOLVE_PENDING_MELT,
+            database::queries::admin_user_auth_attempts::StepUp::ResolvePendingMelt,
+        ),
+    };
     let rechecked =
         match crate::admin_permissions::fresh_admin(connection, digest, fresh, permission).await? {
             std::ops::ControlFlow::Continue(rechecked) => rechecked,
@@ -2198,7 +2218,6 @@ async fn reconcile_stuck_melt_in_transaction(
                 )));
             },
         };
-    let step_up = database::queries::admin_user_auth_attempts::StepUp::ReconcileStuckMelt;
     let passed = match crate::admin_step_up::judge(connection, &rechecked, step_up).await? {
         std::ops::ControlFlow::Continue(passed) => passed,
         std::ops::ControlFlow::Break(refused) => {
@@ -2207,12 +2226,21 @@ async fn reconcile_stuck_melt_in_transaction(
             )));
         },
     };
-    let Some(quote) =
-        database::queries::melt_quotes::find_by_id_for_update(connection, reconcile.id).await?
-    else {
+    let quote = match reconcile.attempt {
+        MeltAttempt::ById { id, .. } => {
+            database::queries::melt_quotes::find_by_id_for_update(connection, id).await?
+        },
+        MeltAttempt::ByDigest { quote_digest, .. } => {
+            database::queries::melt_quotes::find_by_digest_for_update(connection, quote_digest)
+                .await?
+        },
+    };
+    let Some(quote) = quote else {
         return Ok(std::ops::ControlFlow::Continue(ReconcileStuckMeltOutcome::NotFound));
     };
-    if quote.payment_hash() != reconcile.expected_payment_hash {
+    if let MeltAttempt::ById { expected_payment_hash, .. } = reconcile.attempt
+        && quote.payment_hash() != expected_payment_hash
+    {
         return Ok(std::ops::ControlFlow::Continue(ReconcileStuckMeltOutcome::PaymentHashMismatch));
     }
     let pay_message_id = match quote.state() {
@@ -2226,7 +2254,17 @@ async fn reconcile_stuck_melt_in_transaction(
             pay_message_id
         },
     };
-    if pay_message_id != reconcile.expected_pay_message_id {
+    let same_attempt = match reconcile.attempt {
+        MeltAttempt::ById { id, expected_pay_message_id, .. } => {
+            assert_eq!(quote.id(), id);
+            pay_message_id == expected_pay_message_id
+        },
+        MeltAttempt::ByDigest { quote_digest, expected_state_version } => {
+            assert_eq!(quote.quote_digest(), quote_digest);
+            quote.state_version() == (*expected_state_version).unsigned_abs()
+        },
+    };
+    if !same_attempt {
         return Ok(std::ops::ControlFlow::Continue(ReconcileStuckMeltOutcome::AttemptChanged));
     }
     match reconcile.resolution {

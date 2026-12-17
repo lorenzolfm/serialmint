@@ -143,8 +143,14 @@ melts and dead outbox messages over the admin gRPC API:
 | --- | --- |
 | `serialmint admin melts list-pending` | List pending melts with outbox ID and state. |
 | `serialmint admin melts reconcile` | Settle or unlock a verified attempt with step-up. |
+| `serialmint admin melts resolve` | Resolve by quote digest and state version with step-up. |
+| `serialmint admin solvency` | Show keyset liabilities, anomalies and local channel balance. |
 | `serialmint admin messages list-dead` | List dead outbox messages (`--address` filter). |
 | `serialmint admin messages revive <id>` | Revive a dead outbox message for retry. |
+
+The `GetSolvency` permission grants access to `admin solvency`. The ledger snapshot and the
+Lightning balance are sampled separately. If LND is unavailable, the report still shows the
+ledger. Treat an unavailable balance or a ledger anomaly as a reason to investigate.
 
 ### Day-2 Runbooks
 
