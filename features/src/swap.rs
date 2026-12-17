@@ -31,11 +31,6 @@ pub type SwapBatch<T> =
 pub type QueryBatch<T> =
     database::queries::BoundedBatch<T, { crate::keysets::ARRAY_LENGTH_MAX_USIZE }>;
 
-type KeysetLookupBatch = database::queries::NonEmptyBatch<
-    database::queries::keysets::KeysetIdV2,
-    { database::queries::keysets::KEYSET_COUNT_MAX_USIZE },
->;
-
 #[derive(Debug, Clone, PartialEq)]
 pub struct ProofInput {
     pub amount: database::queries::Denomination,
@@ -58,6 +53,20 @@ pub struct IssuedSignature {
     pub keyset_id: database::queries::keysets::KeysetIdV2,
     pub blinded_signature: cashu::Point,
     pub dleq: cashu::DleqProof,
+}
+
+impl IssuedSignature {
+    #[must_use]
+    pub(crate) fn from_stored(
+        signature: &database::queries::blind_signatures::StoredBlindSignature,
+    ) -> Self {
+        Self {
+            amount: signature.amount(),
+            keyset_id: signature.keyset_id(),
+            blinded_signature: signature.blinded_signature(),
+            dleq: signature.dleq(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -111,6 +120,18 @@ struct StagedInput {
     witness: Option<database::queries::proofs::ProofWitness>,
 }
 
+impl StagedInput {
+    fn as_input_to_verify(&self) -> InputToVerify<'_> {
+        InputToVerify {
+            amount: self.amount,
+            keyset_id: self.keyset_id.get(),
+            secret: &self.secret,
+            signature: self.signature,
+            witness: self.witness.as_ref(),
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct StagedOutput {
     amount: database::queries::Denomination,
@@ -122,7 +143,7 @@ pub struct StagedSwap {
     inputs: SwapBatch<StagedInput>,
     outputs: SwapBatch<StagedOutput>,
     hashed_secrets: SwapBatch<cashu::Point>,
-    distinct_keyset_ids: KeysetLookupBatch,
+    distinct_keyset_ids: crate::keysets::KeysetLookupBatch,
     input_sum: u64,
     output_sum: u64,
 }
@@ -247,8 +268,8 @@ pub fn stage(
         .unwrap_or_else(|_| unreachable!("staged_outputs came from SwapBatch"));
     let hashed_secrets = SwapBatch::try_from_vec(hashed_secrets)
         .unwrap_or_else(|_| unreachable!("hashed_secrets came from SwapBatch"));
-    let distinct_keyset_ids =
-        KeysetLookupBatch::try_from_vec(distinct_keyset_ids).unwrap_or_else(|_| {
+    let distinct_keyset_ids = crate::keysets::KeysetLookupBatch::try_from_vec(distinct_keyset_ids)
+        .unwrap_or_else(|_| {
             unreachable!("distinct_keyset_ids is non-empty and bounded by 2 * ARRAY_LENGTH_MAX")
         });
 
@@ -267,22 +288,8 @@ async fn resolve_keysets(
     mint_keys: &crate::keysets::MintKeys,
     staged: &StagedSwap,
 ) -> Result<ResolveOutcome, database::Error> {
-    let (cached, missing) = mint_keys.cached_metadata(&staged.distinct_keyset_ids);
-    let keysets = if missing.is_empty() {
-        cached
-    } else {
-        let missing = KeysetLookupBatch::try_from_vec(missing).unwrap_or_else(|_| {
-            unreachable!("missing is a non-empty subset of distinct_keyset_ids")
-        });
-        let loaded = database
-            .read(async move |connection| {
-                database::queries::keysets::find_by_keyset_ids(connection, &missing).await
-            })
-            .await?;
-        mint_keys.cache_metadata(&loaded);
-        let (refreshed, _) = mint_keys.cached_metadata(&staged.distinct_keyset_ids);
-        refreshed
-    };
+    let keysets =
+        crate::keysets::resolve_metadata(database, mint_keys, &staged.distinct_keyset_ids).await?;
 
     let mut input_fees = Vec::with_capacity(staged.inputs.len());
     let mut input_keysets: Vec<crate::keysets::CachedKeyset> =
@@ -468,27 +475,57 @@ pub(crate) fn available_batch_workers(item_count: usize) -> BatchWorkers {
     workers
 }
 
-fn verify_input_chunk(
-    inputs: &[StagedInput],
+pub(crate) type DerivedKeysetCache = std::collections::HashMap<
+    database::queries::keysets::KeysetIdV2,
+    std::sync::Arc<crate::keysets::DerivedKeyset>,
+>;
+
+#[derive(Clone, Copy)]
+pub(crate) struct InputToVerify<'a> {
+    pub(crate) amount: database::queries::Denomination,
+    pub(crate) keyset_id: cashu::KeysetId,
+    pub(crate) secret: &'a database::queries::proofs::HashedProofSecret,
+    pub(crate) signature: cashu::Point,
+    pub(crate) witness: Option<&'a database::queries::proofs::ProofWitness>,
+}
+
+pub(crate) fn derive_input_keysets(
+    mint_keys: &crate::keysets::MintKeys,
+    input_keysets: &SwapBatch<crate::keysets::CachedKeyset>,
+) -> Result<DerivedKeysetCache, crate::keysets::KeysetDerivationError> {
+    let mut derived_cache = DerivedKeysetCache::new();
+    for keyset in input_keysets.iter() {
+        if let std::collections::hash_map::Entry::Vacant(vacant) =
+            derived_cache.entry(keyset.keyset_id())
+        {
+            let derived = mint_keys.cached_keyset_for(keyset)?;
+            vacant.insert(derived);
+        }
+    }
+    assert!(!derived_cache.is_empty());
+    assert!(derived_cache.len() <= input_keysets.len());
+    Ok(derived_cache)
+}
+
+pub(crate) fn verify_bdhke_slice<T>(
+    inputs: &[T],
     input_keysets: &[crate::keysets::CachedKeyset],
-    derived_cache: &std::collections::HashMap<
-        database::queries::keysets::KeysetIdV2,
-        std::sync::Arc<crate::keysets::DerivedKeyset>,
-    >,
+    derived_cache: &DerivedKeysetCache,
+    extract: impl Fn(&T) -> InputToVerify<'_>,
 ) -> bool {
     assert!(!inputs.is_empty());
     assert!(inputs.len() <= crate::keysets::ARRAY_LENGTH_MAX_USIZE);
     assert_eq!(inputs.len(), input_keysets.len());
+    assert!(!derived_cache.is_empty());
     for (staged_input, keyset) in inputs.iter().zip(input_keysets.iter()) {
+        let input = extract(staged_input);
+        assert_eq!(input.keyset_id, keyset.keyset_id().get());
         let derived = &derived_cache[&keyset.keyset_id()];
-        let secret_key = derived.secret_key(staged_input.amount);
-        let hashed_secret = staged_input.secret.hashed_secret();
+        let secret_key = derived.secret_key(input.amount);
+        let hashed_secret = input.secret.hashed_secret();
         if cashu::verify_point(
             secret_key,
-            cashu::PointSignature {
-                hashed_secret: &hashed_secret,
-                signature: &staged_input.signature,
-            },
+            cashu::PointSignature { hashed_secret: &hashed_secret, signature: &input.signature },
         )
         .is_err()
         {
@@ -496,6 +533,66 @@ fn verify_input_chunk(
         }
     }
     true
+}
+
+pub(crate) fn build_spending_condition_inputs<'a, T>(
+    inputs: &'a SwapBatch<T>,
+    extract: impl Fn(&'a T) -> InputToVerify<'a>,
+) -> SwapBatch<cashu::SpendingConditionProofInput<'a>> {
+    let condition_inputs: Vec<cashu::SpendingConditionProofInput<'a>> = inputs
+        .iter()
+        .map(|input| {
+            let input = extract(input);
+            cashu::SpendingConditionProofInput {
+                secret: input.secret.secret().as_str(),
+                signature: input.signature,
+                witness: input.witness.map(database::queries::proofs::ProofWitness::as_str),
+            }
+        })
+        .collect();
+    let condition_inputs = SwapBatch::try_from_vec(condition_inputs)
+        .unwrap_or_else(|_| unreachable!("condition_inputs came from SwapBatch"));
+    assert_eq!(condition_inputs.len(), inputs.len());
+    condition_inputs
+}
+
+pub(crate) fn prepare_sorted_spent_proofs<T>(
+    inputs: &SwapBatch<T>,
+    input_keysets: &SwapBatch<crate::keysets::CachedKeyset>,
+    expected_sum: u64,
+    extract: impl Fn(&T) -> InputToVerify<'_>,
+) -> SwapBatch<database::queries::proofs::NewSpentProof> {
+    assert_eq!(inputs.len(), input_keysets.len());
+    assert!(expected_sum > 0);
+    let new_proofs: Vec<database::queries::proofs::NewSpentProof> = inputs
+        .iter()
+        .zip(input_keysets.iter())
+        .map(|(staged_input, keyset)| {
+            let input = extract(staged_input);
+            assert_eq!(input.keyset_id, keyset.keyset_id().get());
+            database::queries::proofs::NewSpentProof {
+                secret: input.secret.clone(),
+                keyset_row_id: keyset.id(),
+                amount: input.amount,
+                signature: input.signature,
+                witness: input.witness.cloned(),
+            }
+        })
+        .collect();
+    let mut new_proofs = SwapBatch::try_from_vec(new_proofs)
+        .unwrap_or_else(|_| unreachable!("new_proofs came from SwapBatch"));
+    new_proofs.sort_unstable_by_key(|proof| proof.secret.hashed_secret().to_compressed_bytes());
+    assert_eq!(new_proofs.len(), inputs.len());
+    assert!(new_proofs.windows(2).all(|pair| {
+        pair[0].secret.hashed_secret().to_compressed_bytes()
+            < pair[1].secret.hashed_secret().to_compressed_bytes()
+    }));
+    let proofs_sum: u64 = new_proofs
+        .iter()
+        .try_fold(0_u64, |total, proof| total.checked_add(proof.amount.get()))
+        .unwrap_or_else(|| unreachable!("ARRAY_LENGTH_MAX * DENOMINATION_MAX fits in u64"));
+    assert_eq!(proofs_sum, expected_sum);
+    new_proofs
 }
 
 enum ChunkOutcome<'scope, R> {
@@ -577,14 +674,16 @@ fn run_chunks<A: Sync, B: Sync, R: Send>(
 fn verify_inputs(
     inputs: &SwapBatch<StagedInput>,
     input_keysets: &SwapBatch<crate::keysets::CachedKeyset>,
-    derived_cache: &std::collections::HashMap<
-        database::queries::keysets::KeysetIdV2,
-        std::sync::Arc<crate::keysets::DerivedKeyset>,
-    >,
+    derived_cache: &DerivedKeysetCache,
     workers: BatchWorkers,
 ) -> bool {
     run_chunks(inputs, input_keysets, workers, |inputs_chunk, keysets_chunk| {
-        verify_input_chunk(inputs_chunk, keysets_chunk, derived_cache)
+        verify_bdhke_slice(
+            inputs_chunk,
+            keysets_chunk,
+            derived_cache,
+            StagedInput::as_input_to_verify,
+        )
     })
     .into_iter()
     .all(std::convert::identity)
@@ -666,15 +765,7 @@ pub(crate) fn sign_outputs_for_keyset<T: Sync>(
 }
 
 fn verify_spending_conditions_for_swap(staged: &StagedSwap, now_unix: i64) -> bool {
-    let inputs: Vec<cashu::SpendingConditionProofInput<'_>> = staged
-        .inputs
-        .iter()
-        .map(|input| cashu::SpendingConditionProofInput {
-            secret: input.secret.secret().as_str(),
-            signature: input.signature,
-            witness: input.witness.as_ref().map(database::queries::proofs::ProofWitness::as_str),
-        })
-        .collect();
+    let inputs = build_spending_condition_inputs(&staged.inputs, StagedInput::as_input_to_verify);
     let outputs: Vec<cashu::SpendingConditionOutputInput> = staged
         .outputs
         .iter()
@@ -700,18 +791,8 @@ fn verify_and_sign(
 ) -> Result<VerifyAndSignOutcome, SwapError> {
     assert_eq!(resolved.input_keysets.len(), staged.inputs.len());
 
-    let mut derived_cache: std::collections::HashMap<
-        database::queries::keysets::KeysetIdV2,
-        std::sync::Arc<crate::keysets::DerivedKeyset>,
-    > = std::collections::HashMap::new();
-    for keyset in resolved.input_keysets.iter() {
-        if let std::collections::hash_map::Entry::Vacant(vacant) =
-            derived_cache.entry(keyset.keyset_id())
-        {
-            let derived = mint_keys.cached_keyset_for(keyset).map_err(SwapError::Derivation)?;
-            vacant.insert(derived);
-        }
-    }
+    let derived_cache =
+        derive_input_keysets(mint_keys, &resolved.input_keysets).map_err(SwapError::Derivation)?;
 
     let verify_workers = available_batch_workers(staged.inputs.len());
     if !verify_inputs(&staged.inputs, &resolved.input_keysets, &derived_cache, verify_workers) {
@@ -721,19 +802,6 @@ fn verify_and_sign(
     if !verify_spending_conditions_for_swap(staged, now_unix) {
         return Ok(VerifyAndSignOutcome::Refused(SwapOutcome::ProofVerificationFailed));
     }
-
-    let new_proofs: Vec<database::queries::proofs::NewSpentProof> = staged
-        .inputs
-        .iter()
-        .zip(resolved.input_keysets.iter())
-        .map(|(staged_input, keyset)| database::queries::proofs::NewSpentProof {
-            secret: staged_input.secret.clone(),
-            keyset_row_id: keyset.id(),
-            amount: staged_input.amount,
-            signature: staged_input.signature,
-            witness: staged_input.witness.clone(),
-        })
-        .collect();
 
     let output_keyset = resolved.output_keyset;
     let output_derived = match derived_cache.get(&output_keyset.keyset_id()) {
@@ -755,35 +823,27 @@ fn verify_and_sign(
     )
     .map_err(SwapError::Dleq)?;
 
-    let mut new_proofs = SwapBatch::try_from_vec(new_proofs)
-        .unwrap_or_else(|_| unreachable!("new_proofs came from SwapBatch"));
-
-    new_proofs.sort_unstable_by_key(|proof| proof.secret.hashed_secret().to_compressed_bytes());
+    let new_proofs = prepare_sorted_spent_proofs(
+        &staged.inputs,
+        &resolved.input_keysets,
+        staged.input_sum,
+        StagedInput::as_input_to_verify,
+    );
     new_signatures
         .sort_unstable_by_key(|signature| signature.blinded_message().to_compressed_bytes());
 
-    assert_eq!(new_proofs.len(), staged.inputs.len());
     assert_eq!(new_signatures.len(), staged.outputs.len());
     assert_eq!(issued.len(), staged.outputs.len());
-    assert!(new_proofs.windows(2).all(|pair| {
-        pair[0].secret.hashed_secret().to_compressed_bytes()
-            < pair[1].secret.hashed_secret().to_compressed_bytes()
-    }));
     assert!(new_signatures.windows(2).all(|pair| {
         pair[0].blinded_message().to_compressed_bytes()
             < pair[1].blinded_message().to_compressed_bytes()
     }));
-    let proofs_sum: u64 = new_proofs
-        .iter()
-        .try_fold(0_u64, |total, proof| total.checked_add(proof.amount.get()))
-        .unwrap_or_else(|| unreachable!("ARRAY_LENGTH_MAX * DENOMINATION_MAX fits in u64"));
     let signatures_sum: u64 = new_signatures
         .iter()
         .try_fold(0_u64, |total, signature| total.checked_add(signature.amount().get()))
         .unwrap_or_else(|| unreachable!("ARRAY_LENGTH_MAX * DENOMINATION_MAX fits in u64"));
-    assert_eq!(proofs_sum, staged.input_sum);
     assert_eq!(signatures_sum, staged.output_sum);
-    assert_eq!(proofs_sum.checked_sub(resolved.fee), Some(signatures_sum));
+    assert_eq!(staged.input_sum.checked_sub(resolved.fee), Some(signatures_sum));
 
     Ok(VerifyAndSignOutcome::Signed(SignedSwap {
         commit: SwapCommit {
@@ -1106,12 +1166,7 @@ fn match_swap_replay(
         assert!(stored.melt_quote_id().is_none());
         assert_eq!(stored.keyset_id(), output.keyset_id);
         assert_eq!(stored.amount(), output.amount);
-        replayed.push(IssuedSignature {
-            amount: stored.amount(),
-            keyset_id: stored.keyset_id(),
-            blinded_signature: stored.blinded_signature(),
-            dleq: stored.dleq(),
-        });
+        replayed.push(IssuedSignature::from_stored(stored));
     }
     Some(replayed)
 }
@@ -1310,12 +1365,7 @@ pub async fn restore(
             assert_eq!(stored.blinded_message(), blinded_message);
             restored.push(RestoredEntry {
                 blinded_message: stored.blinded_message(),
-                signature: IssuedSignature {
-                    amount: stored.amount(),
-                    keyset_id: stored.keyset_id(),
-                    blinded_signature: stored.blinded_signature(),
-                    dleq: stored.dleq(),
-                },
+                signature: IssuedSignature::from_stored(stored),
             });
         }
     }

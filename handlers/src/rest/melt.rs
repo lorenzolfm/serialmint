@@ -260,10 +260,14 @@ async fn post_melt(
             crate::rest::cashu::CashuProtocolError::MaxOutputsExceeded,
         ));
     }
-    let inputs: Vec<features::swap::ProofInput> =
-        inputs.into_iter().map(crate::rest::cashu::parse_proof).collect::<Result<_, _>>()?;
-    let outputs: Vec<features::melt::BlankOutputInput> =
-        outputs.into_iter().map(parse_blank_output).collect::<Result<_, _>>()?;
+    let (inputs, outputs) = crate::rest::cashu::off_the_workers(move || {
+        let inputs: Vec<features::swap::ProofInput> =
+            inputs.into_iter().map(crate::rest::cashu::parse_proof).collect::<Result<_, _>>()?;
+        let outputs: Vec<features::melt::BlankOutputInput> =
+            outputs.into_iter().map(parse_blank_output).collect::<Result<_, _>>()?;
+        Ok::<_, crate::rest::cashu::CashuRefusal>((inputs, outputs))
+    })
+    .await??;
 
     let outcome =
         features::melt::melt(&state.database, &state.mint_keys, quote_id, inputs, outputs)

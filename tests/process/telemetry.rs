@@ -278,10 +278,12 @@ fn operation_series(
     let crons = include_str!("../../database/src/queries/crons.rs");
     let claimed = line_in(crons, "let enabled = switch.load_at_most_one(connection).await?;");
     let switches = line_in(crons, ".load_at_most(connection, *count)");
+    let blind_signatures = include_str!("../../database/src/queries/blind_signatures.rs");
     let solvency = line_in(
-        include_str!("../../database/src/queries/blind_signatures.rs"),
+        blind_signatures,
         ".load_at_most(connection, crate::queries::keysets::KEYSET_COUNT_MAX.get())",
     );
+    let compact_deltas = line_in(blind_signatures, ".load_one(connection)");
     let expire_mint_quotes = line_in(
         include_str!("../../database/src/queries/mint_quotes.rs"),
         "diesel::delete(targets).execute_at_most(connection, usize::from(batch.get())).await",
@@ -329,7 +331,10 @@ fn operation_series(
                     line.as_deref() == Some(claimed.as_str())
                         || line.as_deref() == Some(switches.as_str())
                 },
-                Some(BLIND_SIGNATURES_QUERIES) => line.as_deref() == Some(solvency.as_str()),
+                Some(BLIND_SIGNATURES_QUERIES) => {
+                    line.as_deref() == Some(solvency.as_str())
+                        || line.as_deref() == Some(compact_deltas.as_str())
+                },
                 Some(MINT_QUOTES_QUERIES) => line.as_deref() == Some(expire_mint_quotes.as_str()),
                 Some(MELT_QUOTES_QUERIES) => {
                     line.as_deref() == Some(pending_melts.as_str())
