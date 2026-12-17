@@ -114,10 +114,13 @@ const SWITCH_ON: &str = "
       WHERE NOT crons.enabled";
 
 const SWITCH_OFF: &str = "
-    UPDATE crons SET enabled = FALSE, changed_at = now(), changed_by_admin_user_id = (
-      SELECT id FROM admin_users WHERE public_id = '01a1bb07-9a00-7e5f-8a6b-00000000c002'
-    )
-    WHERE key = $1::text AND enabled";
+    INSERT INTO crons (key, enabled, changed_at, changed_by_admin_user_id)
+    SELECT $1::text, FALSE, now(), id
+    FROM admin_users WHERE public_id = '01a1bb07-9a00-7e5f-8a6b-00000000c002'
+    ON CONFLICT (key) DO UPDATE
+      SET enabled = FALSE, changed_at = EXCLUDED.changed_at,
+        changed_by_admin_user_id = EXCLUDED.changed_by_admin_user_id
+      WHERE crons.enabled";
 
 pub struct Switcher {
     client: tokio_postgres::Client,
@@ -142,6 +145,13 @@ impl Switcher {
     pub async fn on(&self, keys: &[&str]) -> Result<(), tokio_postgres::Error> {
         for key in keys {
             self.switch(key, true).await?;
+        }
+        Ok(())
+    }
+
+    pub async fn off(&self, keys: &[&str]) -> Result<(), tokio_postgres::Error> {
+        for key in keys {
+            self.switch(key, false).await?;
         }
         Ok(())
     }

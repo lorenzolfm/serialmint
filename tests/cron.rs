@@ -1148,14 +1148,15 @@ static UNSWITCHED: [serialmint::cron::Cron; 2] = [
 ];
 
 #[tokio::test]
-async fn a_cron_no_admin_switched_on_never_runs_and_its_claims_write_no_switch() {
+async fn a_cron_no_admin_switched_runs_by_default_and_its_claims_write_no_switch() {
     let (test_database, client, _switcher) = setup().await;
     let scheduler = Scheduler::on(&UNSWITCHED, test_database.url());
-    until_finished(&client, "beside-the-unswitched", 4).await;
+    until_finished(&client, "never-switched", 2).await;
+    until_finished(&client, "beside-the-unswitched", 2).await;
     scheduler.stop().await;
 
-    assert_eq!(UNSWITCHED_CALLS.load(std::sync::atomic::Ordering::SeqCst), 0);
-    assert_eq!(runs(&client, "never-switched").await, []);
+    let runs = runs(&client, "never-switched").await;
+    assert_eq!(UNSWITCHED_CALLS.load(std::sync::atomic::Ordering::SeqCst), successes(&runs, 2));
     let rows = client.query("SELECT FROM crons WHERE key = 'never-switched'", &[]).await.unwrap();
     assert_eq!(rows.len(), 0);
 }

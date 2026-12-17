@@ -1128,7 +1128,7 @@ async fn run_with_io<R: std::io::BufRead, W: std::io::Write, E: std::io::Write>(
             for cron in response.crons {
                 let state = match cron.switch {
                     Some(crate::proto::admin::cron::Switch::NeverChanged(())) => {
-                        "disabled (default)".to_owned()
+                        "enabled (default)".to_owned()
                     },
                     Some(crate::proto::admin::cron::Switch::Changed(change)) => {
                         let status = if change.enabled { "enabled" } else { "disabled" };
@@ -2330,20 +2330,22 @@ mod tests {
         assert!(!out.contains(&confirm_code), "{out}");
 
         let (out, _) = run_cli(endpoint, &session_path, &["crons", "list"], "").await.unwrap();
+        assert!(out.contains("enabled (default)"), "{out}");
+        assert!(!out.contains("disabled (default)"), "{out}");
         let first_cron_key =
             out.lines().next().unwrap().split_whitespace().next().unwrap().to_owned();
-        let (out, _) = run_cli(endpoint, &session_path, &["crons", "enable", &first_cron_key], "")
-            .await
-            .unwrap();
-        assert!(out.contains("enabled"), "{out}");
-        let (out, _) = run_cli(endpoint, &session_path, &["crons", "list"], "").await.unwrap();
-        assert!(out.contains("enabled at="), "{out}");
         let (out, _) = run_cli(endpoint, &session_path, &["crons", "disable", &first_cron_key], "")
             .await
             .unwrap();
         assert!(out.contains("disabled"), "{out}");
         let (out, _) = run_cli(endpoint, &session_path, &["crons", "list"], "").await.unwrap();
         assert!(out.contains("disabled at="), "{out}");
+        let (out, _) = run_cli(endpoint, &session_path, &["crons", "enable", &first_cron_key], "")
+            .await
+            .unwrap();
+        assert!(out.contains("enabled"), "{out}");
+        let (out, _) = run_cli(endpoint, &session_path, &["crons", "list"], "").await.unwrap();
+        assert!(out.contains("enabled at="), "{out}");
 
         let (out, _) = run_cli(endpoint, &session_path, &["keysets", "list"], "").await.unwrap();
         assert!(out.contains("unit=sat"), "{out}");

@@ -47,7 +47,7 @@ pub(crate) async fn switched_on(
 ) -> Result<bool, crate::Error> {
     let switch = crate::schema::crons::table.find(key).select(crate::schema::crons::enabled);
     let enabled = switch.load_at_most_one(connection).await?;
-    Ok(enabled == Some(true))
+    Ok(enabled.unwrap_or(true))
 }
 
 pub async fn set(
@@ -65,8 +65,8 @@ pub async fn set(
         crate::schema::crons::changed_by_admin_user_id.eq(by),
     );
     match (found, enabled) {
-        (None | Some(false), false) | (Some(true), true) => Ok(()),
-        (None, true) => {
+        (None | Some(true), true) | (Some(false), false) => Ok(()),
+        (None, false) => {
             diesel::insert_into(crate::schema::crons::table)
                 .values((crate::schema::crons::key.eq(key), changed))
                 .execute_one(connection)

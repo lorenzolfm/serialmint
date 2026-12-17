@@ -59,8 +59,12 @@ serialmint
 On startup, `serialmint` validates all configuration variables at once, checks PostgreSQL
 connection capacity, runs pending database migrations, verifies encryption keys and mint
 keysets, probes LND (`ListInvoices` with `num_max_invoices=1` and `GetInfo`) to confirm TLS,
-macaroon validity, and node identity/network, and only then binds the REST, gRPC, and admin gRPC
+macaroon validity, and node identity/network, checks the background cron switches (logging a
+warning if any scheduled cron is disabled), and only then binds the REST, gRPC, and admin gRPC
 sockets.
+
+All seven built-in background crons are enabled by default on a fresh deployment so stuck-melt
+reconciliation, solvency checks, quote expiration, and maintenance jobs run automatically.
 
 ## CLI Reference
 
@@ -83,6 +87,9 @@ serialmint admin remove-passkeys --help
 | `serialmint admin create` | Admin email | `DATABASE_URL`, `BLIND_INDEX_KEY`, `CIPHER_KEY_*` |
 | `serialmint admin deactivate` | Admin email | `DATABASE_URL`, `BLIND_INDEX_KEY` |
 | `serialmint admin remove-passkeys` | Admin email | `DATABASE_URL`, `BLIND_INDEX_KEY` |
+| `serialmint admin crons list` | None | None (uses admin gRPC session) |
+| `serialmint admin crons disable <key>` | None | None (uses admin gRPC session) |
+| `serialmint admin crons enable <key>` | None | None (uses admin gRPC session) |
 
 Admin subcommands load only their scoped environment variables and do not require `MINT_SEED`,
 `LND_*`, socket bindings, or telemetry settings. They work on both Linux and macOS.
@@ -94,6 +101,32 @@ printf 'admin@example.com\n' | serialmint admin create
 printf 'admin@example.com\n' | serialmint admin remove-passkeys
 printf 'admin@example.com\n' | serialmint admin deactivate
 ```
+
+### Background Crons
+
+`serialmint` schedules seven built-in background crons, all enabled by default:
+
+| Key | Interval | Timeout | Purpose |
+| --- | --- | --- | --- |
+| `prune-cron-runs` | 1h | 60s | Abandons overdue runs and prunes finished runs older than 30d. |
+| `expire-totp-enrolments` | 1m | 30s | Ends expired admin TOTP enrolments. |
+| `expire-passkey-challenges` | 1m | 30s | Deletes expired admin passkey challenges. |
+| `settle-mint-invoices` | 1m | 10s | Reconciles settled LND mint invoices. |
+| `settle-pending-melts` | 10s | 30s | Reconciles pending Lightning melt payments with LND. |
+| `expire-quotes` | 1h | 60s | Deletes expired unpaid mint and melt quotes. |
+| `check-solvency` | 5m | 30s | Checks outstanding ecash against LND channel balances. |
+
+Operators with `ListCrons` and `SetCronEnabled` permissions can inspect or toggle crons over the
+admin gRPC API after signing in (`serialmint admin sign-in`):
+
+```sh
+serialmint admin crons list
+serialmint admin crons disable settle-pending-melts
+serialmint admin crons enable settle-pending-melts
+```
+
+Unconfigured crons appear as `enabled (default)` in `serialmint admin crons list`. If any
+scheduled cron is disabled, server startup emits a warning listing the disabled cron keys.
 
 ## Single-Node Database Sizing
 

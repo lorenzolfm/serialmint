@@ -1536,7 +1536,7 @@ async fn an_admin_with_the_grants_switches_a_cron_and_lists_each_cron_with_its_s
     let (prune, purge) = (prune.key().get(), purge.key().get());
 
     let never = crons(&mut client, &other).await.unwrap();
-    set_cron(&mut client, &other, purge, Some(true)).await.unwrap();
+    set_cron(&mut client, &other, purge, Some(false)).await.unwrap();
     let look = served.look().await.unwrap();
     let select = "SELECT EXTRACT(EPOCH FROM date_trunc('second', changed_at))::bigint,
                          EXTRACT(MICROSECONDS FROM changed_at)::bigint % 1000000
@@ -1544,9 +1544,9 @@ async fn an_admin_with_the_grants_switches_a_cron_and_lists_each_cron_with_its_s
     let row = look.query_one(select, &[&purge]).await.unwrap();
     let (seconds, microseconds): (i64, i64) = (row.get(0), row.get(1));
     let nanos = i32::try_from(microseconds * 1000).unwrap();
-    let on_at = prost_types::Timestamp { seconds, nanos };
-    set_cron(&mut client, &other, purge, Some(true)).await.unwrap();
-    set_cron(&mut client, &other, prune, Some(false)).await.unwrap();
+    let off_at = prost_types::Timestamp { seconds, nanos };
+    set_cron(&mut client, &other, purge, Some(false)).await.unwrap();
+    set_cron(&mut client, &other, prune, Some(true)).await.unwrap();
     let switched = crons(&mut client, &other).await.unwrap();
 
     let listed = |switch_of: &dyn Fn(&str) -> crate::proto::admin::cron::Switch| {
@@ -1561,13 +1561,13 @@ async fn an_admin_with_the_grants_switches_a_cron_and_lists_each_cron_with_its_s
     let never_changed = |_: &str| crate::proto::admin::cron::Switch::NeverChanged(());
     assert!(never == listed(&never_changed), "each cron is listed never changed");
     assert_eq!(never[0].key, "prune-cron-runs");
-    let on = crate::proto::admin::cron::Switch::Changed(crate::proto::admin::CronChange {
-        enabled: true,
-        at: Some(on_at),
+    let off = crate::proto::admin::cron::Switch::Changed(crate::proto::admin::CronChange {
+        enabled: false,
+        at: Some(off_at),
         by: other_id.clone(),
     });
-    let after = |key: &str| if key == purge { on.clone() } else { never_changed(key) };
-    assert!(switched == listed(&after), "the cron switched on is listed with its change");
+    let after = |key: &str| if key == purge { off.clone() } else { never_changed(key) };
+    assert!(switched == listed(&after), "the cron switched off is listed with its change");
     assert_eq!(count(&served, "crons").await, 1);
     let bodies = bodies(&served).await;
     let asked: Vec<_> = bodies
@@ -1579,7 +1579,7 @@ async fn an_admin_with_the_grants_switches_a_cron_and_lists_each_cron_with_its_s
         key: key.to_owned(),
         switch: Some(cron_switch(enabled)),
     };
-    let kept = [set(purge, true), set(purge, true), set(prune, false)];
+    let kept = [set(purge, false), set(purge, false), set(prune, true)];
     assert!(asked == kept, "each switch is logged whole");
 }
 
