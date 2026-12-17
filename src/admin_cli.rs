@@ -34,6 +34,12 @@ pub(crate) struct Request {
 }
 
 #[derive(Debug, PartialEq)]
+pub(crate) enum MeltReconcileResolution {
+    Settle { preimage: String, fee_paid_satoshis: u64 },
+    Fail,
+}
+
+#[derive(Debug, PartialEq)]
 pub(crate) enum Action {
     SignIn {
         email: String,
@@ -74,6 +80,12 @@ pub(crate) enum Action {
     },
     MeltsListPending {
         after: Option<MeltCursor>,
+    },
+    MeltsReconcile {
+        id: i64,
+        expected_payment_hash: String,
+        reason: String,
+        resolution: MeltReconcileResolution,
     },
     MessagesListDead {
         address: Option<String>,
@@ -334,11 +346,16 @@ fn parse_logs(tail: &[String]) -> Result<Action, String> {
 
 fn parse_melts(tail: &[String]) -> Result<Action, String> {
     let Some((sub, args)) = tail.split_first() else {
-        return Err("usage: serialmint admin melts list-pending".to_owned());
+        return Err("usage: serialmint admin melts <list-pending|reconcile> ...".to_owned());
     };
-    if sub != "list-pending" {
-        return Err("usage: serialmint admin melts list-pending".to_owned());
+    match sub.as_str() {
+        "list-pending" => parse_melts_list_pending(args),
+        "reconcile" => parse_melts_reconcile(args),
+        _ => Err("usage: serialmint admin melts <list-pending|reconcile> ...".to_owned()),
     }
+}
+
+fn parse_melts_list_pending(args: &[String]) -> Result<Action, String> {
     let mut index = 0;
     let mut seconds = None;
     let mut nanos = None;
@@ -407,6 +424,144 @@ fn parse_melts(tail: &[String]) -> Result<Action, String> {
         },
     };
     Ok(Action::MeltsListPending { after })
+}
+
+fn parse_melts_reconcile(args: &[String]) -> Result<Action, String> {
+    let mut index = 0;
+    let mut id = None;
+    let mut payment_hash = None;
+    let mut reason = None;
+    let mut settle = false;
+    let mut fail = false;
+    let mut preimage = None;
+    let mut fee_paid = None;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--id" => {
+                if id.is_some() {
+                    return Err("--id specified more than once".to_owned());
+                }
+                let Some(value) = args.get(index + 1) else {
+                    return Err("--id requires a melt quote id".to_owned());
+                };
+                let parsed = parse_i64("--id", value)?;
+                if parsed <= 0 {
+                    return Err(format!("--id {value}: must be positive"));
+                }
+                id = Some(parsed);
+                index += 2;
+            },
+            "--payment-hash" => {
+                if payment_hash.is_some() {
+                    return Err("--payment-hash specified more than once".to_owned());
+                }
+                let Some(value) = args.get(index + 1) else {
+                    return Err("--payment-hash requires a 64-character hex hash".to_owned());
+                };
+                database::queries::mint_quotes::PaymentHash::from_hex(value)
+                    .map_err(|error| format!("--payment-hash {value}: {error}"))?;
+                payment_hash = Some(value.clone());
+                index += 2;
+            },
+            "--reason" => {
+                if reason.is_some() {
+                    return Err("--reason specified more than once".to_owned());
+                }
+                let Some(value) = args.get(index + 1) else {
+                    return Err("--reason requires a non-empty explanation".to_owned());
+                };
+                if value.trim().is_empty() {
+                    return Err("--reason must not be empty".to_owned());
+                }
+                reason = Some(value.clone());
+                index += 2;
+            },
+            "--settle" => {
+                if settle {
+                    return Err("--settle specified more than once".to_owned());
+                }
+                settle = true;
+                index += 1;
+            },
+            "--fail" => {
+                if fail {
+                    return Err("--fail specified more than once".to_owned());
+                }
+                fail = true;
+                index += 1;
+            },
+            "--preimage" => {
+                if preimage.is_some() {
+                    return Err("--preimage specified more than once".to_owned());
+                }
+                let Some(value) = args.get(index + 1) else {
+                    return Err("--preimage requires a 64-character hex preimage".to_owned());
+                };
+                database::queries::melt_quotes::PaymentPreimage::from_hex(value)
+                    .map_err(|error| format!("--preimage {value}: {error}"))?;
+                preimage = Some(value.clone());
+                index += 2;
+            },
+            "--fee-paid" => {
+                if fee_paid.is_some() {
+                    return Err("--fee-paid specified more than once".to_owned());
+                }
+                let Some(value) = args.get(index + 1) else {
+                    return Err("--fee-paid requires a satoshi amount".to_owned());
+                };
+                let parsed =
+                    value.parse::<u64>().map_err(|error| format!("--fee-paid {value}: {error}"))?;
+                if i64::try_from(parsed).is_err() {
+                    return Err(format!("--fee-paid {value}: exceeds supported range"));
+                }
+                fee_paid = Some(parsed);
+                index += 2;
+            },
+            other => {
+                return Err(format!("admin melts reconcile: unexpected argument {other}"));
+            },
+        }
+    }
+    let Some(id) = id else {
+        return Err("admin melts reconcile: --id is required".to_owned());
+    };
+    let Some(expected_payment_hash) = payment_hash else {
+        return Err("admin melts reconcile: --payment-hash is required".to_owned());
+    };
+    let Some(reason) = reason else {
+        return Err("admin melts reconcile: --reason is required".to_owned());
+    };
+    let resolution = match (settle, fail) {
+        (true, false) => {
+            let Some(preimage) = preimage else {
+                return Err("admin melts reconcile --settle: --preimage is required".to_owned());
+            };
+            let Some(fee_paid_satoshis) = fee_paid else {
+                return Err("admin melts reconcile --settle: --fee-paid is required".to_owned());
+            };
+            MeltReconcileResolution::Settle { preimage, fee_paid_satoshis }
+        },
+        (false, true) => {
+            if preimage.is_some() {
+                return Err("admin melts reconcile --fail: --preimage cannot be used with --fail"
+                    .to_owned());
+            }
+            if fee_paid.is_some() {
+                return Err("admin melts reconcile --fail: --fee-paid cannot be used with --fail"
+                    .to_owned());
+            }
+            MeltReconcileResolution::Fail
+        },
+        (true, true) => {
+            return Err(
+                "admin melts reconcile: specify either --settle or --fail, not both".to_owned()
+            );
+        },
+        (false, false) => {
+            return Err("admin melts reconcile: one of --settle or --fail is required".to_owned());
+        },
+    };
+    Ok(Action::MeltsReconcile { id, expected_payment_hash, reason, resolution })
 }
 
 fn parse_messages(tail: &[String]) -> Result<Action, String> {
@@ -1328,14 +1483,24 @@ async fn run_with_io<R: std::io::BufRead, W: std::io::Write, E: std::io::Write>(
                 .map_err(|status| format_status(&status))?
                 .into_inner();
             for melt in response.melts {
+                let outbox_state =
+                    match crate::proto::admin::OutboxState::try_from(melt.outbox_state) {
+                        Ok(crate::proto::admin::OutboxState::Live) => "live",
+                        Ok(crate::proto::admin::OutboxState::Dead) => "dead",
+                        Ok(crate::proto::admin::OutboxState::Expired) => "expired",
+                        Ok(crate::proto::admin::OutboxState::Finished) => "finished",
+                        Ok(crate::proto::admin::OutboxState::Unspecified) | Err(_) => "unspecified",
+                    };
                 writeln!(
                     io.out,
-                    "id={} unit={} amount={} fee_reserve={} hash={} pending_at={} expires_at={}",
+                    "id={} unit={} amount={} fee_reserve={} hash={} pay_message_id={} \
+                     outbox_state={outbox_state} pending_at={} expires_at={}",
                     melt.id,
                     melt.unit,
                     melt.amount,
                     melt.fee_reserve,
                     melt.payment_hash,
+                    melt.pay_message_id,
                     format_timestamp(melt.pending_at.as_ref()),
                     format_timestamp(melt.expires_at.as_ref()),
                 )
@@ -1353,6 +1518,49 @@ async fn run_with_io<R: std::io::BufRead, W: std::io::Write, E: std::io::Write>(
                 .map_err(|error| format!("stdout: {error}"))?;
             }
             io.out.flush().map_err(|error| format!("stdout: {error}"))
+        },
+        Action::MeltsReconcile { id, expected_payment_hash, reason, resolution } => {
+            let token = read_session_token(session_file)?;
+            let summary = match &resolution {
+                MeltReconcileResolution::Settle { fee_paid_satoshis, .. } => {
+                    format!("SETTLE (fee_paid={fee_paid_satoshis} sats)")
+                },
+                MeltReconcileResolution::Fail => "FAIL (unlock proofs)".to_owned(),
+            };
+            let confirmation = io.prompt_line(&format!(
+                "Reconcile stuck melt id={id} payment_hash={expected_payment_hash} as {summary} \
+                 with reason {reason:?}? Type yes to confirm",
+            ))?;
+            if confirmation != "yes" {
+                return Err("melt reconciliation aborted".to_owned());
+            }
+            let proof = prompt_step_up(io)?;
+            let (proto_resolution, verb) = match resolution {
+                MeltReconcileResolution::Settle { preimage, fee_paid_satoshis } => (
+                    crate::proto::admin::reconcile_stuck_melt_request::Resolution::Settle(
+                        crate::proto::admin::SettleStuckMelt { preimage, fee_paid_satoshis },
+                    ),
+                    "settled",
+                ),
+                MeltReconcileResolution::Fail => (
+                    crate::proto::admin::reconcile_stuck_melt_request::Resolution::Fail(()),
+                    "failed",
+                ),
+            };
+            let request = authorized(
+                crate::proto::admin::ReconcileStuckMeltRequest {
+                    id,
+                    expected_payment_hash,
+                    reason,
+                    resolution: Some(proto_resolution),
+                    proof: Some(proof),
+                },
+                &token,
+            )?;
+            client.reconcile_stuck_melt(request).await.map_err(|status| format_status(&status))?;
+            writeln!(io.out, "melt {id} {verb}")
+                .and_then(|()| io.out.flush())
+                .map_err(|error| format!("stdout: {error}"))
         },
         Action::MessagesListDead { address, after } => {
             let token = read_session_token(session_file)?;
@@ -1898,6 +2106,187 @@ mod tests {
                 .unwrap()
                 .is_err()
         );
+        let hash_hex = "aa".repeat(32);
+        let preimage_hex = "bb".repeat(32);
+        assert_eq!(
+            crate::admin_cli::parse(&words(&[
+                "melts",
+                "reconcile",
+                "--id",
+                "42",
+                "--payment-hash",
+                &hash_hex,
+                "--reason",
+                "failed on LND",
+                "--fail",
+            ]))
+            .unwrap()
+            .unwrap()
+            .action,
+            crate::admin_cli::Action::MeltsReconcile {
+                id: 42,
+                expected_payment_hash: hash_hex.clone(),
+                reason: "failed on LND".to_owned(),
+                resolution: crate::admin_cli::MeltReconcileResolution::Fail,
+            }
+        );
+        assert_eq!(
+            crate::admin_cli::parse(&words(&[
+                "melts",
+                "reconcile",
+                "--id",
+                "42",
+                "--payment-hash",
+                &hash_hex,
+                "--reason",
+                "paid on LND",
+                "--settle",
+                "--preimage",
+                &preimage_hex,
+                "--fee-paid",
+                "3",
+            ]))
+            .unwrap()
+            .unwrap()
+            .action,
+            crate::admin_cli::Action::MeltsReconcile {
+                id: 42,
+                expected_payment_hash: hash_hex.clone(),
+                reason: "paid on LND".to_owned(),
+                resolution: crate::admin_cli::MeltReconcileResolution::Settle {
+                    preimage: preimage_hex.clone(),
+                    fee_paid_satoshis: 3,
+                },
+            }
+        );
+        for bad_reconcile in [
+            &["melts", "reconcile"][..],
+            &[
+                "melts",
+                "reconcile",
+                "--id",
+                "0",
+                "--payment-hash",
+                &hash_hex,
+                "--reason",
+                "r",
+                "--fail",
+            ],
+            &[
+                "melts",
+                "reconcile",
+                "--id",
+                "1",
+                "--payment-hash",
+                "not-hex",
+                "--reason",
+                "r",
+                "--fail",
+            ],
+            &["melts", "reconcile", "--id", "1", "--reason", "r", "--fail"],
+            &["melts", "reconcile", "--id", "1", "--payment-hash", &hash_hex, "--fail"],
+            &["melts", "reconcile", "--id", "1", "--payment-hash", &hash_hex, "--reason", "r"],
+            &[
+                "melts",
+                "reconcile",
+                "--id",
+                "1",
+                "--payment-hash",
+                &hash_hex,
+                "--reason",
+                "r",
+                "--fail",
+                "--settle",
+                "--preimage",
+                &preimage_hex,
+                "--fee-paid",
+                "0",
+            ],
+            &[
+                "melts",
+                "reconcile",
+                "--id",
+                "1",
+                "--payment-hash",
+                &hash_hex,
+                "--reason",
+                "r",
+                "--fail",
+                "--preimage",
+                &preimage_hex,
+            ],
+            &[
+                "melts",
+                "reconcile",
+                "--id",
+                "1",
+                "--payment-hash",
+                &hash_hex,
+                "--reason",
+                "r",
+                "--fail",
+                "--fee-paid",
+                "1",
+            ],
+            &[
+                "melts",
+                "reconcile",
+                "--id",
+                "1",
+                "--payment-hash",
+                &hash_hex,
+                "--reason",
+                "r",
+                "--settle",
+                "--preimage",
+                &preimage_hex,
+            ],
+            &[
+                "melts",
+                "reconcile",
+                "--id",
+                "1",
+                "--payment-hash",
+                &hash_hex,
+                "--reason",
+                "r",
+                "--settle",
+                "--fee-paid",
+                "0",
+            ],
+            &[
+                "melts",
+                "reconcile",
+                "--id",
+                "1",
+                "--payment-hash",
+                &hash_hex,
+                "--reason",
+                "r",
+                "--settle",
+                "--preimage",
+                &preimage_hex,
+                "--fee-paid",
+                "-1",
+            ],
+            &[
+                "melts",
+                "reconcile",
+                "--id",
+                "1",
+                "--payment-hash",
+                &hash_hex,
+                "--reason",
+                "r",
+                "--fail",
+                "--extra",
+            ],
+        ] {
+            assert!(
+                crate::admin_cli::parse(&words(bad_reconcile)).unwrap().is_err(),
+                "{bad_reconcile:?}"
+            );
+        }
 
         assert_eq!(
             crate::admin_cli::parse(&words(&[
@@ -2478,6 +2867,25 @@ mod tests {
         let (out, _) =
             run_cli(endpoint, &session_path, &["melts", "list-pending"], "").await.unwrap();
         assert_eq!(out, "");
+        let aborted_reconcile = run_cli(
+            endpoint,
+            &session_path,
+            &[
+                "melts",
+                "reconcile",
+                "--id",
+                "7",
+                "--payment-hash",
+                &"aa".repeat(32),
+                "--reason",
+                "verified on LND",
+                "--fail",
+            ],
+            "no\n",
+        )
+        .await
+        .unwrap_err();
+        assert!(aborted_reconcile.contains("aborted"), "{aborted_reconcile}");
         let (out, _) =
             run_cli(endpoint, &session_path, &["messages", "list-dead"], "").await.unwrap();
         assert_eq!(out, "");

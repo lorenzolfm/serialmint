@@ -2629,3 +2629,49 @@ async fn a_fail_whose_row_s_kind_or_expiry_moved_under_it_writes_nothing() {
     );
     assert!(setup.row(retry_id).await.unwrap().claim.is_some());
 }
+
+#[tokio::test]
+async fn message_states_returns_states_for_empty_live_dead_expired_and_finished_ids() {
+    let setup = Setup::new().await.unwrap();
+    let empty = setup
+        .database
+        .read(async |connection| database::queries::outbox::message_states(connection, &[]).await)
+        .await
+        .unwrap();
+    assert_eq!(empty, std::collections::BTreeMap::new());
+
+    let live_id = setup.send(ADDRESS, serde_json::json!("live")).await.unwrap();
+    let dead_id = setup.dead_after_one_try(ADDRESS, "failed").await.unwrap();
+    let finished_id = setup.send(ADDRESS, serde_json::json!("finished")).await.unwrap();
+    let finished_claim = setup.claim(&[ADDRESS]).await.unwrap();
+    let finished_hold = finished_claim
+        .messages
+        .into_iter()
+        .find(|claimed| claimed.id() == finished_id)
+        .unwrap()
+        .hold();
+    assert!(setup.finish(finished_hold).await.unwrap());
+
+    let expired_id =
+        setup.send_kind(OTHER, serde_json::json!("expired"), EXPIRING_IN_A_SECOND).await.unwrap();
+    setup.at(microseconds(SECOND.get()));
+    let expired_claim = setup.claim(&[OTHER]).await.unwrap();
+    assert_eq!(
+        expired_claim.expired,
+        [database::queries::outbox::Expired { id: expired_id, address: OTHER }]
+    );
+
+    let ids = [live_id, dead_id, expired_id, finished_id];
+    let states = setup
+        .database
+        .read(async |connection| database::queries::outbox::message_states(connection, &ids).await)
+        .await
+        .unwrap();
+    let expected = std::collections::BTreeMap::from([
+        (live_id, database::queries::outbox::MessageState::Live),
+        (dead_id, database::queries::outbox::MessageState::Dead),
+        (expired_id, database::queries::outbox::MessageState::Expired),
+        (finished_id, database::queries::outbox::MessageState::Finished),
+    ]);
+    assert_eq!(states, expected);
+}

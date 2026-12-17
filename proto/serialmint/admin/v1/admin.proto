@@ -27,6 +27,7 @@ service AdminService {
   rpc ListCrons(ListCronsRequest) returns (ListCronsResponse);
   rpc RotateKeyset(RotateKeysetRequest) returns (RotateKeysetResponse);
   rpc ListPendingMelts(ListPendingMeltsRequest) returns (ListPendingMeltsResponse);
+  rpc ReconcileStuckMelt(ReconcileStuckMeltRequest) returns (ReconcileStuckMeltResponse);
   rpc ListDeadMessages(ListDeadMessagesRequest) returns (ListDeadMessagesResponse);
   rpc ReviveMessage(ReviveMessageRequest) returns (ReviveMessageResponse);
   rpc ListKeysets(ListKeysetsRequest) returns (ListKeysetsResponse);
@@ -305,6 +306,14 @@ message ListPendingMeltsRequest {
   optional PendingMeltCursor after = 1;
 }
 
+enum OutboxState {
+  OUTBOX_STATE_UNSPECIFIED = 0;
+  OUTBOX_STATE_LIVE = 1;
+  OUTBOX_STATE_DEAD = 2;
+  OUTBOX_STATE_EXPIRED = 3;
+  OUTBOX_STATE_FINISHED = 4;
+}
+
 message PendingMelt {
   int64 id = 1;
   string unit = 2;
@@ -314,12 +323,32 @@ message PendingMelt {
   google.protobuf.Timestamp created_at = 6;
   google.protobuf.Timestamp pending_at = 7;
   google.protobuf.Timestamp expires_at = 8;
+  int64 pay_message_id = 9;
+  OutboxState outbox_state = 10;
 }
 
 message ListPendingMeltsResponse {
   repeated PendingMelt melts = 1;
   optional PendingMeltCursor next_after = 2;
 }
+
+message SettleStuckMelt {
+  string preimage = 1;
+  uint64 fee_paid_satoshis = 2;
+}
+
+message ReconcileStuckMeltRequest {
+  int64 id = 1;
+  string expected_payment_hash = 2;
+  string reason = 3;
+  oneof resolution {
+    SettleStuckMelt settle = 4;
+    google.protobuf.Empty fail = 5;
+  }
+  StepUpProof proof = 6;
+}
+
+message ReconcileStuckMeltResponse {}
 
 message ListDeadMessagesRequest {
   optional string address = 1;

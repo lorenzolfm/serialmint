@@ -95,6 +95,21 @@ printf 'admin@example.com\n' | serialmint admin remove-passkeys
 printf 'admin@example.com\n' | serialmint admin deactivate
 ```
 
+### Operator Recovery Commands (Admin gRPC)
+
+After signing in (`serialmint admin sign-in <email>`), operators can inspect and recover stuck
+melts and dead outbox messages over the admin gRPC API:
+
+| Command | Purpose |
+| --- | --- |
+| `serialmint admin melts list-pending` | List pending melts with outbox ID and state. |
+| `serialmint admin melts reconcile` | Step-up settle or fail a stuck melt with `--reason`. |
+| `serialmint admin messages list-dead` | List dead outbox messages (`--address` filter). |
+| `serialmint admin messages revive <id>` | Revive a dead outbox message for retry. |
+
+See [docs/runbooks/stuck-melts.md](docs/runbooks/stuck-melts.md) for the step-by-step triage
+and recovery procedure.
+
 ## Single-Node Database Sizing
 
 Each pod opens four connection pools (`public`, `admin`, `outbox`, `crons`) plus 3 non-pooled

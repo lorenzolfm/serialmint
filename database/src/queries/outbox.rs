@@ -1405,11 +1405,36 @@ pub enum MessageState {
     Finished,
 }
 
+pub const MESSAGE_STATES_MAX: std::num::NonZeroU16 = std::num::NonZeroU16::new(100).unwrap();
+
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
 #[diesel(table_name = crate::schema::outbox, check_for_backend(diesel::pg::Pg))]
 struct MessageStateRow {
     dead_at: Option<time::OffsetDateTime>,
     expired_at: Option<time::OffsetDateTime>,
+}
+
+#[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
+#[diesel(table_name = crate::schema::outbox, check_for_backend(diesel::pg::Pg))]
+struct IdentifiedMessageStateRow {
+    id: MessageId,
+    dead_at: Option<time::OffsetDateTime>,
+    expired_at: Option<time::OffsetDateTime>,
+}
+
+fn state_of(
+    id: MessageId,
+    dead_at: Option<time::OffsetDateTime>,
+    expired_at: Option<time::OffsetDateTime>,
+) -> MessageState {
+    match (dead_at, expired_at) {
+        (None, None) => MessageState::Live,
+        (Some(_), None) => MessageState::Dead,
+        (None, Some(_)) => MessageState::Expired,
+        (Some(_), Some(_)) => {
+            unreachable!("{id:?}: outbox_state CHECK forbids dead_at and expired_at together")
+        },
+    }
 }
 
 pub async fn message_state(
@@ -1423,13 +1448,35 @@ pub async fn message_state(
         .await?;
     Ok(match found {
         None => MessageState::Finished,
-        Some(MessageStateRow { dead_at: None, expired_at: None }) => MessageState::Live,
-        Some(MessageStateRow { dead_at: Some(_), expired_at: None }) => MessageState::Dead,
-        Some(MessageStateRow { dead_at: None, expired_at: Some(_) }) => MessageState::Expired,
-        Some(MessageStateRow { dead_at: Some(_), expired_at: Some(_) }) => {
-            unreachable!("{id:?}: outbox_state CHECK forbids dead_at and expired_at together")
-        },
+        Some(MessageStateRow { dead_at, expired_at }) => state_of(id, dead_at, expired_at),
     })
+}
+
+pub async fn message_states(
+    connection: &mut crate::ReadConnection<'_>,
+    ids: &[MessageId],
+) -> Result<std::collections::BTreeMap<MessageId, MessageState>, crate::Error> {
+    assert!(
+        ids.len() <= usize::from(MESSAGE_STATES_MAX.get()),
+        "ids length {} exceeded MESSAGE_STATES_MAX",
+        ids.len()
+    );
+    if ids.is_empty() {
+        return Ok(std::collections::BTreeMap::new());
+    }
+    let mut states: std::collections::BTreeMap<MessageId, MessageState> =
+        ids.iter().copied().map(|id| (id, MessageState::Finished)).collect();
+    let rows: Vec<IdentifiedMessageStateRow> = crate::schema::outbox::table
+        .filter(crate::schema::outbox::id.eq_any(ids))
+        .select(IdentifiedMessageStateRow::as_select())
+        .load_at_most(connection, MESSAGE_STATES_MAX.get())
+        .await?;
+    for row in rows {
+        let state = state_of(row.id, row.dead_at, row.expired_at);
+        let previous = states.insert(row.id, state);
+        assert!(previous.is_some(), "{:?}: returned row was not requested", row.id);
+    }
+    Ok(states)
 }
 
 pub async fn list_dead(
