@@ -402,6 +402,10 @@ async fn a_default_on_cron_claims_with_no_row_and_disabling_inserts_a_row_that_s
     let switcher = *setup.switcher;
     assert_eq!(setup.rows().await.unwrap(), [format!("a-cron off 10 {switcher}")]);
 
+    setup.at(15);
+    setup.switch_with_default(KEY, false, true).await.unwrap();
+    assert_eq!(setup.rows().await.unwrap(), [format!("a-cron off 10 {switcher}")]);
+
     setup.at(20);
     let finished = setup.database.write(async |connection| {
         let ended = database::queries::cron_runs::Ended::Success;

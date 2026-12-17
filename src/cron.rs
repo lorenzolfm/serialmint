@@ -704,6 +704,8 @@ mod tests {
         let cron =
             crate::cron::Cron::new("most", week, day, false, database::Budget::of(0), finished);
         assert_eq!((cron.interval.get(), cron.timeout.get()), (week, day));
+        assert!(!cron.default_enabled());
+        assert!(crate::cron::PRUNE.default_enabled());
         let least = crate::cron::Cron::new(
             "least",
             std::time::Duration::from_millis(1),
