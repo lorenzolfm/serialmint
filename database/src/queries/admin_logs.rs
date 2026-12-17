@@ -1,6 +1,7 @@
 use crate::Run as _;
 use diesel::expression::SelectableHelper as _;
 use diesel::expression_methods::ExpressionMethods as _;
+use diesel::expression_methods::NullableExpressionMethods as _;
 use diesel::query_dsl::QueryDsl as _;
 
 impl diesel::query_source::TableNotEqual<crate::schema::admin_log_answers::table>
@@ -9,6 +10,56 @@ impl diesel::query_source::TableNotEqual<crate::schema::admin_log_answers::table
 }
 
 impl diesel::query_source::TableNotEqual<crate::schema::admin_logs::table>
+    for crate::schema::admin_log_answers::table
+{
+}
+
+impl diesel::query_source::TableNotEqual<crate::schema::admin_sessions::table>
+    for crate::schema::admin_logs::table
+{
+}
+
+impl diesel::query_source::TableNotEqual<crate::schema::admin_logs::table>
+    for crate::schema::admin_sessions::table
+{
+}
+
+impl diesel::query_source::TableNotEqual<crate::schema::admin_sessions::table>
+    for crate::schema::admin_log_answers::table
+{
+}
+
+impl diesel::query_source::TableNotEqual<crate::schema::admin_log_answers::table>
+    for crate::schema::admin_sessions::table
+{
+}
+
+impl diesel::query_source::TableNotEqual<crate::schema::admin_sessions::table>
+    for crate::schema::admin_users::table
+{
+}
+
+impl diesel::query_source::TableNotEqual<crate::schema::admin_users::table>
+    for crate::schema::admin_sessions::table
+{
+}
+
+impl diesel::query_source::TableNotEqual<crate::schema::admin_logs::table>
+    for crate::schema::admin_users::table
+{
+}
+
+impl diesel::query_source::TableNotEqual<crate::schema::admin_users::table>
+    for crate::schema::admin_logs::table
+{
+}
+
+impl diesel::query_source::TableNotEqual<crate::schema::admin_log_answers::table>
+    for crate::schema::admin_users::table
+{
+}
+
+impl diesel::query_source::TableNotEqual<crate::schema::admin_users::table>
     for crate::schema::admin_log_answers::table
 {
 }
@@ -186,7 +237,43 @@ impl StoredService {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, diesel::deserialize::FromSqlRow)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct MethodName(String);
+
+impl MethodName {
+    pub fn parse(input: &str) -> Result<Self, NotAMethod> {
+        let name = if input.starts_with('/') {
+            StoredMethod::parse(input)?.name
+        } else {
+            Method::check(SERVICE, input)?;
+            input.to_owned()
+        };
+        Ok(Self(name))
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    #[must_use]
+    pub fn stored_pair(&self) -> [StoredMethod; 2] {
+        [
+            StoredMethod { service: StoredService::Current, name: self.0.clone() },
+            StoredMethod { service: StoredService::Legacy, name: self.0.clone() },
+        ]
+    }
+}
+
+impl From<Method> for MethodName {
+    fn from(method: Method) -> Self {
+        Self(method.name().to_owned())
+    }
+}
+
+#[derive(
+    Debug, Clone, PartialEq, Eq, diesel::expression::AsExpression, diesel::deserialize::FromSqlRow,
+)]
 #[diesel(sql_type = crate::schema::sql_types::AdminMethod)]
 pub struct StoredMethod {
     service: StoredService,
@@ -215,6 +302,18 @@ impl StoredMethod {
 impl std::fmt::Display for StoredMethod {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(formatter, "/{}/{}", self.service.as_str(), self.name)
+    }
+}
+
+impl diesel::serialize::ToSql<crate::schema::sql_types::AdminMethod, diesel::pg::Pg>
+    for StoredMethod
+{
+    fn to_sql<'bytes>(
+        &'bytes self,
+        out: &mut diesel::serialize::Output<'bytes, '_, diesel::pg::Pg>,
+    ) -> diesel::serialize::Result {
+        std::io::Write::write_fmt(out, format_args!("{self}"))?;
+        Ok(diesel::serialize::IsNull::No)
     }
 }
 
@@ -502,18 +601,96 @@ struct SessionRow {
     admin_user_id: crate::types::AdminUserId,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Order {
+    Asc { after: Option<crate::types::AdminLogId> },
+    Desc { before: Option<crate::types::AdminLogId> },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct TimeRange {
+    from: Option<time::OffsetDateTime>,
+    to: Option<time::OffsetDateTime>,
+}
+
+impl TimeRange {
+    #[must_use]
+    pub fn new(
+        from: Option<time::OffsetDateTime>,
+        to: Option<time::OffsetDateTime>,
+    ) -> Option<Self> {
+        if let (Some(start), Some(end)) = (from, to)
+            && start > end
+        {
+            return None;
+        }
+        Some(Self { from, to })
+    }
+}
+
+fn microsecond_floor(at: time::OffsetDateTime) -> time::OffsetDateTime {
+    let remainder = at.nanosecond() % 1_000;
+    at - time::Duration::nanoseconds(i64::from(remainder))
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct ListQuery<'a> {
+    pub order: Order,
+    pub page_size: PageSize,
+    pub methods: Option<&'a [StoredMethod]>,
+    pub admin_public_id: Option<crate::types::Uuidv7>,
+    pub codes: &'a [Code],
+    pub time_range: TimeRange,
+}
+
 pub async fn list(
     connection: &mut crate::ReadConnection<'_>,
-    after: Option<crate::types::AdminLogId>,
-    page_size: PageSize,
+    list_query: ListQuery<'_>,
 ) -> Result<crate::Page<LoggedRow>, crate::Error> {
+    let ListQuery { order, page_size, methods, admin_public_id, codes, time_range } = list_query;
     let mut query = crate::schema::admin_logs::table
         .left_join(crate::schema::admin_log_answers::table)
         .select(LogRow::as_select())
-        .order(crate::schema::admin_logs::id.asc())
         .into_boxed();
-    if let Some(after) = after {
-        query = query.filter(crate::schema::admin_logs::id.gt(after));
+    match order {
+        Order::Asc { after } => {
+            query = query.order(crate::schema::admin_logs::id.asc());
+            if let Some(id) = after {
+                query = query.filter(crate::schema::admin_logs::id.gt(id));
+            }
+        },
+        Order::Desc { before } => {
+            query = query.order(crate::schema::admin_logs::id.desc());
+            if let Some(id) = before {
+                query = query.filter(crate::schema::admin_logs::id.lt(id));
+            }
+        },
+    }
+    if let Some(methods) = methods {
+        query = query.filter(crate::schema::admin_logs::method.eq_any(methods));
+    }
+    if let Some(public_id) = admin_public_id {
+        let users = crate::schema::admin_users::table
+            .filter(crate::schema::admin_users::public_id.eq(public_id))
+            .select(crate::schema::admin_users::id);
+        let sessions = crate::schema::admin_sessions::table
+            .filter(crate::schema::admin_sessions::admin_user_id.eq_any(users))
+            .select(crate::schema::admin_sessions::id.nullable());
+        query = query.filter(crate::schema::admin_logs::admin_session_id.eq_any(sessions));
+    }
+    if !codes.is_empty() {
+        query = query.filter(crate::schema::admin_log_answers::code.eq_any(codes));
+    }
+    if let Some(from) = time_range.from {
+        let floor = microsecond_floor(from);
+        query = if from == floor {
+            query.filter(crate::schema::admin_logs::at.ge(from))
+        } else {
+            query.filter(crate::schema::admin_logs::at.gt(floor))
+        };
+    }
+    if let Some(to) = time_range.to {
+        query = query.filter(crate::schema::admin_logs::at.le(microsecond_floor(to)));
     }
     let page: crate::Page<LogRow> = query.load_page(connection, page_size.get()).await?;
     assert!(page.rows().len() <= usize::from(page_size.get().get()));
@@ -554,13 +731,20 @@ pub async fn list(
             code: log.answer.map(|answer| answer.code),
         }
     });
-    for pair in page.rows().windows(2) {
-        assert!(*pair[0].id < *pair[1].id, "{} {}", *pair[0].id, *pair[1].id);
-    }
-    if let Some(after) = after {
-        for row in page.rows() {
-            assert!(*row.id > *after, "{} after {}", *row.id, *after);
+    let mut previous = match order {
+        Order::Asc { after } => after,
+        Order::Desc { before } => before,
+    };
+    for row in page.rows() {
+        if let Some(id) = previous {
+            match order {
+                Order::Asc { .. } => assert!(*row.id > *id),
+                Order::Desc { .. } => assert!(*row.id < *id),
+            }
         }
+        assert!(time_range.from.is_none_or(|from| row.at >= from));
+        assert!(time_range.to.is_none_or(|to| row.at <= to));
+        previous = Some(row.id);
     }
     Ok(page)
 }
@@ -613,6 +797,34 @@ mod tests {
         assert_eq!(
             crate::queries::admin_logs::PageSizeOutOfRange.to_string(),
             "must be between 1 and 100",
+        );
+    }
+
+    #[test]
+    fn method_name_parses_short_canonical_and_legacy_and_expands_both_services() {
+        let short = crate::queries::admin_logs::MethodName::parse("SetCronEnabled").unwrap();
+        let canonical = crate::queries::admin_logs::MethodName::parse(
+            "/serialmint.admin.v1.AdminService/SetCronEnabled",
+        )
+        .unwrap();
+        let legacy = crate::queries::admin_logs::MethodName::parse(
+            "/cashu_mint.admin.v1.AdminService/SetCronEnabled",
+        )
+        .unwrap();
+        assert_eq!(short, canonical);
+        assert_eq!(short, legacy);
+        assert_eq!(short.as_str(), "SetCronEnabled");
+        let [current, old] = short.stored_pair();
+        assert_eq!(current.to_string(), "/serialmint.admin.v1.AdminService/SetCronEnabled");
+        assert_eq!(old.to_string(), "/cashu_mint.admin.v1.AdminService/SetCronEnabled");
+
+        assert_eq!(
+            crate::queries::admin_logs::MethodName::parse("lowercase"),
+            Err(crate::queries::admin_logs::NotAMethod::Name),
+        );
+        assert_eq!(
+            crate::queries::admin_logs::MethodName::parse("/other.Service/SetCronEnabled"),
+            Err(crate::queries::admin_logs::NotAMethod::OtherService),
         );
     }
 }

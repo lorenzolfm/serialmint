@@ -19,6 +19,11 @@ const _: () = assert!((1_u64 << (DENOMINATION_COUNT - 1)) == database::queries::
 const _: () = assert!(ARRAY_LENGTH_MAX_USIZE == 100);
 const _: () = assert!(!ACTIVE_METADATA_AGE_MAX.is_zero());
 
+pub(crate) type KeysetLookupBatch = database::queries::NonEmptyBatch<
+    database::queries::keysets::KeysetIdV2,
+    { database::queries::keysets::KEYSET_COUNT_MAX_USIZE },
+>;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KeysetDerivationError {
     Derive(cashu::DeriveKeyError),
@@ -780,6 +785,72 @@ impl MintKeys {
         assert!(cache.len() <= count_max);
         entry
     }
+}
+
+fn cache_and_refresh_metadata(
+    mint_keys: &MintKeys,
+    distinct_keyset_ids: &KeysetLookupBatch,
+    cached: std::collections::HashMap<database::queries::keysets::KeysetIdV2, CachedKeyset>,
+    loaded: &[database::queries::keysets::Keyset],
+) -> std::collections::HashMap<database::queries::keysets::KeysetIdV2, CachedKeyset> {
+    let missing_count = distinct_keyset_ids
+        .len()
+        .checked_sub(cached.len())
+        .unwrap_or_else(|| unreachable!("cached keysets are a subset of distinct_keyset_ids"));
+    assert!(missing_count > 0);
+    assert!(loaded.len() <= missing_count);
+    if loaded.is_empty() {
+        return cached;
+    }
+    mint_keys.cache_metadata(loaded);
+    let (refreshed, _) = mint_keys.cached_metadata(distinct_keyset_ids);
+    let expected_min = cached
+        .len()
+        .checked_add(loaded.len())
+        .unwrap_or_else(|| unreachable!("cached + loaded fits within distinct_keyset_ids"));
+    assert!(refreshed.len() >= expected_min);
+    assert!(refreshed.len() <= distinct_keyset_ids.len());
+    refreshed
+}
+
+pub(crate) async fn resolve_metadata_on_connection(
+    connection: &mut database::ReadConnection<'_>,
+    mint_keys: &MintKeys,
+    distinct_keyset_ids: &KeysetLookupBatch,
+) -> Result<
+    std::collections::HashMap<database::queries::keysets::KeysetIdV2, CachedKeyset>,
+    database::Error,
+> {
+    let (cached, missing) = mint_keys.cached_metadata(distinct_keyset_ids);
+    let Ok(missing) = KeysetLookupBatch::try_from_vec(missing) else {
+        assert_eq!(cached.len(), distinct_keyset_ids.len());
+        return Ok(cached);
+    };
+    assert_eq!(cached.len() + missing.len(), distinct_keyset_ids.len());
+    let loaded = database::queries::keysets::find_by_keyset_ids(connection, &missing).await?;
+    Ok(cache_and_refresh_metadata(mint_keys, distinct_keyset_ids, cached, &loaded))
+}
+
+pub(crate) async fn resolve_metadata(
+    database: &database::Pool,
+    mint_keys: &MintKeys,
+    distinct_keyset_ids: &KeysetLookupBatch,
+) -> Result<
+    std::collections::HashMap<database::queries::keysets::KeysetIdV2, CachedKeyset>,
+    database::Error,
+> {
+    let (cached, missing) = mint_keys.cached_metadata(distinct_keyset_ids);
+    let Ok(missing) = KeysetLookupBatch::try_from_vec(missing) else {
+        assert_eq!(cached.len(), distinct_keyset_ids.len());
+        return Ok(cached);
+    };
+    assert_eq!(cached.len() + missing.len(), distinct_keyset_ids.len());
+    let loaded = database
+        .read(async move |connection| {
+            database::queries::keysets::find_by_keyset_ids(connection, &missing).await
+        })
+        .await?;
+    Ok(cache_and_refresh_metadata(mint_keys, distinct_keyset_ids, cached, &loaded))
 }
 
 pub struct ActiveKeysetWithKeys {

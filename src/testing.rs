@@ -145,6 +145,9 @@ impl Served {
         ));
         let schedule =
             std::sync::Arc::new(serialmint::cron::Schedule::new(serialmint::crons::CRONS)?);
+        let lightning_for_solvency = std::sync::Arc::clone(&lightning);
+        let channel_balance: std::sync::Arc<dyn features::solvency::ChannelBalance> =
+            lightning_for_solvency;
         let admin = handlers::grpc::admin::AdminState {
             database: pool.clone(),
             cipher: std::sync::Arc::clone(&cipher),
@@ -156,6 +159,7 @@ impl Served {
             relying_party: std::sync::Arc::new(crate::testing::relying_party()),
             schedule,
             outbox_addresses: serialmint::messages::ADDRESSES,
+            channel_balance,
         };
         let state = handlers::state::AppState {
             database: pool,
@@ -294,7 +298,7 @@ impl Served {
         };
         let (stop, _guard) = stop::new();
         database::within(
-            database::Budget::of(1 + features::melt::PENDING_SETTLE_BATCH_MAX.get()),
+            database::Budget::of(1 + 2 * features::melt::PENDING_SETTLE_BATCH_MAX.get()),
             serialmint::crons::settle_pending_melts_once(&context, &stop, minimum_age),
         )
         .await
