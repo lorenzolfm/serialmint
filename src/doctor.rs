@@ -446,6 +446,30 @@ olkbfWkBjr3YAr4CIQD0rAqMtNNuA77AXRtPtbWz1IBQtBs9ihqjzFU6P0vIVg==
 
     #[test]
     fn report_status_aggregates_and_serializes_as_text_and_json() {
+        let pass_report =
+            crate::doctor::DoctorReport::from_checks(vec![crate::doctor::CheckResult {
+                name: "environment",
+                status: crate::doctor::CheckStatus::Pass,
+                detail: "ok".to_owned(),
+            }]);
+        assert_eq!(pass_report.status, crate::doctor::CheckStatus::Pass);
+        assert!(pass_report.ok);
+
+        let fail_report = crate::doctor::DoctorReport::from_checks(vec![
+            crate::doctor::CheckResult {
+                name: "environment",
+                status: crate::doctor::CheckStatus::Pass,
+                detail: "ok".to_owned(),
+            },
+            crate::doctor::CheckResult {
+                name: "lnd_probe",
+                status: crate::doctor::CheckStatus::Fail,
+                detail: "unreachable".to_owned(),
+            },
+        ]);
+        assert_eq!(fail_report.status, crate::doctor::CheckStatus::Fail);
+        assert!(!fail_report.ok);
+
         let report = crate::doctor::DoctorReport::from_checks(vec![
             crate::doctor::CheckResult {
                 name: "environment",
@@ -459,6 +483,7 @@ olkbfWkBjr3YAr4CIQD0rAqMtNNuA77AXRtPtbWz1IBQtBs9ihqjzFU6P0vIVg==
             },
         ]);
         assert_eq!(report.status, crate::doctor::CheckStatus::Warn);
+        assert!(report.ok);
 
         let mut text = Vec::new();
         report.write_text(&mut text).unwrap();
