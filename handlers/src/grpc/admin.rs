@@ -37,6 +37,8 @@ pub const NO_ACTIVE_ADMIN: &str = "public_id: no active admin has it";
 
 pub const TO_ONESELF: &str = "public_id: no admin grants to themselves";
 
+pub const OF_ONESELF: &str = "public_id: no admin revokes from themselves";
+
 pub const ALREADY_GRANTED: &str = "the admin holds a live grant of that RPC already";
 
 pub const NO_LIVE_GRANT: &str = "the admin holds no live grant of that RPC";
@@ -890,20 +892,18 @@ impl<S: features::cron::Schedule + 'static> AdminHandlers<S> for Handlers {
         _: tonic::Request<crate::grpc::whole::admin::WhoAmIRequest>,
     ) -> Result<tonic::Response<crate::proto::admin::WhoAmIResponse>, tonic::Status> {
         let AdminState { database, .. } = &admin.0;
-        let outcome = features::admin_sessions::authenticate(database, &token)
+        let outcome = features::admin_sessions::identify(database, &token)
             .await
             .map_err(|error| session_status(&error))?;
-        let session = match outcome {
-            features::admin_sessions::AuthenticateOutcome::Full(session) => session,
-            features::admin_sessions::AuthenticateOutcome::MustChangePassword => {
-                return Err(tonic::Status::permission_denied(MUST_CHANGE));
-            },
-            features::admin_sessions::AuthenticateOutcome::NoSession => {
+        let identified = match outcome {
+            features::admin_sessions::IdentifyOutcome::Identified(identified) => identified,
+            features::admin_sessions::IdentifyOutcome::NoSession => {
                 return Err(no_session());
             },
         };
         Ok(tonic::Response::new(crate::proto::admin::WhoAmIResponse {
-            public_id: session.public_id().to_string(),
+            public_id: identified.public_id().to_string(),
+            password_must_change: identified.password_must_change(),
         }))
     }
 
@@ -1107,6 +1107,9 @@ impl<S: features::cron::Schedule + 'static> AdminHandlers<S> for Handlers {
             features::admin_permissions::RevokeOutcome::NoAdmin => {
                 Err(tonic::Status::not_found(NO_ACTIVE_ADMIN))
             },
+            features::admin_permissions::RevokeOutcome::OfOneself => {
+                Err(tonic::Status::invalid_argument(OF_ONESELF))
+            },
             features::admin_permissions::RevokeOutcome::NoLiveGrant => {
                 Err(tonic::Status::not_found(NO_LIVE_GRANT))
             },
@@ -1155,6 +1158,9 @@ impl<S: features::cron::Schedule + 'static> AdminHandlers<S> for Handlers {
                 let granter = match granter {
                     database::queries::admin_user_permissions::Granter::AtCreation => {
                         crate::proto::admin::permission::Granter::AtCreation(())
+                    },
+                    database::queries::admin_user_permissions::Granter::Host => {
+                        crate::proto::admin::permission::Granter::Host(())
                     },
                     database::queries::admin_user_permissions::Granter::Admin { by, expiry } => {
                         let expiry = match expiry {
@@ -2060,6 +2066,60 @@ impl<S: features::cron::Schedule + 'static> AdminHandlers<S> for Handlers {
             .collect();
         let next_after = page.next_after.map(|id| *id);
         Ok(tonic::Response::new(crate::proto::admin::ListAdminLogsResponse { logs, next_after }))
+    }
+
+    type ListAdminsMode = SignedIn<{ logged_transactions(1) }>;
+
+    async fn list_admins(
+        admin: std::sync::Arc<Admin<S>>,
+        token: features::admin_sessions::Token,
+        request: tonic::Request<crate::grpc::whole::admin::ListAdminsRequest>,
+    ) -> Result<tonic::Response<crate::proto::admin::ListAdminsResponse>, tonic::Status> {
+        let AdminState { database, cipher, .. } = &admin.0;
+        let crate::grpc::whole::admin::ListAdminsRequest { after, active_only } =
+            request.into_inner();
+        let after = after
+            .map(|id| {
+                database::types::AdminUserId::from_positive(id).ok_or_else(|| {
+                    invalid("after", &format_args!("must be between 1 and {}", i32::MAX))
+                })
+            })
+            .transpose()?;
+        let active_only = active_only.unwrap_or(false);
+        let outcome = features::admins::list(database, &**cipher, &token, after, active_only)
+            .await
+            .map_err(|error| match error {
+                features::admins::ListError::Database(error) => {
+                    crate::grpc::database_status(&error)
+                },
+                error @ (features::admins::ListError::Open(_)
+                | features::admins::ListError::Email(_)) => {
+                    tracing::error!(%error, "an admin's email couldn't be read");
+                    tonic::Status::internal("the request failed")
+                },
+            })?;
+        let page = match outcome {
+            features::admins::ListOutcome::Listed(page) => page,
+            features::admins::ListOutcome::NoSession => return Err(no_session()),
+            features::admins::ListOutcome::MustChangePassword => {
+                return Err(tonic::Status::permission_denied(MUST_CHANGE));
+            },
+            features::admins::ListOutcome::Forbidden => {
+                return Err(tonic::Status::permission_denied(FORBIDDEN));
+            },
+        };
+        let admins = page
+            .admins
+            .into_iter()
+            .map(|listed| crate::proto::admin::Admin {
+                public_id: listed.public_id.to_string(),
+                email: listed.email.into_string(),
+                created_at: Some(timestamp(listed.created_at)),
+                deactivated_at: listed.deactivated_at.map(timestamp),
+            })
+            .collect();
+        let next_after = page.next_after.map(|id| i64::from(*id));
+        Ok(tonic::Response::new(crate::proto::admin::ListAdminsResponse { admins, next_after }))
     }
 }
 

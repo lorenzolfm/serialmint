@@ -650,6 +650,8 @@ async fn help_and_version_succeed_without_any_environment_variables() {
         &["admin", "create", "--help"],
         &["admin", "deactivate", "--help"],
         &["admin", "remove-passkeys", "--help"],
+        &["admin", "sync-permissions", "--help"],
+        &["admin", "list", "--help"],
     ] {
         let output = binary(&directory, &[]).args(arguments).output().await.unwrap();
         assert!(output.status.success(), "{arguments:?}: {}", output.status);

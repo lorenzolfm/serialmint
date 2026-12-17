@@ -53,6 +53,14 @@ diesel_ids!(
     MeltQuoteId(i64) as BigInt,
 );
 
+impl AdminUserId {
+    #[must_use]
+    pub fn from_positive(id: i64) -> Option<Self> {
+        let narrow = i32::try_from(id).ok()?;
+        (narrow > 0).then_some(Self(narrow))
+    }
+}
+
 impl AdminLogId {
     #[must_use]
     pub const fn from_positive(id: i64) -> Option<Self> {
@@ -69,6 +77,18 @@ impl MeltQuoteId {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn admin_user_id_from_positive_accepts_only_positive_i32_values() {
+        assert_eq!(crate::types::AdminUserId::from_positive(-1), None);
+        assert_eq!(crate::types::AdminUserId::from_positive(0), None);
+        assert_eq!(crate::types::AdminUserId::from_positive(i64::from(i32::MAX) + 1), None);
+        assert_eq!(crate::types::AdminUserId::from_positive(1).map(|id| *id), Some(1));
+        assert_eq!(
+            crate::types::AdminUserId::from_positive(i64::from(i32::MAX)).map(|id| *id),
+            Some(i32::MAX),
+        );
+    }
+
     #[test]
     fn admin_log_id_from_positive_accepts_only_positive_values() {
         assert_eq!(crate::types::AdminLogId::from_positive(-1), None);

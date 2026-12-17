@@ -14,6 +14,11 @@ impl Email {
     pub fn as_str(&self) -> &str {
         &self.0
     }
+
+    #[must_use]
+    pub fn into_string(self) -> String {
+        self.0
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -306,6 +311,138 @@ pub async fn create_solo(
         SoloWrite::EmailTaken => Ok(CreateSoloOutcome::EmailTaken),
         SoloWrite::GranterAlreadyExists => Ok(CreateSoloOutcome::GranterAlreadyExists),
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[must_use]
+pub enum SyncPermissionsOutcome {
+    Synced {
+        public_id: database::types::Uuidv7,
+        granted: Vec<crate::admin_permissions::Permission>,
+    },
+    NotFound,
+    Deactivated,
+}
+
+pub async fn sync_permissions(
+    database: &database::Pool,
+    indexes: &blind_index::Indexes,
+    email: &Email,
+) -> Result<SyncPermissionsOutcome, database::Error> {
+    let tag = database::queries::admin_users::EmailBlindIndex::generate(indexes, email.as_str());
+    let synced = database.write(async move |connection| {
+        let Some(admin) =
+            database::queries::admin_users::find_by_email_blind_index(connection, &tag).await?
+        else {
+            return Ok(SyncPermissionsOutcome::NotFound);
+        };
+        let Some(active) = admin.active() else {
+            return Ok(SyncPermissionsOutcome::Deactivated);
+        };
+        let missing =
+            database::queries::admin_user_permissions::grant_missing(connection, &active).await?;
+        let granted =
+            missing.into_iter().map(crate::admin_permissions::Permission::from_method).collect();
+        Ok(SyncPermissionsOutcome::Synced { public_id: active.public_id(), granted })
+    });
+    synced.await
+}
+
+#[derive(Debug)]
+pub enum ListError {
+    Database(database::Error),
+    Open(seal::OpenError),
+    Email(EmailError),
+}
+
+impl std::fmt::Display for ListError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Database(error) => error.fmt(formatter),
+            Self::Open(error) => write!(formatter, "an admin's email didn't open: {error}"),
+            Self::Email(error) => write!(formatter, "invalid stored admin email: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for ListError {}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListedAdmin {
+    pub public_id: database::types::Uuidv7,
+    pub email: Email,
+    pub created_at: time::OffsetDateTime,
+    pub deactivated_at: Option<time::OffsetDateTime>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListPage {
+    pub admins: Vec<ListedAdmin>,
+    pub next_after: Option<database::types::AdminUserId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[must_use]
+pub enum ListOutcome {
+    Listed(ListPage),
+    NoSession,
+    MustChangePassword,
+    Forbidden,
+}
+
+enum ReadListOutcome {
+    Listed(database::Page<database::queries::admin_users::Listed>),
+    NoSession,
+    MustChangePassword,
+    Forbidden,
+}
+
+pub async fn list(
+    database: &database::Pool,
+    cipher: &impl seal::Open,
+    token: &crate::admin_sessions::Token,
+    after: Option<database::types::AdminUserId>,
+    active_only: bool,
+) -> Result<ListOutcome, ListError> {
+    let digest = token.digest();
+    let read = database
+        .write(async move |connection| {
+            let Some(admin) = crate::admin_sessions::authenticated(connection, &digest).await?
+            else {
+                return Ok(ReadListOutcome::NoSession);
+            };
+            let permission = crate::admin_permissions::Permission::LIST_ADMINS;
+            match crate::admin_permissions::checked(connection, &admin, permission).await? {
+                crate::admin_permissions::Checked::Permitted => {},
+                crate::admin_permissions::Checked::Forbidden => {
+                    return Ok(ReadListOutcome::Forbidden);
+                },
+                crate::admin_permissions::Checked::MustChangePassword => {
+                    return Ok(ReadListOutcome::MustChangePassword);
+                },
+            }
+            let page = database::queries::admin_users::list(connection, after, active_only).await?;
+            Ok(ReadListOutcome::Listed(page))
+        })
+        .await
+        .map_err(ListError::Database)?;
+    let page = match read {
+        ReadListOutcome::Listed(page) => page,
+        ReadListOutcome::NoSession => return Ok(ListOutcome::NoSession),
+        ReadListOutcome::MustChangePassword => return Ok(ListOutcome::MustChangePassword),
+        ReadListOutcome::Forbidden => return Ok(ListOutcome::Forbidden),
+    };
+    let next_after = page.more_after().map(|row| row.id);
+    let admins = page.try_map(|row| {
+        let email: String = cipher.open(&row.email).map_err(ListError::Open)?;
+        Ok(ListedAdmin {
+            public_id: row.public_id,
+            email: Email::try_from(email).map_err(ListError::Email)?,
+            created_at: row.created_at,
+            deactivated_at: row.deactivated_at,
+        })
+    })?;
+    Ok(ListOutcome::Listed(ListPage { admins: admins.into_rows(), next_after }))
 }
 
 pub(crate) struct Cancelled(pub(crate) tokio::task::JoinError);
@@ -679,5 +816,162 @@ mod tests {
         client.execute("UPDATE admin_users SET deactivated_at = now()", &[]).await.unwrap();
         let dup_taken = crate::admins::create_solo(&database, second_dup, &host()).await.unwrap();
         assert!(matches!(dup_taken, crate::admins::CreateSoloOutcome::EmailTaken));
+    }
+
+    #[tokio::test]
+    async fn sync_permissions_grants_missing_idempotently_and_refuses_unknown_or_deactivated() {
+        let (_test_database, database, client) = setup().await;
+        let indexes = blind_index::testing::indexes();
+        let missing = crate::admins::Email::try_from("missing@example.com".to_owned()).unwrap();
+        assert_eq!(
+            crate::admins::sync_permissions(&database, &indexes, &missing).await.unwrap(),
+            crate::admins::SyncPermissionsOutcome::NotFound,
+        );
+
+        let first = made(create(&database, "Admin@Example.com").await);
+        let email = crate::admins::Email::try_from("admin@example.com".to_owned()).unwrap();
+        let synced = crate::admins::sync_permissions(&database, &indexes, &email).await.unwrap();
+        let crate::admins::SyncPermissionsOutcome::Synced { public_id, granted } = synced else {
+            panic!("expected Synced, got {synced:?}");
+        };
+        assert_eq!(public_id, first.created.public_id);
+        let grant_permission =
+            database::queries::admin_user_permissions::PermissionMethod::GrantPermission;
+        let expected_missing: Vec<_> =
+            database::queries::admin_user_permissions::PermissionMethod::ALL
+                .into_iter()
+                .filter(|method| *method != grant_permission)
+                .collect();
+        let methods: Vec<_> = granted.iter().map(|permission| permission.method()).collect();
+        assert_eq!(methods, expected_missing);
+
+        let rerun = crate::admins::sync_permissions(&database, &indexes, &email).await.unwrap();
+        assert_eq!(
+            rerun,
+            crate::admins::SyncPermissionsOutcome::Synced { public_id, granted: Vec::new() },
+        );
+
+        client
+            .execute(
+                "UPDATE admin_users SET deactivated_at = now() WHERE public_id = $1::text::uuid",
+                &[&public_id.to_string()],
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            crate::admins::sync_permissions(&database, &indexes, &email).await.unwrap(),
+            crate::admins::SyncPermissionsOutcome::Deactivated,
+        );
+    }
+
+    #[tokio::test]
+    async fn concurrent_recovery_grants_each_missing_method_once() {
+        let setup = crate::admin_sessions::tests::setup().await;
+        let other = crate::admin_permissions::tests::pod(&setup);
+        let indexes = blind_index::testing::indexes();
+        let email = email(crate::admin_sessions::tests::EMAIL).unwrap();
+        setup.pass(std::time::Duration::from_secs(1));
+
+        let (first, second) = tokio::join!(
+            crate::admins::sync_permissions(&setup.database, &indexes, &email),
+            crate::admins::sync_permissions(&other, &indexes, &email),
+        );
+
+        let mut counts = [first, second].map(|outcome| {
+            let crate::admins::SyncPermissionsOutcome::Synced { granted, .. } = outcome.unwrap()
+            else {
+                panic!("the admin is active");
+            };
+            granted.len()
+        });
+        counts.sort_unstable();
+        let methods = database::queries::admin_user_permissions::PermissionMethod::ALL;
+        assert_eq!(counts, [0, methods.len() - 1]);
+        let rows = setup
+            .client
+            .query("SELECT method::text FROM admin_user_permissions ORDER BY id", &[])
+            .await
+            .unwrap();
+        let paths: Vec<String> = rows.iter().map(|row| row.get(0)).collect();
+        assert_eq!(paths, methods.map(|method| method.to_string()));
+    }
+
+    #[tokio::test]
+    async fn list_admins_decrypts_emails_filters_active_only_and_enforces_permission() {
+        let setup = crate::admin_sessions::tests::setup().await;
+        let (cipher, indexes) = (seal::testing::cipher(), blind_index::testing::indexes());
+        let second =
+            made(create_with(&setup.database, &setup.hasher, "Second@Example.com").await.unwrap());
+        let signed_in = setup.signed_in(setup.password.expose()).await;
+        let token = signed_in.token;
+
+        let must_change = crate::admins::list(&setup.database, &cipher, &token, None, false).await;
+        assert_eq!(must_change.unwrap(), crate::admins::ListOutcome::MustChangePassword);
+
+        setup.pass(std::time::Duration::from_secs(1));
+        let changed = setup
+            .change_with(
+                &token,
+                setup.password.expose(),
+                crate::admin_totp::Offered::Nothing,
+                crate::admin_sessions::tests::NEW,
+            )
+            .await;
+        assert!(matches!(changed, crate::admin_sessions::ChangePasswordOutcome::Changed));
+
+        let forbidden =
+            crate::admins::list(&setup.database, &cipher, &token, None, false).await.unwrap();
+        assert_eq!(forbidden, crate::admins::ListOutcome::Forbidden);
+
+        let first_email =
+            crate::admins::Email::try_from(crate::admin_sessions::tests::EMAIL.to_owned()).unwrap();
+        let synced =
+            crate::admins::sync_permissions(&setup.database, &indexes, &first_email).await.unwrap();
+        assert!(matches!(synced, crate::admins::SyncPermissionsOutcome::Synced { .. }));
+
+        setup
+            .client
+            .execute(
+                "UPDATE admin_users SET deactivated_at = now() WHERE public_id = $1::text::uuid",
+                &[&second.created.public_id.to_string()],
+            )
+            .await
+            .unwrap();
+
+        let all = crate::admins::list(&setup.database, &cipher, &token, None, false).await.unwrap();
+        let crate::admins::ListOutcome::Listed(all) = all else {
+            panic!("expected Listed, got {all:?}");
+        };
+        assert_eq!(all.next_after, None);
+        let emails: Vec<_> = all.admins.iter().map(|admin| admin.email.as_str()).collect();
+        assert_eq!(emails, [crate::admin_sessions::tests::EMAIL, "Second@Example.com"]);
+        assert!(all.admins[0].deactivated_at.is_none());
+        assert!(all.admins[1].deactivated_at.is_some());
+
+        let active =
+            crate::admins::list(&setup.database, &cipher, &token, None, true).await.unwrap();
+        let crate::admins::ListOutcome::Listed(active) = active else {
+            panic!("expected Listed, got {active:?}");
+        };
+        assert_eq!(active.admins.len(), 1);
+        assert_eq!(active.admins[0].email.as_str(), crate::admin_sessions::tests::EMAIL);
+        assert!(!format!("{active:?}").contains(crate::admin_sessions::tests::EMAIL));
+
+        let malformed: seal::Ciphertext<seal::Sensitive> =
+            seal::Seal::seal(&cipher, "invalid@example.com\n").unwrap();
+        let changed = setup
+            .client
+            .execute(
+                "UPDATE admin_users SET email = $1::bytea WHERE deactivated_at IS NOT NULL",
+                &[&malformed.as_bytes()],
+            )
+            .await
+            .unwrap();
+        assert_eq!(changed, 1);
+        let invalid = crate::admins::list(&setup.database, &cipher, &token, None, false).await;
+        assert!(matches!(
+            invalid,
+            Err(crate::admins::ListError::Email(crate::admins::EmailError::NotPrintableAscii))
+        ));
     }
 }

@@ -47,6 +47,10 @@ pub(crate) enum Action {
     SignOut,
     ChangePassword,
     WhoAmI,
+    AdminsList {
+        after: Option<database::types::AdminUserId>,
+        active_only: bool,
+    },
     TotpEnrol,
     TotpConfirm,
     TotpRemove,
@@ -146,6 +150,7 @@ fn parse_action(words: &[String]) -> Option<Result<Action, String>> {
         "sign-out" => Some(expect_empty("sign-out", tail, Action::SignOut)),
         "change-password" => Some(expect_empty("change-password", tail, Action::ChangePassword)),
         "whoami" => Some(expect_empty("whoami", tail, Action::WhoAmI)),
+        "list" => Some(parse_list_admins(tail)),
         "totp" => Some(parse_totp(tail)),
         "permissions" => Some(parse_permissions(tail)),
         "crons" => Some(parse_crons(tail)),
@@ -170,6 +175,38 @@ fn parse_sign_in(tail: &[String]) -> Result<Action, String> {
         [email] if !email.starts_with('-') => Ok(Action::SignIn { email: email.clone() }),
         _ => Err("usage: serialmint admin sign-in <email>".to_owned()),
     }
+}
+
+fn parse_list_admins(tail: &[String]) -> Result<Action, String> {
+    let mut args = tail.iter();
+    let mut after = None;
+    let mut active_only = false;
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--after" => {
+                if after.is_some() {
+                    return Err("--after specified more than once".to_owned());
+                }
+                let Some(value) = args.next() else {
+                    return Err("--after requires a positive admin id".to_owned());
+                };
+                let raw = parse_i64("--after", value)?;
+                let id = database::types::AdminUserId::from_positive(raw)
+                    .ok_or_else(|| format!("--after {raw}: must be between 1 and {}", i32::MAX))?;
+                after = Some(id);
+            },
+            "--active-only" => {
+                if active_only {
+                    return Err("--active-only specified more than once".to_owned());
+                }
+                active_only = true;
+            },
+            other => {
+                return Err(format!("admin list: unexpected argument {other}"));
+            },
+        }
+    }
+    Ok(Action::AdminsList { after, active_only })
 }
 
 fn parse_totp(tail: &[String]) -> Result<Action, String> {
@@ -1135,8 +1172,48 @@ async fn run_with_io<R: std::io::BufRead, W: std::io::Write, E: std::io::Write>(
                 .map_err(|status| format_status(&status))?
                 .into_inner();
             writeln!(io.out, "public_id: {}", response.public_id)
-                .and_then(|()| io.out.flush())
-                .map_err(|error| format!("stdout: {error}"))
+                .map_err(|error| format!("stdout: {error}"))?;
+            if response.password_must_change {
+                writeln!(
+                    io.out,
+                    "password_must_change: true (run `serialmint admin change-password`)"
+                )
+                .map_err(|error| format!("stdout: {error}"))?;
+            }
+            io.out.flush().map_err(|error| format!("stdout: {error}"))
+        },
+        Action::AdminsList { after, active_only } => {
+            let token = read_session_token(session_file)?;
+            let request = authorized(
+                crate::proto::admin::ListAdminsRequest {
+                    after: after.map(|id| i64::from(*id)),
+                    active_only: active_only.then_some(true),
+                },
+                &token,
+            )?;
+            let response = client
+                .list_admins(request)
+                .await
+                .map_err(|status| format_status(&status))?
+                .into_inner();
+            for admin in response.admins {
+                let created_at = format_timestamp(admin.created_at.as_ref());
+                let status = match admin.deactivated_at.as_ref() {
+                    Some(ts) => format!("deactivated at={}", format_timestamp(Some(ts))),
+                    None => "active".to_owned(),
+                };
+                writeln!(
+                    io.out,
+                    "{} email={} created_at={created_at} {status}",
+                    admin.public_id, admin.email
+                )
+                .map_err(|error| format!("stdout: {error}"))?;
+            }
+            if let Some(next_after) = response.next_after {
+                writeln!(io.out, "next_after: {next_after}")
+                    .map_err(|error| format!("stdout: {error}"))?;
+            }
+            io.out.flush().map_err(|error| format!("stdout: {error}"))
         },
         Action::TotpEnrol => {
             let token = read_session_token(session_file)?;
@@ -1201,6 +1278,7 @@ async fn run_with_io<R: std::io::BufRead, W: std::io::Write, E: std::io::Write>(
                     Some(crate::proto::admin::permission::Granter::AtCreation(())) => {
                         "at_creation".to_owned()
                     },
+                    Some(crate::proto::admin::permission::Granter::Host(())) => "host".to_owned(),
                     Some(crate::proto::admin::permission::Granter::GrantedBy(by)) => {
                         let expiry = match by.expiry {
                             Some(crate::proto::admin::granted_by::Expiry::ExpiresAt(ts)) => {
@@ -1685,6 +1763,38 @@ mod tests {
             crate::admin_cli::parse(&words(&["sign-in", "a@b.c"])).unwrap().unwrap().action,
             crate::admin_cli::Action::SignIn { email: "a@b.c".to_owned() }
         );
+        assert_eq!(
+            crate::admin_cli::parse(&words(&["list", "--after", "42", "--active-only"]))
+                .unwrap()
+                .unwrap()
+                .action,
+            crate::admin_cli::Action::AdminsList {
+                after: Some(database::types::AdminUserId::from_positive(42).unwrap()),
+                active_only: true,
+            }
+        );
+        assert_eq!(
+            crate::admin_cli::parse(&words(&["list", "--active-only", "--after", "42"]))
+                .unwrap()
+                .unwrap()
+                .action,
+            crate::admin_cli::Action::AdminsList {
+                after: Some(database::types::AdminUserId::from_positive(42).unwrap()),
+                active_only: true,
+            }
+        );
+        assert!(crate::admin_cli::parse(&words(&["list", "--after"])).unwrap().is_err());
+        assert!(
+            crate::admin_cli::parse(&words(&["list", "--after", "1", "--after", "2"]))
+                .unwrap()
+                .is_err()
+        );
+        assert!(
+            crate::admin_cli::parse(&words(&["list", "--active-only", "--active-only"]))
+                .unwrap()
+                .is_err()
+        );
+        assert!(crate::admin_cli::parse(&words(&["list", "extra"])).unwrap().is_err());
         assert!(crate::admin_cli::parse(&words(&["sign-in", "-x"])).unwrap().is_err());
         assert!(crate::admin_cli::parse(&words(&["sign-in"])).unwrap().is_err());
 
@@ -2597,6 +2707,32 @@ mod tests {
         Ok((String::from_utf8(out).unwrap(), String::from_utf8(prompt).unwrap()))
     }
 
+    async fn add_admin_page(pool: &database::Pool) {
+        use seal::Seal as _;
+
+        let cipher = seal::testing::cipher();
+        let indexes = blind_index::testing::indexes();
+        let hasher = password::Hasher::new(std::num::NonZeroU8::MIN);
+        let hash = hasher.slot().unwrap().hash(&password::Password::generate().unwrap()).unwrap();
+        let host = database::queries::admin_users::Host::try_from("test".to_owned()).unwrap();
+        let page = pool.write(async move |connection| {
+            for index in 1..=database::queries::admin_users::PAGE_ROWS.get() {
+                let email = format!("admin{index}@example.com");
+                let tag =
+                    database::queries::admin_users::EmailBlindIndex::generate(&indexes, &email);
+                let sealed = cipher.seal(email.as_str()).unwrap();
+                let made =
+                    database::queries::admin_users::create(connection, &sealed, &tag, &hash, &host)
+                        .await?;
+                if index == 1 {
+                    database::queries::admin_users::deactivate(connection, made.id).await?;
+                }
+            }
+            Ok(())
+        });
+        database::within(database::Budget::of(1), page).await.unwrap();
+    }
+
     #[tokio::test]
     async fn end_to_end_solo_bootstrap_cli_workflow_and_secret_safety() {
         let served = crate::testing::Served::start().await.unwrap();
@@ -2632,6 +2768,7 @@ mod tests {
             panic!("expected Created");
         };
         let expected_public_id = (*created.public_id).to_string();
+        add_admin_page(&pool).await;
         close_pool.close();
 
         let session_path =
@@ -2649,6 +2786,12 @@ mod tests {
         assert!(out.contains("signed in"), "{out}");
         assert!(out.contains("password_must_change: true"), "{out}");
         assert!(!out.contains(&initial_password), "{out}");
+        let (early_whoami, _) = run_cli(endpoint, &session_path, &["whoami"], "").await.unwrap();
+        assert!(
+            early_whoami.contains(&format!("public_id: {expected_public_id}")),
+            "{early_whoami}"
+        );
+        assert!(early_whoami.contains("password_must_change: true"), "{early_whoami}");
         let saved_token = std::fs::read_to_string(&session_path).unwrap().trim().to_owned();
         assert_ne!(saved_token, "");
         assert!(!out.contains(&saved_token), "{out}");
@@ -2912,6 +3055,31 @@ mod tests {
         assert!(
             run_cli(endpoint, &session_path, &["messages", "revive", "999999"], "").await.is_err()
         );
+
+        let (out, _) = run_cli(endpoint, &session_path, &["list"], "").await.unwrap();
+        assert!(out.contains(&expected_public_id), "{out}");
+        assert!(out.contains("email=solo@example.com"), "{out}");
+        assert!(out.contains("email=admin1@example.com"), "{out}");
+        assert!(out.contains("deactivated at="), "{out}");
+        let page_size = database::queries::admin_users::PAGE_ROWS.get();
+        assert_eq!(out.lines().count(), usize::from(page_size) + 1);
+        let cursor = out.lines().last().unwrap().strip_prefix("next_after: ").unwrap();
+        let (last, _) =
+            run_cli(endpoint, &session_path, &["list", "--after", cursor], "").await.unwrap();
+        assert_eq!(last.lines().count(), 1);
+        let last_email = format!("email=admin{page_size}@example.com");
+        assert!(last.contains(&last_email));
+        assert!(!out.contains(&last_email));
+        let (active_out, _) =
+            run_cli(endpoint, &session_path, &["list", "--active-only"], "").await.unwrap();
+        assert!(active_out.contains("email=solo@example.com"), "{active_out}");
+        assert_eq!(active_out.lines().count(), usize::from(page_size));
+        assert!(active_out.contains(&last_email));
+        assert!(!active_out.contains("deactivated"));
+        assert!(!active_out.contains("next_after:"));
+        let bad_after =
+            run_cli(endpoint, &session_path, &["list", "--after", "0"], "").await.unwrap_err();
+        assert!(bad_after.contains("after"), "{bad_after}");
 
         let (out, _) = run_cli(endpoint, &session_path, &["sign-out"], "").await.unwrap();
         assert!(out.contains("signed out"), "{out}");
