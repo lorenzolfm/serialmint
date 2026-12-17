@@ -352,6 +352,40 @@ pub(crate) fn hash_cancelled(error: crate::admins::Cancelled) -> Error {
     Error::HashCancelled(error.0)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Identified {
+    public_id: database::types::Uuidv7,
+    password_must_change: bool,
+}
+
+impl Identified {
+    #[must_use]
+    pub const fn public_id(&self) -> database::types::Uuidv7 {
+        self.public_id
+    }
+
+    #[must_use]
+    pub const fn password_must_change(&self) -> bool {
+        self.password_must_change
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[must_use]
+pub enum IdentifyOutcome {
+    Identified(Identified),
+    NoSession,
+}
+
+impl IdentifyOutcome {
+    fn from_admin(admin: &database::queries::admin_users::ActiveAdmin) -> Self {
+        Self::Identified(Identified {
+            public_id: admin.public_id(),
+            password_must_change: password_must_change(admin.password()),
+        })
+    }
+}
+
 #[derive(Debug)]
 pub struct FullSession {
     public_id: database::types::Uuidv7,
@@ -370,16 +404,6 @@ pub enum AuthenticateOutcome {
     Full(FullSession),
     MustChangePassword,
     NoSession,
-}
-
-impl AuthenticateOutcome {
-    fn from_admin(admin: &database::queries::admin_users::ActiveAdmin) -> Self {
-        if password_must_change(admin.password()) {
-            Self::MustChangePassword
-        } else {
-            Self::Full(FullSession { public_id: admin.public_id() })
-        }
-    }
 }
 
 pub(crate) struct OpenSession {
@@ -527,24 +551,21 @@ pub(crate) async fn verify<T: Send + 'static>(
 }
 
 enum Answer {
-    Read(AuthenticateOutcome),
+    Read(IdentifyOutcome),
     Write,
 }
 
-pub async fn authenticate(
-    database: &database::Pool,
-    token: &Token,
-) -> Result<AuthenticateOutcome, Error> {
+pub async fn identify(database: &database::Pool, token: &Token) -> Result<IdentifyOutcome, Error> {
     let digest = token.digest();
     let answer = database.read(async move |connection| {
         let answer = match look_up(connection, &digest).await? {
-            Lookup::NoSession => Answer::Read(AuthenticateOutcome::NoSession),
+            Lookup::NoSession => Answer::Read(IdentifyOutcome::NoSession),
             Lookup::Ends(..) => Answer::Write,
             Lookup::Open(open) => {
                 if open.last_seen_due() {
                     Answer::Write
                 } else {
-                    Answer::Read(AuthenticateOutcome::from_admin(open.admin()))
+                    Answer::Read(IdentifyOutcome::from_admin(open.admin()))
                 }
             },
         };
@@ -556,13 +577,28 @@ pub async fn authenticate(
             let digest = token.digest();
             let written = database.write(async move |connection| {
                 let Some(admin) = authenticated(connection, &digest).await? else {
-                    return Ok(AuthenticateOutcome::NoSession);
+                    return Ok(IdentifyOutcome::NoSession);
                 };
-                Ok(AuthenticateOutcome::from_admin(&admin))
+                Ok(IdentifyOutcome::from_admin(&admin))
             });
             Ok(written.await?)
         },
     }
+}
+
+pub async fn authenticate(
+    database: &database::Pool,
+    token: &Token,
+) -> Result<AuthenticateOutcome, Error> {
+    Ok(match identify(database, token).await? {
+        IdentifyOutcome::NoSession => AuthenticateOutcome::NoSession,
+        IdentifyOutcome::Identified(admin) if admin.password_must_change() => {
+            AuthenticateOutcome::MustChangePassword
+        },
+        IdentifyOutcome::Identified(admin) => {
+            AuthenticateOutcome::Full(FullSession { public_id: admin.public_id() })
+        },
+    })
 }
 
 #[derive(Debug, PartialEq)]
@@ -1620,5 +1656,41 @@ pub(crate) mod tests {
         let hash_now = "SELECT password_hash::text FROM admin_user_passwords";
         let hash_now: String = setup.client.query_one(hash_now, &[]).await.unwrap().get(0);
         assert_eq!(hash_now, hash.as_str());
+    }
+
+    #[tokio::test]
+    async fn identify_accepts_issued_password_clears_flag_after_change_and_rejects_ended() {
+        let setup = setup().await;
+        let signed_in = setup.signed_in(setup.password.expose()).await;
+        assert!(signed_in.password_must_change);
+        let token = signed_in.token;
+
+        let early = crate::admin_sessions::identify(&setup.database, &token).await.unwrap();
+        let crate::admin_sessions::IdentifyOutcome::Identified(early) = early else {
+            panic!("expected Identified, got {early:?}");
+        };
+        assert!(early.password_must_change());
+        assert!(matches!(
+            setup.authenticated(&token).await,
+            crate::admin_sessions::AuthenticateOutcome::MustChangePassword,
+        ));
+
+        setup.pass(std::time::Duration::from_secs(1));
+        let changed = setup.change(&token, setup.password.expose(), NEW).await;
+        assert!(matches!(changed, crate::admin_sessions::ChangePasswordOutcome::Changed));
+
+        let after = crate::admin_sessions::identify(&setup.database, &token).await.unwrap();
+        let crate::admin_sessions::IdentifyOutcome::Identified(after) = after else {
+            panic!("expected Identified, got {after:?}");
+        };
+        assert_eq!(after.public_id(), early.public_id());
+        assert!(!after.password_must_change());
+
+        let signed_out = crate::admin_sessions::sign_out(&setup.database, &token).await.unwrap();
+        assert_eq!(signed_out, crate::admin_sessions::SignOutOutcome::SignedOut);
+        assert_eq!(
+            crate::admin_sessions::identify(&setup.database, &token).await.unwrap(),
+            crate::admin_sessions::IdentifyOutcome::NoSession,
+        );
     }
 }

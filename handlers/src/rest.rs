@@ -25,6 +25,19 @@ pub trait InService: Send + Sync + 'static {
 #[derive(Clone)]
 struct Tracked<C>(C);
 
+#[derive(Clone)]
+pub(super) struct UpgradeHold(std::sync::Arc<dyn Fn() -> Box<dyn Send> + Send + Sync>);
+
+impl UpgradeHold {
+    fn new<C: InService + Clone>(connection: C) -> Self {
+        Self(std::sync::Arc::new(move || Box::new(connection.enter())))
+    }
+
+    pub(super) fn enter(&self) -> Box<dyn Send> {
+        (self.0)()
+    }
+}
+
 pub mod budgeted {
     struct Group<S> {
         budget: database::Budget,
@@ -82,7 +95,8 @@ pub mod budgeted {
 #[derive(Clone)]
 pub struct Connection<C> {
     router: axum::Router,
-    connection: Tracked<C>,
+    tracked: Tracked<C>,
+    upgrade_hold: UpgradeHold,
 }
 
 impl<C: InService + Clone> tower::Service<axum::http::Request<axum::body::Body>> for Connection<C> {
@@ -101,7 +115,8 @@ impl<C: InService + Clone> tower::Service<axum::http::Request<axum::body::Body>>
     }
 
     fn call(&mut self, mut request: axum::http::Request<axum::body::Body>) -> Self::Future {
-        request.extensions_mut().insert(self.connection.clone());
+        request.extensions_mut().insert(self.tracked.clone());
+        request.extensions_mut().insert(self.upgrade_hold.clone());
         tower::Service::call(&mut self.router, request)
     }
 }
@@ -121,7 +136,8 @@ impl<C: InService, S: Clone + Send + Sync + 'static> Served<C, S> {
 impl<C: InService + Clone> Served<C> {
     #[must_use]
     pub fn for_connection(&self, connection: C) -> Connection<C> {
-        Connection { router: self.router.clone(), connection: Tracked(connection) }
+        let upgrade_hold = UpgradeHold::new(connection.clone());
+        Connection { router: self.router.clone(), tracked: Tracked(connection), upgrade_hold }
     }
 }
 
@@ -306,6 +322,7 @@ async fn in_service<C: InService + Clone>(
         tracing::error!("a REST request arrived with no InService tracker");
         return boundary.internal();
     };
+    assert!(parts.extensions.get::<UpgradeHold>().is_some());
     let in_service = serving.enter();
     let response =
         next.run(axum::extract::Request::from_parts(parts, axum::body::Body::from(whole))).await;

@@ -531,24 +531,13 @@ async fn unknown_is_not_failed_and_only_definite_failure_frees_pending_proofs() 
     assert_eq!(status, axum::http::StatusCode::BAD_REQUEST);
     assert_eq!(swap_error["code"], 11002);
 
-    let look_client = served.look().await.unwrap();
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
-    loop {
-        let live_count: i64 = look_client
-            .query_one(
-                "SELECT count(*) FROM outbox
-                  WHERE address = 'melt-pay-requested' AND dead_at IS NULL AND expired_at IS NULL",
-                &[],
-            )
-            .await
-            .unwrap()
-            .get(0);
-        if lightning.payment_attempts(payment_hash) > 0 && live_count == 0 {
-            break;
-        }
-        assert!(tokio::time::Instant::now() < deadline, "outbox never finished PayRequested");
-        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-    }
+    crate::serve::rest_followups_tests::wait_for_pay_outbox_idle(
+        &served,
+        &lightning,
+        payment_hash,
+        1,
+    )
+    .await;
 
     let check_in_flight = served.settle_pending_melts(std::time::Duration::ZERO).await.unwrap();
     assert_eq!(check_in_flight.settled, 0);
@@ -590,7 +579,10 @@ async fn unknown_is_not_failed_and_only_definite_failure_frees_pending_proofs() 
     assert_eq!(status, axum::http::StatusCode::OK);
     assert_eq!(still_pending_quote["state"], "PENDING");
 
-    let pending_at_unix_micros: i64 = look_client
+    let pending_at_unix_micros: i64 = served
+        .look()
+        .await
+        .unwrap()
         .query_one(
             "SELECT (EXTRACT(EPOCH FROM pending_at) * 1000000)::bigint
                FROM melt_quotes WHERE payment_hash = $1",
@@ -720,6 +712,8 @@ async fn unknown_is_not_failed_and_only_definite_failure_frees_pending_proofs() 
     .await;
     assert_eq!(status, axum::http::StatusCode::OK);
     assert_eq!(cron_pending["state"], "PENDING");
+    crate::serve::rest_followups_tests::wait_for_pay_outbox_idle(&served, &lightning, cron_hash, 1)
+        .await;
     lightning.set_tracked_payment(
         cron_hash,
         serialmint::lightning::PaymentState::Succeeded {
@@ -731,6 +725,7 @@ async fn unknown_is_not_failed_and_only_definite_failure_frees_pending_proofs() 
     assert_eq!(check_settled.settled, 1);
     assert_eq!(check_settled.failed, 0);
     assert_eq!(check_settled.still_pending, 0);
+    assert_eq!(lightning.payment_attempts(cron_hash), 1);
 }
 
 #[tokio::test]
