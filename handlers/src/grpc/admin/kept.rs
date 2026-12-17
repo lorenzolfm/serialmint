@@ -248,8 +248,30 @@ impl Kept for crate::proto::admin::ListKeysetsRequest {
 
 impl Kept for crate::proto::admin::ListAdminLogsRequest {
     fn kept(&self) -> Self {
-        let Self { after, page_size } = self;
-        Self { after: *after, page_size: *page_size }
+        let Self {
+            after,
+            page_size,
+            before,
+            order,
+            methods,
+            admin_public_id,
+            response_codes,
+            from,
+            to,
+            mutations_only,
+        } = self;
+        Self {
+            after: *after,
+            page_size: *page_size,
+            before: *before,
+            order: *order,
+            methods: methods.clone(),
+            admin_public_id: admin_public_id.clone(),
+            response_codes: response_codes.clone(),
+            from: *from,
+            to: *to,
+            mutations_only: *mutations_only,
+        }
     }
 }
 
@@ -883,8 +905,20 @@ mod tests {
         assert!(list_keysets.kept() == list_keysets);
         holds_no_secret("ListKeysets", &list_keysets.kept().encode_to_vec());
 
-        let list_logs =
-            crate::proto::admin::ListAdminLogsRequest { after: Some(5), page_size: Some(25) };
+        let list_logs = crate::proto::admin::ListAdminLogsRequest {
+            after: None,
+            page_size: Some(25),
+            before: Some(50),
+            order: Some(crate::proto::admin::AdminLogOrder {
+                direction: Some(crate::proto::admin::admin_log_order::Direction::Desc(())),
+            }),
+            methods: vec!["SetCronEnabled".to_owned()],
+            admin_public_id: Some("01900000-0000-7000-8000-000000000000".to_owned()),
+            response_codes: vec![0, 7],
+            from: Some(prost_types::Timestamp { seconds: 1_700_000_000, nanos: 0 }),
+            to: Some(prost_types::Timestamp { seconds: 1_800_000_000, nanos: 0 }),
+            mutations_only: Some(true),
+        };
         assert!(list_logs.kept() == list_logs);
         holds_no_secret("ListAdminLogs", &list_logs.kept().encode_to_vec());
     }
@@ -1030,7 +1064,20 @@ mod tests {
         check("ReviveMessage", &crate::proto::admin::ReviveMessageRequest { id: 12 });
         check(
             "ListAdminLogs",
-            &crate::proto::admin::ListAdminLogsRequest { after: Some(5), page_size: Some(25) },
+            &crate::proto::admin::ListAdminLogsRequest {
+                after: Some(5),
+                page_size: Some(25),
+                before: None,
+                order: Some(crate::proto::admin::AdminLogOrder {
+                    direction: Some(crate::proto::admin::admin_log_order::Direction::Asc(())),
+                }),
+                methods: vec!["SetCronEnabled".to_owned()],
+                admin_public_id: Some("01900000-0000-7000-8000-000000000000".to_owned()),
+                response_codes: vec![0],
+                from: Some(prost_types::Timestamp { seconds: 1_700_000_000, nanos: 0 }),
+                to: Some(prost_types::Timestamp { seconds: 1_800_000_000, nanos: 0 }),
+                mutations_only: Some(true),
+            },
         );
 
         assert_eq!(

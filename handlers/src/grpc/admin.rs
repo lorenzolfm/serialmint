@@ -1844,30 +1844,104 @@ impl<S: features::cron::Schedule + 'static> AdminHandlers<S> for Handlers {
         request: tonic::Request<crate::grpc::whole::admin::ListAdminLogsRequest>,
     ) -> Result<tonic::Response<crate::proto::admin::ListAdminLogsResponse>, tonic::Status> {
         let AdminState { database, cipher, .. } = &admin.0;
-        let crate::grpc::whole::admin::ListAdminLogsRequest { after, page_size } =
-            request.into_inner();
-        let after = after
-            .map(|id| {
-                database::types::AdminLogId::from_positive(id)
-                    .ok_or_else(|| invalid("after", &"must be positive"))
-            })
-            .transpose()?;
+        let crate::grpc::whole::admin::ListAdminLogsRequest {
+            after,
+            page_size,
+            before,
+            order,
+            methods,
+            admin_public_id,
+            response_codes,
+            from,
+            to,
+            mutations_only,
+        } = request.into_inner();
+        let order = match order {
+            None
+            | Some(crate::grpc::whole::admin::AdminLogOrder {
+                direction: crate::grpc::whole::admin::admin_log_order::Direction::Asc(()),
+            }) => database::queries::admin_logs::Order::Asc,
+            Some(crate::grpc::whole::admin::AdminLogOrder {
+                direction: crate::grpc::whole::admin::admin_log_order::Direction::Desc(()),
+            }) => database::queries::admin_logs::Order::Desc,
+        };
+        let cursor = match (after, before) {
+            (Some(_), Some(_)) => {
+                return Err(invalid("before", &"cannot be set together with after"));
+            },
+            (Some(id), None) => {
+                if order != database::queries::admin_logs::Order::Asc {
+                    return Err(invalid("after", &"cannot be used with DESC order"));
+                }
+                let id = database::types::AdminLogId::from_positive(id)
+                    .ok_or_else(|| invalid("after", &"must be positive"))?;
+                Some(database::queries::admin_logs::Cursor::After(id))
+            },
+            (None, Some(id)) => {
+                if order != database::queries::admin_logs::Order::Desc {
+                    return Err(invalid("before", &"requires DESC order"));
+                }
+                let id = database::types::AdminLogId::from_positive(id)
+                    .ok_or_else(|| invalid("before", &"must be positive"))?;
+                Some(database::queries::admin_logs::Cursor::Before(id))
+            },
+            (None, None) => None,
+        };
         let page_size = match page_size {
             None => database::queries::admin_logs::PageSize::DEFAULT,
             Some(value) => database::queries::admin_logs::PageSize::new(value)
                 .map_err(|error| invalid("page_size", &error))?,
         };
-        let outcome = features::admin_logs::list(database, &**cipher, &token, after, page_size)
+        let mut parsed_methods = Vec::with_capacity(methods.len());
+        for raw in methods {
+            let parsed = database::queries::admin_logs::MethodName::parse(&raw)
+                .map_err(|error| invalid("methods", &error))?;
+            parsed_methods.push(parsed);
+        }
+        parsed_methods.sort();
+        parsed_methods.dedup();
+        let admin_public_id = admin_public_id
+            .map(|value| crate::parse::parse_field("admin_public_id", value))
+            .transpose()?;
+        let mut codes = Vec::with_capacity(response_codes.len());
+        for raw in response_codes {
+            let narrow = i16::try_from(raw)
+                .map_err(|_| invalid("response_codes", &"must be between 0 and 16"))?;
+            let code = database::queries::admin_logs::Code::try_from(narrow)
+                .map_err(|_| invalid("response_codes", &"must be between 0 and 16"))?;
+            if !codes.contains(&code) {
+                codes.push(code);
+            }
+        }
+        let from = from.map(|ts| parse_timestamp("from", ts)).transpose()?;
+        let to = to.map(|ts| parse_timestamp("to", ts)).transpose()?;
+        if let (Some(from_at), Some(to_at)) = (from, to)
+            && from_at > to_at
+        {
+            return Err(invalid("from", &"must not be after to"));
+        }
+        let list_request = features::admin_logs::ListRequest {
+            cursor,
+            order,
+            page_size,
+            methods: parsed_methods,
+            admin_public_id,
+            codes,
+            from,
+            to,
+            mutations_only: mutations_only.unwrap_or(false),
+        };
+        let outcome = features::admin_logs::list(database, &**cipher, &token, list_request)
             .await
             .map_err(|error| match error {
-                features::admin_logs::ListError::Database(error) => {
-                    crate::grpc::database_status(&error)
-                },
-                features::admin_logs::ListError::Open(error) => {
-                    tracing::error!(%error, "an admin log's body didn't open");
-                    tonic::Status::internal("the request failed")
-                },
-            })?;
+            features::admin_logs::ListError::Database(error) => {
+                crate::grpc::database_status(&error)
+            },
+            features::admin_logs::ListError::Open(error) => {
+                tracing::error!(%error, "an admin log's body didn't open");
+                tonic::Status::internal("the request failed")
+            },
+        })?;
         let page = match outcome {
             features::admin_logs::ListOutcome::Listed(page) => page,
             features::admin_logs::ListOutcome::NoSession => return Err(no_session()),
@@ -1900,7 +1974,12 @@ impl<S: features::cron::Schedule + 'static> AdminHandlers<S> for Handlers {
             })
             .collect();
         let next_after = page.next_after.map(|id| *id);
-        Ok(tonic::Response::new(crate::proto::admin::ListAdminLogsResponse { logs, next_after }))
+        let next_before = page.next_before.map(|id| *id);
+        Ok(tonic::Response::new(crate::proto::admin::ListAdminLogsResponse {
+            logs,
+            next_after,
+            next_before,
+        }))
     }
 }
 
