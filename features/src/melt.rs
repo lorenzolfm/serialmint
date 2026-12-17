@@ -41,11 +41,6 @@ const _: () = assert!(
         <= database::queries::keysets::KEYSET_COUNT_MAX_USIZE
 );
 
-type KeysetLookupBatch = database::queries::NonEmptyBatch<
-    database::queries::keysets::KeysetIdV2,
-    { database::queries::keysets::KEYSET_COUNT_MAX_USIZE },
->;
-
 type KeysetRowLookupBatch = database::queries::NonEmptyBatch<
     database::types::KeysetRowId,
     { database::queries::keysets::KEYSET_COUNT_MAX_USIZE },
@@ -139,7 +134,10 @@ impl crate::watch::Watch for MeltQuoteWatch {
             database::queries::blind_signatures::find_by_melt_quotes_ordered(connection, &paid_ids)
                 .await?;
         for (quote_id, signature) in ordered {
-            change_by_quote.entry(*quote_id).or_default().push(to_issued_signature(&signature));
+            change_by_quote
+                .entry(*quote_id)
+                .or_default()
+                .push(crate::swap::IssuedSignature::from_stored(&signature));
         }
         let mut results = Vec::with_capacity(quotes.len());
         for quote in quotes {
@@ -450,7 +448,7 @@ pub async fn find_quote(
                 )
                 .await?
                 .iter()
-                .map(to_issued_signature)
+                .map(crate::swap::IssuedSignature::from_stored)
                 .collect()
             } else {
                 Vec::new()
@@ -536,6 +534,17 @@ struct StagedInput {
     secret: database::queries::proofs::HashedProofSecret,
     signature: cashu::Point,
     witness: Option<database::queries::proofs::ProofWitness>,
+}
+
+impl StagedInput {
+    fn as_input_to_verify(&self) -> crate::swap::InputToVerify<'_> {
+        crate::swap::InputToVerify {
+            amount: self.amount,
+            secret: &self.secret,
+            signature: self.signature,
+            witness: self.witness.as_ref(),
+        }
+    }
 }
 
 struct StagedMelt {
@@ -687,7 +696,7 @@ async fn check_quote_for_melt(
                 .await?;
                 return Ok(QuoteCheck::Finished(MeltOutcome::Replayed {
                     quote: Box::new(quote),
-                    change: change.iter().map(to_issued_signature).collect(),
+                    change: change.iter().map(crate::swap::IssuedSignature::from_stored).collect(),
                 }));
             }
             return Ok(QuoteCheck::Finished(MeltOutcome::AlreadyPaid));
@@ -697,32 +706,6 @@ async fn check_quote_for_melt(
         return Ok(QuoteCheck::Finished(MeltOutcome::Expired));
     }
     Ok(QuoteCheck::Unpaid(Box::new(quote)))
-}
-
-async fn resolve_keyset_metadata(
-    connection: &mut database::ReadConnection<'_>,
-    mint_keys: &crate::keysets::MintKeys,
-    distinct_keyset_ids: &KeysetLookupBatch,
-) -> Result<
-    std::collections::HashMap<database::queries::keysets::KeysetIdV2, crate::keysets::CachedKeyset>,
-    database::Error,
-> {
-    assert!(distinct_keyset_ids.len() <= crate::keysets::ARRAY_LENGTH_MAX_USIZE * 2);
-    let (cached, missing) = mint_keys.cached_metadata(distinct_keyset_ids);
-    let Ok(missing) = KeysetLookupBatch::try_from_vec(missing) else {
-        assert_eq!(cached.len(), distinct_keyset_ids.len());
-        return Ok(cached);
-    };
-    let loaded = database::queries::keysets::find_by_keyset_ids(connection, &missing).await?;
-    assert!(loaded.len() <= missing.len());
-    if loaded.is_empty() {
-        return Ok(cached);
-    }
-    mint_keys.cache_metadata(&loaded);
-    let (refreshed, _) = mint_keys.cached_metadata(distinct_keyset_ids);
-    assert!(refreshed.len() >= cached.len());
-    assert!(refreshed.len() <= distinct_keyset_ids.len());
-    Ok(refreshed)
 }
 
 async fn melt_preflight(
@@ -786,12 +769,14 @@ async fn melt_preflight(
     assert_eq!(input_keyset_ids.len(), staged.inputs.len());
     assert_eq!(output_keyset_ids.len(), staged.outputs.len());
     assert_eq!(distinct_keyset_ids.len(), seen_keyset_ids.len());
-    let distinct_keyset_ids =
-        KeysetLookupBatch::try_from_vec(distinct_keyset_ids).unwrap_or_else(|_| {
+    let distinct_keyset_ids = crate::keysets::KeysetLookupBatch::try_from_vec(distinct_keyset_ids)
+        .unwrap_or_else(|_| {
             unreachable!("distinct_keyset_ids is non-empty and bounded by 2 * ARRAY_LENGTH_MAX")
         });
 
-    let keysets = resolve_keyset_metadata(connection, mint_keys, &distinct_keyset_ids).await?;
+    let keysets =
+        crate::keysets::resolve_metadata_on_connection(connection, mint_keys, &distinct_keyset_ids)
+            .await?;
 
     let mut input_fees = Vec::with_capacity(staged.inputs.len());
     let mut input_keysets: Vec<crate::keysets::CachedKeyset> =
@@ -864,15 +849,10 @@ async fn melt_preflight(
 
 fn verify_spending_conditions_for_melt(staged: &StagedMelt, now_unix: i64) -> bool {
     assert_ne!(staged.quote_id_string, "");
-    let condition_inputs: Vec<cashu::SpendingConditionProofInput<'_>> = staged
-        .inputs
-        .iter()
-        .map(|input| cashu::SpendingConditionProofInput {
-            secret: input.secret.secret().as_str(),
-            signature: input.signature,
-            witness: input.witness.as_ref().map(database::queries::proofs::ProofWitness::as_str),
-        })
-        .collect();
+    let condition_inputs = crate::swap::build_spending_condition_inputs(
+        &staged.inputs,
+        StagedInput::as_input_to_verify,
+    );
     let condition_outputs: Vec<cashu::SpendingConditionOutputInput> = staged
         .outputs
         .iter()
@@ -881,7 +861,6 @@ fn verify_spending_conditions_for_melt(staged: &StagedMelt, now_unix: i64) -> bo
             blinded_message: output.blinded_message,
         })
         .collect();
-    assert_eq!(condition_inputs.len(), staged.inputs.len());
     assert_eq!(condition_outputs.len(), staged.outputs.len());
     cashu::verify_spending_conditions(
         &condition_inputs,
@@ -903,36 +882,16 @@ fn verify_melt(
     assert_eq!(resolved.input_keysets.len(), staged.inputs.len());
     assert_eq!(resolved.output_keyset.is_some(), !staged.outputs.is_empty());
 
-    let mut derived_cache: std::collections::HashMap<
-        database::queries::keysets::KeysetIdV2,
-        std::sync::Arc<crate::keysets::DerivedKeyset>,
-    > = std::collections::HashMap::new();
-    for keyset in resolved.input_keysets.iter() {
-        if let std::collections::hash_map::Entry::Vacant(vacant) =
-            derived_cache.entry(keyset.keyset_id())
-        {
-            let derived = mint_keys.cached_keyset_for(keyset).map_err(MeltError::Derivation)?;
-            vacant.insert(derived);
-        }
-    }
-    assert!(!derived_cache.is_empty());
-    assert!(derived_cache.len() <= resolved.input_keysets.len());
+    let derived_cache = crate::swap::derive_input_keysets(mint_keys, &resolved.input_keysets)
+        .map_err(MeltError::Derivation)?;
 
-    for (staged_input, keyset) in staged.inputs.iter().zip(resolved.input_keysets.iter()) {
-        let derived = &derived_cache[&keyset.keyset_id()];
-        let secret_key = derived.secret_key(staged_input.amount);
-        let hashed_secret = staged_input.secret.hashed_secret();
-        if cashu::verify_point(
-            secret_key,
-            cashu::PointSignature {
-                hashed_secret: &hashed_secret,
-                signature: &staged_input.signature,
-            },
-        )
-        .is_err()
-        {
-            return Ok(VerifyOutcome::Refused(MeltOutcome::ProofVerificationFailed));
-        }
+    if !crate::swap::verify_bdhke_slice(
+        &staged.inputs,
+        &resolved.input_keysets,
+        &derived_cache,
+        StagedInput::as_input_to_verify,
+    ) {
+        return Ok(VerifyOutcome::Refused(MeltOutcome::ProofVerificationFailed));
     }
 
     if !resolved.balanced {
@@ -943,32 +902,12 @@ fn verify_melt(
         return Ok(VerifyOutcome::Refused(MeltOutcome::ProofVerificationFailed));
     }
 
-    let new_pending_proofs: Vec<database::queries::proofs::NewSpentProof> = staged
-        .inputs
-        .iter()
-        .zip(resolved.input_keysets.iter())
-        .map(|(staged_input, keyset)| database::queries::proofs::NewSpentProof {
-            secret: staged_input.secret.clone(),
-            keyset_row_id: keyset.id(),
-            amount: staged_input.amount,
-            signature: staged_input.signature,
-            witness: staged_input.witness.clone(),
-        })
-        .collect();
-    let mut new_pending_proofs = crate::swap::SwapBatch::try_from_vec(new_pending_proofs)
-        .unwrap_or_else(|_| unreachable!("new_pending_proofs came from SwapBatch"));
-    new_pending_proofs
-        .sort_unstable_by_key(|proof| proof.secret.hashed_secret().to_compressed_bytes());
-    assert_eq!(new_pending_proofs.len(), staged.inputs.len());
-    assert!(new_pending_proofs.windows(2).all(|pair| {
-        pair[0].secret.hashed_secret().to_compressed_bytes()
-            < pair[1].secret.hashed_secret().to_compressed_bytes()
-    }));
-    let proofs_sum: u64 = new_pending_proofs
-        .iter()
-        .try_fold(0_u64, |total, proof| total.checked_add(proof.amount.get()))
-        .unwrap_or_else(|| unreachable!("ARRAY_LENGTH_MAX * DENOMINATION_MAX fits in u64"));
-    assert_eq!(proofs_sum, staged.input_sum);
+    let new_pending_proofs = crate::swap::prepare_sorted_spent_proofs(
+        &staged.inputs,
+        &resolved.input_keysets,
+        staged.input_sum,
+        StagedInput::as_input_to_verify,
+    );
 
     let change_outputs = resolved.output_keyset.map(|keyset| {
         let mut outputs = Vec::with_capacity(staged.outputs.len());
@@ -1186,7 +1125,7 @@ async fn try_melt_replay(
                 .await?;
         return Ok(Some(MeltOutcome::Replayed {
             quote: Box::new(quote),
-            change: change.iter().map(to_issued_signature).collect(),
+            change: change.iter().map(crate::swap::IssuedSignature::from_stored).collect(),
         }));
     }
     if quote.pending_at().is_some() {
@@ -1877,17 +1816,6 @@ fn melt_request_digest(
         hasher.update(output.blinded_message.to_compressed_bytes());
     }
     database::queries::RequestDigest::new(hasher.finalize().into())
-}
-
-fn to_issued_signature(
-    signature: &database::queries::blind_signatures::StoredBlindSignature,
-) -> crate::swap::IssuedSignature {
-    crate::swap::IssuedSignature {
-        amount: signature.amount(),
-        keyset_id: signature.keyset_id(),
-        blinded_signature: signature.blinded_signature(),
-        dleq: signature.dleq(),
-    }
 }
 
 fn decompose_change(amount: u64) -> Vec<u64> {
