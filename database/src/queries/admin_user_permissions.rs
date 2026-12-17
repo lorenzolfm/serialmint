@@ -238,9 +238,20 @@ pub async fn grant_all_at_creation(
     connection: &mut crate::WriteConnection<'_>,
     admin_user_id: crate::types::AdminUserId,
 ) -> Result<Vec<crate::types::AdminPermissionId>, crate::Error> {
+    grant_from_host(connection, admin_user_id, &PermissionMethod::ALL).await
+}
+
+async fn grant_from_host(
+    connection: &mut crate::WriteConnection<'_>,
+    admin_user_id: crate::types::AdminUserId,
+    methods: &[PermissionMethod],
+) -> Result<Vec<crate::types::AdminPermissionId>, crate::Error> {
+    assert_ne!(methods, []);
+    assert!(methods.len() <= PermissionMethod::ALL.len());
     let now = connection.now();
-    let rows: Vec<_> = PermissionMethod::ALL
-        .into_iter()
+    let rows: Vec<_> = methods
+        .iter()
+        .copied()
         .map(|method| {
             (
                 crate::schema::admin_user_permissions::admin_user_id.eq(admin_user_id),
@@ -252,7 +263,7 @@ pub async fn grant_all_at_creation(
             )
         })
         .collect();
-    let expected = u16::try_from(PermissionMethod::ALL.len())
+    let expected = u16::try_from(methods.len())
         .unwrap_or_else(|_| unreachable!("PermissionMethod::ALL fits in u16"));
     diesel::insert_into(crate::schema::admin_user_permissions::table)
         .values(rows)
@@ -267,47 +278,28 @@ struct HeldMethod {
     method: PermissionMethod,
 }
 
-pub async fn grant_missing_at_creation(
+pub async fn grant_missing(
     connection: &mut crate::WriteConnection<'_>,
-    admin_user_id: crate::types::AdminUserId,
+    admin: &crate::queries::admin_users::ActiveAdmin,
 ) -> Result<Vec<PermissionMethod>, crate::Error> {
+    let admin_user_id = admin.id();
     let now = connection.now();
+    let count = u16::try_from(PermissionMethod::ALL.len())
+        .unwrap_or_else(|_| unreachable!("PermissionMethod::ALL fits in u16"));
     let held_methods: Vec<HeldMethod> = crate::schema::admin_user_permissions::table
         .filter(crate::schema::admin_user_permissions::admin_user_id.eq(admin_user_id))
         .filter(held(now))
         .select(HeldMethod::as_select())
-        .load_at_most(connection, PAGE_ROWS.get())
+        .load_at_most(connection, count)
         .await?;
     let missing: Vec<PermissionMethod> = PermissionMethod::ALL
         .into_iter()
         .filter(|method| !held_methods.iter().any(|held| held.method == *method))
         .collect();
-    if missing.is_empty() {
-        return Ok(missing);
+    if !missing.is_empty() {
+        let inserted = grant_from_host(connection, admin_user_id, &missing).await?;
+        assert_eq!(inserted.len(), missing.len());
     }
-    let rows: Vec<_> = missing
-        .iter()
-        .copied()
-        .map(|method| {
-            (
-                crate::schema::admin_user_permissions::admin_user_id.eq(admin_user_id),
-                crate::schema::admin_user_permissions::method.eq(method),
-                crate::schema::admin_user_permissions::granted_at.eq(now),
-                crate::schema::admin_user_permissions::granted_by_admin_user_id
-                    .eq(None::<crate::types::AdminUserId>),
-                crate::schema::admin_user_permissions::expires_at.eq(None::<time::OffsetDateTime>),
-            )
-        })
-        .collect();
-    let expected = u16::try_from(missing.len())
-        .unwrap_or_else(|_| unreachable!("missing permissions fit in u16"));
-    let inserted: Vec<crate::types::AdminPermissionId> =
-        diesel::insert_into(crate::schema::admin_user_permissions::table)
-            .values(rows)
-            .returning(crate::schema::admin_user_permissions::id)
-            .get_exact(connection, expected)
-            .await?;
-    assert_eq!(inserted.len(), missing.len());
     Ok(missing)
 }
 
@@ -370,7 +362,10 @@ pub async fn revoke(
     revoker: crate::types::AdminUserId,
 ) -> Result<(), crate::Error> {
     let now = connection.now();
-    let permission = crate::schema::admin_user_permissions::table.find(id).filter(held(now));
+    let permission = crate::schema::admin_user_permissions::table
+        .find(id)
+        .filter(crate::schema::admin_user_permissions::admin_user_id.ne(revoker))
+        .filter(held(now));
     diesel::update(permission)
         .set((
             crate::schema::admin_user_permissions::revoked_at.eq(now),
@@ -396,6 +391,7 @@ pub async fn held_by_an_active_admin(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Granter<Admin> {
     AtCreation,
+    Host,
     Admin { by: Admin, expiry: Expiry },
 }
 
@@ -420,6 +416,8 @@ struct Row {
     id: crate::types::AdminPermissionId,
     method: PermissionMethod,
     granted_at: time::OffsetDateTime,
+    #[diesel(select_expression = crate::schema::admin_users::created_at)]
+    admin_created_at: time::OffsetDateTime,
     granted_by_admin_user_id: Option<crate::types::AdminUserId>,
     expires_at: Option<time::OffsetDateTime>,
     revoked_at: Option<time::OffsetDateTime>,
@@ -432,6 +430,7 @@ pub async fn list_granted_to(
     after: Option<i64>,
 ) -> Result<crate::Page<Grant>, crate::Error> {
     let mut list = crate::schema::admin_user_permissions::table
+        .inner_join(crate::schema::admin_users::table)
         .filter(crate::schema::admin_user_permissions::admin_user_id.eq(admin_user_id))
         .select(Row::as_select())
         .order(crate::schema::admin_user_permissions::id)
@@ -445,17 +444,19 @@ pub async fn list_granted_to(
             id,
             method,
             granted_at,
+            admin_created_at,
             granted_by_admin_user_id,
             expires_at,
             revoked_at,
             revoked_by_admin_user_id,
         } = row;
         let granter = match (granted_by_admin_user_id, expires_at) {
-            (None, None) => Granter::AtCreation,
+            (None, None) if granted_at == admin_created_at => Granter::AtCreation,
+            (None, None) => Granter::Host,
             (Some(by), None) => Granter::Admin { by, expiry: Expiry::Never },
             (Some(by), Some(at)) => Granter::Admin { by, expiry: Expiry::At(at) },
             (None, Some(at)) => {
-                unreachable!("{}: made with its admin, and expiring at {at}", *id)
+                unreachable!("{}: granted by the host, and expiring at {at}", *id)
             },
         };
         let revocation = match (revoked_at, revoked_by_admin_user_id) {

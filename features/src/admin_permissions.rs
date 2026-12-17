@@ -154,6 +154,12 @@ const _: () = {
 };
 
 impl Permission {
+    pub(crate) const fn from_method(
+        method: database::queries::admin_user_permissions::PermissionMethod,
+    ) -> Self {
+        Self(method)
+    }
+
     pub const GRANT: Self =
         Self(database::queries::admin_user_permissions::PermissionMethod::GrantPermission);
 
@@ -545,7 +551,8 @@ pub async fn list(
             .iter()
             .flat_map(|grant| {
                 let granter = match grant.granter {
-                    database::queries::admin_user_permissions::Granter::AtCreation => None,
+                    database::queries::admin_user_permissions::Granter::AtCreation
+                    | database::queries::admin_user_permissions::Granter::Host => None,
                     database::queries::admin_user_permissions::Granter::Admin { by, .. } => {
                         Some(by)
                     },
@@ -579,6 +586,9 @@ pub async fn list(
                 let granter = match granter {
                     database::queries::admin_user_permissions::Granter::AtCreation => {
                         database::queries::admin_user_permissions::Granter::AtCreation
+                    },
+                    database::queries::admin_user_permissions::Granter::Host => {
+                        database::queries::admin_user_permissions::Granter::Host
                     },
                     database::queries::admin_user_permissions::Granter::Admin { by, expiry } => {
                         let by = public_id(by);

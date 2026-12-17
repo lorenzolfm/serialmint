@@ -1815,39 +1815,18 @@ async fn a_holder_cannot_revoke_its_own_permission_over_grpc() {
     let served = crate::testing::Served::start().await.unwrap();
     let mut client = client(&served.admin_url).await;
     let first_token = changed_as(&served, &mut client, EMAIL).await;
-    let other_email = "other@example.com";
-    let other_token = changed_as(&served, &mut client, other_email).await;
+    let other_token = changed_as(&served, &mut client, OTHER).await;
     let other_id = who_am_i(&mut client, &other_token).await.unwrap();
-    let revoke_method = "/serialmint.admin.v1.AdminService/RevokePermission".to_owned();
-    let grant_req = crate::proto::admin::GrantPermissionRequest {
-        public_id: other_id.clone(),
-        method: revoke_method.clone(),
-        expiry: Some(crate::proto::admin::grant_permission_request::Expiry::Never(())),
-        proof: Some(crate::proto::admin::StepUpProof {
-            by: Some(crate::proto::admin::step_up_proof::By::Password(
-                crate::proto::admin::PasswordProof {
-                    password: NEW.to_owned(),
-                    second_factor: Some(
-                        crate::proto::admin::password_proof::SecondFactor::None(()),
-                    ),
-                },
-            )),
-        }),
-    };
-    client.grant_permission(with_token(grant_req, &first_token)).await.unwrap();
+    grant(&mut client, &first_token, &other_id, "RevokePermission").await.unwrap();
 
+    let revoke_method = path("RevokePermission");
     let revoke_req = crate::proto::admin::RevokePermissionRequest {
-        public_id: other_id.clone(),
+        public_id: other_id,
         method: revoke_method.clone(),
         proof: Some(crate::proto::admin::StepUpProof {
-            by: Some(crate::proto::admin::step_up_proof::By::Password(
-                crate::proto::admin::PasswordProof {
-                    password: NEW.to_owned(),
-                    second_factor: Some(
-                        crate::proto::admin::password_proof::SecondFactor::None(()),
-                    ),
-                },
-            )),
+            by: Some(crate::proto::admin::step_up_proof::By::Password(by_password(
+                NO_FACTOR_TO_STEP_UP,
+            ))),
         }),
     };
     let refused = client.revoke_permission(with_token(revoke_req, &other_token)).await;
@@ -1923,13 +1902,34 @@ async fn list_admins_enforces_permission_decrypts_emails_and_filters_active_only
     assert!(matches!(deactivated, features::admin_sessions::DeactivateOutcome::Deactivated));
     close_pool.close();
 
-    let bad_after = client
-        .list_admins(with_token(
-            crate::proto::admin::ListAdminsRequest { after: Some(0), active_only: None },
-            &first_token,
-        ))
-        .await;
-    assert_eq!(bad_after.err().unwrap().code(), tonic::Code::InvalidArgument);
+    let history = list(&mut client, &first_token, &first_id).await.unwrap();
+    let (initial, recovered) = history.split_first().unwrap();
+    assert!(matches!(
+        initial.granter,
+        Some(crate::proto::admin::permission::Granter::AtCreation(()))
+    ));
+    assert_eq!(
+        recovered.len() + 1,
+        database::queries::admin_user_permissions::PermissionMethod::ALL.len()
+    );
+    for grant in recovered {
+        assert!(matches!(grant.granter, Some(crate::proto::admin::permission::Granter::Host(()))));
+    }
+
+    for after in [0, -1, i64::from(i32::MAX) + 1] {
+        let bad_after = client
+            .list_admins(with_token(
+                crate::proto::admin::ListAdminsRequest { after: Some(after), active_only: None },
+                &first_token,
+            ))
+            .await;
+        assert_status(
+            bad_after,
+            tonic::Code::InvalidArgument,
+            "after: must be between 1 and 2147483647",
+            &[&first_token],
+        );
+    }
 
     let all = client
         .list_admins(with_token(

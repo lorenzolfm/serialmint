@@ -406,16 +406,6 @@ pub enum AuthenticateOutcome {
     NoSession,
 }
 
-impl AuthenticateOutcome {
-    fn from_admin(admin: &database::queries::admin_users::ActiveAdmin) -> Self {
-        if password_must_change(admin.password()) {
-            Self::MustChangePassword
-        } else {
-            Self::Full(FullSession { public_id: admin.public_id() })
-        }
-    }
-}
-
 pub(crate) struct OpenSession {
     id: database::types::AdminSessionId,
     admin: database::queries::admin_users::ActiveAdmin,
@@ -560,8 +550,8 @@ pub(crate) async fn verify<T: Send + 'static>(
     Ok((found, verified.map_err(Error::Verify)?))
 }
 
-enum Answer<T> {
-    Read(T),
+enum Answer {
+    Read(IdentifyOutcome),
     Write,
 }
 
@@ -600,34 +590,15 @@ pub async fn authenticate(
     database: &database::Pool,
     token: &Token,
 ) -> Result<AuthenticateOutcome, Error> {
-    let digest = token.digest();
-    let answer = database.read(async move |connection| {
-        let answer = match look_up(connection, &digest).await? {
-            Lookup::NoSession => Answer::Read(AuthenticateOutcome::NoSession),
-            Lookup::Ends(..) => Answer::Write,
-            Lookup::Open(open) => {
-                if open.last_seen_due() {
-                    Answer::Write
-                } else {
-                    Answer::Read(AuthenticateOutcome::from_admin(open.admin()))
-                }
-            },
-        };
-        Ok(answer)
-    });
-    match answer.await? {
-        Answer::Read(outcome) => Ok(outcome),
-        Answer::Write => {
-            let digest = token.digest();
-            let written = database.write(async move |connection| {
-                let Some(admin) = authenticated(connection, &digest).await? else {
-                    return Ok(AuthenticateOutcome::NoSession);
-                };
-                Ok(AuthenticateOutcome::from_admin(&admin))
-            });
-            Ok(written.await?)
+    Ok(match identify(database, token).await? {
+        IdentifyOutcome::NoSession => AuthenticateOutcome::NoSession,
+        IdentifyOutcome::Identified(admin) if admin.password_must_change() => {
+            AuthenticateOutcome::MustChangePassword
         },
-    }
+        IdentifyOutcome::Identified(admin) => {
+            AuthenticateOutcome::Full(FullSession { public_id: admin.public_id() })
+        },
+    })
 }
 
 #[derive(Debug, PartialEq)]

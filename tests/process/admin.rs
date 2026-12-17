@@ -9,7 +9,7 @@ pub(crate) async fn run(
     run_command(name, "create", database_url, keys, stdin).await
 }
 
-async fn run_command(
+pub(crate) async fn run_command(
     name: &str,
     command_name: &str,
     database_url: &str,

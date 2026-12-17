@@ -1273,6 +1273,25 @@ async fn no_admin_password_token_or_email_is_exported_or_written() {
         .unwrap()
         .into_inner();
     assert!(!after.password_must_change);
+    let synced = crate::admin::run_command(
+        "no_admin_secret_sync",
+        "sync-permissions",
+        test_database.url(),
+        crate::admin::KEYS,
+        &format!("{ADMIN_EMAIL}\n"),
+    )
+    .await;
+    assert!(synced.status.success());
+    let listed = client
+        .list_admins(with_token(
+            crate::admin_proto::ListAdminsRequest { after: None, active_only: None },
+            &token,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(listed.admins.len(), 1);
+    assert_eq!(listed.admins[0].email, ADMIN_EMAIL);
     let enrol = with_token(crate::admin_proto::EnrolTotpRequest {}, &token);
     let uri = client.enrol_totp(enrol).await.unwrap().into_inner().otpauth_uri;
     let secret = totp::testing::secret_of_uri(&uri);
@@ -1326,7 +1345,7 @@ async fn no_admin_password_token_or_email_is_exported_or_written() {
         .filter(|(_, span)| span.name.starts_with("serialmint.admin.v1.AdminService/"))
         .map(|(_, span)| span.name.clone())
         .collect();
-    assert_eq!(methods.len(), 7, "{methods:?}");
+    assert_eq!(methods.len(), 8, "{methods:?}");
     for export in collector.exports() {
         let bytes = String::from_utf8_lossy(&export.bytes);
         for secret in &secrets {

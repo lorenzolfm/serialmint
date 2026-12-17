@@ -1121,6 +1121,9 @@ impl<S: features::cron::Schedule + 'static> AdminHandlers<S> for Handlers {
                     database::queries::admin_user_permissions::Granter::AtCreation => {
                         crate::proto::admin::permission::Granter::AtCreation(())
                     },
+                    database::queries::admin_user_permissions::Granter::Host => {
+                        crate::proto::admin::permission::Granter::Host(())
+                    },
                     database::queries::admin_user_permissions::Granter::Admin { by, expiry } => {
                         let expiry = match expiry {
                             database::queries::admin_user_permissions::Expiry::Never => {
@@ -1918,8 +1921,9 @@ impl<S: features::cron::Schedule + 'static> AdminHandlers<S> for Handlers {
             request.into_inner();
         let after = after
             .map(|id| {
-                database::types::AdminUserId::from_positive(id)
-                    .ok_or_else(|| invalid("after", &"must be positive"))
+                database::types::AdminUserId::from_positive(id).ok_or_else(|| {
+                    invalid("after", &format_args!("must be between 1 and {}", i32::MAX))
+                })
             })
             .transpose()?;
         let active_only = active_only.unwrap_or(false);
@@ -1929,8 +1933,9 @@ impl<S: features::cron::Schedule + 'static> AdminHandlers<S> for Handlers {
                 features::admins::ListError::Database(error) => {
                     crate::grpc::database_status(&error)
                 },
-                features::admins::ListError::Open(error) => {
-                    tracing::error!(%error, "an admin's email didn't open");
+                error @ (features::admins::ListError::Open(_)
+                | features::admins::ListError::Email(_)) => {
+                    tracing::error!(%error, "an admin's email couldn't be read");
                     tonic::Status::internal("the request failed")
                 },
             })?;
@@ -1949,7 +1954,7 @@ impl<S: features::cron::Schedule + 'static> AdminHandlers<S> for Handlers {
             .into_iter()
             .map(|listed| crate::proto::admin::Admin {
                 public_id: listed.public_id.to_string(),
-                email: listed.email,
+                email: listed.email.into_string(),
                 created_at: Some(timestamp(listed.created_at)),
                 deactivated_at: listed.deactivated_at.map(timestamp),
             })

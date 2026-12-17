@@ -20,6 +20,7 @@ Commands:
   admin deactivate        Deactivate an admin user (reads email from stdin)
   admin remove-passkeys   Remove live passkeys for an admin (reads email from stdin)
   admin sync-permissions  Grant all missing permissions to an admin (reads email from stdin)
+  admin list              List admins and their email addresses (requires ListAdmins)
 
 Options:
   -h, --help              Print help
@@ -37,6 +38,8 @@ Commands:
   deactivate        Deactivate an admin user (requires DATABASE_URL, BLIND_INDEX_KEY)
   remove-passkeys   Remove live passkeys (requires DATABASE_URL, BLIND_INDEX_KEY)
   sync-permissions  Grant missing permissions (requires DATABASE_URL, BLIND_INDEX_KEY)
+  list              List admins and their email addresses (requires ListAdmins)
+  whoami            Show the signed-in admin's public id and any required password change
 
 Options:
   -h, --help        Print help
@@ -84,7 +87,10 @@ Options:
 ";
 
 const ADMIN_SYNC_PERMISSIONS_HELP: &str = "\
-Idempotently grant all missing admin permissions to an active admin user
+Grant every missing admin permission to an active admin user
+
+New grants never expire. This restores revoked and expired permissions.
+Existing grants keep their expiry. Run only for an admin who should have full access.
 
 Usage:
   serialmint admin sync-permissions
@@ -96,6 +102,20 @@ Options:
   -h, --help  Print help
 ";
 
+const ADMIN_LIST_HELP: &str = "\
+List admin public ids, email addresses, creation times and deactivation status
+
+Usage:
+  serialmint admin list [--after <id>] [--active-only]
+
+Requires a signed-in session with a changed password and the ListAdmins permission.
+
+Options:
+  --after <id>   Continue from the previous page's next_after value
+  --active-only  Exclude deactivated admins
+  -h, --help     Print help
+";
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum HelpTopic {
     Root,
@@ -104,6 +124,7 @@ pub(crate) enum HelpTopic {
     AdminDeactivate,
     AdminRemovePasskeys,
     AdminSyncPermissions,
+    AdminList,
 }
 
 #[derive(Debug, PartialEq)]
@@ -174,6 +195,9 @@ impl Command {
             {
                 Ok(Self::Help(HelpTopic::AdminSyncPermissions))
             },
+            [admin, list, flag] if admin == "admin" && list == "list" && is_help(flag) => {
+                Ok(Self::Help(HelpTopic::AdminList))
+            },
             [admin, rest @ ..] if admin == "admin" => match crate::admin_cli::parse(rest) {
                 Some(parsed) => parsed.map(Self::AdminClient),
                 None => Err(USAGE.to_owned()),
@@ -191,6 +215,7 @@ pub(crate) fn help_text(topic: HelpTopic) -> &'static str {
         HelpTopic::AdminDeactivate => ADMIN_DEACTIVATE_HELP,
         HelpTopic::AdminRemovePasskeys => ADMIN_REMOVE_PASSKEYS_HELP,
         HelpTopic::AdminSyncPermissions => ADMIN_SYNC_PERMISSIONS_HELP,
+        HelpTopic::AdminList => ADMIN_LIST_HELP,
     }
 }
 
@@ -346,8 +371,8 @@ async fn sync_permissions(
                 "nothing".to_owned()
             } else {
                 granted
-                    .iter()
-                    .map(|method| method.method().to_string())
+                    .into_iter()
+                    .map(features::admin_permissions::Permission::path)
                     .collect::<Vec<_>>()
                     .join(", ")
             };
@@ -910,6 +935,10 @@ mod tests {
                 Ok(crate::commands::Command::Help(crate::commands::HelpTopic::AdminRemovePasskeys))
             );
             assert_eq!(
+                parse(&["admin", "list", flag]),
+                Ok(crate::commands::Command::Help(crate::commands::HelpTopic::AdminList))
+            );
+            assert_eq!(
                 parse(&["admin", "sync-permissions", flag]),
                 Ok(crate::commands::Command::Help(
                     crate::commands::HelpTopic::AdminSyncPermissions,
@@ -930,6 +959,7 @@ mod tests {
             crate::commands::HelpTopic::AdminDeactivate,
             crate::commands::HelpTopic::AdminRemovePasskeys,
             crate::commands::HelpTopic::AdminSyncPermissions,
+            crate::commands::HelpTopic::AdminList,
         ] {
             assert!(crate::commands::help_text(topic).contains("Usage:"), "{topic:?}");
         }
@@ -941,6 +971,8 @@ mod tests {
             &["serve"][..],
             &["admin"],
             &["other", "whoami"],
+            &["other", "list", "--help"],
+            &["admin", "other", "--help"],
             &["admin", "create", "admin@example.com"],
             &["admin", "create", "a@b", "c@d"],
             &["admin", "delete"],

@@ -73,7 +73,32 @@ serialmint admin --help
 serialmint admin create --help
 serialmint admin deactivate --help
 serialmint admin remove-passkeys --help
+serialmint admin sync-permissions --help
+serialmint admin list --help
 ```
+
+### Admin permission recovery
+
+Use `serialmint admin sync-permissions` on the host only for an active admin who should
+have **every permission**. It reads the email from stdin and needs `DATABASE_URL` and
+`BLIND_INDEX_KEY`. Each missing permission gets a permanent grant, including permissions
+previously revoked or expired. Existing grants keep their expiry. The command prints the
+public id and newly granted methods. A repeat with nothing missing prints `granted: nothing`.
+
+Admins cannot revoke their own permissions. Ask another admin with `RevokePermission` to
+revoke a grant. In permission history, `at_creation` means the host granted access at the
+account's creation timestamp. Other host grants appear as `host`.
+
+On a signed-in session, `serialmint admin whoami` shows the public id even before the first
+password change. If it prints `password_must_change: true`, run `serialmint admin change-password`.
+With `ListAdmins`, run `serialmint admin list` to see up to 100 admins and their email addresses.
+Add `--active-only` to omit deactivated accounts. Pass the printed `next_after` value to
+`--after` on the next call and keep the same filter.
+
+Upgrade all servers before granting `ListAdmins` or running recovery. Older servers cannot
+decode that permission in grant history. Once the database contains a `ListAdmins` grant,
+even a revoked one, the previous permission constraint cannot be restored without losing
+history. Keep the expanded schema and roll forward.
 
 ### Subcommands
 

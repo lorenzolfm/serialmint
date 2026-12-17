@@ -180,7 +180,7 @@ fn parse_list_admins(tail: &[String]) -> Result<Action, String> {
                 };
                 let raw = parse_i64("--after", value)?;
                 let id = database::types::AdminUserId::from_positive(raw)
-                    .ok_or_else(|| format!("after: {raw} must be positive"))?;
+                    .ok_or_else(|| format!("--after {raw}: must be between 1 and {}", i32::MAX))?;
                 after = Some(id);
             },
             "--active-only" => {
@@ -1123,6 +1123,7 @@ async fn run_with_io<R: std::io::BufRead, W: std::io::Write, E: std::io::Write>(
                     Some(crate::proto::admin::permission::Granter::AtCreation(())) => {
                         "at_creation".to_owned()
                     },
+                    Some(crate::proto::admin::permission::Granter::Host(())) => "host".to_owned(),
                     Some(crate::proto::admin::permission::Granter::GrantedBy(by)) => {
                         let expiry = match by.expiry {
                             Some(crate::proto::admin::granted_by::Expiry::ExpiresAt(ts)) => {
@@ -2323,6 +2324,32 @@ mod tests {
         Ok((String::from_utf8(out).unwrap(), String::from_utf8(prompt).unwrap()))
     }
 
+    async fn add_admin_page(pool: &database::Pool) {
+        use seal::Seal as _;
+
+        let cipher = seal::testing::cipher();
+        let indexes = blind_index::testing::indexes();
+        let hasher = password::Hasher::new(std::num::NonZeroU8::MIN);
+        let hash = hasher.slot().unwrap().hash(&password::Password::generate().unwrap()).unwrap();
+        let host = database::queries::admin_users::Host::try_from("test".to_owned()).unwrap();
+        let page = pool.write(async move |connection| {
+            for index in 1..=database::queries::admin_users::PAGE_ROWS.get() {
+                let email = format!("admin{index}@example.com");
+                let tag =
+                    database::queries::admin_users::EmailBlindIndex::generate(&indexes, &email);
+                let sealed = cipher.seal(email.as_str()).unwrap();
+                let made =
+                    database::queries::admin_users::create(connection, &sealed, &tag, &hash, &host)
+                        .await?;
+                if index == 1 {
+                    database::queries::admin_users::deactivate(connection, made.id).await?;
+                }
+            }
+            Ok(())
+        });
+        database::within(database::Budget::of(1), page).await.unwrap();
+    }
+
     #[tokio::test]
     async fn end_to_end_solo_bootstrap_cli_workflow_and_secret_safety() {
         let served = crate::testing::Served::start().await.unwrap();
@@ -2358,6 +2385,7 @@ mod tests {
             panic!("expected Created");
         };
         let expected_public_id = (*created.public_id).to_string();
+        add_admin_page(&pool).await;
         close_pool.close();
 
         let session_path =
@@ -2603,10 +2631,24 @@ mod tests {
         let (out, _) = run_cli(endpoint, &session_path, &["list"], "").await.unwrap();
         assert!(out.contains(&expected_public_id), "{out}");
         assert!(out.contains("email=solo@example.com"), "{out}");
-        assert!(out.contains("active"), "{out}");
+        assert!(out.contains("email=admin1@example.com"), "{out}");
+        assert!(out.contains("deactivated at="), "{out}");
+        let page_size = database::queries::admin_users::PAGE_ROWS.get();
+        assert_eq!(out.lines().count(), usize::from(page_size) + 1);
+        let cursor = out.lines().last().unwrap().strip_prefix("next_after: ").unwrap();
+        let (last, _) =
+            run_cli(endpoint, &session_path, &["list", "--after", cursor], "").await.unwrap();
+        assert_eq!(last.lines().count(), 1);
+        let last_email = format!("email=admin{page_size}@example.com");
+        assert!(last.contains(&last_email));
+        assert!(!out.contains(&last_email));
         let (active_out, _) =
             run_cli(endpoint, &session_path, &["list", "--active-only"], "").await.unwrap();
         assert!(active_out.contains("email=solo@example.com"), "{active_out}");
+        assert_eq!(active_out.lines().count(), usize::from(page_size));
+        assert!(active_out.contains(&last_email));
+        assert!(!active_out.contains("deactivated"));
+        assert!(!active_out.contains("next_after:"));
         let bad_after =
             run_cli(endpoint, &session_path, &["list", "--after", "0"], "").await.unwrap_err();
         assert!(bad_after.contains("after"), "{bad_after}");
