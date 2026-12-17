@@ -253,6 +253,26 @@ impl Kept for crate::proto::admin::ListAdminLogsRequest {
     }
 }
 
+impl Kept for crate::proto::admin::ResolvePendingMeltRequest {
+    fn kept(&self) -> Self {
+        let Self { quote_digest, expected_state_version, resolution, proof } = self;
+        let proof = proof.as_ref().map(kept_proof);
+        Self {
+            quote_digest: quote_digest.clone(),
+            expected_state_version: *expected_state_version,
+            resolution: resolution.clone(),
+            proof,
+        }
+    }
+}
+
+impl Kept for crate::proto::admin::GetSolvencyRequest {
+    fn kept(&self) -> Self {
+        let Self {} = self;
+        Self {}
+    }
+}
+
 fn redact_message<M: Kept + Default>(body: &[u8]) -> Option<Vec<u8>> {
     M::decode(body).ok().map(|message| message.kept().encode_to_vec())
 }
@@ -318,6 +338,9 @@ pub(crate) fn redact_logged_body(
         features::admin_permissions::Rpc::ListAdminLogs => {
             redact_message::<crate::proto::admin::ListAdminLogsRequest>(body)
         },
+        features::admin_permissions::Rpc::ResolvePendingMelt => {
+            redact_message::<crate::proto::admin::ResolvePendingMeltRequest>(body)
+        },
         features::admin_permissions::Rpc::SignOut
         | features::admin_permissions::Rpc::WhoAmI
         | features::admin_permissions::Rpc::EnrolTotp
@@ -327,7 +350,8 @@ pub(crate) fn redact_logged_body(
         | features::admin_permissions::Rpc::ListPasskeys
         | features::admin_permissions::Rpc::BeginPasskeySignIn
         | features::admin_permissions::Rpc::BeginPasskeyStepUp
-        | features::admin_permissions::Rpc::ListKeysets => None,
+        | features::admin_permissions::Rpc::ListKeysets
+        | features::admin_permissions::Rpc::GetSolvency => None,
     };
     match redacted {
         Some(bytes) if !contains_bearer_token(&bytes) => bytes,
@@ -404,9 +428,18 @@ mod tests {
             ),
             expected_active_keyset_id:
                 "01aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
-            proof,
+            proof: proof.clone(),
         };
         assert!(rotate.kept() == rotate, "RotateKeyset keeps the assertion");
+        let resolve = crate::proto::admin::ResolvePendingMeltRequest {
+            quote_digest: "aa".repeat(32),
+            expected_state_version: 2,
+            resolution: Some(crate::proto::admin::resolve_pending_melt_request::Resolution::Fail(
+                (),
+            )),
+            proof,
+        };
+        assert!(resolve.kept() == resolve, "ResolvePendingMelt keeps the assertion");
     }
 
     #[test]
@@ -887,6 +920,72 @@ mod tests {
             crate::proto::admin::ListAdminLogsRequest { after: Some(5), page_size: Some(25) };
         assert!(list_logs.kept() == list_logs);
         holds_no_secret("ListAdminLogs", &list_logs.kept().encode_to_vec());
+
+        let solvency = crate::proto::admin::GetSolvencyRequest {};
+        assert!(solvency.kept() == solvency);
+        holds_no_secret("GetSolvency", &solvency.kept().encode_to_vec());
+    }
+
+    #[test]
+    fn a_kept_resolve_pending_melt_holds_resolution_and_no_password_or_code() {
+        for (second_factor, kept_factor) in [
+            (None, None),
+            (
+                Some(crate::proto::admin::password_proof::SecondFactor::None(())),
+                Some(crate::proto::admin::password_proof::SecondFactor::None(())),
+            ),
+            (
+                Some(crate::proto::admin::password_proof::SecondFactor::TotpCode(
+                    "123456".to_owned(),
+                )),
+                Some(crate::proto::admin::password_proof::SecondFactor::TotpCode(String::new())),
+            ),
+            (
+                Some(crate::proto::admin::password_proof::SecondFactor::RecoveryCode(
+                    "ABCD-EFGH-IJKL-MNOP".to_owned(),
+                )),
+                Some(
+                    crate::proto::admin::password_proof::SecondFactor::RecoveryCode(String::new()),
+                ),
+            ),
+        ] {
+            let resolution =
+                Some(crate::proto::admin::resolve_pending_melt_request::Resolution::Settle(
+                    crate::proto::admin::ResolvePendingMeltSettle {
+                        preimage: "11".repeat(32),
+                        fee_paid_satoshis: 3,
+                    },
+                ));
+            let resolve = crate::proto::admin::ResolvePendingMeltRequest {
+                quote_digest: "22".repeat(32),
+                expected_state_version: 4,
+                resolution: resolution.clone(),
+                proof: Some(crate::proto::admin::StepUpProof {
+                    by: Some(crate::proto::admin::step_up_proof::By::Password(
+                        crate::proto::admin::PasswordProof {
+                            password: "hunter2!".to_owned(),
+                            second_factor,
+                        },
+                    )),
+                }),
+            };
+            let kept = resolve.kept();
+            let expected = crate::proto::admin::ResolvePendingMeltRequest {
+                quote_digest: "22".repeat(32),
+                expected_state_version: 4,
+                resolution,
+                proof: Some(crate::proto::admin::StepUpProof {
+                    by: Some(crate::proto::admin::step_up_proof::By::Password(
+                        crate::proto::admin::PasswordProof {
+                            password: String::new(),
+                            second_factor: kept_factor,
+                        },
+                    )),
+                }),
+            };
+            assert!(kept == expected, "the kept request is the one expected");
+            holds_no_secret("ResolvePendingMelt", &kept.encode_to_vec());
+        }
     }
 
     #[test]
@@ -1008,6 +1107,17 @@ mod tests {
                 unit: Some(crate::proto::admin::rotate_keyset_request::Unit::Sat(())),
                 input_fee: Some(crate::proto::admin::rotate_keyset_request::InputFee::Zero(())),
                 expected_active_keyset_id: "01aa".to_owned(),
+                proof: proof.clone(),
+            },
+        );
+        check(
+            "ResolvePendingMelt",
+            &crate::proto::admin::ResolvePendingMeltRequest {
+                quote_digest: "aa".repeat(32),
+                expected_state_version: 2,
+                resolution: Some(
+                    crate::proto::admin::resolve_pending_melt_request::Resolution::Fail(()),
+                ),
                 proof,
             },
         );

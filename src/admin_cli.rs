@@ -33,6 +33,12 @@ pub(crate) struct Request {
     pub(crate) action: Action,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum MeltResolution {
+    Settle { preimage: String, fee_paid_satoshis: u64 },
+    Fail,
+}
+
 #[derive(Debug, PartialEq)]
 pub(crate) enum Action {
     SignIn {
@@ -75,6 +81,11 @@ pub(crate) enum Action {
     MeltsListPending {
         after: Option<MeltCursor>,
     },
+    MeltsResolve {
+        quote_digest: String,
+        expected_state_version: u32,
+        resolution: MeltResolution,
+    },
     MessagesListDead {
         address: Option<String>,
         after: Option<i64>,
@@ -82,6 +93,7 @@ pub(crate) enum Action {
     MessagesRevive {
         id: i64,
     },
+    Solvency,
 }
 
 pub(crate) fn parse(words: &[String]) -> Option<Result<Request, String>> {
@@ -141,6 +153,7 @@ fn parse_action(words: &[String]) -> Option<Result<Action, String>> {
         "logs" => Some(parse_logs(tail)),
         "melts" => Some(parse_melts(tail)),
         "messages" => Some(parse_messages(tail)),
+        "solvency" => Some(expect_empty("solvency", tail, Action::Solvency)),
         _ => None,
     }
 }
@@ -334,11 +347,16 @@ fn parse_logs(tail: &[String]) -> Result<Action, String> {
 
 fn parse_melts(tail: &[String]) -> Result<Action, String> {
     let Some((sub, args)) = tail.split_first() else {
-        return Err("usage: serialmint admin melts list-pending".to_owned());
+        return Err("usage: serialmint admin melts <list-pending|resolve> ...".to_owned());
     };
-    if sub != "list-pending" {
-        return Err("usage: serialmint admin melts list-pending".to_owned());
+    match sub.as_str() {
+        "list-pending" => parse_melts_list_pending(args),
+        "resolve" => parse_melts_resolve(args),
+        _ => Err("usage: serialmint admin melts <list-pending|resolve> ...".to_owned()),
     }
+}
+
+fn parse_melts_list_pending(args: &[String]) -> Result<Action, String> {
     let mut index = 0;
     let mut seconds = None;
     let mut nanos = None;
@@ -407,6 +425,113 @@ fn parse_melts(tail: &[String]) -> Result<Action, String> {
         },
     };
     Ok(Action::MeltsListPending { after })
+}
+
+fn parse_melts_resolve(args: &[String]) -> Result<Action, String> {
+    const USAGE: &str = "usage: serialmint admin melts resolve <quote_digest> --state-version <n> \
+                         (--settle --preimage <hex> --fee-paid <sats> | --fail)";
+    let Some((quote_digest, rest)) = args.split_first() else {
+        return Err(USAGE.to_owned());
+    };
+    if quote_digest.starts_with('-') {
+        return Err(USAGE.to_owned());
+    }
+    let mut index = 0;
+    let mut state_version = None;
+    let mut settle = false;
+    let mut fail = false;
+    let mut preimage = None;
+    let mut fee_paid = None;
+    while index < rest.len() {
+        match rest[index].as_str() {
+            "--state-version" => {
+                if state_version.is_some() {
+                    return Err("--state-version specified more than once".to_owned());
+                }
+                let Some(value) = rest.get(index + 1) else {
+                    return Err("--state-version requires a non-negative integer".to_owned());
+                };
+                let parsed = value
+                    .parse::<u32>()
+                    .map_err(|error| format!("--state-version {value}: {error}"))?;
+                state_version = Some(parsed);
+                index += 2;
+            },
+            "--settle" => {
+                if settle {
+                    return Err("--settle specified more than once".to_owned());
+                }
+                settle = true;
+                index += 1;
+            },
+            "--fail" => {
+                if fail {
+                    return Err("--fail specified more than once".to_owned());
+                }
+                fail = true;
+                index += 1;
+            },
+            "--preimage" => {
+                if preimage.is_some() {
+                    return Err("--preimage specified more than once".to_owned());
+                }
+                let Some(value) = rest.get(index + 1) else {
+                    return Err("--preimage requires 64 lowercase hex characters".to_owned());
+                };
+                preimage = Some(value.clone());
+                index += 2;
+            },
+            "--fee-paid" => {
+                if fee_paid.is_some() {
+                    return Err("--fee-paid specified more than once".to_owned());
+                }
+                let Some(value) = rest.get(index + 1) else {
+                    return Err("--fee-paid requires satoshis".to_owned());
+                };
+                let parsed =
+                    value.parse::<u64>().map_err(|error| format!("--fee-paid {value}: {error}"))?;
+                fee_paid = Some(parsed);
+                index += 2;
+            },
+            other => {
+                return Err(format!("admin melts resolve: unexpected argument {other}"));
+            },
+        }
+    }
+    let Some(expected_state_version) = state_version else {
+        return Err("admin melts resolve: --state-version is required".to_owned());
+    };
+    let resolution = match (settle, fail) {
+        (true, false) => {
+            let Some(preimage) = preimage else {
+                return Err("admin melts resolve --settle: --preimage is required".to_owned());
+            };
+            let Some(fee_paid_satoshis) = fee_paid else {
+                return Err("admin melts resolve --settle: --fee-paid is required".to_owned());
+            };
+            MeltResolution::Settle { preimage, fee_paid_satoshis }
+        },
+        (false, true) => {
+            if preimage.is_some() || fee_paid.is_some() {
+                return Err(
+                    "admin melts resolve --fail: --preimage and --fee-paid are not allowed"
+                        .to_owned(),
+                );
+            }
+            MeltResolution::Fail
+        },
+        (true, true) => {
+            return Err("admin melts resolve: --settle and --fail cannot be combined".to_owned());
+        },
+        (false, false) => {
+            return Err("admin melts resolve: specify either --settle or --fail".to_owned());
+        },
+    };
+    Ok(Action::MeltsResolve {
+        quote_digest: quote_digest.clone(),
+        expected_state_version,
+        resolution,
+    })
 }
 
 fn parse_messages(tail: &[String]) -> Result<Action, String> {
@@ -1330,8 +1455,12 @@ async fn run_with_io<R: std::io::BufRead, W: std::io::Write, E: std::io::Write>(
             for melt in response.melts {
                 writeln!(
                     io.out,
-                    "id={} unit={} amount={} fee_reserve={} hash={} pending_at={} expires_at={}",
+                    "id={} quote_digest={} state_version={} pay_message_id={} unit={} amount={} \
+                     fee_reserve={} hash={} pending_at={} expires_at={}",
                     melt.id,
+                    melt.quote_digest,
+                    melt.state_version,
+                    melt.pay_message_id,
                     melt.unit,
                     melt.amount,
                     melt.fee_reserve,
@@ -1354,6 +1483,73 @@ async fn run_with_io<R: std::io::BufRead, W: std::io::Write, E: std::io::Write>(
             }
             io.out.flush().map_err(|error| format!("stdout: {error}"))
         },
+        Action::MeltsResolve { quote_digest, expected_state_version, resolution } => {
+            let token = read_session_token(session_file)?;
+            let summary = match &resolution {
+                MeltResolution::Settle { preimage, fee_paid_satoshis } => {
+                    format!(
+                        "Settle pending melt {quote_digest} (state_version=\
+                         {expected_state_version}) with preimage={preimage} \
+                         fee_paid={fee_paid_satoshis}? Type yes to confirm"
+                    )
+                },
+                MeltResolution::Fail => {
+                    format!(
+                        "Fail pending melt {quote_digest} (state_version={expected_state_version}) \
+                         and unlock its proofs? Type yes to confirm"
+                    )
+                },
+            };
+            let confirmation = io.prompt_line(&summary)?;
+            if confirmation != "yes" {
+                return Err("melt resolution aborted".to_owned());
+            }
+            let proof = prompt_step_up(io)?;
+            let proto_resolution = match resolution {
+                MeltResolution::Settle { preimage, fee_paid_satoshis } => {
+                    crate::proto::admin::resolve_pending_melt_request::Resolution::Settle(
+                        crate::proto::admin::ResolvePendingMeltSettle {
+                            preimage,
+                            fee_paid_satoshis,
+                        },
+                    )
+                },
+                MeltResolution::Fail => {
+                    crate::proto::admin::resolve_pending_melt_request::Resolution::Fail(())
+                },
+            };
+            let request = authorized(
+                crate::proto::admin::ResolvePendingMeltRequest {
+                    quote_digest: quote_digest.clone(),
+                    expected_state_version,
+                    resolution: Some(proto_resolution),
+                    proof: Some(proof),
+                },
+                &token,
+            )?;
+            let response = client
+                .resolve_pending_melt(request)
+                .await
+                .map_err(|status| format_status(&status))?
+                .into_inner();
+            match response.outcome {
+                Some(crate::proto::admin::resolve_pending_melt_response::Outcome::Settled(
+                    settled,
+                )) => {
+                    writeln!(
+                        io.out,
+                        "melt {quote_digest} settled (change_count={})",
+                        settled.change_count
+                    )
+                },
+                Some(crate::proto::admin::resolve_pending_melt_response::Outcome::Failed(())) => {
+                    writeln!(io.out, "melt {quote_digest} failed")
+                },
+                None => return Err("server returned empty resolution outcome".to_owned()),
+            }
+            .and_then(|()| io.out.flush())
+            .map_err(|error| format!("stdout: {error}"))
+        },
         Action::MessagesListDead { address, after } => {
             let token = read_session_token(session_file)?;
             let request = authorized(
@@ -1368,13 +1564,14 @@ async fn run_with_io<R: std::io::BufRead, W: std::io::Write, E: std::io::Write>(
             for message in response.messages {
                 writeln!(
                     io.out,
-                    "id={} address={} attempts={} revivals={} dead_at={} error={}",
+                    "id={} address={} attempts={} revivals={} dead_at={} error={} payload={}",
                     message.id,
                     message.address,
                     message.attempts,
                     message.revivals,
                     format_timestamp(message.dead_at.as_ref()),
                     message.last_error,
+                    message.payload,
                 )
                 .map_err(|error| format!("stdout: {error}"))?;
             }
@@ -1391,6 +1588,51 @@ async fn run_with_io<R: std::io::BufRead, W: std::io::Write, E: std::io::Write>(
             writeln!(io.out, "message {id} revived")
                 .and_then(|()| io.out.flush())
                 .map_err(|error| format!("stdout: {error}"))
+        },
+        Action::Solvency => {
+            let token = read_session_token(session_file)?;
+            let response = client
+                .get_solvency(authorized(crate::proto::admin::GetSolvencyRequest {}, &token)?)
+                .await
+                .map_err(|status| format_status(&status))?
+                .into_inner();
+            for keyset in response.keysets {
+                writeln!(
+                    io.out,
+                    "keyset={} unit={} issued={} spent={} outstanding={}",
+                    keyset.keyset_id,
+                    keyset.unit,
+                    keyset.issued_satoshis,
+                    keyset.spent_satoshis,
+                    keyset.outstanding_satoshis,
+                )
+                .map_err(|error| format!("stdout: {error}"))?;
+            }
+            for anomaly in response.ledger_anomalies {
+                writeln!(
+                    io.out,
+                    "anomaly keyset={} unit={} issued={} spent={} excess_spent={}",
+                    anomaly.keyset_id,
+                    anomaly.unit,
+                    anomaly.issued_satoshis,
+                    anomaly.spent_satoshis,
+                    anomaly.excess_spent_satoshis,
+                )
+                .map_err(|error| format!("stdout: {error}"))?;
+            }
+            writeln!(io.out, "total_outstanding_satoshis: {}", response.total_outstanding_satoshis)
+                .map_err(|error| format!("stdout: {error}"))?;
+            match response.channel_balance {
+                Some(crate::proto::admin::get_solvency_response::ChannelBalance::Satoshis(
+                    satoshis,
+                )) => writeln!(io.out, "channel_balance_satoshis: {satoshis}"),
+                Some(crate::proto::admin::get_solvency_response::ChannelBalance::Unavailable(
+                    (),
+                ))
+                | None => writeln!(io.out, "channel_balance: unavailable"),
+            }
+            .and_then(|()| io.out.flush())
+            .map_err(|error| format!("stdout: {error}"))
         },
     }
 }
@@ -1898,6 +2140,102 @@ mod tests {
                 .unwrap()
                 .is_err()
         );
+
+        let digest = "a".repeat(64);
+        let preimage = "b".repeat(64);
+        assert_eq!(
+            crate::admin_cli::parse(&words(&[
+                "melts",
+                "resolve",
+                &digest,
+                "--state-version",
+                "2",
+                "--settle",
+                "--preimage",
+                &preimage,
+                "--fee-paid",
+                "5",
+            ]))
+            .unwrap()
+            .unwrap()
+            .action,
+            crate::admin_cli::Action::MeltsResolve {
+                quote_digest: digest.clone(),
+                expected_state_version: 2,
+                resolution: crate::admin_cli::MeltResolution::Settle {
+                    preimage: preimage.clone(),
+                    fee_paid_satoshis: 5,
+                },
+            }
+        );
+        assert_eq!(
+            crate::admin_cli::parse(&words(&[
+                "melts",
+                "resolve",
+                &digest,
+                "--state-version",
+                "3",
+                "--fail",
+            ]))
+            .unwrap()
+            .unwrap()
+            .action,
+            crate::admin_cli::Action::MeltsResolve {
+                quote_digest: digest.clone(),
+                expected_state_version: 3,
+                resolution: crate::admin_cli::MeltResolution::Fail,
+            }
+        );
+        assert!(crate::admin_cli::parse(&words(&["melts", "resolve"])).unwrap().is_err());
+        assert!(
+            crate::admin_cli::parse(&words(&["melts", "resolve", &digest, "--fail"]))
+                .unwrap()
+                .is_err()
+        );
+        assert!(
+            crate::admin_cli::parse(&words(&[
+                "melts",
+                "resolve",
+                &digest,
+                "--state-version",
+                "2",
+                "--settle",
+                "--fail",
+            ]))
+            .unwrap()
+            .is_err()
+        );
+        assert!(
+            crate::admin_cli::parse(&words(&[
+                "melts",
+                "resolve",
+                &digest,
+                "--state-version",
+                "2",
+                "--settle",
+            ]))
+            .unwrap()
+            .is_err()
+        );
+        assert!(
+            crate::admin_cli::parse(&words(&[
+                "melts",
+                "resolve",
+                &digest,
+                "--state-version",
+                "2",
+                "--fail",
+                "--preimage",
+                &preimage,
+            ]))
+            .unwrap()
+            .is_err()
+        );
+        assert_eq!(
+            crate::admin_cli::parse(&words(&["solvency"])).unwrap().unwrap().action,
+            crate::admin_cli::Action::Solvency
+        );
+        assert!(crate::admin_cli::parse(&words(&["solvency", "extra"])).unwrap().is_err());
 
         assert_eq!(
             crate::admin_cli::parse(&words(&[
@@ -2484,6 +2822,20 @@ mod tests {
         assert!(
             run_cli(endpoint, &session_path, &["messages", "revive", "999999"], "").await.is_err()
         );
+
+        let (out, _) = run_cli(endpoint, &session_path, &["solvency"], "").await.unwrap();
+        assert!(out.contains("total_outstanding_satoshis: 0"), "{out}");
+        assert!(out.contains("channel_balance_satoshis: "), "{out}");
+        assert!(out.contains(&rotated_keyset_id), "{out}");
+
+        let abort_resolve = run_cli(
+            endpoint,
+            &session_path,
+            &["melts", "resolve", &"a".repeat(64), "--state-version", "1", "--fail"],
+            "no\n",
+        )
+        .await;
+        assert!(abort_resolve.is_err());
 
         let (out, _) = run_cli(endpoint, &session_path, &["sign-out"], "").await.unwrap();
         assert!(out.contains("signed out"), "{out}");

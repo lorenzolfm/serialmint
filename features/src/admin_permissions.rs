@@ -65,6 +65,12 @@ impl Rpc {
             Self::ListAdminLogs => {
                 Some(database::queries::admin_user_permissions::PermissionMethod::ListAdminLogs)
             },
+            Self::ResolvePendingMelt => Some(
+                database::queries::admin_user_permissions::PermissionMethod::ResolvePendingMelt,
+            ),
+            Self::GetSolvency => {
+                Some(database::queries::admin_user_permissions::PermissionMethod::GetSolvency)
+            },
         }
     }
 
@@ -101,7 +107,9 @@ impl Rpc {
             | Self::ListDeadMessages
             | Self::ReviveMessage
             | Self::ListKeysets
-            | Self::ListAdminLogs => Session::Required,
+            | Self::ListAdminLogs
+            | Self::ResolvePendingMelt
+            | Self::GetSolvency => Session::Required,
         }
     }
 
@@ -182,6 +190,12 @@ impl Permission {
 
     pub const LIST_ADMIN_LOGS: Self =
         Self(database::queries::admin_user_permissions::PermissionMethod::ListAdminLogs);
+
+    pub const RESOLVE_PENDING_MELT: Self =
+        Self(database::queries::admin_user_permissions::PermissionMethod::ResolvePendingMelt);
+
+    pub const GET_SOLVENCY: Self =
+        Self(database::queries::admin_user_permissions::PermissionMethod::GetSolvency);
 
     #[must_use]
     pub const fn from_rpc(rpc: Rpc) -> Option<Self> {
@@ -845,6 +859,8 @@ pub(crate) mod tests {
             "ReviveMessage",
             "ListKeysets",
             "ListAdminLogs",
+            "ResolvePendingMelt",
+            "GetSolvency",
         ];
 
         let names: Vec<&str> =
@@ -887,6 +903,11 @@ pub(crate) mod tests {
             crate::admin_permissions::Permission::REVIVE_MESSAGE,
             permission("ReviveMessage")
         );
+        assert_eq!(
+            crate::admin_permissions::Permission::RESOLVE_PENDING_MELT,
+            permission("ResolvePendingMelt")
+        );
+        assert_eq!(crate::admin_permissions::Permission::GET_SOLVENCY, permission("GetSolvency"));
     }
 
     #[test]
@@ -901,6 +922,10 @@ pub(crate) mod tests {
             "ListPendingMelts",
             "ListDeadMessages",
             "ReviveMessage",
+            "ListKeysets",
+            "ListAdminLogs",
+            "ResolvePendingMelt",
+            "GetSolvency",
         ] {
             let found = crate::admin_permissions::Permission::from_path(&path(name));
             assert_eq!(found, Ok(permission(name)), "{name}");

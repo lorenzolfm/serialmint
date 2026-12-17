@@ -673,6 +673,48 @@ pub trait Lightning: Send + Sync + 'static {
     >;
 }
 
+fn channel_balance_via<'client, L: Lightning + ?Sized>(
+    lightning: &'client L,
+) -> std::pin::Pin<
+    Box<dyn Future<Output = Result<u64, features::solvency::ChannelBalanceError>> + Send + 'client>,
+> {
+    Box::pin(async move {
+        lightning
+            .channel_balance_satoshis()
+            .await
+            .map_err(|error| features::solvency::ChannelBalanceError::new(error.to_string()))
+    })
+}
+
+impl features::solvency::ChannelBalance for LndClient {
+    fn channel_balance_satoshis<'client>(
+        &'client self,
+    ) -> std::pin::Pin<
+        Box<
+            dyn Future<Output = Result<u64, features::solvency::ChannelBalanceError>>
+                + Send
+                + 'client,
+        >,
+    > {
+        channel_balance_via(self)
+    }
+}
+
+#[cfg(feature = "testing")]
+impl features::solvency::ChannelBalance for FakeLightning {
+    fn channel_balance_satoshis<'client>(
+        &'client self,
+    ) -> std::pin::Pin<
+        Box<
+            dyn Future<Output = Result<u64, features::solvency::ChannelBalanceError>>
+                + Send
+                + 'client,
+        >,
+    > {
+        channel_balance_via(self)
+    }
+}
+
 #[derive(Debug)]
 struct PinnedCertificateVerifier {
     pinned: LndTlsCertificate,
@@ -1575,6 +1617,11 @@ impl FakeLightning {
     pub fn clear_failure(&self) {
         let mut state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         state.fail_with = None;
+    }
+
+    pub fn set_failure(&self, message: impl Into<String>) {
+        let mut state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.fail_with = Some(message.into());
     }
 
     pub fn settle(&self, payment_hash: database::queries::mint_quotes::PaymentHash) -> u64 {

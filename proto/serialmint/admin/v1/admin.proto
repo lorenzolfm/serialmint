@@ -31,6 +31,8 @@ service AdminService {
   rpc ReviveMessage(ReviveMessageRequest) returns (ReviveMessageResponse);
   rpc ListKeysets(ListKeysetsRequest) returns (ListKeysetsResponse);
   rpc ListAdminLogs(ListAdminLogsRequest) returns (ListAdminLogsResponse);
+  rpc ResolvePendingMelt(ResolvePendingMeltRequest) returns (ResolvePendingMeltResponse);
+  rpc GetSolvency(GetSolvencyRequest) returns (GetSolvencyResponse);
 }
 
 message SignInRequest {
@@ -314,6 +316,9 @@ message PendingMelt {
   google.protobuf.Timestamp created_at = 6;
   google.protobuf.Timestamp pending_at = 7;
   google.protobuf.Timestamp expires_at = 8;
+  int64 pay_message_id = 9;
+  string quote_digest = 10;
+  uint32 state_version = 11;
 }
 
 message ListPendingMeltsResponse {
@@ -335,6 +340,7 @@ message DeadMessage {
   uint32 revivals = 6;
   string last_error = 7;
   optional google.protobuf.Timestamp expires_at = 8;
+  string payload = 9;
 }
 
 message ListDeadMessagesResponse {
@@ -392,4 +398,58 @@ message AdminLog {
 message ListAdminLogsResponse {
   repeated AdminLog logs = 1;
   optional int64 next_after = 2;
+}
+
+message ResolvePendingMeltSettle {
+  string preimage = 1;
+  uint64 fee_paid_satoshis = 2;
+}
+
+message ResolvePendingMeltRequest {
+  string quote_digest = 1;
+  uint32 expected_state_version = 2;
+  oneof resolution {
+    ResolvePendingMeltSettle settle = 3;
+    google.protobuf.Empty fail = 4;
+  }
+  StepUpProof proof = 5;
+}
+
+message ResolvePendingMeltSettled {
+  uint32 change_count = 1;
+}
+
+message ResolvePendingMeltResponse {
+  oneof outcome {
+    ResolvePendingMeltSettled settled = 1;
+    google.protobuf.Empty failed = 2;
+  }
+}
+
+message GetSolvencyRequest {}
+
+message KeysetSolvency {
+  string keyset_id = 1;
+  string unit = 2;
+  uint64 issued_satoshis = 3;
+  uint64 spent_satoshis = 4;
+  uint64 outstanding_satoshis = 5;
+}
+
+message KeysetLedgerAnomaly {
+  string keyset_id = 1;
+  string unit = 2;
+  uint64 issued_satoshis = 3;
+  uint64 spent_satoshis = 4;
+  uint64 excess_spent_satoshis = 5;
+}
+
+message GetSolvencyResponse {
+  repeated KeysetSolvency keysets = 1;
+  uint64 total_outstanding_satoshis = 2;
+  repeated KeysetLedgerAnomaly ledger_anomalies = 3;
+  oneof channel_balance {
+    uint64 satoshis = 4;
+    google.protobuf.Empty unavailable = 5;
+  }
 }

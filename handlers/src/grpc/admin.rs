@@ -82,6 +82,17 @@ pub const NO_DEAD_MESSAGE: &str = "id: no dead message of a handled address has 
 
 pub const DEAD_MESSAGE_EXPIRED: &str = "id: the dead message is past its expiry";
 
+pub const NO_MELT_QUOTE: &str = "quote_digest: no melt quote has it";
+
+pub const MELT_ALREADY_PAID: &str = "quote_digest: the melt quote is already paid";
+
+pub const MELT_NOT_PENDING: &str = "quote_digest: the melt quote is not pending";
+
+pub const MELT_STATE_VERSION_MISMATCH: &str =
+    "expected_state_version: the melt quote state has changed";
+
+pub const MELT_PREIMAGE_MISMATCH: &str = "preimage: does not match the melt quote payment hash";
+
 #[expect(
     clippy::as_conversions,
     clippy::cast_possible_truncation,
@@ -133,6 +144,7 @@ pub struct AdminState<S: features::cron::Schedule> {
     pub relying_party: std::sync::Arc<webauthn::RelyingParty>,
     pub schedule: std::sync::Arc<S>,
     pub outbox_addresses: &'static [features::outbox::Address],
+    pub channel_balance: std::sync::Arc<dyn features::solvency::ChannelBalance>,
 }
 
 impl<S: features::cron::Schedule> Clone for AdminState<S> {
@@ -148,6 +160,7 @@ impl<S: features::cron::Schedule> Clone for AdminState<S> {
             relying_party: std::sync::Arc::clone(&self.relying_party),
             schedule: std::sync::Arc::clone(&self.schedule),
             outbox_addresses: self.outbox_addresses,
+            channel_balance: std::sync::Arc::clone(&self.channel_balance),
         }
     }
 }
@@ -1651,8 +1664,10 @@ impl<S: features::cron::Schedule + 'static> AdminHandlers<S> for Handlers {
             .melts
             .into_iter()
             .map(|quote| {
-                let database::queries::melt_quotes::MeltQuoteState::Pending { pending_at, .. } =
-                    quote.state()
+                let database::queries::melt_quotes::MeltQuoteState::Pending {
+                    pending_at,
+                    pay_message_id,
+                } = quote.state()
                 else {
                     unreachable!("pending page returns only pending melts");
                 };
@@ -1665,6 +1680,9 @@ impl<S: features::cron::Schedule + 'static> AdminHandlers<S> for Handlers {
                     created_at: Some(timestamp(quote.created_at())),
                     pending_at: Some(timestamp(pending_at)),
                     expires_at: Some(timestamp(quote.expires_at())),
+                    pay_message_id: *pay_message_id,
+                    quote_digest: quote.quote_digest().to_hex(),
+                    state_version: quote.state_version(),
                 }
             })
             .collect();
@@ -1737,6 +1755,7 @@ impl<S: features::cron::Schedule + 'static> AdminHandlers<S> for Handlers {
                     revivals: dead.revivals,
                     last_error: (*dead.last_error).to_owned(),
                     expires_at,
+                    payload: dead.payload.to_string(),
                 }
             })
             .collect();
@@ -1901,6 +1920,178 @@ impl<S: features::cron::Schedule + 'static> AdminHandlers<S> for Handlers {
             .collect();
         let next_after = page.next_after.map(|id| *id);
         Ok(tonic::Response::new(crate::proto::admin::ListAdminLogsResponse { logs, next_after }))
+    }
+
+    type ResolvePendingMeltMode = StepUp;
+
+    async fn resolve_pending_melt(
+        admin: std::sync::Arc<Admin<S>>,
+        token: features::admin_sessions::Token,
+        request: tonic::Request<crate::grpc::whole::admin::ResolvePendingMeltRequest>,
+    ) -> Result<tonic::Response<crate::proto::admin::ResolvePendingMeltResponse>, tonic::Status>
+    {
+        let AdminState {
+            database,
+            cipher,
+            indexes,
+            mint_keys,
+            hasher,
+            trusted_proxies,
+            relying_party,
+            ..
+        } = &admin.0;
+        let client_address = client_address(&request, trusted_proxies)?;
+        let crate::grpc::whole::admin::ResolvePendingMeltRequest {
+            quote_digest,
+            expected_state_version,
+            resolution,
+            proof,
+        } = request.into_inner();
+        let quote_digest = database::queries::mint_quotes::QuoteDigest::from_hex(&quote_digest)
+            .map_err(|error| invalid("quote_digest", &error))?;
+        let action = match resolution {
+            crate::grpc::whole::admin::resolve_pending_melt_request::Resolution::Settle(
+                crate::grpc::whole::admin::ResolvePendingMeltSettle { preimage, fee_paid_satoshis },
+            ) => {
+                let preimage = database::queries::melt_quotes::PaymentPreimage::from_hex(&preimage)
+                    .map_err(|error| invalid("settle.preimage", &error))?;
+                let fee_paid_satoshis = i64::try_from(fee_paid_satoshis)
+                    .ok()
+                    .and_then(|value| database::types::NonNegativeBigint::try_from(value).ok())
+                    .ok_or_else(|| {
+                        tonic::Status::invalid_argument(
+                            "settle.fee_paid_satoshis: exceeds maximum representable satoshis",
+                        )
+                    })?;
+                features::melt::ResolveMeltAction::Settle { preimage, fee_paid_satoshis }
+            },
+            crate::grpc::whole::admin::resolve_pending_melt_request::Resolution::Fail(()) => {
+                features::melt::ResolveMeltAction::Fail
+            },
+        };
+        let proof = proof_of(proof, client_address)?;
+        let keys =
+            features::admin_step_up::Keys { hasher, cipher: &**cipher, indexes, relying_party };
+        let resolve = features::melt::ResolveMelt { quote_digest, expected_state_version, action };
+        let outcome = features::melt::resolve_pending_melt(
+            database, &keys, mint_keys, &token, proof, resolve,
+        )
+        .await
+        .map_err(|error| match error {
+            features::melt::ResolveMeltError::Session(session_error) => {
+                session_status(&session_error)
+            },
+            features::melt::ResolveMeltError::Database(database_error) => {
+                crate::grpc::database_status(&database_error)
+            },
+            features::melt::ResolveMeltError::Derivation(derivation_error) => {
+                tracing::error!(error = %derivation_error, "melt resolution failed");
+                tonic::Status::internal("the request failed")
+            },
+            features::melt::ResolveMeltError::Dleq(dleq_error) => {
+                tracing::error!(error = %dleq_error, "melt resolution DLEQ failed");
+                tonic::Status::internal("the request failed")
+            },
+        })?;
+        match outcome {
+            features::melt::ResolveMeltOutcome::Settled { change_count, .. } => {
+                let change_count = u32::try_from(change_count)
+                    .unwrap_or_else(|_| unreachable!("change_count fits in u32"));
+                Ok(tonic::Response::new(crate::proto::admin::ResolvePendingMeltResponse {
+                    outcome: Some(
+                        crate::proto::admin::resolve_pending_melt_response::Outcome::Settled(
+                            crate::proto::admin::ResolvePendingMeltSettled { change_count },
+                        ),
+                    ),
+                }))
+            },
+            features::melt::ResolveMeltOutcome::Failed { .. } => {
+                Ok(tonic::Response::new(crate::proto::admin::ResolvePendingMeltResponse {
+                    outcome: Some(
+                        crate::proto::admin::resolve_pending_melt_response::Outcome::Failed(()),
+                    ),
+                }))
+            },
+            features::melt::ResolveMeltOutcome::Refused(refused) => {
+                Err(permission_refused_status(refused))
+            },
+            features::melt::ResolveMeltOutcome::NotFound => {
+                Err(tonic::Status::not_found(NO_MELT_QUOTE))
+            },
+            features::melt::ResolveMeltOutcome::AlreadyPaid => {
+                Err(tonic::Status::failed_precondition(MELT_ALREADY_PAID))
+            },
+            features::melt::ResolveMeltOutcome::NotPending => {
+                Err(tonic::Status::failed_precondition(MELT_NOT_PENDING))
+            },
+            features::melt::ResolveMeltOutcome::StaleStateVersion => {
+                Err(tonic::Status::failed_precondition(MELT_STATE_VERSION_MISMATCH))
+            },
+            features::melt::ResolveMeltOutcome::PreimageMismatch => {
+                Err(tonic::Status::failed_precondition(MELT_PREIMAGE_MISMATCH))
+            },
+        }
+    }
+
+    type GetSolvencyMode = SignedIn<{ logged_transactions(1) }>;
+
+    async fn get_solvency(
+        admin: std::sync::Arc<Admin<S>>,
+        token: features::admin_sessions::Token,
+        _: tonic::Request<crate::grpc::whole::admin::GetSolvencyRequest>,
+    ) -> Result<tonic::Response<crate::proto::admin::GetSolvencyResponse>, tonic::Status> {
+        let AdminState { database, channel_balance, .. } = &admin.0;
+        let outcome = features::solvency::get_solvency(database, channel_balance.as_ref(), &token)
+            .await
+            .map_err(|error| crate::grpc::database_status(&error))?;
+        let reported = match outcome {
+            features::solvency::GetSolvencyOutcome::Reported(reported) => reported,
+            features::solvency::GetSolvencyOutcome::NoSession => return Err(no_session()),
+            features::solvency::GetSolvencyOutcome::MustChangePassword => {
+                return Err(tonic::Status::permission_denied(MUST_CHANGE));
+            },
+            features::solvency::GetSolvencyOutcome::Forbidden => {
+                return Err(tonic::Status::permission_denied(FORBIDDEN));
+            },
+        };
+        let keysets = reported
+            .report
+            .keysets
+            .into_iter()
+            .map(|keyset| crate::proto::admin::KeysetSolvency {
+                keyset_id: keyset.keyset_id.to_hex(),
+                unit: keyset.unit.to_string(),
+                issued_satoshis: keyset.issued_satoshis,
+                spent_satoshis: keyset.spent_satoshis,
+                outstanding_satoshis: keyset.outstanding_satoshis,
+            })
+            .collect();
+        let ledger_anomalies = reported
+            .report
+            .ledger_anomalies
+            .into_iter()
+            .map(|anomaly| crate::proto::admin::KeysetLedgerAnomaly {
+                keyset_id: anomaly.keyset_id.to_hex(),
+                unit: anomaly.unit.to_string(),
+                issued_satoshis: anomaly.issued_satoshis,
+                spent_satoshis: anomaly.spent_satoshis,
+                excess_spent_satoshis: anomaly.excess_spent_satoshis,
+            })
+            .collect();
+        let channel_balance = match reported.channel_balance {
+            features::solvency::ChannelBalanceStatus::Available(satoshis) => {
+                crate::proto::admin::get_solvency_response::ChannelBalance::Satoshis(satoshis)
+            },
+            features::solvency::ChannelBalanceStatus::Unavailable => {
+                crate::proto::admin::get_solvency_response::ChannelBalance::Unavailable(())
+            },
+        };
+        Ok(tonic::Response::new(crate::proto::admin::GetSolvencyResponse {
+            keysets,
+            total_outstanding_satoshis: reported.report.total_outstanding_satoshis,
+            ledger_anomalies,
+            channel_balance: Some(channel_balance),
+        }))
     }
 }
 

@@ -119,18 +119,6 @@ async fn serve(
     let melt_quote_watch = watches.hub::<features::melt::MeltQuoteWatch>();
     let proof_state_watch = watches.hub::<features::swap::ProofStateWatch>();
     let watches = watches.build();
-    let admin = handlers::grpc::admin::AdminState {
-        database: databases.admin.pool(),
-        cipher: std::sync::Arc::clone(&cipher),
-        indexes: std::sync::Arc::clone(&indexes),
-        mint_keys: std::sync::Arc::clone(&mint_keys),
-        hasher: std::sync::Arc::new(password::Hasher::new(admin_hasher_slots)),
-        error_floor: admin_error_floor,
-        trusted_proxies: std::sync::Arc::new(trusted_proxies),
-        relying_party: std::sync::Arc::new(relying_party),
-        schedule: std::sync::Arc::clone(&schedule),
-        outbox_addresses: serialmint::messages::ADDRESSES,
-    };
     let ran = 'ran: {
         let failed = |error: &dyn std::fmt::Display| {
             stopped(error);
@@ -217,8 +205,11 @@ async fn serve(
         if let Err(error) = lnd_probed {
             break 'ran failed(&format!("LND: {error}"));
         }
-        let lightning: std::sync::Arc<dyn serialmint::lightning::Lightning> =
-            std::sync::Arc::new(lnd);
+        let lnd = std::sync::Arc::new(lnd);
+        let lnd_for_solvency = std::sync::Arc::clone(&lnd);
+        let channel_balance: std::sync::Arc<dyn features::solvency::ChannelBalance> =
+            lnd_for_solvency;
+        let lightning: std::sync::Arc<dyn serialmint::lightning::Lightning> = lnd;
         let lnd_node_info = tokio::select! {
             biased;
             signal = signals.next() => {
@@ -231,6 +222,19 @@ async fn serve(
             Err(error) => break 'ran failed(&format!("LND: {error}")),
         };
         tracing::info!(network = ?lightning_node_info.network, "LND is reachable");
+        let admin = handlers::grpc::admin::AdminState {
+            database: databases.admin.pool(),
+            cipher: std::sync::Arc::clone(&cipher),
+            indexes: std::sync::Arc::clone(&indexes),
+            mint_keys: std::sync::Arc::clone(&mint_keys),
+            hasher: std::sync::Arc::new(password::Hasher::new(admin_hasher_slots)),
+            error_floor: admin_error_floor,
+            trusted_proxies: std::sync::Arc::new(trusted_proxies),
+            relying_party: std::sync::Arc::new(relying_party),
+            schedule: std::sync::Arc::clone(&schedule),
+            outbox_addresses: serialmint::messages::ADDRESSES,
+            channel_balance,
+        };
         let state = handlers::state::AppState {
             database: public_pool,
             cipher,
