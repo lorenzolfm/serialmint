@@ -110,6 +110,18 @@ let
       ];
     }
   );
+  biomeConfig = pkgs.writeText "biome.json" (
+    builtins.toJSON {
+      linter = {
+        enabled = true;
+        rules = {
+          preset = "recommended";
+          complexity.useOptionalChain = "off";
+          suspicious.noDuplicateProperties = "off";
+        };
+      };
+    }
+  );
 in
 {
   name = "lint";
@@ -118,6 +130,7 @@ in
   tools = [
     pkgs.actionlint
     pkgs.ast-grep
+    pkgs.biome
     pkgs.buf
     pkgs.coreutils
     pkgs.deadnix
@@ -129,6 +142,7 @@ in
     pkgs.jq
     pkgs.shellcheck
     pkgs.statix
+    pkgs.superhtml
   ];
   text = ''
     case "$#" in
@@ -547,6 +561,24 @@ in
       hadolint -- "''${found[@]}"
     }
 
+    site_biome() {
+      local found=()
+      files found 'site/*.js' 'site/*.css'
+      if [ "''${#found[@]}" -eq 0 ]; then
+        return 0
+      fi
+      biome lint --error-on-warnings --config-path ${biomeConfig} -- "''${found[@]}"
+    }
+
+    site_html() {
+      local found=()
+      files found 'site/*.html'
+      if [ "''${#found[@]}" -eq 0 ]; then
+        return 0
+      fi
+      superhtml check "''${found[@]}"
+    }
+
     rule nix nix_files
     rule proto proto
     rule breaking breaking
@@ -560,6 +592,8 @@ in
     rule one-migration one_migration
     rule workflows workflows
     rule dockerfiles dockerfiles
+    rule site-biome site_biome
+    rule site-html site_html
 
     if [ "''${#failed[@]}" -ne 0 ]; then
       echo "dev lint: these rules failed: ''${failed[*]}" >&2

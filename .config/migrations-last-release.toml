@@ -27,4 +27,8 @@ migrations = [
   "2026-12-13-130000-0000_serialmint_admin_methods",
   "2026-12-13-140000-0000_melt_quote_amountless",
   "2026-12-14-120000-0000_solo_admin_and_read_permissions",
+  "2026-12-14-130000-0000_keyset_balance_deltas",
+  "2026-12-15-120000-0000_list_admins_permission",
+  "2026-12-15-130000-0000_reconcile_stuck_melt",
+  "2026-12-15-140000-0000_admin_melt_resolution_and_solvency",
 ]

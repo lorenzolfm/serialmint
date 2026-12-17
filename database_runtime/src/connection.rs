@@ -82,6 +82,58 @@ pub(crate) mod sealed {
                 `database/src/shape.rs`"
     )]
     pub trait Shape {}
+
+    pub trait Loadable<'query, S: Session, Row>:
+        diesel::query_dsl::methods::LimitDsl<
+            Output: super::Run<S>
+                        + diesel::query_builder::AsQuery<SqlType: Shape>
+                        + diesel_async::methods::LoadQuery<'query, crate::Connection, Row>
+                        + Send
+                        + 'query,
+        >
+    {
+    }
+
+    impl<'query, Statement, S, Row> Loadable<'query, S, Row> for Statement
+    where
+        S: Session,
+        Statement: diesel::query_dsl::methods::LimitDsl<
+                Output: super::Run<S>
+                            + diesel::query_builder::AsQuery<SqlType: Shape>
+                            + diesel_async::methods::LoadQuery<'query, crate::Connection, Row>
+                            + Send
+                            + 'query,
+            >,
+    {
+    }
+
+    pub trait Gettable<'query, Row>:
+        Returning
+        + diesel::query_builder::AsQuery<SqlType: Shape>
+        + diesel_async::methods::LoadQuery<'query, crate::Connection, Row>
+        + Send
+        + 'query
+    {
+    }
+
+    impl<'query, Statement, Row> Gettable<'query, Row> for Statement where
+        Statement: Returning
+            + diesel::query_builder::AsQuery<SqlType: Shape>
+            + diesel_async::methods::LoadQuery<'query, crate::Connection, Row>
+            + Send
+            + 'query
+    {
+    }
+
+    pub trait Executable<'query>:
+        diesel_async::methods::ExecuteDsl<crate::Connection> + Send + 'query
+    {
+    }
+
+    impl<'query, Statement> Executable<'query> for Statement where
+        Statement: diesel_async::methods::ExecuteDsl<crate::Connection> + Send + 'query
+    {
+    }
 }
 
 impl<From, Select, Distinct, Where, Order, LimitOffset, GroupBy, Having> sealed::ReadOnly
@@ -320,12 +372,7 @@ where
         connection: &'session mut S,
     ) -> impl Future<Output = RunResult<Row>> + Send + use<'session, 'query, Self, S, Row>
     where
-        Self: diesel::query_dsl::methods::LimitDsl,
-        diesel::dsl::Limit<Self>: Run<S>
-            + diesel::query_builder::AsQuery<SqlType: sealed::Shape>
-            + diesel_async::methods::LoadQuery<'query, crate::Connection, Row>
-            + Send
-            + 'query,
+        Self: sealed::Loadable<'query, S, Row>,
         Row: Send,
     {
         let loaded = load_counted(
@@ -343,12 +390,7 @@ where
         connection: &'session mut S,
     ) -> impl Future<Output = RunResult<Option<Row>>> + Send + use<'session, 'query, Self, S, Row>
     where
-        Self: diesel::query_dsl::methods::LimitDsl,
-        diesel::dsl::Limit<Self>: Run<S>
-            + diesel::query_builder::AsQuery<SqlType: sealed::Shape>
-            + diesel_async::methods::LoadQuery<'query, crate::Connection, Row>
-            + Send
-            + 'query,
+        Self: sealed::Loadable<'query, S, Row>,
         Row: Send,
     {
         let loaded = load_counted(
@@ -367,12 +409,7 @@ where
         n: u16,
     ) -> impl Future<Output = RunResult<Vec<Row>>> + Send + use<'session, 'query, Self, S, Row>
     where
-        Self: diesel::query_dsl::methods::LimitDsl,
-        diesel::dsl::Limit<Self>: Run<S>
-            + diesel::query_builder::AsQuery<SqlType: sealed::Shape>
-            + diesel_async::methods::LoadQuery<'query, crate::Connection, Row>
-            + Send
-            + 'query,
+        Self: sealed::Loadable<'query, S, Row>,
         Row: Send,
     {
         load_counted(
@@ -390,12 +427,7 @@ where
         n: u16,
     ) -> impl Future<Output = RunResult<Vec<Row>>> + Send + use<'session, 'query, Self, S, Row>
     where
-        Self: diesel::query_dsl::methods::LimitDsl,
-        diesel::dsl::Limit<Self>: Run<S>
-            + diesel::query_builder::AsQuery<SqlType: sealed::Shape>
-            + diesel_async::methods::LoadQuery<'query, crate::Connection, Row>
-            + Send
-            + 'query,
+        Self: sealed::Loadable<'query, S, Row>,
         Row: Send,
     {
         load_counted(
@@ -413,12 +445,7 @@ where
         n: std::num::NonZeroU16,
     ) -> impl Future<Output = RunResult<Page<Row>>> + Send + use<'session, 'query, Self, S, Row>
     where
-        Self: diesel::query_dsl::methods::LimitDsl,
-        diesel::dsl::Limit<Self>: Run<S>
-            + diesel::query_builder::AsQuery<SqlType: sealed::Shape>
-            + diesel_async::methods::LoadQuery<'query, crate::Connection, Row>
-            + Send
-            + 'query,
+        Self: sealed::Loadable<'query, S, Row>,
         Row: Send,
     {
         let call = crate::call::Call::here(<Self as sealed::Runnable<S>>::OPERATION);
@@ -442,11 +469,7 @@ where
     ) -> impl Future<Output = RunResult<Row>> + Send + use<'session, 'query, Self, S, Row>
     where
         S: sealed::Writable,
-        Self: sealed::Returning
-            + diesel::query_builder::AsQuery<SqlType: sealed::Shape>
-            + diesel_async::methods::LoadQuery<'query, crate::Connection, Row>
-            + Send
-            + 'query,
+        Self: sealed::Gettable<'query, Row>,
         Row: Send,
     {
         let returned = get_counted(
@@ -465,11 +488,7 @@ where
     ) -> impl Future<Output = RunResult<Option<Row>>> + Send + use<'session, 'query, Self, S, Row>
     where
         S: sealed::Writable,
-        Self: sealed::Returning
-            + diesel::query_builder::AsQuery<SqlType: sealed::Shape>
-            + diesel_async::methods::LoadQuery<'query, crate::Connection, Row>
-            + Send
-            + 'query,
+        Self: sealed::Gettable<'query, Row>,
         Row: Send,
     {
         let returned = get_counted(
@@ -489,11 +508,7 @@ where
     ) -> impl Future<Output = RunResult<Vec<Row>>> + Send + use<'session, 'query, Self, S, Row>
     where
         S: sealed::Writable,
-        Self: sealed::Returning
-            + diesel::query_builder::AsQuery<SqlType: sealed::Shape>
-            + diesel_async::methods::LoadQuery<'query, crate::Connection, Row>
-            + Send
-            + 'query,
+        Self: sealed::Gettable<'query, Row>,
         Row: Send,
     {
         get_counted(
@@ -512,11 +527,7 @@ where
     ) -> impl Future<Output = RunResult<Vec<Row>>> + Send + use<'session, 'query, Self, S, Row>
     where
         S: sealed::Writable,
-        Self: sealed::Returning
-            + diesel::query_builder::AsQuery<SqlType: sealed::Shape>
-            + diesel_async::methods::LoadQuery<'query, crate::Connection, Row>
-            + Send
-            + 'query,
+        Self: sealed::Gettable<'query, Row>,
         Row: Send,
     {
         get_counted(
@@ -536,7 +547,7 @@ where
     where
         'session: 'query,
         S: sealed::Writable,
-        Self: diesel_async::methods::ExecuteDsl<crate::Connection> + Send + 'query,
+        Self: sealed::Executable<'query>,
     {
         assert!(!expected.is_empty(), "{expected:?}");
         let call = crate::call::Call::here(<Self as sealed::Runnable<S>>::OPERATION);
@@ -566,10 +577,9 @@ where
     where
         'session: 'query,
         S: sealed::Writable,
-        Self: diesel_async::methods::ExecuteDsl<crate::Connection> + Send + 'query,
+        Self: sealed::Executable<'query>,
     {
-        let executed = Run::execute_interval(self, connection, 1..=1);
-        async move { executed.await.map(drop) }
+        Run::execute_exact(self, connection, 1)
     }
 
     #[track_caller]
@@ -580,7 +590,7 @@ where
     where
         'session: 'query,
         S: sealed::Writable,
-        Self: diesel_async::methods::ExecuteDsl<crate::Connection> + Send + 'query,
+        Self: sealed::Executable<'query>,
     {
         let executed = Run::execute_interval(self, connection, 0..=1);
         async move {
@@ -599,10 +609,14 @@ where
     where
         'session: 'query,
         S: sealed::Writable,
-        Self: diesel_async::methods::ExecuteDsl<crate::Connection> + Send + 'query,
+        Self: sealed::Executable<'query>,
     {
         let executed = Run::execute_interval(self, connection, n..=n);
-        async move { executed.await.map(drop) }
+        async move {
+            let affected = executed.await?;
+            assert_eq!(affected, n);
+            Ok(())
+        }
     }
 
     #[track_caller]
@@ -614,7 +628,7 @@ where
     where
         'session: 'query,
         S: sealed::Writable,
-        Self: diesel_async::methods::ExecuteDsl<crate::Connection> + Send + 'query,
+        Self: sealed::Executable<'query>,
     {
         Run::execute_interval(self, connection, 0..=n)
     }
@@ -627,10 +641,9 @@ where
     where
         'session: 'query,
         S: sealed::Writable,
-        Self: diesel_async::methods::ExecuteDsl<crate::Connection> + Send + 'query,
+        Self: sealed::Executable<'query>,
     {
-        let executed = Run::execute_interval(self, connection, 0..=0);
-        async move { executed.await.map(drop) }
+        Run::execute_exact(self, connection, 0)
     }
 
     #[track_caller]
@@ -641,7 +654,7 @@ where
     where
         'session: 'query,
         S: sealed::Writable,
-        Self: diesel_async::methods::ExecuteDsl<crate::Connection> + Send + 'query,
+        Self: sealed::Executable<'query>,
     {
         Run::execute_interval(self, connection, 0..=usize::MAX)
     }

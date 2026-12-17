@@ -29,11 +29,6 @@ const _: () = assert!(
     crate::keysets::ARRAY_LENGTH_MAX_USIZE <= database::queries::keysets::KEYSET_COUNT_MAX_USIZE
 );
 
-type KeysetLookupBatch = database::queries::NonEmptyBatch<
-    database::queries::keysets::KeysetIdV2,
-    { database::queries::keysets::KEYSET_COUNT_MAX_USIZE },
->;
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct QuoteId(database::types::Uuidv7);
 
@@ -907,12 +902,7 @@ fn match_mint_replay(
         assert_eq!(matched.mint_quote_id(), Some(quote_id));
         assert_eq!(matched.amount(), output.amount);
         assert_eq!(matched.keyset_id().get(), output.keyset_id);
-        replayed.push(crate::swap::IssuedSignature {
-            amount: matched.amount(),
-            keyset_id: matched.keyset_id(),
-            blinded_signature: matched.blinded_signature(),
-            dleq: matched.dleq(),
-        });
+        replayed.push(crate::swap::IssuedSignature::from_stored(matched));
     }
     Some(replayed)
 }
@@ -941,32 +931,6 @@ fn check_mintable(
             }
         },
     }
-}
-
-async fn resolve_keyset_metadata(
-    connection: &mut database::ReadConnection<'_>,
-    mint_keys: &crate::keysets::MintKeys,
-    distinct_keyset_ids: &KeysetLookupBatch,
-) -> Result<
-    std::collections::HashMap<database::queries::keysets::KeysetIdV2, crate::keysets::CachedKeyset>,
-    database::Error,
-> {
-    assert!(distinct_keyset_ids.len() <= crate::keysets::ARRAY_LENGTH_MAX_USIZE);
-    let (cached, missing) = mint_keys.cached_metadata(distinct_keyset_ids);
-    let Ok(missing) = KeysetLookupBatch::try_from_vec(missing) else {
-        assert_eq!(cached.len(), distinct_keyset_ids.len());
-        return Ok(cached);
-    };
-    let loaded = database::queries::keysets::find_by_keyset_ids(connection, &missing).await?;
-    assert!(loaded.len() <= missing.len());
-    if loaded.is_empty() {
-        return Ok(cached);
-    }
-    mint_keys.cache_metadata(&loaded);
-    let (refreshed, _) = mint_keys.cached_metadata(distinct_keyset_ids);
-    assert!(refreshed.len() >= cached.len());
-    assert!(refreshed.len() <= distinct_keyset_ids.len());
-    Ok(refreshed)
 }
 
 async fn try_mint_replay_on_connection(
@@ -1033,9 +997,11 @@ async fn mint_preflight(
         }
     }
     assert_eq!(distinct_keyset_ids.len(), seen_keyset_ids.len());
-    let distinct_keyset_ids = KeysetLookupBatch::try_from_vec(distinct_keyset_ids)
+    let distinct_keyset_ids = crate::keysets::KeysetLookupBatch::try_from_vec(distinct_keyset_ids)
         .unwrap_or_else(|_| unreachable!("staged.outputs is non-empty and bounded"));
-    let keysets = resolve_keyset_metadata(connection, mint_keys, &distinct_keyset_ids).await?;
+    let keysets =
+        crate::keysets::resolve_metadata_on_connection(connection, mint_keys, &distinct_keyset_ids)
+            .await?;
 
     let mut output_keyset: Option<database::queries::keysets::ActiveKeyset> = None;
     for &keyset_id in distinct_keyset_ids.iter() {

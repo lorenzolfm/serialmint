@@ -84,7 +84,8 @@ site-only pull requests; always `true` on pushes to `main`). Downstream `clippy`
   ```
 - **Repository lint** (`statix`, `deadnix`, `buf lint`, `buf breaking`, `ast-grep`, comments,
   doctests, migrations, module layout, layer boundaries, `clippy.toml` parity, `actionlint`
-  with `shellcheck` for workflows, `hadolint` for Dockerfiles):
+  with `shellcheck` for workflows, `hadolint` for Dockerfiles, `biome` for `site/` JS and CSS,
+  `superhtml` for `site/` HTML):
   ```sh
   dev lint
   ```
@@ -175,7 +176,8 @@ jobs' builds above, plus these, which stand in for the other gates of a pull req
   against a sandbox Postgres, alive after 10 seconds and logging the migrations and leadership.
 - `deny`: `dev deny`'s checks offline, on the RustSec database pinned as the `advisory-db`
   flake input. Yanked crates need the live crates.io index, so only `dev deny` checks them.
-  Offline, cargo-deny never calls the pinned database stale: refresh it with
+  Offline, cargo-deny never calls the pinned database stale: the weekly `security` workflow
+  refreshes both `nixpkgs` and `advisory-db`, and you can refresh it locally with
   `nix flake update advisory-db`.
 - `lint`: `dev lint --against HEAD` in a throwaway git repository of the source tree.
 - `dev` and `formatter`: the builds of `.#dev` and `.#formatter.<system>`.
@@ -198,6 +200,14 @@ skipped when no site files changed.
   ```sh
   docker buildx build --platform linux/arm64 -f site/Dockerfile site
   ```
+- **Smoke test site container image** (build native `linux/amd64` image with `--load`, start
+  nginx on an ephemeral host port mapped to container port 8080, verify HTTP 200, byte-for-byte
+  bodies matching `site/`, and content types for `/`, `/app.js`, `/styles.css`, and
+  `/favicon.svg`, and check nginx logs for errors or warnings):
+  ```sh
+  docker buildx build --platform linux/amd64 --load -t serialmint-site:smoke \
+    -f site/Dockerfile site
+  ```
 - **Line width check**:
   ```sh
   nix build --no-update-lock-file .#checks.<system>.lineWidth
@@ -210,6 +220,10 @@ skipped when no site files changed.
 
 ## Security Checks (`.github/workflows/security.yml`)
 
+Runs weekly (and on `workflow_dispatch`). Its `scan` job checks dependencies and closures, and
+its `update` and `open-pr` jobs refresh both `nixpkgs` and `advisory-db` in `flake.lock` and
+open a pull request when either input advances.
+
 - **Cargo Deny**:
   ```sh
   dev deny
@@ -221,6 +235,10 @@ skipped when no site files changed.
 - **Vulnix closure scan**:
   ```sh
   dev vulnix
+  ```
+- **Local advisory database refresh**:
+  ```sh
+  nix flake update advisory-db
   ```
 
 ## Repository Guardrails

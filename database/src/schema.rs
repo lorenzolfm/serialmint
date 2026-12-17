@@ -501,6 +501,18 @@ diesel::table! {
 
 diesel::table! {
     use diesel::sql_types::*;
+    use super::sql_types::NonNegativeBigint;
+
+    keyset_balance_deltas (id) {
+        id -> Int8,
+        keyset_id -> Int4,
+        issued_satoshis -> NonNegativeBigint,
+        spent_satoshis -> NonNegativeBigint,
+    }
+}
+
+diesel::table! {
+    use diesel::sql_types::*;
     use super::sql_types::CashuKeysetId;
     use super::sql_types::MintUnit;
     use super::sql_types::KeysetDerivationIndex;
@@ -715,6 +727,7 @@ diesel::joinable!(blind_signatures -> keysets (keyset_id));
 diesel::joinable!(blind_signatures -> melt_quotes (melt_quote_id));
 diesel::joinable!(blind_signatures -> mint_quotes (mint_quote_id));
 diesel::joinable!(crons -> admin_users (changed_by_admin_user_id));
+diesel::joinable!(keyset_balance_deltas -> keysets (keyset_id));
 diesel::joinable!(melt_change_outputs -> blinded_messages (blinded_message));
 diesel::joinable!(melt_change_outputs -> keysets (keyset_id));
 diesel::joinable!(melt_change_outputs -> melt_quotes (melt_quote_id));

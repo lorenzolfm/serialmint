@@ -100,6 +100,17 @@ impl std::fmt::Debug for PaymentHash {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InvalidPaymentHash;
+
+impl std::fmt::Display for InvalidPaymentHash {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("is not 64 lowercase hexadecimal characters")
+    }
+}
+
+impl std::error::Error for InvalidPaymentHash {}
+
 impl PaymentHash {
     #[must_use]
     pub const fn new(bytes: [u8; DIGEST_BYTES]) -> Self {
@@ -114,6 +125,10 @@ impl PaymentHash {
     #[must_use]
     pub fn to_hex(self) -> String {
         encode_lower_hex(&self.0)
+    }
+
+    pub fn from_hex(text: &str) -> Result<Self, InvalidPaymentHash> {
+        decode_lower_hex_32(text).map(Self).ok_or(InvalidPaymentHash)
     }
 }
 

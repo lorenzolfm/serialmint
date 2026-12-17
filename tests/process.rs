@@ -30,7 +30,9 @@ mod proto {
 #[expect(
     clippy::allow_attributes,
     clippy::allow_attributes_without_reason,
+    clippy::doc_markdown,
     clippy::struct_field_names,
+    clippy::trivially_copy_pass_by_ref,
     dead_code,
     reason = "it is generated, and this calls the methods of it that a test needs"
 )]
@@ -648,6 +650,8 @@ async fn help_and_version_succeed_without_any_environment_variables() {
         &["admin", "create", "--help"],
         &["admin", "deactivate", "--help"],
         &["admin", "remove-passkeys", "--help"],
+        &["admin", "sync-permissions", "--help"],
+        &["admin", "list", "--help"],
     ] {
         let output = binary(&directory, &[]).args(arguments).output().await.unwrap();
         assert!(output.status.success(), "{arguments:?}: {}", output.status);
