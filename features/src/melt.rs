@@ -1422,18 +1422,73 @@ struct ChangeOutputToSign {
     denomination: database::queries::Denomination,
 }
 
+enum ChangePlan {
+    None,
+    UnusedOnly {
+        blank_outputs_count: std::num::NonZeroUsize,
+    },
+    Sign {
+        blank_outputs_count: std::num::NonZeroUsize,
+        outputs: crate::swap::SwapBatch<ChangeOutputToSign>,
+    },
+}
+
 struct SettlePlan {
+    quote_id: database::types::MeltQuoteId,
     expected_state_version: u32,
-    pending_proofs_count: usize,
-    blank_outputs_count: Option<std::num::NonZeroUsize>,
     latest_seen_at: time::OffsetDateTime,
-    spent_hashed_secrets: Vec<cashu::Point>,
-    change_to_sign: Vec<ChangeOutputToSign>,
+    spent_hashed_secrets: crate::swap::SwapBatch<cashu::Point>,
+    change: ChangePlan,
 }
 
 enum SettlePreflight {
     Ready(SettlePlan),
     Early(SettleOutcome),
+}
+
+enum SignChangeError {
+    Derivation(crate::keysets::KeysetDerivationError),
+    Dleq(cashu::DleqError),
+}
+
+impl From<SignChangeError> for SettleError {
+    fn from(error: SignChangeError) -> Self {
+        match error {
+            SignChangeError::Derivation(error) => Self::Derivation(error),
+            SignChangeError::Dleq(error) => Self::Dleq(error),
+        }
+    }
+}
+
+enum ChangeCommit {
+    None,
+    UnusedOnly {
+        blank_outputs_count: std::num::NonZeroUsize,
+    },
+    Signed {
+        blank_outputs_count: std::num::NonZeroUsize,
+        signatures: crate::swap::SwapBatch<database::queries::blind_signatures::NewBlindSignature>,
+    },
+}
+
+impl ChangeCommit {
+    fn change_count(&self) -> usize {
+        match self {
+            Self::None | Self::UnusedOnly { .. } => 0,
+            Self::Signed { signatures, .. } => signatures.len(),
+        }
+    }
+}
+
+struct SettleCommit {
+    quote_id: database::types::MeltQuoteId,
+    quote_digest: database::queries::mint_quotes::QuoteDigest,
+    preimage: database::queries::melt_quotes::PaymentPreimage,
+    fee_paid_satoshis: u64,
+    expected_state_version: u32,
+    latest_seen_at: time::OffsetDateTime,
+    spent_hashed_secrets: crate::swap::SwapBatch<cashu::Point>,
+    change: ChangeCommit,
 }
 
 pub async fn settled(
@@ -1459,50 +1514,58 @@ pub async fn settled(
         .map_err(SettleError::Database)?;
 
     let SettlePlan {
+        quote_id,
         expected_state_version,
-        pending_proofs_count,
-        blank_outputs_count,
         latest_seen_at,
         spent_hashed_secrets,
-        change_to_sign,
+        change,
     } = match preflight {
         SettlePreflight::Ready(plan) => plan,
         SettlePreflight::Early(outcome) => return Ok(outcome),
     };
 
-    let change_batch = if change_to_sign.is_empty() {
-        None
-    } else {
-        let keys = std::sync::Arc::clone(mint_keys);
-        let change_signatures =
-            crate::admins::off_the_workers(move || sign_change_outputs(&keys, change_to_sign))
-                .await
-                .map_err(|cancelled| SettleError::CryptoCancelled(cancelled.0))??;
-        let batch = database::queries::NonEmptyBatch::try_from_vec(change_signatures)
-            .unwrap_or_else(|_| {
-                unreachable!("change_signatures is non-empty and <= CHANGE_OUTPUTS_MAX")
-            });
-        Some(batch)
+    let change = match change {
+        ChangePlan::None => ChangeCommit::None,
+        ChangePlan::UnusedOnly { blank_outputs_count } => {
+            ChangeCommit::UnusedOnly { blank_outputs_count }
+        },
+        ChangePlan::Sign { blank_outputs_count, outputs } => {
+            let expected_count = outputs.len();
+            assert!(expected_count <= blank_outputs_count.get());
+            let keys = std::sync::Arc::clone(mint_keys);
+            let signatures =
+                crate::admins::off_the_workers(move || sign_change_outputs(&keys, outputs))
+                    .await
+                    .map_err(|cancelled| SettleError::CryptoCancelled(cancelled.0))?
+                    .map_err(SettleError::from)?;
+            assert_eq!(signatures.len(), expected_count);
+            ChangeCommit::Signed { blank_outputs_count, signatures }
+        },
+    };
+    let expected_change_count = change.change_count();
+    let commit = SettleCommit {
+        quote_id,
+        quote_digest,
+        preimage,
+        fee_paid_satoshis,
+        expected_state_version,
+        latest_seen_at,
+        spent_hashed_secrets,
+        change,
     };
 
-    database
-        .write(async move |connection| {
-            settle_commit(
-                connection,
-                quote_digest,
-                preimage,
-                fee_paid_satoshis,
-                expected_state_version,
-                pending_proofs_count,
-                blank_outputs_count,
-                latest_seen_at,
-                &spent_hashed_secrets,
-                change_batch.as_ref(),
-            )
-            .await
-        })
+    let outcome = database
+        .write(async move |connection| settle_commit(connection, &commit).await)
         .await
-        .map_err(SettleError::Database)
+        .map_err(SettleError::Database)?;
+    if let SettleOutcome::Settled { ref quote, change_count } = outcome {
+        assert_eq!(change_count, expected_change_count);
+        assert!(matches!(
+            quote.state(),
+            database::queries::melt_quotes::MeltQuoteState::Paid { .. }
+        ));
+    }
+    Ok(outcome)
 }
 
 async fn resolve_keyset_metadata_by_row_ids(
@@ -1563,6 +1626,7 @@ async fn settle_preflight(
     else {
         return Ok(SettlePreflight::Early(SettleOutcome::NotFound));
     };
+    assert_eq!(quote.quote_digest(), quote_digest);
     match quote.state() {
         database::queries::melt_quotes::MeltQuoteState::Pending { .. } => {},
         database::queries::melt_quotes::MeltQuoteState::Paid { .. } => {
@@ -1582,6 +1646,13 @@ async fn settle_preflight(
     let blank_outputs =
         database::queries::melt_quotes::find_change_outputs_by_melt_quote(connection, quote.id())
             .await?;
+    for (index, output) in blank_outputs.iter().enumerate() {
+        assert_eq!(
+            usize::from(output.slot()),
+            index + 1,
+            "melt_change_outputs slots are contiguous and 1-based"
+        );
+    }
     let by_row_id =
         resolve_keyset_metadata_by_row_ids(connection, mint_keys, &pending_proofs, &blank_outputs)
             .await?;
@@ -1591,6 +1662,10 @@ async fn settle_preflight(
     let mut latest_seen_at = pending_proofs[0].seen_at();
     let mut spent_hashed_secrets = Vec::with_capacity(pending_proofs.len());
     for proof in &pending_proofs {
+        assert!(
+            matches!(proof.state(), database::queries::proofs::ProofState::Pending),
+            "a pending melt quote holds only pending proofs"
+        );
         input_total = input_total
             .checked_add(proof.amount().get())
             .unwrap_or_else(|| unreachable!("stored pending proof sum fits in u64"));
@@ -1602,6 +1677,9 @@ async fn settle_preflight(
         latest_seen_at = latest_seen_at.max(proof.seen_at());
         spent_hashed_secrets.push(proof.hashed_secret());
     }
+    assert_eq!(spent_hashed_secrets.len(), pending_proofs.len());
+    let spent_hashed_secrets = crate::swap::SwapBatch::try_from_vec(spent_hashed_secrets)
+        .unwrap_or_else(|_| unreachable!("pending_proofs is non-empty and <= BATCH_MAX"));
     let input_fee = cashu::input_fee(&input_fees)
         .unwrap_or_else(|_| unreachable!("stored input fee sum fits in u64"));
 
@@ -1622,32 +1700,62 @@ async fn settle_preflight(
             .unwrap_or_else(|_| unreachable!("decompose_change yields denominations"));
         change_to_sign.push(ChangeOutputToSign { keyset, output: *output, denomination });
     }
+    assert!(change_to_sign.len() <= blank_outputs.len());
+
+    let change = match std::num::NonZeroUsize::new(blank_outputs.len()) {
+        None => {
+            assert!(change_to_sign.is_empty());
+            ChangePlan::None
+        },
+        Some(blank_outputs_count) => {
+            assert!(
+                blank_outputs_count.get()
+                    <= usize::from(database::queries::melt_quotes::CHANGE_OUTPUTS_MAX)
+            );
+            match crate::swap::SwapBatch::try_from_vec(change_to_sign) {
+                Ok(outputs) => {
+                    assert!(outputs.len() <= blank_outputs_count.get());
+                    ChangePlan::Sign { blank_outputs_count, outputs }
+                },
+                Err(database::queries::NonEmptyBatchError::Empty) => {
+                    ChangePlan::UnusedOnly { blank_outputs_count }
+                },
+                Err(database::queries::NonEmptyBatchError::TooLarge { .. }) => {
+                    unreachable!("change_to_sign is bounded by blank_outputs <= CHANGE_OUTPUTS_MAX")
+                },
+            }
+        },
+    };
 
     Ok(SettlePreflight::Ready(SettlePlan {
+        quote_id: quote.id(),
         expected_state_version: quote.state_version(),
-        pending_proofs_count: pending_proofs.len(),
-        blank_outputs_count: std::num::NonZeroUsize::new(blank_outputs.len()),
         latest_seen_at,
         spent_hashed_secrets,
-        change_to_sign,
+        change,
     }))
 }
 
 fn sign_change_outputs(
     mint_keys: &crate::keysets::MintKeys,
-    change_to_sign: Vec<ChangeOutputToSign>,
-) -> Result<Vec<database::queries::blind_signatures::NewBlindSignature>, SettleError> {
+    change_to_sign: crate::swap::SwapBatch<ChangeOutputToSign>,
+) -> Result<
+    crate::swap::SwapBatch<database::queries::blind_signatures::NewBlindSignature>,
+    SignChangeError,
+> {
+    let expected_count = change_to_sign.len();
     let mut derived_cache: std::collections::HashMap<
         database::queries::keysets::KeysetIdV2,
         std::sync::Arc<crate::keysets::DerivedKeyset>,
     > = std::collections::HashMap::new();
-    let mut change_signatures = Vec::with_capacity(change_to_sign.len());
-    for item in change_to_sign {
+    let mut change_signatures = Vec::with_capacity(expected_count);
+    for item in change_to_sign.into_vec() {
         let derived = match derived_cache.entry(item.keyset.keyset_id()) {
             std::collections::hash_map::Entry::Occupied(occupied) => occupied.into_mut(),
             std::collections::hash_map::Entry::Vacant(vacant) => {
-                let derived =
-                    mint_keys.cached_keyset_for(&item.keyset).map_err(SettleError::Derivation)?;
+                let derived = mint_keys
+                    .cached_keyset_for(&item.keyset)
+                    .map_err(SignChangeError::Derivation)?;
                 vacant.insert(derived)
             },
         };
@@ -1655,7 +1763,7 @@ fn sign_change_outputs(
             derived.keypair(item.denomination),
             &item.output.blinded_message(),
         )
-        .map_err(SettleError::Dleq)?;
+        .map_err(SignChangeError::Dleq)?;
         change_signatures.push(
             database::queries::blind_signatures::NewBlindSignature::for_melt_change(
                 &item.output,
@@ -1664,33 +1772,34 @@ fn sign_change_outputs(
             ),
         );
     }
+    assert!(!derived_cache.is_empty());
+    assert!(derived_cache.len() <= expected_count);
     change_signatures
         .sort_unstable_by_key(|signature| signature.blinded_message().to_compressed_bytes());
-    Ok(change_signatures)
+    assert_eq!(change_signatures.len(), expected_count);
+    assert!(change_signatures.windows(2).all(|pair| {
+        pair[0].blinded_message().to_compressed_bytes()
+            < pair[1].blinded_message().to_compressed_bytes()
+    }));
+    let batch = crate::swap::SwapBatch::try_from_vec(change_signatures)
+        .unwrap_or_else(|_| unreachable!("change_signatures came from SwapBatch"));
+    Ok(batch)
 }
 
 async fn settle_commit(
     connection: &mut database::WriteConnection<'_>,
-    quote_digest: database::queries::mint_quotes::QuoteDigest,
-    preimage: database::queries::melt_quotes::PaymentPreimage,
-    fee_paid_satoshis: u64,
-    expected_state_version: u32,
-    pending_proofs_count: usize,
-    blank_outputs_count: Option<std::num::NonZeroUsize>,
-    latest_seen_at: time::OffsetDateTime,
-    spent_hashed_secrets: &[cashu::Point],
-    change_batch: Option<
-        &crate::swap::SwapBatch<database::queries::blind_signatures::NewBlindSignature>,
-    >,
+    commit: &SettleCommit,
 ) -> Result<SettleOutcome, database::Error> {
     let Some(quote) =
-        database::queries::melt_quotes::find_by_digest_for_update(connection, quote_digest).await?
+        database::queries::melt_quotes::find_by_digest_for_update(connection, commit.quote_digest)
+            .await?
     else {
         return Ok(SettleOutcome::NotFound);
     };
+    assert_eq!(quote.quote_digest(), commit.quote_digest);
     match quote.state() {
         database::queries::melt_quotes::MeltQuoteState::Pending { .. } => {
-            if quote.state_version() != expected_state_version {
+            if quote.state_version() != commit.expected_state_version {
                 return Ok(SettleOutcome::NotPending);
             }
         },
@@ -1701,55 +1810,70 @@ async fn settle_commit(
             return Ok(SettleOutcome::NotPending);
         },
     }
+    assert_eq!(quote.id(), commit.quote_id);
+    assert!(commit.preimage.matches(quote.payment_hash()));
 
-    let change_count = change_batch.map_or(0, |batch| batch.len());
-    if let Some(change_batch) = change_batch {
-        database::queries::blind_signatures::insert_batch(
-            connection,
-            change_batch,
-            database::queries::blind_signatures::SignatureQuote::Melt(quote.id()),
-            None,
-        )
-        .await?;
-    }
-    if let Some(blank_outputs_count) = blank_outputs_count {
-        let keep_slots = u16::try_from(change_count)
-            .unwrap_or_else(|_| unreachable!("change_count <= CHANGE_OUTPUTS_MAX"));
-        let deleted_unused = database::queries::melt_quotes::delete_change_outputs_after_slot(
-            connection,
-            quote.id(),
-            keep_slots,
-        )
-        .await?;
-        assert!(deleted_unused <= blank_outputs_count.get());
-    }
+    let change_count = match &commit.change {
+        ChangeCommit::None => 0,
+        ChangeCommit::UnusedOnly { blank_outputs_count } => {
+            let deleted_unused =
+                database::queries::melt_quotes::delete_change_outputs(connection, quote.id())
+                    .await?;
+            assert_eq!(deleted_unused, blank_outputs_count.get());
+            0
+        },
+        ChangeCommit::Signed { blank_outputs_count, signatures } => {
+            assert!(signatures.len() <= blank_outputs_count.get());
+            database::queries::blind_signatures::insert_batch(
+                connection,
+                signatures,
+                database::queries::blind_signatures::SignatureQuote::Melt(quote.id()),
+                None,
+            )
+            .await?;
+            let keep_slots = u16::try_from(signatures.len())
+                .unwrap_or_else(|_| unreachable!("change_count <= CHANGE_OUTPUTS_MAX"));
+            let deleted_unused = database::queries::melt_quotes::delete_change_outputs_after_slot(
+                connection,
+                quote.id(),
+                keep_slots,
+            )
+            .await?;
+            assert_eq!(deleted_unused, blank_outputs_count.get() - signatures.len());
+            signatures.len()
+        },
+    };
 
     let now = connection.now().get();
-    let spent_at = now.max(latest_seen_at);
+    let spent_at = now.max(commit.latest_seen_at);
     database::queries::proofs::mark_spent_by_melt_quote(
         connection,
         quote.id(),
         spent_at,
-        pending_proofs_count,
+        commit.spent_hashed_secrets.len(),
     )
     .await?;
-    database::queries::proofs::bump_state_versions(connection, spent_hashed_secrets).await?;
-    crate::watch::changed_many::<crate::swap::ProofStateWatch>(connection, spent_hashed_secrets)
+    database::queries::proofs::bump_state_versions(connection, &commit.spent_hashed_secrets)
         .await?;
+    crate::watch::changed_many::<crate::swap::ProofStateWatch>(
+        connection,
+        &commit.spent_hashed_secrets,
+    )
+    .await?;
 
-    match fee_paid_satoshis.saturating_sub(quote.fee_reserve()) {
+    match commit.fee_paid_satoshis.saturating_sub(quote.fee_reserve()) {
         0 => {},
         excess => {
             tracing::error!(
                 melt_quote_id = *quote.id(),
-                fee_paid_satoshis,
+                fee_paid_satoshis = commit.fee_paid_satoshis,
                 fee_reserve = quote.fee_reserve(),
                 excess,
                 "lightning node reported fee_paid above fee_reserve"
             );
         },
     }
-    let recorded_fee_non_negative = i64::try_from(fee_paid_satoshis)
+    let recorded_fee_non_negative = i64::try_from(commit.fee_paid_satoshis)
         .ok()
         .and_then(|value| database::types::NonNegativeBigint::try_from(value).ok())
         .unwrap_or_else(|| unreachable!("fee_paid_satoshis fits in NonNegativeBigint"));
@@ -1757,11 +1881,18 @@ async fn settle_commit(
         connection,
         &quote,
         recorded_fee_non_negative,
-        preimage,
+        commit.preimage,
     )
     .await?
     .unwrap_or_else(|| unreachable!("FOR UPDATE lock holds pending quote at state_version"));
-    crate::watch::changed::<MeltQuoteWatch>(connection, &quote_digest).await?;
+    assert_eq!(
+        paid_quote.state_version(),
+        commit
+            .expected_state_version
+            .checked_add(1)
+            .unwrap_or_else(|| unreachable!("state_version fits in u32"))
+    );
+    crate::watch::changed::<MeltQuoteWatch>(connection, &commit.quote_digest).await?;
 
     Ok(SettleOutcome::Settled { quote: Box::new(paid_quote), change_count })
 }
@@ -4569,6 +4700,125 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(persisted, Vec::new());
+
+        drop(client);
+        connection_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn settle_returns_not_pending_without_persisting_signatures_when_remelted_before_commit()
+    {
+        let (test_database, pool, mint_keys, keyset) = setup(4).await;
+        let node_info = test_node_info();
+        let future_seconds: u64 = 2_000_000_000;
+        let preimage = database::queries::melt_quotes::PaymentPreimage::new([0x7c; 32]);
+        let invoice = signed_invoice(Some(10_000), preimage, future_seconds, 3600);
+        let crate::melt::QuoteOutcome::Quoted { quote_id, quote } = database::within(
+            database::Budget::of(1),
+            crate::melt::quote(
+                &pool,
+                database::queries::keysets::MintUnit::Sat,
+                invoice,
+                None,
+                &node_info,
+            ),
+        )
+        .await
+        .unwrap() else {
+            panic!("expected Quoted");
+        };
+
+        let proof_v1 = make_proof(&mint_keys, &keyset, 16, "remelt-race-v1-16");
+        let (blank_v1_a, _, _) = make_blank_output(keyset.keyset_id().get(), "remelt-race-v1-a");
+        let (blank_v1_b, _, _) = make_blank_output(keyset.keyset_id().get(), "remelt-race-v1-b");
+        let sent = database::within(
+            database::Budget::of(2),
+            crate::melt::melt(
+                &pool,
+                &mint_keys,
+                quote_id,
+                vec![proof_v1],
+                vec![blank_v1_a, blank_v1_b],
+            ),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(sent, crate::melt::MeltOutcome::Sent { .. }));
+
+        let (client, connection) =
+            tokio_postgres::connect(test_database.url(), tokio_postgres::NoTls).await.unwrap();
+        let connection_task = tokio::spawn(async move {
+            connection.await.unwrap();
+        });
+
+        client.batch_execute("BEGIN ISOLATION LEVEL READ COMMITTED").await.unwrap();
+        let locked_id: i64 = client
+            .query_one("SELECT id FROM melt_quotes WHERE id = $1 FOR UPDATE", &[&*quote.id()])
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(locked_id, *quote.id());
+
+        let settle_task = tokio::spawn({
+            let pool = pool.clone();
+            let mint_keys = std::sync::Arc::clone(&mint_keys);
+            async move {
+                database::within(
+                    database::Budget::of(2),
+                    crate::melt::settled(&pool, &mint_keys, quote_id.digest(), preimage, 0),
+                )
+                .await
+                .unwrap()
+            }
+        });
+
+        wait_for_peer_lock(&client).await;
+
+        client
+            .execute(
+                "UPDATE melt_quotes SET state_version = state_version + 2 WHERE id = $1",
+                &[&*quote.id()],
+            )
+            .await
+            .unwrap();
+        client.batch_execute("COMMIT").await.unwrap();
+
+        let outcome = settle_task.await.unwrap();
+        assert_eq!(outcome, crate::melt::SettleOutcome::NotPending);
+
+        let quote_row_id = quote.id();
+        let persisted = pool
+            .read(async move |connection| {
+                database::queries::blind_signatures::find_by_melt_quote_ordered(
+                    connection,
+                    quote_row_id,
+                )
+                .await
+            })
+            .await
+            .unwrap();
+        assert_eq!(persisted, Vec::new());
+
+        let remaining_proofs = pool
+            .read(async move |connection| {
+                database::queries::proofs::find_by_melt_quote(connection, quote_row_id).await
+            })
+            .await
+            .unwrap();
+        assert_eq!(remaining_proofs.len(), 1);
+        assert_eq!(remaining_proofs[0].state(), &database::queries::proofs::ProofState::Pending);
+
+        let remaining_blanks = pool
+            .read(async move |connection| {
+                database::queries::melt_quotes::find_change_outputs_by_melt_quote(
+                    connection,
+                    quote_row_id,
+                )
+                .await
+            })
+            .await
+            .unwrap();
+        assert_eq!(remaining_blanks.len(), 2);
 
         drop(client);
         connection_task.await.unwrap();
