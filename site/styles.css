@@ -285,7 +285,7 @@ pre code {
 
 .btn-chip:disabled {
   opacity: 0.62;
-  cursor: progress;
+  cursor: not-allowed;
 }
 
 .btn-chip:disabled:hover {
@@ -299,6 +299,10 @@ pre code {
   border-color: color-mix(in srgb, var(--brass) 55%, var(--border-strong));
   color: var(--brass-bright);
   opacity: 0.62;
+}
+
+.btn-chip[aria-busy="true"]:disabled,
+.btn-chip[aria-busy="true"]:disabled:hover {
   cursor: progress;
 }
 

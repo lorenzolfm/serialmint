@@ -1630,6 +1630,7 @@
     );
     const SQRT_EXP = (FIELD_P + 1n) >> 2n;
     const SCALAR_BITS_MAX = 256;
+    const MOD_INV_STEPS_MAX = SCALAR_BITS_MAX * 4;
     const HASH_TO_CURVE_ATTEMPTS_MAX = 256;
     const DLEQ_NONCE_ATTEMPTS_MAX = 256;
     const SHA256_INPUT_BYTES_MAX = 4096;
@@ -1638,6 +1639,7 @@
     const TRAIL_POINTS_MAX = 10;
     const R_SLIDER_MIN = 1;
     const R_SLIDER_MAX = 999;
+    const DEFAULT_LAB_SECRET = "serialmint";
     const HASH_TO_CURVE_DOMAIN = "Secp256k1_HashToCurve_Cashu_";
     const DLEQ_NONCE_DOMAIN = "Cashu_DLEQ_R_v1";
     const TEXT_ENCODER = new TextEncoder();
@@ -1679,7 +1681,7 @@
       let s = 0n;
       let steps = 0;
       while (r !== 0n) {
-        assert(steps < SCALAR_BITS_MAX * 4, "modInv exceeded iteration bound");
+        assert(steps < MOD_INV_STEPS_MAX, "modInv exceeded iteration bound");
         const q = oldR / r;
         const nextR = oldR - q * r;
         oldR = r;
@@ -1691,6 +1693,7 @@
       }
       assert(oldR === 1n, "modular inverse does not exist");
       const inv = mod(oldS, m);
+      assert(inv > 0n, "modular inverse must be positive");
       assert((norm * inv) % m === 1n, "modular inverse verification failed");
       return inv;
     }
@@ -1740,8 +1743,16 @@
 
     const JACOBIAN_INF = Object.freeze({ x: 0n, y: 1n, z: 0n });
 
+    function assertJacobianPoint(pt) {
+      assert(pt !== null && typeof pt === "object", "expected Jacobian point object");
+      assert(pt.x >= 0n && pt.x < FIELD_P, "Jacobian x out of field range");
+      assert(pt.y >= 0n && pt.y < FIELD_P, "Jacobian y out of field range");
+      assert(pt.z >= 0n && pt.z < FIELD_P, "Jacobian z out of field range");
+    }
+
     function jacobianDouble(pt) {
-      if (pt === null || pt.z === 0n || pt.y === 0n) {
+      assertJacobianPoint(pt);
+      if (pt.z === 0n || pt.y === 0n) {
         return JACOBIAN_INF;
       }
       const x1 = pt.x;
@@ -1757,14 +1768,17 @@
       const x3 = mod(f - 2n * d, FIELD_P);
       const y3 = mod(e * (d - x3) - 8n * c, FIELD_P);
       const z3 = mod(2n * y1 * z1, FIELD_P);
+      assert(z3 !== 0n, "jacobianDouble produced zero z");
       return { x: x3, y: y3, z: z3 };
     }
 
     function jacobianAdd(p1, p2) {
-      if (p1 === null || p1.z === 0n) {
-        return p2 === null ? JACOBIAN_INF : p2;
+      assertJacobianPoint(p1);
+      assertJacobianPoint(p2);
+      if (p1.z === 0n) {
+        return p2.z === 0n ? JACOBIAN_INF : p2;
       }
-      if (p2 === null || p2.z === 0n) {
+      if (p2.z === 0n) {
         return p1;
       }
       const z1z1 = mod(p1.z * p1.z, FIELD_P);
@@ -1787,24 +1801,28 @@
       const x3 = mod(r * r - hhh - 2n * v, FIELD_P);
       const y3 = mod(r * (v - x3) - s1 * hhh, FIELD_P);
       const z3 = mod(h * p1.z * p2.z, FIELD_P);
+      assert(z3 !== 0n, "jacobianAdd produced zero z");
       return { x: x3, y: y3, z: z3 };
     }
 
     function jacobianToAffine(pt) {
-      if (pt === null || pt.z === 0n) {
+      assertJacobianPoint(pt);
+      if (pt.z === 0n) {
         return null;
       }
       const zInv = modInv(pt.z, FIELD_P);
       const zInv2 = mod(zInv * zInv, FIELD_P);
       const zInv3 = mod(zInv2 * zInv, FIELD_P);
-      return {
+      const affine = {
         x: mod(pt.x * zInv2, FIELD_P),
         y: mod(pt.y * zInv3, FIELD_P),
       };
+      assert(isPointOnCurve(affine), "jacobian projection produced off-curve point");
+      return affine;
     }
 
     function pointMul(scalar, pt) {
-      assert(pt !== null, "cannot multiply point at infinity");
+      assert(isPointOnCurve(pt), "cannot multiply point off secp256k1 curve");
       let k = mod(scalar, GROUP_N);
       let acc = JACOBIAN_INF;
       let addend = { x: pt.x, y: pt.y, z: 1n };
@@ -2415,37 +2433,88 @@
       }
     }
 
-    function readLabSecret() {
-      const trimmed = (secretInput.value || "").trim();
-      const usingDefault = trimmed.length === 0;
-      if (secretHint instanceof HTMLElement) {
-        secretHint.hidden = !usingDefault;
-        secretHint.textContent = usingDefault
-          ? 'Empty secret: using default "serialmint"'
-          : "";
+    function parseLabSecret(rawValue) {
+      assert(typeof rawValue === "string", "secret input value must be a string");
+      const trimmed = rawValue.trim();
+      if (trimmed.length === 0) {
+        return Object.freeze({ kind: "default", value: DEFAULT_LAB_SECRET });
       }
-      return usingDefault ? "serialmint" : trimmed;
+      return Object.freeze({ kind: "custom", value: trimmed });
     }
 
-    let sliderRafId = 0;
+    function syncSecretHint(parsedSecret) {
+      assert(
+        parsedSecret.kind === "default" || parsedSecret.kind === "custom",
+        "unexpected parsed secret kind",
+      );
+      if (!(secretHint instanceof HTMLElement)) {
+        return;
+      }
+      const nextHidden = parsedSecret.kind !== "default";
+      const nextText = parsedSecret.kind === "default"
+        ? `Empty secret: using default "${DEFAULT_LAB_SECRET}"`
+        : "";
+      if (secretHint.hidden !== nextHidden) {
+        secretHint.hidden = nextHidden;
+      }
+      if (secretHint.textContent !== nextText) {
+        secretHint.textContent = nextText;
+      }
+    }
+
+    function readLabSecret() {
+      const parsed = parseLabSecret(secretInput.value || "");
+      syncSecretHint(parsed);
+      assert(parsed.value.length > 0, "resolved lab secret must be non-empty");
+      return parsed.value;
+    }
+
+    let sliderRafId = null;
+    let activeAuditGeneration = null;
+    const auditIdleLabel = btnAudit instanceof HTMLButtonElement
+      ? ((btnAudit.textContent || "").trim() || "Run 5× unlinkability audit")
+      : "";
+
+    function syncAuditButton() {
+      if (!(btnAudit instanceof HTMLButtonElement)) {
+        return;
+      }
+      const busy = activeAuditGeneration !== null;
+      btnAudit.disabled = busy;
+      if (busy) {
+        btnAudit.setAttribute("aria-busy", "true");
+        btnAudit.textContent = "Running 5× audit…";
+      } else {
+        btnAudit.removeAttribute("aria-busy");
+        btnAudit.textContent = auditIdleLabel;
+      }
+    }
+
+    function clearActiveAudit() {
+      if (activeAuditGeneration !== null) {
+        activeAuditGeneration = null;
+        syncAuditButton();
+      }
+    }
 
     function cancelPendingSliderFrame() {
-      if (sliderRafId !== 0) {
+      if (sliderRafId !== null) {
         window.cancelAnimationFrame(sliderRafId);
-        sliderRafId = 0;
+        sliderRafId = null;
       }
     }
 
-    function nextFrame() {
+    function nextPaint() {
       return new Promise((resolve) => {
         window.requestAnimationFrame(() => {
-          resolve();
+          window.setTimeout(resolve, 0);
         });
       });
     }
 
     function runRecompute() {
       cancelPendingSliderFrame();
+      clearActiveAudit();
       runGeneration += 1;
       const gen = runGeneration;
       const secret = readLabSecret();
@@ -2478,13 +2547,15 @@
       runRecompute();
     });
     function scheduleSliderRecompute() {
-      if (sliderRafId !== 0) {
+      if (sliderRafId !== null) {
         return;
       }
-      sliderRafId = window.requestAnimationFrame(() => {
-        sliderRafId = 0;
+      const frameId = window.requestAnimationFrame(() => {
+        sliderRafId = null;
         runRecompute();
       });
+      assert(Number.isInteger(frameId) && frameId > 0, "expected positive rAF handle");
+      sliderRafId = frameId;
     }
 
     rSlider.addEventListener("input", () => {
@@ -2522,10 +2593,8 @@
       && auditLog instanceof HTMLElement
       && auditRows instanceof HTMLElement
     ) {
-      const auditIdleLabel = (btnAudit.textContent || "").trim()
-        || "Run 5× unlinkability audit";
       btnAudit.addEventListener("click", () => {
-        if (btnAudit.disabled) {
+        if (activeAuditGeneration !== null) {
           return;
         }
         cancelPendingSliderFrame();
@@ -2534,20 +2603,19 @@
         const secret = readLabSecret();
         const baseSeed = Math.floor(Math.random() * 900000) + 10000;
 
-        btnAudit.disabled = true;
-        btnAudit.setAttribute("aria-busy", "true");
-        btnAudit.textContent = "Running 5× audit…";
+        activeAuditGeneration = gen;
+        syncAuditButton();
 
         (async () => {
           try {
-            await nextFrame();
+            await nextPaint();
             if (gen !== runGeneration) {
               return;
             }
             const results = [];
             for (let i = 0; i < AUDIT_RUNS_COUNT; i += 1) {
               if (i > 0) {
-                await nextFrame();
+                await nextPaint();
                 if (gen !== runGeneration) {
                   return;
                 }
@@ -2564,6 +2632,10 @@
               results.push(item);
             }
 
+            assert(
+              results.length === AUDIT_RUNS_COUNT,
+              "audit must produce exact number of runs",
+            );
             const uniqueB = new Set();
             let allIdenticalC = true;
             let allVerified = true;
@@ -2621,9 +2693,10 @@
               applyLabFailure("Unexpected audit computation error");
             }
           } finally {
-            btnAudit.disabled = false;
-            btnAudit.removeAttribute("aria-busy");
-            btnAudit.textContent = auditIdleLabel;
+            if (activeAuditGeneration === gen) {
+              activeAuditGeneration = null;
+              syncAuditButton();
+            }
           }
         })();
       });
