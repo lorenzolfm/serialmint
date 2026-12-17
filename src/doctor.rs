@@ -1,0 +1,453 @@
+const EXPIRY_WARNING_WINDOW: time::Duration = time::Duration::days(30);
+
+const MIGRATIONS_WAIT_MAX: std::time::Duration = std::time::Duration::from_secs(5);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum CheckStatus {
+    Pass,
+    Warn,
+    Fail,
+}
+
+impl CheckStatus {
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Pass => "PASS",
+            Self::Warn => "WARN",
+            Self::Fail => "FAIL",
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct CheckResult {
+    pub(crate) name: &'static str,
+    pub(crate) status: CheckStatus,
+    pub(crate) detail: String,
+}
+
+#[derive(Debug, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct DoctorReport {
+    pub(crate) ok: bool,
+    pub(crate) status: CheckStatus,
+    pub(crate) checks: Vec<CheckResult>,
+}
+
+impl DoctorReport {
+    fn from_checks(checks: Vec<CheckResult>) -> Self {
+        let status = if checks.iter().any(|check| check.status == CheckStatus::Fail) {
+            CheckStatus::Fail
+        } else if checks.iter().any(|check| check.status == CheckStatus::Warn) {
+            CheckStatus::Warn
+        } else {
+            CheckStatus::Pass
+        };
+        Self { ok: status != CheckStatus::Fail, status, checks }
+    }
+
+    fn write_text(&self, out: &mut impl std::io::Write) -> std::io::Result<()> {
+        for check in &self.checks {
+            writeln!(out, "[{}] {}: {}", check.status.label(), check.name, check.detail)?;
+        }
+        out.flush()
+    }
+
+    fn write_json(&self, out: &mut impl std::io::Write) -> Result<(), String> {
+        let json =
+            serde_json::to_string_pretty(self).map_err(|error| format!("doctor json: {error}"))?;
+        writeln!(out, "{json}")
+            .and_then(|()| out.flush())
+            .map_err(|error| format!("stdout: {error}"))
+    }
+}
+
+pub(crate) async fn run(json: bool) -> Result<std::process::ExitCode, String> {
+    let settings = crate::environment::DoctorSettings::read();
+    let report = evaluate(settings, serialmint::clock::now_utc()).await;
+    let mut out = std::io::stdout().lock();
+    if json {
+        report.write_json(&mut out)?;
+    } else {
+        report.write_text(&mut out).map_err(|error| format!("stdout: {error}"))?;
+    }
+    if report.status == CheckStatus::Fail {
+        Ok(std::process::ExitCode::FAILURE)
+    } else {
+        Ok(std::process::ExitCode::SUCCESS)
+    }
+}
+
+async fn evaluate(
+    settings: crate::environment::DoctorSettings,
+    now: time::OffsetDateTime,
+) -> DoctorReport {
+    let crate::environment::DoctorSettings {
+        errors,
+        allow_tracked_dev_keys,
+        database_url,
+        database_pools,
+        cipher,
+        indexes,
+        lnd_endpoint,
+        lnd_tls_certificate,
+        lnd_macaroon,
+    } = settings;
+
+    let mut checks = Vec::with_capacity(7);
+    checks.push(check_environment(&errors, allow_tracked_dev_keys));
+    checks.push(check_cron_and_outbox());
+
+    if let Some(database_url) = database_url {
+        let (database, close_pool) =
+            database_runtime::Database::build(database_url.expose(), crate::databases::COMMAND);
+        let (sessions, close_sessions) = database_runtime::Sessions::new(database_url.expose());
+        drop(database_url);
+
+        checks.push(check_postgres_capacity(&sessions, database_pools.as_ref()).await);
+        checks.push(check_migrations(&sessions).await);
+        checks.push(check_encryption_keys(&database, cipher.as_ref(), indexes.as_ref()).await);
+
+        close_pool.close();
+        close_sessions.close();
+    } else {
+        checks.push(CheckResult {
+            name: "postgres_capacity",
+            status: CheckStatus::Fail,
+            detail: "skipped: DATABASE_URL is missing or invalid".to_owned(),
+        });
+        checks.push(CheckResult {
+            name: "migrations",
+            status: CheckStatus::Fail,
+            detail: "skipped: DATABASE_URL is missing or invalid".to_owned(),
+        });
+        checks.push(CheckResult {
+            name: "encryption_keys",
+            status: CheckStatus::Fail,
+            detail: "skipped: DATABASE_URL is missing or invalid".to_owned(),
+        });
+    }
+
+    checks.push(check_lnd_tls_certificate(lnd_tls_certificate.as_ref(), now));
+    checks.push(
+        check_lnd_probe(lnd_endpoint.as_ref(), lnd_tls_certificate.as_ref(), lnd_macaroon).await,
+    );
+
+    DoctorReport::from_checks(checks)
+}
+
+fn check_environment(errors: &[String], allow_tracked_dev_keys: bool) -> CheckResult {
+    if !errors.is_empty() {
+        return CheckResult {
+            name: "environment",
+            status: CheckStatus::Fail,
+            detail: errors.join("; "),
+        };
+    }
+    if allow_tracked_dev_keys {
+        return CheckResult {
+            name: "environment",
+            status: CheckStatus::Warn,
+            detail: "all settings valid (ALLOW_TRACKED_DEV_KEYS=true is enabled)".to_owned(),
+        };
+    }
+    CheckResult {
+        name: "environment",
+        status: CheckStatus::Pass,
+        detail: "all settings valid".to_owned(),
+    }
+}
+
+fn check_cron_and_outbox() -> CheckResult {
+    let mut failures = Vec::new();
+    if let Err(error) = serialmint::cron::Schedule::new(serialmint::crons::CRONS) {
+        failures.push(format!("crons: {error}"));
+    }
+    if let Err(error) = serialmint::outbox::Outbox::new(serialmint::messages::HANDLERS) {
+        failures.push(format!("outbox: {error}"));
+    }
+    if failures.is_empty() {
+        CheckResult {
+            name: "cron_and_outbox",
+            status: CheckStatus::Pass,
+            detail: format!(
+                "{} crons and {} outbox handlers registered",
+                serialmint::crons::CRONS.len(),
+                serialmint::messages::HANDLERS.len(),
+            ),
+        }
+    } else {
+        CheckResult {
+            name: "cron_and_outbox",
+            status: CheckStatus::Fail,
+            detail: failures.join("; "),
+        }
+    }
+}
+
+async fn check_postgres_capacity(
+    sessions: &database_runtime::Sessions,
+    pools: Option<&crate::databases::PoolSizes>,
+) -> CheckResult {
+    let Some(pools) = pools else {
+        return CheckResult {
+            name: "postgres_capacity",
+            status: CheckStatus::Fail,
+            detail: "skipped: database pool settings are invalid".to_owned(),
+        };
+    };
+    match crate::databases::check_capacity(sessions, pools).await {
+        Ok(()) => CheckResult {
+            name: "postgres_capacity",
+            status: CheckStatus::Pass,
+            detail: format!(
+                "usable connections meet requirement ({} required)",
+                pools.connections_required(),
+            ),
+        },
+        Err(error) => {
+            CheckResult { name: "postgres_capacity", status: CheckStatus::Fail, detail: error }
+        },
+    }
+}
+
+async fn check_migrations(sessions: &database_runtime::Sessions) -> CheckResult {
+    let pending = tokio::time::timeout(MIGRATIONS_WAIT_MAX, sessions.pending_migrations()).await;
+    let Ok(pending) = pending else {
+        return CheckResult {
+            name: "migrations",
+            status: CheckStatus::Fail,
+            detail: format!("migrations check timed out after {MIGRATIONS_WAIT_MAX:?}"),
+        };
+    };
+    match pending {
+        Ok(pending) if pending.is_empty() => CheckResult {
+            name: "migrations",
+            status: CheckStatus::Pass,
+            detail: "no pending migrations".to_owned(),
+        },
+        Ok(pending) => CheckResult {
+            name: "migrations",
+            status: CheckStatus::Fail,
+            detail: format!("pending migrations: {}", pending.join(", ")),
+        },
+        Err(error) => {
+            CheckResult { name: "migrations", status: CheckStatus::Fail, detail: error.to_string() }
+        },
+    }
+}
+
+async fn check_encryption_keys(
+    database: &database_runtime::Database,
+    cipher: Option<&seal::Cipher>,
+    indexes: Option<&blind_index::Indexes>,
+) -> CheckResult {
+    let (Some(cipher), Some(indexes)) = (cipher, indexes) else {
+        return CheckResult {
+            name: "encryption_keys",
+            status: CheckStatus::Fail,
+            detail: "skipped: CIPHER_KEY_* or BLIND_INDEX_KEY is missing or invalid".to_owned(),
+        };
+    };
+    match crate::keys::inspect(database, cipher, indexes).await {
+        Ok(crate::keys::Inspected::Matched) => CheckResult {
+            name: "encryption_keys",
+            status: CheckStatus::Pass,
+            detail: "encryption and blind-index keys match database".to_owned(),
+        },
+        Ok(crate::keys::Inspected::Uninitialized) => CheckResult {
+            name: "encryption_keys",
+            status: CheckStatus::Warn,
+            detail: "key checks are not yet recorded in the database".to_owned(),
+        },
+        Err(error) => CheckResult {
+            name: "encryption_keys",
+            status: CheckStatus::Fail,
+            detail: error.to_string(),
+        },
+    }
+}
+
+fn check_lnd_tls_certificate(
+    certificate: Option<&serialmint::lightning::LndTlsCertificate>,
+    now: time::OffsetDateTime,
+) -> CheckResult {
+    let Some(certificate) = certificate else {
+        return CheckResult {
+            name: "lnd_tls_certificate",
+            status: CheckStatus::Fail,
+            detail: "skipped: LND_TLS_CERT is missing or invalid".to_owned(),
+        };
+    };
+    let validity = match certificate.validity() {
+        Ok(validity) => validity,
+        Err(error) => {
+            return CheckResult {
+                name: "lnd_tls_certificate",
+                status: CheckStatus::Fail,
+                detail: error.to_string(),
+            };
+        },
+    };
+    if now < validity.not_before {
+        return CheckResult {
+            name: "lnd_tls_certificate",
+            status: CheckStatus::Fail,
+            detail: format!("certificate is not valid until {}", format_utc(validity.not_before)),
+        };
+    }
+    if now > validity.not_after {
+        return CheckResult {
+            name: "lnd_tls_certificate",
+            status: CheckStatus::Fail,
+            detail: format!("certificate expired at {}", format_utc(validity.not_after)),
+        };
+    }
+    let remaining = validity.not_after - now;
+    if remaining <= EXPIRY_WARNING_WINDOW {
+        return CheckResult {
+            name: "lnd_tls_certificate",
+            status: CheckStatus::Warn,
+            detail: format!(
+                "certificate expires soon at {} ({} days remaining)",
+                format_utc(validity.not_after),
+                remaining.whole_days(),
+            ),
+        };
+    }
+    CheckResult {
+        name: "lnd_tls_certificate",
+        status: CheckStatus::Pass,
+        detail: format!("certificate valid until {}", format_utc(validity.not_after)),
+    }
+}
+
+async fn check_lnd_probe(
+    endpoint: Option<&serialmint::lightning::LndEndpoint>,
+    certificate: Option<&serialmint::lightning::LndTlsCertificate>,
+    macaroon: Option<crate::environment::Secret<serialmint::lightning::LndMacaroon>>,
+) -> CheckResult {
+    let (Some(endpoint), Some(certificate), Some(macaroon)) = (endpoint, certificate, macaroon)
+    else {
+        return CheckResult {
+            name: "lnd_probe",
+            status: CheckStatus::Fail,
+            detail: "skipped: LND_ENDPOINT, LND_TLS_CERT, or LND_MACAROON is missing or invalid"
+                .to_owned(),
+        };
+    };
+    let client = match serialmint::lightning::LndClient::connect_lazy(
+        endpoint,
+        certificate,
+        macaroon.into_exposed(),
+    ) {
+        Ok(client) => client,
+        Err(error) => {
+            return CheckResult {
+                name: "lnd_probe",
+                status: CheckStatus::Fail,
+                detail: error.to_string(),
+            };
+        },
+    };
+    match client.probe().await {
+        Ok(()) => CheckResult {
+            name: "lnd_probe",
+            status: CheckStatus::Pass,
+            detail: "LND reachable and macaroon has all required permissions".to_owned(),
+        },
+        Err(error) => {
+            CheckResult { name: "lnd_probe", status: CheckStatus::Fail, detail: error.to_string() }
+        },
+    }
+}
+
+fn format_utc(timestamp: time::OffsetDateTime) -> String {
+    timestamp
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap_or_else(|_| timestamp.unix_timestamp().to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use base64::Engine as _;
+
+    const SAMPLE_CERT_PEM: &str = "\
+-----BEGIN CERTIFICATE-----
+MIIB2jCCAYCgAwIBAgICEAEwCgYIKoZIzj0EAwIwRjEfMB0GA1UECgwWbG5kIGF1
+dG9nZW5lcmF0ZWQgY2VydDEjMCEGA1UEAwwac2VyaWFsbWludC10ZXN0LWxuZC1w
+aW5uZWQwHhcNMjAwMTAxMDAwMDAwWhcNNDkxMjMxMjM1OTU5WjBGMR8wHQYDVQQK
+DBZsbmQgYXV0b2dlbmVyYXRlZCBjZXJ0MSMwIQYDVQQDDBpzZXJpYWxtaW50LXRl
+c3QtbG5kLXBpbm5lZDBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IABBIqqQU6jLpB
+2YSueBNRjDE+Q7XV1DNIjtkT3pFRXjU96sKix4aJfCY+xE9i+nfs2gqbV4mIkcxt
+reTXqEoeMSGjXjBcMA8GA1UdEwEB/wQFMAMBAf8wDgYDVR0PAQH/BAQDAgKkMBoG
+A1UdEQQTMBGCCWxvY2FsaG9zdIcEfwAAATAdBgNVHQ4EFgQU/Ii7IkCg+TJDZHvo
+Btzl19Pa8F8wCgYIKoZIzj0EAwIDSAAwRQIgOhkh5637I01w0UDiw8lElwsqvbgi
+olkbfWkBjr3YAr4CIQD0rAqMtNNuA77AXRtPtbWz1IBQtBs9ihqjzFU6P0vIVg==
+-----END CERTIFICATE-----
+";
+
+    #[test]
+    fn tls_certificate_check_reports_pass_warn_and_fail_by_validity_window() {
+        let cert: serialmint::lightning::LndTlsCertificate =
+            base64::engine::general_purpose::STANDARD.encode(SAMPLE_CERT_PEM).parse().unwrap();
+        let validity = cert.validity().unwrap();
+
+        let healthy = crate::doctor::check_lnd_tls_certificate(
+            Some(&cert),
+            validity.not_before + time::Duration::days(10),
+        );
+        assert_eq!(healthy.status, crate::doctor::CheckStatus::Pass, "{healthy:?}");
+
+        let expiring = crate::doctor::check_lnd_tls_certificate(
+            Some(&cert),
+            validity.not_after - time::Duration::days(5),
+        );
+        assert_eq!(expiring.status, crate::doctor::CheckStatus::Warn, "{expiring:?}");
+        assert!(expiring.detail.contains("expires soon"), "{expiring:?}");
+
+        let expired = crate::doctor::check_lnd_tls_certificate(
+            Some(&cert),
+            validity.not_after + time::Duration::seconds(1),
+        );
+        assert_eq!(expired.status, crate::doctor::CheckStatus::Fail, "{expired:?}");
+        assert!(expired.detail.contains("expired"), "{expired:?}");
+
+        let not_yet = crate::doctor::check_lnd_tls_certificate(
+            Some(&cert),
+            validity.not_before - time::Duration::seconds(1),
+        );
+        assert_eq!(not_yet.status, crate::doctor::CheckStatus::Fail, "{not_yet:?}");
+        assert!(not_yet.detail.contains("not valid until"), "{not_yet:?}");
+    }
+
+    #[test]
+    fn report_status_aggregates_and_serializes_as_text_and_json() {
+        let report = crate::doctor::DoctorReport::from_checks(vec![
+            crate::doctor::CheckResult {
+                name: "environment",
+                status: crate::doctor::CheckStatus::Pass,
+                detail: "ok".to_owned(),
+            },
+            crate::doctor::CheckResult {
+                name: "lnd_tls_certificate",
+                status: crate::doctor::CheckStatus::Warn,
+                detail: "expires soon".to_owned(),
+            },
+        ]);
+        assert_eq!(report.status, crate::doctor::CheckStatus::Warn);
+
+        let mut text = Vec::new();
+        report.write_text(&mut text).unwrap();
+        let text = String::from_utf8(text).unwrap();
+        assert!(text.contains("[PASS] environment: ok\n"), "{text}");
+        assert!(text.contains("[WARN] lnd_tls_certificate: expires soon\n"), "{text}");
+
+        let mut json = Vec::new();
+        report.write_json(&mut json).unwrap();
+        let parsed: serde_json::Value = serde_json::from_slice(&json).unwrap();
+        assert_eq!(parsed["status"], "warn");
+        assert_eq!(parsed["checks"][0]["name"], "environment");
+        assert_eq!(parsed["checks"][1]["status"], "warn");
+    }
+}

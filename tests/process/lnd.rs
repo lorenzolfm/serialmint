@@ -50,8 +50,64 @@ oEMSXSq2FTBnAiEAhgeJK/RCQiQ7K9rS3erCVhah3n8W1KvsLtfbNQY//Yo=
 -----END CERTIFICATE-----
 ";
 
+const EXPIRED_CERT_PEM: &str = "\
+-----BEGIN CERTIFICATE-----
+MIIB2zCCAYGgAwIBAgIBATAKBggqhkjOPQQDAjBHMR8wHQYDVQQKDBZsbmQgYXV0
+b2dlbmVyYXRlZCBjZXJ0MSQwIgYDVQQDDBtzZXJpYWxtaW50LXRlc3QtbG5kLWV4
+cGlyZWQwHhcNMjAwMTAxMDAwMDAwWhcNMjAwMTAyMDAwMDAwWjBHMR8wHQYDVQQK
+DBZsbmQgYXV0b2dlbmVyYXRlZCBjZXJ0MSQwIgYDVQQDDBtzZXJpYWxtaW50LXRl
+c3QtbG5kLWV4cGlyZWQwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAATb1ZyzAFnX
+QJ/7PnuA0NL7LcUcXU20vAhnULGhhpbOEQtifg33ayZ/oTfquOGS4ITnJSAwIAfa
+vuoq5Muv5f/2o14wXDAPBgNVHRMBAf8EBTADAQH/MA4GA1UdDwEB/wQEAwIChDAa
+BgNVHREEEzARgglsb2NhbGhvc3SHBH8AAAEwHQYDVR0OBBYEFPp2zp2Uk+nseeUu
+ZB4WaOIWQHqxMAoGCCqGSM49BAMCA0gAMEUCIQD97l2Fq0HLfatIIvKBt1aKC17Q
+kenTrsqboCWICrdkzAIgH4z4ro+fJEbOo2V+IPRPl4Gcj+cp74FP1SfkeW2wAsA=
+-----END CERTIFICATE-----
+";
+
+const EXPIRED_KEY_PEM: &str = "\
+-----BEGIN EC PRIVATE KEY-----
+MHcCAQEEIDrQedh5FgohPUvtD5LyQTmBFAr48VbjEBvhDTp7l/0MoAoGCCqGSM49
+AwEHoUQDQgAE29WcswBZ10Cf+z57gNDS+y3FHF1NtLwIZ1CxoYaWzhELYn4N92sm
+f6E36rjhkuCE5yUgMCAH2r7qKuTLr+X/9g==
+-----END EC PRIVATE KEY-----
+";
+
+const ALL_PERMISSIONS: &[(&str, &str)] = &[
+    ("info", "read"),
+    ("invoices", "read"),
+    ("invoices", "write"),
+    ("offchain", "read"),
+    ("offchain", "write"),
+];
+
 struct Service {
     expected_macaroon: String,
+    granted_permissions: Vec<(String, String)>,
+}
+
+impl Service {
+    fn check_auth<T>(
+        &self,
+        request: &tonic::Request<T>,
+        entity: &str,
+        action: &str,
+    ) -> Result<(), tonic::Status> {
+        let actual = request.metadata().get("macaroon").and_then(|value| value.to_str().ok());
+        if actual != Some(self.expected_macaroon.as_str()) {
+            return Err(tonic::Status::unauthenticated("invalid macaroon"));
+        }
+        if !self.has_permission(entity, action) {
+            return Err(tonic::Status::permission_denied(format!(
+                "permission denied for {entity}:{action}"
+            )));
+        }
+        Ok(())
+    }
+
+    fn has_permission(&self, entity: &str, action: &str) -> bool {
+        self.granted_permissions.iter().any(|(e, a)| e == entity && a == action)
+    }
 }
 
 #[tonic::async_trait]
@@ -60,10 +116,7 @@ impl lnrpc::lightning_server::Lightning for Service {
         &self,
         request: tonic::Request<lnrpc::GetInfoRequest>,
     ) -> Result<tonic::Response<lnrpc::GetInfoResponse>, tonic::Status> {
-        let actual = request.metadata().get("macaroon").and_then(|value| value.to_str().ok());
-        if actual != Some(self.expected_macaroon.as_str()) {
-            return Err(tonic::Status::unauthenticated("invalid macaroon"));
-        }
+        self.check_auth(&request, "info", "read")?;
         Ok(tonic::Response::new(lnrpc::GetInfoResponse {
             identity_pubkey: "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"
                 .to_owned(),
@@ -85,10 +138,7 @@ impl lnrpc::lightning_server::Lightning for Service {
         &self,
         request: tonic::Request<lnrpc::ListInvoiceRequest>,
     ) -> Result<tonic::Response<lnrpc::ListInvoiceResponse>, tonic::Status> {
-        let actual = request.metadata().get("macaroon").and_then(|value| value.to_str().ok());
-        if actual != Some(self.expected_macaroon.as_str()) {
-            return Err(tonic::Status::unauthenticated("invalid macaroon"));
-        }
+        self.check_auth(&request, "invoices", "read")?;
         Ok(tonic::Response::new(lnrpc::ListInvoiceResponse::default()))
     }
 
@@ -99,10 +149,7 @@ impl lnrpc::lightning_server::Lightning for Service {
         &self,
         request: tonic::Request<lnrpc::InvoiceSubscription>,
     ) -> Result<tonic::Response<Self::SubscribeInvoicesStream>, tonic::Status> {
-        let actual = request.metadata().get("macaroon").and_then(|value| value.to_str().ok());
-        if actual != Some(self.expected_macaroon.as_str()) {
-            return Err(tonic::Status::unauthenticated("invalid macaroon"));
-        }
+        self.check_auth(&request, "invoices", "read")?;
         let (_sender, receiver) = tokio::sync::mpsc::channel(1);
         Ok(tonic::Response::new(tokio_stream::wrappers::ReceiverStream::new(receiver)))
     }
@@ -111,13 +158,24 @@ impl lnrpc::lightning_server::Lightning for Service {
         &self,
         request: tonic::Request<lnrpc::ChannelBalanceRequest>,
     ) -> Result<tonic::Response<lnrpc::ChannelBalanceResponse>, tonic::Status> {
+        self.check_auth(&request, "offchain", "read")?;
+        Ok(tonic::Response::new(lnrpc::ChannelBalanceResponse {
+            local_balance: Some(lnrpc::Amount { sat: 0, msat: 0 }),
+        }))
+    }
+
+    async fn check_macaroon_permissions(
+        &self,
+        request: tonic::Request<lnrpc::CheckMacPermRequest>,
+    ) -> Result<tonic::Response<lnrpc::CheckMacPermResponse>, tonic::Status> {
         let actual = request.metadata().get("macaroon").and_then(|value| value.to_str().ok());
         if actual != Some(self.expected_macaroon.as_str()) {
             return Err(tonic::Status::unauthenticated("invalid macaroon"));
         }
-        Ok(tonic::Response::new(lnrpc::ChannelBalanceResponse {
-            local_balance: Some(lnrpc::Amount { sat: 0, msat: 0 }),
-        }))
+        let inner = request.into_inner();
+        let valid =
+            inner.permissions.iter().all(|perm| self.has_permission(&perm.entity, &perm.action));
+        Ok(tonic::Response::new(lnrpc::CheckMacPermResponse { valid }))
     }
 }
 
@@ -129,13 +187,56 @@ pub struct MockLnd {
 
 impl MockLnd {
     pub async fn start(expected_macaroon: &str) -> Self {
+        Self::start_with_config(
+            expected_macaroon,
+            ALL_PERMISSIONS,
+            SELF_SIGNED_CERT_PEM,
+            SELF_SIGNED_KEY_PEM,
+        )
+        .await
+    }
+
+    pub async fn start_with_permissions(
+        expected_macaroon: &str,
+        permissions: &[(&str, &str)],
+    ) -> Self {
+        Self::start_with_config(
+            expected_macaroon,
+            permissions,
+            SELF_SIGNED_CERT_PEM,
+            SELF_SIGNED_KEY_PEM,
+        )
+        .await
+    }
+
+    pub async fn start_expired(expected_macaroon: &str) -> Self {
+        Self::start_with_config(
+            expected_macaroon,
+            ALL_PERMISSIONS,
+            EXPIRED_CERT_PEM,
+            EXPIRED_KEY_PEM,
+        )
+        .await
+    }
+
+    async fn start_with_config(
+        expected_macaroon: &str,
+        permissions: &[(&str, &str)],
+        cert_pem: &'static str,
+        key_pem: &'static str,
+    ) -> Self {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
-        let identity =
-            tonic::transport::Identity::from_pem(SELF_SIGNED_CERT_PEM, SELF_SIGNED_KEY_PEM);
+        let identity = tonic::transport::Identity::from_pem(cert_pem, key_pem);
         let tls = tonic::transport::ServerTlsConfig::new().identity(identity);
-        let service = Service { expected_macaroon: expected_macaroon.to_owned() };
+        let service = Service {
+            expected_macaroon: expected_macaroon.to_owned(),
+            granted_permissions: permissions
+                .iter()
+                .map(|(entity, action)| ((*entity).to_owned(), (*action).to_owned()))
+                .collect(),
+        };
         let task = tokio::spawn(async move {
             let _served = tonic::transport::Server::builder()
                 .tls_config(tls)
@@ -146,7 +247,7 @@ impl MockLnd {
         });
         Self {
             endpoint: format!("https://{address}"),
-            tls_cert_base64: base64::engine::general_purpose::STANDARD.encode(SELF_SIGNED_CERT_PEM),
+            tls_cert_base64: base64::engine::general_purpose::STANDARD.encode(cert_pem),
             task,
         }
     }

@@ -3,6 +3,7 @@ use tracing::Instrument as _;
 mod admin_cli;
 mod commands;
 mod databases;
+mod doctor;
 mod environment;
 mod keys;
 mod leader;
@@ -52,6 +53,7 @@ async fn main() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
             let settings = crate::environment::Settings::read()?;
             serve(settings).await
         },
+        crate::commands::Command::Doctor { json } => Ok(crate::doctor::run(json).await?),
         crate::commands::Command::AdminCreate { solo } => {
             let settings = crate::environment::AdminCreateSettings::read()?;
             crate::commands::admin_create(settings, solo).await?;

@@ -233,6 +233,41 @@ impl std::fmt::Display for LndTlsCertificateError {
 
 impl std::error::Error for LndTlsCertificateError {}
 
+pub const REQUIRED_MACAROON_PERMISSIONS: [(&str, &str); 5] = [
+    ("info", "read"),
+    ("invoices", "read"),
+    ("invoices", "write"),
+    ("offchain", "read"),
+    ("offchain", "write"),
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CertificateValidity {
+    pub not_before: time::OffsetDateTime,
+    pub not_after: time::OffsetDateTime,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CertificateValidityError {
+    InvalidDer,
+    InvalidTime,
+}
+
+impl std::fmt::Display for CertificateValidityError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidDer => {
+                formatter.write_str("certificate DER does not contain a valid X.509 Validity")
+            },
+            Self::InvalidTime => {
+                formatter.write_str("certificate X.509 Validity contains an invalid timestamp")
+            },
+        }
+    }
+}
+
+impl std::error::Error for CertificateValidityError {}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LndTlsCertificate {
     der: rustls::pki_types::CertificateDer<'static>,
@@ -243,6 +278,130 @@ impl LndTlsCertificate {
     pub const fn der(&self) -> &rustls::pki_types::CertificateDer<'static> {
         &self.der
     }
+
+    pub fn validity(&self) -> Result<CertificateValidity, CertificateValidityError> {
+        parse_certificate_validity(self.der.as_ref())
+    }
+}
+
+fn read_der_tlv(input: &[u8]) -> Result<(u8, &[u8], &[u8]), CertificateValidityError> {
+    let (&tag, rest) = input.split_first().ok_or(CertificateValidityError::InvalidDer)?;
+    let (&first_len, rest) = rest.split_first().ok_or(CertificateValidityError::InvalidDer)?;
+    let (len, rest) = if first_len & 0x80 == 0 {
+        (usize::from(first_len), rest)
+    } else {
+        let count = usize::from(first_len & 0x7f);
+        if count == 0 || count > 4 || rest.len() < count {
+            return Err(CertificateValidityError::InvalidDer);
+        }
+        let (len_bytes, rest) = rest.split_at(count);
+        if len_bytes[0] == 0 {
+            return Err(CertificateValidityError::InvalidDer);
+        }
+        let mut len: usize = 0;
+        for &byte in len_bytes {
+            len = len
+                .checked_shl(8)
+                .and_then(|shifted| shifted.checked_add(usize::from(byte)))
+                .ok_or(CertificateValidityError::InvalidDer)?;
+        }
+        if len < 0x80 {
+            return Err(CertificateValidityError::InvalidDer);
+        }
+        (len, rest)
+    };
+    if rest.len() < len {
+        return Err(CertificateValidityError::InvalidDer);
+    }
+    let (value, remaining) = rest.split_at(len);
+    Ok((tag, value, remaining))
+}
+
+fn parse_two_digits(pair: &[u8]) -> Result<u8, CertificateValidityError> {
+    if pair.len() != 2 || !pair[0].is_ascii_digit() || !pair[1].is_ascii_digit() {
+        return Err(CertificateValidityError::InvalidTime);
+    }
+    Ok((pair[0] - b'0') * 10 + (pair[1] - b'0'))
+}
+
+fn parse_x509_time(
+    tag: u8,
+    bytes: &[u8],
+) -> Result<time::OffsetDateTime, CertificateValidityError> {
+    let (year, rest) = match tag {
+        0x17 => {
+            if bytes.len() != 13 || bytes[12] != b'Z' {
+                return Err(CertificateValidityError::InvalidTime);
+            }
+            let yy = i32::from(parse_two_digits(&bytes[0..2])?);
+            let year = if yy >= 50 { 1900 + yy } else { 2000 + yy };
+            (year, &bytes[2..12])
+        },
+        0x18 => {
+            if bytes.len() != 15 || bytes[14] != b'Z' {
+                return Err(CertificateValidityError::InvalidTime);
+            }
+            let century = i32::from(parse_two_digits(&bytes[0..2])?);
+            let yy = i32::from(parse_two_digits(&bytes[2..4])?);
+            (century * 100 + yy, &bytes[4..14])
+        },
+        _ => return Err(CertificateValidityError::InvalidDer),
+    };
+    let month = parse_two_digits(&rest[0..2])?;
+    let day = parse_two_digits(&rest[2..4])?;
+    let hour = parse_two_digits(&rest[4..6])?;
+    let minute = parse_two_digits(&rest[6..8])?;
+    let second = parse_two_digits(&rest[8..10])?;
+    let month = time::Month::try_from(month).map_err(|_| CertificateValidityError::InvalidTime)?;
+    let date = time::Date::from_calendar_date(year, month, day)
+        .map_err(|_| CertificateValidityError::InvalidTime)?;
+    let clock = time::Time::from_hms(hour, minute, second)
+        .map_err(|_| CertificateValidityError::InvalidTime)?;
+    Ok(time::PrimitiveDateTime::new(date, clock).assume_utc())
+}
+
+fn parse_certificate_validity(der: &[u8]) -> Result<CertificateValidity, CertificateValidityError> {
+    let (cert_tag, cert_seq, cert_trailing) = read_der_tlv(der)?;
+    if cert_tag != 0x30 || !cert_trailing.is_empty() {
+        return Err(CertificateValidityError::InvalidDer);
+    }
+    let (tbs_tag, tbs_seq, _) = read_der_tlv(cert_seq)?;
+    if tbs_tag != 0x30 {
+        return Err(CertificateValidityError::InvalidDer);
+    }
+    let (first_tag, _, mut cursor) = read_der_tlv(tbs_seq)?;
+    if first_tag == 0xa0 {
+        let (serial_tag, _, after_serial) = read_der_tlv(cursor)?;
+        if serial_tag != 0x02 {
+            return Err(CertificateValidityError::InvalidDer);
+        }
+        cursor = after_serial;
+    } else if first_tag != 0x02 {
+        return Err(CertificateValidityError::InvalidDer);
+    }
+    let (sig_tag, _, after_sig) = read_der_tlv(cursor)?;
+    if sig_tag != 0x30 {
+        return Err(CertificateValidityError::InvalidDer);
+    }
+    let (issuer_tag, _, after_issuer) = read_der_tlv(after_sig)?;
+    if issuer_tag != 0x30 {
+        return Err(CertificateValidityError::InvalidDer);
+    }
+    let (validity_tag, validity_seq, _) = read_der_tlv(after_issuer)?;
+    if validity_tag != 0x30 {
+        return Err(CertificateValidityError::InvalidDer);
+    }
+    let (start_tag, start_bytes, after_start) = read_der_tlv(validity_seq)?;
+    let (end_tag, end_bytes, validity_trailing) = read_der_tlv(after_start)?;
+    if !validity_trailing.is_empty() {
+        return Err(CertificateValidityError::InvalidDer);
+    }
+    let not_before = parse_x509_time(start_tag, start_bytes)?;
+    let not_after = parse_x509_time(end_tag, end_bytes)?;
+    if not_before > not_after {
+        return Err(CertificateValidityError::InvalidTime);
+    }
+    Ok(CertificateValidity { not_before, not_after })
 }
 
 impl std::str::FromStr for LndTlsCertificate {
@@ -331,6 +490,27 @@ impl LndMacaroon {
         value.set_sensitive(true);
         assert!(value.is_sensitive());
         value
+    }
+
+    fn to_bytes(&self) -> zeroize::Zeroizing<Vec<u8>> {
+        let hex = self.0.as_bytes();
+        assert!(hex.len().is_multiple_of(2));
+        let (pairs, remainder) = hex.as_chunks::<2>();
+        assert_eq!(remainder, b"");
+        let mut decoded = zeroize::Zeroizing::new(Vec::with_capacity(pairs.len()));
+        for &[hi, lo] in pairs {
+            decoded.push((hex_nibble(hi) << 4) | hex_nibble(lo));
+        }
+        decoded
+    }
+}
+
+fn hex_nibble(byte: u8) -> u8 {
+    match byte {
+        b'0'..=b'9' => byte - b'0',
+        b'a'..=b'f' => byte - b'a' + 10,
+        b'A'..=b'F' => byte - b'A' + 10,
+        _ => unreachable!("LndMacaroon is validated ASCII hexadecimal"),
     }
 }
 
@@ -745,12 +925,26 @@ impl rustls::client::danger::ServerCertVerifier for PinnedCertificateVerifier {
         _intermediates: &[rustls::pki_types::CertificateDer<'_>],
         _server_name: &rustls::pki_types::ServerName<'_>,
         _ocsp_response: &[u8],
-        _now: rustls::pki_types::UnixTime,
+        now: rustls::pki_types::UnixTime,
     ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
         assert!(!self.pinned.der().is_empty());
         if end_entity.as_ref() == self.pinned.der().as_ref() {
             let parsed = rustls::server::ParsedCertificate::try_from(end_entity)?;
             assert!(!parsed.subject_public_key_info().is_empty());
+            let validity = parse_certificate_validity(end_entity.as_ref()).map_err(|_| {
+                rustls::Error::InvalidCertificate(rustls::CertificateError::BadEncoding)
+            })?;
+            let now_seconds = i64::try_from(now.as_secs()).map_err(|_| {
+                rustls::Error::InvalidCertificate(rustls::CertificateError::Expired)
+            })?;
+            if now_seconds < validity.not_before.unix_timestamp() {
+                return Err(rustls::Error::InvalidCertificate(
+                    rustls::CertificateError::NotValidYet,
+                ));
+            }
+            if now_seconds > validity.not_after.unix_timestamp() {
+                return Err(rustls::Error::InvalidCertificate(rustls::CertificateError::Expired));
+            }
             Ok(rustls::client::danger::ServerCertVerified::assertion())
         } else {
             Err(rustls::Error::InvalidCertificate(rustls::CertificateError::UnknownIssuer))
@@ -838,7 +1032,7 @@ impl LndClient {
         let response = tokio::time::timeout(PROBE_TIMEOUT, client.list_invoices(request))
             .await
             .map_err(|_| LightningError::Rpc("ListInvoices probe timed out".to_owned()))?
-            .map_err(|status| LightningError::Rpc(status.to_string()))?
+            .map_err(|status| probe_rpc_error("ListInvoices", "invoices:read", &status))?
             .into_inner();
         if response.invoices.len() > 1 {
             return Err(LightningError::InvalidResponse(format!(
@@ -847,7 +1041,99 @@ impl LndClient {
             )));
         }
         assert!(response.invoices.len() <= 1);
+
+        let info_request = self.unary_request(lnrpc::GetInfoRequest {}, UNARY_RPC_TIMEOUT);
+        let info_response = tokio::time::timeout(PROBE_TIMEOUT, client.get_info(info_request))
+            .await
+            .map_err(|_| LightningError::Rpc("GetInfo probe timed out".to_owned()))?
+            .map_err(|status| probe_rpc_error("GetInfo", "info:read", &status))?
+            .into_inner();
+        parse_node_info(&info_response).map(|_| ())?;
+
+        let balance_request =
+            self.unary_request(lnrpc::ChannelBalanceRequest {}, UNARY_RPC_TIMEOUT);
+        let balance_response =
+            tokio::time::timeout(PROBE_TIMEOUT, client.channel_balance(balance_request))
+                .await
+                .map_err(|_| LightningError::Rpc("ChannelBalance probe timed out".to_owned()))?
+                .map_err(|status| probe_rpc_error("ChannelBalance", "offchain:read", &status))?
+                .into_inner();
+        if balance_response.local_balance.is_none() {
+            return Err(LightningError::InvalidResponse(
+                "channel balance missing local_balance".to_owned(),
+            ));
+        }
+
+        self.check_macaroon_permissions(&mut client).await?;
         Ok(())
+    }
+
+    async fn check_macaroon_permissions(
+        &self,
+        client: &mut lnrpc::lightning_client::LightningClient<tonic::transport::Channel>,
+    ) -> Result<(), LightningError> {
+        let macaroon_bytes = self.macaroon.to_bytes();
+        let all_permissions = REQUIRED_MACAROON_PERMISSIONS
+            .iter()
+            .map(|&(entity, action)| lnrpc::MacaroonPermission {
+                entity: entity.to_owned(),
+                action: action.to_owned(),
+            })
+            .collect();
+        let request = self.unary_request(
+            lnrpc::CheckMacPermRequest {
+                macaroon: macaroon_bytes.to_vec(),
+                permissions: all_permissions,
+                full_method: String::new(),
+            },
+            UNARY_RPC_TIMEOUT,
+        );
+        let response =
+            tokio::time::timeout(PROBE_TIMEOUT, client.check_macaroon_permissions(request))
+                .await
+                .map_err(|_| {
+                    LightningError::Rpc("CheckMacaroonPermissions probe timed out".to_owned())
+                })?
+                .map_err(|status| LightningError::Rpc(status.to_string()))?
+                .into_inner();
+        if response.valid {
+            return Ok(());
+        }
+        let mut missing = Vec::new();
+        for &(entity, action) in &REQUIRED_MACAROON_PERMISSIONS {
+            let single = self.unary_request(
+                lnrpc::CheckMacPermRequest {
+                    macaroon: macaroon_bytes.to_vec(),
+                    permissions: vec![lnrpc::MacaroonPermission {
+                        entity: entity.to_owned(),
+                        action: action.to_owned(),
+                    }],
+                    full_method: String::new(),
+                },
+                UNARY_RPC_TIMEOUT,
+            );
+            let checked =
+                tokio::time::timeout(PROBE_TIMEOUT, client.check_macaroon_permissions(single))
+                    .await
+                    .map_err(|_| {
+                        LightningError::Rpc("CheckMacaroonPermissions probe timed out".to_owned())
+                    })?
+                    .map_err(|status| LightningError::Rpc(status.to_string()))?
+                    .into_inner();
+            if !checked.valid {
+                missing.push(format!("{entity}:{action}"));
+            }
+        }
+        if missing.is_empty() {
+            return Err(LightningError::InvalidResponse(
+                "CheckMacaroonPermissions rejected combined scopes but accepted each individually"
+                    .to_owned(),
+            ));
+        }
+        Err(LightningError::InvalidConfiguration(format!(
+            "LND macaroon is missing required permissions: {}",
+            missing.join(", ")
+        )))
     }
 
     #[cfg(test)]
@@ -1446,6 +1732,15 @@ impl Lightning for LndClient {
 
 const fn is_permanent_pay_rejection(code: tonic::Code) -> bool {
     matches!(code, tonic::Code::InvalidArgument)
+}
+
+fn probe_rpc_error(rpc: &str, scope: &str, status: &tonic::Status) -> LightningError {
+    if status.code() == tonic::Code::PermissionDenied {
+        return LightningError::InvalidConfiguration(format!(
+            "{rpc} probe denied (missing required LND permission {scope}): {status}"
+        ));
+    }
+    LightningError::Rpc(status.to_string())
 }
 
 fn parse_node_info(
@@ -2081,6 +2376,7 @@ mod tests {
         stall_list_offset: bool,
         ignore_max_invoices: bool,
         channel_balance_satoshis: std::sync::Arc<std::sync::Mutex<Option<u64>>>,
+        granted_permissions: Vec<(String, String)>,
     }
 
     impl MockLnd {
@@ -2088,6 +2384,10 @@ mod tests {
             invoices: std::sync::Arc<std::sync::Mutex<Vec<crate::lightning::lnrpc::Invoice>>>,
         ) -> Self {
             let (live, _) = tokio::sync::broadcast::channel(32);
+            let granted_permissions = crate::lightning::REQUIRED_MACAROON_PERMISSIONS
+                .iter()
+                .map(|&(entity, action)| (entity.to_owned(), action.to_owned()))
+                .collect();
             Self {
                 expected_macaroon: "deadbeef".to_owned(),
                 invoices,
@@ -2099,7 +2399,12 @@ mod tests {
                 stall_list_offset: false,
                 ignore_max_invoices: false,
                 channel_balance_satoshis: std::sync::Arc::new(std::sync::Mutex::new(Some(123_456))),
+                granted_permissions,
             }
+        }
+
+        fn has_permission(&self, entity: &str, action: &str) -> bool {
+            self.granted_permissions.iter().any(|(e, a)| e == entity && a == action)
         }
 
         fn check_macaroon<T>(&self, request: &tonic::Request<T>) -> Result<(), tonic::Status> {
@@ -2119,6 +2424,9 @@ mod tests {
         ) -> Result<tonic::Response<crate::lightning::lnrpc::GetInfoResponse>, tonic::Status>
         {
             self.check_macaroon(&request)?;
+            if !self.has_permission("info", "read") {
+                return Err(tonic::Status::permission_denied("missing info:read"));
+            }
             Ok(tonic::Response::new(crate::lightning::lnrpc::GetInfoResponse {
                 identity_pubkey:
                     "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798".to_owned(),
@@ -2288,6 +2596,9 @@ mod tests {
         ) -> Result<tonic::Response<crate::lightning::lnrpc::ChannelBalanceResponse>, tonic::Status>
         {
             self.check_macaroon(&request)?;
+            if !self.has_permission("offchain", "read") {
+                return Err(tonic::Status::permission_denied("missing offchain:read"));
+            }
             let sat = *self
                 .channel_balance_satoshis
                 .lock()
@@ -2297,6 +2608,20 @@ mod tests {
             Ok(tonic::Response::new(crate::lightning::lnrpc::ChannelBalanceResponse {
                 local_balance,
             }))
+        }
+
+        async fn check_macaroon_permissions(
+            &self,
+            request: tonic::Request<crate::lightning::lnrpc::CheckMacPermRequest>,
+        ) -> Result<tonic::Response<crate::lightning::lnrpc::CheckMacPermResponse>, tonic::Status>
+        {
+            self.check_macaroon(&request)?;
+            let inner = request.into_inner();
+            let valid = inner
+                .permissions
+                .iter()
+                .all(|permission| self.has_permission(&permission.entity, &permission.action));
+            Ok(tonic::Response::new(crate::lightning::lnrpc::CheckMacPermResponse { valid }))
         }
     }
 
@@ -4319,6 +4644,76 @@ AwEHoUQDQgAEdoiNJIOwyB1JK2w/hc4W75Pv9Vf5YWEmJM2jeOw4q1LwP8ifCQNa
         let error = wrong_client.probe().await.unwrap_err();
         assert!(matches!(error, crate::lightning::LightningError::Rpc(_)), "{error}");
 
+        let validity = pinned_cert.validity().unwrap();
+        assert_eq!(validity.not_before.year(), 2020);
+        assert_eq!(validity.not_after.year(), 2049);
+
+        let pinned_verifier = crate::lightning::PinnedCertificateVerifier::new(pinned_cert.clone());
+        let before_valid =
+            rustls::pki_types::UnixTime::since_unix_epoch(std::time::Duration::from_secs(
+                u64::try_from(validity.not_before.unix_timestamp()).unwrap() - 1,
+            ));
+        assert_eq!(
+            pinned_verifier
+                .verify_server_cert(pinned_cert.der(), &[], &server_name, &[], before_valid)
+                .unwrap_err(),
+            rustls::Error::InvalidCertificate(rustls::CertificateError::NotValidYet)
+        );
+        let after_valid =
+            rustls::pki_types::UnixTime::since_unix_epoch(std::time::Duration::from_secs(
+                u64::try_from(validity.not_after.unix_timestamp()).unwrap() + 1,
+            ));
+        assert_eq!(
+            pinned_verifier
+                .verify_server_cert(pinned_cert.der(), &[], &server_name, &[], after_valid)
+                .unwrap_err(),
+            rustls::Error::InvalidCertificate(rustls::CertificateError::Expired)
+        );
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn probe_rejects_readonly_and_invoice_macaroons_naming_missing_scopes() {
+        let mut readonly_mock =
+            MockLnd::new(std::sync::Arc::new(std::sync::Mutex::new(Vec::new())));
+        readonly_mock.granted_permissions = vec![
+            ("info".to_owned(), "read".to_owned()),
+            ("invoices".to_owned(), "read".to_owned()),
+            ("offchain".to_owned(), "read".to_owned()),
+        ];
+        let (client, server) = start_mock_lnd(readonly_mock).await;
+        let error = client.probe().await.unwrap_err();
+        assert!(
+            matches!(error, crate::lightning::LightningError::InvalidConfiguration(_)),
+            "{error}"
+        );
+        let text = error.to_string();
+        assert!(text.contains("invoices:write"), "{text}");
+        assert!(text.contains("offchain:write"), "{text}");
+        server.abort();
+
+        let mut invoice_mock = MockLnd::new(std::sync::Arc::new(std::sync::Mutex::new(Vec::new())));
+        invoice_mock.granted_permissions = vec![
+            ("invoices".to_owned(), "read".to_owned()),
+            ("invoices".to_owned(), "write".to_owned()),
+        ];
+        let (client, server) = start_mock_lnd(invoice_mock).await;
+        let error = client.probe().await.unwrap_err();
+        assert!(
+            matches!(error, crate::lightning::LightningError::InvalidConfiguration(_)),
+            "{error}"
+        );
+        let text = error.to_string();
+        assert!(text.contains("info:read"), "{text}");
+        server.abort();
+
+        let missing_balance_mock =
+            MockLnd::new(std::sync::Arc::new(std::sync::Mutex::new(Vec::new())));
+        *missing_balance_mock.channel_balance_satoshis.lock().unwrap() = None;
+        let (client, server) = start_mock_lnd(missing_balance_mock).await;
+        let error = client.probe().await.unwrap_err();
+        assert!(matches!(error, crate::lightning::LightningError::InvalidResponse(_)), "{error}");
         server.abort();
     }
 }
