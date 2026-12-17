@@ -18,7 +18,7 @@ ALTER TYPE admin_auth_kind RENAME TO admin_auth_kind_with_melt_resolution;
 
 CREATE TYPE admin_auth_kind AS ENUM (
   'sign_in', 'change_password', 'confirm_totp', 'remove_totp', 'grant_permission',
-  'revoke_permission', 'add_passkey', 'remove_passkey', 'rotate_keyset'
+  'revoke_permission', 'add_passkey', 'remove_passkey', 'rotate_keyset', 'reconcile_stuck_melt'
 );
 
 ALTER TABLE admin_user_auth_attempts
@@ -79,6 +79,7 @@ ALTER DOMAIN admin_permission_method
     '/cashu_mint.admin.v1.AdminService/ListCrons',
     '/cashu_mint.admin.v1.AdminService/RotateKeyset',
     '/cashu_mint.admin.v1.AdminService/ListPendingMelts',
+    '/cashu_mint.admin.v1.AdminService/ReconcileStuckMelt',
     '/cashu_mint.admin.v1.AdminService/ListDeadMessages',
     '/cashu_mint.admin.v1.AdminService/ReviveMessage',
     '/cashu_mint.admin.v1.AdminService/ListKeysets',
@@ -91,6 +92,7 @@ ALTER DOMAIN admin_permission_method
     '/serialmint.admin.v1.AdminService/ListCrons',
     '/serialmint.admin.v1.AdminService/RotateKeyset',
     '/serialmint.admin.v1.AdminService/ListPendingMelts',
+    '/serialmint.admin.v1.AdminService/ReconcileStuckMelt',
     '/serialmint.admin.v1.AdminService/ListDeadMessages',
     '/serialmint.admin.v1.AdminService/ReviveMessage',
     '/serialmint.admin.v1.AdminService/ListKeysets',

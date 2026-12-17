@@ -1373,20 +1373,24 @@ enum ChangePlan {
     },
 }
 
-struct SettlePlan {
+struct Settlement<Change> {
     quote_id: database::types::MeltQuoteId,
+    quote_digest: database::queries::mint_quotes::QuoteDigest,
+    preimage: database::queries::melt_quotes::PaymentPreimage,
+    fee_paid_satoshis: database::types::NonNegativeBigint,
     expected_state_version: u32,
     latest_seen_at: time::OffsetDateTime,
     spent_hashed_secrets: crate::swap::SwapBatch<cashu::Point>,
-    change: ChangePlan,
+    change: Change,
 }
 
 enum SettlePreflight {
-    Ready(SettlePlan),
+    Ready(Settlement<ChangePlan>),
     Early(SettleOutcome),
 }
 
 enum SignChangeError {
+    Cancelled(tokio::task::JoinError),
     Derivation(crate::keysets::KeysetDerivationError),
     Dleq(cashu::DleqError),
 }
@@ -1396,6 +1400,7 @@ impl From<SignChangeError> for SettleError {
         match error {
             SignChangeError::Derivation(error) => Self::Derivation(error),
             SignChangeError::Dleq(error) => Self::Dleq(error),
+            SignChangeError::Cancelled(error) => Self::CryptoCancelled(error),
         }
     }
 }
@@ -1420,17 +1425,6 @@ impl ChangeCommit {
     }
 }
 
-struct SettleCommit {
-    quote_id: database::types::MeltQuoteId,
-    quote_digest: database::queries::mint_quotes::QuoteDigest,
-    preimage: database::queries::melt_quotes::PaymentPreimage,
-    fee_paid_satoshis: u64,
-    expected_state_version: u32,
-    latest_seen_at: time::OffsetDateTime,
-    spent_hashed_secrets: crate::swap::SwapBatch<cashu::Point>,
-    change: ChangeCommit,
-}
-
 pub async fn settled(
     database: &database::Pool,
     mint_keys: &std::sync::Arc<crate::keysets::MintKeys>,
@@ -1453,47 +1447,12 @@ pub async fn settled(
         .await
         .map_err(SettleError::Database)?;
 
-    let SettlePlan {
-        quote_id,
-        expected_state_version,
-        latest_seen_at,
-        spent_hashed_secrets,
-        change,
-    } = match preflight {
+    let plan = match preflight {
         SettlePreflight::Ready(plan) => plan,
         SettlePreflight::Early(outcome) => return Ok(outcome),
     };
-
-    let change = match change {
-        ChangePlan::None => ChangeCommit::None,
-        ChangePlan::UnusedOnly { blank_outputs_count } => {
-            ChangeCommit::UnusedOnly { blank_outputs_count }
-        },
-        ChangePlan::Sign { blank_outputs_count, outputs } => {
-            let expected_count = outputs.len();
-            assert!(expected_count <= blank_outputs_count.get());
-            let keys = std::sync::Arc::clone(mint_keys);
-            let signatures =
-                crate::admins::off_the_workers(move || sign_change_outputs(&keys, outputs))
-                    .await
-                    .map_err(|cancelled| SettleError::CryptoCancelled(cancelled.0))?
-                    .map_err(SettleError::from)?;
-            assert_eq!(signatures.len(), expected_count);
-            ChangeCommit::Signed { blank_outputs_count, signatures }
-        },
-    };
-    let expected_change_count = change.change_count();
-    let commit = SettleCommit {
-        quote_id,
-        quote_digest,
-        preimage,
-        fee_paid_satoshis,
-        expected_state_version,
-        latest_seen_at,
-        spent_hashed_secrets,
-        change,
-    };
-
+    let commit = prepare_settle_commit(mint_keys, plan).await.map_err(SettleError::from)?;
+    let expected_change_count = commit.change.change_count();
     let outcome = database
         .write(async move |connection| settle_commit(connection, &commit).await)
         .await
@@ -1579,17 +1538,25 @@ async fn settle_preflight(
     if !preimage.matches(quote.payment_hash()) {
         return Ok(SettlePreflight::Early(SettleOutcome::PreimageMismatch));
     }
-
-    let plan = build_settle_plan(connection, mint_keys, &quote, fee_paid_satoshis).await?;
+    let fee_paid_satoshis = i64::try_from(fee_paid_satoshis)
+        .ok()
+        .and_then(|value| database::types::NonNegativeBigint::try_from(value).ok())
+        .unwrap_or_else(|| unreachable!("fee_paid_satoshis fits in NonNegativeBigint"));
+    let plan =
+        settle_plan_for_loaded_quote(connection, mint_keys, &quote, preimage, fee_paid_satoshis)
+            .await?;
     Ok(SettlePreflight::Ready(plan))
 }
 
-async fn build_settle_plan(
+async fn settle_plan_for_loaded_quote(
     connection: &mut database::ReadConnection<'_>,
     mint_keys: &crate::keysets::MintKeys,
     quote: &database::queries::melt_quotes::MeltQuote,
-    fee_paid_satoshis: u64,
-) -> Result<SettlePlan, database::Error> {
+    preimage: database::queries::melt_quotes::PaymentPreimage,
+    fee_paid_satoshis: database::types::NonNegativeBigint,
+) -> Result<Settlement<ChangePlan>, database::Error> {
+    assert!(quote.pay_message_id().is_some());
+    assert!(preimage.matches(quote.payment_hash()));
     let pending_proofs =
         database::queries::proofs::find_by_melt_quote(connection, quote.id()).await?;
     assert!(!pending_proofs.is_empty(), "a pending melt quote always holds its pending proofs");
@@ -1636,7 +1603,7 @@ async fn build_settle_plan(
     let change_satoshis = input_total
         .saturating_sub(input_fee)
         .saturating_sub(quote.amount())
-        .saturating_sub(fee_paid_satoshis);
+        .saturating_sub((*fee_paid_satoshis).unsigned_abs());
 
     let parts = decompose_change(change_satoshis);
     let skip = parts.len().saturating_sub(blank_outputs.len());
@@ -1677,9 +1644,55 @@ async fn build_settle_plan(
         },
     };
 
-    Ok(SettlePlan {
+    Ok(Settlement {
         quote_id: quote.id(),
+        quote_digest: quote.quote_digest(),
+        preimage,
+        fee_paid_satoshis,
         expected_state_version: quote.state_version(),
+        latest_seen_at,
+        spent_hashed_secrets,
+        change,
+    })
+}
+
+async fn prepare_settle_commit(
+    mint_keys: &std::sync::Arc<crate::keysets::MintKeys>,
+    plan: Settlement<ChangePlan>,
+) -> Result<Settlement<ChangeCommit>, SignChangeError> {
+    let Settlement {
+        quote_id,
+        quote_digest,
+        preimage,
+        fee_paid_satoshis,
+        expected_state_version,
+        latest_seen_at,
+        spent_hashed_secrets,
+        change,
+    } = plan;
+    let change = match change {
+        ChangePlan::None => ChangeCommit::None,
+        ChangePlan::UnusedOnly { blank_outputs_count } => {
+            ChangeCommit::UnusedOnly { blank_outputs_count }
+        },
+        ChangePlan::Sign { blank_outputs_count, outputs } => {
+            let expected_count = outputs.len();
+            assert!(expected_count <= blank_outputs_count.get());
+            let keys = std::sync::Arc::clone(mint_keys);
+            let signatures =
+                crate::admins::off_the_workers(move || sign_change_outputs(&keys, outputs))
+                    .await
+                    .map_err(|cancelled| SignChangeError::Cancelled(cancelled.0))??;
+            assert_eq!(signatures.len(), expected_count);
+            ChangeCommit::Signed { blank_outputs_count, signatures }
+        },
+    };
+    Ok(Settlement {
+        quote_id,
+        quote_digest,
+        preimage,
+        fee_paid_satoshis,
+        expected_state_version,
         latest_seen_at,
         spent_hashed_secrets,
         change,
@@ -1738,7 +1751,7 @@ fn sign_change_outputs(
 
 async fn settle_commit(
     connection: &mut database::WriteConnection<'_>,
-    commit: &SettleCommit,
+    commit: &Settlement<ChangeCommit>,
 ) -> Result<SettleOutcome, database::Error> {
     let Some(quote) =
         database::queries::melt_quotes::find_by_digest_for_update(connection, commit.quote_digest)
@@ -1746,7 +1759,6 @@ async fn settle_commit(
     else {
         return Ok(SettleOutcome::NotFound);
     };
-    assert_eq!(quote.quote_digest(), commit.quote_digest);
     match quote.state() {
         database::queries::melt_quotes::MeltQuoteState::Pending { .. } => {
             if quote.state_version() != commit.expected_state_version {
@@ -1760,16 +1772,18 @@ async fn settle_commit(
             return Ok(SettleOutcome::NotPending);
         },
     }
-    let (paid_quote, change_count) = commit_settled_quote(connection, &quote, commit).await?;
-    Ok(SettleOutcome::Settled { quote: Box::new(paid_quote), change_count })
+    let (quote, change_count) = settle_commit_loaded(connection, quote, commit).await?;
+    Ok(SettleOutcome::Settled { quote, change_count })
 }
 
-async fn commit_settled_quote(
+async fn settle_commit_loaded(
     connection: &mut database::WriteConnection<'_>,
-    quote: &database::queries::melt_quotes::MeltQuote,
-    commit: &SettleCommit,
-) -> Result<(database::queries::melt_quotes::MeltQuote, usize), database::Error> {
+    quote: database::queries::melt_quotes::MeltQuote,
+    commit: &Settlement<ChangeCommit>,
+) -> Result<(Box<database::queries::melt_quotes::MeltQuote>, usize), database::Error> {
     assert_eq!(quote.id(), commit.quote_id);
+    assert_eq!(quote.quote_digest(), commit.quote_digest);
+    assert_eq!(quote.state_version(), commit.expected_state_version);
     assert!(commit.preimage.matches(quote.payment_hash()));
 
     let change_count = match &commit.change {
@@ -1820,26 +1834,23 @@ async fn commit_settled_quote(
     )
     .await?;
 
-    match commit.fee_paid_satoshis.saturating_sub(quote.fee_reserve()) {
+    let fee_paid_satoshis = (*commit.fee_paid_satoshis).unsigned_abs();
+    match fee_paid_satoshis.saturating_sub(quote.fee_reserve()) {
         0 => {},
         excess => {
             tracing::error!(
                 melt_quote_id = *quote.id(),
-                fee_paid_satoshis = commit.fee_paid_satoshis,
+                fee_paid_satoshis,
                 fee_reserve = quote.fee_reserve(),
                 excess,
                 "lightning node reported fee_paid above fee_reserve"
             );
         },
     }
-    let recorded_fee_non_negative = i64::try_from(commit.fee_paid_satoshis)
-        .ok()
-        .and_then(|value| database::types::NonNegativeBigint::try_from(value).ok())
-        .unwrap_or_else(|| unreachable!("fee_paid_satoshis fits in NonNegativeBigint"));
     let paid_quote = database::queries::melt_quotes::mark_paid(
         connection,
-        quote,
-        recorded_fee_non_negative,
+        &quote,
+        commit.fee_paid_satoshis,
         commit.preimage,
     )
     .await?
@@ -1853,7 +1864,7 @@ async fn commit_settled_quote(
     );
     crate::watch::changed::<MeltQuoteWatch>(connection, &commit.quote_digest).await?;
 
-    Ok((paid_quote, change_count))
+    Ok((Box::new(paid_quote), change_count))
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1926,40 +1937,37 @@ async fn fail_quote(
             if quote.state_version() != expected_state_version {
                 return Ok(FailOutcome::NotPending);
             }
-            match outbox_guard {
-                OutboxGuard::None => {},
-                OutboxGuard::NotLive => {
-                    if database::queries::outbox::message_state(connection, pay_message_id).await?
-                        == database::queries::outbox::MessageState::Live
-                    {
+            if outbox_guard != OutboxGuard::None {
+                match database::queries::outbox::message_state_for_update(
+                    connection,
+                    pay_message_id,
+                )
+                .await?
+                {
+                    database::queries::outbox::MessageState::Live => {
                         return Ok(FailOutcome::DispatchInProgress);
-                    }
-                },
-                OutboxGuard::DeadOrExpired => {
-                    match database::queries::outbox::message_state(connection, pay_message_id)
-                        .await?
-                    {
-                        database::queries::outbox::MessageState::Live => {
-                            return Ok(FailOutcome::DispatchInProgress);
-                        },
-                        database::queries::outbox::MessageState::Finished => {
+                    },
+                    database::queries::outbox::MessageState::Finished => {
+                        if outbox_guard == OutboxGuard::DeadOrExpired {
                             return Ok(FailOutcome::AlreadyDispatched);
-                        },
-                        database::queries::outbox::MessageState::Dead
-                        | database::queries::outbox::MessageState::Expired => {},
-                    }
-                },
+                        }
+                    },
+                    database::queries::outbox::MessageState::Dead { .. }
+                    | database::queries::outbox::MessageState::Expired => {},
+                }
             }
-            let unpaid_quote = fail_pending_quote(connection, &quote).await?;
-            Ok(FailOutcome::Failed { quote: Box::new(unpaid_quote) })
+            let quote = fail_commit_loaded(connection, quote).await?;
+            Ok(FailOutcome::Failed { quote })
         })
         .await
 }
 
-async fn fail_pending_quote(
+async fn fail_commit_loaded(
     connection: &mut database::WriteConnection<'_>,
-    quote: &database::queries::melt_quotes::MeltQuote,
-) -> Result<database::queries::melt_quotes::MeltQuote, database::Error> {
+    quote: database::queries::melt_quotes::MeltQuote,
+) -> Result<Box<database::queries::melt_quotes::MeltQuote>, database::Error> {
+    let quote_digest = quote.quote_digest();
+    assert!(quote.pay_message_id().is_some());
     let pending_proofs =
         database::queries::proofs::find_by_melt_quote(connection, quote.id()).await?;
     let deleted_proofs =
@@ -1974,11 +1982,11 @@ async fn fail_pending_quote(
     let deleted_change =
         database::queries::melt_quotes::delete_change_outputs(connection, quote.id()).await?;
     assert!(deleted_change <= usize::from(database::queries::melt_quotes::CHANGE_OUTPUTS_MAX));
-    let unpaid_quote = database::queries::melt_quotes::clear_pending(connection, quote)
+    let unpaid_quote = database::queries::melt_quotes::clear_pending(connection, &quote)
         .await?
         .unwrap_or_else(|| unreachable!("FOR UPDATE lock holds pending quote at state_version"));
-    crate::watch::changed::<MeltQuoteWatch>(connection, &quote.quote_digest()).await?;
-    Ok(unpaid_quote)
+    crate::watch::changed::<MeltQuoteWatch>(connection, &quote_digest).await?;
+    Ok(Box::new(unpaid_quote))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2074,6 +2082,9 @@ pub async fn resolve_pending_melt(
         std::ops::ControlFlow::Break(SignChangeError::Dleq(error)) => {
             Err(ResolveMeltError::Dleq(error))
         },
+        std::ops::ControlFlow::Break(SignChangeError::Cancelled(_)) => {
+            unreachable!("sign_change_outputs runs inline")
+        },
     }
 }
 
@@ -2134,9 +2145,14 @@ async fn resolve_pending_melt_in_transaction(
             if !preimage.matches(quote.payment_hash()) {
                 return Ok(std::ops::ControlFlow::Continue(ResolveMeltOutcome::PreimageMismatch));
             }
-            let fee_paid_satoshis = u64::try_from(*fee_paid_satoshis)
-                .unwrap_or_else(|_| unreachable!("NonNegativeBigint fits in u64"));
-            let plan = build_settle_plan(connection, mint_keys, &quote, fee_paid_satoshis).await?;
+            let plan = settle_plan_for_loaded_quote(
+                connection,
+                mint_keys,
+                &quote,
+                preimage,
+                fee_paid_satoshis,
+            )
+            .await?;
             let change = match plan.change {
                 ChangePlan::None => ChangeCommit::None,
                 ChangePlan::UnusedOnly { blank_outputs_count } => {
@@ -2149,11 +2165,11 @@ async fn resolve_pending_melt_in_transaction(
                     }
                 },
             };
-            let commit = SettleCommit {
+            let commit = Settlement {
                 quote_id: plan.quote_id,
-                quote_digest: quote.quote_digest(),
-                preimage,
-                fee_paid_satoshis,
+                quote_digest: plan.quote_digest,
+                preimage: plan.preimage,
+                fee_paid_satoshis: plan.fee_paid_satoshis,
                 expected_state_version: plan.expected_state_version,
                 latest_seen_at: plan.latest_seen_at,
                 spent_hashed_secrets: plan.spent_hashed_secrets,
@@ -2161,25 +2177,34 @@ async fn resolve_pending_melt_in_transaction(
             };
             crate::admin_step_up::record_passed(connection, passed).await?;
             let (paid_quote, change_count) =
-                commit_settled_quote(connection, &quote, &commit).await?;
+                settle_commit_loaded(connection, quote, &commit).await?;
             Ok(std::ops::ControlFlow::Continue(ResolveMeltOutcome::Settled {
-                quote: Box::new(paid_quote),
+                quote: paid_quote,
                 change_count,
             }))
         },
         ResolveMeltAction::Fail => {
             crate::admin_step_up::record_passed(connection, passed).await?;
-            let unpaid_quote = fail_pending_quote(connection, &quote).await?;
-            Ok(std::ops::ControlFlow::Continue(ResolveMeltOutcome::Failed {
-                quote: Box::new(unpaid_quote),
-            }))
+            let unpaid_quote = fail_commit_loaded(connection, quote).await?;
+            Ok(std::ops::ControlFlow::Continue(ResolveMeltOutcome::Failed { quote: unpaid_quote }))
         },
     }
 }
 
+const _: () = assert!(
+    database::queries::melt_quotes::PAGE_ROWS.get()
+        <= database::queries::outbox::MESSAGE_STATES_MAX.get()
+);
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct PendingMelt {
+    pub quote: database::queries::melt_quotes::MeltQuote,
+    pub outbox_state: database::queries::outbox::MessageState,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct PendingMeltsPage {
-    pub melts: Vec<database::queries::melt_quotes::MeltQuote>,
+    pub melts: Vec<PendingMelt>,
     pub next_after: Option<database::queries::melt_quotes::PendingMeltCursor>,
 }
 
@@ -2225,12 +2250,239 @@ pub async fn list_pending_melts(
                     .unwrap_or_else(|_| unreachable!("identity id is positive"));
                 database::queries::melt_quotes::PendingMeltCursor { pending_at, id }
             });
-            Ok(ListPendingMeltsOutcome::Listed(PendingMeltsPage {
-                melts: page.into_rows(),
-                next_after,
-            }))
+            let quotes = page.into_rows();
+            let pay_message_ids: Vec<database::queries::outbox::MessageId> = quotes
+                .iter()
+                .map(|quote| {
+                    quote
+                        .pay_message_id()
+                        .unwrap_or_else(|| unreachable!("pending melt always has pay_message_id"))
+                })
+                .collect();
+            let outbox_states =
+                database::queries::outbox::message_states(connection, &pay_message_ids).await?;
+            let melts = quotes
+                .into_iter()
+                .zip(pay_message_ids)
+                .map(|(quote, pay_message_id)| {
+                    let outbox_state = outbox_states
+                        .get(&pay_message_id)
+                        .copied()
+                        .unwrap_or_else(|| unreachable!("message_states returns every requested"));
+                    PendingMelt { quote, outbox_state }
+                })
+                .collect();
+            Ok(ListPendingMeltsOutcome::Listed(PendingMeltsPage { melts, next_after }))
         })
         .await
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InactiveDispatch {
+    Dead { revivals: u32 },
+    Expired,
+    Finished,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReconcileResolution {
+    Settle {
+        preimage: database::queries::melt_quotes::PaymentPreimage,
+        fee_paid_satoshis: database::types::NonNegativeBigint,
+    },
+    Fail(InactiveDispatch),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReconcileStuckMelt {
+    pub id: database::types::MeltQuoteId,
+    pub expected_pay_message_id: database::queries::outbox::MessageId,
+    pub expected_payment_hash: database::queries::mint_quotes::PaymentHash,
+    pub resolution: ReconcileResolution,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+#[must_use]
+pub enum ReconcileStuckMeltOutcome {
+    Settled { quote: Box<database::queries::melt_quotes::MeltQuote>, change_count: usize },
+    Failed { quote: Box<database::queries::melt_quotes::MeltQuote> },
+    Refused(crate::admin_permissions::Refused),
+    NotFound,
+    PaymentHashMismatch,
+    AttemptChanged,
+    AlreadyPaid,
+    NotPending,
+    PreimageMismatch,
+    DispatchInProgress,
+}
+
+#[derive(Debug)]
+pub enum ReconcileStuckMeltError {
+    CryptoCancelled(tokio::task::JoinError),
+    Session(crate::admin_sessions::Error),
+    Database(database::Error),
+    Derivation(crate::keysets::KeysetDerivationError),
+    Dleq(cashu::DleqError),
+}
+
+impl std::fmt::Display for ReconcileStuckMeltError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Session(error) => std::fmt::Display::fmt(error, formatter),
+            Self::CryptoCancelled(error) => {
+                write!(formatter, "melt settlement cryptography was cancelled: {error}")
+            },
+            Self::Database(error) => write!(formatter, "reconciling stuck melt: {error}"),
+            Self::Derivation(error) => std::fmt::Display::fmt(error, formatter),
+            Self::Dleq(error) => std::fmt::Display::fmt(error, formatter),
+        }
+    }
+}
+
+impl std::error::Error for ReconcileStuckMeltError {}
+
+pub async fn reconcile_stuck_melt(
+    database: &database::Pool,
+    keys: &crate::admin_step_up::Keys<'_, impl seal::Open>,
+    mint_keys: &std::sync::Arc<crate::keysets::MintKeys>,
+    token: &crate::admin_sessions::Token,
+    proof: crate::admin_step_up::Proof,
+    reconcile: ReconcileStuckMelt,
+) -> Result<ReconcileStuckMeltOutcome, ReconcileStuckMeltError> {
+    let fresh = match crate::admin_step_up::prove(database, keys, token, proof)
+        .await
+        .map_err(ReconcileStuckMeltError::Session)?
+    {
+        std::ops::ControlFlow::Continue(fresh) => fresh,
+        std::ops::ControlFlow::Break(refused) => {
+            return Ok(ReconcileStuckMeltOutcome::Refused(
+                crate::admin_permissions::Refused::StepUp(refused),
+            ));
+        },
+    };
+    let digest = token.digest();
+    let mint_keys = std::sync::Arc::clone(mint_keys);
+    let outcome = database
+        .write(async move |connection| {
+            reconcile_stuck_melt_in_transaction(connection, &mint_keys, &digest, &fresh, reconcile)
+                .await
+        })
+        .await
+        .map_err(ReconcileStuckMeltError::Database)?;
+    match outcome {
+        std::ops::ControlFlow::Continue(result) => Ok(result),
+        std::ops::ControlFlow::Break(SignChangeError::Cancelled(error)) => {
+            Err(ReconcileStuckMeltError::CryptoCancelled(error))
+        },
+        std::ops::ControlFlow::Break(SignChangeError::Derivation(error)) => {
+            Err(ReconcileStuckMeltError::Derivation(error))
+        },
+        std::ops::ControlFlow::Break(SignChangeError::Dleq(error)) => {
+            Err(ReconcileStuckMeltError::Dleq(error))
+        },
+    }
+}
+
+async fn reconcile_stuck_melt_in_transaction(
+    connection: &mut database::WriteConnection<'_>,
+    mint_keys: &std::sync::Arc<crate::keysets::MintKeys>,
+    digest: &database::queries::admin_sessions::TokenDigest,
+    fresh: &crate::admin_step_up::Fresh,
+    reconcile: ReconcileStuckMelt,
+) -> Result<std::ops::ControlFlow<SignChangeError, ReconcileStuckMeltOutcome>, database::Error> {
+    let permission = crate::admin_permissions::Permission::RECONCILE_STUCK_MELT;
+    let rechecked =
+        match crate::admin_permissions::fresh_admin(connection, digest, fresh, permission).await? {
+            std::ops::ControlFlow::Continue(rechecked) => rechecked,
+            std::ops::ControlFlow::Break(refused) => {
+                return Ok(std::ops::ControlFlow::Continue(ReconcileStuckMeltOutcome::Refused(
+                    refused,
+                )));
+            },
+        };
+    let step_up = database::queries::admin_user_auth_attempts::StepUp::ReconcileStuckMelt;
+    let passed = match crate::admin_step_up::judge(connection, &rechecked, step_up).await? {
+        std::ops::ControlFlow::Continue(passed) => passed,
+        std::ops::ControlFlow::Break(refused) => {
+            return Ok(std::ops::ControlFlow::Continue(ReconcileStuckMeltOutcome::Refused(
+                crate::admin_permissions::Refused::StepUp(refused),
+            )));
+        },
+    };
+    let Some(quote) =
+        database::queries::melt_quotes::find_by_id_for_update(connection, reconcile.id).await?
+    else {
+        return Ok(std::ops::ControlFlow::Continue(ReconcileStuckMeltOutcome::NotFound));
+    };
+    if quote.payment_hash() != reconcile.expected_payment_hash {
+        return Ok(std::ops::ControlFlow::Continue(ReconcileStuckMeltOutcome::PaymentHashMismatch));
+    }
+    let pay_message_id = match quote.state() {
+        database::queries::melt_quotes::MeltQuoteState::Paid { .. } => {
+            return Ok(std::ops::ControlFlow::Continue(ReconcileStuckMeltOutcome::AlreadyPaid));
+        },
+        database::queries::melt_quotes::MeltQuoteState::Unpaid => {
+            return Ok(std::ops::ControlFlow::Continue(ReconcileStuckMeltOutcome::NotPending));
+        },
+        database::queries::melt_quotes::MeltQuoteState::Pending { pay_message_id, .. } => {
+            pay_message_id
+        },
+    };
+    if pay_message_id != reconcile.expected_pay_message_id {
+        return Ok(std::ops::ControlFlow::Continue(ReconcileStuckMeltOutcome::AttemptChanged));
+    }
+    match reconcile.resolution {
+        ReconcileResolution::Settle { preimage, fee_paid_satoshis } => {
+            if !preimage.matches(quote.payment_hash()) {
+                return Ok(std::ops::ControlFlow::Continue(
+                    ReconcileStuckMeltOutcome::PreimageMismatch,
+                ));
+            }
+            let plan = settle_plan_for_loaded_quote(
+                connection,
+                mint_keys,
+                &quote,
+                preimage,
+                fee_paid_satoshis,
+            )
+            .await?;
+            let commit = match prepare_settle_commit(mint_keys, plan).await {
+                Ok(commit) => commit,
+                Err(error) => return Ok(std::ops::ControlFlow::Break(error)),
+            };
+            crate::admin_step_up::record_passed(connection, passed).await?;
+            let (quote, change_count) = settle_commit_loaded(connection, quote, &commit).await?;
+            Ok(std::ops::ControlFlow::Continue(ReconcileStuckMeltOutcome::Settled {
+                quote,
+                change_count,
+            }))
+        },
+        ReconcileResolution::Fail(expected) => {
+            let state =
+                database::queries::outbox::message_state_for_update(connection, pay_message_id)
+                    .await?;
+            let actual = match state {
+                database::queries::outbox::MessageState::Live => {
+                    return Ok(std::ops::ControlFlow::Continue(
+                        ReconcileStuckMeltOutcome::DispatchInProgress,
+                    ));
+                },
+                database::queries::outbox::MessageState::Dead { revivals } => {
+                    InactiveDispatch::Dead { revivals }
+                },
+                database::queries::outbox::MessageState::Expired => InactiveDispatch::Expired,
+                database::queries::outbox::MessageState::Finished => InactiveDispatch::Finished,
+            };
+            if actual != expected {
+                return Ok(std::ops::ControlFlow::Continue(
+                    ReconcileStuckMeltOutcome::AttemptChanged,
+                ));
+            }
+            crate::admin_step_up::record_passed(connection, passed).await?;
+            let quote = fail_commit_loaded(connection, quote).await?;
+            Ok(std::ops::ControlFlow::Continue(ReconcileStuckMeltOutcome::Failed { quote }))
+        },
+    }
 }
 
 fn melt_request_digest(

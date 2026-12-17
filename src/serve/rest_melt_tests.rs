@@ -840,6 +840,11 @@ async fn admin_lists_pending_melts_revives_dead_pay_requested_and_expire_quotes_
     assert_eq!(pending_list.melts.len(), 1);
     assert_eq!(pending_list.melts[0].amount, 10);
     assert_eq!(pending_list.melts[0].payment_hash, payment_hash.to_hex());
+    assert!(pending_list.melts[0].pay_message_id > 0);
+    assert_eq!(
+        pending_list.melts[0].outbox_state,
+        i32::from(crate::proto::admin::OutboxState::Live)
+    );
 
     let before_epoch = admin
         .list_pending_melts(crate::serve::rest_keysets_tests::with_token(
@@ -894,6 +899,22 @@ async fn admin_lists_pending_melts_revives_dead_pay_requested_and_expire_quotes_
         .await
         .unwrap();
     assert_eq!(updated, 1);
+
+    let pending_dead = admin
+        .list_pending_melts(crate::serve::rest_keysets_tests::with_token(
+            crate::proto::admin::ListPendingMeltsRequest { after: None },
+            &operator_token,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(pending_dead.melts.len(), 1);
+    assert_eq!(pending_dead.melts[0].dead_revivals, Some(0));
+    assert_eq!(pending_dead.melts[0].pay_message_id, pending_list.melts[0].pay_message_id);
+    assert_eq!(
+        pending_dead.melts[0].outbox_state,
+        i32::from(crate::proto::admin::OutboxState::Dead)
+    );
 
     let dead_list = admin
         .list_dead_messages(crate::serve::rest_keysets_tests::with_token(
@@ -1332,6 +1353,539 @@ async fn melt_quote_rejects_wrong_network_and_self_payment_at_intake() {
     )
     .await;
     assert_eq!(status, axum::http::StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+}
+
+#[tokio::test]
+async fn reconcile_stuck_melt_enforces_auth_guards_and_resolves_fail_or_settle() {
+    use prost::Message as _;
+
+    let lightning = std::sync::Arc::new(serialmint::lightning::FakeLightning::new());
+    let served = crate::testing::Served::start_with_lightning(std::sync::Arc::clone(&lightning))
+        .await
+        .unwrap();
+
+    let (status, keys_body) = crate::serve::rest_keysets_tests::get_json(&served, "/v1/keys").await;
+    assert_eq!(status, axum::http::StatusCode::OK);
+    let keyset_id = keys_body["keysets"][0]["id"].as_str().unwrap().to_owned();
+    let keys_map = &keys_body["keysets"][0]["keys"];
+    let public_key_16 = cashu::Point::from_hex(keys_map["16"].as_str().unwrap()).unwrap();
+
+    let (fail_secret, fail_sig) =
+        mint_proof(&served, &lightning, &keyset_id, &public_key_16, 16, "reconcile-fail-16").await;
+    let (settle_secret, settle_sig) =
+        mint_proof(&served, &lightning, &keyset_id, &public_key_16, 16, "reconcile-settle-16")
+            .await;
+
+    let mut admin =
+        crate::serve::rest_keysets_tests::AdminClient::connect(served.admin_url.clone())
+            .await
+            .unwrap();
+    let (grantor_token, _) = crate::serve::rest_keysets_tests::sign_in_and_change_password(
+        &mut admin,
+        &served,
+        "grantor-reconcile@example.com",
+    )
+    .await;
+    let (operator_token, operator_id) =
+        crate::serve::rest_keysets_tests::sign_in_and_change_password(
+            &mut admin,
+            &served,
+            "operator-reconcile@example.com",
+        )
+        .await;
+
+    let unauth = admin
+        .reconcile_stuck_melt(crate::proto::admin::ReconcileStuckMeltRequest {
+            id: 1,
+            expected_pay_message_id: 1,
+            expected_payment_hash: "aa".repeat(32),
+            reason: "test".to_owned(),
+            resolution: Some(
+                crate::proto::admin::reconcile_stuck_melt_request::Resolution::FailDeadRevivals(0),
+            ),
+            proof: Some(crate::serve::rest_keysets_tests::password_proof(
+                crate::serve::rest_keysets_tests::NEW,
+            )),
+        })
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(unauth.code(), tonic::Code::Unauthenticated);
+
+    let forbidden = admin
+        .reconcile_stuck_melt(crate::serve::rest_keysets_tests::with_token(
+            crate::proto::admin::ReconcileStuckMeltRequest {
+                id: 1,
+                expected_pay_message_id: 1,
+                expected_payment_hash: "aa".repeat(32),
+                reason: "test".to_owned(),
+                resolution: Some(
+                    crate::proto::admin::reconcile_stuck_melt_request::Resolution::FailDeadRevivals(
+                        0,
+                    ),
+                ),
+                proof: Some(crate::serve::rest_keysets_tests::password_proof(
+                    crate::serve::rest_keysets_tests::NEW,
+                )),
+            },
+            &operator_token,
+        ))
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(forbidden.code(), tonic::Code::PermissionDenied);
+
+    for method in [
+        "/serialmint.admin.v1.AdminService/ListPendingMelts",
+        "/serialmint.admin.v1.AdminService/ReconcileStuckMelt",
+        "/serialmint.admin.v1.AdminService/ListAdminLogs",
+    ] {
+        drop(
+            admin
+                .grant_permission(crate::serve::rest_keysets_tests::with_token(
+                    crate::proto::admin::GrantPermissionRequest {
+                        public_id: operator_id.clone(),
+                        method: method.to_owned(),
+                        expiry: Some(crate::proto::admin::grant_permission_request::Expiry::Never(
+                            (),
+                        )),
+                        proof: Some(crate::serve::rest_keysets_tests::password_proof(
+                            crate::serve::rest_keysets_tests::NEW,
+                        )),
+                    },
+                    &grantor_token,
+                ))
+                .await
+                .unwrap(),
+        );
+    }
+
+    let fail_preimage = database::queries::melt_quotes::PaymentPreimage::new([0x31; 32]);
+    let fail_hash = fail_preimage.payment_hash();
+    let fail_invoice = signed_invoice(10, fail_preimage);
+    lightning.set_payment_behavior(
+        fail_hash,
+        serialmint::lightning::FakePaymentBehavior::Error("lnd router down".to_owned()),
+    );
+    let (status, fail_quoted) = post_json(
+        &served,
+        "/v1/melt/quote/bolt11",
+        &serde_json::json!({ "request": fail_invoice, "unit": "sat" }),
+    )
+    .await;
+    assert_eq!(status, axum::http::StatusCode::OK);
+    let fail_quote_uuid = fail_quoted["quote"].as_str().unwrap().to_owned();
+    let fail_request = serde_json::json!({
+        "quote": fail_quote_uuid,
+        "inputs": [{
+            "amount": 16,
+            "id": keyset_id,
+            "secret": fail_secret,
+            "C": fail_sig.to_hex(),
+        }],
+        "prefer_async": true,
+    });
+    let (status, _) = post_json(&served, "/v1/melt/bolt11", &fail_request).await;
+    assert_eq!(status, axum::http::StatusCode::OK);
+
+    let pending = admin
+        .list_pending_melts(crate::serve::rest_keysets_tests::with_token(
+            crate::proto::admin::ListPendingMeltsRequest { after: None },
+            &operator_token,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(pending.melts.len(), 1);
+    let fail_melt_id = pending.melts[0].id;
+    assert_eq!(pending.melts[0].outbox_state, i32::from(crate::proto::admin::OutboxState::Live));
+
+    let fail = crate::proto::admin::ReconcileStuckMeltRequest {
+        id: fail_melt_id,
+        expected_pay_message_id: pending.melts[0].pay_message_id,
+        expected_payment_hash: fail_hash.to_hex(),
+        reason: "verified failed on LND".to_owned(),
+        resolution: Some(
+            crate::proto::admin::reconcile_stuck_melt_request::Resolution::FailDeadRevivals(0),
+        ),
+        proof: Some(crate::serve::rest_keysets_tests::password_proof(
+            crate::serve::rest_keysets_tests::NEW,
+        )),
+    };
+    let wrong_hash = "00".repeat(32);
+    let cases = [
+        (
+            crate::proto::admin::ReconcileStuckMeltRequest {
+                proof: Some(crate::serve::rest_keysets_tests::password_proof("wrong password!")),
+                ..fail.clone()
+            },
+            tonic::Code::PermissionDenied,
+        ),
+        (
+            crate::proto::admin::ReconcileStuckMeltRequest {
+                reason: "   ".to_owned(),
+                ..fail.clone()
+            },
+            tonic::Code::InvalidArgument,
+        ),
+        (
+            crate::proto::admin::ReconcileStuckMeltRequest {
+                reason: "a".repeat(1025),
+                ..fail.clone()
+            },
+            tonic::Code::InvalidArgument,
+        ),
+        (
+            crate::proto::admin::ReconcileStuckMeltRequest {
+                reason: "a".repeat(1024),
+                expected_payment_hash: wrong_hash,
+                ..fail.clone()
+            },
+            tonic::Code::FailedPrecondition,
+        ),
+        (
+            crate::proto::admin::ReconcileStuckMeltRequest {
+                expected_pay_message_id: 0,
+                ..fail.clone()
+            },
+            tonic::Code::InvalidArgument,
+        ),
+        (
+            crate::proto::admin::ReconcileStuckMeltRequest { resolution: None, ..fail.clone() },
+            tonic::Code::InvalidArgument,
+        ),
+        (
+            crate::proto::admin::ReconcileStuckMeltRequest {
+                resolution: Some(
+                    crate::proto::admin::reconcile_stuck_melt_request::Resolution::Settle(
+                        crate::proto::admin::SettleStuckMelt {
+                            preimage: "ff".repeat(32),
+                            fee_paid_satoshis: Some(0),
+                        },
+                    ),
+                ),
+                ..fail.clone()
+            },
+            tonic::Code::InvalidArgument,
+        ),
+    ];
+    for (request, code) in cases {
+        let status = admin
+            .reconcile_stuck_melt(crate::serve::rest_keysets_tests::with_token(
+                request,
+                &operator_token,
+            ))
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(status.code(), code, "{status}");
+    }
+    let live = admin
+        .reconcile_stuck_melt(crate::serve::rest_keysets_tests::with_token(
+            fail.clone(),
+            &operator_token,
+        ))
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(live.code(), tonic::Code::FailedPrecondition);
+    assert_eq!(live.message(), handlers::grpc::admin::MELT_DISPATCH_IN_PROGRESS);
+
+    let client = served.look().await.unwrap();
+    let dead_updated = client
+        .execute(
+            "UPDATE outbox
+                SET attempts = tries_max,
+                    dead_at = now(),
+                    last_error = 'lnd router down',
+                    claim = NULL
+              WHERE id = $1",
+            &[&pending.melts[0].pay_message_id],
+        )
+        .await
+        .unwrap();
+    assert_eq!(dead_updated, 1);
+
+    for resolution in [
+        crate::proto::admin::reconcile_stuck_melt_request::Resolution::FailFinished(()),
+        crate::proto::admin::reconcile_stuck_melt_request::Resolution::FailExpired(()),
+        crate::proto::admin::reconcile_stuck_melt_request::Resolution::FailDeadRevivals(1),
+    ] {
+        let stale = crate::proto::admin::ReconcileStuckMeltRequest {
+            resolution: Some(resolution),
+            ..fail.clone()
+        };
+        let status = admin
+            .reconcile_stuck_melt(crate::serve::rest_keysets_tests::with_token(
+                stale,
+                &operator_token,
+            ))
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(status.code(), tonic::Code::FailedPrecondition);
+        assert_eq!(status.message(), handlers::grpc::admin::MELT_ATTEMPT_CHANGED);
+    }
+    for fee_paid_satoshis in [None, Some(u64::MAX)] {
+        let invalid = crate::proto::admin::ReconcileStuckMeltRequest {
+            resolution: Some(
+                crate::proto::admin::reconcile_stuck_melt_request::Resolution::Settle(
+                    crate::proto::admin::SettleStuckMelt {
+                        preimage: fail_preimage.to_hex(),
+                        fee_paid_satoshis,
+                    },
+                ),
+            ),
+            ..fail.clone()
+        };
+        let status = admin
+            .reconcile_stuck_melt(crate::serve::rest_keysets_tests::with_token(
+                invalid,
+                &operator_token,
+            ))
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(status.code(), tonic::Code::InvalidArgument);
+        assert!(status.message().contains("fee_paid_satoshis"));
+    }
+    let wrong_hash = crate::proto::admin::ReconcileStuckMeltRequest {
+        expected_payment_hash: "00".repeat(32),
+        ..fail.clone()
+    };
+    let status = admin
+        .reconcile_stuck_melt(crate::serve::rest_keysets_tests::with_token(
+            wrong_hash,
+            &operator_token,
+        ))
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(status.message(), handlers::grpc::admin::MELT_PAYMENT_HASH_MISMATCH);
+    drop(
+        admin
+            .reconcile_stuck_melt(crate::serve::rest_keysets_tests::with_token(
+                fail.clone(),
+                &operator_token,
+            ))
+            .await
+            .unwrap(),
+    );
+
+    let fail_hashed_secret = cashu::hash_to_curve(fail_secret.as_bytes()).unwrap();
+    let (status, fail_checked) = post_json(
+        &served,
+        "/v1/checkstate",
+        &serde_json::json!({ "Ys": [fail_hashed_secret.to_hex()] }),
+    )
+    .await;
+    assert_eq!(status, axum::http::StatusCode::OK);
+    assert_eq!(fail_checked["states"][0]["state"], "UNSPENT");
+    let (status, fail_quote_after) = crate::serve::rest_keysets_tests::get_json(
+        &served,
+        &format!("/v1/melt/quote/bolt11/{fail_quote_uuid}"),
+    )
+    .await;
+    assert_eq!(status, axum::http::StatusCode::OK);
+    assert_eq!(fail_quote_after["state"], "UNPAID");
+
+    let (status, _) = post_json(&served, "/v1/melt/bolt11", &fail_request).await;
+    assert_eq!(status, axum::http::StatusCode::OK);
+    let retried = admin
+        .list_pending_melts(crate::serve::rest_keysets_tests::with_token(
+            crate::proto::admin::ListPendingMeltsRequest { after: None },
+            &operator_token,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(retried.melts.len(), 1);
+    let current = &retried.melts[0];
+    assert_eq!(current.id, fail.id);
+    assert_eq!(current.payment_hash, fail.expected_payment_hash);
+    assert_ne!(current.pay_message_id, fail.expected_pay_message_id);
+    let finished = client
+        .execute("DELETE FROM outbox WHERE id = $1", &[&current.pay_message_id])
+        .await
+        .unwrap();
+    assert_eq!(finished, 1);
+    let stale = crate::proto::admin::ReconcileStuckMeltRequest {
+        resolution: Some(
+            crate::proto::admin::reconcile_stuck_melt_request::Resolution::FailFinished(()),
+        ),
+        ..fail.clone()
+    };
+    let status = admin
+        .reconcile_stuck_melt(crate::serve::rest_keysets_tests::with_token(
+            stale.clone(),
+            &operator_token,
+        ))
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(status.code(), tonic::Code::FailedPrecondition);
+    assert_eq!(status.message(), handlers::grpc::admin::MELT_ATTEMPT_CHANGED);
+    let retry = crate::proto::admin::ReconcileStuckMeltRequest {
+        expected_pay_message_id: current.pay_message_id,
+        reason: "verified retried attempt".to_owned(),
+        ..stale
+    };
+    drop(
+        admin
+            .reconcile_stuck_melt(crate::serve::rest_keysets_tests::with_token(
+                retry,
+                &operator_token,
+            ))
+            .await
+            .unwrap(),
+    );
+
+    let settle_preimage = database::queries::melt_quotes::PaymentPreimage::new([0x32; 32]);
+    let settle_hash = settle_preimage.payment_hash();
+    let settle_invoice = signed_invoice(10, settle_preimage);
+    lightning.set_payment_behavior(
+        settle_hash,
+        serialmint::lightning::FakePaymentBehavior::HangInFlight,
+    );
+    let (status, settle_quoted) = post_json(
+        &served,
+        "/v1/melt/quote/bolt11",
+        &serde_json::json!({ "request": settle_invoice, "unit": "sat" }),
+    )
+    .await;
+    assert_eq!(status, axum::http::StatusCode::OK);
+    let settle_quote_uuid = settle_quoted["quote"].as_str().unwrap().to_owned();
+    let (_, _, change_blinded_1) = blind_output("reconcile-chg-1");
+    let (_, _, change_blinded_2) = blind_output("reconcile-chg-2");
+    let (status, _) = post_json(
+        &served,
+        "/v1/melt/bolt11",
+        &serde_json::json!({
+            "quote": settle_quote_uuid,
+            "inputs": [{
+                "amount": 16,
+                "id": keyset_id,
+                "secret": settle_secret,
+                "C": settle_sig.to_hex(),
+            }],
+            "outputs": [
+                { "amount": 0, "id": keyset_id, "B_": change_blinded_1.to_hex() },
+                { "amount": 0, "id": keyset_id, "B_": change_blinded_2.to_hex() },
+            ],
+            "prefer_async": true,
+        }),
+    )
+    .await;
+    assert_eq!(status, axum::http::StatusCode::OK);
+
+    let pending_settle = admin
+        .list_pending_melts(crate::serve::rest_keysets_tests::with_token(
+            crate::proto::admin::ListPendingMeltsRequest { after: None },
+            &operator_token,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(pending_settle.melts.len(), 1);
+    let settle_melt_id = pending_settle.melts[0].id;
+
+    drop(
+        admin
+            .reconcile_stuck_melt(crate::serve::rest_keysets_tests::with_token(
+                crate::proto::admin::ReconcileStuckMeltRequest {
+                    id: settle_melt_id,
+                    expected_pay_message_id: pending_settle.melts[0].pay_message_id,
+                    expected_payment_hash: settle_hash.to_hex(),
+                    reason: "verified paid on LND".to_owned(),
+                    resolution: Some(
+                        crate::proto::admin::reconcile_stuck_melt_request::Resolution::Settle(
+                            crate::proto::admin::SettleStuckMelt {
+                                preimage: settle_preimage.to_hex(),
+                                fee_paid_satoshis: Some(1),
+                            },
+                        ),
+                    ),
+                    proof: Some(crate::serve::rest_keysets_tests::password_proof(
+                        crate::serve::rest_keysets_tests::NEW,
+                    )),
+                },
+                &operator_token,
+            ))
+            .await
+            .unwrap(),
+    );
+
+    let settle_hashed_secret = cashu::hash_to_curve(settle_secret.as_bytes()).unwrap();
+    let (status, settle_checked) = post_json(
+        &served,
+        "/v1/checkstate",
+        &serde_json::json!({ "Ys": [settle_hashed_secret.to_hex()] }),
+    )
+    .await;
+    assert_eq!(status, axum::http::StatusCode::OK);
+    assert_eq!(settle_checked["states"][0]["state"], "SPENT");
+    let (status, settle_quote_after) = crate::serve::rest_keysets_tests::get_json(
+        &served,
+        &format!("/v1/melt/quote/bolt11/{settle_quote_uuid}"),
+    )
+    .await;
+    assert_eq!(status, axum::http::StatusCode::OK);
+    assert_eq!(settle_quote_after["state"], "PAID");
+    assert_eq!(settle_quote_after["payment_preimage"], settle_preimage.to_hex());
+    assert_eq!(settle_quote_after["change"].as_array().unwrap().len(), 2);
+
+    let logs = admin
+        .list_admin_logs(crate::serve::rest_keysets_tests::with_token(
+            crate::proto::admin::ListAdminLogsRequest { after: None, page_size: Some(50) },
+            &operator_token,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    let reconcile_logs: Vec<_> = logs
+        .logs
+        .iter()
+        .filter(|entry| entry.method == "/serialmint.admin.v1.AdminService/ReconcileStuckMelt")
+        .collect();
+    assert!(!reconcile_logs.is_empty());
+    let mut saw_fail_log = false;
+    let mut saw_settle_log = false;
+    for entry in reconcile_logs {
+        let decoded =
+            crate::proto::admin::ReconcileStuckMeltRequest::decode(entry.request_body.as_slice())
+                .unwrap();
+        let password_secret = crate::serve::rest_keysets_tests::NEW.as_bytes();
+        assert!(
+            !entry.request_body.windows(password_secret.len()).any(|w| w == password_secret),
+            "step-up password leaked into admin log"
+        );
+        if entry.response_code != Some(0) {
+            continue;
+        }
+        if decoded.reason == "verified failed on LND" {
+            assert_eq!(decoded.expected_pay_message_id, fail.expected_pay_message_id);
+            assert_eq!(decoded.id, fail_melt_id);
+            assert_eq!(decoded.expected_payment_hash, fail_hash.to_hex());
+            assert!(decoded.resolution == fail.resolution);
+            saw_fail_log = true;
+        }
+        if decoded.reason == "verified paid on LND" {
+            assert_eq!(decoded.id, settle_melt_id);
+            assert_eq!(decoded.expected_payment_hash, settle_hash.to_hex());
+            assert!(
+                decoded.resolution
+                    == Some(crate::proto::admin::reconcile_stuck_melt_request::Resolution::Settle(
+                        crate::proto::admin::SettleStuckMelt {
+                            preimage: String::new(),
+                            fee_paid_satoshis: Some(1),
+                        },
+                    ))
+            );
+            saw_settle_log = true;
+        }
+    }
+    assert!(saw_fail_log);
+    assert!(saw_settle_log);
 }
 
 #[tokio::test]
