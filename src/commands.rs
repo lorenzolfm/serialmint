@@ -5,7 +5,7 @@ const USAGE: &str = "usage: serialmint, to serve, serialmint admin create [--sol
                      serialmint admin deactivate, serialmint admin remove-passkeys, \
                      serialmint admin sync-permissions, or \
                      serialmint admin <sign-in|sign-out|change-password|whoami|list|totp|\
-                     permissions|crons|keysets|logs|melts|messages>";
+                     permissions|crons|keysets|logs|melts|messages|solvency>";
 
 const ROOT_HELP: &str = "\
 serialmint - Bolt11 Cashu mint
@@ -39,6 +39,8 @@ Commands:
   remove-passkeys   Remove live passkeys (requires DATABASE_URL, BLIND_INDEX_KEY)
   sync-permissions  Grant missing permissions (requires DATABASE_URL, BLIND_INDEX_KEY)
   list              List admins and their email addresses (requires ListAdmins)
+  melts             List pending melts or reconcile by ID or resolve by digest
+  solvency          Show keyset liabilities and channel balance (requires GetSolvency)
   whoami            Show the signed-in admin's public id and any required password change
 
 Options:

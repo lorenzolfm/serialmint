@@ -359,7 +359,7 @@ crate::types::sql::delegate_from_sql!(
 );
 
 #[derive(
-    Debug, Clone, PartialEq, diesel::expression::AsExpression, diesel::deserialize::FromSqlRow,
+    Debug, Clone, PartialEq, Eq, diesel::expression::AsExpression, diesel::deserialize::FromSqlRow,
 )]
 #[diesel(sql_type = diesel::sql_types::Jsonb)]
 pub struct Payload(serde_json::Value);
@@ -1359,6 +1359,7 @@ pub const DEAD_LISTED_MAX: std::num::NonZeroU16 = std::num::NonZeroU16::new(100)
 pub struct Dead {
     pub id: MessageId,
     pub address: String,
+    pub payload: Payload,
     pub created_at: time::OffsetDateTime,
     pub dead_at: time::OffsetDateTime,
     pub attempts: u16,
@@ -1379,6 +1380,7 @@ pub struct DeadPage {
 struct DeadRow {
     id: MessageId,
     address: AddressText,
+    payload: Payload,
     created_at: time::OffsetDateTime,
     #[diesel(
         select_expression = crate::schema::outbox::dead_at.assume_not_null(),
@@ -1497,6 +1499,7 @@ pub async fn list_dead(
             let DeadRow {
                 id,
                 address,
+                payload,
                 created_at,
                 dead_at,
                 attempts,
@@ -1511,6 +1514,7 @@ pub async fn list_dead(
             Dead {
                 id,
                 address: address.0,
+                payload,
                 created_at,
                 dead_at,
                 attempts: (*attempts).unsigned_abs(),

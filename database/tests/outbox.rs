@@ -1935,6 +1935,7 @@ async fn the_dead_are_listed_in_order_a_hundred_at_a_time_with_their_last_error(
     let first_dead = database::queries::outbox::Dead {
         id: first,
         address: "a-message".to_owned(),
+        payload: database::queries::outbox::Payload::new(serde_json::json!({})).unwrap(),
         created_at: at(0),
         dead_at: at(0),
         attempts: 1,
