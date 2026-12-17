@@ -169,18 +169,18 @@ fn contains_help(args: &[String]) -> bool {
 }
 
 pub(crate) fn parse(words: &[String]) -> Option<Result<Parsed, String>> {
-    let mut index = 0;
     let mut endpoint = None;
     let mut session_file = None;
     let mut ca_cert = None;
     let mut rest = Vec::with_capacity(words.len());
-    while index < words.len() {
-        match words[index].as_str() {
+    let mut args = words.iter();
+    while let Some(word) = args.next() {
+        match word.as_str() {
             "--endpoint" => {
                 if endpoint.is_some() {
                     return Some(Err("--endpoint specified more than once".to_owned()));
                 }
-                let Some(value) = words.get(index + 1) else {
+                let Some(value) = args.next() else {
                     return Some(Err("--endpoint requires a URI or socket address".to_owned()));
                 };
                 match value.parse::<AdminEndpoint>() {
@@ -189,38 +189,32 @@ pub(crate) fn parse(words: &[String]) -> Option<Result<Parsed, String>> {
                         return Some(Err(format!("--endpoint {value}: {error}")));
                     },
                 }
-                index += 2;
             },
             "--session-file" => {
                 if session_file.is_some() {
                     return Some(Err("--session-file specified more than once".to_owned()));
                 }
-                let Some(value) = words.get(index + 1) else {
+                let Some(value) = args.next() else {
                     return Some(Err("--session-file requires a path".to_owned()));
                 };
                 if value.is_empty() {
                     return Some(Err("--session-file must not be empty".to_owned()));
                 }
                 session_file = Some(std::path::PathBuf::from(value));
-                index += 2;
             },
             "--ca-cert" => {
                 if ca_cert.is_some() {
                     return Some(Err("--ca-cert specified more than once".to_owned()));
                 }
-                let Some(value) = words.get(index + 1) else {
+                let Some(value) = args.next() else {
                     return Some(Err("--ca-cert requires a path".to_owned()));
                 };
                 if value.is_empty() {
                     return Some(Err("--ca-cert must not be empty".to_owned()));
                 }
                 ca_cert = Some(std::path::PathBuf::from(value));
-                index += 2;
             },
-            _ => {
-                rest.push(words[index].clone());
-                index += 1;
-            },
+            _ => rest.push(word.clone()),
         }
     }
     let parsed_action = parse_action(&rest)?;
