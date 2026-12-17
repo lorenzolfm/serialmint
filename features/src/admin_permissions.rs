@@ -53,6 +53,9 @@ impl Rpc {
             Self::ListPendingMelts => {
                 Some(database::queries::admin_user_permissions::PermissionMethod::ListPendingMelts)
             },
+            Self::ReconcileStuckMelt => Some(
+                database::queries::admin_user_permissions::PermissionMethod::ReconcileStuckMelt,
+            ),
             Self::ListDeadMessages => {
                 Some(database::queries::admin_user_permissions::PermissionMethod::ListDeadMessages)
             },
@@ -101,6 +104,7 @@ impl Rpc {
             | Self::ListCrons
             | Self::RotateKeyset
             | Self::ListPendingMelts
+            | Self::ReconcileStuckMelt
             | Self::ListDeadMessages
             | Self::ReviveMessage
             | Self::ListKeysets
@@ -180,6 +184,9 @@ impl Permission {
 
     pub const LIST_PENDING_MELTS: Self =
         Self(database::queries::admin_user_permissions::PermissionMethod::ListPendingMelts);
+
+    pub const RECONCILE_STUCK_MELT: Self =
+        Self(database::queries::admin_user_permissions::PermissionMethod::ReconcileStuckMelt);
 
     pub const LIST_DEAD_MESSAGES: Self =
         Self(database::queries::admin_user_permissions::PermissionMethod::ListDeadMessages);
@@ -862,6 +869,7 @@ pub(crate) mod tests {
             "ListCrons",
             "RotateKeyset",
             "ListPendingMelts",
+            "ReconcileStuckMelt",
             "ListDeadMessages",
             "ReviveMessage",
             "ListKeysets",
@@ -902,6 +910,10 @@ pub(crate) mod tests {
             permission("ListPendingMelts")
         );
         assert_eq!(
+            crate::admin_permissions::Permission::RECONCILE_STUCK_MELT,
+            permission("ReconcileStuckMelt")
+        );
+        assert_eq!(
             crate::admin_permissions::Permission::LIST_DEAD_MESSAGES,
             permission("ListDeadMessages")
         );
@@ -921,6 +933,7 @@ pub(crate) mod tests {
             "ListCrons",
             "RotateKeyset",
             "ListPendingMelts",
+            "ReconcileStuckMelt",
             "ListDeadMessages",
             "ReviveMessage",
         ] {

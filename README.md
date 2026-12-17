@@ -154,7 +154,7 @@ subcommand:
 | `admin crons <list\|enable\|disable>` | List, enable, or disable scheduled crons |
 | `admin keysets <list\|rotate>` | List or rotate Cashu keysets |
 | `admin logs list` | List admin audit logs (`--after`, `--page-size`) |
-| `admin melts list-pending` | List pending Lightning melts |
+| `admin melts <list-pending\|reconcile>` | List pending melts or reconcile a stuck melt |
 | `admin messages <list-dead\|revive>` | List dead outbox messages or revive one |
 
 Examples:
@@ -168,12 +168,26 @@ serialmint admin keysets rotate --input-fee 50 --expected-active-keyset-id 009a1
 Every rotation now requires `--input-fee`, including rotations that keep the current fee.
 Update scripts to pass the intended value explicitly. See the runbooks before rotating.
 
+### Operator Recovery Commands (Admin gRPC)
+
+After signing in (`serialmint admin sign-in <email>`), operators can inspect and recover stuck
+melts and dead outbox messages over the admin gRPC API:
+
+| Command | Purpose |
+| --- | --- |
+| `serialmint admin melts list-pending` | List pending melts with outbox ID and state. |
+| `serialmint admin melts reconcile` | Settle or unlock a verified attempt with step-up. |
+| `serialmint admin messages list-dead` | List dead outbox messages (`--address` filter). |
+| `serialmint admin messages revive <id>` | Revive a dead outbox message for retry. |
+
 ### Day-2 Runbooks
 
 - [Keyset Rotation](docs/runbooks/keyset-rotation.md) covers step-up authentication and
   verification across pods.
 - [Fee Updates](docs/runbooks/fee-updates.md) explains how to set or change `input_fee_ppk`
   (`0..=100000`) after first boot.
+- [Stuck-Melt Recovery](docs/runbooks/stuck-melts.md) covers step-by-step triage, dead outbox
+  revival, LND payment verification, and step-up reconciliation.
 
 ## Single-Node Database Sizing
 

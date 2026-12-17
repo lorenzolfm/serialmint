@@ -32,7 +32,7 @@ Remote Admin gRPC Commands:
   admin crons             List, enable, or disable scheduled crons
   admin keysets           List or rotate Cashu keysets
   admin logs              List admin audit logs
-  admin melts             List pending Lightning melts
+  admin melts             List pending Lightning melts or reconcile a stuck melt
   admin messages          List dead outbox messages or revive one
 
 Global Admin Options (for remote gRPC commands):
@@ -69,7 +69,7 @@ Remote gRPC Commands:
   crons             List, enable, or disable scheduled crons
   keysets           List or rotate Cashu keysets
   logs              List admin audit logs
-  melts             List pending Lightning melts
+  melts             List pending Lightning melts or reconcile a stuck melt
   messages          List dead outbox messages or revive a message
 
 Global Options (remote gRPC commands; may appear before or after the subcommand):
@@ -400,13 +400,14 @@ Global Options:
 ";
 
 const ADMIN_MELTS_HELP: &str = "\
-Inspect pending Lightning melts
+Inspect pending Lightning melts or reconcile a stuck melt
 
 Usage:
-  serialmint admin melts list-pending [OPTIONS] [GLOBAL OPTIONS]
+  serialmint admin melts <list-pending|reconcile> [OPTIONS] [GLOBAL OPTIONS]
 
 Subcommands:
   list-pending  List pending Lightning melt quotes
+  reconcile     Settle or fail a verified stuck melt attempt (requires step-up proof)
 
 Global Options:
   --endpoint <URI|IP:PORT>  Admin gRPC endpoint (http://, https://, or ip:port)
@@ -433,6 +434,31 @@ Global Options:
   --endpoint <URI|IP:PORT>  Admin gRPC endpoint (http://, https://, or ip:port)
   --session-file <PATH>     Session token file path
   --ca-cert <PATH>          Custom PEM CA certificate for https:// endpoints
+";
+
+const ADMIN_MELTS_RECONCILE_HELP: &str = "\
+Reconcile a verified stuck Lightning melt attempt
+
+Usage:
+  serialmint admin melts reconcile --id <id> --pay-message-id <id>
+    --payment-hash <hex> --reason <text>
+    (--settle --fee-paid <sat> | --fail <dead:<n>|expired|finished>)
+    [GLOBAL OPTIONS]
+
+Options:
+  --id <id>                    Positive melt quote ID
+  --pay-message-id <id>        Positive outbox payment message ID
+  --payment-hash <hex>         64-character hex payment hash
+  --reason <text>              Non-empty audit explanation (at most 1024 bytes)
+  --settle                     Mark the melt settled (prompts for payment preimage)
+  --fee-paid <sat>             Non-negative fee paid in satoshis (required with --settle)
+  --fail <state>               Release proofs (dead:<revivals>, expired, or finished)
+  -h, --help                   Print help
+
+Global Options:
+  --endpoint <URI|IP:PORT>     Admin gRPC endpoint (http://, https://, or ip:port)
+  --session-file <PATH>        Session token file path
+  --ca-cert <PATH>             Custom PEM CA certificate for https:// endpoints
 ";
 
 const ADMIN_MESSAGES_HELP: &str = "\
@@ -531,6 +557,7 @@ pub(crate) enum HelpTopic {
     AdminLogsList,
     AdminMelts,
     AdminMeltsListPending,
+    AdminMeltsReconcile,
     AdminMessages,
     AdminMessagesListDead,
     AdminMessagesRevive,
@@ -651,6 +678,7 @@ pub(crate) fn help_text(topic: HelpTopic) -> &'static str {
         HelpTopic::AdminLogsList => ADMIN_LOGS_LIST_HELP,
         HelpTopic::AdminMelts => ADMIN_MELTS_HELP,
         HelpTopic::AdminMeltsListPending => ADMIN_MELTS_LIST_PENDING_HELP,
+        HelpTopic::AdminMeltsReconcile => ADMIN_MELTS_RECONCILE_HELP,
         HelpTopic::AdminMessages => ADMIN_MESSAGES_HELP,
         HelpTopic::AdminMessagesListDead => ADMIN_MESSAGES_LIST_DEAD_HELP,
         HelpTopic::AdminMessagesRevive => ADMIN_MESSAGES_REVIVE_HELP,
@@ -1476,6 +1504,10 @@ mod tests {
                     &["admin", "melts", "list-pending", flag],
                     crate::commands::HelpTopic::AdminMeltsListPending,
                 ),
+                (
+                    &["admin", "melts", "reconcile", flag],
+                    crate::commands::HelpTopic::AdminMeltsReconcile,
+                ),
                 (&["admin", "messages", flag], crate::commands::HelpTopic::AdminMessages),
                 (
                     &["admin", "messages", "list-dead", flag],
@@ -1521,6 +1553,7 @@ mod tests {
             crate::commands::HelpTopic::AdminLogsList,
             crate::commands::HelpTopic::AdminMelts,
             crate::commands::HelpTopic::AdminMeltsListPending,
+            crate::commands::HelpTopic::AdminMeltsReconcile,
             crate::commands::HelpTopic::AdminMessages,
             crate::commands::HelpTopic::AdminMessagesListDead,
             crate::commands::HelpTopic::AdminMessagesRevive,
