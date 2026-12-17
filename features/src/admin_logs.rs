@@ -186,15 +186,20 @@ pub struct DecryptedLog {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Page {
-    pub logs: Vec<DecryptedLog>,
-    pub next_after: Option<database::types::AdminLogId>,
+pub struct ListRequest {
+    pub order: database::queries::admin_logs::Order,
+    pub page_size: database::queries::admin_logs::PageSize,
+    pub methods: Vec<database::queries::admin_logs::MethodName>,
+    pub admin_public_id: Option<database::types::Uuidv7>,
+    pub codes: Vec<database::queries::admin_logs::Code>,
+    pub time_range: database::queries::admin_logs::TimeRange,
+    pub mutations_only: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 #[must_use]
 pub enum ListOutcome {
-    Listed(Page),
+    Listed(database::Page<DecryptedLog>),
     NoSession,
     MustChangePassword,
     Forbidden,
@@ -214,21 +219,57 @@ impl From<crate::admin_permissions::PermissionRefused> for ListOutcome {
 
 enum ReadOutcome {
     Listed {
-        rows: Vec<database::queries::admin_logs::LoggedRow>,
+        page: database::Page<database::queries::admin_logs::LoggedRow>,
         public_ids:
             std::collections::BTreeMap<database::types::AdminUserId, database::types::Uuidv7>,
-        next_after: Option<database::types::AdminLogId>,
     },
     Refused(crate::admin_permissions::PermissionRefused),
+}
+
+fn expand_methods(
+    methods: &[database::queries::admin_logs::MethodName],
+    mutations_only: bool,
+) -> Option<Vec<database::queries::admin_logs::StoredMethod>> {
+    if methods.is_empty() {
+        return mutations_only.then(|| {
+            crate::admin_permissions::Rpc::ALL
+                .into_iter()
+                .filter(|rpc| rpc.is_mutation())
+                .flat_map(|rpc| {
+                    database::queries::admin_logs::MethodName::from(rpc.method()).stored_pair()
+                })
+                .collect()
+        });
+    }
+    let mut expanded = Vec::with_capacity(methods.len() * 2);
+    for method in methods {
+        if mutations_only
+            && !crate::admin_permissions::Rpc::named(method.as_str())
+                .is_some_and(crate::admin_permissions::Rpc::is_mutation)
+        {
+            continue;
+        }
+        expanded.extend(method.stored_pair());
+    }
+    Some(expanded)
 }
 
 pub async fn list(
     database: &database::Pool,
     cipher: &impl seal::Open,
     token: &crate::admin_sessions::Token,
-    after: Option<database::types::AdminLogId>,
-    page_size: database::queries::admin_logs::PageSize,
+    request: ListRequest,
 ) -> Result<ListOutcome, ListError> {
+    let ListRequest {
+        order,
+        page_size,
+        methods,
+        admin_public_id,
+        codes,
+        time_range,
+        mutations_only,
+    } = request;
+    let stored_methods = expand_methods(&methods, mutations_only);
     let digest = token.digest();
     let read = database
         .write(async move |connection| {
@@ -238,10 +279,17 @@ pub async fn list(
             {
                 return Ok(ReadOutcome::Refused(refused));
             }
-            let page = database::queries::admin_logs::list(connection, after, page_size).await?;
-            let next_after = page.more_after().map(|row| row.id);
-            let rows = page.into_rows();
-            let mut admin_user_ids: Vec<database::types::AdminUserId> = rows
+            let query = database::queries::admin_logs::ListQuery {
+                order,
+                page_size,
+                methods: stored_methods.as_deref(),
+                admin_public_id,
+                codes: &codes,
+                time_range,
+            };
+            let page = database::queries::admin_logs::list(connection, query).await?;
+            let mut admin_user_ids: Vec<database::types::AdminUserId> = page
+                .rows()
                 .iter()
                 .filter_map(|row| row.session.map(|session| session.admin_user_id))
                 .collect();
@@ -256,16 +304,15 @@ pub async fn list(
                 }
                 assert_eq!(public_ids.len(), admin_user_ids.len());
             }
-            Ok(ReadOutcome::Listed { rows, public_ids, next_after })
+            Ok(ReadOutcome::Listed { page, public_ids })
         })
         .await
         .map_err(ListError::Database)?;
-    let (rows, public_ids, next_after) = match read {
-        ReadOutcome::Listed { rows, public_ids, next_after } => (rows, public_ids, next_after),
+    let (page, public_ids) = match read {
+        ReadOutcome::Listed { page, public_ids } => (page, public_ids),
         ReadOutcome::Refused(refused) => return Ok(refused.into()),
     };
-    let mut logs = Vec::with_capacity(rows.len());
-    for row in rows {
+    let logs = page.try_map(|row| {
         let body = match row.body {
             Some(sealed) => {
                 cipher.open::<seal::AdminLog, Vec<u8>, _>(&sealed).map_err(ListError::Open)?
@@ -278,7 +325,7 @@ pub async fn list(
             };
             LoggedSession { id: session.id, admin_public_id }
         });
-        logs.push(DecryptedLog {
+        Ok(DecryptedLog {
             id: row.id,
             session,
             method: row.method,
@@ -287,9 +334,9 @@ pub async fn list(
             trace_id: row.trace_id,
             at: row.at,
             code: row.code,
-        });
-    }
-    Ok(ListOutcome::Listed(Page { logs, next_after }))
+        })
+    })?;
+    Ok(ListOutcome::Listed(logs))
 }
 
 #[cfg(test)]
@@ -299,6 +346,18 @@ mod tests {
     fn method(name: &'static str) -> database::queries::admin_logs::Method {
         database::queries::admin_logs::Method::new(database::queries::admin_logs::SERVICE, name)
             .unwrap()
+    }
+
+    #[test]
+    fn mutation_filter_intersects_the_selected_methods_for_both_services() {
+        let names = ["ListAdmins", "ReconcileStuckMelt", "GetSolvency", "ResolvePendingMelt"]
+            .map(|name| database::queries::admin_logs::MethodName::from(method(name)));
+        let all = crate::admin_logs::expand_methods(&names, false).unwrap();
+        assert_eq!(all.len(), 8);
+        let mutations = crate::admin_logs::expand_methods(&names, true).unwrap();
+        assert_eq!(mutations, [names[1].stored_pair(), names[3].stored_pair()].concat());
+        assert_eq!(crate::admin_logs::expand_methods(&names[..1], true), Some(Vec::new()));
+        assert_eq!(crate::admin_logs::expand_methods(&[], false), None);
     }
 
     async fn open(
@@ -478,27 +537,28 @@ mod tests {
         let setup = crate::admin_sessions::tests::setup().await;
         let cipher = seal::testing::cipher();
         let unauthed = crate::admin_sessions::Token::generate().unwrap();
-        let outcome = crate::admin_logs::list(
-            &setup.database,
-            &cipher,
-            &unauthed,
-            None,
-            database::queries::admin_logs::PageSize::new(10).unwrap(),
-        )
-        .await
-        .unwrap();
+        let list_request = |after: Option<database::types::AdminLogId>, page_size| {
+            crate::admin_logs::ListRequest {
+                order: database::queries::admin_logs::Order::Asc { after },
+                page_size: database::queries::admin_logs::PageSize::new(page_size).unwrap(),
+                methods: Vec::new(),
+                admin_public_id: None,
+                codes: Vec::new(),
+                time_range: database::queries::admin_logs::TimeRange::default(),
+                mutations_only: false,
+            }
+        };
+        let outcome =
+            crate::admin_logs::list(&setup.database, &cipher, &unauthed, list_request(None, 10))
+                .await
+                .unwrap();
         assert!(matches!(outcome, crate::admin_logs::ListOutcome::NoSession));
 
         let token = setup.signed_in(setup.password.expose()).await.token;
-        let must_change = crate::admin_logs::list(
-            &setup.database,
-            &cipher,
-            &token,
-            None,
-            database::queries::admin_logs::PageSize::new(10).unwrap(),
-        )
-        .await
-        .unwrap();
+        let must_change =
+            crate::admin_logs::list(&setup.database, &cipher, &token, list_request(None, 10))
+                .await
+                .unwrap();
         assert!(matches!(must_change, crate::admin_logs::ListOutcome::MustChangePassword));
 
         *setup.clock.lock().unwrap() += time::Duration::seconds(1);
@@ -512,15 +572,10 @@ mod tests {
             .await;
         assert!(matches!(changed, crate::admin_sessions::ChangePasswordOutcome::Changed));
 
-        let forbidden = crate::admin_logs::list(
-            &setup.database,
-            &cipher,
-            &token,
-            None,
-            database::queries::admin_logs::PageSize::new(10).unwrap(),
-        )
-        .await
-        .unwrap();
+        let forbidden =
+            crate::admin_logs::list(&setup.database, &cipher, &token, list_request(None, 10))
+                .await
+                .unwrap();
         assert!(matches!(forbidden, crate::admin_logs::ListOutcome::Forbidden));
 
         setup
@@ -554,41 +609,340 @@ mod tests {
             .unwrap();
         }
 
-        let first = crate::admin_logs::list(
-            &setup.database,
-            &cipher,
-            &token,
-            None,
-            database::queries::admin_logs::PageSize::new(2).unwrap(),
-        )
-        .await
-        .unwrap();
+        let first =
+            crate::admin_logs::list(&setup.database, &cipher, &token, list_request(None, 2))
+                .await
+                .unwrap();
         let crate::admin_logs::ListOutcome::Listed(page_one) = first else {
             panic!("expected Listed, got {first:?}");
         };
-        assert_eq!(page_one.logs.len(), 2);
-        assert!(page_one.next_after.is_some());
-        assert_eq!(page_one.logs[0].method.to_string(), "/serialmint.admin.v1.AdminService/WhoAmI");
-        assert_eq!(page_one.logs[0].method.name(), "WhoAmI");
-        assert_eq!(page_one.logs[0].trace_id.map(|trace| *trace.as_bytes()), Some([1; 16]));
-        assert_eq!(page_one.logs[0].body, [b'x', 0]);
-        assert_eq!(page_one.logs[0].code, Some(database::queries::admin_logs::Code::Ok));
-        assert!(page_one.logs[0].session.is_some());
+        assert_eq!(page_one.rows().len(), 2);
+        assert!(page_one.more_after().is_some());
+        assert_eq!(
+            page_one.rows()[0].method.to_string(),
+            "/serialmint.admin.v1.AdminService/WhoAmI"
+        );
+        assert_eq!(page_one.rows()[0].method.name(), "WhoAmI");
+        assert_eq!(page_one.rows()[0].trace_id.map(|trace| *trace.as_bytes()), Some([1; 16]));
+        assert_eq!(page_one.rows()[0].body, [b'x', 0]);
+        assert_eq!(page_one.rows()[0].code, Some(database::queries::admin_logs::Code::Ok));
+        assert!(page_one.rows()[0].session.is_some());
 
         let second = crate::admin_logs::list(
             &setup.database,
             &cipher,
             &token,
-            page_one.next_after,
-            database::queries::admin_logs::PageSize::new(2).unwrap(),
+            list_request(page_one.more_after().map(|entry| entry.id), 2),
         )
         .await
         .unwrap();
         let crate::admin_logs::ListOutcome::Listed(page_two) = second else {
             panic!("expected Listed");
         };
-        assert_eq!(page_two.logs.len(), 1);
-        assert!(page_two.next_after.is_none());
-        assert_eq!(page_two.logs[0].body, [b'x', 2]);
+        assert_eq!(page_two.rows().len(), 1);
+        assert!(page_two.more_after().is_none());
+        assert_eq!(page_two.rows()[0].body, [b'x', 2]);
+    }
+
+    #[tokio::test]
+    async fn list_supports_reverse_pagination_and_plaintext_filters() {
+        let setup = crate::admin_sessions::tests::setup().await;
+        let cipher = seal::testing::cipher();
+        let token = setup.signed_in(setup.password.expose()).await.token;
+        *setup.clock.lock().unwrap() += time::Duration::seconds(1);
+        let changed = setup
+            .change_with(
+                &token,
+                setup.password.expose(),
+                crate::admin_totp::Offered::Nothing,
+                "correct horse battery staple",
+            )
+            .await;
+        assert!(matches!(changed, crate::admin_sessions::ChangePasswordOutcome::Changed));
+        setup
+            .client
+            .execute(
+                "INSERT INTO admin_user_permissions (admin_user_id, method, granted_at) \
+                 SELECT id, '/serialmint.admin.v1.AdminService/ListAdminLogs', \
+                        '2020-01-01T00:00:00Z'::timestamptz \
+                 FROM admin_users",
+                &[],
+            )
+            .await
+            .unwrap();
+        let admin_public_id: String = setup
+            .client
+            .query_one("SELECT public_id::text FROM admin_users", &[])
+            .await
+            .unwrap()
+            .get(0);
+        let admin_public_id =
+            database::types::Uuidv7::try_from(uuid::Uuid::try_parse(&admin_public_id).unwrap())
+                .unwrap();
+        let session_id: i64 =
+            setup.client.query_one("SELECT id FROM admin_sessions", &[]).await.unwrap().get(0);
+
+        let t1 = *setup.clock.lock().unwrap() + time::Duration::seconds(10);
+        *setup.clock.lock().unwrap() = t1;
+        let opened_read = crate::admin_logs::open(
+            &setup.database,
+            &cipher,
+            crate::admin_logs::Call {
+                token: Some(&token),
+                method: method("WhoAmI"),
+                body: b"r1",
+                trace_id: None,
+            },
+        )
+        .await
+        .unwrap();
+        crate::admin_logs::answer(
+            &setup.database,
+            opened_read,
+            database::queries::admin_logs::Code::Ok,
+        )
+        .await
+        .unwrap();
+
+        let t2 = t1 + time::Duration::seconds(10);
+        *setup.clock.lock().unwrap() = t2;
+        let opened_mut = crate::admin_logs::open(
+            &setup.database,
+            &cipher,
+            crate::admin_logs::Call {
+                token: Some(&token),
+                method: method("SetCronEnabled"),
+                body: b"m1",
+                trace_id: None,
+            },
+        )
+        .await
+        .unwrap();
+        crate::admin_logs::answer(
+            &setup.database,
+            opened_mut,
+            database::queries::admin_logs::Code::PermissionDenied,
+        )
+        .await
+        .unwrap();
+
+        let t3 = t2 + time::Duration::seconds(10);
+        *setup.clock.lock().unwrap() = t3;
+        let legacy_epoch = t3.unix_timestamp();
+        setup
+            .client
+            .execute(
+                "INSERT INTO admin_logs (admin_session_id, method, at) \
+                 VALUES ($1, '/cashu_mint.admin.v1.AdminService/SetCronEnabled', \
+                         to_timestamp($2::bigint))",
+                &[&session_id, &legacy_epoch],
+            )
+            .await
+            .unwrap();
+        let legacy_id: i64 =
+            setup.client.query_one("SELECT max(id) FROM admin_logs", &[]).await.unwrap().get(0);
+        setup
+            .client
+            .execute(
+                "INSERT INTO admin_log_answers (admin_log_id, code) VALUES ($1, 0)",
+                &[&legacy_id],
+            )
+            .await
+            .unwrap();
+
+        let t4 = t3 + time::Duration::seconds(10);
+        *setup.clock.lock().unwrap() = t4;
+        let opened_anon = crate::admin_logs::open(
+            &setup.database,
+            &cipher,
+            crate::admin_logs::Call {
+                token: None,
+                method: method("SignIn"),
+                body: b"a1",
+                trace_id: None,
+            },
+        )
+        .await
+        .unwrap();
+        drop(opened_anon);
+
+        let desc_one = crate::admin_logs::list(
+            &setup.database,
+            &cipher,
+            &token,
+            crate::admin_logs::ListRequest {
+                order: database::queries::admin_logs::Order::Desc { before: None },
+                page_size: database::queries::admin_logs::PageSize::new(2).unwrap(),
+                methods: Vec::new(),
+                admin_public_id: None,
+                codes: Vec::new(),
+                time_range: database::queries::admin_logs::TimeRange::default(),
+                mutations_only: false,
+            },
+        )
+        .await
+        .unwrap();
+        let crate::admin_logs::ListOutcome::Listed(desc_one) = desc_one else {
+            panic!("expected Listed");
+        };
+        assert_eq!(desc_one.rows().len(), 2);
+        assert!(desc_one.more_after().is_some());
+        assert!(*desc_one.rows()[0].id > *desc_one.rows()[1].id);
+        assert_eq!(desc_one.rows()[0].method.name(), "SignIn");
+        assert_eq!(desc_one.rows()[1].method.name(), "SetCronEnabled");
+
+        let desc_two = crate::admin_logs::list(
+            &setup.database,
+            &cipher,
+            &token,
+            crate::admin_logs::ListRequest {
+                order: database::queries::admin_logs::Order::Desc {
+                    before: desc_one.more_after().map(|entry| entry.id),
+                },
+                page_size: database::queries::admin_logs::PageSize::new(2).unwrap(),
+                methods: Vec::new(),
+                admin_public_id: None,
+                codes: Vec::new(),
+                time_range: database::queries::admin_logs::TimeRange::default(),
+                mutations_only: false,
+            },
+        )
+        .await
+        .unwrap();
+        let crate::admin_logs::ListOutcome::Listed(desc_two) = desc_two else {
+            panic!("expected Listed");
+        };
+        assert_eq!(desc_two.rows().len(), 2);
+        assert!(desc_two.more_after().is_none());
+        assert_eq!(desc_two.rows()[0].method.name(), "SetCronEnabled");
+        assert_eq!(desc_two.rows()[1].method.name(), "WhoAmI");
+
+        let by_method = crate::admin_logs::list(
+            &setup.database,
+            &cipher,
+            &token,
+            crate::admin_logs::ListRequest {
+                order: database::queries::admin_logs::Order::Desc { before: None },
+                page_size: database::queries::admin_logs::PageSize::DEFAULT,
+                methods: vec![
+                    database::queries::admin_logs::MethodName::parse("SetCronEnabled").unwrap(),
+                ],
+                admin_public_id: None,
+                codes: Vec::new(),
+                time_range: database::queries::admin_logs::TimeRange::default(),
+                mutations_only: false,
+            },
+        )
+        .await
+        .unwrap();
+        let crate::admin_logs::ListOutcome::Listed(by_method) = by_method else {
+            panic!("expected Listed");
+        };
+        assert_eq!(by_method.rows().len(), 2);
+        assert_eq!(
+            by_method.rows()[0].method.to_string(),
+            "/cashu_mint.admin.v1.AdminService/SetCronEnabled",
+        );
+        assert_eq!(
+            by_method.rows()[1].method.to_string(),
+            "/serialmint.admin.v1.AdminService/SetCronEnabled",
+        );
+
+        let by_code = crate::admin_logs::list(
+            &setup.database,
+            &cipher,
+            &token,
+            crate::admin_logs::ListRequest {
+                order: database::queries::admin_logs::Order::Desc { before: None },
+                page_size: database::queries::admin_logs::PageSize::DEFAULT,
+                methods: Vec::new(),
+                admin_public_id: Some(admin_public_id),
+                codes: vec![database::queries::admin_logs::Code::PermissionDenied],
+                time_range: database::queries::admin_logs::TimeRange::new(Some(t2), Some(t3))
+                    .unwrap(),
+                mutations_only: true,
+            },
+        )
+        .await
+        .unwrap();
+        let crate::admin_logs::ListOutcome::Listed(by_code) = by_code else {
+            panic!("expected Listed");
+        };
+        assert_eq!(by_code.rows().len(), 1);
+        assert_eq!(by_code.rows()[0].body, b"m1");
+        assert_eq!(
+            by_code.rows()[0].code,
+            Some(database::queries::admin_logs::Code::PermissionDenied)
+        );
+
+        let mutations = crate::admin_logs::list(
+            &setup.database,
+            &cipher,
+            &token,
+            crate::admin_logs::ListRequest {
+                order: database::queries::admin_logs::Order::Desc { before: None },
+                page_size: database::queries::admin_logs::PageSize::DEFAULT,
+                methods: Vec::new(),
+                admin_public_id: None,
+                codes: Vec::new(),
+                time_range: database::queries::admin_logs::TimeRange::default(),
+                mutations_only: true,
+            },
+        )
+        .await
+        .unwrap();
+        let crate::admin_logs::ListOutcome::Listed(mutations) = mutations else {
+            panic!("expected Listed");
+        };
+        assert_eq!(mutations.rows().len(), 3);
+        assert!(mutations.rows().iter().all(|row| row.method.name() != "WhoAmI"));
+
+        let read_plus_mutations = crate::admin_logs::list(
+            &setup.database,
+            &cipher,
+            &token,
+            crate::admin_logs::ListRequest {
+                order: database::queries::admin_logs::Order::Desc { before: None },
+                page_size: database::queries::admin_logs::PageSize::DEFAULT,
+                methods: vec![database::queries::admin_logs::MethodName::parse("WhoAmI").unwrap()],
+                admin_public_id: None,
+                codes: Vec::new(),
+                time_range: database::queries::admin_logs::TimeRange::default(),
+                mutations_only: true,
+            },
+        )
+        .await
+        .unwrap();
+        let crate::admin_logs::ListOutcome::Listed(read_plus_mutations) = read_plus_mutations
+        else {
+            panic!("expected Listed");
+        };
+        assert_eq!(read_plus_mutations.rows(), &[]);
+
+        let unknown_admin = database::types::Uuidv7::try_from(
+            uuid::Uuid::try_parse("01900000-0000-7000-8000-000000000099").unwrap(),
+        )
+        .unwrap();
+        let unknown = crate::admin_logs::list(
+            &setup.database,
+            &cipher,
+            &token,
+            crate::admin_logs::ListRequest {
+                order: database::queries::admin_logs::Order::Desc { before: None },
+                page_size: database::queries::admin_logs::PageSize::DEFAULT,
+                methods: Vec::new(),
+                admin_public_id: Some(unknown_admin),
+                codes: Vec::new(),
+                time_range: database::queries::admin_logs::TimeRange::default(),
+                mutations_only: false,
+            },
+        )
+        .await
+        .unwrap();
+        let crate::admin_logs::ListOutcome::Listed(unknown) = unknown else {
+            panic!("expected Listed");
+        };
+        assert_eq!(unknown.rows(), &[]);
+        assert!(unknown.more_after().is_none());
     }
 }

@@ -73,7 +73,32 @@ serialmint admin --help
 serialmint admin create --help
 serialmint admin deactivate --help
 serialmint admin remove-passkeys --help
+serialmint admin sync-permissions --help
+serialmint admin list --help
 ```
+
+### Admin permission recovery
+
+Use `serialmint admin sync-permissions` on the host only for an active admin who should
+have **every permission**. It reads the email from stdin and needs `DATABASE_URL` and
+`BLIND_INDEX_KEY`. Each missing permission gets a permanent grant, including permissions
+previously revoked or expired. Existing grants keep their expiry. The command prints the
+public id and newly granted methods. A repeat with nothing missing prints `granted: nothing`.
+
+Admins cannot revoke their own permissions. Ask another admin with `RevokePermission` to
+revoke a grant. In permission history, `at_creation` means the host granted access at the
+account's creation timestamp. Other host grants appear as `host`.
+
+On a signed-in session, `serialmint admin whoami` shows the public id even before the first
+password change. If it prints `password_must_change: true`, run `serialmint admin change-password`.
+With `ListAdmins`, run `serialmint admin list` to see up to 100 admins and their email addresses.
+Add `--active-only` to omit deactivated accounts. Pass the printed `next_after` value to
+`--after` on the next call and keep the same filter.
+
+Upgrade all servers before granting `ListAdmins` or running recovery. Older servers cannot
+decode that permission in grant history. Once the database contains a `ListAdmins` grant,
+even a revoked one, the previous permission constraint cannot be restored without losing
+history. Keep the expanded schema and roll forward.
 
 ### Subcommands
 
@@ -83,17 +108,58 @@ serialmint admin remove-passkeys --help
 | `serialmint admin create` | Admin email | `DATABASE_URL`, `BLIND_INDEX_KEY`, `CIPHER_KEY_*` |
 | `serialmint admin deactivate` | Admin email | `DATABASE_URL`, `BLIND_INDEX_KEY` |
 | `serialmint admin remove-passkeys` | Admin email | `DATABASE_URL`, `BLIND_INDEX_KEY` |
+| `serialmint admin sign-in <email>` | Prompts | `ADMIN_GRPC_SOCKET` |
+| `serialmint admin keysets list` | None | `ADMIN_GRPC_SOCKET` |
+| `serialmint admin keysets rotate --input-fee <ppk> [--unit sat]` | Prompts | `ADMIN_GRPC_SOCKET` |
 
-Admin subcommands load only their scoped environment variables and do not require `MINT_SEED`,
-`LND_*`, socket bindings, or telemetry settings. They work on both Linux and macOS.
-
-Example:
+Database admin subcommands (`create`, `deactivate`, `remove-passkeys`) load only their scoped
+environment variables and do not require `MINT_SEED`, `LND_*`, socket bindings, or telemetry
+settings. These commands work on Linux and macOS.
 
 ```sh
 printf 'admin@example.com\n' | serialmint admin create
 printf 'admin@example.com\n' | serialmint admin remove-passkeys
 printf 'admin@example.com\n' | serialmint admin deactivate
 ```
+
+Admin gRPC commands connect to a running mint over plaintext HTTP. Use a trusted loopback
+address or an encrypted tunnel. Set `ADMIN_GRPC_SOCKET` or pass `--endpoint <ip:port>` immediately
+after `admin`. Sign in with an active account that has both keyset permissions.
+
+```sh
+serialmint admin sign-in operator@example.com
+serialmint admin keysets list
+```
+
+Every rotation now requires `--input-fee`, including rotations that keep the current fee.
+Update scripts to pass the intended value explicitly. See the runbooks before rotating.
+
+### Operator Recovery Commands (Admin gRPC)
+
+After signing in (`serialmint admin sign-in <email>`), operators can inspect and recover stuck
+melts and dead outbox messages over the admin gRPC API:
+
+| Command | Purpose |
+| --- | --- |
+| `serialmint admin melts list-pending` | List pending melts with outbox ID and state. |
+| `serialmint admin melts reconcile` | Settle or unlock a verified attempt with step-up. |
+| `serialmint admin melts resolve` | Resolve by quote digest and state version with step-up. |
+| `serialmint admin solvency` | Show keyset liabilities, anomalies and local channel balance. |
+| `serialmint admin messages list-dead` | List dead outbox messages (`--address` filter). |
+| `serialmint admin messages revive <id>` | Revive a dead outbox message for retry. |
+
+The `GetSolvency` permission grants access to `admin solvency`. The ledger snapshot and the
+Lightning balance are sampled separately. If LND is unavailable, the report still shows the
+ledger. Treat an unavailable balance or a ledger anomaly as a reason to investigate.
+
+### Day-2 Runbooks
+
+- [Keyset Rotation](docs/runbooks/keyset-rotation.md) covers step-up authentication and
+  verification across pods.
+- [Fee Updates](docs/runbooks/fee-updates.md) explains how to set or change `input_fee_ppk`
+  (`0..=100000`) after first boot.
+- [Stuck-Melt Recovery](docs/runbooks/stuck-melts.md) covers step-by-step triage, dead outbox
+  revival, LND payment verification, and step-up reconciliation.
 
 ## Single-Node Database Sizing
 

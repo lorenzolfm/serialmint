@@ -612,6 +612,7 @@ async fn proofs_and_blind_signatures_round_trip_and_reject_duplicate_primary_key
     client
         .batch_execute(
             "ALTER DOMAIN cashu_denomination DROP CONSTRAINT cashu_denomination_power_of_two;
+             ALTER TABLE proofs DISABLE TRIGGER proofs_spent_kept_update;
              UPDATE proofs SET amount = 3 WHERE secret = 'secret-alpha'",
         )
         .await
@@ -633,4 +634,762 @@ async fn proofs_and_blind_signatures_round_trip_and_reject_duplicate_primary_key
         format!("{corrupted_denomination:?}").contains("a cashu_denomination that is invalid"),
         "{corrupted_denomination:?}"
     );
+}
+
+#[tokio::test]
+async fn balance_deltas_stay_exact_under_concurrent_serializable_writes() {
+    let test_database = database::testing::test_database().await;
+    let pool_size = std::num::NonZeroU16::new(16).unwrap();
+    let (database, _close) = database_runtime::Database::build_with_budgeting(
+        test_database.database_url(),
+        database_runtime::PoolOptions::new("test", pool_size, CONNECTION_WAIT_MAX),
+        database::Budgeting::WhenScoped,
+    );
+    let pool = std::sync::Arc::new(database.pool());
+
+    let seed = cashu::testing::seed();
+    let unit = cashu::Unit::parse("sat").unwrap();
+    let mut public_keys = std::collections::BTreeMap::new();
+    let mut secret_keys = std::collections::BTreeMap::new();
+    for value in [1_u64, 2, 4, 8] {
+        let amount = std::num::NonZeroU64::new(value).unwrap();
+        let secret_key = seed.derive_secret_key(unit, 0, amount).unwrap();
+        public_keys.insert(amount, secret_key.public_key());
+        secret_keys.insert(value, secret_key);
+    }
+    let keyset_keys = cashu::KeysetKeys::new(public_keys).unwrap();
+    let keyset_id = cashu::KeysetId::derive_v2(&keyset_keys, unit, 0, None);
+    let keyset_id_v2 = database::queries::keysets::KeysetIdV2::try_from(keyset_id).unwrap();
+    let keyset = pool
+        .write(async |connection| {
+            database::queries::keysets::create_initial(
+                connection,
+                keyset_id_v2,
+                database::queries::keysets::MintUnit::Sat,
+                database::queries::keysets::InputFeePartsPerThousand::ZERO,
+            )
+            .await
+        })
+        .await
+        .unwrap()
+        .unwrap();
+
+    let (client, connection) =
+        tokio_postgres::connect(test_database.url(), tokio_postgres::NoTls).await.unwrap();
+    tokio::spawn(connection);
+
+    let mint_tasks = 6_u64;
+    let swap_tasks = 6_u64;
+    let settled_melt_tasks = 4_u64;
+    let cancelled_melt_tasks = 2_u64;
+    let reader_tasks = 2_u64;
+    let compactor_tasks = 1_u64;
+    let total_tasks = usize::try_from(
+        mint_tasks
+            + swap_tasks
+            + settled_melt_tasks
+            + cancelled_melt_tasks
+            + reader_tasks
+            + compactor_tasks,
+    )
+    .unwrap();
+    let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(total_tasks));
+    let secret_keys = std::sync::Arc::new(secret_keys);
+    let mut join_set = tokio::task::JoinSet::new();
+
+    for task_index in 0..mint_tasks {
+        let pool = std::sync::Arc::clone(&pool);
+        let barrier = std::sync::Arc::clone(&barrier);
+        let secret_keys = std::sync::Arc::clone(&secret_keys);
+        join_set.spawn(async move {
+            let quote_digest = database::queries::mint_quotes::QuoteDigest::from_uuidv7(
+                database::types::Uuidv7::new(database_runtime::testing::transaction_at(
+                    time::OffsetDateTime::from_unix_timestamp(
+                        1_762_601_000 + i64::try_from(task_index).unwrap(),
+                    )
+                    .unwrap(),
+                )),
+            );
+            let quote = pool
+                .write(async move |connection| {
+                    database::queries::mint_quotes::create(
+                        connection,
+                        quote_digest,
+                        database::queries::keysets::MintUnit::Sat,
+                        database::types::PositiveBigint::try_from(15).unwrap(),
+                        None,
+                        None,
+                        std::time::Duration::from_mins(10),
+                    )
+                    .await
+                })
+                .await
+                .unwrap();
+
+            let mut signatures = Vec::new();
+            for (slot, value) in [1_u64, 2, 4, 8].into_iter().enumerate() {
+                let mut scalar_bytes = [0x11_u8; cashu::SCALAR_BYTES];
+                scalar_bytes[0] = u8::try_from(task_index + 1).unwrap();
+                scalar_bytes[1] = u8::try_from(slot + 1).unwrap();
+                let blinding = cashu::Scalar::from_bytes(&scalar_bytes).unwrap();
+                let secret = format!("mint-{task_index}-{slot}");
+                let blinded = cashu::blind(secret.as_bytes(), &blinding).unwrap();
+                let signed = cashu::sign_with_dleq(&secret_keys[&value], &blinded).unwrap();
+                let denomination = database::queries::Denomination::new(value).unwrap();
+                signatures.push(database::queries::blind_signatures::NewBlindSignature::new(
+                    &keyset,
+                    blinded,
+                    denomination,
+                    signed,
+                ));
+            }
+            let batch = database::queries::NonEmptyBatch::try_from_vec(signatures).unwrap();
+            let quote_id = quote.core().id();
+            barrier.wait().await;
+            pool.write(async move |connection| {
+                database::queries::blind_signatures::insert_batch(
+                    connection,
+                    &batch,
+                    database::queries::blind_signatures::SignatureQuote::Mint(quote_id),
+                    None,
+                )
+                .await
+            })
+            .await
+            .unwrap();
+        });
+    }
+
+    for task_index in 0..swap_tasks {
+        let pool = std::sync::Arc::clone(&pool);
+        let barrier = std::sync::Arc::clone(&barrier);
+        let secret_keys = std::sync::Arc::clone(&secret_keys);
+        join_set.spawn(async move {
+            let mut proofs = Vec::new();
+            let mut signatures = Vec::new();
+            let amount = database::queries::Denomination::new(4).unwrap();
+            for slot in 0..2_u8 {
+                let mut scalar_bytes = [0x22_u8; cashu::SCALAR_BYTES];
+                scalar_bytes[0] = u8::try_from(task_index + 1).unwrap();
+                scalar_bytes[1] = slot + 1;
+                let blinding = cashu::Scalar::from_bytes(&scalar_bytes).unwrap();
+                let in_secret_text = format!("swap-in-{task_index}-{slot}");
+                let in_secret =
+                    database::queries::proofs::ProofSecret::try_from(in_secret_text.clone())
+                        .unwrap();
+                let hashed = database::queries::proofs::HashedProofSecret::new(in_secret).unwrap();
+                let in_blinded = cashu::blind(in_secret_text.as_bytes(), &blinding).unwrap();
+                let in_signed = cashu::sign_with_dleq(&secret_keys[&4], &in_blinded).unwrap();
+                let signature = cashu::unblind(
+                    &in_signed.blinded_signature,
+                    &blinding,
+                    &secret_keys[&4].public_key(),
+                )
+                .unwrap();
+                proofs.push(database::queries::proofs::NewSpentProof {
+                    secret: hashed,
+                    keyset_row_id: keyset.id(),
+                    amount,
+                    signature,
+                    witness: None,
+                });
+
+                let out_secret = format!("swap-out-{task_index}-{slot}");
+                let out_blinded = cashu::blind(out_secret.as_bytes(), &blinding).unwrap();
+                let out_signed = cashu::sign_with_dleq(&secret_keys[&4], &out_blinded).unwrap();
+                signatures.push(database::queries::blind_signatures::NewBlindSignature::new(
+                    &keyset,
+                    out_blinded,
+                    amount,
+                    out_signed,
+                ));
+            }
+            let proof_batch = database::queries::NonEmptyBatch::try_from_vec(proofs).unwrap();
+            let sig_batch = database::queries::NonEmptyBatch::try_from_vec(signatures).unwrap();
+            barrier.wait().await;
+            pool.write(async move |connection| {
+                database::queries::proofs::insert_spent(connection, &proof_batch, None).await?;
+                database::queries::blind_signatures::insert_batch(
+                    connection,
+                    &sig_batch,
+                    database::queries::blind_signatures::SignatureQuote::Swap,
+                    None,
+                )
+                .await
+            })
+            .await
+            .unwrap();
+        });
+    }
+
+    for task_index in 0..(settled_melt_tasks + cancelled_melt_tasks) {
+        let pool = std::sync::Arc::clone(&pool);
+        let barrier = std::sync::Arc::clone(&barrier);
+        let secret_keys = std::sync::Arc::clone(&secret_keys);
+        let url = test_database.url().to_owned();
+        let settle = task_index < settled_melt_tasks;
+        join_set.spawn(async move {
+            let quote_digest = database::queries::mint_quotes::QuoteDigest::from_uuidv7(
+                database::types::Uuidv7::new(database_runtime::testing::transaction_at(
+                    time::OffsetDateTime::from_unix_timestamp(
+                        1_762_602_000 + i64::try_from(task_index).unwrap(),
+                    )
+                    .unwrap(),
+                )),
+            );
+            let suffix = char::from(b"qpzry9x8gf2tvdw0"[usize::try_from(task_index).unwrap()]);
+            let database::queries::mint_quotes::Bolt11InvoiceKind::Fixed(invoice) =
+                database::queries::mint_quotes::Bolt11Invoice::new(format!(
+                    "lnbc80n1p0meltq{suffix}"
+                ))
+                .unwrap()
+                .into_kind()
+            else {
+                panic!("expected fixed invoice");
+            };
+            let request = database::queries::melt_quotes::MeltRequest::Fixed(invoice);
+            let mut payment_hash = [0xaa_u8; 32];
+            payment_hash[0] = u8::try_from(task_index + 1).unwrap();
+            let quote = pool
+                .write(async move |connection| {
+                    database::queries::melt_quotes::create(
+                        connection,
+                        quote_digest,
+                        database::queries::keysets::MintUnit::Sat,
+                        database::types::PositiveBigint::try_from(14).unwrap(),
+                        database::types::NonNegativeBigint::try_from(2).unwrap(),
+                        &request,
+                        database::queries::mint_quotes::PaymentHash::new(payment_hash),
+                        connection.now().get() + std::time::Duration::from_mins(10),
+                    )
+                    .await
+                })
+                .await
+                .unwrap();
+
+            let mut proofs = Vec::new();
+            let amount = database::queries::Denomination::new(8).unwrap();
+            for slot in 0..2_u8 {
+                let mut scalar_bytes = [0x33_u8; cashu::SCALAR_BYTES];
+                scalar_bytes[0] = u8::try_from(task_index + 1).unwrap();
+                scalar_bytes[1] = slot + 1;
+                let blinding = cashu::Scalar::from_bytes(&scalar_bytes).unwrap();
+                let secret_text = format!("melt-in-{task_index}-{slot}");
+                let secret =
+                    database::queries::proofs::ProofSecret::try_from(secret_text.clone()).unwrap();
+                let hashed = database::queries::proofs::HashedProofSecret::new(secret).unwrap();
+                let blinded = cashu::blind(secret_text.as_bytes(), &blinding).unwrap();
+                let signed = cashu::sign_with_dleq(&secret_keys[&8], &blinded).unwrap();
+                let signature = cashu::unblind(
+                    &signed.blinded_signature,
+                    &blinding,
+                    &secret_keys[&8].public_key(),
+                )
+                .unwrap();
+                proofs.push(database::queries::proofs::NewSpentProof {
+                    secret: hashed,
+                    keyset_row_id: keyset.id(),
+                    amount,
+                    signature,
+                    witness: None,
+                });
+            }
+
+            let change_blinding =
+                cashu::Scalar::from_bytes(&[0x44_u8; cashu::SCALAR_BYTES]).unwrap();
+            let change_blinded =
+                cashu::blind(format!("melt-change-{task_index}").as_bytes(), &change_blinding)
+                    .unwrap();
+            let change_amount = database::queries::Denomination::new(2).unwrap();
+            let change_signed = cashu::sign_with_dleq(&secret_keys[&2], &change_blinded).unwrap();
+            let change_sig = database::queries::blind_signatures::NewBlindSignature::new(
+                &keyset,
+                change_blinded,
+                change_amount,
+                change_signed,
+            );
+            let change_batch =
+                database::queries::NonEmptyBatch::try_from_vec(vec![change_sig]).unwrap();
+
+            if settle {
+                let (task_client, task_conn) =
+                    tokio_postgres::connect(&url, tokio_postgres::NoTls).await.unwrap();
+                tokio::spawn(task_conn);
+                task_client
+                    .execute(
+                        "INSERT INTO blinded_messages (blinded_message) VALUES ($1::bytea)",
+                        &[&change_blinded.to_compressed_bytes().as_slice()],
+                    )
+                    .await
+                    .unwrap();
+            }
+
+            let quote_id = quote.id();
+            let proof_count = proofs.len();
+            barrier.wait().await;
+            pool.write(async move |connection| {
+                database::queries::proofs::insert_pending(connection, quote_id, &proofs).await
+            })
+            .await
+            .unwrap();
+
+            if settle {
+                pool.write(async move |connection| {
+                    let spent_at = connection.now().get();
+                    database::queries::proofs::mark_spent_by_melt_quote(
+                        connection,
+                        quote_id,
+                        spent_at,
+                        proof_count,
+                    )
+                    .await?;
+                    database::queries::blind_signatures::insert_batch(
+                        connection,
+                        &change_batch,
+                        database::queries::blind_signatures::SignatureQuote::Melt(quote_id),
+                        None,
+                    )
+                    .await
+                })
+                .await
+                .unwrap();
+            } else {
+                let deleted = pool
+                    .write(async move |connection| {
+                        database::queries::proofs::delete_pending_by_melt_quote(
+                            connection, quote_id,
+                        )
+                        .await
+                    })
+                    .await
+                    .unwrap();
+                assert_eq!(deleted, proof_count);
+            }
+        });
+    }
+
+    for _ in 0..reader_tasks {
+        let pool = std::sync::Arc::clone(&pool);
+        let barrier = std::sync::Arc::clone(&barrier);
+        join_set.spawn(async move {
+            barrier.wait().await;
+            for _ in 0..4 {
+                let balances = pool
+                    .read(async |connection| {
+                        database::queries::blind_signatures::outstanding_by_keyset(connection).await
+                    })
+                    .await
+                    .unwrap();
+                assert_eq!(balances.len(), 1);
+            }
+        });
+    }
+
+    for _ in 0..compactor_tasks {
+        let pool = std::sync::Arc::clone(&pool);
+        let barrier = std::sync::Arc::clone(&barrier);
+        join_set.spawn(async move {
+            barrier.wait().await;
+            for _ in 0..4 {
+                let compacted = pool
+                    .write(async |connection| {
+                        database::queries::blind_signatures::compact_balance_deltas(connection, 4)
+                            .await
+                    })
+                    .await
+                    .unwrap();
+                assert!(compacted <= 1);
+            }
+        });
+    }
+
+    while let Some(result) = join_set.join_next().await {
+        result.unwrap();
+    }
+
+    let expected_issued_concurrent = mint_tasks * 15 + swap_tasks * 8 + settled_melt_tasks * 2;
+    let expected_spent = swap_tasks * 8 + settled_melt_tasks * 16;
+
+    let balances = pool
+        .read(async |connection| {
+            database::queries::blind_signatures::outstanding_by_keyset(connection).await
+        })
+        .await
+        .unwrap();
+    assert_eq!(balances.len(), 1);
+    assert_eq!(balances[0].issued_satoshis(), expected_issued_concurrent);
+    assert_eq!(balances[0].spent_satoshis(), expected_spent);
+
+    for step in 0..3_u8 {
+        let mut scalar_bytes = [0x55_u8; cashu::SCALAR_BYTES];
+        scalar_bytes[0] = step + 1;
+        let blinding = cashu::Scalar::from_bytes(&scalar_bytes).unwrap();
+        let secret = format!("post-concurrent-mint-{step}");
+        let blinded = cashu::blind(secret.as_bytes(), &blinding).unwrap();
+        let signed = cashu::sign_with_dleq(&secret_keys[&1], &blinded).unwrap();
+        let denomination = database::queries::Denomination::new(1).unwrap();
+        let signature = database::queries::blind_signatures::NewBlindSignature::new(
+            &keyset,
+            blinded,
+            denomination,
+            signed,
+        );
+        let batch = database::queries::NonEmptyBatch::try_from_vec(vec![signature]).unwrap();
+        pool.write(async move |connection| {
+            database::queries::blind_signatures::insert_batch(
+                connection,
+                &batch,
+                database::queries::blind_signatures::SignatureQuote::Swap,
+                None,
+            )
+            .await
+        })
+        .await
+        .unwrap();
+    }
+
+    let expected_issued = expected_issued_concurrent + 3;
+
+    let exact_issued: i64 = client
+        .query_one(
+            "SELECT COALESCE(SUM(amount), 0)::BIGINT FROM blind_signatures WHERE keyset_id = $1",
+            &[&*keyset.id()],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    let exact_spent: i64 = client
+        .query_one(
+            "SELECT COALESCE(SUM(amount), 0)::BIGINT FROM proofs
+             WHERE keyset_id = $1 AND spent_at IS NOT NULL",
+            &[&*keyset.id()],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    let delta_count_before: i64 = client
+        .query_one(
+            "SELECT COUNT(*) FROM keyset_balance_deltas WHERE keyset_id = $1",
+            &[&*keyset.id()],
+        )
+        .await
+        .unwrap()
+        .get(0);
+
+    assert_eq!(u64::try_from(exact_issued).unwrap(), expected_issued);
+    assert_eq!(u64::try_from(exact_spent).unwrap(), expected_spent);
+    assert!(delta_count_before >= 4, "delta_count_before={delta_count_before}");
+
+    let compacted_partial = pool
+        .write(async |connection| {
+            database::queries::blind_signatures::compact_balance_deltas(
+                connection,
+                database::queries::blind_signatures::COMPACT_BATCH_ROWS_MIN,
+            )
+            .await
+        })
+        .await
+        .unwrap();
+    assert_eq!(compacted_partial, 1);
+
+    let delta_count_partial: i64 = client
+        .query_one(
+            "SELECT COUNT(*) FROM keyset_balance_deltas WHERE keyset_id = $1",
+            &[&*keyset.id()],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(delta_count_partial, delta_count_before - 1);
+
+    let balances_partial = pool
+        .read(async |connection| {
+            database::queries::blind_signatures::outstanding_by_keyset(connection).await
+        })
+        .await
+        .unwrap();
+    assert_eq!(balances_partial.len(), 1);
+    assert_eq!(balances_partial[0].issued_satoshis(), expected_issued);
+    assert_eq!(balances_partial[0].spent_satoshis(), expected_spent);
+
+    let compacted_full = pool
+        .write(async |connection| {
+            database::queries::blind_signatures::compact_balance_deltas(
+                connection,
+                database::queries::blind_signatures::COMPACT_BATCH_ROWS_MAX,
+            )
+            .await
+        })
+        .await
+        .unwrap();
+    assert_eq!(compacted_full, 1);
+
+    let delta_count_after: i64 = client
+        .query_one(
+            "SELECT COUNT(*) FROM keyset_balance_deltas WHERE keyset_id = $1",
+            &[&*keyset.id()],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(delta_count_after, 1);
+
+    let compacted_second = pool
+        .write(async |connection| {
+            database::queries::blind_signatures::compact_balance_deltas(
+                connection,
+                database::queries::blind_signatures::COMPACT_BATCH_ROWS_MAX,
+            )
+            .await
+        })
+        .await
+        .unwrap();
+    assert_eq!(compacted_second, 0);
+
+    let balances_after = pool
+        .read(async |connection| {
+            database::queries::blind_signatures::outstanding_by_keyset(connection).await
+        })
+        .await
+        .unwrap();
+    assert_eq!(balances_after.len(), 1);
+    assert_eq!(balances_after[0].issued_satoshis(), expected_issued);
+    assert_eq!(balances_after[0].spent_satoshis(), expected_spent);
+}
+
+#[tokio::test]
+async fn keyset_balance_deltas_guards_reject_illegal_mutations() {
+    let test_database = database::testing::test_database().await;
+    let pool_size = std::num::NonZeroU16::new(4).unwrap();
+    let (database, _close) = database_runtime::Database::build_with_budgeting(
+        test_database.database_url(),
+        database_runtime::PoolOptions::new("test", pool_size, CONNECTION_WAIT_MAX),
+        database::Budgeting::WhenScoped,
+    );
+    let pool = database.pool();
+
+    let seed = cashu::testing::seed();
+    let unit = cashu::Unit::parse("sat").unwrap();
+    let amount_8 = std::num::NonZeroU64::new(8).unwrap();
+    let secret_key = seed.derive_secret_key(unit, 0, amount_8).unwrap();
+    let mut public_keys = std::collections::BTreeMap::new();
+    public_keys.insert(amount_8, secret_key.public_key());
+    let keyset_keys = cashu::KeysetKeys::new(public_keys).unwrap();
+    let keyset_id = cashu::KeysetId::derive_v2(&keyset_keys, unit, 0, None);
+    let keyset_id_v2 = database::queries::keysets::KeysetIdV2::try_from(keyset_id).unwrap();
+    let keyset = pool
+        .write(async |connection| {
+            database::queries::keysets::create_initial(
+                connection,
+                keyset_id_v2,
+                database::queries::keysets::MintUnit::Sat,
+                database::queries::keysets::InputFeePartsPerThousand::ZERO,
+            )
+            .await
+        })
+        .await
+        .unwrap()
+        .unwrap();
+
+    let denomination = database::queries::Denomination::new(8).unwrap();
+    let blinding = cashu::Scalar::from_bytes(&[0x61_u8; cashu::SCALAR_BYTES]).unwrap();
+    let blinded = cashu::blind(b"guard-issued-sig", &blinding).unwrap();
+    let signed = cashu::sign_with_dleq(&secret_key, &blinded).unwrap();
+    let sig_batch = database::queries::NonEmptyBatch::try_from_vec(vec![
+        database::queries::blind_signatures::NewBlindSignature::new(
+            &keyset,
+            blinded,
+            denomination,
+            signed,
+        ),
+    ])
+    .unwrap();
+
+    let spent_secret =
+        database::queries::proofs::ProofSecret::try_from("guard-spent-proof".to_owned()).unwrap();
+    let spent_hashed = database::queries::proofs::HashedProofSecret::new(spent_secret).unwrap();
+    let spent_blinded = cashu::blind(b"guard-spent-proof", &blinding).unwrap();
+    let spent_signed = cashu::sign_with_dleq(&secret_key, &spent_blinded).unwrap();
+    let spent_sig =
+        cashu::unblind(&spent_signed.blinded_signature, &blinding, &secret_key.public_key())
+            .unwrap();
+    let spent_batch = database::queries::NonEmptyBatch::try_from_vec(vec![
+        database::queries::proofs::NewSpentProof {
+            secret: spent_hashed,
+            keyset_row_id: keyset.id(),
+            amount: denomination,
+            signature: spent_sig,
+            witness: None,
+        },
+    ])
+    .unwrap();
+
+    let quote_digest = database::queries::mint_quotes::QuoteDigest::from_uuidv7(
+        database::types::Uuidv7::new(database_runtime::testing::transaction_at(
+            time::OffsetDateTime::from_unix_timestamp(1_762_603_000).unwrap(),
+        )),
+    );
+    let database::queries::mint_quotes::Bolt11InvoiceKind::Fixed(invoice) =
+        database::queries::mint_quotes::Bolt11Invoice::new("lnbc80n1p0guardq".to_owned())
+            .unwrap()
+            .into_kind()
+    else {
+        panic!("expected fixed invoice");
+    };
+    let melt_request = database::queries::melt_quotes::MeltRequest::Fixed(invoice);
+    let melt_quote = pool
+        .write(async |connection| {
+            database::queries::melt_quotes::create(
+                connection,
+                quote_digest,
+                database::queries::keysets::MintUnit::Sat,
+                database::types::PositiveBigint::try_from(8).unwrap(),
+                database::types::NonNegativeBigint::try_from(0).unwrap(),
+                &melt_request,
+                database::queries::mint_quotes::PaymentHash::new([0xbb_u8; 32]),
+                connection.now().get() + std::time::Duration::from_mins(10),
+            )
+            .await
+        })
+        .await
+        .unwrap();
+
+    let pending_secret =
+        database::queries::proofs::ProofSecret::try_from("guard-pending-proof".to_owned()).unwrap();
+    let pending_hashed = database::queries::proofs::HashedProofSecret::new(pending_secret).unwrap();
+    let pending_proofs = [database::queries::proofs::NewSpentProof {
+        secret: pending_hashed,
+        keyset_row_id: keyset.id(),
+        amount: denomination,
+        signature: spent_sig,
+        witness: None,
+    }];
+
+    pool.write(async |connection| {
+        database::queries::blind_signatures::insert_batch(
+            connection,
+            &sig_batch,
+            database::queries::blind_signatures::SignatureQuote::Swap,
+            None,
+        )
+        .await?;
+        database::queries::proofs::insert_spent(connection, &spent_batch, None).await?;
+        database::queries::proofs::insert_pending(connection, melt_quote.id(), &pending_proofs)
+            .await
+    })
+    .await
+    .unwrap();
+
+    let (client, connection) =
+        tokio_postgres::connect(test_database.url(), tokio_postgres::NoTls).await.unwrap();
+    tokio::spawn(connection);
+
+    let alt_hashed = cashu::hash_to_curve(b"guard-alt-hashed-secret").unwrap();
+    let alt_hex = hex_encode(&alt_hashed.to_compressed_bytes());
+    let keyset_row_id = *keyset.id();
+
+    let refusals = [
+        (
+            "zero delta row",
+            format!(
+                "INSERT INTO keyset_balance_deltas (keyset_id, issued_satoshis, spent_satoshis)
+                 VALUES ({keyset_row_id}, 0, 0)"
+            ),
+            "keyset_balance_deltas_nonzero",
+        ),
+        (
+            "compaction batch_limit below 2",
+            "SELECT compact_keyset_balance_deltas(1)".to_owned(),
+            "compact_keyset_balance_deltas_batch_limit",
+        ),
+        (
+            "update blind_signatures",
+            "UPDATE blind_signatures SET amount = 16".to_owned(),
+            "blind_signatures_kept",
+        ),
+        (
+            "delete blind_signatures",
+            "DELETE FROM blind_signatures".to_owned(),
+            "blind_signatures_kept",
+        ),
+        (
+            "truncate blind_signatures",
+            "TRUNCATE blind_signatures".to_owned(),
+            "blind_signatures_kept",
+        ),
+        (
+            "unspend spent proof",
+            format!(
+                "UPDATE proofs SET spent_at = NULL, melt_quote_id = {}
+                 WHERE secret = 'guard-spent-proof'",
+                *melt_quote.id()
+            ),
+            "proofs_spent_kept",
+        ),
+        (
+            "mutate spent proof amount",
+            "UPDATE proofs SET amount = 16 WHERE secret = 'guard-spent-proof'".to_owned(),
+            "proofs_spent_kept",
+        ),
+        (
+            "mutate pending proof hashed_secret",
+            format!(
+                "UPDATE proofs SET hashed_secret = decode('{alt_hex}', 'hex'), spent_at = now()
+                 WHERE secret = 'guard-pending-proof'"
+            ),
+            "proofs_spent_kept",
+        ),
+        (
+            "delete spent proof",
+            "DELETE FROM proofs WHERE secret = 'guard-spent-proof'".to_owned(),
+            "proofs_spent_kept",
+        ),
+        ("truncate proofs with spent rows", "TRUNCATE proofs".to_owned(), "proofs_spent_kept"),
+    ];
+
+    for (label, statement, expected_constraint) in refusals {
+        let error = client.batch_execute(&statement).await.unwrap_err();
+        let db_error = error.as_db_error().unwrap_or_else(|| {
+            panic!("{label}: expected database error, got {error:?}");
+        });
+        assert_eq!(
+            db_error.code(),
+            &tokio_postgres::error::SqlState::CHECK_VIOLATION,
+            "{label}: unexpected sqlstate {db_error:?}"
+        );
+        assert_eq!(
+            db_error.constraint(),
+            Some(expected_constraint),
+            "{label}: unexpected constraint {db_error:?}"
+        );
+    }
+
+    let deleted_pending = pool
+        .write(async |connection| {
+            database::queries::proofs::delete_pending_by_melt_quote(connection, melt_quote.id())
+                .await
+        })
+        .await
+        .unwrap();
+    assert_eq!(deleted_pending, 1);
+
+    let balances = pool
+        .read(async |connection| {
+            database::queries::blind_signatures::outstanding_by_keyset(connection).await
+        })
+        .await
+        .unwrap();
+    assert_eq!(balances.len(), 1);
+    assert_eq!(balances[0].issued_satoshis(), 8);
+    assert_eq!(balances[0].spent_satoshis(), 8);
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &byte in bytes {
+        out.push(char::from(HEX[usize::from(byte >> 4)]));
+        out.push(char::from(HEX[usize::from(byte & 0x0f)]));
+    }
+    out
 }
