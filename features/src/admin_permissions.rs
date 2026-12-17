@@ -137,6 +137,41 @@ impl Rpc {
     }
 
     #[must_use]
+    pub const fn is_mutation(self) -> bool {
+        match self {
+            Self::WhoAmI
+            | Self::ListPasskeys
+            | Self::ListPermissions
+            | Self::ListCrons
+            | Self::ListPendingMelts
+            | Self::ListDeadMessages
+            | Self::ListKeysets
+            | Self::ListAdmins
+            | Self::GetSolvency
+            | Self::ListAdminLogs => false,
+            Self::SignIn
+            | Self::SignOut
+            | Self::ChangePassword
+            | Self::EnrolTotp
+            | Self::ConfirmTotp
+            | Self::RemoveTotp
+            | Self::BeginAddPasskey
+            | Self::FinishAddPasskey
+            | Self::RemovePasskey
+            | Self::BeginPasskeySignIn
+            | Self::FinishPasskeySignIn
+            | Self::BeginPasskeyStepUp
+            | Self::GrantPermission
+            | Self::RevokePermission
+            | Self::SetCronEnabled
+            | Self::RotateKeyset
+            | Self::ReconcileStuckMelt
+            | Self::ResolvePendingMelt
+            | Self::ReviveMessage => true,
+        }
+    }
+
+    #[must_use]
     pub fn named(name: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|rpc| rpc.name() == name)
     }
