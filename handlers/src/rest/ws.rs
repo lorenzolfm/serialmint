@@ -12,9 +12,13 @@ const NOTIFICATION_QUEUE_CAPACITY: usize = 256;
 
 const MESSAGE_BYTES_MAX: usize = 64 * 1024;
 
-const PING_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
+const PING_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
 
-const MISSED_PONGS_MAX: u8 = 2;
+const MISSED_PONGS_MAX: u8 = 3;
+
+const WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+const CLOSE_WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
 const SUBSCRIPTION_CHURN_BURST_MAX: u32 = 64;
 
@@ -29,6 +33,10 @@ const JSONRPC_INVALID_REQUEST: i32 = -32600;
 const JSONRPC_METHOD_NOT_FOUND: i32 = -32601;
 const JSONRPC_INVALID_PARAMS: i32 = -32602;
 const JSONRPC_INTERNAL_ERROR: i32 = -32603;
+const JSONRPC_RATE_LIMIT_EXCEEDED: i32 = -32001;
+const JSONRPC_SUBSCRIPTION_LIMIT_EXCEEDED: i32 = -32002;
+const JSONRPC_WATCHER_LIMIT_EXCEEDED: i32 = -32003;
+const JSONRPC_WATCH_CAPACITY_UNAVAILABLE: i32 = -32004;
 
 pub(crate) fn routes(
     draining: stop::Draining,
@@ -236,13 +244,19 @@ impl Drop for SubscriptionEntry {
 
 struct ActiveSubscriptions {
     entries: std::collections::HashMap<String, SubscriptionEntry>,
+    completed: std::collections::VecDeque<String>,
     watcher_count: usize,
     next_generation: u64,
 }
 
 impl ActiveSubscriptions {
     fn new() -> Self {
-        Self { entries: std::collections::HashMap::new(), watcher_count: 0, next_generation: 1 }
+        Self {
+            entries: std::collections::HashMap::new(),
+            completed: std::collections::VecDeque::new(),
+            watcher_count: 0,
+            next_generation: 1,
+        }
     }
 
     fn allocate_generation(&mut self) -> u64 {
@@ -254,6 +268,24 @@ impl ActiveSubscriptions {
         generation
     }
 
+    fn record_completed(&mut self, subscription_id: String) {
+        self.remove_completed(&subscription_id);
+        if self.completed.len() == SUBSCRIPTIONS_PER_CONNECTION_MAX {
+            drop(self.completed.pop_front());
+        }
+        self.completed.push_back(subscription_id);
+        assert!(self.completed.len() <= SUBSCRIPTIONS_PER_CONNECTION_MAX);
+    }
+
+    fn remove_completed(&mut self, subscription_id: &str) -> bool {
+        let Some(position) = self.completed.iter().position(|id| id == subscription_id) else {
+            return false;
+        };
+        let removed = self.completed.remove(position);
+        assert!(removed.is_some(), "completed position verified present must be removed");
+        true
+    }
+
     fn insert(
         &mut self,
         subscription_id: String,
@@ -262,6 +294,7 @@ impl ActiveSubscriptions {
     ) {
         let active_watchers = std::num::NonZeroUsize::new(handles.len())
             .unwrap_or_else(|| unreachable!("subscription entry must have at least one watcher"));
+        self.remove_completed(&subscription_id);
         self.watcher_count += active_watchers.get();
         assert!(self.watcher_count <= WATCHERS_PER_CONNECTION_MAX);
         assert!(
@@ -279,7 +312,7 @@ impl ActiveSubscriptions {
 
     fn remove(&mut self, subscription_id: &str) -> bool {
         let Some(entry) = self.entries.remove(subscription_id) else {
-            return false;
+            return self.remove_completed(subscription_id);
         };
         assert!(
             self.watcher_count >= entry.active_watchers.get(),
@@ -305,6 +338,7 @@ impl ActiveSubscriptions {
         } else {
             let removed = self.entries.remove(subscription_id);
             assert!(removed.is_some(), "entry verified present must be removed");
+            self.record_completed(subscription_id.to_owned());
         }
     }
 
@@ -405,12 +439,84 @@ fn proof_state_json(state: &features::swap::CheckedProofState) -> serde_json::Va
     .unwrap_or_else(|error| unreachable!("ProofStatePayload serialization cannot fail: {error}"))
 }
 
-async fn send_text(socket: &mut axum::extract::ws::WebSocket, text: String) -> bool {
-    socket.send(axum::extract::ws::Message::Text(text.into())).await.is_ok()
+trait WsSocket: Send {
+    fn recv(
+        &mut self,
+    ) -> impl Future<Output = Option<Result<axum::extract::ws::Message, axum::Error>>> + Send;
+
+    fn send(
+        &mut self,
+        message: axum::extract::ws::Message,
+    ) -> impl Future<Output = Result<(), axum::Error>> + Send;
 }
 
-async fn send_close(socket: &mut axum::extract::ws::WebSocket, reason: CloseReason) {
-    drop(socket.send(axum::extract::ws::Message::Close(Some(reason.into_frame()))).await);
+impl WsSocket for axum::extract::ws::WebSocket {
+    fn recv(
+        &mut self,
+    ) -> impl Future<Output = Option<Result<axum::extract::ws::Message, axum::Error>>> + Send {
+        Self::recv(self)
+    }
+
+    fn send(
+        &mut self,
+        message: axum::extract::ws::Message,
+    ) -> impl Future<Output = Result<(), axum::Error>> + Send {
+        Self::send(self, message)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct SocketTimeouts {
+    write: std::time::Duration,
+    close: std::time::Duration,
+    ping_interval: std::time::Duration,
+}
+
+impl SocketTimeouts {
+    const DEFAULT: Self =
+        Self { write: WRITE_TIMEOUT, close: CLOSE_WRITE_TIMEOUT, ping_interval: PING_INTERVAL };
+}
+
+async fn send_frame<S: WsSocket>(
+    socket: &mut S,
+    message: axum::extract::ws::Message,
+    timeout: std::time::Duration,
+    draining: Option<&stop::Draining>,
+) -> bool {
+    let send = tokio::time::timeout(timeout, socket.send(message));
+    let result = match draining {
+        Some(draining) => tokio::select! {
+            biased;
+            () = draining.begun() => return false,
+            result = send => result,
+        },
+        None => send.await,
+    };
+    matches!(result, Ok(Ok(())))
+}
+
+async fn send_text<S: WsSocket>(
+    socket: &mut S,
+    text: String,
+    timeout: std::time::Duration,
+    draining: &stop::Draining,
+) -> bool {
+    send_frame(socket, axum::extract::ws::Message::Text(text.into()), timeout, Some(draining)).await
+}
+
+async fn send_close<S: WsSocket>(
+    socket: &mut S,
+    reason: CloseReason,
+    timeout: std::time::Duration,
+    draining: Option<&stop::Draining>,
+) {
+    send_frame(
+        socket,
+        axum::extract::ws::Message::Close(Some(reason.into_frame())),
+        timeout,
+        draining,
+    )
+    .await;
 }
 
 async fn send_watcher_end(
@@ -430,15 +536,24 @@ async fn send_watcher_end(
     drop(sender.send(event).await);
 }
 
-async fn serve_socket(
-    mut socket: axum::extract::ws::WebSocket,
+async fn serve_socket<S: WsSocket>(
+    socket: S,
     state: crate::state::AppState,
     draining: stop::Draining,
+) {
+    serve_socket_with_timeouts(socket, state, draining, SocketTimeouts::DEFAULT).await;
+}
+
+async fn serve_socket_with_timeouts<S: WsSocket>(
+    mut socket: S,
+    state: crate::state::AppState,
+    draining: stop::Draining,
+    timeouts: SocketTimeouts,
 ) {
     let (notify_sender, mut notify_receiver) =
         tokio::sync::mpsc::channel::<WatcherEvent>(NOTIFICATION_QUEUE_CAPACITY);
     let mut subscriptions = ActiveSubscriptions::new();
-    let mut ping_interval = tokio::time::interval(PING_INTERVAL);
+    let mut ping_interval = tokio::time::interval(timeouts.ping_interval);
     ping_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let first_tick = ping_interval.tick().await;
     let mut idle_deadline = first_tick + features::watch::IDLE_MAX;
@@ -450,11 +565,12 @@ async fn serve_socket(
         tokio::select! {
             biased;
             () = draining.begun() => {
-                send_close(&mut socket, CloseReason::ServerDraining).await;
+                send_close(&mut socket, CloseReason::ServerDraining, timeouts.close, None).await;
                 return;
             },
             () = idle_sleep => {
-                send_close(&mut socket, CloseReason::IdleTimeout).await;
+                send_close(&mut socket, CloseReason::IdleTimeout, timeouts.close, Some(&draining))
+                    .await;
                 return;
             },
             event = notify_receiver.recv() => {
@@ -470,7 +586,7 @@ async fn serve_socket(
                             subscriptions.mark_watcher_finished(&subscription_id, generation);
                         }
                         idle_deadline = tokio::time::Instant::now() + features::watch::IDLE_MAX;
-                        if !send_text(&mut socket, text).await {
+                        if !send_text(&mut socket, text, timeouts.write, &draining).await {
                             return;
                         }
                     },
@@ -478,19 +594,25 @@ async fn serve_socket(
                         subscriptions.mark_watcher_finished(&subscription_id, generation);
                     },
                     WatcherEvent::CloseSocket(reason) => {
-                        send_close(&mut socket, reason).await;
+                        send_close(&mut socket, reason, timeouts.close, Some(&draining)).await;
                         return;
                     },
                 }
             },
             _ = ping_interval.tick() => {
                 if missed_pongs >= MISSED_PONGS_MAX {
-                    send_close(&mut socket, CloseReason::HeartbeatTimeout).await;
+                    send_close(
+                        &mut socket,
+                        CloseReason::HeartbeatTimeout,
+                        timeouts.close,
+                        Some(&draining),
+                    )
+                    .await;
                     return;
                 }
                 missed_pongs += 1;
                 let ping = axum::extract::ws::Message::Ping(axum::body::Bytes::new());
-                if socket.send(ping).await.is_err() {
+                if !send_frame(&mut socket, ping, timeouts.write, Some(&draining)).await {
                     return;
                 }
             },
@@ -500,6 +622,7 @@ async fn serve_socket(
                 };
                 match message {
                     axum::extract::ws::Message::Text(text) => {
+                        missed_pongs = 0;
                         let now = tokio::time::Instant::now();
                         idle_deadline = now + features::watch::IDLE_MAX;
                         let replies = handle_text_message(
@@ -512,13 +635,15 @@ async fn serve_socket(
                         )
                         .await;
                         for reply in replies {
-                            if !send_text(&mut socket, reply).await {
+                            if !send_text(&mut socket, reply, timeouts.write, &draining).await {
                                 return;
                             }
                         }
                     },
                     axum::extract::ws::Message::Ping(payload) => {
-                        if socket.send(axum::extract::ws::Message::Pong(payload)).await.is_err() {
+                        missed_pongs = 0;
+                        let pong = axum::extract::ws::Message::Pong(payload);
+                        if !send_frame(&mut socket, pong, timeouts.write, Some(&draining)).await {
                             return;
                         }
                     },
@@ -532,7 +657,7 @@ async fn serve_socket(
                             JSONRPC_INVALID_REQUEST,
                             "binary frames are not supported",
                         );
-                        if !send_text(&mut socket, reply).await {
+                        if !send_text(&mut socket, reply, timeouts.write, &draining).await {
                             return;
                         }
                     },
@@ -585,16 +710,16 @@ async fn handle_text_message(
             "method not found",
         )];
     };
-    if !throttle.try_take(now) {
-        return vec![serialize_error(
-            Some(request_id),
-            JSONRPC_INTERNAL_ERROR,
-            "rate limit exceeded",
-        )];
-    }
     let params = object.remove("params").unwrap_or(serde_json::Value::Null);
     match method {
         RequestMethod::Subscribe => {
+            if !throttle.try_take(now) {
+                return vec![serialize_error(
+                    Some(request_id),
+                    JSONRPC_RATE_LIMIT_EXCEEDED,
+                    "rate limit exceeded",
+                )];
+            }
             handle_subscribe(request_id, params, state, subscriptions, notify_sender).await
         },
         RequestMethod::Unsubscribe => handle_unsubscribe(request_id, params, subscriptions),
@@ -650,8 +775,8 @@ async fn handle_subscribe(
     if subscriptions.entries.len() >= SUBSCRIPTIONS_PER_CONNECTION_MAX {
         return vec![serialize_error(
             Some(id),
-            JSONRPC_INTERNAL_ERROR,
-            "subscription limit exceeded for connection",
+            JSONRPC_SUBSCRIPTION_LIMIT_EXCEEDED,
+            "active subscription limit exceeded",
         )];
     }
 
@@ -874,8 +999,8 @@ async fn subscribe<S: Subscription>(
     if subscriptions.exceeds_watcher_limit(parsed.len()) {
         return vec![serialize_error(
             Some(id),
-            JSONRPC_INTERNAL_ERROR,
-            "subscription limit exceeded for connection",
+            JSONRPC_WATCHER_LIMIT_EXCEEDED,
+            "active watcher limit exceeded",
         )];
     }
 
@@ -905,7 +1030,7 @@ async fn subscribe<S: Subscription>(
         Ok(features::watch::OpenedMany::Refused(_)) => {
             return vec![serialize_error(
                 Some(id),
-                JSONRPC_INTERNAL_ERROR,
+                JSONRPC_WATCH_CAPACITY_UNAVAILABLE,
                 "watch capacity unavailable",
             )];
         },
@@ -964,7 +1089,9 @@ async fn subscribe<S: Subscription>(
     assert!(handles.len() <= parsed_count);
     assert_ne!(replies.len(), 0);
     assert!(replies.len() <= 1 + parsed_count);
-    if !handles.is_empty() {
+    if handles.is_empty() {
+        subscriptions.record_completed(subscription_id);
+    } else {
         subscriptions.insert(subscription_id, generation, handles);
     }
     replies
@@ -1006,11 +1133,22 @@ mod tests {
     #[test]
     fn ws_constants_serializers_and_proof_state_formatting() {
         assert_eq!(super::MESSAGE_BYTES_MAX, 65_536);
+        assert_eq!(super::PING_INTERVAL, std::time::Duration::from_secs(30));
+        assert_eq!(super::MISSED_PONGS_MAX, 3);
+        assert_eq!(super::WRITE_TIMEOUT, std::time::Duration::from_secs(10));
+        assert_eq!(super::CLOSE_WRITE_TIMEOUT, std::time::Duration::from_secs(2));
+        assert_eq!(super::SocketTimeouts::DEFAULT.write, super::WRITE_TIMEOUT);
+        assert_eq!(super::SocketTimeouts::DEFAULT.close, super::CLOSE_WRITE_TIMEOUT);
+        assert_eq!(super::SocketTimeouts::DEFAULT.ping_interval, super::PING_INTERVAL);
         assert_eq!(super::JSONRPC_PARSE_ERROR, -32700);
         assert_eq!(super::JSONRPC_INVALID_REQUEST, -32600);
         assert_eq!(super::JSONRPC_METHOD_NOT_FOUND, -32601);
         assert_eq!(super::JSONRPC_INVALID_PARAMS, -32602);
         assert_eq!(super::JSONRPC_INTERNAL_ERROR, -32603);
+        assert_eq!(super::JSONRPC_RATE_LIMIT_EXCEEDED, -32001);
+        assert_eq!(super::JSONRPC_SUBSCRIPTION_LIMIT_EXCEEDED, -32002);
+        assert_eq!(super::JSONRPC_WATCHER_LIMIT_EXCEEDED, -32003);
+        assert_eq!(super::JSONRPC_WATCH_CAPACITY_UNAVAILABLE, -32004);
 
         assert_eq!(
             parse_reply(&super::serialize_ok(super::RequestId::Integer(7), "sub-1".to_owned())),
@@ -1159,16 +1297,20 @@ mod tests {
 
         subscriptions.mark_watcher_finished("sub-a", gen_a);
         assert_eq!(subscriptions.watcher_count, 3);
+        assert!(subscriptions.remove("sub-a"));
         assert!(!subscriptions.remove("sub-a"));
 
+        subscriptions.record_completed("sub-a".to_owned());
         let task_reused = tokio::spawn(std::future::pending::<()>());
         let gen_a_reused = subscriptions.allocate_generation();
         subscriptions.insert("sub-a".to_owned(), gen_a_reused, vec![task_reused.abort_handle()]);
         assert_eq!(subscriptions.watcher_count, 4);
+        assert!(!subscriptions.completed.iter().any(|id| id == "sub-a"));
         subscriptions.mark_watcher_finished("sub-a", gen_a);
         assert_eq!(subscriptions.watcher_count, 4);
         assert_eq!(subscriptions.entries["sub-a"].active_watchers.get(), 1);
         assert!(subscriptions.remove("sub-a"));
+        assert!(!subscriptions.remove("sub-a"));
         assert!(task_reused.await.unwrap_err().is_cancelled());
         assert_eq!(subscriptions.watcher_count, 3);
 
@@ -1182,6 +1324,11 @@ mod tests {
             assert!(task.await.unwrap_err().is_cancelled());
         }
         assert_eq!(subscriptions.watcher_count, 3);
+        assert_eq!(subscriptions.completed.len(), super::SUBSCRIPTIONS_PER_CONNECTION_MAX);
+        assert!(!subscriptions.remove("seq-0"));
+        assert!(subscriptions.remove("seq-1"));
+        assert!(!subscriptions.remove("seq-1"));
+        assert!(subscriptions.remove(&format!("seq-{}", super::SUBSCRIPTIONS_PER_CONNECTION_MAX)));
 
         subscriptions.watcher_count = 50;
         assert!(!subscriptions.exceeds_watcher_limit(50));
@@ -1607,11 +1754,11 @@ mod tests {
                 &sender,
             )
             .await;
-            assert_eq!(parse_reply(&reply[0])["error"]["code"], super::JSONRPC_INTERNAL_ERROR);
             assert_eq!(
-                parse_reply(&reply[0])["error"]["message"],
-                "subscription limit exceeded for connection"
+                parse_reply(&reply[0])["error"]["code"],
+                super::JSONRPC_WATCHER_LIMIT_EXCEEDED
             );
+            assert_eq!(parse_reply(&reply[0])["error"]["message"], "active watcher limit exceeded");
         }
         subscriptions.watcher_count = 0;
 
@@ -1638,10 +1785,13 @@ mod tests {
             &sender,
         )
         .await;
-        assert_eq!(parse_reply(&max_subs_reply[0])["error"]["code"], super::JSONRPC_INTERNAL_ERROR);
+        assert_eq!(
+            parse_reply(&max_subs_reply[0])["error"]["code"],
+            super::JSONRPC_SUBSCRIPTION_LIMIT_EXCEEDED
+        );
         assert_eq!(
             parse_reply(&max_subs_reply[0])["error"]["message"],
-            "subscription limit exceeded for connection"
+            "active subscription limit exceeded"
         );
     }
 
@@ -1902,7 +2052,10 @@ mod tests {
             &sender,
         )
         .await;
-        assert_eq!(parse_reply(&full_reply[0])["error"]["code"], super::JSONRPC_INTERNAL_ERROR);
+        assert_eq!(
+            parse_reply(&full_reply[0])["error"]["code"],
+            super::JSONRPC_WATCH_CAPACITY_UNAVAILABLE
+        );
         assert_eq!(parse_reply(&full_reply[0])["error"]["message"], "watch capacity unavailable");
         assert!(subscriptions.entries.is_empty());
         drop(held_one);
@@ -1958,6 +2111,70 @@ mod tests {
         assert_eq!(parse_reply(&unsub_mint[0])["result"]["status"], "OK");
         assert_eq!(subscriptions.watcher_count, 0);
         wait_for_permits(&state.mint_quote_watch, hundred).await;
+
+        let terminal_only_replies = super::handle_text_message(
+            &serde_json::json!({
+                "jsonrpc": "2.0",
+                "method": "subscribe",
+                "params": {
+                    "kind": "bolt11_mint_quote",
+                    "subId": "mint-terminal-only",
+                    "filters": [issued_mint_quote_id.unwrap().to_hyphenated_string()],
+                },
+                "id": 1030,
+            })
+            .to_string(),
+            now,
+            &state,
+            &mut subscriptions,
+            &mut throttle,
+            &sender,
+        )
+        .await;
+        assert_eq!(terminal_only_replies.len(), 2);
+        assert_eq!(parse_reply(&terminal_only_replies[0])["result"]["status"], "OK");
+        assert_eq!(parse_reply(&terminal_only_replies[1])["params"]["payload"]["state"], "ISSUED");
+        assert_eq!(subscriptions.watcher_count, 0);
+        assert!(subscriptions.entries.is_empty());
+
+        let unsub_terminal_only = super::handle_text_message(
+            &serde_json::json!({
+                "jsonrpc": "2.0",
+                "method": "unsubscribe",
+                "params": { "subId": "mint-terminal-only" },
+                "id": 1031,
+            })
+            .to_string(),
+            now,
+            &state,
+            &mut subscriptions,
+            &mut throttle,
+            &sender,
+        )
+        .await;
+        assert_eq!(parse_reply(&unsub_terminal_only[0])["result"]["status"], "OK");
+        assert_eq!(parse_reply(&unsub_terminal_only[0])["result"]["subId"], "mint-terminal-only");
+
+        let unsub_terminal_again = super::handle_text_message(
+            &serde_json::json!({
+                "jsonrpc": "2.0",
+                "method": "unsubscribe",
+                "params": { "subId": "mint-terminal-only" },
+                "id": 1032,
+            })
+            .to_string(),
+            now,
+            &state,
+            &mut subscriptions,
+            &mut throttle,
+            &sender,
+        )
+        .await;
+        assert_eq!(
+            parse_reply(&unsub_terminal_again[0])["error"]["code"],
+            super::JSONRPC_INVALID_PARAMS
+        );
+        assert_eq!(parse_reply(&unsub_terminal_again[0])["error"]["message"], "unknown subId");
 
         let missing_melt = "019e6d5a-2347-7000-8afa-051ae571f335".to_owned();
         let missing_melt_reply = super::handle_text_message(
@@ -2152,14 +2369,23 @@ mod tests {
             &sender,
         )
         .await;
-        assert_eq!(parse_reply(&throttled_sub[0])["error"]["code"], super::JSONRPC_INTERNAL_ERROR);
+        assert_eq!(
+            parse_reply(&throttled_sub[0])["error"]["code"],
+            super::JSONRPC_RATE_LIMIT_EXCEEDED
+        );
         assert_eq!(parse_reply(&throttled_sub[0])["error"]["message"], "rate limit exceeded");
 
-        let throttled_unsub = super::handle_text_message(
+        let active_gen = subscriptions.allocate_generation();
+        subscriptions.insert(
+            "active-while-throttled".to_owned(),
+            active_gen,
+            vec![tokio::spawn(std::future::pending::<()>()).abort_handle()],
+        );
+        let unthrottled_active_unsub = super::handle_text_message(
             &serde_json::json!({
                 "jsonrpc": "2.0",
                 "method": "unsubscribe",
-                "params": { "subId": "missing" },
+                "params": { "subId": "active-while-throttled" },
                 "id": 101,
             })
             .to_string(),
@@ -2170,11 +2396,57 @@ mod tests {
             &sender,
         )
         .await;
+        assert_eq!(parse_reply(&unthrottled_active_unsub[0])["result"]["status"], "OK");
         assert_eq!(
-            parse_reply(&throttled_unsub[0])["error"]["code"],
-            super::JSONRPC_INTERNAL_ERROR
+            parse_reply(&unthrottled_active_unsub[0])["result"]["subId"],
+            "active-while-throttled"
         );
-        assert_eq!(parse_reply(&throttled_unsub[0])["error"]["message"], "rate limit exceeded");
+
+        subscriptions.record_completed("completed-while-throttled".to_owned());
+        let unthrottled_completed_unsub = super::handle_text_message(
+            &serde_json::json!({
+                "jsonrpc": "2.0",
+                "method": "unsubscribe",
+                "params": { "subId": "completed-while-throttled" },
+                "id": 1011,
+            })
+            .to_string(),
+            now,
+            &state,
+            &mut subscriptions,
+            &mut throttle,
+            &sender,
+        )
+        .await;
+        assert_eq!(parse_reply(&unthrottled_completed_unsub[0])["result"]["status"], "OK");
+        assert_eq!(
+            parse_reply(&unthrottled_completed_unsub[0])["result"]["subId"],
+            "completed-while-throttled"
+        );
+
+        let missing_unsub_while_throttled = super::handle_text_message(
+            &serde_json::json!({
+                "jsonrpc": "2.0",
+                "method": "unsubscribe",
+                "params": { "subId": "missing" },
+                "id": 1012,
+            })
+            .to_string(),
+            now,
+            &state,
+            &mut subscriptions,
+            &mut throttle,
+            &sender,
+        )
+        .await;
+        assert_eq!(
+            parse_reply(&missing_unsub_while_throttled[0])["error"]["code"],
+            super::JSONRPC_INVALID_PARAMS
+        );
+        assert_eq!(
+            parse_reply(&missing_unsub_while_throttled[0])["error"]["message"],
+            "unknown subId"
+        );
 
         let unknown_while_throttled = super::handle_text_message(
             &serde_json::json!({
@@ -2236,11 +2508,11 @@ mod tests {
             .await;
             assert_eq!(
                 parse_reply(&two_distinct[0])["error"]["code"],
-                super::JSONRPC_INTERNAL_ERROR
+                super::JSONRPC_WATCHER_LIMIT_EXCEEDED
             );
             assert_eq!(
                 parse_reply(&two_distinct[0])["error"]["message"],
-                "subscription limit exceeded for connection"
+                "active watcher limit exceeded"
             );
 
             let two_identical = super::handle_text_message(
@@ -2264,7 +2536,7 @@ mod tests {
             .await;
             assert_eq!(
                 parse_reply(&two_identical[0])["error"]["code"],
-                super::JSONRPC_INTERNAL_ERROR
+                super::JSONRPC_WATCH_CAPACITY_UNAVAILABLE
             );
             assert_eq!(
                 parse_reply(&two_identical[0])["error"]["message"],
@@ -2485,5 +2757,313 @@ mod tests {
         .unwrap();
         assert_eq!(proof_payload["Y"], point.to_hex());
         assert_eq!(proof_payload["state"], "PENDING");
+    }
+
+    struct FakeSocket {
+        incoming:
+            tokio::sync::mpsc::UnboundedReceiver<Result<axum::extract::ws::Message, axum::Error>>,
+        outgoing: tokio::sync::mpsc::UnboundedSender<axum::extract::ws::Message>,
+        stall_send: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        send_started: Option<tokio::sync::mpsc::UnboundedSender<()>>,
+    }
+
+    impl super::WsSocket for FakeSocket {
+        async fn recv(&mut self) -> Option<Result<axum::extract::ws::Message, axum::Error>> {
+            self.incoming.recv().await
+        }
+
+        async fn send(&mut self, message: axum::extract::ws::Message) -> Result<(), axum::Error> {
+            if let Some(started) = &self.send_started {
+                let _ = started.send(());
+            }
+            if self.stall_send.load(std::sync::atomic::Ordering::SeqCst) {
+                std::future::pending::<()>().await;
+            }
+            self.outgoing.send(message).map_err(axum::Error::new)
+        }
+    }
+
+    #[tokio::test]
+    async fn subscribe_returns_internal_error_on_database_failure() {
+        let wait = database::WaitTimeout::new(std::time::Duration::from_millis(50)).unwrap();
+        let database = database::testing::pool(
+            "postgres://serialmint@127.0.0.1:1/serialmint",
+            std::num::NonZeroU16::MIN,
+            wait,
+        )
+        .unwrap();
+        let two = std::num::NonZeroUsize::new(2).unwrap();
+        let (state, _watches) = live_app_state(database, two);
+        let mut subscriptions = super::ActiveSubscriptions::new();
+        let mut throttle = super::SubscriptionThrottle::new();
+        let now = tokio::time::Instant::now();
+        let (sender, _receiver) = tokio::sync::mpsc::channel(8);
+
+        let point = cashu::hash_to_curve(b"ws-db-error-point").unwrap().to_hex();
+        let reply = super::handle_text_message(
+            &serde_json::json!({
+                "jsonrpc": "2.0",
+                "method": "subscribe",
+                "params": {
+                    "kind": "proof_state",
+                    "subId": "db-fail",
+                    "filters": [point],
+                },
+                "id": 1,
+            })
+            .to_string(),
+            now,
+            &state,
+            &mut subscriptions,
+            &mut throttle,
+            &sender,
+        )
+        .await;
+        assert_eq!(parse_reply(&reply[0])["error"]["code"], super::JSONRPC_INTERNAL_ERROR);
+        assert_eq!(parse_reply(&reply[0])["error"]["message"], "internal error");
+        assert!(subscriptions.entries.is_empty());
+        wait_for_permits(&state.proof_state_watch, two).await;
+    }
+
+    #[tokio::test]
+    async fn serve_socket_stalled_write_times_out_and_releases_watch_permits() {
+        let test_database = database::testing::test_database().await;
+        let wait = database::WaitTimeout::new(std::time::Duration::from_secs(10)).unwrap();
+        let database = database::testing::pool(
+            test_database.url(),
+            std::num::NonZeroU16::new(4).unwrap(),
+            wait,
+        )
+        .unwrap();
+        let two = std::num::NonZeroUsize::new(2).unwrap();
+        let (state, _watches) = live_app_state(database, two);
+
+        let tasks = stop::Tasks::new();
+        let (draining, _drain) = stop::Draining::within(&tasks);
+        let (in_tx, in_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (out_tx, mut out_rx) = tokio::sync::mpsc::unbounded_channel();
+        let stall_send = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let socket = FakeSocket {
+            incoming: in_rx,
+            outgoing: out_tx,
+            stall_send: std::sync::Arc::clone(&stall_send),
+            send_started: None,
+        };
+        let timeouts = super::SocketTimeouts {
+            write: std::time::Duration::from_millis(60),
+            close: std::time::Duration::from_millis(40),
+            ping_interval: std::time::Duration::from_millis(30),
+        };
+        let serve = tokio::spawn(super::serve_socket_with_timeouts(
+            socket,
+            state.clone(),
+            draining,
+            timeouts,
+        ));
+
+        let point_a = cashu::hash_to_curve(b"ws-stall-point-a").unwrap().to_hex();
+        let point_b = cashu::hash_to_curve(b"ws-stall-point-b").unwrap().to_hex();
+        in_tx
+            .send(Ok(axum::extract::ws::Message::Text(
+                serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "method": "subscribe",
+                    "params": {
+                        "kind": "proof_state",
+                        "subId": "stall-sub",
+                        "filters": [point_a, point_b],
+                    },
+                    "id": 1,
+                })
+                .to_string()
+                .into(),
+            )))
+            .unwrap();
+
+        let mut received_texts = 0_usize;
+        while received_texts < 3 {
+            let frame = tokio::time::timeout(std::time::Duration::from_secs(2), out_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            if matches!(frame, axum::extract::ws::Message::Text(_)) {
+                received_texts += 1;
+            }
+        }
+        let one = std::num::NonZeroUsize::new(1).unwrap();
+        assert!(matches!(
+            state.proof_state_watch.reserve_many(one),
+            Err(features::watch::Refused::Full)
+        ));
+
+        stall_send.store(true, std::sync::atomic::Ordering::SeqCst);
+        tokio::time::timeout(std::time::Duration::from_secs(1), serve).await.unwrap().unwrap();
+        wait_for_permits(&state.proof_state_watch, two).await;
+        drop(in_tx);
+    }
+
+    #[tokio::test]
+    async fn serve_socket_draining_cancels_blocked_write_and_bounds_close_timeout() {
+        let state = test_app_state();
+
+        let tasks = stop::Tasks::new();
+        let (draining, drain) = stop::Draining::within(&tasks);
+        let (_in_tx, in_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (out_tx, _out_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (started_tx, mut started_rx) = tokio::sync::mpsc::unbounded_channel();
+        let socket = FakeSocket {
+            incoming: in_rx,
+            outgoing: out_tx,
+            stall_send: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            send_started: Some(started_tx),
+        };
+        let timeouts = super::SocketTimeouts {
+            write: std::time::Duration::from_secs(10),
+            close: std::time::Duration::from_millis(50),
+            ping_interval: std::time::Duration::from_millis(10),
+        };
+        let serve = tokio::spawn(super::serve_socket_with_timeouts(
+            socket,
+            state.clone(),
+            draining,
+            timeouts,
+        ));
+        tokio::time::timeout(std::time::Duration::from_secs(1), started_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let drain_started = tokio::time::Instant::now();
+        drop(drain);
+        tokio::time::timeout(std::time::Duration::from_secs(1), serve).await.unwrap().unwrap();
+        assert!(drain_started.elapsed() < super::CLOSE_WRITE_TIMEOUT);
+
+        let tasks_close = stop::Tasks::new();
+        let (draining_close, drain_close) = stop::Draining::within(&tasks_close);
+        let (_in_tx_close, in_rx_close) = tokio::sync::mpsc::unbounded_channel();
+        let (out_tx_close, _out_rx_close) = tokio::sync::mpsc::unbounded_channel();
+        let (close_started_tx, mut close_started_rx) = tokio::sync::mpsc::unbounded_channel();
+        let socket_close = FakeSocket {
+            incoming: in_rx_close,
+            outgoing: out_tx_close,
+            stall_send: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            send_started: Some(close_started_tx),
+        };
+        let timeouts_close = super::SocketTimeouts {
+            write: std::time::Duration::from_secs(10),
+            close: std::time::Duration::from_millis(50),
+            ping_interval: std::time::Duration::from_secs(30),
+        };
+        let serve_close = tokio::spawn(super::serve_socket_with_timeouts(
+            socket_close,
+            state,
+            draining_close,
+            timeouts_close,
+        ));
+        let close_drain_started = tokio::time::Instant::now();
+        drop(drain_close);
+        tokio::time::timeout(std::time::Duration::from_secs(1), close_started_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(1), serve_close)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(close_drain_started.elapsed() < super::CLOSE_WRITE_TIMEOUT);
+    }
+
+    #[tokio::test]
+    async fn serve_socket_heartbeat_resets_missed_pongs_on_text_ping_and_pong() {
+        let state = test_app_state();
+        let tasks = stop::Tasks::new();
+        let (draining, _drain) = stop::Draining::within(&tasks);
+        let (in_tx, in_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (out_tx, mut out_rx) = tokio::sync::mpsc::unbounded_channel();
+        let socket = FakeSocket {
+            incoming: in_rx,
+            outgoing: out_tx,
+            stall_send: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            send_started: None,
+        };
+        let timeouts = super::SocketTimeouts {
+            write: std::time::Duration::from_millis(200),
+            close: std::time::Duration::from_millis(100),
+            ping_interval: std::time::Duration::from_millis(25),
+        };
+        let serve =
+            tokio::spawn(super::serve_socket_with_timeouts(socket, state, draining, timeouts));
+
+        for _ in 0..2 {
+            let frame = tokio::time::timeout(std::time::Duration::from_secs(1), out_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(matches!(frame, axum::extract::ws::Message::Ping(_)));
+        }
+        in_tx
+            .send(Ok(axum::extract::ws::Message::Text(
+                serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "method": "unsubscribe",
+                    "params": { "subId": "none" },
+                    "id": 1,
+                })
+                .to_string()
+                .into(),
+            )))
+            .unwrap();
+
+        let mut pings_after_text = 0_u8;
+        let mut saw_text_reply = false;
+        while pings_after_text < 2 || !saw_text_reply {
+            let frame = tokio::time::timeout(std::time::Duration::from_secs(1), out_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            match frame {
+                axum::extract::ws::Message::Ping(_) => pings_after_text += 1,
+                axum::extract::ws::Message::Text(_) => saw_text_reply = true,
+                other => panic!("unexpected frame after text liveness reset: {other:?}"),
+            }
+        }
+
+        in_tx
+            .send(Ok(axum::extract::ws::Message::Ping(axum::body::Bytes::from_static(b"hi"))))
+            .unwrap();
+        let mut pings_after_ping = 0_u8;
+        let mut saw_pong = false;
+        while pings_after_ping < 2 || !saw_pong {
+            let frame = tokio::time::timeout(std::time::Duration::from_secs(1), out_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            match frame {
+                axum::extract::ws::Message::Ping(_) => pings_after_ping += 1,
+                axum::extract::ws::Message::Pong(payload) => {
+                    assert_eq!(payload.as_ref(), b"hi");
+                    saw_pong = true;
+                },
+                other => panic!("unexpected frame after ping liveness reset: {other:?}"),
+            }
+        }
+
+        in_tx.send(Ok(axum::extract::ws::Message::Pong(axum::body::Bytes::new()))).unwrap();
+        let mut pings_before_close = 0_u8;
+        let close_frame = loop {
+            let frame = tokio::time::timeout(std::time::Duration::from_secs(1), out_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            match frame {
+                axum::extract::ws::Message::Ping(_) => pings_before_close += 1,
+                axum::extract::ws::Message::Close(Some(close)) => break close,
+                other => panic!("unexpected frame waiting for heartbeat close: {other:?}"),
+            }
+        };
+        assert_eq!(pings_before_close, super::MISSED_PONGS_MAX);
+        assert_eq!(close_frame.code, axum::extract::ws::close_code::AWAY);
+        assert_eq!(close_frame.reason.as_str(), "heartbeat timeout");
+        tokio::time::timeout(std::time::Duration::from_secs(1), serve).await.unwrap().unwrap();
+        drop(in_tx);
     }
 }

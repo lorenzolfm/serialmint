@@ -723,10 +723,28 @@ async fn nut17_websocket_streams_mint_quote_melt_quote_and_proof_state_updates()
         ))
         .await
         .unwrap();
+    let completed_unsubscribe = next_ws_json(&mut socket).await;
+    assert_eq!(completed_unsubscribe["result"]["status"], "OK");
+    assert_eq!(completed_unsubscribe["result"]["subId"], "sub-mint-1");
+    assert_eq!(completed_unsubscribe["id"], 5);
+
+    socket
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "method": "unsubscribe",
+                "params": { "subId": "sub-mint-1" },
+                "id": 50,
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
     let evicted_unsubscribe = next_ws_json(&mut socket).await;
     assert_eq!(evicted_unsubscribe["error"]["code"], -32602);
     assert_eq!(evicted_unsubscribe["error"]["message"], "unknown subId");
-    assert_eq!(evicted_unsubscribe["id"], 5);
+    assert_eq!(evicted_unsubscribe["id"], 50);
 
     let (status, active_quoted) = post_json(
         &served,
