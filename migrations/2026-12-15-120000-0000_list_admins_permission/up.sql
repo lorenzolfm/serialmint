@@ -1,13 +1,3 @@
-DROP FUNCTION pending_melt_fee_reserve_satoshis();
-
-DROP FUNCTION pending_melt_amount_satoshis();
-
-DROP FUNCTION paid_unminted_satoshis();
-
-DROP INDEX melt_quotes_pending_unpaid_sat;
-
-DROP INDEX mint_quotes_paid_unminted_sat;
-
 ALTER DOMAIN admin_permission_method
   DROP CONSTRAINT admin_permission_method_of_a_permissioned_rpc;
 
@@ -24,6 +14,7 @@ ALTER DOMAIN admin_permission_method
     '/cashu_mint.admin.v1.AdminService/ReviveMessage',
     '/cashu_mint.admin.v1.AdminService/ListKeysets',
     '/cashu_mint.admin.v1.AdminService/ListAdminLogs',
+    '/cashu_mint.admin.v1.AdminService/ListAdmins',
     '/serialmint.admin.v1.AdminService/GrantPermission',
     '/serialmint.admin.v1.AdminService/RevokePermission',
     '/serialmint.admin.v1.AdminService/ListPermissions',
@@ -34,5 +25,6 @@ ALTER DOMAIN admin_permission_method
     '/serialmint.admin.v1.AdminService/ListDeadMessages',
     '/serialmint.admin.v1.AdminService/ReviveMessage',
     '/serialmint.admin.v1.AdminService/ListKeysets',
-    '/serialmint.admin.v1.AdminService/ListAdminLogs'
+    '/serialmint.admin.v1.AdminService/ListAdminLogs',
+    '/serialmint.admin.v1.AdminService/ListAdmins'
   ));
