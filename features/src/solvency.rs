@@ -109,11 +109,19 @@ fn build_report(
 }
 
 pub async fn report(database: &database::Pool) -> Result<SolvencyReport, database::Error> {
-    let balances = database
-        .read(async |connection| {
-            database::queries::blind_signatures::outstanding_by_keyset(connection).await
+    let (compacted_keysets, balances) = database
+        .write(async |connection| {
+            let compacted_keysets = database::queries::blind_signatures::compact_balance_deltas(
+                connection,
+                database::queries::blind_signatures::COMPACT_BATCH_ROWS_MAX,
+            )
+            .await?;
+            let balances =
+                database::queries::blind_signatures::outstanding_by_keyset(connection).await?;
+            Ok((compacted_keysets, balances))
         })
         .await?;
+    tracing::debug!(compacted_keysets, "compacted keyset balance deltas");
     Ok(build_report(balances))
 }
 
@@ -202,11 +210,48 @@ mod tests {
             .await
             .unwrap();
 
+        let second_blinded = cashu::blind(b"solvency-unit-secret-2", &blinding).unwrap();
+        let second_signed =
+            cashu::sign_with_dleq(derived.secret_key(amount), &second_blinded).unwrap();
+        let second_signature = database::queries::blind_signatures::NewBlindSignature::new(
+            &initial,
+            second_blinded,
+            amount,
+            second_signed,
+        );
+        let second_batch =
+            database::queries::NonEmptyBatch::try_from_vec(vec![second_signature]).unwrap();
+        setup
+            .database
+            .write(async |connection| {
+                database::queries::blind_signatures::insert_batch(
+                    connection,
+                    &second_batch,
+                    database::queries::blind_signatures::SignatureQuote::Swap,
+                    None,
+                )
+                .await
+            })
+            .await
+            .unwrap();
+
         let report = crate::solvency::report(&setup.database).await.unwrap();
-        assert_eq!(report.total_outstanding_satoshis, 8);
+        assert_eq!(report.total_outstanding_satoshis, 16);
         assert_eq!(report.keysets.len(), 1);
-        assert_eq!(report.keysets[0].outstanding_satoshis, 8);
+        assert_eq!(report.keysets[0].outstanding_satoshis, 16);
         assert_eq!(report.ledger_anomalies, Vec::new());
+
+        let (client, connection) =
+            tokio_postgres::connect(setup.test_database.url(), tokio_postgres::NoTls)
+                .await
+                .unwrap();
+        tokio::spawn(connection);
+        let delta_rows: i64 = client
+            .query_one("SELECT COUNT(*) FROM keyset_balance_deltas", &[])
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(delta_rows, 1);
     }
 
     struct StubBalance(Result<u64, crate::solvency::ChannelBalanceError>);
