@@ -32,27 +32,12 @@ pub(crate) struct Endpoint(String);
 
 impl Endpoint {
     fn parse(value: &str) -> Result<Self, String> {
-        if value.is_empty()
-            || value.bytes().any(|byte| byte.is_ascii_whitespace() || byte.is_ascii_control())
-        {
-            return Err("expected host:port".to_owned());
-        }
-        if value.contains("://")
-            || value.contains('/')
-            || value.contains('?')
-            || value.contains('#')
-            || value.contains('@')
-        {
-            return Err("expected host:port without scheme, path, query, or userinfo".to_owned());
+        if value.contains('@') {
+            return Err("expected host:port without userinfo".to_owned());
         }
         let uri = format!("http://{value}")
             .parse::<tonic::transport::Uri>()
             .map_err(|error| format!("expected host:port: {error}"))?;
-        if uri.scheme_str() != Some("http")
-            || uri.path_and_query().is_some_and(|path| path.as_str() != "/")
-        {
-            return Err("expected host:port without scheme or path".to_owned());
-        }
         let Some(authority) = uri.authority() else {
             return Err("expected host:port".to_owned());
         };
@@ -2325,6 +2310,7 @@ mod tests {
             "localhost:99999",
             "http://localhost:50052",
             "https://127.0.0.1:50052",
+            "localhost:50052/",
             "localhost:50052/path",
             "localhost:50052?q=1",
             "localhost:50052#frag",
@@ -2332,6 +2318,7 @@ mod tests {
             "user:pass@localhost:50052",
             "::1:50052",
             "local host:50052",
+            "localhost:50052\n",
         ] {
             assert!(
                 crate::admin_cli::parse(&words(&["whoami", "--endpoint", invalid]))
