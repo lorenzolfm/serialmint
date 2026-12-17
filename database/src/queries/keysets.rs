@@ -461,7 +461,7 @@ impl Row {
     }
 }
 
-fn assert_one_active_per_unit(keysets: &[Keyset]) {
+fn assert_at_most_one_active_per_unit(keysets: &[Keyset]) {
     for unit in MintUnit::ALL {
         assert!(
             keysets.iter().filter(|keyset| keyset.unit() == unit && keyset.is_active()).count()
@@ -478,7 +478,7 @@ pub async fn list(connection: &mut crate::ReadConnection<'_>) -> Result<Vec<Keys
         .load_at_most(connection, KEYSET_COUNT_MAX.get())
         .await?;
     let keysets: Vec<Keyset> = rows.into_iter().map(Row::into_keyset).collect();
-    assert_one_active_per_unit(&keysets);
+    assert_at_most_one_active_per_unit(&keysets);
     Ok(keysets)
 }
 
@@ -542,7 +542,7 @@ pub async fn find_by_keyset_ids(
             keyset.keyset_id()
         );
     }
-    assert_one_active_per_unit(&keysets);
+    assert_at_most_one_active_per_unit(&keysets);
     Ok(keysets)
 }
 
@@ -574,7 +574,7 @@ pub async fn find_by_ids(
             *keyset.id()
         );
     }
-    assert_one_active_per_unit(&keysets);
+    assert_at_most_one_active_per_unit(&keysets);
     Ok(keysets)
 }
 
@@ -793,8 +793,9 @@ mod tests {
             cashu_id: sample_keyset_id(fill),
             unit: super::MintUnit::Sat,
             derivation_index: super::DerivationIndex::new(derivation_index).unwrap(),
-            input_fee_parts_per_thousand: super::InputFeePartsPerThousand::ZERO,
-            created_at: time::OffsetDateTime::UNIX_EPOCH,
+            input_fee_parts_per_thousand: super::InputFeePartsPerThousand::new(100).unwrap(),
+            created_at: time::OffsetDateTime::UNIX_EPOCH
+                + time::Duration::seconds(i64::from(derivation_index)),
         }
     }
 
@@ -803,9 +804,10 @@ mod tests {
     }
 
     fn deactivated_keyset(id: i32, fill: u8, derivation_index: u32) -> super::Keyset {
+        let core = sample_core(id, fill, derivation_index);
         super::Keyset::Deactivated(super::DeactivatedKeyset {
-            core: sample_core(id, fill, derivation_index),
-            deactivated_at: time::OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(1),
+            core,
+            deactivated_at: core.created_at + time::Duration::seconds(1),
         })
     }
 
@@ -815,7 +817,7 @@ mod tests {
         let active = super::ActiveKeyset { core };
         let deactivated = super::DeactivatedKeyset {
             core,
-            deactivated_at: time::OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(1),
+            deactivated_at: core.created_at + time::Duration::seconds(1),
         };
         for keyset in [super::Keyset::Active(active), super::Keyset::Deactivated(deactivated)] {
             assert_eq!(keyset.id(), core.id);
@@ -840,19 +842,22 @@ mod tests {
     }
 
     #[test]
-    fn assert_one_active_per_unit_allows_empty_single_and_mixed_slices() {
-        super::assert_one_active_per_unit(&[]);
-        super::assert_one_active_per_unit(&[active_keyset(1, 0xaa, 0)]);
-        super::assert_one_active_per_unit(&[
-            deactivated_keyset(1, 0xaa, 0),
-            active_keyset(2, 0xbb, 1),
-            deactivated_keyset(3, 0xcc, 2),
-        ]);
+    fn query_results_can_contain_zero_or_one_active_keyset_per_unit() {
+        let first = deactivated_keyset(1, 0xaa, 0);
+        let second = deactivated_keyset(2, 0xbb, 1);
+        let current = active_keyset(3, 0xcc, 2);
+        super::assert_at_most_one_active_per_unit(&[]);
+        super::assert_at_most_one_active_per_unit(&[first, second]);
+        super::assert_at_most_one_active_per_unit(&[current]);
+        super::assert_at_most_one_active_per_unit(&[first, current, second]);
     }
 
     #[test]
     #[should_panic = "keysets_one_active_per_unit: sat"]
-    fn assert_one_active_per_unit_panics_on_duplicate_active_keysets() {
-        super::assert_one_active_per_unit(&[active_keyset(1, 0xaa, 0), active_keyset(2, 0xbb, 1)]);
+    fn duplicate_active_keysets_for_the_same_unit_panic() {
+        super::assert_at_most_one_active_per_unit(&[
+            active_keyset(1, 0xaa, 0),
+            active_keyset(2, 0xbb, 1),
+        ]);
     }
 }
