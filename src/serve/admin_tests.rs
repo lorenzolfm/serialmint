@@ -112,7 +112,22 @@ async fn a_new_admin_changes_its_password_before_anything_else_then_signs_out() 
     assert!(signed_in.password_must_change);
     let token = signed_in.session_token;
     assert_eq!(token.len(), features::admin_sessions::TOKEN_TEXT_BYTES);
-    let refused = who_am_i(&mut client, &token).await;
+    let early = client
+        .who_am_i(with_token(crate::proto::admin::WhoAmIRequest {}, &token))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(early.password_must_change);
+    assert_eq!(uuid::Uuid::parse_str(&early.public_id).unwrap().get_version_num(), 7);
+    let refused = client
+        .list_permissions(with_token(
+            crate::proto::admin::ListPermissionsRequest {
+                public_id: early.public_id.clone(),
+                after: None,
+            },
+            &token,
+        ))
+        .await;
     let must_change = handlers::grpc::admin::MUST_CHANGE;
     assert_status(refused, tonic::Code::PermissionDenied, must_change, &[&token]);
     let change = crate::proto::admin::ChangePasswordRequest {
@@ -121,8 +136,14 @@ async fn a_new_admin_changes_its_password_before_anything_else_then_signs_out() 
         second_factor: NO_FACTOR_TO_CHANGE,
     };
     client.change_password(with_token(change, &token)).await.unwrap();
-    let public_id = who_am_i(&mut client, &token).await.unwrap();
-    assert_eq!(uuid::Uuid::parse_str(&public_id).unwrap().get_version_num(), 7);
+    let after_change = client
+        .who_am_i(with_token(crate::proto::admin::WhoAmIRequest {}, &token))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(!after_change.password_must_change);
+    let public_id = after_change.public_id;
+    assert_eq!(public_id, early.public_id);
     let signed_in = sign_in(&mut client, EMAIL, NEW).await.unwrap();
     assert!(!signed_in.password_must_change);
     let ended = who_am_i(&mut client, &token).await;
@@ -162,10 +183,13 @@ async fn who_am_i_of_a_session_last_seen_a_step_ago_sees_it_again() {
                 FROM earlier";
     assert_eq!(look.execute(back, &[]).await.unwrap(), 1);
 
-    let refused = who_am_i(&mut client, &token).await;
+    let early = client
+        .who_am_i(with_token(crate::proto::admin::WhoAmIRequest {}, &token))
+        .await
+        .unwrap()
+        .into_inner();
 
-    let must_change = handlers::grpc::admin::MUST_CHANGE;
-    assert_status(refused, tonic::Code::PermissionDenied, must_change, &[&token]);
+    assert!(early.password_must_change);
     let seen = "SELECT last_seen_at - created_at >= interval '2 minutes' FROM admin_sessions";
     assert!(look.query_one(seen, &[]).await.unwrap().get::<_, bool>(0));
 }
@@ -830,7 +854,7 @@ async fn each_method_of_the_service_writes_one_log_answered_with_its_code() {
         answered.push((None, format!("/{method}"), Some(code_of(&result))));
     }
 
-    assert_eq!(methods.len(), 25, "{methods:?}");
+    assert_eq!(methods.len(), 26, "{methods:?}");
     assert_eq!(logs(&served).await, answered);
     assert!(answered.iter().any(|(_, _, code)| *code != Some(0)), "{answered:?}");
 }
@@ -866,7 +890,7 @@ async fn each_method_that_takes_a_session_logs_the_session_of_its_token() {
         logged.push((named, path, Some(code_of(&result))));
     }
 
-    assert_eq!(methods.len(), 25, "{methods:?}");
+    assert_eq!(methods.len(), 26, "{methods:?}");
     assert_eq!(logs(&served).await, logged);
 }
 
@@ -934,7 +958,7 @@ async fn a_session_s_log_names_it_and_sign_in_s_and_a_bad_token_s_none() {
 
     let token = sign_in(&mut client, EMAIL, &password).await.unwrap().session_token;
     let session = Some(open_session_id(&served).await);
-    let must_change = who_am_i(&mut client, &token).await;
+    let identified = who_am_i(&mut client, &token).await;
     let other = who_am_i(&mut client, &"A".repeat(43)).await;
     let not_a_token = who_am_i(&mut client, "not a token").await;
     let signed_out =
@@ -946,14 +970,14 @@ async fn a_session_s_log_names_it_and_sign_in_s_and_a_bad_token_s_none() {
         logs(&served).await,
         [
             (None, path("SignIn"), Some(0)),
-            (session, path("WhoAmI"), Some(code_of(&must_change))),
+            (session, path("WhoAmI"), Some(code_of(&identified))),
             (None, path("WhoAmI"), Some(code_of(&other))),
             (None, path("WhoAmI"), Some(code_of(&not_a_token))),
             (session, path("SignOut"), Some(code_of(&signed_out))),
             (None, path("WhoAmI"), Some(code_of(&after))),
         ]
     );
-    assert_eq!(code_of(&must_change), 7);
+    assert_eq!(code_of(&identified), 0);
     assert_eq!(code_of(&signed_out), 0);
 }
 
@@ -1784,4 +1808,155 @@ async fn an_error_already_past_the_floor_answers_and_warns_that_it_was_late() {
         ["message=an admin call that failed took longer than the floor, so it answers now \
           floor_ms=1 late_ms"]
     );
+}
+
+#[tokio::test]
+async fn a_holder_cannot_revoke_its_own_permission_over_grpc() {
+    let served = crate::testing::Served::start().await.unwrap();
+    let mut client = client(&served.admin_url).await;
+    let first_token = changed_as(&served, &mut client, EMAIL).await;
+    let other_token = changed_as(&served, &mut client, OTHER).await;
+    let other_id = who_am_i(&mut client, &other_token).await.unwrap();
+    grant(&mut client, &first_token, &other_id, "RevokePermission").await.unwrap();
+
+    let revoke_method = path("RevokePermission");
+    let revoke_req = crate::proto::admin::RevokePermissionRequest {
+        public_id: other_id,
+        method: revoke_method.clone(),
+        proof: Some(crate::proto::admin::StepUpProof {
+            by: Some(crate::proto::admin::step_up_proof::By::Password(by_password(
+                NO_FACTOR_TO_STEP_UP,
+            ))),
+        }),
+    };
+    let refused = client.revoke_permission(with_token(revoke_req, &other_token)).await;
+
+    assert_status(
+        refused,
+        tonic::Code::InvalidArgument,
+        handlers::grpc::admin::OF_ONESELF,
+        &[NEW, &other_token],
+    );
+    let look = served.look().await.unwrap();
+    let live: i64 = look
+        .query_one(
+            "SELECT count(*) FROM admin_user_permissions
+             WHERE revoked_at IS NULL AND method = $1::text",
+            &[&revoke_method],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(live, 1);
+}
+
+#[tokio::test]
+async fn list_admins_enforces_permission_decrypts_emails_and_filters_active_only() {
+    let served = crate::testing::Served::start().await.unwrap();
+    let mut client = client(&served.admin_url).await;
+    let first_token = changed_as(&served, &mut client, "First@Example.com").await;
+    let second_token = changed_as(&served, &mut client, "Second@Example.com").await;
+    let first_id = who_am_i(&mut client, &first_token).await.unwrap();
+    let second_id = who_am_i(&mut client, &second_token).await.unwrap();
+
+    let forbidden = client
+        .list_admins(with_token(
+            crate::proto::admin::ListAdminsRequest { after: None, active_only: None },
+            &first_token,
+        ))
+        .await;
+    assert_status(
+        forbidden,
+        tonic::Code::PermissionDenied,
+        handlers::grpc::admin::FORBIDDEN,
+        &[&first_token],
+    );
+
+    let (database, close_pool) = database_runtime::Database::build(
+        served.test_database.database_url(),
+        crate::databases::COMMAND,
+    );
+    let email = features::admins::Email::try_from("first@example.com".to_owned()).unwrap();
+    let synced = database::within(
+        database::Budget::of(1),
+        features::admins::sync_permissions(
+            &database.pool(),
+            &blind_index::testing::indexes(),
+            &email,
+        ),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(synced, features::admins::SyncPermissionsOutcome::Synced { .. }));
+    let second_email = features::admins::Email::try_from("second@example.com".to_owned()).unwrap();
+    let deactivated = database::within(
+        database::Budget::of(1),
+        features::admin_sessions::deactivate(
+            &database.pool(),
+            &blind_index::testing::indexes(),
+            &second_email,
+        ),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(deactivated, features::admin_sessions::DeactivateOutcome::Deactivated));
+    close_pool.close();
+
+    let history = list(&mut client, &first_token, &first_id).await.unwrap();
+    let (initial, recovered) = history.split_first().unwrap();
+    assert!(matches!(
+        initial.granter,
+        Some(crate::proto::admin::permission::Granter::AtCreation(()))
+    ));
+    assert_eq!(
+        recovered.len() + 1,
+        database::queries::admin_user_permissions::PermissionMethod::ALL.len()
+    );
+    for grant in recovered {
+        assert!(matches!(grant.granter, Some(crate::proto::admin::permission::Granter::Host(()))));
+    }
+
+    for after in [0, -1, i64::from(i32::MAX) + 1] {
+        let bad_after = client
+            .list_admins(with_token(
+                crate::proto::admin::ListAdminsRequest { after: Some(after), active_only: None },
+                &first_token,
+            ))
+            .await;
+        assert_status(
+            bad_after,
+            tonic::Code::InvalidArgument,
+            "after: must be between 1 and 2147483647",
+            &[&first_token],
+        );
+    }
+
+    let all = client
+        .list_admins(with_token(
+            crate::proto::admin::ListAdminsRequest { after: None, active_only: None },
+            &first_token,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(all.next_after, None);
+    assert_eq!(all.admins.len(), 2);
+    assert_eq!(all.admins[0].public_id, first_id);
+    assert_eq!(all.admins[0].email, "First@Example.com");
+    assert!(all.admins[0].deactivated_at.is_none());
+    assert_eq!(all.admins[1].public_id, second_id);
+    assert_eq!(all.admins[1].email, "Second@Example.com");
+    assert!(all.admins[1].deactivated_at.is_some());
+
+    let active = client
+        .list_admins(with_token(
+            crate::proto::admin::ListAdminsRequest { after: None, active_only: Some(true) },
+            &first_token,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(active.admins.len(), 1);
+    assert_eq!(active.admins[0].public_id, first_id);
+    assert_eq!(active.admins[0].email, "First@Example.com");
 }

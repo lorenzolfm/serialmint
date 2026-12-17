@@ -380,7 +380,7 @@ async fn nut20_mint_quote_signature_nut11_p2pk_swap_and_melt_and_nut19_replays()
     assert_eq!(mismatched_melt["code"], 20006);
 }
 
-async fn wait_for_pay_outbox_idle(
+pub(super) async fn wait_for_pay_outbox_idle(
     served: &crate::testing::Served,
     lightning: &serialmint::lightning::FakeLightning,
     payment_hash: database::queries::mint_quotes::PaymentHash,

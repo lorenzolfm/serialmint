@@ -320,3 +320,51 @@ pub async fn public_ids(
     assert_eq!(found.len(), ids.len(), "every admin asked for exists");
     Ok(found)
 }
+
+pub const PAGE_ROWS: std::num::NonZeroU16 = std::num::NonZeroU16::new(100).unwrap();
+
+#[derive(Debug, Clone, diesel::deserialize::Queryable, diesel::expression::Selectable)]
+#[diesel(table_name = crate::schema::admin_users, check_for_backend(diesel::pg::Pg))]
+pub struct Listed {
+    pub id: crate::types::AdminUserId,
+    pub public_id: crate::types::Uuidv7,
+    pub email: crate::types::SealedBytea<EmailClass>,
+    pub created_at: time::OffsetDateTime,
+    pub deactivated_at: Option<time::OffsetDateTime>,
+}
+
+pub async fn list(
+    connection: &mut crate::ReadConnection<'_>,
+    after: Option<crate::types::AdminUserId>,
+    active_only: bool,
+) -> Result<crate::Page<Listed>, crate::Error> {
+    let mut query = crate::schema::admin_users::table
+        .select(Listed::as_select())
+        .order(crate::schema::admin_users::id.asc())
+        .into_boxed();
+    if let Some(after) = after {
+        query = query.filter(crate::schema::admin_users::id.gt(after));
+    }
+    if active_only {
+        query = query.filter(active());
+    }
+    let page: crate::Page<Listed> = query.load_page(connection, PAGE_ROWS).await?;
+    for pair in page.rows().windows(2) {
+        assert!(*pair[0].id < *pair[1].id, "{} {}", *pair[0].id, *pair[1].id);
+    }
+    if let Some(after) = after {
+        for admin in page.rows() {
+            assert!(*admin.id > *after, "{} after {}", *admin.id, *after);
+        }
+    }
+    if active_only {
+        for admin in page.rows() {
+            assert!(
+                admin.deactivated_at.is_none(),
+                "{}: active_only returned deactivated",
+                *admin.id
+            );
+        }
+    }
+    Ok(page)
+}
