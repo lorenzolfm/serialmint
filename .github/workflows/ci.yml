@@ -341,15 +341,54 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           IMAGE: ${{ steps.push.outputs.image }}
+          SHA: ${{ github.sha }}
         run: |
-          tip=$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)
-          if [ "$tip" = "$GITHUB_SHA" ]; then
-            docker tag "$IMAGE:sha-$GITHUB_SHA" "$IMAGE:main"
-            docker push "$IMAGE:main"
-            echo pushed-main=true >> "$GITHUB_OUTPUT"
+          set -o errexit -o nounset -o pipefail
+          if [[ ! "$SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::unexpected commit sha: ${SHA}" >&2
+            exit 1
+          fi
+          compare=$(gh api "repos/${GITHUB_REPOSITORY}/compare/${SHA}...main")
+          status=$(jq --raw-output '.status // empty' <<< "$compare")
+          promote=false
+          case "$status" in
+            identical)
+              promote=true
+              ;;
+            ahead)
+              site_only=$(
+                jq --raw-output '
+                  def is_site_path:
+                    type == "string" and
+                    (startswith("site/") or . == ".github/workflows/site.yml");
+                  (.files | type == "array") and
+                  (.files | length) > 0 and (.files | length) < 300 and
+                  all(.files[];
+                    (.filename | is_site_path) and
+                    (.previous_filename == null or (.previous_filename | is_site_path))
+                  )
+                ' <<< "$compare"
+              )
+              if [ "$site_only" = "true" ]; then
+                promote=true
+              else
+                echo "main has newer non-site commits ahead of ${SHA}; skipping :main promotion"
+              fi
+              ;;
+            behind | diverged)
+              echo "main is ${status} relative to ${SHA}; skipping :main promotion"
+              ;;
+            *)
+              echo "::error::unexpected compare status ${status} for ${SHA}...main" >&2
+              exit 1
+              ;;
+          esac
+          if [ "$promote" = "true" ]; then
+            docker tag "${IMAGE}:sha-${SHA}" "${IMAGE}:main"
+            docker push "${IMAGE}:main"
+            echo "pushed-main=true" >> "$GITHUB_OUTPUT"
           else
-            echo "$GITHUB_SHA is no longer the tip of main, so main stays where it is"
-            echo pushed-main=false >> "$GITHUB_OUTPUT"
+            echo "pushed-main=false" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Publish image summary
