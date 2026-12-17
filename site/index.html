@@ -1094,10 +1094,27 @@ UNIQUE keysets(unit, active)</code></pre>
             From clean checkout to running mint in <em>four steps.</em>
           </h2>
           <p class="section-lead">
-            The flake pins the Rust toolchain, PostgreSQL, and <code>dev</code> recipes. Steps 1
-            to 3 and tests work on any clean checkout; the rootless OCI image builds on Linux.
+            The flake pins the Rust toolchain, PostgreSQL, and <code>dev</code> recipes.
+            <code>nix run .#dev -- test</code> works on any clean checkout; booting the mint
+            requires a reachable LND node in <code>.env.override</code>.
           </p>
         </div>
+
+        <aside class="deploy-prereq" aria-label="Deployment prerequisites">
+          <div class="deploy-prereq-item">
+            <p class="deploy-prereq-title">Clean checkout (no LND)</p>
+            <p class="deploy-prereq-body">
+              Run <code>nix run .#dev -- test</code> against isolated Postgres.
+            </p>
+          </div>
+          <div class="deploy-prereq-item">
+            <p class="deploy-prereq-title">Live local mint (requires LND)</p>
+            <p class="deploy-prereq-body">
+              Set <code>LND_ENDPOINT</code>, <code>LND_TLS_CERT</code>, and
+              <code>LND_MACAROON</code> in <code>.env.override</code> before Step 02.
+            </p>
+          </div>
+        </aside>
 
         <ol class="workbench-grid">
           <li class="bench-step">
@@ -1129,6 +1146,7 @@ nix run .#dev -- up</code></pre>
             <div class="bench-head">
               <span class="bench-num">02</span>
               <h3 id="step-run-title">Boot the mint</h3>
+              <span class="bench-badge">Requires LND</span>
               <button
                 class="copy-btn"
                 type="button"
@@ -1144,9 +1162,9 @@ nix run .#dev -- up</code></pre>
             ><code id="cmd-run">DATABASE_URL="$(nix run .#dev -- database-url)" \
   nix run .#dev -- run</code></pre>
             <p class="bench-note">
-              Applies migrations, derives the initial keyset from <code>.env</code>, and binds
-              REST on <code>127.0.0.1:8080</code>, gRPC on <code>:50051</code>, and admin gRPC on
-              <code>:50052</code>.
+              Applies migrations, probes LND (<code>ListInvoices</code> and <code>GetInfo</code>)
+              from <code>.env.override</code>, and then binds REST on <code>127.0.0.1:8080</code>,
+              gRPC on <code>:50051</code>, and admin gRPC on <code>:50052</code>.
             </p>
           </li>
 
@@ -1169,10 +1187,8 @@ nix run .#dev -- up</code></pre>
             ><code id="cmd-curl">curl -s http://127.0.0.1:8080/v1/info | jq
 curl -s http://127.0.0.1:8080/v1/keys | jq</code></pre>
             <p class="bench-note">
-              For live Bolt11 minting, override <code>LND_ENDPOINT</code>,
-              <code>LND_TLS_CERT</code>, and <code>LND_MACAROON</code> in
-              <code>.env.override</code>. The server refuses tracked <code>.env</code> keys in
-              production.
+              Returns mint info and active keysets over the Cashu NUT-01/02 REST endpoints. The
+              server refuses tracked <code>.env</code> secret keys in production.
             </p>
           </li>
 
