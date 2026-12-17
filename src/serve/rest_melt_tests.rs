@@ -909,6 +909,7 @@ async fn admin_lists_pending_melts_revives_dead_pay_requested_and_expire_quotes_
         .unwrap()
         .into_inner();
     assert_eq!(pending_dead.melts.len(), 1);
+    assert_eq!(pending_dead.melts[0].dead_revivals, Some(0));
     assert_eq!(pending_dead.melts[0].pay_message_id, pending_list.melts[0].pay_message_id);
     assert_eq!(
         pending_dead.melts[0].outbox_state,
@@ -1396,11 +1397,12 @@ async fn reconcile_stuck_melt_enforces_auth_guards_and_resolves_fail_or_settle()
     let unauth = admin
         .reconcile_stuck_melt(crate::proto::admin::ReconcileStuckMeltRequest {
             id: 1,
+            expected_pay_message_id: 1,
             expected_payment_hash: "aa".repeat(32),
             reason: "test".to_owned(),
-            resolution: Some(crate::proto::admin::reconcile_stuck_melt_request::Resolution::Fail(
-                (),
-            )),
+            resolution: Some(
+                crate::proto::admin::reconcile_stuck_melt_request::Resolution::FailDeadRevivals(0),
+            ),
             proof: Some(crate::serve::rest_keysets_tests::password_proof(
                 crate::serve::rest_keysets_tests::NEW,
             )),
@@ -1414,10 +1416,13 @@ async fn reconcile_stuck_melt_enforces_auth_guards_and_resolves_fail_or_settle()
         .reconcile_stuck_melt(crate::serve::rest_keysets_tests::with_token(
             crate::proto::admin::ReconcileStuckMeltRequest {
                 id: 1,
+                expected_pay_message_id: 1,
                 expected_payment_hash: "aa".repeat(32),
                 reason: "test".to_owned(),
                 resolution: Some(
-                    crate::proto::admin::reconcile_stuck_melt_request::Resolution::Fail(()),
+                    crate::proto::admin::reconcile_stuck_melt_request::Resolution::FailDeadRevivals(
+                        0,
+                    ),
                 ),
                 proof: Some(crate::serve::rest_keysets_tests::password_proof(
                     crate::serve::rest_keysets_tests::NEW,
@@ -1470,21 +1475,17 @@ async fn reconcile_stuck_melt_enforces_auth_guards_and_resolves_fail_or_settle()
     .await;
     assert_eq!(status, axum::http::StatusCode::OK);
     let fail_quote_uuid = fail_quoted["quote"].as_str().unwrap().to_owned();
-    let (status, _) = post_json(
-        &served,
-        "/v1/melt/bolt11",
-        &serde_json::json!({
-            "quote": fail_quote_uuid,
-            "inputs": [{
-                "amount": 16,
-                "id": keyset_id,
-                "secret": fail_secret,
-                "C": fail_sig.to_hex(),
-            }],
-            "prefer_async": true,
-        }),
-    )
-    .await;
+    let fail_request = serde_json::json!({
+        "quote": fail_quote_uuid,
+        "inputs": [{
+            "amount": 16,
+            "id": keyset_id,
+            "secret": fail_secret,
+            "C": fail_sig.to_hex(),
+        }],
+        "prefer_async": true,
+    });
+    let (status, _) = post_json(&served, "/v1/melt/bolt11", &fail_request).await;
     assert_eq!(status, axum::http::StatusCode::OK);
 
     let pending = admin
@@ -1499,148 +1500,96 @@ async fn reconcile_stuck_melt_enforces_auth_guards_and_resolves_fail_or_settle()
     let fail_melt_id = pending.melts[0].id;
     assert_eq!(pending.melts[0].outbox_state, i32::from(crate::proto::admin::OutboxState::Live));
 
-    let bad_step_up = admin
-        .reconcile_stuck_melt(crate::serve::rest_keysets_tests::with_token(
+    let fail = crate::proto::admin::ReconcileStuckMeltRequest {
+        id: fail_melt_id,
+        expected_pay_message_id: pending.melts[0].pay_message_id,
+        expected_payment_hash: fail_hash.to_hex(),
+        reason: "verified failed on LND".to_owned(),
+        resolution: Some(
+            crate::proto::admin::reconcile_stuck_melt_request::Resolution::FailDeadRevivals(0),
+        ),
+        proof: Some(crate::serve::rest_keysets_tests::password_proof(
+            crate::serve::rest_keysets_tests::NEW,
+        )),
+    };
+    let wrong_hash = "00".repeat(32);
+    let cases = [
+        (
             crate::proto::admin::ReconcileStuckMeltRequest {
-                id: fail_melt_id,
-                expected_payment_hash: fail_hash.to_hex(),
-                reason: "bad password".to_owned(),
-                resolution: Some(
-                    crate::proto::admin::reconcile_stuck_melt_request::Resolution::Fail(()),
-                ),
                 proof: Some(crate::serve::rest_keysets_tests::password_proof("wrong password!")),
+                ..fail.clone()
             },
-            &operator_token,
-        ))
-        .await
-        .err()
-        .unwrap();
-    assert_eq!(bad_step_up.code(), tonic::Code::PermissionDenied);
-
-    let blank_reason = admin
-        .reconcile_stuck_melt(crate::serve::rest_keysets_tests::with_token(
+            tonic::Code::PermissionDenied,
+        ),
+        (
             crate::proto::admin::ReconcileStuckMeltRequest {
-                id: fail_melt_id,
-                expected_payment_hash: fail_hash.to_hex(),
                 reason: "   ".to_owned(),
-                resolution: Some(
-                    crate::proto::admin::reconcile_stuck_melt_request::Resolution::Fail(()),
-                ),
-                proof: Some(crate::serve::rest_keysets_tests::password_proof(
-                    crate::serve::rest_keysets_tests::NEW,
-                )),
+                ..fail.clone()
             },
-            &operator_token,
-        ))
-        .await
-        .err()
-        .unwrap();
-    assert_eq!(blank_reason.code(), tonic::Code::InvalidArgument);
-
-    let oversized_reason = admin
-        .reconcile_stuck_melt(crate::serve::rest_keysets_tests::with_token(
+            tonic::Code::InvalidArgument,
+        ),
+        (
             crate::proto::admin::ReconcileStuckMeltRequest {
-                id: fail_melt_id,
-                expected_payment_hash: fail_hash.to_hex(),
                 reason: "a".repeat(1025),
-                resolution: Some(
-                    crate::proto::admin::reconcile_stuck_melt_request::Resolution::Fail(()),
-                ),
-                proof: Some(crate::serve::rest_keysets_tests::password_proof(
-                    crate::serve::rest_keysets_tests::NEW,
-                )),
+                ..fail.clone()
             },
-            &operator_token,
-        ))
-        .await
-        .err()
-        .unwrap();
-    assert_eq!(oversized_reason.code(), tonic::Code::InvalidArgument);
-
-    let max_reason = admin
-        .reconcile_stuck_melt(crate::serve::rest_keysets_tests::with_token(
+            tonic::Code::InvalidArgument,
+        ),
+        (
             crate::proto::admin::ReconcileStuckMeltRequest {
-                id: fail_melt_id,
-                expected_payment_hash: "00".repeat(32),
                 reason: "a".repeat(1024),
-                resolution: Some(
-                    crate::proto::admin::reconcile_stuck_melt_request::Resolution::Fail(()),
-                ),
-                proof: Some(crate::serve::rest_keysets_tests::password_proof(
-                    crate::serve::rest_keysets_tests::NEW,
-                )),
+                expected_payment_hash: wrong_hash,
+                ..fail.clone()
             },
-            &operator_token,
-        ))
-        .await
-        .err()
-        .unwrap();
-    assert_eq!(max_reason.code(), tonic::Code::FailedPrecondition);
-
-    let wrong_hash = admin
-        .reconcile_stuck_melt(crate::serve::rest_keysets_tests::with_token(
+            tonic::Code::FailedPrecondition,
+        ),
+        (
             crate::proto::admin::ReconcileStuckMeltRequest {
-                id: fail_melt_id,
-                expected_payment_hash: "00".repeat(32),
-                reason: "wrong hash".to_owned(),
-                resolution: Some(
-                    crate::proto::admin::reconcile_stuck_melt_request::Resolution::Fail(()),
-                ),
-                proof: Some(crate::serve::rest_keysets_tests::password_proof(
-                    crate::serve::rest_keysets_tests::NEW,
-                )),
+                expected_pay_message_id: 0,
+                ..fail.clone()
             },
-            &operator_token,
-        ))
-        .await
-        .err()
-        .unwrap();
-    assert_eq!(wrong_hash.code(), tonic::Code::FailedPrecondition);
-
-    let live_outbox_fail = admin
-        .reconcile_stuck_melt(crate::serve::rest_keysets_tests::with_token(
+            tonic::Code::InvalidArgument,
+        ),
+        (
+            crate::proto::admin::ReconcileStuckMeltRequest { resolution: None, ..fail.clone() },
+            tonic::Code::InvalidArgument,
+        ),
+        (
             crate::proto::admin::ReconcileStuckMeltRequest {
-                id: fail_melt_id,
-                expected_payment_hash: fail_hash.to_hex(),
-                reason: "still live".to_owned(),
-                resolution: Some(
-                    crate::proto::admin::reconcile_stuck_melt_request::Resolution::Fail(()),
-                ),
-                proof: Some(crate::serve::rest_keysets_tests::password_proof(
-                    crate::serve::rest_keysets_tests::NEW,
-                )),
-            },
-            &operator_token,
-        ))
-        .await
-        .err()
-        .unwrap();
-    assert_eq!(live_outbox_fail.code(), tonic::Code::FailedPrecondition);
-
-    let wrong_preimage = admin
-        .reconcile_stuck_melt(crate::serve::rest_keysets_tests::with_token(
-            crate::proto::admin::ReconcileStuckMeltRequest {
-                id: fail_melt_id,
-                expected_payment_hash: fail_hash.to_hex(),
-                reason: "wrong preimage".to_owned(),
                 resolution: Some(
                     crate::proto::admin::reconcile_stuck_melt_request::Resolution::Settle(
                         crate::proto::admin::SettleStuckMelt {
                             preimage: "ff".repeat(32),
-                            fee_paid_satoshis: 0,
+                            fee_paid_satoshis: Some(0),
                         },
                     ),
                 ),
-                proof: Some(crate::serve::rest_keysets_tests::password_proof(
-                    crate::serve::rest_keysets_tests::NEW,
-                )),
+                ..fail.clone()
             },
+            tonic::Code::InvalidArgument,
+        ),
+    ];
+    for (request, code) in cases {
+        let status = admin
+            .reconcile_stuck_melt(crate::serve::rest_keysets_tests::with_token(
+                request,
+                &operator_token,
+            ))
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(status.code(), code, "{status}");
+    }
+    let live = admin
+        .reconcile_stuck_melt(crate::serve::rest_keysets_tests::with_token(
+            fail.clone(),
             &operator_token,
         ))
         .await
         .err()
         .unwrap();
-    assert_eq!(wrong_preimage.code(), tonic::Code::InvalidArgument);
+    assert_eq!(live.code(), tonic::Code::FailedPrecondition);
+    assert_eq!(live.message(), handlers::grpc::admin::MELT_DISPATCH_IN_PROGRESS);
 
     let client = served.look().await.unwrap();
     let dead_updated = client
@@ -1657,20 +1606,66 @@ async fn reconcile_stuck_melt_enforces_auth_guards_and_resolves_fail_or_settle()
         .unwrap();
     assert_eq!(dead_updated, 1);
 
+    for resolution in [
+        crate::proto::admin::reconcile_stuck_melt_request::Resolution::FailFinished(()),
+        crate::proto::admin::reconcile_stuck_melt_request::Resolution::FailExpired(()),
+        crate::proto::admin::reconcile_stuck_melt_request::Resolution::FailDeadRevivals(1),
+    ] {
+        let stale = crate::proto::admin::ReconcileStuckMeltRequest {
+            resolution: Some(resolution),
+            ..fail.clone()
+        };
+        let status = admin
+            .reconcile_stuck_melt(crate::serve::rest_keysets_tests::with_token(
+                stale,
+                &operator_token,
+            ))
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(status.code(), tonic::Code::FailedPrecondition);
+        assert_eq!(status.message(), handlers::grpc::admin::MELT_ATTEMPT_CHANGED);
+    }
+    for fee_paid_satoshis in [None, Some(u64::MAX)] {
+        let invalid = crate::proto::admin::ReconcileStuckMeltRequest {
+            resolution: Some(
+                crate::proto::admin::reconcile_stuck_melt_request::Resolution::Settle(
+                    crate::proto::admin::SettleStuckMelt {
+                        preimage: fail_preimage.to_hex(),
+                        fee_paid_satoshis,
+                    },
+                ),
+            ),
+            ..fail.clone()
+        };
+        let status = admin
+            .reconcile_stuck_melt(crate::serve::rest_keysets_tests::with_token(
+                invalid,
+                &operator_token,
+            ))
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(status.code(), tonic::Code::InvalidArgument);
+        assert!(status.message().contains("fee_paid_satoshis"));
+    }
+    let wrong_hash = crate::proto::admin::ReconcileStuckMeltRequest {
+        expected_payment_hash: "00".repeat(32),
+        ..fail.clone()
+    };
+    let status = admin
+        .reconcile_stuck_melt(crate::serve::rest_keysets_tests::with_token(
+            wrong_hash,
+            &operator_token,
+        ))
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(status.message(), handlers::grpc::admin::MELT_PAYMENT_HASH_MISMATCH);
     drop(
         admin
             .reconcile_stuck_melt(crate::serve::rest_keysets_tests::with_token(
-                crate::proto::admin::ReconcileStuckMeltRequest {
-                    id: fail_melt_id,
-                    expected_payment_hash: fail_hash.to_hex(),
-                    reason: "verified failed on LND".to_owned(),
-                    resolution: Some(
-                        crate::proto::admin::reconcile_stuck_melt_request::Resolution::Fail(()),
-                    ),
-                    proof: Some(crate::serve::rest_keysets_tests::password_proof(
-                        crate::serve::rest_keysets_tests::NEW,
-                    )),
-                },
+                fail.clone(),
                 &operator_token,
             ))
             .await
@@ -1693,6 +1688,57 @@ async fn reconcile_stuck_melt_enforces_auth_guards_and_resolves_fail_or_settle()
     .await;
     assert_eq!(status, axum::http::StatusCode::OK);
     assert_eq!(fail_quote_after["state"], "UNPAID");
+
+    let (status, _) = post_json(&served, "/v1/melt/bolt11", &fail_request).await;
+    assert_eq!(status, axum::http::StatusCode::OK);
+    let retried = admin
+        .list_pending_melts(crate::serve::rest_keysets_tests::with_token(
+            crate::proto::admin::ListPendingMeltsRequest { after: None },
+            &operator_token,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(retried.melts.len(), 1);
+    let current = &retried.melts[0];
+    assert_eq!(current.id, fail.id);
+    assert_eq!(current.payment_hash, fail.expected_payment_hash);
+    assert_ne!(current.pay_message_id, fail.expected_pay_message_id);
+    let finished = client
+        .execute("DELETE FROM outbox WHERE id = $1", &[&current.pay_message_id])
+        .await
+        .unwrap();
+    assert_eq!(finished, 1);
+    let stale = crate::proto::admin::ReconcileStuckMeltRequest {
+        resolution: Some(
+            crate::proto::admin::reconcile_stuck_melt_request::Resolution::FailFinished(()),
+        ),
+        ..fail.clone()
+    };
+    let status = admin
+        .reconcile_stuck_melt(crate::serve::rest_keysets_tests::with_token(
+            stale.clone(),
+            &operator_token,
+        ))
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(status.code(), tonic::Code::FailedPrecondition);
+    assert_eq!(status.message(), handlers::grpc::admin::MELT_ATTEMPT_CHANGED);
+    let retry = crate::proto::admin::ReconcileStuckMeltRequest {
+        expected_pay_message_id: current.pay_message_id,
+        reason: "verified retried attempt".to_owned(),
+        ..stale
+    };
+    drop(
+        admin
+            .reconcile_stuck_melt(crate::serve::rest_keysets_tests::with_token(
+                retry,
+                &operator_token,
+            ))
+            .await
+            .unwrap(),
+    );
 
     let settle_preimage = database::queries::melt_quotes::PaymentPreimage::new([0x32; 32]);
     let settle_hash = settle_preimage.payment_hash();
@@ -1748,13 +1794,14 @@ async fn reconcile_stuck_melt_enforces_auth_guards_and_resolves_fail_or_settle()
             .reconcile_stuck_melt(crate::serve::rest_keysets_tests::with_token(
                 crate::proto::admin::ReconcileStuckMeltRequest {
                     id: settle_melt_id,
+                    expected_pay_message_id: pending_settle.melts[0].pay_message_id,
                     expected_payment_hash: settle_hash.to_hex(),
                     reason: "verified paid on LND".to_owned(),
                     resolution: Some(
                         crate::proto::admin::reconcile_stuck_melt_request::Resolution::Settle(
                             crate::proto::admin::SettleStuckMelt {
                                 preimage: settle_preimage.to_hex(),
-                                fee_paid_satoshis: 1,
+                                fee_paid_satoshis: Some(1),
                             },
                         ),
                     ),
@@ -1812,15 +1859,14 @@ async fn reconcile_stuck_melt_enforces_auth_guards_and_resolves_fail_or_settle()
             !entry.request_body.windows(password_secret.len()).any(|w| w == password_secret),
             "step-up password leaked into admin log"
         );
+        if entry.response_code != Some(0) {
+            continue;
+        }
         if decoded.reason == "verified failed on LND" {
+            assert_eq!(decoded.expected_pay_message_id, fail.expected_pay_message_id);
             assert_eq!(decoded.id, fail_melt_id);
             assert_eq!(decoded.expected_payment_hash, fail_hash.to_hex());
-            assert!(
-                decoded.resolution
-                    == Some(
-                        crate::proto::admin::reconcile_stuck_melt_request::Resolution::Fail(())
-                    )
-            );
+            assert!(decoded.resolution == fail.resolution);
             saw_fail_log = true;
         }
         if decoded.reason == "verified paid on LND" {
@@ -1830,8 +1876,8 @@ async fn reconcile_stuck_melt_enforces_auth_guards_and_resolves_fail_or_settle()
                 decoded.resolution
                     == Some(crate::proto::admin::reconcile_stuck_melt_request::Resolution::Settle(
                         crate::proto::admin::SettleStuckMelt {
-                            preimage: settle_preimage.to_hex(),
-                            fee_paid_satoshis: 1,
+                            preimage: String::new(),
+                            fee_paid_satoshis: Some(1),
                         },
                     ))
             );

@@ -227,13 +227,31 @@ impl Kept for crate::proto::admin::ListPendingMeltsRequest {
 
 impl Kept for crate::proto::admin::ReconcileStuckMeltRequest {
     fn kept(&self) -> Self {
-        let Self { id, expected_payment_hash, reason, resolution, proof } = self;
+        let Self { id, expected_pay_message_id, expected_payment_hash, reason, resolution, proof } =
+            self;
+        let resolution = resolution.as_ref().map(|choice| match choice {
+            crate::proto::admin::reconcile_stuck_melt_request::Resolution::Settle(settle) => {
+                let crate::proto::admin::SettleStuckMelt { preimage, fee_paid_satoshis } = settle;
+                crate::proto::admin::reconcile_stuck_melt_request::Resolution::Settle(
+                    crate::proto::admin::SettleStuckMelt {
+                        preimage: blank(preimage),
+                        fee_paid_satoshis: *fee_paid_satoshis,
+                    },
+                )
+            },
+            crate::proto::admin::reconcile_stuck_melt_request::Resolution::FailDeadRevivals(_)
+            | crate::proto::admin::reconcile_stuck_melt_request::Resolution::FailExpired(())
+            | crate::proto::admin::reconcile_stuck_melt_request::Resolution::FailFinished(()) => {
+                choice.clone()
+            },
+        });
         let proof = proof.as_ref().map(kept_proof);
         Self {
             id: *id,
+            expected_pay_message_id: *expected_pay_message_id,
             expected_payment_hash: expected_payment_hash.clone(),
             reason: reason.clone(),
-            resolution: resolution.clone(),
+            resolution,
             proof,
         }
     }
@@ -435,12 +453,13 @@ mod tests {
         };
         assert!(rotate.kept() == rotate, "RotateKeyset keeps the assertion");
         let reconcile = crate::proto::admin::ReconcileStuckMeltRequest {
+            expected_pay_message_id: 17,
             id: 42,
             expected_payment_hash: "aa".repeat(32),
             reason: "verified on LND".to_owned(),
-            resolution: Some(crate::proto::admin::reconcile_stuck_melt_request::Resolution::Fail(
-                (),
-            )),
+            resolution: Some(
+                crate::proto::admin::reconcile_stuck_melt_request::Resolution::FailFinished(()),
+            ),
             proof,
         };
         assert!(reconcile.kept() == reconcile, "ReconcileStuckMelt keeps the assertion");
@@ -930,11 +949,11 @@ mod tests {
     fn a_kept_stuck_melt_reconciliation_holds_its_fields_and_no_password_or_code() {
         let resolutions = [
             None,
-            Some(crate::proto::admin::reconcile_stuck_melt_request::Resolution::Fail(())),
+            Some(crate::proto::admin::reconcile_stuck_melt_request::Resolution::FailFinished(())),
             Some(crate::proto::admin::reconcile_stuck_melt_request::Resolution::Settle(
                 crate::proto::admin::SettleStuckMelt {
                     preimage: "cc".repeat(32),
-                    fee_paid_satoshis: 3,
+                    fee_paid_satoshis: Some(3),
                 },
             )),
         ];
@@ -963,6 +982,7 @@ mod tests {
                 ),
             ] {
                 let reconcile = crate::proto::admin::ReconcileStuckMeltRequest {
+                    expected_pay_message_id: 17,
                     id: 99,
                     expected_payment_hash: "aa".repeat(32),
                     reason: "checked LND lookup".to_owned(),
@@ -977,11 +997,25 @@ mod tests {
                     }),
                 };
                 let kept = reconcile.kept();
+                let expected_resolution = match &resolution {
+                    Some(
+                        crate::proto::admin::reconcile_stuck_melt_request::Resolution::Settle(_),
+                    ) => {
+                        Some(crate::proto::admin::reconcile_stuck_melt_request::Resolution::Settle(
+                            crate::proto::admin::SettleStuckMelt {
+                                preimage: String::new(),
+                                fee_paid_satoshis: Some(3),
+                            },
+                        ))
+                    },
+                    other => other.clone(),
+                };
                 let expected = crate::proto::admin::ReconcileStuckMeltRequest {
+                    expected_pay_message_id: 17,
                     id: 99,
                     expected_payment_hash: "aa".repeat(32),
                     reason: "checked LND lookup".to_owned(),
-                    resolution: resolution.clone(),
+                    resolution: expected_resolution,
                     proof: Some(crate::proto::admin::StepUpProof {
                         by: Some(crate::proto::admin::step_up_proof::By::Password(
                             crate::proto::admin::PasswordProof {
@@ -1131,11 +1165,12 @@ mod tests {
         check(
             "ReconcileStuckMelt",
             &crate::proto::admin::ReconcileStuckMeltRequest {
+                expected_pay_message_id: 17,
                 id: 7,
                 expected_payment_hash: "aa".repeat(32),
                 reason: "verified failed on LND".to_owned(),
                 resolution: Some(
-                    crate::proto::admin::reconcile_stuck_melt_request::Resolution::Fail(()),
+                    crate::proto::admin::reconcile_stuck_melt_request::Resolution::FailFinished(()),
                 ),
                 proof: Some(crate::proto::admin::StepUpProof {
                     by: Some(crate::proto::admin::step_up_proof::By::Password(
@@ -1154,6 +1189,7 @@ mod tests {
         check(
             "ReconcileStuckMelt",
             &crate::proto::admin::ReconcileStuckMeltRequest {
+                expected_pay_message_id: 17,
                 id: 8,
                 expected_payment_hash: "bb".repeat(32),
                 reason: "verified paid on LND".to_owned(),
@@ -1161,7 +1197,7 @@ mod tests {
                     crate::proto::admin::reconcile_stuck_melt_request::Resolution::Settle(
                         crate::proto::admin::SettleStuckMelt {
                             preimage: "cc".repeat(32),
-                            fee_paid_satoshis: 3,
+                            fee_paid_satoshis: Some(3),
                         },
                     ),
                 ),

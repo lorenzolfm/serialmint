@@ -142,7 +142,7 @@ melts and dead outbox messages over the admin gRPC API:
 | Command | Purpose |
 | --- | --- |
 | `serialmint admin melts list-pending` | List pending melts with outbox ID and state. |
-| `serialmint admin melts reconcile` | Step-up settle or fail a stuck melt with `--reason`. |
+| `serialmint admin melts reconcile` | Settle or unlock a verified attempt with step-up. |
 | `serialmint admin messages list-dead` | List dead outbox messages (`--address` filter). |
 | `serialmint admin messages revive <id>` | Revive a dead outbox message for retry. |
 

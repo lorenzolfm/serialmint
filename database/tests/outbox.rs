@@ -1752,6 +1752,24 @@ async fn a_revived_message_waits_under_its_id_with_its_error_and_a_fresh_round_o
     assert_eq!(setup.dead(None, None).await.unwrap().messages, []);
 
     die(5_000).await;
+    let observed = setup
+        .database
+        .write(async |connection| {
+            let states = database::queries::outbox::message_states(connection, &[id]).await?;
+            let locked =
+                database::queries::outbox::message_state_for_update(connection, id).await?;
+            assert_eq!(states.get(&id), Some(&locked));
+            let conflict = setup
+                .client
+                .query_one("SELECT id FROM outbox WHERE id = $1 FOR NO KEY UPDATE NOWAIT", &[&*id])
+                .await
+                .unwrap_err();
+            assert_eq!(conflict.code(), Some(&tokio_postgres::error::SqlState::LOCK_NOT_AVAILABLE));
+            Ok(locked)
+        })
+        .await
+        .unwrap();
+    assert_eq!(observed, database::queries::outbox::MessageState::Dead { revivals: 1 });
     let row = setup.row(id).await.unwrap();
     assert_eq!((row.attempts, row.dead_at, row.revivals), (2, Some(6_000), 1));
     assert_eq!(
@@ -1895,18 +1913,20 @@ async fn the_dead_are_listed_in_order_a_hundred_at_a_time_with_their_last_error(
     );
     let (first_state, live_state, finished_state, expired_state) = setup
         .database
-        .read(async move |connection| {
-            let dead_state = database::queries::outbox::message_state(connection, first).await?;
-            let live_state = database::queries::outbox::message_state(connection, live).await?;
+        .write(async move |connection| {
+            let dead_state =
+                database::queries::outbox::message_state_for_update(connection, first).await?;
+            let live_state =
+                database::queries::outbox::message_state_for_update(connection, live).await?;
             let finished_state =
-                database::queries::outbox::message_state(connection, finished).await?;
+                database::queries::outbox::message_state_for_update(connection, finished).await?;
             let expired_state =
-                database::queries::outbox::message_state(connection, expiring).await?;
+                database::queries::outbox::message_state_for_update(connection, expiring).await?;
             Ok((dead_state, live_state, finished_state, expired_state))
         })
         .await
         .unwrap();
-    assert_eq!(first_state, database::queries::outbox::MessageState::Dead);
+    assert_eq!(first_state, database::queries::outbox::MessageState::Dead { revivals: 0 });
     assert_eq!(live_state, database::queries::outbox::MessageState::Live);
     assert_eq!(finished_state, database::queries::outbox::MessageState::Finished);
     assert_eq!(expired_state, database::queries::outbox::MessageState::Expired);
@@ -2669,7 +2689,7 @@ async fn message_states_returns_states_for_empty_live_dead_expired_and_finished_
         .unwrap();
     let expected = std::collections::BTreeMap::from([
         (live_id, database::queries::outbox::MessageState::Live),
-        (dead_id, database::queries::outbox::MessageState::Dead),
+        (dead_id, database::queries::outbox::MessageState::Dead { revivals: 0 }),
         (expired_id, database::queries::outbox::MessageState::Expired),
         (finished_id, database::queries::outbox::MessageState::Finished),
     ]);

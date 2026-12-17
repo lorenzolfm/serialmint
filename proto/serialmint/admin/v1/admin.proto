@@ -328,6 +328,7 @@ message PendingMelt {
   google.protobuf.Timestamp expires_at = 8;
   int64 pay_message_id = 9;
   OutboxState outbox_state = 10;
+  optional uint32 dead_revivals = 11;
 }
 
 message ListPendingMeltsResponse {
@@ -337,18 +338,22 @@ message ListPendingMeltsResponse {
 
 message SettleStuckMelt {
   string preimage = 1;
-  uint64 fee_paid_satoshis = 2;
+  optional uint64 fee_paid_satoshis = 2;
 }
 
 message ReconcileStuckMeltRequest {
+  reserved 5;
   int64 id = 1;
   string expected_payment_hash = 2;
   string reason = 3;
   oneof resolution {
     SettleStuckMelt settle = 4;
-    google.protobuf.Empty fail = 5;
+    uint32 fail_dead_revivals = 8;
+    google.protobuf.Empty fail_expired = 9;
+    google.protobuf.Empty fail_finished = 10;
   }
   StepUpProof proof = 6;
+  int64 expected_pay_message_id = 7;
 }
 
 message ReconcileStuckMeltResponse {}

@@ -1400,7 +1400,7 @@ struct DeadRow {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MessageState {
     Live,
-    Dead,
+    Dead { revivals: u32 },
     Expired,
     Finished,
 }
@@ -1410,46 +1410,36 @@ pub const MESSAGE_STATES_MAX: std::num::NonZeroU16 = std::num::NonZeroU16::new(1
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
 #[diesel(table_name = crate::schema::outbox, check_for_backend(diesel::pg::Pg))]
 struct MessageStateRow {
-    dead_at: Option<time::OffsetDateTime>,
-    expired_at: Option<time::OffsetDateTime>,
-}
-
-#[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
-#[diesel(table_name = crate::schema::outbox, check_for_backend(diesel::pg::Pg))]
-struct IdentifiedMessageStateRow {
     id: MessageId,
     dead_at: Option<time::OffsetDateTime>,
     expired_at: Option<time::OffsetDateTime>,
+    revivals: crate::types::NonNegativeInteger,
 }
 
-fn state_of(
-    id: MessageId,
-    dead_at: Option<time::OffsetDateTime>,
-    expired_at: Option<time::OffsetDateTime>,
-) -> MessageState {
-    match (dead_at, expired_at) {
-        (None, None) => MessageState::Live,
-        (Some(_), None) => MessageState::Dead,
-        (None, Some(_)) => MessageState::Expired,
-        (Some(_), Some(_)) => {
-            unreachable!("{id:?}: outbox_state CHECK forbids dead_at and expired_at together")
-        },
+impl MessageStateRow {
+    fn state(&self) -> MessageState {
+        match (self.dead_at, self.expired_at) {
+            (None, None) => MessageState::Live,
+            (Some(_), None) => MessageState::Dead { revivals: (*self.revivals).unsigned_abs() },
+            (None, Some(_)) => MessageState::Expired,
+            (Some(_), Some(_)) => {
+                unreachable!("{:?}: outbox_state forbids dead_at and expired_at together", self.id)
+            },
+        }
     }
 }
 
-pub async fn message_state(
-    connection: &mut crate::ReadConnection<'_>,
+pub async fn message_state_for_update(
+    connection: &mut crate::WriteConnection<'_>,
     id: MessageId,
 ) -> Result<MessageState, crate::Error> {
     let found: Option<MessageStateRow> = crate::schema::outbox::table
         .find(id)
+        .for_update()
         .select(MessageStateRow::as_select())
         .load_at_most_one(connection)
         .await?;
-    Ok(match found {
-        None => MessageState::Finished,
-        Some(MessageStateRow { dead_at, expired_at }) => state_of(id, dead_at, expired_at),
-    })
+    Ok(found.as_ref().map_or(MessageState::Finished, MessageStateRow::state))
 }
 
 pub async fn message_states(
@@ -1466,13 +1456,13 @@ pub async fn message_states(
     }
     let mut states: std::collections::BTreeMap<MessageId, MessageState> =
         ids.iter().copied().map(|id| (id, MessageState::Finished)).collect();
-    let rows: Vec<IdentifiedMessageStateRow> = crate::schema::outbox::table
+    let rows: Vec<MessageStateRow> = crate::schema::outbox::table
         .filter(crate::schema::outbox::id.eq_any(ids))
-        .select(IdentifiedMessageStateRow::as_select())
+        .select(MessageStateRow::as_select())
         .load_at_most(connection, MESSAGE_STATES_MAX.get())
         .await?;
     for row in rows {
-        let state = state_of(row.id, row.dead_at, row.expired_at);
+        let state = row.state();
         let previous = states.insert(row.id, state);
         assert!(previous.is_some(), "{:?}: returned row was not requested", row.id);
     }
