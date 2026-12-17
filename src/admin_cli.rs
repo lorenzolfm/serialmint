@@ -2564,6 +2564,28 @@ mod tests {
         )
         .unwrap_err();
         assert!(missing_ca.contains("ca-cert"), "{missing_ca}");
+
+        let dir = std::env::temp_dir()
+            .join(format!("serialmint-cli-ca-cert-bounds-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let exact_path = dir.join("exact.pem");
+        let exact_bytes = vec![b'a'; 1_048_576];
+        std::fs::write(&exact_path, &exact_bytes).unwrap();
+        assert_eq!(crate::admin_cli::read_ca_cert_pem(&exact_path).unwrap(), exact_bytes);
+
+        let oversized_path = dir.join("oversized.pem");
+        std::fs::write(&oversized_path, vec![b'a'; 1_048_577]).unwrap();
+        let oversized_err = crate::admin_cli::read_ca_cert_pem(&oversized_path).unwrap_err();
+        assert!(oversized_err.contains("exceeds"), "{oversized_err}");
+
+        let empty_path = dir.join("empty.pem");
+        std::fs::write(&empty_path, b"").unwrap();
+        let empty_err = crate::admin_cli::read_ca_cert_pem(&empty_path).unwrap_err();
+        assert!(empty_err.contains("empty"), "{empty_err}");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     const TEST_CA_PEM: &str = "\

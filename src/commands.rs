@@ -1264,6 +1264,10 @@ mod tests {
                 Ok(crate::commands::Command::Help(crate::commands::HelpTopic::AdminCreate))
             );
             assert_eq!(
+                parse(&["admin", "create", flag, "--solo"]),
+                Ok(crate::commands::Command::Help(crate::commands::HelpTopic::AdminCreate))
+            );
+            assert_eq!(
                 parse(&["admin", "deactivate", flag]),
                 Ok(crate::commands::Command::Help(crate::commands::HelpTopic::AdminDeactivate))
             );
@@ -1402,6 +1406,13 @@ mod tests {
             &["admin", "Deactivate"],
             &["admin", "--version"],
             &["admin", "create", "--version"],
+            &["admin", "create", "--solo", "--extra"],
+            &["admin", "create", "--extra", "--help"],
+            &["admin", "create", "--help", "--extra"],
+            &["admin", "create", "--extra", "--solo"],
+            &["admin", "--help", "extra"],
+            &["other", "create", "--solo", "--help"],
+            &["admin", "other", "--solo", "--help"],
         ];
         for arguments in refused {
             assert_eq!(parse(arguments), Err(crate::commands::USAGE.to_owned()), "{arguments:?}");
