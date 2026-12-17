@@ -44,10 +44,11 @@ pub enum PermissionMethod {
     ReviveMessage,
     ListKeysets,
     ListAdminLogs,
+    ListAdmins,
 }
 
 impl PermissionMethod {
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 12] = [
         Self::GrantPermission,
         Self::RevokePermission,
         Self::ListPermissions,
@@ -59,6 +60,7 @@ impl PermissionMethod {
         Self::ReviveMessage,
         Self::ListKeysets,
         Self::ListAdminLogs,
+        Self::ListAdmins,
     ];
 
     #[must_use]
@@ -75,6 +77,7 @@ impl PermissionMethod {
             Self::ReviveMessage => "ReviveMessage",
             Self::ListKeysets => "ListKeysets",
             Self::ListAdminLogs => "ListAdminLogs",
+            Self::ListAdmins => "ListAdmins",
         }
     }
 
@@ -256,6 +259,58 @@ pub async fn grant_all_at_creation(
         .returning(crate::schema::admin_user_permissions::id)
         .get_exact(connection, expected)
         .await
+}
+
+#[derive(Clone, Copy, diesel::deserialize::Queryable, diesel::expression::Selectable)]
+#[diesel(table_name = crate::schema::admin_user_permissions, check_for_backend(diesel::pg::Pg))]
+struct HeldMethod {
+    method: PermissionMethod,
+}
+
+pub async fn grant_missing_at_creation(
+    connection: &mut crate::WriteConnection<'_>,
+    admin_user_id: crate::types::AdminUserId,
+) -> Result<Vec<PermissionMethod>, crate::Error> {
+    let now = connection.now();
+    let max_held = u16::try_from(PermissionMethod::ALL.len() * 2)
+        .unwrap_or_else(|_| unreachable!("PermissionMethod::ALL * 2 fits in u16"));
+    let held_methods: Vec<HeldMethod> = crate::schema::admin_user_permissions::table
+        .filter(crate::schema::admin_user_permissions::admin_user_id.eq(admin_user_id))
+        .filter(held(now))
+        .select(HeldMethod::as_select())
+        .load_at_most(connection, max_held)
+        .await?;
+    let missing: Vec<PermissionMethod> = PermissionMethod::ALL
+        .into_iter()
+        .filter(|method| !held_methods.iter().any(|held| held.method == *method))
+        .collect();
+    if missing.is_empty() {
+        return Ok(missing);
+    }
+    let rows: Vec<_> = missing
+        .iter()
+        .copied()
+        .map(|method| {
+            (
+                crate::schema::admin_user_permissions::admin_user_id.eq(admin_user_id),
+                crate::schema::admin_user_permissions::method.eq(method),
+                crate::schema::admin_user_permissions::granted_at.eq(now),
+                crate::schema::admin_user_permissions::granted_by_admin_user_id
+                    .eq(None::<crate::types::AdminUserId>),
+                crate::schema::admin_user_permissions::expires_at.eq(None::<time::OffsetDateTime>),
+            )
+        })
+        .collect();
+    let expected = u16::try_from(missing.len())
+        .unwrap_or_else(|_| unreachable!("missing permissions fit in u16"));
+    let inserted: Vec<crate::types::AdminPermissionId> =
+        diesel::insert_into(crate::schema::admin_user_permissions::table)
+            .values(rows)
+            .returning(crate::schema::admin_user_permissions::id)
+            .get_exact(connection, expected)
+            .await?;
+    assert_eq!(inserted.len(), missing.len());
+    Ok(missing)
 }
 
 type Held = diesel::dsl::And<

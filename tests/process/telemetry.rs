@@ -1252,7 +1252,14 @@ async fn no_admin_password_token_or_email_is_exported_or_written() {
         assert_eq!(refused.code(), tonic::Code::Unauthenticated);
     }
     let token = sign_in(&mut client, ADMIN_EMAIL, password).await.unwrap().session_token;
-    let refused = client.who_am_i(with_token(crate::admin_proto::WhoAmIRequest {}, &token)).await;
+    let early = client
+        .who_am_i(with_token(crate::admin_proto::WhoAmIRequest {}, &token))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(early.password_must_change);
+    let refused =
+        client.enrol_totp(with_token(crate::admin_proto::EnrolTotpRequest {}, &token)).await;
     assert_eq!(refused.err().unwrap().code(), tonic::Code::PermissionDenied);
     let change = crate::admin_proto::ChangePasswordRequest {
         current_password: password.to_owned(),
@@ -1260,7 +1267,12 @@ async fn no_admin_password_token_or_email_is_exported_or_written() {
         second_factor: Some(crate::admin_proto::change_password_request::SecondFactor::None(())),
     };
     client.change_password(with_token(change, &token)).await.unwrap();
-    client.who_am_i(with_token(crate::admin_proto::WhoAmIRequest {}, &token)).await.unwrap();
+    let after = client
+        .who_am_i(with_token(crate::admin_proto::WhoAmIRequest {}, &token))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(!after.password_must_change);
     let enrol = with_token(crate::admin_proto::EnrolTotpRequest {}, &token);
     let uri = client.enrol_totp(enrol).await.unwrap().into_inner().otpauth_uri;
     let secret = totp::testing::secret_of_uri(&uri);

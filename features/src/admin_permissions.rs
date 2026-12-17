@@ -65,6 +65,9 @@ impl Rpc {
             Self::ListAdminLogs => {
                 Some(database::queries::admin_user_permissions::PermissionMethod::ListAdminLogs)
             },
+            Self::ListAdmins => {
+                Some(database::queries::admin_user_permissions::PermissionMethod::ListAdmins)
+            },
         }
     }
 
@@ -101,7 +104,8 @@ impl Rpc {
             | Self::ListDeadMessages
             | Self::ReviveMessage
             | Self::ListKeysets
-            | Self::ListAdminLogs => Session::Required,
+            | Self::ListAdminLogs
+            | Self::ListAdmins => Session::Required,
         }
     }
 
@@ -182,6 +186,9 @@ impl Permission {
 
     pub const LIST_ADMIN_LOGS: Self =
         Self(database::queries::admin_user_permissions::PermissionMethod::ListAdminLogs);
+
+    pub const LIST_ADMINS: Self =
+        Self(database::queries::admin_user_permissions::PermissionMethod::ListAdmins);
 
     #[must_use]
     pub const fn from_rpc(rpc: Rpc) -> Option<Self> {
@@ -421,6 +428,7 @@ pub enum RevokeOutcome {
     Revoked,
     Refused(Refused),
     NoAdmin,
+    OfOneself,
     NoLiveGrant,
 }
 
@@ -466,6 +474,9 @@ async fn record_revoke(
     let Some(holder) = found.and_then(database::queries::admin_users::Admin::active) else {
         return Ok(RevokeOutcome::NoAdmin);
     };
+    if holder.id() == revoking.admin().id() {
+        return Ok(RevokeOutcome::OfOneself);
+    }
     let method = permission.method();
     let live = database::queries::admin_user_permissions::live(connection, holder.id(), method);
     let Some(revoked) = live.await? else {
@@ -845,6 +856,7 @@ pub(crate) mod tests {
             "ReviveMessage",
             "ListKeysets",
             "ListAdminLogs",
+            "ListAdmins",
         ];
 
         let names: Vec<&str> =
@@ -977,10 +989,10 @@ pub(crate) mod tests {
         let expiry = database::queries::admin_user_permissions::Expiry::At(expires);
         let granted = grant(&setup, &other, third.public_id, "GrantPermission", expiry).await;
         assert_eq!(granted, crate::admin_permissions::GrantOutcome::Granted);
-        let revoke = grant(&setup, &third, other.public_id, "RevokePermission", NEVER).await;
+        let revoke = grant(&setup, &other, third.public_id, "RevokePermission", NEVER).await;
         assert_eq!(revoke, crate::admin_permissions::GrantOutcome::Granted);
         let new = crate::admin_sessions::tests::NEW;
-        let revoked = revoke_with(&setup, &other, new, other.public_id, "GrantPermission").await;
+        let revoked = revoke_with(&setup, &third, new, other.public_id, "GrantPermission").await;
         assert_eq!(revoked, crate::admin_permissions::RevokeOutcome::Revoked);
         setup.pass(std::time::Duration::from_secs(3600));
         let lapsed = made(&setup, "fourth@example.com").await;
@@ -1833,5 +1845,33 @@ pub(crate) mod tests {
             panic!("expected 1 grant, got {}", page.grants.len())
         };
         assert_eq!(row.permission.path(), path("ListPermissions"));
+    }
+
+    #[tokio::test]
+    async fn revoking_one_s_own_permission_is_refused_and_leaves_the_grant_live() {
+        let setup = crate::admin_sessions::tests::setup().await;
+        let first = first(&setup).await;
+        let other = other(&setup, OTHER).await;
+        assert_eq!(
+            grant(&setup, &first, other.public_id, "RevokePermission", NEVER).await,
+            crate::admin_permissions::GrantOutcome::Granted,
+        );
+        let before = grants(&setup).await;
+
+        let refused = revoke_with(
+            &setup,
+            &other,
+            crate::admin_sessions::tests::NEW,
+            other.public_id,
+            "RevokePermission",
+        )
+        .await;
+
+        assert_eq!(refused, crate::admin_permissions::RevokeOutcome::OfOneself);
+        assert_eq!(grants(&setup).await, before);
+        assert_eq!(
+            check(&setup, &other.token, "RevokePermission").await,
+            crate::admin_permissions::Check::Permitted,
+        );
     }
 }

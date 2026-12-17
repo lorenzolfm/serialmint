@@ -253,6 +253,13 @@ impl Kept for crate::proto::admin::ListAdminLogsRequest {
     }
 }
 
+impl Kept for crate::proto::admin::ListAdminsRequest {
+    fn kept(&self) -> Self {
+        let Self { after, active_only } = self;
+        Self { after: *after, active_only: *active_only }
+    }
+}
+
 fn redact_message<M: Kept + Default>(body: &[u8]) -> Option<Vec<u8>> {
     M::decode(body).ok().map(|message| message.kept().encode_to_vec())
 }
@@ -317,6 +324,9 @@ pub(crate) fn redact_logged_body(
         },
         features::admin_permissions::Rpc::ListAdminLogs => {
             redact_message::<crate::proto::admin::ListAdminLogsRequest>(body)
+        },
+        features::admin_permissions::Rpc::ListAdmins => {
+            redact_message::<crate::proto::admin::ListAdminsRequest>(body)
         },
         features::admin_permissions::Rpc::SignOut
         | features::admin_permissions::Rpc::WhoAmI
@@ -1031,6 +1041,10 @@ mod tests {
         check(
             "ListAdminLogs",
             &crate::proto::admin::ListAdminLogsRequest { after: Some(5), page_size: Some(25) },
+        );
+        check(
+            "ListAdmins",
+            &crate::proto::admin::ListAdminsRequest { after: Some(4), active_only: Some(true) },
         );
 
         assert_eq!(

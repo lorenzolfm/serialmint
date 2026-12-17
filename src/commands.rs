@@ -2,9 +2,10 @@ use std::io::BufRead as _;
 use std::io::Write as _;
 
 const USAGE: &str = "usage: serialmint, to serve, serialmint admin create [--solo], \
-                     serialmint admin deactivate, serialmint admin remove-passkeys, or \
-                     serialmint admin <sign-in|sign-out|change-password|whoami|totp|permissions|\
-                     crons|keysets|logs|melts|messages>";
+                     serialmint admin deactivate, serialmint admin remove-passkeys, \
+                     serialmint admin sync-permissions, or \
+                     serialmint admin <sign-in|sign-out|change-password|whoami|list|totp|\
+                     permissions|crons|keysets|logs|melts|messages>";
 
 const ROOT_HELP: &str = "\
 serialmint - Bolt11 Cashu mint
@@ -15,13 +16,14 @@ Usage:
   serialmint admin <SUBCOMMAND>
 
 Commands:
-  admin create           Create an admin user (reads email from stdin)
-  admin deactivate       Deactivate an admin user (reads email from stdin)
-  admin remove-passkeys  Remove live passkeys for an admin (reads email from stdin)
+  admin create            Create an admin user (reads email from stdin)
+  admin deactivate        Deactivate an admin user (reads email from stdin)
+  admin remove-passkeys   Remove live passkeys for an admin (reads email from stdin)
+  admin sync-permissions  Grant all missing permissions to an admin (reads email from stdin)
 
 Options:
-  -h, --help             Print help
-  -V, --version          Print version
+  -h, --help              Print help
+  -V, --version           Print version
 ";
 
 const ADMIN_HELP: &str = "\
@@ -31,12 +33,13 @@ Usage:
   serialmint admin <SUBCOMMAND>
 
 Commands:
-  create           Create an admin user (requires DATABASE_URL, BLIND_INDEX_KEY, CIPHER_KEY_*)
-  deactivate       Deactivate an admin user (requires DATABASE_URL, BLIND_INDEX_KEY)
-  remove-passkeys  Remove live passkeys (requires DATABASE_URL, BLIND_INDEX_KEY)
+  create            Create an admin user (requires DATABASE_URL, BLIND_INDEX_KEY, CIPHER_KEY_*)
+  deactivate        Deactivate an admin user (requires DATABASE_URL, BLIND_INDEX_KEY)
+  remove-passkeys   Remove live passkeys (requires DATABASE_URL, BLIND_INDEX_KEY)
+  sync-permissions  Grant missing permissions (requires DATABASE_URL, BLIND_INDEX_KEY)
 
 Options:
-  -h, --help       Print help
+  -h, --help        Print help
 ";
 
 const ADMIN_CREATE_HELP: &str = "\
@@ -80,6 +83,19 @@ Options:
   -h, --help  Print help
 ";
 
+const ADMIN_SYNC_PERMISSIONS_HELP: &str = "\
+Idempotently grant all missing admin permissions to an active admin user
+
+Usage:
+  serialmint admin sync-permissions
+
+Reads the admin email from the first line of stdin.
+Required environment variables: DATABASE_URL, BLIND_INDEX_KEY.
+
+Options:
+  -h, --help  Print help
+";
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum HelpTopic {
     Root,
@@ -87,6 +103,7 @@ pub(crate) enum HelpTopic {
     AdminCreate,
     AdminDeactivate,
     AdminRemovePasskeys,
+    AdminSyncPermissions,
 }
 
 #[derive(Debug, PartialEq)]
@@ -97,6 +114,7 @@ pub(crate) enum Command {
     AdminCreate { solo: bool },
     AdminDeactivate,
     AdminRemovePasskeys,
+    AdminSyncPermissions,
     AdminClient(crate::admin_cli::Request),
 }
 
@@ -148,6 +166,14 @@ impl Command {
             {
                 Ok(Self::Help(HelpTopic::AdminRemovePasskeys))
             },
+            [admin, sync] if admin == "admin" && sync == "sync-permissions" => {
+                Ok(Self::AdminSyncPermissions)
+            },
+            [admin, sync, flag]
+                if admin == "admin" && sync == "sync-permissions" && is_help(flag) =>
+            {
+                Ok(Self::Help(HelpTopic::AdminSyncPermissions))
+            },
             [admin, rest @ ..] if admin == "admin" => match crate::admin_cli::parse(rest) {
                 Some(parsed) => parsed.map(Self::AdminClient),
                 None => Err(USAGE.to_owned()),
@@ -164,6 +190,7 @@ pub(crate) fn help_text(topic: HelpTopic) -> &'static str {
         HelpTopic::AdminCreate => ADMIN_CREATE_HELP,
         HelpTopic::AdminDeactivate => ADMIN_DEACTIVATE_HELP,
         HelpTopic::AdminRemovePasskeys => ADMIN_REMOVE_PASSKEYS_HELP,
+        HelpTopic::AdminSyncPermissions => ADMIN_SYNC_PERMISSIONS_HELP,
     }
 }
 
@@ -284,6 +311,58 @@ async fn remove_passkeys(
         },
         features::admin_passkeys::RemoveAllOutcome::NoPasskey => {
             Err("admin remove-passkeys: the admin of that email has no live passkey".to_owned())
+        },
+    }
+}
+
+pub(crate) async fn admin_sync_permissions(
+    settings: crate::environment::AdminSettings,
+) -> Result<(), String> {
+    let email = read_stdin_email("admin sync-permissions")?;
+    let crate::environment::AdminSettings { database_url, indexes } = settings;
+    with_database(database_url, async |database, sessions, out| {
+        sync_permissions(database, sessions, &indexes, &email, out).await
+    })
+    .await
+}
+
+async fn sync_permissions(
+    database: &database_runtime::Database,
+    sessions: &database_runtime::Sessions,
+    indexes: &blind_index::Indexes,
+    email: &features::admins::Email,
+    out: &mut impl std::io::Write,
+) -> Result<(), String> {
+    check_migrations(sessions).await?;
+    let pool = database.pool();
+    let outcome = database::within(
+        database::Budget::of(1),
+        features::admins::sync_permissions(&pool, indexes, email),
+    )
+    .await;
+    match outcome.map_err(|error| format!("admin sync-permissions: {error}"))? {
+        features::admins::SyncPermissionsOutcome::Synced { public_id, granted } => {
+            let granted = if granted.is_empty() {
+                "nothing".to_owned()
+            } else {
+                granted
+                    .iter()
+                    .map(|method| method.method().to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            writeln!(out, "public id: {}", *public_id)
+                .and_then(|()| writeln!(out, "granted: {granted}"))
+                .and_then(|()| out.flush())
+                .map_err(|error| {
+                    format!("the permissions were synced, and it wasn't shown: {error}")
+                })
+        },
+        features::admins::SyncPermissionsOutcome::NotFound => {
+            Err("admin sync-permissions: no admin has that email".to_owned())
+        },
+        features::admins::SyncPermissionsOutcome::Deactivated => {
+            Err("admin sync-permissions: the admin of that email is deactivated".to_owned())
         },
     }
 }
@@ -797,6 +876,10 @@ mod tests {
             parse(&["admin", "remove-passkeys"]),
             Ok(crate::commands::Command::AdminRemovePasskeys)
         );
+        assert_eq!(
+            parse(&["admin", "sync-permissions"]),
+            Ok(crate::commands::Command::AdminSyncPermissions)
+        );
         assert!(matches!(
             parse(&["admin", "whoami"]),
             Ok(crate::commands::Command::AdminClient(_))
@@ -826,6 +909,12 @@ mod tests {
                 parse(&["admin", "remove-passkeys", flag]),
                 Ok(crate::commands::Command::Help(crate::commands::HelpTopic::AdminRemovePasskeys))
             );
+            assert_eq!(
+                parse(&["admin", "sync-permissions", flag]),
+                Ok(crate::commands::Command::Help(
+                    crate::commands::HelpTopic::AdminSyncPermissions,
+                ))
+            );
         }
         for flag in ["-V", "--version"] {
             assert_eq!(parse(&[flag]), Ok(crate::commands::Command::Version));
@@ -840,6 +929,7 @@ mod tests {
             crate::commands::HelpTopic::AdminCreate,
             crate::commands::HelpTopic::AdminDeactivate,
             crate::commands::HelpTopic::AdminRemovePasskeys,
+            crate::commands::HelpTopic::AdminSyncPermissions,
         ] {
             assert!(crate::commands::help_text(topic).contains("Usage:"), "{topic:?}");
         }
@@ -856,6 +946,7 @@ mod tests {
             &["admin", "delete"],
             &["admin", "deactivate", "admin@example.com"],
             &["admin", "remove-passkeys", "admin@example.com"],
+            &["admin", "sync-permissions", "admin@example.com"],
             &["admin", "remove_passkeys"],
             &["Admin", "create"],
             &["admin", "Deactivate"],
@@ -922,5 +1013,61 @@ mod tests {
             crate::commands::Command::parse(arguments),
             Err(format!("not UTF-8: {}", crate::commands::USAGE))
         );
+    }
+
+    #[tokio::test]
+    async fn sync_permissions_checks_migrations_grants_missing_idempotently_and_handles_states() {
+        let (_test_database, database, sessions, client) = setup().await;
+        create(&database, &sessions, &mut Writes(Vec::new())).await.unwrap();
+        let indexes = blind_index::testing::indexes();
+        let email = features::admins::Email::try_from("admin@example.com".to_owned()).unwrap();
+
+        let latest = "DELETE FROM __diesel_schema_migrations
+                      WHERE version = (SELECT max(version) FROM __diesel_schema_migrations)
+                      RETURNING version";
+        let version: String = client.query_one(latest, &[]).await.unwrap().get(0);
+        let mut out = Vec::new();
+        let pending =
+            crate::commands::sync_permissions(&database, &sessions, &indexes, &email, &mut out)
+                .await
+                .unwrap_err();
+        assert!(pending.contains("the database has migrations to run"), "{pending}");
+        let restore = "INSERT INTO __diesel_schema_migrations (version) VALUES ($1)";
+        client.execute(restore, &[&version]).await.unwrap();
+
+        let missing = features::admins::Email::try_from("other@example.com".to_owned()).unwrap();
+        let not_found =
+            crate::commands::sync_permissions(&database, &sessions, &indexes, &missing, &mut out)
+                .await
+                .unwrap_err();
+        assert_eq!(not_found, "admin sync-permissions: no admin has that email");
+
+        crate::commands::sync_permissions(&database, &sessions, &indexes, &email, &mut out)
+            .await
+            .unwrap();
+        let first_out = String::from_utf8(out).unwrap();
+        assert!(first_out.contains("public id: "), "{first_out}");
+        assert!(first_out.contains("granted: "), "{first_out}");
+        assert!(first_out.contains("ListAdmins"), "{first_out}");
+
+        let mut second_out = Vec::new();
+        crate::commands::sync_permissions(&database, &sessions, &indexes, &email, &mut second_out)
+            .await
+            .unwrap();
+        let second_out = String::from_utf8(second_out).unwrap();
+        assert!(second_out.contains("granted: nothing"), "{second_out}");
+
+        client.execute("UPDATE admin_users SET deactivated_at = now()", &[]).await.unwrap();
+        let mut third_out = Vec::new();
+        let deactivated = crate::commands::sync_permissions(
+            &database,
+            &sessions,
+            &indexes,
+            &email,
+            &mut third_out,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(deactivated, "admin sync-permissions: the admin of that email is deactivated");
     }
 }
