@@ -274,11 +274,14 @@ fn operation_series(
     );
     let crons = include_str!("../../database/src/queries/crons.rs");
     let claimed = line_in(crons, "let enabled = switch.load_at_most_one(connection).await?;");
-    let solvency = line_after(
-        include_str!("../../database/src/queries/blind_signatures.rs"),
-        "pub async fn outstanding_by_keyset(",
-        ".load_at_most",
+    let blind_signatures = include_str!("../../database/src/queries/blind_signatures.rs");
+    let compact_deltas = line_after(
+        blind_signatures,
+        "pub async fn compact_balance_deltas(",
+        ".load_one(connection)",
     );
+    let solvency =
+        line_after(blind_signatures, "pub async fn outstanding_by_keyset(", ".load_at_most");
     let pending_melts = line_after(
         include_str!("../../database/src/queries/melt_quotes.rs"),
         "pub async fn list_pending_older_than(",
@@ -328,7 +331,10 @@ fn operation_series(
                     | LIGHTNING_CURSOR_QUERIES,
                 ) => true,
                 Some(CRONS_QUERIES) => line.as_deref() == Some(claimed.as_str()),
-                Some(BLIND_SIGNATURES_QUERIES) => line.as_deref() == Some(solvency.as_str()),
+                Some(BLIND_SIGNATURES_QUERIES) => {
+                    line.as_deref() == Some(compact_deltas.as_str())
+                        || line.as_deref() == Some(solvency.as_str())
+                },
                 Some(MELT_QUOTES_QUERIES) => {
                     line.as_deref() == Some(pending_melts.as_str())
                         || line.as_deref() == Some(expire_melts.as_str())
