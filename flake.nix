@@ -973,7 +973,7 @@
         in
         {
           packages = {
-            inherit dev serialmint;
+            inherit deps dev serialmint;
             default = serialmint;
           }
           // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux { inherit image; };

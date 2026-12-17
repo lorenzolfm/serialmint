@@ -135,6 +135,21 @@ site-only pull requests; always `true` on pushes to `main`). Downstream `clippy`
   nix build --no-update-lock-file .#image
   ```
 
+### `deps-cache` job
+
+Runs only on pushes to `main` (`github.ref == 'refs/heads/main'`). Restores and saves the shared
+`nix-deps` Nix store cache keyed on `flake.nix`, `flake.lock`, `nix/**`, `rust-toolchain.toml`,
+`Cargo.lock`, and `**/Cargo.toml` with bounded garbage collection (`gc-max-store-size: 3G`) and
+old-cache purging. On a primary-key miss, builds the exported Cargo dependencies package:
+
+```sh
+nix build --no-update-lock-file .#deps
+```
+
+`clippy`, `package`, and `.github/workflows/security.yml` (`scan`) restore this shared `nix-deps`
+cache in read-only mode (`save: false`). `checks` maintains its own `nix-checks` cache on `main`
+with bounded garbage collection (`gc-max-store-size: 2G`) and old-cache purging.
+
 ### `mutants-cache` and `mutants` jobs
 
 - **Warm mutation test caches** (runs in `mutants-cache` on pushes to `main` when the Cargo

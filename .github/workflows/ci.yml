@@ -58,18 +58,14 @@ jobs:
           persist-credentials: false
 
       - uses: cachix/install-nix-action@75c75c31ebece974e48ebc36b4ad125bd97bd97b
-        with:
-          extra_nix_config: keep-outputs = true
 
       - uses: nix-community/cache-nix-action@7df957e333c1e5da7721f60227dbba6d06080569
         with:
           primary-key: >-
-            nix-${{ github.job }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('flake.nix',
-            'flake.lock', 'nix/**', 'rust-toolchain.toml', 'Cargo.lock', '**/Cargo.toml', '**/*.rs',
-            'proto/**', 'lnd_proto/**', '**/clippy.toml', 'rustfmt.toml', '.config/nextest.toml') }}
-          restore-prefixes-first-match: nix-${{ github.job }}-${{ runner.os }}-${{ runner.arch }}-
-          save: ${{ github.ref == 'refs/heads/main' }}
-          gc-max-store-size: 0
+            nix-deps-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('flake.nix', 'flake.lock',
+            'nix/**', 'rust-toolchain.toml', 'Cargo.lock', '**/Cargo.toml') }}
+          restore-prefixes-first-match: nix-deps-${{ runner.os }}-${{ runner.arch }}-
+          save: false
 
       - name: Clippy
         run: >-
@@ -87,6 +83,9 @@ jobs:
     if: ${{ !github.event.pull_request.draft && needs.changes.outputs.run_ci == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    permissions:
+      contents: read
+      actions: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -114,8 +113,6 @@ jobs:
 
       - if: ${{ !cancelled() }}
         uses: cachix/install-nix-action@75c75c31ebece974e48ebc36b4ad125bd97bd97b
-        with:
-          extra_nix_config: keep-outputs = true
 
       - if: ${{ !cancelled() }}
         uses: nix-community/cache-nix-action@7df957e333c1e5da7721f60227dbba6d06080569
@@ -125,7 +122,11 @@ jobs:
             'flake.lock', 'nix/**', 'rust-toolchain.toml') }}
           restore-prefixes-first-match: nix-${{ github.job }}-${{ runner.os }}-${{ runner.arch }}-
           save: ${{ github.ref == 'refs/heads/main' }}
-          gc-max-store-size: 0
+          gc-max-store-size: 2G
+          purge: ${{ github.ref == 'refs/heads/main' }}
+          purge-prefixes: nix-${{ github.job }}-${{ runner.os }}-${{ runner.arch }}-
+          purge-created: 0
+          purge-primary-key: never
 
       - name: Formatting
         if: ${{ !cancelled() }}
@@ -182,19 +183,14 @@ jobs:
           persist-credentials: false
 
       - uses: cachix/install-nix-action@75c75c31ebece974e48ebc36b4ad125bd97bd97b
-        with:
-          extra_nix_config: keep-outputs = true
 
       - uses: nix-community/cache-nix-action@7df957e333c1e5da7721f60227dbba6d06080569
         with:
           primary-key: >-
-            nix-${{ github.job }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('flake.nix',
-            'flake.lock', 'nix/**', 'rust-toolchain.toml', 'Cargo.lock', '**/Cargo.toml', '**/*.rs',
-            'proto/**', 'lnd_proto/**', '**/clippy.toml', 'rustfmt.toml', '.config/nextest.toml',
-            'migrations/**') }}
-          restore-prefixes-first-match: nix-${{ github.job }}-${{ runner.os }}-${{ runner.arch }}-
-          save: ${{ github.ref == 'refs/heads/main' }}
-          gc-max-store-size: 0
+            nix-deps-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('flake.nix', 'flake.lock',
+            'nix/**', 'rust-toolchain.toml', 'Cargo.lock', '**/Cargo.toml') }}
+          restore-prefixes-first-match: nix-deps-${{ runner.os }}-${{ runner.arch }}-
+          save: false
 
       - name: Build and test
         run: nix build -L --no-update-lock-file .#default
@@ -464,6 +460,38 @@ jobs:
           python3 .github/scripts/image_deploy.py \
             --app serialmint --source lorenzolfm/serialmint --sha "$SHA" \
             --pin "apps/serialmint/app.yaml=${IMAGE_REF}"
+
+  deps-cache:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      actions: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+
+      - uses: cachix/install-nix-action@75c75c31ebece974e48ebc36b4ad125bd97bd97b
+
+      - id: nix-cache
+        uses: nix-community/cache-nix-action@7df957e333c1e5da7721f60227dbba6d06080569
+        with:
+          primary-key: >-
+            nix-deps-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('flake.nix', 'flake.lock',
+            'nix/**', 'rust-toolchain.toml', 'Cargo.lock', '**/Cargo.toml') }}
+          restore-prefixes-first-match: nix-deps-${{ runner.os }}-${{ runner.arch }}-
+          save: true
+          gc-max-store-size: 3G
+          purge: true
+          purge-prefixes: nix-deps-${{ runner.os }}-${{ runner.arch }}-
+          purge-created: 0
+          purge-primary-key: never
+
+      - name: Build dependencies
+        if: steps.nix-cache.outputs.hit-primary-key != 'true'
+        run: nix build -L --no-update-lock-file --out-link result-deps .#deps
 
   mutants-cache:
     if: github.ref == 'refs/heads/main'
