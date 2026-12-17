@@ -427,7 +427,7 @@ fn parse_melts_list_pending(args: &[String]) -> Result<Action, String> {
 }
 
 fn parse_melts_reconcile(args: &[String]) -> Result<Action, String> {
-    let mut index = 0;
+    let mut iter = args.iter();
     let mut id = None;
     let mut payment_hash = None;
     let mut reason = None;
@@ -435,13 +435,13 @@ fn parse_melts_reconcile(args: &[String]) -> Result<Action, String> {
     let mut fail = false;
     let mut preimage = None;
     let mut fee_paid = None;
-    while index < args.len() {
-        match args[index].as_str() {
+    while let Some(flag) = iter.next() {
+        match flag.as_str() {
             "--id" => {
                 if id.is_some() {
                     return Err("--id specified more than once".to_owned());
                 }
-                let Some(value) = args.get(index + 1) else {
+                let Some(value) = iter.next() else {
                     return Err("--id requires a melt quote id".to_owned());
                 };
                 let parsed = parse_i64("--id", value)?;
@@ -449,64 +449,58 @@ fn parse_melts_reconcile(args: &[String]) -> Result<Action, String> {
                     return Err(format!("--id {value}: must be positive"));
                 }
                 id = Some(parsed);
-                index += 2;
             },
             "--payment-hash" => {
                 if payment_hash.is_some() {
                     return Err("--payment-hash specified more than once".to_owned());
                 }
-                let Some(value) = args.get(index + 1) else {
+                let Some(value) = iter.next() else {
                     return Err("--payment-hash requires a 64-character hex hash".to_owned());
                 };
                 database::queries::mint_quotes::PaymentHash::from_hex(value)
                     .map_err(|error| format!("--payment-hash {value}: {error}"))?;
                 payment_hash = Some(value.clone());
-                index += 2;
             },
             "--reason" => {
                 if reason.is_some() {
                     return Err("--reason specified more than once".to_owned());
                 }
-                let Some(value) = args.get(index + 1) else {
+                let Some(value) = iter.next() else {
                     return Err("--reason requires a non-empty explanation".to_owned());
                 };
                 if value.trim().is_empty() {
                     return Err("--reason must not be empty".to_owned());
                 }
                 reason = Some(value.clone());
-                index += 2;
             },
             "--settle" => {
                 if settle {
                     return Err("--settle specified more than once".to_owned());
                 }
                 settle = true;
-                index += 1;
             },
             "--fail" => {
                 if fail {
                     return Err("--fail specified more than once".to_owned());
                 }
                 fail = true;
-                index += 1;
             },
             "--preimage" => {
                 if preimage.is_some() {
                     return Err("--preimage specified more than once".to_owned());
                 }
-                let Some(value) = args.get(index + 1) else {
+                let Some(value) = iter.next() else {
                     return Err("--preimage requires a 64-character hex preimage".to_owned());
                 };
                 database::queries::melt_quotes::PaymentPreimage::from_hex(value)
                     .map_err(|error| format!("--preimage {value}: {error}"))?;
                 preimage = Some(value.clone());
-                index += 2;
             },
             "--fee-paid" => {
                 if fee_paid.is_some() {
                     return Err("--fee-paid specified more than once".to_owned());
                 }
-                let Some(value) = args.get(index + 1) else {
+                let Some(value) = iter.next() else {
                     return Err("--fee-paid requires a satoshi amount".to_owned());
                 };
                 let parsed =
@@ -515,7 +509,6 @@ fn parse_melts_reconcile(args: &[String]) -> Result<Action, String> {
                     return Err(format!("--fee-paid {value}: exceeds supported range"));
                 }
                 fee_paid = Some(parsed);
-                index += 2;
             },
             other => {
                 return Err(format!("admin melts reconcile: unexpected argument {other}"));

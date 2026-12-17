@@ -1542,6 +1542,46 @@ async fn reconcile_stuck_melt_enforces_auth_guards_and_resolves_fail_or_settle()
         .unwrap();
     assert_eq!(blank_reason.code(), tonic::Code::InvalidArgument);
 
+    let oversized_reason = admin
+        .reconcile_stuck_melt(crate::serve::rest_keysets_tests::with_token(
+            crate::proto::admin::ReconcileStuckMeltRequest {
+                id: fail_melt_id,
+                expected_payment_hash: fail_hash.to_hex(),
+                reason: "a".repeat(1025),
+                resolution: Some(
+                    crate::proto::admin::reconcile_stuck_melt_request::Resolution::Fail(()),
+                ),
+                proof: Some(crate::serve::rest_keysets_tests::password_proof(
+                    crate::serve::rest_keysets_tests::NEW,
+                )),
+            },
+            &operator_token,
+        ))
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(oversized_reason.code(), tonic::Code::InvalidArgument);
+
+    let max_reason = admin
+        .reconcile_stuck_melt(crate::serve::rest_keysets_tests::with_token(
+            crate::proto::admin::ReconcileStuckMeltRequest {
+                id: fail_melt_id,
+                expected_payment_hash: "00".repeat(32),
+                reason: "a".repeat(1024),
+                resolution: Some(
+                    crate::proto::admin::reconcile_stuck_melt_request::Resolution::Fail(()),
+                ),
+                proof: Some(crate::serve::rest_keysets_tests::password_proof(
+                    crate::serve::rest_keysets_tests::NEW,
+                )),
+            },
+            &operator_token,
+        ))
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(max_reason.code(), tonic::Code::FailedPrecondition);
+
     let wrong_hash = admin
         .reconcile_stuck_melt(crate::serve::rest_keysets_tests::with_token(
             crate::proto::admin::ReconcileStuckMeltRequest {
