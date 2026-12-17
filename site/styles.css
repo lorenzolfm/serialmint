@@ -1707,7 +1707,7 @@ pre code {
   margin: 0;
   padding: 0;
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   border: 1px solid var(--border-strong);
   border-radius: var(--radius);
   overflow: hidden;
@@ -1715,10 +1715,15 @@ pre code {
 
 .resource-strip li {
   border-right: 1px solid var(--border);
+  border-bottom: 1px solid var(--border);
 }
 
-.resource-strip li:last-child {
+.resource-strip li:nth-child(3n) {
   border-right: 0;
+}
+
+.resource-strip li:nth-last-child(-n + 3) {
+  border-bottom: 0;
 }
 
 .resource-strip a {
@@ -1886,12 +1891,16 @@ pre code {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 
-  .resource-strip li {
-    border-bottom: 1px solid var(--border);
+  .resource-strip li:nth-child(3n) {
+    border-right: 1px solid var(--border);
   }
 
   .resource-strip li:nth-child(2n) {
     border-right: 0;
+  }
+
+  .resource-strip li:nth-last-child(-n + 3) {
+    border-bottom: 1px solid var(--border);
   }
 
   .resource-strip li:nth-last-child(-n + 2) {
@@ -1944,7 +1953,9 @@ pre code {
     grid-template-columns: 1fr;
   }
 
-  .resource-strip li {
+  .resource-strip li,
+  .resource-strip li:nth-child(3n),
+  .resource-strip li:nth-last-child(-n + 2) {
     border-right: 0;
     border-bottom: 1px solid var(--border);
   }
