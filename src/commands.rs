@@ -329,11 +329,11 @@ const ADMIN_KEYSETS_ROTATE_HELP: &str = "\
 Rotate the active Cashu mint keyset
 
 Usage:
-  serialmint admin keysets rotate [OPTIONS] [GLOBAL OPTIONS]
+  serialmint admin keysets rotate --input-fee <ppk> [OPTIONS] [GLOBAL OPTIONS]
 
 Options:
+  --input-fee <ppk>                  Required input fee in parts per thousand (0..=100000)
   --unit <sat>                       Keyset unit (default: sat)
-  --input-fee <ppk>                  Input fee in parts per thousand (default: 0)
   --expected-active-keyset-id <id>   Active keyset ID to rotate (skips ListKeysets)
   -h, --help                         Print help
 
@@ -608,35 +608,50 @@ pub(crate) const fn version_text() -> &'static str {
     concat!(env!("CARGO_PKG_NAME"), " ", env!("CARGO_PKG_VERSION"), "\n")
 }
 
-pub(crate) fn print_help(topic: HelpTopic) -> Result<(), String> {
+fn write_stdout(text: &str) -> Result<(), String> {
+    assert_ne!(text, "");
+    assert!(text.ends_with('\n'));
     let mut out = std::io::stdout().lock();
-    out.write_all(help_text(topic).as_bytes())
+    out.write_all(text.as_bytes())
         .and_then(|()| out.flush())
         .map_err(|error| format!("stdout: {error}"))
 }
 
+pub(crate) fn print_help(topic: HelpTopic) -> Result<(), String> {
+    write_stdout(help_text(topic))
+}
+
 pub(crate) fn print_version() -> Result<(), String> {
-    let mut out = std::io::stdout().lock();
-    out.write_all(version_text().as_bytes())
-        .and_then(|()| out.flush())
-        .map_err(|error| format!("stdout: {error}"))
+    write_stdout(version_text())
+}
+
+#[derive(Clone, Copy)]
+enum CreateMode {
+    Standard,
+    Solo,
+}
+
+impl CreateMode {
+    const fn command(self) -> &'static str {
+        match self {
+            Self::Standard => "admin create",
+            Self::Solo => "admin create --solo",
+        }
+    }
 }
 
 pub(crate) async fn admin_create(
     settings: crate::environment::AdminCreateSettings,
     solo: bool,
 ) -> Result<(), String> {
-    let command = if solo { "admin create --solo" } else { "admin create" };
+    let mode = if solo { CreateMode::Solo } else { CreateMode::Standard };
+    let command = mode.command();
     let email = read_stdin_email(command)?;
     let crate::environment::AdminCreateSettings { database_url, cipher, indexes } = settings;
     let host = current_host(command)?;
     let hasher = password::Hasher::new(std::num::NonZeroU8::MIN);
     with_database(database_url, async |database, sessions, out| {
-        if solo {
-            create_solo(database, sessions, &hasher, &cipher, &indexes, &email, &host, out).await
-        } else {
-            create(database, sessions, &hasher, &cipher, &indexes, &email, &host, out).await
-        }
+        create(database, sessions, &hasher, &cipher, &indexes, &email, &host, mode, out).await
     })
     .await
 }
@@ -793,23 +808,100 @@ async fn create(
     indexes: &blind_index::Indexes,
     email: &features::admins::Email,
     host: &database::queries::admin_users::Host,
+    mode: CreateMode,
     out: &mut impl std::io::Write,
 ) -> Result<(), String> {
+    let command = mode.command();
     check_migrations(sessions).await?;
     crate::keys::check(database, cipher, indexes).await.map_err(|error| error.to_string())?;
     let pool = database.pool();
-    let outcome = database::within(
-        database::Budget::of(1),
-        features::admins::prepare(&pool, hasher, cipher, indexes, email),
-    )
-    .await;
-    let prepared = match outcome.map_err(|error| format!("admin create: {error}"))? {
-        features::admins::PrepareOutcome::Prepared(prepared) => prepared,
-        features::admins::PrepareOutcome::EmailTaken => {
-            return Err(EMAIL_TAKEN.to_owned());
+    match mode {
+        CreateMode::Solo => {
+            let outcome = database::within(
+                database::Budget::of(1),
+                features::admins::prepare_solo(&pool, hasher, cipher, indexes, email),
+            )
+            .await;
+            let prepared = match outcome.map_err(|error| format!("{command}: {error}"))? {
+                features::admins::PrepareSoloOutcome::Prepared(prepared) => prepared,
+                features::admins::PrepareSoloOutcome::EmailTaken => {
+                    return Err(EMAIL_TAKEN.to_owned());
+                },
+                features::admins::PrepareSoloOutcome::GranterAlreadyExists => {
+                    return Err(SOLO_GRANTER_EXISTS.to_owned());
+                },
+            };
+            write_password(out, prepared.password(), command)?;
+            let outcome = database::within(
+                database::Budget::of(1),
+                features::admins::create_solo(&pool, prepared, host),
+            )
+            .await;
+            let created = match outcome
+                .map_err(|error| format!("{command}: {error}, {PASSWORD_SHOWN}"))?
+            {
+                features::admins::CreateSoloOutcome::Created(created) => created,
+                features::admins::CreateSoloOutcome::EmailTaken => {
+                    return Err(format!("{EMAIL_TAKEN}, and the password shown is of no admin"));
+                },
+                features::admins::CreateSoloOutcome::GranterAlreadyExists => {
+                    return Err(format!(
+                        "{SOLO_GRANTER_EXISTS}, and the password shown is of no admin"
+                    ));
+                },
+            };
+            let features::admins::CreatedSolo { public_id, created_at, granted } = created;
+            let granted = granted
+                .iter()
+                .map(|method| method.method().to_string())
+                .collect::<Vec<_>>()
+                .join(", ");
+            write_created(out, public_id, created_at, host, &granted)
         },
-    };
-    let password = prepared.password().expose();
+        CreateMode::Standard => {
+            let outcome = database::within(
+                database::Budget::of(1),
+                features::admins::prepare(&pool, hasher, cipher, indexes, email),
+            )
+            .await;
+            let prepared = match outcome.map_err(|error| format!("{command}: {error}"))? {
+                features::admins::PrepareOutcome::Prepared(prepared) => prepared,
+                features::admins::PrepareOutcome::EmailTaken => {
+                    return Err(EMAIL_TAKEN.to_owned());
+                },
+            };
+            write_password(out, prepared.password(), command)?;
+            let outcome = database::within(
+                database::Budget::of(1),
+                features::admins::create(&pool, prepared, host),
+            )
+            .await;
+            let created = match outcome
+                .map_err(|error| format!("{command}: {error}, {PASSWORD_SHOWN}"))?
+            {
+                features::admins::CreateOutcome::Created(created) => created,
+                features::admins::CreateOutcome::EmailTaken => {
+                    return Err(format!("{EMAIL_TAKEN}, and the password shown is of no admin"));
+                },
+            };
+            let features::admins::Created { public_id, created_at, may_grant } = created;
+            let granted = if may_grant {
+                features::admin_permissions::Permission::GRANT.method().to_string()
+            } else {
+                "nothing".to_owned()
+            };
+            write_created(out, public_id, created_at, host, &granted)
+        },
+    }
+}
+
+fn write_password(
+    out: &mut impl std::io::Write,
+    password: &password::Password,
+    command: &str,
+) -> Result<(), String> {
+    let password = password.expose();
+    assert_ne!(password.len(), 0);
     let length = PASSWORD_LABEL.len() + password.len() + 1;
     let mut line = zeroize::Zeroizing::new(String::with_capacity(length));
     line.push_str(PASSWORD_LABEL);
@@ -817,37 +909,28 @@ async fn create(
     line.push('\n');
     assert_eq!(line.len(), length);
     assert_eq!(line.capacity(), length);
-    let shown =
+    let written =
         out.flush().and_then(|()| out.write_all(line.as_bytes())).and_then(|()| out.flush());
     drop(line);
-    shown.map_err(|error| {
-        format!("admin create: no admin was made, as its password wasn't shown: {error}")
-    })?;
-    let outcome =
-        database::within(database::Budget::of(1), features::admins::create(&pool, prepared, host))
-            .await;
-    let shown = "and the password shown is of no admin, unless a run again says the email is taken";
-    match outcome.map_err(|error| format!("admin create: {error}, {shown}"))? {
-        features::admins::CreateOutcome::Created(created) => {
-            let features::admins::Created { public_id, created_at, may_grant } = created;
-            let granted = if may_grant {
-                features::admin_permissions::Permission::GRANT.method().to_string()
-            } else {
-                "nothing".to_owned()
-            };
-            writeln!(out, "public id: {}", *public_id)
-                .and_then(|()| writeln!(out, "created at: {created_at}"))
-                .and_then(|()| writeln!(out, "created on: {host}"))
-                .and_then(|()| writeln!(out, "granted: {granted}"))
-                .and_then(|()| out.flush())
-                .map_err(|error| {
-                    format!("the admin was made, and its public id not shown: {error}")
-                })
-        },
-        features::admins::CreateOutcome::EmailTaken => {
-            Err(format!("{EMAIL_TAKEN}, and the password shown is of no admin"))
-        },
-    }
+    written.map_err(|error| {
+        format!("{command}: no admin was made, as its password wasn't shown: {error}")
+    })
+}
+
+fn write_created(
+    out: &mut impl std::io::Write,
+    public_id: database::types::Uuidv7,
+    created_at: time::OffsetDateTime,
+    host: &database::queries::admin_users::Host,
+    granted: &str,
+) -> Result<(), String> {
+    assert_ne!(granted, "");
+    writeln!(out, "public id: {}", *public_id)
+        .and_then(|()| writeln!(out, "created at: {created_at}"))
+        .and_then(|()| writeln!(out, "created on: {host}"))
+        .and_then(|()| writeln!(out, "granted: {granted}"))
+        .and_then(|()| out.flush())
+        .map_err(|error| format!("the admin was made, and its public id not shown: {error}"))
 }
 
 const EMAIL_TAKEN: &str = "admin create: an admin has that email already";
@@ -857,78 +940,8 @@ const SOLO_GRANTER_EXISTS: &str =
 
 const PASSWORD_LABEL: &str = "password: ";
 
-async fn create_solo(
-    database: &database_runtime::Database,
-    sessions: &database_runtime::Sessions,
-    hasher: &password::Hasher,
-    cipher: &seal::Cipher,
-    indexes: &blind_index::Indexes,
-    email: &features::admins::Email,
-    host: &database::queries::admin_users::Host,
-    out: &mut impl std::io::Write,
-) -> Result<(), String> {
-    check_migrations(sessions).await?;
-    crate::keys::check(database, cipher, indexes).await.map_err(|error| error.to_string())?;
-    let pool = database.pool();
-    let outcome = database::within(
-        database::Budget::of(1),
-        features::admins::prepare_solo(&pool, hasher, cipher, indexes, email),
-    )
-    .await;
-    let prepared = match outcome.map_err(|error| format!("admin create --solo: {error}"))? {
-        features::admins::PrepareSoloOutcome::Prepared(prepared) => prepared,
-        features::admins::PrepareSoloOutcome::EmailTaken => {
-            return Err(EMAIL_TAKEN.to_owned());
-        },
-        features::admins::PrepareSoloOutcome::GranterAlreadyExists => {
-            return Err(SOLO_GRANTER_EXISTS.to_owned());
-        },
-    };
-    let password = prepared.password().expose();
-    let length = PASSWORD_LABEL.len() + password.len() + 1;
-    let mut line = zeroize::Zeroizing::new(String::with_capacity(length));
-    line.push_str(PASSWORD_LABEL);
-    line.push_str(password);
-    line.push('\n');
-    assert_eq!(line.len(), length);
-    assert_eq!(line.capacity(), length);
-    let shown =
-        out.flush().and_then(|()| out.write_all(line.as_bytes())).and_then(|()| out.flush());
-    drop(line);
-    shown.map_err(|error| {
-        format!("admin create --solo: no admin was made, as its password wasn't shown: {error}")
-    })?;
-    let outcome = database::within(
-        database::Budget::of(1),
-        features::admins::create_solo(&pool, prepared, host),
-    )
-    .await;
-    let shown = "and the password shown is of no admin, unless a run again says the email is taken";
-    match outcome.map_err(|error| format!("admin create --solo: {error}, {shown}"))? {
-        features::admins::CreateSoloOutcome::Created(created) => {
-            let features::admins::CreatedSolo { public_id, created_at, granted } = created;
-            let granted = granted
-                .iter()
-                .map(|method| method.method().to_string())
-                .collect::<Vec<_>>()
-                .join(", ");
-            writeln!(out, "public id: {}", *public_id)
-                .and_then(|()| writeln!(out, "created at: {created_at}"))
-                .and_then(|()| writeln!(out, "created on: {host}"))
-                .and_then(|()| writeln!(out, "granted: {granted}"))
-                .and_then(|()| out.flush())
-                .map_err(|error| {
-                    format!("the admin was made, and its public id not shown: {error}")
-                })
-        },
-        features::admins::CreateSoloOutcome::EmailTaken => {
-            Err(format!("{EMAIL_TAKEN}, and the password shown is of no admin"))
-        },
-        features::admins::CreateSoloOutcome::GranterAlreadyExists => {
-            Err(format!("{SOLO_GRANTER_EXISTS}, and the password shown is of no admin"))
-        },
-    }
-}
+const PASSWORD_SHOWN: &str =
+    "and the password shown is of no admin, unless a run again says the email is taken";
 
 #[cfg(test)]
 mod tests {
@@ -990,8 +1003,18 @@ mod tests {
         let host =
             database::queries::admin_users::Host::try_from("serialmint-7d9f8b6c4-x2k8q".to_owned())
                 .unwrap();
-        crate::commands::create(database, sessions, &hasher, &cipher, &indexes, &email, &host, out)
-            .await
+        crate::commands::create(
+            database,
+            sessions,
+            &hasher,
+            &cipher,
+            &indexes,
+            &email,
+            &host,
+            crate::commands::CreateMode::Standard,
+            out,
+        )
+        .await
     }
 
     async fn admins(client: &tokio_postgres::Client) -> i64 {
@@ -1004,7 +1027,10 @@ mod tests {
 
         let refused = create(&database, &sessions, &mut Closed).await.unwrap_err();
 
-        assert!(refused.contains("no admin was made, as its password wasn't shown"), "{refused}");
+        assert!(
+            refused.starts_with("admin create: no admin was made, as its password wasn't shown:"),
+            "{refused}"
+        );
         assert_eq!(admins(&client).await, 0);
         let mut out = Writes(Vec::new());
         create(&database, &sessions, &mut out).await.unwrap();
@@ -1041,8 +1067,16 @@ mod tests {
                       WHERE version = (SELECT max(version) FROM __diesel_schema_migrations)
                       RETURNING version";
         let version: String = client.query_one(latest, &[]).await.unwrap().get(0);
-        let pending_err = crate::commands::create_solo(
-            &database, &sessions, &hasher, &cipher, &indexes, &email, &host, &mut out,
+        let pending_err = crate::commands::create(
+            &database,
+            &sessions,
+            &hasher,
+            &cipher,
+            &indexes,
+            &email,
+            &host,
+            crate::commands::CreateMode::Solo,
+            &mut out,
         )
         .await
         .unwrap_err();
@@ -1054,7 +1088,7 @@ mod tests {
             .await
             .unwrap();
 
-        let closed_err = crate::commands::create_solo(
+        let closed_err = crate::commands::create(
             &database,
             &sessions,
             &hasher,
@@ -1062,18 +1096,29 @@ mod tests {
             &indexes,
             &email,
             &host,
+            crate::commands::CreateMode::Solo,
             &mut Closed,
         )
         .await
         .unwrap_err();
         assert!(
-            closed_err.contains("no admin was made, as its password wasn't shown"),
+            closed_err.starts_with(
+                "admin create --solo: no admin was made, as its password wasn't shown:"
+            ),
             "{closed_err}"
         );
         assert_eq!(admins(&client).await, 0);
 
-        crate::commands::create_solo(
-            &database, &sessions, &hasher, &cipher, &indexes, &email, &host, &mut out,
+        crate::commands::create(
+            &database,
+            &sessions,
+            &hasher,
+            &cipher,
+            &indexes,
+            &email,
+            &host,
+            crate::commands::CreateMode::Solo,
+            &mut out,
         )
         .await
         .unwrap();
@@ -1099,7 +1144,7 @@ mod tests {
         );
 
         let second = features::admins::Email::try_from("second@example.com".to_owned()).unwrap();
-        let err = crate::commands::create_solo(
+        let err = crate::commands::create(
             &database,
             &sessions,
             &hasher,
@@ -1107,6 +1152,7 @@ mod tests {
             &indexes,
             &second,
             &host,
+            crate::commands::CreateMode::Solo,
             &mut Writes(Vec::new()),
         )
         .await

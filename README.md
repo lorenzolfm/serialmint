@@ -138,6 +138,16 @@ serialmint admin --endpoint https://mint.example.com:443 --ca-cert /path/to/ca.p
 serialmint admin keysets rotate --input-fee 50 --expected-active-keyset-id 009a1f293253e41e
 ```
 
+Every rotation now requires `--input-fee`, including rotations that keep the current fee.
+Update scripts to pass the intended value explicitly. See the runbooks before rotating.
+
+### Day-2 Runbooks
+
+- [Keyset Rotation](docs/runbooks/keyset-rotation.md) covers step-up authentication and
+  verification across pods.
+- [Fee Updates](docs/runbooks/fee-updates.md) explains how to set or change `input_fee_ppk`
+  (`0..=100000`) after first boot.
+
 ## Single-Node Database Sizing
 
 Each pod opens four connection pools (`public`, `admin`, `outbox`, `crons`) plus 3 non-pooled
