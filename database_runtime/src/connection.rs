@@ -579,7 +579,7 @@ where
         S: sealed::Writable,
         Self: sealed::Executable<'query>,
     {
-        execute_discarded(self, connection, 1..=1)
+        Run::execute_exact(self, connection, 1)
     }
 
     #[track_caller]
@@ -611,7 +611,12 @@ where
         S: sealed::Writable,
         Self: sealed::Executable<'query>,
     {
-        execute_discarded(self, connection, n..=n)
+        let executed = Run::execute_interval(self, connection, n..=n);
+        async move {
+            let affected = executed.await?;
+            assert_eq!(affected, n);
+            Ok(())
+        }
     }
 
     #[track_caller]
@@ -638,7 +643,7 @@ where
         S: sealed::Writable,
         Self: sealed::Executable<'query>,
     {
-        execute_discarded(self, connection, 0..=0)
+        Run::execute_exact(self, connection, 0)
     }
 
     #[track_caller]
@@ -653,21 +658,6 @@ where
     {
         Run::execute_interval(self, connection, 0..=usize::MAX)
     }
-}
-
-#[track_caller]
-fn execute_discarded<'session, 'query, S, Statement>(
-    statement: Statement,
-    connection: &'session mut S,
-    expected: std::ops::RangeInclusive<usize>,
-) -> impl Future<Output = RunResult<()>> + Send + use<'session, 'query, S, Statement>
-where
-    'session: 'query,
-    S: sealed::Writable,
-    Statement: Run<S> + sealed::Executable<'query>,
-{
-    let executed = Run::execute_interval(statement, connection, expected);
-    async move { executed.await.map(drop) }
 }
 
 fn one<Row>(mut rows: Vec<Row>) -> Row {
