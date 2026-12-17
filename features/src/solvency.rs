@@ -342,6 +342,15 @@ mod tests {
         assert_eq!(solvent.total_reserves_satoshis, 205);
         assert_eq!(solvent.deficit_satoshis, 0);
 
+        let exact = crate::solvency::LndBalances {
+            channel_local_satoshis: 200,
+            ..crate::solvency::LndBalances::default()
+        };
+        let exact_eval = base_report.evaluate(exact);
+        assert!(exact_eval.solvent);
+        assert_eq!(exact_eval.total_reserves_satoshis, 200);
+        assert_eq!(exact_eval.deficit_satoshis, 0);
+
         let short = crate::solvency::LndBalances {
             channel_local_satoshis: 150,
             ..crate::solvency::LndBalances::default()

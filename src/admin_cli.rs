@@ -2628,6 +2628,17 @@ mod tests {
         assert!(text.contains("onchain_unconfirmed: 15 sat"), "{text}");
         assert!(text.contains("01abcd unit=sat issued=300 spent=100 outstanding=200"), "{text}");
         assert!(text.contains("01ef01 unit=sat issued=10 spent=15 excess_spent=5"), "{text}");
+
+        let empty_response = crate::proto::admin::GetSolvencyResponse {
+            solvent: true,
+            ..crate::proto::admin::GetSolvencyResponse::default()
+        };
+        let mut empty_out = Vec::new();
+        crate::admin_cli::write_solvency(&mut empty_out, &empty_response).unwrap();
+        let empty_text = String::from_utf8(empty_out).unwrap();
+        assert!(empty_text.contains("status: solvent"), "{empty_text}");
+        assert!(empty_text.contains("keysets: none"), "{empty_text}");
+        assert!(empty_text.contains("ledger_anomalies: none"), "{empty_text}");
     }
 
     #[tokio::test]
