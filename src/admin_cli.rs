@@ -2173,6 +2173,31 @@ mod tests {
                 "melts",
                 "resolve",
                 &digest,
+                "--fee-paid",
+                "5",
+                "--preimage",
+                &preimage,
+                "--state-version",
+                "2",
+                "--settle",
+            ]))
+            .unwrap()
+            .unwrap()
+            .action,
+            crate::admin_cli::Action::MeltsResolve {
+                quote_digest: digest.clone(),
+                expected_state_version: 2,
+                resolution: crate::admin_cli::MeltResolution::Settle {
+                    preimage: preimage.clone(),
+                    fee_paid_satoshis: 5,
+                },
+            }
+        );
+        assert_eq!(
+            crate::admin_cli::parse(&words(&[
+                "melts",
+                "resolve",
+                &digest,
                 "--state-version",
                 "3",
                 "--fail",
@@ -2834,8 +2859,19 @@ mod tests {
             &["melts", "resolve", &"a".repeat(64), "--state-version", "1", "--fail"],
             "no\n",
         )
-        .await;
-        assert!(abort_resolve.is_err());
+        .await
+        .unwrap_err();
+        assert!(abort_resolve.contains("aborted"), "{abort_resolve}");
+
+        let confirmed_resolve = run_cli(
+            endpoint,
+            &session_path,
+            &["melts", "resolve", &"a".repeat(64), "--state-version", "1", "--fail"],
+            &format!("yes\n{new_password}\n\n"),
+        )
+        .await
+        .unwrap_err();
+        assert!(!confirmed_resolve.contains("aborted"), "{confirmed_resolve}");
 
         let (out, _) = run_cli(endpoint, &session_path, &["sign-out"], "").await.unwrap();
         assert!(out.contains("signed out"), "{out}");
