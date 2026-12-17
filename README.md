@@ -64,7 +64,8 @@ sockets.
 
 ## CLI Reference
 
-Run `serialmint --help` or `serialmint --version` without setting any environment variables:
+Run `serialmint --help`, `serialmint --version`, or `<subcommand> --help` without setting any
+environment variables:
 
 ```sh
 serialmint --help
@@ -73,27 +74,60 @@ serialmint admin --help
 serialmint admin create --help
 serialmint admin deactivate --help
 serialmint admin remove-passkeys --help
+serialmint admin logs --help
 ```
 
-### Subcommands
+### Direct-Database Subcommands
 
 | Command | Stdin | Required Environment Variables |
 | --- | --- | --- |
 | `serialmint` | None | Full server configuration (see below) |
-| `serialmint admin create` | Admin email | `DATABASE_URL`, `BLIND_INDEX_KEY`, `CIPHER_KEY_*` |
-| `serialmint admin deactivate` | Admin email | `DATABASE_URL`, `BLIND_INDEX_KEY` |
-| `serialmint admin remove-passkeys` | Admin email | `DATABASE_URL`, `BLIND_INDEX_KEY` |
+| `serialmint admin create [--solo]` | Email | `DATABASE_URL`, `BLIND_INDEX_KEY`, `CIPHER_KEY_*` |
+| `serialmint admin deactivate` | Email | `DATABASE_URL`, `BLIND_INDEX_KEY` |
+| `serialmint admin remove-passkeys` | Email | `DATABASE_URL`, `BLIND_INDEX_KEY` |
 
-Admin subcommands load only their scoped environment variables and do not require `MINT_SEED`,
-`LND_*`, socket bindings, or telemetry settings. They work on both Linux and macOS.
+Pass `--solo` to `serialmint admin create` to grant all admin permissions at creation (only
+permitted when no active admin holds `GrantPermission`). Direct-database admin subcommands load
+only their scoped environment variables, verify `BLIND_INDEX_KEY` against `key_checks`, and do
+not require `MINT_SEED`, `LND_*`, socket bindings, or telemetry settings. They work on both
+Linux and macOS.
 
 Example:
 
 ```sh
-printf 'admin@example.com\n' | serialmint admin create
+printf 'admin@example.com\n' | serialmint admin create --solo
 printf 'admin@example.com\n' | serialmint admin remove-passkeys
 printf 'admin@example.com\n' | serialmint admin deactivate
 ```
+
+### gRPC Operator Subcommands
+
+Operate a running mint over `ADMIN_GRPC_SOCKET` with the following `serialmint admin`
+subcommands (each supports `-h` / `--help`):
+
+| Subcommand | Usage |
+| --- | --- |
+| `sign-in` | `serialmint admin sign-in <email>` |
+| `sign-out` | `serialmint admin sign-out` |
+| `change-password` | `serialmint admin change-password` |
+| `whoami` | `serialmint admin whoami` |
+| `totp` | `serialmint admin totp <enrol\|confirm\|remove>` |
+| `permissions` | `serialmint admin permissions <list\|grant\|revoke> ...` |
+| `crons` | `serialmint admin crons <list\|enable <key>\|disable <key>>` |
+| `keysets` | `serialmint admin keysets <list\|rotate [--unit sat] [--input-fee <ppk>]>` |
+| `logs` | `serialmint admin logs list [--after <id>] [--page-size <n>] [--show-body]` |
+| `melts` | `serialmint admin melts list-pending [--after-seconds <s> --after-id <id>]` |
+| `messages` | `serialmint admin messages <list-dead [--address <a>] [--after <id>]\|revive <id>>` |
+
+Global options may appear before, between, or after subcommand arguments:
+
+- `--endpoint <host:port>`: Admin gRPC target (hostname, IPv4, or bracketed IPv6). Defaults to
+  `ADMIN_GRPC_SOCKET` from process environment, `.env.override`, or `.env`.
+- `--session-file <path>`: Session token file path (written with mode `0600` on Unix). Defaults
+  to the first non-empty path from:
+  1. `SERIALMINT_ADMIN_SESSION`
+  2. `$XDG_RUNTIME_DIR/serialmint-admin.token`
+  3. `$HOME/.config/serialmint/admin.token`
 
 ## Single-Node Database Sizing
 

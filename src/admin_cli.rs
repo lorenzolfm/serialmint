@@ -1,3 +1,4 @@
+use prost::Message as _;
 use std::io::BufRead as _;
 use std::io::IsTerminal as _;
 use std::io::Read as _;
@@ -26,9 +27,74 @@ pub(crate) struct MeltCursor {
     pub(crate) id: i64,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Endpoint(String);
+
+impl Endpoint {
+    fn parse(value: &str) -> Result<Self, String> {
+        if value.is_empty()
+            || value.bytes().any(|byte| byte.is_ascii_whitespace() || byte.is_ascii_control())
+        {
+            return Err("expected host:port".to_owned());
+        }
+        if value.contains("://")
+            || value.contains('/')
+            || value.contains('?')
+            || value.contains('#')
+            || value.contains('@')
+        {
+            return Err("expected host:port without scheme, path, query, or userinfo".to_owned());
+        }
+        let uri = format!("http://{value}")
+            .parse::<tonic::transport::Uri>()
+            .map_err(|error| format!("expected host:port: {error}"))?;
+        if uri.scheme_str() != Some("http")
+            || uri.path_and_query().is_some_and(|path| path.as_str() != "/")
+        {
+            return Err("expected host:port without scheme or path".to_owned());
+        }
+        let Some(authority) = uri.authority() else {
+            return Err("expected host:port".to_owned());
+        };
+        if authority.as_str() != value
+            || authority.host().is_empty()
+            || authority.port_u16().is_none()
+        {
+            return Err("expected host:port".to_owned());
+        }
+        Ok(Self(value.to_owned()))
+    }
+}
+
+impl std::str::FromStr for Endpoint {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Self::parse(value)
+    }
+}
+
+impl From<std::net::SocketAddr> for Endpoint {
+    fn from(address: std::net::SocketAddr) -> Self {
+        Self(address.to_string())
+    }
+}
+
+impl std::fmt::Display for Endpoint {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+#[derive(Debug, PartialEq)]
+pub(crate) enum Parsed {
+    Request(Request),
+    Help(crate::commands::HelpTopic),
+}
+
 #[derive(Debug, PartialEq)]
 pub(crate) struct Request {
-    pub(crate) endpoint: Option<std::net::SocketAddr>,
+    pub(crate) endpoint: Option<Endpoint>,
     pub(crate) session_file: Option<std::path::PathBuf>,
     pub(crate) action: Action,
 }
@@ -71,6 +137,7 @@ pub(crate) enum Action {
     LogsList {
         after: Option<database::types::AdminLogId>,
         page_size: Option<database::queries::admin_logs::PageSize>,
+        show_body: bool,
     },
     MeltsListPending {
         after: Option<MeltCursor>,
@@ -84,10 +151,28 @@ pub(crate) enum Action {
     },
 }
 
-pub(crate) fn parse(words: &[String]) -> Option<Result<Request, String>> {
+fn subcommand_help_topic(name: &str) -> Option<crate::commands::HelpTopic> {
+    match name {
+        "sign-in" => Some(crate::commands::HelpTopic::AdminSignIn),
+        "sign-out" => Some(crate::commands::HelpTopic::AdminSignOut),
+        "change-password" => Some(crate::commands::HelpTopic::AdminChangePassword),
+        "whoami" => Some(crate::commands::HelpTopic::AdminWhoAmI),
+        "totp" => Some(crate::commands::HelpTopic::AdminTotp),
+        "permissions" => Some(crate::commands::HelpTopic::AdminPermissions),
+        "crons" => Some(crate::commands::HelpTopic::AdminCrons),
+        "keysets" => Some(crate::commands::HelpTopic::AdminKeysets),
+        "logs" => Some(crate::commands::HelpTopic::AdminLogs),
+        "melts" => Some(crate::commands::HelpTopic::AdminMelts),
+        "messages" => Some(crate::commands::HelpTopic::AdminMessages),
+        _ => None,
+    }
+}
+
+pub(crate) fn parse(words: &[String]) -> Option<Result<Parsed, String>> {
     let mut index = 0;
     let mut endpoint = None;
     let mut session_file = None;
+    let mut remaining = Vec::with_capacity(words.len());
     while index < words.len() {
         match words[index].as_str() {
             "--endpoint" => {
@@ -95,9 +180,9 @@ pub(crate) fn parse(words: &[String]) -> Option<Result<Request, String>> {
                     return Some(Err("--endpoint specified more than once".to_owned()));
                 }
                 let Some(value) = words.get(index + 1) else {
-                    return Some(Err("--endpoint requires a socket address".to_owned()));
+                    return Some(Err("--endpoint requires a host:port address".to_owned()));
                 };
-                match value.parse::<std::net::SocketAddr>() {
+                match Endpoint::parse(value) {
                     Ok(address) => endpoint = Some(address),
                     Err(error) => {
                         return Some(Err(format!("--endpoint {value}: {error}")));
@@ -118,12 +203,25 @@ pub(crate) fn parse(words: &[String]) -> Option<Result<Request, String>> {
                 session_file = Some(std::path::PathBuf::from(value));
                 index += 2;
             },
-            _ => break,
+            _ => {
+                remaining.push(words[index].clone());
+                index += 1;
+            },
         }
     }
-    let rest = words.get(index..)?;
-    let action = parse_action(rest)?;
-    Some(action.map(|action| Request { endpoint, session_file, action }))
+    if let [flag] = remaining.as_slice()
+        && crate::commands::is_help(flag)
+    {
+        return Some(Ok(Parsed::Help(crate::commands::HelpTopic::Admin)));
+    }
+    let first = remaining.first()?.as_str();
+    if let Some(topic) = subcommand_help_topic(first)
+        && remaining[1..].iter().any(|word| crate::commands::is_help(word))
+    {
+        return Some(Ok(Parsed::Help(topic)));
+    }
+    let action = parse_action(&remaining)?;
+    Some(action.map(|action| Parsed::Request(Request { endpoint, session_file, action })))
 }
 
 fn parse_action(words: &[String]) -> Option<Result<Action, String>> {
@@ -285,15 +383,18 @@ fn parse_keysets(tail: &[String]) -> Result<Action, String> {
 }
 
 fn parse_logs(tail: &[String]) -> Result<Action, String> {
+    const LOGS_USAGE: &str =
+        "usage: serialmint admin logs list [--after <id>] [--page-size <n>] [--show-body]";
     let Some((sub, args)) = tail.split_first() else {
-        return Err("usage: serialmint admin logs list [--after <id>] [--page-size <n>]".to_owned());
+        return Err(LOGS_USAGE.to_owned());
     };
     if sub != "list" {
-        return Err("usage: serialmint admin logs list [--after <id>] [--page-size <n>]".to_owned());
+        return Err(LOGS_USAGE.to_owned());
     }
     let mut index = 0;
     let mut after = None;
     let mut page_size = None;
+    let mut show_body = false;
     while index < args.len() {
         match args[index].as_str() {
             "--after" => {
@@ -324,12 +425,19 @@ fn parse_logs(tail: &[String]) -> Result<Action, String> {
                 page_size = Some(bounded);
                 index += 2;
             },
+            "--show-body" => {
+                if show_body {
+                    return Err("--show-body specified more than once".to_owned());
+                }
+                show_body = true;
+                index += 1;
+            },
             other => {
                 return Err(format!("admin logs list: unexpected argument {other}"));
             },
         }
     }
-    Ok(Action::LogsList { after, page_size })
+    Ok(Action::LogsList { after, page_size, show_body })
 }
 
 fn parse_melts(tail: &[String]) -> Result<Action, String> {
@@ -519,7 +627,7 @@ fn parse_timestamp(value: &str) -> Result<prost_types::Timestamp, String> {
 pub(crate) async fn run(request: Request) -> Result<(), String> {
     let endpoint = match request.endpoint {
         Some(address) => address,
-        None => crate::environment::read_admin_grpc_socket()?,
+        None => Endpoint::from(crate::environment::read_admin_grpc_socket()?),
     };
     let session_file = match request.session_file {
         Some(path) => path,
@@ -531,7 +639,7 @@ pub(crate) async fn run(request: Request) -> Result<(), String> {
     let mut out = std::io::stdout().lock();
     let mut prompt = std::io::stderr().lock();
     let mut io = Io { input: &mut input, out: &mut out, prompt: &mut prompt, tty };
-    run_with_io(endpoint, &session_file, request.action, &mut io).await
+    run_with_io(&endpoint, &session_file, request.action, &mut io).await
 }
 
 struct Io<'io, R, W, E> {
@@ -874,8 +982,238 @@ fn encode_hex(bytes: &[u8]) -> String {
     out
 }
 
+fn single_line(text: &str) -> String {
+    text.replace(['\r', '\n'], " ")
+}
+
+fn format_step_up_proof(proof: Option<&crate::proto::admin::StepUpProof>) -> String {
+    let Some(proof) = proof else {
+        return "-".to_owned();
+    };
+    match proof.by.as_ref() {
+        Some(crate::proto::admin::step_up_proof::By::Password(password)) => {
+            let factor = match password.second_factor.as_ref() {
+                Some(crate::proto::admin::password_proof::SecondFactor::TotpCode(_)) => "totp_code",
+                Some(crate::proto::admin::password_proof::SecondFactor::RecoveryCode(_)) => {
+                    "recovery_code"
+                },
+                Some(crate::proto::admin::password_proof::SecondFactor::None(())) => "none",
+                None => "-",
+            };
+            format!("password({factor})")
+        },
+        Some(crate::proto::admin::step_up_proof::By::Passkey(assertion)) => {
+            format!("passkey(credential_id={})", encode_hex(&assertion.credential_id))
+        },
+        None => "-".to_owned(),
+    }
+}
+
+fn rpc_name(method: &str) -> Option<&str> {
+    let rest = method.strip_prefix('/')?;
+    for service in
+        [database::queries::admin_logs::SERVICE, database::queries::admin_logs::LEGACY_SERVICE]
+    {
+        if let Some(name) = rest.strip_prefix(service).and_then(|tail| tail.strip_prefix('/')) {
+            return Some(name);
+        }
+    }
+    None
+}
+
+fn format_log_body(method: &str, body: &[u8]) -> String {
+    if body.is_empty() {
+        return "-".to_owned();
+    }
+    let Some(rpc) = rpc_name(method).and_then(features::admin_permissions::Rpc::named) else {
+        return format!("hex:{}", encode_hex(body));
+    };
+    let decoded = match rpc {
+        features::admin_permissions::Rpc::SignIn => {
+            crate::proto::admin::SignInRequest::decode(body).ok().map(|req| {
+                let factor = match req.second_factor.as_ref() {
+                    Some(crate::proto::admin::sign_in_request::SecondFactor::TotpCode(_)) => {
+                        "totp_code"
+                    },
+                    Some(crate::proto::admin::sign_in_request::SecondFactor::RecoveryCode(_)) => {
+                        "recovery_code"
+                    },
+                    Some(crate::proto::admin::sign_in_request::SecondFactor::None(())) => "none",
+                    None => "-",
+                };
+                format!("email={} second_factor={factor}", single_line(&req.email))
+            })
+        },
+        features::admin_permissions::Rpc::ChangePassword => {
+            crate::proto::admin::ChangePasswordRequest::decode(body).ok().map(|req| {
+                let factor = match req.second_factor.as_ref() {
+                    Some(crate::proto::admin::change_password_request::SecondFactor::TotpCode(
+                        _,
+                    )) => "totp_code",
+                    Some(
+                        crate::proto::admin::change_password_request::SecondFactor::RecoveryCode(_),
+                    ) => "recovery_code",
+                    Some(crate::proto::admin::change_password_request::SecondFactor::None(())) => {
+                        "none"
+                    },
+                    None => "-",
+                };
+                format!("second_factor={factor}")
+            })
+        },
+        features::admin_permissions::Rpc::RemoveTotp => {
+            crate::proto::admin::RemoveTotpRequest::decode(body)
+                .ok()
+                .map(|req| format!("proof={}", format_step_up_proof(req.proof.as_ref())))
+        },
+        features::admin_permissions::Rpc::FinishAddPasskey => {
+            crate::proto::admin::FinishAddPasskeyRequest::decode(body).ok().map(|req| {
+                format!(
+                    "name={} challenge_bytes={} client_data_bytes={} attestation_bytes={} proof={}",
+                    single_line(&req.name),
+                    req.challenge.len(),
+                    req.client_data_json.len(),
+                    req.attestation_object.len(),
+                    format_step_up_proof(req.proof.as_ref()),
+                )
+            })
+        },
+        features::admin_permissions::Rpc::RemovePasskey => {
+            crate::proto::admin::RemovePasskeyRequest::decode(body).ok().map(|req| {
+                format!(
+                    "credential_id={} proof={}",
+                    encode_hex(&req.credential_id),
+                    format_step_up_proof(req.proof.as_ref()),
+                )
+            })
+        },
+        features::admin_permissions::Rpc::FinishPasskeySignIn => {
+            crate::proto::admin::FinishPasskeySignInRequest::decode(body).ok().map(|req| match req
+                .assertion
+                .as_ref()
+            {
+                Some(assertion) => format!(
+                    "credential_id={} challenge_bytes={}",
+                    encode_hex(&assertion.credential_id),
+                    assertion.challenge.len(),
+                ),
+                None => "assertion=-".to_owned(),
+            })
+        },
+        features::admin_permissions::Rpc::GrantPermission => {
+            crate::proto::admin::GrantPermissionRequest::decode(body).ok().map(|req| {
+                let expiry = match req.expiry.as_ref() {
+                    Some(crate::proto::admin::grant_permission_request::Expiry::ExpiresAt(ts)) => {
+                        format!("expires_at={}", format_timestamp(Some(ts)))
+                    },
+                    Some(crate::proto::admin::grant_permission_request::Expiry::Never(())) => {
+                        "never".to_owned()
+                    },
+                    None => "-".to_owned(),
+                };
+                format!(
+                    "public_id={} method={} expiry={expiry} proof={}",
+                    single_line(&req.public_id),
+                    single_line(&req.method),
+                    format_step_up_proof(req.proof.as_ref()),
+                )
+            })
+        },
+        features::admin_permissions::Rpc::RevokePermission => {
+            crate::proto::admin::RevokePermissionRequest::decode(body).ok().map(|req| {
+                format!(
+                    "public_id={} method={} proof={}",
+                    single_line(&req.public_id),
+                    single_line(&req.method),
+                    format_step_up_proof(req.proof.as_ref()),
+                )
+            })
+        },
+        features::admin_permissions::Rpc::ListPermissions => {
+            crate::proto::admin::ListPermissionsRequest::decode(body).ok().map(|req| {
+                let after = req.after.map_or_else(|| "-".to_owned(), |id| id.to_string());
+                format!("public_id={} after={after}", single_line(&req.public_id))
+            })
+        },
+        features::admin_permissions::Rpc::SetCronEnabled => {
+            crate::proto::admin::SetCronEnabledRequest::decode(body).ok().map(|req| {
+                let switch = match req.switch.as_ref() {
+                    Some(crate::proto::admin::set_cron_enabled_request::Switch::On(())) => "on",
+                    Some(crate::proto::admin::set_cron_enabled_request::Switch::Off(())) => "off",
+                    None => "-",
+                };
+                format!("key={} switch={switch}", single_line(&req.key))
+            })
+        },
+        features::admin_permissions::Rpc::RotateKeyset => {
+            crate::proto::admin::RotateKeysetRequest::decode(body).ok().map(|req| {
+                let unit = match req.unit.as_ref() {
+                    Some(crate::proto::admin::rotate_keyset_request::Unit::Sat(())) => "sat",
+                    None => "-",
+                };
+                let fee = match req.input_fee.as_ref() {
+                    Some(crate::proto::admin::rotate_keyset_request::InputFee::Zero(())) => {
+                        "0".to_owned()
+                    },
+                    Some(
+                        crate::proto::admin::rotate_keyset_request::InputFee::PartsPerThousand(ppk),
+                    ) => ppk.to_string(),
+                    None => "-".to_owned(),
+                };
+                format!(
+                    "unit={unit} fee_ppk={fee} expected_active={} proof={}",
+                    single_line(&req.expected_active_keyset_id),
+                    format_step_up_proof(req.proof.as_ref()),
+                )
+            })
+        },
+        features::admin_permissions::Rpc::ListPendingMelts => {
+            crate::proto::admin::ListPendingMeltsRequest::decode(body).ok().map(|req| {
+                match req.after.as_ref() {
+                    Some(cursor) => {
+                        let pending_at = format_timestamp(cursor.pending_at.as_ref());
+                        format!("after_pending_at={pending_at} after_id={}", cursor.id)
+                    },
+                    None => "after=-".to_owned(),
+                }
+            })
+        },
+        features::admin_permissions::Rpc::ListDeadMessages => {
+            crate::proto::admin::ListDeadMessagesRequest::decode(body).ok().map(|req| {
+                let address = req.address.as_deref().map_or_else(|| "-".to_owned(), single_line);
+                let after = req.after.map_or_else(|| "-".to_owned(), |id| id.to_string());
+                format!("address={address} after={after}")
+            })
+        },
+        features::admin_permissions::Rpc::ReviveMessage => {
+            crate::proto::admin::ReviveMessageRequest::decode(body)
+                .ok()
+                .map(|req| format!("id={}", req.id))
+        },
+        features::admin_permissions::Rpc::ListAdminLogs => {
+            crate::proto::admin::ListAdminLogsRequest::decode(body).ok().map(|req| {
+                let after = req.after.map_or_else(|| "-".to_owned(), |id| id.to_string());
+                let page_size =
+                    req.page_size.map_or_else(|| "-".to_owned(), |size| size.to_string());
+                format!("after={after} page_size={page_size}")
+            })
+        },
+        features::admin_permissions::Rpc::SignOut
+        | features::admin_permissions::Rpc::WhoAmI
+        | features::admin_permissions::Rpc::EnrolTotp
+        | features::admin_permissions::Rpc::ConfirmTotp
+        | features::admin_permissions::Rpc::ListCrons
+        | features::admin_permissions::Rpc::BeginAddPasskey
+        | features::admin_permissions::Rpc::ListPasskeys
+        | features::admin_permissions::Rpc::BeginPasskeySignIn
+        | features::admin_permissions::Rpc::BeginPasskeyStepUp
+        | features::admin_permissions::Rpc::ListKeysets => None,
+    };
+    decoded.unwrap_or_else(|| format!("hex:{}", encode_hex(body)))
+}
+
 async fn run_with_io<R: std::io::BufRead, W: std::io::Write, E: std::io::Write>(
-    endpoint: std::net::SocketAddr,
+    endpoint: &Endpoint,
     session_file: &std::path::Path,
     action: Action,
     io: &mut Io<'_, R, W, E>,
@@ -1271,7 +1609,7 @@ async fn run_with_io<R: std::io::BufRead, W: std::io::Write, E: std::io::Write>(
             .and_then(|()| io.out.flush())
             .map_err(|error| format!("stdout: {error}"))
         },
-        Action::LogsList { after, page_size } => {
+        Action::LogsList { after, page_size, show_body } => {
             let token = read_session_token(session_file)?;
             let request = authorized(
                 crate::proto::admin::ListAdminLogsRequest {
@@ -1295,10 +1633,15 @@ async fn run_with_io<R: std::io::BufRead, W: std::io::Write, E: std::io::Write>(
                 };
                 let commit = log.commit.as_deref().unwrap_or("-");
                 let trace = log.trace_id.as_deref().map_or_else(|| "-".to_owned(), encode_hex);
+                let body_suffix = if show_body {
+                    format!(" body={}", format_log_body(&log.method, &log.request_body))
+                } else {
+                    String::new()
+                };
                 writeln!(
                     io.out,
                     "id={} at={at} method={} code={code} admin={admin} session={session} \
-                     commit={commit} trace={trace} body_bytes={}",
+                     commit={commit} trace={trace} body_bytes={}{body_suffix}",
                     log.id,
                     log.method,
                     log.request_body.len()
@@ -1397,13 +1740,22 @@ async fn run_with_io<R: std::io::BufRead, W: std::io::Write, E: std::io::Write>(
 
 #[cfg(test)]
 mod tests {
+    use prost::Message as _;
+
     fn words(items: &[&str]) -> Vec<String> {
         items.iter().map(|item| (*item).to_owned()).collect()
     }
 
+    fn parse_request(items: &[&str]) -> crate::admin_cli::Request {
+        match crate::admin_cli::parse(&words(items)).unwrap().unwrap() {
+            crate::admin_cli::Parsed::Request(request) => request,
+            crate::admin_cli::Parsed::Help(topic) => panic!("expected request, got help {topic:?}"),
+        }
+    }
+
     #[test]
     fn parses_operator_subcommands_and_global_flags() {
-        let parsed = crate::admin_cli::parse(&words(&[
+        let parsed = parse_request(&[
             "--endpoint",
             "127.0.0.1:50052",
             "--session-file",
@@ -1414,9 +1766,7 @@ mod tests {
             "42",
             "--page-size",
             "25",
-        ]))
-        .unwrap()
-        .unwrap();
+        ]);
         assert_eq!(
             parsed,
             crate::admin_cli::Request {
@@ -1425,10 +1775,11 @@ mod tests {
                 action: crate::admin_cli::Action::LogsList {
                     after: Some(database::types::AdminLogId::from_positive(42).unwrap()),
                     page_size: Some(database::queries::admin_logs::PageSize::new(25).unwrap()),
+                    show_body: false,
                 },
             }
         );
-        let swapped = crate::admin_cli::parse(&words(&[
+        let swapped = parse_request(&[
             "--session-file",
             "/tmp/tok",
             "--endpoint",
@@ -1439,9 +1790,7 @@ mod tests {
             "25",
             "--after",
             "42",
-        ]))
-        .unwrap()
-        .unwrap();
+        ]);
         assert_eq!(swapped, parsed);
 
         assert!(crate::admin_cli::parse(&words(&["--endpoint"])).unwrap().is_err());
@@ -1476,7 +1825,7 @@ mod tests {
         assert!(crate::admin_cli::parse(&words(&[])).is_none());
 
         assert_eq!(
-            crate::admin_cli::parse(&words(&["sign-in", "a@b.c"])).unwrap().unwrap().action,
+            parse_request(&["sign-in", "a@b.c"]).action,
             crate::admin_cli::Action::SignIn { email: "a@b.c".to_owned() }
         );
         assert!(crate::admin_cli::parse(&words(&["sign-in", "-x"])).unwrap().is_err());
@@ -1487,35 +1836,26 @@ mod tests {
             ("change-password", crate::admin_cli::Action::ChangePassword),
             ("whoami", crate::admin_cli::Action::WhoAmI),
         ] {
-            assert_eq!(crate::admin_cli::parse(&words(&[cmd])).unwrap().unwrap().action, expected);
+            assert_eq!(parse_request(&[cmd]).action, expected);
             assert!(crate::admin_cli::parse(&words(&[cmd, "extra"])).unwrap().is_err());
         }
 
+        assert_eq!(parse_request(&["totp", "enrol"]).action, crate::admin_cli::Action::TotpEnrol);
         assert_eq!(
-            crate::admin_cli::parse(&words(&["totp", "enrol"])).unwrap().unwrap().action,
-            crate::admin_cli::Action::TotpEnrol
-        );
-        assert_eq!(
-            crate::admin_cli::parse(&words(&["totp", "confirm"])).unwrap().unwrap().action,
+            parse_request(&["totp", "confirm"]).action,
             crate::admin_cli::Action::TotpConfirm
         );
-        assert_eq!(
-            crate::admin_cli::parse(&words(&["totp", "remove"])).unwrap().unwrap().action,
-            crate::admin_cli::Action::TotpRemove
-        );
+        assert_eq!(parse_request(&["totp", "remove"]).action, crate::admin_cli::Action::TotpRemove);
         assert!(crate::admin_cli::parse(&words(&["totp", "bad"])).unwrap().is_err());
 
         let uid = "01955555-5555-7555-8555-555555555555";
         let method = "/serialmint.admin.v1.AdminService/ListKeysets";
         assert_eq!(
-            crate::admin_cli::parse(&words(&["permissions", "list", uid])).unwrap().unwrap().action,
+            parse_request(&["permissions", "list", uid]).action,
             crate::admin_cli::Action::PermissionsList { public_id: uid.to_owned(), after: None }
         );
         assert_eq!(
-            crate::admin_cli::parse(&words(&["permissions", "list", uid, "--after", "9"]))
-                .unwrap()
-                .unwrap()
-                .action,
+            parse_request(&["permissions", "list", uid, "--after", "9"]).action,
             crate::admin_cli::Action::PermissionsList { public_id: uid.to_owned(), after: Some(9) }
         );
         assert!(crate::admin_cli::parse(&words(&["permissions"])).unwrap().is_err());
@@ -1526,10 +1866,7 @@ mod tests {
                 .is_err()
         );
         assert_eq!(
-            crate::admin_cli::parse(&words(&["permissions", "grant", uid, method]))
-                .unwrap()
-                .unwrap()
-                .action,
+            parse_request(&["permissions", "grant", uid, method]).action,
             crate::admin_cli::Action::PermissionsGrant {
                 public_id: uid.to_owned(),
                 method: method.to_owned(),
@@ -1537,26 +1874,21 @@ mod tests {
             }
         );
         assert_eq!(
-            crate::admin_cli::parse(&words(&["permissions", "grant", uid, method, "--never"]))
-                .unwrap()
-                .unwrap()
-                .action,
+            parse_request(&["permissions", "grant", uid, method, "--never"]).action,
             crate::admin_cli::Action::PermissionsGrant {
                 public_id: uid.to_owned(),
                 method: method.to_owned(),
                 expires_at: None,
             }
         );
-        let grant = crate::admin_cli::parse(&words(&[
+        let grant = parse_request(&[
             "permissions",
             "grant",
             uid,
             method,
             "--expires-at",
             "2027-01-01T00:00:00Z",
-        ]))
-        .unwrap()
-        .unwrap();
+        ]);
         assert_eq!(
             grant.action,
             crate::admin_cli::Action::PermissionsGrant {
@@ -1565,16 +1897,8 @@ mod tests {
                 expires_at: Some(prost_types::Timestamp { seconds: 1_798_761_600, nanos: 0 }),
             }
         );
-        let grant_unix = crate::admin_cli::parse(&words(&[
-            "permissions",
-            "grant",
-            uid,
-            method,
-            "--expires-at",
-            "1800000000",
-        ]))
-        .unwrap()
-        .unwrap();
+        let grant_unix =
+            parse_request(&["permissions", "grant", uid, method, "--expires-at", "1800000000"]);
         assert_eq!(
             grant_unix.action,
             crate::admin_cli::Action::PermissionsGrant {
@@ -1602,10 +1926,7 @@ mod tests {
             .is_err()
         );
         assert_eq!(
-            crate::admin_cli::parse(&words(&["permissions", "revoke", uid, method]))
-                .unwrap()
-                .unwrap()
-                .action,
+            parse_request(&["permissions", "revoke", uid, method]).action,
             crate::admin_cli::Action::PermissionsRevoke {
                 public_id: uid.to_owned(),
                 method: method.to_owned(),
@@ -1614,35 +1935,23 @@ mod tests {
         assert!(crate::admin_cli::parse(&words(&["permissions", "revoke", uid])).unwrap().is_err());
         assert!(crate::admin_cli::parse(&words(&["permissions", "bad"])).unwrap().is_err());
 
+        assert_eq!(parse_request(&["crons", "list"]).action, crate::admin_cli::Action::CronsList);
         assert_eq!(
-            crate::admin_cli::parse(&words(&["crons", "list"])).unwrap().unwrap().action,
-            crate::admin_cli::Action::CronsList
-        );
-        assert_eq!(
-            crate::admin_cli::parse(&words(&["crons", "enable", "k"])).unwrap().unwrap().action,
+            parse_request(&["crons", "enable", "k"]).action,
             crate::admin_cli::Action::CronsEnable { key: "k".to_owned() }
         );
         assert_eq!(
-            crate::admin_cli::parse(&words(&["crons", "disable", "k"])).unwrap().unwrap().action,
+            parse_request(&["crons", "disable", "k"]).action,
             crate::admin_cli::Action::CronsDisable { key: "k".to_owned() }
         );
         assert!(crate::admin_cli::parse(&words(&["crons", "bad"])).unwrap().is_err());
         assert!(crate::admin_cli::parse(&words(&["crons", "bad", "k"])).unwrap().is_err());
 
         assert_eq!(
-            crate::admin_cli::parse(&words(&["keysets", "list"])).unwrap().unwrap().action,
+            parse_request(&["keysets", "list"]).action,
             crate::admin_cli::Action::KeysetsList
         );
-        let rotate = crate::admin_cli::parse(&words(&[
-            "keysets",
-            "rotate",
-            "--unit",
-            "sat",
-            "--input-fee",
-            "100",
-        ]))
-        .unwrap()
-        .unwrap();
+        let rotate = parse_request(&["keysets", "rotate", "--unit", "sat", "--input-fee", "100"]);
         assert_eq!(
             rotate.action,
             crate::admin_cli::Action::KeysetsRotate {
@@ -1651,16 +1960,8 @@ mod tests {
                 ),
             }
         );
-        let rotate_swapped = crate::admin_cli::parse(&words(&[
-            "keysets",
-            "rotate",
-            "--input-fee",
-            "100",
-            "--unit",
-            "sat",
-        ]))
-        .unwrap()
-        .unwrap();
+        let rotate_swapped =
+            parse_request(&["keysets", "rotate", "--input-fee", "100", "--unit", "sat"]);
         assert_eq!(rotate_swapped.action, rotate.action);
         assert!(crate::admin_cli::parse(&words(&["keysets"])).unwrap().is_err());
         assert!(crate::admin_cli::parse(&words(&["keysets", "bad"])).unwrap().is_err());
@@ -1731,11 +2032,11 @@ mod tests {
         assert!(crate::admin_cli::parse(&words(&["logs", "list", "--bad"])).unwrap().is_err());
 
         assert_eq!(
-            crate::admin_cli::parse(&words(&["melts", "list-pending"])).unwrap().unwrap().action,
+            parse_request(&["melts", "list-pending"]).action,
             crate::admin_cli::Action::MeltsListPending { after: None }
         );
         assert_eq!(
-            crate::admin_cli::parse(&words(&[
+            parse_request(&[
                 "melts",
                 "list-pending",
                 "--after-seconds",
@@ -1744,16 +2045,14 @@ mod tests {
                 "5",
                 "--after-id",
                 "3",
-            ]))
-            .unwrap()
-            .unwrap()
+            ])
             .action,
             crate::admin_cli::Action::MeltsListPending {
                 after: Some(crate::admin_cli::MeltCursor { seconds: 10, nanos: 5, id: 3 }),
             }
         );
         assert_eq!(
-            crate::admin_cli::parse(&words(&[
+            parse_request(&[
                 "melts",
                 "list-pending",
                 "--after-nanos",
@@ -1762,42 +2061,22 @@ mod tests {
                 "3",
                 "--after-seconds",
                 "10",
-            ]))
-            .unwrap()
-            .unwrap()
+            ])
             .action,
             crate::admin_cli::Action::MeltsListPending {
                 after: Some(crate::admin_cli::MeltCursor { seconds: 10, nanos: 5, id: 3 }),
             }
         );
         assert_eq!(
-            crate::admin_cli::parse(&words(&[
-                "melts",
-                "list-pending",
-                "--after-id",
-                "3",
-                "--after-seconds",
-                "10",
-            ]))
-            .unwrap()
-            .unwrap()
-            .action,
+            parse_request(&["melts", "list-pending", "--after-id", "3", "--after-seconds", "10",])
+                .action,
             crate::admin_cli::Action::MeltsListPending {
                 after: Some(crate::admin_cli::MeltCursor { seconds: 10, nanos: 0, id: 3 }),
             }
         );
         assert_eq!(
-            crate::admin_cli::parse(&words(&[
-                "melts",
-                "list-pending",
-                "--after-id",
-                "3",
-                "--after-seconds",
-                "0",
-            ]))
-            .unwrap()
-            .unwrap()
-            .action,
+            parse_request(&["melts", "list-pending", "--after-id", "3", "--after-seconds", "0"])
+                .action,
             crate::admin_cli::Action::MeltsListPending {
                 after: Some(crate::admin_cli::MeltCursor { seconds: 0, nanos: 0, id: 3 }),
             }
@@ -1900,41 +2179,21 @@ mod tests {
         );
 
         assert_eq!(
-            crate::admin_cli::parse(&words(&[
-                "messages",
-                "list-dead",
-                "--address",
-                "melt",
-                "--after",
-                "7",
-            ]))
-            .unwrap()
-            .unwrap()
-            .action,
+            parse_request(&["messages", "list-dead", "--address", "melt", "--after", "7"]).action,
             crate::admin_cli::Action::MessagesListDead {
                 address: Some("melt".to_owned()),
                 after: Some(7),
             }
         );
         assert_eq!(
-            crate::admin_cli::parse(&words(&[
-                "messages",
-                "list-dead",
-                "--after",
-                "7",
-                "--address",
-                "melt",
-            ]))
-            .unwrap()
-            .unwrap()
-            .action,
+            parse_request(&["messages", "list-dead", "--after", "7", "--address", "melt"]).action,
             crate::admin_cli::Action::MessagesListDead {
                 address: Some("melt".to_owned()),
                 after: Some(7),
             }
         );
         assert_eq!(
-            crate::admin_cli::parse(&words(&["messages", "revive", "9"])).unwrap().unwrap().action,
+            parse_request(&["messages", "revive", "9"]).action,
             crate::admin_cli::Action::MessagesRevive { id: 9 }
         );
         assert!(crate::admin_cli::parse(&words(&["messages"])).unwrap().is_err());
@@ -1986,6 +2245,251 @@ mod tests {
         assert!(crate::admin_cli::parse(&words(&["messages", "revive"])).unwrap().is_err());
         assert!(crate::admin_cli::parse(&words(&["messages", "revive", "0"])).unwrap().is_err());
         assert!(crate::admin_cli::parse(&words(&["messages", "revive", "-1"])).unwrap().is_err());
+    }
+
+    #[test]
+    fn parses_trailing_global_flags_hostnames_help_and_show_body() {
+        let trailing = parse_request(&[
+            "logs",
+            "list",
+            "--after",
+            "42",
+            "--show-body",
+            "--endpoint",
+            "mint.internal:50052",
+            "--session-file",
+            "/tmp/tok",
+        ]);
+        assert_eq!(
+            trailing,
+            crate::admin_cli::Request {
+                endpoint: Some("mint.internal:50052".parse().unwrap()),
+                session_file: Some(std::path::PathBuf::from("/tmp/tok")),
+                action: crate::admin_cli::Action::LogsList {
+                    after: Some(database::types::AdminLogId::from_positive(42).unwrap()),
+                    page_size: None,
+                    show_body: true,
+                },
+            }
+        );
+        let interleaved = parse_request(&[
+            "logs",
+            "--endpoint",
+            "[::1]:50052",
+            "list",
+            "--session-file",
+            "/tmp/tok",
+            "--show-body",
+            "--after",
+            "42",
+        ]);
+        assert_eq!(interleaved.endpoint, Some("[::1]:50052".parse().unwrap()));
+        assert_eq!(interleaved.session_file, Some(std::path::PathBuf::from("/tmp/tok")));
+        assert_eq!(interleaved.action, trailing.action);
+
+        assert!(
+            crate::admin_cli::parse(&words(&["logs", "list", "--show-body", "--show-body",]))
+                .unwrap()
+                .is_err()
+        );
+        assert!(
+            crate::admin_cli::parse(&words(&[
+                "whoami",
+                "--endpoint",
+                "localhost:50052",
+                "--endpoint",
+                "localhost:50053",
+            ]))
+            .unwrap()
+            .is_err()
+        );
+        assert!(crate::admin_cli::parse(&words(&["whoami", "--endpoint"])).unwrap().is_err());
+        assert!(crate::admin_cli::parse(&words(&["whoami", "--session-file"])).unwrap().is_err());
+
+        for valid in [
+            "127.0.0.1:50052",
+            "localhost:50052",
+            "mint.internal:50052",
+            "admin-0.serialmint.svc.cluster.local:50052",
+            "[::1]:50052",
+            "[2001:db8::1]:443",
+        ] {
+            let parsed = parse_request(&["whoami", "--endpoint", valid]);
+            assert_eq!(parsed.endpoint.unwrap().to_string(), valid);
+        }
+        for invalid in [
+            "",
+            "localhost",
+            "localhost:",
+            ":50052",
+            "localhost:99999",
+            "http://localhost:50052",
+            "https://127.0.0.1:50052",
+            "localhost:50052/path",
+            "localhost:50052?q=1",
+            "localhost:50052#frag",
+            "user@localhost:50052",
+            "user:pass@localhost:50052",
+            "::1:50052",
+            "local host:50052",
+        ] {
+            assert!(
+                crate::admin_cli::parse(&words(&["whoami", "--endpoint", invalid]))
+                    .unwrap()
+                    .is_err(),
+                "should reject endpoint {invalid:?}"
+            );
+        }
+
+        for flag in ["-h", "--help"] {
+            for (subcommand, topic) in [
+                ("sign-in", crate::commands::HelpTopic::AdminSignIn),
+                ("sign-out", crate::commands::HelpTopic::AdminSignOut),
+                ("change-password", crate::commands::HelpTopic::AdminChangePassword),
+                ("whoami", crate::commands::HelpTopic::AdminWhoAmI),
+                ("totp", crate::commands::HelpTopic::AdminTotp),
+                ("permissions", crate::commands::HelpTopic::AdminPermissions),
+                ("crons", crate::commands::HelpTopic::AdminCrons),
+                ("keysets", crate::commands::HelpTopic::AdminKeysets),
+                ("logs", crate::commands::HelpTopic::AdminLogs),
+                ("melts", crate::commands::HelpTopic::AdminMelts),
+                ("messages", crate::commands::HelpTopic::AdminMessages),
+            ] {
+                assert_eq!(
+                    crate::admin_cli::parse(&words(&[subcommand, flag])),
+                    Some(Ok(crate::admin_cli::Parsed::Help(topic))),
+                    "{subcommand} {flag}"
+                );
+            }
+            assert_eq!(
+                crate::admin_cli::parse(&words(&["permissions", "grant", flag])),
+                Some(Ok(crate::admin_cli::Parsed::Help(
+                    crate::commands::HelpTopic::AdminPermissions
+                )))
+            );
+            assert_eq!(
+                crate::admin_cli::parse(&words(&[flag])),
+                Some(Ok(crate::admin_cli::Parsed::Help(crate::commands::HelpTopic::Admin)))
+            );
+        }
+    }
+
+    #[test]
+    fn formats_decoded_audit_log_bodies_and_hex_fallbacks() {
+        assert_eq!(
+            crate::admin_cli::format_log_body("/serialmint.admin.v1.AdminService/SignIn", &[]),
+            "-"
+        );
+
+        let sign_in = crate::proto::admin::SignInRequest {
+            email: "admin@example.com".to_owned(),
+            password: String::new(),
+            second_factor: Some(crate::proto::admin::sign_in_request::SecondFactor::TotpCode(
+                String::new(),
+            )),
+        }
+        .encode_to_vec();
+        assert_eq!(
+            crate::admin_cli::format_log_body("/serialmint.admin.v1.AdminService/SignIn", &sign_in),
+            "email=admin@example.com second_factor=totp_code"
+        );
+
+        let change_pw = crate::proto::admin::ChangePasswordRequest {
+            current_password: String::new(),
+            new_password: String::new(),
+            second_factor: Some(
+                crate::proto::admin::change_password_request::SecondFactor::RecoveryCode(
+                    String::new(),
+                ),
+            ),
+        }
+        .encode_to_vec();
+        assert_eq!(
+            crate::admin_cli::format_log_body(
+                "/serialmint.admin.v1.AdminService/ChangePassword",
+                &change_pw
+            ),
+            "second_factor=recovery_code"
+        );
+
+        let cron = crate::proto::admin::SetCronEnabledRequest {
+            key: "expire_quotes".to_owned(),
+            switch: Some(crate::proto::admin::set_cron_enabled_request::Switch::On(())),
+        }
+        .encode_to_vec();
+        assert_eq!(
+            crate::admin_cli::format_log_body(
+                "/serialmint.admin.v1.AdminService/SetCronEnabled",
+                &cron
+            ),
+            "key=expire_quotes switch=on"
+        );
+
+        let rotate = crate::proto::admin::RotateKeysetRequest {
+            unit: Some(crate::proto::admin::rotate_keyset_request::Unit::Sat(())),
+            input_fee: Some(
+                crate::proto::admin::rotate_keyset_request::InputFee::PartsPerThousand(50),
+            ),
+            expected_active_keyset_id: "00deadbeef".to_owned(),
+            proof: Some(crate::proto::admin::StepUpProof {
+                by: Some(crate::proto::admin::step_up_proof::By::Password(
+                    crate::proto::admin::PasswordProof {
+                        password: String::new(),
+                        second_factor: Some(
+                            crate::proto::admin::password_proof::SecondFactor::TotpCode(
+                                String::new(),
+                            ),
+                        ),
+                    },
+                )),
+            }),
+        }
+        .encode_to_vec();
+        assert_eq!(
+            crate::admin_cli::format_log_body(
+                "/serialmint.admin.v1.AdminService/RotateKeyset",
+                &rotate
+            ),
+            "unit=sat fee_ppk=50 expected_active=00deadbeef proof=password(totp_code)"
+        );
+
+        let logs =
+            crate::proto::admin::ListAdminLogsRequest { after: Some(7), page_size: Some(25) }
+                .encode_to_vec();
+        assert_eq!(
+            crate::admin_cli::format_log_body(
+                "/serialmint.admin.v1.AdminService/ListAdminLogs",
+                &logs
+            ),
+            "after=7 page_size=25"
+        );
+
+        let revive = crate::proto::admin::ReviveMessageRequest { id: 99 }.encode_to_vec();
+        assert_eq!(
+            crate::admin_cli::format_log_body(
+                "/serialmint.admin.v1.AdminService/ReviveMessage",
+                &revive
+            ),
+            "id=99"
+        );
+
+        let raw = [0xde, 0xad, 0xbe, 0xef];
+        assert_eq!(
+            crate::admin_cli::format_log_body("/serialmint.admin.v1.AdminService/UnknownRpc", &raw),
+            "hex:deadbeef"
+        );
+        assert_eq!(
+            crate::admin_cli::format_log_body("/serialmint.admin.v1.AdminService/WhoAmI", &raw),
+            "hex:deadbeef"
+        );
+        let invalid_proto = [0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01];
+        assert_eq!(
+            crate::admin_cli::format_log_body(
+                "/serialmint.admin.v1.AdminService/SignIn",
+                &invalid_proto
+            ),
+            "hex:ffffffffffffffffffff01"
+        );
     }
 
     #[test]
@@ -2200,7 +2704,12 @@ mod tests {
         args: &[&str],
         stdin_text: &str,
     ) -> Result<(String, String), String> {
-        let parsed = crate::admin_cli::parse(&words(args)).unwrap()?;
+        let parsed = match crate::admin_cli::parse(&words(args)).unwrap()? {
+            crate::admin_cli::Parsed::Request(request) => request,
+            crate::admin_cli::Parsed::Help(topic) => {
+                return Err(format!("unexpected help {topic:?}"));
+            },
+        };
         let mut input = std::io::Cursor::new(stdin_text.as_bytes());
         let mut out = Vec::new();
         let mut prompt = Vec::new();
@@ -2210,7 +2719,8 @@ mod tests {
             prompt: &mut prompt,
             tty: false,
         };
-        crate::admin_cli::run_with_io(endpoint, session_file, parsed.action, &mut io).await?;
+        let endpoint = crate::admin_cli::Endpoint::from(endpoint);
+        crate::admin_cli::run_with_io(&endpoint, session_file, parsed.action, &mut io).await?;
         Ok((String::from_utf8(out).unwrap(), String::from_utf8(prompt).unwrap()))
     }
 
@@ -2384,7 +2894,7 @@ mod tests {
             .unwrap()
             .to_owned();
         assert_ne!(rotated_keyset_id, initial_keyset_id);
-        let parsed = crate::admin_cli::parse(&words(&["keysets", "rotate"])).unwrap().unwrap();
+        let parsed = parse_request(&["keysets", "rotate"]);
         let mut abort_stdin = std::io::Cursor::new(b"no\n".as_slice());
         let mut abort_out = Vec::new();
         let mut abort_prompt = Vec::new();
@@ -2394,10 +2904,16 @@ mod tests {
             prompt: &mut abort_prompt,
             tty: false,
         };
+        let abort_endpoint = crate::admin_cli::Endpoint::from(endpoint);
         assert!(
-            crate::admin_cli::run_with_io(endpoint, &session_path, parsed.action, &mut abort_io)
-                .await
-                .is_err()
+            crate::admin_cli::run_with_io(
+                &abort_endpoint,
+                &session_path,
+                parsed.action,
+                &mut abort_io
+            )
+            .await
+            .is_err()
         );
         let abort_prompt = String::from_utf8(abort_prompt).unwrap();
         assert!(abort_prompt.contains(&rotated_keyset_id), "{abort_prompt}");
@@ -2455,6 +2971,20 @@ mod tests {
             default_page.contains("method=/serialmint.admin.v1.AdminService/"),
             "{default_page}"
         );
+        assert!(!default_page.contains(" body="), "{default_page}");
+
+        let (with_body, _) = run_cli(
+            endpoint,
+            &session_path,
+            &["logs", "list", "--page-size", "100", "--show-body"],
+            "",
+        )
+        .await
+        .unwrap();
+        assert!(with_body.contains(" body=email=solo@example.com "), "{with_body}");
+        assert!(with_body.contains(" body=unit=sat fee_ppk=50 "), "{with_body}");
+        assert!(!with_body.contains(new_password), "{with_body}");
+        assert!(!with_body.contains(&saved_token), "{with_body}");
 
         let (out, _) = run_cli(endpoint, &session_path, &["logs", "list", "--page-size", "3"], "")
             .await
