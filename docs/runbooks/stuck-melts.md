@@ -1,0 +1,136 @@
+# Stuck Melts Runbook
+
+Use this procedure when a melt stays `PENDING` and `settle-pending-melts` cannot resolve it.
+Never edit quotes, proofs or outbox rows directly. Unlocking proofs after payment can let a
+wallet spend the same funds twice. Keep the proofs locked whenever the payment is uncertain.
+
+## Before you start
+
+- Use the matching CLI and server versions on every pod. The admin CLI uses plaintext gRPC.
+  Check the destination and use trusted loopback or an encrypted tunnel before signing in.
+- Sign in with `serialmint admin sign-in <email>`. Use the same endpoint and session file
+  throughout. Complete any required password change first.
+- Check permissions under `/serialmint.admin.v1.AdminService/`. Triage needs
+  `ListPendingMelts` and `ListDeadMessages`. Retrying needs `ReviveMessage`. Manual recovery
+  needs `ReconcileStuckMelt` and fresh authentication. Audit verification needs `ListAdminLogs`.
+- Coordinate with other operators so nobody revives a message during recovery. Use the mint's
+  own LND node and network. The recovery RPC relies on your verification of the payment.
+
+## 1. Identify the pending attempt
+
+```sh
+serialmint admin melts list-pending
+```
+
+Record the quote `id`, `hash`, `pending_at`, `pay_message_id`, `outbox_state` and any
+`dead_revivals`. To follow `next_after`, repeat the command with all three cursor values
+using `--after-seconds`, `--after-nanos` and `--after-id`. Each page holds up to 100 melts.
+
+| Outbox state | Meaning and next step |
+| --- | --- |
+| `live` | Delivery is queued, claimed or retrying. Wait. The RPC refuses to unlock proofs. |
+| `dead` | Delivery exhausted its retries. Inspect the message below. |
+| `expired` | Delivery expired. This is unexpected for a lasting melt payment message. |
+| `finished` | No outbox row remains. LND may still be processing the payment. |
+| `unspecified` | Stop and check CLI and server versions. |
+
+For a dead message, match its ID to `pay_message_id` and check `attempts`, `revivals` and
+`error`. Use `--after <next_after>` on subsequent pages. The message itself has no expiry.
+Check invoice expiry separately before any retry.
+
+```sh
+serialmint admin messages list-dead --address melt-pay-requested
+```
+
+## 2. Verify the payment on LND
+
+Use the exact payment hash from the pending row. Keep the output private.
+
+```sh
+lncli trackpayment --json <payment_hash>
+```
+
+- For `IN_FLIGHT` or `INITIATED`, wait. The worker can finish its outbox message after the
+  four-second dispatch timeout while the payment continues.
+- For `SUCCEEDED`, allow automatic settlement first. If it stalls, verify the preimage and
+  fee for the matching payment and follow the settlement procedure below.
+- For `FAILED`, check that the failure belongs to this attempt. Automatic recovery ignores
+  failures created more than five seconds before `pending_at`.
+- For missing history, `UNKNOWN`, a lookup error, a mismatched preimage or a stale failure,
+  investigate on the node. Absence from a payment list cannot establish failure. Automatic
+  recovery leaves a finished message pending on `UNKNOWN`. Escalate unresolved discrepancies.
+
+## 3. Retry delivery only if safe
+
+For a transient error on a dead message, confirm the invoice is still valid and LND has
+neither paid it nor retained an active payment. If retrying is appropriate, run the following
+command, then return to step 1. A revival can dispatch another payment attempt.
+
+```sh
+serialmint admin messages revive <pay_message_id>
+```
+
+## 4. Reconcile a verified outcome
+
+Refresh the pending list. If the message ID, outbox state or revival count changed, restart
+verification. Check the amount, quote ID, message ID and payment hash before proceeding.
+Use a nonblank ticket reference or explanation of at most 1024 bytes. Keep secrets out of
+the reason because audit readers can see it.
+
+### Settle a successful payment
+
+Use the same whole-satoshi fee as automatic settlement. Round `fee_msat` **up** to whole
+satoshis and use the larger of that result and `fee_sat`. For example, 1500 millisatoshis
+requires `--fee-paid 2`. Give an explicit `--fee-paid 0` for a free payment.
+
+```sh
+serialmint admin melts reconcile \
+  --id <melt_id> \
+  --pay-message-id <pay_message_id> \
+  --payment-hash <payment_hash> \
+  --settle --fee-paid <fee_satoshis> \
+  --reason "<ticket or incident summary>"
+```
+
+Type `yes` after checking the confirmation. Enter the 64 lowercase hex digits of
+`payment_preimage` at the hidden prompt. Complete step-up with your password and a fresh
+second factor if enrolled. The mint verifies the preimage against the hash, signs applicable
+NUT-08 change, spends the proofs, marks the quote paid and notifies watchers.
+
+### Unlock a definitively failed payment
+
+Proceed only after confirming that no payment succeeded or remains active for this attempt.
+For a dead message use `--fail dead:<dead_revivals>`, for example `--fail dead:0` before
+any revival. For a finished or expired message use `--fail finished` or `--fail expired`.
+
+```sh
+serialmint admin melts reconcile \
+  --id <melt_id> \
+  --pay-message-id <pay_message_id> \
+  --payment-hash <payment_hash> \
+  --fail dead:<dead_revivals> \
+  --reason "<ticket or incident summary>"
+```
+
+Confirm with `yes` and complete step-up. The mint checks the attempt and locks any remaining
+outbox row before releasing proofs, deleting pending change, returning the quote to unpaid
+and notifying watchers.
+
+## 5. Verify the result
+
+```sh
+serialmint admin melts list-pending
+serialmint admin logs list --page-size 100
+```
+
+Check all relevant pending pages for the original message ID. The same quote can be retried
+with a new message ID. Logs are ordered oldest first. Follow `--after <next_after>` until
+you find `ReconcileStuckMelt` for your session and time with `code=0`. The CLI shows metadata.
+The encrypted request retains the reason, decision and fee but omits the preimage and password
+credentials. If the result is unclear or a precondition failed, repeat triage before acting.
+
+## Rollback
+
+The down migration restores the previous permission domain and authentication enum. Once
+a grant or authentication attempt uses the new values, rolling back the schema would reject
+those records. Preserve the audit history and roll forward with a compatible build.

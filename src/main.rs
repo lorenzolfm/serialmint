@@ -10,7 +10,9 @@ mod migrate;
 #[expect(
     clippy::allow_attributes,
     clippy::allow_attributes_without_reason,
+    clippy::doc_markdown,
     clippy::struct_field_names,
+    clippy::trivially_copy_pass_by_ref,
     dead_code,
     reason = "it is generated, and the CLI and tests call the clients"
 )]
