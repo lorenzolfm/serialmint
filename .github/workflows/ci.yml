@@ -61,10 +61,10 @@ jobs:
 
       - uses: nix-community/cache-nix-action@7df957e333c1e5da7721f60227dbba6d06080569
         with:
-          primary-key: >-
+          primary-key: &deps-key >-
             nix-deps-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('flake.nix', 'flake.lock',
             'nix/**', 'rust-toolchain.toml', 'Cargo.lock', '**/Cargo.toml') }}
-          restore-prefixes-first-match: nix-deps-${{ runner.os }}-${{ runner.arch }}-
+          restore-prefixes-first-match: &deps-prefix nix-deps-${{ runner.os }}-${{ runner.arch }}-
           save: false
 
       - name: Clippy
@@ -83,9 +83,8 @@ jobs:
     if: ${{ !github.event.pull_request.draft && needs.changes.outputs.run_ci == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
-    permissions:
-      contents: read
-      actions: write
+    outputs:
+      cache-key: ${{ steps.nix-cache.outputs.primary-key }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -114,19 +113,14 @@ jobs:
       - if: ${{ !cancelled() }}
         uses: cachix/install-nix-action@75c75c31ebece974e48ebc36b4ad125bd97bd97b
 
-      - if: ${{ !cancelled() }}
-        uses: nix-community/cache-nix-action@7df957e333c1e5da7721f60227dbba6d06080569
+      - id: nix-cache
+        if: ${{ !cancelled() }}
+        uses: nix-community/cache-nix-action/restore@7df957e333c1e5da7721f60227dbba6d06080569
         with:
           primary-key: >-
             nix-${{ github.job }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('flake.nix',
             'flake.lock', 'nix/**', 'rust-toolchain.toml') }}
           restore-prefixes-first-match: nix-${{ github.job }}-${{ runner.os }}-${{ runner.arch }}-
-          save: ${{ github.ref == 'refs/heads/main' }}
-          gc-max-store-size: 2G
-          purge: ${{ github.ref == 'refs/heads/main' }}
-          purge-prefixes: nix-${{ github.job }}-${{ runner.os }}-${{ runner.arch }}-
-          purge-created: 0
-          purge-primary-key: never
 
       - name: Formatting
         if: ${{ !cancelled() }}
@@ -172,6 +166,15 @@ jobs:
           nix build -L --no-update-lock-file --out-link result-test-postgres-check
           .#checks.x86_64-linux.testPostgres
 
+      - if: >-
+          github.ref == 'refs/heads/main' &&
+          steps.nix-cache.outputs.primary-key != '' &&
+          steps.nix-cache.outputs.hit-primary-key != 'true'
+        uses: nix-community/cache-nix-action/save@7df957e333c1e5da7721f60227dbba6d06080569
+        with:
+          primary-key: ${{ steps.nix-cache.outputs.primary-key }}
+          gc-max-store-size: 2G
+
   package:
     needs: changes
     if: ${{ !github.event.pull_request.draft && needs.changes.outputs.run_ci == 'true' }}
@@ -186,10 +189,8 @@ jobs:
 
       - uses: nix-community/cache-nix-action@7df957e333c1e5da7721f60227dbba6d06080569
         with:
-          primary-key: >-
-            nix-deps-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('flake.nix', 'flake.lock',
-            'nix/**', 'rust-toolchain.toml', 'Cargo.lock', '**/Cargo.toml') }}
-          restore-prefixes-first-match: nix-deps-${{ runner.os }}-${{ runner.arch }}-
+          primary-key: *deps-key
+          restore-prefixes-first-match: *deps-prefix
           save: false
 
       - name: Build and test
@@ -465,33 +466,70 @@ jobs:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    permissions:
-      contents: read
-      actions: write
+    outputs:
+      cache-key: ${{ steps.nix-cache.outputs.primary-key }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
 
-      - uses: cachix/install-nix-action@75c75c31ebece974e48ebc36b4ad125bd97bd97b
-
       - id: nix-cache
+        uses: nix-community/cache-nix-action/restore@7df957e333c1e5da7721f60227dbba6d06080569
+        with:
+          primary-key: *deps-key
+          lookup-only: true
+
+      - if: &deps-missing steps.nix-cache.outputs.hit-primary-key != 'true'
+        uses: cachix/install-nix-action@75c75c31ebece974e48ebc36b4ad125bd97bd97b
+
+      - if: *deps-missing
         uses: nix-community/cache-nix-action@7df957e333c1e5da7721f60227dbba6d06080569
         with:
-          primary-key: >-
-            nix-deps-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('flake.nix', 'flake.lock',
-            'nix/**', 'rust-toolchain.toml', 'Cargo.lock', '**/Cargo.toml') }}
-          restore-prefixes-first-match: nix-deps-${{ runner.os }}-${{ runner.arch }}-
+          primary-key: *deps-key
+          restore-prefixes-first-match: *deps-prefix
           save: true
           gc-max-store-size: 3G
-          purge: true
-          purge-prefixes: nix-deps-${{ runner.os }}-${{ runner.arch }}-
-          purge-created: 0
-          purge-primary-key: never
 
       - name: Build dependencies
-        if: steps.nix-cache.outputs.hit-primary-key != 'true'
+        if: *deps-missing
         run: nix build -L --no-update-lock-file --out-link result-deps .#deps
+
+  prune-nix-caches:
+    if: github.ref == 'refs/heads/main'
+    needs: [checks, deps-cache]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: write
+    steps:
+      - name: Delete superseded Nix caches
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CHECKS_KEY: ${{ needs.checks.outputs.cache-key }}
+          DEPS_KEY: ${{ needs.deps-cache.outputs.cache-key }}
+        run: |
+          caches=$(gh cache list --repo "$GITHUB_REPOSITORY" --ref "$GITHUB_REF" \
+            --key nix- --limit 100 --json id,key)
+          tip=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)
+          if [ "$tip" != "$GITHUB_SHA" ]; then
+            echo "main has moved, leaving its caches alone"
+            exit 0
+          fi
+
+          for key in "$CHECKS_KEY" "$DEPS_KEY"; do
+            if [[ ! "$key" =~ ^nix-(checks|deps)-$RUNNER_OS-$RUNNER_ARCH-[0-9a-f]{64}$ ]]; then
+              echo "Skipping cleanup for missing or invalid cache key" >&2
+              continue
+            fi
+            ids=$(jq --raw-output --arg key "$key" --arg prefix "${key%-*}-" '
+              select(any(.[]; .key == $key))
+              | .[] | select(.key != $key and (.key | startswith($prefix))) | .id
+            ' <<< "$caches")
+            for id in $ids; do
+              gh cache delete "$id" --repo "$GITHUB_REPOSITORY"
+            done
+          done
 
   mutants-cache:
     if: github.ref == 'refs/heads/main'

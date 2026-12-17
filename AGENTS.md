@@ -137,10 +137,10 @@ site-only pull requests; always `true` on pushes to `main`). Downstream `clippy`
 
 ### `deps-cache` job
 
-Runs only on pushes to `main` (`github.ref == 'refs/heads/main'`). Restores and saves the shared
-`nix-deps` Nix store cache keyed on `flake.nix`, `flake.lock`, `nix/**`, `rust-toolchain.toml`,
-`Cargo.lock`, and `**/Cargo.toml` with bounded garbage collection (`gc-max-store-size: 3G`) and
-old-cache purging. On a primary-key miss, builds the exported Cargo dependencies package:
+Runs only on pushes to `main`. The shared `nix-deps` key covers `flake.nix`, `flake.lock`,
+`nix/**`, `rust-toolchain.toml`, `Cargo.lock`, and `**/Cargo.toml`. An exact hit skips Nix setup
+and the cache download. On a miss the job restores a previous cache if available, builds the
+Cargo dependencies and saves the Nix store with a garbage collection target of 3 GiB.
 
 ```sh
 nix build --no-update-lock-file .#deps
@@ -148,7 +148,13 @@ nix build --no-update-lock-file .#deps
 
 `clippy`, `package`, and `.github/workflows/security.yml` (`scan`) restore this shared `nix-deps`
 cache in read-only mode (`save: false`). `checks` maintains its own `nix-checks` cache on `main`
-with bounded garbage collection (`gc-max-store-size: 2G`) and old-cache purging.
+with a garbage collection target of 2 GiB.
+
+### `prune-nix-caches` job
+
+After `checks` and `deps-cache` succeed on `main`, this job lists up to 100 Nix caches, then
+checks that the commit is still the tip of `main`. For each shared cache it deletes superseded
+entries by ID only if the list includes the current key. Only this job needs `actions: write`.
 
 ### `mutants-cache` and `mutants` jobs
 
