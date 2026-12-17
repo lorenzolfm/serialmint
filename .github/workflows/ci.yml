@@ -348,38 +348,92 @@ jobs:
             echo "::error::unexpected commit sha: ${SHA}" >&2
             exit 1
           fi
-          compare=$(gh api "repos/${GITHUB_REPOSITORY}/compare/${SHA}...main")
+          expected_image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          if [ "$IMAGE" != "$expected_image" ]; then
+            echo "::error::unexpected image: ${IMAGE}" >&2
+            exit 1
+          fi
+          max_ahead_commits=20
+          compare=$(gh api "repos/${GITHUB_REPOSITORY}/compare/${SHA}...heads/main")
           status=$(jq --raw-output '.status // empty' <<< "$compare")
           promote=false
           case "$status" in
             identical)
+              if ! jq --exit-status --arg sha "$SHA" '
+                .ahead_by == 0 and .behind_by == 0 and
+                .base_commit.sha == $sha and .merge_base_commit.sha == $sha
+              ' <<< "$compare" > /dev/null; then
+                echo "::error::inconsistent identical compare for ${SHA}...heads/main" >&2
+                exit 1
+              fi
               promote=true
               ;;
             ahead)
-              site_only=$(
-                jq --raw-output '
-                  def is_site_path:
-                    type == "string" and
-                    (startswith("site/") or . == ".github/workflows/site.yml");
-                  (.files | type == "array") and
-                  (.files | length) > 0 and (.files | length) < 300 and
-                  all(.files[];
-                    (.filename | is_site_path) and
-                    (.previous_filename == null or (.previous_filename | is_site_path))
+              if ! jq --exit-status --arg sha "$SHA" '
+                (.ahead_by | type == "number" and floor == . and . > 0) and
+                .behind_by == 0 and
+                .total_commits == .ahead_by and
+                (.commits | type == "array") and
+                .base_commit.sha == $sha and
+                .merge_base_commit.sha == $sha
+              ' <<< "$compare" > /dev/null; then
+                echo "::error::inconsistent ahead compare for ${SHA}...heads/main" >&2
+                exit 1
+              fi
+              ahead_by=$(jq --raw-output '.ahead_by' <<< "$compare")
+              if [ "$ahead_by" -le "$max_ahead_commits" ]; then
+                mapfile -t commits < <(jq --raw-output '.commits[].sha // empty' <<< "$compare")
+                wait "$!"
+                if [ "${#commits[@]}" -ne "$ahead_by" ]; then
+                  echo "::error::compare commits count mismatch for ${SHA}...heads/main" >&2
+                  exit 1
+                fi
+                site_only=true
+                for commit_sha in "${commits[@]}"; do
+                  if [[ ! "$commit_sha" =~ ^[0-9a-f]{40}$ ]]; then
+                    echo "::error::unexpected commit sha in compare: ${commit_sha}" >&2
+                    exit 1
+                  fi
+                  commit=$(gh api "repos/${GITHUB_REPOSITORY}/commits/${commit_sha}")
+                  commit_site_only=$(
+                    jq --raw-output '
+                      def is_site_path:
+                        type == "string" and
+                        (startswith("site/") or . == ".github/workflows/site.yml");
+                      (.files | type == "array") and
+                      (.files | length) > 0 and (.files | length) < 300 and
+                      all(.files[];
+                        (.filename | is_site_path) and
+                        (.previous_filename == null or (.previous_filename | is_site_path))
+                      )
+                    ' <<< "$commit"
                   )
-                ' <<< "$compare"
-              )
-              if [ "$site_only" = "true" ]; then
-                promote=true
+                  case "$commit_site_only" in
+                    true) ;;
+                    false)
+                      site_only=false
+                      break
+                      ;;
+                    *)
+                      echo "::error::unexpected site check result: ${commit_site_only}" >&2
+                      exit 1
+                      ;;
+                  esac
+                done
+                if [ "$site_only" = "true" ]; then
+                  promote=true
+                else
+                  echo "main has newer non-site commits ahead of ${SHA}; skipping :main promotion"
+                fi
               else
-                echo "main has newer non-site commits ahead of ${SHA}; skipping :main promotion"
+                echo "main is ${ahead_by} commits ahead of ${SHA}; skipping :main promotion"
               fi
               ;;
             behind | diverged)
               echo "main is ${status} relative to ${SHA}; skipping :main promotion"
               ;;
             *)
-              echo "::error::unexpected compare status ${status} for ${SHA}...main" >&2
+              echo "::error::unexpected compare status ${status} for ${SHA}...heads/main" >&2
               exit 1
               ;;
           esac
@@ -433,36 +487,87 @@ jobs:
             echo "::error::unexpected commit sha: ${SHA}" >&2
             exit 1
           fi
-          compare=$(gh api "repos/${GITHUB_REPOSITORY}/compare/${SHA}...main")
+          max_ahead_commits=20
+          compare=$(gh api "repos/${GITHUB_REPOSITORY}/compare/${SHA}...heads/main")
           status=$(jq --raw-output '.status // empty' <<< "$compare")
+          fresh=false
           case "$status" in
             identical)
+              if ! jq --exit-status --arg sha "$SHA" '
+                .ahead_by == 0 and .behind_by == 0 and
+                .base_commit.sha == $sha and .merge_base_commit.sha == $sha
+              ' <<< "$compare" > /dev/null; then
+                echo "::error::inconsistent identical compare for ${SHA}...heads/main" >&2
+                exit 1
+              fi
               fresh=true
               ;;
             ahead)
-              site_only=$(
-                jq --raw-output '
-                  (.files | type == "array") and
-                  (.files | length) > 0 and (.files | length) < 300 and
-                  all(.files[];
-                    (.filename | startswith("site/")) or
-                    .filename == ".github/workflows/site.yml"
+              if ! jq --exit-status --arg sha "$SHA" '
+                (.ahead_by | type == "number" and floor == . and . > 0) and
+                .behind_by == 0 and
+                .total_commits == .ahead_by and
+                (.commits | type == "array") and
+                .base_commit.sha == $sha and
+                .merge_base_commit.sha == $sha
+              ' <<< "$compare" > /dev/null; then
+                echo "::error::inconsistent ahead compare for ${SHA}...heads/main" >&2
+                exit 1
+              fi
+              ahead_by=$(jq --raw-output '.ahead_by' <<< "$compare")
+              if [ "$ahead_by" -le "$max_ahead_commits" ]; then
+                mapfile -t commits < <(jq --raw-output '.commits[].sha // empty' <<< "$compare")
+                wait "$!"
+                if [ "${#commits[@]}" -ne "$ahead_by" ]; then
+                  echo "::error::compare commits count mismatch for ${SHA}...heads/main" >&2
+                  exit 1
+                fi
+                site_only=true
+                for commit_sha in "${commits[@]}"; do
+                  if [[ ! "$commit_sha" =~ ^[0-9a-f]{40}$ ]]; then
+                    echo "::error::unexpected commit sha in compare: ${commit_sha}" >&2
+                    exit 1
+                  fi
+                  commit=$(gh api "repos/${GITHUB_REPOSITORY}/commits/${commit_sha}")
+                  commit_site_only=$(
+                    jq --raw-output '
+                      def is_site_path:
+                        type == "string" and
+                        (startswith("site/") or . == ".github/workflows/site.yml");
+                      (.files | type == "array") and
+                      (.files | length) > 0 and (.files | length) < 300 and
+                      all(.files[];
+                        (.filename | is_site_path) and
+                        (.previous_filename == null or (.previous_filename | is_site_path))
+                      )
+                    ' <<< "$commit"
                   )
-                ' <<< "$compare"
-              )
-              if [ "$site_only" = "true" ]; then
-                fresh=true
+                  case "$commit_site_only" in
+                    true) ;;
+                    false)
+                      site_only=false
+                      break
+                      ;;
+                    *)
+                      echo "::error::unexpected site check result: ${commit_site_only}" >&2
+                      exit 1
+                      ;;
+                  esac
+                done
+                if [ "$site_only" = "true" ]; then
+                  fresh=true
+                else
+                  echo "main has newer non-site commits ahead of ${SHA}; skipping deploy"
+                fi
               else
-                echo "main has newer non-site commits ahead of ${SHA}; skipping deploy"
-                fresh=false
+                echo "main is ${ahead_by} commits ahead of ${SHA}; skipping deploy"
               fi
               ;;
             behind | diverged)
               echo "main is ${status} relative to ${SHA}; skipping deploy"
-              fresh=false
               ;;
             *)
-              echo "::error::unexpected compare status ${status} for ${SHA}...main" >&2
+              echo "::error::unexpected compare status ${status} for ${SHA}...heads/main" >&2
               exit 1
               ;;
           esac
