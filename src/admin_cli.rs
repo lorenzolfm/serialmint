@@ -154,17 +154,17 @@ fn subcommand_help_topic(name: &str) -> Option<crate::commands::HelpTopic> {
 }
 
 pub(crate) fn parse(words: &[String]) -> Option<Result<Parsed, String>> {
-    let mut index = 0;
+    let mut iter = words.iter();
     let mut endpoint = None;
     let mut session_file = None;
     let mut remaining = Vec::with_capacity(words.len());
-    while index < words.len() {
-        match words[index].as_str() {
+    while let Some(word) = iter.next() {
+        match word.as_str() {
             "--endpoint" => {
                 if endpoint.is_some() {
                     return Some(Err("--endpoint specified more than once".to_owned()));
                 }
-                let Some(value) = words.get(index + 1) else {
+                let Some(value) = iter.next() else {
                     return Some(Err("--endpoint requires a host:port address".to_owned()));
                 };
                 match Endpoint::parse(value) {
@@ -173,25 +173,20 @@ pub(crate) fn parse(words: &[String]) -> Option<Result<Parsed, String>> {
                         return Some(Err(format!("--endpoint {value}: {error}")));
                     },
                 }
-                index += 2;
             },
             "--session-file" => {
                 if session_file.is_some() {
                     return Some(Err("--session-file specified more than once".to_owned()));
                 }
-                let Some(value) = words.get(index + 1) else {
+                let Some(value) = iter.next() else {
                     return Some(Err("--session-file requires a path".to_owned()));
                 };
                 if value.is_empty() {
                     return Some(Err("--session-file must not be empty".to_owned()));
                 }
                 session_file = Some(std::path::PathBuf::from(value));
-                index += 2;
             },
-            _ => {
-                remaining.push(words[index].clone());
-                index += 1;
-            },
+            _ => remaining.push(word.clone()),
         }
     }
     if let [flag] = remaining.as_slice()
