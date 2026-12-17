@@ -1338,3 +1338,125 @@ async fn melt_quote_rejects_wrong_network_and_self_payment_at_intake() {
     .await;
     assert_eq!(status, axum::http::StatusCode::UNPROCESSABLE_ENTITY, "{body}");
 }
+
+#[tokio::test]
+async fn melt_accepts_large_witness_payloads_past_default_body_limit_and_refuses_oversized() {
+    const DEFAULT_BODY_MAX: usize = 64 * 1024;
+    const MELT_BODY_MAX: usize = 512 * 1024;
+
+    let lightning = std::sync::Arc::new(serialmint::lightning::FakeLightning::new());
+    let served = crate::testing::Served::start_with_lightning(std::sync::Arc::clone(&lightning))
+        .await
+        .unwrap();
+
+    let (status, keys_body) = crate::serve::rest_keysets_tests::get_json(&served, "/v1/keys").await;
+    assert_eq!(status, axum::http::StatusCode::OK);
+    let keyset_id = keys_body["keysets"][0]["id"].as_str().unwrap().to_owned();
+    let public_key_2 =
+        cashu::Point::from_hex(keys_body["keysets"][0]["keys"]["2"].as_str().unwrap()).unwrap();
+
+    let large_witness = "w".repeat(15_000);
+    let mut inputs = Vec::with_capacity(6);
+    for index in 0_u8..6 {
+        let (secret, signature) = mint_proof(
+            &served,
+            &lightning,
+            &keyset_id,
+            &public_key_2,
+            2,
+            &format!("large-melt-body-{index}"),
+        )
+        .await;
+        inputs.push(serde_json::json!({
+            "amount": 2,
+            "id": keyset_id,
+            "secret": secret,
+            "C": signature.to_hex(),
+            "witness": large_witness,
+        }));
+    }
+
+    let preimage = database::queries::melt_quotes::PaymentPreimage::new([0xab; 32]);
+    let payment_hash = preimage.payment_hash();
+    let invoice = signed_invoice(10, preimage);
+    lightning.set_payment_behavior(
+        payment_hash,
+        serialmint::lightning::FakePaymentBehavior::Succeed { preimage, fee_paid_satoshis: 0 },
+    );
+
+    let (status, quoted) = post_json(
+        &served,
+        "/v1/melt/quote/bolt11",
+        &serde_json::json!({ "request": invoice, "unit": "sat" }),
+    )
+    .await;
+    assert_eq!(status, axum::http::StatusCode::OK, "{quoted}");
+    let quote_id = quoted["quote"].as_str().unwrap().to_owned();
+
+    let (_, _, change_blinded) = blind_output("large-melt-change");
+    let payload = serde_json::json!({
+        "quote": quote_id,
+        "inputs": inputs,
+        "outputs": [{ "amount": 0, "id": keyset_id, "B_": change_blinded.to_hex() }],
+    });
+    let encoded = serde_json::to_vec(&payload).unwrap();
+    assert!(encoded.len() > DEFAULT_BODY_MAX, "expected >64KiB payload, got {}", encoded.len());
+    assert!(encoded.len() < MELT_BODY_MAX, "expected <512KiB payload, got {}", encoded.len());
+
+    let (status, melted) = post_json(&served, "/v1/melt/bolt11", &payload).await;
+    assert_eq!(status, axum::http::StatusCode::OK, "{melted}");
+    assert_eq!(melted["state"], "PAID");
+    assert_eq!(melted["payment_preimage"], preimage.to_hex());
+    assert_eq!(melted["change"].as_array().unwrap().len(), 1);
+
+    let oversized = vec![b' '; MELT_BODY_MAX + 1];
+    let request = axum::http::Request::post("/v1/melt/bolt11")
+        .header(axum::http::header::CONTENT_TYPE, "application/json")
+        .body(axum::body::Body::from(oversized))
+        .unwrap();
+    let response = served.rest(request).await;
+    assert_eq!(response.status(), axum::http::StatusCode::PAYLOAD_TOO_LARGE);
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(body, serde_json::json!({ "detail": "request body is too large", "code": 0 }));
+
+    let past_default = vec![b' '; DEFAULT_BODY_MAX + 1];
+    let oversized_quote_post = axum::http::Request::post("/v1/melt/quote/bolt11")
+        .header(axum::http::header::CONTENT_TYPE, "application/json")
+        .body(axum::body::Body::from(past_default.clone()))
+        .unwrap();
+    let response = served.rest(oversized_quote_post).await;
+    assert_eq!(response.status(), axum::http::StatusCode::PAYLOAD_TOO_LARGE);
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(body, serde_json::json!({ "detail": "request body is too large", "code": 0 }));
+
+    let oversized_quote_get = axum::http::Request::get(format!("/v1/melt/quote/bolt11/{quote_id}"))
+        .body(axum::body::Body::from(past_default.clone()))
+        .unwrap();
+    let response = served.rest(oversized_quote_get).await;
+    assert_eq!(response.status(), axum::http::StatusCode::PAYLOAD_TOO_LARGE);
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(body, serde_json::json!({ "detail": "request body is too large", "code": 0 }));
+
+    let wrong_method =
+        axum::http::Request::get("/v1/melt/bolt11").body(axum::body::Body::empty()).unwrap();
+    let response = served.rest(wrong_method).await;
+    assert_eq!(response.status(), axum::http::StatusCode::METHOD_NOT_ALLOWED);
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(
+        body,
+        serde_json::json!({ "detail": "the route doesn't take that method", "code": 0 })
+    );
+
+    let wrong_method_oversized = axum::http::Request::get("/v1/melt/bolt11")
+        .body(axum::body::Body::from(past_default))
+        .unwrap();
+    let response = served.rest(wrong_method_oversized).await;
+    assert_eq!(response.status(), axum::http::StatusCode::PAYLOAD_TOO_LARGE);
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(body, serde_json::json!({ "detail": "request body is too large", "code": 0 }));
+}

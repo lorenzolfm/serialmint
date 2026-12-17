@@ -1,3 +1,7 @@
+const MELT_BODY_MAX: std::num::NonZeroUsize = std::num::NonZeroUsize::new(512 * 1024).unwrap();
+
+const _: () = assert!(MELT_BODY_MAX.get() > crate::rest::BODY_MAX.get());
+
 const MELT_WAIT_MAX: std::time::Duration = std::time::Duration::from_secs(15);
 
 const WATCH_UPDATES_MAX: usize = 32;
@@ -9,8 +13,9 @@ pub(crate) fn routes() -> crate::rest::budgeted::BudgetedRouter<crate::state::Ap
             .route("/v1/melt/quote/bolt11", axum::routing::post(post_melt_quote))
             .route("/v1/melt/quote/bolt11/{quote}", axum::routing::get(get_melt_quote)),
     );
-    let melt_route = crate::rest::budgeted::BudgetedRouter::new(
+    let melt_route = crate::rest::budgeted::BudgetedRouter::with_body_limit(
         database::Budget::of(4),
+        MELT_BODY_MAX,
         axum::Router::new().route("/v1/melt/bolt11", axum::routing::post(post_melt)),
     );
     single_transaction.merge(melt_route)
@@ -260,10 +265,14 @@ async fn post_melt(
             crate::rest::cashu::CashuProtocolError::MaxOutputsExceeded,
         ));
     }
-    let inputs: Vec<features::swap::ProofInput> =
-        inputs.into_iter().map(crate::rest::cashu::parse_proof).collect::<Result<_, _>>()?;
-    let outputs: Vec<features::melt::BlankOutputInput> =
-        outputs.into_iter().map(parse_blank_output).collect::<Result<_, _>>()?;
+    let (inputs, outputs) = crate::rest::cashu::off_the_workers(move || {
+        let inputs: Vec<features::swap::ProofInput> =
+            inputs.into_iter().map(crate::rest::cashu::parse_proof).collect::<Result<_, _>>()?;
+        let outputs: Vec<features::melt::BlankOutputInput> =
+            outputs.into_iter().map(parse_blank_output).collect::<Result<_, _>>()?;
+        Ok::<_, crate::rest::cashu::CashuRefusal>((inputs, outputs))
+    })
+    .await??;
 
     let outcome =
         features::melt::melt(&state.database, &state.mint_keys, quote_id, inputs, outputs)
