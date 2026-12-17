@@ -370,7 +370,7 @@ const ADMIN_LOGS_HELP: &str = "\
 Inspect admin audit logs
 
 Usage:
-  serialmint admin logs list [--after <id>] [--page-size <n>] [GLOBAL OPTIONS]
+  serialmint admin logs list [OPTIONS] [GLOBAL OPTIONS]
 
 Subcommands:
   list  List admin audit log entries
@@ -388,11 +388,19 @@ const ADMIN_LOGS_LIST_HELP: &str = "\
 List admin audit log entries
 
 Usage:
-  serialmint admin logs list [--after <id>] [--page-size <n>] [GLOBAL OPTIONS]
+  serialmint admin logs list [OPTIONS] [GLOBAL OPTIONS]
 
 Options:
-  --after <id>              Positive log ID cursor from a previous response
+  --before <id>             Positive log ID cursor for descending pages
+  --after <id>              Positive log ID cursor for ascending pages
+  --order <asc|desc>        Sort order (defaults to desc, or asc with --after)
   --page-size <n>           Number of entries to return (1..=100)
+  --method <name>           Filter by RPC method name (repeatable)
+  --admin <public_id>       Filter by acting admin UUIDv7
+  --code <status>           Filter by gRPC status name or 0..=16 (repeatable)
+  --since <ts>              Lower bound RFC 3339 UTC timestamp
+  --until <ts>              Upper bound RFC 3339 UTC timestamp
+  --mutations-only          Only include state-mutating RPCs
   -h, --help                Print help
 
 Global Options:

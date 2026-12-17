@@ -139,12 +139,13 @@ Enter any preimage only at the hidden prompt. If a check fails, repeat triage.
 
 ```sh
 serialmint admin melts list-pending
-serialmint admin logs list --page-size 100
+serialmint admin logs list --method ReconcileStuckMelt --method ResolvePendingMelt --page-size 100
 ```
 
 Check all relevant pending pages for the original message ID. The same quote can be retried
-with a new message ID. Logs are ordered oldest first. Follow `--after <next_after>` until
-you find `ReconcileStuckMelt` or `ResolvePendingMelt` for your session and time with `code=0`.
+with a new message ID. The log command lists both resolution methods, newest first. Match
+the session and time of your request and check for `code=OK`. To read older entries, repeat
+the same command with `--before <next_before>` using the cursor printed on the previous page.
 The CLI shows metadata. The encrypted request retains the reason, decision and fee but
 omits the preimage and password credentials. If the result is unclear or a precondition failed,
 repeat triage before acting.

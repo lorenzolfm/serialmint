@@ -153,7 +153,7 @@ subcommand:
 | `admin permissions <list\|grant\|revoke>` | List, grant, or revoke admin permissions |
 | `admin crons <list\|enable\|disable>` | List, enable, or disable scheduled crons |
 | `admin keysets <list\|rotate>` | List or rotate Cashu keysets |
-| `admin logs list` | List admin audit logs (`--after`, `--page-size`) |
+| `admin logs list` | List and filter admin audit logs (pagination, method, admin, code, time) |
 | `admin melts <list-pending\|reconcile\|resolve>` | List pending melts, reconcile, or resolve |
 | `admin messages <list-dead\|revive>` | List dead outbox messages or revive one |
 | `admin solvency` | Show keyset liabilities and local channel balance |
