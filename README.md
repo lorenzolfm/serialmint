@@ -83,9 +83,14 @@ serialmint admin remove-passkeys --help
 | `serialmint admin create` | Admin email | `DATABASE_URL`, `BLIND_INDEX_KEY`, `CIPHER_KEY_*` |
 | `serialmint admin deactivate` | Admin email | `DATABASE_URL`, `BLIND_INDEX_KEY` |
 | `serialmint admin remove-passkeys` | Admin email | `DATABASE_URL`, `BLIND_INDEX_KEY` |
+| `serialmint admin keysets list` | None | `ADMIN_GRPC_SOCKET` |
+| `serialmint admin keysets rotate --input-fee <ppk> [--unit sat]` | Prompts | `ADMIN_GRPC_SOCKET` |
 
-Admin subcommands load only their scoped environment variables and do not require `MINT_SEED`,
-`LND_*`, socket bindings, or telemetry settings. They work on both Linux and macOS.
+Database admin subcommands (`create`, `deactivate`, `remove-passkeys`) load only their scoped
+environment variables and do not require `MINT_SEED`, `LND_*`, socket bindings, or telemetry
+settings. Admin gRPC subcommands (such as `admin keysets list` and `admin keysets rotate`) talk
+to a running mint over `ADMIN_GRPC_SOCKET` (or `--endpoint`) using an active admin session from
+`serialmint admin sign-in <email>`. All subcommands work on both Linux and macOS.
 
 Example:
 
@@ -93,7 +98,16 @@ Example:
 printf 'admin@example.com\n' | serialmint admin create
 printf 'admin@example.com\n' | serialmint admin remove-passkeys
 printf 'admin@example.com\n' | serialmint admin deactivate
+serialmint admin keysets list
+serialmint admin keysets rotate --input-fee 50
 ```
+
+### Day-2 Runbooks
+
+- [Keyset Rotation](docs/runbooks/keyset-rotation.md): Rotate the active keyset safely with
+  step-up authentication and multi-pod cache verification.
+- [Fee Updates](docs/runbooks/fee-updates.md): Configure non-zero input fees after first boot or
+  change `input_fee_ppk` (`0..=100000`) via keyset rotation.
 
 ## Single-Node Database Sizing
 

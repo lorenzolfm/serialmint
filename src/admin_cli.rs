@@ -66,7 +66,7 @@ pub(crate) enum Action {
     },
     KeysetsList,
     KeysetsRotate {
-        input_fee_ppk: Option<database::queries::keysets::InputFeePartsPerThousand>,
+        input_fee_ppk: database::queries::keysets::InputFeePartsPerThousand,
     },
     LogsList {
         after: Option<database::types::AdminLogId>,
@@ -278,6 +278,13 @@ fn parse_keysets(tail: &[String]) -> Result<Action, String> {
                     },
                 }
             }
+            let Some(input_fee_ppk) = input_fee_ppk else {
+                return Err(
+                    "--input-fee is required (0..=100000); usage: serialmint admin keysets rotate \
+                     --input-fee <ppk> [--unit sat]"
+                        .to_owned(),
+                );
+            };
             Ok(Action::KeysetsRotate { input_fee_ppk })
         },
         _ => Err("usage: serialmint admin keysets <list|rotate>".to_owned()),
@@ -1228,25 +1235,23 @@ async fn run_with_io<R: std::io::BufRead, W: std::io::Write, E: std::io::Write>(
             if active_sat.next().is_some() {
                 return Err("server returned more than one active sat keyset".to_owned());
             }
-            let target_fee =
-                input_fee_ppk.unwrap_or(database::queries::keysets::InputFeePartsPerThousand::ZERO);
             let confirmation = io.prompt_line(&format!(
                 "Rotate active sat keyset {} (index {}, fee_ppk={}) to new fee_ppk={}? Type yes \
                  to confirm",
                 active.keyset_id,
                 active.derivation_index,
                 active.input_fee_parts_per_thousand,
-                target_fee.get(),
+                input_fee_ppk.get(),
             ))?;
             if confirmation != "yes" {
                 return Err("keyset rotation aborted".to_owned());
             }
             let proof = prompt_step_up(io)?;
-            let input_fee = if target_fee.get() == 0 {
+            let input_fee = if input_fee_ppk.get() == 0 {
                 crate::proto::admin::rotate_keyset_request::InputFee::Zero(())
             } else {
                 crate::proto::admin::rotate_keyset_request::InputFee::PartsPerThousand(
-                    target_fee.get(),
+                    input_fee_ppk.get(),
                 )
             };
             let request = authorized(
@@ -1646,9 +1651,18 @@ mod tests {
         assert_eq!(
             rotate.action,
             crate::admin_cli::Action::KeysetsRotate {
-                input_fee_ppk: Some(
-                    database::queries::keysets::InputFeePartsPerThousand::new(100).unwrap()
-                ),
+                input_fee_ppk: database::queries::keysets::InputFeePartsPerThousand::new(100)
+                    .unwrap(),
+            }
+        );
+        let rotate_zero =
+            crate::admin_cli::parse(&words(&["keysets", "rotate", "--input-fee", "0"]))
+                .unwrap()
+                .unwrap();
+        assert_eq!(
+            rotate_zero.action,
+            crate::admin_cli::Action::KeysetsRotate {
+                input_fee_ppk: database::queries::keysets::InputFeePartsPerThousand::ZERO,
             }
         );
         let rotate_swapped = crate::admin_cli::parse(&words(&[
@@ -1662,6 +1676,16 @@ mod tests {
         .unwrap()
         .unwrap();
         assert_eq!(rotate_swapped.action, rotate.action);
+        let missing_fee =
+            crate::admin_cli::parse(&words(&["keysets", "rotate"])).unwrap().unwrap_err();
+        assert!(missing_fee.contains("--input-fee"), "{missing_fee}");
+        assert!(missing_fee.contains("0..=100000"), "{missing_fee}");
+        let missing_fee_with_unit =
+            crate::admin_cli::parse(&words(&["keysets", "rotate", "--unit", "sat"]))
+                .unwrap()
+                .unwrap_err();
+        assert!(missing_fee_with_unit.contains("--input-fee"), "{missing_fee_with_unit}");
+        assert!(missing_fee_with_unit.contains("0..=100000"), "{missing_fee_with_unit}");
         assert!(crate::admin_cli::parse(&words(&["keysets"])).unwrap().is_err());
         assert!(crate::admin_cli::parse(&words(&["keysets", "bad"])).unwrap().is_err());
         assert!(
@@ -2328,6 +2352,8 @@ mod tests {
         assert!(out.contains("totp confirmed"), "{out}");
         assert!(!out.contains(new_password), "{out}");
         assert!(!out.contains(&confirm_code), "{out}");
+        let recovery_code =
+            out.lines().skip(1).find_map(|line| line.strip_prefix("  ")).unwrap().to_owned();
 
         let (out, _) = run_cli(endpoint, &session_path, &["crons", "list"], "").await.unwrap();
         let first_cron_key =
@@ -2351,8 +2377,15 @@ mod tests {
         let initial_keyset_id =
             out.lines().next().unwrap().split_whitespace().next().unwrap().to_owned();
 
-        let aborted =
+        let missing_fee =
             run_cli(endpoint, &session_path, &["keysets", "rotate"], "no\n").await.unwrap_err();
+        assert!(missing_fee.contains("--input-fee"), "{missing_fee}");
+        assert!(missing_fee.contains("0..=100000"), "{missing_fee}");
+
+        let aborted =
+            run_cli(endpoint, &session_path, &["keysets", "rotate", "--input-fee", "0"], "no\n")
+                .await
+                .unwrap_err();
         assert!(aborted.contains("aborted"), "{aborted}");
 
         let next_step = totp::Step::new(now_step.get() + 1);
@@ -2371,6 +2404,20 @@ mod tests {
         assert!(!out.contains(new_password), "{out}");
         assert!(!out.contains(&rotate_code), "{out}");
 
+        let (out, prompt) = run_cli(
+            endpoint,
+            &session_path,
+            &["keysets", "rotate", "--input-fee", "0"],
+            &format!("yes\n{new_password}\n{recovery_code}\n"),
+        )
+        .await
+        .unwrap();
+        assert!(prompt.contains("fee_ppk=50"), "{prompt}");
+        assert!(out.contains("rotated to "), "{out}");
+        assert!(out.contains("index=2 fee_ppk=0"), "{out}");
+        assert!(!out.contains(new_password), "{out}");
+        assert!(!out.contains(&recovery_code), "{out}");
+
         let (out, _) = run_cli(endpoint, &session_path, &["keysets", "list"], "").await.unwrap();
         assert!(out.contains("state=active"), "{out}");
         assert!(out.contains("state=inactive"), "{out}");
@@ -2384,7 +2431,9 @@ mod tests {
             .unwrap()
             .to_owned();
         assert_ne!(rotated_keyset_id, initial_keyset_id);
-        let parsed = crate::admin_cli::parse(&words(&["keysets", "rotate"])).unwrap().unwrap();
+        let parsed = crate::admin_cli::parse(&words(&["keysets", "rotate", "--input-fee", "0"]))
+            .unwrap()
+            .unwrap();
         let mut abort_stdin = std::io::Cursor::new(b"no\n".as_slice());
         let mut abort_out = Vec::new();
         let mut abort_prompt = Vec::new();
