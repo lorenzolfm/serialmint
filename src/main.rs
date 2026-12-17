@@ -10,7 +10,9 @@ mod migrate;
 #[expect(
     clippy::allow_attributes,
     clippy::allow_attributes_without_reason,
+    clippy::doc_markdown,
     clippy::struct_field_names,
+    clippy::trivially_copy_pass_by_ref,
     dead_code,
     reason = "it is generated, and the CLI and tests call the clients"
 )]
@@ -63,6 +65,11 @@ async fn main() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
         crate::commands::Command::AdminRemovePasskeys => {
             let settings = crate::environment::AdminSettings::read()?;
             crate::commands::admin_remove_passkeys(settings).await?;
+            Ok(std::process::ExitCode::SUCCESS)
+        },
+        crate::commands::Command::AdminSyncPermissions => {
+            let settings = crate::environment::AdminSettings::read()?;
+            crate::commands::admin_sync_permissions(settings).await?;
             Ok(std::process::ExitCode::SUCCESS)
         },
         crate::commands::Command::AdminClient(request) => {
@@ -119,18 +126,6 @@ async fn serve(
     let melt_quote_watch = watches.hub::<features::melt::MeltQuoteWatch>();
     let proof_state_watch = watches.hub::<features::swap::ProofStateWatch>();
     let watches = watches.build();
-    let admin = handlers::grpc::admin::AdminState {
-        database: databases.admin.pool(),
-        cipher: std::sync::Arc::clone(&cipher),
-        indexes: std::sync::Arc::clone(&indexes),
-        mint_keys: std::sync::Arc::clone(&mint_keys),
-        hasher: std::sync::Arc::new(password::Hasher::new(admin_hasher_slots)),
-        error_floor: admin_error_floor,
-        trusted_proxies: std::sync::Arc::new(trusted_proxies),
-        relying_party: std::sync::Arc::new(relying_party),
-        schedule: std::sync::Arc::clone(&schedule),
-        outbox_addresses: serialmint::messages::ADDRESSES,
-    };
     let ran = 'ran: {
         let failed = |error: &dyn std::fmt::Display| {
             stopped(error);
@@ -217,8 +212,11 @@ async fn serve(
         if let Err(error) = lnd_probed {
             break 'ran failed(&format!("LND: {error}"));
         }
-        let lightning: std::sync::Arc<dyn serialmint::lightning::Lightning> =
-            std::sync::Arc::new(lnd);
+        let lnd = std::sync::Arc::new(lnd);
+        let lnd_for_solvency = std::sync::Arc::clone(&lnd);
+        let channel_balance: std::sync::Arc<dyn features::solvency::ChannelBalance> =
+            lnd_for_solvency;
+        let lightning: std::sync::Arc<dyn serialmint::lightning::Lightning> = lnd;
         let lnd_node_info = tokio::select! {
             biased;
             signal = signals.next() => {
@@ -258,6 +256,19 @@ async fn serve(
                 "scheduled background crons are disabled"
             );
         }
+        let admin = handlers::grpc::admin::AdminState {
+            database: databases.admin.pool(),
+            cipher: std::sync::Arc::clone(&cipher),
+            indexes: std::sync::Arc::clone(&indexes),
+            mint_keys: std::sync::Arc::clone(&mint_keys),
+            hasher: std::sync::Arc::new(password::Hasher::new(admin_hasher_slots)),
+            error_floor: admin_error_floor,
+            trusted_proxies: std::sync::Arc::new(trusted_proxies),
+            relying_party: std::sync::Arc::new(relying_party),
+            schedule: std::sync::Arc::clone(&schedule),
+            outbox_addresses: serialmint::messages::ADDRESSES,
+            channel_balance,
+        };
         let state = handlers::state::AppState {
             database: public_pool,
             cipher,

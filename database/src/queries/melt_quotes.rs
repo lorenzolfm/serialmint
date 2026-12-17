@@ -471,6 +471,19 @@ pub async fn find_by_digest_for_update(
     Ok(row.map(Row::into_melt_quote))
 }
 
+pub async fn find_by_id_for_update(
+    connection: &mut crate::WriteConnection<'_>,
+    id: crate::types::MeltQuoteId,
+) -> Result<Option<MeltQuote>, crate::Error> {
+    let row: Option<Row> = crate::schema::melt_quotes::table
+        .find(id)
+        .for_update()
+        .select(Row::as_select())
+        .load_at_most_one(connection)
+        .await?;
+    Ok(row.map(Row::into_melt_quote))
+}
+
 pub async fn find_by_digests(
     connection: &mut crate::ReadConnection<'_>,
     quote_digests: &[crate::queries::mint_quotes::QuoteDigest],
