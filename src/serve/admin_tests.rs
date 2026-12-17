@@ -1536,7 +1536,9 @@ async fn an_admin_with_the_grants_switches_a_cron_and_lists_each_cron_with_its_s
     let (prune, purge) = (prune.key().get(), purge.key().get());
 
     let never = crons(&mut client, &other).await.unwrap();
-    set_cron(&mut client, &other, purge, Some(true)).await.unwrap();
+    set_cron(&mut client, &other, prune, Some(true)).await.unwrap();
+    assert_eq!(count(&served, "crons").await, 0);
+    set_cron(&mut client, &other, purge, Some(false)).await.unwrap();
     let look = served.look().await.unwrap();
     let select = "SELECT EXTRACT(EPOCH FROM date_trunc('second', changed_at))::bigint,
                          EXTRACT(MICROSECONDS FROM changed_at)::bigint % 1000000
@@ -1544,9 +1546,8 @@ async fn an_admin_with_the_grants_switches_a_cron_and_lists_each_cron_with_its_s
     let row = look.query_one(select, &[&purge]).await.unwrap();
     let (seconds, microseconds): (i64, i64) = (row.get(0), row.get(1));
     let nanos = i32::try_from(microseconds * 1000).unwrap();
-    let on_at = prost_types::Timestamp { seconds, nanos };
-    set_cron(&mut client, &other, purge, Some(true)).await.unwrap();
-    set_cron(&mut client, &other, prune, Some(false)).await.unwrap();
+    let off_at = prost_types::Timestamp { seconds, nanos };
+    set_cron(&mut client, &other, purge, Some(false)).await.unwrap();
     let switched = crons(&mut client, &other).await.unwrap();
 
     let listed = |switch_of: &dyn Fn(&str) -> crate::proto::admin::cron::Switch| {
@@ -1555,19 +1556,22 @@ async fn an_admin_with_the_grants_switches_a_cron_and_lists_each_cron_with_its_s
             interval: Some(prost_types::Duration::try_from(cron.interval().get()).unwrap()),
             timeout: Some(prost_types::Duration::try_from(cron.timeout().get()).unwrap()),
             switch: Some(switch_of(cron.key().get())),
+            default_enabled: cron.default_enabled(),
+            latest_run: None,
         });
         crons.collect::<Vec<_>>()
     };
     let never_changed = |_: &str| crate::proto::admin::cron::Switch::NeverChanged(());
     assert!(never == listed(&never_changed), "each cron is listed never changed");
     assert_eq!(never[0].key, "prune-cron-runs");
-    let on = crate::proto::admin::cron::Switch::Changed(crate::proto::admin::CronChange {
-        enabled: true,
-        at: Some(on_at),
+    assert!(never.iter().all(|cron| cron.default_enabled));
+    let off = crate::proto::admin::cron::Switch::Changed(crate::proto::admin::CronChange {
+        enabled: false,
+        at: Some(off_at),
         by: other_id.clone(),
     });
-    let after = |key: &str| if key == purge { on.clone() } else { never_changed(key) };
-    assert!(switched == listed(&after), "the cron switched on is listed with its change");
+    let after = |key: &str| if key == purge { off.clone() } else { never_changed(key) };
+    assert!(switched == listed(&after), "the cron switched off is listed with its change");
     assert_eq!(count(&served, "crons").await, 1);
     let bodies = bodies(&served).await;
     let asked: Vec<_> = bodies
@@ -1579,8 +1583,36 @@ async fn an_admin_with_the_grants_switches_a_cron_and_lists_each_cron_with_its_s
         key: key.to_owned(),
         switch: Some(cron_switch(enabled)),
     };
-    let kept = [set(purge, true), set(purge, true), set(prune, false)];
+    let kept = [set(prune, true), set(purge, false), set(purge, false)];
     assert!(asked == kept, "each switch is logged whole");
+
+    look.batch_execute(
+        "INSERT INTO cron_runs (key, interval_ms, slot, started_at, deadline)
+         VALUES ('prune-cron-runs', 3600000, '2026-11-11T12:00:00Z',
+                 '2026-11-11T12:00:05Z', '2026-11-11T12:01:05Z');
+         INSERT INTO cron_runs
+           (key, interval_ms, slot, started_at, deadline, finished_at, outcome, error)
+         VALUES ('expire-totp-enrolments', 60000, '2026-11-11T12:00:00Z',
+                 '2026-11-11T12:00:02Z', '2026-11-11T12:00:32Z',
+                 '2026-11-11T12:00:04Z', 'failure', 'db busy')",
+    )
+    .await
+    .unwrap();
+    let with_runs = crons(&mut client, &other).await.unwrap();
+    let prune_run = with_runs[0].latest_run.as_ref().unwrap();
+    assert_eq!(prune_run.outcome, i32::from(crate::proto::admin::CronRunOutcome::Running));
+    assert_eq!(prune_run.finished_at, None);
+    assert_eq!(prune_run.error, None);
+    let expire_run = with_runs
+        .iter()
+        .find(|cron| cron.key == "expire-totp-enrolments")
+        .unwrap()
+        .latest_run
+        .as_ref()
+        .unwrap();
+    assert_eq!(expire_run.outcome, i32::from(crate::proto::admin::CronRunOutcome::Failure));
+    assert!(expire_run.finished_at.is_some());
+    assert_eq!(expire_run.error.as_deref(), Some("db busy"));
 }
 
 #[tokio::test]

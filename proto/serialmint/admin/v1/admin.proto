@@ -172,6 +172,26 @@ message Cron {
     google.protobuf.Empty never_changed = 4;
     CronChange changed = 5;
   }
+  bool default_enabled = 6;
+  CronRun latest_run = 7;
+}
+
+enum CronRunOutcome {
+  CRON_RUN_OUTCOME_UNSPECIFIED = 0;
+  CRON_RUN_OUTCOME_RUNNING = 1;
+  CRON_RUN_OUTCOME_SUCCESS = 2;
+  CRON_RUN_OUTCOME_FAILURE = 3;
+  CRON_RUN_OUTCOME_INTERRUPTED = 4;
+  CRON_RUN_OUTCOME_ABANDONED = 5;
+}
+
+message CronRun {
+  google.protobuf.Timestamp slot = 1;
+  google.protobuf.Timestamp started_at = 2;
+  google.protobuf.Timestamp deadline = 3;
+  optional google.protobuf.Timestamp finished_at = 4;
+  CronRunOutcome outcome = 5;
+  optional string error = 6;
 }
 
 message CronChange {

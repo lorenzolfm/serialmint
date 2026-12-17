@@ -39,40 +39,51 @@ impl Keys {
         }
         Ok(Self { keys, count })
     }
+
+    pub(crate) fn as_slice(&self) -> &[crate::queries::cron_runs::Key] {
+        &self.keys
+    }
+
+    pub(crate) const fn count(&self) -> u16 {
+        self.count
+    }
 }
 
 pub(crate) async fn switched_on(
     connection: &mut crate::WriteConnection<'_>,
     key: crate::queries::cron_runs::Key,
+    default_enabled: bool,
 ) -> Result<bool, crate::Error> {
     let switch = crate::schema::crons::table.find(key).select(crate::schema::crons::enabled);
     let enabled = switch.load_at_most_one(connection).await?;
-    Ok(enabled == Some(true))
+    Ok(enabled.unwrap_or(default_enabled))
 }
 
 pub async fn set(
     connection: &mut crate::WriteConnection<'_>,
     key: crate::queries::cron_runs::Key,
     enabled: bool,
+    default_enabled: bool,
     by: crate::types::AdminUserId,
 ) -> Result<(), crate::Error> {
     let now = connection.now();
     let switch = crate::schema::crons::table.find(key).select(crate::schema::crons::enabled);
-    let found = switch.load_at_most_one(connection).await?;
+    let found: Option<bool> = switch.load_at_most_one(connection).await?;
     let changed = (
         crate::schema::crons::enabled.eq(enabled),
         crate::schema::crons::changed_at.eq(now),
         crate::schema::crons::changed_by_admin_user_id.eq(by),
     );
-    match (found, enabled) {
-        (None | Some(false), false) | (Some(true), true) => Ok(()),
-        (None, true) => {
+    match found {
+        None if enabled == default_enabled => Ok(()),
+        None => {
             diesel::insert_into(crate::schema::crons::table)
                 .values((crate::schema::crons::key.eq(key), changed))
                 .execute_one(connection)
                 .await
         },
-        (Some(true), false) | (Some(false), true) => {
+        Some(current) if current == enabled => Ok(()),
+        Some(_) => {
             let other_way = crate::schema::crons::enabled.eq(!enabled);
             diesel::update(crate::schema::crons::table.find(key).filter(other_way))
                 .set(changed)
@@ -96,7 +107,7 @@ pub struct Change {
 }
 
 #[derive(Debug, diesel::deserialize::FromSqlRow)]
-struct StoredKey(String);
+pub(crate) struct StoredKey(pub(crate) String);
 
 crate::types::sql::delegate_from_sql!(
     StoredKey as crate::schema::sql_types::CronKey => Text(String),

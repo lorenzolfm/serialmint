@@ -3,6 +3,10 @@ const DURATION_BUCKETS: [f64; 14] =
 
 const OPERATION_BUCKETS: [f64; 9] = [0.001, 0.005, 0.01, 0.05, 0.1, 0.5, 1.0, 5.0, 10.0];
 
+const BLIND_SIGNATURES_QUERIES: &str = "database/src/queries/blind_signatures.rs";
+
+const LIGHTNING_CURSOR_QUERIES: &str = "database/src/queries/lightning_cursor.rs";
+
 const MELT_QUOTES_QUERIES: &str = "database/src/queries/melt_quotes.rs";
 
 const MINT_QUOTES_QUERIES: &str = "database/src/queries/mint_quotes.rs";
@@ -270,6 +274,26 @@ fn operation_series(
     );
     let crons = include_str!("../../database/src/queries/crons.rs");
     let claimed = line_in(crons, "let enabled = switch.load_at_most_one(connection).await?;");
+    let solvency = line_after(
+        include_str!("../../database/src/queries/blind_signatures.rs"),
+        "pub async fn outstanding_by_keyset(",
+        ".load_at_most",
+    );
+    let pending_melts = line_after(
+        include_str!("../../database/src/queries/melt_quotes.rs"),
+        "pub async fn list_pending_older_than(",
+        ".load_at_most",
+    );
+    let expire_melts = line_after(
+        include_str!("../../database/src/queries/melt_quotes.rs"),
+        "pub async fn delete_unpaid_expired_before(",
+        "diesel::delete(targets).execute_at_most",
+    );
+    let expire_mints = line_after(
+        include_str!("../../database/src/queries/mint_quotes.rs"),
+        "pub async fn delete_unpaid_expired_before(",
+        "diesel::delete(targets).execute_at_most",
+    );
     let mut series: Vec<_> = points
         .into_iter()
         .map(|(attributes, count)| {
@@ -297,8 +321,19 @@ fn operation_series(
         .filter(|(statement, _)| {
             let (_, file, line, _) = statement;
             let runs_in_the_background = match file.as_deref() {
-                Some(CRON_RUNS_QUERIES | KEY_CHECKS_QUERIES | KEYSETS_QUERIES) => true,
+                Some(
+                    CRON_RUNS_QUERIES
+                    | KEY_CHECKS_QUERIES
+                    | KEYSETS_QUERIES
+                    | LIGHTNING_CURSOR_QUERIES,
+                ) => true,
                 Some(CRONS_QUERIES) => line.as_deref() == Some(claimed.as_str()),
+                Some(BLIND_SIGNATURES_QUERIES) => line.as_deref() == Some(solvency.as_str()),
+                Some(MELT_QUOTES_QUERIES) => {
+                    line.as_deref() == Some(pending_melts.as_str())
+                        || line.as_deref() == Some(expire_melts.as_str())
+                },
+                Some(MINT_QUOTES_QUERIES) => line.as_deref() == Some(expire_mints.as_str()),
                 Some(ADMIN_USER_TOTPS_QUERIES) => line.as_deref() == Some(expire.as_str()),
                 Some(ADMIN_PASSKEY_CHALLENGES_QUERIES) => {
                     line.as_deref() == Some(expire_challenges.as_str())
@@ -1099,7 +1134,9 @@ async fn an_idle_server_exports_no_spans_or_logs() {
     let test_database = database::testing::test_database().await;
     let switcher = database::testing::Switcher::new(test_database.url()).await.unwrap();
     let keys = ["expire-passkey-challenges", "expire-totp-enrolments", "prune-cron-runs"];
-    switcher.on(&keys).await.unwrap();
+    let switched_off =
+        ["settle-mint-invoices", "settle-pending-melts", "expire-quotes", "check-solvency"];
+    switcher.off(&switched_off).await.unwrap();
     let booted =
         crate::booted::Booted::start("an_idle_server", test_database.url(), &environment).await;
     tokio::time::sleep(std::time::Duration::from_secs(3)).await;
@@ -1119,15 +1156,13 @@ async fn an_idle_server_exports_no_spans_or_logs() {
         .filter_map(|(_, span)| attribute(&span.attributes, "cron.key"))
         .collect();
     assert_eq!(claimed, std::collections::BTreeSet::from(keys.map(str::to_owned)));
-    let born_off =
-        ["settle-mint-invoices", "settle-pending-melts", "expire-quotes", "check-solvency"];
     let runs_on: std::collections::BTreeSet<_> = spans
         .iter()
         .filter(|(_, span)| {
             span.name == CRON_SLOT
                 && !attribute(&span.attributes, "cron.key")
                     .as_deref()
-                    .is_some_and(|key| born_off.contains(&key))
+                    .is_some_and(|key| switched_off.contains(&key))
         })
         .map(|(_, span)| attribute(&span.attributes, "cron.run"))
         .collect();
@@ -1139,7 +1174,7 @@ async fn an_idle_server_exports_no_spans_or_logs() {
             span.name == CRON_SLOT
                 && attribute(&span.attributes, "cron.key")
                     .as_deref()
-                    .is_some_and(|key| born_off.contains(&key))
+                    .is_some_and(|key| switched_off.contains(&key))
         })
         .map(|(_, span)| attribute(&span.attributes, "cron.run"))
         .collect();

@@ -1213,7 +1213,14 @@ impl<S: features::cron::Schedule + 'static> AdminHandlers<S> for Handlers {
         let crons = listed
             .into_iter()
             .map(|listed| {
-                let features::crons::Listed { key, interval, timeout, switch } = listed;
+                let features::crons::Listed {
+                    key,
+                    interval,
+                    timeout,
+                    default_enabled,
+                    switch,
+                    latest_run,
+                } = listed;
                 let switch = match switch {
                     database::queries::crons::Switch::NeverChanged => {
                         crate::proto::admin::cron::Switch::NeverChanged(())
@@ -1228,6 +1235,31 @@ impl<S: features::cron::Schedule + 'static> AdminHandlers<S> for Handlers {
                         },
                     ),
                 };
+                let latest_run = latest_run.map(|run| {
+                    let outcome = match run.outcome {
+                        None => crate::proto::admin::CronRunOutcome::Running,
+                        Some(database::queries::cron_runs::Outcome::Success) => {
+                            crate::proto::admin::CronRunOutcome::Success
+                        },
+                        Some(database::queries::cron_runs::Outcome::Failure) => {
+                            crate::proto::admin::CronRunOutcome::Failure
+                        },
+                        Some(database::queries::cron_runs::Outcome::Interrupted) => {
+                            crate::proto::admin::CronRunOutcome::Interrupted
+                        },
+                        Some(database::queries::cron_runs::Outcome::Abandoned) => {
+                            crate::proto::admin::CronRunOutcome::Abandoned
+                        },
+                    };
+                    crate::proto::admin::CronRun {
+                        slot: Some(timestamp(run.slot)),
+                        started_at: Some(timestamp(run.started_at)),
+                        deadline: Some(timestamp(run.deadline)),
+                        finished_at: run.finished_at.map(timestamp),
+                        outcome: outcome.into(),
+                        error: run.error.map(|error| (*error).to_owned()),
+                    }
+                });
                 #[expect(
                     clippy::expect_used,
                     reason = "an Interval's seconds fit an i64, as a const assert shows"
@@ -1245,6 +1277,8 @@ impl<S: features::cron::Schedule + 'static> AdminHandlers<S> for Handlers {
                     interval: Some(interval),
                     timeout: Some(timeout),
                     switch: Some(switch),
+                    default_enabled,
+                    latest_run,
                 }
             })
             .collect();

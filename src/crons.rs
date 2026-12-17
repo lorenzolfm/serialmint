@@ -6,6 +6,7 @@ pub const EXPIRE_ENROLMENTS: crate::cron::Cron = crate::cron::Cron::new(
     "expire-totp-enrolments",
     std::time::Duration::from_mins(1),
     std::time::Duration::from_secs(30),
+    true,
     database::Budget::of(1),
     |context, _stop| {
         Box::pin(async move {
@@ -20,6 +21,7 @@ pub const EXPIRE_CHALLENGES: crate::cron::Cron = crate::cron::Cron::new(
     "expire-passkey-challenges",
     std::time::Duration::from_mins(1),
     std::time::Duration::from_secs(30),
+    true,
     database::Budget::of(1),
     |context, _stop| {
         Box::pin(async move {
@@ -35,6 +37,7 @@ pub const SETTLE_MINT_INVOICES: crate::cron::Cron = crate::cron::Cron::new(
     "settle-mint-invoices",
     std::time::Duration::from_mins(1),
     std::time::Duration::from_secs(10),
+    true,
     database::Budget::of(2),
     |context, stop| {
         Box::pin(async move {
@@ -99,6 +102,7 @@ pub const SETTLE_PENDING_MELTS: crate::cron::Cron = crate::cron::Cron::new(
     "settle-pending-melts",
     std::time::Duration::from_secs(10),
     std::time::Duration::from_secs(30),
+    true,
     database::Budget::of(1 + features::melt::PENDING_SETTLE_BATCH_MAX.get()),
     |context, stop| {
         Box::pin(async move {
@@ -332,6 +336,7 @@ pub const EXPIRE_QUOTES: crate::cron::Cron = crate::cron::Cron::new(
     "expire-quotes",
     std::time::Duration::from_hours(1),
     std::time::Duration::from_secs(60),
+    true,
     database::Budget::of(EXPIRE_QUOTES_BATCHES_MAX.get() * 2),
     |context, stop| {
         Box::pin(async move {
@@ -410,6 +415,7 @@ pub const CHECK_SOLVENCY: crate::cron::Cron = crate::cron::Cron::new(
     "check-solvency",
     std::time::Duration::from_mins(5),
     std::time::Duration::from_secs(30),
+    true,
     database::Budget::of(1),
     |context, _stop| {
         Box::pin(async move {
@@ -549,6 +555,9 @@ mod tests {
             std::time::Duration::from_secs(30)
         );
         assert_eq!(crate::crons::CHECK_SOLVENCY.transactions(), database::Budget::of(1));
+        let schedule = crate::cron::Schedule::new(crate::crons::CRONS).unwrap();
+        assert_eq!(schedule.crons().len(), 7);
+        assert!(schedule.crons().iter().all(|cron| cron.default_enabled()));
     }
 
     #[tokio::test]
