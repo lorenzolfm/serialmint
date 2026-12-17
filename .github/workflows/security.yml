@@ -63,10 +63,15 @@ jobs:
     outputs:
       changed: ${{ steps.update.outputs.changed }}
       base: ${{ steps.update.outputs.base }}
-      from: ${{ steps.update.outputs.from }}
-      to: ${{ steps.update.outputs.to }}
-      date: ${{ steps.update.outputs.date }}
       default-branch: ${{ steps.default-branch.outputs.branch }}
+      nixpkgs-changed: ${{ steps.update.outputs.nixpkgs-changed }}
+      nixpkgs-from: ${{ steps.update.outputs.nixpkgs-from }}
+      nixpkgs-to: ${{ steps.update.outputs.nixpkgs-to }}
+      nixpkgs-date: ${{ steps.update.outputs.nixpkgs-date }}
+      advisory-db-changed: ${{ steps.update.outputs.advisory-db-changed }}
+      advisory-db-from: ${{ steps.update.outputs.advisory-db-from }}
+      advisory-db-to: ${{ steps.update.outputs.advisory-db-to }}
+      advisory-db-date: ${{ steps.update.outputs.advisory-db-date }}
     steps:
       - name: Default branch
         id: default-branch
@@ -87,48 +92,78 @@ jobs:
 
       - uses: cachix/install-nix-action@75c75c31ebece974e48ebc36b4ad125bd97bd97b
 
-      - name: Update nixpkgs
+      - name: Update inputs
         id: update
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          nixpkgs_rev() {
-            jq --exit-status --raw-output .nodes.nixpkgs.locked.rev flake.lock || {
-              echo "flake.lock holds no nixpkgs rev" >&2
+          locked_rev() {
+            jq --exit-status --raw-output --arg node "$1" \
+              '.nodes[$node].locked.rev' flake.lock || {
+              echo "flake.lock holds no $1 rev" >&2
               return 1
             }
           }
 
-          from=$(nixpkgs_rev)
-          nix flake update nixpkgs
-          if git diff --quiet -- flake.lock; then
-            echo "main already holds the newest nixpkgs, $from"
-            echo changed=false >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
+          locked_date() {
+            local ts
+            ts=$(jq --exit-status --raw-output --arg node "$1" \
+              '.nodes[$node].locked.lastModified' flake.lock) || {
+              echo "flake.lock holds no $1 lastModified" >&2
+              return 1
+            }
+            date --utc --date "@$ts" +%F
+          }
 
-          to=$(nixpkgs_rev)
-          status=$(gh api "repos/NixOS/nixpkgs/compare/$from...$to" --jq .status)
-          case "$status" in
-            ahead) ;;
-            behind)
-              echo "main's nixpkgs, $from, is past nixos-unstable's, $to"
-              echo changed=false >> "$GITHUB_OUTPUT"
-              exit 0
-              ;;
-            *)
-              echo "flake.lock changed, but GitHub calls $to and main's $from $status" >&2
-              exit 1
-              ;;
-          esac
+          snapshot=$(mktemp)
+          trap 'rm -f "$snapshot"' EXIT
+          changed=false
 
-          date=$(date --utc --date "@$(jq .nodes.nixpkgs.locked.lastModified flake.lock)" +%F)
+          update_input() {
+            local input="$1" repo="$2" from to status date
+            cp flake.lock "$snapshot"
+            from=$(locked_rev "$input")
+            nix flake update "$input"
+            if cmp --silent "$snapshot" flake.lock; then
+              echo "$input is already at the newest rev, $from"
+              echo "$input-changed=false" >> "$GITHUB_OUTPUT"
+              return 0
+            fi
+
+            to=$(locked_rev "$input")
+            status=$(gh api "repos/$repo/compare/$from...$to" --jq .status)
+            case "$status" in
+              ahead) ;;
+              behind)
+                echo "$input rev $from is past upstream's $to; keeping $from"
+                cp "$snapshot" flake.lock
+                echo "$input-changed=false" >> "$GITHUB_OUTPUT"
+                return 0
+                ;;
+              *)
+                echo "flake.lock changed for $input, but GitHub calls $to and $from $status" >&2
+                return 1
+                ;;
+            esac
+
+            date=$(locked_date "$input")
+            changed=true
+            {
+              echo "$input-changed=true"
+              echo "$input-from=$from"
+              echo "$input-to=$to"
+              echo "$input-date=$date"
+            } >> "$GITHUB_OUTPUT"
+          }
+
+          update_input nixpkgs NixOS/nixpkgs
+          update_input advisory-db rustsec/advisory-db
+
           {
-            echo changed=true
-            echo "base=$(git rev-parse HEAD)"
-            echo "from=$from"
-            echo "to=$to"
-            echo "date=$date"
+            echo "changed=$changed"
+            if [ "$changed" = true ]; then
+              echo "base=$(git rev-parse HEAD)"
+            fi
           } >> "$GITHUB_OUTPUT"
 
       - if: steps.update.outputs.changed == 'true'
@@ -150,10 +185,15 @@ jobs:
     env:
       BRANCH: nixpkgs-update
       BASE: ${{ needs.update.outputs.base }}
-      FROM: ${{ needs.update.outputs.from }}
-      TO: ${{ needs.update.outputs.to }}
-      DATE: ${{ needs.update.outputs.date }}
       DEFAULT_BRANCH: ${{ needs.update.outputs.default-branch }}
+      NIXPKGS_CHANGED: ${{ needs.update.outputs.nixpkgs-changed }}
+      NIXPKGS_FROM: ${{ needs.update.outputs.nixpkgs-from }}
+      NIXPKGS_TO: ${{ needs.update.outputs.nixpkgs-to }}
+      NIXPKGS_DATE: ${{ needs.update.outputs.nixpkgs-date }}
+      ADVISORY_DB_CHANGED: ${{ needs.update.outputs.advisory-db-changed }}
+      ADVISORY_DB_FROM: ${{ needs.update.outputs.advisory-db-from }}
+      ADVISORY_DB_TO: ${{ needs.update.outputs.advisory-db-to }}
+      ADVISORY_DB_DATE: ${{ needs.update.outputs.advisory-db-date }}
       GH_TOKEN: ${{ github.token }}
       RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
     steps:
@@ -187,19 +227,44 @@ jobs:
               exit 1
             fi
             if [ -n "$pr" ] && git show "$seen:flake.lock" | cmp --silent - "$lock"; then
-              echo "#$pr already moves nixpkgs to $TO"
+              echo "#$pr already holds the updated flake.lock"
               exit 0
             fi
           fi
 
-          title="chore: nixpkgs to $DATE (${TO:0:7})"
-          nixpkgs=https://github.com/NixOS/nixpkgs
-          body="Moves \`nixpkgs\` from [\`${FROM:0:7}\`]($nixpkgs/commit/$FROM) to \
-          [\`${TO:0:7}\`]($nixpkgs/commit/$TO), of $DATE: \
-          [what changed]($nixpkgs/compare/$FROM...$TO).
+          describe_move() {
+            local name="$1" repo="$2" from="$3" to="$4" date="$5"
+            local url="https://github.com/$repo"
+            printf "Moves \`%s\` from [\`%s\`](%s/commit/%s) to [\`%s\`](%s/commit/%s), " \
+              "$name" "${from:0:7}" "$url" "$from" "${to:0:7}" "$url" "$to"
+            printf "of %s: [what changed](%s/compare/%s...%s)." \
+              "$date" "$url" "$from" "$to"
+          }
 
-          Opened by [the \`security\` workflow]($RUN_URL), on $BASE. CI waits for an approval, \
-          as \`GITHUB_TOKEN\` opened this. Merging publishes the image."
+          if [ "$NIXPKGS_CHANGED" = true ] && [ "$ADVISORY_DB_CHANGED" = true ]; then
+            title="chore: nixpkgs (${NIXPKGS_TO:0:7}) and advisory-db (${ADVISORY_DB_TO:0:7})"
+            nixpkgs_line=$(describe_move nixpkgs NixOS/nixpkgs \
+              "$NIXPKGS_FROM" "$NIXPKGS_TO" "$NIXPKGS_DATE")
+            advisory_line=$(describe_move advisory-db rustsec/advisory-db \
+              "$ADVISORY_DB_FROM" "$ADVISORY_DB_TO" "$ADVISORY_DB_DATE")
+            changes=$(printf -- '- %s\n- %s' "$nixpkgs_line" "$advisory_line")
+          elif [ "$NIXPKGS_CHANGED" = true ]; then
+            title="chore: nixpkgs to $NIXPKGS_DATE (${NIXPKGS_TO:0:7})"
+            changes=$(describe_move nixpkgs NixOS/nixpkgs \
+              "$NIXPKGS_FROM" "$NIXPKGS_TO" "$NIXPKGS_DATE")
+          elif [ "$ADVISORY_DB_CHANGED" = true ]; then
+            title="chore: advisory-db to $ADVISORY_DB_DATE (${ADVISORY_DB_TO:0:7})"
+            changes=$(describe_move advisory-db rustsec/advisory-db \
+              "$ADVISORY_DB_FROM" "$ADVISORY_DB_TO" "$ADVISORY_DB_DATE")
+          else
+            echo "update reported changed=true with neither input changed" >&2
+            exit 1
+          fi
+
+          footer=$(printf "Opened by [the \`security\` workflow](%s), on %s. " "$RUN_URL" "$BASE")
+          footer+="CI waits for an approval, as \`GITHUB_TOKEN\` opened this. "
+          footer+="Merging publishes the image."
+          body=$(printf '%s\n\n%s' "$changes" "$footer")
 
           cp "$lock" flake.lock
           git -c user.name='github-actions[bot]' -c user.email="$bot" \
