@@ -257,7 +257,8 @@ pre code {
 .theme-toggle[hidden],
 .copy-btn[hidden],
 .mobile-drawer[hidden],
-.lab-audit-log[hidden] {
+.lab-audit-log[hidden],
+.lab-field-hint[hidden] {
   display: none;
 }
 
@@ -280,6 +281,25 @@ pre code {
 .btn-chip-brass:hover {
   background: var(--brass);
   color: var(--brass-ink);
+}
+
+.btn-chip:disabled {
+  opacity: 0.62;
+  cursor: progress;
+}
+
+.btn-chip:disabled:hover {
+  border-color: var(--border-strong);
+  color: var(--ink);
+}
+
+.btn-chip-brass:disabled,
+.btn-chip-brass:disabled:hover {
+  background: var(--brass-soft);
+  border-color: color-mix(in srgb, var(--brass) 55%, var(--border-strong));
+  color: var(--brass-bright);
+  opacity: 0.62;
+  cursor: progress;
 }
 
 .mobile-drawer {
@@ -1023,6 +1043,15 @@ pre code {
   color: var(--ink);
   font-family: var(--font-mono);
   font-size: 0.85rem;
+}
+
+.lab-field input[type="text"]::placeholder {
+  color: var(--ink-3);
+}
+
+.lab-field-hint {
+  font-size: 0.81rem;
+  color: var(--ink-2);
 }
 
 .lab-slider-head {
