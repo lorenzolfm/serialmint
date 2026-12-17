@@ -23,7 +23,7 @@ impl std::error::Error for Negative {}
 macro_rules! integer {
     (
         $(#[$doc:meta])*
-        $name:ident($integer:ty) as $domain:literal over $base:ty,
+        $name:ident($integer:ty) as $domain:literal over $base:ident,
         at least $least:literal or $error:ident
     ) => {
         $(#[$doc])*
@@ -51,58 +51,46 @@ macro_rules! integer {
             }
         }
 
-        impl diesel::serialize::ToSql<crate::schema::sql_types::$name, diesel::pg::Pg> for $name {
-            fn to_sql<'bytes>(
-                &'bytes self,
-                out: &mut diesel::serialize::Output<'bytes, '_, diesel::pg::Pg>,
-            ) -> diesel::serialize::Result {
-                diesel::serialize::ToSql::<$base, diesel::pg::Pg>::to_sql(
-                    &self.0,
-                    &mut out.reborrow(),
-                )
-            }
-        }
+        crate::types::sql::delegate_to_sql!(
+            $name as crate::schema::sql_types::$name => $base,
+            |value| &value.0,
+        );
 
-        impl diesel::deserialize::FromSql<crate::schema::sql_types::$name, diesel::pg::Pg>
-            for $name
-        {
-            fn from_sql(bytes: diesel::pg::PgValue<'_>) -> diesel::deserialize::Result<Self> {
-                let value: $integer =
-                    diesel::deserialize::FromSql::<$base, diesel::pg::Pg>::from_sql(bytes)?;
-                Self::try_from(value)
-                    .map_err(|error| format!(concat!("a ", $domain, " that {}"), error).into())
-            }
-        }
+        crate::types::sql::delegate_from_sql!(
+            $name as crate::schema::sql_types::$name => $base($integer),
+            |value| Self::try_from(value)
+                .map_err(|error| format!(concat!("a ", $domain, " that {}"), error).into()),
+        );
     };
 }
 
 integer! {
-    PositiveSmallint(i16) as "positive_smallint" over diesel::sql_types::SmallInt,
+    PositiveSmallint(i16) as "positive_smallint" over SmallInt,
     at least 1 or NotPositive
 }
 
 integer! {
-    PositiveInteger(i32) as "positive_integer" over diesel::sql_types::Integer,
+    PositiveInteger(i32) as "positive_integer" over Integer,
     at least 1 or NotPositive
 }
 
 integer! {
-    PositiveBigint(i64) as "positive_bigint" over diesel::sql_types::BigInt,
+    PositiveBigint(i64) as "positive_bigint" over BigInt,
     at least 1 or NotPositive
 }
 
 integer! {
-    NonNegativeSmallint(i16) as "non_negative_smallint" over diesel::sql_types::SmallInt,
+    NonNegativeSmallint(i16) as "non_negative_smallint" over SmallInt,
     at least 0 or Negative
 }
 
 integer! {
-    NonNegativeInteger(i32) as "non_negative_integer" over diesel::sql_types::Integer,
+    NonNegativeInteger(i32) as "non_negative_integer" over Integer,
     at least 0 or Negative
 }
 
 integer! {
-    NonNegativeBigint(i64) as "non_negative_bigint" over diesel::sql_types::BigInt,
+    NonNegativeBigint(i64) as "non_negative_bigint" over BigInt,
     at least 0 or Negative
 }
 

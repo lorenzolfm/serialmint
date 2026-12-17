@@ -111,3 +111,31 @@ macro_rules! delegate_from_sql {
 }
 
 pub(crate) use delegate_from_sql;
+
+macro_rules! format_to_sql {
+    ($ty:ty as $sql:ty $(,)?) => {
+        impl diesel::serialize::ToSql<$sql, diesel::pg::Pg> for $ty {
+            fn to_sql<'bytes>(
+                &'bytes self,
+                out: &mut diesel::serialize::Output<'bytes, '_, diesel::pg::Pg>,
+            ) -> diesel::serialize::Result {
+                std::io::Write::write_fmt(out, format_args!("{self}"))?;
+                Ok(diesel::serialize::IsNull::No)
+            }
+        }
+    };
+    ($ty:ty as $sql:ty, |$value:ident| $($arg:tt)+) => {
+        impl diesel::serialize::ToSql<$sql, diesel::pg::Pg> for $ty {
+            fn to_sql<'bytes>(
+                &'bytes self,
+                out: &mut diesel::serialize::Output<'bytes, '_, diesel::pg::Pg>,
+            ) -> diesel::serialize::Result {
+                let $value = self;
+                std::io::Write::write_fmt(out, format_args!($($arg)+))?;
+                Ok(diesel::serialize::IsNull::No)
+            }
+        }
+    };
+}
+
+pub(crate) use format_to_sql;
