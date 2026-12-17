@@ -42,7 +42,7 @@ diesel = { workspace = true }
 features = { workspace = true, features = ["testing"] }
 handlers = { path = ".", features = ["testing"] }
 seal = { workspace = true, features = ["testing"] }
-tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util", "time"] }
 tower = { workspace = true, features = ["util"] }
 
 [build-dependencies]

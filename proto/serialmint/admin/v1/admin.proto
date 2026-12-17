@@ -27,10 +27,14 @@ service AdminService {
   rpc ListCrons(ListCronsRequest) returns (ListCronsResponse);
   rpc RotateKeyset(RotateKeysetRequest) returns (RotateKeysetResponse);
   rpc ListPendingMelts(ListPendingMeltsRequest) returns (ListPendingMeltsResponse);
+  rpc ReconcileStuckMelt(ReconcileStuckMeltRequest) returns (ReconcileStuckMeltResponse);
   rpc ListDeadMessages(ListDeadMessagesRequest) returns (ListDeadMessagesResponse);
   rpc ReviveMessage(ReviveMessageRequest) returns (ReviveMessageResponse);
   rpc ListKeysets(ListKeysetsRequest) returns (ListKeysetsResponse);
   rpc ListAdminLogs(ListAdminLogsRequest) returns (ListAdminLogsResponse);
+  rpc ListAdmins(ListAdminsRequest) returns (ListAdminsResponse);
+  rpc ResolvePendingMelt(ResolvePendingMeltRequest) returns (ResolvePendingMeltResponse);
+  rpc GetSolvency(GetSolvencyRequest) returns (GetSolvencyResponse);
 }
 
 message SignInRequest {
@@ -68,6 +72,7 @@ message WhoAmIRequest {}
 
 message WhoAmIResponse {
   string public_id = 1;
+  bool password_must_change = 2;
 }
 
 message EnrolTotpRequest {}
@@ -130,6 +135,7 @@ message Permission {
   oneof granter {
     google.protobuf.Empty at_creation = 3;
     GrantedBy granted_by = 7;
+    google.protobuf.Empty host = 8;
   }
   reserved 4, 5;
   Revocation revocation = 6;
@@ -325,6 +331,14 @@ message ListPendingMeltsRequest {
   optional PendingMeltCursor after = 1;
 }
 
+enum OutboxState {
+  OUTBOX_STATE_UNSPECIFIED = 0;
+  OUTBOX_STATE_LIVE = 1;
+  OUTBOX_STATE_DEAD = 2;
+  OUTBOX_STATE_EXPIRED = 3;
+  OUTBOX_STATE_FINISHED = 4;
+}
+
 message PendingMelt {
   int64 id = 1;
   string unit = 2;
@@ -334,12 +348,39 @@ message PendingMelt {
   google.protobuf.Timestamp created_at = 6;
   google.protobuf.Timestamp pending_at = 7;
   google.protobuf.Timestamp expires_at = 8;
+  int64 pay_message_id = 9;
+  OutboxState outbox_state = 10;
+  optional uint32 dead_revivals = 11;
+  string quote_digest = 12;
+  uint32 state_version = 13;
 }
 
 message ListPendingMeltsResponse {
   repeated PendingMelt melts = 1;
   optional PendingMeltCursor next_after = 2;
 }
+
+message SettleStuckMelt {
+  string preimage = 1;
+  optional uint64 fee_paid_satoshis = 2;
+}
+
+message ReconcileStuckMeltRequest {
+  reserved 5;
+  int64 id = 1;
+  string expected_payment_hash = 2;
+  string reason = 3;
+  oneof resolution {
+    SettleStuckMelt settle = 4;
+    uint32 fail_dead_revivals = 8;
+    google.protobuf.Empty fail_expired = 9;
+    google.protobuf.Empty fail_finished = 10;
+  }
+  StepUpProof proof = 6;
+  int64 expected_pay_message_id = 7;
+}
+
+message ReconcileStuckMeltResponse {}
 
 message ListDeadMessagesRequest {
   optional string address = 1;
@@ -355,6 +396,7 @@ message DeadMessage {
   uint32 revivals = 6;
   string last_error = 7;
   optional google.protobuf.Timestamp expires_at = 8;
+  string payload = 9;
 }
 
 message ListDeadMessagesResponse {
@@ -388,9 +430,24 @@ message ListKeysetsResponse {
   repeated Keyset keysets = 1;
 }
 
+message AdminLogOrder {
+  oneof direction {
+    google.protobuf.Empty asc = 1;
+    google.protobuf.Empty desc = 2;
+  }
+}
+
 message ListAdminLogsRequest {
   optional int64 after = 1;
   optional uint32 page_size = 2;
+  optional int64 before = 3;
+  optional AdminLogOrder order = 4;
+  repeated string methods = 5;
+  optional string admin_public_id = 6;
+  repeated int32 response_codes = 7;
+  optional google.protobuf.Timestamp from = 8;
+  optional google.protobuf.Timestamp to = 9;
+  optional bool mutations_only = 10;
 }
 
 message AdminLogSession {
@@ -412,4 +469,75 @@ message AdminLog {
 message ListAdminLogsResponse {
   repeated AdminLog logs = 1;
   optional int64 next_after = 2;
+  optional int64 next_before = 3;
+}
+
+message ListAdminsRequest {
+  optional int64 after = 1;
+  optional bool active_only = 2;
+}
+
+message Admin {
+  string public_id = 1;
+  string email = 2;
+  google.protobuf.Timestamp created_at = 3;
+  optional google.protobuf.Timestamp deactivated_at = 4;
+}
+
+message ListAdminsResponse {
+  repeated Admin admins = 1;
+  optional int64 next_after = 2;
+}
+
+message ResolvePendingMeltRequest {
+  reserved 4;
+  string quote_digest = 1;
+  uint32 expected_state_version = 2;
+  oneof resolution {
+    SettleStuckMelt settle = 3;
+    uint32 fail_dead_revivals = 6;
+    google.protobuf.Empty fail_expired = 7;
+    google.protobuf.Empty fail_finished = 8;
+  }
+  StepUpProof proof = 5;
+  string reason = 9;
+}
+
+message ResolvePendingMeltSettled {
+  uint32 change_count = 1;
+}
+
+message ResolvePendingMeltResponse {
+  oneof outcome {
+    ResolvePendingMeltSettled settled = 1;
+    google.protobuf.Empty failed = 2;
+  }
+}
+
+message GetSolvencyRequest {}
+
+message KeysetSolvency {
+  string keyset_id = 1;
+  string unit = 2;
+  uint64 issued_satoshis = 3;
+  uint64 spent_satoshis = 4;
+  uint64 outstanding_satoshis = 5;
+}
+
+message KeysetLedgerAnomaly {
+  string keyset_id = 1;
+  string unit = 2;
+  uint64 issued_satoshis = 3;
+  uint64 spent_satoshis = 4;
+  uint64 excess_spent_satoshis = 5;
+}
+
+message GetSolvencyResponse {
+  repeated KeysetSolvency keysets = 1;
+  uint64 total_outstanding_satoshis = 2;
+  repeated KeysetLedgerAnomaly ledger_anomalies = 3;
+  oneof channel_balance {
+    uint64 satoshis = 4;
+    google.protobuf.Empty unavailable = 5;
+  }
 }

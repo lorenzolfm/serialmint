@@ -58,6 +58,7 @@ database = { workspace = true, features = ["testing"] }
 database_runtime = { workspace = true, features = ["testing"] }
 deadpool = { workspace = true, features = ["managed"] }
 diesel = { workspace = true }
+features = { workspace = true, features = ["testing"] }
 flate2 = { workspace = true }
 futures-util = { workspace = true }
 handlers = { workspace = true, features = ["testing"] }
@@ -112,7 +113,6 @@ argon2 = { version = "0.6.0", features = [
   "password-hash",
   "zeroize",
 ], default-features = false }
-async-trait = { version = "0.1.92", default-features = false }
 axum = { version = "0.8.9", features = [
   "http1",
   "json",

@@ -1,5 +1,3 @@
-use tokio::io::AsyncWriteExt as _;
-
 const DRAIN: std::time::Duration = std::time::Duration::from_secs(3);
 
 const MARGIN: std::time::Duration = std::time::Duration::from_secs(2);
@@ -55,6 +53,16 @@ async fn hung_collector() -> String {
 
 async fn refuses(address: std::net::SocketAddr) -> bool {
     tokio::net::TcpStream::connect(address).await.is_err()
+}
+
+async fn open_reflection(
+    channel: tonic::transport::Channel,
+) -> tonic::Streaming<tonic_reflection::pb::v1::ServerReflectionResponse> {
+    tonic_reflection::pb::v1::server_reflection_client::ServerReflectionClient::new(channel)
+        .server_reflection_info(tokio_stream::pending())
+        .await
+        .unwrap()
+        .into_inner()
 }
 
 #[tokio::test]
@@ -177,10 +185,10 @@ async fn a_second_signal_during_the_drain_exits_non_zero_at_once() {
 
 #[tokio::test]
 async fn a_second_signal_during_the_wait_exits_non_zero_at_once() {
-    let booted =
+    let mut booted =
         crate::booted::Booted::start_on_its_own("a_second_signal_during_the_wait", &[]).await;
     let (grpc_address, rest_address) = (booted.grpc_address, booted.rest_address);
-    let mut silent = tokio::net::TcpStream::connect(grpc_address).await.unwrap();
+    let _stream = open_reflection(booted.channel().await).await;
 
     let signalled = booted.signal("TERM").await;
     until("gRPC's listener closed", async || refuses(grpc_address).await).await;
@@ -193,7 +201,6 @@ async fn a_second_signal_during_the_wait_exits_non_zero_at_once() {
     assert!(signalled.elapsed() < crate::booted::FINISHED_BY, "{:?}", signalled.elapsed());
     let line = crate::line_of(&ended.stdout, "a second signal, so the process exits now");
     assert!(line.contains("signal=\"SIGINT\""), "{line}");
-    silent.shutdown().await.unwrap();
 }
 
 async fn look(database_url: &str) -> tokio_postgres::Client {
@@ -268,17 +275,7 @@ async fn a_task_stuck_past_the_deadline_is_named_and_the_exit_is_non_zero() {
     let mut booted =
         crate::booted::Booted::start_on_its_own("a_task_stuck_past_the_deadline", &environment)
             .await;
-    let mut reflection =
-        tonic_reflection::pb::v1::server_reflection_client::ServerReflectionClient::new(
-            booted.channel().await,
-        );
-    let (hold, requests) =
-        tokio::sync::mpsc::channel::<tonic_reflection::pb::v1::ServerReflectionRequest>(1);
-    let mut stream = reflection
-        .server_reflection_info(tokio_stream::wrappers::ReceiverStream::new(requests))
-        .await
-        .unwrap()
-        .into_inner();
+    let _stream = open_reflection(booted.channel().await).await;
     let statuses = health(booted.channel().await).await;
     assert!(
         statuses.iter().all(
@@ -298,8 +295,6 @@ async fn a_task_stuck_past_the_deadline_is_named_and_the_exit_is_non_zero() {
     let logs = collector.logs();
     let stopped = logs.iter().filter(|(_, record)| crate::collector::body(record) == "stopped");
     assert_eq!(stopped.count(), 1, "{logs:?}");
-    drop(hold);
-    drop(stream.message().await);
 }
 
 async fn sessions(client: &tokio_postgres::Client) -> i64 {

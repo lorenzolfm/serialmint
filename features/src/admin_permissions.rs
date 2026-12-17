@@ -53,6 +53,9 @@ impl Rpc {
             Self::ListPendingMelts => {
                 Some(database::queries::admin_user_permissions::PermissionMethod::ListPendingMelts)
             },
+            Self::ReconcileStuckMelt => Some(
+                database::queries::admin_user_permissions::PermissionMethod::ReconcileStuckMelt,
+            ),
             Self::ListDeadMessages => {
                 Some(database::queries::admin_user_permissions::PermissionMethod::ListDeadMessages)
             },
@@ -64,6 +67,15 @@ impl Rpc {
             },
             Self::ListAdminLogs => {
                 Some(database::queries::admin_user_permissions::PermissionMethod::ListAdminLogs)
+            },
+            Self::ListAdmins => {
+                Some(database::queries::admin_user_permissions::PermissionMethod::ListAdmins)
+            },
+            Self::ResolvePendingMelt => Some(
+                database::queries::admin_user_permissions::PermissionMethod::ResolvePendingMelt,
+            ),
+            Self::GetSolvency => {
+                Some(database::queries::admin_user_permissions::PermissionMethod::GetSolvency)
             },
         }
     }
@@ -98,10 +110,14 @@ impl Rpc {
             | Self::ListCrons
             | Self::RotateKeyset
             | Self::ListPendingMelts
+            | Self::ReconcileStuckMelt
             | Self::ListDeadMessages
             | Self::ReviveMessage
             | Self::ListKeysets
-            | Self::ListAdminLogs => Session::Required,
+            | Self::ListAdminLogs
+            | Self::ListAdmins
+            | Self::ResolvePendingMelt
+            | Self::GetSolvency => Session::Required,
         }
     }
 
@@ -117,6 +133,41 @@ impl Rpc {
                 reason = "the check below of every RPC's name keeps it from running"
             )]
             Err(_) => panic!("an Admin RPC's name makes a method of admin_method"),
+        }
+    }
+
+    #[must_use]
+    pub const fn is_mutation(self) -> bool {
+        match self {
+            Self::WhoAmI
+            | Self::ListPasskeys
+            | Self::ListPermissions
+            | Self::ListCrons
+            | Self::ListPendingMelts
+            | Self::ListDeadMessages
+            | Self::ListKeysets
+            | Self::ListAdmins
+            | Self::GetSolvency
+            | Self::ListAdminLogs => false,
+            Self::SignIn
+            | Self::SignOut
+            | Self::ChangePassword
+            | Self::EnrolTotp
+            | Self::ConfirmTotp
+            | Self::RemoveTotp
+            | Self::BeginAddPasskey
+            | Self::FinishAddPasskey
+            | Self::RemovePasskey
+            | Self::BeginPasskeySignIn
+            | Self::FinishPasskeySignIn
+            | Self::BeginPasskeyStepUp
+            | Self::GrantPermission
+            | Self::RevokePermission
+            | Self::SetCronEnabled
+            | Self::RotateKeyset
+            | Self::ReconcileStuckMelt
+            | Self::ResolvePendingMelt
+            | Self::ReviveMessage => true,
         }
     }
 
@@ -150,6 +201,12 @@ const _: () = {
 };
 
 impl Permission {
+    pub(crate) const fn from_method(
+        method: database::queries::admin_user_permissions::PermissionMethod,
+    ) -> Self {
+        Self(method)
+    }
+
     pub const GRANT: Self =
         Self(database::queries::admin_user_permissions::PermissionMethod::GrantPermission);
 
@@ -171,6 +228,9 @@ impl Permission {
     pub const LIST_PENDING_MELTS: Self =
         Self(database::queries::admin_user_permissions::PermissionMethod::ListPendingMelts);
 
+    pub const RECONCILE_STUCK_MELT: Self =
+        Self(database::queries::admin_user_permissions::PermissionMethod::ReconcileStuckMelt);
+
     pub const LIST_DEAD_MESSAGES: Self =
         Self(database::queries::admin_user_permissions::PermissionMethod::ListDeadMessages);
 
@@ -182,6 +242,15 @@ impl Permission {
 
     pub const LIST_ADMIN_LOGS: Self =
         Self(database::queries::admin_user_permissions::PermissionMethod::ListAdminLogs);
+
+    pub const LIST_ADMINS: Self =
+        Self(database::queries::admin_user_permissions::PermissionMethod::ListAdmins);
+
+    pub const RESOLVE_PENDING_MELT: Self =
+        Self(database::queries::admin_user_permissions::PermissionMethod::ResolvePendingMelt);
+
+    pub const GET_SOLVENCY: Self =
+        Self(database::queries::admin_user_permissions::PermissionMethod::GetSolvency);
 
     #[must_use]
     pub const fn from_rpc(rpc: Rpc) -> Option<Self> {
@@ -421,6 +490,7 @@ pub enum RevokeOutcome {
     Revoked,
     Refused(Refused),
     NoAdmin,
+    OfOneself,
     NoLiveGrant,
 }
 
@@ -466,6 +536,9 @@ async fn record_revoke(
     let Some(holder) = found.and_then(database::queries::admin_users::Admin::active) else {
         return Ok(RevokeOutcome::NoAdmin);
     };
+    if holder.id() == revoking.admin().id() {
+        return Ok(RevokeOutcome::OfOneself);
+    }
     let method = permission.method();
     let live = database::queries::admin_user_permissions::live(connection, holder.id(), method);
     let Some(revoked) = live.await? else {
@@ -534,7 +607,8 @@ pub async fn list(
             .iter()
             .flat_map(|grant| {
                 let granter = match grant.granter {
-                    database::queries::admin_user_permissions::Granter::AtCreation => None,
+                    database::queries::admin_user_permissions::Granter::AtCreation
+                    | database::queries::admin_user_permissions::Granter::Host => None,
                     database::queries::admin_user_permissions::Granter::Admin { by, .. } => {
                         Some(by)
                     },
@@ -568,6 +642,9 @@ pub async fn list(
                 let granter = match granter {
                     database::queries::admin_user_permissions::Granter::AtCreation => {
                         database::queries::admin_user_permissions::Granter::AtCreation
+                    },
+                    database::queries::admin_user_permissions::Granter::Host => {
+                        database::queries::admin_user_permissions::Granter::Host
                     },
                     database::queries::admin_user_permissions::Granter::Admin { by, expiry } => {
                         let by = public_id(by);
@@ -841,10 +918,14 @@ pub(crate) mod tests {
             "ListCrons",
             "RotateKeyset",
             "ListPendingMelts",
+            "ReconcileStuckMelt",
             "ListDeadMessages",
             "ReviveMessage",
             "ListKeysets",
             "ListAdminLogs",
+            "ListAdmins",
+            "ResolvePendingMelt",
+            "GetSolvency",
         ];
 
         let names: Vec<&str> =
@@ -880,6 +961,10 @@ pub(crate) mod tests {
             permission("ListPendingMelts")
         );
         assert_eq!(
+            crate::admin_permissions::Permission::RECONCILE_STUCK_MELT,
+            permission("ReconcileStuckMelt")
+        );
+        assert_eq!(
             crate::admin_permissions::Permission::LIST_DEAD_MESSAGES,
             permission("ListDeadMessages")
         );
@@ -887,6 +972,11 @@ pub(crate) mod tests {
             crate::admin_permissions::Permission::REVIVE_MESSAGE,
             permission("ReviveMessage")
         );
+        assert_eq!(
+            crate::admin_permissions::Permission::RESOLVE_PENDING_MELT,
+            permission("ResolvePendingMelt")
+        );
+        assert_eq!(crate::admin_permissions::Permission::GET_SOLVENCY, permission("GetSolvency"));
     }
 
     #[test]
@@ -899,8 +989,13 @@ pub(crate) mod tests {
             "ListCrons",
             "RotateKeyset",
             "ListPendingMelts",
+            "ReconcileStuckMelt",
             "ListDeadMessages",
             "ReviveMessage",
+            "ListKeysets",
+            "ListAdminLogs",
+            "ResolvePendingMelt",
+            "GetSolvency",
         ] {
             let found = crate::admin_permissions::Permission::from_path(&path(name));
             assert_eq!(found, Ok(permission(name)), "{name}");
@@ -977,10 +1072,10 @@ pub(crate) mod tests {
         let expiry = database::queries::admin_user_permissions::Expiry::At(expires);
         let granted = grant(&setup, &other, third.public_id, "GrantPermission", expiry).await;
         assert_eq!(granted, crate::admin_permissions::GrantOutcome::Granted);
-        let revoke = grant(&setup, &third, other.public_id, "RevokePermission", NEVER).await;
+        let revoke = grant(&setup, &other, third.public_id, "RevokePermission", NEVER).await;
         assert_eq!(revoke, crate::admin_permissions::GrantOutcome::Granted);
         let new = crate::admin_sessions::tests::NEW;
-        let revoked = revoke_with(&setup, &other, new, other.public_id, "GrantPermission").await;
+        let revoked = revoke_with(&setup, &third, new, other.public_id, "GrantPermission").await;
         assert_eq!(revoked, crate::admin_permissions::RevokeOutcome::Revoked);
         setup.pass(std::time::Duration::from_secs(3600));
         let lapsed = made(&setup, "fourth@example.com").await;
@@ -1833,5 +1928,33 @@ pub(crate) mod tests {
             panic!("expected 1 grant, got {}", page.grants.len())
         };
         assert_eq!(row.permission.path(), path("ListPermissions"));
+    }
+
+    #[tokio::test]
+    async fn revoking_one_s_own_permission_is_refused_and_leaves_the_grant_live() {
+        let setup = crate::admin_sessions::tests::setup().await;
+        let first = first(&setup).await;
+        let other = other(&setup, OTHER).await;
+        assert_eq!(
+            grant(&setup, &first, other.public_id, "RevokePermission", NEVER).await,
+            crate::admin_permissions::GrantOutcome::Granted,
+        );
+        let before = grants(&setup).await;
+
+        let refused = revoke_with(
+            &setup,
+            &other,
+            crate::admin_sessions::tests::NEW,
+            other.public_id,
+            "RevokePermission",
+        )
+        .await;
+
+        assert_eq!(refused, crate::admin_permissions::RevokeOutcome::OfOneself);
+        assert_eq!(grants(&setup).await, before);
+        assert_eq!(
+            check(&setup, &other.token, "RevokePermission").await,
+            crate::admin_permissions::Check::Permitted,
+        );
     }
 }
