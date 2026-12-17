@@ -102,8 +102,9 @@ printf 'admin@example.com\n' | serialmint admin deactivate
 
 ### gRPC Operator Subcommands
 
-Operate a running mint over `ADMIN_GRPC_SOCKET` with the following `serialmint admin`
-subcommands (each supports `-h` / `--help`):
+Admin gRPC commands connect to a running mint over plaintext HTTP. Use a trusted loopback
+address or an encrypted tunnel. Operate a running mint over `ADMIN_GRPC_SOCKET` with the
+following `serialmint admin` subcommands (each supports `-h` / `--help`):
 
 | Subcommand | Usage |
 | --- | --- |
@@ -114,7 +115,7 @@ subcommands (each supports `-h` / `--help`):
 | `totp` | `serialmint admin totp <enrol\|confirm\|remove>` |
 | `permissions` | `serialmint admin permissions <list\|grant\|revoke> ...` |
 | `crons` | `serialmint admin crons <list\|enable <key>\|disable <key>>` |
-| `keysets` | `serialmint admin keysets <list\|rotate [--unit sat] [--input-fee <ppk>]>` |
+| `keysets` | `serialmint admin keysets <list\|rotate --input-fee <ppk> [--unit sat]>` |
 | `logs` | `serialmint admin logs list [--after <id>] [--page-size <n>] [--show-body]` |
 | `melts` | `serialmint admin melts list-pending [--after-seconds <s> --after-id <id>]` |
 | `messages` | `serialmint admin messages <list-dead [--address <a>] [--after <id>]\|revive <id>>` |
@@ -128,6 +129,16 @@ Global options may appear before, between, or after subcommand arguments:
   1. `SERIALMINT_ADMIN_SESSION`
   2. `$XDG_RUNTIME_DIR/serialmint-admin.token`
   3. `$HOME/.config/serialmint/admin.token`
+
+Every keyset rotation requires `--input-fee`, including rotations that keep the current fee.
+Update scripts to pass the intended value explicitly. See the runbooks before rotating.
+
+### Day-2 Runbooks
+
+- [Keyset Rotation](docs/runbooks/keyset-rotation.md) covers step-up authentication and
+  verification across pods.
+- [Fee Updates](docs/runbooks/fee-updates.md) explains how to set or change `input_fee_ppk`
+  (`0..=100000`) after first boot.
 
 ## Single-Node Database Sizing
 
