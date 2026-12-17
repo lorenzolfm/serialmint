@@ -308,41 +308,47 @@ struct KeysetCore {
     created_at: time::OffsetDateTime,
 }
 
+macro_rules! keyset_core_accessors {
+    ($self:ident => $core:expr) => {
+        #[must_use]
+        pub const fn id(&$self) -> crate::types::KeysetRowId {
+            $core.id
+        }
+
+        #[must_use]
+        pub const fn keyset_id(&$self) -> KeysetIdV2 {
+            $core.cashu_id
+        }
+
+        #[must_use]
+        pub const fn unit(&$self) -> MintUnit {
+            $core.unit
+        }
+
+        #[must_use]
+        pub const fn derivation_index(&$self) -> DerivationIndex {
+            $core.derivation_index
+        }
+
+        #[must_use]
+        pub const fn input_fee_parts_per_thousand(&$self) -> InputFeePartsPerThousand {
+            $core.input_fee_parts_per_thousand
+        }
+
+        #[must_use]
+        pub const fn created_at(&$self) -> time::OffsetDateTime {
+            $core.created_at
+        }
+    };
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ActiveKeyset {
     core: KeysetCore,
 }
 
 impl ActiveKeyset {
-    #[must_use]
-    pub const fn id(&self) -> crate::types::KeysetRowId {
-        self.core.id
-    }
-
-    #[must_use]
-    pub const fn keyset_id(&self) -> KeysetIdV2 {
-        self.core.cashu_id
-    }
-
-    #[must_use]
-    pub const fn unit(&self) -> MintUnit {
-        self.core.unit
-    }
-
-    #[must_use]
-    pub const fn derivation_index(&self) -> DerivationIndex {
-        self.core.derivation_index
-    }
-
-    #[must_use]
-    pub const fn input_fee_parts_per_thousand(&self) -> InputFeePartsPerThousand {
-        self.core.input_fee_parts_per_thousand
-    }
-
-    #[must_use]
-    pub const fn created_at(&self) -> time::OffsetDateTime {
-        self.core.created_at
-    }
+    keyset_core_accessors!(self => self.core);
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -352,35 +358,7 @@ pub struct DeactivatedKeyset {
 }
 
 impl DeactivatedKeyset {
-    #[must_use]
-    pub const fn id(&self) -> crate::types::KeysetRowId {
-        self.core.id
-    }
-
-    #[must_use]
-    pub const fn keyset_id(&self) -> KeysetIdV2 {
-        self.core.cashu_id
-    }
-
-    #[must_use]
-    pub const fn unit(&self) -> MintUnit {
-        self.core.unit
-    }
-
-    #[must_use]
-    pub const fn derivation_index(&self) -> DerivationIndex {
-        self.core.derivation_index
-    }
-
-    #[must_use]
-    pub const fn input_fee_parts_per_thousand(&self) -> InputFeePartsPerThousand {
-        self.core.input_fee_parts_per_thousand
-    }
-
-    #[must_use]
-    pub const fn created_at(&self) -> time::OffsetDateTime {
-        self.core.created_at
-    }
+    keyset_core_accessors!(self => self.core);
 
     #[must_use]
     pub const fn deactivated_at(&self) -> time::OffsetDateTime {
@@ -408,35 +386,7 @@ impl Keyset {
         }
     }
 
-    #[must_use]
-    pub const fn id(&self) -> crate::types::KeysetRowId {
-        self.core().id
-    }
-
-    #[must_use]
-    pub const fn keyset_id(&self) -> KeysetIdV2 {
-        self.core().cashu_id
-    }
-
-    #[must_use]
-    pub const fn unit(&self) -> MintUnit {
-        self.core().unit
-    }
-
-    #[must_use]
-    pub const fn derivation_index(&self) -> DerivationIndex {
-        self.core().derivation_index
-    }
-
-    #[must_use]
-    pub const fn input_fee_parts_per_thousand(&self) -> InputFeePartsPerThousand {
-        self.core().input_fee_parts_per_thousand
-    }
-
-    #[must_use]
-    pub const fn created_at(&self) -> time::OffsetDateTime {
-        self.core().created_at
-    }
+    keyset_core_accessors!(self => self.core());
 
     #[must_use]
     pub const fn deactivated_at(&self) -> Option<time::OffsetDateTime> {
@@ -511,13 +461,7 @@ impl Row {
     }
 }
 
-pub async fn list(connection: &mut crate::ReadConnection<'_>) -> Result<Vec<Keyset>, crate::Error> {
-    let rows: Vec<Row> = crate::schema::keysets::table
-        .order(crate::schema::keysets::id.asc())
-        .select(Row::as_select())
-        .load_at_most(connection, KEYSET_COUNT_MAX.get())
-        .await?;
-    let keysets: Vec<Keyset> = rows.into_iter().map(Row::into_keyset).collect();
+fn assert_one_active_per_unit(keysets: &[Keyset]) {
     for unit in MintUnit::ALL {
         assert!(
             keysets.iter().filter(|keyset| keyset.unit() == unit && keyset.is_active()).count()
@@ -525,6 +469,16 @@ pub async fn list(connection: &mut crate::ReadConnection<'_>) -> Result<Vec<Keys
             "keysets_one_active_per_unit: {unit}"
         );
     }
+}
+
+pub async fn list(connection: &mut crate::ReadConnection<'_>) -> Result<Vec<Keyset>, crate::Error> {
+    let rows: Vec<Row> = crate::schema::keysets::table
+        .order(crate::schema::keysets::id.asc())
+        .select(Row::as_select())
+        .load_at_most(connection, KEYSET_COUNT_MAX.get())
+        .await?;
+    let keysets: Vec<Keyset> = rows.into_iter().map(Row::into_keyset).collect();
+    assert_one_active_per_unit(&keysets);
     Ok(keysets)
 }
 
@@ -588,13 +542,7 @@ pub async fn find_by_keyset_ids(
             keyset.keyset_id()
         );
     }
-    for unit in MintUnit::ALL {
-        assert!(
-            keysets.iter().filter(|keyset| keyset.unit() == unit && keyset.is_active()).count()
-                <= 1,
-            "keysets_one_active_per_unit: {unit}"
-        );
-    }
+    assert_one_active_per_unit(&keysets);
     Ok(keysets)
 }
 
@@ -626,13 +574,7 @@ pub async fn find_by_ids(
             *keyset.id()
         );
     }
-    for unit in MintUnit::ALL {
-        assert!(
-            keysets.iter().filter(|keyset| keyset.unit() == unit && keyset.is_active()).count()
-                <= 1,
-            "keysets_one_active_per_unit: {unit}"
-        );
-    }
+    assert_one_active_per_unit(&keysets);
     Ok(keysets)
 }
 
@@ -823,4 +765,94 @@ pub async fn rotate(
         .await?;
     let active = new_keyset.into_active(row);
     Ok(RotatedKeyset { deactivated, active })
+}
+
+#[cfg(test)]
+mod tests {
+    fn sample_row_id(id: i32) -> crate::types::KeysetRowId {
+        let lookup = || std::num::NonZeroU32::MIN;
+        let bytes = id.to_be_bytes();
+        let value = diesel::pg::PgValue::new(&bytes, &lookup);
+        <crate::types::KeysetRowId as diesel::deserialize::FromSql<
+            diesel::sql_types::Integer,
+            diesel::pg::Pg,
+        >>::from_sql(value)
+        .unwrap()
+    }
+
+    fn sample_keyset_id(fill: u8) -> super::KeysetIdV2 {
+        let mut bytes = [fill; cashu::KEYSET_ID_V2_BYTES];
+        bytes[0] = 0x01;
+        let id = cashu::KeysetId::from_bytes(&bytes).unwrap();
+        super::KeysetIdV2::try_from(id).unwrap()
+    }
+
+    fn sample_core(id: i32, fill: u8, derivation_index: u32) -> super::KeysetCore {
+        super::KeysetCore {
+            id: sample_row_id(id),
+            cashu_id: sample_keyset_id(fill),
+            unit: super::MintUnit::Sat,
+            derivation_index: super::DerivationIndex::new(derivation_index).unwrap(),
+            input_fee_parts_per_thousand: super::InputFeePartsPerThousand::ZERO,
+            created_at: time::OffsetDateTime::UNIX_EPOCH,
+        }
+    }
+
+    fn active_keyset(id: i32, fill: u8, derivation_index: u32) -> super::Keyset {
+        super::Keyset::Active(super::ActiveKeyset { core: sample_core(id, fill, derivation_index) })
+    }
+
+    fn deactivated_keyset(id: i32, fill: u8, derivation_index: u32) -> super::Keyset {
+        super::Keyset::Deactivated(super::DeactivatedKeyset {
+            core: sample_core(id, fill, derivation_index),
+            deactivated_at: time::OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(1),
+        })
+    }
+
+    #[test]
+    fn keyset_core_accessors_return_core_fields() {
+        let core = sample_core(7, 0xaa, 3);
+        let active = super::ActiveKeyset { core };
+        let deactivated = super::DeactivatedKeyset {
+            core,
+            deactivated_at: time::OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(1),
+        };
+        for keyset in [super::Keyset::Active(active), super::Keyset::Deactivated(deactivated)] {
+            assert_eq!(keyset.id(), core.id);
+            assert_eq!(keyset.keyset_id(), core.cashu_id);
+            assert_eq!(keyset.unit(), core.unit);
+            assert_eq!(keyset.derivation_index(), core.derivation_index);
+            assert_eq!(keyset.input_fee_parts_per_thousand(), core.input_fee_parts_per_thousand);
+            assert_eq!(keyset.created_at(), core.created_at);
+        }
+        assert_eq!(active.id(), core.id);
+        assert_eq!(active.keyset_id(), core.cashu_id);
+        assert_eq!(active.unit(), core.unit);
+        assert_eq!(active.derivation_index(), core.derivation_index);
+        assert_eq!(active.input_fee_parts_per_thousand(), core.input_fee_parts_per_thousand);
+        assert_eq!(active.created_at(), core.created_at);
+        assert_eq!(deactivated.id(), core.id);
+        assert_eq!(deactivated.keyset_id(), core.cashu_id);
+        assert_eq!(deactivated.unit(), core.unit);
+        assert_eq!(deactivated.derivation_index(), core.derivation_index);
+        assert_eq!(deactivated.input_fee_parts_per_thousand(), core.input_fee_parts_per_thousand);
+        assert_eq!(deactivated.created_at(), core.created_at);
+    }
+
+    #[test]
+    fn assert_one_active_per_unit_allows_empty_single_and_mixed_slices() {
+        super::assert_one_active_per_unit(&[]);
+        super::assert_one_active_per_unit(&[active_keyset(1, 0xaa, 0)]);
+        super::assert_one_active_per_unit(&[
+            deactivated_keyset(1, 0xaa, 0),
+            active_keyset(2, 0xbb, 1),
+            deactivated_keyset(3, 0xcc, 2),
+        ]);
+    }
+
+    #[test]
+    #[should_panic = "keysets_one_active_per_unit: sat"]
+    fn assert_one_active_per_unit_panics_on_duplicate_active_keysets() {
+        super::assert_one_active_per_unit(&[active_keyset(1, 0xaa, 0), active_keyset(2, 0xbb, 1)]);
+    }
 }
