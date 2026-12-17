@@ -22,8 +22,8 @@ impl OnRuntime {
 }
 
 impl opentelemetry_http::HttpClient for OnRuntime {
-    fn send_bytes<'life0, 'async_trait>(
-        &'life0 self,
+    fn send_bytes<'client, 'future>(
+        &'client self,
         mut request: opentelemetry_http::Request<opentelemetry_http::Bytes>,
     ) -> std::pin::Pin<
         Box<
@@ -33,12 +33,11 @@ impl opentelemetry_http::HttpClient for OnRuntime {
                         opentelemetry_http::HttpError,
                     >,
                 > + Send
-                + 'async_trait,
+                + 'future,
         >,
     >
     where
-        'life0: 'async_trait,
-        Self: 'async_trait,
+        'client: 'future,
     {
         Box::pin(async move {
             for (name, value) in self.headers.iter() {
