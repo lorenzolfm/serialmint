@@ -33,6 +33,8 @@ service AdminService {
   rpc ListKeysets(ListKeysetsRequest) returns (ListKeysetsResponse);
   rpc ListAdminLogs(ListAdminLogsRequest) returns (ListAdminLogsResponse);
   rpc ListAdmins(ListAdminsRequest) returns (ListAdminsResponse);
+  rpc ResolvePendingMelt(ResolvePendingMeltRequest) returns (ResolvePendingMeltResponse);
+  rpc GetSolvency(GetSolvencyRequest) returns (GetSolvencyResponse);
 }
 
 message SignInRequest {
@@ -329,6 +331,8 @@ message PendingMelt {
   int64 pay_message_id = 9;
   OutboxState outbox_state = 10;
   optional uint32 dead_revivals = 11;
+  string quote_digest = 12;
+  uint32 state_version = 13;
 }
 
 message ListPendingMeltsResponse {
@@ -372,6 +376,7 @@ message DeadMessage {
   uint32 revivals = 6;
   string last_error = 7;
   optional google.protobuf.Timestamp expires_at = 8;
+  string payload = 9;
 }
 
 message ListDeadMessagesResponse {
@@ -446,4 +451,57 @@ message Admin {
 message ListAdminsResponse {
   repeated Admin admins = 1;
   optional int64 next_after = 2;
+}
+
+message ResolvePendingMeltRequest {
+  reserved 4;
+  string quote_digest = 1;
+  uint32 expected_state_version = 2;
+  oneof resolution {
+    SettleStuckMelt settle = 3;
+    uint32 fail_dead_revivals = 6;
+    google.protobuf.Empty fail_expired = 7;
+    google.protobuf.Empty fail_finished = 8;
+  }
+  StepUpProof proof = 5;
+  string reason = 9;
+}
+
+message ResolvePendingMeltSettled {
+  uint32 change_count = 1;
+}
+
+message ResolvePendingMeltResponse {
+  oneof outcome {
+    ResolvePendingMeltSettled settled = 1;
+    google.protobuf.Empty failed = 2;
+  }
+}
+
+message GetSolvencyRequest {}
+
+message KeysetSolvency {
+  string keyset_id = 1;
+  string unit = 2;
+  uint64 issued_satoshis = 3;
+  uint64 spent_satoshis = 4;
+  uint64 outstanding_satoshis = 5;
+}
+
+message KeysetLedgerAnomaly {
+  string keyset_id = 1;
+  string unit = 2;
+  uint64 issued_satoshis = 3;
+  uint64 spent_satoshis = 4;
+  uint64 excess_spent_satoshis = 5;
+}
+
+message GetSolvencyResponse {
+  repeated KeysetSolvency keysets = 1;
+  uint64 total_outstanding_satoshis = 2;
+  repeated KeysetLedgerAnomaly ledger_anomalies = 3;
+  oneof channel_balance {
+    uint64 satoshis = 4;
+    google.protobuf.Empty unavailable = 5;
+  }
 }

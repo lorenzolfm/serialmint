@@ -12,7 +12,8 @@ wallet spend the same funds twice. Keep the proofs locked whenever the payment i
   throughout. Complete any required password change first.
 - Check permissions under `/serialmint.admin.v1.AdminService/`. Triage needs
   `ListPendingMelts` and `ListDeadMessages`. Retrying needs `ReviveMessage`. Manual recovery
-  needs `ReconcileStuckMelt` and fresh authentication. Audit verification needs `ListAdminLogs`.
+  needs fresh authentication and either `ReconcileStuckMelt` for recovery by ID or
+  `ResolvePendingMelt` for recovery by digest. Audit verification needs `ListAdminLogs`.
 - Coordinate with other operators so nobody revives a message during recovery. Use the mint's
   own LND node and network. The recovery RPC relies on your verification of the payment.
 
@@ -22,9 +23,10 @@ wallet spend the same funds twice. Keep the proofs locked whenever the payment i
 serialmint admin melts list-pending
 ```
 
-Record the quote `id`, `hash`, `pending_at`, `pay_message_id`, `outbox_state` and any
-`dead_revivals`. To follow `next_after`, repeat the command with all three cursor values
-using `--after-seconds`, `--after-nanos` and `--after-id`. Each page holds up to 100 melts.
+Record the quote `id`, `quote_digest`, `state_version`, `hash`, `pending_at`, `pay_message_id`,
+`outbox_state` and any `dead_revivals`. To follow `next_after`, repeat the command with all
+three cursor values using `--after-seconds`, `--after-nanos` and `--after-id`. Each page holds
+up to 100 melts.
 
 | Outbox state | Meaning and next step |
 | --- | --- |
@@ -35,7 +37,8 @@ using `--after-seconds`, `--after-nanos` and `--after-id`. Each page holds up to
 | `unspecified` | Stop and check CLI and server versions. |
 
 For a dead message, match its ID to `pay_message_id` and check `attempts`, `revivals` and
-`error`. Use `--after <next_after>` on subsequent pages. The message itself has no expiry.
+`error`. Check that the JSON payload's `quote_digest_hex` and `state_version` match the pending
+row. Use `--after <next_after>` on subsequent pages. The message itself has no expiry.
 Check invoice expiry separately before any retry.
 
 ```sh
@@ -116,6 +119,22 @@ Confirm with `yes` and complete step-up. The mint checks the attempt and locks a
 outbox row before releasing proofs, deleting pending change, returning the quote to unpaid
 and notifying watchers.
 
+### Resolve by digest and state version
+
+With `ResolvePendingMelt`, use the following form after the same LND verification. Copy both
+values from the pending row. For a failed payment replace `--settle --fee-paid <fee_satoshis>`
+with `--fail dead:<dead_revivals>`, `--fail finished` or `--fail expired` as above. A revival
+can change the dispatch without changing the quote version. Recheck both before confirming.
+
+```sh
+serialmint admin melts resolve <quote_digest> \
+  --state-version <state_version> \
+  --settle --fee-paid <fee_satoshis> \
+  --reason "<ticket or incident summary>"
+```
+
+Enter any preimage only at the hidden prompt. If a check fails, repeat triage.
+
 ## 5. Verify the result
 
 ```sh
@@ -125,9 +144,10 @@ serialmint admin logs list --page-size 100
 
 Check all relevant pending pages for the original message ID. The same quote can be retried
 with a new message ID. Logs are ordered oldest first. Follow `--after <next_after>` until
-you find `ReconcileStuckMelt` for your session and time with `code=0`. The CLI shows metadata.
-The encrypted request retains the reason, decision and fee but omits the preimage and password
-credentials. If the result is unclear or a precondition failed, repeat triage before acting.
+you find `ReconcileStuckMelt` or `ResolvePendingMelt` for your session and time with `code=0`.
+The CLI shows metadata. The encrypted request retains the reason, decision and fee but
+omits the preimage and password credentials. If the result is unclear or a precondition failed,
+repeat triage before acting.
 
 ## Rollback
 

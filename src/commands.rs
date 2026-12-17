@@ -5,7 +5,7 @@ const USAGE: &str = "usage: serialmint, to serve, serialmint admin create [--sol
                      serialmint admin deactivate, serialmint admin remove-passkeys, \
                      serialmint admin sync-permissions, or \
                      serialmint admin <sign-in|sign-out|change-password|whoami|list|totp|\
-                     permissions|crons|keysets|logs|melts|messages>";
+                     permissions|crons|keysets|logs|melts|messages|solvency>";
 
 const ROOT_HELP: &str = "\
 serialmint - Bolt11 Cashu mint
@@ -32,8 +32,9 @@ Remote Admin gRPC Commands:
   admin crons             List, enable, or disable scheduled crons
   admin keysets           List or rotate Cashu keysets
   admin logs              List admin audit logs
-  admin melts             List pending Lightning melts or reconcile a stuck melt
+  admin melts             List pending melts, reconcile by ID, or resolve by digest
   admin messages          List dead outbox messages or revive one
+  admin solvency          Show keyset liabilities and channel balance (requires GetSolvency)
 
 Global Admin Options (for remote gRPC commands):
   --endpoint <URI|IP:PORT>  Admin gRPC endpoint (http://, https://, or ip:port)
@@ -69,8 +70,9 @@ Remote gRPC Commands:
   crons             List, enable, or disable scheduled crons
   keysets           List or rotate Cashu keysets
   logs              List admin audit logs
-  melts             List pending Lightning melts or reconcile a stuck melt
+  melts             List pending melts, reconcile by ID, or resolve by digest
   messages          List dead outbox messages or revive a message
+  solvency          Show keyset liabilities and channel balance (requires GetSolvency)
 
 Global Options (remote gRPC commands; may appear before or after the subcommand):
   --endpoint <URI|IP:PORT>  Target endpoint (http://, https://, or ip:port;
@@ -400,14 +402,15 @@ Global Options:
 ";
 
 const ADMIN_MELTS_HELP: &str = "\
-Inspect pending Lightning melts or reconcile a stuck melt
+Inspect pending Lightning melts, reconcile by ID, or resolve by digest
 
 Usage:
-  serialmint admin melts <list-pending|reconcile> [OPTIONS] [GLOBAL OPTIONS]
+  serialmint admin melts <list-pending|reconcile|resolve> [OPTIONS] [GLOBAL OPTIONS]
 
 Subcommands:
   list-pending  List pending Lightning melt quotes
-  reconcile     Settle or fail a verified stuck melt attempt (requires step-up proof)
+  reconcile     Settle or fail a verified stuck melt by ID (requires step-up proof)
+  resolve       Resolve a pending melt by quote digest and state version (step-up)
 
 Global Options:
   --endpoint <URI|IP:PORT>  Admin gRPC endpoint (http://, https://, or ip:port)
@@ -449,6 +452,28 @@ Options:
   --id <id>                    Positive melt quote ID
   --pay-message-id <id>        Positive outbox payment message ID
   --payment-hash <hex>         64-character hex payment hash
+  --reason <text>              Non-empty audit explanation (at most 1024 bytes)
+  --settle                     Mark the melt settled (prompts for payment preimage)
+  --fee-paid <sat>             Non-negative fee paid in satoshis (required with --settle)
+  --fail <state>               Release proofs (dead:<revivals>, expired, or finished)
+  -h, --help                   Print help
+
+Global Options:
+  --endpoint <URI|IP:PORT>     Admin gRPC endpoint (http://, https://, or ip:port)
+  --session-file <PATH>        Session token file path
+  --ca-cert <PATH>             Custom PEM CA certificate for https:// endpoints
+";
+
+const ADMIN_MELTS_RESOLVE_HELP: &str = "\
+Resolve a pending Lightning melt by quote digest and state version
+
+Usage:
+  serialmint admin melts resolve <quote-digest> --state-version <n> --reason <text>
+    (--settle --fee-paid <sat> | --fail <dead:<n>|expired|finished>)
+    [GLOBAL OPTIONS]
+
+Options:
+  --state-version <n>          Expected positive state version for the melt quote
   --reason <text>              Non-empty audit explanation (at most 1024 bytes)
   --settle                     Mark the melt settled (prompts for payment preimage)
   --fee-paid <sat>             Non-negative fee paid in satoshis (required with --settle)
@@ -531,6 +556,23 @@ Options:
   -h, --help                Print help
 ";
 
+const ADMIN_SOLVENCY_HELP: &str = "\
+Show keyset liabilities, anomalies, and local Lightning channel balance
+
+Usage:
+  serialmint admin solvency [GLOBAL OPTIONS]
+
+Requires a signed-in session with a changed password and the GetSolvency permission.
+
+Global Options:
+  --endpoint <URI|IP:PORT>  Admin gRPC endpoint (http://, https://, or ip:port)
+  --session-file <PATH>     Session token file path
+  --ca-cert <PATH>          Custom PEM CA certificate for https:// endpoints
+
+Options:
+  -h, --help                Print help
+";
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum HelpTopic {
     Root,
@@ -558,9 +600,11 @@ pub(crate) enum HelpTopic {
     AdminMelts,
     AdminMeltsListPending,
     AdminMeltsReconcile,
+    AdminMeltsResolve,
     AdminMessages,
     AdminMessagesListDead,
     AdminMessagesRevive,
+    AdminSolvency,
 }
 
 #[derive(Debug, PartialEq)]
@@ -679,9 +723,11 @@ pub(crate) fn help_text(topic: HelpTopic) -> &'static str {
         HelpTopic::AdminMelts => ADMIN_MELTS_HELP,
         HelpTopic::AdminMeltsListPending => ADMIN_MELTS_LIST_PENDING_HELP,
         HelpTopic::AdminMeltsReconcile => ADMIN_MELTS_RECONCILE_HELP,
+        HelpTopic::AdminMeltsResolve => ADMIN_MELTS_RESOLVE_HELP,
         HelpTopic::AdminMessages => ADMIN_MESSAGES_HELP,
         HelpTopic::AdminMessagesListDead => ADMIN_MESSAGES_LIST_DEAD_HELP,
         HelpTopic::AdminMessagesRevive => ADMIN_MESSAGES_REVIVE_HELP,
+        HelpTopic::AdminSolvency => ADMIN_SOLVENCY_HELP,
     }
 }
 
@@ -1508,6 +1554,10 @@ mod tests {
                     &["admin", "melts", "reconcile", flag],
                     crate::commands::HelpTopic::AdminMeltsReconcile,
                 ),
+                (
+                    &["admin", "melts", "resolve", flag],
+                    crate::commands::HelpTopic::AdminMeltsResolve,
+                ),
                 (&["admin", "messages", flag], crate::commands::HelpTopic::AdminMessages),
                 (
                     &["admin", "messages", "list-dead", flag],
@@ -1517,6 +1567,7 @@ mod tests {
                     &["admin", "messages", "revive", flag],
                     crate::commands::HelpTopic::AdminMessagesRevive,
                 ),
+                (&["admin", "solvency", flag], crate::commands::HelpTopic::AdminSolvency),
             ] {
                 assert_eq!(parse(args), Ok(crate::commands::Command::Help(expected)), "{args:?}");
             }
@@ -1554,9 +1605,11 @@ mod tests {
             crate::commands::HelpTopic::AdminMelts,
             crate::commands::HelpTopic::AdminMeltsListPending,
             crate::commands::HelpTopic::AdminMeltsReconcile,
+            crate::commands::HelpTopic::AdminMeltsResolve,
             crate::commands::HelpTopic::AdminMessages,
             crate::commands::HelpTopic::AdminMessagesListDead,
             crate::commands::HelpTopic::AdminMessagesRevive,
+            crate::commands::HelpTopic::AdminSolvency,
         ] {
             assert!(crate::commands::help_text(topic).contains("Usage:"), "{topic:?}");
         }
@@ -1580,6 +1633,7 @@ mod tests {
                 "logs",
                 "melts",
                 "messages",
+                "solvency",
             ] {
                 assert!(text.contains(expected), "{topic:?} missing {expected}");
             }
