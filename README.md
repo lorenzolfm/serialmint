@@ -83,17 +83,38 @@ serialmint admin remove-passkeys --help
 | `serialmint admin create` | Admin email | `DATABASE_URL`, `BLIND_INDEX_KEY`, `CIPHER_KEY_*` |
 | `serialmint admin deactivate` | Admin email | `DATABASE_URL`, `BLIND_INDEX_KEY` |
 | `serialmint admin remove-passkeys` | Admin email | `DATABASE_URL`, `BLIND_INDEX_KEY` |
+| `serialmint admin sign-in <email>` | Prompts | `ADMIN_GRPC_SOCKET` |
+| `serialmint admin keysets list` | None | `ADMIN_GRPC_SOCKET` |
+| `serialmint admin keysets rotate --input-fee <ppk> [--unit sat]` | Prompts | `ADMIN_GRPC_SOCKET` |
 
-Admin subcommands load only their scoped environment variables and do not require `MINT_SEED`,
-`LND_*`, socket bindings, or telemetry settings. They work on both Linux and macOS.
-
-Example:
+Database admin subcommands (`create`, `deactivate`, `remove-passkeys`) load only their scoped
+environment variables and do not require `MINT_SEED`, `LND_*`, socket bindings, or telemetry
+settings. These commands work on Linux and macOS.
 
 ```sh
 printf 'admin@example.com\n' | serialmint admin create
 printf 'admin@example.com\n' | serialmint admin remove-passkeys
 printf 'admin@example.com\n' | serialmint admin deactivate
 ```
+
+Admin gRPC commands connect to a running mint over plaintext HTTP. Use a trusted loopback
+address or an encrypted tunnel. Set `ADMIN_GRPC_SOCKET` or pass `--endpoint <ip:port>` immediately
+after `admin`. Sign in with an active account that has both keyset permissions.
+
+```sh
+serialmint admin sign-in operator@example.com
+serialmint admin keysets list
+```
+
+Every rotation now requires `--input-fee`, including rotations that keep the current fee.
+Update scripts to pass the intended value explicitly. See the runbooks before rotating.
+
+### Day-2 Runbooks
+
+- [Keyset Rotation](docs/runbooks/keyset-rotation.md) covers step-up authentication and
+  verification across pods.
+- [Fee Updates](docs/runbooks/fee-updates.md) explains how to set or change `input_fee_ppk`
+  (`0..=100000`) after first boot.
 
 ## Single-Node Database Sizing
 
