@@ -791,16 +791,24 @@ fn cache_and_refresh_metadata(
     mint_keys: &MintKeys,
     distinct_keyset_ids: &KeysetLookupBatch,
     cached: std::collections::HashMap<database::queries::keysets::KeysetIdV2, CachedKeyset>,
-    missing_len: usize,
     loaded: &[database::queries::keysets::Keyset],
 ) -> std::collections::HashMap<database::queries::keysets::KeysetIdV2, CachedKeyset> {
-    assert!(loaded.len() <= missing_len);
+    let missing_count = distinct_keyset_ids
+        .len()
+        .checked_sub(cached.len())
+        .unwrap_or_else(|| unreachable!("cached keysets are a subset of distinct_keyset_ids"));
+    assert!(missing_count > 0);
+    assert!(loaded.len() <= missing_count);
     if loaded.is_empty() {
         return cached;
     }
     mint_keys.cache_metadata(loaded);
     let (refreshed, _) = mint_keys.cached_metadata(distinct_keyset_ids);
-    assert!(refreshed.len() >= cached.len());
+    let expected_min = cached
+        .len()
+        .checked_add(loaded.len())
+        .unwrap_or_else(|| unreachable!("cached + loaded fits within distinct_keyset_ids"));
+    assert!(refreshed.len() >= expected_min);
     assert!(refreshed.len() <= distinct_keyset_ids.len());
     refreshed
 }
@@ -818,8 +826,9 @@ pub(crate) async fn resolve_metadata_on_connection(
         assert_eq!(cached.len(), distinct_keyset_ids.len());
         return Ok(cached);
     };
+    assert_eq!(cached.len() + missing.len(), distinct_keyset_ids.len());
     let loaded = database::queries::keysets::find_by_keyset_ids(connection, &missing).await?;
-    Ok(cache_and_refresh_metadata(mint_keys, distinct_keyset_ids, cached, missing.len(), &loaded))
+    Ok(cache_and_refresh_metadata(mint_keys, distinct_keyset_ids, cached, &loaded))
 }
 
 pub(crate) async fn resolve_metadata(
@@ -835,13 +844,13 @@ pub(crate) async fn resolve_metadata(
         assert_eq!(cached.len(), distinct_keyset_ids.len());
         return Ok(cached);
     };
-    let missing_len = missing.len();
+    assert_eq!(cached.len() + missing.len(), distinct_keyset_ids.len());
     let loaded = database
         .read(async move |connection| {
             database::queries::keysets::find_by_keyset_ids(connection, &missing).await
         })
         .await?;
-    Ok(cache_and_refresh_metadata(mint_keys, distinct_keyset_ids, cached, missing_len, &loaded))
+    Ok(cache_and_refresh_metadata(mint_keys, distinct_keyset_ids, cached, &loaded))
 }
 
 pub struct ActiveKeysetWithKeys {

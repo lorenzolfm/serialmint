@@ -540,6 +540,7 @@ impl StagedInput {
     fn as_input_to_verify(&self) -> crate::swap::InputToVerify<'_> {
         crate::swap::InputToVerify {
             amount: self.amount,
+            keyset_id: self.keyset_id,
             secret: &self.secret,
             signature: self.signature,
             witness: self.witness.as_ref(),

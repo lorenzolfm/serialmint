@@ -124,6 +124,7 @@ impl StagedInput {
     fn as_input_to_verify(&self) -> InputToVerify<'_> {
         InputToVerify {
             amount: self.amount,
+            keyset_id: self.keyset_id.get(),
             secret: &self.secret,
             signature: self.signature,
             witness: self.witness.as_ref(),
@@ -482,6 +483,7 @@ pub(crate) type DerivedKeysetCache = std::collections::HashMap<
 #[derive(Clone, Copy)]
 pub(crate) struct InputToVerify<'a> {
     pub(crate) amount: database::queries::Denomination,
+    pub(crate) keyset_id: cashu::KeysetId,
     pub(crate) secret: &'a database::queries::proofs::HashedProofSecret,
     pub(crate) signature: cashu::Point,
     pub(crate) witness: Option<&'a database::queries::proofs::ProofWitness>,
@@ -514,8 +516,10 @@ pub(crate) fn verify_bdhke_slice<T>(
     assert!(!inputs.is_empty());
     assert!(inputs.len() <= crate::keysets::ARRAY_LENGTH_MAX_USIZE);
     assert_eq!(inputs.len(), input_keysets.len());
+    assert!(!derived_cache.is_empty());
     for (staged_input, keyset) in inputs.iter().zip(input_keysets.iter()) {
         let input = extract(staged_input);
+        assert_eq!(input.keyset_id, keyset.keyset_id().get());
         let derived = &derived_cache[&keyset.keyset_id()];
         let secret_key = derived.secret_key(input.amount);
         let hashed_secret = input.secret.hashed_secret();
@@ -532,9 +536,9 @@ pub(crate) fn verify_bdhke_slice<T>(
 }
 
 pub(crate) fn build_spending_condition_inputs<'a, T>(
-    inputs: &'a [T],
+    inputs: &'a SwapBatch<T>,
     extract: impl Fn(&'a T) -> InputToVerify<'a>,
-) -> Vec<cashu::SpendingConditionProofInput<'a>> {
+) -> SwapBatch<cashu::SpendingConditionProofInput<'a>> {
     let condition_inputs: Vec<cashu::SpendingConditionProofInput<'a>> = inputs
         .iter()
         .map(|input| {
@@ -546,6 +550,8 @@ pub(crate) fn build_spending_condition_inputs<'a, T>(
             }
         })
         .collect();
+    let condition_inputs = SwapBatch::try_from_vec(condition_inputs)
+        .unwrap_or_else(|_| unreachable!("condition_inputs came from SwapBatch"));
     assert_eq!(condition_inputs.len(), inputs.len());
     condition_inputs
 }
@@ -557,11 +563,13 @@ pub(crate) fn prepare_sorted_spent_proofs<T>(
     extract: impl Fn(&T) -> InputToVerify<'_>,
 ) -> SwapBatch<database::queries::proofs::NewSpentProof> {
     assert_eq!(inputs.len(), input_keysets.len());
+    assert!(expected_sum > 0);
     let new_proofs: Vec<database::queries::proofs::NewSpentProof> = inputs
         .iter()
         .zip(input_keysets.iter())
         .map(|(staged_input, keyset)| {
             let input = extract(staged_input);
+            assert_eq!(input.keyset_id, keyset.keyset_id().get());
             database::queries::proofs::NewSpentProof {
                 secret: input.secret.clone(),
                 keyset_row_id: keyset.id(),
