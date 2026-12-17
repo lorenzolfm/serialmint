@@ -99,7 +99,7 @@ pub const SETTLE_PENDING_MELTS: crate::cron::Cron = crate::cron::Cron::new(
     "settle-pending-melts",
     std::time::Duration::from_secs(10),
     std::time::Duration::from_secs(30),
-    database::Budget::of(1 + features::melt::PENDING_SETTLE_BATCH_MAX.get()),
+    database::Budget::of(1 + 2 * features::melt::PENDING_SETTLE_BATCH_MAX.get()),
     |context, stop| {
         Box::pin(async move {
             let checked =
@@ -554,7 +554,7 @@ mod tests {
             crate::crons::SETTLE_PENDING_MELTS.timeout().get(),
             std::time::Duration::from_secs(30)
         );
-        assert_eq!(crate::crons::SETTLE_PENDING_MELTS.transactions(), database::Budget::of(51));
+        assert_eq!(crate::crons::SETTLE_PENDING_MELTS.transactions(), database::Budget::of(101));
         assert_eq!(crate::crons::EXPIRE_QUOTES.key().get(), "expire-quotes");
         assert_eq!(
             crate::crons::EXPIRE_QUOTES.interval().get(),
@@ -1268,7 +1268,7 @@ mod tests {
 
         let task = tokio::spawn(async move {
             database::within(
-                database::Budget::of(1 + features::melt::PENDING_SETTLE_BATCH_MAX.get()),
+                database::Budget::of(1 + 2 * features::melt::PENDING_SETTLE_BATCH_MAX.get()),
                 crate::crons::settle_pending_melts_once(
                     &context,
                     &stop,
@@ -1376,7 +1376,7 @@ mod tests {
 
         let task = tokio::spawn(async move {
             database::within(
-                database::Budget::of(1 + features::melt::PENDING_SETTLE_BATCH_MAX.get()),
+                database::Budget::of(1 + 2 * features::melt::PENDING_SETTLE_BATCH_MAX.get()),
                 crate::crons::settle_pending_melts_once(
                     &context,
                     &stop,
@@ -1464,7 +1464,7 @@ mod tests {
 
         let task = tokio::spawn(async move {
             database::within(
-                database::Budget::of(1 + features::melt::PENDING_SETTLE_BATCH_MAX.get()),
+                database::Budget::of(1 + 2 * features::melt::PENDING_SETTLE_BATCH_MAX.get()),
                 crate::crons::settle_pending_melts_once(
                     &context,
                     &stop,
@@ -1575,7 +1575,7 @@ mod tests {
 
         let concurrent_start = tokio::time::Instant::now();
         let checked = database::within(
-            database::Budget::of(1 + features::melt::PENDING_SETTLE_BATCH_MAX.get()),
+            database::Budget::of(1 + 2 * features::melt::PENDING_SETTLE_BATCH_MAX.get()),
             crate::crons::settle_pending_melts_once(
                 &context,
                 &stop,
@@ -1720,7 +1720,7 @@ mod tests {
         );
 
         let checked = database::within(
-            database::Budget::of(1 + features::melt::PENDING_SETTLE_BATCH_MAX.get()),
+            database::Budget::of(1 + 2 * features::melt::PENDING_SETTLE_BATCH_MAX.get()),
             crate::crons::settle_pending_melts_once(
                 &context,
                 &stop,
