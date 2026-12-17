@@ -377,6 +377,7 @@ jobs:
     needs: publish
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    environment: production
     permissions:
       contents: read
     concurrency:
