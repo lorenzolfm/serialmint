@@ -195,6 +195,59 @@ async fn a_log_is_answered_once() {
     assert_eq!(held, [(*first, 16), (*second, 0)]);
 }
 
+#[tokio::test]
+async fn list_filters_by_response_code_only_when_codes_are_provided() {
+    let setup = setup().await.unwrap();
+    let first = setup.log(None, "SignIn", b"", None, None).await.unwrap();
+    let second = setup.log(None, "SignIn", b"", None, None).await.unwrap();
+    setup.answer(first, database::queries::admin_logs::Code::Unauthenticated).await.unwrap();
+    setup.answer(second, database::queries::admin_logs::Code::Ok).await.unwrap();
+
+    let all = setup
+        .database
+        .read(async move |connection| {
+            database::queries::admin_logs::list(
+                connection,
+                database::queries::admin_logs::ListQuery {
+                    cursor: None,
+                    order: database::queries::admin_logs::Order::Asc,
+                    page_size: database::queries::admin_logs::PageSize::DEFAULT,
+                    methods: None,
+                    admin_user_id: None,
+                    codes: &[],
+                    from: None,
+                    to: None,
+                },
+            )
+            .await
+        })
+        .await
+        .unwrap();
+    assert_eq!(all.rows().iter().map(|row| row.id).collect::<Vec<_>>(), vec![first, second]);
+
+    let only_unauth = setup
+        .database
+        .read(async move |connection| {
+            database::queries::admin_logs::list(
+                connection,
+                database::queries::admin_logs::ListQuery {
+                    cursor: None,
+                    order: database::queries::admin_logs::Order::Asc,
+                    page_size: database::queries::admin_logs::PageSize::DEFAULT,
+                    methods: None,
+                    admin_user_id: None,
+                    codes: &[database::queries::admin_logs::Code::Unauthenticated],
+                    from: None,
+                    to: None,
+                },
+            )
+            .await
+        })
+        .await
+        .unwrap();
+    assert_eq!(only_unauth.rows().iter().map(|row| row.id).collect::<Vec<_>>(), vec![first]);
+}
+
 #[test]
 fn a_commit_s_text_is_its_digits() {
     let commit = database::queries::admin_logs::Commit::new(COMMIT).unwrap();

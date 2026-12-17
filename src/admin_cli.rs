@@ -3081,6 +3081,17 @@ mod tests {
             assert!(err.message().contains(expected), "{}", err.message());
         }
 
+        let equal_bounds_req = crate::admin_cli::authorized(
+            crate::proto::admin::ListAdminLogsRequest {
+                from: Some(prost_types::Timestamp { seconds: 100, nanos: 0 }),
+                to: Some(prost_types::Timestamp { seconds: 100, nanos: 0 }),
+                ..Default::default()
+            },
+            &raw_token,
+        )
+        .unwrap();
+        assert!(raw_client.list_admin_logs(equal_bounds_req).await.is_ok());
+
         let (filtered_rotate, _) = run_cli(
             endpoint,
             &session_path,
@@ -3093,6 +3104,16 @@ mod tests {
         assert!(filtered_rotate.contains("code=OK"), "{filtered_rotate}");
         assert!(filtered_rotate.contains("unit=sat fee_ppk=50"), "{filtered_rotate}");
         assert!(!filtered_rotate.contains(new_password), "{filtered_rotate}");
+
+        let (no_denied_rotate, _) = run_cli(
+            endpoint,
+            &session_path,
+            &["logs", "list", "--method", "RotateKeyset", "--code", "PERMISSION_DENIED"],
+            "",
+        )
+        .await
+        .unwrap();
+        assert!(!no_denied_rotate.contains("RotateKeyset"), "{no_denied_rotate}");
 
         let (unknown_admin_out, _) = run_cli(
             endpoint,
@@ -3187,6 +3208,32 @@ mod tests {
             }))
         );
 
+        let equal_window = crate::admin_cli::parse(&words(&[
+            "logs",
+            "list",
+            "--since",
+            "2026-01-01T00:00:00Z",
+            "--until",
+            "2026-01-01T00:00:00Z",
+        ]))
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            equal_window.action,
+            crate::admin_cli::Action::LogsList(Box::new(crate::admin_cli::LogsList {
+                after: None,
+                before: None,
+                order: database::queries::admin_logs::Order::Desc,
+                page_size: None,
+                methods: Vec::new(),
+                admin: None,
+                codes: Vec::new(),
+                since: Some(prost_types::Timestamp { seconds: 1_767_225_600, nanos: 0 }),
+                until: Some(prost_types::Timestamp { seconds: 1_767_225_600, nanos: 0 }),
+                mutations_only: false,
+            }))
+        );
+
         for bad in [
             &["logs", "list", "--after", "1", "--before", "2"][..],
             &["logs", "list", "--after", "1", "--order", "desc"][..],
@@ -3209,9 +3256,31 @@ mod tests {
         use prost::Message as _;
 
         assert_eq!(crate::admin_cli::format_grpc_code(None), "UNANSWERED");
-        assert_eq!(crate::admin_cli::format_grpc_code(Some(0)), "OK");
-        assert_eq!(crate::admin_cli::format_grpc_code(Some(7)), "PERMISSION_DENIED");
-        assert_eq!(crate::admin_cli::format_grpc_code(Some(16)), "UNAUTHENTICATED");
+        let all_codes = [
+            (0, "OK"),
+            (1, "CANCELLED"),
+            (2, "UNKNOWN"),
+            (3, "INVALID_ARGUMENT"),
+            (4, "DEADLINE_EXCEEDED"),
+            (5, "NOT_FOUND"),
+            (6, "ALREADY_EXISTS"),
+            (7, "PERMISSION_DENIED"),
+            (8, "RESOURCE_EXHAUSTED"),
+            (9, "FAILED_PRECONDITION"),
+            (10, "ABORTED"),
+            (11, "OUT_OF_RANGE"),
+            (12, "UNIMPLEMENTED"),
+            (13, "INTERNAL"),
+            (14, "UNAVAILABLE"),
+            (15, "DATA_LOSS"),
+            (16, "UNAUTHENTICATED"),
+        ];
+        for (num, name) in all_codes {
+            assert_eq!(crate::admin_cli::parse_grpc_code(name), Ok(num));
+            assert_eq!(crate::admin_cli::parse_grpc_code(&name.to_ascii_lowercase()), Ok(num));
+            assert_eq!(crate::admin_cli::parse_grpc_code(&num.to_string()), Ok(num));
+            assert_eq!(crate::admin_cli::format_grpc_code(Some(num)), name);
+        }
         assert_eq!(crate::admin_cli::format_grpc_code(Some(99)), "UNKNOWN(99)");
 
         let cron_bytes = crate::proto::admin::SetCronEnabledRequest {
@@ -3313,6 +3382,209 @@ mod tests {
         assert_eq!(decoded_sign_in, "email=ops@example.com second_factor=totp");
         assert!(!decoded_sign_in.contains("never-print-this-password"));
         assert!(!decoded_sign_in.contains("112233"));
+
+        let password_proof = crate::proto::admin::StepUpProof {
+            by: Some(crate::proto::admin::step_up_proof::By::Password(
+                crate::proto::admin::PasswordProof {
+                    password: "step-up-secret".to_owned(),
+                    second_factor: None,
+                },
+            )),
+        };
+        let passkey_proof = crate::proto::admin::StepUpProof {
+            by: Some(crate::proto::admin::step_up_proof::By::Passkey(
+                crate::proto::admin::PasskeyAssertion {
+                    challenge: vec![1],
+                    credential_id: vec![2],
+                    authenticator_data: vec![3],
+                    client_data_json: vec![4],
+                    signature: vec![5],
+                    user_handle: None,
+                },
+            )),
+        };
+        assert_eq!(crate::admin_cli::step_up_kind(None), None);
+        assert_eq!(
+            crate::admin_cli::step_up_kind(Some(&crate::proto::admin::StepUpProof { by: None })),
+            None,
+        );
+        assert_eq!(crate::admin_cli::step_up_kind(Some(&password_proof)), Some("password"));
+        assert_eq!(crate::admin_cli::step_up_kind(Some(&passkey_proof)), Some("passkey"));
+
+        let change_pw_bytes = crate::proto::admin::ChangePasswordRequest {
+            current_password: "old-secret".to_owned(),
+            new_password: "new-secret".to_owned(),
+            second_factor: Some(
+                crate::proto::admin::change_password_request::SecondFactor::RecoveryCode(
+                    "rec-123".to_owned(),
+                ),
+            ),
+        }
+        .encode_to_vec();
+        let decoded_change_pw = crate::admin_cli::decode_request_body(
+            "/serialmint.admin.v1.AdminService/ChangePassword",
+            &change_pw_bytes,
+        );
+        assert_eq!(decoded_change_pw, "second_factor=recovery");
+        assert!(!decoded_change_pw.contains("old-secret"));
+        assert!(!decoded_change_pw.contains("new-secret"));
+        assert!(!decoded_change_pw.contains("rec-123"));
+
+        let remove_totp_bytes =
+            crate::proto::admin::RemoveTotpRequest { proof: Some(password_proof.clone()) }
+                .encode_to_vec();
+        assert_eq!(
+            crate::admin_cli::decode_request_body(
+                "/serialmint.admin.v1.AdminService/RemoveTotp",
+                &remove_totp_bytes,
+            ),
+            "proof=password",
+        );
+
+        let finish_add_passkey_bytes = crate::proto::admin::FinishAddPasskeyRequest {
+            challenge: vec![1],
+            name: "yubikey".to_owned(),
+            attestation_object: vec![2],
+            client_data_json: vec![3],
+            proof: Some(password_proof),
+        }
+        .encode_to_vec();
+        assert_eq!(
+            crate::admin_cli::decode_request_body(
+                "/serialmint.admin.v1.AdminService/FinishAddPasskey",
+                &finish_add_passkey_bytes,
+            ),
+            "name=yubikey proof=password",
+        );
+
+        let remove_passkey_bytes = crate::proto::admin::RemovePasskeyRequest {
+            credential_id: vec![0xab, 0xcd],
+            proof: Some(passkey_proof),
+        }
+        .encode_to_vec();
+        assert_eq!(
+            crate::admin_cli::decode_request_body(
+                "/serialmint.admin.v1.AdminService/RemovePasskey",
+                &remove_passkey_bytes,
+            ),
+            "credential_id=abcd proof=passkey",
+        );
+
+        let finish_passkey_sign_in_bytes = crate::proto::admin::FinishPasskeySignInRequest {
+            assertion: Some(crate::proto::admin::PasskeyAssertion {
+                challenge: vec![1],
+                credential_id: vec![0x01, 0xef],
+                authenticator_data: vec![2],
+                client_data_json: vec![3],
+                signature: vec![4],
+                user_handle: None,
+            }),
+        }
+        .encode_to_vec();
+        assert_eq!(
+            crate::admin_cli::decode_request_body(
+                "/serialmint.admin.v1.AdminService/FinishPasskeySignIn",
+                &finish_passkey_sign_in_bytes,
+            ),
+            "credential_id=01ef",
+        );
+
+        let empty_cred_sign_in_bytes = crate::proto::admin::FinishPasskeySignInRequest {
+            assertion: Some(crate::proto::admin::PasskeyAssertion {
+                challenge: vec![1],
+                credential_id: Vec::new(),
+                authenticator_data: Vec::new(),
+                client_data_json: Vec::new(),
+                signature: Vec::new(),
+                user_handle: None,
+            }),
+        }
+        .encode_to_vec();
+        assert_eq!(
+            crate::admin_cli::decode_request_body(
+                "/serialmint.admin.v1.AdminService/FinishPasskeySignIn",
+                &empty_cred_sign_in_bytes,
+            ),
+            format!("body_bytes={}", empty_cred_sign_in_bytes.len()),
+        );
+
+        let list_perms_bytes = crate::proto::admin::ListPermissionsRequest {
+            public_id: "01900000-0000-7000-8000-000000000001".to_owned(),
+            after: Some(5),
+        }
+        .encode_to_vec();
+        assert_eq!(
+            crate::admin_cli::decode_request_body(
+                "/serialmint.admin.v1.AdminService/ListPermissions",
+                &list_perms_bytes,
+            ),
+            "public_id=01900000-0000-7000-8000-000000000001 after=5",
+        );
+
+        let list_melts_bytes = crate::proto::admin::ListPendingMeltsRequest {
+            after: Some(crate::proto::admin::PendingMeltCursor { pending_at: None, id: 42 }),
+        }
+        .encode_to_vec();
+        assert_eq!(
+            crate::admin_cli::decode_request_body(
+                "/serialmint.admin.v1.AdminService/ListPendingMelts",
+                &list_melts_bytes,
+            ),
+            "after_id=42",
+        );
+
+        let list_dead_bytes = crate::proto::admin::ListDeadMessagesRequest {
+            address: Some("mint".to_owned()),
+            after: Some(9),
+        }
+        .encode_to_vec();
+        assert_eq!(
+            crate::admin_cli::decode_request_body(
+                "/serialmint.admin.v1.AdminService/ListDeadMessages",
+                &list_dead_bytes,
+            ),
+            "address=mint after=9",
+        );
+
+        let list_logs_full_bytes = crate::proto::admin::ListAdminLogsRequest {
+            after: Some(1),
+            before: Some(2),
+            order: Some(crate::proto::admin::AdminLogOrder {
+                direction: Some(crate::proto::admin::admin_log_order::Direction::Desc(())),
+            }),
+            page_size: Some(10),
+            methods: vec!["WhoAmI".to_owned()],
+            admin_public_id: Some("01900000-0000-7000-8000-000000000001".to_owned()),
+            response_codes: vec![0, 7],
+            from: Some(prost_types::Timestamp { seconds: 1_767_225_600, nanos: 0 }),
+            to: Some(prost_types::Timestamp { seconds: 1_767_312_000, nanos: 0 }),
+            mutations_only: Some(true),
+        }
+        .encode_to_vec();
+        assert_eq!(
+            crate::admin_cli::decode_request_body(
+                "/serialmint.admin.v1.AdminService/ListAdminLogs",
+                &list_logs_full_bytes,
+            ),
+            "order=desc after=1 before=2 page_size=10 methods=WhoAmI \
+             filter_admin=01900000-0000-7000-8000-000000000001 codes=OK,PERMISSION_DENIED \
+             from=2026-01-01T00:00:00Z to=2026-01-02T00:00:00Z mutations_only=true",
+        );
+
+        let list_logs_minimal_bytes = crate::proto::admin::ListAdminLogsRequest {
+            page_size: Some(5),
+            order: Some(crate::proto::admin::AdminLogOrder { direction: None }),
+            mutations_only: None,
+            ..Default::default()
+        }
+        .encode_to_vec();
+        assert_eq!(
+            crate::admin_cli::decode_request_body(
+                "/serialmint.admin.v1.AdminService/ListAdminLogs",
+                &list_logs_minimal_bytes,
+            ),
+            "page_size=5",
+        );
 
         assert_eq!(
             crate::admin_cli::decode_request_body("/serialmint.admin.v1.AdminService/WhoAmI", &[]),
