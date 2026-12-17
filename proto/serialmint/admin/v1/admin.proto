@@ -31,6 +31,7 @@ service AdminService {
   rpc ReviveMessage(ReviveMessageRequest) returns (ReviveMessageResponse);
   rpc ListKeysets(ListKeysetsRequest) returns (ListKeysetsResponse);
   rpc ListAdminLogs(ListAdminLogsRequest) returns (ListAdminLogsResponse);
+  rpc ListAdmins(ListAdminsRequest) returns (ListAdminsResponse);
   rpc ResolvePendingMelt(ResolvePendingMeltRequest) returns (ResolvePendingMeltResponse);
   rpc GetSolvency(GetSolvencyRequest) returns (GetSolvencyResponse);
 }
@@ -70,6 +71,7 @@ message WhoAmIRequest {}
 
 message WhoAmIResponse {
   string public_id = 1;
+  bool password_must_change = 2;
 }
 
 message EnrolTotpRequest {}
@@ -132,6 +134,7 @@ message Permission {
   oneof granter {
     google.protobuf.Empty at_creation = 3;
     GrantedBy granted_by = 7;
+    google.protobuf.Empty host = 8;
   }
   reserved 4, 5;
   Revocation revocation = 6;
@@ -397,6 +400,23 @@ message AdminLog {
 
 message ListAdminLogsResponse {
   repeated AdminLog logs = 1;
+  optional int64 next_after = 2;
+}
+
+message ListAdminsRequest {
+  optional int64 after = 1;
+  optional bool active_only = 2;
+}
+
+message Admin {
+  string public_id = 1;
+  string email = 2;
+  google.protobuf.Timestamp created_at = 3;
+  optional google.protobuf.Timestamp deactivated_at = 4;
+}
+
+message ListAdminsResponse {
+  repeated Admin admins = 1;
   optional int64 next_after = 2;
 }
 

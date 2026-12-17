@@ -83,6 +83,7 @@ ALTER DOMAIN admin_permission_method
     '/cashu_mint.admin.v1.AdminService/ReviveMessage',
     '/cashu_mint.admin.v1.AdminService/ListKeysets',
     '/cashu_mint.admin.v1.AdminService/ListAdminLogs',
+    '/cashu_mint.admin.v1.AdminService/ListAdmins',
     '/serialmint.admin.v1.AdminService/GrantPermission',
     '/serialmint.admin.v1.AdminService/RevokePermission',
     '/serialmint.admin.v1.AdminService/ListPermissions',
@@ -93,5 +94,6 @@ ALTER DOMAIN admin_permission_method
     '/serialmint.admin.v1.AdminService/ListDeadMessages',
     '/serialmint.admin.v1.AdminService/ReviveMessage',
     '/serialmint.admin.v1.AdminService/ListKeysets',
-    '/serialmint.admin.v1.AdminService/ListAdminLogs'
+    '/serialmint.admin.v1.AdminService/ListAdminLogs',
+    '/serialmint.admin.v1.AdminService/ListAdmins'
   ));

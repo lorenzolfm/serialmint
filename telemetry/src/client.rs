@@ -21,22 +21,33 @@ impl OnRuntime {
     }
 }
 
-#[async_trait::async_trait]
 impl opentelemetry_http::HttpClient for OnRuntime {
-    async fn send_bytes(
-        &self,
+    fn send_bytes<'client, 'future>(
+        &'client self,
         mut request: opentelemetry_http::Request<opentelemetry_http::Bytes>,
-    ) -> Result<
-        opentelemetry_http::Response<opentelemetry_http::Bytes>,
-        opentelemetry_http::HttpError,
-    > {
-        for (name, value) in self.headers.iter() {
-            request.headers_mut().insert(name.clone(), value.clone());
-        }
-        let inner = self.inner.clone();
-        let suppressed = opentelemetry::Context::current().with_telemetry_suppressed();
-        let sent = async move { inner.send_bytes(request).await }.with_context(suppressed);
-        self.runtime.spawn(sent).await?
+    ) -> std::pin::Pin<
+        Box<
+            dyn Future<
+                    Output = Result<
+                        opentelemetry_http::Response<opentelemetry_http::Bytes>,
+                        opentelemetry_http::HttpError,
+                    >,
+                > + Send
+                + 'future,
+        >,
+    >
+    where
+        'client: 'future,
+    {
+        Box::pin(async move {
+            for (name, value) in self.headers.iter() {
+                request.headers_mut().insert(name.clone(), value.clone());
+            }
+            let inner = self.inner.clone();
+            let suppressed = opentelemetry::Context::current().with_telemetry_suppressed();
+            let sent = async move { inner.send_bytes(request).await }.with_context(suppressed);
+            self.runtime.spawn(sent).await?
+        })
     }
 }
 

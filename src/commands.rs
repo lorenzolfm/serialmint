@@ -2,9 +2,10 @@ use std::io::BufRead as _;
 use std::io::Write as _;
 
 const USAGE: &str = "usage: serialmint, to serve, serialmint admin create [--solo], \
-                     serialmint admin deactivate, serialmint admin remove-passkeys, or \
-                     serialmint admin <sign-in|sign-out|change-password|whoami|totp|permissions|\
-                     crons|keysets|logs|melts|messages|solvency>";
+                     serialmint admin deactivate, serialmint admin remove-passkeys, \
+                     serialmint admin sync-permissions, or \
+                     serialmint admin <sign-in|sign-out|change-password|whoami|list|totp|\
+                     permissions|crons|keysets|logs|melts|messages|solvency>";
 
 const ROOT_HELP: &str = "\
 serialmint - Bolt11 Cashu mint
@@ -15,13 +16,15 @@ Usage:
   serialmint admin <SUBCOMMAND>
 
 Commands:
-  admin create           Create an admin user (reads email from stdin)
-  admin deactivate       Deactivate an admin user (reads email from stdin)
-  admin remove-passkeys  Remove live passkeys for an admin (reads email from stdin)
+  admin create            Create an admin user (reads email from stdin)
+  admin deactivate        Deactivate an admin user (reads email from stdin)
+  admin remove-passkeys   Remove live passkeys for an admin (reads email from stdin)
+  admin sync-permissions  Grant all missing permissions to an admin (reads email from stdin)
+  admin list              List admins and their email addresses (requires ListAdmins)
 
 Options:
-  -h, --help             Print help
-  -V, --version          Print version
+  -h, --help              Print help
+  -V, --version           Print version
 ";
 
 const ADMIN_HELP: &str = "\
@@ -31,12 +34,15 @@ Usage:
   serialmint admin <SUBCOMMAND>
 
 Commands:
-  create           Create an admin user (requires DATABASE_URL, BLIND_INDEX_KEY, CIPHER_KEY_*)
-  deactivate       Deactivate an admin user (requires DATABASE_URL, BLIND_INDEX_KEY)
-  remove-passkeys  Remove live passkeys (requires DATABASE_URL, BLIND_INDEX_KEY)
+  create            Create an admin user (requires DATABASE_URL, BLIND_INDEX_KEY, CIPHER_KEY_*)
+  deactivate        Deactivate an admin user (requires DATABASE_URL, BLIND_INDEX_KEY)
+  remove-passkeys   Remove live passkeys (requires DATABASE_URL, BLIND_INDEX_KEY)
+  sync-permissions  Grant missing permissions (requires DATABASE_URL, BLIND_INDEX_KEY)
+  list              List admins and their email addresses (requires ListAdmins)
+  whoami            Show the signed-in admin's public id and any required password change
 
 Options:
-  -h, --help       Print help
+  -h, --help        Print help
 ";
 
 const ADMIN_CREATE_HELP: &str = "\
@@ -80,6 +86,36 @@ Options:
   -h, --help  Print help
 ";
 
+const ADMIN_SYNC_PERMISSIONS_HELP: &str = "\
+Grant every missing admin permission to an active admin user
+
+New grants never expire. This restores revoked and expired permissions.
+Existing grants keep their expiry. Run only for an admin who should have full access.
+
+Usage:
+  serialmint admin sync-permissions
+
+Reads the admin email from the first line of stdin.
+Required environment variables: DATABASE_URL, BLIND_INDEX_KEY.
+
+Options:
+  -h, --help  Print help
+";
+
+const ADMIN_LIST_HELP: &str = "\
+List admin public ids, email addresses, creation times and deactivation status
+
+Usage:
+  serialmint admin list [--after <id>] [--active-only]
+
+Requires a signed-in session with a changed password and the ListAdmins permission.
+
+Options:
+  --after <id>   Continue from the previous page's next_after value
+  --active-only  Exclude deactivated admins
+  -h, --help     Print help
+";
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum HelpTopic {
     Root,
@@ -87,6 +123,8 @@ pub(crate) enum HelpTopic {
     AdminCreate,
     AdminDeactivate,
     AdminRemovePasskeys,
+    AdminSyncPermissions,
+    AdminList,
 }
 
 #[derive(Debug, PartialEq)]
@@ -97,6 +135,7 @@ pub(crate) enum Command {
     AdminCreate { solo: bool },
     AdminDeactivate,
     AdminRemovePasskeys,
+    AdminSyncPermissions,
     AdminClient(crate::admin_cli::Request),
 }
 
@@ -148,6 +187,17 @@ impl Command {
             {
                 Ok(Self::Help(HelpTopic::AdminRemovePasskeys))
             },
+            [admin, sync] if admin == "admin" && sync == "sync-permissions" => {
+                Ok(Self::AdminSyncPermissions)
+            },
+            [admin, sync, flag]
+                if admin == "admin" && sync == "sync-permissions" && is_help(flag) =>
+            {
+                Ok(Self::Help(HelpTopic::AdminSyncPermissions))
+            },
+            [admin, list, flag] if admin == "admin" && list == "list" && is_help(flag) => {
+                Ok(Self::Help(HelpTopic::AdminList))
+            },
             [admin, rest @ ..] if admin == "admin" => match crate::admin_cli::parse(rest) {
                 Some(parsed) => parsed.map(Self::AdminClient),
                 None => Err(USAGE.to_owned()),
@@ -164,6 +214,8 @@ pub(crate) fn help_text(topic: HelpTopic) -> &'static str {
         HelpTopic::AdminCreate => ADMIN_CREATE_HELP,
         HelpTopic::AdminDeactivate => ADMIN_DEACTIVATE_HELP,
         HelpTopic::AdminRemovePasskeys => ADMIN_REMOVE_PASSKEYS_HELP,
+        HelpTopic::AdminSyncPermissions => ADMIN_SYNC_PERMISSIONS_HELP,
+        HelpTopic::AdminList => ADMIN_LIST_HELP,
     }
 }
 
@@ -171,35 +223,50 @@ pub(crate) const fn version_text() -> &'static str {
     concat!(env!("CARGO_PKG_NAME"), " ", env!("CARGO_PKG_VERSION"), "\n")
 }
 
-pub(crate) fn print_help(topic: HelpTopic) -> Result<(), String> {
+fn write_stdout(text: &str) -> Result<(), String> {
+    assert_ne!(text, "");
+    assert!(text.ends_with('\n'));
     let mut out = std::io::stdout().lock();
-    out.write_all(help_text(topic).as_bytes())
+    out.write_all(text.as_bytes())
         .and_then(|()| out.flush())
         .map_err(|error| format!("stdout: {error}"))
 }
 
+pub(crate) fn print_help(topic: HelpTopic) -> Result<(), String> {
+    write_stdout(help_text(topic))
+}
+
 pub(crate) fn print_version() -> Result<(), String> {
-    let mut out = std::io::stdout().lock();
-    out.write_all(version_text().as_bytes())
-        .and_then(|()| out.flush())
-        .map_err(|error| format!("stdout: {error}"))
+    write_stdout(version_text())
+}
+
+#[derive(Clone, Copy)]
+enum CreateMode {
+    Standard,
+    Solo,
+}
+
+impl CreateMode {
+    const fn command(self) -> &'static str {
+        match self {
+            Self::Standard => "admin create",
+            Self::Solo => "admin create --solo",
+        }
+    }
 }
 
 pub(crate) async fn admin_create(
     settings: crate::environment::AdminCreateSettings,
     solo: bool,
 ) -> Result<(), String> {
-    let command = if solo { "admin create --solo" } else { "admin create" };
+    let mode = if solo { CreateMode::Solo } else { CreateMode::Standard };
+    let command = mode.command();
     let email = read_stdin_email(command)?;
     let crate::environment::AdminCreateSettings { database_url, cipher, indexes } = settings;
     let host = current_host(command)?;
     let hasher = password::Hasher::new(std::num::NonZeroU8::MIN);
     with_database(database_url, async |database, sessions, out| {
-        if solo {
-            create_solo(database, sessions, &hasher, &cipher, &indexes, &email, &host, out).await
-        } else {
-            create(database, sessions, &hasher, &cipher, &indexes, &email, &host, out).await
-        }
+        create(database, sessions, &hasher, &cipher, &indexes, &email, &host, mode, out).await
     })
     .await
 }
@@ -288,6 +355,58 @@ async fn remove_passkeys(
     }
 }
 
+pub(crate) async fn admin_sync_permissions(
+    settings: crate::environment::AdminSettings,
+) -> Result<(), String> {
+    let email = read_stdin_email("admin sync-permissions")?;
+    let crate::environment::AdminSettings { database_url, indexes } = settings;
+    with_database(database_url, async |database, sessions, out| {
+        sync_permissions(database, sessions, &indexes, &email, out).await
+    })
+    .await
+}
+
+async fn sync_permissions(
+    database: &database_runtime::Database,
+    sessions: &database_runtime::Sessions,
+    indexes: &blind_index::Indexes,
+    email: &features::admins::Email,
+    out: &mut impl std::io::Write,
+) -> Result<(), String> {
+    check_migrations(sessions).await?;
+    let pool = database.pool();
+    let outcome = database::within(
+        database::Budget::of(1),
+        features::admins::sync_permissions(&pool, indexes, email),
+    )
+    .await;
+    match outcome.map_err(|error| format!("admin sync-permissions: {error}"))? {
+        features::admins::SyncPermissionsOutcome::Synced { public_id, granted } => {
+            let granted = if granted.is_empty() {
+                "nothing".to_owned()
+            } else {
+                granted
+                    .into_iter()
+                    .map(features::admin_permissions::Permission::path)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            writeln!(out, "public id: {}", *public_id)
+                .and_then(|()| writeln!(out, "granted: {granted}"))
+                .and_then(|()| out.flush())
+                .map_err(|error| {
+                    format!("the permissions were synced, and it wasn't shown: {error}")
+                })
+        },
+        features::admins::SyncPermissionsOutcome::NotFound => {
+            Err("admin sync-permissions: no admin has that email".to_owned())
+        },
+        features::admins::SyncPermissionsOutcome::Deactivated => {
+            Err("admin sync-permissions: the admin of that email is deactivated".to_owned())
+        },
+    }
+}
+
 fn read_stdin_email(command: &str) -> Result<features::admins::Email, String> {
     read_email(std::io::stdin().lock()).map_err(|error| format!("{command}: {error}"))
 }
@@ -356,23 +475,100 @@ async fn create(
     indexes: &blind_index::Indexes,
     email: &features::admins::Email,
     host: &database::queries::admin_users::Host,
+    mode: CreateMode,
     out: &mut impl std::io::Write,
 ) -> Result<(), String> {
+    let command = mode.command();
     check_migrations(sessions).await?;
     crate::keys::check(database, cipher, indexes).await.map_err(|error| error.to_string())?;
     let pool = database.pool();
-    let outcome = database::within(
-        database::Budget::of(1),
-        features::admins::prepare(&pool, hasher, cipher, indexes, email),
-    )
-    .await;
-    let prepared = match outcome.map_err(|error| format!("admin create: {error}"))? {
-        features::admins::PrepareOutcome::Prepared(prepared) => prepared,
-        features::admins::PrepareOutcome::EmailTaken => {
-            return Err(EMAIL_TAKEN.to_owned());
+    match mode {
+        CreateMode::Solo => {
+            let outcome = database::within(
+                database::Budget::of(1),
+                features::admins::prepare_solo(&pool, hasher, cipher, indexes, email),
+            )
+            .await;
+            let prepared = match outcome.map_err(|error| format!("{command}: {error}"))? {
+                features::admins::PrepareSoloOutcome::Prepared(prepared) => prepared,
+                features::admins::PrepareSoloOutcome::EmailTaken => {
+                    return Err(EMAIL_TAKEN.to_owned());
+                },
+                features::admins::PrepareSoloOutcome::GranterAlreadyExists => {
+                    return Err(SOLO_GRANTER_EXISTS.to_owned());
+                },
+            };
+            write_password(out, prepared.password(), command)?;
+            let outcome = database::within(
+                database::Budget::of(1),
+                features::admins::create_solo(&pool, prepared, host),
+            )
+            .await;
+            let created = match outcome
+                .map_err(|error| format!("{command}: {error}, {PASSWORD_SHOWN}"))?
+            {
+                features::admins::CreateSoloOutcome::Created(created) => created,
+                features::admins::CreateSoloOutcome::EmailTaken => {
+                    return Err(format!("{EMAIL_TAKEN}, and the password shown is of no admin"));
+                },
+                features::admins::CreateSoloOutcome::GranterAlreadyExists => {
+                    return Err(format!(
+                        "{SOLO_GRANTER_EXISTS}, and the password shown is of no admin"
+                    ));
+                },
+            };
+            let features::admins::CreatedSolo { public_id, created_at, granted } = created;
+            let granted = granted
+                .iter()
+                .map(|method| method.method().to_string())
+                .collect::<Vec<_>>()
+                .join(", ");
+            write_created(out, public_id, created_at, host, &granted)
         },
-    };
-    let password = prepared.password().expose();
+        CreateMode::Standard => {
+            let outcome = database::within(
+                database::Budget::of(1),
+                features::admins::prepare(&pool, hasher, cipher, indexes, email),
+            )
+            .await;
+            let prepared = match outcome.map_err(|error| format!("{command}: {error}"))? {
+                features::admins::PrepareOutcome::Prepared(prepared) => prepared,
+                features::admins::PrepareOutcome::EmailTaken => {
+                    return Err(EMAIL_TAKEN.to_owned());
+                },
+            };
+            write_password(out, prepared.password(), command)?;
+            let outcome = database::within(
+                database::Budget::of(1),
+                features::admins::create(&pool, prepared, host),
+            )
+            .await;
+            let created = match outcome
+                .map_err(|error| format!("{command}: {error}, {PASSWORD_SHOWN}"))?
+            {
+                features::admins::CreateOutcome::Created(created) => created,
+                features::admins::CreateOutcome::EmailTaken => {
+                    return Err(format!("{EMAIL_TAKEN}, and the password shown is of no admin"));
+                },
+            };
+            let features::admins::Created { public_id, created_at, may_grant } = created;
+            let granted = if may_grant {
+                features::admin_permissions::Permission::GRANT.method().to_string()
+            } else {
+                "nothing".to_owned()
+            };
+            write_created(out, public_id, created_at, host, &granted)
+        },
+    }
+}
+
+fn write_password(
+    out: &mut impl std::io::Write,
+    password: &password::Password,
+    command: &str,
+) -> Result<(), String> {
+    let password = password.expose();
+    assert_ne!(password.len(), 0);
     let length = PASSWORD_LABEL.len() + password.len() + 1;
     let mut line = zeroize::Zeroizing::new(String::with_capacity(length));
     line.push_str(PASSWORD_LABEL);
@@ -380,37 +576,28 @@ async fn create(
     line.push('\n');
     assert_eq!(line.len(), length);
     assert_eq!(line.capacity(), length);
-    let shown =
+    let written =
         out.flush().and_then(|()| out.write_all(line.as_bytes())).and_then(|()| out.flush());
     drop(line);
-    shown.map_err(|error| {
-        format!("admin create: no admin was made, as its password wasn't shown: {error}")
-    })?;
-    let outcome =
-        database::within(database::Budget::of(1), features::admins::create(&pool, prepared, host))
-            .await;
-    let shown = "and the password shown is of no admin, unless a run again says the email is taken";
-    match outcome.map_err(|error| format!("admin create: {error}, {shown}"))? {
-        features::admins::CreateOutcome::Created(created) => {
-            let features::admins::Created { public_id, created_at, may_grant } = created;
-            let granted = if may_grant {
-                features::admin_permissions::Permission::GRANT.method().to_string()
-            } else {
-                "nothing".to_owned()
-            };
-            writeln!(out, "public id: {}", *public_id)
-                .and_then(|()| writeln!(out, "created at: {created_at}"))
-                .and_then(|()| writeln!(out, "created on: {host}"))
-                .and_then(|()| writeln!(out, "granted: {granted}"))
-                .and_then(|()| out.flush())
-                .map_err(|error| {
-                    format!("the admin was made, and its public id not shown: {error}")
-                })
-        },
-        features::admins::CreateOutcome::EmailTaken => {
-            Err(format!("{EMAIL_TAKEN}, and the password shown is of no admin"))
-        },
-    }
+    written.map_err(|error| {
+        format!("{command}: no admin was made, as its password wasn't shown: {error}")
+    })
+}
+
+fn write_created(
+    out: &mut impl std::io::Write,
+    public_id: database::types::Uuidv7,
+    created_at: time::OffsetDateTime,
+    host: &database::queries::admin_users::Host,
+    granted: &str,
+) -> Result<(), String> {
+    assert_ne!(granted, "");
+    writeln!(out, "public id: {}", *public_id)
+        .and_then(|()| writeln!(out, "created at: {created_at}"))
+        .and_then(|()| writeln!(out, "created on: {host}"))
+        .and_then(|()| writeln!(out, "granted: {granted}"))
+        .and_then(|()| out.flush())
+        .map_err(|error| format!("the admin was made, and its public id not shown: {error}"))
 }
 
 const EMAIL_TAKEN: &str = "admin create: an admin has that email already";
@@ -420,78 +607,8 @@ const SOLO_GRANTER_EXISTS: &str =
 
 const PASSWORD_LABEL: &str = "password: ";
 
-async fn create_solo(
-    database: &database_runtime::Database,
-    sessions: &database_runtime::Sessions,
-    hasher: &password::Hasher,
-    cipher: &seal::Cipher,
-    indexes: &blind_index::Indexes,
-    email: &features::admins::Email,
-    host: &database::queries::admin_users::Host,
-    out: &mut impl std::io::Write,
-) -> Result<(), String> {
-    check_migrations(sessions).await?;
-    crate::keys::check(database, cipher, indexes).await.map_err(|error| error.to_string())?;
-    let pool = database.pool();
-    let outcome = database::within(
-        database::Budget::of(1),
-        features::admins::prepare_solo(&pool, hasher, cipher, indexes, email),
-    )
-    .await;
-    let prepared = match outcome.map_err(|error| format!("admin create --solo: {error}"))? {
-        features::admins::PrepareSoloOutcome::Prepared(prepared) => prepared,
-        features::admins::PrepareSoloOutcome::EmailTaken => {
-            return Err(EMAIL_TAKEN.to_owned());
-        },
-        features::admins::PrepareSoloOutcome::GranterAlreadyExists => {
-            return Err(SOLO_GRANTER_EXISTS.to_owned());
-        },
-    };
-    let password = prepared.password().expose();
-    let length = PASSWORD_LABEL.len() + password.len() + 1;
-    let mut line = zeroize::Zeroizing::new(String::with_capacity(length));
-    line.push_str(PASSWORD_LABEL);
-    line.push_str(password);
-    line.push('\n');
-    assert_eq!(line.len(), length);
-    assert_eq!(line.capacity(), length);
-    let shown =
-        out.flush().and_then(|()| out.write_all(line.as_bytes())).and_then(|()| out.flush());
-    drop(line);
-    shown.map_err(|error| {
-        format!("admin create --solo: no admin was made, as its password wasn't shown: {error}")
-    })?;
-    let outcome = database::within(
-        database::Budget::of(1),
-        features::admins::create_solo(&pool, prepared, host),
-    )
-    .await;
-    let shown = "and the password shown is of no admin, unless a run again says the email is taken";
-    match outcome.map_err(|error| format!("admin create --solo: {error}, {shown}"))? {
-        features::admins::CreateSoloOutcome::Created(created) => {
-            let features::admins::CreatedSolo { public_id, created_at, granted } = created;
-            let granted = granted
-                .iter()
-                .map(|method| method.method().to_string())
-                .collect::<Vec<_>>()
-                .join(", ");
-            writeln!(out, "public id: {}", *public_id)
-                .and_then(|()| writeln!(out, "created at: {created_at}"))
-                .and_then(|()| writeln!(out, "created on: {host}"))
-                .and_then(|()| writeln!(out, "granted: {granted}"))
-                .and_then(|()| out.flush())
-                .map_err(|error| {
-                    format!("the admin was made, and its public id not shown: {error}")
-                })
-        },
-        features::admins::CreateSoloOutcome::EmailTaken => {
-            Err(format!("{EMAIL_TAKEN}, and the password shown is of no admin"))
-        },
-        features::admins::CreateSoloOutcome::GranterAlreadyExists => {
-            Err(format!("{SOLO_GRANTER_EXISTS}, and the password shown is of no admin"))
-        },
-    }
-}
+const PASSWORD_SHOWN: &str =
+    "and the password shown is of no admin, unless a run again says the email is taken";
 
 #[cfg(test)]
 mod tests {
@@ -553,8 +670,18 @@ mod tests {
         let host =
             database::queries::admin_users::Host::try_from("serialmint-7d9f8b6c4-x2k8q".to_owned())
                 .unwrap();
-        crate::commands::create(database, sessions, &hasher, &cipher, &indexes, &email, &host, out)
-            .await
+        crate::commands::create(
+            database,
+            sessions,
+            &hasher,
+            &cipher,
+            &indexes,
+            &email,
+            &host,
+            crate::commands::CreateMode::Standard,
+            out,
+        )
+        .await
     }
 
     async fn admins(client: &tokio_postgres::Client) -> i64 {
@@ -567,7 +694,10 @@ mod tests {
 
         let refused = create(&database, &sessions, &mut Closed).await.unwrap_err();
 
-        assert!(refused.contains("no admin was made, as its password wasn't shown"), "{refused}");
+        assert!(
+            refused.starts_with("admin create: no admin was made, as its password wasn't shown:"),
+            "{refused}"
+        );
         assert_eq!(admins(&client).await, 0);
         let mut out = Writes(Vec::new());
         create(&database, &sessions, &mut out).await.unwrap();
@@ -604,8 +734,16 @@ mod tests {
                       WHERE version = (SELECT max(version) FROM __diesel_schema_migrations)
                       RETURNING version";
         let version: String = client.query_one(latest, &[]).await.unwrap().get(0);
-        let pending_err = crate::commands::create_solo(
-            &database, &sessions, &hasher, &cipher, &indexes, &email, &host, &mut out,
+        let pending_err = crate::commands::create(
+            &database,
+            &sessions,
+            &hasher,
+            &cipher,
+            &indexes,
+            &email,
+            &host,
+            crate::commands::CreateMode::Solo,
+            &mut out,
         )
         .await
         .unwrap_err();
@@ -617,7 +755,7 @@ mod tests {
             .await
             .unwrap();
 
-        let closed_err = crate::commands::create_solo(
+        let closed_err = crate::commands::create(
             &database,
             &sessions,
             &hasher,
@@ -625,18 +763,29 @@ mod tests {
             &indexes,
             &email,
             &host,
+            crate::commands::CreateMode::Solo,
             &mut Closed,
         )
         .await
         .unwrap_err();
         assert!(
-            closed_err.contains("no admin was made, as its password wasn't shown"),
+            closed_err.starts_with(
+                "admin create --solo: no admin was made, as its password wasn't shown:"
+            ),
             "{closed_err}"
         );
         assert_eq!(admins(&client).await, 0);
 
-        crate::commands::create_solo(
-            &database, &sessions, &hasher, &cipher, &indexes, &email, &host, &mut out,
+        crate::commands::create(
+            &database,
+            &sessions,
+            &hasher,
+            &cipher,
+            &indexes,
+            &email,
+            &host,
+            crate::commands::CreateMode::Solo,
+            &mut out,
         )
         .await
         .unwrap();
@@ -662,7 +811,7 @@ mod tests {
         );
 
         let second = features::admins::Email::try_from("second@example.com".to_owned()).unwrap();
-        let err = crate::commands::create_solo(
+        let err = crate::commands::create(
             &database,
             &sessions,
             &hasher,
@@ -670,6 +819,7 @@ mod tests {
             &indexes,
             &second,
             &host,
+            crate::commands::CreateMode::Solo,
             &mut Writes(Vec::new()),
         )
         .await
@@ -797,6 +947,10 @@ mod tests {
             parse(&["admin", "remove-passkeys"]),
             Ok(crate::commands::Command::AdminRemovePasskeys)
         );
+        assert_eq!(
+            parse(&["admin", "sync-permissions"]),
+            Ok(crate::commands::Command::AdminSyncPermissions)
+        );
         assert!(matches!(
             parse(&["admin", "whoami"]),
             Ok(crate::commands::Command::AdminClient(_))
@@ -826,6 +980,16 @@ mod tests {
                 parse(&["admin", "remove-passkeys", flag]),
                 Ok(crate::commands::Command::Help(crate::commands::HelpTopic::AdminRemovePasskeys))
             );
+            assert_eq!(
+                parse(&["admin", "list", flag]),
+                Ok(crate::commands::Command::Help(crate::commands::HelpTopic::AdminList))
+            );
+            assert_eq!(
+                parse(&["admin", "sync-permissions", flag]),
+                Ok(crate::commands::Command::Help(
+                    crate::commands::HelpTopic::AdminSyncPermissions,
+                ))
+            );
         }
         for flag in ["-V", "--version"] {
             assert_eq!(parse(&[flag]), Ok(crate::commands::Command::Version));
@@ -840,6 +1004,8 @@ mod tests {
             crate::commands::HelpTopic::AdminCreate,
             crate::commands::HelpTopic::AdminDeactivate,
             crate::commands::HelpTopic::AdminRemovePasskeys,
+            crate::commands::HelpTopic::AdminSyncPermissions,
+            crate::commands::HelpTopic::AdminList,
         ] {
             assert!(crate::commands::help_text(topic).contains("Usage:"), "{topic:?}");
         }
@@ -851,11 +1017,14 @@ mod tests {
             &["serve"][..],
             &["admin"],
             &["other", "whoami"],
+            &["other", "list", "--help"],
+            &["admin", "other", "--help"],
             &["admin", "create", "admin@example.com"],
             &["admin", "create", "a@b", "c@d"],
             &["admin", "delete"],
             &["admin", "deactivate", "admin@example.com"],
             &["admin", "remove-passkeys", "admin@example.com"],
+            &["admin", "sync-permissions", "admin@example.com"],
             &["admin", "remove_passkeys"],
             &["Admin", "create"],
             &["admin", "Deactivate"],
@@ -922,5 +1091,61 @@ mod tests {
             crate::commands::Command::parse(arguments),
             Err(format!("not UTF-8: {}", crate::commands::USAGE))
         );
+    }
+
+    #[tokio::test]
+    async fn sync_permissions_checks_migrations_grants_missing_idempotently_and_handles_states() {
+        let (_test_database, database, sessions, client) = setup().await;
+        create(&database, &sessions, &mut Writes(Vec::new())).await.unwrap();
+        let indexes = blind_index::testing::indexes();
+        let email = features::admins::Email::try_from("admin@example.com".to_owned()).unwrap();
+
+        let latest = "DELETE FROM __diesel_schema_migrations
+                      WHERE version = (SELECT max(version) FROM __diesel_schema_migrations)
+                      RETURNING version";
+        let version: String = client.query_one(latest, &[]).await.unwrap().get(0);
+        let mut out = Vec::new();
+        let pending =
+            crate::commands::sync_permissions(&database, &sessions, &indexes, &email, &mut out)
+                .await
+                .unwrap_err();
+        assert!(pending.contains("the database has migrations to run"), "{pending}");
+        let restore = "INSERT INTO __diesel_schema_migrations (version) VALUES ($1)";
+        client.execute(restore, &[&version]).await.unwrap();
+
+        let missing = features::admins::Email::try_from("other@example.com".to_owned()).unwrap();
+        let not_found =
+            crate::commands::sync_permissions(&database, &sessions, &indexes, &missing, &mut out)
+                .await
+                .unwrap_err();
+        assert_eq!(not_found, "admin sync-permissions: no admin has that email");
+
+        crate::commands::sync_permissions(&database, &sessions, &indexes, &email, &mut out)
+            .await
+            .unwrap();
+        let first_out = String::from_utf8(out).unwrap();
+        assert!(first_out.contains("public id: "), "{first_out}");
+        assert!(first_out.contains("granted: "), "{first_out}");
+        assert!(first_out.contains("ListAdmins"), "{first_out}");
+
+        let mut second_out = Vec::new();
+        crate::commands::sync_permissions(&database, &sessions, &indexes, &email, &mut second_out)
+            .await
+            .unwrap();
+        let second_out = String::from_utf8(second_out).unwrap();
+        assert!(second_out.contains("granted: nothing"), "{second_out}");
+
+        client.execute("UPDATE admin_users SET deactivated_at = now()", &[]).await.unwrap();
+        let mut third_out = Vec::new();
+        let deactivated = crate::commands::sync_permissions(
+            &database,
+            &sessions,
+            &indexes,
+            &email,
+            &mut third_out,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(deactivated, "admin sync-permissions: the admin of that email is deactivated");
     }
 }

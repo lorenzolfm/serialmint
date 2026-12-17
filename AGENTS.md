@@ -84,7 +84,8 @@ site-only pull requests; always `true` on pushes to `main`). Downstream `clippy`
   ```
 - **Repository lint** (`statix`, `deadnix`, `buf lint`, `buf breaking`, `ast-grep`, comments,
   doctests, migrations, module layout, layer boundaries, `clippy.toml` parity, `actionlint`
-  with `shellcheck` for workflows, `hadolint` for Dockerfiles):
+  with `shellcheck` for workflows, `hadolint` for Dockerfiles, `biome` for `site/` JS and CSS,
+  `superhtml` for `site/` HTML):
   ```sh
   dev lint
   ```
@@ -197,6 +198,14 @@ skipped when no site files changed.
 - **Verify site container image builds**:
   ```sh
   docker buildx build --platform linux/arm64 -f site/Dockerfile site
+  ```
+- **Smoke test site container image** (build native `linux/amd64` image with `--load`, start
+  nginx on an ephemeral host port mapped to container port 8080, verify HTTP 200, byte-for-byte
+  bodies matching `site/`, and content types for `/`, `/app.js`, `/styles.css`, and
+  `/favicon.svg`, and check nginx logs for errors or warnings):
+  ```sh
+  docker buildx build --platform linux/amd64 --load -t serialmint-site:smoke \
+    -f site/Dockerfile site
   ```
 - **Line width check**:
   ```sh

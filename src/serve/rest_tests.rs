@@ -1,3 +1,5 @@
+use futures_util::SinkExt as _;
+use futures_util::StreamExt as _;
 use tokio::io::AsyncReadExt as _;
 use tokio::io::AsyncWriteExt as _;
 
@@ -130,4 +132,80 @@ async fn a_connection_waits_on_its_client_and_not_on_the_service() {
     let mut response = Vec::new();
     drop(tokio::time::timeout(WAIT_MAX, stalled.read_to_end(&mut response)).await.unwrap());
     assert_eq!(String::from_utf8_lossy(&response), "");
+}
+
+#[tokio::test]
+async fn a_websocket_connection_stays_alive_past_client_wait_max_and_releases_permit() {
+    const CLIENT_WAIT: std::time::Duration = std::time::Duration::from_millis(250);
+    let wait = database::WaitTimeout::new(std::time::Duration::from_secs(10)).unwrap();
+    let database = database::testing::pool(
+        "postgres://serialmint@127.0.0.1:1/serialmint",
+        std::num::NonZeroU16::MIN,
+        wait,
+    )
+    .unwrap();
+    let state = handlers::state::AppState {
+        database,
+        cipher: std::sync::Arc::new(seal::testing::cipher()),
+        indexes: std::sync::Arc::new(blind_index::testing::indexes()),
+        mint_keys: std::sync::Arc::new(
+            features::keysets::MintKeys::new(cashu::testing::seed()).unwrap(),
+        ),
+        mint_version: env!("CARGO_PKG_VERSION"),
+        operator_info: std::sync::Arc::default(),
+        unix_seconds_now: || 0,
+        mint_quote_watch: features::watch::Hub::stopped(),
+        melt_quote_watch: features::watch::Hub::stopped(),
+        proof_state_watch: features::watch::Hub::stopped(),
+        lightning_node_info: features::melt::LightningNodeInfo {
+            network: features::melt::LightningNetwork::Regtest,
+            identity_pubkey: features::melt::NodePubkey::from_hex(
+                "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
+            )
+            .unwrap(),
+        },
+    };
+    let tasks = stop::Tasks::new();
+    let (draining, _drain) = stop::Draining::within(&tasks);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let router = handlers::rest::router_with::<crate::serve::limit::Serving>(state, draining);
+    let listener = crate::serve::limit::Limited::new(listener, 1, CLIENT_WAIT);
+    tokio::spawn(crate::serve::serve_on(listener, router, std::future::pending()));
+
+    let url = format!("ws://{address}/v1/ws");
+    let (mut socket, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
+    tokio::time::sleep(CLIENT_WAIT * 3).await;
+
+    socket
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "method": "unsubscribe",
+                "params": { "subId": "none" },
+                "id": 1,
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let frame = tokio::time::timeout(WAIT_MAX, socket.next()).await.unwrap().unwrap().unwrap();
+    let tokio_tungstenite::tungstenite::Message::Text(text) = frame else {
+        panic!("expected JSON-RPC text reply after quiet window, got {frame:?}");
+    };
+    let reply: serde_json::Value = serde_json::from_str(text.as_str()).unwrap();
+    assert_eq!(reply["id"], 1);
+    assert_eq!(reply["error"]["code"], -32602);
+    assert_eq!(reply["error"]["message"], "unknown subId");
+
+    socket.close(None).await.unwrap();
+    drop(socket);
+
+    let (mut second_socket, _) =
+        tokio::time::timeout(WAIT_MAX, tokio_tungstenite::connect_async(&url))
+            .await
+            .unwrap()
+            .unwrap();
+    second_socket.close(None).await.unwrap();
 }
