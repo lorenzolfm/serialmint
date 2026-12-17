@@ -220,6 +220,10 @@ async fn check_migrations(sessions: &database_runtime::Sessions) -> CheckResult 
             detail: format!("migrations check timed out after {MIGRATIONS_WAIT_MAX:?}"),
         };
     };
+    migrations_check_result(pending)
+}
+
+fn migrations_check_result(pending: Result<Vec<String>, impl std::fmt::Display>) -> CheckResult {
     match pending {
         Ok(pending) if pending.is_empty() => CheckResult {
             name: "migrations",
@@ -393,32 +397,51 @@ olkbfWkBjr3YAr4CIQD0rAqMtNNuA77AXRtPtbWz1IBQtBs9ihqjzFU6P0vIVg==
             base64::engine::general_purpose::STANDARD.encode(SAMPLE_CERT_PEM).parse().unwrap();
         let validity = cert.validity().unwrap();
 
-        let healthy = crate::doctor::check_lnd_tls_certificate(
-            Some(&cert),
-            validity.not_before + time::Duration::days(10),
-        );
-        assert_eq!(healthy.status, crate::doctor::CheckStatus::Pass, "{healthy:?}");
+        let at_start = crate::doctor::check_lnd_tls_certificate(Some(&cert), validity.not_before);
+        assert_eq!(at_start.status, crate::doctor::CheckStatus::Pass, "{at_start:?}");
+        assert!(at_start.detail.contains("2049-12-31T23:59:59Z"), "{at_start:?}");
 
-        let expiring = crate::doctor::check_lnd_tls_certificate(
+        let before_warn = crate::doctor::check_lnd_tls_certificate(
             Some(&cert),
-            validity.not_after - time::Duration::days(5),
+            validity.not_after - crate::doctor::EXPIRY_WARNING_WINDOW - time::Duration::seconds(1),
         );
-        assert_eq!(expiring.status, crate::doctor::CheckStatus::Warn, "{expiring:?}");
-        assert!(expiring.detail.contains("expires soon"), "{expiring:?}");
+        assert_eq!(before_warn.status, crate::doctor::CheckStatus::Pass, "{before_warn:?}");
+
+        let at_warn = crate::doctor::check_lnd_tls_certificate(
+            Some(&cert),
+            validity.not_after - crate::doctor::EXPIRY_WARNING_WINDOW,
+        );
+        assert_eq!(at_warn.status, crate::doctor::CheckStatus::Warn, "{at_warn:?}");
+        assert!(at_warn.detail.contains("expires soon at 2049-12-31T23:59:59Z"), "{at_warn:?}");
+
+        let at_end = crate::doctor::check_lnd_tls_certificate(Some(&cert), validity.not_after);
+        assert_eq!(at_end.status, crate::doctor::CheckStatus::Warn, "{at_end:?}");
+        assert!(at_end.detail.contains("2049-12-31T23:59:59Z"), "{at_end:?}");
 
         let expired = crate::doctor::check_lnd_tls_certificate(
             Some(&cert),
             validity.not_after + time::Duration::seconds(1),
         );
         assert_eq!(expired.status, crate::doctor::CheckStatus::Fail, "{expired:?}");
-        assert!(expired.detail.contains("expired"), "{expired:?}");
+        assert!(expired.detail.contains("expired at 2049-12-31T23:59:59Z"), "{expired:?}");
 
         let not_yet = crate::doctor::check_lnd_tls_certificate(
             Some(&cert),
             validity.not_before - time::Duration::seconds(1),
         );
         assert_eq!(not_yet.status, crate::doctor::CheckStatus::Fail, "{not_yet:?}");
-        assert!(not_yet.detail.contains("not valid until"), "{not_yet:?}");
+        assert!(not_yet.detail.contains("not valid until 2020-01-01T00:00:00Z"), "{not_yet:?}");
+
+        let pass_mig = crate::doctor::migrations_check_result(Ok::<_, &str>(Vec::new()));
+        assert_eq!(pass_mig.status, crate::doctor::CheckStatus::Pass);
+        let pending_mig = crate::doctor::migrations_check_result(Ok::<_, &str>(vec![
+            "2026_add_table".to_owned(),
+        ]));
+        assert_eq!(pending_mig.status, crate::doctor::CheckStatus::Fail);
+        assert!(pending_mig.detail.contains("2026_add_table"), "{pending_mig:?}");
+        let err_mig = crate::doctor::migrations_check_result(Err("connection refused"));
+        assert_eq!(err_mig.status, crate::doctor::CheckStatus::Fail);
+        assert!(err_mig.detail.contains("connection refused"), "{err_mig:?}");
     }
 
     #[test]

@@ -291,10 +291,11 @@ fn read_der_tlv(input: &[u8]) -> Result<(u8, &[u8], &[u8]), CertificateValidityE
         (usize::from(first_len), rest)
     } else {
         let count = usize::from(first_len & 0x7f);
-        if count == 0 || count > 4 || rest.len() < count {
+        if count == 0 {
             return Err(CertificateValidityError::InvalidDer);
         }
-        let (len_bytes, rest) = rest.split_at(count);
+        let (len_bytes, rest) =
+            rest.split_at_checked(count).ok_or(CertificateValidityError::InvalidDer)?;
         if len_bytes[0] == 0 {
             return Err(CertificateValidityError::InvalidDer);
         }
@@ -310,18 +311,16 @@ fn read_der_tlv(input: &[u8]) -> Result<(u8, &[u8], &[u8]), CertificateValidityE
         }
         (len, rest)
     };
-    if rest.len() < len {
-        return Err(CertificateValidityError::InvalidDer);
-    }
-    let (value, remaining) = rest.split_at(len);
+    let (value, remaining) =
+        rest.split_at_checked(len).ok_or(CertificateValidityError::InvalidDer)?;
     Ok((tag, value, remaining))
 }
 
-fn parse_two_digits(pair: &[u8]) -> Result<u8, CertificateValidityError> {
-    if pair.len() != 2 || !pair[0].is_ascii_digit() || !pair[1].is_ascii_digit() {
+fn parse_two_digits(tens: u8, ones: u8) -> Result<u8, CertificateValidityError> {
+    if !tens.is_ascii_digit() || !ones.is_ascii_digit() {
         return Err(CertificateValidityError::InvalidTime);
     }
-    Ok((pair[0] - b'0') * 10 + (pair[1] - b'0'))
+    Ok((tens - b'0') * 10 + (ones - b'0'))
 }
 
 fn parse_x509_time(
@@ -333,7 +332,7 @@ fn parse_x509_time(
             if bytes.len() != 13 || bytes[12] != b'Z' {
                 return Err(CertificateValidityError::InvalidTime);
             }
-            let yy = i32::from(parse_two_digits(&bytes[0..2])?);
+            let yy = i32::from(parse_two_digits(bytes[0], bytes[1])?);
             let year = if yy >= 50 { 1900 + yy } else { 2000 + yy };
             (year, &bytes[2..12])
         },
@@ -341,17 +340,17 @@ fn parse_x509_time(
             if bytes.len() != 15 || bytes[14] != b'Z' {
                 return Err(CertificateValidityError::InvalidTime);
             }
-            let century = i32::from(parse_two_digits(&bytes[0..2])?);
-            let yy = i32::from(parse_two_digits(&bytes[2..4])?);
+            let century = i32::from(parse_two_digits(bytes[0], bytes[1])?);
+            let yy = i32::from(parse_two_digits(bytes[2], bytes[3])?);
             (century * 100 + yy, &bytes[4..14])
         },
         _ => return Err(CertificateValidityError::InvalidDer),
     };
-    let month = parse_two_digits(&rest[0..2])?;
-    let day = parse_two_digits(&rest[2..4])?;
-    let hour = parse_two_digits(&rest[4..6])?;
-    let minute = parse_two_digits(&rest[6..8])?;
-    let second = parse_two_digits(&rest[8..10])?;
+    let month = parse_two_digits(rest[0], rest[1])?;
+    let day = parse_two_digits(rest[2], rest[3])?;
+    let hour = parse_two_digits(rest[4], rest[5])?;
+    let minute = parse_two_digits(rest[6], rest[7])?;
+    let second = parse_two_digits(rest[8], rest[9])?;
     let month = time::Month::try_from(month).map_err(|_| CertificateValidityError::InvalidTime)?;
     let date = time::Date::from_calendar_date(year, month, day)
         .map_err(|_| CertificateValidityError::InvalidTime)?;
@@ -497,20 +496,16 @@ impl LndMacaroon {
         assert!(hex.len().is_multiple_of(2));
         let (pairs, remainder) = hex.as_chunks::<2>();
         assert_eq!(remainder, b"");
-        let mut decoded = zeroize::Zeroizing::new(Vec::with_capacity(pairs.len()));
-        for &[hi, lo] in pairs {
-            decoded.push((hex_nibble(hi) << 4) | hex_nibble(lo));
-        }
-        decoded
-    }
-}
-
-fn hex_nibble(byte: u8) -> u8 {
-    match byte {
-        b'0'..=b'9' => byte - b'0',
-        b'a'..=b'f' => byte - b'a' + 10,
-        b'A'..=b'F' => byte - b'A' + 10,
-        _ => unreachable!("LndMacaroon is validated ASCII hexadecimal"),
+        let bytes = pairs
+            .iter()
+            .map(|pair| {
+                let text = std::str::from_utf8(pair)
+                    .unwrap_or_else(|_| unreachable!("LndMacaroon is validated ASCII hexadecimal"));
+                u8::from_str_radix(text, 16)
+                    .unwrap_or_else(|_| unreachable!("LndMacaroon is validated ASCII hexadecimal"))
+            })
+            .collect();
+        zeroize::Zeroizing::new(bytes)
     }
 }
 
@@ -4649,6 +4644,19 @@ AwEHoUQDQgAEdoiNJIOwyB1JK2w/hc4W75Pv9Vf5YWEmJM2jeOw4q1LwP8ifCQNa
         assert_eq!(validity.not_after.year(), 2049);
 
         let pinned_verifier = crate::lightning::PinnedCertificateVerifier::new(pinned_cert.clone());
+        let at_start =
+            rustls::pki_types::UnixTime::since_unix_epoch(std::time::Duration::from_secs(
+                u64::try_from(validity.not_before.unix_timestamp()).unwrap(),
+            ));
+        pinned_verifier
+            .verify_server_cert(pinned_cert.der(), &[], &server_name, &[], at_start)
+            .unwrap();
+        let at_end = rustls::pki_types::UnixTime::since_unix_epoch(std::time::Duration::from_secs(
+            u64::try_from(validity.not_after.unix_timestamp()).unwrap(),
+        ));
+        pinned_verifier
+            .verify_server_cert(pinned_cert.der(), &[], &server_name, &[], at_end)
+            .unwrap();
         let before_valid =
             rustls::pki_types::UnixTime::since_unix_epoch(std::time::Duration::from_secs(
                 u64::try_from(validity.not_before.unix_timestamp()).unwrap() - 1,
@@ -4671,6 +4679,134 @@ AwEHoUQDQgAEdoiNJIOwyB1JK2w/hc4W75Pv9Vf5YWEmJM2jeOw4q1LwP8ifCQNa
         );
 
         server.abort();
+    }
+
+    fn der_tlv(tag: u8, content: &[u8]) -> Vec<u8> {
+        let mut out = vec![tag];
+        if content.len() < 0x80 {
+            out.push(u8::try_from(content.len()).unwrap());
+        } else if content.len() <= 0xff {
+            out.push(0x81);
+            out.push(u8::try_from(content.len()).unwrap());
+        } else {
+            out.push(0x82);
+            out.push(u8::try_from(content.len() >> 8).unwrap());
+            out.push(u8::try_from(content.len() & 0xff).unwrap());
+        }
+        out.extend_from_slice(content);
+        out
+    }
+
+    fn build_der_cert(include_version: bool, start: (u8, &[u8]), end: (u8, &[u8])) -> Vec<u8> {
+        let mut tbs = Vec::new();
+        if include_version {
+            tbs.extend_from_slice(&der_tlv(0xa0, &der_tlv(0x02, &[0x02])));
+        }
+        tbs.extend_from_slice(&der_tlv(0x02, &[0x01]));
+        tbs.extend_from_slice(&der_tlv(0x30, &[]));
+        tbs.extend_from_slice(&der_tlv(0x30, &[]));
+        let mut validity = Vec::new();
+        validity.extend_from_slice(&der_tlv(start.0, start.1));
+        validity.extend_from_slice(&der_tlv(end.0, end.1));
+        tbs.extend_from_slice(&der_tlv(0x30, &validity));
+        der_tlv(0x30, &der_tlv(0x30, &tbs))
+    }
+
+    #[test]
+    fn der_tlv_x509_time_and_macaroon_bytes_cover_all_parser_boundaries() {
+        let mac: crate::lightning::LndMacaroon = "0123456789abcdefABCDEF".parse().unwrap();
+        assert_eq!(
+            mac.to_bytes().as_slice(),
+            &[0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0xab, 0xcd, 0xef]
+        );
+
+        assert_eq!(
+            crate::lightning::read_der_tlv(&[0x30, 0x80, 0x00]),
+            Err(crate::lightning::CertificateValidityError::InvalidDer)
+        );
+        let mut non_minimal_127 = vec![0x04, 0x81, 0x7f];
+        non_minimal_127.extend(std::iter::repeat_n(0xaa, 127));
+        assert_eq!(
+            crate::lightning::read_der_tlv(&non_minimal_127),
+            Err(crate::lightning::CertificateValidityError::InvalidDer)
+        );
+        let mut minimal_128 = vec![0x04, 0x81, 0x80];
+        minimal_128.extend(std::iter::repeat_n(0xbb, 128));
+        let (tag, value, remaining) = crate::lightning::read_der_tlv(&minimal_128).unwrap();
+        assert_eq!(tag, 0x04);
+        assert_eq!(value.len(), 128);
+        assert_eq!(remaining, b"");
+
+        assert_eq!(
+            crate::lightning::parse_two_digits(b'a', b'0'),
+            Err(crate::lightning::CertificateValidityError::InvalidTime)
+        );
+        assert_eq!(
+            crate::lightning::parse_two_digits(b'0', b'a'),
+            Err(crate::lightning::CertificateValidityError::InvalidTime)
+        );
+        assert_eq!(crate::lightning::parse_two_digits(b'4', b'9').unwrap(), 49);
+
+        let utc_1950 = crate::lightning::parse_x509_time(0x17, b"500101000000Z").unwrap();
+        assert_eq!(utc_1950.year(), 1950);
+        let utc_1999 = crate::lightning::parse_x509_time(0x17, b"991231235959Z").unwrap();
+        assert_eq!(utc_1999.year(), 1999);
+        let utc_2049 = crate::lightning::parse_x509_time(0x17, b"491231235959Z").unwrap();
+        assert_eq!(utc_2049.year(), 2049);
+        assert_eq!(
+            crate::lightning::parse_x509_time(0x17, b"25010100000Z"),
+            Err(crate::lightning::CertificateValidityError::InvalidTime)
+        );
+        assert_eq!(
+            crate::lightning::parse_x509_time(0x17, b"250101000000X"),
+            Err(crate::lightning::CertificateValidityError::InvalidTime)
+        );
+
+        let gen_2050 = crate::lightning::parse_x509_time(0x18, b"20500102030405Z").unwrap();
+        assert_eq!(gen_2050.year(), 2050);
+        assert_eq!(gen_2050.month(), time::Month::January);
+        assert_eq!(gen_2050.day(), 2);
+        assert_eq!(gen_2050.hour(), 3);
+        assert_eq!(gen_2050.minute(), 4);
+        assert_eq!(gen_2050.second(), 5);
+        assert_eq!(
+            crate::lightning::parse_x509_time(0x18, b"2050010203040Z"),
+            Err(crate::lightning::CertificateValidityError::InvalidTime)
+        );
+        assert_eq!(
+            crate::lightning::parse_x509_time(0x18, b"20500102030405X"),
+            Err(crate::lightning::CertificateValidityError::InvalidTime)
+        );
+
+        let v1_equal = build_der_cert(false, (0x17, b"250101000000Z"), (0x18, b"20250101000000Z"));
+        let parsed_v1 = crate::lightning::parse_certificate_validity(&v1_equal).unwrap();
+        assert_eq!(parsed_v1.not_before, parsed_v1.not_after);
+
+        let inverted = build_der_cert(true, (0x17, b"260101000000Z"), (0x17, b"250101000000Z"));
+        assert_eq!(
+            crate::lightning::parse_certificate_validity(&inverted),
+            Err(crate::lightning::CertificateValidityError::InvalidTime)
+        );
+
+        let mut with_trailing = v1_equal.clone();
+        with_trailing.push(0x00);
+        assert_eq!(
+            crate::lightning::parse_certificate_validity(&with_trailing),
+            Err(crate::lightning::CertificateValidityError::InvalidDer)
+        );
+
+        let mut wrong_outer_tag = v1_equal;
+        wrong_outer_tag[0] = 0x31;
+        assert_eq!(
+            crate::lightning::parse_certificate_validity(&wrong_outer_tag),
+            Err(crate::lightning::CertificateValidityError::InvalidDer)
+        );
+
+        let bad_v1_first_field = der_tlv(0x30, &der_tlv(0x30, &der_tlv(0x05, &[])));
+        assert_eq!(
+            crate::lightning::parse_certificate_validity(&bad_v1_first_field),
+            Err(crate::lightning::CertificateValidityError::InvalidDer)
+        );
     }
 
     #[tokio::test]

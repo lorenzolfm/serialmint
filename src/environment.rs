@@ -1435,6 +1435,19 @@ D=postgres://host/db?options=-c%20x=y
 
     #[test]
     fn a_tracked_dev_key_is_refused_across_all_sources_unless_opted_in() {
+        assert_eq!(
+            "true".parse::<crate::environment::AllowTrackedDevKeys>(),
+            Ok(crate::environment::AllowTrackedDevKeys(true))
+        );
+        assert_eq!(
+            "false".parse::<crate::environment::AllowTrackedDevKeys>(),
+            Ok(crate::environment::AllowTrackedDevKeys(false))
+        );
+        assert_eq!(
+            "maybe".parse::<crate::environment::AllowTrackedDevKeys>(),
+            Err("true or false")
+        );
+
         let tracked = crate::environment::parse(
             crate::environment::SettingsFile::Base,
             include_str!("../.env"),
@@ -1473,6 +1486,15 @@ D=postgres://host/db?options=-c%20x=y
                 process(&[]),
             );
             assert_eq!(sources.key::<String>(key).unwrap_err(), expected, "{key} override");
+
+            let mut sources = crate::environment::Sources::new(
+                files(&text),
+                process(&[("ALLOW_TRACKED_DEV_KEYS", "false")]),
+            );
+            let mut errors = crate::environment::Errors::default();
+            sources.read_allow_tracked_dev_keys(&mut errors);
+            errors.finish().unwrap();
+            assert_eq!(sources.key::<String>(key).unwrap_err(), expected, "{key} opt-out");
 
             let mut sources = crate::environment::Sources::new(
                 files(&text),
