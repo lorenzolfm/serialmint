@@ -1,3 +1,4 @@
+use std::io::Write as _;
 use tracing::Instrument as _;
 
 mod admin_cli;
@@ -38,7 +39,18 @@ const _: () =
 const _: () = assert!(telemetry::EXPORT_TIMEOUT.as_nanos() < crate::shutdown::FLUSH_MAX.as_nanos());
 
 #[tokio::main]
-async fn main() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
+async fn main() -> std::process::ExitCode {
+    match run().await {
+        Ok(code) => code,
+        Err(error) => {
+            let mut stderr = std::io::stderr();
+            drop(writeln!(stderr, "{error}"));
+            std::process::ExitCode::FAILURE
+        },
+    }
+}
+
+async fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
     let command = crate::commands::Command::parse(std::env::args_os().skip(1))?;
     match command {
         crate::commands::Command::Help(topic) => {
