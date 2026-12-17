@@ -1989,208 +1989,6 @@ async fn fail_commit_loaded(
     Ok(Box::new(unpaid_quote))
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ResolveMeltAction {
-    Settle {
-        preimage: database::queries::melt_quotes::PaymentPreimage,
-        fee_paid_satoshis: database::types::NonNegativeBigint,
-    },
-    Fail,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ResolveMelt {
-    pub quote_digest: database::queries::mint_quotes::QuoteDigest,
-    pub expected_state_version: u32,
-    pub action: ResolveMeltAction,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-#[must_use]
-pub enum ResolveMeltOutcome {
-    Settled { quote: Box<database::queries::melt_quotes::MeltQuote>, change_count: usize },
-    Failed { quote: Box<database::queries::melt_quotes::MeltQuote> },
-    Refused(crate::admin_permissions::Refused),
-    NotFound,
-    AlreadyPaid,
-    NotPending,
-    StaleStateVersion,
-    PreimageMismatch,
-}
-
-#[derive(Debug)]
-pub enum ResolveMeltError {
-    Session(crate::admin_sessions::Error),
-    Database(database::Error),
-    Derivation(crate::keysets::KeysetDerivationError),
-    Dleq(cashu::DleqError),
-}
-
-impl std::fmt::Display for ResolveMeltError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Session(error) => std::fmt::Display::fmt(error, formatter),
-            Self::Database(error) => write!(formatter, "resolving pending melt: {error}"),
-            Self::Derivation(error) => std::fmt::Display::fmt(error, formatter),
-            Self::Dleq(error) => std::fmt::Display::fmt(error, formatter),
-        }
-    }
-}
-
-impl std::error::Error for ResolveMeltError {}
-
-pub async fn resolve_pending_melt(
-    database: &database::Pool,
-    keys: &crate::admin_step_up::Keys<'_, impl seal::Open>,
-    mint_keys: &std::sync::Arc<crate::keysets::MintKeys>,
-    token: &crate::admin_sessions::Token,
-    proof: crate::admin_step_up::Proof,
-    resolve: ResolveMelt,
-) -> Result<ResolveMeltOutcome, ResolveMeltError> {
-    let fresh = match crate::admin_step_up::prove(database, keys, token, proof)
-        .await
-        .map_err(ResolveMeltError::Session)?
-    {
-        std::ops::ControlFlow::Continue(fresh) => fresh,
-        std::ops::ControlFlow::Break(refused) => {
-            return Ok(ResolveMeltOutcome::Refused(crate::admin_permissions::Refused::StepUp(
-                refused,
-            )));
-        },
-    };
-    let digest = token.digest();
-    let owned_mint_keys = std::sync::Arc::clone(mint_keys);
-    let outcome = database
-        .write(async move |connection| {
-            resolve_pending_melt_in_transaction(
-                connection,
-                &owned_mint_keys,
-                &digest,
-                &fresh,
-                resolve,
-            )
-            .await
-        })
-        .await
-        .map_err(ResolveMeltError::Database)?;
-
-    match outcome {
-        std::ops::ControlFlow::Continue(result) => Ok(result),
-        std::ops::ControlFlow::Break(SignChangeError::Derivation(error)) => {
-            Err(ResolveMeltError::Derivation(error))
-        },
-        std::ops::ControlFlow::Break(SignChangeError::Dleq(error)) => {
-            Err(ResolveMeltError::Dleq(error))
-        },
-        std::ops::ControlFlow::Break(SignChangeError::Cancelled(_)) => {
-            unreachable!("sign_change_outputs runs inline")
-        },
-    }
-}
-
-async fn resolve_pending_melt_in_transaction(
-    connection: &mut database::WriteConnection<'_>,
-    mint_keys: &crate::keysets::MintKeys,
-    digest: &database::queries::admin_sessions::TokenDigest,
-    fresh: &crate::admin_step_up::Fresh,
-    resolve: ResolveMelt,
-) -> Result<std::ops::ControlFlow<SignChangeError, ResolveMeltOutcome>, database::Error> {
-    let resolving = match crate::admin_permissions::fresh_admin(
-        connection,
-        digest,
-        fresh,
-        crate::admin_permissions::Permission::RESOLVE_PENDING_MELT,
-    )
-    .await?
-    {
-        std::ops::ControlFlow::Continue(resolving) => resolving,
-        std::ops::ControlFlow::Break(refused) => {
-            return Ok(std::ops::ControlFlow::Continue(ResolveMeltOutcome::Refused(refused)));
-        },
-    };
-    let passed = match crate::admin_step_up::judge(
-        connection,
-        &resolving,
-        database::queries::admin_user_auth_attempts::StepUp::ResolvePendingMelt,
-    )
-    .await?
-    {
-        std::ops::ControlFlow::Continue(passed) => passed,
-        std::ops::ControlFlow::Break(refused) => {
-            return Ok(std::ops::ControlFlow::Continue(ResolveMeltOutcome::Refused(
-                crate::admin_permissions::Refused::StepUp(refused),
-            )));
-        },
-    };
-    let Some(quote) =
-        database::queries::melt_quotes::find_by_digest_for_update(connection, resolve.quote_digest)
-            .await?
-    else {
-        return Ok(std::ops::ControlFlow::Continue(ResolveMeltOutcome::NotFound));
-    };
-    match quote.state() {
-        database::queries::melt_quotes::MeltQuoteState::Pending { .. } => {},
-        database::queries::melt_quotes::MeltQuoteState::Paid { .. } => {
-            return Ok(std::ops::ControlFlow::Continue(ResolveMeltOutcome::AlreadyPaid));
-        },
-        database::queries::melt_quotes::MeltQuoteState::Unpaid => {
-            return Ok(std::ops::ControlFlow::Continue(ResolveMeltOutcome::NotPending));
-        },
-    }
-    if quote.state_version() != resolve.expected_state_version {
-        return Ok(std::ops::ControlFlow::Continue(ResolveMeltOutcome::StaleStateVersion));
-    }
-    match resolve.action {
-        ResolveMeltAction::Settle { preimage, fee_paid_satoshis } => {
-            if !preimage.matches(quote.payment_hash()) {
-                return Ok(std::ops::ControlFlow::Continue(ResolveMeltOutcome::PreimageMismatch));
-            }
-            let plan = settle_plan_for_loaded_quote(
-                connection,
-                mint_keys,
-                &quote,
-                preimage,
-                fee_paid_satoshis,
-            )
-            .await?;
-            let change = match plan.change {
-                ChangePlan::None => ChangeCommit::None,
-                ChangePlan::UnusedOnly { blank_outputs_count } => {
-                    ChangeCommit::UnusedOnly { blank_outputs_count }
-                },
-                ChangePlan::Sign { blank_outputs_count, outputs } => {
-                    match sign_change_outputs(mint_keys, outputs) {
-                        Ok(signatures) => ChangeCommit::Signed { blank_outputs_count, signatures },
-                        Err(error) => return Ok(std::ops::ControlFlow::Break(error)),
-                    }
-                },
-            };
-            let commit = Settlement {
-                quote_id: plan.quote_id,
-                quote_digest: plan.quote_digest,
-                preimage: plan.preimage,
-                fee_paid_satoshis: plan.fee_paid_satoshis,
-                expected_state_version: plan.expected_state_version,
-                latest_seen_at: plan.latest_seen_at,
-                spent_hashed_secrets: plan.spent_hashed_secrets,
-                change,
-            };
-            crate::admin_step_up::record_passed(connection, passed).await?;
-            let (paid_quote, change_count) =
-                settle_commit_loaded(connection, quote, &commit).await?;
-            Ok(std::ops::ControlFlow::Continue(ResolveMeltOutcome::Settled {
-                quote: paid_quote,
-                change_count,
-            }))
-        },
-        ResolveMeltAction::Fail => {
-            crate::admin_step_up::record_passed(connection, passed).await?;
-            let unpaid_quote = fail_commit_loaded(connection, quote).await?;
-            Ok(std::ops::ControlFlow::Continue(ResolveMeltOutcome::Failed { quote: unpaid_quote }))
-        },
-    }
-}
-
 const _: () = assert!(
     database::queries::melt_quotes::PAGE_ROWS.get()
         <= database::queries::outbox::MESSAGE_STATES_MAX.get()
@@ -2294,10 +2092,21 @@ pub enum ReconcileResolution {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MeltAttempt {
+    ById {
+        id: database::types::MeltQuoteId,
+        expected_pay_message_id: database::queries::outbox::MessageId,
+        expected_payment_hash: database::queries::mint_quotes::PaymentHash,
+    },
+    ByDigest {
+        quote_digest: database::queries::mint_quotes::QuoteDigest,
+        expected_state_version: database::types::PositiveInteger,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ReconcileStuckMelt {
-    pub id: database::types::MeltQuoteId,
-    pub expected_pay_message_id: database::queries::outbox::MessageId,
-    pub expected_payment_hash: database::queries::mint_quotes::PaymentHash,
+    pub attempt: MeltAttempt,
     pub resolution: ReconcileResolution,
 }
 
@@ -2390,7 +2199,16 @@ async fn reconcile_stuck_melt_in_transaction(
     fresh: &crate::admin_step_up::Fresh,
     reconcile: ReconcileStuckMelt,
 ) -> Result<std::ops::ControlFlow<SignChangeError, ReconcileStuckMeltOutcome>, database::Error> {
-    let permission = crate::admin_permissions::Permission::RECONCILE_STUCK_MELT;
+    let (permission, step_up) = match reconcile.attempt {
+        MeltAttempt::ById { .. } => (
+            crate::admin_permissions::Permission::RECONCILE_STUCK_MELT,
+            database::queries::admin_user_auth_attempts::StepUp::ReconcileStuckMelt,
+        ),
+        MeltAttempt::ByDigest { .. } => (
+            crate::admin_permissions::Permission::RESOLVE_PENDING_MELT,
+            database::queries::admin_user_auth_attempts::StepUp::ResolvePendingMelt,
+        ),
+    };
     let rechecked =
         match crate::admin_permissions::fresh_admin(connection, digest, fresh, permission).await? {
             std::ops::ControlFlow::Continue(rechecked) => rechecked,
@@ -2400,7 +2218,6 @@ async fn reconcile_stuck_melt_in_transaction(
                 )));
             },
         };
-    let step_up = database::queries::admin_user_auth_attempts::StepUp::ReconcileStuckMelt;
     let passed = match crate::admin_step_up::judge(connection, &rechecked, step_up).await? {
         std::ops::ControlFlow::Continue(passed) => passed,
         std::ops::ControlFlow::Break(refused) => {
@@ -2409,12 +2226,21 @@ async fn reconcile_stuck_melt_in_transaction(
             )));
         },
     };
-    let Some(quote) =
-        database::queries::melt_quotes::find_by_id_for_update(connection, reconcile.id).await?
-    else {
+    let quote = match reconcile.attempt {
+        MeltAttempt::ById { id, .. } => {
+            database::queries::melt_quotes::find_by_id_for_update(connection, id).await?
+        },
+        MeltAttempt::ByDigest { quote_digest, .. } => {
+            database::queries::melt_quotes::find_by_digest_for_update(connection, quote_digest)
+                .await?
+        },
+    };
+    let Some(quote) = quote else {
         return Ok(std::ops::ControlFlow::Continue(ReconcileStuckMeltOutcome::NotFound));
     };
-    if quote.payment_hash() != reconcile.expected_payment_hash {
+    if let MeltAttempt::ById { expected_payment_hash, .. } = reconcile.attempt
+        && quote.payment_hash() != expected_payment_hash
+    {
         return Ok(std::ops::ControlFlow::Continue(ReconcileStuckMeltOutcome::PaymentHashMismatch));
     }
     let pay_message_id = match quote.state() {
@@ -2428,7 +2254,17 @@ async fn reconcile_stuck_melt_in_transaction(
             pay_message_id
         },
     };
-    if pay_message_id != reconcile.expected_pay_message_id {
+    let same_attempt = match reconcile.attempt {
+        MeltAttempt::ById { id, expected_pay_message_id, .. } => {
+            assert_eq!(quote.id(), id);
+            pay_message_id == expected_pay_message_id
+        },
+        MeltAttempt::ByDigest { quote_digest, expected_state_version } => {
+            assert_eq!(quote.quote_digest(), quote_digest);
+            quote.state_version() == (*expected_state_version).unsigned_abs()
+        },
+    };
+    if !same_attempt {
         return Ok(std::ops::ControlFlow::Continue(ReconcileStuckMeltOutcome::AttemptChanged));
     }
     match reconcile.resolution {

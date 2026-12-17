@@ -453,19 +453,18 @@ message ListAdminsResponse {
   optional int64 next_after = 2;
 }
 
-message ResolvePendingMeltSettle {
-  string preimage = 1;
-  uint64 fee_paid_satoshis = 2;
-}
-
 message ResolvePendingMeltRequest {
+  reserved 4;
   string quote_digest = 1;
   uint32 expected_state_version = 2;
   oneof resolution {
-    ResolvePendingMeltSettle settle = 3;
-    google.protobuf.Empty fail = 4;
+    SettleStuckMelt settle = 3;
+    uint32 fail_dead_revivals = 6;
+    google.protobuf.Empty fail_expired = 7;
+    google.protobuf.Empty fail_finished = 8;
   }
   StepUpProof proof = 5;
+  string reason = 9;
 }
 
 message ResolvePendingMeltSettled {

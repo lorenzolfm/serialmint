@@ -681,17 +681,13 @@ pub trait Lightning: Send + Sync + 'static {
     >;
 }
 
-fn channel_balance_via<'client, L: Lightning + ?Sized>(
-    lightning: &'client L,
-) -> std::pin::Pin<
-    Box<dyn Future<Output = Result<u64, features::solvency::ChannelBalanceError>> + Send + 'client>,
-> {
-    Box::pin(async move {
-        lightning
-            .channel_balance_satoshis()
-            .await
-            .map_err(|error| features::solvency::ChannelBalanceError::new(error.to_string()))
-    })
+async fn admin_channel_balance(
+    request: impl Future<Output = Result<u64, LightningError>>,
+) -> Result<u64, features::solvency::ChannelBalanceError> {
+    tokio::time::timeout(PROBE_TIMEOUT, request)
+        .await
+        .map_err(|_| features::solvency::ChannelBalanceError::new("channel balance timed out"))?
+        .map_err(|error| features::solvency::ChannelBalanceError::new(error.to_string()))
 }
 
 impl features::solvency::ChannelBalance for LndClient {
@@ -704,7 +700,7 @@ impl features::solvency::ChannelBalance for LndClient {
                 + 'client,
         >,
     > {
-        channel_balance_via(self)
+        Box::pin(admin_channel_balance(Lightning::channel_balance_satoshis(self)))
     }
 }
 
@@ -719,7 +715,7 @@ impl features::solvency::ChannelBalance for FakeLightning {
                 + 'client,
         >,
     > {
-        channel_balance_via(self)
+        Box::pin(admin_channel_balance(Lightning::channel_balance_satoshis(self)))
     }
 }
 
@@ -1669,7 +1665,7 @@ impl FakeLightning {
     }
 
     pub fn set_failure(&self, message: impl Into<String>) {
-        let mut state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut state = self.lock_state();
         state.fail_with = Some(message.into());
     }
 
@@ -2056,6 +2052,15 @@ mod tests {
     use base64::Engine as _;
     use rustls::client::danger::ServerCertVerifier as _;
     use rustls::pki_types::pem::PemObject as _;
+
+    #[tokio::test(start_paused = true)]
+    async fn admin_channel_balance_bounds_a_stalled_request() {
+        let start = tokio::time::Instant::now();
+        let request = std::future::pending();
+        let result = crate::lightning::admin_channel_balance(request).await;
+        assert_eq!(start.elapsed(), crate::lightning::PROBE_TIMEOUT);
+        assert_eq!(result.unwrap_err().to_string(), "channel balance timed out");
+    }
 
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum SubscribeMode {

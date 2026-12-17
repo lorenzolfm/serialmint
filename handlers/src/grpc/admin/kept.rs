@@ -225,18 +225,24 @@ impl Kept for crate::proto::admin::ListPendingMeltsRequest {
     }
 }
 
+fn kept_settlement(
+    settle: &crate::proto::admin::SettleStuckMelt,
+) -> crate::proto::admin::SettleStuckMelt {
+    let crate::proto::admin::SettleStuckMelt { preimage, fee_paid_satoshis } = settle;
+    crate::proto::admin::SettleStuckMelt {
+        preimage: blank(preimage),
+        fee_paid_satoshis: *fee_paid_satoshis,
+    }
+}
+
 impl Kept for crate::proto::admin::ReconcileStuckMeltRequest {
     fn kept(&self) -> Self {
         let Self { id, expected_pay_message_id, expected_payment_hash, reason, resolution, proof } =
             self;
         let resolution = resolution.as_ref().map(|choice| match choice {
             crate::proto::admin::reconcile_stuck_melt_request::Resolution::Settle(settle) => {
-                let crate::proto::admin::SettleStuckMelt { preimage, fee_paid_satoshis } = settle;
                 crate::proto::admin::reconcile_stuck_melt_request::Resolution::Settle(
-                    crate::proto::admin::SettleStuckMelt {
-                        preimage: blank(preimage),
-                        fee_paid_satoshis: *fee_paid_satoshis,
-                    },
+                    kept_settlement(settle),
                 )
             },
             crate::proto::admin::reconcile_stuck_melt_request::Resolution::FailDeadRevivals(_)
@@ -294,12 +300,25 @@ impl Kept for crate::proto::admin::ListAdminsRequest {
 
 impl Kept for crate::proto::admin::ResolvePendingMeltRequest {
     fn kept(&self) -> Self {
-        let Self { quote_digest, expected_state_version, resolution, proof } = self;
+        let Self { quote_digest, expected_state_version, reason, resolution, proof } = self;
+        let resolution = resolution.as_ref().map(|choice| match choice {
+            crate::proto::admin::resolve_pending_melt_request::Resolution::Settle(settle) => {
+                crate::proto::admin::resolve_pending_melt_request::Resolution::Settle(
+                    kept_settlement(settle),
+                )
+            },
+            crate::proto::admin::resolve_pending_melt_request::Resolution::FailDeadRevivals(_)
+            | crate::proto::admin::resolve_pending_melt_request::Resolution::FailExpired(())
+            | crate::proto::admin::resolve_pending_melt_request::Resolution::FailFinished(()) => {
+                choice.clone()
+            },
+        });
         let proof = proof.as_ref().map(kept_proof);
         Self {
             quote_digest: quote_digest.clone(),
             expected_state_version: *expected_state_version,
-            resolution: resolution.clone(),
+            reason: reason.clone(),
+            resolution,
             proof,
         }
     }
@@ -476,15 +495,6 @@ mod tests {
             proof: proof.clone(),
         };
         assert!(rotate.kept() == rotate, "RotateKeyset keeps the assertion");
-        let resolve = crate::proto::admin::ResolvePendingMeltRequest {
-            quote_digest: "aa".repeat(32),
-            expected_state_version: 2,
-            resolution: Some(crate::proto::admin::resolve_pending_melt_request::Resolution::Fail(
-                (),
-            )),
-            proof: proof.clone(),
-        };
-        assert!(resolve.kept() == resolve, "ResolvePendingMelt keeps the assertion");
         let reconcile = crate::proto::admin::ReconcileStuckMeltRequest {
             expected_pay_message_id: 17,
             id: 42,
@@ -493,9 +503,19 @@ mod tests {
             resolution: Some(
                 crate::proto::admin::reconcile_stuck_melt_request::Resolution::FailFinished(()),
             ),
-            proof,
+            proof: proof.clone(),
         };
         assert!(reconcile.kept() == reconcile, "ReconcileStuckMelt keeps the assertion");
+        let resolve = crate::proto::admin::ResolvePendingMeltRequest {
+            reason: "verified on LND".to_owned(),
+            quote_digest: "aa".repeat(32),
+            expected_state_version: 2,
+            resolution: Some(
+                crate::proto::admin::resolve_pending_melt_request::Resolution::FailFinished(()),
+            ),
+            proof,
+        };
+        assert!(resolve.kept() == resolve, "ResolvePendingMelt keeps the assertion");
     }
 
     #[test]
@@ -1007,15 +1027,16 @@ mod tests {
         ] {
             let resolution =
                 Some(crate::proto::admin::resolve_pending_melt_request::Resolution::Settle(
-                    crate::proto::admin::ResolvePendingMeltSettle {
+                    crate::proto::admin::SettleStuckMelt {
                         preimage: "11".repeat(32),
-                        fee_paid_satoshis: 3,
+                        fee_paid_satoshis: Some(3),
                     },
                 ));
             let resolve = crate::proto::admin::ResolvePendingMeltRequest {
+                reason: "verified on LND".to_owned(),
                 quote_digest: "22".repeat(32),
                 expected_state_version: 4,
-                resolution: resolution.clone(),
+                resolution,
                 proof: Some(crate::proto::admin::StepUpProof {
                     by: Some(crate::proto::admin::step_up_proof::By::Password(
                         crate::proto::admin::PasswordProof {
@@ -1026,7 +1047,15 @@ mod tests {
                 }),
             };
             let kept = resolve.kept();
+            let resolution =
+                Some(crate::proto::admin::resolve_pending_melt_request::Resolution::Settle(
+                    crate::proto::admin::SettleStuckMelt {
+                        preimage: String::new(),
+                        fee_paid_satoshis: Some(3),
+                    },
+                ));
             let expected = crate::proto::admin::ResolvePendingMeltRequest {
+                reason: "verified on LND".to_owned(),
                 quote_digest: "22".repeat(32),
                 expected_state_version: 4,
                 resolution,
@@ -1255,10 +1284,11 @@ mod tests {
         check(
             "ResolvePendingMelt",
             &crate::proto::admin::ResolvePendingMeltRequest {
+                reason: "verified on LND".to_owned(),
                 quote_digest: "aa".repeat(32),
                 expected_state_version: 2,
                 resolution: Some(
-                    crate::proto::admin::resolve_pending_melt_request::Resolution::Fail(()),
+                    crate::proto::admin::resolve_pending_melt_request::Resolution::FailFinished(()),
                 ),
                 proof,
             },
