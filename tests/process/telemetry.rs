@@ -1225,6 +1225,39 @@ async fn sign_in(
     client.sign_in(request).await.map(tonic::Response::into_inner)
 }
 
+fn contains_totp_code(text: &str, code: &str) -> bool {
+    let embedded = |c: char| c.is_ascii_alphanumeric() || c == char::REPLACEMENT_CHARACTER;
+    text.match_indices(code).any(|(index, _)| {
+        let before = &text[..index];
+        let after = &text[index + code.len()..];
+        if before.ends_with(embedded) || before.ends_with('.') || after.starts_with(embedded) {
+            return false;
+        }
+        let window_fields = [" max_buffer_size=", " size_increment: ", " inc=", " sz="];
+        !text.contains(" h2::") || !window_fields.iter().any(|field| before.ends_with(field))
+    })
+}
+
+#[test]
+fn totp_codes_match_whole_values_in_telemetry() {
+    let code = "012345";
+    let line = "2026-12-17T19:08:07.012345Z INFO gRPC request";
+    assert!(!contains_totp_code(line, code), "timestamp on stdout");
+    assert!(!contains_totp_code("trace_id=fa012345b2f37190", code));
+    assert!(contains_totp_code("totp_code=\"012345\"", code));
+    assert!(contains_totp_code("code=012345", code));
+    assert!(contains_totp_code("code 012345.", code));
+    assert!(contains_totp_code(&format!("\x06{code}"), code));
+    assert!(!contains_totp_code("duration=0.012345", code));
+    assert!(!contains_totp_code("size=1012345", code));
+    assert!(!contains_totp_code("trace_id=012345abc", code));
+    let flow = "TRACE h2::proto::streams::flow_control: inc_window; sz=123456";
+    assert!(!contains_totp_code(flow, "123456"));
+    assert!(contains_totp_code(&format!("{flow} code=123456"), "123456"));
+    let bucket = 0.3_f64.to_le_bytes();
+    assert!(!contains_totp_code(&String::from_utf8_lossy(&bucket), "333333"));
+}
+
 #[tokio::test]
 async fn no_admin_password_token_or_email_is_exported_or_written() {
     let collector = crate::collector::Collector::start().await;
@@ -1334,10 +1367,16 @@ async fn no_admin_password_token_or_email_is_exported_or_written() {
     ended.well();
     let mut secrets =
         vec![ADMIN_EMAIL, "someone-else", password, WRONG_PASSWORD, NEW_PASSWORD, &token];
-    secrets.extend([uri.as_str(), &base32, &confirming, &signing_in, &totp_token]);
+    secrets.extend([uri.as_str(), &base32, &totp_token]);
     secrets.extend(codes.recovery_codes.iter().map(String::as_str));
     for secret in &secrets {
         assert!(!ended.stdout.contains(secret), "{secret} on stdout");
+    }
+    let totp_codes = [confirming.as_str(), signing_in.as_str()];
+    for line in ended.stdout.lines() {
+        for code in totp_codes {
+            assert!(!contains_totp_code(line, code), "TOTP code on stdout");
+        }
     }
     let requests = collector.spans();
     let methods: std::collections::BTreeSet<_> = requests
@@ -1348,6 +1387,9 @@ async fn no_admin_password_token_or_email_is_exported_or_written() {
     assert_eq!(methods.len(), 8, "{methods:?}");
     for export in collector.exports() {
         let bytes = String::from_utf8_lossy(&export.bytes);
+        for code in totp_codes {
+            assert!(!contains_totp_code(&bytes, code), "TOTP code in {}", export.path);
+        }
         for secret in &secrets {
             assert!(!bytes.contains(secret), "{secret} in {}", export.path);
         }
