@@ -133,6 +133,7 @@ pub struct AdminState<S: features::cron::Schedule> {
     pub relying_party: std::sync::Arc<webauthn::RelyingParty>,
     pub schedule: std::sync::Arc<S>,
     pub outbox_addresses: &'static [features::outbox::Address],
+    pub reserves: std::sync::Arc<dyn features::solvency::ReserveBalance>,
 }
 
 impl<S: features::cron::Schedule> Clone for AdminState<S> {
@@ -148,6 +149,7 @@ impl<S: features::cron::Schedule> Clone for AdminState<S> {
             relying_party: std::sync::Arc::clone(&self.relying_party),
             schedule: std::sync::Arc::clone(&self.schedule),
             outbox_addresses: self.outbox_addresses,
+            reserves: std::sync::Arc::clone(&self.reserves),
         }
     }
 }
@@ -1901,6 +1903,76 @@ impl<S: features::cron::Schedule + 'static> AdminHandlers<S> for Handlers {
             .collect();
         let next_after = page.next_after.map(|id| *id);
         Ok(tonic::Response::new(crate::proto::admin::ListAdminLogsResponse { logs, next_after }))
+    }
+
+    type GetSolvencyMode = SignedIn<{ logged_transactions(1) }>;
+
+    async fn get_solvency(
+        admin: std::sync::Arc<Admin<S>>,
+        token: features::admin_sessions::Token,
+        _: tonic::Request<crate::grpc::whole::admin::GetSolvencyRequest>,
+    ) -> Result<tonic::Response<crate::proto::admin::GetSolvencyResponse>, tonic::Status> {
+        let AdminState { database, reserves, .. } = &admin.0;
+        let outcome = features::solvency::report_for_admin(database, &token)
+            .await
+            .map_err(|error| crate::grpc::database_status(&error))?;
+        let report = match outcome {
+            features::solvency::AdminReportOutcome::Reported(report) => report,
+            features::solvency::AdminReportOutcome::NoSession => return Err(no_session()),
+            features::solvency::AdminReportOutcome::MustChangePassword => {
+                return Err(tonic::Status::permission_denied(MUST_CHANGE));
+            },
+            features::solvency::AdminReportOutcome::Forbidden => {
+                return Err(tonic::Status::permission_denied(FORBIDDEN));
+            },
+        };
+        let lnd_balances = reserves.reserve_balances().await.map_err(|error| {
+            tracing::error!(%error, "LND reserve balance lookup failed");
+            tonic::Status::unavailable("LND reserve balances are unavailable")
+        })?;
+        let evaluation = report.evaluate(lnd_balances);
+        let keysets = report
+            .keysets
+            .into_iter()
+            .map(|keyset| crate::proto::admin::KeysetSolvency {
+                keyset_id: keyset.keyset_id.to_hex(),
+                unit: keyset.unit.as_str().to_owned(),
+                issued_satoshis: keyset.issued_satoshis,
+                spent_satoshis: keyset.spent_satoshis,
+                outstanding_satoshis: keyset.outstanding_satoshis,
+            })
+            .collect();
+        let ledger_anomalies = report
+            .ledger_anomalies
+            .into_iter()
+            .map(|anomaly| crate::proto::admin::KeysetLedgerAnomaly {
+                keyset_id: anomaly.keyset_id.to_hex(),
+                unit: anomaly.unit.as_str().to_owned(),
+                issued_satoshis: anomaly.issued_satoshis,
+                spent_satoshis: anomaly.spent_satoshis,
+                excess_spent_satoshis: anomaly.excess_spent_satoshis,
+            })
+            .collect();
+        let lnd_balances = Some(crate::proto::admin::LndBalances {
+            channel_local_satoshis: evaluation.reserves.channel_local_satoshis,
+            channel_pending_open_satoshis: evaluation.reserves.channel_pending_open_satoshis,
+            channel_unsettled_satoshis: evaluation.reserves.channel_unsettled_satoshis,
+            onchain_confirmed_satoshis: evaluation.reserves.onchain_confirmed_satoshis,
+            onchain_unconfirmed_satoshis: evaluation.reserves.onchain_unconfirmed_satoshis,
+        });
+        Ok(tonic::Response::new(crate::proto::admin::GetSolvencyResponse {
+            keysets,
+            ledger_anomalies,
+            total_outstanding_satoshis: report.total_outstanding_satoshis,
+            paid_unminted_satoshis: report.paid_unminted_satoshis,
+            pending_melt_amount_satoshis: report.pending_melt_amount_satoshis,
+            pending_melt_fee_reserve_satoshis: report.pending_melt_fee_reserve_satoshis,
+            total_liabilities_satoshis: report.total_liabilities_satoshis,
+            lnd_balances,
+            total_reserves_satoshis: evaluation.total_reserves_satoshis,
+            solvent: evaluation.solvent,
+            deficit_satoshis: evaluation.deficit_satoshis,
+        }))
     }
 }
 

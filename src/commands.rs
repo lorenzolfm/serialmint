@@ -4,7 +4,7 @@ use std::io::Write as _;
 const USAGE: &str = "usage: serialmint, to serve, serialmint admin create [--solo], \
                      serialmint admin deactivate, serialmint admin remove-passkeys, or \
                      serialmint admin <sign-in|sign-out|change-password|whoami|totp|permissions|\
-                     crons|keysets|logs|melts|messages>";
+                     crons|keysets|logs|melts|messages|solvency>";
 
 const ROOT_HELP: &str = "\
 serialmint - Bolt11 Cashu mint

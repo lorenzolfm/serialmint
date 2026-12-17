@@ -117,6 +117,22 @@ impl lnrpc::lightning_server::Lightning for Service {
         }
         Ok(tonic::Response::new(lnrpc::ChannelBalanceResponse {
             local_balance: Some(lnrpc::Amount { sat: 0, msat: 0 }),
+            unsettled_local_balance: Some(lnrpc::Amount { sat: 0, msat: 0 }),
+            pending_open_local_balance: Some(lnrpc::Amount { sat: 0, msat: 0 }),
+        }))
+    }
+
+    async fn wallet_balance(
+        &self,
+        request: tonic::Request<lnrpc::WalletBalanceRequest>,
+    ) -> Result<tonic::Response<lnrpc::WalletBalanceResponse>, tonic::Status> {
+        let actual = request.metadata().get("macaroon").and_then(|value| value.to_str().ok());
+        if actual != Some(self.expected_macaroon.as_str()) {
+            return Err(tonic::Status::unauthenticated("invalid macaroon"));
+        }
+        Ok(tonic::Response::new(lnrpc::WalletBalanceResponse {
+            confirmed_balance: 0,
+            unconfirmed_balance: 0,
         }))
     }
 }

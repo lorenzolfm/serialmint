@@ -145,6 +145,8 @@ impl Served {
         ));
         let schedule =
             std::sync::Arc::new(serialmint::cron::Schedule::new(serialmint::crons::CRONS)?);
+        let reserves = std::sync::Arc::clone(&lightning);
+        let reserves: std::sync::Arc<dyn features::solvency::ReserveBalance> = reserves;
         let admin = handlers::grpc::admin::AdminState {
             database: pool.clone(),
             cipher: std::sync::Arc::clone(&cipher),
@@ -156,6 +158,7 @@ impl Served {
             relying_party: std::sync::Arc::new(crate::testing::relying_party()),
             schedule,
             outbox_addresses: serialmint::messages::ADDRESSES,
+            reserves,
         };
         let state = handlers::state::AppState {
             database: pool,

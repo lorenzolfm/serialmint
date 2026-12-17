@@ -65,6 +65,9 @@ impl Rpc {
             Self::ListAdminLogs => {
                 Some(database::queries::admin_user_permissions::PermissionMethod::ListAdminLogs)
             },
+            Self::GetSolvency => {
+                Some(database::queries::admin_user_permissions::PermissionMethod::GetSolvency)
+            },
         }
     }
 
@@ -101,7 +104,8 @@ impl Rpc {
             | Self::ListDeadMessages
             | Self::ReviveMessage
             | Self::ListKeysets
-            | Self::ListAdminLogs => Session::Required,
+            | Self::ListAdminLogs
+            | Self::GetSolvency => Session::Required,
         }
     }
 
@@ -182,6 +186,9 @@ impl Permission {
 
     pub const LIST_ADMIN_LOGS: Self =
         Self(database::queries::admin_user_permissions::PermissionMethod::ListAdminLogs);
+
+    pub const GET_SOLVENCY: Self =
+        Self(database::queries::admin_user_permissions::PermissionMethod::GetSolvency);
 
     #[must_use]
     pub const fn from_rpc(rpc: Rpc) -> Option<Self> {
@@ -845,6 +852,7 @@ pub(crate) mod tests {
             "ReviveMessage",
             "ListKeysets",
             "ListAdminLogs",
+            "GetSolvency",
         ];
 
         let names: Vec<&str> =

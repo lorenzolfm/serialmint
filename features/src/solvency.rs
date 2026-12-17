@@ -16,20 +16,105 @@ pub struct KeysetLedgerAnomaly {
     pub excess_spent_satoshis: u64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct LndBalances {
+    pub channel_local_satoshis: u64,
+    pub channel_pending_open_satoshis: u64,
+    pub channel_unsettled_satoshis: u64,
+    pub onchain_confirmed_satoshis: u64,
+    pub onchain_unconfirmed_satoshis: u64,
+}
+
+impl LndBalances {
+    #[must_use]
+    pub const fn total_satoshis(self) -> u64 {
+        self.channel_local_satoshis
+            .saturating_add(self.channel_pending_open_satoshis)
+            .saturating_add(self.channel_unsettled_satoshis)
+            .saturating_add(self.onchain_confirmed_satoshis)
+            .saturating_add(self.onchain_unconfirmed_satoshis)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReserveBalanceError {
+    message: String,
+}
+
+impl ReserveBalanceError {
+    #[must_use]
+    pub fn new(message: impl Into<String>) -> Self {
+        Self { message: message.into() }
+    }
+}
+
+impl std::fmt::Display for ReserveBalanceError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for ReserveBalanceError {}
+
+pub type ReserveBalanceFuture<'a> = std::pin::Pin<
+    Box<dyn std::future::Future<Output = Result<LndBalances, ReserveBalanceError>> + Send + 'a>,
+>;
+
+pub trait ReserveBalance: Send + Sync + 'static {
+    fn reserve_balances(&self) -> ReserveBalanceFuture<'_>;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[must_use]
+pub struct SolvencyEvaluation {
+    pub reserves: LndBalances,
+    pub total_reserves_satoshis: u64,
+    pub solvent: bool,
+    pub deficit_satoshis: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[must_use]
 pub struct SolvencyReport {
     pub keysets: Vec<KeysetSolvency>,
     pub total_outstanding_satoshis: u64,
+    pub paid_unminted_satoshis: u64,
+    pub pending_melt_amount_satoshis: u64,
+    pub pending_melt_fee_reserve_satoshis: u64,
+    pub total_liabilities_satoshis: u64,
     pub ledger_anomalies: Vec<KeysetLedgerAnomaly>,
 }
 
-pub async fn report(database: &database::Pool) -> Result<SolvencyReport, database::Error> {
-    let balances = database
-        .read(async |connection| {
-            database::queries::blind_signatures::outstanding_by_keyset(connection).await
-        })
-        .await?;
+impl SolvencyReport {
+    pub const fn evaluate(&self, reserves: LndBalances) -> SolvencyEvaluation {
+        let total_reserves_satoshis = reserves.total_satoshis();
+        let deficit_satoshis =
+            self.total_liabilities_satoshis.saturating_sub(total_reserves_satoshis);
+        let solvent = self.ledger_anomalies.is_empty()
+            && total_reserves_satoshis >= self.total_liabilities_satoshis;
+        SolvencyEvaluation { reserves, total_reserves_satoshis, solvent, deficit_satoshis }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[must_use]
+pub enum AdminReportOutcome {
+    Reported(SolvencyReport),
+    NoSession,
+    MustChangePassword,
+    Forbidden,
+}
+
+async fn report_in(
+    connection: &mut database::ReadConnection<'_>,
+) -> Result<SolvencyReport, database::Error> {
+    let balances = database::queries::blind_signatures::outstanding_by_keyset(connection).await?;
+    let paid_unminted_satoshis =
+        database::queries::mint_quotes::paid_unminted_satoshis(connection).await?;
+    let pending_melt_amount_satoshis =
+        database::queries::melt_quotes::pending_melt_amount_satoshis(connection).await?;
+    let pending_melt_fee_reserve_satoshis =
+        database::queries::melt_quotes::pending_melt_fee_reserve_satoshis(connection).await?;
     let mut keysets = Vec::with_capacity(balances.len());
     let mut ledger_anomalies = Vec::new();
     let mut total_outstanding_satoshis = 0_u64;
@@ -62,7 +147,51 @@ pub async fn report(database: &database::Pool) -> Result<SolvencyReport, databas
             outstanding_satoshis,
         });
     }
-    Ok(SolvencyReport { keysets, total_outstanding_satoshis, ledger_anomalies })
+    let total_liabilities_satoshis = total_outstanding_satoshis
+        .checked_add(paid_unminted_satoshis)
+        .and_then(|sum| sum.checked_add(pending_melt_amount_satoshis))
+        .and_then(|sum| sum.checked_add(pending_melt_fee_reserve_satoshis))
+        .unwrap_or_else(|| unreachable!("total satoshi liabilities fit in u64"));
+    Ok(SolvencyReport {
+        keysets,
+        total_outstanding_satoshis,
+        paid_unminted_satoshis,
+        pending_melt_amount_satoshis,
+        pending_melt_fee_reserve_satoshis,
+        total_liabilities_satoshis,
+        ledger_anomalies,
+    })
+}
+
+pub async fn report(database: &database::Pool) -> Result<SolvencyReport, database::Error> {
+    database.read(async |connection| report_in(connection).await).await
+}
+
+pub async fn report_for_admin(
+    database: &database::Pool,
+    token: &crate::admin_sessions::Token,
+) -> Result<AdminReportOutcome, database::Error> {
+    let digest = token.digest();
+    database
+        .write(async move |connection| {
+            let Some(admin) = crate::admin_sessions::authenticated(connection, &digest).await?
+            else {
+                return Ok(AdminReportOutcome::NoSession);
+            };
+            let permission = crate::admin_permissions::Permission::GET_SOLVENCY;
+            match crate::admin_permissions::checked(connection, &admin, permission).await? {
+                crate::admin_permissions::Checked::Permitted => {},
+                crate::admin_permissions::Checked::Forbidden => {
+                    return Ok(AdminReportOutcome::Forbidden);
+                },
+                crate::admin_permissions::Checked::MustChangePassword => {
+                    return Ok(AdminReportOutcome::MustChangePassword);
+                },
+            }
+            let report = report_in(connection).await?;
+            Ok(AdminReportOutcome::Reported(report))
+        })
+        .await
 }
 
 #[cfg(test)]
@@ -102,8 +231,145 @@ mod tests {
 
         let report = crate::solvency::report(&setup.database).await.unwrap();
         assert_eq!(report.total_outstanding_satoshis, 8);
+        assert_eq!(report.paid_unminted_satoshis, 0);
+        assert_eq!(report.pending_melt_amount_satoshis, 0);
+        assert_eq!(report.pending_melt_fee_reserve_satoshis, 0);
+        assert_eq!(report.total_liabilities_satoshis, 8);
         assert_eq!(report.keysets.len(), 1);
         assert_eq!(report.keysets[0].outstanding_satoshis, 8);
         assert_eq!(report.ledger_anomalies, Vec::new());
+    }
+
+    #[tokio::test]
+    async fn report_includes_paid_unminted_mint_quotes_and_pending_melt_reserves() {
+        let setup = crate::admin_sessions::tests::setup().await;
+        let keys =
+            std::sync::Arc::new(crate::keysets::MintKeys::new(cashu::testing::seed()).unwrap());
+        let crate::keysets::BootOutcome::CreatedInitial(initial) =
+            crate::keysets::boot(&setup.database, &keys).await.unwrap()
+        else {
+            panic!("expected CreatedInitial");
+        };
+        let derived = keys.active_keyset_for(&initial).unwrap();
+        let amount = database::queries::Denomination::new(16).unwrap();
+        let blinding = cashu::Scalar::from_bytes(&[0x21; cashu::SCALAR_BYTES]).unwrap();
+        let blinded = cashu::blind(b"solvency-quote-secret", &blinding).unwrap();
+        let signed = cashu::sign_with_dleq(derived.secret_key(amount), &blinded).unwrap();
+        let new_signature = database::queries::blind_signatures::NewBlindSignature::new(
+            &initial, blinded, amount, signed,
+        );
+        let batch = database::queries::NonEmptyBatch::try_from_vec(vec![new_signature]).unwrap();
+        setup
+            .database
+            .write(async |connection| {
+                database::queries::blind_signatures::insert_batch(
+                    connection,
+                    &batch,
+                    database::queries::blind_signatures::SignatureQuote::Swap,
+                    None,
+                )
+                .await
+            })
+            .await
+            .unwrap();
+
+        let insert_mint_quotes = "
+            INSERT INTO mint_quotes (
+                quote_sha256, unit, amount, created_at, expires_at, updated_at,
+                request, payment_hash, amount_paid, amount_issued, paid_at, issued_at
+            ) VALUES
+                (decode(repeat('01', 32), 'hex'), 'sat', 100, now(), now() + interval '1 hour',
+                 now(), 'lnbcrt100n1p000000q', decode(repeat('11', 32), 'hex'),
+                 100, 30, now(), NULL),
+                (decode(repeat('02', 32), 'hex'), 'sat', 50, now(), now() + interval '1 hour',
+                 now(), 'lnbcrt50n1p0000002', decode(repeat('12', 32), 'hex'),
+                 50, 50, now(), now()),
+                (decode(repeat('03', 32), 'hex'), 'sat', 25, now(), now() + interval '1 hour',
+                 now(), 'lnbcrt25n1p0000003', decode(repeat('13', 32), 'hex'),
+                 0, 0, NULL, NULL)
+        ";
+        setup.client.execute(insert_mint_quotes, &[]).await.unwrap();
+
+        let insert_melt_quotes = "
+            INSERT INTO melt_quotes (
+                quote_sha256, unit, amount, fee_reserve, request, payment_hash,
+                created_at, expires_at, pending_at, pay_message_id, paid_at, fee_paid,
+                preimage, state_version
+            ) VALUES
+                (decode(repeat('21', 32), 'hex'), 'sat', 200, 15, 'lnbcrt200n1p000000q',
+                 decode(repeat('31', 32), 'hex'), now(), now() + interval '1 hour',
+                 now(), 1, NULL, NULL, NULL, 1),
+                (decode(repeat('22', 32), 'hex'), 'sat', 80, 5, 'lnbcrt80n1p0000002',
+                 decode(repeat('32', 32), 'hex'), now(), now() + interval '1 hour',
+                 NULL, NULL, NULL, NULL, NULL, 0),
+                (decode(repeat('23', 32), 'hex'), 'sat', 60, 4, 'lnbcrt60n1p0000003',
+                 decode(repeat('33', 32), 'hex'), now(), now() + interval '1 hour',
+                 now(), NULL, now(), 2, decode(repeat('43', 32), 'hex'), 2)
+        ";
+        setup.client.execute(insert_melt_quotes, &[]).await.unwrap();
+
+        let report = crate::solvency::report(&setup.database).await.unwrap();
+        assert_eq!(report.total_outstanding_satoshis, 16);
+        assert_eq!(report.paid_unminted_satoshis, 70);
+        assert_eq!(report.pending_melt_amount_satoshis, 200);
+        assert_eq!(report.pending_melt_fee_reserve_satoshis, 15);
+        assert_eq!(report.total_liabilities_satoshis, 16 + 70 + 200 + 15);
+        assert_eq!(report.ledger_anomalies, Vec::new());
+    }
+
+    #[test]
+    fn evaluate_detects_solvent_insolvent_and_ledger_anomalies() {
+        let base_report = crate::solvency::SolvencyReport {
+            keysets: Vec::new(),
+            total_outstanding_satoshis: 100,
+            paid_unminted_satoshis: 50,
+            pending_melt_amount_satoshis: 40,
+            pending_melt_fee_reserve_satoshis: 10,
+            total_liabilities_satoshis: 200,
+            ledger_anomalies: Vec::new(),
+        };
+        let balances = crate::solvency::LndBalances {
+            channel_local_satoshis: 100,
+            channel_pending_open_satoshis: 30,
+            channel_unsettled_satoshis: 20,
+            onchain_confirmed_satoshis: 40,
+            onchain_unconfirmed_satoshis: 15,
+        };
+        assert_eq!(balances.total_satoshis(), 205);
+
+        let solvent = base_report.evaluate(balances);
+        assert!(solvent.solvent);
+        assert_eq!(solvent.total_reserves_satoshis, 205);
+        assert_eq!(solvent.deficit_satoshis, 0);
+
+        let short = crate::solvency::LndBalances {
+            channel_local_satoshis: 150,
+            ..crate::solvency::LndBalances::default()
+        };
+        let insolvent = base_report.evaluate(short);
+        assert!(!insolvent.solvent);
+        assert_eq!(insolvent.total_reserves_satoshis, 150);
+        assert_eq!(insolvent.deficit_satoshis, 50);
+
+        let keyset_id = database::queries::keysets::KeysetIdV2::try_from(
+            cashu::KeysetId::from_hex(
+                "010000000000000000000000000000000000000000000000000000000000000000",
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let anomalous_report = crate::solvency::SolvencyReport {
+            ledger_anomalies: vec![crate::solvency::KeysetLedgerAnomaly {
+                keyset_id,
+                unit: database::queries::keysets::MintUnit::Sat,
+                issued_satoshis: 10,
+                spent_satoshis: 15,
+                excess_spent_satoshis: 5,
+            }],
+            ..base_report
+        };
+        let anomalous = anomalous_report.evaluate(balances);
+        assert!(!anomalous.solvent);
+        assert_eq!(anomalous.deficit_satoshis, 0);
     }
 }

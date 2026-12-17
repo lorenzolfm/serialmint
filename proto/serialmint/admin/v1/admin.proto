@@ -31,6 +31,7 @@ service AdminService {
   rpc ReviveMessage(ReviveMessageRequest) returns (ReviveMessageResponse);
   rpc ListKeysets(ListKeysetsRequest) returns (ListKeysetsResponse);
   rpc ListAdminLogs(ListAdminLogsRequest) returns (ListAdminLogsResponse);
+  rpc GetSolvency(GetSolvencyRequest) returns (GetSolvencyResponse);
 }
 
 message SignInRequest {
@@ -392,4 +393,44 @@ message AdminLog {
 message ListAdminLogsResponse {
   repeated AdminLog logs = 1;
   optional int64 next_after = 2;
+}
+
+message GetSolvencyRequest {}
+
+message KeysetSolvency {
+  string keyset_id = 1;
+  string unit = 2;
+  uint64 issued_satoshis = 3;
+  uint64 spent_satoshis = 4;
+  uint64 outstanding_satoshis = 5;
+}
+
+message KeysetLedgerAnomaly {
+  string keyset_id = 1;
+  string unit = 2;
+  uint64 issued_satoshis = 3;
+  uint64 spent_satoshis = 4;
+  uint64 excess_spent_satoshis = 5;
+}
+
+message LndBalances {
+  uint64 channel_local_satoshis = 1;
+  uint64 channel_pending_open_satoshis = 2;
+  uint64 channel_unsettled_satoshis = 3;
+  uint64 onchain_confirmed_satoshis = 4;
+  uint64 onchain_unconfirmed_satoshis = 5;
+}
+
+message GetSolvencyResponse {
+  repeated KeysetSolvency keysets = 1;
+  repeated KeysetLedgerAnomaly ledger_anomalies = 2;
+  uint64 total_outstanding_satoshis = 3;
+  uint64 paid_unminted_satoshis = 4;
+  uint64 pending_melt_amount_satoshis = 5;
+  uint64 pending_melt_fee_reserve_satoshis = 6;
+  uint64 total_liabilities_satoshis = 7;
+  LndBalances lnd_balances = 8;
+  uint64 total_reserves_satoshis = 9;
+  bool solvent = 10;
+  uint64 deficit_satoshis = 11;
 }

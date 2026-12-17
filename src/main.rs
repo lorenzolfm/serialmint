@@ -96,12 +96,14 @@ async fn serve(
         operator_info,
         telemetry,
     } = settings;
-    let lnd = serialmint::lightning::LndClient::connect_lazy(
-        &lnd_endpoint,
-        &lnd_tls_certificate,
-        lnd_macaroon.into_exposed(),
-    )
-    .map_err(|error| format!("LND: {error}"))?;
+    let lnd = std::sync::Arc::new(
+        serialmint::lightning::LndClient::connect_lazy(
+            &lnd_endpoint,
+            &lnd_tls_certificate,
+            lnd_macaroon.into_exposed(),
+        )
+        .map_err(|error| format!("LND: {error}"))?,
+    );
     let (cipher, indexes, mint_keys) =
         (std::sync::Arc::new(cipher), std::sync::Arc::new(indexes), std::sync::Arc::new(mint_keys));
     let schedule = serialmint::cron::Schedule::new(serialmint::crons::CRONS)
@@ -119,6 +121,8 @@ async fn serve(
     let melt_quote_watch = watches.hub::<features::melt::MeltQuoteWatch>();
     let proof_state_watch = watches.hub::<features::swap::ProofStateWatch>();
     let watches = watches.build();
+    let reserves = std::sync::Arc::clone(&lnd);
+    let reserves: std::sync::Arc<dyn features::solvency::ReserveBalance> = reserves;
     let admin = handlers::grpc::admin::AdminState {
         database: databases.admin.pool(),
         cipher: std::sync::Arc::clone(&cipher),
@@ -130,6 +134,7 @@ async fn serve(
         relying_party: std::sync::Arc::new(relying_party),
         schedule: std::sync::Arc::clone(&schedule),
         outbox_addresses: serialmint::messages::ADDRESSES,
+        reserves,
     };
     let ran = 'ran: {
         let failed = |error: &dyn std::fmt::Display| {
@@ -217,8 +222,7 @@ async fn serve(
         if let Err(error) = lnd_probed {
             break 'ran failed(&format!("LND: {error}"));
         }
-        let lightning: std::sync::Arc<dyn serialmint::lightning::Lightning> =
-            std::sync::Arc::new(lnd);
+        let lightning: std::sync::Arc<dyn serialmint::lightning::Lightning> = lnd;
         let lnd_node_info = tokio::select! {
             biased;
             signal = signals.next() => {

@@ -1053,3 +1053,19 @@ extern "SQL" {
         needle: diesel::sql_types::BigInt,
     ) -> diesel::sql_types::Integer;
 }
+
+mod solvency_sql {
+    #[diesel::expression::functions::declare_sql_function]
+    extern "SQL" {
+        fn paid_unminted_satoshis() -> diesel::sql_types::BigInt;
+    }
+}
+
+pub async fn paid_unminted_satoshis(
+    connection: &mut crate::ReadConnection<'_>,
+) -> Result<u64, crate::Error> {
+    let total: i64 =
+        diesel::select(solvency_sql::paid_unminted_satoshis()).load_one(connection).await?;
+    Ok(u64::try_from(total)
+        .unwrap_or_else(|_| unreachable!("SUM of positive paid-unminted delta is non-negative")))
+}

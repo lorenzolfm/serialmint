@@ -253,6 +253,13 @@ impl Kept for crate::proto::admin::ListAdminLogsRequest {
     }
 }
 
+impl Kept for crate::proto::admin::GetSolvencyRequest {
+    fn kept(&self) -> Self {
+        let Self {} = self;
+        Self {}
+    }
+}
+
 fn redact_message<M: Kept + Default>(body: &[u8]) -> Option<Vec<u8>> {
     M::decode(body).ok().map(|message| message.kept().encode_to_vec())
 }
@@ -327,7 +334,8 @@ pub(crate) fn redact_logged_body(
         | features::admin_permissions::Rpc::ListPasskeys
         | features::admin_permissions::Rpc::BeginPasskeySignIn
         | features::admin_permissions::Rpc::BeginPasskeyStepUp
-        | features::admin_permissions::Rpc::ListKeysets => None,
+        | features::admin_permissions::Rpc::ListKeysets
+        | features::admin_permissions::Rpc::GetSolvency => None,
     };
     match redacted {
         Some(bytes) if !contains_bearer_token(&bytes) => bytes,

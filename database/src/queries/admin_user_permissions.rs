@@ -44,10 +44,11 @@ pub enum PermissionMethod {
     ReviveMessage,
     ListKeysets,
     ListAdminLogs,
+    GetSolvency,
 }
 
 impl PermissionMethod {
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 12] = [
         Self::GrantPermission,
         Self::RevokePermission,
         Self::ListPermissions,
@@ -59,6 +60,7 @@ impl PermissionMethod {
         Self::ReviveMessage,
         Self::ListKeysets,
         Self::ListAdminLogs,
+        Self::GetSolvency,
     ];
 
     #[must_use]
@@ -75,6 +77,7 @@ impl PermissionMethod {
             Self::ReviveMessage => "ReviveMessage",
             Self::ListKeysets => "ListKeysets",
             Self::ListAdminLogs => "ListAdminLogs",
+            Self::GetSolvency => "GetSolvency",
         }
     }
 
