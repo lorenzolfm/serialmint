@@ -1,4 +1,5 @@
 use base64::Engine as _;
+use bitcoin::hex::DisplayHex as _;
 
 #[expect(
     clippy::allow_attributes,
@@ -74,6 +75,7 @@ f6E36rjhkuCE5yUgMCAH2r7qKuTLr+X/9g==
 ";
 
 const ALL_PERMISSIONS: &[(&str, &str)] = &[
+    ("macaroon", "read"),
     ("info", "read"),
     ("invoices", "read"),
     ("invoices", "write"),
@@ -168,14 +170,15 @@ impl lnrpc::lightning_server::Lightning for Service {
         &self,
         request: tonic::Request<lnrpc::CheckMacPermRequest>,
     ) -> Result<tonic::Response<lnrpc::CheckMacPermResponse>, tonic::Status> {
-        let actual = request.metadata().get("macaroon").and_then(|value| value.to_str().ok());
-        if actual != Some(self.expected_macaroon.as_str()) {
-            return Err(tonic::Status::unauthenticated("invalid macaroon"));
-        }
+        self.check_auth(&request, "macaroon", "read")?;
         let inner = request.into_inner();
-        let valid =
-            inner.permissions.iter().all(|perm| self.has_permission(&perm.entity, &perm.action));
-        Ok(tonic::Response::new(lnrpc::CheckMacPermResponse { valid }))
+        if inner.macaroon.as_slice().to_lower_hex_string() != self.expected_macaroon {
+            return Err(tonic::Status::invalid_argument("wrong macaroon body"));
+        }
+        if !inner.permissions.iter().all(|perm| self.has_permission(&perm.entity, &perm.action)) {
+            return Err(tonic::Status::invalid_argument("permission denied"));
+        }
+        Ok(tonic::Response::new(lnrpc::CheckMacPermResponse { valid: true }))
     }
 }
 

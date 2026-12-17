@@ -183,7 +183,7 @@ impl Ended {
     }
 }
 
-fn command(
+pub(super) fn command(
     name: &str,
     database_url: &str,
     lnd: Option<&crate::lnd::MockLnd>,

@@ -280,6 +280,9 @@ impl LndTlsCertificate {
     }
 
     pub fn validity(&self) -> Result<CertificateValidity, CertificateValidityError> {
+        let parsed = rustls::server::ParsedCertificate::try_from(self.der())
+            .map_err(|_| CertificateValidityError::InvalidDer)?;
+        assert!(!parsed.subject_public_key_info().is_empty());
         parse_certificate_validity(self.der.as_ref())
     }
 }
@@ -302,7 +305,7 @@ fn read_der_tlv(input: &[u8]) -> Result<(u8, &[u8], &[u8]), CertificateValidityE
         let mut len: usize = 0;
         for &byte in len_bytes {
             len = len
-                .checked_shl(8)
+                .checked_mul(256)
                 .and_then(|shifted| shifted.checked_add(usize::from(byte)))
                 .ok_or(CertificateValidityError::InvalidDer)?;
         }
@@ -924,9 +927,7 @@ impl rustls::client::danger::ServerCertVerifier for PinnedCertificateVerifier {
     ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
         assert!(!self.pinned.der().is_empty());
         if end_entity.as_ref() == self.pinned.der().as_ref() {
-            let parsed = rustls::server::ParsedCertificate::try_from(end_entity)?;
-            assert!(!parsed.subject_public_key_info().is_empty());
-            let validity = parse_certificate_validity(end_entity.as_ref()).map_err(|_| {
+            let validity = self.pinned.validity().map_err(|_| {
                 rustls::Error::InvalidCertificate(rustls::CertificateError::BadEncoding)
             })?;
             let now_seconds = i64::try_from(now.as_secs()).map_err(|_| {
@@ -1013,7 +1014,7 @@ impl LndClient {
         Ok(Self { channel, macaroon })
     }
 
-    pub async fn probe(&self) -> Result<(), LightningError> {
+    pub async fn probe(&self) -> Result<features::melt::LightningNodeInfo, LightningError> {
         let mut client = lnrpc::lightning_client::LightningClient::new(self.channel.clone());
         let request = self.unary_request(
             lnrpc::ListInvoiceRequest {
@@ -1037,14 +1038,7 @@ impl LndClient {
         }
         assert!(response.invoices.len() <= 1);
 
-        let info_request = self.unary_request(lnrpc::GetInfoRequest {}, UNARY_RPC_TIMEOUT);
-        let info_response = tokio::time::timeout(PROBE_TIMEOUT, client.get_info(info_request))
-            .await
-            .map_err(|_| LightningError::Rpc("GetInfo probe timed out".to_owned()))?
-            .map_err(|status| probe_rpc_error("GetInfo", "info:read", &status))?
-            .into_inner();
-        parse_node_info(&info_response).map(|_| ())?;
-
+        let node_info = self.node_info().await?;
         let balance_request =
             self.unary_request(lnrpc::ChannelBalanceRequest {}, UNARY_RPC_TIMEOUT);
         let balance_response =
@@ -1059,16 +1053,22 @@ impl LndClient {
             ));
         }
 
-        self.check_macaroon_permissions(&mut client).await?;
-        Ok(())
+        let permissions = self.check_macaroon_permissions(&mut client);
+        tokio::time::timeout(PROBE_TIMEOUT, permissions).await.map_err(|_| {
+            LightningError::Rpc("CheckMacaroonPermissions probe timed out".to_owned())
+        })??;
+        Ok(node_info)
     }
 
-    async fn check_macaroon_permissions(
+    async fn check_permissions(
         &self,
         client: &mut lnrpc::lightning_client::LightningClient<tonic::transport::Channel>,
-    ) -> Result<(), LightningError> {
-        let macaroon_bytes = self.macaroon.to_bytes();
-        let all_permissions = REQUIRED_MACAROON_PERMISSIONS
+        macaroon: &[u8],
+        scopes: &[(&str, &str)],
+    ) -> Result<bool, LightningError> {
+        assert_ne!(scopes, []);
+        assert!(scopes.len() <= REQUIRED_MACAROON_PERMISSIONS.len());
+        let permissions = scopes
             .iter()
             .map(|&(entity, action)| lnrpc::MacaroonPermission {
                 entity: entity.to_owned(),
@@ -1077,45 +1077,34 @@ impl LndClient {
             .collect();
         let request = self.unary_request(
             lnrpc::CheckMacPermRequest {
-                macaroon: macaroon_bytes.to_vec(),
-                permissions: all_permissions,
+                macaroon: macaroon.to_vec(),
+                permissions,
                 full_method: String::new(),
             },
             UNARY_RPC_TIMEOUT,
         );
-        let response =
-            tokio::time::timeout(PROBE_TIMEOUT, client.check_macaroon_permissions(request))
-                .await
-                .map_err(|_| {
-                    LightningError::Rpc("CheckMacaroonPermissions probe timed out".to_owned())
-                })?
-                .map_err(|status| LightningError::Rpc(status.to_string()))?
-                .into_inner();
-        if response.valid {
+        match client.check_macaroon_permissions(request).await {
+            Ok(response) => Ok(response.into_inner().valid),
+            Err(status) if status.code() == tonic::Code::InvalidArgument => Ok(false),
+            Err(status) => Err(probe_rpc_error(
+                "CheckMacaroonPermissions",
+                "uri:/lnrpc.Lightning/CheckMacaroonPermissions or macaroon:read",
+                &status,
+            )),
+        }
+    }
+
+    async fn check_macaroon_permissions(
+        &self,
+        client: &mut lnrpc::lightning_client::LightningClient<tonic::transport::Channel>,
+    ) -> Result<(), LightningError> {
+        let macaroon = self.macaroon.to_bytes();
+        if self.check_permissions(client, &macaroon, &REQUIRED_MACAROON_PERMISSIONS).await? {
             return Ok(());
         }
         let mut missing = Vec::new();
         for &(entity, action) in &REQUIRED_MACAROON_PERMISSIONS {
-            let single = self.unary_request(
-                lnrpc::CheckMacPermRequest {
-                    macaroon: macaroon_bytes.to_vec(),
-                    permissions: vec![lnrpc::MacaroonPermission {
-                        entity: entity.to_owned(),
-                        action: action.to_owned(),
-                    }],
-                    full_method: String::new(),
-                },
-                UNARY_RPC_TIMEOUT,
-            );
-            let checked =
-                tokio::time::timeout(PROBE_TIMEOUT, client.check_macaroon_permissions(single))
-                    .await
-                    .map_err(|_| {
-                        LightningError::Rpc("CheckMacaroonPermissions probe timed out".to_owned())
-                    })?
-                    .map_err(|status| LightningError::Rpc(status.to_string()))?
-                    .into_inner();
-            if !checked.valid {
+            if !self.check_permissions(client, &macaroon, &[(entity, action)]).await? {
                 missing.push(format!("{entity}:{action}"));
             }
         }
@@ -1718,7 +1707,7 @@ impl Lightning for LndClient {
             let response = tokio::time::timeout(PROBE_TIMEOUT, client.get_info(request))
                 .await
                 .map_err(|_| LightningError::Rpc("GetInfo timed out".to_owned()))?
-                .map_err(|status| LightningError::Rpc(status.to_string()))?
+                .map_err(|status| probe_rpc_error("GetInfo", "info:read", &status))?
                 .into_inner();
             parse_node_info(&response)
         })
@@ -1730,12 +1719,12 @@ const fn is_permanent_pay_rejection(code: tonic::Code) -> bool {
 }
 
 fn probe_rpc_error(rpc: &str, scope: &str, status: &tonic::Status) -> LightningError {
-    if status.code() == tonic::Code::PermissionDenied {
-        return LightningError::InvalidConfiguration(format!(
-            "{rpc} probe denied (missing required LND permission {scope}): {status}"
-        ));
+    let code = status.code();
+    let message = format!("{rpc} probe failed ({code}, requires {scope})");
+    if code == tonic::Code::PermissionDenied {
+        return LightningError::InvalidConfiguration(message);
     }
-    LightningError::Rpc(status.to_string())
+    LightningError::Rpc(message)
 }
 
 fn parse_node_info(
@@ -1758,10 +1747,7 @@ fn parse_node_info(
         }
         let parsed = features::melt::LightningNetwork::from_lnd_chain(&chain.chain, &chain.network)
             .ok_or_else(|| {
-                LightningError::InvalidResponse(format!(
-                    "GetInfo unsupported bitcoin network: {}",
-                    chain.network
-                ))
+                LightningError::InvalidResponse("GetInfo unsupported bitcoin network".to_owned())
             })?;
         if network.replace(parsed).is_some() {
             return Err(LightningError::InvalidResponse(
@@ -4724,6 +4710,14 @@ AwEHoUQDQgAEdoiNJIOwyB1JK2w/hc4W75Pv9Vf5YWEmJM2jeOw4q1LwP8ifCQNa
             crate::lightning::read_der_tlv(&[0x30, 0x80, 0x00]),
             Err(crate::lightning::CertificateValidityError::InvalidDer)
         );
+        let mut overflow = vec![0x04, 0x89, 1];
+        overflow.extend([0; 7]);
+        overflow.push(128);
+        overflow.extend([0; 128]);
+        assert_eq!(
+            crate::lightning::read_der_tlv(&overflow),
+            Err(crate::lightning::CertificateValidityError::InvalidDer)
+        );
         let mut non_minimal_127 = vec![0x04, 0x81, 0x7f];
         non_minimal_127.extend(std::iter::repeat_n(0xaa, 127));
         assert_eq!(
@@ -4779,6 +4773,11 @@ AwEHoUQDQgAEdoiNJIOwyB1JK2w/hc4W75Pv9Vf5YWEmJM2jeOw4q1LwP8ifCQNa
         );
 
         let v1_equal = build_der_cert(false, (0x17, b"250101000000Z"), (0x18, b"20250101000000Z"));
+        let incomplete = crate::lightning::LndTlsCertificate { der: v1_equal.clone().into() };
+        assert_eq!(
+            incomplete.validity(),
+            Err(crate::lightning::CertificateValidityError::InvalidDer)
+        );
         let parsed_v1 = crate::lightning::parse_certificate_validity(&v1_equal).unwrap();
         assert_eq!(parsed_v1.not_before, parsed_v1.not_after);
 
@@ -4811,6 +4810,17 @@ AwEHoUQDQgAEdoiNJIOwyB1JK2w/hc4W75Pv9Vf5YWEmJM2jeOw4q1LwP8ifCQNa
 
     #[tokio::test]
     async fn probe_rejects_readonly_and_invoice_macaroons_naming_missing_scopes() {
+        for code in [tonic::Code::Unknown, tonic::Code::PermissionDenied] {
+            let status = tonic::Status::new(code, "echoed deadbeef");
+            let error = crate::lightning::probe_rpc_error(
+                "CheckMacaroonPermissions",
+                "macaroon:read",
+                &status,
+            );
+            let message = error.to_string();
+            assert!(message.contains("macaroon:read"), "{message}");
+            assert!(!message.contains("deadbeef"), "{message}");
+        }
         let mut readonly_mock =
             MockLnd::new(std::sync::Arc::new(std::sync::Mutex::new(Vec::new())));
         readonly_mock.granted_permissions = vec![

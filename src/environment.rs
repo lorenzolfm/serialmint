@@ -6,7 +6,19 @@ const SIGNAL_HEADERS: [&str; 3] = [
     "OTEL_EXPORTER_OTLP_METRICS_HEADERS",
 ];
 
-const TRACKED: &str = include_str!("../.env");
+static TRACKED_KEYS: std::sync::LazyLock<Vec<zeroize::Zeroizing<String>>> =
+    std::sync::LazyLock::new(|| {
+        let tracked = parse(SettingsFile::Base, include_str!("../.env"))
+            .unwrap_or_else(|_| unreachable!("the embedded .env is checked by the settings tests"));
+        tracked
+            .into_iter()
+            .filter(|(name, _)| {
+                name.starts_with("CIPHER_KEY_")
+                    || matches!(name.as_str(), "BLIND_INDEX_KEY" | "MINT_SEED" | "LND_MACAROON")
+            })
+            .map(|(_, value)| value)
+            .collect()
+    });
 
 const FILE_BYTES_MAX: u16 = u16::MAX;
 
@@ -50,6 +62,7 @@ pub(crate) struct DoctorSettings {
     pub(crate) database_pools: Option<crate::databases::PoolSizes>,
     pub(crate) cipher: Option<seal::Cipher>,
     pub(crate) indexes: Option<blind_index::Indexes>,
+    pub(crate) mint_keys: Option<features::keysets::MintKeys>,
     pub(crate) lnd_endpoint: Option<serialmint::lightning::LndEndpoint>,
     pub(crate) lnd_tls_certificate: Option<serialmint::lightning::LndTlsCertificate>,
     pub(crate) lnd_macaroon: Option<Secret<serialmint::lightning::LndMacaroon>>,
@@ -193,6 +206,7 @@ impl DoctorSettings {
                 database_pools: None,
                 cipher: None,
                 indexes: None,
+                mint_keys: None,
                 lnd_endpoint: None,
                 lnd_tls_certificate: None,
                 lnd_macaroon: None,
@@ -209,6 +223,7 @@ impl DoctorSettings {
             database_pools: parsed.database_pools,
             cipher: parsed.cipher,
             indexes: parsed.indexes,
+            mint_keys: parsed.mint_keys,
             lnd_endpoint: parsed.lnd_endpoint,
             lnd_tls_certificate: parsed.lnd_tls_certificate,
             lnd_macaroon: parsed.lnd_macaroon,
@@ -266,7 +281,8 @@ fn parse_server_sources<P: Process>(mut sources: Sources<P>) -> ParsedServerSour
     let lnd_endpoint = errors
         .collect(sources.secret::<serialmint::lightning::LndEndpoint>("LND_ENDPOINT"))
         .map(Secret::into_exposed);
-    let lnd_tls_certificate = errors.collect(sources.parse("LND_TLS_CERT"));
+    let lnd_tls_certificate =
+        errors.collect(sources.secret("LND_TLS_CERT")).map(Secret::into_exposed);
     let lnd_macaroon = errors.collect(sources.key("LND_MACAROON"));
     let drain_window = errors.collect(sources.parse("DRAIN_SECONDS"));
     let migrate_wait = errors.collect(sources.parse("MIGRATE_WAIT_SECONDS"));
@@ -478,7 +494,6 @@ impl Public for telemetry::LogsExporter {}
 impl Public for crate::shutdown::DrainWindow {}
 impl Public for crate::migrate::MigrateWait {}
 impl Public for handlers::grpc::admin::floor::ErrorFloor {}
-impl Public for serialmint::lightning::LndTlsCertificate {}
 
 pub(crate) struct Secret<T>(T);
 
@@ -529,6 +544,7 @@ const _: fn(&Settings, &AdminCreateSettings, &AdminSettings, &DoctorSettings, &E
             database_pools: _,
             cipher: doctor_cipher,
             indexes: doctor_indexes,
+            mint_keys: doctor_mint_keys,
             lnd_endpoint: _,
             lnd_tls_certificate: _,
             lnd_macaroon: doctor_lnd_macaroon,
@@ -552,6 +568,9 @@ const _: fn(&Settings, &AdminCreateSettings, &AdminSettings, &DoctorSettings, &E
         }
         if let Some(indexes) = doctor_indexes {
             wipes(indexes);
+        }
+        if let Some(mint_keys) = doctor_mint_keys {
+            wipes(mint_keys);
         }
         if let Some(macaroon) = doctor_lnd_macaroon {
             wipes(macaroon);
@@ -610,9 +629,7 @@ impl<P: Process> Sources<P> {
         key: &str,
     ) -> Result<Secret<T>, String> {
         let value = self.take(key)?;
-        if !self.allow_tracked_dev_keys
-            && parse(SettingsFile::Base, TRACKED)?.get(key) == Some(&value)
-        {
+        if !self.allow_tracked_dev_keys && TRACKED_KEYS.contains(&value) {
             return Err(format!(
                 "{key}: the public key that {} tracks, where a deployment sets its own",
                 SettingsFile::Base
@@ -1431,6 +1448,23 @@ D=postgres://host/db?options=-c%20x=y
         assert_eq!(error, "PORT: invalid digit found in string");
         let read = sources.secret::<String>("URL").unwrap();
         assert_eq!(format!("{read:?}"), "Secret(..)");
+    }
+
+    #[test]
+    fn tracked_keys_are_public_even_when_assigned_to_a_different_setting() {
+        let tracked = files(include_str!("../.env"));
+        for (key, other) in [
+            ("CIPHER_KEY_TOTP", "CIPHER_KEY_REGULAR"),
+            ("MINT_SEED", "BLIND_INDEX_KEY"),
+            ("BLIND_INDEX_KEY", "MINT_SEED"),
+        ] {
+            let value = tracked[other].value.as_str();
+            let pairs = [(key, value)];
+            let mut sources = crate::environment::Sources::new(files(""), process(&pairs));
+            let error = sources.key::<String>(key).unwrap_err();
+            assert!(error.contains("public key"), "{error}");
+            assert!(!error.contains(value));
+        }
     }
 
     #[test]

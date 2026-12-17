@@ -2,9 +2,9 @@ const EXPIRY_WARNING_WINDOW: time::Duration = time::Duration::days(30);
 
 const MIGRATIONS_WAIT_MAX: std::time::Duration = std::time::Duration::from_secs(5);
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize)]
 #[serde(rename_all = "lowercase")]
-pub(crate) enum CheckStatus {
+enum CheckStatus {
     Pass,
     Warn,
     Fail,
@@ -21,29 +21,19 @@ impl CheckStatus {
 }
 
 #[derive(Debug, PartialEq, Eq, serde::Serialize)]
-pub(crate) struct CheckResult {
-    pub(crate) name: &'static str,
-    pub(crate) status: CheckStatus,
-    pub(crate) detail: String,
+struct CheckResult {
+    name: &'static str,
+    status: CheckStatus,
+    detail: String,
 }
 
-#[derive(Debug, PartialEq, Eq, serde::Serialize)]
-pub(crate) struct DoctorReport {
-    pub(crate) ok: bool,
-    pub(crate) status: CheckStatus,
-    pub(crate) checks: Vec<CheckResult>,
+struct DoctorReport {
+    checks: [CheckResult; 7],
 }
 
 impl DoctorReport {
-    fn from_checks(checks: Vec<CheckResult>) -> Self {
-        let status = if checks.iter().any(|check| check.status == CheckStatus::Fail) {
-            CheckStatus::Fail
-        } else if checks.iter().any(|check| check.status == CheckStatus::Warn) {
-            CheckStatus::Warn
-        } else {
-            CheckStatus::Pass
-        };
-        Self { ok: status != CheckStatus::Fail, status, checks }
+    fn status(&self) -> CheckStatus {
+        self.checks.iter().map(|check| check.status).fold(CheckStatus::Pass, CheckStatus::max)
     }
 
     fn write_text(&self, out: &mut impl std::io::Write) -> std::io::Result<()> {
@@ -54,8 +44,16 @@ impl DoctorReport {
     }
 
     fn write_json(&self, out: &mut impl std::io::Write) -> Result<(), String> {
-        let json =
-            serde_json::to_string_pretty(self).map_err(|error| format!("doctor json: {error}"))?;
+        #[derive(serde::Serialize)]
+        struct JsonReport<'a> {
+            ok: bool,
+            status: CheckStatus,
+            checks: &'a [CheckResult],
+        }
+        let status = self.status();
+        let report = JsonReport { ok: status != CheckStatus::Fail, status, checks: &self.checks };
+        let json = serde_json::to_string_pretty(&report)
+            .map_err(|error| format!("doctor json: {error}"))?;
         writeln!(out, "{json}")
             .and_then(|()| out.flush())
             .map_err(|error| format!("stdout: {error}"))
@@ -64,24 +62,21 @@ impl DoctorReport {
 
 pub(crate) async fn run(json: bool) -> Result<std::process::ExitCode, String> {
     let settings = crate::environment::DoctorSettings::read();
-    let report = evaluate(settings, serialmint::clock::now_utc()).await;
+    let report = evaluate(settings).await;
     let mut out = std::io::stdout().lock();
     if json {
         report.write_json(&mut out)?;
     } else {
         report.write_text(&mut out).map_err(|error| format!("stdout: {error}"))?;
     }
-    if report.status == CheckStatus::Fail {
+    if report.status() == CheckStatus::Fail {
         Ok(std::process::ExitCode::FAILURE)
     } else {
         Ok(std::process::ExitCode::SUCCESS)
     }
 }
 
-async fn evaluate(
-    settings: crate::environment::DoctorSettings,
-    now: time::OffsetDateTime,
-) -> DoctorReport {
+async fn evaluate(settings: crate::environment::DoctorSettings) -> DoctorReport {
     let crate::environment::DoctorSettings {
         errors,
         allow_tracked_dev_keys,
@@ -89,51 +84,41 @@ async fn evaluate(
         database_pools,
         cipher,
         indexes,
+        mint_keys,
         lnd_endpoint,
         lnd_tls_certificate,
         lnd_macaroon,
     } = settings;
 
-    let mut checks = Vec::with_capacity(7);
-    checks.push(check_environment(&errors, allow_tracked_dev_keys));
-    checks.push(check_cron_and_outbox());
-
-    if let Some(database_url) = database_url {
+    let environment = check_environment(&errors, allow_tracked_dev_keys);
+    let registrations = check_cron_and_outbox();
+    let [capacity, migrations, keys] = if let Some(database_url) = database_url {
         let (database, close_pool) =
             database_runtime::Database::build(database_url.expose(), crate::databases::COMMAND);
         let (sessions, close_sessions) = database_runtime::Sessions::new(database_url.expose());
         drop(database_url);
 
-        checks.push(check_postgres_capacity(&sessions, database_pools.as_ref()).await);
-        checks.push(check_migrations(&sessions).await);
-        checks.push(check_encryption_keys(&database, cipher.as_ref(), indexes.as_ref()).await);
-
+        let results = [
+            check_postgres_capacity(&sessions, database_pools.as_ref()).await,
+            check_migrations(&sessions).await,
+            check_encryption_keys(&database, cipher.as_ref(), indexes.as_ref(), mint_keys.as_ref())
+                .await,
+        ];
         close_pool.close();
         close_sessions.close();
+        results
     } else {
-        checks.push(CheckResult {
-            name: "postgres_capacity",
+        ["postgres_capacity", "migrations", "encryption_keys"].map(|name| CheckResult {
+            name,
             status: CheckStatus::Fail,
             detail: "skipped: DATABASE_URL is missing or invalid".to_owned(),
-        });
-        checks.push(CheckResult {
-            name: "migrations",
-            status: CheckStatus::Fail,
-            detail: "skipped: DATABASE_URL is missing or invalid".to_owned(),
-        });
-        checks.push(CheckResult {
-            name: "encryption_keys",
-            status: CheckStatus::Fail,
-            detail: "skipped: DATABASE_URL is missing or invalid".to_owned(),
-        });
-    }
+        })
+    };
 
-    checks.push(check_lnd_tls_certificate(lnd_tls_certificate.as_ref(), now));
-    checks.push(
-        check_lnd_probe(lnd_endpoint.as_ref(), lnd_tls_certificate.as_ref(), lnd_macaroon).await,
-    );
-
-    DoctorReport::from_checks(checks)
+    let certificate = lnd_tls_certificate.as_ref();
+    let tls = check_lnd_tls_certificate(certificate, serialmint::clock::now_utc());
+    let lnd = check_lnd_probe(lnd_endpoint.as_ref(), certificate, lnd_macaroon).await;
+    DoctorReport { checks: [environment, registrations, capacity, migrations, keys, tls, lnd] }
 }
 
 fn check_environment(errors: &[String], allow_tracked_dev_keys: bool) -> CheckResult {
@@ -245,19 +230,35 @@ async fn check_encryption_keys(
     database: &database_runtime::Database,
     cipher: Option<&seal::Cipher>,
     indexes: Option<&blind_index::Indexes>,
+    mint_keys: Option<&features::keysets::MintKeys>,
 ) -> CheckResult {
-    let (Some(cipher), Some(indexes)) = (cipher, indexes) else {
+    let (Some(cipher), Some(indexes), Some(mint_keys)) = (cipher, indexes, mint_keys) else {
         return CheckResult {
             name: "encryption_keys",
             status: CheckStatus::Fail,
-            detail: "skipped: CIPHER_KEY_* or BLIND_INDEX_KEY is missing or invalid".to_owned(),
+            detail: "skipped: missing or invalid CIPHER_KEY_*, BLIND_INDEX_KEY or MINT_SEED"
+                .to_owned(),
         };
     };
-    match crate::keys::inspect(database, cipher, indexes).await {
+    let inspection = crate::keys::inspect(database, cipher, indexes, mint_keys);
+    let Ok(result) = tokio::time::timeout(database_runtime::TRANSACTION_TIMEOUT, inspection).await
+    else {
+        return CheckResult {
+            name: "encryption_keys",
+            status: CheckStatus::Fail,
+            detail: "database key inspection timed out".to_owned(),
+        };
+    };
+    match result {
         Ok(crate::keys::Inspected::Matched) => CheckResult {
             name: "encryption_keys",
             status: CheckStatus::Pass,
-            detail: "encryption and blind-index keys match database".to_owned(),
+            detail: "encryption keys, blind-index key and mint seed match database".to_owned(),
+        },
+        Ok(crate::keys::Inspected::NoKeysets) => CheckResult {
+            name: "encryption_keys",
+            status: CheckStatus::Warn,
+            detail: "no mint keysets recorded yet to verify MINT_SEED".to_owned(),
         },
         Ok(crate::keys::Inspected::Uninitialized) => CheckResult {
             name: "encryption_keys",
@@ -293,14 +294,14 @@ fn check_lnd_tls_certificate(
             };
         },
     };
-    if now < validity.not_before {
+    if now.unix_timestamp() < validity.not_before.unix_timestamp() {
         return CheckResult {
             name: "lnd_tls_certificate",
             status: CheckStatus::Fail,
             detail: format!("certificate is not valid until {}", format_utc(validity.not_before)),
         };
     }
-    if now > validity.not_after {
+    if now.unix_timestamp() > validity.not_after.unix_timestamp() {
         return CheckResult {
             name: "lnd_tls_certificate",
             status: CheckStatus::Fail,
@@ -355,7 +356,7 @@ async fn check_lnd_probe(
         },
     };
     match client.probe().await {
-        Ok(()) => CheckResult {
+        Ok(_) => CheckResult {
             name: "lnd_probe",
             status: CheckStatus::Pass,
             detail: "LND reachable and macaroon has all required permissions".to_owned(),
@@ -418,6 +419,12 @@ olkbfWkBjr3YAr4CIQD0rAqMtNNuA77AXRtPtbWz1IBQtBs9ihqjzFU6P0vIVg==
         assert_eq!(at_end.status, crate::doctor::CheckStatus::Warn, "{at_end:?}");
         assert!(at_end.detail.contains("2049-12-31T23:59:59Z"), "{at_end:?}");
 
+        let final_second = crate::doctor::check_lnd_tls_certificate(
+            Some(&cert),
+            validity.not_after + time::Duration::milliseconds(999),
+        );
+        assert_eq!(final_second.status, crate::doctor::CheckStatus::Warn);
+
         let expired = crate::doctor::check_lnd_tls_certificate(
             Some(&cert),
             validity.not_after + time::Duration::seconds(1),
@@ -431,7 +438,10 @@ olkbfWkBjr3YAr4CIQD0rAqMtNNuA77AXRtPtbWz1IBQtBs9ihqjzFU6P0vIVg==
         );
         assert_eq!(not_yet.status, crate::doctor::CheckStatus::Fail, "{not_yet:?}");
         assert!(not_yet.detail.contains("not valid until 2020-01-01T00:00:00Z"), "{not_yet:?}");
+    }
 
+    #[test]
+    fn migration_results_distinguish_pending_from_unavailable() {
         let pass_mig = crate::doctor::migrations_check_result(Ok::<_, &str>(Vec::new()));
         assert_eq!(pass_mig.status, crate::doctor::CheckStatus::Pass);
         let pending_mig = crate::doctor::migrations_check_result(Ok::<_, &str>(vec![
@@ -446,44 +456,20 @@ olkbfWkBjr3YAr4CIQD0rAqMtNNuA77AXRtPtbWz1IBQtBs9ihqjzFU6P0vIVg==
 
     #[test]
     fn report_status_aggregates_and_serializes_as_text_and_json() {
-        let pass_report =
-            crate::doctor::DoctorReport::from_checks(vec![crate::doctor::CheckResult {
+        let mut report = crate::doctor::DoctorReport {
+            checks: std::array::from_fn(|_| crate::doctor::CheckResult {
                 name: "environment",
                 status: crate::doctor::CheckStatus::Pass,
                 detail: "ok".to_owned(),
-            }]);
-        assert_eq!(pass_report.status, crate::doctor::CheckStatus::Pass);
-        assert!(pass_report.ok);
-
-        let fail_report = crate::doctor::DoctorReport::from_checks(vec![
-            crate::doctor::CheckResult {
-                name: "environment",
-                status: crate::doctor::CheckStatus::Pass,
-                detail: "ok".to_owned(),
-            },
-            crate::doctor::CheckResult {
-                name: "lnd_probe",
-                status: crate::doctor::CheckStatus::Fail,
-                detail: "unreachable".to_owned(),
-            },
-        ]);
-        assert_eq!(fail_report.status, crate::doctor::CheckStatus::Fail);
-        assert!(!fail_report.ok);
-
-        let report = crate::doctor::DoctorReport::from_checks(vec![
-            crate::doctor::CheckResult {
-                name: "environment",
-                status: crate::doctor::CheckStatus::Pass,
-                detail: "ok".to_owned(),
-            },
-            crate::doctor::CheckResult {
-                name: "lnd_tls_certificate",
-                status: crate::doctor::CheckStatus::Warn,
-                detail: "expires soon".to_owned(),
-            },
-        ]);
-        assert_eq!(report.status, crate::doctor::CheckStatus::Warn);
-        assert!(report.ok);
+            }),
+        };
+        assert_eq!(report.status(), crate::doctor::CheckStatus::Pass);
+        report.checks[1] = crate::doctor::CheckResult {
+            name: "lnd_tls_certificate",
+            status: crate::doctor::CheckStatus::Warn,
+            detail: "expires soon".to_owned(),
+        };
+        assert_eq!(report.status(), crate::doctor::CheckStatus::Warn);
 
         let mut text = Vec::new();
         report.write_text(&mut text).unwrap();
@@ -497,5 +483,14 @@ olkbfWkBjr3YAr4CIQD0rAqMtNNuA77AXRtPtbWz1IBQtBs9ihqjzFU6P0vIVg==
         assert_eq!(parsed["status"], "warn");
         assert_eq!(parsed["checks"][0]["name"], "environment");
         assert_eq!(parsed["checks"][1]["status"], "warn");
+        assert_eq!(parsed["ok"], true);
+
+        report.checks[0].status = crate::doctor::CheckStatus::Fail;
+        assert_eq!(report.status(), crate::doctor::CheckStatus::Fail);
+        json.clear();
+        report.write_json(&mut json).unwrap();
+        let parsed: serde_json::Value = serde_json::from_slice(&json).unwrap();
+        assert_eq!(parsed["status"], "fail");
+        assert_eq!(parsed["ok"], false);
     }
 }

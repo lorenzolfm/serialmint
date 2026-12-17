@@ -554,6 +554,27 @@ async fn a_mint_seed_other_than_the_databases_stops_the_boot() {
     let said = "MINT_SEED: keyset (sat, index 0) in database has id ";
     assert!(ended.stdout.contains(said), "{}", ended.stdout);
     assert!(!ended.stdout.contains(other[0].1), "{}", ended.stdout);
+
+    let lnd = lnd::MockLnd::start(LND_MACAROON.1).await;
+    for (overrides, expected) in [(&other[..], "fail"), (&[][..], "pass")] {
+        let output = tokio::time::timeout(
+            WAIT_MAX,
+            booted::command("doctor_mint_seed", test_database.url(), Some(&lnd), overrides)
+                .args(["doctor", "--json"])
+                .output(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let text = String::from_utf8(output.stdout).unwrap();
+        let report: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(report["status"], expected, "{text}");
+        assert_eq!(output.status.success(), expected == "pass");
+        if expected == "fail" {
+            assert!(text.contains(said), "{text}");
+        }
+        assert!(!text.contains(other[0].1));
+    }
 }
 
 #[tokio::test]
@@ -753,37 +774,12 @@ async fn single_node_starts_with_forty_usable_connections_and_rejects_fewer() {
 async fn doctor_passes_healthy_stack_and_is_read_only_without_leaking_secrets() {
     let test_database = database::testing::test_database().await;
     let mock_lnd = lnd::MockLnd::start(LND_MACAROON.1).await;
-    let directory = directory("doctor_passes_healthy_stack");
-    let environment = [
-        ("GRPC_SOCKET", "127.0.0.1:0"),
-        ("REST_SOCKET", "127.0.0.1:0"),
-        ADMIN_SOCKET,
-        ADMIN_SLOTS,
-        ERROR_FLOOR,
-        TRUSTED,
-        RELYING_PARTY_ID,
-        ORIGIN,
-        ("DATABASE_URL", test_database.url()),
-        SENSITIVE,
-        REGULAR,
-        TOTP,
-        ADMIN_LOG,
-        BLIND_INDEX,
-        MINT_SEED,
-        ("LND_ENDPOINT", mock_lnd.endpoint()),
-        ("LND_TLS_CERT", mock_lnd.tls_cert_base64()),
-        LND_MACAROON,
-        LOG,
-        VERSION,
-        DRAIN,
-        MIGRATE_WAIT,
-    ];
+    let doctor = || {
+        booted::command("doctor_passes_healthy_stack", test_database.url(), Some(&mock_lnd), &[])
+    };
 
     let output =
-        tokio::time::timeout(WAIT_MAX, binary(&directory, &environment).arg("doctor").output())
-            .await
-            .unwrap()
-            .unwrap();
+        tokio::time::timeout(WAIT_MAX, doctor().arg("doctor").output()).await.unwrap().unwrap();
     assert!(output.status.success(), "{}", output.status);
     assert_eq!(String::from_utf8(output.stderr).unwrap(), "");
     let stdout = String::from_utf8(output.stdout).unwrap();
@@ -799,27 +795,79 @@ async fn doctor_passes_healthy_stack_and_is_read_only_without_leaking_secrets() 
     let (client, connection) =
         tokio_postgres::connect(test_database.url(), tokio_postgres::NoTls).await.unwrap();
     tokio::spawn(connection);
-    let recorded: i64 =
-        client.query_one("SELECT count(*) FROM key_checks", &[]).await.unwrap().get(0);
-    assert_eq!(recorded, 0, "doctor must not write to key_checks");
+    let rows = client
+        .query_one("SELECT (SELECT count(*) FROM key_checks), (SELECT count(*) FROM keysets)", &[])
+        .await
+        .unwrap();
+    assert_eq!(rows.get::<_, i64>(0), 0, "doctor must not write to key_checks");
+    assert_eq!(rows.get::<_, i64>(1), 0, "doctor must not create a keyset");
 
-    let json_output = tokio::time::timeout(
-        WAIT_MAX,
-        binary(&directory, &environment).args(["doctor", "--json"]).output(),
-    )
-    .await
-    .unwrap()
-    .unwrap();
+    let json_output = tokio::time::timeout(WAIT_MAX, doctor().args(["doctor", "--json"]).output())
+        .await
+        .unwrap()
+        .unwrap();
     assert!(json_output.status.success(), "{}", json_output.status);
     assert_eq!(String::from_utf8(json_output.stderr).unwrap(), "");
     let json_stdout = String::from_utf8(json_output.stdout).unwrap();
     let report: serde_json::Value = serde_json::from_str(&json_stdout).unwrap();
     assert_eq!(report["ok"], serde_json::Value::Bool(true), "{json_stdout}");
-    assert_eq!(report["checks"].as_array().map(Vec::len), Some(7), "{json_stdout}");
+    assert_eq!(report["status"], "warn");
+    let checks = report["checks"].as_array().unwrap();
+    let names: Vec<_> = checks.iter().map(|check| check["name"].as_str().unwrap()).collect();
+    assert_eq!(
+        names,
+        [
+            "environment",
+            "cron_and_outbox",
+            "postgres_capacity",
+            "migrations",
+            "encryption_keys",
+            "lnd_tls_certificate",
+            "lnd_probe",
+        ]
+    );
+    assert_eq!(checks[4]["status"], "warn");
     for secret in
         [SENSITIVE.1, REGULAR.1, TOTP.1, ADMIN_LOG.1, BLIND_INDEX.1, MINT_SEED.1, LND_MACAROON.1]
     {
         assert!(!json_stdout.contains(secret), "doctor leaked secret in JSON: {json_stdout}");
+    }
+}
+
+#[tokio::test]
+async fn doctor_redacts_invalid_credentials_and_reports_all_skipped_checks() {
+    let dir = directory("doctor_invalid_credentials");
+    let environment = [
+        ("DATABASE_URL", "postgres://user:database-secret@localhost:bad/db"),
+        ("LND_TLS_CERT", "misplaced-private-key"),
+        ("LND_MACAROON", "invalid-macaroon"),
+        ("ALLOW_TRACKED_DEV_KEYS", "yes"),
+    ];
+    let output = tokio::time::timeout(
+        WAIT_MAX,
+        binary(&dir, &environment).args(["doctor", "--json"]).output(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(output.stderr, b"");
+    let text = String::from_utf8(output.stdout).unwrap();
+    for secret in ["database-secret", "misplaced-private-key", "invalid-macaroon"] {
+        assert!(!text.contains(secret));
+    }
+    let report: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(report["ok"], false);
+    assert_eq!(report["status"], "fail");
+    let checks = report["checks"].as_array().unwrap();
+    assert_eq!(checks.len(), 7);
+    for (name, _) in environment {
+        assert!(checks[0]["detail"].as_str().unwrap().contains(name), "{text}");
+    }
+    assert_eq!(checks[1]["status"], "pass");
+    for check in &checks[2..] {
+        assert_eq!(check["status"], "fail");
+        assert!(check["detail"].as_str().unwrap().starts_with("skipped:"), "{text}");
     }
 }
 
@@ -919,38 +967,13 @@ async fn doctor_and_serve_reject_expired_lnd_tls_certificate() {
     assert_eq!(ended.stderr, "");
     assert!(ended.stdout.contains("stopped error=LND: "), "{}", ended.stdout);
 
-    let dir = directory("doctor_expired_lnd_tls_cert");
-    let environment = [
-        ("GRPC_SOCKET", "127.0.0.1:0"),
-        ("REST_SOCKET", "127.0.0.1:0"),
-        ADMIN_SOCKET,
-        ADMIN_SLOTS,
-        ERROR_FLOOR,
-        TRUSTED,
-        RELYING_PARTY_ID,
-        ORIGIN,
-        ("DATABASE_URL", test_database.url()),
-        SENSITIVE,
-        REGULAR,
-        TOTP,
-        ADMIN_LOG,
-        BLIND_INDEX,
-        MINT_SEED,
-        ("LND_ENDPOINT", expired_lnd.endpoint()),
-        ("LND_TLS_CERT", expired_lnd.tls_cert_base64()),
-        LND_MACAROON,
-        LOG,
-        VERSION,
-        DRAIN,
-        MIGRATE_WAIT,
-    ];
-    let output = tokio::time::timeout(
-        WAIT_MAX,
-        binary(&dir, &environment).args(["doctor", "--json"]).output(),
-    )
-    .await
-    .unwrap()
-    .unwrap();
+    let doctor = || {
+        booted::command("doctor_expired_lnd_tls_cert", test_database.url(), Some(&expired_lnd), &[])
+    };
+    let output = tokio::time::timeout(WAIT_MAX, doctor().args(["doctor", "--json"]).output())
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(output.status.code(), Some(1));
     let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(report["ok"], serde_json::Value::Bool(false), "{report}");
@@ -970,7 +993,7 @@ async fn doctor_and_serve_reject_readonly_and_invoice_macaroons() {
 
     let readonly_lnd = lnd::MockLnd::start_with_permissions(
         LND_MACAROON.1,
-        &[("info", "read"), ("invoices", "read"), ("offchain", "read")],
+        &[("info", "read"), ("invoices", "read"), ("offchain", "read"), ("macaroon", "read")],
     )
     .await;
     let ended = booted::Booted::refused(
@@ -986,38 +1009,13 @@ async fn doctor_and_serve_reject_readonly_and_invoice_macaroons() {
     assert!(ended.stdout.contains("invoices:write"), "{}", ended.stdout);
     assert!(ended.stdout.contains("offchain:write"), "{}", ended.stdout);
 
-    let dir = directory("doctor_readonly_macaroon");
-    let readonly_env = [
-        ("GRPC_SOCKET", "127.0.0.1:0"),
-        ("REST_SOCKET", "127.0.0.1:0"),
-        ADMIN_SOCKET,
-        ADMIN_SLOTS,
-        ERROR_FLOOR,
-        TRUSTED,
-        RELYING_PARTY_ID,
-        ORIGIN,
-        ("DATABASE_URL", test_database.url()),
-        SENSITIVE,
-        REGULAR,
-        TOTP,
-        ADMIN_LOG,
-        BLIND_INDEX,
-        MINT_SEED,
-        ("LND_ENDPOINT", readonly_lnd.endpoint()),
-        ("LND_TLS_CERT", readonly_lnd.tls_cert_base64()),
-        LND_MACAROON,
-        LOG,
-        VERSION,
-        DRAIN,
-        MIGRATE_WAIT,
-    ];
-    let output = tokio::time::timeout(
-        WAIT_MAX,
-        binary(&dir, &readonly_env).args(["doctor", "--json"]).output(),
-    )
-    .await
-    .unwrap()
-    .unwrap();
+    let doctor = || {
+        booted::command("doctor_readonly_macaroon", test_database.url(), Some(&readonly_lnd), &[])
+    };
+    let output = tokio::time::timeout(WAIT_MAX, doctor().args(["doctor", "--json"]).output())
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(output.status.code(), Some(1));
     let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     let probe = report["checks"]
@@ -1029,6 +1027,36 @@ async fn doctor_and_serve_reject_readonly_and_invoice_macaroons() {
     assert_eq!(probe["status"], "fail", "{probe}");
     assert!(probe["detail"].as_str().unwrap().contains("invoices:write"), "{probe}");
     assert!(probe["detail"].as_str().unwrap().contains("offchain:write"), "{probe}");
+
+    let unprivileged = lnd::MockLnd::start_with_permissions(
+        LND_MACAROON.1,
+        &[
+            ("info", "read"),
+            ("invoices", "read"),
+            ("invoices", "write"),
+            ("offchain", "read"),
+            ("offchain", "write"),
+        ],
+    )
+    .await;
+    let output = tokio::time::timeout(
+        WAIT_MAX,
+        booted::command(
+            "doctor_no_permission_probe",
+            test_database.url(),
+            Some(&unprivileged),
+            &[],
+        )
+        .arg("doctor")
+        .output(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(text.contains("uri:/lnrpc.Lightning/CheckMacaroonPermissions"), "{text}");
+    assert!(text.contains("macaroon:read"), "{text}");
 
     let invoice_lnd = lnd::MockLnd::start_with_permissions(
         LND_MACAROON.1,
