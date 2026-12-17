@@ -1152,7 +1152,8 @@ nix run .#dev -- up</code></pre>
               tabindex="0"
               role="region"
               aria-labelledby="step-env-title"
-            ><code id="cmd-env">cat &gt; .env.override &lt;&lt;EOF
+            ><code id="cmd-env">install -m 600 /dev/null .env.override
+cat &gt; .env.override &lt;&lt;EOF
 DATABASE_URL=$(nix run .#dev -- database-url)
 CIPHER_KEY_SENSITIVE=$(openssl rand -base64 32)
 CIPHER_KEY_REGULAR=$(openssl rand -base64 32)
@@ -1190,9 +1191,9 @@ EOF</code></pre>
             ><code id="cmd-run">nix run .#dev -- run</code></pre>
             <p class="bench-note">
               Validates configuration, checks PostgreSQL connection capacity, applies migrations,
-              verifies keysets, probes LND (<code>ListInvoices</code> and <code>GetInfo</code>),
-              and only then binds REST on <code>127.0.0.1:8080</code>, gRPC on <code>:50051</code>,
-              and admin gRPC on <code>:50052</code>.
+              verifies encryption keys and keysets, probes LND (<code>ListInvoices</code> and
+              <code>GetInfo</code>), and only then binds REST on <code>127.0.0.1:8080</code>, gRPC
+              on <code>:50051</code>, and admin gRPC on <code>:50052</code>.
             </p>
           </li>
 
